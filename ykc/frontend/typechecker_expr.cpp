@@ -8,9 +8,6 @@ bool TypeChecker::exprAlwaysDiverges(const HirExpr& expr) const {
     if (expr.type == INVALID_TYPE_ID) {
         return false;
     }
-    if (expr.kind == HirExpr::Kind::IntrinsicPanicStr) {
-        return true;
-    }
     switch (expr.kind) {
     case HirExpr::Kind::Return:
     case HirExpr::Kind::Break:
@@ -552,6 +549,11 @@ std::unique_ptr<HirStmt> TypeChecker::checkLocalFuncStmt(const AstFuncDecl& decl
         diagError(m_currentFile, decl.loc, "local function cannot be marked 'mutating' or 'infix'");
     }
 
+    for (const auto& ann : decl.annotations) {
+        if (ann.name == "Native") {
+            diagError(m_currentFile, ann.loc, "@Native is not allowed on local functions");
+        }
+    }
     uint32_t lfId = m_nextLocalFuncId++;
     auto lf = std::make_unique<LocalFuncInfo>();
     lf->id = lfId;
@@ -1290,33 +1292,6 @@ std::unique_ptr<HirExpr> TypeChecker::checkCallExpr(const AstExpr& expr, TypeId 
         }
         if (name == "print" || name == "println") {
             return checkBuiltinPrint(expr, name == "println");
-        }
-
-        // 仅 prelude 允许调用内部过渡原语 __ykrt_*
-        if (name == "__ykrt_print_str" || name == "__ykrt_println_str" || name == "__ykrt_panic_str") {
-            if (m_currentFile != "std/prelude/Prelude.yk") {
-                diagError(m_currentFile, expr.loc, "unresolved function '" + name + "'");
-                auto err = std::make_unique<HirExpr>();
-                err->loc = expr.loc;
-                err->type = m_types.invalidType();
-                return err;
-            }
-            auto out = std::make_unique<HirExpr>();
-            out->loc = expr.loc;
-            if (name == "__ykrt_print_str") {
-                out->kind = HirExpr::Kind::IntrinsicPrintStr;
-                out->type = m_types.unitType();
-            } else if (name == "__ykrt_println_str") {
-                out->kind = HirExpr::Kind::IntrinsicPrintlnStr;
-                out->type = m_types.unitType();
-            } else {
-                out->kind = HirExpr::Kind::IntrinsicPanicStr;
-                out->type = m_types.nothingType();
-            }
-            if (expr.callArgs.size() == 1) {
-                out->operand = checkExpr(*expr.callArgs[0].value, m_types.stringType(), false);
-            }
-            return out;
         }
 
         // 局部函数调用

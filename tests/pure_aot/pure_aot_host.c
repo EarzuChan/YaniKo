@@ -18,6 +18,9 @@ int main(void) {
         return 1;
     }
 
+    yk_space_register_std_natives(s1);
+    yk_space_register_std_natives(s2);
+
     if (yk_space_load_module(s1, "pure_aot_mod") != YK_OK || yk_space_load_module(s2, "pure_aot_mod") != YK_OK) {
         fprintf(stderr, "failed to load module into spaces\n");
         yk_space_destroy(s1);

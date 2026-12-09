@@ -67,10 +67,7 @@ enum class LirOp : uint8_t {
     RangeStepVal,
     RangeIsDown,
     RangeIsEmpty,
-    Call,
-    IntrinsicPrintStr,
-    IntrinsicPrintlnStr,
-    IntrinsicPanicStr
+    Call
 };
 
 struct LirInst {
@@ -140,6 +137,10 @@ struct LirFunction {
     std::vector<LirBlock> blocks;
     bool isInit = false;
     bool isPrelude = false;
+    bool isNative = false;
+    std::string nativeName;
+    bool isStructMethod = false;
+    bool isCtor = false;
     uint32_t declLine = 1;
 };
 

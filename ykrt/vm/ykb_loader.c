@@ -93,6 +93,13 @@ static int is_agg_type_kind(YkTypeKind kind) {
 }
 
 static int validate_function(const YkVmFunction* fn, const YkVmModule* mod, char* err, size_t err_cap) {
+    if (fn->is_native) {
+        if (fn->native_index >= mod->native_count || fn->insn_count != 0u) {
+            snprintf(err, err_cap, "invalid bytecode: bad native descriptor in '%s'", fn->name);
+            return 0;
+        }
+        return 1;
+    }
     if (fn->param_count > fn->reg_count) {
         snprintf(err, err_cap, "invalid bytecode: param_count exceeds reg_count in '%s'", fn->name);
         return 0;
@@ -126,8 +133,6 @@ static int validate_function(const YkVmFunction* fn, const YkVmModule* mod, char
             break;
         case YK_OP_CONST_IMM32:
         case YK_OP_RET:
-        case YK_OP_PRINT_STR:
-        case YK_OP_PANIC_STR:
         case YK_OP_BOUNDS_CHECK:
             if (a >= fn->reg_count) {
                 snprintf(err, err_cap, "invalid bytecode: register out of range");
@@ -445,6 +450,33 @@ YkVmModule* ykvm_load_module(const uint8_t* data, size_t size, char* err_buf, si
         }
     }
 
+    if (!read_u32(&r, &mod->native_count) || mod->native_count > 100000u) {
+        snprintf(err_buf, err_cap, "invalid bytecode: bad native count");
+        ykvm_free_module(mod);
+        return NULL;
+    }
+    if (mod->native_count > 0) {
+        mod->native_names = (char**)calloc(mod->native_count, sizeof(char*));
+        if (mod->native_names == NULL) {
+            ykvm_free_module(mod);
+            return NULL;
+        }
+        for (uint32_t ni = 0; ni < mod->native_count; ++ni) {
+            uint32_t nlen = 0;
+            if (!read_u32(&r, &nlen)) {
+                snprintf(err_buf, err_cap, "invalid bytecode: truncated native name");
+                ykvm_free_module(mod);
+                return NULL;
+            }
+            mod->native_names[ni] = read_string(&r, nlen);
+            if (mod->native_names[ni] == NULL) {
+                snprintf(err_buf, err_cap, "invalid bytecode: truncated native name");
+                ykvm_free_module(mod);
+                return NULL;
+            }
+        }
+    }
+
     if (!read_u32(&r, &mod->global_count) || !read_u32(&r, &mod->func_count) || !read_i32(&r, &mod->init_func_index) || !read_i32(&r, &mod->main_func_index)) {
         snprintf(err_buf, err_cap, "invalid bytecode: truncated header counts");
         ykvm_free_module(mod);
@@ -507,8 +539,8 @@ YkVmModule* ykvm_load_module(const uint8_t* data, size_t size, char* err_buf, si
                 return NULL;
             }
             fn->name = read_string(&r, name_len);
-            if (fn->name == NULL || !read_u32(&r, &fn->file_index) || !read_u32(&r, &fn->ret_type_idx) || !read_u8(&r, &fn->first_param_mut_ref) || !read_u16(&r, &fn->param_count) || !read_u16(&r, &fn->reg_count) ||
-                !read_u32(&r, &fn->insn_count) || !read_u32(&r, &fn->line_count)) {
+            if (fn->name == NULL || !read_u32(&r, &fn->file_index) || !read_u32(&r, &fn->ret_type_idx) || !read_u8(&r, &fn->first_param_mut_ref) || !read_u8(&r, &fn->is_native) || !read_u32(&r, &fn->native_index) ||
+                !read_u16(&r, &fn->param_count) || !read_u16(&r, &fn->reg_count) || !read_u32(&r, &fn->insn_count) || !read_u32(&r, &fn->line_count)) {
                 snprintf(err_buf, err_cap, "invalid bytecode: truncated function metadata");
                 ykvm_free_module(mod);
                 return NULL;
@@ -626,6 +658,12 @@ void ykvm_free_module(YkVmModule* mod) {
             free(mod->consts[i].str_val);
         }
         free(mod->consts);
+    }
+    if (mod->native_names != NULL) {
+        for (uint32_t i = 0; i < mod->native_count; ++i) {
+            free(mod->native_names[i]);
+        }
+        free(mod->native_names);
     }
     free(mod->global_type_indices);
     free(mod->global_agg_offsets);

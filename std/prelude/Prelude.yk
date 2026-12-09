@@ -1,16 +1,13 @@
-// M1 预置库（三期过渡版：输出与 panic 暂经内部运行时调用，四期切至 @Native("yk.*")）
-public fun print(s: String) {
-    __ykrt_print_str(s)
-}
+// M1 预置库（四期切换为 @Native("yk.*")，由 ykrt_core 注册默认实现）
+@Native("yk.print")
+public fun print(s: String)
 
-public fun println(s: String) {
-    __ykrt_println_str(s)
-}
+@Native("yk.println")
+public fun println(s: String)
 
 public fun println() {
-    __ykrt_println_str("")
+    println("")
 }
 
-public fun panic(message: String): Nothing {
-    __ykrt_panic_str(message)
-}
+@Native("yk.panic")
+public fun panic(message: String): Nothing

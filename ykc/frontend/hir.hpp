@@ -151,10 +151,7 @@ struct HirExpr {
         Block,
         Return,
         Break,
-        Continue,
-        IntrinsicPrintStr,
-        IntrinsicPrintlnStr,
-        IntrinsicPanicStr
+        Continue
     };
 
     Kind kind = Kind::IntLit;
@@ -289,6 +286,8 @@ struct HirFunction {
     TypeId returnType = INVALID_TYPE_ID;
     bool isExprBody = false;
     bool isPrelude = false;
+    bool isNative = false;
+    std::string nativeName;
     bool isStructMethod = false;
     bool isMutating = false;
     bool isCtor = false;

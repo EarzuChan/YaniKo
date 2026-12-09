@@ -211,9 +211,24 @@ C11EmitOutput emitC11(const LirModule& mod) {
 
     std::vector<std::string> funcSymbols;
     funcSymbols.reserve(mod.functions.size());
-    for (const auto& fn : mod.functions) {
+    std::vector<std::string> nativeNames;
+    std::unordered_map<std::string, uint32_t> nativeMap;
+    std::vector<uint32_t> funcNativeIndices(mod.functions.size(), INVALID_LIR_ID);
+    for (size_t fi = 0; fi < mod.functions.size(); ++fi) {
+        const auto& fn = mod.functions[fi];
         std::string ns = fn.isPrelude ? "prelude" : "";
         funcSymbols.push_back(mangleFuncSymbol(mod.moduleName, ns, fn.name, fn.paramTypes, mod.types, fn.isInit));
+        if (fn.isNative) {
+            auto it = nativeMap.find(fn.nativeName);
+            if (it != nativeMap.end()) {
+                funcNativeIndices[fi] = it->second;
+            } else {
+                uint32_t nidx = static_cast<uint32_t>(nativeNames.size());
+                nativeNames.push_back(fn.nativeName);
+                nativeMap.emplace(fn.nativeName, nidx);
+                funcNativeIndices[fi] = nidx;
+            }
+        }
     }
 
     std::ostringstream out;
@@ -376,6 +391,8 @@ C11EmitOutput emitC11(const LirModule& mod) {
             }
         }
         out << "} YkGlobals_" << sanitizeIdent(mod.moduleName) << ";\n\n";
+    }
+    if (!mod.globals.empty() || !nativeNames.empty()) {
         out << "static uint32_t _yk_mod_slot = UINT32_MAX;\n\n";
     }
 
@@ -413,6 +430,34 @@ C11EmitOutput emitC11(const LirModule& mod) {
             out << ", " << pt << " _l" << pi;
         }
         out << ") {\n";
+
+        if (fn.isNative) {
+            bool isVoidRet = (mod.types.get(fn.returnType).kind == TypeKind::Unit || mod.types.get(fn.returnType).kind == TypeKind::Nothing);
+            if (!fn.paramTypes.empty()) {
+                out << "    typedef struct {\n";
+                for (size_t pi = 0; pi < fn.paramTypes.size(); ++pi) {
+                    out << "        " << cTypeName(mod.types, fn.paramTypes[pi]) << " p_" << pi << ";\n";
+                }
+                out << "    } _YkNativeArgs_" << fi << ";\n";
+                out << "    _YkNativeArgs_" << fi << " _nargs = { ";
+                for (size_t pi = 0; pi < fn.paramTypes.size(); ++pi) {
+                    if (pi > 0) {
+                        out << ", ";
+                    }
+                    out << "_l" << pi;
+                }
+                out << " };\n";
+            }
+            if (!isVoidRet) {
+                out << "    " << cTypeName(mod.types, fn.returnType) << " _nret = {0};\n";
+                out << "    yk_space_call_native(_sp, _yk_mod_slot, " << funcNativeIndices[fi] << "u, " << (!fn.paramTypes.empty() ? "&_nargs" : "NULL") << ", &_nret);\n";
+                out << "    return _nret;\n";
+            } else {
+                out << "    yk_space_call_native(_sp, _yk_mod_slot, " << funcNativeIndices[fi] << "u, " << (!fn.paramTypes.empty() ? "&_nargs" : "NULL") << ", NULL);\n";
+            }
+            out << "}\n\n";
+            continue;
+        }
 
         for (size_t pi = 0; pi < fn.paramTypes.size(); ++pi) {
             out << "    (void)_l" << pi << ";\n";
@@ -864,18 +909,6 @@ C11EmitOutput emitC11(const LirModule& mod) {
                     out << ");\n";
                     break;
                 }
-                case LirOp::IntrinsicPrintStr:
-                    out << "    _frame.line = " << static_cast<int32_t>(useLine) << ";\n";
-                    out << "    yk_print_str(" << localValExpr(inst.lhs) << ");\n";
-                    break;
-                case LirOp::IntrinsicPrintlnStr:
-                    out << "    _frame.line = " << static_cast<int32_t>(useLine) << ";\n";
-                    out << "    yk_println_str(" << localValExpr(inst.lhs) << ");\n";
-                    break;
-                case LirOp::IntrinsicPanicStr:
-                    out << "    _frame.line = " << static_cast<int32_t>(useLine) << ";\n";
-                    out << "    yk_panic_str(_sp, " << localValExpr(inst.lhs) << ");\n";
-                    break;
                 }
             }
 
@@ -926,23 +959,85 @@ C11EmitOutput emitC11(const LirModule& mod) {
         out << "}\n\n";
     }
 
-    bool hasMain = (mod.mainFuncIndex >= 0);
-    if (hasMain) {
-        const auto& mainFn = mod.functions[static_cast<size_t>(mod.mainFuncIndex)];
-        bool mainReturnsInt = (mod.types.get(mainFn.returnType).kind == TypeKind::I32);
-        out << "static void _yk_wrap_main(YkSpace* _sp, void* _args, void* _ret) {\n";
-        out << "    (void)_args;\n";
-        if (mainReturnsInt) {
-            out << "    int32_t _r = " << funcSymbols[static_cast<size_t>(mod.mainFuncIndex)] << "(_sp);\n";
-            out << "    if (_ret != NULL) { *(int32_t*)_ret = _r; }\n";
+    // 生成导出表（覆盖 main 及全部顶层非内建、非局部、非构造方法用户函数）
+    struct ExportEntry {
+        std::string ykName;
+        std::string wrapSym;
+        std::string retKind;
+        size_t paramCount = 0;
+    };
+    std::vector<ExportEntry> exports;
+    for (size_t fi = 0; fi < mod.functions.size(); ++fi) {
+        const auto& fn = mod.functions[fi];
+        if (fn.isInit || fn.isPrelude || fn.isNative || fn.isStructMethod || fn.isCtor || fn.name.find('$') != std::string::npos) {
+            continue;
+        }
+        std::string wrapSym = "_yk_wrap_" + std::to_string(fi) + "_" + sanitizeIdent(fn.name);
+        bool isVoidRet = (mod.types.get(fn.returnType).kind == TypeKind::Unit || mod.types.get(fn.returnType).kind == TypeKind::Nothing);
+        bool isIntRet = (mod.types.get(fn.returnType).kind == TypeKind::I32);
+
+        out << "static void " << wrapSym << "(YkSpace* _sp, void* _args, void* _ret) {\n";
+        if (fn.paramTypes.empty()) {
+            out << "    (void)_args;\n";
         } else {
+            out << "    typedef struct {\n";
+            for (size_t pi = 0; pi < fn.paramTypes.size(); ++pi) {
+                out << "        " << cTypeName(mod.types, fn.paramTypes[pi]) << " p_" << pi << ";\n";
+            }
+            out << "    } _YkExpArgs_" << fi << ";\n";
+            out << "    const _YkExpArgs_" << fi << "* _wa = (const _YkExpArgs_" << fi << "*)_args;\n";
+        }
+        if (isVoidRet) {
             out << "    (void)_ret;\n";
-            out << "    " << funcSymbols[static_cast<size_t>(mod.mainFuncIndex)] << "(_sp);\n";
+            out << "    " << funcSymbols[fi] << "(_sp";
+        } else {
+            out << "    " << cTypeName(mod.types, fn.returnType) << " _r = " << funcSymbols[fi] << "(_sp";
+        }
+        for (size_t pi = 0; pi < fn.paramTypes.size(); ++pi) {
+            out << ", _wa->p_" << pi;
+        }
+        out << ");\n";
+        if (!isVoidRet) {
+            out << "    if (_ret != NULL) { memcpy(_ret, &_r, sizeof(_r)); }\n";
         }
         out << "}\n\n";
 
+        std::string rk = "YK_VAL_SCALAR";
+        if (isVoidRet) {
+            rk = "YK_VAL_UNIT";
+        } else if (isIntRet) {
+            rk = "YK_VAL_INT";
+        } else if (mod.types.get(fn.returnType).kind == TypeKind::Boolean) {
+            rk = "YK_VAL_BOOL";
+        } else if (mod.types.get(fn.returnType).kind == TypeKind::String) {
+            rk = "YK_VAL_REF";
+        } else if (mod.types.isAggregate(fn.returnType)) {
+            rk = "YK_VAL_AGG";
+        }
+        exports.push_back(ExportEntry{fn.name, std::move(wrapSym), rk, fn.paramTypes.size()});
+    }
+
+    if (!exports.empty()) {
         out << "static const YkExportFuncDesc _yk_exports[] = {\n";
-        out << "    { \"main\", _yk_wrap_main, " << (mainReturnsInt ? "YK_VAL_INT" : "YK_VAL_UNIT") << ", 0u }\n";
+        for (size_t ei = 0; ei < exports.size(); ++ei) {
+            out << "    { \"" << escapeCString(exports[ei].ykName) << "\", " << exports[ei].wrapSym << ", " << exports[ei].retKind << ", " << exports[ei].paramCount << "u }";
+            if (ei + 1 < exports.size()) {
+                out << ",";
+            }
+            out << "\n";
+        }
+        out << "};\n\n";
+    }
+
+    if (!nativeNames.empty()) {
+        out << "static const char* const _yk_native_names[] = {\n";
+        for (size_t ni = 0; ni < nativeNames.size(); ++ni) {
+            out << "    \"" << escapeCString(nativeNames[ni]) << "\"";
+            if (ni + 1 < nativeNames.size()) {
+                out << ",";
+            }
+            out << "\n";
+        }
         out << "};\n\n";
     }
 
@@ -967,17 +1062,20 @@ C11EmitOutput emitC11(const LirModule& mod) {
         out << "\n};\n\n";
     }
 
+    bool hasSlot = (!mod.globals.empty() || !nativeNames.empty());
     out << "const YkModuleDesc " << result.moduleSymbol << " = {\n";
     out << "    YK_RUNTIME_ABI_VERSION,\n";
     out << "    \"" << escapeCString(mod.moduleName) << "\",\n";
-    out << "    " << (!mod.globals.empty() ? "&_yk_mod_slot" : "NULL") << ",\n";
+    out << "    " << (hasSlot ? "&_yk_mod_slot" : "NULL") << ",\n";
     out << "    " << (!mod.globals.empty() ? ("sizeof(" + globalStructTag + ")") : "0u") << ",\n";
     out << "    " << (!mod.globals.empty() ? ("_Alignof(" + globalStructTag + ")") : "0u") << ",\n";
     out << "    " << (mod.initFuncIndex >= 0 ? "_yk_mod_init" : "NULL") << ",\n";
-    out << "    " << (hasMain ? "1u" : "0u") << ",\n";
-    out << "    " << (hasMain ? "_yk_exports" : "NULL") << ",\n";
+    out << "    " << exports.size() << "u,\n";
+    out << "    " << (!exports.empty() ? "_yk_exports" : "NULL") << ",\n";
     out << "    " << globalRefOffsetExprs.size() << "u,\n";
-    out << "    " << (!globalRefOffsetExprs.empty() ? "_yk_global_ref_offsets" : "NULL") << "\n";
+    out << "    " << (!globalRefOffsetExprs.empty() ? "_yk_global_ref_offsets" : "NULL") << ",\n";
+    out << "    " << nativeNames.size() << "u,\n";
+    out << "    " << (!nativeNames.empty() ? "_yk_native_names" : "NULL") << "\n";
     out << "};\n";
 
     result.cSource = out.str();

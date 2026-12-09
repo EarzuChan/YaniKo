@@ -122,12 +122,6 @@ const char* opName(LirOp op) {
         return "range.is_empty";
     case LirOp::Call:
         return "call";
-    case LirOp::IntrinsicPrintStr:
-        return "intrinsic.print";
-    case LirOp::IntrinsicPrintlnStr:
-        return "intrinsic.println";
-    case LirOp::IntrinsicPanicStr:
-        return "intrinsic.panic";
     }
     return "?";
 }
@@ -2040,6 +2034,9 @@ uint32_t Lowering::lowerExpr(const HirExpr& expr) {
         call.targetId = liftedId;
         call.args = std::move(argLocals);
         emit(std::move(call));
+        if (expr.type == m_hir->types.nothingType()) {
+            terminateUnreachable(expr.loc);
+        }
         return dst;
     }
     case HirExpr::Kind::ArrayInitLambda: {
@@ -2181,28 +2178,6 @@ uint32_t Lowering::lowerExpr(const HirExpr& expr) {
         }
         return INVALID_LIR_ID;
     }
-    case HirExpr::Kind::IntrinsicPrintStr: {
-        uint32_t s = lowerExpr(*expr.operand);
-        if (isCurrentOpen() && s != INVALID_LIR_ID) {
-            emit(LirInst{LirOp::IntrinsicPrintStr, expr.loc, m_hir->types.unitType(), INVALID_TYPE_ID, INVALID_LIR_ID, s});
-        }
-        return INVALID_LIR_ID;
-    }
-    case HirExpr::Kind::IntrinsicPrintlnStr: {
-        uint32_t s = lowerExpr(*expr.operand);
-        if (isCurrentOpen() && s != INVALID_LIR_ID) {
-            emit(LirInst{LirOp::IntrinsicPrintlnStr, expr.loc, m_hir->types.unitType(), INVALID_TYPE_ID, INVALID_LIR_ID, s});
-        }
-        return INVALID_LIR_ID;
-    }
-    case HirExpr::Kind::IntrinsicPanicStr: {
-        uint32_t s = lowerExpr(*expr.operand);
-        if (isCurrentOpen() && s != INVALID_LIR_ID) {
-            emit(LirInst{LirOp::IntrinsicPanicStr, expr.loc, m_hir->types.nothingType(), INVALID_TYPE_ID, INVALID_LIR_ID, s});
-            terminateUnreachable(expr.loc);
-        }
-        return INVALID_LIR_ID;
-    }
     }
     return INVALID_LIR_ID;
 }
@@ -2236,6 +2211,9 @@ uint32_t Lowering::lowerCallArgsAndEmit(uint32_t targetLirFuncId, const std::vec
     inst.firstArgMutatingRef = (hasMutatingThis && m_hir->functions[targetLirFuncId].isMutating);
     inst.args = std::move(slotLocals);
     emit(std::move(inst));
+    if (retType == m_hir->types.nothingType()) {
+        terminateUnreachable(loc);
+    }
     return dst;
 }
 
@@ -2264,9 +2242,13 @@ LirModule Lowering::lower(const HirModule& hir) {
         lf.sourceFile = hf.sourceFile.empty() ? hir.sourceFile : hf.sourceFile;
         lf.returnType = hf.returnType;
         lf.isPrelude = hf.isPrelude;
+        lf.isNative = hf.isNative;
+        lf.nativeName = hf.nativeName;
+        lf.isStructMethod = hf.isStructMethod;
+        lf.isCtor = (hf.name.find(".<") != std::string::npos);
         lf.firstParamIsMutatingRef = hf.isMutating;
         lf.declLine = hf.loc.line;
-        if (hf.name == "main" && hf.params.empty() && !hf.isStructMethod && !hf.isPrelude) {
+        if (hf.name == "main" && hf.params.empty() && !hf.isStructMethod && !hf.isPrelude && !hf.isNative) {
             mod.mainFuncIndex = static_cast<int32_t>(fi);
         }
 
@@ -2287,19 +2269,21 @@ LirModule Lowering::lower(const HirModule& hir) {
             m_hirLocalMap[hf.params[pi].id] = lid;
         }
 
-        uint32_t entryBB = newBlock("entry");
-        switchToBlock(entryBB);
+        if (!hf.isNative) {
+            uint32_t entryBB = newBlock("entry");
+            switchToBlock(entryBB);
 
-        if (hf.isExprBody && hf.body) {
-            uint32_t val = lowerExpr(*hf.body);
-            if (isCurrentOpen()) {
-                bool hasVal = hf.returnType != hir.types.unitType() && hf.returnType != hir.types.nothingType() && val != INVALID_LIR_ID;
-                terminateReturn(hasVal, val, hf.loc);
-            }
-        } else if (hf.body) {
-            lowerExpr(*hf.body);
-            if (isCurrentOpen()) {
-                terminateReturn(false, INVALID_LIR_ID, hf.loc);
+            if (hf.isExprBody && hf.body) {
+                uint32_t val = lowerExpr(*hf.body);
+                if (isCurrentOpen()) {
+                    bool hasVal = hf.returnType != hir.types.unitType() && hf.returnType != hir.types.nothingType() && val != INVALID_LIR_ID;
+                    terminateReturn(hasVal, val, hf.loc);
+                }
+            } else if (hf.body) {
+                lowerExpr(*hf.body);
+                if (isCurrentOpen()) {
+                    terminateReturn(false, INVALID_LIR_ID, hf.loc);
+                }
             }
         }
 
@@ -2406,9 +2390,6 @@ std::string dumpLir(const LirModule& mod) {
                 case LirOp::StrTrimIndent:
                 case LirOp::FmtScalar:
                 case LirOp::HashScalar:
-                case LirOp::IntrinsicPrintStr:
-                case LirOp::IntrinsicPrintlnStr:
-                case LirOp::IntrinsicPanicStr:
                     out << " %" << inst.lhs;
                     break;
                 case LirOp::LoadGlobal:

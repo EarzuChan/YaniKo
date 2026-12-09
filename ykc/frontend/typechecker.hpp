@@ -60,6 +60,8 @@ private:
         std::string sourceFile;
         AstVisibility visibility = AstVisibility::Internal;
         bool isPrelude = false;
+        bool isNative = false;
+        std::string nativeName;
         bool isMutating = false;
         bool isOperator = false;
         bool isInfix = false;

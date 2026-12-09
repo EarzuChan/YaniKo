@@ -469,23 +469,3 @@ void yk_bounds_check(YkSpace* space, int32_t index, uint32_t size) {
         yk_panic(space, "InlineArray index out of bounds");
     }
 }
-
-void yk_print_str(const YkString* str) {
-    if (str != NULL && str->byte_len > 0) {
-        fwrite(str->data, 1u, str->byte_len, stdout);
-        fflush(stdout);
-    }
-}
-
-void yk_println_str(const YkString* str) {
-    if (str != NULL && str->byte_len > 0) {
-        fwrite(str->data, 1u, str->byte_len, stdout);
-    }
-    fputc('\n', stdout);
-    fflush(stdout);
-}
-
-_Noreturn void yk_panic_str(YkSpace* space, const YkString* message) {
-    const char* msg = (message != NULL) ? message->data : "panic";
-    yk_panic(space, msg);
-}

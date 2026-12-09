@@ -1,0 +1,337 @@
+#include "yaniko/bind.hpp"
+#include "yaniko/compiler.h"
+#include "yaniko/runtime.h"
+
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+
+#include <atomic>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <iostream>
+#include <sstream>
+#include <string>
+#include <string_view>
+#include <thread>
+#include <vector>
+
+extern "C" const YkModuleDesc yk_module_host_mod;
+
+namespace {
+
+struct HostPoint {
+    int32_t x;
+    int32_t y;
+};
+
+int32_t cppAdd(int32_t a, int32_t b) {
+    return a + b;
+}
+
+int32_t cppMul(int32_t a, int32_t b) {
+    return a * b;
+}
+
+HostPoint cppFlipPoint(HostPoint p, int32_t scale) {
+    return HostPoint{p.y * scale, p.x * scale};
+}
+
+std::string cppGreet(YkSpace* /*space*/, std::string_view name, int32_t count) {
+    return "hi " + std::string(name) + " #" + std::to_string(count);
+}
+
+void cppCallYkPanic(YkSpace* space) {
+    yk_panic(space, "panic inside native callback");
+}
+
+int32_t cppReenterAndPanic(YkSpace* space) {
+    int32_t dummy = 0;
+    YkStatus st = yk_space_call(space, "host_mod", "triggerPanic", nullptr, &dummy);
+    if (st == YK_ERR_PANIC) {
+        return -777;
+    }
+    return 0;
+}
+
+struct CapturedPanic {
+    std::string message;
+    std::vector<std::string> frames;
+};
+
+void testPanicHook(YkSpace* /*space*/, const char* message, const YkStackFrameInfo* frames, uint32_t frameCount, void* userData) {
+    auto* cap = static_cast<CapturedPanic*>(userData);
+    cap->message = (message != nullptr) ? message : "";
+    cap->frames.clear();
+    for (uint32_t i = 0; i < frameCount; ++i) {
+        std::string entry = std::string(frames[i].func_name ? frames[i].func_name : "") + ":" + std::to_string(frames[i].line);
+        cap->frames.push_back(std::move(entry));
+    }
+}
+
+void registerAllTestNatives(YkSpace* space, bool useMulForAdd = false) {
+    yk_space_register_std_natives(space);
+    yk_space_register_native(space, "host.add_i32", useMulForAdd ? yk_bind<&cppMul>() : yk_bind<&cppAdd>());
+    yk_space_register_native(space, "host.flip_point", yk_bind<&cppFlipPoint>());
+    yk_space_register_native(space, "host.greet", yk_bind<&cppGreet>());
+    yk_space_register_native(space, "host.call_yk_panic", yk_bind<&cppCallYkPanic>());
+    yk_space_register_native(space, "host.reenter_and_panic", yk_bind<&cppReenterAndPanic>());
+}
+
+std::vector<uint8_t> compileHostModBytecode() {
+    std::ifstream ifs(YK_HOST_MOD_PATH, std::ios::binary);
+    if (!ifs) {
+        std::cerr << "failed to read " << YK_HOST_MOD_PATH << "\n";
+        std::exit(1);
+    }
+    std::ostringstream ss;
+    ss << ifs.rdbuf();
+    std::string src = ss.str();
+
+    YkCompileOptions opts{};
+    opts.module_name = "host_mod";
+    opts.file_path = "host_mod.yk";
+    opts.source_utf8 = src.data();
+    opts.source_len = src.size();
+    opts.mode = YK_COMPILE_BYTECODE;
+    opts.arch = YK_ARCH_X64;
+
+    YkCompileResult* res = yk_compile(&opts);
+    if (res == nullptr || !yk_compile_succeeded(res)) {
+        std::cerr << "failed to compile host_mod.yk to bytecode\n";
+        std::exit(1);
+    }
+    size_t sz = 0;
+    const uint8_t* ptr = yk_compile_output_bytes(res, &sz);
+    std::vector<uint8_t> out(ptr, ptr + sz);
+    yk_compile_result_destroy(res);
+    return out;
+}
+
+#define CHECK(cond)                                                                                                                                                                                                                            \
+    do {                                                                                                                                                                                                                                       \
+        if (!(cond)) {                                                                                                                                                                                                                         \
+            std::cerr << "CHECK FAILED at line " << __LINE__ << ": " << #cond << "\n";                                                                                                                                                         \
+            std::exit(1);                                                                                                                                                                                                                      \
+        }                                                                                                                                                                                                                                      \
+    } while (false)
+
+struct SubprocResult {
+    int exitCode = -1;
+    std::string stderrText;
+};
+
+SubprocResult runSelfMode(const std::string& exePath, const std::string& flag) {
+    SECURITY_ATTRIBUTES sa{};
+    sa.nLength = sizeof(sa);
+    sa.bInheritHandle = TRUE;
+
+    HANDLE errRead = nullptr;
+    HANDLE errWrite = nullptr;
+    CHECK(CreatePipe(&errRead, &errWrite, &sa, 0) != 0);
+    SetHandleInformation(errRead, HANDLE_FLAG_INHERIT, 0);
+
+    std::wstring cmd;
+    int wlen = MultiByteToWideChar(CP_UTF8, 0, exePath.c_str(), -1, nullptr, 0);
+    std::wstring wexe(static_cast<size_t>(wlen - 1), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, exePath.c_str(), -1, wexe.data(), wlen);
+
+    int flen = MultiByteToWideChar(CP_UTF8, 0, flag.c_str(), -1, nullptr, 0);
+    std::wstring wflag(static_cast<size_t>(flen - 1), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, flag.c_str(), -1, wflag.data(), flen);
+
+    cmd = L"\"" + wexe + L"\" " + wflag;
+
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+    si.hStdOutput = GetStdHandle(STD_OUTPUT_HANDLE);
+    si.hStdError = errWrite;
+
+    PROCESS_INFORMATION pi{};
+    BOOL ok = CreateProcessW(wexe.c_str(), cmd.data(), nullptr, nullptr, TRUE, 0, nullptr, nullptr, &si, &pi);
+    CloseHandle(errWrite);
+    CHECK(ok != 0);
+
+    std::string errOut;
+    char buf[1024];
+    DWORD nread = 0;
+    while (ReadFile(errRead, buf, sizeof(buf), &nread, nullptr) && nread > 0) {
+        errOut.append(buf, nread);
+    }
+    CloseHandle(errRead);
+
+    WaitForSingleObject(pi.hProcess, INFINITE);
+    DWORD code = 0;
+    GetExitCodeProcess(pi.hProcess, &code);
+    CloseHandle(pi.hProcess);
+    CloseHandle(pi.hThread);
+    return SubprocResult{static_cast<int>(code), std::move(errOut)};
+}
+
+void runSpaceTests(bool isVm, const std::vector<uint8_t>& bc) {
+    YkSpace* s1 = yk_space_create();
+    YkSpace* s2 = yk_space_create();
+    CHECK(s1 != nullptr && s2 != nullptr);
+
+    registerAllTestNatives(s1, false);
+    registerAllTestNatives(s2, true);
+
+    if (isVm) {
+        char m1[64] = {0};
+        char m2[64] = {0};
+        CHECK(yk_space_load_bytecode(s1, bc.data(), bc.size(), m1, sizeof(m1)) == YK_OK);
+        CHECK(yk_space_load_bytecode(s2, bc.data(), bc.size(), m2, sizeof(m2)) == YK_OK);
+    } else {
+        CHECK(yk_space_load_module(s1, "host_mod") == YK_OK);
+        CHECK(yk_space_load_module(s2, "host_mod") == YK_OK);
+    }
+
+    // 1. 多空间顶层变量与原生表互不干扰
+    int32_t d1 = 5;
+    int32_t d2 = 10;
+    int32_t d3 = 1;
+    int32_t r1 = 0, r2 = 0, r3 = 0;
+    CHECK(yk_space_call(s1, "host_mod", "stepCounter", &d1, &r1) == YK_OK);
+    CHECK(yk_space_call(s2, "host_mod", "stepCounter", &d2, &r2) == YK_OK);
+    CHECK(yk_space_call(s1, "host_mod", "stepCounter", &d3, &r3) == YK_OK);
+    CHECK(r1 == 15 && r2 == 20 && r3 == 16);
+
+    struct {
+        int32_t a;
+        int32_t b;
+    } addArgs = {3, 4};
+    int32_t nat1 = 0, nat2 = 0;
+    CHECK(yk_space_call(s1, "host_mod", "computeNative", &addArgs, &nat1) == YK_OK);
+    CHECK(yk_space_call(s2, "host_mod", "computeNative", &addArgs, &nat2) == YK_OK);
+    CHECK(nat1 == 8 && nat2 == 13);
+
+    // 2. yk_bind struct 与 String 往返
+    struct {
+        int32_t x;
+        int32_t y;
+        int32_t scale;
+    } ptArgs = {2, 5, 3};
+    HostPoint ptRet{};
+    CHECK(yk_space_call(s1, "host_mod", "transformPoint", &ptArgs, &ptRet) == YK_OK);
+    CHECK(ptRet.x == 15 && ptRet.y == 6);
+
+    yk_space_enter(s1);
+    YkString* nameStr = yk_string_from_cstr(s1, "YaniKo");
+    yk_root_add(s1, nameStr);
+    struct {
+        YkString* name;
+        int32_t count;
+    } greetArgs = {nameStr, 7};
+    YkString* greetRet = nullptr;
+    CHECK(yk_space_call(s1, "host_mod", "roundtripText", &greetArgs, &greetRet) == YK_OK);
+    yk_root_remove(s1, nameStr);
+    yk_space_leave(s1);
+    CHECK(greetRet != nullptr);
+    CHECK(std::string(yk_string_data(greetRet)) == "hi YaniKo #7");
+
+    // 3. panic 拦截、panic_hook 调用栈与空间续用
+    CapturedPanic cap;
+    yk_space_set_panic_hook(s1, testPanicHook, &cap);
+    int32_t panicRet = 0;
+    CHECK(yk_space_call(s1, "host_mod", "triggerPanic", nullptr, &panicRet) == YK_ERR_PANIC);
+    CHECK(cap.message.find("division by zero") != std::string::npos);
+    CHECK(cap.frames.size() >= 2);
+    CHECK(cap.frames[0].find("boomHelper") != std::string::npos);
+    CHECK(cap.frames[1].find("triggerPanic") != std::string::npos);
+
+    int32_t postPanicArg = 2;
+    int32_t postPanicRet = 0;
+    CHECK(yk_space_call(s1, "host_mod", "stepCounter", &postPanicArg, &postPanicRet) == YK_OK);
+    CHECK(postPanicRet == 18);
+
+    // 4. @Native 内部重入 yk_space_call 并拦截 panic
+    int32_t reenterRet = 0;
+    CHECK(yk_space_call(s1, "host_mod", "triggerReenterPanic", nullptr, &reenterRet) == YK_OK);
+    CHECK(reenterRet == -777);
+
+    // 5. 缺失原生函数时加载失败且报缺名
+    YkSpace* badSp = yk_space_create();
+    yk_space_register_std_natives(badSp);
+    yk_space_register_native(badSp, "host.add_i32", yk_bind<&cppAdd>());
+    yk_space_register_native(badSp, "host.flip_point", yk_bind<&cppFlipPoint>());
+    // 故意漏注册 host.greet
+    yk_space_register_native(badSp, "host.call_yk_panic", yk_bind<&cppCallYkPanic>());
+    yk_space_register_native(badSp, "host.reenter_and_panic", yk_bind<&cppReenterAndPanic>());
+
+    if (isVm) {
+        char mn[64] = {0};
+        CHECK(yk_space_load_bytecode(badSp, bc.data(), bc.size(), mn, sizeof(mn)) == YK_ERR_NOT_FOUND);
+    } else {
+        CHECK(yk_space_load_module(badSp, "host_mod") == YK_ERR_NOT_FOUND);
+    }
+    CHECK(std::string(yk_space_last_error(badSp)).find("host.greet") != std::string::npos);
+
+    yk_space_destroy(badSp);
+    yk_space_destroy(s2);
+    yk_space_destroy(s1);
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+    yk_vm_install();
+    if (yk_register_module(&yk_module_host_mod) != YK_OK) {
+        std::cerr << "failed to register AOT host_mod\n";
+        return 1;
+    }
+
+    if (argc >= 2) {
+        std::string mode = argv[1];
+        if (mode == "--child-concurrent-space") {
+            YkSpace* sp = yk_space_create();
+            yk_space_enter(sp);
+            std::thread other([sp]() { yk_space_enter(sp); });
+            other.join();
+            yk_space_leave(sp);
+            yk_space_destroy(sp);
+            return 0;
+        }
+        if (mode == "--child-native-panic-aot") {
+            YkSpace* sp = yk_space_create();
+            registerAllTestNatives(sp);
+            CHECK(yk_space_load_module(sp, "host_mod") == YK_OK);
+            yk_space_call(sp, "host_mod", "triggerNativeAbort", nullptr, nullptr);
+            return 0;
+        }
+        if (mode == "--child-native-panic-vm") {
+            auto bc = compileHostModBytecode();
+            YkSpace* sp = yk_space_create();
+            registerAllTestNatives(sp);
+            char mn[64] = {0};
+            CHECK(yk_space_load_bytecode(sp, bc.data(), bc.size(), mn, sizeof(mn)) == YK_OK);
+            yk_space_call(sp, "host_mod", "triggerNativeAbort", nullptr, nullptr);
+            return 0;
+        }
+    }
+
+    auto bc = compileHostModBytecode();
+    runSpaceTests(false, bc);
+    runSpaceTests(true, bc);
+
+    // 子进程异常退出断言
+    SubprocResult conc = runSelfMode(argv[0], "--child-concurrent-space");
+    CHECK(conc.exitCode != 0);
+    CHECK(conc.stderrText.find("concurrently") != std::string::npos);
+
+    SubprocResult natAot = runSelfMode(argv[0], "--child-native-panic-aot");
+    CHECK(natAot.exitCode != 0);
+    CHECK(natAot.stderrText.find("panic inside native callback") != std::string::npos);
+
+    SubprocResult natVm = runSelfMode(argv[0], "--child-native-panic-vm");
+    CHECK(natVm.exitCode != 0);
+    CHECK(natVm.stderrText.find("panic inside native callback") != std::string::npos);
+
+    std::cout << "All Phase 4 host tests passed (AOT + VM)!\n";
+    return 0;
+}

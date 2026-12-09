@@ -217,6 +217,24 @@ if(NOT YK_IS_CROSS)
     target_include_directories(pure_aot_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
     target_link_libraries(pure_aot_test PRIVATE ykrt_core)
     yk_apply_common_flags(pure_aot_test)
+
+    set(HOST_MOD_C "${CMAKE_BINARY_DIR}/generated/host_mod.c")
+    add_custom_command(
+        OUTPUT "${HOST_MOD_C}"
+        COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_BINARY_DIR}/generated"
+        COMMAND yani build "${CMAKE_CURRENT_SOURCE_DIR}/tests/host/host_mod.yk" --aot --target "${YK_TARGET_ARCH}" --crt "${YK_CRT}" --out "${CMAKE_BINARY_DIR}/generated"
+        DEPENDS yani "${CMAKE_CURRENT_SOURCE_DIR}/tests/host/host_mod.yk"
+        COMMENT "Generating C11 for host_mod"
+        VERBATIM
+    )
+    add_executable(host_tests
+        tests/host/host_tests.cpp
+        "${HOST_MOD_C}"
+    )
+    target_include_directories(host_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
+    target_compile_definitions(host_tests PRIVATE "YK_HOST_MOD_PATH=\"${CMAKE_CURRENT_SOURCE_DIR}/tests/host/host_mod.yk\"")
+    target_link_libraries(host_tests PRIVATE ykc ykrt_vm ykrt_core)
+    yk_apply_common_flags(host_tests)
 endif()
 
 # 格式检查目标
@@ -235,5 +253,9 @@ if(NOT YK_IS_CROSS)
     add_test(
         NAME pure_aot_test
         COMMAND pure_aot_test
+    )
+    add_test(
+        NAME host_tests
+        COMMAND host_tests
     )
 endif()

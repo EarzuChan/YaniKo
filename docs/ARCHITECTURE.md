@@ -13,15 +13,17 @@ YaniKo（源文件后缀 `.yk`，命令行工具 `yani`）是一门面向 Window
 
 | 目录 | 职责 | 对外头文件 |
 | --- | --- | --- |
-| `ykrt/core/` | 运行时核心（C11）：空间、GC、模块注册、`YkClosure`、`@Native` 参数帧分发、`panic` 回卷。纯 AOT 宿主只需要它 | `runtime.h` |
-| `ykrt/vm/` | 字节码层（C11）：`.ykb` 加载与校验、解释器、热替换机制、`@Extern` 的解释器调用桩与回调蹦床池。链接时向 core 注册自己，不链接时 core 照常工作 | `runtime.h`（同一头文件，vm 部分可选） |
-| `ykc/` | 编译器（C++20）：解析、类型检查、Typed HIR 插件宿主、内联、单态化、字节码与 C11 生成 | `compiler.h`、`plugin.h` |
-| `ykdev/` | 开发期热更新编排（C++20）：可选的文件监视、后台调用 ykc 重编译、判定能否热替换、诊断报告，并在安全点调用 ykrt 完成替换 | `dev.h` |
-| `std/` | 核心标准库（`.yk` 源码）：集合、字符串、`Result<T, E>`、作用域函数、数学与基础 OS 绑定（不含特定 UI 框架逻辑） | — |
-| `cli/` | `yani.exe`（含 ykc + ykdev + ykrt；运行、构建、打包、`--watch`、加载插件）与 `yani-host.exe`（只含 ykrt 的最小壳，运行 `.ykb` 或链接 AOT 模块） | — |
-| `tests/` | 词法/语法、类型系统、GC、双模输出一致性、空间隔离、热替换与测试用编译器插件回归测试集 | — |
+| `ykrt/core/` | 运行时核心（C11）：空间（`space.c`）、GC 骨架与 `YkString`（`gc_string.c`）、Dragon4 统一数值格式化（`format.c`）、模块注册、`@Native` 按空间表与外部帧计数、`panic` 源码栈回卷与 `panic_hook`。纯 AOT 宿主只需要它 | `runtime.h`、`bind.hpp`（C++ 便利绑定） |
+| `ykrt/vm/` | 字节码层（C11）：`.ykb` 加载与校验（`ykb_loader.c`）、定长寄存器解释器与 VM 根扫描回调（`vm.c`）；后续扩展热替换机制与 `@Extern` 蹦床池。通过 `yk_vm_install` 向 core 注册，不链接时 core 照常工作 | `runtime.h`（同一头文件，`yk_vm_install` 可选） |
+| `ykc/` | 编译器（C++20）：基础类型布局（`common/`）、词法/语法/Typed HIR 检查与内置 `Prelude` 合并（`frontend/`）、共用 CFG LIR 降级（`lowering/`）、符号编码 + `.ykb` + C11 生成（`backend/`）；后续扩展 Typed HIR 插件宿主、内联、单态化 | `compiler.h`（后续 M5 补 `plugin.h`） |
+| `ykdev/`（M6） | 开发期热更新编排（C++20）：可选的文件监视、后台调用 ykc 重编译、判定能否热替换、诊断报告，并在安全点调用 ykrt 完成替换 | `dev.h`（M6） |
+| `std/` | 核心预置库与标准库（`.yk` 源码）：M1 起含内置合并的 `std/prelude/Prelude.yk`；后续 M4 补全集合、`Result<T, E>` 等完整标准库 | — |
+| `cli/` | `yani.exe`（`main.cpp` + `msvc_toolchain.cpp`，含 `ykc` + `ykrt_vm` + `ykrt_core`；`run` / `build` 与 MSVC 定位）、`yani-host.exe`（`host_main.c` 最小 `.ykb` 壳）与 `yani_host_main.obj`（纯 AOT 最小入口） | — |
+| `tests/` | 单元测试（`unit/`）、双模一致性 `.yk` 用例（`cases/`、`runner/`）、纯 AOT 仅链 `ykrt_core` 测试（`pure_aot/`）、C11 头文件检查（`c_header_check.c`）与宿主多空间/`@Native`/`yk_bind`/`panic` 测试（`host/`） | — |
 
-所有对外头文件位于 `include/yaniko/`。
+所有对外头文件位于 `include/yaniko/`（当前含纯 C11 `runtime.h`、`compiler.h` 及叠加在 `runtime.h` 之上的 C++20 仅头文件模板 `bind.hpp`）。
+
+构建目标（`CMakeLists.txt` + `CMakePresets.json` 含 `x64-debug`、`x64-release`、`arm64-debug`、`arm64-release`）：`ykrt_core`、`ykrt_vm`、`ykc`、`yani`、`yani_host`、`yani_host_main`、`c_header_check`、`yk_tests`、`pure_aot_test`、`host_tests` 与 `format-check`。
 
 ```mermaid
 flowchart LR

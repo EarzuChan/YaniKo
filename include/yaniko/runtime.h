@@ -93,8 +93,18 @@ typedef struct YkFrame {
     void** roots;
 } YkFrame;
 
+/* panic 钩子收到的源码级栈帧条目 */
+typedef struct YkStackFrameInfo {
+    const char* func_name;
+    const char* file;
+    int32_t line;
+} YkStackFrameInfo;
+
+typedef void (*YkPanicHookFn)(YkSpace* space, const char* message, const YkStackFrameInfo* frames, uint32_t frame_count, void* user_data);
+
 typedef void (*YkModuleInitFn)(YkSpace* space, void* globals);
 typedef void (*YkAotFuncFn)(YkSpace* space, void* args, void* ret);
+typedef void (*YkNativeFn)(YkSpace* space, void* args, void* ret);
 
 typedef struct YkExportFuncDesc {
     const char* name;
@@ -114,6 +124,8 @@ typedef struct YkModuleDesc {
     const YkExportFuncDesc* funcs;
     uint32_t global_ref_count;
     const uint32_t* global_ref_offsets;
+    uint32_t native_count;
+    const char* const* native_names;
 } YkModuleDesc;
 
 /* 空间生命周期与进入/离开 */
@@ -123,12 +135,19 @@ YkSpace* yk_current_space(void);
 void yk_space_enter(YkSpace* space);
 void yk_space_leave(YkSpace* space);
 const char* yk_space_last_error(const YkSpace* space);
+void yk_space_set_panic_hook(YkSpace* space, YkPanicHookFn hook, void* user_data);
 
-/* 模块注册、加载与调用 */
+/* 原生函数注册与调用 */
+YkStatus yk_space_register_native(YkSpace* space, const char* name, YkNativeFn fn);
+YkStatus yk_space_register_std_natives(YkSpace* space);
+YkNativeFn yk_space_resolve_native(YkSpace* space, const char* name);
+
+/* 模块注册、加载与宿主调用 */
 YkStatus yk_register_module(const YkModuleDesc* desc);
 YkStatus yk_space_load_module(YkSpace* space, const char* module_name);
 YkStatus yk_space_load_bytecode(YkSpace* space, const uint8_t* data, size_t size, char* out_module_name, size_t out_name_cap);
 YkStatus yk_space_call_main(YkSpace* space, const char* module_name, int32_t* out_exit_code);
+YkStatus yk_space_call(YkSpace* space, const char* module_name, const char* func_name, void* args, void* ret);
 
 /* GC 骨架与显式根接口 */
 void* yk_alloc(YkSpace* space, const YkTypeDesc* type_desc, size_t size);
@@ -177,8 +196,10 @@ uint32_t yk_char_add_i32(YkSpace* space, uint32_t ch, int32_t delta);
 uint32_t yk_char_sub_i32(YkSpace* space, uint32_t ch, int32_t delta);
 void yk_bounds_check(YkSpace* space, int32_t index, uint32_t size);
 
-/* AOT 运行时辅助接口 */
+/* AOT 与 VM 共同使用的运行时辅助接口 */
 void* yk_space_module_globals(YkSpace* space, uint32_t slot_id);
+void yk_space_call_native(YkSpace* space, uint32_t slot_id, uint32_t native_idx, void* args, void* ret);
+void yk_call_native(YkSpace* space, YkNativeFn fn, void* args, void* ret);
 void yk_frame_push(YkSpace* space, YkFrame* frame);
 void yk_frame_pop(YkSpace* space, YkFrame* frame);
 #if defined(__cplusplus)
@@ -187,16 +208,6 @@ void yk_frame_pop(YkSpace* space, YkFrame* frame);
 _Noreturn
 #endif
 void yk_panic(YkSpace* space, const char* message);
-
-/* 三期 prelude 内部运行时输出/panic 过渡桥，四期切至 @Native("yk.*") 后清除 */
-void yk_print_str(const YkString* str);
-void yk_println_str(const YkString* str);
-#if defined(__cplusplus)
-[[noreturn]]
-#else
-_Noreturn
-#endif
-void yk_panic_str(YkSpace* space, const YkString* message);
 
 /* 可选 VM 模块挂载入口（由 ykrt_vm 实现，纯 AOT 宿主不调用也不链接） */
 void yk_vm_install(void);
