@@ -11,7 +11,7 @@
 | 类别 | 内容 |
 | --- | --- |
 | **保留** | `fun` / `val` / `var`；`class`、`data class`、`interface`（含默认方法）、`sealed interface`、`fun interface`、`object` 与对象表达式 `object : I { }`；主构造、次构造 `constructor`、`init`、`lateinit`；类委托与属性委托 `by`；扩展函数/属性；带接收器的函数类型、尾随 Lambda、`it`；`inline` / `noinline` / `crossinline` 与内联 Lambda 的非局部返回；标签 `break@` / `continue@` / `return@`；具名/默认参数、`vararg` 与展开 `*`、`infix fun`；`if` / `when` 表达式、`when (val x = ...)`；`is` / `as` / `as?` 与智能转换（含局部 `var`）；`?.` / `?:` / `!!`；解构声明；区间 `..` / `..<` / `until` / `downTo` / `step`；位运算中缀函数 `and` / `or` / `xor` / `inv()` / `shl` / `shr` / `ushr`；`++` / `--`；字符串模板与原始字符串；`operator fun`、`const val`、`typealias`、`annotation class`、`@DslMarker`、`@PublishedApi`、`this@Label`；基础类型名（`Int`、`Long`、`Double`、`Boolean`、`String`、`Unit`、`Nothing`……）与字面量规则；`listOf` / `mutableListOf` / `mapOf` 等集合 API 与 `use { }`；无父类型的匿名对象 `object { ... }`；局部类型声明 |
-| **改动** | `Char` 是 4 字节 Unicode 标量值（Kotlin 为 UTF-16 码元）；窄整数运算各自封闭（`Byte + Byte -> Byte`，Kotlin 升格为 `Int`）；`String` 内部为 UTF-8 且不支持 `s[i]`；标识符只允许 ASCII（Kotlin 允许 Unicode）；`enum` 不带 `class` 且支持带负载变体；伴生写 `companion { }`；用 `namespace` 代替 `package`；默认可见性是 `internal`；`++` / `--` 只能作语句；嵌套可空合并；`?.` / `?:` / `!!` 同样作用于 `Result`；`Any` 改为 `AnyRef` 且只包含引用类型（值类型需显式 `Box(x)`），`T : AnyRef` 表示“引用类型”而非 Kotlin `T : Any` 的“非空”；struct 与 `enum` 默认逐字段相等；`sealed` 只能修饰接口；泛型全单态化，`x is T` 直接可用，不需要 `reified` |
+| **改动** | `Char` 是 4 字节 Unicode 标量值（Kotlin 为 UTF-16 码元）；窄整数运算各自封闭（`Byte + Byte -> Byte`，Kotlin 升格为 `Int`）；`String` 内部为 UTF-8 且不支持 `s[i]`；标识符只允许 ASCII（Kotlin 允许 Unicode）；`enum` 不带 `class` 且支持带负载变体；伴生写 `companion { }`；用 `namespace` 代替 `package`；默认可见性是 `internal`；`++` / `--` 只能作语句；嵌套可空合并；`?.` / `?:` / `!!` 同样作用于 `Result`；`Any` 改为 `AnyRef` 且只包含引用类型（值类型需显式 `Box(x)`），`T : AnyRef` 表示“引用类型”而非 Kotlin `T : Any` 的“非空”；struct 与 `enum` 默认逐字段相等；自定义 `equals` 的参数为本类型而非 `Any?`，且不写 `override`；`sealed` 只能修饰接口；泛型全单态化，`x is T` 直接可用，不需要 `reified` |
 | **新增** | 值类型 `struct` / `data struct`、`mutating fun`、定长数组 `InlineArray<T, N>`、指针宽度整数 `NInt` / `NUInt`、后缀错误传播 `expr?`、`defer`、`AnyValue` 约束、`Box` 与 `toAny()`、内置属性 `@Native` / `@Extern` / `@Align` |
 | **删除** | 类继承（`open` / `abstract` / `super` / `protected`）、`sealed class`、`try` / `catch` / `throw` / `finally`、`reified`、型变 `in` / `out` / 星投影、协程 `suspend`、反射（`::class`、`KProperty`、`::x.isInitialized`）、`inner` 类、`Array<T>` / `IntArray` 等数组类（用 `ArrayList` 或 `InlineArray`）、反引号标识符 |
 
@@ -202,7 +202,7 @@ class Counter(val name: String, start: Int = 0) : Clickable, Logger by ConsoleLo
 - 属性可自定义 `get()` / `set(value)`，访问器中用 `field` 访问幕后字段；访问器可单独加可见性。
 - 实现接口成员必须写 `override`。
 - 可嵌套声明类型（只作命名作用域，没有 `inner`）。
-- **相等**：未定义 `equals` 时，`==` 等同 `===`（引用相等），默认 `toString()` 为 `类名@地址`。`===` / `!==` 只能用于引用类型。
+- **相等**：未定义 `equals` 时，`==` 等同 `===`（引用相等），默认 `toString()` 为 `类名@身份哈希`（身份哈希的小写十六进制，与 Kotlin 一致；不是对象地址，同一程序在解释与 AOT 下输出一致）。自定义相等写 `fun equals(other: Foo): Boolean`（参数为本类型，不写 `override`）；静态类型为 `AnyRef` 或接口时按运行期类型分派：类型不同为 `false`，相同则调用该类型的 `equals`，`hashCode` 同理。`===` / `!==` 只能用于引用类型。
 - `data class`：自动生成按主构造参数比较的 `equals`、`hashCode`、`toString`，以及 `copy`、`componentN`，主构造参数必须都是 `val` / `var`。
 
 ### 4.5 `interface`
@@ -224,7 +224,7 @@ fun interface OnClick { fun invoke(x: Int, y: Int) }
 
 ### 4.6 `object`、`companion` 与对象表达式
 
-- `object Config : Loader { ... }`：单例，每个空间一个实例，在该空间首次访问前初始化。
+- `object Config : Loader { ... }`：单例，每个空间一个实例，在该空间首次访问前初始化。初始化过程中 `panic` 后，此单例在该空间内永久失败，之后每次访问都 `panic`；初始化期间（直接或间接）再次访问自身时 `panic`（循环初始化）。`companion` 同理。
 - `companion { ... }` 或 `companion : Factory<Foo> { ... }`：写在类型体内，成员通过类型名访问（`Foo.create()`）。每个类型最多一个。
 - **对象表达式**：`val l = object : Listener, Closeable { override fun onClick() { ... } ... }`，现场创建一个实现接口的匿名对象（引用类型）。表达式的类型是它实现的接口（实现多个时，以期望类型为准）。可捕获外层变量，规则同 Lambda。
 - **无父类型的匿名对象**：`val p = object { val x = 1; val y = 2 }`，隐式父类型为 `AnyRef`。具体类型（能访问 `p.x`）只在局部变量与 `private` 声明中保留；经非 `private` 的函数或属性传出时退化为 `AnyRef`。

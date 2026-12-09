@@ -49,10 +49,11 @@
 - 双模一致性测试套件全过（同一批 `.yk` 用例在 `yani run` 与 `yani run --aot` 下标准输出与退出码完全一致）。
 - 测试宿主注册的原生函数（含标量、`struct` 参数与返回值）在双模下均被正确调用；故意触发的 `panic` 在双模下都能被宿主拦截并拿到调用栈。
 - 只链接 ykrt-core 的纯 AOT 测试程序可运行；同一进程内两个空间各自的顶层变量互不干扰（`object` 单例属于 M2）。
+- M1 关闭（M2 开启）时 `batch2` 封存，此后的新决策写入 `batch3`。
 
 ---
 
-## M2：堆内存、Shadow Stack GC 与双模混跑
+## M2：堆内存、Shadow Stack GC 与双模混跑：进行中
 
 目标：补齐引用类型、空安全体系与自动内存回收，实现解释器与 AOT 机器码同进程双向闭包互调。
 
@@ -60,7 +61,7 @@
 
 - `class`、`data class` / `data struct`（自动生成 `copy`/`componentN` 等）与解构声明、`AnyRef` 与所有类型的默认 `toString`/`hashCode`/`equals`、无父类型匿名对象与局部类型、`enum`（含带负载变体与 `when` 穷尽检查）、单例 `object`、`companion` 与对象表达式 `object : I { }`、次构造函数 `constructor`、`sealed interface` 与 `fun interface`（Lambda 转换）。
 - 严格可空类型 `T?`（值类型内联标志位布局与引用类型空指针布局）及 `?.`、`?:`、`!!`、后缀 `?`（针对 `T?` 的提前返回）、`is` / `as` / `as?` 与智能转换（含局部 `var`）、`lateinit`。
-- 函数类型、Lambda 表达式与上下文变量捕获、`return@label`、统一 `YkClosure` 双向蹦床。
+- 函数类型、Lambda 表达式（含 `it`、参数解构、尾随 Lambda）与上下文变量捕获、`return@label`、统一 `YkClosure` 双向蹦床。
 - 在 M1 的 GC 骨架上换上回收器：每个空间独立、空间内单线程、不移动对象的 Shadow Stack 精确标记-清除 GC，宿主显式触发接口、显式根 API 与原生 Finalizer 兜底。
 
 验收：
@@ -96,7 +97,7 @@
 
 范围：
 
-- 具名参数、默认参数、`vararg` 与展开 `*`、用户 `infix fun` 与标准库 `until`/`downTo`/`step`/`to`、尾随 Lambda、带接收器的函数类型（`Scope.() -> T`）。
+- 具名参数、默认参数、`vararg` 与展开 `*`、用户 `infix fun` 与标准库 `until`/`downTo`/`step`/`to`、带接收器的函数类型（`Scope.() -> T`）。
 - 顶层与类/接口内部成员扩展函数、扩展属性（支持双接收器作用域解析）；`annotation class` 声明与内置 `@DslMarker`。
 - `inline` / `noinline` / `crossinline` 与内联 Lambda 的非局部返回、`@PublishedApi`；`interface`（含默认方法）、类委托（`by`）、属性委托（`by`）、运算符重载（白名单见 LANG.md）。
 - 编译期全单态化真泛型（支持接口约束与 `AnyRef` / `AnyValue` 约束、`Box`、`toAny()`）及 `std/` 核心：`Result<T, E>`（与 `T?` 共用 `?.` / `?:` / `!!` / 后缀 `?`）、`Pair`、Kotlin 式集合（`List` / `MutableList` / `ArrayList`、`Map` / `MutableMap` / `HashMap`、`Set`，以及 `listOf` / `mutableListOf` / `mapOf` 等）、迭代器协议（`listOf` / `mapOf` / `setOf` / `mutableMapOf` 等按插入顺序遍历，`HashMap` / `HashSet` 顺序不保证）、作用域函数（`let` / `apply` / `also` / `run` / `with`）与 `use { }`；并由标准库泛型 `<T> fun print(x: T)` / `println(x: T)` 替代编译器前端 `TypeChecker::checkBuiltinPrint` 的按名字特判。
