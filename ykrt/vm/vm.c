@@ -246,7 +246,6 @@ static YkVmValue exec_vm_func(YkSpace* space, YkVmSpaceState* st, YkVmLoadedModu
         default:
             frame.line = lookup_line(fn, pc);
             yk_panic(space, "illegal VM opcode");
-            break;
         }
     }
 

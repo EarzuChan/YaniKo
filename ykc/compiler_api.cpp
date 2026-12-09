@@ -1,6 +1,7 @@
 #include "yaniko/compiler.h"
 
 #include "backend/bytecode_emitter.hpp"
+#include "backend/c11_emitter.hpp"
 #include "common/diagnostic.hpp"
 #include "frontend/lexer.hpp"
 #include "frontend/parser.hpp"
@@ -66,9 +67,10 @@ YkCompileResult* yk_compile(const YkCompileOptions* options) {
             res->outputBytes = yk::emitBytecode(lir);
             res->succeeded = 1;
         } else {
-            res->diags.push_back(yk::Diagnostic{filePath, 1, 1, true, "C11 backend is not implemented yet"});
-            res->cDiags.push_back(YkDiagnostic{res->diags.back().file.c_str(), 1, 1, 1, res->diags.back().message.c_str()});
-            res->succeeded = 0;
+            auto c11 = yk::emitC11(lir);
+            res->outputBytes.assign(c11.cSource.begin(), c11.cSource.end());
+            res->moduleSymbol = std::move(c11.moduleSymbol);
+            res->succeeded = 1;
         }
     } catch (const std::exception& ex) {
         res->diags.push_back(yk::Diagnostic{"<compiler>", 1, 1, true, std::string("internal compiler error: ") + ex.what()});

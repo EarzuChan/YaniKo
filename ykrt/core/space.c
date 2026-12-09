@@ -102,12 +102,10 @@ YkSpace* yk_current_space(void) {
 void yk_space_enter(YkSpace* space) {
     if (space == NULL) {
         yk_panic(NULL, "cannot enter NULL space");
-        return;
     }
     uint32_t tid = (uint32_t)GetCurrentThreadId();
     if (space->enter_depth > 0 && space->owner_thread_id != tid) {
         yk_panic(NULL, "space cannot be entered concurrently by multiple threads");
-        return;
     }
     space->owner_thread_id = tid;
     ++space->enter_depth;
@@ -403,7 +401,7 @@ void yk_frame_pop(YkSpace* space, YkFrame* frame) {
     space->top_frame = frame->prev;
 }
 
-void yk_panic(YkSpace* space, const char* message) {
+_Noreturn void yk_panic(YkSpace* space, const char* message) {
     const char* msg = (message != NULL) ? message : "unknown panic";
     fprintf(stderr, "panic: %s\n", msg);
     if (space != NULL) {

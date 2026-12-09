@@ -7,6 +7,7 @@
 
 int main(int argc, char** argv) {
     std::filesystem::path yaniExe;
+    std::filesystem::path yaniHostExe;
     std::filesystem::path casesDir;
     bool runAot = false;
 
@@ -14,6 +15,8 @@ int main(int argc, char** argv) {
         std::string arg = argv[i];
         if (arg == "--yani" && i + 1 < argc) {
             yaniExe = argv[++i];
+        } else if (arg == "--yani-host" && i + 1 < argc) {
+            yaniHostExe = argv[++i];
         } else if (arg == "--cases" && i + 1 < argc) {
             casesDir = argv[++i];
         } else if (arg == "--aot") {
@@ -35,15 +38,22 @@ int main(int argc, char** argv) {
     }
 
     yk::test::CaseRunnerStats caseStats;
+    bool smokeOk = true;
     if (!yaniExe.empty() && !casesDir.empty()) {
         caseStats = yk::test::runDualModeCases(yaniExe, casesDir, runAot);
+        if (runAot) {
+            smokeOk = yk::test::runBuildAndHostSmoke(yaniExe, yaniHostExe, casesDir);
+        }
     }
 
     std::cout << "\nSummary: unit " << unitPassed << "/" << (unitPassed + unitFailed) << " passed";
     if (caseStats.total > 0) {
         std::cout << ", cases " << caseStats.passed << "/" << caseStats.total << " passed" << (runAot ? " (VM + AOT)" : " (VM)");
     }
+    if (!smokeOk) {
+        std::cout << ", smoke FAILED";
+    }
     std::cout << "\n";
 
-    return (unitFailed == 0 && caseStats.failed == 0) ? 0 : 1;
+    return (unitFailed == 0 && caseStats.failed == 0 && smokeOk) ? 0 : 1;
 }

@@ -83,6 +83,11 @@ YkStatus yk_space_call_main(YkSpace* space, const char* module_name, int32_t* ou
 void* yk_space_module_globals(YkSpace* space, uint32_t slot_id);
 void yk_frame_push(YkSpace* space, YkFrame* frame);
 void yk_frame_pop(YkSpace* space, YkFrame* frame);
+#if defined(__cplusplus)
+[[noreturn]]
+#else
+_Noreturn
+#endif
 void yk_panic(YkSpace* space, const char* message);
 
 /* 一二期临时内建 println(Int) 辅助，三期将替换为 std/prelude + @Native("yk.println") */
