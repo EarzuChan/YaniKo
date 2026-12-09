@@ -11,7 +11,7 @@
 | 类别 | 内容 |
 | --- | --- |
 | **保留** | `fun` / `val` / `var`；`class`、`data class`、`interface`（含默认方法）、`sealed interface`、`fun interface`、`object` 与对象表达式 `object : I { }`；主构造、次构造 `constructor`、`init`、`lateinit`；类委托与属性委托 `by`；扩展函数/属性；带接收器的函数类型、尾随 Lambda、`it`；`inline` / `noinline` / `crossinline` 与内联 Lambda 的非局部返回；标签 `break@` / `continue@` / `return@`；具名/默认参数、`vararg` 与展开 `*`、`infix fun`；`if` / `when` 表达式、`when (val x = ...)`；`is` / `as` / `as?` 与智能转换（含局部 `var`）；`?.` / `?:` / `!!`；解构声明；区间 `..` / `..<` / `until` / `downTo` / `step`；位运算中缀函数 `and` / `or` / `xor` / `inv()` / `shl` / `shr` / `ushr`；`++` / `--`；字符串模板与原始字符串；`operator fun`、`const val`、`typealias`、`annotation class`、`@DslMarker`、`@PublishedApi`、`this@Label`；基础类型名（`Int`、`Long`、`Double`、`Boolean`、`String`、`Unit`、`Nothing`……）与字面量规则；`listOf` / `mutableListOf` / `mapOf` 等集合 API 与 `use { }`；无父类型的匿名对象 `object { ... }`；局部类型声明 |
-| **改动** | `Char` 是 4 字节 Unicode 标量值（Kotlin 为 UTF-16 码元）；窄整数运算各自封闭（`Byte + Byte -> Byte`，Kotlin 升格为 `Int`）；`String` 内部为 UTF-8 且不支持 `s[i]`；标识符只允许 ASCII（Kotlin 允许 Unicode）；`enum` 不带 `class` 且支持带负载变体；伴生写 `companion { }`；用 `namespace` 代替 `package`；默认可见性是 `internal`；`++` / `--` 只能作语句；嵌套可空合并；`?.` / `?:` / `!!` 同样作用于 `Result`；`Any` 改为 `AnyRef` 且只包含引用类型（值类型需显式 `Box(x)`），`T : AnyRef` 表示“引用类型”而非 Kotlin `T : Any` 的“非空”；struct 与 `enum` 默认逐字段相等；自定义 `equals` 的参数为本类型而非 `Any?`，且不写 `override`；`sealed` 只能修饰接口；泛型全单态化，`x is T` 直接可用，不需要 `reified` |
+| **改动** | `Char` 是 4 字节 Unicode 标量值（Kotlin 为 UTF-16 码元）；窄整数运算各自封闭（`Byte + Byte -> Byte`，Kotlin 升格为 `Int`）；`String` 内部为 UTF-8 且不支持 `s[i]`；标识符只允许 ASCII（Kotlin 允许 Unicode）；`enum` 不带 `class` 且支持带负载变体；伴生写 `companion { }`；用 `namespace` 代替 `package`；默认可见性是 `internal`；`++` / `--` 只能作语句；嵌套可空合并；`?.` / `?:` / `!!` 同样作用于 `Result`；`Any` 改为 `AnyRef` 且只包含引用类型（值类型需显式 `Box(x)`），`T : AnyRef` 表示“引用类型”而非 Kotlin `T : Any` 的“非空”；struct 与 `enum` 默认逐字段相等；自定义 `equals` 的参数为本类型而非 `Any?`，且不写 `override`；闭包（含函数引用）一律按引用身份判等，`::foo == ::foo` 为 `false`；`sealed` 只能修饰接口；泛型全单态化，`x is T` 直接可用，不需要 `reified` |
 | **新增** | 值类型 `struct` / `data struct`、`mutating fun`、定长数组 `InlineArray<T, N>`、指针宽度整数 `NInt` / `NUInt`、后缀错误传播 `expr?`、`defer`、`AnyValue` 约束、`Box` 与 `toAny()`、内置属性 `@Native` / `@Extern` / `@Align` |
 | **删除** | 类继承（`open` / `abstract` / `super` / `protected`）、`sealed class`、`try` / `catch` / `throw` / `finally`、`reified`、型变 `in` / `out` / 星投影、协程 `suspend`、反射（`::class`、`KProperty`、`::x.isInitialized`）、`inner` 类、`Array<T>` / `IntArray` 等数组类（用 `ArrayList` 或 `InlineArray`）、反引号标识符 |
 
@@ -100,6 +100,7 @@
 - `T?` 表示可能为 `null`。引用类型的 `T?` 就是可空指针；值类型的 `T?` 布局为 `{ T value; Boolean has }`。
 - 嵌套可空合并：`T??` 等同 `T?`，泛型参数本身可空时也一样。
 - `?.`、`?:`、`!!`、后缀 `?` 的含义见 [7.1](#71-可空与-result-的统一运算)。
+- 值类型可空左值上的安全调用：`var s: Vec2?` 时 `s?.scale(2f)`（`mutating fun`）展开为“非空则取出、修改并写回”；接收者不是可写左值时编译报错。
 - **智能转换**：在 `if (x != null)`、`x is T`、`when` 分支等判定之后自动收窄类型。适用于：局部 `val`、函数参数、本模块内无自定义 `get()` 的 `val` 属性，以及在判定与使用之间未被修改、且未被会修改它的 Lambda 捕获的局部 `var`（与 Kotlin 规则一致）。
 
 ### 3.4 内存布局
@@ -131,7 +132,7 @@
 
 - `val` 不可重新赋值，`var` 可以。局部变量可省略类型（由初始值推断）。
 - `const val MAX_SIZE = 42`：编译期常量，只能放在顶层、`object` 或 `companion` 里，类型限于基础类型和 `String`。
-- `lateinit var view: View`：只能用于非空引用类型的 `var`（成员、顶层或局部），初始化前读取 `panic`。
+- `lateinit var view: View`：只能用于非空引用类型的 `var`（`class` 属性、顶层或局部；不能用于 `struct` 字段），初始化前读取 `panic("lateinit property 'view' has not been initialized")`。
 - 顶层 `val` / `var` 在空间加载该模块时初始化，每个空间各一份：同一模块内按文件路径字典序、文件内按声明顺序。
 
 ### 4.2 函数
@@ -248,6 +249,7 @@ enum Result<T, E> {
 - **构造**：`Color.Red`、`Result.Ok(1)`。期望类型已知时（赋值、返回、传参、`when` 分支）可省略枚举名，写 `Red`、`Ok(1)`；此时同名的变体优先于其他同名符号。
 - **判别与取值**：`x is Ok`，或在 `when (x)` 分支中直接写变体名；之后 `x` 智能转换为该变体，可直接访问 `x.value`。
 - **相等**：默认按变体标签和负载逐字段比较（见 [3.6](#36-anyrefanyvalue-与装箱)）。
+- **默认 `toString` 与内建成员**：无负载变体输出变体名（`Red`），带负载变体按 data 格式输出（`Ok(value=1)`）。每个变体自带 `name: String`（变体名）与 `ordinal: Int`（声明序号，从 0 开始）；`entries` 由标准库在集合类型就位后提供。
 - 直接或间接递归包含自身的 `enum` 编译报错，需要递归结构时改用 `sealed interface` + `class`。
 
 ### 4.8 其他声明
@@ -269,7 +271,7 @@ enum Result<T, E> {
   - 标签：`outer@ for (...) { ... break@outer }`；`break` / `continue` 不带标签时作用于最内层循环。
 - **区间**：`a..b` 为闭区间，`a..<b` 为半开区间；标准库提供中缀函数 `until`（同 `..<`）、`downTo`、`step`，如 `for (i in 10 downTo 0 step 2)`。
 - **自增自减**：`i++`、`i--`（也可写 `++i`、`--i`，含义相同）等价于 `i += 1` / `i -= 1`，可用于任何可写左值（如 `list[i].count++`）。**只能作语句**，不能出现在表达式中（`val a = i++` 编译报错）。自定义类型通过 `operator fun inc()` / `dec()` 支持。
-- **类型判定**：`is` / `!is`；`as` 转换失败 `panic`，`as?` 失败得 `null`。
+- **类型判定**：`is` / `!is`；`as` 转换失败 `panic("cannot cast 'X' to 'Y'")`，`as?` 失败得 `null`。两侧静态上可证明不相干时编译报错（与 `==` / `===` 规则一致），如具体 `class` 与它未实现的接口、`AnyRef` 与值类型（值类型需经 `Box`）。函数类型暂不能用于 `is` / `as`（随泛型再定）。
 - **`in` / `!in`**：调用 `contains`。
 - **求值顺序**：操作数、函数实参、字符串模板中的表达式、复合赋值的左右两侧，一律从左到右求值，每个只求值一次（与 Kotlin 一致）。
 
@@ -325,8 +327,11 @@ enum Result<T, E> {
   - 传给 `inline` 函数的 Lambda（未标 `noinline` / `crossinline`）中，裸 `return` 退出外层函数（非局部返回）。
   - 其他 Lambda 中，裸 `return` 编译报错。
   - 任何 Lambda 都可用 `return@label` 只退出 Lambda 自身；隐式标签是接收该 Lambda 的函数名（如 `return@forEach`），也可显式写 `label@ { ... }`。
-- **捕获**：按引用共享外层变量（与 Kotlin 一致）。非内联 Lambda 捕获且会修改的 `var` 由编译器放到堆上。
-- **函数引用**：`::topLevel`、`Type::method`（第一个参数为接收者）、`obj::method`（绑定接收者）；重载由期望类型决定。
+- **捕获**：按引用共享外层变量（与 Kotlin 一致）。非内联 Lambda 捕获且会修改的 `var` 由编译器放到堆上。循环体内声明的变量与 `for` 循环变量每轮迭代都是新绑定。
+- **struct 的 `this`**：`mutating fun` 中的 Lambda、局部函数、局部类或匿名对象捕获 `this` 编译报错；普通方法中捕获的是 `this` 的副本（与 Swift 一致）。
+- **函数引用**：`::topLevel`、`Type::method`（第一个参数为接收者）、`obj::method`（绑定接收者；struct 接收者绑定其副本）；重载由期望类型决定。`mutating fun` 不能被引用。
+- **转换为 `fun interface`**：只有 Lambda 字面量与函数引用可在期望类型为 `fun interface` 时自动转换；函数类型的变量不自动转换。
+- **相等与字符串**：闭包是引用类型，一律按引用身份判等（函数引用也不做结构相等），默认 `toString()` 为 `<lambda>@身份哈希`。
 - **接收器与 DSL**：
   - 带接收器的 Lambda 内可省略 `this`。嵌套时，内层接收器优先，外层用 `this@Label` 访问；`Label` 是类型名或函数名。
   - 被同一个 `@DslMarker` 注解（`@DslMarker annotation class UiDsl`）标记的接收器类型，在嵌套 Lambda 中不能隐式访问外层的同类接收器，必须写 `this@Outer`。
@@ -354,6 +359,7 @@ enum Result<T, E> {
 ### 7.2 `panic`
 
 - **触发**：`panic(msg)`（类型为 `Nothing`）、`!!` 失败、`lateinit` 未初始化、`InlineArray` 或集合越界、整数除以 0、`as` 失败、调用栈溢出。
+- **固定文案**（双模逐字一致）：`!!` 失败为 `null assertion failed`；`as` 失败为 `cannot cast 'X' to 'Y'`（`X` 为运行期类型名，`Y` 为目标类型名）；`lateinit` 未初始化为 `lateinit property 'x' has not been initialized`。
 - **行为**：
   1. 打印源码级调用栈，并调用宿主注册的 `panic_hook`。
   2. 回卷到最近一次由宿主通过 `runtime.h` 发起的调用入口，这次调用返回 `YK_ERR_PANIC`。
