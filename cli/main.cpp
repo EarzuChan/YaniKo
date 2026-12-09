@@ -1,5 +1,8 @@
+#include "msvc_toolchain.hpp"
 #include "yaniko/compiler.h"
 #include "yaniko/runtime.h"
+
+#include <windows.h>
 
 #include <cctype>
 #include <cstdint>
@@ -16,8 +19,19 @@ constexpr int EXIT_USAGE_OR_IO = 100;
 constexpr int EXIT_COMPILE_FAIL = 101;
 constexpr int EXIT_PANIC = 102;
 
+struct ScopeTempDir {
+    std::filesystem::path dir;
+    ~ScopeTempDir() {
+        if (!dir.empty()) {
+            std::error_code ec;
+            std::filesystem::remove_all(dir, ec);
+        }
+    }
+};
+
 std::string sanitizeModuleName(const std::filesystem::path& p) {
-    std::string stem = p.stem().u8string().empty() ? "main" : std::string(reinterpret_cast<const char*>(p.stem().u8string().data()), p.stem().u8string().size());
+    auto u8 = p.stem().u8string();
+    std::string stem(reinterpret_cast<const char*>(u8.data()), u8.size());
     std::string out;
     for (unsigned char ch : stem) {
         if (std::isalnum(ch) != 0) {
@@ -44,20 +58,107 @@ bool readFileBytes(const std::filesystem::path& path, std::string& out, std::str
     return true;
 }
 
-void printUsage() {
-    std::cerr << "Usage:\n"
-              << "  yani run <file.yk>\n";
+bool writeFileBytes(const std::filesystem::path& path, const void* data, size_t size, std::string& err) {
+    std::error_code ec;
+    if (path.has_parent_path()) {
+        std::filesystem::create_directories(path.parent_path(), ec);
+    }
+    std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
+    if (!ofs) {
+        err = "cannot write file: " + path.string();
+        return false;
+    }
+    if (size > 0) {
+        ofs.write(reinterpret_cast<const char*>(data), static_cast<std::streamsize>(size));
+    }
+    if (!ofs) {
+        err = "failed writing file: " + path.string();
+        return false;
+    }
+    return true;
 }
 
-int cmdRun(const std::string& fileArg) {
-    std::filesystem::path filePath(fileArg);
-    std::string source;
-    std::string ioErr;
-    if (!readFileBytes(filePath, source, ioErr)) {
-        std::cerr << "error: " << ioErr << "\n";
-        return EXIT_USAGE_OR_IO;
+std::filesystem::path getExecutableDir() {
+    wchar_t buf[MAX_PATH * 4];
+    DWORD len = GetModuleFileNameW(nullptr, buf, static_cast<DWORD>(std::size(buf)));
+    if (len == 0) {
+        return std::filesystem::current_path();
+    }
+    return std::filesystem::path(std::wstring(buf, len)).parent_path();
+}
+
+struct SdkPaths {
+    std::filesystem::path includeDir;
+    std::filesystem::path ykrtCoreLib;
+    std::filesystem::path hostMainObj;
+    std::filesystem::path cacheDir;
+};
+
+bool locateSdkPaths(SdkPaths& out, std::string& err) {
+    std::filesystem::path exeDir = getExecutableDir();
+    out.cacheDir = exeDir / ".yani_cache";
+
+    std::vector<std::filesystem::path> incCandidates = {
+        exeDir / "include",
+        exeDir.parent_path() / "include",
+    };
+#ifdef YK_DEFAULT_INCLUDE_DIR
+    incCandidates.emplace_back(YK_DEFAULT_INCLUDE_DIR);
+#endif
+    for (const auto& c : incCandidates) {
+        if (std::filesystem::exists(c / "yaniko" / "runtime.h")) {
+            out.includeDir = c;
+            break;
+        }
+    }
+    if (out.includeDir.empty()) {
+        err = "cannot locate yaniko include directory";
+        return false;
     }
 
+    std::vector<std::filesystem::path> libCandidates = {
+        exeDir,
+        exeDir.parent_path() / "lib",
+    };
+#ifdef YK_DEFAULT_LIB_DIR
+    libCandidates.emplace_back(YK_DEFAULT_LIB_DIR);
+#endif
+    for (const auto& dir : libCandidates) {
+        if (out.ykrtCoreLib.empty() && std::filesystem::exists(dir / "ykrt_core.lib")) {
+            out.ykrtCoreLib = dir / "ykrt_core.lib";
+        }
+        if (out.hostMainObj.empty() && std::filesystem::exists(dir / "yani_host_main.obj")) {
+            out.hostMainObj = dir / "yani_host_main.obj";
+        }
+    }
+    if (out.ykrtCoreLib.empty()) {
+        err = "cannot locate ykrt_core.lib";
+        return false;
+    }
+    if (out.hostMainObj.empty()) {
+        err = "cannot locate yani_host_main.obj";
+        return false;
+    }
+    return true;
+}
+
+void printDiagnostics(const YkCompileResult* res) {
+    size_t diagCount = yk_compile_diag_count(res);
+    for (size_t i = 0; i < diagCount; ++i) {
+        const YkDiagnostic* d = yk_compile_diag_at(res, i);
+        if (d != nullptr) {
+            std::cerr << d->file << ":" << d->line << ":" << d->column << ": " << (d->is_error != 0 ? "error" : "warning") << ": " << d->message << "\n";
+        }
+    }
+}
+
+void printUsage() {
+    std::cerr << "Usage:\n"
+              << "  yani run [--aot] <file.yk>\n"
+              << "  yani build <file.yk> [--aot] [--target x64|arm64] [--crt md|mt] [--out <dir>]\n";
+}
+
+int cmdRunVm(const std::filesystem::path& filePath, const std::string& source) {
     std::string modName = sanitizeModuleName(filePath);
     std::string fileStr = filePath.string();
 
@@ -74,15 +175,7 @@ int cmdRun(const std::string& fileArg) {
         std::cerr << "error: out of memory\n";
         return EXIT_COMPILE_FAIL;
     }
-
-    size_t diagCount = yk_compile_diag_count(res);
-    for (size_t i = 0; i < diagCount; ++i) {
-        const YkDiagnostic* d = yk_compile_diag_at(res, i);
-        if (d != nullptr) {
-            std::cerr << d->file << ":" << d->line << ":" << d->column << ": " << (d->is_error != 0 ? "error" : "warning") << ": " << d->message << "\n";
-        }
-    }
-
+    printDiagnostics(res);
     if (yk_compile_succeeded(res) == 0) {
         yk_compile_result_destroy(res);
         return EXIT_COMPILE_FAIL;
@@ -114,11 +207,6 @@ int cmdRun(const std::string& fileArg) {
 
     int32_t exitCode = 0;
     YkStatus runStatus = yk_space_call_main(space, loadedName, &exitCode);
-    if (runStatus == YK_ERR_NOT_FOUND) {
-        std::cerr << "error: " << yk_space_last_error(space) << "\n";
-        yk_space_destroy(space);
-        return EXIT_USAGE_OR_IO;
-    }
     if (runStatus == YK_ERR_PANIC) {
         yk_space_destroy(space);
         return EXIT_PANIC;
@@ -131,6 +219,285 @@ int cmdRun(const std::string& fileArg) {
 
     yk_space_destroy(space);
     return static_cast<int>(exitCode);
+}
+
+int cmdRunAot(const std::filesystem::path& filePath, const std::string& source) {
+    std::string modName = sanitizeModuleName(filePath);
+    std::string fileStr = filePath.string();
+
+    YkCompileOptions opts{};
+    opts.module_name = modName.c_str();
+    opts.file_path = fileStr.c_str();
+    opts.source_utf8 = source.data();
+    opts.source_len = source.size();
+    opts.mode = YK_COMPILE_C11;
+    opts.arch = YK_ARCH_X64;
+
+    YkCompileResult* res = yk_compile(&opts);
+    if (res == nullptr) {
+        std::cerr << "error: out of memory\n";
+        return EXIT_COMPILE_FAIL;
+    }
+    printDiagnostics(res);
+    if (yk_compile_succeeded(res) == 0) {
+        yk_compile_result_destroy(res);
+        return EXIT_COMPILE_FAIL;
+    }
+
+    size_t cSize = 0;
+    const uint8_t* cData = yk_compile_output_bytes(res, &cSize);
+    std::string cSource(reinterpret_cast<const char*>(cData), cSize);
+    std::string modSym = yk_compile_module_symbol(res);
+    yk_compile_result_destroy(res);
+
+    SdkPaths sdk;
+    std::string err;
+    if (!locateSdkPaths(sdk, err)) {
+        std::cerr << "error: " << err << "\n";
+        return EXIT_USAGE_OR_IO;
+    }
+
+    yk::cli::MsvcEnv msvcEnv;
+    if (!yk::cli::discoverMsvcEnv(yk::cli::TargetArch::X64, sdk.cacheDir, msvcEnv, err)) {
+        std::cerr << "error: " << err << "\n";
+        return EXIT_USAGE_OR_IO;
+    }
+
+    ScopeTempDir tmp;
+    tmp.dir = std::filesystem::temp_directory_path() / ("yani_aot_" + std::to_string(GetCurrentProcessId()) + "_" + std::to_string(GetTickCount64()));
+    std::error_code ec;
+    std::filesystem::create_directories(tmp.dir, ec);
+
+    std::filesystem::path cFile = tmp.dir / (modName + ".c");
+    std::filesystem::path libFile = tmp.dir / (modName + ".lib");
+    std::filesystem::path entryCFile = tmp.dir / "aot_entry.c";
+    std::filesystem::path exeFile = tmp.dir / (modName + ".exe");
+
+    if (!writeFileBytes(cFile, cSource.data(), cSource.size(), err)) {
+        std::cerr << "error: " << err << "\n";
+        return EXIT_USAGE_OR_IO;
+    }
+
+    std::ostringstream entryGlue;
+    entryGlue << "#include \"yaniko/runtime.h\"\n"
+              << "extern const YkModuleDesc " << modSym << ";\n"
+              << "const YkModuleDesc* const yk_aot_entry_module = &" << modSym << ";\n";
+    std::string entryStr = entryGlue.str();
+    if (!writeFileBytes(entryCFile, entryStr.data(), entryStr.size(), err)) {
+        std::cerr << "error: " << err << "\n";
+        return EXIT_USAGE_OR_IO;
+    }
+
+#ifdef YK_BUILT_MT
+    yk::cli::CrtKind builtCrt = yk::cli::CrtKind::Mt;
+#else
+    yk::cli::CrtKind builtCrt = yk::cli::CrtKind::Md;
+#endif
+#ifdef NDEBUG
+    bool builtDebug = false;
+#else
+    bool builtDebug = true;
+#endif
+
+    if (!yk::cli::compileC11ToLib(msvcEnv, cFile, libFile, sdk.includeDir, builtCrt, builtDebug, err)) {
+        std::cerr << "error: " << err << "\n";
+        return EXIT_COMPILE_FAIL;
+    }
+
+    if (!yk::cli::linkAotExecutable(msvcEnv, entryCFile, sdk.hostMainObj, libFile, sdk.ykrtCoreLib, sdk.includeDir, exeFile, builtCrt, builtDebug, err)) {
+        std::cerr << "error: " << err << "\n";
+        return EXIT_COMPILE_FAIL;
+    }
+
+    yk::cli::ExecResult runRes = yk::cli::runExecutable(exeFile, true);
+    if (!runRes.launched) {
+        std::cerr << "error: failed to launch AOT executable\n";
+        return EXIT_USAGE_OR_IO;
+    }
+    return runRes.exitCode;
+}
+
+int cmdRun(int argc, char** argv) {
+    bool isAot = false;
+    std::string fileArg;
+    for (int i = 2; i < argc; ++i) {
+        std::string arg = argv[i];
+        if (arg == "--aot") {
+            isAot = true;
+        } else if (!arg.empty() && arg[0] == '-') {
+            std::cerr << "error: unknown flag '" << arg << "'\n";
+            printUsage();
+            return EXIT_USAGE_OR_IO;
+        } else if (fileArg.empty()) {
+            fileArg = arg;
+        } else {
+            printUsage();
+            return EXIT_USAGE_OR_IO;
+        }
+    }
+
+    if (fileArg.empty()) {
+        printUsage();
+        return EXIT_USAGE_OR_IO;
+    }
+
+    std::filesystem::path filePath(fileArg);
+    std::string source;
+    std::string ioErr;
+    if (!readFileBytes(filePath, source, ioErr)) {
+        std::cerr << "error: " << ioErr << "\n";
+        return EXIT_USAGE_OR_IO;
+    }
+
+    if (isAot) {
+        return cmdRunAot(filePath, source);
+    }
+    return cmdRunVm(filePath, source);
+}
+
+int cmdBuild(int argc, char** argv) {
+    bool isAot = false;
+    yk::cli::TargetArch arch = yk::cli::TargetArch::X64;
+    yk::cli::CrtKind crt = yk::cli::CrtKind::Md;
+    std::filesystem::path outDir = std::filesystem::current_path();
+    std::string fileArg;
+
+    for (int i = 2; i < argc; ++i) {
+        std::string arg = argv[i];
+        if (arg == "--aot") {
+            isAot = true;
+        } else if (arg == "--target") {
+            if (i + 1 >= argc) {
+                printUsage();
+                return EXIT_USAGE_OR_IO;
+            }
+            std::string val = argv[++i];
+            if (val == "x64") {
+                arch = yk::cli::TargetArch::X64;
+            } else if (val == "arm64") {
+                arch = yk::cli::TargetArch::Arm64;
+            } else {
+                std::cerr << "error: unsupported target '" << val << "' (expected x64 or arm64)\n";
+                return EXIT_USAGE_OR_IO;
+            }
+        } else if (arg == "--crt") {
+            if (i + 1 >= argc) {
+                printUsage();
+                return EXIT_USAGE_OR_IO;
+            }
+            std::string val = argv[++i];
+            for (char& ch : val) {
+                ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+            }
+            if (val == "md") {
+                crt = yk::cli::CrtKind::Md;
+            } else if (val == "mt") {
+                crt = yk::cli::CrtKind::Mt;
+            } else {
+                std::cerr << "error: unsupported crt '" << val << "' (expected md or mt)\n";
+                return EXIT_USAGE_OR_IO;
+            }
+        } else if (arg == "--out") {
+            if (i + 1 >= argc) {
+                printUsage();
+                return EXIT_USAGE_OR_IO;
+            }
+            outDir = argv[++i];
+        } else if (!arg.empty() && arg[0] == '-') {
+            std::cerr << "error: unknown flag '" << arg << "'\n";
+            printUsage();
+            return EXIT_USAGE_OR_IO;
+        } else if (fileArg.empty()) {
+            fileArg = arg;
+        } else {
+            printUsage();
+            return EXIT_USAGE_OR_IO;
+        }
+    }
+
+    if (fileArg.empty()) {
+        printUsage();
+        return EXIT_USAGE_OR_IO;
+    }
+
+    std::filesystem::path filePath(fileArg);
+    std::string source;
+    std::string err;
+    if (!readFileBytes(filePath, source, err)) {
+        std::cerr << "error: " << err << "\n";
+        return EXIT_USAGE_OR_IO;
+    }
+
+    std::string modName = sanitizeModuleName(filePath);
+    std::string fileStr = filePath.string();
+
+    YkCompileOptions opts{};
+    opts.module_name = modName.c_str();
+    opts.file_path = fileStr.c_str();
+    opts.source_utf8 = source.data();
+    opts.source_len = source.size();
+    opts.mode = isAot ? YK_COMPILE_C11 : YK_COMPILE_BYTECODE;
+    opts.arch = (arch == yk::cli::TargetArch::Arm64) ? YK_ARCH_ARM64 : YK_ARCH_X64;
+
+    YkCompileResult* res = yk_compile(&opts);
+    if (res == nullptr) {
+        std::cerr << "error: out of memory\n";
+        return EXIT_COMPILE_FAIL;
+    }
+    printDiagnostics(res);
+    if (yk_compile_succeeded(res) == 0) {
+        yk_compile_result_destroy(res);
+        return EXIT_COMPILE_FAIL;
+    }
+
+    size_t outSize = 0;
+    const uint8_t* outData = yk_compile_output_bytes(res, &outSize);
+    std::vector<uint8_t> bytes(outData, outData + outSize);
+    yk_compile_result_destroy(res);
+
+    std::string baseStem = filePath.stem().string();
+    if (!isAot) {
+        std::filesystem::path ykbPath = outDir / (baseStem + ".ykb");
+        if (!writeFileBytes(ykbPath, bytes.data(), bytes.size(), err)) {
+            std::cerr << "error: " << err << "\n";
+            return EXIT_USAGE_OR_IO;
+        }
+        std::cout << "Built " << ykbPath.string() << "\n";
+        return 0;
+    }
+
+    SdkPaths sdk;
+    if (!locateSdkPaths(sdk, err)) {
+        std::cerr << "error: " << err << "\n";
+        return EXIT_USAGE_OR_IO;
+    }
+
+    yk::cli::MsvcEnv msvcEnv;
+    if (!yk::cli::discoverMsvcEnv(arch, sdk.cacheDir, msvcEnv, err)) {
+        std::cerr << "error: " << err << "\n";
+        return EXIT_USAGE_OR_IO;
+    }
+
+    std::filesystem::path cPath = outDir / (baseStem + ".c");
+    std::filesystem::path libPath = outDir / (baseStem + ".lib");
+    if (!writeFileBytes(cPath, bytes.data(), bytes.size(), err)) {
+        std::cerr << "error: " << err << "\n";
+        return EXIT_USAGE_OR_IO;
+    }
+
+    if (!yk::cli::compileC11ToLib(msvcEnv, cPath, libPath, sdk.includeDir, crt, false, err)) {
+        std::cerr << "error: " << err << "\n";
+        return EXIT_COMPILE_FAIL;
+    }
+
+    // 清理编译生成的中间 .obj，仅保留 .c 与 .lib
+    std::filesystem::path objPath = libPath;
+    objPath.replace_extension(".obj");
+    std::error_code ec;
+    std::filesystem::remove(objPath, ec);
+
+    std::cout << "Built " << cPath.string() << " and " << libPath.string() << "\n";
+    return 0;
 }
 
 } // namespace
@@ -146,13 +513,11 @@ int main(int argc, char** argv) {
         printUsage();
         return 0;
     }
-
     if (cmd == "run") {
-        if (argc != 3) {
-            printUsage();
-            return EXIT_USAGE_OR_IO;
-        }
-        return cmdRun(argv[2]);
+        return cmdRun(argc, argv);
+    }
+    if (cmd == "build") {
+        return cmdBuild(argc, argv);
     }
 
     std::cerr << "error: unknown command '" << cmd << "'\n";

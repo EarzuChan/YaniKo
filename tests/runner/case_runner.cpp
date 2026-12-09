@@ -207,4 +207,60 @@ CaseRunnerStats runDualModeCases(const std::filesystem::path& yaniExe, const std
     return stats;
 }
 
+bool runBuildAndHostSmoke(const std::filesystem::path& yaniExe, const std::filesystem::path& yaniHostExe, const std::filesystem::path& casesDir) {
+    std::filesystem::path sampleYk = casesDir / "basic" / "recursion.yk";
+    if (!std::filesystem::exists(sampleYk)) {
+        return true;
+    }
+
+    std::filesystem::path tmpDir = std::filesystem::temp_directory_path() / ("yk_smoke_" + std::to_string(GetCurrentProcessId()));
+    std::error_code ec;
+    std::filesystem::remove_all(tmpDir, ec);
+    std::filesystem::create_directories(tmpDir, ec);
+
+    bool ok = true;
+    auto checkCmd = [&](const std::wstring& cmd, int expectCode, const std::string& expectOut, const char* label) {
+        ProcessResult r = runProcess(cmd);
+        if (!r.launched || r.exitCode != expectCode || (!expectOut.empty() && r.stdoutText != expectOut)) {
+            std::cout << "[FAIL] smoke: " << label << " (rc=" << r.exitCode << ")\n" << r.stderrText << "\n";
+            ok = false;
+        } else {
+            std::cout << "[PASS] smoke: " << label << "\n";
+        }
+    };
+
+    // 1. yani build -> .ykb + yani-host 运行
+    std::wstring buildYkb = L"\"" + yaniExe.wstring() + L"\" build \"" + sampleYk.wstring() + L"\" --out \"" + tmpDir.wstring() + L"\"";
+    checkCmd(buildYkb, 0, "", "yani build .ykb");
+    std::filesystem::path ykbFile = tmpDir / "recursion.ykb";
+    if (!std::filesystem::exists(ykbFile)) {
+        std::cout << "[FAIL] smoke: missing built .ykb\n";
+        ok = false;
+    } else if (!yaniHostExe.empty()) {
+        std::wstring runHost = L"\"" + yaniHostExe.wstring() + L"\" \"" + ykbFile.wstring() + L"\"";
+        checkCmd(runHost, 14, "55\n720\n", "yani-host recursion.ykb");
+    }
+
+    // 2. yani build --aot --target x64
+    std::filesystem::path x64Out = tmpDir / "x64";
+    std::wstring buildX64 = L"\"" + yaniExe.wstring() + L"\" build \"" + sampleYk.wstring() + L"\" --aot --target x64 --crt md --out \"" + x64Out.wstring() + L"\"";
+    checkCmd(buildX64, 0, "", "yani build --aot x64");
+    if (!std::filesystem::exists(x64Out / "recursion.c") || !std::filesystem::exists(x64Out / "recursion.lib")) {
+        std::cout << "[FAIL] smoke: missing x64 .c or .lib\n";
+        ok = false;
+    }
+
+    // 3. yani build --aot --target arm64（交叉编译产出 ARM64 COFF .lib）
+    std::filesystem::path armOut = tmpDir / "arm64";
+    std::wstring buildArm64 = L"\"" + yaniExe.wstring() + L"\" build \"" + sampleYk.wstring() + L"\" --aot --target arm64 --crt md --out \"" + armOut.wstring() + L"\"";
+    checkCmd(buildArm64, 0, "", "yani build --aot arm64");
+    if (!std::filesystem::exists(armOut / "recursion.c") || !std::filesystem::exists(armOut / "recursion.lib")) {
+        std::cout << "[FAIL] smoke: missing arm64 .c or .lib\n";
+        ok = false;
+    }
+
+    std::filesystem::remove_all(tmpDir, ec);
+    return ok;
+}
+
 } // namespace yk::test

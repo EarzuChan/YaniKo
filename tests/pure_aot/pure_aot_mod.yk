@@ -1,0 +1,6 @@
+var counter = 10
+
+fun main(): Int {
+    counter += 5
+    return counter
+}
