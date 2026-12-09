@@ -1,8 +1,12 @@
 #include "backend/c11_emitter.hpp"
 #include "backend/mangler.hpp"
 
+#include <cstdio>
+#include <cstring>
+#include <iomanip>
 #include <limits>
 #include <sstream>
+#include <unordered_map>
 #include <vector>
 
 namespace yk {
@@ -23,6 +27,10 @@ std::string escapeCString(const std::string& s) {
             out += "\\r";
         } else if (ch == '\t') {
             out += "\\t";
+        } else if (ch < 0x20u || ch >= 0x7Fu) {
+            char oct[5];
+            std::snprintf(oct, sizeof(oct), "\\%03o", static_cast<unsigned>(ch));
+            out += oct;
         } else {
             out.push_back(static_cast<char>(ch));
         }
@@ -30,12 +38,67 @@ std::string escapeCString(const std::string& s) {
     return out;
 }
 
-const char* cTypeName(const TypeTable& types, TypeId id) {
-    switch (types.get(id).kind) {
-    case TypeKind::Int:
-        return "int32_t";
+std::string sanitizeIdent(const std::string& s) {
+    std::string out;
+    out.reserve(s.size());
+    for (unsigned char ch : s) {
+        if ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_') {
+            out.push_back(static_cast<char>(ch));
+        } else {
+            out.push_back('_');
+        }
+    }
+    return out;
+}
+
+std::string cAggregateTag(const TypeTable& types, TypeId id) {
+    const TypeInfo& ti = types.get(id);
+    if (ti.kind == TypeKind::Struct) {
+        return "YkS_" + sanitizeIdent(ti.name) + "_" + std::to_string(id);
+    }
+    if (ti.kind == TypeKind::InlineArray) {
+        return "YkA_" + std::to_string(ti.arrayLen) + "_" + std::to_string(id);
+    }
+    if (ti.kind == TypeKind::Range) {
+        return "YkR_" + std::to_string(id);
+    }
+    return "void";
+}
+
+std::string cTypeName(const TypeTable& types, TypeId id) {
+    const TypeInfo& ti = types.get(id);
+    switch (ti.kind) {
     case TypeKind::Boolean:
         return "uint8_t";
+    case TypeKind::I8:
+        return "int8_t";
+    case TypeKind::I16:
+        return "int16_t";
+    case TypeKind::I32:
+        return "int32_t";
+    case TypeKind::I64:
+    case TypeKind::NInt:
+        return "int64_t";
+    case TypeKind::U8:
+        return "uint8_t";
+    case TypeKind::U16:
+        return "uint16_t";
+    case TypeKind::U32:
+    case TypeKind::Char:
+        return "uint32_t";
+    case TypeKind::U64:
+    case TypeKind::NUInt:
+        return "uint64_t";
+    case TypeKind::F32:
+        return "float";
+    case TypeKind::F64:
+        return "double";
+    case TypeKind::String:
+        return "YkString*";
+    case TypeKind::Struct:
+    case TypeKind::InlineArray:
+    case TypeKind::Range:
+        return cAggregateTag(types, id);
     case TypeKind::Unit:
     case TypeKind::Nothing:
     case TypeKind::Invalid:
@@ -44,14 +107,100 @@ const char* cTypeName(const TypeTable& types, TypeId id) {
     return "void";
 }
 
+std::string cTypeSuffix(const TypeTable& types, TypeId id) {
+    switch (types.get(id).kind) {
+    case TypeKind::Boolean:
+        return "bool";
+    case TypeKind::I8:
+        return "i8";
+    case TypeKind::I16:
+        return "i16";
+    case TypeKind::I32:
+        return "i32";
+    case TypeKind::I64:
+    case TypeKind::NInt:
+        return "i64";
+    case TypeKind::U8:
+        return "u8";
+    case TypeKind::U16:
+        return "u16";
+    case TypeKind::U32:
+        return "u32";
+    case TypeKind::U64:
+    case TypeKind::NUInt:
+        return "u64";
+    case TypeKind::F32:
+        return "f32";
+    case TypeKind::F64:
+        return "f64";
+    case TypeKind::Char:
+        return "char";
+    default:
+        return "i32";
+    }
+}
+
 bool isValueStorageType(const TypeTable& types, TypeId id) {
     TypeKind k = types.get(id).kind;
-    return k == TypeKind::Int || k == TypeKind::Boolean;
+    return k != TypeKind::Invalid && k != TypeKind::Unit && k != TypeKind::Nothing;
 }
 
 void emitLineDirective(std::ostringstream& out, uint32_t line, const std::string& escapedFile) {
     uint32_t useLine = (line > 0) ? line : 1u;
     out << "#line " << useLine << " \"" << escapedFile << "\"\n";
+}
+
+void collectTopoTypes(const TypeTable& types, TypeId id, std::vector<int>& state, std::vector<TypeId>& order) {
+    if (id == INVALID_TYPE_ID || id >= state.size() || state[id] != 0) {
+        return;
+    }
+    state[id] = 1;
+    const TypeInfo& ti = types.get(id);
+    if (ti.kind == TypeKind::Struct) {
+        for (const auto& f : ti.fields) {
+            collectTopoTypes(types, f.type, state, order);
+        }
+        order.push_back(id);
+    } else if (ti.kind == TypeKind::InlineArray || ti.kind == TypeKind::Range) {
+        collectTopoTypes(types, ti.elemType, state, order);
+        order.push_back(id);
+    }
+    state[id] = 2;
+}
+
+std::string emitCIntLiteral(const TypeTable& types, TypeId id, uint64_t raw) {
+    switch (types.get(id).kind) {
+    case TypeKind::I8:
+        return "(int8_t)(uint8_t)" + std::to_string(raw & 0xFFu) + "u";
+    case TypeKind::I16:
+        return "(int16_t)(uint16_t)" + std::to_string(raw & 0xFFFFu) + "u";
+    case TypeKind::I32: {
+        int32_t sv = static_cast<int32_t>(static_cast<uint32_t>(raw));
+        if (sv == INT32_MIN) {
+            return "INT32_MIN";
+        }
+        return std::to_string(sv);
+    }
+    case TypeKind::I64:
+    case TypeKind::NInt: {
+        int64_t sv = static_cast<int64_t>(raw);
+        if (sv == INT64_MIN) {
+            return "INT64_MIN";
+        }
+        return std::to_string(sv) + "LL";
+    }
+    case TypeKind::U8:
+        return "(uint8_t)" + std::to_string(raw & 0xFFu) + "u";
+    case TypeKind::U16:
+        return "(uint16_t)" + std::to_string(raw & 0xFFFFu) + "u";
+    case TypeKind::U32:
+        return std::to_string(static_cast<uint32_t>(raw)) + "u";
+    case TypeKind::U64:
+    case TypeKind::NUInt:
+        return std::to_string(raw) + "ULL";
+    default:
+        return std::to_string(raw);
+    }
 }
 
 } // namespace
@@ -63,43 +212,170 @@ C11EmitOutput emitC11(const LirModule& mod) {
     std::vector<std::string> funcSymbols;
     funcSymbols.reserve(mod.functions.size());
     for (const auto& fn : mod.functions) {
-        funcSymbols.push_back(mangleFuncSymbol(mod.moduleName, "", fn.name, fn.paramTypes, mod.types, fn.isInit));
+        std::string ns = fn.isPrelude ? "prelude" : "";
+        funcSymbols.push_back(mangleFuncSymbol(mod.moduleName, ns, fn.name, fn.paramTypes, mod.types, fn.isInit));
     }
 
-    const std::string escapedFile = escapeCString(mod.sourceFile);
-
     std::ostringstream out;
+    out << "#ifdef _MSC_VER\n";
+    out << "#pragma warning(disable : 4702)\n";
+    out << "#endif\n\n";
     out << "#include \"yaniko/runtime.h\"\n";
+    out << "#include <float.h>\n";
     out << "#include <limits.h>\n";
-    out << "#include <stdint.h>\n\n";
+    out << "#include <math.h>\n";
+    out << "#include <stddef.h>\n";
+    out << "#include <stdint.h>\n";
+    out << "#include <string.h>\n\n";
 
-    // 运行期数值保护辅助（避免 C 有符号未定义行为，并在除零时触发 panic）
-    out << "static inline int32_t ykrt_c_div_i32(YkSpace* sp, int32_t a, int32_t b) {\n";
-    out << "    if (b == 0) {\n";
-    out << "        yk_panic(sp, \"integer division by zero\");\n";
-    out << "    }\n";
-    out << "    if (a == INT32_MIN && b == -1) {\n";
-    out << "        return INT32_MIN;\n";
-    out << "    }\n";
-    out << "    return a / b;\n";
-    out << "}\n\n";
+    // 位模式转浮点辅助（零误差保留 -0.0 / NaN / Inf / DBL_TRUE_MIN 并避开 MSVC 常量警告）
+    out << "static inline float ykrt_c_bits_to_f32(uint32_t bits) {\n";
+    out << "    float v;\n    memcpy(&v, &bits, sizeof(v));\n    return v;\n}\n\n";
+    out << "static inline double ykrt_c_bits_to_f64(uint64_t bits) {\n";
+    out << "    double v;\n    memcpy(&v, &bits, sizeof(v));\n    return v;\n}\n\n";
 
-    out << "static inline int32_t ykrt_c_rem_i32(YkSpace* sp, int32_t a, int32_t b) {\n";
-    out << "    if (b == 0) {\n";
-    out << "        yk_panic(sp, \"integer division by zero\");\n";
-    out << "    }\n";
-    out << "    if (a == INT32_MIN && b == -1) {\n";
-    out << "        return 0;\n";
-    out << "    }\n";
-    out << "    return a % b;\n";
-    out << "}\n\n";
+    // 防 UB 有符号算术、移位与除零检查辅助函数
+    out << "#define YKRT_DEF_SIGNED_OPS(T, U, UTMP, MINV, BITS) \\\n";
+    out << "static inline T ykrt_c_neg_##T(T a) { return (T)(U)(0u - (UTMP)(U)a); } \\\n";
+    out << "static inline T ykrt_c_add_##T(T a, T b) { return (T)(U)((UTMP)(U)a + (UTMP)(U)b); } \\\n";
+    out << "static inline T ykrt_c_sub_##T(T a, T b) { return (T)(U)((UTMP)(U)a - (UTMP)(U)b); } \\\n";
+    out << "static inline T ykrt_c_mul_##T(T a, T b) { return (T)(U)((UTMP)(U)a * (UTMP)(U)b); } \\\n";
+    out << "static inline T ykrt_c_div_##T(YkSpace* sp, T a, T b) { if (b == 0) { yk_panic(sp, \"integer division by zero\"); } if (a == (MINV) && b == -1) { return (MINV); } return (T)(a / b); } \\\n";
+    out << "static inline T ykrt_c_rem_##T(YkSpace* sp, T a, T b) { if (b == 0) { yk_panic(sp, \"integer division by zero\"); } if (a == (MINV) && b == -1) { return 0; } return (T)(a % b); } \\\n";
+    out << "static inline T ykrt_c_shl_##T(T a, int32_t n) { return (T)(U)((UTMP)(U)a << ((uint32_t)n & ((BITS) - 1u))); } \\\n";
+    out << "static inline T ykrt_c_shr_##T(T a, int32_t n) { uint32_t k = (uint32_t)n & ((BITS) - 1u); U u = (U)a; U fill = (a < 0 && k > 0u) ? (U)(~(U)0 << ((BITS) - k)) : (U)0; return (T)((u >> k) | fill); } \\\n";
+    out << "static inline T ykrt_c_ushr_##T(T a, int32_t n) { return (T)((U)a >> ((uint32_t)n & ((BITS) - 1u))); }\n\n";
+
+    out << "#define YKRT_DEF_UNSIGNED_OPS(U, UTMP, BITS) \\\n";
+    out << "static inline U ykrt_c_add_##U(U a, U b) { return (U)((UTMP)a + (UTMP)b); } \\\n";
+    out << "static inline U ykrt_c_sub_##U(U a, U b) { return (U)((UTMP)a - (UTMP)b); } \\\n";
+    out << "static inline U ykrt_c_mul_##U(U a, U b) { return (U)((UTMP)a * (UTMP)b); } \\\n";
+    out << "static inline U ykrt_c_div_##U(YkSpace* sp, U a, U b) { if (b == 0) { yk_panic(sp, \"integer division by zero\"); } return (U)(a / b); } \\\n";
+    out << "static inline U ykrt_c_rem_##U(YkSpace* sp, U a, U b) { if (b == 0) { yk_panic(sp, \"integer division by zero\"); } return (U)(a % b); } \\\n";
+    out << "static inline U ykrt_c_shl_##U(U a, int32_t n) { return (U)((UTMP)a << ((uint32_t)n & ((BITS) - 1u))); } \\\n";
+    out << "static inline U ykrt_c_shr_##U(U a, int32_t n) { return (U)(a >> ((uint32_t)n & ((BITS) - 1u))); } \\\n";
+    out << "static inline U ykrt_c_ushr_##U(U a, int32_t n) { return (U)(a >> ((uint32_t)n & ((BITS) - 1u))); }\n\n";
+
+    out << "YKRT_DEF_SIGNED_OPS(int8_t, uint8_t, uint32_t, INT8_MIN, 8u)\n";
+    out << "YKRT_DEF_SIGNED_OPS(int16_t, uint16_t, uint32_t, INT16_MIN, 16u)\n";
+    out << "YKRT_DEF_SIGNED_OPS(int32_t, uint32_t, uint32_t, INT32_MIN, 32u)\n";
+    out << "YKRT_DEF_SIGNED_OPS(int64_t, uint64_t, uint64_t, INT64_MIN, 64u)\n";
+    out << "YKRT_DEF_UNSIGNED_OPS(uint8_t, uint32_t, 8u)\n";
+    out << "YKRT_DEF_UNSIGNED_OPS(uint16_t, uint32_t, 16u)\n";
+    out << "YKRT_DEF_UNSIGNED_OPS(uint32_t, uint32_t, 32u)\n";
+    out << "YKRT_DEF_UNSIGNED_OPS(uint64_t, uint64_t, 64u)\n\n";
+
+    // 按拓扑顺序输出全部 Struct / InlineArray / Range 的 C 结构体定义
+    const auto& allTypes = mod.types.allTypes();
+    std::vector<int> topoState(allTypes.size(), 0);
+    std::vector<TypeId> topoOrder;
+    for (TypeId tid = 1; tid < static_cast<TypeId>(allTypes.size()); ++tid) {
+        collectTopoTypes(mod.types, tid, topoState, topoOrder);
+    }
+
+    for (TypeId tid : topoOrder) {
+        const TypeInfo& ti = mod.types.get(tid);
+        std::string tag = cAggregateTag(mod.types, tid);
+        if (ti.kind == TypeKind::Struct) {
+            out << "typedef struct " << tag << " {\n";
+            if (ti.fields.empty()) {
+                if (ti.explicitAlign > 1u) {
+                    out << "    _Alignas(" << ti.explicitAlign << ") uint8_t _dummy;\n";
+                } else {
+                    out << "    uint8_t _dummy;\n";
+                }
+            } else {
+                for (size_t fi = 0; fi < ti.fields.size(); ++fi) {
+                    const auto& f = ti.fields[fi];
+                    uint32_t fieldAlign = f.explicitAlign;
+                    if (fi == 0 && ti.explicitAlign > fieldAlign) {
+                        fieldAlign = ti.explicitAlign;
+                    }
+                    out << "    ";
+                    if (fieldAlign > 1u) {
+                        out << "_Alignas(" << fieldAlign << ") ";
+                    }
+                    out << cTypeName(mod.types, f.type) << " f_" << fi << ";\n";
+                }
+            }
+            out << "} " << tag << ";\n\n";
+        } else if (ti.kind == TypeKind::InlineArray) {
+            out << "typedef struct " << tag << " {\n";
+            out << "    " << cTypeName(mod.types, ti.elemType) << " data[" << ti.arrayLen << "];\n";
+            out << "} " << tag << ";\n\n";
+        } else if (ti.kind == TypeKind::Range) {
+            std::string et = cTypeName(mod.types, ti.elemType);
+            out << "typedef struct " << tag << " {\n";
+            out << "    " << et << " start;\n";
+            out << "    " << et << " end;\n";
+            out << "    uint64_t step;\n";
+            out << "    uint8_t is_down;\n";
+            out << "    uint8_t is_empty;\n";
+            out << "} " << tag << ";\n\n";
+
+            bool isSigned = mod.types.isSignedInt(ti.elemType);
+            out << "static inline " << tag << " ykrt_c_range_make_" << tag << "(" << et << " a, " << et << " b, uint8_t kind) {\n";
+            out << "    " << tag << " r;\n";
+            out << "    r.start = a;\n";
+            out << "    r.end = b;\n";
+            out << "    r.step = 1ULL;\n";
+            out << "    r.is_down = (uint8_t)(kind == 2u);\n";
+            out << "    r.is_empty = 0u;\n";
+            out << "    if (kind == 0u) {\n";
+            out << "        r.is_empty = (uint8_t)(a > b);\n";
+            out << "    } else if (kind == 1u) {\n";
+            out << "        if (a >= b) { r.is_empty = 1u; r.end = a; } else { r.end = (" << et << ")(b - 1); }\n";
+            out << "    } else {\n";
+            out << "        r.is_empty = (uint8_t)(a < b);\n";
+            out << "    }\n";
+            out << "    return r;\n";
+            out << "}\n\n";
+
+            out << "static inline " << tag << " ykrt_c_range_step_" << tag << "(YkSpace* sp, " << tag << " r, int64_t step_sv) {\n";
+            out << "    if (step_sv <= 0) { yk_panic(sp, \"range step must be positive\"); }\n";
+            out << "    uint64_t step_u = (uint64_t)step_sv;\n";
+            out << "    r.step = step_u;\n";
+            out << "    if (!r.is_empty) {\n";
+            if (isSigned) {
+                out << "        uint64_t ss = (uint64_t)(int64_t)r.start;\n";
+                out << "        uint64_t ee = (uint64_t)(int64_t)r.end;\n";
+                out << "        uint64_t diff = r.is_down ? (ss - ee) : (ee - ss);\n";
+                out << "        uint64_t adj = (diff / step_u) * step_u;\n";
+                out << "        r.end = (" << et << ")(int64_t)(r.is_down ? (ss - adj) : (ss + adj));\n";
+            } else {
+                out << "        uint64_t ss = (uint64_t)r.start;\n";
+                out << "        uint64_t ee = (uint64_t)r.end;\n";
+                out << "        uint64_t diff = r.is_down ? (ss - ee) : (ee - ss);\n";
+                out << "        uint64_t adj = (diff / step_u) * step_u;\n";
+                out << "        r.end = (" << et << ")(r.is_down ? (ss - adj) : (ss + adj));\n";
+            }
+            out << "    }\n";
+            out << "    return r;\n";
+            out << "}\n\n";
+
+            out << "static inline uint8_t ykrt_c_range_contains_" << tag << "(" << et << " x, " << tag << " r) {\n";
+            out << "    if (r.is_empty) { return 0u; }\n";
+            if (isSigned) {
+                out << "    if (!r.is_down) { return (uint8_t)(x >= r.start && x <= r.end && (((uint64_t)(int64_t)x - (uint64_t)(int64_t)r.start) % r.step == 0ULL)); }\n";
+                out << "    return (uint8_t)(x <= r.start && x >= r.end && (((uint64_t)(int64_t)r.start - (uint64_t)(int64_t)x) % r.step == 0ULL));\n";
+            } else {
+                out << "    if (!r.is_down) { return (uint8_t)(x >= r.start && x <= r.end && (((uint64_t)x - (uint64_t)r.start) % r.step == 0ULL)); }\n";
+                out << "    return (uint8_t)(x <= r.start && x >= r.end && (((uint64_t)r.start - (uint64_t)x) % r.step == 0ULL));\n";
+            }
+            out << "}\n\n";
+        }
+    }
 
     if (!mod.globals.empty()) {
-        out << "typedef struct YkGlobals_" << mod.moduleName << " {\n";
+        out << "typedef struct YkGlobals_" << sanitizeIdent(mod.moduleName) << " {\n";
         for (const auto& g : mod.globals) {
-            out << "    " << cTypeName(mod.types, g.type) << " g_" << g.id << ";\n";
+            if (!isValueStorageType(mod.types, g.type)) {
+                out << "    uint8_t g_" << g.id << ";\n";
+            } else {
+                out << "    " << cTypeName(mod.types, g.type) << " g_" << g.id << ";\n";
+            }
         }
-        out << "} YkGlobals_" << mod.moduleName << ";\n\n";
+        out << "} YkGlobals_" << sanitizeIdent(mod.moduleName) << ";\n\n";
         out << "static uint32_t _yk_mod_slot = UINT32_MAX;\n\n";
     }
 
@@ -108,23 +384,33 @@ C11EmitOutput emitC11(const LirModule& mod) {
         const auto& fn = mod.functions[fi];
         out << "static inline " << cTypeName(mod.types, fn.returnType) << " " << funcSymbols[fi] << "(YkSpace* _sp";
         for (size_t pi = 0; pi < fn.paramTypes.size(); ++pi) {
-            out << ", " << cTypeName(mod.types, fn.paramTypes[pi]) << " _l" << pi;
+            std::string pt = cTypeName(mod.types, fn.paramTypes[pi]);
+            if (pi == 0 && fn.firstParamIsMutatingRef) {
+                pt += "*";
+            }
+            out << ", " << pt << " _l" << pi;
         }
         out << ");\n";
     }
     out << "\n";
 
-    // 生成函数体
+    // 生成每个函数体
     for (size_t fi = 0; fi < mod.functions.size(); ++fi) {
         const auto& fn = mod.functions[fi];
         const std::string& sym = funcSymbols[fi];
         const std::string fiSym = "_fi_" + sym;
+        const std::string fnFile = fn.sourceFile.empty() ? mod.sourceFile : fn.sourceFile;
+        const std::string escapedFile = escapeCString(fnFile);
 
         out << "static const YkFuncInfo " << fiSym << " = { \"" << escapeCString(fn.name) << "\", \"" << escapedFile << "\" };\n\n";
 
         out << "static inline " << cTypeName(mod.types, fn.returnType) << " " << sym << "(YkSpace* _sp";
         for (size_t pi = 0; pi < fn.paramTypes.size(); ++pi) {
-            out << ", " << cTypeName(mod.types, fn.paramTypes[pi]) << " _l" << pi;
+            std::string pt = cTypeName(mod.types, fn.paramTypes[pi]);
+            if (pi == 0 && fn.firstParamIsMutatingRef) {
+                pt += "*";
+            }
+            out << ", " << pt << " _l" << pi;
         }
         out << ") {\n";
 
@@ -132,9 +418,48 @@ C11EmitOutput emitC11(const LirModule& mod) {
             out << "    (void)_l" << pi << ";\n";
         }
 
-        // 统一帧与源码行号追踪（含 Shadow Stack 头部）
-        out << "    YkFrame _frame = { NULL, &" << fiSym << ", " << static_cast<int32_t>(fn.declLine > 0 ? fn.declLine : 1u) << ", 0, NULL };\n";
+        // 计算 Shadow Stack 根槽（覆盖所有 String 局部变量及内嵌 String 字段的 struct / InlineArray 局部）
+        struct LocalRootInfo {
+            uint32_t localId = 0;
+            uint32_t rootBase = 0;
+            bool isDirectStr = false;
+            std::vector<uint32_t> refOffsets;
+        };
+        std::vector<LocalRootInfo> rootLocals;
+        uint32_t totalRootSlots = 0;
+        for (const auto& loc : fn.locals) {
+            if (loc.isMutatingThis || !mod.types.hasReferences(loc.type)) {
+                continue;
+            }
+            const TypeInfo& lti = mod.types.get(loc.type);
+            if (lti.kind == TypeKind::String) {
+                rootLocals.push_back(LocalRootInfo{loc.id, totalRootSlots, true, {}});
+                totalRootSlots += 1u;
+            } else if (!lti.refOffsets.empty()) {
+                rootLocals.push_back(LocalRootInfo{loc.id, totalRootSlots, false, lti.refOffsets});
+                totalRootSlots += static_cast<uint32_t>(lti.refOffsets.size());
+            }
+        }
+
+        if (totalRootSlots > 0) {
+            out << "    void* _roots[" << totalRootSlots << "] = { NULL };\n";
+            out << "    YkFrame _frame = { NULL, &" << fiSym << ", " << static_cast<int32_t>(fn.declLine > 0 ? fn.declLine : 1u) << ", " << totalRootSlots << "u, _roots };\n";
+        } else {
+            out << "    YkFrame _frame = { NULL, &" << fiSym << ", " << static_cast<int32_t>(fn.declLine > 0 ? fn.declLine : 1u) << ", 0u, NULL };\n";
+        }
         out << "    yk_frame_push(_sp, &_frame);\n";
+
+        auto emitSyncRoots = [&]() {
+            for (const auto& rl : rootLocals) {
+                if (rl.isDirectStr) {
+                    out << "    _roots[" << rl.rootBase << "] = (void*)_l" << rl.localId << ";\n";
+                } else {
+                    for (size_t oi = 0; oi < rl.refOffsets.size(); ++oi) {
+                        out << "    memcpy(&_roots[" << (rl.rootBase + oi) << "], (const char*)&_l" << rl.localId << " + " << rl.refOffsets[oi] << "u, sizeof(void*));\n";
+                    }
+                }
+            }
+        };
 
         bool usesGlobals = false;
         for (const auto& bb : fn.blocks) {
@@ -149,17 +474,27 @@ C11EmitOutput emitC11(const LirModule& mod) {
             }
         }
         if (usesGlobals && !mod.globals.empty()) {
-            out << "    YkGlobals_" << mod.moduleName << "* _g = (YkGlobals_" << mod.moduleName << "*)yk_space_module_globals(_sp, _yk_mod_slot);\n";
+            out << "    YkGlobals_" << sanitizeIdent(mod.moduleName) << "* _g = (YkGlobals_" << sanitizeIdent(mod.moduleName) << "*)yk_space_module_globals(_sp, _yk_mod_slot);\n";
         }
 
-        // 声明局部与临时变量
+        // 声明非参数局部变量
         for (size_t li = fn.paramTypes.size(); li < fn.locals.size(); ++li) {
             const auto& loc = fn.locals[li];
             if (!isValueStorageType(mod.types, loc.type)) {
                 continue;
             }
-            out << "    " << cTypeName(mod.types, loc.type) << " _l" << loc.id << " = 0;\n";
+            TypeKind tk = mod.types.get(loc.type).kind;
+            if (tk == TypeKind::String) {
+                out << "    YkString* _l" << loc.id << " = NULL;\n";
+            } else if (tk == TypeKind::Struct || tk == TypeKind::InlineArray || tk == TypeKind::Range) {
+                out << "    " << cTypeName(mod.types, loc.type) << " _l" << loc.id << " = {0};\n";
+            } else {
+                out << "    " << cTypeName(mod.types, loc.type) << " _l" << loc.id << " = 0;\n";
+            }
             out << "    (void)_l" << loc.id << ";\n";
+        }
+        if (totalRootSlots > 0) {
+            emitSyncRoots();
         }
 
         bool isVoidRet = (mod.types.get(fn.returnType).kind == TypeKind::Unit || mod.types.get(fn.returnType).kind == TypeKind::Nothing);
@@ -178,94 +513,368 @@ C11EmitOutput emitC11(const LirModule& mod) {
             }
         }
 
+        auto localValExpr = [&](uint32_t id) -> std::string {
+            if (id < fn.locals.size() && fn.locals[id].isMutatingThis) {
+                return "(*_l" + std::to_string(id) + ")";
+            }
+            return "_l" + std::to_string(id);
+        };
+        auto localPtrExpr = [&](uint32_t id) -> std::string {
+            if (id < fn.locals.size() && fn.locals[id].isMutatingThis) {
+                return "_l" + std::to_string(id);
+            }
+            return "(&_l" + std::to_string(id) + ")";
+        };
+
         for (const auto& bb : fn.blocks) {
             if (blockReferenced[bb.id]) {
                 out << "_bb_" << bb.id << ":;\n";
             }
             for (const auto& inst : bb.insts) {
                 emitLineDirective(out, inst.loc.line, escapedFile);
+                uint32_t useLine = (inst.loc.line > 0 ? inst.loc.line : (fn.declLine > 0 ? fn.declLine : 1u));
                 switch (inst.op) {
                 case LirOp::ConstInt:
-                    if (inst.immInt == std::numeric_limits<int32_t>::min()) {
-                        out << "    _l" << inst.dst << " = INT32_MIN;\n";
+                    out << "    _l" << inst.dst << " = " << emitCIntLiteral(mod.types, inst.type, inst.immU64) << ";\n";
+                    break;
+                case LirOp::ConstFloat:
+                    if (mod.types.get(inst.type).kind == TypeKind::F32) {
+                        float fv = static_cast<float>(inst.immF64);
+                        uint32_t bits = 0;
+                        std::memcpy(&bits, &fv, 4u);
+                        out << "    _l" << inst.dst << " = ykrt_c_bits_to_f32(0x" << std::hex << bits << std::dec << "u);\n";
                     } else {
-                        out << "    _l" << inst.dst << " = " << inst.immInt << ";\n";
+                        uint64_t bits = 0;
+                        std::memcpy(&bits, &inst.immF64, 8u);
+                        out << "    _l" << inst.dst << " = ykrt_c_bits_to_f64(0x" << std::hex << bits << std::dec << "ULL);\n";
                     }
                     break;
                 case LirOp::ConstBool:
-                    out << "    _l" << inst.dst << " = " << (inst.immBool ? "1" : "0") << ";\n";
+                    out << "    _l" << inst.dst << " = " << (inst.immBool ? "1u" : "0u") << ";\n";
+                    break;
+                case LirOp::ConstChar:
+                    out << "    _l" << inst.dst << " = " << inst.immChar << "u;\n";
+                    break;
+                case LirOp::ConstString:
+                    if (totalRootSlots > 0) {
+                        emitSyncRoots();
+                    }
+                    out << "    _l" << inst.dst << " = yk_string_new(_sp, \"" << escapeCString(inst.immStr) << "\", " << inst.immStr.size() << "u);\n";
+                    break;
+                case LirOp::ZeroInit:
+                    if (mod.types.get(inst.type).kind == TypeKind::String) {
+                        if (totalRootSlots > 0) {
+                            emitSyncRoots();
+                        }
+                        out << "    _l" << inst.dst << " = yk_string_new(_sp, \"\", 0u);\n";
+                    } else if (mod.types.isAggregate(inst.type)) {
+                        out << "    memset(&_l" << inst.dst << ", 0, sizeof(_l" << inst.dst << "));\n";
+                    } else {
+                        out << "    _l" << inst.dst << " = 0;\n";
+                    }
                     break;
                 case LirOp::Copy:
-                    out << "    _l" << inst.dst << " = _l" << inst.lhs << ";\n";
+                    out << "    " << localValExpr(inst.dst) << " = " << localValExpr(inst.lhs) << ";\n";
                     break;
                 case LirOp::LoadGlobal:
                     out << "    _l" << inst.dst << " = _g->g_" << inst.targetId << ";\n";
                     break;
                 case LirOp::StoreGlobal:
-                    out << "    _g->g_" << inst.targetId << " = _l" << inst.lhs << ";\n";
+                    out << "    _g->g_" << inst.targetId << " = " << localValExpr(inst.lhs) << ";\n";
                     break;
-                case LirOp::NegI32:
-                    out << "    _l" << inst.dst << " = (int32_t)(0u - (uint32_t)_l" << inst.lhs << ");\n";
+                case LirOp::Neg:
+                    if (mod.types.isFloat(inst.type)) {
+                        out << "    _l" << inst.dst << " = -" << localValExpr(inst.lhs) << ";\n";
+                    } else {
+                        out << "    _l" << inst.dst << " = ykrt_c_neg_" << cTypeName(mod.types, inst.type) << "(" << localValExpr(inst.lhs) << ");\n";
+                    }
                     break;
-                case LirOp::NotBool:
-                    out << "    _l" << inst.dst << " = (uint8_t)(_l" << inst.lhs << " == 0);\n";
+                case LirOp::Not:
+                    out << "    _l" << inst.dst << " = (uint8_t)(" << localValExpr(inst.lhs) << " == 0u);\n";
                     break;
-                case LirOp::AddI32:
-                    out << "    _l" << inst.dst << " = (int32_t)((uint32_t)_l" << inst.lhs << " + (uint32_t)_l" << inst.rhs << ");\n";
+                case LirOp::Inv:
+                    out << "    _l" << inst.dst << " = (" << cTypeName(mod.types, inst.type) << ")(~" << localValExpr(inst.lhs) << ");\n";
                     break;
-                case LirOp::SubI32:
-                    out << "    _l" << inst.dst << " = (int32_t)((uint32_t)_l" << inst.lhs << " - (uint32_t)_l" << inst.rhs << ");\n";
+                case LirOp::Add:
+                case LirOp::Sub:
+                case LirOp::Mul:
+                    if (mod.types.isFloat(inst.type)) {
+                        const char* opSym = (inst.op == LirOp::Add) ? " + " : (inst.op == LirOp::Sub ? " - " : " * ");
+                        out << "    _l" << inst.dst << " = " << localValExpr(inst.lhs) << opSym << localValExpr(inst.rhs) << ";\n";
+                    } else {
+                        const char* fnOp = (inst.op == LirOp::Add) ? "add" : (inst.op == LirOp::Sub ? "sub" : "mul");
+                        out << "    _l" << inst.dst << " = ykrt_c_" << fnOp << "_" << cTypeName(mod.types, inst.type) << "(" << localValExpr(inst.lhs) << ", " << localValExpr(inst.rhs) << ");\n";
+                    }
                     break;
-                case LirOp::MulI32:
-                    out << "    _l" << inst.dst << " = (int32_t)((uint32_t)_l" << inst.lhs << " * (uint32_t)_l" << inst.rhs << ");\n";
+                case LirOp::Div:
+                case LirOp::Rem:
+                    if (mod.types.get(inst.type).kind == TypeKind::F32) {
+                        if (inst.op == LirOp::Div) {
+                            out << "    _l" << inst.dst << " = " << localValExpr(inst.lhs) << " / " << localValExpr(inst.rhs) << ";\n";
+                        } else {
+                            out << "    _l" << inst.dst << " = fmodf(" << localValExpr(inst.lhs) << ", " << localValExpr(inst.rhs) << ");\n";
+                        }
+                    } else if (mod.types.get(inst.type).kind == TypeKind::F64) {
+                        if (inst.op == LirOp::Div) {
+                            out << "    _l" << inst.dst << " = " << localValExpr(inst.lhs) << " / " << localValExpr(inst.rhs) << ";\n";
+                        } else {
+                            out << "    _l" << inst.dst << " = fmod(" << localValExpr(inst.lhs) << ", " << localValExpr(inst.rhs) << ");\n";
+                        }
+                    } else {
+                        out << "    _frame.line = " << static_cast<int32_t>(useLine) << ";\n";
+                        const char* fnOp = (inst.op == LirOp::Div) ? "div" : "rem";
+                        out << "    _l" << inst.dst << " = ykrt_c_" << fnOp << "_" << cTypeName(mod.types, inst.type) << "(_sp, " << localValExpr(inst.lhs) << ", " << localValExpr(inst.rhs) << ");\n";
+                    }
                     break;
-                case LirOp::DivI32:
-                    out << "    _frame.line = " << static_cast<int32_t>(inst.loc.line > 0 ? inst.loc.line : fn.declLine) << ";\n";
-                    out << "    _l" << inst.dst << " = ykrt_c_div_i32(_sp, _l" << inst.lhs << ", _l" << inst.rhs << ");\n";
+                case LirOp::BitAnd:
+                    out << "    _l" << inst.dst << " = (" << cTypeName(mod.types, inst.type) << ")(" << localValExpr(inst.lhs) << " & " << localValExpr(inst.rhs) << ");\n";
                     break;
-                case LirOp::RemI32:
-                    out << "    _frame.line = " << static_cast<int32_t>(inst.loc.line > 0 ? inst.loc.line : fn.declLine) << ";\n";
-                    out << "    _l" << inst.dst << " = ykrt_c_rem_i32(_sp, _l" << inst.lhs << ", _l" << inst.rhs << ");\n";
+                case LirOp::BitOr:
+                    out << "    _l" << inst.dst << " = (" << cTypeName(mod.types, inst.type) << ")(" << localValExpr(inst.lhs) << " | " << localValExpr(inst.rhs) << ");\n";
                     break;
-                case LirOp::EqI32:
-                    out << "    _l" << inst.dst << " = (uint8_t)(_l" << inst.lhs << " == _l" << inst.rhs << ");\n";
+                case LirOp::BitXor:
+                    out << "    _l" << inst.dst << " = (" << cTypeName(mod.types, inst.type) << ")(" << localValExpr(inst.lhs) << " ^ " << localValExpr(inst.rhs) << ");\n";
                     break;
-                case LirOp::NeI32:
-                    out << "    _l" << inst.dst << " = (uint8_t)(_l" << inst.lhs << " != _l" << inst.rhs << ");\n";
+                case LirOp::Shl:
+                    out << "    _l" << inst.dst << " = ykrt_c_shl_" << cTypeName(mod.types, inst.type) << "(" << localValExpr(inst.lhs) << ", " << localValExpr(inst.rhs) << ");\n";
                     break;
-                case LirOp::LtI32:
-                    out << "    _l" << inst.dst << " = (uint8_t)(_l" << inst.lhs << " < _l" << inst.rhs << ");\n";
+                case LirOp::Shr:
+                    out << "    _l" << inst.dst << " = ykrt_c_shr_" << cTypeName(mod.types, inst.type) << "(" << localValExpr(inst.lhs) << ", " << localValExpr(inst.rhs) << ");\n";
                     break;
-                case LirOp::LeI32:
-                    out << "    _l" << inst.dst << " = (uint8_t)(_l" << inst.lhs << " <= _l" << inst.rhs << ");\n";
+                case LirOp::Ushr:
+                    out << "    _l" << inst.dst << " = ykrt_c_ushr_" << cTypeName(mod.types, inst.type) << "(" << localValExpr(inst.lhs) << ", " << localValExpr(inst.rhs) << ");\n";
                     break;
-                case LirOp::GtI32:
-                    out << "    _l" << inst.dst << " = (uint8_t)(_l" << inst.lhs << " > _l" << inst.rhs << ");\n";
+                case LirOp::Eq:
+                case LirOp::Ne:
+                case LirOp::Lt:
+                case LirOp::Le:
+                case LirOp::Gt:
+                case LirOp::Ge: {
+                    const char* cmpOp = (inst.op == LirOp::Eq) ? " == " : (inst.op == LirOp::Ne ? " != " : (inst.op == LirOp::Lt ? " < " : (inst.op == LirOp::Le ? " <= " : (inst.op == LirOp::Gt ? " > " : " >= "))));
+                    if (mod.types.get(inst.type).kind == TypeKind::Boolean) {
+                        out << "    _l" << inst.dst << " = (uint8_t)((" << localValExpr(inst.lhs) << " != 0u)" << cmpOp << "(" << localValExpr(inst.rhs) << " != 0u));\n";
+                    } else {
+                        out << "    _l" << inst.dst << " = (uint8_t)(" << localValExpr(inst.lhs) << cmpOp << localValExpr(inst.rhs) << ");\n";
+                    }
                     break;
-                case LirOp::GeI32:
-                    out << "    _l" << inst.dst << " = (uint8_t)(_l" << inst.lhs << " >= _l" << inst.rhs << ");\n";
+                }
+                case LirOp::NumCast: {
+                    std::string dstC = cTypeName(mod.types, inst.type);
+                    std::string srcV = localValExpr(inst.lhs);
+                    if (mod.types.isFloat(inst.srcType) && mod.types.isInteger(inst.type)) {
+                        std::string helper = "yk_f64_to_" + cTypeSuffix(mod.types, inst.type);
+                        out << "    _l" << inst.dst << " = " << helper << "((double)" << srcV << ");\n";
+                    } else if (mod.types.isInteger(inst.srcType) && mod.types.isInteger(inst.type)) {
+                        if (mod.types.isSignedInt(inst.type) && !mod.types.isSignedInt(inst.srcType)) {
+                            std::string uDst = "uint" + std::to_string(mod.types.intBitWidth(inst.type)) + "_t";
+                            out << "    _l" << inst.dst << " = (" << dstC << ")(" << uDst << ")" << srcV << ";\n";
+                        } else if (mod.types.isSignedInt(inst.type)) {
+                            std::string uDst = "uint" + std::to_string(mod.types.intBitWidth(inst.type)) + "_t";
+                            out << "    _l" << inst.dst << " = (" << dstC << ")(" << uDst << ")(" << srcV << ");\n";
+                        } else {
+                            out << "    _l" << inst.dst << " = (" << dstC << ")" << srcV << ";\n";
+                        }
+                    } else {
+                        out << "    _l" << inst.dst << " = (" << dstC << ")" << srcV << ";\n";
+                    }
                     break;
-                case LirOp::EqBool:
-                    out << "    _l" << inst.dst << " = (uint8_t)((_l" << inst.lhs << " != 0) == (_l" << inst.rhs << " != 0));\n";
+                }
+                case LirOp::CharFromInt:
+                    out << "    _frame.line = " << static_cast<int32_t>(useLine) << ";\n";
+                    out << "    _l" << inst.dst << " = yk_char_from_i32(_sp, " << localValExpr(inst.lhs) << ");\n";
                     break;
-                case LirOp::NeBool:
-                    out << "    _l" << inst.dst << " = (uint8_t)((_l" << inst.lhs << " != 0) != (_l" << inst.rhs << " != 0));\n";
+                case LirOp::CharCode:
+                    out << "    _l" << inst.dst << " = (int32_t)" << localValExpr(inst.lhs) << ";\n";
                     break;
-                case LirOp::Call:
-                    out << "    _frame.line = " << static_cast<int32_t>(inst.loc.line > 0 ? inst.loc.line : fn.declLine) << ";\n";
+                case LirOp::CharAddInt:
+                    out << "    _frame.line = " << static_cast<int32_t>(useLine) << ";\n";
+                    out << "    _l" << inst.dst << " = yk_char_add_i32(_sp, " << localValExpr(inst.lhs) << ", " << localValExpr(inst.rhs) << ");\n";
+                    break;
+                case LirOp::CharSubInt:
+                    out << "    _frame.line = " << static_cast<int32_t>(useLine) << ";\n";
+                    out << "    _l" << inst.dst << " = yk_char_sub_i32(_sp, " << localValExpr(inst.lhs) << ", " << localValExpr(inst.rhs) << ");\n";
+                    break;
+                case LirOp::CharSubChar:
+                    out << "    _l" << inst.dst << " = (int32_t)((int64_t)" << localValExpr(inst.lhs) << " - (int64_t)" << localValExpr(inst.rhs) << ");\n";
+                    break;
+                case LirOp::StrLen:
+                    out << "    _l" << inst.dst << " = (int32_t)yk_string_len(" << localValExpr(inst.lhs) << ");\n";
+                    break;
+                case LirOp::StrConcat:
+                    if (totalRootSlots > 0) {
+                        emitSyncRoots();
+                    }
+                    out << "    _l" << inst.dst << " = yk_string_concat(_sp, " << localValExpr(inst.lhs) << ", " << localValExpr(inst.rhs) << ");\n";
+                    break;
+                case LirOp::StrEq:
+                    out << "    _l" << inst.dst << " = (uint8_t)yk_string_equals(" << localValExpr(inst.lhs) << ", " << localValExpr(inst.rhs) << ");\n";
+                    break;
+                case LirOp::StrHash:
+                    out << "    _l" << inst.dst << " = yk_string_hash(" << localValExpr(inst.lhs) << ");\n";
+                    break;
+                case LirOp::StrTrimIndent:
+                    if (totalRootSlots > 0) {
+                        emitSyncRoots();
+                    }
+                    out << "    _l" << inst.dst << " = yk_string_trim_indent(_sp, " << localValExpr(inst.lhs) << ");\n";
+                    break;
+                case LirOp::StrDecodeNext:
+                    out << "    {\n";
+                    out << "        uint32_t _cur = (uint32_t)" << localValExpr(inst.rhs) << ";\n";
+                    out << "        uint32_t _cp = 0u;\n";
+                    out << "        _l" << inst.dst << " = (uint8_t)(yk_string_decode_next(" << localValExpr(inst.lhs) << ", &_cur, &_cp) != 0);\n";
+                    out << "        " << localValExpr(inst.rhs) << " = (int32_t)_cur;\n";
+                    out << "        _l" << inst.targetId << " = _cp;\n";
+                    out << "    }\n";
+                    break;
+                case LirOp::FmtScalar:
+                    if (totalRootSlots > 0) {
+                        emitSyncRoots();
+                    }
+                    switch (mod.types.get(inst.srcType).kind) {
+                    case TypeKind::Boolean:
+                        out << "    _l" << inst.dst << " = yk_fmt_bool(_sp, " << localValExpr(inst.lhs) << ");\n";
+                        break;
+                    case TypeKind::I8:
+                    case TypeKind::I16:
+                    case TypeKind::I32:
+                        out << "    _l" << inst.dst << " = yk_fmt_i32(_sp, (int32_t)" << localValExpr(inst.lhs) << ");\n";
+                        break;
+                    case TypeKind::I64:
+                    case TypeKind::NInt:
+                        out << "    _l" << inst.dst << " = yk_fmt_i64(_sp, " << localValExpr(inst.lhs) << ");\n";
+                        break;
+                    case TypeKind::U8:
+                    case TypeKind::U16:
+                    case TypeKind::U32:
+                        out << "    _l" << inst.dst << " = yk_fmt_u32(_sp, (uint32_t)" << localValExpr(inst.lhs) << ");\n";
+                        break;
+                    case TypeKind::U64:
+                    case TypeKind::NUInt:
+                        out << "    _l" << inst.dst << " = yk_fmt_u64(_sp, " << localValExpr(inst.lhs) << ");\n";
+                        break;
+                    case TypeKind::F32:
+                        out << "    _l" << inst.dst << " = yk_fmt_f32(_sp, " << localValExpr(inst.lhs) << ");\n";
+                        break;
+                    case TypeKind::F64:
+                        out << "    _l" << inst.dst << " = yk_fmt_f64(_sp, " << localValExpr(inst.lhs) << ");\n";
+                        break;
+                    case TypeKind::Char:
+                        out << "    _l" << inst.dst << " = yk_fmt_char(_sp, " << localValExpr(inst.lhs) << ");\n";
+                        break;
+                    case TypeKind::Unit:
+                        out << "    _l" << inst.dst << " = yk_fmt_unit(_sp);\n";
+                        break;
+                    default:
+                        out << "    _l" << inst.dst << " = " << localValExpr(inst.lhs) << ";\n";
+                        break;
+                    }
+                    break;
+                case LirOp::HashScalar:
+                    switch (mod.types.get(inst.srcType).kind) {
+                    case TypeKind::Boolean:
+                        out << "    _l" << inst.dst << " = (" << localValExpr(inst.lhs) << " != 0u) ? 1231 : 1237;\n";
+                        break;
+                    case TypeKind::I8:
+                    case TypeKind::I16:
+                    case TypeKind::I32:
+                    case TypeKind::U8:
+                    case TypeKind::U16:
+                    case TypeKind::U32:
+                    case TypeKind::Char:
+                        out << "    _l" << inst.dst << " = (int32_t)" << localValExpr(inst.lhs) << ";\n";
+                        break;
+                    case TypeKind::I64:
+                    case TypeKind::U64:
+                    case TypeKind::NInt:
+                    case TypeKind::NUInt:
+                        out << "    { uint64_t _hv = (uint64_t)" << localValExpr(inst.lhs) << "; _l" << inst.dst << " = (int32_t)(uint32_t)(_hv ^ (_hv >> 32u)); }\n";
+                        break;
+                    case TypeKind::F32:
+                        out << "    _l" << inst.dst << " = yk_hash_f32(" << localValExpr(inst.lhs) << ");\n";
+                        break;
+                    case TypeKind::F64:
+                        out << "    _l" << inst.dst << " = yk_hash_f64(" << localValExpr(inst.lhs) << ");\n";
+                        break;
+                    default:
+                        out << "    _l" << inst.dst << " = 0;\n";
+                        break;
+                    }
+                    break;
+                case LirOp::FieldGet:
+                    out << "    _l" << inst.dst << " = " << localPtrExpr(inst.lhs) << "->f_" << inst.targetId << ";\n";
+                    break;
+                case LirOp::FieldSet:
+                    out << "    " << localPtrExpr(inst.lhs) << "->f_" << inst.targetId << " = " << localValExpr(inst.rhs) << ";\n";
+                    break;
+                case LirOp::BoundsCheck:
+                    out << "    _frame.line = " << static_cast<int32_t>(useLine) << ";\n";
+                    out << "    yk_bounds_check(_sp, " << localValExpr(inst.lhs) << ", " << static_cast<uint32_t>(inst.immU64) << "u);\n";
+                    break;
+                case LirOp::ArrayGet:
+                    out << "    _l" << inst.dst << " = " << localPtrExpr(inst.lhs) << "->data[" << localValExpr(inst.rhs) << "];\n";
+                    break;
+                case LirOp::ArraySet:
+                    out << "    " << localPtrExpr(inst.lhs) << "->data[" << localValExpr(inst.rhs) << "] = " << localValExpr(inst.args[0]) << ";\n";
+                    break;
+                case LirOp::RangeMake:
+                    out << "    _l" << inst.dst << " = ykrt_c_range_make_" << cAggregateTag(mod.types, inst.type) << "(" << localValExpr(inst.lhs) << ", " << localValExpr(inst.rhs) << ", " << static_cast<unsigned>(inst.immSubKind)
+                        << "u);\n";
+                    break;
+                case LirOp::RangeSetStep:
+                    out << "    _frame.line = " << static_cast<int32_t>(useLine) << ";\n";
+                    out << "    _l" << inst.dst << " = ykrt_c_range_step_" << cAggregateTag(mod.types, inst.type) << "(_sp, " << localValExpr(inst.lhs) << ", (int64_t)" << localValExpr(inst.rhs) << ");\n";
+                    break;
+                case LirOp::RangeContains:
+                    out << "    _l" << inst.dst << " = ykrt_c_range_contains_" << cAggregateTag(mod.types, inst.type) << "(" << localValExpr(inst.lhs) << ", " << localValExpr(inst.rhs) << ");\n";
+                    break;
+                case LirOp::RangeStart:
+                    out << "    _l" << inst.dst << " = _l" << inst.lhs << ".start;\n";
+                    break;
+                case LirOp::RangeEnd:
+                    out << "    _l" << inst.dst << " = _l" << inst.lhs << ".end;\n";
+                    break;
+                case LirOp::RangeStepVal:
+                    out << "    _l" << inst.dst << " = _l" << inst.lhs << ".step;\n";
+                    break;
+                case LirOp::RangeIsDown:
+                    out << "    _l" << inst.dst << " = _l" << inst.lhs << ".is_down;\n";
+                    break;
+                case LirOp::RangeIsEmpty:
+                    out << "    _l" << inst.dst << " = _l" << inst.lhs << ".is_empty;\n";
+                    break;
+                case LirOp::Call: {
+                    if (totalRootSlots > 0) {
+                        emitSyncRoots();
+                    }
+                    out << "    _frame.line = " << static_cast<int32_t>(useLine) << ";\n";
                     out << "    ";
                     if (inst.dst != INVALID_LIR_ID) {
                         out << "_l" << inst.dst << " = ";
                     }
                     out << funcSymbols[inst.targetId] << "(_sp";
-                    for (uint32_t argLocal : inst.args) {
-                        out << ", _l" << argLocal;
+                    const auto& calleeFn = mod.functions[inst.targetId];
+                    for (size_t ai = 0; ai < inst.args.size(); ++ai) {
+                        if (ai == 0 && calleeFn.firstParamIsMutatingRef) {
+                            out << ", " << localPtrExpr(inst.args[ai]);
+                        } else {
+                            out << ", " << localValExpr(inst.args[ai]);
+                        }
                     }
                     out << ");\n";
                     break;
-                case LirOp::BuiltinPrintlnInt:
-                    out << "    _frame.line = " << static_cast<int32_t>(inst.loc.line > 0 ? inst.loc.line : fn.declLine) << ";\n";
-                    out << "    yk_println_int(_l" << inst.lhs << ");\n";
+                }
+                case LirOp::IntrinsicPrintStr:
+                    out << "    _frame.line = " << static_cast<int32_t>(useLine) << ";\n";
+                    out << "    yk_print_str(" << localValExpr(inst.lhs) << ");\n";
+                    break;
+                case LirOp::IntrinsicPrintlnStr:
+                    out << "    _frame.line = " << static_cast<int32_t>(useLine) << ";\n";
+                    out << "    yk_println_str(" << localValExpr(inst.lhs) << ");\n";
+                    break;
+                case LirOp::IntrinsicPanicStr:
+                    out << "    _frame.line = " << static_cast<int32_t>(useLine) << ";\n";
+                    out << "    yk_panic_str(_sp, " << localValExpr(inst.lhs) << ");\n";
                     break;
                 }
             }
@@ -276,14 +885,18 @@ C11EmitOutput emitC11(const LirModule& mod) {
                 out << "    goto _bb_" << bb.term.targetTrue << ";\n";
                 break;
             case LirTerm::Kind::Branch:
-                out << "    if (_l" << bb.term.valueLocal << " != 0) { goto _bb_" << bb.term.targetTrue << "; } else { goto _bb_" << bb.term.targetFalse << "; }\n";
+                out << "    if (" << localValExpr(bb.term.valueLocal) << " != 0u) { goto _bb_" << bb.term.targetTrue << "; } else { goto _bb_" << bb.term.targetFalse << "; }\n";
                 break;
             case LirTerm::Kind::Return:
                 out << "    yk_frame_pop(_sp, &_frame);\n";
                 if (bb.term.hasReturnValue && !isVoidRet) {
-                    out << "    return _l" << bb.term.valueLocal << ";\n";
+                    out << "    return " << localValExpr(bb.term.valueLocal) << ";\n";
                 } else if (!isVoidRet) {
-                    out << "    return 0;\n";
+                    if (mod.types.isAggregate(fn.returnType)) {
+                        out << "    { " << cTypeName(mod.types, fn.returnType) << " _z = {0}; return _z; }\n";
+                    } else {
+                        out << "    return 0;\n";
+                    }
                 } else {
                     out << "    return;\n";
                 }
@@ -291,7 +904,11 @@ C11EmitOutput emitC11(const LirModule& mod) {
             case LirTerm::Kind::Unreachable:
                 out << "    yk_frame_pop(_sp, &_frame);\n";
                 if (!isVoidRet) {
-                    out << "    return 0;\n";
+                    if (mod.types.isAggregate(fn.returnType)) {
+                        out << "    { " << cTypeName(mod.types, fn.returnType) << " _z = {0}; return _z; }\n";
+                    } else {
+                        out << "    return 0;\n";
+                    }
                 } else {
                     out << "    return;\n";
                 }
@@ -302,7 +919,6 @@ C11EmitOutput emitC11(const LirModule& mod) {
         out << "}\n\n";
     }
 
-    // 初始化包装
     if (mod.initFuncIndex >= 0) {
         out << "static void _yk_mod_init(YkSpace* _sp, void* _globals) {\n";
         out << "    (void)_globals;\n";
@@ -310,11 +926,10 @@ C11EmitOutput emitC11(const LirModule& mod) {
         out << "}\n\n";
     }
 
-    // 入口包装（当前导出 main）
     bool hasMain = (mod.mainFuncIndex >= 0);
     if (hasMain) {
         const auto& mainFn = mod.functions[static_cast<size_t>(mod.mainFuncIndex)];
-        bool mainReturnsInt = (mod.types.get(mainFn.returnType).kind == TypeKind::Int);
+        bool mainReturnsInt = (mod.types.get(mainFn.returnType).kind == TypeKind::I32);
         out << "static void _yk_wrap_main(YkSpace* _sp, void* _args, void* _ret) {\n";
         out << "    (void)_args;\n";
         if (mainReturnsInt) {
@@ -331,16 +946,38 @@ C11EmitOutput emitC11(const LirModule& mod) {
         out << "};\n\n";
     }
 
-    // 模块描述符
+    std::vector<std::string> globalRefOffsetExprs;
+    std::string globalStructTag = "YkGlobals_" + sanitizeIdent(mod.moduleName);
+    for (const auto& g : mod.globals) {
+        const TypeInfo& gti = mod.types.get(g.type);
+        if (gti.hasRefs) {
+            for (uint32_t ro : gti.refOffsets) {
+                globalRefOffsetExprs.push_back("(uint32_t)(offsetof(" + globalStructTag + ", g_" + std::to_string(g.id) + ") + " + std::to_string(ro) + "u)");
+            }
+        }
+    }
+    if (!globalRefOffsetExprs.empty()) {
+        out << "static const uint32_t _yk_global_ref_offsets[] = {\n    ";
+        for (size_t i = 0; i < globalRefOffsetExprs.size(); ++i) {
+            if (i > 0) {
+                out << ", ";
+            }
+            out << globalRefOffsetExprs[i];
+        }
+        out << "\n};\n\n";
+    }
+
     out << "const YkModuleDesc " << result.moduleSymbol << " = {\n";
     out << "    YK_RUNTIME_ABI_VERSION,\n";
     out << "    \"" << escapeCString(mod.moduleName) << "\",\n";
     out << "    " << (!mod.globals.empty() ? "&_yk_mod_slot" : "NULL") << ",\n";
-    out << "    " << (!mod.globals.empty() ? ("sizeof(YkGlobals_" + mod.moduleName + ")") : "0u") << ",\n";
-    out << "    " << (!mod.globals.empty() ? ("_Alignof(YkGlobals_" + mod.moduleName + ")") : "0u") << ",\n";
+    out << "    " << (!mod.globals.empty() ? ("sizeof(" + globalStructTag + ")") : "0u") << ",\n";
+    out << "    " << (!mod.globals.empty() ? ("_Alignof(" + globalStructTag + ")") : "0u") << ",\n";
     out << "    " << (mod.initFuncIndex >= 0 ? "_yk_mod_init" : "NULL") << ",\n";
     out << "    " << (hasMain ? "1u" : "0u") << ",\n";
-    out << "    " << (hasMain ? "_yk_exports" : "NULL") << "\n";
+    out << "    " << (hasMain ? "_yk_exports" : "NULL") << ",\n";
+    out << "    " << globalRefOffsetExprs.size() << "u,\n";
+    out << "    " << (!globalRefOffsetExprs.empty() ? "_yk_global_ref_offsets" : "NULL") << "\n";
     out << "};\n";
 
     result.cSource = out.str();

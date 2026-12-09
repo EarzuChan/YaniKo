@@ -1,5 +1,6 @@
 #include "backend/mangler.hpp"
 
+#include <cstdio>
 #include <iomanip>
 #include <sstream>
 
@@ -12,27 +13,62 @@ std::string encodeSegment(const std::string& s) {
         return "0";
     }
     std::string clean;
-    clean.reserve(s.size());
+    clean.reserve(s.size() + 8);
     for (unsigned char ch : s) {
         if ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_') {
             clean.push_back(static_cast<char>(ch));
         } else {
-            clean.push_back('_');
+            char hex[6];
+            std::snprintf(hex, sizeof(hex), "_x%02x", static_cast<unsigned>(ch));
+            clean += hex;
         }
     }
     return std::to_string(clean.size()) + clean;
 }
 
 std::string encodeType(TypeId id, const TypeTable& types) {
-    switch (types.get(id).kind) {
+    const TypeInfo& ti = types.get(id);
+    switch (ti.kind) {
     case TypeKind::Unit:
         return "u";
     case TypeKind::Nothing:
         return "x";
     case TypeKind::Boolean:
         return "z";
-    case TypeKind::Int:
+    case TypeKind::I8:
+        return "b";
+    case TypeKind::I16:
+        return "s";
+    case TypeKind::I32:
         return "i";
+    case TypeKind::I64:
+        return "l";
+    case TypeKind::U8:
+        return "B";
+    case TypeKind::U16:
+        return "S";
+    case TypeKind::U32:
+        return "I";
+    case TypeKind::U64:
+        return "L";
+    case TypeKind::NInt:
+        return "n";
+    case TypeKind::NUInt:
+        return "N";
+    case TypeKind::F32:
+        return "f";
+    case TypeKind::F64:
+        return "d";
+    case TypeKind::Char:
+        return "c";
+    case TypeKind::String:
+        return "T";
+    case TypeKind::Struct:
+        return "V" + encodeSegment(ti.name) + "_";
+    case TypeKind::InlineArray:
+        return "A" + std::to_string(ti.arrayLen) + "_" + encodeType(ti.elemType, types);
+    case TypeKind::Range:
+        return "R" + encodeType(ti.elemType, types);
     case TypeKind::Invalid:
         return "e";
     }

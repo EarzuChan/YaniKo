@@ -1,0 +1,23 @@
+fun main() {
+    var acc = 10
+    val a1 = InlineArray<Int, 4> { i ->
+        acc += i
+        acc
+    }
+    println("a1=${a1} size=${a1.size} acc=${acc}")
+
+    val a2 = InlineArray<Float, 3> { it.toFloat() * 1.5f }
+    val a3 = inlineArrayOf(10, 11, 13, 16)
+    val bArr: InlineArray<Byte, 3> = inlineArrayOf(1, 2, 3)
+    println("a2=${a2} eq=${a1 == a3} bArr=${bArr}")
+
+    var strs = InlineArray<String, 3> { i -> "s${i}" }
+    strs[1] = "mid"
+    println("strs=${strs}")
+
+    for (x in a1) {
+        print("${x} ")
+    }
+    println()
+    println("in11=${11 in a1} notIn99=${99 !in a1}")
+}

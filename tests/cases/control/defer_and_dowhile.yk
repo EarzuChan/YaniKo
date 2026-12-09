@@ -1,0 +1,70 @@
+fun testReturnOrder(): Int {
+    var x = 1
+    defer {
+        println("ret_defer_b x=${x}")
+        x = 99
+    }
+    defer {
+        println("ret_defer_a x=${x}")
+        x = 2
+    }
+    return x
+}
+
+fun testEarlySkip(flag: Boolean) {
+    defer { println("first") }
+    if (flag) {
+        return
+    }
+    defer { println("second") }
+}
+
+fun testDoWhileDefer() {
+    var i = 0
+    do {
+        i += 1
+        val cur = i
+        defer { println("do_defer cur=${cur}") }
+        if (cur == 2) {
+            println("do_continue cur=${cur}")
+            continue
+        }
+        println("do_body cur=${cur}")
+    } while (cur < 3)
+}
+
+fun testDoWhileCondBeforeDefer() {
+    var k = 0
+    do {
+        val condCheck = (k == 0)
+        defer {
+            k += 10
+            println("after_cond k=${k}")
+        }
+        k += 1
+    } while (condCheck)
+    println("final k=${k}")
+}
+
+fun testLoopBreakDefer() {
+    outer@ for (i in 1..2) {
+        defer { println("outer_${i}") }
+        var j = 0
+        while (j < 2) {
+            j += 1
+            defer { println("inner_${i}_${j}") }
+            if (i == 2 && j == 1) {
+                break@outer
+            }
+        }
+    }
+}
+
+fun main() {
+    println("ret=${testReturnOrder()}")
+    testEarlySkip(true)
+    testEarlySkip(false)
+    testDoWhileDefer()
+    testDoWhileCondBeforeDefer()
+    testLoopBreakDefer()
+}

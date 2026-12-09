@@ -1,0 +1,26 @@
+const val ARR_LEN = 3
+
+var evalOrder = ""
+
+fun trace(tag: String, v: Int): Int {
+    evalOrder = evalOrder + tag
+    return v
+}
+
+fun calc(a: Int, b: Int = a * 2, c: Int = b + 1): Int = a * 100 + b * 10 + c
+
+fun outerCalc(base: Int, scale: Int): Int {
+    val offset = 5
+    fun rec(n: Int): Int = if (n <= 0) offset + base else n * scale + rec(n - 1)
+    return rec(3)
+}
+
+fun main() {
+    val arr = InlineArray<Int, ARR_LEN> { i -> i + 1 }
+    println("arr=${arr}")
+    println("def=${calc(3)} ${calc(3, c = 9)}")
+
+    val r = calc(c = trace("C", 1), a = trace("A", 2))
+    println("named=${r} order=${evalOrder}")
+    println("local=${outerCalc(10, 2)}")
+}

@@ -1,0 +1,73 @@
+struct Empty
+
+@Align(16)
+data struct Vec2(var x: Float, var y: Float) {
+    var tag: String = "v"
+
+    constructor(v: Float) : this(v, v) {
+        tag = "diag"
+    }
+
+    mutating fun scale(k: Float) {
+        x *= k
+        y *= k
+    }
+
+    mutating fun swapWith(other: Vec2) {
+        val oldX = x
+        val oldY = y
+        x = other.y
+        y = other.x
+        println("inside swapWith old=${oldX},${oldY}")
+    }
+}
+
+struct Holder(initV: Vec2) {
+    var pos: Vec2 = initV
+    var count: Int = 0
+
+    init {
+        count = 1
+    }
+
+    mutating fun moveRight(dx: Float) {
+        pos.x += dx
+        count += 1
+    }
+}
+
+var globalVec = Vec2(1.0f, 2.0f)
+var sideEvalCount = 0
+
+fun nextIdx(i: Int): Int {
+    sideEvalCount += 1
+    return i
+}
+
+fun main() {
+    val e1 = Empty()
+    val e2 = Empty()
+    println("${e1} eq=${e1 == e2} hash=${e1.hashCode()}")
+
+    var v1 = Vec2(3.0f, 4.0f)
+    val v2 = v1.copy(y = 10.0f)
+    val (cx, cy) = v2
+    println("v1=${v1} v2=${v2} comp=${cx},${cy}")
+    println("diag=${Vec2(5.0f)}")
+
+    // 自身别名传参 mutating fun
+    v1.swapWith(v1)
+    println("after swapWith=${v1}")
+
+    // 取出-修改-写回（确保下标副作用函数只求值一次）
+    var arr = inlineArrayOf(Holder(Vec2(1.0f, 2.0f)), Holder(Vec2(3.0f, 4.0f)))
+    arr[nextIdx(1)].pos.scale(2.0f)
+    arr[nextIdx(0)].moveRight(5.0f)
+    globalVec.scale(3.0f)
+    println("side=${sideEvalCount} arr0=${arr[0]} arr1=${arr[1]} g=${globalVec}")
+
+    // NaN 字段相等性（遵循 IEEE 754）
+    val nanA = Vec2(Float.NaN, 1.0f)
+    val nanB = Vec2(Float.NaN, 1.0f)
+    println("nanEq=${nanA == nanB}")
+}

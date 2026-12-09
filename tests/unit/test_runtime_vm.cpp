@@ -3,6 +3,8 @@
 #include "yaniko/compiler.h"
 #include "yaniko/runtime.h"
 
+#include <cstdlib>
+#include <cstring>
 #include <string>
 #include <vector>
 
@@ -23,7 +25,6 @@ YK_TEST(ykb_magic_and_version_validation) {
     size_t sz = 0;
     const uint8_t* ptr = yk_compile_output_bytes(res, &sz);
     YK_ASSERT_TRUE(sz >= 28);
-    // 校验魔数 0D 00 07 21
     YK_ASSERT_EQ(ptr[0], static_cast<uint8_t>(0x0D));
     YK_ASSERT_EQ(ptr[1], static_cast<uint8_t>(0x00));
     YK_ASSERT_EQ(ptr[2], static_cast<uint8_t>(0x07));
@@ -42,17 +43,14 @@ YK_TEST(ykb_magic_and_version_validation) {
     YK_ASSERT_EQ(yk_space_call_main(space, modName, &exitCode), YK_OK);
     YK_ASSERT_EQ(exitCode, 42);
 
-    // 破坏魔数应被拒绝
     std::vector<uint8_t> badMagic = good;
     badMagic[0] = 0xFF;
     YK_ASSERT_EQ(yk_space_load_bytecode(space, badMagic.data(), badMagic.size(), modName, sizeof(modName)), YK_ERR_BAD_BYTECODE);
 
-    // 不匹配大版本号应被拒绝
     std::vector<uint8_t> badVer = good;
     badVer[4] = 1;
     YK_ASSERT_EQ(yk_space_load_bytecode(space, badVer.data(), badVer.size(), modName, sizeof(modName)), YK_ERR_BAD_BYTECODE);
 
-    // 截断文件应被拒绝
     YK_ASSERT_EQ(yk_space_load_bytecode(space, good.data(), good.size() / 2, modName, sizeof(modName)), YK_ERR_BAD_BYTECODE);
 
     yk_space_destroy(space);
@@ -86,4 +84,61 @@ fun main(): Int = boom(0)
     YK_ASSERT_EQ(yk_space_call_main(space, modName, &exitCode), YK_ERR_PANIC);
     YK_ASSERT_CONTAINS(yk_space_last_error(space), "division by zero");
     yk_space_destroy(space);
+}
+
+YK_TEST(runtime_dragon4_format_and_utf8_validation) {
+    YkSpace* sp = yk_space_create();
+    YK_ASSERT_TRUE(sp != nullptr);
+
+    // 浮点特殊值与边界格式校验（与 Kotlin 一致）
+    double negZero = 0.0;
+    uint64_t nzBits = 0x8000000000000000ULL;
+    std::memcpy(&negZero, &nzBits, 8);
+    YK_ASSERT_EQ(std::string(yk_string_data(yk_fmt_f64(sp, negZero))), std::string("-0.0"));
+    YK_ASSERT_EQ(std::string(yk_string_data(yk_fmt_f64(sp, 0.0))), std::string("0.0"));
+    YK_ASSERT_EQ(std::string(yk_string_data(yk_fmt_f64(sp, 1.0))), std::string("1.0"));
+    YK_ASSERT_EQ(std::string(yk_string_data(yk_fmt_f64(sp, -2.5))), std::string("-2.5"));
+    YK_ASSERT_EQ(std::string(yk_string_data(yk_fmt_f64(sp, 0.1 + 0.2))), std::string("0.30000000000000004"));
+    YK_ASSERT_EQ(std::string(yk_string_data(yk_fmt_f64(sp, 0.3))), std::string("0.3"));
+    YK_ASSERT_EQ(std::string(yk_string_data(yk_fmt_f64(sp, 0.001))), std::string("0.001"));
+    YK_ASSERT_EQ(std::string(yk_string_data(yk_fmt_f64(sp, 0.00015))), std::string("1.5E-4"));
+    YK_ASSERT_EQ(std::string(yk_string_data(yk_fmt_f64(sp, 1.0e10))), std::string("1.0E10"));
+
+    // 验证 Double.MIN_VALUE (5.0E-324) 与可还原性
+    double dMin = 0.0;
+    uint64_t dMinBits = 1ULL;
+    std::memcpy(&dMin, &dMinBits, 8);
+    std::string dMinStr = yk_string_data(yk_fmt_f64(sp, dMin));
+    YK_ASSERT_EQ(dMinStr, std::string("5.0E-324"));
+    YK_ASSERT_EQ(std::strtod(dMinStr.c_str(), nullptr), dMin);
+
+    // 验证 Float 最短表示与可还原性
+    YK_ASSERT_EQ(std::string(yk_string_data(yk_fmt_f32(sp, 0.1f))), std::string("0.1"));
+    float fMin = 0.0f;
+    uint32_t fMinBits = 1u;
+    std::memcpy(&fMin, &fMinBits, 4);
+    std::string fMinStr = yk_string_data(yk_fmt_f32(sp, fMin));
+    YK_ASSERT_EQ(fMinStr, std::string("1.0E-45"));
+    YK_ASSERT_EQ(std::strtof(fMinStr.c_str(), nullptr), fMin);
+
+    // 非法 UTF-8 替换与内嵌 '\0'
+    const char rawBytes[] = {'a', '\0', static_cast<char>(0xFF), 'b'};
+    YkString* s = yk_string_new(sp, rawBytes, 4u);
+    YK_ASSERT_EQ(yk_string_len(s), static_cast<uint32_t>(6u)); // 'a', '\0', EF BF BD, 'b'
+    const char* sd = yk_string_data(s);
+    YK_ASSERT_EQ(sd[0], 'a');
+    YK_ASSERT_EQ(sd[1], '\0');
+    YK_ASSERT_EQ(static_cast<uint8_t>(sd[2]), static_cast<uint8_t>(0xEF));
+    YK_ASSERT_EQ(static_cast<uint8_t>(sd[3]), static_cast<uint8_t>(0xBF));
+    YK_ASSERT_EQ(static_cast<uint8_t>(sd[4]), static_cast<uint8_t>(0xBD));
+    YK_ASSERT_EQ(sd[5], 'b');
+
+    // trimIndent 与显式根登记
+    YkString* raw = yk_string_from_cstr(sp, "\n    hello\n        world\n    ");
+    yk_root_add(sp, raw);
+    YkString* trimmed = yk_string_trim_indent(sp, raw);
+    YK_ASSERT_EQ(std::string(yk_string_data(trimmed)), std::string("hello\n    world"));
+    yk_root_remove(sp, raw);
+
+    yk_space_destroy(sp);
 }

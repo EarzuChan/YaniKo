@@ -1,0 +1,20 @@
+ret_defer_a x=1
+ret_defer_b x=2
+ret=1
+first
+second
+first
+do_body cur=1
+do_defer cur=1
+do_continue cur=2
+do_defer cur=2
+do_body cur=3
+do_defer cur=3
+after_cond k=11
+after_cond k=22
+final k=22
+inner_1_1
+inner_1_2
+outer_1
+inner_2_1
+outer_2

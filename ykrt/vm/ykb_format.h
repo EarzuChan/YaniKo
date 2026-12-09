@@ -16,49 +16,104 @@ extern "C" {
 #define YK_YKB_MAGIC_3 0x21u
 
 #define YK_YKB_FORMAT_MAJOR 0u
-#define YK_YKB_FORMAT_MINOR 1u
+#define YK_YKB_FORMAT_MINOR 2u
 
-/* 64 位定长指令格式：[56..63]=c高8 | [48..55]=c低8 | [32..47]=b | [16..31]=a | [8..15]=flags | [0..7]=op */
+/* 指令子操作数类型（放在 [8..15] 位 subop 槽位） */
+typedef enum YkVmSubType {
+    YK_STY_NONE = 0,
+    YK_STY_BOOL = 1,
+    YK_STY_I8 = 2,
+    YK_STY_I16 = 3,
+    YK_STY_I32 = 4,
+    YK_STY_I64 = 5,
+    YK_STY_U8 = 6,
+    YK_STY_U16 = 7,
+    YK_STY_U32 = 8,
+    YK_STY_U64 = 9,
+    YK_STY_F32 = 10,
+    YK_STY_F64 = 11,
+    YK_STY_CHAR = 12,
+    YK_STY_STR = 13,
+    YK_STY_UNIT = 14,
+    YK_STY_AGG = 15
+} YkVmSubType;
+
+/* 64 位定长指令格式：[48..63]=c | [32..47]=b | [16..31]=a | [8..15]=subop | [0..7]=op */
 typedef enum YkOpcode {
     YK_OP_NOP = 0,
-    YK_OP_CONST_I32,
-    YK_OP_CONST_BOOL,
+    YK_OP_CONST_IMM32,
+    YK_OP_CONST_POOL,
+    YK_OP_ZERO_AGG,
     YK_OP_MOV,
+    YK_OP_MOV_PTR,
     YK_OP_LOAD_GLOBAL,
     YK_OP_STORE_GLOBAL,
-    YK_OP_NEG_I32,
-    YK_OP_NOT_BOOL,
-    YK_OP_ADD_I32,
-    YK_OP_SUB_I32,
-    YK_OP_MUL_I32,
-    YK_OP_DIV_I32,
-    YK_OP_REM_I32,
-    YK_OP_EQ_I32,
-    YK_OP_NE_I32,
-    YK_OP_LT_I32,
-    YK_OP_LE_I32,
-    YK_OP_GT_I32,
-    YK_OP_GE_I32,
-    YK_OP_EQ_BOOL,
-    YK_OP_NE_BOOL,
+    YK_OP_NEG,
+    YK_OP_NOT,
+    YK_OP_INV,
+    YK_OP_ADD,
+    YK_OP_SUB,
+    YK_OP_MUL,
+    YK_OP_DIV,
+    YK_OP_REM,
+    YK_OP_BAND,
+    YK_OP_BOR,
+    YK_OP_BXOR,
+    YK_OP_SHL,
+    YK_OP_SHR,
+    YK_OP_USHR,
+    YK_OP_EQ,
+    YK_OP_NE,
+    YK_OP_LT,
+    YK_OP_LE,
+    YK_OP_GT,
+    YK_OP_GE,
+    YK_OP_NUM_CAST,
+    YK_OP_CHAR_FROM_INT,
+    YK_OP_CHAR_CODE,
+    YK_OP_CHAR_ADD_INT,
+    YK_OP_CHAR_SUB_INT,
+    YK_OP_CHAR_SUB_CHAR,
+    YK_OP_STR_LEN,
+    YK_OP_STR_CONCAT,
+    YK_OP_STR_EQ,
+    YK_OP_STR_HASH,
+    YK_OP_STR_TRIM_INDENT,
+    YK_OP_STR_DECODE_NEXT,
+    YK_OP_FMT_SCALAR,
+    YK_OP_HASH_SCALAR,
+    YK_OP_FIELD_GET,
+    YK_OP_FIELD_SET,
+    YK_OP_BOUNDS_CHECK,
+    YK_OP_ARRAY_GET,
+    YK_OP_ARRAY_SET,
+    YK_OP_RANGE_MAKE,
+    YK_OP_RANGE_STEP,
+    YK_OP_RANGE_CONTAINS,
+    YK_OP_RANGE_FIELD,
     YK_OP_JMP,
     YK_OP_BR_FALSE,
     YK_OP_CALL,
     YK_OP_RET,
     YK_OP_RET_VOID,
-    YK_OP_PRINTLN_I32
+    YK_OP_PRINT_STR,
+    YK_OP_PANIC_STR
 } YkOpcode;
 
-static inline uint64_t yk_encode_insn_abc(uint8_t op, uint16_t a, uint16_t b, uint16_t c) {
-    return (uint64_t)op | ((uint64_t)a << 16u) | ((uint64_t)b << 32u) | ((uint64_t)c << 48u);
+static inline uint64_t yk_encode_insn_abc(uint8_t op, uint8_t subop, uint16_t a, uint16_t b, uint16_t c) {
+    return (uint64_t)op | ((uint64_t)subop << 8u) | ((uint64_t)a << 16u) | ((uint64_t)b << 32u) | ((uint64_t)c << 48u);
 }
 
-static inline uint64_t yk_encode_insn_aimm(uint8_t op, uint16_t a, int32_t imm32) {
-    return (uint64_t)op | ((uint64_t)a << 16u) | ((uint64_t)(uint32_t)imm32 << 32u);
+static inline uint64_t yk_encode_insn_aimm(uint8_t op, uint8_t subop, uint16_t a, uint32_t imm32) {
+    return (uint64_t)op | ((uint64_t)subop << 8u) | ((uint64_t)a << 16u) | ((uint64_t)imm32 << 32u);
 }
 
 static inline uint8_t yk_insn_op(uint64_t insn) {
     return (uint8_t)(insn & 0xFFu);
+}
+
+static inline uint8_t yk_insn_subop(uint64_t insn) {
+    return (uint8_t)((insn >> 8u) & 0xFFu);
 }
 
 static inline uint16_t yk_insn_a(uint64_t insn) {

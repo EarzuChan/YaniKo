@@ -12,6 +12,13 @@ namespace yk {
 
 struct AstExpr;
 struct AstStmt;
+struct AstFuncDecl;
+
+enum class AstVisibility : uint8_t {
+    Internal = 0,
+    Public,
+    Private
+};
 
 enum class UnaryOp : uint8_t {
     Plus,
@@ -25,6 +32,11 @@ enum class BinaryOp : uint8_t {
     Rem,
     Add,
     Sub,
+    RangeTo,
+    RangeUntil,
+    Infix,
+    In,
+    NotIn,
     Lt,
     Le,
     Gt,
@@ -47,17 +59,72 @@ enum class AssignOp : uint8_t {
 struct AstTypeName {
     SourceLoc loc;
     std::string name;
+    std::vector<AstTypeName> typeArgs;
+    std::shared_ptr<AstExpr> arrayLenExpr;
+};
+
+struct AstCallArg {
+    SourceLoc loc;
+    std::string name;
+    std::unique_ptr<AstExpr> value;
+};
+
+struct AstAnnotation {
+    SourceLoc loc;
+    std::string name;
+    std::vector<AstCallArg> args;
+};
+
+struct AstTrailingLambda {
+    SourceLoc loc;
+    bool hasParam = false;
+    std::string paramName;
+    std::unique_ptr<AstExpr> body;
+};
+
+struct AstWhenCondition {
+    enum class Kind : uint8_t {
+        Expr,
+        InRange,
+        NotInRange
+    };
+    Kind kind = Kind::Expr;
+    SourceLoc loc;
+    std::unique_ptr<AstExpr> expr;
+};
+
+struct AstWhenEntry {
+    SourceLoc loc;
+    bool isElse = false;
+    std::vector<AstWhenCondition> conditions;
+    std::unique_ptr<AstExpr> body;
+};
+
+struct AstDestructureItem {
+    SourceLoc loc;
+    std::string name;
+    bool isWildcard = false;
+    bool hasTypeAnnot = false;
+    AstTypeName typeAnnot;
 };
 
 struct AstExpr {
     enum class Kind : uint8_t {
         IntLit,
+        FloatLit,
         BoolLit,
+        CharLit,
+        StringLit,
+        StringTemplate,
+        This,
         Ident,
+        MemberAccess,
+        IndexAccess,
         Unary,
         Binary,
         Call,
         If,
+        When,
         Block,
         Return,
         Break,
@@ -73,11 +140,26 @@ struct AstExpr {
     IntSuffix intSuffix = IntSuffix::None;
     bool intOverflow = false;
 
-    // BoolLit
-    bool boolValue = false;
+    // FloatLit
+    double floatValue = 0.0;
+    bool isFloat32 = false;
+    bool floatOverflow = false;
 
-    // Ident / Call callee
+    // BoolLit / CharLit / StringLit
+    bool boolValue = false;
+    uint32_t charValue = 0;
+    std::string stringValue;
+
+    // StringTemplate
+    std::vector<std::string> templateParts;
+    std::vector<std::unique_ptr<AstExpr>> templateExprs;
+
+    // Ident / MemberAccess / Break / Continue label
     std::string name;
+
+    // MemberAccess / IndexAccess
+    std::unique_ptr<AstExpr> object;
+    std::unique_ptr<AstExpr> indexExpr;
 
     // Unary
     UnaryOp unaryOp = UnaryOp::Plus;
@@ -85,16 +167,28 @@ struct AstExpr {
 
     // Binary
     BinaryOp binaryOp = BinaryOp::Add;
+    std::string infixName;
     std::unique_ptr<AstExpr> lhs;
     std::unique_ptr<AstExpr> rhs;
 
     // Call
-    std::vector<std::unique_ptr<AstExpr>> args;
+    std::unique_ptr<AstExpr> callee;
+    std::vector<AstTypeName> callTypeArgs;
+    std::shared_ptr<AstExpr> callArrayLenExpr;
+    std::vector<AstCallArg> callArgs;
+    std::unique_ptr<AstTrailingLambda> trailingLambda;
 
     // If
     std::unique_ptr<AstExpr> cond;
     std::unique_ptr<AstExpr> thenBranch;
     std::unique_ptr<AstExpr> elseBranch;
+
+    // When
+    bool hasWhenSubject = false;
+    bool hasWhenSubjectVal = false;
+    std::string whenSubjectValName;
+    std::unique_ptr<AstExpr> whenSubject;
+    std::vector<AstWhenEntry> whenEntries;
 
     // Block
     std::vector<std::unique_ptr<AstStmt>> stmts;
@@ -107,29 +201,44 @@ struct AstExpr {
 struct AstStmt {
     enum class Kind : uint8_t {
         VarDecl,
+        DestructureDecl,
         Assign,
+        IncDec,
         While,
+        DoWhile,
+        For,
+        Defer,
+        LocalFunc,
         Expr
     };
 
     Kind kind = Kind::Expr;
     SourceLoc loc;
 
-    // VarDecl
+    // VarDecl / DestructureDecl
     bool isVal = true;
     std::string varName;
     bool hasTypeAnnot = false;
     AstTypeName typeAnnot;
     std::unique_ptr<AstExpr> initExpr;
+    std::vector<AstDestructureItem> destructureItems;
 
-    // Assign
+    // Assign / IncDec
     AssignOp assignOp = AssignOp::Assign;
+    bool isIncrement = true;
+    bool isPrefixIncDec = false;
     std::unique_ptr<AstExpr> target;
     std::unique_ptr<AstExpr> value;
 
-    // While
+    // While / DoWhile / For
+    std::string label;
     std::unique_ptr<AstExpr> cond;
     std::unique_ptr<AstExpr> body;
+    bool forIsDestructure = false;
+    std::unique_ptr<AstExpr> iterable;
+
+    // LocalFunc
+    std::unique_ptr<AstFuncDecl> localFunc;
 
     // Expr
     std::unique_ptr<AstExpr> expr;
@@ -139,10 +248,21 @@ struct AstParam {
     SourceLoc loc;
     std::string name;
     AstTypeName type;
+    std::unique_ptr<AstExpr> defaultValue;
+    bool hasValVar = false;
+    bool isVal = true;
+    std::vector<AstAnnotation> annotations;
 };
 
 struct AstFuncDecl {
     SourceLoc loc;
+    std::string sourceFile;
+    AstVisibility visibility = AstVisibility::Internal;
+    bool isMutating = false;
+    bool isOperator = false;
+    bool isInfix = false;
+    bool isPrelude = false;
+    std::vector<AstAnnotation> annotations;
     std::string name;
     std::vector<AstParam> params;
     bool hasReturnType = false;
@@ -153,20 +273,68 @@ struct AstFuncDecl {
 
 struct AstGlobalVarDecl {
     SourceLoc loc;
+    AstVisibility visibility = AstVisibility::Internal;
     bool isVal = true;
+    bool isConst = false;
+    std::vector<AstAnnotation> annotations;
     std::string name;
     bool hasTypeAnnot = false;
     AstTypeName typeAnnot;
     std::unique_ptr<AstExpr> initExpr;
 };
 
+struct AstSecondaryCtor {
+    SourceLoc loc;
+    AstVisibility visibility = AstVisibility::Internal;
+    std::vector<AstParam> params;
+    bool hasDelegateThis = false;
+    std::vector<AstCallArg> delegateArgs;
+    std::unique_ptr<AstExpr> body;
+};
+
+struct AstStructMemberItem {
+    enum class Kind : uint8_t {
+        Field,
+        InitBlock
+    };
+    Kind kind = Kind::Field;
+    size_t index = 0;
+};
+
+struct AstStructFieldDecl {
+    SourceLoc loc;
+    AstVisibility visibility = AstVisibility::Internal;
+    bool isVal = true;
+    std::vector<AstAnnotation> annotations;
+    std::string name;
+    bool hasTypeAnnot = false;
+    AstTypeName typeAnnot;
+    std::unique_ptr<AstExpr> initExpr;
+};
+
+struct AstStructDecl {
+    SourceLoc loc;
+    AstVisibility visibility = AstVisibility::Internal;
+    bool isData = false;
+    std::vector<AstAnnotation> annotations;
+    std::string name;
+    bool hasPrimaryCtor = false;
+    std::vector<AstParam> primaryParams;
+    std::vector<AstStructFieldDecl> bodyFields;
+    std::vector<std::unique_ptr<AstExpr>> initBlocks;
+    std::vector<AstStructMemberItem> initOrder;
+    std::vector<AstSecondaryCtor> secondaryCtors;
+    std::vector<AstFuncDecl> methods;
+};
+
 struct AstModule {
     std::vector<AstGlobalVarDecl> globals;
     std::vector<AstFuncDecl> functions;
-    // 记录声明先后顺序，供初始化与检查保持顺序
+    std::vector<AstStructDecl> structs;
     enum class DeclKind : uint8_t {
         Global,
-        Func
+        Func,
+        Struct
     };
     struct DeclRef {
         DeclKind kind;

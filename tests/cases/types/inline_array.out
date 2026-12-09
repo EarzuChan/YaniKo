@@ -1,0 +1,5 @@
+a1=[10, 11, 13, 16] size=4 acc=16
+a2=[0.0, 1.5, 3.0] eq=true bArr=[1, 2, 3]
+strs=[s0, mid, s2]
+10 11 13 16 
+in11=true notIn99=true

@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <unordered_map>
 
 namespace yk {
 
@@ -39,18 +40,84 @@ void writeString(std::vector<uint8_t>& out, const std::string& s) {
     out.insert(out.end(), s.begin(), s.end());
 }
 
-YkValueKind toValueKind(const TypeTable& types, TypeId id) {
+YkTypeKind toRuntimeTypeKind(const TypeTable& types, TypeId id) {
     switch (types.get(id).kind) {
-    case TypeKind::Int:
-        return YK_VAL_INT;
     case TypeKind::Boolean:
-        return YK_VAL_BOOL;
-    case TypeKind::Unit:
-    case TypeKind::Nothing:
-    case TypeKind::Invalid:
-        return YK_VAL_UNIT;
+        return YK_TYPE_BOOL;
+    case TypeKind::I8:
+        return YK_TYPE_I8;
+    case TypeKind::I16:
+        return YK_TYPE_I16;
+    case TypeKind::I32:
+        return YK_TYPE_I32;
+    case TypeKind::I64:
+    case TypeKind::NInt:
+        return YK_TYPE_I64;
+    case TypeKind::U8:
+        return YK_TYPE_U8;
+    case TypeKind::U16:
+        return YK_TYPE_U16;
+    case TypeKind::U32:
+        return YK_TYPE_U32;
+    case TypeKind::U64:
+    case TypeKind::NUInt:
+        return YK_TYPE_U64;
+    case TypeKind::F32:
+        return YK_TYPE_F32;
+    case TypeKind::F64:
+        return YK_TYPE_F64;
+    case TypeKind::Char:
+        return YK_TYPE_CHAR;
+    case TypeKind::String:
+        return YK_TYPE_STRING;
+    case TypeKind::Struct:
+        return YK_TYPE_STRUCT;
+    case TypeKind::InlineArray:
+        return YK_TYPE_ARRAY;
+    case TypeKind::Range:
+        return YK_TYPE_RANGE;
+    default:
+        return YK_TYPE_UNIT;
     }
-    return YK_VAL_UNIT;
+}
+
+uint8_t toSubType(const TypeTable& types, TypeId id) {
+    switch (types.get(id).kind) {
+    case TypeKind::Boolean:
+        return YK_STY_BOOL;
+    case TypeKind::I8:
+        return YK_STY_I8;
+    case TypeKind::I16:
+        return YK_STY_I16;
+    case TypeKind::I32:
+        return YK_STY_I32;
+    case TypeKind::I64:
+    case TypeKind::NInt:
+        return YK_STY_I64;
+    case TypeKind::U8:
+        return YK_STY_U8;
+    case TypeKind::U16:
+        return YK_STY_U16;
+    case TypeKind::U32:
+        return YK_STY_U32;
+    case TypeKind::U64:
+    case TypeKind::NUInt:
+        return YK_STY_U64;
+    case TypeKind::F32:
+        return YK_STY_F32;
+    case TypeKind::F64:
+        return YK_STY_F64;
+    case TypeKind::Char:
+        return YK_STY_CHAR;
+    case TypeKind::String:
+        return YK_STY_STR;
+    case TypeKind::Struct:
+    case TypeKind::InlineArray:
+    case TypeKind::Range:
+        return YK_STY_AGG;
+    default:
+        return YK_STY_UNIT;
+    }
 }
 
 struct JumpPatch {
@@ -65,138 +132,362 @@ struct LineEntry {
     uint32_t line = 1;
 };
 
+struct ConstPoolEntry {
+    uint8_t kind = 0; // 0=u64, 1=str
+    uint64_t u64Val = 0;
+    std::string strVal;
+};
+
 } // namespace
 
 std::vector<uint8_t> emitBytecode(const LirModule& mod) {
     std::vector<uint8_t> out;
 
-    // 魔数 0D 00 07 21 与版本号 0.1
-    writeU8(out, YK_YKB_MAGIC_0);
-    writeU8(out, YK_YKB_MAGIC_1);
-    writeU8(out, YK_YKB_MAGIC_2);
-    writeU8(out, YK_YKB_MAGIC_3);
-    writeU16(out, YK_YKB_FORMAT_MAJOR);
-    writeU16(out, YK_YKB_FORMAT_MINOR);
+    // 收集常量池与文件表
+    std::vector<ConstPoolEntry> constPool;
+    std::unordered_map<uint64_t, uint32_t> u64ConstMap;
+    std::unordered_map<std::string, uint32_t> strConstMap;
 
-    writeString(out, mod.moduleName);
-    writeString(out, mod.sourceFile);
-    writeU32(out, static_cast<uint32_t>(mod.globals.size()));
-    writeU32(out, static_cast<uint32_t>(mod.functions.size()));
-    writeI32(out, mod.initFuncIndex);
-    writeI32(out, mod.mainFuncIndex);
+    auto internU64 = [&](uint64_t bits) -> uint32_t {
+        auto it = u64ConstMap.find(bits);
+        if (it != u64ConstMap.end()) {
+            return it->second;
+        }
+        uint32_t id = static_cast<uint32_t>(constPool.size());
+        constPool.push_back(ConstPoolEntry{0u, bits, ""});
+        u64ConstMap.emplace(bits, id);
+        return id;
+    };
 
-    for (const auto& g : mod.globals) {
-        writeU8(out, static_cast<uint8_t>(toValueKind(mod.types, g.type)));
-    }
+    auto internStr = [&](const std::string& s) -> uint32_t {
+        auto it = strConstMap.find(s);
+        if (it != strConstMap.end()) {
+            return it->second;
+        }
+        uint32_t id = static_cast<uint32_t>(constPool.size());
+        constPool.push_back(ConstPoolEntry{1u, 0ULL, s});
+        strConstMap.emplace(s, id);
+        return id;
+    };
+
+    std::vector<std::string> files;
+    std::unordered_map<std::string, uint32_t> fileMap;
+    auto internFile = [&](const std::string& f) -> uint32_t {
+        const std::string& useF = f.empty() ? mod.sourceFile : f;
+        auto it = fileMap.find(useF);
+        if (it != fileMap.end()) {
+            return it->second;
+        }
+        uint32_t id = static_cast<uint32_t>(files.size());
+        files.push_back(useF);
+        fileMap.emplace(useF, id);
+        return id;
+    };
+    internFile(mod.sourceFile);
+
+    // 预生成每函数指令与常量池项
+    struct EmittedFunc {
+        std::string name;
+        uint32_t fileIndex = 0;
+        uint32_t retTypeIdx = 0;
+        uint8_t firstParamMutRef = 0;
+        uint16_t paramCount = 0;
+        uint16_t regCount = 0;
+        std::vector<uint32_t> localTypeIndices;
+        std::vector<uint64_t> insns;
+        std::vector<LineEntry> lines;
+    };
+
+    std::vector<EmittedFunc> emittedFuncs;
+    emittedFuncs.reserve(mod.functions.size());
 
     for (const auto& fn : mod.functions) {
+        EmittedFunc ef;
+        ef.name = fn.name;
+        ef.fileIndex = internFile(fn.sourceFile);
+        ef.retTypeIdx = mod.types.isValid(fn.returnType) ? fn.returnType : 0u;
+        ef.firstParamMutRef = fn.firstParamIsMutatingRef ? 1u : 0u;
+        ef.paramCount = static_cast<uint16_t>(fn.paramTypes.size());
+
         uint16_t maxCallArgs = 0;
+        bool usesDecodeNext = false;
         for (const auto& bb : fn.blocks) {
             for (const auto& inst : bb.insts) {
                 if (inst.op == LirOp::Call) {
                     maxCallArgs = std::max(maxCallArgs, static_cast<uint16_t>(inst.args.size()));
+                } else if (inst.op == LirOp::StrDecodeNext) {
+                    usesDecodeNext = true;
                 }
             }
+        }
+        if (usesDecodeNext && maxCallArgs < 2u) {
+            maxCallArgs = 2u;
         }
         uint16_t argWindowBase = static_cast<uint16_t>(fn.locals.size());
         uint16_t regCount = static_cast<uint16_t>(argWindowBase + maxCallArgs);
 
-        std::vector<uint64_t> insns;
-        std::vector<LineEntry> lines;
+        ef.localTypeIndices.reserve(regCount);
+        for (const auto& l : fn.locals) {
+            ef.localTypeIndices.push_back(mod.types.isValid(l.type) ? l.type : 0u);
+        }
+        while (ef.localTypeIndices.size() < regCount) {
+            ef.localTypeIndices.push_back(0u);
+        }
+
         std::vector<uint32_t> blockStartPc(fn.blocks.size(), 0);
         std::vector<JumpPatch> patches;
 
         auto emitWithLine = [&](uint64_t insn, uint32_t line) {
-            uint32_t pc = static_cast<uint32_t>(insns.size());
+            uint32_t pc = static_cast<uint32_t>(ef.insns.size());
             uint32_t useLine = line > 0 ? line : fn.declLine;
-            if (lines.empty() || lines.back().line != useLine) {
-                lines.push_back(LineEntry{pc, useLine});
+            if (ef.lines.empty() || ef.lines.back().line != useLine) {
+                ef.lines.push_back(LineEntry{pc, useLine});
             }
-            insns.push_back(insn);
+            ef.insns.push_back(insn);
         };
 
         for (size_t bi = 0; bi < fn.blocks.size(); ++bi) {
             const auto& bb = fn.blocks[bi];
-            blockStartPc[bi] = static_cast<uint32_t>(insns.size());
+            blockStartPc[bi] = static_cast<uint32_t>(ef.insns.size());
 
             for (const auto& inst : bb.insts) {
                 uint32_t line = inst.loc.line;
+                uint8_t sub = toSubType(mod.types, inst.type);
                 switch (inst.op) {
                 case LirOp::ConstInt:
-                    emitWithLine(yk_encode_insn_aimm(YK_OP_CONST_I32, static_cast<uint16_t>(inst.dst), inst.immInt), line);
+                    if (sub == YK_STY_I64 || sub == YK_STY_U64) {
+                        uint32_t cidx = internU64(inst.immU64);
+                        emitWithLine(yk_encode_insn_aimm(YK_OP_CONST_POOL, 0u, static_cast<uint16_t>(inst.dst), cidx), line);
+                    } else {
+                        emitWithLine(yk_encode_insn_aimm(YK_OP_CONST_IMM32, sub, static_cast<uint16_t>(inst.dst), static_cast<uint32_t>(inst.immU64)), line);
+                    }
+                    break;
+                case LirOp::ConstFloat:
+                    if (sub == YK_STY_F32) {
+                        float fv = static_cast<float>(inst.immF64);
+                        uint32_t bits = 0;
+                        std::memcpy(&bits, &fv, 4u);
+                        emitWithLine(yk_encode_insn_aimm(YK_OP_CONST_IMM32, YK_STY_F32, static_cast<uint16_t>(inst.dst), bits), line);
+                    } else {
+                        uint64_t bits = 0;
+                        std::memcpy(&bits, &inst.immF64, 8u);
+                        uint32_t cidx = internU64(bits);
+                        emitWithLine(yk_encode_insn_aimm(YK_OP_CONST_POOL, 0u, static_cast<uint16_t>(inst.dst), cidx), line);
+                    }
                     break;
                 case LirOp::ConstBool:
-                    emitWithLine(yk_encode_insn_aimm(YK_OP_CONST_BOOL, static_cast<uint16_t>(inst.dst), inst.immBool ? 1 : 0), line);
+                    emitWithLine(yk_encode_insn_aimm(YK_OP_CONST_IMM32, YK_STY_BOOL, static_cast<uint16_t>(inst.dst), inst.immBool ? 1u : 0u), line);
+                    break;
+                case LirOp::ConstChar:
+                    emitWithLine(yk_encode_insn_aimm(YK_OP_CONST_IMM32, YK_STY_CHAR, static_cast<uint16_t>(inst.dst), inst.immChar), line);
+                    break;
+                case LirOp::ConstString: {
+                    uint32_t cidx = internStr(inst.immStr);
+                    emitWithLine(yk_encode_insn_aimm(YK_OP_CONST_POOL, 1u, static_cast<uint16_t>(inst.dst), cidx), line);
+                    break;
+                }
+                case LirOp::ZeroInit:
+                    if (sub == YK_STY_AGG) {
+                        emitWithLine(yk_encode_insn_aimm(YK_OP_ZERO_AGG, 0u, static_cast<uint16_t>(inst.dst), inst.type), line);
+                    } else if (sub == YK_STY_STR) {
+                        uint32_t cidx = internStr("");
+                        emitWithLine(yk_encode_insn_aimm(YK_OP_CONST_POOL, 1u, static_cast<uint16_t>(inst.dst), cidx), line);
+                    } else if (sub == YK_STY_I64 || sub == YK_STY_U64 || sub == YK_STY_F64) {
+                        uint32_t cidx = internU64(0ULL);
+                        emitWithLine(yk_encode_insn_aimm(YK_OP_CONST_POOL, 0u, static_cast<uint16_t>(inst.dst), cidx), line);
+                    } else {
+                        emitWithLine(yk_encode_insn_aimm(YK_OP_CONST_IMM32, sub, static_cast<uint16_t>(inst.dst), 0u), line);
+                    }
                     break;
                 case LirOp::Copy:
-                    emitWithLine(yk_encode_insn_abc(YK_OP_MOV, static_cast<uint16_t>(inst.dst), static_cast<uint16_t>(inst.lhs), 0), line);
+                    if (sub == YK_STY_AGG) {
+                        emitWithLine(yk_encode_insn_abc(YK_OP_MOV, YK_STY_AGG, static_cast<uint16_t>(inst.dst), static_cast<uint16_t>(inst.lhs), static_cast<uint16_t>(inst.type)), line);
+                    } else {
+                        emitWithLine(yk_encode_insn_abc(YK_OP_MOV, sub, static_cast<uint16_t>(inst.dst), static_cast<uint16_t>(inst.lhs), 0u), line);
+                    }
                     break;
                 case LirOp::LoadGlobal:
-                    emitWithLine(yk_encode_insn_aimm(YK_OP_LOAD_GLOBAL, static_cast<uint16_t>(inst.dst), static_cast<int32_t>(inst.targetId)), line);
+                    emitWithLine(yk_encode_insn_aimm(YK_OP_LOAD_GLOBAL, sub, static_cast<uint16_t>(inst.dst), inst.targetId), line);
                     break;
                 case LirOp::StoreGlobal:
-                    emitWithLine(yk_encode_insn_aimm(YK_OP_STORE_GLOBAL, static_cast<uint16_t>(inst.lhs), static_cast<int32_t>(inst.targetId)), line);
+                    emitWithLine(yk_encode_insn_aimm(YK_OP_STORE_GLOBAL, sub, static_cast<uint16_t>(inst.lhs), inst.targetId), line);
                     break;
-                case LirOp::NegI32:
-                    emitWithLine(yk_encode_insn_abc(YK_OP_NEG_I32, static_cast<uint16_t>(inst.dst), static_cast<uint16_t>(inst.lhs), 0), line);
+                case LirOp::Neg:
+                    emitWithLine(yk_encode_insn_abc(YK_OP_NEG, sub, static_cast<uint16_t>(inst.dst), static_cast<uint16_t>(inst.lhs), 0u), line);
                     break;
-                case LirOp::NotBool:
-                    emitWithLine(yk_encode_insn_abc(YK_OP_NOT_BOOL, static_cast<uint16_t>(inst.dst), static_cast<uint16_t>(inst.lhs), 0), line);
+                case LirOp::Not:
+                    emitWithLine(yk_encode_insn_abc(YK_OP_NOT, YK_STY_BOOL, static_cast<uint16_t>(inst.dst), static_cast<uint16_t>(inst.lhs), 0u), line);
                     break;
-                case LirOp::AddI32:
-                    emitWithLine(yk_encode_insn_abc(YK_OP_ADD_I32, static_cast<uint16_t>(inst.dst), static_cast<uint16_t>(inst.lhs), static_cast<uint16_t>(inst.rhs)), line);
+                case LirOp::Inv:
+                    emitWithLine(yk_encode_insn_abc(YK_OP_INV, sub, static_cast<uint16_t>(inst.dst), static_cast<uint16_t>(inst.lhs), 0u), line);
                     break;
-                case LirOp::SubI32:
-                    emitWithLine(yk_encode_insn_abc(YK_OP_SUB_I32, static_cast<uint16_t>(inst.dst), static_cast<uint16_t>(inst.lhs), static_cast<uint16_t>(inst.rhs)), line);
+                case LirOp::Add:
+                    emitWithLine(yk_encode_insn_abc(YK_OP_ADD, sub, static_cast<uint16_t>(inst.dst), static_cast<uint16_t>(inst.lhs), static_cast<uint16_t>(inst.rhs)), line);
                     break;
-                case LirOp::MulI32:
-                    emitWithLine(yk_encode_insn_abc(YK_OP_MUL_I32, static_cast<uint16_t>(inst.dst), static_cast<uint16_t>(inst.lhs), static_cast<uint16_t>(inst.rhs)), line);
+                case LirOp::Sub:
+                    emitWithLine(yk_encode_insn_abc(YK_OP_SUB, sub, static_cast<uint16_t>(inst.dst), static_cast<uint16_t>(inst.lhs), static_cast<uint16_t>(inst.rhs)), line);
                     break;
-                case LirOp::DivI32:
-                    emitWithLine(yk_encode_insn_abc(YK_OP_DIV_I32, static_cast<uint16_t>(inst.dst), static_cast<uint16_t>(inst.lhs), static_cast<uint16_t>(inst.rhs)), line);
+                case LirOp::Mul:
+                    emitWithLine(yk_encode_insn_abc(YK_OP_MUL, sub, static_cast<uint16_t>(inst.dst), static_cast<uint16_t>(inst.lhs), static_cast<uint16_t>(inst.rhs)), line);
                     break;
-                case LirOp::RemI32:
-                    emitWithLine(yk_encode_insn_abc(YK_OP_REM_I32, static_cast<uint16_t>(inst.dst), static_cast<uint16_t>(inst.lhs), static_cast<uint16_t>(inst.rhs)), line);
+                case LirOp::Div:
+                    emitWithLine(yk_encode_insn_abc(YK_OP_DIV, sub, static_cast<uint16_t>(inst.dst), static_cast<uint16_t>(inst.lhs), static_cast<uint16_t>(inst.rhs)), line);
                     break;
-                case LirOp::EqI32:
-                    emitWithLine(yk_encode_insn_abc(YK_OP_EQ_I32, static_cast<uint16_t>(inst.dst), static_cast<uint16_t>(inst.lhs), static_cast<uint16_t>(inst.rhs)), line);
+                case LirOp::Rem:
+                    emitWithLine(yk_encode_insn_abc(YK_OP_REM, sub, static_cast<uint16_t>(inst.dst), static_cast<uint16_t>(inst.lhs), static_cast<uint16_t>(inst.rhs)), line);
                     break;
-                case LirOp::NeI32:
-                    emitWithLine(yk_encode_insn_abc(YK_OP_NE_I32, static_cast<uint16_t>(inst.dst), static_cast<uint16_t>(inst.lhs), static_cast<uint16_t>(inst.rhs)), line);
+                case LirOp::BitAnd:
+                    emitWithLine(yk_encode_insn_abc(YK_OP_BAND, sub, static_cast<uint16_t>(inst.dst), static_cast<uint16_t>(inst.lhs), static_cast<uint16_t>(inst.rhs)), line);
                     break;
-                case LirOp::LtI32:
-                    emitWithLine(yk_encode_insn_abc(YK_OP_LT_I32, static_cast<uint16_t>(inst.dst), static_cast<uint16_t>(inst.lhs), static_cast<uint16_t>(inst.rhs)), line);
+                case LirOp::BitOr:
+                    emitWithLine(yk_encode_insn_abc(YK_OP_BOR, sub, static_cast<uint16_t>(inst.dst), static_cast<uint16_t>(inst.lhs), static_cast<uint16_t>(inst.rhs)), line);
                     break;
-                case LirOp::LeI32:
-                    emitWithLine(yk_encode_insn_abc(YK_OP_LE_I32, static_cast<uint16_t>(inst.dst), static_cast<uint16_t>(inst.lhs), static_cast<uint16_t>(inst.rhs)), line);
+                case LirOp::BitXor:
+                    emitWithLine(yk_encode_insn_abc(YK_OP_BXOR, sub, static_cast<uint16_t>(inst.dst), static_cast<uint16_t>(inst.lhs), static_cast<uint16_t>(inst.rhs)), line);
                     break;
-                case LirOp::GtI32:
-                    emitWithLine(yk_encode_insn_abc(YK_OP_GT_I32, static_cast<uint16_t>(inst.dst), static_cast<uint16_t>(inst.lhs), static_cast<uint16_t>(inst.rhs)), line);
+                case LirOp::Shl:
+                    emitWithLine(yk_encode_insn_abc(YK_OP_SHL, sub, static_cast<uint16_t>(inst.dst), static_cast<uint16_t>(inst.lhs), static_cast<uint16_t>(inst.rhs)), line);
                     break;
-                case LirOp::GeI32:
-                    emitWithLine(yk_encode_insn_abc(YK_OP_GE_I32, static_cast<uint16_t>(inst.dst), static_cast<uint16_t>(inst.lhs), static_cast<uint16_t>(inst.rhs)), line);
+                case LirOp::Shr:
+                    emitWithLine(yk_encode_insn_abc(YK_OP_SHR, sub, static_cast<uint16_t>(inst.dst), static_cast<uint16_t>(inst.lhs), static_cast<uint16_t>(inst.rhs)), line);
                     break;
-                case LirOp::EqBool:
-                    emitWithLine(yk_encode_insn_abc(YK_OP_EQ_BOOL, static_cast<uint16_t>(inst.dst), static_cast<uint16_t>(inst.lhs), static_cast<uint16_t>(inst.rhs)), line);
+                case LirOp::Ushr:
+                    emitWithLine(yk_encode_insn_abc(YK_OP_USHR, sub, static_cast<uint16_t>(inst.dst), static_cast<uint16_t>(inst.lhs), static_cast<uint16_t>(inst.rhs)), line);
                     break;
-                case LirOp::NeBool:
-                    emitWithLine(yk_encode_insn_abc(YK_OP_NE_BOOL, static_cast<uint16_t>(inst.dst), static_cast<uint16_t>(inst.lhs), static_cast<uint16_t>(inst.rhs)), line);
+                case LirOp::Eq:
+                    emitWithLine(yk_encode_insn_abc(YK_OP_EQ, sub, static_cast<uint16_t>(inst.dst), static_cast<uint16_t>(inst.lhs), static_cast<uint16_t>(inst.rhs)), line);
+                    break;
+                case LirOp::Ne:
+                    emitWithLine(yk_encode_insn_abc(YK_OP_NE, sub, static_cast<uint16_t>(inst.dst), static_cast<uint16_t>(inst.lhs), static_cast<uint16_t>(inst.rhs)), line);
+                    break;
+                case LirOp::Lt:
+                    emitWithLine(yk_encode_insn_abc(YK_OP_LT, sub, static_cast<uint16_t>(inst.dst), static_cast<uint16_t>(inst.lhs), static_cast<uint16_t>(inst.rhs)), line);
+                    break;
+                case LirOp::Le:
+                    emitWithLine(yk_encode_insn_abc(YK_OP_LE, sub, static_cast<uint16_t>(inst.dst), static_cast<uint16_t>(inst.lhs), static_cast<uint16_t>(inst.rhs)), line);
+                    break;
+                case LirOp::Gt:
+                    emitWithLine(yk_encode_insn_abc(YK_OP_GT, sub, static_cast<uint16_t>(inst.dst), static_cast<uint16_t>(inst.lhs), static_cast<uint16_t>(inst.rhs)), line);
+                    break;
+                case LirOp::Ge:
+                    emitWithLine(yk_encode_insn_abc(YK_OP_GE, sub, static_cast<uint16_t>(inst.dst), static_cast<uint16_t>(inst.lhs), static_cast<uint16_t>(inst.rhs)), line);
+                    break;
+                case LirOp::NumCast:
+                    emitWithLine(yk_encode_insn_abc(YK_OP_NUM_CAST, toSubType(mod.types, inst.srcType), static_cast<uint16_t>(inst.dst), static_cast<uint16_t>(inst.lhs), static_cast<uint16_t>(sub)), line);
+                    break;
+                case LirOp::CharFromInt:
+                    emitWithLine(yk_encode_insn_abc(YK_OP_CHAR_FROM_INT, 0u, static_cast<uint16_t>(inst.dst), static_cast<uint16_t>(inst.lhs), 0u), line);
+                    break;
+                case LirOp::CharCode:
+                    emitWithLine(yk_encode_insn_abc(YK_OP_CHAR_CODE, 0u, static_cast<uint16_t>(inst.dst), static_cast<uint16_t>(inst.lhs), 0u), line);
+                    break;
+                case LirOp::CharAddInt:
+                    emitWithLine(yk_encode_insn_abc(YK_OP_CHAR_ADD_INT, 0u, static_cast<uint16_t>(inst.dst), static_cast<uint16_t>(inst.lhs), static_cast<uint16_t>(inst.rhs)), line);
+                    break;
+                case LirOp::CharSubInt:
+                    emitWithLine(yk_encode_insn_abc(YK_OP_CHAR_SUB_INT, 0u, static_cast<uint16_t>(inst.dst), static_cast<uint16_t>(inst.lhs), static_cast<uint16_t>(inst.rhs)), line);
+                    break;
+                case LirOp::CharSubChar:
+                    emitWithLine(yk_encode_insn_abc(YK_OP_CHAR_SUB_CHAR, 0u, static_cast<uint16_t>(inst.dst), static_cast<uint16_t>(inst.lhs), static_cast<uint16_t>(inst.rhs)), line);
+                    break;
+                case LirOp::StrLen:
+                    emitWithLine(yk_encode_insn_abc(YK_OP_STR_LEN, 0u, static_cast<uint16_t>(inst.dst), static_cast<uint16_t>(inst.lhs), 0u), line);
+                    break;
+                case LirOp::StrConcat:
+                    emitWithLine(yk_encode_insn_abc(YK_OP_STR_CONCAT, 0u, static_cast<uint16_t>(inst.dst), static_cast<uint16_t>(inst.lhs), static_cast<uint16_t>(inst.rhs)), line);
+                    break;
+                case LirOp::StrEq:
+                    emitWithLine(yk_encode_insn_abc(YK_OP_STR_EQ, 0u, static_cast<uint16_t>(inst.dst), static_cast<uint16_t>(inst.lhs), static_cast<uint16_t>(inst.rhs)), line);
+                    break;
+                case LirOp::StrHash:
+                    emitWithLine(yk_encode_insn_abc(YK_OP_STR_HASH, 0u, static_cast<uint16_t>(inst.dst), static_cast<uint16_t>(inst.lhs), 0u), line);
+                    break;
+                case LirOp::StrTrimIndent:
+                    emitWithLine(yk_encode_insn_abc(YK_OP_STR_TRIM_INDENT, 0u, static_cast<uint16_t>(inst.dst), static_cast<uint16_t>(inst.lhs), 0u), line);
+                    break;
+                case LirOp::StrDecodeNext:
+                    emitWithLine(yk_encode_insn_abc(YK_OP_MOV, YK_STY_I32, argWindowBase, static_cast<uint16_t>(inst.rhs), 0u), line);
+                    emitWithLine(yk_encode_insn_abc(YK_OP_STR_DECODE_NEXT, 0u, static_cast<uint16_t>(inst.dst), static_cast<uint16_t>(inst.lhs), argWindowBase), line);
+                    emitWithLine(yk_encode_insn_abc(YK_OP_MOV, YK_STY_I32, static_cast<uint16_t>(inst.rhs), argWindowBase, 0u), line);
+                    emitWithLine(yk_encode_insn_abc(YK_OP_MOV, YK_STY_CHAR, static_cast<uint16_t>(inst.targetId), static_cast<uint16_t>(argWindowBase + 1u), 0u), line);
+                    break;
+                case LirOp::FmtScalar: {
+                    uint8_t fsub = toSubType(mod.types, inst.srcType);
+                    uint16_t srcReg = (fsub == YK_STY_UNIT) ? 0u : static_cast<uint16_t>(inst.lhs);
+                    emitWithLine(yk_encode_insn_abc(YK_OP_FMT_SCALAR, fsub, static_cast<uint16_t>(inst.dst), srcReg, 0u), line);
+                    break;
+                }
+                case LirOp::HashScalar:
+                    emitWithLine(yk_encode_insn_abc(YK_OP_HASH_SCALAR, toSubType(mod.types, inst.srcType), static_cast<uint16_t>(inst.dst), static_cast<uint16_t>(inst.lhs), 0u), line);
+                    break;
+                case LirOp::FieldGet:
+                    emitWithLine(yk_encode_insn_abc(YK_OP_FIELD_GET, sub, static_cast<uint16_t>(inst.dst), static_cast<uint16_t>(inst.lhs), static_cast<uint16_t>(inst.targetId)), line);
+                    break;
+                case LirOp::FieldSet:
+                    emitWithLine(yk_encode_insn_abc(YK_OP_FIELD_SET, toSubType(mod.types, inst.srcType), static_cast<uint16_t>(inst.lhs), static_cast<uint16_t>(inst.rhs), static_cast<uint16_t>(inst.targetId)), line);
+                    break;
+                case LirOp::BoundsCheck:
+                    emitWithLine(yk_encode_insn_aimm(YK_OP_BOUNDS_CHECK, 0u, static_cast<uint16_t>(inst.lhs), static_cast<uint32_t>(inst.immU64)), line);
+                    break;
+                case LirOp::ArrayGet:
+                    emitWithLine(yk_encode_insn_abc(YK_OP_ARRAY_GET, sub, static_cast<uint16_t>(inst.dst), static_cast<uint16_t>(inst.lhs), static_cast<uint16_t>(inst.rhs)), line);
+                    break;
+                case LirOp::ArraySet:
+                    emitWithLine(yk_encode_insn_abc(YK_OP_ARRAY_SET, toSubType(mod.types, inst.srcType), static_cast<uint16_t>(inst.lhs), static_cast<uint16_t>(inst.rhs), static_cast<uint16_t>(inst.args[0])), line);
+                    break;
+                case LirOp::RangeMake:
+                    emitWithLine(yk_encode_insn_abc(YK_OP_RANGE_MAKE, inst.immSubKind, static_cast<uint16_t>(inst.dst), static_cast<uint16_t>(inst.lhs), static_cast<uint16_t>(inst.rhs)), line);
+                    break;
+                case LirOp::RangeSetStep:
+                    emitWithLine(yk_encode_insn_abc(YK_OP_RANGE_STEP, toSubType(mod.types, inst.srcType), static_cast<uint16_t>(inst.dst), static_cast<uint16_t>(inst.lhs), static_cast<uint16_t>(inst.rhs)), line);
+                    break;
+                case LirOp::RangeContains:
+                    emitWithLine(yk_encode_insn_abc(YK_OP_RANGE_CONTAINS, 0u, static_cast<uint16_t>(inst.dst), static_cast<uint16_t>(inst.lhs), static_cast<uint16_t>(inst.rhs)), line);
+                    break;
+                case LirOp::RangeStart:
+                    emitWithLine(yk_encode_insn_abc(YK_OP_RANGE_FIELD, 0u, static_cast<uint16_t>(inst.dst), static_cast<uint16_t>(inst.lhs), 0u), line);
+                    break;
+                case LirOp::RangeEnd:
+                    emitWithLine(yk_encode_insn_abc(YK_OP_RANGE_FIELD, 1u, static_cast<uint16_t>(inst.dst), static_cast<uint16_t>(inst.lhs), 0u), line);
+                    break;
+                case LirOp::RangeStepVal:
+                    emitWithLine(yk_encode_insn_abc(YK_OP_RANGE_FIELD, 2u, static_cast<uint16_t>(inst.dst), static_cast<uint16_t>(inst.lhs), 0u), line);
+                    break;
+                case LirOp::RangeIsDown:
+                    emitWithLine(yk_encode_insn_abc(YK_OP_RANGE_FIELD, 3u, static_cast<uint16_t>(inst.dst), static_cast<uint16_t>(inst.lhs), 0u), line);
+                    break;
+                case LirOp::RangeIsEmpty:
+                    emitWithLine(yk_encode_insn_abc(YK_OP_RANGE_FIELD, 4u, static_cast<uint16_t>(inst.dst), static_cast<uint16_t>(inst.lhs), 0u), line);
                     break;
                 case LirOp::Call: {
+                    const auto& calleeFn = mod.functions[inst.targetId];
                     for (size_t ai = 0; ai < inst.args.size(); ++ai) {
                         uint16_t dstReg = static_cast<uint16_t>(argWindowBase + ai);
                         uint16_t srcReg = static_cast<uint16_t>(inst.args[ai]);
-                        emitWithLine(yk_encode_insn_abc(YK_OP_MOV, dstReg, srcReg, 0), line);
+                        if ((ai == 0 && calleeFn.firstParamIsMutatingRef) || (ai < calleeFn.paramTypes.size() && mod.types.isAggregate(calleeFn.paramTypes[ai]))) {
+                            emitWithLine(yk_encode_insn_abc(YK_OP_MOV_PTR, 0u, dstReg, srcReg, 0u), line);
+                        } else {
+                            emitWithLine(yk_encode_insn_abc(YK_OP_MOV, 0u, dstReg, srcReg, 0u), line);
+                        }
                     }
                     uint16_t dstReg = (inst.dst != INVALID_LIR_ID) ? static_cast<uint16_t>(inst.dst) : argWindowBase;
                     if (regCount <= dstReg) {
-                        regCount = static_cast<uint16_t>(dstReg + 1);
+                        regCount = static_cast<uint16_t>(dstReg + 1u);
+                        while (ef.localTypeIndices.size() < regCount) {
+                            ef.localTypeIndices.push_back(0u);
+                        }
                     }
-                    emitWithLine(yk_encode_insn_abc(YK_OP_CALL, dstReg, argWindowBase, static_cast<uint16_t>(inst.targetId)), line);
+                    emitWithLine(yk_encode_insn_abc(YK_OP_CALL, 0u, dstReg, argWindowBase, static_cast<uint16_t>(inst.targetId)), line);
                     break;
                 }
-                case LirOp::BuiltinPrintlnInt:
-                    emitWithLine(yk_encode_insn_abc(YK_OP_PRINTLN_I32, static_cast<uint16_t>(inst.lhs), 0, 0), line);
+                case LirOp::IntrinsicPrintStr:
+                    emitWithLine(yk_encode_insn_abc(YK_OP_PRINT_STR, 0u, static_cast<uint16_t>(inst.lhs), 0u, 0u), line);
+                    break;
+                case LirOp::IntrinsicPrintlnStr:
+                    emitWithLine(yk_encode_insn_abc(YK_OP_PRINT_STR, 1u, static_cast<uint16_t>(inst.lhs), 0u, 0u), line);
+                    break;
+                case LirOp::IntrinsicPanicStr:
+                    emitWithLine(yk_encode_insn_abc(YK_OP_PANIC_STR, 0u, static_cast<uint16_t>(inst.lhs), 0u, 0u), line);
                     break;
                 }
             }
@@ -205,62 +496,126 @@ std::vector<uint8_t> emitBytecode(const LirModule& mod) {
             switch (bb.term.kind) {
             case LirTerm::Kind::Jump:
                 if (bb.term.targetTrue != bi + 1) {
-                    uint32_t idx = static_cast<uint32_t>(insns.size());
-                    emitWithLine(yk_encode_insn_aimm(YK_OP_JMP, 0, 0), tline);
-                    patches.push_back(JumpPatch{idx, bb.term.targetTrue, YK_OP_JMP, 0});
+                    uint32_t idx = static_cast<uint32_t>(ef.insns.size());
+                    emitWithLine(yk_encode_insn_aimm(YK_OP_JMP, 0u, 0u, 0u), tline);
+                    patches.push_back(JumpPatch{idx, bb.term.targetTrue, YK_OP_JMP, 0u});
                 }
                 break;
             case LirTerm::Kind::Branch: {
-                uint32_t brIdx = static_cast<uint32_t>(insns.size());
-                emitWithLine(yk_encode_insn_aimm(YK_OP_BR_FALSE, static_cast<uint16_t>(bb.term.valueLocal), 0), tline);
+                uint32_t brIdx = static_cast<uint32_t>(ef.insns.size());
+                emitWithLine(yk_encode_insn_aimm(YK_OP_BR_FALSE, 0u, static_cast<uint16_t>(bb.term.valueLocal), 0u), tline);
                 patches.push_back(JumpPatch{brIdx, bb.term.targetFalse, YK_OP_BR_FALSE, static_cast<uint16_t>(bb.term.valueLocal)});
                 if (bb.term.targetTrue != bi + 1) {
-                    uint32_t jIdx = static_cast<uint32_t>(insns.size());
-                    emitWithLine(yk_encode_insn_aimm(YK_OP_JMP, 0, 0), tline);
-                    patches.push_back(JumpPatch{jIdx, bb.term.targetTrue, YK_OP_JMP, 0});
+                    uint32_t jIdx = static_cast<uint32_t>(ef.insns.size());
+                    emitWithLine(yk_encode_insn_aimm(YK_OP_JMP, 0u, 0u, 0u), tline);
+                    patches.push_back(JumpPatch{jIdx, bb.term.targetTrue, YK_OP_JMP, 0u});
                 }
                 break;
             }
             case LirTerm::Kind::Return:
                 if (bb.term.hasReturnValue) {
-                    emitWithLine(yk_encode_insn_abc(YK_OP_RET, static_cast<uint16_t>(bb.term.valueLocal), 0, 0), tline);
+                    emitWithLine(yk_encode_insn_abc(YK_OP_RET, 0u, static_cast<uint16_t>(bb.term.valueLocal), 0u, 0u), tline);
                 } else {
-                    emitWithLine(yk_encode_insn_abc(YK_OP_RET_VOID, 0, 0, 0), tline);
+                    emitWithLine(yk_encode_insn_abc(YK_OP_RET_VOID, 0u, 0u, 0u, 0u), tline);
                 }
                 break;
             case LirTerm::Kind::Unreachable:
-                emitWithLine(yk_encode_insn_abc(YK_OP_RET_VOID, 0, 0, 0), tline);
+                emitWithLine(yk_encode_insn_abc(YK_OP_RET_VOID, 0u, 0u, 0u, 0u), tline);
                 break;
             }
         }
 
-        if (insns.empty()) {
-            emitWithLine(yk_encode_insn_abc(YK_OP_RET_VOID, 0, 0, 0), fn.declLine);
+        if (ef.insns.empty()) {
+            emitWithLine(yk_encode_insn_abc(YK_OP_RET_VOID, 0u, 0u, 0u, 0u), fn.declLine);
         }
 
         for (const auto& p : patches) {
-            uint32_t targetPc = (p.targetBlock < blockStartPc.size()) ? blockStartPc[p.targetBlock] : 0;
-            if (targetPc >= insns.size()) {
-                targetPc = static_cast<uint32_t>(insns.size() - 1);
+            uint32_t targetPc = (p.targetBlock < blockStartPc.size()) ? blockStartPc[p.targetBlock] : 0u;
+            if (targetPc >= ef.insns.size()) {
+                targetPc = static_cast<uint32_t>(ef.insns.size() - 1u);
             }
-            insns[p.insnIndex] = yk_encode_insn_aimm(p.op, p.regA, static_cast<int32_t>(targetPc));
+            ef.insns[p.insnIndex] = yk_encode_insn_aimm(p.op, 0u, p.regA, targetPc);
         }
 
-        // 若有空函数含调用返回丢弃位且未产生局部，regCount 至少为 1 便于无参 CALL 接收临时结果
-        if (regCount == 0 && !insns.empty()) {
-            regCount = 1;
+        if (regCount == 0 && !ef.insns.empty()) {
+            regCount = 1u;
+            ef.localTypeIndices.push_back(0u);
         }
+        ef.regCount = regCount;
+        emittedFuncs.push_back(std::move(ef));
+    }
 
-        writeString(out, fn.name);
-        writeU8(out, static_cast<uint8_t>(toValueKind(mod.types, fn.returnType)));
-        writeU16(out, static_cast<uint16_t>(fn.paramTypes.size()));
-        writeU16(out, regCount);
-        writeU32(out, static_cast<uint32_t>(insns.size()));
-        writeU32(out, static_cast<uint32_t>(lines.size()));
-        for (uint64_t insn : insns) {
+    // 写入 .ykb 头部与各段
+    writeU8(out, YK_YKB_MAGIC_0);
+    writeU8(out, YK_YKB_MAGIC_1);
+    writeU8(out, YK_YKB_MAGIC_2);
+    writeU8(out, YK_YKB_MAGIC_3);
+    writeU16(out, YK_YKB_FORMAT_MAJOR);
+    writeU16(out, YK_YKB_FORMAT_MINOR);
+
+    writeString(out, mod.moduleName);
+
+    writeU32(out, static_cast<uint32_t>(files.size()));
+    for (const auto& f : files) {
+        writeString(out, f);
+    }
+
+    const auto& allTypes = mod.types.allTypes();
+    writeU32(out, static_cast<uint32_t>(allTypes.size()));
+    for (const auto& ti : allTypes) {
+        writeU64(out, ti.typeHash);
+        writeString(out, ti.name);
+        writeU8(out, static_cast<uint8_t>(toRuntimeTypeKind(mod.types, ti.id)));
+        writeU32(out, ti.size);
+        writeU32(out, ti.align);
+        writeU32(out, mod.types.isValid(ti.elemType) ? ti.elemType : 0u);
+        writeU32(out, ti.arrayLen);
+        writeU32(out, static_cast<uint32_t>(ti.fields.size()));
+        writeU32(out, static_cast<uint32_t>(ti.refOffsets.size()));
+        for (const auto& f : ti.fields) {
+            writeU32(out, f.offset);
+            writeU32(out, mod.types.isValid(f.type) ? f.type : 0u);
+        }
+        for (uint32_t ro : ti.refOffsets) {
+            writeU32(out, ro);
+        }
+    }
+
+    writeU32(out, static_cast<uint32_t>(constPool.size()));
+    for (const auto& cp : constPool) {
+        writeU8(out, cp.kind);
+        if (cp.kind == 0u) {
+            writeU64(out, cp.u64Val);
+        } else {
+            writeString(out, cp.strVal);
+        }
+    }
+
+    writeU32(out, static_cast<uint32_t>(mod.globals.size()));
+    writeU32(out, static_cast<uint32_t>(emittedFuncs.size()));
+    writeI32(out, mod.initFuncIndex);
+    writeI32(out, mod.mainFuncIndex);
+
+    for (const auto& g : mod.globals) {
+        writeU32(out, mod.types.isValid(g.type) ? g.type : 0u);
+    }
+
+    for (const auto& ef : emittedFuncs) {
+        writeString(out, ef.name);
+        writeU32(out, ef.fileIndex);
+        writeU32(out, ef.retTypeIdx);
+        writeU8(out, ef.firstParamMutRef);
+        writeU16(out, ef.paramCount);
+        writeU16(out, ef.regCount);
+        writeU32(out, static_cast<uint32_t>(ef.insns.size()));
+        writeU32(out, static_cast<uint32_t>(ef.lines.size()));
+        for (uint32_t tidx : ef.localTypeIndices) {
+            writeU32(out, tidx);
+        }
+        for (uint64_t insn : ef.insns) {
             writeU64(out, insn);
         }
-        for (const auto& le : lines) {
+        for (const auto& le : ef.lines) {
             writeU32(out, le.pc);
             writeU32(out, le.line);
         }

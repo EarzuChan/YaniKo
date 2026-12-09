@@ -1,0 +1,7 @@
+Empty() eq=true hash=0
+v1=Vec2(x=3.0, y=4.0, tag=v) v2=Vec2(x=3.0, y=10.0, tag=v) comp=3.0,10.0
+diag=Vec2(x=5.0, y=5.0, tag=diag)
+inside swapWith old=3.0,4.0
+after swapWith=Vec2(x=4.0, y=3.0, tag=v)
+side=2 arr0=Holder(pos=Vec2(x=6.0, y=2.0, tag=v), count=2) arr1=Holder(pos=Vec2(x=6.0, y=8.0, tag=v), count=1) g=Vec2(x=3.0, y=6.0, tag=v)
+nanEq=false

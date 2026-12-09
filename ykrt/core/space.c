@@ -1,35 +1,10 @@
-#include "core/vm_bridge.h"
+#include "core/space_internal.h"
 
-#include <setjmp.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <windows.h>
-
-typedef struct YkSpaceModuleSlot {
-    const YkModuleDesc* desc;
-    void* globals;
-} YkSpaceModuleSlot;
-
-typedef struct YkUnwindEntry {
-    jmp_buf buf;
-    struct YkUnwindEntry* prev;
-    YkFrame* frame_watermark;
-    size_t enter_depth;
-    size_t reserved;
-} YkUnwindEntry;
-
-struct YkSpace {
-    char last_error[512];
-    YkFrame* top_frame;
-    uint32_t owner_thread_id;
-    uint32_t enter_depth;
-    void* vm_state;
-    YkSpaceModuleSlot* modules;
-    uint32_t module_cap;
-    YkUnwindEntry* unwind_top;
-};
 
 static _Thread_local YkSpace* tls_current_space = NULL;
 
@@ -89,6 +64,7 @@ void yk_space_destroy(YkSpace* space) {
         }
         free(space->modules);
     }
+    ykrt_gc_destroy_space(space);
     if (tls_current_space == space) {
         tls_current_space = NULL;
     }
@@ -225,7 +201,7 @@ YkStatus yk_space_load_module(YkSpace* space, const char* module_name) {
         entry.prev = space->unwind_top;
         entry.frame_watermark = space->top_frame;
         entry.enter_depth = space->enter_depth;
-        entry.reserved = 0;
+        entry.native_depth_watermark = space->native_depth;
         space->unwind_top = &entry;
         yk_space_enter(space);
 
@@ -259,7 +235,7 @@ YkStatus yk_space_load_bytecode(YkSpace* space, const uint8_t* data, size_t size
     entry.prev = space->unwind_top;
     entry.frame_watermark = space->top_frame;
     entry.enter_depth = space->enter_depth;
-    entry.reserved = 0;
+    entry.native_depth_watermark = space->native_depth;
     space->unwind_top = &entry;
 
     if (setjmp(entry.buf) != 0) {
@@ -318,7 +294,7 @@ YkStatus yk_space_call_main(YkSpace* space, const char* module_name, int32_t* ou
         entry.prev = space->unwind_top;
         entry.frame_watermark = space->top_frame;
         entry.enter_depth = space->enter_depth;
-        entry.reserved = 0;
+        entry.native_depth_watermark = space->native_depth;
         space->unwind_top = &entry;
         yk_space_enter(space);
 
@@ -351,7 +327,7 @@ YkStatus yk_space_call_main(YkSpace* space, const char* module_name, int32_t* ou
         entry.prev = space->unwind_top;
         entry.frame_watermark = space->top_frame;
         entry.enter_depth = space->enter_depth;
-        entry.reserved = 0;
+        entry.native_depth_watermark = space->native_depth;
         space->unwind_top = &entry;
         yk_space_enter(space);
 
@@ -419,9 +395,4 @@ _Noreturn void yk_panic(YkSpace* space, const char* message) {
         longjmp(space->unwind_top->buf, 1);
     }
     abort();
-}
-
-void yk_println_int(int32_t value) {
-    printf("%d\n", value);
-    fflush(stdout);
 }

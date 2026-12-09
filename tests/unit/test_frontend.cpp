@@ -17,6 +17,16 @@ yk::HirModule compileToHir(const std::string& src, yk::DiagnosticEngine& diag) {
     return checker.check(ast);
 }
 
+size_t countUserFunctions(const yk::HirModule& hir) {
+    size_t n = 0;
+    for (const auto& f : hir.functions) {
+        if (!f.isPrelude) {
+            ++n;
+        }
+    }
+    return n;
+}
+
 } // namespace
 
 YK_TEST(lexer_nested_comments_and_continuation) {
@@ -37,7 +47,6 @@ fun main(): Int {
     auto tokens = lexer.tokenize();
     YK_ASSERT_FALSE(diag.hasErrors());
 
-    // 确认 "-5" 前与 "a" 之间保留了 Newline，不把下一行一元 '-' 当作减号续行
     bool sawNewlineBeforeMinus = false;
     for (size_t i = 0; i + 1 < tokens.size(); ++i) {
         if (tokens[i].kind == yk::TokenKind::Newline && tokens[i + 1].kind == yk::TokenKind::Minus) {
@@ -62,6 +71,28 @@ YK_TEST(lexer_rejects_octal_lowercase_l_and_bom) {
     YK_ASSERT_EQ(diag2.items().size(), static_cast<size_t>(2));
 }
 
+YK_TEST(lexer_literals_templates_and_infix_newline) {
+    const std::string src = R"(
+fun main() {
+    val a = 0xFF_00
+    val b = 0b1010_0101u
+    val c = '\u{1F600}'
+    val s = "v = ${"nested $a"}, x = $b"
+    val d = 1_000.5e-2f
+    val m = 1 and 2
+}
+)";
+    yk::DiagnosticEngine diag("lex.yk");
+    yk::Lexer lexer(src, diag);
+    auto tokens = lexer.tokenize();
+    YK_ASSERT_FALSE(diag.hasErrors());
+
+    // 中缀名走在下一行行首时保留换行并视为新语句报错
+    yk::DiagnosticEngine diag2("infix.yk");
+    compileToHir("fun main(): Int { val a = 1\nand 2\nreturn a }", diag2);
+    YK_ASSERT_TRUE(diag2.hasErrors());
+}
+
 YK_TEST(parser_rejects_reserved_keyword_and_assign_expr) {
     yk::DiagnosticEngine diag("bad.yk");
     compileToHir("fun main() { val try = 1; var a = 0; val b = (a = 2) }", diag);
@@ -69,14 +100,51 @@ YK_TEST(parser_rejects_reserved_keyword_and_assign_expr) {
     YK_ASSERT_TRUE(diag.items().size() >= 2);
 }
 
+YK_TEST(parser_rejects_incdec_in_expression) {
+    yk::DiagnosticEngine diag("inc.yk");
+    compileToHir("fun main(): Int { var i = 0; val x = i++; return x }", diag);
+    YK_ASSERT_TRUE(diag.hasErrors());
+}
+
 YK_TEST(typechecker_int_min_literal_and_overflow) {
     yk::DiagnosticEngine okDiag("ok.yk");
-    compileToHir("fun main(): Int { val minV = -2147483648; return minV - minV }", okDiag);
+    compileToHir(R"(
+fun main(): Int {
+    val b: Byte = -128
+    val s: Short = -32768
+    val minV = -2147483648
+    val l: Long = -9223372036854775808
+    return minV - minV + b.toInt() + s.toInt() + l.toInt()
+}
+)",
+                 okDiag);
     YK_ASSERT_FALSE(okDiag.hasErrors());
 
     yk::DiagnosticEngine badDiag("bad.yk");
     compileToHir("fun main(): Int = 2147483648", badDiag);
     YK_ASSERT_TRUE(badDiag.hasErrors());
+}
+
+YK_TEST(typechecker_rejects_implicit_conversions_and_mixing) {
+    yk::DiagnosticEngine d1("u.yk");
+    compileToHir("val u: UByte = 1", d1);
+    YK_ASSERT_TRUE(d1.hasErrors());
+
+    yk::DiagnosticEngine d2("f.yk");
+    compileToHir("val f: Float = 1.0", d2);
+    YK_ASSERT_TRUE(d2.hasErrors());
+
+    yk::DiagnosticEngine d3("df.yk");
+    compileToHir("val d: Double = 1", d3);
+    YK_ASSERT_TRUE(d3.hasErrors());
+
+    yk::DiagnosticEngine d4("mix.yk");
+    compileToHir("fun f(a: Byte, b: Int) = a + b", d4);
+    YK_ASSERT_TRUE(d4.hasErrors());
+
+    yk::DiagnosticEngine d5("str.yk");
+    compileToHir("val s = 1 + \"a\"", d5);
+    YK_ASSERT_TRUE(d5.hasErrors());
 }
 
 YK_TEST(typechecker_forward_expr_body_and_overloads) {
@@ -90,7 +158,94 @@ fun pick(x: Boolean): Int = if (x) 10 else 0
 )",
                             diag);
     YK_ASSERT_FALSE(diag.hasErrors());
-    YK_ASSERT_EQ(hir.functions.size(), static_cast<size_t>(3));
+    YK_ASSERT_EQ(countUserFunctions(hir), static_cast<size_t>(3));
+}
+
+YK_TEST(typechecker_literal_overload_priority_and_ambiguity) {
+    yk::DiagnosticEngine okDiag("ov_ok.yk");
+    compileToHir(R"(
+fun f(x: Byte): Int = 1
+fun f(x: Int): Int = 2
+fun main(): Int = f(1)
+)",
+                 okDiag);
+    YK_ASSERT_FALSE(okDiag.hasErrors());
+
+    yk::DiagnosticEngine ambDiag("ov_amb.yk");
+    compileToHir(R"(
+fun f(x: Byte): Int = 1
+fun f(x: Short): Int = 2
+fun main(): Int = f(1)
+)",
+                 ambDiag);
+    YK_ASSERT_TRUE(ambDiag.hasErrors());
+}
+
+YK_TEST(typechecker_struct_mutability_cycles_and_array_len) {
+    yk::DiagnosticEngine d1("mut.yk");
+    compileToHir(R"(
+struct Vec2(var x: Int, val y: Int) {
+    mutating fun bump() { x += 1 }
+}
+fun make(): Vec2 = Vec2(1, 2)
+fun main() {
+    val v = Vec2(1, 2)
+    v.x = 3
+    v.bump()
+    make().bump()
+    var v2 = Vec2(1, 2)
+    v2.y = 4
+}
+)",
+                 d1);
+    YK_ASSERT_TRUE(d1.hasErrors());
+    YK_ASSERT_TRUE(d1.items().size() >= 4);
+
+    yk::DiagnosticEngine d2("cyc.yk");
+    compileToHir(R"(
+struct A(val b: B)
+struct B(val a: A)
+)",
+                 d2);
+    YK_ASSERT_TRUE(d2.hasErrors());
+
+    yk::DiagnosticEngine d3("arr0.yk");
+    compileToHir("fun main() { val a = InlineArray<Int, 0> { i -> i } }", d3);
+    YK_ASSERT_TRUE(d3.hasErrors());
+}
+
+YK_TEST(typechecker_when_defer_and_local_func_rules) {
+    yk::DiagnosticEngine d1("when_nonexh.yk");
+    compileToHir("fun f(x: Int): Int = when (x) { 1 -> 10 }", d1);
+    YK_ASSERT_TRUE(d1.hasErrors());
+
+    yk::DiagnosticEngine d2("defer_jump.yk");
+    compileToHir("fun f() { while (true) { defer { break }; defer { return } } }", d2);
+    YK_ASSERT_TRUE(d2.hasErrors());
+    YK_ASSERT_TRUE(d2.items().size() >= 2);
+
+    yk::DiagnosticEngine d3("local_var.yk");
+    compileToHir(R"(
+fun f(): Int {
+    var x = 1
+    fun g(): Int = x
+    return g()
+}
+)",
+                 d3);
+    YK_ASSERT_TRUE(d3.hasErrors());
+    YK_ASSERT_CONTAINS(d3.items()[0].message, "M2");
+
+    yk::DiagnosticEngine d4("local_val.yk");
+    compileToHir(R"(
+fun f(): Int {
+    fun g(): Int = 1
+    val ref = g
+    return 0
+}
+)",
+                 d4);
+    YK_ASSERT_TRUE(d4.hasErrors());
 }
 
 YK_TEST(typechecker_reports_multiple_errors) {

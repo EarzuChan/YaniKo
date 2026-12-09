@@ -1,0 +1,7 @@
+fun failNow(): Int {
+    panic("boom from user")
+}
+
+fun main() {
+    println(failNow())
+}

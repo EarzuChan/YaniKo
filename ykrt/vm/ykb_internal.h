@@ -12,12 +12,39 @@ typedef struct YkVmLineEntry {
     uint32_t line;
 } YkVmLineEntry;
 
+typedef struct YkVmStructField {
+    uint32_t offset;
+    uint32_t type_idx;
+} YkVmStructField;
+
+typedef struct YkVmTypeEntry {
+    YkTypeDesc desc;
+    char* owned_name;
+    uint32_t elem_type_idx;
+    uint32_t array_len;
+    uint32_t field_count;
+    YkVmStructField* fields;
+    uint32_t* ref_offsets;
+} YkVmTypeEntry;
+
+typedef struct YkVmConstEntry {
+    uint8_t kind; /* 0 = 64位数值位模式, 1 = 字符串 */
+    uint64_t u64_val;
+    char* str_val;
+    uint32_t str_len;
+} YkVmConstEntry;
+
 typedef struct YkVmFunction {
     char* name;
+    uint32_t file_index;
     YkFuncInfo func_info;
-    YkValueKind ret_kind;
+    uint32_t ret_type_idx;
+    uint8_t first_param_mut_ref;
     uint16_t param_count;
     uint16_t reg_count;
+    uint32_t* local_type_indices;
+    size_t* reg_agg_offsets;
+    size_t agg_frame_size;
     uint32_t insn_count;
     uint32_t line_count;
     uint64_t* insns;
@@ -26,9 +53,16 @@ typedef struct YkVmFunction {
 
 typedef struct YkVmModule {
     char* name;
-    char* source_file;
+    uint32_t file_count;
+    char** files;
+    uint32_t type_count;
+    YkVmTypeEntry* types;
+    uint32_t const_count;
+    YkVmConstEntry* consts;
     uint32_t global_count;
-    uint8_t* global_kinds;
+    uint32_t* global_type_indices;
+    size_t* global_agg_offsets;
+    size_t global_agg_size;
     uint32_t func_count;
     YkVmFunction* funcs;
     int32_t init_func_index;

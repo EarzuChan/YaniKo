@@ -1,0 +1,67 @@
+data struct Pair2(val a: Int, val b: Int)
+
+fun classify(v: Int): String = when (val x = v * 2) {
+    0 -> "zero"
+    2, 4 -> "small:${x}"
+    in 10..20 step 3 -> "step_mid:${x}"
+    !in 0..100 -> "out"
+    else -> "other:${x}"
+}
+
+fun boolExhaustive(b: Boolean): Int = when (b) {
+    true -> 10
+    false -> 20
+}
+
+fun main() {
+    println("${classify(0)} ${classify(2)} ${classify(8)} ${classify(7)} ${classify(60)}")
+    println("bool=${boolExhaustive(true)},${boolExhaustive(false)}")
+
+    val noSubj = when {
+        1 > 2 -> "no"
+        2 + 2 == 4 -> "yes"
+        else -> "else"
+    }
+    println(noSubj)
+
+    // 边界区间（含 Int.MAX_VALUE 不溢出）
+    var sum = 0
+    for (i in Int.MAX_VALUE - 2..Int.MAX_VALUE) {
+        sum += 1
+    }
+    print("maxCnt=${sum} down=")
+    for (i in 10 downTo 2 step 3) {
+        print("${i},")
+    }
+    println()
+
+    // 带标签跳转与解构 for
+    val pairs = inlineArrayOf(Pair2(1, 10), Pair2(2, 20), Pair2(3, 30))
+    for ((a, b) in pairs) {
+        print("${a}:${b} ")
+    }
+    println()
+
+    var trace = ""
+    outer@ for (i in 1..3) {
+        for (j in 1..3) {
+            if (i == 1 && j == 2) continue@outer
+            if (i == 3 && j == 2) break@outer
+            trace = trace + "${i}${j},"
+        }
+    }
+    println("trace=${trace}")
+
+    // 语句级 ++ / --（含只求值一次下标）
+    var arr = inlineArrayOf(5, 10)
+    arr[hitIdx()]++
+    --arr[hitIdx()]
+    ++arr[1]
+    println("hits=${hits} arr=${arr}")
+}
+
+var hits = 0
+fun hitIdx(): Int {
+    hits++
+    return 0
+}

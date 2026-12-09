@@ -2,21 +2,39 @@
 #include "vm/ykb_internal.h"
 
 #include <limits.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 typedef union YkVmValue {
+    int8_t i8;
+    int16_t i16;
     int32_t i32;
+    int64_t i64;
+    uint8_t u8;
+    uint16_t u16;
     uint32_t u32;
+    uint64_t u64;
+    float f32;
+    double f64;
     uint8_t b;
-    uint64_t raw;
+    void* ptr;
 } YkVmValue;
 
 typedef struct YkVmLoadedModule {
     YkVmModule* module;
     YkVmValue* globals;
+    uint8_t* global_agg_mem;
+    YkString** const_strings;
 } YkVmLoadedModule;
+
+typedef struct YkVmExecFrame {
+    struct YkVmExecFrame* prev;
+    const YkVmModule* module;
+    const YkVmFunction* fn;
+    size_t fp;
+} YkVmExecFrame;
 
 typedef struct YkVmSpaceState {
     YkVmLoadedModule* modules;
@@ -24,7 +42,21 @@ typedef struct YkVmSpaceState {
     uint32_t module_cap;
     YkVmValue* reg_stack;
     size_t reg_cap;
+    uint8_t* agg_stack;
+    size_t agg_cap;
+    YkVmExecFrame* exec_frame_top;
 } YkVmSpaceState;
+
+static size_t align_up_sz(size_t v, size_t a) {
+    if (a <= 1u) {
+        return v;
+    }
+    return (v + a - 1u) & ~(a - 1u);
+}
+
+static int is_agg_kind(YkTypeKind k) {
+    return k == YK_TYPE_STRUCT || k == YK_TYPE_ARRAY || k == YK_TYPE_RANGE;
+}
 
 static int32_t lookup_line(const YkVmFunction* fn, uint32_t pc) {
     if (fn->line_count == 0 || fn->lines == NULL) {
@@ -61,7 +93,232 @@ static int ensure_reg_stack(YkVmSpaceState* st, size_t needed) {
     return 1;
 }
 
-static YkVmValue exec_vm_func(YkSpace* space, YkVmSpaceState* st, YkVmLoadedModule* lm, uint32_t func_idx, size_t fp, size_t stack_top) {
+static int ensure_agg_stack(YkVmSpaceState* st, size_t needed) {
+    if (needed <= st->agg_cap) {
+        return 1;
+    }
+    size_t new_cap = st->agg_cap == 0 ? 65536u : st->agg_cap;
+    while (new_cap < needed) {
+        new_cap *= 2u;
+    }
+    uint8_t* grown = (uint8_t*)realloc(st->agg_stack, new_cap);
+    if (grown == NULL) {
+        return 0;
+    }
+    memset(grown + st->agg_cap, 0, new_cap - st->agg_cap);
+    st->agg_stack = grown;
+    st->agg_cap = new_cap;
+    return 1;
+}
+
+static void write_mem_val(void* dst, uint8_t subop, YkVmValue val, uint32_t agg_size, const uint8_t* agg_base) {
+    switch ((YkVmSubType)subop) {
+    case YK_STY_BOOL:
+    case YK_STY_I8:
+    case YK_STY_U8:
+        *(uint8_t*)dst = val.u8;
+        break;
+    case YK_STY_I16:
+    case YK_STY_U16:
+        memcpy(dst, &val.u16, 2u);
+        break;
+    case YK_STY_I32:
+    case YK_STY_U32:
+    case YK_STY_CHAR:
+    case YK_STY_F32:
+        memcpy(dst, &val.u32, 4u);
+        break;
+    case YK_STY_I64:
+    case YK_STY_U64:
+    case YK_STY_F64:
+        memcpy(dst, &val.u64, 8u);
+        break;
+    case YK_STY_STR:
+        memcpy(dst, &val.ptr, sizeof(void*));
+        break;
+    case YK_STY_AGG:
+        if (agg_base != NULL && agg_size > 0) {
+            memcpy(dst, agg_base + val.u64, agg_size);
+        }
+        break;
+    default:
+        break;
+    }
+}
+
+static YkVmValue read_mem_val(const void* src, uint8_t subop) {
+    YkVmValue v;
+    v.u64 = 0;
+    switch ((YkVmSubType)subop) {
+    case YK_STY_BOOL:
+    case YK_STY_I8:
+    case YK_STY_U8:
+        v.u8 = *(const uint8_t*)src;
+        break;
+    case YK_STY_I16:
+    case YK_STY_U16:
+        memcpy(&v.u16, src, 2u);
+        break;
+    case YK_STY_I32:
+    case YK_STY_U32:
+    case YK_STY_CHAR:
+    case YK_STY_F32:
+        memcpy(&v.u32, src, 4u);
+        break;
+    case YK_STY_I64:
+    case YK_STY_U64:
+    case YK_STY_F64:
+        memcpy(&v.u64, src, 8u);
+        break;
+    case YK_STY_STR:
+        memcpy(&v.ptr, src, sizeof(void*));
+        break;
+    default:
+        break;
+    }
+    return v;
+}
+
+static uint8_t subtype_from_type_kind(YkTypeKind k) {
+    switch (k) {
+    case YK_TYPE_BOOL:
+        return YK_STY_BOOL;
+    case YK_TYPE_I8:
+        return YK_STY_I8;
+    case YK_TYPE_I16:
+        return YK_STY_I16;
+    case YK_TYPE_I32:
+        return YK_STY_I32;
+    case YK_TYPE_I64:
+        return YK_STY_I64;
+    case YK_TYPE_U8:
+        return YK_STY_U8;
+    case YK_TYPE_U16:
+        return YK_STY_U16;
+    case YK_TYPE_U32:
+        return YK_STY_U32;
+    case YK_TYPE_U64:
+        return YK_STY_U64;
+    case YK_TYPE_F32:
+        return YK_STY_F32;
+    case YK_TYPE_F64:
+        return YK_STY_F64;
+    case YK_TYPE_CHAR:
+        return YK_STY_CHAR;
+    case YK_TYPE_STRING:
+        return YK_STY_STR;
+    case YK_TYPE_STRUCT:
+    case YK_TYPE_ARRAY:
+    case YK_TYPE_RANGE:
+        return YK_STY_AGG;
+    default:
+        return YK_STY_UNIT;
+    }
+}
+
+typedef struct YkVmRangeOffs {
+    size_t off_start;
+    size_t off_end;
+    size_t off_step;
+    size_t off_down;
+    size_t off_empty;
+    uint8_t elem_sub;
+    int is_signed;
+} YkVmRangeOffs;
+
+static YkVmRangeOffs get_range_offs(const YkVmModule* mod, uint32_t range_type_idx) {
+    YkVmRangeOffs ro = {0};
+    uint32_t elem_idx = mod->types[range_type_idx].elem_type_idx;
+    const YkTypeDesc* ed = &mod->types[elem_idx].desc;
+    ro.elem_sub = subtype_from_type_kind(ed->kind);
+    ro.is_signed = (ed->kind == YK_TYPE_I8 || ed->kind == YK_TYPE_I16 || ed->kind == YK_TYPE_I32 || ed->kind == YK_TYPE_I64);
+    size_t ea = ed->align > 0 ? ed->align : 1u;
+    size_t es = ed->size > 0 ? ed->size : 1u;
+    ro.off_start = 0;
+    ro.off_end = align_up_sz(es, ea);
+    ro.off_step = align_up_sz(ro.off_end + es, 8u);
+    ro.off_down = ro.off_step + 8u;
+    ro.off_empty = ro.off_down + 1u;
+    return ro;
+}
+
+static int64_t read_signed_elem(YkVmValue v, uint8_t sub) {
+    switch ((YkVmSubType)sub) {
+    case YK_STY_I8:
+        return (int64_t)v.i8;
+    case YK_STY_I16:
+        return (int64_t)v.i16;
+    case YK_STY_I32:
+        return (int64_t)v.i32;
+    case YK_STY_I64:
+        return v.i64;
+    default:
+        return 0;
+    }
+}
+
+static uint64_t read_unsigned_elem(YkVmValue v, uint8_t sub) {
+    switch ((YkVmSubType)sub) {
+    case YK_STY_U8:
+        return (uint64_t)v.u8;
+    case YK_STY_U16:
+        return (uint64_t)v.u16;
+    case YK_STY_U32:
+    case YK_STY_CHAR:
+        return (uint64_t)v.u32;
+    case YK_STY_U64:
+        return v.u64;
+    default:
+        return 0ULL;
+    }
+}
+
+static YkVmValue pack_elem_i64(int64_t sv, uint8_t sub) {
+    YkVmValue out;
+    out.u64 = 0;
+    switch ((YkVmSubType)sub) {
+    case YK_STY_I8:
+        out.i8 = (int8_t)(uint8_t)(uint64_t)sv;
+        break;
+    case YK_STY_I16:
+        out.i16 = (int16_t)(uint16_t)(uint64_t)sv;
+        break;
+    case YK_STY_I32:
+        out.i32 = (int32_t)(uint32_t)(uint64_t)sv;
+        break;
+    case YK_STY_I64:
+        out.i64 = sv;
+        break;
+    default:
+        break;
+    }
+    return out;
+}
+
+static YkVmValue pack_elem_u64(uint64_t uv, uint8_t sub) {
+    YkVmValue out;
+    out.u64 = 0;
+    switch ((YkVmSubType)sub) {
+    case YK_STY_U8:
+        out.u8 = (uint8_t)uv;
+        break;
+    case YK_STY_U16:
+        out.u16 = (uint16_t)uv;
+        break;
+    case YK_STY_U32:
+    case YK_STY_CHAR:
+        out.u32 = (uint32_t)uv;
+        break;
+    case YK_STY_U64:
+        out.u64 = uv;
+        break;
+    default:
+        break;
+    }
+    return out;
+}
+
+static YkVmValue exec_vm_func(YkSpace* space, YkVmSpaceState* st, YkVmLoadedModule* lm, uint32_t func_idx, size_t fp, size_t agg_base, int has_ret_agg, size_t ret_agg_off) {
     const YkVmModule* mod = lm->module;
     const YkVmFunction* fn = &mod->funcs[func_idx];
 
@@ -73,18 +330,15 @@ static YkVmValue exec_vm_func(YkSpace* space, YkVmSpaceState* st, YkVmLoadedModu
     frame.roots = NULL;
     yk_frame_push(space, &frame);
 
-    size_t callee_top = fp + (size_t)fn->reg_count;
-    if (callee_top > stack_top) {
-        if (!ensure_reg_stack(st, callee_top)) {
-            yk_panic(space, "VM register stack overflow");
-        }
-        stack_top = st->reg_cap;
-    }
+    YkVmExecFrame exec_frame;
+    exec_frame.prev = st->exec_frame_top;
+    exec_frame.module = mod;
+    exec_frame.fn = fn;
+    exec_frame.fp = fp;
+    st->exec_frame_top = &exec_frame;
 
-    // 初始化非参数寄存器
-    if (fn->reg_count > fn->param_count) {
-        memset(&st->reg_stack[fp + fn->param_count], 0, sizeof(YkVmValue) * (size_t)(fn->reg_count - fn->param_count));
-    }
+    size_t callee_top = fp + (size_t)fn->reg_count;
+    size_t next_agg_base = agg_base + fn->agg_frame_size;
 
     uint32_t pc = 0;
     YkVmValue ret_val = {0};
@@ -92,6 +346,7 @@ static YkVmValue exec_vm_func(YkSpace* space, YkVmSpaceState* st, YkVmLoadedModu
     while (pc < fn->insn_count) {
         uint64_t insn = fn->insns[pc];
         uint8_t op = yk_insn_op(insn);
+        uint8_t subop = yk_insn_subop(insn);
         uint16_t a = yk_insn_a(insn);
         uint16_t b = yk_insn_b(insn);
         uint16_t c = yk_insn_c(insn);
@@ -101,108 +356,1100 @@ static YkVmValue exec_vm_func(YkSpace* space, YkVmSpaceState* st, YkVmLoadedModu
         case YK_OP_NOP:
             ++pc;
             break;
-        case YK_OP_CONST_I32:
-            regs[a].i32 = yk_insn_imm32(insn);
+        case YK_OP_CONST_IMM32: {
+            uint32_t u = yk_insn_u32(insn);
+            regs[a].u64 = 0;
+            switch ((YkVmSubType)subop) {
+            case YK_STY_BOOL:
+                regs[a].b = (uint8_t)(u != 0u);
+                break;
+            case YK_STY_I8:
+                regs[a].i8 = (int8_t)(uint8_t)u;
+                break;
+            case YK_STY_I16:
+                regs[a].i16 = (int16_t)(uint16_t)u;
+                break;
+            case YK_STY_I32:
+                regs[a].i32 = (int32_t)u;
+                break;
+            case YK_STY_U8:
+                regs[a].u8 = (uint8_t)u;
+                break;
+            case YK_STY_U16:
+                regs[a].u16 = (uint16_t)u;
+                break;
+            case YK_STY_U32:
+            case YK_STY_CHAR:
+            case YK_STY_F32:
+                regs[a].u32 = u;
+                break;
+            default:
+                regs[a].u32 = u;
+                break;
+            }
             ++pc;
             break;
-        case YK_OP_CONST_BOOL:
-            regs[a].b = (uint8_t)(yk_insn_imm32(insn) != 0);
+        }
+        case YK_OP_CONST_POOL: {
+            uint32_t idx = yk_insn_u32(insn);
+            if (subop == 1u) {
+                regs[a].ptr = lm->const_strings[idx];
+            } else {
+                regs[a].u64 = mod->consts[idx].u64_val;
+            }
             ++pc;
             break;
+        }
+        case YK_OP_ZERO_AGG: {
+            uint32_t tidx = yk_insn_u32(insn);
+            uint32_t sz = mod->types[tidx].desc.size;
+            if (sz > 0) {
+                memset(st->agg_stack + regs[a].u64, 0, sz);
+            }
+            ++pc;
+            break;
+        }
         case YK_OP_MOV:
-            regs[a] = regs[b];
+            if (subop == YK_STY_AGG) {
+                uint32_t sz = mod->types[c].desc.size;
+                if (sz > 0) {
+                    memmove(st->agg_stack + regs[a].u64, st->agg_stack + regs[b].u64, sz);
+                }
+            } else {
+                regs[a] = regs[b];
+            }
             ++pc;
             break;
-        case YK_OP_LOAD_GLOBAL:
-            regs[a] = lm->globals[yk_insn_u32(insn)];
+        case YK_OP_MOV_PTR:
+            regs[a].u64 = regs[b].u64;
             ++pc;
             break;
-        case YK_OP_STORE_GLOBAL:
-            lm->globals[yk_insn_u32(insn)] = regs[a];
+        case YK_OP_LOAD_GLOBAL: {
+            uint32_t gi = yk_insn_u32(insn);
+            if (subop == YK_STY_AGG) {
+                uint32_t tidx = mod->global_type_indices[gi];
+                uint32_t sz = mod->types[tidx].desc.size;
+                if (sz > 0) {
+                    memcpy(st->agg_stack + regs[a].u64, lm->global_agg_mem + mod->global_agg_offsets[gi], sz);
+                }
+            } else {
+                regs[a] = lm->globals[gi];
+            }
             ++pc;
             break;
-        case YK_OP_NEG_I32:
-            regs[a].i32 = (int32_t)(0u - (uint32_t)regs[b].i32);
+        }
+        case YK_OP_STORE_GLOBAL: {
+            uint32_t gi = yk_insn_u32(insn);
+            if (subop == YK_STY_AGG) {
+                uint32_t tidx = mod->global_type_indices[gi];
+                uint32_t sz = mod->types[tidx].desc.size;
+                if (sz > 0) {
+                    memcpy(lm->global_agg_mem + mod->global_agg_offsets[gi], st->agg_stack + regs[a].u64, sz);
+                }
+            } else {
+                lm->globals[gi] = regs[a];
+            }
             ++pc;
             break;
-        case YK_OP_NOT_BOOL:
+        }
+        case YK_OP_NEG:
+            regs[a].u64 = 0;
+            switch ((YkVmSubType)subop) {
+            case YK_STY_I8:
+                regs[a].i8 = (int8_t)(uint8_t)(0u - (uint32_t)regs[b].u8);
+                break;
+            case YK_STY_I16:
+                regs[a].i16 = (int16_t)(uint16_t)(0u - (uint32_t)regs[b].u16);
+                break;
+            case YK_STY_I32:
+                regs[a].i32 = (int32_t)(0u - (uint32_t)regs[b].i32);
+                break;
+            case YK_STY_I64:
+                regs[a].i64 = (int64_t)(0ULL - (uint64_t)regs[b].i64);
+                break;
+            case YK_STY_F32:
+                regs[a].f32 = -regs[b].f32;
+                break;
+            case YK_STY_F64:
+                regs[a].f64 = -regs[b].f64;
+                break;
+            default:
+                break;
+            }
+            ++pc;
+            break;
+        case YK_OP_NOT:
+            regs[a].u64 = 0;
             regs[a].b = (uint8_t)(regs[b].b == 0);
             ++pc;
             break;
-        case YK_OP_ADD_I32:
-            regs[a].i32 = (int32_t)((uint32_t)regs[b].i32 + (uint32_t)regs[c].i32);
-            ++pc;
-            break;
-        case YK_OP_SUB_I32:
-            regs[a].i32 = (int32_t)((uint32_t)regs[b].i32 - (uint32_t)regs[c].i32);
-            ++pc;
-            break;
-        case YK_OP_MUL_I32:
-            regs[a].i32 = (int32_t)((uint32_t)regs[b].i32 * (uint32_t)regs[c].i32);
-            ++pc;
-            break;
-        case YK_OP_DIV_I32: {
-            int32_t lhs = regs[b].i32;
-            int32_t rhs = regs[c].i32;
-            if (rhs == 0) {
-                frame.line = lookup_line(fn, pc);
-                yk_panic(space, "integer division by zero");
+        case YK_OP_INV:
+            regs[a].u64 = 0;
+            switch ((YkVmSubType)subop) {
+            case YK_STY_I8:
+            case YK_STY_U8:
+                regs[a].u8 = (uint8_t)(~regs[b].u8);
+                break;
+            case YK_STY_I16:
+            case YK_STY_U16:
+                regs[a].u16 = (uint16_t)(~regs[b].u16);
+                break;
+            case YK_STY_I32:
+            case YK_STY_U32:
+                regs[a].u32 = ~regs[b].u32;
+                break;
+            case YK_STY_I64:
+            case YK_STY_U64:
+                regs[a].u64 = ~regs[b].u64;
+                break;
+            default:
+                break;
             }
-            if (lhs == INT32_MIN && rhs == -1) {
-                regs[a].i32 = INT32_MIN;
-            } else {
-                regs[a].i32 = lhs / rhs;
+            ++pc;
+            break;
+        case YK_OP_ADD:
+            regs[a].u64 = 0;
+            switch ((YkVmSubType)subop) {
+            case YK_STY_I8:
+            case YK_STY_U8:
+                regs[a].u8 = (uint8_t)((uint32_t)regs[b].u8 + (uint32_t)regs[c].u8);
+                break;
+            case YK_STY_I16:
+            case YK_STY_U16:
+                regs[a].u16 = (uint16_t)((uint32_t)regs[b].u16 + (uint32_t)regs[c].u16);
+                break;
+            case YK_STY_I32:
+            case YK_STY_U32:
+                regs[a].u32 = regs[b].u32 + regs[c].u32;
+                break;
+            case YK_STY_I64:
+            case YK_STY_U64:
+                regs[a].u64 = regs[b].u64 + regs[c].u64;
+                break;
+            case YK_STY_F32:
+                regs[a].f32 = regs[b].f32 + regs[c].f32;
+                break;
+            case YK_STY_F64:
+                regs[a].f64 = regs[b].f64 + regs[c].f64;
+                break;
+            default:
+                break;
+            }
+            ++pc;
+            break;
+        case YK_OP_SUB:
+            regs[a].u64 = 0;
+            switch ((YkVmSubType)subop) {
+            case YK_STY_I8:
+            case YK_STY_U8:
+                regs[a].u8 = (uint8_t)((uint32_t)regs[b].u8 - (uint32_t)regs[c].u8);
+                break;
+            case YK_STY_I16:
+            case YK_STY_U16:
+                regs[a].u16 = (uint16_t)((uint32_t)regs[b].u16 - (uint32_t)regs[c].u16);
+                break;
+            case YK_STY_I32:
+            case YK_STY_U32:
+                regs[a].u32 = regs[b].u32 - regs[c].u32;
+                break;
+            case YK_STY_I64:
+            case YK_STY_U64:
+                regs[a].u64 = regs[b].u64 - regs[c].u64;
+                break;
+            case YK_STY_F32:
+                regs[a].f32 = regs[b].f32 - regs[c].f32;
+                break;
+            case YK_STY_F64:
+                regs[a].f64 = regs[b].f64 - regs[c].f64;
+                break;
+            default:
+                break;
+            }
+            ++pc;
+            break;
+        case YK_OP_MUL:
+            regs[a].u64 = 0;
+            switch ((YkVmSubType)subop) {
+            case YK_STY_I8:
+            case YK_STY_U8:
+                regs[a].u8 = (uint8_t)((uint32_t)regs[b].u8 * (uint32_t)regs[c].u8);
+                break;
+            case YK_STY_I16:
+            case YK_STY_U16:
+                regs[a].u16 = (uint16_t)((uint32_t)regs[b].u16 * (uint32_t)regs[c].u16);
+                break;
+            case YK_STY_I32:
+            case YK_STY_U32:
+                regs[a].u32 = regs[b].u32 * regs[c].u32;
+                break;
+            case YK_STY_I64:
+            case YK_STY_U64:
+                regs[a].u64 = regs[b].u64 * regs[c].u64;
+                break;
+            case YK_STY_F32:
+                regs[a].f32 = regs[b].f32 * regs[c].f32;
+                break;
+            case YK_STY_F64:
+                regs[a].f64 = regs[b].f64 * regs[c].f64;
+                break;
+            default:
+                break;
+            }
+            ++pc;
+            break;
+        case YK_OP_DIV:
+            regs[a].u64 = 0;
+            switch ((YkVmSubType)subop) {
+            case YK_STY_I8:
+                if (regs[c].i8 == 0) {
+                    frame.line = lookup_line(fn, pc);
+                    yk_panic(space, "integer division by zero");
+                }
+                regs[a].i8 = (regs[b].i8 == INT8_MIN && regs[c].i8 == -1) ? INT8_MIN : (int8_t)(regs[b].i8 / regs[c].i8);
+                break;
+            case YK_STY_I16:
+                if (regs[c].i16 == 0) {
+                    frame.line = lookup_line(fn, pc);
+                    yk_panic(space, "integer division by zero");
+                }
+                regs[a].i16 = (regs[b].i16 == INT16_MIN && regs[c].i16 == -1) ? INT16_MIN : (int16_t)(regs[b].i16 / regs[c].i16);
+                break;
+            case YK_STY_I32:
+                if (regs[c].i32 == 0) {
+                    frame.line = lookup_line(fn, pc);
+                    yk_panic(space, "integer division by zero");
+                }
+                regs[a].i32 = (regs[b].i32 == INT32_MIN && regs[c].i32 == -1) ? INT32_MIN : (regs[b].i32 / regs[c].i32);
+                break;
+            case YK_STY_I64:
+                if (regs[c].i64 == 0) {
+                    frame.line = lookup_line(fn, pc);
+                    yk_panic(space, "integer division by zero");
+                }
+                regs[a].i64 = (regs[b].i64 == INT64_MIN && regs[c].i64 == -1) ? INT64_MIN : (regs[b].i64 / regs[c].i64);
+                break;
+            case YK_STY_U8:
+                if (regs[c].u8 == 0u) {
+                    frame.line = lookup_line(fn, pc);
+                    yk_panic(space, "integer division by zero");
+                }
+                regs[a].u8 = (uint8_t)(regs[b].u8 / regs[c].u8);
+                break;
+            case YK_STY_U16:
+                if (regs[c].u16 == 0u) {
+                    frame.line = lookup_line(fn, pc);
+                    yk_panic(space, "integer division by zero");
+                }
+                regs[a].u16 = (uint16_t)(regs[b].u16 / regs[c].u16);
+                break;
+            case YK_STY_U32:
+                if (regs[c].u32 == 0u) {
+                    frame.line = lookup_line(fn, pc);
+                    yk_panic(space, "integer division by zero");
+                }
+                regs[a].u32 = regs[b].u32 / regs[c].u32;
+                break;
+            case YK_STY_U64:
+                if (regs[c].u64 == 0ULL) {
+                    frame.line = lookup_line(fn, pc);
+                    yk_panic(space, "integer division by zero");
+                }
+                regs[a].u64 = regs[b].u64 / regs[c].u64;
+                break;
+            case YK_STY_F32:
+                regs[a].f32 = regs[b].f32 / regs[c].f32;
+                break;
+            case YK_STY_F64:
+                regs[a].f64 = regs[b].f64 / regs[c].f64;
+                break;
+            default:
+                break;
+            }
+            ++pc;
+            break;
+        case YK_OP_REM:
+            regs[a].u64 = 0;
+            switch ((YkVmSubType)subop) {
+            case YK_STY_I8:
+                if (regs[c].i8 == 0) {
+                    frame.line = lookup_line(fn, pc);
+                    yk_panic(space, "integer division by zero");
+                }
+                regs[a].i8 = (regs[b].i8 == INT8_MIN && regs[c].i8 == -1) ? 0 : (int8_t)(regs[b].i8 % regs[c].i8);
+                break;
+            case YK_STY_I16:
+                if (regs[c].i16 == 0) {
+                    frame.line = lookup_line(fn, pc);
+                    yk_panic(space, "integer division by zero");
+                }
+                regs[a].i16 = (regs[b].i16 == INT16_MIN && regs[c].i16 == -1) ? 0 : (int16_t)(regs[b].i16 % regs[c].i16);
+                break;
+            case YK_STY_I32:
+                if (regs[c].i32 == 0) {
+                    frame.line = lookup_line(fn, pc);
+                    yk_panic(space, "integer division by zero");
+                }
+                regs[a].i32 = (regs[b].i32 == INT32_MIN && regs[c].i32 == -1) ? 0 : (regs[b].i32 % regs[c].i32);
+                break;
+            case YK_STY_I64:
+                if (regs[c].i64 == 0) {
+                    frame.line = lookup_line(fn, pc);
+                    yk_panic(space, "integer division by zero");
+                }
+                regs[a].i64 = (regs[b].i64 == INT64_MIN && regs[c].i64 == -1) ? 0 : (regs[b].i64 % regs[c].i64);
+                break;
+            case YK_STY_U8:
+                if (regs[c].u8 == 0u) {
+                    frame.line = lookup_line(fn, pc);
+                    yk_panic(space, "integer division by zero");
+                }
+                regs[a].u8 = (uint8_t)(regs[b].u8 % regs[c].u8);
+                break;
+            case YK_STY_U16:
+                if (regs[c].u16 == 0u) {
+                    frame.line = lookup_line(fn, pc);
+                    yk_panic(space, "integer division by zero");
+                }
+                regs[a].u16 = (uint16_t)(regs[b].u16 % regs[c].u16);
+                break;
+            case YK_STY_U32:
+                if (regs[c].u32 == 0u) {
+                    frame.line = lookup_line(fn, pc);
+                    yk_panic(space, "integer division by zero");
+                }
+                regs[a].u32 = regs[b].u32 % regs[c].u32;
+                break;
+            case YK_STY_U64:
+                if (regs[c].u64 == 0ULL) {
+                    frame.line = lookup_line(fn, pc);
+                    yk_panic(space, "integer division by zero");
+                }
+                regs[a].u64 = regs[b].u64 % regs[c].u64;
+                break;
+            case YK_STY_F32:
+                regs[a].f32 = fmodf(regs[b].f32, regs[c].f32);
+                break;
+            case YK_STY_F64:
+                regs[a].f64 = fmod(regs[b].f64, regs[c].f64);
+                break;
+            default:
+                break;
+            }
+            ++pc;
+            break;
+        case YK_OP_BAND:
+            regs[a].u64 = 0;
+            switch ((YkVmSubType)subop) {
+            case YK_STY_I8:
+            case YK_STY_U8:
+                regs[a].u8 = (uint8_t)(regs[b].u8 & regs[c].u8);
+                break;
+            case YK_STY_I16:
+            case YK_STY_U16:
+                regs[a].u16 = (uint16_t)(regs[b].u16 & regs[c].u16);
+                break;
+            case YK_STY_I32:
+            case YK_STY_U32:
+                regs[a].u32 = regs[b].u32 & regs[c].u32;
+                break;
+            case YK_STY_I64:
+            case YK_STY_U64:
+                regs[a].u64 = regs[b].u64 & regs[c].u64;
+                break;
+            default:
+                break;
+            }
+            ++pc;
+            break;
+        case YK_OP_BOR:
+            regs[a].u64 = 0;
+            switch ((YkVmSubType)subop) {
+            case YK_STY_I8:
+            case YK_STY_U8:
+                regs[a].u8 = (uint8_t)(regs[b].u8 | regs[c].u8);
+                break;
+            case YK_STY_I16:
+            case YK_STY_U16:
+                regs[a].u16 = (uint16_t)(regs[b].u16 | regs[c].u16);
+                break;
+            case YK_STY_I32:
+            case YK_STY_U32:
+                regs[a].u32 = regs[b].u32 | regs[c].u32;
+                break;
+            case YK_STY_I64:
+            case YK_STY_U64:
+                regs[a].u64 = regs[b].u64 | regs[c].u64;
+                break;
+            default:
+                break;
+            }
+            ++pc;
+            break;
+        case YK_OP_BXOR:
+            regs[a].u64 = 0;
+            switch ((YkVmSubType)subop) {
+            case YK_STY_I8:
+            case YK_STY_U8:
+                regs[a].u8 = (uint8_t)(regs[b].u8 ^ regs[c].u8);
+                break;
+            case YK_STY_I16:
+            case YK_STY_U16:
+                regs[a].u16 = (uint16_t)(regs[b].u16 ^ regs[c].u16);
+                break;
+            case YK_STY_I32:
+            case YK_STY_U32:
+                regs[a].u32 = regs[b].u32 ^ regs[c].u32;
+                break;
+            case YK_STY_I64:
+            case YK_STY_U64:
+                regs[a].u64 = regs[b].u64 ^ regs[c].u64;
+                break;
+            default:
+                break;
+            }
+            ++pc;
+            break;
+        case YK_OP_SHL: {
+            regs[a].u64 = 0;
+            uint32_t n = (uint32_t)regs[c].i32;
+            switch ((YkVmSubType)subop) {
+            case YK_STY_I8:
+            case YK_STY_U8:
+                regs[a].u8 = (uint8_t)((uint32_t)regs[b].u8 << (n & 7u));
+                break;
+            case YK_STY_I16:
+            case YK_STY_U16:
+                regs[a].u16 = (uint16_t)((uint32_t)regs[b].u16 << (n & 15u));
+                break;
+            case YK_STY_I32:
+            case YK_STY_U32:
+                regs[a].u32 = regs[b].u32 << (n & 31u);
+                break;
+            case YK_STY_I64:
+            case YK_STY_U64:
+                regs[a].u64 = regs[b].u64 << (n & 63u);
+                break;
+            default:
+                break;
             }
             ++pc;
             break;
         }
-        case YK_OP_REM_I32: {
-            int32_t lhs = regs[b].i32;
-            int32_t rhs = regs[c].i32;
-            if (rhs == 0) {
-                frame.line = lookup_line(fn, pc);
-                yk_panic(space, "integer division by zero");
+        case YK_OP_SHR: {
+            regs[a].u64 = 0;
+            uint32_t n = (uint32_t)regs[c].i32;
+            switch ((YkVmSubType)subop) {
+            case YK_STY_I8: {
+                uint32_t k = n & 7u;
+                uint8_t u = regs[b].u8;
+                uint8_t fill = (regs[b].i8 < 0 && k > 0u) ? (uint8_t)(0xFFu << (8u - k)) : 0u;
+                regs[a].u8 = (uint8_t)((u >> k) | fill);
+                break;
             }
-            if (lhs == INT32_MIN && rhs == -1) {
+            case YK_STY_I16: {
+                uint32_t k = n & 15u;
+                uint16_t u = regs[b].u16;
+                uint16_t fill = (regs[b].i16 < 0 && k > 0u) ? (uint16_t)(0xFFFFu << (16u - k)) : 0u;
+                regs[a].u16 = (uint16_t)((u >> k) | fill);
+                break;
+            }
+            case YK_STY_I32: {
+                uint32_t k = n & 31u;
+                uint32_t u = regs[b].u32;
+                uint32_t fill = (regs[b].i32 < 0 && k > 0u) ? (0xFFFFFFFFu << (32u - k)) : 0u;
+                regs[a].u32 = (u >> k) | fill;
+                break;
+            }
+            case YK_STY_I64: {
+                uint32_t k = n & 63u;
+                uint64_t u = regs[b].u64;
+                uint64_t fill = (regs[b].i64 < 0 && k > 0u) ? (0xFFFFFFFFFFFFFFFFULL << (64u - k)) : 0ULL;
+                regs[a].u64 = (u >> k) | fill;
+                break;
+            }
+            case YK_STY_U8:
+                regs[a].u8 = (uint8_t)(regs[b].u8 >> (n & 7u));
+                break;
+            case YK_STY_U16:
+                regs[a].u16 = (uint16_t)(regs[b].u16 >> (n & 15u));
+                break;
+            case YK_STY_U32:
+                regs[a].u32 = regs[b].u32 >> (n & 31u);
+                break;
+            case YK_STY_U64:
+                regs[a].u64 = regs[b].u64 >> (n & 63u);
+                break;
+            default:
+                break;
+            }
+            ++pc;
+            break;
+        }
+        case YK_OP_USHR: {
+            regs[a].u64 = 0;
+            uint32_t n = (uint32_t)regs[c].i32;
+            switch ((YkVmSubType)subop) {
+            case YK_STY_I8:
+            case YK_STY_U8:
+                regs[a].u8 = (uint8_t)(regs[b].u8 >> (n & 7u));
+                break;
+            case YK_STY_I16:
+            case YK_STY_U16:
+                regs[a].u16 = (uint16_t)(regs[b].u16 >> (n & 15u));
+                break;
+            case YK_STY_I32:
+            case YK_STY_U32:
+                regs[a].u32 = regs[b].u32 >> (n & 31u);
+                break;
+            case YK_STY_I64:
+            case YK_STY_U64:
+                regs[a].u64 = regs[b].u64 >> (n & 63u);
+                break;
+            default:
+                break;
+            }
+            ++pc;
+            break;
+        }
+        case YK_OP_EQ:
+        case YK_OP_NE:
+        case YK_OP_LT:
+        case YK_OP_LE:
+        case YK_OP_GT:
+        case YK_OP_GE: {
+            uint8_t res = 0;
+            switch ((YkVmSubType)subop) {
+            case YK_STY_BOOL: {
+                uint8_t lb = (uint8_t)(regs[b].b != 0);
+                uint8_t rb = (uint8_t)(regs[c].b != 0);
+                res = (op == YK_OP_EQ) ? (uint8_t)(lb == rb) : (uint8_t)(lb != rb);
+                break;
+            }
+            case YK_STY_I8:
+                res = (op == YK_OP_EQ) ? (regs[b].i8 == regs[c].i8)
+                                       : ((op == YK_OP_NE) ? (regs[b].i8 != regs[c].i8)
+                                                           : ((op == YK_OP_LT) ? (regs[b].i8 < regs[c].i8) : ((op == YK_OP_LE) ? (regs[b].i8 <= regs[c].i8) : ((op == YK_OP_GT) ? (regs[b].i8 > regs[c].i8) : (regs[b].i8 >= regs[c].i8)))));
+                break;
+            case YK_STY_I16:
+                res = (op == YK_OP_EQ)
+                          ? (regs[b].i16 == regs[c].i16)
+                          : ((op == YK_OP_NE) ? (regs[b].i16 != regs[c].i16)
+                                              : ((op == YK_OP_LT) ? (regs[b].i16 < regs[c].i16) : ((op == YK_OP_LE) ? (regs[b].i16 <= regs[c].i16) : ((op == YK_OP_GT) ? (regs[b].i16 > regs[c].i16) : (regs[b].i16 >= regs[c].i16)))));
+                break;
+            case YK_STY_I32:
+                res = (op == YK_OP_EQ)
+                          ? (regs[b].i32 == regs[c].i32)
+                          : ((op == YK_OP_NE) ? (regs[b].i32 != regs[c].i32)
+                                              : ((op == YK_OP_LT) ? (regs[b].i32 < regs[c].i32) : ((op == YK_OP_LE) ? (regs[b].i32 <= regs[c].i32) : ((op == YK_OP_GT) ? (regs[b].i32 > regs[c].i32) : (regs[b].i32 >= regs[c].i32)))));
+                break;
+            case YK_STY_I64:
+                res = (op == YK_OP_EQ)
+                          ? (regs[b].i64 == regs[c].i64)
+                          : ((op == YK_OP_NE) ? (regs[b].i64 != regs[c].i64)
+                                              : ((op == YK_OP_LT) ? (regs[b].i64 < regs[c].i64) : ((op == YK_OP_LE) ? (regs[b].i64 <= regs[c].i64) : ((op == YK_OP_GT) ? (regs[b].i64 > regs[c].i64) : (regs[b].i64 >= regs[c].i64)))));
+                break;
+            case YK_STY_U8:
+                res = (op == YK_OP_EQ) ? (regs[b].u8 == regs[c].u8)
+                                       : ((op == YK_OP_NE) ? (regs[b].u8 != regs[c].u8)
+                                                           : ((op == YK_OP_LT) ? (regs[b].u8 < regs[c].u8) : ((op == YK_OP_LE) ? (regs[b].u8 <= regs[c].u8) : ((op == YK_OP_GT) ? (regs[b].u8 > regs[c].u8) : (regs[b].u8 >= regs[c].u8)))));
+                break;
+            case YK_STY_U16:
+                res = (op == YK_OP_EQ)
+                          ? (regs[b].u16 == regs[c].u16)
+                          : ((op == YK_OP_NE) ? (regs[b].u16 != regs[c].u16)
+                                              : ((op == YK_OP_LT) ? (regs[b].u16 < regs[c].u16) : ((op == YK_OP_LE) ? (regs[b].u16 <= regs[c].u16) : ((op == YK_OP_GT) ? (regs[b].u16 > regs[c].u16) : (regs[b].u16 >= regs[c].u16)))));
+                break;
+            case YK_STY_U32:
+            case YK_STY_CHAR:
+                res = (op == YK_OP_EQ)
+                          ? (regs[b].u32 == regs[c].u32)
+                          : ((op == YK_OP_NE) ? (regs[b].u32 != regs[c].u32)
+                                              : ((op == YK_OP_LT) ? (regs[b].u32 < regs[c].u32) : ((op == YK_OP_LE) ? (regs[b].u32 <= regs[c].u32) : ((op == YK_OP_GT) ? (regs[b].u32 > regs[c].u32) : (regs[b].u32 >= regs[c].u32)))));
+                break;
+            case YK_STY_U64:
+                res = (op == YK_OP_EQ)
+                          ? (regs[b].u64 == regs[c].u64)
+                          : ((op == YK_OP_NE) ? (regs[b].u64 != regs[c].u64)
+                                              : ((op == YK_OP_LT) ? (regs[b].u64 < regs[c].u64) : ((op == YK_OP_LE) ? (regs[b].u64 <= regs[c].u64) : ((op == YK_OP_GT) ? (regs[b].u64 > regs[c].u64) : (regs[b].u64 >= regs[c].u64)))));
+                break;
+            case YK_STY_F32:
+                res = (op == YK_OP_EQ)
+                          ? (regs[b].f32 == regs[c].f32)
+                          : ((op == YK_OP_NE) ? (regs[b].f32 != regs[c].f32)
+                                              : ((op == YK_OP_LT) ? (regs[b].f32 < regs[c].f32) : ((op == YK_OP_LE) ? (regs[b].f32 <= regs[c].f32) : ((op == YK_OP_GT) ? (regs[b].f32 > regs[c].f32) : (regs[b].f32 >= regs[c].f32)))));
+                break;
+            case YK_STY_F64:
+                res = (op == YK_OP_EQ)
+                          ? (regs[b].f64 == regs[c].f64)
+                          : ((op == YK_OP_NE) ? (regs[b].f64 != regs[c].f64)
+                                              : ((op == YK_OP_LT) ? (regs[b].f64 < regs[c].f64) : ((op == YK_OP_LE) ? (regs[b].f64 <= regs[c].f64) : ((op == YK_OP_GT) ? (regs[b].f64 > regs[c].f64) : (regs[b].f64 >= regs[c].f64)))));
+                break;
+            default:
+                break;
+            }
+            regs[a].u64 = 0;
+            regs[a].b = res;
+            ++pc;
+            break;
+        }
+        case YK_OP_NUM_CAST: {
+            YkVmSubType src_ty = (YkVmSubType)subop;
+            YkVmSubType dst_ty = (YkVmSubType)c;
+            regs[a].u64 = 0;
+            if (src_ty == YK_STY_F32 || src_ty == YK_STY_F64) {
+                double dv = (src_ty == YK_STY_F32) ? (double)regs[b].f32 : regs[b].f64;
+                switch (dst_ty) {
+                case YK_STY_I8:
+                    regs[a].i8 = yk_f64_to_i8(dv);
+                    break;
+                case YK_STY_I16:
+                    regs[a].i16 = yk_f64_to_i16(dv);
+                    break;
+                case YK_STY_I32:
+                    regs[a].i32 = yk_f64_to_i32(dv);
+                    break;
+                case YK_STY_I64:
+                    regs[a].i64 = yk_f64_to_i64(dv);
+                    break;
+                case YK_STY_U8:
+                    regs[a].u8 = yk_f64_to_u8(dv);
+                    break;
+                case YK_STY_U16:
+                    regs[a].u16 = yk_f64_to_u16(dv);
+                    break;
+                case YK_STY_U32:
+                    regs[a].u32 = yk_f64_to_u32(dv);
+                    break;
+                case YK_STY_U64:
+                    regs[a].u64 = yk_f64_to_u64(dv);
+                    break;
+                case YK_STY_F32:
+                    regs[a].f32 = (float)dv;
+                    break;
+                case YK_STY_F64:
+                    regs[a].f64 = dv;
+                    break;
+                default:
+                    break;
+                }
+            } else {
+                int src_signed = (src_ty == YK_STY_I8 || src_ty == YK_STY_I16 || src_ty == YK_STY_I32 || src_ty == YK_STY_I64);
+                int64_t sv = 0;
+                uint64_t uv = 0;
+                if (src_signed) {
+                    sv = (src_ty == YK_STY_I8) ? (int64_t)regs[b].i8 : ((src_ty == YK_STY_I16) ? (int64_t)regs[b].i16 : ((src_ty == YK_STY_I32) ? (int64_t)regs[b].i32 : regs[b].i64));
+                    uv = (uint64_t)sv;
+                } else {
+                    uv = (src_ty == YK_STY_U8) ? (uint64_t)regs[b].u8 : ((src_ty == YK_STY_U16) ? (uint64_t)regs[b].u16 : ((src_ty == YK_STY_U32) ? (uint64_t)regs[b].u32 : regs[b].u64));
+                }
+                switch (dst_ty) {
+                case YK_STY_I8:
+                    regs[a].i8 = (int8_t)(uint8_t)uv;
+                    break;
+                case YK_STY_I16:
+                    regs[a].i16 = (int16_t)(uint16_t)uv;
+                    break;
+                case YK_STY_I32:
+                    regs[a].i32 = (int32_t)(uint32_t)uv;
+                    break;
+                case YK_STY_I64:
+                    regs[a].i64 = src_signed ? sv : (int64_t)uv;
+                    break;
+                case YK_STY_U8:
+                    regs[a].u8 = (uint8_t)uv;
+                    break;
+                case YK_STY_U16:
+                    regs[a].u16 = (uint16_t)uv;
+                    break;
+                case YK_STY_U32:
+                    regs[a].u32 = (uint32_t)uv;
+                    break;
+                case YK_STY_U64:
+                    regs[a].u64 = uv;
+                    break;
+                case YK_STY_F32:
+                    regs[a].f32 = src_signed ? (float)sv : (float)uv;
+                    break;
+                case YK_STY_F64:
+                    regs[a].f64 = src_signed ? (double)sv : (double)uv;
+                    break;
+                default:
+                    break;
+                }
+            }
+            ++pc;
+            break;
+        }
+        case YK_OP_CHAR_FROM_INT:
+            frame.line = lookup_line(fn, pc);
+            regs[a].u64 = 0;
+            regs[a].u32 = yk_char_from_i32(space, regs[b].i32);
+            ++pc;
+            break;
+        case YK_OP_CHAR_CODE:
+            regs[a].u64 = 0;
+            regs[a].i32 = (int32_t)regs[b].u32;
+            ++pc;
+            break;
+        case YK_OP_CHAR_ADD_INT:
+            frame.line = lookup_line(fn, pc);
+            regs[a].u64 = 0;
+            regs[a].u32 = yk_char_add_i32(space, regs[b].u32, regs[c].i32);
+            ++pc;
+            break;
+        case YK_OP_CHAR_SUB_INT:
+            frame.line = lookup_line(fn, pc);
+            regs[a].u64 = 0;
+            regs[a].u32 = yk_char_sub_i32(space, regs[b].u32, regs[c].i32);
+            ++pc;
+            break;
+        case YK_OP_CHAR_SUB_CHAR:
+            regs[a].u64 = 0;
+            regs[a].i32 = (int32_t)((int64_t)regs[b].u32 - (int64_t)regs[c].u32);
+            ++pc;
+            break;
+        case YK_OP_STR_LEN:
+            regs[a].u64 = 0;
+            regs[a].i32 = (int32_t)yk_string_len((const YkString*)regs[b].ptr);
+            ++pc;
+            break;
+        case YK_OP_STR_CONCAT:
+            regs[a].ptr = yk_string_concat(space, (const YkString*)regs[b].ptr, (const YkString*)regs[c].ptr);
+            ++pc;
+            break;
+        case YK_OP_STR_EQ:
+            regs[a].u64 = 0;
+            regs[a].b = (uint8_t)yk_string_equals((const YkString*)regs[b].ptr, (const YkString*)regs[c].ptr);
+            ++pc;
+            break;
+        case YK_OP_STR_HASH:
+            regs[a].u64 = 0;
+            regs[a].i32 = yk_string_hash((const YkString*)regs[b].ptr);
+            ++pc;
+            break;
+        case YK_OP_STR_TRIM_INDENT:
+            regs[a].ptr = yk_string_trim_indent(space, (const YkString*)regs[b].ptr);
+            ++pc;
+            break;
+        case YK_OP_STR_DECODE_NEXT: {
+            uint32_t cur = (uint32_t)regs[c].i32;
+            uint32_t cp = 0;
+            int32_t has = yk_string_decode_next((const YkString*)regs[b].ptr, &cur, &cp);
+            regs[c].i32 = (int32_t)cur;
+            regs[c + 1u].u64 = 0;
+            regs[c + 1u].u32 = cp;
+            regs[a].u64 = 0;
+            regs[a].b = (uint8_t)(has != 0);
+            ++pc;
+            break;
+        }
+        case YK_OP_FMT_SCALAR:
+            switch ((YkVmSubType)subop) {
+            case YK_STY_BOOL:
+                regs[a].ptr = yk_fmt_bool(space, regs[b].b);
+                break;
+            case YK_STY_I8:
+                regs[a].ptr = yk_fmt_i32(space, (int32_t)regs[b].i8);
+                break;
+            case YK_STY_I16:
+                regs[a].ptr = yk_fmt_i32(space, (int32_t)regs[b].i16);
+                break;
+            case YK_STY_I32:
+                regs[a].ptr = yk_fmt_i32(space, regs[b].i32);
+                break;
+            case YK_STY_I64:
+                regs[a].ptr = yk_fmt_i64(space, regs[b].i64);
+                break;
+            case YK_STY_U8:
+                regs[a].ptr = yk_fmt_u32(space, (uint32_t)regs[b].u8);
+                break;
+            case YK_STY_U16:
+                regs[a].ptr = yk_fmt_u32(space, (uint32_t)regs[b].u16);
+                break;
+            case YK_STY_U32:
+                regs[a].ptr = yk_fmt_u32(space, regs[b].u32);
+                break;
+            case YK_STY_U64:
+                regs[a].ptr = yk_fmt_u64(space, regs[b].u64);
+                break;
+            case YK_STY_F32:
+                regs[a].ptr = yk_fmt_f32(space, regs[b].f32);
+                break;
+            case YK_STY_F64:
+                regs[a].ptr = yk_fmt_f64(space, regs[b].f64);
+                break;
+            case YK_STY_CHAR:
+                regs[a].ptr = yk_fmt_char(space, regs[b].u32);
+                break;
+            case YK_STY_UNIT:
+                regs[a].ptr = yk_fmt_unit(space);
+                break;
+            case YK_STY_STR:
+                regs[a].ptr = regs[b].ptr;
+                break;
+            default:
+                regs[a].ptr = yk_string_new(space, "", 0u);
+                break;
+            }
+            ++pc;
+            break;
+        case YK_OP_HASH_SCALAR:
+            regs[a].u64 = 0;
+            switch ((YkVmSubType)subop) {
+            case YK_STY_BOOL:
+                regs[a].i32 = (regs[b].b != 0) ? 1231 : 1237;
+                break;
+            case YK_STY_I8:
+                regs[a].i32 = (int32_t)regs[b].i8;
+                break;
+            case YK_STY_I16:
+                regs[a].i32 = (int32_t)regs[b].i16;
+                break;
+            case YK_STY_I32:
+                regs[a].i32 = regs[b].i32;
+                break;
+            case YK_STY_U8:
+                regs[a].i32 = (int32_t)regs[b].u8;
+                break;
+            case YK_STY_U16:
+                regs[a].i32 = (int32_t)regs[b].u16;
+                break;
+            case YK_STY_U32:
+            case YK_STY_CHAR:
+                regs[a].i32 = (int32_t)regs[b].u32;
+                break;
+            case YK_STY_I64:
+            case YK_STY_U64:
+                regs[a].i32 = (int32_t)(uint32_t)(regs[b].u64 ^ (regs[b].u64 >> 32u));
+                break;
+            case YK_STY_F32:
+                regs[a].i32 = yk_hash_f32(regs[b].f32);
+                break;
+            case YK_STY_F64:
+                regs[a].i32 = yk_hash_f64(regs[b].f64);
+                break;
+            default:
                 regs[a].i32 = 0;
+                break;
+            }
+            ++pc;
+            break;
+        case YK_OP_FIELD_GET: {
+            uint32_t sty = fn->local_type_indices[b];
+            const YkVmStructField* fld = &mod->types[sty].fields[c];
+            const uint8_t* src = st->agg_stack + regs[b].u64 + fld->offset;
+            if (subop == YK_STY_AGG) {
+                uint32_t fsz = mod->types[fld->type_idx].desc.size;
+                if (fsz > 0) {
+                    memcpy(st->agg_stack + regs[a].u64, src, fsz);
+                }
             } else {
-                regs[a].i32 = lhs % rhs;
+                regs[a] = read_mem_val(src, subop);
             }
             ++pc;
             break;
         }
-        case YK_OP_EQ_I32:
-            regs[a].b = (uint8_t)(regs[b].i32 == regs[c].i32);
+        case YK_OP_FIELD_SET: {
+            uint32_t sty = fn->local_type_indices[a];
+            const YkVmStructField* fld = &mod->types[sty].fields[c];
+            uint8_t* dst = st->agg_stack + regs[a].u64 + fld->offset;
+            uint32_t fsz = mod->types[fld->type_idx].desc.size;
+            write_mem_val(dst, subop, regs[b], fsz, st->agg_stack);
             ++pc;
             break;
-        case YK_OP_NE_I32:
-            regs[a].b = (uint8_t)(regs[b].i32 != regs[c].i32);
+        }
+        case YK_OP_BOUNDS_CHECK: {
+            frame.line = lookup_line(fn, pc);
+            yk_bounds_check(space, regs[a].i32, yk_insn_u32(insn));
             ++pc;
             break;
-        case YK_OP_LT_I32:
-            regs[a].b = (uint8_t)(regs[b].i32 < regs[c].i32);
+        }
+        case YK_OP_ARRAY_GET: {
+            uint32_t arr_ty = fn->local_type_indices[b];
+            uint32_t elem_ty = mod->types[arr_ty].elem_type_idx;
+            uint32_t elem_sz = mod->types[elem_ty].desc.size;
+            if (elem_sz == 0) {
+                elem_sz = 1u;
+            }
+            uint32_t idx = (uint32_t)regs[c].i32;
+            const uint8_t* src = st->agg_stack + regs[b].u64 + (size_t)idx * (size_t)elem_sz;
+            if (subop == YK_STY_AGG) {
+                memcpy(st->agg_stack + regs[a].u64, src, elem_sz);
+            } else {
+                regs[a] = read_mem_val(src, subop);
+            }
             ++pc;
             break;
-        case YK_OP_LE_I32:
-            regs[a].b = (uint8_t)(regs[b].i32 <= regs[c].i32);
+        }
+        case YK_OP_ARRAY_SET: {
+            uint32_t arr_ty = fn->local_type_indices[a];
+            uint32_t elem_ty = mod->types[arr_ty].elem_type_idx;
+            uint32_t elem_sz = mod->types[elem_ty].desc.size;
+            if (elem_sz == 0) {
+                elem_sz = 1u;
+            }
+            uint32_t idx = (uint32_t)regs[b].i32;
+            uint8_t* dst = st->agg_stack + regs[a].u64 + (size_t)idx * (size_t)elem_sz;
+            write_mem_val(dst, subop, regs[c], elem_sz, st->agg_stack);
             ++pc;
             break;
-        case YK_OP_GT_I32:
-            regs[a].b = (uint8_t)(regs[b].i32 > regs[c].i32);
+        }
+        case YK_OP_RANGE_MAKE: {
+            uint32_t rty = fn->local_type_indices[a];
+            YkVmRangeOffs ro = get_range_offs(mod, rty);
+            uint8_t* rptr = st->agg_stack + regs[a].u64;
+            uint8_t is_down = (subop == 2u) ? 1u : 0u;
+            uint8_t is_empty = 0u;
+            YkVmValue start_v = regs[b];
+            YkVmValue end_v = regs[c];
+
+            if (ro.is_signed) {
+                int64_t sv = read_signed_elem(start_v, ro.elem_sub);
+                int64_t ev = read_signed_elem(end_v, ro.elem_sub);
+                if (subop == 0u) {
+                    is_empty = (sv > ev) ? 1u : 0u;
+                } else if (subop == 1u) {
+                    if (sv >= ev) {
+                        is_empty = 1u;
+                        end_v = start_v;
+                    } else {
+                        end_v = pack_elem_i64(ev - 1, ro.elem_sub);
+                    }
+                } else {
+                    is_empty = (sv < ev) ? 1u : 0u;
+                }
+            } else {
+                uint64_t sv = read_unsigned_elem(start_v, ro.elem_sub);
+                uint64_t ev = read_unsigned_elem(end_v, ro.elem_sub);
+                if (subop == 0u) {
+                    is_empty = (sv > ev) ? 1u : 0u;
+                } else if (subop == 1u) {
+                    if (sv >= ev) {
+                        is_empty = 1u;
+                        end_v = start_v;
+                    } else {
+                        end_v = pack_elem_u64(ev - 1ULL, ro.elem_sub);
+                    }
+                } else {
+                    is_empty = (sv < ev) ? 1u : 0u;
+                }
+            }
+
+            write_mem_val(rptr + ro.off_start, ro.elem_sub, start_v, 0u, NULL);
+            write_mem_val(rptr + ro.off_end, ro.elem_sub, end_v, 0u, NULL);
+            uint64_t step_one = 1ULL;
+            memcpy(rptr + ro.off_step, &step_one, 8u);
+            *(rptr + ro.off_down) = is_down;
+            *(rptr + ro.off_empty) = is_empty;
             ++pc;
             break;
-        case YK_OP_GE_I32:
-            regs[a].b = (uint8_t)(regs[b].i32 >= regs[c].i32);
+        }
+        case YK_OP_RANGE_STEP: {
+            frame.line = lookup_line(fn, pc);
+            uint32_t rty = fn->local_type_indices[a];
+            YkVmRangeOffs ro = get_range_offs(mod, rty);
+            uint32_t rsz = mod->types[rty].desc.size;
+            uint8_t* dst = st->agg_stack + regs[a].u64;
+            const uint8_t* src = st->agg_stack + regs[b].u64;
+            if (dst != src) {
+                memcpy(dst, src, rsz);
+            }
+            int64_t step_sv = (subop == YK_STY_I64) ? regs[c].i64 : (int64_t)regs[c].i32;
+            if (step_sv <= 0) {
+                yk_panic(space, "range step must be positive");
+            }
+            uint64_t step_u = (uint64_t)step_sv;
+            memcpy(dst + ro.off_step, &step_u, 8u);
+            uint8_t is_empty = *(dst + ro.off_empty);
+            uint8_t is_down = *(dst + ro.off_down);
+            if (!is_empty) {
+                YkVmValue s_v = read_mem_val(dst + ro.off_start, ro.elem_sub);
+                YkVmValue e_v = read_mem_val(dst + ro.off_end, ro.elem_sub);
+                if (ro.is_signed) {
+                    uint64_t ss = (uint64_t)read_signed_elem(s_v, ro.elem_sub);
+                    uint64_t ee = (uint64_t)read_signed_elem(e_v, ro.elem_sub);
+                    uint64_t diff = is_down ? (ss - ee) : (ee - ss);
+                    uint64_t adj = (diff / step_u) * step_u;
+                    int64_t new_end = is_down ? (int64_t)(ss - adj) : (int64_t)(ss + adj);
+                    e_v = pack_elem_i64(new_end, ro.elem_sub);
+                } else {
+                    uint64_t ss = read_unsigned_elem(s_v, ro.elem_sub);
+                    uint64_t ee = read_unsigned_elem(e_v, ro.elem_sub);
+                    uint64_t diff = is_down ? (ss - ee) : (ee - ss);
+                    uint64_t adj = (diff / step_u) * step_u;
+                    uint64_t new_end = is_down ? (ss - adj) : (ss + adj);
+                    e_v = pack_elem_u64(new_end, ro.elem_sub);
+                }
+                write_mem_val(dst + ro.off_end, ro.elem_sub, e_v, 0u, NULL);
+            }
             ++pc;
             break;
-        case YK_OP_EQ_BOOL:
-            regs[a].b = (uint8_t)((regs[b].b != 0) == (regs[c].b != 0));
+        }
+        case YK_OP_RANGE_CONTAINS: {
+            uint32_t rty = fn->local_type_indices[c];
+            YkVmRangeOffs ro = get_range_offs(mod, rty);
+            const uint8_t* rptr = st->agg_stack + regs[c].u64;
+            uint8_t is_empty = *(rptr + ro.off_empty);
+            uint8_t is_down = *(rptr + ro.off_down);
+            uint64_t step_u = 1ULL;
+            memcpy(&step_u, rptr + ro.off_step, 8u);
+            uint8_t res = 0;
+            if (!is_empty) {
+                YkVmValue s_v = read_mem_val(rptr + ro.off_start, ro.elem_sub);
+                YkVmValue e_v = read_mem_val(rptr + ro.off_end, ro.elem_sub);
+                if (ro.is_signed) {
+                    int64_t xv = read_signed_elem(regs[b], ro.elem_sub);
+                    int64_t sv = read_signed_elem(s_v, ro.elem_sub);
+                    int64_t ev = read_signed_elem(e_v, ro.elem_sub);
+                    if (!is_down) {
+                        if (xv >= sv && xv <= ev && (((uint64_t)xv - (uint64_t)sv) % step_u == 0ULL)) {
+                            res = 1u;
+                        }
+                    } else {
+                        if (xv <= sv && xv >= ev && (((uint64_t)sv - (uint64_t)xv) % step_u == 0ULL)) {
+                            res = 1u;
+                        }
+                    }
+                } else {
+                    uint64_t xv = read_unsigned_elem(regs[b], ro.elem_sub);
+                    uint64_t sv = read_unsigned_elem(s_v, ro.elem_sub);
+                    uint64_t ev = read_unsigned_elem(e_v, ro.elem_sub);
+                    if (!is_down) {
+                        if (xv >= sv && xv <= ev && ((xv - sv) % step_u == 0ULL)) {
+                            res = 1u;
+                        }
+                    } else {
+                        if (xv <= sv && xv >= ev && ((sv - xv) % step_u == 0ULL)) {
+                            res = 1u;
+                        }
+                    }
+                }
+            }
+            regs[a].u64 = 0;
+            regs[a].b = res;
             ++pc;
             break;
-        case YK_OP_NE_BOOL:
-            regs[a].b = (uint8_t)((regs[b].b != 0) != (regs[c].b != 0));
+        }
+        case YK_OP_RANGE_FIELD: {
+            uint32_t rty = fn->local_type_indices[b];
+            YkVmRangeOffs ro = get_range_offs(mod, rty);
+            const uint8_t* rptr = st->agg_stack + regs[b].u64;
+            if (subop == 0u) {
+                regs[a] = read_mem_val(rptr + ro.off_start, ro.elem_sub);
+            } else if (subop == 1u) {
+                regs[a] = read_mem_val(rptr + ro.off_end, ro.elem_sub);
+            } else if (subop == 2u) {
+                memcpy(&regs[a].u64, rptr + ro.off_step, 8u);
+            } else if (subop == 3u) {
+                regs[a].u64 = 0;
+                regs[a].b = *(rptr + ro.off_down);
+            } else {
+                regs[a].u64 = 0;
+                regs[a].b = *(rptr + ro.off_empty);
+            }
             ++pc;
             break;
+        }
         case YK_OP_JMP:
             pc = yk_insn_u32(insn);
             break;
@@ -218,39 +1465,141 @@ static YkVmValue exec_vm_func(YkSpace* space, YkVmSpaceState* st, YkVmLoadedModu
             uint32_t callee_idx = (uint32_t)c;
             const YkVmFunction* callee = &mod->funcs[callee_idx];
             size_t next_fp = callee_top;
-            size_t need = next_fp + (size_t)callee->reg_count;
-            if (!ensure_reg_stack(st, need)) {
-                yk_panic(space, "VM register stack overflow");
+            size_t need_regs = next_fp + (size_t)callee->reg_count;
+            size_t need_agg = next_agg_base + callee->agg_frame_size;
+
+            if (!ensure_reg_stack(st, need_regs) || !ensure_agg_stack(st, need_agg)) {
+                yk_panic(space, "VM stack overflow");
             }
-            stack_top = st->reg_cap;
+            if (callee->reg_count > 0) {
+                memset(&st->reg_stack[next_fp], 0, sizeof(YkVmValue) * (size_t)callee->reg_count);
+            }
+            if (callee->agg_frame_size > 0) {
+                memset(st->agg_stack + next_agg_base, 0, callee->agg_frame_size);
+                for (uint16_t ri = 0; ri < callee->reg_count; ++ri) {
+                    const YkTypeDesc* td = &mod->types[callee->local_type_indices[ri]].desc;
+                    if (is_agg_kind(td->kind) && !(ri == 0 && callee->first_param_mut_ref)) {
+                        st->reg_stack[next_fp + ri].u64 = (uint64_t)(next_agg_base + callee->reg_agg_offsets[ri]);
+                    }
+                }
+            }
+
             for (uint16_t pi = 0; pi < callee->param_count; ++pi) {
-                st->reg_stack[next_fp + pi] = st->reg_stack[fp + b + pi];
+                uint32_t pty = callee->local_type_indices[pi];
+                const YkTypeDesc* ptd = &mod->types[pty].desc;
+                if (pi == 0 && callee->first_param_mut_ref) {
+                    st->reg_stack[next_fp + 0].u64 = st->reg_stack[fp + b + 0].u64;
+                } else if (is_agg_kind(ptd->kind)) {
+                    if (ptd->size > 0) {
+                        memcpy(st->agg_stack + st->reg_stack[next_fp + pi].u64, st->agg_stack + st->reg_stack[fp + b + pi].u64, ptd->size);
+                    }
+                } else {
+                    st->reg_stack[next_fp + pi] = st->reg_stack[fp + b + pi];
+                }
             }
-            YkVmValue res = exec_vm_func(space, st, lm, callee_idx, next_fp, stack_top);
-            st->reg_stack[fp + a] = res;
+
+            const YkTypeDesc* rtd = &mod->types[callee->ret_type_idx].desc;
+            int callee_ret_agg = is_agg_kind(rtd->kind);
+            size_t callee_ret_off = callee_ret_agg ? (size_t)st->reg_stack[fp + a].u64 : 0u;
+            YkVmValue res = exec_vm_func(space, st, lm, callee_idx, next_fp, next_agg_base, callee_ret_agg, callee_ret_off);
+            if (!callee_ret_agg) {
+                st->reg_stack[fp + a] = res;
+            }
             ++pc;
             break;
         }
         case YK_OP_RET:
-            ret_val = regs[a];
+            if (has_ret_agg) {
+                uint32_t rsz = mod->types[fn->ret_type_idx].desc.size;
+                if (rsz > 0) {
+                    memcpy(st->agg_stack + ret_agg_off, st->agg_stack + regs[a].u64, rsz);
+                }
+            } else {
+                ret_val = regs[a];
+            }
+            st->exec_frame_top = exec_frame.prev;
             yk_frame_pop(space, &frame);
             return ret_val;
         case YK_OP_RET_VOID:
+            st->exec_frame_top = exec_frame.prev;
             yk_frame_pop(space, &frame);
             return ret_val;
-        case YK_OP_PRINTLN_I32:
+        case YK_OP_PRINT_STR:
             frame.line = lookup_line(fn, pc);
-            yk_println_int(regs[a].i32);
+            if (subop == 1u) {
+                yk_println_str((const YkString*)regs[a].ptr);
+            } else {
+                yk_print_str((const YkString*)regs[a].ptr);
+            }
             ++pc;
             break;
+        case YK_OP_PANIC_STR:
+            frame.line = lookup_line(fn, pc);
+            yk_panic_str(space, (const YkString*)regs[a].ptr);
         default:
             frame.line = lookup_line(fn, pc);
             yk_panic(space, "illegal VM opcode");
         }
     }
 
+    st->exec_frame_top = exec_frame.prev;
     yk_frame_pop(space, &frame);
     return ret_val;
+}
+
+static void vm_scan_roots(void* vm_state, YkRootVisitFn visitor, void* ctx) {
+    YkVmSpaceState* st = (YkVmSpaceState*)vm_state;
+    if (st == NULL || visitor == NULL) {
+        return;
+    }
+
+    for (uint32_t mi = 0; mi < st->module_count; ++mi) {
+        YkVmLoadedModule* lm = &st->modules[mi];
+        const YkVmModule* mod = lm->module;
+        if (mod == NULL) {
+            continue;
+        }
+        for (uint32_t ci = 0; ci < mod->const_count; ++ci) {
+            if (mod->consts[ci].kind == 1 && lm->const_strings != NULL && lm->const_strings[ci] != NULL) {
+                visitor(ctx, lm->const_strings[ci]);
+            }
+        }
+        for (uint32_t gi = 0; gi < mod->global_count; ++gi) {
+            uint32_t tidx = mod->global_type_indices[gi];
+            const YkTypeDesc* td = &mod->types[tidx].desc;
+            if (td->kind == YK_TYPE_STRING) {
+                visitor(ctx, lm->globals[gi].ptr);
+            } else if (td->ref_offset_count > 0 && lm->global_agg_mem != NULL) {
+                const uint8_t* base = lm->global_agg_mem + mod->global_agg_offsets[gi];
+                for (uint32_t ri = 0; ri < td->ref_offset_count; ++ri) {
+                    void* obj = NULL;
+                    memcpy(&obj, base + td->ref_offsets[ri], sizeof(void*));
+                    visitor(ctx, obj);
+                }
+            }
+        }
+    }
+
+    const YkVmExecFrame* ef = st->exec_frame_top;
+    while (ef != NULL) {
+        const YkVmModule* mod = ef->module;
+        const YkVmFunction* fn = ef->fn;
+        for (uint16_t ri = 0; ri < fn->reg_count; ++ri) {
+            uint32_t tidx = fn->local_type_indices[ri];
+            const YkTypeDesc* td = &mod->types[tidx].desc;
+            if (td->kind == YK_TYPE_STRING) {
+                visitor(ctx, st->reg_stack[ef->fp + ri].ptr);
+            } else if (td->ref_offset_count > 0 && !(ri == 0 && fn->first_param_mut_ref)) {
+                const uint8_t* base = st->agg_stack + st->reg_stack[ef->fp + ri].u64;
+                for (uint32_t oi = 0; oi < td->ref_offset_count; ++oi) {
+                    void* obj = NULL;
+                    memcpy(&obj, base + td->ref_offsets[oi], sizeof(void*));
+                    visitor(ctx, obj);
+                }
+            }
+        }
+        ef = ef->prev;
+    }
 }
 
 static void vm_destroy_space(void* vm_state) {
@@ -261,9 +1610,12 @@ static void vm_destroy_space(void* vm_state) {
     for (uint32_t i = 0; i < st->module_count; ++i) {
         ykvm_free_module(st->modules[i].module);
         free(st->modules[i].globals);
+        free(st->modules[i].global_agg_mem);
+        free(st->modules[i].const_strings);
     }
     free(st->modules);
     free(st->reg_stack);
+    free(st->agg_stack);
     free(st);
 }
 
@@ -303,17 +1655,41 @@ static YkStatus vm_load_bytecode(YkSpace* space, void** vm_state_slot, const uin
         globals = (YkVmValue*)calloc(mod->global_count, sizeof(YkVmValue));
         if (globals == NULL) {
             ykvm_free_module(mod);
-            ykrt_space_set_error(space, "out of memory allocating VM globals");
             return YK_ERR_OOM;
         }
     }
+    uint8_t* global_agg_mem = NULL;
+    if (mod->global_agg_size > 0) {
+        global_agg_mem = (uint8_t*)calloc(1, mod->global_agg_size);
+        if (global_agg_mem == NULL) {
+            free(globals);
+            ykvm_free_module(mod);
+            return YK_ERR_OOM;
+        }
+    }
+    YkString** const_strings = NULL;
+    if (mod->const_count > 0) {
+        const_strings = (YkString**)calloc(mod->const_count, sizeof(YkString*));
+        if (const_strings == NULL) {
+            free(global_agg_mem);
+            free(globals);
+            ykvm_free_module(mod);
+            return YK_ERR_OOM;
+        }
+        for (uint32_t ci = 0; ci < mod->const_count; ++ci) {
+            if (mod->consts[ci].kind == 1) {
+                const_strings[ci] = yk_string_new(space, mod->consts[ci].str_val, mod->consts[ci].str_len);
+            }
+        }
+    }
 
-    // 若同模块名已加载则覆盖旧槽位（当前 M1 单文件按加载顺序后覆盖）
     uint32_t slot = st->module_count;
     for (uint32_t i = 0; i < st->module_count; ++i) {
         if (strcmp(st->modules[i].module->name, mod->name) == 0) {
             ykvm_free_module(st->modules[i].module);
             free(st->modules[i].globals);
+            free(st->modules[i].global_agg_mem);
+            free(st->modules[i].const_strings);
             slot = i;
             break;
         }
@@ -323,14 +1699,34 @@ static YkStatus vm_load_bytecode(YkSpace* space, void** vm_state_slot, const uin
     }
     st->modules[slot].module = mod;
     st->modules[slot].globals = globals;
+    st->modules[slot].global_agg_mem = global_agg_mem;
+    st->modules[slot].const_strings = const_strings;
 
     if (out_module_name != NULL && out_name_cap > 0) {
         snprintf(out_module_name, out_name_cap, "%s", mod->name);
     }
 
     if (mod->init_func_index >= 0) {
+        uint32_t init_idx = (uint32_t)mod->init_func_index;
+        const YkVmFunction* init_fn = &mod->funcs[init_idx];
+        if (!ensure_reg_stack(st, init_fn->reg_count) || !ensure_agg_stack(st, init_fn->agg_frame_size)) {
+            return YK_ERR_OOM;
+        }
+        if (init_fn->reg_count > 0) {
+            memset(st->reg_stack, 0, sizeof(YkVmValue) * init_fn->reg_count);
+        }
+        if (init_fn->agg_frame_size > 0) {
+            memset(st->agg_stack, 0, init_fn->agg_frame_size);
+            for (uint16_t ri = 0; ri < init_fn->reg_count; ++ri) {
+                const YkTypeDesc* td = &mod->types[init_fn->local_type_indices[ri]].desc;
+                if (is_agg_kind(td->kind)) {
+                    st->reg_stack[ri].u64 = (uint64_t)init_fn->reg_agg_offsets[ri];
+                }
+            }
+        }
+        st->exec_frame_top = NULL;
         yk_space_enter(space);
-        exec_vm_func(space, st, &st->modules[slot], (uint32_t)mod->init_func_index, 0, st->reg_cap);
+        exec_vm_func(space, st, &st->modules[slot], init_idx, 0, 0, 0, 0);
         yk_space_leave(space);
     }
 
@@ -360,9 +1756,26 @@ static YkStatus vm_call_main(YkSpace* space, void* vm_state, const char* module_
     }
     uint32_t main_idx = (uint32_t)lm->module->main_func_index;
     const YkVmFunction* main_fn = &lm->module->funcs[main_idx];
-    YkVmValue ret = exec_vm_func(space, st, lm, main_idx, 0, st->reg_cap);
+    if (!ensure_reg_stack(st, main_fn->reg_count) || !ensure_agg_stack(st, main_fn->agg_frame_size)) {
+        return YK_ERR_OOM;
+    }
+    if (main_fn->reg_count > 0) {
+        memset(st->reg_stack, 0, sizeof(YkVmValue) * main_fn->reg_count);
+    }
+    if (main_fn->agg_frame_size > 0) {
+        memset(st->agg_stack, 0, main_fn->agg_frame_size);
+        for (uint16_t ri = 0; ri < main_fn->reg_count; ++ri) {
+            const YkTypeDesc* td = &lm->module->types[main_fn->local_type_indices[ri]].desc;
+            if (is_agg_kind(td->kind)) {
+                st->reg_stack[ri].u64 = (uint64_t)main_fn->reg_agg_offsets[ri];
+            }
+        }
+    }
+    st->exec_frame_top = NULL;
+    YkVmValue ret = exec_vm_func(space, st, lm, main_idx, 0, 0, 0, 0);
+    const YkTypeDesc* rtd = &lm->module->types[main_fn->ret_type_idx].desc;
     if (out_exit_code != NULL) {
-        *out_exit_code = (main_fn->ret_kind == YK_VAL_INT) ? ret.i32 : 0;
+        *out_exit_code = (rtd->kind == YK_TYPE_I32) ? ret.i32 : 0;
     }
     return YK_OK;
 }
@@ -372,5 +1785,6 @@ void yk_vm_install(void) {
     hooks.destroy_space = vm_destroy_space;
     hooks.load_bytecode = vm_load_bytecode;
     hooks.call_main = vm_call_main;
+    hooks.scan_vm_roots = vm_scan_roots;
     ykrt_register_vm(&hooks);
 }
