@@ -18,6 +18,7 @@ namespace {
 constexpr int EXIT_USAGE_OR_IO = 100;
 constexpr int EXIT_COMPILE_FAIL = 101;
 constexpr int EXIT_PANIC = 102;
+constexpr SIZE_T CLI_WORKER_STACK_BYTES = 16u * 1024u * 1024u;
 
 struct ScopeTempDir {
     std::filesystem::path dir;
@@ -158,34 +159,7 @@ void printUsage() {
               << "  yani build <file.yk> [--aot] [--target x64|arm64] [--crt md|mt] [--out <dir>]\n";
 }
 
-int cmdRunVm(const std::filesystem::path& filePath, const std::string& source) {
-    std::string modName = sanitizeModuleName(filePath);
-    std::string fileStr = filePath.string();
-
-    YkCompileOptions opts{};
-    opts.module_name = modName.c_str();
-    opts.file_path = fileStr.c_str();
-    opts.source_utf8 = source.data();
-    opts.source_len = source.size();
-    opts.mode = YK_COMPILE_BYTECODE;
-    opts.arch = YK_ARCH_X64;
-
-    YkCompileResult* res = yk_compile(&opts);
-    if (res == nullptr) {
-        std::cerr << "error: out of memory\n";
-        return EXIT_COMPILE_FAIL;
-    }
-    printDiagnostics(res);
-    if (yk_compile_succeeded(res) == 0) {
-        yk_compile_result_destroy(res);
-        return EXIT_COMPILE_FAIL;
-    }
-
-    size_t bcSize = 0;
-    const uint8_t* bcData = yk_compile_output_bytes(res, &bcSize);
-    std::vector<uint8_t> bytecode(bcData, bcData + bcSize);
-    yk_compile_result_destroy(res);
-
+int runVmBytecodeInSpace(const std::vector<uint8_t>& bytecode) {
     yk_vm_install();
     YkSpace* space = yk_space_create();
     if (space == nullptr) {
@@ -220,6 +194,55 @@ int cmdRunVm(const std::filesystem::path& filePath, const std::string& source) {
 
     yk_space_destroy(space);
     return static_cast<int>(exitCode);
+}
+
+struct VmWorkerArgs {
+    const std::vector<uint8_t>* bytecode = nullptr;
+    int exitCode = EXIT_USAGE_OR_IO;
+};
+
+DWORD WINAPI vmWorkerProc(LPVOID param) {
+    auto* args = static_cast<VmWorkerArgs*>(param);
+    args->exitCode = runVmBytecodeInSpace(*args->bytecode);
+    return 0;
+}
+
+int cmdRunVm(const std::filesystem::path& filePath, const std::string& source) {
+    std::string modName = sanitizeModuleName(filePath);
+    std::string fileStr = filePath.string();
+
+    YkCompileOptions opts{};
+    opts.module_name = modName.c_str();
+    opts.file_path = fileStr.c_str();
+    opts.source_utf8 = source.data();
+    opts.source_len = source.size();
+    opts.mode = YK_COMPILE_BYTECODE;
+    opts.arch = YK_ARCH_X64;
+
+    YkCompileResult* res = yk_compile(&opts);
+    if (res == nullptr) {
+        std::cerr << "error: out of memory\n";
+        return EXIT_COMPILE_FAIL;
+    }
+    printDiagnostics(res);
+    if (yk_compile_succeeded(res) == 0) {
+        yk_compile_result_destroy(res);
+        return EXIT_COMPILE_FAIL;
+    }
+
+    size_t bcSize = 0;
+    const uint8_t* bcData = yk_compile_output_bytes(res, &bcSize);
+    std::vector<uint8_t> bytecode(bcData, bcData + bcSize);
+    yk_compile_result_destroy(res);
+
+    VmWorkerArgs workerArgs{&bytecode, EXIT_USAGE_OR_IO};
+    HANDLE thread = CreateThread(nullptr, CLI_WORKER_STACK_BYTES, vmWorkerProc, &workerArgs, STACK_SIZE_PARAM_IS_A_RESERVATION, nullptr);
+    if (thread == nullptr) {
+        return runVmBytecodeInSpace(bytecode);
+    }
+    WaitForSingleObject(thread, INFINITE);
+    CloseHandle(thread);
+    return workerArgs.exitCode;
 }
 
 int cmdRunAot(const std::filesystem::path& filePath, const std::string& source) {

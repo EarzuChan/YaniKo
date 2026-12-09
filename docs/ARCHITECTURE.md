@@ -13,15 +13,15 @@ YaniKo（源文件后缀 `.yk`，命令行工具 `yani`）是一门面向 Window
 
 | 目录 | 职责 | 对外头文件 |
 | --- | --- | --- |
-| `ykrt/core/` | 运行时核心（C11）：空间（`space.c`）、GC 骨架与 `YkString`（`gc_string.c`）、Dragon4 统一数值格式化（`format.c`）、模块注册、`@Native` 按空间表与外部帧计数、`panic` 源码栈回卷与 `panic_hook`。纯 AOT 宿主只需要它 | `runtime.h`、`bind.hpp`（C++ 便利绑定） |
-| `ykrt/vm/` | 字节码层（C11）：`.ykb` 加载与校验（`ykb_loader.c`）、定长寄存器解释器与 VM 根扫描回调（`vm.c`）；后续扩展热替换机制与 `@Extern` 蹦床池。通过 `yk_vm_install` 向 core 注册，不链接时 core 照常工作 | `runtime.h`（同一头文件，`yk_vm_install` 可选） |
+| `ykrt/core/` | 运行时核心（C11）：空间（`space.c`）、GC 骨架与 `YkString`（`gc_string.c`）、Dragon4 统一数值格式化（`format.c`）、模块注册、`@Native` 按空间表与外部帧计数、`panic` 源码栈回卷、原生栈安全余量探测与 `panic_hook`。纯 AOT 宿主只需要它 | `runtime.h`、`aot.h`（供生成 C11/VM 使用）、`bind.hpp`（C++ 便利绑定） |
+| `ykrt/vm/` | 字节码层（C11）：`.ykb` 加载与校验（`ykb_loader.c`）、非移动块帧栈非递归寄存器解释器与 VM 根扫描回调（`vm.c`）；后续扩展热替换机制与 `@Extern` 蹦床池。通过 `yk_vm_install` 向 core 注册，不链接时 core 照常工作 | `runtime.h`（同一头文件，`yk_vm_install` 可选） |
 | `ykc/` | 编译器（C++20）：基础类型布局（`common/`）、词法/语法/Typed HIR 检查与内置 `Prelude` 合并（`frontend/`）、共用 CFG LIR 降级（`lowering/`）、符号编码 + `.ykb` + C11 生成（`backend/`）；后续扩展 Typed HIR 插件宿主、内联、单态化 | `compiler.h`（后续 M5 补 `plugin.h`） |
 | `ykdev/`（M6） | 开发期热更新编排（C++20）：可选的文件监视、后台调用 ykc 重编译、判定能否热替换、诊断报告，并在安全点调用 ykrt 完成替换 | `dev.h`（M6） |
 | `std/` | 核心预置库与标准库（`.yk` 源码）：M1 起含内置合并的 `std/prelude/Prelude.yk`；后续 M4 补全集合、`Result<T, E>` 等完整标准库 | — |
 | `cli/` | `yani.exe`（`main.cpp` + `msvc_toolchain.cpp`，含 `ykc` + `ykrt_vm` + `ykrt_core`；`run` / `build` 与 MSVC 定位）、`yani-host.exe`（`host_main.c` 最小 `.ykb` 壳）与 `yani_host_main.obj`（纯 AOT 最小入口） | — |
-| `tests/` | 单元测试（`unit/`）、双模一致性 `.yk` 用例（`cases/`、`runner/`）、纯 AOT 仅链 `ykrt_core` 测试（`pure_aot/`）、C11 头文件检查（`c_header_check.c`）与宿主多空间/`@Native`/`yk_bind`/`panic` 测试（`host/`） | — |
+| `tests/` | 单元测试（`unit/`）、双模一致性 `.yk` 用例（`cases/`、`runner/`）、纯 AOT 仅链 `ykrt_core` 测试（`pure_aot/`）、C11 头文件检查（`c_header_check.c`、`c_aot_header_check.c`）与宿主多空间/`@Native`/`yk_bind`/`panic`/深递归测试（`host/`） | — |
 
-所有对外头文件位于 `include/yaniko/`（当前含纯 C11 `runtime.h`、`compiler.h` 及叠加在 `runtime.h` 之上的 C++20 仅头文件模板 `bind.hpp`）。
+所有对外头文件位于 `include/yaniko/`（当前含纯 C11 宿主接口 `runtime.h`、代码生成与 VM 支持头 `aot.h`、`compiler.h` 及叠加在 `runtime.h` 之上的 C++20 仅头文件模板 `bind.hpp`）。
 
 构建目标（`CMakeLists.txt` + `CMakePresets.json` 含 `x64-debug`、`x64-release`、`arm64-debug`、`arm64-release`）：`ykrt_core`、`ykrt_vm`、`ykc`、`yani`、`yani_host`、`yani_host_main`、`c_header_check`、`yk_tests`、`pure_aot_test`、`host_tests` 与 `format-check`。
 

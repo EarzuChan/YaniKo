@@ -1088,6 +1088,14 @@ void TypeChecker::collectAndCheckStructs(HirModule& mod) {
         if (sig.isNative && !isAllowedNativeType(sig.returnType, true)) {
             diagError(file, f.loc, "unsupported return type '" + m_types.nameOf(sig.returnType) + "' in @Native function");
         }
+        if (!sig.isNative && f.body == nullptr) {
+            if (f.isPrelude && f.name == "panic") {
+                sig.isBuiltin = true;
+                hf.isBuiltin = true;
+            } else {
+                diagError(file, f.loc, "function '" + f.name + "' must have a body");
+            }
+        }
         hf.returnType = sig.returnType;
 
         if (!f.isPrelude) {
@@ -1789,7 +1797,7 @@ void TypeChecker::checkFunction(uint32_t funcId, HirModule& mod) {
 
     m_state.currentReturnType = sig.returnTypeKnown ? sig.returnType : m_types.invalidType();
 
-    if (sig.isNative) {
+    if (sig.isNative || sig.isBuiltin) {
         mod.functions[funcId].localCount = m_state.nextLocalId;
         popScope();
         m_currentFile = savedFile;
@@ -1859,7 +1867,7 @@ HirModule TypeChecker::check(const AstModule& userAst) {
 
     DiagnosticEngine preDiag("std/prelude/Prelude.yk");
     Lexer preLex(builtinPreludeSource(), preDiag);
-    Parser preParser(preLex.tokenize(), preDiag);
+    Parser preParser(preLex.tokenize(), preDiag, true);
     m_preludeAst = preParser.parseModule();
     for (const auto& d : preDiag.items()) {
         diagError("std/prelude/Prelude.yk", SourceLoc{d.line, d.column, 0, 0}, d.message);

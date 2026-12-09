@@ -134,6 +134,7 @@ static int validate_function(const YkVmFunction* fn, const YkVmModule* mod, char
         case YK_OP_CONST_IMM32:
         case YK_OP_RET:
         case YK_OP_BOUNDS_CHECK:
+        case YK_OP_PANIC_STR:
             if (a >= fn->reg_count) {
                 snprintf(err, err_cap, "invalid bytecode: register out of range");
                 return 0;

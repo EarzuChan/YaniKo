@@ -352,11 +352,12 @@ enum Result<T, E> {
 
 ### 7.2 `panic`
 
-- **触发**：`panic(msg)`（类型为 `Nothing`）、`!!` 失败、`lateinit` 未初始化、`InlineArray` 或集合越界、整数除以 0、`as` 失败。
+- **触发**：`panic(msg)`（类型为 `Nothing`）、`!!` 失败、`lateinit` 未初始化、`InlineArray` 或集合越界、整数除以 0、`as` 失败、调用栈溢出。
 - **行为**：
   1. 打印源码级调用栈，并调用宿主注册的 `panic_hook`。
   2. 回卷到最近一次由宿主通过 `runtime.h` 发起的调用入口，这次调用返回 `YK_ERR_PANIC`。
   3. 回卷路径上只要有外部原生帧（`@Native` / `@Extern` 调用、原生回调），就改为直接终止进程。
+- **栈溢出**：调用深度耗尽运行时限制或宿主线程栈安全余量时触发 `panic("stack overflow")`。最大可递归深度由运行模式、实现与宿主线程栈大小决定，语言层不作保证。
 - 回卷时**不执行** `defer`。
 - 语言层不能捕获 `panic`。
 
