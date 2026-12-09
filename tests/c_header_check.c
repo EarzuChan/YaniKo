@@ -6,8 +6,10 @@ int yk_c_header_smoke(void) {
     YkCompileOptions opts = {0};
     YkSpace* space = 0;
     YkStackFrameInfo frame_info = {"smoke", "smoke.yk", 1};
+    YkGcStats stats = {0};
     (void)opts;
     (void)space;
     (void)frame_info;
+    (void)stats;
     return 0;
 }

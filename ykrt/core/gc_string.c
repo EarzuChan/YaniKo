@@ -3,84 +3,506 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <windows.h>
 
-#define YKRT_DEFAULT_ARENA_CAP (64u * 1024u)
+#define YKRT_GC_MIN_THRESHOLD (128u * 1024u)
+#define YKRT_GC_SMALL_SLAB_BYTES (32u * 1024u)
+#define YKRT_GC_MEDIUM_SLAB_BYTES (64u * 1024u)
 
 _Static_assert(sizeof(YkObjHeader) == 16u, "YkObjHeader must be 16 bytes");
 _Static_assert(_Alignof(YkTypeDesc) >= 4u, "YkTypeDesc must be at least 4-byte aligned");
+_Static_assert((offsetof(YkGcSlabBlock, data) % 16u) == 0u, "YkGcSlabBlock payload must be 16-byte aligned");
+_Static_assert((offsetof(YkGcLargeBlock, data) % 16u) == 0u, "YkGcLargeBlock payload must be 16-byte aligned");
+
+static const uint32_t g_gc_size_classes[YKRT_GC_NUM_SIZE_CLASSES] = {
+    16u, 32u, 48u, 64u, 80u, 96u, 112u, 128u, 160u, 192u, 224u, 256u, 320u, 384u, 448u, 512u, 640u, 768u, 1024u, 1536u, 2048u, 3072u, 4096u,
+};
 
 static const YkTypeDesc g_yk_opaque_type_desc = {0ULL, "Opaque", YK_TYPE_UNIT, (uint32_t)sizeof(YkObjHeader), (uint32_t)sizeof(void*), 0u, NULL};
 static const YkTypeDesc g_yk_string_type_desc = {0x594B5F535452494EULL, "String", YK_TYPE_STRING, (uint32_t)sizeof(void*), (uint32_t)sizeof(void*), 0u, NULL};
+static const YkTypeDesc g_yk_native_wrapper_type_desc = {0x594B5F4E41545752ULL, "NativeWrapper", YK_TYPE_NATIVE_WRAPPER, (uint32_t)sizeof(YkNativeWrapper), (uint32_t)sizeof(void*), 0u, NULL};
 
 static size_t align_up_size(size_t v, size_t align) {
     return (v + align - 1u) & ~(align - 1u);
+}
+
+static int find_size_class(size_t aligned_size, uint32_t* out_cls) {
+    for (uint32_t i = 0u; i < YKRT_GC_NUM_SIZE_CLASSES; ++i) {
+        if (aligned_size <= (size_t)g_gc_size_classes[i]) {
+            *out_cls = i;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static size_t slab_alloc_bytes_for_class(uint32_t slot_size, uint32_t slot_count) {
+    return offsetof(YkGcSlabBlock, data) + (size_t)slot_count * (size_t)slot_size;
+}
+
+static void gc_mark_object(YkSpace* space, void* ptr) {
+    if (ptr == NULL) {
+        return;
+    }
+    YkObjHeader* hdr = (YkObjHeader*)ptr;
+    if (ykrt_obj_mark(hdr) != 0u) {
+        return;
+    }
+    ykrt_obj_set_mark(hdr, 1u);
+    if (space->gc_mark_top >= space->gc_mark_cap) {
+        size_t new_cap = (space->gc_mark_cap == 0u) ? 256u : (space->gc_mark_cap * 2u);
+        YkObjHeader** grown = (YkObjHeader**)realloc(space->gc_mark_stack, sizeof(YkObjHeader*) * new_cap);
+        if (grown == NULL) {
+            yk_panic(space, "out of memory expanding GC mark stack");
+        }
+        space->gc_mark_stack = grown;
+        space->gc_mark_cap = new_cap;
+    }
+    space->gc_mark_stack[space->gc_mark_top++] = hdr;
+}
+
+static void gc_root_visitor(void* ctx, void* obj) {
+    gc_mark_object((YkSpace*)ctx, obj);
+}
+
+static void gc_mark_children(YkSpace* space, const YkObjHeader* hdr) {
+    const YkTypeDesc* td = ykrt_obj_type_desc(hdr);
+    if (td == NULL) {
+        return;
+    }
+    if (td->ref_offset_count > 0u && td->ref_offsets != NULL) {
+        for (uint32_t ri = 0u; ri < td->ref_offset_count; ++ri) {
+            void* child = NULL;
+            memcpy(&child, (const uint8_t*)hdr + td->ref_offsets[ri], sizeof(void*));
+            gc_mark_object(space, child);
+        }
+    }
+}
+
+static void gc_drain_mark_stack(YkSpace* space) {
+    while (space->gc_mark_top > 0u) {
+        const YkObjHeader* hdr = space->gc_mark_stack[--space->gc_mark_top];
+        gc_mark_children(space, hdr);
+    }
+}
+
+static void gc_mark_all_roots(YkSpace* space) {
+    /* 1. 遍历 AOT 与 VM 共用的统一帧链 Shadow Stack */
+    const YkFrame* frame = space->top_frame;
+    while (frame != NULL) {
+        for (uint32_t i = 0u; i < frame->nroots; ++i) {
+            gc_mark_object(space, frame->roots[i]);
+        }
+        frame = frame->prev;
+    }
+
+    /* 2. 遍历已加载 AOT 模块的全局引用偏移 */
+    if (space->modules != NULL) {
+        for (uint32_t mi = 0u; mi < space->module_cap; ++mi) {
+            const YkModuleDesc* desc = space->modules[mi].desc;
+            const uint8_t* globals = (const uint8_t*)space->modules[mi].globals;
+            if (desc != NULL && globals != NULL && desc->global_ref_count > 0u && desc->global_ref_offsets != NULL) {
+                for (uint32_t gi = 0u; gi < desc->global_ref_count; ++gi) {
+                    void* obj = NULL;
+                    memcpy(&obj, globals + desc->global_ref_offsets[gi], sizeof(void*));
+                    gc_mark_object(space, obj);
+                }
+            }
+        }
+    }
+
+    /* 3. 遍历宿主显式根表 */
+    for (uint32_t i = 0u; i < space->explicit_root_count; ++i) {
+        gc_mark_object(space, space->explicit_roots[i].obj);
+    }
+
+    /* 4. 回调 VM 扫描常量串表、VM 全局变量与活跃寄存器/聚合帧根 */
+    ykrt_scan_vm_roots(space, gc_root_visitor, space);
+}
+
+static void gc_finalize_dead_wrappers(YkSpace* space) {
+    YkObjHeader* cur = space->gc_objects;
+    while (cur != NULL) {
+        if (ykrt_obj_mark(cur) == 0u) {
+            const YkTypeDesc* td = ykrt_obj_type_desc(cur);
+            if (td != NULL && td->kind == YK_TYPE_NATIVE_WRAPPER) {
+                YkNativeWrapper* w = (YkNativeWrapper*)cur;
+                if (w->finalizer != NULL) {
+                    YkFinalizerFn fn = w->finalizer;
+                    void* nptr = w->native_ptr;
+                    w->finalizer = NULL;
+                    space->in_finalizer = 1;
+                    fn(nptr);
+                    space->in_finalizer = 0;
+                }
+            }
+        }
+        cur = cur->gc_next;
+    }
+}
+
+static void gc_sweep_slab_list(YkSpace* space, uint32_t cls, YkGcSlabBlock* list, size_t* io_live_objs, size_t* io_live_bytes, size_t* io_freed_bytes, size_t* io_heap_bytes) {
+    YkGcSlabBlock* blk = list;
+    while (blk != NULL) {
+        YkGcSlabBlock* next = blk->next;
+        blk->free_head = NULL;
+        blk->prev = NULL;
+        blk->next = NULL;
+
+        uint32_t i = blk->bump_idx;
+        while (i > 0u) {
+            --i;
+            uint8_t* slot_ptr = blk->data + ((size_t)i * (size_t)blk->slot_size);
+            YkObjHeader* hdr = (YkObjHeader*)slot_ptr;
+            if (hdr->desc_and_mark == 0u) {
+                YkGcFreeSlot* fs = (YkGcFreeSlot*)slot_ptr;
+                fs->zero_tag = 0u;
+                fs->next = blk->free_head;
+                blk->free_head = fs;
+            } else if (ykrt_obj_mark(hdr) != 0u) {
+                ykrt_obj_set_mark(hdr, 0u);
+                hdr->gc_next = space->gc_objects;
+                space->gc_objects = hdr;
+                ++(*io_live_objs);
+                *io_live_bytes += (size_t)blk->slot_size;
+            } else {
+                memset(slot_ptr, 0, blk->slot_size);
+                YkGcFreeSlot* fs = (YkGcFreeSlot*)slot_ptr;
+                fs->zero_tag = 0u;
+                fs->next = blk->free_head;
+                blk->free_head = fs;
+                if (blk->live_count > 0u) {
+                    --blk->live_count;
+                }
+                *io_freed_bytes += (size_t)blk->slot_size;
+            }
+        }
+
+        if (blk->live_count == 0u) {
+            free(blk);
+        } else {
+            *io_heap_bytes += slab_alloc_bytes_for_class(blk->slot_size, blk->slot_count);
+            if (blk->free_head != NULL || blk->bump_idx < blk->slot_count) {
+                blk->next = space->gc_partial_slabs[cls];
+                if (blk->next != NULL) {
+                    blk->next->prev = blk;
+                }
+                space->gc_partial_slabs[cls] = blk;
+            } else {
+                blk->next = space->gc_full_slabs[cls];
+                if (blk->next != NULL) {
+                    blk->next->prev = blk;
+                }
+                space->gc_full_slabs[cls] = blk;
+            }
+        }
+        blk = next;
+    }
+}
+
+static void gc_sweep(YkSpace* space) {
+    space->gc_objects = NULL;
+    size_t new_live_objs = 0u;
+    size_t new_live_bytes = 0u;
+    size_t freed_bytes = 0u;
+    size_t new_heap_bytes = 0u;
+
+    for (uint32_t cls = 0u; cls < YKRT_GC_NUM_SIZE_CLASSES; ++cls) {
+        YkGcSlabBlock* partial = space->gc_partial_slabs[cls];
+        YkGcSlabBlock* full = space->gc_full_slabs[cls];
+        space->gc_partial_slabs[cls] = NULL;
+        space->gc_full_slabs[cls] = NULL;
+        gc_sweep_slab_list(space, cls, partial, &new_live_objs, &new_live_bytes, &freed_bytes, &new_heap_bytes);
+        gc_sweep_slab_list(space, cls, full, &new_live_objs, &new_live_bytes, &freed_bytes, &new_heap_bytes);
+    }
+
+    YkGcLargeBlock** link = &space->gc_large_blocks;
+    while (*link != NULL) {
+        YkGcLargeBlock* lb = *link;
+        YkObjHeader* hdr = (YkObjHeader*)lb->data;
+        if (ykrt_obj_mark(hdr) != 0u) {
+            ykrt_obj_set_mark(hdr, 0u);
+            hdr->gc_next = space->gc_objects;
+            space->gc_objects = hdr;
+            ++new_live_objs;
+            new_live_bytes += lb->payload_size;
+            new_heap_bytes += offsetof(YkGcLargeBlock, data) + lb->payload_size;
+            link = &lb->next;
+        } else {
+            freed_bytes += lb->payload_size;
+            *link = lb->next;
+            free(lb);
+        }
+    }
+
+    space->gc_live_objects = new_live_objs;
+    space->gc_live_bytes = new_live_bytes;
+    space->gc_total_freed_bytes += freed_bytes;
+    space->gc_heap_blocks_bytes = new_heap_bytes;
+    ++space->gc_count;
+
+    size_t next_thresh = new_live_bytes * 2u;
+    if (next_thresh < YKRT_GC_MIN_THRESHOLD) {
+        next_thresh = YKRT_GC_MIN_THRESHOLD;
+    }
+    space->gc_threshold_bytes = next_thresh;
+}
+
+static void gc_collect_locked(YkSpace* space) {
+    space->gc_mark_top = 0u;
+    gc_mark_all_roots(space);
+    gc_drain_mark_stack(space);
+    gc_finalize_dead_wrappers(space);
+    gc_sweep(space);
+}
+
+void ykrt_gc_init_space(YkSpace* space) {
+    if (space == NULL) {
+        return;
+    }
+    space->gc_threshold_bytes = YKRT_GC_MIN_THRESHOLD;
+    char env_buf[16];
+    DWORD len = GetEnvironmentVariableA("YK_GC_STRESS", env_buf, (DWORD)sizeof(env_buf));
+    if (len > 0u && len < (DWORD)sizeof(env_buf) && strcmp(env_buf, "1") == 0) {
+        space->gc_stress = 1;
+    }
 }
 
 void ykrt_gc_destroy_space(YkSpace* space) {
     if (space == NULL) {
         return;
     }
-    YkGcArena* cur = space->gc_arenas;
+
+    /* 销毁空间前对仍存活的原生包装对象统一执行一次 Finalizer 兜底清理 */
+    YkObjHeader* cur = space->gc_objects;
     while (cur != NULL) {
-        YkGcArena* next = cur->next;
-        free(cur);
-        cur = next;
+        const YkTypeDesc* td = ykrt_obj_type_desc(cur);
+        if (td != NULL && td->kind == YK_TYPE_NATIVE_WRAPPER) {
+            YkNativeWrapper* w = (YkNativeWrapper*)cur;
+            if (w->finalizer != NULL) {
+                YkFinalizerFn fn = w->finalizer;
+                void* nptr = w->native_ptr;
+                w->finalizer = NULL;
+                space->in_finalizer = 1;
+                fn(nptr);
+                space->in_finalizer = 0;
+            }
+        }
+        cur = cur->gc_next;
     }
-    space->gc_arenas = NULL;
+
+    for (uint32_t cls = 0u; cls < YKRT_GC_NUM_SIZE_CLASSES; ++cls) {
+        YkGcSlabBlock* b = space->gc_partial_slabs[cls];
+        while (b != NULL) {
+            YkGcSlabBlock* next = b->next;
+            free(b);
+            b = next;
+        }
+        space->gc_partial_slabs[cls] = NULL;
+
+        b = space->gc_full_slabs[cls];
+        while (b != NULL) {
+            YkGcSlabBlock* next = b->next;
+            free(b);
+            b = next;
+        }
+        space->gc_full_slabs[cls] = NULL;
+    }
+
+    YkGcLargeBlock* lb = space->gc_large_blocks;
+    while (lb != NULL) {
+        YkGcLargeBlock* next = lb->next;
+        free(lb);
+        lb = next;
+    }
+    space->gc_large_blocks = NULL;
     space->gc_objects = NULL;
+    free(space->gc_mark_stack);
+    space->gc_mark_stack = NULL;
+    space->gc_mark_cap = 0u;
+    space->gc_mark_top = 0u;
     free(space->explicit_roots);
     space->explicit_roots = NULL;
-    space->explicit_root_count = 0;
-    space->explicit_root_cap = 0;
+    space->explicit_root_count = 0u;
+    space->explicit_root_cap = 0u;
+    space->gc_live_objects = 0u;
+    space->gc_live_bytes = 0u;
+    space->gc_heap_blocks_bytes = 0u;
+}
+
+void yk_gc_collect(YkSpace* space) {
+    if (space == NULL) {
+        return;
+    }
+    if (space->in_finalizer) {
+        yk_panic(space, "GC collection is forbidden inside a finalizer");
+    }
+    yk_space_enter(space);
+    gc_collect_locked(space);
+    yk_space_leave(space);
+}
+
+int yk_gc_step(YkSpace* space, size_t work_budget) {
+    (void)work_budget;
+    if (space == NULL) {
+        return 0;
+    }
+    if (space->in_finalizer) {
+        yk_panic(space, "GC step is forbidden inside a finalizer");
+    }
+    yk_space_enter(space);
+    int collected = 0;
+    if (space->gc_stress || space->gc_live_bytes >= space->gc_threshold_bytes) {
+        gc_collect_locked(space);
+        collected = 1;
+    }
+    yk_space_leave(space);
+    return collected;
+}
+
+void yk_gc_stats(const YkSpace* space, YkGcStats* out_stats) {
+    if (out_stats == NULL) {
+        return;
+    }
+    memset(out_stats, 0, sizeof(*out_stats));
+    if (space == NULL) {
+        return;
+    }
+    out_stats->live_objects = space->gc_live_objects;
+    out_stats->live_bytes = space->gc_live_bytes;
+    out_stats->total_alloc_bytes = space->gc_total_alloc_bytes;
+    out_stats->total_freed_bytes = space->gc_total_freed_bytes;
+    out_stats->gc_count = space->gc_count;
+    out_stats->threshold_bytes = space->gc_threshold_bytes;
+    out_stats->heap_blocks_bytes = space->gc_heap_blocks_bytes;
+}
+
+void yk_space_set_gc_stress(YkSpace* space, int enabled) {
+    if (space != NULL) {
+        space->gc_stress = (enabled != 0) ? 1 : 0;
+    }
+}
+
+int yk_space_get_gc_stress(const YkSpace* space) {
+    return (space != NULL) ? space->gc_stress : 0;
 }
 
 void* yk_alloc(YkSpace* space, const YkTypeDesc* type_desc, size_t size) {
     if (space == NULL) {
         yk_panic(NULL, "cannot allocate GC object without active space");
     }
+    if (space->in_finalizer) {
+        yk_panic(space, "GC allocation is forbidden inside a finalizer");
+    }
+
     size_t min_size = sizeof(YkObjHeader);
     if (size < min_size) {
         size = min_size;
     }
     size_t aligned = align_up_size(size, 16u);
 
-    YkGcArena* arena = space->gc_arenas;
-    if (arena == NULL || arena->cap - arena->used < aligned) {
-        size_t cap = (aligned > (YKRT_DEFAULT_ARENA_CAP / 2u)) ? aligned : YKRT_DEFAULT_ARENA_CAP;
-        size_t alloc_bytes = offsetof(YkGcArena, data) + cap;
-        YkGcArena* fresh = (YkGcArena*)malloc(alloc_bytes);
-        if (fresh == NULL) {
-            yk_panic(space, "out of memory allocating GC arena");
-        }
-        fresh->used = 0;
-        fresh->cap = cap;
-        /* 大对象独立挂接，避免浪费当前常规页剩余空间 */
-        if (arena != NULL && aligned > (YKRT_DEFAULT_ARENA_CAP / 2u)) {
-            fresh->next = arena->next;
-            arena->next = fresh;
-            arena = fresh;
-        } else {
-            fresh->next = space->gc_arenas;
-            space->gc_arenas = fresh;
-            arena = fresh;
+    if (space->gc_stress || (space->gc_live_bytes + aligned) >= space->gc_threshold_bytes) {
+        gc_collect_locked(space);
+        if ((space->gc_live_bytes + aligned) >= space->gc_threshold_bytes) {
+            size_t bumped = (space->gc_live_bytes + aligned) * 2u;
+            if (bumped > space->gc_threshold_bytes) {
+                space->gc_threshold_bytes = bumped;
+            }
         }
     }
 
-    void* ptr = arena->data + arena->used;
-    arena->used += aligned;
-    memset(ptr, 0, aligned);
+    void* ptr = NULL;
+    size_t slot_sz = aligned;
+    uint32_t cls = 0u;
+    if (find_size_class(aligned, &cls)) {
+        slot_sz = (size_t)g_gc_size_classes[cls];
+        YkGcSlabBlock* blk = space->gc_partial_slabs[cls];
+        if (blk == NULL) {
+            size_t data_cap = (slot_sz <= 1024u) ? YKRT_GC_SMALL_SLAB_BYTES : YKRT_GC_MEDIUM_SLAB_BYTES;
+            uint32_t slot_count = (uint32_t)(data_cap / slot_sz);
+            size_t alloc_sz = slab_alloc_bytes_for_class((uint32_t)slot_sz, slot_count);
+            blk = (YkGcSlabBlock*)malloc(alloc_sz);
+            if (blk == NULL) {
+                yk_panic(space, "out of memory allocating GC slab block");
+            }
+            blk->next = NULL;
+            blk->prev = NULL;
+            blk->free_head = NULL;
+            blk->class_idx = cls;
+            blk->slot_size = (uint32_t)slot_sz;
+            blk->slot_count = slot_count;
+            blk->live_count = 0u;
+            blk->bump_idx = 0u;
+            blk->pad = 0u;
+            space->gc_partial_slabs[cls] = blk;
+            space->gc_heap_blocks_bytes += alloc_sz;
+        }
+
+        if (blk->free_head != NULL) {
+            YkGcFreeSlot* fs = blk->free_head;
+            blk->free_head = fs->next;
+            ptr = (void*)fs;
+        } else {
+            ptr = blk->data + ((size_t)blk->bump_idx * slot_sz);
+            ++blk->bump_idx;
+        }
+        ++blk->live_count;
+
+        if (blk->free_head == NULL && blk->bump_idx >= blk->slot_count) {
+            space->gc_partial_slabs[cls] = blk->next;
+            if (blk->next != NULL) {
+                blk->next->prev = NULL;
+            }
+            blk->prev = NULL;
+            blk->next = space->gc_full_slabs[cls];
+            if (blk->next != NULL) {
+                blk->next->prev = blk;
+            }
+            space->gc_full_slabs[cls] = blk;
+        }
+    } else {
+        size_t alloc_sz = offsetof(YkGcLargeBlock, data) + aligned;
+        YkGcLargeBlock* lb = (YkGcLargeBlock*)malloc(alloc_sz);
+        if (lb == NULL) {
+            yk_panic(space, "out of memory allocating GC large object");
+        }
+        lb->payload_size = aligned;
+        lb->next = space->gc_large_blocks;
+        space->gc_large_blocks = lb;
+        space->gc_heap_blocks_bytes += alloc_sz;
+        ptr = lb->data;
+    }
+
+    memset(ptr, 0, slot_sz);
 
     const YkTypeDesc* desc = (type_desc != NULL) ? type_desc : &g_yk_opaque_type_desc;
     YkObjHeader* hdr = (YkObjHeader*)ptr;
     hdr->desc_and_mark = ((uintptr_t)desc) & YKRT_GC_DESC_MASK;
     hdr->gc_next = space->gc_objects;
     space->gc_objects = hdr;
+    ++space->gc_live_objects;
+    space->gc_live_bytes += slot_sz;
+    space->gc_total_alloc_bytes += slot_sz;
     return ptr;
+}
+
+YkNativeWrapper* yk_native_wrapper_new(YkSpace* space, void* native_ptr, YkFinalizerFn finalizer) {
+    YkNativeWrapper* w = (YkNativeWrapper*)yk_alloc(space, &g_yk_native_wrapper_type_desc, sizeof(YkNativeWrapper));
+    w->native_ptr = native_ptr;
+    w->finalizer = finalizer;
+    return w;
+}
+
+void* yk_native_wrapper_ptr(const YkNativeWrapper* wrapper) {
+    return (wrapper != NULL) ? wrapper->native_ptr : NULL;
 }
 
 void yk_root_add(YkSpace* space, void* obj) {
     if (space == NULL || obj == NULL) {
         return;
+    }
+    if (space->in_finalizer) {
+        yk_panic(space, "explicit root modification is forbidden inside a finalizer");
     }
     for (uint32_t i = 0; i < space->explicit_root_count; ++i) {
         if (space->explicit_roots[i].obj == obj) {
@@ -105,6 +527,9 @@ void yk_root_add(YkSpace* space, void* obj) {
 void yk_root_remove(YkSpace* space, void* obj) {
     if (space == NULL || obj == NULL) {
         return;
+    }
+    if (space->in_finalizer) {
+        yk_panic(space, "explicit root modification is forbidden inside a finalizer");
     }
     for (uint32_t i = 0; i < space->explicit_root_count; ++i) {
         if (space->explicit_roots[i].obj == obj) {

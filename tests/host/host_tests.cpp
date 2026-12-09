@@ -1,3 +1,4 @@
+#include "yaniko/aot.h"
 #include "yaniko/bind.hpp"
 #include "yaniko/compiler.h"
 #include "yaniko/runtime.h"
@@ -317,6 +318,75 @@ void runSpaceTests(bool isVm, const std::vector<uint8_t>& bc) {
     yk_space_destroy(s1);
 }
 
+static YkSpace* g_badFinalizerSpace = nullptr;
+
+void badAllocFinalizer(void* /*nativePtr*/) {
+    if (g_badFinalizerSpace != nullptr) {
+        (void)yk_string_from_cstr(g_badFinalizerSpace, "forbidden");
+    }
+}
+
+void noopFinalizer(void* nativePtr) {
+    auto* cnt = static_cast<int*>(nativePtr);
+    if (cnt != nullptr) {
+        ++(*cnt);
+    }
+}
+
+void runGcHostTests(bool isVm, const std::vector<uint8_t>& bc) {
+    YkSpace* sp = yk_space_create();
+    CHECK(sp != nullptr);
+    registerAllTestNatives(sp);
+
+    if (isVm) {
+        char mn[64] = {0};
+        CHECK(yk_space_load_bytecode(sp, bc.data(), bc.size(), mn, sizeof(mn)) == YK_OK);
+    } else {
+        CHECK(yk_space_load_module(sp, "host_mod") == YK_OK);
+    }
+
+    yk_gc_collect(sp);
+    YkGcStats baseline{};
+    yk_gc_stats(sp, &baseline);
+
+    // 循环构造大量不可达字符串 + struct mutating fun 中途分配，验证压力回收后内存回落基线且结果完整
+    int32_t iters = 200;
+    YkString* outStr = nullptr;
+    CHECK(yk_space_call(sp, "host_mod", "churnStringsWithMutating", &iters, &outStr) == YK_OK);
+    CHECK(outStr != nullptr);
+    yk_root_add(sp, outStr);
+    CHECK(std::string(yk_string_data(outStr)) == "seed!");
+
+    int finalizerCalls = 0;
+    for (int i = 0; i < 64; ++i) {
+        (void)yk_native_wrapper_new(sp, &finalizerCalls, noopFinalizer);
+    }
+    yk_root_remove(sp, outStr);
+
+    yk_gc_collect(sp);
+    YkGcStats afterGc{};
+    yk_gc_stats(sp, &afterGc);
+    CHECK(finalizerCalls == 64);
+    CHECK(afterGc.live_objects == baseline.live_objects);
+    CHECK(afterGc.live_bytes == baseline.live_bytes);
+    CHECK(afterGc.heap_blocks_bytes == baseline.heap_blocks_bytes);
+
+    // 大栈帧（40 KB 局部 InlineArray）在 AOT 与 VM 下触发前置 stack overflow 保护而不直接崩溃
+    if (!isVm) {
+        int32_t deepArg = 2000;
+        int64_t deepRet = 0;
+        CHECK(yk_space_call(sp, "host_mod", "largeFrameDown", &deepArg, &deepRet) == YK_ERR_PANIC);
+        CHECK(std::string(yk_space_last_error(sp)).find("stack overflow") != std::string::npos);
+
+        int32_t okArg = 5;
+        int64_t okRet = 0;
+        CHECK(yk_space_call(sp, "host_mod", "largeFrameDown", &okArg, &okRet) == YK_OK);
+        CHECK(okRet == 8);
+    }
+
+    yk_space_destroy(sp);
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -353,11 +423,21 @@ int main(int argc, char** argv) {
             yk_space_call(sp, "host_mod", "triggerNativeAbort", nullptr, nullptr);
             return 0;
         }
+        if (mode == "--child-finalizer-alloc") {
+            YkSpace* sp = yk_space_create();
+            g_badFinalizerSpace = sp;
+            (void)yk_native_wrapper_new(sp, nullptr, badAllocFinalizer);
+            yk_gc_collect(sp);
+            yk_space_destroy(sp);
+            return 0;
+        }
     }
 
     auto bc = compileHostModBytecode();
     runSpaceTests(false, bc);
     runSpaceTests(true, bc);
+    runGcHostTests(false, bc);
+    runGcHostTests(true, bc);
 
     // 子进程异常退出断言
     SubprocResult conc = runSelfMode(argv[0], "--child-concurrent-space");
@@ -372,6 +452,10 @@ int main(int argc, char** argv) {
     CHECK(natVm.exitCode != 0);
     CHECK(natVm.stderrText.find("panic inside native callback") != std::string::npos);
 
-    std::cout << "All Phase 4 host tests passed (AOT + VM)!\n";
+    SubprocResult finAlloc = runSelfMode(argv[0], "--child-finalizer-alloc");
+    CHECK(finAlloc.exitCode != 0);
+    CHECK(finAlloc.stderrText.find("finalizer") != std::string::npos);
+
+    std::cout << "All Phase 4 + M2 Phase 1 host tests passed (AOT + VM)!\n";
     return 0;
 }

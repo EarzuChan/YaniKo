@@ -195,6 +195,24 @@ fun main(): Int {
     assertNoReservedLeadingUnderscoreIdentifiers(cSource);
 }
 
+YK_TEST(c11_emitter_splits_large_stack_frame_with_margin_guard) {
+    const std::string src = R"(
+fun sumLarge(n: Int): Long {
+    val buf = InlineArray<Long, 5000> { i -> i.toLong() }
+    if (n <= 0) {
+        return buf[10]
+    }
+    return sumLarge(n - 1) + 1L
+}
+fun main(): Int = sumLarge(2).toInt()
+)";
+    std::string cSource = compileSourceToC11(src, "large_frame", "large_frame.yk");
+    YK_ASSERT_CONTAINS(cSource, "YKRT_NOINLINE");
+    YK_ASSERT_CONTAINS(cSource, "ykc_impl_");
+    YK_ASSERT_CONTAINS(cSource, "yk_check_stack_margin");
+    assertNoReservedLeadingUnderscoreIdentifiers(cSource);
+}
+
 YK_TEST(c11_compile_api_succeeds) {
     const std::string src = "fun main(): Int = 7";
     YkCompileOptions opts{};

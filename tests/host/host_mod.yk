@@ -43,3 +43,31 @@ fun triggerUserPanic(): Int {
 }
 
 fun deepDown(n: Int): Int = if (n == 0) 0 else deepDown(n - 1) + 1
+
+struct StrBox(var text: String) {
+    mutating fun appendAndDiscard(suffix: String, count: Int) {
+        text = text + suffix
+        var i = 0
+        while (i < count) {
+            val tmp = text + "_" + i
+            if (tmp.length < 0) {
+                println(tmp)
+            }
+            i++
+        }
+    }
+}
+
+fun churnStringsWithMutating(iters: Int): String {
+    var box = StrBox("seed")
+    box.appendAndDiscard("!", iters)
+    return box.text
+}
+
+fun largeFrameDown(n: Int): Long {
+    val big = InlineArray<Long, 5000> { i -> i.toLong() }
+    if (n <= 0) {
+        return big[3]
+    }
+    return largeFrameDown(n - 1) + 1L
+}

@@ -227,3 +227,147 @@ fun main(): Int = down(5000)
 
     yk_space_destroy(space);
 }
+
+namespace {
+
+struct TestChainNode {
+    YkObjHeader header;
+    TestChainNode* next;
+};
+
+const uint32_t g_testNodeRefOffsets[1] = {static_cast<uint32_t>(offsetof(TestChainNode, next))};
+const YkTypeDesc g_testNodeTypeDesc = {
+    0x594B5F4E4F4445ULL, "TestChainNode", YK_TYPE_UNIT, static_cast<uint32_t>(sizeof(TestChainNode)), static_cast<uint32_t>(alignof(TestChainNode)), 1u, g_testNodeRefOffsets,
+};
+
+struct TestFinalizerCtx {
+    int id = 0;
+    int* counter = nullptr;
+    int lastId = -1;
+};
+
+void testNativeFinalizer(void* nativePtr) {
+    auto* ctx = static_cast<TestFinalizerCtx*>(nativePtr);
+    if (ctx != nullptr && ctx->counter != nullptr) {
+        ++(*ctx->counter);
+        ctx->lastId = ctx->id;
+    }
+}
+
+} // namespace
+
+YK_TEST(gc_mark_sweep_reclaims_slabs_large_objects_and_returns_blocks) {
+    YkSpace* sp = yk_space_create();
+    YK_ASSERT_TRUE(sp != nullptr);
+    yk_space_set_gc_stress(sp, 0);
+
+    YkGcStats st{};
+    yk_gc_stats(sp, &st);
+    YK_ASSERT_EQ(st.live_objects, static_cast<size_t>(0u));
+    YK_ASSERT_EQ(st.live_bytes, static_cast<size_t>(0u));
+    YK_ASSERT_EQ(st.heap_blocks_bytes, static_cast<size_t>(0u));
+
+    YkString* keep = yk_string_from_cstr(sp, "pinned-root-string");
+    yk_root_add(sp, keep);
+
+    for (int i = 0; i < 1500; ++i) {
+        std::string payload(static_cast<size_t>((i % 10 == 0) ? 5000 : (24 + (i % 128))), 'x');
+        (void)yk_string_new(sp, payload.data(), static_cast<uint32_t>(payload.size()));
+    }
+
+    yk_gc_collect(sp);
+    yk_gc_stats(sp, &st);
+    YK_ASSERT_EQ(st.live_objects, static_cast<size_t>(1u));
+    YK_ASSERT_EQ(st.total_alloc_bytes - st.total_freed_bytes, st.live_bytes);
+    YK_ASSERT_EQ(std::string(yk_string_data(keep)), std::string("pinned-root-string"));
+
+    yk_root_remove(sp, keep);
+    yk_gc_collect(sp);
+    yk_gc_stats(sp, &st);
+    YK_ASSERT_EQ(st.live_objects, static_cast<size_t>(0u));
+    YK_ASSERT_EQ(st.live_bytes, static_cast<size_t>(0u));
+    YK_ASSERT_EQ(st.heap_blocks_bytes, static_cast<size_t>(0u));
+    YK_ASSERT_EQ(st.total_freed_bytes, st.total_alloc_bytes);
+
+    yk_space_destroy(sp);
+}
+
+YK_TEST(gc_deep_chain_uses_explicit_mark_stack_no_c_stack_overflow) {
+    YkSpace* sp = yk_space_create();
+    YK_ASSERT_TRUE(sp != nullptr);
+    yk_space_set_gc_stress(sp, 0);
+
+    TestChainNode* head = nullptr;
+    yk_root_add(sp, head);
+
+    constexpr int chainLen = 80000;
+    for (int i = 0; i < chainLen; ++i) {
+        auto* node = static_cast<TestChainNode*>(yk_alloc(sp, &g_testNodeTypeDesc, sizeof(TestChainNode)));
+        node->next = head;
+        if (head != nullptr) {
+            yk_root_remove(sp, head);
+        }
+        head = node;
+        yk_root_add(sp, head);
+    }
+
+    yk_gc_collect(sp);
+    YkGcStats st{};
+    yk_gc_stats(sp, &st);
+    YK_ASSERT_EQ(st.live_objects, static_cast<size_t>(chainLen));
+
+    yk_root_remove(sp, head);
+    yk_gc_collect(sp);
+    yk_gc_stats(sp, &st);
+    YK_ASSERT_EQ(st.live_objects, static_cast<size_t>(0u));
+    YK_ASSERT_EQ(st.heap_blocks_bytes, static_cast<size_t>(0u));
+
+    yk_space_destroy(sp);
+}
+
+YK_TEST(gc_stress_mode_step_and_finalizer_lifecycle) {
+    YkSpace* sp = yk_space_create();
+    YK_ASSERT_TRUE(sp != nullptr);
+    yk_space_set_gc_stress(sp, 0);
+    YK_ASSERT_EQ(yk_space_get_gc_stress(sp), 0);
+
+    // 低于阈值时 yk_gc_step 返回 0
+    (void)yk_string_from_cstr(sp, "small");
+    YK_ASSERT_EQ(yk_gc_step(sp, 0u), 0);
+
+    // 开启压力模式后每次分配都先触发一轮回收
+    yk_space_set_gc_stress(sp, 1);
+    YK_ASSERT_EQ(yk_space_get_gc_stress(sp), 1);
+    YkGcStats before{};
+    yk_gc_stats(sp, &before);
+    (void)yk_string_from_cstr(sp, "stress-1");
+    YkGcStats after1{};
+    yk_gc_stats(sp, &after1);
+    YK_ASSERT_EQ(after1.gc_count, before.gc_count + 1u);
+    (void)yk_string_from_cstr(sp, "stress-2");
+    YkGcStats after2{};
+    yk_gc_stats(sp, &after2);
+    YK_ASSERT_EQ(after2.gc_count, after1.gc_count + 1u);
+    YK_ASSERT_EQ(after2.live_objects, static_cast<size_t>(1u));
+
+    yk_space_set_gc_stress(sp, 0);
+
+    // Finalizer：不可达对象清扫前调用，存活对象随 yk_space_destroy 调用
+    int finCount = 0;
+    TestFinalizerCtx c1{1, &finCount, -1};
+    TestFinalizerCtx c2{2, &finCount, -1};
+    YkNativeWrapper* w1 = yk_native_wrapper_new(sp, &c1, testNativeFinalizer);
+    YkNativeWrapper* w2 = yk_native_wrapper_new(sp, &c2, testNativeFinalizer);
+    YK_ASSERT_EQ(yk_native_wrapper_ptr(w1), static_cast<void*>(&c1));
+    yk_root_add(sp, w1);
+    (void)w2;
+
+    yk_gc_collect(sp);
+    YK_ASSERT_EQ(finCount, 1);
+    YK_ASSERT_EQ(c2.lastId, 2);
+    YK_ASSERT_EQ(c1.lastId, -1);
+
+    yk_space_destroy(sp);
+    YK_ASSERT_EQ(finCount, 2);
+    YK_ASSERT_EQ(c1.lastId, 1);
+}

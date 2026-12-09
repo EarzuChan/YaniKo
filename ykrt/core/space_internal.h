@@ -29,12 +29,31 @@ typedef struct YkUnwindEntry {
     void* vm_frame_watermark;
 } YkUnwindEntry;
 
-typedef struct YkGcArena {
-    struct YkGcArena* next;
-    size_t used;
-    size_t cap;
+#define YKRT_GC_NUM_SIZE_CLASSES 23u
+
+typedef struct YkGcFreeSlot {
+    uintptr_t zero_tag; /* 清扫阶段区分空闲槽（0）与存活对象（非 0 TypeDesc 指针） */
+    struct YkGcFreeSlot* next;
+} YkGcFreeSlot;
+
+typedef struct YkGcSlabBlock {
+    struct YkGcSlabBlock* next;
+    struct YkGcSlabBlock* prev;
+    YkGcFreeSlot* free_head;
+    uint32_t class_idx;
+    uint32_t slot_size;
+    uint32_t slot_count;
+    uint32_t live_count;
+    uint32_t bump_idx;
+    uint32_t pad;
     uint8_t data[1];
-} YkGcArena;
+} YkGcSlabBlock;
+
+typedef struct YkGcLargeBlock {
+    struct YkGcLargeBlock* next;
+    size_t payload_size;
+    uint8_t data[1];
+} YkGcLargeBlock;
 
 typedef struct YkExplicitRoot {
     void* obj;
@@ -64,12 +83,26 @@ struct YkSpace {
     YkPanicHookFn panic_hook;
     void* panic_hook_user_data;
 
-    /* GC 骨架：本空间内存块与分配对象链表 */
-    YkGcArena* gc_arenas;
+    /* 非移动标记-清除 GC 与分档块分配器状态 */
+    YkGcSlabBlock* gc_partial_slabs[YKRT_GC_NUM_SIZE_CLASSES];
+    YkGcSlabBlock* gc_full_slabs[YKRT_GC_NUM_SIZE_CLASSES];
+    YkGcLargeBlock* gc_large_blocks;
     YkObjHeader* gc_objects;
+    YkObjHeader** gc_mark_stack;
+    size_t gc_mark_cap;
+    size_t gc_mark_top;
     YkExplicitRoot* explicit_roots;
     uint32_t explicit_root_count;
     uint32_t explicit_root_cap;
+    size_t gc_live_objects;
+    size_t gc_live_bytes;
+    size_t gc_total_alloc_bytes;
+    size_t gc_total_freed_bytes;
+    size_t gc_count;
+    size_t gc_threshold_bytes;
+    size_t gc_heap_blocks_bytes;
+    int gc_stress;
+    int in_finalizer;
 };
 
 #define YKRT_GC_MARK_MASK ((uintptr_t)0x3u)
@@ -89,7 +122,9 @@ static inline void ykrt_obj_set_mark(YkObjHeader* hdr, uint8_t mark) {
     }
 }
 
+void ykrt_gc_init_space(YkSpace* space);
 void ykrt_gc_destroy_space(YkSpace* space);
+void ykrt_scan_vm_roots(YkSpace* space, YkRootVisitFn visitor, void* ctx);
 
 #ifdef __cplusplus
 }
