@@ -1,0 +1,7 @@
+c1=alpha:6 clamped=0,42 inc=8 after=alpha:8
+c2=beta:16
+plain same=true diff=true eqSame=true eqDiff=false pv=11
+plainStr=PlainBox@21b965f4 hashEq=true
+ce eq=true neq=true refSame=false s=CustomEq(7,a)
+user eq=true neq=false u2=User(id=1, name=Lin) comp=1,Lin len=3
+side=1 pos0=Pos(x=1, y=2) pos1=Pos(x=99, y=4)

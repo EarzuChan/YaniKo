@@ -1,0 +1,98 @@
+interface Named {
+    val label: String
+}
+
+class Counter(start: Int, val tag: String) : Named {
+    override val label: String
+        get() = "$tag:$count"
+
+    var count: Int = start
+        private set
+
+    var clamped: Int = 0
+        get() = field
+        set(v) {
+            field = if (v < 0) 0 else v
+        }
+
+    init {
+        count += 1
+    }
+
+    constructor(tag: String) : this(10, tag) {
+        count += 5
+    }
+
+    fun inc(delta: Int): Int {
+        count += delta
+        return count
+    }
+}
+
+class PlainBox(var v: Int)
+
+class CustomEq(val k: Int, val note: String) {
+    fun equals(other: CustomEq): Boolean = k == other.k
+    fun hashCode(): Int = k * 13
+    fun toString(): String = "CustomEq($k,$note)"
+}
+
+data class User(val id: Int, var name: String) {
+    var cachedLen: Int = 0
+    init {
+        cachedLen = name.length
+    }
+}
+
+data struct Pos(var x: Int, var y: Int)
+
+struct BoxHolder(initPos: Pos) {
+    var inner: Pos = initPos
+        get() = field
+        set(value) {
+            field = value
+        }
+}
+
+var sideEval = 0
+fun pickIdx(i: Int): Int {
+    sideEval += 1
+    return i
+}
+
+fun bumpExternal(b: PlainBox) {
+    b.v += 10
+}
+
+fun main() {
+    val c1 = Counter(5, "alpha")
+    val c2 = Counter("beta")
+    c1.clamped = -7
+    val c1a = c1.clamped
+    c1.clamped = 42
+    println("c1=${c1.label} clamped=${c1a},${c1.clamped} inc=${c1.inc(2)} after=${c1.label}")
+    println("c2=${c2.label}")
+
+    val p1 = PlainBox(1)
+    val p2 = PlainBox(1)
+    val p1Alias = p1
+    bumpExternal(p1)
+    PlainBox(9).v = 10
+    println("plain same=${p1 === p1Alias} diff=${p1 !== p2} eqSame=${p1 == p1Alias} eqDiff=${p1 == p2} pv=${p1.v}")
+    println("plainStr=${p1.toString()} hashEq=${p1.hashCode() == p1Alias.hashCode()}")
+
+    val ce1 = CustomEq(7, "a")
+    val ce2 = CustomEq(7, "b")
+    val ce3 = CustomEq(8, "a")
+    println("ce eq=${ce1 == ce2} neq=${ce1 != ce3} refSame=${ce1 === ce2} s=${ce1}")
+
+    val u1 = User(1, "Ada")
+    val u2 = u1.copy(name = "Lin")
+    val u3 = User(1, "Ada")
+    val (uid, uname) = u2
+    println("user eq=${u1 == u3} neq=${u1 == u2} u2=${u2} comp=$uid,$uname len=${u1.cachedLen}")
+
+    var arr = inlineArrayOf(BoxHolder(Pos(1, 2)), BoxHolder(Pos(3, 4)))
+    arr[pickIdx(1)].inner.x = 99
+    println("side=$sideEval pos0=${arr[0].inner} pos1=${arr[1].inner}")
+}

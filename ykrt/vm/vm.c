@@ -28,6 +28,7 @@ typedef struct YkVmLoadedModule {
     uint8_t* global_agg_mem;
     YkString** const_strings;
     YkNativeFn* natives;
+    YkSingletonSlot* singletons;
 } YkVmLoadedModule;
 
 #define YKVM_FRAME_CHUNK_CAP 64u
@@ -38,6 +39,7 @@ typedef struct YkVmExecFrame {
     const YkVmModule* module;
     const YkVmFunction* fn;
     YkVmLoadedModule* loaded_mod;
+    YkSingletonSlot* init_singleton_slot;
     uint32_t pc;
     size_t fp;
     size_t agg_base;
@@ -57,7 +59,7 @@ typedef struct YkVmFrameChunk {
 } YkVmFrameChunk;
 
 typedef struct YkVmSpaceState {
-    YkVmLoadedModule* modules;
+    YkVmLoadedModule** modules;
     uint32_t module_count;
     uint32_t module_cap;
     YkVmValue* reg_stack;
@@ -82,6 +84,10 @@ static size_t align_up_sz(size_t v, size_t a) {
 
 static int is_agg_kind(YkTypeKind k) {
     return k == YK_TYPE_STRUCT || k == YK_TYPE_ARRAY || k == YK_TYPE_RANGE;
+}
+
+static int is_ref_kind(YkTypeKind k) {
+    return k == YK_TYPE_STRING || k == YK_TYPE_CLASS || k == YK_TYPE_INTERFACE || k == YK_TYPE_ANYREF;
 }
 
 static int32_t lookup_line(const YkVmFunction* fn, uint32_t pc) {
@@ -160,6 +166,7 @@ static void write_mem_val(void* dst, uint8_t subop, YkVmValue val, uint32_t agg_
         memcpy(dst, &val.u64, 8u);
         break;
     case YK_STY_STR:
+    case YK_STY_REF:
         memcpy(dst, &val.ptr, sizeof(void*));
         break;
     case YK_STY_AGG:
@@ -197,6 +204,7 @@ static YkVmValue read_mem_val(const void* src, uint8_t subop) {
         memcpy(&v.u64, src, 8u);
         break;
     case YK_STY_STR:
+    case YK_STY_REF:
         memcpy(&v.ptr, src, sizeof(void*));
         break;
     default:
@@ -233,6 +241,10 @@ static uint8_t subtype_from_type_kind(YkTypeKind k) {
         return YK_STY_CHAR;
     case YK_TYPE_STRING:
         return YK_STY_STR;
+    case YK_TYPE_CLASS:
+    case YK_TYPE_INTERFACE:
+    case YK_TYPE_ANYREF:
+        return YK_STY_REF;
     case YK_TYPE_STRUCT:
     case YK_TYPE_ARRAY:
     case YK_TYPE_RANGE:
@@ -383,6 +395,7 @@ static YkVmExecFrame* push_vm_frame(YkSpace* space, YkVmSpaceState* st, YkVmLoad
     ef->module = mod;
     ef->fn = fn;
     ef->loaded_mod = lm;
+    ef->init_singleton_slot = NULL;
     ef->pc = 0u;
     ef->fp = fp;
     ef->agg_base = agg_base;
@@ -1359,6 +1372,260 @@ static YkVmValue run_vm_loop(YkSpace* space, YkVmSpaceState* st, YkVmExecFrame* 
             ++pc;
             break;
         }
+        case YK_OP_CLASS_ALLOC: {
+            ef->yk_frame.line = lookup_line(fn, pc);
+            uint32_t tidx = yk_insn_u32(insn);
+            const YkTypeDesc* ctd = &mod->types[tidx].desc;
+            size_t hsz = (ctd->heap_size > 0u) ? ctd->heap_size : 24u;
+            regs[a].ptr = yk_alloc(space, ctd, hsz);
+            ++pc;
+            break;
+        }
+        case YK_OP_CLASS_FIELD_GET: {
+            uint32_t sty = fn->local_type_indices[b];
+            const YkVmStructField* fld = &mod->types[sty].fields[c];
+            const uint8_t* src = (const uint8_t*)regs[b].ptr + fld->offset;
+            if (subop == YK_STY_AGG) {
+                uint32_t fsz = mod->types[fld->type_idx].desc.size;
+                if (fsz > 0) {
+                    memcpy(st->agg_stack + regs[a].u64, src, fsz);
+                }
+            } else {
+                regs[a] = read_mem_val(src, subop);
+            }
+            ++pc;
+            break;
+        }
+        case YK_OP_CLASS_FIELD_SET: {
+            uint32_t sty = fn->local_type_indices[a];
+            const YkVmStructField* fld = &mod->types[sty].fields[c];
+            uint8_t* dst = (uint8_t*)regs[a].ptr + fld->offset;
+            uint32_t fsz = mod->types[fld->type_idx].desc.size;
+            write_mem_val(dst, subop, regs[b], fsz, st->agg_stack);
+            ++pc;
+            break;
+        }
+        case YK_OP_GET_SINGLETON: {
+            ef->yk_frame.line = lookup_line(fn, pc);
+            uint32_t sidx = yk_insn_u32(insn);
+            YkSingletonSlot* sslot = &lm->singletons[sidx];
+            if (sslot->state == YK_SINGLETON_READY) {
+                regs[a].ptr = sslot->instance;
+                ++pc;
+                break;
+            }
+            if (sslot->state == YK_SINGLETON_FAILED || sslot->state == YK_SINGLETON_INITIALIZING) {
+                ykrt_singleton_panic_state(space, sslot);
+            }
+            uint32_t init_idx = mod->singletons[sidx].init_func_idx;
+            const YkVmFunction* callee = &mod->funcs[init_idx];
+            size_t next_fp = ef->callee_top;
+            size_t next_agg_base = ef->next_agg_base;
+            size_t need_regs = next_fp + (size_t)callee->reg_count;
+            size_t need_agg = next_agg_base + callee->agg_frame_size;
+            if (!ensure_reg_stack(st, need_regs) || !ensure_agg_stack(st, need_agg)) {
+                yk_panic(space, "VM stack overflow");
+            }
+            if (callee->reg_count > 0) {
+                memset(&st->reg_stack[next_fp], 0, sizeof(YkVmValue) * (size_t)callee->reg_count);
+            }
+            if (callee->agg_frame_size > 0) {
+                memset(st->agg_stack + next_agg_base, 0, callee->agg_frame_size);
+                for (uint16_t ri = 0; ri < callee->reg_count; ++ri) {
+                    const YkTypeDesc* td = &mod->types[callee->local_type_indices[ri]].desc;
+                    if (is_agg_kind(td->kind) && !(ri == 0 && callee->first_param_mut_ref)) {
+                        st->reg_stack[next_fp + ri].u64 = (uint64_t)(next_agg_base + callee->reg_agg_offsets[ri]);
+                    }
+                }
+            }
+            ykrt_singleton_push_init(space, sslot);
+            ef->pc = pc + 1u;
+            ef = push_vm_frame(space, st, lm, init_idx, next_fp, next_agg_base, ef->callee_top, ef->next_agg_base, a, 0, 0u);
+            ef->init_singleton_slot = sslot;
+            mod = ef->module;
+            fn = ef->fn;
+            fp = ef->fp;
+            pc = 0u;
+            break;
+        }
+        case YK_OP_REF_EQ:
+            regs[a].u64 = 0;
+            regs[a].b = (uint8_t)(regs[b].ptr == regs[c].ptr);
+            ++pc;
+            break;
+        case YK_OP_REF_NE:
+            regs[a].u64 = 0;
+            regs[a].b = (uint8_t)(regs[b].ptr != regs[c].ptr);
+            ++pc;
+            break;
+        case YK_OP_DEFAULT_TO_STR:
+            ef->yk_frame.line = lookup_line(fn, pc);
+            regs[a].ptr = yk_default_to_string(space, regs[b].ptr);
+            ++pc;
+            break;
+        case YK_OP_OBJ_ID_HASH:
+            regs[a].u64 = 0;
+            regs[a].i32 = yk_object_identity_hash(space, regs[b].ptr);
+            ++pc;
+            break;
+        case YK_OP_ANY_TO_STR: {
+            ef->yk_frame.line = lookup_line(fn, pc);
+            void* obj = regs[b].ptr;
+            const YkTypeDesc* td = (obj != NULL) ? ykrt_obj_type_desc((const YkObjHeader*)obj) : NULL;
+            const YkVTableEntry* entry = (obj != NULL) ? yk_vtable_lookup((const YkObjHeader*)obj, YK_VSLOT_TO_STRING) : NULL;
+            if (entry != NULL && entry->aot_fn != NULL) {
+                YkString* res_str = NULL;
+                entry->aot_fn(space, &obj, &res_str);
+                regs[a].ptr = res_str;
+                ++pc;
+            } else if (entry != NULL && entry->vm_func_idx != UINT32_MAX && td != NULL && td->vm_module != NULL) {
+                YkVmLoadedModule* target_lm = (YkVmLoadedModule*)td->vm_module;
+                const YkVmModule* target_mod = target_lm->module;
+                const YkVmFunction* callee = &target_mod->funcs[entry->vm_func_idx];
+                size_t next_fp = ef->callee_top;
+                size_t next_agg_base = ef->next_agg_base;
+                if (!ensure_reg_stack(st, next_fp + (size_t)callee->reg_count) || !ensure_agg_stack(st, next_agg_base + callee->agg_frame_size)) {
+                    yk_panic(space, "VM stack overflow");
+                }
+                if (callee->reg_count > 0) {
+                    memset(&st->reg_stack[next_fp], 0, sizeof(YkVmValue) * (size_t)callee->reg_count);
+                }
+                if (callee->agg_frame_size > 0) {
+                    memset(st->agg_stack + next_agg_base, 0, callee->agg_frame_size);
+                    for (uint16_t ri = 0; ri < callee->reg_count; ++ri) {
+                        const YkTypeDesc* ltd = &target_mod->types[callee->local_type_indices[ri]].desc;
+                        if (is_agg_kind(ltd->kind)) {
+                            st->reg_stack[next_fp + ri].u64 = (uint64_t)(next_agg_base + callee->reg_agg_offsets[ri]);
+                        }
+                    }
+                }
+                st->reg_stack[next_fp].ptr = obj;
+                ef->pc = pc + 1u;
+                ef = push_vm_frame(space, st, target_lm, entry->vm_func_idx, next_fp, next_agg_base, ef->callee_top, ef->next_agg_base, a, 0, 0u);
+                lm = ef->loaded_mod;
+                mod = ef->module;
+                fn = ef->fn;
+                fp = ef->fp;
+                pc = 0u;
+            } else {
+                regs[a].ptr = yk_default_to_string(space, obj);
+                ++pc;
+            }
+            break;
+        }
+        case YK_OP_ANY_HASH: {
+            ef->yk_frame.line = lookup_line(fn, pc);
+            void* obj = regs[b].ptr;
+            const YkTypeDesc* td = (obj != NULL) ? ykrt_obj_type_desc((const YkObjHeader*)obj) : NULL;
+            const YkVTableEntry* entry = (obj != NULL) ? yk_vtable_lookup((const YkObjHeader*)obj, YK_VSLOT_HASH_CODE) : NULL;
+            if (entry != NULL && entry->aot_fn != NULL) {
+                int32_t res_h = 0;
+                entry->aot_fn(space, &obj, &res_h);
+                regs[a].u64 = 0;
+                regs[a].i32 = res_h;
+                ++pc;
+            } else if (entry != NULL && entry->vm_func_idx != UINT32_MAX && td != NULL && td->vm_module != NULL) {
+                YkVmLoadedModule* target_lm = (YkVmLoadedModule*)td->vm_module;
+                const YkVmModule* target_mod = target_lm->module;
+                const YkVmFunction* callee = &target_mod->funcs[entry->vm_func_idx];
+                size_t next_fp = ef->callee_top;
+                size_t next_agg_base = ef->next_agg_base;
+                if (!ensure_reg_stack(st, next_fp + (size_t)callee->reg_count) || !ensure_agg_stack(st, next_agg_base + callee->agg_frame_size)) {
+                    yk_panic(space, "VM stack overflow");
+                }
+                if (callee->reg_count > 0) {
+                    memset(&st->reg_stack[next_fp], 0, sizeof(YkVmValue) * (size_t)callee->reg_count);
+                }
+                if (callee->agg_frame_size > 0) {
+                    memset(st->agg_stack + next_agg_base, 0, callee->agg_frame_size);
+                    for (uint16_t ri = 0; ri < callee->reg_count; ++ri) {
+                        const YkTypeDesc* ltd = &target_mod->types[callee->local_type_indices[ri]].desc;
+                        if (is_agg_kind(ltd->kind)) {
+                            st->reg_stack[next_fp + ri].u64 = (uint64_t)(next_agg_base + callee->reg_agg_offsets[ri]);
+                        }
+                    }
+                }
+                st->reg_stack[next_fp].ptr = obj;
+                ef->pc = pc + 1u;
+                ef = push_vm_frame(space, st, target_lm, entry->vm_func_idx, next_fp, next_agg_base, ef->callee_top, ef->next_agg_base, a, 0, 0u);
+                lm = ef->loaded_mod;
+                mod = ef->module;
+                fn = ef->fn;
+                fp = ef->fp;
+                pc = 0u;
+            } else {
+                regs[a].u64 = 0;
+                regs[a].i32 = yk_object_identity_hash(space, obj);
+                ++pc;
+            }
+            break;
+        }
+        case YK_OP_ANY_EQ: {
+            ef->yk_frame.line = lookup_line(fn, pc);
+            void* oa = regs[b].ptr;
+            void* ob = regs[c].ptr;
+            if (oa == NULL || ob == NULL) {
+                regs[a].u64 = 0;
+                regs[a].b = (uint8_t)(oa == ob);
+                ++pc;
+                break;
+            }
+            const YkTypeDesc* ta = ykrt_obj_type_desc((const YkObjHeader*)oa);
+            const YkTypeDesc* tb = ykrt_obj_type_desc((const YkObjHeader*)ob);
+            if (ta == NULL || tb == NULL || ta->type_id != tb->type_id) {
+                regs[a].u64 = 0;
+                regs[a].b = 0u;
+                ++pc;
+                break;
+            }
+            const YkVTableEntry* entry = yk_vtable_lookup((const YkObjHeader*)oa, YK_VSLOT_EQUALS);
+            if (entry != NULL && entry->aot_fn != NULL) {
+                struct {
+                    void* a;
+                    void* b;
+                } eq_args = {oa, ob};
+                uint8_t eq_res = 0u;
+                entry->aot_fn(space, &eq_args, &eq_res);
+                regs[a].u64 = 0;
+                regs[a].b = eq_res;
+                ++pc;
+            } else if (entry != NULL && entry->vm_func_idx != UINT32_MAX && ta->vm_module != NULL) {
+                YkVmLoadedModule* target_lm = (YkVmLoadedModule*)ta->vm_module;
+                const YkVmModule* target_mod = target_lm->module;
+                const YkVmFunction* callee = &target_mod->funcs[entry->vm_func_idx];
+                size_t next_fp = ef->callee_top;
+                size_t next_agg_base = ef->next_agg_base;
+                if (!ensure_reg_stack(st, next_fp + (size_t)callee->reg_count) || !ensure_agg_stack(st, next_agg_base + callee->agg_frame_size)) {
+                    yk_panic(space, "VM stack overflow");
+                }
+                if (callee->reg_count > 0) {
+                    memset(&st->reg_stack[next_fp], 0, sizeof(YkVmValue) * (size_t)callee->reg_count);
+                }
+                if (callee->agg_frame_size > 0) {
+                    memset(st->agg_stack + next_agg_base, 0, callee->agg_frame_size);
+                    for (uint16_t ri = 0; ri < callee->reg_count; ++ri) {
+                        const YkTypeDesc* ltd = &target_mod->types[callee->local_type_indices[ri]].desc;
+                        if (is_agg_kind(ltd->kind)) {
+                            st->reg_stack[next_fp + ri].u64 = (uint64_t)(next_agg_base + callee->reg_agg_offsets[ri]);
+                        }
+                    }
+                }
+                st->reg_stack[next_fp].ptr = oa;
+                st->reg_stack[next_fp + 1u].ptr = ob;
+                ef->pc = pc + 1u;
+                ef = push_vm_frame(space, st, target_lm, entry->vm_func_idx, next_fp, next_agg_base, ef->callee_top, ef->next_agg_base, a, 0, 0u);
+                lm = ef->loaded_mod;
+                mod = ef->module;
+                fn = ef->fn;
+                fp = ef->fp;
+                pc = 0u;
+            } else {
+                regs[a].u64 = 0;
+                regs[a].b = (uint8_t)(oa == ob);
+                ++pc;
+            }
+            break;
+        }
         case YK_OP_BOUNDS_CHECK: {
             ef->yk_frame.line = lookup_line(fn, pc);
             yk_bounds_check(space, regs[a].i32, yk_insn_u32(insn));
@@ -1680,6 +1947,60 @@ static YkVmValue run_vm_loop(YkSpace* space, YkVmSpaceState* st, YkVmExecFrame* 
             pc = 0u;
             break;
         }
+        case YK_OP_VCALL: {
+            ef->yk_frame.line = lookup_line(fn, pc);
+            uint8_t argc = subop;
+            void* recv = st->reg_stack[fp + b].ptr;
+            uint64_t slot_hash = st->reg_stack[fp + c].u64;
+            const YkTypeDesc* td = (recv != NULL) ? ykrt_obj_type_desc((const YkObjHeader*)recv) : NULL;
+            const YkVTableEntry* entry = yk_vtable_lookup((const YkObjHeader*)recv, slot_hash);
+            if (entry == NULL || entry->vm_func_idx == UINT32_MAX || td == NULL || td->vm_module == NULL) {
+                yk_panic(space, "missing virtual dispatch target");
+            }
+            YkVmLoadedModule* target_lm = (YkVmLoadedModule*)td->vm_module;
+            const YkVmModule* target_mod = target_lm->module;
+            const YkVmFunction* callee = &target_mod->funcs[entry->vm_func_idx];
+            size_t next_fp = ef->callee_top;
+            size_t next_agg_base = ef->next_agg_base;
+            size_t need_regs = next_fp + (size_t)callee->reg_count;
+            size_t need_agg = next_agg_base + callee->agg_frame_size;
+            if (!ensure_reg_stack(st, need_regs) || !ensure_agg_stack(st, need_agg)) {
+                yk_panic(space, "VM stack overflow");
+            }
+            if (callee->reg_count > 0) {
+                memset(&st->reg_stack[next_fp], 0, sizeof(YkVmValue) * (size_t)callee->reg_count);
+            }
+            if (callee->agg_frame_size > 0) {
+                memset(st->agg_stack + next_agg_base, 0, callee->agg_frame_size);
+                for (uint16_t ri = 0; ri < callee->reg_count; ++ri) {
+                    const YkTypeDesc* ltd = &target_mod->types[callee->local_type_indices[ri]].desc;
+                    if (is_agg_kind(ltd->kind)) {
+                        st->reg_stack[next_fp + ri].u64 = (uint64_t)(next_agg_base + callee->reg_agg_offsets[ri]);
+                    }
+                }
+            }
+            for (uint16_t pi = 0; pi < argc && pi < callee->param_count; ++pi) {
+                const YkTypeDesc* ptd = &target_mod->types[callee->local_type_indices[pi]].desc;
+                if (is_agg_kind(ptd->kind)) {
+                    if (ptd->size > 0) {
+                        memcpy(st->agg_stack + st->reg_stack[next_fp + pi].u64, st->agg_stack + st->reg_stack[fp + b + pi].u64, ptd->size);
+                    }
+                } else {
+                    st->reg_stack[next_fp + pi] = st->reg_stack[fp + b + pi];
+                }
+            }
+            const YkTypeDesc* rtd = &target_mod->types[callee->ret_type_idx].desc;
+            int callee_ret_agg = is_agg_kind(rtd->kind);
+            size_t callee_ret_off = callee_ret_agg ? (size_t)st->reg_stack[fp + a].u64 : 0u;
+            ef->pc = pc + 1u;
+            ef = push_vm_frame(space, st, target_lm, entry->vm_func_idx, next_fp, next_agg_base, ef->callee_top, ef->next_agg_base, a, callee_ret_agg, callee_ret_off);
+            lm = ef->loaded_mod;
+            mod = ef->module;
+            fn = ef->fn;
+            fp = ef->fp;
+            pc = 0u;
+            break;
+        }
         case YK_OP_RET: {
             YkVmValue ret_val = {0};
             if (ef->has_ret_agg) {
@@ -1689,6 +2010,9 @@ static YkVmValue run_vm_loop(YkSpace* space, YkVmSpaceState* st, YkVmExecFrame* 
                 }
             } else {
                 ret_val = regs[a];
+            }
+            if (ef->init_singleton_slot != NULL) {
+                ykrt_singleton_finish_init(space, ef->init_singleton_slot, ret_val.ptr);
             }
             YkVmExecFrame* prev = ef->prev;
             st->reg_top = ef->saved_reg_top;
@@ -1712,6 +2036,9 @@ static YkVmValue run_vm_loop(YkSpace* space, YkVmSpaceState* st, YkVmExecFrame* 
         }
         case YK_OP_RET_VOID: {
             YkVmValue ret_val = {0};
+            if (ef->init_singleton_slot != NULL) {
+                ykrt_singleton_finish_init(space, ef->init_singleton_slot, NULL);
+            }
             YkVmExecFrame* prev = ef->prev;
             st->reg_top = ef->saved_reg_top;
             st->agg_top = ef->saved_agg_top;
@@ -1749,20 +2076,25 @@ static void vm_scan_roots(void* vm_state, YkRootVisitFn visitor, void* ctx) {
     }
 
     for (uint32_t mi = 0; mi < st->module_count; ++mi) {
-        YkVmLoadedModule* lm = &st->modules[mi];
-        const YkVmModule* mod = lm->module;
-        if (mod == NULL) {
+        YkVmLoadedModule* lm = st->modules[mi];
+        if (lm == NULL || lm->module == NULL) {
             continue;
         }
+        const YkVmModule* mod = lm->module;
         for (uint32_t ci = 0; ci < mod->const_count; ++ci) {
             if (mod->consts[ci].kind == 1 && lm->const_strings != NULL && lm->const_strings[ci] != NULL) {
                 visitor(ctx, lm->const_strings[ci]);
             }
         }
+        for (uint32_t si = 0; si < mod->singleton_count; ++si) {
+            if (lm->singletons != NULL) {
+                visitor(ctx, lm->singletons[si].instance);
+            }
+        }
         for (uint32_t gi = 0; gi < mod->global_count; ++gi) {
             uint32_t tidx = mod->global_type_indices[gi];
             const YkTypeDesc* td = &mod->types[tidx].desc;
-            if (td->kind == YK_TYPE_STRING) {
+            if (is_ref_kind(td->kind)) {
                 visitor(ctx, lm->globals[gi].ptr);
             } else if (td->ref_offset_count > 0 && lm->global_agg_mem != NULL) {
                 const uint8_t* base = lm->global_agg_mem + mod->global_agg_offsets[gi];
@@ -1782,7 +2114,7 @@ static void vm_scan_roots(void* vm_state, YkRootVisitFn visitor, void* ctx) {
         for (uint16_t ri = 0; ri < fn->reg_count; ++ri) {
             uint32_t tidx = fn->local_type_indices[ri];
             const YkTypeDesc* td = &mod->types[tidx].desc;
-            if (td->kind == YK_TYPE_STRING) {
+            if (is_ref_kind(td->kind)) {
                 visitor(ctx, st->reg_stack[ef->fp + ri].ptr);
             } else if (td->ref_offset_count > 0 && !(ri == 0 && fn->first_param_mut_ref)) {
                 const uint8_t* base = st->agg_stack + st->reg_stack[ef->fp + ri].u64;
@@ -1797,17 +2129,26 @@ static void vm_scan_roots(void* vm_state, YkRootVisitFn visitor, void* ctx) {
     }
 }
 
+static void vm_free_loaded_module(YkVmLoadedModule* lm) {
+    if (lm == NULL) {
+        return;
+    }
+    ykvm_free_module(lm->module);
+    free(lm->globals);
+    free(lm->global_agg_mem);
+    free(lm->const_strings);
+    free(lm->natives);
+    free(lm->singletons);
+    free(lm);
+}
+
 static void vm_destroy_space(void* vm_state) {
     YkVmSpaceState* st = (YkVmSpaceState*)vm_state;
     if (st == NULL) {
         return;
     }
     for (uint32_t i = 0; i < st->module_count; ++i) {
-        ykvm_free_module(st->modules[i].module);
-        free(st->modules[i].globals);
-        free(st->modules[i].global_agg_mem);
-        free(st->modules[i].const_strings);
-        free(st->modules[i].natives);
+        vm_free_loaded_module(st->modules[i]);
     }
     free(st->modules);
     for (uint32_t i = 0; i < st->frame_chunk_count; ++i) {
@@ -1889,7 +2230,7 @@ static YkStatus vm_load_bytecode(YkSpace* space, void** vm_state_slot, const uin
 
     if (st->module_count >= st->module_cap) {
         uint32_t new_cap = st->module_cap == 0 ? 4u : st->module_cap * 2u;
-        YkVmLoadedModule* grown = (YkVmLoadedModule*)realloc(st->modules, sizeof(YkVmLoadedModule) * new_cap);
+        YkVmLoadedModule** grown = (YkVmLoadedModule**)realloc(st->modules, sizeof(YkVmLoadedModule*) * new_cap);
         if (grown == NULL) {
             free(natives);
             ykvm_free_module(mod);
@@ -1900,10 +2241,18 @@ static YkStatus vm_load_bytecode(YkSpace* space, void** vm_state_slot, const uin
         st->module_cap = new_cap;
     }
 
+    YkVmLoadedModule* lm = (YkVmLoadedModule*)calloc(1, sizeof(YkVmLoadedModule));
+    if (lm == NULL) {
+        free(natives);
+        ykvm_free_module(mod);
+        return YK_ERR_OOM;
+    }
+
     YkVmValue* globals = NULL;
     if (mod->global_count > 0) {
         globals = (YkVmValue*)calloc(mod->global_count, sizeof(YkVmValue));
         if (globals == NULL) {
+            free(lm);
             free(natives);
             ykvm_free_module(mod);
             return YK_ERR_OOM;
@@ -1914,6 +2263,7 @@ static YkStatus vm_load_bytecode(YkSpace* space, void** vm_state_slot, const uin
         global_agg_mem = (uint8_t*)calloc(1, mod->global_agg_size);
         if (global_agg_mem == NULL) {
             free(globals);
+            free(lm);
             free(natives);
             ykvm_free_module(mod);
             return YK_ERR_OOM;
@@ -1925,20 +2275,45 @@ static YkStatus vm_load_bytecode(YkSpace* space, void** vm_state_slot, const uin
         if (const_strings == NULL) {
             free(global_agg_mem);
             free(globals);
+            free(lm);
             free(natives);
             ykvm_free_module(mod);
             return YK_ERR_OOM;
         }
     }
+    YkSingletonSlot* singletons = NULL;
+    if (mod->singleton_count > 0) {
+        singletons = (YkSingletonSlot*)calloc(mod->singleton_count, sizeof(YkSingletonSlot));
+        if (singletons == NULL) {
+            free(const_strings);
+            free(global_agg_mem);
+            free(globals);
+            free(lm);
+            free(natives);
+            ykvm_free_module(mod);
+            return YK_ERR_OOM;
+        }
+        for (uint32_t si = 0; si < mod->singleton_count; ++si) {
+            singletons[si].name = mod->singletons[si].name;
+            singletons[si].state = YK_SINGLETON_UNINIT;
+        }
+    }
+
+    lm->module = mod;
+    lm->globals = globals;
+    lm->global_agg_mem = global_agg_mem;
+    lm->const_strings = const_strings;
+    lm->natives = natives;
+    lm->singletons = singletons;
+
+    for (uint32_t ti = 0; ti < mod->type_count; ++ti) {
+        mod->types[ti].desc.vm_module = lm;
+    }
 
     uint32_t slot = st->module_count;
     for (uint32_t i = 0; i < st->module_count; ++i) {
-        if (strcmp(st->modules[i].module->name, mod->name) == 0) {
-            ykvm_free_module(st->modules[i].module);
-            free(st->modules[i].globals);
-            free(st->modules[i].global_agg_mem);
-            free(st->modules[i].const_strings);
-            free(st->modules[i].natives);
+        if (strcmp(st->modules[i]->module->name, mod->name) == 0) {
+            vm_free_loaded_module(st->modules[i]);
             slot = i;
             break;
         }
@@ -1946,11 +2321,7 @@ static YkStatus vm_load_bytecode(YkSpace* space, void** vm_state_slot, const uin
     if (slot == st->module_count) {
         ++st->module_count;
     }
-    st->modules[slot].module = mod;
-    st->modules[slot].globals = globals;
-    st->modules[slot].global_agg_mem = global_agg_mem;
-    st->modules[slot].const_strings = const_strings;
-    st->modules[slot].natives = natives;
+    st->modules[slot] = lm;
 
     for (uint32_t ci = 0; ci < mod->const_count; ++ci) {
         if (mod->consts[ci].kind == 1) {
@@ -1963,7 +2334,7 @@ static YkStatus vm_load_bytecode(YkSpace* space, void** vm_state_slot, const uin
     }
 
     if (mod->init_func_index >= 0) {
-        return invoke_vm_entry(space, st, &st->modules[slot], (uint32_t)mod->init_func_index, NULL, NULL, NULL);
+        return invoke_vm_entry(space, st, lm, (uint32_t)mod->init_func_index, NULL, NULL, NULL);
     }
 
     return YK_OK;
@@ -2044,8 +2415,8 @@ static YkStatus vm_call_main(YkSpace* space, void* vm_state, const char* module_
     }
     YkVmLoadedModule* lm = NULL;
     for (uint32_t i = 0; i < st->module_count; ++i) {
-        if (strcmp(st->modules[i].module->name, module_name) == 0) {
-            lm = &st->modules[i];
+        if (strcmp(st->modules[i]->module->name, module_name) == 0) {
+            lm = st->modules[i];
             break;
         }
     }
@@ -2068,8 +2439,8 @@ static YkStatus vm_call_func(YkSpace* space, void* vm_state, const char* module_
     }
     YkVmLoadedModule* lm = NULL;
     for (uint32_t i = 0; i < st->module_count; ++i) {
-        if (strcmp(st->modules[i].module->name, module_name) == 0) {
-            lm = &st->modules[i];
+        if (strcmp(st->modules[i]->module->name, module_name) == 0) {
+            lm = st->modules[i];
             break;
         }
     }

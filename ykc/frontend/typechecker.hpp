@@ -64,14 +64,18 @@ private:
         bool isNative = false;
         std::string nativeName;
         bool isMutating = false;
+        bool isOverride = false;
         bool isOperator = false;
         bool isInfix = false;
         bool isStructMethod = false;
+        bool isClassMethod = false;
         bool isCtor = false;
+        bool isSingletonInit = false;
         TypeId ownerStructType = INVALID_TYPE_ID;
         std::vector<std::string> paramNames;
         std::vector<TypeId> paramTypes;
         std::vector<const AstExpr*> paramDefaults;
+        size_t captureTailCount = 0;
         TypeId returnType = INVALID_TYPE_ID;
         bool returnTypeKnown = false;
         bool checking = false;
@@ -79,22 +83,83 @@ private:
         const AstFuncDecl* astDecl = nullptr;
     };
 
+    struct PropMeta {
+        std::string name;
+        SourceLoc loc;
+        AstVisibility visibility = AstVisibility::Internal;
+        AstVisibility setterVisibility = AstVisibility::Internal;
+        bool isVal = true;
+        bool isOverride = false;
+        bool hasBackingField = true;
+        uint32_t physicalFieldIndex = INVALID_LIR_ID;
+        TypeId type = INVALID_TYPE_ID;
+        bool hasCustomGetter = false;
+        bool hasCustomSetter = false;
+        uint32_t getterFuncId = INVALID_LIR_ID;
+        uint32_t setterFuncId = INVALID_LIR_ID;
+        const AstStructFieldDecl* astField = nullptr;
+        uint64_t slotHashGet = 0;
+        uint64_t slotHashSet = 0;
+    };
+
     struct StructMeta {
         TypeId typeId = INVALID_TYPE_ID;
-        size_t astIndex = 0;
+        const AstTypeDecl* astDecl = nullptr;
+        std::string sourceFile;
+        AstTypeDeclKind declKind = AstTypeDeclKind::Struct;
         AstVisibility visibility = AstVisibility::Internal;
         bool isData = false;
         bool hasPrimaryCtor = false;
+        bool isSingleton = false;
+        bool isNoParentAnonymous = false;
+        bool resolved = false;
+        uint32_t singletonId = INVALID_LIR_ID;
+        uint32_t singletonInitFuncId = INVALID_LIR_ID;
+        TypeId companionTypeId = INVALID_TYPE_ID;
+        TypeId outerTypeId = INVALID_TYPE_ID;
         uint32_t primaryCtorFuncId = INVALID_LIR_ID;
         std::vector<uint32_t> secondaryCtorFuncIds;
         std::unordered_map<std::string, uint32_t> fieldIndexByName;
+        std::unordered_map<std::string, PropMeta> props;
+        std::vector<std::string> propOrder;
         std::unordered_map<std::string, std::vector<uint32_t>> methodOverloads;
+        std::unordered_map<std::string, TypeId> nestedTypes;
         uint32_t equalsFuncId = INVALID_LIR_ID;
+        uint32_t anyEqualsFuncId = INVALID_LIR_ID;
         uint32_t hashCodeFuncId = INVALID_LIR_ID;
         uint32_t toStringFuncId = INVALID_LIR_ID;
         std::vector<uint32_t> componentFuncIds;
         size_t primaryParamCount = 0;
         std::vector<bool> primaryParamIsField;
+        std::vector<HirCapture> captures;
+    };
+
+    struct InterfaceMethodSig {
+        std::string name;
+        SourceLoc loc;
+        TypeId declaringInterface = INVALID_TYPE_ID;
+        std::vector<std::string> paramNames;
+        std::vector<TypeId> paramTypes;
+        TypeId returnType = INVALID_TYPE_ID;
+        uint64_t slotHash = 0;
+    };
+
+    struct InterfaceMeta {
+        TypeId typeId = INVALID_TYPE_ID;
+        const AstTypeDecl* astDecl = nullptr;
+        std::string sourceFile;
+        AstVisibility visibility = AstVisibility::Internal;
+        bool isSealed = false;
+        bool isFunInterface = false;
+        bool resolved = false;
+        TypeId companionTypeId = INVALID_TYPE_ID;
+        std::vector<TypeId> directSupers;
+        std::vector<TypeId> allSupers;
+        std::vector<InterfaceMethodSig> abstractMethods;
+        std::unordered_map<std::string, PropMeta> abstractProps;
+        std::vector<std::string> propOrder;
+        std::unordered_map<std::string, TypeId> nestedTypes;
+        std::vector<TypeId> sealedImplementors;
     };
 
     struct LocalFuncInfo {
@@ -118,6 +183,12 @@ private:
         size_t barrierScopeDepth = 0;
     };
 
+    struct ActiveLocalTypeCtx {
+        TypeId typeId = INVALID_TYPE_ID;
+        size_t barrierScopeDepth = 0;
+        std::unordered_map<uint64_t, uint32_t> outerKeyToFieldIdx;
+    };
+
     struct LoopCtx {
         uint32_t loopId = 0;
         std::string label;
@@ -126,14 +197,21 @@ private:
     struct FuncCheckState {
         std::vector<std::unordered_map<std::string, LocalBinding>> scopes;
         std::vector<std::unordered_map<std::string, std::vector<uint32_t>>> localFuncScopes;
+        std::vector<std::unordered_map<std::string, TypeId>> localTypeScopes;
         uint32_t nextLocalId = 0;
         TypeId currentReturnType = INVALID_TYPE_ID;
         TypeId currentStructType = INVALID_TYPE_ID;
+        bool inClass = false;
         bool inStructMutating = false;
         bool inStructCtorOrInit = false;
+        bool inAccessor = false;
+        uint32_t activePropFieldIdx = INVALID_LIR_ID;
+        TypeId activePropType = INVALID_TYPE_ID;
+        bool activePropHasBackingField = false;
         uint32_t ctorSelfLocalId = INVALID_LIR_ID;
         bool inGlobalInit = false;
         std::vector<ActiveLocalFuncCtx> activeLocalFuncs;
+        std::vector<ActiveLocalTypeCtx> activeLocalTypes;
         std::vector<LoopCtx> loops;
         int deferDepth = 0;
         std::vector<size_t> deferLoopBases;
@@ -142,17 +220,26 @@ private:
     void diagError(const std::string& file, const SourceLoc& loc, std::string msg);
 
     TypeId resolveTypeName(const AstTypeName& tn, const std::string& file);
+    TypeId lookupNamedType(const std::string& name) const;
+    static uint64_t computeVSlotHash(const std::string& ifaceMangleName, const std::string& name, const std::vector<TypeId>& paramTypes, const TypeTable& types);
     uint32_t parseAlignAnnotation(const std::vector<AstAnnotation>& anns, const std::string& file);
     bool evalConstExpr(const AstExpr& expr, TypeId expectedType, ConstVal& out, const std::string& file);
     bool checkNoStructCycles();
     bool dfsStructCycle(TypeId cur, std::unordered_map<TypeId, int>& state, const std::string& file, const SourceLoc& loc);
 
-    void collectAndCheckStructs(HirModule& mod);
-    void synthesizeStructSpecialMembers(StructMeta& meta, HirModule& mod);
+    void reserveAllTypes(const AstTypeDecl& decl, const std::string& file, TypeId outerTypeId, bool isLocal);
+    void collectAndCheckTypes(HirModule& mod);
+    void resolveSupertypesAndCheckInterfaces(HirModule& mod);
+    void registerTypeMembers(TypeId tid, HirModule& mod);
+    void synthesizeTypeSpecialMembers(StructMeta& meta, HirModule& mod);
+    void checkPropertyAccessors(StructMeta& meta, HirModule& mod);
+    void validateTypeInterfaceOverrides(StructMeta& meta, HirModule& mod);
     void checkGlobal(const AstGlobalVarDecl& astGlobal, uint32_t globalId, const std::string& file, HirModule& mod);
     void checkFunction(uint32_t funcId, HirModule& mod);
-    void checkStructPrimaryCtor(StructMeta& meta, HirModule& mod);
-    void checkStructSecondaryCtor(StructMeta& meta, size_t secIdx, uint32_t funcId, HirModule& mod);
+    void checkTypePrimaryCtor(StructMeta& meta, HirModule& mod);
+    void checkTypeSecondaryCtor(StructMeta& meta, size_t secIdx, uint32_t funcId, HirModule& mod);
+    void checkSingletonInit(StructMeta& meta, HirModule& mod);
+    TypeId checkLocalOrAnonType(const AstTypeDecl& decl, bool isAnonymous, TypeId expectedType);
 
     std::unique_ptr<HirExpr> checkExpr(const AstExpr& expr, TypeId expectedType, bool isStmtPosition);
     std::unique_ptr<HirExpr> checkBlock(const AstExpr& blockExpr, TypeId expectedType, bool isStmtPosition);
@@ -165,6 +252,11 @@ private:
     std::unique_ptr<HirStmt> checkLocalFuncStmt(const AstFuncDecl& decl);
     bool checkLValue(const AstExpr& expr, HirLValue& out, bool requireWritable, std::string& outErrReason);
     bool isWritableLValue(const AstExpr& expr, std::string& outErrReason);
+    bool isTypeVisibleAndDegradeAnon(TypeId& ioType, AstVisibility vis, const SourceLoc& loc, const std::string& file);
+    bool isSameOrNestedTypeAccess(TypeId ownerType) const;
+    TypeId commonReferenceType(TypeId a, TypeId b) const;
+    bool exprUsesFieldKeyword(const AstExpr* expr) const;
+    void collectAssignedFields(const AstExpr* expr, std::unordered_map<uint32_t, bool>& outAssigned, TypeId ownerType) const;
 
     int matchOverload(const std::vector<uint32_t>& candidates, const std::vector<AstCallArg>& callArgs, const std::vector<TypeId>* precheckedArgTypes, uint32_t& outMatchedId, std::vector<uint32_t>& outEvalOrderParamIdx,
                       const SourceLoc& callLoc, const std::string& funcDisplayName);
@@ -179,7 +271,7 @@ private:
     void pushScope();
     void popScope();
     bool declareLocal(const std::string& name, LocalBinding binding, const SourceLoc& loc);
-    const LocalBinding* lookupLocal(const std::string& name, bool* outCrossedLocalFunc = nullptr, uint32_t* outCapturedId = nullptr);
+    const LocalBinding* lookupLocal(const std::string& name, bool* outCrossedLocalFunc = nullptr, uint32_t* outCapturedId = nullptr, bool* outCrossedLocalType = nullptr, uint32_t* outTypeCapFieldIdx = nullptr);
     const LocalFuncInfo* lookupLocalFunc(const std::string& name) const;
     const std::vector<uint32_t>* lookupLocalFuncOverloads(const std::string& name) const;
     const GlobalInfo* lookupGlobal(const std::string& name) const;
@@ -197,10 +289,10 @@ private:
 
     AstModule m_preludeAst;
     std::vector<const AstGlobalVarDecl*> m_allGlobals;
-    std::vector<const AstStructDecl*> m_allStructs;
+    std::vector<const AstTypeDecl*> m_allTypes;
     std::vector<const AstFuncDecl*> m_allFuncs;
     std::vector<std::string> m_globalFiles;
-    std::vector<std::string> m_structFiles;
+    std::vector<std::string> m_typeFiles;
     std::vector<std::string> m_funcFiles;
 
     std::unordered_map<std::string, GlobalInfo> m_globals;
@@ -209,12 +301,16 @@ private:
     std::vector<FuncSig> m_funcSigs;
     std::vector<bool> m_funcChecked;
 
-    std::unordered_map<std::string, TypeId> m_structByName;
+    std::unordered_map<std::string, TypeId> m_typeByName;
     std::unordered_map<TypeId, StructMeta> m_structs;
-    std::vector<TypeId> m_structOrder;
+    std::unordered_map<TypeId, InterfaceMeta> m_interfaces;
+    std::vector<TypeId> m_typeOrder;
+    std::vector<TypeId> m_ifaceOrder;
+    std::vector<std::unique_ptr<AstTypeDecl>> m_ownedAnonDecls;
 
     std::vector<std::unique_ptr<LocalFuncInfo>> m_localFuncs;
     uint32_t m_nextLocalFuncId = 0;
+    uint32_t m_nextLocalTypeUniqueId = 1;
     uint32_t m_nextLoopId = 1;
 
     HirModule* m_hirMod = nullptr;

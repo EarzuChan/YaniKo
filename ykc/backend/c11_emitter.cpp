@@ -51,10 +51,15 @@ std::string sanitizeIdent(const std::string& s) {
     return out;
 }
 
+std::string cClassTag(const TypeTable& types, TypeId id) {
+    const TypeInfo& ti = types.get(id);
+    return "YkC_" + sanitizeIdent(ti.mangleName) + "_" + std::to_string(id);
+}
+
 std::string cAggregateTag(const TypeTable& types, TypeId id) {
     const TypeInfo& ti = types.get(id);
     if (ti.kind == TypeKind::Struct) {
-        return "YkS_" + sanitizeIdent(ti.name) + "_" + std::to_string(id);
+        return "YkS_" + sanitizeIdent(ti.mangleName) + "_" + std::to_string(id);
     }
     if (ti.kind == TypeKind::InlineArray) {
         return "YkA_" + std::to_string(ti.arrayLen) + "_" + std::to_string(id);
@@ -95,6 +100,11 @@ std::string cTypeName(const TypeTable& types, TypeId id) {
         return "double";
     case TypeKind::String:
         return "YkString*";
+    case TypeKind::AnyRef:
+    case TypeKind::Interface:
+        return "void*";
+    case TypeKind::Class:
+        return cClassTag(types, id) + "*";
     case TypeKind::Struct:
     case TypeKind::InlineArray:
     case TypeKind::Range:
@@ -280,8 +290,18 @@ C11EmitOutput emitC11(const LirModule& mod) {
     out << "YKRT_DEF_UNSIGNED_OPS(uint32_t, uint32_t, 32u)\n";
     out << "YKRT_DEF_UNSIGNED_OPS(uint64_t, uint64_t, 64u)\n\n";
 
-    // 按拓扑顺序输出全部 Struct / InlineArray / Range 的 C 结构体定义
+    // 前置声明所有引用类结构体指针（打破 class 间及 class 与 struct 间的循环引用）
     const auto& allTypes = mod.types.allTypes();
+    for (TypeId tid = 1; tid < static_cast<TypeId>(allTypes.size()); ++tid) {
+        const TypeInfo& ti = mod.types.get(tid);
+        if (ti.kind == TypeKind::Class) {
+            std::string ctag = cClassTag(mod.types, tid);
+            out << "typedef struct " << ctag << " " << ctag << ";\n";
+        }
+    }
+    out << "\n";
+
+    // 按拓扑顺序输出全部 Struct / InlineArray / Range 的 C 结构体定义
     std::vector<int> topoState(allTypes.size(), 0);
     std::vector<TypeId> topoOrder;
     for (TypeId tid = 1; tid < static_cast<TypeId>(allTypes.size()); ++tid) {
@@ -381,6 +401,27 @@ C11EmitOutput emitC11(const LirModule& mod) {
         }
     }
 
+    // 输出全部引用类（class / object / companion / 匿名对象）C 结构体定义
+    for (TypeId tid = 1; tid < static_cast<TypeId>(allTypes.size()); ++tid) {
+        const TypeInfo& ti = mod.types.get(tid);
+        if (ti.kind != TypeKind::Class) {
+            continue;
+        }
+        std::string ctag = cClassTag(mod.types, tid);
+        out << "typedef struct " << ctag << " {\n";
+        out << "    YkObjHeader ykc_hdr;\n";
+        out << "    uint32_t ykc_idhash;\n";
+        for (size_t fi = 0; fi < ti.fields.size(); ++fi) {
+            const auto& f = ti.fields[fi];
+            out << "    ";
+            if (f.explicitAlign > 1u) {
+                out << "_Alignas(" << f.explicitAlign << ") ";
+            }
+            out << cTypeName(mod.types, f.type) << " f_" << fi << ";\n";
+        }
+        out << "} " << ctag << ";\n\n";
+    }
+
     if (!mod.globals.empty()) {
         out << "typedef struct YkGlobals_" << sanitizeIdent(mod.moduleName) << " {\n";
         for (const auto& g : mod.globals) {
@@ -392,11 +433,11 @@ C11EmitOutput emitC11(const LirModule& mod) {
         }
         out << "} YkGlobals_" << sanitizeIdent(mod.moduleName) << ";\n\n";
     }
-    if (!mod.globals.empty() || !nativeNames.empty()) {
+    if (!mod.globals.empty() || !nativeNames.empty() || !mod.singletons.empty()) {
         out << "static uint32_t ykc_mod_slot = UINT32_MAX;\n\n";
     }
 
-    // 前置声明全部生成函数
+    // 前置声明全部生成函数与虚表包装函数
     for (size_t fi = 0; fi < mod.functions.size(); ++fi) {
         const auto& fn = mod.functions[fi];
         out << "static inline " << cTypeName(mod.types, fn.returnType) << " " << funcSymbols[fi] << "(YkSpace* ykc_sp";
@@ -410,6 +451,58 @@ C11EmitOutput emitC11(const LirModule& mod) {
         out << ");\n";
     }
     out << "\n";
+
+    // 为所有引用类输出 YkTypeDesc（含虚表包装前置声明）
+    for (TypeId tid = 1; tid < static_cast<TypeId>(allTypes.size()); ++tid) {
+        const TypeInfo& ti = mod.types.get(tid);
+        if (ti.kind != TypeKind::Class) {
+            continue;
+        }
+        std::string ctag = cClassTag(mod.types, tid);
+        for (size_t vi = 0; vi < ti.vtable.size(); ++vi) {
+            out << "static void ykc_vwrap_" << tid << "_" << vi << "(YkSpace* ykc_sp, void* ykc_args, void* ykc_ret);\n";
+        }
+        if (!ti.heapRefOffsets.empty()) {
+            out << "static const uint32_t ykc_cls_refs_" << tid << "[] = { ";
+            for (size_t ri = 0; ri < ti.heapRefOffsets.size(); ++ri) {
+                if (ri > 0) {
+                    out << ", ";
+                }
+                out << ti.heapRefOffsets[ri] << "u";
+            }
+            out << " };\n";
+        }
+        if (!ti.interfaceTypeHashes.empty()) {
+            out << "static const uint64_t ykc_cls_ifaces_" << tid << "[] = { ";
+            for (size_t ii = 0; ii < ti.interfaceTypeHashes.size(); ++ii) {
+                if (ii > 0) {
+                    out << ", ";
+                }
+                out << "0x" << std::hex << ti.interfaceTypeHashes[ii] << std::dec << "ULL";
+            }
+            out << " };\n";
+        }
+        if (!ti.vtable.empty()) {
+            out << "static const YkVTableEntry ykc_cls_vt_" << tid << "[] = {\n";
+            for (size_t vi = 0; vi < ti.vtable.size(); ++vi) {
+                out << "    { 0x" << std::hex << ti.vtable[vi].slotHash << std::dec << "ULL, ykc_vwrap_" << tid << "_" << vi << ", UINT32_MAX, 0u }";
+                if (vi + 1 < ti.vtable.size()) {
+                    out << ",";
+                }
+                out << "\n";
+            }
+            out << "};\n";
+        }
+        out << "static const YkTypeDesc ykc_td_" << tid << " = { "
+            << "0x" << std::hex << ti.typeHash << std::dec << "ULL, "
+            << "\"" << escapeCString(ti.name) << "\", "
+            << "YK_TYPE_CLASS, "
+            << "(uint32_t)sizeof(void*), "
+            << "(uint32_t)_Alignof(void*), " << ti.heapRefOffsets.size() << "u, " << (!ti.heapRefOffsets.empty() ? ("ykc_cls_refs_" + std::to_string(tid)) : "NULL") << ", "
+            << "(uint32_t)sizeof(" << ctag << "), " << ti.interfaceTypeHashes.size() << "u, " << (!ti.interfaceTypeHashes.empty() ? ("ykc_cls_ifaces_" + std::to_string(tid)) : "NULL") << ", " << ti.vtable.size() << "u, "
+            << (!ti.vtable.empty() ? ("ykc_cls_vt_" + std::to_string(tid)) : "NULL") << ", "
+            << "NULL };\n\n";
+    }
 
     // 生成每个函数体
     for (size_t fi = 0; fi < mod.functions.size(); ++fi) {
@@ -437,7 +530,7 @@ C11EmitOutput emitC11(const LirModule& mod) {
             out << "static inline " << cTypeName(mod.types, fn.returnType) << " " << sym;
             emitParamSig(out);
             out << " {\n";
-            bool isVoidRet = (mod.types.get(fn.returnType).kind == TypeKind::Unit || mod.types.get(fn.returnType).kind == TypeKind::Nothing);
+            bool isVoidRet = (mod.types.get(fn.returnType).kind == TypeKind::Unit || mod.types.get(fn.returnType).kind == TypeKind::Nothing || mod.types.get(fn.returnType).kind == TypeKind::Invalid);
             if (!fn.paramTypes.empty()) {
                 out << "    typedef struct {\n";
                 for (size_t pi = 0; pi < fn.paramTypes.size(); ++pi) {
@@ -483,7 +576,7 @@ C11EmitOutput emitC11(const LirModule& mod) {
                 continue;
             }
             const TypeInfo& lti = mod.types.get(loc.type);
-            if (lti.kind == TypeKind::String && !loc.isMutatingThis) {
+            if (mod.types.isReference(loc.type) && !loc.isMutatingThis) {
                 rootLocals.push_back(LocalRootInfo{loc.id, totalRootSlots, true, false, {}});
                 totalRootSlots += 1u;
             } else if (!lti.refOffsets.empty()) {
@@ -495,7 +588,7 @@ C11EmitOutput emitC11(const LirModule& mod) {
 
         constexpr size_t largeFrameThresholdBytes = 32u * 1024u;
         bool isLargeFrame = (estimatedFrameBytes > largeFrameThresholdBytes);
-        bool isVoidRet = (mod.types.get(fn.returnType).kind == TypeKind::Unit || mod.types.get(fn.returnType).kind == TypeKind::Nothing);
+        bool isVoidRet = (mod.types.get(fn.returnType).kind == TypeKind::Unit || mod.types.get(fn.returnType).kind == TypeKind::Nothing || mod.types.get(fn.returnType).kind == TypeKind::Invalid);
 
         if (isLargeFrame) {
             std::string implSym = "ykc_impl_" + sym;
@@ -574,8 +667,8 @@ C11EmitOutput emitC11(const LirModule& mod) {
                 continue;
             }
             TypeKind tk = mod.types.get(loc.type).kind;
-            if (tk == TypeKind::String) {
-                out << "    YkString* ykc_l" << loc.id << " = NULL;\n";
+            if (mod.types.isReference(loc.type)) {
+                out << "    " << cTypeName(mod.types, loc.type) << " ykc_l" << loc.id << " = NULL;\n";
             } else if (tk == TypeKind::Struct || tk == TypeKind::InlineArray || tk == TypeKind::Range) {
                 out << "    " << cTypeName(mod.types, loc.type) << " ykc_l" << loc.id << " = {0};\n";
             } else {
@@ -618,7 +711,9 @@ C11EmitOutput emitC11(const LirModule& mod) {
             if (blockReferenced[bb.id]) {
                 out << "ykc_bb_" << bb.id << ":;\n";
             }
+            size_t instCounter = 0;
             for (const auto& inst : bb.insts) {
+                ++instCounter;
                 emitLineDirective(out, inst.loc.line, escapedFile);
                 uint32_t useLine = (inst.loc.line > 0 ? inst.loc.line : (fn.declLine > 0 ? fn.declLine : 1u));
                 switch (inst.op) {
@@ -899,6 +994,92 @@ C11EmitOutput emitC11(const LirModule& mod) {
                 case LirOp::FieldSet:
                     out << "    " << localPtrExpr(inst.lhs) << "->f_" << inst.targetId << " = " << localValExpr(inst.rhs) << ";\n";
                     break;
+                case LirOp::ClassAlloc: {
+                    if (totalRootSlots > 0) {
+                        emitSyncRoots();
+                    }
+                    std::string ctag = cClassTag(mod.types, inst.type);
+                    out << "    ykc_l" << inst.dst << " = (" << ctag << "*)yk_alloc(ykc_sp, &ykc_td_" << inst.type << ", sizeof(" << ctag << "));\n";
+                    break;
+                }
+                case LirOp::ClassFieldGet:
+                    out << "    ykc_l" << inst.dst << " = " << localValExpr(inst.lhs) << "->f_" << inst.targetId << ";\n";
+                    break;
+                case LirOp::ClassFieldSet:
+                    out << "    " << localValExpr(inst.lhs) << "->f_" << inst.targetId << " = " << localValExpr(inst.rhs) << ";\n";
+                    break;
+                case LirOp::GetSingleton:
+                    if (totalRootSlots > 0) {
+                        emitSyncRoots();
+                    }
+                    out << "    ykc_frame.line = " << static_cast<int32_t>(useLine) << ";\n";
+                    out << "    ykc_l" << inst.dst << " = (" << cTypeName(mod.types, inst.type) << ")yk_space_singleton_get(ykc_sp, ykc_mod_slot, " << inst.targetId << "u);\n";
+                    break;
+                case LirOp::RefEq:
+                    out << "    ykc_l" << inst.dst << " = (uint8_t)((void*)" << localValExpr(inst.lhs) << " == (void*)" << localValExpr(inst.rhs) << ");\n";
+                    break;
+                case LirOp::RefNe:
+                    out << "    ykc_l" << inst.dst << " = (uint8_t)((void*)" << localValExpr(inst.lhs) << " != (void*)" << localValExpr(inst.rhs) << ");\n";
+                    break;
+                case LirOp::DefaultToString:
+                    if (totalRootSlots > 0) {
+                        emitSyncRoots();
+                    }
+                    out << "    ykc_l" << inst.dst << " = yk_default_to_string(ykc_sp, (void*)" << localValExpr(inst.lhs) << ");\n";
+                    break;
+                case LirOp::ObjIdentityHash:
+                    out << "    ykc_l" << inst.dst << " = yk_object_identity_hash(ykc_sp, (void*)" << localValExpr(inst.lhs) << ");\n";
+                    break;
+                case LirOp::AnyToString:
+                    if (totalRootSlots > 0) {
+                        emitSyncRoots();
+                    }
+                    out << "    ykc_frame.line = " << static_cast<int32_t>(useLine) << ";\n";
+                    out << "    ykc_l" << inst.dst << " = yk_any_to_string(ykc_sp, (void*)" << localValExpr(inst.lhs) << ");\n";
+                    break;
+                case LirOp::AnyHash:
+                    if (totalRootSlots > 0) {
+                        emitSyncRoots();
+                    }
+                    out << "    ykc_frame.line = " << static_cast<int32_t>(useLine) << ";\n";
+                    out << "    ykc_l" << inst.dst << " = yk_any_hash_code(ykc_sp, (void*)" << localValExpr(inst.lhs) << ");\n";
+                    break;
+                case LirOp::AnyEq:
+                    if (totalRootSlots > 0) {
+                        emitSyncRoots();
+                    }
+                    out << "    ykc_frame.line = " << static_cast<int32_t>(useLine) << ";\n";
+                    out << "    ykc_l" << inst.dst << " = yk_any_equals(ykc_sp, (void*)" << localValExpr(inst.lhs) << ", (void*)" << localValExpr(inst.rhs) << ");\n";
+                    break;
+                case LirOp::VCall: {
+                    if (totalRootSlots > 0) {
+                        emitSyncRoots();
+                    }
+                    out << "    ykc_frame.line = " << static_cast<int32_t>(useLine) << ";\n";
+                    out << "    {\n";
+                    out << "        typedef struct {\n";
+                    for (size_t ai = 0; ai < inst.args.size(); ++ai) {
+                        out << "            " << cTypeName(mod.types, fn.locals[inst.args[ai]].type) << " p_" << ai << ";\n";
+                    }
+                    out << "        } YkcVArgs_" << fi << "_" << bb.id << "_" << instCounter << ";\n";
+                    out << "        YkcVArgs_" << fi << "_" << bb.id << "_" << instCounter << " ykc_va = { ";
+                    for (size_t ai = 0; ai < inst.args.size(); ++ai) {
+                        if (ai > 0) {
+                            out << ", ";
+                        }
+                        out << localValExpr(inst.args[ai]);
+                    }
+                    out << " };\n";
+                    if (inst.dst != INVALID_LIR_ID) {
+                        out << "        " << cTypeName(mod.types, inst.type) << " ykc_vr = {0};\n";
+                        out << "        yk_vcall(ykc_sp, (void*)" << localValExpr(inst.lhs) << ", 0x" << std::hex << inst.immU64 << std::dec << "ULL, &ykc_va, &ykc_vr);\n";
+                        out << "        ykc_l" << inst.dst << " = ykc_vr;\n";
+                    } else {
+                        out << "        yk_vcall(ykc_sp, (void*)" << localValExpr(inst.lhs) << ", 0x" << std::hex << inst.immU64 << std::dec << "ULL, &ykc_va, NULL);\n";
+                    }
+                    out << "    }\n";
+                    break;
+                }
                 case LirOp::BoundsCheck:
                     out << "    ykc_frame.line = " << static_cast<int32_t>(useLine) << ";\n";
                     out << "    yk_bounds_check(ykc_sp, " << localValExpr(inst.lhs) << ", " << static_cast<uint32_t>(inst.immU64) << "u);\n";
@@ -1020,7 +1201,7 @@ C11EmitOutput emitC11(const LirModule& mod) {
             continue;
         }
         std::string wrapSym = "ykc_wrap_" + std::to_string(fi) + "_" + sanitizeIdent(fn.name);
-        bool isVoidRet = (mod.types.get(fn.returnType).kind == TypeKind::Unit || mod.types.get(fn.returnType).kind == TypeKind::Nothing);
+        bool isVoidRet = (mod.types.get(fn.returnType).kind == TypeKind::Unit || mod.types.get(fn.returnType).kind == TypeKind::Nothing || mod.types.get(fn.returnType).kind == TypeKind::Invalid);
         bool isIntRet = (mod.types.get(fn.returnType).kind == TypeKind::I32);
 
         out << "static void " << wrapSym << "(YkSpace* ykc_sp, void* ykc_args, void* ykc_ret) {\n";
@@ -1056,7 +1237,7 @@ C11EmitOutput emitC11(const LirModule& mod) {
             rk = "YK_VAL_INT";
         } else if (mod.types.get(fn.returnType).kind == TypeKind::Boolean) {
             rk = "YK_VAL_BOOL";
-        } else if (mod.types.get(fn.returnType).kind == TypeKind::String) {
+        } else if (mod.types.isReference(fn.returnType)) {
             rk = "YK_VAL_REF";
         } else if (mod.types.isAggregate(fn.returnType)) {
             rk = "YK_VAL_AGG";
@@ -1109,7 +1290,65 @@ C11EmitOutput emitC11(const LirModule& mod) {
         out << "\n};\n\n";
     }
 
-    bool hasSlot = (!mod.globals.empty() || !nativeNames.empty());
+    // 输出虚表包装函数体与单例初始化包装函数体
+    for (TypeId tid = 1; tid < static_cast<TypeId>(allTypes.size()); ++tid) {
+        const TypeInfo& ti = mod.types.get(tid);
+        if (ti.kind != TypeKind::Class) {
+            continue;
+        }
+        for (size_t vi = 0; vi < ti.vtable.size(); ++vi) {
+            uint32_t targetFi = ti.vtable[vi].funcId;
+            const auto& vfn = mod.functions[targetFi];
+            bool vVoid = (mod.types.get(vfn.returnType).kind == TypeKind::Unit || mod.types.get(vfn.returnType).kind == TypeKind::Nothing || mod.types.get(vfn.returnType).kind == TypeKind::Invalid);
+            out << "static void ykc_vwrap_" << tid << "_" << vi << "(YkSpace* ykc_sp, void* ykc_args, void* ykc_ret) {\n";
+            if (vfn.paramTypes.empty()) {
+                out << "    (void)ykc_args;\n";
+            } else {
+                out << "    typedef struct {\n";
+                for (size_t pi = 0; pi < vfn.paramTypes.size(); ++pi) {
+                    out << "        " << cTypeName(mod.types, vfn.paramTypes[pi]) << " p_" << pi << ";\n";
+                }
+                out << "    } YkcVwArgs_" << tid << "_" << vi << ";\n";
+                out << "    const YkcVwArgs_" << tid << "_" << vi << "* ykc_wa = (const YkcVwArgs_" << tid << "_" << vi << "*)ykc_args;\n";
+            }
+            if (vVoid) {
+                out << "    (void)ykc_ret;\n";
+                out << "    " << funcSymbols[targetFi] << "(ykc_sp";
+            } else {
+                out << "    " << cTypeName(mod.types, vfn.returnType) << " ykc_r = " << funcSymbols[targetFi] << "(ykc_sp";
+            }
+            for (size_t pi = 0; pi < vfn.paramTypes.size(); ++pi) {
+                out << ", ykc_wa->p_" << pi;
+            }
+            out << ");\n";
+            if (!vVoid) {
+                out << "    if (ykc_ret != NULL) { memcpy(ykc_ret, &ykc_r, sizeof(ykc_r)); }\n";
+            }
+            out << "}\n\n";
+        }
+    }
+
+    for (size_t si = 0; si < mod.singletons.size(); ++si) {
+        const auto& s = mod.singletons[si];
+        out << "static void ykc_sinit_" << si << "(YkSpace* ykc_sp, void* ykc_args, void* ykc_ret) {\n";
+        out << "    (void)ykc_args;\n";
+        out << "    " << cTypeName(mod.types, s.type) << " ykc_inst = " << funcSymbols[s.initFuncId] << "(ykc_sp);\n";
+        out << "    if (ykc_ret != NULL) { memcpy(ykc_ret, &ykc_inst, sizeof(ykc_inst)); }\n";
+        out << "}\n\n";
+    }
+    if (!mod.singletons.empty()) {
+        out << "static const YkSingletonDesc ykc_singletons[] = {\n";
+        for (size_t si = 0; si < mod.singletons.size(); ++si) {
+            out << "    { \"" << escapeCString(mod.singletons[si].name) << "\", ykc_sinit_" << si << " }";
+            if (si + 1 < mod.singletons.size()) {
+                out << ",";
+            }
+            out << "\n";
+        }
+        out << "};\n\n";
+    }
+
+    bool hasSlot = (!mod.globals.empty() || !nativeNames.empty() || !mod.singletons.empty());
     out << "const YkModuleDesc " << result.moduleSymbol << " = {\n";
     out << "    YK_RUNTIME_ABI_VERSION,\n";
     out << "    \"" << escapeCString(mod.moduleName) << "\",\n";
@@ -1122,7 +1361,9 @@ C11EmitOutput emitC11(const LirModule& mod) {
     out << "    " << globalRefOffsetExprs.size() << "u,\n";
     out << "    " << (!globalRefOffsetExprs.empty() ? "ykc_global_ref_offsets" : "NULL") << ",\n";
     out << "    " << nativeNames.size() << "u,\n";
-    out << "    " << (!nativeNames.empty() ? "ykc_native_names" : "NULL") << "\n";
+    out << "    " << (!nativeNames.empty() ? "ykc_native_names" : "NULL") << ",\n";
+    out << "    " << mod.singletons.size() << "u,\n";
+    out << "    " << (!mod.singletons.empty() ? "ykc_singletons" : "NULL") << "\n";
     out << "};\n";
 
     result.cSource = out.str();

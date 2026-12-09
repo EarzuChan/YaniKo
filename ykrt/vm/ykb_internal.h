@@ -25,7 +25,14 @@ typedef struct YkVmTypeEntry {
     uint32_t field_count;
     YkVmStructField* fields;
     uint32_t* ref_offsets;
+    uint64_t* interface_ids;
+    YkVTableEntry* vtable;
 } YkVmTypeEntry;
+
+typedef struct YkVmSingleton {
+    char* name;
+    uint32_t init_func_idx;
+} YkVmSingleton;
 
 typedef struct YkVmConstEntry {
     uint8_t kind; /* 0 = 64位数值位模式, 1 = 字符串 */
@@ -69,6 +76,8 @@ typedef struct YkVmModule {
     size_t global_agg_size;
     uint32_t func_count;
     YkVmFunction* funcs;
+    uint32_t singleton_count;
+    YkVmSingleton* singletons;
     int32_t init_func_index;
     int32_t main_func_index;
 } YkVmModule;

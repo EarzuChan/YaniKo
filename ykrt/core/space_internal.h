@@ -13,6 +13,7 @@ typedef struct YkSpaceModuleSlot {
     const YkModuleDesc* desc;
     void* globals;
     YkNativeFn* natives;
+    YkSingletonSlot* singletons;
 } YkSpaceModuleSlot;
 
 typedef struct YkNativeEntry {
@@ -26,6 +27,7 @@ typedef struct YkUnwindEntry {
     YkFrame* frame_watermark;
     size_t enter_depth;
     uint32_t native_depth_watermark;
+    uint32_t singleton_init_watermark;
     void* vm_frame_watermark;
 } YkUnwindEntry;
 
@@ -103,14 +105,13 @@ struct YkSpace {
     size_t gc_heap_blocks_bytes;
     int gc_stress;
     int in_finalizer;
+
+    /* 单例初始化状态栈（panic 回卷时标记为永久失败）与空间确定性身份哈希状态 */
+    YkSingletonSlot** singleton_init_stack;
+    uint32_t singleton_init_len;
+    uint32_t singleton_init_cap;
+    uint64_t identity_rng_state;
 };
-
-#define YKRT_GC_MARK_MASK ((uintptr_t)0x3u)
-#define YKRT_GC_DESC_MASK (~YKRT_GC_MARK_MASK)
-
-static inline const YkTypeDesc* ykrt_obj_type_desc(const YkObjHeader* hdr) {
-    return (hdr != NULL) ? (const YkTypeDesc*)(hdr->desc_and_mark & YKRT_GC_DESC_MASK) : NULL;
-}
 
 static inline uint8_t ykrt_obj_mark(const YkObjHeader* hdr) {
     return (hdr != NULL) ? (uint8_t)(hdr->desc_and_mark & YKRT_GC_MARK_MASK) : 0u;

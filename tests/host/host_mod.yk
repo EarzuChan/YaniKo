@@ -71,3 +71,50 @@ fun largeFrameDown(n: Int): Long {
     }
     return largeFrameDown(n - 1) + 1L
 }
+
+object SpaceCounter {
+    var count: Int = 0
+    fun inc(): Int {
+        count += 1
+        return count
+    }
+}
+
+fun bumpSpaceCounter(): Int = SpaceCounter.inc()
+
+fun failInitHelper(): Int = boomHelper(0)
+
+object FailOnce {
+    val value: Int = failInitHelper()
+}
+
+object HealthyObj {
+    val msg: String = "healthy"
+}
+
+fun accessFailOnce(): Int = FailOnce.value
+
+fun accessHealthyObj(): String = HealthyObj.msg
+
+class CycleNode(val label: String) {
+    var next: CycleNode
+    init {
+        next = this
+    }
+}
+
+fun churnCycleNodes(iters: Int): Int {
+    var i = 0
+    var totalLen = 0
+    while (i < iters) {
+        val a = CycleNode("a_$i")
+        val b = CycleNode("b_$i")
+        a.next = b
+        b.next = a
+        if (i == iters - 1) {
+            totalLen = a.next.label.length
+        }
+        i += 1
+    }
+    return totalLen
+}

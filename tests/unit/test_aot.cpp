@@ -232,3 +232,26 @@ YK_TEST(c11_compile_api_succeeds) {
     YK_ASSERT_TRUE(bytes != nullptr && sz > 0);
     yk_compile_result_destroy(res);
 }
+
+YK_TEST(c11_emitter_oop_classes_interfaces_and_singletons) {
+    const std::string src = R"(
+interface I {
+    val v: Int
+    fun get(): Int
+}
+class Foo(override val v: Int) : I {
+    companion {
+        val seed = 7
+    }
+    override fun get(): Int = v + seed
+}
+fun callI(x: I): Int = x.get() + x.v
+fun main(): Int = callI(Foo(10))
+)";
+    std::string cSource = compileSourceToC11(src, "oop_check", "oop_check.yk");
+    YK_ASSERT_CONTAINS(cSource, "YkTypeDesc ykc_td_");
+    YK_ASSERT_CONTAINS(cSource, "yk_vcall");
+    YK_ASSERT_CONTAINS(cSource, "yk_space_singleton_get");
+    YK_ASSERT_CONTAINS(cSource, "YkSingletonDesc");
+    assertNoReservedLeadingUnderscoreIdentifiers(cSource);
+}

@@ -56,6 +56,18 @@ enum class LirOp : uint8_t {
     HashScalar,
     FieldGet,
     FieldSet,
+    ClassAlloc,
+    ClassFieldGet,
+    ClassFieldSet,
+    GetSingleton,
+    RefEq,
+    RefNe,
+    DefaultToString,
+    ObjIdentityHash,
+    AnyToString,
+    AnyHash,
+    AnyEq,
+    VCall,
     BoundsCheck,
     ArrayGet,
     ArraySet,
@@ -145,12 +157,20 @@ struct LirFunction {
     uint32_t declLine = 1;
 };
 
+struct LirSingleton {
+    uint32_t id = 0;
+    TypeId type = INVALID_TYPE_ID;
+    std::string name;
+    uint32_t initFuncId = INVALID_LIR_ID;
+};
+
 struct LirModule {
     std::string moduleName;
     std::string sourceFile;
     TypeTable types;
     std::vector<LirGlobal> globals;
     std::vector<LirFunction> functions;
+    std::vector<LirSingleton> singletons;
     int32_t initFuncIndex = -1;
     int32_t mainFuncIndex = -1;
 };

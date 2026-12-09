@@ -33,10 +33,16 @@ private:
         uint32_t rootId = 0;
         TypeId rootType = INVALID_TYPE_ID;
         bool rootIsMutatingThis = false;
+        uint32_t rootExprLocal = INVALID_LIR_ID;
         struct Step {
             HirLValueStep::Kind kind = HirLValueStep::Kind::Field;
             SourceLoc loc;
             uint32_t fieldIndex = 0;
+            uint32_t getterFuncId = INVALID_LIR_ID;
+            uint32_t setterFuncId = INVALID_LIR_ID;
+            bool isVirtual = false;
+            uint64_t getterSlotHash = 0;
+            uint64_t setterSlotHash = 0;
             uint32_t indexLocal = INVALID_LIR_ID;
             TypeId containerType = INVALID_TYPE_ID;
             TypeId resultType = INVALID_TYPE_ID;
@@ -81,6 +87,7 @@ private:
     uint32_t lowerCallArgsAndEmit(uint32_t targetHirFuncId, const std::vector<HirCallArgInit>& callArgs, const std::vector<TypeId>& paramTypes, bool hasMutatingThis, uint32_t mutatingRecvLocal, TypeId retType, const SourceLoc& loc);
 
     const HirModule* m_hir = nullptr;
+    const HirFunction* m_curHirFunc = nullptr;
     LirModule* m_mod = nullptr;
     LirFunction* m_fn = nullptr;
     uint32_t m_curBlock = INVALID_LIR_ID;

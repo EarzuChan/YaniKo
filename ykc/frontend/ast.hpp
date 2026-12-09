@@ -13,6 +13,7 @@ namespace yk {
 struct AstExpr;
 struct AstStmt;
 struct AstFuncDecl;
+struct AstTypeDecl;
 
 enum class AstVisibility : uint8_t {
     Internal = 0,
@@ -43,6 +44,8 @@ enum class BinaryOp : uint8_t {
     Ge,
     Eq,
     Neq,
+    RefEq,
+    RefNeq,
     And,
     Or
 };
@@ -128,7 +131,8 @@ struct AstExpr {
         Block,
         Return,
         Break,
-        Continue
+        Continue,
+        ObjectExpr
     };
 
     Kind kind = Kind::IntLit;
@@ -196,6 +200,9 @@ struct AstExpr {
 
     // Return
     std::unique_ptr<AstExpr> returnValue;
+
+    // ObjectExpr (匿名对象)
+    std::unique_ptr<AstTypeDecl> objectDecl;
 };
 
 struct AstStmt {
@@ -209,6 +216,7 @@ struct AstStmt {
         For,
         Defer,
         LocalFunc,
+        LocalType,
         Expr
     };
 
@@ -237,8 +245,9 @@ struct AstStmt {
     bool forIsDestructure = false;
     std::unique_ptr<AstExpr> iterable;
 
-    // LocalFunc
+    // LocalFunc / LocalType
     std::unique_ptr<AstFuncDecl> localFunc;
+    std::unique_ptr<AstTypeDecl> localType;
 
     // Expr
     std::unique_ptr<AstExpr> expr;
@@ -251,6 +260,8 @@ struct AstParam {
     std::unique_ptr<AstExpr> defaultValue;
     bool hasValVar = false;
     bool isVal = true;
+    bool isOverride = false;
+    AstVisibility visibility = AstVisibility::Internal;
     std::vector<AstAnnotation> annotations;
 };
 
@@ -259,6 +270,7 @@ struct AstFuncDecl {
     std::string sourceFile;
     AstVisibility visibility = AstVisibility::Internal;
     bool isMutating = false;
+    bool isOverride = false;
     bool isOperator = false;
     bool isInfix = false;
     bool isPrelude = false;
@@ -301,40 +313,70 @@ struct AstStructMemberItem {
     size_t index = 0;
 };
 
+struct AstPropertyAccessor {
+    bool present = false;
+    SourceLoc loc;
+    bool hasExplicitVis = false;
+    AstVisibility visibility = AstVisibility::Internal;
+    std::string paramName;
+    bool isExprBody = false;
+    std::unique_ptr<AstExpr> body;
+};
+
 struct AstStructFieldDecl {
     SourceLoc loc;
     AstVisibility visibility = AstVisibility::Internal;
     bool isVal = true;
+    bool isOverride = false;
     std::vector<AstAnnotation> annotations;
     std::string name;
     bool hasTypeAnnot = false;
     AstTypeName typeAnnot;
     std::unique_ptr<AstExpr> initExpr;
+    AstPropertyAccessor getter;
+    AstPropertyAccessor setter;
 };
 
-struct AstStructDecl {
+enum class AstTypeDeclKind : uint8_t {
+    Struct = 0,
+    Class,
+    Object,
+    Companion,
+    Interface
+};
+
+struct AstTypeDecl {
+    AstTypeDeclKind kind = AstTypeDeclKind::Struct;
     SourceLoc loc;
     AstVisibility visibility = AstVisibility::Internal;
     bool isData = false;
+    bool isSealed = false;
+    bool isFunInterface = false;
+    bool isAnonymous = false;
     std::vector<AstAnnotation> annotations;
     std::string name;
     bool hasPrimaryCtor = false;
     std::vector<AstParam> primaryParams;
+    std::vector<AstTypeName> superInterfaces;
     std::vector<AstStructFieldDecl> bodyFields;
     std::vector<std::unique_ptr<AstExpr>> initBlocks;
     std::vector<AstStructMemberItem> initOrder;
     std::vector<AstSecondaryCtor> secondaryCtors;
     std::vector<AstFuncDecl> methods;
+    std::unique_ptr<AstTypeDecl> companion;
+    std::vector<std::unique_ptr<AstTypeDecl>> nestedTypes;
 };
+
+using AstStructDecl = AstTypeDecl;
 
 struct AstModule {
     std::vector<AstGlobalVarDecl> globals;
     std::vector<AstFuncDecl> functions;
-    std::vector<AstStructDecl> structs;
+    std::vector<AstTypeDecl> structs;
     enum class DeclKind : uint8_t {
         Global,
         Func,
-        Struct
+        Type
     };
     struct DeclRef {
         DeclKind kind;

@@ -19,9 +19,25 @@ typedef struct YkVmHooks {
     void (*restore_frame_watermark)(void* vm_state, void* watermark);
 } YkVmHooks;
 
+#define YKRT_GC_MARK_MASK ((uintptr_t)0x3u)
+#define YKRT_GC_DESC_MASK (~YKRT_GC_MARK_MASK)
+
+static inline const YkTypeDesc* ykrt_obj_type_desc(const YkObjHeader* hdr) {
+    return (hdr != NULL) ? (const YkTypeDesc*)(hdr->desc_and_mark & YKRT_GC_DESC_MASK) : NULL;
+}
+
 void ykrt_register_vm(const YkVmHooks* hooks);
 void ykrt_space_set_error(YkSpace* space, const char* message);
 uint32_t ykrt_space_vm_max_frames(const YkSpace* space);
+void ykrt_singleton_push_init(YkSpace* space, YkSingletonSlot* slot);
+void ykrt_singleton_finish_init(YkSpace* space, YkSingletonSlot* slot, void* instance);
+
+#if defined(__cplusplus)
+[[noreturn]]
+#else
+_Noreturn
+#endif
+void ykrt_singleton_panic_state(YkSpace* space, const YkSingletonSlot* slot);
 
 #ifdef __cplusplus
 }

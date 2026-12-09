@@ -226,7 +226,7 @@ fun interface OnClick { fun invoke(x: Int, y: Int) }
 ### 4.6 `object`、`companion` 与对象表达式
 
 - `object Config : Loader { ... }`：单例，每个空间一个实例，在该空间首次访问前初始化。初始化过程中 `panic` 后，此单例在该空间内永久失败，之后每次访问都 `panic`；初始化期间（直接或间接）再次访问自身时 `panic`（循环初始化）。`companion` 同理。
-- `companion { ... }` 或 `companion : Factory<Foo> { ... }`：可写在 `class`、`struct`、`interface`、`enum` 体内，成员通过外围类型名访问（`Foo.create()`），每个类型最多一个。需要把伴生对象本身作为值传递时，直接将外围类型名 `Foo` 用在值表达式位置即可（不另外引入 `Foo.Companion` 隐式成员名；没有 `companion` 的类型名写在值位置时编译报错）。
+- `companion { ... }` 或 `companion : Factory<Foo> { ... }`：可写在 `class`、`struct`、`interface`、`enum` 体内，成员通过外围类型名访问（`Foo.create()`），在外围类型自身内部也可直接省略类型名访问（同名局部变量或实例成员优先，与 Kotlin 一致），每个类型最多一个。需要把伴生对象本身作为值传递时，直接将外围类型名 `Foo` 用在值表达式位置即可（不另外引入 `Foo.Companion` 隐式成员名；没有 `companion` 的类型名写在值位置时编译报错）。
 - **对象表达式**：`val l = object : Listener, Closeable { override fun onClick() { ... } ... }`，现场创建一个实现接口的匿名对象（引用类型）。表达式的类型是它实现的接口（实现多个时，以期望类型为准）。可捕获外层变量，规则同 Lambda。
 - **无父类型的匿名对象**：`val p = object { val x = 1; val y = 2 }`，隐式父类型为 `AnyRef`。具体类型（能访问 `p.x`）只在局部变量与 `private` 声明中保留；经非 `private` 的函数或属性传出时退化为 `AnyRef`。
 

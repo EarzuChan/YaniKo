@@ -387,6 +387,59 @@ void runGcHostTests(bool isVm, const std::vector<uint8_t>& bc) {
     yk_space_destroy(sp);
 }
 
+void runOopPhase2HostTests(bool isVm, const std::vector<uint8_t>& bc) {
+    auto loadInto = [&](YkSpace* sp) {
+        registerAllTestNatives(sp);
+        if (isVm) {
+            char mn[64] = {0};
+            CHECK(yk_space_load_bytecode(sp, bc.data(), bc.size(), mn, sizeof(mn)) == YK_OK);
+        } else {
+            CHECK(yk_space_load_module(sp, "host_mod") == YK_OK);
+        }
+    };
+
+    // 1. 两个空间各自 object 单例完全隔离
+    YkSpace* spA = yk_space_create();
+    YkSpace* spB = yk_space_create();
+    loadInto(spA);
+    loadInto(spB);
+
+    int32_t cA1 = 0, cA2 = 0, cB1 = 0;
+    CHECK(yk_space_call(spA, "host_mod", "bumpSpaceCounter", nullptr, &cA1) == YK_OK);
+    CHECK(yk_space_call(spA, "host_mod", "bumpSpaceCounter", nullptr, &cA2) == YK_OK);
+    CHECK(yk_space_call(spB, "host_mod", "bumpSpaceCounter", nullptr, &cB1) == YK_OK);
+    CHECK(cA1 == 1 && cA2 == 2 && cB1 == 1);
+
+    // 2. object 初始化 panic 后该空间内永久失败，再次访问仍 panic("initialization of object 'FailOnce' failed")，其他对象照常可用
+    int32_t fv = 0;
+    CHECK(yk_space_call(spA, "host_mod", "accessFailOnce", nullptr, &fv) == YK_ERR_PANIC);
+    CHECK(yk_space_call(spA, "host_mod", "accessFailOnce", nullptr, &fv) == YK_ERR_PANIC);
+    CHECK(std::string(yk_space_last_error(spA)).find("initialization of object 'FailOnce' failed") != std::string::npos);
+
+    YkString* hMsg = nullptr;
+    CHECK(yk_space_call(spA, "host_mod", "accessHealthyObj", nullptr, &hMsg) == YK_OK);
+    CHECK(hMsg != nullptr && std::string(yk_string_data(hMsg)) == "healthy");
+
+    // 3. 循环引用 class 图在 GC 与压力模式下 100% 回收，堆指标回落基线
+    yk_gc_collect(spB);
+    YkGcStats base{};
+    yk_gc_stats(spB, &base);
+
+    int32_t iters = 500;
+    int32_t lenOut = 0;
+    CHECK(yk_space_call(spB, "host_mod", "churnCycleNodes", &iters, &lenOut) == YK_OK);
+    CHECK(lenOut > 0);
+
+    yk_gc_collect(spB);
+    YkGcStats after{};
+    yk_gc_stats(spB, &after);
+    CHECK(after.live_objects == base.live_objects);
+    CHECK(after.live_bytes == base.live_bytes);
+
+    yk_space_destroy(spA);
+    yk_space_destroy(spB);
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -438,6 +491,8 @@ int main(int argc, char** argv) {
     runSpaceTests(true, bc);
     runGcHostTests(false, bc);
     runGcHostTests(true, bc);
+    runOopPhase2HostTests(false, bc);
+    runOopPhase2HostTests(true, bc);
 
     // 子进程异常退出断言
     SubprocResult conc = runSelfMode(argv[0], "--child-concurrent-space");

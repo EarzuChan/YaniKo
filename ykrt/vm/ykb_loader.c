@@ -152,6 +152,18 @@ static int validate_function(const YkVmFunction* fn, const YkVmModule* mod, char
                 return 0;
             }
             break;
+        case YK_OP_CLASS_ALLOC:
+            if (a >= fn->reg_count || u32 >= mod->type_count) {
+                snprintf(err, err_cap, "invalid bytecode: class_alloc register or type out of range");
+                return 0;
+            }
+            break;
+        case YK_OP_GET_SINGLETON:
+            if (a >= fn->reg_count || u32 >= mod->singleton_count) {
+                snprintf(err, err_cap, "invalid bytecode: get_singleton register or index out of range");
+                return 0;
+            }
+            break;
         case YK_OP_LOAD_GLOBAL:
         case YK_OP_STORE_GLOBAL:
             if (a >= fn->reg_count || u32 >= mod->global_count) {
@@ -173,6 +185,10 @@ static int validate_function(const YkVmFunction* fn, const YkVmModule* mod, char
         case YK_OP_FMT_SCALAR:
         case YK_OP_HASH_SCALAR:
         case YK_OP_RANGE_FIELD:
+        case YK_OP_DEFAULT_TO_STR:
+        case YK_OP_OBJ_ID_HASH:
+        case YK_OP_ANY_TO_STR:
+        case YK_OP_ANY_HASH:
             if (a >= fn->reg_count || b >= fn->reg_count) {
                 snprintf(err, err_cap, "invalid bytecode: unary/mov register out of range");
                 return 0;
@@ -200,6 +216,9 @@ static int validate_function(const YkVmFunction* fn, const YkVmModule* mod, char
         case YK_OP_CHAR_SUB_CHAR:
         case YK_OP_STR_CONCAT:
         case YK_OP_STR_EQ:
+        case YK_OP_REF_EQ:
+        case YK_OP_REF_NE:
+        case YK_OP_ANY_EQ:
         case YK_OP_ARRAY_GET:
         case YK_OP_ARRAY_SET:
         case YK_OP_RANGE_MAKE:
@@ -216,7 +235,8 @@ static int validate_function(const YkVmFunction* fn, const YkVmModule* mod, char
                 return 0;
             }
             break;
-        case YK_OP_FIELD_GET: {
+        case YK_OP_FIELD_GET:
+        case YK_OP_CLASS_FIELD_GET: {
             if (a >= fn->reg_count || b >= fn->reg_count) {
                 snprintf(err, err_cap, "invalid bytecode: field_get register out of range");
                 return 0;
@@ -228,7 +248,8 @@ static int validate_function(const YkVmFunction* fn, const YkVmModule* mod, char
             }
             break;
         }
-        case YK_OP_FIELD_SET: {
+        case YK_OP_FIELD_SET:
+        case YK_OP_CLASS_FIELD_SET: {
             if (a >= fn->reg_count || b >= fn->reg_count) {
                 snprintf(err, err_cap, "invalid bytecode: field_set register out of range");
                 return 0;
@@ -236,6 +257,14 @@ static int validate_function(const YkVmFunction* fn, const YkVmModule* mod, char
             uint32_t sty = fn->local_type_indices[a];
             if (sty >= mod->type_count || c >= mod->types[sty].field_count) {
                 snprintf(err, err_cap, "invalid bytecode: field index out of range");
+                return 0;
+            }
+            break;
+        }
+        case YK_OP_VCALL: {
+            uint8_t argc = yk_insn_subop(insn);
+            if (a >= fn->reg_count || c >= fn->reg_count || argc == 0u || (uint32_t)b + (uint32_t)argc > fn->reg_count) {
+                snprintf(err, err_cap, "invalid bytecode: vcall register window out of range");
                 return 0;
             }
             break;
@@ -354,14 +383,16 @@ YkVmModule* ykvm_load_module(const uint8_t* data, size_t size, char* err_buf, si
         uint32_t tname_len = 0;
         uint8_t kind = 0;
         uint32_t ro_count = 0;
+        uint32_t iface_count = 0;
+        uint32_t vtable_count = 0;
         if (!read_u64(&r, &te->desc.type_id) || !read_u32(&r, &tname_len)) {
             snprintf(err_buf, err_cap, "invalid bytecode: truncated type entry");
             ykvm_free_module(mod);
             return NULL;
         }
         te->owned_name = read_string(&r, tname_len);
-        if (te->owned_name == NULL || !read_u8(&r, &kind) || !read_u32(&r, &te->desc.size) || !read_u32(&r, &te->desc.align) || !read_u32(&r, &te->elem_type_idx) || !read_u32(&r, &te->array_len) || !read_u32(&r, &te->field_count) ||
-            !read_u32(&r, &ro_count)) {
+        if (te->owned_name == NULL || !read_u8(&r, &kind) || !read_u32(&r, &te->desc.size) || !read_u32(&r, &te->desc.align) || !read_u32(&r, &te->desc.heap_size) || !read_u32(&r, &te->elem_type_idx) || !read_u32(&r, &te->array_len) ||
+            !read_u32(&r, &te->field_count) || !read_u32(&r, &ro_count) || !read_u32(&r, &iface_count) || !read_u32(&r, &vtable_count)) {
             snprintf(err_buf, err_cap, "invalid bytecode: truncated type metadata");
             ykvm_free_module(mod);
             return NULL;
@@ -369,6 +400,8 @@ YkVmModule* ykvm_load_module(const uint8_t* data, size_t size, char* err_buf, si
         te->desc.name = te->owned_name;
         te->desc.kind = (YkTypeKind)kind;
         te->desc.ref_offset_count = ro_count;
+        te->desc.interface_count = iface_count;
+        te->desc.vtable_count = vtable_count;
 
         if (te->field_count > 0) {
             if (te->field_count > 100000u) {
@@ -406,6 +439,44 @@ YkVmModule* ykvm_load_module(const uint8_t* data, size_t size, char* err_buf, si
                 }
             }
             te->desc.ref_offsets = te->ref_offsets;
+        }
+        if (iface_count > 0) {
+            if (iface_count > 100000u) {
+                ykvm_free_module(mod);
+                return NULL;
+            }
+            te->interface_ids = (uint64_t*)calloc(iface_count, sizeof(uint64_t));
+            if (te->interface_ids == NULL) {
+                ykvm_free_module(mod);
+                return NULL;
+            }
+            for (uint32_t ii = 0; ii < iface_count; ++ii) {
+                if (!read_u64(&r, &te->interface_ids[ii])) {
+                    snprintf(err_buf, err_cap, "invalid bytecode: truncated interface id");
+                    ykvm_free_module(mod);
+                    return NULL;
+                }
+            }
+            te->desc.interface_ids = te->interface_ids;
+        }
+        if (vtable_count > 0) {
+            if (vtable_count > 100000u) {
+                ykvm_free_module(mod);
+                return NULL;
+            }
+            te->vtable = (YkVTableEntry*)calloc(vtable_count, sizeof(YkVTableEntry));
+            if (te->vtable == NULL) {
+                ykvm_free_module(mod);
+                return NULL;
+            }
+            for (uint32_t vi = 0; vi < vtable_count; ++vi) {
+                if (!read_u64(&r, &te->vtable[vi].slot_hash) || !read_u32(&r, &te->vtable[vi].vm_func_idx)) {
+                    snprintf(err_buf, err_cap, "invalid bytecode: truncated vtable entry");
+                    ykvm_free_module(mod);
+                    return NULL;
+                }
+            }
+            te->desc.vtable = te->vtable;
         }
     }
 
@@ -518,6 +589,32 @@ YkVmModule* ykvm_load_module(const uint8_t* data, size_t size, char* err_buf, si
             }
         }
         mod->global_agg_size = agg_off;
+    }
+
+    if (!read_u32(&r, &mod->singleton_count) || mod->singleton_count > 1000000u) {
+        snprintf(err_buf, err_cap, "invalid bytecode: bad singleton count");
+        ykvm_free_module(mod);
+        return NULL;
+    }
+    if (mod->singleton_count > 0) {
+        mod->singletons = (YkVmSingleton*)calloc(mod->singleton_count, sizeof(YkVmSingleton));
+        if (mod->singletons == NULL) {
+            ykvm_free_module(mod);
+            return NULL;
+        }
+        for (uint32_t si = 0; si < mod->singleton_count; ++si) {
+            uint32_t slen = 0;
+            if (!read_u32(&r, &slen)) {
+                ykvm_free_module(mod);
+                return NULL;
+            }
+            mod->singletons[si].name = read_string(&r, slen);
+            if (mod->singletons[si].name == NULL || !read_u32(&r, &mod->singletons[si].init_func_idx) || mod->singletons[si].init_func_idx >= mod->func_count) {
+                snprintf(err_buf, err_cap, "invalid bytecode: bad singleton entry");
+                ykvm_free_module(mod);
+                return NULL;
+            }
+        }
     }
 
     if (mod->func_count > 0) {
@@ -651,8 +748,16 @@ void ykvm_free_module(YkVmModule* mod) {
             free(mod->types[i].owned_name);
             free(mod->types[i].fields);
             free(mod->types[i].ref_offsets);
+            free(mod->types[i].interface_ids);
+            free(mod->types[i].vtable);
         }
         free(mod->types);
+    }
+    if (mod->singletons != NULL) {
+        for (uint32_t i = 0; i < mod->singleton_count; ++i) {
+            free(mod->singletons[i].name);
+        }
+        free(mod->singletons);
     }
     if (mod->consts != NULL) {
         for (uint32_t i = 0; i < mod->const_count; ++i) {

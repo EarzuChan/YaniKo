@@ -63,8 +63,14 @@ std::string encodeType(TypeId id, const TypeTable& types) {
         return "c";
     case TypeKind::String:
         return "T";
+    case TypeKind::AnyRef:
+        return "Y";
+    case TypeKind::Interface:
+        return "J" + encodeSegment(ti.mangleName) + "_";
+    case TypeKind::Class:
+        return "C" + encodeSegment(ti.mangleName) + "_";
     case TypeKind::Struct:
-        return "V" + encodeSegment(ti.name) + "_";
+        return "V" + encodeSegment(ti.mangleName) + "_";
     case TypeKind::InlineArray:
         return "A" + std::to_string(ti.arrayLen) + "_" + encodeType(ti.elemType, types);
     case TypeKind::Range:

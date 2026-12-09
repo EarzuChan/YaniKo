@@ -70,6 +70,12 @@ YkTypeKind toRuntimeTypeKind(const TypeTable& types, TypeId id) {
         return YK_TYPE_CHAR;
     case TypeKind::String:
         return YK_TYPE_STRING;
+    case TypeKind::AnyRef:
+        return YK_TYPE_ANYREF;
+    case TypeKind::Interface:
+        return YK_TYPE_INTERFACE;
+    case TypeKind::Class:
+        return YK_TYPE_CLASS;
     case TypeKind::Struct:
         return YK_TYPE_STRUCT;
     case TypeKind::InlineArray:
@@ -111,6 +117,10 @@ uint8_t toSubType(const TypeTable& types, TypeId id) {
         return YK_STY_CHAR;
     case TypeKind::String:
         return YK_STY_STR;
+    case TypeKind::AnyRef:
+    case TypeKind::Interface:
+    case TypeKind::Class:
+        return YK_STY_REF;
     case TypeKind::Struct:
     case TypeKind::InlineArray:
     case TypeKind::Range:
@@ -237,10 +247,14 @@ std::vector<uint8_t> emitBytecode(const LirModule& mod) {
 
         uint16_t maxCallArgs = 0;
         bool usesDecodeNext = false;
+        bool usesVCall = false;
         for (const auto& bb : fn.blocks) {
             for (const auto& inst : bb.insts) {
-                if (inst.op == LirOp::Call) {
+                if (inst.op == LirOp::Call || inst.op == LirOp::VCall) {
                     maxCallArgs = std::max(maxCallArgs, static_cast<uint16_t>(inst.args.size()));
+                    if (inst.op == LirOp::VCall) {
+                        usesVCall = true;
+                    }
                 } else if (inst.op == LirOp::StrDecodeNext) {
                     usesDecodeNext = true;
                 }
@@ -250,7 +264,8 @@ std::vector<uint8_t> emitBytecode(const LirModule& mod) {
             maxCallArgs = 2u;
         }
         uint16_t argWindowBase = static_cast<uint16_t>(fn.locals.size());
-        uint16_t regCount = static_cast<uint16_t>(argWindowBase + maxCallArgs);
+        uint16_t vslotReg = static_cast<uint16_t>(argWindowBase + maxCallArgs);
+        uint16_t regCount = static_cast<uint16_t>(argWindowBase + maxCallArgs + (usesVCall ? 1u : 0u));
 
         ef.localTypeIndices.reserve(regCount);
         for (const auto& l : fn.locals) {
@@ -455,6 +470,57 @@ std::vector<uint8_t> emitBytecode(const LirModule& mod) {
                 case LirOp::FieldSet:
                     emitWithLine(yk_encode_insn_abc(YK_OP_FIELD_SET, toSubType(mod.types, inst.srcType), static_cast<uint16_t>(inst.lhs), static_cast<uint16_t>(inst.rhs), static_cast<uint16_t>(inst.targetId)), line);
                     break;
+                case LirOp::ClassAlloc:
+                    emitWithLine(yk_encode_insn_aimm(YK_OP_CLASS_ALLOC, 0u, static_cast<uint16_t>(inst.dst), inst.type), line);
+                    break;
+                case LirOp::ClassFieldGet:
+                    emitWithLine(yk_encode_insn_abc(YK_OP_CLASS_FIELD_GET, sub, static_cast<uint16_t>(inst.dst), static_cast<uint16_t>(inst.lhs), static_cast<uint16_t>(inst.targetId)), line);
+                    break;
+                case LirOp::ClassFieldSet:
+                    emitWithLine(yk_encode_insn_abc(YK_OP_CLASS_FIELD_SET, toSubType(mod.types, inst.srcType), static_cast<uint16_t>(inst.lhs), static_cast<uint16_t>(inst.rhs), static_cast<uint16_t>(inst.targetId)), line);
+                    break;
+                case LirOp::GetSingleton:
+                    emitWithLine(yk_encode_insn_aimm(YK_OP_GET_SINGLETON, 0u, static_cast<uint16_t>(inst.dst), inst.targetId), line);
+                    break;
+                case LirOp::RefEq:
+                    emitWithLine(yk_encode_insn_abc(YK_OP_REF_EQ, 0u, static_cast<uint16_t>(inst.dst), static_cast<uint16_t>(inst.lhs), static_cast<uint16_t>(inst.rhs)), line);
+                    break;
+                case LirOp::RefNe:
+                    emitWithLine(yk_encode_insn_abc(YK_OP_REF_NE, 0u, static_cast<uint16_t>(inst.dst), static_cast<uint16_t>(inst.lhs), static_cast<uint16_t>(inst.rhs)), line);
+                    break;
+                case LirOp::DefaultToString:
+                    emitWithLine(yk_encode_insn_abc(YK_OP_DEFAULT_TO_STR, 0u, static_cast<uint16_t>(inst.dst), static_cast<uint16_t>(inst.lhs), 0u), line);
+                    break;
+                case LirOp::ObjIdentityHash:
+                    emitWithLine(yk_encode_insn_abc(YK_OP_OBJ_ID_HASH, 0u, static_cast<uint16_t>(inst.dst), static_cast<uint16_t>(inst.lhs), 0u), line);
+                    break;
+                case LirOp::AnyToString:
+                    emitWithLine(yk_encode_insn_abc(YK_OP_ANY_TO_STR, 0u, static_cast<uint16_t>(inst.dst), static_cast<uint16_t>(inst.lhs), 0u), line);
+                    break;
+                case LirOp::AnyHash:
+                    emitWithLine(yk_encode_insn_abc(YK_OP_ANY_HASH, 0u, static_cast<uint16_t>(inst.dst), static_cast<uint16_t>(inst.lhs), 0u), line);
+                    break;
+                case LirOp::AnyEq:
+                    emitWithLine(yk_encode_insn_abc(YK_OP_ANY_EQ, 0u, static_cast<uint16_t>(inst.dst), static_cast<uint16_t>(inst.lhs), static_cast<uint16_t>(inst.rhs)), line);
+                    break;
+                case LirOp::VCall: {
+                    for (size_t ai = 0; ai < inst.args.size(); ++ai) {
+                        uint16_t dstReg = static_cast<uint16_t>(argWindowBase + ai);
+                        uint16_t srcReg = static_cast<uint16_t>(inst.args[ai]);
+                        emitWithLine(yk_encode_insn_abc(YK_OP_MOV, 0u, dstReg, srcReg, 0u), line);
+                    }
+                    uint32_t cidx = internU64(inst.immU64);
+                    emitWithLine(yk_encode_insn_aimm(YK_OP_CONST_POOL, 0u, vslotReg, cidx), line);
+                    uint16_t dstReg = (inst.dst != INVALID_LIR_ID) ? static_cast<uint16_t>(inst.dst) : argWindowBase;
+                    if (regCount <= dstReg) {
+                        regCount = static_cast<uint16_t>(dstReg + 1u);
+                        while (ef.localTypeIndices.size() < regCount) {
+                            ef.localTypeIndices.push_back(0u);
+                        }
+                    }
+                    emitWithLine(yk_encode_insn_abc(YK_OP_VCALL, static_cast<uint8_t>(inst.args.size()), dstReg, argWindowBase, vslotReg), line);
+                    break;
+                }
                 case LirOp::BoundsCheck:
                     emitWithLine(yk_encode_insn_aimm(YK_OP_BOUNDS_CHECK, 0u, static_cast<uint16_t>(inst.lhs), static_cast<uint32_t>(inst.immU64)), line);
                     break;
@@ -583,21 +649,32 @@ std::vector<uint8_t> emitBytecode(const LirModule& mod) {
     const auto& allTypes = mod.types.allTypes();
     writeU32(out, static_cast<uint32_t>(allTypes.size()));
     for (const auto& ti : allTypes) {
+        const auto& refVec = (ti.kind == TypeKind::Class) ? ti.heapRefOffsets : ti.refOffsets;
         writeU64(out, ti.typeHash);
         writeString(out, ti.name);
         writeU8(out, static_cast<uint8_t>(toRuntimeTypeKind(mod.types, ti.id)));
         writeU32(out, ti.size);
         writeU32(out, ti.align);
+        writeU32(out, ti.heapSize);
         writeU32(out, mod.types.isValid(ti.elemType) ? ti.elemType : 0u);
         writeU32(out, ti.arrayLen);
         writeU32(out, static_cast<uint32_t>(ti.fields.size()));
-        writeU32(out, static_cast<uint32_t>(ti.refOffsets.size()));
+        writeU32(out, static_cast<uint32_t>(refVec.size()));
+        writeU32(out, static_cast<uint32_t>(ti.interfaceTypeHashes.size()));
+        writeU32(out, static_cast<uint32_t>(ti.vtable.size()));
         for (const auto& f : ti.fields) {
             writeU32(out, f.offset);
             writeU32(out, mod.types.isValid(f.type) ? f.type : 0u);
         }
-        for (uint32_t ro : ti.refOffsets) {
+        for (uint32_t ro : refVec) {
             writeU32(out, ro);
+        }
+        for (uint64_t iid : ti.interfaceTypeHashes) {
+            writeU64(out, iid);
+        }
+        for (const auto& vs : ti.vtable) {
+            writeU64(out, vs.slotHash);
+            writeU32(out, vs.funcId);
         }
     }
 
@@ -623,6 +700,12 @@ std::vector<uint8_t> emitBytecode(const LirModule& mod) {
 
     for (const auto& g : mod.globals) {
         writeU32(out, mod.types.isValid(g.type) ? g.type : 0u);
+    }
+
+    writeU32(out, static_cast<uint32_t>(mod.singletons.size()));
+    for (const auto& s : mod.singletons) {
+        writeString(out, s.name);
+        writeU32(out, s.initFuncId);
     }
 
     for (const auto& ef : emittedFuncs) {

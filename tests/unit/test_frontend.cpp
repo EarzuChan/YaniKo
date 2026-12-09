@@ -287,3 +287,85 @@ fun main() { println(sum(1, 2)) }
     compileToHir("fun f() { @Native(\"x\") fun g() }", dLocal);
     YK_ASSERT_TRUE(dLocal.hasErrors());
 }
+
+YK_TEST(typechecker_m2_oop_interfaces_equality_and_captures) {
+    // 1. class 不能继承另一个 class，struct 不能实现 sealed/fun 接口或赋给接口
+    yk::DiagnosticEngine dInh("inh.yk");
+    compileToHir("class A\nclass B : A", dInh);
+    YK_ASSERT_TRUE(dInh.hasErrors());
+
+    yk::DiagnosticEngine dStructSeal("st_seal.yk");
+    compileToHir("sealed interface E\nstruct S : E", dStructSeal);
+    YK_ASSERT_TRUE(dStructSeal.hasErrors());
+
+    yk::DiagnosticEngine dStructAssign("st_assign.yk");
+    compileToHir("interface I { fun f(): Int }\nstruct S : I { override fun f(): Int = 1 }\nfun g(s: S): I = s", dStructAssign);
+    YK_ASSERT_TRUE(dStructAssign.hasErrors());
+
+    // 2. fun interface 必须恰好 1 个抽象方法且无抽象属性
+    yk::DiagnosticEngine dFunI("fun_i.yk");
+    compileToHir("fun interface A { fun f(); fun g() }\nfun interface B { val x: Int; fun f() }", dFunI);
+    YK_ASSERT_TRUE(dFunI.hasErrors());
+    YK_ASSERT_TRUE(dFunI.items().size() >= 2);
+
+    // 3. data class 校验（至少 1 个主构造参数、全部 val/var、禁止手写 copy/componentN）
+    yk::DiagnosticEngine dData("data_cls.yk");
+    compileToHir("data class E()\ndata class BadP(x: Int)\ndata class BadC(val x: Int) { fun copy(): BadC = BadC(x); fun component1(): Int = x }", dData);
+    YK_ASSERT_TRUE(dData.hasErrors());
+    YK_ASSERT_TRUE(dData.items().size() >= 4);
+
+    // 4. ===/== 静态排斥规则（无关具体 class、class 与未实现接口、=== 用于值类型）
+    yk::DiagnosticEngine dEq("eq.yk");
+    compileToHir(R"(
+interface I
+class A
+class B : I
+fun main() {
+    val x = 1 === 1
+    val c1 = A() == B()
+    val c2 = A() === B()
+    val iRef: I = B()
+    val c3 = A() == iRef
+}
+)",
+                 dEq);
+    YK_ASSERT_TRUE(dEq.hasErrors());
+    YK_ASSERT_TRUE(dEq.items().size() >= 4);
+
+    // 5. companion 值引用校验与禁止隐式 Foo.Companion 成员
+    yk::DiagnosticEngine dComp("comp.yk");
+    compileToHir("class NoComp\nclass HasComp { companion { val k = 1 } }\nfun main() { val x: AnyRef = NoComp; val y = HasComp.Companion }", dComp);
+    YK_ASSERT_TRUE(dComp.hasErrors());
+    YK_ASSERT_TRUE(dComp.items().size() >= 2);
+
+    // 6. sealed interface when 缺少分支报错
+    yk::DiagnosticEngine dSealed("sealed.yk");
+    compileToHir("sealed interface E\nobject A : E\nobject B : E\nfun f(e: E): Int = when (e) { A -> 1 }", dSealed);
+    YK_ASSERT_TRUE(dSealed.hasErrors());
+
+    // 7. 局部类 / 匿名对象捕获外层可变 var 报错；private set 禁止外部赋值；struct val 禁止调用 setter
+    yk::DiagnosticEngine dCap("cap.yk");
+    compileToHir(R"(
+interface I { fun f(): Int }
+struct S(var n: Int) {
+    var p: Int = 0
+        set(v) { n = v }
+}
+class Box {
+    var sec: Int = 0
+        private set
+}
+fun main() {
+    var mut = 1
+    val o = object : I { override fun f(): Int = mut }
+    class L { fun g(): Int = mut }
+    val b = Box()
+    b.sec = 2
+    val s = S(1)
+    s.p = 3
+}
+)",
+                 dCap);
+    YK_ASSERT_TRUE(dCap.hasErrors());
+    YK_ASSERT_TRUE(dCap.items().size() >= 4);
+}
