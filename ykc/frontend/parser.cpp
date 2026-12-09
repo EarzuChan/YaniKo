@@ -60,13 +60,14 @@ void Parser::synchronizeTopLevel() {
     while (!isAtEnd()) {
         if (check(TokenKind::Newline) || check(TokenKind::Semicolon)) {
             skipSeparators();
-            if (check(TokenKind::KwFun) || check(TokenKind::KwVal) || check(TokenKind::KwVar) || check(TokenKind::KwConst) || check(TokenKind::KwStruct) || checkSoftKeyword("data") || checkSoftKeyword("public") ||
-                checkSoftKeyword("internal") || checkSoftKeyword("private") || check(TokenKind::At)) {
+            if (check(TokenKind::KwFun) || check(TokenKind::KwVal) || check(TokenKind::KwVar) || check(TokenKind::KwConst) || check(TokenKind::KwStruct) || check(TokenKind::KwClass) || check(TokenKind::KwInterface) ||
+                check(TokenKind::KwObject) || checkSoftKeyword("data") || checkSoftKeyword("sealed") || checkSoftKeyword("public") || checkSoftKeyword("internal") || checkSoftKeyword("private") || check(TokenKind::At)) {
                 return;
             }
             continue;
         }
-        if (check(TokenKind::KwFun) || check(TokenKind::KwVal) || check(TokenKind::KwVar) || check(TokenKind::KwConst) || check(TokenKind::KwStruct)) {
+        if (check(TokenKind::KwFun) || check(TokenKind::KwVal) || check(TokenKind::KwVar) || check(TokenKind::KwConst) || check(TokenKind::KwStruct) || check(TokenKind::KwClass) || check(TokenKind::KwInterface) ||
+            check(TokenKind::KwObject)) {
             return;
         }
         advance();
@@ -113,6 +114,9 @@ AstTypeName Parser::parseTypeName() {
     AstTypeName tn;
     tn.loc = peek().loc;
     tn.name = parseIdentifierName("type name");
+    while (match(TokenKind::Dot)) {
+        tn.name += "." + parseIdentifierName("nested type name");
+    }
     if (match(TokenKind::Lt)) {
         if (tn.name == "InlineArray") {
             AstTypeName elem = parseTypeName();
@@ -178,6 +182,14 @@ Parser::DeclModifiers Parser::parseDeclModifiers() {
             advance();
             mods.isData = true;
             progressed = true;
+        } else if (checkSoftKeyword("sealed")) {
+            advance();
+            mods.isSealed = true;
+            progressed = true;
+        } else if (checkSoftKeyword("override")) {
+            advance();
+            mods.isOverride = true;
+            progressed = true;
         } else if (checkSoftKeyword("mutating")) {
             advance();
             mods.isMutating = true;
@@ -201,6 +213,83 @@ Parser::DeclModifiers Parser::parseDeclModifiers() {
     return mods;
 }
 
+bool Parser::looksLikeLocalDecl() const {
+    size_t i = 0;
+    auto peekAt = [&](size_t off) -> const Token& {
+        if (m_pos + off >= m_tokens.size()) {
+            return m_tokens.back();
+        }
+        return m_tokens[m_pos + off];
+    };
+    while (true) {
+        const Token& t = peekAt(i);
+        if (t.kind == TokenKind::At) {
+            ++i;
+            if (peekAt(i).kind != TokenKind::Identifier) {
+                return false;
+            }
+            ++i;
+            if (peekAt(i).kind == TokenKind::LParen) {
+                int depth = 1;
+                ++i;
+                while (depth > 0 && peekAt(i).kind != TokenKind::EndOfFile) {
+                    if (peekAt(i).kind == TokenKind::LParen) {
+                        ++depth;
+                    } else if (peekAt(i).kind == TokenKind::RParen) {
+                        --depth;
+                    }
+                    ++i;
+                }
+            }
+            while (peekAt(i).kind == TokenKind::Newline || peekAt(i).kind == TokenKind::Semicolon) {
+                ++i;
+            }
+            continue;
+        }
+        if (t.kind == TokenKind::Identifier && (t.text == "public" || t.text == "internal" || t.text == "private" || t.text == "data" || t.text == "sealed" || t.text == "operator")) {
+            ++i;
+            continue;
+        }
+        break;
+    }
+    const Token& k = peekAt(i);
+    return k.kind == TokenKind::KwFun || k.kind == TokenKind::KwClass || k.kind == TokenKind::KwStruct || k.kind == TokenKind::KwInterface;
+}
+
+bool Parser::looksLikePropertyAccessor() const {
+    size_t i = 0;
+    auto peekAt = [&](size_t off) -> const Token& {
+        if (m_pos + off >= m_tokens.size()) {
+            return m_tokens.back();
+        }
+        return m_tokens[m_pos + off];
+    };
+    while (peekAt(i).kind == TokenKind::Newline) {
+        ++i;
+    }
+    bool hasVis = false;
+    if (peekAt(i).kind == TokenKind::Identifier && (peekAt(i).text == "public" || peekAt(i).text == "internal" || peekAt(i).text == "private")) {
+        hasVis = true;
+        ++i;
+    }
+    const Token& kw = peekAt(i);
+    if (kw.kind != TokenKind::Identifier) {
+        return false;
+    }
+    if (kw.text == "get") {
+        return peekAt(i + 1).kind == TokenKind::LParen;
+    }
+    if (kw.text == "set") {
+        if (peekAt(i + 1).kind == TokenKind::LParen) {
+            return true;
+        }
+        if (hasVis && peekAt(i + 1).kind != TokenKind::Colon && peekAt(i + 1).kind != TokenKind::Assign) {
+            return true;
+        }
+    }
+    return false;
+}
+
 AstModule Parser::parseModule() {
     AstModule mod;
     skipSeparators();
@@ -215,6 +304,12 @@ void Parser::parseTopLevelDecl(AstModule& mod) {
     DeclModifiers mods = parseDeclModifiers();
 
     if (match(TokenKind::KwFun)) {
+        if (match(TokenKind::KwInterface)) {
+            size_t idx = mod.structs.size();
+            mod.structs.push_back(parseTypeDecl(AstTypeDeclKind::Interface, std::move(mods), true, false, true));
+            mod.declOrder.push_back(AstModule::DeclRef{AstModule::DeclKind::Type, idx});
+            return;
+        }
         size_t idx = mod.functions.size();
         mod.functions.push_back(parseFuncDecl(std::move(mods)));
         mod.declOrder.push_back(AstModule::DeclRef{AstModule::DeclKind::Func, idx});
@@ -234,12 +329,30 @@ void Parser::parseTopLevelDecl(AstModule& mod) {
     }
     if (match(TokenKind::KwStruct)) {
         size_t idx = mod.structs.size();
-        mod.structs.push_back(parseStructDecl(std::move(mods)));
-        mod.declOrder.push_back(AstModule::DeclRef{AstModule::DeclKind::Struct, idx});
+        mod.structs.push_back(parseTypeDecl(AstTypeDeclKind::Struct, std::move(mods), false, false, true));
+        mod.declOrder.push_back(AstModule::DeclRef{AstModule::DeclKind::Type, idx});
+        return;
+    }
+    if (match(TokenKind::KwClass)) {
+        size_t idx = mod.structs.size();
+        mod.structs.push_back(parseTypeDecl(AstTypeDeclKind::Class, std::move(mods), false, false, true));
+        mod.declOrder.push_back(AstModule::DeclRef{AstModule::DeclKind::Type, idx});
+        return;
+    }
+    if (match(TokenKind::KwObject)) {
+        size_t idx = mod.structs.size();
+        mod.structs.push_back(parseTypeDecl(AstTypeDeclKind::Object, std::move(mods), false, false, true));
+        mod.declOrder.push_back(AstModule::DeclRef{AstModule::DeclKind::Type, idx});
+        return;
+    }
+    if (match(TokenKind::KwInterface)) {
+        size_t idx = mod.structs.size();
+        mod.structs.push_back(parseTypeDecl(AstTypeDeclKind::Interface, std::move(mods), false, false, true));
+        mod.declOrder.push_back(AstModule::DeclRef{AstModule::DeclKind::Type, idx});
         return;
     }
 
-    m_diag.error(peek().loc, "expected top-level declaration ('fun', 'val', 'var', 'const val', or 'struct')");
+    m_diag.error(peek().loc, "expected top-level declaration ('fun', 'val', 'var', 'const val', 'struct', 'class', 'object', or 'interface')");
     synchronizeTopLevel();
 }
 
@@ -276,15 +389,16 @@ AstGlobalVarDecl Parser::parseGlobalVarDecl(bool isVal, DeclModifiers mods) {
     return decl;
 }
 
-AstFuncDecl Parser::parseFuncDecl(DeclModifiers mods, bool expectTrailingSep) {
+AstFuncDecl Parser::parseFuncDecl(DeclModifiers mods, bool expectTrailingSep, bool allowAbstract) {
     AstFuncDecl fn;
     fn.loc = previous().loc;
     fn.visibility = mods.visibility;
     fn.isMutating = mods.isMutating;
+    fn.isOverride = mods.isOverride;
     fn.isOperator = mods.isOperator;
     fn.isInfix = mods.isInfix;
     fn.annotations = std::move(mods.annotations);
-    if (mods.isConst || mods.isData) {
+    if (mods.isConst || mods.isData || mods.isSealed) {
         m_diag.error(fn.loc, "invalid modifier on function declaration");
     }
     fn.name = parseIdentifierName("function name");
@@ -341,9 +455,9 @@ AstFuncDecl Parser::parseFuncDecl(DeclModifiers mods, bool expectTrailingSep) {
         if (expectTrailingSep && !expectSeparatorOrEnd("function declaration")) {
             synchronizeTopLevel();
         }
-    } else if (hasNativeAnn || m_allowPreludeBuiltins) {
+    } else if (hasNativeAnn || m_allowPreludeBuiltins || allowAbstract) {
         fn.isExprBody = false;
-        if (expectTrailingSep && !expectSeparatorOrEnd(hasNativeAnn ? "@Native function declaration" : "prelude builtin function declaration")) {
+        if (expectTrailingSep && !expectSeparatorOrEnd(hasNativeAnn ? "@Native function declaration" : "function declaration")) {
             synchronizeTopLevel();
         }
     } else {
@@ -356,23 +470,257 @@ AstFuncDecl Parser::parseFuncDecl(DeclModifiers mods, bool expectTrailingSep) {
     return fn;
 }
 
-AstStructDecl Parser::parseStructDecl(DeclModifiers mods) {
-    AstStructDecl st;
-    st.loc = previous().loc;
-    st.visibility = mods.visibility;
-    st.isData = mods.isData;
-    st.annotations = std::move(mods.annotations);
-    if (mods.isConst || mods.isMutating || mods.isOperator || mods.isInfix) {
-        m_diag.error(st.loc, "invalid modifier on struct declaration");
+void Parser::parsePropertyAccessors(AstStructFieldDecl& fld) {
+    for (int accCount = 0; accCount < 2 && looksLikePropertyAccessor(); ++accCount) {
+        while (match(TokenKind::Newline)) {
+        }
+        SourceLoc accLoc = peek().loc;
+        bool hasExplicitVis = false;
+        AstVisibility vis = fld.visibility;
+        if (checkSoftKeyword("public") || checkSoftKeyword("internal") || checkSoftKeyword("private")) {
+            hasExplicitVis = true;
+            std::string vs = advance().text;
+            vis = (vs == "public") ? AstVisibility::Public : (vs == "private" ? AstVisibility::Private : AstVisibility::Internal);
+        }
+        if (checkSoftKeyword("get")) {
+            advance();
+            if (fld.getter.present) {
+                m_diag.error(accLoc, "duplicate 'get' accessor on property '" + fld.name + "'");
+            }
+            if (hasExplicitVis && vis != fld.visibility) {
+                m_diag.error(accLoc, "getter visibility must match property visibility");
+            }
+            expect(TokenKind::LParen, "expected '(' after 'get'");
+            expect(TokenKind::RParen, "expected ')' after 'get('");
+            while (check(TokenKind::Newline) && (peek(1).kind == TokenKind::LBrace || peek(1).kind == TokenKind::Assign)) {
+                advance();
+            }
+            fld.getter.present = true;
+            fld.getter.loc = accLoc;
+            fld.getter.hasExplicitVis = hasExplicitVis;
+            fld.getter.visibility = vis;
+            if (match(TokenKind::Assign)) {
+                fld.getter.isExprBody = true;
+                fld.getter.body = parseExpr();
+            } else if (check(TokenKind::LBrace)) {
+                fld.getter.isExprBody = false;
+                fld.getter.body = parseBlockExpr();
+            } else {
+                m_diag.error(peek().loc, "expected '{' or '=' after 'get()'");
+            }
+        } else if (checkSoftKeyword("set")) {
+            advance();
+            if (fld.isVal) {
+                m_diag.error(accLoc, "'val' property cannot have a 'set' accessor");
+            }
+            if (fld.setter.present) {
+                m_diag.error(accLoc, "duplicate 'set' accessor on property '" + fld.name + "'");
+            }
+            fld.setter.present = true;
+            fld.setter.loc = accLoc;
+            fld.setter.hasExplicitVis = hasExplicitVis;
+            fld.setter.visibility = vis;
+            if (match(TokenKind::LParen)) {
+                fld.setter.paramName = parseIdentifierName("setter parameter name");
+                expect(TokenKind::RParen, "expected ')' after setter parameter name");
+                while (check(TokenKind::Newline) && (peek(1).kind == TokenKind::LBrace || peek(1).kind == TokenKind::Assign)) {
+                    advance();
+                }
+                if (match(TokenKind::Assign)) {
+                    fld.setter.isExprBody = true;
+                    fld.setter.body = parseExpr();
+                } else if (check(TokenKind::LBrace)) {
+                    fld.setter.isExprBody = false;
+                    fld.setter.body = parseBlockExpr();
+                } else {
+                    m_diag.error(peek().loc, "expected '{' or '=' after 'set(...)'");
+                }
+            }
+        }
     }
-    st.name = parseIdentifierName("struct name");
+}
 
-    if (match(TokenKind::LParen)) {
-        st.hasPrimaryCtor = true;
+void Parser::parseTypeBody(AstTypeDecl& td) {
+    bool isIface = (td.kind == AstTypeDeclKind::Interface);
+    expect(TokenKind::LBrace, "expected '{'");
+    skipSeparators();
+    while (!isAtEnd() && !check(TokenKind::RBrace)) {
+        size_t before = m_pos;
+        DeclModifiers memMods = parseDeclModifiers();
+
+        if (match(TokenKind::KwCompanion)) {
+            if (td.kind == AstTypeDeclKind::Companion || td.isAnonymous) {
+                m_diag.error(previous().loc, "'companion' is not allowed inside a companion or anonymous object");
+            }
+            if (td.companion != nullptr) {
+                m_diag.error(previous().loc, "only one 'companion' is allowed per type");
+            }
+            auto comp = std::make_unique<AstTypeDecl>(parseTypeDecl(AstTypeDeclKind::Companion, std::move(memMods), false, false, false));
+            if (td.companion == nullptr) {
+                td.companion = std::move(comp);
+            }
+            expectSeparatorOrEnd("companion declaration");
+        } else if (match(TokenKind::KwClass)) {
+            td.nestedTypes.push_back(std::make_unique<AstTypeDecl>(parseTypeDecl(AstTypeDeclKind::Class, std::move(memMods), false, false, false)));
+            expectSeparatorOrEnd("nested class declaration");
+        } else if (match(TokenKind::KwStruct)) {
+            td.nestedTypes.push_back(std::make_unique<AstTypeDecl>(parseTypeDecl(AstTypeDeclKind::Struct, std::move(memMods), false, false, false)));
+            expectSeparatorOrEnd("nested struct declaration");
+        } else if (match(TokenKind::KwObject)) {
+            td.nestedTypes.push_back(std::make_unique<AstTypeDecl>(parseTypeDecl(AstTypeDeclKind::Object, std::move(memMods), false, false, false)));
+            expectSeparatorOrEnd("nested object declaration");
+        } else if (match(TokenKind::KwInterface)) {
+            td.nestedTypes.push_back(std::make_unique<AstTypeDecl>(parseTypeDecl(AstTypeDeclKind::Interface, std::move(memMods), false, false, false)));
+            expectSeparatorOrEnd("nested interface declaration");
+        } else if (match(TokenKind::KwFun)) {
+            if (match(TokenKind::KwInterface)) {
+                td.nestedTypes.push_back(std::make_unique<AstTypeDecl>(parseTypeDecl(AstTypeDeclKind::Interface, std::move(memMods), true, false, false)));
+                expectSeparatorOrEnd("nested fun interface declaration");
+            } else {
+                td.methods.push_back(parseFuncDecl(std::move(memMods), true, isIface));
+            }
+        } else if (checkSoftKeyword("init")) {
+            advance();
+            if (isIface) {
+                m_diag.error(previous().loc, "'init' block is not allowed in interface");
+            }
+            if (memMods.hasExplicitVis || memMods.isConst || memMods.isData || memMods.isMutating || memMods.isOperator || memMods.isInfix || memMods.isOverride || memMods.isSealed) {
+                m_diag.error(previous().loc, "invalid modifier on 'init' block");
+            }
+            auto initBody = parseBlockExpr();
+            size_t idx = td.initBlocks.size();
+            td.initBlocks.push_back(std::move(initBody));
+            td.initOrder.push_back(AstStructMemberItem{AstStructMemberItem::Kind::InitBlock, idx});
+            expectSeparatorOrEnd("init block");
+        } else if (checkSoftKeyword("constructor")) {
+            SourceLoc cLoc = advance().loc;
+            if (isIface || td.kind == AstTypeDeclKind::Object || td.kind == AstTypeDeclKind::Companion || td.isAnonymous) {
+                m_diag.error(cLoc, "constructors are not allowed in interface, object, or companion");
+            }
+            AstSecondaryCtor ctor;
+            ctor.loc = cLoc;
+            ctor.visibility = memMods.visibility;
+            expect(TokenKind::LParen, "expected '(' after 'constructor'");
+            if (!check(TokenKind::RParen)) {
+                while (!isAtEnd()) {
+                    AstParam p;
+                    p.loc = peek().loc;
+                    p.name = parseIdentifierName("parameter name");
+                    expect(TokenKind::Colon, "expected ':' after parameter name");
+                    p.type = parseTypeName();
+                    if (match(TokenKind::Assign)) {
+                        p.defaultValue = parseExpr();
+                    }
+                    ctor.params.push_back(std::move(p));
+                    if (!match(TokenKind::Comma)) {
+                        break;
+                    }
+                    if (check(TokenKind::RParen)) {
+                        break;
+                    }
+                }
+            }
+            expect(TokenKind::RParen, "expected ')' after constructor parameters");
+            if (match(TokenKind::Colon)) {
+                if (match(TokenKind::KwThis)) {
+                    ctor.hasDelegateThis = true;
+                    expect(TokenKind::LParen, "expected '(' after 'this'");
+                    parseCallArgs(ctor.delegateArgs);
+                    expect(TokenKind::RParen, "expected ')' after constructor delegation arguments");
+                } else {
+                    m_diag.error(peek().loc, "expected 'this' in secondary constructor delegation");
+                }
+            }
+            while (check(TokenKind::Newline) && peek(1).kind == TokenKind::LBrace) {
+                advance();
+            }
+            if (check(TokenKind::LBrace)) {
+                ctor.body = parseBlockExpr();
+            } else {
+                auto emptyBlk = std::make_unique<AstExpr>();
+                emptyBlk->kind = AstExpr::Kind::Block;
+                emptyBlk->loc = ctor.loc;
+                ctor.body = std::move(emptyBlk);
+            }
+            td.secondaryCtors.push_back(std::move(ctor));
+            expectSeparatorOrEnd("secondary constructor");
+        } else if (match(TokenKind::KwVal) || match(TokenKind::KwVar)) {
+            bool isValField = (previous().kind == TokenKind::KwVal);
+            AstStructFieldDecl fld;
+            fld.loc = previous().loc;
+            fld.visibility = memMods.visibility;
+            fld.isVal = isValField;
+            fld.isOverride = memMods.isOverride;
+            fld.annotations = std::move(memMods.annotations);
+            fld.name = parseIdentifierName("field name");
+            if (match(TokenKind::Colon)) {
+                fld.hasTypeAnnot = true;
+                fld.typeAnnot = parseTypeName();
+            }
+            if (match(TokenKind::Assign)) {
+                fld.initExpr = parseExpr();
+            }
+            if (!isIface) {
+                parsePropertyAccessors(fld);
+            }
+            size_t idx = td.bodyFields.size();
+            td.bodyFields.push_back(std::move(fld));
+            td.initOrder.push_back(AstStructMemberItem{AstStructMemberItem::Kind::Field, idx});
+            expectSeparatorOrEnd("property declaration");
+        } else {
+            m_diag.error(peek().loc, "expected type member ('val', 'var', 'fun', 'init', 'constructor', 'companion', or nested type)");
+            synchronizeStmt();
+        }
+
+        skipSeparators();
+        if (m_pos == before) {
+            advance();
+        }
+    }
+    expect(TokenKind::RBrace, "expected '}' at end of type body");
+}
+
+AstTypeDecl Parser::parseTypeDecl(AstTypeDeclKind kind, DeclModifiers mods, bool isFunInterface, bool isAnonymous, bool expectTrailingSep) {
+    AstTypeDecl td;
+    td.kind = kind;
+    td.loc = previous().loc;
+    td.visibility = mods.visibility;
+    td.isData = mods.isData;
+    td.isSealed = mods.isSealed;
+    td.isFunInterface = isFunInterface;
+    td.isAnonymous = isAnonymous;
+    td.annotations = std::move(mods.annotations);
+
+    if (mods.isConst || mods.isMutating || mods.isOperator || mods.isInfix || mods.isOverride) {
+        m_diag.error(td.loc, "invalid modifier on type declaration");
+    }
+    if (mods.isData && kind != AstTypeDeclKind::Struct && kind != AstTypeDeclKind::Class) {
+        m_diag.error(td.loc, "'data' can only modify 'struct' or 'class'");
+    }
+    if ((mods.isSealed || isFunInterface) && kind != AstTypeDeclKind::Interface) {
+        m_diag.error(td.loc, "'sealed' / 'fun' can only modify 'interface'");
+    }
+    if (mods.isSealed && isFunInterface) {
+        m_diag.error(td.loc, "interface cannot be both 'sealed' and 'fun'");
+    }
+
+    if (kind == AstTypeDeclKind::Companion) {
+        td.name = "Companion";
+    } else if (isAnonymous) {
+        td.name = "<anonymous>";
+    } else {
+        td.name = parseIdentifierName("type name");
+    }
+
+    if ((kind == AstTypeDeclKind::Struct || kind == AstTypeDeclKind::Class) && match(TokenKind::LParen)) {
+        td.hasPrimaryCtor = true;
         if (!check(TokenKind::RParen)) {
             while (!isAtEnd()) {
+                DeclModifiers pMods = parseDeclModifiers();
                 AstParam param;
-                param.annotations = parseAnnotations();
+                param.annotations = std::move(pMods.annotations);
+                param.isOverride = pMods.isOverride;
+                param.visibility = pMods.visibility;
                 param.loc = peek().loc;
                 if (match(TokenKind::KwVal)) {
                     param.hasValVar = true;
@@ -387,7 +735,7 @@ AstStructDecl Parser::parseStructDecl(DeclModifiers mods) {
                 if (match(TokenKind::Assign)) {
                     param.defaultValue = parseExpr();
                 }
-                st.primaryParams.push_back(std::move(param));
+                td.primaryParams.push_back(std::move(param));
                 if (!match(TokenKind::Comma)) {
                     break;
                 }
@@ -399,111 +747,29 @@ AstStructDecl Parser::parseStructDecl(DeclModifiers mods) {
         expect(TokenKind::RParen, "expected ')' after primary constructor parameters");
     }
 
+    if (match(TokenKind::Colon)) {
+        while (!isAtEnd()) {
+            td.superInterfaces.push_back(parseTypeName());
+            if (!match(TokenKind::Comma)) {
+                break;
+            }
+        }
+    }
+
     while (check(TokenKind::Newline) && peek(1).kind == TokenKind::LBrace) {
         advance();
     }
 
-    if (match(TokenKind::LBrace)) {
-        skipSeparators();
-        while (!isAtEnd() && !check(TokenKind::RBrace)) {
-            size_t before = m_pos;
-            DeclModifiers memMods = parseDeclModifiers();
-
-            if (checkSoftKeyword("init")) {
-                advance();
-                if (memMods.hasExplicitVis || memMods.isConst || memMods.isData || memMods.isMutating || memMods.isOperator || memMods.isInfix) {
-                    m_diag.error(previous().loc, "invalid modifier on 'init' block");
-                }
-                auto initBody = parseBlockExpr();
-                size_t idx = st.initBlocks.size();
-                st.initBlocks.push_back(std::move(initBody));
-                st.initOrder.push_back(AstStructMemberItem{AstStructMemberItem::Kind::InitBlock, idx});
-                expectSeparatorOrEnd("init block");
-            } else if (checkSoftKeyword("constructor")) {
-                SourceLoc cLoc = advance().loc;
-                AstSecondaryCtor ctor;
-                ctor.loc = cLoc;
-                ctor.visibility = memMods.visibility;
-                expect(TokenKind::LParen, "expected '(' after 'constructor'");
-                if (!check(TokenKind::RParen)) {
-                    while (!isAtEnd()) {
-                        AstParam p;
-                        p.loc = peek().loc;
-                        p.name = parseIdentifierName("parameter name");
-                        expect(TokenKind::Colon, "expected ':' after parameter name");
-                        p.type = parseTypeName();
-                        if (match(TokenKind::Assign)) {
-                            p.defaultValue = parseExpr();
-                        }
-                        ctor.params.push_back(std::move(p));
-                        if (!match(TokenKind::Comma)) {
-                            break;
-                        }
-                        if (check(TokenKind::RParen)) {
-                            break;
-                        }
-                    }
-                }
-                expect(TokenKind::RParen, "expected ')' after constructor parameters");
-                if (match(TokenKind::Colon)) {
-                    if (match(TokenKind::KwThis)) {
-                        ctor.hasDelegateThis = true;
-                        expect(TokenKind::LParen, "expected '(' after 'this'");
-                        parseCallArgs(ctor.delegateArgs);
-                        expect(TokenKind::RParen, "expected ')' after constructor delegation arguments");
-                    } else {
-                        m_diag.error(peek().loc, "expected 'this' in secondary constructor delegation");
-                    }
-                }
-                while (check(TokenKind::Newline) && peek(1).kind == TokenKind::LBrace) {
-                    advance();
-                }
-                if (check(TokenKind::LBrace)) {
-                    ctor.body = parseBlockExpr();
-                } else {
-                    auto emptyBlk = std::make_unique<AstExpr>();
-                    emptyBlk->kind = AstExpr::Kind::Block;
-                    emptyBlk->loc = ctor.loc;
-                    ctor.body = std::move(emptyBlk);
-                }
-                st.secondaryCtors.push_back(std::move(ctor));
-                expectSeparatorOrEnd("secondary constructor");
-            } else if (match(TokenKind::KwFun)) {
-                st.methods.push_back(parseFuncDecl(std::move(memMods)));
-            } else if (match(TokenKind::KwVal) || match(TokenKind::KwVar)) {
-                bool isValField = (previous().kind == TokenKind::KwVal);
-                AstStructFieldDecl fld;
-                fld.loc = previous().loc;
-                fld.visibility = memMods.visibility;
-                fld.isVal = isValField;
-                fld.annotations = std::move(memMods.annotations);
-                fld.name = parseIdentifierName("field name");
-                if (match(TokenKind::Colon)) {
-                    fld.hasTypeAnnot = true;
-                    fld.typeAnnot = parseTypeName();
-                }
-                if (match(TokenKind::Assign)) {
-                    fld.initExpr = parseExpr();
-                }
-                size_t idx = st.bodyFields.size();
-                st.bodyFields.push_back(std::move(fld));
-                st.initOrder.push_back(AstStructMemberItem{AstStructMemberItem::Kind::Field, idx});
-                expectSeparatorOrEnd("struct field declaration");
-            } else {
-                m_diag.error(peek().loc, "expected struct member ('val', 'var', 'fun', 'init', or 'constructor')");
-                synchronizeStmt();
-            }
-
-            skipSeparators();
-            if (m_pos == before) {
-                advance();
-            }
-        }
-        expect(TokenKind::RBrace, "expected '}' at end of struct");
+    if (check(TokenKind::LBrace)) {
+        parseTypeBody(td);
+    } else if (isAnonymous) {
+        m_diag.error(peek().loc, "expected '{' in anonymous object expression");
     }
 
-    expectSeparatorOrEnd("struct declaration");
-    return st;
+    if (expectTrailingSep) {
+        expectSeparatorOrEnd("type declaration");
+    }
+    return td;
 }
 
 void Parser::parseCallArgs(std::vector<AstCallArg>& outArgs) {
@@ -586,22 +852,43 @@ std::unique_ptr<AstStmt> Parser::parseStmt() {
     if (match(TokenKind::KwDefer)) {
         return parseDeferStmt();
     }
-    if (checkSoftKeyword("operator") && peek(1).kind == TokenKind::KwFun) {
+    if (looksLikeLocalDecl()) {
         DeclModifiers mods = parseDeclModifiers();
-        advance(); // 'fun'
-        auto stmt = std::make_unique<AstStmt>();
-        stmt->kind = AstStmt::Kind::LocalFunc;
-        stmt->localFunc = std::make_unique<AstFuncDecl>(parseFuncDecl(std::move(mods), false));
-        stmt->loc = stmt->localFunc->loc;
-        return stmt;
-    }
-    if (match(TokenKind::KwFun)) {
-        DeclModifiers mods;
-        auto stmt = std::make_unique<AstStmt>();
-        stmt->kind = AstStmt::Kind::LocalFunc;
-        stmt->localFunc = std::make_unique<AstFuncDecl>(parseFuncDecl(std::move(mods), false));
-        stmt->loc = stmt->localFunc->loc;
-        return stmt;
+        if (match(TokenKind::KwFun)) {
+            if (match(TokenKind::KwInterface)) {
+                auto stmt = std::make_unique<AstStmt>();
+                stmt->kind = AstStmt::Kind::LocalType;
+                stmt->localType = std::make_unique<AstTypeDecl>(parseTypeDecl(AstTypeDeclKind::Interface, std::move(mods), true, false, false));
+                stmt->loc = stmt->localType->loc;
+                return stmt;
+            }
+            auto stmt = std::make_unique<AstStmt>();
+            stmt->kind = AstStmt::Kind::LocalFunc;
+            stmt->localFunc = std::make_unique<AstFuncDecl>(parseFuncDecl(std::move(mods), false));
+            stmt->loc = stmt->localFunc->loc;
+            return stmt;
+        }
+        if (match(TokenKind::KwClass)) {
+            auto stmt = std::make_unique<AstStmt>();
+            stmt->kind = AstStmt::Kind::LocalType;
+            stmt->localType = std::make_unique<AstTypeDecl>(parseTypeDecl(AstTypeDeclKind::Class, std::move(mods), false, false, false));
+            stmt->loc = stmt->localType->loc;
+            return stmt;
+        }
+        if (match(TokenKind::KwStruct)) {
+            auto stmt = std::make_unique<AstStmt>();
+            stmt->kind = AstStmt::Kind::LocalType;
+            stmt->localType = std::make_unique<AstTypeDecl>(parseTypeDecl(AstTypeDeclKind::Struct, std::move(mods), false, false, false));
+            stmt->loc = stmt->localType->loc;
+            return stmt;
+        }
+        if (match(TokenKind::KwInterface)) {
+            auto stmt = std::make_unique<AstStmt>();
+            stmt->kind = AstStmt::Kind::LocalType;
+            stmt->localType = std::make_unique<AstTypeDecl>(parseTypeDecl(AstTypeDeclKind::Interface, std::move(mods), false, false, false));
+            stmt->loc = stmt->localType->loc;
+            return stmt;
+        }
     }
 
     // 检查循环标签 `label@ ...`
@@ -953,9 +1240,10 @@ int Parser::binaryPrecedence(size_t offset, BinaryOp& outOp, std::string& outInf
         outOp = BinaryOp::Neq;
         return 3;
     case TokenKind::EqEqEq:
+        outOp = BinaryOp::RefEq;
+        return 3;
     case TokenKind::NeqEqEq:
-        m_diag.error(t0.loc, "reference equality '===' / '!==' is only supported on reference types (requires M2)");
-        outOp = (t0.kind == TokenKind::EqEqEq) ? BinaryOp::Eq : BinaryOp::Neq;
+        outOp = BinaryOp::RefNeq;
         return 3;
     case TokenKind::AndAnd:
         outOp = BinaryOp::And;
@@ -1237,6 +1525,15 @@ std::unique_ptr<AstExpr> Parser::parsePrimary() {
         auto node = std::make_unique<AstExpr>();
         node->kind = AstExpr::Kind::This;
         node->loc = previous().loc;
+        return node;
+    }
+    if (match(TokenKind::KwObject)) {
+        SourceLoc oLoc = previous().loc;
+        DeclModifiers emptyMods;
+        auto node = std::make_unique<AstExpr>();
+        node->kind = AstExpr::Kind::ObjectExpr;
+        node->loc = oLoc;
+        node->objectDecl = std::make_unique<AstTypeDecl>(parseTypeDecl(AstTypeDeclKind::Object, std::move(emptyMods), false, true, false));
         return node;
     }
     if (check(TokenKind::Identifier)) {

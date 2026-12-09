@@ -237,7 +237,7 @@ struct TestChainNode {
 
 const uint32_t g_testNodeRefOffsets[1] = {static_cast<uint32_t>(offsetof(TestChainNode, next))};
 const YkTypeDesc g_testNodeTypeDesc = {
-    0x594B5F4E4F4445ULL, "TestChainNode", YK_TYPE_UNIT, static_cast<uint32_t>(sizeof(TestChainNode)), static_cast<uint32_t>(alignof(TestChainNode)), 1u, g_testNodeRefOffsets,
+    0x594B5F4E4F4445ULL, "TestChainNode", YK_TYPE_UNIT, static_cast<uint32_t>(sizeof(TestChainNode)), static_cast<uint32_t>(alignof(TestChainNode)), 1u, g_testNodeRefOffsets, 0u, 0u, nullptr, 0u, nullptr, nullptr,
 };
 
 struct TestFinalizerCtx {

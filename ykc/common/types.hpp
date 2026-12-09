@@ -30,9 +30,17 @@ enum class TypeKind : uint8_t {
     F64,
     Char,
     String,
+    AnyRef,
+    Interface,
+    Class,
     Struct,
     InlineArray,
     Range
+};
+
+struct VTableSlotInfo {
+    uint64_t slotHash = 0;
+    uint32_t funcId = INVALID_LIR_ID;
 };
 
 struct StructFieldInfo {
@@ -48,6 +56,7 @@ struct TypeInfo {
     TypeId id = INVALID_TYPE_ID;
     TypeKind kind = TypeKind::Invalid;
     std::string name;
+    std::string mangleName;
     uint64_t typeHash = 0;
     uint32_t size = 0;
     uint32_t align = 1;
@@ -58,11 +67,26 @@ struct TypeInfo {
     TypeId elemType = INVALID_TYPE_ID;
     uint32_t arrayLen = 0;
 
-    // Struct 元数据
+    // Struct / Class / Interface 元数据
     bool isDataStruct = false;
     bool isEmptyStruct = false;
     uint32_t explicitAlign = 0;
     std::vector<StructFieldInfo> fields;
+
+    // Class 堆布局与面向对象元数据
+    uint32_t heapSize = 0;
+    uint32_t heapAlign = 8;
+    std::vector<uint32_t> heapRefOffsets;
+    bool isDataClass = false;
+    bool isObject = false;
+    bool isCompanion = false;
+    bool isAnonymous = false;
+    bool isLocal = false;
+    bool isSealed = false;
+    bool isFunInterface = false;
+    std::vector<TypeId> implementedInterfaces;
+    std::vector<uint64_t> interfaceTypeHashes;
+    std::vector<VTableSlotInfo> vtable;
 };
 
 class TypeTable {
@@ -123,12 +147,20 @@ public:
     TypeId stringType() const {
         return m_string;
     }
+    TypeId anyRefType() const {
+        return m_anyRef;
+    }
 
     TypeId lookupBuiltin(const std::string& name) const;
     TypeId internArray(TypeId elemType, uint32_t len);
     TypeId internRange(TypeId elemType);
-    TypeId reserveStruct(const std::string& name, bool isData, uint32_t explicitAlign);
+    TypeId reserveStruct(const std::string& name, bool isData, uint32_t explicitAlign, const std::string& mangleName = "");
     void finalizeStructLayout(TypeId structId, std::vector<StructFieldInfo> fields);
+    TypeId reserveClass(const std::string& displayName, const std::string& mangleName, bool isData, bool isObject, bool isCompanion, bool isAnonymous, bool isLocal);
+    void finalizeClassLayout(TypeId classId, std::vector<StructFieldInfo> fields);
+    TypeId reserveInterface(const std::string& displayName, const std::string& mangleName, bool isSealed, bool isFun, bool isLocal);
+    void setTypeInterfaces(TypeId typeId, std::vector<TypeId> interfaces);
+    void setTypeVTable(TypeId typeId, std::vector<VTableSlotInfo> vtable);
 
     const TypeInfo& get(TypeId id) const;
     const std::string& nameOf(TypeId id) const;
@@ -144,6 +176,7 @@ public:
     bool isAggregate(TypeId id) const;
     bool isReference(TypeId id) const;
     bool hasReferences(TypeId id) const;
+    bool isSubtype(TypeId sub, TypeId sup) const;
     uint32_t intBitWidth(TypeId id) const;
 
     const std::vector<TypeInfo>& allTypes() const {
@@ -177,6 +210,7 @@ private:
     TypeId m_f64 = INVALID_TYPE_ID;
     TypeId m_char = INVALID_TYPE_ID;
     TypeId m_string = INVALID_TYPE_ID;
+    TypeId m_anyRef = INVALID_TYPE_ID;
 };
 
 } // namespace yk

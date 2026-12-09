@@ -1,0 +1,8 @@
+iface=42 render=Widget#42 tag=Tag(ui)
+comp=Hello from Companion, YaniKo compStr=Widget.Companion@21b965f4
+ev=101,202
+anon=Anon:world anonStr=<anonymous>@9454f priv=42 deg=<anonymous>@724c81ec
+local=12 next=L:15 lstr=LocalNum@51a8749b
+anyStr=hello eqStr=true hashStr=true
+anyCls=OtherEntity(10) eqCls=true eqDiff=false eqWidget=false
+refEq=false ifaceEq=true ifaceDiff=false

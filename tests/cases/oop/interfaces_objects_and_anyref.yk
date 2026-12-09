@@ -1,0 +1,108 @@
+interface Printable {
+    fun render(): String
+}
+
+interface Identifiable : Printable {
+    val id: Int
+}
+
+sealed interface Event {
+    fun code(): Int
+}
+
+object Open : Event {
+    override fun code(): Int = 100
+}
+
+object Close : Event {
+    override fun code(): Int = 200
+}
+
+fun interface Greeter {
+    fun greet(who: String): String
+}
+
+class Widget(override val id: Int, var title: String) : Identifiable {
+    companion : Greeter {
+        val defaultTitle: String = "Widget"
+        override fun greet(who: String): String = "Hello from Companion, $who"
+    }
+
+    class Tag(val name: String) {
+        fun describe(): String = "Tag($name)"
+    }
+
+    override fun render(): String = "$title#$id"
+}
+
+class OtherEntity(val id: Int) {
+    fun equals(other: OtherEntity): Boolean = id == other.id
+    fun hashCode(): Int = id
+    fun toString(): String = "OtherEntity($id)"
+}
+
+private fun makePrivateAnon(v: Int) = object {
+    val doubled: Int = v * 2
+}
+
+fun makeDegradedAnon(v: Int) = object {
+    val hidden: Int = v
+}
+
+fun evalEvent(e: Event): Int = when (e) {
+    Open -> e.code() + 1
+    Close -> e.code() + 2
+}
+
+fun callGreeter(g: Greeter, name: String): String = g.greet(name)
+
+fun main() {
+    val w = Widget(42, Widget.defaultTitle)
+    val idRef: Identifiable = w
+    val prRef: Printable = w
+    val tag = Widget.Tag("ui")
+    println("iface=${idRef.id} render=${prRef.render()} tag=${tag.describe()}")
+
+    // 伴生对象作为值传递与默认 toString
+    val gRef: Greeter = Widget
+    println("comp=${callGreeter(gRef, "YaniKo")} compStr=${Widget}")
+
+    // sealed interface + when 穷尽
+    println("ev=${evalEvent(Open)},${evalEvent(Close)}")
+
+    // 匿名对象（带接口 & 无父类型私有保留 & 公开退化 AnyRef）
+    val anonG = object : Greeter {
+        val prefix = "Anon"
+        override fun greet(who: String): String = "$prefix:$who"
+    }
+    val privAnon = makePrivateAnon(21)
+    val degAnon: AnyRef = makeDegradedAnon(99)
+    println("anon=${anonG.greet("world")} anonStr=${anonG} priv=${privAnon.doubled} deg=${degAnon}")
+
+    // 局部 interface 与局部 class（含只读捕获与递归构造）
+    val factor = 3
+    val prefix = "L"
+    {
+        interface Scaled {
+            fun value(): Int
+        }
+        class LocalNum(val base: Int) : Scaled {
+            override fun value(): Int = base * factor
+            fun next(): LocalNum = LocalNum(base + 1)
+            fun label(): String = "$prefix:${value()}"
+        }
+        val ln = LocalNum(4)
+        val sc: Scaled = ln
+        println("local=${sc.value()} next=${ln.next().label()} lstr=${ln}")
+    }
+
+    // AnyRef 动态分派（String / Class / Companion / 匿名对象）与运行时 equals
+    val r1: AnyRef = "hello"
+    val r2: AnyRef = "hel" + "lo"
+    val r3: AnyRef = OtherEntity(10)
+    val r4: AnyRef = OtherEntity(10)
+    val r5: AnyRef = Widget(1, "A")
+    println("anyStr=${r1.toString()} eqStr=${r1 == r2} hashStr=${r1.hashCode() == r2.hashCode()}")
+    println("anyCls=${r3.toString()} eqCls=${r3 == r4} eqDiff=${r1 == r3} eqWidget=${r3 == r5}")
+    println("refEq=${r3 === r4} ifaceEq=${idRef == w} ifaceDiff=${idRef == r3}")
+}

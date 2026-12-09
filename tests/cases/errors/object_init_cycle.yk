@@ -1,0 +1,13 @@
+object A {
+    val b: Int = B.v
+    val v: Int = 1
+}
+
+object B {
+    val a: Int = A.v
+    val v: Int = 2
+}
+
+fun main() {
+    println(A.b)
+}

@@ -25,7 +25,15 @@ uint64_t TypeTable::computeTypeHash(const std::string& canonicalName) {
 }
 
 TypeTable::TypeTable() {
-    m_types.push_back(TypeInfo{0, TypeKind::Invalid, "<error>", 0ULL, 0u, 1u});
+    TypeInfo inv;
+    inv.id = 0;
+    inv.kind = TypeKind::Invalid;
+    inv.name = "<error>";
+    inv.mangleName = "<error>";
+    inv.typeHash = 0ULL;
+    inv.size = 0u;
+    inv.align = 1u;
+    m_types.push_back(std::move(inv));
     m_unit = addBuiltin(TypeKind::Unit, "Unit", 0u, 1u, false);
     m_nothing = addBuiltin(TypeKind::Nothing, "Nothing", 0u, 1u, false);
     m_boolean = addBuiltin(TypeKind::Boolean, "Boolean", 1u, 1u, false);
@@ -45,6 +53,8 @@ TypeTable::TypeTable() {
     m_char = addBuiltin(TypeKind::Char, "Char", 4u, 4u, false);
     m_string = addBuiltin(TypeKind::String, "String", 8u, 8u, true);
     m_types[m_string].refOffsets.push_back(0u);
+    m_anyRef = addBuiltin(TypeKind::AnyRef, "AnyRef", 8u, 8u, true);
+    m_types[m_anyRef].refOffsets.push_back(0u);
 }
 
 TypeId TypeTable::addBuiltin(TypeKind kind, std::string name, uint32_t size, uint32_t align, bool hasRefs) {
@@ -53,6 +63,7 @@ TypeId TypeTable::addBuiltin(TypeKind kind, std::string name, uint32_t size, uin
     ti.id = id;
     ti.kind = kind;
     ti.typeHash = computeTypeHash(name);
+    ti.mangleName = name;
     ti.name = std::move(name);
     ti.size = size;
     ti.align = align;
@@ -86,6 +97,7 @@ TypeId TypeTable::internArray(TypeId elemType, uint32_t len) {
     ti.id = id;
     ti.kind = TypeKind::InlineArray;
     ti.name = "InlineArray<" + elemInfo.name + ", " + std::to_string(len) + ">";
+    ti.mangleName = ti.name;
     ti.typeHash = computeTypeHash(ti.name);
     ti.elemType = elemType;
     ti.arrayLen = len;
@@ -131,6 +143,7 @@ TypeId TypeTable::internRange(TypeId elemType) {
     ti.id = id;
     ti.kind = TypeKind::Range;
     ti.name = elemInfo.name + "Range";
+    ti.mangleName = ti.name;
     ti.typeHash = computeTypeHash(ti.name);
     ti.elemType = elemType;
     ti.size = totalSize;
@@ -141,13 +154,14 @@ TypeId TypeTable::internRange(TypeId elemType) {
     return id;
 }
 
-TypeId TypeTable::reserveStruct(const std::string& name, bool isData, uint32_t explicitAlign) {
+TypeId TypeTable::reserveStruct(const std::string& name, bool isData, uint32_t explicitAlign, const std::string& mangleName) {
     TypeId id = static_cast<TypeId>(m_types.size());
     TypeInfo ti;
     ti.id = id;
     ti.kind = TypeKind::Struct;
     ti.name = name;
-    ti.typeHash = computeTypeHash("struct:" + name);
+    ti.mangleName = mangleName.empty() ? name : mangleName;
+    ti.typeHash = computeTypeHash("struct:" + ti.mangleName);
     ti.isDataStruct = isData;
     ti.explicitAlign = explicitAlign;
     ti.size = (explicitAlign > 1u) ? explicitAlign : 1u;
@@ -207,6 +221,97 @@ void TypeTable::finalizeStructLayout(TypeId structId, std::vector<StructFieldInf
     m_types[structId].hasRefs = hasRefs;
     m_types[structId].refOffsets = std::move(refOffsets);
     m_types[structId].fields = std::move(fields);
+}
+
+TypeId TypeTable::reserveClass(const std::string& displayName, const std::string& mangleName, bool isData, bool isObject, bool isCompanion, bool isAnonymous, bool isLocal) {
+    TypeId id = static_cast<TypeId>(m_types.size());
+    TypeInfo ti;
+    ti.id = id;
+    ti.kind = TypeKind::Class;
+    ti.name = displayName;
+    ti.mangleName = mangleName;
+    ti.typeHash = computeTypeHash("class:" + mangleName);
+    ti.size = 8u;
+    ti.align = 8u;
+    ti.hasRefs = true;
+    ti.refOffsets.push_back(0u);
+    ti.heapSize = 24u;
+    ti.heapAlign = 8u;
+    ti.isDataClass = isData;
+    ti.isObject = isObject;
+    ti.isCompanion = isCompanion;
+    ti.isAnonymous = isAnonymous;
+    ti.isLocal = isLocal;
+    m_types.push_back(std::move(ti));
+    return id;
+}
+
+void TypeTable::finalizeClassLayout(TypeId classId, std::vector<StructFieldInfo> fields) {
+    if (classId == INVALID_TYPE_ID || classId >= m_types.size()) {
+        return;
+    }
+    // 堆对象头：16B YkObjHeader + 4B uint32_t 身份哈希
+    uint32_t offset = 20u;
+    uint32_t maxAlign = 8u;
+    std::vector<uint32_t> heapRefs;
+    for (auto& f : fields) {
+        const TypeInfo& fInfo = get(f.type);
+        uint32_t fAlign = std::max<uint32_t>({1u, fInfo.align, f.explicitAlign});
+        maxAlign = std::max(maxAlign, fAlign);
+        offset = alignUpU32(offset, fAlign);
+        f.offset = offset;
+        if (fInfo.hasRefs) {
+            for (uint32_t ro : fInfo.refOffsets) {
+                heapRefs.push_back(offset + ro);
+            }
+        }
+        offset += fInfo.size;
+    }
+    uint32_t totalHeap = alignUpU32(offset, maxAlign);
+    if (totalHeap < 24u) {
+        totalHeap = 24u;
+    }
+    m_types[classId].heapSize = totalHeap;
+    m_types[classId].heapAlign = maxAlign;
+    m_types[classId].heapRefOffsets = std::move(heapRefs);
+    m_types[classId].fields = std::move(fields);
+}
+
+TypeId TypeTable::reserveInterface(const std::string& displayName, const std::string& mangleName, bool isSealed, bool isFun, bool isLocal) {
+    TypeId id = static_cast<TypeId>(m_types.size());
+    TypeInfo ti;
+    ti.id = id;
+    ti.kind = TypeKind::Interface;
+    ti.name = displayName;
+    ti.mangleName = mangleName;
+    ti.typeHash = computeTypeHash("interface:" + mangleName);
+    ti.size = 8u;
+    ti.align = 8u;
+    ti.hasRefs = true;
+    ti.refOffsets.push_back(0u);
+    ti.isSealed = isSealed;
+    ti.isFunInterface = isFun;
+    ti.isLocal = isLocal;
+    m_types.push_back(std::move(ti));
+    return id;
+}
+
+void TypeTable::setTypeInterfaces(TypeId typeId, std::vector<TypeId> interfaces) {
+    if (typeId == INVALID_TYPE_ID || typeId >= m_types.size()) {
+        return;
+    }
+    m_types[typeId].implementedInterfaces = std::move(interfaces);
+    m_types[typeId].interfaceTypeHashes.clear();
+    for (TypeId iid : m_types[typeId].implementedInterfaces) {
+        m_types[typeId].interfaceTypeHashes.push_back(get(iid).typeHash);
+    }
+}
+
+void TypeTable::setTypeVTable(TypeId typeId, std::vector<VTableSlotInfo> vtable) {
+    if (typeId == INVALID_TYPE_ID || typeId >= m_types.size()) {
+        return;
+    }
+    m_types[typeId].vtable = std::move(vtable);
 }
 
 const TypeInfo& TypeTable::get(TypeId id) const {
@@ -277,11 +382,33 @@ bool TypeTable::isAggregate(TypeId id) const {
 }
 
 bool TypeTable::isReference(TypeId id) const {
-    return get(id).kind == TypeKind::String;
+    TypeKind k = get(id).kind;
+    return k == TypeKind::String || k == TypeKind::AnyRef || k == TypeKind::Interface || k == TypeKind::Class;
 }
 
 bool TypeTable::hasReferences(TypeId id) const {
     return get(id).hasRefs;
+}
+
+bool TypeTable::isSubtype(TypeId sub, TypeId sup) const {
+    if (sub == INVALID_TYPE_ID || sup == INVALID_TYPE_ID) {
+        return false;
+    }
+    if (sub == sup || sub == m_nothing) {
+        return true;
+    }
+    if (isReference(sub) && sup == m_anyRef) {
+        return true;
+    }
+    const TypeInfo& subInfo = get(sub);
+    if ((subInfo.kind == TypeKind::Class || subInfo.kind == TypeKind::Interface) && get(sup).kind == TypeKind::Interface) {
+        for (TypeId iid : subInfo.implementedInterfaces) {
+            if (iid == sup) {
+                return true;
+            }
+        }
+    }
+    return false;
 }
 
 uint32_t TypeTable::intBitWidth(TypeId id) const {

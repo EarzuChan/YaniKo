@@ -21,6 +21,8 @@ private:
         bool hasExplicitVis = false;
         bool isConst = false;
         bool isData = false;
+        bool isSealed = false;
+        bool isOverride = false;
         bool isMutating = false;
         bool isOperator = false;
         bool isInfix = false;
@@ -34,6 +36,8 @@ private:
     bool check(TokenKind kind) const;
     bool match(TokenKind kind);
     bool checkSoftKeyword(const char* word) const;
+    bool looksLikeLocalDecl() const;
+    bool looksLikePropertyAccessor() const;
     void skipSeparators();
     bool expectSeparatorOrEnd(const char* context);
     void synchronizeTopLevel();
@@ -46,8 +50,10 @@ private:
 
     void parseTopLevelDecl(AstModule& mod);
     AstGlobalVarDecl parseGlobalVarDecl(bool isVal, DeclModifiers mods);
-    AstFuncDecl parseFuncDecl(DeclModifiers mods, bool expectTrailingSep = true);
-    AstStructDecl parseStructDecl(DeclModifiers mods);
+    AstFuncDecl parseFuncDecl(DeclModifiers mods, bool expectTrailingSep = true, bool allowAbstract = false);
+    AstTypeDecl parseTypeDecl(AstTypeDeclKind kind, DeclModifiers mods, bool isFunInterface, bool isAnonymous, bool expectTrailingSep = true);
+    void parseTypeBody(AstTypeDecl& td);
+    void parsePropertyAccessors(AstStructFieldDecl& fld);
     void parseCallArgs(std::vector<AstCallArg>& outArgs);
     std::unique_ptr<AstTrailingLambda> parseTrailingLambda();
 

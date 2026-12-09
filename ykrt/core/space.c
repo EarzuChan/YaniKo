@@ -69,6 +69,7 @@ YkSpace* yk_space_create(void) {
     YkSpace* space = (YkSpace*)calloc(1, sizeof(YkSpace));
     if (space != NULL) {
         space->vm_max_frames = YKRT_DEFAULT_VM_MAX_FRAMES;
+        space->identity_rng_state = 0x9E3779B97F4A7C15ULL;
         ykrt_gc_init_space(space);
     }
     return space;
@@ -78,6 +79,8 @@ void yk_space_destroy(YkSpace* space) {
     if (space == NULL) {
         return;
     }
+    /* 先销毁 GC 堆（此时全部 VM/AOT 类型描述符仍然有效），再释放 VM 模块与类型表 */
+    ykrt_gc_destroy_space(space);
     if (g_vm_registered && g_vm_hooks.destroy_space != NULL && space->vm_state != NULL) {
         g_vm_hooks.destroy_space(space->vm_state);
         space->vm_state = NULL;
@@ -86,16 +89,20 @@ void yk_space_destroy(YkSpace* space) {
         for (uint32_t i = 0; i < space->module_cap; ++i) {
             free(space->modules[i].globals);
             free(space->modules[i].natives);
+            free(space->modules[i].singletons);
         }
         free(space->modules);
     }
+    free(space->singleton_init_stack);
+    space->singleton_init_stack = NULL;
+    space->singleton_init_len = 0u;
+    space->singleton_init_cap = 0u;
     if (space->natives != NULL) {
         for (uint32_t i = 0; i < space->native_count; ++i) {
             free(space->natives[i].name);
         }
         free(space->natives);
     }
-    ykrt_gc_destroy_space(space);
     if (tls_current_space == space) {
         tls_current_space = NULL;
     }
@@ -306,6 +313,20 @@ static const YkModuleDesc* find_registered_module(const char* name, uint32_t* ou
     return NULL;
 }
 
+static void unwind_restore_entry(YkSpace* space, const YkUnwindEntry* entry) {
+    while (space->singleton_init_len > entry->singleton_init_watermark) {
+        YkSingletonSlot* s = space->singleton_init_stack[--space->singleton_init_len];
+        s->instance = NULL;
+        s->state = YK_SINGLETON_FAILED;
+    }
+    space->top_frame = entry->frame_watermark;
+    restore_vm_watermark(space, entry->vm_frame_watermark);
+    while (space->enter_depth > entry->enter_depth) {
+        yk_space_leave(space);
+    }
+    space->unwind_top = entry->prev;
+}
+
 YkStatus yk_space_load_module(YkSpace* space, const char* module_name) {
     if (space == NULL || module_name == NULL) {
         return YK_ERR_INVALID_ARG;
@@ -365,9 +386,26 @@ YkStatus yk_space_load_module(YkSpace* space, const char* module_name) {
         }
     }
 
+    YkSingletonSlot* singletons = NULL;
+    if (desc->singleton_count > 0 && desc->singletons != NULL) {
+        singletons = (YkSingletonSlot*)calloc(desc->singleton_count, sizeof(YkSingletonSlot));
+        if (singletons == NULL) {
+            free(globals);
+            free(natives);
+            format_space_error(space, "out of memory allocating singletons for '%s'", module_name);
+            return YK_ERR_OOM;
+        }
+        for (uint32_t si = 0; si < desc->singleton_count; ++si) {
+            singletons[si].instance = NULL;
+            singletons[si].name = desc->singletons[si].name;
+            singletons[si].state = YK_SINGLETON_UNINIT;
+        }
+    }
+
     space->modules[slot].desc = desc;
     space->modules[slot].globals = globals;
     space->modules[slot].natives = natives;
+    space->modules[slot].singletons = singletons;
 
     if (desc->init_fn != NULL) {
         YkUnwindEntry entry;
@@ -375,17 +413,13 @@ YkStatus yk_space_load_module(YkSpace* space, const char* module_name) {
         entry.frame_watermark = space->top_frame;
         entry.enter_depth = space->enter_depth;
         entry.native_depth_watermark = space->native_depth;
+        entry.singleton_init_watermark = space->singleton_init_len;
         entry.vm_frame_watermark = get_vm_watermark(space);
         space->unwind_top = &entry;
         yk_space_enter(space);
 
         if (setjmp(entry.buf) != 0) {
-            space->top_frame = entry.frame_watermark;
-            restore_vm_watermark(space, entry.vm_frame_watermark);
-            while (space->enter_depth > entry.enter_depth) {
-                yk_space_leave(space);
-            }
-            space->unwind_top = entry.prev;
+            unwind_restore_entry(space, &entry);
             return YK_ERR_PANIC;
         }
 
@@ -411,17 +445,13 @@ YkStatus yk_space_load_bytecode(YkSpace* space, const uint8_t* data, size_t size
     entry.frame_watermark = space->top_frame;
     entry.enter_depth = space->enter_depth;
     entry.native_depth_watermark = space->native_depth;
+    entry.singleton_init_watermark = space->singleton_init_len;
     entry.vm_frame_watermark = get_vm_watermark(space);
     space->unwind_top = &entry;
     yk_space_enter(space);
 
     if (setjmp(entry.buf) != 0) {
-        space->top_frame = entry.frame_watermark;
-        restore_vm_watermark(space, entry.vm_frame_watermark);
-        while (space->enter_depth > entry.enter_depth) {
-            yk_space_leave(space);
-        }
-        space->unwind_top = entry.prev;
+        unwind_restore_entry(space, &entry);
         return YK_ERR_PANIC;
     }
 
@@ -475,17 +505,13 @@ YkStatus yk_space_call_main(YkSpace* space, const char* module_name, int32_t* ou
         entry.frame_watermark = space->top_frame;
         entry.enter_depth = space->enter_depth;
         entry.native_depth_watermark = space->native_depth;
+        entry.singleton_init_watermark = space->singleton_init_len;
         entry.vm_frame_watermark = get_vm_watermark(space);
         space->unwind_top = &entry;
         yk_space_enter(space);
 
         if (setjmp(entry.buf) != 0) {
-            space->top_frame = entry.frame_watermark;
-            restore_vm_watermark(space, entry.vm_frame_watermark);
-            while (space->enter_depth > entry.enter_depth) {
-                yk_space_leave(space);
-            }
-            space->unwind_top = entry.prev;
+            unwind_restore_entry(space, &entry);
             return YK_ERR_PANIC;
         }
 
@@ -510,17 +536,13 @@ YkStatus yk_space_call_main(YkSpace* space, const char* module_name, int32_t* ou
         entry.frame_watermark = space->top_frame;
         entry.enter_depth = space->enter_depth;
         entry.native_depth_watermark = space->native_depth;
+        entry.singleton_init_watermark = space->singleton_init_len;
         entry.vm_frame_watermark = get_vm_watermark(space);
         space->unwind_top = &entry;
         yk_space_enter(space);
 
         if (setjmp(entry.buf) != 0) {
-            space->top_frame = entry.frame_watermark;
-            restore_vm_watermark(space, entry.vm_frame_watermark);
-            while (space->enter_depth > entry.enter_depth) {
-                yk_space_leave(space);
-            }
-            space->unwind_top = entry.prev;
+            unwind_restore_entry(space, &entry);
             return YK_ERR_PANIC;
         }
 
@@ -557,17 +579,13 @@ YkStatus yk_space_call(YkSpace* space, const char* module_name, const char* func
         entry.frame_watermark = space->top_frame;
         entry.enter_depth = space->enter_depth;
         entry.native_depth_watermark = space->native_depth;
+        entry.singleton_init_watermark = space->singleton_init_len;
         entry.vm_frame_watermark = get_vm_watermark(space);
         space->unwind_top = &entry;
         yk_space_enter(space);
 
         if (setjmp(entry.buf) != 0) {
-            space->top_frame = entry.frame_watermark;
-            restore_vm_watermark(space, entry.vm_frame_watermark);
-            while (space->enter_depth > entry.enter_depth) {
-                yk_space_leave(space);
-            }
-            space->unwind_top = entry.prev;
+            unwind_restore_entry(space, &entry);
             return YK_ERR_PANIC;
         }
 
@@ -584,17 +602,13 @@ YkStatus yk_space_call(YkSpace* space, const char* module_name, const char* func
         entry.frame_watermark = space->top_frame;
         entry.enter_depth = space->enter_depth;
         entry.native_depth_watermark = space->native_depth;
+        entry.singleton_init_watermark = space->singleton_init_len;
         entry.vm_frame_watermark = get_vm_watermark(space);
         space->unwind_top = &entry;
         yk_space_enter(space);
 
         if (setjmp(entry.buf) != 0) {
-            space->top_frame = entry.frame_watermark;
-            restore_vm_watermark(space, entry.vm_frame_watermark);
-            while (space->enter_depth > entry.enter_depth) {
-                yk_space_leave(space);
-            }
-            space->unwind_top = entry.prev;
+            unwind_restore_entry(space, &entry);
             return YK_ERR_PANIC;
         }
 
@@ -614,6 +628,77 @@ void* yk_space_module_globals(YkSpace* space, uint32_t slot_id) {
         return NULL;
     }
     return space->modules[slot_id].globals;
+}
+
+void ykrt_singleton_push_init(YkSpace* space, YkSingletonSlot* slot) {
+    if (space == NULL || slot == NULL) {
+        return;
+    }
+    if (space->singleton_init_len >= space->singleton_init_cap) {
+        uint32_t new_cap = (space->singleton_init_cap == 0u) ? 16u : (space->singleton_init_cap * 2u);
+        YkSingletonSlot** grown = (YkSingletonSlot**)realloc(space->singleton_init_stack, sizeof(YkSingletonSlot*) * new_cap);
+        if (grown == NULL) {
+            yk_panic(space, "out of memory tracking singleton initialization");
+        }
+        space->singleton_init_stack = grown;
+        space->singleton_init_cap = new_cap;
+    }
+    slot->state = YK_SINGLETON_INITIALIZING;
+    space->singleton_init_stack[space->singleton_init_len++] = slot;
+}
+
+void ykrt_singleton_finish_init(YkSpace* space, YkSingletonSlot* slot, void* instance) {
+    if (space == NULL || slot == NULL) {
+        return;
+    }
+    slot->instance = instance;
+    slot->state = YK_SINGLETON_READY;
+    if (space->singleton_init_len > 0u && space->singleton_init_stack[space->singleton_init_len - 1u] == slot) {
+        --space->singleton_init_len;
+    } else {
+        for (uint32_t i = space->singleton_init_len; i > 0u; --i) {
+            if (space->singleton_init_stack[i - 1u] == slot) {
+                for (uint32_t j = i - 1u; j + 1u < space->singleton_init_len; ++j) {
+                    space->singleton_init_stack[j] = space->singleton_init_stack[j + 1u];
+                }
+                --space->singleton_init_len;
+                break;
+            }
+        }
+    }
+}
+
+_Noreturn void ykrt_singleton_panic_state(YkSpace* space, const YkSingletonSlot* slot) {
+    const char* name = (slot != NULL && slot->name != NULL) ? slot->name : "<object>";
+    char msg[256];
+    if (slot != NULL && slot->state == YK_SINGLETON_INITIALIZING) {
+        snprintf(msg, sizeof(msg), "cyclic initialization of object '%s'", name);
+    } else {
+        snprintf(msg, sizeof(msg), "initialization of object '%s' failed", name);
+    }
+    yk_panic(space, msg);
+}
+
+void* yk_space_singleton_get(YkSpace* space, uint32_t slot_id, uint32_t singleton_idx) {
+    if (space == NULL || slot_id >= space->module_cap || space->modules[slot_id].desc == NULL || singleton_idx >= space->modules[slot_id].desc->singleton_count || space->modules[slot_id].singletons == NULL) {
+        yk_panic(space, "invalid singleton dispatch");
+    }
+    YkSingletonSlot* slot = &space->modules[slot_id].singletons[singleton_idx];
+    if (slot->state == YK_SINGLETON_READY) {
+        return slot->instance;
+    }
+    if (slot->state == YK_SINGLETON_FAILED || slot->state == YK_SINGLETON_INITIALIZING) {
+        ykrt_singleton_panic_state(space, slot);
+    }
+    const YkSingletonDesc* sdesc = &space->modules[slot_id].desc->singletons[singleton_idx];
+    if (sdesc->init_fn == NULL) {
+        yk_panic(space, "missing singleton initializer");
+    }
+    ykrt_singleton_push_init(space, slot);
+    void* inst = NULL;
+    sdesc->init_fn(space, NULL, &inst);
+    ykrt_singleton_finish_init(space, slot, inst);
+    return inst;
 }
 
 void yk_call_native(YkSpace* space, YkNativeFn fn, void* args, void* ret) {

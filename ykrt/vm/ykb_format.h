@@ -16,7 +16,7 @@ extern "C" {
 #define YK_YKB_MAGIC_3 0x21u
 
 #define YK_YKB_FORMAT_MAJOR 0u
-#define YK_YKB_FORMAT_MINOR 4u
+#define YK_YKB_FORMAT_MINOR 5u
 
 /* 指令子操作数类型（放在 [8..15] 位 subop 槽位） */
 typedef enum YkVmSubType {
@@ -35,7 +35,8 @@ typedef enum YkVmSubType {
     YK_STY_CHAR = 12,
     YK_STY_STR = 13,
     YK_STY_UNIT = 14,
-    YK_STY_AGG = 15
+    YK_STY_AGG = 15,
+    YK_STY_REF = 16
 } YkVmSubType;
 
 /* 64 位定长指令格式：[48..63]=c | [32..47]=b | [16..31]=a | [8..15]=subop | [0..7]=op */
@@ -84,6 +85,18 @@ typedef enum YkOpcode {
     YK_OP_HASH_SCALAR,
     YK_OP_FIELD_GET,
     YK_OP_FIELD_SET,
+    YK_OP_CLASS_ALLOC,
+    YK_OP_CLASS_FIELD_GET,
+    YK_OP_CLASS_FIELD_SET,
+    YK_OP_GET_SINGLETON,
+    YK_OP_REF_EQ,
+    YK_OP_REF_NE,
+    YK_OP_DEFAULT_TO_STR,
+    YK_OP_OBJ_ID_HASH,
+    YK_OP_ANY_TO_STR,
+    YK_OP_ANY_HASH,
+    YK_OP_ANY_EQ,
+    YK_OP_VCALL,
     YK_OP_BOUNDS_CHECK,
     YK_OP_ARRAY_GET,
     YK_OP_ARRAY_SET,

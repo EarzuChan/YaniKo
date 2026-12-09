@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace yk {
@@ -56,11 +57,18 @@ struct HirCallArgInit {
 struct HirLValueStep {
     enum class Kind : uint8_t {
         Field,
+        ClassField,
+        PropAccessor,
         Index
     };
     Kind kind = Kind::Field;
     SourceLoc loc;
     uint32_t fieldIndex = 0;
+    uint32_t getterFuncId = INVALID_LIR_ID;
+    uint32_t setterFuncId = INVALID_LIR_ID;
+    bool isVirtual = false;
+    uint64_t getterSlotHash = 0;
+    uint64_t setterSlotHash = 0;
     std::unique_ptr<HirExpr> indexExpr;
     TypeId resultType = INVALID_TYPE_ID;
 };
@@ -69,12 +77,14 @@ struct HirLValue {
     enum class RootKind : uint8_t {
         Local,
         Global,
-        This
+        This,
+        Expr
     };
     RootKind rootKind = RootKind::Local;
     SourceLoc loc;
     uint32_t rootId = 0;
     TypeId rootType = INVALID_TYPE_ID;
+    std::unique_ptr<HirExpr> rootExpr;
     std::vector<HirLValueStep> steps;
 };
 
@@ -127,6 +137,8 @@ struct HirExpr {
         CallArgParamRef,
         ThisRef,
         FieldAccess,
+        ClassFieldAccess,
+        PropGetCall,
         IndexAccess,
         Unary,
         IntInv,
@@ -140,10 +152,18 @@ struct HirExpr {
         ToString,
         HashCode,
         Equals,
+        AnyToString,
+        AnyHashCode,
+        AnyEquals,
+        RefEq,
+        RefNeq,
         Call,
         MethodCall,
+        VirtualCall,
         LocalFuncCall,
         StructConstruct,
+        ClassAlloc,
+        GetSingleton,
         DataCopyCall,
         ArrayInitLambda,
         ArrayInitList,
@@ -174,10 +194,12 @@ struct HirExpr {
     // 引用与符号编号
     uint32_t symbolId = 0;
 
-    // 成员/下标访问
+    // 成员/下标访问与虚分派槽位
     std::unique_ptr<HirExpr> object;
     std::unique_ptr<HirExpr> indexExpr;
     uint32_t fieldIndex = 0;
+    uint64_t vslotHash = 0;
+    bool isVirtualProp = false;
 
     // 一元 / 二元
     UnaryOp unaryOp = UnaryOp::Plus;
@@ -291,12 +313,21 @@ struct HirFunction {
     bool isNative = false;
     std::string nativeName;
     bool isStructMethod = false;
+    bool isClassMethod = false;
     bool isMutating = false;
     bool isCtor = false;
+    bool isSingletonInit = false;
     TypeId ownerStructType = INVALID_TYPE_ID;
     std::vector<HirCapture> captures;
     std::unique_ptr<HirExpr> body;
     uint32_t localCount = 0;
+};
+
+struct HirSingleton {
+    uint32_t id = 0;
+    TypeId type = INVALID_TYPE_ID;
+    std::string name;
+    uint32_t initFuncId = INVALID_LIR_ID;
 };
 
 struct HirModule {
@@ -305,6 +336,8 @@ struct HirModule {
     TypeTable types;
     std::vector<HirGlobalVar> globals;
     std::vector<HirFunction> functions;
+    std::vector<HirSingleton> singletons;
+    std::unordered_map<TypeId, std::vector<HirCapture>> localTypeCaptures;
 };
 
 } // namespace yk
