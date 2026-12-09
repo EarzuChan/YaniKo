@@ -431,6 +431,9 @@ std::vector<uint8_t> emitBytecode(const LirModule& mod) {
                 case LirOp::StrTrimIndent:
                     emitWithLine(yk_encode_insn_abc(YK_OP_STR_TRIM_INDENT, 0u, static_cast<uint16_t>(inst.dst), static_cast<uint16_t>(inst.lhs), 0u), line);
                     break;
+                case LirOp::Panic:
+                    emitWithLine(yk_encode_insn_abc(YK_OP_PANIC_STR, 0u, static_cast<uint16_t>(inst.lhs), 0u, 0u), line);
+                    break;
                 case LirOp::StrDecodeNext:
                     emitWithLine(yk_encode_insn_abc(YK_OP_MOV, YK_STY_I32, argWindowBase, static_cast<uint16_t>(inst.rhs), 0u), line);
                     emitWithLine(yk_encode_insn_abc(YK_OP_STR_DECODE_NEXT, 0u, static_cast<uint16_t>(inst.dst), static_cast<uint16_t>(inst.lhs), argWindowBase), line);

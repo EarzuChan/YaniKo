@@ -120,6 +120,8 @@ const char* opName(LirOp op) {
         return "range.is_down";
     case LirOp::RangeIsEmpty:
         return "range.is_empty";
+    case LirOp::Panic:
+        return "panic";
     case LirOp::Call:
         return "call";
     }
@@ -407,7 +409,7 @@ void Lowering::lowerDestructure(bool isVal, const std::vector<HirDestructureBind
         call.loc = item.loc;
         call.type = item.varType;
         call.dst = compDst;
-        call.targetId = item.componentFuncId;
+        call.targetId = m_hirFuncToLirId[item.componentFuncId];
         call.args.push_back(srcLocal);
         emit(std::move(call));
 
@@ -423,7 +425,7 @@ void Lowering::lowerDestructure(bool isVal, const std::vector<HirDestructureBind
 }
 
 void Lowering::lowerLocalFunc(const HirFunction& lf) {
-    uint32_t liftedId = static_cast<uint32_t>(m_hir->functions.size() + m_liftedFuncs.size());
+    uint32_t liftedId = m_numBaseLirFuncs + static_cast<uint32_t>(m_liftedFuncs.size());
     m_localFuncToLirId[lf.id] = liftedId;
     m_localFuncCaptures[lf.id] = lf.captures;
 
@@ -1273,7 +1275,7 @@ uint32_t Lowering::lowerEquals(uint32_t lhsLocal, uint32_t rhsLocal, TypeId type
                 call.loc = loc;
                 call.type = m_hir->types.booleanType();
                 call.dst = dst;
-                call.targetId = hf.id;
+                call.targetId = m_hirFuncToLirId[hf.id];
                 call.args = {lhsLocal, rhsLocal};
                 emit(std::move(call));
                 return dst;
@@ -1356,7 +1358,7 @@ uint32_t Lowering::lowerHashCode(uint32_t valLocal, TypeId type, const SourceLoc
                 call.loc = loc;
                 call.type = m_hir->types.intType();
                 call.dst = dst;
-                call.targetId = hf.id;
+                call.targetId = m_hirFuncToLirId[hf.id];
                 call.args = {valLocal};
                 emit(std::move(call));
                 return dst;
@@ -1434,7 +1436,7 @@ uint32_t Lowering::lowerToString(uint32_t valLocal, TypeId type, const SourceLoc
                 call.loc = loc;
                 call.type = m_hir->types.stringType();
                 call.dst = dst;
-                call.targetId = hf.id;
+                call.targetId = m_hirFuncToLirId[hf.id];
                 call.args = {valLocal};
                 emit(std::move(call));
                 return dst;
@@ -1718,6 +1720,16 @@ uint32_t Lowering::lowerExpr(const HirExpr& expr) {
         emit(LirInst{LirOp::StrTrimIndent, expr.loc, m_hir->types.stringType(), INVALID_TYPE_ID, dst, val});
         return dst;
     }
+    case HirExpr::Kind::Panic: {
+        uint32_t msgLocal = expr.operand ? lowerExpr(*expr.operand) : INVALID_LIR_ID;
+        if (!isCurrentOpen() || msgLocal == INVALID_LIR_ID) {
+            return INVALID_LIR_ID;
+        }
+        LirInst p{LirOp::Panic, expr.loc, m_hir->types.nothingType(), INVALID_TYPE_ID, INVALID_LIR_ID, msgLocal};
+        emit(std::move(p));
+        terminateUnreachable(expr.loc);
+        return INVALID_LIR_ID;
+    }
     case HirExpr::Kind::ToString: {
         if (expr.operand->type == m_hir->types.unitType()) {
             uint32_t dummy = INVALID_LIR_ID;
@@ -1990,14 +2002,14 @@ uint32_t Lowering::lowerExpr(const HirExpr& expr) {
         }
         uint32_t dst = newTemp(expr.type, "");
         LirInst call{LirOp::Call, expr.loc, expr.type, INVALID_TYPE_ID, dst};
-        call.targetId = expr.symbolId;
+        call.targetId = m_hirFuncToLirId[expr.symbolId];
         call.args = std::move(argLocals);
         emit(std::move(call));
         return dst;
     }
     case HirExpr::Kind::LocalFuncCall: {
         uint32_t liftedId = m_localFuncToLirId[expr.symbolId];
-        const auto& liftedFn = m_liftedFuncs[liftedId - m_hir->functions.size()];
+        const auto& liftedFn = m_liftedFuncs[liftedId - m_numBaseLirFuncs];
         size_t userParamCount = liftedFn.paramTypes.size() - m_localFuncCaptures[expr.symbolId].size();
         std::vector<uint32_t> argLocals(liftedFn.paramTypes.size(), INVALID_LIR_ID);
         const std::vector<uint32_t>* savedCallSlots = m_curCallParamSlots;
@@ -2182,7 +2194,7 @@ uint32_t Lowering::lowerExpr(const HirExpr& expr) {
     return INVALID_LIR_ID;
 }
 
-uint32_t Lowering::lowerCallArgsAndEmit(uint32_t targetLirFuncId, const std::vector<HirCallArgInit>& callArgs, const std::vector<TypeId>& paramTypes, bool hasMutatingThis, uint32_t mutatingRecvLocal, TypeId retType, const SourceLoc& loc) {
+uint32_t Lowering::lowerCallArgsAndEmit(uint32_t targetHirFuncId, const std::vector<HirCallArgInit>& callArgs, const std::vector<TypeId>& paramTypes, bool hasMutatingThis, uint32_t mutatingRecvLocal, TypeId retType, const SourceLoc& loc) {
     std::vector<uint32_t> slotLocals(paramTypes.size(), INVALID_LIR_ID);
     if (hasMutatingThis) {
         slotLocals[0] = mutatingRecvLocal;
@@ -2207,8 +2219,8 @@ uint32_t Lowering::lowerCallArgsAndEmit(uint32_t targetLirFuncId, const std::vec
     inst.loc = loc;
     inst.type = retType;
     inst.dst = dst;
-    inst.targetId = targetLirFuncId;
-    inst.firstArgMutatingRef = (hasMutatingThis && m_hir->functions[targetLirFuncId].isMutating);
+    inst.targetId = m_hirFuncToLirId[targetHirFuncId];
+    inst.firstArgMutatingRef = (hasMutatingThis && m_hir->functions[targetHirFuncId].isMutating);
     inst.args = std::move(slotLocals);
     emit(std::move(inst));
     if (retType == m_hir->types.nothingType()) {
@@ -2230,14 +2242,25 @@ LirModule Lowering::lower(const HirModule& hir) {
     m_localFuncCaptures.clear();
     m_activeLocalFuncStack.clear();
 
+    m_hirFuncToLirId.assign(hir.functions.size(), INVALID_LIR_ID);
+    m_numBaseLirFuncs = 0;
+    for (size_t fi = 0; fi < hir.functions.size(); ++fi) {
+        if (!hir.functions[fi].isBuiltin) {
+            m_hirFuncToLirId[fi] = m_numBaseLirFuncs++;
+        }
+    }
+
     for (const auto& g : hir.globals) {
         mod.globals.push_back(LirGlobal{g.id, g.type, g.name});
     }
 
     for (size_t fi = 0; fi < hir.functions.size(); ++fi) {
         const auto& hf = hir.functions[fi];
+        if (hf.isBuiltin) {
+            continue;
+        }
         LirFunction lf;
-        lf.id = hf.id;
+        lf.id = m_hirFuncToLirId[fi];
         lf.name = hf.name;
         lf.sourceFile = hf.sourceFile.empty() ? hir.sourceFile : hf.sourceFile;
         lf.returnType = hf.returnType;
@@ -2249,7 +2272,7 @@ LirModule Lowering::lower(const HirModule& hir) {
         lf.firstParamIsMutatingRef = hf.isMutating;
         lf.declLine = hf.loc.line;
         if (hf.name == "main" && hf.params.empty() && !hf.isStructMethod && !hf.isPrelude && !hf.isNative) {
-            mod.mainFuncIndex = static_cast<int32_t>(fi);
+            mod.mainFuncIndex = static_cast<int32_t>(lf.id);
         }
 
         m_fn = &lf;
@@ -2388,6 +2411,7 @@ std::string dumpLir(const LirModule& mod) {
                 case LirOp::StrLen:
                 case LirOp::StrHash:
                 case LirOp::StrTrimIndent:
+                case LirOp::Panic:
                 case LirOp::FmtScalar:
                 case LirOp::HashScalar:
                     out << " %" << inst.lhs;

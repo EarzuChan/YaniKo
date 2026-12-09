@@ -6,6 +6,10 @@
 
 #define YKRT_DEFAULT_ARENA_CAP (64u * 1024u)
 
+_Static_assert(sizeof(YkObjHeader) == 16u, "YkObjHeader must be 16 bytes");
+_Static_assert(_Alignof(YkTypeDesc) >= 4u, "YkTypeDesc must be at least 4-byte aligned");
+
+static const YkTypeDesc g_yk_opaque_type_desc = {0ULL, "Opaque", YK_TYPE_UNIT, (uint32_t)sizeof(YkObjHeader), (uint32_t)sizeof(void*), 0u, NULL};
 static const YkTypeDesc g_yk_string_type_desc = {0x594B5F535452494EULL, "String", YK_TYPE_STRING, (uint32_t)sizeof(void*), (uint32_t)sizeof(void*), 0u, NULL};
 
 static size_t align_up_size(size_t v, size_t align) {
@@ -66,11 +70,10 @@ void* yk_alloc(YkSpace* space, const YkTypeDesc* type_desc, size_t size) {
     arena->used += aligned;
     memset(ptr, 0, aligned);
 
+    const YkTypeDesc* desc = (type_desc != NULL) ? type_desc : &g_yk_opaque_type_desc;
     YkObjHeader* hdr = (YkObjHeader*)ptr;
-    hdr->type_id = (type_desc != NULL) ? type_desc->type_id : 0ULL;
-    hdr->type_desc = type_desc;
+    hdr->desc_and_mark = ((uintptr_t)desc) & YKRT_GC_DESC_MASK;
     hdr->gc_next = space->gc_objects;
-    hdr->gc_mark = 0u;
     space->gc_objects = hdr;
     return ptr;
 }

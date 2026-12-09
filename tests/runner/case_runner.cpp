@@ -6,6 +6,7 @@
 #include <fstream>
 #include <iostream>
 #include <sstream>
+#include <thread>
 #include <vector>
 
 namespace yk::test {
@@ -85,9 +86,10 @@ ProcessResult runProcess(const std::wstring& cmdLine) {
     }
 
     res.launched = true;
-    // 分别读取标准输出与错误输出后再等待退出，避免管线阻塞
+    // 并发读取标准输出与错误输出，避免任一管道写满导致父子进程互相阻塞
+    std::thread errThread([&]() { readPipeToString(errRead, res.stderrText); });
     readPipeToString(outRead, res.stdoutText);
-    readPipeToString(errRead, res.stderrText);
+    errThread.join();
     CloseHandle(outRead);
     CloseHandle(errRead);
 

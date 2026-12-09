@@ -1,5 +1,6 @@
 #include "test_framework.hpp"
 #include "vm/ykb_format.h"
+#include "yaniko/aot.h"
 #include "yaniko/compiler.h"
 #include "yaniko/runtime.h"
 
@@ -88,6 +89,39 @@ fun main(): Int = boom(0)
     yk_space_destroy(space);
 }
 
+YK_TEST(vm_panic_builtin_unwinds_cleanly) {
+    const std::string src = R"(
+fun failNow(): Int {
+    panic("builtin panic ok")
+}
+fun main(): Int = failNow()
+)";
+    YkCompileOptions opts{};
+    opts.module_name = "pbuiltin";
+    opts.file_path = "pbuiltin.yk";
+    opts.source_utf8 = src.data();
+    opts.source_len = src.size();
+    opts.mode = YK_COMPILE_BYTECODE;
+    opts.arch = YK_ARCH_X64;
+
+    YkCompileResult* res = yk_compile(&opts);
+    YK_ASSERT_EQ(yk_compile_succeeded(res), 1);
+    size_t sz = 0;
+    const uint8_t* ptr = yk_compile_output_bytes(res, &sz);
+    std::vector<uint8_t> bc(ptr, ptr + sz);
+    yk_compile_result_destroy(res);
+
+    yk_vm_install();
+    YkSpace* space = yk_space_create();
+    yk_space_register_std_natives(space);
+    char modName[128] = {0};
+    YK_ASSERT_EQ(yk_space_load_bytecode(space, bc.data(), bc.size(), modName, sizeof(modName)), YK_OK);
+    int32_t exitCode = 0;
+    YK_ASSERT_EQ(yk_space_call_main(space, modName, &exitCode), YK_ERR_PANIC);
+    YK_ASSERT_CONTAINS(yk_space_last_error(space), "builtin panic ok");
+    yk_space_destroy(space);
+}
+
 YK_TEST(runtime_dragon4_format_and_utf8_validation) {
     YkSpace* sp = yk_space_create();
     YK_ASSERT_TRUE(sp != nullptr);
@@ -142,5 +176,54 @@ YK_TEST(runtime_dragon4_format_and_utf8_validation) {
     YK_ASSERT_EQ(std::string(yk_string_data(trimmed)), std::string("hello\n    world"));
     yk_root_remove(sp, raw);
 
+    YK_ASSERT_EQ(sizeof(YkObjHeader), static_cast<size_t>(16u));
+
     yk_space_destroy(sp);
+}
+
+YK_TEST(vm_deep_recursion_uses_heap_frames_and_respects_limit) {
+    const std::string src = R"(
+fun down(n: Int): Int = if (n == 0) 0 else down(n - 1) + 1
+fun main(): Int = down(5000)
+)";
+    YkCompileOptions opts{};
+    opts.module_name = "deep";
+    opts.file_path = "deep.yk";
+    opts.source_utf8 = src.data();
+    opts.source_len = src.size();
+    opts.mode = YK_COMPILE_BYTECODE;
+    opts.arch = YK_ARCH_X64;
+
+    YkCompileResult* res = yk_compile(&opts);
+    YK_ASSERT_EQ(yk_compile_succeeded(res), 1);
+    size_t sz = 0;
+    const uint8_t* ptr = yk_compile_output_bytes(res, &sz);
+    std::vector<uint8_t> bc(ptr, ptr + sz);
+    yk_compile_result_destroy(res);
+
+    yk_vm_install();
+    YkSpace* space = yk_space_create();
+    yk_space_register_std_natives(space);
+    char modName[128] = {0};
+    YK_ASSERT_EQ(yk_space_load_bytecode(space, bc.data(), bc.size(), modName, sizeof(modName)), YK_OK);
+
+    // 5000 层递归在迭代解释器下应稳定通过（不再受限数百层 C 栈溢出）
+    int32_t exitCode = 0;
+    YK_ASSERT_EQ(yk_space_call_main(space, modName, &exitCode), YK_OK);
+    YK_ASSERT_EQ(exitCode, 5000);
+
+    // 配置较小 VM 帧上限后应合法触发 stack overflow panic，且空间可继续复用
+    yk_space_set_vm_max_frames(space, 128u);
+    YK_ASSERT_EQ(yk_space_get_vm_max_frames(space), 128u);
+    int32_t arg500 = 500;
+    int32_t out500 = 0;
+    YK_ASSERT_EQ(yk_space_call(space, modName, "down", &arg500, &out500), YK_ERR_PANIC);
+    YK_ASSERT_CONTAINS(yk_space_last_error(space), "stack overflow");
+
+    int32_t arg50 = 50;
+    int32_t out50 = 0;
+    YK_ASSERT_EQ(yk_space_call(space, modName, "down", &arg50, &out50), YK_OK);
+    YK_ASSERT_EQ(out50, 50);
+
+    yk_space_destroy(space);
 }

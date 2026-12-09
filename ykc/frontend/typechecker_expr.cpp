@@ -12,6 +12,7 @@ bool TypeChecker::exprAlwaysDiverges(const HirExpr& expr) const {
     case HirExpr::Kind::Return:
     case HirExpr::Kind::Break:
     case HirExpr::Kind::Continue:
+    case HirExpr::Kind::Panic:
         return true;
     case HirExpr::Kind::If:
         return expr.thenBranch && expr.elseBranch && exprAlwaysDiverges(*expr.thenBranch) && exprAlwaysDiverges(*expr.elseBranch);
@@ -1451,6 +1452,16 @@ std::unique_ptr<HirExpr> TypeChecker::checkCallExpr(const AstExpr& expr, TypeId 
         }
         out->symbolId = matchedId;
         out->callArgs = checkAndOrderCallArgs(expr.callArgs, sig.paramTypes, sig.paramNames, sig.paramDefaults, false);
+        if (sig.isBuiltin && sig.name == "panic") {
+            auto panicExpr = std::make_unique<HirExpr>();
+            panicExpr->kind = HirExpr::Kind::Panic;
+            panicExpr->loc = expr.loc;
+            panicExpr->type = m_types.nothingType();
+            if (!out->callArgs.empty() && out->callArgs[0].value) {
+                panicExpr->operand = std::move(out->callArgs[0].value);
+            }
+            return panicExpr;
+        }
         return out;
     }
 

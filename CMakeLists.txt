@@ -166,6 +166,7 @@ add_custom_command(TARGET yani POST_BUILD
 # 对外头文件纯 C11 编译检查
 add_library(c_header_check OBJECT
     tests/c_header_check.c
+    tests/c_aot_header_check.c
 )
 target_include_directories(c_header_check PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
 yk_apply_common_flags(c_header_check)

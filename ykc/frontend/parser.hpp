@@ -11,7 +11,7 @@ namespace yk {
 
 class Parser {
 public:
-    Parser(std::vector<Token> tokens, DiagnosticEngine& diag);
+    Parser(std::vector<Token> tokens, DiagnosticEngine& diag, bool allowPreludeBuiltins = false);
 
     AstModule parseModule();
 
@@ -76,6 +76,7 @@ private:
     std::vector<Token> m_tokens;
     DiagnosticEngine& m_diag;
     size_t m_pos = 0;
+    bool m_allowPreludeBuiltins = false;
 };
 
 } // namespace yk

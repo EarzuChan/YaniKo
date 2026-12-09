@@ -1,7 +1,7 @@
 #ifndef YKRT_CORE_VM_BRIDGE_H
 #define YKRT_CORE_VM_BRIDGE_H
 
-#include "yaniko/runtime.h"
+#include "yaniko/aot.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -21,6 +21,7 @@ typedef struct YkVmHooks {
 
 void ykrt_register_vm(const YkVmHooks* hooks);
 void ykrt_space_set_error(YkSpace* space, const char* message);
+uint32_t ykrt_space_vm_max_frames(const YkSpace* space);
 
 #ifdef __cplusplus
 }

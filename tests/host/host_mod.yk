@@ -37,3 +37,9 @@ fun triggerNativeAbort() {
 }
 
 fun triggerReenterPanic(): Int = hostReenterAndPanic()
+
+fun triggerUserPanic(): Int {
+    panic("user panic primitive")
+}
+
+fun deepDown(n: Int): Int = if (n == 0) 0 else deepDown(n - 1) + 1

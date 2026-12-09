@@ -78,7 +78,7 @@ private:
     uint32_t lowerEquals(uint32_t lhsLocal, uint32_t rhsLocal, TypeId type, const SourceLoc& loc);
     uint32_t lowerHashCode(uint32_t valLocal, TypeId type, const SourceLoc& loc);
     uint32_t lowerToString(uint32_t valLocal, TypeId type, const SourceLoc& loc);
-    uint32_t lowerCallArgsAndEmit(uint32_t targetLirFuncId, const std::vector<HirCallArgInit>& callArgs, const std::vector<TypeId>& paramTypes, bool hasMutatingThis, uint32_t mutatingRecvLocal, TypeId retType, const SourceLoc& loc);
+    uint32_t lowerCallArgsAndEmit(uint32_t targetHirFuncId, const std::vector<HirCallArgInit>& callArgs, const std::vector<TypeId>& paramTypes, bool hasMutatingThis, uint32_t mutatingRecvLocal, TypeId retType, const SourceLoc& loc);
 
     const HirModule* m_hir = nullptr;
     LirModule* m_mod = nullptr;
@@ -86,6 +86,8 @@ private:
     uint32_t m_curBlock = INVALID_LIR_ID;
     uint32_t m_tempCounter = 0;
     std::vector<uint32_t> m_hirLocalMap;
+    std::vector<uint32_t> m_hirFuncToLirId;
+    uint32_t m_numBaseLirFuncs = 0;
     std::vector<LoopTargets> m_loopStack;
     std::vector<DeferScope> m_deferStack;
 

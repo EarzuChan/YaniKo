@@ -1,10 +1,13 @@
 #include "yaniko/runtime.h"
 
+#include <windows.h>
+
 #include <stdio.h>
 #include <stdlib.h>
 
 #define YK_HOST_EXIT_USAGE 100
 #define YK_HOST_EXIT_PANIC 102
+#define YK_CLI_WORKER_STACK_BYTES (16u * 1024u * 1024u)
 
 #ifdef YK_HOST_WITH_VM
 static int read_entire_file(const char* path, uint8_t** out_data, size_t* out_size) {
@@ -45,7 +48,7 @@ static int read_entire_file(const char* path, uint8_t** out_data, size_t* out_si
 extern const YkModuleDesc* const yk_aot_entry_module;
 #endif
 
-int main(int argc, char** argv) {
+static int run_host_main(int argc, char** argv) {
 #ifdef YK_HOST_WITH_VM
     if (argc != 2) {
         fprintf(stderr, "Usage: yani-host <file.ykb>\n");
@@ -107,6 +110,12 @@ int main(int argc, char** argv) {
         return YK_HOST_EXIT_USAGE;
     }
 
+    const char* mod_name = yk_module_name(yk_aot_entry_module);
+    if (mod_name == NULL) {
+        fprintf(stderr, "error: invalid AOT entry module name\n");
+        return YK_HOST_EXIT_USAGE;
+    }
+
     YkSpace* space = yk_space_create();
     if (space == NULL) {
         fprintf(stderr, "error: failed to create runtime space\n");
@@ -114,7 +123,7 @@ int main(int argc, char** argv) {
     }
     yk_space_register_std_natives(space);
 
-    YkStatus st = yk_space_load_module(space, yk_aot_entry_module->name);
+    YkStatus st = yk_space_load_module(space, mod_name);
     if (st != YK_OK) {
         int code = (st == YK_ERR_PANIC) ? YK_HOST_EXIT_PANIC : YK_HOST_EXIT_USAGE;
         if (st != YK_ERR_PANIC) {
@@ -125,7 +134,7 @@ int main(int argc, char** argv) {
     }
 
     int32_t exit_code = 0;
-    st = yk_space_call_main(space, yk_aot_entry_module->name, &exit_code);
+    st = yk_space_call_main(space, mod_name, &exit_code);
     if (st != YK_OK) {
         int code = (st == YK_ERR_PANIC) ? YK_HOST_EXIT_PANIC : YK_HOST_EXIT_USAGE;
         if (st != YK_ERR_PANIC) {
@@ -138,4 +147,31 @@ int main(int argc, char** argv) {
     yk_space_destroy(space);
     return (int)exit_code;
 #endif
+}
+
+typedef struct YkHostWorkerArgs {
+    int argc;
+    char** argv;
+    int exit_code;
+} YkHostWorkerArgs;
+
+static DWORD WINAPI host_worker_proc(LPVOID param) {
+    YkHostWorkerArgs* args = (YkHostWorkerArgs*)param;
+    args->exit_code = run_host_main(args->argc, args->argv);
+    return 0;
+}
+
+int main(int argc, char** argv) {
+    YkHostWorkerArgs worker_args;
+    worker_args.argc = argc;
+    worker_args.argv = argv;
+    worker_args.exit_code = YK_HOST_EXIT_USAGE;
+
+    HANDLE thread = CreateThread(NULL, (SIZE_T)YK_CLI_WORKER_STACK_BYTES, host_worker_proc, &worker_args, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
+    if (thread == NULL) {
+        return run_host_main(argc, argv);
+    }
+    WaitForSingleObject(thread, INFINITE);
+    CloseHandle(thread);
+    return worker_args.exit_code;
 }

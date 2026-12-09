@@ -1,4 +1,4 @@
-#include "yaniko/runtime.h"
+#include "yaniko/aot.h"
 
 #include <float.h>
 #include <inttypes.h>

@@ -7,6 +7,7 @@
 #include <fstream>
 #include <map>
 #include <sstream>
+#include <thread>
 #include <vector>
 
 namespace yk::cli {
@@ -162,8 +163,9 @@ ExecResult spawnCaptured(const std::wstring& cmdLine, const MsvcEnv* overrideEnv
     }
 
     res.launched = true;
+    std::thread errThread([&]() { readPipe(errRead, res.stderrText); });
     readPipe(outRead, res.stdoutText);
-    readPipe(errRead, res.stderrText);
+    errThread.join();
     CloseHandle(outRead);
     CloseHandle(errRead);
 

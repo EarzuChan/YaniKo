@@ -6,6 +6,9 @@
 #include <string.h>
 #include <windows.h>
 
+#define YKRT_DEFAULT_VM_MAX_FRAMES 16384u
+#define YKRT_STACK_SAFETY_MARGIN ((uintptr_t)(64u * 1024u))
+
 static _Thread_local YkSpace* tls_current_space = NULL;
 
 static YkVmHooks g_vm_hooks = {0};
@@ -58,6 +61,9 @@ static void restore_vm_watermark(YkSpace* space, void* wm) {
 
 YkSpace* yk_space_create(void) {
     YkSpace* space = (YkSpace*)calloc(1, sizeof(YkSpace));
+    if (space != NULL) {
+        space->vm_max_frames = YKRT_DEFAULT_VM_MAX_FRAMES;
+    }
     return space;
 }
 
@@ -102,6 +108,13 @@ void yk_space_enter(YkSpace* space) {
     if (prev != 0L && prev != tid) {
         yk_panic(NULL, "space cannot be entered concurrently by multiple threads");
     }
+    if (space->enter_depth == 0u) {
+        ULONG_PTR low_limit = 0;
+        ULONG_PTR high_limit = 0;
+        GetCurrentThreadStackLimits(&low_limit, &high_limit);
+        space->stack_low_limit = (uintptr_t)low_limit;
+        space->stack_high_limit = (uintptr_t)high_limit;
+    }
     ++space->enter_depth;
     tls_current_space = space;
 }
@@ -112,6 +125,8 @@ void yk_space_leave(YkSpace* space) {
     }
     --space->enter_depth;
     if (space->enter_depth == 0) {
+        space->stack_low_limit = 0u;
+        space->stack_high_limit = 0u;
         if (tls_current_space == space) {
             tls_current_space = NULL;
         }
@@ -132,6 +147,24 @@ void yk_space_set_panic_hook(YkSpace* space, YkPanicHookFn hook, void* user_data
     }
     space->panic_hook = hook;
     space->panic_hook_user_data = user_data;
+}
+
+void yk_space_set_vm_max_frames(YkSpace* space, uint32_t max_frames) {
+    if (space == NULL) {
+        return;
+    }
+    space->vm_max_frames = (max_frames == 0u) ? YKRT_DEFAULT_VM_MAX_FRAMES : max_frames;
+}
+
+uint32_t yk_space_get_vm_max_frames(const YkSpace* space) {
+    if (space == NULL) {
+        return 0u;
+    }
+    return (space->vm_max_frames > 0u) ? space->vm_max_frames : YKRT_DEFAULT_VM_MAX_FRAMES;
+}
+
+uint32_t ykrt_space_vm_max_frames(const YkSpace* space) {
+    return yk_space_get_vm_max_frames(space);
 }
 
 YkStatus yk_space_register_native(YkSpace* space, const char* name, YkNativeFn fn) {
@@ -205,19 +238,6 @@ static void std_native_println(YkSpace* space, void* args, void* ret) {
     fflush(stdout);
 }
 
-static void std_native_panic(YkSpace* space, void* args, void* ret) {
-    (void)ret;
-    const YkString* str = NULL;
-    if (args != NULL) {
-        memcpy(&str, args, sizeof(str));
-    }
-    /* yk.panic 是语言内建 panic，本身不含外部宿主状态，需剥离本层 native_depth 以允许合法回卷 */
-    if (space != NULL && space->native_depth > 0u) {
-        --space->native_depth;
-    }
-    yk_panic(space, (str != NULL) ? str->data : "panic");
-}
-
 YkStatus yk_space_register_std_natives(YkSpace* space) {
     if (space == NULL) {
         return YK_ERR_INVALID_ARG;
@@ -226,11 +246,11 @@ YkStatus yk_space_register_std_natives(YkSpace* space) {
     if (st != YK_OK) {
         return st;
     }
-    st = yk_space_register_native(space, "yk.println", std_native_println);
-    if (st != YK_OK) {
-        return st;
-    }
-    return yk_space_register_native(space, "yk.panic", std_native_panic);
+    return yk_space_register_native(space, "yk.println", std_native_println);
+}
+
+const char* yk_module_name(const YkModuleDesc* desc) {
+    return (desc != NULL) ? desc->name : NULL;
 }
 
 YkStatus yk_register_module(const YkModuleDesc* desc) {
@@ -612,6 +632,17 @@ void yk_frame_push(YkSpace* space, YkFrame* frame) {
     if (space == NULL || frame == NULL) {
         return;
     }
+    volatile uint8_t stack_probe = 0;
+    uintptr_t sp = (uintptr_t)(&stack_probe);
+    (void)stack_probe;
+    if (space->stack_low_limit != 0u && space->stack_high_limit > space->stack_low_limit) {
+        uintptr_t avail = space->stack_high_limit - space->stack_low_limit;
+        uintptr_t margin = (avail > (YKRT_STACK_SAFETY_MARGIN * 2u)) ? YKRT_STACK_SAFETY_MARGIN : (avail / 4u);
+        uintptr_t safe_floor = space->stack_low_limit + margin;
+        if (sp <= safe_floor) {
+            yk_panic(space, "stack overflow");
+        }
+    }
     frame->prev = space->top_frame;
     space->top_frame = frame;
 }
@@ -621,6 +652,10 @@ void yk_frame_pop(YkSpace* space, YkFrame* frame) {
         return;
     }
     space->top_frame = frame->prev;
+}
+
+_Noreturn void yk_panic_str(YkSpace* space, const YkString* message) {
+    yk_panic(space, (message != NULL) ? yk_string_data(message) : "panic");
 }
 
 _Noreturn void yk_panic(YkSpace* space, const char* message) {
@@ -636,25 +671,34 @@ _Noreturn void yk_panic(YkSpace* space, const char* message) {
             ++frame_count;
             cur = cur->prev;
         }
-        if (frame_count > 64u) {
-            frames = (YkStackFrameInfo*)malloc(sizeof(YkStackFrameInfo) * frame_count);
+        uint32_t hook_cap = (frame_count > 1024u) ? 1024u : frame_count;
+        if (hook_cap > 64u) {
+            frames = (YkStackFrameInfo*)malloc(sizeof(YkStackFrameInfo) * hook_cap);
             if (frames == NULL) {
                 frames = stack_buf;
-                frame_count = 64u;
+                hook_cap = 64u;
             }
         }
         cur = space->top_frame;
         uint32_t idx = 0;
+        uint32_t printed = 0;
+        uint32_t bottom_start = (frame_count > 72u) ? (frame_count - 8u) : frame_count;
         while (cur != NULL) {
             const char* fn_name = (cur->fn != NULL && cur->fn->name != NULL) ? cur->fn->name : "<unknown>";
             const char* file_name = (cur->fn != NULL && cur->fn->file != NULL) ? cur->fn->file : "<unknown>";
-            fprintf(stderr, "  at %s (%s:%d)\n", fn_name, file_name, cur->line);
-            if (idx < frame_count) {
+            if (frame_count <= 72u || printed < 64u || printed >= bottom_start) {
+                if (frame_count > 72u && printed == bottom_start) {
+                    fprintf(stderr, "  ... (%u more frames)\n", frame_count - 72u);
+                }
+                fprintf(stderr, "  at %s (%s:%d)\n", fn_name, file_name, cur->line);
+            }
+            if (idx < hook_cap) {
                 frames[idx].func_name = fn_name;
                 frames[idx].file = file_name;
                 frames[idx].line = cur->line;
                 ++idx;
             }
+            ++printed;
             cur = cur->prev;
         }
         fflush(stderr);

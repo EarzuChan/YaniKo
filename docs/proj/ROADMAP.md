@@ -66,6 +66,8 @@
 验收：
 
 - 构造含自引用与闭包相互捕获的压力测试，强制触发多轮 GC 后存活对象数据完整、不可达对象 100% 回收（无泄漏、无悬垂崩溃）。
+- 提供“每次分配都触发完整回收”的 GC 压力模式（如 `YK_GC_STRESS=1` 与 `yk_space_set_gc_stress`），全套双模用例在此模式下全部跑通，确保 AOT Shadow Stack 临时槽、VM 寄存器及模块常量表根登记无遗漏。
+- 深度递归测试用例只断言“足够深时触发 `panic` 且空间可续用”，不得依赖固定递归深度。
 - C++ 测试宿主中预编译的 AOT 函数与运行时解释加载的 `.ykb` 字节码函数可互相传递并高频调用彼此创建的闭包。
 
 ---
@@ -97,7 +99,7 @@
 - 具名参数、默认参数、`vararg` 与展开 `*`、用户 `infix fun` 与标准库 `until`/`downTo`/`step`/`to`、尾随 Lambda、带接收器的函数类型（`Scope.() -> T`）。
 - 顶层与类/接口内部成员扩展函数、扩展属性（支持双接收器作用域解析）；`annotation class` 声明与内置 `@DslMarker`。
 - `inline` / `noinline` / `crossinline` 与内联 Lambda 的非局部返回、`@PublishedApi`；`interface`（含默认方法）、类委托（`by`）、属性委托（`by`）、运算符重载（白名单见 LANG.md）。
-- 编译期全单态化真泛型（支持接口约束与 `AnyRef` / `AnyValue` 约束、`Box`、`toAny()`）及 `std/` 核心：`Result<T, E>`（与 `T?` 共用 `?.` / `?:` / `!!` / 后缀 `?`）、`Pair`、Kotlin 式集合（`List` / `MutableList` / `ArrayList`、`Map` / `MutableMap` / `HashMap`、`Set`，以及 `listOf` / `mutableListOf` / `mapOf` 等）、迭代器协议（`listOf` / `mapOf` / `setOf` / `mutableMapOf` 等按插入顺序遍历，`HashMap` / `HashSet` 顺序不保证）、作用域函数（`let` / `apply` / `also` / `run` / `with`）与 `use { }`。
+- 编译期全单态化真泛型（支持接口约束与 `AnyRef` / `AnyValue` 约束、`Box`、`toAny()`）及 `std/` 核心：`Result<T, E>`（与 `T?` 共用 `?.` / `?:` / `!!` / 后缀 `?`）、`Pair`、Kotlin 式集合（`List` / `MutableList` / `ArrayList`、`Map` / `MutableMap` / `HashMap`、`Set`，以及 `listOf` / `mutableListOf` / `mapOf` 等）、迭代器协议（`listOf` / `mapOf` / `setOf` / `mutableMapOf` 等按插入顺序遍历，`HashMap` / `HashSet` 顺序不保证）、作用域函数（`let` / `apply` / `also` / `run` / `with`）与 `use { }`；并由标准库泛型 `<T> fun print(x: T)` / `println(x: T)` 替代编译器前端 `TypeChecker::checkBuiltinPrint` 的按名字特判。
 - 基于 `yani.toml` 的多文件模块、`namespace` / `import`、可见性检查与本地源码依赖联合编译。
 
 验收：

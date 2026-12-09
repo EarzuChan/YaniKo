@@ -255,7 +255,47 @@ void runSpaceTests(bool isVm, const std::vector<uint8_t>& bc) {
     CHECK(yk_space_call(s1, "host_mod", "triggerReenterPanic", nullptr, &reenterRet) == YK_OK);
     CHECK(reenterRet == -777);
 
-    // 5. 缺失原生函数时加载失败且报缺名
+    // 5. panic("...") 内建原语在双模下正常回卷且不破坏 native_depth
+    cap.message.clear();
+    cap.frames.clear();
+    int32_t userPanicRet = 0;
+    CHECK(yk_space_call(s1, "host_mod", "triggerUserPanic", nullptr, &userPanicRet) == YK_ERR_PANIC);
+    CHECK(cap.message == "user panic primitive");
+    CHECK(!cap.frames.empty());
+    CHECK(cap.frames[0].find("triggerUserPanic") != std::string::npos);
+
+    // 6. 深度递归在双模下前置检测为 stack overflow panic（不触发 OS 0xC00000FD），且空间可续用
+    cap.message.clear();
+    cap.frames.clear();
+    int32_t deepArg = 200000;
+    int32_t deepRet = 0;
+    CHECK(yk_space_call(s1, "host_mod", "deepDown", &deepArg, &deepRet) == YK_ERR_PANIC);
+    CHECK(cap.message.find("stack overflow") != std::string::npos);
+    CHECK(!cap.frames.empty());
+    CHECK(cap.frames[0].find("deepDown") != std::string::npos);
+
+    int32_t postOverflowArg = 3;
+    int32_t postOverflowRet = 0;
+    CHECK(yk_space_call(s1, "host_mod", "stepCounter", &postOverflowArg, &postOverflowRet) == YK_OK);
+    CHECK(postOverflowRet == 21);
+
+    if (isVm) {
+        yk_space_set_vm_max_frames(s1, 64u);
+        int32_t smallN = 30;
+        int32_t smallRes = 0;
+        CHECK(yk_space_call(s1, "host_mod", "deepDown", &smallN, &smallRes) == YK_OK);
+        CHECK(smallRes == 30);
+
+        int32_t overN = 200;
+        int32_t overRes = 0;
+        CHECK(yk_space_call(s1, "host_mod", "deepDown", &overN, &overRes) == YK_ERR_PANIC);
+
+        yk_space_set_vm_max_frames(s1, 0u);
+        CHECK(yk_space_call(s1, "host_mod", "deepDown", &overN, &overRes) == YK_OK);
+        CHECK(overRes == 200);
+    }
+
+    // 7. 缺失原生函数时加载失败且报缺名
     YkSpace* badSp = yk_space_create();
     yk_space_register_std_natives(badSp);
     yk_space_register_native(badSp, "host.add_i32", yk_bind<&cppAdd>());

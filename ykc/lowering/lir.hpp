@@ -67,6 +67,7 @@ enum class LirOp : uint8_t {
     RangeStepVal,
     RangeIsDown,
     RangeIsEmpty,
+    Panic,
     Call
 };
 

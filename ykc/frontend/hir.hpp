@@ -136,6 +136,7 @@ struct HirExpr {
         CharCode,
         StringLen,
         StringTrimIndent,
+        Panic,
         ToString,
         HashCode,
         Equals,
@@ -286,6 +287,7 @@ struct HirFunction {
     TypeId returnType = INVALID_TYPE_ID;
     bool isExprBody = false;
     bool isPrelude = false;
+    bool isBuiltin = false;
     bool isNative = false;
     std::string nativeName;
     bool isStructMethod = false;

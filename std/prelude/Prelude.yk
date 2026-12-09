@@ -1,4 +1,4 @@
-// M1 预置库（四期切换为 @Native("yk.*")，由 ykrt_core 注册默认实现）
+// M1 预置库（print/println 走 @Native("yk.*")，panic 为语言级控制流原语）
 @Native("yk.print")
 public fun print(s: String)
 
@@ -9,5 +9,4 @@ public fun println() {
     println("")
 }
 
-@Native("yk.panic")
 public fun panic(message: String): Nothing

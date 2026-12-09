@@ -11,6 +11,97 @@
 #include <cctype>
 #include <string>
 
+namespace {
+
+std::string compileSourceToC11(const std::string& src, const std::string& modName = "sample", const std::string& filePath = "sample.yk") {
+    yk::DiagnosticEngine diag(filePath);
+    yk::Lexer lexer(src, diag);
+    auto tokens = lexer.tokenize();
+    yk::Parser parser(std::move(tokens), diag);
+    auto ast = parser.parseModule();
+    yk::TypeChecker checker(modName, filePath, diag);
+    auto hir = checker.check(ast);
+    YK_ASSERT_FALSE(diag.hasErrors());
+    yk::Lowering lowering;
+    auto lir = lowering.lower(hir);
+    return yk::emitC11(lir).cSource;
+}
+
+void assertNoReservedLeadingUnderscoreIdentifiers(const std::string& cSrc) {
+    size_t i = 0;
+    const size_t n = cSrc.size();
+    bool atLineStart = true;
+    while (i < n) {
+        char ch = cSrc[i];
+        if (ch == '\n') {
+            atLineStart = true;
+            ++i;
+            continue;
+        }
+        if (ch == ' ' || ch == '\t' || ch == '\r') {
+            ++i;
+            continue;
+        }
+        if (atLineStart && ch == '#') {
+            while (i < n && cSrc[i] != '\n') {
+                if (cSrc[i] == '\\' && i + 1 < n && cSrc[i + 1] == '\n') {
+                    i += 2;
+                } else {
+                    ++i;
+                }
+            }
+            atLineStart = true;
+            continue;
+        }
+        atLineStart = false;
+        if (ch == '/' && i + 1 < n && cSrc[i + 1] == '/') {
+            while (i < n && cSrc[i] != '\n') {
+                ++i;
+            }
+            continue;
+        }
+        if (ch == '/' && i + 1 < n && cSrc[i + 1] == '*') {
+            i += 2;
+            while (i + 1 < n && !(cSrc[i] == '*' && cSrc[i + 1] == '/')) {
+                ++i;
+            }
+            i = (i + 2 <= n) ? (i + 2) : n;
+            continue;
+        }
+        if (ch == '"' || ch == '\'') {
+            char quote = ch;
+            ++i;
+            while (i < n) {
+                if (cSrc[i] == '\\' && i + 1 < n) {
+                    i += 2;
+                } else if (cSrc[i] == quote) {
+                    ++i;
+                    break;
+                } else {
+                    ++i;
+                }
+            }
+            continue;
+        }
+        if (std::isalpha(static_cast<unsigned char>(ch)) || ch == '_') {
+            size_t start = i;
+            ++i;
+            while (i < n && (std::isalnum(static_cast<unsigned char>(cSrc[i])) || cSrc[i] == '_')) {
+                ++i;
+            }
+            std::string ident = cSrc.substr(start, i - start);
+            if (!ident.empty() && ident[0] == '_') {
+                bool allowedC11Keyword = (ident == "_Alignas" || ident == "_Alignof");
+                YK_ASSERT_TRUE(allowedC11Keyword);
+            }
+            continue;
+        }
+        ++i;
+    }
+}
+
+} // namespace
+
 YK_TEST(mangler_format_and_long_symbol_truncation) {
     yk::TypeTable types;
     std::vector<yk::TypeId> params = {types.intType(), types.booleanType()};
@@ -54,8 +145,9 @@ fun main(): Int {
     auto c11 = yk::emitC11(lir);
 
     YK_ASSERT_EQ(c11.moduleSymbol, std::string("yk_module_sample"));
+    YK_ASSERT_CONTAINS(c11.cSource, "#include \"yaniko/aot.h\"");
     YK_ASSERT_CONTAINS(c11.cSource, "#line ");
-    YK_ASSERT_CONTAINS(c11.cSource, "YkFrame _frame");
+    YK_ASSERT_CONTAINS(c11.cSource, "YkFrame ykc_frame");
     YK_ASSERT_CONTAINS(c11.cSource, "yk_frame_push");
     YK_ASSERT_CONTAINS(c11.cSource, "yk_space_module_globals");
     YK_ASSERT_CONTAINS(c11.cSource, "const YkModuleDesc yk_module_sample");
@@ -70,20 +162,37 @@ fun greet(name: String): String {
 }
 fun main() { println(greet("yk")) }
 )";
-    yk::DiagnosticEngine diag("str.yk");
-    yk::Lexer lexer(src, diag);
-    auto tokens = lexer.tokenize();
-    yk::Parser parser(std::move(tokens), diag);
-    auto ast = parser.parseModule();
-    yk::TypeChecker checker("str", "str.yk", diag);
-    auto hir = checker.check(ast);
-    YK_ASSERT_FALSE(diag.hasErrors());
-    yk::Lowering lowering;
-    auto lir = lowering.lower(hir);
-    auto c11 = yk::emitC11(lir);
+    std::string cSource = compileSourceToC11(src, "str", "str.yk");
 
-    YK_ASSERT_CONTAINS(c11.cSource, "void* _roots[");
-    YK_ASSERT_CONTAINS(c11.cSource, "YkString*");
+    YK_ASSERT_CONTAINS(cSource, "void* ykc_roots[");
+    YK_ASSERT_CONTAINS(cSource, "YkString*");
+}
+
+YK_TEST(c11_emitter_no_reserved_leading_underscore_identifiers) {
+    const std::string src = R"(
+struct Empty()
+@Align(16)
+data struct Tagged(var text: String, val num: Long)
+@Native("host.ext")
+fun extCall(x: Int): Int
+var gText = "init"
+fun main(): Int {
+    val e = Empty()
+    val t = Tagged("abc", 42L)
+    for (ch in t.text) {
+        if (ch == 'z') {
+            panic("bad char")
+        }
+    }
+    println("${e.toString()} ${t.hashCode()} ${gText}")
+    return extCall(1)
+}
+)";
+    std::string cSource = compileSourceToC11(src, "ident_check", "ident_check.yk");
+    YK_ASSERT_CONTAINS(cSource, "yk_panic_str");
+    YK_ASSERT_CONTAINS(cSource, "ykc_mod_slot");
+    YK_ASSERT_CONTAINS(cSource, "ykc_exports");
+    assertNoReservedLeadingUnderscoreIdentifiers(cSource);
 }
 
 YK_TEST(c11_compile_api_succeeds) {

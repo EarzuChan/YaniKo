@@ -2,7 +2,7 @@
 
 namespace yk {
 
-Parser::Parser(std::vector<Token> tokens, DiagnosticEngine& diag) : m_tokens(std::move(tokens)), m_diag(diag) {}
+Parser::Parser(std::vector<Token> tokens, DiagnosticEngine& diag, bool allowPreludeBuiltins) : m_tokens(std::move(tokens)), m_diag(diag), m_allowPreludeBuiltins(allowPreludeBuiltins) {}
 
 const Token& Parser::peek(size_t ahead) const {
     if (m_pos + ahead >= m_tokens.size()) {
@@ -341,9 +341,9 @@ AstFuncDecl Parser::parseFuncDecl(DeclModifiers mods, bool expectTrailingSep) {
         if (expectTrailingSep && !expectSeparatorOrEnd("function declaration")) {
             synchronizeTopLevel();
         }
-    } else if (hasNativeAnn) {
+    } else if (hasNativeAnn || m_allowPreludeBuiltins) {
         fn.isExprBody = false;
-        if (expectTrailingSep && !expectSeparatorOrEnd("@Native function declaration")) {
+        if (expectTrailingSep && !expectSeparatorOrEnd(hasNativeAnn ? "@Native function declaration" : "prelude builtin function declaration")) {
             synchronizeTopLevel();
         }
     } else {
