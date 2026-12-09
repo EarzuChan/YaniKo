@@ -1,0 +1,39 @@
+data struct Point(var x: Int, var y: Int)
+
+@Native("host.add_i32")
+fun hostAdd(a: Int, b: Int): Int
+
+@Native("host.flip_point")
+fun hostFlipPoint(p: Point, scale: Int): Point
+
+@Native("host.greet")
+fun hostGreet(name: String, count: Int): String
+
+@Native("host.call_yk_panic")
+fun hostCallNativePanic()
+
+@Native("host.reenter_and_panic")
+fun hostReenterAndPanic(): Int
+
+var counter = 10
+
+fun stepCounter(delta: Int): Int {
+    counter += delta
+    return counter
+}
+
+fun computeNative(a: Int, b: Int): Int = hostAdd(a, b) + 1
+
+fun transformPoint(x: Int, y: Int, scale: Int): Point = hostFlipPoint(Point(x, y), scale)
+
+fun roundtripText(name: String, count: Int): String = hostGreet(name, count)
+
+fun boomHelper(d: Int): Int = 42 / d
+
+fun triggerPanic(): Int = boomHelper(0)
+
+fun triggerNativeAbort() {
+    hostCallNativePanic()
+}
+
+fun triggerReenterPanic(): Int = hostReenterAndPanic()

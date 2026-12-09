@@ -261,3 +261,29 @@ fun bad(): Int {
     YK_ASSERT_TRUE(diag.hasErrors());
     YK_ASSERT_TRUE(diag.items().size() >= 3);
 }
+
+YK_TEST(typechecker_native_annotation_validation) {
+    yk::DiagnosticEngine okDiag("nat_ok.yk");
+    compileToHir(R"(
+struct Pt(val x: Int, val y: Int)
+@Native("host.sum")
+fun sum(a: Int, b: Int): Int
+@Native("host.pt")
+fun makePt(s: String): Pt
+fun main() { println(sum(1, 2)) }
+)",
+                 okDiag);
+    YK_ASSERT_FALSE(okDiag.hasErrors());
+
+    yk::DiagnosticEngine dBody("nat_body.yk");
+    compileToHir("@Native(\"x\") fun bad(): Int = 1", dBody);
+    YK_ASSERT_TRUE(dBody.hasErrors());
+
+    yk::DiagnosticEngine dMethod("nat_method.yk");
+    compileToHir("struct S(val a: Int) { @Native(\"x\") fun m() }", dMethod);
+    YK_ASSERT_TRUE(dMethod.hasErrors());
+
+    yk::DiagnosticEngine dLocal("nat_local.yk");
+    compileToHir("fun f() { @Native(\"x\") fun g() }", dLocal);
+    YK_ASSERT_TRUE(dLocal.hasErrors());
+}

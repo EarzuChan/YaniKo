@@ -40,6 +40,8 @@ typedef struct YkVmFunction {
     YkFuncInfo func_info;
     uint32_t ret_type_idx;
     uint8_t first_param_mut_ref;
+    uint8_t is_native;
+    uint32_t native_index;
     uint16_t param_count;
     uint16_t reg_count;
     uint32_t* local_type_indices;
@@ -59,6 +61,8 @@ typedef struct YkVmModule {
     YkVmTypeEntry* types;
     uint32_t const_count;
     YkVmConstEntry* consts;
+    uint32_t native_count;
+    char** native_names;
     uint32_t global_count;
     uint32_t* global_type_indices;
     size_t* global_agg_offsets;

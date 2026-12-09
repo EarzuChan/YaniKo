@@ -66,6 +66,7 @@ int main(int argc, char** argv) {
         fprintf(stderr, "error: failed to create runtime space\n");
         return YK_HOST_EXIT_USAGE;
     }
+    yk_space_register_std_natives(space);
 
     char mod_name[256] = {0};
     YkStatus st = yk_space_load_bytecode(space, data, size, mod_name, sizeof(mod_name));
@@ -111,6 +112,7 @@ int main(int argc, char** argv) {
         fprintf(stderr, "error: failed to create runtime space\n");
         return YK_HOST_EXIT_USAGE;
     }
+    yk_space_register_std_natives(space);
 
     YkStatus st = yk_space_load_module(space, yk_aot_entry_module->name);
     if (st != YK_OK) {

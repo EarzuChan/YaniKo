@@ -36,6 +36,7 @@ YK_TEST(ykb_magic_and_version_validation) {
     yk_vm_install();
     YkSpace* space = yk_space_create();
     YK_ASSERT_TRUE(space != nullptr);
+    yk_space_register_std_natives(space);
 
     char modName[128] = {0};
     YK_ASSERT_EQ(yk_space_load_bytecode(space, good.data(), good.size(), modName, sizeof(modName)), YK_OK);
@@ -78,6 +79,7 @@ fun main(): Int = boom(0)
 
     yk_vm_install();
     YkSpace* space = yk_space_create();
+    yk_space_register_std_natives(space);
     char modName[128] = {0};
     YK_ASSERT_EQ(yk_space_load_bytecode(space, bc.data(), bc.size(), modName, sizeof(modName)), YK_OK);
     int32_t exitCode = 0;

@@ -192,6 +192,7 @@ int cmdRunVm(const std::filesystem::path& filePath, const std::string& source) {
         std::cerr << "error: failed to create runtime space\n";
         return EXIT_USAGE_OR_IO;
     }
+    yk_space_register_std_natives(space);
 
     char loadedName[256] = {0};
     YkStatus loadStatus = yk_space_load_bytecode(space, bytecode.data(), bytecode.size(), loadedName, sizeof(loadedName));

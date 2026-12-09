@@ -944,6 +944,11 @@ void TypeChecker::collectAndCheckStructs(HirModule& mod) {
         }
 
         for (const auto& m : st.methods) {
+            for (const auto& ann : m.annotations) {
+                if (ann.name == "Native") {
+                    diagError(file, ann.loc, "@Native is not allowed on struct methods");
+                }
+            }
             FuncSig msig;
             msig.name = st.name + "." + m.name;
             msig.sourceFile = file;
@@ -1024,8 +1029,50 @@ void TypeChecker::collectAndCheckStructs(HirModule& mod) {
         hf.isPrelude = f.isPrelude;
         hf.isExprBody = f.isExprBody;
 
+        // 解析 @Native("name") 注解
+        for (const auto& ann : f.annotations) {
+            if (ann.name != "Native") {
+                continue;
+            }
+            if (sig.isNative) {
+                diagError(file, ann.loc, "duplicate @Native annotation on function '" + f.name + "'");
+                continue;
+            }
+            if (ann.args.size() != 1 || !ann.args[0].name.empty() || !ann.args[0].value || ann.args[0].value->kind != AstExpr::Kind::StringLit || ann.args[0].value->stringValue.empty()) {
+                diagError(file, ann.loc, "@Native expects exactly 1 non-empty string literal argument");
+            } else {
+                sig.isNative = true;
+                sig.nativeName = ann.args[0].value->stringValue;
+                hf.isNative = true;
+                hf.nativeName = sig.nativeName;
+            }
+            if (f.body != nullptr) {
+                diagError(file, f.loc, "@Native function '" + f.name + "' must not have a body");
+            }
+        }
+
+        auto isAllowedNativeType = [&](TypeId tid, bool isReturn) -> bool {
+            if (!m_types.isValid(tid)) {
+                return true;
+            }
+            TypeKind tk = m_types.get(tid).kind;
+            if (tk == TypeKind::Range) {
+                return false;
+            }
+            if (tk == TypeKind::Nothing) {
+                return isReturn;
+            }
+            if (tk == TypeKind::Unit) {
+                return isReturn;
+            }
+            return true;
+        };
+
         for (size_t pi = 0; pi < f.params.size(); ++pi) {
             TypeId pt = resolveTypeName(f.params[pi].type, file);
+            if (sig.isNative && !isAllowedNativeType(pt, false)) {
+                diagError(file, f.params[pi].loc, "unsupported parameter type '" + m_types.nameOf(pt) + "' in @Native function");
+            }
             sig.paramNames.push_back(f.params[pi].name);
             sig.paramTypes.push_back(pt);
             sig.paramDefaults.push_back(f.params[pi].defaultValue.get());
@@ -1037,6 +1084,9 @@ void TypeChecker::collectAndCheckStructs(HirModule& mod) {
         } else if (!f.isExprBody) {
             sig.returnType = m_types.unitType();
             sig.returnTypeKnown = true;
+        }
+        if (sig.isNative && !isAllowedNativeType(sig.returnType, true)) {
+            diagError(file, f.loc, "unsupported return type '" + m_types.nameOf(sig.returnType) + "' in @Native function");
         }
         hf.returnType = sig.returnType;
 
@@ -1738,6 +1788,16 @@ void TypeChecker::checkFunction(uint32_t funcId, HirModule& mod) {
     }
 
     m_state.currentReturnType = sig.returnTypeKnown ? sig.returnType : m_types.invalidType();
+
+    if (sig.isNative) {
+        mod.functions[funcId].localCount = m_state.nextLocalId;
+        popScope();
+        m_currentFile = savedFile;
+        m_state = std::move(saved);
+        sig.checking = false;
+        m_funcChecked[funcId] = true;
+        return;
+    }
 
     if (astFunc.isExprBody) {
         TypeId expected = sig.returnTypeKnown ? sig.returnType : m_types.invalidType();

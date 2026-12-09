@@ -191,11 +191,26 @@ std::vector<uint8_t> emitBytecode(const LirModule& mod) {
         uint32_t fileIndex = 0;
         uint32_t retTypeIdx = 0;
         uint8_t firstParamMutRef = 0;
+        uint8_t isNative = 0;
+        uint32_t nativeIndex = 0;
         uint16_t paramCount = 0;
         uint16_t regCount = 0;
         std::vector<uint32_t> localTypeIndices;
         std::vector<uint64_t> insns;
         std::vector<LineEntry> lines;
+    };
+
+    std::vector<std::string> nativeNames;
+    std::unordered_map<std::string, uint32_t> nativeMap;
+    auto internNative = [&](const std::string& nname) -> uint32_t {
+        auto it = nativeMap.find(nname);
+        if (it != nativeMap.end()) {
+            return it->second;
+        }
+        uint32_t idx = static_cast<uint32_t>(nativeNames.size());
+        nativeNames.push_back(nname);
+        nativeMap.emplace(nname, idx);
+        return idx;
     };
 
     std::vector<EmittedFunc> emittedFuncs;
@@ -207,7 +222,18 @@ std::vector<uint8_t> emitBytecode(const LirModule& mod) {
         ef.fileIndex = internFile(fn.sourceFile);
         ef.retTypeIdx = mod.types.isValid(fn.returnType) ? fn.returnType : 0u;
         ef.firstParamMutRef = fn.firstParamIsMutatingRef ? 1u : 0u;
+        ef.isNative = fn.isNative ? 1u : 0u;
+        ef.nativeIndex = fn.isNative ? internNative(fn.nativeName) : 0u;
         ef.paramCount = static_cast<uint16_t>(fn.paramTypes.size());
+
+        if (fn.isNative) {
+            ef.regCount = ef.paramCount;
+            for (TypeId pt : fn.paramTypes) {
+                ef.localTypeIndices.push_back(mod.types.isValid(pt) ? pt : 0u);
+            }
+            emittedFuncs.push_back(std::move(ef));
+            continue;
+        }
 
         uint16_t maxCallArgs = 0;
         bool usesDecodeNext = false;
@@ -480,15 +506,6 @@ std::vector<uint8_t> emitBytecode(const LirModule& mod) {
                     emitWithLine(yk_encode_insn_abc(YK_OP_CALL, 0u, dstReg, argWindowBase, static_cast<uint16_t>(inst.targetId)), line);
                     break;
                 }
-                case LirOp::IntrinsicPrintStr:
-                    emitWithLine(yk_encode_insn_abc(YK_OP_PRINT_STR, 0u, static_cast<uint16_t>(inst.lhs), 0u, 0u), line);
-                    break;
-                case LirOp::IntrinsicPrintlnStr:
-                    emitWithLine(yk_encode_insn_abc(YK_OP_PRINT_STR, 1u, static_cast<uint16_t>(inst.lhs), 0u, 0u), line);
-                    break;
-                case LirOp::IntrinsicPanicStr:
-                    emitWithLine(yk_encode_insn_abc(YK_OP_PANIC_STR, 0u, static_cast<uint16_t>(inst.lhs), 0u, 0u), line);
-                    break;
                 }
             }
 
@@ -591,6 +608,11 @@ std::vector<uint8_t> emitBytecode(const LirModule& mod) {
         }
     }
 
+    writeU32(out, static_cast<uint32_t>(nativeNames.size()));
+    for (const auto& nn : nativeNames) {
+        writeString(out, nn);
+    }
+
     writeU32(out, static_cast<uint32_t>(mod.globals.size()));
     writeU32(out, static_cast<uint32_t>(emittedFuncs.size()));
     writeI32(out, mod.initFuncIndex);
@@ -605,6 +627,8 @@ std::vector<uint8_t> emitBytecode(const LirModule& mod) {
         writeU32(out, ef.fileIndex);
         writeU32(out, ef.retTypeIdx);
         writeU8(out, ef.firstParamMutRef);
+        writeU8(out, ef.isNative);
+        writeU32(out, ef.nativeIndex);
         writeU16(out, ef.paramCount);
         writeU16(out, ef.regCount);
         writeU32(out, static_cast<uint32_t>(ef.insns.size()));

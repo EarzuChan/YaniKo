@@ -6,6 +6,7 @@
 #include <string>
 
 int main(int argc, char** argv) {
+    std::cout << std::unitbuf;
     std::filesystem::path yaniExe;
     std::filesystem::path yaniHostExe;
     std::filesystem::path casesDir;

@@ -16,7 +16,7 @@ extern "C" {
 #define YK_YKB_MAGIC_3 0x21u
 
 #define YK_YKB_FORMAT_MAJOR 0u
-#define YK_YKB_FORMAT_MINOR 2u
+#define YK_YKB_FORMAT_MINOR 3u
 
 /* 指令子操作数类型（放在 [8..15] 位 subop 槽位） */
 typedef enum YkVmSubType {
@@ -95,9 +95,7 @@ typedef enum YkOpcode {
     YK_OP_BR_FALSE,
     YK_OP_CALL,
     YK_OP_RET,
-    YK_OP_RET_VOID,
-    YK_OP_PRINT_STR,
-    YK_OP_PANIC_STR
+    YK_OP_RET_VOID
 } YkOpcode;
 
 static inline uint64_t yk_encode_insn_abc(uint8_t op, uint8_t subop, uint16_t a, uint16_t b, uint16_t c) {

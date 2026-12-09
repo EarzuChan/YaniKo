@@ -13,7 +13,10 @@ typedef struct YkVmHooks {
     void (*destroy_space)(void* vm_state);
     YkStatus (*load_bytecode)(YkSpace* space, void** vm_state_slot, const uint8_t* data, size_t size, char* out_module_name, size_t out_name_cap);
     YkStatus (*call_main)(YkSpace* space, void* vm_state, const char* module_name, int32_t* out_exit_code);
+    YkStatus (*call_func)(YkSpace* space, void* vm_state, const char* module_name, const char* func_name, void* args, void* ret);
     void (*scan_vm_roots)(void* vm_state, YkRootVisitFn visitor, void* ctx);
+    void* (*get_frame_watermark)(void* vm_state);
+    void (*restore_frame_watermark)(void* vm_state, void* watermark);
 } YkVmHooks;
 
 void ykrt_register_vm(const YkVmHooks* hooks);

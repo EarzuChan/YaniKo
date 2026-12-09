@@ -12,7 +12,13 @@ extern "C" {
 typedef struct YkSpaceModuleSlot {
     const YkModuleDesc* desc;
     void* globals;
+    YkNativeFn* natives;
 } YkSpaceModuleSlot;
+
+typedef struct YkNativeEntry {
+    char* name;
+    YkNativeFn fn;
+} YkNativeEntry;
 
 typedef struct YkUnwindEntry {
     jmp_buf buf;
@@ -20,6 +26,7 @@ typedef struct YkUnwindEntry {
     YkFrame* frame_watermark;
     size_t enter_depth;
     uint32_t native_depth_watermark;
+    void* vm_frame_watermark;
 } YkUnwindEntry;
 
 typedef struct YkGcArena {
@@ -37,13 +44,22 @@ typedef struct YkExplicitRoot {
 struct YkSpace {
     char last_error[512];
     YkFrame* top_frame;
-    uint32_t owner_thread_id;
+    volatile long owner_thread_id;
     uint32_t enter_depth;
     uint32_t native_depth;
     void* vm_state;
     YkSpaceModuleSlot* modules;
     uint32_t module_cap;
     YkUnwindEntry* unwind_top;
+
+    /* 原生函数按空间注册表 */
+    YkNativeEntry* natives;
+    uint32_t native_count;
+    uint32_t native_cap;
+
+    /* 宿主 panic 钩子 */
+    YkPanicHookFn panic_hook;
+    void* panic_hook_user_data;
 
     /* GC 骨架：本空间内存块与分配对象链表 */
     YkGcArena* gc_arenas;
