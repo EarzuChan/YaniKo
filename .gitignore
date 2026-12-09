@@ -1,0 +1,38 @@
+# 构建输出
+/build/
+/out/
+/tmp/
+*.tmp
+
+# MSVC / 编译产物
+*.obj
+*.o
+*.lib
+*.a
+*.dll
+*.exe
+*.pdb
+*.ilk
+*.exp
+*.idb
+*.res
+*.pch
+
+# CMake / IDE
+CMakeCache.txt
+CMakeFiles/
+cmake_install.cmake
+compile_commands.json
+.vs/
+.vscode/
+.idea/
+*.user
+*.suo
+*.sln
+*.vcxproj*
+Testing/
+
+# YaniKo 编译临时缓存
+*.ykb
+*.yklib
+.yani_cache/

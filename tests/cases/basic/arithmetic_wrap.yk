@@ -1,0 +1,14 @@
+fun main() {
+    val maxV = 2147483647
+    val minV = -2147483648
+    println(maxV + 1)
+    println(minV - 1)
+    println(-minV)
+    println(+minV)
+    println(minV / -1)
+    println(minV % -1)
+    println(-7 / 3)
+    println(-7 % 3)
+    println(7 % -3)
+    println(100000 * 100000)
+}

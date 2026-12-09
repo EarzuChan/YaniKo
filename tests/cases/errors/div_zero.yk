@@ -1,0 +1,8 @@
+fun divHelper(a: Int, b: Int): Int {
+    return a / b
+}
+
+fun main() {
+    println(42)
+    println(divHelper(10, 0))
+}

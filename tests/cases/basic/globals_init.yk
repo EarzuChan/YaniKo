@@ -1,0 +1,14 @@
+val base = 100
+var counter = base + 5
+
+fun inc(delta: Int): Int {
+    counter += delta
+    return counter
+}
+
+fun main() {
+    println(base)
+    println(counter)
+    println(inc(10))
+    println(counter)
+}
