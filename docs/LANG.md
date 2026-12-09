@@ -1,0 +1,427 @@
+# YaniKo 语言规范
+
+> **凡未在本文档明文列出的 Kotlin 语法与特性，YaniKo 一律视为不支持。**
+>
+> 已列出特性的细节语义（重载决议、类型推断、成员与扩展的优先级、初始化顺序等）未写明时：实现者先列出若干选项及利弊请主人裁决，并把裁决结果补进本文档；无法询问主人时，以 Kotlin 语言规范为准。
+>
+> 本文只规定“写出来长什么样、运行起来什么意思”。实现方式看代码，取舍理由看 [adr/](./adr/)。
+
+## 1. 与 Kotlin 的差异总表
+
+| 类别 | 内容 |
+| --- | --- |
+| **保留** | `fun` / `val` / `var`；`class`、`data class`、`interface`（含默认方法）、`sealed interface`、`fun interface`、`object` 与对象表达式 `object : I { }`；主构造、次构造 `constructor`、`init`、`lateinit`；类委托与属性委托 `by`；扩展函数/属性；带接收器的函数类型、尾随 Lambda、`it`；`inline` / `noinline` / `crossinline` 与内联 Lambda 的非局部返回；标签 `break@` / `continue@` / `return@`；具名/默认参数、`vararg` 与展开 `*`、`infix fun`；`if` / `when` 表达式、`when (val x = ...)`；`is` / `as` / `as?` 与智能转换（含局部 `var`）；`?.` / `?:` / `!!`；解构声明；区间 `..` / `..<` / `until` / `downTo` / `step`；位运算中缀函数 `and` / `or` / `xor` / `inv()` / `shl` / `shr` / `ushr`；`++` / `--`；字符串模板与原始字符串；`operator fun`、`const val`、`typealias`、`annotation class`、`@DslMarker`、`@PublishedApi`、`this@Label`；基础类型名（`Int`、`Long`、`Double`、`Boolean`、`String`、`Unit`、`Nothing`……）与字面量规则；`listOf` / `mutableListOf` / `mapOf` 等集合 API 与 `use { }`；无父类型的匿名对象 `object { ... }`；局部类型声明 |
+| **改动** | `Char` 是 4 字节 Unicode 标量值（Kotlin 为 UTF-16 码元）；`String` 内部为 UTF-8 且不支持 `s[i]`；标识符只允许 ASCII（Kotlin 允许 Unicode）；`enum` 不带 `class` 且支持带负载变体；伴生写 `companion { }`；用 `namespace` 代替 `package`；默认可见性是 `internal`；`++` / `--` 只能作语句；嵌套可空合并；`?.` / `?:` / `!!` 同样作用于 `Result`；`Any` 改为 `AnyRef` 且只包含引用类型（值类型需显式 `Box(x)`），`T : AnyRef` 表示“引用类型”而非 Kotlin `T : Any` 的“非空”；struct 与 `enum` 默认逐字段相等；`sealed` 只能修饰接口；泛型全单态化，`x is T` 直接可用，不需要 `reified` |
+| **新增** | 值类型 `struct` / `data struct`、`mutating fun`、定长数组 `InlineArray<T, N>`、指针宽度整数 `NInt` / `NUInt`、后缀错误传播 `expr?`、`defer`、`AnyValue` 约束、`Box` 与 `toAny()`、内置属性 `@Native` / `@Extern` / `@Align` |
+| **删除** | 类继承（`open` / `abstract` / `super` / `protected`）、`sealed class`、`try` / `catch` / `throw` / `finally`、`reified`、型变 `in` / `out` / 星投影、协程 `suspend`、反射（`::class`、`KProperty`、`::x.isInitialized`）、`inner` 类、`Array<T>` / `IntArray` 等数组类（用 `ArrayList` 或 `InlineArray`）、反引号标识符 |
+
+## 2. 词法
+
+- **源文件**：YaniKo 源文件（俗称 YaniKode）后缀为 `.yk`，UTF-8 无 BOM。
+- **标识符**：只允许 ASCII 字母、数字、`_`，不能以数字开头。
+- **注释**：`//` 行注释、`/* */` 块注释（可嵌套）、`/** */` 文档注释。
+- **断句**：换行即语句结束，同一行写多条语句才需要 `;`。以下情况自动续行：
+  - 括号 `(` `[` `{` 尚未闭合；
+  - 行尾是二元运算符、`,`、`=`、`->`、`.`；
+  - 下一行以 `.`、`?.`、`?:`、`&&`、`||` 开头。
+  - 下一行以 `+` / `-` 开头**不**续行（视为一元运算）。
+  - 中缀函数名（如 `shl`、`to`）必须与左操作数写在同一行，写在下一行行首时视为新语句。
+
+### 2.1 字面量
+
+| 类别 | 写法 | 类型规则 |
+| --- | --- | --- |
+| 整数 | `123`、`0xFF`、`0b1010`、`1_000_000`（无八进制） | 有期望类型时可为放得下的 `Byte` / `Short` / `Int` / `Long` / `NInt`；无期望类型时放得下为 `Int`，否则为 `Long` |
+| 整数后缀 | `L` → `Long`（不允许小写 `l`）；`u` / `U` → 无符号；`uL` / `UL` → `ULong` | 无后缀字面量**不能**赋给无符号类型（`val b: UByte = 1` 报错，写 `1u`）。带 `u` 时按期望类型适配为 `UByte` / `UShort` / `UInt` / `ULong` / `NUInt`；无期望类型时为 `UInt`，放不下为 `ULong` |
+| 浮点 | `1.0`、`.5`、`1e10`、`2.5e-3` | 一律为 `Double`；`val f: Float = 1.0` 报错；整数字面量不能赋给浮点类型（`val d: Double = 1` 报错） |
+| 浮点后缀 | `f` / `F` → `Float` | `1f`、`1.0f`、`1e3f` |
+| 字符 | `'a'` | 转义 `\t \b \n \r \' \" \\ \$ \uXXXX`，另加 `\u{1F600}`（任意 Unicode 标量值） |
+| 字符串 | `"..."`；原始字符串 `"""..."""`（不处理转义，可跨行，常配合 `trimIndent()`） | 均支持模板 `"$name"`、`"${expr}"`；任何类型都可插值（调用其 `toString()`） |
+| 其他 | `true`、`false`、`null` | |
+
+字面量超出目标类型范围时编译报错。
+
+### 2.2 关键字
+
+| 类别 | 列表 |
+| --- | --- |
+| 硬关键字（不可作标识符） | `fun` `val` `var` `const` `struct` `class` `enum` `interface` `object` `companion` `typealias` `namespace` `import` `if` `else` `when` `for` `in` `while` `break` `continue` `return` `defer` `is` `as` `null` `true` `false` `this` |
+| 软关键字（仅特定位置有意义） | `public` `internal` `private` `override` `data` `sealed` `mutating` `operator` `infix` `inline` `noinline` `crossinline` `vararg` `lateinit` `constructor` `annotation` `by` `get` `set` `init` `field` `it` `where` |
+| 保留（暂不使用，不可作标识符） | `try` `catch` `throw` `finally` `super` `open` `abstract` `reified` `suspend` `yield` `async` `await` `protected` `new` `unsafe` |
+
+## 3. 类型
+
+### 3.1 基础类型
+
+| 类型 | 说明 |
+| --- | --- |
+| `Byte` `Short` `Int` `Long` | 8 / 16 / 32 / 64 位有符号整数 |
+| `UByte` `UShort` `UInt` `ULong` | 8 / 16 / 32 / 64 位无符号整数 |
+| `NInt` `NUInt` | 指针宽度有符号/无符号整数（Windows 64 位下为 64 位，同 C# 的 `nint` / `nuint`） |
+| `Float` `Double` | 32 / 64 位 IEEE 754 浮点 |
+| `Boolean` | 1 字节，取值 0 / 1 |
+| `Char` | Unicode 标量值，4 字节；`c.code` 得到 `Int` |
+| `String` | 不可变字符串，GC 堆对象，内部 UTF-8 并在末尾额外保留 `\0`；`length` 按 UTF-8 字节计；访问规则见下文 |
+| `Unit` | 无返回值；唯一值写作 `Unit` |
+| `Nothing` | 不会返回（`panic(...)`、`return`、`break`、`continue` 表达式的类型），可赋给任何类型 |
+| `InlineArray<T, N>` | 定长数组，值类型，`N` 为编译期整数常量；布局同 C 数组；`a[i]` 越界 `panic` |
+
+基础类型全部是值，不装箱；`Int?` 等可空形式见 3.3。
+
+> Win32 对照提示：Win32 的 `LONG` / `DWORD` 是 32 位，对应 `Int` / `UInt`；YaniKo 的 `Long` 是 64 位。`SIZE_T` / 指针宽度对应 `NUInt` / `NInt`。
+
+`InlineArray` 的构造：`InlineArray<Float, 16> { i -> 0f }`（按下标初始化）或 `inlineArrayOf(1, 2, 3)`（长度由参数个数决定）；`a.size` 是编译期常量。
+
+`String` 的访问：不支持 `s[i]` 按下标取字符；`for (c in s)` 按 `Char`（Unicode 标量值）逐个解码遍历；按字节访问用 `s.bytes`（只读，类型为 `List<UByte>`）。
+
+### 3.2 数值语义
+
+- **无隐式转换**：不同数值类型之间一律显式转换：`.toByte()` `.toShort()` `.toInt()` `.toLong()` `.toUByte()` `.toUShort()` `.toUInt()` `.toULong()` `.toNInt()` `.toNUInt()` `.toFloat()` `.toDouble()`。
+  - 整数转整数：按二进制补码截断/扩展。
+  - 浮点转整数：向零取整后**饱和**到目标范围，`NaN` 得 0。
+  - 整数转浮点：就近舍入。
+- **溢出**：整数 `+ - *` 一律二进制补码回绕，不报错。
+- **除法**：整数 `/` 向零取整，`%` 的符号跟随被除数。除数为 0 时 `panic`。`MIN_VALUE / -1` 结果为 `MIN_VALUE`，`MIN_VALUE % -1` 为 0。
+- **位运算**：与 Kotlin 一样用中缀函数 `a and b`、`a or b`、`a xor b`、`a shl n`、`a shr n`、`a ushr n` 和方法 `a.inv()`，对所有整数类型内建。移位位数按位宽取模（如 `Int` 取低 5 位）；`shr` 对有符号数为算术右移、对无符号数为逻辑右移，`ushr` 总是逻辑右移。
+- **浮点**：遵循 IEEE 754，除以 0 得无穷或 `NaN`，不 `panic`。
+- **转字符串**：整数按十进制输出；浮点输出能精确还原原值的最短十进制表示，且总带小数部分（`1.0`、`0.0`、`-2.5`，不写成 `1`、`.0`），绝对值不在 `[1e-3, 1e7)` 内时用科学计数形式（如 `1.0E10`、`1.5E-4`），特殊值为 `NaN`、`Infinity`、`-Infinity`（与 Kotlin 一致）。
+
+### 3.3 可空类型
+
+- `T?` 表示可能为 `null`。引用类型的 `T?` 就是可空指针；值类型的 `T?` 布局为 `{ T value; Boolean has }`。
+- 嵌套可空合并：`T??` 等同 `T?`，泛型参数本身可空时也一样。
+- `?.`、`?:`、`!!`、后缀 `?` 的含义见 [7.1](#71-可空与-result-的统一运算)。
+- **智能转换**：在 `if (x != null)`、`x is T`、`when` 分支等判定之后自动收窄类型。适用于：局部 `val`、函数参数、本模块内无自定义 `get()` 的 `val` 属性，以及在判定与使用之间未被修改、且未被会修改它的 Lambda 捕获的局部 `var`（与 Kotlin 规则一致）。
+
+### 3.4 内存布局
+
+- `struct`、`InlineArray` 按字段声明顺序和 MSVC C11 自然对齐排列，可用 `@Align(N)` 提高对齐。
+- 无负载 `enum` 为 `Int`；带负载 `enum` 为 `{ UInt tag; union { 各变体字段 } }`。
+- 引用类型（`class`、`String`、闭包、集合等）在字段与变量中都是一个 8 字节指针。
+- GC 不移动对象。原生代码在一次调用之外还持有对象指针时，必须调用 `yk_root_add` 登记（见 [B1-2](./adr/batch1/2：值类型与ShadowStack精确GC.md)）。
+
+### 3.5 泛型
+
+- `class Holder<T>(val v: T)`、`fun <T : Comparable<T>> max(a: T, b: T): T`，多个约束写 `where T : A, T : B`。
+- 全部单态化且没有型变（见 [B1-3](./adr/batch1/3：全单态化真泛型且无型变.md)）。因此 `x is T`、`x as T` 在泛型函数内直接可用，不需要 `reified`。
+- 只有 `InlineArray` 接受整数常量作类型参数，用户泛型的参数只能是类型。
+- 两个内建约束：`T : AnyRef`（T 为引用类型）、`T : AnyValue`（T 为值类型）。
+
+### 3.6 AnyRef、AnyValue 与装箱
+
+- **`AnyRef`**：所有引用类型（`class`、`object`、`String`、闭包、集合、匿名对象）的公共父类型，可作变量与参数类型，`AnyRef?` 可为 `null`。值类型**不是** `AnyRef`：`val a: AnyRef = 1` 编译报错。
+- **`AnyValue`**：只能用作泛型约束，表示值类型（基础类型、`struct`、`enum`、`InlineArray` 及其可空形式），不能作变量或参数类型。
+- **装箱一律显式**：`Box<T : AnyValue>` 是标准库普通类，`val a: AnyRef = Box(1)`；`a is Box<Int>` 可准确判断（没有类型擦除），之后通过 `a.value` 取值。`Box` 的 `equals` / `hashCode` / `toString` 转交给内部值。
+- **`toAny()`**：编译器内建 `fun <T> T.toAny(): AnyRef`，值类型装箱、引用类型原样返回，供泛型代码使用。
+- **每个类型都有** `toString()`、`hashCode()`、`equals()`，与是否为 `AnyRef` 无关：class 默认按引用身份；struct 与 `enum` 默认逐字段（含变体标签）。因此任何类型都能用 `==`、放进字符串模板、作 `HashMap` 的键。
+- 与 Kotlin 的区别：Kotlin 的 `<T : Any>` 表示“非空”，YaniKo 的 `<T : AnyRef>` 表示“引用类型”。`listOf(1, "a")` 不能编译，需写 `listOf<AnyRef>(Box(1), "a")`。取舍见 [B1-10](./adr/batch1/10：类型体系与无继承无反射.md)。
+
+## 4. 声明
+
+### 4.1 变量与常量
+
+- `val` 不可重新赋值，`var` 可以。局部变量可省略类型（由初始值推断）。
+- `const val MAX_SIZE = 42`：编译期常量，只能放在顶层、`object` 或 `companion` 里，类型限于基础类型和 `String`。
+- `lateinit var view: View`：只能用于非空引用类型的 `var`（成员、顶层或局部），初始化前读取 `panic`。
+- 顶层 `val` / `var` 在空间加载该模块时初始化，每个空间各一份：同一模块内按文件路径字典序、文件内按声明顺序。
+
+### 4.2 函数
+
+```kotlin
+fun add(a: Int, b: Int = 1): Int {
+    return a + b
+}
+fun twice(x: Int) = x * 2
+inline fun <T> T.also(block: (T) -> Unit): T { block(this); return this }
+```
+
+- 块体函数省略返回类型时为 `Unit`；表达式体函数可推断返回类型，但 `public` 函数必须显式写出（`Unit` 除外）。
+- 支持按参数类型重载；默认参数导致调用有歧义时编译报错。
+- 具名参数必须写在所有位置参数之后。
+- 允许局部函数（等同于闭包）。
+- 函数参数不可重新赋值；`struct` 参数按值传入，函数内不能修改，也不能对它调用 `mutating fun`。
+- **`vararg`**：`fun sum(vararg xs: Int): Int`，函数内 `xs` 的类型是 `List<T>`（每次调用新建）。每个函数最多一个 `vararg` 参数，只能是最后一个参数，或位于尾随 Lambda 参数之前。调用时可用 `*list` 展开已有集合。
+- **`infix fun`**：`infix fun Vec2.dot(o: Vec2): Float`，可写成 `a dot b`。必须是成员函数或扩展函数，恰好一个参数，不能带默认值，也不能是 `vararg`。
+- **`inline fun`**：
+  - 调用处展开函数体；函数类型参数传入的 Lambda 也一并展开，不创建闭包。
+  - `noinline` 标记的函数类型参数不展开，照常作为闭包传入；`crossinline` 标记的 Lambda 会展开，但不允许非局部返回（用于被转交给其他闭包执行的场合）。
+  - 内联函数不能直接或间接递归。
+  - `public inline` 函数的函数体只能使用 `public` 声明，或标了 `@PublishedApi` 的 `internal` 声明。
+  - 展开发生在编译器插件执行之后（插件看到的仍是一次普通调用）。
+- 可选入口：`fun main()` 或 `fun main(): Int`（返回值作为退出码），由宿主决定是否调用。
+
+### 4.3 `struct`（值类型）
+
+```kotlin
+struct Vec2(var x: Float, var y: Float) {
+    fun length(): Float = sqrt(x * x + y * y)
+    mutating fun scale(k: Float) {
+        x *= k
+        y *= k
+    }
+}
+```
+
+- 主构造函数、`init { }` 块与次构造函数 `constructor(...) : this(...)` 的规则同 `class`；赋值、传参、返回都是整体拷贝。
+- **可变性**：绑定在 `val` 上的 struct 整体不可变，不能给字段赋值，也不能调用 `mutating fun`；`val` 字段在任何情况下都不能重新赋值。不可变只到值本身为止：struct 里引用类型字段指向的对象仍可按其自身规则修改。
+- **`mutating fun`**：方法默认不能修改 `this`；要修改自身字段必须标 `mutating fun`，且只能在可写左值上调用。扩展函数同理：`mutating fun Vec2.reset()`。
+- **可写左值与“取出-修改-写回”**：
+  - 直接可写：局部 `var`、`mutating fun` 中的 `this`、可写左值的 `var` 字段、任意 class 引用的 `var` 字段、可写左值 `InlineArray` 的元素 `a[i]`。
+  - 带 `set` 的下标与属性：`list[i].x = 1`、`list[i].scale(2f)`、`obj.pos.x = 1`（`pos` 是带自定义访问器的 `var` 属性）一律展开为“取出副本 → 修改 → 写回”，即 `val t = list[i]; t.x = 1; list[i] = t`。因此对 `MutableList`、`MutableMap` 及用户类型都成立，效果等同原地修改。
+  - 没有 `set` 的来源（普通函数返回值、只读下标、只读属性）是临时副本，对其赋字段或调用 `mutating fun`（如 `make().x = 1`）编译报错。`for (v in list)` 中的 `v` 是不可变副本。
+- **接口**：struct 可声明实现接口，但这些接口只能用作泛型约束；把 struct 值赋给接口类型的变量或参数，编译报错。struct 不能实现 `sealed interface` 或 `fun interface`。
+- **相等**：默认按字段逐个用 `==` 比较（浮点字段遵循 IEEE，`NaN != NaN`），`hashCode` / `toString` 同样逐字段生成（见 [3.6](#36-anyrefanyvalue-与装箱)）；可自行声明 `fun equals(other: Vec2): Boolean` 覆盖。
+- `data struct`：额外生成 `copy`、`componentN`。
+- 不支持类委托 `by`；递归包含自身的 struct 编译报错。
+
+### 4.4 `class`（引用类型）
+
+```kotlin
+class Counter(val name: String, start: Int = 0) : Clickable, Logger by ConsoleLogger() {
+    var count = start
+        private set
+    val label: String get() = "$name: $count"
+    init { println("created $name") }
+    constructor(name: String, config: Config) : this(name, config.start)
+    override fun click() { count++ }
+}
+```
+
+- 所有类都是 final，不能继承类；可实现多个接口，也可用 `by` 把某个接口的实现委托给一个对象。
+- 有主构造函数时，次构造函数必须直接或间接委托给它（`: this(...)`）。属性初始化和 `init` 块按声明顺序执行，然后执行次构造函数体。
+- 属性可自定义 `get()` / `set(value)`，访问器中用 `field` 访问幕后字段；访问器可单独加可见性。
+- 实现接口成员必须写 `override`。
+- 可嵌套声明类型（只作命名作用域，没有 `inner`）。
+- **相等**：未定义 `equals` 时，`==` 等同 `===`（引用相等），默认 `toString()` 为 `类名@地址`。`===` / `!==` 只能用于引用类型。
+- `data class`：自动生成按主构造参数比较的 `equals`、`hashCode`、`toString`，以及 `copy`、`componentN`，主构造参数必须都是 `val` / `var`。
+
+### 4.5 `interface`
+
+```kotlin
+interface Shape : Named {
+    val area: Double
+    fun describe(): String = "$name: $area"
+}
+sealed interface UiEvent
+data class Click(val x: Int, val y: Int) : UiEvent
+object Close : UiEvent
+fun interface OnClick { fun invoke(x: Int, y: Int) }
+```
+
+- 可声明抽象属性和方法，也可带默认实现；接口可继承接口；接口不能有状态字段。
+- **`sealed interface`**：实现者只能是同一模块内的 `class` / `data class` / `object`。`when` 对其做穷尽检查。
+- **`fun interface`**：只有一个抽象方法的接口。期望类型为 `fun interface` 时，可直接传 Lambda（`val h: OnClick = { x, y -> ... }`）。
+
+### 4.6 `object`、`companion` 与对象表达式
+
+- `object Config : Loader { ... }`：单例，每个空间一个实例，在该空间首次访问前初始化。
+- `companion { ... }` 或 `companion : Factory<Foo> { ... }`：写在类型体内，成员通过类型名访问（`Foo.create()`）。每个类型最多一个。
+- **对象表达式**：`val l = object : Listener, Closeable { override fun onClick() { ... } ... }`，现场创建一个实现接口的匿名对象（引用类型）。表达式的类型是它实现的接口（实现多个时，以期望类型为准）。可捕获外层变量，规则同 Lambda。
+- **无父类型的匿名对象**：`val p = object { val x = 1; val y = 2 }`，隐式父类型为 `AnyRef`。具体类型（能访问 `p.x`）只在局部变量与 `private` 声明中保留；经非 `private` 的函数或属性传出时退化为 `AnyRef`。
+
+### 4.7 `enum`（值类型联合）
+
+```kotlin
+enum Color { Red, Green, Blue }
+
+enum Result<T, E> {
+    Ok(value: T),
+    Err(error: E);
+
+    fun isOk(): Boolean = this is Ok
+}
+```
+
+- 变体用逗号分隔；如果还有成员，在最后一个变体后写 `;`。变体名用 `PascalCase`。
+- 带负载变体的字段只读。
+- **构造**：`Color.Red`、`Result.Ok(1)`。期望类型已知时（赋值、返回、传参、`when` 分支）可省略枚举名，写 `Red`、`Ok(1)`；此时同名的变体优先于其他同名符号。
+- **判别与取值**：`x is Ok`，或在 `when (x)` 分支中直接写变体名；之后 `x` 智能转换为该变体，可直接访问 `x.value`。
+- **相等**：默认按变体标签和负载逐字段比较（见 [3.6](#36-anyrefanyvalue-与装箱)）。
+- 直接或间接递归包含自身的 `enum` 编译报错，需要递归结构时改用 `sealed interface` + `class`。
+
+### 4.8 其他声明
+
+- **局部类型**：函数体内可声明 `class` / `data class` / `struct` / `data struct` / `enum` / `interface`，只在所在块内可见；局部类可捕获外层变量，规则同 Lambda。
+- **解构声明**：`val (a, b) = expr`、`for ((k, v) in map)`、Lambda 参数 `{ (k, v) -> ... }`。按位置依次调用 `component1()`、`component2()`……；用 `_` 跳过不需要的位置。
+- `typealias Handler = (Int) -> Unit`，可带泛型参数。
+- `annotation class Arrangable(val key: String = "")`：参数类型限于基础类型、`String`、无负载 `enum`。注解可用于函数、类型、属性、参数，原样保留给编译器插件（见 [B1-5](./adr/batch1/5：开放Typed-HIR编译器插件接口.md)）。
+
+## 5. 表达式与控制流
+
+- **`if`**：`if` / `else` 是表达式（`val m = if (a > b) a else b`），没有三元运算符。
+- **`when`**：
+  - 有主语时，分支写常量、`in` 区间、`is` 类型或 `enum` 变体；无主语时，分支写布尔条件。主语可绑定变量：`when (val e = poll()) { ... }`。
+  - 作为表达式使用时必须穷尽：对 `Boolean`、`enum`、`sealed interface`、可空类型可以靠列全所有情况穷尽，否则必须写 `else`。
+- **循环**：
+  - `while (cond) { }`、`do { } while (cond)`。
+  - `for (x in expr) { }`，`expr` 可以是区间、`InlineArray`，或提供 `operator fun iterator()` 的类型。迭代器需提供 `operator fun hasNext(): Boolean` 与 `operator fun next(): T`；迭代器是 struct 时，`next` 为 `mutating`。
+  - 标签：`outer@ for (...) { ... break@outer }`；`break` / `continue` 不带标签时作用于最内层循环。
+- **区间**：`a..b` 为闭区间，`a..<b` 为半开区间；标准库提供中缀函数 `until`（同 `..<`）、`downTo`、`step`，如 `for (i in 10 downTo 0 step 2)`。
+- **自增自减**：`i++`、`i--`（也可写 `++i`、`--i`，含义相同）等价于 `i += 1` / `i -= 1`，可用于任何可写左值（如 `list[i].count++`）。**只能作语句**，不能出现在表达式中（`val a = i++` 编译报错）。自定义类型通过 `operator fun inc()` / `dec()` 支持。
+- **类型判定**：`is` / `!is`；`as` 转换失败 `panic`，`as?` 失败得 `null`。
+- **`in` / `!in`**：调用 `contains`。
+- **求值顺序**：操作数、函数实参、字符串模板中的表达式、复合赋值的左右两侧，一律从左到右求值，每个只求值一次（与 Kotlin 一致）。
+
+### 5.1 运算符与优先级（高到低）
+
+| 优先级 | 运算符 |
+| --- | --- |
+| 1 | 后缀：`.` `?.` `()` `[]` `!!` `?`（错误传播） |
+| 2 | 前缀：`-` `!` |
+| 3 | `as` `as?` |
+| 4 | `*` `/` `%` |
+| 5 | `+` `-` |
+| 6 | `..` `..<` |
+| 7 | 中缀函数调用（`and` `or` `xor` `shl` `shr` `ushr` `until` `downTo` `step` `to` 及用户 `infix fun`） |
+| 8 | `?:` |
+| 9 | `in` `!in` `is` `!is` |
+| 10 | `<` `>` `<=` `>=` |
+| 11 | `==` `!=` `===` `!==` |
+| 12 | `&&` |
+| 13 | `\|\|` |
+| 14 | 语句级：赋值 `=` `+=` `-=` `*=` `/=` `%=`，自增自减 `++` `--` |
+
+- 与 Kotlin 相同，所有中缀函数同一优先级、从左往右结合：`a or b and c` 等价于 `(a or b) and c`，混用时请加括号。中缀调用高于比较：`flags and MASK == 0` 等价于 `(flags and MASK) == 0`。
+- 赋值与自增自减是语句，不是表达式。
+- `a op= b` 一律等价于 `a = a op b`（`a` 只求值一次），没有 `plusAssign` 一类重载。
+
+### 5.2 运算符重载白名单
+
+只能用 `operator fun` 重载下列名字，其他运算符不可重载（位运算是普通中缀函数，自定义类型直接声明 `infix fun and(...)` 即可）：
+
+| 函数 | 对应写法 |
+| --- | --- |
+| `plus` `minus` `times` `div` `rem` | `+ - * / %` |
+| `unaryMinus` `not` | `-a` `!a` |
+| `inc` `dec` | `a++` `a--` |
+| `compareTo(other): Int` | `< > <= >=` |
+| `equals(other): Boolean` | `== !=`（声明时可不写 `operator`） |
+| `get` `set` | `a[i]` `a[i] = v` |
+| `contains` | `in` `!in` |
+| `iterator` `hasNext` `next` | `for (x in a)` |
+| `invoke` | `a(args)` |
+| `component1` … `componentN` | 解构 |
+| `getValue()` / `setValue(v)` | 属性委托 `by` |
+
+属性委托不传宿主对象和属性元数据：`val x by lazy { ... }` 读取时调用 `getValue()`，`var y by state(0)` 写入时调用 `setValue(v)`。局部变量也可使用委托。
+
+## 6. 函数类型与 Lambda
+
+- 函数类型：`(Int, String) -> Boolean`、带接收器 `Scope.() -> Unit`、可空 `((Int) -> Unit)?`。
+- Lambda：`{ a, b -> a + b }`；只有一个参数时可省略参数声明，用 `it` 引用；参数可解构 `{ (k, v) -> ... }`。最后一个表达式就是返回值。
+- 尾随 Lambda：最后一个参数是函数类型时可写在括号外，`foo(1) { ... }`，无其他参数时可省略括号。
+- **`return`（与 Kotlin 一致）**：
+  - 传给 `inline` 函数的 Lambda（未标 `noinline` / `crossinline`）中，裸 `return` 退出外层函数（非局部返回）。
+  - 其他 Lambda 中，裸 `return` 编译报错。
+  - 任何 Lambda 都可用 `return@label` 只退出 Lambda 自身；隐式标签是接收该 Lambda 的函数名（如 `return@forEach`），也可显式写 `label@ { ... }`。
+- **捕获**：按引用共享外层变量（与 Kotlin 一致）。非内联 Lambda 捕获且会修改的 `var` 由编译器放到堆上。
+- **函数引用**：`::topLevel`、`Type::method`（第一个参数为接收者）、`obj::method`（绑定接收者）；重载由期望类型决定。
+- **接收器与 DSL**：
+  - 带接收器的 Lambda 内可省略 `this`。嵌套时，内层接收器优先，外层用 `this@Label` 访问；`Label` 是类型名或函数名。
+  - 被同一个 `@DslMarker` 注解（`@DslMarker annotation class UiDsl`）标记的接收器类型，在嵌套 Lambda 中不能隐式访问外层的同类接收器，必须写 `this@Outer`。
+- **成员扩展**：在类型体内声明的扩展函数同时拥有两个接收器（扩展接收器和所在类型的 `this`），解析时扩展接收器优先。
+- 标准库提供 Kotlin 的作用域函数 `let` / `run` / `with` / `apply` / `also` / `takeIf` 与 `repeat`，均为 `inline`，不产生闭包。
+
+## 7. 错误处理与资源
+
+### 7.1 可空与 `Result` 的统一运算
+
+标准库提供 `enum Result<T, E> { Ok(value: T), Err(error: E) }`，编译器把它和可空类型 `T?` 同等对待：`Ok` 对应“有值”，`Err` 对应 `null`。
+
+| 写法 | 对 `T?` | 对 `Result<T, E>` | 是否离开当前表达式 |
+| --- | --- | --- | --- |
+| `x?.f` 安全调用 | `null` 则得 `null`，否则 `x.f` | `Err` 则原样得到该 `Err`，否则得 `Ok(x.value.f)`；若 `f` 本身返回 `Result<U, E>`，则不再包一层 | 否 |
+| `x ?: y` 默认值 | `null` 则取 `y` | `Err` 则取 `y`（`y` 可以是 `return ...` 等 `Nothing` 表达式） | 否 |
+| `x!!` 断言 | `null` 则 `panic` | `Err` 则带错误信息 `panic` | 否 |
+| `x?` 传播 | `null` 则当前函数 `return null` | `Err(e)` 则当前函数 `return Err(e)` | 是 |
+
+- **传播的类型要求**：对 `T?` 使用 `x?`，当前函数的返回类型必须是可空类型；对 `Result<T, E>` 使用，当前函数必须返回 `Result<U, E>` 且 `E` **完全相同**，换错误类型显式写 `r.mapErr { ... }?`。
+- **Lambda 中的 `x?`**：与裸 `return` 同规则。内联 Lambda 中从外层函数传播（`list.map { parse(it)? }` 遇错直接让外层函数返回 `Err`）；非内联 Lambda 中退出 Lambda 自身（Lambda 返回类型需满足上述要求）。
+- **记号**：`?.` 是一个整体记号，`x?.f` 永远是安全调用。要先传播再访问，写 `(x?).f`；或在 `x?` 后换行，下一行以 `.` 开头。
+- 智能转换同样适用：`if (r is Ok) r.value`。
+
+### 7.2 `panic`
+
+- **触发**：`panic(msg)`（类型为 `Nothing`）、`!!` 失败、`lateinit` 未初始化、`InlineArray` 或集合越界、整数除以 0、`as` 失败。
+- **行为**：
+  1. 打印源码级调用栈，并调用宿主注册的 `panic_hook`。
+  2. 回卷到最近一次由宿主通过 `runtime.h` 发起的调用入口，这次调用返回 `YK_ERR_PANIC`。
+  3. 回卷路径上只要有外部原生帧（`@Native` / `@Extern` 调用、原生回调），就改为直接终止进程。
+- 回卷时**不执行** `defer`。
+- 语言层不能捕获 `panic`。
+
+### 7.3 `defer` 与 `use`
+
+```kotlin
+fun draw() {
+    val dc = getDC(hwnd)
+    defer { releaseDC(hwnd, dc) }
+    ...
+}
+```
+
+- `defer { ... }` 在所在**块**结束时执行；同一块内的多个 `defer` 按声明的逆序执行。
+- 所有正常退出路径都会执行：走到块尾、`return`（含内联 Lambda 的非局部返回）、`break`、`continue`、后缀 `?` 提前返回。写在循环体内的 `defer` 每轮迭代结束时都执行一次。
+- `defer` 块内不能使用 `return`、`break`、`continue` 或后缀 `?` 跳出块外。
+- YaniKo 没有析构函数。确定性释放靠 `defer`；标准库在其上提供 Kotlin 的 `inline fun <T : AutoCloseable, R> T.use(block: (T) -> R): R`，因为是泛型约束加内联，struct 也能用且不装箱。
+
+## 8. 空间、模块、命名空间与可见性
+
+- **空间**：空间是宿主层面的概念（见 [ARCHITECTURE.md](./ARCHITECTURE.md)），YaniKode 感知不到。顶层变量、`object` 单例、已加载的模块都只属于代码所在的空间；代码无法访问其他空间，也无法得知自己在哪个空间。
+- **模块**：一个 `yani.toml` 是一个模块。模块名只用小写字母、数字和 `_`。
+- **命名空间**：
+  - 文件顶部可写一行 `namespace a.b`，每个文件最多一行；不写则属于模块的根命名空间。
+  - 命名空间的第一段必须是模块名（如模块 `ui` 只能写 `ui` 或 `ui.xxx`），与目录结构无关。
+  - 同一命名空间内的所有文件互相可见，无需 `import`。
+- **导入**：`import a.b.Symbol`、`import a.b.*`、`import a.b.Symbol as Alias`；`import` 必须写在 `namespace` 之后、其他声明之前。标准库核心自动导入，包括：基础类型、`AnyRef`、`Box`、`Result`、`Pair`、`List` / `MutableList` / `ArrayList`、`Map` / `MutableMap` / `HashMap`、`Set` / `MutableSet` / `HashSet`、`listOf` / `mutableListOf` / `mapOf` / `mutableMapOf` / `setOf` / `emptyList` 等构造函数、作用域函数、`print` / `println` / `panic`。`listOf` / `mutableListOf` / `mapOf` / `mutableMapOf` / `setOf` 等构造的集合按插入顺序遍历（与 Kotlin 一致），`HashMap` / `HashSet` 的遍历顺序不作保证。具体 API 以 `std/` 源码为准。
+- **可见性**：
+
+| 修饰符 | 可见范围 |
+| --- | --- |
+| `public` | 所有模块（写入 `.yklib` 导出契约） |
+| `internal`（默认） | 本模块内 |
+| `private` | 顶层声明：本文件；成员：所在类型内部 |
+
+`public` 声明的签名中不得出现非 `public` 类型。
+
+## 9. 内置属性
+
+由编译器直接处理，不经过插件：
+
+| 属性 | 用途 |
+| --- | --- |
+| `@Native("name")` | 声明由宿主注册的原生函数（无函数体），见 [B1-8](./adr/batch1/8：原生互操作分层.md) |
+| `@Extern("user32.dll")` | 声明 DLL 导出函数（无函数体），可用 `@Extern("user32.dll", name = "MessageBoxW")` 指定导出名；宿主可按空间禁用 |
+| `@Align(N)` | 提高 `struct` 或字段的对齐 |
+| `@DslMarker` | 标记一个注解类为 DSL 作用域标记 |
+| `@PublishedApi` | 允许 `public inline` 函数体使用该 `internal` 声明 |
+
+> 待定（M3 定稿）：`@Extern` 中原生指针、结构体指针参数、`wstr` 转码参数的具体写法。
+
+## 10. 热替换规则
+
+只有以字节码加载的模块可以热替换，且只在安全点（该空间调用栈上没有 YaniKo 帧时）执行；执行中的代码不会被中途替换（见 [ARCHITECTURE.md](./ARCHITECTURE.md)）。
+
+- **拒绝并要求冷重启**：已有 `struct` / `class` / `enum` 的布局有变化；被其他模块或宿主引用的函数签名有变化；已有顶层变量的类型有变化；被 AOT 模块内联使用的 `inline` 函数体有变化。
+- **内联函数**：函数体变化时，同一次热替换中自动重新编译所有使用它的字节码函数。
+- **顶层变量**：已有的保留当前值，不重新初始化；新增的在本次替换时执行初始化。
+- **函数**：替换后，所有指向该函数的闭包下次调用时进入新实现。
+- **Lambda 与对象表达式的身份**：按“外层函数编码名 + 同签名 Lambda（或同接口对象表达式）的出现序号”匹配，且签名与捕获列表都必须一致，否则视为新的。旧闭包继续执行旧代码，直到被 GC 回收。
+  - 注意：在同签名的 Lambda 前插入新 Lambda 会让序号错位，导致旧闭包被路由到错误的新逻辑；这不会破坏类型安全，重新执行外层函数即可恢复。
+
+## 11. 码风
+
+与 [Kotlin 官方编码规范](https://kotlinlang.org/docs/coding-conventions.html)一致，以下为要点与补充：
+
+| 项 | 规则 |
+| --- | --- |
+| 缩进 | 4 空格，不用 Tab |
+| 行宽 | 不超过 240 列 |
+| 花括号 | 左括号不换行（`fun f() {`） |
+| 类型、`enum` 变体、注解 | `PascalCase` |
+| 函数、变量、属性、参数 | `camelCase` |
+| `const val` 与顶层不可变常量 | `UPPER_SNAKE_CASE` |
+| 源文件名 | `PascalCase.yk`；只含一个类型时与类型同名，否则按内容命名（如 `ListOps.yk`） |
+| 模块名、命名空间 | 小写，模块名可含 `_`，命名空间以 `.` 分段 |
+| 尾随逗号 | 多行参数列表、`enum` 变体列表中允许并推荐 |
+| 类型标注 | `public` API 写全类型，局部变量能推断就不写 |

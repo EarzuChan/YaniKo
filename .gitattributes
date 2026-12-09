@@ -1,0 +1,10 @@
+* text=auto eol=lf
+*.bat text eol=crlf
+*.cmd text eol=crlf
+*.png binary
+*.ico binary
+*.lib binary
+*.dll binary
+*.exe binary
+*.ykb binary
+*.yklib binary
