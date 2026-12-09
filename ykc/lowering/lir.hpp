@@ -10,42 +10,85 @@
 
 namespace yk {
 
-constexpr uint32_t INVALID_LIR_ID = std::numeric_limits<uint32_t>::max();
-
 enum class LirOp : uint8_t {
     ConstInt,
+    ConstFloat,
     ConstBool,
+    ConstChar,
+    ConstString,
+    ZeroInit,
     Copy,
     LoadGlobal,
     StoreGlobal,
-    NegI32,
-    NotBool,
-    AddI32,
-    SubI32,
-    MulI32,
-    DivI32,
-    RemI32,
-    EqI32,
-    NeI32,
-    LtI32,
-    LeI32,
-    GtI32,
-    GeI32,
-    EqBool,
-    NeBool,
+    Neg,
+    Not,
+    Inv,
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Rem,
+    BitAnd,
+    BitOr,
+    BitXor,
+    Shl,
+    Shr,
+    Ushr,
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    NumCast,
+    CharFromInt,
+    CharCode,
+    CharAddInt,
+    CharSubInt,
+    CharSubChar,
+    StrLen,
+    StrConcat,
+    StrEq,
+    StrHash,
+    StrTrimIndent,
+    StrDecodeNext,
+    FmtScalar,
+    HashScalar,
+    FieldGet,
+    FieldSet,
+    BoundsCheck,
+    ArrayGet,
+    ArraySet,
+    RangeMake,
+    RangeSetStep,
+    RangeContains,
+    RangeStart,
+    RangeEnd,
+    RangeStepVal,
+    RangeIsDown,
+    RangeIsEmpty,
     Call,
-    BuiltinPrintlnInt
+    IntrinsicPrintStr,
+    IntrinsicPrintlnStr,
+    IntrinsicPanicStr
 };
 
 struct LirInst {
     LirOp op = LirOp::ConstInt;
     SourceLoc loc;
+    TypeId type = INVALID_TYPE_ID;
+    TypeId srcType = INVALID_TYPE_ID;
     uint32_t dst = INVALID_LIR_ID;
     uint32_t lhs = INVALID_LIR_ID;
     uint32_t rhs = INVALID_LIR_ID;
-    int32_t immInt = 0;
+    uint64_t immU64 = 0;
+    double immF64 = 0.0;
     bool immBool = false;
+    uint32_t immChar = 0;
+    uint8_t immSubKind = 0; // RangeMake: 0=.., 1=..<, 2=downTo
+    std::string immStr;
     uint32_t targetId = INVALID_LIR_ID;
+    bool firstArgMutatingRef = false;
     std::vector<uint32_t> args;
 };
 
@@ -77,6 +120,7 @@ struct LirLocal {
     TypeId type = INVALID_TYPE_ID;
     std::string name;
     bool isParam = false;
+    bool isMutatingThis = false;
 };
 
 struct LirGlobal {
@@ -88,11 +132,14 @@ struct LirGlobal {
 struct LirFunction {
     uint32_t id = 0;
     std::string name;
+    std::string sourceFile;
     TypeId returnType = INVALID_TYPE_ID;
     std::vector<TypeId> paramTypes;
+    bool firstParamIsMutatingRef = false;
     std::vector<LirLocal> locals;
     std::vector<LirBlock> blocks;
     bool isInit = false;
+    bool isPrelude = false;
     uint32_t declLine = 1;
 };
 

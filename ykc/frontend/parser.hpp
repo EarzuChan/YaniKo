@@ -16,12 +16,24 @@ public:
     AstModule parseModule();
 
 private:
+    struct DeclModifiers {
+        AstVisibility visibility = AstVisibility::Internal;
+        bool hasExplicitVis = false;
+        bool isConst = false;
+        bool isData = false;
+        bool isMutating = false;
+        bool isOperator = false;
+        bool isInfix = false;
+        std::vector<AstAnnotation> annotations;
+    };
+
     const Token& peek(size_t ahead = 0) const;
     const Token& previous() const;
     bool isAtEnd() const;
     const Token& advance();
     bool check(TokenKind kind) const;
     bool match(TokenKind kind);
+    bool checkSoftKeyword(const char* word) const;
     void skipSeparators();
     bool expectSeparatorOrEnd(const char* context);
     void synchronizeTopLevel();
@@ -29,24 +41,37 @@ private:
     bool expect(TokenKind kind, const char* message);
     std::string parseIdentifierName(const char* context);
     AstTypeName parseTypeName();
+    std::vector<AstAnnotation> parseAnnotations();
+    DeclModifiers parseDeclModifiers();
 
     void parseTopLevelDecl(AstModule& mod);
-    AstGlobalVarDecl parseGlobalVarDecl(bool isVal);
-    AstFuncDecl parseFuncDecl();
+    AstGlobalVarDecl parseGlobalVarDecl(bool isVal, DeclModifiers mods);
+    AstFuncDecl parseFuncDecl(DeclModifiers mods, bool expectTrailingSep = true);
+    AstStructDecl parseStructDecl(DeclModifiers mods);
+    void parseCallArgs(std::vector<AstCallArg>& outArgs);
+    std::unique_ptr<AstTrailingLambda> parseTrailingLambda();
 
     std::unique_ptr<AstStmt> parseStmt();
-    std::unique_ptr<AstStmt> parseVarDeclStmt(bool isVal);
-    std::unique_ptr<AstStmt> parseWhileStmt();
+    std::unique_ptr<AstStmt> parseVarOrDestructureStmt(bool isVal);
+    std::unique_ptr<AstStmt> parseWhileStmt(std::string label);
+    std::unique_ptr<AstStmt> parseDoWhileStmt(std::string label);
+    std::unique_ptr<AstStmt> parseForStmt(std::string label);
+    std::unique_ptr<AstStmt> parseDeferStmt();
 
     std::unique_ptr<AstExpr> parseExpr();
     std::unique_ptr<AstExpr> parsePrec(int minPrec);
     std::unique_ptr<AstExpr> parsePrefix();
+    std::unique_ptr<AstExpr> parsePostfix(std::unique_ptr<AstExpr> base);
     std::unique_ptr<AstExpr> parsePrimary();
     std::unique_ptr<AstExpr> parseIfExpr();
+    std::unique_ptr<AstExpr> parseWhenExpr();
     std::unique_ptr<AstExpr> parseBlockExpr();
     std::unique_ptr<AstExpr> parseReturnExpr();
+    std::unique_ptr<AstExpr> parseStringTemplate();
 
-    static int binaryPrecedence(TokenKind kind, BinaryOp& outOp);
+    bool tryParseInlineArrayCallArgs(const std::string& calleeName, std::vector<AstTypeName>& outTypeArgs, std::shared_ptr<AstExpr>& outLenExpr);
+    bool isKnownInfixOp(const Token& tok) const;
+    int binaryPrecedence(size_t offset, BinaryOp& outOp, std::string& outInfix, int& outConsumeCount) const;
 
     std::vector<Token> m_tokens;
     DiagnosticEngine& m_diag;

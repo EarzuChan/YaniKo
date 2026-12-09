@@ -1,0 +1,38 @@
+fun main() {
+    val c1 = 'A'
+    val c2 = Char(66)
+    val c3 = c1 + 3
+    val diff = c3 - c1
+    println("${c1} ${c2} ${c3} ${diff} ${c1.code}")
+
+    for (ch in 'a'..'e') {
+        print(ch)
+    }
+    println()
+    for (ch in 'a'..<'d') {
+        print(ch)
+    }
+    println()
+
+    val emoji = '\u{1F600}'
+    val mixed = "A中${emoji}\u0000Z"
+    println("len=${mixed.length}")
+
+    var decoded = ""
+    for (ch in mixed) {
+        if (ch.code == 0) {
+            decoded = decoded + "<NUL>"
+        } else {
+            decoded = decoded + ch
+        }
+    }
+    println(decoded)
+
+    val raw = """
+        line1
+            line2
+        $c1 -> ${1 + 2}
+    """.trimIndent()
+    println(raw)
+    println("eq=${"abc" == "abc"} ne=${"abc" != "def"} unit=${Unit}")
+}

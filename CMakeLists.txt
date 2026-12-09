@@ -44,6 +44,9 @@ endfunction()
 # 运行时核心（C11，严禁引用 ykrt_vm 符号）
 add_library(ykrt_core STATIC
     ykrt/core/space.c
+    ykrt/core/gc_string.c
+    ykrt/core/format.c
+    ykrt/core/space_internal.h
     ykrt/core/vm_bridge.h
 )
 target_include_directories(ykrt_core
@@ -76,10 +79,15 @@ target_include_directories(ykrt_vm
 target_link_libraries(ykrt_vm PUBLIC ykrt_core)
 yk_apply_common_flags(ykrt_vm)
 
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/std/prelude/Prelude.yk")
+file(READ "${CMAKE_CURRENT_SOURCE_DIR}/std/prelude/Prelude.yk" YK_PRELUDE_SRC_RAW)
+configure_file("${CMAKE_CURRENT_SOURCE_DIR}/ykc/prelude_embed.hpp.in" "${CMAKE_BINARY_DIR}/generated/yk_prelude_embed.hpp" @ONLY)
+
 # 编译器库（C++20）
 add_library(ykc STATIC
     ykc/common/diagnostic.hpp
     ykc/common/types.hpp
+    ykc/common/types.cpp
     ykc/frontend/token.hpp
     ykc/frontend/lexer.hpp
     ykc/frontend/lexer.cpp
@@ -89,6 +97,7 @@ add_library(ykc STATIC
     ykc/frontend/hir.hpp
     ykc/frontend/typechecker.hpp
     ykc/frontend/typechecker.cpp
+    ykc/frontend/typechecker_expr.cpp
     ykc/lowering/lir.hpp
     ykc/lowering/lowering.hpp
     ykc/lowering/lowering.cpp
@@ -105,6 +114,7 @@ target_include_directories(ykc
     PRIVATE
         "${CMAKE_CURRENT_SOURCE_DIR}/ykc"
         "${CMAKE_CURRENT_SOURCE_DIR}/ykrt"
+        "${CMAKE_BINARY_DIR}/generated"
 )
 yk_apply_common_flags(ykc)
 

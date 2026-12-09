@@ -2,88 +2,181 @@
 
 #include <cstdint>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace yk {
 
 using TypeId = uint32_t;
 constexpr TypeId INVALID_TYPE_ID = 0;
+constexpr uint32_t INVALID_LIR_ID = 0xFFFFFFFFu;
 
 enum class TypeKind : uint8_t {
     Invalid = 0,
     Unit,
     Nothing,
     Boolean,
-    Int
+    I8,
+    I16,
+    I32,
+    I64,
+    U8,
+    U16,
+    U32,
+    U64,
+    NInt,
+    NUInt,
+    F32,
+    F64,
+    Char,
+    String,
+    Struct,
+    InlineArray,
+    Range
+};
+
+struct StructFieldInfo {
+    std::string name;
+    TypeId type = INVALID_TYPE_ID;
+    uint32_t offset = 0;
+    uint32_t explicitAlign = 0;
+    bool isVal = true;
+    bool isPrimaryParam = false;
 };
 
 struct TypeInfo {
     TypeId id = INVALID_TYPE_ID;
     TypeKind kind = TypeKind::Invalid;
     std::string name;
+    uint64_t typeHash = 0;
+    uint32_t size = 0;
+    uint32_t align = 1;
+    bool hasRefs = false;
+    std::vector<uint32_t> refOffsets;
+
+    // InlineArray / Range 元素类型与长度
+    TypeId elemType = INVALID_TYPE_ID;
+    uint32_t arrayLen = 0;
+
+    // Struct 元数据
+    bool isDataStruct = false;
+    bool isEmptyStruct = false;
+    uint32_t explicitAlign = 0;
+    std::vector<StructFieldInfo> fields;
 };
 
 class TypeTable {
 public:
-    TypeTable() {
-        m_types.push_back(TypeInfo{0, TypeKind::Invalid, "<error>"});
-        m_unit = addBuiltin(TypeKind::Unit, "Unit");
-        m_nothing = addBuiltin(TypeKind::Nothing, "Nothing");
-        m_boolean = addBuiltin(TypeKind::Boolean, "Boolean");
-        m_int = addBuiltin(TypeKind::Int, "Int");
-    }
+    TypeTable();
 
     TypeId invalidType() const {
         return INVALID_TYPE_ID;
     }
-
     TypeId unitType() const {
         return m_unit;
     }
-
     TypeId nothingType() const {
         return m_nothing;
     }
-
     TypeId booleanType() const {
         return m_boolean;
     }
-
+    TypeId byteType() const {
+        return m_i8;
+    }
+    TypeId shortType() const {
+        return m_i16;
+    }
     TypeId intType() const {
-        return m_int;
+        return m_i32;
+    }
+    TypeId longType() const {
+        return m_i64;
+    }
+    TypeId ubyteType() const {
+        return m_u8;
+    }
+    TypeId ushortType() const {
+        return m_u16;
+    }
+    TypeId uintType() const {
+        return m_u32;
+    }
+    TypeId ulongType() const {
+        return m_u64;
+    }
+    TypeId nintType() const {
+        return m_nint;
+    }
+    TypeId nuintType() const {
+        return m_nuint;
+    }
+    TypeId floatType() const {
+        return m_f32;
+    }
+    TypeId doubleType() const {
+        return m_f64;
+    }
+    TypeId charType() const {
+        return m_char;
+    }
+    TypeId stringType() const {
+        return m_string;
     }
 
-    const TypeInfo& get(TypeId id) const {
-        if (id >= m_types.size()) {
-            return m_types[0];
-        }
-        return m_types[id];
+    TypeId lookupBuiltin(const std::string& name) const;
+    TypeId internArray(TypeId elemType, uint32_t len);
+    TypeId internRange(TypeId elemType);
+    TypeId reserveStruct(const std::string& name, bool isData, uint32_t explicitAlign);
+    void finalizeStructLayout(TypeId structId, std::vector<StructFieldInfo> fields);
+
+    const TypeInfo& get(TypeId id) const;
+    const std::string& nameOf(TypeId id) const;
+    uint32_t sizeOf(TypeId id) const;
+    uint32_t alignOf(TypeId id) const;
+    bool isValid(TypeId id) const;
+
+    bool isSignedInt(TypeId id) const;
+    bool isUnsignedInt(TypeId id) const;
+    bool isInteger(TypeId id) const;
+    bool isFloat(TypeId id) const;
+    bool isNumeric(TypeId id) const;
+    bool isAggregate(TypeId id) const;
+    bool isReference(TypeId id) const;
+    bool hasReferences(TypeId id) const;
+    uint32_t intBitWidth(TypeId id) const;
+
+    const std::vector<TypeInfo>& allTypes() const {
+        return m_types;
     }
 
-    const std::string& nameOf(TypeId id) const {
-        return get(id).name;
-    }
-
-    bool isValid(TypeId id) const {
-        return id != INVALID_TYPE_ID && id < m_types.size();
-    }
-
-    bool isNumeric(TypeId id) const {
-        return get(id).kind == TypeKind::Int;
-    }
+    static uint64_t computeTypeHash(const std::string& canonicalName);
 
 private:
-    TypeId addBuiltin(TypeKind kind, std::string name) {
-        TypeId id = static_cast<TypeId>(m_types.size());
-        m_types.push_back(TypeInfo{id, kind, std::move(name)});
-        return id;
-    }
+    TypeId addBuiltin(TypeKind kind, std::string name, uint32_t size, uint32_t align, bool hasRefs);
 
     std::vector<TypeInfo> m_types;
+    std::unordered_map<std::string, TypeId> m_builtinsByName;
+    std::unordered_map<uint64_t, TypeId> m_arrayCache;
+    std::unordered_map<TypeId, TypeId> m_rangeCache;
+
     TypeId m_unit = INVALID_TYPE_ID;
     TypeId m_nothing = INVALID_TYPE_ID;
     TypeId m_boolean = INVALID_TYPE_ID;
-    TypeId m_int = INVALID_TYPE_ID;
+    TypeId m_i8 = INVALID_TYPE_ID;
+    TypeId m_i16 = INVALID_TYPE_ID;
+    TypeId m_i32 = INVALID_TYPE_ID;
+    TypeId m_i64 = INVALID_TYPE_ID;
+    TypeId m_u8 = INVALID_TYPE_ID;
+    TypeId m_u16 = INVALID_TYPE_ID;
+    TypeId m_u32 = INVALID_TYPE_ID;
+    TypeId m_u64 = INVALID_TYPE_ID;
+    TypeId m_nint = INVALID_TYPE_ID;
+    TypeId m_nuint = INVALID_TYPE_ID;
+    TypeId m_f32 = INVALID_TYPE_ID;
+    TypeId m_f64 = INVALID_TYPE_ID;
+    TypeId m_char = INVALID_TYPE_ID;
+    TypeId m_string = INVALID_TYPE_ID;
 };
 
 } // namespace yk

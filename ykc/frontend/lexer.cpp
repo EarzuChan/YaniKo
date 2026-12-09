@@ -1,6 +1,9 @@
 #include "frontend/lexer.hpp"
 
 #include <cctype>
+#include <cerrno>
+#include <cmath>
+#include <cstdlib>
 #include <limits>
 #include <unordered_map>
 
@@ -71,12 +74,53 @@ bool isHexDigit(char ch) {
     return isAsciiDigit(ch) || (ch >= 'a' && ch <= 'f') || (ch >= 'A' && ch <= 'F');
 }
 
+int hexVal(char ch) {
+    if (ch >= '0' && ch <= '9') {
+        return ch - '0';
+    }
+    if (ch >= 'a' && ch <= 'f') {
+        return 10 + (ch - 'a');
+    }
+    if (ch >= 'A' && ch <= 'F') {
+        return 10 + (ch - 'A');
+    }
+    return -1;
+}
+
 bool isIdentStart(char ch) {
     return isAsciiAlpha(ch) || ch == '_';
 }
 
 bool isIdentContinue(char ch) {
     return isIdentStart(ch) || isAsciiDigit(ch);
+}
+
+bool isValidScalar(uint32_t cp) {
+    if (cp > 0x10FFFFu) {
+        return false;
+    }
+    if (cp >= 0xD800u && cp <= 0xDFFFu) {
+        return false;
+    }
+    return true;
+}
+
+void appendUtf8(std::string& out, uint32_t cp) {
+    if (cp <= 0x7Fu) {
+        out.push_back(static_cast<char>(cp));
+    } else if (cp <= 0x7FFu) {
+        out.push_back(static_cast<char>(0xC0u | (cp >> 6u)));
+        out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+    } else if (cp <= 0xFFFFu) {
+        out.push_back(static_cast<char>(0xE0u | (cp >> 12u)));
+        out.push_back(static_cast<char>(0x80u | ((cp >> 6u) & 0x3Fu)));
+        out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+    } else {
+        out.push_back(static_cast<char>(0xF0u | (cp >> 18u)));
+        out.push_back(static_cast<char>(0x80u | ((cp >> 12u) & 0x3Fu)));
+        out.push_back(static_cast<char>(0x80u | ((cp >> 6u) & 0x3Fu)));
+        out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+    }
 }
 
 } // namespace
@@ -187,10 +231,14 @@ Token Lexer::lexNumber() {
     bool isFloat = false;
     uint64_t base = 10;
     size_t digitStart = m_pos;
+    bool badUnderscore = false;
 
     if (peek() == '.') {
         isFloat = true;
         advance();
+        if (peek() == '_') {
+            badUnderscore = true;
+        }
         while (!isAtEnd() && (isAsciiDigit(peek()) || peek() == '_')) {
             advance();
         }
@@ -199,7 +247,10 @@ Token Lexer::lexNumber() {
         advance();
         advance();
         digitStart = m_pos;
-        if (!isHexDigit(peek())) {
+        if (peek() == '_') {
+            badUnderscore = true;
+        }
+        if (!isHexDigit(peek()) && peek() != '_') {
             m_diag.error(SourceLoc{startLine, startCol, startOff, 2}, "expected hexadecimal digits after '0x'");
         }
         while (!isAtEnd() && (isHexDigit(peek()) || peek() == '_')) {
@@ -210,7 +261,10 @@ Token Lexer::lexNumber() {
         advance();
         advance();
         digitStart = m_pos;
-        if (peek() != '0' && peek() != '1') {
+        if (peek() == '_') {
+            badUnderscore = true;
+        }
+        if (peek() != '0' && peek() != '1' && peek() != '_') {
             m_diag.error(SourceLoc{startLine, startCol, startOff, 2}, "expected binary digits after '0b'");
         }
         while (!isAtEnd() && (peek() == '0' || peek() == '1' || peek() == '_')) {
@@ -218,7 +272,6 @@ Token Lexer::lexNumber() {
         }
     } else {
         if (peek() == '0' && (isAsciiDigit(peek(1)) || peek(1) == '_')) {
-            // 检查是否为非法的八进制整数字面量（若是 0.x 或 0e 则是合法浮点）
             size_t scan = m_pos + 1;
             while (scan < m_source.size() && (isAsciiDigit(m_source[scan]) || m_source[scan] == '_')) {
                 ++scan;
@@ -233,6 +286,9 @@ Token Lexer::lexNumber() {
             advance();
         }
         if (peek() == '.' && isAsciiDigit(peek(1))) {
+            if (m_pos > digitStart && m_source[m_pos - 1] == '_') {
+                badUnderscore = true;
+            }
             isFloat = true;
             advance();
             while (!isAtEnd() && (isAsciiDigit(peek()) || peek() == '_')) {
@@ -242,10 +298,16 @@ Token Lexer::lexNumber() {
     }
 
     if (base == 10 && (peek() == 'e' || peek() == 'E')) {
+        if (m_pos > digitStart && m_source[m_pos - 1] == '_') {
+            badUnderscore = true;
+        }
         isFloat = true;
         advance();
         if (peek() == '+' || peek() == '-') {
             advance();
+        }
+        if (peek() == '_') {
+            badUnderscore = true;
         }
         if (!isAsciiDigit(peek())) {
             m_diag.error(SourceLoc{m_line, m_col, static_cast<uint32_t>(m_pos), 1}, "expected exponent digits in float literal");
@@ -255,20 +317,67 @@ Token Lexer::lexNumber() {
         }
     }
 
+    bool isFloat32 = false;
     if (base == 10 && (peek() == 'f' || peek() == 'F')) {
+        if (m_pos > digitStart && m_source[m_pos - 1] == '_') {
+            badUnderscore = true;
+        }
         isFloat = true;
+        isFloat32 = true;
         advance();
     }
 
     if (isFloat) {
+        size_t floatEnd = isFloat32 ? (m_pos - 1) : m_pos;
+        if (floatEnd > startOff && m_source[floatEnd - 1] == '_') {
+            badUnderscore = true;
+        }
+        if (badUnderscore) {
+            m_diag.error(SourceLoc{startLine, startCol, startOff, static_cast<uint32_t>(m_pos - startOff)}, "invalid '_' placement in floating-point literal");
+        }
+
+        std::string cleaned;
+        cleaned.reserve(floatEnd - startOff);
+        for (size_t i = startOff; i < floatEnd; ++i) {
+            if (m_source[i] != '_') {
+                cleaned.push_back(m_source[i]);
+            }
+        }
+
+        double val = 0.0;
+        bool overflow = false;
+        if (!cleaned.empty()) {
+            errno = 0;
+            char* endPtr = nullptr;
+            if (isFloat32) {
+                float fv = std::strtof(cleaned.c_str(), &endPtr);
+                if (!std::isfinite(fv)) {
+                    overflow = true;
+                }
+                val = static_cast<double>(fv);
+            } else {
+                double dv = std::strtod(cleaned.c_str(), &endPtr);
+                if (!std::isfinite(dv)) {
+                    overflow = true;
+                }
+                val = dv;
+            }
+        }
+
         std::string text = m_source.substr(startOff, m_pos - startOff);
-        return makeToken(TokenKind::FloatLit, startOff, startLine, startCol, std::move(text));
+        Token tok = makeToken(TokenKind::FloatLit, startOff, startLine, startCol, std::move(text));
+        tok.floatValue = val;
+        tok.isFloat32 = isFloat32;
+        tok.floatOverflow = overflow;
+        return tok;
     }
 
-    // 校验下划线位置并计算无符号数值
     size_t numEnd = m_pos;
     if (numEnd > digitStart && m_source[numEnd - 1] == '_') {
-        m_diag.error(SourceLoc{startLine, startCol, startOff, static_cast<uint32_t>(numEnd - startOff)}, "trailing '_' is not allowed in number literal");
+        badUnderscore = true;
+    }
+    if (badUnderscore) {
+        m_diag.error(SourceLoc{startLine, startCol, startOff, static_cast<uint32_t>(numEnd - startOff)}, "invalid '_' placement in integer literal");
     }
 
     uint64_t val = 0;
@@ -278,14 +387,7 @@ Token Lexer::lexNumber() {
         if (ch == '_') {
             continue;
         }
-        uint64_t digit = 0;
-        if (ch >= '0' && ch <= '9') {
-            digit = static_cast<uint64_t>(ch - '0');
-        } else if (ch >= 'a' && ch <= 'f') {
-            digit = static_cast<uint64_t>(10 + ch - 'a');
-        } else if (ch >= 'A' && ch <= 'F') {
-            digit = static_cast<uint64_t>(10 + ch - 'A');
-        }
+        uint64_t digit = static_cast<uint64_t>(hexVal(ch));
         if (val > (std::numeric_limits<uint64_t>::max() - digit) / base) {
             overflow = true;
         } else {
@@ -293,7 +395,6 @@ Token Lexer::lexNumber() {
         }
     }
 
-    // 整数后缀：L / u / U / uL / UL（不允许小写 l）
     IntSuffix suffix = IntSuffix::None;
     if (peek() == 'u' || peek() == 'U') {
         advance();
@@ -324,65 +425,356 @@ Token Lexer::lexNumber() {
     return tok;
 }
 
+bool Lexer::decodeEscape(uint32_t& outCp, uint32_t startLine, uint32_t startCol, uint32_t startOff) {
+    if (isAtEnd()) {
+        m_diag.error(SourceLoc{startLine, startCol, startOff, 1}, "unterminated escape sequence");
+        outCp = 0xFFFDu;
+        return false;
+    }
+    char esc = advance();
+    switch (esc) {
+    case 't':
+        outCp = '\t';
+        return true;
+    case 'b':
+        outCp = '\b';
+        return true;
+    case 'n':
+        outCp = '\n';
+        return true;
+    case 'r':
+        outCp = '\r';
+        return true;
+    case '\'':
+        outCp = '\'';
+        return true;
+    case '"':
+        outCp = '"';
+        return true;
+    case '\\':
+        outCp = '\\';
+        return true;
+    case '$':
+        outCp = '$';
+        return true;
+    case 'u': {
+        if (peek() == '{') {
+            advance(); // '{'
+            uint32_t cp = 0;
+            int digits = 0;
+            bool overflow = false;
+            while (!isAtEnd() && peek() != '}' && peek() != '\n') {
+                int hv = hexVal(peek());
+                if (hv < 0) {
+                    m_diag.error(SourceLoc{m_line, m_col, static_cast<uint32_t>(m_pos), 1}, "invalid hex digit in unicode escape");
+                    advance();
+                    continue;
+                }
+                advance();
+                ++digits;
+                if (cp > 0x10FFFFu) {
+                    overflow = true;
+                } else {
+                    cp = (cp << 4u) | static_cast<uint32_t>(hv);
+                    if (cp > 0x10FFFFu) {
+                        overflow = true;
+                    }
+                }
+            }
+            if (peek() == '}') {
+                advance();
+            } else {
+                m_diag.error(SourceLoc{startLine, startCol, startOff, 2}, "unterminated '\\u{...}' escape");
+            }
+            if (digits == 0 || overflow || !isValidScalar(cp)) {
+                m_diag.error(SourceLoc{startLine, startCol, startOff, 2}, "unicode escape out of valid scalar range");
+                outCp = 0xFFFDu;
+                return false;
+            }
+            outCp = cp;
+            return true;
+        }
+
+        uint32_t cp = 0;
+        for (int i = 0; i < 4; ++i) {
+            int hv = hexVal(peek());
+            if (hv < 0) {
+                m_diag.error(SourceLoc{startLine, startCol, startOff, 2}, "expected 4 hexadecimal digits in '\\uXXXX' escape");
+                outCp = 0xFFFDu;
+                return false;
+            }
+            advance();
+            cp = (cp << 4u) | static_cast<uint32_t>(hv);
+        }
+        if (!isValidScalar(cp)) {
+            m_diag.error(SourceLoc{startLine, startCol, startOff, 6}, "unicode surrogate is not a valid scalar value");
+            outCp = 0xFFFDu;
+            return false;
+        }
+        outCp = cp;
+        return true;
+    }
+    default:
+        m_diag.error(SourceLoc{startLine, startCol, startOff, 2}, std::string("unsupported escape sequence '\\") + esc + "'");
+        outCp = 0xFFFDu;
+        return false;
+    }
+}
+
+bool Lexer::decodeUtf8Scalar(uint32_t& outCp, uint32_t startLine, uint32_t startCol, uint32_t startOff) {
+    uint8_t b0 = static_cast<uint8_t>(advance());
+    if (b0 <= 0x7Fu) {
+        outCp = b0;
+        return true;
+    }
+    if (b0 >= 0xC2u && b0 <= 0xDFu) {
+        if (isAtEnd()) {
+            m_diag.error(SourceLoc{startLine, startCol, startOff, 1}, "invalid UTF-8 sequence");
+            outCp = 0xFFFDu;
+            return false;
+        }
+        uint8_t b1 = static_cast<uint8_t>(peek());
+        if (b1 < 0x80u || b1 > 0xBFu) {
+            m_diag.error(SourceLoc{startLine, startCol, startOff, 1}, "invalid UTF-8 sequence");
+            outCp = 0xFFFDu;
+            return false;
+        }
+        advance();
+        outCp = (static_cast<uint32_t>(b0 & 0x1Fu) << 6u) | static_cast<uint32_t>(b1 & 0x3Fu);
+        return true;
+    }
+    if (b0 >= 0xE0u && b0 <= 0xEFu) {
+        if (m_pos + 1 >= m_source.size()) {
+            m_diag.error(SourceLoc{startLine, startCol, startOff, 1}, "invalid UTF-8 sequence");
+            outCp = 0xFFFDu;
+            return false;
+        }
+        uint8_t b1 = static_cast<uint8_t>(peek(0));
+        uint8_t b2 = static_cast<uint8_t>(peek(1));
+        bool b1Ok = (b0 == 0xE0u) ? (b1 >= 0xA0u && b1 <= 0xBFu) : ((b0 == 0xEDu) ? (b1 >= 0x80u && b1 <= 0x9Fu) : (b1 >= 0x80u && b1 <= 0xBFu));
+        if (!b1Ok || b2 < 0x80u || b2 > 0xBFu) {
+            m_diag.error(SourceLoc{startLine, startCol, startOff, 1}, "invalid UTF-8 sequence");
+            outCp = 0xFFFDu;
+            return false;
+        }
+        advance();
+        advance();
+        outCp = (static_cast<uint32_t>(b0 & 0x0Fu) << 12u) | (static_cast<uint32_t>(b1 & 0x3Fu) << 6u) | static_cast<uint32_t>(b2 & 0x3Fu);
+        return true;
+    }
+    if (b0 >= 0xF0u && b0 <= 0xF4u) {
+        if (m_pos + 2 >= m_source.size()) {
+            m_diag.error(SourceLoc{startLine, startCol, startOff, 1}, "invalid UTF-8 sequence");
+            outCp = 0xFFFDu;
+            return false;
+        }
+        uint8_t b1 = static_cast<uint8_t>(peek(0));
+        uint8_t b2 = static_cast<uint8_t>(peek(1));
+        uint8_t b3 = static_cast<uint8_t>(peek(2));
+        bool b1Ok = (b0 == 0xF0u) ? (b1 >= 0x90u && b1 <= 0xBFu) : ((b0 == 0xF4u) ? (b1 >= 0x80u && b1 <= 0x8Fu) : (b1 >= 0x80u && b1 <= 0xBFu));
+        if (!b1Ok || b2 < 0x80u || b2 > 0xBFu || b3 < 0x80u || b3 > 0xBFu) {
+            m_diag.error(SourceLoc{startLine, startCol, startOff, 1}, "invalid UTF-8 sequence");
+            outCp = 0xFFFDu;
+            return false;
+        }
+        advance();
+        advance();
+        advance();
+        outCp = (static_cast<uint32_t>(b0 & 0x07u) << 18u) | (static_cast<uint32_t>(b1 & 0x3Fu) << 12u) | (static_cast<uint32_t>(b2 & 0x3Fu) << 6u) | static_cast<uint32_t>(b3 & 0x3Fu);
+        return true;
+    }
+
+    m_diag.error(SourceLoc{startLine, startCol, startOff, 1}, "invalid UTF-8 byte in literal");
+    outCp = 0xFFFDu;
+    return false;
+}
+
 Token Lexer::lexChar() {
     uint32_t startOff = static_cast<uint32_t>(m_pos);
     uint32_t startLine = m_line;
     uint32_t startCol = m_col;
     advance(); // '\''
+
+    uint32_t cp = 0;
+    int charCount = 0;
     while (!isAtEnd() && peek() != '\'' && peek() != '\n') {
-        if (peek() == '\\' && peek(1) != '\0') {
+        uint32_t curCp = 0;
+        if (peek() == '\\') {
+            uint32_t eLine = m_line;
+            uint32_t eCol = m_col;
+            uint32_t eOff = static_cast<uint32_t>(m_pos);
             advance();
+            decodeEscape(curCp, eLine, eCol, eOff);
+        } else {
+            decodeUtf8Scalar(curCp, m_line, m_col, static_cast<uint32_t>(m_pos));
         }
-        advance();
+        if (charCount == 0) {
+            cp = curCp;
+        }
+        ++charCount;
     }
+
     if (peek() == '\'') {
         advance();
     } else {
         m_diag.error(SourceLoc{startLine, startCol, startOff, 1}, "unterminated character literal");
     }
-    return makeToken(TokenKind::CharLit, startOff, startLine, startCol, m_source.substr(startOff, m_pos - startOff));
+
+    if (charCount == 0) {
+        m_diag.error(SourceLoc{startLine, startCol, startOff, static_cast<uint32_t>(m_pos - startOff)}, "empty character literal");
+    } else if (charCount > 1) {
+        m_diag.error(SourceLoc{startLine, startCol, startOff, static_cast<uint32_t>(m_pos - startOff)}, "too many characters in character literal");
+    }
+
+    Token tok = makeToken(TokenKind::CharLit, startOff, startLine, startCol, m_source.substr(startOff, m_pos - startOff));
+    tok.charValue = cp;
+    return tok;
 }
 
-Token Lexer::lexRawString() {
+void Lexer::lexStringSegment(std::vector<Token>& out, bool isRaw, bool isFirstSegment) {
     uint32_t startOff = static_cast<uint32_t>(m_pos);
     uint32_t startLine = m_line;
     uint32_t startCol = m_col;
-    advance();
-    advance();
-    advance();
+    bool first = isFirstSegment;
+    std::string text;
+
     while (!isAtEnd()) {
-        if (peek() == '"' && peek(1) == '"' && peek(2) == '"') {
-            advance();
-            advance();
-            advance();
-            return makeToken(TokenKind::StringLit, startOff, startLine, startCol, m_source.substr(startOff, m_pos - startOff));
-        }
-        advance();
-    }
-    m_diag.error(SourceLoc{startLine, startCol, startOff, 3}, "unterminated raw string literal");
-    return makeToken(TokenKind::StringLit, startOff, startLine, startCol, m_source.substr(startOff, m_pos - startOff));
-}
+        if (isRaw) {
+            if (peek() == '"' && peek(1) == '"' && peek(2) == '"') {
+                // 超过 3 个连续引号时，多余的前导引号属于内容，最后 3 个闭合
+                if (peek(3) == '"') {
+                    text.push_back(advance());
+                    continue;
+                }
+                advance();
+                advance();
+                advance();
+                Token tok = makeToken(first ? TokenKind::StringLit : TokenKind::StringEnd, startOff, startLine, startCol, m_source.substr(startOff, m_pos - startOff));
+                tok.stringValue = std::move(text);
+                out.push_back(std::move(tok));
+                return;
+            }
+            if (peek() == '$' && peek(1) == '{') {
+                Token part = makeToken(TokenKind::StringPart, startOff, startLine, startCol, m_source.substr(startOff, m_pos - startOff));
+                part.stringValue = std::move(text);
+                out.push_back(std::move(part));
 
-Token Lexer::lexString() {
-    if (peek() == '"' && peek(1) == '"' && peek(2) == '"') {
-        return lexRawString();
-    }
-    uint32_t startOff = static_cast<uint32_t>(m_pos);
-    uint32_t startLine = m_line;
-    uint32_t startCol = m_col;
-    advance(); // '"'
-    while (!isAtEnd() && peek() != '"' && peek() != '\n') {
-        if (peek() == '\\' && peek(1) != '\0') {
-            advance();
+                uint32_t tOff = static_cast<uint32_t>(m_pos);
+                uint32_t tLine = m_line;
+                uint32_t tCol = m_col;
+                advance(); // '$'
+                advance(); // '{'
+                out.push_back(makeToken(TokenKind::TemplateExprStart, tOff, tLine, tCol, "${"));
+                m_stringStack.push_back(StringTemplateCtx{true, 0});
+                return;
+            }
+            if (peek() == '$' && isIdentStart(peek(1))) {
+                Token part = makeToken(TokenKind::StringPart, startOff, startLine, startCol, m_source.substr(startOff, m_pos - startOff));
+                part.stringValue = std::move(text);
+                out.push_back(std::move(part));
+
+                uint32_t tOff = static_cast<uint32_t>(m_pos);
+                uint32_t tLine = m_line;
+                uint32_t tCol = m_col;
+                advance(); // '$'
+                size_t idStart = m_pos;
+                while (!isAtEnd() && isIdentContinue(peek())) {
+                    advance();
+                }
+                std::string id = m_source.substr(idStart, m_pos - idStart);
+                out.push_back(makeToken(TokenKind::TemplateIdent, tOff, tLine, tCol, std::move(id)));
+
+                first = false;
+                text.clear();
+                startOff = static_cast<uint32_t>(m_pos);
+                startLine = m_line;
+                startCol = m_col;
+                continue;
+            }
+            if (peek() == '\r' && peek(1) == '\n') {
+                advance(); // 跳过 '\r'，将 CRLF 统一规范为 '\n'
+                text.push_back(advance());
+                continue;
+            }
+            uint32_t cp = 0;
+            decodeUtf8Scalar(cp, m_line, m_col, static_cast<uint32_t>(m_pos));
+            appendUtf8(text, cp);
+            continue;
         }
-        advance();
+
+        // 普通字符串 "..."
+        char ch = peek();
+        if (ch == '"') {
+            advance();
+            Token tok = makeToken(first ? TokenKind::StringLit : TokenKind::StringEnd, startOff, startLine, startCol, m_source.substr(startOff, m_pos - startOff));
+            tok.stringValue = std::move(text);
+            out.push_back(std::move(tok));
+            return;
+        }
+        if (ch == '\n' || ch == '\r') {
+            m_diag.error(SourceLoc{startLine, startCol, startOff, 1}, "unterminated string literal");
+            Token tok = makeToken(first ? TokenKind::StringLit : TokenKind::StringEnd, startOff, startLine, startCol, m_source.substr(startOff, m_pos - startOff));
+            tok.stringValue = std::move(text);
+            out.push_back(std::move(tok));
+            return;
+        }
+        if (ch == '\\') {
+            uint32_t eLine = m_line;
+            uint32_t eCol = m_col;
+            uint32_t eOff = static_cast<uint32_t>(m_pos);
+            advance();
+            uint32_t cp = 0;
+            decodeEscape(cp, eLine, eCol, eOff);
+            appendUtf8(text, cp);
+            continue;
+        }
+        if (ch == '$' && peek(1) == '{') {
+            Token part = makeToken(TokenKind::StringPart, startOff, startLine, startCol, m_source.substr(startOff, m_pos - startOff));
+            part.stringValue = std::move(text);
+            out.push_back(std::move(part));
+
+            uint32_t tOff = static_cast<uint32_t>(m_pos);
+            uint32_t tLine = m_line;
+            uint32_t tCol = m_col;
+            advance(); // '$'
+            advance(); // '{'
+            out.push_back(makeToken(TokenKind::TemplateExprStart, tOff, tLine, tCol, "${"));
+            m_stringStack.push_back(StringTemplateCtx{false, 0});
+            return;
+        }
+        if (ch == '$' && isIdentStart(peek(1))) {
+            Token part = makeToken(TokenKind::StringPart, startOff, startLine, startCol, m_source.substr(startOff, m_pos - startOff));
+            part.stringValue = std::move(text);
+            out.push_back(std::move(part));
+
+            uint32_t tOff = static_cast<uint32_t>(m_pos);
+            uint32_t tLine = m_line;
+            uint32_t tCol = m_col;
+            advance(); // '$'
+            size_t idStart = m_pos;
+            while (!isAtEnd() && isIdentContinue(peek())) {
+                advance();
+            }
+            std::string id = m_source.substr(idStart, m_pos - idStart);
+            out.push_back(makeToken(TokenKind::TemplateIdent, tOff, tLine, tCol, std::move(id)));
+
+            first = false;
+            text.clear();
+            startOff = static_cast<uint32_t>(m_pos);
+            startLine = m_line;
+            startCol = m_col;
+            continue;
+        }
+
+        uint32_t cp = 0;
+        decodeUtf8Scalar(cp, m_line, m_col, static_cast<uint32_t>(m_pos));
+        appendUtf8(text, cp);
     }
-    if (peek() == '"') {
-        advance();
-    } else {
-        m_diag.error(SourceLoc{startLine, startCol, startOff, 1}, "unterminated string literal");
-    }
-    return makeToken(TokenKind::StringLit, startOff, startLine, startCol, m_source.substr(startOff, m_pos - startOff));
+
+    m_diag.error(SourceLoc{startLine, startCol, startOff, isRaw ? 3u : 1u}, isRaw ? "unterminated raw string literal" : "unterminated string literal");
+    Token tok = makeToken(first ? TokenKind::StringLit : TokenKind::StringEnd, startOff, startLine, startCol, m_source.substr(startOff, m_pos - startOff));
+    tok.stringValue = std::move(text);
+    out.push_back(std::move(tok));
 }
 
 bool Lexer::continuesAtLineEnd(TokenKind kind) {
@@ -441,13 +833,13 @@ std::vector<Token> Lexer::applyContinuationRules(const std::vector<Token>& raw) 
     std::vector<Token> out;
     out.reserve(raw.size());
 
-    // '(' 与 '[' 内部自动忽略换行；'{' 内部语句仍以换行分隔
+    // '('、'[' 与 '${' 内部自动忽略换行；'{' 内部语句仍以换行分隔
     std::vector<char> bracketStack;
 
     for (size_t i = 0; i < raw.size(); ++i) {
         const Token& tok = raw[i];
         if (tok.kind == TokenKind::Newline) {
-            if (!bracketStack.empty() && (bracketStack.back() == '(' || bracketStack.back() == '[')) {
+            if (!bracketStack.empty() && (bracketStack.back() == '(' || bracketStack.back() == '[' || bracketStack.back() == '$')) {
                 continue;
             }
             if (out.empty() || out.back().kind == TokenKind::Newline) {
@@ -467,9 +859,11 @@ std::vector<Token> Lexer::applyContinuationRules(const std::vector<Token>& raw) 
             bracketStack.push_back('(');
         } else if (tok.kind == TokenKind::LBracket) {
             bracketStack.push_back('[');
+        } else if (tok.kind == TokenKind::TemplateExprStart) {
+            bracketStack.push_back('$');
         } else if (tok.kind == TokenKind::LBrace) {
             bracketStack.push_back('{');
-        } else if (tok.kind == TokenKind::RParen || tok.kind == TokenKind::RBracket || tok.kind == TokenKind::RBrace) {
+        } else if (tok.kind == TokenKind::RParen || tok.kind == TokenKind::RBracket || tok.kind == TokenKind::RBrace || tok.kind == TokenKind::TemplateExprEnd) {
             if (!bracketStack.empty()) {
                 bracketStack.pop_back();
             }
@@ -520,7 +914,15 @@ std::vector<Token> Lexer::tokenize() {
         }
 
         if (ch == '"') {
-            raw.push_back(lexString());
+            if (peek(1) == '"' && peek(2) == '"') {
+                advance();
+                advance();
+                advance();
+                lexStringSegment(raw, true, true);
+            } else {
+                advance();
+                lexStringSegment(raw, false, true);
+            }
             continue;
         }
 
@@ -539,10 +941,23 @@ std::vector<Token> Lexer::tokenize() {
             raw.push_back(makeToken(TokenKind::RBracket, startOff, startLine, startCol, "]"));
             break;
         case '{':
+            if (!m_stringStack.empty()) {
+                ++m_stringStack.back().braceDepth;
+            }
             raw.push_back(makeToken(TokenKind::LBrace, startOff, startLine, startCol, "{"));
             break;
         case '}':
-            raw.push_back(makeToken(TokenKind::RBrace, startOff, startLine, startCol, "}"));
+            if (!m_stringStack.empty() && m_stringStack.back().braceDepth == 0) {
+                bool isRaw = m_stringStack.back().isRaw;
+                m_stringStack.pop_back();
+                raw.push_back(makeToken(TokenKind::TemplateExprEnd, startOff, startLine, startCol, "}"));
+                lexStringSegment(raw, isRaw, false);
+            } else {
+                if (!m_stringStack.empty()) {
+                    --m_stringStack.back().braceDepth;
+                }
+                raw.push_back(makeToken(TokenKind::RBrace, startOff, startLine, startCol, "}"));
+            }
             break;
         case ',':
             raw.push_back(makeToken(TokenKind::Comma, startOff, startLine, startCol, ","));
@@ -706,6 +1121,10 @@ std::vector<Token> Lexer::tokenize() {
             }
             break;
         }
+    }
+
+    if (!m_stringStack.empty()) {
+        m_diag.error(SourceLoc{m_line, m_col, static_cast<uint32_t>(m_pos), 0}, "unterminated string template expression");
     }
 
     std::vector<Token> filtered = applyContinuationRules(raw);

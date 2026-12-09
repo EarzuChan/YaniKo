@@ -56,6 +56,28 @@ fun main(): Int {
     YK_ASSERT_CONTAINS(dump, "while_cond");
     YK_ASSERT_CONTAINS(dump, "while_body");
     YK_ASSERT_CONTAINS(dump, "while_exit");
-    YK_ASSERT_CONTAINS(dump, "store.global @0");
-    YK_ASSERT_CONTAINS(dump, "fn #1 <init>");
+    YK_ASSERT_CONTAINS(dump, "store.global.Int @0");
+    YK_ASSERT_CONTAINS(dump, "<init>(): Unit");
+}
+
+YK_TEST(lowering_defer_when_dowhile_and_lifted_local_func) {
+    const std::string dump = lowerToDump(R"(
+fun work(n: Int): Int {
+    val factor = 3
+    fun mul(x: Int): Int = x * factor
+    var s = 0
+    do {
+        val k = n
+        defer { s += 1 }
+        if (k == 0) continue
+    } while (k < 0)
+    return when (s) {
+        1 -> mul(2)
+        else -> 0
+    }
+}
+)");
+    YK_ASSERT_CONTAINS(dump, "do_body");
+    YK_ASSERT_CONTAINS(dump, "when_arm");
+    YK_ASSERT_CONTAINS(dump, "work$mul$");
 }

@@ -16,6 +16,11 @@ enum class TokenKind : uint16_t {
     FloatLit,
     CharLit,
     StringLit,
+    StringPart,
+    StringEnd,
+    TemplateIdent,
+    TemplateExprStart,
+    TemplateExprEnd,
 
     // 硬关键字（LANG 2.2）
     KwFun,
@@ -127,6 +132,11 @@ struct Token {
     uint64_t intValue = 0;
     IntSuffix intSuffix = IntSuffix::None;
     bool intOverflow = false;
+    double floatValue = 0.0;
+    bool isFloat32 = false;
+    bool floatOverflow = false;
+    uint32_t charValue = 0;
+    std::string stringValue;
 };
 
 inline bool isReservedKeyword(TokenKind kind) {

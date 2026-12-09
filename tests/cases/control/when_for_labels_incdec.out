@@ -1,0 +1,7 @@
+zero small:4 step_mid:16 other:14 out
+bool=10,20
+yes
+maxCnt=3 down=10,7,4,
+1:10 2:20 3:30 
+trace=11,21,22,23,31,
+hits=2 arr=[5, 11]

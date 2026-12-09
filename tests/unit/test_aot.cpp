@@ -61,6 +61,31 @@ fun main(): Int {
     YK_ASSERT_CONTAINS(c11.cSource, "const YkModuleDesc yk_module_sample");
 }
 
+YK_TEST(c11_emitter_contains_shadow_stack_roots_for_strings) {
+    const std::string src = R"(
+struct BoxStr(val label: String, val n: Int)
+fun greet(name: String): String {
+    val bs = BoxStr("hi " + name, 1)
+    return bs.label
+}
+fun main() { println(greet("yk")) }
+)";
+    yk::DiagnosticEngine diag("str.yk");
+    yk::Lexer lexer(src, diag);
+    auto tokens = lexer.tokenize();
+    yk::Parser parser(std::move(tokens), diag);
+    auto ast = parser.parseModule();
+    yk::TypeChecker checker("str", "str.yk", diag);
+    auto hir = checker.check(ast);
+    YK_ASSERT_FALSE(diag.hasErrors());
+    yk::Lowering lowering;
+    auto lir = lowering.lower(hir);
+    auto c11 = yk::emitC11(lir);
+
+    YK_ASSERT_CONTAINS(c11.cSource, "void* _roots[");
+    YK_ASSERT_CONTAINS(c11.cSource, "YkString*");
+}
+
 YK_TEST(c11_compile_api_succeeds) {
     const std::string src = "fun main(): Int = 7";
     YkCompileOptions opts{};

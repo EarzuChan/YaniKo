@@ -7,10 +7,13 @@
 extern "C" {
 #endif
 
+typedef void (*YkRootVisitFn)(void* ctx, void* obj);
+
 typedef struct YkVmHooks {
     void (*destroy_space)(void* vm_state);
     YkStatus (*load_bytecode)(YkSpace* space, void** vm_state_slot, const uint8_t* data, size_t size, char* out_module_name, size_t out_name_cap);
     YkStatus (*call_main)(YkSpace* space, void* vm_state, const char* module_name, int32_t* out_exit_code);
+    void (*scan_vm_roots)(void* vm_state, YkRootVisitFn visitor, void* ctx);
 } YkVmHooks;
 
 void ykrt_register_vm(const YkVmHooks* hooks);

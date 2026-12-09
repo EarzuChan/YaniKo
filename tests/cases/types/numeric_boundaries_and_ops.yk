@@ -1,0 +1,54 @@
+const val STEP_ONE = 1
+
+fun takeOverload(x: Byte): String = "Byte"
+fun takeOverload(x: Int): String = "Int"
+fun takeOverload(x: Long): String = "Long"
+
+fun main() {
+    // 边界常量与整数字面量
+    val bMin: Byte = -128
+    val bMax: Byte = Byte.MAX_VALUE
+    val sMin: Short = Short.MIN_VALUE
+    val iMin: Int = -2147483648
+    val lMin: Long = -9223372036854775808
+    val ub: UByte = 255u
+    val us: UShort = 65535u
+    val ui: UInt = 0xFFFF_FFFFu
+    val ul: ULong = 0b1010uL
+    val ni: NInt = -42
+    val nu: NUInt = 42u
+
+    println("${bMin} ${bMax} ${sMin} ${iMin} ${lMin}")
+    println("${ub} ${us} ${ui} ${ul} ${ni} ${nu}")
+
+    // 窄整数封闭运算与回绕
+    val bSum: Byte = bMax + STEP_ONE.toByte()
+    val ubSum: UByte = ub + 2u
+    val usMul: UShort = us * us
+    println("${bSum} ${ubSum} ${usMul}")
+
+    // MIN_VALUE / -1 与 % -1
+    val bDiv = bMin / (-1).toByte()
+    val bRem = bMin % (-1).toByte()
+    val lDiv = lMin / -1L
+    val lRem = lMin % -1L
+    println("${bDiv} ${bRem} ${lDiv} ${lRem}")
+
+    // 位运算与移位取模
+    val flags = 0b1010_0101
+    println("${flags and 0x0F} ${flags or 0xF0} ${flags xor 0xFF} ${flags.inv()}")
+    println("${1 shl 32} ${1uL shl 64} ${bMin shr 1} ${bMin ushr 1}")
+
+    // 浮点格式、特殊值、-0.0 与饱和转换
+    val nz = -0.0
+    val pz = 0.0
+    println("${nz} ${pz} ${nz == pz}")
+    println("${1.0} ${-2.5} ${0.1f} ${0.3} ${0.001} ${0.00015} ${1.0e10}")
+    println("${Double.NaN} ${Double.POSITIVE_INFINITY} ${Double.NEGATIVE_INFINITY}")
+    println("${Float.MIN_VALUE} ${Double.MIN_VALUE}")
+    println("${1.0 / 0.0} ${-1.0 / 0.0} ${0.0 / 0.0}")
+    println("${300.5.toByte()} ${(-300.5).toByte()} ${Double.NaN.toInt()} ${(-5.0).toUInt()} ${1.0e30.toLong()}")
+
+    // 字面量重载优先选 Int
+    println("${takeOverload(1)} ${takeOverload(1L)}")
+}

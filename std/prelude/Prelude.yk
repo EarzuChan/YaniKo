@@ -1,0 +1,16 @@
+// M1 预置库（三期过渡版：输出与 panic 暂经内部运行时调用，四期切至 @Native("yk.*")）
+public fun print(s: String) {
+    __ykrt_print_str(s)
+}
+
+public fun println(s: String) {
+    __ykrt_println_str(s)
+}
+
+public fun println() {
+    __ykrt_println_str("")
+}
+
+public fun panic(message: String): Nothing {
+    __ykrt_panic_str(message)
+}

@@ -30,6 +30,11 @@ public:
         m_hasErrors = true;
     }
 
+    void error(const std::string& file, const SourceLoc& loc, std::string message) {
+        m_items.push_back(Diagnostic{file, loc.line, loc.column, true, std::move(message)});
+        m_hasErrors = true;
+    }
+
     void warning(const SourceLoc& loc, std::string message) {
         m_items.push_back(Diagnostic{m_filePath, loc.line, loc.column, false, std::move(message)});
     }
