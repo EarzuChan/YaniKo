@@ -64,7 +64,7 @@
 | `NInt` `NUInt` | 指针宽度有符号/无符号整数（Windows 64 位下为 64 位，同 C# 的 `nint` / `nuint`） |
 | `Float` `Double` | 32 / 64 位 IEEE 754 浮点 |
 | `Boolean` | 1 字节，取值 0 / 1 |
-| `Char` | Unicode 标量值，4 字节；`c.code` 得到 `Int` |
+| `Char` | Unicode 标量值，4 字节；`c.code` 得到 `Int`，构造与运算见下文 |
 | `String` | 不可变字符串，GC 堆对象，内部 UTF-8 并在末尾额外保留 `\0`；`length` 按 UTF-8 字节计；访问规则见下文 |
 | `Unit` | 无返回值；唯一值写作 `Unit` |
 | `Nothing` | 不会返回（`panic(...)`、`return`、`break`、`continue` 表达式的类型），可赋给任何类型 |
@@ -78,6 +78,10 @@
 
 `String` 的访问：不支持 `s[i]` 按下标取字符；`for (c in s)` 按 `Char`（Unicode 标量值）逐个解码遍历；按字节访问用 `s.bytes`（只读，类型为 `List<UByte>`）。 `String + x` 对任意类型的 `x` 成立（调用 `x.toString()` 后拼接，与 Kotlin 一致）；`Int + String` 等左侧不是 `String` 的写法报错。
 
+`Char` 的构造与运算（与 Kotlin 一致）：`Char(code)` 由 `Int` 构造，`code` 小于 0、大于 `0x10FFFF` 或落在代理区 `0xD800..0xDFFF` 时 `panic`；`c + n` / `c - n`（`n: Int`）得 `Char`，`c1 - c2` 得 `Int`，可比较大小，可构成区间 `'a'..'z'` / `'a'..<'z'`；运算结果不是合法 Unicode 标量值时 `panic`。
+
+`String` 的内容始终是合法 UTF-8：由原生代码（如 `@Native` 返回值）创建 `String` 时，非法字节序列在创建时替换为 `U+FFFD`，之后的遍历不会遇到非法序列。`String` 可以包含 `\0`，原生代码应按长度而不是 `\0` 判断结尾。
+
 ### 3.2 数值语义
 
 - **无隐式转换**：不同数值类型之间一律显式转换：`.toByte()` `.toShort()` `.toInt()` `.toLong()` `.toUByte()` `.toUShort()` `.toUInt()` `.toULong()` `.toNInt()` `.toNUInt()` `.toFloat()` `.toDouble()`。
@@ -89,7 +93,7 @@
 - **除法**：整数 `/` 向零取整，`%` 的符号跟随被除数。除数为 0 时 `panic`。`MIN_VALUE / -1` 结果为 `MIN_VALUE`，`MIN_VALUE % -1` 为 0。
 - **位运算**：与 Kotlin 一样用中缀函数 `a and b`、`a or b`、`a xor b`、`a shl n`、`a shr n`、`a ushr n` 和方法 `a.inv()`，对所有整数类型内建；三个移位函数的右操作数一律为 `Int`（如 `1uL shl 40`）。移位位数按位宽取模（如 `Int` 取低 5 位）；`shr` 对有符号数为算术右移、对无符号数为逻辑右移，`ushr` 总是逻辑右移。
 - **浮点**：遵循 IEEE 754，除以 0 得无穷或 `NaN`，不 `panic`。
-- **转字符串**：整数按十进制输出；浮点输出能精确还原原值的最短十进制表示，且总带小数部分（`1.0`、`0.0`、`-2.5`，不写成 `1`、`.0`），绝对值不在 `[1e-3, 1e7)` 内时用科学计数形式（如 `1.0E10`、`1.5E-4`），特殊值为 `NaN`、`Infinity`、`-Infinity`（与 Kotlin 一致）。
+- **转字符串**：整数按十进制输出；浮点输出能精确还原原值的最短十进制表示，且总带小数部分（`1.0`、`0.0`、`-2.5`，不写成 `1`、`.0`），绝对值不在 `[1e-3, 1e7)` 内时用科学计数形式（如 `1.0E10`、`1.5E-4`），特殊值为 `NaN`、`Infinity`、`-Infinity`（与 Kotlin 一致）。 `-0.0` 输出 `-0.0`（`-0.0 == 0.0` 仍为 `true`）。
 
 ### 3.3 可空类型
 
