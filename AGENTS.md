@@ -21,6 +21,8 @@ C/C++（`ykc` / `ykrt` / `cli`；M1 起由 `.clang-format` / `.clang-tidy` 自�
 - 花括号不换行（K&R），与 YaniKo 一致。
 - 对外 C 接口：函数 `yk_snake_case`，类型 `YkPascalCase`，宏与常量 `YK_UPPER_CASE`。
 - C++ 内部：命名空间 `yk`，类型 `PascalCase`，函数与变量 `camelCase`，成员变量 `m_` 前缀。
+- ykrt 内部 C（非对外接口）：core 的非 `static` 函数用 `ykrt_` 前缀，vm 用 `ykvm_` 前缀；类型仍用 `YkPascalCase`；结构体成员 `snake_case`、不加 `m_`；宏用 `YK_` / `YKRT_` / `YKVM_` 前缀；`static` 函数用 `snake_case` 不加前缀。
+- AOT 生成的符号为 `yk_` 后紧跟数字（长度前缀），对外 API 为 `yk_` 后跟字母，两者不会冲突；手写代码不得定义 `yk_` 后跟数字的符号。
 - C++ 异常不得穿越 `include/yaniko/` 的 C 接口。
 - MSVC 统一加 `/utf-8`。
 - 注释用中文，标识符用英文（`std/` 中的 `.yk` 代码同样适用）。

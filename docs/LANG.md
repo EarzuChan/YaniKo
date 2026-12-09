@@ -11,7 +11,7 @@
 | 类别 | 内容 |
 | --- | --- |
 | **保留** | `fun` / `val` / `var`；`class`、`data class`、`interface`（含默认方法）、`sealed interface`、`fun interface`、`object` 与对象表达式 `object : I { }`；主构造、次构造 `constructor`、`init`、`lateinit`；类委托与属性委托 `by`；扩展函数/属性；带接收器的函数类型、尾随 Lambda、`it`；`inline` / `noinline` / `crossinline` 与内联 Lambda 的非局部返回；标签 `break@` / `continue@` / `return@`；具名/默认参数、`vararg` 与展开 `*`、`infix fun`；`if` / `when` 表达式、`when (val x = ...)`；`is` / `as` / `as?` 与智能转换（含局部 `var`）；`?.` / `?:` / `!!`；解构声明；区间 `..` / `..<` / `until` / `downTo` / `step`；位运算中缀函数 `and` / `or` / `xor` / `inv()` / `shl` / `shr` / `ushr`；`++` / `--`；字符串模板与原始字符串；`operator fun`、`const val`、`typealias`、`annotation class`、`@DslMarker`、`@PublishedApi`、`this@Label`；基础类型名（`Int`、`Long`、`Double`、`Boolean`、`String`、`Unit`、`Nothing`……）与字面量规则；`listOf` / `mutableListOf` / `mapOf` 等集合 API 与 `use { }`；无父类型的匿名对象 `object { ... }`；局部类型声明 |
-| **改动** | `Char` 是 4 字节 Unicode 标量值（Kotlin 为 UTF-16 码元）；`String` 内部为 UTF-8 且不支持 `s[i]`；标识符只允许 ASCII（Kotlin 允许 Unicode）；`enum` 不带 `class` 且支持带负载变体；伴生写 `companion { }`；用 `namespace` 代替 `package`；默认可见性是 `internal`；`++` / `--` 只能作语句；嵌套可空合并；`?.` / `?:` / `!!` 同样作用于 `Result`；`Any` 改为 `AnyRef` 且只包含引用类型（值类型需显式 `Box(x)`），`T : AnyRef` 表示“引用类型”而非 Kotlin `T : Any` 的“非空”；struct 与 `enum` 默认逐字段相等；`sealed` 只能修饰接口；泛型全单态化，`x is T` 直接可用，不需要 `reified` |
+| **改动** | `Char` 是 4 字节 Unicode 标量值（Kotlin 为 UTF-16 码元）；窄整数运算各自封闭（`Byte + Byte -> Byte`，Kotlin 升格为 `Int`）；`String` 内部为 UTF-8 且不支持 `s[i]`；标识符只允许 ASCII（Kotlin 允许 Unicode）；`enum` 不带 `class` 且支持带负载变体；伴生写 `companion { }`；用 `namespace` 代替 `package`；默认可见性是 `internal`；`++` / `--` 只能作语句；嵌套可空合并；`?.` / `?:` / `!!` 同样作用于 `Result`；`Any` 改为 `AnyRef` 且只包含引用类型（值类型需显式 `Box(x)`），`T : AnyRef` 表示“引用类型”而非 Kotlin `T : Any` 的“非空”；struct 与 `enum` 默认逐字段相等；`sealed` 只能修饰接口；泛型全单态化，`x is T` 直接可用，不需要 `reified` |
 | **新增** | 值类型 `struct` / `data struct`、`mutating fun`、定长数组 `InlineArray<T, N>`、指针宽度整数 `NInt` / `NUInt`、后缀错误传播 `expr?`、`defer`、`AnyValue` 约束、`Box` 与 `toAny()`、内置属性 `@Native` / `@Extern` / `@Align` |
 | **删除** | 类继承（`open` / `abstract` / `super` / `protected`）、`sealed class`、`try` / `catch` / `throw` / `finally`、`reified`、型变 `in` / `out` / 星投影、协程 `suspend`、反射（`::class`、`KProperty`、`::x.isInitialized`）、`inner` 类、`Array<T>` / `IntArray` 等数组类（用 `ArrayList` 或 `InlineArray`）、反引号标识符 |
 
@@ -40,6 +40,10 @@
 | 其他 | `true`、`false`、`null` | |
 
 字面量超出目标类型范围时编译报错。
+
+负号紧贴整数字面量时（如 `-128`、`-2147483648`、`-9223372036854775808`），负号与字面量合并为一个字面量后再检查范围，因此各类型的最小值都能直接书写。
+
+各数值类型提供边界常量，写法与含义同 Kotlin：整数类型的 `MIN_VALUE` / `MAX_VALUE`；`Float` / `Double` 的 `MIN_VALUE`（**最小正数**，不是最小值）、`MAX_VALUE`、`NaN`、`POSITIVE_INFINITY`、`NEGATIVE_INFINITY`，如 `Int.MIN_VALUE`、`Double.NaN`。
 
 ### 2.2 关键字
 
@@ -70,9 +74,9 @@
 
 > Win32 对照提示：Win32 的 `LONG` / `DWORD` 是 32 位，对应 `Int` / `UInt`；YaniKo 的 `Long` 是 64 位。`SIZE_T` / 指针宽度对应 `NUInt` / `NInt`。
 
-`InlineArray` 的构造：`InlineArray<Float, 16> { i -> 0f }`（按下标初始化）或 `inlineArrayOf(1, 2, 3)`（长度由参数个数决定）；`a.size` 是编译期常量。
+`InlineArray` 的构造：`InlineArray<Float, 16> { i -> 0f }`（按下标初始化）或 `inlineArrayOf(1, 2, 3)`（长度由参数个数决定）；`a.size` 是编译期常量。 要求 `N >= 1`。默认 `equals` 按元素逐个比较，`toString` 输出 `[e0, e1, ...]`。
 
-`String` 的访问：不支持 `s[i]` 按下标取字符；`for (c in s)` 按 `Char`（Unicode 标量值）逐个解码遍历；按字节访问用 `s.bytes`（只读，类型为 `List<UByte>`）。
+`String` 的访问：不支持 `s[i]` 按下标取字符；`for (c in s)` 按 `Char`（Unicode 标量值）逐个解码遍历；按字节访问用 `s.bytes`（只读，类型为 `List<UByte>`）。 `String + x` 对任意类型的 `x` 成立（调用 `x.toString()` 后拼接，与 Kotlin 一致）；`Int + String` 等左侧不是 `String` 的写法报错。
 
 ### 3.2 数值语义
 
@@ -81,8 +85,9 @@
   - 浮点转整数：向零取整后**饱和**到目标范围，`NaN` 得 0。
   - 整数转浮点：就近舍入。
 - **溢出**：整数 `+ - *` 一律二进制补码回绕，不报错。
+- **窄整数运算各自封闭**：`Byte` / `Short` / `UByte` / `UShort` 的算术与位运算结果仍是本类型，按本类型位宽回绕（`Byte + Byte -> Byte`）；不同整数类型之间不能直接运算，必须先显式转换。这与 Kotlin（升格为 `Int`）不同。
 - **除法**：整数 `/` 向零取整，`%` 的符号跟随被除数。除数为 0 时 `panic`。`MIN_VALUE / -1` 结果为 `MIN_VALUE`，`MIN_VALUE % -1` 为 0。
-- **位运算**：与 Kotlin 一样用中缀函数 `a and b`、`a or b`、`a xor b`、`a shl n`、`a shr n`、`a ushr n` 和方法 `a.inv()`，对所有整数类型内建。移位位数按位宽取模（如 `Int` 取低 5 位）；`shr` 对有符号数为算术右移、对无符号数为逻辑右移，`ushr` 总是逻辑右移。
+- **位运算**：与 Kotlin 一样用中缀函数 `a and b`、`a or b`、`a xor b`、`a shl n`、`a shr n`、`a ushr n` 和方法 `a.inv()`，对所有整数类型内建；三个移位函数的右操作数一律为 `Int`（如 `1uL shl 40`）。移位位数按位宽取模（如 `Int` 取低 5 位）；`shr` 对有符号数为算术右移、对无符号数为逻辑右移，`ushr` 总是逻辑右移。
 - **浮点**：遵循 IEEE 754，除以 0 得无穷或 `NaN`，不 `panic`。
 - **转字符串**：整数按十进制输出；浮点输出能精确还原原值的最短十进制表示，且总带小数部分（`1.0`、`0.0`、`-2.5`，不写成 `1`、`.0`），绝对值不在 `[1e-3, 1e7)` 内时用科学计数形式（如 `1.0E10`、`1.5E-4`），特殊值为 `NaN`、`Infinity`、`-Infinity`（与 Kotlin 一致）。
 
@@ -95,7 +100,7 @@
 
 ### 3.4 内存布局
 
-- `struct`、`InlineArray` 按字段声明顺序和 MSVC C11 自然对齐排列，可用 `@Align(N)` 提高对齐。
+- `struct`、`InlineArray` 按字段声明顺序和 MSVC C11 自然对齐排列，可用 `@Align(N)` 提高对齐；无字段的空 `struct` 占 1 字节。
 - 无负载 `enum` 为 `Int`；带负载 `enum` 为 `{ UInt tag; union { 各变体字段 } }`。
 - 引用类型（`class`、`String`、闭包、集合等）在字段与变量中都是一个 8 字节指针。
 - GC 不移动对象。原生代码在一次调用之外还持有对象指针时，必须调用 `yk_root_add` 登记（见 [B1-2](./adr/batch1/2：值类型与ShadowStack精确GC.md)）。
@@ -137,6 +142,7 @@ inline fun <T> T.also(block: (T) -> Unit): T { block(this); return this }
 
 - 块体函数省略返回类型时为 `Unit`；表达式体函数可推断返回类型，但 `public` 函数必须显式写出（`Unit` 除外）。
 - 支持按参数类型重载；默认参数导致调用有歧义时编译报错。
+- **字面量参与重载**：实参是无后缀字面量且多个重载都能接受时，按 Kotlin 规则优先选默认类型：整数优先 `Int`，其次 `Long`；浮点优先 `Double`。例如同时有 `f(x: Byte)` 与 `f(x: Int)` 时，`f(1)` 选 `f(x: Int)`。
 - 具名参数必须写在所有位置参数之后。
 - 允许局部函数（等同于闭包）。
 - 函数参数不可重新赋值；`struct` 参数按值传入，函数内不能修改，也不能对它调用 `mutating fun`。
@@ -170,9 +176,9 @@ struct Vec2(var x: Float, var y: Float) {
   - 带 `set` 的下标与属性：`list[i].x = 1`、`list[i].scale(2f)`、`obj.pos.x = 1`（`pos` 是带自定义访问器的 `var` 属性）一律展开为“取出副本 → 修改 → 写回”，即 `val t = list[i]; t.x = 1; list[i] = t`。因此对 `MutableList`、`MutableMap` 及用户类型都成立，效果等同原地修改。
   - 没有 `set` 的来源（普通函数返回值、只读下标、只读属性）是临时副本，对其赋字段或调用 `mutating fun`（如 `make().x = 1`）编译报错。`for (v in list)` 中的 `v` 是不可变副本。
 - **接口**：struct 可声明实现接口，但这些接口只能用作泛型约束；把 struct 值赋给接口类型的变量或参数，编译报错。struct 不能实现 `sealed interface` 或 `fun interface`。
-- **相等**：默认按字段逐个用 `==` 比较（浮点字段遵循 IEEE，`NaN != NaN`），`hashCode` / `toString` 同样逐字段生成（见 [3.6](#36-anyrefanyvalue-与装箱)）；可自行声明 `fun equals(other: Vec2): Boolean` 覆盖。
-- `data struct`：额外生成 `copy`、`componentN`。
-- 不支持类委托 `by`；递归包含自身的 struct 编译报错。
+- **默认成员**：`equals` / `hashCode` / `toString` 覆盖**所有存储字段**（主构造中的 `val` / `var` 与类型体内声明的带幕后字段属性），按声明顺序逐个处理；`equals` 用各字段的 `==`（浮点字段遵循 IEEE，`NaN != NaN`）；`toString` 格式为 `Vec2(x=1.0, y=2.0)`，字符串字段不加引号（见 [3.6](#36-anyrefanyvalue-与装箱)）。可自行声明 `fun equals(other: Vec2): Boolean` 等覆盖。
+- `data struct`：额外生成 `copy` 与 `componentN`，二者只针对主构造参数，且主构造参数必须都是 `val` / `var`。
+- 允许无字段的空 `struct`（布局上占 1 字节）。不支持类委托 `by`；递归包含自身的 struct 编译报错。
 
 ### 4.4 `class`（引用类型）
 
@@ -267,7 +273,7 @@ enum Result<T, E> {
 | 优先级 | 运算符 |
 | --- | --- |
 | 1 | 后缀：`.` `?.` `()` `[]` `!!` `?`（错误传播） |
-| 2 | 前缀：`-` `!` |
+| 2 | 前缀：`+` `-` `!` |
 | 3 | `as` `as?` |
 | 4 | `*` `/` `%` |
 | 5 | `+` `-` |
@@ -292,7 +298,7 @@ enum Result<T, E> {
 | 函数 | 对应写法 |
 | --- | --- |
 | `plus` `minus` `times` `div` `rem` | `+ - * / %` |
-| `unaryMinus` `not` | `-a` `!a` |
+| `unaryPlus` `unaryMinus` `not` | `+a` `-a` `!a` |
 | `inc` `dec` | `a++` `a--` |
 | `compareTo(other): Int` | `< > <= >=` |
 | `equals(other): Boolean` | `== !=`（声明时可不写 `operator`） |
@@ -362,6 +368,8 @@ fun draw() {
 
 - `defer { ... }` 在所在**块**结束时执行；同一块内的多个 `defer` 按声明的逆序执行。
 - 所有正常退出路径都会执行：走到块尾、`return`（含内联 Lambda 的非局部返回）、`break`、`continue`、后缀 `?` 提前返回。写在循环体内的 `defer` 每轮迭代结束时都执行一次。
+- **与返回值的先后**：`return expr` 先求出 `expr` 的值，再执行 `defer`，最后返回。例如 `var x = 1; defer { x = 2 }; return x` 返回 `1`。
+- **`do-while`**：循环体的作用域延续到 `while (cond)` 求值完毕（与 Kotlin 一致，循环体内的 `val` 在条件中可见），因此循环体内的 `defer` 在每轮条件求值**之后**执行；`continue` 同样先求值条件再执行 `defer`。
 - `defer` 块内不能使用 `return`、`break`、`continue` 或后缀 `?` 跳出块外。
 - YaniKo 没有析构函数。确定性释放靠 `defer`；标准库在其上提供 Kotlin 的 `inline fun <T : AutoCloseable, R> T.use(block: (T) -> R): R`，因为是泛型约束加内联，struct 也能用且不装箱。
 
