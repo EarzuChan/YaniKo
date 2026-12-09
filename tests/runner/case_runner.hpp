@@ -1,0 +1,16 @@
+#pragma once
+
+#include <filesystem>
+#include <string>
+
+namespace yk::test {
+
+struct CaseRunnerStats {
+    int total = 0;
+    int passed = 0;
+    int failed = 0;
+};
+
+CaseRunnerStats runDualModeCases(const std::filesystem::path& yaniExe, const std::filesystem::path& casesDir, bool runAot);
+
+} // namespace yk::test

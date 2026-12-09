@@ -1,0 +1,16 @@
+fun fib(n: Int): Int {
+    if (n <= 1) {
+        return n
+    }
+    return fib(n - 1) + fib(n - 2)
+}
+
+fun fact(n: Int): Int = if (n <= 1) 1 else n * fact(n - 1)
+
+fun main(): Int {
+    println(fib(10))
+    println(fact(6))
+    return twice(7)
+}
+
+fun twice(x: Int) = x * 2

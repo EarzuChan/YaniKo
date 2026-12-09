@@ -1,0 +1,13 @@
+fun step(n: Int): Int {
+    println(n)
+    return n
+}
+
+fun combine(a: Int, b: Int, c: Int): Int = a * 100 + b * 10 + c
+
+fun main() {
+    val r = step(1) + step(2) * step(3)
+    println(r)
+    val c = combine(step(4), step(5), step(6))
+    println(c)
+}

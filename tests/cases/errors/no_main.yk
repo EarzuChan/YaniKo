@@ -1,0 +1,2 @@
+val x = 10
+fun helper(): Int = x + 1
