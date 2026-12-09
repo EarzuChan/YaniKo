@@ -178,6 +178,7 @@ struct Vec2(var x: Float, var y: Float) {
 - **可写左值与“取出-修改-写回”**：
   - 直接可写：局部 `var`、`mutating fun` 中的 `this`、可写左值的 `var` 字段、任意 class 引用的 `var` 字段、可写左值 `InlineArray` 的元素 `a[i]`。
   - 带 `set` 的下标与属性：`list[i].x = 1`、`list[i].scale(2f)`、`obj.pos.x = 1`（`pos` 是带自定义访问器的 `var` 属性）一律展开为“取出副本 → 修改 → 写回”，即 `val t = list[i]; t.x = 1; list[i] = t`。因此对 `MutableList`、`MutableMap` 及用户类型都成立，效果等同原地修改。
+  - `struct` 上自定义的 `var` 属性访问器中，`set(value)` 隐式具有 `mutating` 语义（可修改 `field` 或 `this` 的可变字段，且只能在可写左值上赋值）；`get()` 不带 `mutating`，不能修改字段。不额外设置 `mutating set` 语法。
   - 没有 `set` 的来源（普通函数返回值、只读下标、只读属性）是临时副本，对其赋字段或调用 `mutating fun`（如 `make().x = 1`）编译报错。`for (v in list)` 中的 `v` 是不可变副本。
 - **接口**：struct 可声明实现接口，但这些接口只能用作泛型约束；把 struct 值赋给接口类型的变量或参数，编译报错。struct 不能实现 `sealed interface` 或 `fun interface`。
 - **默认成员**：`equals` / `hashCode` / `toString` 覆盖**所有存储字段**（主构造中的 `val` / `var` 与类型体内声明的带幕后字段属性），按声明顺序逐个处理；`equals` 用各字段的 `==`（浮点字段遵循 IEEE，`NaN != NaN`）；`toString` 格式为 `Vec2(x=1.0, y=2.0)`，字符串字段不加引号（见 [3.6](#36-anyrefanyvalue-与装箱)）。可自行声明 `fun equals(other: Vec2): Boolean` 等覆盖。
@@ -202,8 +203,8 @@ class Counter(val name: String, start: Int = 0) : Clickable, Logger by ConsoleLo
 - 属性可自定义 `get()` / `set(value)`，访问器中用 `field` 访问幕后字段；访问器可单独加可见性。
 - 实现接口成员必须写 `override`。
 - 可嵌套声明类型（只作命名作用域，没有 `inner`）。
-- **相等**：未定义 `equals` 时，`==` 等同 `===`（引用相等），默认 `toString()` 为 `类名@身份哈希`（身份哈希的小写十六进制，与 Kotlin 一致；不是对象地址，同一程序在解释与 AOT 下输出一致）。自定义相等写 `fun equals(other: Foo): Boolean`（参数为本类型，不写 `override`）；静态类型为 `AnyRef` 或接口时按运行期类型分派：类型不同为 `false`，相同则调用该类型的 `equals`，`hashCode` 同理。`===` / `!==` 只能用于引用类型。
-- `data class`：自动生成按主构造参数比较的 `equals`、`hashCode`、`toString`，以及 `copy`、`componentN`，主构造参数必须都是 `val` / `var`。
+- **相等**：未定义 `equals` 时，`==` 等同 `===`（引用相等），默认 `toString()` 为 `类名@身份哈希`（身份哈希的小写十六进制，与 Kotlin 一致；不是对象地址，同一程序在解释与 AOT 下输出一致）。局部类沿用其自身类名（`Foo@<hex>`）；匿名对象一律输出 `<anonymous>@<hex>`；`companion` 输出 `Outer.Companion@<hex>`。自定义相等写 `fun equals(other: Foo): Boolean`（参数为本类型，不写 `override`）；静态类型为 `AnyRef` 或接口时按运行期类型分派：类型不同为 `false`，相同则调用该类型的 `equals`，`hashCode` 同理。`===` / `!==` 只能用于引用类型。当 `==` / `===` 两侧静态上可证明不可能为同一对象时（两个不同的具体 `class`，或一个具体 `class` 与一个它未实现的 `interface`）编译报错；至少一侧为 `AnyRef` 或该类实现的接口时允许编译并走运行期比较。
+- `data class`：自动生成按主构造参数比较的 `equals`、`hashCode`、`toString`（格式同 `struct`：`Foo(a=1, b=2)`），以及 `copy`、`componentN`。主构造至少有一个参数且必须**全部**标为 `val` / `var`；不允许手写 `copy` 或 `componentN`（编译报错）；可手写 `equals` / `hashCode` / `toString` 覆盖自动生成实现。
 
 ### 4.5 `interface`
 
@@ -225,7 +226,7 @@ fun interface OnClick { fun invoke(x: Int, y: Int) }
 ### 4.6 `object`、`companion` 与对象表达式
 
 - `object Config : Loader { ... }`：单例，每个空间一个实例，在该空间首次访问前初始化。初始化过程中 `panic` 后，此单例在该空间内永久失败，之后每次访问都 `panic`；初始化期间（直接或间接）再次访问自身时 `panic`（循环初始化）。`companion` 同理。
-- `companion { ... }` 或 `companion : Factory<Foo> { ... }`：写在类型体内，成员通过类型名访问（`Foo.create()`）。每个类型最多一个。
+- `companion { ... }` 或 `companion : Factory<Foo> { ... }`：可写在 `class`、`struct`、`interface`、`enum` 体内，成员通过外围类型名访问（`Foo.create()`），每个类型最多一个。需要把伴生对象本身作为值传递时，直接将外围类型名 `Foo` 用在值表达式位置即可（不另外引入 `Foo.Companion` 隐式成员名；没有 `companion` 的类型名写在值位置时编译报错）。
 - **对象表达式**：`val l = object : Listener, Closeable { override fun onClick() { ... } ... }`，现场创建一个实现接口的匿名对象（引用类型）。表达式的类型是它实现的接口（实现多个时，以期望类型为准）。可捕获外层变量，规则同 Lambda。
 - **无父类型的匿名对象**：`val p = object { val x = 1; val y = 2 }`，隐式父类型为 `AnyRef`。具体类型（能访问 `p.x`）只在局部变量与 `private` 声明中保留；经非 `private` 的函数或属性传出时退化为 `AnyRef`。
 

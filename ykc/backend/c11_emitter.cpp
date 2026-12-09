@@ -233,7 +233,7 @@ C11EmitOutput emitC11(const LirModule& mod) {
 
     std::ostringstream out;
     out << "#ifdef _MSC_VER\n";
-    out << "#pragma warning(disable : 4702)\n";
+    out << "#pragma warning(disable : 4505 4702)\n";
     out << "#endif\n\n";
     out << "#include \"yaniko/aot.h\"\n";
     out << "#include <float.h>\n";
@@ -421,17 +421,22 @@ C11EmitOutput emitC11(const LirModule& mod) {
 
         out << "static const YkFuncInfo " << fiSym << " = { \"" << escapeCString(fn.name) << "\", \"" << escapedFile << "\" };\n\n";
 
-        out << "static inline " << cTypeName(mod.types, fn.returnType) << " " << sym << "(YkSpace* ykc_sp";
-        for (size_t pi = 0; pi < fn.paramTypes.size(); ++pi) {
-            std::string pt = cTypeName(mod.types, fn.paramTypes[pi]);
-            if (pi == 0 && fn.firstParamIsMutatingRef) {
-                pt += "*";
+        auto emitParamSig = [&](std::ostream& os) {
+            os << "(YkSpace* ykc_sp";
+            for (size_t pi = 0; pi < fn.paramTypes.size(); ++pi) {
+                std::string pt = cTypeName(mod.types, fn.paramTypes[pi]);
+                if (pi == 0 && fn.firstParamIsMutatingRef) {
+                    pt += "*";
+                }
+                os << ", " << pt << " ykc_l" << pi;
             }
-            out << ", " << pt << " ykc_l" << pi;
-        }
-        out << ") {\n";
+            os << ")";
+        };
 
         if (fn.isNative) {
+            out << "static inline " << cTypeName(mod.types, fn.returnType) << " " << sym;
+            emitParamSig(out);
+            out << " {\n";
             bool isVoidRet = (mod.types.get(fn.returnType).kind == TypeKind::Unit || mod.types.get(fn.returnType).kind == TypeKind::Nothing);
             if (!fn.paramTypes.empty()) {
                 out << "    typedef struct {\n";
@@ -459,31 +464,67 @@ C11EmitOutput emitC11(const LirModule& mod) {
             continue;
         }
 
-        for (size_t pi = 0; pi < fn.paramTypes.size(); ++pi) {
-            out << "    (void)ykc_l" << pi << ";\n";
-        }
-
-        // 计算 Shadow Stack 根槽（覆盖所有 String 局部变量及内嵌 String 字段的 struct / InlineArray 局部）
+        // 计算 Shadow Stack 根槽与局部值类型栈帧估算尺寸（超过 32 KB 安全余量一半时拆分检查壳）
         struct LocalRootInfo {
             uint32_t localId = 0;
             uint32_t rootBase = 0;
             bool isDirectStr = false;
+            bool isMutatingThis = false;
             std::vector<uint32_t> refOffsets;
         };
         std::vector<LocalRootInfo> rootLocals;
         uint32_t totalRootSlots = 0;
+        size_t estimatedFrameBytes = 0;
         for (const auto& loc : fn.locals) {
-            if (loc.isMutatingThis || !mod.types.hasReferences(loc.type)) {
+            if (!loc.isMutatingThis && isValueStorageType(mod.types, loc.type)) {
+                estimatedFrameBytes += mod.types.sizeOf(loc.type);
+            }
+            if (!mod.types.hasReferences(loc.type)) {
                 continue;
             }
             const TypeInfo& lti = mod.types.get(loc.type);
-            if (lti.kind == TypeKind::String) {
-                rootLocals.push_back(LocalRootInfo{loc.id, totalRootSlots, true, {}});
+            if (lti.kind == TypeKind::String && !loc.isMutatingThis) {
+                rootLocals.push_back(LocalRootInfo{loc.id, totalRootSlots, true, false, {}});
                 totalRootSlots += 1u;
             } else if (!lti.refOffsets.empty()) {
-                rootLocals.push_back(LocalRootInfo{loc.id, totalRootSlots, false, lti.refOffsets});
+                rootLocals.push_back(LocalRootInfo{loc.id, totalRootSlots, false, loc.isMutatingThis, lti.refOffsets});
                 totalRootSlots += static_cast<uint32_t>(lti.refOffsets.size());
             }
+        }
+        estimatedFrameBytes += static_cast<size_t>(totalRootSlots) * sizeof(void*);
+
+        constexpr size_t largeFrameThresholdBytes = 32u * 1024u;
+        bool isLargeFrame = (estimatedFrameBytes > largeFrameThresholdBytes);
+        bool isVoidRet = (mod.types.get(fn.returnType).kind == TypeKind::Unit || mod.types.get(fn.returnType).kind == TypeKind::Nothing);
+
+        if (isLargeFrame) {
+            std::string implSym = "ykc_impl_" + sym;
+            out << "YKRT_NOINLINE static " << cTypeName(mod.types, fn.returnType) << " " << implSym;
+            emitParamSig(out);
+            out << ";\n\n";
+            out << "static inline " << cTypeName(mod.types, fn.returnType) << " " << sym;
+            emitParamSig(out);
+            out << " {\n";
+            out << "    YkFrame ykc_shell_frame = { NULL, &" << fiSym << ", " << static_cast<int32_t>(fn.declLine > 0 ? fn.declLine : 1u) << ", 0u, NULL };\n";
+            out << "    yk_frame_push(ykc_sp, &ykc_shell_frame);\n";
+            out << "    yk_check_stack_margin(ykc_sp, " << (estimatedFrameBytes + 4096u) << "u);\n";
+            out << "    yk_frame_pop(ykc_sp, &ykc_shell_frame);\n";
+            out << "    " << (isVoidRet ? "" : "return ") << implSym << "(ykc_sp";
+            for (size_t pi = 0; pi < fn.paramTypes.size(); ++pi) {
+                out << ", ykc_l" << pi;
+            }
+            out << ");\n}\n\n";
+            out << "YKRT_NOINLINE static " << cTypeName(mod.types, fn.returnType) << " " << implSym;
+            emitParamSig(out);
+            out << " {\n";
+        } else {
+            out << "static inline " << cTypeName(mod.types, fn.returnType) << " " << sym;
+            emitParamSig(out);
+            out << " {\n";
+        }
+
+        for (size_t pi = 0; pi < fn.paramTypes.size(); ++pi) {
+            out << "    (void)ykc_l" << pi << ";\n";
         }
 
         if (totalRootSlots > 0) {
@@ -498,6 +539,10 @@ C11EmitOutput emitC11(const LirModule& mod) {
             for (const auto& rl : rootLocals) {
                 if (rl.isDirectStr) {
                     out << "    ykc_roots[" << rl.rootBase << "] = (void*)ykc_l" << rl.localId << ";\n";
+                } else if (rl.isMutatingThis) {
+                    for (size_t oi = 0; oi < rl.refOffsets.size(); ++oi) {
+                        out << "    memcpy(&ykc_roots[" << (rl.rootBase + oi) << "], (const char*)ykc_l" << rl.localId << " + " << rl.refOffsets[oi] << "u, sizeof(void*));\n";
+                    }
                 } else {
                     for (size_t oi = 0; oi < rl.refOffsets.size(); ++oi) {
                         out << "    memcpy(&ykc_roots[" << (rl.rootBase + oi) << "], (const char*)&ykc_l" << rl.localId << " + " << rl.refOffsets[oi] << "u, sizeof(void*));\n";
@@ -541,8 +586,6 @@ C11EmitOutput emitC11(const LirModule& mod) {
         if (totalRootSlots > 0) {
             emitSyncRoots();
         }
-
-        bool isVoidRet = (mod.types.get(fn.returnType).kind == TypeKind::Unit || mod.types.get(fn.returnType).kind == TypeKind::Nothing);
 
         std::vector<bool> blockReferenced(fn.blocks.size(), false);
         for (const auto& bb : fn.blocks) {

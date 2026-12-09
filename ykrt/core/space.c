@@ -46,6 +46,12 @@ static void format_space_error(YkSpace* space, const char* fmt, ...) {
     va_end(args);
 }
 
+void ykrt_scan_vm_roots(YkSpace* space, YkRootVisitFn visitor, void* ctx) {
+    if (space != NULL && g_vm_registered && g_vm_hooks.scan_vm_roots != NULL && space->vm_state != NULL && visitor != NULL) {
+        g_vm_hooks.scan_vm_roots(space->vm_state, visitor, ctx);
+    }
+}
+
 static void* get_vm_watermark(YkSpace* space) {
     if (g_vm_registered && g_vm_hooks.get_frame_watermark != NULL && space->vm_state != NULL) {
         return g_vm_hooks.get_frame_watermark(space->vm_state);
@@ -63,6 +69,7 @@ YkSpace* yk_space_create(void) {
     YkSpace* space = (YkSpace*)calloc(1, sizeof(YkSpace));
     if (space != NULL) {
         space->vm_max_frames = YKRT_DEFAULT_VM_MAX_FRAMES;
+        ykrt_gc_init_space(space);
     }
     return space;
 }
@@ -652,6 +659,23 @@ void yk_frame_pop(YkSpace* space, YkFrame* frame) {
         return;
     }
     space->top_frame = frame->prev;
+}
+
+void yk_check_stack_margin(YkSpace* space, size_t needed_bytes) {
+    if (space == NULL) {
+        return;
+    }
+    volatile uint8_t stack_probe = 0;
+    uintptr_t sp = (uintptr_t)(&stack_probe);
+    (void)stack_probe;
+    if (space->stack_low_limit != 0u && space->stack_high_limit > space->stack_low_limit) {
+        uintptr_t avail = space->stack_high_limit - space->stack_low_limit;
+        uintptr_t margin = (avail > (YKRT_STACK_SAFETY_MARGIN * 2u)) ? YKRT_STACK_SAFETY_MARGIN : (avail / 4u);
+        uintptr_t safe_floor = space->stack_low_limit + margin;
+        if (sp <= safe_floor || (sp - safe_floor) <= needed_bytes) {
+            yk_panic(space, "stack overflow");
+        }
+    }
 }
 
 _Noreturn void yk_panic_str(YkSpace* space, const YkString* message) {

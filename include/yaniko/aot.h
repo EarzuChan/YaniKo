@@ -7,6 +7,12 @@
 extern "C" {
 #endif
 
+#ifdef _MSC_VER
+#define YKRT_NOINLINE __declspec(noinline)
+#else
+#define YKRT_NOINLINE
+#endif
+
 typedef enum YkTypeKind {
     YK_TYPE_UNIT = 0,
     YK_TYPE_BOOL = 1,
@@ -24,7 +30,8 @@ typedef enum YkTypeKind {
     YK_TYPE_STRING = 13,
     YK_TYPE_STRUCT = 14,
     YK_TYPE_ARRAY = 15,
-    YK_TYPE_RANGE = 16
+    YK_TYPE_RANGE = 16,
+    YK_TYPE_NATIVE_WRAPPER = 17
 } YkTypeKind;
 
 /* 运行时类型描述（GC 与类型元数据共用） */
@@ -91,8 +98,19 @@ struct YkModuleDesc {
     const char* const* native_names;
 };
 
-/* 堆分配与字符串运行时支持接口 */
+/* 仅用于宿主原生资源兜底释放的不透明包装对象（不进入 runtime.h，AnyRef 不可挂 Finalizer） */
+typedef void (*YkFinalizerFn)(void* native_ptr);
+
+typedef struct YkNativeWrapper {
+    YkObjHeader header;
+    void* native_ptr;
+    YkFinalizerFn finalizer;
+} YkNativeWrapper;
+
+/* 堆分配、原生包装对象与字符串运行时支持接口 */
 void* yk_alloc(YkSpace* space, const YkTypeDesc* type_desc, size_t size);
+YkNativeWrapper* yk_native_wrapper_new(YkSpace* space, void* native_ptr, YkFinalizerFn finalizer);
+void* yk_native_wrapper_ptr(const YkNativeWrapper* wrapper);
 YkString* yk_string_concat(YkSpace* space, const YkString* a, const YkString* b);
 int32_t yk_string_equals(const YkString* a, const YkString* b);
 int32_t yk_string_hash(const YkString* str);
@@ -136,6 +154,7 @@ void yk_space_call_native(YkSpace* space, uint32_t slot_id, uint32_t native_idx,
 void yk_call_native(YkSpace* space, YkNativeFn fn, void* args, void* ret);
 void yk_frame_push(YkSpace* space, YkFrame* frame);
 void yk_frame_pop(YkSpace* space, YkFrame* frame);
+void yk_check_stack_margin(YkSpace* space, size_t needed_bytes);
 
 #if defined(__cplusplus)
 [[noreturn]]

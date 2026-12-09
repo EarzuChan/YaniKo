@@ -252,11 +252,26 @@ if(NOT YK_IS_CROSS)
         COMMAND yk_tests --yani "$<TARGET_FILE:yani>" --yani-host "$<TARGET_FILE:yani_host>" --cases "${CMAKE_CURRENT_SOURCE_DIR}/tests/cases" --aot
     )
     add_test(
+        NAME yk_tests_gc_stress
+        COMMAND yk_tests --yani "$<TARGET_FILE:yani>" --yani-host "$<TARGET_FILE:yani_host>" --cases "${CMAKE_CURRENT_SOURCE_DIR}/tests/cases" --aot
+    )
+    set_tests_properties(yk_tests_gc_stress PROPERTIES ENVIRONMENT "YK_GC_STRESS=1")
+    add_test(
         NAME pure_aot_test
         COMMAND pure_aot_test
     )
     add_test(
+        NAME pure_aot_test_gc_stress
+        COMMAND pure_aot_test
+    )
+    set_tests_properties(pure_aot_test_gc_stress PROPERTIES ENVIRONMENT "YK_GC_STRESS=1")
+    add_test(
         NAME host_tests
         COMMAND host_tests
     )
+    add_test(
+        NAME host_tests_gc_stress
+        COMMAND host_tests
+    )
+    set_tests_properties(host_tests_gc_stress PROPERTIES ENVIRONMENT "YK_GC_STRESS=1")
 endif()

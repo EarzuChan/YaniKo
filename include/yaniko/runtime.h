@@ -70,9 +70,24 @@ YkStatus yk_space_load_bytecode(YkSpace* space, const uint8_t* data, size_t size
 YkStatus yk_space_call_main(YkSpace* space, const char* module_name, int32_t* out_exit_code);
 YkStatus yk_space_call(YkSpace* space, const char* module_name, const char* func_name, void* args, void* ret);
 
-/* 显式 GC 根接口 */
+/* 显式 GC 根与控制接口 */
+typedef struct YkGcStats {
+    size_t live_objects;
+    size_t live_bytes;
+    size_t total_alloc_bytes;
+    size_t total_freed_bytes;
+    size_t gc_count;
+    size_t threshold_bytes;
+    size_t heap_blocks_bytes;
+} YkGcStats;
+
 void yk_root_add(YkSpace* space, void* obj);
 void yk_root_remove(YkSpace* space, void* obj);
+void yk_gc_collect(YkSpace* space);
+int yk_gc_step(YkSpace* space, size_t work_budget);
+void yk_gc_stats(const YkSpace* space, YkGcStats* out_stats);
+void yk_space_set_gc_stress(YkSpace* space, int enabled);
+int yk_space_get_gc_stress(const YkSpace* space);
 
 /* 字符串对象只读视图与创建接口 */
 YkString* yk_string_new(YkSpace* space, const char* utf8, uint32_t byte_len);
