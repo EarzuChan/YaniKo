@@ -182,7 +182,8 @@ void ykrt_gc_scan_value(const void* base, const YkTypeDesc* td, YkRootVisitFn vi
     case YK_TYPE_ANYREF:
     case YK_TYPE_INTERFACE:
     case YK_TYPE_CLASS:
-    case YK_TYPE_CLOSURE: {
+    case YK_TYPE_CLOSURE:
+    case YK_TYPE_RAW_ARRAY: {
         void* obj = NULL;
         memcpy(&obj, base, sizeof(void*));
         if (obj != NULL) {
@@ -249,6 +250,16 @@ void ykrt_gc_scan_value(const void* base, const YkTypeDesc* td, YkRootVisitFn vi
 static void gc_mark_children(YkSpace* space, const YkObjHeader* hdr) {
     const YkTypeDesc* td = ykrt_obj_type_desc(hdr);
     if (td == NULL) {
+        return;
+    }
+    if (td->kind == YK_TYPE_RAW_ARRAY) {
+        const YkRawArray* arr = (const YkRawArray*)hdr;
+        if (arr->length > 0u && td->elem_desc != NULL && td->elem_stride > 0u) {
+            const uint8_t* data = (const uint8_t*)arr + arr->data_offset;
+            for (uint32_t idx = 0u; idx < arr->length; ++idx) {
+                ykrt_gc_scan_value(data + ((size_t)idx * (size_t)td->elem_stride), td->elem_desc, gc_root_visitor, space);
+            }
+        }
         return;
     }
     if (td->ref_offset_count > 0u && td->ref_offsets != NULL) {
@@ -1359,4 +1370,68 @@ void yk_bounds_check(YkSpace* space, int32_t index, uint32_t size) {
     if (index < 0 || (uint32_t)index >= size) {
         yk_panic(space, "InlineArray index out of bounds");
     }
+}
+
+YkRawArray* yk_raw_array_new(YkSpace* space, const YkTypeDesc* type_desc, int32_t length) {
+    if (type_desc == NULL || type_desc->kind != YK_TYPE_RAW_ARRAY) {
+        yk_panic(space, "invalid type descriptor for raw array allocation");
+    }
+    if (length < 0) {
+        yk_panic(space, "negative raw array length");
+    }
+    size_t elem_align = (type_desc->heap_align > 8u) ? (size_t)type_desc->heap_align : 8u;
+    if ((elem_align & (elem_align - 1u)) != 0u || elem_align > 4096u) {
+        elem_align = 8u;
+    }
+    size_t data_off = align_up_size(sizeof(YkRawArray), elem_align);
+    size_t elem_stride = (size_t)type_desc->elem_stride;
+    size_t count = (size_t)(uint32_t)length;
+    if (elem_stride > 0u && count > ((SIZE_MAX - data_off) / elem_stride)) {
+        yk_panic(space, "raw array allocation size overflow");
+    }
+    size_t total_size = data_off + (count * elem_stride);
+    YkRawArray* arr = (YkRawArray*)yk_alloc(space, type_desc, total_size);
+    arr->length = (uint32_t)length;
+    arr->data_offset = (uint32_t)data_off;
+    return arr;
+}
+
+int32_t yk_raw_array_len(const YkRawArray* arr) {
+    if (arr == NULL) {
+        return 0;
+    }
+    return (int32_t)arr->length;
+}
+
+void* yk_raw_array_data(YkRawArray* arr) {
+    if (arr == NULL) {
+        return NULL;
+    }
+    return (uint8_t*)arr + arr->data_offset;
+}
+
+void yk_raw_array_copy(YkSpace* space, YkRawArray* dst, int32_t dst_off, const YkRawArray* src, int32_t src_off, int32_t count) {
+    if (dst == NULL || src == NULL) {
+        yk_panic(space, "null raw array in raw_array_copy");
+    }
+    const YkTypeDesc* dst_td = ykrt_obj_type_desc(&dst->header);
+    const YkTypeDesc* src_td = ykrt_obj_type_desc(&src->header);
+    if (dst_td == NULL || src_td == NULL || dst_td->kind != YK_TYPE_RAW_ARRAY || src_td->kind != YK_TYPE_RAW_ARRAY || dst_td->elem_stride != src_td->elem_stride) {
+        yk_panic(space, "incompatible raw array types in raw_array_copy");
+    }
+    if (count < 0 || dst_off < 0 || src_off < 0) {
+        yk_panic(space, "raw array copy index out of bounds");
+    }
+    uint64_t dst_end = (uint64_t)(uint32_t)dst_off + (uint64_t)(uint32_t)count;
+    uint64_t src_end = (uint64_t)(uint32_t)src_off + (uint64_t)(uint32_t)count;
+    if (dst_end > (uint64_t)dst->length || src_end > (uint64_t)src->length) {
+        yk_panic(space, "raw array copy range out of bounds");
+    }
+    if (count == 0 || dst_td->elem_stride == 0u) {
+        return;
+    }
+    size_t stride = (size_t)dst_td->elem_stride;
+    uint8_t* dst_ptr = (uint8_t*)dst + dst->data_offset + ((size_t)(uint32_t)dst_off * stride);
+    const uint8_t* src_ptr = (const uint8_t*)src + src->data_offset + ((size_t)(uint32_t)src_off * stride);
+    memmove(dst_ptr, src_ptr, (size_t)(uint32_t)count * stride);
 }

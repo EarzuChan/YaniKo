@@ -54,7 +54,8 @@ struct HirLValueStep {
         ClassField,
         PropAccessor,
         Index,
-        OperatorIndex
+        OperatorIndex,
+        RawArrayIndex
     };
     Kind kind = Kind::Field;
     SourceLoc loc;
@@ -204,7 +205,14 @@ struct HirExpr {
         EnumName,
         EnumOrdinal,
         ClosureCreate,
-        ClosureCall
+        ClosureCall,
+        RawArrayAlloc,
+        RawArrayLen,
+        RawArrayGet,
+        RawArrayCopy,
+        InlineBlock,
+        InlineReturn,
+        UncheckedRefCast
     };
 
     Kind kind = Kind::IntLit;
@@ -285,7 +293,9 @@ struct HirExpr {
     std::vector<std::unique_ptr<HirStmt>> stmts;
     std::unique_ptr<HirExpr> tailExpr;
 
-    // Return
+    // Return / Propagate
+    bool isNonLocalReturn = false;
+    uint32_t propagateInlineTargetId = INVALID_LIR_ID;
     std::unique_ptr<HirExpr> returnValue;
 };
 
@@ -402,6 +412,10 @@ struct HirFunction {
     std::vector<HirParam> params;
     TypeId returnType = INVALID_TYPE_ID;
     bool isExprBody = false;
+    bool isInline = false;
+    bool isPublishedApi = false;
+    std::vector<bool> paramIsNoinline;
+    std::vector<bool> paramIsCrossinline;
     bool isPrelude = false;
     bool isBuiltin = false;
     bool isNative = false;

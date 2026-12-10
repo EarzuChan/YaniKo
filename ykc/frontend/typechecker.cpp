@@ -1931,8 +1931,93 @@ TypeId TypeChecker::resolveTypeName(const AstTypeName& tn, const std::string& fi
         return wrapNullableIfNeeded(m_types.internArray(elemType, static_cast<uint32_t>(n)));
     }
 
+    if (tn.name == "RawArray") {
+        if (m_moduleName != "std") {
+            diagError(file, tn.loc, "'RawArray' is an internal primitive only accessible inside module 'std'");
+            return m_types.invalidType();
+        }
+        if (tn.typeArgs.size() != 1 || tn.arrayLenExpr != nullptr) {
+            diagError(file, tn.loc, "RawArray expects exactly 1 type argument: RawArray<T>");
+            return m_types.invalidType();
+        }
+        TypeId elemType = resolveTypeName(tn.typeArgs[0], file);
+        if (!m_types.isValid(elemType)) {
+            return m_types.invalidType();
+        }
+        if (elemType == m_types.nothingType() || elemType == m_types.nullableNothingType()) {
+            diagError(file, tn.loc, "RawArray element type cannot be '" + m_types.nameOf(elemType) + "'");
+            return m_types.invalidType();
+        }
+        return wrapNullableIfNeeded(m_types.internRawArray(elemType));
+    }
+
+    if (tn.name == "AnyValue") {
+        diagError(file, tn.loc, "'AnyValue' can only be used as a generic type constraint");
+        return m_types.invalidType();
+    }
+    if (tn.name == "Nothing" && tn.isNullable) {
+        diagError(file, tn.loc, "'Nothing?' cannot be materialized as a type; specify a concrete nullable type");
+        return m_types.invalidType();
+    }
+
+    // 优先在当前活跃泛型类型参数栈中查找（由内向外）
+    if (tn.typeArgs.empty() && tn.arrayLenExpr == nullptr) {
+        for (size_t si = m_typeParamStack.size(); si > 0; --si) {
+            const auto& bindings = m_typeParamStack[si - 1].bindings;
+            auto bit = bindings.find(tn.name);
+            if (bit != bindings.end()) {
+                return wrapNullableIfNeeded(bit->second);
+            }
+        }
+    }
+
     if (!tn.typeArgs.empty()) {
-        diagError(file, tn.loc, "generic type arguments on '" + tn.name + "' are not supported in M2");
+        // 1. 泛型 typealias
+        if (auto tait = m_typeAliases.find(tn.name); tait != m_typeAliases.end() && tait->second.decl != nullptr && !tait->second.decl->typeParams.empty()) {
+            TypeId aliased = resolveGenericTypeAlias(tn.name, tn.typeArgs, tn.loc, file);
+            if (m_types.isValid(aliased)) {
+                return wrapNullableIfNeeded(aliased);
+            }
+            return m_types.invalidType();
+        }
+        // 2. 泛型类型实例化（class / struct / interface / enum）
+        if (m_genericTypes.count(tn.name)) {
+            std::vector<TypeId> resolvedArgs;
+            resolvedArgs.reserve(tn.typeArgs.size());
+            for (const auto& ta : tn.typeArgs) {
+                TypeId at = resolveTypeName(ta, file);
+                if (!m_types.isValid(at)) {
+                    return m_types.invalidType();
+                }
+                resolvedArgs.push_back(at);
+            }
+            TypeId inst = instantiateGenericType(tn.name, resolvedArgs, tn.loc, file);
+            if (m_types.isValid(inst)) {
+                return wrapNullableIfNeeded(inst);
+            }
+            return m_types.invalidType();
+        }
+        // 3. 内建自动合成 Boxed<T : AnyValue>（二期独立测试未显式声明 Boxed 时）
+        if (tn.name == "Boxed" && tn.typeArgs.size() == 1) {
+            TypeId vt = resolveTypeName(tn.typeArgs[0], file);
+            if (!m_types.isValid(vt)) {
+                return m_types.invalidType();
+            }
+            if (!checkNotMaterializedNullableNothing(vt, tn.typeArgs[0].loc, file, "a generic type argument")) {
+                return m_types.invalidType();
+            }
+            if (m_types.isReference(vt)) {
+                diagError(file, tn.loc, "type argument '" + m_types.nameOf(vt) + "' does not satisfy 'AnyValue' constraint for 'Boxed'");
+                return m_types.invalidType();
+            }
+            return wrapNullableIfNeeded(ensureBoxedClass(vt, tn.loc));
+        }
+        diagError(file, tn.loc, "type '" + tn.name + "' does not take type arguments");
+        return m_types.invalidType();
+    }
+
+    if (m_genericTypes.count(tn.name)) {
+        diagError(file, tn.loc, "generic type '" + tn.name + "' requires type arguments");
         return m_types.invalidType();
     }
 
@@ -2366,6 +2451,35 @@ bool TypeChecker::isTypeVisibleAndDegradeAnon(TypeId& ioType, AstVisibility vis,
         return true;
     }
     return true;
+}
+
+bool TypeChecker::hasPublishedApiAnnotation(const std::vector<AstAnnotation>& anns, AstVisibility vis, const std::string& file) {
+    bool found = false;
+    for (const auto& ann : anns) {
+        if (ann.name == "PublishedApi") {
+            if (!ann.args.empty()) {
+                diagError(file, ann.loc, "@PublishedApi does not accept arguments");
+            }
+            if (vis != AstVisibility::Internal) {
+                diagError(file, ann.loc, "@PublishedApi can only be applied to 'internal' declarations");
+            }
+            found = true;
+        }
+    }
+    return found;
+}
+
+void TypeChecker::checkPublicInlineAccess(AstVisibility targetVis, bool targetPublishedApi, const std::string& targetName, const SourceLoc& loc) {
+    if (!m_state.inPublicInline) {
+        return;
+    }
+    if (targetVis == AstVisibility::Public) {
+        return;
+    }
+    if (targetVis == AstVisibility::Internal && targetPublishedApi) {
+        return;
+    }
+    diagError(m_currentFile, loc, "public inline function cannot access non-public declaration '" + targetName + "' (mark it 'public' or '@PublishedApi internal')");
 }
 
 TypeId TypeChecker::commonReferenceType(TypeId a, TypeId b) {
@@ -3208,6 +3322,24 @@ void TypeChecker::resolveSupertypesAndCheckInterfaces(HirModule& mod) {
                 addUnique(ts);
             }
         }
+        // B3-5 第 4 条：同一泛型接口不能以不同实参多次实现（含经父接口间接实现）
+        {
+            std::unordered_map<std::string, TypeId> seenGenericIfaces;
+            for (TypeId iid : ifaces) {
+                const TypeInfo& iti = m_types.get(iid);
+                if (iti.genericBaseName.empty()) {
+                    continue;
+                }
+                auto git = seenGenericIfaces.find(iti.genericBaseName);
+                if (git != seenGenericIfaces.end() && git->second != iid) {
+                    diagError(meta.sourceFile, meta.astDecl->loc,
+                              "type '" + m_types.nameOf(tid) + "' cannot implement generic interface '" + iti.genericBaseName + "' multiple times with different type arguments ('" + m_types.nameOf(git->second) + "' and '" +
+                                  m_types.nameOf(iid) + "')");
+                } else {
+                    seenGenericIfaces[iti.genericBaseName] = iid;
+                }
+            }
+        }
         m_types.setTypeInterfaces(tid, std::move(ifaces));
     }
     resolveSealedHierarchy();
@@ -3773,6 +3905,8 @@ void TypeChecker::registerTypeMembers(TypeId tid, HirModule& mod) {
             msig.isOverride = m.isOverride;
             msig.isOperator = m.isOperator;
             msig.isInfix = m.isInfix;
+            msig.isInline = m.isInline;
+            msig.isPublishedApi = hasPublishedApiAnnotation(m.annotations, m.visibility, file);
             msig.isStructMethod = !isClass;
             msig.isClassMethod = isClass;
             msig.isExtension = true;
@@ -3784,11 +3918,17 @@ void TypeChecker::registerTypeMembers(TypeId tid, HirModule& mod) {
             msig.paramNames = {"$dispatch_this", "this"};
             msig.paramTypes = {tid, recvT};
             msig.paramDefaults = {nullptr, nullptr};
+            msig.paramIsNoinline = {false, false};
+            msig.paramIsCrossinline = {false, false};
 
             HirFunction mhf;
             mhf.loc = m.loc;
             mhf.sourceFile = file;
             mhf.name = msig.name;
+            mhf.isInline = m.isInline;
+            mhf.isPublishedApi = msig.isPublishedApi;
+            mhf.paramIsNoinline = {false, false};
+            mhf.paramIsCrossinline = {false, false};
             mhf.isStructMethod = !isClass;
             mhf.isClassMethod = isClass;
             mhf.ownerStructType = tid;
@@ -3798,9 +3938,22 @@ void TypeChecker::registerTypeMembers(TypeId tid, HirModule& mod) {
             for (size_t pi = 0; pi < m.params.size(); ++pi) {
                 rejectAlignAnnotation(m.params[pi].annotations, file);
                 TypeId pt = resolveTypeName(m.params[pi].type, file);
+                if (m.params[pi].isNoinline || m.params[pi].isCrossinline) {
+                    if (!m.isInline) {
+                        diagError(file, m.params[pi].loc, "'noinline' / 'crossinline' can only be used on parameters of an 'inline' function");
+                    } else if (m.params[pi].isNoinline && m.params[pi].isCrossinline) {
+                        diagError(file, m.params[pi].loc, "parameter '" + m.params[pi].name + "' cannot be both 'noinline' and 'crossinline'");
+                    } else if (m_types.isValid(pt) && m_types.get(m_types.unwrapNullable(pt)).kind != TypeKind::Function) {
+                        diagError(file, m.params[pi].loc, "'noinline' / 'crossinline' can only modify a function-typed parameter");
+                    }
+                }
                 msig.paramNames.push_back(m.params[pi].name);
                 msig.paramTypes.push_back(pt);
                 msig.paramDefaults.push_back(m.params[pi].defaultValue.get());
+                msig.paramIsNoinline.push_back(m.params[pi].isNoinline);
+                msig.paramIsCrossinline.push_back(m.params[pi].isCrossinline);
+                mhf.paramIsNoinline.push_back(m.params[pi].isNoinline);
+                mhf.paramIsCrossinline.push_back(m.params[pi].isCrossinline);
                 HirParam hp{static_cast<uint32_t>(pi + 2), m.params[pi].loc, m.params[pi].name, pt};
                 hp.annotations = checkAnnotations(m.params[pi].annotations, file);
                 mhf.params.push_back(std::move(hp));
@@ -3839,6 +3992,8 @@ void TypeChecker::registerTypeMembers(TypeId tid, HirModule& mod) {
         msig.isOverride = m.isOverride;
         msig.isOperator = m.isOperator;
         msig.isInfix = m.isInfix;
+        msig.isInline = m.isInline;
+        msig.isPublishedApi = hasPublishedApiAnnotation(m.annotations, m.visibility, file);
         msig.isStructMethod = !isClass;
         msig.isClassMethod = isClass;
         msig.ownerStructType = tid;
@@ -3847,11 +4002,17 @@ void TypeChecker::registerTypeMembers(TypeId tid, HirModule& mod) {
         msig.paramNames.push_back("this");
         msig.paramTypes.push_back(tid);
         msig.paramDefaults.push_back(nullptr);
+        msig.paramIsNoinline.push_back(false);
+        msig.paramIsCrossinline.push_back(false);
 
         HirFunction mhf;
         mhf.loc = m.loc;
         mhf.sourceFile = file;
         mhf.name = msig.name;
+        mhf.isInline = m.isInline;
+        mhf.isPublishedApi = msig.isPublishedApi;
+        mhf.paramIsNoinline.push_back(false);
+        mhf.paramIsCrossinline.push_back(false);
         mhf.isStructMethod = !isClass;
         mhf.isClassMethod = isClass;
         mhf.isMutating = m.isMutating;
@@ -3862,9 +4023,22 @@ void TypeChecker::registerTypeMembers(TypeId tid, HirModule& mod) {
         for (size_t pi = 0; pi < m.params.size(); ++pi) {
             rejectAlignAnnotation(m.params[pi].annotations, file);
             TypeId pt = resolveTypeName(m.params[pi].type, file);
+            if (m.params[pi].isNoinline || m.params[pi].isCrossinline) {
+                if (!m.isInline) {
+                    diagError(file, m.params[pi].loc, "'noinline' / 'crossinline' can only be used on parameters of an 'inline' function");
+                } else if (m.params[pi].isNoinline && m.params[pi].isCrossinline) {
+                    diagError(file, m.params[pi].loc, "parameter '" + m.params[pi].name + "' cannot be both 'noinline' and 'crossinline'");
+                } else if (m_types.isValid(pt) && m_types.get(m_types.unwrapNullable(pt)).kind != TypeKind::Function) {
+                    diagError(file, m.params[pi].loc, "'noinline' / 'crossinline' can only modify a function-typed parameter");
+                }
+            }
             msig.paramNames.push_back(m.params[pi].name);
             msig.paramTypes.push_back(pt);
             msig.paramDefaults.push_back(m.params[pi].defaultValue.get());
+            msig.paramIsNoinline.push_back(m.params[pi].isNoinline);
+            msig.paramIsCrossinline.push_back(m.params[pi].isCrossinline);
+            mhf.paramIsNoinline.push_back(m.params[pi].isNoinline);
+            mhf.paramIsCrossinline.push_back(m.params[pi].isCrossinline);
             mhf.params.push_back(HirParam{static_cast<uint32_t>(pi + 1), m.params[pi].loc, m.params[pi].name, pt});
         }
         if (m.hasReturnType) {
@@ -3902,8 +4076,17 @@ void TypeChecker::registerTypeMembers(TypeId tid, HirModule& mod) {
 }
 
 void TypeChecker::collectAndCheckTypes(HirModule& mod) {
-    // 第一步：为所有顶层与嵌套类型预留 TypeId
+    // 第一步：为所有顶层与嵌套类型预留 TypeId（带类型参数的泛型模板单独登记，按需实例化）
     for (size_t i = 0; i < m_allTypes.size(); ++i) {
+        if (!m_allTypes[i]->typeParams.empty()) {
+            const auto& td = *m_allTypes[i];
+            if (m_genericTypes.count(td.name) || m_typeByName.count(td.name)) {
+                diagError(m_typeFiles[i], td.loc, "duplicate type declaration '" + td.name + "'");
+                continue;
+            }
+            m_genericTypes.emplace(td.name, GenericTypeTemplate{td.name, m_typeFiles[i], &td, {}});
+            continue;
+        }
         reserveAllTypes(*m_allTypes[i], m_typeFiles[i], INVALID_TYPE_ID, false);
     }
 
@@ -4164,6 +4347,19 @@ void TypeChecker::collectAndCheckTypes(HirModule& mod) {
     for (size_t i = 0; i < m_allFuncs.size(); ++i) {
         const auto& f = *m_allFuncs[i];
         const std::string& file = m_funcFiles[i];
+        if (!f.typeParams.empty()) {
+            GenericFuncTemplate gft;
+            gft.name = f.name;
+            gft.sourceFile = file;
+            gft.astDecl = &f;
+            gft.isExtension = f.hasReceiver;
+            if (f.hasReceiver) {
+                m_genericExtFuncs[f.name].push_back(std::move(gft));
+            } else {
+                m_genericFuncs[f.name].push_back(std::move(gft));
+            }
+            continue;
+        }
         FuncSig sig;
         sig.name = f.name;
         sig.sourceFile = file;
@@ -4171,6 +4367,8 @@ void TypeChecker::collectAndCheckTypes(HirModule& mod) {
         sig.isPrelude = f.isPrelude;
         sig.isOperator = f.isOperator;
         sig.isInfix = f.isInfix;
+        sig.isInline = f.isInline;
+        sig.isPublishedApi = hasPublishedApiAnnotation(f.annotations, f.visibility, file);
         sig.loc = f.loc;
         sig.astDecl = &f;
 
@@ -4178,6 +4376,8 @@ void TypeChecker::collectAndCheckTypes(HirModule& mod) {
         hf.loc = f.loc;
         hf.sourceFile = file;
         hf.name = f.name;
+        hf.isInline = f.isInline;
+        hf.isPublishedApi = sig.isPublishedApi;
         hf.isPrelude = f.isPrelude;
         hf.isExprBody = f.isExprBody;
 
@@ -4201,7 +4401,11 @@ void TypeChecker::collectAndCheckTypes(HirModule& mod) {
             sig.paramNames.push_back("this");
             sig.paramTypes.push_back(extRecvType);
             sig.paramDefaults.push_back(nullptr);
+            sig.paramIsNoinline.push_back(false);
+            sig.paramIsCrossinline.push_back(false);
             sig.externalParamModes.push_back(ExternalParamMode::Value);
+            hf.paramIsNoinline.push_back(false);
+            hf.paramIsCrossinline.push_back(false);
             hf.externalParamModes.push_back(ExternalParamMode::Value);
             hf.params.push_back(HirParam{0u, f.loc, "this", extRecvType});
         } else if (f.isMutating) {
@@ -4263,8 +4467,11 @@ void TypeChecker::collectAndCheckTypes(HirModule& mod) {
         if (sig.isNative && sig.isExternal) {
             diagError(file, f.loc, "function '" + f.name + "' cannot be both @Native and @External");
         }
-        if (sig.isExternal && (f.isMutating || f.isOverride || f.isOperator || f.isInfix)) {
-            diagError(file, f.loc, "@External function '" + f.name + "' cannot use 'mutating', 'override', 'operator', or 'infix'");
+        if (sig.isExternal && (f.isMutating || f.isOverride || f.isOperator || f.isInfix || f.isInline)) {
+            diagError(file, f.loc, "@External function '" + f.name + "' cannot use 'mutating', 'override', 'operator', 'infix', or 'inline'");
+        }
+        if (sig.isNative && f.isInline) {
+            diagError(file, f.loc, "@Native function '" + f.name + "' cannot be 'inline'");
         }
         if (sig.isExternal && f.params.size() > 24u) {
             diagError(file, f.loc, "@External function '" + f.name + "' exceeds maximum of 24 parameters");
@@ -4291,6 +4498,19 @@ void TypeChecker::collectAndCheckTypes(HirModule& mod) {
             rejectAlignAnnotation(f.params[pi].annotations, file);
             rejectInteropAnnotations(f.params[pi].annotations, file, false, false, sig.isExternal);
             TypeId pt = resolveTypeName(f.params[pi].type, file);
+            if (f.params[pi].isNoinline || f.params[pi].isCrossinline) {
+                if (!f.isInline) {
+                    diagError(file, f.params[pi].loc, "'noinline' / 'crossinline' can only be used on parameters of an 'inline' function");
+                } else if (f.params[pi].isNoinline && f.params[pi].isCrossinline) {
+                    diagError(file, f.params[pi].loc, "parameter '" + f.params[pi].name + "' cannot be both 'noinline' and 'crossinline'");
+                } else if (m_types.isValid(pt) && m_types.get(m_types.unwrapNullable(pt)).kind != TypeKind::Function) {
+                    diagError(file, f.params[pi].loc, "'noinline' / 'crossinline' can only modify a function-typed parameter");
+                }
+            }
+            sig.paramIsNoinline.push_back(f.params[pi].isNoinline);
+            sig.paramIsCrossinline.push_back(f.params[pi].isCrossinline);
+            hf.paramIsNoinline.push_back(f.params[pi].isNoinline);
+            hf.paramIsCrossinline.push_back(f.params[pi].isCrossinline);
             ExternalParamMode pmode = ExternalParamMode::Value;
             if (sig.isExternal) {
                 bool hasMode = false;
@@ -7814,6 +8034,8 @@ void TypeChecker::checkFunction(uint32_t funcId, HirModule& mod) {
     FuncCheckState saved = std::move(m_state);
     std::string savedFile = m_currentFile;
     m_state = FuncCheckState{};
+    m_state.inPublicInline = (m_funcSigs[funcId].isInline && m_funcSigs[funcId].visibility == AstVisibility::Public);
+    m_state.paramInterfaceBounds = m_funcSigs[funcId].paramInterfaceBounds;
     bool isLocalOwner = false;
     if (m_types.isValid(ownerStructType)) {
         for (const auto& lt : saved.activeLocalTypes) {
@@ -8073,7 +8295,11 @@ HirModule TypeChecker::check(const AstModule& userAst) {
     }
 
     collectAndCheckTypes(mod);
+    analyzeGenericRuntimeTypeUsage();
     for (size_t i = 0; i < m_allTypeAliases.size(); ++i) {
+        if (!m_allTypeAliases[i]->typeParams.empty()) {
+            continue;
+        }
         (void)resolveTypeAlias(m_allTypeAliases[i]->name, m_allTypeAliases[i]->loc, m_typeAliasFiles[i]);
     }
     for (const auto& sig : m_funcSigs) {
@@ -8116,11 +8342,16 @@ HirModule TypeChecker::check(const AstModule& userAst) {
         }
     }
 
-    for (uint32_t fid = 0; fid < static_cast<uint32_t>(m_funcSigs.size()); ++fid) {
+    const uint32_t baseFuncCount = static_cast<uint32_t>(m_funcSigs.size());
+    for (uint32_t fid = 0; fid < baseFuncCount; ++fid) {
         if (!m_funcChecked[fid] && m_funcSigs[fid].astDecl != nullptr) {
             checkFunction(fid, mod);
         }
     }
+
+    drainPendingGenericInstantiations(mod);
+    checkInterfaceDefaults(mod);
+    drainPendingGenericInstantiations(mod);
 
     m_hirMod = nullptr;
     mod.types = m_types;

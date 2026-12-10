@@ -74,9 +74,9 @@ fun testWhenAndBool(b: Boolean?, u: Unit?): String {
 }
 
 fun main() {
-    // 1. Nothing? 与 null 字面量
-    val n = null
-    val optN: Int? = n
+    // 1. 显式可空类型与 null 字面量（B4-3：Nothing? 不落地，需显式标注）
+    val n: String? = null
+    val optN: Int? = null
     println("$n|${n == null}|${n === null}|${optN == null}")
 
     // 2. Unit? 与非空 ?. ?: !!

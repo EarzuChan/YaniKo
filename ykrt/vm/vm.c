@@ -103,7 +103,7 @@ static int is_agg_kind(YkTypeKind k) {
 }
 
 static int is_ref_kind(YkTypeKind k) {
-    return k == YK_TYPE_STRING || k == YK_TYPE_CLASS || k == YK_TYPE_INTERFACE || k == YK_TYPE_ANYREF || k == YK_TYPE_CLOSURE;
+    return k == YK_TYPE_STRING || k == YK_TYPE_CLASS || k == YK_TYPE_INTERFACE || k == YK_TYPE_ANYREF || k == YK_TYPE_CLOSURE || k == YK_TYPE_RAW_ARRAY;
 }
 
 static int32_t lookup_line(const YkVmFunction* fn, uint32_t pc) {
@@ -281,6 +281,7 @@ static uint8_t subtype_from_type_kind(YkTypeKind k) {
     case YK_TYPE_INTERFACE:
     case YK_TYPE_ANYREF:
     case YK_TYPE_CLOSURE:
+    case YK_TYPE_RAW_ARRAY:
         return YK_STY_REF;
     case YK_TYPE_STRUCT:
     case YK_TYPE_ARRAY:
@@ -2414,6 +2415,76 @@ static YkVmValue run_vm_loop(YkSpace* space, YkVmSpaceState* st, YkVmExecFrame* 
             uint32_t idx = (uint32_t)regs[b].i32;
             uint8_t* dst = st->agg_stack + regs[a].u64 + (size_t)idx * (size_t)elem_sz;
             write_mem_val(dst, subop, regs[c], elem_sz, st->agg_stack);
+            ++pc;
+            break;
+        }
+        case YK_OP_RAW_ARRAY_NEW: {
+            ef->yk_frame.line = lookup_line(fn, pc);
+            const YkTypeDesc* td = &mod->types[c].desc;
+            YkRawArray* arr = yk_raw_array_new(space, td, regs[b].i32);
+            regs[a].ptr = (void*)arr;
+            ++pc;
+            break;
+        }
+        case YK_OP_RAW_ARRAY_LEN: {
+            const YkRawArray* arr = (const YkRawArray*)regs[b].ptr;
+            regs[a].u64 = 0ULL;
+            regs[a].i32 = yk_raw_array_len(arr);
+            ++pc;
+            break;
+        }
+        case YK_OP_RAW_ARRAY_GET: {
+            ef->yk_frame.line = lookup_line(fn, pc);
+            YkRawArray* arr = (YkRawArray*)regs[b].ptr;
+            if (arr == NULL) {
+                yk_panic(space, "null raw array dereference");
+            }
+            int32_t idx = regs[c].i32;
+            if (idx < 0 || (uint32_t)idx >= arr->length) {
+                yk_panic(space, "RawArray index out of bounds");
+            }
+            const YkTypeDesc* td = ykrt_obj_type_desc(&arr->header);
+            uint32_t stride = td->elem_stride;
+            const uint8_t* src = (const uint8_t*)arr + arr->data_offset + ((size_t)(uint32_t)idx * (size_t)stride);
+            if (subop == YK_STY_UNIT) {
+                regs[a].u64 = 0ULL;
+            } else if (subop == YK_STY_AGG) {
+                if (stride > 0u) {
+                    memcpy(st->agg_stack + regs[a].u64, src, stride);
+                }
+            } else {
+                regs[a] = read_mem_val(src, subop);
+            }
+            ++pc;
+            break;
+        }
+        case YK_OP_RAW_ARRAY_SET: {
+            ef->yk_frame.line = lookup_line(fn, pc);
+            YkRawArray* arr = (YkRawArray*)regs[a].ptr;
+            if (arr == NULL) {
+                yk_panic(space, "null raw array dereference");
+            }
+            int32_t idx = regs[b].i32;
+            if (idx < 0 || (uint32_t)idx >= arr->length) {
+                yk_panic(space, "RawArray index out of bounds");
+            }
+            const YkTypeDesc* td = ykrt_obj_type_desc(&arr->header);
+            uint32_t stride = td->elem_stride;
+            uint8_t* dst = (uint8_t*)arr + arr->data_offset + ((size_t)(uint32_t)idx * (size_t)stride);
+            if (subop != YK_STY_UNIT && stride > 0u) {
+                write_mem_val(dst, subop, regs[c], stride, st->agg_stack);
+            }
+            ++pc;
+            break;
+        }
+        case YK_OP_RAW_ARRAY_COPY: {
+            ef->yk_frame.line = lookup_line(fn, pc);
+            YkRawArray* dst = (YkRawArray*)regs[a].ptr;
+            int32_t dst_off = regs[a + 1u].i32;
+            const YkRawArray* src = (const YkRawArray*)regs[a + 2u].ptr;
+            int32_t src_off = regs[a + 3u].i32;
+            int32_t count = regs[a + 4u].i32;
+            yk_raw_array_copy(space, dst, dst_off, src, src_off, count);
             ++pc;
             break;
         }

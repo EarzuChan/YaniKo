@@ -864,3 +864,68 @@ fun mk(): Int = C(InlineArray<String, 2> { "a" }).ping()
         }
     }
 }
+
+YK_TEST(raw_array_gc_stress_and_access_guard) {
+    // 1. 用户模块禁止直接使用 RawArray / rawArrayAlloc / rawArrayCopy
+    {
+        std::string userSrc = "fun f(): Int { val a: RawArray<Int> = rawArrayAlloc<Int>(4); return a.length }\n";
+        YkCompileOptions opts{};
+        opts.mode = YK_COMPILE_BYTECODE;
+        opts.module_name = "user_mod";
+        opts.file_path = "user.yk";
+        opts.source_utf8 = userSrc.c_str();
+        opts.source_len = userSrc.size();
+        YkCompileResult* res = yk_compile(&opts);
+        YK_ASSERT_TRUE(res != nullptr);
+        YK_ASSERT_EQ(yk_compile_succeeded(res), 0);
+        yk_compile_result_destroy(res);
+    }
+
+    // 2. std 模块内使用 RawArray 存放含嵌套引用与高对齐的值类型，在 GC 压力模式下验证精确扫描与块拷贝
+    {
+        auto bc = compileTestYkb("std", R"(
+@Align(32)
+struct Entry(var tag: Int, var label: String, var note: String?) {
+    mutating fun bump(suffix: String) {
+        tag += 10
+        label = label + suffix
+    }
+}
+
+fun runStress(): String {
+    val arr: RawArray<Entry> = rawArrayAlloc<Entry>(8)
+    var i = 0
+    while (i < 8) {
+        val n: String? = if (i % 2 == 0) "even_" + i.toString() else null
+        arr[i] = Entry(i, "item_" + i.toString(), n)
+        i++
+    }
+    arr[2].bump("!")
+    // 重叠拷贝：把 [1..4] 搬到 [2..5]
+    rawArrayCopy(arr, 2, arr, 1, 4)
+    // 分配大量临时字符串并在高 GC 压力下迫使多轮回收
+    var round = 0
+    while (round < 200) {
+        val trash = "garbage_" + round.toString() + "_" + (round * 7).toString()
+        if (trash.length == 0) {
+            return "bad"
+        }
+        round++
+    }
+    val dst: RawArray<Entry> = rawArrayAlloc<Entry>(4)
+    rawArrayCopy(dst, 0, arr, 2, 4)
+    return "${dst.length}|${dst[0].label}:${dst[0].note}|${dst[1].tag}:${dst[1].label}:${dst[1].note}|${dst[2].label}|${dst[3].label}"
+}
+)");
+        YkSpace* sp = yk_space_create();
+        yk_space_set_gc_stress(sp, 1);
+        yk_space_register_std_natives(sp);
+        char mn[64] = {0};
+        YK_ASSERT_EQ(yk_space_load_module(sp, bc.data(), bc.size(), mn, sizeof(mn)), YK_OK);
+        YkString* outStr = nullptr;
+        YK_ASSERT_EQ(yk_space_call(sp, "std", "runStress", nullptr, &outStr), YK_OK);
+        YK_ASSERT_TRUE(outStr != nullptr);
+        YK_ASSERT_EQ(std::string(yk_string_data(outStr), yk_string_len(outStr)), std::string("4|item_1:null|12:item_2!:even_2|item_3|item_4"));
+        yk_space_destroy(sp);
+    }
+}

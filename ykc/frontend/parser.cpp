@@ -52,6 +52,10 @@ bool Parser::expectSeparatorOrEnd(const char* context) {
         skipSeparators();
         return true;
     }
+    // 泛型类型闭合的 '>' 可能被词法器视作行尾二元运算符而吃掉换行；若已跨行则视为合法分隔
+    if (m_pos > 0 && previous().kind == TokenKind::Gt && peek().loc.line > previous().loc.line) {
+        return true;
+    }
     m_diag.error(peek().loc, std::string("expected newline or ';' after ") + context);
     return false;
 }
@@ -294,6 +298,10 @@ Parser::DeclModifiers Parser::parseDeclModifiers() {
             advance();
             mods.isInfix = true;
             progressed = true;
+        } else if (checkSoftKeyword("inline")) {
+            advance();
+            mods.isInline = true;
+            progressed = true;
         } else if (checkSoftKeyword("lateinit")) {
             advance();
             mods.isLateinit = true;
@@ -346,7 +354,7 @@ bool Parser::looksLikeLocalDecl() const {
             }
             continue;
         }
-        if (t.kind == TokenKind::Identifier && (t.text == "public" || t.text == "internal" || t.text == "private" || t.text == "data" || t.text == "sealed" || t.text == "operator" || t.text == "lateinit")) {
+        if (t.kind == TokenKind::Identifier && (t.text == "public" || t.text == "internal" || t.text == "private" || t.text == "data" || t.text == "sealed" || t.text == "operator" || t.text == "inline" || t.text == "lateinit")) {
             ++i;
             continue;
         }
@@ -500,16 +508,60 @@ AstTypeAliasDecl Parser::parseTypeAliasDecl(DeclModifiers mods) {
     decl.loc = previous().loc;
     decl.visibility = mods.visibility;
     decl.annotations = std::move(mods.annotations);
-    if (mods.isConst || mods.isData || mods.isSealed || mods.isOverride || mods.isMutating || mods.isOperator || mods.isInfix || mods.isLateinit || mods.isAnnotation) {
+    if (mods.isConst || mods.isData || mods.isSealed || mods.isOverride || mods.isMutating || mods.isOperator || mods.isInfix || mods.isInline || mods.isLateinit || mods.isAnnotation) {
         m_diag.error(decl.loc, "invalid modifier on 'typealias' declaration");
     }
     decl.name = parseIdentifierName("typealias name");
+    if (check(TokenKind::Lt)) {
+        parseTypeParamList(decl.typeParams);
+    }
     expect(TokenKind::Assign, "expected '=' in typealias declaration");
     decl.targetType = parseTypeName();
     if (!expectSeparatorOrEnd("typealias declaration")) {
         synchronizeTopLevel();
     }
     return decl;
+}
+
+void Parser::parseTypeParamList(std::vector<AstTypeParam>& out) {
+    if (!match(TokenKind::Lt)) {
+        return;
+    }
+    while (!isAtEnd() && !check(TokenKind::Gt)) {
+        AstTypeParam tp;
+        tp.loc = peek().loc;
+        tp.name = parseIdentifierName("type parameter name");
+        if (match(TokenKind::Colon)) {
+            tp.hasUpperBound = true;
+            tp.upperBound = parseTypeName();
+        }
+        out.push_back(std::move(tp));
+        if (!match(TokenKind::Comma)) {
+            break;
+        }
+        if (check(TokenKind::Gt)) {
+            break;
+        }
+    }
+    expect(TokenKind::Gt, "expected '>' after type parameter list");
+}
+
+void Parser::parseWhereClause(std::vector<AstWhereConstraint>& out) {
+    if (!checkSoftKeyword("where")) {
+        return;
+    }
+    advance();
+    while (!isAtEnd()) {
+        AstWhereConstraint wc;
+        wc.loc = peek().loc;
+        wc.paramName = parseIdentifierName("type parameter name in 'where' clause");
+        expect(TokenKind::Colon, "expected ':' after type parameter name in 'where' clause");
+        wc.bound = parseTypeName();
+        out.push_back(std::move(wc));
+        if (!match(TokenKind::Comma)) {
+            break;
+        }
+    }
 }
 
 bool Parser::tryParseDeclReceiver(bool forFunc, AstTypeName& outReceiver, std::string& outName) {
@@ -634,8 +686,12 @@ AstGlobalVarDecl Parser::parseGlobalVarDecl(bool isVal, DeclModifiers mods) {
     if (decl.isLateinit && decl.isConst) {
         m_diag.error(decl.loc, "'lateinit' cannot be combined with 'const'");
     }
-    if (mods.isData || mods.isMutating || mods.isOperator || mods.isInfix) {
+    if (mods.isData || mods.isMutating || mods.isOperator || mods.isInfix || mods.isInline) {
         m_diag.error(decl.loc, "invalid modifier on variable declaration");
+    }
+
+    if (check(TokenKind::Lt)) {
+        parseTypeParamList(decl.typeParams);
     }
 
     if (tryParseDeclReceiver(false, decl.receiverType, decl.name)) {
@@ -647,6 +703,10 @@ AstGlobalVarDecl Parser::parseGlobalVarDecl(bool isVal, DeclModifiers mods) {
     if (match(TokenKind::Colon)) {
         decl.hasTypeAnnot = true;
         decl.typeAnnot = parseTypeName();
+    }
+
+    if (checkSoftKeyword("where")) {
+        parseWhereClause(decl.whereConstraints);
     }
 
     if (match(TokenKind::Assign)) {
@@ -689,9 +749,13 @@ AstFuncDecl Parser::parseFuncDecl(DeclModifiers mods, bool expectTrailingSep, bo
     fn.isOverride = mods.isOverride;
     fn.isOperator = mods.isOperator;
     fn.isInfix = mods.isInfix;
+    fn.isInline = mods.isInline;
     fn.annotations = std::move(mods.annotations);
     if (mods.isConst || mods.isData || mods.isSealed) {
         m_diag.error(fn.loc, "invalid modifier on function declaration");
+    }
+    if (check(TokenKind::Lt)) {
+        parseTypeParamList(fn.typeParams);
     }
     if (tryParseDeclReceiver(true, fn.receiverType, fn.name)) {
         fn.hasReceiver = true;
@@ -704,6 +768,15 @@ AstFuncDecl Parser::parseFuncDecl(DeclModifiers mods, bool expectTrailingSep, bo
         while (!isAtEnd()) {
             AstParam param;
             param.annotations = parseAnnotations();
+            while (checkSoftKeyword("noinline") || checkSoftKeyword("crossinline")) {
+                if (checkSoftKeyword("noinline")) {
+                    advance();
+                    param.isNoinline = true;
+                } else if (checkSoftKeyword("crossinline")) {
+                    advance();
+                    param.isCrossinline = true;
+                }
+            }
             param.loc = peek().loc;
             param.name = parseIdentifierName("parameter name");
             expect(TokenKind::Colon, "expected ':' after parameter name");
@@ -725,6 +798,10 @@ AstFuncDecl Parser::parseFuncDecl(DeclModifiers mods, bool expectTrailingSep, bo
     if (match(TokenKind::Colon)) {
         fn.hasReturnType = true;
         fn.returnType = parseTypeName();
+    }
+
+    if (checkSoftKeyword("where")) {
+        parseWhereClause(fn.whereConstraints);
     }
 
     while (check(TokenKind::Newline) && (peek(1).kind == TokenKind::LBrace || peek(1).kind == TokenKind::Assign)) {
@@ -1149,7 +1226,7 @@ AstTypeDecl Parser::parseTypeDecl(AstTypeDeclKind kind, DeclModifiers mods, bool
     td.isAnonymous = isAnonymous;
     td.annotations = std::move(mods.annotations);
 
-    if (mods.isConst || mods.isMutating || mods.isOperator || mods.isInfix || mods.isOverride) {
+    if (mods.isConst || mods.isMutating || mods.isOperator || mods.isInfix || mods.isInline || mods.isOverride) {
         m_diag.error(td.loc, "invalid modifier on type declaration");
     }
     if (mods.isAnnotation && kind != AstTypeDeclKind::Class) {
@@ -1174,6 +1251,10 @@ AstTypeDecl Parser::parseTypeDecl(AstTypeDeclKind kind, DeclModifiers mods, bool
         td.name = "<anonymous>";
     } else {
         td.name = parseIdentifierName("type name");
+    }
+
+    if ((kind == AstTypeDeclKind::Struct || kind == AstTypeDeclKind::Class || kind == AstTypeDeclKind::Interface || kind == AstTypeDeclKind::Enum) && check(TokenKind::Lt)) {
+        parseTypeParamList(td.typeParams);
     }
 
     if ((kind == AstTypeDeclKind::Struct || kind == AstTypeDeclKind::Class) && match(TokenKind::LParen)) {
@@ -1227,6 +1308,10 @@ AstTypeDecl Parser::parseTypeDecl(AstTypeDeclKind kind, DeclModifiers mods, bool
                 break;
             }
         }
+    }
+
+    if (checkSoftKeyword("where")) {
+        parseWhereClause(td.whereConstraints);
     }
 
     while (check(TokenKind::Newline) && peek(1).kind == TokenKind::LBrace) {
@@ -1907,7 +1992,7 @@ int Parser::binaryPrecedence(size_t offset, BinaryOp& outOp, std::string& outInf
         outOp = BinaryOp::RangeUntil;
         return 8;
     case TokenKind::Identifier:
-        if (offset == 0) {
+        if (offset == 0 && (m_pos == 0 || t0.loc.line == previous().loc.line)) {
             if (isKnownInfixOp(t0)) {
                 outOp = BinaryOp::Infix;
                 outInfix = t0.text;
@@ -2105,6 +2190,39 @@ bool Parser::tryParseInlineArrayCallArgs(const std::string& calleeName, std::vec
     return false;
 }
 
+bool Parser::tryParseGenericCallTypeArgs(std::vector<AstTypeName>& outTypeArgs) {
+    size_t savedPos = m_pos;
+    size_t savedDiagCount = m_diag.items().size();
+    if (!match(TokenKind::Lt)) {
+        return false;
+    }
+    std::vector<AstTypeName> parsed;
+    while (!isAtEnd() && !check(TokenKind::Gt)) {
+        parsed.push_back(parseTypeName());
+        if (m_diag.items().size() != savedDiagCount) {
+            m_pos = savedPos;
+            m_diag.truncate(savedDiagCount);
+            return false;
+        }
+        if (!match(TokenKind::Comma)) {
+            break;
+        }
+    }
+    if (parsed.empty() || !match(TokenKind::Gt)) {
+        m_pos = savedPos;
+        m_diag.truncate(savedDiagCount);
+        return false;
+    }
+    bool followedByCallOrRef = check(TokenKind::LParen) || check(TokenKind::ColonColon) || (!m_disallowTrailingLambda && check(TokenKind::LBrace));
+    if (!followedByCallOrRef) {
+        m_pos = savedPos;
+        m_diag.truncate(savedDiagCount);
+        return false;
+    }
+    outTypeArgs = std::move(parsed);
+    return true;
+}
+
 std::unique_ptr<AstExpr> Parser::parsePostfix(std::unique_ptr<AstExpr> base) {
     while (!isAtEnd()) {
         if (match(TokenKind::Dot)) {
@@ -2207,6 +2325,42 @@ std::unique_ptr<AstExpr> Parser::parsePostfix(std::unique_ptr<AstExpr> base) {
                 call->callArrayLenExpr = std::move(lenExpr);
                 if (match(TokenKind::LParen)) {
                     parseCallArgs(call->callArgs);
+                    expect(TokenKind::RParen, "expected ')' after call arguments");
+                }
+                if (!m_disallowTrailingLambda && check(TokenKind::LBrace)) {
+                    call->trailingLambda = parseLambdaExpr("");
+                }
+                base = std::move(call);
+                continue;
+            }
+        }
+
+        if ((base->kind == AstExpr::Kind::Ident || base->kind == AstExpr::Kind::MemberAccess || base->kind == AstExpr::Kind::SafeMemberAccess) && check(TokenKind::Lt)) {
+            std::vector<AstTypeName> typeArgs;
+            if (tryParseGenericCallTypeArgs(typeArgs)) {
+                if (match(TokenKind::ColonColon)) {
+                    SourceLoc opLoc = previous().loc;
+                    std::string memName = parseIdentifierName("member name after '::'");
+                    auto ref = std::make_unique<AstExpr>();
+                    ref->kind = AstExpr::Kind::FuncRef;
+                    ref->loc = opLoc;
+                    ref->hasQualifier = true;
+                    ref->object = std::move(base);
+                    ref->funcRefTypeArgs = std::move(typeArgs);
+                    ref->name = std::move(memName);
+                    base = std::move(ref);
+                    continue;
+                }
+                auto call = std::make_unique<AstExpr>();
+                call->kind = AstExpr::Kind::Call;
+                call->loc = base->loc;
+                call->callee = std::move(base);
+                call->callTypeArgs = std::move(typeArgs);
+                if (match(TokenKind::LParen)) {
+                    bool savedDisallow = m_disallowTrailingLambda;
+                    m_disallowTrailingLambda = false;
+                    parseCallArgs(call->callArgs);
+                    m_disallowTrailingLambda = savedDisallow;
                     expect(TokenKind::RParen, "expected ')' after call arguments");
                 }
                 if (!m_disallowTrailingLambda && check(TokenKind::LBrace)) {
@@ -2580,7 +2734,7 @@ void Parser::parseBlockBodyInto(AstExpr& block) {
             m_diag.error(peek().loc, "'++' and '--' can only be used as statements, not expressions");
             advance();
         }
-        bool hasSep = check(TokenKind::Newline) || check(TokenKind::Semicolon);
+        bool hasSep = check(TokenKind::Newline) || check(TokenKind::Semicolon) || (m_pos > 0 && previous().kind == TokenKind::Gt && peek().loc.line > previous().loc.line);
         if (!hasSep && !check(TokenKind::RBrace) && !isAtEnd()) {
             m_diag.error(peek().loc, "expected newline, ';', or '}' after statement");
             synchronizeStmt();

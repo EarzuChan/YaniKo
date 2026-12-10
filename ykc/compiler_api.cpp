@@ -3,6 +3,7 @@
 #include "backend/bytecode_emitter.hpp"
 #include "backend/c11_emitter.hpp"
 #include "common/diagnostic.hpp"
+#include "frontend/hir_inliner.hpp"
 #include "frontend/lexer.hpp"
 #include "frontend/parser.hpp"
 #include "frontend/typechecker.hpp"
@@ -48,6 +49,9 @@ YkCompileResult* yk_compile(const YkCompileOptions* options) {
 
         yk::TypeChecker checker(modName, filePath, diag);
         auto hir = checker.check(ast);
+        if (!diag.hasErrors()) {
+            yk::inlineHirModule(hir, diag);
+        }
 
         res->diags = diag.items();
         res->cDiags.reserve(res->diags.size());

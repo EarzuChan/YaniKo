@@ -1,0 +1,9 @@
+n1=Alice,n3=none
+a1=25,a2=-1,a3=-2
+p1=30,p2=-9
+loop_defer
+host_defer
+loop_defer
+host_defer
+sOk=600
+sErr=boom_2

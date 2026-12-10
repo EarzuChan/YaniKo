@@ -1,0 +1,57 @@
+@PublishedApi
+internal fun publishedHelper(x: Int): Int = x + 100
+
+public inline fun runBlock(block: () -> Int): Int {
+    return publishedHelper(block())
+}
+
+inline fun repeatN(n: Int, action: (Int) -> Unit) {
+    defer { println("repeat_done") }
+    var i = 0
+    while (i < n) {
+        defer { println("iter_" + i.toString()) }
+        action(i)
+        i++
+    }
+}
+
+inline fun withCrossAndNo(crossinline cb: () -> Int, noinline fn: (Int) -> Int): Int {
+    val a = cb()
+    val b = fn(a)
+    return b
+}
+
+fun testNonLocalReturnAndDefer(): Int {
+    defer { println("host_defer") }
+    var sum = 0
+    repeatN(5) { idx ->
+        defer { println("lam_" + idx.toString()) }
+        sum += idx
+        if (idx == 2) {
+            return sum
+        }
+    }
+    return -1
+}
+
+fun testNonLocalPropagate(flag: Boolean): Int? {
+    defer { println("prop_host_defer") }
+    var acc = 0
+    repeatN(3) { idx ->
+        val v: Int? = if (flag && idx == 1) null else (idx + 10)
+        acc += v?
+    }
+    return acc
+}
+
+fun main() {
+    println("pub=" + runBlock { 23 }.toString())
+    val r1 = testNonLocalReturnAndDefer()
+    println("r1=" + r1.toString())
+    val r2 = testNonLocalPropagate(true)
+    println("r2=" + r2.toString())
+    val r3 = testNonLocalPropagate(false)
+    println("r3=" + r3.toString())
+    val r4 = withCrossAndNo({ 7 }, { x -> x * 3 })
+    println("r4=" + r4.toString())
+}

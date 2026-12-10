@@ -100,6 +100,9 @@ add_library(ykc STATIC
     ykc/frontend/typechecker.hpp
     ykc/frontend/typechecker.cpp
     ykc/frontend/typechecker_expr.cpp
+    ykc/frontend/typechecker_generics.cpp
+    ykc/frontend/hir_inliner.hpp
+    ykc/frontend/hir_inliner.cpp
     ykc/lowering/lir.hpp
     ykc/lowering/lowering.hpp
     ykc/lowering/lowering.cpp

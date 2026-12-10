@@ -52,11 +52,13 @@ std::string sanitizeIdent(const std::string& s) {
 }
 
 std::string cClassTag(const TypeTable& types, TypeId id) {
+    id = types.canonicalOf(id);
     const TypeInfo& ti = types.get(id);
     return "YkC_" + sanitizeIdent(ti.mangleName) + "_" + std::to_string(id);
 }
 
 std::string cAggregateTag(const TypeTable& types, TypeId id) {
+    id = types.canonicalOf(id);
     const TypeInfo& ti = types.get(id);
     if (ti.kind == TypeKind::Struct) {
         return "YkS_" + sanitizeIdent(ti.mangleName) + "_" + std::to_string(id);
@@ -114,6 +116,8 @@ std::string cTypeName(const TypeTable& types, TypeId id) {
         return cClassTag(types, id) + "*";
     case TypeKind::Function:
         return "YkClosure*";
+    case TypeKind::RawArray:
+        return "YkRawArray*";
     case TypeKind::Struct:
     case TypeKind::InlineArray:
     case TypeKind::Range:
@@ -390,7 +394,7 @@ C11EmitOutput emitC11(const LirModule& mod) {
     const auto& allTypes = mod.types.allTypes();
     for (TypeId tid = 1; tid < static_cast<TypeId>(allTypes.size()); ++tid) {
         const TypeInfo& ti = mod.types.get(tid);
-        if (ti.kind == TypeKind::Class) {
+        if (ti.kind == TypeKind::Class && ti.canonicalTypeId == INVALID_TYPE_ID) {
             std::string ctag = cClassTag(mod.types, tid);
             out << "typedef struct " << ctag << " " << ctag << ";\n";
         }
@@ -406,6 +410,9 @@ C11EmitOutput emitC11(const LirModule& mod) {
 
     for (TypeId tid : topoOrder) {
         const TypeInfo& ti = mod.types.get(tid);
+        if (ti.canonicalTypeId != INVALID_TYPE_ID) {
+            continue;
+        }
         std::string tag = cAggregateTag(mod.types, tid);
         if (ti.kind == TypeKind::Struct) {
             out << "typedef struct " << tag << " {\n";
@@ -524,7 +531,7 @@ C11EmitOutput emitC11(const LirModule& mod) {
     // 输出全部引用类（class / object / companion / 匿名对象）C 结构体定义
     for (TypeId tid = 1; tid < static_cast<TypeId>(allTypes.size()); ++tid) {
         const TypeInfo& ti = mod.types.get(tid);
-        if (ti.kind != TypeKind::Class) {
+        if (ti.kind != TypeKind::Class || ti.canonicalTypeId != INVALID_TYPE_ID) {
             continue;
         }
         std::string ctag = cClassTag(mod.types, tid);
@@ -574,7 +581,11 @@ C11EmitOutput emitC11(const LirModule& mod) {
     // 收集需要输出 YkTypeDesc 的值类型（供 Class/Global sub_fields 与 YkFrame::typed_roots 使用）
     std::vector<bool> needsValueTd(allTypes.size(), false);
     auto markValueTdRec = [&](auto& self, TypeId tid) -> void {
-        if (!mod.types.isValid(tid) || tid >= needsValueTd.size()) {
+        if (!mod.types.isValid(tid)) {
+            return;
+        }
+        tid = mod.types.canonicalOf(tid);
+        if (tid >= needsValueTd.size()) {
             return;
         }
         const TypeInfo& ti = mod.types.get(tid);
@@ -603,6 +614,10 @@ C11EmitOutput emitC11(const LirModule& mod) {
             for (const auto& sf : ti.subFields) {
                 markValueTdRec(markValueTdRec, sf.type);
             }
+        } else if (ti.kind == TypeKind::RawArray) {
+            if (mod.types.isValid(ti.elemType) && mod.types.get(ti.elemType).hasRefs) {
+                markValueTdRec(markValueTdRec, ti.elemType);
+            }
         }
     }
     for (const auto& g : mod.globals) {
@@ -629,7 +644,7 @@ C11EmitOutput emitC11(const LirModule& mod) {
         if (mod.types.isReference(tid)) {
             return "&ykc_td_ref_slot";
         }
-        return "&ykc_td_" + std::to_string(tid);
+        return "&ykc_td_" + std::to_string(mod.types.canonicalOf(tid));
     };
 
     out << "static const YkTypeDesc ykc_td_ref_slot = { 0ULL, \"AnyRef\", YK_TYPE_ANYREF, (uint32_t)sizeof(void*), (uint32_t)_Alignof(void*), 0u, NULL, 0u, 0u, 0u, NULL, NULL, 0u, NULL, NULL, 0u, NULL, 0u, 0u, 0u, NULL, 0u, NULL };\n\n";
@@ -716,6 +731,19 @@ C11EmitOutput emitC11(const LirModule& mod) {
             << (ti.kind == TypeKind::Enum && ti.isPayloadEnum && !ti.enumVariants.empty() ? ("ykc_ev_tbl_" + std::to_string(tid)) : "NULL") << " };\n\n";
     }
 
+    // 输出 RawArray 类型描述符（含元素 stride、对齐与精确 GC 扫描 elem_desc）
+    for (TypeId tid = 1; tid < static_cast<TypeId>(allTypes.size()); ++tid) {
+        const TypeInfo& ti = mod.types.get(tid);
+        if (ti.kind != TypeKind::RawArray) {
+            continue;
+        }
+        std::string elemTdExpr = (mod.types.isValid(ti.elemType) && mod.types.get(ti.elemType).hasRefs) ? tdRefExpr(ti.elemType) : "NULL";
+        out << "static const YkTypeDesc ykc_raw_arr_td_" << tid << " = { "
+            << "0x" << std::hex << ti.typeHash << std::dec << "ULL, "
+            << "\"" << escapeCString(ti.name) << "\", YK_TYPE_RAW_ARRAY, 8u, 8u, 0u, NULL, 24u, " << ti.heapAlign << "u, 0u, NULL, NULL, 0u, NULL, NULL, 0u, NULL, 0u, " << ti.elemStride << "u, 0u, " << elemTdExpr << ", 0u, NULL };\n";
+    }
+    out << "\n";
+
     // 收集所有需要虚分派包装的函数并输出前置声明
     std::vector<uint32_t> vwrapFuncOrder;
     std::unordered_map<uint32_t, bool> vwrapFuncSeen;
@@ -750,7 +778,7 @@ C11EmitOutput emitC11(const LirModule& mod) {
     // 为所有引用类输出 YkTypeDesc（含固定 3 槽 base_vtable 与 itable）
     for (TypeId tid = 1; tid < static_cast<TypeId>(allTypes.size()); ++tid) {
         const TypeInfo& ti = mod.types.get(tid);
-        if (ti.kind != TypeKind::Class) {
+        if (ti.kind != TypeKind::Class || ti.canonicalTypeId != INVALID_TYPE_ID) {
             continue;
         }
         std::string ctag = cClassTag(mod.types, tid);
@@ -836,7 +864,7 @@ C11EmitOutput emitC11(const LirModule& mod) {
         }
         out << "static const YkTypeDesc ykc_td_" << tid << " = { "
             << "0x" << std::hex << ti.typeHash << std::dec << "ULL, "
-            << "\"" << escapeCString(ti.name) << "\", "
+            << "\"" << escapeCString(mod.types.runtimeNameOf(tid)) << "\", "
             << "YK_TYPE_CLASS, "
             << "(uint32_t)sizeof(void*), "
             << "(uint32_t)_Alignof(void*), " << ti.heapRefOffsets.size() << "u, " << (!ti.heapRefOffsets.empty() ? ("ykc_cls_refs_" + std::to_string(tid)) : "NULL") << ", "
@@ -1210,7 +1238,11 @@ C11EmitOutput emitC11(const LirModule& mod) {
                     }
                     break;
                 case LirOp::Copy:
-                    out << "    " << localValExpr(inst.dst) << " = " << localValExpr(inst.lhs) << ";\n";
+                    if (mod.types.isReference(fn.locals[inst.dst].type) && mod.types.isReference(fn.locals[inst.lhs].type) && cTypeName(mod.types, fn.locals[inst.dst].type) != cTypeName(mod.types, fn.locals[inst.lhs].type)) {
+                        out << "    " << localValExpr(inst.dst) << " = (" << cTypeName(mod.types, fn.locals[inst.dst].type) << ")(" << localValExpr(inst.lhs) << ");\n";
+                    } else {
+                        out << "    " << localValExpr(inst.dst) << " = " << localValExpr(inst.lhs) << ";\n";
+                    }
                     break;
                 case LirOp::LoadGlobal:
                     out << "    ykc_l" << inst.dst << " = ykc_g->g_" << inst.targetId << ";\n";
@@ -1451,8 +1483,10 @@ C11EmitOutput emitC11(const LirModule& mod) {
                     if (totalRootSlots > 0) {
                         emitSyncRoots();
                     }
-                    std::string ctag = cClassTag(mod.types, inst.type);
-                    out << "    ykc_l" << inst.dst << " = (" << ctag << "*)yk_alloc(ykc_sp, &ykc_td_" << inst.type << ", sizeof(" << ctag << "));\n";
+                    TypeId canonTid = mod.types.canonicalOf(inst.type);
+                    std::string ctag = cClassTag(mod.types, canonTid);
+                    out << "    ykc_frame.line = " << static_cast<int32_t>(useLine) << ";\n";
+                    out << "    ykc_l" << inst.dst << " = (" << ctag << "*)yk_alloc(ykc_sp, &ykc_td_" << canonTid << ", sizeof(" << ctag << "));\n";
                     break;
                 }
                 case LirOp::ClassFieldGet:
@@ -1542,6 +1576,41 @@ C11EmitOutput emitC11(const LirModule& mod) {
                     break;
                 case LirOp::ArraySet:
                     out << "    " << localPtrExpr(inst.lhs) << "->data[" << localValExpr(inst.rhs) << "] = " << localValExpr(inst.args[0]) << ";\n";
+                    break;
+                case LirOp::RawArrayNew:
+                    out << "    ykc_frame.line = " << static_cast<int32_t>(useLine) << ";\n";
+                    out << "    ykc_l" << inst.dst << " = yk_raw_array_new(ykc_sp, &ykc_raw_arr_td_" << inst.type << ", " << localValExpr(inst.lhs) << ");\n";
+                    break;
+                case LirOp::RawArrayLen:
+                    out << "    ykc_l" << inst.dst << " = yk_raw_array_len(" << localValExpr(inst.lhs) << ");\n";
+                    break;
+                case LirOp::RawArrayGet: {
+                    out << "    ykc_frame.line = " << static_cast<int32_t>(useLine) << ";\n";
+                    out << "    { YkRawArray* ykc_ra = " << localValExpr(inst.lhs) << "; int32_t ykc_ri = " << localValExpr(inst.rhs) << "; ";
+                    out << "if (ykc_ra == NULL) { yk_panic(ykc_sp, \"null raw array dereference\"); } ";
+                    out << "if (ykc_ri < 0 || (uint32_t)ykc_ri >= ykc_ra->length) { yk_panic(ykc_sp, \"RawArray index out of bounds\"); } ";
+                    if (inst.type == mod.types.unitType()) {
+                        out << "ykc_l" << inst.dst << " = 0; }\n";
+                    } else {
+                        out << "ykc_l" << inst.dst << " = ((" << cTypeName(mod.types, inst.type) << "*)((uint8_t*)ykc_ra + ykc_ra->data_offset))[ykc_ri]; }\n";
+                    }
+                    break;
+                }
+                case LirOp::RawArraySet: {
+                    out << "    ykc_frame.line = " << static_cast<int32_t>(useLine) << ";\n";
+                    out << "    { YkRawArray* ykc_ra = " << localValExpr(inst.lhs) << "; int32_t ykc_ri = " << localValExpr(inst.rhs) << "; ";
+                    out << "if (ykc_ra == NULL) { yk_panic(ykc_sp, \"null raw array dereference\"); } ";
+                    out << "if (ykc_ri < 0 || (uint32_t)ykc_ri >= ykc_ra->length) { yk_panic(ykc_sp, \"RawArray index out of bounds\"); } ";
+                    if (inst.srcType != mod.types.unitType()) {
+                        out << "((" << cTypeName(mod.types, inst.srcType) << "*)((uint8_t*)ykc_ra + ykc_ra->data_offset))[ykc_ri] = " << localValExpr(inst.args[0]) << "; ";
+                    }
+                    out << "}\n";
+                    break;
+                }
+                case LirOp::RawArrayCopy:
+                    out << "    ykc_frame.line = " << static_cast<int32_t>(useLine) << ";\n";
+                    out << "    yk_raw_array_copy(ykc_sp, " << localValExpr(inst.args[0]) << ", " << localValExpr(inst.args[1]) << ", " << localValExpr(inst.args[2]) << ", " << localValExpr(inst.args[3]) << ", "
+                        << localValExpr(inst.args[4]) << ");\n";
                     break;
                 case LirOp::RangeMake:
                     out << "    ykc_l" << inst.dst << " = ykrt_c_range_make_" << cAggregateTag(mod.types, inst.type) << "(" << localValExpr(inst.lhs) << ", " << localValExpr(inst.rhs) << ", " << static_cast<unsigned>(inst.immSubKind)

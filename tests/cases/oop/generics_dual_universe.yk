@@ -1,0 +1,107 @@
+interface Named {
+    fun label(): String
+}
+
+interface Printable {
+    fun render(): String
+}
+
+interface MyList<T> {
+    fun getAt(i: Int): T
+}
+
+class SingleList<T>(val elem: T) : MyList<T> {
+    override fun getAt(i: Int): T = elem
+}
+
+struct Vec2(var x: Int, var y: Int) : Named {
+    override fun label(): String = "Vec2(" + x.toString() + "," + y.toString() + ")"
+}
+
+class Tag(val text: String) : Named, Printable {
+    override fun label(): String = text
+    override fun render(): String = "[" + text + "]"
+}
+
+struct Pair<A, B>(val first: A, val second: B)
+
+typealias StrPair<V> = Pair<String, V>
+
+class Holder<T>(val value: T) {
+    fun describe(): String = "H:" + value.toString()
+}
+
+enum Maybe<T> {
+    Some(value: T),
+    None
+}
+
+fun <T : AnyValue> wrapValue(x: T): Boxed<T> = Boxed(x)
+
+fun <T> formatBoth(x: T): String where T : Named, T : Printable {
+    return x.label() + "=" + x.render()
+}
+
+fun <T : AnyRef> isInstanceOf(x: AnyRef): Boolean = x is T
+
+fun <U : AnyRef> outerCheck(x: AnyRef): Boolean = isInstanceOf<U>(x)
+
+inline fun <T> T.myAlso(block: (T) -> Unit): T {
+    block(this)
+    return this
+}
+
+inline fun <T, R> T.myLet(block: (T) -> R): R = block(this)
+
+fun main() {
+    // 1. 值类型特化 + typealias
+    val p: StrPair<Vec2> = Pair("pt", Vec2(3, 4))
+    println(p.first + ":" + p.second.label())
+
+    // 2. 引用类型共享 + 可空安全 toString
+    val hs = Holder<String>("hello")
+    val hn = Holder<String?>(null)
+    val ht = Holder(Tag("ok"))
+    println(hs.describe() + "|" + hn.describe() + "|" + ht.value.render())
+
+    // 3. where 多约束
+    println(formatBoth(Tag("dual")))
+
+    // 4. is T 向上传递自动特化
+    val aTag: AnyRef = Tag("t1")
+    val aStr: AnyRef = "abc"
+    println(outerCheck<Tag>(aTag).toString() + "," + outerCheck<Tag>(aStr).toString() + "," + outerCheck<String>(aStr).toString())
+
+    // 5. 泛型接口静态推导 is
+    val ml: MyList<Tag> = SingleList(Tag("sl"))
+    if (ml is SingleList<Tag>) {
+        println("sl=" + ml.elem.label())
+    }
+
+    // 6. Boxed / toAny / 精确值类型 is
+    val b1: AnyRef = wrapValue(42).toAny()
+    val b2: AnyRef = 99L.toAny()
+    val b3: AnyRef = "raw".toAny()
+    println((b1 is Boxed<Int>).toString() + "," + (b1 is Boxed<Long>).toString() + "," + (b2 is Boxed<Long>).toString() + "," + (b3 is String).toString())
+    if (b1 is Boxed<Int>) {
+        println("unboxed=" + b1.value.toString())
+    }
+
+    // 7. 构造器引用 ::Vec2 / ::Boxed 与枚举变体引用 Maybe::Some / ::Some
+    val mkVec: (Int, Int) -> Vec2 = ::Vec2
+    val mkBox: (Int) -> Boxed<Int> = ::Boxed
+    val mkSome1: (Int) -> Maybe<Int> = Maybe::Some
+    val mkSome2: (String) -> Maybe<String> = ::Some
+    val v = mkVec(5, 6)
+    val bx = mkBox(77)
+    val m1 = mkSome1(11)
+    val m2 = mkSome2("hi")
+    val m1s = if (m1 is Some) m1.value.toString() else "none"
+    val m2s = if (m2 is Some) m2.value else "none"
+    println(v.label() + "|" + bx.value.toString() + "|" + m1s + "|" + m2s)
+
+    // 8. 泛型 inline 扩展函数 myAlso / myLet
+    var log = ""
+    val res = 10.myAlso { log = "saw:" + it.toString() }.myLet { it * 2 + 5 }
+    println(log + "->" + res.toString())
+}

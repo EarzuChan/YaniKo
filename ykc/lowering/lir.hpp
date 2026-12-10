@@ -95,7 +95,12 @@ enum class LirOp : uint8_t {
     PanicCastNull,
     PanicLateinit,
     ClosureNew,
-    CallClosure
+    CallClosure,
+    RawArrayNew,
+    RawArrayLen,
+    RawArrayGet,
+    RawArraySet,
+    RawArrayCopy
 };
 
 struct LirInst {

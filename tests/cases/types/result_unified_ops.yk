@@ -1,0 +1,67 @@
+enum Result<T, E> {
+    Ok(value: T),
+    Err(error: E)
+}
+
+struct User(val name: String, val age: Int) {
+    fun checkAdult(): Result<Int, String> {
+        if (age >= 18) {
+            return Result.Ok(age)
+        }
+        return Result.Err("minor:" + name)
+    }
+}
+
+fun parsePositive(n: Int): Result<Int, String> {
+    if (n > 0) {
+        return Ok(n * 10)
+    }
+    return Err("bad:" + n.toString())
+}
+
+inline fun forEach3(action: (Int) -> Unit) {
+    defer { println("loop_defer") }
+    var i = 1
+    while (i <= 3) {
+        action(i)
+        i++
+    }
+}
+
+fun sumWithNonLocalProp(failAt: Int): Result<Int, String> {
+    defer { println("host_defer") }
+    var total = 0
+    forEach3 { idx ->
+        val r: Result<Int, String> = if (idx == failAt) Err("boom_" + idx.toString()) else Ok(idx * 100)
+        total += r?
+    }
+    return Ok(total)
+}
+
+fun main() {
+    // 1. ?. 链式成员访问与自动扁平化（不套娃）
+    val u1: Result<User, String> = Ok(User("Alice", 25))
+    val u2: Result<User, String> = Ok(User("Bob", 12))
+    val u3: Result<User, String> = Err("missing")
+
+    val n1: Result<String, String> = u1?.name
+    val n3: Result<String, String> = u3?.name
+    val a1: Result<Int, String> = u1?.checkAdult()
+    val a2: Result<Int, String> = u2?.checkAdult()
+    val a3: Result<Int, String> = u3?.checkAdult()
+
+    println("n1=" + (n1 ?: "none") + ",n3=" + (n3 ?: "none"))
+    println("a1=" + (a1!!).toString() + ",a2=" + (a2 ?: -1).toString() + ",a3=" + (a3 ?: -2).toString())
+
+    // 2. 局部 ? 传播与 inline 非局部 ? 传播 + defer
+    val p1 = parsePositive(3)
+    val p2 = parsePositive(-5)
+    println("p1=" + (p1 ?: 0).toString() + ",p2=" + (p2 ?: -9).toString())
+
+    val sOk = sumWithNonLocalProp(99)
+    val sErr = sumWithNonLocalProp(2)
+    println("sOk=" + (sOk!!).toString())
+    if (sErr is Err) {
+        println("sErr=" + sErr.error)
+    }
+}

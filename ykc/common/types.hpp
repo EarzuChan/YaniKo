@@ -47,7 +47,8 @@ enum class TypeKind : uint8_t {
     Enum,
     Nullable,
     NullableNothing,
-    Function
+    Function,
+    RawArray
 };
 
 struct GcSubFieldInfo {
@@ -95,8 +96,14 @@ struct TypeInfo {
     TypeId id = INVALID_TYPE_ID;
     TypeKind kind = TypeKind::Invalid;
     std::string name;
+    std::string runtimeName;
     std::string mangleName;
     uint64_t typeHash = 0;
+    // 泛型实例元数据（B3-5 共享/特化）
+    std::string genericBaseName;
+    std::vector<TypeId> genericDisplayArgs;
+    std::vector<bool> genericArgIsShared;
+    TypeId canonicalTypeId = INVALID_TYPE_ID;
     uint32_t size = 0;
     uint32_t align = 1;
     bool hasRefs = false;
@@ -213,6 +220,7 @@ public:
 
     TypeId lookupBuiltin(const std::string& name) const;
     TypeId internArray(TypeId elemType, uint32_t len);
+    TypeId internRawArray(TypeId elemType);
     TypeId internRange(TypeId elemType);
     TypeId internNullable(TypeId elemType);
     TypeId internFunction(const std::vector<TypeId>& paramTypes, TypeId returnType, bool isReceiverFunc = false);
@@ -221,6 +229,10 @@ public:
     TypeId reserveEnum(const std::string& displayName, const std::string& mangleName, bool isPayload, bool isLocal);
     void finalizeEnumLayout(TypeId enumId, std::vector<EnumVariantLayoutInfo> variants);
     TypeId reserveClass(const std::string& displayName, const std::string& mangleName, bool isData, bool isObject, bool isCompanion, bool isAnonymous, bool isLocal);
+    TypeId createSharedGenericView(TypeId canonicalId, const std::string& displayName, const std::string& genericBaseName, std::vector<TypeId> displayArgs, std::vector<bool> argIsShared);
+    void setGenericMetadata(TypeId id, std::string genericBaseName, std::string runtimeName, std::vector<TypeId> displayArgs, std::vector<bool> argIsShared);
+    TypeId canonicalOf(TypeId id) const;
+    const std::string& runtimeNameOf(TypeId id) const;
     void finalizeClassLayout(TypeId classId, std::vector<StructFieldInfo> fields);
     TypeId reserveInterface(const std::string& displayName, const std::string& mangleName, bool isSealed, bool isFun, bool isLocal);
     void setTypeInterfaces(TypeId typeId, std::vector<TypeId> interfaces);
@@ -262,6 +274,7 @@ private:
     std::vector<TypeInfo> m_types;
     std::unordered_map<std::string, TypeId> m_builtinsByName;
     std::unordered_map<uint64_t, TypeId> m_arrayCache;
+    std::unordered_map<TypeId, TypeId> m_rawArrayCache;
     std::unordered_map<TypeId, TypeId> m_rangeCache;
     std::unordered_map<TypeId, TypeId> m_nullableCache;
     std::unordered_map<std::string, TypeId> m_funcCache;

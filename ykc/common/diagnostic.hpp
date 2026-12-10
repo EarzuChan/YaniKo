@@ -51,6 +51,20 @@ public:
         return m_filePath;
     }
 
+    void truncate(size_t count) {
+        if (count >= m_items.size()) {
+            return;
+        }
+        m_items.resize(count);
+        m_hasErrors = false;
+        for (const auto& d : m_items) {
+            if (d.isError) {
+                m_hasErrors = true;
+                break;
+            }
+        }
+    }
+
 private:
     std::string m_filePath;
     std::vector<Diagnostic> m_items;

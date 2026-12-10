@@ -38,7 +38,8 @@ typedef enum YkTypeKind {
     YK_TYPE_ENUM = 21,
     YK_TYPE_ENUM_TAG = 22,
     YK_TYPE_NULLABLE_VALUE = 23,
-    YK_TYPE_CLOSURE = 24
+    YK_TYPE_CLOSURE = 24,
+    YK_TYPE_RAW_ARRAY = 25
 } YkTypeKind;
 
 /* 公共动态类型与根引用虚表槽位常量 */
@@ -219,6 +220,13 @@ struct YkClosure {
     void* vm_ctx;
 };
 
+/* 仅对 std 内部开放的动态连续 GC 数组对象头（元素区紧随 data_offset 之后按 elem_align 平铺） */
+typedef struct YkRawArray {
+    YkObjHeader header;
+    uint32_t length;
+    uint32_t data_offset;
+} YkRawArray;
+
 /* 原生模块映像（.ykn）装载握手时由 ykrt 注入的进程级运行时函数表 */
 typedef struct YkRuntimeApi {
     uint32_t abi_version;
@@ -239,6 +247,10 @@ typedef struct YkRuntimeApi {
     void (*panic)(YkSpace* space, const char* message);
 
     void* (*alloc)(YkSpace* space, const YkTypeDesc* type_desc, size_t size);
+    YkRawArray* (*raw_array_new)(YkSpace* space, const YkTypeDesc* type_desc, int32_t length);
+    int32_t (*raw_array_len)(const YkRawArray* arr);
+    void* (*raw_array_data)(YkRawArray* arr);
+    void (*raw_array_copy)(YkSpace* space, YkRawArray* dst, int32_t dst_off, const YkRawArray* src, int32_t src_off, int32_t count);
     YkNativeWrapper* (*native_wrapper_new)(YkSpace* space, void* native_ptr, YkFinalizerFn finalizer);
     void* (*native_wrapper_ptr)(const YkNativeWrapper* wrapper);
     YkString* (*string_concat)(YkSpace* space, const YkString* a, const YkString* b);
@@ -323,6 +335,10 @@ extern YkRuntimeApi ykc_rt;
 #define yk_string_len (ykc_rt.string_len)
 
 #define yk_alloc (ykc_rt.alloc)
+#define yk_raw_array_new (ykc_rt.raw_array_new)
+#define yk_raw_array_len (ykc_rt.raw_array_len)
+#define yk_raw_array_data (ykc_rt.raw_array_data)
+#define yk_raw_array_copy (ykc_rt.raw_array_copy)
 #define yk_native_wrapper_new (ykc_rt.native_wrapper_new)
 #define yk_native_wrapper_ptr (ykc_rt.native_wrapper_ptr)
 #define yk_string_concat (ykc_rt.string_concat)
@@ -430,6 +446,10 @@ static inline YK_AOT_NORETURN void ykc_rt_panic_lateinit(YkSpace* space, const c
 
 /* 堆分配、原生包装对象与字符串运行时支持接口 */
 void* yk_alloc(YkSpace* space, const YkTypeDesc* type_desc, size_t size);
+YkRawArray* yk_raw_array_new(YkSpace* space, const YkTypeDesc* type_desc, int32_t length);
+int32_t yk_raw_array_len(const YkRawArray* arr);
+void* yk_raw_array_data(YkRawArray* arr);
+void yk_raw_array_copy(YkSpace* space, YkRawArray* dst, int32_t dst_off, const YkRawArray* src, int32_t src_off, int32_t count);
 YkNativeWrapper* yk_native_wrapper_new(YkSpace* space, void* native_ptr, YkFinalizerFn finalizer);
 void* yk_native_wrapper_ptr(const YkNativeWrapper* wrapper);
 YkString* yk_string_concat(YkSpace* space, const YkString* a, const YkString* b);
