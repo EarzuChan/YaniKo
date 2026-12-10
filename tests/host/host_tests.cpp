@@ -1149,6 +1149,8 @@ fun getTag(): Int = isoTag()
         CHECK(yk_space_call(spB, "ext_iso_mod", "getTag", nullptr, &tagB) == YK_OK);
         CHECK(tagA == 101);
         CHECK(tagB == 202);
+        // @External 导入声明不作为模块导出函数暴露给宿主 yk_space_call（双模一致返回 YK_ERR_NOT_FOUND）
+        CHECK(yk_space_call(spA, "ext_iso_mod", "isoTag", nullptr, &tagA) == YK_ERR_NOT_FOUND);
 
         yk_space_destroy(spA);
         yk_space_destroy(spB);
@@ -1222,6 +1224,46 @@ fun verifyHeapAndClosureAlign(): Int {
         int32_t okRes = 0;
         CHECK(yk_space_call(sp, "align_host_mod", "verifyHeapAndClosureAlign", nullptr, &okRes) == YK_OK);
         CHECK(okRes == 1);
+        yk_space_destroy(sp);
+    }
+
+    // 3. VM 调用含 (S4096, Byte) 尾部填充参数组合的 AOT 闭包（验证参数帧尾部对齐填充尺寸与 AOT sizeof 一致）
+    {
+        const std::string aotCloSrc = R"(
+@Align(4096)
+struct S4096(var tag: Int)
+
+fun makeTailPaddedClosure(base: Int): (S4096, Byte) -> Int {
+    return { s, b -> base + s.tag + b.toInt() }
+}
+)";
+        const std::string vmCallerSrc = R"(
+@Align(4096)
+struct S4096(var tag: Int)
+
+fun invokeTailPaddedFromVm(cb: (S4096, Byte) -> Int): Int {
+    return cb(S4096(400), 22)
+}
+)";
+        std::filesystem::path aotCloYkn = buildInlineSourceToYkn(tmpDir, "aot_tail_pad_mod", aotCloSrc);
+        auto vmCallerBc = compileInlineSourceToBytecode("vm_tail_pad_caller", vmCallerSrc);
+
+        YkSpace* sp = yk_space_create();
+        CHECK(yk_space_register_std_natives(sp) == YK_OK);
+        CHECK(yk_space_load_module_file(sp, aotCloYkn.string().c_str(), nullptr, 0u) == YK_OK);
+        CHECK(yk_space_load_module(sp, vmCallerBc.data(), vmCallerBc.size(), nullptr, 0u) == YK_OK);
+
+        int32_t baseArg = 1000;
+        YkClosure* clo = nullptr;
+        CHECK(yk_space_call(sp, "aot_tail_pad_mod", "makeTailPaddedClosure", &baseArg, &clo) == YK_OK);
+        CHECK(clo != nullptr);
+        yk_root_add(sp, clo);
+
+        int32_t vmRes = 0;
+        CHECK(yk_space_call(sp, "vm_tail_pad_caller", "invokeTailPaddedFromVm", &clo, &vmRes) == YK_OK);
+        CHECK(vmRes == 1422);
+
+        yk_root_remove(sp, clo);
         yk_space_destroy(sp);
     }
 
