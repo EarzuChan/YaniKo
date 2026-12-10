@@ -70,28 +70,27 @@
 - 提供“每次分配都触发完整回收”的 GC 压力模式（如 `YK_GC_STRESS=1` 与 `yk_space_set_gc_stress`），全套双模用例在此模式下全部跑通，确保 AOT Shadow Stack 临时槽、VM 寄存器及模块常量表根登记无遗漏。
 - 深度递归测试用例只断言“足够深时触发 `panic` 且空间可续用”，不得依赖固定递归深度。
 - C++ 测试宿主中预编译的 AOT 函数与运行时解释加载的 `.ykb` 字节码函数可互相传递并高频调用彼此创建的闭包。
+- M2 关闭（M3 开启）时 `batch3` 封存，此后的新决策写入 `batch4`。
 
 ---
 
-## M3：原生模块映像与 `@Extern` 直接调用 C/Win32
+## M3：原生模块映像与 `@External` 直接调用 C/Win32
 
-目标：AOT 产物改为运行时可从文件或字节装载的原生模块映像；不写 C++ 胶水即可从 YaniKo 直接调用系统 DLL 导出函数，并接收原生回调。
+目标：AOT 产物改为运行时可从文件或字节装载的原生模块映像；不写 C++ 胶水即可从 YaniKo 直接调用系统或随附的外部 DLL 导出函数。
 
 范围：
 
-- 原生模块映像 `.ykn`（见 [B3-4](../adr/batch3/4：原生模块映像与空间导入表.md)、[B3-6](../adr/batch3/6：模块装载接口与映像去CRT.md)）：`link.exe` 产出无系统导入、无 CRT 初始化的 dll 格式映像，唯一导出 `yk_get_module_desc`，经运行时函数表调用 ykrt（`aot.h` 映像编译模式改写生成 C 的运行时调用；随 SDK 分发的 `ykimage_support.obj` 提供握手与 `memcpy` / `memset` 转发；`__chkstk` 从 `libcmt.lib` 静态链入；`fmod` 等数学函数经函数表；调试版产出 PDB）。
-- 装载：`runtime.h` 以 `yk_space_load_module`（从字节，按文件头区分 `.ykb` 与 `.ykn`）与 `yk_space_load_module_file`（从文件，`.ykn` 走系统 `LoadLibrary`）取代 `yk_register_module` 与 `yk_space_load_bytecode`，新增 `YK_ERR_DENIED`；ykrt-core 自带字节装载器（基址重定位、页属性、x64 / ARM64 展开表注册与装载期校验），同一映像进程内只映射一次。
-- 工具链：移除静态 `.lib`；`yani build` 产出 `.ykn` 并去掉 `--crt`；`yani run --aot` 与 `yani-host` 直接装载映像。
-- `@Extern` 声明：AOT 经模块的外部函数槽调用（ykrt 装载模块时解析目标并填入），`.yklib` 契约记录所需 DLL；解释器由 ykrt-vm 以纯 C 固定形状函数指针调用（x64 / ARM64 各自的参数规则）。
-- 支持标量、指针、`struct` 指针、小 `struct` 按值传递；`@Align` 布局控制。
-- 原生回调：AOT 直接生成 C 函数；解释器使用 ykrt-vm 预编译的蹦床池。
-- W 系 API 字符串自动转码（`wstr` 参数标记，调用期生成临时 UTF-16 缓冲）。
-- 按空间开关 `@Extern`（插件空间可只开放 `@Native`；不允许时，含 `@Extern` 的模块拒绝装载）。
+- 原生模块映像 `.ykn`（见 [B3-4](../adr/batch3/4：原生模块映像与空间导入表.md)、[B3-6](../adr/batch3/6：模块装载接口与映像去CRT.md)、[B4-1](../adr/batch4/1：空间外部能力、描述符魔数与模块装载模型.md)）：`link.exe` 产出无系统导入、无 CRT 初始化的 dll 格式映像，唯一导出 `yk_get_module_desc`（`YkModuleDesc` 首字段带魔数 `0x0D000721`），经运行时函数表调用 ykrt（`aot.h` 映像编译模式改写生成 C 的运行时调用；随 SDK 分发的 `ykimage_support.obj` 提供握手与 `memcpy` / `memset` 转发；`__chkstk` 从 `libcmt.lib` 静态链入；`fmod` 等数学函数经函数表；调试版产出 PDB）。
+- 装载与空间接口：`runtime.h` 以 `yk_space_load_module`（从字节，按头区分 `0D 00 07 21` `.ykb` 与 PE `.ykn`）与 `yk_space_load_module_file`（从文件，`.ykn` 走系统 `LoadLibraryW`）取代 `yk_register_module` 与 `yk_space_load_bytecode`，移除旧 TLS 接口（`yk_current_space` / `yk_space_enter` / `yk_space_leave`），新增 `YK_ERR_DENIED`；ykrt-core 自带字节装载器（基址重定位、页属性、x64 / ARM64 展开表注册与装载期校验），同一映像进程内只映射一次。
+- 工具链：移除静态 `.lib`；`yani build` 产出 `.ykn` 并去掉 `--crt`；`yani run --aot` 与 `yani-host` 直接经公开 `runtime.h` 装载映像。
+- `@External` 声明与互操作（见 [B4-2](../adr/batch4/2：@External直接互操作与原生回调后置.md)）：AOT 经模块的外部函数槽调用（ykrt-core 装载模块时解析目标并填入），解释器由 ykrt-vm 以纯 C 固定形状函数指针调用（x64 / ARM64 各自的参数规则）。
+- 支持外部兼容基础标量、`NInt` / `NUInt` 句柄与裸指针、`<= 16` 字节外部兼容 `struct` 按值传参/返回、`@Ptr`（只读指针，可空传 `NULL`）与 `@MutPtr`（可写左值指针写回）、`@WStr`（调用期临时 UTF-16LE 缓冲）与 `@CStr`（零拷贝 UTF-8 `const char*`）及返回路径 Win32 `LastError` 保护；`@Align(N)` 布局控制。
+- 按空间控制外部能力：空间默认禁用 `@External`（禁用时含 `@External` 的模块拒绝装载并返回 `YK_ERR_DENIED`，宿主经 `yk_space_set_external_enabled` 显式开启），支持按空间添加外部 DLL 搜索目录（`yk_space_add_external_search_dir`，走 `LoadLibraryExW` 目录隔离加载）。
 
 验收：
 
 - 同一 `.ykn` 从文件与从字节装载行为一致，全部双模用例通过；`panic` 回卷可穿过自装载的代码；多个空间共用同一映像且各自状态隔离；只链 `ykrt_core` 的纯 AOT 测试与 M2 的 AOT ↔ VM 闭包混跑测试（`host_tests`）改为装载映像后继续通过；启用 ACG 的测试进程中从字节装载返回 `YK_ERR_DENIED`、从文件装载正常；ARM64 映像交叉产出通过（实机验证待设备）。
-- 双模下通过 `@Extern` 调用 `user32` / `kernel32` 函数并拿到正确返回值；`EnumWindows` 一类回调 API 在双模下都能正确回调到 YaniKo Lambda。
+- 双模下通过 `@External` 调用 `user32` / `kernel32` 与空间自定义目录下的外部测试 C DLL（覆盖标量、`<= 16` 字节 `struct` 按值、`@Ptr` / `@MutPtr`、`@WStr` / `@CStr`、`@Align` 及 `GetLastError` 错误码保持）结果一致；默认未开启 `@External` 的空间拒绝装载含 `@External` 的模块。
 
 ---
 
@@ -105,7 +104,7 @@
 - 顶层与类/接口内部成员扩展函数、扩展属性（支持双接收器作用域解析）；`annotation class` 声明与内置 `@DslMarker`。
 - `inline` / `noinline` / `crossinline` 与内联 Lambda 的非局部返回、`@PublishedApi`；`interface`（含默认方法）、类委托（`by`）、属性委托（`by`）、运算符重载（白名单见 LANG.md）。
 - 真泛型（值类型实参特化、引用类型实参共享，需要运行时 T 时自动特化，见 [B3-5](../adr/batch3/5：泛型值类型特化与引用类型共享.md)；前置为把虚分派改为编译期槽位下标与接口方法表；支持接口约束与 `AnyRef` / `AnyValue` 约束、`Box`、`toAny()`）及 `std/` 核心：`Result<T, E>`（与 `T?` 共用 `?.` / `?:` / `!!` / 后缀 `?`）、`Pair`、Kotlin 式集合（`List` / `MutableList` / `ArrayList`、`Map` / `MutableMap` / `HashMap`、`Set`，以及 `listOf` / `mutableListOf` / `mapOf` 等）、迭代器协议（`listOf` / `mapOf` / `setOf` / `mutableMapOf` 等按插入顺序遍历，`HashMap` / `HashSet` 顺序不保证）、作用域函数（`let` / `apply` / `also` / `run` / `with`）与 `use { }`；并由标准库泛型 `<T> fun print(x: T)` / `println(x: T)` 替代编译器前端 `TypeChecker::checkBuiltinPrint` 的按名字特判。
-- 基于 `yani.toml` 的多文件模块、`namespace` / `import`、可见性检查与本地源码依赖联合编译；跨模块经按空间导入表链接（导入方生成同签名转接函数、导出方提供原生入口与参数帧封包、装载时校验契约指纹），AOT 与字节码模块可任意互相依赖（见 [B3-4](../adr/batch3/4：原生模块映像与空间导入表.md)）。
+- 基于 `yani.toml` 的多文件模块（依赖仅分默认私有与 `public = true` 透出公开签名，产物不合并打入依赖模块）、`namespace` / `import`、可见性检查与本地源码依赖联合编译；宿主按依赖拓扑序立马装载初始化，跨模块经按空间导入表链接（导入方生成同签名转接函数、导出方提供原生入口与参数帧封包、装载时校验契约指纹），AOT 与字节码模块可任意互相依赖（见 [B3-4](../adr/batch3/4：原生模块映像与空间导入表.md)、[B4-1](../adr/batch4/1：空间外部能力、描述符魔数与模块装载模型.md)）。
 
 验收：
 
@@ -138,7 +137,8 @@
 范围：
 
 - 整理稳定的对外接口：`runtime.h`（空间、模块装载、原生函数注册、`panic` 拦截与 `panic_hook`、空间间值拷贝）、`compiler.h`（进程内内存源码编译）、`dev.h`。
-- ykrt-vm 的字节码模块热替换机制：在安全点更新函数字节码，不销毁既有 GC 堆与顶层变量，已存闭包与经导入表调用它的 AOT 代码自动路由至新实现。
+- 原生回调互操作（见 [B4-2](../adr/batch4/2：@External直接互操作与原生回调后置.md)）：由 `ykrt-core` 提供双模共用的空间绑定蹦床槽（绑定 `(YkSpace*, YkClosure*)` 并维护 GC 根），语言层提供显式可关闭的回调句柄（配合 `defer` / `use` 管理生命周期），覆盖同步与长期异步 C/Win32 回调。
+- ykrt-vm 的字节码模块热替换机制：仅暴露安全点接收新 `.ykb` 字节替换函数的接口，不销毁既有 GC 堆与顶层变量，已存闭包与经导入表调用它的 AOT 代码自动路由至新实现。
 - ykdev 热更新编排：可选文件监视、后台重编译、新旧类型对比判定（布局或签名变化时拒绝并要求冷重启，规则见 LANG.md）、`yk_dev_poll()` 安全点应用；`yani run --watch`。
 - `.ykb` 文件头版本号与加载期结构校验。
 - `.yklib` 预编译契约包打包（`yani pack`）与引用消费（序列化泛型 HIR + `.ykb` + 每架构 `.ykn` + ABI 版本与契约指纹校验）。
@@ -148,6 +148,7 @@
 - C++ 嵌入宿主模拟测试：用 `dev.h` 加载初始 `.yk` 脚本建立堆状态与回调闭包 -> 修改源码后由 ykdev 后台重编译并在安全点热替换 -> 既有状态零丢失且再次触发闭包时执行新版逻辑；改动 `struct` 布局的热替换被拒绝且宿主状态不受影响。
 - `yani run --watch` 保存源码后自动热替换。
 - 第三方测试库打包为 `.yklib`（含泛型容器、`inline` 函数与普通函数）后移走源码，下游工程引入该 `.yklib` 在解释模式与 AOT 模式下均能正常实例化泛型、内联并链接运行；ABI 版本或契约指纹不匹配的 `.yklib` / `.ykn`、大版本不匹配的 `.ykb` 被明确拒绝。
+- `EnumWindows` 等带回调的 Win32 / C API 在解释执行与 `.ykn` AOT 下均能正确回调至 YaniKo 闭包，关闭回调句柄后蹦床槽位与闭包 GC 根按期释放。
 
 ---
 
@@ -185,7 +186,7 @@
 
 ## 原生 COM / C++ 虚表互操作语法糖
 
-在 `@Extern` 基础上直接支持声明 `@ComInterface("IID-...")`，编译器自动按 `IUnknown` 虚表布局生成方法调用与引用计数包装，方便免 C++ 胶水直调 Win32 COM / DirectX / WebView2 接口。
+在 `@External` 基础上直接支持声明 `@ComInterface("IID-...")`，编译器自动按 `IUnknown` 虚表布局生成方法调用与引用计数包装，方便免 C++ 胶水直调 Win32 COM / DirectX / WebView2 接口。
 
 ## 语言级异步或协程支持
 
