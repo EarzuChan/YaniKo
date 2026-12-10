@@ -199,6 +199,7 @@ static int validate_function(const YkVmFunction* fn, const YkVmModule* mod, char
         case YK_OP_STR_LEN:
         case YK_OP_STR_HASH:
         case YK_OP_STR_TRIM_INDENT:
+        case YK_OP_RAW_ARRAY_LEN:
         case YK_OP_FMT_SCALAR:
         case YK_OP_HASH_SCALAR:
         case YK_OP_RANGE_FIELD:
@@ -249,6 +250,8 @@ static int validate_function(const YkVmFunction* fn, const YkVmModule* mod, char
         case YK_OP_ANY_EQ:
         case YK_OP_ARRAY_GET:
         case YK_OP_ARRAY_SET:
+        case YK_OP_RAW_ARRAY_GET:
+        case YK_OP_RAW_ARRAY_SET:
         case YK_OP_RANGE_MAKE:
         case YK_OP_RANGE_STEP:
         case YK_OP_RANGE_CONTAINS:
@@ -328,6 +331,20 @@ static int validate_function(const YkVmFunction* fn, const YkVmModule* mod, char
         case YK_OP_CLOSURE_NEW: {
             if (a >= fn->reg_count || (yk_insn_subop(insn) != 0u && b >= fn->reg_count) || c >= mod->func_count) {
                 snprintf(err, err_cap, "invalid bytecode: closure_new operand out of range");
+                return 0;
+            }
+            break;
+        }
+        case YK_OP_RAW_ARRAY_NEW: {
+            if (a >= fn->reg_count || b >= fn->reg_count || c >= mod->type_count) {
+                snprintf(err, err_cap, "invalid bytecode: raw_array_new operand out of range");
+                return 0;
+            }
+            break;
+        }
+        case YK_OP_RAW_ARRAY_COPY: {
+            if ((uint32_t)a + 5u > fn->reg_count) {
+                snprintf(err, err_cap, "invalid bytecode: raw_array_copy register window out of range");
                 return 0;
             }
             break;

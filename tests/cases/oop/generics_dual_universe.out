@@ -1,0 +1,9 @@
+pt:Vec2(3,4)
+H:hello|H:null|[ok]
+dual=[dual]
+true,false,true
+sl=sl
+true,false,true,true
+unboxed=42
+Vec2(5,6)|77|11|hi
+saw:10->25

@@ -1,0 +1,7 @@
+class Holder<T>(val v: T)
+
+fun main() {
+    val a: AnyRef = Holder<String>("abc")
+    val b = a as Boxed<Int>
+    println(b.value)
+}

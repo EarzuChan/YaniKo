@@ -28,6 +28,15 @@ private:
         std::vector<const HirExpr*> activeDefers;
     };
 
+    struct InlineBlockTarget {
+        uint32_t blockId = 0;
+        uint32_t resultLocal = INVALID_LIR_ID;
+        uint32_t exitBlock = INVALID_LIR_ID;
+        size_t deferScopeIndex = 0;
+        TypeId resultType = INVALID_TYPE_ID;
+        bool reachedExit = false;
+    };
+
     struct ResolvedLValue {
         HirLValue::RootKind rootKind = HirLValue::RootKind::Local;
         uint32_t rootId = 0;
@@ -107,6 +116,7 @@ private:
     uint32_t m_numBaseLirFuncs = 0;
     std::vector<LoopTargets> m_loopStack;
     std::vector<DeferScope> m_deferStack;
+    std::vector<InlineBlockTarget> m_inlineBlockStack;
 
     // 局部函数提升映射
     std::vector<LirFunction> m_liftedFuncs;

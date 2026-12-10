@@ -66,6 +66,7 @@ private:
         bool isConst = false;
         bool isLateinit = false;
         AstVisibility visibility = AstVisibility::Internal;
+        bool isPublishedApi = false;
         TypeId type = INVALID_TYPE_ID;
         bool initialized = false;
         bool checking = false;
@@ -205,6 +206,11 @@ private:
         bool isOverride = false;
         bool isOperator = false;
         bool isInfix = false;
+        bool isInline = false;
+        bool isPublishedApi = false;
+        std::vector<bool> paramIsNoinline;
+        std::vector<bool> paramIsCrossinline;
+        std::unordered_map<uint32_t, std::vector<TypeId>> paramInterfaceBounds;
         bool isStructMethod = false;
         bool isClassMethod = false;
         bool isExtension = false;
@@ -277,6 +283,7 @@ private:
         std::string sourceFile;
         AstTypeDeclKind declKind = AstTypeDeclKind::Struct;
         AstVisibility visibility = AstVisibility::Internal;
+        bool isPublishedApi = false;
         bool isData = false;
         bool hasPrimaryCtor = false;
         bool isSingleton = false;
@@ -315,6 +322,12 @@ private:
         std::vector<TypeId> dslMarkers;
         std::unordered_map<std::string, std::vector<uint32_t>> memberExtFuncs;
         std::unordered_map<std::string, std::vector<ExtensionPropMeta>> memberExtProps;
+        // 泛型共享视图：记录逻辑字段类型与逻辑方法返回类型，物理实现指向 canonicalTypeId
+        std::unordered_map<std::string, TypeId> logicalFieldTypes;
+        std::unordered_map<uint32_t, TypeId> logicalMethodRetTypes;
+        std::unordered_map<uint32_t, std::vector<TypeId>> logicalMethodParamTypes;
+        std::unordered_map<uint32_t, std::vector<TypeId>> logicalEnumVariantFieldTypes;
+        std::unordered_map<std::string, TypeId> typeParamBindings;
     };
 
     struct InterfaceMethodSig {
@@ -351,6 +364,35 @@ private:
         TypeId resolvedType = INVALID_TYPE_ID;
         bool resolved = false;
         bool resolving = false;
+    };
+
+    struct GenericTypeTemplate {
+        std::string name;
+        std::string sourceFile;
+        const AstTypeDecl* astDecl = nullptr;
+        std::vector<bool> paramNeedsRuntimeType;
+    };
+
+    struct GenericFuncTemplate {
+        std::string name;
+        std::string sourceFile;
+        const AstFuncDecl* astDecl = nullptr;
+        bool isExtension = false;
+        std::vector<bool> paramNeedsRuntimeType;
+    };
+
+    struct GenericTypeArgScope {
+        std::unordered_map<std::string, TypeId> bindings;
+    };
+
+    struct PendingGenericTypeBody {
+        TypeId typeId = INVALID_TYPE_ID;
+        std::unordered_map<std::string, TypeId> typeParamBindings;
+    };
+
+    struct PendingGenericFuncBody {
+        uint32_t funcId = INVALID_LIR_ID;
+        std::unordered_map<std::string, TypeId> typeParamBindings;
     };
 
     struct OperatorMatch {
@@ -390,6 +432,7 @@ private:
         const AstTypeDecl* astDecl = nullptr;
         std::string sourceFile;
         AstVisibility visibility = AstVisibility::Internal;
+        bool isPublishedApi = false;
         bool isSealed = false;
         bool isFunInterface = false;
         bool resolved = false;
@@ -448,6 +491,9 @@ private:
         std::string label;
         bool hasExpectedReturn = false;
         TypeId expectedReturnType = INVALID_TYPE_ID;
+        bool isInlineLambda = false;
+        bool isCrossinline = false;
+        TypeId outerReturnType = INVALID_TYPE_ID;
         uint32_t nextLocalId = 1;
         std::vector<ActiveLambdaCapture> captures;
         std::unordered_map<uint64_t, uint32_t> outerKeyToFieldIdx;
@@ -520,6 +566,8 @@ private:
         bool activePropHasBackingField = false;
         uint32_t ctorSelfLocalId = INVALID_LIR_ID;
         bool inGlobalInit = false;
+        bool inPublicInline = false;
+        std::unordered_map<uint32_t, std::vector<TypeId>> paramInterfaceBounds;
         std::vector<ActiveLocalFuncCtx> activeLocalFuncs;
         std::vector<ActiveLocalTypeCtx> activeLocalTypes;
         std::vector<ActiveLambdaCtx> activeLambdas;
@@ -554,6 +602,24 @@ private:
     OperatorMatch lookupOperatorMethod(TypeId recvType, const std::string& opName, const std::vector<TypeId>& argTypes, bool allowMutating = false);
     OperatorMatch lookupInfixMethod(TypeId recvType, const std::string& infixName, TypeId rhsType);
     TypeId resolveTypeAlias(const std::string& name, const SourceLoc& useLoc, const std::string& file);
+    TypeId resolveGenericTypeAlias(const std::string& name, const std::vector<AstTypeName>& rawTypeArgs, const SourceLoc& useLoc, const std::string& file);
+    void analyzeGenericRuntimeTypeUsage();
+    bool checkNotMaterializedNullableNothing(TypeId t, const SourceLoc& loc, const std::string& file, const char* context);
+    bool checkTypeParamConstraints(const std::vector<AstTypeParam>& tps, const std::vector<AstWhereConstraint>& wheres, const std::vector<TypeId>& args, const SourceLoc& loc, const std::string& file);
+    TypeId instantiateGenericType(const std::string& baseName, const std::vector<TypeId>& rawArgs, const SourceLoc& loc, const std::string& file);
+    void drainPendingGenericInstantiations(HirModule& mod);
+    void unifyTypeName(const AstTypeName& pattern, TypeId concrete, const std::unordered_set<std::string>& paramSet, std::unordered_map<std::string, TypeId>& inferred);
+    bool tryInferGenericArgs(const std::vector<AstTypeParam>& tps, const AstTypeName* receiverAst, TypeId actualRecvType, const std::vector<AstParam>& params, const std::vector<TypeId>& argTypes, const AstTypeName* retAst,
+                             TypeId expectedRetType, const std::vector<TypeId>& explicitArgs, std::vector<TypeId>& outArgs);
+    uint32_t instantiateGenericFunc(const GenericFuncTemplate& tmpl, size_t tmplId, const std::vector<TypeId>& rawArgs, const SourceLoc& loc, bool& outUsedSharing, TypeId& outLogicalRetType, std::vector<TypeId>& outLogicalParamTypes);
+    std::unique_ptr<HirExpr> tryResolveGenericFuncCall(const AstExpr& expr, const std::string& name, const std::vector<AstCallArgView>& argViews, TypeId expectedType);
+    std::unique_ptr<HirExpr> tryResolveGenericExtCall(const AstExpr& expr, std::unique_ptr<HirExpr>& recv, const std::string& mName, const std::vector<AstCallArgView>& argViews, const AstExpr* rawRecvAst, TypeId expectedType);
+    std::unique_ptr<HirExpr> tryResolveGenericTypeCtorCall(const AstExpr& expr, const std::string& typeName, const std::vector<AstCallArgView>& argViews, TypeId expectedType);
+    std::unique_ptr<HirExpr> tryResolveGenericEnumVariantCall(const AstExpr& expr, const std::string& enumName, const std::string& varName, const std::vector<AstCallArgView>& argViews, TypeId expectedType);
+    bool canInferSharedGenericTargetFromStatic(TypeId lhsType, TypeId targetType) const;
+    bool extractResultTypes(TypeId tid, TypeId& outOkType, TypeId& outErrType) const;
+    TypeId ensureBoxedClass(TypeId valueType, const SourceLoc& loc);
+    std::unique_ptr<HirExpr> wrapUncheckedRefCastIfNeeded(std::unique_ptr<HirExpr> expr, TypeId targetType);
     std::vector<HirAnnotation> checkAnnotations(const std::vector<AstAnnotation>& anns, const std::string& file, std::vector<TypeId>* outDslMarkers = nullptr);
     std::vector<TypeId> collectDslMarkersForType(TypeId tid) const;
     bool isReceiverBlockedByDslMarker(size_t targetThisIdx) const;
@@ -596,6 +662,8 @@ private:
     bool checkLValue(const AstExpr& expr, HirLValue& out, bool requireWritable, std::string& outErrReason);
     bool isWritableLValue(const AstExpr& expr, std::string& outErrReason);
     bool isTypeVisibleAndDegradeAnon(TypeId& ioType, AstVisibility vis, const SourceLoc& loc, const std::string& file);
+    void checkPublicInlineAccess(AstVisibility targetVis, bool targetPublishedApi, const std::string& targetName, const SourceLoc& loc);
+    bool hasPublishedApiAnnotation(const std::vector<AstAnnotation>& anns, AstVisibility vis, const std::string& file);
     bool isSameOrNestedTypeAccess(TypeId ownerType) const;
     TypeId commonReferenceType(TypeId a, TypeId b);
     bool exprUsesFieldKeyword(const AstExpr* expr) const;
@@ -607,7 +675,7 @@ private:
     bool checkLiteralFitsType(const AstExpr& litExpr, TypeId targetType, uint64_t& outBits, std::string& outErr);
     int scoreLiteralSpecificity(const AstExpr& expr, TypeId candidateParamType) const;
     std::vector<HirCallArgInit> checkAndOrderCallArgs(const std::vector<AstCallArgView>& callArgs, const std::vector<TypeId>& paramTypes, const std::vector<std::string>& paramNames, const std::vector<const AstExpr*>& paramDefaults,
-                                                      size_t paramOffset, const std::vector<ExternalParamMode>* externalParamModes = nullptr);
+                                                      size_t paramOffset, const std::vector<ExternalParamMode>* externalParamModes = nullptr, const FuncSig* inlineCalleeSig = nullptr);
     std::vector<AstCallArgView> buildCallArgViews(const std::vector<AstCallArg>& callArgs, const AstExpr* trailingLambda, const std::string& implicitLabel) const;
     bool canMatchLambdaOrFuncRef(const AstExpr& argAst, TypeId expectedType, int& outMatchScore) const;
     std::unique_ptr<HirExpr> cloneWithParamSubstitution(const AstExpr& defaultAst, TypeId expectedType, const std::vector<TypeId>& paramTypes, const std::vector<std::string>& paramNames);
@@ -622,7 +690,8 @@ private:
     TypeId unwrapFunExpected(TypeId expectedType) const;
     bool checkTypeCheckAndCastTargetAllowed(TypeId targetType, const SourceLoc& loc, const char* op) const;
     std::unique_ptr<HirExpr> wrapSamLambdaOrFuncRef(TypeId samIfaceType, const AstExpr& argAst, const SourceLoc& loc, const std::string& implicitLabel);
-    std::unique_ptr<HirExpr> checkLambdaExpr(const AstExpr& expr, TypeId expectedType, const std::string& implicitLabel);
+    std::unique_ptr<HirExpr> checkLambdaExpr(const AstExpr& expr, TypeId expectedType, const std::string& implicitLabel, bool isInlineLambda = false, bool isCrossinline = false, const std::vector<TypeId>* overrideParamTypes = nullptr,
+                                             bool overrideIsRecvFn = false);
     std::unique_ptr<HirExpr> checkFuncRefExpr(const AstExpr& expr, TypeId expectedType);
     std::unique_ptr<HirExpr> checkClosureCall(const AstExpr& expr, std::unique_ptr<HirExpr> calleeHir, const std::vector<AstCallArgView>& args);
 
@@ -664,6 +733,16 @@ private:
     std::vector<std::string> m_funcFiles;
     std::vector<std::string> m_typeAliasFiles;
     std::unordered_map<std::string, TypeAliasInfo> m_typeAliases;
+    std::unordered_map<std::string, GenericTypeTemplate> m_genericTypes;
+    std::unordered_map<std::string, std::vector<GenericFuncTemplate>> m_genericFuncs;
+    std::unordered_map<std::string, std::vector<GenericFuncTemplate>> m_genericExtFuncs;
+    std::unordered_map<std::string, TypeId> m_genericTypeInstCache;
+    std::unordered_map<std::string, uint32_t> m_genericFuncInstCache;
+    std::vector<GenericTypeArgScope> m_typeParamStack;
+    std::vector<PendingGenericTypeBody> m_pendingGenericTypeBodies;
+    std::vector<PendingGenericFuncBody> m_pendingGenericFuncBodies;
+    bool m_inGenericInstantiation = false;
+    std::unordered_map<TypeId, TypeId> m_autoBoxedClasses;
     std::unordered_map<std::string, AnnotationClassMeta> m_annotationClasses;
     std::unordered_map<std::string, std::vector<uint32_t>> m_extFuncs;
     std::unordered_map<std::string, std::vector<ExtensionPropMeta>> m_extProps;

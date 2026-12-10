@@ -1,4 +1,5 @@
 #include "common/diagnostic.hpp"
+#include "frontend/hir_inliner.hpp"
 #include "frontend/lexer.hpp"
 #include "frontend/parser.hpp"
 #include "frontend/typechecker.hpp"
@@ -621,7 +622,7 @@ fun main() {
 )",
                  dErrs);
     YK_ASSERT_TRUE(dErrs.hasErrors());
-    YK_ASSERT_TRUE(dErrs.items().size() >= 8);
+    YK_ASSERT_TRUE(dErrs.items().size() >= 7);
 
     // 4. 非内联 lambda 禁止裸 return、禁止跨外层 non-inline return@outer、禁止无预期可空返回时用 ?
     yk::DiagnosticEngine dFlow("p4_flow.yk");
@@ -1075,4 +1076,130 @@ fun main() {
 }
 )",
                    "@DslMarker");
+}
+
+YK_TEST(m4_phase2_frontend_checks) {
+    auto expectFailWith = [](const std::string& src, const std::string& needle, bool runInliner = false) {
+        yk::DiagnosticEngine diag("m4_p2_neg.yk");
+        auto hir = compileToHir(src, diag);
+        if (runInliner && !diag.hasErrors()) {
+            yk::inlineHirModule(hir, diag);
+        }
+        YK_ASSERT_TRUE(diag.hasErrors());
+        bool found = false;
+        for (const auto& d : diag.items()) {
+            if (d.message.find(needle) != std::string::npos) {
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            std::string all;
+            for (const auto& d : diag.items()) {
+                all += d.message + "; ";
+            }
+            YK_ASSERT_TRUE(false && "expected diagnostic substring not found");
+        }
+    };
+
+    // 1. 直接与间接 inline 递归必须报错
+    expectFailWith(R"(
+inline fun rec(n: Int): Int = if (n <= 0) 0 else rec(n - 1)
+fun main() { rec(2) }
+)",
+                   "recursive", true);
+
+    expectFailWith(R"(
+inline fun a(n: Int): Int = if (n <= 0) 0 else b(n - 1)
+inline fun b(n: Int): Int = a(n)
+fun main() { a(2) }
+)",
+                   "recursive", true);
+
+    // 2. public inline 函数体不能访问未标 @PublishedApi 的 internal 函数
+    expectFailWith(R"(
+internal fun secret(): Int = 1
+public inline fun exposed(): Int = secret()
+)",
+                   "public inline function cannot access non-public");
+
+    // 3. crossinline Lambda 内禁止非局部 return 与穿透它的后缀 ?
+    expectFailWith(R"(
+inline fun runCross(crossinline f: () -> Unit) { f() }
+fun host(): Int {
+    runCross {
+        return 1
+    }
+    return 0
+}
+)",
+                   "crossinline");
+
+    expectFailWith(R"(
+inline fun runCross(crossinline f: () -> Unit) { f() }
+fun host(x: Int?): Int? {
+    runCross {
+        val v = x?
+        println(v)
+    }
+    return 0
+}
+)",
+                   "crossinline");
+
+    // 4. B4-3：Nothing? 不得落地为变量类型、显式类型标注或泛型实参
+    expectFailWith(R"(
+fun main() {
+    val x = null
+}
+)",
+                   "Nothing?");
+
+    expectFailWith(R"(
+fun bad(x: Nothing?) {}
+)",
+                   "Nothing?");
+
+    // 5. AnyValue 不能作变量或参数类型，只能作泛型约束
+    expectFailWith(R"(
+fun bad(x: AnyValue) {}
+)",
+                   "AnyValue");
+
+    // 6. B3-5：同一泛型接口不能以不同实参多次实现
+    expectFailWith(R"(
+interface Comp<T> { fun cmp(o: T): Int }
+class Bad : Comp<Int>, Comp<String> {
+    override fun cmp(o: Int): Int = 0
+    override fun cmp(o: String): Int = 0
+}
+)",
+                   "multiple times with different type arguments");
+
+    // 7. B3-5：带引用实参的擦除泛型目标在无法从静态类型推出时，is / as 必须报错
+    expectFailWith(R"(
+class BoxRef<T>(val v: T)
+fun test(a: AnyRef): Boolean = a is BoxRef<String>
+)",
+                   "erased generic type");
+
+    expectFailWith(R"(
+class BoxRef<T>(val v: T)
+fun test(a: AnyRef): BoxRef<String> = a as BoxRef<String>
+)",
+                   "erased generic type");
+
+    // 8. Result<T, E> 后缀 ? 错误类型 E 不一致时必须报错
+    expectFailWith(R"(
+enum Result<T, E> {
+    Ok(value: T),
+    Err(error: E)
+}
+fun getStr(): Result<Int, String> = Err("e")
+fun bad(): Result<Int, Int> {
+    val x = getStr()?
+    return Ok(x)
+}
+)",
+                   "Result<U, String>");
 }

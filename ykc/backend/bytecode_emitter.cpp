@@ -90,6 +90,8 @@ YkTypeKind toRuntimeTypeKind(const TypeTable& types, TypeId id) {
         return YK_TYPE_U8;
     case TypeKind::Function:
         return YK_TYPE_CLOSURE;
+    case TypeKind::RawArray:
+        return YK_TYPE_RAW_ARRAY;
     default:
         return YK_TYPE_UNIT;
     }
@@ -140,6 +142,7 @@ uint8_t toSubType(const TypeTable& types, TypeId id) {
     case TypeKind::NullableNothing:
         return YK_STY_U8;
     case TypeKind::Function:
+    case TypeKind::RawArray:
         return YK_STY_REF;
     default:
         return YK_STY_UNIT;
@@ -599,7 +602,7 @@ std::vector<uint8_t> emitBytecode(const LirModule& mod, DiagnosticEngine& diag) 
                     emitWithLine(yk_encode_insn_abc(YK_OP_FIELD_SET, toSubType(mod.types, inst.srcType), static_cast<uint16_t>(inst.lhs), static_cast<uint16_t>(inst.rhs), static_cast<uint16_t>(inst.targetId)), line);
                     break;
                 case LirOp::ClassAlloc:
-                    emitWithLine(yk_encode_insn_aimm(YK_OP_CLASS_ALLOC, 0u, static_cast<uint16_t>(inst.dst), inst.type), line);
+                    emitWithLine(yk_encode_insn_aimm(YK_OP_CLASS_ALLOC, 0u, static_cast<uint16_t>(inst.dst), mod.types.canonicalOf(inst.type)), line);
                     break;
                 case LirOp::ClassFieldGet:
                     if (!checkU16Val(inst.targetId, "bytecode field index", inst.loc)) {
@@ -690,6 +693,36 @@ std::vector<uint8_t> emitBytecode(const LirModule& mod, DiagnosticEngine& diag) 
                 case LirOp::ArraySet:
                     emitWithLine(yk_encode_insn_abc(YK_OP_ARRAY_SET, toSubType(mod.types, inst.srcType), static_cast<uint16_t>(inst.lhs), static_cast<uint16_t>(inst.rhs), static_cast<uint16_t>(inst.args[0])), line);
                     break;
+                case LirOp::RawArrayNew:
+                    emitWithLine(yk_encode_insn_abc(YK_OP_RAW_ARRAY_NEW, 0u, static_cast<uint16_t>(inst.dst), static_cast<uint16_t>(inst.lhs), static_cast<uint16_t>(inst.type)), line);
+                    break;
+                case LirOp::RawArrayLen:
+                    emitWithLine(yk_encode_insn_abc(YK_OP_RAW_ARRAY_LEN, 0u, static_cast<uint16_t>(inst.dst), static_cast<uint16_t>(inst.lhs), 0u), line);
+                    break;
+                case LirOp::RawArrayGet:
+                    emitWithLine(yk_encode_insn_abc(YK_OP_RAW_ARRAY_GET, sub, static_cast<uint16_t>(inst.dst), static_cast<uint16_t>(inst.lhs), static_cast<uint16_t>(inst.rhs)), line);
+                    break;
+                case LirOp::RawArraySet:
+                    emitWithLine(yk_encode_insn_abc(YK_OP_RAW_ARRAY_SET, toSubType(mod.types, inst.srcType), static_cast<uint16_t>(inst.lhs), static_cast<uint16_t>(inst.rhs), static_cast<uint16_t>(inst.args[0])), line);
+                    break;
+                case LirOp::RawArrayCopy: {
+                    uint16_t argBase = argWindowBase;
+                    uint32_t neededRegs = static_cast<uint32_t>(argBase) + 5u;
+                    if (neededRegs > 65535u) {
+                        return failLimit(inst.loc, "bytecode register count exceeds 65535 limit");
+                    }
+                    if (regCount < neededRegs) {
+                        regCount = static_cast<uint16_t>(neededRegs);
+                        while (ef.localTypeIndices.size() < regCount) {
+                            ef.localTypeIndices.push_back(0u);
+                        }
+                    }
+                    for (size_t ai = 0; ai < 5 && ai < inst.args.size(); ++ai) {
+                        emitWithLine(yk_encode_insn_abc(YK_OP_MOV, 0u, static_cast<uint16_t>(argBase + ai), static_cast<uint16_t>(inst.args[ai]), 0u), line);
+                    }
+                    emitWithLine(yk_encode_insn_abc(YK_OP_RAW_ARRAY_COPY, 0u, argBase, 0u, 0u), line);
+                    break;
+                }
                 case LirOp::RangeMake:
                     emitWithLine(yk_encode_insn_abc(YK_OP_RANGE_MAKE, inst.immSubKind, static_cast<uint16_t>(inst.dst), static_cast<uint16_t>(inst.lhs), static_cast<uint16_t>(inst.rhs)), line);
                     break;
@@ -935,7 +968,7 @@ std::vector<uint8_t> emitBytecode(const LirModule& mod, DiagnosticEngine& diag) 
         uint32_t subCount = static_cast<uint32_t>(ti.subFields.size());
         uint32_t evCount = (ti.kind == TypeKind::Enum && ti.isPayloadEnum) ? static_cast<uint32_t>(ti.enumVariants.size()) : 0u;
         writeU64(out, ti.typeHash);
-        writeString(out, ti.name);
+        writeString(out, mod.types.runtimeNameOf(ti.id));
         writeU8(out, static_cast<uint8_t>(toRuntimeTypeKind(mod.types, ti.id)));
         writeU32(out, ti.size);
         writeU32(out, ti.align);

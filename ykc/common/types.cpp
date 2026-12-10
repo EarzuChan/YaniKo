@@ -139,6 +139,36 @@ TypeId TypeTable::internArray(TypeId elemType, uint32_t len) {
     return id;
 }
 
+TypeId TypeTable::internRawArray(TypeId elemType) {
+    auto it = m_rawArrayCache.find(elemType);
+    if (it != m_rawArrayCache.end()) {
+        return it->second;
+    }
+
+    const TypeInfo& elemInfo = get(elemType);
+    uint32_t elemSize = (elemInfo.kind == TypeKind::Unit) ? 0u : ((elemInfo.size > 0u) ? elemInfo.size : 1u);
+    uint32_t elemAlign = (elemInfo.align > 8u) ? elemInfo.align : 8u;
+
+    TypeId id = static_cast<TypeId>(m_types.size());
+    TypeInfo ti;
+    ti.id = id;
+    ti.kind = TypeKind::RawArray;
+    ti.name = "RawArray<" + elemInfo.name + ">";
+    ti.mangleName = "RawArray$" + elemInfo.mangleName;
+    ti.typeHash = computeTypeHash("rawarray:" + elemInfo.mangleName);
+    ti.elemType = elemType;
+    ti.elemStride = elemSize;
+    ti.size = 8u;
+    ti.align = 8u;
+    ti.heapSize = 24u;
+    ti.heapAlign = elemAlign;
+    ti.hasRefs = true;
+    ti.refOffsets.push_back(0u);
+    m_types.push_back(std::move(ti));
+    m_rawArrayCache.emplace(elemType, id);
+    return id;
+}
+
 TypeId TypeTable::internRange(TypeId elemType) {
     auto it = m_rangeCache.find(elemType);
     if (it != m_rangeCache.end()) {
@@ -522,6 +552,48 @@ TypeId TypeTable::reserveClass(const std::string& displayName, const std::string
     return id;
 }
 
+TypeId TypeTable::createSharedGenericView(TypeId canonicalId, const std::string& displayName, const std::string& genericBaseName, std::vector<TypeId> displayArgs, std::vector<bool> argIsShared) {
+    TypeInfo view = get(canonicalId);
+    TypeId id = static_cast<TypeId>(m_types.size());
+    view.id = id;
+    view.name = displayName;
+    view.genericBaseName = genericBaseName;
+    view.genericDisplayArgs = std::move(displayArgs);
+    view.genericArgIsShared = std::move(argIsShared);
+    view.canonicalTypeId = canonicalId;
+    m_types.push_back(std::move(view));
+    return id;
+}
+
+void TypeTable::setGenericMetadata(TypeId id, std::string genericBaseName, std::string runtimeName, std::vector<TypeId> displayArgs, std::vector<bool> argIsShared) {
+    if (!isValid(id)) {
+        return;
+    }
+    m_types[id].genericBaseName = std::move(genericBaseName);
+    m_types[id].runtimeName = std::move(runtimeName);
+    m_types[id].genericDisplayArgs = std::move(displayArgs);
+    m_types[id].genericArgIsShared = std::move(argIsShared);
+}
+
+TypeId TypeTable::canonicalOf(TypeId id) const {
+    if (!isValid(id)) {
+        return id;
+    }
+    const TypeInfo& ti = m_types[id];
+    if (ti.canonicalTypeId != INVALID_TYPE_ID) {
+        return ti.canonicalTypeId;
+    }
+    return id;
+}
+
+const std::string& TypeTable::runtimeNameOf(TypeId id) const {
+    const TypeInfo& ti = get(id);
+    if (!ti.runtimeName.empty()) {
+        return ti.runtimeName;
+    }
+    return ti.name;
+}
+
 void TypeTable::finalizeClassLayout(TypeId classId, std::vector<StructFieldInfo> fields) {
     if (classId == INVALID_TYPE_ID || classId >= m_types.size()) {
         return;
@@ -779,7 +851,7 @@ bool TypeTable::isReference(TypeId id) const {
     if (ti.kind == TypeKind::Nullable) {
         return !ti.isNullableValue;
     }
-    return ti.kind == TypeKind::String || ti.kind == TypeKind::AnyRef || ti.kind == TypeKind::Interface || ti.kind == TypeKind::Class || ti.kind == TypeKind::Function;
+    return ti.kind == TypeKind::String || ti.kind == TypeKind::AnyRef || ti.kind == TypeKind::Interface || ti.kind == TypeKind::Class || ti.kind == TypeKind::Function || ti.kind == TypeKind::RawArray;
 }
 
 bool TypeTable::isNullable(TypeId id) const {

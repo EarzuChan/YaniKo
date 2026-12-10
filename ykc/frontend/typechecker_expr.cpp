@@ -1295,6 +1295,30 @@ bool TypeChecker::checkLValue(const AstExpr& expr, HirLValue& out, bool requireW
             out.steps.push_back(std::move(st));
             return true;
         }
+        if (m_types.get(baseType).kind == TypeKind::RawArray) {
+            if (rawIdxAsts.size() != 1) {
+                outErrReason = "RawArray indexing expects exactly 1 index";
+                return false;
+            }
+            if (!baseExprHir) {
+                baseExprHir = checkExpr(*expr.object, INVALID_TYPE_ID, false);
+            }
+            out.rootKind = HirLValue::RootKind::Expr;
+            out.loc = expr.object->loc;
+            out.rootType = baseType;
+            out.rootExpr = std::move(baseExprHir);
+            auto idxHir = checkExpr(*rawIdxAsts[0], m_types.intType(), false);
+            if (m_types.isValid(idxHir->type) && idxHir->type != m_types.intType() && idxHir->type != m_types.nothingType()) {
+                diagError(m_currentFile, rawIdxAsts[0]->loc, "array index must have type 'Int', got '" + m_types.nameOf(idxHir->type) + "'");
+            }
+            HirLValueStep st;
+            st.kind = HirLValueStep::Kind::RawArrayIndex;
+            st.loc = expr.loc;
+            st.indexExpr = std::move(idxHir);
+            st.resultType = m_types.get(baseType).elemType;
+            out.steps.push_back(std::move(st));
+            return true;
+        }
 
         // 自定义 operator fun get(...) / set(..., value)
         std::vector<std::unique_ptr<HirExpr>> idxHirs;
@@ -1789,12 +1813,15 @@ const TypeChecker::InterfaceMethodSig* TypeChecker::matchInterfaceMethodOverload
 }
 
 std::vector<HirCallArgInit> TypeChecker::checkAndOrderCallArgs(const std::vector<AstCallArgView>& callArgs, const std::vector<TypeId>& inParamTypes, const std::vector<std::string>& inParamNames,
-                                                               const std::vector<const AstExpr*>& inParamDefaults, size_t paramOffset, const std::vector<ExternalParamMode>* inExternalParamModes) {
+                                                               const std::vector<const AstExpr*>& inParamDefaults, size_t paramOffset, const std::vector<ExternalParamMode>* inExternalParamModes, const FuncSig* inlineCalleeSig) {
     // 拷贝参数签名，防止求值参数（如 SAM 包装生成注册函数）触发 m_funcSigs 扩容导致引用悬空
     const std::vector<TypeId> paramTypes = inParamTypes;
     const std::vector<std::string> paramNames = inParamNames;
     const std::vector<const AstExpr*> paramDefaults = inParamDefaults;
     const std::vector<ExternalParamMode> extModes = inExternalParamModes ? *inExternalParamModes : std::vector<ExternalParamMode>{};
+    const bool calleeIsInline = (inlineCalleeSig != nullptr && inlineCalleeSig->isInline);
+    const std::vector<bool> calleeParamNoinline = calleeIsInline ? inlineCalleeSig->paramIsNoinline : std::vector<bool>{};
+    const std::vector<bool> calleeParamCrossinline = calleeIsInline ? inlineCalleeSig->paramIsCrossinline : std::vector<bool>{};
     size_t userCount = paramTypes.size() - paramOffset;
     std::vector<bool> provided(userCount, false);
     std::vector<HirCallArgInit> result;
@@ -1840,11 +1867,19 @@ std::vector<HirCallArgInit> TypeChecker::checkAndOrderCallArgs(const std::vector
         }
         std::unique_ptr<HirExpr> valHir;
         TypeId expBase = m_types.isValid(expected) ? m_types.unwrapNullable(expected) : INVALID_TYPE_ID;
+        bool isInlinedParam = false;
+        bool isCrossinlineParam = false;
+        if (calleeIsInline) {
+            size_t fullPi = paramOffset + targetPi;
+            bool isNo = (fullPi < calleeParamNoinline.size()) && calleeParamNoinline[fullPi];
+            isCrossinlineParam = (fullPi < calleeParamCrossinline.size()) && calleeParamCrossinline[fullPi];
+            isInlinedParam = !isNo && m_types.isValid(expBase) && m_types.get(expBase).kind == TypeKind::Function;
+        }
         if ((ca.value->kind == AstExpr::Kind::Lambda || ca.value->kind == AstExpr::Kind::FuncRef) && m_types.isValid(expBase) && m_types.get(expBase).kind == TypeKind::Interface && m_interfaces[expBase].isFunInterface) {
             valHir = wrapSamLambdaOrFuncRef(expBase, *ca.value, ca.loc, ca.implicitLabel);
             valHir = coerceExprToType(std::move(valHir), expected, ca.loc, nullptr);
-        } else if (ca.value->kind == AstExpr::Kind::Lambda && !ca.implicitLabel.empty()) {
-            valHir = checkLambdaExpr(*ca.value, expected, ca.implicitLabel);
+        } else if (ca.value->kind == AstExpr::Kind::Lambda && (isInlinedParam || !ca.implicitLabel.empty())) {
+            valHir = checkLambdaExpr(*ca.value, expected, ca.implicitLabel, isInlinedParam, isCrossinlineParam);
         } else {
             valHir = checkExpr(*ca.value, expected, false);
         }
@@ -2291,6 +2326,8 @@ std::unique_ptr<HirStmt> TypeChecker::checkStmt(const AstStmt& stmt) {
                 finalType = initHir->type;
                 if (finalType == m_types.nothingType()) {
                     diagError(m_currentFile, stmt.loc, "cannot infer variable type from 'Nothing'");
+                    finalType = m_types.invalidType();
+                } else if (!checkNotMaterializedNullableNothing(finalType, stmt.loc, m_currentFile, "a variable type")) {
                     finalType = m_types.invalidType();
                 }
             } else if (m_types.isValid(initHir->type) && !m_types.isSubtype(initHir->type, annotType)) {
@@ -3549,7 +3586,8 @@ std::unique_ptr<HirExpr> TypeChecker::wrapSamLambdaOrFuncRef(TypeId samIfaceType
     return ctorCall;
 }
 
-std::unique_ptr<HirExpr> TypeChecker::checkLambdaExpr(const AstExpr& expr, TypeId expectedType, const std::string& implicitLabel) {
+std::unique_ptr<HirExpr> TypeChecker::checkLambdaExpr(const AstExpr& expr, TypeId expectedType, const std::string& implicitLabel, bool isInlineLambda, bool isCrossinline, const std::vector<TypeId>* overrideParamTypes,
+                                                      bool overrideIsRecvFn) {
     TypeId fnExpected = unwrapFunExpected(expectedType);
     std::string effLabel = !expr.label.empty() ? expr.label : implicitLabel;
 
@@ -3571,6 +3609,16 @@ std::unique_ptr<HirExpr> TypeChecker::checkLambdaExpr(const AstExpr& expr, TypeI
         hasExpParams = true;
         expRetType = fInfo.funcReturnType;
         hasExpRet = m_types.isValid(expRetType);
+    } else if (overrideParamTypes != nullptr) {
+        isRecvFn = overrideIsRecvFn && !overrideParamTypes->empty();
+        if (isRecvFn) {
+            recvFnType = (*overrideParamTypes)[0];
+            expParamTypes.assign(overrideParamTypes->begin() + 1, overrideParamTypes->end());
+        } else {
+            expParamTypes = *overrideParamTypes;
+        }
+        hasExpParams = true;
+        hasExpRet = false;
     }
 
     struct ResolvedLambdaParam {
@@ -3663,6 +3711,9 @@ std::unique_ptr<HirExpr> TypeChecker::checkLambdaExpr(const AstExpr& expr, TypeI
     lctx.label = effLabel;
     lctx.hasExpectedReturn = hasExpRet;
     lctx.expectedReturnType = expRetType;
+    lctx.isInlineLambda = isInlineLambda;
+    lctx.isCrossinline = isCrossinline;
+    lctx.outerReturnType = m_state.currentReturnType;
     lctx.nextLocalId = static_cast<uint32_t>(userParamBaseId + resolvedParams.size());
     m_state.activeLambdas.push_back(std::move(lctx));
     m_state.captureBarriers.push_back(CaptureBarrier{CaptureBarrierKind::Lambda, barrierDepth, m_state.activeLambdas.size() - 1});
@@ -4044,24 +4095,6 @@ std::unique_ptr<HirExpr> TypeChecker::checkFuncRefExpr(const AstExpr& expr, Type
 
     if (!expr.hasQualifier) {
         const std::string& name = expr.name;
-        if (lookupNamedType(name) != INVALID_TYPE_ID) {
-            diagError(m_currentFile, expr.loc, "constructor reference '::" + name + "' is not supported in M2 (reserved for M4)");
-            return errOut();
-        }
-        if (m_types.isValid(m_state.currentStructType)) {
-            TypeId walkTid = m_state.currentStructType;
-            while (m_types.isValid(walkTid)) {
-                auto sit = m_structs.find(walkTid);
-                if (sit == m_structs.end()) {
-                    break;
-                }
-                if (m_types.get(walkTid).kind == TypeKind::Enum && sit->second.enumVariantByName.find(name) != sit->second.enumVariantByName.end()) {
-                    diagError(m_currentFile, expr.loc, "enum variant reference '::" + name + "' is not supported in M2 (reserved for M4)");
-                    return errOut();
-                }
-                walkTid = sit->second.outerTypeId;
-            }
-        }
 
         if (const auto* lfList = lookupLocalFuncOverloads(name)) {
             std::vector<uint32_t> matches;
@@ -4205,6 +4238,105 @@ std::unique_ptr<HirExpr> TypeChecker::checkFuncRefExpr(const AstExpr& expr, Type
             diagError(m_currentFile, expr.loc, "cannot create function reference to built-in '" + name + "'");
             return errOut();
         }
+        // 1. 构造器引用 ::Type（支持非泛型 class/struct、泛型 class/struct 与自动 Boxed）
+        {
+            TypeId ctorTid = lookupNamedType(name);
+            if (ctorTid == INVALID_TYPE_ID && m_genericTypes.count(name) && hasFnExp) {
+                const auto& decl = *m_genericTypes[name].astDecl;
+                if (decl.kind == AstTypeDeclKind::Class || decl.kind == AstTypeDeclKind::Struct) {
+                    std::vector<TypeId> inferred;
+                    AstTypeName selfRet;
+                    selfRet.name = name;
+                    for (const auto& tp : decl.typeParams) {
+                        AstTypeName argTn;
+                        argTn.name = tp.name;
+                        selfRet.typeArgs.push_back(std::move(argTn));
+                    }
+                    if (tryInferGenericArgs(decl.typeParams, nullptr, INVALID_TYPE_ID, decl.primaryParams, expParams, &selfRet, expRet, {}, inferred)) {
+                        ctorTid = instantiateGenericType(name, inferred, expr.loc, m_currentFile);
+                    }
+                }
+            } else if (ctorTid == INVALID_TYPE_ID && name == "Boxed" && hasFnExp && expParams.size() == 1 && !m_types.isReference(expParams[0])) {
+                ctorTid = ensureBoxedClass(expParams[0], expr.loc);
+            }
+            if (ctorTid != INVALID_TYPE_ID && (m_types.get(ctorTid).kind == TypeKind::Class || m_types.get(ctorTid).kind == TypeKind::Struct)) {
+                const auto& meta = m_structs[ctorTid];
+                if (!meta.isSingleton && meta.primaryCtorFuncId != INVALID_LIR_ID) {
+                    std::vector<uint32_t> ctorIds = {meta.primaryCtorFuncId};
+                    for (uint32_t sid : meta.secondaryCtorFuncIds) {
+                        ctorIds.push_back(sid);
+                    }
+                    std::vector<uint32_t> matches;
+                    for (uint32_t cid : ctorIds) {
+                        const auto& csig = m_funcSigs[cid];
+                        std::vector<TypeId> lps = csig.paramTypes;
+                        if (auto lpit = meta.logicalMethodParamTypes.find(cid); lpit != meta.logicalMethodParamTypes.end()) {
+                            lps = lpit->second;
+                        }
+                        if (matchesExpSig(lps, ctorTid)) {
+                            matches.push_back(cid);
+                        }
+                    }
+                    if (matches.size() == 1) {
+                        uint32_t cid = matches[0];
+                        const auto& csig = m_funcSigs[cid];
+                        std::vector<TypeId> lps = csig.paramTypes;
+                        if (auto lpit = meta.logicalMethodParamTypes.find(cid); lpit != meta.logicalMethodParamTypes.end()) {
+                            lps = lpit->second;
+                        }
+                        return buildAdapter(lps, csig.paramNames, ctorTid, INVALID_TYPE_ID, {}, [&](TypeId) {
+                            auto call = std::make_unique<HirExpr>();
+                            call->kind = HirExpr::Kind::Call;
+                            call->loc = expr.loc;
+                            call->symbolId = cid;
+                            call->type = ctorTid;
+                            for (size_t pi = 0; pi < lps.size(); ++pi) {
+                                auto pRef = std::make_unique<HirExpr>();
+                                pRef->kind = HirExpr::Kind::ParamRef;
+                                pRef->loc = expr.loc;
+                                pRef->symbolId = static_cast<uint32_t>(1u + pi);
+                                pRef->type = lps[pi];
+                                call->callArgs.push_back(HirCallArgInit{static_cast<uint32_t>(pi), coerceExprToType(std::move(pRef), csig.paramTypes[pi], expr.loc, nullptr)});
+                            }
+                            return call;
+                        });
+                    }
+                }
+            }
+        }
+        // 2. 期望返回类型为带负载 enum 时的省略枚举名变体引用 ::Variant
+        if (hasFnExp && m_types.isValid(expRet) && m_types.get(m_types.unwrapNullable(expRet)).kind == TypeKind::Enum) {
+            TypeId enumTid = m_types.unwrapNullable(expRet);
+            const auto& emeta = m_structs[enumTid];
+            if (auto vit = emeta.enumVariantByName.find(name); vit != emeta.enumVariantByName.end()) {
+                uint32_t vIdx = vit->second;
+                const auto& vm = emeta.enumVariants[vIdx];
+                if (vm.hasPayload) {
+                    std::vector<TypeId> lfts = vm.fieldTypes;
+                    if (auto lfit = emeta.logicalEnumVariantFieldTypes.find(vIdx); lfit != emeta.logicalEnumVariantFieldTypes.end()) {
+                        lfts = lfit->second;
+                    }
+                    if (matchesExpSig(lfts, enumTid)) {
+                        return buildAdapter(lfts, vm.fieldNames, enumTid, INVALID_TYPE_ID, {}, [&](TypeId) {
+                            auto ec = std::make_unique<HirExpr>();
+                            ec->kind = HirExpr::Kind::EnumConstruct;
+                            ec->loc = expr.loc;
+                            ec->type = enumTid;
+                            ec->enumVariantIndex = vIdx;
+                            for (size_t pi = 0; pi < lfts.size(); ++pi) {
+                                auto pRef = std::make_unique<HirExpr>();
+                                pRef->kind = HirExpr::Kind::ParamRef;
+                                pRef->loc = expr.loc;
+                                pRef->symbolId = static_cast<uint32_t>(1u + pi);
+                                pRef->type = lfts[pi];
+                                ec->enumPayloadArgs.push_back(coerceExprToType(std::move(pRef), vm.fieldTypes[pi], expr.loc, nullptr));
+                            }
+                            return ec;
+                        });
+                    }
+                }
+            }
+        }
         auto overIt = m_funcOverloads.find(name);
         if (overIt == m_funcOverloads.end()) {
             diagError(m_currentFile, expr.loc, "unresolved function reference '::" + name + "'");
@@ -4281,14 +4413,72 @@ std::unique_ptr<HirExpr> TypeChecker::checkFuncRefExpr(const AstExpr& expr, Type
         std::string rootName = (dotPos == std::string::npos) ? qualPath : qualPath.substr(0, dotPos);
         bool shadowed = (lookupLocal(rootName) != nullptr || lookupGlobal(rootName) != nullptr);
         if (!shadowed) {
-            qualTypeId = lookupNamedType(qualPath);
+            if (!expr.funcRefTypeArgs.empty() && m_genericTypes.count(qualPath)) {
+                std::vector<TypeId> rArgs;
+                for (const auto& ta : expr.funcRefTypeArgs) {
+                    rArgs.push_back(resolveTypeName(ta, m_currentFile));
+                }
+                qualTypeId = instantiateGenericType(qualPath, rArgs, expr.loc, m_currentFile);
+            } else {
+                qualTypeId = lookupNamedType(qualPath);
+                if (qualTypeId == INVALID_TYPE_ID && m_genericTypes.count(qualPath) && hasFnExp) {
+                    const auto& gdecl = *m_genericTypes[qualPath].astDecl;
+                    if (gdecl.kind == AstTypeDeclKind::Enum) {
+                        for (const auto& ev : gdecl.enumVariants) {
+                            if (ev.name == mName) {
+                                std::vector<TypeId> inferred;
+                                AstTypeName selfRet;
+                                selfRet.name = qualPath;
+                                for (const auto& tp : gdecl.typeParams) {
+                                    AstTypeName argTn;
+                                    argTn.name = tp.name;
+                                    selfRet.typeArgs.push_back(std::move(argTn));
+                                }
+                                if (tryInferGenericArgs(gdecl.typeParams, nullptr, INVALID_TYPE_ID, ev.params, expParams, &selfRet, expRet, {}, inferred)) {
+                                    qualTypeId = instantiateGenericType(qualPath, inferred, expr.loc, m_currentFile);
+                                }
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 
     if (qualTypeId != INVALID_TYPE_ID) {
         if (m_types.get(qualTypeId).kind == TypeKind::Enum && m_structs[qualTypeId].enumVariantByName.find(mName) != m_structs[qualTypeId].enumVariantByName.end()) {
-            diagError(m_currentFile, expr.loc, "enum variant reference '" + qualPath + "::" + mName + "' is not supported in M2 (reserved for M4)");
-            return errOut();
+            const auto& emeta = m_structs[qualTypeId];
+            uint32_t vIdx = emeta.enumVariantByName.at(mName);
+            const auto& vm = emeta.enumVariants[vIdx];
+            if (!vm.hasPayload) {
+                diagError(m_currentFile, expr.loc, "enum variant '" + qualPath + "::" + mName + "' has no payload and cannot be used as a constructor reference");
+                return errOut();
+            }
+            std::vector<TypeId> lfts = vm.fieldTypes;
+            if (auto lfit = emeta.logicalEnumVariantFieldTypes.find(vIdx); lfit != emeta.logicalEnumVariantFieldTypes.end()) {
+                lfts = lfit->second;
+            }
+            if (!matchesExpSig(lfts, qualTypeId)) {
+                diagError(m_currentFile, expr.loc, "enum variant reference '" + qualPath + "::" + mName + "' does not match expected function type");
+                return errOut();
+            }
+            return buildAdapter(lfts, vm.fieldNames, qualTypeId, INVALID_TYPE_ID, {}, [&](TypeId) {
+                auto ec = std::make_unique<HirExpr>();
+                ec->kind = HirExpr::Kind::EnumConstruct;
+                ec->loc = expr.loc;
+                ec->type = qualTypeId;
+                ec->enumVariantIndex = vIdx;
+                for (size_t pi = 0; pi < lfts.size(); ++pi) {
+                    auto pRef = std::make_unique<HirExpr>();
+                    pRef->kind = HirExpr::Kind::ParamRef;
+                    pRef->loc = expr.loc;
+                    pRef->symbolId = static_cast<uint32_t>(1u + pi);
+                    pRef->type = lfts[pi];
+                    ec->enumPayloadArgs.push_back(coerceExprToType(std::move(pRef), vm.fieldTypes[pi], expr.loc, nullptr));
+                }
+                return ec;
+            });
         }
         if (lookupNamedType(qualPath + "." + mName) != INVALID_TYPE_ID) {
             diagError(m_currentFile, expr.loc, "constructor reference '" + qualPath + "::" + mName + "' is not supported in M2 (reserved for M4)");
@@ -4634,6 +4824,89 @@ std::unique_ptr<HirExpr> TypeChecker::checkCallExpr(const AstExpr& expr, TypeId 
         if (name == "inlineArrayOf") {
             return checkInlineArrayOf(expr, expectedType);
         }
+        if (name == "rawArrayAlloc") {
+            auto out = std::make_unique<HirExpr>();
+            out->kind = HirExpr::Kind::RawArrayAlloc;
+            out->loc = expr.loc;
+            if (m_moduleName != "std") {
+                diagError(m_currentFile, expr.loc, "'rawArrayAlloc' is an internal primitive only accessible inside module 'std'");
+                out->type = m_types.invalidType();
+                return out;
+            }
+            if (expr.trailingLambda != nullptr) {
+                diagError(m_currentFile, expr.trailingLambda->loc, "'rawArrayAlloc' does not accept a trailing lambda");
+            }
+            TypeId elemType = m_types.invalidType();
+            if (expr.callTypeArgs.size() == 1) {
+                elemType = resolveTypeName(expr.callTypeArgs[0], m_currentFile);
+            } else if (expr.callTypeArgs.empty() && m_types.isValid(expectedType) && m_types.get(expectedType).kind == TypeKind::RawArray) {
+                elemType = m_types.get(expectedType).elemType;
+            } else {
+                diagError(m_currentFile, expr.loc, "'rawArrayAlloc<T>(length)' requires 1 element type argument");
+                out->type = m_types.invalidType();
+                return out;
+            }
+            if (!m_types.isValid(elemType) || elemType == m_types.nothingType() || elemType == m_types.nullableNothingType()) {
+                diagError(m_currentFile, expr.loc, "invalid element type for 'rawArrayAlloc'");
+                out->type = m_types.invalidType();
+                return out;
+            }
+            if (expr.callArgs.size() != 1 || !expr.callArgs[0].name.empty()) {
+                diagError(m_currentFile, expr.loc, "'rawArrayAlloc<T>(length)' expects 1 Int argument");
+                out->type = m_types.invalidType();
+                return out;
+            }
+            out->operand = checkExpr(*expr.callArgs[0].value, m_types.intType(), false);
+            if (m_types.isValid(out->operand->type) && out->operand->type != m_types.intType() && out->operand->type != m_types.nothingType()) {
+                diagError(m_currentFile, expr.callArgs[0].loc, "'rawArrayAlloc' length must have type 'Int', got '" + m_types.nameOf(out->operand->type) + "'");
+            }
+            out->type = m_types.internRawArray(elemType);
+            return out;
+        }
+        if (name == "rawArrayCopy") {
+            auto out = std::make_unique<HirExpr>();
+            out->kind = HirExpr::Kind::RawArrayCopy;
+            out->loc = expr.loc;
+            out->type = m_types.unitType();
+            if (m_moduleName != "std") {
+                diagError(m_currentFile, expr.loc, "'rawArrayCopy' is an internal primitive only accessible inside module 'std'");
+                out->type = m_types.invalidType();
+                return out;
+            }
+            if (expr.callArgs.size() != 5 || expr.trailingLambda != nullptr) {
+                diagError(m_currentFile, expr.loc, "'rawArrayCopy(dst, dstOff, src, srcOff, count)' expects 5 arguments");
+                return out;
+            }
+            auto dstHir = checkExpr(*expr.callArgs[0].value, INVALID_TYPE_ID, false);
+            auto dstOffHir = checkExpr(*expr.callArgs[1].value, m_types.intType(), false);
+            auto srcHir = checkExpr(*expr.callArgs[2].value, INVALID_TYPE_ID, false);
+            auto srcOffHir = checkExpr(*expr.callArgs[3].value, m_types.intType(), false);
+            auto countHir = checkExpr(*expr.callArgs[4].value, m_types.intType(), false);
+            if (m_types.isValid(dstHir->type) && m_types.get(dstHir->type).kind != TypeKind::RawArray) {
+                diagError(m_currentFile, expr.callArgs[0].loc, "'rawArrayCopy' dst must be a RawArray");
+            }
+            if (m_types.isValid(srcHir->type) && m_types.get(srcHir->type).kind != TypeKind::RawArray) {
+                diagError(m_currentFile, expr.callArgs[2].loc, "'rawArrayCopy' src must be a RawArray");
+            }
+            if (m_types.isValid(dstHir->type) && m_types.isValid(srcHir->type) && dstHir->type != srcHir->type) {
+                diagError(m_currentFile, expr.loc, "'rawArrayCopy' dst and src must have the same RawArray element type");
+            }
+            if (m_types.isValid(dstOffHir->type) && dstOffHir->type != m_types.intType()) {
+                diagError(m_currentFile, expr.callArgs[1].loc, "'rawArrayCopy' dstOff must have type 'Int'");
+            }
+            if (m_types.isValid(srcOffHir->type) && srcOffHir->type != m_types.intType()) {
+                diagError(m_currentFile, expr.callArgs[3].loc, "'rawArrayCopy' srcOff must have type 'Int'");
+            }
+            if (m_types.isValid(countHir->type) && countHir->type != m_types.intType()) {
+                diagError(m_currentFile, expr.callArgs[4].loc, "'rawArrayCopy' count must have type 'Int'");
+            }
+            out->callArgs.push_back(HirCallArgInit{0u, std::move(dstHir)});
+            out->callArgs.push_back(HirCallArgInit{1u, std::move(dstOffHir)});
+            out->callArgs.push_back(HirCallArgInit{2u, std::move(srcHir)});
+            out->callArgs.push_back(HirCallArgInit{3u, std::move(srcOffHir)});
+            out->callArgs.push_back(HirCallArgInit{4u, std::move(countHir)});
+            return out;
+        }
         if (name == "Char") {
             if (expr.trailingLambda != nullptr) {
                 diagError(m_currentFile, expr.trailingLambda->loc, "'Char' does not accept a trailing lambda");
@@ -4834,6 +5107,7 @@ std::unique_ptr<HirExpr> TypeChecker::checkCallExpr(const AstExpr& expr, TypeId 
                             checkFunction(matchedId, *m_hirMod);
                         }
                         const auto& checkedSig = m_funcSigs[matchedId];
+                        checkPublicInlineAccess(checkedSig.visibility, checkedSig.isPublishedApi, checkedSig.name, expr.loc);
                         auto out = std::make_unique<HirExpr>();
                         out->kind = HirExpr::Kind::MethodCall;
                         out->loc = expr.loc;
@@ -4846,7 +5120,7 @@ std::unique_ptr<HirExpr> TypeChecker::checkCallExpr(const AstExpr& expr, TypeId 
                             out->mutatingLValue.rootId = (!tctx.isParam) ? tctx.localId : 0u;
                             out->mutatingLValue.rootType = tctx.structType;
                         }
-                        out->callArgs = checkAndOrderCallArgs(argViews, checkedSig.paramTypes, checkedSig.paramNames, checkedSig.paramDefaults, 1u);
+                        out->callArgs = checkAndOrderCallArgs(argViews, checkedSig.paramTypes, checkedSig.paramNames, checkedSig.paramDefaults, 1u, nullptr, &checkedSig);
                         return out;
                     }
                     auto err = std::make_unique<HirExpr>();
@@ -4879,6 +5153,7 @@ std::unique_ptr<HirExpr> TypeChecker::checkCallExpr(const AstExpr& expr, TypeId 
                         diagError(m_currentFile, expr.loc, "implicit access to outer receiver '" + tctx.typeLabel + "' is forbidden by @DslMarker; use 'this@" + tctx.typeLabel + "' explicitly");
                     }
                     const auto& sig = m_funcSigs[em.funcId];
+                    checkPublicInlineAccess(sig.visibility, sig.isPublishedApi, sig.name, expr.loc);
                     if (!em.isMemberExt && sig.isMutating) {
                         bool crossed = hasCrossedBarrierForScope(tctx.scopeIdx);
                         if (!tctx.isClass && (tctx.isMutating || tctx.isCtorOrInit) && crossed) {
@@ -4897,11 +5172,11 @@ std::unique_ptr<HirExpr> TypeChecker::checkCallExpr(const AstExpr& expr, TypeId 
                         out->mutatingLValue.rootId = (!tctx.isParam) ? tctx.localId : 0u;
                         out->mutatingLValue.rootType = tctx.structType;
                         out->type = sig.returnType;
-                        out->callArgs = checkAndOrderCallArgs(argViews, sig.paramTypes, sig.paramNames, sig.paramDefaults, 1u);
+                        out->callArgs = checkAndOrderCallArgs(argViews, sig.paramTypes, sig.paramNames, sig.paramDefaults, 1u, nullptr, &sig);
                         return out;
                     }
                     size_t prefixN = em.isMemberExt ? 2u : 1u;
-                    auto ordered = checkAndOrderCallArgs(argViews, sig.paramTypes, sig.paramNames, sig.paramDefaults, prefixN);
+                    auto ordered = checkAndOrderCallArgs(argViews, sig.paramTypes, sig.paramNames, sig.paramDefaults, prefixN, nullptr, &sig);
                     auto out = std::make_unique<HirExpr>();
                     out->kind = HirExpr::Kind::Call;
                     out->loc = expr.loc;
@@ -4933,6 +5208,7 @@ std::unique_ptr<HirExpr> TypeChecker::checkCallExpr(const AstExpr& expr, TypeId 
                                 checkFunction(matchedId, *m_hirMod);
                             }
                             const auto& checkedSig = m_funcSigs[matchedId];
+                            checkPublicInlineAccess(checkedSig.visibility, checkedSig.isPublishedApi, checkedSig.name, expr.loc);
                             auto out = std::make_unique<HirExpr>();
                             out->kind = HirExpr::Kind::MethodCall;
                             out->loc = expr.loc;
@@ -4944,7 +5220,7 @@ std::unique_ptr<HirExpr> TypeChecker::checkCallExpr(const AstExpr& expr, TypeId 
                             sing->symbolId = cmeta.singletonId;
                             sing->type = meta.companionTypeId;
                             out->object = std::move(sing);
-                            out->callArgs = checkAndOrderCallArgs(argViews, checkedSig.paramTypes, checkedSig.paramNames, checkedSig.paramDefaults, 1u);
+                            out->callArgs = checkAndOrderCallArgs(argViews, checkedSig.paramTypes, checkedSig.paramNames, checkedSig.paramDefaults, 1u, nullptr, &checkedSig);
                             return out;
                         }
                     }
@@ -5032,6 +5308,46 @@ std::unique_ptr<HirExpr> TypeChecker::checkCallExpr(const AstExpr& expr, TypeId 
             return out;
         }
 
+        // 期望类型为 enum 时，省略枚举名的变体构造 Ok(42) / Err("...") 优先于其他同名符号（LANG.md 4.7）
+        if (m_types.isValid(expectedType)) {
+            TypeId expEnumTid = m_types.unwrapNullable(expectedType);
+            if (m_types.get(expEnumTid).kind == TypeKind::Enum) {
+                auto sit = m_structs.find(expEnumTid);
+                if (sit != m_structs.end()) {
+                    auto vit = sit->second.enumVariantByName.find(name);
+                    if (vit != sit->second.enumVariantByName.end()) {
+                        uint32_t vIdx = vit->second;
+                        const auto& vm = sit->second.enumVariants[vIdx];
+                        std::vector<TypeId> lfts = vm.fieldTypes;
+                        if (auto lfit = sit->second.logicalEnumVariantFieldTypes.find(vIdx); lfit != sit->second.logicalEnumVariantFieldTypes.end()) {
+                            lfts = lfit->second;
+                        }
+                        auto out = std::make_unique<HirExpr>();
+                        out->kind = HirExpr::Kind::EnumConstruct;
+                        out->loc = expr.loc;
+                        out->type = expEnumTid;
+                        out->enumVariantIndex = vIdx;
+                        if (!vm.hasPayload) {
+                            diagError(m_currentFile, expr.loc, "enum variant '" + name + "' takes no payload arguments and should be referenced without '()'");
+                        } else {
+                            std::vector<const AstExpr*> defs(vm.fieldTypes.size(), nullptr);
+                            std::vector<HirCallArgInit> ordered = checkAndOrderCallArgs(argViews, lfts, vm.fieldNames, defs, 0u);
+                            if (argViews.size() != vm.fieldTypes.size()) {
+                                diagError(m_currentFile, expr.loc, "enum variant '" + name + "' expects " + std::to_string(vm.fieldTypes.size()) + " argument(s), got " + std::to_string(argViews.size()));
+                            }
+                            out->enumPayloadArgs.resize(vm.fieldTypes.size());
+                            for (auto& a : ordered) {
+                                if (a.paramIndex < out->enumPayloadArgs.size()) {
+                                    out->enumPayloadArgs[a.paramIndex] = coerceExprToType(std::move(a.value), vm.fieldTypes[a.paramIndex], expr.loc, nullptr);
+                                }
+                            }
+                        }
+                        return out;
+                    }
+                }
+            }
+        }
+
         // 外层或当前 enum 作用域内的非限定变体构造 Ok(42)
         if (m_types.isValid(m_state.currentStructType)) {
             TypeId walkTid = m_state.currentStructType;
@@ -5094,12 +5410,59 @@ std::unique_ptr<HirExpr> TypeChecker::checkCallExpr(const AstExpr& expr, TypeId 
             }
         }
 
+        // 顶层泛型类型构造器 / 自动 Boxed(v) / 泛型函数调用
+        if (m_genericTypes.count(name)) {
+            if (auto gctor = tryResolveGenericTypeCtorCall(expr, name, argViews, expectedType)) {
+                return gctor;
+            }
+        }
+        if (name == "Boxed" && !m_typeByName.count("Boxed") && !m_genericTypes.count("Boxed") && argViews.size() == 1 && argViews[0].value != nullptr) {
+            TypeId elemT = INVALID_TYPE_ID;
+            if (expr.callTypeArgs.size() == 1) {
+                elemT = resolveTypeName(expr.callTypeArgs[0], m_currentFile);
+            }
+            auto valHir = checkExpr(*argViews[0].value, elemT, false);
+            if (!m_types.isValid(elemT)) {
+                elemT = valHir->type;
+            }
+            if (m_types.isValid(elemT)) {
+                if (checkNotMaterializedNullableNothing(elemT, expr.loc, m_currentFile, "a generic type argument")) {
+                    if (m_types.isReference(elemT)) {
+                        diagError(m_currentFile, expr.loc, "type argument '" + m_types.nameOf(elemT) + "' does not satisfy 'AnyValue' constraint for 'Boxed'");
+                    } else {
+                        TypeId boxTid = ensureBoxedClass(elemT, expr.loc);
+                        auto out = std::make_unique<HirExpr>();
+                        out->kind = HirExpr::Kind::Call;
+                        out->loc = expr.loc;
+                        out->symbolId = m_structs[boxTid].primaryCtorFuncId;
+                        out->type = boxTid;
+                        out->callArgs.push_back(HirCallArgInit{0u, coerceExprToType(std::move(valHir), elemT, argViews[0].loc, nullptr)});
+                        return out;
+                    }
+                }
+            }
+            auto err = std::make_unique<HirExpr>();
+            err->loc = expr.loc;
+            err->type = m_types.invalidType();
+            return err;
+        }
+        if (m_genericFuncs.count(name) && (!expr.callTypeArgs.empty() || !m_funcOverloads.count(name))) {
+            if (auto gcall = tryResolveGenericFuncCall(expr, name, argViews, expectedType)) {
+                return gcall;
+            }
+        }
+
         // 顶层函数调用
         auto out = std::make_unique<HirExpr>();
         out->kind = HirExpr::Kind::Call;
         out->loc = expr.loc;
         auto overIt = m_funcOverloads.find(name);
         if (overIt == m_funcOverloads.end()) {
+            if (m_genericFuncs.count(name)) {
+                if (auto gcall = tryResolveGenericFuncCall(expr, name, argViews, expectedType)) {
+                    return gcall;
+                }
+            }
             if (!name.empty() && name != "<invalid>") {
                 diagError(m_currentFile, expr.loc, "unresolved function '" + name + "'");
             }
@@ -5124,9 +5487,12 @@ std::unique_ptr<HirExpr> TypeChecker::checkCallExpr(const AstExpr& expr, TypeId 
             out->type = m_funcSigs[matchedId].returnType;
         }
         bool isPanicBuiltin = m_funcSigs[matchedId].isBuiltin && m_funcSigs[matchedId].name == "panic";
+        if (!m_funcSigs[matchedId].isBuiltin && !m_funcSigs[matchedId].isPrelude) {
+            checkPublicInlineAccess(m_funcSigs[matchedId].visibility, m_funcSigs[matchedId].isPublishedApi, m_funcSigs[matchedId].name, expr.loc);
+        }
         out->symbolId = matchedId;
         const std::vector<ExternalParamMode>* extModesPtr = m_funcSigs[matchedId].isExternal ? &m_funcSigs[matchedId].externalParamModes : nullptr;
-        out->callArgs = checkAndOrderCallArgs(argViews, m_funcSigs[matchedId].paramTypes, m_funcSigs[matchedId].paramNames, m_funcSigs[matchedId].paramDefaults, 0u, extModesPtr);
+        out->callArgs = checkAndOrderCallArgs(argViews, m_funcSigs[matchedId].paramTypes, m_funcSigs[matchedId].paramNames, m_funcSigs[matchedId].paramDefaults, 0u, extModesPtr, &m_funcSigs[matchedId]);
         if (isPanicBuiltin) {
             auto panicExpr = std::make_unique<HirExpr>();
             panicExpr->kind = HirExpr::Kind::Panic;
@@ -5223,6 +5589,12 @@ std::unique_ptr<HirExpr> TypeChecker::checkCallExpr(const AstExpr& expr, TypeId 
                     std::string enumPath = qualPath.substr(0, lastDot);
                     std::string varName = qualPath.substr(lastDot + 1);
                     TypeId enumTid = lookupNamedType(enumPath);
+                    if (enumTid == INVALID_TYPE_ID && m_genericTypes.count(enumPath)) {
+                        auto argViews = buildCallArgViews(expr.callArgs, expr.trailingLambda.get(), varName);
+                        if (auto gev = tryResolveGenericEnumVariantCall(expr, enumPath, varName, argViews, expectedType)) {
+                            return gev;
+                        }
+                    }
                     if (enumTid != INVALID_TYPE_ID && m_types.get(enumTid).kind == TypeKind::Enum) {
                         auto argViews = buildCallArgViews(expr.callArgs, expr.trailingLambda.get(), varName);
                         const auto& emeta = m_structs[enumTid];
@@ -5288,7 +5660,10 @@ std::unique_ptr<HirExpr> TypeChecker::checkCallExpr(const AstExpr& expr, TypeId 
             return err;
         }
 
-        TypeId unwrapped = m_types.unwrapNullable(recvType);
+        TypeId resOkT = INVALID_TYPE_ID;
+        TypeId resErrT = INVALID_TYPE_ID;
+        bool isResultRecv = extractResultTypes(recvType, resOkT, resErrT);
+        TypeId unwrapped = isResultRecv ? resOkT : m_types.unwrapNullable(recvType);
         uint32_t tmpId = allocLocalId();
         auto tmpRef = std::make_unique<HirExpr>();
         tmpRef->kind = HirExpr::Kind::LocalRef;
@@ -5296,7 +5671,16 @@ std::unique_ptr<HirExpr> TypeChecker::checkCallExpr(const AstExpr& expr, TypeId 
         tmpRef->type = unwrapped;
         tmpRef->symbolId = tmpId;
 
-        TypeId actionExp = m_types.isValid(expectedType) ? m_types.unwrapNullable(expectedType) : INVALID_TYPE_ID;
+        TypeId actionExp = INVALID_TYPE_ID;
+        if (m_types.isValid(expectedType)) {
+            TypeId expOk = INVALID_TYPE_ID;
+            TypeId expErr = INVALID_TYPE_ID;
+            if (isResultRecv && extractResultTypes(expectedType, expOk, expErr) && expErr == resErrT) {
+                actionExp = expOk;
+            } else if (!isResultRecv) {
+                actionExp = m_types.unwrapNullable(expectedType);
+            }
+        }
         auto action = checkCallOnMemberExpr(expr, std::move(tmpRef), mem.name, mem.object.get(), actionExp);
 
         auto out = std::make_unique<HirExpr>();
@@ -5313,6 +5697,14 @@ std::unique_ptr<HirExpr> TypeChecker::checkCallExpr(const AstExpr& expr, TypeId 
         out->safeAction = std::move(action);
         if (!m_types.isValid(actType)) {
             out->type = m_types.invalidType();
+        } else if (isResultRecv) {
+            TypeId innerOk = INVALID_TYPE_ID;
+            TypeId innerErr = INVALID_TYPE_ID;
+            if (extractResultTypes(actType, innerOk, innerErr) && innerErr == resErrT) {
+                out->type = actType; // 扁平化：不套娃 Result<Result<U, E>, E>
+            } else {
+                out->type = instantiateGenericType("Result", {actType, resErrT}, expr.loc, m_currentFile);
+            }
         } else if (actType == m_types.nothingType()) {
             out->type = m_types.nullableNothingType();
         } else {
@@ -5456,6 +5848,52 @@ std::unique_ptr<HirExpr> TypeChecker::checkCallOnMemberExpr(const AstExpr& expr,
         return out;
     }
 
+    if (rKind == TypeKind::AnyRef && recv && recv->kind == HirExpr::Kind::ParamRef) {
+        auto bit = m_state.paramInterfaceBounds.find(recv->symbolId);
+        if (bit != m_state.paramInterfaceBounds.end()) {
+            std::vector<const InterfaceMethodSig*> cands;
+            auto collectFrom = [&](TypeId iid) {
+                for (const auto& ms : m_interfaces[iid].abstractMethods) {
+                    if (ms.name == mName) {
+                        cands.push_back(&ms);
+                    }
+                }
+                for (TypeId sup : m_interfaces[iid].allSupers) {
+                    for (const auto& ms : m_interfaces[sup].abstractMethods) {
+                        if (ms.name == mName) {
+                            cands.push_back(&ms);
+                        }
+                    }
+                }
+            };
+            for (TypeId boundIface : bit->second) {
+                collectFrom(boundIface);
+            }
+            if (!cands.empty()) {
+                const InterfaceMethodSig* matched = matchInterfaceMethodOverload(cands, argViews, expr.loc, mName);
+                auto out = std::make_unique<HirExpr>();
+                out->kind = HirExpr::Kind::VirtualCall;
+                out->loc = expr.loc;
+                if (matched != nullptr) {
+                    out->vcallIfaceHash = m_types.get(matched->declaringInterface).typeHash;
+                    out->vcallSlotIdx = matched->slotIdx;
+                    out->type = matched->returnType;
+                    std::vector<TypeId> fullPT = {matched->declaringInterface};
+                    fullPT.insert(fullPT.end(), matched->paramTypes.begin(), matched->paramTypes.end());
+                    std::vector<std::string> fullPN = {"this"};
+                    fullPN.insert(fullPN.end(), matched->paramNames.begin(), matched->paramNames.end());
+                    std::vector<const AstExpr*> fullPD = {nullptr};
+                    fullPD.insert(fullPD.end(), matched->paramDefaults.begin(), matched->paramDefaults.end());
+                    out->object = std::move(recv);
+                    out->callArgs = checkAndOrderCallArgs(argViews, fullPT, fullPN, fullPD, 1u);
+                } else {
+                    out->type = m_types.invalidType();
+                }
+                return out;
+            }
+        }
+    }
+
     if (rKind == TypeKind::Interface) {
         std::vector<const InterfaceMethodSig*> cands;
         auto collectIfaceMethods = [&](TypeId iid) {
@@ -5587,6 +6025,7 @@ std::unique_ptr<HirExpr> TypeChecker::checkCallOnMemberExpr(const AstExpr& expr,
                 checkFunction(matchedId, *m_hirMod);
             }
             const auto& sig = m_funcSigs[matchedId];
+            checkPublicInlineAccess(sig.visibility, sig.isPublishedApi, sig.name, expr.loc);
             auto out = std::make_unique<HirExpr>();
             out->kind = HirExpr::Kind::MethodCall;
             out->loc = expr.loc;
@@ -5606,7 +6045,14 @@ std::unique_ptr<HirExpr> TypeChecker::checkCallOnMemberExpr(const AstExpr& expr,
             }
             out->object = std::move(recv);
             out->type = sig.returnType;
-            out->callArgs = checkAndOrderCallArgs(argViews, sig.paramTypes, sig.paramNames, sig.paramDefaults, 1u);
+            std::vector<TypeId> logicalParams = sig.paramTypes;
+            if (auto lpit = meta.logicalMethodParamTypes.find(matchedId); lpit != meta.logicalMethodParamTypes.end()) {
+                logicalParams = lpit->second;
+            }
+            out->callArgs = checkAndOrderCallArgs(argViews, logicalParams, sig.paramNames, sig.paramDefaults, 1u, nullptr, &sig);
+            if (auto lrit = meta.logicalMethodRetTypes.find(matchedId); lrit != meta.logicalMethodRetTypes.end() && m_types.isValid(lrit->second) && lrit->second != out->type) {
+                return wrapUncheckedRefCastIfNeeded(std::move(out), lrit->second);
+            }
             return out;
         }
         auto pit = meta.props.find(mName);
@@ -5621,6 +6067,27 @@ std::unique_ptr<HirExpr> TypeChecker::checkCallOnMemberExpr(const AstExpr& expr,
             }
             return checkClosureCall(expr, std::move(propRead), argViews);
         }
+    }
+
+    if (mName == "toAny" && argViews.empty()) {
+        if (m_types.isReference(recvType)) {
+            if (m_types.isNullable(recvType)) {
+                diagError(m_currentFile, expr.loc, "'toAny()' requires a non-nullable reference receiver or a value type, got '" + m_types.nameOf(recvType) + "'");
+                auto err = std::make_unique<HirExpr>();
+                err->loc = expr.loc;
+                err->type = m_types.invalidType();
+                return err;
+            }
+            return wrapUncheckedRefCastIfNeeded(std::move(recv), m_types.anyRefType());
+        }
+        TypeId boxTid = ensureBoxedClass(recvType, expr.loc);
+        auto call = std::make_unique<HirExpr>();
+        call->kind = HirExpr::Kind::Call;
+        call->loc = expr.loc;
+        call->symbolId = m_structs[boxTid].primaryCtorFuncId;
+        call->type = boxTid;
+        call->callArgs.push_back(HirCallArgInit{0u, std::move(recv)});
+        return wrapUncheckedRefCastIfNeeded(std::move(call), m_types.anyRefType());
     }
 
     if (mName == "toString" && argViews.empty()) {
@@ -5663,6 +6130,7 @@ std::unique_ptr<HirExpr> TypeChecker::checkCallOnMemberExpr(const AstExpr& expr,
         ExtFuncMatch em = resolveExtensionCall(recvType, mName, argViews, expr.loc);
         if (em.found) {
             const auto& sig = m_funcSigs[em.funcId];
+            checkPublicInlineAccess(sig.visibility, sig.isPublishedApi, sig.name, expr.loc);
             if (em.isMemberExt && sig.visibility == AstVisibility::Private && !isSameOrNestedTypeAccess(sig.ownerStructType)) {
                 diagError(m_currentFile, expr.loc, "cannot call private member extension function '" + mName + "'");
             }
@@ -5684,11 +6152,11 @@ std::unique_ptr<HirExpr> TypeChecker::checkCallOnMemberExpr(const AstExpr& expr,
                 }
                 out->object = std::move(recv);
                 out->type = sig.returnType;
-                out->callArgs = checkAndOrderCallArgs(argViews, sig.paramTypes, sig.paramNames, sig.paramDefaults, 1u);
+                out->callArgs = checkAndOrderCallArgs(argViews, sig.paramTypes, sig.paramNames, sig.paramDefaults, 1u, nullptr, &sig);
                 return out;
             }
             size_t prefixN = em.isMemberExt ? 2u : 1u;
-            auto ordered = checkAndOrderCallArgs(argViews, sig.paramTypes, sig.paramNames, sig.paramDefaults, prefixN);
+            auto ordered = checkAndOrderCallArgs(argViews, sig.paramTypes, sig.paramNames, sig.paramDefaults, prefixN, nullptr, &sig);
 
             auto out = std::make_unique<HirExpr>();
             out->kind = HirExpr::Kind::Call;
@@ -5705,6 +6173,13 @@ std::unique_ptr<HirExpr> TypeChecker::checkCallOnMemberExpr(const AstExpr& expr,
                 out->callArgs.push_back(std::move(a));
             }
             return out;
+        }
+    }
+
+    // 泛型顶层扩展函数调用（如 x.also { ... } / x.let { ... }）
+    if (m_genericExtFuncs.count(mName)) {
+        if (auto gext = tryResolveGenericExtCall(expr, recv, mName, argViews, rawRecvAst, expectedType)) {
+            return gext;
         }
     }
 
@@ -6370,7 +6845,10 @@ std::unique_ptr<HirExpr> TypeChecker::checkExpr(const AstExpr& expr, TypeId expe
             err->type = m_types.invalidType();
             return err;
         }
-        TypeId unwrapped = m_types.unwrapNullable(recvType);
+        TypeId resOkT = INVALID_TYPE_ID;
+        TypeId resErrT = INVALID_TYPE_ID;
+        bool isResultRecv = extractResultTypes(recvType, resOkT, resErrT);
+        TypeId unwrapped = isResultRecv ? resOkT : m_types.unwrapNullable(recvType);
         uint32_t tmpId = allocLocalId();
         auto tmpRef = std::make_unique<HirExpr>();
         tmpRef->kind = HirExpr::Kind::LocalRef;
@@ -6388,6 +6866,14 @@ std::unique_ptr<HirExpr> TypeChecker::checkExpr(const AstExpr& expr, TypeId expe
         out->safeAction = std::move(action);
         if (!m_types.isValid(actType)) {
             out->type = m_types.invalidType();
+        } else if (isResultRecv) {
+            TypeId innerOk = INVALID_TYPE_ID;
+            TypeId innerErr = INVALID_TYPE_ID;
+            if (extractResultTypes(actType, innerOk, innerErr) && innerErr == resErrT) {
+                out->type = actType;
+            } else {
+                out->type = instantiateGenericType("Result", {actType, resErrT}, expr.loc, m_currentFile);
+            }
         } else if (actType == m_types.nothingType()) {
             out->type = m_types.nullableNothingType();
         } else {
@@ -6411,6 +6897,24 @@ std::unique_ptr<HirExpr> TypeChecker::checkExpr(const AstExpr& expr, TypeId expe
             out->loc = expr.loc;
             if (rawIdxAsts.size() != 1) {
                 diagError(m_currentFile, expr.loc, "InlineArray indexing expects 1 index");
+                out->type = m_types.invalidType();
+                return out;
+            }
+            auto idxHir = checkExpr(*rawIdxAsts[0], m_types.intType(), false);
+            if (m_types.isValid(idxHir->type) && idxHir->type != m_types.intType() && idxHir->type != m_types.nothingType()) {
+                diagError(m_currentFile, rawIdxAsts[0]->loc, "index must have type 'Int', got '" + m_types.nameOf(idxHir->type) + "'");
+            }
+            out->type = m_types.get(objHir->type).elemType;
+            out->object = std::move(objHir);
+            out->indexExpr = std::move(idxHir);
+            return out;
+        }
+        if (m_types.isValid(objHir->type) && m_types.get(objHir->type).kind == TypeKind::RawArray) {
+            auto out = std::make_unique<HirExpr>();
+            out->kind = HirExpr::Kind::RawArrayGet;
+            out->loc = expr.loc;
+            if (rawIdxAsts.size() != 1) {
+                diagError(m_currentFile, expr.loc, "RawArray indexing expects 1 index");
                 out->type = m_types.invalidType();
                 return out;
             }
@@ -6520,6 +7024,16 @@ std::unique_ptr<HirExpr> TypeChecker::checkExpr(const AstExpr& expr, TypeId expe
         if (!m_types.isValid(opType) || opType == m_types.nothingType()) {
             return operand;
         }
+        TypeId resOkT = INVALID_TYPE_ID;
+        TypeId resErrT = INVALID_TYPE_ID;
+        if (extractResultTypes(opType, resOkT, resErrT)) {
+            auto out = std::make_unique<HirExpr>();
+            out->kind = HirExpr::Kind::NullAssert;
+            out->loc = expr.loc;
+            out->type = resOkT;
+            out->operand = std::move(operand);
+            return out;
+        }
         if (!m_types.isNullable(opType)) {
             return operand;
         }
@@ -6536,27 +7050,81 @@ std::unique_ptr<HirExpr> TypeChecker::checkExpr(const AstExpr& expr, TypeId expe
         if (!m_types.isValid(opType)) {
             return operand;
         }
-        if (!m_types.isNullable(opType)) {
-            diagError(m_currentFile, expr.loc, "postfix '?' requires a nullable operand, got '" + m_types.nameOf(opType) + "'");
+        TypeId resOkT = INVALID_TYPE_ID;
+        TypeId resErrT = INVALID_TYPE_ID;
+        bool isResultOp = extractResultTypes(opType, resOkT, resErrT);
+        if (!isResultOp && !m_types.isNullable(opType)) {
+            diagError(m_currentFile, expr.loc, "postfix '?' requires a nullable or Result<T, E> operand, got '" + m_types.nameOf(opType) + "'");
             return operand;
         }
         if (m_state.deferDepth > 0) {
             diagError(m_currentFile, expr.loc, "postfix '?' cannot be used inside 'defer'");
         }
-        bool directlyInUnannotatedLambda = !m_state.inGlobalInit && !m_types.isValid(m_state.currentReturnType) && !m_state.captureBarriers.empty() && m_state.captureBarriers.back().kind == CaptureBarrierKind::Lambda &&
-                                           !m_state.activeLambdas.empty() && !m_state.activeLambdas.back().hasExpectedReturn;
+        bool directlyInLambda = !m_state.captureBarriers.empty() && m_state.captureBarriers.back().kind == CaptureBarrierKind::Lambda;
+        bool isNonLocalProp = false;
         TypeId propRetType = m_state.currentReturnType;
+        bool directlyInUnannotatedLambda = false;
+        auto isCompatiblePropRet = [&](TypeId retT) -> bool {
+            if (!m_types.isValid(retT)) {
+                return false;
+            }
+            if (isResultOp) {
+                TypeId rok = INVALID_TYPE_ID;
+                TypeId rerr = INVALID_TYPE_ID;
+                return extractResultTypes(retT, rok, rerr) && rerr == resErrT;
+            }
+            return m_types.isNullable(retT);
+        };
+        if (directlyInLambda) {
+            bool canPenetrate = true;
+            bool hitCrossinline = false;
+            TypeId penetratedRet = m_state.currentReturnType;
+            for (size_t bi = m_state.captureBarriers.size(); bi > 0; --bi) {
+                const auto& cb = m_state.captureBarriers[bi - 1];
+                if (cb.kind != CaptureBarrierKind::Lambda) {
+                    break;
+                }
+                const auto& lctx = m_state.activeLambdas[cb.ctxIndex];
+                if (!lctx.isInlineLambda) {
+                    canPenetrate = false;
+                    break;
+                }
+                if (lctx.isCrossinline) {
+                    hitCrossinline = true;
+                    canPenetrate = false;
+                    break;
+                }
+                penetratedRet = lctx.outerReturnType;
+            }
+            if (canPenetrate) {
+                isNonLocalProp = true;
+                propRetType = penetratedRet;
+            } else if (hitCrossinline) {
+                if (!isCompatiblePropRet(m_state.currentReturnType)) {
+                    diagError(m_currentFile, expr.loc, "postfix '?' cannot perform a non-local return across a 'crossinline' lambda");
+                }
+            } else {
+                directlyInUnannotatedLambda = !m_state.inGlobalInit && !m_types.isValid(m_state.currentReturnType) && !m_state.activeLambdas.back().hasExpectedReturn;
+            }
+        }
         if (directlyInUnannotatedLambda) {
-            propRetType = m_types.nullableNothingType();
+            propRetType = isResultOp ? opType : m_types.nullableNothingType();
             m_state.activeLambdas.back().labeledReturnTypes.push_back(propRetType);
-        } else if (m_state.inGlobalInit || !m_types.isValid(m_state.currentReturnType) || !m_types.isNullable(m_state.currentReturnType)) {
-            diagError(m_currentFile, expr.loc, "postfix '?' requires enclosing function to have a nullable return type");
+        } else if (m_state.inGlobalInit || !isCompatiblePropRet(propRetType)) {
+            if (!directlyInLambda || isNonLocalProp || !m_state.activeLambdas.back().isCrossinline) {
+                if (isResultOp) {
+                    diagError(m_currentFile, expr.loc, "postfix '?' on 'Result<T, " + m_types.nameOf(resErrT) + ">' requires enclosing function to return 'Result<U, " + m_types.nameOf(resErrT) + ">'");
+                } else {
+                    diagError(m_currentFile, expr.loc, "postfix '?' requires enclosing function to have a nullable return type");
+                }
+            }
         }
         auto out = std::make_unique<HirExpr>();
         out->kind = HirExpr::Kind::Propagate;
         out->loc = expr.loc;
-        out->type = m_types.unwrapNullable(opType);
+        out->type = isResultOp ? resOkT : m_types.unwrapNullable(opType);
         out->castTargetType = propRetType;
+        out->isNonLocalReturn = isNonLocalProp;
         out->operand = std::move(operand);
         if (directlyInUnannotatedLambda) {
             m_state.activeLambdas.back().propagateExprs.push_back(out.get());
@@ -6571,7 +7139,17 @@ std::unique_ptr<HirExpr> TypeChecker::checkExpr(const AstExpr& expr, TypeId expe
         bool asVariant = false;
         if (resolveTypeOrEnumVariant(expr.targetType, lhs->type, m_currentFile, targetT, varOrd, asVariant)) {
             checkTypeCheckAndCastTargetAllowed(targetT, expr.loc, expr.isNegatedCheck ? "!is" : "is");
-            if (!checkStaticTypeRelation(lhs->type, targetT, varOrd)) {
+            if (varOrd < 0 && !canInferSharedGenericTargetFromStatic(lhs->type, targetT)) {
+                diagError(m_currentFile, expr.loc, "cannot check for instance of erased generic type '" + m_types.nameOf(targetT) + "'; type arguments cannot be inferred from static type '" + m_types.nameOf(lhs->type) + "'");
+            } else if (!checkStaticTypeRelation(lhs->type, targetT, varOrd)) {
+                if (m_inGenericInstantiation) {
+                    auto folded = std::make_unique<HirExpr>();
+                    folded->kind = HirExpr::Kind::BoolLit;
+                    folded->loc = expr.loc;
+                    folded->type = m_types.booleanType();
+                    folded->boolValue = expr.isNegatedCheck;
+                    return folded;
+                }
                 diagError(m_currentFile, expr.loc, "incompatible type check: '" + m_types.nameOf(lhs->type) + "' can never be '" + expr.targetType.name + "'");
             }
         }
@@ -6596,6 +7174,8 @@ std::unique_ptr<HirExpr> TypeChecker::checkExpr(const AstExpr& expr, TypeId expe
             if (asVariant) {
                 diagError(m_currentFile, expr.loc, "enum variant '" + expr.targetType.name + "' is not a standalone type and cannot be used with 'as'/'as?'; use 'is' or 'when' instead");
                 targetT = INVALID_TYPE_ID;
+            } else if (!canInferSharedGenericTargetFromStatic(lhs->type, targetT)) {
+                diagError(m_currentFile, expr.loc, "cannot cast to erased generic type '" + m_types.nameOf(targetT) + "'; type arguments cannot be inferred from static type '" + m_types.nameOf(lhs->type) + "'");
             } else if (!checkStaticTypeRelation(lhs->type, targetT, -1)) {
                 diagError(m_currentFile, expr.loc, "impossible cast from '" + m_types.nameOf(lhs->type) + "' to '" + m_types.nameOf(targetT) + "'");
             }
@@ -6620,12 +7200,16 @@ std::unique_ptr<HirExpr> TypeChecker::checkExpr(const AstExpr& expr, TypeId expe
         out->kind = HirExpr::Kind::Binary;
         out->loc = expr.loc;
 
-        // 空合并运算符 ?:
+        // 空合并运算符 ?:（支持 T? 与 Result<T, E>）
         if (expr.binaryOp == BinaryOp::Elvis) {
-            TypeId lhsExp = m_types.isValid(expectedType) ? m_types.internNullable(expectedType) : INVALID_TYPE_ID;
+            TypeId lhsExp = INVALID_TYPE_ID;
             auto lhsHir = checkExpr(*expr.lhs, lhsExp, false);
             TypeId lt = lhsHir->type;
-            TypeId rhsExp = m_types.isValid(expectedType) ? expectedType : (m_types.isValid(lt) ? m_types.unwrapNullable(lt) : INVALID_TYPE_ID);
+            TypeId resOkT = INVALID_TYPE_ID;
+            TypeId resErrT = INVALID_TYPE_ID;
+            bool isResultLhs = extractResultTypes(lt, resOkT, resErrT);
+            TypeId unwrappedLhs = isResultLhs ? resOkT : (m_types.isValid(lt) ? m_types.unwrapNullable(lt) : INVALID_TYPE_ID);
+            TypeId rhsExp = m_types.isValid(expectedType) ? expectedType : unwrappedLhs;
             auto rhsHir = checkExpr(*expr.rhs, rhsExp, false);
             TypeId rt = rhsHir->type;
             TypeId resType = m_types.invalidType();
@@ -6635,9 +7219,9 @@ std::unique_ptr<HirExpr> TypeChecker::checkExpr(const AstExpr& expr, TypeId expe
                 } else if (lt == m_types.nullableNothingType()) {
                     resType = rt;
                 } else if (rt == m_types.nothingType()) {
-                    resType = m_types.unwrapNullable(lt);
+                    resType = unwrappedLhs;
                 } else {
-                    resType = commonBranchType(m_types.unwrapNullable(lt), rt);
+                    resType = commonBranchType(unwrappedLhs, rt);
                     if (!m_types.isValid(resType)) {
                         diagError(m_currentFile, expr.loc, "incompatible types in '?:' operator: '" + m_types.nameOf(lt) + "' and '" + m_types.nameOf(rt) + "'");
                     }
@@ -7181,8 +7765,49 @@ std::unique_ptr<HirExpr> TypeChecker::checkExpr(const AstExpr& expr, TypeId expe
             return out;
         }
         if (directlyInLambda) {
-            const std::string& lbl = m_state.activeLambdas.back().label;
-            diagError(m_currentFile, expr.loc, std::string("'return' is not allowed inside a non-inline lambda; use 'return@") + (lbl.empty() ? std::string("label") : lbl) + "'");
+            bool canNonLocal = true;
+            bool hitCrossinline = false;
+            TypeId targetRetType = m_state.currentReturnType;
+            for (size_t bi = m_state.captureBarriers.size(); bi > 0; --bi) {
+                const auto& cb = m_state.captureBarriers[bi - 1];
+                if (cb.kind != CaptureBarrierKind::Lambda) {
+                    break;
+                }
+                const auto& lctx = m_state.activeLambdas[cb.ctxIndex];
+                if (!lctx.isInlineLambda) {
+                    canNonLocal = false;
+                    break;
+                }
+                if (lctx.isCrossinline) {
+                    hitCrossinline = true;
+                    canNonLocal = false;
+                    break;
+                }
+                targetRetType = lctx.outerReturnType;
+            }
+            if (!canNonLocal) {
+                if (hitCrossinline) {
+                    diagError(m_currentFile, expr.loc, "non-local 'return' is not allowed inside a 'crossinline' lambda");
+                } else {
+                    const std::string& lbl = m_state.activeLambdas.back().label;
+                    diagError(m_currentFile, expr.loc, std::string("'return' is not allowed inside a non-inline lambda; use 'return@") + (lbl.empty() ? std::string("label") : lbl) + "'");
+                }
+                return out;
+            }
+            out->isNonLocalReturn = true;
+            if (expr.returnValue) {
+                out->returnValue = checkExpr(*expr.returnValue, targetRetType, false);
+                if (m_types.isValid(targetRetType)) {
+                    if (targetRetType == m_types.unitType() && out->returnValue->type != m_types.unitType() && out->returnValue->type != m_types.nothingType()) {
+                        diagError(m_currentFile, expr.loc, "cannot return a value from a 'Unit' function");
+                    } else if (m_types.isValid(out->returnValue->type) && !m_types.isSubtype(out->returnValue->type, targetRetType)) {
+                        diagError(m_currentFile, expr.returnValue->loc, "return type mismatch: expected '" + m_types.nameOf(targetRetType) + "', got '" + m_types.nameOf(out->returnValue->type) + "'");
+                    }
+                    out->returnValue = coerceExprToType(std::move(out->returnValue), targetRetType, expr.returnValue->loc, nullptr);
+                }
+            } else if (m_types.isValid(targetRetType) && targetRetType != m_types.unitType()) {
+                diagError(m_currentFile, expr.loc, "missing return value of type '" + m_types.nameOf(targetRetType) + "'");
+            }
             return out;
         }
         if (m_state.inGlobalInit || (!m_types.isValid(m_state.currentReturnType) && m_state.scopes.empty())) {
@@ -7267,6 +7892,12 @@ std::unique_ptr<HirExpr> TypeChecker::checkMemberAccessOnExpr(const SourceLoc& l
         out->rawIntBits = m_types.get(objType).arrayLen;
         return out;
     }
+    if (m_types.get(objType).kind == TypeKind::RawArray && name == "length") {
+        out->kind = HirExpr::Kind::RawArrayLen;
+        out->type = m_types.intType();
+        out->object = std::move(objHir);
+        return out;
+    }
     TypeKind ok = m_types.get(objType).kind;
     if (ok == TypeKind::Interface) {
         const PropMeta* ipm = nullptr;
@@ -7342,6 +7973,9 @@ std::unique_ptr<HirExpr> TypeChecker::checkMemberAccessOnExpr(const SourceLoc& l
                     out->fieldIndex = vm.variantFieldIndices[fi];
                     out->symbolId = vm.physicalFieldIndices[fi];
                     out->type = vm.fieldTypes[fi];
+                    if (auto lfit = meta.logicalEnumVariantFieldTypes.find(vm.ordinal); lfit != meta.logicalEnumVariantFieldTypes.end() && fi < lfit->second.size() && lfit->second[fi] != out->type) {
+                        out = wrapUncheckedRefCastIfNeeded(std::move(out), lfit->second[fi]);
+                    }
                     return wrapWithSmartCastIfNeeded(std::move(out), m_state.smartCasts);
                 }
             }
@@ -7375,6 +8009,9 @@ std::unique_ptr<HirExpr> TypeChecker::checkMemberAccessOnExpr(const SourceLoc& l
                 out->object = std::move(objHir);
                 out->fieldIndex = pm.physicalFieldIndex;
                 out->type = pm.type;
+                if (auto lft = meta.logicalFieldTypes.find(name); lft != meta.logicalFieldTypes.end() && lft->second != out->type) {
+                    out = wrapUncheckedRefCastIfNeeded(std::move(out), lft->second);
+                }
                 if (pm.isLateinit) {
                     auto chk = std::make_unique<HirExpr>();
                     chk->kind = HirExpr::Kind::LateinitCheck;

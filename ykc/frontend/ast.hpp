@@ -73,6 +73,19 @@ struct AstTypeName {
     std::shared_ptr<AstTypeName> funcReturnType;
 };
 
+struct AstTypeParam {
+    SourceLoc loc;
+    std::string name;
+    bool hasUpperBound = false;
+    AstTypeName upperBound;
+};
+
+struct AstWhereConstraint {
+    SourceLoc loc;
+    std::string paramName;
+    AstTypeName bound;
+};
+
 struct AstCallArg {
     SourceLoc loc;
     std::string name;
@@ -212,6 +225,7 @@ struct AstExpr {
     std::vector<AstLambdaParam> lambdaParams;
     std::unique_ptr<AstExpr> lambdaBody;
     bool hasQualifier = false;
+    std::vector<AstTypeName> funcRefTypeArgs;
 
     // If
     std::unique_ptr<AstExpr> cond;
@@ -296,6 +310,8 @@ struct AstParam {
     bool hasValVar = false;
     bool isVal = true;
     bool isOverride = false;
+    bool isNoinline = false;
+    bool isCrossinline = false;
     AstVisibility visibility = AstVisibility::Internal;
     std::vector<AstAnnotation> annotations;
 };
@@ -308,8 +324,11 @@ struct AstFuncDecl {
     bool isOverride = false;
     bool isOperator = false;
     bool isInfix = false;
+    bool isInline = false;
     bool isPrelude = false;
     std::vector<AstAnnotation> annotations;
+    std::vector<AstTypeParam> typeParams;
+    std::vector<AstWhereConstraint> whereConstraints;
     bool hasReceiver = false;
     AstTypeName receiverType;
     std::string name;
@@ -337,6 +356,8 @@ struct AstGlobalVarDecl {
     bool isConst = false;
     bool isLateinit = false;
     std::vector<AstAnnotation> annotations;
+    std::vector<AstTypeParam> typeParams;
+    std::vector<AstWhereConstraint> whereConstraints;
     bool hasReceiver = false;
     AstTypeName receiverType;
     std::string name;
@@ -353,6 +374,7 @@ struct AstTypeAliasDecl {
     AstVisibility visibility = AstVisibility::Internal;
     std::vector<AstAnnotation> annotations;
     std::string name;
+    std::vector<AstTypeParam> typeParams;
     AstTypeName targetType;
 };
 
@@ -419,6 +441,8 @@ struct AstTypeDecl {
     bool isAnonymous = false;
     std::vector<AstAnnotation> annotations;
     std::string name;
+    std::vector<AstTypeParam> typeParams;
+    std::vector<AstWhereConstraint> whereConstraints;
     bool hasPrimaryCtor = false;
     std::vector<AstParam> primaryParams;
     std::vector<AstTypeName> superInterfaces;

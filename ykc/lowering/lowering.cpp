@@ -178,6 +178,16 @@ const char* opName(LirOp op) {
         return "closure.new";
     case LirOp::CallClosure:
         return "closure.call";
+    case LirOp::RawArrayNew:
+        return "raw_array.new";
+    case LirOp::RawArrayLen:
+        return "raw_array.len";
+    case LirOp::RawArrayGet:
+        return "raw_array.get";
+    case LirOp::RawArraySet:
+        return "raw_array.set";
+    case LirOp::RawArrayCopy:
+        return "raw_array.copy";
     }
     return "?";
 }
@@ -362,6 +372,8 @@ Lowering::ResolvedLValue Lowering::resolveLValueOnce(const HirLValue& lv) {
             bc.immU64 = arrLen;
             emit(std::move(bc));
             rs.indexLocal = idxLocal;
+        } else if (step.kind == HirLValueStep::Kind::RawArrayIndex && step.indexExpr) {
+            rs.indexLocal = lowerExpr(*step.indexExpr);
         } else if (step.kind == HirLValueStep::Kind::OperatorIndex) {
             for (const auto& idxArg : step.indexArgs) {
                 uint32_t aLoc = lowerExpr(*idxArg);
@@ -520,6 +532,16 @@ uint32_t Lowering::readLValueChain(const ResolvedLValue& rlv, std::vector<uint32
             if (!hasElemVal && s.resultType == m_hir->types.unitType()) {
                 emit(LirInst{LirOp::ZeroInit, s.loc, s.resultType, INVALID_TYPE_ID, nextLocal});
             }
+        } else if (s.kind == HirLValueStep::Kind::RawArrayIndex) {
+            LirInst ag;
+            ag.op = LirOp::RawArrayGet;
+            ag.loc = s.loc;
+            ag.srcType = s.containerType;
+            ag.type = s.resultType;
+            ag.dst = nextLocal;
+            ag.lhs = outChainLocals[i];
+            ag.rhs = s.indexLocal;
+            emit(std::move(ag));
         } else {
             LirInst ag;
             ag.op = LirOp::ArrayGet;
@@ -695,6 +717,18 @@ void Lowering::writeLValueChain(const ResolvedLValue& rlv, const std::vector<uin
                     break;
                 }
             }
+        } else if (s.kind == HirLValueStep::Kind::RawArrayIndex) {
+            LirInst as;
+            as.op = LirOp::RawArraySet;
+            as.loc = s.loc;
+            as.type = s.containerType;
+            as.srcType = s.resultType;
+            as.lhs = containerLocal;
+            as.rhs = s.indexLocal;
+            as.args.push_back(curVal);
+            emit(std::move(as));
+            stoppedAtRef = true;
+            break;
         } else {
             LirInst as;
             as.op = LirOp::ArraySet;
@@ -2387,8 +2421,114 @@ uint32_t Lowering::lowerTypeCheckValue(uint32_t srcLocal, TypeId srcType, TypeId
     return res;
 }
 
+static bool isResultEnumType(const TypeTable& types, TypeId tid, TypeId& outOkType, TypeId& outErrType) {
+    if (!types.isValid(tid) || types.isNullable(tid)) {
+        return false;
+    }
+    const TypeInfo& ti = types.get(tid);
+    if (ti.kind != TypeKind::Enum || ti.genericBaseName != "Result" || ti.genericDisplayArgs.size() != 2) {
+        return false;
+    }
+    if (ti.enumVariants.size() < 2 || ti.enumVariants[0].name != "Ok" || ti.enumVariants[1].name != "Err") {
+        return false;
+    }
+    outOkType = ti.genericDisplayArgs[0];
+    outErrType = ti.genericDisplayArgs[1];
+    return types.isValid(outOkType) && types.isValid(outErrType);
+}
+
 uint32_t Lowering::lowerSafeMemberOrCall(const HirExpr& expr) {
     TypeId recvType = expr.object->type;
+    TypeId resOkT = INVALID_TYPE_ID;
+    TypeId resErrT = INVALID_TYPE_ID;
+    if (isResultEnumType(m_hir->types, recvType, resOkT, resErrT)) {
+        if (expr.safeTempLocalId >= m_hirLocalMap.size()) {
+            m_hirLocalMap.resize(expr.safeTempLocalId + 1, INVALID_LIR_ID);
+        }
+        uint32_t src = lowerExpr(*expr.object);
+        if (!isCurrentOpen()) {
+            return INVALID_LIR_ID;
+        }
+        const auto& srcTi = m_hir->types.get(recvType);
+        const auto& dstTi = m_hir->types.get(expr.type);
+        uint32_t res = newTemp(expr.type, "res_safe");
+        uint32_t tag = newTemp(m_hir->types.uintType(), "_rtag");
+        emit(LirInst{LirOp::EnumGetTag, expr.loc, m_hir->types.uintType(), recvType, tag, src});
+        uint32_t zero = newTemp(m_hir->types.uintType(), "");
+        LirInst cz{LirOp::ConstInt, expr.loc, m_hir->types.uintType(), INVALID_TYPE_ID, zero};
+        cz.immU64 = 0u;
+        emit(std::move(cz));
+        uint32_t isOk = newTemp(m_hir->types.booleanType(), "");
+        emit(LirInst{LirOp::Eq, expr.loc, m_hir->types.booleanType(), m_hir->types.uintType(), isOk, tag, zero});
+
+        uint32_t okBB = newBlock("res_safe_ok");
+        uint32_t errBB = newBlock("res_safe_err");
+        uint32_t mergeBB = newBlock("res_safe_merge");
+        bool reachesMerge = false;
+        terminateBranch(isOk, okBB, errBB, expr.loc);
+
+        switchToBlock(errBB);
+        emit(LirInst{LirOp::ZeroInit, expr.loc, expr.type, INVALID_TYPE_ID, res});
+        LirInst stErr{LirOp::EnumSetTag, expr.loc, expr.type, INVALID_TYPE_ID, res};
+        stErr.immU64 = 1u;
+        emit(std::move(stErr));
+        if (!srcTi.enumVariants[1].fields.empty() && !dstTi.enumVariants[1].fields.empty()) {
+            const auto& sef = srcTi.enumVariants[1].fields[0];
+            const auto& def = dstTi.enumVariants[1].fields[0];
+            uint32_t errVal = newTemp(sef.type, "_rerr");
+            LirInst eg{LirOp::EnumFieldGet, expr.loc, sef.type, recvType, errVal, src};
+            eg.targetId = sef.physicalFieldIndex;
+            eg.immU64 = (1ULL << 32u);
+            emit(std::move(eg));
+            LirInst es{LirOp::EnumFieldSet, expr.loc, expr.type, def.type, INVALID_LIR_ID, res, errVal};
+            es.targetId = def.physicalFieldIndex;
+            es.immU64 = (1ULL << 32u);
+            emit(std::move(es));
+        }
+        terminateJump(mergeBB, expr.loc);
+        reachesMerge = true;
+
+        switchToBlock(okBB);
+        uint32_t okVal = newTemp(resOkT, "_rok");
+        if (!srcTi.enumVariants[0].fields.empty()) {
+            const auto& sof = srcTi.enumVariants[0].fields[0];
+            uint32_t rawOk = newTemp(sof.type, "");
+            LirInst eg{LirOp::EnumFieldGet, expr.loc, sof.type, recvType, rawOk, src};
+            eg.targetId = sof.physicalFieldIndex;
+            emit(std::move(eg));
+            emitCopy(okVal, rawOk, resOkT, expr.loc);
+        }
+        m_hirLocalMap[expr.safeTempLocalId] = okVal;
+        uint32_t actVal = lowerExpr(*expr.safeAction);
+        if (isCurrentOpen()) {
+            if (expr.safeAction->type == expr.type) {
+                emitCopy(res, actVal, expr.type, expr.loc);
+            } else {
+                emit(LirInst{LirOp::ZeroInit, expr.loc, expr.type, INVALID_TYPE_ID, res});
+                LirInst stOk{LirOp::EnumSetTag, expr.loc, expr.type, INVALID_TYPE_ID, res};
+                stOk.immU64 = 0u;
+                emit(std::move(stOk));
+                if (!dstTi.enumVariants[0].fields.empty()) {
+                    const auto& dof = dstTi.enumVariants[0].fields[0];
+                    uint32_t packed = ensureUnitLocal(actVal, expr.safeAction->type, expr.loc);
+                    uint32_t casted = newTemp(dof.type, "");
+                    emitCopy(casted, packed, dof.type, expr.loc);
+                    LirInst es{LirOp::EnumFieldSet, expr.loc, expr.type, dof.type, INVALID_LIR_ID, res, casted};
+                    es.targetId = dof.physicalFieldIndex;
+                    emit(std::move(es));
+                }
+            }
+            terminateJump(mergeBB, expr.loc);
+            reachesMerge = true;
+        }
+        if (reachesMerge) {
+            switchToBlock(mergeBB);
+            return res;
+        }
+        m_curBlock = INVALID_LIR_ID;
+        return INVALID_LIR_ID;
+    }
+
     TypeId unwrappedType = m_hir->types.unwrapNullable(recvType);
     if (expr.safeTempLocalId >= m_hirLocalMap.size()) {
         m_hirLocalMap.resize(expr.safeTempLocalId + 1, INVALID_LIR_ID);
@@ -2652,6 +2792,60 @@ uint32_t Lowering::lowerExpr(const HirExpr& expr) {
             terminateUnreachable(expr.loc);
             return INVALID_LIR_ID;
         }
+        TypeId resOkT = INVALID_TYPE_ID;
+        TypeId resErrT = INVALID_TYPE_ID;
+        if (expr.kind == HirExpr::Kind::NullAssert && isResultEnumType(m_hir->types, srcType, resOkT, resErrT)) {
+            const auto& srcTi = m_hir->types.get(srcType);
+            uint32_t tag = newTemp(m_hir->types.uintType(), "_rtag");
+            emit(LirInst{LirOp::EnumGetTag, expr.loc, m_hir->types.uintType(), srcType, tag, src});
+            uint32_t zero = newTemp(m_hir->types.uintType(), "");
+            LirInst cz{LirOp::ConstInt, expr.loc, m_hir->types.uintType(), INVALID_TYPE_ID, zero};
+            cz.immU64 = 0u;
+            emit(std::move(cz));
+            uint32_t isOk = newTemp(m_hir->types.booleanType(), "");
+            emit(LirInst{LirOp::Eq, expr.loc, m_hir->types.booleanType(), m_hir->types.uintType(), isOk, tag, zero});
+
+            uint32_t okBB = newBlock("rassert_ok");
+            uint32_t failBB = newBlock("rassert_err");
+            terminateBranch(isOk, okBB, failBB, expr.loc);
+
+            switchToBlock(failBB);
+            uint32_t prefix = newTemp(m_hir->types.stringType(), "_rpref");
+            LirInst cp{LirOp::ConstString, expr.loc, m_hir->types.stringType(), INVALID_TYPE_ID, prefix};
+            cp.immStr = "unwrap failed on Err: ";
+            emit(std::move(cp));
+            uint32_t errStr = prefix;
+            if (!srcTi.enumVariants[1].fields.empty()) {
+                const auto& sef = srcTi.enumVariants[1].fields[0];
+                uint32_t rawErr = newTemp(sef.type, "_rerr");
+                LirInst eg{LirOp::EnumFieldGet, expr.loc, sef.type, srcType, rawErr, src};
+                eg.targetId = sef.physicalFieldIndex;
+                eg.immU64 = (1ULL << 32u);
+                emit(std::move(eg));
+                uint32_t errVal = newTemp(resErrT, "");
+                emitCopy(errVal, rawErr, resErrT, expr.loc);
+                uint32_t eToStr = lowerToString(errVal, resErrT, expr.loc);
+                errStr = newTemp(m_hir->types.stringType(), "_rmsg");
+                emit(LirInst{LirOp::StrConcat, expr.loc, m_hir->types.stringType(), INVALID_TYPE_ID, errStr, prefix, eToStr});
+            }
+            emit(LirInst{LirOp::Panic, expr.loc, m_hir->types.nothingType(), INVALID_TYPE_ID, INVALID_LIR_ID, errStr});
+            terminateUnreachable(expr.loc);
+
+            switchToBlock(okBB);
+            if (expr.type == m_hir->types.unitType()) {
+                return INVALID_LIR_ID;
+            }
+            uint32_t dst = newTemp(expr.type, "_rok");
+            if (!srcTi.enumVariants[0].fields.empty()) {
+                const auto& sof = srcTi.enumVariants[0].fields[0];
+                uint32_t rawOk = newTemp(sof.type, "");
+                LirInst eg{LirOp::EnumFieldGet, expr.loc, sof.type, srcType, rawOk, src};
+                eg.targetId = sof.physicalFieldIndex;
+                emit(std::move(eg));
+                emitCopy(dst, rawOk, expr.type, expr.loc);
+            }
+            return dst;
+        }
         if (!m_hir->types.isNullable(srcType)) {
             return src;
         }
@@ -2686,6 +2880,61 @@ uint32_t Lowering::lowerExpr(const HirExpr& expr) {
             return INVALID_LIR_ID;
         }
         TypeId lt = expr.object->type;
+        TypeId resOkT = INVALID_TYPE_ID;
+        TypeId resErrT = INVALID_TYPE_ID;
+        if (isResultEnumType(m_hir->types, lt, resOkT, resErrT)) {
+            const auto& srcTi = m_hir->types.get(lt);
+            bool producesVal = expr.type != m_hir->types.unitType() && expr.type != m_hir->types.nothingType();
+            uint32_t res = producesVal ? newTemp(expr.type, "relvis_res") : INVALID_LIR_ID;
+            uint32_t tag = newTemp(m_hir->types.uintType(), "_rtag");
+            emit(LirInst{LirOp::EnumGetTag, expr.loc, m_hir->types.uintType(), lt, tag, l});
+            uint32_t zero = newTemp(m_hir->types.uintType(), "");
+            LirInst cz{LirOp::ConstInt, expr.loc, m_hir->types.uintType(), INVALID_TYPE_ID, zero};
+            cz.immU64 = 0u;
+            emit(std::move(cz));
+            uint32_t isOk = newTemp(m_hir->types.booleanType(), "");
+            emit(LirInst{LirOp::Eq, expr.loc, m_hir->types.booleanType(), m_hir->types.uintType(), isOk, tag, zero});
+
+            uint32_t okBB = newBlock("relvis_ok");
+            uint32_t errBB = newBlock("relvis_else");
+            uint32_t mergeBB = newBlock("relvis_merge");
+            bool reachesMerge = false;
+            terminateBranch(isOk, okBB, errBB, expr.loc);
+
+            switchToBlock(okBB);
+            if (producesVal && !srcTi.enumVariants[0].fields.empty()) {
+                const auto& sof = srcTi.enumVariants[0].fields[0];
+                uint32_t rawOk = newTemp(sof.type, "");
+                LirInst eg{LirOp::EnumFieldGet, expr.loc, sof.type, lt, rawOk, l};
+                eg.targetId = sof.physicalFieldIndex;
+                emit(std::move(eg));
+                if (m_hir->types.isNullableValue(expr.type) && !m_hir->types.isNullableValue(resOkT)) {
+                    uint32_t okVal = newTemp(resOkT, "");
+                    emitCopy(okVal, rawOk, resOkT, expr.loc);
+                    emit(LirInst{LirOp::NullableSetVal, expr.loc, expr.type, resOkT, res, okVal});
+                } else {
+                    emitCopy(res, rawOk, expr.type, expr.loc);
+                }
+            }
+            terminateJump(mergeBB, expr.loc);
+            reachesMerge = true;
+
+            switchToBlock(errBB);
+            uint32_t r = lowerExpr(*expr.fallbackExpr);
+            if (isCurrentOpen()) {
+                if (producesVal && r != INVALID_LIR_ID) {
+                    emitCopy(res, r, expr.type, expr.fallbackExpr->loc);
+                }
+                terminateJump(mergeBB, expr.loc);
+                reachesMerge = true;
+            }
+            if (reachesMerge) {
+                switchToBlock(mergeBB);
+                return res;
+            }
+            m_curBlock = INVALID_LIR_ID;
+            return INVALID_LIR_ID;
+        }
         if (lt == m_hir->types.nullableNothingType()) {
             return lowerExpr(*expr.fallbackExpr);
         }
@@ -2751,6 +3000,80 @@ uint32_t Lowering::lowerExpr(const HirExpr& expr) {
         }
         TypeId opType = expr.operand->type;
         TypeId retType = expr.castTargetType;
+        auto emitPropExit = [&](uint32_t retVal) {
+            if (expr.propagateInlineTargetId != INVALID_LIR_ID) {
+                for (size_t i = m_inlineBlockStack.size(); i > 0; --i) {
+                    if (m_inlineBlockStack[i - 1].blockId == expr.propagateInlineTargetId) {
+                        auto& tgt = m_inlineBlockStack[i - 1];
+                        if (tgt.resultLocal != INVALID_LIR_ID) {
+                            emitCopy(tgt.resultLocal, retVal, tgt.resultType, expr.loc);
+                        }
+                        tgt.reachedExit = true;
+                        runDefersDownTo(tgt.deferScopeIndex);
+                        if (isCurrentOpen()) {
+                            terminateJump(tgt.exitBlock, expr.loc);
+                        }
+                        return;
+                    }
+                }
+            }
+            runDefersDownTo(0u);
+            terminateReturn(true, retVal, expr.loc);
+        };
+        TypeId resOkT = INVALID_TYPE_ID;
+        TypeId resErrT = INVALID_TYPE_ID;
+        if (isResultEnumType(m_hir->types, opType, resOkT, resErrT)) {
+            const auto& srcTi = m_hir->types.get(opType);
+            const auto& dstTi = m_hir->types.get(retType);
+            uint32_t tag = newTemp(m_hir->types.uintType(), "_rtag");
+            emit(LirInst{LirOp::EnumGetTag, expr.loc, m_hir->types.uintType(), opType, tag, src});
+            uint32_t zero = newTemp(m_hir->types.uintType(), "");
+            LirInst cz{LirOp::ConstInt, expr.loc, m_hir->types.uintType(), INVALID_TYPE_ID, zero};
+            cz.immU64 = 0u;
+            emit(std::move(cz));
+            uint32_t isOk = newTemp(m_hir->types.booleanType(), "");
+            emit(LirInst{LirOp::Eq, expr.loc, m_hir->types.booleanType(), m_hir->types.uintType(), isOk, tag, zero});
+
+            uint32_t okBB = newBlock("rprop_ok");
+            uint32_t errBB = newBlock("rprop_err");
+            terminateBranch(isOk, okBB, errBB, expr.loc);
+
+            switchToBlock(errBB);
+            uint32_t retErr = newTemp(retType, "_rprop_err");
+            emit(LirInst{LirOp::ZeroInit, expr.loc, retType, INVALID_TYPE_ID, retErr});
+            LirInst stErr{LirOp::EnumSetTag, expr.loc, retType, INVALID_TYPE_ID, retErr};
+            stErr.immU64 = 1u;
+            emit(std::move(stErr));
+            if (!srcTi.enumVariants[1].fields.empty() && !dstTi.enumVariants[1].fields.empty()) {
+                const auto& sef = srcTi.enumVariants[1].fields[0];
+                const auto& def = dstTi.enumVariants[1].fields[0];
+                uint32_t errVal = newTemp(sef.type, "_rerr");
+                LirInst eg{LirOp::EnumFieldGet, expr.loc, sef.type, opType, errVal, src};
+                eg.targetId = sef.physicalFieldIndex;
+                eg.immU64 = (1ULL << 32u);
+                emit(std::move(eg));
+                LirInst es{LirOp::EnumFieldSet, expr.loc, retType, def.type, INVALID_LIR_ID, retErr, errVal};
+                es.targetId = def.physicalFieldIndex;
+                es.immU64 = (1ULL << 32u);
+                emit(std::move(es));
+            }
+            emitPropExit(retErr);
+
+            switchToBlock(okBB);
+            if (expr.type == m_hir->types.unitType()) {
+                return INVALID_LIR_ID;
+            }
+            uint32_t dst = newTemp(expr.type, "_rok");
+            if (!srcTi.enumVariants[0].fields.empty()) {
+                const auto& sof = srcTi.enumVariants[0].fields[0];
+                uint32_t rawOk = newTemp(sof.type, "");
+                LirInst eg{LirOp::EnumFieldGet, expr.loc, sof.type, opType, rawOk, src};
+                eg.targetId = sof.physicalFieldIndex;
+                emit(std::move(eg));
+                emitCopy(dst, rawOk, expr.type, expr.loc);
+            }
+            return dst;
+        }
         if (opType == m_hir->types.nullableNothingType()) {
             uint32_t retNull = newTemp(retType, "_prop_null");
             if (m_hir->types.isNullableValue(retType)) {
@@ -2758,8 +3081,7 @@ uint32_t Lowering::lowerExpr(const HirExpr& expr) {
             } else {
                 emit(LirInst{LirOp::ZeroInit, expr.loc, retType, INVALID_TYPE_ID, retNull});
             }
-            runDefersDownTo(0u);
-            terminateReturn(true, retNull, expr.loc);
+            emitPropExit(retNull);
             return INVALID_LIR_ID;
         }
         uint32_t isNull = lowerIsNullCheck(src, opType, expr.loc);
@@ -2774,8 +3096,7 @@ uint32_t Lowering::lowerExpr(const HirExpr& expr) {
         } else {
             emit(LirInst{LirOp::ZeroInit, expr.loc, retType, INVALID_TYPE_ID, retNull});
         }
-        runDefersDownTo(0u);
-        terminateReturn(true, retNull, expr.loc);
+        emitPropExit(retNull);
 
         switchToBlock(okBB);
         if (expr.type == m_hir->types.unitType()) {
@@ -3130,6 +3451,51 @@ uint32_t Lowering::lowerExpr(const HirExpr& expr) {
         uint32_t dst = newTemp(expr.type, "");
         emit(LirInst{LirOp::ArrayGet, expr.loc, expr.type, expr.object->type, dst, obj, idx});
         return dst;
+    }
+    case HirExpr::Kind::RawArrayAlloc: {
+        uint32_t lenLocal = lowerExpr(*expr.operand);
+        if (!isCurrentOpen() || lenLocal == INVALID_LIR_ID) {
+            return INVALID_LIR_ID;
+        }
+        uint32_t dst = newTemp(expr.type, "");
+        emit(LirInst{LirOp::RawArrayNew, expr.loc, expr.type, INVALID_TYPE_ID, dst, lenLocal});
+        return dst;
+    }
+    case HirExpr::Kind::RawArrayLen: {
+        uint32_t arrLocal = lowerExpr(*expr.object);
+        if (!isCurrentOpen() || arrLocal == INVALID_LIR_ID) {
+            return INVALID_LIR_ID;
+        }
+        uint32_t dst = newTemp(expr.type, "");
+        emit(LirInst{LirOp::RawArrayLen, expr.loc, expr.type, expr.object->type, dst, arrLocal});
+        return dst;
+    }
+    case HirExpr::Kind::RawArrayGet: {
+        uint32_t arrLocal = lowerExpr(*expr.object);
+        if (!isCurrentOpen() || arrLocal == INVALID_LIR_ID) {
+            return INVALID_LIR_ID;
+        }
+        uint32_t idxLocal = lowerExpr(*expr.indexExpr);
+        if (!isCurrentOpen() || idxLocal == INVALID_LIR_ID) {
+            return INVALID_LIR_ID;
+        }
+        uint32_t dst = newTemp(expr.type, "");
+        emit(LirInst{LirOp::RawArrayGet, expr.loc, expr.type, expr.object->type, dst, arrLocal, idxLocal});
+        return dst;
+    }
+    case HirExpr::Kind::RawArrayCopy: {
+        std::vector<uint32_t> argLocals;
+        for (const auto& a : expr.callArgs) {
+            uint32_t al = lowerExpr(*a.value);
+            if (!isCurrentOpen() || al == INVALID_LIR_ID) {
+                return INVALID_LIR_ID;
+            }
+            argLocals.push_back(al);
+        }
+        LirInst cp{LirOp::RawArrayCopy, expr.loc, m_hir->types.unitType(), INVALID_TYPE_ID, INVALID_LIR_ID};
+        cp.args = std::move(argLocals);
+        emit(std::move(cp));
+        return INVALID_LIR_ID;
     }
     case HirExpr::Kind::Unary: {
         uint32_t val = lowerExpr(*expr.operand);
@@ -3901,6 +4267,82 @@ uint32_t Lowering::lowerExpr(const HirExpr& expr) {
         return lowerWhen(expr);
     case HirExpr::Kind::Block:
         return lowerBlock(expr);
+    case HirExpr::Kind::InlineBlock: {
+        uint32_t exitBB = newBlock("inline_exit");
+        bool hasRes = (m_hir->types.isValid(expr.type) && expr.type != m_hir->types.unitType() && expr.type != m_hir->types.nothingType());
+        uint32_t resLocal = hasRes ? newTemp(expr.type, "_inl_res") : INVALID_LIR_ID;
+        size_t deferIdx = m_deferStack.size();
+        m_deferStack.push_back(DeferScope{INVALID_LIR_ID, {}});
+        m_inlineBlockStack.push_back(InlineBlockTarget{expr.symbolId, resLocal, exitBB, deferIdx, expr.type, false});
+
+        for (const auto& stmt : expr.stmts) {
+            if (!isCurrentOpen()) {
+                break;
+            }
+            lowerStmt(*stmt);
+        }
+        if (isCurrentOpen()) {
+            uint32_t tailVal = INVALID_LIR_ID;
+            if (expr.tailExpr) {
+                tailVal = lowerExpr(*expr.tailExpr);
+            }
+            if (isCurrentOpen()) {
+                if (hasRes && tailVal != INVALID_LIR_ID) {
+                    emitCopy(resLocal, tailVal, expr.type, expr.loc);
+                }
+                runSingleScopeDefers(deferIdx);
+                if (isCurrentOpen()) {
+                    m_inlineBlockStack.back().reachedExit = true;
+                    terminateJump(exitBB, expr.loc);
+                }
+            }
+        }
+        bool reached = m_inlineBlockStack.back().reachedExit;
+        m_inlineBlockStack.pop_back();
+        m_deferStack.pop_back();
+        switchToBlock(exitBB);
+        if (!reached) {
+            terminateUnreachable(expr.loc);
+            return INVALID_LIR_ID;
+        }
+        return resLocal;
+    }
+    case HirExpr::Kind::InlineReturn: {
+        InlineBlockTarget* target = nullptr;
+        for (size_t i = m_inlineBlockStack.size(); i > 0; --i) {
+            if (m_inlineBlockStack[i - 1].blockId == expr.symbolId) {
+                target = &m_inlineBlockStack[i - 1];
+                break;
+            }
+        }
+        if (target == nullptr) {
+            return INVALID_LIR_ID;
+        }
+        if (expr.returnValue) {
+            uint32_t v = lowerExpr(*expr.returnValue);
+            if (!isCurrentOpen()) {
+                return INVALID_LIR_ID;
+            }
+            if (target->resultLocal != INVALID_LIR_ID && v != INVALID_LIR_ID) {
+                emitCopy(target->resultLocal, v, target->resultType, expr.loc);
+            }
+        }
+        target->reachedExit = true;
+        runDefersDownTo(target->deferScopeIndex);
+        if (isCurrentOpen()) {
+            terminateJump(target->exitBlock, expr.loc);
+        }
+        return INVALID_LIR_ID;
+    }
+    case HirExpr::Kind::UncheckedRefCast: {
+        uint32_t src = lowerExpr(*expr.operand);
+        if (!isCurrentOpen() || src == INVALID_LIR_ID) {
+            return INVALID_LIR_ID;
+        }
+        uint32_t dst = newTemp(expr.type, "");
+        emitCopy(dst, src, expr.type, expr.loc);
+        return dst;
+    }
     case HirExpr::Kind::Return: {
         uint32_t retTmp = INVALID_LIR_ID;
         bool hasVal = false;

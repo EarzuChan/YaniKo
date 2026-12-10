@@ -26,6 +26,7 @@ private:
         bool isMutating = false;
         bool isOperator = false;
         bool isInfix = false;
+        bool isInline = false;
         bool isLateinit = false;
         bool isAnnotation = false;
         std::vector<AstAnnotation> annotations;
@@ -47,6 +48,8 @@ private:
     bool expect(TokenKind kind, const char* message);
     std::string parseIdentifierName(const char* context);
     AstTypeName parseTypeName();
+    void parseTypeParamList(std::vector<AstTypeParam>& out);
+    void parseWhereClause(std::vector<AstWhereConstraint>& out);
     std::vector<AstAnnotation> parseAnnotations();
     DeclModifiers parseDeclModifiers();
 
@@ -83,6 +86,7 @@ private:
     std::unique_ptr<AstExpr> parseStringTemplate();
 
     bool tryParseInlineArrayCallArgs(const std::string& calleeName, std::vector<AstTypeName>& outTypeArgs, std::shared_ptr<AstExpr>& outLenExpr);
+    bool tryParseGenericCallTypeArgs(std::vector<AstTypeName>& outTypeArgs);
     bool isKnownInfixOp(const Token& tok) const;
     int binaryPrecedence(size_t offset, BinaryOp& outOp, std::string& outInfix, int& outConsumeCount) const;
 
