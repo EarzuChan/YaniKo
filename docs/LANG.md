@@ -12,7 +12,7 @@
 | --- | --- |
 | **保留** | `fun` / `val` / `var`；`class`、`data class`、`interface`（含默认方法）、`sealed interface`、`fun interface`、`object` 与对象表达式 `object : I { }`；主构造、次构造 `constructor`、`init`、`lateinit`；类委托与属性委托 `by`；扩展函数/属性；带接收器的函数类型、尾随 Lambda、`it`；`inline` / `noinline` / `crossinline` 与内联 Lambda 的非局部返回；标签 `break@` / `continue@` / `return@`；具名/默认参数、`vararg` 与展开 `*`、`infix fun`；`if` / `when` 表达式、`when (val x = ...)`；`is` / `as` / `as?` 与智能转换（含局部 `var`）；`?.` / `?:` / `!!`；解构声明；区间 `..` / `..<` / `until` / `downTo` / `step`；位运算中缀函数 `and` / `or` / `xor` / `inv()` / `shl` / `shr` / `ushr`；`++` / `--`；字符串模板与原始字符串；`operator fun`、`const val`、`typealias`、`annotation class`、`@DslMarker`、`@PublishedApi`、`this@Label`；基础类型名（`Int`、`Long`、`Double`、`Boolean`、`String`、`Unit`、`Nothing`……）与字面量规则；`listOf` / `mutableListOf` / `mapOf` 等集合 API 与 `use { }`；无父类型的匿名对象 `object { ... }`；局部类型声明 |
 | **改动** | `Char` 是 4 字节 Unicode 标量值（Kotlin 为 UTF-16 码元）；窄整数运算各自封闭（`Byte + Byte -> Byte`，Kotlin 升格为 `Int`）；`String` 内部为 UTF-8 且不支持 `s[i]`；标识符只允许 ASCII（Kotlin 允许 Unicode）；`enum` 不带 `class` 且支持带负载变体；伴生写 `companion { }`；用 `namespace` 代替 `package`；默认可见性是 `internal`；`++` / `--` 只能作语句；嵌套可空合并；`?.` / `?:` / `!!` 同样作用于 `Result`；`Any` 改为 `AnyRef` 且只包含引用类型（值类型需显式 `Box(x)`），`T : AnyRef` 表示“引用类型”而非 Kotlin `T : Any` 的“非空”；struct 与 `enum` 默认逐字段相等；自定义 `equals` 的参数为本类型而非 `Any?`，且不写 `override`；闭包（含函数引用）一律按引用身份判等，`::foo == ::foo` 为 `false`；`sealed` 只能修饰接口；泛型不擦除值类型实参（`a is Box<Int>` 可判定），`x is T` 直接可用，不需要 `reified` |
-| **新增** | 值类型 `struct` / `data struct`、`mutating fun`、定长数组 `InlineArray<T, N>`、指针宽度整数 `NInt` / `NUInt`、后缀错误传播 `expr?`、`defer`、`AnyValue` 约束、`Box` 与 `toAny()`、内置属性 `@Native` / `@Extern` / `@Align` |
+| **新增** | 值类型 `struct` / `data struct`、`mutating fun`、定长数组 `InlineArray<T, N>`、指针宽度整数 `NInt` / `NUInt`、后缀错误传播 `expr?`、`defer`、`AnyValue` 约束、`Box` 与 `toAny()`、内置属性 `@Native` / `@External` / `@Ptr` / `@MutPtr` / `@WStr` / `@CStr` / `@Align` |
 | **删除** | 类继承（`open` / `abstract` / `super` / `protected`）、`sealed class`、`try` / `catch` / `throw` / `finally`、`reified`、型变 `in` / `out` / 星投影、协程 `suspend`、反射（`::class`、`KProperty`、`::x.isInitialized`）、`inner` 类、`Array<T>` / `IntArray` 等数组类（用 `ArrayList` 或 `InlineArray`）、反引号标识符 |
 
 ## 2. 词法
@@ -164,7 +164,7 @@ inline fun <T> T.also(block: (T) -> Unit): T { block(this); return this }
   - 内联函数不能直接或间接递归。
   - `public inline` 函数的函数体只能使用 `public` 声明，或标了 `@PublishedApi` 的 `internal` 声明。
   - 展开发生在编译器插件执行之后（插件看到的仍是一次普通调用）。
-- 可选入口：`fun main()` 或 `fun main(): Int`（返回值作为退出码），由宿主决定是否调用。
+- 可选入口：仅限模块根命名空间下的无参 `fun main()` 或 `fun main(): Int`（每个模块至多一个；返回值作为退出码），装载模块时不自动执行，由宿主决定是否调用。
 
 ### 4.3 `struct`（值类型）
 
@@ -369,7 +369,7 @@ enum Result<T, E> {
 - **行为**：
   1. 打印源码级调用栈，并调用宿主注册的 `panic_hook`。
   2. 回卷到最近一次由宿主通过 `runtime.h` 发起的调用入口，这次调用返回 `YK_ERR_PANIC`。
-  3. 回卷路径上只要有外部原生帧（`@Native` / `@Extern` 调用、原生回调），就改为直接终止进程。
+  3. 回卷路径上只要有外部原生帧（`@Native` / `@External` 调用、原生回调），就改为直接终止进程。
 - **栈溢出**：调用深度耗尽运行时限制或宿主线程栈安全余量时触发 `panic("stack overflow")`。最大可递归深度由运行模式、实现与宿主线程栈大小决定，语言层不作保证。
 - 回卷时**不执行** `defer`。
 - 语言层不能捕获 `panic`。
@@ -417,12 +417,19 @@ fun draw() {
 | 属性 | 用途 |
 | --- | --- |
 | `@Native("name")` | 声明由宿主注册的原生函数（无函数体），见 [B1-8](./adr/batch1/8：原生互操作分层.md) |
-| `@Extern("user32.dll")` | 声明 DLL 导出函数（无函数体），可用 `@Extern("user32.dll", name = "MessageBoxW")` 指定导出名；宿主可按空间禁用 |
+| `@External("user32.dll")` | 声明外部 DLL 导出函数（无函数体），可用 `@External("user32.dll", name = "MessageBoxW")` 指定导出名（省略 `name` 时取函数名）；空间默认禁用，由宿主显式开启，见 [B4-2](./adr/batch4/2：@External直接互操作与原生回调后置.md) |
+| `@Ptr` / `@MutPtr` | 仅用于 `@External` 函数参数，分别按只读指针（`const T*`）或可写指针（`T*`）传递外部兼容纯值类型 |
+| `@WStr` / `@CStr` | 仅用于 `@External` 函数的 `String` 或 `String?` 参数，分别传递临时 UTF-16LE `const wchar_t*` 或零拷贝 UTF-8 `const char*` |
 | `@Align(N)` | 提高 `struct` 或存储字段（`struct` / `class` / `object` / `companion` 字段及顶层变量）的对齐；`N` 须为编译期整型常量，取值为 `1` 到 `4096` 之间的 `2` 的整数次幂（小于自然对齐时取自然对齐） |
 | `@DslMarker` | 标记一个注解类为 DSL 作用域标记 |
 | `@PublishedApi` | 允许 `public inline` 函数体使用该 `internal` 声明 |
 
-> 待定（M3 定稿）：`@Extern` 中原生指针、结构体指针参数、`wstr` 转码参数的具体写法。
+`@External` 的类型与传递规则：
+
+- **外部兼容纯值类型**：仅限基础标量（`Byte`~`Long`、`UByte`~`ULong`、`NInt`、`NUInt`、`Float`、`Double`、`Boolean`、`Char`；返回类型另含 `Unit`），以及字段递归全为外部兼容类型的非空 `struct` 与 `InlineArray<T, N>`。含任何 GC 引用（`String`、`class`、闭包）、接口、可空值类型或 `enum` 的类型不得跨过 `@External`；裸 `String` / `String?` 不得作为未标 `@WStr` / `@CStr` 的参数或返回值。
+- **句柄、指针与按值 `struct`**：不透明句柄（如 `HWND`、`HANDLE`）与裸指针统一用 `NInt` / `NUInt`（`0` 为空指针）。按值传参或按值返回的外部兼容 `struct` 大小不得超过 16 字节（超出须改用 `@Ptr` / `@MutPtr`）；`InlineArray<T, N>` 只经 `@Ptr` / `@MutPtr` 传首地址。
+- **`@Ptr` 与 `@MutPtr`**：`@Ptr` 可传任意值表达式，修饰可空类型 `@Ptr x: T?` 时 `null` 传 `NULL`、非空传值地址且不写回；`@MutPtr` 仅修饰非空外部兼容值类型，调用处须为可写左值，调用返回后写回左值。
+- **`@WStr`、`@CStr` 与 `LastError`**：值为 `null` 时均传 `NULL`；非空 `@WStr` 在调用期生成以 `L'\0'` 结尾的临时 UTF-16LE 缓冲并于返回时释放，非空 `@CStr` 直接传 `String` 内部以 `\0` 结尾的 UTF-8 首地址。运行时保证 `@External` 返回清理路径不覆盖当前线程的 Win32 `LastError`。
 
 ## 10. 热替换规则
 

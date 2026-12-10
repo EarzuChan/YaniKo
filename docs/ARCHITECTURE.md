@@ -13,8 +13,8 @@ YaniKo（源文件后缀 `.yk`，命令行工具 `yani`）是一门面向 Window
 
 | 目录 | 职责 | 对外头文件 |
 | --- | --- | --- |
-| `ykrt/core/` | 运行时核心（C11）：空间（`space.c`）、非移动标记-清除 GC 与 `YkString` / `YkClosure` / `YkTypeDesc` 动态分派及空间级单例槽（`gc_string.c`、`space.c`）、Dragon4 统一数值格式化（`format.c`）、模块注册（M3 起改为 `.ykn` 模块映像装载器，M4 起加按空间导入表绑定）、`@Native` 按空间表与外部帧计数、`panic` 源码栈回卷、原生栈安全余量探测与 `panic_hook`。纯 AOT 宿主只需要它 | `runtime.h`、`aot.h`（供生成 C11/VM 使用）、`bind.hpp`（C++ 便利绑定） |
-| `ykrt/vm/` | 字节码层（C11）：`.ykb` 加载与校验（`ykb_loader.c`）、非移动块帧栈非递归寄存器解释器、VM 根扫描回调与闭包进入蹦床（`vm.c`）；后续扩展热替换机制与 `@Extern` 蹦床池。通过 `yk_vm_install` 向 core 注册，不链接时 core 照常工作 | `runtime.h`（同一头文件，`yk_vm_install` 可选） |
+| `ykrt/core/` | 运行时核心（C11）：空间（`space.c`）、非移动标记-清除 GC 与 `YkString` / `YkClosure` / `YkTypeDesc` 动态分派及空间级单例槽（`gc_string.c`、`space.c`）、Dragon4 统一数值格式化（`format.c`）、模块注册（M3 起改为 `.ykn` 模块映像装载器，M4 起加按空间导入表绑定）、`@Native` 按空间表、`@External` 空间开关与 DLL 解析、外部帧计数、`panic` 源码栈回卷、原生栈安全余量探测与 `panic_hook`。纯 AOT 宿主只需要它 | `runtime.h`、`aot.h`（供生成 C11/VM 使用）、`bind.hpp`（C++ 便利绑定） |
+| `ykrt/vm/` | 字节码层（C11）：`.ykb` 加载与校验（`ykb_loader.c`）、非移动块帧栈非递归寄存器解释器、VM 根扫描回调与闭包进入蹦床（`vm.c`）；后续扩展 `@External` 解释器固定形状调用桩与字节码热替换机制。通过 `yk_vm_install` 向 core 注册，不链接时 core 照常工作 | `runtime.h`（同一头文件，`yk_vm_install` 可选） |
 | `ykc/` | 编译器（C++20）：基础类型布局（`common/`）、词法/语法/Typed HIR 检查与内置 `Prelude` 合并（`frontend/`）、共用 CFG LIR 降级（`lowering/`）、符号编码 + `.ykb` + C11 生成（`backend/`）；后续扩展 Typed HIR 插件宿主、内联、泛型实例化（值类型特化、引用类型共享，见 [B3-5](./adr/batch3/5：泛型值类型特化与引用类型共享.md)） | `compiler.h`（后续 M5 补 `plugin.h`） |
 | `ykdev/`（M6） | 开发期热更新编排（C++20）：可选的文件监视、后台调用 ykc 重编译、判定能否热替换、诊断报告，并在安全点调用 ykrt 完成替换 | `dev.h`（M6） |
 | `std/` | 核心预置库与标准库（`.yk` 源码）：M1 起含内置合并的 `std/prelude/Prelude.yk`；后续 M4 补全集合、`Result<T, E>` 等完整标准库 | — |
@@ -69,7 +69,7 @@ flowchart LR
 4. **core 与 vm 可分离**：ykrt-core 不得直接引用 ykrt-vm 的符号；vm 通过 core 提供的注册接口挂入（解释器栈的根扫描、闭包进入解释器的蹦床等）。
 5. **双模 ABI 同一性**：解释器与 AOT 代码共享完全一致的 C 内存布局、Shadow Stack GC 堆与 `YkClosure` 函数闭包头，可在同一空间内互相调用，禁止为任一执行模式单独设计对象内存表示（详见 [B1-1：双模同构与转译C实现AOT](./adr/batch1/1：双模同构与转译C实现AOT.md)）。类型身份只认 `TypeId`：同一类型在不同模块映像中可能各有一份 `YkTypeDesc`，不得比较描述符指针。
 6. **跨模块链接与热替换**：跨模块调用一律经调用方模块在该空间中的导入表，由空间在装载时按名字与契约指纹回填；调用点不区分对方是 AOT 还是字节码（AOT 调字节码经导入方生成的同签名转接函数进入 VM 蹦床），因此模块不论形态都可互相依赖（M4 起，见 [B3-4](./adr/batch3/4：原生模块映像与空间导入表.md)）。只有字节码模块支持热替换，且只能在**安全点**执行：目标空间的调用栈上没有任何 YaniKo 帧（通常由宿主在消息循环空闲或帧间调用）。
-7. **错误处理与非局部跳转**：语言层不提供 `try/catch`。可恢复错误通过 `Result<T, E>` 或 `T?` 传播；不可恢复错误触发 `panic`。`panic` 的回卷只允许穿越 YaniKo 自身的栈帧（字节码与 AOT 生成的 C 帧），**严禁穿越外部原生帧**（`@Native` / `@Extern` 调用、Win32 回调）；无法合法回卷时直接终止进程（语义见 [LANG.md](./LANG.md)，取舍见 [B1-6：语言特性与错误处理边界](./adr/batch1/6：语言特性与错误处理边界.md)）。
+7. **错误处理与非局部跳转**：语言层不提供 `try/catch`。可恢复错误通过 `Result<T, E>` 或 `T?` 传播；不可恢复错误触发 `panic`。`panic` 的回卷只允许穿越 YaniKo 自身的栈帧（字节码与 AOT 生成的 C 帧），**严禁穿越外部原生帧**（`@Native` / `@External` 调用、Win32 回调）；无法合法回卷时直接终止进程（语义见 [LANG.md](./LANG.md)，取舍见 [B1-6：语言特性与错误处理边界](./adr/batch1/6：语言特性与错误处理边界.md)）。
 8. **领域解耦**：`ykc` 与 `ykrt` 严禁硬编码任何特定上层框架（如特定声明式 UI 框架）的专属注解或运行时数据结构；领域级编译增强一律通过 `include/yaniko/plugin.h` 挂载 Typed HIR 插件完成（详见 [B1-5：开放Typed-HIR编译器插件接口](./adr/batch1/5：开放Typed-HIR编译器插件接口.md)）。
 9. **CLI 非交互原则**：`yani` 所有子命令必须支持通过命令行参数或 `yani.toml` 一次性提供完整输入，禁止在缺省参数时阻塞等待终端人工交互输入。
 
@@ -77,7 +77,7 @@ flowchart LR
 
 | 层 | 位置 | 职责 |
 | --- | --- | --- |
-| 替换机制 | ykrt-vm | 在安全点原子替换字节码模块的函数，已有闭包与经导入表调用它的 AOT 代码自动路由到新实现 |
+| 替换机制 | ykrt-vm | 仅暴露安全点接收新 `.ykb` 内存字节并原子替换字节码模块函数的接口，不内建文件监视或通信协议；已有闭包与经导入表调用它的 AOT 代码自动路由到新实现 |
 | 编排 | ykdev | 后台线程调用 ykc 重编译；对比新旧类型信息判定能否热替换；宿主主线程每帧调用 `yk_dev_poll()`，在安全点应用结果 |
 | 文件监视 | ykdev（可选） | 自带监视，或接收宿主送入的“文件已变化”通知；`yani run --watch` 直接使用 ykdev |
 
@@ -85,23 +85,23 @@ flowchart LR
 
 ## 模块与依赖契约
 
-模块（Module）是编译、分发与 `internal` 可见性的单位：一个 `yani.toml` 对应一个模块，声明模块名、目标架构、依赖项与挂载的编译器插件。模块内的命名空间（`namespace`）只负责命名，规则见 [LANG.md](./LANG.md)。第三方库支持两种引入形态（详见 [B1-7：模块契约与yklib依赖分发](./adr/batch1/7：模块契约与yklib依赖分发.md)）：
+模块（Module）是编译、分发与 `internal` 可见性的单位：一个 `yani.toml` 对应一个模块，声明模块名、目标架构、依赖项（默认私有，`public = true` 表示透出到本模块的公开签名）与挂载的编译器插件，编译产出单个模块的 `.ykn` 或 `.ykb`（不合并打入依赖模块代码）。空间内所有模块地位平等、无主从之分；ykrt 不内置磁盘模块搜索路径，由宿主在安全点按依赖拓扑序显式装载并立即执行顶层初始化（见 [B4-1](./adr/batch4/1：空间外部能力、描述符魔数与模块装载模型.md)）。模块内的命名空间（`namespace`）只负责命名，规则见 [LANG.md](./LANG.md)。第三方库支持两种引入形态（详见 [B1-7：模块契约与yklib依赖分发](./adr/batch1/7：模块契约与yklib依赖分发.md)）：
 
 - **源码依赖**：直接引用含 `yani.toml` 的本地目录参与联合编译。
 - **预编译契约包（`.yklib`）**：内含模块契约（导出符号、版本、契约指纹与所需系统 DLL）、供下游实例化泛型与内联的 Typed HIR、非泛型代码与引用类型规范实例的 `.ykb` 字节码，以及每个目标架构一份 `.ykn` 模块映像。
 
-`.ykb` 文件头带格式版本号：同一大版本内向后兼容，大版本不同拒绝加载。ykrt-vm 加载 `.ykb` 时做结构校验，防止损坏文件导致崩溃（这不是安全沙箱）。装载 `.ykn` 时校验 ykrt ABI 版本与各导入项的契约指纹，不匹配即拒绝装载（见 [B3-4](./adr/batch3/4：原生模块映像与空间导入表.md)）。
+`.ykb` 文件头带魔数 `0D 00 07 21` 与格式版本号：同一大版本内向后兼容，大版本不同拒绝加载。ykrt-vm 加载 `.ykb` 时做结构校验，防止损坏文件导致崩溃（这不是安全沙箱）。`.ykn` 保持标准 PE 头并在 `YkModuleDesc` 首字段携带魔数 `0x0D000721`，装载时校验魔数、ykrt ABI 版本与各导入项的契约指纹，不匹配即拒绝装载（见 [B3-4](./adr/batch3/4：原生模块映像与空间导入表.md)、[B4-1](./adr/batch4/1：空间外部能力、描述符魔数与模块装载模型.md)）。
 
 ## 原生互操作
 
-YaniKo 与原生代码有两条通道，取舍见 [B1-8：原生互操作分层](./adr/batch1/8：原生互操作分层.md)：
+YaniKo 与原生代码有两条通道，取舍见 [B1-8：原生互操作分层](./adr/batch1/8：原生互操作分层.md) 与 [B4-2：@External直接互操作与原生回调后置](./adr/batch4/2：@External直接互操作与原生回调后置.md)：
 
 - **`@Native`（宿主注册函数）**：宿主通过 `runtime.h` 按名字为空间注册原生函数，统一调用约定为 `void fn(YkSpace*, void* args, void* ret)`，`args` / `ret` 按 YaniKo 声明的签名以 C 布局排列。解释器与 AOT 都不需要平台相关的调用桩。
-- **`@Extern`（直接调用 C/Win32 DLL 导出）**：AOT 经模块的外部函数槽调用，目标由 ykrt 装载模块时用 `LoadLibrary` / `GetProcAddress` 解析填入（映像本身不导入系统 DLL）；解释器由 ykrt-vm 用纯 C 的固定形状函数指针调用实现，回调通过预编译的蹦床池实现。
+- **`@External`（直接调用 C/Win32 DLL 导出）**：AOT 经模块的外部函数槽调用，目标由 ykrt-core 装载模块时优先按空间登记的外部 DLL 搜索目录（`LoadLibraryExW`）及系统默认路径（`LoadLibraryW`）解析并用 `GetProcAddress` 填入（映像本身不导入系统 DLL）；解释器由 ykrt-vm 用纯 C 的固定形状函数指针调用实现；原生回调通过 `ykrt-core` 双模共用的空间绑定蹦床槽与显式生命周期句柄实现（M6）。
 
-**能力按空间划分**：宿主为每个空间决定注册哪些 `@Native` 函数、是否允许 `@Extern`（不允许时，含 `@Extern` 的模块拒绝装载）。`yani.exe` / `yani-host.exe` 全部开放；嵌入宿主可让插件空间只用 `@Native`。YaniKo 不提供安全沙箱，加载的代码须为受信任代码。
+**能力按空间划分**：宿主（含作为官方宿主壳的 `yani.exe` 与 `yani-host.exe`，统一经公开 `runtime.h` 配置，不设双轨）为每个空间注册 `@Native` 函数、配置外部 DLL 搜索目录并决定是否开启 `@External`。新建空间**默认禁用 `@External`**（禁用时，含 `@External` 的模块拒绝装载并返回 `YK_ERR_DENIED`）；`yani.exe` / `yani-host.exe` 显式开启，嵌入宿主可让插件空间保持默认关闭而只用 `@Native`。YaniKo 不提供安全沙箱，加载的代码须为受信任代码。
 
 ## 注解的两类
 
-- **编译器内置属性**：`@Native`、`@Extern`、`@Align`、`@DslMarker`、`@PublishedApi` 等，由 `ykc` 前端直接识别，不经过插件。
+- **编译器内置属性**：`@Native`、`@External`、`@Ptr`、`@MutPtr`、`@WStr`、`@CStr`、`@Align`、`@DslMarker`、`@PublishedApi` 等，由 `ykc` 前端直接识别，不经过插件。
 - **用户自定义注解**：`annotation class` 声明，完整保留到 Typed HIR，供插件读取和改写。
