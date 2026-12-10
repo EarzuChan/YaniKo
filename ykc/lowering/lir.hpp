@@ -168,6 +168,10 @@ struct LirFunction {
     bool isPrelude = false;
     bool isNative = false;
     std::string nativeName;
+    bool isExternal = false;
+    std::string externalDll;
+    std::string externalSymbol;
+    std::vector<ExternalParamMode> externalParamModes;
     bool isStructMethod = false;
     bool isCtor = false;
     bool isClosureEntry = false;

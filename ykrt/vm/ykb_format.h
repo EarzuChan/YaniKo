@@ -16,7 +16,15 @@ extern "C" {
 #define YK_YKB_MAGIC_3 0x21u
 
 #define YK_YKB_FORMAT_MAJOR 0u
-#define YK_YKB_FORMAT_MINOR 8u
+#define YK_YKB_FORMAT_MINOR 9u
+
+typedef enum YkVmExtParamMode {
+    YK_EXT_PARAM_VALUE = 0,
+    YK_EXT_PARAM_PTR = 1,
+    YK_EXT_PARAM_MUT_PTR = 2,
+    YK_EXT_PARAM_WSTR = 3,
+    YK_EXT_PARAM_CSTR = 4
+} YkVmExtParamMode;
 
 /* 指令子操作数类型（放在 [8..15] 位 subop 槽位） */
 typedef enum YkVmSubType {

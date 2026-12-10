@@ -35,6 +35,8 @@ void ykrt_gc_scan_value(const void* base, const YkTypeDesc* td, YkRootVisitFn vi
 void ykrt_space_set_error(YkSpace* space, const char* message);
 int ykrt_space_has_active_frames(const YkSpace* space);
 int ykrt_space_has_aot_module(const YkSpace* space, const char* module_name);
+int ykrt_space_external_enabled(const YkSpace* space);
+YkStatus ykrt_space_resolve_external(YkSpace* space, const char* dll_name, const char* symbol_name, void** out_fn);
 uint32_t ykrt_space_vm_max_frames(const YkSpace* space);
 void ykrt_singleton_push_init(YkSpace* space, YkSingletonSlot* slot);
 void ykrt_singleton_finish_init(YkSpace* space, YkSingletonSlot* slot, void* instance);

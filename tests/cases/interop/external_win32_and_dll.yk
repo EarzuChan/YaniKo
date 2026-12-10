@@ -1,0 +1,212 @@
+// @External 双模一致性用例：直调 kernel32.dll / user32.dll 与独立测试原生 C DLL
+
+struct Rect(var left: Int, var top: Int, var right: Int, var bottom: Int)
+struct Point(var x: Int, var y: Int)
+
+struct S1(var a: UByte)
+struct S3(var a: UByte, var b: UByte, var c: UByte)
+struct S4(var a: Short, var b: Short)
+struct S8(var a: Int, var b: Int)
+struct S12(var a: Int, var b: Int, var c: Int)
+struct S16(var lo: Long, var hi: Long)
+struct Vec3f(var x: Float, var y: Float, var z: Float)
+struct Vec2d(var x: Double, var y: Double)
+struct Big24(var a: Long, var b: Long, var c: Long)
+
+class BoxedInt(var v: Int)
+
+@External("kernel32.dll", name = "GetCurrentProcessId")
+fun getCurrentProcessId(): UInt
+
+@External("kernel32.dll", name = "SetLastError")
+fun setLastError(code: UInt)
+
+@External("kernel32.dll", name = "GetLastError")
+fun getLastError(): UInt
+
+@External("kernel32.dll", name = "lstrlenW")
+fun lstrlenW(@WStr s: String?): Int
+
+@External("kernel32.dll", name = "lstrlenA")
+fun lstrlenA(@CStr s: String?): Int
+
+@External("kernel32.dll", name = "GetSystemDirectoryW")
+fun getSystemDirectoryW(@MutPtr buf: InlineArray<UShort, 260>, size: UInt): UInt
+
+@External("user32.dll", name = "SetRect")
+fun setRect(@MutPtr rc: Rect, left: Int, top: Int, right: Int, bottom: Int): Int
+
+@External("user32.dll", name = "OffsetRect")
+fun offsetRect(@MutPtr rc: Rect, dx: Int, dy: Int): Int
+
+@External("user32.dll", name = "IsRectEmpty")
+fun isRectEmpty(@Ptr rc: Rect): Int
+
+@External("user32.dll", name = "PtInRect")
+fun ptInRect(@Ptr rc: Rect, pt: Point): Int
+
+@External("yk_ext_test.dll", name = "yk_ext_scalars")
+fun extScalars(i8: Byte, i16: Short, i32: Int, i64: Long, u8: UByte, u16: UShort, u32: UInt, u64: ULong, ni: NInt, nui: NUInt): Long
+
+@External("yk_ext_test.dll", name = "yk_ext_mixed_float")
+fun extMixedFloat(a: Int, b: Float, c: Double, d: Int, e: Float, f: Double, flag: Boolean, ch: Char): Double
+
+@External("yk_ext_test.dll", name = "yk_ext_ret_f32")
+fun extRetF32(x: Float, y: Float): Float
+
+@External("yk_ext_test.dll", name = "yk_ext_ret_bool")
+fun extRetBool(x: Int): Boolean
+
+@External("yk_ext_test.dll", name = "yk_ext_ret_char")
+fun extRetChar(c: Char, delta: Int): Char
+
+@External("yk_ext_test.dll", name = "yk_ext_s1")
+fun extS1(v: S1, add: UByte): S1
+
+@External("yk_ext_test.dll", name = "yk_ext_s3")
+fun extS3(v: S3, add: UByte): S3
+
+@External("yk_ext_test.dll", name = "yk_ext_s4")
+fun extS4(v: S4, dx: Short, dy: Short): S4
+
+@External("yk_ext_test.dll", name = "yk_ext_s8")
+fun extS8(v: S8, k: Int): S8
+
+@External("yk_ext_test.dll", name = "yk_ext_s12")
+fun extS12(v: S12, k: Int): S12
+
+@External("yk_ext_test.dll", name = "yk_ext_s16")
+fun extS16(v: S16, dlo: Long, dhi: Long): S16
+
+@External("yk_ext_test.dll", name = "yk_ext_vec3f")
+fun extVec3f(v: Vec3f, s: Float): Vec3f
+
+@External("yk_ext_test.dll", name = "yk_ext_vec2d")
+fun extVec2d(v: Vec2d, dx: Double, dy: Double): Vec2d
+
+@External("yk_ext_test.dll", name = "yk_ext_sum_big_opt")
+fun extSumBigOpt(@Ptr p: Big24?): Long
+
+@External("yk_ext_test.dll", name = "yk_ext_read_opt_i32")
+fun extReadOptI32(@Ptr p: Int?): Int
+
+@External("yk_ext_test.dll", name = "yk_ext_sum_i32_arr")
+fun extSumI32Arr(@Ptr arr: InlineArray<Int, 5>, count: Int): Int
+
+@External("yk_ext_test.dll", name = "yk_ext_inc_i32")
+fun extIncI32(@MutPtr p: Int, delta: Int)
+
+@External("yk_ext_test.dll", name = "yk_ext_swap_i32")
+fun extSwapI32(@MutPtr a: Int, @MutPtr b: Int)
+
+@External("yk_ext_test.dll", name = "yk_ext_scale_big")
+fun extScaleBig(@MutPtr p: Big24, k: Long)
+
+@External("yk_ext_test.dll", name = "yk_ext_write_utf16")
+fun extWriteUtf16(@MutPtr buf: InlineArray<UShort, 32>, cap: Int): Int
+
+@External("yk_ext_test.dll", name = "yk_ext_wstr_checksum")
+fun extWstrChecksum(@WStr s: String?, @MutPtr outLen: Int): Int
+
+@External("yk_ext_test.dll", name = "yk_ext_cstr_checksum")
+fun extCstrChecksum(@CStr s: String?, @MutPtr outLen: Int): Int
+
+@External("yk_ext_test.dll", name = "yk_ext_wstr_set_last_error")
+fun extWstrSetLastError(@WStr s: String?, errCode: UInt): Int
+
+var gCounter: Int = 100
+
+fun makeLongString(): String {
+    var chunk = "aaaaaaaaaa" // 10 chars
+    var s = ""
+    var i = 0
+    while (i < 60) {
+        s = s + chunk
+        i++
+    }
+    return s
+}
+
+fun main() {
+    // 1. kernel32.dll
+    val pidOk = getCurrentProcessId() > 0u
+    setLastError(0x12345678u)
+    val errOk = getLastError() == 0x12345678u
+    val wlen = lstrlenW("Hello世界")
+    val alen = lstrlenA("Hello世界")
+    var sysBuf = InlineArray<UShort, 260> { 0u }
+    val sysLen = getSystemDirectoryW(sysBuf, 260u)
+    val sysOk = sysLen > 3u && sysBuf[1] == 58u
+    println("k32=$pidOk,$errOk,$wlen,$alen,$sysOk")
+
+    // 2. user32.dll
+    var rc = Rect(0, 0, 0, 0)
+    setRect(rc, 10, 20, 50, 80)
+    offsetRect(rc, 5, -10)
+    val emptyFlag = isRectEmpty(rc)
+    val in1 = ptInRect(rc, Point(20, 20))
+    val in2 = ptInRect(rc, Point(5, 5))
+    println("u32=${rc.left},${rc.top},${rc.right},${rc.bottom},$emptyFlag,$in1,$in2")
+
+    // 3. 全标量与混合浮点跨栈槽
+    val sc = extScalars(-1, -2, -3, -4L, 10u, 20u, 30u, 40uL, 100, 200u)
+    val mf = extMixedFloat(1, 2.5f, 3.25, 4, 5.5f, 6.25, true, 'A')
+    val rf = extRetF32(3.5f, 1.25f)
+    val rb1 = extRetBool(5)
+    val rb2 = extRetBool(-1)
+    val rch = extRetChar('A', 2)
+    println("scalars=$sc,$mf,$rf,$rb1,$rb2,$rch")
+
+    // 4. 1/3/4/8/12/16 字节与浮点 HFA 结构体按值传参与返回
+    val r1 = extS1(S1(10u), 5u)
+    val r3 = extS3(S3(1u, 2u, 3u), 10u)
+    val r4 = extS4(S4(10, 20), -3, 7)
+    val r8 = extS8(S8(3, -4), 5)
+    val r12 = extS12(S12(1, 2, 3), 10)
+    val r16 = extS16(S16(1000L, 2000L), 11L, -22L)
+    val rv3 = extVec3f(Vec3f(1.0f, 2.0f, 3.0f), 2.5f)
+    val rv2 = extVec2d(Vec2d(1.5, 2.5), 0.5, -1.0)
+    println("structs=${r1.a}|${r3.a},${r3.b},${r3.c}|${r4.a},${r4.b}|${r8.a},${r8.b}|${r12.a},${r12.b},${r12.c}|${r16.lo},${r16.hi}|${rv3.x},${rv3.y},${rv3.z}|${rv2.x},${rv2.y}")
+
+    // 5. @Ptr（可空/非空/大结构体/InlineArray）
+    val optNullBig = extSumBigOpt(null)
+    val optValBig = extSumBigOpt(Big24(10L, 20L, 30L))
+    val optNullI = extReadOptI32(null)
+    val optValI = extReadOptI32(7)
+    val arr = inlineArrayOf(1, 2, 3, 4, 5)
+    val arrSum = extSumI32Arr(arr, 5)
+    println("ptr=$optNullBig,$optValBig,$optNullI,$optValI,$arrSum")
+
+    // 6. @MutPtr（局部/顶层/数组元素/class 字段/双参数交换/大结构体/宽字符输出缓冲）
+    var lv = 10
+    extIncI32(lv, 32)
+    extIncI32(gCounter, 23)
+    var arrMut = inlineArrayOf(10, 20, 30, 40)
+    extIncI32(arrMut[2], 7)
+    val box = BoxedInt(50)
+    extIncI32(box.v, 9)
+    var pair = S8(11, 22)
+    extSwapI32(pair.a, pair.b)
+    var big = Big24(2L, 3L, 4L)
+    extScaleBig(big, 10L)
+    var wbuf = InlineArray<UShort, 32> { 0u }
+    val wwritten = extWriteUtf16(wbuf, 32)
+    println("mut=$lv,$gCounter,${arrMut[2]},${box.v},${pair.a},${pair.b},${big.a},${big.b},${big.c},$wwritten,${wbuf[0]},${wbuf[3]},${wbuf[4]},${wbuf[5]}")
+
+    // 7. @WStr（null / 短串栈路径 / 长串堆路径）、@CStr 与 LastError 保护
+    var outLen = 0
+    val wsNull = extWstrChecksum(null, outLen)
+    val wsNullLen = outLen
+    val wsShort = extWstrChecksum("AB中", outLen)
+    val wsShortLen = outLen
+    val longStr = makeLongString()
+    val wsLong = extWstrChecksum(longStr, outLen)
+    val wsLongLen = outLen
+    val csNull = extCstrChecksum(null, outLen)
+    val csNullLen = outLen
+    val csShort = extCstrChecksum("ABC", outLen)
+    val csShortLen = outLen
+    val leLen = extWstrSetLastError(longStr, 0x13572468u)
+    val leGot = getLastError()
+    println("str=$wsNull,$wsNullLen|$wsShort,$wsShortLen|$wsLong,$wsLongLen|$csNull,$csNullLen|$csShort,$csShortLen|$leLen,$leGot")
+}

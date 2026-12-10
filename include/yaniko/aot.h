@@ -287,6 +287,11 @@ typedef struct YkRuntimeApi {
     void* (*space_module_globals)(YkSpace* space, uint32_t slot_id);
     void* (*space_singleton_get)(YkSpace* space, uint32_t slot_id, uint32_t singleton_idx);
     void (*space_call_native)(YkSpace* space, uint32_t slot_id, uint32_t native_idx, void* args, void* ret);
+    void* (*space_external_get)(YkSpace* space, uint32_t slot_id, uint32_t external_idx);
+    void (*external_enter)(YkSpace* space);
+    void (*external_leave)(YkSpace* space);
+    const uint16_t* (*external_wstr_begin)(YkSpace* space, const YkString* str, uint16_t* stack_buf, uint32_t stack_cap, uint16_t** out_heap_buf);
+    void (*external_wstr_end)(uint16_t* heap_buf);
     void (*call_native)(YkSpace* space, YkNativeFn fn, void* args, void* ret);
     void (*frame_push)(YkSpace* space, YkFrame* frame);
     void (*frame_pop)(YkSpace* space, YkFrame* frame);
@@ -361,6 +366,11 @@ extern YkRuntimeApi ykc_rt;
 #define yk_space_module_globals (ykc_rt.space_module_globals)
 #define yk_space_singleton_get (ykc_rt.space_singleton_get)
 #define yk_space_call_native (ykc_rt.space_call_native)
+#define yk_space_external_get (ykc_rt.space_external_get)
+#define yk_external_enter (ykc_rt.external_enter)
+#define yk_external_leave (ykc_rt.external_leave)
+#define yk_external_wstr_begin (ykc_rt.external_wstr_begin)
+#define yk_external_wstr_end (ykc_rt.external_wstr_end)
 #define yk_call_native (ykc_rt.call_native)
 #define yk_frame_push (ykc_rt.frame_push)
 #define yk_frame_pop (ykc_rt.frame_pop)
@@ -490,6 +500,11 @@ void yk_panic_lateinit(YkSpace* space, const char* prop_name);
 void* yk_space_module_globals(YkSpace* space, uint32_t slot_id);
 void* yk_space_singleton_get(YkSpace* space, uint32_t slot_id, uint32_t singleton_idx);
 void yk_space_call_native(YkSpace* space, uint32_t slot_id, uint32_t native_idx, void* args, void* ret);
+void* yk_space_external_get(YkSpace* space, uint32_t slot_id, uint32_t external_idx);
+void yk_external_enter(YkSpace* space);
+void yk_external_leave(YkSpace* space);
+const uint16_t* yk_external_wstr_begin(YkSpace* space, const YkString* str, uint16_t* stack_buf, uint32_t stack_cap, uint16_t** out_heap_buf);
+void yk_external_wstr_end(uint16_t* heap_buf);
 void yk_call_native(YkSpace* space, YkNativeFn fn, void* args, void* ret);
 void yk_frame_push(YkSpace* space, YkFrame* frame);
 void yk_frame_pop(YkSpace* space, YkFrame* frame);

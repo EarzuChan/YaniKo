@@ -34,8 +34,10 @@ struct YkVmLoadedModule {
     YkVmModule* module;
     YkVmValue* globals;
     uint8_t* global_agg_mem;
+    uint8_t* global_agg_alloc;
     YkString** const_strings;
     YkNativeFn* natives;
+    void** externals;
     YkSingletonSlot* singletons;
     YkVmTrampolineTarget* closure_targets;
     uint8_t initializing;
@@ -79,6 +81,7 @@ typedef struct YkVmSpaceState {
     size_t reg_cap;
     size_t reg_top;
     uint8_t* agg_stack;
+    uint8_t* agg_stack_alloc;
     size_t agg_cap;
     size_t agg_top;
     YkVmFrameChunk** frame_chunks;
@@ -144,14 +147,27 @@ static int ensure_agg_stack(YkVmSpaceState* st, size_t needed) {
     }
     size_t new_cap = st->agg_cap == 0 ? 65536u : st->agg_cap;
     while (new_cap < needed) {
+        if (new_cap > (SIZE_MAX / 2u)) {
+            return 0;
+        }
         new_cap *= 2u;
     }
-    uint8_t* grown = (uint8_t*)realloc(st->agg_stack, new_cap);
-    if (grown == NULL) {
+    const size_t kAlign = 4096u;
+    if (new_cap > (SIZE_MAX - (kAlign - 1u))) {
         return 0;
     }
-    memset(grown + st->agg_cap, 0, new_cap - st->agg_cap);
-    st->agg_stack = grown;
+    uint8_t* raw = (uint8_t*)malloc(new_cap + (kAlign - 1u));
+    if (raw == NULL) {
+        return 0;
+    }
+    uint8_t* aligned = (uint8_t*)(((uintptr_t)raw + (uintptr_t)(kAlign - 1u)) & ~(uintptr_t)(kAlign - 1u));
+    if (st->agg_stack != NULL && st->agg_cap > 0u) {
+        memcpy(aligned, st->agg_stack, st->agg_cap);
+    }
+    memset(aligned + st->agg_cap, 0, new_cap - st->agg_cap);
+    free(st->agg_stack_alloc);
+    st->agg_stack_alloc = raw;
+    st->agg_stack = aligned;
     st->agg_cap = new_cap;
     return 1;
 }
@@ -376,6 +392,590 @@ static void vm_store_c_ret_buf(YkVmSpaceState* st, size_t fp, uint16_t dst_reg, 
         vm_free_aligned_buf(ret_buf);
     } else if (ret_buf->ptr != NULL) {
         st->reg_stack[fp + dst_reg] = read_mem_val(ret_buf->ptr, subtype_from_type_kind(rtd->kind));
+    }
+}
+
+/* ---- @External 固定形状纯 C 调用桩（Windows x64 / Windows ARM64） ---- */
+
+static uint64_t vm_ext_scalar_to_u64(YkTypeKind kind, YkVmValue v) {
+    switch (kind) {
+    case YK_TYPE_BOOL:
+        return (uint64_t)(v.b != 0u ? 1u : 0u);
+    case YK_TYPE_I8:
+        return (uint64_t)(int64_t)v.i8;
+    case YK_TYPE_I16:
+        return (uint64_t)(int64_t)v.i16;
+    case YK_TYPE_I32:
+        return (uint64_t)(int64_t)v.i32;
+    case YK_TYPE_I64:
+        return (uint64_t)v.i64;
+    case YK_TYPE_U8:
+        return (uint64_t)v.u8;
+    case YK_TYPE_U16:
+        return (uint64_t)v.u16;
+    case YK_TYPE_U32:
+    case YK_TYPE_CHAR:
+        return (uint64_t)v.u32;
+    case YK_TYPE_U64:
+        return v.u64;
+    default:
+        return v.u64;
+    }
+}
+
+#if defined(_M_AMD64) || defined(__x86_64__)
+
+#define YKVM_X64_T0 uint64_t
+#define YKVM_X64_T1 float
+#define YKVM_X64_T2 double
+#define YKVM_X64_A0(idx) u[idx]
+#define YKVM_X64_A1(idx) f[idx]
+#define YKVM_X64_A2(idx) d[idx]
+
+#define YKVM_X64_TAIL_PARAMS uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t
+#define YKVM_X64_TAIL_ARGS u[4], u[5], u[6], u[7], u[8], u[9], u[10], u[11], u[12], u[13], u[14], u[15], u[16], u[17], u[18], u[19], u[20], u[21], u[22], u[23], u[24]
+
+#define YKVM_X64_CASE_VOID(k0, k1, k2, k3)                                                                                                                                                                                                     \
+    case ((k0) * 27 + (k1) * 9 + (k2) * 3 + (k3)):                                                                                                                                                                                             \
+        ((void (*)(YKVM_X64_T##k0, YKVM_X64_T##k1, YKVM_X64_T##k2, YKVM_X64_T##k3, YKVM_X64_TAIL_PARAMS))(uintptr_t)fn)(YKVM_X64_A##k0(0), YKVM_X64_A##k1(1), YKVM_X64_A##k2(2), YKVM_X64_A##k3(3), YKVM_X64_TAIL_ARGS);                       \
+        return;
+
+#define YKVM_X64_CASE_RET(RT, k0, k1, k2, k3)                                                                                                                                                                                                  \
+    case ((k0) * 27 + (k1) * 9 + (k2) * 3 + (k3)):                                                                                                                                                                                             \
+        return ((RT (*)(YKVM_X64_T##k0, YKVM_X64_T##k1, YKVM_X64_T##k2, YKVM_X64_T##k3, YKVM_X64_TAIL_PARAMS))(uintptr_t)fn)(YKVM_X64_A##k0(0), YKVM_X64_A##k1(1), YKVM_X64_A##k2(2), YKVM_X64_A##k3(3), YKVM_X64_TAIL_ARGS);
+
+#define YKVM_X64_EXPAND_3(M, k0, k1, k2) M(k0, k1, k2, 0) M(k0, k1, k2, 1) M(k0, k1, k2, 2)
+#define YKVM_X64_EXPAND_2(M, k0, k1) YKVM_X64_EXPAND_3(M, k0, k1, 0) YKVM_X64_EXPAND_3(M, k0, k1, 1) YKVM_X64_EXPAND_3(M, k0, k1, 2)
+#define YKVM_X64_EXPAND_1(M, k0) YKVM_X64_EXPAND_2(M, k0, 0) YKVM_X64_EXPAND_2(M, k0, 1) YKVM_X64_EXPAND_2(M, k0, 2)
+#define YKVM_X64_EXPAND_ALL(M) YKVM_X64_EXPAND_1(M, 0) YKVM_X64_EXPAND_1(M, 1) YKVM_X64_EXPAND_1(M, 2)
+
+#define YKVM_X64_CASE_U64(k0, k1, k2, k3) YKVM_X64_CASE_RET(uint64_t, k0, k1, k2, k3)
+#define YKVM_X64_CASE_F32(k0, k1, k2, k3) YKVM_X64_CASE_RET(float, k0, k1, k2, k3)
+#define YKVM_X64_CASE_F64(k0, k1, k2, k3) YKVM_X64_CASE_RET(double, k0, k1, k2, k3)
+
+static void vm_x64_invoke_void(void* fn, int shape, const uint64_t u[25], const float f[4], const double d[4]) {
+    switch (shape) {
+        YKVM_X64_EXPAND_ALL(YKVM_X64_CASE_VOID)
+    default:
+        break;
+    }
+}
+
+static uint64_t vm_x64_invoke_u64(void* fn, int shape, const uint64_t u[25], const float f[4], const double d[4]) {
+    switch (shape) {
+        YKVM_X64_EXPAND_ALL(YKVM_X64_CASE_U64)
+    default:
+        return 0u;
+    }
+}
+
+static float vm_x64_invoke_f32(void* fn, int shape, const uint64_t u[25], const float f[4], const double d[4]) {
+    switch (shape) {
+        YKVM_X64_EXPAND_ALL(YKVM_X64_CASE_F32)
+    default:
+        return 0.0f;
+    }
+}
+
+static double vm_x64_invoke_f64(void* fn, int shape, const uint64_t u[25], const float f[4], const double d[4]) {
+    switch (shape) {
+        YKVM_X64_EXPAND_ALL(YKVM_X64_CASE_F64)
+    default:
+        return 0.0;
+    }
+}
+
+static int vm_x64_is_reg_struct_size(uint32_t sz) {
+    return sz == 1u || sz == 2u || sz == 4u || sz == 8u;
+}
+
+#elif defined(_M_ARM64) || defined(__aarch64__)
+
+typedef struct YkVmArm64U64x2 {
+    uint64_t a;
+    uint64_t b;
+} YkVmArm64U64x2;
+
+typedef struct YkVmArm64F32x2 {
+    float a;
+    float b;
+} YkVmArm64F32x2;
+
+typedef struct YkVmArm64F32x3 {
+    float a;
+    float b;
+    float c;
+} YkVmArm64F32x3;
+
+typedef struct YkVmArm64F32x4 {
+    float a;
+    float b;
+    float c;
+    float d;
+} YkVmArm64F32x4;
+
+typedef struct YkVmArm64F64x2 {
+    double a;
+    double b;
+} YkVmArm64F64x2;
+
+#define YKVM_ARM64_SIG_PARAMS                                                                                                                                                                                                                  \
+    uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, double, double, double, double, double, double, double, double, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t,  \
+        uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t
+#define YKVM_ARM64_SIG_ARGS                                                                                                                                                                                                                    \
+    x[0], x[1], x[2], x[3], x[4], x[5], x[6], x[7], d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7], stk[0], stk[1], stk[2], stk[3], stk[4], stk[5], stk[6], stk[7], stk[8], stk[9], stk[10], stk[11], stk[12], stk[13], stk[14], stk[15],      \
+        stk[16], stk[17], stk[18], stk[19], stk[20], stk[21], stk[22], stk[23]
+
+static void vm_arm64_put_f32_in_d(double* dst, float v) {
+    uint64_t bits = 0u;
+    memcpy(&bits, &v, sizeof(float));
+    memcpy(dst, &bits, sizeof(double));
+}
+
+static int vm_arm64_collect_hfa_rec(const YkVmModule* mod, uint32_t type_idx, uint8_t* io_elem_kind, uint32_t* io_count) {
+    if (type_idx >= mod->type_count) {
+        return 0;
+    }
+    const YkVmTypeEntry* te = &mod->types[type_idx];
+    YkTypeKind k = te->desc.kind;
+    if (k == YK_TYPE_F32 || k == YK_TYPE_F64) {
+        uint8_t ek = (k == YK_TYPE_F32) ? 1u : 2u;
+        if (*io_elem_kind == 0u) {
+            *io_elem_kind = ek;
+        } else if (*io_elem_kind != ek) {
+            return 0;
+        }
+        *io_count += 1u;
+        return (*io_count <= 4u) ? 1 : 0;
+    }
+    if (k == YK_TYPE_ARRAY) {
+        if (te->array_len == 0u || te->array_len > 4u) {
+            return 0;
+        }
+        for (uint32_t i = 0u; i < te->array_len; ++i) {
+            if (!vm_arm64_collect_hfa_rec(mod, te->elem_type_idx, io_elem_kind, io_count)) {
+                return 0;
+            }
+        }
+        return 1;
+    }
+    if (k == YK_TYPE_STRUCT) {
+        if (te->field_count == 0u) {
+            return 0;
+        }
+        for (uint32_t fi = 0u; fi < te->field_count; ++fi) {
+            if (!vm_arm64_collect_hfa_rec(mod, te->fields[fi].type_idx, io_elem_kind, io_count)) {
+                return 0;
+            }
+        }
+        return 1;
+    }
+    return 0;
+}
+
+static uint8_t vm_arm64_classify_hfa(const YkVmModule* mod, uint32_t type_idx, uint32_t* out_count) {
+    *out_count = 0u;
+    if (type_idx >= mod->type_count || mod->types[type_idx].desc.kind != YK_TYPE_STRUCT) {
+        return 0u;
+    }
+    uint8_t ek = 0u;
+    uint32_t cnt = 0u;
+    if (!vm_arm64_collect_hfa_rec(mod, type_idx, &ek, &cnt) || cnt == 0u) {
+        return 0u;
+    }
+    uint32_t elem_sz = (ek == 1u) ? 4u : 8u;
+    if ((ek == 1u && cnt <= 4u) || (ek == 2u && cnt <= 2u)) {
+        if (mod->types[type_idx].desc.size == cnt * elem_sz) {
+            *out_count = cnt;
+            return ek;
+        }
+    }
+    return 0u;
+}
+
+#endif
+
+static void vm_call_external(YkSpace* space, YkVmSpaceState* st, YkVmLoadedModule* lm, const YkVmModule* mod, const YkVmFunction* callee, size_t fp, uint16_t ret_reg, uint16_t arg_base_reg) {
+    if (lm->externals == NULL || callee->external_index >= mod->external_count || lm->externals[callee->external_index] == NULL) {
+        yk_panic(space, "invalid external function dispatch");
+    }
+    void* target_fn = lm->externals[callee->external_index];
+    uint16_t argc = callee->param_count;
+    if (argc > 24u) {
+        yk_panic(space, "external function exceeds maximum of 24 parameters");
+    }
+
+    uint16_t wstr_pool[1024];
+    uint32_t wstr_pool_used = 0u;
+    uint16_t* wstr_heaps[24] = {NULL};
+    uint64_t scalar_slots[24] = {0};
+    uint8_t scalar_mut_mask[24] = {0};
+
+#if defined(_M_AMD64) || defined(__x86_64__)
+    const YkTypeDesc* rtd = &mod->types[callee->ret_type_idx].desc;
+    int ret_is_hidden_ptr = (rtd->kind == YK_TYPE_STRUCT && !vm_x64_is_reg_struct_size(rtd->size));
+
+    uint64_t u[25] = {0};
+    float f[4] = {0.0f};
+    double d[4] = {0.0};
+    int k[4] = {0, 0, 0, 0};
+    uint8_t agg_copies[24][16];
+
+    size_t slot = 0u;
+    if (ret_is_hidden_ptr) {
+        u[0] = (uint64_t)(uintptr_t)(st->agg_stack + st->reg_stack[fp + ret_reg].u64);
+        k[0] = 0;
+        slot = 1u;
+    }
+
+    for (uint16_t pi = 0u; pi < argc; ++pi, ++slot) {
+        uint32_t pty = callee->local_type_indices[pi];
+        const YkTypeDesc* ptd = &mod->types[pty].desc;
+        uint8_t mode = (callee->external_param_modes != NULL) ? callee->external_param_modes[pi] : (uint8_t)YK_EXT_PARAM_VALUE;
+        YkVmValue rv = st->reg_stack[fp + arg_base_reg + pi];
+
+        if (mode == (uint8_t)YK_EXT_PARAM_WSTR) {
+            const YkString* s = (const YkString*)rv.ptr;
+            uint32_t rem = (wstr_pool_used < 1024u) ? (1024u - wstr_pool_used) : 0u;
+            const uint16_t* ws = yk_external_wstr_begin(space, s, rem > 0u ? (wstr_pool + wstr_pool_used) : NULL, rem, &wstr_heaps[pi]);
+            if (ws != NULL && wstr_heaps[pi] == NULL) {
+                uint32_t wl = 0u;
+                while (ws[wl] != 0u) {
+                    ++wl;
+                }
+                wstr_pool_used += wl + 1u;
+            }
+            u[slot] = (uint64_t)(uintptr_t)ws;
+            if (slot < 4u) {
+                k[slot] = 0;
+            }
+        } else if (mode == (uint8_t)YK_EXT_PARAM_CSTR) {
+            const YkString* s = (const YkString*)rv.ptr;
+            const char* cs = (s != NULL) ? yk_string_data(s) : NULL;
+            u[slot] = (uint64_t)(uintptr_t)cs;
+            if (slot < 4u) {
+                k[slot] = 0;
+            }
+        } else if (mode == (uint8_t)YK_EXT_PARAM_PTR) {
+            if (ptd->kind == YK_TYPE_NULLABLE_VALUE) {
+                const uint8_t* nptr = st->agg_stack + rv.u64;
+                uint8_t has = *(nptr + ptd->nullable_has_offset);
+                u[slot] = has ? (uint64_t)(uintptr_t)nptr : 0ULL;
+            } else if (is_agg_kind(ptd->kind)) {
+                u[slot] = (uint64_t)(uintptr_t)(st->agg_stack + rv.u64);
+            } else {
+                write_mem_val(&scalar_slots[pi], subtype_from_type_kind(ptd->kind), rv, ptd->size, st->agg_stack);
+                u[slot] = (uint64_t)(uintptr_t)&scalar_slots[pi];
+            }
+            if (slot < 4u) {
+                k[slot] = 0;
+            }
+        } else if (mode == (uint8_t)YK_EXT_PARAM_MUT_PTR) {
+            if (is_agg_kind(ptd->kind)) {
+                u[slot] = (uint64_t)(uintptr_t)(st->agg_stack + rv.u64);
+            } else {
+                write_mem_val(&scalar_slots[pi], subtype_from_type_kind(ptd->kind), rv, ptd->size, st->agg_stack);
+                scalar_mut_mask[pi] = 1u;
+                u[slot] = (uint64_t)(uintptr_t)&scalar_slots[pi];
+            }
+            if (slot < 4u) {
+                k[slot] = 0;
+            }
+        } else {
+            if (ptd->kind == YK_TYPE_F32) {
+                if (slot < 4u) {
+                    k[slot] = 1;
+                    f[slot] = rv.f32;
+                } else {
+                    uint64_t bits = 0u;
+                    memcpy(&bits, &rv.f32, sizeof(float));
+                    u[slot] = bits;
+                }
+            } else if (ptd->kind == YK_TYPE_F64) {
+                if (slot < 4u) {
+                    k[slot] = 2;
+                    d[slot] = rv.f64;
+                } else {
+                    uint64_t bits = 0u;
+                    memcpy(&bits, &rv.f64, sizeof(double));
+                    u[slot] = bits;
+                }
+            } else if (ptd->kind == YK_TYPE_STRUCT) {
+                const uint8_t* src = st->agg_stack + rv.u64;
+                if (vm_x64_is_reg_struct_size(ptd->size)) {
+                    uint64_t bits = 0u;
+                    memcpy(&bits, src, ptd->size);
+                    u[slot] = bits;
+                } else {
+                    memset(agg_copies[pi], 0, sizeof(agg_copies[pi]));
+                    memcpy(agg_copies[pi], src, ptd->size);
+                    u[slot] = (uint64_t)(uintptr_t)agg_copies[pi];
+                }
+                if (slot < 4u) {
+                    k[slot] = 0;
+                }
+            } else {
+                u[slot] = vm_ext_scalar_to_u64(ptd->kind, rv);
+                if (slot < 4u) {
+                    k[slot] = 0;
+                }
+            }
+        }
+    }
+
+    int shape = k[0] * 27 + k[1] * 9 + k[2] * 3 + k[3];
+    uint64_t res_u64 = 0u;
+    float res_f32 = 0.0f;
+    double res_f64 = 0.0;
+
+    yk_external_enter(space);
+    if (rtd->kind == YK_TYPE_UNIT || ret_is_hidden_ptr) {
+        vm_x64_invoke_void(target_fn, shape, u, f, d);
+    } else if (rtd->kind == YK_TYPE_F32) {
+        res_f32 = vm_x64_invoke_f32(target_fn, shape, u, f, d);
+    } else if (rtd->kind == YK_TYPE_F64) {
+        res_f64 = vm_x64_invoke_f64(target_fn, shape, u, f, d);
+    } else {
+        res_u64 = vm_x64_invoke_u64(target_fn, shape, u, f, d);
+    }
+    yk_external_leave(space);
+
+    for (uint16_t pi = 0u; pi < argc; ++pi) {
+        if (scalar_mut_mask[pi]) {
+            const YkTypeDesc* ptd = &mod->types[callee->local_type_indices[pi]].desc;
+            st->reg_stack[fp + arg_base_reg + pi] = read_mem_val(&scalar_slots[pi], subtype_from_type_kind(ptd->kind));
+        }
+    }
+
+    if (rtd->kind == YK_TYPE_F32) {
+        st->reg_stack[fp + ret_reg].u64 = 0u;
+        st->reg_stack[fp + ret_reg].f32 = res_f32;
+    } else if (rtd->kind == YK_TYPE_F64) {
+        st->reg_stack[fp + ret_reg].f64 = res_f64;
+    } else if (rtd->kind == YK_TYPE_STRUCT) {
+        if (!ret_is_hidden_ptr && rtd->size > 0u) {
+            memcpy(st->agg_stack + st->reg_stack[fp + ret_reg].u64, &res_u64, rtd->size);
+        }
+    } else if (rtd->kind != YK_TYPE_UNIT) {
+        st->reg_stack[fp + ret_reg] = read_mem_val(&res_u64, subtype_from_type_kind(rtd->kind));
+    }
+
+#elif defined(_M_ARM64) || defined(__aarch64__)
+    const YkTypeDesc* rtd = &mod->types[callee->ret_type_idx].desc;
+    uint64_t x[8] = {0};
+    double d[8] = {0.0};
+    uint64_t stk[32] = {0};
+    uint32_t nx = 0u;
+    uint32_t nd = 0u;
+    uint32_t nstk = 0u;
+
+    for (uint16_t pi = 0u; pi < argc; ++pi) {
+        uint32_t pty = callee->local_type_indices[pi];
+        const YkTypeDesc* ptd = &mod->types[pty].desc;
+        uint8_t mode = (callee->external_param_modes != NULL) ? callee->external_param_modes[pi] : (uint8_t)YK_EXT_PARAM_VALUE;
+        YkVmValue rv = st->reg_stack[fp + arg_base_reg + pi];
+
+        if (mode == (uint8_t)YK_EXT_PARAM_WSTR) {
+            const YkString* s = (const YkString*)rv.ptr;
+            uint32_t rem = (wstr_pool_used < 1024u) ? (1024u - wstr_pool_used) : 0u;
+            const uint16_t* ws = yk_external_wstr_begin(space, s, rem > 0u ? (wstr_pool + wstr_pool_used) : NULL, rem, &wstr_heaps[pi]);
+            if (ws != NULL && wstr_heaps[pi] == NULL) {
+                uint32_t wl = 0u;
+                while (ws[wl] != 0u) {
+                    ++wl;
+                }
+                wstr_pool_used += wl + 1u;
+            }
+            uint64_t pv = (uint64_t)(uintptr_t)ws;
+            if (nx < 8u) {
+                x[nx++] = pv;
+            } else {
+                stk[nstk++] = pv;
+            }
+        } else if (mode == (uint8_t)YK_EXT_PARAM_CSTR) {
+            const YkString* s = (const YkString*)rv.ptr;
+            uint64_t pv = (uint64_t)(uintptr_t)((s != NULL) ? yk_string_data(s) : NULL);
+            if (nx < 8u) {
+                x[nx++] = pv;
+            } else {
+                stk[nstk++] = pv;
+            }
+        } else if (mode == (uint8_t)YK_EXT_PARAM_PTR) {
+            uint64_t pv = 0u;
+            if (ptd->kind == YK_TYPE_NULLABLE_VALUE) {
+                const uint8_t* nptr = st->agg_stack + rv.u64;
+                uint8_t has = *(nptr + ptd->nullable_has_offset);
+                pv = has ? (uint64_t)(uintptr_t)nptr : 0ULL;
+            } else if (is_agg_kind(ptd->kind)) {
+                pv = (uint64_t)(uintptr_t)(st->agg_stack + rv.u64);
+            } else {
+                write_mem_val(&scalar_slots[pi], subtype_from_type_kind(ptd->kind), rv, ptd->size, st->agg_stack);
+                pv = (uint64_t)(uintptr_t)&scalar_slots[pi];
+            }
+            if (nx < 8u) {
+                x[nx++] = pv;
+            } else {
+                stk[nstk++] = pv;
+            }
+        } else if (mode == (uint8_t)YK_EXT_PARAM_MUT_PTR) {
+            uint64_t pv = 0u;
+            if (is_agg_kind(ptd->kind)) {
+                pv = (uint64_t)(uintptr_t)(st->agg_stack + rv.u64);
+            } else {
+                write_mem_val(&scalar_slots[pi], subtype_from_type_kind(ptd->kind), rv, ptd->size, st->agg_stack);
+                scalar_mut_mask[pi] = 1u;
+                pv = (uint64_t)(uintptr_t)&scalar_slots[pi];
+            }
+            if (nx < 8u) {
+                x[nx++] = pv;
+            } else {
+                stk[nstk++] = pv;
+            }
+        } else if (ptd->kind == YK_TYPE_F32) {
+            if (nd < 8u) {
+                vm_arm64_put_f32_in_d(&d[nd++], rv.f32);
+            } else {
+                uint64_t bits = 0u;
+                memcpy(&bits, &rv.f32, sizeof(float));
+                stk[nstk++] = bits;
+            }
+        } else if (ptd->kind == YK_TYPE_F64) {
+            if (nd < 8u) {
+                d[nd++] = rv.f64;
+            } else {
+                memcpy(&stk[nstk++], &rv.f64, sizeof(double));
+            }
+        } else if (ptd->kind == YK_TYPE_STRUCT) {
+            const uint8_t* src = st->agg_stack + rv.u64;
+            uint32_t hfa_cnt = 0u;
+            uint8_t hfa_kind = vm_arm64_classify_hfa(mod, pty, &hfa_cnt);
+            if (hfa_kind == 1u) {
+                if (nd + hfa_cnt <= 8u) {
+                    for (uint32_t hi = 0u; hi < hfa_cnt; ++hi) {
+                        float fv = 0.0f;
+                        memcpy(&fv, src + hi * 4u, sizeof(float));
+                        vm_arm64_put_f32_in_d(&d[nd++], fv);
+                    }
+                } else {
+                    nd = 8u;
+                    uint32_t slots = (hfa_cnt + 1u) / 2u;
+                    memcpy(&stk[nstk], src, hfa_cnt * 4u);
+                    nstk += slots;
+                }
+            } else if (hfa_kind == 2u) {
+                if (nd + hfa_cnt <= 8u) {
+                    for (uint32_t hi = 0u; hi < hfa_cnt; ++hi) {
+                        double dv = 0.0;
+                        memcpy(&dv, src + hi * 8u, sizeof(double));
+                        d[nd++] = dv;
+                    }
+                } else {
+                    nd = 8u;
+                    memcpy(&stk[nstk], src, hfa_cnt * 8u);
+                    nstk += hfa_cnt;
+                }
+            } else {
+                uint32_t nwords = (ptd->size <= 8u) ? 1u : 2u;
+                uint64_t w[2] = {0u, 0u};
+                memcpy(w, src, ptd->size);
+                if (nx + nwords <= 8u) {
+                    for (uint32_t wi = 0u; wi < nwords; ++wi) {
+                        x[nx++] = w[wi];
+                    }
+                } else {
+                    nx = 8u;
+                    for (uint32_t wi = 0u; wi < nwords; ++wi) {
+                        stk[nstk++] = w[wi];
+                    }
+                }
+            }
+        } else {
+            uint64_t uv = vm_ext_scalar_to_u64(ptd->kind, rv);
+            if (nx < 8u) {
+                x[nx++] = uv;
+            } else {
+                stk[nstk++] = uv;
+            }
+        }
+    }
+
+    uint8_t ret_buf_bytes[16] = {0};
+    uint64_t res_u64 = 0u;
+    float res_f32 = 0.0f;
+    double res_f64 = 0.0;
+    int ret_struct_written = 0;
+
+    yk_external_enter(space);
+    if (rtd->kind == YK_TYPE_UNIT) {
+        ((void (*)(YKVM_ARM64_SIG_PARAMS))(uintptr_t)target_fn)(YKVM_ARM64_SIG_ARGS);
+    } else if (rtd->kind == YK_TYPE_F32) {
+        res_f32 = ((float (*)(YKVM_ARM64_SIG_PARAMS))(uintptr_t)target_fn)(YKVM_ARM64_SIG_ARGS);
+    } else if (rtd->kind == YK_TYPE_F64) {
+        res_f64 = ((double (*)(YKVM_ARM64_SIG_PARAMS))(uintptr_t)target_fn)(YKVM_ARM64_SIG_ARGS);
+    } else if (rtd->kind == YK_TYPE_STRUCT) {
+        uint32_t hfa_cnt = 0u;
+        uint8_t hfa_kind = vm_arm64_classify_hfa(mod, callee->ret_type_idx, &hfa_cnt);
+        if (hfa_kind == 1u && hfa_cnt == 1u) {
+            float r = ((float (*)(YKVM_ARM64_SIG_PARAMS))(uintptr_t)target_fn)(YKVM_ARM64_SIG_ARGS);
+            memcpy(ret_buf_bytes, &r, sizeof(r));
+        } else if (hfa_kind == 1u && hfa_cnt == 2u) {
+            YkVmArm64F32x2 r = ((YkVmArm64F32x2 (*)(YKVM_ARM64_SIG_PARAMS))(uintptr_t)target_fn)(YKVM_ARM64_SIG_ARGS);
+            memcpy(ret_buf_bytes, &r, sizeof(r));
+        } else if (hfa_kind == 1u && hfa_cnt == 3u) {
+            YkVmArm64F32x3 r = ((YkVmArm64F32x3 (*)(YKVM_ARM64_SIG_PARAMS))(uintptr_t)target_fn)(YKVM_ARM64_SIG_ARGS);
+            memcpy(ret_buf_bytes, &r, sizeof(r));
+        } else if (hfa_kind == 1u && hfa_cnt == 4u) {
+            YkVmArm64F32x4 r = ((YkVmArm64F32x4 (*)(YKVM_ARM64_SIG_PARAMS))(uintptr_t)target_fn)(YKVM_ARM64_SIG_ARGS);
+            memcpy(ret_buf_bytes, &r, sizeof(r));
+        } else if (hfa_kind == 2u && hfa_cnt == 1u) {
+            double r = ((double (*)(YKVM_ARM64_SIG_PARAMS))(uintptr_t)target_fn)(YKVM_ARM64_SIG_ARGS);
+            memcpy(ret_buf_bytes, &r, sizeof(r));
+        } else if (hfa_kind == 2u && hfa_cnt == 2u) {
+            YkVmArm64F64x2 r = ((YkVmArm64F64x2 (*)(YKVM_ARM64_SIG_PARAMS))(uintptr_t)target_fn)(YKVM_ARM64_SIG_ARGS);
+            memcpy(ret_buf_bytes, &r, sizeof(r));
+        } else if (rtd->size <= 8u) {
+            uint64_t r = ((uint64_t (*)(YKVM_ARM64_SIG_PARAMS))(uintptr_t)target_fn)(YKVM_ARM64_SIG_ARGS);
+            memcpy(ret_buf_bytes, &r, rtd->size);
+        } else {
+            YkVmArm64U64x2 r = ((YkVmArm64U64x2 (*)(YKVM_ARM64_SIG_PARAMS))(uintptr_t)target_fn)(YKVM_ARM64_SIG_ARGS);
+            memcpy(ret_buf_bytes, &r, rtd->size);
+        }
+        ret_struct_written = 1;
+    } else {
+        res_u64 = ((uint64_t (*)(YKVM_ARM64_SIG_PARAMS))(uintptr_t)target_fn)(YKVM_ARM64_SIG_ARGS);
+    }
+    yk_external_leave(space);
+
+    for (uint16_t pi = 0u; pi < argc; ++pi) {
+        if (scalar_mut_mask[pi]) {
+            const YkTypeDesc* ptd = &mod->types[callee->local_type_indices[pi]].desc;
+            st->reg_stack[fp + arg_base_reg + pi] = read_mem_val(&scalar_slots[pi], subtype_from_type_kind(ptd->kind));
+        }
+    }
+
+    if (rtd->kind == YK_TYPE_F32) {
+        st->reg_stack[fp + ret_reg].u64 = 0u;
+        st->reg_stack[fp + ret_reg].f32 = res_f32;
+    } else if (rtd->kind == YK_TYPE_F64) {
+        st->reg_stack[fp + ret_reg].f64 = res_f64;
+    } else if (ret_struct_written && rtd->size > 0u) {
+        memcpy(st->agg_stack + st->reg_stack[fp + ret_reg].u64, ret_buf_bytes, rtd->size);
+    } else if (rtd->kind != YK_TYPE_UNIT) {
+        st->reg_stack[fp + ret_reg] = read_mem_val(&res_u64, subtype_from_type_kind(rtd->kind));
+    }
+#else
+    (void)target_fn;
+    (void)ret_reg;
+    (void)arg_base_reg;
+    (void)scalar_slots;
+    (void)scalar_mut_mask;
+    (void)wstr_pool;
+    (void)wstr_pool_used;
+    yk_panic(space, "@External is unsupported on this architecture");
+#endif
+
+    for (uint16_t wi = argc; wi > 0u; --wi) {
+        yk_external_wstr_end(wstr_heaps[wi - 1u]);
     }
 }
 
@@ -1552,7 +2152,7 @@ static YkVmValue run_vm_loop(YkSpace* space, YkVmSpaceState* st, YkVmExecFrame* 
             uint32_t init_idx = mod->singletons[sidx].init_func_idx;
             const YkVmFunction* callee = &mod->funcs[init_idx];
             size_t next_fp = ef->callee_top;
-            size_t next_agg_base = ef->next_agg_base;
+            size_t next_agg_base = align_up_sz(ef->next_agg_base, callee->agg_frame_align);
             size_t need_regs = next_fp + (size_t)callee->reg_count;
             size_t need_agg = next_agg_base + callee->agg_frame_size;
             if (!ensure_reg_stack(st, need_regs) || !ensure_agg_stack(st, need_agg)) {
@@ -1616,7 +2216,7 @@ static YkVmValue run_vm_loop(YkSpace* space, YkVmSpaceState* st, YkVmExecFrame* 
                 const YkVmModule* target_mod = target_lm->module;
                 const YkVmFunction* callee = &target_mod->funcs[entry->vm_func_idx];
                 size_t next_fp = ef->callee_top;
-                size_t next_agg_base = ef->next_agg_base;
+                size_t next_agg_base = align_up_sz(ef->next_agg_base, callee->agg_frame_align);
                 if (!ensure_reg_stack(st, next_fp + (size_t)callee->reg_count) || !ensure_agg_stack(st, next_agg_base + callee->agg_frame_size)) {
                     yk_panic(space, "VM stack overflow");
                 }
@@ -1663,7 +2263,7 @@ static YkVmValue run_vm_loop(YkSpace* space, YkVmSpaceState* st, YkVmExecFrame* 
                 const YkVmModule* target_mod = target_lm->module;
                 const YkVmFunction* callee = &target_mod->funcs[entry->vm_func_idx];
                 size_t next_fp = ef->callee_top;
-                size_t next_agg_base = ef->next_agg_base;
+                size_t next_agg_base = align_up_sz(ef->next_agg_base, callee->agg_frame_align);
                 if (!ensure_reg_stack(st, next_fp + (size_t)callee->reg_count) || !ensure_agg_stack(st, next_agg_base + callee->agg_frame_size)) {
                     yk_panic(space, "VM stack overflow");
                 }
@@ -1729,7 +2329,7 @@ static YkVmValue run_vm_loop(YkSpace* space, YkVmSpaceState* st, YkVmExecFrame* 
                 const YkVmModule* target_mod = target_lm->module;
                 const YkVmFunction* callee = &target_mod->funcs[entry->vm_func_idx];
                 size_t next_fp = ef->callee_top;
-                size_t next_agg_base = ef->next_agg_base;
+                size_t next_agg_base = align_up_sz(ef->next_agg_base, callee->agg_frame_align);
                 if (!ensure_reg_stack(st, next_fp + (size_t)callee->reg_count) || !ensure_agg_stack(st, next_agg_base + callee->agg_frame_size)) {
                     yk_panic(space, "VM stack overflow");
                 }
@@ -1982,9 +2582,14 @@ static YkVmValue run_vm_loop(YkSpace* space, YkVmSpaceState* st, YkVmExecFrame* 
                 ++pc;
                 break;
             }
+            if (callee->is_external) {
+                vm_call_external(space, st, lm, mod, callee, fp, a, b);
+                ++pc;
+                break;
+            }
 
             size_t next_fp = ef->callee_top;
-            size_t next_agg_base = ef->next_agg_base;
+            size_t next_agg_base = align_up_sz(ef->next_agg_base, callee->agg_frame_align);
             size_t need_regs = next_fp + (size_t)callee->reg_count;
             size_t need_agg = next_agg_base + callee->agg_frame_size;
 
@@ -2065,7 +2670,7 @@ static YkVmValue run_vm_loop(YkSpace* space, YkVmSpaceState* st, YkVmExecFrame* 
             }
             const YkVmFunction* callee = &target_mod->funcs[entry->vm_func_idx];
             size_t next_fp = ef->callee_top;
-            size_t next_agg_base = ef->next_agg_base;
+            size_t next_agg_base = align_up_sz(ef->next_agg_base, callee->agg_frame_align);
             size_t need_regs = next_fp + (size_t)callee->reg_count;
             size_t need_agg = next_agg_base + callee->agg_frame_size;
             if (!ensure_reg_stack(st, need_regs) || !ensure_agg_stack(st, need_agg)) {
@@ -2292,7 +2897,7 @@ static YkVmValue run_vm_loop(YkSpace* space, YkVmSpaceState* st, YkVmExecFrame* 
                 const YkVmModule* target_mod = target_lm->module;
                 const YkVmFunction* callee = &target_mod->funcs[target->func_idx];
                 size_t next_fp = ef->callee_top;
-                size_t next_agg_base = ef->next_agg_base;
+                size_t next_agg_base = align_up_sz(ef->next_agg_base, callee->agg_frame_align);
                 size_t need_regs = next_fp + (size_t)callee->reg_count;
                 size_t need_agg = next_agg_base + callee->agg_frame_size;
                 if (!ensure_reg_stack(st, need_regs) || !ensure_agg_stack(st, need_agg)) {
@@ -2417,9 +3022,10 @@ static void vm_free_loaded_module(YkVmLoadedModule* lm) {
     }
     ykvm_free_module(lm->module);
     free(lm->globals);
-    free(lm->global_agg_mem);
+    free(lm->global_agg_alloc != NULL ? lm->global_agg_alloc : lm->global_agg_mem);
     free(lm->const_strings);
     free(lm->natives);
+    free(lm->externals);
     free(lm->singletons);
     free(lm->closure_targets);
     free(lm);
@@ -2443,7 +3049,7 @@ static void vm_destroy_space(void* vm_state) {
     }
     free(st->frame_chunks);
     free(st->reg_stack);
-    free(st->agg_stack);
+    free(st->agg_stack_alloc != NULL ? st->agg_stack_alloc : st->agg_stack);
     free(st);
 }
 
@@ -2540,6 +3146,14 @@ static YkStatus vm_load_bytecode(YkSpace* space, void** vm_state_slot, const uin
         }
     }
 
+    if (mod->external_count > 0 && !ykrt_space_external_enabled(space)) {
+        char msg[256];
+        snprintf(msg, sizeof(msg), "module '%s' requires @External which is disabled in this space", mod->name);
+        ykrt_space_set_error(space, msg);
+        ykvm_free_module(mod);
+        return YK_ERR_DENIED;
+    }
+
     YkNativeFn* natives = NULL;
     if (mod->native_count > 0) {
         natives = (YkNativeFn*)calloc(mod->native_count, sizeof(YkNativeFn));
@@ -2562,10 +3176,30 @@ static YkStatus vm_load_bytecode(YkSpace* space, void** vm_state_slot, const uin
         }
     }
 
+    void** externals = NULL;
+    if (mod->external_count > 0) {
+        externals = (void**)calloc(mod->external_count, sizeof(void*));
+        if (externals == NULL) {
+            free(natives);
+            ykvm_free_module(mod);
+            return YK_ERR_OOM;
+        }
+        for (uint32_t ei = 0; ei < mod->external_count; ++ei) {
+            YkStatus est = ykrt_space_resolve_external(space, mod->externals[ei].dll_name, mod->externals[ei].symbol_name, &externals[ei]);
+            if (est != YK_OK) {
+                free(externals);
+                free(natives);
+                ykvm_free_module(mod);
+                return est;
+            }
+        }
+    }
+
     st = (YkVmSpaceState*)(*vm_state_slot);
     if (st == NULL) {
         st = (YkVmSpaceState*)calloc(1, sizeof(YkVmSpaceState));
         if (st == NULL) {
+            free(externals);
             free(natives);
             ykvm_free_module(mod);
             ykrt_space_set_error(space, "out of memory creating VM space state");
@@ -2578,6 +3212,7 @@ static YkStatus vm_load_bytecode(YkSpace* space, void** vm_state_slot, const uin
         uint32_t new_cap = st->module_cap == 0 ? 4u : st->module_cap * 2u;
         YkVmLoadedModule** grown = (YkVmLoadedModule**)realloc(st->modules, sizeof(YkVmLoadedModule*) * new_cap);
         if (grown == NULL) {
+            free(externals);
             free(natives);
             ykvm_free_module(mod);
             ykrt_space_set_error(space, "out of memory expanding VM module list");
@@ -2589,6 +3224,7 @@ static YkStatus vm_load_bytecode(YkSpace* space, void** vm_state_slot, const uin
 
     YkVmLoadedModule* lm = (YkVmLoadedModule*)calloc(1, sizeof(YkVmLoadedModule));
     if (lm == NULL) {
+        free(externals);
         free(natives);
         ykvm_free_module(mod);
         return YK_ERR_OOM;
@@ -2599,17 +3235,29 @@ static YkStatus vm_load_bytecode(YkSpace* space, void** vm_state_slot, const uin
         globals = (YkVmValue*)calloc(mod->global_count, sizeof(YkVmValue));
         if (globals == NULL) {
             free(lm);
+            free(externals);
             free(natives);
             ykvm_free_module(mod);
             return YK_ERR_OOM;
         }
     }
     uint8_t* global_agg_mem = NULL;
+    uint8_t* global_agg_alloc = NULL;
     if (mod->global_agg_size > 0) {
-        global_agg_mem = (uint8_t*)calloc(1, mod->global_agg_size);
-        if (global_agg_mem == NULL) {
+        size_t ga = (mod->global_agg_align > 16u) ? mod->global_agg_align : 16u;
+        if (ga <= 16u) {
+            global_agg_alloc = (uint8_t*)calloc(1, mod->global_agg_size);
+            global_agg_mem = global_agg_alloc;
+        } else if (mod->global_agg_size <= (SIZE_MAX - (ga - 1u))) {
+            global_agg_alloc = (uint8_t*)calloc(1, mod->global_agg_size + (ga - 1u));
+            if (global_agg_alloc != NULL) {
+                global_agg_mem = (uint8_t*)(((uintptr_t)global_agg_alloc + (uintptr_t)(ga - 1u)) & ~(uintptr_t)(ga - 1u));
+            }
+        }
+        if (global_agg_alloc == NULL) {
             free(globals);
             free(lm);
+            free(externals);
             free(natives);
             ykvm_free_module(mod);
             return YK_ERR_OOM;
@@ -2619,9 +3267,10 @@ static YkStatus vm_load_bytecode(YkSpace* space, void** vm_state_slot, const uin
     if (mod->const_count > 0) {
         const_strings = (YkString**)calloc(mod->const_count, sizeof(YkString*));
         if (const_strings == NULL) {
-            free(global_agg_mem);
+            free(global_agg_alloc);
             free(globals);
             free(lm);
+            free(externals);
             free(natives);
             ykvm_free_module(mod);
             return YK_ERR_OOM;
@@ -2632,9 +3281,10 @@ static YkStatus vm_load_bytecode(YkSpace* space, void** vm_state_slot, const uin
         singletons = (YkSingletonSlot*)calloc(mod->singleton_count, sizeof(YkSingletonSlot));
         if (singletons == NULL) {
             free(const_strings);
-            free(global_agg_mem);
+            free(global_agg_alloc);
             free(globals);
             free(lm);
+            free(externals);
             free(natives);
             ykvm_free_module(mod);
             return YK_ERR_OOM;
@@ -2648,8 +3298,10 @@ static YkStatus vm_load_bytecode(YkSpace* space, void** vm_state_slot, const uin
     lm->module = mod;
     lm->globals = globals;
     lm->global_agg_mem = global_agg_mem;
+    lm->global_agg_alloc = global_agg_alloc;
     lm->const_strings = const_strings;
     lm->natives = natives;
+    lm->externals = externals;
     lm->singletons = singletons;
     if (mod->func_count > 0) {
         lm->closure_targets = (YkVmTrampolineTarget*)calloc(mod->func_count, sizeof(YkVmTrampolineTarget));
@@ -2698,18 +3350,20 @@ static YkStatus invoke_vm_entry_ex(YkSpace* space, YkVmSpaceState* st, YkVmLoade
     const YkVmFunction* fn = &mod->funcs[fn_idx];
     const YkTypeDesc* rtd = &mod->types[fn->ret_type_idx].desc;
     int ret_agg = is_agg_kind(rtd->kind);
-    size_t ret_reserve = ret_agg ? (rtd->size > 0 ? align_up_sz(rtd->size, 8u) : 8u) : 0u;
 
     size_t base_fp = st->reg_top;
-    size_t base_agg = st->agg_top;
-    if (!ensure_reg_stack(st, base_fp + fn->reg_count) || !ensure_agg_stack(st, base_agg + fn->agg_frame_size + ret_reserve)) {
+    size_t saved_agg_top = st->agg_top;
+    size_t base_agg = align_up_sz(saved_agg_top, fn->agg_frame_align);
+    size_t ret_agg_off = ret_agg ? align_up_sz(base_agg + fn->agg_frame_size, rtd->align > 0 ? rtd->align : 1u) : 0u;
+    size_t total_agg_end = ret_agg ? (ret_agg_off + (rtd->size > 0 ? rtd->size : 1u)) : (base_agg + fn->agg_frame_size);
+    if (!ensure_reg_stack(st, base_fp + fn->reg_count) || !ensure_agg_stack(st, total_agg_end)) {
         return YK_ERR_OOM;
     }
     if (fn->reg_count > 0) {
         memset(&st->reg_stack[base_fp], 0, sizeof(YkVmValue) * fn->reg_count);
     }
-    if (fn->agg_frame_size + ret_reserve > 0) {
-        memset(st->agg_stack + base_agg, 0, fn->agg_frame_size + ret_reserve);
+    if (total_agg_end > base_agg) {
+        memset(st->agg_stack + base_agg, 0, total_agg_end - base_agg);
     }
     if (fn->agg_frame_size > 0) {
         for (uint16_t ri = 0; ri < fn->reg_count; ++ri) {
@@ -2727,7 +3381,7 @@ static YkStatus invoke_vm_entry_ex(YkSpace* space, YkVmSpaceState* st, YkVmLoade
     }
     if (fn->param_count > start_pi) {
         if (args == NULL) {
-            st->agg_top = base_agg;
+            st->agg_top = saved_agg_top;
             ykrt_space_set_error(space, "missing arguments for function call");
             return YK_ERR_INVALID_ARG;
         }
@@ -2748,10 +3402,10 @@ static YkStatus invoke_vm_entry_ex(YkSpace* space, YkVmSpaceState* st, YkVmLoade
         }
     }
 
-    size_t ret_agg_off = ret_agg ? (base_agg + fn->agg_frame_size) : 0u;
-    size_t saved_agg_top = base_agg;
     YkVmExecFrame* stop_frame = st->exec_frame_top;
-    push_vm_frame(space, st, lm, fn_idx, base_fp, base_agg + ret_reserve, base_fp, saved_agg_top + ret_reserve, 0u, ret_agg, ret_agg_off);
+    YkVmExecFrame* entry_ef = push_vm_frame(space, st, lm, fn_idx, base_fp, base_agg, base_fp, saved_agg_top, 0u, ret_agg, ret_agg_off);
+    entry_ef->next_agg_base = total_agg_end;
+    st->agg_top = total_agg_end;
     YkVmValue rval = run_vm_loop(space, st, stop_frame);
     st->agg_top = saved_agg_top;
 

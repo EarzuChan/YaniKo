@@ -748,3 +748,137 @@ struct HasComp {
     YK_ASSERT_TRUE(dBadAlign.hasErrors());
     YK_ASSERT_EQ(dBadAlign.items().size(), static_cast<size_t>(5));
 }
+
+YK_TEST(m3_external_align_and_main_frontend_checks) {
+    auto expectFailWith = [](const std::string& src, const std::string& expectedSub) {
+        yk::DiagnosticEngine diag("m3_neg.yk");
+        compileToHir(src, diag);
+        YK_ASSERT_TRUE(diag.hasErrors());
+        bool found = false;
+        for (const auto& d : diag.items()) {
+            if (d.message.find(expectedSub) != std::string::npos) {
+                found = true;
+                break;
+            }
+        }
+        YK_ASSERT_TRUE(found);
+    };
+
+    // 1. 合法 @External 声明与调用（含省略 name、指定 name、@Ptr 可空、@MutPtr 左值、@WStr/@CStr、16B struct）
+    {
+        yk::DiagnosticEngine diag("m3_ok.yk");
+        auto hir = compileToHir(R"(
+namespace test
+struct S16(var a: Long, var b: Long)
+struct Big24(var a: Long, var b: Long, var c: Long)
+
+@External("kernel32.dll")
+fun GetLastError(): UInt
+
+@External("demo.dll", name = "demo_call")
+fun demoCall(s: S16, @Ptr opt: Big24?, @MutPtr outVal: Int, @WStr ws: String?, @CStr cs: String?): S16
+
+fun main() {
+    var v = 1
+    val r = demoCall(S16(1L, 2L), null, v, "hi", "ok")
+    val e = GetLastError()
+    println("${r.a} $v $e")
+}
+)",
+                                diag);
+        YK_ASSERT_FALSE(diag.hasErrors());
+        bool foundGetLastError = false;
+        bool foundDemo = false;
+        for (const auto& fn : hir.functions) {
+            if (fn.name == "GetLastError") {
+                foundGetLastError = fn.isExternal && fn.externalDll == "kernel32.dll" && fn.externalSymbol == "GetLastError";
+            }
+            if (fn.name == "demoCall") {
+                foundDemo = fn.isExternal && fn.externalDll == "demo.dll" && fn.externalSymbol == "demo_call" && fn.externalParamModes.size() == 5;
+            }
+        }
+        YK_ASSERT_TRUE(foundGetLastError);
+        YK_ASSERT_TRUE(foundDemo);
+    }
+
+    // 2. @External 注解语法、位置与互斥约束
+    expectFailWith(R"(@External fun f())", "@External expects 1 or 2 arguments");
+    expectFailWith(R"(@External("") fun f())", "non-empty DLL name");
+    expectFailWith(R"(@External("a.dll", alias = "x") fun f())", "name =");
+    expectFailWith(R"(@External("a.dll") fun f() {})", "must not have a body");
+    expectFailWith(R"(@Native("x") @External("a.dll") fun f())", "cannot be both @Native and @External");
+    expectFailWith(R"(class C { @External("a.dll") fun f() })", "@External is only allowed on top-level functions");
+    expectFailWith(R"(fun outer() { @External("a.dll") fun inner() })", "@External is only allowed on top-level functions");
+    expectFailWith(R"(fun normal(@Ptr x: Int) {})", "@Ptr is only allowed on @External function parameters");
+    expectFailWith(R"(@External("a.dll") fun f(@Ptr(1) x: Int))", "@Ptr does not accept arguments");
+    expectFailWith(R"(@External("a.dll") fun f(@Ptr @MutPtr x: Int))", "cannot combine multiple external passing attributes");
+
+    // 3. @External 类型禁令：裸 String、返回 String、> 16B 按值 struct、按值 InlineArray、含 GC 引用/enum/可空/class/闭包
+    expectFailWith(R"(@External("a.dll") fun f(s: String))", "raw 'String'");
+    expectFailWith(R"(@External("a.dll") fun f(s: String?))", "raw 'String'");
+    expectFailWith(R"(@External("a.dll") fun f(): String)", "cannot return 'String'");
+    expectFailWith(R"(@External("a.dll") fun f(a: InlineArray<Int, 4>))", "cannot be passed by value");
+    expectFailWith(R"(@External("a.dll") fun f(): InlineArray<Int, 4>)", "cannot return 'InlineArray'");
+    expectFailWith(R"(struct Big24(val a: Long, val b: Long, val c: Long)
+@External("a.dll") fun f(b: Big24))",
+                   "exceeds 16-byte limit");
+    expectFailWith(R"(struct Big24(val a: Long, val b: Long, val c: Long)
+@External("a.dll") fun f(): Big24)",
+                   "exceeds 16-byte");
+    expectFailWith(R"(struct HasStr(val s: String)
+@External("a.dll") fun f(@Ptr x: HasStr))",
+                   "unsupported @Ptr parameter type");
+    expectFailWith(R"(enum Color { Red, Blue }
+@External("a.dll") fun f(c: Color))",
+                   "unsupported parameter type");
+    expectFailWith(R"(class Obj(val x: Int)
+@External("a.dll") fun f(o: Obj))",
+                   "unsupported parameter type");
+    expectFailWith(R"(@External("a.dll") fun f(x: Int?))", "unsupported parameter type");
+    expectFailWith(R"(@External("a.dll") fun f(@WStr x: Int))", "must have type 'String' or 'String?'");
+    expectFailWith(R"(@External("a.dll") fun f(@CStr x: Int))", "must have type 'String' or 'String?'");
+
+    // 4. @MutPtr 约束：禁止可空、禁止默认值、禁止非可写左值、禁止函数引用
+    expectFailWith(R"(@External("a.dll") fun f(@MutPtr x: Int?))", "cannot be nullable");
+    expectFailWith(R"(@External("a.dll") fun f(@MutPtr x: Int = 1))", "cannot have a default value");
+    expectFailWith(R"(@External("a.dll") fun f(@MutPtr x: Int)
+fun main() { val k = 1; f(k) })",
+                   "writable lvalue");
+    expectFailWith(R"(@External("a.dll") fun f(@MutPtr x: Int)
+fun main() { f(123) })",
+                   "writable lvalue");
+    expectFailWith(R"(@External("a.dll") fun f(@MutPtr x: Int)
+fun make(): Int = 1
+fun main() { f(make()) })",
+                   "writable lvalue");
+    expectFailWith(R"(@External("a.dll") fun f(@MutPtr x: Int)
+fun main() { val cb: (Int) -> Unit = ::f })",
+                   "cannot create function reference to @External function");
+
+    // 5. @Align(N) 参数边界与非法位置（含局部变量与重复 @Align）
+    expectFailWith(R"(@Align(0) struct S(val x: Int))", "positive power of 2");
+    expectFailWith(R"(@Align(-16) struct S(val x: Int))", "positive power of 2");
+    expectFailWith(R"(@Align(24) struct S(val x: Int))", "positive power of 2");
+    expectFailWith(R"(@Align(8192) struct S(val x: Int))", "positive power of 2");
+    expectFailWith(R"(@Align(16) @Align(32) struct S(val x: Int))", "duplicate @Align");
+    expectFailWith(R"(fun main() { @Align(64) var localX: Int = 1; println(localX) })", "@Align is only allowed");
+
+    // 6. namespace 校验与根命名空间 main 唯一性
+    expectFailWith(R"(namespace other
+fun foo() {})",
+                   "must start with module name 'test'");
+    expectFailWith(R"(namespace test.sub
+fun main() {})",
+                   "only allowed in the module root namespace");
+    expectFailWith(R"(fun main() {}
+fun main(x: Int) {})",
+                   "duplicate entry point 'main'");
+    expectFailWith(R"(@External("kernel32.dll") fun main())", "cannot be @Native or @External");
+    expectFailWith(R"(namespace test
+namespace test.a
+fun foo() {})",
+                   "duplicate 'namespace'");
+    expectFailWith(R"(fun foo() {}
+namespace test)",
+                   "must appear at the top of the file");
+}

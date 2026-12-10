@@ -159,7 +159,8 @@ bool verifyZeroImportYknPe(const std::filesystem::path& yknPath, uint16_t expect
 
 } // namespace
 
-CaseRunnerStats runDualModeCases(const std::filesystem::path& selfExe, const std::filesystem::path& yaniExe, const std::filesystem::path& yaniHostExe, const std::filesystem::path& casesDir, bool runAot) {
+CaseRunnerStats runDualModeCases(const std::filesystem::path& selfExe, const std::filesystem::path& yaniExe, const std::filesystem::path& yaniHostExe, const std::filesystem::path& casesDir, bool runAot,
+                                 const std::filesystem::path& extDllPath) {
     CaseRunnerStats stats;
     if (!std::filesystem::exists(casesDir)) {
         return stats;
@@ -175,10 +176,8 @@ CaseRunnerStats runDualModeCases(const std::filesystem::path& selfExe, const std
 
     std::filesystem::path aotTmpRoot = std::filesystem::temp_directory_path() / ("yk_cases_ykn_" + std::to_string(GetCurrentProcessId()));
     std::error_code ec;
-    if (runAot) {
-        std::filesystem::remove_all(aotTmpRoot, ec);
-        std::filesystem::create_directories(aotTmpRoot, ec);
-    }
+    std::filesystem::remove_all(aotTmpRoot, ec);
+    std::filesystem::create_directories(aotTmpRoot, ec);
 
     for (const auto& ykPath : caseFiles) {
         ++stats.total;
@@ -204,7 +203,18 @@ CaseRunnerStats runDualModeCases(const std::filesystem::path& selfExe, const std
             expectedErrSub.pop_back();
         }
 
-        std::wstring vmCmd = L"\"" + yaniExe.wstring() + L"\" run \"" + ykPath.wstring() + L"\"";
+        std::string rel = std::filesystem::relative(ykPath, casesDir).generic_string();
+        bool needsExtDll = (!extDllPath.empty() && std::filesystem::exists(extDllPath) && rel.rfind("interop/", 0) == 0);
+        std::filesystem::path caseOutDir = aotTmpRoot / ("c_" + std::to_string(stats.total));
+        std::filesystem::path runYkPath = ykPath;
+        if (needsExtDll) {
+            std::filesystem::create_directories(caseOutDir, ec);
+            runYkPath = caseOutDir / ykPath.filename();
+            std::filesystem::copy_file(ykPath, runYkPath, std::filesystem::copy_options::overwrite_existing, ec);
+            std::filesystem::copy_file(extDllPath, caseOutDir / extDllPath.filename(), std::filesystem::copy_options::overwrite_existing, ec);
+        }
+
+        std::wstring vmCmd = L"\"" + yaniExe.wstring() + L"\" run \"" + runYkPath.wstring() + L"\"";
         ProcessResult vmRes = runProcess(vmCmd);
 
         bool ok = true;
@@ -229,9 +239,8 @@ CaseRunnerStats runDualModeCases(const std::filesystem::path& selfExe, const std
         }
 
         if (ok && runAot) {
-            std::filesystem::path caseOutDir = aotTmpRoot / ("c_" + std::to_string(stats.total));
             std::filesystem::create_directories(caseOutDir, ec);
-            std::wstring buildCmd = L"\"" + yaniExe.wstring() + L"\" build \"" + ykPath.wstring() + L"\" --aot --out \"" + caseOutDir.wstring() + L"\"";
+            std::wstring buildCmd = L"\"" + yaniExe.wstring() + L"\" build \"" + runYkPath.wstring() + L"\" --aot --out \"" + caseOutDir.wstring() + L"\"";
             ProcessResult buildRes = runProcess(buildCmd);
 
             if (!buildRes.launched) {
@@ -248,7 +257,7 @@ CaseRunnerStats runDualModeCases(const std::filesystem::path& selfExe, const std
                     failMsg << "AOT build stderr missing '" << expectedErrSub << "', got:\n" << buildRes.stderrText;
                 }
             } else {
-                std::filesystem::path yknPath = caseOutDir / (ykPath.stem().wstring() + L".ykn");
+                std::filesystem::path yknPath = caseOutDir / (runYkPath.stem().wstring() + L".ykn");
                 auto checkRunRes = [&](const ProcessResult& r, const char* modeLabel) {
                     if (!r.launched) {
                         ok = false;
@@ -285,10 +294,9 @@ CaseRunnerStats runDualModeCases(const std::filesystem::path& selfExe, const std
                     checkRunRes(memRes, "AOT(bytes)");
                 }
             }
-            std::filesystem::remove_all(caseOutDir, ec);
         }
+        std::filesystem::remove_all(caseOutDir, ec);
 
-        std::string rel = std::filesystem::relative(ykPath, casesDir).generic_string();
         if (ok) {
             ++stats.passed;
             std::cout << "[PASS] case: " << rel << "\n";
@@ -298,9 +306,7 @@ CaseRunnerStats runDualModeCases(const std::filesystem::path& selfExe, const std
         }
     }
 
-    if (runAot) {
-        std::filesystem::remove_all(aotTmpRoot, ec);
-    }
+    std::filesystem::remove_all(aotTmpRoot, ec);
     return stats;
 }
 

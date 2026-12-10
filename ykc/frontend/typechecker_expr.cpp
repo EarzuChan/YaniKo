@@ -1372,11 +1372,12 @@ int TypeChecker::matchOverload(const std::vector<uint32_t>& candidates, const st
 }
 
 std::vector<HirCallArgInit> TypeChecker::checkAndOrderCallArgs(const std::vector<AstCallArgView>& callArgs, const std::vector<TypeId>& inParamTypes, const std::vector<std::string>& inParamNames,
-                                                               const std::vector<const AstExpr*>& inParamDefaults, bool isMethod) {
+                                                               const std::vector<const AstExpr*>& inParamDefaults, bool isMethod, const std::vector<ExternalParamMode>* inExternalParamModes) {
     // 拷贝参数签名，防止求值参数（如 SAM 包装生成注册函数）触发 m_funcSigs 扩容导致引用悬空
     const std::vector<TypeId> paramTypes = inParamTypes;
     const std::vector<std::string> paramNames = inParamNames;
     const std::vector<const AstExpr*> paramDefaults = inParamDefaults;
+    const std::vector<ExternalParamMode> extModes = inExternalParamModes ? *inExternalParamModes : std::vector<ExternalParamMode>{};
     size_t paramOffset = isMethod ? 1u : 0u;
     size_t userCount = paramTypes.size() - paramOffset;
     std::vector<bool> provided(userCount, false);
@@ -1400,6 +1401,27 @@ std::vector<HirCallArgInit> TypeChecker::checkAndOrderCallArgs(const std::vector
         }
         provided[targetPi] = true;
         TypeId expected = paramTypes[paramOffset + targetPi];
+        bool isMutPtrParam = (!isMethod && targetPi < extModes.size() && extModes[targetPi] == ExternalParamMode::MutPtr);
+        if (isMutPtrParam) {
+            HirLValue lv;
+            std::string lvErr;
+            if (!ca.value || !checkLValue(*ca.value, lv, true, lvErr)) {
+                diagError(m_currentFile, ca.loc, "argument for @MutPtr parameter '" + paramNames[paramOffset + targetPi] + "' must be a writable lvalue" + (lvErr.empty() ? "" : (": " + lvErr)));
+                std::unique_ptr<HirExpr> fallback = ca.value ? checkExpr(*ca.value, expected, false) : std::make_unique<HirExpr>();
+                result.push_back(HirCallArgInit{static_cast<uint32_t>(paramOffset + targetPi), std::move(fallback)});
+                continue;
+            }
+            TypeId lvType = lv.steps.empty() ? lv.rootType : lv.steps.back().resultType;
+            if (m_types.isValid(expected) && m_types.isValid(lvType) && lvType != expected) {
+                diagError(m_currentFile, ca.loc, "argument type mismatch for @MutPtr parameter '" + paramNames[paramOffset + targetPi] + "': expected '" + m_types.nameOf(expected) + "', got '" + m_types.nameOf(lvType) + "'");
+            }
+            HirCallArgInit init;
+            init.paramIndex = static_cast<uint32_t>(paramOffset + targetPi);
+            init.isMutPtr = true;
+            init.mutPtrLValue = std::move(lv);
+            result.push_back(std::move(init));
+            continue;
+        }
         std::unique_ptr<HirExpr> valHir;
         TypeId expBase = m_types.isValid(expected) ? m_types.unwrapNullable(expected) : INVALID_TYPE_ID;
         if ((ca.value->kind == AstExpr::Kind::Lambda || ca.value->kind == AstExpr::Kind::FuncRef) && m_types.isValid(expBase) && m_types.get(expBase).kind == TypeKind::Interface && m_interfaces[expBase].isFunInterface) {
@@ -1440,12 +1462,8 @@ std::unique_ptr<HirStmt> TypeChecker::checkLocalFuncStmt(const AstFuncDecl& decl
         diagError(m_currentFile, decl.loc, "local function cannot be marked 'mutating' or 'infix'");
     }
 
-    for (const auto& ann : decl.annotations) {
-        if (ann.name == "Native") {
-            diagError(m_currentFile, ann.loc, "@Native is not allowed on local functions");
-        }
-    }
     rejectAlignAnnotation(decl.annotations, m_currentFile);
+    rejectInteropAnnotations(decl.annotations, m_currentFile);
     uint32_t lfId = m_nextLocalFuncId++;
     auto lf = std::make_unique<LocalFuncInfo>();
     lf->id = lfId;
@@ -1461,6 +1479,7 @@ std::unique_ptr<HirStmt> TypeChecker::checkLocalFuncStmt(const AstFuncDecl& decl
 
     for (size_t pi = 0; pi < decl.params.size(); ++pi) {
         rejectAlignAnnotation(decl.params[pi].annotations, m_currentFile);
+        rejectInteropAnnotations(decl.params[pi].annotations, m_currentFile);
         TypeId pt = resolveTypeName(decl.params[pi].type, m_currentFile);
         lf->paramNames.push_back(decl.params[pi].name);
         lf->paramTypes.push_back(pt);
@@ -1585,6 +1604,8 @@ std::unique_ptr<HirStmt> TypeChecker::checkStmt(const AstStmt& stmt) {
 
     switch (stmt.kind) {
     case AstStmt::Kind::VarDecl: {
+        rejectAlignAnnotation(stmt.annotations, m_currentFile);
+        rejectInteropAnnotations(stmt.annotations, m_currentFile);
         out->kind = HirStmt::Kind::VarDecl;
         out->isVal = stmt.isVal;
         out->isLateinit = stmt.isLateinit;
@@ -1721,6 +1742,8 @@ std::unique_ptr<HirStmt> TypeChecker::checkStmt(const AstStmt& stmt) {
         return out;
     }
     case AstStmt::Kind::DestructureDecl: {
+        rejectAlignAnnotation(stmt.annotations, m_currentFile);
+        rejectInteropAnnotations(stmt.annotations, m_currentFile);
         out->kind = HirStmt::Kind::DestructureDecl;
         out->isVal = stmt.isVal;
         out->value = checkExpr(*stmt.initExpr, INVALID_TYPE_ID, false);
@@ -3074,7 +3097,6 @@ std::unique_ptr<HirExpr> TypeChecker::checkLambdaExpr(const AstExpr& expr, TypeI
     }
 
     std::vector<ActiveLambdaCapture> captures = std::move(curLam.captures);
-    std::vector<HirExpr*> envParamRefs = std::move(curLam.envParamRefs);
     uint32_t lamLocalCount = curLam.nextLocalId;
 
     popScope();
@@ -3108,11 +3130,70 @@ std::unique_ptr<HirExpr> TypeChecker::checkLambdaExpr(const AstExpr& expr, TypeI
         m_types.finalizeClassLayout(envClsId, std::move(envFields));
         m_types.refreshCompositeLayouts();
         fn->params[0].type = envClsId;
-        for (HirExpr* er : envParamRefs) {
-            if (er != nullptr) {
-                er->type = envClsId;
+        // 遍历当前 lambda 最终存活的 HIR 子树回填 __env 参数类型，避免暂态节点释放导致悬空指针
+        auto patchLValue = [&](auto& selfExpr, HirLValue& lv) -> void {
+            selfExpr(selfExpr, lv.rootExpr.get());
+            for (auto& st : lv.steps) {
+                selfExpr(selfExpr, st.indexExpr.get());
             }
-        }
+        };
+        auto patchExpr = [&](auto& selfExpr, HirExpr* node) -> void {
+            if (node == nullptr) {
+                return;
+            }
+            if (node->kind == HirExpr::Kind::ParamRef && node->symbolId == 0u) {
+                node->type = envClsId;
+            }
+            for (auto& te : node->templateExprs) {
+                selfExpr(selfExpr, te.get());
+            }
+            selfExpr(selfExpr, node->object.get());
+            selfExpr(selfExpr, node->indexExpr.get());
+            selfExpr(selfExpr, node->safeAction.get());
+            selfExpr(selfExpr, node->fallbackExpr.get());
+            for (auto& ea : node->enumPayloadArgs) {
+                selfExpr(selfExpr, ea.get());
+            }
+            selfExpr(selfExpr, node->operand.get());
+            selfExpr(selfExpr, node->lhs.get());
+            selfExpr(selfExpr, node->rhs.get());
+            for (auto& ca : node->callArgs) {
+                selfExpr(selfExpr, ca.value.get());
+                patchLValue(selfExpr, ca.mutPtrLValue);
+            }
+            patchLValue(selfExpr, node->mutatingLValue);
+            selfExpr(selfExpr, node->arrayInitBody.get());
+            for (auto& ae : node->arrayElems) {
+                selfExpr(selfExpr, ae.get());
+            }
+            for (auto& ce : node->closureCaptureExprs) {
+                selfExpr(selfExpr, ce.get());
+            }
+            selfExpr(selfExpr, node->cond.get());
+            selfExpr(selfExpr, node->thenBranch.get());
+            selfExpr(selfExpr, node->elseBranch.get());
+            selfExpr(selfExpr, node->whenSubject.get());
+            for (auto& we : node->whenEntries) {
+                for (auto& wc : we.conditions) {
+                    selfExpr(selfExpr, wc.expr.get());
+                }
+                selfExpr(selfExpr, we.body.get());
+            }
+            for (auto& st : node->stmts) {
+                if (!st) {
+                    continue;
+                }
+                selfExpr(selfExpr, st->value.get());
+                patchLValue(selfExpr, st->lvalue);
+                selfExpr(selfExpr, st->cond.get());
+                selfExpr(selfExpr, st->body.get());
+                selfExpr(selfExpr, st->iterable.get());
+                selfExpr(selfExpr, st->expr.get());
+            }
+            selfExpr(selfExpr, node->tailExpr.get());
+            selfExpr(selfExpr, node->returnValue.get());
+        };
+        patchExpr(patchExpr, bodyHir.get());
     }
 
     fn->returnType = finalRet;
@@ -3388,6 +3469,14 @@ std::unique_ptr<HirExpr> TypeChecker::checkFuncRefExpr(const AstExpr& expr, Type
             return errOut();
         }
         const auto& sig = m_funcSigs[matches[0]];
+        if (sig.isExternal) {
+            for (ExternalParamMode m : sig.externalParamModes) {
+                if (m == ExternalParamMode::MutPtr) {
+                    diagError(m_currentFile, expr.loc, "cannot create function reference to @External function '" + name + "' with @MutPtr parameter");
+                    return errOut();
+                }
+            }
+        }
         return buildAdapter(sig.paramTypes, sig.paramNames, sig.returnType, INVALID_TYPE_ID, {}, [&](TypeId) {
             auto call = std::make_unique<HirExpr>();
             call->kind = HirExpr::Kind::Call;
@@ -4145,7 +4234,8 @@ std::unique_ptr<HirExpr> TypeChecker::checkCallExpr(const AstExpr& expr, TypeId 
         }
         bool isPanicBuiltin = m_funcSigs[matchedId].isBuiltin && m_funcSigs[matchedId].name == "panic";
         out->symbolId = matchedId;
-        out->callArgs = checkAndOrderCallArgs(argViews, m_funcSigs[matchedId].paramTypes, m_funcSigs[matchedId].paramNames, m_funcSigs[matchedId].paramDefaults, false);
+        const std::vector<ExternalParamMode>* extModesPtr = m_funcSigs[matchedId].isExternal ? &m_funcSigs[matchedId].externalParamModes : nullptr;
+        out->callArgs = checkAndOrderCallArgs(argViews, m_funcSigs[matchedId].paramTypes, m_funcSigs[matchedId].paramNames, m_funcSigs[matchedId].paramDefaults, false, extModesPtr);
         if (isPanicBuiltin) {
             auto panicExpr = std::make_unique<HirExpr>();
             panicExpr->kind = HirExpr::Kind::Panic;

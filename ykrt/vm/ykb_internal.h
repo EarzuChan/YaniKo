@@ -51,6 +51,11 @@ typedef struct YkVmConstEntry {
     uint32_t str_len;
 } YkVmConstEntry;
 
+typedef struct YkVmExternalImport {
+    char* dll_name;
+    char* symbol_name;
+} YkVmExternalImport;
+
 typedef struct YkVmFunction {
     char* name;
     uint32_t file_index;
@@ -59,11 +64,15 @@ typedef struct YkVmFunction {
     uint8_t first_param_mut_ref;
     uint8_t is_native;
     uint32_t native_index;
+    uint8_t is_external;
+    uint32_t external_index;
+    uint8_t* external_param_modes;
     uint16_t param_count;
     uint16_t reg_count;
     uint32_t* local_type_indices;
     size_t* reg_agg_offsets;
     size_t agg_frame_size;
+    size_t agg_frame_align;
     uint32_t insn_count;
     uint32_t line_count;
     uint64_t* insns;
@@ -86,10 +95,14 @@ typedef struct YkVmModule {
     YkVmConstEntry* consts;
     uint32_t native_count;
     char** native_names;
+    uint32_t external_count;
+    YkVmExternalImport* externals;
     uint32_t global_count;
     uint32_t* global_type_indices;
+    uint32_t* global_explicit_aligns;
     size_t* global_agg_offsets;
     size_t global_agg_size;
+    size_t global_agg_align;
     uint32_t func_count;
     YkVmFunction* funcs;
     uint32_t singleton_count;

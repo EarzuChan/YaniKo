@@ -13,6 +13,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <sstream>
@@ -81,6 +82,14 @@ void* cppInspectNode(void* node, bool returnNil) {
 
 bool cppCheckAlign64(void* obj) {
     return obj != nullptr && (reinterpret_cast<uintptr_t>(obj) % 64u) == 0u;
+}
+
+bool cppCheckObjAlign(void* obj, int32_t align) {
+    return obj != nullptr && align > 0 && (reinterpret_cast<uintptr_t>(obj) % static_cast<uintptr_t>(align)) == 0u;
+}
+
+bool cppCheckClosureEnvAlign(YkClosure* clo, int32_t align) {
+    return clo != nullptr && clo->env != nullptr && align > 0 && (reinterpret_cast<uintptr_t>(clo->env) % static_cast<uintptr_t>(align)) == 0u;
 }
 
 void rawCheckAlign64Arg(YkSpace* /*space*/, void* args, void* ret) {
@@ -1020,6 +1029,205 @@ void runImageLoaderAndSecurityTests(const std::vector<uint8_t>& hostYkn, const s
     yk_space_destroy(sp);
 }
 
+std::vector<uint8_t> compileInlineSourceToBytecode(const std::string& modName, const std::string& src) {
+    YkCompileOptions opts{};
+    opts.module_name = modName.c_str();
+    opts.file_path = (modName + ".yk").c_str();
+    opts.source_utf8 = src.data();
+    opts.source_len = src.size();
+    opts.mode = YK_COMPILE_BYTECODE;
+    opts.arch = YK_ARCH_X64;
+    YkCompileResult* res = yk_compile(&opts);
+    CHECK(res != nullptr);
+    if (!yk_compile_succeeded(res)) {
+        for (size_t i = 0; i < yk_compile_diag_count(res); ++i) {
+            const YkDiagnostic* d = yk_compile_diag_at(res, i);
+            std::cerr << "compile diag: " << d->message << "\n";
+        }
+        CHECK(false);
+    }
+    size_t sz = 0;
+    const uint8_t* ptr = yk_compile_output_bytes(res, &sz);
+    std::vector<uint8_t> out(ptr, ptr + sz);
+    yk_compile_result_destroy(res);
+    return out;
+}
+
+std::filesystem::path buildInlineSourceToYkn(const std::filesystem::path& tmpDir, const std::string& modName, const std::string& src) {
+    std::error_code ec;
+    std::filesystem::create_directories(tmpDir, ec);
+    std::filesystem::path ykPath = tmpDir / (modName + ".yk");
+    {
+        std::ofstream ofs(ykPath, std::ios::binary);
+        ofs.write(src.data(), static_cast<std::streamsize>(src.size()));
+    }
+    std::string cmd = "\"" + std::string(YK_YANI_EXE_PATH) + "\" build \"" + ykPath.string() + "\" --aot --out \"" + tmpDir.string() + "\"";
+    STARTUPINFOA si{};
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi{};
+    std::string mutableCmd = cmd;
+    BOOL ok = CreateProcessA(nullptr, mutableCmd.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi);
+    CHECK(ok != 0);
+    WaitForSingleObject(pi.hProcess, INFINITE);
+    DWORD exitCode = 1;
+    GetExitCodeProcess(pi.hProcess, &exitCode);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    CHECK(exitCode == 0);
+    return tmpDir / (modName + ".ykn");
+}
+
+void runExternalPermissionAndAlignHostTests() {
+    std::filesystem::path tmpDir = std::filesystem::temp_directory_path() / ("yk_host_m3_p2_" + std::to_string(GetCurrentProcessId()));
+    std::error_code ec;
+    std::filesystem::remove_all(tmpDir, ec);
+    std::filesystem::create_directories(tmpDir, ec);
+
+    // 1. 宿主 @External 默认权限拦截与按空间搜索目录隔离（同名 DLL 不同目录）
+    const std::string isoSrc = R"(
+@External("yk_ext_iso.dll", name = "yk_iso_tag")
+fun isoTag(): Int
+
+fun getTag(): Int = isoTag()
+)";
+    auto isoBc = compileInlineSourceToBytecode("ext_iso_mod", isoSrc);
+    std::filesystem::path isoYknPath = buildInlineSourceToYkn(tmpDir, "ext_iso_mod", isoSrc);
+    auto isoYknBytes = readFileBytes(isoYknPath.string().c_str());
+
+    // 默认空间禁用 @External：.ykb / 文件 .ykn / 字节 .ykn 全部返回 YK_ERR_DENIED
+    {
+        YkSpace* sp = yk_space_create();
+        CHECK(yk_space_register_std_natives(sp) == YK_OK);
+        CHECK(yk_space_get_external_enabled(sp) == 0);
+        CHECK(yk_space_load_module(sp, isoBc.data(), isoBc.size(), nullptr, 0u) == YK_ERR_DENIED);
+        CHECK(yk_space_load_module_file(sp, isoYknPath.string().c_str(), nullptr, 0u) == YK_ERR_DENIED);
+        CHECK(yk_space_load_module(sp, isoYknBytes.data(), isoYknBytes.size(), nullptr, 0u) == YK_ERR_DENIED);
+        yk_space_destroy(sp);
+    }
+
+    // 开启 @External 但未配置搜索目录：加载私有目录 DLL 返回 YK_ERR_NOT_FOUND
+    {
+        YkSpace* sp = yk_space_create();
+        CHECK(yk_space_register_std_natives(sp) == YK_OK);
+        yk_space_set_external_enabled(sp, 1);
+        CHECK(yk_space_load_module(sp, isoBc.data(), isoBc.size(), nullptr, 0u) == YK_ERR_NOT_FOUND);
+        CHECK(std::string(yk_space_last_error(sp)).find("yk_ext_iso.dll") != std::string::npos);
+        CHECK(yk_space_load_module_file(sp, isoYknPath.string().c_str(), nullptr, 0u) == YK_ERR_NOT_FOUND);
+        CHECK(std::string(yk_space_last_error(sp)).find("yk_ext_iso.dll") != std::string::npos);
+        CHECK(yk_space_load_module(sp, isoYknBytes.data(), isoYknBytes.size(), nullptr, 0u) == YK_ERR_NOT_FOUND);
+        CHECK(std::string(yk_space_last_error(sp)).find("yk_ext_iso.dll") != std::string::npos);
+        yk_space_destroy(sp);
+    }
+
+    // 两个空间各自登记私有搜索目录（ext_iso_a vs ext_iso_b），在 3 种装载模式下同时加载同名 DLL 并互不污染
+    const LoadMode allModes[3] = {LoadMode::VmBytes, LoadMode::AotFile, LoadMode::AotBytes};
+    for (LoadMode mode : allModes) {
+        YkSpace* spA = yk_space_create();
+        YkSpace* spB = yk_space_create();
+        CHECK(yk_space_register_std_natives(spA) == YK_OK);
+        CHECK(yk_space_register_std_natives(spB) == YK_OK);
+        yk_space_set_external_enabled(spA, 1);
+        yk_space_set_external_enabled(spB, 1);
+        CHECK(yk_space_add_external_search_dir(spA, YK_EXT_ISO_A_DIR) == YK_OK);
+        CHECK(yk_space_add_external_search_dir(spB, YK_EXT_ISO_B_DIR) == YK_OK);
+
+        auto loadInto = [&](YkSpace* s) {
+            if (mode == LoadMode::VmBytes) {
+                CHECK(yk_space_load_module(s, isoBc.data(), isoBc.size(), nullptr, 0u) == YK_OK);
+            } else if (mode == LoadMode::AotFile) {
+                CHECK(yk_space_load_module_file(s, isoYknPath.string().c_str(), nullptr, 0u) == YK_OK);
+            } else {
+                CHECK(yk_space_load_module(s, isoYknBytes.data(), isoYknBytes.size(), nullptr, 0u) == YK_OK);
+            }
+        };
+        loadInto(spA);
+        loadInto(spB);
+
+        int32_t tagA = 0;
+        int32_t tagB = 0;
+        CHECK(yk_space_call(spA, "ext_iso_mod", "getTag", nullptr, &tagA) == YK_OK);
+        CHECK(yk_space_call(spB, "ext_iso_mod", "getTag", nullptr, &tagB) == YK_OK);
+        CHECK(tagA == 101);
+        CHECK(tagB == 202);
+
+        yk_space_destroy(spA);
+        yk_space_destroy(spB);
+    }
+
+    // 2. 高对齐 class 对象基址与闭包捕获盒运行期真实地址验证（32..4096，含 YK_GC_STRESS=1）
+    const std::string alignSrc = R"(
+@Align(64)
+struct S64(var a: Int)
+
+@Align(4096)
+struct S4096(var tag: Int)
+
+class Holder64(var pad: Byte, @Align(64) var x: Int)
+class Holder4096(var pad: Byte, var big: S4096)
+
+@Native("host.check_obj_align")
+fun checkObjAlign(obj: AnyRef, align: Int): Boolean
+
+@Native("host.check_clo_env_align")
+fun checkCloEnvAlign(cb: () -> Int, align: Int): Boolean
+
+fun verifyHeapAndClosureAlign(): Int {
+    var i = 0
+    while (i < 12) {
+        val h64 = Holder64(1, i)
+        if (!checkObjAlign(h64, 64)) {
+            return -1
+        }
+        val h4096 = Holder4096(2, S4096(i + 10))
+        if (!checkObjAlign(h4096, 4096)) {
+            return -2
+        }
+        val capVal = S4096(i + 200)
+        val cbVal: () -> Int = { capVal.tag + 1 }
+        if (!checkCloEnvAlign(cbVal, 4096)) {
+            return -3
+        }
+        if (cbVal() != i + 201) {
+            return -4
+        }
+        var capVar = S4096(i + 100)
+        val cbVar: () -> Int = {
+            capVar.tag = capVar.tag + 1
+            capVar.tag
+        }
+        if (cbVar() != i + 101 || cbVar() != i + 102) {
+            return -5
+        }
+        i++
+    }
+    return 1
+}
+)";
+    auto alignBc = compileInlineSourceToBytecode("align_host_mod", alignSrc);
+    std::filesystem::path alignYknPath = buildInlineSourceToYkn(tmpDir, "align_host_mod", alignSrc);
+    auto alignYknBytes = readFileBytes(alignYknPath.string().c_str());
+
+    for (LoadMode mode : allModes) {
+        YkSpace* sp = yk_space_create();
+        CHECK(yk_space_register_std_natives(sp) == YK_OK);
+        CHECK(yk_space_register_native(sp, "host.check_obj_align", yk_bind<&cppCheckObjAlign>()) == YK_OK);
+        CHECK(yk_space_register_native(sp, "host.check_clo_env_align", yk_bind<&cppCheckClosureEnvAlign>()) == YK_OK);
+        if (mode == LoadMode::VmBytes) {
+            CHECK(yk_space_load_module(sp, alignBc.data(), alignBc.size(), nullptr, 0u) == YK_OK);
+        } else if (mode == LoadMode::AotFile) {
+            CHECK(yk_space_load_module_file(sp, alignYknPath.string().c_str(), nullptr, 0u) == YK_OK);
+        } else {
+            CHECK(yk_space_load_module(sp, alignYknBytes.data(), alignYknBytes.size(), nullptr, 0u) == YK_OK);
+        }
+        int32_t okRes = 0;
+        CHECK(yk_space_call(sp, "align_host_mod", "verifyHeapAndClosureAlign", nullptr, &okRes) == YK_OK);
+        CHECK(okRes == 1);
+        yk_space_destroy(sp);
+    }
+
+    std::filesystem::remove_all(tmpDir, ec);
+}
+
 static HANDLE g_concReadyEvent = nullptr;
 static HANDLE g_concDoneEvent = nullptr;
 
@@ -1155,6 +1363,7 @@ int main(int argc, char** argv) {
     }
     runPhase4HostTests(hostYkn, initPanicYkn, bc, peerBc);
     runImageLoaderAndSecurityTests(hostYkn, bc, peerBc);
+    runExternalPermissionAndAlignHostTests();
 
     // 子进程异常退出与 ACG 策略断言
     SubprocResult conc = runSelfMode(argv[0], "--child-concurrent-space");
@@ -1183,6 +1392,6 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    std::cout << "All M3 Phase 1 host tests passed (AOT file + AOT bytes + VM + ACG)!\n";
+    std::cout << "All M3 host tests passed (AOT file + AOT bytes + VM + ACG + @External + @Align)!\n";
     return 0;
 }

@@ -100,6 +100,13 @@ static int validate_function(const YkVmFunction* fn, const YkVmModule* mod, char
         }
         return 1;
     }
+    if (fn->is_external) {
+        if (fn->external_index >= mod->external_count || fn->insn_count != 0u || fn->param_count > 24u || fn->ret_type_idx >= mod->type_count) {
+            snprintf(err, err_cap, "invalid bytecode: bad external descriptor in '%s'", fn->name);
+            return 0;
+        }
+        return 1;
+    }
     if (fn->param_count > fn->reg_count) {
         snprintf(err, err_cap, "invalid bytecode: param_count exceeds reg_count in '%s'", fn->name);
         return 0;
@@ -821,6 +828,40 @@ YkVmModule* ykvm_load_module(const uint8_t* data, size_t size, char* err_buf, si
         }
     }
 
+    if (!read_u32(&r, &mod->external_count) || mod->external_count > 100000u) {
+        snprintf(err_buf, err_cap, "invalid bytecode: bad external count");
+        ykvm_free_module(mod);
+        return NULL;
+    }
+    if (mod->external_count > 0) {
+        mod->externals = (YkVmExternalImport*)calloc(mod->external_count, sizeof(YkVmExternalImport));
+        if (mod->externals == NULL) {
+            ykvm_free_module(mod);
+            return NULL;
+        }
+        for (uint32_t ei = 0; ei < mod->external_count; ++ei) {
+            uint32_t dlen = 0;
+            uint32_t slen = 0;
+            if (!read_u32(&r, &dlen)) {
+                snprintf(err_buf, err_cap, "invalid bytecode: truncated external dll name");
+                ykvm_free_module(mod);
+                return NULL;
+            }
+            mod->externals[ei].dll_name = read_string(&r, dlen);
+            if (mod->externals[ei].dll_name == NULL || mod->externals[ei].dll_name[0] == '\0' || !read_u32(&r, &slen)) {
+                snprintf(err_buf, err_cap, "invalid bytecode: truncated external symbol name");
+                ykvm_free_module(mod);
+                return NULL;
+            }
+            mod->externals[ei].symbol_name = read_string(&r, slen);
+            if (mod->externals[ei].symbol_name == NULL || mod->externals[ei].symbol_name[0] == '\0') {
+                snprintf(err_buf, err_cap, "invalid bytecode: empty external symbol name");
+                ykvm_free_module(mod);
+                return NULL;
+            }
+        }
+    }
+
     if (!read_u32(&r, &mod->global_count) || !read_u32(&r, &mod->func_count) || !read_i32(&r, &mod->init_func_index) || !read_i32(&r, &mod->main_func_index)) {
         snprintf(err_buf, err_cap, "invalid bytecode: truncated header counts");
         ykvm_free_module(mod);
@@ -833,34 +874,52 @@ YkVmModule* ykvm_load_module(const uint8_t* data, size_t size, char* err_buf, si
         return NULL;
     }
 
+    mod->global_agg_align = 16u;
     if (mod->global_count > 0) {
         if (mod->global_count > 1000000u) {
             ykvm_free_module(mod);
             return NULL;
         }
         mod->global_type_indices = (uint32_t*)calloc(mod->global_count, sizeof(uint32_t));
+        mod->global_explicit_aligns = (uint32_t*)calloc(mod->global_count, sizeof(uint32_t));
         mod->global_agg_offsets = (size_t*)calloc(mod->global_count, sizeof(size_t));
-        if (mod->global_type_indices == NULL || mod->global_agg_offsets == NULL) {
+        if (mod->global_type_indices == NULL || mod->global_explicit_aligns == NULL || mod->global_agg_offsets == NULL) {
             ykvm_free_module(mod);
             return NULL;
         }
         size_t agg_off = 0;
+        size_t max_align = 16u;
         for (uint32_t gi = 0; gi < mod->global_count; ++gi) {
             uint32_t tidx = 0;
-            if (!read_u32(&r, &tidx) || tidx >= mod->type_count) {
-                snprintf(err_buf, err_cap, "invalid bytecode: bad global type index");
+            uint32_t exp_align = 0;
+            if (!read_u32(&r, &tidx) || tidx >= mod->type_count || !read_u32(&r, &exp_align)) {
+                snprintf(err_buf, err_cap, "invalid bytecode: bad global metadata");
+                ykvm_free_module(mod);
+                return NULL;
+            }
+            if (exp_align > 4096u || (exp_align != 0u && (exp_align & (exp_align - 1u)) != 0u)) {
+                snprintf(err_buf, err_cap, "invalid bytecode: bad global alignment");
                 ykvm_free_module(mod);
                 return NULL;
             }
             mod->global_type_indices[gi] = tidx;
+            mod->global_explicit_aligns[gi] = exp_align;
             const YkTypeDesc* td = &mod->types[tidx].desc;
             if (is_agg_type_kind(td->kind)) {
-                agg_off = align_up_sz(agg_off, td->align > 0 ? td->align : 1u);
+                size_t ga = td->align > 0 ? (size_t)td->align : 1u;
+                if ((size_t)exp_align > ga) {
+                    ga = (size_t)exp_align;
+                }
+                if (ga > max_align) {
+                    max_align = ga;
+                }
+                agg_off = align_up_sz(agg_off, ga);
                 mod->global_agg_offsets[gi] = agg_off;
                 agg_off += (td->size > 0 ? td->size : 1u);
             }
         }
         mod->global_agg_size = agg_off;
+        mod->global_agg_align = max_align;
     }
 
     if (!read_u32(&r, &mod->singleton_count) || mod->singleton_count > 1000000u) {
@@ -910,8 +969,13 @@ YkVmModule* ykvm_load_module(const uint8_t* data, size_t size, char* err_buf, si
             }
             fn->name = read_string(&r, name_len);
             if (fn->name == NULL || !read_u32(&r, &fn->file_index) || !read_u32(&r, &fn->ret_type_idx) || !read_u8(&r, &fn->first_param_mut_ref) || !read_u8(&r, &fn->is_native) || !read_u32(&r, &fn->native_index) ||
-                !read_u16(&r, &fn->param_count) || !read_u16(&r, &fn->reg_count) || !read_u32(&r, &fn->insn_count) || !read_u32(&r, &fn->line_count)) {
+                !read_u8(&r, &fn->is_external) || !read_u32(&r, &fn->external_index) || !read_u16(&r, &fn->param_count) || !read_u16(&r, &fn->reg_count) || !read_u32(&r, &fn->insn_count) || !read_u32(&r, &fn->line_count)) {
                 snprintf(err_buf, err_cap, "invalid bytecode: truncated function metadata");
+                ykvm_free_module(mod);
+                return NULL;
+            }
+            if (fn->is_external && (fn->external_index >= mod->external_count || fn->param_count > 24u)) {
+                snprintf(err_buf, err_cap, "invalid bytecode: bad external function entry");
                 ykvm_free_module(mod);
                 return NULL;
             }
@@ -922,6 +986,7 @@ YkVmModule* ykvm_load_module(const uint8_t* data, size_t size, char* err_buf, si
             }
             fn->func_info.name = fn->name;
 
+            fn->agg_frame_align = 1u;
             if (fn->reg_count > 0) {
                 fn->local_type_indices = (uint32_t*)calloc(fn->reg_count, sizeof(uint32_t));
                 fn->reg_agg_offsets = (size_t*)calloc(fn->reg_count, sizeof(size_t));
@@ -930,6 +995,7 @@ YkVmModule* ykvm_load_module(const uint8_t* data, size_t size, char* err_buf, si
                     return NULL;
                 }
                 size_t agg_off = 0;
+                size_t max_agg_align = 1u;
                 for (uint16_t ri = 0; ri < fn->reg_count; ++ri) {
                     uint32_t tidx = 0;
                     if (!read_u32(&r, &tidx) || tidx >= mod->type_count) {
@@ -940,12 +1006,34 @@ YkVmModule* ykvm_load_module(const uint8_t* data, size_t size, char* err_buf, si
                     fn->local_type_indices[ri] = tidx;
                     const YkTypeDesc* td = &mod->types[tidx].desc;
                     if (is_agg_type_kind(td->kind) && !(ri == 0 && fn->first_param_mut_ref)) {
-                        agg_off = align_up_sz(agg_off, td->align > 0 ? td->align : 1u);
+                        size_t al = td->align > 0 ? (size_t)td->align : 1u;
+                        if (al > 4096u || (al & (al - 1u)) != 0u) {
+                            al = 16u;
+                        }
+                        if (al > max_agg_align) {
+                            max_agg_align = al;
+                        }
+                        agg_off = align_up_sz(agg_off, al);
                         fn->reg_agg_offsets[ri] = agg_off;
                         agg_off += (td->size > 0 ? td->size : 1u);
                     }
                 }
                 fn->agg_frame_size = agg_off;
+                fn->agg_frame_align = max_agg_align;
+            }
+            if (fn->is_external && fn->param_count > 0) {
+                fn->external_param_modes = (uint8_t*)calloc(fn->param_count, sizeof(uint8_t));
+                if (fn->external_param_modes == NULL) {
+                    ykvm_free_module(mod);
+                    return NULL;
+                }
+                for (uint16_t pi = 0; pi < fn->param_count; ++pi) {
+                    if (!read_u8(&r, &fn->external_param_modes[pi]) || fn->external_param_modes[pi] > (uint8_t)YK_EXT_PARAM_CSTR) {
+                        snprintf(err_buf, err_cap, "invalid bytecode: bad external parameter mode");
+                        ykvm_free_module(mod);
+                        return NULL;
+                    }
+                }
             }
 
             if (fn->insn_count > 0) {
@@ -1105,11 +1193,20 @@ void ykvm_free_module(YkVmModule* mod) {
         }
         free(mod->native_names);
     }
+    if (mod->externals != NULL) {
+        for (uint32_t i = 0; i < mod->external_count; ++i) {
+            free(mod->externals[i].dll_name);
+            free(mod->externals[i].symbol_name);
+        }
+        free(mod->externals);
+    }
     free(mod->global_type_indices);
+    free(mod->global_explicit_aligns);
     free(mod->global_agg_offsets);
     if (mod->funcs != NULL) {
         for (uint32_t i = 0; i < mod->func_count; ++i) {
             free(mod->funcs[i].name);
+            free(mod->funcs[i].external_param_modes);
             free(mod->funcs[i].local_type_indices);
             free(mod->funcs[i].reg_agg_offsets);
             free(mod->funcs[i].insns);
