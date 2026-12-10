@@ -59,6 +59,21 @@ int32_t cppReenterAndPanic(YkSpace* space) {
     return 0;
 }
 
+YkString* cppOptStrEcho(YkSpace* space, const YkString* s, int32_t color) {
+    if (s == nullptr) {
+        return nullptr;
+    }
+    std::string out = std::string(yk_string_data(s), yk_string_len(s)) + ":" + std::to_string(color);
+    return yk_string_new(space, out.data(), static_cast<uint32_t>(out.size()));
+}
+
+void* cppInspectNode(void* node, bool returnNil) {
+    if (returnNil || node == nullptr) {
+        return nullptr;
+    }
+    return node;
+}
+
 struct CapturedPanic {
     std::string message;
     std::vector<std::string> frames;
@@ -81,6 +96,8 @@ void registerAllTestNatives(YkSpace* space, bool useMulForAdd = false) {
     yk_space_register_native(space, "host.greet", yk_bind<&cppGreet>());
     yk_space_register_native(space, "host.call_yk_panic", yk_bind<&cppCallYkPanic>());
     yk_space_register_native(space, "host.reenter_and_panic", yk_bind<&cppReenterAndPanic>());
+    yk_space_register_native(space, "host.opt_str_echo", yk_bind<&cppOptStrEcho>());
+    yk_space_register_native(space, "host.node_opt", yk_bind<&cppInspectNode>());
 }
 
 std::vector<uint8_t> compileHostModBytecode() {
@@ -304,6 +321,8 @@ void runSpaceTests(bool isVm, const std::vector<uint8_t>& bc) {
     // 故意漏注册 host.greet
     yk_space_register_native(badSp, "host.call_yk_panic", yk_bind<&cppCallYkPanic>());
     yk_space_register_native(badSp, "host.reenter_and_panic", yk_bind<&cppReenterAndPanic>());
+    yk_space_register_native(badSp, "host.opt_str_echo", yk_bind<&cppOptStrEcho>());
+    yk_space_register_native(badSp, "host.node_opt", yk_bind<&cppInspectNode>());
 
     if (isVm) {
         char mn[64] = {0};
@@ -440,6 +459,29 @@ void runOopPhase2HostTests(bool isVm, const std::vector<uint8_t>& bc) {
     yk_space_destroy(spB);
 }
 
+void runPhase3HostTests(bool isVm, const std::vector<uint8_t>& bc) {
+    YkSpace* sp = yk_space_create();
+    registerAllTestNatives(sp);
+    if (isVm) {
+        char mn[64] = {0};
+        CHECK(yk_space_load_bytecode(sp, bc.data(), bc.size(), mn, sizeof(mn)) == YK_OK);
+    } else {
+        CHECK(yk_space_load_module(sp, "host_mod") == YK_OK);
+    }
+
+    int32_t m0 = 0;
+    YkString* r0 = nullptr;
+    CHECK(yk_space_call(sp, "host_mod", "testPhase3HostBridge", &m0, &r0) == YK_OK);
+    CHECK(r0 != nullptr && std::string(yk_string_data(r0), yk_string_len(r0)) == "yk:1|Green|7:n7");
+
+    int32_t m1 = 1;
+    YkString* r1 = nullptr;
+    CHECK(yk_space_call(sp, "host_mod", "testPhase3HostBridge", &m1, &r1) == YK_OK);
+    CHECK(r1 != nullptr && std::string(yk_string_data(r1), yk_string_len(r1)) == "null|Blue|nil");
+
+    yk_space_destroy(sp);
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -493,6 +535,8 @@ int main(int argc, char** argv) {
     runGcHostTests(true, bc);
     runOopPhase2HostTests(false, bc);
     runOopPhase2HostTests(true, bc);
+    runPhase3HostTests(false, bc);
+    runPhase3HostTests(true, bc);
 
     // 子进程异常退出断言
     SubprocResult conc = runSelfMode(argv[0], "--child-concurrent-space");

@@ -62,9 +62,10 @@ static const YkVTableEntry g_yk_string_vtable[3] = {
     {YK_VSLOT_EQUALS, str_vwrap_equals, UINT32_MAX, 0u},
 };
 
-static const YkTypeDesc g_yk_opaque_type_desc = {0ULL, "Opaque", YK_TYPE_UNIT, (uint32_t)sizeof(YkObjHeader), (uint32_t)sizeof(void*), 0u, NULL, 0u, 0u, NULL, 0u, NULL, NULL};
-static const YkTypeDesc g_yk_string_type_desc = {YK_STRING_TYPE_ID, "String", YK_TYPE_STRING, (uint32_t)sizeof(void*), (uint32_t)sizeof(void*), 0u, NULL, 0u, 0u, NULL, 3u, g_yk_string_vtable, NULL};
-static const YkTypeDesc g_yk_native_wrapper_type_desc = {0x594B5F4E41545752ULL, "NativeWrapper", YK_TYPE_NATIVE_WRAPPER, (uint32_t)sizeof(YkNativeWrapper), (uint32_t)sizeof(void*), 0u, NULL, 0u, 0u, NULL, 0u, NULL, NULL};
+static const YkTypeDesc g_yk_opaque_type_desc = {0ULL, "Opaque", YK_TYPE_UNIT, (uint32_t)sizeof(YkObjHeader), (uint32_t)sizeof(void*), 0u, NULL, 0u, 0u, NULL, 0u, NULL, NULL, 0u, NULL, 0u, 0u, 0u, NULL, 0u, NULL};
+static const YkTypeDesc g_yk_string_type_desc = {YK_STRING_TYPE_ID, "String", YK_TYPE_STRING, (uint32_t)sizeof(void*), (uint32_t)sizeof(void*), 0u, NULL, 0u, 0u, NULL, 3u, g_yk_string_vtable, NULL, 0u, NULL, 0u, 0u, 0u, NULL, 0u, NULL};
+static const YkTypeDesc g_yk_native_wrapper_type_desc = {
+    0x594B5F4E41545752ULL, "NativeWrapper", YK_TYPE_NATIVE_WRAPPER, (uint32_t)sizeof(YkNativeWrapper), (uint32_t)sizeof(void*), 0u, NULL, 0u, 0u, NULL, 0u, NULL, NULL, 0u, NULL, 0u, 0u, 0u, NULL, 0u, NULL};
 
 static size_t align_up_size(size_t v, size_t align) {
     return (v + align - 1u) & ~(align - 1u);
@@ -109,6 +110,95 @@ static void gc_root_visitor(void* ctx, void* obj) {
     gc_mark_object((YkSpace*)ctx, obj);
 }
 
+static void gc_scan_sub_fields(const void* base, uint32_t sub_count, const YkGcSubField* subs, YkRootVisitFn visitor, void* ctx) {
+    if (base == NULL || subs == NULL || sub_count == 0u || visitor == NULL) {
+        return;
+    }
+    for (uint32_t si = 0u; si < sub_count; ++si) {
+        const YkGcSubField* sf = &subs[si];
+        if (sf->desc == NULL) {
+            continue;
+        }
+        uint32_t count = (sf->count > 0u) ? sf->count : 1u;
+        for (uint32_t idx = 0u; idx < count; ++idx) {
+            const uint8_t* elem = (const uint8_t*)base + sf->offset + ((size_t)idx * (size_t)sf->stride);
+            ykrt_gc_scan_value(elem, sf->desc, visitor, ctx);
+        }
+    }
+}
+
+void ykrt_gc_scan_value(const void* base, const YkTypeDesc* td, YkRootVisitFn visitor, void* ctx) {
+    if (base == NULL || td == NULL || visitor == NULL) {
+        return;
+    }
+    switch (td->kind) {
+    case YK_TYPE_STRING:
+    case YK_TYPE_ANYREF:
+    case YK_TYPE_INTERFACE:
+    case YK_TYPE_CLASS: {
+        void* obj = NULL;
+        memcpy(&obj, base, sizeof(void*));
+        if (obj != NULL) {
+            visitor(ctx, obj);
+        }
+        break;
+    }
+    case YK_TYPE_NULLABLE_VALUE: {
+        uint8_t has = *((const uint8_t*)base + td->nullable_has_offset);
+        if (has != 0u && td->elem_desc != NULL) {
+            ykrt_gc_scan_value(base, td->elem_desc, visitor, ctx);
+        }
+        break;
+    }
+    case YK_TYPE_ENUM: {
+        uint32_t tag = 0u;
+        memcpy(&tag, base, sizeof(uint32_t));
+        if (tag < td->enum_variant_count && td->enum_variants != NULL) {
+            const YkEnumVariantGcDesc* ev = &td->enum_variants[tag];
+            for (uint32_t ri = 0u; ri < ev->ref_offset_count; ++ri) {
+                void* obj = NULL;
+                memcpy(&obj, (const uint8_t*)base + ev->ref_offsets[ri], sizeof(void*));
+                if (obj != NULL) {
+                    visitor(ctx, obj);
+                }
+            }
+            gc_scan_sub_fields(base, ev->sub_field_count, ev->sub_fields, visitor, ctx);
+        }
+        break;
+    }
+    case YK_TYPE_ARRAY: {
+        if (td->elem_desc != NULL && td->array_len > 0u && td->elem_stride > 0u) {
+            for (uint32_t idx = 0u; idx < td->array_len; ++idx) {
+                ykrt_gc_scan_value((const uint8_t*)base + ((size_t)idx * (size_t)td->elem_stride), td->elem_desc, visitor, ctx);
+            }
+        } else {
+            for (uint32_t ri = 0u; ri < td->ref_offset_count; ++ri) {
+                void* obj = NULL;
+                memcpy(&obj, (const uint8_t*)base + td->ref_offsets[ri], sizeof(void*));
+                if (obj != NULL) {
+                    visitor(ctx, obj);
+                }
+            }
+            gc_scan_sub_fields(base, td->sub_field_count, td->sub_fields, visitor, ctx);
+        }
+        break;
+    }
+    case YK_TYPE_STRUCT: {
+        for (uint32_t ri = 0u; ri < td->ref_offset_count; ++ri) {
+            void* obj = NULL;
+            memcpy(&obj, (const uint8_t*)base + td->ref_offsets[ri], sizeof(void*));
+            if (obj != NULL) {
+                visitor(ctx, obj);
+            }
+        }
+        gc_scan_sub_fields(base, td->sub_field_count, td->sub_fields, visitor, ctx);
+        break;
+    }
+    default:
+        break;
+    }
+}
+
 static void gc_mark_children(YkSpace* space, const YkObjHeader* hdr) {
     const YkTypeDesc* td = ykrt_obj_type_desc(hdr);
     if (td == NULL) {
@@ -121,6 +211,9 @@ static void gc_mark_children(YkSpace* space, const YkObjHeader* hdr) {
             gc_mark_object(space, child);
         }
     }
+    if (td->sub_field_count > 0u && td->sub_fields != NULL) {
+        gc_scan_sub_fields((const uint8_t*)hdr, td->sub_field_count, td->sub_fields, gc_root_visitor, space);
+    }
 }
 
 static void gc_drain_mark_stack(YkSpace* space) {
@@ -131,25 +224,35 @@ static void gc_drain_mark_stack(YkSpace* space) {
 }
 
 static void gc_mark_all_roots(YkSpace* space) {
-    /* 1. 遍历 AOT 与 VM 共用的统一帧链 Shadow Stack */
+    /* 1. 遍历 AOT 与 VM 共用的统一帧链 Shadow Stack（无条件指针槽 + 条件值类型根槽） */
     const YkFrame* frame = space->top_frame;
     while (frame != NULL) {
         for (uint32_t i = 0u; i < frame->nroots; ++i) {
             gc_mark_object(space, frame->roots[i]);
         }
+        if (frame->typed_roots != NULL) {
+            for (uint32_t i = 0u; i < frame->ntyped_roots; ++i) {
+                ykrt_gc_scan_value(frame->typed_roots[i].ptr, frame->typed_roots[i].desc, gc_root_visitor, space);
+            }
+        }
         frame = frame->prev;
     }
 
-    /* 2. 遍历已加载 AOT 模块的全局引用偏移与 object 单例槽 */
+    /* 2. 遍历已加载 AOT 模块的全局引用偏移、条件全局子字段与 object 单例槽 */
     if (space->modules != NULL) {
         for (uint32_t mi = 0u; mi < space->module_cap; ++mi) {
             const YkModuleDesc* desc = space->modules[mi].desc;
             const uint8_t* globals = (const uint8_t*)space->modules[mi].globals;
-            if (desc != NULL && globals != NULL && desc->global_ref_count > 0u && desc->global_ref_offsets != NULL) {
-                for (uint32_t gi = 0u; gi < desc->global_ref_count; ++gi) {
-                    void* obj = NULL;
-                    memcpy(&obj, globals + desc->global_ref_offsets[gi], sizeof(void*));
-                    gc_mark_object(space, obj);
+            if (desc != NULL && globals != NULL) {
+                if (desc->global_ref_count > 0u && desc->global_ref_offsets != NULL) {
+                    for (uint32_t gi = 0u; gi < desc->global_ref_count; ++gi) {
+                        void* obj = NULL;
+                        memcpy(&obj, globals + desc->global_ref_offsets[gi], sizeof(void*));
+                        gc_mark_object(space, obj);
+                    }
+                }
+                if (desc->global_sub_field_count > 0u && desc->global_sub_fields != NULL) {
+                    gc_scan_sub_fields(globals, desc->global_sub_field_count, desc->global_sub_fields, gc_root_visitor, space);
                 }
             }
             if (desc != NULL && space->modules[mi].singletons != NULL) {
@@ -626,6 +729,32 @@ int32_t yk_is_instance(const void* obj, uint64_t target_type_id) {
         }
     }
     return 0;
+}
+
+void* yk_check_cast(YkSpace* space, void* obj, uint64_t target_type_id, const char* target_type_name) {
+    const char* target = (target_type_name != NULL) ? target_type_name : "<type>";
+    if (obj == NULL) {
+        yk_panic_cast(space, "null", target);
+    }
+    if (!yk_is_instance(obj, target_type_id)) {
+        const YkTypeDesc* td = ykrt_obj_type_desc((const YkObjHeader*)obj);
+        const char* actual = (td != NULL && td->name != NULL) ? td->name : "Object";
+        yk_panic_cast(space, actual, target);
+    }
+    return obj;
+}
+
+void* yk_check_cast_nullable(YkSpace* space, void* obj, uint64_t target_type_id, const char* target_type_name) {
+    if (obj == NULL) {
+        return NULL;
+    }
+    if (!yk_is_instance(obj, target_type_id)) {
+        const char* target = (target_type_name != NULL) ? target_type_name : "<type>";
+        const YkTypeDesc* td = ykrt_obj_type_desc((const YkObjHeader*)obj);
+        const char* actual = (td != NULL && td->name != NULL) ? td->name : "Object";
+        yk_panic_cast(space, actual, target);
+    }
+    return obj;
 }
 
 const YkVTableEntry* yk_vtable_lookup(const YkObjHeader* obj, uint64_t slot_hash) {

@@ -35,7 +35,37 @@ enum class TypeKind : uint8_t {
     Class,
     Struct,
     InlineArray,
-    Range
+    Range,
+    Enum,
+    Nullable,
+    NullableNothing
+};
+
+struct GcSubFieldInfo {
+    uint32_t offset = 0;
+    uint32_t count = 1;
+    uint32_t stride = 0;
+    TypeId type = INVALID_TYPE_ID;
+};
+
+struct EnumVariantFieldInfo {
+    std::string name;
+    TypeId type = INVALID_TYPE_ID;
+    uint32_t offsetInVariant = 0;
+    uint32_t offsetInEnum = 0;
+    uint32_t physicalFieldIndex = 0;
+};
+
+struct EnumVariantLayoutInfo {
+    std::string name;
+    uint32_t ordinal = 0;
+    uint32_t size = 0;
+    uint32_t align = 1;
+    bool hasRefs = false;
+    bool hasConditionalRefs = false;
+    std::vector<uint32_t> refOffsets;
+    std::vector<GcSubFieldInfo> subFields;
+    std::vector<EnumVariantFieldInfo> fields;
 };
 
 struct VTableSlotInfo {
@@ -61,11 +91,22 @@ struct TypeInfo {
     uint32_t size = 0;
     uint32_t align = 1;
     bool hasRefs = false;
+    bool hasConditionalRefs = false;
     std::vector<uint32_t> refOffsets;
+    std::vector<GcSubFieldInfo> subFields;
 
-    // InlineArray / Range 元素类型与长度
+    // InlineArray / Range / Nullable 元素类型与长度
     TypeId elemType = INVALID_TYPE_ID;
     uint32_t arrayLen = 0;
+    uint32_t elemStride = 0;
+    bool isNullableValue = false;
+    uint32_t nullableHasOffset = 0;
+
+    // Enum 布局与变体元数据
+    bool isPayloadEnum = false;
+    uint32_t enumUnionOffset = 0;
+    uint32_t enumUnionSize = 0;
+    std::vector<EnumVariantLayoutInfo> enumVariants;
 
     // Struct / Class / Interface 元数据
     bool isDataStruct = false;
@@ -101,6 +142,9 @@ public:
     }
     TypeId nothingType() const {
         return m_nothing;
+    }
+    TypeId nullableNothingType() const {
+        return m_nullableNothing;
     }
     TypeId booleanType() const {
         return m_boolean;
@@ -154,13 +198,17 @@ public:
     TypeId lookupBuiltin(const std::string& name) const;
     TypeId internArray(TypeId elemType, uint32_t len);
     TypeId internRange(TypeId elemType);
+    TypeId internNullable(TypeId elemType);
     TypeId reserveStruct(const std::string& name, bool isData, uint32_t explicitAlign, const std::string& mangleName = "");
     void finalizeStructLayout(TypeId structId, std::vector<StructFieldInfo> fields);
+    TypeId reserveEnum(const std::string& displayName, const std::string& mangleName, bool isPayload, bool isLocal);
+    void finalizeEnumLayout(TypeId enumId, std::vector<EnumVariantLayoutInfo> variants);
     TypeId reserveClass(const std::string& displayName, const std::string& mangleName, bool isData, bool isObject, bool isCompanion, bool isAnonymous, bool isLocal);
     void finalizeClassLayout(TypeId classId, std::vector<StructFieldInfo> fields);
     TypeId reserveInterface(const std::string& displayName, const std::string& mangleName, bool isSealed, bool isFun, bool isLocal);
     void setTypeInterfaces(TypeId typeId, std::vector<TypeId> interfaces);
     void setTypeVTable(TypeId typeId, std::vector<VTableSlotInfo> vtable);
+    void refreshCompositeLayouts();
 
     const TypeInfo& get(TypeId id) const;
     const std::string& nameOf(TypeId id) const;
@@ -175,7 +223,12 @@ public:
     bool isNumeric(TypeId id) const;
     bool isAggregate(TypeId id) const;
     bool isReference(TypeId id) const;
+    bool isNullable(TypeId id) const;
+    bool isNullableRef(TypeId id) const;
+    bool isNullableValue(TypeId id) const;
+    TypeId unwrapNullable(TypeId id) const;
     bool hasReferences(TypeId id) const;
+    bool hasConditionalReferences(TypeId id) const;
     bool isSubtype(TypeId sub, TypeId sup) const;
     uint32_t intBitWidth(TypeId id) const;
 
@@ -192,9 +245,11 @@ private:
     std::unordered_map<std::string, TypeId> m_builtinsByName;
     std::unordered_map<uint64_t, TypeId> m_arrayCache;
     std::unordered_map<TypeId, TypeId> m_rangeCache;
+    std::unordered_map<TypeId, TypeId> m_nullableCache;
 
     TypeId m_unit = INVALID_TYPE_ID;
     TypeId m_nothing = INVALID_TYPE_ID;
+    TypeId m_nullableNothing = INVALID_TYPE_ID;
     TypeId m_boolean = INVALID_TYPE_ID;
     TypeId m_i8 = INVALID_TYPE_ID;
     TypeId m_i16 = INVALID_TYPE_ID;

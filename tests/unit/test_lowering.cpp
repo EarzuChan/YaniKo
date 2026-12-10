@@ -81,3 +81,32 @@ fun work(n: Int): Int {
     YK_ASSERT_CONTAINS(dump, "when_arm");
     YK_ASSERT_CONTAINS(dump, "work$mul$");
 }
+
+YK_TEST(lowering_phase3_nullable_cast_enum_and_lateinit) {
+    const std::string dump = lowerToDump(R"(
+enum Res {
+    None,
+    Ok(v: Int)
+}
+class Box {
+    lateinit var s: String
+    fun getLen(): Int = s.length
+}
+fun checkOps(a: AnyRef, n: Int?, r: Res): Int {
+    val u = (if (a is Box) 1 else 0) + (a as Box).getLen()
+    val x = n ?: 5
+    val ord = r.ordinal
+    val v = when (r) {
+        is Res.Ok -> r.v
+        None -> 0
+    }
+    return u + x + ord + v
+}
+)");
+    YK_ASSERT_CONTAINS(dump, "is.instance");
+    YK_ASSERT_CONTAINS(dump, "cast.ref");
+    YK_ASSERT_CONTAINS(dump, "nullable.get_has");
+    YK_ASSERT_CONTAINS(dump, "enum.get_tag");
+    YK_ASSERT_CONTAINS(dump, "enum.field.get");
+    YK_ASSERT_CONTAINS(dump, "panic.lateinit");
+}

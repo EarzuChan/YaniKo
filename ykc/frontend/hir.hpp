@@ -92,11 +92,15 @@ struct HirWhenCondition {
     enum class Kind : uint8_t {
         Expr,
         InRange,
-        NotInRange
+        NotInRange,
+        IsType,
+        NotIsType
     };
     Kind kind = Kind::Expr;
     SourceLoc loc;
     std::unique_ptr<HirExpr> expr;
+    TypeId targetType = INVALID_TYPE_ID;
+    int32_t enumVariantOrdinal = -1;
 };
 
 struct HirWhenEntry {
@@ -131,6 +135,9 @@ struct HirExpr {
         StringLit,
         StringTemplate,
         UnitLit,
+        NullLit,
+        NullableWrap,
+        NullableUnwrap,
         LocalRef,
         GlobalRef,
         ParamRef,
@@ -172,7 +179,20 @@ struct HirExpr {
         Block,
         Return,
         Break,
-        Continue
+        Continue,
+        SafeCall,
+        SafeMemberAccess,
+        Elvis,
+        NullAssert,
+        Propagate,
+        TypeCheck,
+        TypeCast,
+        LateinitCheck,
+        SmartCastRef,
+        EnumConstruct,
+        EnumFieldAccess,
+        EnumName,
+        EnumOrdinal
     };
 
     Kind kind = Kind::IntLit;
@@ -200,6 +220,19 @@ struct HirExpr {
     uint32_t fieldIndex = 0;
     uint64_t vslotHash = 0;
     bool isVirtualProp = false;
+
+    // 三期：可空、类型检查/转换、lateinit 与 enum 载荷
+    bool isNegatedCheck = false;
+    bool isSafeCast = false;
+    bool safeIsMutatingCall = false;
+    uint32_t safeTempLocalId = 0;
+    uint32_t enumVariantIndex = 0;
+    int32_t checkEnumVariantOrdinal = -1;
+    TypeId castTargetType = INVALID_TYPE_ID;
+    std::unique_ptr<HirExpr> safeAction;
+    std::unique_ptr<HirExpr> fallbackExpr;
+    std::vector<std::unique_ptr<HirExpr>> enumPayloadArgs;
+    std::string lateinitPropName;
 
     // 一元 / 二元
     UnaryOp unaryOp = UnaryOp::Plus;
@@ -258,6 +291,7 @@ struct HirStmt {
     // VarDecl / DestructureDecl
     uint32_t varId = 0;
     bool isVal = true;
+    bool isLateinit = false;
     TypeId varType = INVALID_TYPE_ID;
     std::string varName;
     std::unique_ptr<HirExpr> value;
@@ -288,6 +322,7 @@ struct HirGlobalVar {
     SourceLoc loc;
     bool isVal = true;
     bool isConst = false;
+    bool isLateinit = false;
     std::string name;
     TypeId type = INVALID_TYPE_ID;
     std::unique_ptr<HirExpr> initExpr;

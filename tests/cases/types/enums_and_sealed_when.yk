@@ -1,0 +1,131 @@
+/* Phase 3 enum（无载荷/带载荷/方法/计算属性/companion/嵌套/equals/hashCode/toString）、sealed when 穷尽与 GC 压力测试 */
+
+enum Color {
+    Red,
+    Green,
+    Blue
+}
+
+interface Labelled {
+    fun label(): String
+}
+
+data class MsgBox(val text: String, val tagOpt: Int?)
+
+enum Res : Labelled {
+    Nil,
+    Ok(value: Int),
+    Err(code: Int, box: MsgBox);
+
+    val isOk: Boolean
+        get() = this is Ok
+
+    override fun label(): String = when (this) {
+        is Ok -> "ok:${value}"
+        is Err -> "err:${code}:${box.text}"
+        Nil -> "nil"
+    }
+
+    fun unwrapOr(def: Int): Int {
+        if (this is Ok) {
+            return value
+        }
+        return def
+    }
+
+    companion {
+        val ZERO: Res = Ok(0)
+    }
+
+    class InnerInfo(val k: Int)
+}
+
+sealed interface Expr
+sealed interface BinExpr : Expr
+interface ExtExpr : Expr
+interface OpenMarker
+
+class Num(val n: Int) : Expr
+class Add(val l: Int, val r: Int) : BinExpr
+class Mul(val l: Int, val r: Int) : BinExpr
+class CustomExt(val k: Int) : ExtExpr
+
+fun evalExpr(e: Expr): Int = when (val v = e) {
+    is Num -> v.n
+    is BinExpr -> if (v is Add) v.l + v.r else (v as Mul).l * (v as Mul).r
+    is ExtExpr -> if (v is CustomExt) v.k else -1
+}
+
+struct Slot(var r: Res, var extra: InlineArray<Res?, 2>)
+
+fun formatResShort(r: Res): String = when (r) {
+    Ok -> "ok=${r.value}"
+    Err -> "err=${r.code}:${r.box.text}:${r.box.tagOpt}"
+    Nil -> "nil"
+}
+
+fun formatResOpt(r: Res?): String = when (r) {
+    null -> "null"
+    is Res.Ok -> "opt_ok=${r.value}"
+    is Res.Err -> "opt_err=${r.box.text}"
+    is Res.Nil -> "opt_nil"
+}
+
+fun main() {
+    // 1. 无载荷 enum 基本属性与相等性
+    val c1 = Color.Red
+    val c2 = Color.Green
+    val c3 = Color.Blue
+    val cStr = when (c2) {
+        Red -> "R"
+        is Green -> "G"
+        Blue -> "B"
+    }
+    println("${c1.name}|${c1.ordinal}|${c3.ordinal}|${c1 == Color.Red}|${c1 == c2}|$c2|${c2.hashCode()}|$cStr")
+
+    // 2. 带载荷 enum：方法、计算 val、companion、嵌套类型、label()、双写 when、可空 Res?
+    val rOk = Res.Ok(42)
+    val rErr = Res.Err(7, MsgBox("boom", 99))
+    val rNil = Res.Nil
+    val inner = Res.InnerInfo(12)
+    println("${rOk.isOk}|${rNil.isOk}|${rOk.label()}|${rErr.label()}|${rNil.label()}|${rOk.unwrapOr(-1)}|${rNil.unwrapOr(-1)}|${Res.ZERO.unwrapOr(-1)}|${inner.k}")
+    println("${formatResShort(rOk)}|${formatResShort(rErr)}|${formatResShort(rNil)}")
+    println("${formatResOpt(null)}|${formatResOpt(rOk)}|${formatResOpt(rErr)}|${formatResOpt(rNil)}")
+
+    // 3. enum equals / hashCode / toString 结构性
+    val rOk2 = Res.Ok(42)
+    val rOk3 = Res.Ok(99)
+    val rErr2 = Res.Err(7, MsgBox("boom", 99))
+    println("${rOk == rOk2}|${rOk == rOk3}|${rErr == rErr2}|${rOk.hashCode() == rOk2.hashCode()}|${rOk}|${rNil}")
+
+    // 4. sealed interface 中间子接口覆盖 + 开放子接口 + 含开放子接口时静态判空放行
+    val e1: Expr = Num(5)
+    val e2: Expr = Add(3, 4)
+    val e3: Expr = Mul(3, 5)
+    val e4: Expr = CustomExt(77)
+    val staticDisjointAllowed = e1 is OpenMarker
+    println("${evalExpr(e1)}|${evalExpr(e2)}|${evalExpr(e3)}|${evalExpr(e4)}|$staticDisjointAllowed")
+
+    // 5. 嵌套进 struct / InlineArray 的 payload enum + T? 循环触发 GC（交替无引用/含引用变体以验证精确扫描不误扫）
+    var slot = Slot(Res.Ok(1234567), inlineArrayOf(Res.Ok(999), null))
+    var acc = 0
+    for (i in 0..117) {
+        if (i % 3 == 0) {
+            slot.r = Res.Err(i, MsgBox("k=$i", i))
+            slot.extra[0] = Res.Nil
+            slot.extra[1] = Res.Ok(i * 10)
+        } else {
+            slot.r = Res.Ok(i * 1000003)
+            slot.extra[0] = null
+            slot.extra[1] = Res.Err(i, MsgBox("e=$i", null))
+        }
+        val extraScore = when (val ex1 = slot.extra[1]) {
+            null -> 0
+            is Res.Err -> ex1.code
+            is Res.Ok -> ex1.value
+            Res.Nil -> 0
+        }
+        acc += slot.r.unwrapOr(1) + extraScore
+    }
+    println("${acc > 0}|${slot.r.label()}")
+}

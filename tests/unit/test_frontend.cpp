@@ -369,3 +369,131 @@ fun main() {
     YK_ASSERT_TRUE(dCap.hasErrors());
     YK_ASSERT_TRUE(dCap.items().size() >= 4);
 }
+
+YK_TEST(typechecker_phase3_null_safety_sealed_enum_and_lateinit) {
+    // 1. T?? 双重可空与 ? 后缀误用报错；非空允许 ?. ?: !! 且允许 Unit? / Nothing?
+    yk::DiagnosticEngine dNullBad("null_bad.yk");
+    compileToHir(R"(
+fun badNonNullPropagate(x: Int): Int? = x?
+fun badRetType(x: Int?): Int = x?
+fun badDouble(): Int?? = null
+fun okNonNullOps(x: Int): Int {
+    val a = x?.toString()
+    val b = x ?: 1
+    val c = x!!
+    return b + c
+}
+class C { fun ping() {} }
+fun testUnitNullable(c: C?): Unit? = c?.ping()
+)",
+                 dNullBad);
+    YK_ASSERT_TRUE(dNullBad.hasErrors());
+    YK_ASSERT_TRUE(dNullBad.items().size() >= 3);
+
+    // 2. sealed interface 含开放子接口：静态不相干放行，when 穷尽不放行（必须 else 或 is OpenSub），中间 sealed 子接口覆盖全部后代
+    yk::DiagnosticEngine dSealedRel("sealed_rel.yk");
+    compileToHir(R"(
+sealed interface Root
+sealed interface Mid : Root
+interface OpenSub : Root
+interface UnrelatedOpen
+class LeafA : Mid
+class LeafB : OpenSub
+object SingleC : Root
+
+fun allowStaticDisjointWithOpenSub(r: Root): Boolean = r is UnrelatedOpen
+fun allowRedundantCast(a: LeafA): LeafA = a as LeafA
+fun okIntermediateSealed(r: Root): Int = when (r) {
+    is Mid -> 1
+    is OpenSub -> 2
+    SingleC -> 3
+}
+fun errOpenSubNotCovered(r: Root): Int = when (r) {
+    is Mid -> 1
+    is LeafB -> 2
+    SingleC -> 3
+}
+)",
+                 dSealedRel);
+    YK_ASSERT_TRUE(dSealedRel.hasErrors());
+    YK_ASSERT_EQ(dSealedRel.items().size(), static_cast<size_t>(1));
+
+    // 3. 无开放子接口的 sealed 静态判空报错
+    yk::DiagnosticEngine dClosedDisjoint("closed_disjoint.yk");
+    compileToHir(R"(
+sealed interface Closed
+object A : Closed
+interface Other
+fun bad(c: Closed): Boolean = c is Other
+)",
+                 dClosedDisjoint);
+    YK_ASSERT_TRUE(dClosedDisjoint.hasErrors());
+
+    // 4. enum 变体禁止作为独立类型、禁止存储属性/var/init/mutating/主构/name与ordinal冲突、禁止值类型自引用环
+    yk::DiagnosticEngine dEnumBad("enum_bad.yk");
+    compileToHir(R"(
+enum BadPayload {
+    Ok(var value: Int),
+    Conflict(val name: Int)
+}
+enum BadMembers {
+    A;
+    val stored = 1
+    init { }
+    mutating fun m() {}
+}
+enum BadCycle {
+    Nil,
+    Cons(head: Int, tail: BadCycle?)
+}
+fun badVarType(x: BadPayload.Ok) {}
+fun badCast(r: BadPayload): AnyRef? = r as BadPayload.Ok
+)",
+                 dEnumBad);
+    YK_ASSERT_TRUE(dEnumBad.hasErrors());
+    YK_ASSERT_TRUE(dEnumBad.items().size() >= 7);
+
+    // 5. lateinit 合法/非法约束
+    yk::DiagnosticEngine dLate("late.yk");
+    compileToHir(R"(
+lateinit val badVal: String
+lateinit var badPrim: Int
+lateinit var badNull: String?
+lateinit var badInit: String = "x"
+struct BadStruct {
+    lateinit var s: String
+}
+class OkClass {
+    lateinit var msg: String
+}
+)",
+                 dLate);
+    YK_ASSERT_TRUE(dLate.hasErrors());
+    YK_ASSERT_TRUE(dLate.items().size() >= 5);
+
+    // 6. var 重赋值与循环内修改应使智能转换失效
+    yk::DiagnosticEngine dSmartBad("smart_bad.yk");
+    compileToHir(R"(
+fun testReassignInvalidate(): Int {
+    var s: String? = "hi"
+    if (s != null) {
+        s = null
+        return s.length
+    }
+    return 0
+}
+fun testLoopInvalidate(): Int {
+    var s: String? = "hi"
+    if (s != null) {
+        while (false) {
+            s = null
+        }
+        return s.length
+    }
+    return 0
+}
+)",
+                 dSmartBad);
+    YK_ASSERT_TRUE(dSmartBad.hasErrors());
+    YK_ASSERT_TRUE(dSmartBad.items().size() >= 2);
+}

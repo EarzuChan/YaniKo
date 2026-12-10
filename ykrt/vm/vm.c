@@ -83,7 +83,7 @@ static size_t align_up_sz(size_t v, size_t a) {
 }
 
 static int is_agg_kind(YkTypeKind k) {
-    return k == YK_TYPE_STRUCT || k == YK_TYPE_ARRAY || k == YK_TYPE_RANGE;
+    return k == YK_TYPE_STRUCT || k == YK_TYPE_ARRAY || k == YK_TYPE_RANGE || k == YK_TYPE_ENUM || k == YK_TYPE_NULLABLE_VALUE;
 }
 
 static int is_ref_kind(YkTypeKind k) {
@@ -222,6 +222,7 @@ static uint8_t subtype_from_type_kind(YkTypeKind k) {
     case YK_TYPE_I16:
         return YK_STY_I16;
     case YK_TYPE_I32:
+    case YK_TYPE_ENUM_TAG:
         return YK_STY_I32;
     case YK_TYPE_I64:
         return YK_STY_I64;
@@ -248,6 +249,8 @@ static uint8_t subtype_from_type_kind(YkTypeKind k) {
     case YK_TYPE_STRUCT:
     case YK_TYPE_ARRAY:
     case YK_TYPE_RANGE:
+    case YK_TYPE_ENUM:
+    case YK_TYPE_NULLABLE_VALUE:
         return YK_STY_AGG;
     default:
         return YK_STY_UNIT;
@@ -2062,6 +2065,108 @@ static YkVmValue run_vm_loop(YkSpace* space, YkVmSpaceState* st, YkVmExecFrame* 
         case YK_OP_PANIC_STR:
             ef->yk_frame.line = lookup_line(fn, pc);
             yk_panic_str(space, (const YkString*)regs[a].ptr);
+        case YK_OP_IS_INSTANCE: {
+            void* obj = regs[b].ptr;
+            uint64_t target_tid = mod->types[c].desc.type_id;
+            uint8_t ok = (obj == NULL) ? (uint8_t)(subop != 0u) : (uint8_t)(yk_is_instance(obj, target_tid) != 0);
+            regs[a].u64 = 0;
+            regs[a].b = ok;
+            ++pc;
+            break;
+        }
+        case YK_OP_CAST_REF: {
+            ef->yk_frame.line = lookup_line(fn, pc);
+            void* obj = regs[b].ptr;
+            const YkTypeDesc* ttd = &mod->types[c].desc;
+            if (subop == 0u) {
+                regs[a].ptr = yk_check_cast(space, obj, ttd->type_id, ttd->name);
+            } else if (subop == 1u) {
+                regs[a].ptr = yk_check_cast_nullable(space, obj, ttd->type_id, ttd->name);
+            } else {
+                regs[a].ptr = (obj != NULL && yk_is_instance(obj, ttd->type_id)) ? obj : NULL;
+            }
+            ++pc;
+            break;
+        }
+        case YK_OP_NULLABLE_GET_HAS: {
+            uint32_t nty = fn->local_type_indices[b];
+            const YkTypeDesc* ntd = &mod->types[nty].desc;
+            uint8_t has = *(st->agg_stack + regs[b].u64 + ntd->nullable_has_offset);
+            regs[a].u64 = 0;
+            regs[a].b = (uint8_t)(has != 0u);
+            ++pc;
+            break;
+        }
+        case YK_OP_NULLABLE_GET_VAL: {
+            const uint8_t* src = st->agg_stack + regs[b].u64;
+            if (subop == YK_STY_AGG) {
+                uint32_t vty = fn->local_type_indices[a];
+                uint32_t vsz = mod->types[vty].desc.size;
+                if (vsz > 0u) {
+                    memcpy(st->agg_stack + regs[a].u64, src, vsz);
+                }
+            } else if (subop != YK_STY_UNIT) {
+                regs[a] = read_mem_val(src, subop);
+            }
+            ++pc;
+            break;
+        }
+        case YK_OP_NULLABLE_SET_VAL: {
+            uint32_t nty = fn->local_type_indices[a];
+            const YkTypeDesc* ntd = &mod->types[nty].desc;
+            uint8_t* dst = st->agg_stack + regs[a].u64;
+            if (ntd->size > 0u) {
+                memset(dst, 0, ntd->size);
+            }
+            if (subop == YK_STY_AGG) {
+                uint32_t vty = fn->local_type_indices[b];
+                uint32_t vsz = mod->types[vty].desc.size;
+                write_mem_val(dst, subop, regs[b], vsz, st->agg_stack);
+            } else if (subop != YK_STY_UNIT) {
+                write_mem_val(dst, subop, regs[b], 0u, NULL);
+            }
+            dst[ntd->nullable_has_offset] = 1u;
+            ++pc;
+            break;
+        }
+        case YK_OP_NULLABLE_SET_NULL: {
+            uint32_t nty = fn->local_type_indices[a];
+            uint32_t nsz = mod->types[nty].desc.size;
+            if (nsz > 0u) {
+                memset(st->agg_stack + regs[a].u64, 0, nsz);
+            }
+            ++pc;
+            break;
+        }
+        case YK_OP_ENUM_GET_TAG: {
+            uint32_t tag = 0u;
+            memcpy(&tag, st->agg_stack + regs[b].u64, sizeof(uint32_t));
+            regs[a].u64 = 0;
+            regs[a].u32 = tag;
+            ++pc;
+            break;
+        }
+        case YK_OP_ENUM_SET_TAG: {
+            uint32_t ety = fn->local_type_indices[a];
+            uint32_t esz = mod->types[ety].desc.size;
+            uint8_t* dst = st->agg_stack + regs[a].u64;
+            if (subop != 0u && esz > 0u) {
+                memset(dst, 0, esz);
+            }
+            uint32_t tag = yk_insn_u32(insn);
+            memcpy(dst, &tag, sizeof(uint32_t));
+            ++pc;
+            break;
+        }
+        case YK_OP_PANIC_NULL_ASSERT:
+            ef->yk_frame.line = lookup_line(fn, pc);
+            yk_panic_null_assertion(space);
+        case YK_OP_PANIC_CAST_NULL:
+            ef->yk_frame.line = lookup_line(fn, pc);
+            yk_panic_cast(space, "null", mod->consts[yk_insn_u32(insn)].str_val);
+        case YK_OP_PANIC_LATEINIT:
+            ef->yk_frame.line = lookup_line(fn, pc);
+            yk_panic_lateinit(space, mod->consts[yk_insn_u32(insn)].str_val);
         default:
             ef->yk_frame.line = lookup_line(fn, pc);
             yk_panic(space, "illegal VM opcode");
@@ -2096,13 +2201,9 @@ static void vm_scan_roots(void* vm_state, YkRootVisitFn visitor, void* ctx) {
             const YkTypeDesc* td = &mod->types[tidx].desc;
             if (is_ref_kind(td->kind)) {
                 visitor(ctx, lm->globals[gi].ptr);
-            } else if (td->ref_offset_count > 0 && lm->global_agg_mem != NULL) {
+            } else if (is_agg_kind(td->kind) && lm->global_agg_mem != NULL) {
                 const uint8_t* base = lm->global_agg_mem + mod->global_agg_offsets[gi];
-                for (uint32_t ri = 0; ri < td->ref_offset_count; ++ri) {
-                    void* obj = NULL;
-                    memcpy(&obj, base + td->ref_offsets[ri], sizeof(void*));
-                    visitor(ctx, obj);
-                }
+                ykrt_gc_scan_value(base, td, visitor, ctx);
             }
         }
     }
@@ -2116,13 +2217,9 @@ static void vm_scan_roots(void* vm_state, YkRootVisitFn visitor, void* ctx) {
             const YkTypeDesc* td = &mod->types[tidx].desc;
             if (is_ref_kind(td->kind)) {
                 visitor(ctx, st->reg_stack[ef->fp + ri].ptr);
-            } else if (td->ref_offset_count > 0 && !(ri == 0 && fn->first_param_mut_ref)) {
+            } else if (is_agg_kind(td->kind) && !(ri == 0 && fn->first_param_mut_ref)) {
                 const uint8_t* base = st->agg_stack + st->reg_stack[ef->fp + ri].u64;
-                for (uint32_t oi = 0; oi < td->ref_offset_count; ++oi) {
-                    void* obj = NULL;
-                    memcpy(&obj, base + td->ref_offsets[oi], sizeof(void*));
-                    visitor(ctx, obj);
-                }
+                ykrt_gc_scan_value(base, td, visitor, ctx);
             }
         }
         ef = ef->prev;

@@ -1,0 +1,5 @@
+fun main() {
+    val x: Int? = null
+    val y = x!!
+    println(y)
+}

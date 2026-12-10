@@ -84,6 +84,9 @@ private:
     uint32_t lowerEquals(uint32_t lhsLocal, uint32_t rhsLocal, TypeId type, const SourceLoc& loc);
     uint32_t lowerHashCode(uint32_t valLocal, TypeId type, const SourceLoc& loc);
     uint32_t lowerToString(uint32_t valLocal, TypeId type, const SourceLoc& loc);
+    uint32_t lowerTypeCheckValue(uint32_t srcLocal, TypeId srcType, TypeId targetType, int32_t enumVarOrd, bool isNegated, const SourceLoc& loc);
+    uint32_t lowerIsNullCheck(uint32_t srcLocal, TypeId srcType, const SourceLoc& loc);
+    uint32_t lowerSafeMemberOrCall(const HirExpr& expr);
     uint32_t lowerCallArgsAndEmit(uint32_t targetHirFuncId, const std::vector<HirCallArgInit>& callArgs, const std::vector<TypeId>& paramTypes, bool hasMutatingThis, uint32_t mutatingRecvLocal, TypeId retType, const SourceLoc& loc);
 
     const HirModule* m_hir = nullptr;

@@ -60,14 +60,15 @@ void Parser::synchronizeTopLevel() {
     while (!isAtEnd()) {
         if (check(TokenKind::Newline) || check(TokenKind::Semicolon)) {
             skipSeparators();
-            if (check(TokenKind::KwFun) || check(TokenKind::KwVal) || check(TokenKind::KwVar) || check(TokenKind::KwConst) || check(TokenKind::KwStruct) || check(TokenKind::KwClass) || check(TokenKind::KwInterface) ||
-                check(TokenKind::KwObject) || checkSoftKeyword("data") || checkSoftKeyword("sealed") || checkSoftKeyword("public") || checkSoftKeyword("internal") || checkSoftKeyword("private") || check(TokenKind::At)) {
+            if (check(TokenKind::KwFun) || check(TokenKind::KwVal) || check(TokenKind::KwVar) || check(TokenKind::KwConst) || check(TokenKind::KwStruct) || check(TokenKind::KwClass) || check(TokenKind::KwEnum) ||
+                check(TokenKind::KwInterface) || check(TokenKind::KwObject) || checkSoftKeyword("data") || checkSoftKeyword("sealed") || checkSoftKeyword("lateinit") || checkSoftKeyword("public") || checkSoftKeyword("internal") ||
+                checkSoftKeyword("private") || check(TokenKind::At)) {
                 return;
             }
             continue;
         }
-        if (check(TokenKind::KwFun) || check(TokenKind::KwVal) || check(TokenKind::KwVar) || check(TokenKind::KwConst) || check(TokenKind::KwStruct) || check(TokenKind::KwClass) || check(TokenKind::KwInterface) ||
-            check(TokenKind::KwObject)) {
+        if (check(TokenKind::KwFun) || check(TokenKind::KwVal) || check(TokenKind::KwVar) || check(TokenKind::KwConst) || check(TokenKind::KwStruct) || check(TokenKind::KwClass) || check(TokenKind::KwEnum) ||
+            check(TokenKind::KwInterface) || check(TokenKind::KwObject)) {
             return;
         }
         advance();
@@ -133,6 +134,14 @@ AstTypeName Parser::parseTypeName() {
                 }
             }
             expect(TokenKind::Gt, "expected '>' after type arguments");
+        }
+    }
+    if (match(TokenKind::Question)) {
+        tn.isNullable = true;
+        if (check(TokenKind::Question)) {
+            m_diag.error(peek().loc, "double nullable type '??' is not allowed");
+            while (match(TokenKind::Question)) {
+            }
         }
     }
     return tn;
@@ -202,6 +211,10 @@ Parser::DeclModifiers Parser::parseDeclModifiers() {
             advance();
             mods.isInfix = true;
             progressed = true;
+        } else if (checkSoftKeyword("lateinit")) {
+            advance();
+            mods.isLateinit = true;
+            progressed = true;
         }
         while (check(TokenKind::At)) {
             auto more = parseAnnotations();
@@ -246,14 +259,14 @@ bool Parser::looksLikeLocalDecl() const {
             }
             continue;
         }
-        if (t.kind == TokenKind::Identifier && (t.text == "public" || t.text == "internal" || t.text == "private" || t.text == "data" || t.text == "sealed" || t.text == "operator")) {
+        if (t.kind == TokenKind::Identifier && (t.text == "public" || t.text == "internal" || t.text == "private" || t.text == "data" || t.text == "sealed" || t.text == "operator" || t.text == "lateinit")) {
             ++i;
             continue;
         }
         break;
     }
     const Token& k = peekAt(i);
-    return k.kind == TokenKind::KwFun || k.kind == TokenKind::KwClass || k.kind == TokenKind::KwStruct || k.kind == TokenKind::KwInterface;
+    return k.kind == TokenKind::KwFun || k.kind == TokenKind::KwClass || k.kind == TokenKind::KwStruct || k.kind == TokenKind::KwEnum || k.kind == TokenKind::KwInterface || k.kind == TokenKind::KwVar || k.kind == TokenKind::KwVal;
 }
 
 bool Parser::looksLikePropertyAccessor() const {
@@ -351,8 +364,14 @@ void Parser::parseTopLevelDecl(AstModule& mod) {
         mod.declOrder.push_back(AstModule::DeclRef{AstModule::DeclKind::Type, idx});
         return;
     }
+    if (match(TokenKind::KwEnum)) {
+        size_t idx = mod.structs.size();
+        mod.structs.push_back(parseTypeDecl(AstTypeDeclKind::Enum, std::move(mods), false, false, true));
+        mod.declOrder.push_back(AstModule::DeclRef{AstModule::DeclKind::Type, idx});
+        return;
+    }
 
-    m_diag.error(peek().loc, "expected top-level declaration ('fun', 'val', 'var', 'const val', 'struct', 'class', 'object', or 'interface')");
+    m_diag.error(peek().loc, "expected top-level declaration ('fun', 'val', 'var', 'const val', 'struct', 'class', 'enum', 'object', or 'interface')");
     synchronizeTopLevel();
 }
 
@@ -362,9 +381,16 @@ AstGlobalVarDecl Parser::parseGlobalVarDecl(bool isVal, DeclModifiers mods) {
     decl.visibility = mods.visibility;
     decl.isVal = isVal;
     decl.isConst = mods.isConst;
+    decl.isLateinit = mods.isLateinit;
     decl.annotations = std::move(mods.annotations);
     if (decl.isConst && !isVal) {
         m_diag.error(decl.loc, "'const' can only modify 'val'");
+    }
+    if (decl.isLateinit && isVal) {
+        m_diag.error(decl.loc, "'lateinit' can only modify 'var'");
+    }
+    if (decl.isLateinit && decl.isConst) {
+        m_diag.error(decl.loc, "'lateinit' cannot be combined with 'const'");
     }
     if (mods.isData || mods.isMutating || mods.isOperator || mods.isInfix) {
         m_diag.error(decl.loc, "invalid modifier on variable declaration");
@@ -379,7 +405,10 @@ AstGlobalVarDecl Parser::parseGlobalVarDecl(bool isVal, DeclModifiers mods) {
 
     if (match(TokenKind::Assign)) {
         decl.initExpr = parseExpr();
-    } else {
+        if (decl.isLateinit) {
+            m_diag.error(decl.loc, "'lateinit' variable cannot have an initializer");
+        }
+    } else if (!decl.isLateinit) {
         m_diag.error(peek().loc, "top-level variable must have an initializer");
     }
 
@@ -540,6 +569,131 @@ void Parser::parsePropertyAccessors(AstStructFieldDecl& fld) {
     }
 }
 
+void Parser::parseEnumBody(AstTypeDecl& td) {
+    expect(TokenKind::LBrace, "expected '{'");
+    while (match(TokenKind::Newline)) {
+    }
+    while (!isAtEnd() && !check(TokenKind::RBrace) && !check(TokenKind::Semicolon)) {
+        size_t before = m_pos;
+        AstEnumVariantDecl ev;
+        ev.loc = peek().loc;
+        ev.name = parseIdentifierName("enum variant name");
+        if (match(TokenKind::LParen)) {
+            ev.hasParens = true;
+            if (!check(TokenKind::RParen)) {
+                while (!isAtEnd()) {
+                    AstParam p;
+                    p.loc = peek().loc;
+                    if (check(TokenKind::KwVal) || check(TokenKind::KwVar)) {
+                        m_diag.error(peek().loc, "enum variant fields are implicitly read-only; omit 'val'/'var'");
+                        advance();
+                    }
+                    p.name = parseIdentifierName("enum variant field name");
+                    expect(TokenKind::Colon, "expected ':' after enum variant field name");
+                    p.type = parseTypeName();
+                    ev.params.push_back(std::move(p));
+                    if (!match(TokenKind::Comma)) {
+                        break;
+                    }
+                    if (check(TokenKind::RParen) || check(TokenKind::Semicolon) || check(TokenKind::RBrace)) {
+                        break;
+                    }
+                }
+            }
+            expect(TokenKind::RParen, "expected ')' after enum variant parameters");
+        }
+        td.enumVariants.push_back(std::move(ev));
+        if (match(TokenKind::Comma)) {
+            while (match(TokenKind::Newline)) {
+            }
+            continue;
+        }
+        while (match(TokenKind::Newline)) {
+        }
+        if (!check(TokenKind::RBrace) && !check(TokenKind::Semicolon)) {
+            m_diag.error(peek().loc, "expected ',' or ';' after enum variant");
+            if (!check(TokenKind::Identifier)) {
+                while (!isAtEnd() && !check(TokenKind::RBrace) && !check(TokenKind::Semicolon)) {
+                    advance();
+                }
+                break;
+            }
+        }
+        if (m_pos == before) {
+            advance();
+        }
+    }
+    if (match(TokenKind::Semicolon)) {
+        skipSeparators();
+        while (!isAtEnd() && !check(TokenKind::RBrace)) {
+            size_t before = m_pos;
+            DeclModifiers memMods = parseDeclModifiers();
+            if (match(TokenKind::KwCompanion)) {
+                if (td.companion != nullptr) {
+                    m_diag.error(previous().loc, "only one 'companion' is allowed per type");
+                }
+                auto comp = std::make_unique<AstTypeDecl>(parseTypeDecl(AstTypeDeclKind::Companion, std::move(memMods), false, false, false));
+                if (td.companion == nullptr) {
+                    td.companion = std::move(comp);
+                }
+                expectSeparatorOrEnd("companion declaration");
+            } else if (match(TokenKind::KwClass)) {
+                td.nestedTypes.push_back(std::make_unique<AstTypeDecl>(parseTypeDecl(AstTypeDeclKind::Class, std::move(memMods), false, false, false)));
+                expectSeparatorOrEnd("nested class declaration");
+            } else if (match(TokenKind::KwStruct)) {
+                td.nestedTypes.push_back(std::make_unique<AstTypeDecl>(parseTypeDecl(AstTypeDeclKind::Struct, std::move(memMods), false, false, false)));
+                expectSeparatorOrEnd("nested struct declaration");
+            } else if (match(TokenKind::KwEnum)) {
+                td.nestedTypes.push_back(std::make_unique<AstTypeDecl>(parseTypeDecl(AstTypeDeclKind::Enum, std::move(memMods), false, false, false)));
+                expectSeparatorOrEnd("nested enum declaration");
+            } else if (match(TokenKind::KwObject)) {
+                td.nestedTypes.push_back(std::make_unique<AstTypeDecl>(parseTypeDecl(AstTypeDeclKind::Object, std::move(memMods), false, false, false)));
+                expectSeparatorOrEnd("nested object declaration");
+            } else if (match(TokenKind::KwInterface)) {
+                td.nestedTypes.push_back(std::make_unique<AstTypeDecl>(parseTypeDecl(AstTypeDeclKind::Interface, std::move(memMods), false, false, false)));
+                expectSeparatorOrEnd("nested interface declaration");
+            } else if (match(TokenKind::KwFun)) {
+                if (match(TokenKind::KwInterface)) {
+                    td.nestedTypes.push_back(std::make_unique<AstTypeDecl>(parseTypeDecl(AstTypeDeclKind::Interface, std::move(memMods), true, false, false)));
+                    expectSeparatorOrEnd("nested fun interface declaration");
+                } else {
+                    td.methods.push_back(parseFuncDecl(std::move(memMods), true, false));
+                }
+            } else if (match(TokenKind::KwVal) || match(TokenKind::KwVar)) {
+                bool isValField = (previous().kind == TokenKind::KwVal);
+                AstStructFieldDecl fld;
+                fld.loc = previous().loc;
+                fld.visibility = memMods.visibility;
+                fld.isVal = isValField;
+                fld.isOverride = memMods.isOverride;
+                fld.isLateinit = memMods.isLateinit;
+                fld.annotations = std::move(memMods.annotations);
+                fld.name = parseIdentifierName("property name");
+                if (match(TokenKind::Colon)) {
+                    fld.hasTypeAnnot = true;
+                    fld.typeAnnot = parseTypeName();
+                }
+                if (match(TokenKind::Assign)) {
+                    fld.initExpr = parseExpr();
+                }
+                parsePropertyAccessors(fld);
+                size_t idx = td.bodyFields.size();
+                td.bodyFields.push_back(std::move(fld));
+                td.initOrder.push_back(AstStructMemberItem{AstStructMemberItem::Kind::Field, idx});
+                expectSeparatorOrEnd("enum property declaration");
+            } else {
+                m_diag.error(peek().loc, "expected enum member ('fun', 'val', 'companion', or nested type)");
+                synchronizeStmt();
+            }
+            skipSeparators();
+            if (m_pos == before) {
+                advance();
+            }
+        }
+    }
+    expect(TokenKind::RBrace, "expected '}' at end of enum body");
+}
+
 void Parser::parseTypeBody(AstTypeDecl& td) {
     bool isIface = (td.kind == AstTypeDeclKind::Interface);
     expect(TokenKind::LBrace, "expected '{'");
@@ -566,6 +720,9 @@ void Parser::parseTypeBody(AstTypeDecl& td) {
         } else if (match(TokenKind::KwStruct)) {
             td.nestedTypes.push_back(std::make_unique<AstTypeDecl>(parseTypeDecl(AstTypeDeclKind::Struct, std::move(memMods), false, false, false)));
             expectSeparatorOrEnd("nested struct declaration");
+        } else if (match(TokenKind::KwEnum)) {
+            td.nestedTypes.push_back(std::make_unique<AstTypeDecl>(parseTypeDecl(AstTypeDeclKind::Enum, std::move(memMods), false, false, false)));
+            expectSeparatorOrEnd("nested enum declaration");
         } else if (match(TokenKind::KwObject)) {
             td.nestedTypes.push_back(std::make_unique<AstTypeDecl>(parseTypeDecl(AstTypeDeclKind::Object, std::move(memMods), false, false, false)));
             expectSeparatorOrEnd("nested object declaration");
@@ -651,7 +808,11 @@ void Parser::parseTypeBody(AstTypeDecl& td) {
             fld.visibility = memMods.visibility;
             fld.isVal = isValField;
             fld.isOverride = memMods.isOverride;
+            fld.isLateinit = memMods.isLateinit;
             fld.annotations = std::move(memMods.annotations);
+            if (fld.isLateinit && isValField) {
+                m_diag.error(fld.loc, "'lateinit' can only modify 'var'");
+            }
             fld.name = parseIdentifierName("field name");
             if (match(TokenKind::Colon)) {
                 fld.hasTypeAnnot = true;
@@ -659,6 +820,9 @@ void Parser::parseTypeBody(AstTypeDecl& td) {
             }
             if (match(TokenKind::Assign)) {
                 fld.initExpr = parseExpr();
+                if (fld.isLateinit) {
+                    m_diag.error(fld.loc, "'lateinit' property cannot have an initializer");
+                }
             }
             if (!isIface) {
                 parsePropertyAccessors(fld);
@@ -761,9 +925,13 @@ AstTypeDecl Parser::parseTypeDecl(AstTypeDeclKind kind, DeclModifiers mods, bool
     }
 
     if (check(TokenKind::LBrace)) {
-        parseTypeBody(td);
-    } else if (isAnonymous) {
-        m_diag.error(peek().loc, "expected '{' in anonymous object expression");
+        if (kind == AstTypeDeclKind::Enum) {
+            parseEnumBody(td);
+        } else {
+            parseTypeBody(td);
+        }
+    } else if (isAnonymous || kind == AstTypeDeclKind::Enum) {
+        m_diag.error(peek().loc, kind == AstTypeDeclKind::Enum ? "expected '{' in enum declaration" : "expected '{' in anonymous object expression");
     }
 
     if (expectTrailingSep) {
@@ -854,6 +1022,14 @@ std::unique_ptr<AstStmt> Parser::parseStmt() {
     }
     if (looksLikeLocalDecl()) {
         DeclModifiers mods = parseDeclModifiers();
+        if (match(TokenKind::KwVal) || match(TokenKind::KwVar)) {
+            bool isValVar = (previous().kind == TokenKind::KwVal);
+            auto stmt = parseVarOrDestructureStmt(isValVar, mods.isLateinit);
+            if (mods.isLateinit && stmt->kind == AstStmt::Kind::VarDecl && isValVar) {
+                m_diag.error(stmt->loc, "'lateinit' can only modify 'var'");
+            }
+            return stmt;
+        }
         if (match(TokenKind::KwFun)) {
             if (match(TokenKind::KwInterface)) {
                 auto stmt = std::make_unique<AstStmt>();
@@ -879,6 +1055,13 @@ std::unique_ptr<AstStmt> Parser::parseStmt() {
             auto stmt = std::make_unique<AstStmt>();
             stmt->kind = AstStmt::Kind::LocalType;
             stmt->localType = std::make_unique<AstTypeDecl>(parseTypeDecl(AstTypeDeclKind::Struct, std::move(mods), false, false, false));
+            stmt->loc = stmt->localType->loc;
+            return stmt;
+        }
+        if (match(TokenKind::KwEnum)) {
+            auto stmt = std::make_unique<AstStmt>();
+            stmt->kind = AstStmt::Kind::LocalType;
+            stmt->localType = std::make_unique<AstTypeDecl>(parseTypeDecl(AstTypeDeclKind::Enum, std::move(mods), false, false, false));
             stmt->loc = stmt->localType->loc;
             return stmt;
         }
@@ -984,9 +1167,12 @@ std::unique_ptr<AstStmt> Parser::parseStmt() {
     return stmt;
 }
 
-std::unique_ptr<AstStmt> Parser::parseVarOrDestructureStmt(bool isVal) {
+std::unique_ptr<AstStmt> Parser::parseVarOrDestructureStmt(bool isVal, bool isLateinit) {
     SourceLoc kwLoc = previous().loc;
     if (match(TokenKind::LParen)) {
+        if (isLateinit) {
+            m_diag.error(kwLoc, "'lateinit' cannot be used on destructuring declaration");
+        }
         auto stmt = std::make_unique<AstStmt>();
         stmt->kind = AstStmt::Kind::DestructureDecl;
         stmt->loc = kwLoc;
@@ -1024,16 +1210,22 @@ std::unique_ptr<AstStmt> Parser::parseVarOrDestructureStmt(bool isVal) {
     stmt->kind = AstStmt::Kind::VarDecl;
     stmt->loc = kwLoc;
     stmt->isVal = isVal;
+    stmt->isLateinit = isLateinit;
     stmt->varName = parseIdentifierName("variable name");
 
     if (match(TokenKind::Colon)) {
         stmt->hasTypeAnnot = true;
         stmt->typeAnnot = parseTypeName();
+    } else if (isLateinit) {
+        m_diag.error(stmt->loc, "'lateinit' variable must specify an explicit type");
     }
 
     if (match(TokenKind::Assign)) {
         stmt->initExpr = parseExpr();
-    } else {
+        if (isLateinit) {
+            m_diag.error(stmt->loc, "'lateinit' variable cannot have an initializer");
+        }
+    } else if (!isLateinit) {
         m_diag.error(peek().loc, "local variable must be initialized");
     }
     return stmt;
@@ -1211,6 +1403,9 @@ int Parser::binaryPrecedence(size_t offset, BinaryOp& outOp, std::string& outInf
             return 7;
         }
         return 0;
+    case TokenKind::QuestionColon:
+        outOp = BinaryOp::Elvis;
+        return 6;
     case TokenKind::KwIn:
         outOp = BinaryOp::In;
         return 5;
@@ -1267,6 +1462,32 @@ std::unique_ptr<AstExpr> Parser::parsePrec(int minPrec) {
         if (check(TokenKind::PlusPlus) || check(TokenKind::MinusMinus)) {
             break;
         }
+        if (check(TokenKind::KwAs) && 11 >= minPrec) {
+            Token asTok = advance();
+            bool isSafe = match(TokenKind::Question);
+            AstTypeName tn = parseTypeName();
+            auto castNode = std::make_unique<AstExpr>();
+            castNode->kind = AstExpr::Kind::TypeCast;
+            castNode->loc = asTok.loc;
+            castNode->lhs = std::move(left);
+            castNode->isSafeCast = isSafe;
+            castNode->targetType = std::move(tn);
+            left = std::move(castNode);
+            continue;
+        }
+        if ((check(TokenKind::KwIs) || (check(TokenKind::Bang) && peek(1).kind == TokenKind::KwIs)) && 5 >= minPrec) {
+            bool isNeg = match(TokenKind::Bang);
+            Token isTok = advance();
+            AstTypeName tn = parseTypeName();
+            auto chkNode = std::make_unique<AstExpr>();
+            chkNode->kind = AstExpr::Kind::TypeCheck;
+            chkNode->loc = isTok.loc;
+            chkNode->lhs = std::move(left);
+            chkNode->isNegatedCheck = isNeg;
+            chkNode->targetType = std::move(tn);
+            left = std::move(chkNode);
+            continue;
+        }
         BinaryOp op = BinaryOp::Add;
         std::string infixName;
         int consumeCount = 1;
@@ -1318,7 +1539,7 @@ std::unique_ptr<AstExpr> Parser::parsePrefix() {
         unary->kind = AstExpr::Kind::Unary;
         unary->loc = opTok.loc;
         unary->unaryOp = (opTok.kind == TokenKind::Plus) ? UnaryOp::Plus : (opTok.kind == TokenKind::Minus ? UnaryOp::Minus : UnaryOp::Not);
-        unary->operand = parsePrec(11);
+        unary->operand = parsePrec(12);
         return unary;
     }
 
@@ -1374,6 +1595,38 @@ std::unique_ptr<AstExpr> Parser::parsePostfix(std::unique_ptr<AstExpr> base) {
             mem->object = std::move(base);
             mem->name = std::move(memName);
             base = std::move(mem);
+            continue;
+        }
+
+        if (match(TokenKind::QuestionDot)) {
+            SourceLoc dotLoc = previous().loc;
+            std::string memName = parseIdentifierName("member name");
+            auto mem = std::make_unique<AstExpr>();
+            mem->kind = AstExpr::Kind::SafeMemberAccess;
+            mem->loc = dotLoc;
+            mem->object = std::move(base);
+            mem->name = std::move(memName);
+            base = std::move(mem);
+            continue;
+        }
+
+        if (match(TokenKind::BangBang)) {
+            SourceLoc opLoc = previous().loc;
+            auto node = std::make_unique<AstExpr>();
+            node->kind = AstExpr::Kind::NullAssert;
+            node->loc = opLoc;
+            node->operand = std::move(base);
+            base = std::move(node);
+            continue;
+        }
+
+        if (match(TokenKind::Question)) {
+            SourceLoc opLoc = previous().loc;
+            auto node = std::make_unique<AstExpr>();
+            node->kind = AstExpr::Kind::Propagate;
+            node->loc = opLoc;
+            node->operand = std::move(base);
+            base = std::move(node);
             continue;
         }
 
@@ -1512,6 +1765,12 @@ std::unique_ptr<AstExpr> Parser::parsePrimary() {
     }
     if (check(TokenKind::StringPart)) {
         return parseStringTemplate();
+    }
+    if (match(TokenKind::KwNull)) {
+        auto node = std::make_unique<AstExpr>();
+        node->kind = AstExpr::Kind::NullLit;
+        node->loc = previous().loc;
+        return node;
     }
     if (check(TokenKind::KwTrue) || check(TokenKind::KwFalse)) {
         Token tok = advance();
@@ -1677,6 +1936,14 @@ std::unique_ptr<AstExpr> Parser::parseWhenExpr() {
                     advance();
                     cond.kind = AstWhenCondition::Kind::NotInRange;
                     cond.expr = parseExpr();
+                } else if (match(TokenKind::KwIs)) {
+                    cond.kind = AstWhenCondition::Kind::IsType;
+                    cond.typeAnnot = parseTypeName();
+                } else if (check(TokenKind::Bang) && peek(1).kind == TokenKind::KwIs) {
+                    advance();
+                    advance();
+                    cond.kind = AstWhenCondition::Kind::NotIsType;
+                    cond.typeAnnot = parseTypeName();
                 } else {
                     cond.kind = AstWhenCondition::Kind::Expr;
                     cond.expr = parseExpr();

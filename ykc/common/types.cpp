@@ -36,6 +36,20 @@ TypeTable::TypeTable() {
     m_types.push_back(std::move(inv));
     m_unit = addBuiltin(TypeKind::Unit, "Unit", 0u, 1u, false);
     m_nothing = addBuiltin(TypeKind::Nothing, "Nothing", 0u, 1u, false);
+    {
+        TypeId nnId = static_cast<TypeId>(m_types.size());
+        TypeInfo nn;
+        nn.id = nnId;
+        nn.kind = TypeKind::NullableNothing;
+        nn.name = "Nothing?";
+        nn.mangleName = "Nothing?";
+        nn.typeHash = computeTypeHash("Nothing?");
+        nn.size = 1u;
+        nn.align = 1u;
+        nn.hasRefs = false;
+        m_types.push_back(std::move(nn));
+        m_nullableNothing = nnId;
+    }
     m_boolean = addBuiltin(TypeKind::Boolean, "Boolean", 1u, 1u, false);
     m_i8 = addBuiltin(TypeKind::I8, "Byte", 1u, 1u, false);
     m_i16 = addBuiltin(TypeKind::I16, "Short", 2u, 2u, false);
@@ -101,16 +115,23 @@ TypeId TypeTable::internArray(TypeId elemType, uint32_t len) {
     ti.typeHash = computeTypeHash(ti.name);
     ti.elemType = elemType;
     ti.arrayLen = len;
+    ti.elemStride = elemSize;
     ti.size = elemSize * len;
     ti.align = elemAlign;
     ti.hasRefs = elemInfo.hasRefs;
-    if (elemInfo.hasRefs) {
-        ti.refOffsets.reserve(static_cast<size_t>(len) * elemInfo.refOffsets.size());
-        for (uint32_t i = 0; i < len; ++i) {
-            uint32_t baseOff = i * elemSize;
-            for (uint32_t ro : elemInfo.refOffsets) {
-                ti.refOffsets.push_back(baseOff + ro);
+    ti.hasConditionalRefs = elemInfo.hasConditionalRefs;
+    if (elemInfo.hasRefs && !elemInfo.hasConditionalRefs) {
+        if (!elemInfo.refOffsets.empty()) {
+            ti.refOffsets.reserve(static_cast<size_t>(len) * elemInfo.refOffsets.size());
+            for (uint32_t i = 0; i < len; ++i) {
+                uint32_t baseOff = i * elemSize;
+                for (uint32_t ro : elemInfo.refOffsets) {
+                    ti.refOffsets.push_back(baseOff + ro);
+                }
             }
+        }
+        if (!elemInfo.subFields.empty()) {
+            ti.subFields.push_back(GcSubFieldInfo{0u, len, elemSize, elemType});
         }
     }
     m_types.push_back(std::move(ti));
@@ -154,6 +175,60 @@ TypeId TypeTable::internRange(TypeId elemType) {
     return id;
 }
 
+TypeId TypeTable::internNullable(TypeId elemType) {
+    if (elemType == INVALID_TYPE_ID) {
+        return INVALID_TYPE_ID;
+    }
+    if (elemType == m_nothing || elemType == m_nullableNothing) {
+        return m_nullableNothing;
+    }
+    const TypeInfo& inner = get(elemType);
+    if (inner.kind == TypeKind::Nullable) {
+        return elemType;
+    }
+    auto it = m_nullableCache.find(elemType);
+    if (it != m_nullableCache.end()) {
+        return it->second;
+    }
+
+    TypeId id = static_cast<TypeId>(m_types.size());
+    TypeInfo ti;
+    ti.id = id;
+    ti.kind = TypeKind::Nullable;
+    ti.name = inner.name + "?";
+    ti.mangleName = inner.mangleName + "?";
+    ti.typeHash = inner.typeHash;
+    ti.elemType = elemType;
+    if (isReference(elemType)) {
+        ti.isNullableValue = false;
+        ti.size = 8u;
+        ti.align = 8u;
+        ti.hasRefs = true;
+        ti.hasConditionalRefs = false;
+        ti.refOffsets.push_back(0u);
+    } else {
+        ti.isNullableValue = true;
+        if (inner.kind == TypeKind::Unit) {
+            ti.nullableHasOffset = 0u;
+            ti.size = 1u;
+            ti.align = 1u;
+            ti.hasRefs = false;
+            ti.hasConditionalRefs = false;
+        } else {
+            uint32_t innerSize = (inner.size > 0u) ? inner.size : 1u;
+            uint32_t innerAlign = (inner.align > 0u) ? inner.align : 1u;
+            ti.nullableHasOffset = innerSize;
+            ti.align = innerAlign;
+            ti.size = alignUpU32(innerSize + 1u, innerAlign);
+            ti.hasRefs = inner.hasRefs;
+            ti.hasConditionalRefs = inner.hasRefs;
+        }
+    }
+    m_types.push_back(std::move(ti));
+    m_nullableCache.emplace(elemType, id);
+    return id;
+}
+
 TypeId TypeTable::reserveStruct(const std::string& name, bool isData, uint32_t explicitAlign, const std::string& mangleName) {
     TypeId id = static_cast<TypeId>(m_types.size());
     TypeInfo ti;
@@ -180,15 +255,19 @@ void TypeTable::finalizeStructLayout(TypeId structId, std::vector<StructFieldInf
     uint32_t maxAlign = std::max<uint32_t>(1u, structExplicitAlign);
     uint32_t offset = 0;
     bool hasRefs = false;
+    bool hasCondRefs = false;
     std::vector<uint32_t> refOffsets;
+    std::vector<GcSubFieldInfo> subFields;
 
     if (fields.empty()) {
         m_types[structId].isEmptyStruct = true;
         m_types[structId].size = maxAlign;
         m_types[structId].align = maxAlign;
         m_types[structId].hasRefs = false;
+        m_types[structId].hasConditionalRefs = false;
         m_types[structId].fields.clear();
         m_types[structId].refOffsets.clear();
+        m_types[structId].subFields.clear();
         return;
     }
 
@@ -203,8 +282,19 @@ void TypeTable::finalizeStructLayout(TypeId structId, std::vector<StructFieldInf
         f.offset = offset;
         if (fInfo.hasRefs) {
             hasRefs = true;
-            for (uint32_t ro : fInfo.refOffsets) {
-                refOffsets.push_back(offset + ro);
+            if (fInfo.hasConditionalRefs || fInfo.kind == TypeKind::InlineArray || !fInfo.subFields.empty()) {
+                if (fInfo.hasConditionalRefs) {
+                    hasCondRefs = true;
+                }
+                if (fInfo.kind == TypeKind::InlineArray) {
+                    subFields.push_back(GcSubFieldInfo{offset, fInfo.arrayLen, fInfo.elemStride, fInfo.elemType});
+                } else {
+                    subFields.push_back(GcSubFieldInfo{offset, 1u, 0u, f.type});
+                }
+            } else {
+                for (uint32_t ro : fInfo.refOffsets) {
+                    refOffsets.push_back(offset + ro);
+                }
             }
         }
         offset += fInfo.size;
@@ -219,8 +309,125 @@ void TypeTable::finalizeStructLayout(TypeId structId, std::vector<StructFieldInf
     m_types[structId].size = totalSize;
     m_types[structId].align = maxAlign;
     m_types[structId].hasRefs = hasRefs;
+    m_types[structId].hasConditionalRefs = hasCondRefs;
     m_types[structId].refOffsets = std::move(refOffsets);
+    m_types[structId].subFields = std::move(subFields);
     m_types[structId].fields = std::move(fields);
+}
+
+TypeId TypeTable::reserveEnum(const std::string& displayName, const std::string& mangleName, bool isPayload, bool isLocal) {
+    TypeId id = static_cast<TypeId>(m_types.size());
+    TypeInfo ti;
+    ti.id = id;
+    ti.kind = TypeKind::Enum;
+    ti.name = displayName;
+    ti.mangleName = mangleName;
+    ti.typeHash = computeTypeHash("enum:" + mangleName);
+    ti.isPayloadEnum = isPayload;
+    ti.isLocal = isLocal;
+    ti.size = 4u;
+    ti.align = 4u;
+    ti.hasRefs = false;
+    ti.hasConditionalRefs = false;
+    m_types.push_back(std::move(ti));
+    return id;
+}
+
+void TypeTable::finalizeEnumLayout(TypeId enumId, std::vector<EnumVariantLayoutInfo> variants) {
+    if (enumId == INVALID_TYPE_ID || enumId >= m_types.size()) {
+        return;
+    }
+    bool hasPayload = false;
+    for (const auto& v : variants) {
+        if (!v.fields.empty()) {
+            hasPayload = true;
+            break;
+        }
+    }
+    m_types[enumId].isPayloadEnum = hasPayload;
+    if (!hasPayload) {
+        m_types[enumId].size = 4u;
+        m_types[enumId].align = 4u;
+        m_types[enumId].hasRefs = false;
+        m_types[enumId].hasConditionalRefs = false;
+        m_types[enumId].enumUnionOffset = 0u;
+        m_types[enumId].enumUnionSize = 0u;
+        m_types[enumId].fields.clear();
+        m_types[enumId].enumVariants = std::move(variants);
+        return;
+    }
+
+    uint32_t unionAlign = 4u;
+    uint32_t unionSize = 1u;
+    bool anyRefs = false;
+    for (auto& v : variants) {
+        v.refOffsets.clear();
+        v.subFields.clear();
+        v.hasRefs = false;
+        v.hasConditionalRefs = false;
+        if (v.fields.empty()) {
+            v.size = 0u;
+            v.align = 1u;
+            continue;
+        }
+        uint32_t vMaxAlign = 1u;
+        uint32_t vOff = 0u;
+        for (auto& vf : v.fields) {
+            const TypeInfo& fi = get(vf.type);
+            uint32_t fa = (fi.align > 0u) ? fi.align : 1u;
+            vMaxAlign = std::max(vMaxAlign, fa);
+            vOff = alignUpU32(vOff, fa);
+            vf.offsetInVariant = vOff;
+            if (fi.hasRefs) {
+                v.hasRefs = true;
+                anyRefs = true;
+                if (fi.hasConditionalRefs || fi.kind == TypeKind::InlineArray || !fi.subFields.empty()) {
+                    v.hasConditionalRefs = true;
+                    if (fi.kind == TypeKind::InlineArray) {
+                        v.subFields.push_back(GcSubFieldInfo{vOff, fi.arrayLen, fi.elemStride, fi.elemType});
+                    } else {
+                        v.subFields.push_back(GcSubFieldInfo{vOff, 1u, 0u, vf.type});
+                    }
+                } else {
+                    for (uint32_t ro : fi.refOffsets) {
+                        v.refOffsets.push_back(vOff + ro);
+                    }
+                }
+            }
+            vOff += fi.size;
+        }
+        v.align = vMaxAlign;
+        v.size = std::max<uint32_t>(1u, alignUpU32(vOff, vMaxAlign));
+        unionAlign = std::max(unionAlign, v.align);
+        unionSize = std::max(unionSize, v.size);
+    }
+
+    uint32_t unionOffset = alignUpU32(4u, unionAlign);
+    uint32_t totalSize = alignUpU32(unionOffset + unionSize, unionAlign);
+
+    std::vector<StructFieldInfo> flatFields;
+    for (auto& v : variants) {
+        for (uint32_t& ro : v.refOffsets) {
+            ro += unionOffset;
+        }
+        for (auto& sf : v.subFields) {
+            sf.offset += unionOffset;
+        }
+        for (auto& vf : v.fields) {
+            vf.offsetInEnum = unionOffset + vf.offsetInVariant;
+            vf.physicalFieldIndex = static_cast<uint32_t>(flatFields.size());
+            flatFields.push_back(StructFieldInfo{v.name + "." + vf.name, vf.type, vf.offsetInEnum, 0u, true, false});
+        }
+    }
+
+    m_types[enumId].size = totalSize;
+    m_types[enumId].align = unionAlign;
+    m_types[enumId].hasRefs = anyRefs;
+    m_types[enumId].hasConditionalRefs = anyRefs;
+    m_types[enumId].enumUnionOffset = unionOffset;
+    m_types[enumId].enumUnionSize = unionSize;
+    m_types[enumId].fields = std::move(flatFields);
+    m_types[enumId].enumVariants = std::move(variants);
 }
 
 TypeId TypeTable::reserveClass(const std::string& displayName, const std::string& mangleName, bool isData, bool isObject, bool isCompanion, bool isAnonymous, bool isLocal) {
@@ -254,6 +461,7 @@ void TypeTable::finalizeClassLayout(TypeId classId, std::vector<StructFieldInfo>
     uint32_t offset = 20u;
     uint32_t maxAlign = 8u;
     std::vector<uint32_t> heapRefs;
+    std::vector<GcSubFieldInfo> subFields;
     for (auto& f : fields) {
         const TypeInfo& fInfo = get(f.type);
         uint32_t fAlign = std::max<uint32_t>({1u, fInfo.align, f.explicitAlign});
@@ -261,8 +469,16 @@ void TypeTable::finalizeClassLayout(TypeId classId, std::vector<StructFieldInfo>
         offset = alignUpU32(offset, fAlign);
         f.offset = offset;
         if (fInfo.hasRefs) {
-            for (uint32_t ro : fInfo.refOffsets) {
-                heapRefs.push_back(offset + ro);
+            if (fInfo.hasConditionalRefs || fInfo.kind == TypeKind::InlineArray || !fInfo.subFields.empty()) {
+                if (fInfo.kind == TypeKind::InlineArray) {
+                    subFields.push_back(GcSubFieldInfo{offset, fInfo.arrayLen, fInfo.elemStride, fInfo.elemType});
+                } else {
+                    subFields.push_back(GcSubFieldInfo{offset, 1u, 0u, f.type});
+                }
+            } else {
+                for (uint32_t ro : fInfo.refOffsets) {
+                    heapRefs.push_back(offset + ro);
+                }
             }
         }
         offset += fInfo.size;
@@ -274,6 +490,7 @@ void TypeTable::finalizeClassLayout(TypeId classId, std::vector<StructFieldInfo>
     m_types[classId].heapSize = totalHeap;
     m_types[classId].heapAlign = maxAlign;
     m_types[classId].heapRefOffsets = std::move(heapRefs);
+    m_types[classId].subFields = std::move(subFields);
     m_types[classId].fields = std::move(fields);
 }
 
@@ -312,6 +529,72 @@ void TypeTable::setTypeVTable(TypeId typeId, std::vector<VTableSlotInfo> vtable)
         return;
     }
     m_types[typeId].vtable = std::move(vtable);
+}
+
+void TypeTable::refreshCompositeLayouts() {
+    for (TypeId tid = 1; tid < static_cast<TypeId>(m_types.size()); ++tid) {
+        TypeKind k = m_types[tid].kind;
+        if (k == TypeKind::InlineArray) {
+            TypeId et = m_types[tid].elemType;
+            uint32_t len = m_types[tid].arrayLen;
+            const TypeInfo& elemInfo = get(et);
+            uint32_t elemSize = (elemInfo.size > 0u) ? elemInfo.size : 1u;
+            uint32_t elemAlign = (elemInfo.align > 0u) ? elemInfo.align : 1u;
+            m_types[tid].elemStride = elemSize;
+            m_types[tid].size = elemSize * len;
+            m_types[tid].align = elemAlign;
+            m_types[tid].hasRefs = elemInfo.hasRefs;
+            m_types[tid].hasConditionalRefs = elemInfo.hasConditionalRefs;
+            m_types[tid].refOffsets.clear();
+            m_types[tid].subFields.clear();
+            if (elemInfo.hasRefs && !elemInfo.hasConditionalRefs) {
+                if (!elemInfo.refOffsets.empty()) {
+                    m_types[tid].refOffsets.reserve(static_cast<size_t>(len) * elemInfo.refOffsets.size());
+                    for (uint32_t i = 0; i < len; ++i) {
+                        uint32_t baseOff = i * elemSize;
+                        for (uint32_t ro : elemInfo.refOffsets) {
+                            m_types[tid].refOffsets.push_back(baseOff + ro);
+                        }
+                    }
+                }
+                if (!elemInfo.subFields.empty()) {
+                    m_types[tid].subFields.push_back(GcSubFieldInfo{0u, len, elemSize, et});
+                }
+            }
+        } else if (k == TypeKind::Nullable) {
+            TypeId et = m_types[tid].elemType;
+            const TypeInfo& inner = get(et);
+            if (isReference(et)) {
+                m_types[tid].isNullableValue = false;
+                m_types[tid].size = 8u;
+                m_types[tid].align = 8u;
+                m_types[tid].hasRefs = true;
+                m_types[tid].hasConditionalRefs = false;
+            } else if (inner.kind == TypeKind::Unit) {
+                m_types[tid].isNullableValue = true;
+                m_types[tid].nullableHasOffset = 0u;
+                m_types[tid].size = 1u;
+                m_types[tid].align = 1u;
+                m_types[tid].hasRefs = false;
+                m_types[tid].hasConditionalRefs = false;
+            } else {
+                uint32_t innerSize = (inner.size > 0u) ? inner.size : 1u;
+                uint32_t innerAlign = (inner.align > 0u) ? inner.align : 1u;
+                m_types[tid].isNullableValue = true;
+                m_types[tid].nullableHasOffset = innerSize;
+                m_types[tid].align = innerAlign;
+                m_types[tid].size = alignUpU32(innerSize + 1u, innerAlign);
+                m_types[tid].hasRefs = inner.hasRefs;
+                m_types[tid].hasConditionalRefs = inner.hasRefs;
+            }
+        } else if (k == TypeKind::Struct) {
+            finalizeStructLayout(tid, m_types[tid].fields);
+        } else if (k == TypeKind::Enum) {
+            finalizeEnumLayout(tid, m_types[tid].enumVariants);
+        } else if (k == TypeKind::Class) {
+            finalizeClassLayout(tid, m_types[tid].fields);
+        }
+    }
 }
 
 const TypeInfo& TypeTable::get(TypeId id) const {
@@ -377,17 +660,56 @@ bool TypeTable::isNumeric(TypeId id) const {
 }
 
 bool TypeTable::isAggregate(TypeId id) const {
-    TypeKind k = get(id).kind;
-    return k == TypeKind::Struct || k == TypeKind::InlineArray || k == TypeKind::Range;
+    const TypeInfo& ti = get(id);
+    if (ti.kind == TypeKind::Nullable) {
+        return ti.isNullableValue;
+    }
+    if (ti.kind == TypeKind::Enum) {
+        return ti.isPayloadEnum;
+    }
+    return ti.kind == TypeKind::Struct || ti.kind == TypeKind::InlineArray || ti.kind == TypeKind::Range;
 }
 
 bool TypeTable::isReference(TypeId id) const {
+    const TypeInfo& ti = get(id);
+    if (ti.kind == TypeKind::Nullable) {
+        return !ti.isNullableValue;
+    }
+    return ti.kind == TypeKind::String || ti.kind == TypeKind::AnyRef || ti.kind == TypeKind::Interface || ti.kind == TypeKind::Class;
+}
+
+bool TypeTable::isNullable(TypeId id) const {
     TypeKind k = get(id).kind;
-    return k == TypeKind::String || k == TypeKind::AnyRef || k == TypeKind::Interface || k == TypeKind::Class;
+    return k == TypeKind::Nullable || k == TypeKind::NullableNothing;
+}
+
+bool TypeTable::isNullableRef(TypeId id) const {
+    const TypeInfo& ti = get(id);
+    return (ti.kind == TypeKind::Nullable && !ti.isNullableValue) || ti.kind == TypeKind::NullableNothing;
+}
+
+bool TypeTable::isNullableValue(TypeId id) const {
+    const TypeInfo& ti = get(id);
+    return ti.kind == TypeKind::Nullable && ti.isNullableValue;
+}
+
+TypeId TypeTable::unwrapNullable(TypeId id) const {
+    const TypeInfo& ti = get(id);
+    if (ti.kind == TypeKind::Nullable) {
+        return ti.elemType;
+    }
+    if (ti.kind == TypeKind::NullableNothing) {
+        return m_nothing;
+    }
+    return id;
 }
 
 bool TypeTable::hasReferences(TypeId id) const {
     return get(id).hasRefs;
+}
+
+bool TypeTable::hasConditionalReferences(TypeId id) const {
+    return get(id).hasConditionalRefs;
 }
 
 bool TypeTable::isSubtype(TypeId sub, TypeId sup) const {
@@ -397,11 +719,22 @@ bool TypeTable::isSubtype(TypeId sub, TypeId sup) const {
     if (sub == sup || sub == m_nothing) {
         return true;
     }
+    if (sub == m_nullableNothing) {
+        return isNullable(sup);
+    }
+    const TypeInfo& supInfo = get(sup);
+    if (supInfo.kind == TypeKind::Nullable) {
+        TypeId subBase = isNullable(sub) ? unwrapNullable(sub) : sub;
+        return isSubtype(subBase, supInfo.elemType);
+    }
+    const TypeInfo& subInfo = get(sub);
+    if (subInfo.kind == TypeKind::Nullable || subInfo.kind == TypeKind::NullableNothing) {
+        return false;
+    }
     if (isReference(sub) && sup == m_anyRef) {
         return true;
     }
-    const TypeInfo& subInfo = get(sub);
-    if ((subInfo.kind == TypeKind::Class || subInfo.kind == TypeKind::Interface) && get(sup).kind == TypeKind::Interface) {
+    if ((subInfo.kind == TypeKind::Class || subInfo.kind == TypeKind::Interface) && supInfo.kind == TypeKind::Interface) {
         for (TypeId iid : subInfo.implementedInterfaces) {
             if (iid == sup) {
                 return true;

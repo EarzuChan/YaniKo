@@ -118,3 +118,31 @@ fun churnCycleNodes(iters: Int): Int {
     }
     return totalLen
 }
+
+enum HostColor {
+    Red,
+    Green,
+    Blue
+}
+
+class HostNode(val id: Int, val name: String)
+
+@Native("host.opt_str_echo")
+fun hostOptStrEcho(s: String?, color: HostColor): String?
+
+@Native("host.node_opt")
+fun hostInspectNode(node: HostNode?, returnNil: Boolean): HostNode?
+
+fun testPhase3HostBridge(mode: Int): String {
+    val asNil = (mode == 1)
+    val c = when (mode) {
+        0 -> HostColor.Green
+        1 -> HostColor.Blue
+        else -> HostColor.Red
+    }
+    val echoed = hostOptStrEcho(if (asNil) null else "yk", c)
+    val node = if (asNil) null else HostNode(7, "n7")
+    val back = hostInspectNode(node, asNil)
+    val nodeStr = if (back == null) "nil" else "${back.id}:${back.name}"
+    return "${echoed ?: "null"}|${c.name}|$nodeStr"
+}
