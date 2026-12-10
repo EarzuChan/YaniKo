@@ -146,3 +146,56 @@ fun testPhase3HostBridge(mode: Int): String {
     val nodeStr = if (back == null) "nil" else "${back.id}:${back.name}"
     return "${echoed ?: "null"}|${c.name}|$nodeStr"
 }
+
+@Native("host.call_closure")
+fun hostCallClosure(cb: (Int) -> Int, x: Int): Int
+
+@Native("host.call_closure_catch")
+fun hostCallClosureCatch(cb: (Int) -> Int, x: Int): Int
+
+fun interface AotSamOp {
+    fun run(v: Int): Int
+}
+
+fun makeAotClosure(seed: Int, inner: (Int) -> Int): (Int) -> Int {
+    var acc = seed
+    return { delta ->
+        val tag = "a_${delta}"
+        val innerRes = inner(delta)
+        acc += innerRes + tag.length
+        acc
+    }
+}
+
+fun driveClosureChurn(cb: (Int) -> Int, iters: Int): Int {
+    var total = 0
+    var i = 0
+    while (i < iters) {
+        val transient = HostNode(i, "node_${i}")
+        val v = cb((i % 3) + 1)
+        total += v + (transient.id % 2)
+        i += 1
+    }
+    return total
+}
+
+fun driveSamLoop(x: Int): Int {
+    val sam = AotSamOp { it * 4 + 1 }
+    return sam.run(x)
+}
+
+fun testPhase4NativeClosureBridge(): Int {
+    var sum = 10
+    val good: (Int) -> Int = { v ->
+        sum += v
+        sum
+    }
+    val bomb: (Int) -> Int = { v ->
+        if (v < 0) panic("boom-inside-aot-closure")
+        sum + v
+    }
+    val ok1 = hostCallClosure(good, 5)
+    val caught = hostCallClosureCatch(bomb, -1)
+    val ok2 = hostCallClosure(good, 7)
+    return ok1 * 100 + ok2 + (if (caught == -7777) 100000 else 0) + driveSamLoop(3)
+}

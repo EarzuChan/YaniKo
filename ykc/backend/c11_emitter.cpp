@@ -112,6 +112,8 @@ std::string cTypeName(const TypeTable& types, TypeId id) {
         return "void*";
     case TypeKind::Class:
         return cClassTag(types, id) + "*";
+    case TypeKind::Function:
+        return "YkClosure*";
     case TypeKind::Struct:
     case TypeKind::InlineArray:
     case TypeKind::Range:
@@ -496,6 +498,9 @@ C11EmitOutput emitC11(const LirModule& mod) {
             out << ", " << pt << " ykc_l" << pi;
         }
         out << ");\n";
+        if (fn.isClosureEntry) {
+            out << "static void ykc_clo_" << fi << "(YkSpace* ykc_sp, void* ykc_env, void* ykc_vm_ctx, const void* ykc_args, void* ykc_ret);\n";
+        }
     }
     out << "\n";
 
@@ -1438,6 +1443,48 @@ C11EmitOutput emitC11(const LirModule& mod) {
                     out << "    ykc_frame.line = " << static_cast<int32_t>(useLine) << ";\n";
                     out << "    yk_panic_lateinit(ykc_sp, \"" << escapeCString(inst.immStr) << "\");\n";
                     break;
+                case LirOp::ClosureNew: {
+                    if (totalRootSlots > 0) {
+                        emitSyncRoots();
+                    }
+                    out << "    ykc_frame.line = " << static_cast<int32_t>(useLine) << ";\n";
+                    std::string envExpr = (inst.lhs != INVALID_LIR_ID) ? ("(void*)" + localValExpr(inst.lhs)) : "NULL";
+                    out << "    ykc_l" << inst.dst << " = yk_closure_new(ykc_sp, ykc_clo_" << inst.targetId << ", " << envExpr << ");\n";
+                    break;
+                }
+                case LirOp::CallClosure: {
+                    if (totalRootSlots > 0) {
+                        emitSyncRoots();
+                    }
+                    out << "    ykc_frame.line = " << static_cast<int32_t>(useLine) << ";\n";
+                    out << "    {\n";
+                    std::string argPtr = "NULL";
+                    if (!inst.args.empty()) {
+                        out << "        typedef struct {\n";
+                        for (size_t ai = 0; ai < inst.args.size(); ++ai) {
+                            out << "            " << cTypeName(mod.types, fn.locals[inst.args[ai]].type) << " p_" << ai << ";\n";
+                        }
+                        out << "        } YkcCloCallArgs_" << fi << "_" << bb.id << "_" << instCounter << ";\n";
+                        out << "        YkcCloCallArgs_" << fi << "_" << bb.id << "_" << instCounter << " ykc_ca = { ";
+                        for (size_t ai = 0; ai < inst.args.size(); ++ai) {
+                            if (ai > 0) {
+                                out << ", ";
+                            }
+                            out << localValExpr(inst.args[ai]);
+                        }
+                        out << " };\n";
+                        argPtr = "&ykc_ca";
+                    }
+                    if (inst.dst != INVALID_LIR_ID) {
+                        out << "        " << cTypeName(mod.types, inst.type) << " ykc_cr = {0};\n";
+                        out << "        yk_closure_invoke(ykc_sp, " << localValExpr(inst.lhs) << ", " << argPtr << ", &ykc_cr);\n";
+                        out << "        ykc_l" << inst.dst << " = ykc_cr;\n";
+                    } else {
+                        out << "        yk_closure_invoke(ykc_sp, " << localValExpr(inst.lhs) << ", " << argPtr << ", NULL);\n";
+                    }
+                    out << "    }\n";
+                    break;
+                }
                 }
             }
 
@@ -1479,6 +1526,36 @@ C11EmitOutput emitC11(const LirModule& mod) {
         }
 
         out << "}\n\n";
+        if (fn.isClosureEntry) {
+            bool cloVoidRet = (mod.types.get(fn.returnType).kind == TypeKind::Unit || mod.types.get(fn.returnType).kind == TypeKind::Nothing || mod.types.get(fn.returnType).kind == TypeKind::Invalid);
+            out << "static void ykc_clo_" << fi << "(YkSpace* ykc_sp, void* ykc_env, void* ykc_vm_ctx, const void* ykc_args, void* ykc_ret) {\n";
+            out << "    (void)ykc_vm_ctx;\n";
+            if (fn.paramTypes.size() <= 1u) {
+                out << "    (void)ykc_args;\n";
+            } else {
+                out << "    typedef struct {\n";
+                for (size_t pi = 1; pi < fn.paramTypes.size(); ++pi) {
+                    out << "        " << cTypeName(mod.types, fn.paramTypes[pi]) << " p_" << (pi - 1) << ";\n";
+                }
+                out << "    } YkcCloEntryArgs_" << fi << ";\n";
+                out << "    const YkcCloEntryArgs_" << fi << "* ykc_wa = (const YkcCloEntryArgs_" << fi << "*)ykc_args;\n";
+            }
+            std::string envType = fn.paramTypes.empty() ? "void*" : cTypeName(mod.types, fn.paramTypes[0]);
+            if (cloVoidRet) {
+                out << "    (void)ykc_ret;\n";
+                out << "    " << sym << "(ykc_sp, (" << envType << ")ykc_env";
+            } else {
+                out << "    " << cTypeName(mod.types, fn.returnType) << " ykc_r = " << sym << "(ykc_sp, (" << envType << ")ykc_env";
+            }
+            for (size_t pi = 1; pi < fn.paramTypes.size(); ++pi) {
+                out << ", ykc_wa->p_" << (pi - 1);
+            }
+            out << ");\n";
+            if (!cloVoidRet) {
+                out << "    if (ykc_ret != NULL) { memcpy(ykc_ret, &ykc_r, sizeof(ykc_r)); }\n";
+            }
+            out << "}\n\n";
+        }
     }
 
     if (mod.initFuncIndex >= 0) {
@@ -1498,7 +1575,7 @@ C11EmitOutput emitC11(const LirModule& mod) {
     std::vector<ExportEntry> exports;
     for (size_t fi = 0; fi < mod.functions.size(); ++fi) {
         const auto& fn = mod.functions[fi];
-        if (fn.isInit || fn.isPrelude || fn.isNative || fn.isStructMethod || fn.isCtor || fn.name.find('$') != std::string::npos) {
+        if (fn.isInit || fn.isPrelude || fn.isNative || fn.isStructMethod || fn.isCtor || fn.isClosureEntry || fn.name.find('$') != std::string::npos) {
             continue;
         }
         std::string wrapSym = "ykc_wrap_" + std::to_string(fi) + "_" + sanitizeIdent(fn.name);

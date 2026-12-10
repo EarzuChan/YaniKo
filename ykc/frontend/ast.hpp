@@ -66,6 +66,10 @@ struct AstTypeName {
     std::vector<AstTypeName> typeArgs;
     std::shared_ptr<AstExpr> arrayLenExpr;
     bool isNullable = false;
+    bool isFuncType = false;
+    bool isReceiverFuncType = false;
+    std::vector<AstTypeName> funcParamTypes;
+    std::shared_ptr<AstTypeName> funcReturnType;
 };
 
 struct AstCallArg {
@@ -80,11 +84,21 @@ struct AstAnnotation {
     std::vector<AstCallArg> args;
 };
 
-struct AstTrailingLambda {
+struct AstDestructureItem {
     SourceLoc loc;
-    bool hasParam = false;
-    std::string paramName;
-    std::unique_ptr<AstExpr> body;
+    std::string name;
+    bool isWildcard = false;
+    bool hasTypeAnnot = false;
+    AstTypeName typeAnnot;
+};
+
+struct AstLambdaParam {
+    SourceLoc loc;
+    std::string name;
+    bool hasTypeAnnot = false;
+    AstTypeName typeAnnot;
+    bool isDestructure = false;
+    std::vector<AstDestructureItem> destructureItems;
 };
 
 struct AstWhenCondition {
@@ -106,14 +120,6 @@ struct AstWhenEntry {
     bool isElse = false;
     std::vector<AstWhenCondition> conditions;
     std::unique_ptr<AstExpr> body;
-};
-
-struct AstDestructureItem {
-    SourceLoc loc;
-    std::string name;
-    bool isWildcard = false;
-    bool hasTypeAnnot = false;
-    AstTypeName typeAnnot;
 };
 
 struct AstExpr {
@@ -143,7 +149,9 @@ struct AstExpr {
         Return,
         Break,
         Continue,
-        ObjectExpr
+        ObjectExpr,
+        Lambda,
+        FuncRef
     };
 
     Kind kind = Kind::IntLit;
@@ -194,7 +202,14 @@ struct AstExpr {
     std::vector<AstTypeName> callTypeArgs;
     std::shared_ptr<AstExpr> callArrayLenExpr;
     std::vector<AstCallArg> callArgs;
-    std::unique_ptr<AstTrailingLambda> trailingLambda;
+    std::unique_ptr<AstExpr> trailingLambda;
+
+    // Lambda / FuncRef
+    std::string label;
+    bool hasExplicitArrow = false;
+    std::vector<AstLambdaParam> lambdaParams;
+    std::unique_ptr<AstExpr> lambdaBody;
+    bool hasQualifier = false;
 
     // If
     std::unique_ptr<AstExpr> cond;
@@ -213,6 +228,7 @@ struct AstExpr {
     std::unique_ptr<AstExpr> tailExpr;
 
     // Return
+    std::string targetLabel;
     std::unique_ptr<AstExpr> returnValue;
 
     // ObjectExpr (匿名对象)

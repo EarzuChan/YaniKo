@@ -810,6 +810,7 @@ bool Lexer::continuesAtLineEnd(TokenKind kind) {
     case TokenKind::Arrow:
     case TokenKind::Dot:
     case TokenKind::QuestionDot:
+    case TokenKind::ColonColon:
         return true;
     default:
         return false;

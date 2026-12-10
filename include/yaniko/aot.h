@@ -37,18 +37,21 @@ typedef enum YkTypeKind {
     YK_TYPE_CLASS = 20,
     YK_TYPE_ENUM = 21,
     YK_TYPE_ENUM_TAG = 22,
-    YK_TYPE_NULLABLE_VALUE = 23
+    YK_TYPE_NULLABLE_VALUE = 23,
+    YK_TYPE_CLOSURE = 24
 } YkTypeKind;
 
 /* 公共动态类型与 AnyRef 虚表槽位常量（与编译器哈希一致） */
 #define YK_STRING_TYPE_ID 0x58B4B3ECD4EB6238ULL
 #define YK_ANYREF_TYPE_ID 0x47C32D9C7E3804FAULL
+#define YK_CLOSURE_TYPE_ID 0x594B5F434C4F5352ULL
 #define YK_VSLOT_TO_STRING 0x594B5F56545F5453ULL
 #define YK_VSLOT_HASH_CODE 0x594B5F56545F4843ULL
 #define YK_VSLOT_EQUALS 0x594B5F56545F4551ULL
 
 typedef void (*YkModuleInitFn)(YkSpace* space, void* globals);
 typedef void (*YkAotFuncFn)(YkSpace* space, void* args, void* ret);
+typedef void (*YkClosureEntryFn)(YkSpace* space, void* env, void* vm_ctx, const void* args, void* ret);
 
 typedef struct YkVTableEntry {
     uint64_t slot_hash;
@@ -227,7 +230,18 @@ uint32_t yk_char_add_i32(YkSpace* space, uint32_t ch, int32_t delta);
 uint32_t yk_char_sub_i32(YkSpace* space, uint32_t ch, int32_t delta);
 void yk_bounds_check(YkSpace* space, int32_t index, uint32_t size);
 
-/* 引用类型身份哈希、默认 toString 与动态分派及三期类型检查接口 */
+/* 引用类型身份哈希、默认 toString 与动态分派、三期类型检查及四期闭包接口 */
+struct YkClosure {
+    YkObjHeader header;
+    uint32_t id_hash;
+    uint32_t reserved_pad;
+    YkClosureEntryFn entry;
+    void* env;
+    void* vm_ctx;
+};
+
+YkClosure* yk_closure_new(YkSpace* space, YkClosureEntryFn entry, void* env);
+void yk_closure_invoke(YkSpace* space, YkClosure* closure, const void* args, void* ret);
 int32_t yk_object_identity_hash(YkSpace* space, void* obj);
 YkString* yk_default_to_string(YkSpace* space, void* obj);
 int32_t yk_is_instance(const void* obj, uint64_t target_type_id);

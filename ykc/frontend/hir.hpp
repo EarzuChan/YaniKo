@@ -192,7 +192,9 @@ struct HirExpr {
         EnumConstruct,
         EnumFieldAccess,
         EnumName,
-        EnumOrdinal
+        EnumOrdinal,
+        ClosureCreate,
+        ClosureCall
     };
 
     Kind kind = Kind::IntLit;
@@ -250,6 +252,11 @@ struct HirExpr {
     uint32_t arrayIdxLocalId = 0;
     std::unique_ptr<HirExpr> arrayInitBody;
     std::vector<std::unique_ptr<HirExpr>> arrayElems;
+
+    // Closure / Capture 调用
+    std::unique_ptr<HirFunction> closureFunc;
+    TypeId closureEnvType = INVALID_TYPE_ID;
+    std::vector<std::unique_ptr<HirExpr>> closureCaptureExprs;
 
     // If
     std::unique_ptr<HirExpr> cond;
@@ -352,6 +359,7 @@ struct HirFunction {
     bool isMutating = false;
     bool isCtor = false;
     bool isSingletonInit = false;
+    bool isClosureEntry = false;
     TypeId ownerStructType = INVALID_TYPE_ID;
     std::vector<HirCapture> captures;
     std::unique_ptr<HirExpr> body;

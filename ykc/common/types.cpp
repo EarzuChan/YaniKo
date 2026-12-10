@@ -229,6 +229,56 @@ TypeId TypeTable::internNullable(TypeId elemType) {
     return id;
 }
 
+TypeId TypeTable::internFunction(const std::vector<TypeId>& paramTypes, TypeId returnType) {
+    if (!isValid(returnType)) {
+        return INVALID_TYPE_ID;
+    }
+    for (TypeId pt : paramTypes) {
+        if (!isValid(pt)) {
+            return INVALID_TYPE_ID;
+        }
+    }
+    std::string key = "(";
+    for (size_t i = 0; i < paramTypes.size(); ++i) {
+        if (i > 0) {
+            key += ",";
+        }
+        key += std::to_string(paramTypes[i]);
+    }
+    key += ")->" + std::to_string(returnType);
+    auto it = m_funcCache.find(key);
+    if (it != m_funcCache.end()) {
+        return it->second;
+    }
+
+    TypeId id = static_cast<TypeId>(m_types.size());
+    TypeInfo ti;
+    ti.id = id;
+    ti.kind = TypeKind::Function;
+    ti.name = "(";
+    ti.mangleName = "F" + std::to_string(paramTypes.size()) + "_";
+    for (size_t i = 0; i < paramTypes.size(); ++i) {
+        if (i > 0) {
+            ti.name += ", ";
+            ti.mangleName += "_";
+        }
+        ti.name += get(paramTypes[i]).name;
+        ti.mangleName += get(paramTypes[i]).mangleName;
+    }
+    ti.name += ") -> " + get(returnType).name;
+    ti.mangleName += "_R_" + get(returnType).mangleName;
+    ti.typeHash = computeTypeHash("fn:" + ti.name);
+    ti.size = 8u;
+    ti.align = 8u;
+    ti.hasRefs = true;
+    ti.refOffsets.push_back(0u);
+    ti.funcParamTypes = paramTypes;
+    ti.funcReturnType = returnType;
+    m_types.push_back(std::move(ti));
+    m_funcCache.emplace(std::move(key), id);
+    return id;
+}
+
 TypeId TypeTable::reserveStruct(const std::string& name, bool isData, uint32_t explicitAlign, const std::string& mangleName) {
     TypeId id = static_cast<TypeId>(m_types.size());
     TypeInfo ti;
@@ -675,7 +725,7 @@ bool TypeTable::isReference(TypeId id) const {
     if (ti.kind == TypeKind::Nullable) {
         return !ti.isNullableValue;
     }
-    return ti.kind == TypeKind::String || ti.kind == TypeKind::AnyRef || ti.kind == TypeKind::Interface || ti.kind == TypeKind::Class;
+    return ti.kind == TypeKind::String || ti.kind == TypeKind::AnyRef || ti.kind == TypeKind::Interface || ti.kind == TypeKind::Class || ti.kind == TypeKind::Function;
 }
 
 bool TypeTable::isNullable(TypeId id) const {

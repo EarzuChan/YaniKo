@@ -126,6 +126,7 @@ static inline void ykrt_obj_set_mark(YkObjHeader* hdr, uint8_t mark) {
 void ykrt_gc_init_space(YkSpace* space);
 void ykrt_gc_destroy_space(YkSpace* space);
 void ykrt_scan_vm_roots(YkSpace* space, YkRootVisitFn visitor, void* ctx);
+void ykrt_vm_closure_trampoline(YkSpace* space, void* env, void* vm_ctx, const void* args, void* ret);
 
 #ifdef __cplusplus
 }

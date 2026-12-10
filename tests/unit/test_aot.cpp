@@ -280,3 +280,33 @@ fun main(): Int = test(Box(3))
     YK_ASSERT_CONTAINS(cSource, "yk_check_cast");
     assertNoReservedLeadingUnderscoreIdentifiers(cSource);
 }
+
+YK_TEST(aot_phase4_closure_emission_and_no_ykrt_data_symbols) {
+    const std::string src = R"(
+fun interface Handler {
+    fun handle(x: Int): Int
+}
+fun addOne(x: Int): Int = x + 1
+val globalFn: (Int) -> Int = { it * 3 }
+fun makeBoxedCounter(init: Int): () -> Int {
+    var count = init
+    return {
+        count += 1
+        count
+    }
+}
+fun useAll(h: Handler, v: Int): Int {
+    val fn = makeBoxedCounter(v)
+    val r: (Int) -> Int = ::addOne
+    return fn() + r(h.handle(v)) + globalFn(2)
+}
+fun main(): Int = useAll(Handler { it + 5 }, 3)
+)";
+    std::string cSource = compileSourceToC11(src, "p4_check", "p4_check.yk");
+    YK_ASSERT_CONTAINS(cSource, "YkClosure*");
+    YK_ASSERT_CONTAINS(cSource, "yk_closure_new");
+    YK_ASSERT_CONTAINS(cSource, "yk_closure_invoke");
+    YK_ASSERT_CONTAINS(cSource, "ykc_clo_");
+    YK_ASSERT_TRUE(cSource.find("g_yk_closure_type_desc") == std::string::npos);
+    assertNoReservedLeadingUnderscoreIdentifiers(cSource);
+}

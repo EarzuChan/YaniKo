@@ -23,8 +23,14 @@ uint32_t TypeChecker::nextLoopId() {
 }
 
 uint32_t TypeChecker::allocLocalId() {
-    if (!m_state.activeLocalFuncs.empty()) {
-        return m_localFuncs[m_state.activeLocalFuncs.back().localFuncId]->nextLocalId++;
+    if (!m_state.captureBarriers.empty()) {
+        const auto& b = m_state.captureBarriers.back();
+        if (b.kind == CaptureBarrierKind::Lambda) {
+            return m_state.activeLambdas[b.ctxIndex].nextLocalId++;
+        }
+        if (b.kind == CaptureBarrierKind::LocalFunc) {
+            return m_localFuncs[m_state.activeLocalFuncs[b.ctxIndex].localFuncId]->nextLocalId++;
+        }
     }
     return m_state.nextLocalId++;
 }
@@ -60,150 +66,795 @@ bool TypeChecker::declareLocal(const std::string& name, LocalBinding binding, co
     return true;
 }
 
-const TypeChecker::LocalBinding* TypeChecker::lookupLocal(const std::string& name, bool* outCrossedLocalFunc, uint32_t* outCapturedId, bool* outCrossedLocalType, uint32_t* outTypeCapFieldIdx) {
-    if (outCrossedLocalFunc != nullptr) {
-        *outCrossedLocalFunc = false;
-    }
-    if (outCapturedId != nullptr) {
-        *outCapturedId = INVALID_LIR_ID;
-    }
-    if (outCrossedLocalType != nullptr) {
-        *outCrossedLocalType = false;
-    }
-    if (outTypeCapFieldIdx != nullptr) {
-        *outTypeCapFieldIdx = INVALID_LIR_ID;
-    }
-
+const TypeChecker::LocalBinding* TypeChecker::lookupLocal(const std::string& name, size_t* outScopeIdx) const {
     for (size_t idx = m_state.scopes.size(); idx > 0; --idx) {
         size_t scopeIdx = idx - 1;
         auto found = m_state.scopes[scopeIdx].find(name);
-        if (found == m_state.scopes[scopeIdx].end()) {
-            continue;
+        if (found != m_state.scopes[scopeIdx].end()) {
+            if (outScopeIdx != nullptr) {
+                *outScopeIdx = scopeIdx;
+            }
+            return &found->second;
         }
-        const LocalBinding& binding = found->second;
-        size_t funcBarrier = m_state.activeLocalFuncs.empty() ? 0u : m_state.activeLocalFuncs.back().barrierScopeDepth;
-        size_t typeBarrier = m_state.activeLocalTypes.empty() ? 0u : m_state.activeLocalTypes.back().barrierScopeDepth;
+    }
+    return nullptr;
+}
 
-        if (scopeIdx >= funcBarrier && scopeIdx >= typeBarrier) {
-            return &binding;
+bool TypeChecker::hasCrossedBarrierForScope(size_t originScopeIdx) const {
+    for (const auto& b : m_state.captureBarriers) {
+        if (b.scopeDepth > originScopeIdx) {
+            return true;
         }
+    }
+    return false;
+}
 
-        // 先检查是否跨越局部类型边界（仅允许只读捕获外层 val 与参数）
-        if (!m_state.activeLocalTypes.empty() && scopeIdx < typeBarrier && (m_state.activeLocalFuncs.empty() || typeBarrier >= funcBarrier)) {
-            if (outCrossedLocalType != nullptr) {
-                *outCrossedLocalType = true;
-            }
-            if (!binding.isVal && !binding.isParam) {
-                return &binding;
-            }
-            auto& typeCtx = m_state.activeLocalTypes.back();
-            uint32_t curVarId = binding.id;
-            bool curIsParam = binding.isParam;
+TypeChecker::CaptureOrigin TypeChecker::makeLocalCaptureOrigin(const std::string& name, const LocalBinding& lb, size_t originScopeIdx) const {
+    CaptureOrigin origin;
+    origin.kind = CaptureOrigin::Kind::Local;
+    origin.originScopeIdx = originScopeIdx;
+    origin.varName = name;
+    origin.isBoxed = lb.isBoxed;
+    origin.isLateinit = lb.isLateinit;
+    origin.semanticType = lb.type;
+    if (lb.isBoxed) {
+        origin.storageId = lb.boxLocalId;
+        origin.storageIsParam = false;
+        origin.storageType = lb.boxClassType;
+    } else {
+        origin.storageId = lb.id;
+        origin.storageIsParam = lb.isParam;
+        origin.storageType = lb.type;
+    }
+    return origin;
+}
 
-            // 若在这之前还跨越了更外层的局部函数，先经该局部函数捕获
-            for (size_t k = 0; k < m_state.activeLocalFuncs.size(); ++k) {
-                const auto& fctx = m_state.activeLocalFuncs[k];
-                if (fctx.barrierScopeDepth <= scopeIdx || fctx.barrierScopeDepth > typeBarrier) {
-                    continue;
-                }
-                auto& lf = m_localFuncs[fctx.localFuncId];
-                uint64_t fKey = (static_cast<uint64_t>(scopeIdx) << 32u) | static_cast<uint64_t>(binding.id);
-                auto capIt = lf->outerKeyToCaptureId.find(fKey);
-                if (capIt != lf->outerKeyToCaptureId.end()) {
-                    curVarId = capIt->second;
-                    curIsParam = true;
-                } else {
-                    uint32_t capParamId = lf->nextLocalId++;
-                    uint32_t capParamIdx = static_cast<uint32_t>(lf->paramTypes.size() + lf->captures.size());
-                    HirCapture cap{curVarId, curIsParam, binding.type, capParamIdx};
-                    lf->captures.push_back(cap);
-                    lf->outerKeyToCaptureId.emplace(fKey, capParamId);
-                    if (lf->hirFunc != nullptr) {
-                        lf->hirFunc->captures.push_back(cap);
-                        lf->hirFunc->localCount = lf->nextLocalId;
-                        lf->hirFunc->params.push_back(HirParam{capParamId, SourceLoc{}, "__cap_" + name, binding.type});
-                    }
-                    curVarId = capParamId;
-                    curIsParam = true;
-                }
-            }
+TypeChecker::CaptureOrigin TypeChecker::makeThisCaptureOrigin(const EnclosingThisCtx& tctx) const {
+    CaptureOrigin origin;
+    origin.kind = CaptureOrigin::Kind::This;
+    origin.originScopeIdx = tctx.scopeIdx;
+    origin.varName = "this";
+    origin.storageId = tctx.localId;
+    origin.storageIsParam = tctx.isParam;
+    origin.storageType = tctx.structType;
+    origin.semanticType = tctx.structType;
+    origin.isThisClass = tctx.isClass;
+    origin.isThisMutating = tctx.isMutating;
+    return origin;
+}
 
-            uint64_t tKey = (static_cast<uint64_t>(scopeIdx) << 32u) | static_cast<uint64_t>(binding.id);
-            auto fit = typeCtx.outerKeyToFieldIdx.find(tKey);
-            uint32_t capFieldIdx = INVALID_LIR_ID;
-            if (fit != typeCtx.outerKeyToFieldIdx.end()) {
-                capFieldIdx = fit->second;
+std::unique_ptr<HirExpr> TypeChecker::buildCapturedStorageReadExpr(const CaptureOrigin& origin, const SourceLoc& loc) {
+    auto makeDirect = [&]() {
+        auto out = std::make_unique<HirExpr>();
+        out->loc = loc;
+        if (origin.kind == CaptureOrigin::Kind::This) {
+            if (!origin.storageIsParam) {
+                out->kind = HirExpr::Kind::LocalRef;
+                out->symbolId = origin.storageId;
             } else {
-                auto& meta = m_structs[typeCtx.typeId];
+                out->kind = HirExpr::Kind::ThisRef;
+                out->symbolId = 0u;
+            }
+            out->type = origin.semanticType;
+        } else {
+            out->kind = origin.storageIsParam ? HirExpr::Kind::ParamRef : HirExpr::Kind::LocalRef;
+            out->symbolId = origin.storageId;
+            out->type = origin.storageType;
+        }
+        return out;
+    };
+
+    std::vector<CaptureBarrier> crossed;
+    for (const auto& b : m_state.captureBarriers) {
+        if (b.scopeDepth > origin.originScopeIdx) {
+            crossed.push_back(b);
+        }
+    }
+    if (crossed.empty()) {
+        return makeDirect();
+    }
+
+    if (origin.kind == CaptureOrigin::Kind::This && !origin.isThisClass && origin.isThisMutating) {
+        diagError(m_currentFile, loc, "cannot capture 'this' of a mutating struct method or initializer in a closure or local declaration");
+        return makeDirect();
+    }
+
+    uint32_t curVarId = origin.storageId;
+    bool curIsParam = origin.storageIsParam;
+    const TypeId storageType = origin.storageType;
+    const uint64_t originKey = origin.key();
+
+    for (const auto& b : crossed) {
+        if (b.kind == CaptureBarrierKind::LocalFunc) {
+            auto& lf = m_localFuncs[m_state.activeLocalFuncs[b.ctxIndex].localFuncId];
+            auto capIt = lf->outerKeyToCaptureId.find(originKey);
+            if (capIt != lf->outerKeyToCaptureId.end()) {
+                curVarId = capIt->second;
+                curIsParam = true;
+            } else {
+                uint32_t capParamId = lf->nextLocalId++;
+                uint32_t capParamIdx = static_cast<uint32_t>(lf->paramTypes.size() + lf->captures.size());
+                HirCapture cap{curVarId, curIsParam, storageType, capParamIdx};
+                lf->captures.push_back(cap);
+                lf->captureOrigins.push_back(origin);
+                lf->outerKeyToCaptureId.emplace(originKey, capParamId);
+                if (lf->hirFunc != nullptr) {
+                    lf->hirFunc->captures.push_back(cap);
+                    lf->hirFunc->localCount = lf->nextLocalId;
+                    lf->hirFunc->params.push_back(HirParam{capParamId, SourceLoc{}, "__cap_" + origin.varName, storageType});
+                }
+                curVarId = capParamId;
+                curIsParam = true;
+            }
+        } else if (b.kind == CaptureBarrierKind::LocalType) {
+            auto& typeCtx = m_state.activeLocalTypes[b.ctxIndex];
+            auto& meta = m_structs[typeCtx.typeId];
+            if (typeCtx.outerKeyToFieldIdx.find(originKey) == typeCtx.outerKeyToFieldIdx.end()) {
                 std::vector<StructFieldInfo> fields = m_types.get(typeCtx.typeId).fields;
-                capFieldIdx = static_cast<uint32_t>(fields.size());
-                std::string capFieldName = "__cap_" + name + "_" + std::to_string(capFieldIdx);
-                fields.push_back(StructFieldInfo{capFieldName, binding.type, 0u, 0u, true, false});
+                uint32_t capFieldIdx = static_cast<uint32_t>(fields.size());
+                std::string capFieldName = "__cap_" + origin.varName + "_" + std::to_string(capFieldIdx);
+                fields.push_back(StructFieldInfo{capFieldName, storageType, 0u, 0u, true, false});
                 if (m_types.get(typeCtx.typeId).kind == TypeKind::Class) {
                     m_types.finalizeClassLayout(typeCtx.typeId, std::move(fields));
                 } else {
                     m_types.finalizeStructLayout(typeCtx.typeId, std::move(fields));
                 }
-                meta.captures.push_back(HirCapture{curVarId, curIsParam, binding.type, capFieldIdx});
-                typeCtx.outerKeyToFieldIdx.emplace(tKey, capFieldIdx);
+                m_types.refreshCompositeLayouts();
+                meta.captures.push_back(HirCapture{curVarId, curIsParam, storageType, capFieldIdx});
+                meta.captureOrigins.push_back(origin);
+                typeCtx.outerKeyToFieldIdx.emplace(originKey, capFieldIdx);
             }
-            if (outTypeCapFieldIdx != nullptr) {
-                *outTypeCapFieldIdx = capFieldIdx;
+        } else if (b.kind == CaptureBarrierKind::Lambda) {
+            auto& lamCtx = m_state.activeLambdas[b.ctxIndex];
+            if (lamCtx.outerKeyToFieldIdx.find(originKey) == lamCtx.outerKeyToFieldIdx.end()) {
+                uint32_t capFieldIdx = static_cast<uint32_t>(lamCtx.captures.size());
+                lamCtx.captures.push_back(ActiveLambdaCapture{origin, capFieldIdx, loc});
+                lamCtx.outerKeyToFieldIdx.emplace(originKey, capFieldIdx);
             }
-            return &binding;
         }
-
-        // 跨越了局部函数边界
-        if (outCrossedLocalFunc != nullptr) {
-            *outCrossedLocalFunc = true;
-        }
-        if (!binding.isVal && !binding.isParam) {
-            return &binding;
-        }
-
-        uint32_t curVarId = binding.id;
-        bool curIsParam = binding.isParam;
-        uint64_t originKey = (static_cast<uint64_t>(scopeIdx) << 32u) | static_cast<uint64_t>(binding.id);
-
-        for (size_t k = 0; k < m_state.activeLocalFuncs.size(); ++k) {
-            const auto& ctx = m_state.activeLocalFuncs[k];
-            if (ctx.barrierScopeDepth <= scopeIdx) {
-                continue;
-            }
-            auto& lf = m_localFuncs[ctx.localFuncId];
-            auto capIt = lf->outerKeyToCaptureId.find(originKey);
-            if (capIt != lf->outerKeyToCaptureId.end()) {
-                curVarId = capIt->second;
-                curIsParam = true;
-                continue;
-            }
-            uint32_t capParamId = lf->nextLocalId++;
-            uint32_t capParamIdx = static_cast<uint32_t>(lf->paramTypes.size() + lf->captures.size());
-            HirCapture cap;
-            cap.outerVarId = curVarId;
-            cap.outerIsParam = curIsParam;
-            cap.type = binding.type;
-            cap.innerParamIndex = capParamIdx;
-            lf->captures.push_back(cap);
-            lf->outerKeyToCaptureId.emplace(originKey, capParamId);
-            if (lf->hirFunc != nullptr) {
-                lf->hirFunc->captures.push_back(cap);
-                lf->hirFunc->localCount = lf->nextLocalId;
-                HirParam hp;
-                hp.id = capParamId;
-                hp.name = "__cap_" + name;
-                hp.type = binding.type;
-                lf->hirFunc->params.push_back(std::move(hp));
-            }
-            curVarId = capParamId;
-            curIsParam = true;
-        }
-        if (outCapturedId != nullptr) {
-            *outCapturedId = curVarId;
-        }
-        return &binding;
     }
-    return nullptr;
+
+    const CaptureBarrier& lastB = crossed.back();
+    if (lastB.kind == CaptureBarrierKind::LocalFunc) {
+        auto out = std::make_unique<HirExpr>();
+        out->kind = HirExpr::Kind::ParamRef;
+        out->loc = loc;
+        out->symbolId = curVarId;
+        out->type = storageType;
+        return out;
+    }
+    if (lastB.kind == CaptureBarrierKind::LocalType) {
+        const auto& typeCtx = m_state.activeLocalTypes[lastB.ctxIndex];
+        uint32_t fidx = typeCtx.outerKeyToFieldIdx.at(originKey);
+        auto thisRef = std::make_unique<HirExpr>();
+        bool useCtorSelf = (m_state.inStructCtorOrInit && m_state.currentStructType == typeCtx.typeId && m_state.ctorSelfLocalId != INVALID_LIR_ID);
+        thisRef->kind = useCtorSelf ? HirExpr::Kind::LocalRef : HirExpr::Kind::ThisRef;
+        thisRef->symbolId = useCtorSelf ? m_state.ctorSelfLocalId : 0u;
+        thisRef->loc = loc;
+        thisRef->type = typeCtx.typeId;
+        auto out = std::make_unique<HirExpr>();
+        out->kind = (m_types.get(typeCtx.typeId).kind == TypeKind::Class) ? HirExpr::Kind::ClassFieldAccess : HirExpr::Kind::FieldAccess;
+        out->loc = loc;
+        out->object = std::move(thisRef);
+        out->fieldIndex = fidx;
+        out->type = storageType;
+        return out;
+    }
+
+    auto& lamCtx = m_state.activeLambdas[lastB.ctxIndex];
+    uint32_t fidx = lamCtx.outerKeyToFieldIdx.at(originKey);
+    auto envRef = std::make_unique<HirExpr>();
+    envRef->kind = HirExpr::Kind::ParamRef;
+    envRef->loc = loc;
+    envRef->symbolId = 0u;
+    envRef->type = m_types.anyRefType();
+    lamCtx.envParamRefs.push_back(envRef.get());
+
+    auto out = std::make_unique<HirExpr>();
+    out->kind = HirExpr::Kind::ClassFieldAccess;
+    out->loc = loc;
+    out->object = std::move(envRef);
+    out->fieldIndex = fidx;
+    out->type = storageType;
+    return out;
+}
+
+std::unique_ptr<HirExpr> TypeChecker::buildLocalValueReadExpr(const std::string& name, const LocalBinding& lb, size_t originScopeIdx, const SourceLoc& loc) {
+    CaptureOrigin origin = makeLocalCaptureOrigin(name, lb, originScopeIdx);
+    auto out = buildCapturedStorageReadExpr(origin, loc);
+    if (lb.isBoxed) {
+        auto fieldRead = std::make_unique<HirExpr>();
+        fieldRead->kind = HirExpr::Kind::ClassFieldAccess;
+        fieldRead->loc = loc;
+        fieldRead->object = std::move(out);
+        fieldRead->fieldIndex = 0u;
+        fieldRead->type = lb.type;
+        out = std::move(fieldRead);
+    }
+    if (lb.isLateinit) {
+        auto chk = std::make_unique<HirExpr>();
+        chk->kind = HirExpr::Kind::LateinitCheck;
+        chk->loc = loc;
+        chk->type = lb.type;
+        chk->lateinitPropName = name;
+        chk->object = std::move(out);
+        out = std::move(chk);
+    }
+    return wrapWithSmartCastIfNeeded(std::move(out), m_state.smartCasts);
+}
+
+std::unique_ptr<HirExpr> TypeChecker::buildThisRefExpr(const EnclosingThisCtx& tctx, const SourceLoc& loc) {
+    CaptureOrigin origin = makeThisCaptureOrigin(tctx);
+    return buildCapturedStorageReadExpr(origin, loc);
+}
+
+std::unique_ptr<HirExpr> TypeChecker::buildThisRefExpr(const SourceLoc& loc) {
+    if (m_state.enclosingThisStack.empty()) {
+        auto fallback = std::make_unique<HirExpr>();
+        fallback->kind = (m_state.inStructCtorOrInit && m_state.ctorSelfLocalId != INVALID_LIR_ID) ? HirExpr::Kind::LocalRef : HirExpr::Kind::ThisRef;
+        fallback->symbolId = (m_state.inStructCtorOrInit && m_state.ctorSelfLocalId != INVALID_LIR_ID) ? m_state.ctorSelfLocalId : 0u;
+        fallback->loc = loc;
+        fallback->type = m_state.currentStructType;
+        return fallback;
+    }
+    return buildThisRefExpr(m_state.enclosingThisStack.back(), loc);
+}
+
+TypeId TypeChecker::unwrapFunExpected(TypeId expectedType) const {
+    if (!m_types.isValid(expectedType)) {
+        return INVALID_TYPE_ID;
+    }
+    TypeId base = m_types.unwrapNullable(expectedType);
+    if (m_types.isValid(base) && m_types.get(base).kind == TypeKind::Function) {
+        return base;
+    }
+    return INVALID_TYPE_ID;
+}
+
+bool TypeChecker::checkTypeCheckAndCastTargetAllowed(TypeId targetType, const SourceLoc& loc, const char* op) const {
+    if (!m_types.isValid(targetType)) {
+        return true;
+    }
+    TypeId base = m_types.unwrapNullable(targetType);
+    if (m_types.isValid(base) && m_types.get(base).kind == TypeKind::Function) {
+        m_diag.error(m_currentFile, loc, std::string("function type '") + m_types.nameOf(targetType) + "' cannot be used as target of '" + op + "'; use a 'fun interface' instead");
+        return false;
+    }
+    return true;
+}
+
+bool TypeChecker::extractFunInterfaceMethodSig(TypeId ifaceType, InterfaceMethodSig& outSig) const {
+    auto it = m_interfaces.find(ifaceType);
+    if (it == m_interfaces.end() || !it->second.isFunInterface) {
+        return false;
+    }
+    if (!it->second.abstractMethods.empty()) {
+        outSig = it->second.abstractMethods[0];
+        return true;
+    }
+    for (TypeId sup : it->second.allSupers) {
+        auto sit = m_interfaces.find(sup);
+        if (sit != m_interfaces.end() && !sit->second.abstractMethods.empty()) {
+            outSig = sit->second.abstractMethods[0];
+            return true;
+        }
+    }
+    return false;
+}
+
+TypeId TypeChecker::getOrCreateVarBoxClass(TypeId valueType) {
+    auto it = m_varBoxClasses.find(valueType);
+    if (it != m_varBoxClasses.end()) {
+        return it->second;
+    }
+    std::string mangle = "__YkBox_" + std::to_string(m_nextBoxClassId++) + "_" + m_types.get(valueType).mangleName;
+    TypeId cid = m_types.reserveClass("YkBox<" + m_types.nameOf(valueType) + ">", mangle, false, false, false, false, true);
+    std::vector<StructFieldInfo> fields;
+    fields.push_back(StructFieldInfo{"value", valueType, 0u, 0u, false, false});
+    m_types.finalizeClassLayout(cid, std::move(fields));
+    m_types.refreshCompositeLayouts();
+    m_varBoxClasses.emplace(valueType, cid);
+    return cid;
+}
+
+const TypeChecker::SamWrapperInfo* TypeChecker::getOrCreateSamWrapper(TypeId ifaceType) {
+    auto it = m_samWrappers.find(ifaceType);
+    if (it != m_samWrappers.end()) {
+        return &it->second;
+    }
+    InterfaceMethodSig samSig;
+    if (!extractFunInterfaceMethodSig(ifaceType, samSig) || m_hirMod == nullptr) {
+        return nullptr;
+    }
+    TypeId fnType = m_types.internFunction(samSig.paramTypes, samSig.returnType);
+    std::string mangle = "__Sam_" + std::to_string(m_nextSamClassId++) + "_" + m_types.get(ifaceType).mangleName;
+    TypeId clsId = m_types.reserveClass("<lambda>", mangle, false, false, false, false, true);
+    std::vector<StructFieldInfo> fields;
+    fields.push_back(StructFieldInfo{"__fn", fnType, 0u, 0u, true, false});
+    m_types.finalizeClassLayout(clsId, std::move(fields));
+
+    std::vector<TypeId> ifaces = {ifaceType};
+    for (TypeId sup : m_interfaces[ifaceType].allSupers) {
+        ifaces.push_back(sup);
+    }
+    m_types.setTypeInterfaces(clsId, std::move(ifaces));
+
+    auto registerFuncMeta = [&](HirFunction hf) -> uint32_t {
+        uint32_t fid = static_cast<uint32_t>(m_hirMod->functions.size());
+        hf.id = fid;
+        FuncSig sig;
+        sig.id = fid;
+        sig.name = hf.name;
+        sig.sourceFile = hf.sourceFile;
+        sig.visibility = AstVisibility::Internal;
+        sig.isClassMethod = hf.isClassMethod;
+        sig.isCtor = hf.isCtor;
+        sig.ownerStructType = hf.ownerStructType;
+        sig.returnType = hf.returnType;
+        sig.returnTypeKnown = true;
+        for (const auto& p : hf.params) {
+            sig.paramNames.push_back(p.name);
+            sig.paramTypes.push_back(p.type);
+            sig.paramDefaults.push_back(nullptr);
+        }
+        m_hirMod->functions.push_back(std::move(hf));
+        m_funcSigs.push_back(std::move(sig));
+        m_funcChecked.push_back(true);
+        return fid;
+    };
+
+    // 主构造: (fnType) -> clsId
+    HirFunction ctorFn;
+    ctorFn.loc = samSig.loc;
+    ctorFn.sourceFile = m_currentFile;
+    ctorFn.name = mangle + ".<ctor>";
+    ctorFn.isCtor = true;
+    ctorFn.ownerStructType = clsId;
+    ctorFn.returnType = clsId;
+    ctorFn.localCount = 2;
+    ctorFn.params.push_back(HirParam{0u, samSig.loc, "__fn", fnType});
+    auto ctorBlk = std::make_unique<HirExpr>();
+    ctorBlk->kind = HirExpr::Kind::Block;
+    ctorBlk->loc = samSig.loc;
+    ctorBlk->type = m_types.unitType();
+    {
+        auto selfDecl = std::make_unique<HirStmt>();
+        selfDecl->kind = HirStmt::Kind::VarDecl;
+        selfDecl->loc = samSig.loc;
+        selfDecl->varId = 1u;
+        selfDecl->isVal = false;
+        selfDecl->varType = clsId;
+        selfDecl->varName = "__self";
+        auto alloc = std::make_unique<HirExpr>();
+        alloc->kind = HirExpr::Kind::ClassAlloc;
+        alloc->loc = samSig.loc;
+        alloc->type = clsId;
+        selfDecl->value = std::move(alloc);
+        ctorBlk->stmts.push_back(std::move(selfDecl));
+
+        auto assign = std::make_unique<HirStmt>();
+        assign->kind = HirStmt::Kind::Assign;
+        assign->loc = samSig.loc;
+        assign->assignOp = AssignOp::Assign;
+        assign->lvalue.rootKind = HirLValue::RootKind::Local;
+        assign->lvalue.rootId = 1u;
+        assign->lvalue.rootType = clsId;
+        HirLValueStep step;
+        step.kind = HirLValueStep::Kind::ClassField;
+        step.fieldIndex = 0u;
+        step.resultType = fnType;
+        assign->lvalue.steps.push_back(std::move(step));
+        auto pRef = std::make_unique<HirExpr>();
+        pRef->kind = HirExpr::Kind::ParamRef;
+        pRef->loc = samSig.loc;
+        pRef->symbolId = 0u;
+        pRef->type = fnType;
+        assign->value = std::move(pRef);
+        ctorBlk->stmts.push_back(std::move(assign));
+
+        auto ret = std::make_unique<HirExpr>();
+        ret->kind = HirExpr::Kind::Return;
+        ret->loc = samSig.loc;
+        ret->type = m_types.nothingType();
+        auto sRef = std::make_unique<HirExpr>();
+        sRef->kind = HirExpr::Kind::LocalRef;
+        sRef->loc = samSig.loc;
+        sRef->symbolId = 1u;
+        sRef->type = clsId;
+        ret->returnValue = std::move(sRef);
+        auto retSt = std::make_unique<HirStmt>();
+        retSt->kind = HirStmt::Kind::Expr;
+        retSt->expr = std::move(ret);
+        ctorBlk->stmts.push_back(std::move(retSt));
+    }
+    ctorFn.body = std::move(ctorBlk);
+    uint32_t ctorId = registerFuncMeta(std::move(ctorFn));
+
+    // 抽象方法实现: override fun m(...) = this.__fn(...)
+    HirFunction mFn;
+    mFn.loc = samSig.loc;
+    mFn.sourceFile = m_currentFile;
+    mFn.name = mangle + "." + samSig.name;
+    mFn.isClassMethod = true;
+    mFn.isExprBody = true;
+    mFn.ownerStructType = clsId;
+    mFn.returnType = samSig.returnType;
+    mFn.localCount = 1u + static_cast<uint32_t>(samSig.paramTypes.size());
+    mFn.params.push_back(HirParam{0u, samSig.loc, "this", clsId});
+    for (size_t pi = 0; pi < samSig.paramTypes.size(); ++pi) {
+        std::string pn = (pi < samSig.paramNames.size() && !samSig.paramNames[pi].empty()) ? samSig.paramNames[pi] : ("p" + std::to_string(pi));
+        mFn.params.push_back(HirParam{static_cast<uint32_t>(1u + pi), samSig.loc, std::move(pn), samSig.paramTypes[pi]});
+    }
+    auto thisRef = std::make_unique<HirExpr>();
+    thisRef->kind = HirExpr::Kind::ThisRef;
+    thisRef->loc = samSig.loc;
+    thisRef->type = clsId;
+    auto fnGet = std::make_unique<HirExpr>();
+    fnGet->kind = HirExpr::Kind::ClassFieldAccess;
+    fnGet->loc = samSig.loc;
+    fnGet->object = std::move(thisRef);
+    fnGet->fieldIndex = 0u;
+    fnGet->type = fnType;
+    auto call = std::make_unique<HirExpr>();
+    call->kind = HirExpr::Kind::ClosureCall;
+    call->loc = samSig.loc;
+    call->type = samSig.returnType;
+    call->object = std::move(fnGet);
+    for (size_t pi = 0; pi < samSig.paramTypes.size(); ++pi) {
+        auto argRef = std::make_unique<HirExpr>();
+        argRef->kind = HirExpr::Kind::ParamRef;
+        argRef->loc = samSig.loc;
+        argRef->symbolId = static_cast<uint32_t>(1u + pi);
+        argRef->type = samSig.paramTypes[pi];
+        call->callArgs.push_back(HirCallArgInit{static_cast<uint32_t>(pi), std::move(argRef)});
+    }
+    mFn.body = std::move(call);
+    uint32_t methodId = registerFuncMeta(std::move(mFn));
+
+    m_types.setTypeVTable(clsId, {VTableSlotInfo{samSig.slotHash, methodId}});
+    m_types.refreshCompositeLayouts();
+
+    SamWrapperInfo info{ifaceType, clsId, fnType, ctorId, methodId};
+    auto res = m_samWrappers.emplace(ifaceType, info);
+    return &res.first->second;
+}
+
+namespace {
+
+struct PreScanVar {
+    const void* declPtr = nullptr;
+    bool isVar = false;
+    int barrierDepth = 0;
+};
+
+struct PreScanContext {
+    std::vector<std::unordered_map<std::string, PreScanVar>> scopes;
+    int barrierDepth = 0;
+    std::unordered_set<const void*>& boxedDecls;
+
+    void pushScope() {
+        scopes.emplace_back();
+    }
+    void popScope() {
+        if (!scopes.empty()) {
+            scopes.pop_back();
+        }
+    }
+    void declare(const std::string& name, const void* ptr, bool isVar) {
+        if (!scopes.empty() && !name.empty() && name != "_" && name != "<invalid>") {
+            scopes.back()[name] = PreScanVar{ptr, isVar, barrierDepth};
+        }
+    }
+    void markIfCaptured(const std::string& name) {
+        for (size_t i = scopes.size(); i > 0; --i) {
+            auto it = scopes[i - 1].find(name);
+            if (it != scopes[i - 1].end()) {
+                if (it->second.isVar && barrierDepth > it->second.barrierDepth && it->second.declPtr != nullptr) {
+                    boxedDecls.insert(it->second.declPtr);
+                }
+                return;
+            }
+        }
+    }
+};
+
+void preScanExpr(const AstExpr* expr, PreScanContext& ctx);
+void preScanStmt(const AstStmt* stmt, PreScanContext& ctx);
+void preScanTypeDecl(const AstTypeDecl* st, PreScanContext& ctx, bool includeInit);
+
+void preScanStmt(const AstStmt* stmt, PreScanContext& ctx) {
+    if (stmt == nullptr) {
+        return;
+    }
+    switch (stmt->kind) {
+    case AstStmt::Kind::VarDecl:
+        preScanExpr(stmt->initExpr.get(), ctx);
+        ctx.declare(stmt->varName, stmt, !stmt->isVal);
+        break;
+    case AstStmt::Kind::DestructureDecl:
+        preScanExpr(stmt->initExpr.get(), ctx);
+        for (const auto& item : stmt->destructureItems) {
+            if (!item.isWildcard) {
+                ctx.declare(item.name, &item, !stmt->isVal);
+            }
+        }
+        break;
+    case AstStmt::Kind::Assign:
+    case AstStmt::Kind::IncDec:
+        preScanExpr(stmt->target.get(), ctx);
+        preScanExpr(stmt->value.get(), ctx);
+        break;
+    case AstStmt::Kind::While:
+    case AstStmt::Kind::DoWhile:
+        ctx.pushScope();
+        preScanExpr(stmt->cond.get(), ctx);
+        preScanExpr(stmt->body.get(), ctx);
+        ctx.popScope();
+        break;
+    case AstStmt::Kind::For:
+        preScanExpr(stmt->iterable.get(), ctx);
+        ctx.pushScope();
+        if (stmt->forIsDestructure) {
+            for (const auto& item : stmt->destructureItems) {
+                if (!item.isWildcard) {
+                    ctx.declare(item.name, nullptr, false);
+                }
+            }
+        } else {
+            ctx.declare(stmt->varName, nullptr, false);
+        }
+        preScanExpr(stmt->body.get(), ctx);
+        ctx.popScope();
+        break;
+    case AstStmt::Kind::Defer:
+    case AstStmt::Kind::Expr:
+        preScanExpr(stmt->expr.get(), ctx);
+        break;
+    case AstStmt::Kind::LocalFunc:
+        if (stmt->localFunc) {
+            ctx.barrierDepth++;
+            ctx.pushScope();
+            for (const auto& p : stmt->localFunc->params) {
+                ctx.declare(p.name, nullptr, false);
+                preScanExpr(p.defaultValue.get(), ctx);
+            }
+            preScanExpr(stmt->localFunc->body.get(), ctx);
+            ctx.popScope();
+            ctx.barrierDepth--;
+        }
+        break;
+    case AstStmt::Kind::LocalType:
+        if (stmt->localType) {
+            ctx.barrierDepth++;
+            preScanTypeDecl(stmt->localType.get(), ctx, true);
+            ctx.barrierDepth--;
+        }
+        break;
+    }
+}
+
+void preScanExpr(const AstExpr* expr, PreScanContext& ctx) {
+    if (expr == nullptr) {
+        return;
+    }
+    switch (expr->kind) {
+    case AstExpr::Kind::Ident:
+        ctx.markIfCaptured(expr->name);
+        break;
+    case AstExpr::Kind::StringTemplate:
+        for (const auto& te : expr->templateExprs) {
+            preScanExpr(te.get(), ctx);
+        }
+        break;
+    case AstExpr::Kind::MemberAccess:
+    case AstExpr::Kind::SafeMemberAccess:
+        preScanExpr(expr->object.get(), ctx);
+        break;
+    case AstExpr::Kind::IndexAccess:
+        preScanExpr(expr->object.get(), ctx);
+        preScanExpr(expr->indexExpr.get(), ctx);
+        break;
+    case AstExpr::Kind::Unary:
+    case AstExpr::Kind::NullAssert:
+    case AstExpr::Kind::Propagate:
+        preScanExpr(expr->operand.get(), ctx);
+        break;
+    case AstExpr::Kind::TypeCheck:
+    case AstExpr::Kind::TypeCast:
+        preScanExpr(expr->lhs ? expr->lhs.get() : expr->operand.get(), ctx);
+        break;
+    case AstExpr::Kind::Binary:
+        preScanExpr(expr->lhs.get(), ctx);
+        preScanExpr(expr->rhs.get(), ctx);
+        break;
+    case AstExpr::Kind::Call:
+        preScanExpr(expr->callee.get(), ctx);
+        for (const auto& ca : expr->callArgs) {
+            preScanExpr(ca.value.get(), ctx);
+        }
+        preScanExpr(expr->trailingLambda.get(), ctx);
+        break;
+    case AstExpr::Kind::Lambda:
+        ctx.barrierDepth++;
+        ctx.pushScope();
+        for (const auto& lp : expr->lambdaParams) {
+            if (lp.isDestructure) {
+                for (const auto& item : lp.destructureItems) {
+                    if (!item.isWildcard) {
+                        ctx.declare(item.name, nullptr, false);
+                    }
+                }
+            } else {
+                ctx.declare(lp.name, nullptr, false);
+            }
+        }
+        preScanExpr(expr->lambdaBody.get(), ctx);
+        ctx.popScope();
+        ctx.barrierDepth--;
+        break;
+    case AstExpr::Kind::FuncRef:
+        if (expr->hasQualifier && expr->object) {
+            preScanExpr(expr->object.get(), ctx);
+        }
+        break;
+    case AstExpr::Kind::If:
+        preScanExpr(expr->cond.get(), ctx);
+        preScanExpr(expr->thenBranch.get(), ctx);
+        preScanExpr(expr->elseBranch.get(), ctx);
+        break;
+    case AstExpr::Kind::When:
+        preScanExpr(expr->whenSubject.get(), ctx);
+        ctx.pushScope();
+        if (expr->hasWhenSubjectVal && !expr->whenSubjectValName.empty()) {
+            ctx.declare(expr->whenSubjectValName, nullptr, false);
+        }
+        for (const auto& e : expr->whenEntries) {
+            for (const auto& c : e.conditions) {
+                preScanExpr(c.expr.get(), ctx);
+            }
+            preScanExpr(e.body.get(), ctx);
+        }
+        ctx.popScope();
+        break;
+    case AstExpr::Kind::Block:
+        ctx.pushScope();
+        for (const auto& st : expr->stmts) {
+            preScanStmt(st.get(), ctx);
+        }
+        preScanExpr(expr->tailExpr.get(), ctx);
+        ctx.popScope();
+        break;
+    case AstExpr::Kind::Return:
+        preScanExpr(expr->returnValue.get(), ctx);
+        break;
+    case AstExpr::Kind::ObjectExpr:
+        if (expr->objectDecl) {
+            ctx.barrierDepth++;
+            preScanTypeDecl(expr->objectDecl.get(), ctx, true);
+            ctx.barrierDepth--;
+        }
+        break;
+    default:
+        break;
+    }
+}
+
+void preScanTypeDecl(const AstTypeDecl* st, PreScanContext& ctx, bool includeInit) {
+    if (st == nullptr) {
+        return;
+    }
+    if (includeInit) {
+        ctx.pushScope();
+        for (const auto& p : st->primaryParams) {
+            if (!p.hasValVar) {
+                ctx.declare(p.name, nullptr, false);
+            }
+            preScanExpr(p.defaultValue.get(), ctx);
+        }
+        for (const auto& item : st->initOrder) {
+            if (item.kind == AstStructMemberItem::Kind::Field) {
+                const auto& bf = st->bodyFields[item.index];
+                if (bf.initExpr) {
+                    preScanExpr(bf.initExpr.get(), ctx);
+                }
+            } else if (item.index < st->initBlocks.size()) {
+                preScanExpr(st->initBlocks[item.index].get(), ctx);
+            }
+        }
+        ctx.popScope();
+    }
+    for (const auto& bf : st->bodyFields) {
+        if (bf.getter.present && bf.getter.body) {
+            ctx.pushScope();
+            preScanExpr(bf.getter.body.get(), ctx);
+            ctx.popScope();
+        }
+        if (bf.setter.present && bf.setter.body) {
+            ctx.pushScope();
+            ctx.declare(bf.setter.paramName, nullptr, false);
+            preScanExpr(bf.setter.body.get(), ctx);
+            ctx.popScope();
+        }
+    }
+    for (const auto& m : st->methods) {
+        ctx.pushScope();
+        for (const auto& p : m.params) {
+            ctx.declare(p.name, nullptr, false);
+            preScanExpr(p.defaultValue.get(), ctx);
+        }
+        preScanExpr(m.body.get(), ctx);
+        ctx.popScope();
+    }
+    for (const auto& sc : st->secondaryCtors) {
+        ctx.pushScope();
+        for (const auto& p : sc.params) {
+            ctx.declare(p.name, nullptr, false);
+            preScanExpr(p.defaultValue.get(), ctx);
+        }
+        for (const auto& da : sc.delegateArgs) {
+            preScanExpr(da.value.get(), ctx);
+        }
+        preScanExpr(sc.body.get(), ctx);
+        ctx.popScope();
+    }
+}
+
+} // namespace
+
+void TypeChecker::collectBoxedVarDeclsForFunc(const AstFuncDecl& astFunc) {
+    m_state.boxedVarDecls.clear();
+    PreScanContext ctx{{}, 0, m_state.boxedVarDecls};
+    ctx.pushScope();
+    for (const auto& p : astFunc.params) {
+        ctx.declare(p.name, nullptr, false);
+        preScanExpr(p.defaultValue.get(), ctx);
+    }
+    preScanExpr(astFunc.body.get(), ctx);
+    ctx.popScope();
+}
+
+void TypeChecker::collectBoxedVarDeclsForExpr(const AstExpr* expr) {
+    m_state.boxedVarDecls.clear();
+    PreScanContext ctx{{}, 0, m_state.boxedVarDecls};
+    ctx.pushScope();
+    preScanExpr(expr, ctx);
+    ctx.popScope();
+}
+
+void TypeChecker::collectBoxedVarDeclsForTypeBody(const AstTypeDecl& st, bool includeInit, const AstExpr* extraExpr, const std::vector<AstParam>* extraParams) {
+    m_state.boxedVarDecls.clear();
+    PreScanContext ctx{{}, 0, m_state.boxedVarDecls};
+    if (includeInit) {
+        ctx.pushScope();
+        for (const auto& p : st.primaryParams) {
+            if (!p.hasValVar) {
+                ctx.declare(p.name, nullptr, false);
+            }
+            preScanExpr(p.defaultValue.get(), ctx);
+        }
+        for (const auto& item : st.initOrder) {
+            if (item.kind == AstStructMemberItem::Kind::Field) {
+                const auto& bf = st.bodyFields[item.index];
+                if (bf.initExpr) {
+                    preScanExpr(bf.initExpr.get(), ctx);
+                }
+            } else if (item.index < st.initBlocks.size()) {
+                preScanExpr(st.initBlocks[item.index].get(), ctx);
+            }
+        }
+        ctx.popScope();
+    }
+    if (extraExpr != nullptr || extraParams != nullptr) {
+        ctx.pushScope();
+        if (extraParams != nullptr) {
+            for (const auto& p : *extraParams) {
+                ctx.declare(p.name, nullptr, false);
+                preScanExpr(p.defaultValue.get(), ctx);
+            }
+        }
+        preScanExpr(extraExpr, ctx);
+        ctx.popScope();
+    }
 }
 
 const std::vector<uint32_t>* TypeChecker::lookupLocalFuncOverloads(const std::string& name) const {
@@ -490,6 +1141,28 @@ TypeId TypeChecker::resolveTypeName(const AstTypeName& tn, const std::string& fi
         }
         return m_types.internNullable(base);
     };
+
+    if (tn.isReceiverFuncType) {
+        diagError(file, tn.loc, "function types with receiver 'T.() -> R' are not supported in M2");
+        return m_types.invalidType();
+    }
+
+    if (tn.isFuncType) {
+        std::vector<TypeId> pTypes;
+        pTypes.reserve(tn.funcParamTypes.size());
+        for (const auto& ptn : tn.funcParamTypes) {
+            TypeId pt = resolveTypeName(ptn, file);
+            if (!m_types.isValid(pt)) {
+                return m_types.invalidType();
+            }
+            pTypes.push_back(pt);
+        }
+        TypeId retType = tn.funcReturnType ? resolveTypeName(*tn.funcReturnType, file) : m_types.unitType();
+        if (!m_types.isValid(retType)) {
+            return m_types.invalidType();
+        }
+        return wrapNullableIfNeeded(m_types.internFunction(pTypes, retType));
+    }
 
     if (tn.name == "InlineArray") {
         if (tn.typeArgs.size() != 1 || !tn.arrayLenExpr) {
@@ -830,7 +1503,9 @@ bool TypeChecker::exprUsesFieldKeyword(const AstExpr* expr) const {
                 return true;
             }
         }
-        return expr->trailingLambda && exprUsesFieldKeyword(expr->trailingLambda->body.get());
+        return expr->trailingLambda && exprUsesFieldKeyword(expr->trailingLambda->lambdaBody.get());
+    case AstExpr::Kind::Lambda:
+        return exprUsesFieldKeyword(expr->lambdaBody.get());
     case AstExpr::Kind::If:
         return exprUsesFieldKeyword(expr->cond.get()) || exprUsesFieldKeyword(expr->thenBranch.get()) || exprUsesFieldKeyword(expr->elseBranch.get());
     case AstExpr::Kind::When:
@@ -2520,13 +3195,26 @@ void TypeChecker::checkPropertyAccessors(StructMeta& meta, HirModule& mod) {
             FuncCheckState saved = std::move(m_state);
             std::string savedFile = m_currentFile;
             m_state = FuncCheckState{};
-            if (!saved.activeLocalTypes.empty()) {
+            bool isLocalOwner = false;
+            for (const auto& lt : saved.activeLocalTypes) {
+                if (lt.typeId == tid) {
+                    isLocalOwner = true;
+                    break;
+                }
+            }
+            if (isLocalOwner) {
                 size_t keepN = std::min(saved.activeLocalTypes.back().barrierScopeDepth, saved.scopes.size());
                 m_state.scopes.assign(saved.scopes.begin(), saved.scopes.begin() + static_cast<ptrdiff_t>(keepN));
                 m_state.localFuncScopes.assign(saved.localFuncScopes.begin(), saved.localFuncScopes.begin() + static_cast<ptrdiff_t>(std::min(keepN, saved.localFuncScopes.size())));
                 m_state.localTypeScopes.assign(saved.localTypeScopes.begin(), saved.localTypeScopes.begin() + static_cast<ptrdiff_t>(std::min(keepN, saved.localTypeScopes.size())));
                 m_state.activeLocalTypes = std::move(saved.activeLocalTypes);
                 m_state.activeLocalFuncs = std::move(saved.activeLocalFuncs);
+                m_state.activeLambdas = std::move(saved.activeLambdas);
+                m_state.captureBarriers = std::move(saved.captureBarriers);
+                m_state.enclosingThisStack = std::move(saved.enclosingThisStack);
+                m_state.boxedVarDecls = std::move(saved.boxedVarDecls);
+            } else {
+                collectBoxedVarDeclsForTypeBody(*meta.astDecl, false, bf.getter.body.get(), nullptr);
             }
             m_currentFile = file;
             pushScope();
@@ -2545,6 +3233,7 @@ void TypeChecker::checkPropertyAccessors(StructMeta& meta, HirModule& mod) {
             thisLb.isVal = true;
             thisLb.type = tid;
             declareLocal("this", thisLb, bf.getter.loc);
+            m_state.enclosingThisStack.push_back(EnclosingThisCtx{tid, m_state.scopes.size() - 1, thisLb.id, true, isClass, false, false});
 
             bool gKnown = m_funcSigs[gFuncId].returnTypeKnown;
             TypeId gRet = m_funcSigs[gFuncId].returnType;
@@ -2579,11 +3268,16 @@ void TypeChecker::checkPropertyAccessors(StructMeta& meta, HirModule& mod) {
             }
             mod.functions[gFuncId].localCount = m_state.nextLocalId;
 
+            m_state.enclosingThisStack.pop_back();
             popScope();
             m_currentFile = savedFile;
-            if (!m_state.activeLocalTypes.empty()) {
+            if (isLocalOwner) {
                 saved.activeLocalTypes = std::move(m_state.activeLocalTypes);
                 saved.activeLocalFuncs = std::move(m_state.activeLocalFuncs);
+                saved.activeLambdas = std::move(m_state.activeLambdas);
+                saved.captureBarriers = std::move(m_state.captureBarriers);
+                saved.enclosingThisStack = std::move(m_state.enclosingThisStack);
+                saved.boxedVarDecls = std::move(m_state.boxedVarDecls);
             }
             m_state = std::move(saved);
         }
@@ -2601,13 +3295,30 @@ void TypeChecker::checkPropertyAccessors(StructMeta& meta, HirModule& mod) {
             FuncCheckState saved = std::move(m_state);
             std::string savedFile = m_currentFile;
             m_state = FuncCheckState{};
-            if (!saved.activeLocalTypes.empty()) {
+            bool isLocalOwner = false;
+            for (const auto& lt : saved.activeLocalTypes) {
+                if (lt.typeId == tid) {
+                    isLocalOwner = true;
+                    break;
+                }
+            }
+            if (isLocalOwner) {
                 size_t keepN = std::min(saved.activeLocalTypes.back().barrierScopeDepth, saved.scopes.size());
                 m_state.scopes.assign(saved.scopes.begin(), saved.scopes.begin() + static_cast<ptrdiff_t>(keepN));
                 m_state.localFuncScopes.assign(saved.localFuncScopes.begin(), saved.localFuncScopes.begin() + static_cast<ptrdiff_t>(std::min(keepN, saved.localFuncScopes.size())));
                 m_state.localTypeScopes.assign(saved.localTypeScopes.begin(), saved.localTypeScopes.begin() + static_cast<ptrdiff_t>(std::min(keepN, saved.localTypeScopes.size())));
                 m_state.activeLocalTypes = std::move(saved.activeLocalTypes);
                 m_state.activeLocalFuncs = std::move(saved.activeLocalFuncs);
+                m_state.activeLambdas = std::move(saved.activeLambdas);
+                m_state.captureBarriers = std::move(saved.captureBarriers);
+                m_state.enclosingThisStack = std::move(saved.enclosingThisStack);
+                m_state.boxedVarDecls = std::move(saved.boxedVarDecls);
+            } else {
+                std::vector<AstParam> setParams;
+                AstParam sp;
+                sp.name = setterParamName;
+                setParams.push_back(std::move(sp));
+                collectBoxedVarDeclsForTypeBody(*meta.astDecl, false, bf.setter.body.get(), &setParams);
             }
             m_currentFile = file;
             pushScope();
@@ -2626,6 +3337,7 @@ void TypeChecker::checkPropertyAccessors(StructMeta& meta, HirModule& mod) {
             thisLb.isVal = isClass;
             thisLb.type = tid;
             declareLocal("this", thisLb, bf.setter.loc);
+            m_state.enclosingThisStack.push_back(EnclosingThisCtx{tid, m_state.scopes.size() - 1, thisLb.id, true, isClass, !isClass, false});
 
             LocalBinding valLb;
             valLb.id = m_state.nextLocalId++;
@@ -2642,11 +3354,16 @@ void TypeChecker::checkPropertyAccessors(StructMeta& meta, HirModule& mod) {
             }
             mod.functions[pm.setterFuncId].localCount = m_state.nextLocalId;
 
+            m_state.enclosingThisStack.pop_back();
             popScope();
             m_currentFile = savedFile;
-            if (!m_state.activeLocalTypes.empty()) {
+            if (isLocalOwner) {
                 saved.activeLocalTypes = std::move(m_state.activeLocalTypes);
                 saved.activeLocalFuncs = std::move(m_state.activeLocalFuncs);
+                saved.activeLambdas = std::move(m_state.activeLambdas);
+                saved.captureBarriers = std::move(m_state.captureBarriers);
+                saved.enclosingThisStack = std::move(m_state.enclosingThisStack);
+                saved.boxedVarDecls = std::move(m_state.boxedVarDecls);
             }
             m_state = std::move(saved);
         }
@@ -3456,6 +4173,10 @@ void TypeChecker::checkGlobal(const AstGlobalVarDecl& astGlobal, uint32_t global
     std::string savedFile = m_currentFile;
     m_currentFile = file;
 
+    if (astGlobal.initExpr) {
+        collectBoxedVarDeclsForExpr(astGlobal.initExpr.get());
+    }
+
     TypeId annotType = mod.globals[globalId].type;
     if (astGlobal.initExpr) {
         auto initHir = checkExpr(*astGlobal.initExpr, annotType, false);
@@ -3507,13 +4228,26 @@ void TypeChecker::checkTypePrimaryCtor(StructMeta& meta, HirModule& mod) {
     FuncCheckState saved = std::move(m_state);
     std::string savedFile = m_currentFile;
     m_state = FuncCheckState{};
-    if (!saved.activeLocalTypes.empty()) {
+    bool isLocalOwner = false;
+    for (const auto& lt : saved.activeLocalTypes) {
+        if (lt.typeId == meta.typeId) {
+            isLocalOwner = true;
+            break;
+        }
+    }
+    if (isLocalOwner) {
         size_t keepN = std::min(saved.activeLocalTypes.back().barrierScopeDepth, saved.scopes.size());
         m_state.scopes.assign(saved.scopes.begin(), saved.scopes.begin() + static_cast<ptrdiff_t>(keepN));
         m_state.localFuncScopes.assign(saved.localFuncScopes.begin(), saved.localFuncScopes.begin() + static_cast<ptrdiff_t>(std::min(keepN, saved.localFuncScopes.size())));
         m_state.localTypeScopes.assign(saved.localTypeScopes.begin(), saved.localTypeScopes.begin() + static_cast<ptrdiff_t>(std::min(keepN, saved.localTypeScopes.size())));
         m_state.activeLocalTypes = std::move(saved.activeLocalTypes);
         m_state.activeLocalFuncs = std::move(saved.activeLocalFuncs);
+        m_state.activeLambdas = std::move(saved.activeLambdas);
+        m_state.captureBarriers = std::move(saved.captureBarriers);
+        m_state.enclosingThisStack = std::move(saved.enclosingThisStack);
+        m_state.boxedVarDecls = std::move(saved.boxedVarDecls);
+    } else {
+        collectBoxedVarDeclsForTypeBody(st, true);
     }
     m_currentFile = file;
     pushScope();
@@ -3537,6 +4271,7 @@ void TypeChecker::checkTypePrimaryCtor(StructMeta& meta, HirModule& mod) {
 
     uint32_t selfLocalId = m_state.nextLocalId++;
     m_state.ctorSelfLocalId = selfLocalId;
+    m_state.enclosingThisStack.push_back(EnclosingThisCtx{meta.typeId, m_state.scopes.size() - 1, selfLocalId, false, isClass, !isClass, true});
 
     auto bodyBlk = std::make_unique<HirExpr>();
     bodyBlk->kind = HirExpr::Kind::Block;
@@ -3689,11 +4424,16 @@ void TypeChecker::checkTypePrimaryCtor(StructMeta& meta, HirModule& mod) {
     mod.functions[funcId].body = std::move(bodyBlk);
     mod.functions[funcId].localCount = m_state.nextLocalId;
 
+    m_state.enclosingThisStack.pop_back();
     popScope();
     m_currentFile = savedFile;
-    if (!m_state.activeLocalTypes.empty()) {
+    if (isLocalOwner) {
         saved.activeLocalTypes = std::move(m_state.activeLocalTypes);
         saved.activeLocalFuncs = std::move(m_state.activeLocalFuncs);
+        saved.activeLambdas = std::move(m_state.activeLambdas);
+        saved.captureBarriers = std::move(m_state.captureBarriers);
+        saved.enclosingThisStack = std::move(m_state.enclosingThisStack);
+        saved.boxedVarDecls = std::move(m_state.boxedVarDecls);
     }
     m_state = std::move(saved);
 }
@@ -3714,13 +4454,26 @@ void TypeChecker::checkTypeSecondaryCtor(StructMeta& meta, size_t secIdx, uint32
     FuncCheckState saved = std::move(m_state);
     std::string savedFile = m_currentFile;
     m_state = FuncCheckState{};
-    if (!saved.activeLocalTypes.empty()) {
+    bool isLocalOwner = false;
+    for (const auto& lt : saved.activeLocalTypes) {
+        if (lt.typeId == meta.typeId) {
+            isLocalOwner = true;
+            break;
+        }
+    }
+    if (isLocalOwner) {
         size_t keepN = std::min(saved.activeLocalTypes.back().barrierScopeDepth, saved.scopes.size());
         m_state.scopes.assign(saved.scopes.begin(), saved.scopes.begin() + static_cast<ptrdiff_t>(keepN));
         m_state.localFuncScopes.assign(saved.localFuncScopes.begin(), saved.localFuncScopes.begin() + static_cast<ptrdiff_t>(std::min(keepN, saved.localFuncScopes.size())));
         m_state.localTypeScopes.assign(saved.localTypeScopes.begin(), saved.localTypeScopes.begin() + static_cast<ptrdiff_t>(std::min(keepN, saved.localTypeScopes.size())));
         m_state.activeLocalTypes = std::move(saved.activeLocalTypes);
         m_state.activeLocalFuncs = std::move(saved.activeLocalFuncs);
+        m_state.activeLambdas = std::move(saved.activeLambdas);
+        m_state.captureBarriers = std::move(saved.captureBarriers);
+        m_state.enclosingThisStack = std::move(saved.enclosingThisStack);
+        m_state.boxedVarDecls = std::move(saved.boxedVarDecls);
+    } else {
+        collectBoxedVarDeclsForTypeBody(st, !sc.hasDelegateThis, sc.body.get(), &sc.params);
     }
     m_currentFile = file;
     pushScope();
@@ -3754,6 +4507,7 @@ void TypeChecker::checkTypeSecondaryCtor(StructMeta& meta, size_t secIdx, uint32
 
     uint32_t selfLocalId = m_state.nextLocalId++;
     m_state.ctorSelfLocalId = selfLocalId;
+    m_state.enclosingThisStack.push_back(EnclosingThisCtx{meta.typeId, m_state.scopes.size() - 1, selfLocalId, false, isClass, !isClass, true});
 
     auto bodyBlk = std::make_unique<HirExpr>();
     bodyBlk->kind = HirExpr::Kind::Block;
@@ -3781,7 +4535,8 @@ void TypeChecker::checkTypeSecondaryCtor(StructMeta& meta, size_t secIdx, uint32
         }
         uint32_t matchedId = INVALID_LIR_ID;
         std::vector<uint32_t> evalOrder;
-        if (matchOverload(cands, sc.delegateArgs, nullptr, matchedId, evalOrder, sc.loc, m_types.nameOf(meta.typeId)) == 0) {
+        auto delViews = buildCallArgViews(sc.delegateArgs, nullptr, "");
+        if (matchOverload(cands, delViews, nullptr, matchedId, evalOrder, sc.loc, m_types.nameOf(meta.typeId)) == 0) {
             const auto& dsig = m_funcSigs[matchedId];
             auto delCall = std::make_unique<HirExpr>();
             delCall->kind = HirExpr::Kind::Call;
@@ -3794,7 +4549,7 @@ void TypeChecker::checkTypeSecondaryCtor(StructMeta& meta, size_t secIdx, uint32
             std::vector<TypeId> userPT(dsig.paramTypes.begin(), dsig.paramTypes.begin() + static_cast<ptrdiff_t>(userCount));
             std::vector<std::string> userPN(dsig.paramNames.begin(), dsig.paramNames.begin() + static_cast<ptrdiff_t>(userCount));
             std::vector<const AstExpr*> userPD(dsig.paramDefaults.begin(), dsig.paramDefaults.begin() + static_cast<ptrdiff_t>(userCount));
-            delCall->callArgs = checkAndOrderCallArgs(sc.delegateArgs, userPT, userPN, userPD, false);
+            delCall->callArgs = checkAndOrderCallArgs(delViews, userPT, userPN, userPD, false);
             m_state.inStructCtorOrInit = true;
             for (size_t ci = 0; ci < meta.captures.size(); ++ci) {
                 auto cRef = std::make_unique<HirExpr>();
@@ -3917,11 +4672,16 @@ void TypeChecker::checkTypeSecondaryCtor(StructMeta& meta, size_t secIdx, uint32
     mod.functions[funcId].body = std::move(bodyBlk);
     mod.functions[funcId].localCount = m_state.nextLocalId;
 
+    m_state.enclosingThisStack.pop_back();
     popScope();
     m_currentFile = savedFile;
-    if (!m_state.activeLocalTypes.empty()) {
+    if (isLocalOwner) {
         saved.activeLocalTypes = std::move(m_state.activeLocalTypes);
         saved.activeLocalFuncs = std::move(m_state.activeLocalFuncs);
+        saved.activeLambdas = std::move(m_state.activeLambdas);
+        saved.captureBarriers = std::move(m_state.captureBarriers);
+        saved.enclosingThisStack = std::move(m_state.enclosingThisStack);
+        saved.boxedVarDecls = std::move(m_state.boxedVarDecls);
     }
     m_state = std::move(saved);
 }
@@ -3943,6 +4703,7 @@ void TypeChecker::checkSingletonInit(StructMeta& meta, HirModule& mod) {
     FuncCheckState saved = std::move(m_state);
     std::string savedFile = m_currentFile;
     m_state = FuncCheckState{};
+    collectBoxedVarDeclsForTypeBody(st, true);
     m_currentFile = file;
     pushScope();
     m_state.currentReturnType = meta.typeId;
@@ -3953,6 +4714,7 @@ void TypeChecker::checkSingletonInit(StructMeta& meta, HirModule& mod) {
 
     uint32_t selfLocalId = m_state.nextLocalId++;
     m_state.ctorSelfLocalId = selfLocalId;
+    m_state.enclosingThisStack.push_back(EnclosingThisCtx{meta.typeId, m_state.scopes.size() - 1, selfLocalId, false, true, false, true});
 
     auto bodyBlk = std::make_unique<HirExpr>();
     bodyBlk->kind = HirExpr::Kind::Block;
@@ -4038,6 +4800,7 @@ void TypeChecker::checkSingletonInit(StructMeta& meta, HirModule& mod) {
     mod.functions[funcId].body = std::move(bodyBlk);
     mod.functions[funcId].localCount = m_state.nextLocalId;
 
+    m_state.enclosingThisStack.pop_back();
     popScope();
     m_currentFile = savedFile;
     m_state = std::move(saved);
@@ -4064,6 +4827,7 @@ TypeId TypeChecker::checkLocalOrAnonType(const AstTypeDecl& decl, bool isAnonymo
     // 先推入捕获屏障再注册与推断成员（确保无类型注解的属性初值也能捕获外层 val/参数）
     size_t barrierDepth = m_state.scopes.size();
     m_state.activeLocalTypes.push_back(ActiveLocalTypeCtx{tid, barrierDepth, {}});
+    m_state.captureBarriers.push_back(CaptureBarrier{CaptureBarrierKind::LocalType, barrierDepth, m_state.activeLocalTypes.size() - 1});
 
     registerTypeMembers(tid, *m_hirMod);
     if (m_types.get(tid).kind == TypeKind::Struct || m_types.get(tid).kind == TypeKind::Enum) {
@@ -4095,6 +4859,7 @@ TypeId TypeChecker::checkLocalOrAnonType(const AstTypeDecl& decl, bool isAnonymo
         checkTypeSecondaryCtor(meta, si, meta.secondaryCtorFuncIds[si], *m_hirMod);
     }
 
+    m_state.captureBarriers.pop_back();
     m_state.activeLocalTypes.pop_back();
 
     synthesizeTypeSpecialMembers(meta, *m_hirMod);
@@ -4131,13 +4896,28 @@ void TypeChecker::checkFunction(uint32_t funcId, HirModule& mod) {
     FuncCheckState saved = std::move(m_state);
     std::string savedFile = m_currentFile;
     m_state = FuncCheckState{};
-    if (!saved.activeLocalTypes.empty()) {
+    bool isLocalOwner = false;
+    if (m_types.isValid(ownerStructType)) {
+        for (const auto& lt : saved.activeLocalTypes) {
+            if (lt.typeId == ownerStructType) {
+                isLocalOwner = true;
+                break;
+            }
+        }
+    }
+    if (isLocalOwner) {
         size_t keepN = std::min(saved.activeLocalTypes.back().barrierScopeDepth, saved.scopes.size());
         m_state.scopes.assign(saved.scopes.begin(), saved.scopes.begin() + static_cast<ptrdiff_t>(keepN));
         m_state.localFuncScopes.assign(saved.localFuncScopes.begin(), saved.localFuncScopes.begin() + static_cast<ptrdiff_t>(std::min(keepN, saved.localFuncScopes.size())));
         m_state.localTypeScopes.assign(saved.localTypeScopes.begin(), saved.localTypeScopes.begin() + static_cast<ptrdiff_t>(std::min(keepN, saved.localTypeScopes.size())));
         m_state.activeLocalTypes = std::move(saved.activeLocalTypes);
         m_state.activeLocalFuncs = std::move(saved.activeLocalFuncs);
+        m_state.activeLambdas = std::move(saved.activeLambdas);
+        m_state.captureBarriers = std::move(saved.captureBarriers);
+        m_state.enclosingThisStack = std::move(saved.enclosingThisStack);
+        m_state.boxedVarDecls = std::move(saved.boxedVarDecls);
+    } else if (!isNative && !isBuiltin) {
+        collectBoxedVarDeclsForFunc(astFunc);
     }
     m_currentFile = file;
     pushScope();
@@ -4152,6 +4932,7 @@ void TypeChecker::checkFunction(uint32_t funcId, HirModule& mod) {
         thisLb.isVal = !isMutating;
         thisLb.type = ownerStructType;
         declareLocal("this", thisLb, astFunc.loc);
+        m_state.enclosingThisStack.push_back(EnclosingThisCtx{ownerStructType, m_state.scopes.size() - 1, thisLb.id, true, isClassMethod, isMutating, false});
     }
 
     size_t paramStart = isMethod ? 1 : 0;
@@ -4168,11 +4949,18 @@ void TypeChecker::checkFunction(uint32_t funcId, HirModule& mod) {
 
     if (isNative || isBuiltin) {
         mod.functions[funcId].localCount = m_state.nextLocalId;
+        if (isMethod) {
+            m_state.enclosingThisStack.pop_back();
+        }
         popScope();
         m_currentFile = savedFile;
-        if (!m_state.activeLocalTypes.empty()) {
+        if (isLocalOwner) {
             saved.activeLocalTypes = std::move(m_state.activeLocalTypes);
             saved.activeLocalFuncs = std::move(m_state.activeLocalFuncs);
+            saved.activeLambdas = std::move(m_state.activeLambdas);
+            saved.captureBarriers = std::move(m_state.captureBarriers);
+            saved.enclosingThisStack = std::move(m_state.enclosingThisStack);
+            saved.boxedVarDecls = std::move(m_state.boxedVarDecls);
         }
         m_state = std::move(saved);
         m_funcSigs[funcId].checking = false;
@@ -4222,11 +5010,18 @@ void TypeChecker::checkFunction(uint32_t funcId, HirModule& mod) {
     }
 
     mod.functions[funcId].localCount = m_state.nextLocalId;
+    if (isMethod) {
+        m_state.enclosingThisStack.pop_back();
+    }
     popScope();
     m_currentFile = savedFile;
-    if (!m_state.activeLocalTypes.empty()) {
+    if (isLocalOwner) {
         saved.activeLocalTypes = std::move(m_state.activeLocalTypes);
         saved.activeLocalFuncs = std::move(m_state.activeLocalFuncs);
+        saved.activeLambdas = std::move(m_state.activeLambdas);
+        saved.captureBarriers = std::move(m_state.captureBarriers);
+        saved.enclosingThisStack = std::move(m_state.enclosingThisStack);
+        saved.boxedVarDecls = std::move(m_state.boxedVarDecls);
     }
     m_state = std::move(saved);
     m_funcSigs[funcId].checking = false;
@@ -4251,6 +5046,15 @@ HirModule TypeChecker::check(const AstModule& userAst) {
     m_typeOrder.clear();
     m_ifaceOrder.clear();
     m_ownedAnonDecls.clear();
+    m_localFuncs.clear();
+    m_varBoxClasses.clear();
+    m_samWrappers.clear();
+    m_nextLocalFuncId = 0;
+    m_nextLambdaId = 1;
+    m_nextBoxClassId = 1;
+    m_nextSamClassId = 1;
+    m_nextLocalTypeUniqueId = 1;
+    m_nextLoopId = 1;
 
     DiagnosticEngine preDiag("std/prelude/Prelude.yk");
     Lexer preLex(builtinPreludeSource(), preDiag);

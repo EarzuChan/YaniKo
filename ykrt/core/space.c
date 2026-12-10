@@ -623,6 +623,54 @@ YkStatus yk_space_call(YkSpace* space, const char* module_name, const char* func
     return YK_ERR_NOT_FOUND;
 }
 
+void ykrt_vm_closure_trampoline(YkSpace* space, void* env, void* vm_ctx, const void* args, void* ret) {
+    if (space == NULL || vm_ctx == NULL || !g_vm_registered || g_vm_hooks.invoke_trampoline == NULL || space->vm_state == NULL) {
+        yk_panic(space, "missing VM closure trampoline target");
+    }
+    g_vm_hooks.invoke_trampoline(space, space->vm_state, vm_ctx, env, args, ret);
+}
+
+void yk_closure_invoke(YkSpace* space, YkClosure* closure, const void* args, void* ret) {
+    if (closure == NULL || closure->entry == NULL) {
+        yk_panic(space, "null closure invocation");
+    }
+    closure->entry(space, closure->env, closure->vm_ctx, args, ret);
+}
+
+YkStatus yk_closure_call(YkSpace* space, YkClosure* closure, void* args, void* ret) {
+    if (space == NULL || closure == NULL) {
+        if (space != NULL) {
+            format_space_error(space, "closure is null");
+        }
+        return YK_ERR_INVALID_ARG;
+    }
+    if (closure->entry == NULL) {
+        format_space_error(space, "closure has no entry point");
+        return YK_ERR_INVALID_ARG;
+    }
+
+    YkUnwindEntry entry;
+    entry.prev = space->unwind_top;
+    entry.frame_watermark = space->top_frame;
+    entry.enter_depth = space->enter_depth;
+    entry.native_depth_watermark = space->native_depth;
+    entry.singleton_init_watermark = space->singleton_init_len;
+    entry.vm_frame_watermark = get_vm_watermark(space);
+    space->unwind_top = &entry;
+    yk_space_enter(space);
+
+    if (setjmp(entry.buf) != 0) {
+        unwind_restore_entry(space, &entry);
+        return YK_ERR_PANIC;
+    }
+
+    closure->entry(space, closure->env, closure->vm_ctx, args, ret);
+
+    yk_space_leave(space);
+    space->unwind_top = entry.prev;
+    return YK_OK;
+}
+
 void* yk_space_module_globals(YkSpace* space, uint32_t slot_id) {
     if (space == NULL || slot_id >= space->module_cap) {
         return NULL;
