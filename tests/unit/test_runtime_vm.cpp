@@ -927,5 +927,34 @@ fun runStress(): String {
         YK_ASSERT_TRUE(outStr != nullptr);
         YK_ASSERT_EQ(std::string(yk_string_data(outStr), yk_string_len(outStr)), std::string("4|item_1:null|12:item_2!:even_2|item_3|item_4"));
         yk_space_destroy(sp);
+
+        // 3. 验证 C11 AOT 模式同样成功生成并在 yk_raw_array_new 前同步 GC 根帧
+        const char* rawArrSrc = R"(
+@Align(32)
+struct Entry(var tag: Int, var label: String)
+fun mk(): Int {
+    val keep = "live"
+    val arr: RawArray<Entry> = rawArrayAlloc<Entry>(2)
+    arr[0] = Entry(1, keep)
+    return arr[0].label.length
+}
+)";
+        YkCompileOptions cOpts{};
+        cOpts.mode = YK_COMPILE_C11;
+        cOpts.module_name = "std";
+        cOpts.file_path = "std_raw.yk";
+        cOpts.source_utf8 = rawArrSrc;
+        cOpts.source_len = std::strlen(rawArrSrc);
+        YkCompileResult* cRes = yk_compile(&cOpts);
+        YK_ASSERT_TRUE(cRes != nullptr);
+        YK_ASSERT_EQ(yk_compile_succeeded(cRes), 1);
+        size_t cLen = 0;
+        const uint8_t* cBytes = yk_compile_output_bytes(cRes, &cLen);
+        std::string cCode(reinterpret_cast<const char*>(cBytes), cLen);
+        size_t rawNewPos = cCode.find("yk_raw_array_new(");
+        YK_ASSERT_TRUE(rawNewPos != std::string::npos);
+        size_t rootSyncPos = cCode.rfind("ykc_roots[", rawNewPos);
+        YK_ASSERT_TRUE(rootSyncPos != std::string::npos);
+        yk_compile_result_destroy(cRes);
     }
 }

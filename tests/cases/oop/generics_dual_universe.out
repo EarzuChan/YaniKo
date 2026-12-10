@@ -7,3 +7,6 @@ true,false,true,true
 unboxed=42
 Vec2(5,6)|77|11|hi
 saw:10->25
+longer|[abcd]
+nextKey=106
+8->15

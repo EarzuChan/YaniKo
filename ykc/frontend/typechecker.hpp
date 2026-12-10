@@ -36,6 +36,8 @@ private:
         bool delegateSetMutating = false;
         uint32_t boxGetFuncId = INVALID_LIR_ID;
         uint32_t boxSetFuncId = INVALID_LIR_ID;
+        bool isInlinedFuncParam = false;
+        bool isCrossinlineFuncParam = false;
     };
 
     struct CaptureOrigin {
@@ -567,6 +569,7 @@ private:
         uint32_t ctorSelfLocalId = INVALID_LIR_ID;
         bool inGlobalInit = false;
         bool inPublicInline = false;
+        bool allowingInlineParamForward = false;
         std::unordered_map<uint32_t, std::vector<TypeId>> paramInterfaceBounds;
         std::vector<ActiveLocalFuncCtx> activeLocalFuncs;
         std::vector<ActiveLocalTypeCtx> activeLocalTypes;
@@ -606,6 +609,7 @@ private:
     void analyzeGenericRuntimeTypeUsage();
     bool checkNotMaterializedNullableNothing(TypeId t, const SourceLoc& loc, const std::string& file, const char* context);
     bool checkTypeParamConstraints(const std::vector<AstTypeParam>& tps, const std::vector<AstWhereConstraint>& wheres, const std::vector<TypeId>& args, const SourceLoc& loc, const std::string& file);
+    TypeId resolveSharedRefTypeParamBinding(const std::string& tpName, const std::vector<AstTypeParam>& tps, const std::vector<AstWhereConstraint>& wheres, const std::string& file);
     TypeId instantiateGenericType(const std::string& baseName, const std::vector<TypeId>& rawArgs, const SourceLoc& loc, const std::string& file);
     void drainPendingGenericInstantiations(HirModule& mod);
     void unifyTypeName(const AstTypeName& pattern, TypeId concrete, const std::unordered_set<std::string>& paramSet, std::unordered_map<std::string, TypeId>& inferred);
@@ -670,7 +674,7 @@ private:
     void collectAssignedFields(const AstExpr* expr, std::unordered_map<uint32_t, bool>& outAssigned, TypeId ownerType) const;
 
     int matchOverload(const std::vector<uint32_t>& candidates, const std::vector<AstCallArgView>& callArgs, const std::vector<TypeId>* precheckedArgTypes, uint32_t& outMatchedId, std::vector<uint32_t>& outEvalOrderParamIdx,
-                      const SourceLoc& callLoc, const std::string& funcDisplayName);
+                      const SourceLoc& callLoc, const std::string& funcDisplayName, const StructMeta* ownerMeta = nullptr);
     const InterfaceMethodSig* matchInterfaceMethodOverload(const std::vector<const InterfaceMethodSig*>& candidates, const std::vector<AstCallArgView>& callArgs, const SourceLoc& callLoc, const std::string& funcDisplayName);
     bool checkLiteralFitsType(const AstExpr& litExpr, TypeId targetType, uint64_t& outBits, std::string& outErr);
     int scoreLiteralSpecificity(const AstExpr& expr, TypeId candidateParamType) const;
@@ -743,6 +747,7 @@ private:
     std::vector<PendingGenericFuncBody> m_pendingGenericFuncBodies;
     bool m_inGenericInstantiation = false;
     std::unordered_map<TypeId, TypeId> m_autoBoxedClasses;
+    std::unordered_map<std::string, TypeId> m_boundInterfaceCache;
     std::unordered_map<std::string, AnnotationClassMeta> m_annotationClasses;
     std::unordered_map<std::string, std::vector<uint32_t>> m_extFuncs;
     std::unordered_map<std::string, std::vector<ExtensionPropMeta>> m_extProps;

@@ -102,6 +102,9 @@ TypeId TypeTable::internArray(TypeId elemType, uint32_t len) {
         return it->second;
     }
 
+    TypeId canonElem = canonicalOf(elemType);
+    TypeId canonArrId = (canonElem != elemType) ? internArray(canonElem, len) : INVALID_TYPE_ID;
+
     const TypeInfo& elemInfo = get(elemType);
     uint32_t elemSize = (elemInfo.size > 0u) ? elemInfo.size : 1u;
     uint32_t elemAlign = (elemInfo.align > 0u) ? elemInfo.align : 1u;
@@ -114,6 +117,7 @@ TypeId TypeTable::internArray(TypeId elemType, uint32_t len) {
     ti.mangleName = ti.name;
     ti.typeHash = computeTypeHash(ti.name);
     ti.elemType = elemType;
+    ti.canonicalTypeId = canonArrId;
     ti.arrayLen = len;
     ti.elemStride = elemSize;
     ti.size = elemSize * len;
@@ -145,6 +149,9 @@ TypeId TypeTable::internRawArray(TypeId elemType) {
         return it->second;
     }
 
+    TypeId canonElem = canonicalOf(elemType);
+    TypeId canonRawId = (canonElem != elemType) ? internRawArray(canonElem) : INVALID_TYPE_ID;
+
     const TypeInfo& elemInfo = get(elemType);
     uint32_t elemSize = (elemInfo.kind == TypeKind::Unit) ? 0u : ((elemInfo.size > 0u) ? elemInfo.size : 1u);
     uint32_t elemAlign = (elemInfo.align > 8u) ? elemInfo.align : 8u;
@@ -157,6 +164,7 @@ TypeId TypeTable::internRawArray(TypeId elemType) {
     ti.mangleName = "RawArray$" + elemInfo.mangleName;
     ti.typeHash = computeTypeHash("rawarray:" + elemInfo.mangleName);
     ti.elemType = elemType;
+    ti.canonicalTypeId = canonRawId;
     ti.elemStride = elemSize;
     ti.size = 8u;
     ti.align = 8u;
@@ -221,15 +229,21 @@ TypeId TypeTable::internNullable(TypeId elemType) {
         return it->second;
     }
 
+    bool elemIsRef = isReference(elemType);
+    TypeId canonElem = canonicalOf(elemType);
+    TypeId canonNullId = (!elemIsRef && canonElem != elemType) ? internNullable(canonElem) : INVALID_TYPE_ID;
+    const TypeInfo& innerAfter = get(elemType);
+
     TypeId id = static_cast<TypeId>(m_types.size());
     TypeInfo ti;
     ti.id = id;
     ti.kind = TypeKind::Nullable;
-    ti.name = inner.name + "?";
-    ti.mangleName = inner.mangleName + "?";
-    ti.typeHash = inner.typeHash;
+    ti.name = innerAfter.name + "?";
+    ti.mangleName = innerAfter.mangleName + "?";
+    ti.typeHash = innerAfter.typeHash;
     ti.elemType = elemType;
-    if (isReference(elemType)) {
+    ti.canonicalTypeId = canonNullId;
+    if (elemIsRef) {
         ti.isNullableValue = false;
         ti.size = 8u;
         ti.align = 8u;
@@ -238,20 +252,20 @@ TypeId TypeTable::internNullable(TypeId elemType) {
         ti.refOffsets.push_back(0u);
     } else {
         ti.isNullableValue = true;
-        if (inner.kind == TypeKind::Unit) {
+        if (innerAfter.kind == TypeKind::Unit) {
             ti.nullableHasOffset = 0u;
             ti.size = 1u;
             ti.align = 1u;
             ti.hasRefs = false;
             ti.hasConditionalRefs = false;
         } else {
-            uint32_t innerSize = (inner.size > 0u) ? inner.size : 1u;
-            uint32_t innerAlign = (inner.align > 0u) ? inner.align : 1u;
+            uint32_t innerSize = (innerAfter.size > 0u) ? innerAfter.size : 1u;
+            uint32_t innerAlign = (innerAfter.align > 0u) ? innerAfter.align : 1u;
             ti.nullableHasOffset = innerSize;
             ti.align = innerAlign;
             ti.size = alignUpU32(innerSize + 1u, innerAlign);
-            ti.hasRefs = inner.hasRefs;
-            ti.hasConditionalRefs = inner.hasRefs;
+            ti.hasRefs = innerAfter.hasRefs;
+            ti.hasConditionalRefs = innerAfter.hasRefs;
         }
     }
     m_types.push_back(std::move(ti));
@@ -654,6 +668,13 @@ TypeId TypeTable::reserveInterface(const std::string& displayName, const std::st
     return id;
 }
 
+void TypeTable::markIntersectionBound(TypeId typeId) {
+    if (typeId == INVALID_TYPE_ID || typeId >= m_types.size()) {
+        return;
+    }
+    m_types[typeId].isIntersectionBound = true;
+}
+
 void TypeTable::setTypeInterfaces(TypeId typeId, std::vector<TypeId> interfaces) {
     if (typeId == INVALID_TYPE_ID || typeId >= m_types.size()) {
         return;
@@ -911,6 +932,17 @@ bool TypeTable::isSubtype(TypeId sub, TypeId sup) const {
         return true;
     }
     if ((subInfo.kind == TypeKind::Class || subInfo.kind == TypeKind::Interface) && supInfo.kind == TypeKind::Interface) {
+        if (supInfo.isIntersectionBound) {
+            if (supInfo.implementedInterfaces.empty()) {
+                return true;
+            }
+            for (TypeId reqIface : supInfo.implementedInterfaces) {
+                if (!isSubtype(sub, reqIface)) {
+                    return false;
+                }
+            }
+            return true;
+        }
         for (TypeId iid : subInfo.implementedInterfaces) {
             if (iid == sup) {
                 return true;

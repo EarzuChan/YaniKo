@@ -262,6 +262,18 @@ std::unique_ptr<HirExpr> TypeChecker::buildCapturedStorageReadExpr(const Capture
 }
 
 std::unique_ptr<HirExpr> TypeChecker::buildLocalValueReadExpr(const std::string& name, const LocalBinding& lb, size_t originScopeIdx, const SourceLoc& loc) {
+    if (lb.isInlinedFuncParam && !lb.isCrossinlineFuncParam) {
+        for (const auto& cb : m_state.captureBarriers) {
+            if (cb.scopeDepth <= originScopeIdx) {
+                continue;
+            }
+            bool isInlLam = (cb.kind == CaptureBarrierKind::Lambda && cb.ctxIndex < m_state.activeLambdas.size() && m_state.activeLambdas[cb.ctxIndex].isInlineLambda && !m_state.activeLambdas[cb.ctxIndex].isCrossinline);
+            if (!isInlLam) {
+                diagError(m_currentFile, loc, "cannot capture inline parameter '" + name + "' in a non-inline closure or local declaration; mark it 'crossinline' or 'noinline'");
+                break;
+            }
+        }
+    }
     if (lb.isDelegated && lb.delegateGetFuncId != INVALID_LIR_ID) {
         LocalBinding delStorageLb;
         delStorageLb.id = lb.delegateLocalId;
@@ -1598,12 +1610,16 @@ TypeChecker::OperatorMatch TypeChecker::lookupOperatorMethod(TypeId recvType, co
                     if (sig.isMutating && !allowMutating) {
                         continue;
                     }
-                    if (sig.paramTypes.size() != 1u + argTypes.size()) {
+                    std::vector<TypeId> effParams = sig.paramTypes;
+                    if (auto lpit = sit->second.logicalMethodParamTypes.find(mid); lpit != sit->second.logicalMethodParamTypes.end()) {
+                        effParams = lpit->second;
+                    }
+                    if (effParams.size() != 1u + argTypes.size()) {
                         continue;
                     }
                     bool ok = true;
                     for (size_t ai = 0; ai < argTypes.size(); ++ai) {
-                        if (m_types.isValid(argTypes[ai]) && !m_types.isSubtype(argTypes[ai], sig.paramTypes[1u + ai])) {
+                        if (m_types.isValid(argTypes[ai]) && !m_types.isSubtype(argTypes[ai], effParams[1u + ai])) {
                             ok = false;
                             break;
                         }
@@ -1613,12 +1629,16 @@ TypeChecker::OperatorMatch TypeChecker::lookupOperatorMethod(TypeId recvType, co
                             checkFunction(mid, *m_hirMod);
                         }
                         const auto& csig = m_funcSigs[mid];
+                        TypeId effRet = csig.returnType;
+                        if (auto lrit = sit->second.logicalMethodRetTypes.find(mid); lrit != sit->second.logicalMethodRetTypes.end() && m_types.isValid(lrit->second)) {
+                            effRet = lrit->second;
+                        }
                         res.found = true;
                         res.isVirtual = false;
                         res.funcId = mid;
-                        res.returnType = csig.returnType;
+                        res.returnType = effRet;
                         res.isMutating = csig.isMutating;
-                        res.paramTypes = csig.paramTypes;
+                        res.paramTypes = std::move(effParams);
                         res.paramNames = csig.paramNames;
                         res.paramDefaults = csig.paramDefaults;
                         return res;
@@ -1725,19 +1745,27 @@ TypeChecker::OperatorMatch TypeChecker::lookupInfixMethod(TypeId recvType, const
                     if (!sig.isInfix || sig.paramTypes.size() != 2u) {
                         continue;
                     }
-                    if (m_types.isValid(rhsType) && !m_types.isSubtype(rhsType, sig.paramTypes[1])) {
+                    std::vector<TypeId> effParams = sig.paramTypes;
+                    if (auto lpit = sit->second.logicalMethodParamTypes.find(mid); lpit != sit->second.logicalMethodParamTypes.end() && lpit->second.size() == 2u) {
+                        effParams = lpit->second;
+                    }
+                    if (m_types.isValid(rhsType) && !m_types.isSubtype(rhsType, effParams[1])) {
                         continue;
                     }
                     if (!m_funcChecked[mid] && sig.astDecl != nullptr) {
                         checkFunction(mid, *m_hirMod);
                     }
                     const auto& csig = m_funcSigs[mid];
+                    TypeId effRet = csig.returnType;
+                    if (auto lrit = sit->second.logicalMethodRetTypes.find(mid); lrit != sit->second.logicalMethodRetTypes.end() && m_types.isValid(lrit->second)) {
+                        effRet = lrit->second;
+                    }
                     res.found = true;
                     res.isVirtual = false;
                     res.funcId = mid;
-                    res.returnType = csig.returnType;
+                    res.returnType = effRet;
                     res.isMutating = csig.isMutating;
-                    res.paramTypes = csig.paramTypes;
+                    res.paramTypes = std::move(effParams);
                     res.paramNames = csig.paramNames;
                     res.paramDefaults = csig.paramDefaults;
                     return res;
@@ -8109,12 +8137,17 @@ void TypeChecker::checkFunction(uint32_t funcId, HirModule& mod) {
         paramStart = 1;
     }
 
+    const bool funcIsInline = m_funcSigs[funcId].isInline;
     for (size_t pi = 0; pi < astFunc.params.size(); ++pi) {
         LocalBinding lb;
         lb.id = m_state.nextLocalId++;
         lb.isParam = true;
         lb.isVal = true;
         lb.type = initialParamTypes[paramStart + pi];
+        if (funcIsInline && !astFunc.params[pi].isNoinline && m_types.isValid(lb.type) && m_types.get(m_types.unwrapNullable(lb.type)).kind == TypeKind::Function) {
+            lb.isInlinedFuncParam = true;
+            lb.isCrossinlineFuncParam = astFunc.params[pi].isCrossinline;
+        }
         declareLocal(astFunc.params[pi].name, lb, astFunc.params[pi].loc);
     }
 

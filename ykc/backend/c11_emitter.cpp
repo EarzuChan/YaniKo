@@ -1240,6 +1240,9 @@ C11EmitOutput emitC11(const LirModule& mod) {
                 case LirOp::Copy:
                     if (mod.types.isReference(fn.locals[inst.dst].type) && mod.types.isReference(fn.locals[inst.lhs].type) && cTypeName(mod.types, fn.locals[inst.dst].type) != cTypeName(mod.types, fn.locals[inst.lhs].type)) {
                         out << "    " << localValExpr(inst.dst) << " = (" << cTypeName(mod.types, fn.locals[inst.dst].type) << ")(" << localValExpr(inst.lhs) << ");\n";
+                    } else if (mod.types.isAggregate(fn.locals[inst.dst].type) && mod.types.isAggregate(fn.locals[inst.lhs].type) && cTypeName(mod.types, fn.locals[inst.dst].type) != cTypeName(mod.types, fn.locals[inst.lhs].type) &&
+                               mod.types.sizeOf(fn.locals[inst.dst].type) == mod.types.sizeOf(fn.locals[inst.lhs].type)) {
+                        out << "    memcpy(&" << localValExpr(inst.dst) << ", &" << localValExpr(inst.lhs) << ", sizeof(" << localValExpr(inst.dst) << "));\n";
                     } else {
                         out << "    " << localValExpr(inst.dst) << " = " << localValExpr(inst.lhs) << ";\n";
                     }
@@ -1578,8 +1581,11 @@ C11EmitOutput emitC11(const LirModule& mod) {
                     out << "    " << localPtrExpr(inst.lhs) << "->data[" << localValExpr(inst.rhs) << "] = " << localValExpr(inst.args[0]) << ";\n";
                     break;
                 case LirOp::RawArrayNew:
+                    if (totalRootSlots > 0) {
+                        emitSyncRoots();
+                    }
                     out << "    ykc_frame.line = " << static_cast<int32_t>(useLine) << ";\n";
-                    out << "    ykc_l" << inst.dst << " = yk_raw_array_new(ykc_sp, &ykc_raw_arr_td_" << inst.type << ", " << localValExpr(inst.lhs) << ");\n";
+                    out << "    ykc_l" << inst.dst << " = yk_raw_array_new(ykc_sp, &ykc_raw_arr_td_" << mod.types.canonicalOf(inst.type) << ", " << localValExpr(inst.lhs) << ");\n";
                     break;
                 case LirOp::RawArrayLen:
                     out << "    ykc_l" << inst.dst << " = yk_raw_array_len(" << localValExpr(inst.lhs) << ");\n";
@@ -1644,16 +1650,29 @@ C11EmitOutput emitC11(const LirModule& mod) {
                     }
                     out << "    ykc_frame.line = " << static_cast<int32_t>(useLine) << ";\n";
                     out << "    ";
+                    const auto& calleeFn = mod.functions[inst.targetId];
                     if (inst.dst != INVALID_LIR_ID) {
                         out << "ykc_l" << inst.dst << " = ";
+                        TypeId dstT = fn.locals[inst.dst].type;
+                        if (mod.types.isReference(dstT) && mod.types.isReference(calleeFn.returnType) && cTypeName(mod.types, dstT) != cTypeName(mod.types, calleeFn.returnType)) {
+                            out << "(" << cTypeName(mod.types, dstT) << ")";
+                        }
                     }
                     out << funcSymbols[inst.targetId] << "(ykc_sp";
-                    const auto& calleeFn = mod.functions[inst.targetId];
                     for (size_t ai = 0; ai < inst.args.size(); ++ai) {
+                        TypeId argT = fn.locals[inst.args[ai]].type;
                         if (isCByPtrParam(mod.types, calleeFn, ai)) {
-                            out << ", " << localPtrExpr(inst.args[ai]);
+                            out << ", ";
+                            if (ai < calleeFn.paramTypes.size() && cTypeName(mod.types, argT) != cTypeName(mod.types, calleeFn.paramTypes[ai])) {
+                                out << "(" << cParamTypeDecl(mod.types, calleeFn, ai) << ")";
+                            }
+                            out << localPtrExpr(inst.args[ai]);
                         } else {
-                            out << ", " << localValExpr(inst.args[ai]);
+                            out << ", ";
+                            if (ai < calleeFn.paramTypes.size() && mod.types.isReference(argT) && mod.types.isReference(calleeFn.paramTypes[ai]) && cTypeName(mod.types, argT) != cTypeName(mod.types, calleeFn.paramTypes[ai])) {
+                                out << "(" << cTypeName(mod.types, calleeFn.paramTypes[ai]) << ")";
+                            }
+                            out << localValExpr(inst.args[ai]);
                         }
                     }
                     out << ");\n";
@@ -1678,7 +1697,7 @@ C11EmitOutput emitC11(const LirModule& mod) {
                         out << "    ykc_frame.line = " << static_cast<int32_t>(useLine) << ";\n";
                         const char* fnName = (inst.immSubKind == 1u) ? "yk_check_cast_nullable" : "yk_check_cast";
                         out << "    ykc_l" << inst.dst << " = (" << dstC << ")" << fnName << "(ykc_sp, (void*)" << localValExpr(inst.lhs) << ", 0x" << std::hex << targetInfo.typeHash << std::dec << "ULL, \""
-                            << escapeCString(targetInfo.name) << "\");\n";
+                            << escapeCString(mod.types.runtimeNameOf(inst.type)) << "\");\n";
                     }
                     break;
                 }

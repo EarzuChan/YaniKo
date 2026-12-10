@@ -1202,4 +1202,26 @@ fun bad(): Result<Int, Int> {
 }
 )",
                    "Result<U, String>");
+
+    // 9. 共享引用泛型字段左值写入错误引用类型必须编译报错（严禁擦除为 AnyRef 放行）
+    expectFailWith(R"(
+class Other(val n: Int)
+class Holder<T>(var v: T)
+fun main() {
+    val h = Holder<String>("ok")
+    h.v = Other(1)
+}
+)",
+                   "type mismatch");
+
+    // 10. 未标 noinline 的 inline 函数类型参数不得作为普通函数值返回或泄漏，未标 crossinline 不得跨非内联闭包捕获
+    expectFailWith(R"(
+inline fun leak(f: () -> Unit): () -> Unit = f
+)",
+                   "illegal usage of inline parameter");
+
+    expectFailWith(R"(
+inline fun badCap(f: () -> Unit): () -> Unit = { f() }
+)",
+                   "crossinline");
 }

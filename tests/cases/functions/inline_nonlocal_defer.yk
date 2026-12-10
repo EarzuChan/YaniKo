@@ -21,6 +21,54 @@ inline fun withCrossAndNo(crossinline cb: () -> Int, noinline fn: (Int) -> Int):
     return b
 }
 
+inline fun innerForward(g: () -> Unit) {
+    defer { println("inner_fwd_defer") }
+    g()
+}
+
+inline fun outerForward(f: () -> Unit) {
+    defer { println("outer_fwd_defer") }
+    innerForward(f)
+}
+
+fun testForwardedNonLocalReturn(): Int {
+    outerForward {
+        return 77
+    }
+    return -1
+}
+
+inline fun clampNonNeg(x: Int): Int {
+    innerForward {
+        if (x < 0) {
+            return 0
+        }
+    }
+    return x * 10
+}
+
+struct StepVal(var v: Int) {
+    mutating inline fun updateWith(f: (Int) -> Int) {
+        v = f(v)
+    }
+
+    mutating inline fun bumpThenRun(delta: Int, action: (Int) -> Unit) {
+        v += delta
+        action(v)
+    }
+}
+
+fun testMutatingInlineWritebackOnNonLocalReturn(arr: BoxStepArr): Int {
+    arr.items[0].bumpThenRun(50) { cur ->
+        if (cur > 0) {
+            return 999
+        }
+    }
+    return 0
+}
+
+class BoxStepArr(var items: InlineArray<StepVal, 1>)
+
 fun testNonLocalReturnAndDefer(): Int {
     defer { println("host_defer") }
     var sum = 0
@@ -54,4 +102,14 @@ fun main() {
     println("r3=" + r3.toString())
     val r4 = withCrossAndNo({ 7 }, { x -> x * 3 })
     println("r4=" + r4.toString())
+    val r5 = testForwardedNonLocalReturn()
+    println("r5=" + r5.toString())
+    val c1 = clampNonNeg(-4)
+    val c2 = clampNonNeg(6)
+    println("clamp=" + c1.toString() + "," + c2.toString())
+    var sv = StepVal(5)
+    sv.updateWith { x -> x * 4 }
+    val holder = BoxStepArr(inlineArrayOf(sv))
+    val r6 = testMutatingInlineWritebackOnNonLocalReturn(holder)
+    println("mut=" + sv.v.toString() + "," + holder.items[0].v.toString() + "," + r6.toString())
 }
