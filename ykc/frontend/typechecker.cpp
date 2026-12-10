@@ -585,10 +585,24 @@ void preScanStmt(const AstStmt* stmt, PreScanContext& ctx) {
         preScanExpr(stmt->value.get(), ctx);
         break;
     case AstStmt::Kind::While:
-    case AstStmt::Kind::DoWhile:
         ctx.pushScope();
         preScanExpr(stmt->cond.get(), ctx);
         preScanExpr(stmt->body.get(), ctx);
+        ctx.popScope();
+        break;
+    case AstStmt::Kind::DoWhile:
+        ctx.pushScope();
+        if (stmt->body) {
+            if (stmt->body->kind == AstExpr::Kind::Block) {
+                for (const auto& bs : stmt->body->stmts) {
+                    preScanStmt(bs.get(), ctx);
+                }
+                preScanExpr(stmt->body->tailExpr.get(), ctx);
+            } else {
+                preScanExpr(stmt->body.get(), ctx);
+            }
+        }
+        preScanExpr(stmt->cond.get(), ctx);
         ctx.popScope();
         break;
     case AstStmt::Kind::For:
@@ -607,6 +621,8 @@ void preScanStmt(const AstStmt* stmt, PreScanContext& ctx) {
         ctx.popScope();
         break;
     case AstStmt::Kind::Defer:
+        preScanExpr(stmt->body.get(), ctx);
+        break;
     case AstStmt::Kind::Expr:
         preScanExpr(stmt->expr.get(), ctx);
         break;
@@ -908,6 +924,14 @@ uint32_t TypeChecker::parseAlignAnnotation(const std::vector<AstAnnotation>& ann
     return alignVal;
 }
 
+void TypeChecker::rejectAlignAnnotation(const std::vector<AstAnnotation>& anns, const std::string& file) {
+    for (const auto& ann : anns) {
+        if (ann.name == "Align") {
+            diagError(file, ann.loc, "@Align is only allowed on 'struct' declarations, storage fields, or top-level variables");
+        }
+    }
+}
+
 bool TypeChecker::evalConstExpr(const AstExpr& expr, TypeId expectedType, ConstVal& out, const std::string& file) {
     switch (expr.kind) {
     case AstExpr::Kind::IntLit: {
@@ -1133,7 +1157,6 @@ TypeId TypeChecker::resolveTypeName(const AstTypeName& tn, const std::string& fi
             return base;
         }
         if (m_types.isNullable(base)) {
-            diagError(file, tn.loc, "double nullable type '??' is not allowed");
             return base;
         }
         if (base == m_types.nothingType()) {
@@ -1944,6 +1967,7 @@ void TypeChecker::reserveAllTypes(const AstTypeDecl& decl, const std::string& fi
 
     TypeId tid = INVALID_TYPE_ID;
     if (decl.kind == AstTypeDeclKind::Interface) {
+        rejectAlignAnnotation(decl.annotations, file);
         tid = m_types.reserveInterface(displayName, mangleName, decl.isSealed, decl.isFunInterface, isLocal);
         InterfaceMeta im;
         im.typeId = tid;
@@ -1962,6 +1986,7 @@ void TypeChecker::reserveAllTypes(const AstTypeDecl& decl, const std::string& fi
             uint32_t explicitAlign = parseAlignAnnotation(decl.annotations, file);
             tid = m_types.reserveStruct(displayName, decl.isData, explicitAlign, mangleName);
         } else if (isEnum) {
+            rejectAlignAnnotation(decl.annotations, file);
             if (decl.isData || decl.isSealed || decl.isFunInterface) {
                 diagError(file, decl.loc, "'enum' cannot have modifier 'data', 'sealed', or 'fun'");
             }
@@ -1974,6 +1999,7 @@ void TypeChecker::reserveAllTypes(const AstTypeDecl& decl, const std::string& fi
             }
             tid = m_types.reserveEnum(displayName, mangleName, hasPayloadEnum, isLocal);
         } else {
+            rejectAlignAnnotation(decl.annotations, file);
             tid = m_types.reserveClass(displayName, mangleName, decl.isData, isObj, isComp, decl.isAnonymous, isLocal);
         }
         StructMeta meta;
@@ -2129,6 +2155,7 @@ void TypeChecker::resolveSupertypesAndCheckInterfaces(HirModule& mod) {
         const std::string& mangleName = m_types.get(iid).mangleName;
 
         for (const auto& f : ast.bodyFields) {
+            rejectAlignAnnotation(f.annotations, im.sourceFile);
             if (f.initExpr != nullptr) {
                 diagError(im.sourceFile, f.loc, "interface property '" + f.name + "' cannot have an initializer");
             }
@@ -2152,6 +2179,7 @@ void TypeChecker::resolveSupertypesAndCheckInterfaces(HirModule& mod) {
         }
 
         for (const auto& m : ast.methods) {
+            rejectAlignAnnotation(m.annotations, im.sourceFile);
             if (m.body != nullptr) {
                 diagError(im.sourceFile, m.loc, "interface default method implementations are not supported in M2 (requires M4)");
             }
@@ -2160,6 +2188,7 @@ void TypeChecker::resolveSupertypesAndCheckInterfaces(HirModule& mod) {
             ms.loc = m.loc;
             ms.declaringInterface = iid;
             for (const auto& p : m.params) {
+                rejectAlignAnnotation(p.annotations, im.sourceFile);
                 ms.paramNames.push_back(p.name);
                 ms.paramTypes.push_back(resolveTypeName(p.type, im.sourceFile));
             }
@@ -2289,6 +2318,7 @@ void TypeChecker::registerTypeMembers(TypeId tid, HirModule& mod) {
             std::unordered_map<std::string, bool> seenVarField;
             for (size_t fi = 0; fi < av.params.size(); ++fi) {
                 const auto& vp = av.params[fi];
+                rejectAlignAnnotation(vp.annotations, file);
                 if (vp.hasValVar && !vp.isVal) {
                     diagError(file, vp.loc, "enum variant field '" + vp.name + "' must be immutable ('val')");
                 }
@@ -2369,6 +2399,7 @@ void TypeChecker::registerTypeMembers(TypeId tid, HirModule& mod) {
                 meta.propOrder.push_back(pp.name);
             }
         } else {
+            rejectAlignAnnotation(pp.annotations, file);
             meta.primaryParamIsField.push_back(false);
         }
     }
@@ -2445,6 +2476,8 @@ void TypeChecker::registerTypeMembers(TypeId tid, HirModule& mod) {
             uint32_t fAlign = parseAlignAnnotation(bf.annotations, file);
             fields.push_back(StructFieldInfo{bf.name, ft, 0u, fAlign, bf.isVal, false});
             pm.physicalFieldIndex = fidx;
+        } else {
+            rejectAlignAnnotation(bf.annotations, file);
         }
 
         meta.props.emplace(bf.name, std::move(pm));
@@ -2657,6 +2690,7 @@ void TypeChecker::registerTypeMembers(TypeId tid, HirModule& mod) {
             chf.isCtor = true;
             chf.ownerStructType = tid;
             for (size_t pi = 0; pi < sc.params.size(); ++pi) {
+                rejectAlignAnnotation(sc.params[pi].annotations, file);
                 TypeId pt = resolveTypeName(sc.params[pi].type, file);
                 csig.paramNames.push_back(sc.params[pi].name);
                 csig.paramTypes.push_back(pt);
@@ -2673,6 +2707,7 @@ void TypeChecker::registerTypeMembers(TypeId tid, HirModule& mod) {
 
     // 注册方法签名
     for (const auto& m : st.methods) {
+        rejectAlignAnnotation(m.annotations, file);
         for (const auto& ann : m.annotations) {
             if (ann.name == "Native") {
                 diagError(file, ann.loc, "@Native is not allowed on type methods");
@@ -2716,6 +2751,7 @@ void TypeChecker::registerTypeMembers(TypeId tid, HirModule& mod) {
         mhf.params.push_back(HirParam{0u, m.loc, "this", tid});
 
         for (size_t pi = 0; pi < m.params.size(); ++pi) {
+            rejectAlignAnnotation(m.params[pi].annotations, file);
             TypeId pt = resolveTypeName(m.params[pi].type, file);
             msig.paramNames.push_back(m.params[pi].name);
             msig.paramTypes.push_back(pt);
@@ -2823,6 +2859,11 @@ void TypeChecker::collectAndCheckTypes(HirModule& mod) {
         hg.isVal = g.isVal;
         hg.isConst = g.isConst;
         hg.isLateinit = g.isLateinit;
+        if (g.isConst) {
+            rejectAlignAnnotation(g.annotations, file);
+        } else {
+            hg.explicitAlign = parseAlignAnnotation(g.annotations, file);
+        }
         hg.name = g.name;
         hg.type = info.type;
         mod.globals.push_back(std::move(hg));
@@ -2883,6 +2924,7 @@ void TypeChecker::collectAndCheckTypes(HirModule& mod) {
         hf.isExprBody = f.isExprBody;
 
         // 解析 @Native("name") 注解
+        rejectAlignAnnotation(f.annotations, file);
         for (const auto& ann : f.annotations) {
             if (ann.name != "Native") {
                 continue;
@@ -2922,6 +2964,7 @@ void TypeChecker::collectAndCheckTypes(HirModule& mod) {
         };
 
         for (size_t pi = 0; pi < f.params.size(); ++pi) {
+            rejectAlignAnnotation(f.params[pi].annotations, file);
             TypeId pt = resolveTypeName(f.params[pi].type, file);
             if (sig.isNative && !isAllowedNativeType(pt, false)) {
                 diagError(file, f.params[pi].loc, "unsupported parameter type '" + m_types.nameOf(pt) + "' in @Native function");
@@ -3448,7 +3491,7 @@ void TypeChecker::synthesizeTypeSpecialMembers(StructMeta& meta, HirModule& mod)
         };
         auto isDynamicEqField = [&](TypeId ft) {
             TypeKind uk = m_types.get(m_types.unwrapNullable(ft)).kind;
-            return uk == TypeKind::AnyRef || uk == TypeKind::Interface;
+            return uk == TypeKind::AnyRef || uk == TypeKind::Interface || uk == TypeKind::Function;
         };
 
         if (meta.equalsFuncId == INVALID_LIR_ID) {
@@ -3835,7 +3878,7 @@ void TypeChecker::synthesizeTypeSpecialMembers(StructMeta& meta, HirModule& mod)
 
     // struct 与 data struct 按所有存储字段合成默认成员；data class 按主构造参数合成默认成员；普通 class 使用身份相等与身份哈希
     bool synthesizeEqHashToStr = (!isClass) || meta.isData;
-    size_t synthFieldCount = isClass ? meta.primaryParamCount : sInfo.fields.size();
+    size_t synthFieldCount = isClass ? meta.primaryParamCount : (sInfo.fields.size() >= meta.captures.size() ? sInfo.fields.size() - meta.captures.size() : sInfo.fields.size());
     HirExpr::Kind fieldAccKind = isClass ? HirExpr::Kind::ClassFieldAccess : HirExpr::Kind::FieldAccess;
 
     if (synthesizeEqHashToStr && meta.equalsFuncId == INVALID_LIR_ID) {
@@ -3872,7 +3915,7 @@ void TypeChecker::synthesizeTypeSpecialMembers(StructMeta& meta, HirModule& mod)
 
             auto eq = std::make_unique<HirExpr>();
             TypeKind fuk = m_types.get(m_types.unwrapNullable(fld.type)).kind;
-            if (fuk == TypeKind::AnyRef || fuk == TypeKind::Interface) {
+            if (fuk == TypeKind::AnyRef || fuk == TypeKind::Interface || fuk == TypeKind::Function) {
                 eq->kind = HirExpr::Kind::AnyEquals;
             } else {
                 eq->kind = HirExpr::Kind::Equals;
@@ -3981,7 +4024,7 @@ void TypeChecker::synthesizeTypeSpecialMembers(StructMeta& meta, HirModule& mod)
 
             auto fldHash = std::make_unique<HirExpr>();
             TypeKind fuk = m_types.get(m_types.unwrapNullable(fld.type)).kind;
-            if (fuk == TypeKind::AnyRef || fuk == TypeKind::Interface) {
+            if (fuk == TypeKind::AnyRef || fuk == TypeKind::Interface || fuk == TypeKind::Function) {
                 fldHash->kind = HirExpr::Kind::AnyHashCode;
             } else {
                 fldHash->kind = HirExpr::Kind::HashCode;
@@ -4055,7 +4098,7 @@ void TypeChecker::synthesizeTypeSpecialMembers(StructMeta& meta, HirModule& mod)
 
                 auto toStr = std::make_unique<HirExpr>();
                 TypeKind fuk = m_types.get(m_types.unwrapNullable(fld.type)).kind;
-                if (fuk == TypeKind::AnyRef || fuk == TypeKind::Interface) {
+                if (fuk == TypeKind::AnyRef || fuk == TypeKind::Interface || fuk == TypeKind::Function) {
                     toStr->kind = HirExpr::Kind::AnyToString;
                 } else {
                     toStr->kind = HirExpr::Kind::ToString;

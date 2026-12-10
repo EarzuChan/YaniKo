@@ -151,10 +151,7 @@ AstTypeName Parser::parseTypeName() {
         }
         if (match(TokenKind::Question)) {
             tn.isNullable = true;
-            if (check(TokenKind::Question)) {
-                m_diag.error(peek().loc, "double nullable type '??' is not allowed");
-                while (match(TokenKind::Question)) {
-                }
+            while (match(TokenKind::Question)) {
             }
         }
         return tn;
@@ -205,10 +202,7 @@ AstTypeName Parser::parseTypeName() {
     }
     if (match(TokenKind::Question)) {
         tn.isNullable = true;
-        if (check(TokenKind::Question)) {
-            m_diag.error(peek().loc, "double nullable type '??' is not allowed");
-            while (match(TokenKind::Question)) {
-            }
+        while (match(TokenKind::Question)) {
         }
     }
     return tn;

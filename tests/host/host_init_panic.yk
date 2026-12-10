@@ -1,0 +1,8 @@
+fun failInInit(): Int {
+    panic("aot-init-boom")
+    return 1
+}
+
+val badGlobal: Int = failInInit()
+
+fun probe(): Int = badGlobal + 10

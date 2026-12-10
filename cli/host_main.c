@@ -10,9 +10,24 @@
 #define YK_CLI_WORKER_STACK_BYTES (16u * 1024u * 1024u)
 
 #ifdef YK_HOST_WITH_VM
-static int read_entire_file(const char* path, uint8_t** out_data, size_t* out_size) {
-    FILE* fp = fopen(path, "rb");
-    if (fp == NULL) {
+static void wide_to_utf8_buf(const wchar_t* ws, char* buf, size_t cap) {
+    if (cap == 0u) {
+        return;
+    }
+    if (ws == NULL || ws[0] == L'\0') {
+        buf[0] = '\0';
+        return;
+    }
+    int n = WideCharToMultiByte(CP_UTF8, 0, ws, -1, buf, (int)cap, NULL, NULL);
+    if (n <= 0) {
+        buf[0] = '\0';
+    }
+    buf[cap - 1u] = '\0';
+}
+
+static int read_entire_file(const wchar_t* path, uint8_t** out_data, size_t* out_size) {
+    FILE* fp = NULL;
+    if (_wfopen_s(&fp, path, L"rb") != 0 || fp == NULL) {
         return 0;
     }
     if (fseek(fp, 0, SEEK_END) != 0) {
@@ -48,7 +63,7 @@ static int read_entire_file(const char* path, uint8_t** out_data, size_t* out_si
 extern const YkModuleDesc* const yk_aot_entry_module;
 #endif
 
-static int run_host_main(int argc, char** argv) {
+static int run_host_main(int argc, wchar_t** argv) {
 #ifdef YK_HOST_WITH_VM
     if (argc != 2) {
         fprintf(stderr, "Usage: yani-host <file.ykb>\n");
@@ -59,7 +74,9 @@ static int run_host_main(int argc, char** argv) {
     uint8_t* data = NULL;
     size_t size = 0;
     if (!read_entire_file(argv[1], &data, &size)) {
-        fprintf(stderr, "error: cannot read bytecode file '%s'\n", argv[1]);
+        char utf8_path[1024];
+        wide_to_utf8_buf(argv[1], utf8_path, sizeof(utf8_path));
+        fprintf(stderr, "error: cannot read bytecode file '%s'\n", utf8_path);
         return YK_HOST_EXIT_USAGE;
     }
 
@@ -151,7 +168,7 @@ static int run_host_main(int argc, char** argv) {
 
 typedef struct YkHostWorkerArgs {
     int argc;
-    char** argv;
+    wchar_t** argv;
     int exit_code;
 } YkHostWorkerArgs;
 
@@ -161,7 +178,7 @@ static DWORD WINAPI host_worker_proc(LPVOID param) {
     return 0;
 }
 
-int main(int argc, char** argv) {
+int wmain(int argc, wchar_t** argv) {
     YkHostWorkerArgs worker_args;
     worker_args.argc = argc;
     worker_args.argv = argv;

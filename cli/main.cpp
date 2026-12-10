@@ -30,6 +30,23 @@ struct ScopeTempDir {
     }
 };
 
+std::string wideToUtf8(const std::wstring& ws) {
+    if (ws.empty()) {
+        return "";
+    }
+    int n = WideCharToMultiByte(CP_UTF8, 0, ws.data(), static_cast<int>(ws.size()), nullptr, 0, nullptr, nullptr);
+    if (n <= 0) {
+        return "";
+    }
+    std::string out(static_cast<size_t>(n), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, ws.data(), static_cast<int>(ws.size()), out.data(), n, nullptr, nullptr);
+    return out;
+}
+
+std::string pathToUtf8(const std::filesystem::path& p) {
+    return wideToUtf8(p.wstring());
+}
+
 std::string sanitizeModuleName(const std::filesystem::path& p) {
     auto u8 = p.stem().u8string();
     std::string stem(reinterpret_cast<const char*>(u8.data()), u8.size());
@@ -50,7 +67,7 @@ std::string sanitizeModuleName(const std::filesystem::path& p) {
 bool readFileBytes(const std::filesystem::path& path, std::string& out, std::string& err) {
     std::ifstream ifs(path, std::ios::binary);
     if (!ifs) {
-        err = "cannot open file: " + path.string();
+        err = "cannot open file: " + pathToUtf8(path);
         return false;
     }
     std::ostringstream ss;
@@ -66,14 +83,14 @@ bool writeFileBytes(const std::filesystem::path& path, const void* data, size_t 
     }
     std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
     if (!ofs) {
-        err = "cannot write file: " + path.string();
+        err = "cannot write file: " + pathToUtf8(path);
         return false;
     }
     if (size > 0) {
         ofs.write(reinterpret_cast<const char*>(data), static_cast<std::streamsize>(size));
     }
     if (!ofs) {
-        err = "failed writing file: " + path.string();
+        err = "failed writing file: " + pathToUtf8(path);
         return false;
     }
     return true;
@@ -209,7 +226,7 @@ DWORD WINAPI vmWorkerProc(LPVOID param) {
 
 int cmdRunVm(const std::filesystem::path& filePath, const std::string& source) {
     std::string modName = sanitizeModuleName(filePath);
-    std::string fileStr = filePath.string();
+    std::string fileStr = pathToUtf8(filePath);
 
     YkCompileOptions opts{};
     opts.module_name = modName.c_str();
@@ -247,7 +264,7 @@ int cmdRunVm(const std::filesystem::path& filePath, const std::string& source) {
 
 int cmdRunAot(const std::filesystem::path& filePath, const std::string& source) {
     std::string modName = sanitizeModuleName(filePath);
-    std::string fileStr = filePath.string();
+    std::string fileStr = pathToUtf8(filePath);
 
     YkCompileOptions opts{};
     opts.module_name = modName.c_str();
@@ -341,31 +358,32 @@ int cmdRunAot(const std::filesystem::path& filePath, const std::string& source) 
     return runRes.exitCode;
 }
 
-int cmdRun(int argc, char** argv) {
+int cmdRun(int argc, wchar_t** argv) {
     bool isAot = false;
-    std::string fileArg;
+    std::wstring fileArgW;
     for (int i = 2; i < argc; ++i) {
-        std::string arg = argv[i];
+        std::wstring argW = argv[i];
+        std::string arg = wideToUtf8(argW);
         if (arg == "--aot") {
             isAot = true;
         } else if (!arg.empty() && arg[0] == '-') {
             std::cerr << "error: unknown flag '" << arg << "'\n";
             printUsage();
             return EXIT_USAGE_OR_IO;
-        } else if (fileArg.empty()) {
-            fileArg = arg;
+        } else if (fileArgW.empty()) {
+            fileArgW = std::move(argW);
         } else {
             printUsage();
             return EXIT_USAGE_OR_IO;
         }
     }
 
-    if (fileArg.empty()) {
+    if (fileArgW.empty()) {
         printUsage();
         return EXIT_USAGE_OR_IO;
     }
 
-    std::filesystem::path filePath(fileArg);
+    std::filesystem::path filePath(fileArgW);
     std::string source;
     std::string ioErr;
     if (!readFileBytes(filePath, source, ioErr)) {
@@ -379,15 +397,16 @@ int cmdRun(int argc, char** argv) {
     return cmdRunVm(filePath, source);
 }
 
-int cmdBuild(int argc, char** argv) {
+int cmdBuild(int argc, wchar_t** argv) {
     bool isAot = false;
     yk::cli::TargetArch arch = yk::cli::TargetArch::X64;
     yk::cli::CrtKind crt = yk::cli::CrtKind::Md;
     std::filesystem::path outDir = std::filesystem::current_path();
-    std::string fileArg;
+    std::wstring fileArgW;
 
     for (int i = 2; i < argc; ++i) {
-        std::string arg = argv[i];
+        std::wstring argW = argv[i];
+        std::string arg = wideToUtf8(argW);
         if (arg == "--aot") {
             isAot = true;
         } else if (arg == "--target") {
@@ -395,7 +414,7 @@ int cmdBuild(int argc, char** argv) {
                 printUsage();
                 return EXIT_USAGE_OR_IO;
             }
-            std::string val = argv[++i];
+            std::string val = wideToUtf8(argv[++i]);
             if (val == "x64") {
                 arch = yk::cli::TargetArch::X64;
             } else if (val == "arm64") {
@@ -409,7 +428,7 @@ int cmdBuild(int argc, char** argv) {
                 printUsage();
                 return EXIT_USAGE_OR_IO;
             }
-            std::string val = argv[++i];
+            std::string val = wideToUtf8(argv[++i]);
             for (char& ch : val) {
                 ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
             }
@@ -426,25 +445,25 @@ int cmdBuild(int argc, char** argv) {
                 printUsage();
                 return EXIT_USAGE_OR_IO;
             }
-            outDir = argv[++i];
+            outDir = std::filesystem::path(argv[++i]);
         } else if (!arg.empty() && arg[0] == '-') {
             std::cerr << "error: unknown flag '" << arg << "'\n";
             printUsage();
             return EXIT_USAGE_OR_IO;
-        } else if (fileArg.empty()) {
-            fileArg = arg;
+        } else if (fileArgW.empty()) {
+            fileArgW = std::move(argW);
         } else {
             printUsage();
             return EXIT_USAGE_OR_IO;
         }
     }
 
-    if (fileArg.empty()) {
+    if (fileArgW.empty()) {
         printUsage();
         return EXIT_USAGE_OR_IO;
     }
 
-    std::filesystem::path filePath(fileArg);
+    std::filesystem::path filePath(fileArgW);
     std::string source;
     std::string err;
     if (!readFileBytes(filePath, source, err)) {
@@ -453,7 +472,7 @@ int cmdBuild(int argc, char** argv) {
     }
 
     std::string modName = sanitizeModuleName(filePath);
-    std::string fileStr = filePath.string();
+    std::string fileStr = pathToUtf8(filePath);
 
     YkCompileOptions opts{};
     opts.module_name = modName.c_str();
@@ -479,14 +498,14 @@ int cmdBuild(int argc, char** argv) {
     std::vector<uint8_t> bytes(outData, outData + outSize);
     yk_compile_result_destroy(res);
 
-    std::string baseStem = filePath.stem().string();
+    std::wstring baseStem = filePath.stem().wstring();
     if (!isAot) {
-        std::filesystem::path ykbPath = outDir / (baseStem + ".ykb");
+        std::filesystem::path ykbPath = outDir / (baseStem + L".ykb");
         if (!writeFileBytes(ykbPath, bytes.data(), bytes.size(), err)) {
             std::cerr << "error: " << err << "\n";
             return EXIT_USAGE_OR_IO;
         }
-        std::cout << "Built " << ykbPath.string() << "\n";
+        std::cout << "Built " << pathToUtf8(ykbPath) << "\n";
         return 0;
     }
 
@@ -502,8 +521,8 @@ int cmdBuild(int argc, char** argv) {
         return EXIT_USAGE_OR_IO;
     }
 
-    std::filesystem::path cPath = outDir / (baseStem + ".c");
-    std::filesystem::path libPath = outDir / (baseStem + ".lib");
+    std::filesystem::path cPath = outDir / (baseStem + L".c");
+    std::filesystem::path libPath = outDir / (baseStem + L".lib");
     if (!writeFileBytes(cPath, bytes.data(), bytes.size(), err)) {
         std::cerr << "error: " << err << "\n";
         return EXIT_USAGE_OR_IO;
@@ -520,19 +539,20 @@ int cmdBuild(int argc, char** argv) {
     std::error_code ec;
     std::filesystem::remove(objPath, ec);
 
-    std::cout << "Built " << cPath.string() << " and " << libPath.string() << "\n";
+    std::cout << "Built " << pathToUtf8(cPath) << " and " << pathToUtf8(libPath) << "\n";
     return 0;
 }
 
 } // namespace
 
-int main(int argc, char** argv) {
+int wmain(int argc, wchar_t** argv) {
+    SetConsoleOutputCP(CP_UTF8);
     if (argc < 2) {
         printUsage();
         return EXIT_USAGE_OR_IO;
     }
 
-    std::string cmd = argv[1];
+    std::string cmd = wideToUtf8(argv[1]);
     if (cmd == "--help" || cmd == "-h") {
         printUsage();
         return 0;

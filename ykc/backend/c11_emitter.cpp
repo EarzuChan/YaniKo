@@ -123,11 +123,20 @@ std::string cTypeName(const TypeTable& types, TypeId id) {
     case TypeKind::Nullable:
         return ti.isNullableValue ? cAggregateTag(types, id) : cTypeName(types, ti.elemType);
     case TypeKind::Unit:
+        return "uint8_t";
     case TypeKind::Nothing:
     case TypeKind::Invalid:
         return "void";
     }
     return "void";
+}
+
+std::string cReturnTypeName(const TypeTable& types, TypeId id) {
+    TypeKind k = types.get(id).kind;
+    if (k == TypeKind::Unit || k == TypeKind::Nothing || k == TypeKind::Invalid) {
+        return "void";
+    }
+    return cTypeName(types, id);
 }
 
 std::string cTypeSuffix(const TypeTable& types, TypeId id) {
@@ -165,7 +174,7 @@ std::string cTypeSuffix(const TypeTable& types, TypeId id) {
 
 bool isValueStorageType(const TypeTable& types, TypeId id) {
     TypeKind k = types.get(id).kind;
-    return k != TypeKind::Invalid && k != TypeKind::Unit && k != TypeKind::Nothing;
+    return k != TypeKind::Invalid && k != TypeKind::Nothing;
 }
 
 void emitLineDirective(std::ostringstream& out, uint32_t line, const std::string& escapedFile) {
@@ -474,10 +483,14 @@ C11EmitOutput emitC11(const LirModule& mod) {
     if (!mod.globals.empty()) {
         out << "typedef struct YkGlobals_" << sanitizeIdent(mod.moduleName) << " {\n";
         for (const auto& g : mod.globals) {
+            out << "    ";
+            if (g.explicitAlign > 1u) {
+                out << "_Alignas(" << g.explicitAlign << ") ";
+            }
             if (!isValueStorageType(mod.types, g.type)) {
-                out << "    uint8_t g_" << g.id << ";\n";
+                out << "uint8_t g_" << g.id << ";\n";
             } else {
-                out << "    " << cTypeName(mod.types, g.type) << " g_" << g.id << ";\n";
+                out << cTypeName(mod.types, g.type) << " g_" << g.id << ";\n";
             }
         }
         out << "} YkGlobals_" << sanitizeIdent(mod.moduleName) << ";\n\n";
@@ -489,7 +502,7 @@ C11EmitOutput emitC11(const LirModule& mod) {
     // 前置声明全部生成函数与虚表包装函数
     for (size_t fi = 0; fi < mod.functions.size(); ++fi) {
         const auto& fn = mod.functions[fi];
-        out << "static inline " << cTypeName(mod.types, fn.returnType) << " " << funcSymbols[fi] << "(YkSpace* ykc_sp";
+        out << "static inline " << cReturnTypeName(mod.types, fn.returnType) << " " << funcSymbols[fi] << "(YkSpace* ykc_sp";
         for (size_t pi = 0; pi < fn.paramTypes.size(); ++pi) {
             std::string pt = cTypeName(mod.types, fn.paramTypes[pi]);
             if (pi == 0 && fn.firstParamIsMutatingRef) {
@@ -565,7 +578,7 @@ C11EmitOutput emitC11(const LirModule& mod) {
         return "&ykc_td_" + std::to_string(tid);
     };
 
-    out << "static const YkTypeDesc ykc_td_ref_slot = { 0ULL, \"AnyRef\", YK_TYPE_ANYREF, (uint32_t)sizeof(void*), (uint32_t)_Alignof(void*), 0u, NULL, 0u, 0u, NULL, 0u, NULL, NULL, 0u, NULL, 0u, 0u, 0u, NULL, 0u, NULL };\n\n";
+    out << "static const YkTypeDesc ykc_td_ref_slot = { 0ULL, \"AnyRef\", YK_TYPE_ANYREF, (uint32_t)sizeof(void*), (uint32_t)_Alignof(void*), 0u, NULL, 0u, 0u, 0u, NULL, 0u, NULL, NULL, 0u, NULL, 0u, 0u, 0u, NULL, 0u, NULL };\n\n";
 
     for (TypeId tid : topoOrder) {
         if (!needsValueTd[tid]) {
@@ -644,8 +657,8 @@ C11EmitOutput emitC11(const LirModule& mod) {
         out << "static const YkTypeDesc ykc_td_" << tid << " = { "
             << "0x" << std::hex << ti.typeHash << std::dec << "ULL, "
             << "\"" << escapeCString(ti.name) << "\", " << rtKind << ", " << ti.size << "u, " << ti.align << "u, " << ti.refOffsets.size() << "u, " << (!ti.refOffsets.empty() ? ("ykc_val_refs_" + std::to_string(tid)) : "NULL") << ", "
-            << "0u, 0u, NULL, 0u, NULL, NULL, " << ti.subFields.size() << "u, " << (!ti.subFields.empty() ? ("ykc_val_subs_" + std::to_string(tid)) : "NULL") << ", " << ti.nullableHasOffset << "u, " << ti.elemStride << "u, " << ti.arrayLen
-            << "u, " << elemTdExpr << ", " << (ti.kind == TypeKind::Enum && ti.isPayloadEnum ? ti.enumVariants.size() : 0u) << "u, "
+            << "0u, 0u, 0u, NULL, 0u, NULL, NULL, " << ti.subFields.size() << "u, " << (!ti.subFields.empty() ? ("ykc_val_subs_" + std::to_string(tid)) : "NULL") << ", " << ti.nullableHasOffset << "u, " << ti.elemStride << "u, "
+            << ti.arrayLen << "u, " << elemTdExpr << ", " << (ti.kind == TypeKind::Enum && ti.isPayloadEnum ? ti.enumVariants.size() : 0u) << "u, "
             << (ti.kind == TypeKind::Enum && ti.isPayloadEnum && !ti.enumVariants.empty() ? ("ykc_ev_tbl_" + std::to_string(tid)) : "NULL") << " };\n\n";
     }
 
@@ -708,8 +721,8 @@ C11EmitOutput emitC11(const LirModule& mod) {
             << "YK_TYPE_CLASS, "
             << "(uint32_t)sizeof(void*), "
             << "(uint32_t)_Alignof(void*), " << ti.heapRefOffsets.size() << "u, " << (!ti.heapRefOffsets.empty() ? ("ykc_cls_refs_" + std::to_string(tid)) : "NULL") << ", "
-            << "(uint32_t)sizeof(" << ctag << "), " << ti.interfaceTypeHashes.size() << "u, " << (!ti.interfaceTypeHashes.empty() ? ("ykc_cls_ifaces_" + std::to_string(tid)) : "NULL") << ", " << ti.vtable.size() << "u, "
-            << (!ti.vtable.empty() ? ("ykc_cls_vt_" + std::to_string(tid)) : "NULL") << ", "
+            << "(uint32_t)sizeof(" << ctag << "), " << ti.heapAlign << "u, " << ti.interfaceTypeHashes.size() << "u, " << (!ti.interfaceTypeHashes.empty() ? ("ykc_cls_ifaces_" + std::to_string(tid)) : "NULL") << ", " << ti.vtable.size()
+            << "u, " << (!ti.vtable.empty() ? ("ykc_cls_vt_" + std::to_string(tid)) : "NULL") << ", "
             << "NULL, " << ti.subFields.size() << "u, " << (!ti.subFields.empty() ? ("ykc_cls_subs_" + std::to_string(tid)) : "NULL") << ", "
             << "0u, 0u, 0u, NULL, 0u, NULL };\n\n";
     }
@@ -737,7 +750,7 @@ C11EmitOutput emitC11(const LirModule& mod) {
         };
 
         if (fn.isNative) {
-            out << "static inline " << cTypeName(mod.types, fn.returnType) << " " << sym;
+            out << "static inline " << cReturnTypeName(mod.types, fn.returnType) << " " << sym;
             emitParamSig(out);
             out << " {\n";
             bool isVoidRet = (mod.types.get(fn.returnType).kind == TypeKind::Unit || mod.types.get(fn.returnType).kind == TypeKind::Nothing || mod.types.get(fn.returnType).kind == TypeKind::Invalid);
@@ -810,10 +823,10 @@ C11EmitOutput emitC11(const LirModule& mod) {
 
         if (isLargeFrame) {
             std::string implSym = "ykc_impl_" + sym;
-            out << "YKRT_NOINLINE static " << cTypeName(mod.types, fn.returnType) << " " << implSym;
+            out << "YKRT_NOINLINE static " << cReturnTypeName(mod.types, fn.returnType) << " " << implSym;
             emitParamSig(out);
             out << ";\n\n";
-            out << "static inline " << cTypeName(mod.types, fn.returnType) << " " << sym;
+            out << "static inline " << cReturnTypeName(mod.types, fn.returnType) << " " << sym;
             emitParamSig(out);
             out << " {\n";
             out << "    YkFrame ykc_shell_frame = { NULL, &" << fiSym << ", " << static_cast<int32_t>(fn.declLine > 0 ? fn.declLine : 1u) << ", 0u, NULL, 0u, NULL };\n";
@@ -825,11 +838,11 @@ C11EmitOutput emitC11(const LirModule& mod) {
                 out << ", ykc_l" << pi;
             }
             out << ");\n}\n\n";
-            out << "YKRT_NOINLINE static " << cTypeName(mod.types, fn.returnType) << " " << implSym;
+            out << "YKRT_NOINLINE static " << cReturnTypeName(mod.types, fn.returnType) << " " << implSym;
             emitParamSig(out);
             out << " {\n";
         } else {
-            out << "static inline " << cTypeName(mod.types, fn.returnType) << " " << sym;
+            out << "static inline " << cReturnTypeName(mod.types, fn.returnType) << " " << sym;
             emitParamSig(out);
             out << " {\n";
         }
@@ -1396,13 +1409,13 @@ C11EmitOutput emitC11(const LirModule& mod) {
                     out << "    ykc_l" << inst.dst << " = " << localPtrExpr(inst.lhs) << "->has;\n";
                     break;
                 case LirOp::NullableGetVal:
-                    if (isValueStorageType(mod.types, inst.type)) {
+                    if (mod.types.get(inst.type).kind != TypeKind::Unit && isValueStorageType(mod.types, inst.type)) {
                         out << "    ykc_l" << inst.dst << " = " << localPtrExpr(inst.lhs) << "->value;\n";
                     }
                     break;
                 case LirOp::NullableSetVal:
                     out << "    memset(" << localPtrExpr(inst.dst) << ", 0, sizeof(*" << localPtrExpr(inst.dst) << "));\n";
-                    if (isValueStorageType(mod.types, inst.srcType)) {
+                    if (mod.types.get(inst.srcType).kind != TypeKind::Unit && isValueStorageType(mod.types, inst.srcType)) {
                         out << "    " << localPtrExpr(inst.dst) << "->value = " << localValExpr(inst.lhs) << ";\n";
                     }
                     out << "    " << localPtrExpr(inst.dst) << "->has = 1u;\n";
@@ -1449,7 +1462,8 @@ C11EmitOutput emitC11(const LirModule& mod) {
                     }
                     out << "    ykc_frame.line = " << static_cast<int32_t>(useLine) << ";\n";
                     std::string envExpr = (inst.lhs != INVALID_LIR_ID) ? ("(void*)" + localValExpr(inst.lhs)) : "NULL";
-                    out << "    ykc_l" << inst.dst << " = yk_closure_new(ykc_sp, ykc_clo_" << inst.targetId << ", " << envExpr << ");\n";
+                    size_t cloParamCount = (!mod.functions[inst.targetId].paramTypes.empty()) ? (mod.functions[inst.targetId].paramTypes.size() - 1u) : 0u;
+                    out << "    ykc_l" << inst.dst << " = yk_closure_new(ykc_sp, ykc_clo_" << inst.targetId << ", " << envExpr << ", " << cloParamCount << "u);\n";
                     break;
                 }
                 case LirOp::CallClosure: {
@@ -1538,7 +1552,9 @@ C11EmitOutput emitC11(const LirModule& mod) {
                     out << "        " << cTypeName(mod.types, fn.paramTypes[pi]) << " p_" << (pi - 1) << ";\n";
                 }
                 out << "    } YkcCloEntryArgs_" << fi << ";\n";
-                out << "    const YkcCloEntryArgs_" << fi << "* ykc_wa = (const YkcCloEntryArgs_" << fi << "*)ykc_args;\n";
+                out << "    if (ykc_args == NULL) { yk_panic(ykc_sp, \"missing arguments\"); }\n";
+                out << "    YkcCloEntryArgs_" << fi << " ykc_wa;\n";
+                out << "    memcpy(&ykc_wa, ykc_args, sizeof(ykc_wa));\n";
             }
             std::string envType = fn.paramTypes.empty() ? "void*" : cTypeName(mod.types, fn.paramTypes[0]);
             if (cloVoidRet) {
@@ -1548,7 +1564,7 @@ C11EmitOutput emitC11(const LirModule& mod) {
                 out << "    " << cTypeName(mod.types, fn.returnType) << " ykc_r = " << sym << "(ykc_sp, (" << envType << ")ykc_env";
             }
             for (size_t pi = 1; pi < fn.paramTypes.size(); ++pi) {
-                out << ", ykc_wa->p_" << (pi - 1);
+                out << ", ykc_wa.p_" << (pi - 1);
             }
             out << ");\n";
             if (!cloVoidRet) {
@@ -1591,7 +1607,9 @@ C11EmitOutput emitC11(const LirModule& mod) {
                 out << "        " << cTypeName(mod.types, fn.paramTypes[pi]) << " p_" << pi << ";\n";
             }
             out << "    } YkcExpArgs_" << fi << ";\n";
-            out << "    const YkcExpArgs_" << fi << "* ykc_wa = (const YkcExpArgs_" << fi << "*)ykc_args;\n";
+            out << "    if (ykc_args == NULL) { yk_panic(ykc_sp, \"missing arguments\"); }\n";
+            out << "    YkcExpArgs_" << fi << " ykc_wa;\n";
+            out << "    memcpy(&ykc_wa, ykc_args, sizeof(ykc_wa));\n";
         }
         if (isVoidRet) {
             out << "    (void)ykc_ret;\n";
@@ -1600,7 +1618,7 @@ C11EmitOutput emitC11(const LirModule& mod) {
             out << "    " << cTypeName(mod.types, fn.returnType) << " ykc_r = " << funcSymbols[fi] << "(ykc_sp";
         }
         for (size_t pi = 0; pi < fn.paramTypes.size(); ++pi) {
-            out << ", ykc_wa->p_" << pi;
+            out << ", ykc_wa.p_" << pi;
         }
         out << ");\n";
         if (!isVoidRet) {
@@ -1704,7 +1722,9 @@ C11EmitOutput emitC11(const LirModule& mod) {
                     out << "        " << cTypeName(mod.types, vfn.paramTypes[pi]) << " p_" << pi << ";\n";
                 }
                 out << "    } YkcVwArgs_" << tid << "_" << vi << ";\n";
-                out << "    const YkcVwArgs_" << tid << "_" << vi << "* ykc_wa = (const YkcVwArgs_" << tid << "_" << vi << "*)ykc_args;\n";
+                out << "    if (ykc_args == NULL) { yk_panic(ykc_sp, \"missing arguments\"); }\n";
+                out << "    YkcVwArgs_" << tid << "_" << vi << " ykc_wa;\n";
+                out << "    memcpy(&ykc_wa, ykc_args, sizeof(ykc_wa));\n";
             }
             if (vVoid) {
                 out << "    (void)ykc_ret;\n";
@@ -1713,7 +1733,7 @@ C11EmitOutput emitC11(const LirModule& mod) {
                 out << "    " << cTypeName(mod.types, vfn.returnType) << " ykc_r = " << funcSymbols[targetFi] << "(ykc_sp";
             }
             for (size_t pi = 0; pi < vfn.paramTypes.size(); ++pi) {
-                out << ", ykc_wa->p_" << pi;
+                out << ", ykc_wa.p_" << pi;
             }
             out << ");\n";
             if (!vVoid) {

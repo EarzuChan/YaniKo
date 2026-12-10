@@ -108,7 +108,7 @@
 
 ### 3.4 内存布局
 
-- `struct`、`InlineArray` 按字段声明顺序和 MSVC C11 自然对齐排列，可用 `@Align(N)` 提高对齐；无字段的空 `struct` 占 1 字节。
+- `struct`、`InlineArray` 按字段声明顺序和 MSVC C11 自然对齐排列，可用 `@Align(N)` 提高 `struct` 或存储字段（`struct` / `class` / `object` / `companion` 字段及顶层变量）的对齐；无字段的空 `struct` 占 1 字节。`@Align` 与 GC 堆正交，高对齐值类型可直接作为 `class` 字段、顶层变量或被闭包捕获装箱。
 - 无负载 `enum` 为 `Int`；带负载 `enum` 为 `{ UInt tag; union { 各变体字段 } }`。
 - 引用类型（`class`、`String`、闭包、集合等）在字段与变量中都是一个 8 字节指针。
 - GC 不移动对象。原生代码在一次调用之外还持有对象指针时，必须调用 `yk_root_add` 登记（见 [B1-2](./adr/batch1/2：值类型与ShadowStack精确GC.md)）。
@@ -418,7 +418,7 @@ fun draw() {
 | --- | --- |
 | `@Native("name")` | 声明由宿主注册的原生函数（无函数体），见 [B1-8](./adr/batch1/8：原生互操作分层.md) |
 | `@Extern("user32.dll")` | 声明 DLL 导出函数（无函数体），可用 `@Extern("user32.dll", name = "MessageBoxW")` 指定导出名；宿主可按空间禁用 |
-| `@Align(N)` | 提高 `struct` 或字段的对齐 |
+| `@Align(N)` | 提高 `struct` 或存储字段（`struct` / `class` / `object` / `companion` 字段及顶层变量）的对齐；`N` 须为编译期整型常量，取值为 `1` 到 `4096` 之间的 `2` 的整数次幂（小于自然对齐时取自然对齐） |
 | `@DslMarker` | 标记一个注解类为 DSL 作用域标记 |
 | `@PublishedApi` | 允许 `public inline` 函数体使用该 `internal` 声明 |
 

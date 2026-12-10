@@ -337,6 +337,7 @@ private:
         std::vector<HirExpr*> envParamRefs;
         std::vector<HirExpr*> labeledReturnExprs;
         std::vector<TypeId> labeledReturnTypes;
+        std::vector<HirExpr*> propagateExprs;
     };
 
     enum class CaptureBarrierKind : uint8_t {
@@ -416,6 +417,7 @@ private:
     TypeId lookupNamedType(const std::string& name) const;
     static uint64_t computeVSlotHash(const std::string& ifaceMangleName, const std::string& name, const std::vector<TypeId>& paramTypes, const TypeTable& types);
     uint32_t parseAlignAnnotation(const std::vector<AstAnnotation>& anns, const std::string& file);
+    void rejectAlignAnnotation(const std::vector<AstAnnotation>& anns, const std::string& file);
     bool evalConstExpr(const AstExpr& expr, TypeId expectedType, ConstVal& out, const std::string& file);
     bool checkNoStructCycles();
     bool dfsStructCycle(TypeId cur, std::unordered_map<TypeId, int>& state, const std::string& file, const SourceLoc& loc);

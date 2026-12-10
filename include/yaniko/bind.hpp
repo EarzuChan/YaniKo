@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <exception>
 #include <string>
 #include <string_view>
 #include <tuple>
@@ -18,6 +19,8 @@ namespace detail {
 template <typename T> struct AbiParamTrait {
     using CleanT = std::remove_cvref_t<T>;
     using AbiT = CleanT;
+
+    static_assert(std::is_trivially_copyable_v<CleanT>, "yk_bind parameters must be trivially copyable structs/scalars, std::string_view, or runtime pointers");
 
     static CleanT fromAbi(const AbiT& raw) {
         return raw;
@@ -85,9 +88,9 @@ template <size_t Index, typename TupleT> constexpr size_t calcParamOffset() noex
     if constexpr (Index == 0) {
         return 0;
     } else {
-        using PrevParamT = std::tuple_element_t<Index - 1, TupleT>;
+        using PrevParamT = std::remove_cvref_t<std::tuple_element_t<Index - 1, TupleT>>;
         using PrevAbiT = typename AbiParamTrait<PrevParamT>::AbiT;
-        using CurParamT = std::tuple_element_t<Index, TupleT>;
+        using CurParamT = std::remove_cvref_t<std::tuple_element_t<Index, TupleT>>;
         using CurAbiT = typename AbiParamTrait<CurParamT>::AbiT;
         size_t prevEnd = calcParamOffset<Index - 1, TupleT>() + sizeof(PrevAbiT);
         return alignUpOffset(prevEnd, alignof(CurAbiT));
@@ -95,7 +98,10 @@ template <size_t Index, typename TupleT> constexpr size_t calcParamOffset() noex
 }
 
 template <typename TupleT, size_t Index> decltype(auto) readParamAt(const void* args) {
-    using ParamT = std::tuple_element_t<Index, TupleT>;
+    using RawParamT = std::tuple_element_t<Index, TupleT>;
+    static_assert(!std::is_lvalue_reference_v<RawParamT> || std::is_const_v<std::remove_reference_t<RawParamT>>, "yk_bind does not support non-const lvalue reference parameters");
+    static_assert(!std::is_rvalue_reference_v<RawParamT> || std::is_const_v<std::remove_reference_t<RawParamT>>, "yk_bind does not support non-const rvalue reference parameters");
+    using ParamT = std::remove_cvref_t<RawParamT>;
     using AbiT = typename AbiParamTrait<ParamT>::AbiT;
     constexpr size_t off = calcParamOffset<Index, TupleT>();
     AbiT raw{};
@@ -144,11 +150,17 @@ template <auto Fn, typename Traits, size_t... Is> void invokeBoundImpl(YkSpace* 
     }
 }
 
-template <auto Fn> void boundNativeThunk(YkSpace* space, void* args, void* ret) {
-    using FnPtr = std::decay_t<decltype(Fn)>;
-    using Traits = FuncTraits<FnPtr>;
-    constexpr size_t arity = std::tuple_size_v<typename Traits::ArgTuple>;
-    invokeBoundImpl<Fn, Traits>(space, args, ret, std::make_index_sequence<arity>{});
+template <auto Fn> void boundNativeThunk(YkSpace* space, void* args, void* ret) noexcept {
+    try {
+        using FnPtr = std::decay_t<decltype(Fn)>;
+        using Traits = FuncTraits<FnPtr>;
+        constexpr size_t arity = std::tuple_size_v<typename Traits::ArgTuple>;
+        invokeBoundImpl<Fn, Traits>(space, args, ret, std::make_index_sequence<arity>{});
+    } catch (const std::exception& ex) {
+        yk_panic(space, (ex.what() != nullptr && ex.what()[0] != '\0') ? ex.what() : "uncaught C++ exception in native callback");
+    } catch (...) {
+        yk_panic(space, "uncaught C++ exception in native callback");
+    }
 }
 
 } // namespace detail

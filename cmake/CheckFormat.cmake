@@ -9,6 +9,7 @@ file(GLOB_RECURSE YK_FORMAT_FILES
     "${CMAKE_CURRENT_LIST_DIR}/../ykc/*.hpp"
     "${CMAKE_CURRENT_LIST_DIR}/../ykc/*.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/../cli/*.h"
+    "${CMAKE_CURRENT_LIST_DIR}/../cli/*.hpp"
     "${CMAKE_CURRENT_LIST_DIR}/../cli/*.c"
     "${CMAKE_CURRENT_LIST_DIR}/../cli/*.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/../tests/*.h"

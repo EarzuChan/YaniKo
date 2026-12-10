@@ -1,6 +1,6 @@
 ---
 Checks: '-*,readability-identifier-naming'
-HeaderFilterRegex: '^include/yaniko/'
+HeaderFilterRegex: '^include/yaniko/.*\.h$'
 CheckOptions:
   - key: readability-identifier-naming.FunctionCase
     value: lower_case

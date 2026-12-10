@@ -3,6 +3,7 @@
 #include "frontend/parser.hpp"
 #include "frontend/typechecker.hpp"
 #include "test_framework.hpp"
+#include "yaniko/compiler.h"
 
 #include <string>
 
@@ -386,12 +387,15 @@ fun main() {
 }
 
 YK_TEST(typechecker_phase3_null_safety_sealed_enum_and_lateinit) {
-    // 1. T?? 双重可空与 ? 后缀误用报错；非空允许 ?. ?: !! 且允许 Unit? / Nothing?
+    // 1. ? 后缀误用报错；T?? 折叠为 T?；非空允许 ?. ?: !! 且允许 Unit? / Nothing?
     yk::DiagnosticEngine dNullBad("null_bad.yk");
     compileToHir(R"(
 fun badNonNullPropagate(x: Int): Int? = x?
 fun badRetType(x: Int?): Int = x?
-fun badDouble(): Int?? = null
+fun okDouble(x: Int?): Int? {
+    val d: Int?? = x
+    return d
+}
 fun okNonNullOps(x: Int): Int {
     val a = x?.toString()
     val b = x ?: 1
@@ -403,7 +407,7 @@ fun testUnitNullable(c: C?): Unit? = c?.ping()
 )",
                  dNullBad);
     YK_ASSERT_TRUE(dNullBad.hasErrors());
-    YK_ASSERT_TRUE(dNullBad.items().size() >= 3);
+    YK_ASSERT_EQ(dNullBad.items().size(), static_cast<size_t>(2));
 
     // 2. sealed interface 含开放子接口：静态不相干放行，when 穷尽不放行（必须 else 或 is OpenSub），中间 sealed 子接口覆盖全部后代
     yk::DiagnosticEngine dSealedRel("sealed_rel.yk");
@@ -648,4 +652,99 @@ fun applyIt(v: Int, fn: (Int) -> Int): Int = fn(v)
                  dFlow);
     YK_ASSERT_TRUE(dFlow.hasErrors());
     YK_ASSERT_TRUE(dFlow.items().size() >= 4);
+
+    // 5. defer 退出块必须失效 var 智能转换，防止联合体/可空类型混淆
+    yk::DiagnosticEngine dDeferSmart("defer_smart.yk");
+    compileToHir(R"(
+enum Res {
+    Ok(s: String),
+    Err(code: Long)
+}
+fun boom(): String {
+    var r: Res = Res.Err(1L)
+    if (true) {
+        defer { r = Res.Err(2L) }
+        r = Res.Ok("hello")
+    }
+    return r.s
+}
+)",
+                 dDeferSmart);
+    YK_ASSERT_TRUE(dDeferSmart.hasErrors());
+
+    // 6. 无显式期望类型的非内联 lambda 支持 ? 传播（含顶层初始化器内），且 Unit / @Align / Function 成员合法
+    yk::DiagnosticEngine dM2Audit("m2_audit_ok.yk");
+    auto hirOk = compileToHir(R"(
+@Align(64)
+struct AlignedCell(val n: Int)
+@Align(64)
+var topAligned: AlignedCell = AlignedCell(9)
+class Holder(@Align(64) val x: Int, val cell: AlignedCell, val u: Unit)
+
+val topLamProp = { x: Int? ->
+    val v = x?
+    v + 1
+}
+
+fun testAll(): Int {
+    val f = { x: Int? ->
+        val v = x?
+        v + 2
+    }
+    val g = { a: Int? -> a? }
+    val uFn: (Unit) -> Unit = { u -> u }
+    uFn(Unit)
+    return (f(10) ?: 0) + (g(20) ?: 0) + (topLamProp(30) ?: 0) + topAligned.n
+}
+)",
+                              dM2Audit);
+    YK_ASSERT_FALSE(dM2Audit.hasErrors());
+    YK_ASSERT_EQ(hirOk.globals[0].explicitAlign, 64u);
+
+    // 7. 字节码发射器参数数量超过 255 时报明确诊断而非静默截断
+    std::string bigArgsSrc = "fun useBig(f: (";
+    for (int i = 0; i < 260; ++i) {
+        if (i > 0) {
+            bigArgsSrc += ", ";
+        }
+        bigArgsSrc += "Int";
+    }
+    bigArgsSrc += ") -> Int): Int = f(";
+    for (int i = 0; i < 260; ++i) {
+        if (i > 0) {
+            bigArgsSrc += ", ";
+        }
+        bigArgsSrc += "1";
+    }
+    bigArgsSrc += ")\n";
+    YkCompileOptions bcOpts{};
+    bcOpts.module_name = "big_args";
+    bcOpts.file_path = "big_args.yk";
+    bcOpts.source_utf8 = bigArgsSrc.data();
+    bcOpts.source_len = bigArgsSrc.size();
+    bcOpts.mode = YK_COMPILE_BYTECODE;
+    bcOpts.arch = YK_ARCH_X64;
+    YkCompileResult* bigRes = yk_compile(&bcOpts);
+    YK_ASSERT_TRUE(bigRes != nullptr);
+    YK_ASSERT_EQ(yk_compile_succeeded(bigRes), 0);
+    YK_ASSERT_TRUE(yk_compile_diag_count(bigRes) >= 1);
+    yk_compile_result_destroy(bigRes);
+
+    // 8. 非存储位置（class / fun / 无幕后字段计算属性 / const val）误标 @Align 报错
+    yk::DiagnosticEngine dBadAlign("bad_align.yk");
+    compileToHir(R"(
+@Align(64)
+class BadCls(val x: Int)
+@Align(16)
+const val BAD_CONST: Int = 1
+@Align(16)
+fun badFn(@Align(16) a: Int): Int = a
+struct HasComp {
+    @Align(16)
+    val c: Int get() = 1
+}
+)",
+                 dBadAlign);
+    YK_ASSERT_TRUE(dBadAlign.hasErrors());
+    YK_ASSERT_EQ(dBadAlign.items().size(), static_cast<size_t>(5));
 }

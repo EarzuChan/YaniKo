@@ -12,7 +12,6 @@
 _Static_assert(sizeof(YkObjHeader) == 16u, "YkObjHeader must be 16 bytes");
 _Static_assert(_Alignof(YkTypeDesc) >= 4u, "YkTypeDesc must be at least 4-byte aligned");
 _Static_assert((offsetof(YkGcSlabBlock, data) % 16u) == 0u, "YkGcSlabBlock payload must be 16-byte aligned");
-_Static_assert((offsetof(YkGcLargeBlock, data) % 16u) == 0u, "YkGcLargeBlock payload must be 16-byte aligned");
 
 static const uint32_t g_gc_size_classes[YKRT_GC_NUM_SIZE_CLASSES] = {
     16u, 32u, 48u, 64u, 80u, 96u, 112u, 128u, 160u, 192u, 224u, 256u, 320u, 384u, 448u, 512u, 640u, 768u, 1024u, 1536u, 2048u, 3072u, 4096u,
@@ -62,13 +61,13 @@ static const YkVTableEntry g_yk_string_vtable[3] = {
     {YK_VSLOT_EQUALS, str_vwrap_equals, UINT32_MAX, 0u},
 };
 
-static const YkTypeDesc g_yk_opaque_type_desc = {0ULL, "Opaque", YK_TYPE_UNIT, (uint32_t)sizeof(YkObjHeader), (uint32_t)sizeof(void*), 0u, NULL, 0u, 0u, NULL, 0u, NULL, NULL, 0u, NULL, 0u, 0u, 0u, NULL, 0u, NULL};
-static const YkTypeDesc g_yk_string_type_desc = {YK_STRING_TYPE_ID, "String", YK_TYPE_STRING, (uint32_t)sizeof(void*), (uint32_t)sizeof(void*), 0u, NULL, 0u, 0u, NULL, 3u, g_yk_string_vtable, NULL, 0u, NULL, 0u, 0u, 0u, NULL, 0u, NULL};
+static const YkTypeDesc g_yk_opaque_type_desc = {0ULL, "Opaque", YK_TYPE_UNIT, (uint32_t)sizeof(YkObjHeader), (uint32_t)sizeof(void*), 0u, NULL, 0u, 0u, 0u, NULL, 0u, NULL, NULL, 0u, NULL, 0u, 0u, 0u, NULL, 0u, NULL};
+static const YkTypeDesc g_yk_string_type_desc = {YK_STRING_TYPE_ID, "String", YK_TYPE_STRING, (uint32_t)sizeof(void*), (uint32_t)sizeof(void*), 0u, NULL, 0u, 0u, 0u, NULL, 3u, g_yk_string_vtable, NULL, 0u, NULL, 0u, 0u, 0u, NULL, 0u, NULL};
 static const YkTypeDesc g_yk_native_wrapper_type_desc = {
-    0x594B5F4E41545752ULL, "NativeWrapper", YK_TYPE_NATIVE_WRAPPER, (uint32_t)sizeof(YkNativeWrapper), (uint32_t)sizeof(void*), 0u, NULL, 0u, 0u, NULL, 0u, NULL, NULL, 0u, NULL, 0u, 0u, 0u, NULL, 0u, NULL};
+    0x594B5F4E41545752ULL, "NativeWrapper", YK_TYPE_NATIVE_WRAPPER, (uint32_t)sizeof(YkNativeWrapper), (uint32_t)sizeof(void*), 0u, NULL, 0u, 0u, 0u, NULL, 0u, NULL, NULL, 0u, NULL, 0u, 0u, 0u, NULL, 0u, NULL};
 static const uint32_t g_yk_closure_ref_offsets[1] = {(uint32_t)offsetof(YkClosure, env)};
 static const YkTypeDesc g_yk_closure_type_desc = {
-    YK_CLOSURE_TYPE_ID, "<lambda>", YK_TYPE_CLOSURE, (uint32_t)sizeof(YkClosure), (uint32_t)sizeof(void*), 1u, g_yk_closure_ref_offsets, 0u, 0u, NULL, 0u, NULL, NULL, 0u, NULL, 0u, 0u, 0u, NULL, 0u, NULL};
+    YK_CLOSURE_TYPE_ID, "<lambda>", YK_TYPE_CLOSURE, (uint32_t)sizeof(YkClosure), (uint32_t)sizeof(void*), 1u, g_yk_closure_ref_offsets, 0u, 0u, 0u, NULL, 0u, NULL, NULL, 0u, NULL, 0u, 0u, 0u, NULL, 0u, NULL};
 
 static size_t align_up_size(size_t v, size_t align) {
     return (v + align - 1u) & ~(align - 1u);
@@ -375,14 +374,14 @@ static void gc_sweep(YkSpace* space) {
     YkGcLargeBlock** link = &space->gc_large_blocks;
     while (*link != NULL) {
         YkGcLargeBlock* lb = *link;
-        YkObjHeader* hdr = (YkObjHeader*)lb->data;
+        YkObjHeader* hdr = lb->payload;
         if (ykrt_obj_mark(hdr) != 0u) {
             ykrt_obj_set_mark(hdr, 0u);
             hdr->gc_next = space->gc_objects;
             space->gc_objects = hdr;
             ++new_live_objs;
             new_live_bytes += lb->payload_size;
-            new_heap_bytes += offsetof(YkGcLargeBlock, data) + lb->payload_size;
+            new_heap_bytes += lb->alloc_bytes;
             link = &lb->next;
         } else {
             freed_bytes += lb->payload_size;
@@ -555,6 +554,13 @@ void* yk_alloc(YkSpace* space, const YkTypeDesc* type_desc, size_t size) {
     if (size < min_size) {
         size = min_size;
     }
+    size_t heap_align = (type_desc != NULL && type_desc->heap_align > 16u) ? (size_t)type_desc->heap_align : 16u;
+    if ((heap_align & (heap_align - 1u)) != 0u || heap_align > 4096u) {
+        heap_align = 16u;
+    }
+    if (size > (SIZE_MAX - heap_align)) {
+        yk_panic(space, "out of memory allocating GC object");
+    }
     size_t aligned = align_up_size(size, 16u);
 
     if (space->gc_stress || (space->gc_live_bytes + aligned) >= space->gc_threshold_bytes) {
@@ -570,7 +576,7 @@ void* yk_alloc(YkSpace* space, const YkTypeDesc* type_desc, size_t size) {
     void* ptr = NULL;
     size_t slot_sz = aligned;
     uint32_t cls = 0u;
-    if (find_size_class(aligned, &cls)) {
+    if (heap_align <= 16u && find_size_class(aligned, &cls)) {
         slot_sz = (size_t)g_gc_size_classes[cls];
         YkGcSlabBlock* blk = space->gc_partial_slabs[cls];
         if (blk == NULL) {
@@ -617,16 +623,25 @@ void* yk_alloc(YkSpace* space, const YkTypeDesc* type_desc, size_t size) {
             space->gc_full_slabs[cls] = blk;
         }
     } else {
-        size_t alloc_sz = offsetof(YkGcLargeBlock, data) + aligned;
+        size_t header_padded = align_up_size(sizeof(YkGcLargeBlock), 16u);
+        size_t align_slack = (heap_align > 16u) ? (heap_align - 1u) : 0u;
+        if (aligned > (SIZE_MAX - header_padded - align_slack)) {
+            yk_panic(space, "out of memory allocating GC large object");
+        }
+        size_t alloc_sz = header_padded + align_slack + aligned;
         YkGcLargeBlock* lb = (YkGcLargeBlock*)malloc(alloc_sz);
         if (lb == NULL) {
             yk_panic(space, "out of memory allocating GC large object");
         }
+        uintptr_t base_addr = (uintptr_t)lb + header_padded;
+        uintptr_t aligned_addr = (heap_align > 16u) ? ((base_addr + (uintptr_t)(heap_align - 1u)) & ~(uintptr_t)(heap_align - 1u)) : base_addr;
+        ptr = (void*)aligned_addr;
         lb->payload_size = aligned;
+        lb->alloc_bytes = alloc_sz;
+        lb->payload = (YkObjHeader*)ptr;
         lb->next = space->gc_large_blocks;
         space->gc_large_blocks = lb;
         space->gc_heap_blocks_bytes += alloc_sz;
-        ptr = lb->data;
     }
 
     memset(ptr, 0, slot_sz);
@@ -653,20 +668,20 @@ void* yk_native_wrapper_ptr(const YkNativeWrapper* wrapper) {
     return (wrapper != NULL) ? wrapper->native_ptr : NULL;
 }
 
-YkClosure* yk_closure_new(YkSpace* space, YkClosureEntryFn entry, void* env) {
+YkClosure* yk_closure_new(YkSpace* space, YkClosureEntryFn entry, void* env, uint32_t param_count) {
     YkClosure* c = (YkClosure*)yk_alloc(space, &g_yk_closure_type_desc, sizeof(YkClosure));
     c->id_hash = 0u;
-    c->reserved_pad = 0u;
+    c->param_count = param_count;
     c->entry = entry;
     c->env = env;
     c->vm_ctx = NULL;
     return c;
 }
 
-YkClosure* ykrt_vm_closure_new(YkSpace* space, void* env, void* vm_ctx) {
+YkClosure* ykrt_vm_closure_new(YkSpace* space, void* env, void* vm_ctx, uint32_t param_count) {
     YkClosure* c = (YkClosure*)yk_alloc(space, &g_yk_closure_type_desc, sizeof(YkClosure));
     c->id_hash = 0u;
-    c->reserved_pad = 0u;
+    c->param_count = param_count;
     c->entry = ykrt_vm_closure_trampoline;
     c->env = env;
     c->vm_ctx = vm_ctx;
@@ -798,22 +813,40 @@ const YkVTableEntry* yk_vtable_lookup(const YkObjHeader* obj, uint64_t slot_hash
 }
 
 void yk_vcall(YkSpace* space, void* obj, uint64_t slot_hash, void* args, void* ret) {
-    const YkVTableEntry* entry = yk_vtable_lookup((const YkObjHeader*)obj, slot_hash);
-    if (entry == NULL || entry->aot_fn == NULL) {
+    if (obj == NULL) {
         yk_panic(space, "missing virtual dispatch target");
     }
-    entry->aot_fn(space, args, ret);
+    const YkTypeDesc* td = ykrt_obj_type_desc((const YkObjHeader*)obj);
+    const YkVTableEntry* entry = yk_vtable_lookup((const YkObjHeader*)obj, slot_hash);
+    if (entry == NULL) {
+        yk_panic(space, "missing virtual dispatch target");
+    }
+    if (entry->aot_fn != NULL) {
+        entry->aot_fn(space, args, ret);
+    } else if (entry->vm_func_idx != UINT32_MAX && td != NULL && td->vm_module != NULL) {
+        ykrt_call_vm_vmethod(space, td->vm_module, entry->vm_func_idx, args, ret);
+    } else {
+        yk_panic(space, "missing virtual dispatch target");
+    }
 }
 
 YkString* yk_any_to_string(YkSpace* space, void* obj) {
     if (obj == NULL) {
         return yk_string_new(space, "null", 4u);
     }
+    const YkTypeDesc* td = ykrt_obj_type_desc((const YkObjHeader*)obj);
     const YkVTableEntry* entry = yk_vtable_lookup((const YkObjHeader*)obj, YK_VSLOT_TO_STRING);
-    if (entry != NULL && entry->aot_fn != NULL) {
-        YkString* out = NULL;
-        entry->aot_fn(space, &obj, &out);
-        return out;
+    if (entry != NULL) {
+        if (entry->aot_fn != NULL) {
+            YkString* out = NULL;
+            entry->aot_fn(space, &obj, &out);
+            return out;
+        }
+        if (entry->vm_func_idx != UINT32_MAX && td != NULL && td->vm_module != NULL) {
+            YkString* out = NULL;
+            ykrt_call_vm_vmethod(space, td->vm_module, entry->vm_func_idx, &obj, &out);
+            return out;
+        }
     }
     return yk_default_to_string(space, obj);
 }
@@ -822,11 +855,19 @@ int32_t yk_any_hash_code(YkSpace* space, void* obj) {
     if (obj == NULL) {
         return 0;
     }
+    const YkTypeDesc* td = ykrt_obj_type_desc((const YkObjHeader*)obj);
     const YkVTableEntry* entry = yk_vtable_lookup((const YkObjHeader*)obj, YK_VSLOT_HASH_CODE);
-    if (entry != NULL && entry->aot_fn != NULL) {
-        int32_t out = 0;
-        entry->aot_fn(space, &obj, &out);
-        return out;
+    if (entry != NULL) {
+        if (entry->aot_fn != NULL) {
+            int32_t out = 0;
+            entry->aot_fn(space, &obj, &out);
+            return out;
+        }
+        if (entry->vm_func_idx != UINT32_MAX && td != NULL && td->vm_module != NULL) {
+            int32_t out = 0;
+            ykrt_call_vm_vmethod(space, td->vm_module, entry->vm_func_idx, &obj, &out);
+            return out;
+        }
     }
     return yk_object_identity_hash(space, obj);
 }
@@ -841,14 +882,21 @@ uint8_t yk_any_equals(YkSpace* space, void* a, void* b) {
         return 0u;
     }
     const YkVTableEntry* entry = yk_vtable_lookup((const YkObjHeader*)a, YK_VSLOT_EQUALS);
-    if (entry != NULL && entry->aot_fn != NULL) {
+    if (entry != NULL) {
         struct {
             void* a;
             void* b;
         } args = {a, b};
-        uint8_t out = 0u;
-        entry->aot_fn(space, &args, &out);
-        return out;
+        if (entry->aot_fn != NULL) {
+            uint8_t out = 0u;
+            entry->aot_fn(space, &args, &out);
+            return out;
+        }
+        if (entry->vm_func_idx != UINT32_MAX && ta->vm_module != NULL) {
+            uint8_t out = 0u;
+            ykrt_call_vm_vmethod(space, ta->vm_module, entry->vm_func_idx, &args, &out);
+            return out;
+        }
     }
     return (uint8_t)(a == b);
 }
@@ -978,20 +1026,24 @@ YkString* yk_string_new(YkSpace* space, const char* utf8, uint32_t byte_len) {
     }
 
     const uint8_t* src = (const uint8_t*)utf8;
-    uint32_t out_len = 0;
+    const uint64_t max_str_bytes = (uint64_t)UINT32_MAX - (uint64_t)offsetof(YkString, data) - 1ULL;
+    uint64_t out_len64 = 0ULL;
     int all_valid = 1;
     uint32_t pos = 0;
     while (pos < byte_len) {
         int valid = 0;
         uint32_t step = utf8_step(src, byte_len, pos, &valid);
-        if (valid) {
-            out_len += step;
-        } else {
+        uint64_t add_len = valid ? (uint64_t)step : 3ULL; /* U+FFFD (EF BF BD) */
+        if (add_len > max_str_bytes - out_len64) {
+            yk_panic(space, "out of memory");
+        }
+        out_len64 += add_len;
+        if (!valid) {
             all_valid = 0;
-            out_len += 3u; /* U+FFFD (EF BF BD) */
         }
         pos += step;
     }
+    uint32_t out_len = (uint32_t)out_len64;
 
     YkString* str = (YkString*)yk_alloc(space, &g_yk_string_type_desc, offsetof(YkString, data) + (size_t)out_len + 1u);
     str->byte_len = out_len;
@@ -1023,6 +1075,9 @@ YkString* yk_string_from_cstr(YkSpace* space, const char* cstr) {
         return yk_string_new(space, "", 0u);
     }
     size_t len = strlen(cstr);
+    if (len > (size_t)(UINT32_MAX - (uint32_t)offsetof(YkString, data) - 1u)) {
+        yk_panic(space, "out of memory");
+    }
     return yk_string_new(space, cstr, (uint32_t)len);
 }
 
@@ -1037,7 +1092,12 @@ uint32_t yk_string_len(const YkString* str) {
 YkString* yk_string_concat(YkSpace* space, const YkString* a, const YkString* b) {
     uint32_t alen = (a != NULL) ? a->byte_len : 0u;
     uint32_t blen = (b != NULL) ? b->byte_len : 0u;
-    uint32_t total = alen + blen;
+    uint64_t total64 = (uint64_t)alen + (uint64_t)blen;
+    const uint64_t max_str_bytes = (uint64_t)UINT32_MAX - (uint64_t)offsetof(YkString, data) - 1ULL;
+    if (total64 > max_str_bytes) {
+        yk_panic(space, "out of memory");
+    }
+    uint32_t total = (uint32_t)total64;
     YkString* out = (YkString*)yk_alloc(space, &g_yk_string_type_desc, offsetof(YkString, data) + (size_t)total + 1u);
     out->byte_len = total;
     if (alen > 0) {

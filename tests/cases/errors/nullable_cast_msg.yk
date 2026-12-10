@@ -1,0 +1,12 @@
+interface Animal
+class Dog : Animal
+class Cat : Animal
+
+fun makeAnimal(): Animal = Dog()
+
+fun main(): Int {
+    val a = makeAnimal()
+    val c = a as Cat?
+    println(c == null)
+    return 0
+}

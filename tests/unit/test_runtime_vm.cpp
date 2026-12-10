@@ -247,6 +247,7 @@ const YkTypeDesc g_testNodeTypeDesc = {
     g_testNodeRefOffsets,
     0u,
     0u,
+    0u,
     nullptr,
     0u,
     nullptr,
@@ -417,7 +418,7 @@ YK_TEST(gc_scans_conditional_typed_roots_and_ignores_dirty_union_bits) {
         {1u, v1RefOffs, 0u, nullptr},
     };
     const YkTypeDesc enumTd = {
-        0xCAFE0001ULL, "TestEnum", YK_TYPE_ENUM, static_cast<uint32_t>(sizeof(TestEnumVal)), static_cast<uint32_t>(alignof(TestEnumVal)), 0u, nullptr, 0u, 0u, nullptr, 0u, nullptr, nullptr, 0u, nullptr, 0u, 0u, 0u, nullptr, 2u, evDescs,
+        0xCAFE0001ULL, "TestEnum", YK_TYPE_ENUM, static_cast<uint32_t>(sizeof(TestEnumVal)), static_cast<uint32_t>(alignof(TestEnumVal)), 0u, nullptr, 0u, 0u, 0u, nullptr, 0u, nullptr, nullptr, 0u, nullptr, 0u, 0u, 0u, nullptr, 2u, evDescs,
     };
 
     // 构造外层值 Struct，内嵌: 1 个 Nullable<Ref?> (不走 subFields，而是 Nested Nullable<Node*> 值类型占位) 和 1 个 InlineArray<TestEnum, 2>
@@ -432,7 +433,7 @@ YK_TEST(gc_scans_conditional_typed_roots_and_ignores_dirty_union_bits) {
         TestEnumVal enumArr[2];
     };
     static const YkTypeDesc refSlotTd = {
-        0xCAFE0002ULL, "<ref>", YK_TYPE_ANYREF, static_cast<uint32_t>(sizeof(void*)), static_cast<uint32_t>(alignof(void*)), 0u, nullptr, 0u, 0u, nullptr, 0u, nullptr, nullptr, 0u, nullptr, 0u, 0u, 0u, nullptr, 0u, nullptr,
+        0xCAFE0002ULL, "<ref>", YK_TYPE_ANYREF, static_cast<uint32_t>(sizeof(void*)), static_cast<uint32_t>(alignof(void*)), 0u, nullptr, 0u, 0u, 0u, nullptr, 0u, nullptr, nullptr, 0u, nullptr, 0u, 0u, 0u, nullptr, 0u, nullptr,
     };
     static const uint32_t ptrRefOff[1] = {0u};
     const YkTypeDesc nullableBoxTd = {
@@ -443,6 +444,7 @@ YK_TEST(gc_scans_conditional_typed_roots_and_ignores_dirty_union_bits) {
         static_cast<uint32_t>(alignof(NullablePtrBox)),
         1u,
         ptrRefOff,
+        0u,
         0u,
         0u,
         nullptr,
@@ -464,7 +466,7 @@ YK_TEST(gc_scans_conditional_typed_roots_and_ignores_dirty_union_bits) {
         {static_cast<uint32_t>(offsetof(OuterHolder, enumArr)), 2u, static_cast<uint32_t>(sizeof(TestEnumVal)), &enumTd},
     };
     const YkTypeDesc holderTd = {
-        0xCAFE0004ULL, "OuterHolder", YK_TYPE_STRUCT, static_cast<uint32_t>(sizeof(OuterHolder)), static_cast<uint32_t>(alignof(OuterHolder)), 0u, nullptr, 0u, 0u, nullptr, 0u, nullptr, nullptr, 3u, holderSubs, 0u, 0u, 0u, nullptr, 0u,
+        0xCAFE0004ULL, "OuterHolder", YK_TYPE_STRUCT, static_cast<uint32_t>(sizeof(OuterHolder)), static_cast<uint32_t>(alignof(OuterHolder)), 0u, nullptr, 0u, 0u, 0u, nullptr, 0u, nullptr, nullptr, 3u, holderSubs, 0u, 0u, 0u, nullptr, 0u,
         nullptr,
     };
 
@@ -577,4 +579,252 @@ fun testPanicCaught(): Int {
     YK_ASSERT_EQ(pOut, -4242 + 5);
 
     yk_space_destroy(sp);
+}
+
+namespace {
+
+std::vector<uint8_t> compileTestYkb(const std::string& modName, const std::string& src) {
+    YkCompileOptions opts{};
+    opts.module_name = modName.c_str();
+    opts.file_path = "rt_test.yk";
+    opts.source_utf8 = src.data();
+    opts.source_len = src.size();
+    opts.mode = YK_COMPILE_BYTECODE;
+    opts.arch = YK_ARCH_X64;
+    YkCompileResult* cres = yk_compile(&opts);
+    YK_ASSERT_TRUE(cres != nullptr);
+    YK_ASSERT_EQ(yk_compile_succeeded(cres), 1);
+    size_t sz = 0;
+    const uint8_t* ptr = yk_compile_output_bytes(cres, &sz);
+    std::vector<uint8_t> out(ptr, ptr + sz);
+    yk_compile_result_destroy(cres);
+    return out;
+}
+
+uint32_t readU32Le(const std::vector<uint8_t>& buf, size_t off) {
+    return static_cast<uint32_t>(buf[off]) | (static_cast<uint32_t>(buf[off + 1]) << 8u) | (static_cast<uint32_t>(buf[off + 2]) << 16u) | (static_cast<uint32_t>(buf[off + 3]) << 24u);
+}
+
+void writeU32Le(std::vector<uint8_t>& buf, size_t off, uint32_t v) {
+    buf[off] = static_cast<uint8_t>(v & 0xFFu);
+    buf[off + 1] = static_cast<uint8_t>((v >> 8u) & 0xFFu);
+    buf[off + 2] = static_cast<uint8_t>((v >> 16u) & 0xFFu);
+    buf[off + 3] = static_cast<uint8_t>((v >> 24u) & 0xFFu);
+}
+
+struct YkbTypeOffsetInfo {
+    size_t typeKindOff = 0;
+    size_t elemTypeIdxOff = 0;
+    size_t fieldTypeIdxOff = 0;
+    size_t vtableFuncIdxOff = 0;
+    size_t subFieldTypeIdxOff = 0;
+    uint32_t typeIndex = 0;
+};
+
+// 解析测试字节码中的指定类型记录偏移，用于构造精确的越界/循环元数据破坏用例
+bool locateYkbTypeRecord(const std::vector<uint8_t>& buf, const std::string& targetName, YkbTypeOffsetInfo& out) {
+    size_t pos = 8u; // magic(4) + major(2) + minor(2)
+    uint32_t modLen = readU32Le(buf, pos);
+    pos += 4u + modLen;
+    uint32_t fileCount = readU32Le(buf, pos);
+    pos += 4u;
+    for (uint32_t fi = 0; fi < fileCount; ++fi) {
+        uint32_t sl = readU32Le(buf, pos);
+        pos += 4u + sl;
+    }
+    uint32_t typeCount = readU32Le(buf, pos);
+    pos += 4u;
+    for (uint32_t ti = 0; ti < typeCount; ++ti) {
+        pos += 8u; // typeHash
+        uint32_t nlen = readU32Le(buf, pos);
+        pos += 4u;
+        std::string tname(reinterpret_cast<const char*>(&buf[pos]), nlen);
+        pos += nlen;
+        size_t kindOff = pos;
+        pos += 1u; // kind
+        pos += 16u; // size, align, heap_size, heap_align
+        size_t elemOff = pos;
+        pos += 8u; // elem_type_idx, array_len
+        uint32_t fCount = readU32Le(buf, pos);
+        uint32_t rCount = readU32Le(buf, pos + 4u);
+        uint32_t iCount = readU32Le(buf, pos + 8u);
+        uint32_t vCount = readU32Le(buf, pos + 12u);
+        pos += 24u; // fCount, rCount, iCount, vCount, nullable_has_off, elem_stride
+        uint32_t sCount = readU32Le(buf, pos);
+        uint32_t evCount = readU32Le(buf, pos + 4u);
+        pos += 8u;
+        size_t firstFieldTypeOff = pos + 4u;
+        pos += static_cast<size_t>(fCount) * 8u;
+        pos += static_cast<size_t>(rCount) * 4u;
+        pos += static_cast<size_t>(iCount) * 8u;
+        size_t firstVtableFuncOff = pos + 8u;
+        pos += static_cast<size_t>(vCount) * 12u;
+        size_t firstSubTypeOff = pos + 12u;
+        pos += static_cast<size_t>(sCount) * 16u;
+        for (uint32_t ev = 0; ev < evCount; ++ev) {
+            uint32_t er = readU32Le(buf, pos);
+            uint32_t es = readU32Le(buf, pos + 4u);
+            pos += 8u + static_cast<size_t>(er) * 4u + static_cast<size_t>(es) * 16u;
+        }
+        if (tname == targetName) {
+            out.typeIndex = ti;
+            out.typeKindOff = kindOff;
+            out.elemTypeIdxOff = elemOff;
+            out.fieldTypeIdxOff = (fCount > 0u) ? firstFieldTypeOff : 0u;
+            out.vtableFuncIdxOff = (vCount > 0u) ? firstVtableFuncOff : 0u;
+            out.subFieldTypeIdxOff = (sCount > 0u) ? firstSubTypeOff : 0u;
+            return true;
+        }
+    }
+    return false;
+}
+
+std::string bindConstRefs(YkSpace* /*space*/, const std::string_view& sv, const bool& flag, const int32_t& x, int32_t y) {
+    return std::string(sv) + ":" + (flag ? "T" : "F") + ":" + std::to_string(x + y);
+}
+
+} // namespace
+
+YK_TEST(runtime_m2_duplicate_module_init_panic_args_align_and_bind) {
+    yk_vm_install();
+
+    // 1. 同空间同名 .ykb 拒绝覆盖（不触发 UAF）+ args==NULL 参数检查
+    {
+        auto bc = compileTestYkb("dup_mod", R"(
+class Box(val v: Int)
+fun makeBox(v: Int): Box = Box(v)
+fun addTwo(a: Int, b: Int): Int = a + b
+fun makeFn(k: Int): (Int) -> Int = { x -> x + k }
+)");
+        YkSpace* sp = yk_space_create();
+        yk_space_register_std_natives(sp);
+        char mn[64] = {0};
+        YK_ASSERT_EQ(yk_space_load_bytecode(sp, bc.data(), bc.size(), mn, sizeof(mn)), YK_OK);
+
+        void* aliveObj = nullptr;
+        int32_t v = 77;
+        YK_ASSERT_EQ(yk_space_call(sp, "dup_mod", "makeBox", &v, &aliveObj), YK_OK);
+        yk_root_add(sp, aliveObj);
+
+        char mn2[64] = {0};
+        YK_ASSERT_EQ(yk_space_load_bytecode(sp, bc.data(), bc.size(), mn2, sizeof(mn2)), YK_ERR_INVALID_ARG);
+        yk_gc_collect(sp);
+
+        int32_t ab[2] = {3, 4};
+        int32_t sum = 0;
+        YK_ASSERT_EQ(yk_space_call(sp, "dup_mod", "addTwo", ab, &sum), YK_OK);
+        YK_ASSERT_EQ(sum, 7);
+        YK_ASSERT_EQ(yk_space_call(sp, "dup_mod", "addTwo", nullptr, &sum), YK_ERR_INVALID_ARG);
+
+        YkClosure* fn = nullptr;
+        int32_t k = 10;
+        YK_ASSERT_EQ(yk_space_call(sp, "dup_mod", "makeFn", &k, &fn), YK_OK);
+        YK_ASSERT_TRUE(fn != nullptr);
+        YK_ASSERT_EQ(yk_closure_call(sp, fn, nullptr, &sum), YK_ERR_INVALID_ARG);
+
+        yk_root_remove(sp, aliveObj);
+        yk_space_destroy(sp);
+    }
+
+    // 2. VM <init> 顶层初始化 panic 后回滚模块，阻止残留半初始化状态
+    {
+        auto badInitBc = compileTestYkb("vm_init_fail", R"(
+fun boom(): Int {
+    panic("vm-init-panic")
+    return 1
+}
+val g: Int = boom()
+fun readG(): Int = g
+)");
+        YkSpace* sp = yk_space_create();
+        yk_space_register_std_natives(sp);
+        char mn[64] = {0};
+        YK_ASSERT_EQ(yk_space_load_bytecode(sp, badInitBc.data(), badInitBc.size(), mn, sizeof(mn)), YK_ERR_PANIC);
+        int32_t out = 0;
+        YK_ASSERT_TRUE(yk_space_call(sp, "vm_init_fail", "readG", nullptr, &out) != YK_OK);
+        yk_gc_collect(sp);
+        yk_space_destroy(sp);
+    }
+
+    // 3. yk_alloc 支持 heap_align > 16 并在大块池上对齐分配与回收
+    {
+        YkSpace* sp = yk_space_create();
+        const YkTypeDesc alignedTd = {
+            0xCAFE6401ULL, "Aligned64", YK_TYPE_CLASS, 8u, 8u, 0u, nullptr, 64u, 64u, 0u, nullptr, 0u, nullptr, nullptr, 0u, nullptr, 0u, 0u, 0u, nullptr, 0u, nullptr,
+        };
+        void* obj = yk_alloc(sp, &alignedTd, 64u);
+        YK_ASSERT_TRUE(obj != nullptr);
+        YK_ASSERT_EQ(reinterpret_cast<uintptr_t>(obj) % 64u, static_cast<uintptr_t>(0u));
+        yk_root_add(sp, obj);
+        yk_gc_collect(sp);
+        yk_root_remove(sp, obj);
+        yk_gc_collect(sp);
+        yk_space_destroy(sp);
+    }
+
+    // 4. bind.hpp const T& 参数特化归一化与参数偏移正确性
+    {
+        auto nativeBc = compileTestYkb("bind_ref_mod", R"(
+@Native("t.bind_refs")
+fun callRefs(s: String, f: Boolean, a: Int, b: Int): String
+fun test(): String = callRefs("hi", true, 20, 22)
+)");
+        YkSpace* sp = yk_space_create();
+        yk_space_register_std_natives(sp);
+        yk_space_register_native(sp, "t.bind_refs", yk_bind<&bindConstRefs>());
+        char mn[64] = {0};
+        YK_ASSERT_EQ(yk_space_load_bytecode(sp, nativeBc.data(), nativeBc.size(), mn, sizeof(mn)), YK_OK);
+        YkString* sOut = nullptr;
+        YK_ASSERT_EQ(yk_space_call(sp, "bind_ref_mod", "test", nullptr, &sOut), YK_OK);
+        YK_ASSERT_TRUE(sOut != nullptr);
+        YK_ASSERT_EQ(std::string(yk_string_data(sOut), yk_string_len(sOut)), std::string("hi:T:42"));
+        yk_space_destroy(sp);
+    }
+
+    // 5. ykb_loader 元数据篡改防线：elem_type_idx==0 / fields 越界 / vtable 越界 / sub_fields 循环
+    {
+        auto metaBc = compileTestYkb("bad_meta", R"(
+interface I { fun ping(): Int }
+class C(val arr: InlineArray<String, 2>) : I {
+    override fun ping(): Int = arr[0].length
+}
+fun mk(): Int = C(InlineArray<String, 2> { "a" }).ping()
+)");
+        YkbTypeOffsetInfo arrInfo{};
+        YkbTypeOffsetInfo clsInfo{};
+        YK_ASSERT_TRUE(locateYkbTypeRecord(metaBc, "InlineArray<String, 2>", arrInfo));
+        YK_ASSERT_TRUE(locateYkbTypeRecord(metaBc, "C", clsInfo));
+        YK_ASSERT_TRUE(clsInfo.fieldTypeIdxOff > 0u);
+        YK_ASSERT_TRUE(clsInfo.vtableFuncIdxOff > 0u);
+        YK_ASSERT_TRUE(clsInfo.subFieldTypeIdxOff > 0u);
+
+        auto tryLoadBad = [](const std::vector<uint8_t>& bad) {
+            YkSpace* sp = yk_space_create();
+            char mn[64] = {0};
+            YkStatus st = yk_space_load_bytecode(sp, bad.data(), bad.size(), mn, sizeof(mn));
+            yk_space_destroy(sp);
+            return st != YK_OK;
+        };
+
+        {
+            auto b1 = metaBc;
+            writeU32Le(b1, arrInfo.elemTypeIdxOff, 0u);
+            YK_ASSERT_TRUE(tryLoadBad(b1));
+        }
+        {
+            auto b2 = metaBc;
+            writeU32Le(b2, clsInfo.fieldTypeIdxOff, 99999u);
+            YK_ASSERT_TRUE(tryLoadBad(b2));
+        }
+        {
+            auto b3 = metaBc;
+            writeU32Le(b3, clsInfo.vtableFuncIdxOff, 99999u);
+            YK_ASSERT_TRUE(tryLoadBad(b3));
+        }
+        {
+            auto b4 = metaBc;
+            writeU32Le(b4, clsInfo.subFieldTypeIdxOff, clsInfo.typeIndex);
+            YK_ASSERT_TRUE(tryLoadBad(b4));
+        }
+    }
 }

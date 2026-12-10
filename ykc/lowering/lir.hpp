@@ -151,6 +151,7 @@ struct LirLocal {
 struct LirGlobal {
     uint32_t id = 0;
     TypeId type = INVALID_TYPE_ID;
+    uint32_t explicitAlign = 0;
     std::string name;
 };
 

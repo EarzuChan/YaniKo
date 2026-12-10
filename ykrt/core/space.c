@@ -52,6 +52,17 @@ void ykrt_scan_vm_roots(YkSpace* space, YkRootVisitFn visitor, void* ctx) {
     }
 }
 
+void ykrt_call_vm_vmethod(YkSpace* space, void* vm_module, uint32_t vm_func_idx, void* args, void* ret) {
+    if (space == NULL || vm_module == NULL || !g_vm_registered || g_vm_hooks.call_vm_vmethod == NULL || space->vm_state == NULL) {
+        yk_panic(space, "missing virtual dispatch target");
+    }
+    g_vm_hooks.call_vm_vmethod(space, space->vm_state, vm_module, vm_func_idx, args, ret);
+}
+
+int ykrt_space_has_active_frames(const YkSpace* space) {
+    return (space != NULL && space->top_frame != NULL) ? 1 : 0;
+}
+
 static void* get_vm_watermark(YkSpace* space) {
     if (g_vm_registered && g_vm_hooks.get_frame_watermark != NULL && space->vm_state != NULL) {
         return g_vm_hooks.get_frame_watermark(space->vm_state);
@@ -87,7 +98,7 @@ void yk_space_destroy(YkSpace* space) {
     }
     if (space->modules != NULL) {
         for (uint32_t i = 0; i < space->module_cap; ++i) {
-            free(space->modules[i].globals);
+            free(space->modules[i].globals_alloc != NULL ? space->modules[i].globals_alloc : space->modules[i].globals);
             free(space->modules[i].natives);
             free(space->modules[i].singletons);
         }
@@ -377,9 +388,27 @@ YkStatus yk_space_load_module(YkSpace* space, const char* module_name) {
     }
 
     void* globals = NULL;
+    void* globals_alloc = NULL;
     if (desc->globals_size > 0) {
-        globals = calloc(1, desc->globals_size);
-        if (globals == NULL) {
+        size_t g_align = (desc->globals_align > 16u) ? desc->globals_align : 16u;
+        if ((g_align & (g_align - 1u)) != 0u) {
+            g_align = 16u;
+        }
+        if (g_align <= 16u) {
+            globals_alloc = calloc(1, desc->globals_size);
+            globals = globals_alloc;
+        } else {
+            if (desc->globals_size > (SIZE_MAX - g_align)) {
+                free(natives);
+                format_space_error(space, "globals size overflow for '%s'", module_name);
+                return YK_ERR_OOM;
+            }
+            globals_alloc = calloc(1, desc->globals_size + g_align - 1u);
+            if (globals_alloc != NULL) {
+                globals = (void*)(((uintptr_t)globals_alloc + g_align - 1u) & ~(uintptr_t)(g_align - 1u));
+            }
+        }
+        if (globals_alloc == NULL) {
             free(natives);
             format_space_error(space, "out of memory allocating globals for '%s'", module_name);
             return YK_ERR_OOM;
@@ -390,7 +419,7 @@ YkStatus yk_space_load_module(YkSpace* space, const char* module_name) {
     if (desc->singleton_count > 0 && desc->singletons != NULL) {
         singletons = (YkSingletonSlot*)calloc(desc->singleton_count, sizeof(YkSingletonSlot));
         if (singletons == NULL) {
-            free(globals);
+            free(globals_alloc);
             free(natives);
             format_space_error(space, "out of memory allocating singletons for '%s'", module_name);
             return YK_ERR_OOM;
@@ -404,6 +433,7 @@ YkStatus yk_space_load_module(YkSpace* space, const char* module_name) {
 
     space->modules[slot].desc = desc;
     space->modules[slot].globals = globals;
+    space->modules[slot].globals_alloc = globals_alloc;
     space->modules[slot].natives = natives;
     space->modules[slot].singletons = singletons;
 
@@ -420,6 +450,10 @@ YkStatus yk_space_load_module(YkSpace* space, const char* module_name) {
 
         if (setjmp(entry.buf) != 0) {
             unwind_restore_entry(space, &entry);
+            memset(&space->modules[slot], 0, sizeof(space->modules[slot]));
+            free(singletons);
+            free(globals_alloc);
+            free(natives);
             return YK_ERR_PANIC;
         }
 
@@ -573,6 +607,10 @@ YkStatus yk_space_call(YkSpace* space, const char* module_name, const char* func
             format_space_error(space, "function '%s' not found in module '%s'", func_name, module_name);
             return YK_ERR_NOT_FOUND;
         }
+        if (fn->param_count > 0u && args == NULL) {
+            format_space_error(space, "missing arguments for function '%s'", func_name);
+            return YK_ERR_INVALID_ARG;
+        }
 
         YkUnwindEntry entry;
         entry.prev = space->unwind_top;
@@ -646,6 +684,10 @@ YkStatus yk_closure_call(YkSpace* space, YkClosure* closure, void* args, void* r
     }
     if (closure->entry == NULL) {
         format_space_error(space, "closure has no entry point");
+        return YK_ERR_INVALID_ARG;
+    }
+    if (closure->param_count > 0u && args == NULL) {
+        format_space_error(space, "missing arguments for closure call");
         return YK_ERR_INVALID_ARG;
     }
 

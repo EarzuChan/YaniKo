@@ -166,8 +166,18 @@ struct ConstPoolEntry {
 
 } // namespace
 
-std::vector<uint8_t> emitBytecode(const LirModule& mod) {
+std::vector<uint8_t> emitBytecode(const LirModule& mod, DiagnosticEngine& diag) {
     std::vector<uint8_t> out;
+
+    const auto& allTypes = mod.types.allTypes();
+    if (allTypes.size() > 65536u) {
+        diag.error(mod.sourceFile, SourceLoc{1, 1, 0, 0}, "bytecode type table size exceeds 65535 limit");
+        return {};
+    }
+    if (mod.functions.size() > 65536u) {
+        diag.error(mod.sourceFile, SourceLoc{1, 1, 0, 0}, "bytecode function count exceeds 65535 limit");
+        return {};
+    }
 
     // 收集常量池与文件表
     std::vector<ConstPoolEntry> constPool;
@@ -268,6 +278,26 @@ std::vector<uint8_t> emitBytecode(const LirModule& mod) {
     };
 
     for (const auto& fn : mod.functions) {
+        const std::string& fnFile = fn.sourceFile.empty() ? mod.sourceFile : fn.sourceFile;
+        auto failLimit = [&](const SourceLoc& loc, const std::string& msg) -> std::vector<uint8_t> {
+            diag.error(fnFile, loc, msg);
+            return {};
+        };
+        auto checkU16Val = [&](uint32_t v, const char* what, const SourceLoc& loc) -> bool {
+            if (v > 65535u) {
+                diag.error(fnFile, loc, std::string(what) + " exceeds 65535 limit");
+                return false;
+            }
+            return true;
+        };
+        auto checkRegId = [&](uint32_t r, const SourceLoc& loc) -> bool {
+            if (r == INVALID_LIR_ID || r > 65535u) {
+                diag.error(fnFile, loc, "bytecode register index exceeds 65535 limit");
+                return false;
+            }
+            return true;
+        };
+
         EmittedFunc ef;
         ef.name = fn.name;
         ef.fileIndex = internFile(fn.sourceFile);
@@ -275,6 +305,9 @@ std::vector<uint8_t> emitBytecode(const LirModule& mod) {
         ef.firstParamMutRef = fn.firstParamIsMutatingRef ? 1u : 0u;
         ef.isNative = fn.isNative ? 1u : 0u;
         ef.nativeIndex = fn.isNative ? internNative(fn.nativeName) : 0u;
+        if (!checkU16Val(static_cast<uint32_t>(fn.paramTypes.size()), "bytecode parameter count", SourceLoc{fn.declLine, 1, 0, 0})) {
+            return {};
+        }
         ef.paramCount = static_cast<uint16_t>(fn.paramTypes.size());
 
         if (fn.isNative) {
@@ -286,18 +319,18 @@ std::vector<uint8_t> emitBytecode(const LirModule& mod) {
             continue;
         }
 
-        uint16_t maxCallArgs = 0;
+        uint32_t maxCallArgs = 0;
         bool usesDecodeNext = false;
         bool usesVCall = false;
         for (const auto& bb : fn.blocks) {
             for (const auto& inst : bb.insts) {
                 if (inst.op == LirOp::Call || inst.op == LirOp::VCall) {
-                    maxCallArgs = std::max(maxCallArgs, static_cast<uint16_t>(inst.args.size()));
+                    maxCallArgs = std::max(maxCallArgs, static_cast<uint32_t>(inst.args.size()));
                     if (inst.op == LirOp::VCall) {
                         usesVCall = true;
                     }
                 } else if (inst.op == LirOp::CallClosure) {
-                    maxCallArgs = std::max(maxCallArgs, static_cast<uint16_t>(inst.args.size() + 1u));
+                    maxCallArgs = std::max(maxCallArgs, static_cast<uint32_t>(inst.args.size() + 1u));
                 } else if (inst.op == LirOp::StrDecodeNext) {
                     usesDecodeNext = true;
                 }
@@ -306,9 +339,13 @@ std::vector<uint8_t> emitBytecode(const LirModule& mod) {
         if (usesDecodeNext && maxCallArgs < 2u) {
             maxCallArgs = 2u;
         }
-        uint16_t argWindowBase = static_cast<uint16_t>(fn.locals.size());
-        uint16_t vslotReg = static_cast<uint16_t>(argWindowBase + maxCallArgs);
-        uint16_t regCount = static_cast<uint16_t>(argWindowBase + maxCallArgs + (usesVCall ? 1u : 0u));
+        uint32_t argWindowBaseU32 = static_cast<uint32_t>(fn.locals.size());
+        uint32_t regCountU32 = argWindowBaseU32 + maxCallArgs + (usesVCall ? 1u : 0u);
+        if (regCountU32 > 65535u) {
+            return failLimit(SourceLoc{fn.declLine, 1, 0, 0}, "bytecode register count exceeds 65535 limit");
+        }
+        uint16_t argWindowBase = static_cast<uint16_t>(argWindowBaseU32);
+        uint16_t regCount = static_cast<uint16_t>(regCountU32);
 
         ef.localTypeIndices.reserve(regCount);
         for (const auto& l : fn.locals) {
@@ -337,6 +374,15 @@ std::vector<uint8_t> emitBytecode(const LirModule& mod) {
             for (const auto& inst : bb.insts) {
                 uint32_t line = inst.loc.line;
                 uint8_t sub = toSubType(mod.types, inst.type);
+                if (inst.dst != INVALID_LIR_ID && !checkRegId(inst.dst, inst.loc)) {
+                    return {};
+                }
+                if (inst.lhs != INVALID_LIR_ID && !checkRegId(inst.lhs, inst.loc)) {
+                    return {};
+                }
+                if (inst.rhs != INVALID_LIR_ID && !checkRegId(inst.rhs, inst.loc)) {
+                    return {};
+                }
                 switch (inst.op) {
                 case LirOp::ConstInt:
                     if (sub == YK_STY_I64 || sub == YK_STY_U64) {
@@ -493,6 +539,9 @@ std::vector<uint8_t> emitBytecode(const LirModule& mod) {
                     emitWithLine(yk_encode_insn_abc(YK_OP_PANIC_STR, 0u, static_cast<uint16_t>(inst.lhs), 0u, 0u), line);
                     break;
                 case LirOp::StrDecodeNext:
+                    if (!checkRegId(inst.targetId, inst.loc)) {
+                        return {};
+                    }
                     emitWithLine(yk_encode_insn_abc(YK_OP_MOV, YK_STY_I32, argWindowBase, static_cast<uint16_t>(inst.rhs), 0u), line);
                     emitWithLine(yk_encode_insn_abc(YK_OP_STR_DECODE_NEXT, 0u, static_cast<uint16_t>(inst.dst), static_cast<uint16_t>(inst.lhs), argWindowBase), line);
                     emitWithLine(yk_encode_insn_abc(YK_OP_MOV, YK_STY_I32, static_cast<uint16_t>(inst.rhs), argWindowBase, 0u), line);
@@ -508,18 +557,30 @@ std::vector<uint8_t> emitBytecode(const LirModule& mod) {
                     emitWithLine(yk_encode_insn_abc(YK_OP_HASH_SCALAR, toSubType(mod.types, inst.srcType), static_cast<uint16_t>(inst.dst), static_cast<uint16_t>(inst.lhs), 0u), line);
                     break;
                 case LirOp::FieldGet:
+                    if (!checkU16Val(inst.targetId, "bytecode field index", inst.loc)) {
+                        return {};
+                    }
                     emitWithLine(yk_encode_insn_abc(YK_OP_FIELD_GET, sub, static_cast<uint16_t>(inst.dst), static_cast<uint16_t>(inst.lhs), static_cast<uint16_t>(inst.targetId)), line);
                     break;
                 case LirOp::FieldSet:
+                    if (!checkU16Val(inst.targetId, "bytecode field index", inst.loc)) {
+                        return {};
+                    }
                     emitWithLine(yk_encode_insn_abc(YK_OP_FIELD_SET, toSubType(mod.types, inst.srcType), static_cast<uint16_t>(inst.lhs), static_cast<uint16_t>(inst.rhs), static_cast<uint16_t>(inst.targetId)), line);
                     break;
                 case LirOp::ClassAlloc:
                     emitWithLine(yk_encode_insn_aimm(YK_OP_CLASS_ALLOC, 0u, static_cast<uint16_t>(inst.dst), inst.type), line);
                     break;
                 case LirOp::ClassFieldGet:
+                    if (!checkU16Val(inst.targetId, "bytecode field index", inst.loc)) {
+                        return {};
+                    }
                     emitWithLine(yk_encode_insn_abc(YK_OP_CLASS_FIELD_GET, sub, static_cast<uint16_t>(inst.dst), static_cast<uint16_t>(inst.lhs), static_cast<uint16_t>(inst.targetId)), line);
                     break;
                 case LirOp::ClassFieldSet:
+                    if (!checkU16Val(inst.targetId, "bytecode field index", inst.loc)) {
+                        return {};
+                    }
                     emitWithLine(yk_encode_insn_abc(YK_OP_CLASS_FIELD_SET, toSubType(mod.types, inst.srcType), static_cast<uint16_t>(inst.lhs), static_cast<uint16_t>(inst.rhs), static_cast<uint16_t>(inst.targetId)), line);
                     break;
                 case LirOp::GetSingleton:
@@ -547,21 +608,45 @@ std::vector<uint8_t> emitBytecode(const LirModule& mod) {
                     emitWithLine(yk_encode_insn_abc(YK_OP_ANY_EQ, 0u, static_cast<uint16_t>(inst.dst), static_cast<uint16_t>(inst.lhs), static_cast<uint16_t>(inst.rhs)), line);
                     break;
                 case LirOp::VCall: {
+                    if (inst.args.size() > 255u) {
+                        return failLimit(inst.loc, "bytecode virtual call argument count exceeds 255 limit");
+                    }
+                    std::vector<uint32_t> argTypes;
+                    argTypes.reserve(inst.args.size());
                     for (size_t ai = 0; ai < inst.args.size(); ++ai) {
+                        if (!checkRegId(inst.args[ai], inst.loc)) {
+                            return {};
+                        }
                         uint16_t dstReg = static_cast<uint16_t>(argWindowBase + ai);
                         uint16_t srcReg = static_cast<uint16_t>(inst.args[ai]);
-                        emitWithLine(yk_encode_insn_abc(YK_OP_MOV, 0u, dstReg, srcReg, 0u), line);
+                        TypeId pt = fn.locals[srcReg].type;
+                        argTypes.push_back(mod.types.isValid(pt) ? pt : 0u);
+                        if (mod.types.isAggregate(pt)) {
+                            emitWithLine(yk_encode_insn_abc(YK_OP_MOV_PTR, 0u, dstReg, srcReg, 0u), line);
+                        } else {
+                            emitWithLine(yk_encode_insn_abc(YK_OP_MOV, 0u, dstReg, srcReg, 0u), line);
+                        }
                     }
+                    uint16_t slotReg = static_cast<uint16_t>(argWindowBase + inst.args.size());
                     uint32_t cidx = internU64(inst.immU64);
-                    emitWithLine(yk_encode_insn_aimm(YK_OP_CONST_POOL, 0u, vslotReg, cidx), line);
+                    emitWithLine(yk_encode_insn_aimm(YK_OP_CONST_POOL, 0u, slotReg, cidx), line);
+                    TypeId retTypeId = (inst.dst != INVALID_LIR_ID && mod.types.isValid(inst.type)) ? inst.type : mod.types.unitType();
+                    uint32_t sigIdx = internCallSig(mod.types.isValid(retTypeId) ? retTypeId : 0u, argTypes);
+                    if (!checkU16Val(sigIdx, "bytecode call signature index", inst.loc)) {
+                        return {};
+                    }
                     uint16_t dstReg = (inst.dst != INVALID_LIR_ID) ? static_cast<uint16_t>(inst.dst) : argWindowBase;
                     if (regCount <= dstReg) {
-                        regCount = static_cast<uint16_t>(dstReg + 1u);
+                        uint32_t newRegCount = static_cast<uint32_t>(dstReg) + 1u;
+                        if (newRegCount > 65535u) {
+                            return failLimit(inst.loc, "bytecode register count exceeds 65535 limit");
+                        }
+                        regCount = static_cast<uint16_t>(newRegCount);
                         while (ef.localTypeIndices.size() < regCount) {
                             ef.localTypeIndices.push_back(0u);
                         }
                     }
-                    emitWithLine(yk_encode_insn_abc(YK_OP_VCALL, static_cast<uint8_t>(inst.args.size()), dstReg, argWindowBase, vslotReg), line);
+                    emitWithLine(yk_encode_insn_abc(YK_OP_VCALL, static_cast<uint8_t>(inst.args.size()), dstReg, argWindowBase, static_cast<uint16_t>(sigIdx)), line);
                     break;
                 }
                 case LirOp::BoundsCheck:
@@ -598,8 +683,14 @@ std::vector<uint8_t> emitBytecode(const LirModule& mod) {
                     emitWithLine(yk_encode_insn_abc(YK_OP_RANGE_FIELD, 4u, static_cast<uint16_t>(inst.dst), static_cast<uint16_t>(inst.lhs), 0u), line);
                     break;
                 case LirOp::Call: {
+                    if (!checkU16Val(inst.targetId, "bytecode function index", inst.loc)) {
+                        return {};
+                    }
                     const auto& calleeFn = mod.functions[inst.targetId];
                     for (size_t ai = 0; ai < inst.args.size(); ++ai) {
+                        if (!checkRegId(inst.args[ai], inst.loc)) {
+                            return {};
+                        }
                         uint16_t dstReg = static_cast<uint16_t>(argWindowBase + ai);
                         uint16_t srcReg = static_cast<uint16_t>(inst.args[ai]);
                         if ((ai == 0 && calleeFn.firstParamIsMutatingRef) || (ai < calleeFn.paramTypes.size() && mod.types.isAggregate(calleeFn.paramTypes[ai]))) {
@@ -610,7 +701,11 @@ std::vector<uint8_t> emitBytecode(const LirModule& mod) {
                     }
                     uint16_t dstReg = (inst.dst != INVALID_LIR_ID) ? static_cast<uint16_t>(inst.dst) : argWindowBase;
                     if (regCount <= dstReg) {
-                        regCount = static_cast<uint16_t>(dstReg + 1u);
+                        uint32_t newRegCount = static_cast<uint32_t>(dstReg) + 1u;
+                        if (newRegCount > 65535u) {
+                            return failLimit(inst.loc, "bytecode register count exceeds 65535 limit");
+                        }
+                        regCount = static_cast<uint16_t>(newRegCount);
                         while (ef.localTypeIndices.size() < regCount) {
                             ef.localTypeIndices.push_back(0u);
                         }
@@ -643,9 +738,15 @@ std::vector<uint8_t> emitBytecode(const LirModule& mod) {
                     emitWithLine(yk_encode_insn_aimm(YK_OP_ENUM_SET_TAG, inst.immBool ? 1u : 0u, static_cast<uint16_t>(inst.dst), static_cast<uint32_t>(inst.immU64)), line);
                     break;
                 case LirOp::EnumFieldGet:
+                    if (!checkU16Val(inst.targetId, "bytecode enum field index", inst.loc)) {
+                        return {};
+                    }
                     emitWithLine(yk_encode_insn_abc(YK_OP_FIELD_GET, sub, static_cast<uint16_t>(inst.dst), static_cast<uint16_t>(inst.lhs), static_cast<uint16_t>(inst.targetId)), line);
                     break;
                 case LirOp::EnumFieldSet:
+                    if (!checkU16Val(inst.targetId, "bytecode enum field index", inst.loc)) {
+                        return {};
+                    }
                     emitWithLine(yk_encode_insn_abc(YK_OP_FIELD_SET, toSubType(mod.types, inst.srcType), static_cast<uint16_t>(inst.lhs), static_cast<uint16_t>(inst.rhs), static_cast<uint16_t>(inst.targetId)), line);
                     break;
                 case LirOp::PanicNullAssert:
@@ -662,16 +763,25 @@ std::vector<uint8_t> emitBytecode(const LirModule& mod) {
                     break;
                 }
                 case LirOp::ClosureNew: {
+                    if (!checkU16Val(inst.targetId, "bytecode closure target index", inst.loc)) {
+                        return {};
+                    }
                     uint8_t hasEnv = (inst.lhs != INVALID_LIR_ID) ? 1u : 0u;
                     uint16_t envReg = hasEnv ? static_cast<uint16_t>(inst.lhs) : 0u;
                     emitWithLine(yk_encode_insn_abc(YK_OP_CLOSURE_NEW, hasEnv, static_cast<uint16_t>(inst.dst), envReg, static_cast<uint16_t>(inst.targetId)), line);
                     break;
                 }
                 case LirOp::CallClosure: {
+                    if (inst.args.size() > 255u) {
+                        return failLimit(inst.loc, "bytecode closure call argument count exceeds 255 limit");
+                    }
                     emitWithLine(yk_encode_insn_abc(YK_OP_MOV, 0u, argWindowBase, static_cast<uint16_t>(inst.lhs), 0u), line);
                     std::vector<uint32_t> argTypes;
                     argTypes.reserve(inst.args.size());
                     for (size_t ai = 0; ai < inst.args.size(); ++ai) {
+                        if (!checkRegId(inst.args[ai], inst.loc)) {
+                            return {};
+                        }
                         uint16_t dstReg = static_cast<uint16_t>(argWindowBase + 1u + ai);
                         uint16_t srcReg = static_cast<uint16_t>(inst.args[ai]);
                         TypeId pt = fn.locals[srcReg].type;
@@ -684,9 +794,16 @@ std::vector<uint8_t> emitBytecode(const LirModule& mod) {
                     }
                     TypeId retTypeId = (inst.dst != INVALID_LIR_ID && mod.types.isValid(inst.type)) ? inst.type : mod.types.unitType();
                     uint32_t sigIdx = internCallSig(mod.types.isValid(retTypeId) ? retTypeId : 0u, argTypes);
+                    if (!checkU16Val(sigIdx, "bytecode call signature index", inst.loc)) {
+                        return {};
+                    }
                     uint16_t dstReg = (inst.dst != INVALID_LIR_ID) ? static_cast<uint16_t>(inst.dst) : argWindowBase;
                     if (regCount <= dstReg) {
-                        regCount = static_cast<uint16_t>(dstReg + 1u);
+                        uint32_t newRegCount = static_cast<uint32_t>(dstReg) + 1u;
+                        if (newRegCount > 65535u) {
+                            return failLimit(inst.loc, "bytecode register count exceeds 65535 limit");
+                        }
+                        regCount = static_cast<uint16_t>(newRegCount);
                         while (ef.localTypeIndices.size() < regCount) {
                             ef.localTypeIndices.push_back(0u);
                         }
@@ -707,6 +824,9 @@ std::vector<uint8_t> emitBytecode(const LirModule& mod) {
                 }
                 break;
             case LirTerm::Kind::Branch: {
+                if (!checkRegId(bb.term.valueLocal, bb.term.loc)) {
+                    return {};
+                }
                 uint32_t brIdx = static_cast<uint32_t>(ef.insns.size());
                 emitWithLine(yk_encode_insn_aimm(YK_OP_BR_FALSE, 0u, static_cast<uint16_t>(bb.term.valueLocal), 0u), tline);
                 patches.push_back(JumpPatch{brIdx, bb.term.targetFalse, YK_OP_BR_FALSE, static_cast<uint16_t>(bb.term.valueLocal)});
@@ -719,6 +839,9 @@ std::vector<uint8_t> emitBytecode(const LirModule& mod) {
             }
             case LirTerm::Kind::Return:
                 if (bb.term.hasReturnValue) {
+                    if (!checkRegId(bb.term.valueLocal, bb.term.loc)) {
+                        return {};
+                    }
                     emitWithLine(yk_encode_insn_abc(YK_OP_RET, 0u, static_cast<uint16_t>(bb.term.valueLocal), 0u, 0u), tline);
                 } else {
                     emitWithLine(yk_encode_insn_abc(YK_OP_RET_VOID, 0u, 0u, 0u, 0u), tline);
@@ -765,7 +888,6 @@ std::vector<uint8_t> emitBytecode(const LirModule& mod) {
         writeString(out, f);
     }
 
-    const auto& allTypes = mod.types.allTypes();
     writeU32(out, static_cast<uint32_t>(allTypes.size()));
     for (const auto& ti : allTypes) {
         const auto& refVec = (ti.kind == TypeKind::Class) ? ti.heapRefOffsets : ti.refOffsets;
@@ -777,6 +899,7 @@ std::vector<uint8_t> emitBytecode(const LirModule& mod) {
         writeU32(out, ti.size);
         writeU32(out, ti.align);
         writeU32(out, ti.heapSize);
+        writeU32(out, ti.heapAlign);
         writeU32(out, mod.types.isValid(ti.elemType) ? ti.elemType : 0u);
         writeU32(out, ti.arrayLen);
         writeU32(out, static_cast<uint32_t>(ti.fields.size()));

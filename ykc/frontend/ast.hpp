@@ -177,7 +177,7 @@ struct AstExpr {
     std::vector<std::string> templateParts;
     std::vector<std::unique_ptr<AstExpr>> templateExprs;
 
-    // Ident / MemberAccess / Break / Continue label
+    // Ident / MemberAccess / Break / Continue 标签
     std::string name;
 
     // MemberAccess / IndexAccess

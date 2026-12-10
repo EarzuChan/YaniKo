@@ -228,9 +228,19 @@ if(NOT YK_IS_CROSS)
         COMMENT "Generating C11 for host_mod"
         VERBATIM
     )
+    set(HOST_INIT_PANIC_C "${CMAKE_BINARY_DIR}/generated/host_init_panic.c")
+    add_custom_command(
+        OUTPUT "${HOST_INIT_PANIC_C}"
+        COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_BINARY_DIR}/generated"
+        COMMAND yani build "${CMAKE_CURRENT_SOURCE_DIR}/tests/host/host_init_panic.yk" --aot --target "${YK_TARGET_ARCH}" --crt "${YK_CRT}" --out "${CMAKE_BINARY_DIR}/generated"
+        DEPENDS yani "${CMAKE_CURRENT_SOURCE_DIR}/tests/host/host_init_panic.yk"
+        COMMENT "Generating C11 for host_init_panic"
+        VERBATIM
+    )
     add_executable(host_tests
         tests/host/host_tests.cpp
         "${HOST_MOD_C}"
+        "${HOST_INIT_PANIC_C}"
     )
     target_include_directories(host_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
     target_compile_definitions(host_tests PRIVATE "YK_HOST_MOD_PATH=\"${CMAKE_CURRENT_SOURCE_DIR}/tests/host/host_mod.yk\"")
