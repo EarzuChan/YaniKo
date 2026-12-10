@@ -41,24 +41,31 @@ typedef enum YkTypeKind {
     YK_TYPE_CLOSURE = 24
 } YkTypeKind;
 
-/* 公共动态类型与 AnyRef 虚表槽位常量（与编译器哈希一致） */
+/* 公共动态类型与根引用虚表槽位常量 */
 #define YK_STRING_TYPE_ID 0x58B4B3ECD4EB6238ULL
 #define YK_ANYREF_TYPE_ID 0x47C32D9C7E3804FAULL
 #define YK_CLOSURE_TYPE_ID 0x594B5F434C4F5352ULL
-#define YK_VSLOT_TO_STRING 0x594B5F56545F5453ULL
-#define YK_VSLOT_HASH_CODE 0x594B5F56545F4843ULL
-#define YK_VSLOT_EQUALS 0x594B5F56545F4551ULL
+#define YK_BASE_VSLOT_TO_STRING 0u
+#define YK_BASE_VSLOT_HASH_CODE 1u
+#define YK_BASE_VSLOT_EQUALS 2u
+#define YK_BASE_VTABLE_COUNT 3u
 
 typedef void (*YkModuleInitFn)(YkSpace* space, void* globals);
 typedef void (*YkAotFuncFn)(YkSpace* space, void* args, void* ret);
 typedef void (*YkClosureEntryFn)(YkSpace* space, void* env, void* vm_ctx, const void* args, void* ret);
 
-typedef struct YkVTableEntry {
-    uint64_t slot_hash;
+typedef struct YkVMethodEntry {
     YkAotFuncFn aot_fn;
     uint32_t vm_func_idx;
     uint32_t reserved;
-} YkVTableEntry;
+} YkVMethodEntry;
+
+typedef struct YkITableEntry {
+    uint64_t iface_id;
+    uint32_t method_count;
+    uint32_t reserved;
+    const YkVMethodEntry* methods;
+} YkITableEntry;
 
 typedef struct YkTypeDesc YkTypeDesc;
 
@@ -89,8 +96,9 @@ struct YkTypeDesc {
     uint32_t heap_align;
     uint32_t interface_count;
     const uint64_t* interface_ids;
-    uint32_t vtable_count;
-    const YkVTableEntry* vtable;
+    const YkVMethodEntry* base_vtable;
+    uint32_t itable_count;
+    const YkITableEntry* itable;
     void* vm_module;
     uint32_t sub_field_count;
     const YkGcSubField* sub_fields;
@@ -273,8 +281,8 @@ typedef struct YkRuntimeApi {
     int32_t (*is_instance)(const void* obj, uint64_t target_type_id);
     void* (*check_cast)(YkSpace* space, void* obj, uint64_t target_type_id, const char* target_type_name);
     void* (*check_cast_nullable)(YkSpace* space, void* obj, uint64_t target_type_id, const char* target_type_name);
-    const YkVTableEntry* (*vtable_lookup)(const YkObjHeader* obj, uint64_t slot_hash);
-    void (*vcall)(YkSpace* space, void* obj, uint64_t slot_hash, void* args, void* ret);
+    const YkVMethodEntry* (*itable_lookup)(const YkObjHeader* obj, uint64_t iface_id, uint32_t slot_idx);
+    void (*vcall)(YkSpace* space, void* obj, uint64_t iface_id, uint32_t slot_idx, void* args, void* ret);
     YkString* (*any_to_string)(YkSpace* space, void* obj);
     int32_t (*any_hash_code)(YkSpace* space, void* obj);
     uint8_t (*any_equals)(YkSpace* space, void* a, void* b);
@@ -357,7 +365,7 @@ extern YkRuntimeApi ykc_rt;
 #define yk_is_instance (ykc_rt.is_instance)
 #define yk_check_cast (ykc_rt.check_cast)
 #define yk_check_cast_nullable (ykc_rt.check_cast_nullable)
-#define yk_vtable_lookup (ykc_rt.vtable_lookup)
+#define yk_itable_lookup (ykc_rt.itable_lookup)
 #define yk_vcall (ykc_rt.vcall)
 #define yk_any_to_string (ykc_rt.any_to_string)
 #define yk_any_hash_code (ykc_rt.any_hash_code)
@@ -469,8 +477,8 @@ YkString* yk_default_to_string(YkSpace* space, void* obj);
 int32_t yk_is_instance(const void* obj, uint64_t target_type_id);
 void* yk_check_cast(YkSpace* space, void* obj, uint64_t target_type_id, const char* target_type_name);
 void* yk_check_cast_nullable(YkSpace* space, void* obj, uint64_t target_type_id, const char* target_type_name);
-const YkVTableEntry* yk_vtable_lookup(const YkObjHeader* obj, uint64_t slot_hash);
-void yk_vcall(YkSpace* space, void* obj, uint64_t slot_hash, void* args, void* ret);
+const YkVMethodEntry* yk_itable_lookup(const YkObjHeader* obj, uint64_t iface_id, uint32_t slot_idx);
+void yk_vcall(YkSpace* space, void* obj, uint64_t iface_id, uint32_t slot_idx, void* args, void* ret);
 YkString* yk_any_to_string(YkSpace* space, void* obj);
 int32_t yk_any_hash_code(YkSpace* space, void* obj);
 uint8_t yk_any_equals(YkSpace* space, void* a, void* b);

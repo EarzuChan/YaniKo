@@ -153,57 +153,79 @@ AstTypeName Parser::parseTypeName() {
             tn.isNullable = true;
             while (match(TokenKind::Question)) {
             }
-        }
-        return tn;
-    }
-
-    tn.name = parseIdentifierName("type name");
-    while (check(TokenKind::Dot)) {
-        if (peek(1).kind == TokenKind::LParen) {
-            m_diag.error(peek().loc, "receiver function types are not supported in M2 (planned for M4)");
-            advance();
-            advance();
-            int depth = 1;
-            while (!isAtEnd() && depth > 0) {
-                if (match(TokenKind::LParen)) {
-                    ++depth;
-                } else if (match(TokenKind::RParen)) {
-                    --depth;
-                } else {
-                    advance();
-                }
-            }
-            if (match(TokenKind::Arrow)) {
-                (void)parseTypeName();
-            }
-            tn.isReceiverFuncType = true;
             return tn;
         }
-        advance();
-        tn.name += "." + parseIdentifierName("nested type name");
-    }
-    if (match(TokenKind::Lt)) {
-        if (tn.name == "InlineArray") {
-            AstTypeName elem = parseTypeName();
-            tn.typeArgs.push_back(std::move(elem));
-            expect(TokenKind::Comma, "expected ',' in InlineArray<T, N>");
-            auto lenExpr = parsePrec(9); // 允许常量与算术表达式，停在 '>' 之前
-            tn.arrayLenExpr = std::shared_ptr<AstExpr>(std::move(lenExpr));
-            expect(TokenKind::Gt, "expected '>' after InlineArray length");
-        } else {
-            while (!isAtEnd() && !check(TokenKind::Gt)) {
-                tn.typeArgs.push_back(parseTypeName());
-                if (!match(TokenKind::Comma)) {
-                    break;
+        if (!(check(TokenKind::Dot) && peek(1).kind == TokenKind::LParen)) {
+            return tn;
+        }
+    } else {
+        tn.name = parseIdentifierName("type name");
+        while (check(TokenKind::Dot) && peek(1).kind != TokenKind::LParen) {
+            advance();
+            tn.name += "." + parseIdentifierName("nested type name");
+        }
+        if (match(TokenKind::Lt)) {
+            if (tn.name == "InlineArray") {
+                AstTypeName elem = parseTypeName();
+                tn.typeArgs.push_back(std::move(elem));
+                expect(TokenKind::Comma, "expected ',' in InlineArray<T, N>");
+                auto lenExpr = parsePrec(9); // 允许常量与算术表达式，停在 '>' 之前
+                tn.arrayLenExpr = std::shared_ptr<AstExpr>(std::move(lenExpr));
+                expect(TokenKind::Gt, "expected '>' after InlineArray length");
+            } else {
+                while (!isAtEnd() && !check(TokenKind::Gt)) {
+                    tn.typeArgs.push_back(parseTypeName());
+                    if (!match(TokenKind::Comma)) {
+                        break;
+                    }
                 }
+                expect(TokenKind::Gt, "expected '>' after type arguments");
             }
-            expect(TokenKind::Gt, "expected '>' after type arguments");
+        }
+        if (match(TokenKind::Question)) {
+            tn.isNullable = true;
+            while (match(TokenKind::Question)) {
+            }
         }
     }
-    if (match(TokenKind::Question)) {
-        tn.isNullable = true;
-        while (match(TokenKind::Question)) {
+    // 带接收器的函数类型：ReceiverType.(P1, P2) -> Ret
+    if (check(TokenKind::Dot) && peek(1).kind == TokenKind::LParen) {
+        AstTypeName recv = std::move(tn);
+        advance(); // '.'
+        advance(); // '('
+        std::vector<AstTypeName> params;
+        while (!isAtEnd() && !check(TokenKind::RParen)) {
+            while (match(TokenKind::Newline)) {
+            }
+            if (check(TokenKind::RParen)) {
+                break;
+            }
+            if (check(TokenKind::Identifier) && peek(1).kind == TokenKind::Colon) {
+                advance();
+                advance();
+            }
+            params.push_back(parseTypeName());
+            while (match(TokenKind::Newline)) {
+            }
+            if (!match(TokenKind::Comma)) {
+                break;
+            }
         }
+        expect(TokenKind::RParen, "expected ')' in receiver function type");
+        AstTypeName fnTn;
+        fnTn.loc = recv.loc;
+        fnTn.isFuncType = true;
+        fnTn.isReceiverFuncType = true;
+        fnTn.receiverType = std::make_shared<AstTypeName>(std::move(recv));
+        fnTn.funcParamTypes = std::move(params);
+        if (match(TokenKind::Arrow)) {
+            while (match(TokenKind::Newline)) {
+            }
+            fnTn.funcReturnType = std::make_shared<AstTypeName>(parseTypeName());
+        } else {
+            m_diag.error(peek().loc, "expected '->' in receiver function type");
+        }
+        return fnTn;
     }
     return tn;
 }
@@ -275,6 +297,10 @@ Parser::DeclModifiers Parser::parseDeclModifiers() {
         } else if (checkSoftKeyword("lateinit")) {
             advance();
             mods.isLateinit = true;
+            progressed = true;
+        } else if (checkSoftKeyword("annotation")) {
+            advance();
+            mods.isAnnotation = true;
             progressed = true;
         }
         while (check(TokenKind::At)) {
@@ -458,9 +484,137 @@ void Parser::parseTopLevelDecl(AstModule& mod) {
         mod.declOrder.push_back(AstModule::DeclRef{AstModule::DeclKind::Type, idx});
         return;
     }
+    if (match(TokenKind::KwTypealias)) {
+        size_t idx = mod.typeAliases.size();
+        mod.typeAliases.push_back(parseTypeAliasDecl(std::move(mods)));
+        mod.declOrder.push_back(AstModule::DeclRef{AstModule::DeclKind::TypeAlias, idx});
+        return;
+    }
 
-    m_diag.error(peek().loc, "expected top-level declaration ('fun', 'val', 'var', 'const val', 'struct', 'class', 'enum', 'object', or 'interface')");
+    m_diag.error(peek().loc, "expected top-level declaration ('fun', 'val', 'var', 'const val', 'struct', 'class', 'enum', 'object', 'interface', or 'typealias')");
     synchronizeTopLevel();
+}
+
+AstTypeAliasDecl Parser::parseTypeAliasDecl(DeclModifiers mods) {
+    AstTypeAliasDecl decl;
+    decl.loc = previous().loc;
+    decl.visibility = mods.visibility;
+    decl.annotations = std::move(mods.annotations);
+    if (mods.isConst || mods.isData || mods.isSealed || mods.isOverride || mods.isMutating || mods.isOperator || mods.isInfix || mods.isLateinit || mods.isAnnotation) {
+        m_diag.error(decl.loc, "invalid modifier on 'typealias' declaration");
+    }
+    decl.name = parseIdentifierName("typealias name");
+    expect(TokenKind::Assign, "expected '=' in typealias declaration");
+    decl.targetType = parseTypeName();
+    if (!expectSeparatorOrEnd("typealias declaration")) {
+        synchronizeTopLevel();
+    }
+    return decl;
+}
+
+bool Parser::tryParseDeclReceiver(bool forFunc, AstTypeName& outReceiver, std::string& outName) {
+    // 情况 1：括号开头的函数类型作为接收者，如 `fun ((Int) -> Unit).foo()`
+    if (check(TokenKind::LParen)) {
+        size_t savedPos = m_pos;
+        size_t savedErrs = m_diag.items().size();
+        AstTypeName recv = parseTypeName();
+        if (m_diag.items().size() == savedErrs && match(TokenKind::Dot) && check(TokenKind::Identifier)) {
+            std::string name = advance().text;
+            bool ok = forFunc ? check(TokenKind::LParen) : (check(TokenKind::Colon) || check(TokenKind::Assign) || checkSoftKeyword("by"));
+            if (ok) {
+                outReceiver = std::move(recv);
+                outName = std::move(name);
+                return true;
+            }
+        }
+        m_pos = savedPos;
+        return false;
+    }
+    if (!check(TokenKind::Identifier)) {
+        return false;
+    }
+    // 扫描连续的 Identifier / '.' / '<...>' / '?'，找最后一个 '.' 后紧跟成员名 + '(' 或 ':'
+    size_t scan = m_pos;
+    int lastDot = -1;
+    int angleDepth = 0;
+    while (scan < m_tokens.size()) {
+        TokenKind k = m_tokens[scan].kind;
+        if (k == TokenKind::Lt) {
+            ++angleDepth;
+            ++scan;
+        } else if (k == TokenKind::Gt) {
+            if (angleDepth == 0) {
+                break;
+            }
+            --angleDepth;
+            ++scan;
+        } else if (angleDepth > 0) {
+            if (k == TokenKind::Newline || k == TokenKind::EndOfFile || k == TokenKind::LBrace) {
+                break;
+            }
+            ++scan;
+        } else if (k == TokenKind::Dot || k == TokenKind::QuestionDot) {
+            lastDot = static_cast<int>(scan);
+            ++scan;
+        } else if (k == TokenKind::Identifier || k == TokenKind::Question) {
+            ++scan;
+        } else {
+            break;
+        }
+    }
+    if (lastDot < 0 || static_cast<size_t>(lastDot + 1) >= m_tokens.size()) {
+        return false;
+    }
+    if (m_tokens[static_cast<size_t>(lastDot + 1)].kind != TokenKind::Identifier) {
+        return false;
+    }
+    size_t afterName = static_cast<size_t>(lastDot + 2);
+    if (afterName >= m_tokens.size()) {
+        return false;
+    }
+    TokenKind nextK = m_tokens[afterName].kind;
+    bool validAfter = forFunc ? (nextK == TokenKind::LParen) : (nextK == TokenKind::Colon);
+    if (!validAfter) {
+        return false;
+    }
+    // 解析 m_pos .. lastDot-1 作为 receiverType
+    AstTypeName recv;
+    recv.loc = peek().loc;
+    recv.name = parseIdentifierName("receiver type name");
+    while (static_cast<int>(m_pos) < lastDot && match(TokenKind::Dot)) {
+        recv.name += "." + parseIdentifierName("nested receiver type name");
+    }
+    if (static_cast<int>(m_pos) < lastDot && match(TokenKind::Lt)) {
+        if (recv.name == "InlineArray") {
+            AstTypeName elem = parseTypeName();
+            recv.typeArgs.push_back(std::move(elem));
+            expect(TokenKind::Comma, "expected ',' in InlineArray<T, N>");
+            auto lenExpr = parsePrec(9);
+            recv.arrayLenExpr = std::shared_ptr<AstExpr>(std::move(lenExpr));
+            expect(TokenKind::Gt, "expected '>' after InlineArray length");
+        } else {
+            while (!isAtEnd() && !check(TokenKind::Gt)) {
+                recv.typeArgs.push_back(parseTypeName());
+                if (!match(TokenKind::Comma)) {
+                    break;
+                }
+            }
+            expect(TokenKind::Gt, "expected '>' after type arguments");
+        }
+    }
+    if (static_cast<int>(m_pos) < lastDot && match(TokenKind::Question)) {
+        recv.isNullable = true;
+        while (static_cast<int>(m_pos) < lastDot && match(TokenKind::Question)) {
+        }
+    }
+    if (match(TokenKind::QuestionDot)) {
+        recv.isNullable = true;
+    } else {
+        expect(TokenKind::Dot, "expected '.' between receiver type and extension member name");
+    }
+    outReceiver = std::move(recv);
+    outName = parseIdentifierName(forFunc ? "extension function name" : "extension property name");
+    return true;
 }
 
 AstGlobalVarDecl Parser::parseGlobalVarDecl(bool isVal, DeclModifiers mods) {
@@ -484,7 +638,11 @@ AstGlobalVarDecl Parser::parseGlobalVarDecl(bool isVal, DeclModifiers mods) {
         m_diag.error(decl.loc, "invalid modifier on variable declaration");
     }
 
-    decl.name = parseIdentifierName("variable name");
+    if (tryParseDeclReceiver(false, decl.receiverType, decl.name)) {
+        decl.hasReceiver = true;
+    } else {
+        decl.name = parseIdentifierName("variable name");
+    }
 
     if (match(TokenKind::Colon)) {
         decl.hasTypeAnnot = true;
@@ -496,6 +654,23 @@ AstGlobalVarDecl Parser::parseGlobalVarDecl(bool isVal, DeclModifiers mods) {
         if (decl.isLateinit) {
             m_diag.error(decl.loc, "'lateinit' variable cannot have an initializer");
         }
+        if (decl.hasReceiver) {
+            m_diag.error(decl.loc, "extension property cannot have an initializer");
+        }
+    } else if (checkSoftKeyword("by")) {
+        advance();
+        decl.delegateExpr = parseExpr();
+        if (decl.isConst) {
+            m_diag.error(decl.loc, "'const' variable cannot use delegation 'by'");
+        }
+        if (decl.isLateinit) {
+            m_diag.error(decl.loc, "'lateinit' variable cannot use delegation 'by'");
+        }
+        if (decl.hasReceiver) {
+            m_diag.error(decl.loc, "extension property cannot use delegation 'by'");
+        }
+    } else if (decl.hasReceiver) {
+        parsePropertyAccessors(decl.name, decl.visibility, decl.isVal, decl.getter, decl.setter);
     } else if (!decl.isLateinit) {
         m_diag.error(peek().loc, "top-level variable must have an initializer");
     }
@@ -518,7 +693,11 @@ AstFuncDecl Parser::parseFuncDecl(DeclModifiers mods, bool expectTrailingSep, bo
     if (mods.isConst || mods.isData || mods.isSealed) {
         m_diag.error(fn.loc, "invalid modifier on function declaration");
     }
-    fn.name = parseIdentifierName("function name");
+    if (tryParseDeclReceiver(true, fn.receiverType, fn.name)) {
+        fn.hasReceiver = true;
+    } else {
+        fn.name = parseIdentifierName("function name");
+    }
 
     expect(TokenKind::LParen, "expected '(' after function name");
     if (!check(TokenKind::RParen)) {
@@ -590,13 +769,13 @@ AstFuncDecl Parser::parseFuncDecl(DeclModifiers mods, bool expectTrailingSep, bo
     return fn;
 }
 
-void Parser::parsePropertyAccessors(AstStructFieldDecl& fld) {
+void Parser::parsePropertyAccessors(const std::string& propName, AstVisibility propVis, bool isVal, AstPropertyAccessor& getter, AstPropertyAccessor& setter) {
     for (int accCount = 0; accCount < 2 && looksLikePropertyAccessor(); ++accCount) {
         while (match(TokenKind::Newline)) {
         }
         SourceLoc accLoc = peek().loc;
         bool hasExplicitVis = false;
-        AstVisibility vis = fld.visibility;
+        AstVisibility vis = propVis;
         if (checkSoftKeyword("public") || checkSoftKeyword("internal") || checkSoftKeyword("private")) {
             hasExplicitVis = true;
             std::string vs = advance().text;
@@ -604,10 +783,10 @@ void Parser::parsePropertyAccessors(AstStructFieldDecl& fld) {
         }
         if (checkSoftKeyword("get")) {
             advance();
-            if (fld.getter.present) {
-                m_diag.error(accLoc, "duplicate 'get' accessor on property '" + fld.name + "'");
+            if (getter.present) {
+                m_diag.error(accLoc, "duplicate 'get' accessor on property '" + propName + "'");
             }
-            if (hasExplicitVis && vis != fld.visibility) {
+            if (hasExplicitVis && vis != propVis) {
                 m_diag.error(accLoc, "getter visibility must match property visibility");
             }
             expect(TokenKind::LParen, "expected '(' after 'get'");
@@ -615,43 +794,43 @@ void Parser::parsePropertyAccessors(AstStructFieldDecl& fld) {
             while (check(TokenKind::Newline) && (peek(1).kind == TokenKind::LBrace || peek(1).kind == TokenKind::Assign)) {
                 advance();
             }
-            fld.getter.present = true;
-            fld.getter.loc = accLoc;
-            fld.getter.hasExplicitVis = hasExplicitVis;
-            fld.getter.visibility = vis;
+            getter.present = true;
+            getter.loc = accLoc;
+            getter.hasExplicitVis = hasExplicitVis;
+            getter.visibility = vis;
             if (match(TokenKind::Assign)) {
-                fld.getter.isExprBody = true;
-                fld.getter.body = parseExpr();
+                getter.isExprBody = true;
+                getter.body = parseExpr();
             } else if (check(TokenKind::LBrace)) {
-                fld.getter.isExprBody = false;
-                fld.getter.body = parseBlockExpr();
+                getter.isExprBody = false;
+                getter.body = parseBlockExpr();
             } else {
                 m_diag.error(peek().loc, "expected '{' or '=' after 'get()'");
             }
         } else if (checkSoftKeyword("set")) {
             advance();
-            if (fld.isVal) {
+            if (isVal) {
                 m_diag.error(accLoc, "'val' property cannot have a 'set' accessor");
             }
-            if (fld.setter.present) {
-                m_diag.error(accLoc, "duplicate 'set' accessor on property '" + fld.name + "'");
+            if (setter.present) {
+                m_diag.error(accLoc, "duplicate 'set' accessor on property '" + propName + "'");
             }
-            fld.setter.present = true;
-            fld.setter.loc = accLoc;
-            fld.setter.hasExplicitVis = hasExplicitVis;
-            fld.setter.visibility = vis;
+            setter.present = true;
+            setter.loc = accLoc;
+            setter.hasExplicitVis = hasExplicitVis;
+            setter.visibility = vis;
             if (match(TokenKind::LParen)) {
-                fld.setter.paramName = parseIdentifierName("setter parameter name");
+                setter.paramName = parseIdentifierName("setter parameter name");
                 expect(TokenKind::RParen, "expected ')' after setter parameter name");
                 while (check(TokenKind::Newline) && (peek(1).kind == TokenKind::LBrace || peek(1).kind == TokenKind::Assign)) {
                     advance();
                 }
                 if (match(TokenKind::Assign)) {
-                    fld.setter.isExprBody = true;
-                    fld.setter.body = parseExpr();
+                    setter.isExprBody = true;
+                    setter.body = parseExpr();
                 } else if (check(TokenKind::LBrace)) {
-                    fld.setter.isExprBody = false;
-                    fld.setter.body = parseBlockExpr();
+                    setter.isExprBody = false;
+                    setter.body = parseBlockExpr();
                 } else {
                     m_diag.error(peek().loc, "expected '{' or '=' after 'set(...)'");
                 }
@@ -759,15 +938,22 @@ void Parser::parseEnumBody(AstTypeDecl& td) {
                 fld.isOverride = memMods.isOverride;
                 fld.isLateinit = memMods.isLateinit;
                 fld.annotations = std::move(memMods.annotations);
-                fld.name = parseIdentifierName("property name");
+                if (tryParseDeclReceiver(false, fld.receiverType, fld.name)) {
+                    fld.hasReceiver = true;
+                } else {
+                    fld.name = parseIdentifierName("property name");
+                }
                 if (match(TokenKind::Colon)) {
                     fld.hasTypeAnnot = true;
                     fld.typeAnnot = parseTypeName();
                 }
                 if (match(TokenKind::Assign)) {
                     fld.initExpr = parseExpr();
+                } else if (checkSoftKeyword("by")) {
+                    advance();
+                    fld.delegateExpr = parseExpr();
                 }
-                parsePropertyAccessors(fld);
+                parsePropertyAccessors(fld.name, fld.visibility, fld.isVal, fld.getter, fld.setter);
                 size_t idx = td.bodyFields.size();
                 td.bodyFields.push_back(std::move(fld));
                 td.initOrder.push_back(AstStructMemberItem{AstStructMemberItem::Kind::Field, idx});
@@ -904,7 +1090,11 @@ void Parser::parseTypeBody(AstTypeDecl& td) {
             if (fld.isLateinit && isValField) {
                 m_diag.error(fld.loc, "'lateinit' can only modify 'var'");
             }
-            fld.name = parseIdentifierName("field name");
+            if (tryParseDeclReceiver(false, fld.receiverType, fld.name)) {
+                fld.hasReceiver = true;
+            } else {
+                fld.name = parseIdentifierName("field name");
+            }
             if (match(TokenKind::Colon)) {
                 fld.hasTypeAnnot = true;
                 fld.typeAnnot = parseTypeName();
@@ -914,9 +1104,21 @@ void Parser::parseTypeBody(AstTypeDecl& td) {
                 if (fld.isLateinit) {
                     m_diag.error(fld.loc, "'lateinit' property cannot have an initializer");
                 }
+                if (fld.hasReceiver) {
+                    m_diag.error(fld.loc, "extension property cannot have an initializer");
+                }
+            } else if (checkSoftKeyword("by")) {
+                advance();
+                fld.delegateExpr = parseExpr();
+                if (fld.isLateinit) {
+                    m_diag.error(fld.loc, "'lateinit' property cannot use delegation 'by'");
+                }
+                if (fld.hasReceiver) {
+                    m_diag.error(fld.loc, "extension property cannot use delegation 'by'");
+                }
             }
-            if (!isIface) {
-                parsePropertyAccessors(fld);
+            if (fld.delegateExpr == nullptr) {
+                parsePropertyAccessors(fld.name, fld.visibility, fld.isVal, fld.getter, fld.setter);
             }
             size_t idx = td.bodyFields.size();
             td.bodyFields.push_back(std::move(fld));
@@ -943,11 +1145,18 @@ AstTypeDecl Parser::parseTypeDecl(AstTypeDeclKind kind, DeclModifiers mods, bool
     td.isData = mods.isData;
     td.isSealed = mods.isSealed;
     td.isFunInterface = isFunInterface;
+    td.isAnnotation = mods.isAnnotation;
     td.isAnonymous = isAnonymous;
     td.annotations = std::move(mods.annotations);
 
     if (mods.isConst || mods.isMutating || mods.isOperator || mods.isInfix || mods.isOverride) {
         m_diag.error(td.loc, "invalid modifier on type declaration");
+    }
+    if (mods.isAnnotation && kind != AstTypeDeclKind::Class) {
+        m_diag.error(td.loc, "'annotation' can only modify 'class'");
+    }
+    if (mods.isAnnotation && mods.isData) {
+        m_diag.error(td.loc, "'annotation class' cannot be 'data'");
     }
     if (mods.isData && kind != AstTypeDeclKind::Struct && kind != AstTypeDeclKind::Class) {
         m_diag.error(td.loc, "'data' can only modify 'struct' or 'class'");
@@ -1005,6 +1214,15 @@ AstTypeDecl Parser::parseTypeDecl(AstTypeDeclKind kind, DeclModifiers mods, bool
     if (match(TokenKind::Colon)) {
         while (!isAtEnd()) {
             td.superInterfaces.push_back(parseTypeName());
+            std::unique_ptr<AstExpr> delExpr;
+            if (checkSoftKeyword("by")) {
+                advance();
+                bool savedDisallow = m_disallowTrailingLambda;
+                m_disallowTrailingLambda = true;
+                delExpr = parseExpr();
+                m_disallowTrailingLambda = savedDisallow;
+            }
+            td.superDelegates.push_back(std::move(delExpr));
             if (!match(TokenKind::Comma)) {
                 break;
             }
@@ -1511,6 +1729,12 @@ std::unique_ptr<AstStmt> Parser::parseVarOrDestructureStmt(bool isVal, bool isLa
         if (isLateinit) {
             m_diag.error(stmt->loc, "'lateinit' variable cannot have an initializer");
         }
+    } else if (checkSoftKeyword("by")) {
+        advance();
+        stmt->delegateExpr = parseExpr();
+        if (isLateinit) {
+            m_diag.error(stmt->loc, "'lateinit' variable cannot use delegation 'by'");
+        }
     } else if (!isLateinit) {
         m_diag.error(peek().loc, "local variable must be initialized");
     }
@@ -1683,10 +1907,21 @@ int Parser::binaryPrecedence(size_t offset, BinaryOp& outOp, std::string& outInf
         outOp = BinaryOp::RangeUntil;
         return 8;
     case TokenKind::Identifier:
-        if (isKnownInfixOp(t0)) {
-            outOp = BinaryOp::Infix;
-            outInfix = t0.text;
-            return 7;
+        if (offset == 0) {
+            if (isKnownInfixOp(t0)) {
+                outOp = BinaryOp::Infix;
+                outInfix = t0.text;
+                return 7;
+            }
+            // 同行用户中缀函数调用（排除紧跟在属性初始化后的 get/set 访问器）
+            const Token& nextTok = peek(offset + 1);
+            bool looksLikeAccessor = ((t0.text == "get" || t0.text == "set") && nextTok.kind == TokenKind::LParen);
+            if (!looksLikeAccessor && nextTok.kind != TokenKind::EndOfFile && nextTok.kind != TokenKind::Newline && nextTok.kind != TokenKind::Semicolon && nextTok.kind != TokenKind::Comma && nextTok.kind != TokenKind::RParen &&
+                nextTok.kind != TokenKind::RBracket && nextTok.kind != TokenKind::RBrace && nextTok.kind != TokenKind::Colon && nextTok.kind != TokenKind::Assign && nextTok.kind != TokenKind::Arrow) {
+                outOp = BinaryOp::Infix;
+                outInfix = t0.text;
+                return 7;
+            }
         }
         return 0;
     case TokenKind::QuestionColon:
@@ -1931,13 +2166,31 @@ std::unique_ptr<AstExpr> Parser::parsePostfix(std::unique_ptr<AstExpr> base) {
 
         if (match(TokenKind::LBracket)) {
             SourceLoc brLoc = previous().loc;
-            auto idx = parseExpr();
+            std::vector<std::unique_ptr<AstExpr>> idxArgs;
+            if (!check(TokenKind::RBracket)) {
+                while (!isAtEnd()) {
+                    idxArgs.push_back(parseExpr());
+                    if (!match(TokenKind::Comma)) {
+                        break;
+                    }
+                    if (check(TokenKind::RBracket)) {
+                        break;
+                    }
+                }
+            }
+            if (idxArgs.empty()) {
+                m_diag.error(brLoc, "index expression requires at least one argument");
+            }
             expect(TokenKind::RBracket, "expected ']' after index expression");
             auto acc = std::make_unique<AstExpr>();
             acc->kind = AstExpr::Kind::IndexAccess;
             acc->loc = brLoc;
             acc->object = std::move(base);
-            acc->indexExpr = std::move(idx);
+            if (idxArgs.size() == 1) {
+                acc->indexExpr = std::move(idxArgs[0]);
+            } else {
+                acc->indexArgs = std::move(idxArgs);
+            }
             base = std::move(acc);
             continue;
         }
@@ -1956,7 +2209,7 @@ std::unique_ptr<AstExpr> Parser::parsePostfix(std::unique_ptr<AstExpr> base) {
                     parseCallArgs(call->callArgs);
                     expect(TokenKind::RParen, "expected ')' after call arguments");
                 }
-                if (check(TokenKind::LBrace)) {
+                if (!m_disallowTrailingLambda && check(TokenKind::LBrace)) {
                     call->trailingLambda = parseLambdaExpr("");
                 }
                 base = std::move(call);
@@ -1969,16 +2222,19 @@ std::unique_ptr<AstExpr> Parser::parsePostfix(std::unique_ptr<AstExpr> base) {
             call->kind = AstExpr::Kind::Call;
             call->loc = base->loc;
             call->callee = std::move(base);
+            bool savedDisallow = m_disallowTrailingLambda;
+            m_disallowTrailingLambda = false;
             parseCallArgs(call->callArgs);
+            m_disallowTrailingLambda = savedDisallow;
             expect(TokenKind::RParen, "expected ')' after call arguments");
-            if (check(TokenKind::LBrace)) {
+            if (!m_disallowTrailingLambda && check(TokenKind::LBrace)) {
                 call->trailingLambda = parseLambdaExpr("");
             }
             base = std::move(call);
             continue;
         }
 
-        if ((base->kind == AstExpr::Kind::Ident || base->kind == AstExpr::Kind::MemberAccess || base->kind == AstExpr::Kind::SafeMemberAccess) && check(TokenKind::LBrace)) {
+        if (!m_disallowTrailingLambda && (base->kind == AstExpr::Kind::Ident || base->kind == AstExpr::Kind::MemberAccess || base->kind == AstExpr::Kind::SafeMemberAccess) && check(TokenKind::LBrace)) {
             auto call = std::make_unique<AstExpr>();
             call->kind = AstExpr::Kind::Call;
             call->loc = base->loc;
@@ -2090,9 +2346,14 @@ std::unique_ptr<AstExpr> Parser::parsePrimary() {
         return node;
     }
     if (match(TokenKind::KwThis)) {
+        Token thisTok = previous();
         auto node = std::make_unique<AstExpr>();
         node->kind = AstExpr::Kind::This;
-        node->loc = previous().loc;
+        node->loc = thisTok.loc;
+        if (check(TokenKind::At) && thisTok.loc.offset + thisTok.loc.length == peek().loc.offset) {
+            advance(); // '@'
+            node->name = parseIdentifierName("label after 'this@'");
+        }
         return node;
     }
     if (match(TokenKind::KwObject)) {

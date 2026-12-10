@@ -595,7 +595,7 @@ fun test(x: AnyRef): Boolean {
     YK_ASSERT_TRUE(dFnCheck.hasErrors());
     YK_ASSERT_TRUE(dFnCheck.items().size() >= 3);
 
-    // 3. 接收者函数类型、函数变量禁止转 SAM、::Foo / ::Ok 禁止、::mutatingFun 禁止、具名参数调用函数类型禁止、可空函数禁止直接调用、struct mutating 禁止捕获 this
+    // 3. 函数变量禁止转 SAM、::Foo / ::Ok 禁止、::mutatingFun 禁止、具名参数调用函数类型禁止、可空函数禁止直接调用、struct mutating 禁止捕获 this（M4 一期起接收者函数类型已支持）
     yk::DiagnosticEngine dErrs("p4_errs.yk");
     compileToHir(R"(
 fun interface Sam { fun call(x: Int): Int }
@@ -605,7 +605,6 @@ struct MutS(var n: Int) {
     mutating fun badCap(): () -> Int = { n + 1 }
     mutating fun mutInc() { n += 1 }
 }
-fun badRecv(f: Int.() -> Int) {}
 fun badSamVar(s: Sam) {}
 fun main() {
     val fnVar: (Int) -> Int = { it }
@@ -622,7 +621,7 @@ fun main() {
 )",
                  dErrs);
     YK_ASSERT_TRUE(dErrs.hasErrors());
-    YK_ASSERT_TRUE(dErrs.items().size() >= 9);
+    YK_ASSERT_TRUE(dErrs.items().size() >= 8);
 
     // 4. 非内联 lambda 禁止裸 return、禁止跨外层 non-inline return@outer、禁止无预期可空返回时用 ?
     yk::DiagnosticEngine dFlow("p4_flow.yk");
@@ -890,4 +889,190 @@ fun foo() {})",
     expectFailWith(R"(fun foo() {}
 namespace test)",
                    "must appear at the top of the file");
+}
+
+YK_TEST(m4_phase1_frontend_checks) {
+    auto expectFailWith = [](const std::string& src, const std::string& expectedSub) {
+        yk::DiagnosticEngine diag("m4_p1_neg.yk");
+        compileToHir(src, diag);
+        YK_ASSERT_TRUE(diag.hasErrors());
+        bool found = false;
+        for (const auto& d : diag.items()) {
+            if (d.message.find(expectedSub) != std::string::npos) {
+                found = true;
+                break;
+            }
+        }
+        YK_ASSERT_TRUE(found);
+    };
+
+    // 1. 多接口默认方法冲突且未显式 override 必须报错
+    expectFailWith(R"(
+interface A {
+    fun ping(): Int = 1
+}
+interface B {
+    fun ping(): Int = 2
+}
+class C : A, B {}
+)",
+                   "multiple default implementations");
+
+    // 2. struct 成员禁止使用属性委托 by
+    expectFailWith(R"(
+class BoxDel(var v: Int) {
+    operator fun getValue(): Int = this.v
+    operator fun setValue(nv: Int) { this.v = nv }
+}
+struct S {
+    var x: Int by BoxDel(1)
+}
+)",
+                   "struct");
+
+    // 3. @DslMarker 禁止隐式访问外层同标记接收者
+    expectFailWith(R"(
+@DslMarker
+annotation class MyDsl
+
+@MyDsl
+class Outer {
+    fun outerOnly() {}
+    fun inner(block: Inner.() -> Unit) {
+        val i = Inner()
+        block(i)
+    }
+}
+
+@MyDsl
+class Inner {
+    fun innerOnly() {}
+}
+
+fun runOuter(block: Outer.() -> Unit) {
+    val o = Outer()
+    block(o)
+}
+
+fun main() {
+    runOuter {
+        inner {
+            outerOnly()
+        }
+    }
+}
+)",
+                   "@DslMarker");
+
+    // 4. annotation class 非常量实参必须报错
+    expectFailWith(R"(
+annotation class Meta(val n: Int)
+fun calc(): Int = 42
+@Meta(calc())
+class Foo {}
+)",
+                   "compile-time constant");
+
+    // 5. 循环 typealias 必须报错
+    expectFailWith(R"(
+typealias A = B
+typealias B = A
+fun main() { val x: A = 1 }
+)",
+                   "cyclic typealias");
+
+    // 6. 非白名单 operator fun 必须报错
+    expectFailWith(R"(
+class C {
+    operator fun bogus(): Int = 1
+}
+)",
+                   "not a supported operator name");
+
+    // 7. 重载与默认参数二义性必须报错
+    expectFailWith(R"(
+fun amb(x: Int, y: Int = 1): Int = x + y
+fun amb(x: Int, z: String = "a"): Int = x
+fun main() {
+    amb(10)
+}
+)",
+                   "ambiguity");
+
+    // 8. 验证 annotation class 元数据保留到 Typed HIR
+    {
+        yk::DiagnosticEngine diag("m4_p1_ann.yk");
+        auto hir = compileToHir(R"(
+annotation class Info(val tag: String, val code: Int = 7)
+
+@Info("demo")
+class Target {}
+
+@Info(tag = "fn", code = 9)
+fun main() {}
+)",
+                                diag);
+        YK_ASSERT_FALSE(diag.hasErrors());
+        YK_ASSERT_FALSE(hir.typeAnnotations.empty());
+        bool foundFnAnn = false;
+        for (const auto& fn : hir.functions) {
+            if (fn.name == "main" && !fn.annotations.empty()) {
+                foundFnAnn = (fn.annotations[0].name == "Info" && fn.annotations[0].args.size() == 2 && fn.annotations[0].args[0].strVal == "fn" && fn.annotations[0].args[1].intBits == 9ULL);
+            }
+        }
+        YK_ASSERT_TRUE(foundFnAnn);
+    }
+
+    // 9. 非 mutating struct 方法内隐式 this 调用 mutating 扩展函数必须报错
+    expectFailWith(R"(
+struct Pt(var x: Int) {
+    fun bad() {
+        bump()
+    }
+}
+mutating fun Pt.bump() {
+    this.x = this.x + 1
+}
+)",
+                   "cannot call 'mutating fun");
+
+    // 10. 接口方法重载与默认参数二义性必须报错
+    expectFailWith(R"(
+interface AmbIface {
+    fun pick(a: Int, b: Int = 1): Int = a + b
+    fun pick(a: Int, c: String = "x"): Int = a
+}
+fun test(i: AmbIface): Int = i.pick(5)
+)",
+                   "ambiguity");
+
+    // 11. 成员扩展 infix fun 受 @DslMarker 跨层隐式接收者拦截
+    expectFailWith(R"(
+@DslMarker
+annotation class ScopeDsl
+
+@ScopeDsl
+class OuterScope {
+    infix fun String.pair(v: Int): String = "$this=$v"
+    fun inner(block: InnerScope.() -> Unit) {
+        block(InnerScope())
+    }
+}
+
+@ScopeDsl
+class InnerScope {}
+
+fun runScope(block: OuterScope.() -> Unit) {
+    block(OuterScope())
+}
+
+fun main() {
+    runScope {
+        inner {
+            val s = "k" pair 1
+        }
+    }
+}
+)",
+                   "@DslMarker");
 }

@@ -2212,8 +2212,13 @@ static YkVmValue run_vm_loop(YkSpace* space, YkVmSpaceState* st, YkVmExecFrame* 
         case YK_OP_ANY_TO_STR: {
             ef->yk_frame.line = lookup_line(fn, pc);
             void* obj = regs[b].ptr;
-            const YkTypeDesc* td = (obj != NULL) ? ykrt_obj_type_desc((const YkObjHeader*)obj) : NULL;
-            const YkVTableEntry* entry = (obj != NULL) ? yk_vtable_lookup((const YkObjHeader*)obj, YK_VSLOT_TO_STRING) : NULL;
+            if (obj == NULL) {
+                regs[a].ptr = yk_string_new(space, "null", 4u);
+                ++pc;
+                break;
+            }
+            const YkTypeDesc* td = ykrt_obj_type_desc((const YkObjHeader*)obj);
+            const YkVMethodEntry* entry = (td != NULL && td->base_vtable != NULL) ? &td->base_vtable[YK_BASE_VSLOT_TO_STRING] : NULL;
             if (entry != NULL && entry->aot_fn != NULL) {
                 YkString* res_str = NULL;
                 entry->aot_fn(space, &obj, &res_str);
@@ -2258,8 +2263,14 @@ static YkVmValue run_vm_loop(YkSpace* space, YkVmSpaceState* st, YkVmExecFrame* 
         case YK_OP_ANY_HASH: {
             ef->yk_frame.line = lookup_line(fn, pc);
             void* obj = regs[b].ptr;
-            const YkTypeDesc* td = (obj != NULL) ? ykrt_obj_type_desc((const YkObjHeader*)obj) : NULL;
-            const YkVTableEntry* entry = (obj != NULL) ? yk_vtable_lookup((const YkObjHeader*)obj, YK_VSLOT_HASH_CODE) : NULL;
+            if (obj == NULL) {
+                regs[a].u64 = 0;
+                regs[a].i32 = 0;
+                ++pc;
+                break;
+            }
+            const YkTypeDesc* td = ykrt_obj_type_desc((const YkObjHeader*)obj);
+            const YkVMethodEntry* entry = (td != NULL && td->base_vtable != NULL) ? &td->base_vtable[YK_BASE_VSLOT_HASH_CODE] : NULL;
             if (entry != NULL && entry->aot_fn != NULL) {
                 int32_t res_h = 0;
                 entry->aot_fn(space, &obj, &res_h);
@@ -2321,7 +2332,7 @@ static YkVmValue run_vm_loop(YkSpace* space, YkVmSpaceState* st, YkVmExecFrame* 
                 ++pc;
                 break;
             }
-            const YkVTableEntry* entry = yk_vtable_lookup((const YkObjHeader*)oa, YK_VSLOT_EQUALS);
+            const YkVMethodEntry* entry = (ta->base_vtable != NULL) ? &ta->base_vtable[YK_BASE_VSLOT_EQUALS] : NULL;
             if (entry != NULL && entry->aot_fn != NULL) {
                 struct {
                     void* a;
@@ -2648,9 +2659,10 @@ static YkVmValue run_vm_loop(YkSpace* space, YkVmSpaceState* st, YkVmExecFrame* 
             ef->yk_frame.line = lookup_line(fn, pc);
             uint8_t argc = subop;
             void* recv = st->reg_stack[fp + b].ptr;
-            uint64_t slot_hash = st->reg_stack[fp + b + argc].u64;
+            uint64_t iface_id = st->reg_stack[fp + b + argc].u64;
+            uint32_t slot_idx = st->reg_stack[fp + b + argc + 1u].u32;
             const YkTypeDesc* td = (recv != NULL) ? ykrt_obj_type_desc((const YkObjHeader*)recv) : NULL;
-            const YkVTableEntry* entry = yk_vtable_lookup((const YkObjHeader*)recv, slot_hash);
+            const YkVMethodEntry* entry = yk_itable_lookup((const YkObjHeader*)recv, iface_id, slot_idx);
             if (entry == NULL) {
                 yk_panic(space, "missing virtual dispatch target");
             }

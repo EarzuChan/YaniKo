@@ -33,6 +33,7 @@ function(yk_apply_common_flags target_name)
             /permissive-
             $<$<COMPILE_LANGUAGE:C>:/std:c11>
             $<$<COMPILE_LANGUAGE:CXX>:/std:c++20>
+            $<$<COMPILE_LANGUAGE:CXX>:/bigobj>
         )
         target_compile_definitions(${target_name} PRIVATE
             WIN32_LEAN_AND_MEAN

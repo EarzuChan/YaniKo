@@ -68,6 +68,7 @@ struct AstTypeName {
     bool isNullable = false;
     bool isFuncType = false;
     bool isReceiverFuncType = false;
+    std::shared_ptr<AstTypeName> receiverType;
     std::vector<AstTypeName> funcParamTypes;
     std::shared_ptr<AstTypeName> funcReturnType;
 };
@@ -183,6 +184,7 @@ struct AstExpr {
     // MemberAccess / IndexAccess
     std::unique_ptr<AstExpr> object;
     std::unique_ptr<AstExpr> indexExpr;
+    std::vector<std::unique_ptr<AstExpr>> indexArgs;
 
     // Unary
     UnaryOp unaryOp = UnaryOp::Plus;
@@ -261,6 +263,7 @@ struct AstStmt {
     bool hasTypeAnnot = false;
     AstTypeName typeAnnot;
     std::unique_ptr<AstExpr> initExpr;
+    std::unique_ptr<AstExpr> delegateExpr;
     std::vector<AstDestructureItem> destructureItems;
 
     // Assign / IncDec
@@ -307,10 +310,22 @@ struct AstFuncDecl {
     bool isInfix = false;
     bool isPrelude = false;
     std::vector<AstAnnotation> annotations;
+    bool hasReceiver = false;
+    AstTypeName receiverType;
     std::string name;
     std::vector<AstParam> params;
     bool hasReturnType = false;
     AstTypeName returnType;
+    bool isExprBody = false;
+    std::unique_ptr<AstExpr> body;
+};
+
+struct AstPropertyAccessor {
+    bool present = false;
+    SourceLoc loc;
+    bool hasExplicitVis = false;
+    AstVisibility visibility = AstVisibility::Internal;
+    std::string paramName;
     bool isExprBody = false;
     std::unique_ptr<AstExpr> body;
 };
@@ -322,10 +337,23 @@ struct AstGlobalVarDecl {
     bool isConst = false;
     bool isLateinit = false;
     std::vector<AstAnnotation> annotations;
+    bool hasReceiver = false;
+    AstTypeName receiverType;
     std::string name;
     bool hasTypeAnnot = false;
     AstTypeName typeAnnot;
     std::unique_ptr<AstExpr> initExpr;
+    std::unique_ptr<AstExpr> delegateExpr;
+    AstPropertyAccessor getter;
+    AstPropertyAccessor setter;
+};
+
+struct AstTypeAliasDecl {
+    SourceLoc loc;
+    AstVisibility visibility = AstVisibility::Internal;
+    std::vector<AstAnnotation> annotations;
+    std::string name;
+    AstTypeName targetType;
 };
 
 struct AstSecondaryCtor {
@@ -346,16 +374,6 @@ struct AstStructMemberItem {
     size_t index = 0;
 };
 
-struct AstPropertyAccessor {
-    bool present = false;
-    SourceLoc loc;
-    bool hasExplicitVis = false;
-    AstVisibility visibility = AstVisibility::Internal;
-    std::string paramName;
-    bool isExprBody = false;
-    std::unique_ptr<AstExpr> body;
-};
-
 struct AstStructFieldDecl {
     SourceLoc loc;
     AstVisibility visibility = AstVisibility::Internal;
@@ -363,10 +381,13 @@ struct AstStructFieldDecl {
     bool isOverride = false;
     bool isLateinit = false;
     std::vector<AstAnnotation> annotations;
+    bool hasReceiver = false;
+    AstTypeName receiverType;
     std::string name;
     bool hasTypeAnnot = false;
     AstTypeName typeAnnot;
     std::unique_ptr<AstExpr> initExpr;
+    std::unique_ptr<AstExpr> delegateExpr;
     AstPropertyAccessor getter;
     AstPropertyAccessor setter;
 };
@@ -394,12 +415,14 @@ struct AstTypeDecl {
     bool isData = false;
     bool isSealed = false;
     bool isFunInterface = false;
+    bool isAnnotation = false;
     bool isAnonymous = false;
     std::vector<AstAnnotation> annotations;
     std::string name;
     bool hasPrimaryCtor = false;
     std::vector<AstParam> primaryParams;
     std::vector<AstTypeName> superInterfaces;
+    std::vector<std::unique_ptr<AstExpr>> superDelegates;
     std::vector<AstStructFieldDecl> bodyFields;
     std::vector<std::unique_ptr<AstExpr>> initBlocks;
     std::vector<AstStructMemberItem> initOrder;
@@ -419,10 +442,12 @@ struct AstModule {
     std::vector<AstGlobalVarDecl> globals;
     std::vector<AstFuncDecl> functions;
     std::vector<AstTypeDecl> structs;
+    std::vector<AstTypeAliasDecl> typeAliases;
     enum class DeclKind : uint8_t {
         Global,
         Func,
-        Type
+        Type,
+        TypeAlias
     };
     struct DeclRef {
         DeclKind kind;

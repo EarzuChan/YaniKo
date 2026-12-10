@@ -27,6 +27,7 @@ private:
         bool isOperator = false;
         bool isInfix = false;
         bool isLateinit = false;
+        bool isAnnotation = false;
         std::vector<AstAnnotation> annotations;
     };
 
@@ -51,11 +52,13 @@ private:
 
     void parseTopLevelDecl(AstModule& mod);
     AstGlobalVarDecl parseGlobalVarDecl(bool isVal, DeclModifiers mods);
+    AstTypeAliasDecl parseTypeAliasDecl(DeclModifiers mods);
     AstFuncDecl parseFuncDecl(DeclModifiers mods, bool expectTrailingSep = true, bool allowAbstract = false);
+    bool tryParseDeclReceiver(bool forFunc, AstTypeName& outReceiver, std::string& outName);
     AstTypeDecl parseTypeDecl(AstTypeDeclKind kind, DeclModifiers mods, bool isFunInterface, bool isAnonymous, bool expectTrailingSep = true);
     void parseEnumBody(AstTypeDecl& td);
     void parseTypeBody(AstTypeDecl& td);
-    void parsePropertyAccessors(AstStructFieldDecl& fld);
+    void parsePropertyAccessors(const std::string& propName, AstVisibility propVis, bool isVal, AstPropertyAccessor& getter, AstPropertyAccessor& setter);
     void parseCallArgs(std::vector<AstCallArg>& outArgs);
     bool looksLikeLambdaParamHeader() const;
     std::unique_ptr<AstExpr> parseLambdaExpr(std::string label);
@@ -87,6 +90,7 @@ private:
     DiagnosticEngine& m_diag;
     size_t m_pos = 0;
     bool m_allowPreludeBuiltins = false;
+    bool m_disallowTrailingLambda = false;
 };
 
 } // namespace yk

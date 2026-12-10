@@ -229,7 +229,7 @@ TypeId TypeTable::internNullable(TypeId elemType) {
     return id;
 }
 
-TypeId TypeTable::internFunction(const std::vector<TypeId>& paramTypes, TypeId returnType) {
+TypeId TypeTable::internFunction(const std::vector<TypeId>& paramTypes, TypeId returnType, bool isReceiverFunc) {
     if (!isValid(returnType)) {
         return INVALID_TYPE_ID;
     }
@@ -238,7 +238,7 @@ TypeId TypeTable::internFunction(const std::vector<TypeId>& paramTypes, TypeId r
             return INVALID_TYPE_ID;
         }
     }
-    std::string key = "(";
+    std::string key = isReceiverFunc ? "R(" : "(";
     for (size_t i = 0; i < paramTypes.size(); ++i) {
         if (i > 0) {
             key += ",";
@@ -255,17 +255,36 @@ TypeId TypeTable::internFunction(const std::vector<TypeId>& paramTypes, TypeId r
     TypeInfo ti;
     ti.id = id;
     ti.kind = TypeKind::Function;
-    ti.name = "(";
-    ti.mangleName = "F" + std::to_string(paramTypes.size()) + "_";
-    for (size_t i = 0; i < paramTypes.size(); ++i) {
-        if (i > 0) {
-            ti.name += ", ";
-            ti.mangleName += "_";
+    ti.isReceiverFunc = isReceiverFunc && !paramTypes.empty();
+    if (ti.isReceiverFunc) {
+        ti.name = get(paramTypes[0]).name + ".(";
+        ti.mangleName = "FR" + std::to_string(paramTypes.size()) + "_";
+        for (size_t i = 0; i < paramTypes.size(); ++i) {
+            if (i > 0) {
+                ti.mangleName += "_";
+            }
+            if (i > 1) {
+                ti.name += ", ";
+            }
+            if (i >= 1) {
+                ti.name += get(paramTypes[i]).name;
+            }
+            ti.mangleName += get(paramTypes[i]).mangleName;
         }
-        ti.name += get(paramTypes[i]).name;
-        ti.mangleName += get(paramTypes[i]).mangleName;
+        ti.name += ") -> " + get(returnType).name;
+    } else {
+        ti.name = "(";
+        ti.mangleName = "F" + std::to_string(paramTypes.size()) + "_";
+        for (size_t i = 0; i < paramTypes.size(); ++i) {
+            if (i > 0) {
+                ti.name += ", ";
+                ti.mangleName += "_";
+            }
+            ti.name += get(paramTypes[i]).name;
+            ti.mangleName += get(paramTypes[i]).mangleName;
+        }
+        ti.name += ") -> " + get(returnType).name;
     }
-    ti.name += ") -> " + get(returnType).name;
     ti.mangleName += "_R_" + get(returnType).mangleName;
     ti.typeHash = computeTypeHash("fn:" + ti.name);
     ti.size = 8u;
@@ -574,11 +593,22 @@ void TypeTable::setTypeInterfaces(TypeId typeId, std::vector<TypeId> interfaces)
     }
 }
 
-void TypeTable::setTypeVTable(TypeId typeId, std::vector<VTableSlotInfo> vtable) {
+void TypeTable::setTypeBaseVTable(TypeId typeId, uint32_t toStringFn, uint32_t hashCodeFn, uint32_t equalsFn) {
     if (typeId == INVALID_TYPE_ID || typeId >= m_types.size()) {
         return;
     }
-    m_types[typeId].vtable = std::move(vtable);
+    auto& ti = m_types[typeId];
+    ti.hasBaseVTable = true;
+    ti.baseVTable[0] = toStringFn;
+    ti.baseVTable[1] = hashCodeFn;
+    ti.baseVTable[2] = equalsFn;
+}
+
+void TypeTable::setTypeITable(TypeId typeId, std::vector<ITableInfo> itable) {
+    if (typeId == INVALID_TYPE_ID || typeId >= m_types.size()) {
+        return;
+    }
+    m_types[typeId].itable = std::move(itable);
 }
 
 void TypeTable::refreshCompositeLayouts() {
@@ -813,6 +843,12 @@ bool TypeTable::isSubtype(TypeId sub, TypeId sup) const {
             if (iid == sup) {
                 return true;
             }
+        }
+    }
+    // Scope.(P1...) -> R 与 (Scope, P1...) -> R 在类型系统与 ABI 上互相兼容
+    if (subInfo.kind == TypeKind::Function && supInfo.kind == TypeKind::Function) {
+        if (subInfo.funcReturnType == supInfo.funcReturnType && subInfo.funcParamTypes == supInfo.funcParamTypes) {
+            return true;
         }
     }
     return false;

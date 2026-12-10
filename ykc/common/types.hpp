@@ -77,9 +77,9 @@ struct EnumVariantLayoutInfo {
     std::vector<EnumVariantFieldInfo> fields;
 };
 
-struct VTableSlotInfo {
-    uint64_t slotHash = 0;
-    uint32_t funcId = INVALID_LIR_ID;
+struct ITableInfo {
+    uint64_t ifaceTypeHash = 0;
+    std::vector<uint32_t> methodFuncIds;
 };
 
 struct StructFieldInfo {
@@ -136,9 +136,12 @@ struct TypeInfo {
     bool isFunInterface = false;
     std::vector<TypeId> implementedInterfaces;
     std::vector<uint64_t> interfaceTypeHashes;
-    std::vector<VTableSlotInfo> vtable;
+    bool hasBaseVTable = false;
+    uint32_t baseVTable[3] = {INVALID_LIR_ID, INVALID_LIR_ID, INVALID_LIR_ID};
+    std::vector<ITableInfo> itable;
 
     // Function 类型元数据
+    bool isReceiverFunc = false;
     std::vector<TypeId> funcParamTypes;
     TypeId funcReturnType = INVALID_TYPE_ID;
 };
@@ -212,7 +215,7 @@ public:
     TypeId internArray(TypeId elemType, uint32_t len);
     TypeId internRange(TypeId elemType);
     TypeId internNullable(TypeId elemType);
-    TypeId internFunction(const std::vector<TypeId>& paramTypes, TypeId returnType);
+    TypeId internFunction(const std::vector<TypeId>& paramTypes, TypeId returnType, bool isReceiverFunc = false);
     TypeId reserveStruct(const std::string& name, bool isData, uint32_t explicitAlign, const std::string& mangleName = "");
     void finalizeStructLayout(TypeId structId, std::vector<StructFieldInfo> fields);
     TypeId reserveEnum(const std::string& displayName, const std::string& mangleName, bool isPayload, bool isLocal);
@@ -221,7 +224,8 @@ public:
     void finalizeClassLayout(TypeId classId, std::vector<StructFieldInfo> fields);
     TypeId reserveInterface(const std::string& displayName, const std::string& mangleName, bool isSealed, bool isFun, bool isLocal);
     void setTypeInterfaces(TypeId typeId, std::vector<TypeId> interfaces);
-    void setTypeVTable(TypeId typeId, std::vector<VTableSlotInfo> vtable);
+    void setTypeBaseVTable(TypeId typeId, uint32_t toStringFn, uint32_t hashCodeFn, uint32_t equalsFn);
+    void setTypeITable(TypeId typeId, std::vector<ITableInfo> itable);
     void refreshCompositeLayouts();
 
     const TypeInfo& get(TypeId id) const;

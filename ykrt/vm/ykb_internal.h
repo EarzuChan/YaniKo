@@ -32,7 +32,11 @@ typedef struct YkVmTypeEntry {
     YkVmStructField* fields;
     uint32_t* ref_offsets;
     uint64_t* interface_ids;
-    YkVTableEntry* vtable;
+    YkVMethodEntry base_vtable[YK_BASE_VTABLE_COUNT];
+    uint8_t has_base_vtable;
+    uint32_t itable_count;
+    YkITableEntry* itable;
+    YkVMethodEntry** itable_methods;
     YkGcSubField* sub_fields;
     uint32_t* sub_field_type_indices;
     YkEnumVariantGcDesc* enum_variants;

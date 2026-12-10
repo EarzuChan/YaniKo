@@ -223,7 +223,7 @@ static void fill_runtime_api(YkRuntimeApi* api, uint32_t slot_id) {
     api->is_instance = yk_is_instance;
     api->check_cast = yk_check_cast;
     api->check_cast_nullable = yk_check_cast_nullable;
-    api->vtable_lookup = yk_vtable_lookup;
+    api->itable_lookup = yk_itable_lookup;
     api->vcall = yk_vcall;
     api->any_to_string = yk_any_to_string;
     api->any_hash_code = yk_any_hash_code;

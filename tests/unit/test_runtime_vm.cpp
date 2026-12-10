@@ -249,6 +249,7 @@ const YkTypeDesc g_testNodeTypeDesc = {
     0u,
     0u,
     nullptr,
+    nullptr,
     0u,
     nullptr,
     nullptr,
@@ -418,7 +419,8 @@ YK_TEST(gc_scans_conditional_typed_roots_and_ignores_dirty_union_bits) {
         {1u, v1RefOffs, 0u, nullptr},
     };
     const YkTypeDesc enumTd = {
-        0xCAFE0001ULL, "TestEnum", YK_TYPE_ENUM, static_cast<uint32_t>(sizeof(TestEnumVal)), static_cast<uint32_t>(alignof(TestEnumVal)), 0u, nullptr, 0u, 0u, 0u, nullptr, 0u, nullptr, nullptr, 0u, nullptr, 0u, 0u, 0u, nullptr, 2u, evDescs,
+        0xCAFE0001ULL, "TestEnum", YK_TYPE_ENUM, static_cast<uint32_t>(sizeof(TestEnumVal)), static_cast<uint32_t>(alignof(TestEnumVal)), 0u, nullptr, 0u, 0u, 0u, nullptr, nullptr, 0u, nullptr, nullptr, 0u, nullptr, 0u, 0u, 0u,
+        nullptr,       2u,         evDescs,
     };
 
     // 构造外层值 Struct，内嵌: 1 个 Nullable<Ref?> (不走 subFields，而是 Nested Nullable<Node*> 值类型占位) 和 1 个 InlineArray<TestEnum, 2>
@@ -433,7 +435,7 @@ YK_TEST(gc_scans_conditional_typed_roots_and_ignores_dirty_union_bits) {
         TestEnumVal enumArr[2];
     };
     static const YkTypeDesc refSlotTd = {
-        0xCAFE0002ULL, "<ref>", YK_TYPE_ANYREF, static_cast<uint32_t>(sizeof(void*)), static_cast<uint32_t>(alignof(void*)), 0u, nullptr, 0u, 0u, 0u, nullptr, 0u, nullptr, nullptr, 0u, nullptr, 0u, 0u, 0u, nullptr, 0u, nullptr,
+        0xCAFE0002ULL, "<ref>", YK_TYPE_ANYREF, static_cast<uint32_t>(sizeof(void*)), static_cast<uint32_t>(alignof(void*)), 0u, nullptr, 0u, 0u, 0u, nullptr, nullptr, 0u, nullptr, nullptr, 0u, nullptr, 0u, 0u, 0u, nullptr, 0u, nullptr,
     };
     static const uint32_t ptrRefOff[1] = {0u};
     const YkTypeDesc nullableBoxTd = {
@@ -447,6 +449,7 @@ YK_TEST(gc_scans_conditional_typed_roots_and_ignores_dirty_union_bits) {
         0u,
         0u,
         0u,
+        nullptr,
         nullptr,
         0u,
         nullptr,
@@ -466,7 +469,28 @@ YK_TEST(gc_scans_conditional_typed_roots_and_ignores_dirty_union_bits) {
         {static_cast<uint32_t>(offsetof(OuterHolder, enumArr)), 2u, static_cast<uint32_t>(sizeof(TestEnumVal)), &enumTd},
     };
     const YkTypeDesc holderTd = {
-        0xCAFE0004ULL, "OuterHolder", YK_TYPE_STRUCT, static_cast<uint32_t>(sizeof(OuterHolder)), static_cast<uint32_t>(alignof(OuterHolder)), 0u, nullptr, 0u, 0u, 0u, nullptr, 0u, nullptr, nullptr, 3u, holderSubs, 0u, 0u, 0u, nullptr, 0u,
+        0xCAFE0004ULL,
+        "OuterHolder",
+        YK_TYPE_STRUCT,
+        static_cast<uint32_t>(sizeof(OuterHolder)),
+        static_cast<uint32_t>(alignof(OuterHolder)),
+        0u,
+        nullptr,
+        0u,
+        0u,
+        0u,
+        nullptr,
+        nullptr,
+        0u,
+        nullptr,
+        nullptr,
+        3u,
+        holderSubs,
+        0u,
+        0u,
+        0u,
+        nullptr,
+        0u,
         nullptr,
     };
 
@@ -648,8 +672,9 @@ bool locateYkbTypeRecord(const std::vector<uint8_t>& buf, const std::string& tar
         uint32_t fCount = readU32Le(buf, pos);
         uint32_t rCount = readU32Le(buf, pos + 4u);
         uint32_t iCount = readU32Le(buf, pos + 8u);
-        uint32_t vCount = readU32Le(buf, pos + 12u);
-        pos += 24u; // fCount, rCount, iCount, vCount, nullable_has_off, elem_stride
+        uint8_t hasBaseVt = buf[pos + 12u];
+        uint32_t itableCount = readU32Le(buf, pos + 13u);
+        pos += 25u; // fCount, rCount, iCount, hasBaseVt(1), itableCount, nullable_has_off, elem_stride
         uint32_t sCount = readU32Le(buf, pos);
         uint32_t evCount = readU32Le(buf, pos + 4u);
         pos += 8u;
@@ -657,8 +682,19 @@ bool locateYkbTypeRecord(const std::vector<uint8_t>& buf, const std::string& tar
         pos += static_cast<size_t>(fCount) * 8u;
         pos += static_cast<size_t>(rCount) * 4u;
         pos += static_cast<size_t>(iCount) * 8u;
-        size_t firstVtableFuncOff = pos + 8u;
-        pos += static_cast<size_t>(vCount) * 12u;
+        if (hasBaseVt != 0u) {
+            pos += 12u; // 3 * u32
+        }
+        size_t firstVtableFuncOff = 0u;
+        for (uint32_t ii = 0u; ii < itableCount; ++ii) {
+            pos += 8u; // iface_id
+            uint32_t mCount = readU32Le(buf, pos);
+            pos += 4u;
+            if (firstVtableFuncOff == 0u && mCount > 0u) {
+                firstVtableFuncOff = pos;
+            }
+            pos += static_cast<size_t>(mCount) * 4u;
+        }
         size_t firstSubTypeOff = pos + 12u;
         pos += static_cast<size_t>(sCount) * 16u;
         for (uint32_t ev = 0; ev < evCount; ++ev) {
@@ -671,7 +707,7 @@ bool locateYkbTypeRecord(const std::vector<uint8_t>& buf, const std::string& tar
             out.typeKindOff = kindOff;
             out.elemTypeIdxOff = elemOff;
             out.fieldTypeIdxOff = (fCount > 0u) ? firstFieldTypeOff : 0u;
-            out.vtableFuncIdxOff = (vCount > 0u) ? firstVtableFuncOff : 0u;
+            out.vtableFuncIdxOff = firstVtableFuncOff;
             out.subFieldTypeIdxOff = (sCount > 0u) ? firstSubTypeOff : 0u;
             return true;
         }
@@ -750,7 +786,7 @@ fun readG(): Int = g
     {
         YkSpace* sp = yk_space_create();
         const YkTypeDesc alignedTd = {
-            0xCAFE6401ULL, "Aligned64", YK_TYPE_CLASS, 8u, 8u, 0u, nullptr, 64u, 64u, 0u, nullptr, 0u, nullptr, nullptr, 0u, nullptr, 0u, 0u, 0u, nullptr, 0u, nullptr,
+            0xCAFE6401ULL, "Aligned64", YK_TYPE_CLASS, 8u, 8u, 0u, nullptr, 64u, 64u, 0u, nullptr, nullptr, 0u, nullptr, nullptr, 0u, nullptr, 0u, 0u, 0u, nullptr, 0u, nullptr,
         };
         void* obj = yk_alloc(sp, &alignedTd, 64u);
         YK_ASSERT_TRUE(obj != nullptr);
