@@ -285,16 +285,23 @@ bool loadCachedEnv(const std::filesystem::path& cacheFile, const std::string& ex
 void saveCachedEnv(const std::filesystem::path& cacheFile, const MsvcEnv& env) {
     std::error_code ec;
     std::filesystem::create_directories(cacheFile.parent_path(), ec);
-    std::ofstream ofs(cacheFile, std::ios::binary | std::ios::trunc);
-    if (!ofs) {
-        return;
+    std::filesystem::path tmpFile = cacheFile;
+    tmpFile += L".tmp." + std::to_wstring(GetCurrentProcessId());
+    {
+        std::ofstream ofs(tmpFile, std::ios::binary | std::ios::trunc);
+        if (!ofs) {
+            return;
+        }
+        ofs << "VS_PATH=" << env.vsPath << "\n";
+        ofs << "VS_VERSION=" << env.vsVersion << "\n";
+        ofs << "PATH=" << env.path << "\n";
+        ofs << "INCLUDE=" << env.include << "\n";
+        ofs << "LIB=" << env.lib << "\n";
+        ofs << "LIBPATH=" << env.libPath << "\n";
     }
-    ofs << "VS_PATH=" << env.vsPath << "\n";
-    ofs << "VS_VERSION=" << env.vsVersion << "\n";
-    ofs << "PATH=" << env.path << "\n";
-    ofs << "INCLUDE=" << env.include << "\n";
-    ofs << "LIB=" << env.lib << "\n";
-    ofs << "LIBPATH=" << env.libPath << "\n";
+    if (!MoveFileExW(tmpFile.c_str(), cacheFile.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+        std::filesystem::remove(tmpFile, ec);
+    }
 }
 
 bool iequals(const std::string& a, const std::string& b) {
@@ -418,46 +425,40 @@ bool discoverMsvcEnv(TargetArch arch, const std::filesystem::path& cacheDir, Msv
     return true;
 }
 
-bool compileC11ToLib(const MsvcEnv& env, const std::filesystem::path& cFile, const std::filesystem::path& libFile, const std::filesystem::path& includeDir, CrtKind crt, bool debugMode, std::string& outErr) {
+bool compileImageSupportObj(const MsvcEnv& env, const std::filesystem::path& supportCFile, const std::filesystem::path& outObjFile, const std::filesystem::path& includeDir, std::string& outErr) {
     std::filesystem::path clExe = findToolInPath(env.path, L"cl.exe");
-    std::filesystem::path libExe = findToolInPath(env.path, L"lib.exe");
-    if (clExe.empty() || libExe.empty()) {
-        outErr = "cannot find cl.exe or lib.exe in MSVC PATH";
+    if (clExe.empty()) {
+        outErr = "cannot find cl.exe in MSVC PATH";
         return false;
     }
 
-    std::filesystem::path objFile = libFile;
-    objFile.replace_extension(".obj");
-    std::filesystem::path pdbFile = libFile;
-    pdbFile.replace_extension(".pdb");
-
-    std::wstring crtFlag;
-    if (crt == CrtKind::Mt) {
-        crtFlag = debugMode ? L"/MTd" : L"/MT";
-    } else {
-        crtFlag = debugMode ? L"/MDd" : L"/MD";
+    std::error_code ec;
+    if (outObjFile.has_parent_path()) {
+        std::filesystem::create_directories(outObjFile.parent_path(), ec);
     }
-    std::wstring optFlag = debugMode ? (L"/Od /Zi /Fd\"" + pdbFile.wstring() + L"\"") : L"/O2";
 
-    std::wstring clCmd = L"\"" + clExe.wstring() + L"\" /nologo /std:c11 /utf-8 /W4 /WX /permissive- " + optFlag + L" " + crtFlag + L" /DWIN32_LEAN_AND_MEAN /DNOMINMAX /I\"" + includeDir.wstring() + L"\" /c \"" + cFile.wstring() +
-                         L"\" /Fo\"" + objFile.wstring() + L"\"";
+    std::filesystem::path tmpObj = outObjFile;
+    tmpObj += L".tmp." + std::to_wstring(GetCurrentProcessId()) + L".obj";
+
+    std::wstring clCmd = L"\"" + clExe.wstring() + L"\" /nologo /std:c11 /utf-8 /W4 /WX /permissive- /O2 /GS- /guard:cf- /Zl /DWIN32_LEAN_AND_MEAN /DNOMINMAX /I\"" + includeDir.wstring() + L"\" /c \"" + supportCFile.wstring() +
+                         L"\" /Fo\"" + tmpObj.wstring() + L"\"";
     ExecResult clRes = spawnCaptured(clCmd, &env, false);
     if (!clRes.launched || clRes.exitCode != 0) {
-        outErr = "cl.exe failed:\n" + clRes.stdoutText + clRes.stderrText;
+        std::filesystem::remove(tmpObj, ec);
+        outErr = "cl.exe failed compiling image_support.c:\n" + clRes.stdoutText + clRes.stderrText;
         return false;
     }
-
-    std::wstring libCmd = L"\"" + libExe.wstring() + L"\" /nologo /OUT:\"" + libFile.wstring() + L"\" \"" + objFile.wstring() + L"\"";
-    ExecResult libRes = spawnCaptured(libCmd, &env, false);
-    if (!libRes.launched || libRes.exitCode != 0) {
-        outErr = "lib.exe failed:\n" + libRes.stdoutText + libRes.stderrText;
-        return false;
+    if (!MoveFileExW(tmpObj.c_str(), outObjFile.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+        std::filesystem::remove(tmpObj, ec);
+        if (!std::filesystem::exists(outObjFile, ec)) {
+            outErr = "failed moving compiled image_support.obj into cache";
+            return false;
+        }
     }
     return true;
 }
 
-bool linkAotExecutable(const MsvcEnv& env, const std::filesystem::path& entryCFile, const std::filesystem::path& hostMainObj, const std::filesystem::path& modLib, const std::filesystem::path& ykrtCoreLib,
-                       const std::filesystem::path& includeDir, const std::filesystem::path& outExe, CrtKind crt, bool debugMode, std::string& outErr) {
+bool compileC11ToYkn(const MsvcEnv& env, const std::filesystem::path& cFile, const std::filesystem::path& yknFile, const std::filesystem::path& includeDir, const std::filesystem::path& imageSupportObj, bool debugMode, std::string& outErr) {
     std::filesystem::path clExe = findToolInPath(env.path, L"cl.exe");
     std::filesystem::path linkExe = findToolInPath(env.path, L"link.exe");
     if (clExe.empty() || linkExe.empty()) {
@@ -465,28 +466,44 @@ bool linkAotExecutable(const MsvcEnv& env, const std::filesystem::path& entryCFi
         return false;
     }
 
-    std::filesystem::path entryObj = entryCFile;
-    entryObj.replace_extension(".obj");
-
-    std::wstring crtFlag;
-    if (crt == CrtKind::Mt) {
-        crtFlag = debugMode ? L"/MTd" : L"/MT";
-    } else {
-        crtFlag = debugMode ? L"/MDd" : L"/MD";
+    std::error_code ec;
+    if (yknFile.has_parent_path()) {
+        std::filesystem::create_directories(yknFile.parent_path(), ec);
     }
-    std::wstring optFlag = debugMode ? L"/Od" : L"/O2";
 
-    std::wstring clCmd = L"\"" + clExe.wstring() + L"\" /nologo /std:c11 /utf-8 /W4 /WX /permissive- " + optFlag + L" " + crtFlag + L" /DWIN32_LEAN_AND_MEAN /DNOMINMAX /I\"" + includeDir.wstring() + L"\" /c \"" + entryCFile.wstring() +
-                         L"\" /Fo\"" + entryObj.wstring() + L"\"";
+    std::filesystem::path objFile = yknFile;
+    objFile.replace_extension(".ykn.obj");
+    std::filesystem::path vcPdbFile = yknFile;
+    vcPdbFile.replace_extension(".vc.pdb");
+    std::filesystem::path pdbFile = yknFile;
+    pdbFile.replace_extension(".pdb");
+    std::filesystem::path tmpImplib = yknFile;
+    tmpImplib += L".tmp.lib";
+    std::filesystem::path tmpExp = yknFile;
+    tmpExp += L".tmp.exp";
+
+    std::wstring optFlag = debugMode ? (L"/Od /Zi /Fd\"" + vcPdbFile.wstring() + L"\"") : L"/O2";
+    std::wstring clCmd = L"\"" + clExe.wstring() + L"\" /nologo /std:c11 /utf-8 /W4 /WX /permissive- /GS- /guard:cf- /Zl /DYK_AOT_IMAGE /DWIN32_LEAN_AND_MEAN /DNOMINMAX " + optFlag + L" /I\"" + includeDir.wstring() + L"\" /c \"" +
+                         cFile.wstring() + L"\" /Fo\"" + objFile.wstring() + L"\"";
     ExecResult clRes = spawnCaptured(clCmd, &env, false);
     if (!clRes.launched || clRes.exitCode != 0) {
-        outErr = "cl.exe failed on entry glue:\n" + clRes.stdoutText + clRes.stderrText;
+        std::filesystem::remove(objFile, ec);
+        std::filesystem::remove(vcPdbFile, ec);
+        outErr = "cl.exe failed:\n" + clRes.stdoutText + clRes.stderrText;
         return false;
     }
 
-    std::wstring linkCmd =
-        L"\"" + linkExe.wstring() + L"\" /nologo /SUBSYSTEM:CONSOLE /OUT:\"" + outExe.wstring() + L"\" \"" + entryObj.wstring() + L"\" \"" + hostMainObj.wstring() + L"\" \"" + modLib.wstring() + L"\" \"" + ykrtCoreLib.wstring() + L"\"";
+    std::wstring machineFlag = (env.arch == TargetArch::Arm64) ? L"/MACHINE:ARM64" : L"/MACHINE:X64";
+    std::wstring debugFlag = debugMode ? (L"/DEBUG /PDB:\"" + pdbFile.wstring() + L"\" ") : L"";
+    std::wstring linkCmd = L"\"" + linkExe.wstring() + L"\" /nologo /DLL /NOENTRY /NODEFAULTLIB /INCREMENTAL:NO " + machineFlag + L" " + debugFlag + L"/IMPLIB:\"" + tmpImplib.wstring() + L"\" /OUT:\"" + yknFile.wstring() + L"\" \"" +
+                           objFile.wstring() + L"\" \"" + imageSupportObj.wstring() + L"\" libcmt.lib";
     ExecResult linkRes = spawnCaptured(linkCmd, &env, false);
+
+    std::filesystem::remove(objFile, ec);
+    std::filesystem::remove(vcPdbFile, ec);
+    std::filesystem::remove(tmpImplib, ec);
+    std::filesystem::remove(tmpExp, ec);
+
     if (!linkRes.launched || linkRes.exitCode != 0) {
         outErr = "link.exe failed:\n" + linkRes.stdoutText + linkRes.stderrText;
         return false;

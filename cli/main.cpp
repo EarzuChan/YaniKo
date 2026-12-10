@@ -105,10 +105,18 @@ std::filesystem::path getExecutableDir() {
     return std::filesystem::path(std::wstring(buf, len)).parent_path();
 }
 
+yk::cli::TargetArch hostBinaryArch() {
+#if defined(_M_ARM64) || defined(__aarch64__)
+    return yk::cli::TargetArch::Arm64;
+#else
+    return yk::cli::TargetArch::X64;
+#endif
+}
+
 struct SdkPaths {
     std::filesystem::path includeDir;
-    std::filesystem::path ykrtCoreLib;
-    std::filesystem::path hostMainObj;
+    std::filesystem::path libDir;
+    std::filesystem::path imageSupportSrc;
     std::filesystem::path cacheDir;
 };
 
@@ -142,21 +150,91 @@ bool locateSdkPaths(SdkPaths& out, std::string& err) {
     libCandidates.emplace_back(YK_DEFAULT_LIB_DIR);
 #endif
     for (const auto& dir : libCandidates) {
-        if (out.ykrtCoreLib.empty() && std::filesystem::exists(dir / "ykrt_core.lib")) {
-            out.ykrtCoreLib = dir / "ykrt_core.lib";
-        }
-        if (out.hostMainObj.empty() && std::filesystem::exists(dir / "yani_host_main.obj")) {
-            out.hostMainObj = dir / "yani_host_main.obj";
+        if (std::filesystem::exists(dir)) {
+            if (std::filesystem::exists(dir / "ykimage_support_x64.obj") || std::filesystem::exists(dir / "ykimage_support_arm64.obj") || std::filesystem::exists(dir / "ykimage_support.obj")) {
+                out.libDir = dir;
+                break;
+            }
         }
     }
-    if (out.ykrtCoreLib.empty()) {
-        err = "cannot locate ykrt_core.lib";
+
+    std::vector<std::filesystem::path> srcCandidates = {
+        exeDir / "image_support.c",
+        exeDir.parent_path() / "lib" / "image_support.c",
+    };
+#ifdef YK_DEFAULT_IMAGE_SUPPORT_SRC
+    srcCandidates.emplace_back(YK_DEFAULT_IMAGE_SUPPORT_SRC);
+#endif
+    for (const auto& s : srcCandidates) {
+        if (std::filesystem::exists(s)) {
+            out.imageSupportSrc = s;
+            break;
+        }
+    }
+
+    if (out.libDir.empty() && out.imageSupportSrc.empty()) {
+        err = "cannot locate ykimage_support.obj or image_support.c";
         return false;
     }
-    if (out.hostMainObj.empty()) {
-        err = "cannot locate yani_host_main.obj";
+    return true;
+}
+
+bool isFileNewerOrMissing(const std::filesystem::path& objPath, const std::vector<std::filesystem::path>& deps) {
+    std::error_code ec;
+    if (!std::filesystem::exists(objPath, ec)) {
+        return true;
+    }
+    auto objTime = std::filesystem::last_write_time(objPath, ec);
+    if (ec) {
+        return true;
+    }
+    for (const auto& dep : deps) {
+        if (dep.empty() || !std::filesystem::exists(dep, ec)) {
+            continue;
+        }
+        auto depTime = std::filesystem::last_write_time(dep, ec);
+        if (!ec && depTime > objTime) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool resolveImageSupportObj(const SdkPaths& sdk, const yk::cli::MsvcEnv& msvcEnv, yk::cli::TargetArch arch, std::filesystem::path& outObj, std::string& err) {
+    std::string archTag = (arch == yk::cli::TargetArch::Arm64) ? "arm64" : "x64";
+    std::string taggedName = "ykimage_support_" + archTag + ".obj";
+    if (!sdk.libDir.empty()) {
+        std::filesystem::path prebuilt = sdk.libDir / taggedName;
+        if (std::filesystem::exists(prebuilt)) {
+            outObj = prebuilt;
+            return true;
+        }
+        if (arch == hostBinaryArch()) {
+            std::filesystem::path fallback = sdk.libDir / "ykimage_support.obj";
+            if (std::filesystem::exists(fallback)) {
+                outObj = fallback;
+                return true;
+            }
+        }
+    }
+
+    if (sdk.imageSupportSrc.empty()) {
+        err = "cannot locate " + taggedName + " and image_support.c is unavailable";
         return false;
     }
+
+    std::filesystem::path cachedObj = sdk.cacheDir / taggedName;
+    std::vector<std::filesystem::path> deps = {
+        sdk.imageSupportSrc,
+        sdk.includeDir / "yaniko" / "aot.h",
+        sdk.includeDir / "yaniko" / "runtime.h",
+    };
+    if (isFileNewerOrMissing(cachedObj, deps)) {
+        if (!yk::cli::compileImageSupportObj(msvcEnv, sdk.imageSupportSrc, cachedObj, sdk.includeDir, err)) {
+            return false;
+        }
+    }
+    outObj = cachedObj;
     return true;
 }
 
@@ -173,20 +251,30 @@ void printDiagnostics(const YkCompileResult* res) {
 void printUsage() {
     std::cerr << "Usage:\n"
               << "  yani run [--aot] <file.yk>\n"
-              << "  yani build <file.yk> [--aot] [--target x64|arm64] [--crt md|mt] [--out <dir>]\n";
+              << "  yani build <file.yk> [--aot] [--target x64|arm64] [--out <dir>]\n";
 }
 
-int runVmBytecodeInSpace(const std::vector<uint8_t>& bytecode) {
+void configureRunSpace(YkSpace* space, const std::filesystem::path& sourceFilePath) {
+    yk_space_register_std_natives(space);
+    yk_space_set_external_enabled(space, 1);
+    std::error_code ec;
+    std::filesystem::path absPath = std::filesystem::absolute(sourceFilePath, ec);
+    if (!ec && absPath.has_parent_path()) {
+        yk_space_add_external_search_dir(space, pathToUtf8(absPath.parent_path()).c_str());
+    }
+}
+
+int runLoadedModuleBytesInSpace(const std::vector<uint8_t>& moduleBytes, const std::filesystem::path& sourceFilePath) {
     yk_vm_install();
     YkSpace* space = yk_space_create();
     if (space == nullptr) {
         std::cerr << "error: failed to create runtime space\n";
         return EXIT_USAGE_OR_IO;
     }
-    yk_space_register_std_natives(space);
+    configureRunSpace(space, sourceFilePath);
 
     char loadedName[256] = {0};
-    YkStatus loadStatus = yk_space_load_bytecode(space, bytecode.data(), bytecode.size(), loadedName, sizeof(loadedName));
+    YkStatus loadStatus = yk_space_load_module(space, moduleBytes.data(), moduleBytes.size(), loadedName, sizeof(loadedName));
     if (loadStatus != YK_OK) {
         if (loadStatus == YK_ERR_PANIC) {
             yk_space_destroy(space);
@@ -213,15 +301,70 @@ int runVmBytecodeInSpace(const std::vector<uint8_t>& bytecode) {
     return static_cast<int>(exitCode);
 }
 
-struct VmWorkerArgs {
-    const std::vector<uint8_t>* bytecode = nullptr;
+int runLoadedModuleFileInSpace(const std::filesystem::path& moduleFilePath, const std::filesystem::path& sourceFilePath) {
+    yk_vm_install();
+    YkSpace* space = yk_space_create();
+    if (space == nullptr) {
+        std::cerr << "error: failed to create runtime space\n";
+        return EXIT_USAGE_OR_IO;
+    }
+    configureRunSpace(space, sourceFilePath);
+
+    char loadedName[256] = {0};
+    std::string yknUtf8 = pathToUtf8(moduleFilePath);
+    YkStatus loadStatus = yk_space_load_module_file(space, yknUtf8.c_str(), loadedName, sizeof(loadedName));
+    if (loadStatus != YK_OK) {
+        if (loadStatus == YK_ERR_PANIC) {
+            yk_space_destroy(space);
+            return EXIT_PANIC;
+        }
+        std::cerr << "error: " << yk_space_last_error(space) << "\n";
+        yk_space_destroy(space);
+        return EXIT_USAGE_OR_IO;
+    }
+
+    int32_t exitCode = 0;
+    YkStatus runStatus = yk_space_call_main(space, loadedName, &exitCode);
+    if (runStatus == YK_ERR_PANIC) {
+        yk_space_destroy(space);
+        return EXIT_PANIC;
+    }
+    if (runStatus != YK_OK) {
+        std::cerr << "error: " << yk_space_last_error(space) << "\n";
+        yk_space_destroy(space);
+        return EXIT_USAGE_OR_IO;
+    }
+
+    yk_space_destroy(space);
+    return static_cast<int>(exitCode);
+}
+
+struct RunWorkerArgs {
+    const std::vector<uint8_t>* bytes = nullptr;
+    const std::filesystem::path* moduleFile = nullptr;
+    const std::filesystem::path* sourceFile = nullptr;
     int exitCode = EXIT_USAGE_OR_IO;
 };
 
-DWORD WINAPI vmWorkerProc(LPVOID param) {
-    auto* args = static_cast<VmWorkerArgs*>(param);
-    args->exitCode = runVmBytecodeInSpace(*args->bytecode);
+DWORD WINAPI runWorkerProc(LPVOID param) {
+    auto* args = static_cast<RunWorkerArgs*>(param);
+    if (args->bytes != nullptr) {
+        args->exitCode = runLoadedModuleBytesInSpace(*args->bytes, *args->sourceFile);
+    } else {
+        args->exitCode = runLoadedModuleFileInSpace(*args->moduleFile, *args->sourceFile);
+    }
     return 0;
+}
+
+int runOnWorkerThread(RunWorkerArgs& workerArgs) {
+    HANDLE thread = CreateThread(nullptr, CLI_WORKER_STACK_BYTES, runWorkerProc, &workerArgs, STACK_SIZE_PARAM_IS_A_RESERVATION, nullptr);
+    if (thread == nullptr) {
+        runWorkerProc(&workerArgs);
+        return workerArgs.exitCode;
+    }
+    WaitForSingleObject(thread, INFINITE);
+    CloseHandle(thread);
+    return workerArgs.exitCode;
 }
 
 int cmdRunVm(const std::filesystem::path& filePath, const std::string& source) {
@@ -234,7 +377,7 @@ int cmdRunVm(const std::filesystem::path& filePath, const std::string& source) {
     opts.source_utf8 = source.data();
     opts.source_len = source.size();
     opts.mode = YK_COMPILE_BYTECODE;
-    opts.arch = YK_ARCH_X64;
+    opts.arch = (hostBinaryArch() == yk::cli::TargetArch::Arm64) ? YK_ARCH_ARM64 : YK_ARCH_X64;
 
     YkCompileResult* res = yk_compile(&opts);
     if (res == nullptr) {
@@ -252,17 +395,14 @@ int cmdRunVm(const std::filesystem::path& filePath, const std::string& source) {
     std::vector<uint8_t> bytecode(bcData, bcData + bcSize);
     yk_compile_result_destroy(res);
 
-    VmWorkerArgs workerArgs{&bytecode, EXIT_USAGE_OR_IO};
-    HANDLE thread = CreateThread(nullptr, CLI_WORKER_STACK_BYTES, vmWorkerProc, &workerArgs, STACK_SIZE_PARAM_IS_A_RESERVATION, nullptr);
-    if (thread == nullptr) {
-        return runVmBytecodeInSpace(bytecode);
-    }
-    WaitForSingleObject(thread, INFINITE);
-    CloseHandle(thread);
-    return workerArgs.exitCode;
+    RunWorkerArgs workerArgs{};
+    workerArgs.bytes = &bytecode;
+    workerArgs.sourceFile = &filePath;
+    return runOnWorkerThread(workerArgs);
 }
 
 int cmdRunAot(const std::filesystem::path& filePath, const std::string& source) {
+    yk::cli::TargetArch targetArch = hostBinaryArch();
     std::string modName = sanitizeModuleName(filePath);
     std::string fileStr = pathToUtf8(filePath);
 
@@ -272,7 +412,7 @@ int cmdRunAot(const std::filesystem::path& filePath, const std::string& source) 
     opts.source_utf8 = source.data();
     opts.source_len = source.size();
     opts.mode = YK_COMPILE_C11;
-    opts.arch = YK_ARCH_X64;
+    opts.arch = (targetArch == yk::cli::TargetArch::Arm64) ? YK_ARCH_ARM64 : YK_ARCH_X64;
 
     YkCompileResult* res = yk_compile(&opts);
     if (res == nullptr) {
@@ -288,7 +428,6 @@ int cmdRunAot(const std::filesystem::path& filePath, const std::string& source) 
     size_t cSize = 0;
     const uint8_t* cData = yk_compile_output_bytes(res, &cSize);
     std::string cSource(reinterpret_cast<const char*>(cData), cSize);
-    std::string modSym = yk_compile_module_symbol(res);
     yk_compile_result_destroy(res);
 
     SdkPaths sdk;
@@ -299,7 +438,13 @@ int cmdRunAot(const std::filesystem::path& filePath, const std::string& source) 
     }
 
     yk::cli::MsvcEnv msvcEnv;
-    if (!yk::cli::discoverMsvcEnv(yk::cli::TargetArch::X64, sdk.cacheDir, msvcEnv, err)) {
+    if (!yk::cli::discoverMsvcEnv(targetArch, sdk.cacheDir, msvcEnv, err)) {
+        std::cerr << "error: " << err << "\n";
+        return EXIT_USAGE_OR_IO;
+    }
+
+    std::filesystem::path supportObj;
+    if (!resolveImageSupportObj(sdk, msvcEnv, targetArch, supportObj, err)) {
         std::cerr << "error: " << err << "\n";
         return EXIT_USAGE_OR_IO;
     }
@@ -310,52 +455,28 @@ int cmdRunAot(const std::filesystem::path& filePath, const std::string& source) 
     std::filesystem::create_directories(tmp.dir, ec);
 
     std::filesystem::path cFile = tmp.dir / (modName + ".c");
-    std::filesystem::path libFile = tmp.dir / (modName + ".lib");
-    std::filesystem::path entryCFile = tmp.dir / "aot_entry.c";
-    std::filesystem::path exeFile = tmp.dir / (modName + ".exe");
+    std::filesystem::path yknFile = tmp.dir / (modName + ".ykn");
 
     if (!writeFileBytes(cFile, cSource.data(), cSource.size(), err)) {
         std::cerr << "error: " << err << "\n";
         return EXIT_USAGE_OR_IO;
     }
 
-    std::ostringstream entryGlue;
-    entryGlue << "#include \"yaniko/runtime.h\"\n"
-              << "extern const YkModuleDesc " << modSym << ";\n"
-              << "const YkModuleDesc* const yk_aot_entry_module = &" << modSym << ";\n";
-    std::string entryStr = entryGlue.str();
-    if (!writeFileBytes(entryCFile, entryStr.data(), entryStr.size(), err)) {
-        std::cerr << "error: " << err << "\n";
-        return EXIT_USAGE_OR_IO;
-    }
-
-#ifdef YK_BUILT_MT
-    yk::cli::CrtKind builtCrt = yk::cli::CrtKind::Mt;
-#else
-    yk::cli::CrtKind builtCrt = yk::cli::CrtKind::Md;
-#endif
 #ifdef NDEBUG
     bool builtDebug = false;
 #else
     bool builtDebug = true;
 #endif
 
-    if (!yk::cli::compileC11ToLib(msvcEnv, cFile, libFile, sdk.includeDir, builtCrt, builtDebug, err)) {
+    if (!yk::cli::compileC11ToYkn(msvcEnv, cFile, yknFile, sdk.includeDir, supportObj, builtDebug, err)) {
         std::cerr << "error: " << err << "\n";
         return EXIT_COMPILE_FAIL;
     }
 
-    if (!yk::cli::linkAotExecutable(msvcEnv, entryCFile, sdk.hostMainObj, libFile, sdk.ykrtCoreLib, sdk.includeDir, exeFile, builtCrt, builtDebug, err)) {
-        std::cerr << "error: " << err << "\n";
-        return EXIT_COMPILE_FAIL;
-    }
-
-    yk::cli::ExecResult runRes = yk::cli::runExecutable(exeFile, true);
-    if (!runRes.launched) {
-        std::cerr << "error: failed to launch AOT executable\n";
-        return EXIT_USAGE_OR_IO;
-    }
-    return runRes.exitCode;
+    RunWorkerArgs workerArgs{};
+    workerArgs.moduleFile = &yknFile;
+    workerArgs.sourceFile = &filePath;
+    return runOnWorkerThread(workerArgs);
 }
 
 int cmdRun(int argc, wchar_t** argv) {
@@ -399,8 +520,7 @@ int cmdRun(int argc, wchar_t** argv) {
 
 int cmdBuild(int argc, wchar_t** argv) {
     bool isAot = false;
-    yk::cli::TargetArch arch = yk::cli::TargetArch::X64;
-    yk::cli::CrtKind crt = yk::cli::CrtKind::Md;
+    yk::cli::TargetArch arch = hostBinaryArch();
     std::filesystem::path outDir = std::filesystem::current_path();
     std::wstring fileArgW;
 
@@ -421,23 +541,6 @@ int cmdBuild(int argc, wchar_t** argv) {
                 arch = yk::cli::TargetArch::Arm64;
             } else {
                 std::cerr << "error: unsupported target '" << val << "' (expected x64 or arm64)\n";
-                return EXIT_USAGE_OR_IO;
-            }
-        } else if (arg == "--crt") {
-            if (i + 1 >= argc) {
-                printUsage();
-                return EXIT_USAGE_OR_IO;
-            }
-            std::string val = wideToUtf8(argv[++i]);
-            for (char& ch : val) {
-                ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
-            }
-            if (val == "md") {
-                crt = yk::cli::CrtKind::Md;
-            } else if (val == "mt") {
-                crt = yk::cli::CrtKind::Mt;
-            } else {
-                std::cerr << "error: unsupported crt '" << val << "' (expected md or mt)\n";
                 return EXIT_USAGE_OR_IO;
             }
         } else if (arg == "--out") {
@@ -521,25 +624,31 @@ int cmdBuild(int argc, wchar_t** argv) {
         return EXIT_USAGE_OR_IO;
     }
 
+    std::filesystem::path supportObj;
+    if (!resolveImageSupportObj(sdk, msvcEnv, arch, supportObj, err)) {
+        std::cerr << "error: " << err << "\n";
+        return EXIT_USAGE_OR_IO;
+    }
+
     std::filesystem::path cPath = outDir / (baseStem + L".c");
-    std::filesystem::path libPath = outDir / (baseStem + L".lib");
+    std::filesystem::path yknPath = outDir / (baseStem + L".ykn");
     if (!writeFileBytes(cPath, bytes.data(), bytes.size(), err)) {
         std::cerr << "error: " << err << "\n";
         return EXIT_USAGE_OR_IO;
     }
 
-    if (!yk::cli::compileC11ToLib(msvcEnv, cPath, libPath, sdk.includeDir, crt, false, err)) {
+#ifdef NDEBUG
+    bool builtDebug = false;
+#else
+    bool builtDebug = true;
+#endif
+
+    if (!yk::cli::compileC11ToYkn(msvcEnv, cPath, yknPath, sdk.includeDir, supportObj, builtDebug, err)) {
         std::cerr << "error: " << err << "\n";
         return EXIT_COMPILE_FAIL;
     }
 
-    // 清理编译生成的中间 .obj，仅保留 .c 与 .lib
-    std::filesystem::path objPath = libPath;
-    objPath.replace_extension(".obj");
-    std::error_code ec;
-    std::filesystem::remove(objPath, ec);
-
-    std::cout << "Built " << pathToUtf8(cPath) << " and " << pathToUtf8(libPath) << "\n";
+    std::cout << "Built " << pathToUtf8(cPath) << " and " << pathToUtf8(yknPath) << "\n";
     return 0;
 }
 

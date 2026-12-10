@@ -12,6 +12,7 @@ typedef void (*YkRootVisitFn)(void* ctx, void* obj);
 typedef struct YkVmHooks {
     void (*destroy_space)(void* vm_state);
     YkStatus (*load_bytecode)(YkSpace* space, void** vm_state_slot, const uint8_t* data, size_t size, char* out_module_name, size_t out_name_cap);
+    int (*has_module)(void* vm_state, const char* module_name);
     YkStatus (*call_main)(YkSpace* space, void* vm_state, const char* module_name, int32_t* out_exit_code);
     YkStatus (*call_func)(YkSpace* space, void* vm_state, const char* module_name, const char* func_name, void* args, void* ret);
     void (*scan_vm_roots)(void* vm_state, YkRootVisitFn visitor, void* ctx);
@@ -33,6 +34,7 @@ YkClosure* ykrt_vm_closure_new(YkSpace* space, void* env, void* vm_ctx, uint32_t
 void ykrt_gc_scan_value(const void* base, const YkTypeDesc* td, YkRootVisitFn visitor, void* ctx);
 void ykrt_space_set_error(YkSpace* space, const char* message);
 int ykrt_space_has_active_frames(const YkSpace* space);
+int ykrt_space_has_aot_module(const YkSpace* space, const char* module_name);
 uint32_t ykrt_space_vm_max_frames(const YkSpace* space);
 void ykrt_singleton_push_init(YkSpace* space, YkSingletonSlot* slot);
 void ykrt_singleton_finish_init(YkSpace* space, YkSingletonSlot* slot, void* instance);

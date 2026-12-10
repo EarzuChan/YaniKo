@@ -44,6 +44,7 @@ endfunction()
 # 运行时核心（C11，严禁引用 ykrt_vm 符号）
 add_library(ykrt_core STATIC
     ykrt/core/space.c
+    ykrt/core/pe_loader.c
     ykrt/core/gc_string.c
     ykrt/core/format.c
     ykrt/core/space_internal.h
@@ -118,19 +119,31 @@ target_include_directories(ykc
 )
 yk_apply_common_flags(ykc)
 
-# AOT 链接用最小宿主入口对象（只依赖 ykrt_core）
-add_library(yani_host_main OBJECT
-    cli/host_main.c
+# 零 CRT 原生模块映像支持目标文件（与宿主 CRT 及 Debug /RTC 完全解耦）
+set(YK_IMAGE_SUPPORT_OBJ "${CMAKE_BINARY_DIR}/lib/ykimage_support_${YK_TARGET_ARCH}.obj")
+set(YK_IMAGE_SUPPORT_DEFAULT_OBJ "${CMAKE_BINARY_DIR}/lib/ykimage_support.obj")
+add_custom_command(
+    OUTPUT "${YK_IMAGE_SUPPORT_OBJ}" "${YK_IMAGE_SUPPORT_DEFAULT_OBJ}"
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_BINARY_DIR}/lib"
+    COMMAND "${CMAKE_C_COMPILER}" /nologo /std:c11 /utf-8 /W4 /WX /permissive- /O2 /GS- /guard:cf- /Zl /DWIN32_LEAN_AND_MEAN /DNOMINMAX
+        "/I${CMAKE_CURRENT_SOURCE_DIR}/include"
+        /c "${CMAKE_CURRENT_SOURCE_DIR}/ykrt/core/image_support.c"
+        "/Fo${YK_IMAGE_SUPPORT_OBJ}"
+    COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${YK_IMAGE_SUPPORT_OBJ}" "${YK_IMAGE_SUPPORT_DEFAULT_OBJ}"
+    DEPENDS
+        "${CMAKE_CURRENT_SOURCE_DIR}/ykrt/core/image_support.c"
+        "${CMAKE_CURRENT_SOURCE_DIR}/include/yaniko/aot.h"
+        "${CMAKE_CURRENT_SOURCE_DIR}/include/yaniko/runtime.h"
+    COMMENT "Building zero-CRT ykimage_support_${YK_TARGET_ARCH}.obj"
+    VERBATIM
 )
-target_include_directories(yani_host_main PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
-yk_apply_common_flags(yani_host_main)
+add_custom_target(ykimage_support ALL DEPENDS "${YK_IMAGE_SUPPORT_OBJ}" "${YK_IMAGE_SUPPORT_DEFAULT_OBJ}")
 
-# 最小字节码宿主壳：yani-host.exe（依赖 ykrt_core + ykrt_vm）
+# 最小宿主壳：yani-host.exe（依赖 ykrt_core + ykrt_vm，通过公开 runtime.h 装载 .ykb / .ykn）
 add_executable(yani_host
     cli/host_main.c
 )
 set_target_properties(yani_host PROPERTIES OUTPUT_NAME "yani-host")
-target_compile_definitions(yani_host PRIVATE YK_HOST_WITH_VM)
 target_include_directories(yani_host PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
 target_link_libraries(yani_host PRIVATE ykrt_vm ykrt_core)
 yk_apply_common_flags(yani_host)
@@ -149,27 +162,24 @@ target_link_libraries(yani PRIVATE ykc ykrt_vm ykrt_core)
 target_compile_definitions(yani PRIVATE
     "YK_DEFAULT_INCLUDE_DIR=\"${CMAKE_CURRENT_SOURCE_DIR}/include\""
     "YK_DEFAULT_LIB_DIR=\"${CMAKE_BINARY_DIR}/lib\""
+    "YK_DEFAULT_IMAGE_SUPPORT_SRC=\"${CMAKE_CURRENT_SOURCE_DIR}/ykrt/core/image_support.c\""
 )
-if(YK_CRT STREQUAL "MT")
-    target_compile_definitions(yani PRIVATE YK_BUILT_MT)
-endif()
 yk_apply_common_flags(yani)
+add_dependencies(yani ykimage_support)
 
-add_dependencies(yani yani_host_main)
-add_custom_command(TARGET yani POST_BUILD
-    COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_BINARY_DIR}/lib"
-    COMMAND "${CMAKE_COMMAND}" -E copy_if_different "$<TARGET_OBJECTS:yani_host_main>" "${CMAKE_BINARY_DIR}/lib/yani_host_main.obj"
-    COMMENT "Staging yani_host_main.obj into lib/"
-    VERBATIM
-)
-
-# 对外头文件纯 C11 编译检查
+# 对外头文件纯 C11 编译检查（含常规模式与 YK_AOT_IMAGE 映像编译模式）
 add_library(c_header_check OBJECT
     tests/c_header_check.c
     tests/c_aot_header_check.c
 )
 target_include_directories(c_header_check PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
 yk_apply_common_flags(c_header_check)
+
+add_library(c_aot_image_header_check OBJECT
+    tests/c_aot_image_header_check.c
+)
+target_include_directories(c_aot_image_header_check PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
+yk_apply_common_flags(c_aot_image_header_check)
 
 # 测试套件与双模运行器
 add_executable(yk_tests
@@ -189,6 +199,7 @@ target_include_directories(yk_tests PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/tests"
 )
 target_link_libraries(yk_tests PRIVATE ykc ykrt_vm ykrt_core c_header_check)
+add_dependencies(yk_tests c_aot_image_header_check)
 yk_apply_common_flags(yk_tests)
 
 set(YK_HOST_IS_ARM64 FALSE)
@@ -200,52 +211,60 @@ if(YK_TARGET_ARCH STREQUAL "arm64" AND NOT YK_HOST_IS_ARM64)
     set(YK_IS_CROSS TRUE)
 endif()
 
-# 只链接 ykrt_core 的纯 AOT 验证程序（本机非交叉编译时生成并运行）
+# 只链接 ykrt_core 的纯 AOT 验证程序与宿主集成测试（本机非交叉编译时生成 .ykn 并运行）
 if(NOT YK_IS_CROSS)
-    set(PURE_AOT_MOD_C "${CMAKE_BINARY_DIR}/generated/pure_aot_mod.c")
+    set(PURE_AOT_MOD_YKN "${CMAKE_BINARY_DIR}/generated/pure_aot_mod.ykn")
     add_custom_command(
-        OUTPUT "${PURE_AOT_MOD_C}"
+        OUTPUT "${PURE_AOT_MOD_YKN}"
         COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_BINARY_DIR}/generated"
-        COMMAND yani build "${CMAKE_CURRENT_SOURCE_DIR}/tests/pure_aot/pure_aot_mod.yk" --aot --target "${YK_TARGET_ARCH}" --crt "${YK_CRT}" --out "${CMAKE_BINARY_DIR}/generated"
-        DEPENDS yani "${CMAKE_CURRENT_SOURCE_DIR}/tests/pure_aot/pure_aot_mod.yk"
-        COMMENT "Generating C11 for pure_aot_mod"
+        COMMAND yani build "${CMAKE_CURRENT_SOURCE_DIR}/tests/pure_aot/pure_aot_mod.yk" --aot --target "${YK_TARGET_ARCH}" --out "${CMAKE_BINARY_DIR}/generated"
+        DEPENDS yani ykimage_support "${CMAKE_CURRENT_SOURCE_DIR}/tests/pure_aot/pure_aot_mod.yk"
+        COMMENT "Building native image pure_aot_mod.ykn"
         VERBATIM
     )
+    add_custom_target(pure_aot_mod_image DEPENDS "${PURE_AOT_MOD_YKN}")
+
     add_executable(pure_aot_test
         tests/pure_aot/pure_aot_host.c
-        "${PURE_AOT_MOD_C}"
     )
     target_include_directories(pure_aot_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
+    target_compile_definitions(pure_aot_test PRIVATE "YK_PURE_AOT_YKN_PATH=\"${PURE_AOT_MOD_YKN}\"")
     target_link_libraries(pure_aot_test PRIVATE ykrt_core)
     yk_apply_common_flags(pure_aot_test)
+    add_dependencies(pure_aot_test pure_aot_mod_image)
 
-    set(HOST_MOD_C "${CMAKE_BINARY_DIR}/generated/host_mod.c")
+    set(HOST_MOD_YKN "${CMAKE_BINARY_DIR}/generated/host_mod.ykn")
     add_custom_command(
-        OUTPUT "${HOST_MOD_C}"
+        OUTPUT "${HOST_MOD_YKN}"
         COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_BINARY_DIR}/generated"
-        COMMAND yani build "${CMAKE_CURRENT_SOURCE_DIR}/tests/host/host_mod.yk" --aot --target "${YK_TARGET_ARCH}" --crt "${YK_CRT}" --out "${CMAKE_BINARY_DIR}/generated"
-        DEPENDS yani "${CMAKE_CURRENT_SOURCE_DIR}/tests/host/host_mod.yk"
-        COMMENT "Generating C11 for host_mod"
+        COMMAND yani build "${CMAKE_CURRENT_SOURCE_DIR}/tests/host/host_mod.yk" --aot --target "${YK_TARGET_ARCH}" --out "${CMAKE_BINARY_DIR}/generated"
+        DEPENDS yani ykimage_support "${CMAKE_CURRENT_SOURCE_DIR}/tests/host/host_mod.yk"
+        COMMENT "Building native image host_mod.ykn"
         VERBATIM
     )
-    set(HOST_INIT_PANIC_C "${CMAKE_BINARY_DIR}/generated/host_init_panic.c")
+    set(HOST_INIT_PANIC_YKN "${CMAKE_BINARY_DIR}/generated/host_init_panic.ykn")
     add_custom_command(
-        OUTPUT "${HOST_INIT_PANIC_C}"
+        OUTPUT "${HOST_INIT_PANIC_YKN}"
         COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_BINARY_DIR}/generated"
-        COMMAND yani build "${CMAKE_CURRENT_SOURCE_DIR}/tests/host/host_init_panic.yk" --aot --target "${YK_TARGET_ARCH}" --crt "${YK_CRT}" --out "${CMAKE_BINARY_DIR}/generated"
-        DEPENDS yani "${CMAKE_CURRENT_SOURCE_DIR}/tests/host/host_init_panic.yk"
-        COMMENT "Generating C11 for host_init_panic"
+        COMMAND yani build "${CMAKE_CURRENT_SOURCE_DIR}/tests/host/host_init_panic.yk" --aot --target "${YK_TARGET_ARCH}" --out "${CMAKE_BINARY_DIR}/generated"
+        DEPENDS yani ykimage_support "${CMAKE_CURRENT_SOURCE_DIR}/tests/host/host_init_panic.yk"
+        COMMENT "Building native image host_init_panic.ykn"
         VERBATIM
     )
+    add_custom_target(host_mod_images DEPENDS "${HOST_MOD_YKN}" "${HOST_INIT_PANIC_YKN}")
+
     add_executable(host_tests
         tests/host/host_tests.cpp
-        "${HOST_MOD_C}"
-        "${HOST_INIT_PANIC_C}"
     )
     target_include_directories(host_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
-    target_compile_definitions(host_tests PRIVATE "YK_HOST_MOD_PATH=\"${CMAKE_CURRENT_SOURCE_DIR}/tests/host/host_mod.yk\"")
+    target_compile_definitions(host_tests PRIVATE
+        "YK_HOST_MOD_PATH=\"${CMAKE_CURRENT_SOURCE_DIR}/tests/host/host_mod.yk\""
+        "YK_HOST_MOD_YKN_PATH=\"${HOST_MOD_YKN}\""
+        "YK_HOST_INIT_PANIC_YKN_PATH=\"${HOST_INIT_PANIC_YKN}\""
+    )
     target_link_libraries(host_tests PRIVATE ykc ykrt_vm ykrt_core)
     yk_apply_common_flags(host_tests)
+    add_dependencies(host_tests host_mod_images)
 endif()
 
 # 格式检查目标

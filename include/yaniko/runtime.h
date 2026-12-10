@@ -8,7 +8,7 @@
 extern "C" {
 #endif
 
-#define YK_RUNTIME_ABI_VERSION 3u
+#define YK_RUNTIME_ABI_VERSION 4u
 #define YK_BYTECODE_MAJOR_VERSION 0u
 
 typedef enum YkStatus {
@@ -18,7 +18,8 @@ typedef enum YkStatus {
     YK_ERR_PANIC = 3,
     YK_ERR_BAD_MODULE = 4,
     YK_ERR_BAD_BYTECODE = 5,
-    YK_ERR_OOM = 6
+    YK_ERR_OOM = 6,
+    YK_ERR_DENIED = 7
 } YkStatus;
 
 typedef enum YkValueKind {
@@ -31,7 +32,6 @@ typedef enum YkValueKind {
 } YkValueKind;
 
 typedef struct YkSpace YkSpace;
-typedef struct YkModuleDesc YkModuleDesc;
 typedef struct YkString YkString;
 typedef struct YkClosure YkClosure;
 
@@ -45,12 +45,9 @@ typedef struct YkStackFrameInfo {
 typedef void (*YkPanicHookFn)(YkSpace* space, const char* message, const YkStackFrameInfo* frames, uint32_t frame_count, void* user_data);
 typedef void (*YkNativeFn)(YkSpace* space, void* args, void* ret);
 
-/* 空间生命周期与进入/离开 */
+/* 空间生命周期与配置 */
 YkSpace* yk_space_create(void);
 void yk_space_destroy(YkSpace* space);
-YkSpace* yk_current_space(void);
-void yk_space_enter(YkSpace* space);
-void yk_space_leave(YkSpace* space);
 const char* yk_space_last_error(const YkSpace* space);
 void yk_space_set_panic_hook(YkSpace* space, YkPanicHookFn hook, void* user_data);
 
@@ -58,16 +55,19 @@ void yk_space_set_panic_hook(YkSpace* space, YkPanicHookFn hook, void* user_data
 void yk_space_set_vm_max_frames(YkSpace* space, uint32_t max_frames);
 uint32_t yk_space_get_vm_max_frames(const YkSpace* space);
 
+/* 空间级 @External 能力开关（新建空间默认禁用）与外部 DLL 搜索目录 */
+void yk_space_set_external_enabled(YkSpace* space, int enabled);
+int yk_space_get_external_enabled(const YkSpace* space);
+YkStatus yk_space_add_external_search_dir(YkSpace* space, const char* dir_utf8);
+
 /* 原生函数注册与解析 */
 YkStatus yk_space_register_native(YkSpace* space, const char* name, YkNativeFn fn);
 YkStatus yk_space_register_std_natives(YkSpace* space);
 YkNativeFn yk_space_resolve_native(YkSpace* space, const char* name);
 
-/* 模块注册、加载与宿主调用 */
-YkStatus yk_register_module(const YkModuleDesc* desc);
-const char* yk_module_name(const YkModuleDesc* desc);
-YkStatus yk_space_load_module(YkSpace* space, const char* module_name);
-YkStatus yk_space_load_bytecode(YkSpace* space, const uint8_t* data, size_t size, char* out_module_name, size_t out_name_cap);
+/* 模块装载（.ykn / .ykb 自动识别，out_module_name 可为 NULL）与宿主调用 */
+YkStatus yk_space_load_module(YkSpace* space, const uint8_t* data, size_t size, char* out_module_name, size_t out_name_cap);
+YkStatus yk_space_load_module_file(YkSpace* space, const char* path_utf8, char* out_module_name, size_t out_name_cap);
 YkStatus yk_space_call_main(YkSpace* space, const char* module_name, int32_t* out_exit_code);
 YkStatus yk_space_call(YkSpace* space, const char* module_name, const char* func_name, void* args, void* ret);
 YkStatus yk_closure_call(YkSpace* space, YkClosure* closure, void* args, void* ret);

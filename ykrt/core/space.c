@@ -9,14 +9,8 @@
 #define YKRT_DEFAULT_VM_MAX_FRAMES 16384u
 #define YKRT_STACK_SAFETY_MARGIN ((uintptr_t)(64u * 1024u))
 
-static _Thread_local YkSpace* tls_current_space = NULL;
-
 static YkVmHooks g_vm_hooks = {0};
 static int g_vm_registered = 0;
-
-static const YkModuleDesc* g_registered_modules[256];
-static uint32_t g_registered_module_count = 0;
-static SRWLOCK g_module_lock = SRWLOCK_INIT;
 
 void ykrt_register_vm(const YkVmHooks* hooks) {
     if (hooks != NULL) {
@@ -36,7 +30,7 @@ void ykrt_space_set_error(YkSpace* space, const char* message) {
     snprintf(space->last_error, sizeof(space->last_error), "%s", message);
 }
 
-static void format_space_error(YkSpace* space, const char* fmt, ...) {
+void ykrt_space_format_error(YkSpace* space, const char* fmt, ...) {
     if (space == NULL) {
         return;
     }
@@ -90,7 +84,7 @@ void yk_space_destroy(YkSpace* space) {
     if (space == NULL) {
         return;
     }
-    /* 先销毁 GC 堆（此时全部 VM/AOT 类型描述符仍然有效），再释放 VM 模块与类型表 */
+    /* 先销毁 GC 堆（此时全部 VM/AOT 类型描述符仍然有效），再释放 VM 模块，最后归还 .ykn 映像引用 */
     ykrt_gc_destroy_space(space);
     if (g_vm_registered && g_vm_hooks.destroy_space != NULL && space->vm_state != NULL) {
         g_vm_hooks.destroy_space(space->vm_state);
@@ -101,6 +95,9 @@ void yk_space_destroy(YkSpace* space) {
             free(space->modules[i].globals_alloc != NULL ? space->modules[i].globals_alloc : space->modules[i].globals);
             free(space->modules[i].natives);
             free(space->modules[i].singletons);
+            if (space->modules[i].image != NULL) {
+                ykrt_image_release(space->modules[i].image);
+            }
         }
         free(space->modules);
     }
@@ -114,17 +111,16 @@ void yk_space_destroy(YkSpace* space) {
         }
         free(space->natives);
     }
-    if (tls_current_space == space) {
-        tls_current_space = NULL;
+    if (space->external_search_dirs != NULL) {
+        for (uint32_t i = 0; i < space->external_search_dir_count; ++i) {
+            free(space->external_search_dirs[i]);
+        }
+        free(space->external_search_dirs);
     }
     free(space);
 }
 
-YkSpace* yk_current_space(void) {
-    return tls_current_space;
-}
-
-void yk_space_enter(YkSpace* space) {
+void ykrt_space_enter(YkSpace* space) {
     if (space == NULL) {
         yk_panic(NULL, "cannot enter NULL space");
     }
@@ -141,10 +137,9 @@ void yk_space_enter(YkSpace* space) {
         space->stack_high_limit = (uintptr_t)high_limit;
     }
     ++space->enter_depth;
-    tls_current_space = space;
 }
 
-void yk_space_leave(YkSpace* space) {
+void ykrt_space_leave(YkSpace* space) {
     if (space == NULL || space->enter_depth == 0) {
         return;
     }
@@ -152,11 +147,93 @@ void yk_space_leave(YkSpace* space) {
     if (space->enter_depth == 0) {
         space->stack_low_limit = 0u;
         space->stack_high_limit = 0u;
-        if (tls_current_space == space) {
-            tls_current_space = NULL;
-        }
         InterlockedExchange(&space->owner_thread_id, 0L);
     }
+}
+
+void yk_space_set_external_enabled(YkSpace* space, int enabled) {
+    if (space != NULL) {
+        space->external_enabled = (enabled != 0) ? 1 : 0;
+    }
+}
+
+int yk_space_get_external_enabled(const YkSpace* space) {
+    return (space != NULL) ? space->external_enabled : 0;
+}
+
+static wchar_t* utf8_to_wide_alloc(const char* utf8) {
+    if (utf8 == NULL || utf8[0] == '\0') {
+        return NULL;
+    }
+    int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, utf8, -1, NULL, 0);
+    if (n <= 0) {
+        return NULL;
+    }
+    wchar_t* out = (wchar_t*)malloc((size_t)n * sizeof(wchar_t));
+    if (out == NULL) {
+        return NULL;
+    }
+    if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, utf8, -1, out, n) <= 0) {
+        free(out);
+        return NULL;
+    }
+    return out;
+}
+
+static wchar_t* to_full_path_alloc(const wchar_t* path) {
+    if (path == NULL || path[0] == L'\0') {
+        return NULL;
+    }
+    DWORD needed = GetFullPathNameW(path, 0u, NULL, NULL);
+    if (needed == 0u) {
+        return NULL;
+    }
+    wchar_t* full = (wchar_t*)malloc(((size_t)needed + 1u) * sizeof(wchar_t));
+    if (full == NULL) {
+        return NULL;
+    }
+    DWORD written = GetFullPathNameW(path, needed + 1u, full, NULL);
+    if (written == 0u || written > needed) {
+        free(full);
+        return NULL;
+    }
+    return full;
+}
+
+YkStatus yk_space_add_external_search_dir(YkSpace* space, const char* dir_utf8) {
+    if (space == NULL || dir_utf8 == NULL || dir_utf8[0] == '\0') {
+        return YK_ERR_INVALID_ARG;
+    }
+    wchar_t* wide = utf8_to_wide_alloc(dir_utf8);
+    if (wide == NULL) {
+        ykrt_space_set_error(space, "invalid UTF-8 path for external search directory");
+        return YK_ERR_INVALID_ARG;
+    }
+    wchar_t* full = to_full_path_alloc(wide);
+    free(wide);
+    if (full == NULL) {
+        ykrt_space_set_error(space, "failed resolving external search directory path");
+        return YK_ERR_INVALID_ARG;
+    }
+    for (uint32_t i = 0u; i < space->external_search_dir_count; ++i) {
+        if (_wcsicmp(space->external_search_dirs[i], full) == 0) {
+            free(full);
+            return YK_OK;
+        }
+    }
+    if (space->external_search_dir_count >= space->external_search_dir_cap) {
+        uint32_t new_cap = (space->external_search_dir_cap == 0u) ? 4u : (space->external_search_dir_cap * 2u);
+        wchar_t** grown = (wchar_t**)realloc(space->external_search_dirs, sizeof(wchar_t*) * new_cap);
+        if (grown == NULL) {
+            free(full);
+            ykrt_space_set_error(space, "out of memory registering external search directory");
+            return YK_ERR_OOM;
+        }
+        space->external_search_dirs = grown;
+        space->external_search_dir_cap = new_cap;
+    }
+    space->external_search_dirs[space->external_search_dir_count++] = full;
+    return YK_OK;
 }
 
 const char* yk_space_last_error(const YkSpace* space) {
@@ -206,7 +283,7 @@ YkStatus yk_space_register_native(YkSpace* space, const char* name, YkNativeFn f
         uint32_t new_cap = (space->native_cap == 0) ? 16u : (space->native_cap * 2u);
         YkNativeEntry* grown = (YkNativeEntry*)realloc(space->natives, sizeof(YkNativeEntry) * new_cap);
         if (grown == NULL) {
-            format_space_error(space, "out of memory registering native '%s'", name);
+            ykrt_space_format_error(space, "out of memory registering native '%s'", name);
             return YK_ERR_OOM;
         }
         space->natives = grown;
@@ -274,56 +351,6 @@ YkStatus yk_space_register_std_natives(YkSpace* space) {
     return yk_space_register_native(space, "yk.println", std_native_println);
 }
 
-const char* yk_module_name(const YkModuleDesc* desc) {
-    return (desc != NULL) ? desc->name : NULL;
-}
-
-YkStatus yk_register_module(const YkModuleDesc* desc) {
-    if (desc == NULL || desc->name == NULL || desc->abi_version != YK_RUNTIME_ABI_VERSION) {
-        return YK_ERR_BAD_MODULE;
-    }
-    AcquireSRWLockExclusive(&g_module_lock);
-    for (uint32_t i = 0; i < g_registered_module_count; ++i) {
-        if (strcmp(g_registered_modules[i]->name, desc->name) == 0) {
-            if (desc->slot_id_out != NULL) {
-                *desc->slot_id_out = i;
-            }
-            ReleaseSRWLockExclusive(&g_module_lock);
-            return YK_OK;
-        }
-    }
-    if (g_registered_module_count >= (uint32_t)(sizeof(g_registered_modules) / sizeof(g_registered_modules[0]))) {
-        ReleaseSRWLockExclusive(&g_module_lock);
-        return YK_ERR_OOM;
-    }
-    uint32_t slot = g_registered_module_count++;
-    g_registered_modules[slot] = desc;
-    if (desc->slot_id_out != NULL) {
-        *desc->slot_id_out = slot;
-    }
-    ReleaseSRWLockExclusive(&g_module_lock);
-    return YK_OK;
-}
-
-static const YkModuleDesc* find_registered_module(const char* name, uint32_t* out_slot) {
-    if (name == NULL) {
-        return NULL;
-    }
-    AcquireSRWLockShared(&g_module_lock);
-    for (uint32_t i = 0; i < g_registered_module_count; ++i) {
-        if (strcmp(g_registered_modules[i]->name, name) == 0) {
-            const YkModuleDesc* desc = g_registered_modules[i];
-            if (out_slot != NULL) {
-                *out_slot = i;
-            }
-            ReleaseSRWLockShared(&g_module_lock);
-            return desc;
-        }
-    }
-    ReleaseSRWLockShared(&g_module_lock);
-    return NULL;
-}
-
 static void unwind_restore_entry(YkSpace* space, const YkUnwindEntry* entry) {
     while (space->singleton_init_len > entry->singleton_init_watermark) {
         YkSingletonSlot* s = space->singleton_init_stack[--space->singleton_init_len];
@@ -333,167 +360,9 @@ static void unwind_restore_entry(YkSpace* space, const YkUnwindEntry* entry) {
     space->top_frame = entry->frame_watermark;
     restore_vm_watermark(space, entry->vm_frame_watermark);
     while (space->enter_depth > entry->enter_depth) {
-        yk_space_leave(space);
+        ykrt_space_leave(space);
     }
     space->unwind_top = entry->prev;
-}
-
-YkStatus yk_space_load_module(YkSpace* space, const char* module_name) {
-    if (space == NULL || module_name == NULL) {
-        return YK_ERR_INVALID_ARG;
-    }
-    uint32_t slot = 0;
-    const YkModuleDesc* desc = find_registered_module(module_name, &slot);
-    if (desc == NULL) {
-        format_space_error(space, "module '%s' is not registered", module_name);
-        return YK_ERR_NOT_FOUND;
-    }
-
-    if (slot >= space->module_cap) {
-        uint32_t new_cap = space->module_cap == 0 ? 8u : space->module_cap;
-        while (new_cap <= slot) {
-            new_cap *= 2u;
-        }
-        YkSpaceModuleSlot* grown = (YkSpaceModuleSlot*)realloc(space->modules, sizeof(YkSpaceModuleSlot) * new_cap);
-        if (grown == NULL) {
-            format_space_error(space, "out of memory allocating module table");
-            return YK_ERR_OOM;
-        }
-        memset(grown + space->module_cap, 0, sizeof(YkSpaceModuleSlot) * (new_cap - space->module_cap));
-        space->modules = grown;
-        space->module_cap = new_cap;
-    }
-
-    if (space->modules[slot].desc == desc) {
-        return YK_OK;
-    }
-
-    YkNativeFn* natives = NULL;
-    if (desc->native_count > 0) {
-        natives = (YkNativeFn*)calloc(desc->native_count, sizeof(YkNativeFn));
-        if (natives == NULL) {
-            format_space_error(space, "out of memory allocating native table for '%s'", module_name);
-            return YK_ERR_OOM;
-        }
-        for (uint32_t ni = 0; ni < desc->native_count; ++ni) {
-            const char* nname = (desc->native_names != NULL) ? desc->native_names[ni] : NULL;
-            YkNativeFn fn = yk_space_resolve_native(space, nname);
-            if (fn == NULL) {
-                format_space_error(space, "missing native function '%s'", nname != NULL ? nname : "<null>");
-                free(natives);
-                return YK_ERR_NOT_FOUND;
-            }
-            natives[ni] = fn;
-        }
-    }
-
-    void* globals = NULL;
-    void* globals_alloc = NULL;
-    if (desc->globals_size > 0) {
-        size_t g_align = (desc->globals_align > 16u) ? desc->globals_align : 16u;
-        if ((g_align & (g_align - 1u)) != 0u) {
-            g_align = 16u;
-        }
-        if (g_align <= 16u) {
-            globals_alloc = calloc(1, desc->globals_size);
-            globals = globals_alloc;
-        } else {
-            if (desc->globals_size > (SIZE_MAX - g_align)) {
-                free(natives);
-                format_space_error(space, "globals size overflow for '%s'", module_name);
-                return YK_ERR_OOM;
-            }
-            globals_alloc = calloc(1, desc->globals_size + g_align - 1u);
-            if (globals_alloc != NULL) {
-                globals = (void*)(((uintptr_t)globals_alloc + g_align - 1u) & ~(uintptr_t)(g_align - 1u));
-            }
-        }
-        if (globals_alloc == NULL) {
-            free(natives);
-            format_space_error(space, "out of memory allocating globals for '%s'", module_name);
-            return YK_ERR_OOM;
-        }
-    }
-
-    YkSingletonSlot* singletons = NULL;
-    if (desc->singleton_count > 0 && desc->singletons != NULL) {
-        singletons = (YkSingletonSlot*)calloc(desc->singleton_count, sizeof(YkSingletonSlot));
-        if (singletons == NULL) {
-            free(globals_alloc);
-            free(natives);
-            format_space_error(space, "out of memory allocating singletons for '%s'", module_name);
-            return YK_ERR_OOM;
-        }
-        for (uint32_t si = 0; si < desc->singleton_count; ++si) {
-            singletons[si].instance = NULL;
-            singletons[si].name = desc->singletons[si].name;
-            singletons[si].state = YK_SINGLETON_UNINIT;
-        }
-    }
-
-    space->modules[slot].desc = desc;
-    space->modules[slot].globals = globals;
-    space->modules[slot].globals_alloc = globals_alloc;
-    space->modules[slot].natives = natives;
-    space->modules[slot].singletons = singletons;
-
-    if (desc->init_fn != NULL) {
-        YkUnwindEntry entry;
-        entry.prev = space->unwind_top;
-        entry.frame_watermark = space->top_frame;
-        entry.enter_depth = space->enter_depth;
-        entry.native_depth_watermark = space->native_depth;
-        entry.singleton_init_watermark = space->singleton_init_len;
-        entry.vm_frame_watermark = get_vm_watermark(space);
-        space->unwind_top = &entry;
-        yk_space_enter(space);
-
-        if (setjmp(entry.buf) != 0) {
-            unwind_restore_entry(space, &entry);
-            memset(&space->modules[slot], 0, sizeof(space->modules[slot]));
-            free(singletons);
-            free(globals_alloc);
-            free(natives);
-            return YK_ERR_PANIC;
-        }
-
-        desc->init_fn(space, globals);
-
-        yk_space_leave(space);
-        space->unwind_top = entry.prev;
-    }
-    return YK_OK;
-}
-
-YkStatus yk_space_load_bytecode(YkSpace* space, const uint8_t* data, size_t size, char* out_module_name, size_t out_name_cap) {
-    if (space == NULL || data == NULL || size == 0) {
-        return YK_ERR_INVALID_ARG;
-    }
-    if (!g_vm_registered || g_vm_hooks.load_bytecode == NULL) {
-        ykrt_space_set_error(space, "bytecode VM is not installed");
-        return YK_ERR_BAD_BYTECODE;
-    }
-
-    YkUnwindEntry entry;
-    entry.prev = space->unwind_top;
-    entry.frame_watermark = space->top_frame;
-    entry.enter_depth = space->enter_depth;
-    entry.native_depth_watermark = space->native_depth;
-    entry.singleton_init_watermark = space->singleton_init_len;
-    entry.vm_frame_watermark = get_vm_watermark(space);
-    space->unwind_top = &entry;
-    yk_space_enter(space);
-
-    if (setjmp(entry.buf) != 0) {
-        unwind_restore_entry(space, &entry);
-        return YK_ERR_PANIC;
-    }
-
-    YkStatus st = g_vm_hooks.load_bytecode(space, &space->vm_state, data, size, out_module_name, out_name_cap);
-
-    yk_space_leave(space);
-    space->unwind_top = entry.prev;
-    return st;
 }
 
 static const YkExportFuncDesc* find_aot_func(const YkModuleDesc* desc, const char* func_name) {
@@ -509,12 +378,326 @@ static const YkExportFuncDesc* find_aot_func(const YkModuleDesc* desc, const cha
 }
 
 static const YkModuleDesc* find_loaded_aot_module(const YkSpace* space, const char* module_name) {
+    if (space == NULL || module_name == NULL) {
+        return NULL;
+    }
     for (uint32_t i = 0; i < space->module_cap; ++i) {
         if (space->modules[i].desc != NULL && strcmp(space->modules[i].desc->name, module_name) == 0) {
             return space->modules[i].desc;
         }
     }
     return NULL;
+}
+
+int ykrt_space_has_aot_module(const YkSpace* space, const char* module_name) {
+    return (find_loaded_aot_module(space, module_name) != NULL) ? 1 : 0;
+}
+
+static int space_has_any_module(const YkSpace* space, const char* module_name) {
+    if (find_loaded_aot_module(space, module_name) != NULL) {
+        return 1;
+    }
+    if (g_vm_registered && g_vm_hooks.has_module != NULL && space->vm_state != NULL && g_vm_hooks.has_module(space->vm_state, module_name) != 0) {
+        return 1;
+    }
+    return 0;
+}
+
+static YkStatus space_bind_loaded_image(YkSpace* space, YkLoadedImage* image, char* out_module_name, size_t out_name_cap) {
+    const YkModuleDesc* desc = ykrt_image_desc(image);
+    uint32_t slot = ykrt_image_slot_id(image);
+    const char* module_name = (desc != NULL) ? desc->name : NULL;
+    if (desc == NULL || module_name == NULL || slot == UINT32_MAX) {
+        ykrt_image_release(image);
+        ykrt_space_set_error(space, "invalid loaded module image");
+        return YK_ERR_BAD_MODULE;
+    }
+
+    if (space_has_any_module(space, module_name)) {
+        ykrt_space_format_error(space, "module '%s' is already loaded in space", module_name);
+        ykrt_image_release(image);
+        return YK_ERR_INVALID_ARG;
+    }
+
+    if (desc->external_count > 0u && !space->external_enabled) {
+        ykrt_space_format_error(space, "module '%s' requires @External which is disabled in this space", module_name);
+        ykrt_image_release(image);
+        return YK_ERR_DENIED;
+    }
+
+    if (slot >= space->module_cap) {
+        uint32_t new_cap = (space->module_cap == 0u) ? 8u : space->module_cap;
+        while (new_cap <= slot) {
+            new_cap *= 2u;
+        }
+        YkSpaceModuleSlot* grown = (YkSpaceModuleSlot*)realloc(space->modules, sizeof(YkSpaceModuleSlot) * new_cap);
+        if (grown == NULL) {
+            ykrt_image_release(image);
+            ykrt_space_set_error(space, "out of memory allocating module table");
+            return YK_ERR_OOM;
+        }
+        memset(grown + space->module_cap, 0, sizeof(YkSpaceModuleSlot) * (new_cap - space->module_cap));
+        space->modules = grown;
+        space->module_cap = new_cap;
+    }
+
+    YkNativeFn* natives = NULL;
+    if (desc->native_count > 0u) {
+        natives = (YkNativeFn*)calloc(desc->native_count, sizeof(YkNativeFn));
+        if (natives == NULL) {
+            ykrt_image_release(image);
+            ykrt_space_format_error(space, "out of memory allocating native table for '%s'", module_name);
+            return YK_ERR_OOM;
+        }
+        for (uint32_t ni = 0u; ni < desc->native_count; ++ni) {
+            const char* nname = (desc->native_names != NULL) ? desc->native_names[ni] : NULL;
+            YkNativeFn fn = yk_space_resolve_native(space, nname);
+            if (fn == NULL) {
+                ykrt_space_format_error(space, "missing native function '%s'", nname != NULL ? nname : "<null>");
+                free(natives);
+                ykrt_image_release(image);
+                return YK_ERR_NOT_FOUND;
+            }
+            natives[ni] = fn;
+        }
+    }
+
+    void* globals = NULL;
+    void* globals_alloc = NULL;
+    if (desc->globals_size > 0u) {
+        size_t g_align = (desc->globals_align > 16u) ? desc->globals_align : 16u;
+        if ((g_align & (g_align - 1u)) != 0u) {
+            g_align = 16u;
+        }
+        if (g_align <= 16u) {
+            globals_alloc = calloc(1u, desc->globals_size);
+            globals = globals_alloc;
+        } else {
+            if (desc->globals_size > (SIZE_MAX - g_align)) {
+                free(natives);
+                ykrt_image_release(image);
+                ykrt_space_format_error(space, "globals size overflow for '%s'", module_name);
+                return YK_ERR_OOM;
+            }
+            globals_alloc = calloc(1u, desc->globals_size + g_align - 1u);
+            if (globals_alloc != NULL) {
+                globals = (void*)(((uintptr_t)globals_alloc + g_align - 1u) & ~(uintptr_t)(g_align - 1u));
+            }
+        }
+        if (globals_alloc == NULL) {
+            free(natives);
+            ykrt_image_release(image);
+            ykrt_space_format_error(space, "out of memory allocating globals for '%s'", module_name);
+            return YK_ERR_OOM;
+        }
+    }
+
+    YkSingletonSlot* singletons = NULL;
+    if (desc->singleton_count > 0u && desc->singletons != NULL) {
+        singletons = (YkSingletonSlot*)calloc(desc->singleton_count, sizeof(YkSingletonSlot));
+        if (singletons == NULL) {
+            free(globals_alloc);
+            free(natives);
+            ykrt_image_release(image);
+            ykrt_space_format_error(space, "out of memory allocating singletons for '%s'", module_name);
+            return YK_ERR_OOM;
+        }
+        for (uint32_t si = 0u; si < desc->singleton_count; ++si) {
+            singletons[si].instance = NULL;
+            singletons[si].name = desc->singletons[si].name;
+            singletons[si].state = YK_SINGLETON_UNINIT;
+        }
+    }
+
+    space->modules[slot].image = image;
+    space->modules[slot].desc = desc;
+    space->modules[slot].globals = globals;
+    space->modules[slot].globals_alloc = globals_alloc;
+    space->modules[slot].natives = natives;
+    space->modules[slot].singletons = singletons;
+
+    if (out_module_name != NULL && out_name_cap > 0u) {
+        snprintf(out_module_name, out_name_cap, "%s", module_name);
+    }
+
+    if (desc->init_fn != NULL) {
+        YkUnwindEntry entry;
+        entry.prev = space->unwind_top;
+        entry.frame_watermark = space->top_frame;
+        entry.enter_depth = space->enter_depth;
+        entry.native_depth_watermark = space->native_depth;
+        entry.singleton_init_watermark = space->singleton_init_len;
+        entry.vm_frame_watermark = get_vm_watermark(space);
+        space->unwind_top = &entry;
+        ykrt_space_enter(space);
+
+        if (setjmp(entry.buf) != 0) {
+            unwind_restore_entry(space, &entry);
+            memset(&space->modules[slot], 0, sizeof(space->modules[slot]));
+            free(singletons);
+            free(globals_alloc);
+            free(natives);
+            ykrt_image_release(image);
+            return YK_ERR_PANIC;
+        }
+
+        desc->init_fn(space, globals);
+
+        ykrt_space_leave(space);
+        space->unwind_top = entry.prev;
+    }
+    return YK_OK;
+}
+
+static int is_ykb_magic(const uint8_t* data, size_t size) {
+    return size >= 4u && data[0] == 0x0Du && data[1] == 0x00u && data[2] == 0x07u && data[3] == 0x21u;
+}
+
+static int is_pe_magic(const uint8_t* data, size_t size) {
+    return size >= 2u && data[0] == 'M' && data[1] == 'Z';
+}
+
+static YkStatus space_load_bytecode_internal(YkSpace* space, const uint8_t* data, size_t size, char* out_module_name, size_t out_name_cap) {
+    if (!g_vm_registered || g_vm_hooks.load_bytecode == NULL) {
+        ykrt_space_set_error(space, "bytecode VM is not installed");
+        return YK_ERR_BAD_BYTECODE;
+    }
+
+    YkUnwindEntry entry;
+    entry.prev = space->unwind_top;
+    entry.frame_watermark = space->top_frame;
+    entry.enter_depth = space->enter_depth;
+    entry.native_depth_watermark = space->native_depth;
+    entry.singleton_init_watermark = space->singleton_init_len;
+    entry.vm_frame_watermark = get_vm_watermark(space);
+    space->unwind_top = &entry;
+    ykrt_space_enter(space);
+
+    if (setjmp(entry.buf) != 0) {
+        unwind_restore_entry(space, &entry);
+        return YK_ERR_PANIC;
+    }
+
+    YkStatus st = g_vm_hooks.load_bytecode(space, &space->vm_state, data, size, out_module_name, out_name_cap);
+
+    ykrt_space_leave(space);
+    space->unwind_top = entry.prev;
+    return st;
+}
+
+YkStatus yk_space_load_module(YkSpace* space, const uint8_t* data, size_t size, char* out_module_name, size_t out_name_cap) {
+    if (space == NULL || data == NULL || size == 0u) {
+        return YK_ERR_INVALID_ARG;
+    }
+    if (ykrt_space_has_active_frames(space)) {
+        ykrt_space_set_error(space, "cannot load module while space has active call frames");
+        return YK_ERR_INVALID_ARG;
+    }
+
+    if (is_ykb_magic(data, size)) {
+        return space_load_bytecode_internal(space, data, size, out_module_name, out_name_cap);
+    }
+    if (is_pe_magic(data, size)) {
+        YkLoadedImage* image = NULL;
+        YkStatus st = ykrt_image_acquire_from_memory(space, data, size, &image);
+        if (st != YK_OK) {
+            return st;
+        }
+        return space_bind_loaded_image(space, image, out_module_name, out_name_cap);
+    }
+
+    ykrt_space_set_error(space, "unrecognized module format");
+    return YK_ERR_BAD_MODULE;
+}
+
+YkStatus yk_space_load_module_file(YkSpace* space, const char* path_utf8, char* out_module_name, size_t out_name_cap) {
+    if (space == NULL || path_utf8 == NULL || path_utf8[0] == '\0') {
+        return YK_ERR_INVALID_ARG;
+    }
+    if (ykrt_space_has_active_frames(space)) {
+        ykrt_space_set_error(space, "cannot load module while space has active call frames");
+        return YK_ERR_INVALID_ARG;
+    }
+
+    wchar_t* wide_path = utf8_to_wide_alloc(path_utf8);
+    if (wide_path == NULL) {
+        ykrt_space_set_error(space, "invalid UTF-8 module file path");
+        return YK_ERR_INVALID_ARG;
+    }
+    wchar_t* full_path = to_full_path_alloc(wide_path);
+    free(wide_path);
+    if (full_path == NULL) {
+        ykrt_space_set_error(space, "failed resolving module file path");
+        return YK_ERR_INVALID_ARG;
+    }
+
+    HANDLE hfile = CreateFileW(full_path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (hfile == INVALID_HANDLE_VALUE) {
+        DWORD err = GetLastError();
+        free(full_path);
+        if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) {
+            ykrt_space_format_error(space, "module file '%s' not found", path_utf8);
+            return YK_ERR_NOT_FOUND;
+        }
+        ykrt_space_format_error(space, "cannot open module file '%s'", path_utf8);
+        return YK_ERR_BAD_MODULE;
+    }
+
+    uint8_t header[4] = {0};
+    DWORD nread = 0u;
+    if (!ReadFile(hfile, header, (DWORD)sizeof(header), &nread, NULL)) {
+        CloseHandle(hfile);
+        free(full_path);
+        ykrt_space_format_error(space, "failed reading module file '%s'", path_utf8);
+        return YK_ERR_BAD_MODULE;
+    }
+
+    if (is_ykb_magic(header, (size_t)nread)) {
+        LARGE_INTEGER fsz_li;
+        if (!GetFileSizeEx(hfile, &fsz_li) || fsz_li.QuadPart <= 0 || fsz_li.QuadPart > (LONGLONG)(256u * 1024u * 1024u)) {
+            CloseHandle(hfile);
+            free(full_path);
+            ykrt_space_set_error(space, "invalid bytecode file size");
+            return YK_ERR_BAD_BYTECODE;
+        }
+        size_t fsz = (size_t)fsz_li.QuadPart;
+        uint8_t* buf = (uint8_t*)malloc(fsz);
+        if (buf == NULL) {
+            CloseHandle(hfile);
+            free(full_path);
+            ykrt_space_set_error(space, "out of memory reading bytecode file");
+            return YK_ERR_OOM;
+        }
+        LARGE_INTEGER zero_pos;
+        zero_pos.QuadPart = 0;
+        DWORD total_read = 0u;
+        int ok = SetFilePointerEx(hfile, zero_pos, NULL, FILE_BEGIN) != 0 && ReadFile(hfile, buf, (DWORD)fsz, &total_read, NULL) != 0 && (size_t)total_read == fsz;
+        CloseHandle(hfile);
+        free(full_path);
+        if (!ok) {
+            free(buf);
+            ykrt_space_format_error(space, "failed reading bytecode file '%s'", path_utf8);
+            return YK_ERR_BAD_BYTECODE;
+        }
+        YkStatus st = space_load_bytecode_internal(space, buf, fsz, out_module_name, out_name_cap);
+        free(buf);
+        return st;
+    }
+
+    CloseHandle(hfile);
+    if (is_pe_magic(header, (size_t)nread)) {
+        YkLoadedImage* image = NULL;
+        YkStatus st = ykrt_image_acquire_from_file(space, full_path, &image);
+        free(full_path);
+        if (st != YK_OK) {
+            return st;
+        }
+        return space_bind_loaded_image(space, image, out_module_name, out_name_cap);
+    }
+
+    free(full_path);
+    ykrt_space_format_error(space, "unrecognized module file format: '%s'", path_utf8);
+    return YK_ERR_BAD_MODULE;
 }
 
 YkStatus yk_space_call_main(YkSpace* space, const char* module_name, int32_t* out_exit_code) {
@@ -530,7 +713,7 @@ YkStatus yk_space_call_main(YkSpace* space, const char* module_name, int32_t* ou
     if (aot_desc != NULL) {
         const YkExportFuncDesc* fn = find_aot_func(aot_desc, "main");
         if (fn == NULL) {
-            format_space_error(space, "no entry point 'main'");
+            ykrt_space_format_error(space, "no entry point 'main'");
             return YK_ERR_NOT_FOUND;
         }
 
@@ -542,7 +725,7 @@ YkStatus yk_space_call_main(YkSpace* space, const char* module_name, int32_t* ou
         entry.singleton_init_watermark = space->singleton_init_len;
         entry.vm_frame_watermark = get_vm_watermark(space);
         space->unwind_top = &entry;
-        yk_space_enter(space);
+        ykrt_space_enter(space);
 
         if (setjmp(entry.buf) != 0) {
             unwind_restore_entry(space, &entry);
@@ -555,7 +738,7 @@ YkStatus yk_space_call_main(YkSpace* space, const char* module_name, int32_t* ou
             fn->entry(space, NULL, NULL);
         }
 
-        yk_space_leave(space);
+        ykrt_space_leave(space);
         space->unwind_top = entry.prev;
 
         if (out_exit_code != NULL) {
@@ -573,7 +756,7 @@ YkStatus yk_space_call_main(YkSpace* space, const char* module_name, int32_t* ou
         entry.singleton_init_watermark = space->singleton_init_len;
         entry.vm_frame_watermark = get_vm_watermark(space);
         space->unwind_top = &entry;
-        yk_space_enter(space);
+        ykrt_space_enter(space);
 
         if (setjmp(entry.buf) != 0) {
             unwind_restore_entry(space, &entry);
@@ -582,7 +765,7 @@ YkStatus yk_space_call_main(YkSpace* space, const char* module_name, int32_t* ou
 
         YkStatus st = g_vm_hooks.call_main(space, space->vm_state, module_name, &exit_code);
 
-        yk_space_leave(space);
+        ykrt_space_leave(space);
         space->unwind_top = entry.prev;
 
         if (st == YK_OK && out_exit_code != NULL) {
@@ -591,7 +774,7 @@ YkStatus yk_space_call_main(YkSpace* space, const char* module_name, int32_t* ou
         return st;
     }
 
-    format_space_error(space, "module '%s' is not loaded", module_name);
+    ykrt_space_format_error(space, "module '%s' is not loaded", module_name);
     return YK_ERR_NOT_FOUND;
 }
 
@@ -604,11 +787,11 @@ YkStatus yk_space_call(YkSpace* space, const char* module_name, const char* func
     if (aot_desc != NULL) {
         const YkExportFuncDesc* fn = find_aot_func(aot_desc, func_name);
         if (fn == NULL) {
-            format_space_error(space, "function '%s' not found in module '%s'", func_name, module_name);
+            ykrt_space_format_error(space, "function '%s' not found in module '%s'", func_name, module_name);
             return YK_ERR_NOT_FOUND;
         }
         if (fn->param_count > 0u && args == NULL) {
-            format_space_error(space, "missing arguments for function '%s'", func_name);
+            ykrt_space_format_error(space, "missing arguments for function '%s'", func_name);
             return YK_ERR_INVALID_ARG;
         }
 
@@ -620,7 +803,7 @@ YkStatus yk_space_call(YkSpace* space, const char* module_name, const char* func
         entry.singleton_init_watermark = space->singleton_init_len;
         entry.vm_frame_watermark = get_vm_watermark(space);
         space->unwind_top = &entry;
-        yk_space_enter(space);
+        ykrt_space_enter(space);
 
         if (setjmp(entry.buf) != 0) {
             unwind_restore_entry(space, &entry);
@@ -629,7 +812,7 @@ YkStatus yk_space_call(YkSpace* space, const char* module_name, const char* func
 
         fn->entry(space, args, ret);
 
-        yk_space_leave(space);
+        ykrt_space_leave(space);
         space->unwind_top = entry.prev;
         return YK_OK;
     }
@@ -643,7 +826,7 @@ YkStatus yk_space_call(YkSpace* space, const char* module_name, const char* func
         entry.singleton_init_watermark = space->singleton_init_len;
         entry.vm_frame_watermark = get_vm_watermark(space);
         space->unwind_top = &entry;
-        yk_space_enter(space);
+        ykrt_space_enter(space);
 
         if (setjmp(entry.buf) != 0) {
             unwind_restore_entry(space, &entry);
@@ -652,12 +835,12 @@ YkStatus yk_space_call(YkSpace* space, const char* module_name, const char* func
 
         YkStatus st = g_vm_hooks.call_func(space, space->vm_state, module_name, func_name, args, ret);
 
-        yk_space_leave(space);
+        ykrt_space_leave(space);
         space->unwind_top = entry.prev;
         return st;
     }
 
-    format_space_error(space, "module '%s' is not loaded", module_name);
+    ykrt_space_format_error(space, "module '%s' is not loaded", module_name);
     return YK_ERR_NOT_FOUND;
 }
 
@@ -678,16 +861,16 @@ void yk_closure_invoke(YkSpace* space, YkClosure* closure, const void* args, voi
 YkStatus yk_closure_call(YkSpace* space, YkClosure* closure, void* args, void* ret) {
     if (space == NULL || closure == NULL) {
         if (space != NULL) {
-            format_space_error(space, "closure is null");
+            ykrt_space_format_error(space, "closure is null");
         }
         return YK_ERR_INVALID_ARG;
     }
     if (closure->entry == NULL) {
-        format_space_error(space, "closure has no entry point");
+        ykrt_space_format_error(space, "closure has no entry point");
         return YK_ERR_INVALID_ARG;
     }
     if (closure->param_count > 0u && args == NULL) {
-        format_space_error(space, "missing arguments for closure call");
+        ykrt_space_format_error(space, "missing arguments for closure call");
         return YK_ERR_INVALID_ARG;
     }
 
@@ -699,7 +882,7 @@ YkStatus yk_closure_call(YkSpace* space, YkClosure* closure, void* args, void* r
     entry.singleton_init_watermark = space->singleton_init_len;
     entry.vm_frame_watermark = get_vm_watermark(space);
     space->unwind_top = &entry;
-    yk_space_enter(space);
+    ykrt_space_enter(space);
 
     if (setjmp(entry.buf) != 0) {
         unwind_restore_entry(space, &entry);
@@ -708,7 +891,7 @@ YkStatus yk_closure_call(YkSpace* space, YkClosure* closure, void* args, void* r
 
     closure->entry(space, closure->env, closure->vm_ctx, args, ret);
 
-    yk_space_leave(space);
+    ykrt_space_leave(space);
     space->unwind_top = entry.prev;
     return YK_OK;
 }

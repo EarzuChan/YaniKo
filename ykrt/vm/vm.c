@@ -2521,6 +2521,13 @@ static YkStatus vm_load_bytecode(YkSpace* space, void** vm_state_slot, const uin
         return YK_ERR_BAD_BYTECODE;
     }
 
+    if (ykrt_space_has_aot_module(space, mod->name)) {
+        char msg[256];
+        snprintf(msg, sizeof(msg), "module '%s' is already loaded in space", mod->name);
+        ykrt_space_set_error(space, msg);
+        ykvm_free_module(mod);
+        return YK_ERR_INVALID_ARG;
+    }
     if (st != NULL) {
         for (uint32_t i = 0; i < st->module_count; ++i) {
             if (strcmp(st->modules[i]->module->name, mod->name) == 0) {
@@ -2842,10 +2849,24 @@ static YkStatus vm_call_func(YkSpace* space, void* vm_state, const char* module_
     return YK_ERR_NOT_FOUND;
 }
 
+static int vm_has_module(void* vm_state, const char* module_name) {
+    YkVmSpaceState* st = (YkVmSpaceState*)vm_state;
+    if (st == NULL || module_name == NULL) {
+        return 0;
+    }
+    for (uint32_t i = 0u; i < st->module_count; ++i) {
+        if (strcmp(st->modules[i]->module->name, module_name) == 0) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 void yk_vm_install(void) {
     YkVmHooks hooks;
     hooks.destroy_space = vm_destroy_space;
     hooks.load_bytecode = vm_load_bytecode;
+    hooks.has_module = vm_has_module;
     hooks.call_main = vm_call_main;
     hooks.call_func = vm_call_func;
     hooks.scan_vm_roots = vm_scan_roots;

@@ -11,7 +11,7 @@ struct CaseRunnerStats {
     int failed = 0;
 };
 
-CaseRunnerStats runDualModeCases(const std::filesystem::path& yaniExe, const std::filesystem::path& casesDir, bool runAot);
+CaseRunnerStats runDualModeCases(const std::filesystem::path& selfExe, const std::filesystem::path& yaniExe, const std::filesystem::path& yaniHostExe, const std::filesystem::path& casesDir, bool runAot);
 bool runBuildAndHostSmoke(const std::filesystem::path& yaniExe, const std::filesystem::path& yaniHostExe, const std::filesystem::path& casesDir);
 
 } // namespace yk::test

@@ -190,7 +190,9 @@ fun main(): Int {
 )";
     std::string cSource = compileSourceToC11(src, "ident_check", "ident_check.yk");
     YK_ASSERT_CONTAINS(cSource, "yk_panic_str");
-    YK_ASSERT_CONTAINS(cSource, "ykc_mod_slot");
+    YK_ASSERT_CONTAINS(cSource, "YK_MODULE_SLOT");
+    YK_ASSERT_CONTAINS(cSource, "YK_MODULE_MAGIC");
+    YK_ASSERT_CONTAINS(cSource, "ykc_image_module_desc");
     YK_ASSERT_CONTAINS(cSource, "ykc_exports");
     assertNoReservedLeadingUnderscoreIdentifiers(cSource);
 }

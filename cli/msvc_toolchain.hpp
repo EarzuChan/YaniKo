@@ -10,11 +10,6 @@ enum class TargetArch {
     Arm64
 };
 
-enum class CrtKind {
-    Md,
-    Mt
-};
-
 struct MsvcEnv {
     TargetArch arch = TargetArch::X64;
     std::string vsPath;
@@ -33,9 +28,8 @@ struct ExecResult {
 };
 
 bool discoverMsvcEnv(TargetArch arch, const std::filesystem::path& cacheDir, MsvcEnv& outEnv, std::string& outErr);
-bool compileC11ToLib(const MsvcEnv& env, const std::filesystem::path& cFile, const std::filesystem::path& libFile, const std::filesystem::path& includeDir, CrtKind crt, bool debugMode, std::string& outErr);
-bool linkAotExecutable(const MsvcEnv& env, const std::filesystem::path& entryCFile, const std::filesystem::path& hostMainObj, const std::filesystem::path& modLib, const std::filesystem::path& ykrtCoreLib,
-                       const std::filesystem::path& includeDir, const std::filesystem::path& outExe, CrtKind crt, bool debugMode, std::string& outErr);
+bool compileImageSupportObj(const MsvcEnv& env, const std::filesystem::path& supportCFile, const std::filesystem::path& outObjFile, const std::filesystem::path& includeDir, std::string& outErr);
+bool compileC11ToYkn(const MsvcEnv& env, const std::filesystem::path& cFile, const std::filesystem::path& yknFile, const std::filesystem::path& includeDir, const std::filesystem::path& imageSupportObj, bool debugMode, std::string& outErr);
 ExecResult runExecutable(const std::filesystem::path& exePath, bool inheritStd);
 
 } // namespace yk::cli

@@ -9,7 +9,6 @@
 #define YK_HOST_EXIT_PANIC 102
 #define YK_CLI_WORKER_STACK_BYTES (16u * 1024u * 1024u)
 
-#ifdef YK_HOST_WITH_VM
 static void wide_to_utf8_buf(const wchar_t* ws, char* buf, size_t cap) {
     if (cap == 0u) {
         return;
@@ -25,72 +24,57 @@ static void wide_to_utf8_buf(const wchar_t* ws, char* buf, size_t cap) {
     buf[cap - 1u] = '\0';
 }
 
-static int read_entire_file(const wchar_t* path, uint8_t** out_data, size_t* out_size) {
-    FILE* fp = NULL;
-    if (_wfopen_s(&fp, path, L"rb") != 0 || fp == NULL) {
-        return 0;
+static void register_parent_search_dir(YkSpace* space, const wchar_t* file_path) {
+    wchar_t full_path[4096];
+    DWORD len = GetFullPathNameW(file_path, (DWORD)(sizeof(full_path) / sizeof(full_path[0])), full_path, NULL);
+    if (len == 0u || len >= (DWORD)(sizeof(full_path) / sizeof(full_path[0]))) {
+        return;
     }
-    if (fseek(fp, 0, SEEK_END) != 0) {
-        fclose(fp);
-        return 0;
+    wchar_t* last_sep = NULL;
+    for (wchar_t* p = full_path; *p != L'\0'; ++p) {
+        if (*p == L'\\' || *p == L'/') {
+            last_sep = p;
+        }
     }
-    long len = ftell(fp);
-    if (len < 0) {
-        fclose(fp);
-        return 0;
+    if (last_sep != NULL) {
+        if (last_sep == full_path || (last_sep == full_path + 2 && full_path[1] == L':')) {
+            last_sep[1] = L'\0';
+        } else {
+            *last_sep = L'\0';
+        }
+        char dir_utf8[4096];
+        wide_to_utf8_buf(full_path, dir_utf8, sizeof(dir_utf8));
+        if (dir_utf8[0] != '\0') {
+            yk_space_add_external_search_dir(space, dir_utf8);
+        }
     }
-    if (fseek(fp, 0, SEEK_SET) != 0) {
-        fclose(fp);
-        return 0;
-    }
-    size_t sz = (size_t)len;
-    uint8_t* buf = (uint8_t*)malloc(sz > 0 ? sz : 1u);
-    if (buf == NULL) {
-        fclose(fp);
-        return 0;
-    }
-    size_t nread = (sz > 0) ? fread(buf, 1, sz, fp) : 0u;
-    fclose(fp);
-    if (nread != sz) {
-        free(buf);
-        return 0;
-    }
-    *out_data = buf;
-    *out_size = sz;
-    return 1;
 }
-#else
-extern const YkModuleDesc* const yk_aot_entry_module;
-#endif
 
 static int run_host_main(int argc, wchar_t** argv) {
-#ifdef YK_HOST_WITH_VM
     if (argc != 2) {
-        fprintf(stderr, "Usage: yani-host <file.ykb>\n");
+        fprintf(stderr, "Usage: yani-host <file.ykb|file.ykn>\n");
         return YK_HOST_EXIT_USAGE;
     }
     yk_vm_install();
 
-    uint8_t* data = NULL;
-    size_t size = 0;
-    if (!read_entire_file(argv[1], &data, &size)) {
-        char utf8_path[1024];
-        wide_to_utf8_buf(argv[1], utf8_path, sizeof(utf8_path));
-        fprintf(stderr, "error: cannot read bytecode file '%s'\n", utf8_path);
+    char utf8_path[4096];
+    wide_to_utf8_buf(argv[1], utf8_path, sizeof(utf8_path));
+    if (utf8_path[0] == '\0') {
+        fprintf(stderr, "error: invalid module file path\n");
         return YK_HOST_EXIT_USAGE;
     }
 
     YkSpace* space = yk_space_create();
     if (space == NULL) {
-        free(data);
         fprintf(stderr, "error: failed to create runtime space\n");
         return YK_HOST_EXIT_USAGE;
     }
     yk_space_register_std_natives(space);
+    yk_space_set_external_enabled(space, 1);
+    register_parent_search_dir(space, argv[1]);
 
     char mod_name[256] = {0};
-    YkStatus st = yk_space_load_bytecode(space, data, size, mod_name, sizeof(mod_name));
-    free(data);
+    YkStatus st = yk_space_load_module_file(space, utf8_path, mod_name, sizeof(mod_name));
     if (st != YK_OK) {
         int code = (st == YK_ERR_PANIC) ? YK_HOST_EXIT_PANIC : YK_HOST_EXIT_USAGE;
         if (st != YK_ERR_PANIC) {
@@ -113,57 +97,6 @@ static int run_host_main(int argc, wchar_t** argv) {
 
     yk_space_destroy(space);
     return (int)exit_code;
-#else
-    (void)argc;
-    (void)argv;
-
-    if (yk_aot_entry_module == NULL) {
-        fprintf(stderr, "error: missing AOT entry module\n");
-        return YK_HOST_EXIT_USAGE;
-    }
-
-    if (yk_register_module(yk_aot_entry_module) != YK_OK) {
-        fprintf(stderr, "error: failed to register AOT module\n");
-        return YK_HOST_EXIT_USAGE;
-    }
-
-    const char* mod_name = yk_module_name(yk_aot_entry_module);
-    if (mod_name == NULL) {
-        fprintf(stderr, "error: invalid AOT entry module name\n");
-        return YK_HOST_EXIT_USAGE;
-    }
-
-    YkSpace* space = yk_space_create();
-    if (space == NULL) {
-        fprintf(stderr, "error: failed to create runtime space\n");
-        return YK_HOST_EXIT_USAGE;
-    }
-    yk_space_register_std_natives(space);
-
-    YkStatus st = yk_space_load_module(space, mod_name);
-    if (st != YK_OK) {
-        int code = (st == YK_ERR_PANIC) ? YK_HOST_EXIT_PANIC : YK_HOST_EXIT_USAGE;
-        if (st != YK_ERR_PANIC) {
-            fprintf(stderr, "error: %s\n", yk_space_last_error(space));
-        }
-        yk_space_destroy(space);
-        return code;
-    }
-
-    int32_t exit_code = 0;
-    st = yk_space_call_main(space, mod_name, &exit_code);
-    if (st != YK_OK) {
-        int code = (st == YK_ERR_PANIC) ? YK_HOST_EXIT_PANIC : YK_HOST_EXIT_USAGE;
-        if (st != YK_ERR_PANIC) {
-            fprintf(stderr, "error: %s\n", yk_space_last_error(space));
-        }
-        yk_space_destroy(space);
-        return code;
-    }
-
-    yk_space_destroy(space);
-    return (int)exit_code;
-#endif
 }
 
 typedef struct YkHostWorkerArgs {

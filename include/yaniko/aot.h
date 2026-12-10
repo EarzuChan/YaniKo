@@ -162,10 +162,19 @@ typedef struct YkSingletonDesc {
     YkAotFuncFn init_fn;
 } YkSingletonDesc;
 
+#define YK_MODULE_MAGIC 0x0D000721u
+
+typedef struct YkModuleDesc YkModuleDesc;
+
+typedef struct YkExternalImportDesc {
+    const char* dll_name;
+    const char* symbol_name;
+} YkExternalImportDesc;
+
 struct YkModuleDesc {
+    uint32_t magic;
     uint32_t abi_version;
     const char* name;
-    uint32_t* slot_id_out;
     size_t globals_size;
     size_t globals_align;
     YkModuleInitFn init_fn;
@@ -179,6 +188,8 @@ struct YkModuleDesc {
     const YkSingletonDesc* singletons;
     uint32_t global_sub_field_count;
     const YkGcSubField* global_sub_fields;
+    uint32_t external_count;
+    const YkExternalImportDesc* externals;
 };
 
 /* 仅用于宿主原生资源兜底释放的不透明包装对象（不进入 runtime.h，AnyRef 不可挂 Finalizer） */
@@ -189,6 +200,215 @@ typedef struct YkNativeWrapper {
     void* native_ptr;
     YkFinalizerFn finalizer;
 } YkNativeWrapper;
+
+/* 闭包对象头（AOT 与 VM 共用） */
+struct YkClosure {
+    YkObjHeader header;
+    uint32_t id_hash;
+    uint32_t param_count;
+    YkClosureEntryFn entry;
+    void* env;
+    void* vm_ctx;
+};
+
+/* 原生模块映像（.ykn）装载握手时由 ykrt 注入的进程级运行时函数表 */
+typedef struct YkRuntimeApi {
+    uint32_t abi_version;
+    uint32_t table_size;
+    uint32_t module_slot_id;
+    uint32_t reserved;
+    const void* runtime_token;
+
+    void* (*rt_memcpy)(void* dst, const void* src, size_t n);
+    void* (*rt_memset)(void* dst, int ch, size_t n);
+    double (*rt_fmod)(double x, double y);
+    float (*rt_fmodf)(float x, float y);
+
+    YkString* (*string_new)(YkSpace* space, const char* utf8, uint32_t byte_len);
+    YkString* (*string_from_cstr)(YkSpace* space, const char* cstr);
+    const char* (*string_data)(const YkString* str);
+    uint32_t (*string_len)(const YkString* str);
+    void (*panic)(YkSpace* space, const char* message);
+
+    void* (*alloc)(YkSpace* space, const YkTypeDesc* type_desc, size_t size);
+    YkNativeWrapper* (*native_wrapper_new)(YkSpace* space, void* native_ptr, YkFinalizerFn finalizer);
+    void* (*native_wrapper_ptr)(const YkNativeWrapper* wrapper);
+    YkString* (*string_concat)(YkSpace* space, const YkString* a, const YkString* b);
+    int32_t (*string_equals)(const YkString* a, const YkString* b);
+    int32_t (*string_hash)(const YkString* str);
+    int32_t (*string_decode_next)(const YkString* str, uint32_t* cursor, uint32_t* out_codepoint);
+    YkString* (*string_trim_indent)(YkSpace* space, const YkString* str);
+
+    YkString* (*fmt_i32)(YkSpace* space, int32_t v);
+    YkString* (*fmt_i64)(YkSpace* space, int64_t v);
+    YkString* (*fmt_u32)(YkSpace* space, uint32_t v);
+    YkString* (*fmt_u64)(YkSpace* space, uint64_t v);
+    YkString* (*fmt_f32)(YkSpace* space, float v);
+    YkString* (*fmt_f64)(YkSpace* space, double v);
+    YkString* (*fmt_bool)(YkSpace* space, uint8_t v);
+    YkString* (*fmt_char)(YkSpace* space, uint32_t codepoint);
+    YkString* (*fmt_unit)(YkSpace* space);
+
+    int8_t (*f64_to_i8)(double v);
+    int16_t (*f64_to_i16)(double v);
+    int32_t (*f64_to_i32)(double v);
+    int64_t (*f64_to_i64)(double v);
+    uint8_t (*f64_to_u8)(double v);
+    uint16_t (*f64_to_u16)(double v);
+    uint32_t (*f64_to_u32)(double v);
+    uint64_t (*f64_to_u64)(double v);
+
+    int32_t (*hash_f32)(float v);
+    int32_t (*hash_f64)(double v);
+
+    uint32_t (*char_from_i32)(YkSpace* space, int32_t code);
+    uint32_t (*char_add_i32)(YkSpace* space, uint32_t ch, int32_t delta);
+    uint32_t (*char_sub_i32)(YkSpace* space, uint32_t ch, int32_t delta);
+    void (*bounds_check)(YkSpace* space, int32_t index, uint32_t size);
+
+    YkClosure* (*closure_new)(YkSpace* space, YkClosureEntryFn entry, void* env, uint32_t param_count);
+    void (*closure_invoke)(YkSpace* space, YkClosure* closure, const void* args, void* ret);
+    int32_t (*object_identity_hash)(YkSpace* space, void* obj);
+    YkString* (*default_to_string)(YkSpace* space, void* obj);
+    int32_t (*is_instance)(const void* obj, uint64_t target_type_id);
+    void* (*check_cast)(YkSpace* space, void* obj, uint64_t target_type_id, const char* target_type_name);
+    void* (*check_cast_nullable)(YkSpace* space, void* obj, uint64_t target_type_id, const char* target_type_name);
+    const YkVTableEntry* (*vtable_lookup)(const YkObjHeader* obj, uint64_t slot_hash);
+    void (*vcall)(YkSpace* space, void* obj, uint64_t slot_hash, void* args, void* ret);
+    YkString* (*any_to_string)(YkSpace* space, void* obj);
+    int32_t (*any_hash_code)(YkSpace* space, void* obj);
+    uint8_t (*any_equals)(YkSpace* space, void* a, void* b);
+
+    void (*panic_null_assertion)(YkSpace* space);
+    void (*panic_cast)(YkSpace* space, const char* actual_type_name, const char* target_type_name);
+    void (*panic_lateinit)(YkSpace* space, const char* prop_name);
+    void (*panic_str)(YkSpace* space, const YkString* message);
+
+    void* (*space_module_globals)(YkSpace* space, uint32_t slot_id);
+    void* (*space_singleton_get)(YkSpace* space, uint32_t slot_id, uint32_t singleton_idx);
+    void (*space_call_native)(YkSpace* space, uint32_t slot_id, uint32_t native_idx, void* args, void* ret);
+    void (*call_native)(YkSpace* space, YkNativeFn fn, void* args, void* ret);
+    void (*frame_push)(YkSpace* space, YkFrame* frame);
+    void (*frame_pop)(YkSpace* space, YkFrame* frame);
+    void (*check_stack_margin)(YkSpace* space, size_t needed_bytes);
+} YkRuntimeApi;
+
+typedef const YkModuleDesc* (*YkGetModuleDescFn)(const YkRuntimeApi* api);
+
+#ifdef YK_AOT_IMAGE
+
+extern YkRuntimeApi ykc_rt;
+
+#define YK_MODULE_SLOT (ykc_rt.module_slot_id)
+
+#define fmod (ykc_rt.rt_fmod)
+#define fmodf (ykc_rt.rt_fmodf)
+
+#define yk_string_new (ykc_rt.string_new)
+#define yk_string_from_cstr (ykc_rt.string_from_cstr)
+#define yk_string_data (ykc_rt.string_data)
+#define yk_string_len (ykc_rt.string_len)
+
+#define yk_alloc (ykc_rt.alloc)
+#define yk_native_wrapper_new (ykc_rt.native_wrapper_new)
+#define yk_native_wrapper_ptr (ykc_rt.native_wrapper_ptr)
+#define yk_string_concat (ykc_rt.string_concat)
+#define yk_string_equals (ykc_rt.string_equals)
+#define yk_string_hash (ykc_rt.string_hash)
+#define yk_string_decode_next (ykc_rt.string_decode_next)
+#define yk_string_trim_indent (ykc_rt.string_trim_indent)
+
+#define yk_fmt_i32 (ykc_rt.fmt_i32)
+#define yk_fmt_i64 (ykc_rt.fmt_i64)
+#define yk_fmt_u32 (ykc_rt.fmt_u32)
+#define yk_fmt_u64 (ykc_rt.fmt_u64)
+#define yk_fmt_f32 (ykc_rt.fmt_f32)
+#define yk_fmt_f64 (ykc_rt.fmt_f64)
+#define yk_fmt_bool (ykc_rt.fmt_bool)
+#define yk_fmt_char (ykc_rt.fmt_char)
+#define yk_fmt_unit (ykc_rt.fmt_unit)
+
+#define yk_f64_to_i8 (ykc_rt.f64_to_i8)
+#define yk_f64_to_i16 (ykc_rt.f64_to_i16)
+#define yk_f64_to_i32 (ykc_rt.f64_to_i32)
+#define yk_f64_to_i64 (ykc_rt.f64_to_i64)
+#define yk_f64_to_u8 (ykc_rt.f64_to_u8)
+#define yk_f64_to_u16 (ykc_rt.f64_to_u16)
+#define yk_f64_to_u32 (ykc_rt.f64_to_u32)
+#define yk_f64_to_u64 (ykc_rt.f64_to_u64)
+
+#define yk_hash_f32 (ykc_rt.hash_f32)
+#define yk_hash_f64 (ykc_rt.hash_f64)
+
+#define yk_char_from_i32 (ykc_rt.char_from_i32)
+#define yk_char_add_i32 (ykc_rt.char_add_i32)
+#define yk_char_sub_i32 (ykc_rt.char_sub_i32)
+#define yk_bounds_check (ykc_rt.bounds_check)
+
+#define yk_closure_new (ykc_rt.closure_new)
+#define yk_closure_invoke (ykc_rt.closure_invoke)
+#define yk_object_identity_hash (ykc_rt.object_identity_hash)
+#define yk_default_to_string (ykc_rt.default_to_string)
+#define yk_is_instance (ykc_rt.is_instance)
+#define yk_check_cast (ykc_rt.check_cast)
+#define yk_check_cast_nullable (ykc_rt.check_cast_nullable)
+#define yk_vtable_lookup (ykc_rt.vtable_lookup)
+#define yk_vcall (ykc_rt.vcall)
+#define yk_any_to_string (ykc_rt.any_to_string)
+#define yk_any_hash_code (ykc_rt.any_hash_code)
+#define yk_any_equals (ykc_rt.any_equals)
+
+#define yk_space_module_globals (ykc_rt.space_module_globals)
+#define yk_space_singleton_get (ykc_rt.space_singleton_get)
+#define yk_space_call_native (ykc_rt.space_call_native)
+#define yk_call_native (ykc_rt.call_native)
+#define yk_frame_push (ykc_rt.frame_push)
+#define yk_frame_pop (ykc_rt.frame_pop)
+#define yk_check_stack_margin (ykc_rt.check_stack_margin)
+
+#if defined(__cplusplus)
+#define YK_AOT_NORETURN [[noreturn]]
+#else
+#define YK_AOT_NORETURN _Noreturn
+#endif
+
+static inline YK_AOT_NORETURN void ykc_rt_panic(YkSpace* space, const char* message) {
+    ykc_rt.panic(space, message);
+    for (;;) {
+    }
+}
+
+static inline YK_AOT_NORETURN void ykc_rt_panic_str(YkSpace* space, const YkString* message) {
+    ykc_rt.panic_str(space, message);
+    for (;;) {
+    }
+}
+
+static inline YK_AOT_NORETURN void ykc_rt_panic_null_assertion(YkSpace* space) {
+    ykc_rt.panic_null_assertion(space);
+    for (;;) {
+    }
+}
+
+static inline YK_AOT_NORETURN void ykc_rt_panic_cast(YkSpace* space, const char* actual_type_name, const char* target_type_name) {
+    ykc_rt.panic_cast(space, actual_type_name, target_type_name);
+    for (;;) {
+    }
+}
+
+static inline YK_AOT_NORETURN void ykc_rt_panic_lateinit(YkSpace* space, const char* prop_name) {
+    ykc_rt.panic_lateinit(space, prop_name);
+    for (;;) {
+    }
+}
+
+#define yk_panic ykc_rt_panic
+#define yk_panic_str ykc_rt_panic_str
+#define yk_panic_null_assertion ykc_rt_panic_null_assertion
+#define yk_panic_cast ykc_rt_panic_cast
+#define yk_panic_lateinit ykc_rt_panic_lateinit
+
+#else
 
 /* 堆分配、原生包装对象与字符串运行时支持接口 */
 void* yk_alloc(YkSpace* space, const YkTypeDesc* type_desc, size_t size);
@@ -232,15 +452,6 @@ uint32_t yk_char_sub_i32(YkSpace* space, uint32_t ch, int32_t delta);
 void yk_bounds_check(YkSpace* space, int32_t index, uint32_t size);
 
 /* 引用类型身份哈希、默认 toString 与动态分派、三期类型检查及四期闭包接口 */
-struct YkClosure {
-    YkObjHeader header;
-    uint32_t id_hash;
-    uint32_t param_count;
-    YkClosureEntryFn entry;
-    void* env;
-    void* vm_ctx;
-};
-
 YkClosure* yk_closure_new(YkSpace* space, YkClosureEntryFn entry, void* env, uint32_t param_count);
 void yk_closure_invoke(YkSpace* space, YkClosure* closure, const void* args, void* ret);
 int32_t yk_object_identity_hash(YkSpace* space, void* obj);
@@ -290,6 +501,8 @@ void yk_check_stack_margin(YkSpace* space, size_t needed_bytes);
 _Noreturn
 #endif
 void yk_panic_str(YkSpace* space, const YkString* message);
+
+#endif
 
 #ifdef __cplusplus
 }
