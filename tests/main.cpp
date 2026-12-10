@@ -20,10 +20,11 @@ constexpr SIZE_T WORKER_STACK_BYTES = 16u * 1024u * 1024u;
 
 struct YknBytesWorkerArgs {
     std::vector<uint8_t> bytes;
+    std::string searchDirUtf8;
     int exitCode = EXIT_HOST_USAGE;
 };
 
-int runYknBytesInSpace(std::vector<uint8_t> bytes) {
+int runYknBytesInSpace(std::vector<uint8_t> bytes, const std::string& searchDirUtf8) {
     YkSpace* space = yk_space_create();
     if (space == nullptr) {
         std::cerr << "error: failed to create runtime space\n";
@@ -31,6 +32,9 @@ int runYknBytesInSpace(std::vector<uint8_t> bytes) {
     }
     yk_space_register_std_natives(space);
     yk_space_set_external_enabled(space, 1);
+    if (!searchDirUtf8.empty()) {
+        yk_space_add_external_search_dir(space, searchDirUtf8.c_str());
+    }
 
     char modName[256] = {0};
     YkStatus st = yk_space_load_module(space, bytes.data(), bytes.size(), modName, sizeof(modName));
@@ -63,8 +67,21 @@ int runYknBytesInSpace(std::vector<uint8_t> bytes) {
 
 DWORD WINAPI yknBytesWorkerProc(LPVOID param) {
     auto* args = static_cast<YknBytesWorkerArgs*>(param);
-    args->exitCode = runYknBytesInSpace(std::move(args->bytes));
+    args->exitCode = runYknBytesInSpace(std::move(args->bytes), args->searchDirUtf8);
     return 0;
+}
+
+std::string wideToUtf8(const std::wstring& w) {
+    if (w.empty()) {
+        return {};
+    }
+    int n = WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), nullptr, 0, nullptr, nullptr);
+    if (n <= 0) {
+        return {};
+    }
+    std::string out(static_cast<size_t>(n), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), out.data(), n, nullptr, nullptr);
+    return out;
 }
 
 int runYknBytesChild(const std::filesystem::path& yknPath) {
@@ -75,9 +92,12 @@ int runYknBytesChild(const std::filesystem::path& yknPath) {
     }
     YknBytesWorkerArgs args;
     args.bytes.assign((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+    if (yknPath.has_parent_path()) {
+        args.searchDirUtf8 = wideToUtf8(yknPath.parent_path().wstring());
+    }
     HANDLE thread = CreateThread(nullptr, WORKER_STACK_BYTES, yknBytesWorkerProc, &args, STACK_SIZE_PARAM_IS_A_RESERVATION, nullptr);
     if (thread == nullptr) {
-        return runYknBytesInSpace(std::move(args.bytes));
+        return runYknBytesInSpace(std::move(args.bytes), args.searchDirUtf8);
     }
     WaitForSingleObject(thread, INFINITE);
     CloseHandle(thread);
@@ -114,6 +134,7 @@ int main(int argc, char** argv) {
     std::filesystem::path yaniExe;
     std::filesystem::path yaniHostExe;
     std::filesystem::path casesDir;
+    std::filesystem::path extDllPath;
     bool runAot = false;
 
     for (int i = 1; i < argc; ++i) {
@@ -124,6 +145,8 @@ int main(int argc, char** argv) {
             yaniHostExe = argv[++i];
         } else if (arg == "--cases" && i + 1 < argc) {
             casesDir = argv[++i];
+        } else if (arg == "--ext-dll" && i + 1 < argc) {
+            extDllPath = argv[++i];
         } else if (arg == "--aot") {
             runAot = true;
         }
@@ -146,7 +169,7 @@ int main(int argc, char** argv) {
     bool smokeOk = true;
     if (!yaniExe.empty() && !casesDir.empty()) {
         std::filesystem::path selfExe = getSelfExePath();
-        caseStats = yk::test::runDualModeCases(selfExe, yaniExe, yaniHostExe, casesDir, runAot);
+        caseStats = yk::test::runDualModeCases(selfExe, yaniExe, yaniHostExe, casesDir, runAot, extDllPath);
         if (runAot) {
             smokeOk = yk::test::runBuildAndHostSmoke(yaniExe, yaniHostExe, casesDir);
         }

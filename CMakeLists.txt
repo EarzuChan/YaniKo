@@ -181,6 +181,40 @@ add_library(c_aot_image_header_check OBJECT
 target_include_directories(c_aot_image_header_check PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
 yk_apply_common_flags(c_aot_image_header_check)
 
+# 独立输出目录下的 @External 测试原生 C DLL（不在 bin/ 下，验证空间搜索目录隔离）
+add_library(yk_ext_test SHARED
+    tests/ext_dll/ext_test.c
+)
+yk_apply_common_flags(yk_ext_test)
+set_target_properties(yk_ext_test PROPERTIES
+    OUTPUT_NAME "yk_ext_test"
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/ext_test_dll"
+    ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/ext_test_dll"
+    LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/ext_test_dll"
+)
+
+add_library(yk_ext_iso_a SHARED
+    tests/ext_dll/ext_iso_a.c
+)
+yk_apply_common_flags(yk_ext_iso_a)
+set_target_properties(yk_ext_iso_a PROPERTIES
+    OUTPUT_NAME "yk_ext_iso"
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/ext_iso_a"
+    ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/ext_iso_a"
+    LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/ext_iso_a"
+)
+
+add_library(yk_ext_iso_b SHARED
+    tests/ext_dll/ext_iso_b.c
+)
+yk_apply_common_flags(yk_ext_iso_b)
+set_target_properties(yk_ext_iso_b PROPERTIES
+    OUTPUT_NAME "yk_ext_iso"
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/ext_iso_b"
+    ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/ext_iso_b"
+    LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/ext_iso_b"
+)
+
 # 测试套件与双模运行器
 add_executable(yk_tests
     tests/test_framework.hpp
@@ -199,7 +233,7 @@ target_include_directories(yk_tests PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/tests"
 )
 target_link_libraries(yk_tests PRIVATE ykc ykrt_vm ykrt_core c_header_check)
-add_dependencies(yk_tests c_aot_image_header_check)
+add_dependencies(yk_tests c_aot_image_header_check yk_ext_test)
 yk_apply_common_flags(yk_tests)
 
 set(YK_HOST_IS_ARM64 FALSE)
@@ -261,10 +295,14 @@ if(NOT YK_IS_CROSS)
         "YK_HOST_MOD_PATH=\"${CMAKE_CURRENT_SOURCE_DIR}/tests/host/host_mod.yk\""
         "YK_HOST_MOD_YKN_PATH=\"${HOST_MOD_YKN}\""
         "YK_HOST_INIT_PANIC_YKN_PATH=\"${HOST_INIT_PANIC_YKN}\""
+        "YK_YANI_EXE_PATH=\"$<TARGET_FILE:yani>\""
+        "YK_EXT_TEST_DIR=\"${CMAKE_BINARY_DIR}/ext_test_dll\""
+        "YK_EXT_ISO_A_DIR=\"${CMAKE_BINARY_DIR}/ext_iso_a\""
+        "YK_EXT_ISO_B_DIR=\"${CMAKE_BINARY_DIR}/ext_iso_b\""
     )
     target_link_libraries(host_tests PRIVATE ykc ykrt_vm ykrt_core)
     yk_apply_common_flags(host_tests)
-    add_dependencies(host_tests host_mod_images)
+    add_dependencies(host_tests host_mod_images yani yk_ext_test yk_ext_iso_a yk_ext_iso_b)
 endif()
 
 # 格式检查目标
@@ -278,11 +316,11 @@ enable_testing()
 if(NOT YK_IS_CROSS)
     add_test(
         NAME yk_tests
-        COMMAND yk_tests --yani "$<TARGET_FILE:yani>" --yani-host "$<TARGET_FILE:yani_host>" --cases "${CMAKE_CURRENT_SOURCE_DIR}/tests/cases" --aot
+        COMMAND yk_tests --yani "$<TARGET_FILE:yani>" --yani-host "$<TARGET_FILE:yani_host>" --cases "${CMAKE_CURRENT_SOURCE_DIR}/tests/cases" --ext-dll "$<TARGET_FILE:yk_ext_test>" --aot
     )
     add_test(
         NAME yk_tests_gc_stress
-        COMMAND yk_tests --yani "$<TARGET_FILE:yani>" --yani-host "$<TARGET_FILE:yani_host>" --cases "${CMAKE_CURRENT_SOURCE_DIR}/tests/cases" --aot
+        COMMAND yk_tests --yani "$<TARGET_FILE:yani>" --yani-host "$<TARGET_FILE:yani_host>" --cases "${CMAKE_CURRENT_SOURCE_DIR}/tests/cases" --ext-dll "$<TARGET_FILE:yk_ext_test>" --aot
     )
     set_tests_properties(yk_tests_gc_stress PROPERTIES ENVIRONMENT "YK_GC_STRESS=1")
     add_test(

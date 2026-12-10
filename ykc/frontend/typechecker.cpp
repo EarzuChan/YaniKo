@@ -248,7 +248,6 @@ std::unique_ptr<HirExpr> TypeChecker::buildCapturedStorageReadExpr(const Capture
     envRef->loc = loc;
     envRef->symbolId = 0u;
     envRef->type = m_types.anyRefType();
-    lamCtx.envParamRefs.push_back(envRef.get());
 
     auto out = std::make_unique<HirExpr>();
     out->kind = HirExpr::Kind::ClassFieldAccess;
@@ -901,10 +900,16 @@ const TypeChecker::GlobalInfo* TypeChecker::lookupGlobal(const std::string& name
 
 uint32_t TypeChecker::parseAlignAnnotation(const std::vector<AstAnnotation>& anns, const std::string& file) {
     uint32_t alignVal = 0;
+    bool seenAlign = false;
     for (const auto& ann : anns) {
         if (ann.name != "Align") {
             continue;
         }
+        if (seenAlign) {
+            diagError(file, ann.loc, "duplicate @Align annotation");
+            continue;
+        }
+        seenAlign = true;
         if (ann.args.size() != 1 || !ann.args[0].name.empty() || !ann.args[0].value) {
             diagError(file, ann.loc, "@Align expects exactly 1 integer argument");
             continue;
@@ -929,6 +934,59 @@ void TypeChecker::rejectAlignAnnotation(const std::vector<AstAnnotation>& anns, 
         if (ann.name == "Align") {
             diagError(file, ann.loc, "@Align is only allowed on 'struct' declarations, storage fields, or top-level variables");
         }
+    }
+}
+
+void TypeChecker::rejectInteropAnnotations(const std::vector<AstAnnotation>& anns, const std::string& file, bool allowNative, bool allowExternal, bool allowParamModes) {
+    for (const auto& ann : anns) {
+        if (ann.name == "Native" && !allowNative) {
+            diagError(file, ann.loc, "@Native is only allowed on top-level functions");
+        } else if (ann.name == "External" && !allowExternal) {
+            diagError(file, ann.loc, "@External is only allowed on top-level functions");
+        } else if ((ann.name == "Ptr" || ann.name == "MutPtr" || ann.name == "WStr" || ann.name == "CStr") && !allowParamModes) {
+            diagError(file, ann.loc, "@" + ann.name + " is only allowed on @External function parameters");
+        }
+    }
+}
+
+bool TypeChecker::isExternalCompatibleValueType(TypeId tid, bool allowInlineArray) const {
+    if (!m_types.isValid(tid)) {
+        return true;
+    }
+    const TypeInfo& ti = m_types.get(tid);
+    switch (ti.kind) {
+    case TypeKind::Boolean:
+    case TypeKind::I8:
+    case TypeKind::I16:
+    case TypeKind::I32:
+    case TypeKind::I64:
+    case TypeKind::U8:
+    case TypeKind::U16:
+    case TypeKind::U32:
+    case TypeKind::U64:
+    case TypeKind::NInt:
+    case TypeKind::NUInt:
+    case TypeKind::F32:
+    case TypeKind::F64:
+    case TypeKind::Char:
+        return true;
+    case TypeKind::InlineArray:
+        if (!allowInlineArray) {
+            return false;
+        }
+        return isExternalCompatibleValueType(ti.elemType, true);
+    case TypeKind::Struct:
+        if (ti.hasRefs || ti.hasConditionalRefs) {
+            return false;
+        }
+        for (const auto& f : ti.fields) {
+            if (!isExternalCompatibleValueType(f.type, true)) {
+                return false;
+            }
+        }
+        return true;
+    default:
+        return false;
     }
 }
 
@@ -1966,6 +2024,7 @@ void TypeChecker::reserveAllTypes(const AstTypeDecl& decl, const std::string& fi
     }
 
     TypeId tid = INVALID_TYPE_ID;
+    rejectInteropAnnotations(decl.annotations, file);
     if (decl.kind == AstTypeDeclKind::Interface) {
         rejectAlignAnnotation(decl.annotations, file);
         tid = m_types.reserveInterface(displayName, mangleName, decl.isSealed, decl.isFunInterface, isLocal);
@@ -2708,10 +2767,9 @@ void TypeChecker::registerTypeMembers(TypeId tid, HirModule& mod) {
     // 注册方法签名
     for (const auto& m : st.methods) {
         rejectAlignAnnotation(m.annotations, file);
-        for (const auto& ann : m.annotations) {
-            if (ann.name == "Native") {
-                diagError(file, ann.loc, "@Native is not allowed on type methods");
-            }
+        rejectInteropAnnotations(m.annotations, file);
+        for (size_t pi = 0; pi < m.params.size(); ++pi) {
+            rejectInteropAnnotations(m.params[pi].annotations, file);
         }
         if ((isClass || isEnum) && m.isMutating) {
             diagError(file, m.loc, isEnum ? "'mutating' is not allowed on 'enum' methods" : "'mutating' is only allowed on 'struct' methods");
@@ -2859,6 +2917,7 @@ void TypeChecker::collectAndCheckTypes(HirModule& mod) {
         hg.isVal = g.isVal;
         hg.isConst = g.isConst;
         hg.isLateinit = g.isLateinit;
+        rejectInteropAnnotations(g.annotations, file);
         if (g.isConst) {
             rejectAlignAnnotation(g.annotations, file);
         } else {
@@ -2923,27 +2982,70 @@ void TypeChecker::collectAndCheckTypes(HirModule& mod) {
         hf.isPrelude = f.isPrelude;
         hf.isExprBody = f.isExprBody;
 
-        // 解析 @Native("name") 注解
+        // 解析 @Native("name") 与 @External("dll", name = "...") 注解
         rejectAlignAnnotation(f.annotations, file);
+        rejectInteropAnnotations(f.annotations, file, true, true, false);
         for (const auto& ann : f.annotations) {
-            if (ann.name != "Native") {
-                continue;
+            if (ann.name == "Native") {
+                if (sig.isNative) {
+                    diagError(file, ann.loc, "duplicate @Native annotation on function '" + f.name + "'");
+                    continue;
+                }
+                if (ann.args.size() != 1 || !ann.args[0].name.empty() || !ann.args[0].value || ann.args[0].value->kind != AstExpr::Kind::StringLit || ann.args[0].value->stringValue.empty()) {
+                    diagError(file, ann.loc, "@Native expects exactly 1 non-empty string literal argument");
+                } else {
+                    sig.isNative = true;
+                    sig.nativeName = ann.args[0].value->stringValue;
+                    hf.isNative = true;
+                    hf.nativeName = sig.nativeName;
+                }
+                if (f.body != nullptr) {
+                    diagError(file, f.loc, "@Native function '" + f.name + "' must not have a body");
+                }
+            } else if (ann.name == "External") {
+                if (sig.isExternal) {
+                    diagError(file, ann.loc, "duplicate @External annotation on function '" + f.name + "'");
+                    continue;
+                }
+                if (ann.args.empty() || ann.args.size() > 2) {
+                    diagError(file, ann.loc, "@External expects 1 or 2 arguments: (dllName[, name = symbolName])");
+                } else {
+                    bool ok = true;
+                    if (!ann.args[0].name.empty() || !ann.args[0].value || ann.args[0].value->kind != AstExpr::Kind::StringLit || ann.args[0].value->stringValue.empty()) {
+                        diagError(file, ann.args[0].loc, "@External first argument must be a non-empty DLL name string literal");
+                        ok = false;
+                    }
+                    std::string symName = f.name;
+                    if (ann.args.size() == 2) {
+                        if (ann.args[1].name != "name" || !ann.args[1].value || ann.args[1].value->kind != AstExpr::Kind::StringLit || ann.args[1].value->stringValue.empty()) {
+                            diagError(file, ann.args[1].loc, "@External second argument must be 'name = \"...\"' with a non-empty string literal");
+                            ok = false;
+                        } else {
+                            symName = ann.args[1].value->stringValue;
+                        }
+                    }
+                    if (ok) {
+                        sig.isExternal = true;
+                        sig.externalDll = ann.args[0].value->stringValue;
+                        sig.externalSymbol = symName;
+                        hf.isExternal = true;
+                        hf.externalDll = sig.externalDll;
+                        hf.externalSymbol = sig.externalSymbol;
+                    }
+                }
+                if (f.body != nullptr) {
+                    diagError(file, f.loc, "@External function '" + f.name + "' must not have a body");
+                }
             }
-            if (sig.isNative) {
-                diagError(file, ann.loc, "duplicate @Native annotation on function '" + f.name + "'");
-                continue;
-            }
-            if (ann.args.size() != 1 || !ann.args[0].name.empty() || !ann.args[0].value || ann.args[0].value->kind != AstExpr::Kind::StringLit || ann.args[0].value->stringValue.empty()) {
-                diagError(file, ann.loc, "@Native expects exactly 1 non-empty string literal argument");
-            } else {
-                sig.isNative = true;
-                sig.nativeName = ann.args[0].value->stringValue;
-                hf.isNative = true;
-                hf.nativeName = sig.nativeName;
-            }
-            if (f.body != nullptr) {
-                diagError(file, f.loc, "@Native function '" + f.name + "' must not have a body");
-            }
+        }
+        if (sig.isNative && sig.isExternal) {
+            diagError(file, f.loc, "function '" + f.name + "' cannot be both @Native and @External");
+        }
+        if (sig.isExternal && (f.isMutating || f.isOverride || f.isOperator || f.isInfix)) {
+            diagError(file, f.loc, "@External function '" + f.name + "' cannot use 'mutating', 'override', 'operator', or 'infix'");
+        }
+        if (sig.isExternal && f.params.size() > 24u) {
+            diagError(file, f.loc, "@External function '" + f.name + "' exceeds maximum of 24 parameters");
         }
 
         auto isAllowedNativeType = [&](TypeId tid, bool isReturn) -> bool {
@@ -2965,14 +3067,77 @@ void TypeChecker::collectAndCheckTypes(HirModule& mod) {
 
         for (size_t pi = 0; pi < f.params.size(); ++pi) {
             rejectAlignAnnotation(f.params[pi].annotations, file);
+            rejectInteropAnnotations(f.params[pi].annotations, file, false, false, sig.isExternal);
             TypeId pt = resolveTypeName(f.params[pi].type, file);
+            ExternalParamMode pmode = ExternalParamMode::Value;
+            if (sig.isExternal) {
+                bool hasMode = false;
+                for (const auto& pann : f.params[pi].annotations) {
+                    ExternalParamMode curMode = ExternalParamMode::Value;
+                    if (pann.name == "Ptr") {
+                        curMode = ExternalParamMode::Ptr;
+                    } else if (pann.name == "MutPtr") {
+                        curMode = ExternalParamMode::MutPtr;
+                    } else if (pann.name == "WStr") {
+                        curMode = ExternalParamMode::WStr;
+                    } else if (pann.name == "CStr") {
+                        curMode = ExternalParamMode::CStr;
+                    } else {
+                        continue;
+                    }
+                    if (!pann.args.empty()) {
+                        diagError(file, pann.loc, "@" + pann.name + " does not accept arguments");
+                    }
+                    if (hasMode) {
+                        diagError(file, pann.loc, "parameter '" + f.params[pi].name + "' cannot combine multiple external passing attributes");
+                    } else {
+                        hasMode = true;
+                        pmode = curMode;
+                    }
+                }
+                if (pmode == ExternalParamMode::MutPtr && f.params[pi].defaultValue != nullptr) {
+                    diagError(file, f.params[pi].loc, "@MutPtr parameter '" + f.params[pi].name + "' cannot have a default value");
+                }
+                if (m_types.isValid(pt)) {
+                    if (pmode == ExternalParamMode::WStr || pmode == ExternalParamMode::CStr) {
+                        TypeId base = m_types.unwrapNullable(pt);
+                        if (base != m_types.stringType()) {
+                            diagError(file, f.params[pi].loc, "@" + std::string(pmode == ExternalParamMode::WStr ? "WStr" : "CStr") + " parameter '" + f.params[pi].name + "' must have type 'String' or 'String?'");
+                        }
+                    } else if (pmode == ExternalParamMode::Ptr) {
+                        TypeId base = m_types.unwrapNullable(pt);
+                        if (!isExternalCompatibleValueType(base, true)) {
+                            diagError(file, f.params[pi].loc, "unsupported @Ptr parameter type '" + m_types.nameOf(pt) + "' in @External function");
+                        }
+                    } else if (pmode == ExternalParamMode::MutPtr) {
+                        if (m_types.isNullable(pt)) {
+                            diagError(file, f.params[pi].loc, "@MutPtr parameter '" + f.params[pi].name + "' cannot be nullable");
+                        } else if (!isExternalCompatibleValueType(pt, true)) {
+                            diagError(file, f.params[pi].loc, "unsupported @MutPtr parameter type '" + m_types.nameOf(pt) + "' in @External function");
+                        }
+                    } else {
+                        TypeId base = m_types.unwrapNullable(pt);
+                        if (base == m_types.stringType()) {
+                            diagError(file, f.params[pi].loc, "raw 'String' parameter '" + f.params[pi].name + "' is not allowed in @External function; use @WStr or @CStr");
+                        } else if (m_types.get(pt).kind == TypeKind::InlineArray) {
+                            diagError(file, f.params[pi].loc, "'InlineArray' parameter '" + f.params[pi].name + "' cannot be passed by value in @External function; use @Ptr or @MutPtr");
+                        } else if (!isExternalCompatibleValueType(pt, false)) {
+                            diagError(file, f.params[pi].loc, "unsupported parameter type '" + m_types.nameOf(pt) + "' in @External function");
+                        } else if (m_types.get(pt).kind == TypeKind::Struct && m_types.sizeOf(pt) > 16u) {
+                            diagError(file, f.params[pi].loc, "by-value struct parameter '" + m_types.nameOf(pt) + "' (" + std::to_string(m_types.sizeOf(pt)) + " bytes) exceeds 16-byte limit in @External function; use @Ptr or @MutPtr");
+                        }
+                    }
+                }
+            }
             if (sig.isNative && !isAllowedNativeType(pt, false)) {
                 diagError(file, f.params[pi].loc, "unsupported parameter type '" + m_types.nameOf(pt) + "' in @Native function");
             }
             sig.paramNames.push_back(f.params[pi].name);
             sig.paramTypes.push_back(pt);
             sig.paramDefaults.push_back(f.params[pi].defaultValue.get());
-            hf.params.push_back(HirParam{static_cast<uint32_t>(pi), f.params[pi].loc, f.params[pi].name, pt});
+            sig.externalParamModes.push_back(pmode);
+            hf.externalParamModes.push_back(pmode);
+            hf.params.push_back(HirParam{static_cast<uint32_t>(pi), f.params[pi].loc, f.params[pi].name, pt, pmode});
         }
         if (f.hasReturnType) {
             sig.returnType = resolveTypeName(f.returnType, file);
@@ -2984,7 +3149,19 @@ void TypeChecker::collectAndCheckTypes(HirModule& mod) {
         if (sig.isNative && !isAllowedNativeType(sig.returnType, true)) {
             diagError(file, f.loc, "unsupported return type '" + m_types.nameOf(sig.returnType) + "' in @Native function");
         }
-        if (!sig.isNative && f.body == nullptr) {
+        if (sig.isExternal && m_types.isValid(sig.returnType) && sig.returnType != m_types.unitType()) {
+            TypeId rbase = m_types.unwrapNullable(sig.returnType);
+            if (rbase == m_types.stringType()) {
+                diagError(file, f.loc, "@External function '" + f.name + "' cannot return 'String'");
+            } else if (m_types.get(sig.returnType).kind == TypeKind::InlineArray) {
+                diagError(file, f.loc, "@External function '" + f.name + "' cannot return 'InlineArray' by value");
+            } else if (!isExternalCompatibleValueType(sig.returnType, false)) {
+                diagError(file, f.loc, "unsupported return type '" + m_types.nameOf(sig.returnType) + "' in @External function");
+            } else if (m_types.get(sig.returnType).kind == TypeKind::Struct && m_types.sizeOf(sig.returnType) > 16u) {
+                diagError(file, f.loc, "by-value struct return type '" + m_types.nameOf(sig.returnType) + "' (" + std::to_string(m_types.sizeOf(sig.returnType)) + " bytes) exceeds 16-byte limit in @External function");
+            }
+        }
+        if (!sig.isNative && !sig.isExternal && f.body == nullptr) {
             if (f.isPrelude && f.name == "panic") {
                 sig.isBuiltin = true;
                 hf.isBuiltin = true;
@@ -2997,18 +3174,28 @@ void TypeChecker::collectAndCheckTypes(HirModule& mod) {
         if (!f.isPrelude) {
             auto overIt = m_funcOverloads.find(f.name);
             if (overIt != m_funcOverloads.end()) {
-                for (uint32_t prevId : overIt->second) {
-                    if (m_funcSigs[prevId].isPrelude && m_funcSigs[prevId].paramTypes == sig.paramTypes) {
-                        diagError(file, f.loc, "cannot redeclare prelude function '" + f.name + "'");
-                        break;
-                    }
-                    if (m_funcSigs[prevId].paramTypes == sig.paramTypes) {
-                        diagError(file, f.loc, "conflicting overloads for function '" + f.name + "'");
-                        break;
+                if (f.name == "main") {
+                    diagError(file, f.loc, "duplicate entry point 'main' in module");
+                } else {
+                    for (uint32_t prevId : overIt->second) {
+                        if (m_funcSigs[prevId].isPrelude && m_funcSigs[prevId].paramTypes == sig.paramTypes) {
+                            diagError(file, f.loc, "cannot redeclare prelude function '" + f.name + "'");
+                            break;
+                        }
+                        if (m_funcSigs[prevId].paramTypes == sig.paramTypes) {
+                            diagError(file, f.loc, "conflicting overloads for function '" + f.name + "'");
+                            break;
+                        }
                     }
                 }
             }
             if (f.name == "main") {
+                if (!m_isRootNamespace) {
+                    diagError(file, f.loc, "entry point 'main' is only allowed in the module root namespace");
+                }
+                if (sig.isNative || sig.isExternal) {
+                    diagError(file, f.loc, "entry point 'main' cannot be @Native or @External");
+                }
                 if (!f.params.empty()) {
                     diagError(file, f.loc, "'main' must not take any parameters");
                 }
@@ -4931,6 +5118,7 @@ void TypeChecker::checkFunction(uint32_t funcId, HirModule& mod) {
     const bool isClassMethod = m_funcSigs[funcId].isClassMethod;
     const bool isMutating = m_funcSigs[funcId].isMutating;
     const bool isNative = m_funcSigs[funcId].isNative;
+    const bool isExternal = m_funcSigs[funcId].isExternal;
     const bool isBuiltin = m_funcSigs[funcId].isBuiltin;
     const bool initialRetKnown = m_funcSigs[funcId].returnTypeKnown;
     const TypeId initialRetType = m_funcSigs[funcId].returnType;
@@ -4959,7 +5147,7 @@ void TypeChecker::checkFunction(uint32_t funcId, HirModule& mod) {
         m_state.captureBarriers = std::move(saved.captureBarriers);
         m_state.enclosingThisStack = std::move(saved.enclosingThisStack);
         m_state.boxedVarDecls = std::move(saved.boxedVarDecls);
-    } else if (!isNative && !isBuiltin) {
+    } else if (!isNative && !isExternal && !isBuiltin) {
         collectBoxedVarDeclsForFunc(astFunc);
     }
     m_currentFile = file;
@@ -4990,7 +5178,7 @@ void TypeChecker::checkFunction(uint32_t funcId, HirModule& mod) {
 
     m_state.currentReturnType = initialRetKnown ? initialRetType : m_types.invalidType();
 
-    if (isNative || isBuiltin) {
+    if (isNative || isExternal || isBuiltin) {
         mod.functions[funcId].localCount = m_state.nextLocalId;
         if (isMethod) {
             m_state.enclosingThisStack.pop_back();
@@ -5076,6 +5264,15 @@ HirModule TypeChecker::check(const AstModule& userAst) {
     mod.moduleName = m_moduleName;
     mod.sourceFile = m_sourceFile;
     m_hirMod = &mod;
+    m_isRootNamespace = true;
+    if (userAst.hasNamespace) {
+        size_t dotPos = userAst.namespaceName.find('.');
+        std::string firstSeg = (dotPos == std::string::npos) ? userAst.namespaceName : userAst.namespaceName.substr(0, dotPos);
+        if (firstSeg != m_moduleName) {
+            diagError(m_sourceFile, userAst.namespaceLoc, "namespace '" + userAst.namespaceName + "' must start with module name '" + m_moduleName + "'");
+        }
+        m_isRootNamespace = (userAst.namespaceName == m_moduleName);
+    }
 
     m_allGlobals.clear();
     m_allTypes.clear();

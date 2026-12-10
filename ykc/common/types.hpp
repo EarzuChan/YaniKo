@@ -11,6 +11,14 @@ using TypeId = uint32_t;
 constexpr TypeId INVALID_TYPE_ID = 0;
 constexpr uint32_t INVALID_LIR_ID = 0xFFFFFFFFu;
 
+enum class ExternalParamMode : uint8_t {
+    Value = 0,
+    Ptr = 1,
+    MutPtr = 2,
+    WStr = 3,
+    CStr = 4
+};
+
 enum class TypeKind : uint8_t {
     Invalid = 0,
     Unit,

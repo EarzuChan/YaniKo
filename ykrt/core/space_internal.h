@@ -18,6 +18,7 @@ typedef struct YkSpaceModuleSlot {
     void* globals;
     void* globals_alloc;
     YkNativeFn* natives;
+    void** externals;
     YkSingletonSlot* singletons;
 } YkSpaceModuleSlot;
 
@@ -87,11 +88,14 @@ struct YkSpace {
     uint32_t native_count;
     uint32_t native_cap;
 
-    /* 空间级 @External 权限与搜索目录（新建空间默认禁用） */
+    /* 空间级 @External 权限、搜索目录与已加载外部 DLL 句柄（新建空间默认禁用） */
     int external_enabled;
     wchar_t** external_search_dirs;
     uint32_t external_search_dir_count;
     uint32_t external_search_dir_cap;
+    void** external_dlls;
+    uint32_t external_dll_count;
+    uint32_t external_dll_cap;
 
     /* 宿主 panic 钩子 */
     YkPanicHookFn panic_hook;

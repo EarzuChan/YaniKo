@@ -367,7 +367,34 @@ bool Parser::looksLikePropertyAccessor() const {
 AstModule Parser::parseModule() {
     AstModule mod;
     skipSeparators();
+    while (!isAtEnd() && check(TokenKind::KwNamespace)) {
+        SourceLoc nsLoc = advance().loc;
+        std::string nsName = parseIdentifierName("namespace name");
+        while (match(TokenKind::Dot)) {
+            nsName += "." + parseIdentifierName("namespace segment");
+        }
+        if (mod.hasNamespace) {
+            m_diag.error(nsLoc, "duplicate 'namespace' declaration in file");
+        } else {
+            mod.hasNamespace = true;
+            mod.namespaceLoc = nsLoc;
+            mod.namespaceName = std::move(nsName);
+        }
+        if (!expectSeparatorOrEnd("namespace declaration")) {
+            synchronizeTopLevel();
+        }
+        skipSeparators();
+    }
     while (!isAtEnd()) {
+        if (check(TokenKind::KwNamespace)) {
+            SourceLoc nsLoc = advance().loc;
+            m_diag.error(nsLoc, "'namespace' declaration must appear at the top of the file");
+            while (!isAtEnd() && !check(TokenKind::Newline) && !check(TokenKind::Semicolon)) {
+                advance();
+            }
+            skipSeparators();
+            continue;
+        }
         parseTopLevelDecl(mod);
         skipSeparators();
     }
@@ -526,10 +553,12 @@ AstFuncDecl Parser::parseFuncDecl(DeclModifiers mods, bool expectTrailingSep, bo
     }
 
     bool hasNativeAnn = false;
+    bool hasExternalAnn = false;
     for (const auto& ann : fn.annotations) {
         if (ann.name == "Native") {
             hasNativeAnn = true;
-            break;
+        } else if (ann.name == "External") {
+            hasExternalAnn = true;
         }
     }
 
@@ -545,9 +574,10 @@ AstFuncDecl Parser::parseFuncDecl(DeclModifiers mods, bool expectTrailingSep, bo
         if (expectTrailingSep && !expectSeparatorOrEnd("function declaration")) {
             synchronizeTopLevel();
         }
-    } else if (hasNativeAnn || m_allowPreludeBuiltins || allowAbstract) {
+    } else if (hasNativeAnn || hasExternalAnn || m_allowPreludeBuiltins || allowAbstract) {
         fn.isExprBody = false;
-        if (expectTrailingSep && !expectSeparatorOrEnd(hasNativeAnn ? "@Native function declaration" : "function declaration")) {
+        const char* declKind = hasExternalAnn ? "@External function declaration" : (hasNativeAnn ? "@Native function declaration" : "function declaration");
+        if (expectTrailingSep && !expectSeparatorOrEnd(declKind)) {
             synchronizeTopLevel();
         }
     } else {
@@ -1272,6 +1302,7 @@ std::unique_ptr<AstStmt> Parser::parseStmt() {
         if (match(TokenKind::KwVal) || match(TokenKind::KwVar)) {
             bool isValVar = (previous().kind == TokenKind::KwVal);
             auto stmt = parseVarOrDestructureStmt(isValVar, mods.isLateinit);
+            stmt->annotations = std::move(mods.annotations);
             if (mods.isLateinit && stmt->kind == AstStmt::Kind::VarDecl && isValVar) {
                 m_diag.error(stmt->loc, "'lateinit' can only modify 'var'");
             }

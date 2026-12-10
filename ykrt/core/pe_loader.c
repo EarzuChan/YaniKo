@@ -237,6 +237,11 @@ static void fill_runtime_api(YkRuntimeApi* api, uint32_t slot_id) {
     api->space_module_globals = yk_space_module_globals;
     api->space_singleton_get = yk_space_singleton_get;
     api->space_call_native = yk_space_call_native;
+    api->space_external_get = yk_space_external_get;
+    api->external_enter = yk_external_enter;
+    api->external_leave = yk_external_leave;
+    api->external_wstr_begin = yk_external_wstr_begin;
+    api->external_wstr_end = yk_external_wstr_end;
     api->call_native = yk_call_native;
     api->frame_push = yk_frame_push;
     api->frame_pop = yk_frame_pop;
@@ -695,6 +700,18 @@ static int validate_module_desc(YkSpace* space, const YkModuleDesc* desc) {
     if (desc->name == NULL || desc->name[0] == '\0') {
         ykrt_space_set_error(space, "invalid module descriptor: empty module name");
         return 0;
+    }
+    if (desc->external_count > 0u) {
+        if (desc->externals == NULL) {
+            ykrt_space_set_error(space, "invalid module descriptor: missing external import table");
+            return 0;
+        }
+        for (uint32_t i = 0u; i < desc->external_count; ++i) {
+            if (desc->externals[i].dll_name == NULL || desc->externals[i].dll_name[0] == '\0' || desc->externals[i].symbol_name == NULL || desc->externals[i].symbol_name[0] == '\0') {
+                ykrt_space_set_error(space, "invalid module descriptor: empty external import entry");
+                return 0;
+            }
+        }
     }
     return 1;
 }

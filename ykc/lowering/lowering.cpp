@@ -3649,8 +3649,33 @@ uint32_t Lowering::lowerCallArgsAndEmit(uint32_t targetHirFuncId, const std::vec
         slotLocals[0] = mutatingRecvLocal;
     }
 
+    struct MutPtrWriteback {
+        ResolvedLValue rlv;
+        uint32_t tempLocal = INVALID_LIR_ID;
+    };
+    std::vector<MutPtrWriteback> mutPtrWritebacks;
+
     const std::vector<uint32_t>* savedCallSlots = m_curCallParamSlots;
     for (const auto& ca : callArgs) {
+        if (ca.isMutPtr) {
+            m_curCallParamSlots = savedCallSlots;
+            ResolvedLValue rlv = resolveLValueOnce(ca.mutPtrLValue);
+            if (!isCurrentOpen()) {
+                m_curCallParamSlots = savedCallSlots;
+                return INVALID_LIR_ID;
+            }
+            std::vector<uint32_t> chain;
+            uint32_t curVal = readLValueChain(rlv, chain, loc);
+            if (!isCurrentOpen()) {
+                m_curCallParamSlots = savedCallSlots;
+                return INVALID_LIR_ID;
+            }
+            uint32_t tmp = newTemp(paramTypes[ca.paramIndex], "_mp");
+            emitCopy(tmp, curVal, paramTypes[ca.paramIndex], loc);
+            slotLocals[ca.paramIndex] = tmp;
+            mutPtrWritebacks.push_back(MutPtrWriteback{std::move(rlv), tmp});
+            continue;
+        }
         m_curCallParamSlots = ca.isDefault ? &slotLocals : savedCallSlots;
         uint32_t v = lowerExpr(*ca.value);
         if (!isCurrentOpen()) {
@@ -3672,6 +3697,17 @@ uint32_t Lowering::lowerCallArgsAndEmit(uint32_t targetHirFuncId, const std::vec
     inst.firstArgMutatingRef = (hasMutatingThis && m_hir->functions[targetHirFuncId].isMutating);
     inst.args = std::move(slotLocals);
     emit(std::move(inst));
+    for (const auto& wb : mutPtrWritebacks) {
+        std::vector<uint32_t> freshChain;
+        readLValueChain(wb.rlv, freshChain, loc);
+        if (!isCurrentOpen()) {
+            return INVALID_LIR_ID;
+        }
+        writeLValueChain(wb.rlv, freshChain, wb.tempLocal, loc);
+        if (!isCurrentOpen()) {
+            return INVALID_LIR_ID;
+        }
+    }
     if (retType == m_hir->types.nothingType()) {
         terminateUnreachable(loc);
     }
@@ -3732,12 +3768,16 @@ LirModule Lowering::lower(const HirModule& hir) {
         lf.isPrelude = hf.isPrelude;
         lf.isNative = hf.isNative;
         lf.nativeName = hf.nativeName;
+        lf.isExternal = hf.isExternal;
+        lf.externalDll = hf.externalDll;
+        lf.externalSymbol = hf.externalSymbol;
+        lf.externalParamModes = hf.externalParamModes;
         lf.isStructMethod = hf.isStructMethod || hf.isClassMethod;
         lf.isCtor = (hf.name.find(".<") != std::string::npos);
         lf.isClosureEntry = hf.isClosureEntry;
         lf.firstParamIsMutatingRef = hf.isMutating;
         lf.declLine = hf.loc.line;
-        if (hf.name == "main" && hf.params.empty() && !hf.isStructMethod && !hf.isClassMethod && !hf.isPrelude && !hf.isNative) {
+        if (hf.name == "main" && hf.params.empty() && !hf.isStructMethod && !hf.isClassMethod && !hf.isPrelude && !hf.isNative && !hf.isExternal) {
             mod.mainFuncIndex = static_cast<int32_t>(lf.id);
         }
 
@@ -3759,7 +3799,7 @@ LirModule Lowering::lower(const HirModule& hir) {
             m_hirLocalMap[hf.params[pi].id] = lid;
         }
 
-        if (!hf.isNative) {
+        if (!hf.isNative && !hf.isExternal) {
             uint32_t entryBB = newBlock("entry");
             switchToBlock(entryBB);
 

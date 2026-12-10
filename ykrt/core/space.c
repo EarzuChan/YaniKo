@@ -1,5 +1,6 @@
 #include "core/space_internal.h"
 
+#include <limits.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -94,6 +95,7 @@ void yk_space_destroy(YkSpace* space) {
         for (uint32_t i = 0; i < space->module_cap; ++i) {
             free(space->modules[i].globals_alloc != NULL ? space->modules[i].globals_alloc : space->modules[i].globals);
             free(space->modules[i].natives);
+            free(space->modules[i].externals);
             free(space->modules[i].singletons);
             if (space->modules[i].image != NULL) {
                 ykrt_image_release(space->modules[i].image);
@@ -110,6 +112,14 @@ void yk_space_destroy(YkSpace* space) {
             free(space->natives[i].name);
         }
         free(space->natives);
+    }
+    if (space->external_dlls != NULL) {
+        for (uint32_t i = 0; i < space->external_dll_count; ++i) {
+            if (space->external_dlls[i] != NULL) {
+                FreeLibrary((HMODULE)space->external_dlls[i]);
+            }
+        }
+        free(space->external_dlls);
     }
     if (space->external_search_dirs != NULL) {
         for (uint32_t i = 0; i < space->external_search_dir_count; ++i) {
@@ -233,6 +243,138 @@ YkStatus yk_space_add_external_search_dir(YkSpace* space, const char* dir_utf8) 
         space->external_search_dir_cap = new_cap;
     }
     space->external_search_dirs[space->external_search_dir_count++] = full;
+    return YK_OK;
+}
+
+int ykrt_space_external_enabled(const YkSpace* space) {
+    return (space != NULL && space->external_enabled != 0) ? 1 : 0;
+}
+
+static int is_absolute_wide_path(const wchar_t* path) {
+    if (path == NULL || path[0] == L'\0') {
+        return 0;
+    }
+    if (path[0] == L'\\' || path[0] == L'/') {
+        return 1;
+    }
+    if (path[1] == L':') {
+        return 1;
+    }
+    return 0;
+}
+
+static wchar_t* join_wide_path_alloc(const wchar_t* dir, const wchar_t* rel) {
+    size_t dlen = wcslen(dir);
+    size_t rlen = wcslen(rel);
+    int need_sep = (dlen > 0u && dir[dlen - 1u] != L'\\' && dir[dlen - 1u] != L'/') ? 1 : 0;
+    size_t total = dlen + (size_t)need_sep + rlen + 1u;
+    wchar_t* out = (wchar_t*)malloc(total * sizeof(wchar_t));
+    if (out == NULL) {
+        return NULL;
+    }
+    memcpy(out, dir, dlen * sizeof(wchar_t));
+    size_t pos = dlen;
+    if (need_sep) {
+        out[pos++] = L'\\';
+    }
+    memcpy(out + pos, rel, (rlen + 1u) * sizeof(wchar_t));
+    return out;
+}
+
+static YkStatus space_track_external_dll(YkSpace* space, HMODULE hmod) {
+    void* key = (void*)hmod;
+    for (uint32_t i = 0u; i < space->external_dll_count; ++i) {
+        if (space->external_dlls[i] == key) {
+            /* 空间已持有该 HMODULE 引用，释放本次重复加载带来的额外引用计数 */
+            FreeLibrary(hmod);
+            return YK_OK;
+        }
+    }
+    if (space->external_dll_count >= space->external_dll_cap) {
+        uint32_t new_cap = (space->external_dll_cap == 0u) ? 8u : (space->external_dll_cap * 2u);
+        void** grown = (void**)realloc(space->external_dlls, sizeof(void*) * new_cap);
+        if (grown == NULL) {
+            FreeLibrary(hmod);
+            ykrt_space_set_error(space, "out of memory tracking external library");
+            return YK_ERR_OOM;
+        }
+        space->external_dlls = grown;
+        space->external_dll_cap = new_cap;
+    }
+    space->external_dlls[space->external_dll_count++] = key;
+    return YK_OK;
+}
+
+YkStatus ykrt_space_resolve_external(YkSpace* space, const char* dll_name, const char* symbol_name, void** out_fn) {
+    if (space == NULL || dll_name == NULL || dll_name[0] == '\0' || symbol_name == NULL || symbol_name[0] == '\0' || out_fn == NULL) {
+        return YK_ERR_INVALID_ARG;
+    }
+    *out_fn = NULL;
+    if (!space->external_enabled) {
+        ykrt_space_set_error(space, "@External is disabled in this space");
+        return YK_ERR_DENIED;
+    }
+
+    wchar_t* wide_dll = utf8_to_wide_alloc(dll_name);
+    if (wide_dll == NULL) {
+        ykrt_space_format_error(space, "invalid UTF-8 external library name '%s'", dll_name);
+        return YK_ERR_INVALID_ARG;
+    }
+
+    HMODULE hmod = NULL;
+    if (!is_absolute_wide_path(wide_dll)) {
+        for (uint32_t i = 0u; i < space->external_search_dir_count; ++i) {
+            wchar_t* candidate = join_wide_path_alloc(space->external_search_dirs[i], wide_dll);
+            if (candidate == NULL) {
+                free(wide_dll);
+                ykrt_space_set_error(space, "out of memory resolving external library path");
+                return YK_ERR_OOM;
+            }
+            DWORD attrs = GetFileAttributesW(candidate);
+            if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0u) {
+                wchar_t* full_cand = to_full_path_alloc(candidate);
+                const wchar_t* load_path = (full_cand != NULL) ? full_cand : candidate;
+                hmod = LoadLibraryExW(load_path, NULL, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+                free(full_cand);
+                free(candidate);
+                if (hmod != NULL) {
+                    break;
+                }
+            } else {
+                free(candidate);
+            }
+        }
+        if (hmod == NULL) {
+            hmod = LoadLibraryW(wide_dll);
+        }
+    } else {
+        wchar_t* full_abs = to_full_path_alloc(wide_dll);
+        const wchar_t* load_path = (full_abs != NULL) ? full_abs : wide_dll;
+        hmod = LoadLibraryExW(load_path, NULL, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+        if (hmod == NULL) {
+            hmod = LoadLibraryW(load_path);
+        }
+        free(full_abs);
+    }
+    free(wide_dll);
+
+    if (hmod == NULL) {
+        ykrt_space_format_error(space, "external library '%s' not found", dll_name);
+        return YK_ERR_NOT_FOUND;
+    }
+
+    FARPROC proc = GetProcAddress(hmod, symbol_name);
+    if (proc == NULL) {
+        FreeLibrary(hmod);
+        ykrt_space_format_error(space, "external symbol '%s' not found in '%s'", symbol_name, dll_name);
+        return YK_ERR_NOT_FOUND;
+    }
+
+    YkStatus st = space_track_external_dll(space, hmod);
+    if (st != YK_OK) {
+        return st;
+    }
+    *out_fn = (void*)(uintptr_t)proc;
     return YK_OK;
 }
 
@@ -462,6 +604,26 @@ static YkStatus space_bind_loaded_image(YkSpace* space, YkLoadedImage* image, ch
         }
     }
 
+    void** externals = NULL;
+    if (desc->external_count > 0u) {
+        externals = (void**)calloc(desc->external_count, sizeof(void*));
+        if (externals == NULL) {
+            free(natives);
+            ykrt_image_release(image);
+            ykrt_space_format_error(space, "out of memory allocating external table for '%s'", module_name);
+            return YK_ERR_OOM;
+        }
+        for (uint32_t ei = 0u; ei < desc->external_count; ++ei) {
+            YkStatus est = ykrt_space_resolve_external(space, desc->externals[ei].dll_name, desc->externals[ei].symbol_name, &externals[ei]);
+            if (est != YK_OK) {
+                free(externals);
+                free(natives);
+                ykrt_image_release(image);
+                return est;
+            }
+        }
+    }
+
     void* globals = NULL;
     void* globals_alloc = NULL;
     if (desc->globals_size > 0u) {
@@ -474,6 +636,7 @@ static YkStatus space_bind_loaded_image(YkSpace* space, YkLoadedImage* image, ch
             globals = globals_alloc;
         } else {
             if (desc->globals_size > (SIZE_MAX - g_align)) {
+                free(externals);
                 free(natives);
                 ykrt_image_release(image);
                 ykrt_space_format_error(space, "globals size overflow for '%s'", module_name);
@@ -485,6 +648,7 @@ static YkStatus space_bind_loaded_image(YkSpace* space, YkLoadedImage* image, ch
             }
         }
         if (globals_alloc == NULL) {
+            free(externals);
             free(natives);
             ykrt_image_release(image);
             ykrt_space_format_error(space, "out of memory allocating globals for '%s'", module_name);
@@ -497,6 +661,7 @@ static YkStatus space_bind_loaded_image(YkSpace* space, YkLoadedImage* image, ch
         singletons = (YkSingletonSlot*)calloc(desc->singleton_count, sizeof(YkSingletonSlot));
         if (singletons == NULL) {
             free(globals_alloc);
+            free(externals);
             free(natives);
             ykrt_image_release(image);
             ykrt_space_format_error(space, "out of memory allocating singletons for '%s'", module_name);
@@ -514,6 +679,7 @@ static YkStatus space_bind_loaded_image(YkSpace* space, YkLoadedImage* image, ch
     space->modules[slot].globals = globals;
     space->modules[slot].globals_alloc = globals_alloc;
     space->modules[slot].natives = natives;
+    space->modules[slot].externals = externals;
     space->modules[slot].singletons = singletons;
 
     if (out_module_name != NULL && out_name_cap > 0u) {
@@ -536,6 +702,7 @@ static YkStatus space_bind_loaded_image(YkSpace* space, YkLoadedImage* image, ch
             memset(&space->modules[slot], 0, sizeof(space->modules[slot]));
             free(singletons);
             free(globals_alloc);
+            free(externals);
             free(natives);
             ykrt_image_release(image);
             return YK_ERR_PANIC;
@@ -991,6 +1158,92 @@ void yk_space_call_native(YkSpace* space, uint32_t slot_id, uint32_t native_idx,
     }
     YkNativeFn fn = space->modules[slot_id].natives[native_idx];
     yk_call_native(space, fn, args, ret);
+}
+
+void* yk_space_external_get(YkSpace* space, uint32_t slot_id, uint32_t external_idx) {
+    if (space == NULL || slot_id >= space->module_cap || space->modules[slot_id].desc == NULL || space->modules[slot_id].externals == NULL || external_idx >= space->modules[slot_id].desc->external_count) {
+        yk_panic(space, "invalid external function dispatch");
+    }
+    void* fn = space->modules[slot_id].externals[external_idx];
+    if (fn == NULL) {
+        yk_panic(space, "null external function pointer");
+    }
+    return fn;
+}
+
+void yk_external_enter(YkSpace* space) {
+    if (space != NULL) {
+        ++space->native_depth;
+    }
+}
+
+void yk_external_leave(YkSpace* space) {
+    if (space != NULL && space->native_depth > 0u) {
+        --space->native_depth;
+    }
+}
+
+const uint16_t* yk_external_wstr_begin(YkSpace* space, const YkString* str, uint16_t* stack_buf, uint32_t stack_cap, uint16_t** out_heap_buf) {
+    if (out_heap_buf != NULL) {
+        *out_heap_buf = NULL;
+    }
+    if (str == NULL) {
+        return NULL;
+    }
+    if (str->byte_len == 0u) {
+        if (stack_buf != NULL && stack_cap >= 1u) {
+            stack_buf[0] = 0u;
+            return stack_buf;
+        }
+        uint16_t* heap = (uint16_t*)malloc(sizeof(uint16_t));
+        if (heap == NULL) {
+            yk_panic(space, "out of memory converting @WStr");
+        }
+        heap[0] = 0u;
+        if (out_heap_buf != NULL) {
+            *out_heap_buf = heap;
+        }
+        return heap;
+    }
+    if (str->byte_len > (uint32_t)INT_MAX) {
+        yk_panic(space, "string too long for @WStr conversion");
+    }
+    int needed = MultiByteToWideChar(CP_UTF8, 0u, str->data, (int)str->byte_len, NULL, 0);
+    if (needed <= 0) {
+        yk_panic(space, "failed converting string to UTF-16LE");
+    }
+    size_t total = (size_t)needed + 1u;
+    if (stack_buf != NULL && total <= (size_t)stack_cap) {
+        int written = MultiByteToWideChar(CP_UTF8, 0u, str->data, (int)str->byte_len, (LPWSTR)stack_buf, needed);
+        if (written <= 0) {
+            yk_panic(space, "failed converting string to UTF-16LE");
+        }
+        stack_buf[written] = 0u;
+        return stack_buf;
+    }
+    uint16_t* heap = (uint16_t*)malloc(total * sizeof(uint16_t));
+    if (heap == NULL) {
+        yk_panic(space, "out of memory converting @WStr");
+    }
+    int written = MultiByteToWideChar(CP_UTF8, 0u, str->data, (int)str->byte_len, (LPWSTR)heap, needed);
+    if (written <= 0) {
+        free(heap);
+        yk_panic(space, "failed converting string to UTF-16LE");
+    }
+    heap[written] = 0u;
+    if (out_heap_buf != NULL) {
+        *out_heap_buf = heap;
+    }
+    return heap;
+}
+
+void yk_external_wstr_end(uint16_t* heap_buf) {
+    if (heap_buf == NULL) {
+        return;
+    }
+    DWORD saved_err = GetLastError();
+    free(heap_buf);
+    SetLastError(saved_err);
 }
 
 void yk_frame_push(YkSpace* space, YkFrame* frame) {

@@ -48,12 +48,6 @@ enum class HirBinaryOp : uint8_t {
     RangeNotIn
 };
 
-struct HirCallArgInit {
-    uint32_t paramIndex = 0;
-    std::unique_ptr<HirExpr> value;
-    bool isDefault = false;
-};
-
 struct HirLValueStep {
     enum class Kind : uint8_t {
         Field,
@@ -86,6 +80,14 @@ struct HirLValue {
     TypeId rootType = INVALID_TYPE_ID;
     std::unique_ptr<HirExpr> rootExpr;
     std::vector<HirLValueStep> steps;
+};
+
+struct HirCallArgInit {
+    uint32_t paramIndex = 0;
+    std::unique_ptr<HirExpr> value;
+    bool isDefault = false;
+    bool isMutPtr = false;
+    HirLValue mutPtrLValue;
 };
 
 struct HirWhenCondition {
@@ -341,6 +343,7 @@ struct HirParam {
     SourceLoc loc;
     std::string name;
     TypeId type = INVALID_TYPE_ID;
+    ExternalParamMode externalMode = ExternalParamMode::Value;
 };
 
 struct HirFunction {
@@ -355,6 +358,10 @@ struct HirFunction {
     bool isBuiltin = false;
     bool isNative = false;
     std::string nativeName;
+    bool isExternal = false;
+    std::string externalDll;
+    std::string externalSymbol;
+    std::vector<ExternalParamMode> externalParamModes;
     bool isStructMethod = false;
     bool isClassMethod = false;
     bool isMutating = false;

@@ -229,6 +229,9 @@ std::vector<uint8_t> emitBytecode(const LirModule& mod, DiagnosticEngine& diag) 
         uint8_t firstParamMutRef = 0;
         uint8_t isNative = 0;
         uint32_t nativeIndex = 0;
+        uint8_t isExternal = 0;
+        uint32_t externalIndex = 0;
+        std::vector<uint8_t> externalParamModes;
         uint16_t paramCount = 0;
         uint16_t regCount = 0;
         std::vector<uint32_t> localTypeIndices;
@@ -246,6 +249,24 @@ std::vector<uint8_t> emitBytecode(const LirModule& mod, DiagnosticEngine& diag) 
         uint32_t idx = static_cast<uint32_t>(nativeNames.size());
         nativeNames.push_back(nname);
         nativeMap.emplace(nname, idx);
+        return idx;
+    };
+
+    struct ExternalImportEntry {
+        std::string dll;
+        std::string symbol;
+    };
+    std::vector<ExternalImportEntry> externalImports;
+    std::unordered_map<std::string, uint32_t> externalMap;
+    auto internExternal = [&](const std::string& dll, const std::string& sym) -> uint32_t {
+        std::string key = dll + '\0' + sym;
+        auto it = externalMap.find(key);
+        if (it != externalMap.end()) {
+            return it->second;
+        }
+        uint32_t idx = static_cast<uint32_t>(externalImports.size());
+        externalImports.push_back(ExternalImportEntry{dll, sym});
+        externalMap.emplace(std::move(key), idx);
         return idx;
     };
 
@@ -305,12 +326,21 @@ std::vector<uint8_t> emitBytecode(const LirModule& mod, DiagnosticEngine& diag) 
         ef.firstParamMutRef = fn.firstParamIsMutatingRef ? 1u : 0u;
         ef.isNative = fn.isNative ? 1u : 0u;
         ef.nativeIndex = fn.isNative ? internNative(fn.nativeName) : 0u;
+        ef.isExternal = fn.isExternal ? 1u : 0u;
+        ef.externalIndex = fn.isExternal ? internExternal(fn.externalDll, fn.externalSymbol) : 0u;
+        if (fn.isExternal) {
+            ef.externalParamModes.reserve(fn.paramTypes.size());
+            for (size_t pi = 0; pi < fn.paramTypes.size(); ++pi) {
+                ExternalParamMode pm = (pi < fn.externalParamModes.size()) ? fn.externalParamModes[pi] : ExternalParamMode::Value;
+                ef.externalParamModes.push_back(static_cast<uint8_t>(pm));
+            }
+        }
         if (!checkU16Val(static_cast<uint32_t>(fn.paramTypes.size()), "bytecode parameter count", SourceLoc{fn.declLine, 1, 0, 0})) {
             return {};
         }
         ef.paramCount = static_cast<uint16_t>(fn.paramTypes.size());
 
-        if (fn.isNative) {
+        if (fn.isNative || fn.isExternal) {
             ef.regCount = ef.paramCount;
             for (TypeId pt : fn.paramTypes) {
                 ef.localTypeIndices.push_back(mod.types.isValid(pt) ? pt : 0u);
@@ -711,6 +741,15 @@ std::vector<uint8_t> emitBytecode(const LirModule& mod, DiagnosticEngine& diag) 
                         }
                     }
                     emitWithLine(yk_encode_insn_abc(YK_OP_CALL, 0u, dstReg, argWindowBase, static_cast<uint16_t>(inst.targetId)), line);
+                    if (calleeFn.isExternal) {
+                        for (size_t ai = 0; ai < inst.args.size(); ++ai) {
+                            if (ai < calleeFn.externalParamModes.size() && calleeFn.externalParamModes[ai] == ExternalParamMode::MutPtr && ai < calleeFn.paramTypes.size() && !mod.types.isAggregate(calleeFn.paramTypes[ai])) {
+                                uint16_t srcReg = static_cast<uint16_t>(inst.args[ai]);
+                                uint16_t winReg = static_cast<uint16_t>(argWindowBase + ai);
+                                emitWithLine(yk_encode_insn_abc(YK_OP_MOV, 0u, srcReg, winReg, 0u), line);
+                            }
+                        }
+                    }
                     break;
                 }
                 case LirOp::IsInstance:
@@ -961,6 +1000,12 @@ std::vector<uint8_t> emitBytecode(const LirModule& mod, DiagnosticEngine& diag) 
         writeString(out, nn);
     }
 
+    writeU32(out, static_cast<uint32_t>(externalImports.size()));
+    for (const auto& ext : externalImports) {
+        writeString(out, ext.dll);
+        writeString(out, ext.symbol);
+    }
+
     writeU32(out, static_cast<uint32_t>(mod.globals.size()));
     writeU32(out, static_cast<uint32_t>(emittedFuncs.size()));
     writeI32(out, mod.initFuncIndex);
@@ -968,6 +1013,7 @@ std::vector<uint8_t> emitBytecode(const LirModule& mod, DiagnosticEngine& diag) 
 
     for (const auto& g : mod.globals) {
         writeU32(out, mod.types.isValid(g.type) ? g.type : 0u);
+        writeU32(out, g.explicitAlign);
     }
 
     writeU32(out, static_cast<uint32_t>(mod.singletons.size()));
@@ -983,12 +1029,19 @@ std::vector<uint8_t> emitBytecode(const LirModule& mod, DiagnosticEngine& diag) 
         writeU8(out, ef.firstParamMutRef);
         writeU8(out, ef.isNative);
         writeU32(out, ef.nativeIndex);
+        writeU8(out, ef.isExternal);
+        writeU32(out, ef.externalIndex);
         writeU16(out, ef.paramCount);
         writeU16(out, ef.regCount);
         writeU32(out, static_cast<uint32_t>(ef.insns.size()));
         writeU32(out, static_cast<uint32_t>(ef.lines.size()));
         for (uint32_t tidx : ef.localTypeIndices) {
             writeU32(out, tidx);
+        }
+        if (ef.isExternal) {
+            for (uint8_t pm : ef.externalParamModes) {
+                writeU8(out, pm);
+            }
         }
         for (uint64_t insn : ef.insns) {
             writeU64(out, insn);

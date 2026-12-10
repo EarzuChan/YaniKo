@@ -184,6 +184,10 @@ private:
         bool isBuiltin = false;
         bool isNative = false;
         std::string nativeName;
+        bool isExternal = false;
+        std::string externalDll;
+        std::string externalSymbol;
+        std::vector<ExternalParamMode> externalParamModes;
         bool isMutating = false;
         bool isOverride = false;
         bool isOperator = false;
@@ -334,7 +338,6 @@ private:
         uint32_t nextLocalId = 1;
         std::vector<ActiveLambdaCapture> captures;
         std::unordered_map<uint64_t, uint32_t> outerKeyToFieldIdx;
-        std::vector<HirExpr*> envParamRefs;
         std::vector<HirExpr*> labeledReturnExprs;
         std::vector<TypeId> labeledReturnTypes;
         std::vector<HirExpr*> propagateExprs;
@@ -418,6 +421,8 @@ private:
     static uint64_t computeVSlotHash(const std::string& ifaceMangleName, const std::string& name, const std::vector<TypeId>& paramTypes, const TypeTable& types);
     uint32_t parseAlignAnnotation(const std::vector<AstAnnotation>& anns, const std::string& file);
     void rejectAlignAnnotation(const std::vector<AstAnnotation>& anns, const std::string& file);
+    void rejectInteropAnnotations(const std::vector<AstAnnotation>& anns, const std::string& file, bool allowNative = false, bool allowExternal = false, bool allowParamModes = false);
+    bool isExternalCompatibleValueType(TypeId tid, bool allowInlineArray) const;
     bool evalConstExpr(const AstExpr& expr, TypeId expectedType, ConstVal& out, const std::string& file);
     bool checkNoStructCycles();
     bool dfsStructCycle(TypeId cur, std::unordered_map<TypeId, int>& state, const std::string& file, const SourceLoc& loc);
@@ -458,7 +463,7 @@ private:
     bool checkLiteralFitsType(const AstExpr& litExpr, TypeId targetType, uint64_t& outBits, std::string& outErr);
     int scoreLiteralSpecificity(const AstExpr& expr, TypeId candidateParamType) const;
     std::vector<HirCallArgInit> checkAndOrderCallArgs(const std::vector<AstCallArgView>& callArgs, const std::vector<TypeId>& paramTypes, const std::vector<std::string>& paramNames, const std::vector<const AstExpr*>& paramDefaults,
-                                                      bool isCallSiteExprs);
+                                                      bool isCallSiteExprs, const std::vector<ExternalParamMode>* externalParamModes = nullptr);
     std::vector<AstCallArgView> buildCallArgViews(const std::vector<AstCallArg>& callArgs, const AstExpr* trailingLambda, const std::string& implicitLabel) const;
     bool canMatchLambdaOrFuncRef(const AstExpr& argAst, TypeId expectedType, int& outMatchScore) const;
     std::unique_ptr<HirExpr> cloneWithParamSubstitution(const AstExpr& defaultAst, TypeId expectedType, const std::vector<TypeId>& paramTypes, const std::vector<std::string>& paramNames);
@@ -501,6 +506,7 @@ private:
     std::string m_moduleName;
     std::string m_sourceFile;
     std::string m_currentFile;
+    bool m_isRootNamespace = true;
     DiagnosticEngine& m_diag;
     TypeTable m_types;
 

@@ -256,6 +256,7 @@ struct AstStmt {
     // VarDecl / DestructureDecl
     bool isVal = true;
     bool isLateinit = false;
+    std::vector<AstAnnotation> annotations;
     std::string varName;
     bool hasTypeAnnot = false;
     AstTypeName typeAnnot;
@@ -412,6 +413,9 @@ struct AstTypeDecl {
 using AstStructDecl = AstTypeDecl;
 
 struct AstModule {
+    bool hasNamespace = false;
+    SourceLoc namespaceLoc;
+    std::string namespaceName;
     std::vector<AstGlobalVarDecl> globals;
     std::vector<AstFuncDecl> functions;
     std::vector<AstTypeDecl> structs;
