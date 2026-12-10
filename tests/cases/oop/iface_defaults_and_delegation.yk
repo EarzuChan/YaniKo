@@ -1,0 +1,139 @@
+interface Base {
+    val label: String
+    fun tag(): String = "Base($label)"
+    val upperTag: String
+        get() = "[${tag()}]"
+}
+
+interface Left : Base {
+    fun ping(): String = "L:$label"
+}
+
+interface Right : Base {
+    fun pong(): String = "R:$label"
+}
+
+// 菱形继承同一祖先 Base.tag()，无冲突
+class Diamond(override val label: String) : Left, Right
+
+// 子接口覆盖默认方法
+interface Fancy : Base {
+    override fun tag(): String = "Fancy($label)"
+}
+
+class FancyImpl(override val label: String) : Fancy
+
+// 类委托：转发 Base + Left，且可局部 override
+class Wrapper(inner: Left) : Left by inner {
+    override fun ping(): String = "Wrapped(${superTag()})"
+    fun superTag(): String = tag()
+}
+
+// 引用型属性委托
+class IntBoxDelegate(var v: Int) {
+    operator fun getValue(): Int = v
+    operator fun setValue(nv: Int) {
+        v = nv
+    }
+}
+
+// 值类型 struct 委托（含 mutating setValue）
+struct Vec2(var x: Int, var y: Int) {
+    mutating fun add(dx: Int, dy: Int) {
+        x += dx
+        y += dy
+    }
+}
+
+struct Vec2State(var cur: Vec2) {
+    operator fun getValue(): Vec2 = cur
+    mutating operator fun setValue(nv: Vec2) {
+        cur = nv
+    }
+}
+
+val topReadOnly by IntBoxDelegate(10)
+var topVec by Vec2State(Vec2(1, 2))
+
+class Holder(initVal: Int) {
+    var count by IntBoxDelegate(initVal)
+    var pos by Vec2State(Vec2(3, 4))
+}
+
+// 接口方法默认参数（引用前序参数与接口属性）及方法重载
+interface CalcIface {
+    val bias: Int
+    fun calc(a: Int, b: Int = a * 2 + bias): Int = a + b
+    fun selfCalc(x: Int): Int = calc(x)
+    fun fmt(x: Int): String = "I:$x"
+    fun fmt(s: String): String = "S:$s"
+}
+
+class CalcImpl(override val bias: Int) : CalcIface
+
+fun main() {
+    val d = Diamond("d1")
+    val db: Base = d
+    println(d.tag())
+    println(db.upperTag)
+    println(d.ping())
+    println(d.pong())
+
+    val f = FancyImpl("f1")
+    val fb: Base = f
+    println(f.tag())
+    println(fb.upperTag)
+
+    val w = Wrapper(d)
+    val wl: Left = w
+    val wb: Base = w
+    println(w.label)
+    println(wb.tag())
+    println(wl.ping())
+
+    // 顶层属性委托 + 值类型取出修改写回
+    println(topReadOnly)
+    topVec.x = 10
+    topVec.add(5, 6)
+    println("${topVec.x},${topVec.y}")
+
+    // 成员属性委托
+    val h = Holder(5)
+    h.count += 7
+    h.pos.add(10, 20)
+    println("${h.count}:${h.pos.x},${h.pos.y}")
+
+    // 局部属性委托（含 struct mutating setValue 与值类型写回）
+    var localV by Vec2State(Vec2(7, 8))
+    localV.y = 80
+    localV.add(1, 2)
+    println("${localV.x},${localV.y}")
+
+    // 接口默认参数（直调、具名参数乱序、接口默认方法内隐式 this 调用）与重载分派
+    val ci: CalcIface = CalcImpl(3)
+    println("${ci.calc(4)},${ci.calc(b = 10, a = 4)},${ci.selfCalc(5)}")
+    val numArg = 7
+    val strArg = "ok"
+    println("${ci.fmt(numArg)},${ci.fmt(strArg)}")
+
+    // 闭包跨层捕获局部委托变量（含引用委托与 mutating struct 委托）
+    var capC by IntBoxDelegate(20)
+    var capV by Vec2State(Vec2(2, 3))
+    val mutClosure = {
+        capC += 5
+        capV.add(10, 20)
+    }
+    mutClosure()
+    println("$capC:${capV.x},${capV.y}")
+
+    // 匿名对象成员属性委托（捕获外层局部变量）
+    val seed = 30
+    val anonHolder = object {
+        var p by IntBoxDelegate(seed)
+        fun bump(): Int {
+            p += 12
+            return p
+        }
+    }
+    println(anonHolder.bump())
+}

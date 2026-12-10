@@ -370,7 +370,7 @@ std::vector<uint8_t> emitBytecode(const LirModule& mod, DiagnosticEngine& diag) 
             maxCallArgs = 2u;
         }
         uint32_t argWindowBaseU32 = static_cast<uint32_t>(fn.locals.size());
-        uint32_t regCountU32 = argWindowBaseU32 + maxCallArgs + (usesVCall ? 1u : 0u);
+        uint32_t regCountU32 = argWindowBaseU32 + maxCallArgs + (usesVCall ? 2u : 0u);
         if (regCountU32 > 65535u) {
             return failLimit(SourceLoc{fn.declLine, 1, 0, 0}, "bytecode register count exceeds 65535 limit");
         }
@@ -657,9 +657,11 @@ std::vector<uint8_t> emitBytecode(const LirModule& mod, DiagnosticEngine& diag) 
                             emitWithLine(yk_encode_insn_abc(YK_OP_MOV, 0u, dstReg, srcReg, 0u), line);
                         }
                     }
-                    uint16_t slotReg = static_cast<uint16_t>(argWindowBase + inst.args.size());
+                    uint16_t ifaceReg = static_cast<uint16_t>(argWindowBase + inst.args.size());
+                    uint16_t slotReg = static_cast<uint16_t>(argWindowBase + inst.args.size() + 1u);
                     uint32_t cidx = internU64(inst.immU64);
-                    emitWithLine(yk_encode_insn_aimm(YK_OP_CONST_POOL, 0u, slotReg, cidx), line);
+                    emitWithLine(yk_encode_insn_aimm(YK_OP_CONST_POOL, 0u, ifaceReg, cidx), line);
+                    emitWithLine(yk_encode_insn_aimm(YK_OP_CONST_IMM32, 0u, slotReg, inst.targetId), line);
                     TypeId retTypeId = (inst.dst != INVALID_LIR_ID && mod.types.isValid(inst.type)) ? inst.type : mod.types.unitType();
                     uint32_t sigIdx = internCallSig(mod.types.isValid(retTypeId) ? retTypeId : 0u, argTypes);
                     if (!checkU16Val(sigIdx, "bytecode call signature index", inst.loc)) {
@@ -944,7 +946,8 @@ std::vector<uint8_t> emitBytecode(const LirModule& mod, DiagnosticEngine& diag) 
         writeU32(out, static_cast<uint32_t>(ti.fields.size()));
         writeU32(out, static_cast<uint32_t>(refVec.size()));
         writeU32(out, static_cast<uint32_t>(ti.interfaceTypeHashes.size()));
-        writeU32(out, static_cast<uint32_t>(ti.vtable.size()));
+        writeU8(out, ti.hasBaseVTable ? 1u : 0u);
+        writeU32(out, static_cast<uint32_t>(ti.itable.size()));
         writeU32(out, ti.nullableHasOffset);
         writeU32(out, ti.elemStride);
         writeU32(out, subCount);
@@ -959,9 +962,17 @@ std::vector<uint8_t> emitBytecode(const LirModule& mod, DiagnosticEngine& diag) 
         for (uint64_t iid : ti.interfaceTypeHashes) {
             writeU64(out, iid);
         }
-        for (const auto& vs : ti.vtable) {
-            writeU64(out, vs.slotHash);
-            writeU32(out, vs.funcId);
+        if (ti.hasBaseVTable) {
+            for (uint32_t bi = 0; bi < 3u; ++bi) {
+                writeU32(out, ti.baseVTable[bi]);
+            }
+        }
+        for (const auto& iti : ti.itable) {
+            writeU64(out, iti.ifaceTypeHash);
+            writeU32(out, static_cast<uint32_t>(iti.methodFuncIds.size()));
+            for (uint32_t fid : iti.methodFuncIds) {
+                writeU32(out, fid);
+            }
         }
         for (const auto& sf : ti.subFields) {
             writeU32(out, sf.offset);

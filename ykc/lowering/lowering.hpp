@@ -34,6 +34,9 @@ private:
         TypeId rootType = INVALID_TYPE_ID;
         bool rootIsMutatingThis = false;
         uint32_t rootExprLocal = INVALID_LIR_ID;
+        uint32_t delegateGetFuncId = INVALID_LIR_ID;
+        uint32_t delegateSetFuncId = INVALID_LIR_ID;
+        bool delegateSetIsMutating = false;
         struct Step {
             HirLValueStep::Kind kind = HirLValueStep::Kind::Field;
             SourceLoc loc;
@@ -41,9 +44,11 @@ private:
             uint32_t getterFuncId = INVALID_LIR_ID;
             uint32_t setterFuncId = INVALID_LIR_ID;
             bool isVirtual = false;
-            uint64_t getterSlotHash = 0;
-            uint64_t setterSlotHash = 0;
+            uint64_t vcallIfaceHash = 0;
+            uint32_t getterSlotIdx = 0;
+            uint32_t setterSlotIdx = 0;
             uint32_t indexLocal = INVALID_LIR_ID;
+            std::vector<uint32_t> indexArgLocals;
             TypeId containerType = INVALID_TYPE_ID;
             TypeId resultType = INVALID_TYPE_ID;
         };

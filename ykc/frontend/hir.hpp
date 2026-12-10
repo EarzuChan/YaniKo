@@ -53,7 +53,8 @@ struct HirLValueStep {
         Field,
         ClassField,
         PropAccessor,
-        Index
+        Index,
+        OperatorIndex
     };
     Kind kind = Kind::Field;
     SourceLoc loc;
@@ -61,9 +62,11 @@ struct HirLValueStep {
     uint32_t getterFuncId = INVALID_LIR_ID;
     uint32_t setterFuncId = INVALID_LIR_ID;
     bool isVirtual = false;
-    uint64_t getterSlotHash = 0;
-    uint64_t setterSlotHash = 0;
+    uint64_t vcallIfaceHash = 0;
+    uint32_t getterSlotIdx = 0;
+    uint32_t setterSlotIdx = 0;
     std::unique_ptr<HirExpr> indexExpr;
+    std::vector<std::unique_ptr<HirExpr>> indexArgs;
     TypeId resultType = INVALID_TYPE_ID;
 };
 
@@ -72,12 +75,17 @@ struct HirLValue {
         Local,
         Global,
         This,
-        Expr
+        Expr,
+        DelegatedGlobal,
+        DelegatedLocal
     };
     RootKind rootKind = RootKind::Local;
     SourceLoc loc;
     uint32_t rootId = 0;
     TypeId rootType = INVALID_TYPE_ID;
+    uint32_t delegateGetFuncId = INVALID_LIR_ID;
+    uint32_t delegateSetFuncId = INVALID_LIR_ID;
+    bool delegateSetIsMutating = false;
     std::unique_ptr<HirExpr> rootExpr;
     std::vector<HirLValueStep> steps;
 };
@@ -222,7 +230,8 @@ struct HirExpr {
     std::unique_ptr<HirExpr> object;
     std::unique_ptr<HirExpr> indexExpr;
     uint32_t fieldIndex = 0;
-    uint64_t vslotHash = 0;
+    uint64_t vcallIfaceHash = 0;
+    uint32_t vcallSlotIdx = 0;
     bool isVirtualProp = false;
 
     // 三期：可空、类型检查/转换、lateinit 与 enum 载荷
@@ -310,6 +319,10 @@ struct HirStmt {
     AssignOp assignOp = AssignOp::Assign;
     bool isIncrement = true;
     HirLValue lvalue;
+    uint32_t operatorFuncId = INVALID_LIR_ID;
+    bool operatorIsVirtual = false;
+    uint64_t operatorIfaceHash = 0;
+    uint32_t operatorSlotIdx = 0;
 
     // 循环（While / DoWhile / For）
     uint32_t loopId = 0;
@@ -318,12 +331,45 @@ struct HirStmt {
     bool forIsDestructure = false;
     TypeId forElemType = INVALID_TYPE_ID;
     std::unique_ptr<HirExpr> iterable;
+    bool forIsIterator = false;
+    TypeId forIterObjType = INVALID_TYPE_ID;
+    uint32_t forIteratorFn = INVALID_LIR_ID;
+    bool forIteratorVirtual = false;
+    uint64_t forIteratorIfaceHash = 0;
+    uint32_t forIteratorSlotIdx = 0;
+    uint32_t forHasNextFn = INVALID_LIR_ID;
+    bool forHasNextVirtual = false;
+    uint64_t forHasNextIfaceHash = 0;
+    uint32_t forHasNextSlotIdx = 0;
+    uint32_t forNextFn = INVALID_LIR_ID;
+    bool forNextVirtual = false;
+    uint64_t forNextIfaceHash = 0;
+    uint32_t forNextSlotIdx = 0;
+    bool forNextIsMutating = false;
 
     // LocalFunc
     std::unique_ptr<HirFunction> localFunc;
 
     // Expr
     std::unique_ptr<HirExpr> expr;
+};
+
+struct HirAnnotationArg {
+    std::string name;
+    TypeId type = INVALID_TYPE_ID;
+    uint64_t intBits = 0;
+    double floatVal = 0.0;
+    bool boolVal = false;
+    uint32_t charVal = 0;
+    std::string strVal;
+    int32_t enumOrdinal = -1;
+};
+
+struct HirAnnotation {
+    SourceLoc loc;
+    TypeId annotationType = INVALID_TYPE_ID;
+    std::string name;
+    std::vector<HirAnnotationArg> args;
 };
 
 struct HirGlobalVar {
@@ -336,6 +382,7 @@ struct HirGlobalVar {
     std::string name;
     TypeId type = INVALID_TYPE_ID;
     std::unique_ptr<HirExpr> initExpr;
+    std::vector<HirAnnotation> annotations;
 };
 
 struct HirParam {
@@ -344,6 +391,7 @@ struct HirParam {
     std::string name;
     TypeId type = INVALID_TYPE_ID;
     ExternalParamMode externalMode = ExternalParamMode::Value;
+    std::vector<HirAnnotation> annotations;
 };
 
 struct HirFunction {
@@ -370,6 +418,7 @@ struct HirFunction {
     bool isClosureEntry = false;
     TypeId ownerStructType = INVALID_TYPE_ID;
     std::vector<HirCapture> captures;
+    std::vector<HirAnnotation> annotations;
     std::unique_ptr<HirExpr> body;
     uint32_t localCount = 0;
 };
@@ -389,6 +438,7 @@ struct HirModule {
     std::vector<HirFunction> functions;
     std::vector<HirSingleton> singletons;
     std::unordered_map<TypeId, std::vector<HirCapture>> localTypeCaptures;
+    std::unordered_map<TypeId, std::vector<HirAnnotation>> typeAnnotations;
 };
 
 } // namespace yk

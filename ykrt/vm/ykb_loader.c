@@ -291,7 +291,7 @@ static int validate_function(const YkVmFunction* fn, const YkVmModule* mod, char
         }
         case YK_OP_VCALL: {
             uint8_t argc = yk_insn_subop(insn);
-            if (a >= fn->reg_count || argc == 0u || (uint32_t)b + (uint32_t)argc + 1u > fn->reg_count || c >= mod->call_sig_count) {
+            if (a >= fn->reg_count || argc == 0u || (uint32_t)b + (uint32_t)argc + 2u > fn->reg_count || c >= mod->call_sig_count) {
                 snprintf(err, err_cap, "invalid bytecode: vcall operand out of range");
                 return 0;
             }
@@ -539,7 +539,8 @@ YkVmModule* ykvm_load_module(const uint8_t* data, size_t size, char* err_buf, si
         uint8_t kind = 0;
         uint32_t ro_count = 0;
         uint32_t iface_count = 0;
-        uint32_t vtable_count = 0;
+        uint8_t has_base_vt = 0;
+        uint32_t itable_count = 0;
         uint32_t sub_count = 0;
         uint32_t ev_count = 0;
         if (!read_u64(&r, &te->desc.type_id) || !read_u32(&r, &tname_len)) {
@@ -549,7 +550,7 @@ YkVmModule* ykvm_load_module(const uint8_t* data, size_t size, char* err_buf, si
         }
         te->owned_name = read_string(&r, tname_len);
         if (te->owned_name == NULL || !read_u8(&r, &kind) || !read_u32(&r, &te->desc.size) || !read_u32(&r, &te->desc.align) || !read_u32(&r, &te->desc.heap_size) || !read_u32(&r, &te->desc.heap_align) ||
-            !read_u32(&r, &te->elem_type_idx) || !read_u32(&r, &te->array_len) || !read_u32(&r, &te->field_count) || !read_u32(&r, &ro_count) || !read_u32(&r, &iface_count) || !read_u32(&r, &vtable_count) ||
+            !read_u32(&r, &te->elem_type_idx) || !read_u32(&r, &te->array_len) || !read_u32(&r, &te->field_count) || !read_u32(&r, &ro_count) || !read_u32(&r, &iface_count) || !read_u8(&r, &has_base_vt) || !read_u32(&r, &itable_count) ||
             !read_u32(&r, &te->desc.nullable_has_offset) || !read_u32(&r, &te->desc.elem_stride) || !read_u32(&r, &sub_count) || !read_u32(&r, &ev_count)) {
             snprintf(err_buf, err_cap, "invalid bytecode: truncated type metadata");
             ykvm_free_module(mod);
@@ -559,7 +560,9 @@ YkVmModule* ykvm_load_module(const uint8_t* data, size_t size, char* err_buf, si
         te->desc.kind = (YkTypeKind)kind;
         te->desc.ref_offset_count = ro_count;
         te->desc.interface_count = iface_count;
-        te->desc.vtable_count = vtable_count;
+        te->has_base_vtable = has_base_vt;
+        te->itable_count = itable_count;
+        te->desc.itable_count = itable_count;
         te->desc.sub_field_count = sub_count;
         te->desc.array_len = te->array_len;
         te->desc.enum_variant_count = ev_count;
@@ -620,24 +623,58 @@ YkVmModule* ykvm_load_module(const uint8_t* data, size_t size, char* err_buf, si
             }
             te->desc.interface_ids = te->interface_ids;
         }
-        if (vtable_count > 0) {
-            if (vtable_count > 100000u) {
-                ykvm_free_module(mod);
-                return NULL;
-            }
-            te->vtable = (YkVTableEntry*)calloc(vtable_count, sizeof(YkVTableEntry));
-            if (te->vtable == NULL) {
-                ykvm_free_module(mod);
-                return NULL;
-            }
-            for (uint32_t vi = 0; vi < vtable_count; ++vi) {
-                if (!read_u64(&r, &te->vtable[vi].slot_hash) || !read_u32(&r, &te->vtable[vi].vm_func_idx)) {
-                    snprintf(err_buf, err_cap, "invalid bytecode: truncated vtable entry");
+        if (has_base_vt != 0u) {
+            for (uint32_t bi = 0u; bi < YK_BASE_VTABLE_COUNT; ++bi) {
+                if (!read_u32(&r, &te->base_vtable[bi].vm_func_idx)) {
+                    snprintf(err_buf, err_cap, "invalid bytecode: truncated base vtable entry");
                     ykvm_free_module(mod);
                     return NULL;
                 }
             }
-            te->desc.vtable = te->vtable;
+            te->desc.base_vtable = te->base_vtable;
+        }
+        if (itable_count > 0u) {
+            if (itable_count > 100000u) {
+                ykvm_free_module(mod);
+                return NULL;
+            }
+            te->itable = (YkITableEntry*)calloc(itable_count, sizeof(YkITableEntry));
+            te->itable_methods = (YkVMethodEntry**)calloc(itable_count, sizeof(YkVMethodEntry*));
+            if (te->itable == NULL || te->itable_methods == NULL) {
+                ykvm_free_module(mod);
+                return NULL;
+            }
+            for (uint32_t ii = 0u; ii < itable_count; ++ii) {
+                uint64_t iid = 0u;
+                uint32_t mcount = 0u;
+                if (!read_u64(&r, &iid) || !read_u32(&r, &mcount)) {
+                    snprintf(err_buf, err_cap, "invalid bytecode: truncated itable header");
+                    ykvm_free_module(mod);
+                    return NULL;
+                }
+                if (mcount > 100000u) {
+                    ykvm_free_module(mod);
+                    return NULL;
+                }
+                te->itable[ii].iface_id = iid;
+                te->itable[ii].method_count = mcount;
+                if (mcount > 0u) {
+                    te->itable_methods[ii] = (YkVMethodEntry*)calloc(mcount, sizeof(YkVMethodEntry));
+                    if (te->itable_methods[ii] == NULL) {
+                        ykvm_free_module(mod);
+                        return NULL;
+                    }
+                    for (uint32_t mi = 0u; mi < mcount; ++mi) {
+                        if (!read_u32(&r, &te->itable_methods[ii][mi].vm_func_idx)) {
+                            snprintf(err_buf, err_cap, "invalid bytecode: truncated itable method entry");
+                            ykvm_free_module(mod);
+                            return NULL;
+                        }
+                    }
+                    te->itable[ii].methods = te->itable_methods[ii];
+                }
+            }
+            te->desc.itable = te->itable;
         }
         if (sub_count > 0) {
             if (sub_count > 100000u) {
@@ -1119,11 +1156,22 @@ YkVmModule* ykvm_load_module(const uint8_t* data, size_t size, char* err_buf, si
 
     for (uint32_t ti = 0; ti < mod->type_count; ++ti) {
         const YkVmTypeEntry* te = &mod->types[ti];
-        for (uint32_t vi = 0; vi < te->desc.vtable_count; ++vi) {
-            if (te->vtable[vi].vm_func_idx >= mod->func_count) {
-                snprintf(err_buf, err_cap, "invalid bytecode: vtable func index out of range");
-                ykvm_free_module(mod);
-                return NULL;
+        if (te->has_base_vtable != 0u) {
+            for (uint32_t bi = 0u; bi < YK_BASE_VTABLE_COUNT; ++bi) {
+                if (te->base_vtable[bi].vm_func_idx != UINT32_MAX && te->base_vtable[bi].vm_func_idx >= mod->func_count) {
+                    snprintf(err_buf, err_cap, "invalid bytecode: base vtable func index out of range");
+                    ykvm_free_module(mod);
+                    return NULL;
+                }
+            }
+        }
+        for (uint32_t ii = 0u; ii < te->itable_count; ++ii) {
+            for (uint32_t mi = 0u; mi < te->itable[ii].method_count; ++mi) {
+                if (te->itable_methods[ii][mi].vm_func_idx >= mod->func_count) {
+                    snprintf(err_buf, err_cap, "invalid bytecode: itable func index out of range");
+                    ykvm_free_module(mod);
+                    return NULL;
+                }
             }
         }
     }
@@ -1160,7 +1208,13 @@ void ykvm_free_module(YkVmModule* mod) {
             free(mod->types[i].fields);
             free(mod->types[i].ref_offsets);
             free(mod->types[i].interface_ids);
-            free(mod->types[i].vtable);
+            if (mod->types[i].itable_methods != NULL) {
+                for (uint32_t ii = 0u; ii < mod->types[i].itable_count; ++ii) {
+                    free(mod->types[i].itable_methods[ii]);
+                }
+                free(mod->types[i].itable_methods);
+            }
+            free(mod->types[i].itable);
             free(mod->types[i].sub_fields);
             free(mod->types[i].sub_field_type_indices);
             if (mod->types[i].enum_variant_storage != NULL) {

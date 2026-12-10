@@ -189,7 +189,7 @@ struct Vec2(var x: Float, var y: Float) {
 - **接口**：struct 可声明实现接口，但这些接口只能用作泛型约束；把 struct 值赋给接口类型的变量或参数，编译报错。struct 不能实现 `sealed interface` 或 `fun interface`。
 - **默认成员**：`equals` / `hashCode` / `toString` 覆盖**所有存储字段**（主构造中的 `val` / `var` 与类型体内声明的带幕后字段属性），按声明顺序逐个处理；`equals` 用各字段的 `==`（浮点字段遵循 IEEE，`NaN != NaN`）；`toString` 格式为 `Vec2(x=1.0, y=2.0)`，字符串字段不加引号（见 [3.6](#36-anyrefanyvalue-与装箱)）。可自行声明 `fun equals(other: Vec2): Boolean` 等覆盖。
 - `data struct`：额外生成 `copy` 与 `componentN`，二者只针对主构造参数，且主构造参数必须都是 `val` / `var`。
-- 允许无字段的空 `struct`（布局上占 1 字节）。不支持类委托 `by`；递归包含自身的 struct 编译报错。
+- 允许无字段的空 `struct`（布局上占 1 字节）。不支持类委托 `by` 与成员属性委托 `by`（`struct` 本身可作为委托对象供 `class` / `object` / 顶层 / 局部变量使用）；递归包含自身的 struct 编译报错。
 
 ### 4.4 `class`（引用类型）
 

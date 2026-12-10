@@ -28,6 +28,14 @@ private:
         bool isBoxed = false;
         uint32_t boxLocalId = INVALID_LIR_ID;
         TypeId boxClassType = INVALID_TYPE_ID;
+        bool isDelegated = false;
+        uint32_t delegateLocalId = INVALID_LIR_ID;
+        TypeId delegateType = INVALID_TYPE_ID;
+        uint32_t delegateGetFuncId = INVALID_LIR_ID;
+        uint32_t delegateSetFuncId = INVALID_LIR_ID;
+        bool delegateSetMutating = false;
+        uint32_t boxGetFuncId = INVALID_LIR_ID;
+        uint32_t boxSetFuncId = INVALID_LIR_ID;
     };
 
     struct CaptureOrigin {
@@ -62,6 +70,11 @@ private:
         bool initialized = false;
         bool checking = false;
         SourceLoc loc;
+        bool isDelegated = false;
+        TypeId delegateType = INVALID_TYPE_ID;
+        uint32_t getterFuncId = INVALID_LIR_ID;
+        uint32_t setterFuncId = INVALID_LIR_ID;
+        bool setterIsMutating = false;
     };
 
     struct EnumVariantMeta {
@@ -194,6 +207,9 @@ private:
         bool isInfix = false;
         bool isStructMethod = false;
         bool isClassMethod = false;
+        bool isExtension = false;
+        bool isMemberExtension = false;
+        TypeId receiverType = INVALID_TYPE_ID;
         bool isCtor = false;
         bool isSingletonInit = false;
         TypeId ownerStructType = INVALID_TYPE_ID;
@@ -224,8 +240,35 @@ private:
         uint32_t getterFuncId = INVALID_LIR_ID;
         uint32_t setterFuncId = INVALID_LIR_ID;
         const AstStructFieldDecl* astField = nullptr;
-        uint64_t slotHashGet = 0;
-        uint64_t slotHashSet = 0;
+        TypeId declaringInterface = INVALID_TYPE_ID;
+        uint32_t slotIdxGet = 0;
+        uint32_t slotIdxSet = 0;
+        bool hasDefaultGetter = false;
+        bool hasDefaultSetter = false;
+        uint32_t defaultGetterFuncId = INVALID_LIR_ID;
+        uint32_t defaultSetterFuncId = INVALID_LIR_ID;
+        bool isDelegated = false;
+        uint32_t delegateFieldIndex = INVALID_LIR_ID;
+        TypeId delegateType = INVALID_TYPE_ID;
+        uint32_t delegateGetFuncId = INVALID_LIR_ID;
+        uint32_t delegateSetFuncId = INVALID_LIR_ID;
+        bool delegateSetMutating = false;
+    };
+
+    struct ExtensionPropMeta {
+        std::string name;
+        SourceLoc loc;
+        std::string sourceFile;
+        AstVisibility visibility = AstVisibility::Internal;
+        AstVisibility setterVisibility = AstVisibility::Internal;
+        bool isVal = true;
+        TypeId ownerStructType = INVALID_TYPE_ID; // 非 INVALID 表示成员扩展属性
+        TypeId receiverType = INVALID_TYPE_ID;
+        TypeId propType = INVALID_TYPE_ID;
+        uint32_t getterFuncId = INVALID_LIR_ID;
+        uint32_t setterFuncId = INVALID_LIR_ID;
+        const AstGlobalVarDecl* astGlobal = nullptr;
+        const AstStructFieldDecl* astField = nullptr;
     };
 
     struct StructMeta {
@@ -262,6 +305,16 @@ private:
         std::vector<bool> primaryParamIsField;
         std::vector<HirCapture> captures;
         std::vector<CaptureOrigin> captureOrigins;
+        struct ClassDelegateInfo {
+            TypeId ifaceType = INVALID_TYPE_ID;
+            const AstExpr* expr = nullptr;
+            uint32_t fieldIndex = INVALID_LIR_ID;
+            SourceLoc loc;
+        };
+        std::vector<ClassDelegateInfo> classDelegates;
+        std::vector<TypeId> dslMarkers;
+        std::unordered_map<std::string, std::vector<uint32_t>> memberExtFuncs;
+        std::unordered_map<std::string, std::vector<ExtensionPropMeta>> memberExtProps;
     };
 
     struct InterfaceMethodSig {
@@ -270,8 +323,66 @@ private:
         TypeId declaringInterface = INVALID_TYPE_ID;
         std::vector<std::string> paramNames;
         std::vector<TypeId> paramTypes;
+        std::vector<const AstExpr*> paramDefaults;
         TypeId returnType = INVALID_TYPE_ID;
-        uint64_t slotHash = 0;
+        uint32_t slotIdx = 0;
+        bool isOverride = false;
+        bool isOperator = false;
+        bool isInfix = false;
+        bool hasDefault = false;
+        uint32_t defaultFuncId = INVALID_LIR_ID;
+        const AstFuncDecl* astDecl = nullptr;
+    };
+
+    struct AnnotationClassMeta {
+        TypeId typeId = INVALID_TYPE_ID;
+        std::string name;
+        std::string sourceFile;
+        bool isDslMarker = false;
+        const AstTypeDecl* astDecl = nullptr;
+        std::vector<std::string> paramNames;
+        std::vector<TypeId> paramTypes;
+        std::vector<const AstExpr*> paramDefaults;
+    };
+
+    struct TypeAliasInfo {
+        const AstTypeAliasDecl* decl = nullptr;
+        std::string sourceFile;
+        TypeId resolvedType = INVALID_TYPE_ID;
+        bool resolved = false;
+        bool resolving = false;
+    };
+
+    struct OperatorMatch {
+        bool found = false;
+        bool isVirtual = false;
+        bool isMemberExt = false;
+        size_t dispatchThisIdx = 0;
+        uint32_t funcId = INVALID_LIR_ID;
+        uint64_t ifaceHash = 0;
+        uint32_t slotIdx = 0;
+        TypeId returnType = INVALID_TYPE_ID;
+        bool isMutating = false;
+        std::vector<TypeId> paramTypes;
+        std::vector<std::string> paramNames;
+        std::vector<const AstExpr*> paramDefaults;
+    };
+
+    struct InterfaceSlotSpec {
+        enum class Kind : uint8_t {
+            Method,
+            PropGet,
+            PropSet
+        };
+        Kind kind = Kind::Method;
+        std::string name;
+        TypeId declaringInterface = INVALID_TYPE_ID;
+        std::vector<TypeId> paramTypes;
+        TypeId returnType = INVALID_TYPE_ID;
+        uint32_t slotIdx = 0;
+        bool hasDefault = false;
+        uint32_t defaultFuncId = INVALID_LIR_ID;
+        std::vector<uint32_t> inheritedDefaults;
     };
 
     struct InterfaceMeta {
@@ -288,12 +399,14 @@ private:
         std::vector<InterfaceMethodSig> abstractMethods;
         std::unordered_map<std::string, PropMeta> abstractProps;
         std::vector<std::string> propOrder;
+        std::vector<InterfaceSlotSpec> slots;
         std::unordered_map<std::string, TypeId> nestedTypes;
         std::vector<TypeId> sealedImplementors;
         bool hasOpenSubInterface = false;
         std::vector<TypeId> directSubInterfaces;
         std::vector<TypeId> directImplementors;
         std::vector<TypeId> transitiveSealedImplementors;
+        std::vector<TypeId> dslMarkers;
     };
 
     struct LocalFuncInfo {
@@ -363,6 +476,10 @@ private:
         bool isClass = false;
         bool isMutating = false;
         bool isCtorOrInit = false;
+        std::string typeLabel;
+        std::string funcLabel;
+        bool isReceiverLambda = false;
+        std::vector<TypeId> dslMarkers;
     };
 
     struct SamWrapperInfo {
@@ -418,7 +535,6 @@ private:
 
     TypeId resolveTypeName(const AstTypeName& tn, const std::string& file);
     TypeId lookupNamedType(const std::string& name) const;
-    static uint64_t computeVSlotHash(const std::string& ifaceMangleName, const std::string& name, const std::vector<TypeId>& paramTypes, const TypeTable& types);
     uint32_t parseAlignAnnotation(const std::vector<AstAnnotation>& anns, const std::string& file);
     void rejectAlignAnnotation(const std::vector<AstAnnotation>& anns, const std::string& file);
     void rejectInteropAnnotations(const std::vector<AstAnnotation>& anns, const std::string& file, bool allowNative = false, bool allowExternal = false, bool allowParamModes = false);
@@ -433,7 +549,34 @@ private:
     void registerTypeMembers(TypeId tid, HirModule& mod);
     void synthesizeTypeSpecialMembers(StructMeta& meta, HirModule& mod);
     void checkPropertyAccessors(StructMeta& meta, HirModule& mod);
+    void validateOperatorFunc(const FuncSig& sig, const std::string& file);
+    void validateInfixFunc(const FuncSig& sig, const std::string& file);
+    OperatorMatch lookupOperatorMethod(TypeId recvType, const std::string& opName, const std::vector<TypeId>& argTypes, bool allowMutating = false);
+    OperatorMatch lookupInfixMethod(TypeId recvType, const std::string& infixName, TypeId rhsType);
+    TypeId resolveTypeAlias(const std::string& name, const SourceLoc& useLoc, const std::string& file);
+    std::vector<HirAnnotation> checkAnnotations(const std::vector<AstAnnotation>& anns, const std::string& file, std::vector<TypeId>* outDslMarkers = nullptr);
+    std::vector<TypeId> collectDslMarkersForType(TypeId tid) const;
+    bool isReceiverBlockedByDslMarker(size_t targetThisIdx) const;
+    struct ExtPropMatch {
+        bool found = false;
+        bool isMemberExt = false;
+        size_t dispatchThisIdx = 0;
+        const ExtensionPropMeta* prop = nullptr;
+    };
+    struct ExtFuncMatch {
+        bool found = false;
+        bool isMemberExt = false;
+        size_t dispatchThisIdx = 0;
+        uint32_t funcId = INVALID_LIR_ID;
+    };
+    void checkExtensionPropBodies(HirModule& mod);
+    ExtPropMatch lookupExtensionProp(TypeId recvType, const std::string& propName, const SourceLoc& loc);
+    ExtFuncMatch resolveExtensionCall(TypeId recvType, const std::string& fnName, const std::vector<AstCallArgView>& args, const SourceLoc& loc);
     void validateTypeInterfaceOverrides(StructMeta& meta, HirModule& mod);
+    void resolveOneTypeDelegatedProperties(TypeId tid, bool preserveOuterState, HirModule& mod);
+    void resolveDelegatedMemberProperties(HirModule& mod);
+    void checkInterfaceDefaults(HirModule& mod);
+    bool resolvePropertyDelegate(TypeId delegateType, bool isVal, TypeId expectedPropType, SourceLoc loc, const std::string& file, uint32_t& outGetFn, uint32_t& outSetFn, bool& outSetMutating, TypeId& outPropType);
     void checkGlobal(const AstGlobalVarDecl& astGlobal, uint32_t globalId, const std::string& file, HirModule& mod);
     void checkFunction(uint32_t funcId, HirModule& mod);
     void checkTypePrimaryCtor(StructMeta& meta, HirModule& mod);
@@ -460,10 +603,11 @@ private:
 
     int matchOverload(const std::vector<uint32_t>& candidates, const std::vector<AstCallArgView>& callArgs, const std::vector<TypeId>* precheckedArgTypes, uint32_t& outMatchedId, std::vector<uint32_t>& outEvalOrderParamIdx,
                       const SourceLoc& callLoc, const std::string& funcDisplayName);
+    const InterfaceMethodSig* matchInterfaceMethodOverload(const std::vector<const InterfaceMethodSig*>& candidates, const std::vector<AstCallArgView>& callArgs, const SourceLoc& callLoc, const std::string& funcDisplayName);
     bool checkLiteralFitsType(const AstExpr& litExpr, TypeId targetType, uint64_t& outBits, std::string& outErr);
     int scoreLiteralSpecificity(const AstExpr& expr, TypeId candidateParamType) const;
     std::vector<HirCallArgInit> checkAndOrderCallArgs(const std::vector<AstCallArgView>& callArgs, const std::vector<TypeId>& paramTypes, const std::vector<std::string>& paramNames, const std::vector<const AstExpr*>& paramDefaults,
-                                                      bool isCallSiteExprs, const std::vector<ExternalParamMode>* externalParamModes = nullptr);
+                                                      size_t paramOffset, const std::vector<ExternalParamMode>* externalParamModes = nullptr);
     std::vector<AstCallArgView> buildCallArgViews(const std::vector<AstCallArg>& callArgs, const AstExpr* trailingLambda, const std::string& implicitLabel) const;
     bool canMatchLambdaOrFuncRef(const AstExpr& argAst, TypeId expectedType, int& outMatchScore) const;
     std::unique_ptr<HirExpr> cloneWithParamSubstitution(const AstExpr& defaultAst, TypeId expectedType, const std::vector<TypeId>& paramTypes, const std::vector<std::string>& paramNames);
@@ -514,9 +658,15 @@ private:
     std::vector<const AstGlobalVarDecl*> m_allGlobals;
     std::vector<const AstTypeDecl*> m_allTypes;
     std::vector<const AstFuncDecl*> m_allFuncs;
+    std::vector<const AstTypeAliasDecl*> m_allTypeAliases;
     std::vector<std::string> m_globalFiles;
     std::vector<std::string> m_typeFiles;
     std::vector<std::string> m_funcFiles;
+    std::vector<std::string> m_typeAliasFiles;
+    std::unordered_map<std::string, TypeAliasInfo> m_typeAliases;
+    std::unordered_map<std::string, AnnotationClassMeta> m_annotationClasses;
+    std::unordered_map<std::string, std::vector<uint32_t>> m_extFuncs;
+    std::unordered_map<std::string, std::vector<ExtensionPropMeta>> m_extProps;
 
     std::unordered_map<std::string, GlobalInfo> m_globals;
     std::unordered_map<std::string, ConstVal> m_constVals;

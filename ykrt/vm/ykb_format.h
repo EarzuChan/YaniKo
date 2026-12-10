@@ -16,7 +16,7 @@ extern "C" {
 #define YK_YKB_MAGIC_3 0x21u
 
 #define YK_YKB_FORMAT_MAJOR 0u
-#define YK_YKB_FORMAT_MINOR 9u
+#define YK_YKB_FORMAT_MINOR 10u
 
 typedef enum YkVmExtParamMode {
     YK_EXT_PARAM_VALUE = 0,

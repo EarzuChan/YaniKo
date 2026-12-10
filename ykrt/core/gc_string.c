@@ -55,19 +55,63 @@ static void str_vwrap_equals(YkSpace* space, void* args, void* ret) {
     }
 }
 
-static const YkVTableEntry g_yk_string_vtable[3] = {
-    {YK_VSLOT_TO_STRING, str_vwrap_to_string, UINT32_MAX, 0u},
-    {YK_VSLOT_HASH_CODE, str_vwrap_hash_code, UINT32_MAX, 0u},
-    {YK_VSLOT_EQUALS, str_vwrap_equals, UINT32_MAX, 0u},
+static void default_vwrap_to_string(YkSpace* space, void* args, void* ret) {
+    void* self = NULL;
+    if (args != NULL) {
+        memcpy(&self, args, sizeof(self));
+    }
+    YkString* out = yk_default_to_string(space, self);
+    if (ret != NULL) {
+        memcpy(ret, &out, sizeof(out));
+    }
+}
+
+static void default_vwrap_hash_code(YkSpace* space, void* args, void* ret) {
+    void* self = NULL;
+    if (args != NULL) {
+        memcpy(&self, args, sizeof(self));
+    }
+    int32_t h = yk_object_identity_hash(space, self);
+    if (ret != NULL) {
+        memcpy(ret, &h, sizeof(h));
+    }
+}
+
+static void default_vwrap_equals(YkSpace* space, void* args, void* ret) {
+    (void)space;
+    struct {
+        void* self;
+        void* other;
+    } a = {NULL, NULL};
+    if (args != NULL) {
+        memcpy(&a, args, sizeof(a));
+    }
+    uint8_t eq = (uint8_t)(a.self == a.other);
+    if (ret != NULL) {
+        memcpy(ret, &eq, sizeof(eq));
+    }
+}
+
+static const YkVMethodEntry g_yk_string_base_vtable[YK_BASE_VTABLE_COUNT] = {
+    {str_vwrap_to_string, UINT32_MAX, 0u},
+    {str_vwrap_hash_code, UINT32_MAX, 0u},
+    {str_vwrap_equals, UINT32_MAX, 0u},
 };
 
-static const YkTypeDesc g_yk_opaque_type_desc = {0ULL, "Opaque", YK_TYPE_UNIT, (uint32_t)sizeof(YkObjHeader), (uint32_t)sizeof(void*), 0u, NULL, 0u, 0u, 0u, NULL, 0u, NULL, NULL, 0u, NULL, 0u, 0u, 0u, NULL, 0u, NULL};
-static const YkTypeDesc g_yk_string_type_desc = {YK_STRING_TYPE_ID, "String", YK_TYPE_STRING, (uint32_t)sizeof(void*), (uint32_t)sizeof(void*), 0u, NULL, 0u, 0u, 0u, NULL, 3u, g_yk_string_vtable, NULL, 0u, NULL, 0u, 0u, 0u, NULL, 0u, NULL};
+static const YkVMethodEntry g_yk_closure_base_vtable[YK_BASE_VTABLE_COUNT] = {
+    {default_vwrap_to_string, UINT32_MAX, 0u},
+    {default_vwrap_hash_code, UINT32_MAX, 0u},
+    {default_vwrap_equals, UINT32_MAX, 0u},
+};
+
+static const YkTypeDesc g_yk_opaque_type_desc = {0ULL, "Opaque", YK_TYPE_UNIT, (uint32_t)sizeof(YkObjHeader), (uint32_t)sizeof(void*), 0u, NULL, 0u, 0u, 0u, NULL, NULL, 0u, NULL, NULL, 0u, NULL, 0u, 0u, 0u, NULL, 0u, NULL};
+static const YkTypeDesc g_yk_string_type_desc = {
+    YK_STRING_TYPE_ID, "String", YK_TYPE_STRING, (uint32_t)sizeof(void*), (uint32_t)sizeof(void*), 0u, NULL, 0u, 0u, 0u, NULL, g_yk_string_base_vtable, 0u, NULL, NULL, 0u, NULL, 0u, 0u, 0u, NULL, 0u, NULL};
 static const YkTypeDesc g_yk_native_wrapper_type_desc = {
-    0x594B5F4E41545752ULL, "NativeWrapper", YK_TYPE_NATIVE_WRAPPER, (uint32_t)sizeof(YkNativeWrapper), (uint32_t)sizeof(void*), 0u, NULL, 0u, 0u, 0u, NULL, 0u, NULL, NULL, 0u, NULL, 0u, 0u, 0u, NULL, 0u, NULL};
+    0x594B5F4E41545752ULL, "NativeWrapper", YK_TYPE_NATIVE_WRAPPER, (uint32_t)sizeof(YkNativeWrapper), (uint32_t)sizeof(void*), 0u, NULL, 0u, 0u, 0u, NULL, NULL, 0u, NULL, NULL, 0u, NULL, 0u, 0u, 0u, NULL, 0u, NULL};
 static const uint32_t g_yk_closure_ref_offsets[1] = {(uint32_t)offsetof(YkClosure, env)};
 static const YkTypeDesc g_yk_closure_type_desc = {
-    YK_CLOSURE_TYPE_ID, "<lambda>", YK_TYPE_CLOSURE, (uint32_t)sizeof(YkClosure), (uint32_t)sizeof(void*), 1u, g_yk_closure_ref_offsets, 0u, 0u, 0u, NULL, 0u, NULL, NULL, 0u, NULL, 0u, 0u, 0u, NULL, 0u, NULL};
+    YK_CLOSURE_TYPE_ID, "<lambda>", YK_TYPE_CLOSURE, (uint32_t)sizeof(YkClosure), (uint32_t)sizeof(void*), 1u, g_yk_closure_ref_offsets, 0u, 0u, 0u, NULL, g_yk_closure_base_vtable, 0u, NULL, NULL, 0u, NULL, 0u, 0u, 0u, NULL, 0u, NULL};
 
 static size_t align_up_size(size_t v, size_t align) {
     return (v + align - 1u) & ~(align - 1u);
@@ -796,28 +840,31 @@ void* yk_check_cast_nullable(YkSpace* space, void* obj, uint64_t target_type_id,
     return obj;
 }
 
-const YkVTableEntry* yk_vtable_lookup(const YkObjHeader* obj, uint64_t slot_hash) {
+const YkVMethodEntry* yk_itable_lookup(const YkObjHeader* obj, uint64_t iface_id, uint32_t slot_idx) {
     if (obj == NULL) {
         return NULL;
     }
     const YkTypeDesc* td = ykrt_obj_type_desc(obj);
-    if (td == NULL || td->vtable == NULL) {
+    if (td == NULL || td->itable == NULL) {
         return NULL;
     }
-    for (uint32_t i = 0u; i < td->vtable_count; ++i) {
-        if (td->vtable[i].slot_hash == slot_hash) {
-            return &td->vtable[i];
+    for (uint32_t i = 0u; i < td->itable_count; ++i) {
+        if (td->itable[i].iface_id == iface_id) {
+            if (slot_idx < td->itable[i].method_count && td->itable[i].methods != NULL) {
+                return &td->itable[i].methods[slot_idx];
+            }
+            return NULL;
         }
     }
     return NULL;
 }
 
-void yk_vcall(YkSpace* space, void* obj, uint64_t slot_hash, void* args, void* ret) {
+void yk_vcall(YkSpace* space, void* obj, uint64_t iface_id, uint32_t slot_idx, void* args, void* ret) {
     if (obj == NULL) {
         yk_panic(space, "missing virtual dispatch target");
     }
     const YkTypeDesc* td = ykrt_obj_type_desc((const YkObjHeader*)obj);
-    const YkVTableEntry* entry = yk_vtable_lookup((const YkObjHeader*)obj, slot_hash);
+    const YkVMethodEntry* entry = yk_itable_lookup((const YkObjHeader*)obj, iface_id, slot_idx);
     if (entry == NULL) {
         yk_panic(space, "missing virtual dispatch target");
     }
@@ -835,14 +882,14 @@ YkString* yk_any_to_string(YkSpace* space, void* obj) {
         return yk_string_new(space, "null", 4u);
     }
     const YkTypeDesc* td = ykrt_obj_type_desc((const YkObjHeader*)obj);
-    const YkVTableEntry* entry = yk_vtable_lookup((const YkObjHeader*)obj, YK_VSLOT_TO_STRING);
-    if (entry != NULL) {
+    if (td != NULL && td->base_vtable != NULL) {
+        const YkVMethodEntry* entry = &td->base_vtable[YK_BASE_VSLOT_TO_STRING];
         if (entry->aot_fn != NULL) {
             YkString* out = NULL;
             entry->aot_fn(space, &obj, &out);
             return out;
         }
-        if (entry->vm_func_idx != UINT32_MAX && td != NULL && td->vm_module != NULL) {
+        if (entry->vm_func_idx != UINT32_MAX && td->vm_module != NULL) {
             YkString* out = NULL;
             ykrt_call_vm_vmethod(space, td->vm_module, entry->vm_func_idx, &obj, &out);
             return out;
@@ -856,14 +903,14 @@ int32_t yk_any_hash_code(YkSpace* space, void* obj) {
         return 0;
     }
     const YkTypeDesc* td = ykrt_obj_type_desc((const YkObjHeader*)obj);
-    const YkVTableEntry* entry = yk_vtable_lookup((const YkObjHeader*)obj, YK_VSLOT_HASH_CODE);
-    if (entry != NULL) {
+    if (td != NULL && td->base_vtable != NULL) {
+        const YkVMethodEntry* entry = &td->base_vtable[YK_BASE_VSLOT_HASH_CODE];
         if (entry->aot_fn != NULL) {
             int32_t out = 0;
             entry->aot_fn(space, &obj, &out);
             return out;
         }
-        if (entry->vm_func_idx != UINT32_MAX && td != NULL && td->vm_module != NULL) {
+        if (entry->vm_func_idx != UINT32_MAX && td->vm_module != NULL) {
             int32_t out = 0;
             ykrt_call_vm_vmethod(space, td->vm_module, entry->vm_func_idx, &obj, &out);
             return out;
@@ -881,8 +928,8 @@ uint8_t yk_any_equals(YkSpace* space, void* a, void* b) {
     if (ta == NULL || tb == NULL || ta->type_id != tb->type_id) {
         return 0u;
     }
-    const YkVTableEntry* entry = yk_vtable_lookup((const YkObjHeader*)a, YK_VSLOT_EQUALS);
-    if (entry != NULL) {
+    if (ta->base_vtable != NULL) {
+        const YkVMethodEntry* entry = &ta->base_vtable[YK_BASE_VSLOT_EQUALS];
         struct {
             void* a;
             void* b;

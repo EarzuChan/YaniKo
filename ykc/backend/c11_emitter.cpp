@@ -632,7 +632,7 @@ C11EmitOutput emitC11(const LirModule& mod) {
         return "&ykc_td_" + std::to_string(tid);
     };
 
-    out << "static const YkTypeDesc ykc_td_ref_slot = { 0ULL, \"AnyRef\", YK_TYPE_ANYREF, (uint32_t)sizeof(void*), (uint32_t)_Alignof(void*), 0u, NULL, 0u, 0u, 0u, NULL, 0u, NULL, NULL, 0u, NULL, 0u, 0u, 0u, NULL, 0u, NULL };\n\n";
+    out << "static const YkTypeDesc ykc_td_ref_slot = { 0ULL, \"AnyRef\", YK_TYPE_ANYREF, (uint32_t)sizeof(void*), (uint32_t)_Alignof(void*), 0u, NULL, 0u, 0u, 0u, NULL, NULL, 0u, NULL, NULL, 0u, NULL, 0u, 0u, 0u, NULL, 0u, NULL };\n\n";
 
     for (TypeId tid : topoOrder) {
         if (!needsValueTd[tid]) {
@@ -711,21 +711,49 @@ C11EmitOutput emitC11(const LirModule& mod) {
         out << "static const YkTypeDesc ykc_td_" << tid << " = { "
             << "0x" << std::hex << ti.typeHash << std::dec << "ULL, "
             << "\"" << escapeCString(ti.name) << "\", " << rtKind << ", " << ti.size << "u, " << ti.align << "u, " << ti.refOffsets.size() << "u, " << (!ti.refOffsets.empty() ? ("ykc_val_refs_" + std::to_string(tid)) : "NULL") << ", "
-            << "0u, 0u, 0u, NULL, 0u, NULL, NULL, " << ti.subFields.size() << "u, " << (!ti.subFields.empty() ? ("ykc_val_subs_" + std::to_string(tid)) : "NULL") << ", " << ti.nullableHasOffset << "u, " << ti.elemStride << "u, "
+            << "0u, 0u, 0u, NULL, NULL, 0u, NULL, NULL, " << ti.subFields.size() << "u, " << (!ti.subFields.empty() ? ("ykc_val_subs_" + std::to_string(tid)) : "NULL") << ", " << ti.nullableHasOffset << "u, " << ti.elemStride << "u, "
             << ti.arrayLen << "u, " << elemTdExpr << ", " << (ti.kind == TypeKind::Enum && ti.isPayloadEnum ? ti.enumVariants.size() : 0u) << "u, "
             << (ti.kind == TypeKind::Enum && ti.isPayloadEnum && !ti.enumVariants.empty() ? ("ykc_ev_tbl_" + std::to_string(tid)) : "NULL") << " };\n\n";
     }
 
-    // 为所有引用类输出 YkTypeDesc（含虚表包装前置声明）
+    // 收集所有需要虚分派包装的函数并输出前置声明
+    std::vector<uint32_t> vwrapFuncOrder;
+    std::unordered_map<uint32_t, bool> vwrapFuncSeen;
+    auto markVWrapFunc = [&](uint32_t fid) {
+        if (fid != INVALID_LIR_ID && fid < mod.functions.size() && vwrapFuncSeen.emplace(fid, true).second) {
+            vwrapFuncOrder.push_back(fid);
+        }
+    };
+    for (TypeId tid = 1; tid < static_cast<TypeId>(allTypes.size()); ++tid) {
+        const TypeInfo& ti = mod.types.get(tid);
+        if (ti.kind != TypeKind::Class) {
+            continue;
+        }
+        if (ti.hasBaseVTable) {
+            for (uint32_t bi = 0; bi < 3u; ++bi) {
+                markVWrapFunc(ti.baseVTable[bi]);
+            }
+        }
+        for (const auto& iti : ti.itable) {
+            for (uint32_t fid : iti.methodFuncIds) {
+                markVWrapFunc(fid);
+            }
+        }
+    }
+    for (uint32_t fid : vwrapFuncOrder) {
+        out << "static void ykc_vwrap_fn_" << fid << "(YkSpace* ykc_sp, void* ykc_args, void* ykc_ret);\n";
+    }
+    if (!vwrapFuncOrder.empty()) {
+        out << "\n";
+    }
+
+    // 为所有引用类输出 YkTypeDesc（含固定 3 槽 base_vtable 与 itable）
     for (TypeId tid = 1; tid < static_cast<TypeId>(allTypes.size()); ++tid) {
         const TypeInfo& ti = mod.types.get(tid);
         if (ti.kind != TypeKind::Class) {
             continue;
         }
         std::string ctag = cClassTag(mod.types, tid);
-        for (size_t vi = 0; vi < ti.vtable.size(); ++vi) {
-            out << "static void ykc_vwrap_" << tid << "_" << vi << "(YkSpace* ykc_sp, void* ykc_args, void* ykc_ret);\n";
-        }
         if (!ti.heapRefOffsets.empty()) {
             out << "static const uint32_t ykc_cls_refs_" << tid << "[] = { ";
             for (size_t ri = 0; ri < ti.heapRefOffsets.size(); ++ri) {
@@ -758,11 +786,48 @@ C11EmitOutput emitC11(const LirModule& mod) {
             }
             out << " };\n";
         }
-        if (!ti.vtable.empty()) {
-            out << "static const YkVTableEntry ykc_cls_vt_" << tid << "[] = {\n";
-            for (size_t vi = 0; vi < ti.vtable.size(); ++vi) {
-                out << "    { 0x" << std::hex << ti.vtable[vi].slotHash << std::dec << "ULL, ykc_vwrap_" << tid << "_" << vi << ", UINT32_MAX, 0u }";
-                if (vi + 1 < ti.vtable.size()) {
+        if (ti.hasBaseVTable) {
+            out << "static const YkVMethodEntry ykc_cls_bvt_" << tid << "[YK_BASE_VTABLE_COUNT] = {\n";
+            for (uint32_t bi = 0; bi < 3u; ++bi) {
+                uint32_t fid = ti.baseVTable[bi];
+                if (fid != INVALID_LIR_ID && fid < mod.functions.size()) {
+                    out << "    { ykc_vwrap_fn_" << fid << ", UINT32_MAX, 0u }";
+                } else {
+                    out << "    { NULL, UINT32_MAX, 0u }";
+                }
+                if (bi + 1u < 3u) {
+                    out << ",";
+                }
+                out << "\n";
+            }
+            out << "};\n";
+        }
+        if (!ti.itable.empty()) {
+            for (size_t ii = 0; ii < ti.itable.size(); ++ii) {
+                const auto& iti = ti.itable[ii];
+                if (!iti.methodFuncIds.empty()) {
+                    out << "static const YkVMethodEntry ykc_cls_itm_" << tid << "_" << ii << "[] = {\n";
+                    for (size_t mi = 0; mi < iti.methodFuncIds.size(); ++mi) {
+                        uint32_t fid = iti.methodFuncIds[mi];
+                        if (fid != INVALID_LIR_ID && fid < mod.functions.size()) {
+                            out << "    { ykc_vwrap_fn_" << fid << ", UINT32_MAX, 0u }";
+                        } else {
+                            out << "    { NULL, UINT32_MAX, 0u }";
+                        }
+                        if (mi + 1 < iti.methodFuncIds.size()) {
+                            out << ",";
+                        }
+                        out << "\n";
+                    }
+                    out << "};\n";
+                }
+            }
+            out << "static const YkITableEntry ykc_cls_itable_" << tid << "[] = {\n";
+            for (size_t ii = 0; ii < ti.itable.size(); ++ii) {
+                const auto& iti = ti.itable[ii];
+                out << "    { 0x" << std::hex << iti.ifaceTypeHash << std::dec << "ULL, " << iti.methodFuncIds.size() << "u, 0u, " << (!iti.methodFuncIds.empty() ? ("ykc_cls_itm_" + std::to_string(tid) + "_" + std::to_string(ii)) : "NULL")
+                    << " }";
+                if (ii + 1 < ti.itable.size()) {
                     out << ",";
                 }
                 out << "\n";
@@ -775,8 +840,8 @@ C11EmitOutput emitC11(const LirModule& mod) {
             << "YK_TYPE_CLASS, "
             << "(uint32_t)sizeof(void*), "
             << "(uint32_t)_Alignof(void*), " << ti.heapRefOffsets.size() << "u, " << (!ti.heapRefOffsets.empty() ? ("ykc_cls_refs_" + std::to_string(tid)) : "NULL") << ", "
-            << "(uint32_t)sizeof(" << ctag << "), " << ti.heapAlign << "u, " << ti.interfaceTypeHashes.size() << "u, " << (!ti.interfaceTypeHashes.empty() ? ("ykc_cls_ifaces_" + std::to_string(tid)) : "NULL") << ", " << ti.vtable.size()
-            << "u, " << (!ti.vtable.empty() ? ("ykc_cls_vt_" + std::to_string(tid)) : "NULL") << ", "
+            << "(uint32_t)sizeof(" << ctag << "), " << ti.heapAlign << "u, " << ti.interfaceTypeHashes.size() << "u, " << (!ti.interfaceTypeHashes.empty() ? ("ykc_cls_ifaces_" + std::to_string(tid)) : "NULL") << ", "
+            << (ti.hasBaseVTable ? ("ykc_cls_bvt_" + std::to_string(tid)) : "NULL") << ", " << ti.itable.size() << "u, " << (!ti.itable.empty() ? ("ykc_cls_itable_" + std::to_string(tid)) : "NULL") << ", "
             << "NULL, " << ti.subFields.size() << "u, " << (!ti.subFields.empty() ? ("ykc_cls_subs_" + std::to_string(tid)) : "NULL") << ", "
             << "0u, 0u, 0u, NULL, 0u, NULL };\n\n";
     }
@@ -1460,10 +1525,10 @@ C11EmitOutput emitC11(const LirModule& mod) {
                     out << " };\n";
                     if (inst.dst != INVALID_LIR_ID) {
                         out << "        " << cTypeName(mod.types, inst.type) << " ykc_vr = {0};\n";
-                        out << "        yk_vcall(ykc_sp, (void*)" << localValExpr(inst.lhs) << ", 0x" << std::hex << inst.immU64 << std::dec << "ULL, &ykc_va, &ykc_vr);\n";
+                        out << "        yk_vcall(ykc_sp, (void*)" << localValExpr(inst.lhs) << ", 0x" << std::hex << inst.immU64 << std::dec << "ULL, " << inst.targetId << "u, &ykc_va, &ykc_vr);\n";
                         out << "        ykc_l" << inst.dst << " = ykc_vr;\n";
                     } else {
-                        out << "        yk_vcall(ykc_sp, (void*)" << localValExpr(inst.lhs) << ", 0x" << std::hex << inst.immU64 << std::dec << "ULL, &ykc_va, NULL);\n";
+                        out << "        yk_vcall(ykc_sp, (void*)" << localValExpr(inst.lhs) << ", 0x" << std::hex << inst.immU64 << std::dec << "ULL, " << inst.targetId << "u, &ykc_va, NULL);\n";
                     }
                     out << "    }\n";
                     break;
@@ -1855,47 +1920,40 @@ C11EmitOutput emitC11(const LirModule& mod) {
     }
 
     // 输出虚表包装函数体与单例初始化包装函数体
-    for (TypeId tid = 1; tid < static_cast<TypeId>(allTypes.size()); ++tid) {
-        const TypeInfo& ti = mod.types.get(tid);
-        if (ti.kind != TypeKind::Class) {
-            continue;
-        }
-        for (size_t vi = 0; vi < ti.vtable.size(); ++vi) {
-            uint32_t targetFi = ti.vtable[vi].funcId;
-            const auto& vfn = mod.functions[targetFi];
-            bool vVoid = (mod.types.get(vfn.returnType).kind == TypeKind::Unit || mod.types.get(vfn.returnType).kind == TypeKind::Nothing || mod.types.get(vfn.returnType).kind == TypeKind::Invalid);
-            out << "static void ykc_vwrap_" << tid << "_" << vi << "(YkSpace* ykc_sp, void* ykc_args, void* ykc_ret) {\n";
-            if (vfn.paramTypes.empty()) {
-                out << "    (void)ykc_args;\n";
-            } else {
-                out << "    typedef struct {\n";
-                for (size_t pi = 0; pi < vfn.paramTypes.size(); ++pi) {
-                    out << "        " << cTypeName(mod.types, vfn.paramTypes[pi]) << " p_" << pi << ";\n";
-                }
-                out << "    } YkcVwArgs_" << tid << "_" << vi << ";\n";
-                out << "    if (ykc_args == NULL) { yk_panic(ykc_sp, \"missing arguments\"); }\n";
-                out << "    YkcVwArgs_" << tid << "_" << vi << " ykc_wa;\n";
-                out << "    memcpy(&ykc_wa, ykc_args, sizeof(ykc_wa));\n";
-            }
-            if (vVoid) {
-                out << "    (void)ykc_ret;\n";
-                out << "    " << funcSymbols[targetFi] << "(ykc_sp";
-            } else {
-                out << "    " << cTypeName(mod.types, vfn.returnType) << " ykc_r = " << funcSymbols[targetFi] << "(ykc_sp";
-            }
+    for (uint32_t targetFi : vwrapFuncOrder) {
+        const auto& vfn = mod.functions[targetFi];
+        bool vVoid = (mod.types.get(vfn.returnType).kind == TypeKind::Unit || mod.types.get(vfn.returnType).kind == TypeKind::Nothing || mod.types.get(vfn.returnType).kind == TypeKind::Invalid);
+        out << "static void ykc_vwrap_fn_" << targetFi << "(YkSpace* ykc_sp, void* ykc_args, void* ykc_ret) {\n";
+        if (vfn.paramTypes.empty()) {
+            out << "    (void)ykc_args;\n";
+        } else {
+            out << "    typedef struct {\n";
             for (size_t pi = 0; pi < vfn.paramTypes.size(); ++pi) {
-                if (isCByPtrParam(mod.types, vfn, pi)) {
-                    out << ", &ykc_wa.p_" << pi;
-                } else {
-                    out << ", ykc_wa.p_" << pi;
-                }
+                out << "        " << cTypeName(mod.types, vfn.paramTypes[pi]) << " p_" << pi << ";\n";
             }
-            out << ");\n";
-            if (!vVoid) {
-                out << "    if (ykc_ret != NULL) { memcpy(ykc_ret, &ykc_r, sizeof(ykc_r)); }\n";
-            }
-            out << "}\n\n";
+            out << "    } YkcVwArgs_" << targetFi << ";\n";
+            out << "    if (ykc_args == NULL) { yk_panic(ykc_sp, \"missing arguments\"); }\n";
+            out << "    YkcVwArgs_" << targetFi << " ykc_wa;\n";
+            out << "    memcpy(&ykc_wa, ykc_args, sizeof(ykc_wa));\n";
         }
+        if (vVoid) {
+            out << "    (void)ykc_ret;\n";
+            out << "    " << funcSymbols[targetFi] << "(ykc_sp";
+        } else {
+            out << "    " << cTypeName(mod.types, vfn.returnType) << " ykc_r = " << funcSymbols[targetFi] << "(ykc_sp";
+        }
+        for (size_t pi = 0; pi < vfn.paramTypes.size(); ++pi) {
+            if (isCByPtrParam(mod.types, vfn, pi)) {
+                out << ", &ykc_wa.p_" << pi;
+            } else {
+                out << ", ykc_wa.p_" << pi;
+            }
+        }
+        out << ");\n";
+        if (!vVoid) {
+            out << "    if (ykc_ret != NULL) { memcpy(ykc_ret, &ykc_r, sizeof(ykc_r)); }\n";
+        }
+        out << "}\n\n";
     }
 
     for (size_t si = 0; si < mod.singletons.size(); ++si) {
