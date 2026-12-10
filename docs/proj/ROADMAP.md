@@ -103,7 +103,7 @@
 - 具名参数、默认参数、`vararg` 与展开 `*`、用户 `infix fun` 与标准库 `until`/`downTo`/`step`/`to`、带接收器的函数类型（`Scope.() -> T`）。
 - 顶层与类/接口内部成员扩展函数、扩展属性（支持双接收器作用域解析）；`annotation class` 声明与内置 `@DslMarker`。
 - `inline` / `noinline` / `crossinline` 与内联 Lambda 的非局部返回、`@PublishedApi`；`interface`（含默认方法）、类委托（`by`）、属性委托（`by`）、运算符重载（白名单见 LANG.md）。
-- 真泛型（值类型实参特化、引用类型实参共享，需要运行时 T 时自动特化，见 [B3-5](../adr/batch3/5：泛型值类型特化与引用类型共享.md)；前置为把虚分派改为编译期槽位下标与接口方法表；支持接口约束与 `AnyRef` / `AnyValue` 约束、`Box`、`toAny()`）及 `std/` 核心：`Result<T, E>`（与 `T?` 共用 `?.` / `?:` / `!!` / 后缀 `?`）、`Pair`、Kotlin 式集合（`List` / `MutableList` / `ArrayList`、`Map` / `MutableMap` / `HashMap`、`Set`，以及 `listOf` / `mutableListOf` / `mapOf` 等）、迭代器协议（`listOf` / `mapOf` / `setOf` / `mutableMapOf` 等按插入顺序遍历，`HashMap` / `HashSet` 顺序不保证）、作用域函数（`let` / `apply` / `also` / `run` / `with`）与 `use { }`；并由标准库泛型 `<T> fun print(x: T)` / `println(x: T)` 替代编译器前端 `TypeChecker::checkBuiltinPrint` 的按名字特判。
+- 真泛型（值类型实参特化、引用类型实参共享，需要运行时 T 时自动特化，见 [B3-5](../adr/batch3/5：泛型值类型特化与引用类型共享.md)；前置为把虚分派改为编译期槽位下标与接口方法表；支持接口约束与 `AnyRef` / `AnyValue` 约束、`Box`、`toAny()`）及 `std/` 核心：`Result<T, E>`（与 `T?` 共用 `?.` / `?:` / `!!` / 后缀 `?`）、`Pair`、Kotlin 式集合（`List` / `MutableList` / `ArrayList`、`Map` / `MutableMap` / `HashMap`、`Set`，以及 `listOf` / `mutableListOf` / `mapOf` 等；因 `T?? == T?` 扁平化，`Map` 须额外提供 `tryGet(k): Result<V, Unit>` 以区分“键不存在”与“键存在但值为 `null`”）、迭代器协议（`listOf` / `mapOf` / `setOf` / `mutableMapOf` 等按插入顺序遍历，`HashMap` / `HashSet` 顺序不保证）、作用域函数（`let` / `apply` / `also` / `run` / `with`）与 `use { }`；并由标准库泛型 `<T> fun print(x: T)` / `println(x: T)` 替代编译器前端 `TypeChecker::checkBuiltinPrint` 的按名字特判。
 - 基于 `yani.toml` 的多文件模块（依赖仅分默认私有与 `public = true` 透出公开签名，产物不合并打入依赖模块）、`namespace` / `import`、可见性检查与本地源码依赖联合编译；宿主按依赖拓扑序立马装载初始化，跨模块经按空间导入表链接（导入方生成同签名转接函数、导出方提供原生入口与参数帧封包、装载时校验契约指纹），AOT 与字节码模块可任意互相依赖（见 [B3-4](../adr/batch3/4：原生模块映像与空间导入表.md)、[B4-1](../adr/batch4/1：空间外部能力、描述符魔数与模块装载模型.md)）。
 
 验收：
@@ -184,43 +184,49 @@
 
 # 远期想法暂存中心（非正常里程碑内容，属于未来再说、仅供参考）
 
-## 原生 COM / C++ 虚表互操作语法糖
-
-在 `@External` 基础上直接支持声明 `@ComInterface("IID-...")`，编译器自动按 `IUnknown` 虚表布局生成方法调用与引用计数包装，方便免 C++ 胶水直调 Win32 COM / DirectX / WebView2 接口。
-
-## 语言级异步或协程支持
+## 语言功能：语言级异步或协程支持
 
 评估是在编译器中支持轻量无栈 `suspend` 状态机变换（或通过插件机制实现），还是在 `ykrt` 中集成基于 Windows Fiber 的有栈协程，简化复杂异步 IO 串行写法。
 
-## 内置超轻量 C 编译器免 MSVC 出包
+## 语言功能：原生 COM / C++ 虚表互操作语法糖
+
+在 `@External` 基础上直接支持声明 `@ComInterface("IID-...")`，编译器自动按 `IUnknown` 虚表布局生成方法调用与引用计数包装，方便免 C++ 胶水直调 Win32 COM / DirectX / WebView2 接口。
+
+## 体验增强：内置超轻量 C 编译器免 MSVC 出包
 
 在 `yani` 发行版中可选捆绑 Clang/LLD 精简版或 TinyCC（开发快编），让未安装 Visual Studio Build Tools 的机器也能完成 AOT 构建。换用的工具链仍须产出满足 `.ykn` 约束的映像（PE 格式、带展开表、无系统导入，见 [B3-6](../adr/batch3/6：模块装载接口与映像去CRT.md)），选型时据此筛选。
 
-## 宿主壳 + 模块单文件分发
+## 体验增强：宿主壳 + 模块单文件分发
 
-把用户的 `.ykn` 模块映像嵌入通用宿主壳 `yani-host` 的 exe 资源、启动时从字节装载，得到一个可直接分发的程序，用于不依赖外部引擎的小工具场景（产物仍是“宿主 + 模块”，不是 YaniKo 直接产出 `.exe`）。
+把用户的 `.ykn` 模块映像嵌入通用宿主壳 `yani-host` 的 exe 资源、启动时从字节装载，得到一个可直接分发的程序，用于不依赖外部引擎的小工具场景（产物仍是“宿主 + 模块”，非 YaniKo 直接产出 `.exe`）。
 
-## `yani link` 统一值类型泛型实例
+## 体验增强：`yani link` 统一值类型泛型实例
 
 引用类型实参的规范实例已由定义方模块导出共享（见 [B3-5](../adr/batch3/5：泛型值类型特化与引用类型共享.md)），含值类型实参的实例仍由各使用方模块各生成一份。可在发布打包时由 `yani` 统一生成这些实例并去重，压缩发布体积。
 
-## `yani fmt` 代码格式化
+## 体验增强：引用泛型函数 `is T` 改用按需隐式 `YkTypeDesc*` 参数
+
+[B3-5](../adr/batch3/5：泛型值类型特化与引用类型共享.md) 当前规定泛型体用到 `is T` / `as T` 时对引用类型实参向上传染特化，若深层跨模块调用链仅底层用到 `is T`，会导致整条链按实参克隆代码并削弱引用共享与跨模块封装。可评估对**泛型函数**改用按需隐式追加 `const YkTypeDesc*` 参数透传（不克隆代码，仅在函数引用绑定时生成小 thunk；泛型类成员上的 `is T` 仍可保留特化），对用户源码和语言体验完全无感。
+
+由于涉及跨模块底层调用 ABI，须在 M6 定稿 `.yklib` 二进制契约之前决定是否采用。
+
+## 体验增强：`yani fmt` 代码格式化
 
 按 LANG.md 码风自动格式化 `.yk` 源码。
 
-## 编译器自举
+## 语言功能：编译器自举
 
 哪天标准库丰富且闲来无事时，用 YaniKo 重写一版编译器前端做终极压力验证（笑）。启动前需新立 ADR 废弃 [B1-4](../adr/batch1/4：编译器与运行时用C++开发且面向嵌入.md) 的“不自举”决定。
 
-## 空间间消息传递
+## 语言功能：空间间消息传递
 
 在标准库中基于宿主 API 提供跨空间投递消息的设施（类似 Dart isolate / Web Worker），仍只传可深拷贝的值、不共享对象。是否要做、“可发送类型”如何约束，届时再定。
 
-## 系统级安装共享运行时
+## 体验增强：系统级安装共享运行时
 
 类似 .NET 的全局安装 ykrt。当前不支持（理由见 [B1-9](../adr/batch1/9：组件分层、空间与部署形态.md)），仅在出现大量独立 YaniKo 应用需要共用运行时时再评估。
 
-## 宿主对象的构建与转换
+## 语言功能：宿主对象的构建与转换
 
 宿主（如 UI 框架）不直接把 C++ 对象交给 YaniKo，而是按 YaniKo 的规则构建出 YaniKo 认识的对象。**必须专题设计**，届时至少要讨论：
 
