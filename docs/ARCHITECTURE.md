@@ -5,17 +5,17 @@ YaniKo（源文件后缀 `.yk`，命令行工具 `yani`）是一门面向 Window
 - **宿主（Host）** = 一个原生程序（如 D3D11 声明式 UI 引擎，或 `yani` 自带的壳）+ 进程内一份 `ykrt` 运行时代码。
 - **空间（Space）**：运行时状态的单位。一个空间有自己的 GC 堆、顶层变量与 `object` 单例、已加载模块表；一个进程可以有多个空间。空间只是宿主层面的概念，YaniKo 代码感知不到。
 - **开发期**：宿主把源码编译为字节码（`.ykb`）解释执行，支持毫秒级热替换。
-- **发布期**：YaniKo 代码转译为 C11，经 MSVC 编译为标准 COFF 静态库 `.lib`（装在 `.yklib` 里），由宿主在构建时静态链接，运行时注册。YaniKo 不产出独立的 `.exe` / `.dll`。
+- **发布期**：YaniKo 代码转译为 C11，经 MSVC 编译链接为原生模块映像 `.ykn`（dll 格式，不含运行时，只能由 ykrt 装载；可装进 `.yklib` 分发），由宿主在运行时从文件或内存字节装进空间（M3 起，此前为宿主构建时静态链接的 `.lib`）。YaniKo 不产出独立的 `.exe`，`.ykn` 也不是供任意程序调用的普通 dll。
 
-两种形态可在同一宿主进程内混跑（如核心库用 AOT、业务代码跑解释器）。语言本身的语法与语义见 [LANG.md](./LANG.md)；分层与部署形态的取舍见 [B1-9：组件分层、空间与部署形态](./adr/batch1/9：组件分层、空间与部署形态.md)。
+两种形态可在同一宿主进程内混跑（如核心库用 AOT、业务代码跑解释器），模块之间不论形态都可互相依赖（M4 起）。语言本身的语法与语义见 [LANG.md](./LANG.md)；分层与部署形态的取舍见 [B1-9：组件分层、空间与部署形态](./adr/batch1/9：组件分层、空间与部署形态.md)，模块映像与跨模块链接见 [B3-4：原生模块映像与空间导入表](./adr/batch3/4：原生模块映像与空间导入表.md)。
 
 ## 组件
 
 | 目录 | 职责 | 对外头文件 |
 | --- | --- | --- |
-| `ykrt/core/` | 运行时核心（C11）：空间（`space.c`）、非移动标记-清除 GC 与 `YkString` / `YkTypeDesc` 动态分派及空间级单例槽（`gc_string.c`、`space.c`）、Dragon4 统一数值格式化（`format.c`）、模块注册、`@Native` 按空间表与外部帧计数、`panic` 源码栈回卷、原生栈安全余量探测与 `panic_hook`。纯 AOT 宿主只需要它 | `runtime.h`、`aot.h`（供生成 C11/VM 使用）、`bind.hpp`（C++ 便利绑定） |
+| `ykrt/core/` | 运行时核心（C11）：空间（`space.c`）、非移动标记-清除 GC 与 `YkString` / `YkTypeDesc` 动态分派及空间级单例槽（`gc_string.c`、`space.c`）、Dragon4 统一数值格式化（`format.c`）、模块注册（M3 起改为 `.ykn` 模块映像装载器，M4 起加按空间导入表绑定）、`@Native` 按空间表与外部帧计数、`panic` 源码栈回卷、原生栈安全余量探测与 `panic_hook`。纯 AOT 宿主只需要它 | `runtime.h`、`aot.h`（供生成 C11/VM 使用）、`bind.hpp`（C++ 便利绑定） |
 | `ykrt/vm/` | 字节码层（C11）：`.ykb` 加载与校验（`ykb_loader.c`）、非移动块帧栈非递归寄存器解释器与 VM 根扫描回调（`vm.c`）；后续扩展热替换机制与 `@Extern` 蹦床池。通过 `yk_vm_install` 向 core 注册，不链接时 core 照常工作 | `runtime.h`（同一头文件，`yk_vm_install` 可选） |
-| `ykc/` | 编译器（C++20）：基础类型布局（`common/`）、词法/语法/Typed HIR 检查与内置 `Prelude` 合并（`frontend/`）、共用 CFG LIR 降级（`lowering/`）、符号编码 + `.ykb` + C11 生成（`backend/`）；后续扩展 Typed HIR 插件宿主、内联、单态化 | `compiler.h`（后续 M5 补 `plugin.h`） |
+| `ykc/` | 编译器（C++20）：基础类型布局（`common/`）、词法/语法/Typed HIR 检查与内置 `Prelude` 合并（`frontend/`）、共用 CFG LIR 降级（`lowering/`）、符号编码 + `.ykb` + C11 生成（`backend/`）；后续扩展 Typed HIR 插件宿主、内联、泛型实例化（值类型特化、引用类型共享，见 [B3-5](./adr/batch3/5：泛型值类型特化与引用类型共享.md)） | `compiler.h`（后续 M5 补 `plugin.h`） |
 | `ykdev/`（M6） | 开发期热更新编排（C++20）：可选的文件监视、后台调用 ykc 重编译、判定能否热替换、诊断报告，并在安全点调用 ykrt 完成替换 | `dev.h`（M6） |
 | `std/` | 核心预置库与标准库（`.yk` 源码）：M1 起含内置合并的 `std/prelude/Prelude.yk`；后续 M4 补全集合、`Result<T, E>` 等完整标准库 | — |
 | `cli/` | `yani.exe`（`main.cpp` + `msvc_toolchain.cpp`，含 `ykc` + `ykrt_vm` + `ykrt_core`；`run` / `build` 与 MSVC 定位）、`yani-host.exe`（`host_main.c` 最小 `.ykb` 壳）与 `yani_host_main.obj`（纯 AOT 最小入口） | — |
@@ -31,15 +31,15 @@ flowchart LR
     YKLIB_IN[".yklib 依赖契约包"] --> HIR["Typed HIR"]
     FE --> HIR
     PLUGIN["外部编译器插件\n(.dll 或宿主内存 Pass)"] <--> HIR
-    HIR --> MONO["内联 + 泛型全单态化"]
+    HIR --> MONO["内联 + 泛型实例化\n(值类型特化 / 引用类型共享)"]
     MONO --> BC["字节码 (.ykb)"]
     MONO --> C11["生成 C11 源码"]
-    C11 --> MSVC["MSVC cl.exe"]
-    MSVC --> YKLIB_OUT[".yklib\n(契约 + 每架构一份 .lib)"]
-    YKLIB_OUT -->|"构建时静态链接"| HOST
+    C11 --> MSVC["MSVC cl.exe + link.exe"]
+    MSVC --> YKN["模块映像 (.ykn)\n每架构一份，可装进 .yklib"]
+    YKN -->|"运行时装载（文件 / 字节）"| HOST
     BC -->|"运行时加载 / 热替换"| HOST
     subgraph HOST["宿主进程（一份 ykrt 代码）"]
-        S1["空间 A：堆 + 顶层状态 + 模块表"]
+        S1["空间 A：堆 + 顶层状态 + 模块表 + 导入表"]
         S2["空间 B ..."]
     end
 ```
@@ -49,8 +49,8 @@ flowchart LR
 | 形态 | 链接的组件 | 用途 |
 | --- | --- | --- |
 | `yani.exe` | ykc + ykdev + ykrt-core + ykrt-vm | 开发者日常运行、构建、热更新 |
-| `yani-host.exe` | ykrt-core + ykrt-vm | 运行 `.ykb`；与 AOT 模块链接后作测试程序或小工具 |
-| 嵌入宿主·纯 AOT 发布版 | ykrt-core + AOT 模块 | 最轻的发布形态 |
+| `yani-host.exe` | ykrt-core + ykrt-vm | 运行 `.ykb`；装载 `.ykn`（M3 起，此前为与 AOT 模块链接）后作测试程序或小工具 |
+| 嵌入宿主·纯 AOT 发布版 | ykrt-core + `.ykn` 模块映像 | 最轻的发布形态；映像放在应用目录，或嵌入宿主 exe 资源从字节装载 |
 | 嵌入宿主·插件脚本 | ykrt-core + ykrt-vm（插件以源码交付时再加 ykc） | 宿主把 YaniKode 当插件脚本加载 |
 | 嵌入宿主·开发版 | ykrt-core + ykrt-vm + ykc + ykdev | 宿主内热更新 |
 | `ykrt.dll` / `ykc.dll` | 同上组件的动态库形态 | 给 C#、Rust 等非 C++ 宿主或 LSP 等工具使用 |
@@ -59,15 +59,16 @@ flowchart LR
 
 ## 系统级硬约束
 
-1. **平台与构建基线**：仅支持 Windows（x64、ARM64）。编译器、ykdev 用 C++20，运行时用 C11，通过 CMake 构建；AOT 后端调用宿主环境的 MSVC（`cl.exe`）。
+1. **平台与构建基线**：仅支持 Windows（x64、ARM64）。编译器、ykdev 用 C++20，运行时用 C11，通过 CMake 构建；AOT 后端调用宿主环境的 MSVC（`cl.exe` 与 `link.exe`）。
 2. **对外纯 C ABI**：`include/yaniko/` 下的头文件只暴露 C11 类型与函数；任何 C++ 异常不得穿越该边界。
 3. **一份运行时代码，多个空间**：
-   - 一个宿主进程只有一份 ykrt 代码（静态嵌入或 `ykrt.dll` 二选一）；AOT 模块的 `.lib` 只引用 ykrt 符号，不自带运行时副本。
-   - AOT 模块在进程内注册一次（`yk_register_module`，注册的是代码）；每个空间加载该模块时，各自分配并初始化一份顶层变量与 `object` 单例。AOT 代码通过线程局部的“当前空间”指针访问这些状态，不生成 C 全局变量。
+   - 一个宿主进程只有一份 ykrt 代码（静态嵌入或 `ykrt.dll` 二选一）。AOT 模块映像 `.ykn` 不含运行时副本，只经装载时传入的运行时函数表调用 ykrt，也不导入任何系统函数（M3 起取代静态 `.lib`，见 [B3-4](./adr/batch3/4：原生模块映像与空间导入表.md)）。
+   - 每个映像在进程内只映射一次，代码只读、所有空间共用；每个空间装载该模块时，各自分配并初始化一份顶层变量、`object` 单例与导入表。AOT 代码一律经显式传入的 `YkSpace*` 访问这些状态，不生成 C 全局变量，也不读线程局部变量。
+   - 映像可在安全点装入正在运行的空间，但不能替换或卸载；所有用到它的空间销毁后才释放。
    - 一个空间同一时刻只能被一个线程使用；不同空间可在不同线程上并行。对象不能跨空间传递，宿主只能在空间之间拷贝值。
 4. **core 与 vm 可分离**：ykrt-core 不得直接引用 ykrt-vm 的符号；vm 通过 core 提供的注册接口挂入（解释器栈的根扫描、闭包进入解释器的蹦床等）。
-5. **双模 ABI 同一性**：解释器与 AOT 代码共享完全一致的 C 内存布局、Shadow Stack GC 堆与 `YkClosure` 函数闭包头，可在同一空间内互相调用，禁止为任一执行模式单独设计对象内存表示（详见 [B1-1：双模同构与转译C实现AOT](./adr/batch1/1：双模同构与转译C实现AOT.md)）。
-6. **依赖方向与热替换**：AOT 模块只能依赖 AOT 模块；字节码模块可依赖 AOT 模块。AOT 代码调用字节码代码只能通过闭包。只有字节码模块支持热替换，且只能在**安全点**执行：目标空间的调用栈上没有任何 YaniKo 帧（通常由宿主在消息循环空闲或帧间调用）。
+5. **双模 ABI 同一性**：解释器与 AOT 代码共享完全一致的 C 内存布局、Shadow Stack GC 堆与 `YkClosure` 函数闭包头，可在同一空间内互相调用，禁止为任一执行模式单独设计对象内存表示（详见 [B1-1：双模同构与转译C实现AOT](./adr/batch1/1：双模同构与转译C实现AOT.md)）。类型身份只认 `TypeId`：同一类型在不同模块映像中可能各有一份 `YkTypeDesc`，不得比较描述符指针。
+6. **跨模块链接与热替换**：跨模块调用一律经调用方模块在该空间中的导入表，由空间在装载时按名字与契约指纹回填；调用点不区分对方是 AOT 还是字节码（AOT 调字节码经导入方生成的同签名转接函数进入 VM 蹦床），因此模块不论形态都可互相依赖（M4 起，见 [B3-4](./adr/batch3/4：原生模块映像与空间导入表.md)）。只有字节码模块支持热替换，且只能在**安全点**执行：目标空间的调用栈上没有任何 YaniKo 帧（通常由宿主在消息循环空闲或帧间调用）。
 7. **错误处理与非局部跳转**：语言层不提供 `try/catch`。可恢复错误通过 `Result<T, E>` 或 `T?` 传播；不可恢复错误触发 `panic`。`panic` 的回卷只允许穿越 YaniKo 自身的栈帧（字节码与 AOT 生成的 C 帧），**严禁穿越外部原生帧**（`@Native` / `@Extern` 调用、Win32 回调）；无法合法回卷时直接终止进程（语义见 [LANG.md](./LANG.md)，取舍见 [B1-6：语言特性与错误处理边界](./adr/batch1/6：语言特性与错误处理边界.md)）。
 8. **领域解耦**：`ykc` 与 `ykrt` 严禁硬编码任何特定上层框架（如特定声明式 UI 框架）的专属注解或运行时数据结构；领域级编译增强一律通过 `include/yaniko/plugin.h` 挂载 Typed HIR 插件完成（详见 [B1-5：开放Typed-HIR编译器插件接口](./adr/batch1/5：开放Typed-HIR编译器插件接口.md)）。
 9. **CLI 非交互原则**：`yani` 所有子命令必须支持通过命令行参数或 `yani.toml` 一次性提供完整输入，禁止在缺省参数时阻塞等待终端人工交互输入。
@@ -76,7 +77,7 @@ flowchart LR
 
 | 层 | 位置 | 职责 |
 | --- | --- | --- |
-| 替换机制 | ykrt-vm | 在安全点原子替换字节码模块的函数，已有闭包自动路由到新实现 |
+| 替换机制 | ykrt-vm | 在安全点原子替换字节码模块的函数，已有闭包与经导入表调用它的 AOT 代码自动路由到新实现 |
 | 编排 | ykdev | 后台线程调用 ykc 重编译；对比新旧类型信息判定能否热替换；宿主主线程每帧调用 `yk_dev_poll()`，在安全点应用结果 |
 | 文件监视 | ykdev（可选） | 自带监视，或接收宿主送入的“文件已变化”通知；`yani run --watch` 直接使用 ykdev |
 
@@ -87,18 +88,18 @@ flowchart LR
 模块（Module）是编译、分发与 `internal` 可见性的单位：一个 `yani.toml` 对应一个模块，声明模块名、目标架构、依赖项与挂载的编译器插件。模块内的命名空间（`namespace`）只负责命名，规则见 [LANG.md](./LANG.md)。第三方库支持两种引入形态（详见 [B1-7：模块契约与yklib依赖分发](./adr/batch1/7：模块契约与yklib依赖分发.md)）：
 
 - **源码依赖**：直接引用含 `yani.toml` 的本地目录参与联合编译。
-- **预编译契约包（`.yklib`）**：内含模块契约（导出符号、版本与链接要求）、供下游单态化与内联的 Typed HIR、非泛型代码的 `.ykb` 字节码，以及每个目标架构一份 `.lib`。
+- **预编译契约包（`.yklib`）**：内含模块契约（导出符号、版本、契约指纹与所需系统 DLL）、供下游实例化泛型与内联的 Typed HIR、非泛型代码与引用类型规范实例的 `.ykb` 字节码，以及每个目标架构一份 `.ykn` 模块映像。
 
-`.ykb` 文件头带格式版本号：同一大版本内向后兼容，大版本不同拒绝加载。ykrt-vm 加载 `.ykb` 时做结构校验，防止损坏文件导致崩溃（这不是安全沙箱）。
+`.ykb` 文件头带格式版本号：同一大版本内向后兼容，大版本不同拒绝加载。ykrt-vm 加载 `.ykb` 时做结构校验，防止损坏文件导致崩溃（这不是安全沙箱）。装载 `.ykn` 时校验 ykrt ABI 版本与各导入项的契约指纹，不匹配即拒绝装载（见 [B3-4](./adr/batch3/4：原生模块映像与空间导入表.md)）。
 
 ## 原生互操作
 
 YaniKo 与原生代码有两条通道，取舍见 [B1-8：原生互操作分层](./adr/batch1/8：原生互操作分层.md)：
 
 - **`@Native`（宿主注册函数）**：宿主通过 `runtime.h` 按名字为空间注册原生函数，统一调用约定为 `void fn(YkSpace*, void* args, void* ret)`，`args` / `ret` 按 YaniKo 声明的签名以 C 布局排列。解释器与 AOT 都不需要平台相关的调用桩。
-- **`@Extern`（直接调用 C/Win32 DLL 导出）**：AOT 直接生成 C 声明并链接导入库；解释器由 ykrt-vm 用纯 C 的固定形状函数指针调用实现，回调通过预编译的蹦床池实现。
+- **`@Extern`（直接调用 C/Win32 DLL 导出）**：AOT 经模块的外部函数槽调用，目标由 ykrt 装载模块时用 `LoadLibrary` / `GetProcAddress` 解析填入（映像本身不导入系统 DLL）；解释器由 ykrt-vm 用纯 C 的固定形状函数指针调用实现，回调通过预编译的蹦床池实现。
 
-**能力按空间划分**：宿主为每个空间决定注册哪些 `@Native` 函数、是否允许 `@Extern`。`yani.exe` / `yani-host.exe` 全部开放；嵌入宿主可让插件空间只用 `@Native`。YaniKo 不提供安全沙箱，加载的代码须为受信任代码。
+**能力按空间划分**：宿主为每个空间决定注册哪些 `@Native` 函数、是否允许 `@Extern`（不允许时，含 `@Extern` 的模块拒绝装载）。`yani.exe` / `yani-host.exe` 全部开放；嵌入宿主可让插件空间只用 `@Native`。YaniKo 不提供安全沙箱，加载的代码须为受信任代码。
 
 ## 注解的两类
 

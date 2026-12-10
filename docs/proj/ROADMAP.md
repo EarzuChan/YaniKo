@@ -73,20 +73,22 @@
 
 ---
 
-## M3：`@Extern` 直接调用 C/Win32
+## M3：原生模块映像与 `@Extern` 直接调用 C/Win32
 
-目标：不写 C++ 胶水即可从 YaniKo 直接调用系统 DLL 导出函数，并接收原生回调。
+目标：AOT 产物改为运行时可从文件或字节装载的原生模块映像；不写 C++ 胶水即可从 YaniKo 直接调用系统 DLL 导出函数，并接收原生回调。
 
 范围：
 
-- `@Extern` 声明：AOT 生成 C 声明并在 `.yklib` 契约中记录所需导入库；解释器由 ykrt-vm 以纯 C 固定形状函数指针调用（x64 / ARM64 各自的参数规则）。
+- 原生模块映像 `.ykn`（见 [B3-4](../adr/batch3/4：原生模块映像与空间导入表.md)）：`link.exe` 产出无系统导入、无 CRT 初始化的 dll 格式映像，唯一导出 `yk_get_module_desc` 并经运行时函数表调用 ykrt；ykrt-core 自带装载器（文件 / 字节两种来源，基址重定位、页属性、x64 / ARM64 展开表注册），开发期可改走 `LoadLibrary` 以便调试；移除静态 `.lib` 与 `yk_register_module`，`yani build` 产出 `.ykn`，`yani run --aot` 与 `yani-host` 直接装载映像。
+- `@Extern` 声明：AOT 经模块的外部函数槽调用（ykrt 装载模块时解析目标并填入），`.yklib` 契约记录所需 DLL；解释器由 ykrt-vm 以纯 C 固定形状函数指针调用（x64 / ARM64 各自的参数规则）。
 - 支持标量、指针、`struct` 指针、小 `struct` 按值传递；`@Align` 布局控制。
 - 原生回调：AOT 直接生成 C 函数；解释器使用 ykrt-vm 预编译的蹦床池。
 - W 系 API 字符串自动转码（`wstr` 参数标记，调用期生成临时 UTF-16 缓冲）。
-- 按空间开关 `@Extern`（插件空间可只开放 `@Native`）。
+- 按空间开关 `@Extern`（插件空间可只开放 `@Native`；不允许时，含 `@Extern` 的模块拒绝装载）。
 
 验收：
 
+- 同一 `.ykn` 从文件与从字节装载行为一致，全部双模用例通过；`panic` 回卷可穿过自装载的代码；多个空间共用同一映像且各自状态隔离；只链 `ykrt_core` 的纯 AOT 测试改为装载映像后继续通过；ARM64 映像交叉产出通过（实机验证待设备）。
 - 双模下通过 `@Extern` 调用 `user32` / `kernel32` 函数并拿到正确返回值；`EnumWindows` 一类回调 API 在双模下都能正确回调到 YaniKo Lambda。
 
 ---
@@ -100,12 +102,13 @@
 - 具名参数、默认参数、`vararg` 与展开 `*`、用户 `infix fun` 与标准库 `until`/`downTo`/`step`/`to`、带接收器的函数类型（`Scope.() -> T`）。
 - 顶层与类/接口内部成员扩展函数、扩展属性（支持双接收器作用域解析）；`annotation class` 声明与内置 `@DslMarker`。
 - `inline` / `noinline` / `crossinline` 与内联 Lambda 的非局部返回、`@PublishedApi`；`interface`（含默认方法）、类委托（`by`）、属性委托（`by`）、运算符重载（白名单见 LANG.md）。
-- 编译期全单态化真泛型（支持接口约束与 `AnyRef` / `AnyValue` 约束、`Box`、`toAny()`）及 `std/` 核心：`Result<T, E>`（与 `T?` 共用 `?.` / `?:` / `!!` / 后缀 `?`）、`Pair`、Kotlin 式集合（`List` / `MutableList` / `ArrayList`、`Map` / `MutableMap` / `HashMap`、`Set`，以及 `listOf` / `mutableListOf` / `mapOf` 等）、迭代器协议（`listOf` / `mapOf` / `setOf` / `mutableMapOf` 等按插入顺序遍历，`HashMap` / `HashSet` 顺序不保证）、作用域函数（`let` / `apply` / `also` / `run` / `with`）与 `use { }`；并由标准库泛型 `<T> fun print(x: T)` / `println(x: T)` 替代编译器前端 `TypeChecker::checkBuiltinPrint` 的按名字特判。
-- 基于 `yani.toml` 的多文件模块、`namespace` / `import`、可见性检查与本地源码依赖联合编译。
+- 真泛型（值类型实参特化、引用类型实参共享，需要运行时 T 时自动特化，见 [B3-5](../adr/batch3/5：泛型值类型特化与引用类型共享.md)；前置为把虚分派改为编译期槽位下标与接口方法表；支持接口约束与 `AnyRef` / `AnyValue` 约束、`Box`、`toAny()`）及 `std/` 核心：`Result<T, E>`（与 `T?` 共用 `?.` / `?:` / `!!` / 后缀 `?`）、`Pair`、Kotlin 式集合（`List` / `MutableList` / `ArrayList`、`Map` / `MutableMap` / `HashMap`、`Set`，以及 `listOf` / `mutableListOf` / `mapOf` 等）、迭代器协议（`listOf` / `mapOf` / `setOf` / `mutableMapOf` 等按插入顺序遍历，`HashMap` / `HashSet` 顺序不保证）、作用域函数（`let` / `apply` / `also` / `run` / `with`）与 `use { }`；并由标准库泛型 `<T> fun print(x: T)` / `println(x: T)` 替代编译器前端 `TypeChecker::checkBuiltinPrint` 的按名字特判。
+- 基于 `yani.toml` 的多文件模块、`namespace` / `import`、可见性检查与本地源码依赖联合编译；跨模块经按空间导入表链接（导入方生成同签名转接函数、导出方提供原生入口与参数帧封包、装载时校验契约指纹），AOT 与字节码模块可任意互相依赖（见 [B3-4](../adr/batch3/4：原生模块映像与空间导入表.md)）。
 
 验收：
 
 - 用纯 YaniKo 代码编写一套模拟声明式作用域嵌套（含双接收器成员扩展、`@DslMarker` 隔离、属性委托、`Result` 链式 `?.` 与 `?` 传播、值类型泛型 `MutableList<Vec2>` 原地修改、内联 `forEach` 中的非局部返回）的综合测试集，双模编译运行全过。
+- 多模块工程中 AOT 模块与字节码模块互相依赖、双向调用，结果在双模下一致；契约指纹不匹配的模块被拒绝装载并报出原因。
 
 ---
 
@@ -132,17 +135,17 @@
 
 范围：
 
-- 整理稳定的对外接口：`runtime.h`（空间、模块注册、原生函数注册、`panic` 拦截与 `panic_hook`、空间间值拷贝）、`compiler.h`（进程内内存源码编译）、`dev.h`。
-- ykrt-vm 的字节码模块热替换机制：在安全点更新函数字节码，不销毁既有 GC 堆与顶层变量，已存闭包自动路由至新实现。
+- 整理稳定的对外接口：`runtime.h`（空间、模块装载、原生函数注册、`panic` 拦截与 `panic_hook`、空间间值拷贝）、`compiler.h`（进程内内存源码编译）、`dev.h`。
+- ykrt-vm 的字节码模块热替换机制：在安全点更新函数字节码，不销毁既有 GC 堆与顶层变量，已存闭包与经导入表调用它的 AOT 代码自动路由至新实现。
 - ykdev 热更新编排：可选文件监视、后台重编译、新旧类型对比判定（布局或签名变化时拒绝并要求冷重启，规则见 LANG.md）、`yk_dev_poll()` 安全点应用；`yani run --watch`。
 - `.ykb` 文件头版本号与加载期结构校验。
-- `.yklib` 预编译契约包打包（`yani pack`）与引用消费（序列化泛型 HIR + `.ykb` + 每架构 `.lib` + 链接要求校验）。
+- `.yklib` 预编译契约包打包（`yani pack`）与引用消费（序列化泛型 HIR + `.ykb` + 每架构 `.ykn` + ABI 版本与契约指纹校验）。
 
 验收：
 
 - C++ 嵌入宿主模拟测试：用 `dev.h` 加载初始 `.yk` 脚本建立堆状态与回调闭包 -> 修改源码后由 ykdev 后台重编译并在安全点热替换 -> 既有状态零丢失且再次触发闭包时执行新版逻辑；改动 `struct` 布局的热替换被拒绝且宿主状态不受影响。
 - `yani run --watch` 保存源码后自动热替换。
-- 第三方测试库打包为 `.yklib`（含泛型容器、`inline` 函数与普通函数）后移走源码，下游工程引入该 `.yklib` 在解释模式与 AOT 模式下均能正常实例化泛型、内联并链接运行；CRT 或 ABI 版本不匹配的 `.yklib`、大版本不匹配的 `.ykb` 被明确拒绝。
+- 第三方测试库打包为 `.yklib`（含泛型容器、`inline` 函数与普通函数）后移走源码，下游工程引入该 `.yklib` 在解释模式与 AOT 模式下均能正常实例化泛型、内联并链接运行；ABI 版本或契约指纹不匹配的 `.yklib` / `.ykn`、大版本不匹配的 `.ykb` 被明确拒绝。
 
 ---
 
@@ -192,11 +195,11 @@
 
 ## 宿主壳 + 模块单文件分发
 
-把通用宿主壳 `yani-host` 与用户的 AOT 模块链接成一个可直接分发的程序，用于不依赖外部引擎的小工具场景（产物仍是“宿主 + 模块”，不是 YaniKo 直接产出 `.exe`）。
+把用户的 `.ykn` 模块映像嵌入通用宿主壳 `yani-host` 的 exe 资源、启动时从字节装载，得到一个可直接分发的程序，用于不依赖外部引擎的小工具场景（产物仍是“宿主 + 模块”，不是 YaniKo 直接产出 `.exe`）。
 
-## `yani link` 统一泛型实例化
+## `yani link` 统一值类型泛型实例
 
-在宿主最终链接前由 `yani` 统一生成所有模块所需的泛型实例并去重，替代每模块 `static` 副本，压缩发布体积。
+引用类型实参的规范实例已由定义方模块导出共享（见 [B3-5](../adr/batch3/5：泛型值类型特化与引用类型共享.md)），含值类型实参的实例仍由各使用方模块各生成一份。可在发布打包时由 `yani` 统一生成这些实例并去重，压缩发布体积。
 
 ## `yani fmt` 代码格式化
 
