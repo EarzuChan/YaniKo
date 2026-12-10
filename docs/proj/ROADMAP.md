@@ -91,6 +91,7 @@
 
 - 同一 `.ykn` 从文件与从字节装载行为一致，全部双模用例通过；`panic` 回卷可穿过自装载的代码；多个空间共用同一映像且各自状态隔离；只链 `ykrt_core` 的纯 AOT 测试与 M2 的 AOT ↔ VM 闭包混跑测试（`host_tests`）改为装载映像后继续通过；启用 ACG 的测试进程中从字节装载返回 `YK_ERR_DENIED`、从文件装载正常；ARM64 映像交叉产出通过（实机验证待设备）。
 - 双模下通过 `@External` 调用 `user32` / `kernel32` 与空间自定义目录下的外部测试 C DLL（覆盖标量、`<= 16` 字节 `struct` 按值、`@Ptr` / `@MutPtr`、`@WStr` / `@CStr`、`@Align` 及 `GetLastError` 错误码保持）结果一致；默认未开启 `@External` 的空间拒绝装载含 `@External` 的模块。
+- M3 关闭（M4 开启）时 `batch4` 封存，此后的新决策写入 `batch5`。
 
 ---
 
@@ -103,8 +104,8 @@
 - 具名参数、默认参数、`vararg` 与展开 `*`、用户 `infix fun` 与标准库 `until`/`downTo`/`step`/`to`、带接收器的函数类型（`Scope.() -> T`）。
 - 顶层与类/接口内部成员扩展函数、扩展属性（支持双接收器作用域解析）；`annotation class` 声明与内置 `@DslMarker`。
 - `inline` / `noinline` / `crossinline` 与内联 Lambda 的非局部返回、`@PublishedApi`；`interface`（含默认方法）、类委托（`by`）、属性委托（`by`）、运算符重载（白名单见 LANG.md）。
-- 真泛型（值类型实参特化、引用类型实参共享，需要运行时 T 时自动特化，见 [B3-5](../adr/batch3/5：泛型值类型特化与引用类型共享.md)；前置为把虚分派改为编译期槽位下标与接口方法表；支持接口约束与 `AnyRef` / `AnyValue` 约束、`Box`、`toAny()`）及 `std/` 核心：`Result<T, E>`（与 `T?` 共用 `?.` / `?:` / `!!` / 后缀 `?`）、`Pair`、Kotlin 式集合（`List` / `MutableList` / `ArrayList`、`Map` / `MutableMap` / `HashMap`、`Set`，以及 `listOf` / `mutableListOf` / `mapOf` 等；因 `T?? == T?` 扁平化，`Map` 须额外提供 `tryGet(k): Result<V, Unit>` 以区分“键不存在”与“键存在但值为 `null`”）、迭代器协议（`listOf` / `mapOf` / `setOf` / `mutableMapOf` 等按插入顺序遍历，`HashMap` / `HashSet` 顺序不保证）、作用域函数（`let` / `apply` / `also` / `run` / `with`）与 `use { }`；并由标准库泛型 `<T> fun print(x: T)` / `println(x: T)` 替代编译器前端 `TypeChecker::checkBuiltinPrint` 的按名字特判。
-- 基于 `yani.toml` 的多文件模块（依赖仅分默认私有与 `public = true` 透出公开签名，产物不合并打入依赖模块）、`namespace` / `import`、可见性检查与本地源码依赖联合编译；宿主按依赖拓扑序立马装载初始化，跨模块经按空间导入表链接（导入方生成同签名转接函数、导出方提供原生入口与参数帧封包、装载时校验契约指纹），AOT 与字节码模块可任意互相依赖（见 [B3-4](../adr/batch3/4：原生模块映像与空间导入表.md)、[B4-1](../adr/batch4/1：空间外部能力、描述符魔数与模块装载模型.md)）。
+- 真泛型（值类型实参特化、引用类型实参共享，需要运行时 T 时自动特化，见 [B3-5](../adr/batch3/5：泛型值类型特化与引用类型共享.md)、[B4-3](../adr/batch4/3：Nothing可空不落地与双宇宙约束归属.md)；前置为把虚分派改为编译期槽位下标与接口方法表；支持接口约束与 `AnyRef` / `AnyValue` 约束、`Boxed`、`toAny()` 及构造器/带负载枚举变体函数引用 `::Type`）与独立标准库模块 `std`（见 [B5-2](../adr/batch5/2：std独立模块、两层命名空间与Boxed改名.md)，根 `namespace std` 自动导入、子命名空间显式导入，内部以仅 `std` 可见的连续 GC 数组原语承载集合）：`Result<T, E>`（与 `T?` 共用 `?.` / `?:` / `!!` / 后缀 `?`）、`Pair`、Kotlin 式集合（`List` / `MutableList` / `ArrayList`、`Map` / `MutableMap` / `HashMap`、`Set` / `MutableSet` / `HashSet`，以及 `listOf` / `mutableListOf` / `mapOf` 等；因 `T?? == T?` 扁平化，`Map` 额外提供 `tryGet(k): Result<V, Unit>` 以区分“键不存在”与“键存在但值为 `null`”）、迭代器协议（`listOf` / `mapOf` / `setOf` / `mutableMapOf` 等按插入顺序遍历，`HashMap` / `HashSet` 顺序不保证）、区间步进、作用域函数（`let` / `apply` / `also` / `run` / `with` / `takeIf` / `repeat`）、`use { }`、`lazy`；并由标准库泛型 `<T> fun print(x: T)` / `println(x: T)` 替代编译器前端 `TypeChecker::checkBuiltinPrint` 的按名字特判。
+- 基于 `yani.yaml`（严格 YAML 1.2 子集）的多文件模块（依赖仅分默认私有与 `api: true` 公开透出，私有依赖对 `public` 签名 / `public inline` / `public` 泛型 / `@PublishedApi` 严格隔离，产物不合并打入依赖模块，见 [B5-1](../adr/batch5/1：yani.yaml模块清单与依赖隔离边界.md)）、`namespace` / `import`、可见性检查与本地源码依赖联合编译；宿主按依赖拓扑序（含率先装载 `std`）立马装载初始化，跨模块经按空间导入表链接（导入方生成同签名转接函数、导出方提供原生入口与参数帧封包、装载时校验契约指纹），AOT 与字节码模块可任意互相依赖（见 [B3-4](../adr/batch3/4：原生模块映像与空间导入表.md)、[B4-1](../adr/batch4/1：空间外部能力、描述符魔数与模块装载模型.md)）。
 
 验收：
 
