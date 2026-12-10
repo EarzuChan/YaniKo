@@ -348,6 +348,9 @@ static YkVmAlignedBuf vm_prepare_c_args_buf(YkSpace* space, const YkVmSpaceState
         }
         args_size = align_up_sz(args_size, al) + sz;
     }
+    if (args_size > 0u) {
+        args_size = align_up_sz(args_size, max_align);
+    }
     *out_args_size = args_size;
     if (args_size == 0u) {
         YkVmAlignedBuf empty = {NULL, NULL};
@@ -521,10 +524,13 @@ typedef struct YkVmArm64F64x2 {
 
 #define YKVM_ARM64_SIG_PARAMS                                                                                                                                                                                                                  \
     uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, double, double, double, double, double, double, double, double, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t,  \
-        uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t
+        uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t,  \
+        uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t,  \
+        uint64_t
 #define YKVM_ARM64_SIG_ARGS                                                                                                                                                                                                                    \
     x[0], x[1], x[2], x[3], x[4], x[5], x[6], x[7], d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7], stk[0], stk[1], stk[2], stk[3], stk[4], stk[5], stk[6], stk[7], stk[8], stk[9], stk[10], stk[11], stk[12], stk[13], stk[14], stk[15],      \
-        stk[16], stk[17], stk[18], stk[19], stk[20], stk[21], stk[22], stk[23]
+        stk[16], stk[17], stk[18], stk[19], stk[20], stk[21], stk[22], stk[23], stk[24], stk[25], stk[26], stk[27], stk[28], stk[29], stk[30], stk[31], stk[32], stk[33], stk[34], stk[35], stk[36], stk[37], stk[38], stk[39], stk[40],       \
+        stk[41], stk[42], stk[43], stk[44], stk[45], stk[46], stk[47], stk[48], stk[49], stk[50], stk[51], stk[52], stk[53], stk[54], stk[55]
 
 static void vm_arm64_put_f32_in_d(double* dst, float v) {
     uint64_t bits = 0u;
@@ -764,7 +770,7 @@ static void vm_call_external(YkSpace* space, YkVmSpaceState* st, YkVmLoadedModul
     const YkTypeDesc* rtd = &mod->types[callee->ret_type_idx].desc;
     uint64_t x[8] = {0};
     double d[8] = {0.0};
-    uint64_t stk[32] = {0};
+    uint64_t stk[56] = {0};
     uint32_t nx = 0u;
     uint32_t nd = 0u;
     uint32_t nstk = 0u;
@@ -884,6 +890,9 @@ static void vm_call_external(YkSpace* space, YkVmSpaceState* st, YkVmLoadedModul
                     }
                 } else {
                     nx = 8u;
+                    if (ptd->align >= 16u && (nstk & 1u) != 0u) {
+                        ++nstk;
+                    }
                     for (uint32_t wi = 0u; wi < nwords; ++wi) {
                         stk[nstk++] = w[wi];
                     }
@@ -3495,7 +3504,7 @@ static YkStatus vm_call_func(YkSpace* space, void* vm_state, const char* module_
     }
     for (uint32_t fi = 0; fi < lm->module->func_count; ++fi) {
         const YkVmFunction* fn = &lm->module->funcs[fi];
-        if (!fn->is_native && (int32_t)fi != lm->module->init_func_index && strcmp(fn->name, func_name) == 0) {
+        if (!fn->is_native && !fn->is_external && (int32_t)fi != lm->module->init_func_index && strcmp(fn->name, func_name) == 0) {
             return invoke_vm_entry(space, st, lm, fi, args, ret, NULL);
         }
     }

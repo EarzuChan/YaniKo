@@ -828,6 +828,15 @@ fun main() {
     expectFailWith(R"(struct HasStr(val s: String)
 @External("a.dll") fun f(@Ptr x: HasStr))",
                    "unsupported @Ptr parameter type");
+    expectFailWith(R"(struct Empty()
+@External("a.dll") fun f(e: Empty))",
+                   "unsupported parameter type");
+    expectFailWith(R"(struct Empty()
+@External("a.dll") fun f(@Ptr e: Empty))",
+                   "unsupported @Ptr parameter type");
+    expectFailWith(R"(struct Empty()
+@External("a.dll") fun f(): Empty)",
+                   "unsupported return type");
     expectFailWith(R"(enum Color { Red, Blue }
 @External("a.dll") fun f(c: Color))",
                    "unsupported parameter type");

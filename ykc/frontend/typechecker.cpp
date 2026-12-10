@@ -976,7 +976,7 @@ bool TypeChecker::isExternalCompatibleValueType(TypeId tid, bool allowInlineArra
         }
         return isExternalCompatibleValueType(ti.elemType, true);
     case TypeKind::Struct:
-        if (ti.hasRefs || ti.hasConditionalRefs) {
+        if (ti.fields.empty() || ti.hasRefs || ti.hasConditionalRefs) {
             return false;
         }
         for (const auto& f : ti.fields) {
