@@ -135,3 +135,22 @@ fun main(): Int {
     YK_ASSERT_CONTAINS(dump, "class.field.get");
     YK_ASSERT_CONTAINS(dump, "class.field.set");
 }
+
+YK_TEST(lowering_m2_function_equality_nullable_cast_and_unit) {
+    const std::string dump = lowerToDump(R"(
+interface Animal
+class Cat : Animal
+struct Box(val fn: (Int) -> Int, val u: Unit)
+fun test(a: Animal, f: (Int) -> Int, optF: ((Int) -> Int)?): String {
+    val c = a as Cat?
+    val b = Box(f, Unit)
+    val same = (f == optF)
+    val h = optF.hashCode()
+    return "$b|$same|$h|${f.toString()}|$c"
+}
+)");
+    YK_ASSERT_CONTAINS(dump, "cast.ref.Cat?");
+    YK_ASSERT_CONTAINS(dump, "any.eq");
+    YK_ASSERT_CONTAINS(dump, "any.hash");
+    YK_ASSERT_CONTAINS(dump, "any.to_string");
+}

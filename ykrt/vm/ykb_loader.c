@@ -284,8 +284,12 @@ static int validate_function(const YkVmFunction* fn, const YkVmModule* mod, char
         }
         case YK_OP_VCALL: {
             uint8_t argc = yk_insn_subop(insn);
-            if (a >= fn->reg_count || c >= fn->reg_count || argc == 0u || (uint32_t)b + (uint32_t)argc > fn->reg_count) {
-                snprintf(err, err_cap, "invalid bytecode: vcall register window out of range");
+            if (a >= fn->reg_count || argc == 0u || (uint32_t)b + (uint32_t)argc + 1u > fn->reg_count || c >= mod->call_sig_count) {
+                snprintf(err, err_cap, "invalid bytecode: vcall operand out of range");
+                return 0;
+            }
+            if (mod->call_sigs[c].param_count != argc) {
+                snprintf(err, err_cap, "invalid bytecode: vcall signature arity mismatch");
                 return 0;
             }
             break;
@@ -338,6 +342,110 @@ static int validate_function(const YkVmFunction* fn, const YkVmModule* mod, char
             return 0;
         }
     }
+    return 1;
+}
+
+static int validate_type_graph_acyclic(const YkVmModule* mod, char* err, size_t err_cap) {
+    uint8_t* state = (uint8_t*)calloc(mod->type_count, sizeof(uint8_t));
+    typedef struct YkTypeWalkFrame {
+        uint32_t tidx;
+        uint32_t stage;
+        uint32_t sub_idx;
+        uint32_t ev_idx;
+    } YkTypeWalkFrame;
+    size_t cap = 64u;
+    YkTypeWalkFrame* stack = (YkTypeWalkFrame*)malloc(sizeof(YkTypeWalkFrame) * cap);
+    if (state == NULL || stack == NULL) {
+        free(state);
+        free(stack);
+        snprintf(err, err_cap, "out of memory validating type graph");
+        return 0;
+    }
+
+    for (uint32_t root = 0u; root < mod->type_count; ++root) {
+        if (state[root] == 2u) {
+            continue;
+        }
+        size_t sp = 0u;
+        stack[sp++] = (YkTypeWalkFrame){root, 0u, 0u, 0u};
+        state[root] = 1u;
+
+        while (sp > 0u) {
+            YkTypeWalkFrame* top = &stack[sp - 1u];
+            const YkVmTypeEntry* te = &mod->types[top->tidx];
+            uint32_t next_child = UINT32_MAX;
+
+            if (top->stage == 0u) {
+                top->stage = 1u;
+                if ((te->desc.kind == YK_TYPE_ARRAY || te->desc.kind == YK_TYPE_NULLABLE_VALUE) && te->desc.elem_desc != NULL) {
+                    next_child = te->elem_type_idx;
+                }
+            }
+            if (next_child == UINT32_MAX && top->stage == 1u) {
+                if ((te->desc.kind == YK_TYPE_STRUCT || te->desc.kind == YK_TYPE_ARRAY || te->desc.kind == YK_TYPE_ENUM || te->desc.kind == YK_TYPE_NULLABLE_VALUE) && top->sub_idx < te->desc.sub_field_count) {
+                    next_child = te->sub_field_type_indices[top->sub_idx++];
+                } else {
+                    top->stage = 2u;
+                    top->sub_idx = 0u;
+                }
+            }
+            if (next_child == UINT32_MAX && top->stage == 2u) {
+                if (te->desc.kind == YK_TYPE_ENUM && te->desc.enum_variants != NULL) {
+                    while (top->ev_idx < te->desc.enum_variant_count) {
+                        uint32_t vi = top->ev_idx;
+                        if (top->sub_idx < te->enum_variants[vi].sub_field_count) {
+                            next_child = te->enum_variant_storage[vi].sub_field_type_indices[top->sub_idx++];
+                            break;
+                        }
+                        ++top->ev_idx;
+                        top->sub_idx = 0u;
+                    }
+                    if (next_child == UINT32_MAX) {
+                        top->stage = 3u;
+                    }
+                } else {
+                    top->stage = 3u;
+                }
+            }
+
+            if (next_child == UINT32_MAX) {
+                state[top->tidx] = 2u;
+                --sp;
+                continue;
+            }
+            if (next_child >= mod->type_count) {
+                free(state);
+                free(stack);
+                snprintf(err, err_cap, "invalid bytecode: cyclic type graph index out of range");
+                return 0;
+            }
+            if (state[next_child] == 1u) {
+                free(state);
+                free(stack);
+                snprintf(err, err_cap, "invalid bytecode: cyclic value type metadata");
+                return 0;
+            }
+            if (state[next_child] == 0u) {
+                if (sp >= cap) {
+                    size_t new_cap = cap * 2u;
+                    YkTypeWalkFrame* grown = (YkTypeWalkFrame*)realloc(stack, sizeof(YkTypeWalkFrame) * new_cap);
+                    if (grown == NULL) {
+                        free(state);
+                        free(stack);
+                        snprintf(err, err_cap, "out of memory validating type graph");
+                        return 0;
+                    }
+                    stack = grown;
+                    cap = new_cap;
+                }
+                state[next_child] = 1u;
+                stack[sp++] = (YkTypeWalkFrame){next_child, 0u, 0u, 0u};
+            }
+        }
+    }
+
+    free(state);
+    free(stack);
     return 1;
 }
 
@@ -433,9 +541,9 @@ YkVmModule* ykvm_load_module(const uint8_t* data, size_t size, char* err_buf, si
             return NULL;
         }
         te->owned_name = read_string(&r, tname_len);
-        if (te->owned_name == NULL || !read_u8(&r, &kind) || !read_u32(&r, &te->desc.size) || !read_u32(&r, &te->desc.align) || !read_u32(&r, &te->desc.heap_size) || !read_u32(&r, &te->elem_type_idx) || !read_u32(&r, &te->array_len) ||
-            !read_u32(&r, &te->field_count) || !read_u32(&r, &ro_count) || !read_u32(&r, &iface_count) || !read_u32(&r, &vtable_count) || !read_u32(&r, &te->desc.nullable_has_offset) || !read_u32(&r, &te->desc.elem_stride) ||
-            !read_u32(&r, &sub_count) || !read_u32(&r, &ev_count)) {
+        if (te->owned_name == NULL || !read_u8(&r, &kind) || !read_u32(&r, &te->desc.size) || !read_u32(&r, &te->desc.align) || !read_u32(&r, &te->desc.heap_size) || !read_u32(&r, &te->desc.heap_align) ||
+            !read_u32(&r, &te->elem_type_idx) || !read_u32(&r, &te->array_len) || !read_u32(&r, &te->field_count) || !read_u32(&r, &ro_count) || !read_u32(&r, &iface_count) || !read_u32(&r, &vtable_count) ||
+            !read_u32(&r, &te->desc.nullable_has_offset) || !read_u32(&r, &te->desc.elem_stride) || !read_u32(&r, &sub_count) || !read_u32(&r, &ev_count)) {
             snprintf(err_buf, err_cap, "invalid bytecode: truncated type metadata");
             ykvm_free_module(mod);
             return NULL;
@@ -602,13 +710,25 @@ YkVmModule* ykvm_load_module(const uint8_t* data, size_t size, char* err_buf, si
 
     for (uint32_t ti = 0; ti < mod->type_count; ++ti) {
         YkVmTypeEntry* te = &mod->types[ti];
-        if (te->elem_type_idx > 0u) {
+        if ((te->desc.kind == YK_TYPE_ARRAY || te->desc.kind == YK_TYPE_RANGE || te->desc.kind == YK_TYPE_NULLABLE_VALUE) && te->elem_type_idx == 0u) {
+            snprintf(err_buf, err_cap, "invalid bytecode: missing elem_type_idx");
+            ykvm_free_module(mod);
+            return NULL;
+        }
+        if (te->elem_type_idx != 0u) {
             if (te->elem_type_idx >= mod->type_count) {
                 snprintf(err_buf, err_cap, "invalid bytecode: elem_type_idx out of range");
                 ykvm_free_module(mod);
                 return NULL;
             }
             te->desc.elem_desc = &mod->types[te->elem_type_idx].desc;
+        }
+        for (uint32_t fi = 0; fi < te->field_count; ++fi) {
+            if (te->fields[fi].type_idx >= mod->type_count) {
+                snprintf(err_buf, err_cap, "invalid bytecode: struct field type_idx out of range");
+                ykvm_free_module(mod);
+                return NULL;
+            }
         }
         for (uint32_t si = 0; si < te->desc.sub_field_count; ++si) {
             uint32_t stidx = te->sub_field_type_indices[si];
@@ -905,6 +1025,22 @@ YkVmModule* ykvm_load_module(const uint8_t* data, size_t size, char* err_buf, si
 
     if (r.pos != r.size) {
         snprintf(err_buf, err_cap, "invalid bytecode: trailing bytes at end of module");
+        ykvm_free_module(mod);
+        return NULL;
+    }
+
+    for (uint32_t ti = 0; ti < mod->type_count; ++ti) {
+        const YkVmTypeEntry* te = &mod->types[ti];
+        for (uint32_t vi = 0; vi < te->desc.vtable_count; ++vi) {
+            if (te->vtable[vi].vm_func_idx >= mod->func_count) {
+                snprintf(err_buf, err_cap, "invalid bytecode: vtable func index out of range");
+                ykvm_free_module(mod);
+                return NULL;
+            }
+        }
+    }
+
+    if (!validate_type_graph_acyclic(mod, err_buf, err_cap)) {
         ykvm_free_module(mod);
         return NULL;
     }

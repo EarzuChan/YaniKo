@@ -199,3 +199,86 @@ fun testPhase4NativeClosureBridge(): Int {
     val ok2 = hostCallClosure(good, 7)
     return ok1 * 100 + ok2 + (if (caught == -7777) 100000 else 0) + driveSamLoop(3)
 }
+
+interface PeerWorker {
+    fun work(cb: (Int) -> Int, x: Int): Int
+    val label: String
+}
+
+fun interface SamCompute {
+    fun calc(v: Int): Int
+}
+
+class AotPeerImpl(val bias: Int, override val label: String) : PeerWorker {
+    override fun work(cb: (Int) -> Int, x: Int): Int = cb(x + bias) + label.length
+    fun toString(): String = "AotPeer($label,$bias)"
+    fun hashCode(): Int = bias * 31 + label.hashCode()
+    fun equals(other: AotPeerImpl): Boolean = bias == other.bias && label == other.label
+}
+
+class AotReenterAny(val cb: (Int) -> Int, val tag: String) {
+    fun toString(): String {
+        val r = cb(80)
+        return "Reenter($tag,$r)"
+    }
+    fun hashCode(): Int = cb(60) * 17 + tag.length
+    fun equals(other: AotReenterAny): Boolean {
+        val r = cb(50)
+        return r >= 0 && tag == other.tag
+    }
+}
+
+fun makeAotWorker(bias: Int, label: String): PeerWorker = AotPeerImpl(bias, label)
+fun callViaInterface(w: PeerWorker, cb: (Int) -> Int, x: Int): Int = w.work(cb, x) + w.label.length
+fun makeAotSam(k: Int): SamCompute = SamCompute { it * k + 3 }
+fun callViaSam(s: SamCompute, x: Int): Int = s.calc(x)
+fun inspectAnyPair(a: AnyRef, b: AnyRef): String = "${a.toString()}|${a.hashCode()}|${a == b}"
+fun makeAotReenterAny(cb: (Int) -> Int, tag: String): AnyRef = AotReenterAny(cb, tag)
+
+fun makeMutuallyCapturingCycle(seed: Int): () -> Int {
+    var f: (Int) -> Int = { it }
+    var g: (Int) -> Int = { it }
+    val tag = "cyc_${seed}"
+    f = { n -> if (n <= 0) tag.length + seed else g(n - 1) + 1 }
+    g = { n -> if (n <= 0) seed else f(n - 1) + 2 }
+    val entry: () -> Int = { f(4) }
+    return entry
+}
+
+fun churnMutuallyCapturingCycle(iters: Int): Int {
+    var sum = 0
+    var i = 0
+    while (i < iters) {
+        val c = makeMutuallyCapturingCycle(i % 7)
+        sum += c()
+        i += 1
+    }
+    return sum
+}
+
+@Align(64)
+struct AlignedVec64(val x: Int, val y: Int)
+
+class AlignedHolder64(val v: AlignedVec64)
+
+@Native("host.check_align64")
+fun hostCheckAlign64(obj: AnyRef): Boolean
+
+@Native("host.check_align64_arg")
+fun hostCheckAlign64Arg(v: AlignedVec64): Boolean
+
+@Native("host.throw_cpp_ex")
+fun hostThrowCppException(): Int
+
+fun verifyAlign64Objects(): Boolean {
+    val holder = AlignedHolder64(AlignedVec64(11, 22))
+    var capVec = AlignedVec64(33, 44)
+    val mutFn: () -> Int = {
+        capVec = AlignedVec64(capVec.x + 1, capVec.y + 1)
+        capVec.x + capVec.y
+    }
+    val vecFn: (AlignedVec64) -> Boolean = { v -> hostCheckAlign64Arg(v) && (v.x + v.y == 33) }
+    return hostCheckAlign64(holder) && hostCheckAlign64Arg(holder.v) && vecFn(holder.v) && holder.v.x == 11 && mutFn() == 79
+}
+
+fun triggerCppExceptionFromNative(): Int = hostThrowCppException()

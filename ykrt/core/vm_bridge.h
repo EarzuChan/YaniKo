@@ -18,6 +18,7 @@ typedef struct YkVmHooks {
     void* (*get_frame_watermark)(void* vm_state);
     void (*restore_frame_watermark)(void* vm_state, void* watermark);
     void (*invoke_trampoline)(YkSpace* space, void* vm_state, void* vm_ctx, void* env, const void* args, void* ret);
+    void (*call_vm_vmethod)(YkSpace* space, void* vm_state, void* vm_module, uint32_t vm_func_idx, void* args, void* ret);
 } YkVmHooks;
 
 #define YKRT_GC_MARK_MASK ((uintptr_t)0x3u)
@@ -28,9 +29,10 @@ static inline const YkTypeDesc* ykrt_obj_type_desc(const YkObjHeader* hdr) {
 }
 
 void ykrt_register_vm(const YkVmHooks* hooks);
-YkClosure* ykrt_vm_closure_new(YkSpace* space, void* env, void* vm_ctx);
+YkClosure* ykrt_vm_closure_new(YkSpace* space, void* env, void* vm_ctx, uint32_t param_count);
 void ykrt_gc_scan_value(const void* base, const YkTypeDesc* td, YkRootVisitFn visitor, void* ctx);
 void ykrt_space_set_error(YkSpace* space, const char* message);
+int ykrt_space_has_active_frames(const YkSpace* space);
 uint32_t ykrt_space_vm_max_frames(const YkSpace* space);
 void ykrt_singleton_push_init(YkSpace* space, YkSingletonSlot* slot);
 void ykrt_singleton_finish_init(YkSpace* space, YkSingletonSlot* slot, void* instance);

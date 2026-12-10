@@ -310,3 +310,33 @@ fun main(): Int = useAll(Handler { it + 5 }, 3)
     YK_ASSERT_TRUE(cSource.find("g_yk_closure_type_desc") == std::string::npos);
     assertNoReservedLeadingUnderscoreIdentifiers(cSource);
 }
+
+YK_TEST(aot_m2_unit_values_align_and_nullable_cast) {
+    const std::string src = R"(
+interface Base
+class Derived : Base
+@Align(64)
+var globalAligned: Long = 7L
+@Align(64)
+struct AlignBox(val a: Int)
+fun takeUnit(u: Unit): Unit = u
+data struct WithUnit(val u: Unit, val fn: (Unit) -> Int)
+fun testAll(x: Base, d: Derived): String {
+    val castRes = x as Derived?
+    val w = WithUnit(Unit, { it -> 12 })
+    takeUnit(Unit)
+    val b = AlignBox(3)
+    return "${d == castRes}|${w.fn(w.u)}|$globalAligned|${b.a}"
+}
+fun main(): Int {
+    val s = testAll(Derived(), Derived())
+    return s.length
+}
+)";
+    std::string cSource = compileSourceToC11(src, "m2_fixes", "m2_fixes.yk");
+    YK_ASSERT_CONTAINS(cSource, "_Alignas(64)");
+    YK_ASSERT_CONTAINS(cSource, "\"Derived?\"");
+    YK_ASSERT_CONTAINS(cSource, "if (ykc_args == NULL) { yk_panic(ykc_sp, \"missing arguments\"); }");
+    YK_ASSERT_CONTAINS(cSource, "uint8_t");
+    assertNoReservedLeadingUnderscoreIdentifiers(cSource);
+}

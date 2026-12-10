@@ -309,7 +309,7 @@ struct HirStmt {
     bool isIncrement = true;
     HirLValue lvalue;
 
-    // Loops (While / DoWhile / For)
+    // 循环（While / DoWhile / For）
     uint32_t loopId = 0;
     std::unique_ptr<HirExpr> cond;
     std::unique_ptr<HirExpr> body;
@@ -330,6 +330,7 @@ struct HirGlobalVar {
     bool isVal = true;
     bool isConst = false;
     bool isLateinit = false;
+    uint32_t explicitAlign = 0;
     std::string name;
     TypeId type = INVALID_TYPE_ID;
     std::unique_ptr<HirExpr> initExpr;

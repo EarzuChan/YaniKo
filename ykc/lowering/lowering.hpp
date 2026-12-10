@@ -61,6 +61,7 @@ private:
     bool isCurrentOpen() const;
     void emit(LirInst inst);
     void emitCopy(uint32_t dst, uint32_t src, TypeId type, const SourceLoc& loc);
+    uint32_t ensureUnitLocal(uint32_t val, TypeId type, const SourceLoc& loc);
     void terminateJump(uint32_t target, const SourceLoc& loc);
     void terminateBranch(uint32_t condLocal, uint32_t trueTarget, uint32_t falseTarget, const SourceLoc& loc);
     void terminateReturn(bool hasValue, uint32_t valueLocal, const SourceLoc& loc);

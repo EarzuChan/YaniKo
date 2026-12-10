@@ -1445,6 +1445,7 @@ std::unique_ptr<HirStmt> TypeChecker::checkLocalFuncStmt(const AstFuncDecl& decl
             diagError(m_currentFile, ann.loc, "@Native is not allowed on local functions");
         }
     }
+    rejectAlignAnnotation(decl.annotations, m_currentFile);
     uint32_t lfId = m_nextLocalFuncId++;
     auto lf = std::make_unique<LocalFuncInfo>();
     lf->id = lfId;
@@ -1459,6 +1460,7 @@ std::unique_ptr<HirStmt> TypeChecker::checkLocalFuncStmt(const AstFuncDecl& decl
     hirFn->isExprBody = decl.isExprBody;
 
     for (size_t pi = 0; pi < decl.params.size(); ++pi) {
+        rejectAlignAnnotation(decl.params[pi].annotations, m_currentFile);
         TypeId pt = resolveTypeName(decl.params[pi].type, m_currentFile);
         lf->paramNames.push_back(decl.params[pi].name);
         lf->paramTypes.push_back(pt);
@@ -1504,6 +1506,7 @@ std::unique_ptr<HirStmt> TypeChecker::checkLocalFuncStmt(const AstFuncDecl& decl
     bool savedInCtor = m_state.inStructCtorOrInit;
     bool savedMut = m_state.inStructMutating;
     bool savedAccessor = m_state.inAccessor;
+    bool savedInGlobalInit = m_state.inGlobalInit;
     SmartCastEnv savedSmartCasts = std::move(m_state.smartCasts);
 
     m_state.loops.clear();
@@ -1512,6 +1515,7 @@ std::unique_ptr<HirStmt> TypeChecker::checkLocalFuncStmt(const AstFuncDecl& decl
     m_state.inStructCtorOrInit = false;
     m_state.inStructMutating = false;
     m_state.inAccessor = false;
+    m_state.inGlobalInit = false;
     m_state.smartCasts.entries.clear();
     m_state.activeLocalFuncs.push_back(ActiveLocalFuncCtx{lfId, lfPtr->barrierScopeDepth});
     m_state.captureBarriers.push_back(CaptureBarrier{CaptureBarrierKind::LocalFunc, lfPtr->barrierScopeDepth, m_state.activeLocalFuncs.size() - 1});
@@ -1566,6 +1570,7 @@ std::unique_ptr<HirStmt> TypeChecker::checkLocalFuncStmt(const AstFuncDecl& decl
     m_state.inStructCtorOrInit = savedInCtor;
     m_state.inStructMutating = savedMut;
     m_state.inAccessor = savedAccessor;
+    m_state.inGlobalInit = savedInGlobalInit;
     m_state.smartCasts = std::move(savedSmartCasts);
 
     hirFn->localCount = lfPtr->nextLocalId;
@@ -2137,6 +2142,84 @@ std::unique_ptr<HirExpr> TypeChecker::checkBlock(const AstExpr& blockExpr, TypeI
 
     if (exprAlwaysDiverges(*out)) {
         out->type = m_types.nothingType();
+    } else {
+        auto invalidateLValue = [&](const HirLValue& lv) {
+            if (lv.rootKind == HirLValue::RootKind::Local) {
+                m_state.smartCasts.invalidateRoot(SmartCastKey::RootKind::Local, lv.rootId);
+            } else if (lv.rootKind == HirLValue::RootKind::This) {
+                m_state.smartCasts.invalidateRoot(SmartCastKey::RootKind::This, 0u);
+            }
+        };
+        auto scanDeferExpr = [&](auto& selfExpr, const auto& selfStmt, const HirExpr* he) -> void {
+            if (he == nullptr) {
+                return;
+            }
+            if (he->isMutatingCall || he->safeIsMutatingCall) {
+                invalidateLValue(he->mutatingLValue);
+            }
+            selfExpr(selfExpr, selfStmt, he->object.get());
+            selfExpr(selfExpr, selfStmt, he->indexExpr.get());
+            selfExpr(selfExpr, selfStmt, he->safeAction.get());
+            selfExpr(selfExpr, selfStmt, he->fallbackExpr.get());
+            for (const auto& pa : he->enumPayloadArgs) {
+                selfExpr(selfExpr, selfStmt, pa.get());
+            }
+            selfExpr(selfExpr, selfStmt, he->operand.get());
+            selfExpr(selfExpr, selfStmt, he->lhs.get());
+            selfExpr(selfExpr, selfStmt, he->rhs.get());
+            for (const auto& ca : he->callArgs) {
+                selfExpr(selfExpr, selfStmt, ca.value.get());
+            }
+            selfExpr(selfExpr, selfStmt, he->arrayInitBody.get());
+            for (const auto& ae : he->arrayElems) {
+                selfExpr(selfExpr, selfStmt, ae.get());
+            }
+            if (he->closureFunc) {
+                selfExpr(selfExpr, selfStmt, he->closureFunc->body.get());
+            }
+            for (const auto& ce : he->closureCaptureExprs) {
+                selfExpr(selfExpr, selfStmt, ce.get());
+            }
+            for (const auto& te : he->templateExprs) {
+                selfExpr(selfExpr, selfStmt, te.get());
+            }
+            selfExpr(selfExpr, selfStmt, he->cond.get());
+            selfExpr(selfExpr, selfStmt, he->thenBranch.get());
+            selfExpr(selfExpr, selfStmt, he->elseBranch.get());
+            selfExpr(selfExpr, selfStmt, he->whenSubject.get());
+            for (const auto& we : he->whenEntries) {
+                for (const auto& wc : we.conditions) {
+                    selfExpr(selfExpr, selfStmt, wc.expr.get());
+                }
+                selfExpr(selfExpr, selfStmt, we.body.get());
+            }
+            for (const auto& subSt : he->stmts) {
+                selfStmt(selfStmt, selfExpr, subSt.get());
+            }
+            selfExpr(selfExpr, selfStmt, he->tailExpr.get());
+            selfExpr(selfExpr, selfStmt, he->returnValue.get());
+        };
+        auto scanDeferStmt = [&](auto& selfStmt, auto& selfExpr, const HirStmt* hs) -> void {
+            if (hs == nullptr) {
+                return;
+            }
+            if (hs->kind == HirStmt::Kind::Assign || hs->kind == HirStmt::Kind::IncDec) {
+                invalidateLValue(hs->lvalue);
+            }
+            selfExpr(selfExpr, selfStmt, hs->value.get());
+            selfExpr(selfExpr, selfStmt, hs->cond.get());
+            selfExpr(selfExpr, selfStmt, hs->body.get());
+            selfExpr(selfExpr, selfStmt, hs->iterable.get());
+            if (hs->localFunc) {
+                selfExpr(selfExpr, selfStmt, hs->localFunc->body.get());
+            }
+            selfExpr(selfExpr, selfStmt, hs->expr.get());
+        };
+        for (const auto& st : out->stmts) {
+            if (st && st->kind == HirStmt::Kind::Defer) {
+                scanDeferExpr(scanDeferExpr, scanDeferStmt, st->body.get());
+            }
+        }
     }
 
     popScope();
@@ -2817,6 +2900,7 @@ std::unique_ptr<HirExpr> TypeChecker::checkLambdaExpr(const AstExpr& expr, TypeI
     bool savedInCtor = m_state.inStructCtorOrInit;
     bool savedMut = m_state.inStructMutating;
     bool savedAccessor = m_state.inAccessor;
+    bool savedInGlobalInit = m_state.inGlobalInit;
     SmartCastEnv savedSmartCasts = std::move(m_state.smartCasts);
 
     m_state.loops.clear();
@@ -2825,6 +2909,7 @@ std::unique_ptr<HirExpr> TypeChecker::checkLambdaExpr(const AstExpr& expr, TypeI
     m_state.inStructCtorOrInit = false;
     m_state.inStructMutating = false;
     m_state.inAccessor = false;
+    m_state.inGlobalInit = false;
     m_state.smartCasts.entries.clear();
     m_state.currentReturnType = hasExpRet ? expRetType : m_types.invalidType();
 
@@ -2842,7 +2927,7 @@ std::unique_ptr<HirExpr> TypeChecker::checkLambdaExpr(const AstExpr& expr, TypeI
                 lb.type = rp.type;
                 declareLocal(rp.name, lb, rp.loc);
             } else if (!isImplicitIt) {
-                // wildcard param skipped from lexical scope
+                // 通配符参数 '_' 不加入词法作用域
             }
         } else if (rp.astParam != nullptr) {
             const auto& items = rp.astParam->destructureItems;
@@ -2976,6 +3061,16 @@ std::unique_ptr<HirExpr> TypeChecker::checkLambdaExpr(const AstExpr& expr, TypeI
                 }
             }
         }
+        for (HirExpr* propExpr : curLam.propagateExprs) {
+            if (propExpr == nullptr) {
+                continue;
+            }
+            if (!m_types.isValid(finalRet) || !m_types.isNullable(finalRet)) {
+                diagError(m_currentFile, propExpr->loc, "postfix '?' requires enclosing function to have a nullable return type");
+            } else {
+                propExpr->castTargetType = finalRet;
+            }
+        }
     }
 
     std::vector<ActiveLambdaCapture> captures = std::move(curLam.captures);
@@ -2993,6 +3088,7 @@ std::unique_ptr<HirExpr> TypeChecker::checkLambdaExpr(const AstExpr& expr, TypeI
     m_state.inStructCtorOrInit = savedInCtor;
     m_state.inStructMutating = savedMut;
     m_state.inAccessor = savedAccessor;
+    m_state.inGlobalInit = savedInGlobalInit;
     m_state.smartCasts = std::move(savedSmartCasts);
 
     TypeId envClsId = INVALID_TYPE_ID;
@@ -5178,15 +5274,24 @@ std::unique_ptr<HirExpr> TypeChecker::checkExpr(const AstExpr& expr, TypeId expe
         if (m_state.deferDepth > 0) {
             diagError(m_currentFile, expr.loc, "postfix '?' cannot be used inside 'defer'");
         }
-        if (m_state.inGlobalInit || !m_types.isValid(m_state.currentReturnType) || !m_types.isNullable(m_state.currentReturnType)) {
+        bool directlyInUnannotatedLambda = !m_state.inGlobalInit && !m_types.isValid(m_state.currentReturnType) && !m_state.captureBarriers.empty() && m_state.captureBarriers.back().kind == CaptureBarrierKind::Lambda &&
+                                           !m_state.activeLambdas.empty() && !m_state.activeLambdas.back().hasExpectedReturn;
+        TypeId propRetType = m_state.currentReturnType;
+        if (directlyInUnannotatedLambda) {
+            propRetType = m_types.nullableNothingType();
+            m_state.activeLambdas.back().labeledReturnTypes.push_back(propRetType);
+        } else if (m_state.inGlobalInit || !m_types.isValid(m_state.currentReturnType) || !m_types.isNullable(m_state.currentReturnType)) {
             diagError(m_currentFile, expr.loc, "postfix '?' requires enclosing function to have a nullable return type");
         }
         auto out = std::make_unique<HirExpr>();
         out->kind = HirExpr::Kind::Propagate;
         out->loc = expr.loc;
         out->type = m_types.unwrapNullable(opType);
-        out->castTargetType = m_state.currentReturnType;
+        out->castTargetType = propRetType;
         out->operand = std::move(operand);
+        if (directlyInUnannotatedLambda) {
+            m_state.activeLambdas.back().propagateExprs.push_back(out.get());
+        }
         return out;
     }
     case AstExpr::Kind::TypeCheck: {
@@ -5385,7 +5490,12 @@ std::unique_ptr<HirExpr> TypeChecker::checkExpr(const AstExpr& expr, TypeId expe
         if (expr.binaryOp == BinaryOp::Add && lt == m_types.stringType()) {
             if (m_types.isValid(rt) && rt != m_types.stringType() && rt != m_types.nothingType()) {
                 auto toStr = std::make_unique<HirExpr>();
-                toStr->kind = HirExpr::Kind::ToString;
+                TypeKind ruk = m_types.get(m_types.unwrapNullable(rt)).kind;
+                if (ruk == TypeKind::AnyRef || ruk == TypeKind::Interface || ruk == TypeKind::Function) {
+                    toStr->kind = HirExpr::Kind::AnyToString;
+                } else {
+                    toStr->kind = HirExpr::Kind::ToString;
+                }
                 toStr->loc = out->rhs->loc;
                 toStr->type = m_types.stringType();
                 toStr->operand = std::move(out->rhs);

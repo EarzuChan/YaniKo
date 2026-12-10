@@ -1,0 +1,28 @@
+fun testDeferVarCapture(): Int {
+    var x = 10
+    if (true) {
+        defer {
+            val f: () -> Unit = { x += 5 }
+            f()
+        }
+        x += 2
+    }
+    return x
+}
+
+fun testDoWhileCondVarCapture(): Int {
+    var sum = 0
+    var round = 0
+    do {
+        var step = round + 1
+        sum += step
+        round += 1
+    } while ({ step += 10; step > 10 && round < 3 }())
+    return sum
+}
+
+fun main(): Int {
+    println(testDeferVarCapture())
+    println(testDoWhileCondVarCapture())
+    return 0
+}

@@ -86,6 +86,7 @@ struct YkTypeDesc {
     uint32_t ref_offset_count;
     const uint32_t* ref_offsets;
     uint32_t heap_size;
+    uint32_t heap_align;
     uint32_t interface_count;
     const uint64_t* interface_ids;
     uint32_t vtable_count;
@@ -125,7 +126,7 @@ typedef struct YkTypedRoot {
     const YkTypeDesc* desc;
 } YkTypedRoot;
 
-/* 统一调用栈帧（AOT 与解释器共用同一条线程局部链，兼作 Shadow Stack） */
+/* 统一调用栈帧（AOT 与解释器共用同一条空间调用链 `YkSpace::top_frame`，兼作 Shadow Stack） */
 typedef struct YkFrame {
     struct YkFrame* prev;
     const YkFuncInfo* fn;
@@ -234,13 +235,13 @@ void yk_bounds_check(YkSpace* space, int32_t index, uint32_t size);
 struct YkClosure {
     YkObjHeader header;
     uint32_t id_hash;
-    uint32_t reserved_pad;
+    uint32_t param_count;
     YkClosureEntryFn entry;
     void* env;
     void* vm_ctx;
 };
 
-YkClosure* yk_closure_new(YkSpace* space, YkClosureEntryFn entry, void* env);
+YkClosure* yk_closure_new(YkSpace* space, YkClosureEntryFn entry, void* env, uint32_t param_count);
 void yk_closure_invoke(YkSpace* space, YkClosure* closure, const void* args, void* ret);
 int32_t yk_object_identity_hash(YkSpace* space, void* obj);
 YkString* yk_default_to_string(YkSpace* space, void* obj);

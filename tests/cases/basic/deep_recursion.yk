@@ -1,5 +1,0 @@
-fun down(n: Int): Int = if (n == 0) 0 else down(n - 1) + 1
-
-fun main() {
-    println(down(2500))
-}

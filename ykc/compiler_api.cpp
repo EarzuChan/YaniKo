@@ -64,8 +64,14 @@ YkCompileResult* yk_compile(const YkCompileOptions* options) {
         auto lir = lowering.lower(hir);
 
         if (options->mode == YK_COMPILE_BYTECODE) {
-            res->outputBytes = yk::emitBytecode(lir);
-            res->succeeded = 1;
+            res->outputBytes = yk::emitBytecode(lir, diag);
+            res->diags = diag.items();
+            res->cDiags.clear();
+            res->cDiags.reserve(res->diags.size());
+            for (const auto& d : res->diags) {
+                res->cDiags.push_back(YkDiagnostic{d.file.c_str(), d.line, d.column, d.isError ? 1 : 0, d.message.c_str()});
+            }
+            res->succeeded = diag.hasErrors() ? 0 : 1;
         } else {
             auto c11 = yk::emitC11(lir);
             res->outputBytes.assign(c11.cSource.begin(), c11.cSource.end());

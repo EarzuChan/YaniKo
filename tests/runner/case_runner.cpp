@@ -261,6 +261,31 @@ bool runBuildAndHostSmoke(const std::filesystem::path& yaniExe, const std::files
         ok = false;
     }
 
+    // 4. Windows Unicode 中文路径（yani build / run / run --aot / yani-host，且不污染工作目录 vc140.pdb）
+    {
+        std::filesystem::path uniDir = tmpDir / L"\u4e2d\u6587\u76ee\u5f55";
+        std::filesystem::create_directories(uniDir, ec);
+        std::filesystem::path uniYk = uniDir / L"\u4f60\u597d.yk";
+        {
+            std::ofstream ofs(uniYk, std::ios::binary | std::ios::trunc);
+            ofs << "fun main(): Int {\n    println(\"unicode-ok\")\n    return 23\n}\n";
+        }
+        std::wstring runVmUni = L"\"" + yaniExe.wstring() + L"\" run \"" + uniYk.wstring() + L"\"";
+        checkCmd(runVmUni, 23, "unicode-ok\n", "yani run unicode path");
+        std::wstring runAotUni = L"\"" + yaniExe.wstring() + L"\" run --aot \"" + uniYk.wstring() + L"\"";
+        checkCmd(runAotUni, 23, "unicode-ok\n", "yani run --aot unicode path");
+        std::wstring buildUniYkb = L"\"" + yaniExe.wstring() + L"\" build \"" + uniYk.wstring() + L"\" --out \"" + uniDir.wstring() + L"\"";
+        checkCmd(buildUniYkb, 0, "", "yani build unicode path");
+        std::filesystem::path uniYkb = uniDir / L"\u4f60\u597d.ykb";
+        if (!std::filesystem::exists(uniYkb)) {
+            std::cout << "[FAIL] smoke: missing unicode .ykb\n";
+            ok = false;
+        } else if (!yaniHostExe.empty()) {
+            std::wstring runHostUni = L"\"" + yaniHostExe.wstring() + L"\" \"" + uniYkb.wstring() + L"\"";
+            checkCmd(runHostUni, 23, "unicode-ok\n", "yani-host unicode path");
+        }
+    }
+
     std::filesystem::remove_all(tmpDir, ec);
     return ok;
 }

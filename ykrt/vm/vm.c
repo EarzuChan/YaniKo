@@ -38,6 +38,7 @@ struct YkVmLoadedModule {
     YkNativeFn* natives;
     YkSingletonSlot* singletons;
     YkVmTrampolineTarget* closure_targets;
+    uint8_t initializing;
 };
 
 #define YKVM_FRAME_CHUNK_CAP 64u
@@ -71,6 +72,9 @@ typedef struct YkVmSpaceState {
     YkVmLoadedModule** modules;
     uint32_t module_count;
     uint32_t module_cap;
+    YkVmLoadedModule** retired_modules;
+    uint32_t retired_count;
+    uint32_t retired_cap;
     YkVmValue* reg_stack;
     size_t reg_cap;
     size_t reg_top;
@@ -178,6 +182,9 @@ static void write_mem_val(void* dst, uint8_t subop, YkVmValue val, uint32_t agg_
     case YK_STY_REF:
         memcpy(dst, &val.ptr, sizeof(void*));
         break;
+    case YK_STY_UNIT:
+        *(uint8_t*)dst = 0u;
+        break;
     case YK_STY_AGG:
         if (agg_base != NULL && agg_size > 0) {
             memcpy(dst, agg_base + val.u64, agg_size);
@@ -215,6 +222,9 @@ static YkVmValue read_mem_val(const void* src, uint8_t subop) {
     case YK_STY_STR:
     case YK_STY_REF:
         memcpy(&v.ptr, src, sizeof(void*));
+        break;
+    case YK_STY_UNIT:
+        v.u64 = 0u;
         break;
     default:
         break;
@@ -264,6 +274,108 @@ static uint8_t subtype_from_type_kind(YkTypeKind k) {
         return YK_STY_AGG;
     default:
         return YK_STY_UNIT;
+    }
+}
+
+typedef struct YkVmAlignedBuf {
+    uint8_t* ptr;
+    void* heap_raw;
+} YkVmAlignedBuf;
+
+static void vm_free_aligned_buf(YkVmAlignedBuf* buf) {
+    if (buf != NULL && buf->heap_raw != NULL) {
+        free(buf->heap_raw);
+        buf->heap_raw = NULL;
+        buf->ptr = NULL;
+    }
+}
+
+static YkVmAlignedBuf vm_alloc_aligned_buf(YkSpace* space, size_t size, size_t align, uint8_t* stack_buf, size_t stack_cap, YkVmAlignedBuf* cleanup_on_oom, const char* oom_msg) {
+    YkVmAlignedBuf out = {NULL, NULL};
+    if (align < 1u) {
+        align = 1u;
+    }
+    if (size <= stack_cap && align <= 16u) {
+        out.ptr = stack_buf;
+        return out;
+    }
+    size_t slack = (align > 16u) ? (align - 1u) : 0u;
+    if (size > (SIZE_MAX - slack)) {
+        vm_free_aligned_buf(cleanup_on_oom);
+        yk_panic(space, oom_msg);
+    }
+    size_t alloc_bytes = (size > 0u ? size : 1u) + slack;
+    void* raw = malloc(alloc_bytes);
+    if (raw == NULL) {
+        vm_free_aligned_buf(cleanup_on_oom);
+        yk_panic(space, oom_msg);
+    }
+    uintptr_t addr = (uintptr_t)raw;
+    if (align > 16u) {
+        addr = (addr + (uintptr_t)(align - 1u)) & ~(uintptr_t)(align - 1u);
+    }
+    out.ptr = (uint8_t*)addr;
+    out.heap_raw = raw;
+    return out;
+}
+
+static YkVmAlignedBuf vm_prepare_c_args_buf(YkSpace* space, const YkVmSpaceState* st, const YkVmModule* mod, const uint32_t* param_type_indices, uint16_t param_count, size_t arg_base_reg, uint8_t* stack_buf, size_t stack_cap,
+                                            size_t* out_args_size) {
+    size_t args_size = 0u;
+    size_t max_align = 1u;
+    for (uint16_t pi = 0u; pi < param_count; ++pi) {
+        const YkTypeDesc* ptd = &mod->types[param_type_indices[pi]].desc;
+        size_t al = ptd->align > 0 ? ptd->align : 1u;
+        size_t sz = ptd->size > 0 ? ptd->size : 1u;
+        if (al > max_align) {
+            max_align = al;
+        }
+        args_size = align_up_sz(args_size, al) + sz;
+    }
+    *out_args_size = args_size;
+    if (args_size == 0u) {
+        YkVmAlignedBuf empty = {NULL, NULL};
+        return empty;
+    }
+    YkVmAlignedBuf buf = vm_alloc_aligned_buf(space, args_size, max_align, stack_buf, stack_cap, NULL, "out of memory preparing call args");
+    memset(buf.ptr, 0, args_size);
+    size_t off = 0u;
+    for (uint16_t pi = 0u; pi < param_count; ++pi) {
+        const YkTypeDesc* ptd = &mod->types[param_type_indices[pi]].desc;
+        size_t al = ptd->align > 0 ? ptd->align : 1u;
+        size_t sz = ptd->size > 0 ? ptd->size : 1u;
+        off = align_up_sz(off, al);
+        write_mem_val(buf.ptr + off, subtype_from_type_kind(ptd->kind), st->reg_stack[arg_base_reg + pi], (uint32_t)sz, st->agg_stack);
+        off += sz;
+    }
+    return buf;
+}
+
+static YkVmAlignedBuf vm_prepare_c_ret_buf(YkSpace* space, const YkTypeDesc* rtd, uint8_t* ret_stack, size_t ret_cap, YkVmAlignedBuf* args_buf) {
+    YkVmAlignedBuf out = {NULL, NULL};
+    if (is_agg_kind(rtd->kind)) {
+        size_t rsz = rtd->size > 0 ? rtd->size : 1u;
+        size_t ral = rtd->align > 0 ? rtd->align : 1u;
+        out = vm_alloc_aligned_buf(space, rsz, ral, ret_stack, ret_cap, args_buf, "out of memory preparing call return");
+        memset(out.ptr, 0, rsz);
+        return out;
+    }
+    if (rtd->kind != YK_TYPE_UNIT) {
+        memset(ret_stack, 0, ret_cap);
+        out.ptr = ret_stack;
+        return out;
+    }
+    return out;
+}
+
+static void vm_store_c_ret_buf(YkVmSpaceState* st, size_t fp, uint16_t dst_reg, const YkTypeDesc* rtd, YkVmAlignedBuf* ret_buf) {
+    if (is_agg_kind(rtd->kind)) {
+        if (rtd->size > 0 && ret_buf->ptr != NULL) {
+            memcpy(st->agg_stack + st->reg_stack[fp + dst_reg].u64, ret_buf->ptr, rtd->size);
+        }
+        vm_free_aligned_buf(ret_buf);
+    } else if (ret_buf->ptr != NULL) {
+        st->reg_stack[fp + dst_reg] = read_mem_val(ret_buf->ptr, subtype_from_type_kind(rtd->kind));
     }
 }
 
@@ -1108,6 +1220,13 @@ static YkVmValue run_vm_loop(YkSpace* space, YkVmSpaceState* st, YkVmExecFrame* 
                           : ((op == YK_OP_NE) ? (regs[b].f64 != regs[c].f64)
                                               : ((op == YK_OP_LT) ? (regs[b].f64 < regs[c].f64) : ((op == YK_OP_LE) ? (regs[b].f64 <= regs[c].f64) : ((op == YK_OP_GT) ? (regs[b].f64 > regs[c].f64) : (regs[b].f64 >= regs[c].f64)))));
                 break;
+            case YK_STY_REF:
+            case YK_STY_STR:
+                res = (op == YK_OP_EQ) ? (uint8_t)(regs[b].ptr == regs[c].ptr) : (uint8_t)(regs[b].ptr != regs[c].ptr);
+                break;
+            case YK_STY_UNIT:
+                res = (op == YK_OP_EQ) ? 1u : 0u;
+                break;
             default:
                 break;
             }
@@ -1489,6 +1608,7 @@ static YkVmValue run_vm_loop(YkSpace* space, YkVmSpaceState* st, YkVmExecFrame* 
             if (entry != NULL && entry->aot_fn != NULL) {
                 YkString* res_str = NULL;
                 entry->aot_fn(space, &obj, &res_str);
+                regs = &st->reg_stack[fp];
                 regs[a].ptr = res_str;
                 ++pc;
             } else if (entry != NULL && entry->vm_func_idx != UINT32_MAX && td != NULL && td->vm_module != NULL) {
@@ -1534,6 +1654,7 @@ static YkVmValue run_vm_loop(YkSpace* space, YkVmSpaceState* st, YkVmExecFrame* 
             if (entry != NULL && entry->aot_fn != NULL) {
                 int32_t res_h = 0;
                 entry->aot_fn(space, &obj, &res_h);
+                regs = &st->reg_stack[fp];
                 regs[a].u64 = 0;
                 regs[a].i32 = res_h;
                 ++pc;
@@ -1599,6 +1720,7 @@ static YkVmValue run_vm_loop(YkSpace* space, YkVmSpaceState* st, YkVmExecFrame* 
                 } eq_args = {oa, ob};
                 uint8_t eq_res = 0u;
                 entry->aot_fn(space, &eq_args, &eq_res);
+                regs = &st->reg_stack[fp];
                 regs[a].u64 = 0;
                 regs[a].b = eq_res;
                 ++pc;
@@ -1846,69 +1968,17 @@ static YkVmValue run_vm_loop(YkSpace* space, YkVmSpaceState* st, YkVmExecFrame* 
             uint32_t callee_idx = (uint32_t)c;
             const YkVmFunction* callee = &mod->funcs[callee_idx];
             if (callee->is_native) {
-                uint8_t args_stack[256];
-                uint8_t* args_buf = args_stack;
-                size_t args_size = 0;
-                for (uint16_t pi = 0; pi < callee->param_count; ++pi) {
-                    const YkTypeDesc* ptd = &mod->types[callee->local_type_indices[pi]].desc;
-                    size_t al = ptd->align > 0 ? ptd->align : 1u;
-                    size_t sz = ptd->size > 0 ? ptd->size : 1u;
-                    args_size = align_up_sz(args_size, al) + sz;
-                }
-                if (args_size > sizeof(args_stack)) {
-                    args_buf = (uint8_t*)malloc(args_size);
-                    if (args_buf == NULL) {
-                        yk_panic(space, "out of memory preparing native args");
-                    }
-                }
-                if (args_size > 0) {
-                    memset(args_buf, 0, args_size);
-                    size_t off = 0;
-                    for (uint16_t pi = 0; pi < callee->param_count; ++pi) {
-                        uint32_t pty = callee->local_type_indices[pi];
-                        const YkTypeDesc* ptd = &mod->types[pty].desc;
-                        size_t al = ptd->align > 0 ? ptd->align : 1u;
-                        size_t sz = ptd->size > 0 ? ptd->size : 1u;
-                        off = align_up_sz(off, al);
-                        uint8_t psub = subtype_from_type_kind(ptd->kind);
-                        write_mem_val(args_buf + off, psub, st->reg_stack[fp + b + pi], (uint32_t)sz, st->agg_stack);
-                        off += sz;
-                    }
-                }
+                _Alignas(16) uint8_t args_stack[256];
+                size_t args_size = 0u;
+                YkVmAlignedBuf args_buf = vm_prepare_c_args_buf(space, st, mod, callee->local_type_indices, callee->param_count, fp + b, args_stack, sizeof(args_stack), &args_size);
                 const YkTypeDesc* rtd = &mod->types[callee->ret_type_idx].desc;
-                int ret_agg = is_agg_kind(rtd->kind);
-                uint8_t ret_stack[256];
-                uint8_t* ret_buf = NULL;
-                if (ret_agg) {
-                    size_t rsz = rtd->size > 0 ? rtd->size : 1u;
-                    ret_buf = (rsz <= sizeof(ret_stack)) ? ret_stack : (uint8_t*)malloc(rsz);
-                    if (ret_buf == NULL) {
-                        if (args_buf != args_stack) {
-                            free(args_buf);
-                        }
-                        yk_panic(space, "out of memory preparing native return");
-                    }
-                    memset(ret_buf, 0, rsz);
-                } else if (rtd->kind != YK_TYPE_UNIT) {
-                    memset(ret_stack, 0, sizeof(ret_stack));
-                    ret_buf = ret_stack;
-                }
+                _Alignas(16) uint8_t ret_stack[256];
+                YkVmAlignedBuf ret_buf = vm_prepare_c_ret_buf(space, rtd, ret_stack, sizeof(ret_stack), &args_buf);
 
-                yk_call_native(space, lm->natives[callee->native_index], args_size > 0 ? args_buf : NULL, ret_buf);
+                yk_call_native(space, lm->natives[callee->native_index], args_size > 0u ? args_buf.ptr : NULL, ret_buf.ptr);
 
-                if (args_buf != args_stack) {
-                    free(args_buf);
-                }
-                if (ret_agg) {
-                    if (rtd->size > 0) {
-                        memcpy(st->agg_stack + st->reg_stack[fp + a].u64, ret_buf, rtd->size);
-                    }
-                    if (ret_buf != ret_stack) {
-                        free(ret_buf);
-                    }
-                } else if (ret_buf != NULL) {
-                    st->reg_stack[fp + a] = read_mem_val(ret_buf, subtype_from_type_kind(rtd->kind));
-                }
+                vm_free_aligned_buf(&args_buf);
+                vm_store_c_ret_buf(st, fp, a, rtd, &ret_buf);
                 ++pc;
                 break;
             }
@@ -1964,14 +2034,35 @@ static YkVmValue run_vm_loop(YkSpace* space, YkVmSpaceState* st, YkVmExecFrame* 
             ef->yk_frame.line = lookup_line(fn, pc);
             uint8_t argc = subop;
             void* recv = st->reg_stack[fp + b].ptr;
-            uint64_t slot_hash = st->reg_stack[fp + c].u64;
+            uint64_t slot_hash = st->reg_stack[fp + b + argc].u64;
             const YkTypeDesc* td = (recv != NULL) ? ykrt_obj_type_desc((const YkObjHeader*)recv) : NULL;
             const YkVTableEntry* entry = yk_vtable_lookup((const YkObjHeader*)recv, slot_hash);
-            if (entry == NULL || entry->vm_func_idx == UINT32_MAX || td == NULL || td->vm_module == NULL) {
+            if (entry == NULL) {
+                yk_panic(space, "missing virtual dispatch target");
+            }
+            if (entry->aot_fn != NULL) {
+                const YkVmCallSig* sig = &mod->call_sigs[c];
+                _Alignas(16) uint8_t args_stack[256];
+                size_t args_size = 0u;
+                YkVmAlignedBuf args_buf = vm_prepare_c_args_buf(space, st, mod, sig->param_type_indices, sig->param_count, fp + b, args_stack, sizeof(args_stack), &args_size);
+                const YkTypeDesc* rtd = &mod->types[sig->ret_type_idx].desc;
+                _Alignas(16) uint8_t ret_stack[256];
+                YkVmAlignedBuf ret_buf = vm_prepare_c_ret_buf(space, rtd, ret_stack, sizeof(ret_stack), &args_buf);
+                entry->aot_fn(space, args_size > 0u ? args_buf.ptr : NULL, ret_buf.ptr);
+                regs = &st->reg_stack[fp];
+                vm_free_aligned_buf(&args_buf);
+                vm_store_c_ret_buf(st, fp, a, rtd, &ret_buf);
+                ++pc;
+                break;
+            }
+            if (entry->vm_func_idx == UINT32_MAX || td == NULL || td->vm_module == NULL) {
                 yk_panic(space, "missing virtual dispatch target");
             }
             YkVmLoadedModule* target_lm = (YkVmLoadedModule*)td->vm_module;
             const YkVmModule* target_mod = target_lm->module;
+            if (entry->vm_func_idx >= target_mod->func_count) {
+                yk_panic(space, "missing virtual dispatch target");
+            }
             const YkVmFunction* callee = &target_mod->funcs[entry->vm_func_idx];
             size_t next_fp = ef->callee_top;
             size_t next_agg_base = ef->next_agg_base;
@@ -2181,7 +2272,9 @@ static YkVmValue run_vm_loop(YkSpace* space, YkVmSpaceState* st, YkVmExecFrame* 
             ef->yk_frame.line = lookup_line(fn, pc);
             void* env = (subop != 0u) ? regs[b].ptr : NULL;
             void* vm_ctx = (void*)&lm->closure_targets[c];
-            regs[a].ptr = ykrt_vm_closure_new(space, env, vm_ctx);
+            const YkVmFunction* target_fn = &mod->funcs[c];
+            uint32_t clo_param_count = (target_fn->param_count > lm->closure_targets[c].prepend_env) ? (uint32_t)(target_fn->param_count - lm->closure_targets[c].prepend_env) : 0u;
+            regs[a].ptr = ykrt_vm_closure_new(space, env, vm_ctx, clo_param_count);
             regs = &st->reg_stack[fp];
             ++pc;
             break;
@@ -2245,66 +2338,16 @@ static YkVmValue run_vm_loop(YkSpace* space, YkVmSpaceState* st, YkVmExecFrame* 
                 pc = 0u;
             } else {
                 const YkVmCallSig* sig = &mod->call_sigs[c];
-                uint8_t args_stack[256];
-                uint8_t* args_buf = args_stack;
+                _Alignas(16) uint8_t args_stack[256];
                 size_t args_size = 0u;
-                for (uint16_t pi = 0u; pi < sig->param_count; ++pi) {
-                    const YkTypeDesc* ptd = &mod->types[sig->param_type_indices[pi]].desc;
-                    size_t al = ptd->align > 0 ? ptd->align : 1u;
-                    size_t sz = ptd->size > 0 ? ptd->size : 1u;
-                    args_size = align_up_sz(args_size, al) + sz;
-                }
-                if (args_size > sizeof(args_stack)) {
-                    args_buf = (uint8_t*)malloc(args_size);
-                    if (args_buf == NULL) {
-                        yk_panic(space, "out of memory preparing closure args");
-                    }
-                }
-                if (args_size > 0u) {
-                    memset(args_buf, 0, args_size);
-                    size_t off = 0u;
-                    for (uint16_t pi = 0u; pi < sig->param_count; ++pi) {
-                        const YkTypeDesc* ptd = &mod->types[sig->param_type_indices[pi]].desc;
-                        size_t al = ptd->align > 0 ? ptd->align : 1u;
-                        size_t sz = ptd->size > 0 ? ptd->size : 1u;
-                        off = align_up_sz(off, al);
-                        write_mem_val(args_buf + off, subtype_from_type_kind(ptd->kind), st->reg_stack[fp + b + 1u + pi], (uint32_t)sz, st->agg_stack);
-                        off += sz;
-                    }
-                }
+                YkVmAlignedBuf args_buf = vm_prepare_c_args_buf(space, st, mod, sig->param_type_indices, sig->param_count, fp + b + 1u, args_stack, sizeof(args_stack), &args_size);
                 const YkTypeDesc* rtd = &mod->types[sig->ret_type_idx].desc;
-                int ret_agg = is_agg_kind(rtd->kind);
-                uint8_t ret_stack[256];
-                uint8_t* ret_buf = NULL;
-                if (ret_agg) {
-                    size_t rsz = rtd->size > 0 ? rtd->size : 1u;
-                    ret_buf = (rsz <= sizeof(ret_stack)) ? ret_stack : (uint8_t*)malloc(rsz);
-                    if (ret_buf == NULL) {
-                        if (args_buf != args_stack) {
-                            free(args_buf);
-                        }
-                        yk_panic(space, "out of memory preparing closure return");
-                    }
-                    memset(ret_buf, 0, rsz);
-                } else if (rtd->kind != YK_TYPE_UNIT) {
-                    memset(ret_stack, 0, sizeof(ret_stack));
-                    ret_buf = ret_stack;
-                }
-                yk_closure_invoke(space, clo, args_size > 0u ? args_buf : NULL, ret_buf);
+                _Alignas(16) uint8_t ret_stack[256];
+                YkVmAlignedBuf ret_buf = vm_prepare_c_ret_buf(space, rtd, ret_stack, sizeof(ret_stack), &args_buf);
+                yk_closure_invoke(space, clo, args_size > 0u ? args_buf.ptr : NULL, ret_buf.ptr);
                 regs = &st->reg_stack[fp];
-                if (args_buf != args_stack) {
-                    free(args_buf);
-                }
-                if (ret_agg) {
-                    if (rtd->size > 0) {
-                        memcpy(st->agg_stack + regs[a].u64, ret_buf, rtd->size);
-                    }
-                    if (ret_buf != ret_stack) {
-                        free(ret_buf);
-                    }
-                } else if (ret_buf != NULL) {
-                    regs[a] = read_mem_val(ret_buf, subtype_from_type_kind(rtd->kind));
-                }
+                vm_free_aligned_buf(&args_buf);
+                vm_store_c_ret_buf(st, fp, a, rtd, &ret_buf);
                 ++pc;
             }
             break;
@@ -2391,6 +2434,10 @@ static void vm_destroy_space(void* vm_state) {
         vm_free_loaded_module(st->modules[i]);
     }
     free(st->modules);
+    for (uint32_t i = 0; i < st->retired_count; ++i) {
+        vm_free_loaded_module(st->retired_modules[i]);
+    }
+    free(st->retired_modules);
     for (uint32_t i = 0; i < st->frame_chunk_count; ++i) {
         free(st->frame_chunks[i]);
     }
@@ -2398,6 +2445,39 @@ static void vm_destroy_space(void* vm_state) {
     free(st->reg_stack);
     free(st->agg_stack);
     free(st);
+}
+
+static void vm_retire_loaded_module(YkVmSpaceState* st, YkVmLoadedModule* lm) {
+    if (st == NULL || lm == NULL) {
+        return;
+    }
+    lm->initializing = 0u;
+    if (st->retired_count >= st->retired_cap) {
+        uint32_t new_cap = (st->retired_cap == 0u) ? 4u : (st->retired_cap * 2u);
+        YkVmLoadedModule** grown = (YkVmLoadedModule**)realloc(st->retired_modules, sizeof(YkVmLoadedModule*) * new_cap);
+        if (grown == NULL) {
+            return;
+        }
+        st->retired_modules = grown;
+        st->retired_cap = new_cap;
+    }
+    st->retired_modules[st->retired_count++] = lm;
+}
+
+static void vm_rollback_initializing_modules(YkVmSpaceState* st) {
+    if (st == NULL) {
+        return;
+    }
+    while (st->module_count > 0u) {
+        YkVmLoadedModule* lm = st->modules[st->module_count - 1u];
+        if (lm == NULL || lm->initializing == 0u) {
+            break;
+        }
+        --st->module_count;
+        st->modules[st->module_count] = NULL;
+        /* 若初始化途中已分配本模块类实例，推迟到销毁空间时（GC 堆清空后）释放 YkTypeDesc，避免后续 GC 清扫 UAF */
+        vm_retire_loaded_module(st, lm);
+    }
 }
 
 static void* vm_get_frame_watermark(void* vm_state) {
@@ -2422,16 +2502,35 @@ static void vm_restore_frame_watermark(void* vm_state, void* watermark) {
         st->reg_top = target->callee_top;
         st->agg_top = target->next_agg_base;
     }
+    vm_rollback_initializing_modules(st);
 }
 
 static YkStatus invoke_vm_entry(YkSpace* space, YkVmSpaceState* st, YkVmLoadedModule* lm, uint32_t fn_idx, void* args, void* ret, int32_t* out_int_ret);
 
 static YkStatus vm_load_bytecode(YkSpace* space, void** vm_state_slot, const uint8_t* data, size_t size, char* out_module_name, size_t out_name_cap) {
+    YkVmSpaceState* st = (YkVmSpaceState*)(*vm_state_slot);
+    if (ykrt_space_has_active_frames(space) || (st != NULL && st->frame_depth > 0u)) {
+        ykrt_space_set_error(space, "cannot load module while space has active call frames");
+        return YK_ERR_INVALID_ARG;
+    }
+
     char err_buf[256] = {0};
     YkVmModule* mod = ykvm_load_module(data, size, err_buf, sizeof(err_buf));
     if (mod == NULL) {
         ykrt_space_set_error(space, err_buf);
         return YK_ERR_BAD_BYTECODE;
+    }
+
+    if (st != NULL) {
+        for (uint32_t i = 0; i < st->module_count; ++i) {
+            if (strcmp(st->modules[i]->module->name, mod->name) == 0) {
+                char msg[256];
+                snprintf(msg, sizeof(msg), "module '%s' is already loaded in space", mod->name);
+                ykrt_space_set_error(space, msg);
+                ykvm_free_module(mod);
+                return YK_ERR_INVALID_ARG;
+            }
+        }
     }
 
     YkNativeFn* natives = NULL;
@@ -2456,7 +2555,7 @@ static YkStatus vm_load_bytecode(YkSpace* space, void** vm_state_slot, const uin
         }
     }
 
-    YkVmSpaceState* st = (YkVmSpaceState*)(*vm_state_slot);
+    st = (YkVmSpaceState*)(*vm_state_slot);
     if (st == NULL) {
         st = (YkVmSpaceState*)calloc(1, sizeof(YkVmSpaceState));
         if (st == NULL) {
@@ -2562,18 +2661,8 @@ static YkStatus vm_load_bytecode(YkSpace* space, void** vm_state_slot, const uin
         mod->types[ti].desc.vm_module = lm;
     }
 
-    uint32_t slot = st->module_count;
-    for (uint32_t i = 0; i < st->module_count; ++i) {
-        if (strcmp(st->modules[i]->module->name, mod->name) == 0) {
-            vm_free_loaded_module(st->modules[i]);
-            slot = i;
-            break;
-        }
-    }
-    if (slot == st->module_count) {
-        ++st->module_count;
-    }
-    st->modules[slot] = lm;
+    st->modules[st->module_count++] = lm;
+    lm->initializing = 1u;
 
     for (uint32_t ci = 0; ci < mod->const_count; ++ci) {
         if (mod->consts[ci].kind == 1) {
@@ -2586,9 +2675,14 @@ static YkStatus vm_load_bytecode(YkSpace* space, void** vm_state_slot, const uin
     }
 
     if (mod->init_func_index >= 0) {
-        return invoke_vm_entry(space, st, lm, (uint32_t)mod->init_func_index, NULL, NULL, NULL);
+        YkStatus init_st = invoke_vm_entry(space, st, lm, (uint32_t)mod->init_func_index, NULL, NULL, NULL);
+        if (init_st != YK_OK) {
+            vm_rollback_initializing_modules(st);
+            return init_st;
+        }
     }
 
+    lm->initializing = 0u;
     return YK_OK;
 }
 
@@ -2624,7 +2718,12 @@ static YkStatus invoke_vm_entry_ex(YkSpace* space, YkVmSpaceState* st, YkVmLoade
         st->reg_stack[base_fp].ptr = env;
         start_pi = 1u;
     }
-    if (args != NULL && fn->param_count > start_pi) {
+    if (fn->param_count > start_pi) {
+        if (args == NULL) {
+            st->agg_top = base_agg;
+            ykrt_space_set_error(space, "missing arguments for function call");
+            return YK_ERR_INVALID_ARG;
+        }
         size_t off = 0;
         for (uint16_t pi = start_pi; pi < fn->param_count; ++pi) {
             const YkTypeDesc* ptd = &mod->types[fn->local_type_indices[pi]].desc;
@@ -2677,6 +2776,18 @@ static void vm_invoke_trampoline(YkSpace* space, void* vm_state, void* vm_ctx, v
     YkStatus s = invoke_vm_entry_ex(space, st, target->lm, target->func_idx, target->prepend_env, env, args, ret, NULL);
     if (s != YK_OK) {
         yk_panic(space, "VM trampoline call failed");
+    }
+}
+
+static void vm_call_vmethod(YkSpace* space, void* vm_state, void* vm_module, uint32_t vm_func_idx, void* args, void* ret) {
+    YkVmSpaceState* st = (YkVmSpaceState*)vm_state;
+    YkVmLoadedModule* lm = (YkVmLoadedModule*)vm_module;
+    if (st == NULL || lm == NULL || lm->module == NULL || vm_func_idx >= lm->module->func_count) {
+        yk_panic(space, "missing virtual dispatch target");
+    }
+    YkStatus s = invoke_vm_entry_ex(space, st, lm, vm_func_idx, 0u, NULL, args, ret, NULL);
+    if (s != YK_OK) {
+        yk_panic(space, "VM virtual method call failed");
     }
 }
 
@@ -2741,5 +2852,6 @@ void yk_vm_install(void) {
     hooks.get_frame_watermark = vm_get_frame_watermark;
     hooks.restore_frame_watermark = vm_restore_frame_watermark;
     hooks.invoke_trampoline = vm_invoke_trampoline;
+    hooks.call_vm_vmethod = vm_call_vmethod;
     ykrt_register_vm(&hooks);
 }

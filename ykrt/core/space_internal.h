@@ -12,6 +12,7 @@ extern "C" {
 typedef struct YkSpaceModuleSlot {
     const YkModuleDesc* desc;
     void* globals;
+    void* globals_alloc;
     YkNativeFn* natives;
     YkSingletonSlot* singletons;
 } YkSpaceModuleSlot;
@@ -54,7 +55,8 @@ typedef struct YkGcSlabBlock {
 typedef struct YkGcLargeBlock {
     struct YkGcLargeBlock* next;
     size_t payload_size;
-    uint8_t data[1];
+    size_t alloc_bytes;
+    YkObjHeader* payload;
 } YkGcLargeBlock;
 
 typedef struct YkExplicitRoot {
@@ -127,6 +129,7 @@ void ykrt_gc_init_space(YkSpace* space);
 void ykrt_gc_destroy_space(YkSpace* space);
 void ykrt_scan_vm_roots(YkSpace* space, YkRootVisitFn visitor, void* ctx);
 void ykrt_vm_closure_trampoline(YkSpace* space, void* env, void* vm_ctx, const void* args, void* ret);
+void ykrt_call_vm_vmethod(YkSpace* space, void* vm_module, uint32_t vm_func_idx, void* args, void* ret);
 
 #ifdef __cplusplus
 }

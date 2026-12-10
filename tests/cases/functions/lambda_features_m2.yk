@@ -1,0 +1,106 @@
+val topInferProp = { x: Int? ->
+    val v = x?
+    v + 10
+}
+
+class MutRefNode(val tag: String)
+struct RefPair(val label: String, val node: MutRefNode)
+enum MutState {
+    Empty,
+    Ready(label: String, n: Int)
+}
+
+data struct FnHolder(val fn: (Int) -> Int, val u: Unit)
+enum FnEnum {
+    None,
+    Just(fn: (Int) -> Int)
+}
+enum UnitPayload {
+    Ok(u: Unit),
+    Err(code: Int)
+}
+
+fun consumeUnit(u: Unit): Int {
+    if (u == Unit) {
+        return 1
+    }
+    return 0
+}
+
+fun main(): Int {
+    // 1. T?? 嵌套可空折叠 + 无显式标注非内联 lambda 内 ? 传播
+    val dd: Int?? = 15
+    val localProp = { x: Int? ->
+        val v = x?
+        v + 5
+    }
+    val nilRes = localProp(null)
+    val okRes = localProp(dd)
+    val topRes = topInferProp(7)
+    println("${nilRes == null}|${okRes ?: -1}|${topRes ?: -1}")
+
+    // 2. Function 类型在 String+/toString/hashCode/equals/InlineArray/data struct/enum 中双模一致
+    val f: (Int) -> Int = { x -> x + 1 }
+    val g: (Int) -> Int = { x -> x + 2 }
+    val optF: ((Int) -> Int)? = f
+    val optNull: ((Int) -> Int)? = null
+    val ts = f.toString()
+    val concatOk = ("fn=" + f) == ("fn=" + ts)
+    val eqOk = (f == f) && (f != g) && (optF == f) && (optF != optNull) && ("$optNull" == "null")
+    val hashOk = (f.hashCode() == (f as AnyRef).hashCode()) && (optF.hashCode() == f.hashCode()) && (optNull.hashCode() == 0)
+    val fnArr: InlineArray<(Int) -> Int, 2> = InlineArray<(Int) -> Int, 2> { i -> if (i == 0) f else g }
+    val ds1 = FnHolder(fnArr[0], Unit)
+    val ds2 = FnHolder(f, Unit)
+    val dsSame = (ds1 == ds2) && (ds1.hashCode() == ds2.hashCode()) && (ds1.toString() == "FnHolder(fn=" + ts + ", u=Unit)")
+    val fe1 = FnEnum.Just(f)
+    val fe2 = FnEnum.Just(f)
+    val feSame = (fe1 == fe2) && (fe1.hashCode() == fe2.hashCode())
+    println("$concatOk|$eqOk|$hashOk|$dsSame|$feSame")
+
+    // 3. Unit 作为一等值类型（参数、字段、(Unit)->Int、enum 载荷）
+    val uFn: (Unit) -> Int = { it -> consumeUnit(it) + 41 }
+    val up = UnitPayload.Ok(Unit)
+    val upStr = when (up) {
+        is UnitPayload.Ok -> "Ok:${consumeUnit(up.u)}:${uFn(Unit)}:${Unit.toString()}:${Unit.hashCode()}"
+        is UnitPayload.Err -> "Err:${up.code}"
+    }
+    println(upStr)
+
+    // 4. 局部 struct 捕获外层变量时合成成员隐藏 __cap_* 且外层嵌套布局同步刷新
+    val outerBias = 99
+    struct CapItem(val v: Int) {
+        fun total(): Int = v + outerBias
+    }
+    struct OuterWrap(val lead: Long, val item: CapItem)
+    val ci1 = CapItem(12)
+    val ci2 = CapItem(12)
+    val ow = OuterWrap(7L, ci1)
+    println("${ci1.toString()}|${ci1 == ci2}|${ow.item.total()}|${ow.lead}")
+
+    // 5. 非基础类型可变捕获盒（String、class、含引用 struct、带负载 enum、T?）在嵌套闭包共享修改
+    var mStr = "init"
+    var mNode = MutRefNode("n0")
+    var mPair = RefPair("p0", MutRefNode("np0"))
+    var mState: MutState = MutState.Empty
+    var mOpt: Int? = null
+    val mutator: (Int) -> String = { k ->
+        mStr = mStr + "_" + k
+        mNode = MutRefNode("n_${k}")
+        mPair = RefPair("p_${k}", mNode)
+        mState = MutState.Ready(mPair.label, k * 10)
+        mOpt = k + 100
+        val inner: () -> String = {
+            val st = mState
+            when (st) {
+                is MutState.Empty -> "empty"
+                is MutState.Ready -> "$mStr|${mNode.tag}|${mPair.node.tag}|${st.label}:${st.n}|${mOpt ?: -1}"
+            }
+        }
+        inner()
+    }
+    val step1 = mutator(1)
+    val step2 = mutator(2)
+    println(step1)
+    println(step2)
+    return 0
+}

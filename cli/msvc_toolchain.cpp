@@ -428,6 +428,8 @@ bool compileC11ToLib(const MsvcEnv& env, const std::filesystem::path& cFile, con
 
     std::filesystem::path objFile = libFile;
     objFile.replace_extension(".obj");
+    std::filesystem::path pdbFile = libFile;
+    pdbFile.replace_extension(".pdb");
 
     std::wstring crtFlag;
     if (crt == CrtKind::Mt) {
@@ -435,7 +437,7 @@ bool compileC11ToLib(const MsvcEnv& env, const std::filesystem::path& cFile, con
     } else {
         crtFlag = debugMode ? L"/MDd" : L"/MD";
     }
-    std::wstring optFlag = debugMode ? L"/Od /Zi" : L"/O2";
+    std::wstring optFlag = debugMode ? (L"/Od /Zi /Fd\"" + pdbFile.wstring() + L"\"") : L"/O2";
 
     std::wstring clCmd = L"\"" + clExe.wstring() + L"\" /nologo /std:c11 /utf-8 /W4 /WX /permissive- " + optFlag + L" " + crtFlag + L" /DWIN32_LEAN_AND_MEAN /DNOMINMAX /I\"" + includeDir.wstring() + L"\" /c \"" + cFile.wstring() +
                          L"\" /Fo\"" + objFile.wstring() + L"\"";

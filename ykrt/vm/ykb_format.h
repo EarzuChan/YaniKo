@@ -16,7 +16,7 @@ extern "C" {
 #define YK_YKB_MAGIC_3 0x21u
 
 #define YK_YKB_FORMAT_MAJOR 0u
-#define YK_YKB_FORMAT_MINOR 7u
+#define YK_YKB_FORMAT_MINOR 8u
 
 /* 指令子操作数类型（放在 [8..15] 位 subop 槽位） */
 typedef enum YkVmSubType {
