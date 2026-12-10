@@ -1,0 +1,107 @@
+data class BoxedPair(val first: Int, val second: Int)
+
+struct ValueCounter(val seed: Int) {
+    fun makeReader(): () -> Int = { seed * 10 + 1 }
+}
+
+class HeapCounter(var n: Int) {
+    fun makeStep(): (Int) -> Int = { delta ->
+        n += delta
+        n
+    }
+}
+
+interface CounterView {
+    fun tick(): Int
+}
+
+val globalMul: (x: Int, y: Int) -> Int = { a, b -> a * b }
+
+fun applyInt(v: Int, fn: (x: Int) -> Int): Int = fn(v)
+
+fun makeSharedCounter(start: Int): InlineArray<() -> Int, 2> {
+    var cur = start
+    val inc = {
+        cur += 1
+        cur
+    }
+    val read = { cur }
+    return inlineArrayOf(inc, read)
+}
+
+fun hasLambdaPrefix(s: String): Boolean {
+    var pref = ""
+    var i = 0
+    for (ch in s) {
+        if (i < 9) {
+            pref = pref + ch
+        }
+        i += 1
+    }
+    return pref == "<lambda>@" && s.length > 9
+}
+
+fun main() {
+    val f0: () -> Int = { -> 7 }
+    val fDoc: (lhs: Int, rhs: Int) -> Int = { a, b -> a - b }
+    val fIt = applyInt(10) { it * 2 + 1 }
+    val fTrailingLabel = applyInt(5) {
+        if (it == 5) return@applyInt 99
+        it
+    }
+    val fExplicitLabel = myTag@ { x: Int ->
+        if (x < 0) return@myTag -1
+        x * 3
+    }
+    val fDestr: (BoxedPair) -> Int = { (x, _) -> x + 100 }
+    println("basic=${f0()},${fDoc(9, 4)},${fIt},${fTrailingLabel},${fExplicitLabel(-2)},${fExplicitLabel(4)},${fDestr(BoxedPair(23, 99))},${globalMul(3, 4)}")
+
+    val propFn: (Int?) -> Int? = { opt ->
+        val v = opt?
+        v * 2
+    }
+    val unitPropFn: (Int?) -> Unit? = { opt ->
+        val _ignored = opt?
+        Unit
+    }
+    println("prop=${propFn(6)},${propFn(null)},${unitPropFn(1) != null},${unitPropFn(null) == null}")
+
+    val shared = makeSharedCounter(10)
+    println("shared=${shared[0]()},${shared[0]()},${shared[1]()}")
+
+    var perIter = InlineArray<() -> Int, 3> { { 0 } }
+    var perIterBox = InlineArray<() -> Int, 3> { { 0 } }
+    for (i in 0..2) {
+        perIter[i] = { i * 10 }
+        var localM = i * 100
+        perIterBox[i] = {
+            localM += 5
+            localM
+        }
+    }
+    println("loop=${perIter[0]()},${perIter[1]()},${perIter[2]()}|${perIterBox[0]()},${perIterBox[0]()},${perIterBox[1]()},${perIterBox[2]()}")
+
+    var outerVar = 50
+    fun localMut(d: Int): Int {
+        outerVar += d
+        return outerVar
+    }
+    val anonMut = object : CounterView {
+        override fun tick(): Int {
+            outerVar += 7
+            return outerVar
+        }
+    }
+    println("barrier=${localMut(3)},${anonMut.tick()},$outerVar")
+
+    val vc = ValueCounter(4)
+    val vcFn = vc.makeReader()
+    val hc = HeapCounter(20)
+    val hcFn = hc.makeStep()
+    println("thisCap=${vcFn()},${hcFn(5)},${hcFn(3)},${hc.n}")
+
+    val cb1: ((Int) -> Int)? = { it + 10 }
+    val cb2: ((Int) -> Int)? = null
+    val sameRef = f0
+    println("invoke=${cb1?.invoke(5)},${cb2?.invoke(5)},${f0.invoke()},${f0 == sameRef},${f0 === sameRef},${hasLambdaPrefix(f0.toString())},${hasLambdaPrefix("$f0")}")
+}

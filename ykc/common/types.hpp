@@ -38,7 +38,8 @@ enum class TypeKind : uint8_t {
     Range,
     Enum,
     Nullable,
-    NullableNothing
+    NullableNothing,
+    Function
 };
 
 struct GcSubFieldInfo {
@@ -128,6 +129,10 @@ struct TypeInfo {
     std::vector<TypeId> implementedInterfaces;
     std::vector<uint64_t> interfaceTypeHashes;
     std::vector<VTableSlotInfo> vtable;
+
+    // Function 类型元数据
+    std::vector<TypeId> funcParamTypes;
+    TypeId funcReturnType = INVALID_TYPE_ID;
 };
 
 class TypeTable {
@@ -199,6 +204,7 @@ public:
     TypeId internArray(TypeId elemType, uint32_t len);
     TypeId internRange(TypeId elemType);
     TypeId internNullable(TypeId elemType);
+    TypeId internFunction(const std::vector<TypeId>& paramTypes, TypeId returnType);
     TypeId reserveStruct(const std::string& name, bool isData, uint32_t explicitAlign, const std::string& mangleName = "");
     void finalizeStructLayout(TypeId structId, std::vector<StructFieldInfo> fields);
     TypeId reserveEnum(const std::string& displayName, const std::string& mangleName, bool isPayload, bool isLocal);
@@ -246,6 +252,7 @@ private:
     std::unordered_map<uint64_t, TypeId> m_arrayCache;
     std::unordered_map<TypeId, TypeId> m_rangeCache;
     std::unordered_map<TypeId, TypeId> m_nullableCache;
+    std::unordered_map<std::string, TypeId> m_funcCache;
 
     TypeId m_unit = INVALID_TYPE_ID;
     TypeId m_nothing = INVALID_TYPE_ID;

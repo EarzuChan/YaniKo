@@ -13,13 +13,13 @@ YaniKo（源文件后缀 `.yk`，命令行工具 `yani`）是一门面向 Window
 
 | 目录 | 职责 | 对外头文件 |
 | --- | --- | --- |
-| `ykrt/core/` | 运行时核心（C11）：空间（`space.c`）、非移动标记-清除 GC 与 `YkString` / `YkTypeDesc` 动态分派及空间级单例槽（`gc_string.c`、`space.c`）、Dragon4 统一数值格式化（`format.c`）、模块注册（M3 起改为 `.ykn` 模块映像装载器，M4 起加按空间导入表绑定）、`@Native` 按空间表与外部帧计数、`panic` 源码栈回卷、原生栈安全余量探测与 `panic_hook`。纯 AOT 宿主只需要它 | `runtime.h`、`aot.h`（供生成 C11/VM 使用）、`bind.hpp`（C++ 便利绑定） |
-| `ykrt/vm/` | 字节码层（C11）：`.ykb` 加载与校验（`ykb_loader.c`）、非移动块帧栈非递归寄存器解释器与 VM 根扫描回调（`vm.c`）；后续扩展热替换机制与 `@Extern` 蹦床池。通过 `yk_vm_install` 向 core 注册，不链接时 core 照常工作 | `runtime.h`（同一头文件，`yk_vm_install` 可选） |
+| `ykrt/core/` | 运行时核心（C11）：空间（`space.c`）、非移动标记-清除 GC 与 `YkString` / `YkClosure` / `YkTypeDesc` 动态分派及空间级单例槽（`gc_string.c`、`space.c`）、Dragon4 统一数值格式化（`format.c`）、模块注册（M3 起改为 `.ykn` 模块映像装载器，M4 起加按空间导入表绑定）、`@Native` 按空间表与外部帧计数、`panic` 源码栈回卷、原生栈安全余量探测与 `panic_hook`。纯 AOT 宿主只需要它 | `runtime.h`、`aot.h`（供生成 C11/VM 使用）、`bind.hpp`（C++ 便利绑定） |
+| `ykrt/vm/` | 字节码层（C11）：`.ykb` 加载与校验（`ykb_loader.c`）、非移动块帧栈非递归寄存器解释器、VM 根扫描回调与闭包进入蹦床（`vm.c`）；后续扩展热替换机制与 `@Extern` 蹦床池。通过 `yk_vm_install` 向 core 注册，不链接时 core 照常工作 | `runtime.h`（同一头文件，`yk_vm_install` 可选） |
 | `ykc/` | 编译器（C++20）：基础类型布局（`common/`）、词法/语法/Typed HIR 检查与内置 `Prelude` 合并（`frontend/`）、共用 CFG LIR 降级（`lowering/`）、符号编码 + `.ykb` + C11 生成（`backend/`）；后续扩展 Typed HIR 插件宿主、内联、泛型实例化（值类型特化、引用类型共享，见 [B3-5](./adr/batch3/5：泛型值类型特化与引用类型共享.md)） | `compiler.h`（后续 M5 补 `plugin.h`） |
 | `ykdev/`（M6） | 开发期热更新编排（C++20）：可选的文件监视、后台调用 ykc 重编译、判定能否热替换、诊断报告，并在安全点调用 ykrt 完成替换 | `dev.h`（M6） |
 | `std/` | 核心预置库与标准库（`.yk` 源码）：M1 起含内置合并的 `std/prelude/Prelude.yk`；后续 M4 补全集合、`Result<T, E>` 等完整标准库 | — |
 | `cli/` | `yani.exe`（`main.cpp` + `msvc_toolchain.cpp`，含 `ykc` + `ykrt_vm` + `ykrt_core`；`run` / `build` 与 MSVC 定位）、`yani-host.exe`（`host_main.c` 最小 `.ykb` 壳）与 `yani_host_main.obj`（纯 AOT 最小入口） | — |
-| `tests/` | 单元测试（`unit/`）、双模一致性 `.yk` 用例（`cases/`、`runner/`）、纯 AOT 仅链 `ykrt_core` 测试（`pure_aot/`）、C11 头文件检查（`c_header_check.c`、`c_aot_header_check.c`）与宿主多空间/`@Native`/`yk_bind`/`panic`/深递归测试（`host/`） | — |
+| `tests/` | 单元测试（`unit/`）、双模一致性 `.yk` 用例（`cases/`、`runner/`）、纯 AOT 仅链 `ykrt_core` 测试（`pure_aot/`）、C11 头文件检查（`c_header_check.c`、`c_aot_header_check.c`）与宿主多空间/`@Native`/`yk_bind`/`panic`/深递归/AOT↔VM 闭包混跑测试（`host/`） | — |
 
 所有对外头文件位于 `include/yaniko/`（当前含纯 C11 宿主接口 `runtime.h`、代码生成与 VM 支持头 `aot.h`、`compiler.h` 及叠加在 `runtime.h` 之上的 C++20 仅头文件模板 `bind.hpp`）。
 

@@ -74,6 +74,25 @@ void* cppInspectNode(void* node, bool returnNil) {
     return node;
 }
 
+int32_t cppCallClosure(YkSpace* space, YkClosure* cb, int32_t x) {
+    int32_t res = 0;
+    YkStatus st = yk_closure_call(space, cb, &x, &res);
+    if (st != YK_OK) {
+        std::cerr << "cppCallClosure failed: " << static_cast<int>(st) << "\n";
+        std::exit(1);
+    }
+    return res;
+}
+
+int32_t cppCallClosureCatch(YkSpace* space, YkClosure* cb, int32_t x) {
+    int32_t res = 0;
+    YkStatus st = yk_closure_call(space, cb, &x, &res);
+    if (st == YK_ERR_PANIC) {
+        return -7777;
+    }
+    return res;
+}
+
 struct CapturedPanic {
     std::string message;
     std::vector<std::string> frames;
@@ -98,6 +117,8 @@ void registerAllTestNatives(YkSpace* space, bool useMulForAdd = false) {
     yk_space_register_native(space, "host.reenter_and_panic", yk_bind<&cppReenterAndPanic>());
     yk_space_register_native(space, "host.opt_str_echo", yk_bind<&cppOptStrEcho>());
     yk_space_register_native(space, "host.node_opt", yk_bind<&cppInspectNode>());
+    yk_space_register_native(space, "host.call_closure", yk_bind<&cppCallClosure>());
+    yk_space_register_native(space, "host.call_closure_catch", yk_bind<&cppCallClosureCatch>());
 }
 
 std::vector<uint8_t> compileHostModBytecode() {
@@ -482,6 +503,180 @@ void runPhase3HostTests(bool isVm, const std::vector<uint8_t>& bc) {
     yk_space_destroy(sp);
 }
 
+std::vector<uint8_t> compilePeerVmBytecode() {
+    const std::string peerSrc = R"(
+fun makeVmLeaf(bias: Int): (Int) -> Int {
+    var acc = bias
+    return { d ->
+        if (d < 0) panic("boom-vm-leaf")
+        val s = "leaf_${d}"
+        acc += d + s.length
+        acc
+    }
+}
+
+fun makeVmClosure(seed: Int, inner: (Int) -> Int): (Int) -> Int {
+    var vmAcc = seed
+    return { delta ->
+        val s = "v_${delta}"
+        val innerRes = inner(delta)
+        vmAcc += innerRes + s.length
+        vmAcc
+    }
+}
+
+fun driveVmClosureChurn(cb: (Int) -> Int, iters: Int): Int {
+    var total = 0
+    var i = 0
+    while (i < iters) {
+        val tmp = "vm_${i}"
+        total += cb((i % 3) + 1) + (tmp.length % 2)
+        i += 1
+    }
+    return total
+}
+)";
+    YkCompileOptions opts{};
+    opts.module_name = "vm_peer";
+    opts.file_path = "vm_peer.yk";
+    opts.source_utf8 = peerSrc.data();
+    opts.source_len = peerSrc.size();
+    opts.mode = YK_COMPILE_BYTECODE;
+    opts.arch = YK_ARCH_X64;
+    YkCompileResult* res = yk_compile(&opts);
+    CHECK(res != nullptr);
+    if (yk_compile_succeeded(res) != 1) {
+        std::cerr << "peer compile failed:\n";
+        size_t dc = yk_compile_diag_count(res);
+        for (size_t i = 0; i < dc; ++i) {
+            const YkDiagnostic* d = yk_compile_diag_at(res, i);
+            if (d != nullptr && d->message != nullptr) {
+                std::cerr << "  " << d->line << ":" << d->column << ": " << d->message << "\n";
+            }
+        }
+        yk_compile_result_destroy(res);
+        std::exit(1);
+    }
+    size_t sz = 0;
+    const uint8_t* ptr = yk_compile_output_bytes(res, &sz);
+    std::vector<uint8_t> out(ptr, ptr + sz);
+    yk_compile_result_destroy(res);
+    return out;
+}
+
+void runPhase4HostTests(const std::vector<uint8_t>& hostBc, const std::vector<uint8_t>& peerBc) {
+    // 1. 验证 AOT / VM 下 @Native 回调内 yk_closure_call 及不跨 C++ 帧的 panic 捕获
+    for (int modeIdx = 0; modeIdx < 2; ++modeIdx) {
+        bool isVm = (modeIdx == 1);
+        YkSpace* sp = yk_space_create();
+        registerAllTestNatives(sp);
+        if (isVm) {
+            char mn[64] = {0};
+            CHECK(yk_space_load_bytecode(sp, hostBc.data(), hostBc.size(), mn, sizeof(mn)) == YK_OK);
+        } else {
+            CHECK(yk_space_load_module(sp, "host_mod") == YK_OK);
+        }
+        int32_t res = 0;
+        CHECK(yk_space_call(sp, "host_mod", "testPhase4NativeClosureBridge", nullptr, &res) == YK_OK);
+        // ok1=15, ok2=22, caught=-7777 (+100000), driveSamLoop(3)=13 => 15*100 + 22 + 100000 + 13 = 101535
+        CHECK(res == 101535);
+        yk_space_destroy(sp);
+    }
+
+    // 2. 同 Space 下 AOT 与 VM 模块加载及闭包高频互调 (VM -> AOT -> VM 与 AOT -> VM 乒乓 + GC)
+    {
+        YkSpace* sp = yk_space_create();
+        registerAllTestNatives(sp);
+        CHECK(yk_space_load_module(sp, "host_mod") == YK_OK);
+        char peerMn[64] = {0};
+        CHECK(yk_space_load_bytecode(sp, peerBc.data(), peerBc.size(), peerMn, sizeof(peerMn)) == YK_OK);
+        CHECK(std::string(peerMn) == "vm_peer");
+
+        YkGcStats baseStats{};
+        yk_gc_collect(sp);
+        yk_gc_stats(sp, &baseStats);
+
+        int32_t leafBias = 10;
+        YkClosure* vmLeaf = nullptr;
+        CHECK(yk_space_call(sp, "vm_peer", "makeVmLeaf", &leafBias, &vmLeaf) == YK_OK);
+        CHECK(vmLeaf != nullptr);
+        yk_root_add(sp, vmLeaf);
+
+        struct WrapArgs {
+            int32_t seed;
+            YkClosure* inner;
+        };
+        WrapArgs aotArgs{100, vmLeaf};
+        YkClosure* aotMid = nullptr;
+        CHECK(yk_space_call(sp, "host_mod", "makeAotClosure", &aotArgs, &aotMid) == YK_OK);
+        CHECK(aotMid != nullptr);
+        yk_root_add(sp, aotMid);
+
+        WrapArgs vmArgs{1000, aotMid};
+        YkClosure* vmOuter = nullptr;
+        CHECK(yk_space_call(sp, "vm_peer", "makeVmClosure", &vmArgs, &vmOuter) == YK_OK);
+        CHECK(vmOuter != nullptr);
+        yk_root_add(sp, vmOuter);
+
+        // 先通过 AOT 驱动 3 层闭包乒乓链 (AOT -> VM -> AOT -> VM) 120 次并分配垃圾对象
+        struct ChurnArgs {
+            YkClosure* cb;
+            int32_t iters;
+        };
+        ChurnArgs aotChurn{vmOuter, 120};
+        int32_t aotSum = 0;
+        CHECK(yk_space_call(sp, "host_mod", "driveClosureChurn", &aotChurn, &aotSum) == YK_OK);
+        CHECK(aotSum > 1000);
+
+        // 再通过 VM 驱动 AOT 中层闭包 (VM -> AOT -> VM) 120 次并分配垃圾对象
+        ChurnArgs vmChurn{aotMid, 120};
+        int32_t vmSum = 0;
+        CHECK(yk_space_call(sp, "vm_peer", "driveVmClosureChurn", &vmChurn, &vmSum) == YK_OK);
+        CHECK(vmSum > 1000);
+
+        // 触发跨 AOT/VM 闭包 panic 展开（VM vmOuter -> AOT aotMid -> VM vmLeaf(-1) -> panic）
+        CapturedPanic cap{};
+        yk_space_set_panic_hook(sp, testPanicHook, &cap);
+        int32_t neg = -1;
+        int32_t panicRet = 0;
+        CHECK(yk_closure_call(sp, vmOuter, &neg, &panicRet) == YK_ERR_PANIC);
+        CHECK(cap.message == "boom-vm-leaf");
+        bool sawVmLeaf = false;
+        bool sawAotMid = false;
+        bool sawVmOuter = false;
+        for (const auto& f : cap.frames) {
+            if (f.find("makeVmLeaf") != std::string::npos) {
+                sawVmLeaf = true;
+            }
+            if (f.find("makeAotClosure") != std::string::npos) {
+                sawAotMid = true;
+            }
+            if (f.find("makeVmClosure") != std::string::npos) {
+                sawVmOuter = true;
+            }
+        }
+        CHECK(sawVmLeaf && sawAotMid && sawVmOuter);
+        yk_space_set_panic_hook(sp, nullptr, nullptr);
+
+        // panic 展开后空间依然健康可继续调用
+        int32_t pos = 2;
+        int32_t postRet = 0;
+        CHECK(yk_closure_call(sp, vmOuter, &pos, &postRet) == YK_OK);
+        CHECK(postRet > 0);
+
+        // 释放闭包的根并完整回收，核对无泄漏
+        yk_root_remove(sp, vmOuter);
+        yk_root_remove(sp, aotMid);
+        yk_root_remove(sp, vmLeaf);
+        yk_gc_collect(sp);
+        YkGcStats endStats{};
+        yk_gc_stats(sp, &endStats);
+        CHECK(endStats.live_objects == baseStats.live_objects);
+
+        yk_space_destroy(sp);
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -537,6 +732,8 @@ int main(int argc, char** argv) {
     runOopPhase2HostTests(true, bc);
     runPhase3HostTests(false, bc);
     runPhase3HostTests(true, bc);
+    auto peerBc = compilePeerVmBytecode();
+    runPhase4HostTests(bc, peerBc);
 
     // 子进程异常退出断言
     SubprocResult conc = runSelfMode(argv[0], "--child-concurrent-space");

@@ -57,7 +57,9 @@ private:
     void parseTypeBody(AstTypeDecl& td);
     void parsePropertyAccessors(AstStructFieldDecl& fld);
     void parseCallArgs(std::vector<AstCallArg>& outArgs);
-    std::unique_ptr<AstTrailingLambda> parseTrailingLambda();
+    bool looksLikeLambdaParamHeader() const;
+    std::unique_ptr<AstExpr> parseLambdaExpr(std::string label);
+    void parseBlockBodyInto(AstExpr& block);
 
     std::unique_ptr<AstStmt> parseStmt();
     std::unique_ptr<AstStmt> parseVarOrDestructureStmt(bool isVal, bool isLateinit = false);

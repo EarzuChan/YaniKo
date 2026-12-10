@@ -110,3 +110,28 @@ fun checkOps(a: AnyRef, n: Int?, r: Res): Int {
     YK_ASSERT_CONTAINS(dump, "enum.field.get");
     YK_ASSERT_CONTAINS(dump, "panic.lateinit");
 }
+
+YK_TEST(lowering_phase4_closures_and_boxing) {
+    const std::string dump = lowerToDump(R"(
+fun interface Mapper {
+    fun apply(x: Int): Int
+}
+fun makeAcc(start: Int): () -> Int {
+    var acc = start
+    return {
+        acc += 1
+        acc
+    }
+}
+fun runSam(m: Mapper, v: Int): Int = m.apply(v)
+fun main(): Int {
+    val fn = makeAcc(10)
+    return fn() + runSam(Mapper { it * 2 }, 5)
+}
+)");
+    YK_ASSERT_CONTAINS(dump, "closure.new");
+    YK_ASSERT_CONTAINS(dump, "closure.call");
+    YK_ASSERT_CONTAINS(dump, "class.alloc.YkBox<Int>");
+    YK_ASSERT_CONTAINS(dump, "class.field.get");
+    YK_ASSERT_CONTAINS(dump, "class.field.set");
+}

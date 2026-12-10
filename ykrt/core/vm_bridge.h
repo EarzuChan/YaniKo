@@ -17,6 +17,7 @@ typedef struct YkVmHooks {
     void (*scan_vm_roots)(void* vm_state, YkRootVisitFn visitor, void* ctx);
     void* (*get_frame_watermark)(void* vm_state);
     void (*restore_frame_watermark)(void* vm_state, void* watermark);
+    void (*invoke_trampoline)(YkSpace* space, void* vm_state, void* vm_ctx, void* env, const void* args, void* ret);
 } YkVmHooks;
 
 #define YKRT_GC_MARK_MASK ((uintptr_t)0x3u)
@@ -27,6 +28,7 @@ static inline const YkTypeDesc* ykrt_obj_type_desc(const YkObjHeader* hdr) {
 }
 
 void ykrt_register_vm(const YkVmHooks* hooks);
+YkClosure* ykrt_vm_closure_new(YkSpace* space, void* env, void* vm_ctx);
 void ykrt_gc_scan_value(const void* base, const YkTypeDesc* td, YkRootVisitFn visitor, void* ctx);
 void ykrt_space_set_error(YkSpace* space, const char* message);
 uint32_t ykrt_space_vm_max_frames(const YkSpace* space);

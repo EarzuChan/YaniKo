@@ -88,6 +88,8 @@ YkTypeKind toRuntimeTypeKind(const TypeTable& types, TypeId id) {
         return types.get(id).isNullableValue ? YK_TYPE_NULLABLE_VALUE : toRuntimeTypeKind(types, types.get(id).elemType);
     case TypeKind::NullableNothing:
         return YK_TYPE_U8;
+    case TypeKind::Function:
+        return YK_TYPE_CLOSURE;
     default:
         return YK_TYPE_UNIT;
     }
@@ -137,6 +139,8 @@ uint8_t toSubType(const TypeTable& types, TypeId id) {
         return static_cast<uint8_t>(types.get(id).isNullableValue ? YK_STY_AGG : YK_STY_REF);
     case TypeKind::NullableNothing:
         return YK_STY_U8;
+    case TypeKind::Function:
+        return YK_STY_REF;
     default:
         return YK_STY_UNIT;
     }
@@ -238,6 +242,31 @@ std::vector<uint8_t> emitBytecode(const LirModule& mod) {
     std::vector<EmittedFunc> emittedFuncs;
     emittedFuncs.reserve(mod.functions.size());
 
+    struct CallSigEntry {
+        uint32_t retTypeIdx = 0;
+        std::vector<uint32_t> paramTypeIndices;
+    };
+    std::vector<CallSigEntry> callSigs;
+    std::unordered_map<std::string, uint32_t> callSigMap;
+    auto internCallSig = [&](uint32_t retTypeIdx, const std::vector<uint32_t>& paramTypes) -> uint32_t {
+        std::string key = std::to_string(retTypeIdx) + "(";
+        for (size_t i = 0; i < paramTypes.size(); ++i) {
+            if (i > 0) {
+                key += ",";
+            }
+            key += std::to_string(paramTypes[i]);
+        }
+        key += ")";
+        auto it = callSigMap.find(key);
+        if (it != callSigMap.end()) {
+            return it->second;
+        }
+        uint32_t id = static_cast<uint32_t>(callSigs.size());
+        callSigs.push_back(CallSigEntry{retTypeIdx, paramTypes});
+        callSigMap.emplace(std::move(key), id);
+        return id;
+    };
+
     for (const auto& fn : mod.functions) {
         EmittedFunc ef;
         ef.name = fn.name;
@@ -267,6 +296,8 @@ std::vector<uint8_t> emitBytecode(const LirModule& mod) {
                     if (inst.op == LirOp::VCall) {
                         usesVCall = true;
                     }
+                } else if (inst.op == LirOp::CallClosure) {
+                    maxCallArgs = std::max(maxCallArgs, static_cast<uint16_t>(inst.args.size() + 1u));
                 } else if (inst.op == LirOp::StrDecodeNext) {
                     usesDecodeNext = true;
                 }
@@ -630,6 +661,39 @@ std::vector<uint8_t> emitBytecode(const LirModule& mod) {
                     emitWithLine(yk_encode_insn_aimm(YK_OP_PANIC_LATEINIT, 0u, 0u, cidx), line);
                     break;
                 }
+                case LirOp::ClosureNew: {
+                    uint8_t hasEnv = (inst.lhs != INVALID_LIR_ID) ? 1u : 0u;
+                    uint16_t envReg = hasEnv ? static_cast<uint16_t>(inst.lhs) : 0u;
+                    emitWithLine(yk_encode_insn_abc(YK_OP_CLOSURE_NEW, hasEnv, static_cast<uint16_t>(inst.dst), envReg, static_cast<uint16_t>(inst.targetId)), line);
+                    break;
+                }
+                case LirOp::CallClosure: {
+                    emitWithLine(yk_encode_insn_abc(YK_OP_MOV, 0u, argWindowBase, static_cast<uint16_t>(inst.lhs), 0u), line);
+                    std::vector<uint32_t> argTypes;
+                    argTypes.reserve(inst.args.size());
+                    for (size_t ai = 0; ai < inst.args.size(); ++ai) {
+                        uint16_t dstReg = static_cast<uint16_t>(argWindowBase + 1u + ai);
+                        uint16_t srcReg = static_cast<uint16_t>(inst.args[ai]);
+                        TypeId pt = fn.locals[srcReg].type;
+                        argTypes.push_back(mod.types.isValid(pt) ? pt : 0u);
+                        if (mod.types.isAggregate(pt)) {
+                            emitWithLine(yk_encode_insn_abc(YK_OP_MOV_PTR, 0u, dstReg, srcReg, 0u), line);
+                        } else {
+                            emitWithLine(yk_encode_insn_abc(YK_OP_MOV, 0u, dstReg, srcReg, 0u), line);
+                        }
+                    }
+                    TypeId retTypeId = (inst.dst != INVALID_LIR_ID && mod.types.isValid(inst.type)) ? inst.type : mod.types.unitType();
+                    uint32_t sigIdx = internCallSig(mod.types.isValid(retTypeId) ? retTypeId : 0u, argTypes);
+                    uint16_t dstReg = (inst.dst != INVALID_LIR_ID) ? static_cast<uint16_t>(inst.dst) : argWindowBase;
+                    if (regCount <= dstReg) {
+                        regCount = static_cast<uint16_t>(dstReg + 1u);
+                        while (ef.localTypeIndices.size() < regCount) {
+                            ef.localTypeIndices.push_back(0u);
+                        }
+                    }
+                    emitWithLine(yk_encode_insn_abc(YK_OP_CALL_CLOSURE, static_cast<uint8_t>(inst.args.size()), dstReg, argWindowBase, static_cast<uint16_t>(sigIdx)), line);
+                    break;
+                }
                 }
             }
 
@@ -809,6 +873,15 @@ std::vector<uint8_t> emitBytecode(const LirModule& mod) {
         for (const auto& le : ef.lines) {
             writeU32(out, le.pc);
             writeU32(out, le.line);
+        }
+    }
+
+    writeU32(out, static_cast<uint32_t>(callSigs.size()));
+    for (const auto& sig : callSigs) {
+        writeU32(out, sig.retTypeIdx);
+        writeU16(out, static_cast<uint16_t>(sig.paramTypeIndices.size()));
+        for (uint32_t pty : sig.paramTypeIndices) {
+            writeU32(out, pty);
         }
     }
 

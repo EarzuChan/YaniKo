@@ -82,7 +82,7 @@ fun main() {
     // 局部 interface 与局部 class（含只读捕获与递归构造）
     val factor = 3
     val prefix = "L"
-    {
+    if (true) {
         interface Scaled {
             fun value(): Int
         }

@@ -6,6 +6,7 @@
 
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace yk {
@@ -24,6 +25,31 @@ private:
         bool isLateinit = false;
         TypeId type = INVALID_TYPE_ID;
         bool isLocalFuncCapture = false;
+        bool isBoxed = false;
+        uint32_t boxLocalId = INVALID_LIR_ID;
+        TypeId boxClassType = INVALID_TYPE_ID;
+    };
+
+    struct CaptureOrigin {
+        enum class Kind : uint8_t {
+            Local,
+            This
+        };
+        Kind kind = Kind::Local;
+        size_t originScopeIdx = 0;
+        std::string varName;
+        uint32_t storageId = 0;
+        bool storageIsParam = false;
+        TypeId storageType = INVALID_TYPE_ID;
+        TypeId semanticType = INVALID_TYPE_ID;
+        bool isBoxed = false;
+        bool isLateinit = false;
+        bool isThisClass = false;
+        bool isThisMutating = false;
+
+        uint64_t key() const {
+            return ((kind == Kind::This ? 1ULL : 0ULL) << 63u) | (static_cast<uint64_t>(originScopeIdx) << 32u) | static_cast<uint64_t>(storageId);
+        }
     };
 
     struct GlobalInfo {
@@ -231,6 +257,7 @@ private:
         size_t primaryParamCount = 0;
         std::vector<bool> primaryParamIsField;
         std::vector<HirCapture> captures;
+        std::vector<CaptureOrigin> captureOrigins;
     };
 
     struct InterfaceMethodSig {
@@ -277,6 +304,7 @@ private:
         size_t barrierScopeDepth = 0;
         uint32_t nextLocalId = 0;
         std::vector<HirCapture> captures;
+        std::vector<CaptureOrigin> captureOrigins;
         std::unordered_map<uint64_t, uint32_t> outerKeyToCaptureId;
         HirFunction* hirFunc = nullptr;
     };
@@ -290,6 +318,62 @@ private:
         TypeId typeId = INVALID_TYPE_ID;
         size_t barrierScopeDepth = 0;
         std::unordered_map<uint64_t, uint32_t> outerKeyToFieldIdx;
+    };
+
+    struct ActiveLambdaCapture {
+        CaptureOrigin origin;
+        uint32_t fieldIndex = 0;
+        SourceLoc loc;
+    };
+
+    struct ActiveLambdaCtx {
+        size_t barrierScopeDepth = 0;
+        std::string label;
+        bool hasExpectedReturn = false;
+        TypeId expectedReturnType = INVALID_TYPE_ID;
+        uint32_t nextLocalId = 1;
+        std::vector<ActiveLambdaCapture> captures;
+        std::unordered_map<uint64_t, uint32_t> outerKeyToFieldIdx;
+        std::vector<HirExpr*> envParamRefs;
+        std::vector<HirExpr*> labeledReturnExprs;
+        std::vector<TypeId> labeledReturnTypes;
+    };
+
+    enum class CaptureBarrierKind : uint8_t {
+        LocalFunc,
+        LocalType,
+        Lambda
+    };
+
+    struct CaptureBarrier {
+        CaptureBarrierKind kind = CaptureBarrierKind::Lambda;
+        size_t scopeDepth = 0;
+        size_t ctxIndex = 0;
+    };
+
+    struct EnclosingThisCtx {
+        TypeId structType = INVALID_TYPE_ID;
+        size_t scopeIdx = 0;
+        uint32_t localId = 0;
+        bool isParam = true;
+        bool isClass = false;
+        bool isMutating = false;
+        bool isCtorOrInit = false;
+    };
+
+    struct SamWrapperInfo {
+        TypeId ifaceType = INVALID_TYPE_ID;
+        TypeId classType = INVALID_TYPE_ID;
+        TypeId fnType = INVALID_TYPE_ID;
+        uint32_t ctorFuncId = INVALID_LIR_ID;
+        uint32_t methodFuncId = INVALID_LIR_ID;
+    };
+
+    struct AstCallArgView {
+        SourceLoc loc;
+        std::string name;
+        const AstExpr* value = nullptr;
+        std::string implicitLabel;
     };
 
     struct LoopCtx {
@@ -317,6 +401,10 @@ private:
         bool inGlobalInit = false;
         std::vector<ActiveLocalFuncCtx> activeLocalFuncs;
         std::vector<ActiveLocalTypeCtx> activeLocalTypes;
+        std::vector<ActiveLambdaCtx> activeLambdas;
+        std::vector<CaptureBarrier> captureBarriers;
+        std::vector<EnclosingThisCtx> enclosingThisStack;
+        std::unordered_set<const void*> boxedVarDecls;
         std::vector<LoopCtx> loops;
         int deferDepth = 0;
         std::vector<size_t> deferLoopBases;
@@ -363,20 +451,42 @@ private:
     bool exprUsesFieldKeyword(const AstExpr* expr) const;
     void collectAssignedFields(const AstExpr* expr, std::unordered_map<uint32_t, bool>& outAssigned, TypeId ownerType) const;
 
-    int matchOverload(const std::vector<uint32_t>& candidates, const std::vector<AstCallArg>& callArgs, const std::vector<TypeId>* precheckedArgTypes, uint32_t& outMatchedId, std::vector<uint32_t>& outEvalOrderParamIdx,
+    int matchOverload(const std::vector<uint32_t>& candidates, const std::vector<AstCallArgView>& callArgs, const std::vector<TypeId>* precheckedArgTypes, uint32_t& outMatchedId, std::vector<uint32_t>& outEvalOrderParamIdx,
                       const SourceLoc& callLoc, const std::string& funcDisplayName);
     bool checkLiteralFitsType(const AstExpr& litExpr, TypeId targetType, uint64_t& outBits, std::string& outErr);
     int scoreLiteralSpecificity(const AstExpr& expr, TypeId candidateParamType) const;
-    std::vector<HirCallArgInit> checkAndOrderCallArgs(const std::vector<AstCallArg>& callArgs, const std::vector<TypeId>& paramTypes, const std::vector<std::string>& paramNames, const std::vector<const AstExpr*>& paramDefaults,
+    std::vector<HirCallArgInit> checkAndOrderCallArgs(const std::vector<AstCallArgView>& callArgs, const std::vector<TypeId>& paramTypes, const std::vector<std::string>& paramNames, const std::vector<const AstExpr*>& paramDefaults,
                                                       bool isCallSiteExprs);
+    std::vector<AstCallArgView> buildCallArgViews(const std::vector<AstCallArg>& callArgs, const AstExpr* trailingLambda, const std::string& implicitLabel) const;
+    bool canMatchLambdaOrFuncRef(const AstExpr& argAst, TypeId expectedType, int& outMatchScore) const;
     std::unique_ptr<HirExpr> cloneWithParamSubstitution(const AstExpr& defaultAst, TypeId expectedType, const std::vector<TypeId>& paramTypes, const std::vector<std::string>& paramNames);
     std::unique_ptr<HirExpr> checkDefaultExprImpl(const AstExpr& expr, TypeId expectedType, const std::vector<TypeId>& paramTypes, const std::vector<std::string>& paramNames, size_t maxParamIdx);
+
+    void collectBoxedVarDeclsForFunc(const AstFuncDecl& astFunc);
+    void collectBoxedVarDeclsForExpr(const AstExpr* expr);
+    void collectBoxedVarDeclsForTypeBody(const AstTypeDecl& st, bool includeInit, const AstExpr* extraExpr = nullptr, const std::vector<AstParam>* extraParams = nullptr);
+    TypeId getOrCreateVarBoxClass(TypeId valueType);
+    const SamWrapperInfo* getOrCreateSamWrapper(TypeId ifaceType);
+    bool extractFunInterfaceMethodSig(TypeId ifaceType, InterfaceMethodSig& outSig) const;
+    TypeId unwrapFunExpected(TypeId expectedType) const;
+    bool checkTypeCheckAndCastTargetAllowed(TypeId targetType, const SourceLoc& loc, const char* op) const;
+    std::unique_ptr<HirExpr> wrapSamLambdaOrFuncRef(TypeId samIfaceType, const AstExpr& argAst, const SourceLoc& loc, const std::string& implicitLabel);
+    std::unique_ptr<HirExpr> checkLambdaExpr(const AstExpr& expr, TypeId expectedType, const std::string& implicitLabel);
+    std::unique_ptr<HirExpr> checkFuncRefExpr(const AstExpr& expr, TypeId expectedType);
+    std::unique_ptr<HirExpr> checkClosureCall(const AstExpr& expr, std::unique_ptr<HirExpr> calleeHir, const std::vector<AstCallArgView>& args);
 
     uint32_t allocLocalId();
     void pushScope();
     void popScope();
     bool declareLocal(const std::string& name, LocalBinding binding, const SourceLoc& loc);
-    const LocalBinding* lookupLocal(const std::string& name, bool* outCrossedLocalFunc = nullptr, uint32_t* outCapturedId = nullptr, bool* outCrossedLocalType = nullptr, uint32_t* outTypeCapFieldIdx = nullptr);
+    const LocalBinding* lookupLocal(const std::string& name, size_t* outScopeIdx = nullptr) const;
+    bool hasCrossedBarrierForScope(size_t originScopeIdx) const;
+    CaptureOrigin makeLocalCaptureOrigin(const std::string& name, const LocalBinding& lb, size_t originScopeIdx) const;
+    CaptureOrigin makeThisCaptureOrigin(const EnclosingThisCtx& tctx) const;
+    std::unique_ptr<HirExpr> buildCapturedStorageReadExpr(const CaptureOrigin& origin, const SourceLoc& loc);
+    std::unique_ptr<HirExpr> buildLocalValueReadExpr(const std::string& name, const LocalBinding& lb, size_t originScopeIdx, const SourceLoc& loc);
+    std::unique_ptr<HirExpr> buildThisRefExpr(const EnclosingThisCtx& tctx, const SourceLoc& loc);
+    std::unique_ptr<HirExpr> buildThisRefExpr(const SourceLoc& loc);
     const LocalFuncInfo* lookupLocalFunc(const std::string& name) const;
     const std::vector<uint32_t>* lookupLocalFuncOverloads(const std::string& name) const;
     const GlobalInfo* lookupGlobal(const std::string& name) const;
@@ -414,7 +524,12 @@ private:
     std::vector<std::unique_ptr<AstTypeDecl>> m_ownedAnonDecls;
 
     std::vector<std::unique_ptr<LocalFuncInfo>> m_localFuncs;
+    std::unordered_map<TypeId, TypeId> m_varBoxClasses;
+    std::unordered_map<TypeId, SamWrapperInfo> m_samWrappers;
     uint32_t m_nextLocalFuncId = 0;
+    uint32_t m_nextLambdaId = 1;
+    uint32_t m_nextBoxClassId = 1;
+    uint32_t m_nextSamClassId = 1;
     uint32_t m_nextLocalTypeUniqueId = 1;
     uint32_t m_nextLoopId = 1;
 

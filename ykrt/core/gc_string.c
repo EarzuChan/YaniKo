@@ -66,6 +66,9 @@ static const YkTypeDesc g_yk_opaque_type_desc = {0ULL, "Opaque", YK_TYPE_UNIT, (
 static const YkTypeDesc g_yk_string_type_desc = {YK_STRING_TYPE_ID, "String", YK_TYPE_STRING, (uint32_t)sizeof(void*), (uint32_t)sizeof(void*), 0u, NULL, 0u, 0u, NULL, 3u, g_yk_string_vtable, NULL, 0u, NULL, 0u, 0u, 0u, NULL, 0u, NULL};
 static const YkTypeDesc g_yk_native_wrapper_type_desc = {
     0x594B5F4E41545752ULL, "NativeWrapper", YK_TYPE_NATIVE_WRAPPER, (uint32_t)sizeof(YkNativeWrapper), (uint32_t)sizeof(void*), 0u, NULL, 0u, 0u, NULL, 0u, NULL, NULL, 0u, NULL, 0u, 0u, 0u, NULL, 0u, NULL};
+static const uint32_t g_yk_closure_ref_offsets[1] = {(uint32_t)offsetof(YkClosure, env)};
+static const YkTypeDesc g_yk_closure_type_desc = {
+    YK_CLOSURE_TYPE_ID, "<lambda>", YK_TYPE_CLOSURE, (uint32_t)sizeof(YkClosure), (uint32_t)sizeof(void*), 1u, g_yk_closure_ref_offsets, 0u, 0u, NULL, 0u, NULL, NULL, 0u, NULL, 0u, 0u, 0u, NULL, 0u, NULL};
 
 static size_t align_up_size(size_t v, size_t align) {
     return (v + align - 1u) & ~(align - 1u);
@@ -135,7 +138,8 @@ void ykrt_gc_scan_value(const void* base, const YkTypeDesc* td, YkRootVisitFn vi
     case YK_TYPE_STRING:
     case YK_TYPE_ANYREF:
     case YK_TYPE_INTERFACE:
-    case YK_TYPE_CLASS: {
+    case YK_TYPE_CLASS:
+    case YK_TYPE_CLOSURE: {
         void* obj = NULL;
         memcpy(&obj, base, sizeof(void*));
         if (obj != NULL) {
@@ -649,6 +653,26 @@ void* yk_native_wrapper_ptr(const YkNativeWrapper* wrapper) {
     return (wrapper != NULL) ? wrapper->native_ptr : NULL;
 }
 
+YkClosure* yk_closure_new(YkSpace* space, YkClosureEntryFn entry, void* env) {
+    YkClosure* c = (YkClosure*)yk_alloc(space, &g_yk_closure_type_desc, sizeof(YkClosure));
+    c->id_hash = 0u;
+    c->reserved_pad = 0u;
+    c->entry = entry;
+    c->env = env;
+    c->vm_ctx = NULL;
+    return c;
+}
+
+YkClosure* ykrt_vm_closure_new(YkSpace* space, void* env, void* vm_ctx) {
+    YkClosure* c = (YkClosure*)yk_alloc(space, &g_yk_closure_type_desc, sizeof(YkClosure));
+    c->id_hash = 0u;
+    c->reserved_pad = 0u;
+    c->entry = ykrt_vm_closure_trampoline;
+    c->env = env;
+    c->vm_ctx = vm_ctx;
+    return c;
+}
+
 int32_t yk_object_identity_hash(YkSpace* space, void* obj) {
     if (obj == NULL) {
         return 0;
@@ -658,7 +682,7 @@ int32_t yk_object_identity_hash(YkSpace* space, void* obj) {
         return yk_string_hash((const YkString*)obj);
     }
     uint32_t h = 0u;
-    if (td != NULL && td->kind == YK_TYPE_CLASS) {
+    if (td != NULL && (td->kind == YK_TYPE_CLASS || td->kind == YK_TYPE_CLOSURE)) {
         memcpy(&h, (const uint8_t*)obj + sizeof(YkObjHeader), sizeof(uint32_t));
     }
     if (h == 0u) {
@@ -675,7 +699,7 @@ int32_t yk_object_identity_hash(YkSpace* space, void* obj) {
         if (h == 0u) {
             h = 1u;
         }
-        if (td != NULL && td->kind == YK_TYPE_CLASS) {
+        if (td != NULL && (td->kind == YK_TYPE_CLASS || td->kind == YK_TYPE_CLOSURE)) {
             memcpy((uint8_t*)obj + sizeof(YkObjHeader), &h, sizeof(uint32_t));
         }
     }

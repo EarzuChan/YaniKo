@@ -114,8 +114,75 @@ std::string Parser::parseIdentifierName(const char* context) {
 AstTypeName Parser::parseTypeName() {
     AstTypeName tn;
     tn.loc = peek().loc;
+    if (match(TokenKind::LParen)) {
+        std::vector<AstTypeName> params;
+        bool sawDocParamName = false;
+        while (!isAtEnd() && !check(TokenKind::RParen)) {
+            while (match(TokenKind::Newline)) {
+            }
+            if (check(TokenKind::RParen)) {
+                break;
+            }
+            if (check(TokenKind::Identifier) && peek(1).kind == TokenKind::Colon) {
+                sawDocParamName = true;
+                advance();
+                advance();
+            }
+            params.push_back(parseTypeName());
+            while (match(TokenKind::Newline)) {
+            }
+            if (!match(TokenKind::Comma)) {
+                break;
+            }
+        }
+        expect(TokenKind::RParen, "expected ')' in function type");
+        if (match(TokenKind::Arrow)) {
+            while (match(TokenKind::Newline)) {
+            }
+            tn.isFuncType = true;
+            tn.funcParamTypes = std::move(params);
+            tn.funcReturnType = std::make_shared<AstTypeName>(parseTypeName());
+        } else if (!sawDocParamName && params.size() == 1 && params[0].isFuncType) {
+            tn = std::move(params[0]);
+        } else {
+            m_diag.error(peek().loc, "expected '->' in function type");
+            tn.isFuncType = true;
+            tn.funcParamTypes = std::move(params);
+        }
+        if (match(TokenKind::Question)) {
+            tn.isNullable = true;
+            if (check(TokenKind::Question)) {
+                m_diag.error(peek().loc, "double nullable type '??' is not allowed");
+                while (match(TokenKind::Question)) {
+                }
+            }
+        }
+        return tn;
+    }
+
     tn.name = parseIdentifierName("type name");
-    while (match(TokenKind::Dot)) {
+    while (check(TokenKind::Dot)) {
+        if (peek(1).kind == TokenKind::LParen) {
+            m_diag.error(peek().loc, "receiver function types are not supported in M2 (planned for M4)");
+            advance();
+            advance();
+            int depth = 1;
+            while (!isAtEnd() && depth > 0) {
+                if (match(TokenKind::LParen)) {
+                    ++depth;
+                } else if (match(TokenKind::RParen)) {
+                    --depth;
+                } else {
+                    advance();
+                }
+            }
+            if (match(TokenKind::Arrow)) {
+                (void)parseTypeName();
+            }
+            tn.isReceiverFuncType = true;
+            return tn;
+        }
+        advance();
         tn.name += "." + parseIdentifierName("nested type name");
     }
     if (match(TokenKind::Lt)) {
@@ -966,47 +1033,233 @@ void Parser::parseCallArgs(std::vector<AstCallArg>& outArgs) {
     }
 }
 
-std::unique_ptr<AstTrailingLambda> Parser::parseTrailingLambda() {
-    auto lam = std::make_unique<AstTrailingLambda>();
+bool Parser::looksLikeLambdaParamHeader() const {
+    size_t p = 0;
+    auto tokAt = [&](size_t off) -> const Token& { return peek(off); };
+    while (tokAt(p).kind == TokenKind::Newline) {
+        ++p;
+    }
+    if (tokAt(p).kind == TokenKind::Arrow) {
+        return true;
+    }
+    auto skipSimpleType = [&](size_t& idx) -> bool {
+        while (tokAt(idx).kind == TokenKind::Newline) {
+            ++idx;
+        }
+        if (tokAt(idx).kind == TokenKind::LParen) {
+            int depth = 0;
+            while (tokAt(idx).kind != TokenKind::EndOfFile) {
+                if (tokAt(idx).kind == TokenKind::LParen) {
+                    ++depth;
+                } else if (tokAt(idx).kind == TokenKind::RParen) {
+                    --depth;
+                    if (depth == 0) {
+                        ++idx;
+                        break;
+                    }
+                }
+                ++idx;
+            }
+            while (tokAt(idx).kind == TokenKind::Newline) {
+                ++idx;
+            }
+            if (tokAt(idx).kind == TokenKind::Arrow) {
+                ++idx;
+                return true;
+            }
+            if (tokAt(idx).kind == TokenKind::Question) {
+                ++idx;
+            }
+            return true;
+        }
+        if (tokAt(idx).kind != TokenKind::Identifier) {
+            return false;
+        }
+        ++idx;
+        while (tokAt(idx).kind == TokenKind::Dot) {
+            ++idx;
+            if (tokAt(idx).kind != TokenKind::Identifier) {
+                return false;
+            }
+            ++idx;
+        }
+        if (tokAt(idx).kind == TokenKind::Lt) {
+            int depth = 0;
+            while (tokAt(idx).kind != TokenKind::EndOfFile) {
+                if (tokAt(idx).kind == TokenKind::Lt) {
+                    ++depth;
+                } else if (tokAt(idx).kind == TokenKind::Gt) {
+                    --depth;
+                    if (depth == 0) {
+                        ++idx;
+                        break;
+                    }
+                }
+                ++idx;
+            }
+        }
+        while (tokAt(idx).kind == TokenKind::Question) {
+            ++idx;
+        }
+        return true;
+    };
+
+    auto skipFullType = [&](size_t& idx) -> bool {
+        if (!skipSimpleType(idx)) {
+            return false;
+        }
+        while (tokAt(idx - 1).kind == TokenKind::Arrow) {
+            if (!skipSimpleType(idx)) {
+                return false;
+            }
+        }
+        return true;
+    };
+
+    while (true) {
+        while (tokAt(p).kind == TokenKind::Newline) {
+            ++p;
+        }
+        if (tokAt(p).kind == TokenKind::Arrow) {
+            return true;
+        }
+        if (tokAt(p).kind == TokenKind::LParen) {
+            ++p;
+            while (tokAt(p).kind != TokenKind::EndOfFile && tokAt(p).kind != TokenKind::RParen) {
+                while (tokAt(p).kind == TokenKind::Newline) {
+                    ++p;
+                }
+                if (tokAt(p).kind == TokenKind::RParen) {
+                    break;
+                }
+                if (tokAt(p).kind != TokenKind::Identifier) {
+                    return false;
+                }
+                ++p;
+                if (tokAt(p).kind == TokenKind::Colon) {
+                    ++p;
+                    if (!skipFullType(p)) {
+                        return false;
+                    }
+                }
+                while (tokAt(p).kind == TokenKind::Newline) {
+                    ++p;
+                }
+                if (tokAt(p).kind == TokenKind::Comma) {
+                    ++p;
+                } else {
+                    break;
+                }
+            }
+            if (tokAt(p).kind != TokenKind::RParen) {
+                return false;
+            }
+            ++p;
+            if (tokAt(p).kind == TokenKind::Colon) {
+                ++p;
+                if (!skipFullType(p)) {
+                    return false;
+                }
+            }
+        } else if (tokAt(p).kind == TokenKind::Identifier) {
+            ++p;
+            if (tokAt(p).kind == TokenKind::Colon) {
+                ++p;
+                if (!skipFullType(p)) {
+                    return false;
+                }
+            }
+        } else {
+            return false;
+        }
+
+        while (tokAt(p).kind == TokenKind::Newline) {
+            ++p;
+        }
+        if (tokAt(p).kind == TokenKind::Arrow) {
+            return true;
+        }
+        if (tokAt(p).kind == TokenKind::Comma) {
+            ++p;
+            continue;
+        }
+        return false;
+    }
+}
+
+std::unique_ptr<AstExpr> Parser::parseLambdaExpr(std::string label) {
+    auto lam = std::make_unique<AstExpr>();
+    lam->kind = AstExpr::Kind::Lambda;
     lam->loc = peek().loc;
+    lam->label = std::move(label);
     expect(TokenKind::LBrace, "expected '{'");
     skipSeparators();
 
-    // 检查是否带参数声明 `i -> ...`
-    if (check(TokenKind::Identifier) && peek(1).kind == TokenKind::Arrow) {
-        lam->hasParam = true;
-        lam->paramName = advance().text;
-        advance(); // '->'
+    if (looksLikeLambdaParamHeader()) {
+        lam->hasExplicitArrow = true;
+        while (!isAtEnd() && !check(TokenKind::Arrow)) {
+            if (match(TokenKind::LParen)) {
+                AstLambdaParam lp;
+                lp.loc = previous().loc;
+                lp.isDestructure = true;
+                while (!isAtEnd() && !check(TokenKind::RParen)) {
+                    while (match(TokenKind::Newline)) {
+                    }
+                    if (check(TokenKind::RParen)) {
+                        break;
+                    }
+                    AstDestructureItem di;
+                    di.loc = peek().loc;
+                    di.name = parseIdentifierName("lambda destructured parameter name");
+                    di.isWildcard = (di.name == "_");
+                    if (match(TokenKind::Colon)) {
+                        di.hasTypeAnnot = true;
+                        di.typeAnnot = parseTypeName();
+                    }
+                    lp.destructureItems.push_back(std::move(di));
+                    while (match(TokenKind::Newline)) {
+                    }
+                    if (!match(TokenKind::Comma)) {
+                        break;
+                    }
+                }
+                expect(TokenKind::RParen, "expected ')' after destructured lambda parameter");
+                if (match(TokenKind::Colon)) {
+                    lp.hasTypeAnnot = true;
+                    lp.typeAnnot = parseTypeName();
+                }
+                lam->lambdaParams.push_back(std::move(lp));
+            } else {
+                AstLambdaParam lp;
+                lp.loc = peek().loc;
+                lp.name = parseIdentifierName("lambda parameter name");
+                if (match(TokenKind::Colon)) {
+                    lp.hasTypeAnnot = true;
+                    lp.typeAnnot = parseTypeName();
+                }
+                lam->lambdaParams.push_back(std::move(lp));
+            }
+            while (match(TokenKind::Newline)) {
+            }
+            if (match(TokenKind::Comma)) {
+                while (match(TokenKind::Newline)) {
+                }
+                if (check(TokenKind::Arrow)) {
+                    break;
+                }
+            } else {
+                break;
+            }
+        }
+        expect(TokenKind::Arrow, "expected '->' after lambda parameters");
         skipSeparators();
     }
 
     auto blk = std::make_unique<AstExpr>();
     blk->kind = AstExpr::Kind::Block;
-    blk->loc = lam->loc;
-    while (!isAtEnd() && !check(TokenKind::RBrace)) {
-        size_t before = m_pos;
-        auto stmt = parseStmt();
-        if (check(TokenKind::PlusPlus) || check(TokenKind::MinusMinus)) {
-            m_diag.error(peek().loc, "'++' and '--' can only be used as statements, not expressions");
-            advance();
-        }
-        bool hasSep = check(TokenKind::Newline) || check(TokenKind::Semicolon);
-        if (!hasSep && !check(TokenKind::RBrace) && !isAtEnd()) {
-            m_diag.error(peek().loc, "expected newline, ';', or '}' after statement");
-            synchronizeStmt();
-        }
-        skipSeparators();
-        if (check(TokenKind::RBrace) && stmt->kind == AstStmt::Kind::Expr) {
-            blk->tailExpr = std::move(stmt->expr);
-        } else {
-            blk->stmts.push_back(std::move(stmt));
-        }
-        if (m_pos == before) {
-            advance();
-        }
-    }
-    expect(TokenKind::RBrace, "expected '}'");
-    lam->body = std::move(blk);
+    blk->loc = peek().loc;
+    parseBlockBodyInto(*blk);
+    lam->lambdaBody = std::move(blk);
     return lam;
 }
 
@@ -1089,7 +1342,15 @@ std::unique_ptr<AstStmt> Parser::parseStmt() {
             advance();
             return parseDoWhileStmt(std::move(label));
         }
-        m_diag.error(peek().loc, "label can only precede 'while', 'do', or 'for' loop");
+        if (check(TokenKind::LBrace)) {
+            auto lam = parseLambdaExpr(std::move(label));
+            auto stmt = std::make_unique<AstStmt>();
+            stmt->kind = AstStmt::Kind::Expr;
+            stmt->loc = lam->loc;
+            stmt->expr = parsePostfix(std::move(lam));
+            return stmt;
+        }
+        m_diag.error(peek().loc, "label can only precede 'while', 'do', 'for', or a lambda '{ ... }'");
     }
 
     if (match(TokenKind::KwWhile)) {
@@ -1610,6 +1871,19 @@ std::unique_ptr<AstExpr> Parser::parsePostfix(std::unique_ptr<AstExpr> base) {
             continue;
         }
 
+        if (match(TokenKind::ColonColon)) {
+            SourceLoc opLoc = previous().loc;
+            std::string memName = parseIdentifierName("member name after '::'");
+            auto ref = std::make_unique<AstExpr>();
+            ref->kind = AstExpr::Kind::FuncRef;
+            ref->loc = opLoc;
+            ref->hasQualifier = true;
+            ref->object = std::move(base);
+            ref->name = std::move(memName);
+            base = std::move(ref);
+            continue;
+        }
+
         if (match(TokenKind::BangBang)) {
             SourceLoc opLoc = previous().loc;
             auto node = std::make_unique<AstExpr>();
@@ -1658,7 +1932,7 @@ std::unique_ptr<AstExpr> Parser::parsePostfix(std::unique_ptr<AstExpr> base) {
                     expect(TokenKind::RParen, "expected ')' after call arguments");
                 }
                 if (check(TokenKind::LBrace)) {
-                    call->trailingLambda = parseTrailingLambda();
+                    call->trailingLambda = parseLambdaExpr("");
                 }
                 base = std::move(call);
                 continue;
@@ -1673,8 +1947,18 @@ std::unique_ptr<AstExpr> Parser::parsePostfix(std::unique_ptr<AstExpr> base) {
             parseCallArgs(call->callArgs);
             expect(TokenKind::RParen, "expected ')' after call arguments");
             if (check(TokenKind::LBrace)) {
-                call->trailingLambda = parseTrailingLambda();
+                call->trailingLambda = parseLambdaExpr("");
             }
+            base = std::move(call);
+            continue;
+        }
+
+        if ((base->kind == AstExpr::Kind::Ident || base->kind == AstExpr::Kind::MemberAccess || base->kind == AstExpr::Kind::SafeMemberAccess) && check(TokenKind::LBrace)) {
+            auto call = std::make_unique<AstExpr>();
+            call->kind = AstExpr::Kind::Call;
+            call->loc = base->loc;
+            call->callee = std::move(base);
+            call->trailingLambda = parseLambdaExpr("");
             base = std::move(call);
             continue;
         }
@@ -1795,6 +2079,26 @@ std::unique_ptr<AstExpr> Parser::parsePrimary() {
         node->objectDecl = std::make_unique<AstTypeDecl>(parseTypeDecl(AstTypeDeclKind::Object, std::move(emptyMods), false, true, false));
         return node;
     }
+    if (match(TokenKind::ColonColon)) {
+        SourceLoc opLoc = previous().loc;
+        std::string fnName = parseIdentifierName("function name after '::'");
+        auto node = std::make_unique<AstExpr>();
+        node->kind = AstExpr::Kind::FuncRef;
+        node->loc = opLoc;
+        node->hasQualifier = false;
+        node->name = std::move(fnName);
+        return node;
+    }
+    if (check(TokenKind::Identifier) && peek(1).kind == TokenKind::At && peek(0).loc.offset + peek(0).loc.length == peek(1).loc.offset) {
+        std::string label = advance().text;
+        advance(); // '@'
+        while (match(TokenKind::Newline)) {
+        }
+        if (check(TokenKind::LBrace)) {
+            return parseLambdaExpr(std::move(label));
+        }
+        m_diag.error(peek().loc, "expected '{' after label '@'");
+    }
     if (check(TokenKind::Identifier)) {
         Token tok = advance();
         auto node = std::make_unique<AstExpr>();
@@ -1824,7 +2128,7 @@ std::unique_ptr<AstExpr> Parser::parsePrimary() {
         return parseWhenExpr();
     }
     if (check(TokenKind::LBrace)) {
-        return parseBlockExpr();
+        return parseLambdaExpr("");
     }
     if (match(TokenKind::KwReturn)) {
         return parseReturnExpr();
@@ -1982,13 +2286,7 @@ std::unique_ptr<AstExpr> Parser::parseWhenExpr() {
     return node;
 }
 
-std::unique_ptr<AstExpr> Parser::parseBlockExpr() {
-    auto block = std::make_unique<AstExpr>();
-    block->kind = AstExpr::Kind::Block;
-    block->loc = peek().loc;
-    expect(TokenKind::LBrace, "expected '{'");
-    skipSeparators();
-
+void Parser::parseBlockBodyInto(AstExpr& block) {
     while (!isAtEnd() && !check(TokenKind::RBrace)) {
         size_t before = m_pos;
         auto stmt = parseStmt();
@@ -2004,9 +2302,9 @@ std::unique_ptr<AstExpr> Parser::parseBlockExpr() {
         skipSeparators();
 
         if (check(TokenKind::RBrace) && stmt->kind == AstStmt::Kind::Expr) {
-            block->tailExpr = std::move(stmt->expr);
+            block.tailExpr = std::move(stmt->expr);
         } else {
-            block->stmts.push_back(std::move(stmt));
+            block.stmts.push_back(std::move(stmt));
         }
 
         if (m_pos == before) {
@@ -2015,6 +2313,15 @@ std::unique_ptr<AstExpr> Parser::parseBlockExpr() {
     }
 
     expect(TokenKind::RBrace, "expected '}'");
+}
+
+std::unique_ptr<AstExpr> Parser::parseBlockExpr() {
+    auto block = std::make_unique<AstExpr>();
+    block->kind = AstExpr::Kind::Block;
+    block->loc = peek().loc;
+    expect(TokenKind::LBrace, "expected '{'");
+    skipSeparators();
+    parseBlockBodyInto(*block);
     return block;
 }
 
@@ -2022,6 +2329,10 @@ std::unique_ptr<AstExpr> Parser::parseReturnExpr() {
     auto node = std::make_unique<AstExpr>();
     node->kind = AstExpr::Kind::Return;
     node->loc = previous().loc;
+    if (check(TokenKind::At) && previous().loc.offset + previous().loc.length == peek().loc.offset) {
+        advance();
+        node->targetLabel = parseIdentifierName("return label");
+    }
 
     if (!check(TokenKind::Newline) && !check(TokenKind::Semicolon) && !check(TokenKind::RBrace) && !check(TokenKind::RParen) && !check(TokenKind::KwElse) && !check(TokenKind::TemplateExprEnd) && !isAtEnd()) {
         node->returnValue = parseExpr();

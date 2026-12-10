@@ -1,0 +1,6 @@
+fun main(): Int {
+    val f: () -> Int = {
+        return 1
+    }
+    return f()
+}

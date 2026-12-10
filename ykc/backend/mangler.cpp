@@ -81,6 +81,14 @@ std::string encodeType(TypeId id, const TypeTable& types) {
         return "Q" + encodeType(ti.elemType, types);
     case TypeKind::NullableNothing:
         return "q";
+    case TypeKind::Function: {
+        std::string s = "F" + std::to_string(ti.funcParamTypes.size()) + "_";
+        for (TypeId pt : ti.funcParamTypes) {
+            s += encodeType(pt, types);
+        }
+        s += encodeType(ti.funcReturnType, types);
+        return s;
+    }
     case TypeKind::Invalid:
         return "e";
     }

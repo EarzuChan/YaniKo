@@ -1,6 +1,7 @@
 #include "test_framework.hpp"
 #include "vm/ykb_format.h"
 #include "yaniko/aot.h"
+#include "yaniko/bind.hpp"
 #include "yaniko/compiler.h"
 #include "yaniko/runtime.h"
 
@@ -501,4 +502,79 @@ YK_TEST(gc_scans_conditional_typed_roots_and_ignores_dirty_union_bits) {
     yk_space_destroy(sp);
     YK_ASSERT_EQ(finLive, 1);
     YK_ASSERT_EQ(finArr, 1);
+}
+
+namespace {
+
+int32_t vmNativeCallClosure(YkSpace* space, YkClosure* cb, int32_t x) {
+    int32_t res = 0;
+    YkStatus st = yk_closure_call(space, cb, &x, &res);
+    if (st == YK_ERR_PANIC) {
+        return -4242;
+    }
+    return (st == YK_OK) ? res : -9999;
+}
+
+} // namespace
+
+YK_TEST(runtime_phase4_yk_closure_call_inside_native_unwind) {
+    const std::string src = R"(
+@Native("vm_host.call_cb")
+fun callCb(cb: (Int) -> Int, x: Int): Int
+
+fun testOk(k: Int): Int {
+    var base = 10
+    val cb: (Int) -> Int = { x ->
+        base += x
+        base
+    }
+    val a = callCb(cb, k)
+    val b = callCb(cb, k)
+    return a * 100 + b
+}
+
+fun testPanicCaught(): Int {
+    var touched = 0
+    val bomb: (Int) -> Int = { x ->
+        touched += x
+        if (x > 0) panic("boom-inside-native-closure")
+        touched
+    }
+    val caught = callCb(bomb, 5)
+    val after = callCb(bomb, 0)
+    return caught + after
+}
+)";
+    YkCompileOptions opts{};
+    opts.module_name = "p4_vm_nat";
+    opts.file_path = "p4_vm_nat.yk";
+    opts.source_utf8 = src.data();
+    opts.source_len = src.size();
+    opts.mode = YK_COMPILE_BYTECODE;
+    opts.arch = YK_ARCH_X64;
+
+    YkCompileResult* cres = yk_compile(&opts);
+    YK_ASSERT_EQ(yk_compile_succeeded(cres), 1);
+    size_t sz = 0;
+    const uint8_t* ptr = yk_compile_output_bytes(cres, &sz);
+    std::vector<uint8_t> bc(ptr, ptr + sz);
+    yk_compile_result_destroy(cres);
+
+    yk_vm_install();
+    YkSpace* sp = yk_space_create();
+    yk_space_register_std_natives(sp);
+    yk_space_register_native(sp, "vm_host.call_cb", yk_bind<&vmNativeCallClosure>());
+    char modName[128] = {0};
+    YK_ASSERT_EQ(yk_space_load_bytecode(sp, bc.data(), bc.size(), modName, sizeof(modName)), YK_OK);
+
+    int32_t arg = 3;
+    int32_t out = 0;
+    YK_ASSERT_EQ(yk_space_call(sp, modName, "testOk", &arg, &out), YK_OK);
+    YK_ASSERT_EQ(out, 1316);
+
+    int32_t pOut = 0;
+    YK_ASSERT_EQ(yk_space_call(sp, modName, "testPanicCaught", nullptr, &pOut), YK_OK);
+    YK_ASSERT_EQ(pOut, -4242 + 5);
+
+    yk_space_destroy(sp);
 }

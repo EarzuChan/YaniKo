@@ -228,13 +228,19 @@ YK_TEST(typechecker_when_defer_and_local_func_rules) {
     compileToHir(R"(
 fun f(): Int {
     var x = 1
-    fun g(): Int = x
-    return g()
+    fun g(): Int {
+        x += 2
+        return x
+    }
+    val fn = {
+        x += 3
+        x
+    }
+    return g() + fn()
 }
 )",
                  d3);
-    YK_ASSERT_TRUE(d3.hasErrors());
-    YK_ASSERT_CONTAINS(d3.items()[0].message, "M2");
+    YK_ASSERT_FALSE(d3.hasErrors());
 
     yk::DiagnosticEngine d4("local_val.yk");
     compileToHir(R"(
@@ -343,10 +349,22 @@ fun main() {
     compileToHir("sealed interface E\nobject A : E\nobject B : E\nfun f(e: E): Int = when (e) { A -> 1 }", dSealed);
     YK_ASSERT_TRUE(dSealed.hasErrors());
 
-    // 7. 局部类 / 匿名对象捕获外层可变 var 报错；private set 禁止外部赋值；struct val 禁止调用 setter
-    yk::DiagnosticEngine dCap("cap.yk");
+    // 7. 局部类 / 匿名对象允许捕获并修改外层 var；private set 禁止外部赋值；struct val 禁止调用 setter
+    yk::DiagnosticEngine dCapOk("cap_ok.yk");
     compileToHir(R"(
 interface I { fun f(): Int }
+fun main(): Int {
+    var mut = 1
+    val o = object : I { override fun f(): Int { mut += 1; return mut } }
+    class L { fun g(): Int { mut += 2; return mut } }
+    return o.f() + L().g()
+}
+)",
+                 dCapOk);
+    YK_ASSERT_FALSE(dCapOk.hasErrors());
+
+    yk::DiagnosticEngine dCap("cap.yk");
+    compileToHir(R"(
 struct S(var n: Int) {
     var p: Int = 0
         set(v) { n = v }
@@ -356,9 +374,6 @@ class Box {
         private set
 }
 fun main() {
-    var mut = 1
-    val o = object : I { override fun f(): Int = mut }
-    class L { fun g(): Int = mut }
     val b = Box()
     b.sec = 2
     val s = S(1)
@@ -367,7 +382,7 @@ fun main() {
 )",
                  dCap);
     YK_ASSERT_TRUE(dCap.hasErrors());
-    YK_ASSERT_TRUE(dCap.items().size() >= 4);
+    YK_ASSERT_TRUE(dCap.items().size() >= 2);
 }
 
 YK_TEST(typechecker_phase3_null_safety_sealed_enum_and_lateinit) {
@@ -496,4 +511,141 @@ fun testLoopInvalidate(): Int {
                  dSmartBad);
     YK_ASSERT_TRUE(dSmartBad.hasErrors());
     YK_ASSERT_TRUE(dSmartBad.items().size() >= 2);
+}
+
+YK_TEST(typechecker_phase4_lambdas_sam_and_funcrefs) {
+    // 1. 合法语法与语义：文档参数名、无参/it/显式参数/解构参数、尾随 lambda、return@label、作用域内 ?、SAM、函数引用、struct 非 mutating this 值副本捕获
+    yk::DiagnosticEngine dOk("p4_ok.yk");
+    compileToHir(R"(
+data class Pair(val a: Int, val b: Int)
+fun interface Transformer {
+    fun apply(x: Int): Int
+}
+interface Runner {
+    fun run(v: Int): Int
+}
+object Mult {
+    fun doubleIt(x: Int): Int = x * 2
+}
+struct Counter(val base: Int) {
+    fun makeReader(): () -> Int = { base + 1 }
+    fun inc(delta: Int): Int = base + delta
+}
+fun addTop(a: Int, b: Int): Int = a + b
+fun addTop(a: String, b: String): Int = a.length + b.length
+fun applyOp(x: Int, fn: (a: Int) -> Int): Int = fn(x)
+fun useSam(t: Transformer, v: Int): Int = t.apply(v)
+val topGlobalClosure: (Int) -> Int = { it + 10 }
+
+fun okAll(): Int {
+    val f0: () -> Int = { -> 5 }
+    val fDoc: (lhs: Int, rhs: Int) -> Int = { a, b -> a + b }
+    val fDestr: (Pair) -> Int = { (x, _) -> x }
+    val fLbl = myLbl@ { x: Int ->
+        if (x < 0) return@myLbl 0
+        x
+    }
+    val fImplicit = applyOp(3) {
+        if (it == 0) return@applyOp 1
+        it + 2
+    }
+    val fPropQ: (Int?) -> Int? = { v ->
+        val x = v?
+        x + 1
+    }
+    val fPropUnitQ: (Int?) -> Unit? = { v ->
+        val x = v?
+        Unit
+    }
+    val sam1: Transformer = { it * 2 }
+    val sam2 = Transformer { it + 1 }
+    fun localMul(n: Int): Int = n * 3
+    val sam3 = Transformer(::localMul)
+    val refTop: (Int, Int) -> Int = ::addTop
+    val c = Counter(10)
+    val boundRef: (Int) -> Int = c::inc
+    val unboundRef: (Counter, Int) -> Int = Counter::inc
+    val singRef: (Int) -> Int = Mult::doubleIt
+    val cbOpt: ((Int) -> Int)? = { it + 5 }
+    val optRes = cbOpt?.invoke(2) ?: 0
+    return f0() + fDoc(1, 2) + fDestr(Pair(3, 4)) + fLbl(-1) + fImplicit + (fPropQ(1) ?: 0) + sam1.apply(1) + sam2.apply(2) + sam3.apply(3) + refTop(1, 2) + boundRef(1) + unboundRef(c, 2) + singRef(3) + optRes + topGlobalClosure(1)
+}
+)",
+                 dOk);
+    YK_ASSERT_FALSE(dOk.hasErrors());
+
+    // 2. 函数类型禁止作为 is / !is / as / as? / when is 目标
+    yk::DiagnosticEngine dFnCheck("p4_fn_is_as.yk");
+    compileToHir(R"(
+fun test(x: AnyRef): Boolean {
+    val a = x is (Int) -> Int
+    val b = x as ((Int) -> Int)?
+    val c = when (x) {
+        is () -> Unit -> true
+        else -> false
+    }
+    return a || (b != null) || c
+}
+)",
+                 dFnCheck);
+    YK_ASSERT_TRUE(dFnCheck.hasErrors());
+    YK_ASSERT_TRUE(dFnCheck.items().size() >= 3);
+
+    // 3. 接收者函数类型、函数变量禁止转 SAM、::Foo / ::Ok 禁止、::mutatingFun 禁止、具名参数调用函数类型禁止、可空函数禁止直接调用、struct mutating 禁止捕获 this
+    yk::DiagnosticEngine dErrs("p4_errs.yk");
+    compileToHir(R"(
+fun interface Sam { fun call(x: Int): Int }
+enum Res { Ok(v: Int), Err }
+class Foo(val a: Int)
+struct MutS(var n: Int) {
+    mutating fun badCap(): () -> Int = { n + 1 }
+    mutating fun mutInc() { n += 1 }
+}
+fun badRecv(f: Int.() -> Int) {}
+fun badSamVar(s: Sam) {}
+fun main() {
+    val fnVar: (Int) -> Int = { it }
+    badSamVar(fnVar)
+    val samCtorBad = Sam(fnVar)
+    val cRef = ::Foo
+    val eRef = ::Res
+    val mRef = MutS::mutInc
+    val optFn: ((x: Int) -> Int)? = { x -> x }
+    val dCall = optFn(1)
+    val nonOpt: (a: Int) -> Int = { x -> x }
+    val named = nonOpt(a = 1)
+}
+)",
+                 dErrs);
+    YK_ASSERT_TRUE(dErrs.hasErrors());
+    YK_ASSERT_TRUE(dErrs.items().size() >= 9);
+
+    // 4. 非内联 lambda 禁止裸 return、禁止跨外层 non-inline return@outer、禁止无预期可空返回时用 ?
+    yk::DiagnosticEngine dFlow("p4_flow.yk");
+    compileToHir(R"(
+fun badRet(): Int {
+    val f: () -> Int = { return 1 }
+    return f()
+}
+fun badOuterLabel(): Int {
+    val f: () -> Int = outer@ {
+        val g: () -> Int = { return@outer 2 }
+        g()
+    }
+    return f()
+}
+fun badPropNonNull(x: Int?): Int {
+    val f: (Int?) -> Int = { a -> val v = a?; v }
+    return f(x)
+}
+fun badNextLineTrailing(): Int {
+    val x = applyIt(1)
+    { it + 1 }
+    return x
+}
+fun applyIt(v: Int, fn: (Int) -> Int): Int = fn(v)
+)",
+                 dFlow);
+    YK_ASSERT_TRUE(dFlow.hasErrors());
+    YK_ASSERT_TRUE(dFlow.items().size() >= 4);
 }

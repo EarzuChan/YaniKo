@@ -93,7 +93,9 @@ enum class LirOp : uint8_t {
     EnumFieldSet,
     PanicNullAssert,
     PanicCastNull,
-    PanicLateinit
+    PanicLateinit,
+    ClosureNew,
+    CallClosure
 };
 
 struct LirInst {
@@ -167,6 +169,7 @@ struct LirFunction {
     std::string nativeName;
     bool isStructMethod = false;
     bool isCtor = false;
+    bool isClosureEntry = false;
     uint32_t declLine = 1;
 };
 

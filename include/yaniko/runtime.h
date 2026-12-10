@@ -33,6 +33,7 @@ typedef enum YkValueKind {
 typedef struct YkSpace YkSpace;
 typedef struct YkModuleDesc YkModuleDesc;
 typedef struct YkString YkString;
+typedef struct YkClosure YkClosure;
 
 /* panic 钩子收到的源码级栈帧条目 */
 typedef struct YkStackFrameInfo {
@@ -69,6 +70,7 @@ YkStatus yk_space_load_module(YkSpace* space, const char* module_name);
 YkStatus yk_space_load_bytecode(YkSpace* space, const uint8_t* data, size_t size, char* out_module_name, size_t out_name_cap);
 YkStatus yk_space_call_main(YkSpace* space, const char* module_name, int32_t* out_exit_code);
 YkStatus yk_space_call(YkSpace* space, const char* module_name, const char* func_name, void* args, void* ret);
+YkStatus yk_closure_call(YkSpace* space, YkClosure* closure, void* args, void* ret);
 
 /* 显式 GC 根与控制接口 */
 typedef struct YkGcStats {

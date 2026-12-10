@@ -70,6 +70,12 @@ typedef struct YkVmFunction {
     YkVmLineEntry* lines;
 } YkVmFunction;
 
+typedef struct YkVmCallSig {
+    uint32_t ret_type_idx;
+    uint16_t param_count;
+    uint32_t* param_type_indices;
+} YkVmCallSig;
+
 typedef struct YkVmModule {
     char* name;
     uint32_t file_count;
@@ -88,6 +94,8 @@ typedef struct YkVmModule {
     YkVmFunction* funcs;
     uint32_t singleton_count;
     YkVmSingleton* singletons;
+    uint32_t call_sig_count;
+    YkVmCallSig* call_sigs;
     int32_t init_func_index;
     int32_t main_func_index;
 } YkVmModule;

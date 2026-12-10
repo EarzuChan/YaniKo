@@ -314,6 +314,25 @@ static int validate_function(const YkVmFunction* fn, const YkVmModule* mod, char
             }
             break;
         }
+        case YK_OP_CLOSURE_NEW: {
+            if (a >= fn->reg_count || (yk_insn_subop(insn) != 0u && b >= fn->reg_count) || c >= mod->func_count) {
+                snprintf(err, err_cap, "invalid bytecode: closure_new operand out of range");
+                return 0;
+            }
+            break;
+        }
+        case YK_OP_CALL_CLOSURE: {
+            uint8_t argc = yk_insn_subop(insn);
+            if (a >= fn->reg_count || (uint32_t)b + 1u + (uint32_t)argc > fn->reg_count || c >= mod->call_sig_count) {
+                snprintf(err, err_cap, "invalid bytecode: call_closure operand out of range");
+                return 0;
+            }
+            if (mod->call_sigs[c].param_count != argc) {
+                snprintf(err, err_cap, "invalid bytecode: call_closure signature arity mismatch");
+                return 0;
+            }
+            break;
+        }
         default:
             snprintf(err, err_cap, "invalid bytecode: unknown opcode %u", (unsigned)op);
             return 0;
@@ -849,6 +868,41 @@ YkVmModule* ykvm_load_module(const uint8_t* data, size_t size, char* err_buf, si
         }
     }
 
+    if (!read_u32(&r, &mod->call_sig_count) || mod->call_sig_count > 1000000u) {
+        snprintf(err_buf, err_cap, "invalid bytecode: bad call signature count");
+        ykvm_free_module(mod);
+        return NULL;
+    }
+    if (mod->call_sig_count > 0) {
+        mod->call_sigs = (YkVmCallSig*)calloc(mod->call_sig_count, sizeof(YkVmCallSig));
+        if (mod->call_sigs == NULL) {
+            ykvm_free_module(mod);
+            return NULL;
+        }
+        for (uint32_t ci = 0; ci < mod->call_sig_count; ++ci) {
+            YkVmCallSig* sig = &mod->call_sigs[ci];
+            if (!read_u32(&r, &sig->ret_type_idx) || sig->ret_type_idx >= mod->type_count || !read_u16(&r, &sig->param_count) || sig->param_count > 255u) {
+                snprintf(err_buf, err_cap, "invalid bytecode: bad call signature entry");
+                ykvm_free_module(mod);
+                return NULL;
+            }
+            if (sig->param_count > 0) {
+                sig->param_type_indices = (uint32_t*)malloc(sizeof(uint32_t) * sig->param_count);
+                if (sig->param_type_indices == NULL) {
+                    ykvm_free_module(mod);
+                    return NULL;
+                }
+                for (uint16_t pi = 0; pi < sig->param_count; ++pi) {
+                    if (!read_u32(&r, &sig->param_type_indices[pi]) || sig->param_type_indices[pi] >= mod->type_count) {
+                        snprintf(err_buf, err_cap, "invalid bytecode: bad call signature param type");
+                        ykvm_free_module(mod);
+                        return NULL;
+                    }
+                }
+            }
+        }
+    }
+
     if (r.pos != r.size) {
         snprintf(err_buf, err_cap, "invalid bytecode: trailing bytes at end of module");
         ykvm_free_module(mod);
@@ -926,6 +980,12 @@ void ykvm_free_module(YkVmModule* mod) {
             free(mod->funcs[i].lines);
         }
         free(mod->funcs);
+    }
+    if (mod->call_sigs != NULL) {
+        for (uint32_t i = 0; i < mod->call_sig_count; ++i) {
+            free(mod->call_sigs[i].param_type_indices);
+        }
+        free(mod->call_sigs);
     }
     free(mod);
 }

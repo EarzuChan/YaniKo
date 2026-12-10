@@ -1,0 +1,7 @@
+basic=7,5,21,99,-1,12,123,12
+prop=12,null,true,true
+shared=11,12,12
+loop=0,10,20|5,10,105,205
+barrier=53,60,60
+thisCap=41,25,28,28
+invoke=15,null,7,true,true,true,true

@@ -76,6 +76,7 @@ private:
     void lowerStmt(const HirStmt& stmt);
     void lowerDestructure(bool isVal, const std::vector<HirDestructureBinding>& items, uint32_t srcLocal, const SourceLoc& loc);
     void lowerLocalFunc(const HirFunction& lf);
+    uint32_t lowerLiftedFunc(const HirFunction& lf);
     uint32_t lowerExpr(const HirExpr& expr);
     uint32_t lowerShortCircuit(const HirExpr& expr);
     uint32_t lowerIf(const HirExpr& expr);

@@ -174,6 +174,10 @@ const char* opName(LirOp op) {
         return "panic.cast_null";
     case LirOp::PanicLateinit:
         return "panic.lateinit";
+    case LirOp::ClosureNew:
+        return "closure.new";
+    case LirOp::CallClosure:
+        return "closure.call";
     }
     return "?";
 }
@@ -588,12 +592,12 @@ void Lowering::lowerDestructure(bool isVal, const std::vector<HirDestructureBind
     }
 }
 
-void Lowering::lowerLocalFunc(const HirFunction& lf) {
+uint32_t Lowering::lowerLiftedFunc(const HirFunction& lf) {
     uint32_t liftedId = m_numBaseLirFuncs + static_cast<uint32_t>(m_liftedFuncs.size());
-    m_localFuncToLirId[lf.id] = liftedId;
-    m_localFuncCaptures[lf.id] = lf.captures;
 
     LirFunction* savedFn = m_fn;
+    bool savedIsLifted = (!m_liftedFuncs.empty() && savedFn >= m_liftedFuncs.data() && savedFn < m_liftedFuncs.data() + m_liftedFuncs.size());
+    size_t savedLiftedIdx = savedIsLifted ? static_cast<size_t>(savedFn - m_liftedFuncs.data()) : 0u;
     uint32_t savedBlock = m_curBlock;
     uint32_t savedTemp = m_tempCounter;
     auto savedMap = m_hirLocalMap;
@@ -602,9 +606,10 @@ void Lowering::lowerLocalFunc(const HirFunction& lf) {
 
     LirFunction outFn;
     outFn.id = liftedId;
-    outFn.name = savedFn->name + "$" + lf.name + "$" + std::to_string(lf.id);
+    outFn.name = lf.isClosureEntry ? (savedFn->name + "$" + lf.name) : (savedFn->name + "$" + lf.name + "$" + std::to_string(lf.id));
     outFn.sourceFile = lf.sourceFile;
     outFn.returnType = lf.returnType;
+    outFn.isClosureEntry = lf.isClosureEntry;
     outFn.declLine = lf.loc.line;
 
     m_liftedFuncs.push_back(std::move(outFn));
@@ -630,7 +635,12 @@ void Lowering::lowerLocalFunc(const HirFunction& lf) {
             capLirLocals.push_back(lid);
         }
     }
-    m_activeLocalFuncStack.push_back(ActiveLocalFuncEntry{lf.id, std::move(capLirLocals)});
+    if (!lf.isClosureEntry) {
+        // 先注册局部函数映射与捕获信息，支持局部函数直接递归或被内层 Lambda 引用
+        m_localFuncToLirId[lf.id] = liftedId;
+        m_localFuncCaptures[lf.id] = lf.captures;
+        m_activeLocalFuncStack.push_back(ActiveLocalFuncEntry{lf.id, std::move(capLirLocals)});
+    }
 
     uint32_t entryBB = newBlock("entry");
     switchToBlock(entryBB);
@@ -647,13 +657,20 @@ void Lowering::lowerLocalFunc(const HirFunction& lf) {
         }
     }
 
-    m_activeLocalFuncStack.pop_back();
-    m_fn = savedFn;
+    if (!lf.isClosureEntry) {
+        m_activeLocalFuncStack.pop_back();
+    }
+    m_fn = savedIsLifted ? &m_liftedFuncs[savedLiftedIdx] : savedFn;
     m_curBlock = savedBlock;
     m_tempCounter = savedTemp;
     m_hirLocalMap = std::move(savedMap);
     m_loopStack = std::move(savedLoops);
     m_deferStack = std::move(savedDefers);
+    return liftedId;
+}
+
+void Lowering::lowerLocalFunc(const HirFunction& lf) {
+    lowerLiftedFunc(lf);
 }
 
 void Lowering::lowerStmt(const HirStmt& stmt) {
@@ -3138,6 +3155,35 @@ uint32_t Lowering::lowerExpr(const HirExpr& expr) {
             pTypes.push_back(p.type);
         }
         if (expr.kind == HirExpr::Kind::StructConstruct) {
+            if (!expr.closureCaptureExprs.empty()) {
+                size_t capCount = expr.closureCaptureExprs.size();
+                size_t userCount = pTypes.size() - capCount;
+                std::vector<uint32_t> slotLocals(pTypes.size(), INVALID_LIR_ID);
+                const std::vector<uint32_t>* savedCallSlots = m_curCallParamSlots;
+                for (const auto& ca : expr.callArgs) {
+                    m_curCallParamSlots = ca.isDefault ? &slotLocals : savedCallSlots;
+                    uint32_t v = lowerExpr(*ca.value);
+                    if (!isCurrentOpen()) {
+                        m_curCallParamSlots = savedCallSlots;
+                        return INVALID_LIR_ID;
+                    }
+                    slotLocals[ca.paramIndex] = v;
+                }
+                m_curCallParamSlots = savedCallSlots;
+                for (size_t ci = 0; ci < capCount; ++ci) {
+                    uint32_t v = lowerExpr(*expr.closureCaptureExprs[ci]);
+                    if (!isCurrentOpen()) {
+                        return INVALID_LIR_ID;
+                    }
+                    slotLocals[userCount + ci] = v;
+                }
+                uint32_t dst = newTemp(expr.type, "");
+                LirInst inst{LirOp::Call, expr.loc, expr.type, INVALID_TYPE_ID, dst};
+                inst.targetId = m_hirFuncToLirId[expr.symbolId];
+                inst.args = std::move(slotLocals);
+                emit(std::move(inst));
+                return dst;
+            }
             auto capIt = m_hir->localTypeCaptures.find(callee.ownerStructType);
             if (capIt != m_hir->localTypeCaptures.end() && !capIt->second.empty()) {
                 const auto& caps = capIt->second;
@@ -3154,10 +3200,17 @@ uint32_t Lowering::lowerExpr(const HirExpr& expr) {
                     slotLocals[ca.paramIndex] = v;
                 }
                 m_curCallParamSlots = savedCallSlots;
+                uint32_t outerSelfRecv = expr.object ? lowerExpr(*expr.object) : INVALID_LIR_ID;
                 for (size_t ci = 0; ci < caps.size(); ++ci) {
                     const auto& cap = caps[ci];
                     uint32_t capVal = INVALID_LIR_ID;
-                    if (m_curHirFunc != nullptr && m_curHirFunc->ownerStructType == callee.ownerStructType && !m_hirLocalMap.empty() && m_hirLocalMap[0] != INVALID_LIR_ID) {
+                    if (outerSelfRecv != INVALID_LIR_ID) {
+                        capVal = newTemp(cap.type, "");
+                        bool isCls = (m_hir->types.get(callee.ownerStructType).kind == TypeKind::Class);
+                        LirInst fg{isCls ? LirOp::ClassFieldGet : LirOp::FieldGet, expr.loc, cap.type, callee.ownerStructType, capVal, outerSelfRecv};
+                        fg.targetId = cap.innerParamIndex;
+                        emit(std::move(fg));
+                    } else if (m_curHirFunc != nullptr && m_curHirFunc->ownerStructType == callee.ownerStructType && !m_hirLocalMap.empty() && m_hirLocalMap[0] != INVALID_LIR_ID) {
                         // 在局部类自身方法或构造器内部递归构造时，从 this 捕获字段读取
                         capVal = newTemp(cap.type, "");
                         bool isCls = (m_hir->types.get(callee.ownerStructType).kind == TypeKind::Class);
@@ -3301,9 +3354,9 @@ uint32_t Lowering::lowerExpr(const HirExpr& expr) {
     }
     case HirExpr::Kind::LocalFuncCall: {
         uint32_t liftedId = m_localFuncToLirId[expr.symbolId];
-        const auto& liftedFn = m_liftedFuncs[liftedId - m_numBaseLirFuncs];
-        size_t userParamCount = liftedFn.paramTypes.size() - m_localFuncCaptures[expr.symbolId].size();
-        std::vector<uint32_t> argLocals(liftedFn.paramTypes.size(), INVALID_LIR_ID);
+        size_t totalParamCount = (liftedId >= m_numBaseLirFuncs) ? m_liftedFuncs[liftedId - m_numBaseLirFuncs].paramTypes.size() : m_mod->functions[liftedId].paramTypes.size();
+        size_t userParamCount = totalParamCount - m_localFuncCaptures[expr.symbolId].size();
+        std::vector<uint32_t> argLocals(totalParamCount, INVALID_LIR_ID);
         const std::vector<uint32_t>* savedCallSlots = m_curCallParamSlots;
         for (const auto& ca : expr.callArgs) {
             m_curCallParamSlots = ca.isDefault ? &argLocals : savedCallSlots;
@@ -3315,27 +3368,90 @@ uint32_t Lowering::lowerExpr(const HirExpr& expr) {
             argLocals[ca.paramIndex] = v;
         }
         m_curCallParamSlots = savedCallSlots;
-        // 追加捕获的外层 val/参数
-        bool foundInActive = false;
-        for (const auto& active : m_activeLocalFuncStack) {
-            if (active.localFuncId == expr.symbolId) {
-                for (size_t ci = 0; ci < active.captureLirLocals.size(); ++ci) {
-                    argLocals[userParamCount + ci] = active.captureLirLocals[ci];
+        if (!expr.closureCaptureExprs.empty()) {
+            for (size_t ci = 0; ci < expr.closureCaptureExprs.size() && userParamCount + ci < argLocals.size(); ++ci) {
+                uint32_t v = lowerExpr(*expr.closureCaptureExprs[ci]);
+                if (!isCurrentOpen()) {
+                    return INVALID_LIR_ID;
                 }
-                foundInActive = true;
-                break;
+                argLocals[userParamCount + ci] = v;
             }
-        }
-        if (!foundInActive) {
-            const auto& caps = m_localFuncCaptures[expr.symbolId];
-            for (size_t ci = 0; ci < caps.size(); ++ci) {
-                argLocals[userParamCount + ci] = m_hirLocalMap[caps[ci].outerVarId];
+        } else {
+            // 追加捕获的外层 val/参数
+            bool foundInActive = false;
+            for (const auto& active : m_activeLocalFuncStack) {
+                if (active.localFuncId == expr.symbolId) {
+                    for (size_t ci = 0; ci < active.captureLirLocals.size(); ++ci) {
+                        argLocals[userParamCount + ci] = active.captureLirLocals[ci];
+                    }
+                    foundInActive = true;
+                    break;
+                }
+            }
+            if (!foundInActive) {
+                const auto& caps = m_localFuncCaptures[expr.symbolId];
+                for (size_t ci = 0; ci < caps.size(); ++ci) {
+                    argLocals[userParamCount + ci] = m_hirLocalMap[caps[ci].outerVarId];
+                }
             }
         }
         bool hasRes = expr.type != m_hir->types.unitType() && expr.type != m_hir->types.nothingType();
         uint32_t dst = hasRes ? newTemp(expr.type, "") : INVALID_LIR_ID;
         LirInst call{LirOp::Call, expr.loc, expr.type, INVALID_TYPE_ID, dst};
         call.targetId = liftedId;
+        call.args = std::move(argLocals);
+        emit(std::move(call));
+        if (expr.type == m_hir->types.nothingType()) {
+            terminateUnreachable(expr.loc);
+        }
+        return dst;
+    }
+    case HirExpr::Kind::ClosureCreate: {
+        std::vector<uint32_t> capLocals;
+        capLocals.reserve(expr.closureCaptureExprs.size());
+        for (const auto& ce : expr.closureCaptureExprs) {
+            uint32_t v = lowerExpr(*ce);
+            if (!isCurrentOpen()) {
+                return INVALID_LIR_ID;
+            }
+            capLocals.push_back(v);
+        }
+        uint32_t envLocal = INVALID_LIR_ID;
+        if (m_hir->types.isValid(expr.closureEnvType)) {
+            envLocal = newTemp(expr.closureEnvType, "__env");
+            emit(LirInst{LirOp::ClassAlloc, expr.loc, expr.closureEnvType, INVALID_TYPE_ID, envLocal});
+            const auto& envFields = m_hir->types.get(expr.closureEnvType).fields;
+            for (size_t fi = 0; fi < capLocals.size() && fi < envFields.size(); ++fi) {
+                LirInst fs{LirOp::ClassFieldSet, expr.loc, expr.closureEnvType, envFields[fi].type, INVALID_LIR_ID, envLocal, capLocals[fi]};
+                fs.targetId = static_cast<uint32_t>(fi);
+                emit(std::move(fs));
+            }
+        }
+        uint32_t cloFuncId = lowerLiftedFunc(*expr.closureFunc);
+        uint32_t dst = newTemp(expr.type, "");
+        LirInst clo{LirOp::ClosureNew, expr.loc, expr.type, INVALID_TYPE_ID, dst, envLocal};
+        clo.targetId = cloFuncId;
+        emit(std::move(clo));
+        return dst;
+    }
+    case HirExpr::Kind::ClosureCall: {
+        uint32_t fnLocal = lowerExpr(*expr.object);
+        if (!isCurrentOpen() || fnLocal == INVALID_LIR_ID) {
+            return INVALID_LIR_ID;
+        }
+        std::vector<uint32_t> argLocals(expr.callArgs.size(), INVALID_LIR_ID);
+        for (const auto& ca : expr.callArgs) {
+            uint32_t v = lowerExpr(*ca.value);
+            if (!isCurrentOpen()) {
+                return INVALID_LIR_ID;
+            }
+            if (ca.paramIndex < argLocals.size()) {
+                argLocals[ca.paramIndex] = v;
+            }
+        }
+        bool hasRes = expr.type != m_hir->types.unitType() && expr.type != m_hir->types.nothingType();
+        uint32_t dst = hasRes ? newTemp(expr.type, "") : INVALID_LIR_ID;
+        LirInst call{LirOp::CallClosure, expr.loc, expr.type, INVALID_TYPE_ID, dst, fnLocal};
         call.args = std::move(argLocals);
         emit(std::move(call));
         if (expr.type == m_hir->types.nothingType()) {
@@ -3577,6 +3693,7 @@ LirModule Lowering::lower(const HirModule& hir) {
         lf.nativeName = hf.nativeName;
         lf.isStructMethod = hf.isStructMethod || hf.isClassMethod;
         lf.isCtor = (hf.name.find(".<") != std::string::npos);
+        lf.isClosureEntry = hf.isClosureEntry;
         lf.firstParamIsMutatingRef = hf.isMutating;
         lf.declLine = hf.loc.line;
         if (hf.name == "main" && hf.params.empty() && !hf.isStructMethod && !hf.isClassMethod && !hf.isPrelude && !hf.isNative) {
@@ -3625,6 +3742,7 @@ LirModule Lowering::lower(const HirModule& hir) {
     for (auto& lifted : m_liftedFuncs) {
         mod.functions.push_back(std::move(lifted));
     }
+    m_liftedFuncs.clear();
 
     if (!hir.globals.empty()) {
         LirFunction initFn;
@@ -3635,6 +3753,8 @@ LirModule Lowering::lower(const HirModule& hir) {
         initFn.isInit = true;
         initFn.declLine = 1;
 
+        m_numBaseLirFuncs = initFn.id + 1u;
+        m_curHirFunc = nullptr;
         m_fn = &initFn;
         m_tempCounter = 0;
         m_hirLocalMap.clear();
@@ -3658,6 +3778,10 @@ LirModule Lowering::lower(const HirModule& hir) {
         }
         mod.initFuncIndex = static_cast<int32_t>(initFn.id);
         mod.functions.push_back(std::move(initFn));
+        for (auto& lifted : m_liftedFuncs) {
+            mod.functions.push_back(std::move(lifted));
+        }
+        m_liftedFuncs.clear();
     }
 
     m_curHirFunc = nullptr;
@@ -3761,6 +3885,19 @@ std::string dumpLir(const LirModule& mod) {
                     break;
                 case LirOp::Call:
                     out << " fn#" << inst.targetId << "(";
+                    for (size_t ai = 0; ai < inst.args.size(); ++ai) {
+                        if (ai > 0) {
+                            out << ", ";
+                        }
+                        out << "%" << inst.args[ai];
+                    }
+                    out << ")";
+                    break;
+                case LirOp::ClosureNew:
+                    out << " fn#" << inst.targetId << ", env=%" << inst.lhs;
+                    break;
+                case LirOp::CallClosure:
+                    out << " %" << inst.lhs << "(";
                     for (size_t ai = 0; ai < inst.args.size(); ++ai) {
                         if (ai > 0) {
                             out << ", ";
