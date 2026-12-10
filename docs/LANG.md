@@ -11,8 +11,8 @@
 | 类别 | 内容 |
 | --- | --- |
 | **保留** | `fun` / `val` / `var`；`class`、`data class`、`interface`（含默认方法）、`sealed interface`、`fun interface`、`object` 与对象表达式 `object : I { }`；主构造、次构造 `constructor`、`init`、`lateinit`；类委托与属性委托 `by`；扩展函数/属性；带接收器的函数类型、尾随 Lambda、`it`；`inline` / `noinline` / `crossinline` 与内联 Lambda 的非局部返回；标签 `break@` / `continue@` / `return@`；具名/默认参数、`vararg` 与展开 `*`、`infix fun`；`if` / `when` 表达式、`when (val x = ...)`；`is` / `as` / `as?` 与智能转换（含局部 `var`）；`?.` / `?:` / `!!`；解构声明；区间 `..` / `..<` / `until` / `downTo` / `step`；位运算中缀函数 `and` / `or` / `xor` / `inv()` / `shl` / `shr` / `ushr`；`++` / `--`；字符串模板与原始字符串；`operator fun`、`const val`、`typealias`、`annotation class`、`@DslMarker`、`@PublishedApi`、`this@Label`；基础类型名（`Int`、`Long`、`Double`、`Boolean`、`String`、`Unit`、`Nothing`……）与字面量规则；`listOf` / `mutableListOf` / `mapOf` 等集合 API 与 `use { }`；无父类型的匿名对象 `object { ... }`；局部类型声明 |
-| **改动** | `Char` 是 4 字节 Unicode 标量值（Kotlin 为 UTF-16 码元）；窄整数运算各自封闭（`Byte + Byte -> Byte`，Kotlin 升格为 `Int`）；`String` 内部为 UTF-8 且不支持 `s[i]`；标识符只允许 ASCII（Kotlin 允许 Unicode）；`enum` 不带 `class` 且支持带负载变体；伴生写 `companion { }`；用 `namespace` 代替 `package`；默认可见性是 `internal`；`++` / `--` 只能作语句；嵌套可空合并；`?.` / `?:` / `!!` 同样作用于 `Result`；`Any` 改为 `AnyRef` 且只包含引用类型（值类型需显式 `Box(x)`），`T : AnyRef` 表示“引用类型”而非 Kotlin `T : Any` 的“非空”；struct 与 `enum` 默认逐字段相等；自定义 `equals` 的参数为本类型而非 `Any?`，且不写 `override`；闭包（含函数引用）一律按引用身份判等，`::foo == ::foo` 为 `false`；`sealed` 只能修饰接口；泛型不擦除值类型实参（`a is Box<Int>` 可判定），`x is T` 直接可用，不需要 `reified` |
-| **新增** | 值类型 `struct` / `data struct`、`mutating fun`、定长数组 `InlineArray<T, N>`、指针宽度整数 `NInt` / `NUInt`、后缀错误传播 `expr?`、`defer`、`AnyValue` 约束、`Box` 与 `toAny()`、内置属性 `@Native` / `@External` / `@Ptr` / `@MutPtr` / `@WStr` / `@CStr` / `@Align` |
+| **改动** | `Char` 是 4 字节 Unicode 标量值（Kotlin 为 UTF-16 码元）；窄整数运算各自封闭（`Byte + Byte -> Byte`，Kotlin 升格为 `Int`）；`String` 内部为 UTF-8 且不支持 `s[i]`；标识符只允许 ASCII（Kotlin 允许 Unicode）；`enum` 不带 `class` 且支持带负载变体；伴生写 `companion { }`；用 `namespace` 代替 `package`；默认可见性是 `internal`；`++` / `--` 只能作语句；嵌套可空合并；`?.` / `?:` / `!!` 同样作用于 `Result`；`Any` 改为 `AnyRef` 且只包含引用类型（值类型需显式 `Boxed(x)`），`T : AnyRef` 表示“引用类型”而非 Kotlin `T : Any` 的“非空”；struct 与 `enum` 默认逐字段相等；自定义 `equals` 的参数为本类型而非 `Any?`，且不写 `override`；闭包（含函数引用）一律按引用身份判等，`::foo == ::foo` 为 `false`；`sealed` 只能修饰接口；泛型不擦除值类型实参（`a is Boxed<Int>` 可判定），`x is T` 直接可用，不需要 `reified` |
+| **新增** | 值类型 `struct` / `data struct`、`mutating fun`、定长数组 `InlineArray<T, N>`、指针宽度整数 `NInt` / `NUInt`、后缀错误传播 `expr?`、`defer`、`AnyValue` 约束、`Boxed` 与 `toAny()`、内置属性 `@Native` / `@External` / `@Ptr` / `@MutPtr` / `@WStr` / `@CStr` / `@Align` |
 | **删除** | 类继承（`open` / `abstract` / `super` / `protected`）、`sealed class`、`try` / `catch` / `throw` / `finally`、`reified`、型变 `in` / `out` / 星投影、协程 `suspend`、反射（`::class`、`KProperty`、`::x.isInitialized`）、`inner` 类、`Array<T>` / `IntArray` 等数组类（用 `ArrayList` 或 `InlineArray`）、反引号标识符 |
 
 ## 2. 词法
@@ -117,7 +117,7 @@
 
 - `class Holder<T>(val v: T)`、`fun <T : Comparable<T>> max(a: T, b: T): T`，多个约束写 `where T : A, T : B`。
 - 没有型变（见 [B1-3](./adr/batch1/3：全单态化真泛型且无型变.md)）。值类型实参按具体类型生成专用代码，引用类型实参共用一份代码，运行时不区分 `ArrayList<String>` 与 `ArrayList<Foo>`（见 [B3-5](./adr/batch3/5：泛型值类型特化与引用类型共享.md)）。`x is T`、`x as T` 在泛型函数内照样直接可用，不需要 `reified`。
-- 带引用类型实参的泛型类型作 `is` / `!is` / `as` / `as?` 的目标时，类型实参必须能从被判定值的静态类型推出：`list: List<Foo>` 上可写 `list is ArrayList<Foo>`；`x: AnyRef` 上写 `x is ArrayList<String>` 编译报错。值类型实参不受此限（如 `x is Box<Int>`）。暂不支持判断“任意实参的 `ArrayList`”（Kotlin 的 `is ArrayList<*>`）。
+- 带引用类型实参的泛型类型作 `is` / `!is` / `as` / `as?` 的目标时，类型实参必须能从被判定值的静态类型推出：`list: List<Foo>` 上可写 `list is ArrayList<Foo>`；`x: AnyRef` 上写 `x is ArrayList<String>` 编译报错。值类型实参不受此限（如 `x is Boxed<Int>`）。暂不支持判断“任意实参的 `ArrayList`”（Kotlin 的 `is ArrayList<*>`）。
 - 同一泛型接口不能以不同类型实参多次实现（含经父接口间接实现），如 `class A : Comparable<A>, Comparable<B>` 编译报错。
 - 只有 `InlineArray` 接受整数常量作类型参数，用户泛型的参数只能是类型。
 - 两个内建约束：`T : AnyRef`（T 为引用类型）、`T : AnyValue`（T 为值类型）。
@@ -126,10 +126,10 @@
 
 - **`AnyRef`**：所有引用类型（`class`、`object`、`String`、闭包、集合、匿名对象）的公共父类型，可作变量与参数类型，`AnyRef?` 可为 `null`。值类型**不是** `AnyRef`：`val a: AnyRef = 1` 编译报错。
 - **`AnyValue`**：只能用作泛型约束，表示值类型（基础类型（含 `Unit`）、`struct`、`enum`、`InlineArray` 及其可空形式），不能作变量或参数类型。
-- **装箱一律显式**：`Box<T : AnyValue>` 是标准库普通类，`val a: AnyRef = Box(1)`；`a is Box<Int>` 可准确判断（值类型实参不擦除），之后通过 `a.value` 取值。`Box` 的 `equals` / `hashCode` / `toString` 转交给内部值。
-- **`toAny()`**：编译器内建 `fun <T> T.toAny(): AnyRef`，值类型装箱、引用类型原样返回，供泛型代码使用。
+- **装箱一律显式**：`Boxed<T : AnyValue>` 是标准库普通类，`val a: AnyRef = Boxed(1)`；`a is Boxed<Int>` 可准确判断（值类型实参不擦除），之后通过 `a.value` 取值。`Boxed` 的 `equals` / `hashCode` / `toString` 转交给内部值。
+- **`toAny()`**：编译器内建 `fun <T> T.toAny(): AnyRef`，值类型装箱（返回 `Boxed<T>`）、引用类型原样返回，供泛型代码使用。
 - **每个类型都有** `toString()`、`hashCode()`、`equals()`，与是否为 `AnyRef` 无关：class 默认按引用身份；struct 与 `enum` 默认逐字段（含变体标签）。因此任何类型都能用 `==`、放进字符串模板、作 `HashMap` 的键。
-- 与 Kotlin 的区别：Kotlin 的 `<T : Any>` 表示“非空”，YaniKo 的 `<T : AnyRef>` 表示“引用类型”。`listOf(1, "a")` 不能编译，需写 `listOf<AnyRef>(Box(1), "a")`。取舍见 [B1-10](./adr/batch1/10：类型体系与无继承无反射.md)。
+- 与 Kotlin 的区别：Kotlin 的 `<T : Any>` 表示“非空”，YaniKo 的 `<T : AnyRef>` 表示“引用类型”。`listOf(1, "a")` 不能编译，需写 `listOf<AnyRef>(Boxed(1), "a")`。取舍见 [B1-10](./adr/batch1/10：类型体系与无继承无反射.md)、[B5-2](./adr/batch5/2：std独立模块、两层命名空间与Boxed改名.md)。
 
 ## 4. 声明
 
@@ -277,7 +277,7 @@ enum Result<T, E> {
   - 标签：`outer@ for (...) { ... break@outer }`；`break` / `continue` 不带标签时作用于最内层循环。
 - **区间**：`a..b` 为闭区间，`a..<b` 为半开区间；标准库提供中缀函数 `until`（同 `..<`）、`downTo`、`step`，如 `for (i in 10 downTo 0 step 2)`。
 - **自增自减**：`i++`、`i--`（也可写 `++i`、`--i`，含义相同）等价于 `i += 1` / `i -= 1`，可用于任何可写左值（如 `list[i].count++`）。**只能作语句**，不能出现在表达式中（`val a = i++` 编译报错）。自定义类型通过 `operator fun inc()` / `dec()` 支持。
-- **类型判定**：`is` / `!is`；`as` 转换失败 `panic("cannot cast 'X' to 'Y'")`（运行期源值为 `null` 时 `X` 为 `null`），`as?` 失败得 `null`（`null as Y?` 与 `null as? Y` 合法并返回 `null`）。两侧静态上可证明不相干时编译报错（与 `==` / `===` 规则一致），如具体 `class` 与它未实现的接口、`AnyRef` 与值类型（值类型需经 `Box`）；若 `sealed interface` 存在非封闭子接口则静态放行，仅当其封闭实现集全为已知具体类/`object` 且与目标无交集时报错；静态已知成立的冗余 `is` / `as` / `as?` 允许通过。函数类型不能作 `is` / `!is` / `as` / `as?` 的目标（含 `when` 的 `is` 分支），需要运行期判断时改用 `fun interface`（理由见 [B3-5](./adr/batch3/5：泛型值类型特化与引用类型共享.md)）。
+- **类型判定**：`is` / `!is`；`as` 转换失败 `panic("cannot cast 'X' to 'Y'")`（运行期源值为 `null` 时 `X` 为 `null`），`as?` 失败得 `null`（`null as Y?` 与 `null as? Y` 合法并返回 `null`）。两侧静态上可证明不相干时编译报错（与 `==` / `===` 规则一致），如具体 `class` 与它未实现的接口、`AnyRef` 与值类型（值类型需经 `Boxed`）；若 `sealed interface` 存在非封闭子接口则静态放行，仅当其封闭实现集全为已知具体类/`object` 且与目标无交集时报错；静态已知成立的冗余 `is` / `as` / `as?` 允许通过。函数类型不能作 `is` / `!is` / `as` / `as?` 的目标（含 `when` 的 `is` 分支），需要运行期判断时改用 `fun interface`（理由见 [B3-5](./adr/batch3/5：泛型值类型特化与引用类型共享.md)）。
 - **`in` / `!in`**：调用 `contains`。
 - **求值顺序**：操作数、函数实参、字符串模板中的表达式、复合赋值的左右两侧，一律从左到右求值，每个只求值一次（与 Kotlin 一致）。
 
@@ -335,7 +335,7 @@ enum Result<T, E> {
   - 任何 Lambda 都可用 `return@label` 只退出 Lambda 自身；隐式标签是接收该 Lambda 的函数名（如 `return@forEach`），也可显式写 `label@ { ... }`。
 - **捕获**：按引用共享外层变量（与 Kotlin 一致）。非内联 Lambda 捕获且会修改的 `var` 由编译器放到堆上。循环体内声明的变量与 `for` 循环变量每轮迭代都是新绑定。
 - **struct 的 `this`**：`mutating fun` 中的 Lambda、局部函数、局部类或匿名对象捕获 `this` 编译报错；普通方法中捕获的是 `this` 的副本（与 Swift 一致）。
-- **函数引用**：`::topLevel`、`::localFun`、`Type::method`（第一个参数为接收者）、`obj::method`（绑定接收者；struct 接收者绑定其副本）；重载由期望类型决定。`mutating fun` 不能被引用；构造器引用（如 `::Foo`）暂不支持（留待 M4 与泛型统筹）。
+- **函数引用**：`::topLevel`、`::localFun`、`Type::method`（第一个参数为接收者）、`obj::method`（绑定接收者；struct 接收者绑定其副本）、可见 `class` / `struct` 的构造器引用 `::Type` 及带负载 `enum` 变体的构造引用 `Enum::Variant`（期望类型已知时也可写 `::Variant`）；重载与泛型实参由期望类型决定。`mutating fun` 不能被引用。
 - **转换为 `fun interface`**：只有 Lambda 字面量与函数引用可在期望类型为 `fun interface` 时自动转换（含 `OnClick { ... }` / `OnClick(::fn)` SAM 构造写法）；函数类型的变量不自动转换。
 - **相等与字符串**：闭包（含 SAM 转换结果）是引用类型，一律按引用身份判等（函数引用也不做结构相等），默认 `toString()` 为 `<lambda>@身份哈希`。
 - **接收器与 DSL**：
@@ -354,7 +354,7 @@ enum Result<T, E> {
 | --- | --- | --- | --- |
 | `x?.f` 安全调用 | `null` 则得 `null`，否则 `x.f` | `Err` 则原样得到该 `Err`，否则得 `Ok(x.value.f)`；若 `f` 本身返回 `Result<U, E>`，则不再包一层 | 否 |
 | `x ?: y` 默认值 | `null` 则取 `y` | `Err` 则取 `y`（`y` 可以是 `return ...` 等 `Nothing` 表达式） | 否 |
-| `x!!` 断言 | `null` 则 `panic` | `Err` 则带错误信息 `panic` | 否 |
+| `x!!` 断言 | `null` 则 `panic` | `Err(e)` 则 `panic("unwrap failed on Err: " + e.toString())` | 否 |
 | `x?` 传播 | `null` 则当前函数 `return null` | `Err(e)` 则当前函数 `return Err(e)` | 是 |
 
 - **传播的类型要求**：对 `T?` 使用 `x?`，当前函数的返回类型必须是可空类型；对 `Result<T, E>` 使用，当前函数必须返回 `Result<U, E>` 且 `E` **完全相同**，换错误类型显式写 `r.mapErr { ... }?`。
@@ -365,7 +365,7 @@ enum Result<T, E> {
 ### 7.2 `panic`
 
 - **触发**：`panic(msg)`（类型为 `Nothing`）、`!!` 失败、`lateinit` 未初始化、`InlineArray` 或集合越界、整数除以 0、`as` 失败、调用栈溢出。
-- **固定文案**（双模逐字一致）：`!!` 失败为 `null assertion failed`；`as` 失败为 `cannot cast 'X' to 'Y'`（`X` 为运行期类型名，源值为 `null` 时为 `null`；`Y` 为源码中写出的目标类型；泛型实例的运行期类型名中值类型实参照写、引用类型实参写作 `*`，如 `cannot cast 'ArrayList<*>' to 'HashMap<String, Int>'`、`cannot cast 'Box<Long>' to 'Box<Int>'`）；`lateinit` 未初始化为 `lateinit property 'x' has not been initialized`。
+- **固定文案**（双模逐字一致）：可空 `T?` 的 `!!` 失败为 `null assertion failed`；`Result<T, E>` 的 `!!` 失败为 `unwrap failed on Err: <e>`（`<e>` 为 `error.toString()`）；`as` 失败为 `cannot cast 'X' to 'Y'`（`X` 为运行期类型名，源值为 `null` 时为 `null`；`Y` 为源码中写出的目标类型；泛型实例的运行期类型名中值类型实参照写、引用类型实参写作 `*`，如 `cannot cast 'ArrayList<*>' to 'HashMap<String, Int>'`、`cannot cast 'Boxed<Long>' to 'Boxed<Int>'`）；`lateinit` 未初始化为 `lateinit property 'x' has not been initialized`。
 - **行为**：
   1. 打印源码级调用栈，并调用宿主注册的 `panic_hook`。
   2. 回卷到最近一次由宿主通过 `runtime.h` 发起的调用入口，这次调用返回 `YK_ERR_PANIC`。
@@ -394,12 +394,12 @@ fun draw() {
 ## 8. 空间、模块、命名空间与可见性
 
 - **空间**：空间是宿主层面的概念（见 [ARCHITECTURE.md](./ARCHITECTURE.md)），YaniKode 感知不到。顶层变量、`object` 单例、已加载的模块都只属于代码所在的空间；代码无法访问其他空间，也无法得知自己在哪个空间。
-- **模块**：一个 `yani.toml` 是一个模块。模块名只用小写字母、数字和 `_`。
+- **模块**：一个 `yani.yaml` 是一个模块（无 `yani.yaml` 的单 `.yk` 文件视作隐式单文件模块）；标准库本身是名为 `std` 的独立模块，所有非 `std` 模块默认隐式 `api: true` 依赖 `std`。模块名只用小写字母、数字和 `_`，且以小写字母开头（用户模块名不得为 `std`）。
 - **命名空间**：
   - 文件顶部可写一行 `namespace a.b`，每个文件最多一行；不写则属于模块的根命名空间。
   - 命名空间的第一段必须是模块名（如模块 `ui` 只能写 `ui` 或 `ui.xxx`），与目录结构无关。
   - 同一命名空间内的所有文件互相可见，无需 `import`。
-- **导入**：`import a.b.Symbol`、`import a.b.*`、`import a.b.Symbol as Alias`；`import` 必须写在 `namespace` 之后、其他声明之前。标准库核心自动导入，包括：基础类型、`AnyRef`、`Box`、`Result`、`Pair`、`List` / `MutableList` / `ArrayList`、`Map` / `MutableMap` / `HashMap`、`Set` / `MutableSet` / `HashSet`、`listOf` / `mutableListOf` / `mapOf` / `mutableMapOf` / `setOf` / `emptyList` 等构造函数、作用域函数、`print` / `println` / `panic`。`listOf` / `mutableListOf` / `mapOf` / `mutableMapOf` / `setOf` 等构造的集合按插入顺序遍历（与 Kotlin 一致），`HashMap` / `HashSet` 的遍历顺序不作保证。具体 API 以 `std/` 源码为准。
+- **导入**：`import a.b.Symbol`、`import a.b.*`、`import a.b.Symbol as Alias`；`import` 必须写在 `namespace` 之后、其他声明之前。编译器对每个文件隐式注入 `import std.*`，自动导入根命名空间 `std` 下的全部公开符号（基础类型配套、`AnyRef`、`Boxed`、`Result`、`Pair`、`List` / `MutableList` / `ArrayList`、`Map` / `MutableMap` / `HashMap`、`Set` / `MutableSet` / `HashSet`、`listOf` / `mutableListOf` / `mapOf` / `mutableMapOf` / `setOf` / `emptyList` 等构造函数、区间步进、作用域函数、`use`、`lazy`、`print` / `println` / `panic`）；`std.<子名>` 子命名空间（如 `std.math` 等扩展库）不自动导入，需显式 `import`（见 [B5-2](./adr/batch5/2：std独立模块、两层命名空间与Boxed改名.md)）。`listOf` / `mutableListOf` / `mapOf` / `mutableMapOf` / `setOf` 等构造的集合按插入顺序遍历（与 Kotlin 一致），`HashMap` / `HashSet` 的遍历顺序不作保证。具体 API 以 `std/` 源码为准。
 - **可见性**：
 
 | 修饰符 | 可见范围 |
@@ -408,7 +408,7 @@ fun draw() {
 | `internal`（默认） | 本模块内 |
 | `private` | 顶层声明：本文件；成员：所在类型内部 |
 
-`public` 声明的签名中不得出现非 `public` 类型。
+`public` 声明的签名中不得出现非 `public` 类型。本模块在 `yani.yaml` 中未标 `api: true` 的私有依赖模块，其符号不得出现在本模块的 `public` 签名、`public inline` 函数体、`public` 泛型（函数与类型）体及 `@PublishedApi internal` 声明中（见 [B5-1](./adr/batch5/1：yani.yaml模块清单与依赖隔离边界.md)）。
 
 ## 9. 内置属性
 
