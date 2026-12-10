@@ -1,12 +1,116 @@
 #include "runner/case_runner.hpp"
 #include "test_framework.hpp"
+#include "yaniko/runtime.h"
 
+#include <windows.h>
+#include <shellapi.h>
+
+#include <cstdint>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <string>
+#include <vector>
+
+namespace {
+
+constexpr int EXIT_HOST_USAGE = 100;
+constexpr int EXIT_HOST_PANIC = 102;
+constexpr SIZE_T WORKER_STACK_BYTES = 16u * 1024u * 1024u;
+
+struct YknBytesWorkerArgs {
+    std::vector<uint8_t> bytes;
+    int exitCode = EXIT_HOST_USAGE;
+};
+
+int runYknBytesInSpace(std::vector<uint8_t> bytes) {
+    YkSpace* space = yk_space_create();
+    if (space == nullptr) {
+        std::cerr << "error: failed to create runtime space\n";
+        return EXIT_HOST_USAGE;
+    }
+    yk_space_register_std_natives(space);
+    yk_space_set_external_enabled(space, 1);
+
+    char modName[256] = {0};
+    YkStatus st = yk_space_load_module(space, bytes.data(), bytes.size(), modName, sizeof(modName));
+    // 装载返回后立即清空源缓冲区，确保自装载映像不依赖调用方缓冲区生命周期
+    bytes.clear();
+    bytes.shrink_to_fit();
+    if (st != YK_OK) {
+        int code = (st == YK_ERR_PANIC) ? EXIT_HOST_PANIC : EXIT_HOST_USAGE;
+        if (st != YK_ERR_PANIC) {
+            std::cerr << "error: " << yk_space_last_error(space) << "\n";
+        }
+        yk_space_destroy(space);
+        return code;
+    }
+
+    int32_t exitCode = 0;
+    st = yk_space_call_main(space, modName, &exitCode);
+    if (st != YK_OK) {
+        int code = (st == YK_ERR_PANIC) ? EXIT_HOST_PANIC : EXIT_HOST_USAGE;
+        if (st != YK_ERR_PANIC) {
+            std::cerr << "error: " << yk_space_last_error(space) << "\n";
+        }
+        yk_space_destroy(space);
+        return code;
+    }
+
+    yk_space_destroy(space);
+    return static_cast<int>(exitCode);
+}
+
+DWORD WINAPI yknBytesWorkerProc(LPVOID param) {
+    auto* args = static_cast<YknBytesWorkerArgs*>(param);
+    args->exitCode = runYknBytesInSpace(std::move(args->bytes));
+    return 0;
+}
+
+int runYknBytesChild(const std::filesystem::path& yknPath) {
+    std::ifstream ifs(yknPath, std::ios::binary);
+    if (!ifs) {
+        std::cerr << "error: cannot read .ykn file\n";
+        return EXIT_HOST_USAGE;
+    }
+    YknBytesWorkerArgs args;
+    args.bytes.assign((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+    HANDLE thread = CreateThread(nullptr, WORKER_STACK_BYTES, yknBytesWorkerProc, &args, STACK_SIZE_PARAM_IS_A_RESERVATION, nullptr);
+    if (thread == nullptr) {
+        return runYknBytesInSpace(std::move(args.bytes));
+    }
+    WaitForSingleObject(thread, INFINITE);
+    CloseHandle(thread);
+    return args.exitCode;
+}
+
+std::filesystem::path getSelfExePath() {
+    wchar_t buf[MAX_PATH * 4];
+    DWORD len = GetModuleFileNameW(nullptr, buf, static_cast<DWORD>(std::size(buf)));
+    if (len == 0u) {
+        return {};
+    }
+    return std::filesystem::path(std::wstring(buf, len));
+}
+
+} // namespace
 
 int main(int argc, char** argv) {
     std::cout << std::unitbuf;
+    if (argc == 3 && std::string(argv[1]) == "--run-ykn-bytes") {
+        int wargc = 0;
+        LPWSTR* wargv = CommandLineToArgvW(GetCommandLineW(), &wargc);
+        if (wargv != nullptr && wargc >= 3) {
+            std::filesystem::path p(wargv[2]);
+            LocalFree(wargv);
+            return runYknBytesChild(p);
+        }
+        if (wargv != nullptr) {
+            LocalFree(wargv);
+        }
+        return runYknBytesChild(std::filesystem::path(argv[2]));
+    }
+
     std::filesystem::path yaniExe;
     std::filesystem::path yaniHostExe;
     std::filesystem::path casesDir;
@@ -41,7 +145,8 @@ int main(int argc, char** argv) {
     yk::test::CaseRunnerStats caseStats;
     bool smokeOk = true;
     if (!yaniExe.empty() && !casesDir.empty()) {
-        caseStats = yk::test::runDualModeCases(yaniExe, casesDir, runAot);
+        std::filesystem::path selfExe = getSelfExePath();
+        caseStats = yk::test::runDualModeCases(selfExe, yaniExe, yaniHostExe, casesDir, runAot);
         if (runAot) {
             smokeOk = yk::test::runBuildAndHostSmoke(yaniExe, yaniHostExe, casesDir);
         }
@@ -49,7 +154,7 @@ int main(int argc, char** argv) {
 
     std::cout << "\nSummary: unit " << unitPassed << "/" << (unitPassed + unitFailed) << " passed";
     if (caseStats.total > 0) {
-        std::cout << ", cases " << caseStats.passed << "/" << caseStats.total << " passed" << (runAot ? " (VM + AOT)" : " (VM)");
+        std::cout << ", cases " << caseStats.passed << "/" << caseStats.total << " passed" << (runAot ? " (VM + AOT file/bytes)" : " (VM)");
     }
     if (!smokeOk) {
         std::cout << ", smoke FAILED";

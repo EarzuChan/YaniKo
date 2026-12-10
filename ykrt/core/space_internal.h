@@ -4,12 +4,16 @@
 #include "core/vm_bridge.h"
 
 #include <setjmp.h>
+#include <wchar.h>
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
+typedef struct YkLoadedImage YkLoadedImage;
+
 typedef struct YkSpaceModuleSlot {
+    YkLoadedImage* image;
     const YkModuleDesc* desc;
     void* globals;
     void* globals_alloc;
@@ -83,6 +87,12 @@ struct YkSpace {
     uint32_t native_count;
     uint32_t native_cap;
 
+    /* 空间级 @External 权限与搜索目录（新建空间默认禁用） */
+    int external_enabled;
+    wchar_t** external_search_dirs;
+    uint32_t external_search_dir_count;
+    uint32_t external_search_dir_cap;
+
     /* 宿主 panic 钩子 */
     YkPanicHookFn panic_hook;
     void* panic_hook_user_data;
@@ -125,11 +135,20 @@ static inline void ykrt_obj_set_mark(YkObjHeader* hdr, uint8_t mark) {
     }
 }
 
+void ykrt_space_enter(YkSpace* space);
+void ykrt_space_leave(YkSpace* space);
+void ykrt_space_format_error(YkSpace* space, const char* fmt, ...);
 void ykrt_gc_init_space(YkSpace* space);
 void ykrt_gc_destroy_space(YkSpace* space);
 void ykrt_scan_vm_roots(YkSpace* space, YkRootVisitFn visitor, void* ctx);
 void ykrt_vm_closure_trampoline(YkSpace* space, void* env, void* vm_ctx, const void* args, void* ret);
 void ykrt_call_vm_vmethod(YkSpace* space, void* vm_module, uint32_t vm_func_idx, void* args, void* ret);
+
+YkStatus ykrt_image_acquire_from_memory(YkSpace* space, const uint8_t* data, size_t size, YkLoadedImage** out_image);
+YkStatus ykrt_image_acquire_from_file(YkSpace* space, const wchar_t* full_path, YkLoadedImage** out_image);
+void ykrt_image_release(YkLoadedImage* image);
+const YkModuleDesc* ykrt_image_desc(const YkLoadedImage* image);
+uint32_t ykrt_image_slot_id(const YkLoadedImage* image);
 
 #ifdef __cplusplus
 }

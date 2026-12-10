@@ -279,13 +279,13 @@ C11EmitOutput emitC11(const LirModule& mod) {
     out << "#ifdef _MSC_VER\n";
     out << "#pragma warning(disable : 4505 4702)\n";
     out << "#endif\n\n";
-    out << "#include \"yaniko/aot.h\"\n";
     out << "#include <float.h>\n";
     out << "#include <limits.h>\n";
     out << "#include <math.h>\n";
     out << "#include <stddef.h>\n";
     out << "#include <stdint.h>\n";
-    out << "#include <string.h>\n\n";
+    out << "#include <string.h>\n";
+    out << "#include \"yaniko/aot.h\"\n\n";
 
     // 位模式转浮点辅助（零误差保留 -0.0 / NaN / Inf / DBL_TRUE_MIN 并避开 MSVC 常量警告）
     out << "static inline float ykrt_c_bits_to_f32(uint32_t bits) {\n";
@@ -495,10 +495,6 @@ C11EmitOutput emitC11(const LirModule& mod) {
         }
         out << "} YkGlobals_" << sanitizeIdent(mod.moduleName) << ";\n\n";
     }
-    if (!mod.globals.empty() || !nativeNames.empty() || !mod.singletons.empty()) {
-        out << "static uint32_t ykc_mod_slot = UINT32_MAX;\n\n";
-    }
-
     // 前置声明全部生成函数与虚表包装函数
     for (size_t fi = 0; fi < mod.functions.size(); ++fi) {
         const auto& fn = mod.functions[fi];
@@ -771,10 +767,10 @@ C11EmitOutput emitC11(const LirModule& mod) {
             }
             if (!isVoidRet) {
                 out << "    " << cTypeName(mod.types, fn.returnType) << " ykc_nret = {0};\n";
-                out << "    yk_space_call_native(ykc_sp, ykc_mod_slot, " << funcNativeIndices[fi] << "u, " << (!fn.paramTypes.empty() ? "&ykc_nargs" : "NULL") << ", &ykc_nret);\n";
+                out << "    yk_space_call_native(ykc_sp, YK_MODULE_SLOT, " << funcNativeIndices[fi] << "u, " << (!fn.paramTypes.empty() ? "&ykc_nargs" : "NULL") << ", &ykc_nret);\n";
                 out << "    return ykc_nret;\n";
             } else {
-                out << "    yk_space_call_native(ykc_sp, ykc_mod_slot, " << funcNativeIndices[fi] << "u, " << (!fn.paramTypes.empty() ? "&ykc_nargs" : "NULL") << ", NULL);\n";
+                out << "    yk_space_call_native(ykc_sp, YK_MODULE_SLOT, " << funcNativeIndices[fi] << "u, " << (!fn.paramTypes.empty() ? "&ykc_nargs" : "NULL") << ", NULL);\n";
             }
             out << "}\n\n";
             continue;
@@ -922,7 +918,7 @@ C11EmitOutput emitC11(const LirModule& mod) {
             }
         }
         if (usesGlobals && !mod.globals.empty()) {
-            out << "    YkGlobals_" << sanitizeIdent(mod.moduleName) << "* ykc_g = (YkGlobals_" << sanitizeIdent(mod.moduleName) << "*)yk_space_module_globals(ykc_sp, ykc_mod_slot);\n";
+            out << "    YkGlobals_" << sanitizeIdent(mod.moduleName) << "* ykc_g = (YkGlobals_" << sanitizeIdent(mod.moduleName) << "*)yk_space_module_globals(ykc_sp, YK_MODULE_SLOT);\n";
         }
 
         if (totalRootSlots > 0) {
@@ -1258,7 +1254,7 @@ C11EmitOutput emitC11(const LirModule& mod) {
                         emitSyncRoots();
                     }
                     out << "    ykc_frame.line = " << static_cast<int32_t>(useLine) << ";\n";
-                    out << "    ykc_l" << inst.dst << " = (" << cTypeName(mod.types, inst.type) << ")yk_space_singleton_get(ykc_sp, ykc_mod_slot, " << inst.targetId << "u);\n";
+                    out << "    ykc_l" << inst.dst << " = (" << cTypeName(mod.types, inst.type) << ")yk_space_singleton_get(ykc_sp, YK_MODULE_SLOT, " << inst.targetId << "u);\n";
                     break;
                 case LirOp::RefEq:
                     out << "    ykc_l" << inst.dst << " = (uint8_t)((void*)" << localValExpr(inst.lhs) << " == (void*)" << localValExpr(inst.rhs) << ");\n";
@@ -1763,11 +1759,10 @@ C11EmitOutput emitC11(const LirModule& mod) {
         out << "};\n\n";
     }
 
-    bool hasSlot = (!mod.globals.empty() || !nativeNames.empty() || !mod.singletons.empty());
     out << "const YkModuleDesc " << result.moduleSymbol << " = {\n";
+    out << "    YK_MODULE_MAGIC,\n";
     out << "    YK_RUNTIME_ABI_VERSION,\n";
     out << "    \"" << escapeCString(mod.moduleName) << "\",\n";
-    out << "    " << (hasSlot ? "&ykc_mod_slot" : "NULL") << ",\n";
     out << "    " << (!mod.globals.empty() ? ("sizeof(" + globalStructTag + ")") : "0u") << ",\n";
     out << "    " << (!mod.globals.empty() ? ("_Alignof(" + globalStructTag + ")") : "0u") << ",\n";
     out << "    " << (mod.initFuncIndex >= 0 ? "ykc_mod_init" : "NULL") << ",\n";
@@ -1780,8 +1775,11 @@ C11EmitOutput emitC11(const LirModule& mod) {
     out << "    " << mod.singletons.size() << "u,\n";
     out << "    " << (!mod.singletons.empty() ? "ykc_singletons" : "NULL") << ",\n";
     out << "    " << globalSubFieldExprs.size() << "u,\n";
-    out << "    " << (!globalSubFieldExprs.empty() ? "ykc_global_sub_fields" : "NULL") << "\n";
-    out << "};\n";
+    out << "    " << (!globalSubFieldExprs.empty() ? "ykc_global_sub_fields" : "NULL") << ",\n";
+    out << "    0u,\n";
+    out << "    NULL\n";
+    out << "};\n\n";
+    out << "const YkModuleDesc* const ykc_image_module_desc = &" << result.moduleSymbol << ";\n";
 
     result.cSource = out.str();
     return result;

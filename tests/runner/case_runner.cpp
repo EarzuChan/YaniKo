@@ -3,6 +3,7 @@
 #include <windows.h>
 
 #include <algorithm>
+#include <cstdint>
 #include <fstream>
 #include <iostream>
 #include <sstream>
@@ -106,9 +107,59 @@ ProcessResult runProcess(const std::wstring& cmdLine) {
     return res;
 }
 
+bool verifyZeroImportYknPe(const std::filesystem::path& yknPath, uint16_t expectedMachine, std::string& outErr) {
+    std::ifstream ifs(yknPath, std::ios::binary);
+    if (!ifs) {
+        outErr = "cannot open .ykn file";
+        return false;
+    }
+    std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+    if (bytes.size() < sizeof(IMAGE_DOS_HEADER)) {
+        outErr = "file too small";
+        return false;
+    }
+    const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(bytes.data());
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew <= 0 || static_cast<size_t>(dos->e_lfanew) + sizeof(IMAGE_NT_HEADERS64) > bytes.size()) {
+        outErr = "invalid DOS/PE header";
+        return false;
+    }
+    const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(bytes.data() + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE || nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC) {
+        outErr = "invalid PE32+ signature";
+        return false;
+    }
+    if (nt->FileHeader.Machine != expectedMachine) {
+        outErr = "PE machine mismatch";
+        return false;
+    }
+    const auto& opt = nt->OptionalHeader;
+    if (opt.AddressOfEntryPoint != 0u) {
+        outErr = "AddressOfEntryPoint is non-zero";
+        return false;
+    }
+    auto hasDir = [&](uint32_t idx) { return idx < opt.NumberOfRvaAndSizes && (opt.DataDirectory[idx].VirtualAddress != 0u || opt.DataDirectory[idx].Size != 0u); };
+    if (hasDir(IMAGE_DIRECTORY_ENTRY_IMPORT) || hasDir(IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT) || hasDir(IMAGE_DIRECTORY_ENTRY_BOUND_IMPORT)) {
+        outErr = "unexpected PE import directory";
+        return false;
+    }
+    if (hasDir(IMAGE_DIRECTORY_ENTRY_TLS)) {
+        outErr = "unexpected PE TLS directory";
+        return false;
+    }
+    if (hasDir(IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG)) {
+        outErr = "unexpected PE LoadConfig directory";
+        return false;
+    }
+    if (!hasDir(IMAGE_DIRECTORY_ENTRY_EXPORT)) {
+        outErr = "missing PE export directory";
+        return false;
+    }
+    return true;
+}
+
 } // namespace
 
-CaseRunnerStats runDualModeCases(const std::filesystem::path& yaniExe, const std::filesystem::path& casesDir, bool runAot) {
+CaseRunnerStats runDualModeCases(const std::filesystem::path& selfExe, const std::filesystem::path& yaniExe, const std::filesystem::path& yaniHostExe, const std::filesystem::path& casesDir, bool runAot) {
     CaseRunnerStats stats;
     if (!std::filesystem::exists(casesDir)) {
         return stats;
@@ -121,6 +172,13 @@ CaseRunnerStats runDualModeCases(const std::filesystem::path& yaniExe, const std
         }
     }
     std::sort(caseFiles.begin(), caseFiles.end());
+
+    std::filesystem::path aotTmpRoot = std::filesystem::temp_directory_path() / ("yk_cases_ykn_" + std::to_string(GetCurrentProcessId()));
+    std::error_code ec;
+    if (runAot) {
+        std::filesystem::remove_all(aotTmpRoot, ec);
+        std::filesystem::create_directories(aotTmpRoot, ec);
+    }
 
     for (const auto& ykPath : caseFiles) {
         ++stats.total;
@@ -171,29 +229,63 @@ CaseRunnerStats runDualModeCases(const std::filesystem::path& yaniExe, const std
         }
 
         if (ok && runAot) {
-            std::wstring aotCmd = L"\"" + yaniExe.wstring() + L"\" run --aot \"" + ykPath.wstring() + L"\"";
-            ProcessResult aotRes = runProcess(aotCmd);
-            if (!aotRes.launched) {
+            std::filesystem::path caseOutDir = aotTmpRoot / ("c_" + std::to_string(stats.total));
+            std::filesystem::create_directories(caseOutDir, ec);
+            std::wstring buildCmd = L"\"" + yaniExe.wstring() + L"\" build \"" + ykPath.wstring() + L"\" --aot --out \"" + caseOutDir.wstring() + L"\"";
+            ProcessResult buildRes = runProcess(buildCmd);
+
+            if (!buildRes.launched) {
                 ok = false;
-                failMsg << "failed to launch AOT process";
+                failMsg << "failed to launch AOT build process";
+            } else if (buildRes.exitCode != 0) {
+                // 编译失败类用例：直接比对退出码与诊断文本
+                if (buildRes.exitCode != expectedCode) {
+                    ok = false;
+                    failMsg << "AOT build exit code " << buildRes.exitCode << " != expected " << expectedCode << "\nstderr: " << buildRes.stderrText;
+                }
+                if (expectErr && buildRes.stderrText.find(expectedErrSub) == std::string::npos) {
+                    ok = false;
+                    failMsg << "AOT build stderr missing '" << expectedErrSub << "', got:\n" << buildRes.stderrText;
+                }
             } else {
-                if (aotRes.exitCode != expectedCode) {
-                    ok = false;
-                    failMsg << "AOT exit code " << aotRes.exitCode << " != expected " << expectedCode << "\nstderr: " << aotRes.stderrText;
+                std::filesystem::path yknPath = caseOutDir / (ykPath.stem().wstring() + L".ykn");
+                auto checkRunRes = [&](const ProcessResult& r, const char* modeLabel) {
+                    if (!r.launched) {
+                        ok = false;
+                        failMsg << "failed to launch " << modeLabel;
+                        return;
+                    }
+                    if (r.exitCode != expectedCode) {
+                        ok = false;
+                        failMsg << modeLabel << " exit code " << r.exitCode << " != expected " << expectedCode << "\nstderr: " << r.stderrText;
+                    }
+                    if ((!expectErr || hasExpectedOut) && r.stdoutText != expectedOut) {
+                        ok = false;
+                        failMsg << modeLabel << " stdout mismatch:\n--- actual ---\n" << r.stdoutText << "--- expected ---\n" << expectedOut;
+                    }
+                    if ((!expectErr || hasExpectedOut) && r.stdoutText != vmRes.stdoutText) {
+                        ok = false;
+                        failMsg << "VM vs " << modeLabel << " stdout diverged";
+                    }
+                    if (expectErr && r.stderrText.find(expectedErrSub) == std::string::npos) {
+                        ok = false;
+                        failMsg << modeLabel << " stderr missing '" << expectedErrSub << "', got:\n" << r.stderrText;
+                    }
+                };
+
+                // 同一 .ykn 分别走文件装载（LoadLibraryW）与内存字节自装载两条路径
+                if (!yaniHostExe.empty()) {
+                    std::wstring fileCmd = L"\"" + yaniHostExe.wstring() + L"\" \"" + yknPath.wstring() + L"\"";
+                    ProcessResult fileRes = runProcess(fileCmd);
+                    checkRunRes(fileRes, "AOT(file)");
                 }
-                if ((!expectErr || hasExpectedOut) && aotRes.stdoutText != expectedOut) {
-                    ok = false;
-                    failMsg << "AOT stdout mismatch:\n--- actual ---\n" << aotRes.stdoutText << "--- expected ---\n" << expectedOut;
-                }
-                if ((!expectErr || hasExpectedOut) && aotRes.stdoutText != vmRes.stdoutText) {
-                    ok = false;
-                    failMsg << "VM vs AOT stdout diverged";
-                }
-                if (expectErr && aotRes.stderrText.find(expectedErrSub) == std::string::npos) {
-                    ok = false;
-                    failMsg << "AOT stderr missing '" << expectedErrSub << "', got:\n" << aotRes.stderrText;
+                if (ok && !selfExe.empty()) {
+                    std::wstring memCmd = L"\"" + selfExe.wstring() + L"\" --run-ykn-bytes \"" + yknPath.wstring() + L"\"";
+                    ProcessResult memRes = runProcess(memCmd);
+                    checkRunRes(memRes, "AOT(bytes)");
                 }
             }
+            std::filesystem::remove_all(caseOutDir, ec);
         }
 
         std::string rel = std::filesystem::relative(ykPath, casesDir).generic_string();
@@ -206,6 +298,9 @@ CaseRunnerStats runDualModeCases(const std::filesystem::path& yaniExe, const std
         }
     }
 
+    if (runAot) {
+        std::filesystem::remove_all(aotTmpRoot, ec);
+    }
     return stats;
 }
 
@@ -243,25 +338,50 @@ bool runBuildAndHostSmoke(const std::filesystem::path& yaniExe, const std::files
         checkCmd(runHost, 14, "55\n720\n", "yani-host recursion.ykb");
     }
 
-    // 2. yani build --aot --target x64
+    // 2. yani build --aot --target x64 -> 零导入 x64 .ykn + yani-host 运行 + yani run --aot
     std::filesystem::path x64Out = tmpDir / "x64";
-    std::wstring buildX64 = L"\"" + yaniExe.wstring() + L"\" build \"" + sampleYk.wstring() + L"\" --aot --target x64 --crt md --out \"" + x64Out.wstring() + L"\"";
-    checkCmd(buildX64, 0, "", "yani build --aot x64");
-    if (!std::filesystem::exists(x64Out / "recursion.c") || !std::filesystem::exists(x64Out / "recursion.lib")) {
-        std::cout << "[FAIL] smoke: missing x64 .c or .lib\n";
+    std::wstring buildX64 = L"\"" + yaniExe.wstring() + L"\" build \"" + sampleYk.wstring() + L"\" --aot --target x64 --out \"" + x64Out.wstring() + L"\"";
+    checkCmd(buildX64, 0, "", "yani build --aot x64 (.ykn)");
+    std::filesystem::path x64Ykn = x64Out / "recursion.ykn";
+    if (!std::filesystem::exists(x64Out / "recursion.c") || !std::filesystem::exists(x64Ykn)) {
+        std::cout << "[FAIL] smoke: missing x64 .c or .ykn\n";
         ok = false;
+    } else {
+        std::string peErr;
+        if (!verifyZeroImportYknPe(x64Ykn, IMAGE_FILE_MACHINE_AMD64, peErr)) {
+            std::cout << "[FAIL] smoke: x64 .ykn PE check failed: " << peErr << "\n";
+            ok = false;
+        } else {
+            std::cout << "[PASS] smoke: x64 .ykn zero-import PE verified\n";
+        }
+        if (!yaniHostExe.empty()) {
+            std::wstring runHostYkn = L"\"" + yaniHostExe.wstring() + L"\" \"" + x64Ykn.wstring() + L"\"";
+            checkCmd(runHostYkn, 14, "55\n720\n", "yani-host recursion.ykn");
+        }
     }
 
-    // 3. yani build --aot --target arm64（交叉编译产出 ARM64 COFF .lib）
+    std::wstring runAotSample = L"\"" + yaniExe.wstring() + L"\" run --aot \"" + sampleYk.wstring() + L"\"";
+    checkCmd(runAotSample, 14, "55\n720\n", "yani run --aot recursion.yk");
+
+    // 3. yani build --aot --target arm64 -> 交叉编译链接零导入 ARM64 .ykn
     std::filesystem::path armOut = tmpDir / "arm64";
-    std::wstring buildArm64 = L"\"" + yaniExe.wstring() + L"\" build \"" + sampleYk.wstring() + L"\" --aot --target arm64 --crt md --out \"" + armOut.wstring() + L"\"";
-    checkCmd(buildArm64, 0, "", "yani build --aot arm64");
-    if (!std::filesystem::exists(armOut / "recursion.c") || !std::filesystem::exists(armOut / "recursion.lib")) {
-        std::cout << "[FAIL] smoke: missing arm64 .c or .lib\n";
+    std::wstring buildArm64 = L"\"" + yaniExe.wstring() + L"\" build \"" + sampleYk.wstring() + L"\" --aot --target arm64 --out \"" + armOut.wstring() + L"\"";
+    checkCmd(buildArm64, 0, "", "yani build --aot arm64 (.ykn)");
+    std::filesystem::path armYkn = armOut / "recursion.ykn";
+    if (!std::filesystem::exists(armOut / "recursion.c") || !std::filesystem::exists(armYkn)) {
+        std::cout << "[FAIL] smoke: missing arm64 .c or .ykn\n";
         ok = false;
+    } else {
+        std::string peErr;
+        if (!verifyZeroImportYknPe(armYkn, IMAGE_FILE_MACHINE_ARM64, peErr)) {
+            std::cout << "[FAIL] smoke: arm64 .ykn PE check failed: " << peErr << "\n";
+            ok = false;
+        } else {
+            std::cout << "[PASS] smoke: arm64 .ykn zero-import PE verified\n";
+        }
     }
 
-    // 4. Windows Unicode 中文路径（yani build / run / run --aot / yani-host，且不污染工作目录 vc140.pdb）
+    // 4. Windows Unicode 中文路径（yani build / run / run --aot / yani-host .ykb & .ykn）
     {
         std::filesystem::path uniDir = tmpDir / L"\u4e2d\u6587\u76ee\u5f55";
         std::filesystem::create_directories(uniDir, ec);
@@ -275,14 +395,19 @@ bool runBuildAndHostSmoke(const std::filesystem::path& yaniExe, const std::files
         std::wstring runAotUni = L"\"" + yaniExe.wstring() + L"\" run --aot \"" + uniYk.wstring() + L"\"";
         checkCmd(runAotUni, 23, "unicode-ok\n", "yani run --aot unicode path");
         std::wstring buildUniYkb = L"\"" + yaniExe.wstring() + L"\" build \"" + uniYk.wstring() + L"\" --out \"" + uniDir.wstring() + L"\"";
-        checkCmd(buildUniYkb, 0, "", "yani build unicode path");
+        checkCmd(buildUniYkb, 0, "", "yani build unicode .ykb");
+        std::wstring buildUniYkn = L"\"" + yaniExe.wstring() + L"\" build \"" + uniYk.wstring() + L"\" --aot --out \"" + uniDir.wstring() + L"\"";
+        checkCmd(buildUniYkn, 0, "", "yani build unicode .ykn");
         std::filesystem::path uniYkb = uniDir / L"\u4f60\u597d.ykb";
-        if (!std::filesystem::exists(uniYkb)) {
-            std::cout << "[FAIL] smoke: missing unicode .ykb\n";
+        std::filesystem::path uniYkn = uniDir / L"\u4f60\u597d.ykn";
+        if (!std::filesystem::exists(uniYkb) || !std::filesystem::exists(uniYkn)) {
+            std::cout << "[FAIL] smoke: missing unicode .ykb or .ykn\n";
             ok = false;
         } else if (!yaniHostExe.empty()) {
-            std::wstring runHostUni = L"\"" + yaniHostExe.wstring() + L"\" \"" + uniYkb.wstring() + L"\"";
-            checkCmd(runHostUni, 23, "unicode-ok\n", "yani-host unicode path");
+            std::wstring runHostUniYkb = L"\"" + yaniHostExe.wstring() + L"\" \"" + uniYkb.wstring() + L"\"";
+            checkCmd(runHostUniYkb, 23, "unicode-ok\n", "yani-host unicode .ykb");
+            std::wstring runHostUniYkn = L"\"" + yaniHostExe.wstring() + L"\" \"" + uniYkn.wstring() + L"\"";
+            checkCmd(runHostUniYkn, 23, "unicode-ok\n", "yani-host unicode .ykn");
         }
     }
 

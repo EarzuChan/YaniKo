@@ -492,9 +492,9 @@ void yk_gc_collect(YkSpace* space) {
     if (space->in_finalizer) {
         yk_panic(space, "GC collection is forbidden inside a finalizer");
     }
-    yk_space_enter(space);
+    ykrt_space_enter(space);
     gc_collect_locked(space);
-    yk_space_leave(space);
+    ykrt_space_leave(space);
 }
 
 int yk_gc_step(YkSpace* space, size_t work_budget) {
@@ -505,13 +505,13 @@ int yk_gc_step(YkSpace* space, size_t work_budget) {
     if (space->in_finalizer) {
         yk_panic(space, "GC step is forbidden inside a finalizer");
     }
-    yk_space_enter(space);
+    ykrt_space_enter(space);
     int collected = 0;
     if (space->gc_stress || space->gc_live_bytes >= space->gc_threshold_bytes) {
         gc_collect_locked(space);
         collected = 1;
     }
-    yk_space_leave(space);
+    ykrt_space_leave(space);
     return collected;
 }
 

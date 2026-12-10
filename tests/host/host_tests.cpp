@@ -22,10 +22,13 @@
 #include <thread>
 #include <vector>
 
-extern "C" const YkModuleDesc yk_module_host_mod;
-extern "C" const YkModuleDesc yk_module_host_init_panic;
-
 namespace {
+
+enum class LoadMode {
+    AotFile,
+    AotBytes,
+    VmBytes
+};
 
 struct HostPoint {
     int32_t x;
@@ -147,6 +150,15 @@ void registerAllTestNatives(YkSpace* space, bool useMulForAdd = false) {
     yk_space_register_native(space, "host.throw_cpp_ex", yk_bind<&cppThrowException>());
 }
 
+std::vector<uint8_t> readFileBytes(const char* path) {
+    std::ifstream ifs(path, std::ios::binary);
+    if (!ifs) {
+        std::cerr << "failed to read file: " << path << "\n";
+        std::exit(1);
+    }
+    return std::vector<uint8_t>((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+}
+
 std::vector<uint8_t> compileHostModBytecode() {
     std::ifstream ifs(YK_HOST_MOD_PATH, std::ios::binary);
     if (!ifs) {
@@ -175,6 +187,16 @@ std::vector<uint8_t> compileHostModBytecode() {
     std::vector<uint8_t> out(ptr, ptr + sz);
     yk_compile_result_destroy(res);
     return out;
+}
+
+YkStatus loadHostMod(YkSpace* sp, LoadMode mode, const std::vector<uint8_t>& yknBytes, const std::vector<uint8_t>& bcBytes, char* outName = nullptr, size_t outCap = 0) {
+    if (mode == LoadMode::AotFile) {
+        return yk_space_load_module_file(sp, YK_HOST_MOD_YKN_PATH, outName, outCap);
+    }
+    if (mode == LoadMode::AotBytes) {
+        return yk_space_load_module(sp, yknBytes.data(), yknBytes.size(), outName, outCap);
+    }
+    return yk_space_load_module(sp, bcBytes.data(), bcBytes.size(), outName, outCap);
 }
 
 #define CHECK(cond)                                                                                                                                                                                                                            \
@@ -239,7 +261,8 @@ SubprocResult runSelfMode(const std::string& exePath, const std::string& flag) {
     return SubprocResult{static_cast<int>(code), std::move(errOut)};
 }
 
-void runSpaceTests(bool isVm, const std::vector<uint8_t>& bc) {
+void runSpaceTests(LoadMode mode, const std::vector<uint8_t>& ykn, const std::vector<uint8_t>& bc) {
+    bool isVm = (mode == LoadMode::VmBytes);
     YkSpace* s1 = yk_space_create();
     YkSpace* s2 = yk_space_create();
     CHECK(s1 != nullptr && s2 != nullptr);
@@ -247,15 +270,11 @@ void runSpaceTests(bool isVm, const std::vector<uint8_t>& bc) {
     registerAllTestNatives(s1, false);
     registerAllTestNatives(s2, true);
 
-    if (isVm) {
-        char m1[64] = {0};
-        char m2[64] = {0};
-        CHECK(yk_space_load_bytecode(s1, bc.data(), bc.size(), m1, sizeof(m1)) == YK_OK);
-        CHECK(yk_space_load_bytecode(s2, bc.data(), bc.size(), m2, sizeof(m2)) == YK_OK);
-    } else {
-        CHECK(yk_space_load_module(s1, "host_mod") == YK_OK);
-        CHECK(yk_space_load_module(s2, "host_mod") == YK_OK);
-    }
+    char m1[64] = {0};
+    char m2[64] = {0};
+    CHECK(loadHostMod(s1, mode, ykn, bc, m1, sizeof(m1)) == YK_OK);
+    CHECK(loadHostMod(s2, mode, ykn, bc, m2, sizeof(m2)) == YK_OK);
+    CHECK(std::string(m1) == "host_mod" && std::string(m2) == "host_mod");
 
     // 1. 多空间顶层变量与原生表互不干扰
     int32_t d1 = 5;
@@ -286,7 +305,6 @@ void runSpaceTests(bool isVm, const std::vector<uint8_t>& bc) {
     CHECK(yk_space_call(s1, "host_mod", "transformPoint", &ptArgs, &ptRet) == YK_OK);
     CHECK(ptRet.x == 15 && ptRet.y == 6);
 
-    yk_space_enter(s1);
     YkString* nameStr = yk_string_from_cstr(s1, "YaniKo");
     yk_root_add(s1, nameStr);
     struct {
@@ -296,7 +314,6 @@ void runSpaceTests(bool isVm, const std::vector<uint8_t>& bc) {
     YkString* greetRet = nullptr;
     CHECK(yk_space_call(s1, "host_mod", "roundtripText", &greetArgs, &greetRet) == YK_OK);
     yk_root_remove(s1, nameStr);
-    yk_space_leave(s1);
     CHECK(greetRet != nullptr);
     CHECK(std::string(yk_string_data(greetRet)) == "hi YaniKo #7");
 
@@ -371,12 +388,7 @@ void runSpaceTests(bool isVm, const std::vector<uint8_t>& bc) {
     yk_space_register_native(badSp, "host.opt_str_echo", yk_bind<&cppOptStrEcho>());
     yk_space_register_native(badSp, "host.node_opt", yk_bind<&cppInspectNode>());
 
-    if (isVm) {
-        char mn[64] = {0};
-        CHECK(yk_space_load_bytecode(badSp, bc.data(), bc.size(), mn, sizeof(mn)) == YK_ERR_NOT_FOUND);
-    } else {
-        CHECK(yk_space_load_module(badSp, "host_mod") == YK_ERR_NOT_FOUND);
-    }
+    CHECK(loadHostMod(badSp, mode, ykn, bc) == YK_ERR_NOT_FOUND);
     CHECK(std::string(yk_space_last_error(badSp)).find("host.greet") != std::string::npos);
 
     yk_space_destroy(badSp);
@@ -399,17 +411,12 @@ void noopFinalizer(void* nativePtr) {
     }
 }
 
-void runGcHostTests(bool isVm, const std::vector<uint8_t>& bc) {
+void runGcHostTests(LoadMode mode, const std::vector<uint8_t>& ykn, const std::vector<uint8_t>& bc) {
+    bool isVm = (mode == LoadMode::VmBytes);
     YkSpace* sp = yk_space_create();
     CHECK(sp != nullptr);
     registerAllTestNatives(sp);
-
-    if (isVm) {
-        char mn[64] = {0};
-        CHECK(yk_space_load_bytecode(sp, bc.data(), bc.size(), mn, sizeof(mn)) == YK_OK);
-    } else {
-        CHECK(yk_space_load_module(sp, "host_mod") == YK_OK);
-    }
+    CHECK(loadHostMod(sp, mode, ykn, bc) == YK_OK);
 
     yk_gc_collect(sp);
     YkGcStats baseline{};
@@ -437,7 +444,7 @@ void runGcHostTests(bool isVm, const std::vector<uint8_t>& bc) {
     CHECK(afterGc.live_bytes == baseline.live_bytes);
     CHECK(afterGc.heap_blocks_bytes == baseline.heap_blocks_bytes);
 
-    // 大栈帧（40 KB 局部 InlineArray）在 AOT 与 VM 下触发前置 stack overflow 保护而不直接崩溃
+    // 大栈帧（40 KB 局部 InlineArray）在 AOT 下触发前置 stack overflow 保护而不直接崩溃
     if (!isVm) {
         int32_t deepArg = 2000;
         int64_t deepRet = 0;
@@ -453,15 +460,10 @@ void runGcHostTests(bool isVm, const std::vector<uint8_t>& bc) {
     yk_space_destroy(sp);
 }
 
-void runOopPhase2HostTests(bool isVm, const std::vector<uint8_t>& bc) {
+void runOopPhase2HostTests(LoadMode mode, const std::vector<uint8_t>& ykn, const std::vector<uint8_t>& bc) {
     auto loadInto = [&](YkSpace* sp) {
         registerAllTestNatives(sp);
-        if (isVm) {
-            char mn[64] = {0};
-            CHECK(yk_space_load_bytecode(sp, bc.data(), bc.size(), mn, sizeof(mn)) == YK_OK);
-        } else {
-            CHECK(yk_space_load_module(sp, "host_mod") == YK_OK);
-        }
+        CHECK(loadHostMod(sp, mode, ykn, bc) == YK_OK);
     };
 
     // 1. 两个空间各自 object 单例完全隔离
@@ -476,7 +478,7 @@ void runOopPhase2HostTests(bool isVm, const std::vector<uint8_t>& bc) {
     CHECK(yk_space_call(spB, "host_mod", "bumpSpaceCounter", nullptr, &cB1) == YK_OK);
     CHECK(cA1 == 1 && cA2 == 2 && cB1 == 1);
 
-    // 2. object 初始化 panic 后该空间内永久失败，再次访问仍 panic("initialization of object 'FailOnce' failed")，其他对象照常可用
+    // 2. object 初始化 panic 后该空间内永久失败，再次访问仍 panic("initialization of object 'FailOnce' failed")
     int32_t fv = 0;
     CHECK(yk_space_call(spA, "host_mod", "accessFailOnce", nullptr, &fv) == YK_ERR_PANIC);
     CHECK(yk_space_call(spA, "host_mod", "accessFailOnce", nullptr, &fv) == YK_ERR_PANIC);
@@ -506,15 +508,10 @@ void runOopPhase2HostTests(bool isVm, const std::vector<uint8_t>& bc) {
     yk_space_destroy(spB);
 }
 
-void runPhase3HostTests(bool isVm, const std::vector<uint8_t>& bc) {
+void runPhase3HostTests(LoadMode mode, const std::vector<uint8_t>& ykn, const std::vector<uint8_t>& bc) {
     YkSpace* sp = yk_space_create();
     registerAllTestNatives(sp);
-    if (isVm) {
-        char mn[64] = {0};
-        CHECK(yk_space_load_bytecode(sp, bc.data(), bc.size(), mn, sizeof(mn)) == YK_OK);
-    } else {
-        CHECK(yk_space_load_module(sp, "host_mod") == YK_OK);
-    }
+    CHECK(loadHostMod(sp, mode, ykn, bc) == YK_OK);
 
     int32_t m0 = 0;
     YkString* r0 = nullptr;
@@ -603,18 +600,7 @@ fun vmInspectAnyPair(a: AnyRef, b: AnyRef): String = "${a.toString()}|${a.hashCo
     opts.arch = YK_ARCH_X64;
     YkCompileResult* res = yk_compile(&opts);
     CHECK(res != nullptr);
-    if (yk_compile_succeeded(res) != 1) {
-        std::cerr << "peer compile failed:\n";
-        size_t dc = yk_compile_diag_count(res);
-        for (size_t i = 0; i < dc; ++i) {
-            const YkDiagnostic* d = yk_compile_diag_at(res, i);
-            if (d != nullptr && d->message != nullptr) {
-                std::cerr << "  " << d->line << ":" << d->column << ": " << d->message << "\n";
-            }
-        }
-        yk_compile_result_destroy(res);
-        std::exit(1);
-    }
+    CHECK(yk_compile_succeeded(res) == 1);
     size_t sz = 0;
     const uint8_t* ptr = yk_compile_output_bytes(res, &sz);
     std::vector<uint8_t> out(ptr, ptr + sz);
@@ -622,270 +608,253 @@ fun vmInspectAnyPair(a: AnyRef, b: AnyRef): String = "${a.toString()}|${a.hashCo
     return out;
 }
 
-void runPhase4HostTests(const std::vector<uint8_t>& hostBc, const std::vector<uint8_t>& peerBc) {
-    // 1. 验证 AOT / VM 下 @Native 回调内 yk_closure_call 及不跨 C++ 帧的 panic 捕获
-    for (int modeIdx = 0; modeIdx < 2; ++modeIdx) {
-        bool isVm = (modeIdx == 1);
+void runMixedAotVmTest(LoadMode aotMode, const std::vector<uint8_t>& hostYkn, const std::vector<uint8_t>& peerBc) {
+    YkSpace* sp = yk_space_create();
+    registerAllTestNatives(sp);
+    CHECK(loadHostMod(sp, aotMode, hostYkn, {}) == YK_OK);
+    char peerMn[64] = {0};
+    CHECK(yk_space_load_module(sp, peerBc.data(), peerBc.size(), peerMn, sizeof(peerMn)) == YK_OK);
+    CHECK(std::string(peerMn) == "vm_peer");
+
+    YkGcStats baseStats{};
+    yk_gc_collect(sp);
+    yk_gc_stats(sp, &baseStats);
+
+    int32_t leafBias = 10;
+    YkClosure* vmLeaf = nullptr;
+    CHECK(yk_space_call(sp, "vm_peer", "makeVmLeaf", &leafBias, &vmLeaf) == YK_OK);
+    CHECK(vmLeaf != nullptr);
+    yk_root_add(sp, vmLeaf);
+
+    struct WrapArgs {
+        int32_t seed;
+        YkClosure* inner;
+    };
+    WrapArgs aotArgs{100, vmLeaf};
+    YkClosure* aotMid = nullptr;
+    CHECK(yk_space_call(sp, "host_mod", "makeAotClosure", &aotArgs, &aotMid) == YK_OK);
+    CHECK(aotMid != nullptr);
+    yk_root_add(sp, aotMid);
+
+    WrapArgs vmArgs{1000, aotMid};
+    YkClosure* vmOuter = nullptr;
+    CHECK(yk_space_call(sp, "vm_peer", "makeVmClosure", &vmArgs, &vmOuter) == YK_OK);
+    CHECK(vmOuter != nullptr);
+    yk_root_add(sp, vmOuter);
+
+    struct ChurnArgs {
+        YkClosure* cb;
+        int32_t iters;
+    };
+    ChurnArgs aotChurn{vmOuter, 120};
+    int32_t aotSum = 0;
+    CHECK(yk_space_call(sp, "host_mod", "driveClosureChurn", &aotChurn, &aotSum) == YK_OK);
+    CHECK(aotSum > 1000);
+
+    ChurnArgs vmChurn{aotMid, 120};
+    int32_t vmSum = 0;
+    CHECK(yk_space_call(sp, "vm_peer", "driveVmClosureChurn", &vmChurn, &vmSum) == YK_OK);
+    CHECK(vmSum > 1000);
+
+    // 跨 .ykn / .ykb 闭包 panic 展开（VM vmOuter -> AOT aotMid -> VM vmLeaf(-1) -> panic）
+    CapturedPanic cap{};
+    yk_space_set_panic_hook(sp, testPanicHook, &cap);
+    int32_t neg = -1;
+    int32_t panicRet = 0;
+    CHECK(yk_closure_call(sp, vmOuter, &neg, &panicRet) == YK_ERR_PANIC);
+    CHECK(cap.message == "boom-vm-leaf");
+    bool sawVmLeaf = false;
+    bool sawAotMid = false;
+    bool sawVmOuter = false;
+    for (const auto& f : cap.frames) {
+        if (f.find("makeVmLeaf") != std::string::npos) {
+            sawVmLeaf = true;
+        }
+        if (f.find("makeAotClosure") != std::string::npos) {
+            sawAotMid = true;
+        }
+        if (f.find("makeVmClosure") != std::string::npos) {
+            sawVmOuter = true;
+        }
+    }
+    CHECK(sawVmLeaf && sawAotMid && sawVmOuter);
+    yk_space_set_panic_hook(sp, nullptr, nullptr);
+
+    int32_t pos = 2;
+    int32_t postRet = 0;
+    CHECK(yk_closure_call(sp, vmOuter, &pos, &postRet) == YK_OK);
+    CHECK(postRet > 0);
+
+    yk_root_remove(sp, vmOuter);
+    yk_root_remove(sp, aotMid);
+    yk_root_remove(sp, vmLeaf);
+    yk_gc_collect(sp);
+    YkGcStats endStats{};
+    yk_gc_stats(sp, &endStats);
+    CHECK(endStats.live_objects == baseStats.live_objects);
+
+    // .ykn <-> .ykb 双向 interface / SAM / AnyRef 多态与 reg_stack realloc 重入压力测试
+    {
+        struct WorkerArgs {
+            int32_t k;
+            YkString* label;
+        };
+        YkString* vmLbl = yk_string_new(sp, "vmL", 3u);
+        yk_root_add(sp, vmLbl);
+        WorkerArgs wVmArgs{5, vmLbl};
+        void* vmWorker1 = nullptr;
+        CHECK(yk_space_call(sp, "vm_peer", "makeVmWorker", &wVmArgs, &vmWorker1) == YK_OK);
+        yk_root_add(sp, vmWorker1);
+
+        void* vmWorker2 = nullptr;
+        CHECK(yk_space_call(sp, "vm_peer", "makeVmWorker", &wVmArgs, &vmWorker2) == YK_OK);
+        yk_root_add(sp, vmWorker2);
+
+        YkString* aotLbl = yk_string_new(sp, "aotL", 4u);
+        yk_root_add(sp, aotLbl);
+        WorkerArgs wAotArgs{4, aotLbl};
+        void* aotWorker1 = nullptr;
+        CHECK(yk_space_call(sp, "host_mod", "makeAotWorker", &wAotArgs, &aotWorker1) == YK_OK);
+        yk_root_add(sp, aotWorker1);
+
+        void* aotWorker2 = nullptr;
+        CHECK(yk_space_call(sp, "host_mod", "makeAotWorker", &wAotArgs, &aotWorker2) == YK_OK);
+        yk_root_add(sp, aotWorker2);
+
+        YkClosure* deepCb = nullptr;
+        CHECK(yk_space_call(sp, "vm_peer", "makeDeepVmCb", nullptr, &deepCb) == YK_OK);
+        yk_root_add(sp, deepCb);
+
+        struct VCallArgs {
+            void* obj;
+            YkClosure* cb;
+            int32_t x;
+        };
+        int32_t deepDepth = 160;
+        int32_t expectedDeep160 = 0;
+        CHECK(yk_space_call(sp, "vm_peer", "deepVmRec", &deepDepth, &expectedDeep160) == YK_OK);
+        VCallArgs aot2vm{vmWorker1, deepCb, 32};
+        int32_t aot2vmRes = 0;
+        CHECK(yk_space_call(sp, "host_mod", "callViaInterface", &aot2vm, &aot2vmRes) == YK_OK);
+        CHECK(aot2vmRes == expectedDeep160 + 3 + 3);
+
+        int32_t samK = 6;
+        void* vmSam = nullptr;
+        CHECK(yk_space_call(sp, "vm_peer", "makeVmSam", &samK, &vmSam) == YK_OK);
+        yk_root_add(sp, vmSam);
+        struct SamCallArgs {
+            void* sam;
+            int32_t x;
+        };
+        SamCallArgs aotSamArgs{vmSam, 8};
+        int32_t aotSamRes = 0;
+        CHECK(yk_space_call(sp, "host_mod", "callViaSam", &aotSamArgs, &aotSamRes) == YK_OK);
+        CHECK(aotSamRes == 55);
+
+        struct PairArgs {
+            void* a;
+            void* b;
+        };
+        PairArgs inspectVmFromAot{vmWorker1, vmWorker2};
+        YkString* vmAnyStr = nullptr;
+        CHECK(yk_space_call(sp, "host_mod", "inspectAnyPair", &inspectVmFromAot, &vmAnyStr) == YK_OK);
+        CHECK(vmAnyStr != nullptr && std::string(yk_string_data(vmAnyStr), yk_string_len(vmAnyStr)).rfind("VmPeer(vmL,5)|", 0) == 0);
+        CHECK(std::string(yk_string_data(vmAnyStr), yk_string_len(vmAnyStr)).rfind("|true") != std::string::npos);
+
+        VCallArgs vm2aot{aotWorker1, deepCb, 156};
+        int32_t vm2aotRes = 0;
+        CHECK(yk_space_call(sp, "vm_peer", "vmCallViaInterface", &vm2aot, &vm2aotRes) == YK_OK);
+        CHECK(vm2aotRes == expectedDeep160 + 4 + 4);
+
+        int32_t aotSamK = 5;
+        void* aotSam = nullptr;
+        CHECK(yk_space_call(sp, "host_mod", "makeAotSam", &aotSamK, &aotSam) == YK_OK);
+        yk_root_add(sp, aotSam);
+        SamCallArgs vmSamArgs{aotSam, 9};
+        int32_t vmSamRes = 0;
+        CHECK(yk_space_call(sp, "vm_peer", "vmCallViaSam", &vmSamArgs, &vmSamRes) == YK_OK);
+        CHECK(vmSamRes == 48);
+
+        struct ReenterAnyArgs {
+            YkClosure* cb;
+            YkString* tag;
+        };
+        YkString* rTag = yk_string_new(sp, "rt", 2u);
+        yk_root_add(sp, rTag);
+        ReenterAnyArgs raArgs{deepCb, rTag};
+        void* reA = nullptr;
+        void* reB = nullptr;
+        CHECK(yk_space_call(sp, "host_mod", "makeAotReenterAny", &raArgs, &reA) == YK_OK);
+        yk_root_add(sp, reA);
+        CHECK(yk_space_call(sp, "host_mod", "makeAotReenterAny", &raArgs, &reB) == YK_OK);
+        yk_root_add(sp, reB);
+        PairArgs inspectReFromVm{reA, reB};
+        YkString* reOut = nullptr;
+        CHECK(yk_space_call(sp, "vm_peer", "vmInspectAnyPair", &inspectReFromVm, &reOut) == YK_OK);
+        CHECK(reOut != nullptr);
+        std::string reOutStr(yk_string_data(reOut), yk_string_len(reOut));
+        CHECK(reOutStr.rfind("Reenter(rt,", 0) == 0);
+        CHECK(reOutStr.rfind("|true") != std::string::npos);
+
+        YkClosure* aotBomb = nullptr;
+        int32_t seedZero = 0;
+        struct MakeAotClosArgs {
+            int32_t seed;
+            YkClosure* inner;
+        };
+        YkClosure* vmLeafNeg = nullptr;
+        int32_t biasZero = 0;
+        CHECK(yk_space_call(sp, "vm_peer", "makeVmLeaf", &biasZero, &vmLeafNeg) == YK_OK);
+        yk_root_add(sp, vmLeafNeg);
+        MakeAotClosArgs mcArgs{seedZero, vmLeafNeg};
+        CHECK(yk_space_call(sp, "host_mod", "makeAotClosure", &mcArgs, &aotBomb) == YK_OK);
+        yk_root_add(sp, aotBomb);
+        VCallArgs panicCall{aotWorker1, aotBomb, -5};
+        int32_t pDummy = 0;
+        CHECK(yk_space_call(sp, "vm_peer", "vmCallViaInterface", &panicCall, &pDummy) == YK_ERR_PANIC);
+
+        yk_root_remove(sp, vmLeafNeg);
+        yk_root_remove(sp, aotBomb);
+        yk_root_remove(sp, reB);
+        yk_root_remove(sp, reA);
+        yk_root_remove(sp, rTag);
+        yk_root_remove(sp, aotSam);
+        yk_root_remove(sp, vmSam);
+        yk_root_remove(sp, deepCb);
+        yk_root_remove(sp, aotWorker2);
+        yk_root_remove(sp, aotWorker1);
+        yk_root_remove(sp, aotLbl);
+        yk_root_remove(sp, vmWorker2);
+        yk_root_remove(sp, vmWorker1);
+        yk_root_remove(sp, vmLbl);
+    }
+
+    yk_space_destroy(sp);
+}
+
+void runPhase4HostTests(const std::vector<uint8_t>& hostYkn, const std::vector<uint8_t>& initPanicYkn, const std::vector<uint8_t>& hostBc, const std::vector<uint8_t>& peerBc) {
+    const LoadMode allModes[3] = {LoadMode::AotFile, LoadMode::AotBytes, LoadMode::VmBytes};
+
+    // 1. 验证三路径下 @Native 回调内 yk_closure_call 及不跨 C++ 帧的 panic 捕获
+    for (LoadMode mode : allModes) {
         YkSpace* sp = yk_space_create();
         registerAllTestNatives(sp);
-        if (isVm) {
-            char mn[64] = {0};
-            CHECK(yk_space_load_bytecode(sp, hostBc.data(), hostBc.size(), mn, sizeof(mn)) == YK_OK);
-        } else {
-            CHECK(yk_space_load_module(sp, "host_mod") == YK_OK);
-        }
+        CHECK(loadHostMod(sp, mode, hostYkn, hostBc) == YK_OK);
         int32_t res = 0;
         CHECK(yk_space_call(sp, "host_mod", "testPhase4NativeClosureBridge", nullptr, &res) == YK_OK);
-        // ok1=15, ok2=22, caught=-7777 (+100000), driveSamLoop(3)=13 => 15*100 + 22 + 100000 + 13 = 101535
         CHECK(res == 101535);
         yk_space_destroy(sp);
     }
 
-    // 2. 同 Space 下 AOT 与 VM 模块加载及闭包高频互调 (VM -> AOT -> VM 与 AOT -> VM 乒乓 + GC)
-    {
+    // 2. 同 Space 下 .ykn（分别走文件装载与字节自装载）与 .ykb 双向闭包/接口/SAM/AnyRef 高频混跑
+    runMixedAotVmTest(LoadMode::AotFile, hostYkn, peerBc);
+    runMixedAotVmTest(LoadMode::AotBytes, hostYkn, peerBc);
+
+    // 3. 闭包相互捕获成环、@Align(64) 与 args==NULL 保护
+    for (LoadMode mode : allModes) {
         YkSpace* sp = yk_space_create();
         registerAllTestNatives(sp);
-        CHECK(yk_space_load_module(sp, "host_mod") == YK_OK);
-        char peerMn[64] = {0};
-        CHECK(yk_space_load_bytecode(sp, peerBc.data(), peerBc.size(), peerMn, sizeof(peerMn)) == YK_OK);
-        CHECK(std::string(peerMn) == "vm_peer");
-
-        YkGcStats baseStats{};
-        yk_gc_collect(sp);
-        yk_gc_stats(sp, &baseStats);
-
-        int32_t leafBias = 10;
-        YkClosure* vmLeaf = nullptr;
-        CHECK(yk_space_call(sp, "vm_peer", "makeVmLeaf", &leafBias, &vmLeaf) == YK_OK);
-        CHECK(vmLeaf != nullptr);
-        yk_root_add(sp, vmLeaf);
-
-        struct WrapArgs {
-            int32_t seed;
-            YkClosure* inner;
-        };
-        WrapArgs aotArgs{100, vmLeaf};
-        YkClosure* aotMid = nullptr;
-        CHECK(yk_space_call(sp, "host_mod", "makeAotClosure", &aotArgs, &aotMid) == YK_OK);
-        CHECK(aotMid != nullptr);
-        yk_root_add(sp, aotMid);
-
-        WrapArgs vmArgs{1000, aotMid};
-        YkClosure* vmOuter = nullptr;
-        CHECK(yk_space_call(sp, "vm_peer", "makeVmClosure", &vmArgs, &vmOuter) == YK_OK);
-        CHECK(vmOuter != nullptr);
-        yk_root_add(sp, vmOuter);
-
-        // 先通过 AOT 驱动 3 层闭包乒乓链 (AOT -> VM -> AOT -> VM) 120 次并分配垃圾对象
-        struct ChurnArgs {
-            YkClosure* cb;
-            int32_t iters;
-        };
-        ChurnArgs aotChurn{vmOuter, 120};
-        int32_t aotSum = 0;
-        CHECK(yk_space_call(sp, "host_mod", "driveClosureChurn", &aotChurn, &aotSum) == YK_OK);
-        CHECK(aotSum > 1000);
-
-        // 再通过 VM 驱动 AOT 中层闭包 (VM -> AOT -> VM) 120 次并分配垃圾对象
-        ChurnArgs vmChurn{aotMid, 120};
-        int32_t vmSum = 0;
-        CHECK(yk_space_call(sp, "vm_peer", "driveVmClosureChurn", &vmChurn, &vmSum) == YK_OK);
-        CHECK(vmSum > 1000);
-
-        // 触发跨 AOT/VM 闭包 panic 展开（VM vmOuter -> AOT aotMid -> VM vmLeaf(-1) -> panic）
-        CapturedPanic cap{};
-        yk_space_set_panic_hook(sp, testPanicHook, &cap);
-        int32_t neg = -1;
-        int32_t panicRet = 0;
-        CHECK(yk_closure_call(sp, vmOuter, &neg, &panicRet) == YK_ERR_PANIC);
-        CHECK(cap.message == "boom-vm-leaf");
-        bool sawVmLeaf = false;
-        bool sawAotMid = false;
-        bool sawVmOuter = false;
-        for (const auto& f : cap.frames) {
-            if (f.find("makeVmLeaf") != std::string::npos) {
-                sawVmLeaf = true;
-            }
-            if (f.find("makeAotClosure") != std::string::npos) {
-                sawAotMid = true;
-            }
-            if (f.find("makeVmClosure") != std::string::npos) {
-                sawVmOuter = true;
-            }
-        }
-        CHECK(sawVmLeaf && sawAotMid && sawVmOuter);
-        yk_space_set_panic_hook(sp, nullptr, nullptr);
-
-        // panic 展开后空间依然健康可继续调用
-        int32_t pos = 2;
-        int32_t postRet = 0;
-        CHECK(yk_closure_call(sp, vmOuter, &pos, &postRet) == YK_OK);
-        CHECK(postRet > 0);
-
-        // 释放闭包的根并完整回收，核对无泄漏
-        yk_root_remove(sp, vmOuter);
-        yk_root_remove(sp, aotMid);
-        yk_root_remove(sp, vmLeaf);
-        yk_gc_collect(sp);
-        YkGcStats endStats{};
-        yk_gc_stats(sp, &endStats);
-        CHECK(endStats.live_objects == baseStats.live_objects);
-
-        // 3. AOT <-> VM 双向 interface / fun interface SAM / AnyRef 多态与 reg_stack realloc 重入压力测试
-        {
-            struct WorkerArgs {
-                int32_t k;
-                YkString* label;
-            };
-            YkString* vmLbl = yk_string_new(sp, "vmL", 3u);
-            yk_root_add(sp, vmLbl);
-            WorkerArgs wVmArgs{5, vmLbl};
-            void* vmWorker1 = nullptr;
-            CHECK(yk_space_call(sp, "vm_peer", "makeVmWorker", &wVmArgs, &vmWorker1) == YK_OK);
-            yk_root_add(sp, vmWorker1);
-
-            void* vmWorker2 = nullptr;
-            CHECK(yk_space_call(sp, "vm_peer", "makeVmWorker", &wVmArgs, &vmWorker2) == YK_OK);
-            yk_root_add(sp, vmWorker2);
-
-            YkString* aotLbl = yk_string_new(sp, "aotL", 4u);
-            yk_root_add(sp, aotLbl);
-            WorkerArgs wAotArgs{4, aotLbl};
-            void* aotWorker1 = nullptr;
-            CHECK(yk_space_call(sp, "host_mod", "makeAotWorker", &wAotArgs, &aotWorker1) == YK_OK);
-            yk_root_add(sp, aotWorker1);
-
-            void* aotWorker2 = nullptr;
-            CHECK(yk_space_call(sp, "host_mod", "makeAotWorker", &wAotArgs, &aotWorker2) == YK_OK);
-            yk_root_add(sp, aotWorker2);
-
-            YkClosure* deepCb = nullptr;
-            CHECK(yk_space_call(sp, "vm_peer", "makeDeepVmCb", nullptr, &deepCb) == YK_OK);
-            yk_root_add(sp, deepCb);
-
-            // 3a. AOT 调用 VM interface & SAM
-            struct VCallArgs {
-                void* obj;
-                YkClosure* cb;
-                int32_t x;
-            };
-            int32_t deepDepth = 160;
-            int32_t expectedDeep160 = 0;
-            CHECK(yk_space_call(sp, "vm_peer", "deepVmRec", &deepDepth, &expectedDeep160) == YK_OK);
-            VCallArgs aot2vm{vmWorker1, deepCb, 32}; // 32 * 5 = 160 -> deepVmRec(160) + 3 + 3
-            int32_t aot2vmRes = 0;
-            CHECK(yk_space_call(sp, "host_mod", "callViaInterface", &aot2vm, &aot2vmRes) == YK_OK);
-            CHECK(aot2vmRes == expectedDeep160 + 3 + 3);
-
-            int32_t samK = 6;
-            void* vmSam = nullptr;
-            CHECK(yk_space_call(sp, "vm_peer", "makeVmSam", &samK, &vmSam) == YK_OK);
-            yk_root_add(sp, vmSam);
-            struct SamCallArgs {
-                void* sam;
-                int32_t x;
-            };
-            SamCallArgs aotSamArgs{vmSam, 8};
-            int32_t aotSamRes = 0;
-            CHECK(yk_space_call(sp, "host_mod", "callViaSam", &aotSamArgs, &aotSamRes) == YK_OK);
-            CHECK(aotSamRes == 55); // 8 * 6 + 7
-
-            // 3b. AOT 检查 VM AnyRef (toString / hashCode / ==)
-            struct PairArgs {
-                void* a;
-                void* b;
-            };
-            PairArgs inspectVmFromAot{vmWorker1, vmWorker2};
-            YkString* vmAnyStr = nullptr;
-            CHECK(yk_space_call(sp, "host_mod", "inspectAnyPair", &inspectVmFromAot, &vmAnyStr) == YK_OK);
-            CHECK(vmAnyStr != nullptr && std::string(yk_string_data(vmAnyStr), yk_string_len(vmAnyStr)).rfind("VmPeer(vmL,5)|", 0) == 0);
-            CHECK(std::string(yk_string_data(vmAnyStr), yk_string_len(vmAnyStr)).rfind("|true") != std::string::npos);
-
-            // 3c. VM 调用 AOT interface & SAM (触发 VM reg_stack realloc!)
-            VCallArgs vm2aot{aotWorker1, deepCb, 156}; // 156 + 4 = 160 -> deepVmRec(160) + 4 + 4
-            int32_t vm2aotRes = 0;
-            CHECK(yk_space_call(sp, "vm_peer", "vmCallViaInterface", &vm2aot, &vm2aotRes) == YK_OK);
-            CHECK(vm2aotRes == expectedDeep160 + 4 + 4);
-
-            int32_t aotSamK = 5;
-            void* aotSam = nullptr;
-            CHECK(yk_space_call(sp, "host_mod", "makeAotSam", &aotSamK, &aotSam) == YK_OK);
-            yk_root_add(sp, aotSam);
-            SamCallArgs vmSamArgs{aotSam, 9};
-            int32_t vmSamRes = 0;
-            CHECK(yk_space_call(sp, "vm_peer", "vmCallViaSam", &vmSamArgs, &vmSamRes) == YK_OK);
-            CHECK(vmSamRes == 48); // 9 * 5 + 3
-
-            // 3d. VM 通过 AnyRef 调 AOT 自定义 toString / hashCode / equals（每次回调都 realloc VM reg_stack）
-            struct ReenterAnyArgs {
-                YkClosure* cb;
-                YkString* tag;
-            };
-            YkString* rTag = yk_string_new(sp, "rt", 2u);
-            yk_root_add(sp, rTag);
-            ReenterAnyArgs raArgs{deepCb, rTag};
-            void* reA = nullptr;
-            void* reB = nullptr;
-            CHECK(yk_space_call(sp, "host_mod", "makeAotReenterAny", &raArgs, &reA) == YK_OK);
-            yk_root_add(sp, reA);
-            CHECK(yk_space_call(sp, "host_mod", "makeAotReenterAny", &raArgs, &reB) == YK_OK);
-            yk_root_add(sp, reB);
-            PairArgs inspectReFromVm{reA, reB};
-            YkString* reOut = nullptr;
-            CHECK(yk_space_call(sp, "vm_peer", "vmInspectAnyPair", &inspectReFromVm, &reOut) == YK_OK);
-            CHECK(reOut != nullptr);
-            std::string reOutStr(yk_string_data(reOut), yk_string_len(reOut));
-            CHECK(reOutStr.rfind("Reenter(rt,", 0) == 0);
-            CHECK(reOutStr.rfind("|true") != std::string::npos);
-
-            // 3e. 跨 AOT <-> VM interface panic 展开
-            YkClosure* aotBomb = nullptr;
-            int32_t seedZero = 0;
-            struct MakeAotClosArgs {
-                int32_t seed;
-                YkClosure* inner;
-            };
-            YkClosure* vmLeafNeg = nullptr;
-            int32_t biasZero = 0;
-            CHECK(yk_space_call(sp, "vm_peer", "makeVmLeaf", &biasZero, &vmLeafNeg) == YK_OK);
-            yk_root_add(sp, vmLeafNeg);
-            MakeAotClosArgs mcArgs{seedZero, vmLeafNeg};
-            CHECK(yk_space_call(sp, "host_mod", "makeAotClosure", &mcArgs, &aotBomb) == YK_OK);
-            yk_root_add(sp, aotBomb);
-            VCallArgs panicCall{aotWorker1, aotBomb, -5}; // -5 + 4 = -1 -> boom-vm-leaf
-            int32_t pDummy = 0;
-            CHECK(yk_space_call(sp, "vm_peer", "vmCallViaInterface", &panicCall, &pDummy) == YK_ERR_PANIC);
-
-            yk_root_remove(sp, vmLeafNeg);
-            yk_root_remove(sp, aotBomb);
-            yk_root_remove(sp, reB);
-            yk_root_remove(sp, reA);
-            yk_root_remove(sp, rTag);
-            yk_root_remove(sp, aotSam);
-            yk_root_remove(sp, vmSam);
-            yk_root_remove(sp, deepCb);
-            yk_root_remove(sp, aotWorker2);
-            yk_root_remove(sp, aotWorker1);
-            yk_root_remove(sp, aotLbl);
-            yk_root_remove(sp, vmWorker2);
-            yk_root_remove(sp, vmWorker1);
-            yk_root_remove(sp, vmLbl);
-        }
-
-        yk_space_destroy(sp);
-    }
-
-    // 5. 验证闭包相互捕获成环在 AOT 与 VM 下均可 100% 回收，且 @Align(64) 与 args==NULL 安全
-    for (int modeIdx = 0; modeIdx < 2; ++modeIdx) {
-        bool isVm = (modeIdx == 1);
-        YkSpace* sp = yk_space_create();
-        registerAllTestNatives(sp);
-        if (isVm) {
-            char mn[64] = {0};
-            CHECK(yk_space_load_bytecode(sp, hostBc.data(), hostBc.size(), mn, sizeof(mn)) == YK_OK);
-        } else {
-            CHECK(yk_space_load_module(sp, "host_mod") == YK_OK);
-        }
+        CHECK(loadHostMod(sp, mode, hostYkn, hostBc) == YK_OK);
         yk_gc_collect(sp);
         YkGcStats cycBase{};
         yk_gc_stats(sp, &cycBase);
@@ -914,7 +883,6 @@ void runPhase4HostTests(const std::vector<uint8_t>& hostBc, const std::vector<ui
         CHECK(yk_space_call(sp, "host_mod", "verifyAlign64Objects", nullptr, &alignOk) == YK_OK);
         CHECK(alignOk);
 
-        // args == NULL 保护（AOT 与 VM）
         int32_t dummyOut = 0;
         CHECK(yk_space_call(sp, "host_mod", "computeNative", nullptr, &dummyOut) == YK_ERR_INVALID_ARG);
         struct MakeAotClosArgs2 {
@@ -929,52 +897,185 @@ void runPhase4HostTests(const std::vector<uint8_t>& hostBc, const std::vector<ui
         yk_space_destroy(sp);
     }
 
-    // 6. AOT 模块 <init> panic 回滚验证（host_init_panic）
-    {
+    // 4. .ykn 模块 <init> panic 回滚验证（文件装载与字节装载双路径）
+    for (int memIdx = 0; memIdx < 2; ++memIdx) {
         YkSpace* sp = yk_space_create();
         registerAllTestNatives(sp);
-        CHECK(yk_space_load_module(sp, "host_init_panic") == YK_ERR_PANIC);
+        YkStatus st = (memIdx == 0) ? yk_space_load_module_file(sp, YK_HOST_INIT_PANIC_YKN_PATH, nullptr, 0u) : yk_space_load_module(sp, initPanicYkn.data(), initPanicYkn.size(), nullptr, 0u);
+        CHECK(st == YK_ERR_PANIC);
         int32_t out = 0;
         CHECK(yk_space_call(sp, "host_init_panic", "probe", nullptr, &out) != YK_OK);
         yk_gc_collect(sp);
-        CHECK(yk_space_load_module(sp, "host_mod") == YK_OK);
+        CHECK(loadHostMod(sp, (memIdx == 0) ? LoadMode::AotFile : LoadMode::AotBytes, hostYkn, hostBc) == YK_OK);
         yk_space_destroy(sp);
     }
+}
+
+static const std::vector<uint8_t>* g_safepointPayload = nullptr;
+
+int32_t cppLoadInsideActiveFrame(YkSpace* space, int32_t a, int32_t b) {
+    (void)a;
+    (void)b;
+    YkStatus st = yk_space_load_module(space, g_safepointPayload->data(), g_safepointPayload->size(), nullptr, 0u);
+    return (st == YK_ERR_INVALID_ARG) ? 999 : -static_cast<int32_t>(st);
+}
+
+void runImageLoaderAndSecurityTests(const std::vector<uint8_t>& hostYkn, const std::vector<uint8_t>& hostBc, const std::vector<uint8_t>& peerBc) {
+    YkSpace* sp = yk_space_create();
+    CHECK(sp != nullptr);
+    registerAllTestNatives(sp);
+
+    // 1. 空间外部能力默认关闭、开关切换与搜索目录接口校验
+    CHECK(yk_space_get_external_enabled(sp) == 0);
+    yk_space_set_external_enabled(sp, 1);
+    CHECK(yk_space_get_external_enabled(sp) == 1);
+    yk_space_set_external_enabled(sp, 0);
+    CHECK(yk_space_get_external_enabled(sp) == 0);
+    CHECK(yk_space_add_external_search_dir(sp, nullptr) == YK_ERR_INVALID_ARG);
+    CHECK(yk_space_add_external_search_dir(sp, "") == YK_ERR_INVALID_ARG);
+    CHECK(yk_space_add_external_search_dir(sp, ".") == YK_OK);
+    CHECK(yk_space_add_external_search_dir(sp, ".") == YK_OK);
+
+    // 2. 非法格式 / 损坏 PE / 普通系统 DLL 均返回 YK_ERR_BAD_MODULE
+    const uint8_t garbage[16] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
+    CHECK(yk_space_load_module(sp, garbage, sizeof(garbage), nullptr, 0u) == YK_ERR_BAD_MODULE);
+
+    const uint8_t shortMz[8] = {'M', 'Z', 0, 0, 0, 0, 0, 0};
+    CHECK(yk_space_load_module(sp, shortMz, sizeof(shortMz), nullptr, 0u) == YK_ERR_BAD_MODULE);
+
+    // 普通系统 DLL（kernel32.dll）在文件与字节两条路径均被安全拒绝
+    wchar_t sysDir[MAX_PATH] = {0};
+    UINT sysLen = GetSystemDirectoryW(sysDir, MAX_PATH);
+    CHECK(sysLen > 0u && sysLen < MAX_PATH);
+    std::wstring k32W = std::wstring(sysDir, sysLen) + L"\\kernel32.dll";
+    int k32Utf8Len = WideCharToMultiByte(CP_UTF8, 0, k32W.c_str(), -1, nullptr, 0, nullptr, nullptr);
+    std::string k32Utf8(static_cast<size_t>(k32Utf8Len - 1), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, k32W.c_str(), -1, k32Utf8.data(), k32Utf8Len, nullptr, nullptr);
+    CHECK(yk_space_load_module_file(sp, k32Utf8.c_str(), nullptr, 0u) == YK_ERR_BAD_MODULE);
+
+    auto k32Bytes = readFileBytes(k32Utf8.c_str());
+    CHECK(yk_space_load_module(sp, k32Bytes.data(), k32Bytes.size(), nullptr, 0u) == YK_ERR_BAD_MODULE);
+
+    // 不存在的文件返回 YK_ERR_NOT_FOUND
+    CHECK(yk_space_load_module_file(sp, "nonexistent_module_12345.ykn", nullptr, 0u) == YK_ERR_NOT_FOUND);
+
+    // 3. 篡改 PE 机器类型（模拟在 x64 上误装 ARM64 映像）返回 YK_ERR_BAD_MODULE
+    {
+        std::vector<uint8_t> badArch = hostYkn;
+        const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(badArch.data());
+        auto* nt = reinterpret_cast<IMAGE_NT_HEADERS64*>(badArch.data() + dos->e_lfanew);
+        nt->FileHeader.Machine = IMAGE_FILE_MACHINE_ARM64;
+        CHECK(yk_space_load_module(sp, badArch.data(), badArch.size(), nullptr, 0u) == YK_ERR_BAD_MODULE);
+    }
+
+    // 4. 篡改 YkModuleDesc::magic 与 abi_version 返回 YK_ERR_BAD_MODULE
+    {
+        uint32_t needle[2] = {YK_MODULE_MAGIC, YK_RUNTIME_ABI_VERSION};
+        size_t foundOff = std::string::npos;
+        for (size_t i = 0; i + sizeof(needle) <= hostYkn.size(); i += 4u) {
+            if (std::memcmp(hostYkn.data() + i, needle, sizeof(needle)) == 0) {
+                foundOff = i;
+                break;
+            }
+        }
+        CHECK(foundOff != std::string::npos);
+
+        std::vector<uint8_t> badMagic = hostYkn;
+        badMagic[foundOff] ^= 0xFFu;
+        CHECK(yk_space_load_module(sp, badMagic.data(), badMagic.size(), nullptr, 0u) == YK_ERR_BAD_MODULE);
+
+        std::vector<uint8_t> badAbi = hostYkn;
+        badAbi[foundOff + 4u] ^= 0x01u;
+        CHECK(yk_space_load_module(sp, badAbi.data(), badAbi.size(), nullptr, 0u) == YK_ERR_BAD_MODULE);
+    }
+
+    // 5. 同空间模块名重复拒绝（同形态与跨形态 .ykn <-> .ykb）
+    CHECK(yk_space_load_module_file(sp, YK_HOST_MOD_YKN_PATH, nullptr, 0u) == YK_OK);
+    CHECK(yk_space_load_module_file(sp, YK_HOST_MOD_YKN_PATH, nullptr, 0u) == YK_ERR_INVALID_ARG);
+    CHECK(yk_space_load_module(sp, hostYkn.data(), hostYkn.size(), nullptr, 0u) == YK_ERR_INVALID_ARG);
+    CHECK(yk_space_load_module(sp, hostBc.data(), hostBc.size(), nullptr, 0u) == YK_ERR_INVALID_ARG);
+
+    YkSpace* spVmFirst = yk_space_create();
+    registerAllTestNatives(spVmFirst);
+    CHECK(yk_space_load_module(spVmFirst, hostBc.data(), hostBc.size(), nullptr, 0u) == YK_OK);
+    CHECK(yk_space_load_module_file(spVmFirst, YK_HOST_MOD_YKN_PATH, nullptr, 0u) == YK_ERR_INVALID_ARG);
+    CHECK(yk_space_load_module(spVmFirst, hostYkn.data(), hostYkn.size(), nullptr, 0u) == YK_ERR_INVALID_ARG);
+    yk_space_destroy(spVmFirst);
+
+    // 6. 非安全点（存在活跃 YaniKo 栈帧时在 @Native 回调内装载模块）必须拒绝并返回 YK_ERR_INVALID_ARG
+    YkSpace* spSafe = yk_space_create();
+    registerAllTestNatives(spSafe);
+    yk_space_register_native(spSafe, "host.add_i32", yk_bind<&cppLoadInsideActiveFrame>());
+    g_safepointPayload = &peerBc;
+    CHECK(yk_space_load_module(spSafe, hostYkn.data(), hostYkn.size(), nullptr, 0u) == YK_OK);
+    struct {
+        int32_t a;
+        int32_t b;
+    } spArgs = {1, 2};
+    int32_t spRes = 0;
+    CHECK(yk_space_call(spSafe, "host_mod", "computeNative", &spArgs, &spRes) == YK_OK);
+    CHECK(spRes == 1000); // 999 + 1
+    yk_space_destroy(spSafe);
+
+    yk_space_destroy(sp);
+}
+
+static HANDLE g_concReadyEvent = nullptr;
+static HANDLE g_concDoneEvent = nullptr;
+
+int32_t cppHoldSpaceForConcurrencyTest(YkSpace* /*space*/, int32_t a, int32_t b) {
+    SetEvent(g_concReadyEvent);
+    WaitForSingleObject(g_concDoneEvent, 5000);
+    return a + b;
 }
 
 } // namespace
 
 int main(int argc, char** argv) {
     yk_vm_install();
-    if (yk_register_module(&yk_module_host_mod) != YK_OK || yk_register_module(&yk_module_host_init_panic) != YK_OK) {
-        std::cerr << "failed to register AOT test modules\n";
-        return 1;
-    }
 
     if (argc >= 2) {
         std::string mode = argv[1];
         if (mode == "--child-concurrent-space") {
+            auto hostYkn = readFileBytes(YK_HOST_MOD_YKN_PATH);
+            g_concReadyEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+            g_concDoneEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
             YkSpace* sp = yk_space_create();
-            yk_space_enter(sp);
-            std::thread other([sp]() { yk_space_enter(sp); });
+            registerAllTestNatives(sp);
+            yk_space_register_native(sp, "host.add_i32", yk_bind<&cppHoldSpaceForConcurrencyTest>());
+            CHECK(yk_space_load_module(sp, hostYkn.data(), hostYkn.size(), nullptr, 0u) == YK_OK);
+
+            std::thread other([sp]() {
+                WaitForSingleObject(g_concReadyEvent, 5000);
+                int32_t arg = 1;
+                int32_t res = 0;
+                // 另一线程并发进入同一空间应立即触发单线程守卫 panic
+                (void)yk_space_call(sp, "host_mod", "stepCounter", &arg, &res);
+                SetEvent(g_concDoneEvent);
+            });
+
+            struct {
+                int32_t a;
+                int32_t b;
+            } args = {1, 2};
+            int32_t out = 0;
+            (void)yk_space_call(sp, "host_mod", "computeNative", &args, &out);
             other.join();
-            yk_space_leave(sp);
             yk_space_destroy(sp);
             return 0;
         }
-        if (mode == "--child-native-panic-aot") {
+        if (mode == "--child-native-panic-aot-file" || mode == "--child-native-panic-aot-bytes" || mode == "--child-native-panic-vm") {
             YkSpace* sp = yk_space_create();
             registerAllTestNatives(sp);
-            CHECK(yk_space_load_module(sp, "host_mod") == YK_OK);
-            yk_space_call(sp, "host_mod", "triggerNativeAbort", nullptr, nullptr);
-            return 0;
-        }
-        if (mode == "--child-native-panic-vm") {
-            auto bc = compileHostModBytecode();
-            YkSpace* sp = yk_space_create();
-            registerAllTestNatives(sp);
-            char mn[64] = {0};
-            CHECK(yk_space_load_bytecode(sp, bc.data(), bc.size(), mn, sizeof(mn)) == YK_OK);
+            if (mode == "--child-native-panic-aot-file") {
+                CHECK(yk_space_load_module_file(sp, YK_HOST_MOD_YKN_PATH, nullptr, 0u) == YK_OK);
+            } else if (mode == "--child-native-panic-aot-bytes") {
+                auto hostYkn = readFileBytes(YK_HOST_MOD_YKN_PATH);
+                CHECK(yk_space_load_module(sp, hostYkn.data(), hostYkn.size(), nullptr, 0u) == YK_OK);
+            } else {
+                auto bc = compileHostModBytecode();
+                CHECK(yk_space_load_module(sp, bc.data(), bc.size(), nullptr, 0u) == YK_OK);
+            }
             yk_space_call(sp, "host_mod", "triggerNativeAbort", nullptr, nullptr);
             return 0;
         }
@@ -986,61 +1087,102 @@ int main(int argc, char** argv) {
             yk_space_destroy(sp);
             return 0;
         }
-        if (mode == "--child-cpp-exception-aot") {
+        if (mode == "--child-cpp-exception-aot-file" || mode == "--child-cpp-exception-aot-bytes" || mode == "--child-cpp-exception-vm") {
             YkSpace* sp = yk_space_create();
             registerAllTestNatives(sp);
-            CHECK(yk_space_load_module(sp, "host_mod") == YK_OK);
+            if (mode == "--child-cpp-exception-aot-file") {
+                CHECK(yk_space_load_module_file(sp, YK_HOST_MOD_YKN_PATH, nullptr, 0u) == YK_OK);
+            } else if (mode == "--child-cpp-exception-aot-bytes") {
+                auto hostYkn = readFileBytes(YK_HOST_MOD_YKN_PATH);
+                CHECK(yk_space_load_module(sp, hostYkn.data(), hostYkn.size(), nullptr, 0u) == YK_OK);
+            } else {
+                auto bc = compileHostModBytecode();
+                CHECK(yk_space_load_module(sp, bc.data(), bc.size(), nullptr, 0u) == YK_OK);
+            }
             yk_space_call(sp, "host_mod", "triggerCppExceptionFromNative", nullptr, nullptr);
             return 0;
         }
-        if (mode == "--child-cpp-exception-vm") {
-            auto bc = compileHostModBytecode();
+        if (mode == "--child-acg") {
+            PROCESS_MITIGATION_DYNAMIC_CODE_POLICY policy{};
+            policy.ProhibitDynamicCode = 1;
+            BOOL ok = SetProcessMitigationPolicy(ProcessDynamicCodePolicy, &policy, sizeof(policy));
+            if (!ok) {
+                std::cerr << "SetProcessMitigationPolicy(ProcessDynamicCodePolicy) failed: " << GetLastError() << "\n";
+                return 2;
+            }
+            auto hostYkn = readFileBytes(YK_HOST_MOD_YKN_PATH);
             YkSpace* sp = yk_space_create();
             registerAllTestNatives(sp);
-            char mn[64] = {0};
-            CHECK(yk_space_load_bytecode(sp, bc.data(), bc.size(), mn, sizeof(mn)) == YK_OK);
-            yk_space_call(sp, "host_mod", "triggerCppExceptionFromNative", nullptr, nullptr);
+
+            // ACG 策略下：字节自装载必须返回 YK_ERR_DENIED
+            YkStatus memSt = yk_space_load_module(sp, hostYkn.data(), hostYkn.size(), nullptr, 0u);
+            if (memSt != YK_ERR_DENIED) {
+                std::cerr << "expected YK_ERR_DENIED under ACG byte load, got " << static_cast<int>(memSt) << " (" << yk_space_last_error(sp) << ")\n";
+                yk_space_destroy(sp);
+                return 3;
+            }
+
+            // ACG 策略下：文件装载（LoadLibraryW）必须正常成功并可执行
+            YkStatus fileSt = yk_space_load_module_file(sp, YK_HOST_MOD_YKN_PATH, nullptr, 0u);
+            if (fileSt != YK_OK) {
+                std::cerr << "expected YK_OK under ACG file load, got " << static_cast<int>(fileSt) << " (" << yk_space_last_error(sp) << ")\n";
+                yk_space_destroy(sp);
+                return 4;
+            }
+            int32_t delta = 7;
+            int32_t out = 0;
+            if (yk_space_call(sp, "host_mod", "stepCounter", &delta, &out) != YK_OK || out != 17) {
+                std::cerr << "ACG loaded module call failed: out=" << out << "\n";
+                yk_space_destroy(sp);
+                return 5;
+            }
+            yk_space_destroy(sp);
             return 0;
         }
     }
 
+    auto hostYkn = readFileBytes(YK_HOST_MOD_YKN_PATH);
+    auto initPanicYkn = readFileBytes(YK_HOST_INIT_PANIC_YKN_PATH);
     auto bc = compileHostModBytecode();
-    runSpaceTests(false, bc);
-    runSpaceTests(true, bc);
-    runGcHostTests(false, bc);
-    runGcHostTests(true, bc);
-    runOopPhase2HostTests(false, bc);
-    runOopPhase2HostTests(true, bc);
-    runPhase3HostTests(false, bc);
-    runPhase3HostTests(true, bc);
     auto peerBc = compilePeerVmBytecode();
-    runPhase4HostTests(bc, peerBc);
 
-    // 子进程异常退出断言
+    const LoadMode allModes[3] = {LoadMode::AotFile, LoadMode::AotBytes, LoadMode::VmBytes};
+    for (LoadMode mode : allModes) {
+        runSpaceTests(mode, hostYkn, bc);
+        runGcHostTests(mode, hostYkn, bc);
+        runOopPhase2HostTests(mode, hostYkn, bc);
+        runPhase3HostTests(mode, hostYkn, bc);
+    }
+    runPhase4HostTests(hostYkn, initPanicYkn, bc, peerBc);
+    runImageLoaderAndSecurityTests(hostYkn, bc, peerBc);
+
+    // 子进程异常退出与 ACG 策略断言
     SubprocResult conc = runSelfMode(argv[0], "--child-concurrent-space");
     CHECK(conc.exitCode != 0);
     CHECK(conc.stderrText.find("concurrently") != std::string::npos);
 
-    SubprocResult natAot = runSelfMode(argv[0], "--child-native-panic-aot");
-    CHECK(natAot.exitCode != 0);
-    CHECK(natAot.stderrText.find("panic inside native callback") != std::string::npos);
-
-    SubprocResult natVm = runSelfMode(argv[0], "--child-native-panic-vm");
-    CHECK(natVm.exitCode != 0);
-    CHECK(natVm.stderrText.find("panic inside native callback") != std::string::npos);
+    for (const char* flag : {"--child-native-panic-aot-file", "--child-native-panic-aot-bytes", "--child-native-panic-vm"}) {
+        SubprocResult r = runSelfMode(argv[0], flag);
+        CHECK(r.exitCode != 0);
+        CHECK(r.stderrText.find("panic inside native callback") != std::string::npos);
+    }
 
     SubprocResult finAlloc = runSelfMode(argv[0], "--child-finalizer-alloc");
     CHECK(finAlloc.exitCode != 0);
     CHECK(finAlloc.stderrText.find("finalizer") != std::string::npos);
 
-    SubprocResult cppExAot = runSelfMode(argv[0], "--child-cpp-exception-aot");
-    CHECK(cppExAot.exitCode != 0);
-    CHECK(cppExAot.stderrText.find("host cpp exception") != std::string::npos);
+    for (const char* flag : {"--child-cpp-exception-aot-file", "--child-cpp-exception-aot-bytes", "--child-cpp-exception-vm"}) {
+        SubprocResult r = runSelfMode(argv[0], flag);
+        CHECK(r.exitCode != 0);
+        CHECK(r.stderrText.find("host cpp exception") != std::string::npos);
+    }
 
-    SubprocResult cppExVm = runSelfMode(argv[0], "--child-cpp-exception-vm");
-    CHECK(cppExVm.exitCode != 0);
-    CHECK(cppExVm.stderrText.find("host cpp exception") != std::string::npos);
+    SubprocResult acg = runSelfMode(argv[0], "--child-acg");
+    if (acg.exitCode != 0) {
+        std::cerr << "ACG child failed (rc=" << acg.exitCode << "): " << acg.stderrText << "\n";
+        return 1;
+    }
 
-    std::cout << "All Phase 4 + M2 Phase 1 host tests passed (AOT + VM)!\n";
+    std::cout << "All M3 Phase 1 host tests passed (AOT file + AOT bytes + VM + ACG)!\n";
     return 0;
 }

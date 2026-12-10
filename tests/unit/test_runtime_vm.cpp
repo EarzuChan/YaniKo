@@ -41,20 +41,20 @@ YK_TEST(ykb_magic_and_version_validation) {
     yk_space_register_std_natives(space);
 
     char modName[128] = {0};
-    YK_ASSERT_EQ(yk_space_load_bytecode(space, good.data(), good.size(), modName, sizeof(modName)), YK_OK);
+    YK_ASSERT_EQ(yk_space_load_module(space, good.data(), good.size(), modName, sizeof(modName)), YK_OK);
     int32_t exitCode = 0;
     YK_ASSERT_EQ(yk_space_call_main(space, modName, &exitCode), YK_OK);
     YK_ASSERT_EQ(exitCode, 42);
 
     std::vector<uint8_t> badMagic = good;
     badMagic[0] = 0xFF;
-    YK_ASSERT_EQ(yk_space_load_bytecode(space, badMagic.data(), badMagic.size(), modName, sizeof(modName)), YK_ERR_BAD_BYTECODE);
+    YK_ASSERT_EQ(yk_space_load_module(space, badMagic.data(), badMagic.size(), modName, sizeof(modName)), YK_ERR_BAD_MODULE);
 
     std::vector<uint8_t> badVer = good;
     badVer[4] = 1;
-    YK_ASSERT_EQ(yk_space_load_bytecode(space, badVer.data(), badVer.size(), modName, sizeof(modName)), YK_ERR_BAD_BYTECODE);
+    YK_ASSERT_EQ(yk_space_load_module(space, badVer.data(), badVer.size(), modName, sizeof(modName)), YK_ERR_BAD_BYTECODE);
 
-    YK_ASSERT_EQ(yk_space_load_bytecode(space, good.data(), good.size() / 2, modName, sizeof(modName)), YK_ERR_BAD_BYTECODE);
+    YK_ASSERT_EQ(yk_space_load_module(space, good.data(), good.size() / 2, modName, sizeof(modName)), YK_ERR_BAD_BYTECODE);
 
     yk_space_destroy(space);
 }
@@ -83,7 +83,7 @@ fun main(): Int = boom(0)
     YkSpace* space = yk_space_create();
     yk_space_register_std_natives(space);
     char modName[128] = {0};
-    YK_ASSERT_EQ(yk_space_load_bytecode(space, bc.data(), bc.size(), modName, sizeof(modName)), YK_OK);
+    YK_ASSERT_EQ(yk_space_load_module(space, bc.data(), bc.size(), modName, sizeof(modName)), YK_OK);
     int32_t exitCode = 0;
     YK_ASSERT_EQ(yk_space_call_main(space, modName, &exitCode), YK_ERR_PANIC);
     YK_ASSERT_CONTAINS(yk_space_last_error(space), "division by zero");
@@ -116,7 +116,7 @@ fun main(): Int = failNow()
     YkSpace* space = yk_space_create();
     yk_space_register_std_natives(space);
     char modName[128] = {0};
-    YK_ASSERT_EQ(yk_space_load_bytecode(space, bc.data(), bc.size(), modName, sizeof(modName)), YK_OK);
+    YK_ASSERT_EQ(yk_space_load_module(space, bc.data(), bc.size(), modName, sizeof(modName)), YK_OK);
     int32_t exitCode = 0;
     YK_ASSERT_EQ(yk_space_call_main(space, modName, &exitCode), YK_ERR_PANIC);
     YK_ASSERT_CONTAINS(yk_space_last_error(space), "builtin panic ok");
@@ -206,7 +206,7 @@ fun main(): Int = down(5000)
     YkSpace* space = yk_space_create();
     yk_space_register_std_natives(space);
     char modName[128] = {0};
-    YK_ASSERT_EQ(yk_space_load_bytecode(space, bc.data(), bc.size(), modName, sizeof(modName)), YK_OK);
+    YK_ASSERT_EQ(yk_space_load_module(space, bc.data(), bc.size(), modName, sizeof(modName)), YK_OK);
 
     // 5000 层递归在迭代解释器下应稳定通过（不再受限数百层 C 栈溢出）
     int32_t exitCode = 0;
@@ -567,7 +567,7 @@ fun testPanicCaught(): Int {
     yk_space_register_std_natives(sp);
     yk_space_register_native(sp, "vm_host.call_cb", yk_bind<&vmNativeCallClosure>());
     char modName[128] = {0};
-    YK_ASSERT_EQ(yk_space_load_bytecode(sp, bc.data(), bc.size(), modName, sizeof(modName)), YK_OK);
+    YK_ASSERT_EQ(yk_space_load_module(sp, bc.data(), bc.size(), modName, sizeof(modName)), YK_OK);
 
     int32_t arg = 3;
     int32_t out = 0;
@@ -699,7 +699,7 @@ fun makeFn(k: Int): (Int) -> Int = { x -> x + k }
         YkSpace* sp = yk_space_create();
         yk_space_register_std_natives(sp);
         char mn[64] = {0};
-        YK_ASSERT_EQ(yk_space_load_bytecode(sp, bc.data(), bc.size(), mn, sizeof(mn)), YK_OK);
+        YK_ASSERT_EQ(yk_space_load_module(sp, bc.data(), bc.size(), mn, sizeof(mn)), YK_OK);
 
         void* aliveObj = nullptr;
         int32_t v = 77;
@@ -707,7 +707,7 @@ fun makeFn(k: Int): (Int) -> Int = { x -> x + k }
         yk_root_add(sp, aliveObj);
 
         char mn2[64] = {0};
-        YK_ASSERT_EQ(yk_space_load_bytecode(sp, bc.data(), bc.size(), mn2, sizeof(mn2)), YK_ERR_INVALID_ARG);
+        YK_ASSERT_EQ(yk_space_load_module(sp, bc.data(), bc.size(), mn2, sizeof(mn2)), YK_ERR_INVALID_ARG);
         yk_gc_collect(sp);
 
         int32_t ab[2] = {3, 4};
@@ -739,7 +739,7 @@ fun readG(): Int = g
         YkSpace* sp = yk_space_create();
         yk_space_register_std_natives(sp);
         char mn[64] = {0};
-        YK_ASSERT_EQ(yk_space_load_bytecode(sp, badInitBc.data(), badInitBc.size(), mn, sizeof(mn)), YK_ERR_PANIC);
+        YK_ASSERT_EQ(yk_space_load_module(sp, badInitBc.data(), badInitBc.size(), mn, sizeof(mn)), YK_ERR_PANIC);
         int32_t out = 0;
         YK_ASSERT_TRUE(yk_space_call(sp, "vm_init_fail", "readG", nullptr, &out) != YK_OK);
         yk_gc_collect(sp);
@@ -773,7 +773,7 @@ fun test(): String = callRefs("hi", true, 20, 22)
         yk_space_register_std_natives(sp);
         yk_space_register_native(sp, "t.bind_refs", yk_bind<&bindConstRefs>());
         char mn[64] = {0};
-        YK_ASSERT_EQ(yk_space_load_bytecode(sp, nativeBc.data(), nativeBc.size(), mn, sizeof(mn)), YK_OK);
+        YK_ASSERT_EQ(yk_space_load_module(sp, nativeBc.data(), nativeBc.size(), mn, sizeof(mn)), YK_OK);
         YkString* sOut = nullptr;
         YK_ASSERT_EQ(yk_space_call(sp, "bind_ref_mod", "test", nullptr, &sOut), YK_OK);
         YK_ASSERT_TRUE(sOut != nullptr);
@@ -801,7 +801,7 @@ fun mk(): Int = C(InlineArray<String, 2> { "a" }).ping()
         auto tryLoadBad = [](const std::vector<uint8_t>& bad) {
             YkSpace* sp = yk_space_create();
             char mn[64] = {0};
-            YkStatus st = yk_space_load_bytecode(sp, bad.data(), bad.size(), mn, sizeof(mn));
+            YkStatus st = yk_space_load_module(sp, bad.data(), bad.size(), mn, sizeof(mn));
             yk_space_destroy(sp);
             return st != YK_OK;
         };
