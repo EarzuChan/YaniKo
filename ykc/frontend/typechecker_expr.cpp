@@ -1231,6 +1231,9 @@ bool TypeChecker::checkLValue(const AstExpr& expr, HirLValue& out, bool requireW
         HirLValueStep st;
         st.loc = expr.loc;
         st.resultType = pm.type;
+        if (auto lft = meta.logicalFieldTypes.find(expr.name); lft != meta.logicalFieldTypes.end() && m_types.isValid(lft->second)) {
+            st.resultType = lft->second;
+        }
         if (pm.hasCustomSetter || pm.hasCustomGetter) {
             st.kind = HirLValueStep::Kind::PropAccessor;
             st.fieldIndex = pm.physicalFieldIndex;
@@ -1508,7 +1511,7 @@ bool TypeChecker::canMatchLambdaOrFuncRef(const AstExpr& argAst, TypeId expected
 }
 
 int TypeChecker::matchOverload(const std::vector<uint32_t>& candidates, const std::vector<AstCallArgView>& callArgs, const std::vector<TypeId>* precheckedArgTypes, uint32_t& outMatchedId, std::vector<uint32_t>& outEvalOrderParamIdx,
-                               const SourceLoc& callLoc, const std::string& funcDisplayName) {
+                               const SourceLoc& callLoc, const std::string& funcDisplayName, const StructMeta* ownerMeta) {
     struct CandFit {
         uint32_t id = 0;
         int score = 0;
@@ -1598,10 +1601,18 @@ int TypeChecker::matchOverload(const std::vector<uint32_t>& candidates, const st
     std::vector<CandFit> typeMatches;
     for (auto& cand : shapeMatches) {
         const auto& sig = m_funcSigs[cand.id];
+        const std::vector<TypeId>* logicalPT = nullptr;
+        if (ownerMeta != nullptr) {
+            auto lpit = ownerMeta->logicalMethodParamTypes.find(cand.id);
+            if (lpit != ownerMeta->logicalMethodParamTypes.end()) {
+                logicalPT = &lpit->second;
+            }
+        }
         bool ok = true;
         int totalScore = 0;
         for (size_t ai = 0; ai < callArgs.size(); ++ai) {
-            TypeId expected = sig.paramTypes[cand.paramMap[ai]];
+            uint32_t pidx = cand.paramMap[ai];
+            TypeId expected = (logicalPT != nullptr && pidx < logicalPT->size()) ? (*logicalPT)[pidx] : sig.paramTypes[pidx];
             const AstExpr& argAst = *callArgs[ai].value;
             if (argAst.kind == AstExpr::Kind::IntLit || argAst.kind == AstExpr::Kind::FloatLit) {
                 uint64_t dummyBits = 0;
@@ -1881,7 +1892,17 @@ std::vector<HirCallArgInit> TypeChecker::checkAndOrderCallArgs(const std::vector
         } else if (ca.value->kind == AstExpr::Kind::Lambda && (isInlinedParam || !ca.implicitLabel.empty())) {
             valHir = checkLambdaExpr(*ca.value, expected, ca.implicitLabel, isInlinedParam, isCrossinlineParam);
         } else {
+            bool savedAllowForward = m_state.allowingInlineParamForward;
+            if (isInlinedParam && ca.value->kind == AstExpr::Kind::Ident) {
+                if (const LocalBinding* fwdLb = lookupLocal(ca.value->name)) {
+                    if (fwdLb->isInlinedFuncParam && isCrossinlineParam && !fwdLb->isCrossinlineFuncParam) {
+                        diagError(m_currentFile, ca.loc, "cannot pass non-crossinline inline parameter '" + ca.value->name + "' to a 'crossinline' parameter");
+                    }
+                }
+                m_state.allowingInlineParamForward = true;
+            }
             valHir = checkExpr(*ca.value, expected, false);
+            m_state.allowingInlineParamForward = savedAllowForward;
         }
         if (m_types.isValid(expected) && m_types.isValid(valHir->type) && !m_types.isSubtype(valHir->type, expected)) {
             diagError(m_currentFile, ca.loc, "argument type mismatch: expected '" + m_types.nameOf(expected) + "', got '" + m_types.nameOf(valHir->type) + "'");
@@ -2470,6 +2491,9 @@ std::unique_ptr<HirStmt> TypeChecker::checkStmt(const AstStmt& stmt) {
                     }
                     hb.componentFuncId = matchedComp;
                     hb.varType = m_funcSigs[matchedComp].returnType;
+                    if (auto lrit = meta.logicalMethodRetTypes.find(matchedComp); lrit != meta.logicalMethodRetTypes.end() && m_types.isValid(lrit->second)) {
+                        hb.varType = lrit->second;
+                    }
                 }
             } else if (m_types.isValid(srcType)) {
                 diagError(m_currentFile, stmt.loc, "destructuring requires a struct or data class providing 'componentN()' (got '" + m_types.nameOf(srcType) + "')");
@@ -2853,6 +2877,9 @@ std::unique_ptr<HirStmt> TypeChecker::checkStmt(const AstStmt& stmt) {
                         }
                         hb.componentFuncId = matchedComp;
                         hb.varType = m_funcSigs[matchedComp].returnType;
+                        if (auto lrit = meta.logicalMethodRetTypes.find(matchedComp); lrit != meta.logicalMethodRetTypes.end() && m_types.isValid(lrit->second)) {
+                            hb.varType = lrit->second;
+                        }
                     } else {
                         diagError(m_currentFile, item.loc, "type '" + m_types.nameOf(elemType) + "' has no '" + compName + "()' for destructuring");
                     }
@@ -3807,6 +3834,9 @@ std::unique_ptr<HirExpr> TypeChecker::checkLambdaExpr(const AstExpr& expr, TypeI
                         }
                         hb.componentFuncId = matchedComp;
                         hb.varType = m_funcSigs[matchedComp].returnType;
+                        if (auto lrit = meta.logicalMethodRetTypes.find(matchedComp); lrit != meta.logicalMethodRetTypes.end() && m_types.isValid(lrit->second)) {
+                            hb.varType = lrit->second;
+                        }
                     }
                 } else if (m_types.isValid(srcType)) {
                     diagError(m_currentFile, rp.loc, "destructuring lambda parameter requires a struct or data class providing 'componentN()' (got '" + m_types.nameOf(srcType) + "')");
@@ -5634,7 +5664,12 @@ std::unique_ptr<HirExpr> TypeChecker::checkCallExpr(const AstExpr& expr, TypeId 
             }
         }
 
+        bool savedAllowForward = m_state.allowingInlineParamForward;
+        if (mem.name == "invoke" && mem.object && mem.object->kind == AstExpr::Kind::Ident) {
+            m_state.allowingInlineParamForward = true;
+        }
         auto recv = checkExpr(*mem.object, INVALID_TYPE_ID, false);
+        m_state.allowingInlineParamForward = savedAllowForward;
         return checkCallOnMemberExpr(expr, std::move(recv), mem.name, mem.object.get(), expectedType);
     }
 
@@ -5886,6 +5921,9 @@ std::unique_ptr<HirExpr> TypeChecker::checkCallOnMemberExpr(const AstExpr& expr,
                     fullPD.insert(fullPD.end(), matched->paramDefaults.begin(), matched->paramDefaults.end());
                     out->object = std::move(recv);
                     out->callArgs = checkAndOrderCallArgs(argViews, fullPT, fullPN, fullPD, 1u);
+                    for (auto& ca : out->callArgs) {
+                        ca.paramIndex -= 1u;
+                    }
                 } else {
                     out->type = m_types.invalidType();
                 }
@@ -5968,7 +6006,10 @@ std::unique_ptr<HirExpr> TypeChecker::checkCallOnMemberExpr(const AstExpr& expr,
         const auto& meta = m_structs[recvType];
         if (meta.isData && rKind != TypeKind::Enum && mName == "copy") {
             rejectTrailing("copy");
-            const auto ctorParamTypes = m_funcSigs[meta.primaryCtorFuncId].paramTypes;
+            std::vector<TypeId> ctorParamTypes = m_funcSigs[meta.primaryCtorFuncId].paramTypes;
+            if (auto lpit = meta.logicalMethodParamTypes.find(meta.primaryCtorFuncId); lpit != meta.logicalMethodParamTypes.end()) {
+                ctorParamTypes = lpit->second;
+            }
             const auto ctorParamNames = m_funcSigs[meta.primaryCtorFuncId].paramNames;
             size_t userParamCount = ctorParamTypes.size() - meta.captures.size();
             std::vector<bool> assigned(userParamCount, false);
@@ -6012,7 +6053,7 @@ std::unique_ptr<HirExpr> TypeChecker::checkCallOnMemberExpr(const AstExpr& expr,
         if (mit != meta.methodOverloads.end()) {
             uint32_t matchedId = INVALID_LIR_ID;
             std::vector<uint32_t> evalMap;
-            if (matchOverload(mit->second, argViews, nullptr, matchedId, evalMap, expr.loc, mName) != 0) {
+            if (matchOverload(mit->second, argViews, nullptr, matchedId, evalMap, expr.loc, mName, &meta) != 0) {
                 auto err = std::make_unique<HirExpr>();
                 err->loc = expr.loc;
                 err->type = m_types.invalidType();
@@ -6486,6 +6527,9 @@ std::unique_ptr<HirExpr> TypeChecker::checkExpr(const AstExpr& expr, TypeId expe
 
         size_t originScopeIdx = 0;
         if (const LocalBinding* lb = lookupLocal(expr.name, &originScopeIdx)) {
+            if (lb->isInlinedFuncParam && !m_state.allowingInlineParamForward) {
+                diagError(m_currentFile, expr.loc, "illegal usage of inline parameter '" + expr.name + "'; mark it 'noinline' to use it as a function value");
+            }
             return buildLocalValueReadExpr(expr.name, *lb, originScopeIdx, expr.loc);
         }
         if (!m_state.enclosingThisStack.empty()) {
@@ -7470,6 +7514,25 @@ std::unique_ptr<HirExpr> TypeChecker::checkExpr(const AstExpr& expr, TypeId expe
                 call->callArgs.push_back(HirCallArgInit{static_cast<uint32_t>(pOff), coerceExprToType(std::move(out->rhs), pt, expr.rhs->loc, nullptr)});
                 return call;
             }
+            // 查找泛型顶层扩展 infix fun（如 `infix fun <A, B> A.to(that: B): Pair<A, B>`）
+            if (m_genericExtFuncs.count(expr.infixName)) {
+                bool hasGenericInfix = false;
+                for (const auto& gt : m_genericExtFuncs[expr.infixName]) {
+                    if (gt.astDecl != nullptr && gt.astDecl->isInfix && gt.astDecl->params.size() == 1u) {
+                        hasGenericInfix = true;
+                        break;
+                    }
+                }
+                if (hasGenericInfix) {
+                    AstExpr synthCall;
+                    synthCall.kind = AstExpr::Kind::Call;
+                    synthCall.loc = expr.loc;
+                    std::vector<AstCallArgView> infViews = {AstCallArgView{expr.rhs->loc, "", expr.rhs.get(), ""}};
+                    if (auto gext = tryResolveGenericExtCall(synthCall, out->lhs, expr.infixName, infViews, expr.lhs.get(), expectedType)) {
+                        return gext;
+                    }
+                }
+            }
             diagError(m_currentFile, expr.loc, "unsupported infix operator '" + expr.infixName + "'");
             out->type = m_types.invalidType();
             return out;
@@ -8004,6 +8067,9 @@ std::unique_ptr<HirExpr> TypeChecker::checkMemberAccessOnExpr(const SourceLoc& l
                 out->symbolId = pm.getterFuncId;
                 out->object = std::move(objHir);
                 out->type = m_types.isValid(pm.type) ? pm.type : m_funcSigs[pm.getterFuncId].returnType;
+                if (auto lft = meta.logicalFieldTypes.find(name); lft != meta.logicalFieldTypes.end() && lft->second != out->type) {
+                    out = wrapUncheckedRefCastIfNeeded(std::move(out), lft->second);
+                }
             } else {
                 out->kind = (ok == TypeKind::Class) ? HirExpr::Kind::ClassFieldAccess : HirExpr::Kind::FieldAccess;
                 out->object = std::move(objHir);

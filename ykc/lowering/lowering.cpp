@@ -3878,7 +3878,13 @@ uint32_t Lowering::lowerExpr(const HirExpr& expr) {
                         m_curCallParamSlots = savedCallSlots;
                         return INVALID_LIR_ID;
                     }
-                    slotLocals[ca.paramIndex] = ensureUnitLocal(v, pTypes[ca.paramIndex], expr.loc);
+                    uint32_t argLocal = ensureUnitLocal(v, pTypes[ca.paramIndex], expr.loc);
+                    if (ca.value->type != pTypes[ca.paramIndex] && ca.value->type != m_hir->types.unitType() && pTypes[ca.paramIndex] != m_hir->types.unitType()) {
+                        uint32_t coerced = newTemp(pTypes[ca.paramIndex], "");
+                        emitCopy(coerced, argLocal, pTypes[ca.paramIndex], expr.loc);
+                        argLocal = coerced;
+                    }
+                    slotLocals[ca.paramIndex] = argLocal;
                 }
                 m_curCallParamSlots = savedCallSlots;
                 for (size_t ci = 0; ci < capCount; ++ci) {
@@ -3908,7 +3914,13 @@ uint32_t Lowering::lowerExpr(const HirExpr& expr) {
                         m_curCallParamSlots = savedCallSlots;
                         return INVALID_LIR_ID;
                     }
-                    slotLocals[ca.paramIndex] = ensureUnitLocal(v, pTypes[ca.paramIndex], expr.loc);
+                    uint32_t argLocal = ensureUnitLocal(v, pTypes[ca.paramIndex], expr.loc);
+                    if (ca.value->type != pTypes[ca.paramIndex] && ca.value->type != m_hir->types.unitType() && pTypes[ca.paramIndex] != m_hir->types.unitType()) {
+                        uint32_t coerced = newTemp(pTypes[ca.paramIndex], "");
+                        emitCopy(coerced, argLocal, pTypes[ca.paramIndex], expr.loc);
+                        argLocal = coerced;
+                    }
+                    slotLocals[ca.paramIndex] = argLocal;
                 }
                 m_curCallParamSlots = savedCallSlots;
                 uint32_t outerSelfRecv = expr.object ? lowerExpr(*expr.object) : INVALID_LIR_ID;
@@ -4042,7 +4054,13 @@ uint32_t Lowering::lowerExpr(const HirExpr& expr) {
             if (!isCurrentOpen()) {
                 return INVALID_LIR_ID;
             }
-            argLocals[ca.paramIndex] = ensureUnitLocal(v, ctorFn.params[ca.paramIndex].type, expr.loc);
+            uint32_t argLocal = ensureUnitLocal(v, ctorFn.params[ca.paramIndex].type, expr.loc);
+            if (ca.value->type != ctorFn.params[ca.paramIndex].type && ca.value->type != m_hir->types.unitType() && ctorFn.params[ca.paramIndex].type != m_hir->types.unitType()) {
+                uint32_t coerced = newTemp(ctorFn.params[ca.paramIndex].type, "");
+                emitCopy(coerced, argLocal, ctorFn.params[ca.paramIndex].type, expr.loc);
+                argLocal = coerced;
+            }
+            argLocals[ca.paramIndex] = argLocal;
         }
         for (size_t pi = 0; pi < userCount; ++pi) {
             if (argLocals[pi] == INVALID_LIR_ID) {
@@ -4439,7 +4457,13 @@ uint32_t Lowering::lowerCallArgsAndEmit(uint32_t targetHirFuncId, const std::vec
             m_curCallParamSlots = savedCallSlots;
             return INVALID_LIR_ID;
         }
-        slotLocals[ca.paramIndex] = ensureUnitLocal(v, paramTypes[ca.paramIndex], loc);
+        uint32_t argLocal = ensureUnitLocal(v, paramTypes[ca.paramIndex], loc);
+        if (ca.value->type != paramTypes[ca.paramIndex] && ca.value->type != m_hir->types.unitType() && paramTypes[ca.paramIndex] != m_hir->types.unitType()) {
+            uint32_t coerced = newTemp(paramTypes[ca.paramIndex], "");
+            emitCopy(coerced, argLocal, paramTypes[ca.paramIndex], loc);
+            argLocal = coerced;
+        }
+        slotLocals[ca.paramIndex] = argLocal;
     }
     m_curCallParamSlots = savedCallSlots;
 

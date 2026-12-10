@@ -6,6 +6,10 @@ interface Printable {
     fun render(): String
 }
 
+interface MyComparable<T> {
+    operator fun compareTo(other: T): Int
+}
+
 interface MyList<T> {
     fun getAt(i: Int): T
 }
@@ -18,10 +22,34 @@ struct Vec2(var x: Int, var y: Int) : Named {
     override fun label(): String = "Vec2(" + x.toString() + "," + y.toString() + ")"
 }
 
-class Tag(val text: String) : Named, Printable {
+class Tag(val text: String) : Named, Printable, MyComparable<Tag> {
     override fun label(): String = text
     override fun render(): String = "[" + text + "]"
+    override operator fun compareTo(other: Tag): Int = text.length - other.text.length
 }
+
+data struct DataPair<A, B>(val first: A, val second: B)
+
+infix fun <A, B> A.pairTo(that: B): DataPair<A, B> = DataPair(this, that)
+
+class CounterBox(var count: Int)
+
+class MutSlot<T>(var item: T) {
+    operator fun get(i: Int): T = item
+    operator fun set(i: Int, v: T) {
+        item = v
+    }
+}
+
+class SortedHolder<T : MyComparable<T>>(var best: T) {
+    fun consider(cand: T) {
+        if (cand > best) {
+            best = cand
+        }
+    }
+}
+
+fun <T : MyComparable<T>> pickMax(a: T, b: T): T = if (a >= b) a else b
 
 struct Pair<A, B>(val first: A, val second: B)
 
@@ -104,4 +132,22 @@ fun main() {
     var log = ""
     val res = 10.myAlso { log = "saw:" + it.toString() }.myLet { it * 2 + 5 }
     println(log + "->" + res.toString())
+
+    // 9. 带参泛型接口约束与运算符 compareTo、泛型 infix、共享 data struct 解构/copy 与左值链式写入
+    val maxTag = pickMax(Tag("hi"), Tag("longer"))
+    val sh = SortedHolder(Tag("ab"))
+    sh.consider(Tag("z"))
+    sh.consider(Tag("abcd"))
+    println(maxTag.label() + "|" + sh.best.render())
+
+    val dp = "key" pairTo 99
+    val dp2 = dp.copy(first = "nextKey")
+    val (k, num) = dp2
+    println(k + "=" + (k.length + num).toString())
+
+    val slot = MutSlot(CounterBox(3))
+    slot.item.count = 8
+    val cBefore = slot[0].count
+    slot[0] = CounterBox(15)
+    println(cBefore.toString() + "->" + slot[0].count.toString())
 }

@@ -1416,7 +1416,7 @@ void yk_raw_array_copy(YkSpace* space, YkRawArray* dst, int32_t dst_off, const Y
     }
     const YkTypeDesc* dst_td = ykrt_obj_type_desc(&dst->header);
     const YkTypeDesc* src_td = ykrt_obj_type_desc(&src->header);
-    if (dst_td == NULL || src_td == NULL || dst_td->kind != YK_TYPE_RAW_ARRAY || src_td->kind != YK_TYPE_RAW_ARRAY || dst_td->elem_stride != src_td->elem_stride) {
+    if (dst_td == NULL || src_td == NULL || dst_td->kind != YK_TYPE_RAW_ARRAY || src_td->kind != YK_TYPE_RAW_ARRAY || dst_td->elem_stride != src_td->elem_stride || ((dst_td->elem_desc == NULL) != (src_td->elem_desc == NULL))) {
         yk_panic(space, "incompatible raw array types in raw_array_copy");
     }
     if (count < 0 || dst_off < 0 || src_off < 0) {

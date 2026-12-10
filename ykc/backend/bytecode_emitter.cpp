@@ -694,7 +694,10 @@ std::vector<uint8_t> emitBytecode(const LirModule& mod, DiagnosticEngine& diag) 
                     emitWithLine(yk_encode_insn_abc(YK_OP_ARRAY_SET, toSubType(mod.types, inst.srcType), static_cast<uint16_t>(inst.lhs), static_cast<uint16_t>(inst.rhs), static_cast<uint16_t>(inst.args[0])), line);
                     break;
                 case LirOp::RawArrayNew:
-                    emitWithLine(yk_encode_insn_abc(YK_OP_RAW_ARRAY_NEW, 0u, static_cast<uint16_t>(inst.dst), static_cast<uint16_t>(inst.lhs), static_cast<uint16_t>(inst.type)), line);
+                    if (!checkU16Val(mod.types.canonicalOf(inst.type), "bytecode type index", inst.loc)) {
+                        return {};
+                    }
+                    emitWithLine(yk_encode_insn_abc(YK_OP_RAW_ARRAY_NEW, 0u, static_cast<uint16_t>(inst.dst), static_cast<uint16_t>(inst.lhs), static_cast<uint16_t>(mod.types.canonicalOf(inst.type))), line);
                     break;
                 case LirOp::RawArrayLen:
                     emitWithLine(yk_encode_insn_abc(YK_OP_RAW_ARRAY_LEN, 0u, static_cast<uint16_t>(inst.dst), static_cast<uint16_t>(inst.lhs), 0u), line);

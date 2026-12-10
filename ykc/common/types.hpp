@@ -141,6 +141,7 @@ struct TypeInfo {
     bool isLocal = false;
     bool isSealed = false;
     bool isFunInterface = false;
+    bool isIntersectionBound = false;
     std::vector<TypeId> implementedInterfaces;
     std::vector<uint64_t> interfaceTypeHashes;
     bool hasBaseVTable = false;
@@ -235,6 +236,7 @@ public:
     const std::string& runtimeNameOf(TypeId id) const;
     void finalizeClassLayout(TypeId classId, std::vector<StructFieldInfo> fields);
     TypeId reserveInterface(const std::string& displayName, const std::string& mangleName, bool isSealed, bool isFun, bool isLocal);
+    void markIntersectionBound(TypeId typeId);
     void setTypeInterfaces(TypeId typeId, std::vector<TypeId> interfaces);
     void setTypeBaseVTable(TypeId typeId, uint32_t toStringFn, uint32_t hashCodeFn, uint32_t equalsFn);
     void setTypeITable(TypeId typeId, std::vector<ITableInfo> itable);

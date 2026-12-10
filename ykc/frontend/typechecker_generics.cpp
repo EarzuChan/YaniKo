@@ -378,6 +378,83 @@ bool TypeChecker::checkTypeParamConstraints(const std::vector<AstTypeParam>& tps
     return ok;
 }
 
+TypeId TypeChecker::resolveSharedRefTypeParamBinding(const std::string& tpName, const std::vector<AstTypeParam>& tps, const std::vector<AstWhereConstraint>& wheres, const std::string& file) {
+    std::vector<TypeId> bounds;
+    auto addBound = [&](const AstTypeName& boundAst) {
+        if ((boundAst.name == "AnyRef" || boundAst.name == "AnyValue") && boundAst.typeArgs.empty() && !boundAst.isFuncType) {
+            return;
+        }
+        TypeId btid = resolveTypeName(boundAst, file);
+        if (m_types.isValid(btid) && m_types.get(btid).kind == TypeKind::Interface) {
+            for (TypeId existing : bounds) {
+                if (existing == btid) {
+                    return;
+                }
+            }
+            bounds.push_back(btid);
+        }
+    };
+    for (const auto& tp : tps) {
+        if (tp.name == tpName && tp.hasUpperBound) {
+            addBound(tp.upperBound);
+        }
+    }
+    for (const auto& wc : wheres) {
+        if (wc.paramName == tpName) {
+            addBound(wc.bound);
+        }
+    }
+    if (bounds.empty()) {
+        return m_types.anyRefType();
+    }
+    if (bounds.size() == 1) {
+        return bounds[0];
+    }
+    std::vector<TypeId> sorted = bounds;
+    std::sort(sorted.begin(), sorted.end());
+    std::string key = "$Bound<";
+    std::string mkey = "$Bound";
+    for (size_t i = 0; i < sorted.size(); ++i) {
+        if (i > 0) {
+            key += "&";
+        }
+        key += std::to_string(sorted[i]);
+        mkey += "_" + std::to_string(sorted[i]);
+    }
+    key += ">";
+    if (auto it = m_boundInterfaceCache.find(key); it != m_boundInterfaceCache.end()) {
+        return it->second;
+    }
+    TypeId btid = m_types.reserveInterface(key, mkey, false, false, false);
+    m_types.markIntersectionBound(btid);
+    InterfaceMeta im;
+    im.typeId = btid;
+    im.sourceFile = file;
+    im.resolved = true;
+    im.directSupers = bounds;
+    auto addAllSup = [&](TypeId sid) {
+        for (TypeId existing : im.allSupers) {
+            if (existing == sid) {
+                return;
+            }
+        }
+        im.allSupers.push_back(sid);
+    };
+    for (TypeId b : bounds) {
+        addAllSup(b);
+        auto bit = m_interfaces.find(b);
+        if (bit != m_interfaces.end()) {
+            for (TypeId ss : bit->second.allSupers) {
+                addAllSup(ss);
+            }
+        }
+    }
+    m_types.setTypeInterfaces(btid, im.allSupers);
+    m_interfaces.emplace(btid, std::move(im));
+    m_boundInterfaceCache.emplace(key, btid);
+    return btid;
+}
+
 TypeId TypeChecker::resolveGenericTypeAlias(const std::string& name, const std::vector<AstTypeName>& rawTypeArgs, const SourceLoc& useLoc, const std::string& file) {
     auto it = m_typeAliases.find(name);
     if (it == m_typeAliases.end() || it->second.decl == nullptr) {
@@ -565,6 +642,17 @@ TypeId TypeChecker::instantiateGenericType(const std::string& baseName, const st
             scope.bindings[decl.typeParams[i].name] = canonArgs[i];
         }
         m_typeParamStack.push_back(scope);
+        // 若共享引用类型参数带有接口约束（如 T : Comparable<T> 或 where 多接口约束），在规范类型体内将 T 绑定到对应接口/交集接口，使其字段、运算符与方法天然支持接口分派
+        if (decl.kind != AstTypeDeclKind::Interface) {
+            for (size_t i = 0; i < decl.typeParams.size(); ++i) {
+                if (argIsShared[i]) {
+                    TypeId boundTid = resolveSharedRefTypeParamBinding(decl.typeParams[i].name, decl.typeParams, decl.whereConstraints, tmpl.sourceFile);
+                    m_typeParamStack.back().bindings[decl.typeParams[i].name] = boundTid;
+                    scope.bindings[decl.typeParams[i].name] = boundTid;
+                    m_structs[canonTid].typeParamBindings[decl.typeParams[i].name] = boundTid;
+                }
+            }
+        }
 
         if (m_hirMod != nullptr) {
             resolveSupertypesAndCheckInterfaces(*m_hirMod);
@@ -614,7 +702,22 @@ TypeId TypeChecker::instantiateGenericType(const std::string& baseName, const st
                 }
             }
         }
-        // 更新逻辑方法返回类型与参数类型
+        // 更新逻辑属性类型、逻辑方法签名以及对应的虚分派槽位（含从泛型父接口继承的槽位）
+        for (const auto& bf : decl.bodyFields) {
+            if (bf.hasTypeAnnot) {
+                auto pit = vim.abstractProps.find(bf.name);
+                if (pit != vim.abstractProps.end()) {
+                    TypeId lpt = resolveTypeName(bf.typeAnnot, tmpl.sourceFile);
+                    pit->second.type = lpt;
+                    if (pit->second.slotIdxGet < vim.slots.size()) {
+                        vim.slots[pit->second.slotIdxGet].returnType = lpt;
+                    }
+                    if (!pit->second.isVal && pit->second.slotIdxSet < vim.slots.size()) {
+                        vim.slots[pit->second.slotIdxSet].paramTypes = {lpt};
+                    }
+                }
+            }
+        }
         for (size_t mi = 0; mi < decl.methods.size() && mi < vim.abstractMethods.size(); ++mi) {
             const auto& m = decl.methods[mi];
             auto& ms = vim.abstractMethods[mi];
@@ -624,6 +727,29 @@ TypeId TypeChecker::instantiateGenericType(const std::string& baseName, const st
             }
             if (m.hasReturnType) {
                 ms.returnType = resolveTypeName(m.returnType, tmpl.sourceFile);
+            }
+            if (ms.slotIdx < vim.slots.size()) {
+                vim.slots[ms.slotIdx].paramTypes = ms.paramTypes;
+                vim.slots[ms.slotIdx].returnType = ms.returnType;
+            }
+        }
+        for (size_t si = 0; si < vim.slots.size(); ++si) {
+            auto& sl = vim.slots[si];
+            if (m_types.canonicalOf(sl.declaringInterface) == canonTid) {
+                continue;
+            }
+            for (TypeId supViewId : vim.allSupers) {
+                if (m_types.canonicalOf(supViewId) == m_types.canonicalOf(sl.declaringInterface)) {
+                    const auto& supIm = m_interfaces[supViewId];
+                    for (const auto& supSl : supIm.slots) {
+                        if (supSl.kind == sl.kind && supSl.name == sl.name && m_types.canonicalOf(supSl.declaringInterface) == m_types.canonicalOf(sl.declaringInterface) && supSl.paramTypes.size() == sl.paramTypes.size()) {
+                            sl.paramTypes = supSl.paramTypes;
+                            sl.returnType = supSl.returnType;
+                            break;
+                        }
+                    }
+                    break;
+                }
             }
         }
         m_types.setTypeInterfaces(viewTid, std::move(implIfaces));
@@ -692,14 +818,26 @@ TypeId TypeChecker::instantiateGenericType(const std::string& baseName, const st
                 }
             }
         }
-        // 主构造器逻辑参数类型
+        // 主构造器逻辑参数类型及 data 类型合成的 component1..N 逻辑返回类型
         if (vmeta.primaryCtorFuncId != INVALID_LIR_ID) {
             std::vector<TypeId> lps;
             for (const auto& p : decl.primaryParams) {
                 lps.push_back(resolveTypeName(p.type, tmpl.sourceFile));
             }
-            vmeta.logicalMethodParamTypes[vmeta.primaryCtorFuncId] = std::move(lps);
+            vmeta.logicalMethodParamTypes[vmeta.primaryCtorFuncId] = lps;
             vmeta.logicalMethodRetTypes[vmeta.primaryCtorFuncId] = viewTid;
+            if (vmeta.isData) {
+                for (size_t ci = 0; ci < lps.size(); ++ci) {
+                    auto compIt = vmeta.methodOverloads.find("component" + std::to_string(ci + 1));
+                    if (compIt != vmeta.methodOverloads.end()) {
+                        for (uint32_t cfid : compIt->second) {
+                            if (m_funcSigs[cfid].paramTypes.size() == 1u) {
+                                vmeta.logicalMethodRetTypes[cfid] = lps[ci];
+                            }
+                        }
+                    }
+                }
+            }
         }
         m_structs.emplace(viewTid, std::move(vmeta));
     }
@@ -921,7 +1059,13 @@ uint32_t TypeChecker::instantiateGenericFunc(const GenericFuncTemplate& tmpl, si
                 }
                 bool savedInGen = m_inGenericInstantiation;
                 m_inGenericInstantiation = true;
-                m_typeParamStack.push_back(std::move(cs));
+                m_typeParamStack.push_back(cs);
+                for (size_t i = 0; i < f.typeParams.size(); ++i) {
+                    bool needsRt = f.isInline || (i < tmpl.paramNeedsRuntimeType.size() && tmpl.paramNeedsRuntimeType[i]);
+                    if (m_types.isReference(rawArgs[i]) && !needsRt) {
+                        m_typeParamStack.back().bindings[f.typeParams[i].name] = resolveSharedRefTypeParamBinding(f.typeParams[i].name, f.typeParams, f.whereConstraints, tmpl.sourceFile);
+                    }
+                }
                 checkFunction(fid, *m_hirMod);
                 m_typeParamStack.pop_back();
                 m_inGenericInstantiation = savedInGen;
@@ -937,6 +1081,14 @@ uint32_t TypeChecker::instantiateGenericFunc(const GenericFuncTemplate& tmpl, si
         canonScope.bindings[f.typeParams[i].name] = canonArgs[i];
     }
     m_typeParamStack.push_back(canonScope);
+    for (size_t i = 0; i < f.typeParams.size(); ++i) {
+        bool needsRt = f.isInline || (i < tmpl.paramNeedsRuntimeType.size() && tmpl.paramNeedsRuntimeType[i]);
+        if (m_types.isReference(rawArgs[i]) && !needsRt) {
+            TypeId boundTid = resolveSharedRefTypeParamBinding(f.typeParams[i].name, f.typeParams, f.whereConstraints, tmpl.sourceFile);
+            m_typeParamStack.back().bindings[f.typeParams[i].name] = boundTid;
+            canonScope.bindings[f.typeParams[i].name] = boundTid;
+        }
+    }
 
     std::string instName = f.name + "$";
     for (size_t i = 0; i < canonArgs.size(); ++i) {
@@ -1056,7 +1208,8 @@ std::unique_ptr<HirExpr> TypeChecker::wrapUncheckedRefCastIfNeeded(std::unique_p
     if (!expr || !m_types.isValid(targetType) || !m_types.isValid(expr->type) || expr->type == targetType || expr->type == m_types.nothingType()) {
         return expr;
     }
-    if (m_types.isReference(expr->type) && m_types.isReference(targetType)) {
+    if ((m_types.isReference(expr->type) && m_types.isReference(targetType)) || m_types.canonicalOf(expr->type) == m_types.canonicalOf(targetType) ||
+        (m_types.isAggregate(expr->type) && m_types.isAggregate(targetType) && m_types.sizeOf(expr->type) == m_types.sizeOf(targetType))) {
         auto cast = std::make_unique<HirExpr>();
         cast->kind = HirExpr::Kind::UncheckedRefCast;
         cast->loc = expr->loc;
