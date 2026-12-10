@@ -79,7 +79,9 @@
 
 范围：
 
-- 原生模块映像 `.ykn`（见 [B3-4](../adr/batch3/4：原生模块映像与空间导入表.md)）：`link.exe` 产出无系统导入、无 CRT 初始化的 dll 格式映像，唯一导出 `yk_get_module_desc` 并经运行时函数表调用 ykrt；ykrt-core 自带装载器（文件 / 字节两种来源，基址重定位、页属性、x64 / ARM64 展开表注册），开发期可改走 `LoadLibrary` 以便调试；移除静态 `.lib` 与 `yk_register_module`，`yani build` 产出 `.ykn`，`yani run --aot` 与 `yani-host` 直接装载映像。
+- 原生模块映像 `.ykn`（见 [B3-4](../adr/batch3/4：原生模块映像与空间导入表.md)、[B3-6](../adr/batch3/6：模块装载接口与映像去CRT.md)）：`link.exe` 产出无系统导入、无 CRT 初始化的 dll 格式映像，唯一导出 `yk_get_module_desc`，经运行时函数表调用 ykrt（`aot.h` 映像编译模式改写生成 C 的运行时调用；随 SDK 分发的 `ykimage_support.obj` 提供握手与 `memcpy` / `memset` 转发；`__chkstk` 从 `libcmt.lib` 静态链入；`fmod` 等数学函数经函数表；调试版产出 PDB）。
+- 装载：`runtime.h` 以 `yk_space_load_module`（从字节，按文件头区分 `.ykb` 与 `.ykn`）与 `yk_space_load_module_file`（从文件，`.ykn` 走系统 `LoadLibrary`）取代 `yk_register_module` 与 `yk_space_load_bytecode`，新增 `YK_ERR_DENIED`；ykrt-core 自带字节装载器（基址重定位、页属性、x64 / ARM64 展开表注册与装载期校验），同一映像进程内只映射一次。
+- 工具链：移除静态 `.lib`；`yani build` 产出 `.ykn` 并去掉 `--crt`；`yani run --aot` 与 `yani-host` 直接装载映像。
 - `@Extern` 声明：AOT 经模块的外部函数槽调用（ykrt 装载模块时解析目标并填入），`.yklib` 契约记录所需 DLL；解释器由 ykrt-vm 以纯 C 固定形状函数指针调用（x64 / ARM64 各自的参数规则）。
 - 支持标量、指针、`struct` 指针、小 `struct` 按值传递；`@Align` 布局控制。
 - 原生回调：AOT 直接生成 C 函数；解释器使用 ykrt-vm 预编译的蹦床池。
@@ -88,7 +90,7 @@
 
 验收：
 
-- 同一 `.ykn` 从文件与从字节装载行为一致，全部双模用例通过；`panic` 回卷可穿过自装载的代码；多个空间共用同一映像且各自状态隔离；只链 `ykrt_core` 的纯 AOT 测试改为装载映像后继续通过；ARM64 映像交叉产出通过（实机验证待设备）。
+- 同一 `.ykn` 从文件与从字节装载行为一致，全部双模用例通过；`panic` 回卷可穿过自装载的代码；多个空间共用同一映像且各自状态隔离；只链 `ykrt_core` 的纯 AOT 测试与 M2 的 AOT ↔ VM 闭包混跑测试（`host_tests`）改为装载映像后继续通过；启用 ACG 的测试进程中从字节装载返回 `YK_ERR_DENIED`、从文件装载正常；ARM64 映像交叉产出通过（实机验证待设备）。
 - 双模下通过 `@Extern` 调用 `user32` / `kernel32` 函数并拿到正确返回值；`EnumWindows` 一类回调 API 在双模下都能正确回调到 YaniKo Lambda。
 
 ---
@@ -171,7 +173,7 @@
 范围：
 
 - ykrt-vm 提供断点与单步钩子；字节码行号表补充局部变量信息。
-- ykdev 实现 DAP 调试协议（`yani dap`），支持按行断点、单步、调用栈与局部变量查看；调用栈可显示混跑中的 AOT 帧（AOT 代码本身仍用 Visual Studio 借 `#line` 调试）。
+- ykdev 实现 DAP 调试协议（`yani dap`），支持按行断点、单步、调用栈与局部变量查看；调用栈可显示混跑中的 AOT 帧（AOT 代码本身仍用 Visual Studio 借 `#line` 调试，前提是映像从文件装载并带 PDB）。
 
 验收：
 
@@ -191,7 +193,7 @@
 
 ## 内置超轻量 C 编译器免 MSVC 出包
 
-在 `yani` 发行版中可选捆绑 Clang/LLD 精简版或 TinyCC（开发快编），让未安装 Visual Studio Build Tools 的机器也能完成 AOT 构建。
+在 `yani` 发行版中可选捆绑 Clang/LLD 精简版或 TinyCC（开发快编），让未安装 Visual Studio Build Tools 的机器也能完成 AOT 构建。换用的工具链仍须产出满足 `.ykn` 约束的映像（PE 格式、带展开表、无系统导入，见 [B3-6](../adr/batch3/6：模块装载接口与映像去CRT.md)），选型时据此筛选。
 
 ## 宿主壳 + 模块单文件分发
 

@@ -273,7 +273,7 @@ enum Result<T, E> {
   - 标签：`outer@ for (...) { ... break@outer }`；`break` / `continue` 不带标签时作用于最内层循环。
 - **区间**：`a..b` 为闭区间，`a..<b` 为半开区间；标准库提供中缀函数 `until`（同 `..<`）、`downTo`、`step`，如 `for (i in 10 downTo 0 step 2)`。
 - **自增自减**：`i++`、`i--`（也可写 `++i`、`--i`，含义相同）等价于 `i += 1` / `i -= 1`，可用于任何可写左值（如 `list[i].count++`）。**只能作语句**，不能出现在表达式中（`val a = i++` 编译报错）。自定义类型通过 `operator fun inc()` / `dec()` 支持。
-- **类型判定**：`is` / `!is`；`as` 转换失败 `panic("cannot cast 'X' to 'Y'")`，`as?` 失败得 `null`。两侧静态上可证明不相干时编译报错（与 `==` / `===` 规则一致），如具体 `class` 与它未实现的接口、`AnyRef` 与值类型（值类型需经 `Box`）。函数类型暂不能用于 `is` / `as`（随泛型再定）。
+- **类型判定**：`is` / `!is`；`as` 转换失败 `panic("cannot cast 'X' to 'Y'")`，`as?` 失败得 `null`。两侧静态上可证明不相干时编译报错（与 `==` / `===` 规则一致），如具体 `class` 与它未实现的接口、`AnyRef` 与值类型（值类型需经 `Box`）。函数类型不能作 `is` / `!is` / `as` / `as?` 的目标（含 `when` 的 `is` 分支），需要运行期判断时改用 `fun interface`（理由见 [B3-5](./adr/batch3/5：泛型值类型特化与引用类型共享.md)）。
 - **`in` / `!in`**：调用 `contains`。
 - **求值顺序**：操作数、函数实参、字符串模板中的表达式、复合赋值的左右两侧，一律从左到右求值，每个只求值一次（与 Kotlin 一致）。
 
@@ -361,7 +361,7 @@ enum Result<T, E> {
 ### 7.2 `panic`
 
 - **触发**：`panic(msg)`（类型为 `Nothing`）、`!!` 失败、`lateinit` 未初始化、`InlineArray` 或集合越界、整数除以 0、`as` 失败、调用栈溢出。
-- **固定文案**（双模逐字一致）：`!!` 失败为 `null assertion failed`；`as` 失败为 `cannot cast 'X' to 'Y'`（`X` 为运行期类型名，`Y` 为目标类型名）；`lateinit` 未初始化为 `lateinit property 'x' has not been initialized`。
+- **固定文案**（双模逐字一致）：`!!` 失败为 `null assertion failed`；`as` 失败为 `cannot cast 'X' to 'Y'`（`X` 为运行期类型名，`Y` 为源码中写出的目标类型；泛型实例的运行期类型名中值类型实参照写、引用类型实参写作 `*`，如 `cannot cast 'ArrayList<*>' to 'HashMap<String, Int>'`、`cannot cast 'Box<Long>' to 'Box<Int>'`）；`lateinit` 未初始化为 `lateinit property 'x' has not been initialized`。
 - **行为**：
   1. 打印源码级调用栈，并调用宿主注册的 `panic_hook`。
   2. 回卷到最近一次由宿主通过 `runtime.h` 发起的调用入口，这次调用返回 `YK_ERR_PANIC`。
