@@ -17,6 +17,12 @@ typedef struct YkVmStructField {
     uint32_t type_idx;
 } YkVmStructField;
 
+typedef struct YkVmEnumVariantStorage {
+    uint32_t* ref_offsets;
+    YkGcSubField* sub_fields;
+    uint32_t* sub_field_type_indices;
+} YkVmEnumVariantStorage;
+
 typedef struct YkVmTypeEntry {
     YkTypeDesc desc;
     char* owned_name;
@@ -27,6 +33,10 @@ typedef struct YkVmTypeEntry {
     uint32_t* ref_offsets;
     uint64_t* interface_ids;
     YkVTableEntry* vtable;
+    YkGcSubField* sub_fields;
+    uint32_t* sub_field_type_indices;
+    YkEnumVariantGcDesc* enum_variants;
+    YkVmEnumVariantStorage* enum_variant_storage;
 } YkVmTypeEntry;
 
 typedef struct YkVmSingleton {

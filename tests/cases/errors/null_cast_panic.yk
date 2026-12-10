@@ -1,0 +1,6 @@
+class Box(val n: Int)
+
+fun main() {
+    val x = null as Box
+    println(x.n)
+}

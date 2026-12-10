@@ -1,0 +1,141 @@
+/* Phase 3 空安全、可空类型、转型、智能转换与 lateinit 综合测试 */
+
+class Ping(var hits: Int) {
+    fun ping() {
+        hits += 1
+    }
+}
+
+struct Acc(var v: Int) {
+    mutating fun add(x: Int): Int {
+        v += x
+        return v
+    }
+}
+
+sealed interface Animal {
+    fun speak(): String
+}
+
+class Dog(val name: String) : Animal {
+    override fun speak(): String = "woof:" + name
+}
+
+class Cat(val lives: Int) : Animal {
+    override fun speak(): String = "meow"
+}
+
+class Holder {
+    lateinit var tag: String
+
+    companion {
+        lateinit var shared: String
+    }
+}
+
+lateinit var gLate: String
+
+var sideCalls = 0
+fun nextStr(ok: Boolean): String? {
+    sideCalls += 1
+    return if (ok) "abcd" else null
+}
+
+fun propStep(x: Int?, trace: Ping): Int? {
+    defer { trace.hits += 10 }
+    val v = x?
+    return v * 2
+}
+
+fun inspectAnimal(a: Animal?): String {
+    if (a == null) {
+        return "nil"
+    }
+    if (a is Dog) {
+        return a.name
+    }
+    if (a !is Cat) {
+        return "other"
+    }
+    return "cat=${a.lives}"
+}
+
+fun testWhenAndBool(b: Boolean?, u: Unit?): String {
+    val bs = when (b) {
+        true -> "T"
+        false -> "F"
+        null -> "N"
+    }
+    val us = when (u) {
+        Unit -> "U"
+        null -> "N"
+    }
+    return "$bs/$us"
+}
+
+fun main() {
+    // 1. Nothing? 与 null 字面量
+    val n = null
+    val optN: Int? = n
+    println("$n|${n == null}|${n === null}|${optN == null}")
+
+    // 2. Unit? 与非空 ?. ?: !!
+    val p: Ping? = Ping(0)
+    val r1: Unit? = p?.ping()
+    val pNil: Ping? = null
+    val r2: Unit? = pNil?.ping()
+    val nn = 42
+    println("${r1 == Unit}|${r2 == null}|${r2 ?: Unit}|${p?.hits}|${nn?.toString()}|${nn ?: 0}|${nn!!}")
+
+    // 3. 结构体 ?. mutating 方法写回 与 智能转换后 mutating 写回
+    var ma: Acc? = Acc(10)
+    val res1 = ma?.add(5)
+    if (ma != null) {
+        ma.add(3)
+    }
+    var mb: Acc? = null
+    val res2 = mb?.add(9)
+    println("$res1|${ma?.v}|$res2")
+
+    // 4. ?. 求值一次与字符串模板
+    println("${nextStr(true)?.length}|${nextStr(false)?.length}|$sideCalls")
+
+    // 5. 后缀 ? 与 defer 执行
+    val tr = Ping(0)
+    val p1 = propStep(7, tr)
+    val p2 = propStep(null, tr)
+    println("$p1|$p2|${tr.hits}")
+
+    // 6. is / !is / as / as? 与冗余转型、null as Y?
+    val d = Dog("Rex")
+    val a: Animal = d
+    val d2 = (a as Animal) as Dog
+    val cAsNull = a as? Cat
+    val nilCast: Dog? = null as Dog?
+    val nilSafeCast = null as? Dog
+    val redDog = d as Dog
+    val catObj = Cat(9)
+    println("${inspectAnimal(null)}|${inspectAnimal(a)}|${inspectAnimal(catObj)}|${d2.name}|$cAsNull|${nilCast == null}|${nilSafeCast == null}|${redDog.speak()}")
+
+    // 7. && / || 智能转换与 var 重赋值后智能转换失效恢复
+    var sOpt: String? = "hello"
+    val lenAnd = if (sOpt != null && sOpt.length > 3) sOpt.length else -1
+    val lenOr = if (sOpt == null || sOpt.length == 5) 1 else 0
+    sOpt = null
+    sOpt = "world!"
+    val lenAssign = sOpt.length
+    println("$lenAnd|$lenOr|$lenAssign")
+
+    // 8. lateinit (顶层、class 字段、companion、局部)
+    gLate = "G"
+    val h = Holder()
+    h.tag = "T"
+    Holder.shared = "S"
+    lateinit var locLate: String
+    locLate = "L"
+    println("$gLate|${h.tag}|${Holder.shared}|$locLate")
+
+    // 9. 可空元素数组与 Boolean? / Unit? when
+    val arr = inlineArrayOf(10, null, 30)
+    println("${arr[0]}|${arr[1]}|${arr[2]}|${testWhenAndBool(true, Unit)}|${testWhenAndBool(null, null)}")
+}

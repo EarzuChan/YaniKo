@@ -1,0 +1,7 @@
+Red|0|2|true|false|Green|1|G
+true|false|ok:42|err:7:boom|nil|42|-1|0|12
+ok=42|err=7:boom:99|nil
+null|opt_ok=42|opt_err=boom|opt_nil
+true|false|true|true|Ok(value=42)|Nil
+5|7|15|77|false
+true|err:117:k=117

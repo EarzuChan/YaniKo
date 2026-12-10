@@ -237,7 +237,27 @@ struct TestChainNode {
 
 const uint32_t g_testNodeRefOffsets[1] = {static_cast<uint32_t>(offsetof(TestChainNode, next))};
 const YkTypeDesc g_testNodeTypeDesc = {
-    0x594B5F4E4F4445ULL, "TestChainNode", YK_TYPE_UNIT, static_cast<uint32_t>(sizeof(TestChainNode)), static_cast<uint32_t>(alignof(TestChainNode)), 1u, g_testNodeRefOffsets, 0u, 0u, nullptr, 0u, nullptr, nullptr,
+    0x594B5F4E4F4445ULL,
+    "TestChainNode",
+    YK_TYPE_UNIT,
+    static_cast<uint32_t>(sizeof(TestChainNode)),
+    static_cast<uint32_t>(alignof(TestChainNode)),
+    1u,
+    g_testNodeRefOffsets,
+    0u,
+    0u,
+    nullptr,
+    0u,
+    nullptr,
+    nullptr,
+    0u,
+    nullptr,
+    0u,
+    0u,
+    0u,
+    nullptr,
+    0u,
+    nullptr,
 };
 
 struct TestFinalizerCtx {
@@ -370,4 +390,115 @@ YK_TEST(gc_stress_mode_step_and_finalizer_lifecycle) {
     yk_space_destroy(sp);
     YK_ASSERT_EQ(finCount, 2);
     YK_ASSERT_EQ(c1.lastId, 1);
+}
+
+YK_TEST(gc_scans_conditional_typed_roots_and_ignores_dirty_union_bits) {
+    YkSpace* sp = yk_space_create();
+    YK_ASSERT_TRUE(sp != nullptr);
+
+    int finLive = 0;
+    int finArr = 0;
+    int finDead = 0;
+    TestFinalizerCtx ctxLive{10, &finLive, -1};
+    TestFinalizerCtx ctxArr{11, &finArr, -1};
+    TestFinalizerCtx ctxDead{12, &finDead, -1};
+
+    // 构造可空引用字段 YkTypeDesc: { uint8_t has; ... } -> 标量不设子字段，改为可空 Ref?: 用 InlineArray / Enum 测试条件扫描
+    // 构造 Payload Enum: 变体 0 无 GC 引用（标量 uint64 脏位），变体 1 在 offset=8 处含 1 个 GC 指针
+    struct TestEnumVal {
+        uint32_t tag;
+        uint32_t pad;
+        uint64_t payload;
+    };
+    const uint32_t v1RefOffs[1] = {static_cast<uint32_t>(offsetof(TestEnumVal, payload))};
+    const YkEnumVariantGcDesc evDescs[2] = {
+        {0u, nullptr, 0u, nullptr},
+        {1u, v1RefOffs, 0u, nullptr},
+    };
+    const YkTypeDesc enumTd = {
+        0xCAFE0001ULL, "TestEnum", YK_TYPE_ENUM, static_cast<uint32_t>(sizeof(TestEnumVal)), static_cast<uint32_t>(alignof(TestEnumVal)), 0u, nullptr, 0u, 0u, nullptr, 0u, nullptr, nullptr, 0u, nullptr, 0u, 0u, 0u, nullptr, 2u, evDescs,
+    };
+
+    // 构造外层值 Struct，内嵌: 1 个 Nullable<Ref?> (不走 subFields，而是 Nested Nullable<Node*> 值类型占位) 和 1 个 InlineArray<TestEnum, 2>
+    // 注意这里直接用 Nullable 值类型 (has=0 时 value 位填满 0xBADF00D0BADF00D0 脏比特!) + TestEnum 验证条件扫描
+    struct NullablePtrBox {
+        void* value;
+        uint8_t has;
+    };
+    struct OuterHolder {
+        NullablePtrBox optNullDirty;
+        NullablePtrBox optLive;
+        TestEnumVal enumArr[2];
+    };
+    static const YkTypeDesc refSlotTd = {
+        0xCAFE0002ULL, "<ref>", YK_TYPE_ANYREF, static_cast<uint32_t>(sizeof(void*)), static_cast<uint32_t>(alignof(void*)), 0u, nullptr, 0u, 0u, nullptr, 0u, nullptr, nullptr, 0u, nullptr, 0u, 0u, 0u, nullptr, 0u, nullptr,
+    };
+    static const uint32_t ptrRefOff[1] = {0u};
+    const YkTypeDesc nullableBoxTd = {
+        0xCAFE0003ULL,
+        "NullablePtrBox",
+        YK_TYPE_NULLABLE_VALUE,
+        static_cast<uint32_t>(sizeof(NullablePtrBox)),
+        static_cast<uint32_t>(alignof(NullablePtrBox)),
+        1u,
+        ptrRefOff,
+        0u,
+        0u,
+        nullptr,
+        0u,
+        nullptr,
+        nullptr,
+        0u,
+        nullptr,
+        static_cast<uint32_t>(offsetof(NullablePtrBox, has)),
+        0u,
+        0u,
+        &refSlotTd,
+        0u,
+        nullptr,
+    };
+    const YkGcSubField holderSubs[3] = {
+        {static_cast<uint32_t>(offsetof(OuterHolder, optNullDirty)), 1u, 0u, &nullableBoxTd},
+        {static_cast<uint32_t>(offsetof(OuterHolder, optLive)), 1u, 0u, &nullableBoxTd},
+        {static_cast<uint32_t>(offsetof(OuterHolder, enumArr)), 2u, static_cast<uint32_t>(sizeof(TestEnumVal)), &enumTd},
+    };
+    const YkTypeDesc holderTd = {
+        0xCAFE0004ULL, "OuterHolder", YK_TYPE_STRUCT, static_cast<uint32_t>(sizeof(OuterHolder)), static_cast<uint32_t>(alignof(OuterHolder)), 0u, nullptr, 0u, 0u, nullptr, 0u, nullptr, nullptr, 3u, holderSubs, 0u, 0u, 0u, nullptr, 0u,
+        nullptr,
+    };
+
+    OuterHolder holder{};
+    const YkTypedRoot typedRoots[1] = {{&holder, &holderTd}};
+    YkFuncInfo frameInfo{"gc_test", "<test>"};
+    YkFrame frame{};
+    frame.fn = &frameInfo;
+    frame.line = 1;
+    frame.ntyped_roots = 1u;
+    frame.typed_roots = typedRoots;
+    yk_frame_push(sp, &frame);
+
+    YkNativeWrapper* wLive = yk_native_wrapper_new(sp, &ctxLive, testNativeFinalizer);
+    holder.optLive.has = 1u;
+    holder.optLive.value = wLive;
+    YkNativeWrapper* wArr = yk_native_wrapper_new(sp, &ctxArr, testNativeFinalizer);
+    holder.enumArr[1].tag = 1u;
+    holder.enumArr[1].payload = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(wArr));
+    YkNativeWrapper* wDead = yk_native_wrapper_new(sp, &ctxDead, testNativeFinalizer);
+    (void)wDead;
+
+    holder.optNullDirty.has = 0u;
+    holder.optNullDirty.value = reinterpret_cast<void*>(static_cast<uintptr_t>(0xBADF00D0BADF00D0ULL));
+    holder.enumArr[0].tag = 0u;
+    holder.enumArr[0].payload = 0xDEAD1234DEADBEEFULL;
+
+    yk_gc_collect(sp);
+
+    YK_ASSERT_EQ(finDead, 1);
+    YK_ASSERT_EQ(finLive, 0);
+    YK_ASSERT_EQ(finArr, 0);
+
+    yk_frame_pop(sp, &frame);
+    yk_space_destroy(sp);
+    YK_ASSERT_EQ(finLive, 1);
+    YK_ASSERT_EQ(finArr, 1);
 }

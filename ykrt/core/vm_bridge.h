@@ -27,6 +27,7 @@ static inline const YkTypeDesc* ykrt_obj_type_desc(const YkObjHeader* hdr) {
 }
 
 void ykrt_register_vm(const YkVmHooks* hooks);
+void ykrt_gc_scan_value(const void* base, const YkTypeDesc* td, YkRootVisitFn visitor, void* ctx);
 void ykrt_space_set_error(YkSpace* space, const char* message);
 uint32_t ykrt_space_vm_max_frames(const YkSpace* space);
 void ykrt_singleton_push_init(YkSpace* space, YkSingletonSlot* slot);

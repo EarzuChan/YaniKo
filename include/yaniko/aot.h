@@ -34,7 +34,10 @@ typedef enum YkTypeKind {
     YK_TYPE_NATIVE_WRAPPER = 17,
     YK_TYPE_ANYREF = 18,
     YK_TYPE_INTERFACE = 19,
-    YK_TYPE_CLASS = 20
+    YK_TYPE_CLASS = 20,
+    YK_TYPE_ENUM = 21,
+    YK_TYPE_ENUM_TAG = 22,
+    YK_TYPE_NULLABLE_VALUE = 23
 } YkTypeKind;
 
 /* 公共动态类型与 AnyRef 虚表槽位常量（与编译器哈希一致） */
@@ -54,8 +57,24 @@ typedef struct YkVTableEntry {
     uint32_t reserved;
 } YkVTableEntry;
 
+typedef struct YkTypeDesc YkTypeDesc;
+
+typedef struct YkGcSubField {
+    uint32_t offset;
+    uint32_t count;
+    uint32_t stride;
+    const YkTypeDesc* desc;
+} YkGcSubField;
+
+typedef struct YkEnumVariantGcDesc {
+    uint32_t ref_offset_count;
+    const uint32_t* ref_offsets;
+    uint32_t sub_field_count;
+    const YkGcSubField* sub_fields;
+} YkEnumVariantGcDesc;
+
 /* 运行时类型描述（GC、动态分派与类型元数据共用） */
-typedef struct YkTypeDesc {
+struct YkTypeDesc {
     uint64_t type_id;
     const char* name;
     YkTypeKind kind;
@@ -69,7 +88,15 @@ typedef struct YkTypeDesc {
     uint32_t vtable_count;
     const YkVTableEntry* vtable;
     void* vm_module;
-} YkTypeDesc;
+    uint32_t sub_field_count;
+    const YkGcSubField* sub_fields;
+    uint32_t nullable_has_offset;
+    uint32_t elem_stride;
+    uint32_t array_len;
+    const YkTypeDesc* elem_desc;
+    uint32_t enum_variant_count;
+    const YkEnumVariantGcDesc* enum_variants;
+};
 
 /* GC 堆对象头（16 字节：desc_and_mark 低 2 位存放 GC 标记，高位存放对齐的 YkTypeDesc*） */
 typedef struct YkObjHeader {
@@ -90,6 +117,11 @@ typedef struct YkFuncInfo {
     const char* file;
 } YkFuncInfo;
 
+typedef struct YkTypedRoot {
+    void* ptr;
+    const YkTypeDesc* desc;
+} YkTypedRoot;
+
 /* 统一调用栈帧（AOT 与解释器共用同一条线程局部链，兼作 Shadow Stack） */
 typedef struct YkFrame {
     struct YkFrame* prev;
@@ -97,6 +129,8 @@ typedef struct YkFrame {
     int32_t line;
     uint32_t nroots;
     void** roots;
+    uint32_t ntyped_roots;
+    const YkTypedRoot* typed_roots;
 } YkFrame;
 
 typedef struct YkExportFuncDesc {
@@ -139,6 +173,8 @@ struct YkModuleDesc {
     const char* const* native_names;
     uint32_t singleton_count;
     const YkSingletonDesc* singletons;
+    uint32_t global_sub_field_count;
+    const YkGcSubField* global_sub_fields;
 };
 
 /* 仅用于宿主原生资源兜底释放的不透明包装对象（不进入 runtime.h，AnyRef 不可挂 Finalizer） */
@@ -191,15 +227,38 @@ uint32_t yk_char_add_i32(YkSpace* space, uint32_t ch, int32_t delta);
 uint32_t yk_char_sub_i32(YkSpace* space, uint32_t ch, int32_t delta);
 void yk_bounds_check(YkSpace* space, int32_t index, uint32_t size);
 
-/* 引用类型身份哈希、默认 toString 与动态分派接口 */
+/* 引用类型身份哈希、默认 toString 与动态分派及三期类型检查接口 */
 int32_t yk_object_identity_hash(YkSpace* space, void* obj);
 YkString* yk_default_to_string(YkSpace* space, void* obj);
 int32_t yk_is_instance(const void* obj, uint64_t target_type_id);
+void* yk_check_cast(YkSpace* space, void* obj, uint64_t target_type_id, const char* target_type_name);
+void* yk_check_cast_nullable(YkSpace* space, void* obj, uint64_t target_type_id, const char* target_type_name);
 const YkVTableEntry* yk_vtable_lookup(const YkObjHeader* obj, uint64_t slot_hash);
 void yk_vcall(YkSpace* space, void* obj, uint64_t slot_hash, void* args, void* ret);
 YkString* yk_any_to_string(YkSpace* space, void* obj);
 int32_t yk_any_hash_code(YkSpace* space, void* obj);
 uint8_t yk_any_equals(YkSpace* space, void* a, void* b);
+
+#if defined(__cplusplus)
+[[noreturn]]
+#else
+_Noreturn
+#endif
+void yk_panic_null_assertion(YkSpace* space);
+
+#if defined(__cplusplus)
+[[noreturn]]
+#else
+_Noreturn
+#endif
+void yk_panic_cast(YkSpace* space, const char* actual_type_name, const char* target_type_name);
+
+#if defined(__cplusplus)
+[[noreturn]]
+#else
+_Noreturn
+#endif
+void yk_panic_lateinit(YkSpace* space, const char* prop_name);
 
 /* AOT 与 VM 共同使用的底层运行时支持接口 */
 void* yk_space_module_globals(YkSpace* space, uint32_t slot_id);

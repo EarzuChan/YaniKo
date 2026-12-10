@@ -26,6 +26,7 @@
   - 下一行以 `.`、`?.`、`?:`、`&&`、`||` 开头。
   - 下一行以 `+` / `-` 开头**不**续行（视为一元运算）。
   - 中缀函数名（如 `shl`、`to`）必须与左操作数写在同一行，写在下一行行首时视为新语句。
+  - 尾随 Lambda `{ ... }` 在块级代码中必须与被调表达式/函数名写在同一行；跨行出现的 `{ ... }` 视为下一条独立语句（在括号 `(` `[` 内按自动续行规则忽略换行）。
 
 ### 2.1 字面量
 
@@ -66,8 +67,8 @@
 | `Boolean` | 1 字节，取值 0 / 1 |
 | `Char` | Unicode 标量值，4 字节；`c.code` 得到 `Int`，构造与运算见下文 |
 | `String` | 不可变字符串，GC 堆对象，内部 UTF-8 并在末尾额外保留 `\0`；`length` 按 UTF-8 字节计；访问规则见下文 |
-| `Unit` | 无返回值；唯一值写作 `Unit` |
-| `Nothing` | 不会返回（`panic(...)`、`return`、`break`、`continue` 表达式的类型），可赋给任何类型 |
+| `Unit` | 无返回值，属于 `AnyValue`；唯一值写作 `Unit`（可组成 `Unit?`、`Result<Unit, E>`） |
+| `Nothing` | 不会返回（`panic(...)`、`return`、`break`、`continue` 表达式的类型），可赋给任何类型；无期望类型的 `null` 字面量类型为 `Nothing?` |
 | `InlineArray<T, N>` | 定长数组，值类型，`N` 为编译期整数常量；布局同 C 数组；`a[i]` 越界 `panic` |
 
 基础类型全部是值，不装箱；`Int?` 等可空形式见 3.3。
@@ -97,8 +98,10 @@
 
 ### 3.3 可空类型
 
-- `T?` 表示可能为 `null`。引用类型的 `T?` 就是可空指针；值类型的 `T?` 布局为 `{ T value; Boolean has }`。
+- `T?` 表示可能为 `null`。引用类型的 `T?` 就是可空指针；值类型的 `T?` 布局为 `{ T value; Boolean has }`（`Unit?` 只含 `Boolean has`）。
 - 嵌套可空合并：`T??` 等同 `T?`，泛型参数本身可空时也一样。
+- `Nothing?` 是无期望类型时 `null` 字面量的类型，为所有 `T?` 的子类型；`Unit?` 为合法可空值类型（如对返回 `Unit` 的方法做安全调用 `obj?.voidMethod()` 的结果）。
+- 对非空类型 `T` 的值使用 `?.`、`?:`、`!!` 与 Kotlin 一致允许通过；后缀 `?` 只作用于 `T?` 与 `Result<T, E>`，用于非可空非 `Result` 类型时编译报错。
 - `?.`、`?:`、`!!`、后缀 `?` 的含义见 [7.1](#71-可空与-result-的统一运算)。
 - 值类型可空左值上的安全调用：`var s: Vec2?` 时 `s?.scale(2f)`（`mutating fun`）展开为“非空则取出、修改并写回”；接收者不是可写左值时编译报错。
 - **智能转换**：在 `if (x != null)`、`x is T`、`when` 分支等判定之后自动收窄类型。适用于：局部 `val`、函数参数、本模块内无自定义 `get()` 的 `val` 属性，以及在判定与使用之间未被修改、且未被会修改它的 Lambda 捕获的局部 `var`（与 Kotlin 规则一致）。
@@ -122,7 +125,7 @@
 ### 3.6 AnyRef、AnyValue 与装箱
 
 - **`AnyRef`**：所有引用类型（`class`、`object`、`String`、闭包、集合、匿名对象）的公共父类型，可作变量与参数类型，`AnyRef?` 可为 `null`。值类型**不是** `AnyRef`：`val a: AnyRef = 1` 编译报错。
-- **`AnyValue`**：只能用作泛型约束，表示值类型（基础类型、`struct`、`enum`、`InlineArray` 及其可空形式），不能作变量或参数类型。
+- **`AnyValue`**：只能用作泛型约束，表示值类型（基础类型（含 `Unit`）、`struct`、`enum`、`InlineArray` 及其可空形式），不能作变量或参数类型。
 - **装箱一律显式**：`Box<T : AnyValue>` 是标准库普通类，`val a: AnyRef = Box(1)`；`a is Box<Int>` 可准确判断（值类型实参不擦除），之后通过 `a.value` 取值。`Box` 的 `equals` / `hashCode` / `toString` 转交给内部值。
 - **`toAny()`**：编译器内建 `fun <T> T.toAny(): AnyRef`，值类型装箱、引用类型原样返回，供泛型代码使用。
 - **每个类型都有** `toString()`、`hashCode()`、`equals()`，与是否为 `AnyRef` 无关：class 默认按引用身份；struct 与 `enum` 默认逐字段（含变体标签）。因此任何类型都能用 `==`、放进字符串模板、作 `HashMap` 的键。
@@ -247,9 +250,10 @@ enum Result<T, E> {
 ```
 
 - 变体用逗号分隔；如果还有成员，在最后一个变体后写 `;`。变体名用 `PascalCase`。
-- 带负载变体的字段只读。
+- 带负载变体的字段只读，且字段名不能为 `name` 或 `ordinal`（与内建成员冲突时编译报错）。`enum` 不能声明存储属性、`init` 块、主构造函数或 `mutating fun`，但可声明普通方法、无幕后字段的计算属性（`get()`）、`companion`、嵌套类型，也可像 `struct` 一样实现接口（仅作泛型约束，不可赋给接口变量）与自定义 `equals` / `hashCode` / `toString`。
+- 变体名（如 `Ok`、`Result.Ok`）**不是独立类型**，不能作变量/参数类型标注或 `as` / `as?` 的目标。
 - **构造**：`Color.Red`、`Result.Ok(1)`。期望类型已知时（赋值、返回、传参、`when` 分支）可省略枚举名，写 `Red`、`Ok(1)`；此时同名的变体优先于其他同名符号。
-- **判别与取值**：`x is Ok`，或在 `when (x)` 分支中直接写变体名；之后 `x` 智能转换为该变体，可直接访问 `x.value`。
+- **判别与取值**：`x is Ok`（或 `x !is Ok`），或在 `when (x)` 分支中写 `Ok -> ...` / `is Ok -> ...`（无负载变体同样支持 `Red ->` 与 `is Red ->`）；之后 `x` 智能转换为该变体，可直接访问 `x.value`。不支持 `Ok(v) ->` 解构模式。
 - **相等**：默认按变体标签和负载逐字段比较（见 [3.6](#36-anyrefanyvalue-与装箱)）。
 - **默认 `toString` 与内建成员**：无负载变体输出变体名（`Red`），带负载变体按 data 格式输出（`Ok(value=1)`）。每个变体自带 `name: String`（变体名）与 `ordinal: Int`（声明序号，从 0 开始）；`entries` 由标准库在集合类型就位后提供。
 - 直接或间接递归包含自身的 `enum` 编译报错，需要递归结构时改用 `sealed interface` + `class`。
@@ -266,14 +270,14 @@ enum Result<T, E> {
 - **`if`**：`if` / `else` 是表达式（`val m = if (a > b) a else b`），没有三元运算符。
 - **`when`**：
   - 有主语时，分支写常量、`in` 区间、`is` 类型或 `enum` 变体；无主语时，分支写布尔条件。主语可绑定变量：`when (val e = poll()) { ... }`。
-  - 作为表达式使用时必须穷尽：对 `Boolean`、`enum`、`sealed interface`、可空类型可以靠列全所有情况穷尽，否则必须写 `else`。
+  - 作为表达式使用时必须穷尽：对 `Boolean`、`enum`、`sealed interface`、可空类型可以靠列全所有情况穷尽，否则必须写 `else`。若 `sealed interface` 在模块内存在非封闭子接口 `OpenSub`，`when` 穷尽检查**不**自动放行，必须写 `else` 或显式覆盖 `is OpenSub` 及全部其余分支；匹配中间 `sealed` 子接口 `is SealedSub` 视为覆盖其传递包含的全部具体子类型。
 - **循环**：
   - `while (cond) { }`、`do { } while (cond)`。
   - `for (x in expr) { }`，`expr` 可以是区间、`InlineArray`，或提供 `operator fun iterator()` 的类型。迭代器需提供 `operator fun hasNext(): Boolean` 与 `operator fun next(): T`；迭代器是 struct 时，`next` 为 `mutating`。
   - 标签：`outer@ for (...) { ... break@outer }`；`break` / `continue` 不带标签时作用于最内层循环。
 - **区间**：`a..b` 为闭区间，`a..<b` 为半开区间；标准库提供中缀函数 `until`（同 `..<`）、`downTo`、`step`，如 `for (i in 10 downTo 0 step 2)`。
 - **自增自减**：`i++`、`i--`（也可写 `++i`、`--i`，含义相同）等价于 `i += 1` / `i -= 1`，可用于任何可写左值（如 `list[i].count++`）。**只能作语句**，不能出现在表达式中（`val a = i++` 编译报错）。自定义类型通过 `operator fun inc()` / `dec()` 支持。
-- **类型判定**：`is` / `!is`；`as` 转换失败 `panic("cannot cast 'X' to 'Y'")`，`as?` 失败得 `null`。两侧静态上可证明不相干时编译报错（与 `==` / `===` 规则一致），如具体 `class` 与它未实现的接口、`AnyRef` 与值类型（值类型需经 `Box`）。函数类型不能作 `is` / `!is` / `as` / `as?` 的目标（含 `when` 的 `is` 分支），需要运行期判断时改用 `fun interface`（理由见 [B3-5](./adr/batch3/5：泛型值类型特化与引用类型共享.md)）。
+- **类型判定**：`is` / `!is`；`as` 转换失败 `panic("cannot cast 'X' to 'Y'")`（运行期源值为 `null` 时 `X` 为 `null`），`as?` 失败得 `null`（`null as Y?` 与 `null as? Y` 合法并返回 `null`）。两侧静态上可证明不相干时编译报错（与 `==` / `===` 规则一致），如具体 `class` 与它未实现的接口、`AnyRef` 与值类型（值类型需经 `Box`）；若 `sealed interface` 存在非封闭子接口则静态放行，仅当其封闭实现集全为已知具体类/`object` 且与目标无交集时报错；静态已知成立的冗余 `is` / `as` / `as?` 允许通过。函数类型不能作 `is` / `!is` / `as` / `as?` 的目标（含 `when` 的 `is` 分支），需要运行期判断时改用 `fun interface`（理由见 [B3-5](./adr/batch3/5：泛型值类型特化与引用类型共享.md)）。
 - **`in` / `!in`**：调用 `contains`。
 - **求值顺序**：操作数、函数实参、字符串模板中的表达式、复合赋值的左右两侧，一律从左到右求值，每个只求值一次（与 Kotlin 一致）。
 
@@ -322,8 +326,8 @@ enum Result<T, E> {
 
 ## 6. 函数类型与 Lambda
 
-- 函数类型：`(Int, String) -> Boolean`、带接收器 `Scope.() -> Unit`、可空 `((Int) -> Unit)?`。
-- Lambda：`{ a, b -> a + b }`；只有一个参数时可省略参数声明，用 `it` 引用；参数可解构 `{ (k, v) -> ... }`。最后一个表达式就是返回值。
+- 函数类型：`(Int, String) -> Boolean`（可带文档参数名如 `(x: Int, y: String) -> Boolean`，仅作注释，不参与类型等价判断）、带接收器 `Scope.() -> Unit`、可空 `((Int) -> Unit)?`；支持 `fn.invoke(...)` 成员调用（含可空安全调用 `cb?.invoke(...)`）。
+- Lambda：`{ a, b -> a + b }`；只有一个参数时可省略参数声明，用 `it` 引用；参数可解构 `{ (k, v) -> ... }`。最后一个表达式就是返回值。表达式与语句位置的 `{ ... }` 一律是 Lambda（不作裸作用域块）；尾随 Lambda 的换行规则见 [2. 词法](#2-词法)。
 - 尾随 Lambda：最后一个参数是函数类型时可写在括号外，`foo(1) { ... }`，无其他参数时可省略括号。
 - **`return`（与 Kotlin 一致）**：
   - 传给 `inline` 函数的 Lambda（未标 `noinline` / `crossinline`）中，裸 `return` 退出外层函数（非局部返回）。
@@ -331,9 +335,9 @@ enum Result<T, E> {
   - 任何 Lambda 都可用 `return@label` 只退出 Lambda 自身；隐式标签是接收该 Lambda 的函数名（如 `return@forEach`），也可显式写 `label@ { ... }`。
 - **捕获**：按引用共享外层变量（与 Kotlin 一致）。非内联 Lambda 捕获且会修改的 `var` 由编译器放到堆上。循环体内声明的变量与 `for` 循环变量每轮迭代都是新绑定。
 - **struct 的 `this`**：`mutating fun` 中的 Lambda、局部函数、局部类或匿名对象捕获 `this` 编译报错；普通方法中捕获的是 `this` 的副本（与 Swift 一致）。
-- **函数引用**：`::topLevel`、`Type::method`（第一个参数为接收者）、`obj::method`（绑定接收者；struct 接收者绑定其副本）；重载由期望类型决定。`mutating fun` 不能被引用。
-- **转换为 `fun interface`**：只有 Lambda 字面量与函数引用可在期望类型为 `fun interface` 时自动转换；函数类型的变量不自动转换。
-- **相等与字符串**：闭包是引用类型，一律按引用身份判等（函数引用也不做结构相等），默认 `toString()` 为 `<lambda>@身份哈希`。
+- **函数引用**：`::topLevel`、`::localFun`、`Type::method`（第一个参数为接收者）、`obj::method`（绑定接收者；struct 接收者绑定其副本）；重载由期望类型决定。`mutating fun` 不能被引用；构造器引用（如 `::Foo`）暂不支持（留待 M4 与泛型统筹）。
+- **转换为 `fun interface`**：只有 Lambda 字面量与函数引用可在期望类型为 `fun interface` 时自动转换（含 `OnClick { ... }` / `OnClick(::fn)` SAM 构造写法）；函数类型的变量不自动转换。
+- **相等与字符串**：闭包（含 SAM 转换结果）是引用类型，一律按引用身份判等（函数引用也不做结构相等），默认 `toString()` 为 `<lambda>@身份哈希`。
 - **接收器与 DSL**：
   - 带接收器的 Lambda 内可省略 `this`。嵌套时，内层接收器优先，外层用 `this@Label` 访问；`Label` 是类型名或函数名。
   - 被同一个 `@DslMarker` 注解（`@DslMarker annotation class UiDsl`）标记的接收器类型，在嵌套 Lambda 中不能隐式访问外层的同类接收器，必须写 `this@Outer`。
@@ -361,7 +365,7 @@ enum Result<T, E> {
 ### 7.2 `panic`
 
 - **触发**：`panic(msg)`（类型为 `Nothing`）、`!!` 失败、`lateinit` 未初始化、`InlineArray` 或集合越界、整数除以 0、`as` 失败、调用栈溢出。
-- **固定文案**（双模逐字一致）：`!!` 失败为 `null assertion failed`；`as` 失败为 `cannot cast 'X' to 'Y'`（`X` 为运行期类型名，`Y` 为源码中写出的目标类型；泛型实例的运行期类型名中值类型实参照写、引用类型实参写作 `*`，如 `cannot cast 'ArrayList<*>' to 'HashMap<String, Int>'`、`cannot cast 'Box<Long>' to 'Box<Int>'`）；`lateinit` 未初始化为 `lateinit property 'x' has not been initialized`。
+- **固定文案**（双模逐字一致）：`!!` 失败为 `null assertion failed`；`as` 失败为 `cannot cast 'X' to 'Y'`（`X` 为运行期类型名，源值为 `null` 时为 `null`；`Y` 为源码中写出的目标类型；泛型实例的运行期类型名中值类型实参照写、引用类型实参写作 `*`，如 `cannot cast 'ArrayList<*>' to 'HashMap<String, Int>'`、`cannot cast 'Box<Long>' to 'Box<Int>'`）；`lateinit` 未初始化为 `lateinit property 'x' has not been initialized`。
 - **行为**：
   1. 打印源码级调用栈，并调用宿主注册的 `panic_hook`。
   2. 回卷到最近一次由宿主通过 `runtime.h` 发起的调用入口，这次调用返回 `YK_ERR_PANIC`。

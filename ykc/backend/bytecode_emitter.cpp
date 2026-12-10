@@ -82,6 +82,12 @@ YkTypeKind toRuntimeTypeKind(const TypeTable& types, TypeId id) {
         return YK_TYPE_ARRAY;
     case TypeKind::Range:
         return YK_TYPE_RANGE;
+    case TypeKind::Enum:
+        return types.get(id).isPayloadEnum ? YK_TYPE_ENUM : YK_TYPE_ENUM_TAG;
+    case TypeKind::Nullable:
+        return types.get(id).isNullableValue ? YK_TYPE_NULLABLE_VALUE : toRuntimeTypeKind(types, types.get(id).elemType);
+    case TypeKind::NullableNothing:
+        return YK_TYPE_U8;
     default:
         return YK_TYPE_UNIT;
     }
@@ -125,6 +131,12 @@ uint8_t toSubType(const TypeTable& types, TypeId id) {
     case TypeKind::InlineArray:
     case TypeKind::Range:
         return YK_STY_AGG;
+    case TypeKind::Enum:
+        return static_cast<uint8_t>(types.get(id).isPayloadEnum ? YK_STY_AGG : YK_STY_I32);
+    case TypeKind::Nullable:
+        return static_cast<uint8_t>(types.get(id).isNullableValue ? YK_STY_AGG : YK_STY_REF);
+    case TypeKind::NullableNothing:
+        return YK_STY_U8;
     default:
         return YK_STY_UNIT;
     }
@@ -575,6 +587,49 @@ std::vector<uint8_t> emitBytecode(const LirModule& mod) {
                     emitWithLine(yk_encode_insn_abc(YK_OP_CALL, 0u, dstReg, argWindowBase, static_cast<uint16_t>(inst.targetId)), line);
                     break;
                 }
+                case LirOp::IsInstance:
+                    emitWithLine(yk_encode_insn_abc(YK_OP_IS_INSTANCE, inst.immBool ? 1u : 0u, static_cast<uint16_t>(inst.dst), static_cast<uint16_t>(inst.lhs), static_cast<uint16_t>(inst.type)), line);
+                    break;
+                case LirOp::CastRef:
+                    emitWithLine(yk_encode_insn_abc(YK_OP_CAST_REF, inst.immSubKind, static_cast<uint16_t>(inst.dst), static_cast<uint16_t>(inst.lhs), static_cast<uint16_t>(inst.type)), line);
+                    break;
+                case LirOp::NullableGetHas:
+                    emitWithLine(yk_encode_insn_abc(YK_OP_NULLABLE_GET_HAS, 0u, static_cast<uint16_t>(inst.dst), static_cast<uint16_t>(inst.lhs), 0u), line);
+                    break;
+                case LirOp::NullableGetVal:
+                    emitWithLine(yk_encode_insn_abc(YK_OP_NULLABLE_GET_VAL, sub, static_cast<uint16_t>(inst.dst), static_cast<uint16_t>(inst.lhs), 0u), line);
+                    break;
+                case LirOp::NullableSetVal:
+                    emitWithLine(yk_encode_insn_abc(YK_OP_NULLABLE_SET_VAL, toSubType(mod.types, inst.srcType), static_cast<uint16_t>(inst.dst), static_cast<uint16_t>(inst.lhs), 0u), line);
+                    break;
+                case LirOp::NullableSetNull:
+                    emitWithLine(yk_encode_insn_aimm(YK_OP_NULLABLE_SET_NULL, 0u, static_cast<uint16_t>(inst.dst), 0u), line);
+                    break;
+                case LirOp::EnumGetTag:
+                    emitWithLine(yk_encode_insn_abc(YK_OP_ENUM_GET_TAG, 0u, static_cast<uint16_t>(inst.dst), static_cast<uint16_t>(inst.lhs), 0u), line);
+                    break;
+                case LirOp::EnumSetTag:
+                    emitWithLine(yk_encode_insn_aimm(YK_OP_ENUM_SET_TAG, inst.immBool ? 1u : 0u, static_cast<uint16_t>(inst.dst), static_cast<uint32_t>(inst.immU64)), line);
+                    break;
+                case LirOp::EnumFieldGet:
+                    emitWithLine(yk_encode_insn_abc(YK_OP_FIELD_GET, sub, static_cast<uint16_t>(inst.dst), static_cast<uint16_t>(inst.lhs), static_cast<uint16_t>(inst.targetId)), line);
+                    break;
+                case LirOp::EnumFieldSet:
+                    emitWithLine(yk_encode_insn_abc(YK_OP_FIELD_SET, toSubType(mod.types, inst.srcType), static_cast<uint16_t>(inst.lhs), static_cast<uint16_t>(inst.rhs), static_cast<uint16_t>(inst.targetId)), line);
+                    break;
+                case LirOp::PanicNullAssert:
+                    emitWithLine(yk_encode_insn_abc(YK_OP_PANIC_NULL_ASSERT, 0u, 0u, 0u, 0u), line);
+                    break;
+                case LirOp::PanicCastNull: {
+                    uint32_t cidx = internStr(inst.immStr);
+                    emitWithLine(yk_encode_insn_aimm(YK_OP_PANIC_CAST_NULL, 0u, 0u, cidx), line);
+                    break;
+                }
+                case LirOp::PanicLateinit: {
+                    uint32_t cidx = internStr(inst.immStr);
+                    emitWithLine(yk_encode_insn_aimm(YK_OP_PANIC_LATEINIT, 0u, 0u, cidx), line);
+                    break;
+                }
                 }
             }
 
@@ -650,6 +705,8 @@ std::vector<uint8_t> emitBytecode(const LirModule& mod) {
     writeU32(out, static_cast<uint32_t>(allTypes.size()));
     for (const auto& ti : allTypes) {
         const auto& refVec = (ti.kind == TypeKind::Class) ? ti.heapRefOffsets : ti.refOffsets;
+        uint32_t subCount = static_cast<uint32_t>(ti.subFields.size());
+        uint32_t evCount = (ti.kind == TypeKind::Enum && ti.isPayloadEnum) ? static_cast<uint32_t>(ti.enumVariants.size()) : 0u;
         writeU64(out, ti.typeHash);
         writeString(out, ti.name);
         writeU8(out, static_cast<uint8_t>(toRuntimeTypeKind(mod.types, ti.id)));
@@ -662,6 +719,10 @@ std::vector<uint8_t> emitBytecode(const LirModule& mod) {
         writeU32(out, static_cast<uint32_t>(refVec.size()));
         writeU32(out, static_cast<uint32_t>(ti.interfaceTypeHashes.size()));
         writeU32(out, static_cast<uint32_t>(ti.vtable.size()));
+        writeU32(out, ti.nullableHasOffset);
+        writeU32(out, ti.elemStride);
+        writeU32(out, subCount);
+        writeU32(out, evCount);
         for (const auto& f : ti.fields) {
             writeU32(out, f.offset);
             writeU32(out, mod.types.isValid(f.type) ? f.type : 0u);
@@ -675,6 +736,26 @@ std::vector<uint8_t> emitBytecode(const LirModule& mod) {
         for (const auto& vs : ti.vtable) {
             writeU64(out, vs.slotHash);
             writeU32(out, vs.funcId);
+        }
+        for (const auto& sf : ti.subFields) {
+            writeU32(out, sf.offset);
+            writeU32(out, sf.count);
+            writeU32(out, sf.stride);
+            writeU32(out, mod.types.isValid(sf.type) ? sf.type : 0u);
+        }
+        for (uint32_t vi = 0; vi < evCount; ++vi) {
+            const auto& ev = ti.enumVariants[vi];
+            writeU32(out, static_cast<uint32_t>(ev.refOffsets.size()));
+            writeU32(out, static_cast<uint32_t>(ev.subFields.size()));
+            for (uint32_t ro : ev.refOffsets) {
+                writeU32(out, ro);
+            }
+            for (const auto& sf : ev.subFields) {
+                writeU32(out, sf.offset);
+                writeU32(out, sf.count);
+                writeU32(out, sf.stride);
+                writeU32(out, mod.types.isValid(sf.type) ? sf.type : 0u);
+            }
         }
     }
 

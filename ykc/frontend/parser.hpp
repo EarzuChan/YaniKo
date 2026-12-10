@@ -26,6 +26,7 @@ private:
         bool isMutating = false;
         bool isOperator = false;
         bool isInfix = false;
+        bool isLateinit = false;
         std::vector<AstAnnotation> annotations;
     };
 
@@ -52,13 +53,14 @@ private:
     AstGlobalVarDecl parseGlobalVarDecl(bool isVal, DeclModifiers mods);
     AstFuncDecl parseFuncDecl(DeclModifiers mods, bool expectTrailingSep = true, bool allowAbstract = false);
     AstTypeDecl parseTypeDecl(AstTypeDeclKind kind, DeclModifiers mods, bool isFunInterface, bool isAnonymous, bool expectTrailingSep = true);
+    void parseEnumBody(AstTypeDecl& td);
     void parseTypeBody(AstTypeDecl& td);
     void parsePropertyAccessors(AstStructFieldDecl& fld);
     void parseCallArgs(std::vector<AstCallArg>& outArgs);
     std::unique_ptr<AstTrailingLambda> parseTrailingLambda();
 
     std::unique_ptr<AstStmt> parseStmt();
-    std::unique_ptr<AstStmt> parseVarOrDestructureStmt(bool isVal);
+    std::unique_ptr<AstStmt> parseVarOrDestructureStmt(bool isVal, bool isLateinit = false);
     std::unique_ptr<AstStmt> parseWhileStmt(std::string label);
     std::unique_ptr<AstStmt> parseDoWhileStmt(std::string label);
     std::unique_ptr<AstStmt> parseForStmt(std::string label);

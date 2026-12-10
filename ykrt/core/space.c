@@ -767,6 +767,25 @@ _Noreturn void yk_panic_str(YkSpace* space, const YkString* message) {
     yk_panic(space, (message != NULL) ? yk_string_data(message) : "panic");
 }
 
+_Noreturn void yk_panic_null_assertion(YkSpace* space) {
+    yk_panic(space, "null assertion failed");
+}
+
+_Noreturn void yk_panic_cast(YkSpace* space, const char* actual_type_name, const char* target_type_name) {
+    const char* actual = (actual_type_name != NULL) ? actual_type_name : "null";
+    const char* target = (target_type_name != NULL) ? target_type_name : "<type>";
+    char buf[512];
+    snprintf(buf, sizeof(buf), "cannot cast '%s' to '%s'", actual, target);
+    yk_panic(space, buf);
+}
+
+_Noreturn void yk_panic_lateinit(YkSpace* space, const char* prop_name) {
+    const char* name = (prop_name != NULL) ? prop_name : "<unknown>";
+    char buf[512];
+    snprintf(buf, sizeof(buf), "lateinit property '%s' has not been initialized", name);
+    yk_panic(space, buf);
+}
+
 _Noreturn void yk_panic(YkSpace* space, const char* message) {
     const char* msg = (message != NULL) ? message : "unknown panic";
     fprintf(stderr, "panic: %s\n", msg);

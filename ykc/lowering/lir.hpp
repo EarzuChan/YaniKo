@@ -80,7 +80,20 @@ enum class LirOp : uint8_t {
     RangeIsDown,
     RangeIsEmpty,
     Panic,
-    Call
+    Call,
+    IsInstance,
+    CastRef,
+    NullableGetHas,
+    NullableGetVal,
+    NullableSetVal,
+    NullableSetNull,
+    EnumGetTag,
+    EnumSetTag,
+    EnumFieldGet,
+    EnumFieldSet,
+    PanicNullAssert,
+    PanicCastNull,
+    PanicLateinit
 };
 
 struct LirInst {

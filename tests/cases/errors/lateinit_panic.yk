@@ -1,0 +1,8 @@
+class Book {
+    lateinit var title: String
+}
+
+fun main() {
+    val b = Book()
+    println(b.title)
+}

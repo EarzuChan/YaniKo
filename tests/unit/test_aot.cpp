@@ -255,3 +255,28 @@ fun main(): Int = callI(Foo(10))
     YK_ASSERT_CONTAINS(cSource, "YkSingletonDesc");
     assertNoReservedLeadingUnderscoreIdentifiers(cSource);
 }
+
+YK_TEST(c11_emitter_typed_roots_and_phase3_descriptors) {
+    const std::string src = R"(
+class Box(val n: Int)
+enum Node {
+    Empty,
+    Leaf(box: Box?, code: Int)
+}
+struct Holder(val arr: InlineArray<Node, 2>, val opt: Int?)
+fun test(b: AnyRef): Int {
+    val c = b as Box
+    val optNode: Node? = Node.Leaf(c, 7)
+    val h = Holder(inlineArrayOf(Node.Empty, Node.Leaf(c, 9)), 42)
+    return (h.opt ?: 0) + (when (optNode) { is Node.Leaf -> optNode.box?.n ?: 0; else -> 0 })
+}
+fun main(): Int = test(Box(3))
+)";
+    std::string cSource = compileSourceToC11(src, "p3_check", "p3_check.yk");
+    YK_ASSERT_CONTAINS(cSource, "YkTypedRoot");
+    YK_ASSERT_CONTAINS(cSource, "YkGcSubField");
+    YK_ASSERT_CONTAINS(cSource, "YkEnumVariantGcDesc");
+    YK_ASSERT_CONTAINS(cSource, "ykc_td_ref_slot");
+    YK_ASSERT_CONTAINS(cSource, "yk_check_cast");
+    assertNoReservedLeadingUnderscoreIdentifiers(cSource);
+}

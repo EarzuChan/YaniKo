@@ -89,7 +89,7 @@ static size_t align_up_sz(size_t v, size_t a) {
 }
 
 static int is_agg_type_kind(YkTypeKind kind) {
-    return kind == YK_TYPE_STRUCT || kind == YK_TYPE_ARRAY || kind == YK_TYPE_RANGE;
+    return kind == YK_TYPE_STRUCT || kind == YK_TYPE_ARRAY || kind == YK_TYPE_RANGE || kind == YK_TYPE_ENUM || kind == YK_TYPE_NULLABLE_VALUE;
 }
 
 static int validate_function(const YkVmFunction* fn, const YkVmModule* mod, char* err, size_t err_cap) {
@@ -130,13 +130,23 @@ static int validate_function(const YkVmFunction* fn, const YkVmModule* mod, char
         switch (op) {
         case YK_OP_NOP:
         case YK_OP_RET_VOID:
+        case YK_OP_PANIC_NULL_ASSERT:
             break;
         case YK_OP_CONST_IMM32:
         case YK_OP_RET:
         case YK_OP_BOUNDS_CHECK:
         case YK_OP_PANIC_STR:
+        case YK_OP_NULLABLE_SET_NULL:
+        case YK_OP_ENUM_SET_TAG:
             if (a >= fn->reg_count) {
                 snprintf(err, err_cap, "invalid bytecode: register out of range");
+                return 0;
+            }
+            break;
+        case YK_OP_PANIC_CAST_NULL:
+        case YK_OP_PANIC_LATEINIT:
+            if (u32 >= mod->const_count) {
+                snprintf(err, err_cap, "invalid bytecode: panic string const index out of range");
                 return 0;
             }
             break;
@@ -189,8 +199,19 @@ static int validate_function(const YkVmFunction* fn, const YkVmModule* mod, char
         case YK_OP_OBJ_ID_HASH:
         case YK_OP_ANY_TO_STR:
         case YK_OP_ANY_HASH:
+        case YK_OP_NULLABLE_GET_HAS:
+        case YK_OP_NULLABLE_GET_VAL:
+        case YK_OP_NULLABLE_SET_VAL:
+        case YK_OP_ENUM_GET_TAG:
             if (a >= fn->reg_count || b >= fn->reg_count) {
                 snprintf(err, err_cap, "invalid bytecode: unary/mov register out of range");
+                return 0;
+            }
+            break;
+        case YK_OP_IS_INSTANCE:
+        case YK_OP_CAST_REF:
+            if (a >= fn->reg_count || b >= fn->reg_count || c >= mod->type_count) {
+                snprintf(err, err_cap, "invalid bytecode: is/cast register or type index out of range");
                 return 0;
             }
             break;
@@ -385,6 +406,8 @@ YkVmModule* ykvm_load_module(const uint8_t* data, size_t size, char* err_buf, si
         uint32_t ro_count = 0;
         uint32_t iface_count = 0;
         uint32_t vtable_count = 0;
+        uint32_t sub_count = 0;
+        uint32_t ev_count = 0;
         if (!read_u64(&r, &te->desc.type_id) || !read_u32(&r, &tname_len)) {
             snprintf(err_buf, err_cap, "invalid bytecode: truncated type entry");
             ykvm_free_module(mod);
@@ -392,7 +415,8 @@ YkVmModule* ykvm_load_module(const uint8_t* data, size_t size, char* err_buf, si
         }
         te->owned_name = read_string(&r, tname_len);
         if (te->owned_name == NULL || !read_u8(&r, &kind) || !read_u32(&r, &te->desc.size) || !read_u32(&r, &te->desc.align) || !read_u32(&r, &te->desc.heap_size) || !read_u32(&r, &te->elem_type_idx) || !read_u32(&r, &te->array_len) ||
-            !read_u32(&r, &te->field_count) || !read_u32(&r, &ro_count) || !read_u32(&r, &iface_count) || !read_u32(&r, &vtable_count)) {
+            !read_u32(&r, &te->field_count) || !read_u32(&r, &ro_count) || !read_u32(&r, &iface_count) || !read_u32(&r, &vtable_count) || !read_u32(&r, &te->desc.nullable_has_offset) || !read_u32(&r, &te->desc.elem_stride) ||
+            !read_u32(&r, &sub_count) || !read_u32(&r, &ev_count)) {
             snprintf(err_buf, err_cap, "invalid bytecode: truncated type metadata");
             ykvm_free_module(mod);
             return NULL;
@@ -402,6 +426,9 @@ YkVmModule* ykvm_load_module(const uint8_t* data, size_t size, char* err_buf, si
         te->desc.ref_offset_count = ro_count;
         te->desc.interface_count = iface_count;
         te->desc.vtable_count = vtable_count;
+        te->desc.sub_field_count = sub_count;
+        te->desc.array_len = te->array_len;
+        te->desc.enum_variant_count = ev_count;
 
         if (te->field_count > 0) {
             if (te->field_count > 100000u) {
@@ -477,6 +504,112 @@ YkVmModule* ykvm_load_module(const uint8_t* data, size_t size, char* err_buf, si
                 }
             }
             te->desc.vtable = te->vtable;
+        }
+        if (sub_count > 0) {
+            if (sub_count > 100000u) {
+                ykvm_free_module(mod);
+                return NULL;
+            }
+            te->sub_fields = (YkGcSubField*)calloc(sub_count, sizeof(YkGcSubField));
+            te->sub_field_type_indices = (uint32_t*)calloc(sub_count, sizeof(uint32_t));
+            if (te->sub_fields == NULL || te->sub_field_type_indices == NULL) {
+                ykvm_free_module(mod);
+                return NULL;
+            }
+            for (uint32_t si = 0; si < sub_count; ++si) {
+                if (!read_u32(&r, &te->sub_fields[si].offset) || !read_u32(&r, &te->sub_fields[si].count) || !read_u32(&r, &te->sub_fields[si].stride) || !read_u32(&r, &te->sub_field_type_indices[si])) {
+                    snprintf(err_buf, err_cap, "invalid bytecode: truncated gc sub-field");
+                    ykvm_free_module(mod);
+                    return NULL;
+                }
+            }
+            te->desc.sub_fields = te->sub_fields;
+        }
+        if (ev_count > 0) {
+            if (ev_count > 100000u) {
+                ykvm_free_module(mod);
+                return NULL;
+            }
+            te->enum_variants = (YkEnumVariantGcDesc*)calloc(ev_count, sizeof(YkEnumVariantGcDesc));
+            te->enum_variant_storage = (YkVmEnumVariantStorage*)calloc(ev_count, sizeof(YkVmEnumVariantStorage));
+            if (te->enum_variants == NULL || te->enum_variant_storage == NULL) {
+                ykvm_free_module(mod);
+                return NULL;
+            }
+            for (uint32_t vi = 0; vi < ev_count; ++vi) {
+                uint32_t vro = 0;
+                uint32_t vsf = 0;
+                if (!read_u32(&r, &vro) || !read_u32(&r, &vsf) || vro > 100000u || vsf > 100000u) {
+                    snprintf(err_buf, err_cap, "invalid bytecode: bad enum variant gc metadata");
+                    ykvm_free_module(mod);
+                    return NULL;
+                }
+                te->enum_variants[vi].ref_offset_count = vro;
+                te->enum_variants[vi].sub_field_count = vsf;
+                if (vro > 0) {
+                    te->enum_variant_storage[vi].ref_offsets = (uint32_t*)calloc(vro, sizeof(uint32_t));
+                    if (te->enum_variant_storage[vi].ref_offsets == NULL) {
+                        ykvm_free_module(mod);
+                        return NULL;
+                    }
+                    for (uint32_t ri = 0; ri < vro; ++ri) {
+                        if (!read_u32(&r, &te->enum_variant_storage[vi].ref_offsets[ri])) {
+                            ykvm_free_module(mod);
+                            return NULL;
+                        }
+                    }
+                    te->enum_variants[vi].ref_offsets = te->enum_variant_storage[vi].ref_offsets;
+                }
+                if (vsf > 0) {
+                    te->enum_variant_storage[vi].sub_fields = (YkGcSubField*)calloc(vsf, sizeof(YkGcSubField));
+                    te->enum_variant_storage[vi].sub_field_type_indices = (uint32_t*)calloc(vsf, sizeof(uint32_t));
+                    if (te->enum_variant_storage[vi].sub_fields == NULL || te->enum_variant_storage[vi].sub_field_type_indices == NULL) {
+                        ykvm_free_module(mod);
+                        return NULL;
+                    }
+                    for (uint32_t si = 0; si < vsf; ++si) {
+                        if (!read_u32(&r, &te->enum_variant_storage[vi].sub_fields[si].offset) || !read_u32(&r, &te->enum_variant_storage[vi].sub_fields[si].count) || !read_u32(&r, &te->enum_variant_storage[vi].sub_fields[si].stride) ||
+                            !read_u32(&r, &te->enum_variant_storage[vi].sub_field_type_indices[si])) {
+                            ykvm_free_module(mod);
+                            return NULL;
+                        }
+                    }
+                    te->enum_variants[vi].sub_fields = te->enum_variant_storage[vi].sub_fields;
+                }
+            }
+            te->desc.enum_variants = te->enum_variants;
+        }
+    }
+
+    for (uint32_t ti = 0; ti < mod->type_count; ++ti) {
+        YkVmTypeEntry* te = &mod->types[ti];
+        if (te->elem_type_idx > 0u) {
+            if (te->elem_type_idx >= mod->type_count) {
+                snprintf(err_buf, err_cap, "invalid bytecode: elem_type_idx out of range");
+                ykvm_free_module(mod);
+                return NULL;
+            }
+            te->desc.elem_desc = &mod->types[te->elem_type_idx].desc;
+        }
+        for (uint32_t si = 0; si < te->desc.sub_field_count; ++si) {
+            uint32_t stidx = te->sub_field_type_indices[si];
+            if (stidx >= mod->type_count) {
+                snprintf(err_buf, err_cap, "invalid bytecode: sub_field type index out of range");
+                ykvm_free_module(mod);
+                return NULL;
+            }
+            te->sub_fields[si].desc = &mod->types[stidx].desc;
+        }
+        for (uint32_t vi = 0; vi < te->desc.enum_variant_count; ++vi) {
+            for (uint32_t si = 0; si < te->enum_variants[vi].sub_field_count; ++si) {
+                uint32_t stidx = te->enum_variant_storage[vi].sub_field_type_indices[si];
+                if (stidx >= mod->type_count) {
+                    snprintf(err_buf, err_cap, "invalid bytecode: enum variant sub_field type index out of range");
+                    ykvm_free_module(mod);
+                    return NULL;
+                }
+                te->enum_variant_storage[vi].sub_fields[si].desc = &mod->types[stidx].desc;
+            }
         }
     }
 
@@ -750,6 +883,17 @@ void ykvm_free_module(YkVmModule* mod) {
             free(mod->types[i].ref_offsets);
             free(mod->types[i].interface_ids);
             free(mod->types[i].vtable);
+            free(mod->types[i].sub_fields);
+            free(mod->types[i].sub_field_type_indices);
+            if (mod->types[i].enum_variant_storage != NULL) {
+                for (uint32_t vi = 0; vi < mod->types[i].desc.enum_variant_count; ++vi) {
+                    free(mod->types[i].enum_variant_storage[vi].ref_offsets);
+                    free(mod->types[i].enum_variant_storage[vi].sub_fields);
+                    free(mod->types[i].enum_variant_storage[vi].sub_field_type_indices);
+                }
+                free(mod->types[i].enum_variant_storage);
+            }
+            free(mod->types[i].enum_variants);
         }
         free(mod->types);
     }

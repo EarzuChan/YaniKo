@@ -21,6 +21,7 @@ private:
         uint32_t id = 0;
         bool isParam = false;
         bool isVal = true;
+        bool isLateinit = false;
         TypeId type = INVALID_TYPE_ID;
         bool isLocalFuncCapture = false;
     };
@@ -29,12 +30,106 @@ private:
         uint32_t id = 0;
         bool isVal = true;
         bool isConst = false;
+        bool isLateinit = false;
         AstVisibility visibility = AstVisibility::Internal;
         TypeId type = INVALID_TYPE_ID;
         bool initialized = false;
         bool checking = false;
         SourceLoc loc;
     };
+
+    struct EnumVariantMeta {
+        uint32_t ordinal = 0;
+        std::string name;
+        bool hasPayload = false;
+        SourceLoc loc;
+        std::vector<std::string> fieldNames;
+        std::vector<TypeId> fieldTypes;
+        std::vector<uint32_t> variantFieldIndices;
+        std::vector<uint32_t> physicalFieldIndices;
+    };
+
+    struct SmartCastKey {
+        enum class RootKind : uint8_t {
+            Local,
+            Global,
+            This
+        };
+        RootKind rootKind = RootKind::Local;
+        uint32_t rootId = 0;
+        std::vector<uint32_t> fieldChain;
+
+        bool operator==(const SmartCastKey& other) const {
+            return rootKind == other.rootKind && rootId == other.rootId && fieldChain == other.fieldChain;
+        }
+    };
+
+    struct SmartCastFact {
+        TypeId narrowedType = INVALID_TYPE_ID;
+        bool isNullKnown = false;
+        int32_t enumVariantOrdinal = -1;
+    };
+
+    struct SmartCastEnv {
+        std::vector<std::pair<SmartCastKey, SmartCastFact>> entries;
+
+        const SmartCastFact* find(const SmartCastKey& key) const {
+            for (const auto& entry : entries) {
+                if (entry.first == key) {
+                    return &entry.second;
+                }
+            }
+            return nullptr;
+        }
+
+        void set(const SmartCastKey& key, const SmartCastFact& fact) {
+            for (auto& entry : entries) {
+                if (entry.first == key) {
+                    entry.second = fact;
+                    return;
+                }
+            }
+            entries.push_back({key, fact});
+        }
+
+        void invalidateRoot(SmartCastKey::RootKind rootKind, uint32_t rootId) {
+            for (size_t i = 0; i < entries.size();) {
+                if (entries[i].first.rootKind == rootKind && entries[i].first.rootId == rootId) {
+                    entries.erase(entries.begin() + static_cast<ptrdiff_t>(i));
+                } else {
+                    ++i;
+                }
+            }
+        }
+    };
+
+    struct ConditionFacts {
+        SmartCastEnv whenTrue;
+        SmartCastEnv whenFalse;
+        bool guaranteedTrue = false;
+        bool guaranteedFalse = false;
+    };
+
+    bool checkNoValueCycles(TypeId startId, SourceLoc errLoc, std::vector<TypeId>& stack);
+    TypeId commonBranchType(TypeId a, TypeId b);
+    void resolveSealedHierarchy();
+    bool checkStaticTypeRelation(TypeId lhs, TypeId rhs, int32_t enumVariantOrdinal = -1) const;
+    bool isTypeSubtypeOfOrEqual(TypeId sub, TypeId sup) const;
+    bool isNullableSafeOpTarget(TypeId t) const;
+    ConditionFacts extractConditionFacts(const HirExpr* cond, const SmartCastEnv& baseEnv);
+    void applyFactToEnv(SmartCastEnv& env, const SmartCastKey& key, const SmartCastFact& fact);
+    std::unique_ptr<HirExpr> wrapWithSmartCastIfNeeded(std::unique_ptr<HirExpr> expr, const SmartCastEnv& env, int32_t* outVariantOrdinal = nullptr);
+    void collectAssignedLocalsInStmt(const AstStmt* stmt, std::vector<uint32_t>& outLocals) const;
+    void collectAssignedLocalsInExpr(const AstExpr* expr, std::vector<uint32_t>& outLocals) const;
+    bool tryBuildSmartCastKey(const HirExpr* expr, SmartCastKey& outKey, bool& outIsMutableRoot) const;
+    std::unique_ptr<HirExpr> coerceExprToType(std::unique_ptr<HirExpr> expr, TypeId targetType, SourceLoc loc, const char* contextMsg);
+    bool resolveTypeOrEnumVariant(const AstTypeName& tn, TypeId subjectType, const std::string& file, TypeId& outType, int32_t& outVariantOrd, bool& outResolvedAsVariant);
+    bool isSealedSubtreeCovered(TypeId ifaceId, const std::unordered_map<TypeId, bool>& matchedTypes) const;
+    SmartCastEnv intersectEnvs(const SmartCastEnv& a, const SmartCastEnv& b) const;
+    bool stmtContainsBreakOrContinue(const AstStmt* stmt) const;
+    bool exprContainsBreakOrContinue(const AstExpr* expr) const;
+    std::unique_ptr<HirExpr> checkMemberAccessOnExpr(const SourceLoc& loc, const std::string& name, std::unique_ptr<HirExpr> objHir);
+    std::unique_ptr<HirExpr> checkCallOnMemberExpr(const AstExpr& expr, std::unique_ptr<HirExpr> recv, const std::string& mName, const AstExpr* rawRecvAst, TypeId expectedType);
 
     struct ConstVal {
         enum class Kind : uint8_t {
@@ -91,6 +186,7 @@ private:
         bool isVal = true;
         bool isOverride = false;
         bool hasBackingField = true;
+        bool isLateinit = false;
         uint32_t physicalFieldIndex = INVALID_LIR_ID;
         TypeId type = INVALID_TYPE_ID;
         bool hasCustomGetter = false;
@@ -124,6 +220,9 @@ private:
         std::vector<std::string> propOrder;
         std::unordered_map<std::string, std::vector<uint32_t>> methodOverloads;
         std::unordered_map<std::string, TypeId> nestedTypes;
+        bool isEnum = false;
+        std::vector<EnumVariantMeta> enumVariants;
+        std::unordered_map<std::string, uint32_t> enumVariantByName;
         uint32_t equalsFuncId = INVALID_LIR_ID;
         uint32_t anyEqualsFuncId = INVALID_LIR_ID;
         uint32_t hashCodeFuncId = INVALID_LIR_ID;
@@ -160,6 +259,10 @@ private:
         std::vector<std::string> propOrder;
         std::unordered_map<std::string, TypeId> nestedTypes;
         std::vector<TypeId> sealedImplementors;
+        bool hasOpenSubInterface = false;
+        std::vector<TypeId> directSubInterfaces;
+        std::vector<TypeId> directImplementors;
+        std::vector<TypeId> transitiveSealedImplementors;
     };
 
     struct LocalFuncInfo {
@@ -195,6 +298,8 @@ private:
     };
 
     struct FuncCheckState {
+        SmartCastEnv smartCasts;
+        uint32_t syntheticLocalNextId = 1000000u;
         std::vector<std::unordered_map<std::string, LocalBinding>> scopes;
         std::vector<std::unordered_map<std::string, std::vector<uint32_t>>> localFuncScopes;
         std::vector<std::unordered_map<std::string, TypeId>> localTypeScopes;
@@ -254,7 +359,7 @@ private:
     bool isWritableLValue(const AstExpr& expr, std::string& outErrReason);
     bool isTypeVisibleAndDegradeAnon(TypeId& ioType, AstVisibility vis, const SourceLoc& loc, const std::string& file);
     bool isSameOrNestedTypeAccess(TypeId ownerType) const;
-    TypeId commonReferenceType(TypeId a, TypeId b) const;
+    TypeId commonReferenceType(TypeId a, TypeId b);
     bool exprUsesFieldKeyword(const AstExpr* expr) const;
     void collectAssignedFields(const AstExpr* expr, std::unordered_map<uint32_t, bool>& outAssigned, TypeId ownerType) const;
 

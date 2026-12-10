@@ -67,6 +67,12 @@ std::string cAggregateTag(const TypeTable& types, TypeId id) {
     if (ti.kind == TypeKind::Range) {
         return "YkR_" + std::to_string(id);
     }
+    if (ti.kind == TypeKind::Enum && ti.isPayloadEnum) {
+        return "YkE_" + sanitizeIdent(ti.mangleName) + "_" + std::to_string(id);
+    }
+    if (ti.kind == TypeKind::Nullable && ti.isNullableValue) {
+        return "YkN_" + std::to_string(id);
+    }
     return "void";
 }
 
@@ -85,6 +91,7 @@ std::string cTypeName(const TypeTable& types, TypeId id) {
     case TypeKind::NInt:
         return "int64_t";
     case TypeKind::U8:
+    case TypeKind::NullableNothing:
         return "uint8_t";
     case TypeKind::U16:
         return "uint16_t";
@@ -109,6 +116,10 @@ std::string cTypeName(const TypeTable& types, TypeId id) {
     case TypeKind::InlineArray:
     case TypeKind::Range:
         return cAggregateTag(types, id);
+    case TypeKind::Enum:
+        return ti.isPayloadEnum ? cAggregateTag(types, id) : "int32_t";
+    case TypeKind::Nullable:
+        return ti.isNullableValue ? cAggregateTag(types, id) : cTypeName(types, ti.elemType);
     case TypeKind::Unit:
     case TypeKind::Nothing:
     case TypeKind::Invalid:
@@ -173,6 +184,18 @@ void collectTopoTypes(const TypeTable& types, TypeId id, std::vector<int>& state
         order.push_back(id);
     } else if (ti.kind == TypeKind::InlineArray || ti.kind == TypeKind::Range) {
         collectTopoTypes(types, ti.elemType, state, order);
+        order.push_back(id);
+    } else if (ti.kind == TypeKind::Enum && ti.isPayloadEnum) {
+        for (const auto& ev : ti.enumVariants) {
+            for (const auto& vf : ev.fields) {
+                collectTopoTypes(types, vf.type, state, order);
+            }
+        }
+        order.push_back(id);
+    } else if (ti.kind == TypeKind::Nullable && ti.isNullableValue) {
+        if (types.get(ti.elemType).kind != TypeKind::Unit) {
+            collectTopoTypes(types, ti.elemType, state, order);
+        }
         order.push_back(id);
     }
     state[id] = 2;
@@ -398,6 +421,30 @@ C11EmitOutput emitC11(const LirModule& mod) {
                 out << "    return (uint8_t)(x <= r.start && x >= r.end && (((uint64_t)r.start - (uint64_t)x) % r.step == 0ULL));\n";
             }
             out << "}\n\n";
+        } else if (ti.kind == TypeKind::Enum && ti.isPayloadEnum) {
+            out << "typedef struct " << tag << " {\n";
+            out << "    uint32_t tag;\n";
+            out << "    union {\n";
+            for (size_t vi = 0; vi < ti.enumVariants.size(); ++vi) {
+                const auto& ev = ti.enumVariants[vi];
+                if (ev.fields.empty()) {
+                    continue;
+                }
+                out << "        struct {\n";
+                for (size_t fi = 0; fi < ev.fields.size(); ++fi) {
+                    out << "            " << cTypeName(mod.types, ev.fields[fi].type) << " f_" << fi << ";\n";
+                }
+                out << "        } v_" << vi << ";\n";
+            }
+            out << "    } u;\n";
+            out << "} " << tag << ";\n\n";
+        } else if (ti.kind == TypeKind::Nullable && ti.isNullableValue) {
+            out << "typedef struct " << tag << " {\n";
+            if (mod.types.get(ti.elemType).kind != TypeKind::Unit) {
+                out << "    " << cTypeName(mod.types, ti.elemType) << " value;\n";
+            }
+            out << "    uint8_t has;\n";
+            out << "} " << tag << ";\n\n";
         }
     }
 
@@ -452,6 +499,151 @@ C11EmitOutput emitC11(const LirModule& mod) {
     }
     out << "\n";
 
+    // 收集需要输出 YkTypeDesc 的值类型（供 Class/Global sub_fields 与 YkFrame::typed_roots 使用）
+    std::vector<bool> needsValueTd(allTypes.size(), false);
+    auto markValueTdRec = [&](auto& self, TypeId tid) -> void {
+        if (!mod.types.isValid(tid) || tid >= needsValueTd.size()) {
+            return;
+        }
+        const TypeInfo& ti = mod.types.get(tid);
+        if (mod.types.isReference(tid) || !ti.hasRefs) {
+            return;
+        }
+        if (needsValueTd[tid]) {
+            return;
+        }
+        needsValueTd[tid] = true;
+        if (ti.kind == TypeKind::InlineArray || (ti.kind == TypeKind::Nullable && ti.isNullableValue)) {
+            self(self, ti.elemType);
+        }
+        for (const auto& sf : ti.subFields) {
+            self(self, sf.type);
+        }
+        for (const auto& ev : ti.enumVariants) {
+            for (const auto& sf : ev.subFields) {
+                self(self, sf.type);
+            }
+        }
+    };
+    for (TypeId tid = 1; tid < static_cast<TypeId>(allTypes.size()); ++tid) {
+        const TypeInfo& ti = mod.types.get(tid);
+        if (ti.kind == TypeKind::Class) {
+            for (const auto& sf : ti.subFields) {
+                markValueTdRec(markValueTdRec, sf.type);
+            }
+        }
+    }
+    for (const auto& g : mod.globals) {
+        const TypeInfo& gti = mod.types.get(g.type);
+        if (gti.hasRefs && (gti.hasConditionalRefs || !gti.subFields.empty() || gti.refOffsets.empty())) {
+            markValueTdRec(markValueTdRec, g.type);
+        }
+    }
+    for (const auto& fn : mod.functions) {
+        for (const auto& loc : fn.locals) {
+            if (!mod.types.hasReferences(loc.type)) {
+                continue;
+            }
+            const TypeInfo& lti = mod.types.get(loc.type);
+            bool directRef = (mod.types.isReference(loc.type) && !loc.isMutatingThis);
+            bool plainStruct = (!lti.hasConditionalRefs && lti.subFields.empty() && !lti.refOffsets.empty());
+            if (!directRef && !plainStruct) {
+                markValueTdRec(markValueTdRec, loc.type);
+            }
+        }
+    }
+
+    auto tdRefExpr = [&](TypeId tid) -> std::string {
+        if (mod.types.isReference(tid)) {
+            return "&ykc_td_ref_slot";
+        }
+        return "&ykc_td_" + std::to_string(tid);
+    };
+
+    out << "static const YkTypeDesc ykc_td_ref_slot = { 0ULL, \"AnyRef\", YK_TYPE_ANYREF, (uint32_t)sizeof(void*), (uint32_t)_Alignof(void*), 0u, NULL, 0u, 0u, NULL, 0u, NULL, NULL, 0u, NULL, 0u, 0u, 0u, NULL, 0u, NULL };\n\n";
+
+    for (TypeId tid : topoOrder) {
+        if (!needsValueTd[tid]) {
+            continue;
+        }
+        const TypeInfo& ti = mod.types.get(tid);
+        if (!ti.refOffsets.empty()) {
+            out << "static const uint32_t ykc_val_refs_" << tid << "[] = { ";
+            for (size_t ri = 0; ri < ti.refOffsets.size(); ++ri) {
+                if (ri > 0) {
+                    out << ", ";
+                }
+                out << ti.refOffsets[ri] << "u";
+            }
+            out << " };\n";
+        }
+        if (!ti.subFields.empty()) {
+            out << "static const YkGcSubField ykc_val_subs_" << tid << "[] = {\n";
+            for (size_t si = 0; si < ti.subFields.size(); ++si) {
+                const auto& sf = ti.subFields[si];
+                out << "    { " << sf.offset << "u, " << sf.count << "u, " << sf.stride << "u, " << tdRefExpr(sf.type) << " }";
+                if (si + 1 < ti.subFields.size()) {
+                    out << ",";
+                }
+                out << "\n";
+            }
+            out << "};\n";
+        }
+        if (ti.kind == TypeKind::Enum && ti.isPayloadEnum && !ti.enumVariants.empty()) {
+            for (size_t vi = 0; vi < ti.enumVariants.size(); ++vi) {
+                const auto& ev = ti.enumVariants[vi];
+                if (!ev.refOffsets.empty()) {
+                    out << "static const uint32_t ykc_ev_refs_" << tid << "_" << vi << "[] = { ";
+                    for (size_t ri = 0; ri < ev.refOffsets.size(); ++ri) {
+                        if (ri > 0) {
+                            out << ", ";
+                        }
+                        out << ev.refOffsets[ri] << "u";
+                    }
+                    out << " };\n";
+                }
+                if (!ev.subFields.empty()) {
+                    out << "static const YkGcSubField ykc_ev_subs_" << tid << "_" << vi << "[] = {\n";
+                    for (size_t si = 0; si < ev.subFields.size(); ++si) {
+                        const auto& sf = ev.subFields[si];
+                        out << "    { " << sf.offset << "u, " << sf.count << "u, " << sf.stride << "u, " << tdRefExpr(sf.type) << " }";
+                        if (si + 1 < ev.subFields.size()) {
+                            out << ",";
+                        }
+                        out << "\n";
+                    }
+                    out << "};\n";
+                }
+            }
+            out << "static const YkEnumVariantGcDesc ykc_ev_tbl_" << tid << "[] = {\n";
+            for (size_t vi = 0; vi < ti.enumVariants.size(); ++vi) {
+                const auto& ev = ti.enumVariants[vi];
+                out << "    { " << ev.refOffsets.size() << "u, " << (!ev.refOffsets.empty() ? ("ykc_ev_refs_" + std::to_string(tid) + "_" + std::to_string(vi)) : "NULL") << ", " << ev.subFields.size() << "u, "
+                    << (!ev.subFields.empty() ? ("ykc_ev_subs_" + std::to_string(tid) + "_" + std::to_string(vi)) : "NULL") << " }";
+                if (vi + 1 < ti.enumVariants.size()) {
+                    out << ",";
+                }
+                out << "\n";
+            }
+            out << "};\n";
+        }
+        const char* rtKind = "YK_TYPE_STRUCT";
+        if (ti.kind == TypeKind::InlineArray) {
+            rtKind = "YK_TYPE_ARRAY";
+        } else if (ti.kind == TypeKind::Nullable && ti.isNullableValue) {
+            rtKind = "YK_TYPE_NULLABLE_VALUE";
+        } else if (ti.kind == TypeKind::Enum && ti.isPayloadEnum) {
+            rtKind = "YK_TYPE_ENUM";
+        }
+        std::string elemTdExpr = (mod.types.isValid(ti.elemType) && (ti.kind == TypeKind::InlineArray || (ti.kind == TypeKind::Nullable && ti.isNullableValue))) ? tdRefExpr(ti.elemType) : "NULL";
+        out << "static const YkTypeDesc ykc_td_" << tid << " = { "
+            << "0x" << std::hex << ti.typeHash << std::dec << "ULL, "
+            << "\"" << escapeCString(ti.name) << "\", " << rtKind << ", " << ti.size << "u, " << ti.align << "u, " << ti.refOffsets.size() << "u, " << (!ti.refOffsets.empty() ? ("ykc_val_refs_" + std::to_string(tid)) : "NULL") << ", "
+            << "0u, 0u, NULL, 0u, NULL, NULL, " << ti.subFields.size() << "u, " << (!ti.subFields.empty() ? ("ykc_val_subs_" + std::to_string(tid)) : "NULL") << ", " << ti.nullableHasOffset << "u, " << ti.elemStride << "u, " << ti.arrayLen
+            << "u, " << elemTdExpr << ", " << (ti.kind == TypeKind::Enum && ti.isPayloadEnum ? ti.enumVariants.size() : 0u) << "u, "
+            << (ti.kind == TypeKind::Enum && ti.isPayloadEnum && !ti.enumVariants.empty() ? ("ykc_ev_tbl_" + std::to_string(tid)) : "NULL") << " };\n\n";
+    }
+
     // 为所有引用类输出 YkTypeDesc（含虚表包装前置声明）
     for (TypeId tid = 1; tid < static_cast<TypeId>(allTypes.size()); ++tid) {
         const TypeInfo& ti = mod.types.get(tid);
@@ -471,6 +663,18 @@ C11EmitOutput emitC11(const LirModule& mod) {
                 out << ti.heapRefOffsets[ri] << "u";
             }
             out << " };\n";
+        }
+        if (!ti.subFields.empty()) {
+            out << "static const YkGcSubField ykc_cls_subs_" << tid << "[] = {\n";
+            for (size_t si = 0; si < ti.subFields.size(); ++si) {
+                const auto& sf = ti.subFields[si];
+                out << "    { " << sf.offset << "u, " << sf.count << "u, " << sf.stride << "u, " << tdRefExpr(sf.type) << " }";
+                if (si + 1 < ti.subFields.size()) {
+                    out << ",";
+                }
+                out << "\n";
+            }
+            out << "};\n";
         }
         if (!ti.interfaceTypeHashes.empty()) {
             out << "static const uint64_t ykc_cls_ifaces_" << tid << "[] = { ";
@@ -501,7 +705,8 @@ C11EmitOutput emitC11(const LirModule& mod) {
             << "(uint32_t)_Alignof(void*), " << ti.heapRefOffsets.size() << "u, " << (!ti.heapRefOffsets.empty() ? ("ykc_cls_refs_" + std::to_string(tid)) : "NULL") << ", "
             << "(uint32_t)sizeof(" << ctag << "), " << ti.interfaceTypeHashes.size() << "u, " << (!ti.interfaceTypeHashes.empty() ? ("ykc_cls_ifaces_" + std::to_string(tid)) : "NULL") << ", " << ti.vtable.size() << "u, "
             << (!ti.vtable.empty() ? ("ykc_cls_vt_" + std::to_string(tid)) : "NULL") << ", "
-            << "NULL };\n\n";
+            << "NULL, " << ti.subFields.size() << "u, " << (!ti.subFields.empty() ? ("ykc_cls_subs_" + std::to_string(tid)) : "NULL") << ", "
+            << "0u, 0u, 0u, NULL, 0u, NULL };\n\n";
     }
 
     // 生成每个函数体
@@ -565,7 +770,13 @@ C11EmitOutput emitC11(const LirModule& mod) {
             bool isMutatingThis = false;
             std::vector<uint32_t> refOffsets;
         };
+        struct TypedRootLocal {
+            uint32_t localId = 0;
+            TypeId type = INVALID_TYPE_ID;
+            bool isMutatingThis = false;
+        };
         std::vector<LocalRootInfo> rootLocals;
+        std::vector<TypedRootLocal> typedRootLocals;
         uint32_t totalRootSlots = 0;
         size_t estimatedFrameBytes = 0;
         for (const auto& loc : fn.locals) {
@@ -579,12 +790,14 @@ C11EmitOutput emitC11(const LirModule& mod) {
             if (mod.types.isReference(loc.type) && !loc.isMutatingThis) {
                 rootLocals.push_back(LocalRootInfo{loc.id, totalRootSlots, true, false, {}});
                 totalRootSlots += 1u;
-            } else if (!lti.refOffsets.empty()) {
+            } else if (!lti.hasConditionalRefs && lti.subFields.empty() && !lti.refOffsets.empty()) {
                 rootLocals.push_back(LocalRootInfo{loc.id, totalRootSlots, false, loc.isMutatingThis, lti.refOffsets});
                 totalRootSlots += static_cast<uint32_t>(lti.refOffsets.size());
+            } else {
+                typedRootLocals.push_back(TypedRootLocal{loc.id, loc.type, loc.isMutatingThis});
             }
         }
-        estimatedFrameBytes += static_cast<size_t>(totalRootSlots) * sizeof(void*);
+        estimatedFrameBytes += static_cast<size_t>(totalRootSlots) * sizeof(void*) + typedRootLocals.size() * 16u;
 
         constexpr size_t largeFrameThresholdBytes = 32u * 1024u;
         bool isLargeFrame = (estimatedFrameBytes > largeFrameThresholdBytes);
@@ -598,7 +811,7 @@ C11EmitOutput emitC11(const LirModule& mod) {
             out << "static inline " << cTypeName(mod.types, fn.returnType) << " " << sym;
             emitParamSig(out);
             out << " {\n";
-            out << "    YkFrame ykc_shell_frame = { NULL, &" << fiSym << ", " << static_cast<int32_t>(fn.declLine > 0 ? fn.declLine : 1u) << ", 0u, NULL };\n";
+            out << "    YkFrame ykc_shell_frame = { NULL, &" << fiSym << ", " << static_cast<int32_t>(fn.declLine > 0 ? fn.declLine : 1u) << ", 0u, NULL, 0u, NULL };\n";
             out << "    yk_frame_push(ykc_sp, &ykc_shell_frame);\n";
             out << "    yk_check_stack_margin(ykc_sp, " << (estimatedFrameBytes + 4096u) << "u);\n";
             out << "    yk_frame_pop(ykc_sp, &ykc_shell_frame);\n";
@@ -620,12 +833,46 @@ C11EmitOutput emitC11(const LirModule& mod) {
             out << "    (void)ykc_l" << pi << ";\n";
         }
 
+        auto localPtrExpr = [&](uint32_t id) -> std::string {
+            if (id < fn.locals.size() && fn.locals[id].isMutatingThis) {
+                return "ykc_l" + std::to_string(id);
+            }
+            return "(&ykc_l" + std::to_string(id) + ")";
+        };
+
+        // 声明非参数局部变量（必须在登记 typed_roots 之前声明，以便在帧入链前取址）
+        for (size_t li = fn.paramTypes.size(); li < fn.locals.size(); ++li) {
+            const auto& loc = fn.locals[li];
+            if (!isValueStorageType(mod.types, loc.type)) {
+                continue;
+            }
+            if (mod.types.isReference(loc.type)) {
+                out << "    " << cTypeName(mod.types, loc.type) << " ykc_l" << loc.id << " = NULL;\n";
+            } else if (mod.types.isAggregate(loc.type)) {
+                out << "    " << cTypeName(mod.types, loc.type) << " ykc_l" << loc.id << " = {0};\n";
+            } else {
+                out << "    " << cTypeName(mod.types, loc.type) << " ykc_l" << loc.id << " = 0;\n";
+            }
+            out << "    (void)ykc_l" << loc.id << ";\n";
+        }
+
         if (totalRootSlots > 0) {
             out << "    void* ykc_roots[" << totalRootSlots << "] = { NULL };\n";
-            out << "    YkFrame ykc_frame = { NULL, &" << fiSym << ", " << static_cast<int32_t>(fn.declLine > 0 ? fn.declLine : 1u) << ", " << totalRootSlots << "u, ykc_roots };\n";
-        } else {
-            out << "    YkFrame ykc_frame = { NULL, &" << fiSym << ", " << static_cast<int32_t>(fn.declLine > 0 ? fn.declLine : 1u) << ", 0u, NULL };\n";
         }
+        if (!typedRootLocals.empty()) {
+            out << "    YkTypedRoot ykc_troots[" << typedRootLocals.size() << "] = {\n";
+            for (size_t ti = 0; ti < typedRootLocals.size(); ++ti) {
+                const auto& tr = typedRootLocals[ti];
+                out << "        { (void*)" << localPtrExpr(tr.localId) << ", " << tdRefExpr(tr.type) << " }";
+                if (ti + 1 < typedRootLocals.size()) {
+                    out << ",";
+                }
+                out << "\n";
+            }
+            out << "    };\n";
+        }
+        out << "    YkFrame ykc_frame = { NULL, &" << fiSym << ", " << static_cast<int32_t>(fn.declLine > 0 ? fn.declLine : 1u) << ", " << totalRootSlots << "u, " << (totalRootSlots > 0 ? "ykc_roots" : "NULL") << ", "
+            << typedRootLocals.size() << "u, " << (!typedRootLocals.empty() ? "ykc_troots" : "NULL") << " };\n";
         out << "    yk_frame_push(ykc_sp, &ykc_frame);\n";
 
         auto emitSyncRoots = [&]() {
@@ -660,22 +907,6 @@ C11EmitOutput emitC11(const LirModule& mod) {
             out << "    YkGlobals_" << sanitizeIdent(mod.moduleName) << "* ykc_g = (YkGlobals_" << sanitizeIdent(mod.moduleName) << "*)yk_space_module_globals(ykc_sp, ykc_mod_slot);\n";
         }
 
-        // 声明非参数局部变量
-        for (size_t li = fn.paramTypes.size(); li < fn.locals.size(); ++li) {
-            const auto& loc = fn.locals[li];
-            if (!isValueStorageType(mod.types, loc.type)) {
-                continue;
-            }
-            TypeKind tk = mod.types.get(loc.type).kind;
-            if (mod.types.isReference(loc.type)) {
-                out << "    " << cTypeName(mod.types, loc.type) << " ykc_l" << loc.id << " = NULL;\n";
-            } else if (tk == TypeKind::Struct || tk == TypeKind::InlineArray || tk == TypeKind::Range) {
-                out << "    " << cTypeName(mod.types, loc.type) << " ykc_l" << loc.id << " = {0};\n";
-            } else {
-                out << "    " << cTypeName(mod.types, loc.type) << " ykc_l" << loc.id << " = 0;\n";
-            }
-            out << "    (void)ykc_l" << loc.id << ";\n";
-        }
         if (totalRootSlots > 0) {
             emitSyncRoots();
         }
@@ -699,12 +930,6 @@ C11EmitOutput emitC11(const LirModule& mod) {
                 return "(*ykc_l" + std::to_string(id) + ")";
             }
             return "ykc_l" + std::to_string(id);
-        };
-        auto localPtrExpr = [&](uint32_t id) -> std::string {
-            if (id < fn.locals.size() && fn.locals[id].isMutatingThis) {
-                return "ykc_l" + std::to_string(id);
-            }
-            return "(&ykc_l" + std::to_string(id) + ")";
         };
 
         for (const auto& bb : fn.blocks) {
@@ -750,6 +975,8 @@ C11EmitOutput emitC11(const LirModule& mod) {
                             emitSyncRoots();
                         }
                         out << "    ykc_l" << inst.dst << " = yk_string_new(ykc_sp, \"\", 0u);\n";
+                    } else if (mod.types.isReference(inst.type)) {
+                        out << "    ykc_l" << inst.dst << " = NULL;\n";
                     } else if (mod.types.isAggregate(inst.type)) {
                         out << "    memset(&ykc_l" << inst.dst << ", 0, sizeof(ykc_l" << inst.dst << "));\n";
                     } else {
@@ -1137,6 +1364,80 @@ C11EmitOutput emitC11(const LirModule& mod) {
                     out << ");\n";
                     break;
                 }
+                case LirOp::IsInstance: {
+                    uint64_t tidHash = mod.types.get(inst.type).typeHash;
+                    if (inst.immBool) {
+                        out << "    ykc_l" << inst.dst << " = (uint8_t)(" << localValExpr(inst.lhs) << " == NULL || yk_is_instance((const void*)" << localValExpr(inst.lhs) << ", 0x" << std::hex << tidHash << std::dec << "ULL) != 0);\n";
+                    } else {
+                        out << "    ykc_l" << inst.dst << " = (uint8_t)(yk_is_instance((const void*)" << localValExpr(inst.lhs) << ", 0x" << std::hex << tidHash << std::dec << "ULL) != 0);\n";
+                    }
+                    break;
+                }
+                case LirOp::CastRef: {
+                    const TypeInfo& targetInfo = mod.types.get(inst.type);
+                    std::string dstC = cTypeName(mod.types, inst.type);
+                    if (inst.immSubKind == 2u) {
+                        out << "    ykc_l" << inst.dst << " = (" << dstC << ")(yk_is_instance((const void*)" << localValExpr(inst.lhs) << ", 0x" << std::hex << targetInfo.typeHash << std::dec << "ULL) ? (void*)" << localValExpr(inst.lhs)
+                            << " : NULL);\n";
+                    } else {
+                        out << "    ykc_frame.line = " << static_cast<int32_t>(useLine) << ";\n";
+                        const char* fnName = (inst.immSubKind == 1u) ? "yk_check_cast_nullable" : "yk_check_cast";
+                        out << "    ykc_l" << inst.dst << " = (" << dstC << ")" << fnName << "(ykc_sp, (void*)" << localValExpr(inst.lhs) << ", 0x" << std::hex << targetInfo.typeHash << std::dec << "ULL, \""
+                            << escapeCString(targetInfo.name) << "\");\n";
+                    }
+                    break;
+                }
+                case LirOp::NullableGetHas:
+                    out << "    ykc_l" << inst.dst << " = " << localPtrExpr(inst.lhs) << "->has;\n";
+                    break;
+                case LirOp::NullableGetVal:
+                    if (isValueStorageType(mod.types, inst.type)) {
+                        out << "    ykc_l" << inst.dst << " = " << localPtrExpr(inst.lhs) << "->value;\n";
+                    }
+                    break;
+                case LirOp::NullableSetVal:
+                    out << "    memset(" << localPtrExpr(inst.dst) << ", 0, sizeof(*" << localPtrExpr(inst.dst) << "));\n";
+                    if (isValueStorageType(mod.types, inst.srcType)) {
+                        out << "    " << localPtrExpr(inst.dst) << "->value = " << localValExpr(inst.lhs) << ";\n";
+                    }
+                    out << "    " << localPtrExpr(inst.dst) << "->has = 1u;\n";
+                    break;
+                case LirOp::NullableSetNull:
+                    out << "    memset(" << localPtrExpr(inst.dst) << ", 0, sizeof(*" << localPtrExpr(inst.dst) << "));\n";
+                    break;
+                case LirOp::EnumGetTag:
+                    out << "    ykc_l" << inst.dst << " = (int32_t)" << localPtrExpr(inst.lhs) << "->tag;\n";
+                    break;
+                case LirOp::EnumSetTag:
+                    if (inst.immBool) {
+                        out << "    memset(" << localPtrExpr(inst.dst) << ", 0, sizeof(*" << localPtrExpr(inst.dst) << "));\n";
+                    }
+                    out << "    " << localPtrExpr(inst.dst) << "->tag = " << static_cast<uint32_t>(inst.immU64) << "u;\n";
+                    break;
+                case LirOp::EnumFieldGet: {
+                    uint32_t vi = static_cast<uint32_t>(inst.immU64 >> 32u);
+                    uint32_t efi = static_cast<uint32_t>(inst.immU64 & 0xFFFFFFFFu);
+                    out << "    ykc_l" << inst.dst << " = " << localPtrExpr(inst.lhs) << "->u.v_" << vi << ".f_" << efi << ";\n";
+                    break;
+                }
+                case LirOp::EnumFieldSet: {
+                    uint32_t vi = static_cast<uint32_t>(inst.immU64 >> 32u);
+                    uint32_t efi = static_cast<uint32_t>(inst.immU64 & 0xFFFFFFFFu);
+                    out << "    " << localPtrExpr(inst.lhs) << "->u.v_" << vi << ".f_" << efi << " = " << localValExpr(inst.rhs) << ";\n";
+                    break;
+                }
+                case LirOp::PanicNullAssert:
+                    out << "    ykc_frame.line = " << static_cast<int32_t>(useLine) << ";\n";
+                    out << "    yk_panic_null_assertion(ykc_sp);\n";
+                    break;
+                case LirOp::PanicCastNull:
+                    out << "    ykc_frame.line = " << static_cast<int32_t>(useLine) << ";\n";
+                    out << "    yk_panic_cast(ykc_sp, \"null\", \"" << escapeCString(inst.immStr) << "\");\n";
+                    break;
+                case LirOp::PanicLateinit:
+                    out << "    ykc_frame.line = " << static_cast<int32_t>(useLine) << ";\n";
+                    out << "    yk_panic_lateinit(ykc_sp, \"" << escapeCString(inst.immStr) << "\");\n";
+                    break;
                 }
             }
 
@@ -1270,13 +1571,19 @@ C11EmitOutput emitC11(const LirModule& mod) {
     }
 
     std::vector<std::string> globalRefOffsetExprs;
+    std::vector<std::string> globalSubFieldExprs;
     std::string globalStructTag = "YkGlobals_" + sanitizeIdent(mod.moduleName);
     for (const auto& g : mod.globals) {
         const TypeInfo& gti = mod.types.get(g.type);
-        if (gti.hasRefs) {
+        if (!gti.hasRefs) {
+            continue;
+        }
+        if (!gti.hasConditionalRefs && gti.subFields.empty() && !gti.refOffsets.empty()) {
             for (uint32_t ro : gti.refOffsets) {
                 globalRefOffsetExprs.push_back("(uint32_t)(offsetof(" + globalStructTag + ", g_" + std::to_string(g.id) + ") + " + std::to_string(ro) + "u)");
             }
+        } else {
+            globalSubFieldExprs.push_back("{ (uint32_t)offsetof(" + globalStructTag + ", g_" + std::to_string(g.id) + "), 1u, 0u, " + tdRefExpr(g.type) + " }");
         }
     }
     if (!globalRefOffsetExprs.empty()) {
@@ -1288,6 +1595,17 @@ C11EmitOutput emitC11(const LirModule& mod) {
             out << globalRefOffsetExprs[i];
         }
         out << "\n};\n\n";
+    }
+    if (!globalSubFieldExprs.empty()) {
+        out << "static const YkGcSubField ykc_global_sub_fields[] = {\n";
+        for (size_t i = 0; i < globalSubFieldExprs.size(); ++i) {
+            out << "    " << globalSubFieldExprs[i];
+            if (i + 1 < globalSubFieldExprs.size()) {
+                out << ",";
+            }
+            out << "\n";
+        }
+        out << "};\n\n";
     }
 
     // 输出虚表包装函数体与单例初始化包装函数体
@@ -1363,7 +1681,9 @@ C11EmitOutput emitC11(const LirModule& mod) {
     out << "    " << nativeNames.size() << "u,\n";
     out << "    " << (!nativeNames.empty() ? "ykc_native_names" : "NULL") << ",\n";
     out << "    " << mod.singletons.size() << "u,\n";
-    out << "    " << (!mod.singletons.empty() ? "ykc_singletons" : "NULL") << "\n";
+    out << "    " << (!mod.singletons.empty() ? "ykc_singletons" : "NULL") << ",\n";
+    out << "    " << globalSubFieldExprs.size() << "u,\n";
+    out << "    " << (!globalSubFieldExprs.empty() ? "ykc_global_sub_fields" : "NULL") << "\n";
     out << "};\n";
 
     result.cSource = out.str();

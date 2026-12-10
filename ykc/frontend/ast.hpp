@@ -38,6 +38,7 @@ enum class BinaryOp : uint8_t {
     Infix,
     In,
     NotIn,
+    Elvis,
     Lt,
     Le,
     Gt,
@@ -64,6 +65,7 @@ struct AstTypeName {
     std::string name;
     std::vector<AstTypeName> typeArgs;
     std::shared_ptr<AstExpr> arrayLenExpr;
+    bool isNullable = false;
 };
 
 struct AstCallArg {
@@ -89,11 +91,14 @@ struct AstWhenCondition {
     enum class Kind : uint8_t {
         Expr,
         InRange,
-        NotInRange
+        NotInRange,
+        IsType,
+        NotIsType
     };
     Kind kind = Kind::Expr;
     SourceLoc loc;
     std::unique_ptr<AstExpr> expr;
+    AstTypeName typeAnnot;
 };
 
 struct AstWhenEntry {
@@ -118,13 +123,19 @@ struct AstExpr {
         BoolLit,
         CharLit,
         StringLit,
+        NullLit,
         StringTemplate,
         This,
         Ident,
         MemberAccess,
+        SafeMemberAccess,
         IndexAccess,
         Unary,
         Binary,
+        TypeCheck,
+        TypeCast,
+        NullAssert,
+        Propagate,
         Call,
         If,
         When,
@@ -169,11 +180,14 @@ struct AstExpr {
     UnaryOp unaryOp = UnaryOp::Plus;
     std::unique_ptr<AstExpr> operand;
 
-    // Binary
+    // Binary / TypeCheck / TypeCast
     BinaryOp binaryOp = BinaryOp::Add;
     std::string infixName;
     std::unique_ptr<AstExpr> lhs;
     std::unique_ptr<AstExpr> rhs;
+    bool isNegatedCheck = false;
+    bool isSafeCast = false;
+    AstTypeName targetType;
 
     // Call
     std::unique_ptr<AstExpr> callee;
@@ -225,6 +239,7 @@ struct AstStmt {
 
     // VarDecl / DestructureDecl
     bool isVal = true;
+    bool isLateinit = false;
     std::string varName;
     bool hasTypeAnnot = false;
     AstTypeName typeAnnot;
@@ -288,6 +303,7 @@ struct AstGlobalVarDecl {
     AstVisibility visibility = AstVisibility::Internal;
     bool isVal = true;
     bool isConst = false;
+    bool isLateinit = false;
     std::vector<AstAnnotation> annotations;
     std::string name;
     bool hasTypeAnnot = false;
@@ -328,6 +344,7 @@ struct AstStructFieldDecl {
     AstVisibility visibility = AstVisibility::Internal;
     bool isVal = true;
     bool isOverride = false;
+    bool isLateinit = false;
     std::vector<AstAnnotation> annotations;
     std::string name;
     bool hasTypeAnnot = false;
@@ -337,12 +354,20 @@ struct AstStructFieldDecl {
     AstPropertyAccessor setter;
 };
 
+struct AstEnumVariantDecl {
+    SourceLoc loc;
+    std::string name;
+    bool hasParens = false;
+    std::vector<AstParam> params;
+};
+
 enum class AstTypeDeclKind : uint8_t {
     Struct = 0,
     Class,
     Object,
     Companion,
-    Interface
+    Interface,
+    Enum
 };
 
 struct AstTypeDecl {
@@ -362,6 +387,7 @@ struct AstTypeDecl {
     std::vector<std::unique_ptr<AstExpr>> initBlocks;
     std::vector<AstStructMemberItem> initOrder;
     std::vector<AstSecondaryCtor> secondaryCtors;
+    std::vector<AstEnumVariantDecl> enumVariants;
     std::vector<AstFuncDecl> methods;
     std::unique_ptr<AstTypeDecl> companion;
     std::vector<std::unique_ptr<AstTypeDecl>> nestedTypes;

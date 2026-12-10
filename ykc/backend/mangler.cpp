@@ -75,6 +75,12 @@ std::string encodeType(TypeId id, const TypeTable& types) {
         return "A" + std::to_string(ti.arrayLen) + "_" + encodeType(ti.elemType, types);
     case TypeKind::Range:
         return "R" + encodeType(ti.elemType, types);
+    case TypeKind::Enum:
+        return "E" + encodeSegment(ti.mangleName) + "_";
+    case TypeKind::Nullable:
+        return "Q" + encodeType(ti.elemType, types);
+    case TypeKind::NullableNothing:
+        return "q";
     case TypeKind::Invalid:
         return "e";
     }
