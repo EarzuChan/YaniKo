@@ -36,6 +36,14 @@ int runYknBytesInSpace(std::vector<uint8_t> bytes, const std::string& searchDirU
         yk_space_add_external_search_dir(space, searchDirUtf8.c_str());
     }
 
+#ifdef YK_STD_YKN_PATH
+    if (yk_space_load_module_file(space, YK_STD_YKN_PATH, nullptr, 0u) != YK_OK) {
+        std::cerr << "error: failed to preload std native module: " << yk_space_last_error(space) << "\n";
+        yk_space_destroy(space);
+        return EXIT_HOST_USAGE;
+    }
+#endif
+
     char modName[256] = {0};
     YkStatus st = yk_space_load_module(space, bytes.data(), bytes.size(), modName, sizeof(modName));
     // 装载返回后立即清空源缓冲区，确保自装载映像不依赖调用方缓冲区生命周期

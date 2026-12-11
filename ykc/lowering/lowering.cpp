@@ -148,6 +148,8 @@ const char* opName(LirOp op) {
         return "panic";
     case LirOp::Call:
         return "call";
+    case LirOp::CallImport:
+        return "call.import";
     case LirOp::IsInstance:
         return "is.instance";
     case LirOp::CastRef:
@@ -1947,9 +1949,10 @@ uint32_t Lowering::lowerEquals(uint32_t lhsLocal, uint32_t rhsLocal, TypeId type
         return dst;
     }
     if (tk == TypeKind::Struct || tk == TypeKind::Class || tk == TypeKind::Enum) {
-        std::string eqName = m_hir->types.get(type).mangleName + ".equals";
+        TypeId canonType = m_hir->types.canonicalOf(type);
+        std::string eqName = m_hir->types.get(canonType).mangleName + ".equals";
         for (const auto& hf : m_hir->functions) {
-            if ((hf.isStructMethod || hf.isClassMethod) && hf.ownerStructType == type && hf.name == eqName && hf.params.size() == 2) {
+            if ((hf.isStructMethod || hf.isClassMethod) && hf.ownerStructType == canonType && hf.name == eqName && hf.params.size() == 2) {
                 LirInst call;
                 call.op = LirOp::Call;
                 call.loc = loc;
@@ -2079,9 +2082,10 @@ uint32_t Lowering::lowerHashCode(uint32_t valLocal, TypeId type, const SourceLoc
         return dst;
     }
     if (tk == TypeKind::Struct || tk == TypeKind::Class || tk == TypeKind::Enum) {
-        std::string hName = m_hir->types.get(type).mangleName + ".hashCode";
+        TypeId canonType = m_hir->types.canonicalOf(type);
+        std::string hName = m_hir->types.get(canonType).mangleName + ".hashCode";
         for (const auto& hf : m_hir->functions) {
-            if ((hf.isStructMethod || hf.isClassMethod) && hf.ownerStructType == type && hf.name == hName && hf.params.size() == 1) {
+            if ((hf.isStructMethod || hf.isClassMethod) && hf.ownerStructType == canonType && hf.name == hName && hf.params.size() == 1) {
                 LirInst call;
                 call.op = LirOp::Call;
                 call.loc = loc;
@@ -2206,9 +2210,10 @@ uint32_t Lowering::lowerToString(uint32_t valLocal, TypeId type, const SourceLoc
         return dst;
     }
     if (tk == TypeKind::Struct || tk == TypeKind::Class || tk == TypeKind::Enum) {
-        std::string tsName = m_hir->types.get(type).mangleName + ".toString";
+        TypeId canonType = m_hir->types.canonicalOf(type);
+        std::string tsName = m_hir->types.get(canonType).mangleName + ".toString";
         for (const auto& hf : m_hir->functions) {
-            if ((hf.isStructMethod || hf.isClassMethod) && hf.ownerStructType == type && hf.name == tsName && hf.params.size() == 1) {
+            if ((hf.isStructMethod || hf.isClassMethod) && hf.ownerStructType == canonType && hf.name == tsName && hf.params.size() == 1) {
                 LirInst call;
                 call.op = LirOp::Call;
                 call.loc = loc;
@@ -4566,9 +4571,18 @@ LirModule Lowering::lower(const HirModule& hir) {
         lf.isStructMethod = hf.isStructMethod || hf.isClassMethod;
         lf.isCtor = (hf.name.find(".<") != std::string::npos);
         lf.isClosureEntry = hf.isClosureEntry;
+        lf.isExported = hf.isExported;
+        lf.isImported = hf.isImported;
+        lf.exportSymbolKey = hf.exportSymbolKey;
+        lf.importModule = hf.importModule;
+        lf.sigHash = hf.sigHash;
+        if (hf.isImported) {
+            lf.importIndex = static_cast<uint32_t>(mod.imports.size());
+            mod.imports.push_back(LirImportFunc{lf.importIndex, lf.id, hf.importModule, hf.exportSymbolKey, hf.sigHash});
+        }
         lf.firstParamIsMutatingRef = hf.isMutating;
         lf.declLine = hf.loc.line;
-        if (hf.name == "main" && hf.params.empty() && !hf.isStructMethod && !hf.isClassMethod && !hf.isPrelude && !hf.isNative && !hf.isExternal) {
+        if (hf.name == "main" && hf.params.empty() && !hf.isStructMethod && !hf.isClassMethod && !hf.isPrelude && !hf.isNative && !hf.isExternal && !hf.isImported) {
             mod.mainFuncIndex = static_cast<int32_t>(lf.id);
         }
 
@@ -4590,7 +4604,7 @@ LirModule Lowering::lower(const HirModule& hir) {
             m_hirLocalMap[hf.params[pi].id] = lid;
         }
 
-        if (!hf.isNative && !hf.isExternal) {
+        if (!hf.isNative && !hf.isExternal && !hf.isImported) {
             uint32_t entryBB = newBlock("entry");
             switchToBlock(entryBB);
 
@@ -4655,6 +4669,34 @@ LirModule Lowering::lower(const HirModule& hir) {
             mod.functions.push_back(std::move(lifted));
         }
         m_liftedFuncs.clear();
+    }
+
+    mod.requiredDepModules = hir.requiredDepModules;
+    for (const auto& c : hir.exportedTypeContracts) {
+        mod.exportedTypeContracts.push_back(LirContractEntry{c.moduleName, c.key, c.hash});
+    }
+    for (const auto& c : hir.importedTypeContracts) {
+        mod.importedTypeContracts.push_back(LirContractEntry{c.moduleName, c.key, c.hash});
+    }
+    for (const auto& c : hir.exportedBodyContracts) {
+        mod.exportedBodyContracts.push_back(LirContractEntry{c.moduleName, c.key, c.hash});
+    }
+    for (const auto& c : hir.importedBodyContracts) {
+        mod.importedBodyContracts.push_back(LirContractEntry{c.moduleName, c.key, c.hash});
+    }
+
+    // 将指向导入函数的 LirOp::Call 统一改写为 LirOp::CallImport
+    if (!mod.imports.empty()) {
+        for (auto& fn : mod.functions) {
+            for (auto& bb : fn.blocks) {
+                for (auto& inst : bb.insts) {
+                    if (inst.op == LirOp::Call && inst.targetId < mod.functions.size() && mod.functions[inst.targetId].isImported) {
+                        inst.op = LirOp::CallImport;
+                        inst.targetId = mod.functions[inst.targetId].importIndex;
+                    }
+                }
+            }
+        }
     }
 
     m_curHirFunc = nullptr;
@@ -4758,6 +4800,16 @@ std::string dumpLir(const LirModule& mod) {
                     break;
                 case LirOp::Call:
                     out << " fn#" << inst.targetId << "(";
+                    for (size_t ai = 0; ai < inst.args.size(); ++ai) {
+                        if (ai > 0) {
+                            out << ", ";
+                        }
+                        out << "%" << inst.args[ai];
+                    }
+                    out << ")";
+                    break;
+                case LirOp::CallImport:
+                    out << " import#" << inst.targetId << "(";
                     for (size_t ai = 0; ai < inst.args.size(); ++ai) {
                         if (ai > 0) {
                             out << ", ";

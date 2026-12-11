@@ -89,6 +89,26 @@ typedef struct YkVmCallSig {
     uint32_t* param_type_indices;
 } YkVmCallSig;
 
+typedef struct YkVmExportFunc {
+    char* symbol_key;
+    uint64_t sig_hash;
+    uint32_t func_idx;
+} YkVmExportFunc;
+
+typedef struct YkVmImportFunc {
+    char* module_name;
+    char* symbol_key;
+    uint64_t sig_hash;
+    uint32_t call_sig_idx;
+    uint8_t first_param_mut_ref;
+} YkVmImportFunc;
+
+typedef struct YkVmContractEntry {
+    char* module_name;
+    char* key;
+    uint64_t hash;
+} YkVmContractEntry;
+
 typedef struct YkVmModule {
     char* name;
     uint32_t file_count;
@@ -113,6 +133,20 @@ typedef struct YkVmModule {
     YkVmSingleton* singletons;
     uint32_t call_sig_count;
     YkVmCallSig* call_sigs;
+    uint32_t dep_count;
+    char** dep_names;
+    uint32_t export_func_count;
+    YkVmExportFunc* export_funcs;
+    uint32_t import_func_count;
+    YkVmImportFunc* import_funcs;
+    uint32_t export_type_contract_count;
+    YkVmContractEntry* export_type_contracts;
+    uint32_t import_type_contract_count;
+    YkVmContractEntry* import_type_contracts;
+    uint32_t export_body_contract_count;
+    YkVmContractEntry* export_body_contracts;
+    uint32_t import_body_contract_count;
+    YkVmContractEntry* import_body_contracts;
     int32_t init_func_index;
     int32_t main_func_index;
 } YkVmModule;

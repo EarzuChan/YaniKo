@@ -51,9 +51,9 @@ class SortedHolder<T : MyComparable<T>>(var best: T) {
 
 fun <T : MyComparable<T>> pickMax(a: T, b: T): T = if (a >= b) a else b
 
-struct Pair<A, B>(val first: A, val second: B)
+struct CustomPair<A, B>(val first: A, val second: B)
 
-typealias StrPair<V> = Pair<String, V>
+typealias StrPair<V> = CustomPair<String, V>
 
 class Holder<T>(val value: T) {
     fun describe(): String = "H:" + value.toString()
@@ -83,7 +83,7 @@ inline fun <T, R> T.myLet(block: (T) -> R): R = block(this)
 
 fun main() {
     // 1. 值类型特化 + typealias
-    val p: StrPair<Vec2> = Pair("pt", Vec2(3, 4))
+    val p: StrPair<Vec2> = CustomPair("pt", Vec2(3, 4))
     println(p.first + ":" + p.second.label())
 
     // 2. 引用类型共享 + 可空安全 toString

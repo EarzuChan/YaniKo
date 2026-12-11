@@ -96,6 +96,8 @@ void yk_space_destroy(YkSpace* space) {
             free(space->modules[i].globals_alloc != NULL ? space->modules[i].globals_alloc : space->modules[i].globals);
             free(space->modules[i].natives);
             free(space->modules[i].externals);
+            free(space->modules[i].imports);
+            free(space->modules[i].import_vm_targets);
             free(space->modules[i].singletons);
             if (space->modules[i].image != NULL) {
                 ykrt_image_release(space->modules[i].image);
@@ -482,6 +484,29 @@ static void std_native_println(YkSpace* space, void* args, void* ret) {
     fflush(stdout);
 }
 
+static void std_native_str_byte_at(YkSpace* space, void* args, void* ret) {
+    typedef struct {
+        YkString* str;
+        int32_t index;
+    } StrByteAtArgs;
+    if (args == NULL) {
+        yk_panic(space, "missing arguments for yk.str_byte_at");
+    }
+    StrByteAtArgs a;
+    memcpy(&a, args, sizeof(a));
+    if (a.str == NULL) {
+        yk_panic(space, "null string in yk.str_byte_at");
+    }
+    uint32_t len = yk_string_len(a.str);
+    if (a.index < 0 || (uint32_t)a.index >= len) {
+        yk_panic(space, "String.bytes index out of bounds");
+    }
+    uint8_t byte_val = (uint8_t)yk_string_data(a.str)[a.index];
+    if (ret != NULL) {
+        memcpy(ret, &byte_val, sizeof(byte_val));
+    }
+}
+
 YkStatus yk_space_register_std_natives(YkSpace* space) {
     if (space == NULL) {
         return YK_ERR_INVALID_ARG;
@@ -490,7 +515,11 @@ YkStatus yk_space_register_std_natives(YkSpace* space) {
     if (st != YK_OK) {
         return st;
     }
-    return yk_space_register_native(space, "yk.println", std_native_println);
+    st = yk_space_register_native(space, "yk.println", std_native_println);
+    if (st != YK_OK) {
+        return st;
+    }
+    return yk_space_register_native(space, "yk.str_byte_at", std_native_str_byte_at);
 }
 
 static void unwind_restore_entry(YkSpace* space, const YkUnwindEntry* entry) {
@@ -567,6 +596,97 @@ static YkStatus space_bind_loaded_image(YkSpace* space, YkLoadedImage* image, ch
         return YK_ERR_DENIED;
     }
 
+    if (desc->dep_count > 0u && desc->dep_names != NULL) {
+        for (uint32_t di = 0u; di < desc->dep_count; ++di) {
+            const char* dep_name = desc->dep_names[di];
+            if (dep_name == NULL || dep_name[0] == '\0') {
+                continue;
+            }
+            if (!ykrt_space_has_module(space, dep_name)) {
+                ykrt_space_format_error(space, "missing dependency module '%s' required by '%s'", dep_name, module_name);
+                ykrt_image_release(image);
+                return YK_ERR_NOT_FOUND;
+            }
+        }
+    }
+
+    if (desc->import_type_contract_count > 0u && desc->import_type_contracts != NULL) {
+        for (uint32_t ci = 0u; ci < desc->import_type_contract_count; ++ci) {
+            const YkContractEntryDesc* c = &desc->import_type_contracts[ci];
+            YkStatus cst = ykrt_space_verify_type_contract(space, module_name, c->module_name, c->key, c->hash, 0);
+            if (cst != YK_OK) {
+                ykrt_image_release(image);
+                return cst;
+            }
+        }
+    }
+
+    if (desc->import_body_contract_count > 0u && desc->import_body_contracts != NULL) {
+        for (uint32_t bi = 0u; bi < desc->import_body_contract_count; ++bi) {
+            const YkContractEntryDesc* c = &desc->import_body_contracts[bi];
+            YkStatus bst = ykrt_space_verify_body_contract(space, module_name, c->module_name, c->key, c->hash, 0);
+            if (bst != YK_OK) {
+                ykrt_image_release(image);
+                return bst;
+            }
+        }
+    }
+
+    void** imports = NULL;
+    YkVmImportTarget* import_vm_targets = NULL;
+    if (desc->import_func_count > 0u) {
+        if (desc->import_funcs == NULL) {
+            ykrt_space_format_error(space, "invalid module descriptor: missing import table for '%s'", module_name);
+            ykrt_image_release(image);
+            return YK_ERR_BAD_MODULE;
+        }
+        imports = (void**)calloc(desc->import_func_count, sizeof(void*));
+        import_vm_targets = (YkVmImportTarget*)calloc(desc->import_func_count, sizeof(YkVmImportTarget));
+        if (imports == NULL || import_vm_targets == NULL) {
+            free(imports);
+            free(import_vm_targets);
+            ykrt_image_release(image);
+            ykrt_space_format_error(space, "out of memory allocating import table for '%s'", module_name);
+            return YK_ERR_OOM;
+        }
+        for (uint32_t ii = 0u; ii < desc->import_func_count; ++ii) {
+            const YkImportFuncDesc* imp = &desc->import_funcs[ii];
+            int is_aot = 0;
+            YkAotFuncFn aot_frame = NULL;
+            void* aot_native = NULL;
+            void* vm_mod = NULL;
+            uint32_t vm_fidx = 0u;
+            YkStatus ist = ykrt_space_resolve_import_func(space, module_name, imp->module_name, imp->symbol_key, imp->sig_hash, 0, &is_aot, &aot_frame, &aot_native, &vm_mod, &vm_fidx);
+            if (ist != YK_OK) {
+                free(imports);
+                free(import_vm_targets);
+                ykrt_image_release(image);
+                return ist;
+            }
+            if (is_aot) {
+                if (aot_native == NULL) {
+                    ykrt_space_format_error(space, "missing native entry for exported function '%s' in module '%s'", imp->symbol_key, imp->module_name);
+                    free(imports);
+                    free(import_vm_targets);
+                    ykrt_image_release(image);
+                    return YK_ERR_BAD_MODULE;
+                }
+                imports[ii] = aot_native;
+            } else {
+                if (imp->vm_thunk == NULL) {
+                    ykrt_space_format_error(space, "missing native-to-VM thunk for import '%s' in module '%s'", imp->symbol_key, module_name);
+                    free(imports);
+                    free(import_vm_targets);
+                    ykrt_image_release(image);
+                    return YK_ERR_BAD_MODULE;
+                }
+                imports[ii] = imp->vm_thunk;
+                import_vm_targets[ii].vm_module = vm_mod;
+                import_vm_targets[ii].vm_func_idx = vm_fidx;
+            }
+        }
+    }
+
     if (slot >= space->module_cap) {
         uint32_t new_cap = (space->module_cap == 0u) ? 8u : space->module_cap;
         while (new_cap <= slot) {
@@ -574,6 +694,8 @@ static YkStatus space_bind_loaded_image(YkSpace* space, YkLoadedImage* image, ch
         }
         YkSpaceModuleSlot* grown = (YkSpaceModuleSlot*)realloc(space->modules, sizeof(YkSpaceModuleSlot) * new_cap);
         if (grown == NULL) {
+            free(imports);
+            free(import_vm_targets);
             ykrt_image_release(image);
             ykrt_space_set_error(space, "out of memory allocating module table");
             return YK_ERR_OOM;
@@ -587,6 +709,8 @@ static YkStatus space_bind_loaded_image(YkSpace* space, YkLoadedImage* image, ch
     if (desc->native_count > 0u) {
         natives = (YkNativeFn*)calloc(desc->native_count, sizeof(YkNativeFn));
         if (natives == NULL) {
+            free(imports);
+            free(import_vm_targets);
             ykrt_image_release(image);
             ykrt_space_format_error(space, "out of memory allocating native table for '%s'", module_name);
             return YK_ERR_OOM;
@@ -597,6 +721,8 @@ static YkStatus space_bind_loaded_image(YkSpace* space, YkLoadedImage* image, ch
             if (fn == NULL) {
                 ykrt_space_format_error(space, "missing native function '%s'", nname != NULL ? nname : "<null>");
                 free(natives);
+                free(imports);
+                free(import_vm_targets);
                 ykrt_image_release(image);
                 return YK_ERR_NOT_FOUND;
             }
@@ -609,6 +735,8 @@ static YkStatus space_bind_loaded_image(YkSpace* space, YkLoadedImage* image, ch
         externals = (void**)calloc(desc->external_count, sizeof(void*));
         if (externals == NULL) {
             free(natives);
+            free(imports);
+            free(import_vm_targets);
             ykrt_image_release(image);
             ykrt_space_format_error(space, "out of memory allocating external table for '%s'", module_name);
             return YK_ERR_OOM;
@@ -618,6 +746,8 @@ static YkStatus space_bind_loaded_image(YkSpace* space, YkLoadedImage* image, ch
             if (est != YK_OK) {
                 free(externals);
                 free(natives);
+                free(imports);
+                free(import_vm_targets);
                 ykrt_image_release(image);
                 return est;
             }
@@ -638,6 +768,8 @@ static YkStatus space_bind_loaded_image(YkSpace* space, YkLoadedImage* image, ch
             if (desc->globals_size > (SIZE_MAX - g_align)) {
                 free(externals);
                 free(natives);
+                free(imports);
+                free(import_vm_targets);
                 ykrt_image_release(image);
                 ykrt_space_format_error(space, "globals size overflow for '%s'", module_name);
                 return YK_ERR_OOM;
@@ -650,6 +782,8 @@ static YkStatus space_bind_loaded_image(YkSpace* space, YkLoadedImage* image, ch
         if (globals_alloc == NULL) {
             free(externals);
             free(natives);
+            free(imports);
+            free(import_vm_targets);
             ykrt_image_release(image);
             ykrt_space_format_error(space, "out of memory allocating globals for '%s'", module_name);
             return YK_ERR_OOM;
@@ -663,6 +797,8 @@ static YkStatus space_bind_loaded_image(YkSpace* space, YkLoadedImage* image, ch
             free(globals_alloc);
             free(externals);
             free(natives);
+            free(imports);
+            free(import_vm_targets);
             ykrt_image_release(image);
             ykrt_space_format_error(space, "out of memory allocating singletons for '%s'", module_name);
             return YK_ERR_OOM;
@@ -680,6 +816,8 @@ static YkStatus space_bind_loaded_image(YkSpace* space, YkLoadedImage* image, ch
     space->modules[slot].globals_alloc = globals_alloc;
     space->modules[slot].natives = natives;
     space->modules[slot].externals = externals;
+    space->modules[slot].imports = imports;
+    space->modules[slot].import_vm_targets = import_vm_targets;
     space->modules[slot].singletons = singletons;
 
     if (out_module_name != NULL && out_name_cap > 0u) {
@@ -704,6 +842,8 @@ static YkStatus space_bind_loaded_image(YkSpace* space, YkLoadedImage* image, ch
             free(globals_alloc);
             free(externals);
             free(natives);
+            free(imports);
+            free(import_vm_targets);
             ykrt_image_release(image);
             return YK_ERR_PANIC;
         }
@@ -1169,6 +1309,177 @@ void* yk_space_external_get(YkSpace* space, uint32_t slot_id, uint32_t external_
         yk_panic(space, "null external function pointer");
     }
     return fn;
+}
+
+void* yk_space_import_get(YkSpace* space, uint32_t slot_id, uint32_t import_idx) {
+    if (space == NULL || slot_id >= space->module_cap || space->modules[slot_id].desc == NULL || space->modules[slot_id].imports == NULL || import_idx >= space->modules[slot_id].desc->import_func_count) {
+        yk_panic(space, "invalid cross-module import dispatch");
+    }
+    void* fn = space->modules[slot_id].imports[import_idx];
+    if (fn == NULL) {
+        yk_panic(space, "null cross-module import function pointer");
+    }
+    return fn;
+}
+
+void yk_space_call_import_vm(YkSpace* space, uint32_t slot_id, uint32_t import_idx, void* args, void* ret) {
+    if (space == NULL || slot_id >= space->module_cap || space->modules[slot_id].desc == NULL || space->modules[slot_id].import_vm_targets == NULL || import_idx >= space->modules[slot_id].desc->import_func_count) {
+        yk_panic(space, "invalid cross-module VM import dispatch");
+    }
+    const YkVmImportTarget* tgt = &space->modules[slot_id].import_vm_targets[import_idx];
+    if (tgt->vm_module == NULL) {
+        yk_panic(space, "null cross-module VM import target");
+    }
+    ykrt_call_vm_vmethod(space, tgt->vm_module, tgt->vm_func_idx, args, ret);
+}
+
+int ykrt_space_has_module(const YkSpace* space, const char* module_name) {
+    if (space == NULL || module_name == NULL || module_name[0] == '\0') {
+        return 0;
+    }
+    if (ykrt_space_has_aot_module(space, module_name)) {
+        return 1;
+    }
+    if (g_vm_registered && g_vm_hooks.has_module != NULL && space->vm_state != NULL && g_vm_hooks.has_module(space->vm_state, module_name)) {
+        return 1;
+    }
+    return 0;
+}
+
+YkStatus ykrt_space_resolve_import_func(YkSpace* space, const char* importer_name, const char* target_module, const char* symbol_key, uint64_t expected_sig_hash, int for_bytecode, int* out_is_aot, YkAotFuncFn* out_aot_frame_entry,
+                                        void** out_aot_native_entry, void** out_vm_module, uint32_t* out_vm_func_idx) {
+    YkStatus bad_st = for_bytecode ? YK_ERR_BAD_BYTECODE : YK_ERR_BAD_MODULE;
+    if (space == NULL || target_module == NULL || symbol_key == NULL) {
+        return bad_st;
+    }
+    const YkModuleDesc* aot_desc = find_loaded_aot_module(space, target_module);
+    if (aot_desc != NULL) {
+        for (uint32_t i = 0u; i < aot_desc->func_count; ++i) {
+            const YkExportFuncDesc* f = &aot_desc->funcs[i];
+            const char* key = (f->symbol_key != NULL && f->symbol_key[0] != '\0') ? f->symbol_key : f->name;
+            if (key != NULL && strcmp(key, symbol_key) == 0) {
+                if (expected_sig_hash != 0u && f->sig_hash != expected_sig_hash) {
+                    ykrt_space_format_error(space, "contract fingerprint mismatch for function '%s' in module '%s' required by '%s'", symbol_key, target_module, importer_name != NULL ? importer_name : "<module>");
+                    return bad_st;
+                }
+                if (out_is_aot != NULL) {
+                    *out_is_aot = 1;
+                }
+                if (out_aot_frame_entry != NULL) {
+                    *out_aot_frame_entry = f->entry;
+                }
+                if (out_aot_native_entry != NULL) {
+                    *out_aot_native_entry = f->native_entry;
+                }
+                return YK_OK;
+            }
+        }
+        ykrt_space_format_error(space, "exported function '%s' not found in module '%s' required by '%s'", symbol_key, target_module, importer_name != NULL ? importer_name : "<module>");
+        return bad_st;
+    }
+
+    if (g_vm_registered && g_vm_hooks.find_export_func != NULL && space->vm_state != NULL && g_vm_hooks.has_module != NULL && g_vm_hooks.has_module(space->vm_state, target_module)) {
+        uint64_t actual_hash = 0u;
+        void* vm_mod = NULL;
+        uint32_t vm_fidx = 0u;
+        if (!g_vm_hooks.find_export_func(space->vm_state, target_module, symbol_key, &actual_hash, &vm_mod, &vm_fidx)) {
+            ykrt_space_format_error(space, "exported function '%s' not found in module '%s' required by '%s'", symbol_key, target_module, importer_name != NULL ? importer_name : "<module>");
+            return bad_st;
+        }
+        if (expected_sig_hash != 0u && actual_hash != expected_sig_hash) {
+            ykrt_space_format_error(space, "contract fingerprint mismatch for function '%s' in module '%s' required by '%s'", symbol_key, target_module, importer_name != NULL ? importer_name : "<module>");
+            return bad_st;
+        }
+        if (out_is_aot != NULL) {
+            *out_is_aot = 0;
+        }
+        if (out_vm_module != NULL) {
+            *out_vm_module = vm_mod;
+        }
+        if (out_vm_func_idx != NULL) {
+            *out_vm_func_idx = vm_fidx;
+        }
+        return YK_OK;
+    }
+
+    ykrt_space_format_error(space, "missing dependency module '%s' required by '%s'", target_module, importer_name != NULL ? importer_name : "<module>");
+    return YK_ERR_NOT_FOUND;
+}
+
+YkStatus ykrt_space_verify_type_contract(YkSpace* space, const char* importer_name, const char* target_module, const char* type_key, uint64_t expected_hash, int for_bytecode) {
+    YkStatus bad_st = for_bytecode ? YK_ERR_BAD_BYTECODE : YK_ERR_BAD_MODULE;
+    if (space == NULL || target_module == NULL || type_key == NULL) {
+        return bad_st;
+    }
+    const YkModuleDesc* aot_desc = find_loaded_aot_module(space, target_module);
+    if (aot_desc != NULL) {
+        for (uint32_t i = 0u; i < aot_desc->export_type_contract_count; ++i) {
+            const YkContractEntryDesc* e = &aot_desc->export_type_contracts[i];
+            if (e->key != NULL && strcmp(e->key, type_key) == 0) {
+                if (e->hash != expected_hash) {
+                    ykrt_space_format_error(space, "type layout fingerprint mismatch for '%s' in module '%s' required by '%s'", type_key, target_module, importer_name != NULL ? importer_name : "<module>");
+                    return bad_st;
+                }
+                return YK_OK;
+            }
+        }
+        ykrt_space_format_error(space, "exported type contract '%s' not found in module '%s' required by '%s'", type_key, target_module, importer_name != NULL ? importer_name : "<module>");
+        return bad_st;
+    }
+
+    if (g_vm_registered && g_vm_hooks.find_type_contract != NULL && space->vm_state != NULL && g_vm_hooks.has_module != NULL && g_vm_hooks.has_module(space->vm_state, target_module)) {
+        uint64_t actual_hash = 0u;
+        if (!g_vm_hooks.find_type_contract(space->vm_state, target_module, type_key, &actual_hash)) {
+            ykrt_space_format_error(space, "exported type contract '%s' not found in module '%s' required by '%s'", type_key, target_module, importer_name != NULL ? importer_name : "<module>");
+            return bad_st;
+        }
+        if (actual_hash != expected_hash) {
+            ykrt_space_format_error(space, "type layout fingerprint mismatch for '%s' in module '%s' required by '%s'", type_key, target_module, importer_name != NULL ? importer_name : "<module>");
+            return bad_st;
+        }
+        return YK_OK;
+    }
+
+    ykrt_space_format_error(space, "missing dependency module '%s' required by '%s'", target_module, importer_name != NULL ? importer_name : "<module>");
+    return YK_ERR_NOT_FOUND;
+}
+
+YkStatus ykrt_space_verify_body_contract(YkSpace* space, const char* importer_name, const char* target_module, const char* body_key, uint64_t expected_hash, int for_bytecode) {
+    YkStatus bad_st = for_bytecode ? YK_ERR_BAD_BYTECODE : YK_ERR_BAD_MODULE;
+    if (space == NULL || target_module == NULL || body_key == NULL) {
+        return bad_st;
+    }
+    const YkModuleDesc* aot_desc = find_loaded_aot_module(space, target_module);
+    if (aot_desc != NULL) {
+        for (uint32_t i = 0u; i < aot_desc->export_body_contract_count; ++i) {
+            const YkContractEntryDesc* e = &aot_desc->export_body_contracts[i];
+            if (e->key != NULL && strcmp(e->key, body_key) == 0) {
+                if (e->hash != expected_hash) {
+                    ykrt_space_format_error(space, "inlined/specialized body fingerprint mismatch for '%s' in module '%s' required by '%s'", body_key, target_module, importer_name != NULL ? importer_name : "<module>");
+                    return bad_st;
+                }
+                return YK_OK;
+            }
+        }
+        ykrt_space_format_error(space, "exported body contract '%s' not found in module '%s' required by '%s'", body_key, target_module, importer_name != NULL ? importer_name : "<module>");
+        return bad_st;
+    }
+
+    if (g_vm_registered && g_vm_hooks.find_body_contract != NULL && space->vm_state != NULL && g_vm_hooks.has_module != NULL && g_vm_hooks.has_module(space->vm_state, target_module)) {
+        uint64_t actual_hash = 0u;
+        if (!g_vm_hooks.find_body_contract(space->vm_state, target_module, body_key, &actual_hash)) {
+            ykrt_space_format_error(space, "exported body contract '%s' not found in module '%s' required by '%s'", body_key, target_module, importer_name != NULL ? importer_name : "<module>");
+            return bad_st;
+        }
+        if (actual_hash != expected_hash) {
+            ykrt_space_format_error(space, "inlined/specialized body fingerprint mismatch for '%s' in module '%s' required by '%s'", body_key, target_module, importer_name != NULL ? importer_name : "<module>");
+            return bad_st;
+        }
+        return YK_OK;
+    }
+
+    ykrt_space_format_error(space, "missing dependency module '%s' required by '%s'", target_module, importer_name != NULL ? importer_name : "<module>");
+    return YK_ERR_NOT_FOUND;
 }
 
 void yk_external_enter(YkSpace* space) {

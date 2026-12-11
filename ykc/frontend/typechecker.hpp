@@ -11,11 +11,20 @@
 
 namespace yk {
 
+struct ModuleFileInput {
+    std::string moduleName;
+    std::string filePath;
+    bool isDep = false;
+    bool isApiDep = true;
+    const AstModule* ast = nullptr;
+};
+
 class TypeChecker {
 public:
     TypeChecker(std::string moduleName, std::string sourceFile, DiagnosticEngine& diag);
 
     HirModule check(const AstModule& userAst);
+    HirModule checkFiles(const std::vector<ModuleFileInput>& files);
 
 private:
     struct LocalBinding {
@@ -78,6 +87,12 @@ private:
         uint32_t getterFuncId = INVALID_LIR_ID;
         uint32_t setterFuncId = INVALID_LIR_ID;
         bool setterIsMutating = false;
+        std::string ownerModule;
+        std::string ownerNamespace;
+        uint32_t ownerFileId = 0;
+        bool isDep = false;
+        uint32_t depGlobalGetFuncId = INVALID_LIR_ID;
+        uint32_t depGlobalSetFuncId = INVALID_LIR_ID;
     };
 
     struct EnumVariantMeta {
@@ -230,6 +245,15 @@ private:
         bool checking = false;
         SourceLoc loc;
         const AstFuncDecl* astDecl = nullptr;
+        int32_t varargParamIndex = -1;
+        TypeId varargElemType = INVALID_TYPE_ID;
+        std::string ownerModule;
+        std::string ownerNamespace;
+        uint32_t ownerFileId = 0;
+        bool isDep = false;
+        std::string exportSymbolKey;
+        uint64_t sigHash = 0;
+        bool isSyntheticExportHelper = false;
     };
 
     struct PropMeta {
@@ -330,6 +354,11 @@ private:
         std::unordered_map<uint32_t, std::vector<TypeId>> logicalMethodParamTypes;
         std::unordered_map<uint32_t, std::vector<TypeId>> logicalEnumVariantFieldTypes;
         std::unordered_map<std::string, TypeId> typeParamBindings;
+        std::string ownerModule;
+        std::string ownerNamespace;
+        uint32_t ownerFileId = 0;
+        bool isDep = false;
+        uint32_t depSingletonGetFuncId = INVALID_LIR_ID;
     };
 
     struct InterfaceMethodSig {
@@ -366,6 +395,10 @@ private:
         TypeId resolvedType = INVALID_TYPE_ID;
         bool resolved = false;
         bool resolving = false;
+        std::string ownerModule;
+        std::string ownerNamespace;
+        uint32_t ownerFileId = 0;
+        bool isDep = false;
     };
 
     struct GenericTypeTemplate {
@@ -373,6 +406,10 @@ private:
         std::string sourceFile;
         const AstTypeDecl* astDecl = nullptr;
         std::vector<bool> paramNeedsRuntimeType;
+        std::string ownerModule;
+        std::string ownerNamespace;
+        uint32_t ownerFileId = 0;
+        bool isDep = false;
     };
 
     struct GenericFuncTemplate {
@@ -381,6 +418,10 @@ private:
         const AstFuncDecl* astDecl = nullptr;
         bool isExtension = false;
         std::vector<bool> paramNeedsRuntimeType;
+        std::string ownerModule;
+        std::string ownerNamespace;
+        uint32_t ownerFileId = 0;
+        bool isDep = false;
     };
 
     struct GenericTypeArgScope {
@@ -437,6 +478,8 @@ private:
         bool isPublishedApi = false;
         bool isSealed = false;
         bool isFunInterface = false;
+        bool supersResolved = false;
+        bool resolving = false;
         bool resolved = false;
         TypeId companionTypeId = INVALID_TYPE_ID;
         std::vector<TypeId> directSupers;
@@ -452,6 +495,10 @@ private:
         std::vector<TypeId> directImplementors;
         std::vector<TypeId> transitiveSealedImplementors;
         std::vector<TypeId> dslMarkers;
+        std::string ownerModule;
+        std::string ownerNamespace;
+        uint32_t ownerFileId = 0;
+        bool isDep = false;
     };
 
     struct LocalFuncInfo {
@@ -541,8 +588,20 @@ private:
     struct AstCallArgView {
         SourceLoc loc;
         std::string name;
+        bool isSpread = false;
         const AstExpr* value = nullptr;
         std::string implicitLabel;
+    };
+
+    struct FileScope {
+        uint32_t fileId = 0;
+        std::string moduleName;
+        std::string filePath;
+        std::string namespaceName;
+        bool isDep = false;
+        bool isApiDep = true;
+        std::unordered_map<std::string, std::pair<std::string, std::string>> exactImports; // alias -> (ns, symName)
+        std::vector<std::string> wildcardImports;
     };
 
     struct LoopCtx {
@@ -569,6 +628,8 @@ private:
         uint32_t ctorSelfLocalId = INVALID_LIR_ID;
         bool inGlobalInit = false;
         bool inPublicInline = false;
+        bool forbidPrivateDeps = false;
+        std::string privateDepContext;
         bool allowingInlineParamForward = false;
         std::unordered_map<uint32_t, std::vector<TypeId>> paramInterfaceBounds;
         std::vector<ActiveLocalFuncCtx> activeLocalFuncs;
@@ -658,7 +719,6 @@ private:
     std::unique_ptr<HirExpr> checkBlock(const AstExpr& blockExpr, TypeId expectedType, bool isStmtPosition);
     std::unique_ptr<HirExpr> checkWhenExpr(const AstExpr& expr, TypeId expectedType, bool isStmtPosition);
     std::unique_ptr<HirExpr> checkCallExpr(const AstExpr& expr, TypeId expectedType);
-    std::unique_ptr<HirExpr> checkBuiltinPrint(const AstExpr& expr, bool isPrintln);
     std::unique_ptr<HirExpr> checkInlineArrayCtor(const AstExpr& expr, TypeId expectedType);
     std::unique_ptr<HirExpr> checkInlineArrayOf(const AstExpr& expr, TypeId expectedType);
     std::unique_ptr<HirStmt> checkStmt(const AstStmt& stmt);
@@ -720,12 +780,41 @@ private:
     bool exprAlwaysDiverges(const HirExpr& expr) const;
     bool stmtAlwaysDiverges(const HirStmt& stmt) const;
 
+    // 多文件 / 多模块 / 命名空间 / 可见性 / 契约指纹辅助（typechecker_modules.cpp）
+    const FileScope* currentFileScope() const;
+    const FileScope* fileScopeByPath(const std::string& path) const;
+    bool isModuleApiDep(const std::string& modName) const;
+    int matchSymbolInCurrentFile(const std::string& symName, const std::string& ownerModule, const std::string& ownerNs, uint32_t ownerFileId, AstVisibility vis, bool isPublishedApi, const std::string& queryName) const;
+    void checkPrivateDepLeak(const std::string& targetOwnerModule, const std::string& symbolName, const SourceLoc& loc, const std::string& file);
+    void checkTypePrivateDepLeak(TypeId tid, const SourceLoc& loc, const std::string& file);
+    void checkSignatureVisibility(TypeId tid, AstVisibility declVis, bool declPublishedApi, const SourceLoc& loc, const std::string& file);
+    void checkGenericTemplatesForPrivateDepLeaks();
+    std::string canonicalTypeSigString(TypeId tid) const;
+    std::string computeFuncExportSymbolKey(const FuncSig& sig) const;
+    uint64_t computeFuncSigHash(const FuncSig& sig) const;
+    uint64_t computeTypeLayoutHash(TypeId tid) const;
+    void recordImportedBodyContract(const std::string& depMod, const std::string& bodyKey, uint64_t hash);
+    void recordImportedTypeContract(TypeId tid);
+    void materializeSharedGenericExports(HirModule& mod);
+    void finalizeModuleContractsAndImports(HirModule& mod);
+    std::unique_ptr<HirExpr> buildVarargListExpr(TypeId elemType, const std::vector<AstCallArgView>& varargViews, const SourceLoc& callLoc);
+
     std::string m_moduleName;
     std::string m_sourceFile;
     std::string m_currentFile;
     bool m_isRootNamespace = true;
     DiagnosticEngine& m_diag;
     TypeTable m_types;
+
+    std::vector<FileScope> m_fileScopes;
+    std::unordered_map<std::string, uint32_t> m_filePathToId;
+    std::unordered_map<std::string, bool> m_depIsApi;
+    std::vector<std::string> m_depModuleOrder;
+    std::unordered_map<std::string, std::vector<TypeId>> m_typesByShortName;
+    std::unordered_map<std::string, std::vector<std::string>> m_globalKeysByShortName;
+    std::unordered_map<std::string, uint64_t> m_recordedBodyContracts;
+    std::unordered_set<TypeId> m_recordedImportedTypes;
+    bool m_suppressPrelude = false;
 
     AstModule m_preludeAst;
     std::vector<const AstGlobalVarDecl*> m_allGlobals;

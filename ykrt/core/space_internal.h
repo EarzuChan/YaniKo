@@ -12,6 +12,11 @@ extern "C" {
 
 typedef struct YkLoadedImage YkLoadedImage;
 
+typedef struct YkVmImportTarget {
+    void* vm_module;
+    uint32_t vm_func_idx;
+} YkVmImportTarget;
+
 typedef struct YkSpaceModuleSlot {
     YkLoadedImage* image;
     const YkModuleDesc* desc;
@@ -19,6 +24,8 @@ typedef struct YkSpaceModuleSlot {
     void* globals_alloc;
     YkNativeFn* natives;
     void** externals;
+    void** imports;
+    YkVmImportTarget* import_vm_targets;
     YkSingletonSlot* singletons;
 } YkSpaceModuleSlot;
 

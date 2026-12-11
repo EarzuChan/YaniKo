@@ -1,0 +1,7 @@
+banner==== App ===|events=theme->dark,lazy-init
+nodes=auto[Header/Welcome]{};btn_ok[Header/Confirm]{ui,v1,dark}
+pts=6,9|sum=7,11
+res=14,-1,14,-9
+box=42|anyEq=true
+hit=btn_ok|log=find-defer
+sink=P:open(res1)|P:close(res1)|bytes=198|aligns=3|math=10

@@ -89,6 +89,7 @@ struct AstWhereConstraint {
 struct AstCallArg {
     SourceLoc loc;
     std::string name;
+    bool isSpread = false;
     std::unique_ptr<AstExpr> value;
 };
 
@@ -312,6 +313,7 @@ struct AstParam {
     bool isOverride = false;
     bool isNoinline = false;
     bool isCrossinline = false;
+    bool isVararg = false;
     AstVisibility visibility = AstVisibility::Internal;
     std::vector<AstAnnotation> annotations;
 };
@@ -337,6 +339,7 @@ struct AstFuncDecl {
     AstTypeName returnType;
     bool isExprBody = false;
     std::unique_ptr<AstExpr> body;
+    uint64_t bodyTokenHash = 0;
 };
 
 struct AstPropertyAccessor {
@@ -347,6 +350,7 @@ struct AstPropertyAccessor {
     std::string paramName;
     bool isExprBody = false;
     std::unique_ptr<AstExpr> body;
+    uint64_t bodyTokenHash = 0;
 };
 
 struct AstGlobalVarDecl {
@@ -455,14 +459,23 @@ struct AstTypeDecl {
     std::vector<AstFuncDecl> methods;
     std::unique_ptr<AstTypeDecl> companion;
     std::vector<std::unique_ptr<AstTypeDecl>> nestedTypes;
+    uint64_t bodyTokenHash = 0;
 };
 
 using AstStructDecl = AstTypeDecl;
+
+struct AstImportDecl {
+    SourceLoc loc;
+    std::string path; // 如 "std.math.abs" 或 "std.math"（isWildcard == true 时）
+    std::string alias; // 非空时表示 `import a.b.Sym as Alias`
+    bool isWildcard = false;
+};
 
 struct AstModule {
     bool hasNamespace = false;
     SourceLoc namespaceLoc;
     std::string namespaceName;
+    std::vector<AstImportDecl> imports;
     std::vector<AstGlobalVarDecl> globals;
     std::vector<AstFuncDecl> functions;
     std::vector<AstTypeDecl> structs;

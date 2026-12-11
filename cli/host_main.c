@@ -4,6 +4,7 @@
 
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 #define YK_HOST_EXIT_USAGE 100
 #define YK_HOST_EXIT_PANIC 102
@@ -50,19 +51,97 @@ static void register_parent_search_dir(YkSpace* space, const wchar_t* file_path)
     }
 }
 
+static const wchar_t* path_basename_w(const wchar_t* p) {
+    const wchar_t* base = p;
+    for (const wchar_t* cur = p; cur != NULL && *cur != L'\0'; ++cur) {
+        if (*cur == L'\\' || *cur == L'/') {
+            base = cur + 1;
+        }
+    }
+    return base;
+}
+
+static int is_std_module_path_w(const wchar_t* p) {
+    const wchar_t* base = path_basename_w(p);
+    if (base == NULL) {
+        return 0;
+    }
+    return _wcsicmp(base, L"std.ykb") == 0 || _wcsicmp(base, L"std.ykn") == 0 || _wcsicmp(base, L"std_x64.ykn") == 0 || _wcsicmp(base, L"std_arm64.ykn") == 0;
+}
+
+static int probe_is_ykb_file(const wchar_t* path) {
+    HANDLE hf = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (hf == INVALID_HANDLE_VALUE) {
+        return 0;
+    }
+    uint8_t hdr[4] = {0};
+    DWORD nread = 0u;
+    int is_ykb = 0;
+    if (ReadFile(hf, hdr, 4u, &nread, NULL) && nread == 4u) {
+        if (hdr[0] == 0x0Du && hdr[1] == 0x00u && hdr[2] == 0x07u && hdr[3] == 0x21u) {
+            is_ykb = 1;
+        }
+    }
+    CloseHandle(hf);
+    return is_ykb;
+}
+
+static int try_preload_sdk_std(YkSpace* space, int prefer_ykb) {
+    wchar_t exe_path[4096];
+    DWORD len = GetModuleFileNameW(NULL, exe_path, (DWORD)(sizeof(exe_path) / sizeof(exe_path[0])));
+    if (len == 0u || len >= (DWORD)(sizeof(exe_path) / sizeof(exe_path[0]))) {
+        return 1;
+    }
+    wchar_t* last_sep = NULL;
+    for (wchar_t* p = exe_path; *p != L'\0'; ++p) {
+        if (*p == L'\\' || *p == L'/') {
+            last_sep = p;
+        }
+    }
+    if (last_sep == NULL) {
+        return 1;
+    }
+    last_sep[1] = L'\0';
+
+#if defined(_M_ARM64) || defined(__aarch64__)
+    const wchar_t* std_ykn_name = L"std_arm64.ykn";
+#else
+    const wchar_t* std_ykn_name = L"std_x64.ykn";
+#endif
+    const wchar_t* primary = prefer_ykb ? L"std.ykb" : std_ykn_name;
+    const wchar_t* fallback = prefer_ykb ? std_ykn_name : L"std.ykb";
+
+    const wchar_t* candidates[2] = {primary, fallback};
+    for (int i = 0; i < 2; ++i) {
+        wchar_t cand_path[4096];
+        if (swprintf_s(cand_path, sizeof(cand_path) / sizeof(cand_path[0]), L"%ls%ls", exe_path, candidates[i]) <= 0) {
+            continue;
+        }
+        DWORD attrs = GetFileAttributesW(cand_path);
+        if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0u) {
+            continue;
+        }
+        char utf8_std[4096];
+        wide_to_utf8_buf(cand_path, utf8_std, sizeof(utf8_std));
+        char loaded_name[64] = {0};
+        YkStatus st = yk_space_load_module_file(space, utf8_std, loaded_name, sizeof(loaded_name));
+        if (st != YK_OK) {
+            if (st != YK_ERR_PANIC) {
+                fprintf(stderr, "error: failed to preload std '%s': %s\n", utf8_std, yk_space_last_error(space));
+            }
+            return 0;
+        }
+        return 1;
+    }
+    return 1;
+}
+
 static int run_host_main(int argc, wchar_t** argv) {
-    if (argc != 2) {
-        fprintf(stderr, "Usage: yani-host <file.ykb|file.ykn>\n");
+    if (argc < 2) {
+        fprintf(stderr, "Usage: yani-host <mod1> [mod2 ... entry_mod]\n");
         return YK_HOST_EXIT_USAGE;
     }
     yk_vm_install();
-
-    char utf8_path[4096];
-    wide_to_utf8_buf(argv[1], utf8_path, sizeof(utf8_path));
-    if (utf8_path[0] == '\0') {
-        fprintf(stderr, "error: invalid module file path\n");
-        return YK_HOST_EXIT_USAGE;
-    }
 
     YkSpace* space = yk_space_create();
     if (space == NULL) {
@@ -71,21 +150,49 @@ static int run_host_main(int argc, wchar_t** argv) {
     }
     yk_space_register_std_natives(space);
     yk_space_set_external_enabled(space, 1);
-    register_parent_search_dir(space, argv[1]);
 
-    char mod_name[256] = {0};
-    YkStatus st = yk_space_load_module_file(space, utf8_path, mod_name, sizeof(mod_name));
-    if (st != YK_OK) {
-        int code = (st == YK_ERR_PANIC) ? YK_HOST_EXIT_PANIC : YK_HOST_EXIT_USAGE;
-        if (st != YK_ERR_PANIC) {
-            fprintf(stderr, "error: %s\n", yk_space_last_error(space));
+    int has_explicit_std = 0;
+    for (int i = 1; i < argc; ++i) {
+        register_parent_search_dir(space, argv[i]);
+        if (is_std_module_path_w(argv[i])) {
+            has_explicit_std = 1;
         }
-        yk_space_destroy(space);
-        return code;
+    }
+
+    if (!has_explicit_std) {
+        int prefer_ykb = probe_is_ykb_file(argv[argc - 1]);
+        if (!try_preload_sdk_std(space, prefer_ykb)) {
+            yk_space_destroy(space);
+            return YK_HOST_EXIT_USAGE;
+        }
+    }
+
+    char entry_mod_name[256] = {0};
+    for (int i = 1; i < argc; ++i) {
+        char utf8_path[4096];
+        wide_to_utf8_buf(argv[i], utf8_path, sizeof(utf8_path));
+        if (utf8_path[0] == '\0') {
+            fprintf(stderr, "error: invalid module file path\n");
+            yk_space_destroy(space);
+            return YK_HOST_EXIT_USAGE;
+        }
+        char mod_name[256] = {0};
+        YkStatus st = yk_space_load_module_file(space, utf8_path, mod_name, sizeof(mod_name));
+        if (st != YK_OK) {
+            int code = (st == YK_ERR_PANIC) ? YK_HOST_EXIT_PANIC : YK_HOST_EXIT_USAGE;
+            if (st != YK_ERR_PANIC) {
+                fprintf(stderr, "error: %s\n", yk_space_last_error(space));
+            }
+            yk_space_destroy(space);
+            return code;
+        }
+        if (i == argc - 1) {
+            snprintf(entry_mod_name, sizeof(entry_mod_name), "%s", mod_name);
+        }
     }
 
     int32_t exit_code = 0;
-    st = yk_space_call_main(space, mod_name, &exit_code);
+    YkStatus st = yk_space_call_main(space, entry_mod_name, &exit_code);
     if (st != YK_OK) {
         int code = (st == YK_ERR_PANIC) ? YK_HOST_EXIT_PANIC : YK_HOST_EXIT_USAGE;
         if (st != YK_ERR_PANIC) {

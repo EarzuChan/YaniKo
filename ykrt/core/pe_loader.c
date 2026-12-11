@@ -242,6 +242,8 @@ static void fill_runtime_api(YkRuntimeApi* api, uint32_t slot_id) {
     api->space_singleton_get = yk_space_singleton_get;
     api->space_call_native = yk_space_call_native;
     api->space_external_get = yk_space_external_get;
+    api->space_import_get = yk_space_import_get;
+    api->space_call_import_vm = yk_space_call_import_vm;
     api->external_enter = yk_external_enter;
     api->external_leave = yk_external_leave;
     api->external_wstr_begin = yk_external_wstr_begin;

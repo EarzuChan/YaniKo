@@ -145,6 +145,7 @@ void testPanicHook(YkSpace* /*space*/, const char* message, const YkStackFrameIn
 
 void registerAllTestNatives(YkSpace* space, bool useMulForAdd = false) {
     yk_space_register_std_natives(space);
+    (void)yk_space_load_module_file(space, YK_STD_YKN_PATH, nullptr, 0u);
     yk_space_register_native(space, "host.add_i32", useMulForAdd ? yk_bind<&cppMul>() : yk_bind<&cppAdd>());
     yk_space_register_native(space, "host.flip_point", yk_bind<&cppFlipPoint>());
     yk_space_register_native(space, "host.greet", yk_bind<&cppGreet>());
@@ -389,6 +390,7 @@ void runSpaceTests(LoadMode mode, const std::vector<uint8_t>& ykn, const std::ve
     // 7. 缺失原生函数时加载失败且报缺名
     YkSpace* badSp = yk_space_create();
     yk_space_register_std_natives(badSp);
+    CHECK(yk_space_load_module_file(badSp, YK_STD_YKN_PATH, nullptr, 0u) == YK_OK);
     yk_space_register_native(badSp, "host.add_i32", yk_bind<&cppAdd>());
     yk_space_register_native(badSp, "host.flip_point", yk_bind<&cppFlipPoint>());
     // 故意漏注册 host.greet
@@ -536,7 +538,16 @@ void runPhase3HostTests(LoadMode mode, const std::vector<uint8_t>& ykn, const st
 }
 
 std::vector<uint8_t> compilePeerVmBytecode() {
+    std::ifstream hifs(YK_HOST_MOD_PATH, std::ios::binary);
+    CHECK(static_cast<bool>(hifs));
+    std::ostringstream hss;
+    hss << hifs.rdbuf();
+    std::string hostSrc = hss.str();
+
     const std::string peerSrc = R"yk(
+import host_mod.PeerWorker
+import host_mod.SamCompute
+
 fun makeVmLeaf(bias: Int): (Int) -> Int {
     var acc = bias
     return { d ->
@@ -568,15 +579,6 @@ fun driveVmClosureChurn(cb: (Int) -> Int, iters: Int): Int {
     return total
 }
 
-interface PeerWorker {
-    fun work(cb: (Int) -> Int, x: Int): Int
-    val label: String
-}
-
-fun interface SamCompute {
-    fun calc(v: Int): Int
-}
-
 class VmPeerImpl(val scale: Int, override val label: String) : PeerWorker {
     override fun work(cb: (Int) -> Int, x: Int): Int = cb(x * scale) + label.length
     fun toString(): String = "VmPeer($label,$scale)"
@@ -600,14 +602,18 @@ fun makeVmSam(k: Int): SamCompute = SamCompute { it * k + 7 }
 fun vmCallViaSam(s: SamCompute, x: Int): Int = s.calc(x)
 fun vmInspectAnyPair(a: AnyRef, b: AnyRef): String = "${a.toString()}|${a.hashCode()}|${a == b}"
 )yk";
-    YkCompileOptions opts{};
+    YkSourceFile peerFile{"vm_peer.yk", peerSrc.data(), peerSrc.size()};
+    YkSourceFile hostFile{"host_mod.yk", hostSrc.data(), hostSrc.size()};
+    YkDepModule hostDep{"host_mod", 1, &hostFile, 1u};
+    YkCompileModuleOptions opts{};
     opts.module_name = "vm_peer";
-    opts.file_path = "vm_peer.yk";
-    opts.source_utf8 = peerSrc.data();
-    opts.source_len = peerSrc.size();
+    opts.files = &peerFile;
+    opts.file_count = 1u;
+    opts.deps = &hostDep;
+    opts.dep_count = 1u;
     opts.mode = YK_COMPILE_BYTECODE;
     opts.arch = YK_ARCH_X64;
-    YkCompileResult* res = yk_compile(&opts);
+    YkCompileResult* res = yk_compile_module(&opts);
     CHECK(res != nullptr);
     CHECK(yk_compile_succeeded(res) == 1);
     size_t sz = 0;
@@ -1030,9 +1036,10 @@ void runImageLoaderAndSecurityTests(const std::vector<uint8_t>& hostYkn, const s
 }
 
 std::vector<uint8_t> compileInlineSourceToBytecode(const std::string& modName, const std::string& src) {
+    std::string filePath = modName + ".yk";
     YkCompileOptions opts{};
     opts.module_name = modName.c_str();
-    opts.file_path = (modName + ".yk").c_str();
+    opts.file_path = filePath.c_str();
     opts.source_utf8 = src.data();
     opts.source_len = src.size();
     opts.mode = YK_COMPILE_BYTECODE;
@@ -1098,6 +1105,7 @@ fun getTag(): Int = isoTag()
     {
         YkSpace* sp = yk_space_create();
         CHECK(yk_space_register_std_natives(sp) == YK_OK);
+        CHECK(yk_space_load_module_file(sp, YK_STD_YKN_PATH, nullptr, 0u) == YK_OK);
         CHECK(yk_space_get_external_enabled(sp) == 0);
         CHECK(yk_space_load_module(sp, isoBc.data(), isoBc.size(), nullptr, 0u) == YK_ERR_DENIED);
         CHECK(yk_space_load_module_file(sp, isoYknPath.string().c_str(), nullptr, 0u) == YK_ERR_DENIED);
@@ -1109,6 +1117,7 @@ fun getTag(): Int = isoTag()
     {
         YkSpace* sp = yk_space_create();
         CHECK(yk_space_register_std_natives(sp) == YK_OK);
+        CHECK(yk_space_load_module_file(sp, YK_STD_YKN_PATH, nullptr, 0u) == YK_OK);
         yk_space_set_external_enabled(sp, 1);
         CHECK(yk_space_load_module(sp, isoBc.data(), isoBc.size(), nullptr, 0u) == YK_ERR_NOT_FOUND);
         CHECK(std::string(yk_space_last_error(sp)).find("yk_ext_iso.dll") != std::string::npos);
@@ -1126,6 +1135,8 @@ fun getTag(): Int = isoTag()
         YkSpace* spB = yk_space_create();
         CHECK(yk_space_register_std_natives(spA) == YK_OK);
         CHECK(yk_space_register_std_natives(spB) == YK_OK);
+        CHECK(yk_space_load_module_file(spA, YK_STD_YKN_PATH, nullptr, 0u) == YK_OK);
+        CHECK(yk_space_load_module_file(spB, YK_STD_YKN_PATH, nullptr, 0u) == YK_OK);
         yk_space_set_external_enabled(spA, 1);
         yk_space_set_external_enabled(spB, 1);
         CHECK(yk_space_add_external_search_dir(spA, YK_EXT_ISO_A_DIR) == YK_OK);
@@ -1212,6 +1223,7 @@ fun verifyHeapAndClosureAlign(): Int {
     for (LoadMode mode : allModes) {
         YkSpace* sp = yk_space_create();
         CHECK(yk_space_register_std_natives(sp) == YK_OK);
+        CHECK(yk_space_load_module_file(sp, YK_STD_YKN_PATH, nullptr, 0u) == YK_OK);
         CHECK(yk_space_register_native(sp, "host.check_obj_align", yk_bind<&cppCheckObjAlign>()) == YK_OK);
         CHECK(yk_space_register_native(sp, "host.check_clo_env_align", yk_bind<&cppCheckClosureEnvAlign>()) == YK_OK);
         if (mode == LoadMode::VmBytes) {
@@ -1250,6 +1262,7 @@ fun invokeTailPaddedFromVm(cb: (S4096, Byte) -> Int): Int {
 
         YkSpace* sp = yk_space_create();
         CHECK(yk_space_register_std_natives(sp) == YK_OK);
+        CHECK(yk_space_load_module_file(sp, YK_STD_YKN_PATH, nullptr, 0u) == YK_OK);
         CHECK(yk_space_load_module_file(sp, aotCloYkn.string().c_str(), nullptr, 0u) == YK_OK);
         CHECK(yk_space_load_module(sp, vmCallerBc.data(), vmCallerBc.size(), nullptr, 0u) == YK_OK);
 

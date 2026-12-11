@@ -81,13 +81,37 @@ target_include_directories(ykrt_vm
 target_link_libraries(ykrt_vm PUBLIC ykrt_core)
 yk_apply_common_flags(ykrt_vm)
 
-set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/std/prelude/Prelude.yk")
-file(READ "${CMAKE_CURRENT_SOURCE_DIR}/std/prelude/Prelude.yk" YK_PRELUDE_SRC_RAW)
-configure_file("${CMAKE_CURRENT_SOURCE_DIR}/ykc/prelude_embed.hpp.in" "${CMAKE_BINARY_DIR}/generated/yk_prelude_embed.hpp" @ONLY)
+file(GLOB_RECURSE YK_STD_YK_FILES "${CMAKE_CURRENT_SOURCE_DIR}/std/src/*.yk")
+foreach(STD_F IN LISTS YK_STD_YK_FILES)
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${STD_F}")
+endforeach()
+set(YK_STD_EMBED_HPP "${CMAKE_BINARY_DIR}/generated/yk_std_sources.hpp")
+execute_process(
+    COMMAND "${CMAKE_COMMAND}"
+        "-DSTD_SRC_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std/src"
+        "-DOUT_DIR=${CMAKE_BINARY_DIR}/generated"
+        -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/GenStdEmbed.cmake"
+    RESULT_VARIABLE YK_STD_GEN_RES
+)
+if(NOT YK_STD_GEN_RES EQUAL 0)
+    message(FATAL_ERROR "Failed to generate yk_std_sources.hpp")
+endif()
+add_custom_command(
+    OUTPUT "${YK_STD_EMBED_HPP}"
+    COMMAND "${CMAKE_COMMAND}"
+        "-DSTD_SRC_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std/src"
+        "-DOUT_DIR=${CMAKE_BINARY_DIR}/generated"
+        -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/GenStdEmbed.cmake"
+    DEPENDS ${YK_STD_YK_FILES} "${CMAKE_CURRENT_SOURCE_DIR}/cmake/GenStdEmbed.cmake"
+    COMMENT "Generating yk_std_sources.hpp from std/src/*.yk"
+    VERBATIM
+)
 
 # 编译器库（C++20）
 add_library(ykc STATIC
     ykc/common/diagnostic.hpp
+    ykc/common/manifest.hpp
+    ykc/common/manifest.cpp
     ykc/common/types.hpp
     ykc/common/types.cpp
     ykc/frontend/token.hpp
@@ -101,6 +125,7 @@ add_library(ykc STATIC
     ykc/frontend/typechecker.cpp
     ykc/frontend/typechecker_expr.cpp
     ykc/frontend/typechecker_generics.cpp
+    ykc/frontend/typechecker_modules.cpp
     ykc/frontend/hir_inliner.hpp
     ykc/frontend/hir_inliner.cpp
     ykc/lowering/lir.hpp
@@ -161,11 +186,14 @@ add_executable(yani
 target_include_directories(yani PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/include"
     "${CMAKE_CURRENT_SOURCE_DIR}/cli"
+    "${CMAKE_CURRENT_SOURCE_DIR}/ykc"
 )
 target_link_libraries(yani PRIVATE ykc ykrt_vm ykrt_core)
 target_compile_definitions(yani PRIVATE
     "YK_DEFAULT_INCLUDE_DIR=\"${CMAKE_CURRENT_SOURCE_DIR}/include\""
     "YK_DEFAULT_LIB_DIR=\"${CMAKE_BINARY_DIR}/lib\""
+    "YK_DEFAULT_BIN_DIR=\"${CMAKE_BINARY_DIR}/bin\""
+    "YK_DEFAULT_STD_DIR=\"${CMAKE_CURRENT_SOURCE_DIR}/std\""
     "YK_DEFAULT_IMAGE_SUPPORT_SRC=\"${CMAKE_CURRENT_SOURCE_DIR}/ykrt/core/image_support.c\""
 )
 yk_apply_common_flags(yani)
@@ -227,6 +255,7 @@ add_executable(yk_tests
     tests/unit/test_lowering.cpp
     tests/unit/test_runtime_vm.cpp
     tests/unit/test_aot.cpp
+    tests/unit/test_multimodule.cpp
     tests/runner/case_runner.hpp
     tests/runner/case_runner.cpp
 )
@@ -237,6 +266,12 @@ target_include_directories(yk_tests PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/tests"
 )
 target_link_libraries(yk_tests PRIVATE ykc ykrt_vm ykrt_core c_header_check)
+target_compile_definitions(yk_tests PRIVATE
+    "YK_DEFAULT_STD_DIR=\"${CMAKE_CURRENT_SOURCE_DIR}/std\""
+    "YK_DEFAULT_BIN_DIR=\"${CMAKE_BINARY_DIR}/bin\""
+    "YK_STD_YKB_PATH=\"${CMAKE_BINARY_DIR}/bin/std.ykb\""
+    "YK_STD_YKN_PATH=\"${CMAKE_BINARY_DIR}/bin/std_${YK_TARGET_ARCH}.ykn\""
+)
 add_dependencies(yk_tests c_aot_image_header_check yk_ext_test)
 yk_apply_common_flags(yk_tests)
 
@@ -249,8 +284,29 @@ if(YK_TARGET_ARCH STREQUAL "arm64" AND NOT YK_HOST_IS_ARM64)
     set(YK_IS_CROSS TRUE)
 endif()
 
-# 只链接 ykrt_core 的纯 AOT 验证程序与宿主集成测试（本机非交叉编译时生成 .ykn 并运行）
+# 标准库独立模块产物 std.ykb / std_<arch>.ykn 与测试集成目标（本机非交叉编译时构建）
 if(NOT YK_IS_CROSS)
+    set(YK_STD_YKB_OUT "${CMAKE_BINARY_DIR}/bin/std.ykb")
+    set(YK_STD_YKN_OUT "${CMAKE_BINARY_DIR}/bin/std_${YK_TARGET_ARCH}.ykn")
+    add_custom_command(
+        OUTPUT "${YK_STD_YKB_OUT}"
+        COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_BINARY_DIR}/bin"
+        COMMAND yani build "${CMAKE_CURRENT_SOURCE_DIR}/std" --bytecode --out "${YK_STD_YKB_OUT}"
+        DEPENDS yani "${CMAKE_CURRENT_SOURCE_DIR}/std/yani.yaml" ${YK_STD_YK_FILES}
+        COMMENT "Building standard library bytecode module std.ykb"
+        VERBATIM
+    )
+    add_custom_command(
+        OUTPUT "${YK_STD_YKN_OUT}"
+        COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_BINARY_DIR}/bin"
+        COMMAND yani build "${CMAKE_CURRENT_SOURCE_DIR}/std" --aot --target "${YK_TARGET_ARCH}" --out "${YK_STD_YKN_OUT}"
+        DEPENDS yani ykimage_support "${CMAKE_CURRENT_SOURCE_DIR}/std/yani.yaml" ${YK_STD_YK_FILES}
+        COMMENT "Building standard library native module std_${YK_TARGET_ARCH}.ykn"
+        VERBATIM
+    )
+    add_custom_target(yk_std_modules ALL DEPENDS "${YK_STD_YKB_OUT}" "${YK_STD_YKN_OUT}")
+    add_dependencies(yk_tests yk_std_modules)
+
     set(PURE_AOT_MOD_YKN "${CMAKE_BINARY_DIR}/generated/pure_aot_mod.ykn")
     add_custom_command(
         OUTPUT "${PURE_AOT_MOD_YKN}"
@@ -266,10 +322,13 @@ if(NOT YK_IS_CROSS)
         tests/pure_aot/pure_aot_host.c
     )
     target_include_directories(pure_aot_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
-    target_compile_definitions(pure_aot_test PRIVATE "YK_PURE_AOT_YKN_PATH=\"${PURE_AOT_MOD_YKN}\"")
+    target_compile_definitions(pure_aot_test PRIVATE
+        "YK_PURE_AOT_YKN_PATH=\"${PURE_AOT_MOD_YKN}\""
+        "YK_STD_YKN_PATH=\"${YK_STD_YKN_OUT}\""
+    )
     target_link_libraries(pure_aot_test PRIVATE ykrt_core)
     yk_apply_common_flags(pure_aot_test)
-    add_dependencies(pure_aot_test pure_aot_mod_image)
+    add_dependencies(pure_aot_test pure_aot_mod_image yk_std_modules)
 
     set(HOST_MOD_YKN "${CMAKE_BINARY_DIR}/generated/host_mod.ykn")
     add_custom_command(
@@ -300,13 +359,15 @@ if(NOT YK_IS_CROSS)
         "YK_HOST_MOD_YKN_PATH=\"${HOST_MOD_YKN}\""
         "YK_HOST_INIT_PANIC_YKN_PATH=\"${HOST_INIT_PANIC_YKN}\""
         "YK_YANI_EXE_PATH=\"$<TARGET_FILE:yani>\""
+        "YK_STD_YKB_PATH=\"${YK_STD_YKB_OUT}\""
+        "YK_STD_YKN_PATH=\"${YK_STD_YKN_OUT}\""
         "YK_EXT_TEST_DIR=\"${CMAKE_BINARY_DIR}/ext_test_dll\""
         "YK_EXT_ISO_A_DIR=\"${CMAKE_BINARY_DIR}/ext_iso_a\""
         "YK_EXT_ISO_B_DIR=\"${CMAKE_BINARY_DIR}/ext_iso_b\""
     )
     target_link_libraries(host_tests PRIVATE ykc ykrt_vm ykrt_core)
     yk_apply_common_flags(host_tests)
-    add_dependencies(host_tests host_mod_images yani yk_ext_test yk_ext_iso_a yk_ext_iso_b)
+    add_dependencies(host_tests host_mod_images yk_std_modules yani yk_ext_test yk_ext_iso_a yk_ext_iso_b)
 endif()
 
 # 格式检查目标

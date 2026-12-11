@@ -1,0 +1,37 @@
+namespace std
+
+// 读取 String 指定偏移处的 UTF-8 字节
+@Native("yk.str_byte_at")
+internal fun _nativeStrByteAt(s: String, index: Int): UByte
+
+internal class StringBytesList(private val s: String) : List<UByte> {
+    public override val size: Int
+        get() = s.length
+
+    public override fun isEmpty(): Boolean = s.length == 0
+
+    public override operator fun get(index: Int): UByte {
+        if (index < 0 || index >= s.length) {
+            panic("String.bytes index out of bounds")
+        }
+        return _nativeStrByteAt(s, index)
+    }
+
+    public override operator fun contains(element: UByte): Boolean = indexOf(element) >= 0
+
+    public override fun indexOf(element: UByte): Int {
+        var i = 0
+        while (i < s.length) {
+            if (_nativeStrByteAt(s, i) == element) {
+                return i
+            }
+            i++
+        }
+        return -1
+    }
+
+    public override operator fun iterator(): Iterator<UByte> = ListIndexIterator(this)
+}
+
+public val String.bytes: List<UByte>
+    get() = StringBytesList(this)

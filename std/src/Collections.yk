@@ -1,0 +1,688 @@
+namespace std
+
+// 通用迭代器协议
+public interface Iterator<T> {
+    public operator fun hasNext(): Boolean
+    public operator fun next(): T
+}
+
+// 只读列表与可变列表接口
+public interface List<T> {
+    public val size: Int
+    public fun isEmpty(): Boolean
+    public operator fun get(index: Int): T
+    public operator fun contains(element: T): Boolean
+    public fun indexOf(element: T): Int
+    public operator fun iterator(): Iterator<T>
+}
+
+public interface MutableList<T> : List<T> {
+    public fun add(element: T): Boolean
+    public operator fun set(index: Int, element: T)
+    public fun removeAt(index: Int): T
+    public fun clear()
+}
+
+@PublishedApi
+internal class ListIndexIterator<T>(private val list: List<T>) : Iterator<T> {
+    private var idx: Int = 0
+
+    public override operator fun hasNext(): Boolean = idx < list.size
+
+    public override operator fun next(): T {
+        if (idx >= list.size) {
+            panic("iterator has no more elements")
+        }
+        val item = list[idx]
+        idx++
+        return item
+    }
+}
+
+// 基于 std 内部连续 GC 数组原语的动态数组（值类型零装箱平铺）
+public class ArrayList<T>(initialCapacity: Int = 8) : MutableList<T> {
+    private var data: RawArray<T> = rawArrayAlloc<T>(if (initialCapacity > 0) initialCapacity else 8)
+    private var count: Int = 0
+
+    public override val size: Int
+        get() = count
+
+    public override fun isEmpty(): Boolean = count == 0
+
+    private fun ensureCapacity(minCap: Int) {
+        val curLen = data.length
+        if (minCap <= curLen) {
+            return
+        }
+        var newCap = if (curLen > 0) curLen * 2 else 8
+        while (newCap < minCap) {
+            newCap = newCap * 2
+        }
+        val next = rawArrayAlloc<T>(newCap)
+        if (count > 0) {
+            rawArrayCopy(next, 0, data, 0, count)
+        }
+        data = next
+    }
+
+    public override operator fun get(index: Int): T {
+        if (index < 0 || index >= count) {
+            panic("ArrayList index out of bounds")
+        }
+        return data[index]
+    }
+
+    public override operator fun set(index: Int, element: T) {
+        if (index < 0 || index >= count) {
+            panic("ArrayList index out of bounds")
+        }
+        data[index] = element
+    }
+
+    public override fun add(element: T): Boolean {
+        ensureCapacity(count + 1)
+        data[count] = element
+        count++
+        return true
+    }
+
+    public override fun removeAt(index: Int): T {
+        if (index < 0 || index >= count) {
+            panic("ArrayList index out of bounds")
+        }
+        val removed = data[index]
+        val tailCount = count - index - 1
+        if (tailCount > 0) {
+            rawArrayCopy(data, index, data, index + 1, tailCount)
+        }
+        count--
+        return removed
+    }
+
+    public override fun clear() {
+        count = 0
+        data = rawArrayAlloc<T>(8)
+    }
+
+    public override fun indexOf(element: T): Int {
+        var i = 0
+        while (i < count) {
+            if (data[i] == element) {
+                return i
+            }
+            i++
+        }
+        return -1
+    }
+
+    public override operator fun contains(element: T): Boolean = indexOf(element) >= 0
+
+    public override operator fun iterator(): Iterator<T> = ListIndexIterator(this)
+
+    public fun toString(): String {
+        var out = "["
+        var i = 0
+        while (i < count) {
+            if (i > 0) {
+                out = out + ", "
+            }
+            out = out + "${data[i]}"
+            i++
+        }
+        return out + "]"
+    }
+}
+
+// 集合接口与哈希集合实现（内部保序紧凑存储 + 哈希索引表）
+public interface Set<T> {
+    public val size: Int
+    public fun isEmpty(): Boolean
+    public operator fun contains(element: T): Boolean
+    public operator fun iterator(): Iterator<T>
+}
+
+public interface MutableSet<T> : Set<T> {
+    public fun add(element: T): Boolean
+    public fun remove(element: T): Boolean
+    public fun clear()
+}
+
+@PublishedApi
+internal class SetEntryIterator<T>(private val entries: RawArray<T>, private val alive: RawArray<Boolean>, private val entryCount: Int) : Iterator<T> {
+    private var idx: Int = 0
+
+    private fun advance() {
+        while (idx < entryCount && !alive[idx]) {
+            idx++
+        }
+    }
+
+    public override operator fun hasNext(): Boolean {
+        advance()
+        return idx < entryCount
+    }
+
+    public override operator fun next(): T {
+        advance()
+        if (idx >= entryCount) {
+            panic("iterator has no more elements")
+        }
+        val item = entries[idx]
+        idx++
+        return item
+    }
+}
+
+public class HashSet<T>(initialCapacity: Int = 8) : MutableSet<T> {
+    private var entries: RawArray<T> = rawArrayAlloc<T>(if (initialCapacity > 0) initialCapacity else 8)
+    private var alive: RawArray<Boolean> = rawArrayAlloc<Boolean>(if (initialCapacity > 0) initialCapacity else 8)
+    private var buckets: RawArray<Int> = rawArrayAlloc<Int>(16)
+    private var entryCount: Int = 0
+    private var liveCount: Int = 0
+
+    init {
+        initBuckets(buckets)
+    }
+
+    private fun initBuckets(b: RawArray<Int>) {
+        var i = 0
+        while (i < b.length) {
+            b[i] = -1
+            i++
+        }
+    }
+
+    private fun hashSlot(elem: T, mask: Int): Int {
+        val h = elem.hashCode()
+        return (h xor (h ushr 16)) and mask
+    }
+
+    private fun rehash(newBucketLen: Int) {
+        val nb = rawArrayAlloc<Int>(newBucketLen)
+        initBuckets(nb)
+        val mask = newBucketLen - 1
+        var i = 0
+        while (i < entryCount) {
+            if (alive[i]) {
+                var slot = hashSlot(entries[i], mask)
+                while (nb[slot] >= 0) {
+                    slot = (slot + 1) and mask
+                }
+                nb[slot] = i
+            }
+            i++
+        }
+        buckets = nb
+    }
+
+    private fun ensureEntryCapacity(minCap: Int) {
+        if (minCap <= entries.length) {
+            return
+        }
+        val newCap = entries.length * 2
+        val ne = rawArrayAlloc<T>(newCap)
+        val na = rawArrayAlloc<Boolean>(newCap)
+        rawArrayCopy(ne, 0, entries, 0, entryCount)
+        rawArrayCopy(na, 0, alive, 0, entryCount)
+        entries = ne
+        alive = na
+    }
+
+    public override val size: Int
+        get() = liveCount
+
+    public override fun isEmpty(): Boolean = liveCount == 0
+
+    private fun findEntryIndex(element: T): Int {
+        val mask = buckets.length - 1
+        var slot = hashSlot(element, mask)
+        var probes = 0
+        while (probes < buckets.length) {
+            val eidx = buckets[slot]
+            if (eidx == -1) {
+                return -1
+            }
+            if (eidx >= 0 && alive[eidx] && entries[eidx] == element) {
+                return eidx
+            }
+            slot = (slot + 1) and mask
+            probes++
+        }
+        return -1
+    }
+
+    public override operator fun contains(element: T): Boolean = findEntryIndex(element) >= 0
+
+    public override fun add(element: T): Boolean {
+        if (findEntryIndex(element) >= 0) {
+            return false
+        }
+        if ((entryCount + 1) * 2 >= buckets.length) {
+            rehash(buckets.length * 2)
+        }
+        ensureEntryCapacity(entryCount + 1)
+        val idx = entryCount
+        entries[idx] = element
+        alive[idx] = true
+        entryCount++
+        liveCount++
+
+        val mask = buckets.length - 1
+        var slot = hashSlot(element, mask)
+        while (buckets[slot] >= 0) {
+            slot = (slot + 1) and mask
+        }
+        buckets[slot] = idx
+        return true
+    }
+
+    public override fun remove(element: T): Boolean {
+        val mask = buckets.length - 1
+        var slot = hashSlot(element, mask)
+        var probes = 0
+        while (probes < buckets.length) {
+            val eidx = buckets[slot]
+            if (eidx == -1) {
+                return false
+            }
+            if (eidx >= 0 && alive[eidx] && entries[eidx] == element) {
+                alive[eidx] = false
+                buckets[slot] = -2
+                liveCount--
+                return true
+            }
+            slot = (slot + 1) and mask
+            probes++
+        }
+        return false
+    }
+
+    public override fun clear() {
+        entries = rawArrayAlloc<T>(8)
+        alive = rawArrayAlloc<Boolean>(8)
+        buckets = rawArrayAlloc<Int>(16)
+        initBuckets(buckets)
+        entryCount = 0
+        liveCount = 0
+    }
+
+    public override operator fun iterator(): Iterator<T> = SetEntryIterator<T>(entries, alive, entryCount)
+}
+
+// 映射接口与哈希映射实现（含 tryGet 区分“键不存在”与“值为 null”）
+public interface Map<K, V> {
+    public val size: Int
+    public fun isEmpty(): Boolean
+    public operator fun get(key: K): V?
+    public fun tryGet(key: K): Result<V, Unit>
+    public fun containsKey(key: K): Boolean
+    public operator fun contains(key: K): Boolean
+    public operator fun iterator(): Iterator<Pair<K, V>>
+}
+
+public interface MutableMap<K, V> : Map<K, V> {
+    public operator fun set(key: K, value: V)
+    public fun put(key: K, value: V): V?
+    public fun remove(key: K): V?
+    public fun clear()
+}
+
+@PublishedApi
+internal class MapEntryIterator<K, V>(private val keys: RawArray<K>, private val vals: RawArray<V>, private val alive: RawArray<Boolean>, private val entryCount: Int) : Iterator<Pair<K, V>> {
+    private var idx: Int = 0
+
+    private fun advance() {
+        while (idx < entryCount && !alive[idx]) {
+            idx++
+        }
+    }
+
+    public override operator fun hasNext(): Boolean {
+        advance()
+        return idx < entryCount
+    }
+
+    public override operator fun next(): Pair<K, V> {
+        advance()
+        if (idx >= entryCount) {
+            panic("iterator has no more elements")
+        }
+        val pair = Pair(keys[idx], vals[idx])
+        idx++
+        return pair
+    }
+}
+
+public class HashMap<K, V>(initialCapacity: Int = 8) : MutableMap<K, V> {
+    private var keys: RawArray<K> = rawArrayAlloc<K>(if (initialCapacity > 0) initialCapacity else 8)
+    private var vals: RawArray<V> = rawArrayAlloc<V>(if (initialCapacity > 0) initialCapacity else 8)
+    private var alive: RawArray<Boolean> = rawArrayAlloc<Boolean>(if (initialCapacity > 0) initialCapacity else 8)
+    private var buckets: RawArray<Int> = rawArrayAlloc<Int>(16)
+    private var entryCount: Int = 0
+    private var liveCount: Int = 0
+
+    init {
+        initBuckets(buckets)
+    }
+
+    private fun initBuckets(b: RawArray<Int>) {
+        var i = 0
+        while (i < b.length) {
+            b[i] = -1
+            i++
+        }
+    }
+
+    private fun hashSlot(k: K, mask: Int): Int {
+        val h = k.hashCode()
+        return (h xor (h ushr 16)) and mask
+    }
+
+    private fun rehash(newBucketLen: Int) {
+        val nb = rawArrayAlloc<Int>(newBucketLen)
+        initBuckets(nb)
+        val mask = newBucketLen - 1
+        var i = 0
+        while (i < entryCount) {
+            if (alive[i]) {
+                var slot = hashSlot(keys[i], mask)
+                while (nb[slot] >= 0) {
+                    slot = (slot + 1) and mask
+                }
+                nb[slot] = i
+            }
+            i++
+        }
+        buckets = nb
+    }
+
+    private fun ensureEntryCapacity(minCap: Int) {
+        if (minCap <= keys.length) {
+            return
+        }
+        val newCap = keys.length * 2
+        val nk = rawArrayAlloc<K>(newCap)
+        val nv = rawArrayAlloc<V>(newCap)
+        val na = rawArrayAlloc<Boolean>(newCap)
+        rawArrayCopy(nk, 0, keys, 0, entryCount)
+        rawArrayCopy(nv, 0, vals, 0, entryCount)
+        rawArrayCopy(na, 0, alive, 0, entryCount)
+        keys = nk
+        vals = nv
+        alive = na
+    }
+
+    private fun findEntryIndex(key: K): Int {
+        val mask = buckets.length - 1
+        var slot = hashSlot(key, mask)
+        var probes = 0
+        while (probes < buckets.length) {
+            val eidx = buckets[slot]
+            if (eidx == -1) {
+                return -1
+            }
+            if (eidx >= 0 && alive[eidx] && keys[eidx] == key) {
+                return eidx
+            }
+            slot = (slot + 1) and mask
+            probes++
+        }
+        return -1
+    }
+
+    public override val size: Int
+        get() = liveCount
+
+    public override fun isEmpty(): Boolean = liveCount == 0
+
+    public override fun containsKey(key: K): Boolean = findEntryIndex(key) >= 0
+
+    public override operator fun contains(key: K): Boolean = containsKey(key)
+
+    public override operator fun get(key: K): V? {
+        val idx = findEntryIndex(key)
+        if (idx < 0) {
+            return null
+        }
+        return vals[idx]
+    }
+
+    public override fun tryGet(key: K): Result<V, Unit> {
+        val idx = findEntryIndex(key)
+        if (idx < 0) {
+            return Result.Err(Unit)
+        }
+        return Result.Ok(vals[idx])
+    }
+
+    public override fun put(key: K, value: V): V? {
+        val existing = findEntryIndex(key)
+        if (existing >= 0) {
+            val prev = vals[existing]
+            vals[existing] = value
+            return prev
+        }
+        if ((entryCount + 1) * 2 >= buckets.length) {
+            rehash(buckets.length * 2)
+        }
+        ensureEntryCapacity(entryCount + 1)
+        val idx = entryCount
+        keys[idx] = key
+        vals[idx] = value
+        alive[idx] = true
+        entryCount++
+        liveCount++
+
+        val mask = buckets.length - 1
+        var slot = hashSlot(key, mask)
+        while (buckets[slot] >= 0) {
+            slot = (slot + 1) and mask
+        }
+        buckets[slot] = idx
+        return null
+    }
+
+    public override operator fun set(key: K, value: V) {
+        put(key, value)
+    }
+
+    public override fun remove(key: K): V? {
+        val mask = buckets.length - 1
+        var slot = hashSlot(key, mask)
+        var probes = 0
+        while (probes < buckets.length) {
+            val eidx = buckets[slot]
+            if (eidx == -1) {
+                return null
+            }
+            if (eidx >= 0 && alive[eidx] && keys[eidx] == key) {
+                val prev = vals[eidx]
+                alive[eidx] = false
+                buckets[slot] = -2
+                liveCount--
+                return prev
+            }
+            slot = (slot + 1) and mask
+            probes++
+        }
+        return null
+    }
+
+    public override fun clear() {
+        keys = rawArrayAlloc<K>(8)
+        vals = rawArrayAlloc<V>(8)
+        alive = rawArrayAlloc<Boolean>(8)
+        buckets = rawArrayAlloc<Int>(16)
+        initBuckets(buckets)
+        entryCount = 0
+        liveCount = 0
+    }
+
+    public override operator fun iterator(): Iterator<Pair<K, V>> = MapEntryIterator(keys, vals, alive, entryCount)
+}
+
+// 集合保序构造辅助函数
+public fun <T> emptyList(): List<T> = ArrayList<T>(0)
+
+public fun <T> listOf(vararg items: T): List<T> = items
+
+public fun <T> mutableListOf(vararg items: T): MutableList<T> {
+    val out = ArrayList<T>(items.size)
+    var i = 0
+    while (i < items.size) {
+        out.add(items[i])
+        i++
+    }
+    return out
+}
+
+public fun <T> arrayListOf(vararg items: T): ArrayList<T> {
+    val out = ArrayList<T>(items.size)
+    var i = 0
+    while (i < items.size) {
+        out.add(items[i])
+        i++
+    }
+    return out
+}
+
+public fun <T> emptySet(): Set<T> = HashSet<T>(0)
+
+public fun <T> setOf(vararg items: T): Set<T> {
+    val out = HashSet<T>(items.size)
+    var i = 0
+    while (i < items.size) {
+        out.add(items[i])
+        i++
+    }
+    return out
+}
+
+public fun <T> mutableSetOf(vararg items: T): MutableSet<T> {
+    val out = HashSet<T>(items.size)
+    var i = 0
+    while (i < items.size) {
+        out.add(items[i])
+        i++
+    }
+    return out
+}
+
+public fun <K, V> emptyMap(): Map<K, V> = HashMap<K, V>(0)
+
+public fun <K, V> mapOf(vararg pairs: Pair<K, V>): Map<K, V> {
+    val out = HashMap<K, V>(pairs.size)
+    var i = 0
+    while (i < pairs.size) {
+        val p = pairs[i]
+        out[p.first] = p.second
+        i++
+    }
+    return out
+}
+
+public fun <K, V> mutableMapOf(vararg pairs: Pair<K, V>): MutableMap<K, V> {
+    val out = HashMap<K, V>(pairs.size)
+    var i = 0
+    while (i < pairs.size) {
+        val p = pairs[i]
+        out[p.first] = p.second
+        i++
+    }
+    return out
+}
+
+// 常用集合高阶扩展函数（inline 支持非局部 return 与 ? 传播）
+public inline fun <T> List<T>.forEach(action: (T) -> Unit) {
+    var i = 0
+    while (i < this.size) {
+        action(this[i])
+        i++
+    }
+}
+
+public inline fun <T, R> List<T>.map(transform: (T) -> R): List<R> {
+    val out = ArrayList<R>(this.size)
+    var i = 0
+    while (i < this.size) {
+        out.add(transform(this[i]))
+        i++
+    }
+    return out
+}
+
+public inline fun <T> List<T>.filter(predicate: (T) -> Boolean): List<T> {
+    val out = ArrayList<T>(this.size)
+    var i = 0
+    while (i < this.size) {
+        val elem = this[i]
+        if (predicate(elem)) {
+            out.add(elem)
+        }
+        i++
+    }
+    return out
+}
+
+public inline fun <T> List<T>.any(predicate: (T) -> Boolean): Boolean {
+    var i = 0
+    while (i < this.size) {
+        if (predicate(this[i])) {
+            return true
+        }
+        i++
+    }
+    return false
+}
+
+public inline fun <T> List<T>.all(predicate: (T) -> Boolean): Boolean {
+    var i = 0
+    while (i < this.size) {
+        if (!predicate(this[i])) {
+            return false
+        }
+        i++
+    }
+    return true
+}
+
+public inline fun <T, R> List<T>.fold(initial: R, operation: (R, T) -> R): R {
+    var acc = initial
+    var i = 0
+    while (i < this.size) {
+        acc = operation(acc, this[i])
+        i++
+    }
+    return acc
+}
+
+public fun <T> List<T>.first(): T {
+    if (this.isEmpty()) {
+        panic("List is empty")
+    }
+    return this[0]
+}
+
+public fun <T> List<T>.firstOrNull(): T? = if (this.isEmpty()) null else this[0]
+
+public fun <T> List<T>.last(): T {
+    if (this.isEmpty()) {
+        panic("List is empty")
+    }
+    return this[this.size - 1]
+}
+
+public fun <T> List<T>.lastOrNull(): T? = if (this.isEmpty()) null else this[this.size - 1]
+
+public fun <T> List<T>.joinToString(separator: String = ", "): String {
+    var out = ""
+    var i = 0
+    while (i < this.size) {
+        if (i > 0) {
+            out = out + separator
+        }
+        out = out + "${this[i]}"
+        i++
+    }
+    return out
+}

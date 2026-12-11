@@ -501,6 +501,11 @@ TypeId TypeChecker::instantiateGenericType(const std::string& baseName, const st
     }
     const GenericTypeTemplate& tmpl = it->second;
     const AstTypeDecl& decl = *tmpl.astDecl;
+    checkPrivateDepLeak(tmpl.ownerModule, tmpl.name, loc, file);
+    if (tmpl.isDep && tmpl.ownerModule != m_moduleName) {
+        std::string ns = tmpl.ownerNamespace.empty() ? tmpl.ownerModule : tmpl.ownerNamespace;
+        recordImportedBodyContract(tmpl.ownerModule, "gtype:" + ns + "::" + tmpl.name, decl.bodyTokenHash);
+    }
     if (!checkTypeParamConstraints(decl.typeParams, decl.whereConstraints, rawArgs, loc, file)) {
         return INVALID_TYPE_ID;
     }
@@ -857,6 +862,8 @@ void TypeChecker::drainPendingGenericInstantiations(HirModule& mod) {
             auto sit = m_structs.find(item.typeId);
             if (sit != m_structs.end()) {
                 auto& meta = sit->second;
+                std::string savedFile = m_currentFile;
+                m_currentFile = meta.sourceFile;
                 checkPropertyAccessors(meta, mod);
                 if (meta.primaryCtorFuncId != INVALID_LIR_ID) {
                     checkTypePrimaryCtor(meta, mod);
@@ -871,6 +878,7 @@ void TypeChecker::drainPendingGenericInstantiations(HirModule& mod) {
                         }
                     }
                 }
+                m_currentFile = savedFile;
             }
             m_typeParamStack.pop_back();
         }
@@ -878,9 +886,12 @@ void TypeChecker::drainPendingGenericInstantiations(HirModule& mod) {
             PendingGenericFuncBody item = std::move(m_pendingGenericFuncBodies.back());
             m_pendingGenericFuncBodies.pop_back();
             if (item.funcId < m_funcChecked.size() && !m_funcChecked[item.funcId]) {
+                std::string savedFile = m_currentFile;
+                m_currentFile = m_funcSigs[item.funcId].sourceFile;
                 m_typeParamStack.push_back(GenericTypeArgScope{item.typeParamBindings});
                 checkFunction(item.funcId, mod);
                 m_typeParamStack.pop_back();
+                m_currentFile = savedFile;
             }
         }
     }
@@ -1001,6 +1012,12 @@ uint32_t TypeChecker::instantiateGenericFunc(const GenericFuncTemplate& tmpl, si
     outLogicalRetType = INVALID_TYPE_ID;
     outLogicalParamTypes.clear();
     const AstFuncDecl& f = *tmpl.astDecl;
+    checkPrivateDepLeak(tmpl.ownerModule, tmpl.name, loc, m_currentFile);
+    if (tmpl.isDep && tmpl.ownerModule != m_moduleName) {
+        std::string ns = tmpl.ownerNamespace.empty() ? tmpl.ownerModule : tmpl.ownerNamespace;
+        std::string bkey = "gfunc:" + ns + "::" + (f.hasReceiver ? ("ext." + f.receiverType.name + ".") : "") + tmpl.name + "#" + std::to_string(f.params.size());
+        recordImportedBodyContract(tmpl.ownerModule, bkey, f.bodyTokenHash);
+    }
     if (!checkTypeParamConstraints(f.typeParams, f.whereConstraints, rawArgs, loc, tmpl.sourceFile)) {
         return INVALID_LIR_ID;
     }
@@ -1157,6 +1174,14 @@ uint32_t TypeChecker::instantiateGenericFunc(const GenericFuncTemplate& tmpl, si
     }
     for (size_t pi = 0; pi < f.params.size(); ++pi) {
         TypeId pt = resolveTypeName(f.params[pi].type, tmpl.sourceFile);
+        if (f.params[pi].isVararg) {
+            sig.varargParamIndex = static_cast<int32_t>(paramBase + static_cast<uint32_t>(pi));
+            sig.varargElemType = pt;
+            TypeId listTid = instantiateGenericType("List", {pt}, f.params[pi].loc, tmpl.sourceFile);
+            if (m_types.isValid(listTid)) {
+                pt = listTid;
+            }
+        }
         if (f.params[pi].type.typeArgs.empty() && !f.params[pi].type.isFuncType && tpIfaceBounds.count(f.params[pi].type.name)) {
             sig.paramInterfaceBounds[paramBase + static_cast<uint32_t>(pi)] = tpIfaceBounds[f.params[pi].type.name];
         }
@@ -1239,6 +1264,7 @@ std::unique_ptr<HirExpr> TypeChecker::tryResolveGenericFuncCall(const AstExpr& e
 
     // 预检非 Lambda 实参以推导类型参数
     std::vector<TypeId> preArgTypes(argViews.size(), INVALID_TYPE_ID);
+    std::vector<bool> preArgHadErr(argViews.size(), false);
     for (size_t i = 0; i < argViews.size(); ++i) {
         if (argViews[i].value && argViews[i].value->kind != AstExpr::Kind::Lambda && argViews[i].value->kind != AstExpr::Kind::FuncRef && argViews[i].value->kind != AstExpr::Kind::NullLit) {
             size_t savedErrs = m_diag.items().size();
@@ -1246,6 +1272,7 @@ std::unique_ptr<HirExpr> TypeChecker::tryResolveGenericFuncCall(const AstExpr& e
             if (m_diag.items().size() == savedErrs && m_types.isValid(h->type)) {
                 preArgTypes[i] = h->type;
             } else {
+                preArgHadErr[i] = true;
                 m_diag.truncate(savedErrs);
             }
         }
@@ -1254,14 +1281,54 @@ std::unique_ptr<HirExpr> TypeChecker::tryResolveGenericFuncCall(const AstExpr& e
     for (size_t ti = 0; ti < it->second.size(); ++ti) {
         const auto& tmpl = it->second[ti];
         const auto& f = *tmpl.astDecl;
-        if (argViews.size() > f.params.size()) {
+        int32_t varargIdx = -1;
+        for (size_t pi = 0; pi < f.params.size(); ++pi) {
+            if (f.params[pi].isVararg) {
+                varargIdx = static_cast<int32_t>(pi);
+                break;
+            }
+        }
+        if (varargIdx < 0 && argViews.size() > f.params.size()) {
             continue;
+        }
+        std::vector<TypeId> inferArgTypes = preArgTypes;
+        if (varargIdx >= 0) {
+            // 对 vararg 实参（含 *spread）统一归一为该 vararg 参数的元素类型参与推导
+            inferArgTypes.assign(f.params.size(), INVALID_TYPE_ID);
+            for (size_t pi = 0; pi < static_cast<size_t>(varargIdx) && pi < preArgTypes.size(); ++pi) {
+                inferArgTypes[pi] = preArgTypes[pi];
+            }
+            for (size_t ai = static_cast<size_t>(varargIdx); ai < argViews.size(); ++ai) {
+                TypeId at = preArgTypes[ai];
+                if (!m_types.isValid(at)) {
+                    continue;
+                }
+                if (argViews[ai].isSpread) {
+                    const TypeInfo& ati = m_types.get(at);
+                    if (!ati.genericDisplayArgs.empty()) {
+                        inferArgTypes[static_cast<size_t>(varargIdx)] = ati.genericDisplayArgs[0];
+                        break;
+                    }
+                } else {
+                    inferArgTypes[static_cast<size_t>(varargIdx)] = at;
+                    break;
+                }
+            }
         }
         std::vector<TypeId> inferred;
         const AstTypeName* retAst = f.hasReturnType ? &f.returnType : nullptr;
-        if (!tryInferGenericArgs(f.typeParams, nullptr, INVALID_TYPE_ID, f.params, preArgTypes, retAst, expectedType, explicitArgs, inferred)) {
+        if (!tryInferGenericArgs(f.typeParams, nullptr, INVALID_TYPE_ID, f.params, inferArgTypes, retAst, expectedType, explicitArgs, inferred)) {
             if (it->second.size() == 1) {
-                diagError(m_currentFile, expr.loc, "cannot infer type arguments for generic function '" + name + "'; specify them explicitly");
+                bool replayedArgErr = false;
+                for (size_t ai = 0; ai < argViews.size(); ++ai) {
+                    if (preArgHadErr[ai] && argViews[ai].value) {
+                        (void)checkExpr(*argViews[ai].value, INVALID_TYPE_ID, false);
+                        replayedArgErr = true;
+                    }
+                }
+                if (!replayedArgErr) {
+                    diagError(m_currentFile, expr.loc, "cannot infer type arguments for generic function '" + name + "'; specify them explicitly");
+                }
                 auto err = std::make_unique<HirExpr>();
                 err->loc = expr.loc;
                 err->type = m_types.invalidType();
@@ -1280,13 +1347,34 @@ std::unique_ptr<HirExpr> TypeChecker::tryResolveGenericFuncCall(const AstExpr& e
             return err;
         }
         checkPublicInlineAccess(m_funcSigs[fid].visibility, m_funcSigs[fid].isPublishedApi, m_funcSigs[fid].name, expr.loc);
+        // 若泛型函数带 vararg，logicalParams 中对应槽位同步包装为 List<logicalElemType>
+        if (varargIdx >= 0 && static_cast<size_t>(varargIdx) < logicalParams.size()) {
+            TypeId elemT = logicalParams[static_cast<size_t>(varargIdx)];
+            TypeId listT = instantiateGenericType("List", {elemT}, expr.loc, m_currentFile);
+            if (m_types.isValid(listT)) {
+                logicalParams[static_cast<size_t>(varargIdx)] = listT;
+            }
+        }
         const auto& sig = m_funcSigs[fid];
+        FuncSig callSigCopy = sig;
+        if (varargIdx >= 0) {
+            callSigCopy.varargParamIndex = varargIdx;
+            if (static_cast<size_t>(varargIdx) < f.params.size()) {
+                GenericTypeArgScope ls;
+                for (size_t i = 0; i < f.typeParams.size(); ++i) {
+                    ls.bindings[f.typeParams[i].name] = inferred[i];
+                }
+                m_typeParamStack.push_back(std::move(ls));
+                callSigCopy.varargElemType = resolveTypeName(f.params[static_cast<size_t>(varargIdx)].type, tmpl.sourceFile);
+                m_typeParamStack.pop_back();
+            }
+        }
         auto out = std::make_unique<HirExpr>();
         out->kind = HirExpr::Kind::Call;
         out->loc = expr.loc;
         out->symbolId = fid;
         out->type = sig.returnType;
-        out->callArgs = checkAndOrderCallArgs(argViews, logicalParams, sig.paramNames, sig.paramDefaults, 0u, nullptr, &sig);
+        out->callArgs = checkAndOrderCallArgs(argViews, logicalParams, sig.paramNames, sig.paramDefaults, 0u, nullptr, &callSigCopy);
         if (usedSharing && m_types.isValid(logicalRet) && logicalRet != out->type) {
             return wrapUncheckedRefCastIfNeeded(std::move(out), logicalRet);
         }

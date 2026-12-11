@@ -278,7 +278,7 @@ struct Pt(val x: Int, val y: Int)
 fun sum(a: Int, b: Int): Int
 @Native("host.pt")
 fun makePt(s: String): Pt
-fun main() { println(sum(1, 2)) }
+fun main(): Int = sum(1, 2)
 )",
                  okDiag);
     YK_ASSERT_FALSE(okDiag.hasErrors());
@@ -782,7 +782,10 @@ fun main() {
     var v = 1
     val r = demoCall(S16(1L, 2L), null, v, "hi", "ok")
     val e = GetLastError()
-    println("${r.a} $v $e")
+    val s = "${r.a} $v $e"
+    if (s.length == 0) {
+        return
+    }
 }
 )",
                                 diag);

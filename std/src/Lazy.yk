@@ -1,0 +1,17 @@
+namespace std
+
+// 延迟初始化属性委托（使用单元素 RawArray 缓存，兼容可空与值类型）
+public class Lazy<T>(private val initializer: () -> T) {
+    private var initialized: Boolean = false
+    private val slot: RawArray<T> = rawArrayAlloc<T>(1)
+
+    public operator fun getValue(): T {
+        if (!initialized) {
+            slot[0] = initializer()
+            initialized = true
+        }
+        return slot[0]
+    }
+}
+
+public fun <T> lazy(initializer: () -> T): Lazy<T> = Lazy(initializer)

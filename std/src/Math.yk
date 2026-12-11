@@ -1,0 +1,57 @@
+namespace std.math
+
+// 显式导入子命名空间：基础数学常量与函数（未写 import std.math.* 时不可见）
+public const val PI: Double = 3.141592653589793
+public const val E: Double = 2.718281828459045
+
+public fun abs(x: Int): Int = if (x < 0) -x else x
+public fun abs(x: Long): Long = if (x < 0L) -x else x
+public fun abs(x: Float): Float = if (x < 0f) -x else x
+public fun abs(x: Double): Double = if (x < 0.0) -x else x
+
+public fun min(a: Int, b: Int): Int = if (a <= b) a else b
+public fun max(a: Int, b: Int): Int = if (a >= b) a else b
+public fun min(a: Long, b: Long): Long = if (a <= b) a else b
+public fun max(a: Long, b: Long): Long = if (a >= b) a else b
+public fun min(a: Double, b: Double): Double = if (a <= b) a else b
+public fun max(a: Double, b: Double): Double = if (a >= b) a else b
+
+public fun clamp(x: Int, lo: Int, hi: Int): Int {
+    if (x < lo) {
+        return lo
+    }
+    if (x > hi) {
+        return hi
+    }
+    return x
+}
+
+public fun clamp(x: Double, lo: Double, hi: Double): Double {
+    if (x < lo) {
+        return lo
+    }
+    if (x > hi) {
+        return hi
+    }
+    return x
+}
+
+public fun sqrt(x: Double): Double {
+    if (x < 0.0) {
+        return Double.NaN
+    }
+    if (x == 0.0) {
+        return 0.0
+    }
+    var g = if (x >= 1.0) x * 0.5 else 1.0
+    var i = 0
+    while (i < 64) {
+        val next = 0.5 * (g + x / g)
+        if (next == g) {
+            return next
+        }
+        g = next
+        i++
+    }
+    return g
+}

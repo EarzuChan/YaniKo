@@ -879,7 +879,7 @@ bool TypeChecker::checkLValue(const AstExpr& expr, HirLValue& out, bool requireW
                     return true;
                 }
             }
-            if (crossed) {
+            if (crossed || (tctx.isParam && tctx.localId != 0u)) {
                 out.rootKind = HirLValue::RootKind::Expr;
                 out.rootExpr = buildThisRefExpr(tctx, expr.loc);
                 out.rootId = 0u;
@@ -1336,6 +1336,11 @@ bool TypeChecker::checkLValue(const AstExpr& expr, HirLValue& out, bool requireW
         std::vector<TypeId> setArgTypes = idxTypes;
         setArgTypes.push_back(elemType);
         OperatorMatch setM = lookupOperatorMethod(baseType, "set", setArgTypes, true);
+        if (!setM.found && m_types.isValid(elemType)) {
+            std::vector<TypeId> wildSetArgs = idxTypes;
+            wildSetArgs.push_back(INVALID_TYPE_ID);
+            setM = lookupOperatorMethod(baseType, "set", wildSetArgs, true);
+        }
         if (!setM.found && !getM.found) {
             outErrReason = "type '" + m_types.nameOf(baseType) + "' does not define 'operator fun set'";
             return false;
@@ -1450,10 +1455,10 @@ std::vector<TypeChecker::AstCallArgView> TypeChecker::buildCallArgViews(const st
     std::vector<AstCallArgView> out;
     out.reserve(callArgs.size() + (trailingLambda != nullptr ? 1u : 0u));
     for (const auto& ca : callArgs) {
-        out.push_back(AstCallArgView{ca.loc, ca.name, ca.value.get(), ""});
+        out.push_back(AstCallArgView{ca.loc, ca.name, ca.isSpread, ca.value.get(), ""});
     }
     if (trailingLambda != nullptr) {
-        out.push_back(AstCallArgView{trailingLambda->loc, "", trailingLambda, implicitLabel});
+        out.push_back(AstCallArgView{trailingLambda->loc, "", false, trailingLambda, implicitLabel});
     }
     return out;
 }
@@ -1530,9 +1535,32 @@ int TypeChecker::matchOverload(const std::vector<uint32_t>& candidates, const st
         pmap.reserve(callArgs.size());
 
         bool ok = true;
+        int32_t varargUserIdx = (sig.varargParamIndex >= 0 && static_cast<size_t>(sig.varargParamIndex) >= paramOffset) ? static_cast<int32_t>(static_cast<size_t>(sig.varargParamIndex) - paramOffset) : -1;
+        bool hasTrailingAfterVararg = (varargUserIdx >= 0 && static_cast<size_t>(varargUserIdx) + 1u == userParamCount - 1u);
+        size_t posArgLimit = callArgs.size();
+        bool lastIsTrailingForVararg = false;
+        if (hasTrailingAfterVararg && !callArgs.empty() && callArgs.back().name.empty() && !callArgs.back().isSpread && callArgs.back().value != nullptr &&
+            (callArgs.back().value->kind == AstExpr::Kind::Lambda || callArgs.back().value->kind == AstExpr::Kind::FuncRef)) {
+            lastIsTrailingForVararg = true;
+            posArgLimit = callArgs.size() - 1u;
+        }
         for (size_t ai = 0; ai < callArgs.size(); ++ai) {
             const auto& ca = callArgs[ai];
+            if (lastIsTrailingForVararg && ai == posArgLimit) {
+                assigned[userParamCount - 1u] = true;
+                pmap.push_back(static_cast<uint32_t>(paramOffset + userParamCount - 1u));
+                continue;
+            }
             if (ca.name.empty()) {
+                if (varargUserIdx >= 0 && static_cast<int32_t>(ai) >= varargUserIdx) {
+                    assigned[static_cast<size_t>(varargUserIdx)] = true;
+                    pmap.push_back(static_cast<uint32_t>(paramOffset + static_cast<size_t>(varargUserIdx)));
+                    continue;
+                }
+                if (ca.isSpread) {
+                    ok = false;
+                    break;
+                }
                 if (ai >= userParamCount || assigned[ai]) {
                     ok = false;
                     break;
@@ -1551,6 +1579,10 @@ int TypeChecker::matchOverload(const std::vector<uint32_t>& candidates, const st
                     ok = false;
                     break;
                 }
+                if (ca.isSpread && static_cast<int32_t>(found) != varargUserIdx) {
+                    ok = false;
+                    break;
+                }
                 assigned[found] = true;
                 pmap.push_back(static_cast<uint32_t>(paramOffset + found));
             }
@@ -1561,6 +1593,9 @@ int TypeChecker::matchOverload(const std::vector<uint32_t>& candidates, const st
         int defaultsUsed = 0;
         for (size_t pi = 0; pi < userParamCount; ++pi) {
             if (!assigned[pi]) {
+                if (static_cast<int32_t>(pi) == varargUserIdx) {
+                    continue; // vararg 允许 0 个实参
+                }
                 if (sig.paramDefaults[paramOffset + pi] == nullptr) {
                     ok = false;
                     break;
@@ -1833,15 +1868,26 @@ std::vector<HirCallArgInit> TypeChecker::checkAndOrderCallArgs(const std::vector
     const bool calleeIsInline = (inlineCalleeSig != nullptr && inlineCalleeSig->isInline);
     const std::vector<bool> calleeParamNoinline = calleeIsInline ? inlineCalleeSig->paramIsNoinline : std::vector<bool>{};
     const std::vector<bool> calleeParamCrossinline = calleeIsInline ? inlineCalleeSig->paramIsCrossinline : std::vector<bool>{};
+    const int32_t varargFullIdx = (inlineCalleeSig != nullptr) ? inlineCalleeSig->varargParamIndex : -1;
+    const TypeId varargElemType = (inlineCalleeSig != nullptr) ? inlineCalleeSig->varargElemType : INVALID_TYPE_ID;
+    const int32_t varargUserIdx = (varargFullIdx >= 0 && static_cast<size_t>(varargFullIdx) >= paramOffset) ? static_cast<int32_t>(static_cast<size_t>(varargFullIdx) - paramOffset) : -1;
     size_t userCount = paramTypes.size() - paramOffset;
     std::vector<bool> provided(userCount, false);
     std::vector<HirCallArgInit> result;
     result.reserve(userCount);
 
+    std::vector<AstCallArgView> varargViews;
+    bool hasTrailingAfterVararg = (varargUserIdx >= 0 && static_cast<size_t>(varargUserIdx) + 1u == userCount - 1u);
+    bool lastIsTrailingForVararg = hasTrailingAfterVararg && !callArgs.empty() && callArgs.back().name.empty() && !callArgs.back().isSpread && callArgs.back().value != nullptr &&
+                                   (callArgs.back().value->kind == AstExpr::Kind::Lambda || callArgs.back().value->kind == AstExpr::Kind::FuncRef);
+    SourceLoc varargLoc = !callArgs.empty() ? callArgs[0].loc : SourceLoc{1, 1, 0, 0};
+
     for (size_t ai = 0; ai < callArgs.size(); ++ai) {
         const auto& ca = callArgs[ai];
         size_t targetPi = ai;
-        if (!ca.name.empty()) {
+        if (lastIsTrailingForVararg && ai + 1u == callArgs.size()) {
+            targetPi = userCount - 1u;
+        } else if (!ca.name.empty()) {
             targetPi = userCount;
             for (size_t pi = 0; pi < userCount; ++pi) {
                 if (paramNames[paramOffset + pi] == ca.name) {
@@ -1849,6 +1895,16 @@ std::vector<HirCallArgInit> TypeChecker::checkAndOrderCallArgs(const std::vector
                     break;
                 }
             }
+        } else if (varargUserIdx >= 0 && static_cast<int32_t>(ai) >= varargUserIdx) {
+            targetPi = static_cast<size_t>(varargUserIdx);
+        }
+        if (varargUserIdx >= 0 && static_cast<int32_t>(targetPi) == varargUserIdx) {
+            varargViews.push_back(ca);
+            provided[targetPi] = true;
+            continue;
+        }
+        if (ca.isSpread) {
+            diagError(m_currentFile, ca.loc, "spread operator '*' can only be used for a 'vararg' parameter");
         }
         if (targetPi >= userCount) {
             continue;
@@ -1909,6 +1965,14 @@ std::vector<HirCallArgInit> TypeChecker::checkAndOrderCallArgs(const std::vector
         }
         valHir = coerceExprToType(std::move(valHir), expected, ca.loc, nullptr);
         result.push_back(HirCallArgInit{static_cast<uint32_t>(paramOffset + targetPi), std::move(valHir)});
+    }
+
+    if (varargUserIdx >= 0) {
+        auto listExpr = buildVarargListExpr(varargElemType, varargViews, varargLoc);
+        TypeId expectedList = paramTypes[paramOffset + static_cast<size_t>(varargUserIdx)];
+        listExpr = coerceExprToType(std::move(listExpr), expectedList, varargLoc, nullptr);
+        result.push_back(HirCallArgInit{static_cast<uint32_t>(paramOffset + static_cast<size_t>(varargUserIdx)), std::move(listExpr)});
+        provided[static_cast<size_t>(varargUserIdx)] = true;
     }
 
     for (size_t pi = 0; pi < userCount; ++pi) {
@@ -3390,65 +3454,6 @@ std::unique_ptr<HirExpr> TypeChecker::checkWhenExpr(const AstExpr& expr, TypeId 
     return out;
 }
 
-std::unique_ptr<HirExpr> TypeChecker::checkBuiltinPrint(const AstExpr& expr, bool isPrintln) {
-    auto out = std::make_unique<HirExpr>();
-    out->loc = expr.loc;
-    out->type = m_types.unitType();
-
-    if (expr.trailingLambda != nullptr) {
-        diagError(m_currentFile, expr.trailingLambda->loc, std::string("'") + (isPrintln ? "println" : "print") + "' does not accept a trailing lambda");
-    }
-    if (expr.callArgs.empty()) {
-        if (!isPrintln) {
-            diagError(m_currentFile, expr.loc, "'print' expects 1 argument");
-            return out;
-        }
-        auto overIt = m_funcOverloads.find("println");
-        if (overIt != m_funcOverloads.end()) {
-            for (uint32_t fid : overIt->second) {
-                if (m_funcSigs[fid].paramTypes.empty()) {
-                    out->kind = HirExpr::Kind::Call;
-                    out->symbolId = fid;
-                    return out;
-                }
-            }
-        }
-        diagError(m_currentFile, expr.loc, "prelude 'println()' not found");
-        return out;
-    }
-
-    if (expr.callArgs.size() != 1 || !expr.callArgs[0].name.empty()) {
-        diagError(m_currentFile, expr.loc, std::string("'") + (isPrintln ? "println" : "print") + "' expects 1 positional argument");
-        return out;
-    }
-
-    auto argHir = checkExpr(*expr.callArgs[0].value, INVALID_TYPE_ID, false);
-    if (m_types.isValid(argHir->type) && argHir->type != m_types.stringType() && argHir->type != m_types.nothingType()) {
-        TypeKind ak = m_types.get(m_types.unwrapNullable(argHir->type)).kind;
-        auto toStr = std::make_unique<HirExpr>();
-        toStr->kind = (ak == TypeKind::AnyRef || ak == TypeKind::Interface || ak == TypeKind::Function) ? HirExpr::Kind::AnyToString : HirExpr::Kind::ToString;
-        toStr->loc = argHir->loc;
-        toStr->type = m_types.stringType();
-        toStr->operand = std::move(argHir);
-        argHir = std::move(toStr);
-    }
-
-    const std::string targetName = isPrintln ? "println" : "print";
-    auto overIt = m_funcOverloads.find(targetName);
-    if (overIt != m_funcOverloads.end()) {
-        for (uint32_t fid : overIt->second) {
-            if (m_funcSigs[fid].paramTypes.size() == 1 && m_funcSigs[fid].paramTypes[0] == m_types.stringType()) {
-                out->kind = HirExpr::Kind::Call;
-                out->symbolId = fid;
-                out->callArgs.push_back(HirCallArgInit{0u, std::move(argHir)});
-                return out;
-            }
-        }
-    }
-    diagError(m_currentFile, expr.loc, "prelude '" + targetName + "(String)' not found");
-    return out;
-}
-
 std::unique_ptr<HirExpr> TypeChecker::checkInlineArrayCtor(const AstExpr& expr, TypeId expectedType) {
     auto out = std::make_unique<HirExpr>();
     out->kind = HirExpr::Kind::ArrayInitLambda;
@@ -4858,7 +4863,9 @@ std::unique_ptr<HirExpr> TypeChecker::checkCallExpr(const AstExpr& expr, TypeId 
             auto out = std::make_unique<HirExpr>();
             out->kind = HirExpr::Kind::RawArrayAlloc;
             out->loc = expr.loc;
-            if (m_moduleName != "std") {
+            const FileScope* rawFs = fileScopeByPath(m_currentFile);
+            bool isStdOrigin = (m_moduleName == "std") || (rawFs != nullptr && rawFs->moduleName == "std");
+            if (!isStdOrigin) {
                 diagError(m_currentFile, expr.loc, "'rawArrayAlloc' is an internal primitive only accessible inside module 'std'");
                 out->type = m_types.invalidType();
                 return out;
@@ -4898,7 +4905,9 @@ std::unique_ptr<HirExpr> TypeChecker::checkCallExpr(const AstExpr& expr, TypeId 
             out->kind = HirExpr::Kind::RawArrayCopy;
             out->loc = expr.loc;
             out->type = m_types.unitType();
-            if (m_moduleName != "std") {
+            const FileScope* rawFs = fileScopeByPath(m_currentFile);
+            bool isStdOrigin = (m_moduleName == "std") || (rawFs != nullptr && rawFs->moduleName == "std");
+            if (!isStdOrigin) {
                 diagError(m_currentFile, expr.loc, "'rawArrayCopy' is an internal primitive only accessible inside module 'std'");
                 out->type = m_types.invalidType();
                 return out;
@@ -4954,9 +4963,6 @@ std::unique_ptr<HirExpr> TypeChecker::checkCallExpr(const AstExpr& expr, TypeId 
                 diagError(m_currentFile, expr.callArgs[0].loc, "'Char' expects 'Int', got '" + m_types.nameOf(out->operand->type) + "'");
             }
             return out;
-        }
-        if (name == "print" || name == "println") {
-            return checkBuiltinPrint(expr, name == "println");
         }
 
         auto argViews = buildCallArgViews(expr.callArgs, expr.trailingLambda.get(), name);
@@ -5482,14 +5488,37 @@ std::unique_ptr<HirExpr> TypeChecker::checkCallExpr(const AstExpr& expr, TypeId 
             }
         }
 
-        // 顶层函数调用
+        // 顶层函数调用（按当前文件命名空间 / import 优先级过滤候选）
         auto out = std::make_unique<HirExpr>();
         out->kind = HirExpr::Kind::Call;
         out->loc = expr.loc;
-        auto overIt = m_funcOverloads.find(name);
-        if (overIt == m_funcOverloads.end()) {
-            if (m_genericFuncs.count(name)) {
-                if (auto gcall = tryResolveGenericFuncCall(expr, name, argViews, expectedType)) {
+        std::string lookupName = name;
+        const FileScope* curFs = currentFileScope();
+        if (curFs != nullptr) {
+            auto exIt = curFs->exactImports.find(name);
+            if (exIt != curFs->exactImports.end()) {
+                lookupName = exIt->second.second;
+            }
+        }
+        std::vector<uint32_t> visibleCands;
+        auto overIt = m_funcOverloads.find(lookupName);
+        if (overIt != m_funcOverloads.end()) {
+            int bestPrio = 0;
+            for (uint32_t cid : overIt->second) {
+                const auto& cs = m_funcSigs[cid];
+                int prio = matchSymbolInCurrentFile(cs.name, cs.ownerModule, cs.ownerNamespace, cs.ownerFileId, cs.visibility, cs.isPublishedApi, name);
+                if (prio > bestPrio) {
+                    bestPrio = prio;
+                    visibleCands.clear();
+                    visibleCands.push_back(cid);
+                } else if (prio > 0 && prio == bestPrio) {
+                    visibleCands.push_back(cid);
+                }
+            }
+        }
+        if (visibleCands.empty()) {
+            if (m_genericFuncs.count(lookupName)) {
+                if (auto gcall = tryResolveGenericFuncCall(expr, lookupName, argViews, expectedType)) {
                     return gcall;
                 }
             }
@@ -5501,9 +5530,30 @@ std::unique_ptr<HirExpr> TypeChecker::checkCallExpr(const AstExpr& expr, TypeId 
         }
         uint32_t matchedId = INVALID_LIR_ID;
         std::vector<uint32_t> evalMap;
-        if (matchOverload(overIt->second, argViews, nullptr, matchedId, evalMap, expr.loc, name) != 0) {
+        if (!expr.callTypeArgs.empty() && m_genericFuncs.count(lookupName)) {
+            if (auto gcall = tryResolveGenericFuncCall(expr, lookupName, argViews, expectedType)) {
+                return gcall;
+            }
+        }
+        size_t savedErrs = m_diag.items().size();
+        if (matchOverload(visibleCands, argViews, nullptr, matchedId, evalMap, expr.loc, name) != 0) {
+            if (m_genericFuncs.count(lookupName)) {
+                m_diag.truncate(savedErrs);
+                if (auto gcall = tryResolveGenericFuncCall(expr, lookupName, argViews, expectedType)) {
+                    return gcall;
+                }
+                // 泛型也不匹配时恢复非泛型错误提示
+                (void)matchOverload(visibleCands, argViews, nullptr, matchedId, evalMap, expr.loc, name);
+            }
             out->type = m_types.invalidType();
             return out;
+        }
+        checkPrivateDepLeak(m_funcSigs[matchedId].ownerModule, m_funcSigs[matchedId].name, expr.loc, m_currentFile);
+        if (m_funcSigs[matchedId].isDep && m_funcSigs[matchedId].isInline && m_funcSigs[matchedId].astDecl != nullptr) {
+            recordImportedBodyContract(m_funcSigs[matchedId].ownerModule, "inline:" + computeFuncExportSymbolKey(m_funcSigs[matchedId]), m_funcSigs[matchedId].astDecl->bodyTokenHash);
+            if (matchedId < m_funcChecked.size() && !m_funcChecked[matchedId] && !m_funcSigs[matchedId].checking) {
+                checkFunction(matchedId, *m_hirMod);
+            }
         }
         if (!m_funcSigs[matchedId].returnTypeKnown) {
             if (m_funcSigs[matchedId].checking) {
@@ -6722,23 +6772,41 @@ std::unique_ptr<HirExpr> TypeChecker::checkExpr(const AstExpr& expr, TypeId expe
                 const auto& im = m_interfaces[namedTid];
                 if (m_types.isValid(im.companionTypeId)) {
                     const auto& cmeta = m_structs[im.companionTypeId];
-                    out->kind = HirExpr::Kind::GetSingleton;
-                    out->symbolId = cmeta.singletonId;
+                    checkPrivateDepLeak(cmeta.ownerModule, expr.name, expr.loc, m_currentFile);
+                    if (cmeta.isDep && cmeta.depSingletonGetFuncId != INVALID_LIR_ID) {
+                        out->kind = HirExpr::Kind::Call;
+                        out->symbolId = cmeta.depSingletonGetFuncId;
+                    } else {
+                        out->kind = HirExpr::Kind::GetSingleton;
+                        out->symbolId = cmeta.singletonId;
+                    }
                     out->type = im.companionTypeId;
                     return out;
                 }
             } else {
                 const auto& tmeta = m_structs[namedTid];
                 if (tmeta.isSingleton) {
-                    out->kind = HirExpr::Kind::GetSingleton;
-                    out->symbolId = tmeta.singletonId;
+                    checkPrivateDepLeak(tmeta.ownerModule, expr.name, expr.loc, m_currentFile);
+                    if (tmeta.isDep && tmeta.depSingletonGetFuncId != INVALID_LIR_ID) {
+                        out->kind = HirExpr::Kind::Call;
+                        out->symbolId = tmeta.depSingletonGetFuncId;
+                    } else {
+                        out->kind = HirExpr::Kind::GetSingleton;
+                        out->symbolId = tmeta.singletonId;
+                    }
                     out->type = namedTid;
                     return out;
                 }
                 if (m_types.isValid(tmeta.companionTypeId)) {
                     const auto& cmeta = m_structs[tmeta.companionTypeId];
-                    out->kind = HirExpr::Kind::GetSingleton;
-                    out->symbolId = cmeta.singletonId;
+                    checkPrivateDepLeak(cmeta.ownerModule, expr.name, expr.loc, m_currentFile);
+                    if (cmeta.isDep && cmeta.depSingletonGetFuncId != INVALID_LIR_ID) {
+                        out->kind = HirExpr::Kind::Call;
+                        out->symbolId = cmeta.depSingletonGetFuncId;
+                    } else {
+                        out->kind = HirExpr::Kind::GetSingleton;
+                        out->symbolId = cmeta.singletonId;
+                    }
                     out->type = tmeta.companionTypeId;
                     return out;
                 }
@@ -6818,6 +6886,84 @@ std::unique_ptr<HirExpr> TypeChecker::checkExpr(const AstExpr& expr, TypeId expe
                                     diagError(m_currentFile, expr.loc, "enum variant '" + prefixPath + "." + expr.name + "' requires constructor arguments");
                                 }
                                 return out;
+                            }
+                            if (expr.name == "entries" && !m_types.get(outerTid).isPayloadEnum) {
+                                TypeId arrListTid = instantiateGenericType("ArrayList", {outerTid}, expr.loc, m_currentFile);
+                                TypeId listIfaceTid = instantiateGenericType("List", {outerTid}, expr.loc, m_currentFile);
+                                if (m_types.isValid(arrListTid)) {
+                                    TypeId canonArr = m_types.canonicalOf(arrListTid);
+                                    const auto& ameta = m_structs[canonArr];
+                                    uint32_t addFn = INVALID_LIR_ID;
+                                    auto ait = ameta.methodOverloads.find("add");
+                                    if (ait != ameta.methodOverloads.end()) {
+                                        for (uint32_t mid : ait->second) {
+                                            if (m_funcSigs[mid].paramTypes.size() == 2) {
+                                                addFn = mid;
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    if (ameta.primaryCtorFuncId != INVALID_LIR_ID && addFn != INVALID_LIR_ID) {
+                                        TypeId retT = m_types.isValid(listIfaceTid) ? listIfaceTid : arrListTid;
+                                        auto blk = std::make_unique<HirExpr>();
+                                        blk->kind = HirExpr::Kind::Block;
+                                        blk->loc = expr.loc;
+                                        blk->type = retT;
+                                        uint32_t lid = allocLocalId();
+                                        auto ctor = std::make_unique<HirExpr>();
+                                        ctor->kind = HirExpr::Kind::Call;
+                                        ctor->loc = expr.loc;
+                                        ctor->symbolId = ameta.primaryCtorFuncId;
+                                        ctor->type = arrListTid;
+                                        const auto& csig = m_funcSigs[ameta.primaryCtorFuncId];
+                                        for (size_t pi = 0; pi < csig.paramTypes.size(); ++pi) {
+                                            if (pi < csig.paramDefaults.size() && csig.paramDefaults[pi] != nullptr) {
+                                                auto dv = checkExpr(*csig.paramDefaults[pi], csig.paramTypes[pi], false);
+                                                ctor->callArgs.push_back(HirCallArgInit{static_cast<uint32_t>(pi), std::move(dv), true});
+                                            }
+                                        }
+                                        auto vd = std::make_unique<HirStmt>();
+                                        vd->kind = HirStmt::Kind::VarDecl;
+                                        vd->loc = expr.loc;
+                                        vd->varId = lid;
+                                        vd->varName = "__enum_entries";
+                                        vd->varType = arrListTid;
+                                        vd->isVal = true;
+                                        vd->value = std::move(ctor);
+                                        blk->stmts.push_back(std::move(vd));
+                                        for (uint32_t vi = 0; vi < static_cast<uint32_t>(emeta.enumVariants.size()); ++vi) {
+                                            auto ev = std::make_unique<HirExpr>();
+                                            ev->kind = HirExpr::Kind::EnumConstruct;
+                                            ev->loc = expr.loc;
+                                            ev->type = outerTid;
+                                            ev->enumVariantIndex = vi;
+                                            auto addCall = std::make_unique<HirExpr>();
+                                            addCall->kind = HirExpr::Kind::MethodCall;
+                                            addCall->loc = expr.loc;
+                                            addCall->symbolId = addFn;
+                                            addCall->type = m_funcSigs[addFn].returnType;
+                                            auto lr = std::make_unique<HirExpr>();
+                                            lr->kind = HirExpr::Kind::LocalRef;
+                                            lr->loc = expr.loc;
+                                            lr->symbolId = lid;
+                                            lr->type = arrListTid;
+                                            addCall->object = std::move(lr);
+                                            addCall->callArgs.push_back(HirCallArgInit{1u, std::move(ev)});
+                                            auto st = std::make_unique<HirStmt>();
+                                            st->kind = HirStmt::Kind::Expr;
+                                            st->loc = expr.loc;
+                                            st->expr = std::move(addCall);
+                                            blk->stmts.push_back(std::move(st));
+                                        }
+                                        auto tr = std::make_unique<HirExpr>();
+                                        tr->kind = HirExpr::Kind::LocalRef;
+                                        tr->loc = expr.loc;
+                                        tr->symbolId = lid;
+                                        tr->type = arrListTid;
+                                        blk->tailExpr = wrapUncheckedRefCastIfNeeded(std::move(tr), retT);
+                                        return blk;
+                                    }
+                                }
                             }
                         }
                         TypeId nestedTid = INVALID_TYPE_ID;
@@ -7527,7 +7673,7 @@ std::unique_ptr<HirExpr> TypeChecker::checkExpr(const AstExpr& expr, TypeId expe
                     AstExpr synthCall;
                     synthCall.kind = AstExpr::Kind::Call;
                     synthCall.loc = expr.loc;
-                    std::vector<AstCallArgView> infViews = {AstCallArgView{expr.rhs->loc, "", expr.rhs.get(), ""}};
+                    std::vector<AstCallArgView> infViews = {AstCallArgView{expr.rhs->loc, "", false, expr.rhs.get(), ""}};
                     if (auto gext = tryResolveGenericExtCall(synthCall, out->lhs, expr.infixName, infViews, expr.lhs.get(), expectedType)) {
                         return gext;
                     }

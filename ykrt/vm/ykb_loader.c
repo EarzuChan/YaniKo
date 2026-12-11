@@ -81,6 +81,22 @@ static char* read_string(YkByteReader* r, uint32_t len) {
     return s;
 }
 
+static int read_str(YkByteReader* r, char** out_str, uint32_t* out_len) {
+    uint32_t len = 0u;
+    if (!read_u32(r, &len)) {
+        return 0;
+    }
+    char* s = read_string(r, len);
+    if (s == NULL) {
+        return 0;
+    }
+    *out_str = s;
+    if (out_len != NULL) {
+        *out_len = len;
+    }
+    return 1;
+}
+
 static size_t align_up_sz(size_t v, size_t a) {
     if (a <= 1u) {
         return v;
@@ -357,6 +373,19 @@ static int validate_function(const YkVmFunction* fn, const YkVmModule* mod, char
             }
             if (mod->call_sigs[c].param_count != argc) {
                 snprintf(err, err_cap, "invalid bytecode: call_closure signature arity mismatch");
+                return 0;
+            }
+            break;
+        }
+        case YK_OP_CALL_IMPORT: {
+            uint8_t argc = yk_insn_subop(insn);
+            if (a >= fn->reg_count || (uint32_t)b + (uint32_t)argc > fn->reg_count || c >= mod->import_func_count) {
+                snprintf(err, err_cap, "invalid bytecode: call_import operand out of range");
+                return 0;
+            }
+            uint32_t sig_idx = mod->import_funcs[c].call_sig_idx;
+            if (sig_idx >= mod->call_sig_count || mod->call_sigs[sig_idx].param_count != argc) {
+                snprintf(err, err_cap, "invalid bytecode: call_import signature arity mismatch");
                 return 0;
             }
             break;
@@ -1165,6 +1194,94 @@ YkVmModule* ykvm_load_module(const uint8_t* data, size_t size, char* err_buf, si
         }
     }
 
+    /* 跨模块依赖表、导出函数契约表、导入函数表、类型布局契约表与体契约表 */
+    if (!read_u32(&r, &mod->dep_count)) {
+        snprintf(err_buf, err_cap, "invalid bytecode: missing dependency count");
+        ykvm_free_module(mod);
+        return NULL;
+    }
+    if (mod->dep_count > 0u) {
+        mod->dep_names = (char**)calloc(mod->dep_count, sizeof(char*));
+        if (mod->dep_names == NULL) {
+            ykvm_free_module(mod);
+            return NULL;
+        }
+        for (uint32_t i = 0u; i < mod->dep_count; ++i) {
+            if (!read_str(&r, &mod->dep_names[i], NULL)) {
+                snprintf(err_buf, err_cap, "invalid bytecode: bad dependency module name");
+                ykvm_free_module(mod);
+                return NULL;
+            }
+        }
+    }
+
+    if (!read_u32(&r, &mod->export_func_count)) {
+        snprintf(err_buf, err_cap, "invalid bytecode: missing export function count");
+        ykvm_free_module(mod);
+        return NULL;
+    }
+    if (mod->export_func_count > 0u) {
+        mod->export_funcs = (YkVmExportFunc*)calloc(mod->export_func_count, sizeof(YkVmExportFunc));
+        if (mod->export_funcs == NULL) {
+            ykvm_free_module(mod);
+            return NULL;
+        }
+        for (uint32_t i = 0u; i < mod->export_func_count; ++i) {
+            if (!read_str(&r, &mod->export_funcs[i].symbol_key, NULL) || !read_u64(&r, &mod->export_funcs[i].sig_hash) || !read_u32(&r, &mod->export_funcs[i].func_idx) || mod->export_funcs[i].func_idx >= mod->func_count) {
+                snprintf(err_buf, err_cap, "invalid bytecode: bad export function entry");
+                ykvm_free_module(mod);
+                return NULL;
+            }
+        }
+    }
+
+    if (!read_u32(&r, &mod->import_func_count)) {
+        snprintf(err_buf, err_cap, "invalid bytecode: missing import function count");
+        ykvm_free_module(mod);
+        return NULL;
+    }
+    if (mod->import_func_count > 0u) {
+        mod->import_funcs = (YkVmImportFunc*)calloc(mod->import_func_count, sizeof(YkVmImportFunc));
+        if (mod->import_funcs == NULL) {
+            ykvm_free_module(mod);
+            return NULL;
+        }
+        for (uint32_t i = 0u; i < mod->import_func_count; ++i) {
+            if (!read_str(&r, &mod->import_funcs[i].module_name, NULL) || !read_str(&r, &mod->import_funcs[i].symbol_key, NULL) || !read_u64(&r, &mod->import_funcs[i].sig_hash) || !read_u32(&r, &mod->import_funcs[i].call_sig_idx) ||
+                !read_u8(&r, &mod->import_funcs[i].first_param_mut_ref) || mod->import_funcs[i].call_sig_idx >= mod->call_sig_count) {
+                snprintf(err_buf, err_cap, "invalid bytecode: bad import function entry");
+                ykvm_free_module(mod);
+                return NULL;
+            }
+        }
+    }
+
+    {
+        uint32_t* counts[4] = {&mod->export_type_contract_count, &mod->import_type_contract_count, &mod->export_body_contract_count, &mod->import_body_contract_count};
+        YkVmContractEntry** tables[4] = {&mod->export_type_contracts, &mod->import_type_contracts, &mod->export_body_contracts, &mod->import_body_contracts};
+        for (int ti = 0; ti < 4; ++ti) {
+            if (!read_u32(&r, counts[ti])) {
+                snprintf(err_buf, err_cap, "invalid bytecode: missing contract table count");
+                ykvm_free_module(mod);
+                return NULL;
+            }
+            if (*counts[ti] > 0u) {
+                *tables[ti] = (YkVmContractEntry*)calloc(*counts[ti], sizeof(YkVmContractEntry));
+                if (*tables[ti] == NULL) {
+                    ykvm_free_module(mod);
+                    return NULL;
+                }
+                for (uint32_t ci = 0u; ci < *counts[ti]; ++ci) {
+                    if (!read_str(&r, &(*tables[ti])[ci].module_name, NULL) || !read_str(&r, &(*tables[ti])[ci].key, NULL) || !read_u64(&r, &(*tables[ti])[ci].hash)) {
+                        snprintf(err_buf, err_cap, "invalid bytecode: bad contract table entry");
+                        ykvm_free_module(mod);
+                        return NULL;
+                    }
+                }
+            }
+        }
+    }
+
     if (r.pos != r.size) {
         snprintf(err_buf, err_cap, "invalid bytecode: trailing bytes at end of module");
         ykvm_free_module(mod);
@@ -1290,6 +1407,38 @@ void ykvm_free_module(YkVmModule* mod) {
             free(mod->call_sigs[i].param_type_indices);
         }
         free(mod->call_sigs);
+    }
+    if (mod->dep_names != NULL) {
+        for (uint32_t i = 0u; i < mod->dep_count; ++i) {
+            free(mod->dep_names[i]);
+        }
+        free(mod->dep_names);
+    }
+    if (mod->export_funcs != NULL) {
+        for (uint32_t i = 0u; i < mod->export_func_count; ++i) {
+            free(mod->export_funcs[i].symbol_key);
+        }
+        free(mod->export_funcs);
+    }
+    if (mod->import_funcs != NULL) {
+        for (uint32_t i = 0u; i < mod->import_func_count; ++i) {
+            free(mod->import_funcs[i].module_name);
+            free(mod->import_funcs[i].symbol_key);
+        }
+        free(mod->import_funcs);
+    }
+    {
+        uint32_t counts[4] = {mod->export_type_contract_count, mod->import_type_contract_count, mod->export_body_contract_count, mod->import_body_contract_count};
+        YkVmContractEntry* tables[4] = {mod->export_type_contracts, mod->import_type_contracts, mod->export_body_contracts, mod->import_body_contracts};
+        for (int ti = 0; ti < 4; ++ti) {
+            if (tables[ti] != NULL) {
+                for (uint32_t ci = 0u; ci < counts[ti]; ++ci) {
+                    free(tables[ti][ci].module_name);
+                    free(tables[ti][ci].key);
+                }
+                free(tables[ti]);
+            }
+        }
     }
     free(mod);
 }

@@ -343,7 +343,7 @@ std::vector<uint8_t> emitBytecode(const LirModule& mod, DiagnosticEngine& diag) 
         }
         ef.paramCount = static_cast<uint16_t>(fn.paramTypes.size());
 
-        if (fn.isNative || fn.isExternal) {
+        if (fn.isNative || fn.isExternal || fn.isImported) {
             ef.regCount = ef.paramCount;
             for (TypeId pt : fn.paramTypes) {
                 ef.localTypeIndices.push_back(mod.types.isValid(pt) ? pt : 0u);
@@ -357,7 +357,7 @@ std::vector<uint8_t> emitBytecode(const LirModule& mod, DiagnosticEngine& diag) 
         bool usesVCall = false;
         for (const auto& bb : fn.blocks) {
             for (const auto& inst : bb.insts) {
-                if (inst.op == LirOp::Call || inst.op == LirOp::VCall) {
+                if (inst.op == LirOp::Call || inst.op == LirOp::CallImport || inst.op == LirOp::VCall) {
                     maxCallArgs = std::max(maxCallArgs, static_cast<uint32_t>(inst.args.size()));
                     if (inst.op == LirOp::VCall) {
                         usesVCall = true;
@@ -790,6 +790,41 @@ std::vector<uint8_t> emitBytecode(const LirModule& mod, DiagnosticEngine& diag) 
                     }
                     break;
                 }
+                case LirOp::CallImport: {
+                    if (inst.args.size() > 255u) {
+                        return failLimit(inst.loc, "bytecode import call argument count exceeds 255 limit");
+                    }
+                    if (!checkU16Val(inst.targetId, "bytecode import index", inst.loc)) {
+                        return {};
+                    }
+                    const auto& imp = mod.imports[inst.targetId];
+                    const auto& calleeFn = mod.functions[imp.funcId];
+                    for (size_t ai = 0; ai < inst.args.size(); ++ai) {
+                        if (!checkRegId(inst.args[ai], inst.loc)) {
+                            return {};
+                        }
+                        uint16_t argSlot = static_cast<uint16_t>(argWindowBase + static_cast<uint16_t>(ai));
+                        TypeId argType = fn.locals[inst.args[ai]].type;
+                        if ((ai == 0u && calleeFn.firstParamIsMutatingRef) || mod.types.isAggregate(argType)) {
+                            emitWithLine(yk_encode_insn_abc(YK_OP_MOV_PTR, 0u, argSlot, static_cast<uint16_t>(inst.args[ai]), 0u), line);
+                        } else {
+                            emitWithLine(yk_encode_insn_abc(YK_OP_MOV, 0u, argSlot, static_cast<uint16_t>(inst.args[ai]), 0u), line);
+                        }
+                    }
+                    uint16_t dstReg = (inst.dst != INVALID_LIR_ID) ? static_cast<uint16_t>(inst.dst) : argWindowBase;
+                    if (regCount <= dstReg) {
+                        uint32_t newRegCount = static_cast<uint32_t>(dstReg) + 1u;
+                        if (newRegCount > 65535u) {
+                            return failLimit(inst.loc, "bytecode register count exceeds 65535 limit");
+                        }
+                        regCount = static_cast<uint16_t>(newRegCount);
+                        while (ef.localTypeIndices.size() < regCount) {
+                            ef.localTypeIndices.push_back(0u);
+                        }
+                    }
+                    emitWithLine(yk_encode_insn_abc(YK_OP_CALL_IMPORT, static_cast<uint8_t>(inst.args.size()), dstReg, argWindowBase, static_cast<uint16_t>(inst.targetId)), line);
+                    break;
+                }
                 case LirOp::IsInstance:
                     emitWithLine(yk_encode_insn_abc(YK_OP_IS_INSTANCE, inst.immBool ? 1u : 0u, static_cast<uint16_t>(inst.dst), static_cast<uint16_t>(inst.lhs), static_cast<uint16_t>(inst.type)), line);
                     break;
@@ -1099,6 +1134,19 @@ std::vector<uint8_t> emitBytecode(const LirModule& mod, DiagnosticEngine& diag) 
         }
     }
 
+    // 为每个导入函数预注册其调用签名，确保导入函数表中的 call_sig_idx 有效
+    std::vector<uint32_t> importCallSigIndices(mod.imports.size(), 0u);
+    for (size_t ii = 0; ii < mod.imports.size(); ++ii) {
+        const auto& impFn = mod.functions[mod.imports[ii].funcId];
+        uint32_t retIdx = mod.types.isValid(impFn.returnType) ? impFn.returnType : 0u;
+        std::vector<uint32_t> pTypes;
+        pTypes.reserve(impFn.paramTypes.size());
+        for (TypeId pt : impFn.paramTypes) {
+            pTypes.push_back(mod.types.isValid(pt) ? pt : 0u);
+        }
+        importCallSigIndices[ii] = internCallSig(retIdx, pTypes);
+    }
+
     writeU32(out, static_cast<uint32_t>(callSigs.size()));
     for (const auto& sig : callSigs) {
         writeU32(out, sig.retTypeIdx);
@@ -1107,6 +1155,55 @@ std::vector<uint8_t> emitBytecode(const LirModule& mod, DiagnosticEngine& diag) 
             writeU32(out, pty);
         }
     }
+
+    // 跨模块依赖、导出函数契约、导入函数表、类型与体契约表
+    writeU32(out, static_cast<uint32_t>(mod.requiredDepModules.size()));
+    for (const auto& dep : mod.requiredDepModules) {
+        writeString(out, dep);
+    }
+
+    struct YkbExportEntry {
+        std::string key;
+        uint64_t sigHash = 0;
+        uint32_t funcIdx = 0;
+    };
+    std::vector<YkbExportEntry> ykbExports;
+    for (size_t fi = 0; fi < mod.functions.size(); ++fi) {
+        const auto& fn = mod.functions[fi];
+        if (fn.isExported && !fn.isImported) {
+            ykbExports.push_back(YkbExportEntry{fn.exportSymbolKey.empty() ? fn.name : fn.exportSymbolKey, fn.sigHash, static_cast<uint32_t>(fi)});
+        }
+    }
+    writeU32(out, static_cast<uint32_t>(ykbExports.size()));
+    for (const auto& ex : ykbExports) {
+        writeString(out, ex.key);
+        writeU64(out, ex.sigHash);
+        writeU32(out, ex.funcIdx);
+    }
+
+    writeU32(out, static_cast<uint32_t>(mod.imports.size()));
+    for (size_t ii = 0; ii < mod.imports.size(); ++ii) {
+        const auto& imp = mod.imports[ii];
+        const auto& impFn = mod.functions[imp.funcId];
+        writeString(out, imp.moduleName);
+        writeString(out, imp.symbolKey);
+        writeU64(out, imp.sigHash);
+        writeU32(out, importCallSigIndices[ii]);
+        writeU8(out, impFn.firstParamIsMutatingRef ? 1u : 0u);
+    }
+
+    auto writeContractVec = [&](const std::vector<LirContractEntry>& vec) {
+        writeU32(out, static_cast<uint32_t>(vec.size()));
+        for (const auto& c : vec) {
+            writeString(out, c.moduleName);
+            writeString(out, c.key);
+            writeU64(out, c.hash);
+        }
+    };
+    writeContractVec(mod.exportedTypeContracts);
+    writeContractVec(mod.importedTypeContracts);
+    writeContractVec(mod.exportedBodyContracts);
+    writeContractVec(mod.importedBodyContracts);
 
     return out;
 }

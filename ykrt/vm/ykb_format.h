@@ -16,7 +16,7 @@ extern "C" {
 #define YK_YKB_MAGIC_3 0x21u
 
 #define YK_YKB_FORMAT_MAJOR 0u
-#define YK_YKB_FORMAT_MINOR 11u
+#define YK_YKB_FORMAT_MINOR 12u
 
 typedef enum YkVmExtParamMode {
     YK_EXT_PARAM_VALUE = 0,
@@ -135,7 +135,8 @@ typedef enum YkOpcode {
     YK_OP_RAW_ARRAY_LEN,
     YK_OP_RAW_ARRAY_GET,
     YK_OP_RAW_ARRAY_SET,
-    YK_OP_RAW_ARRAY_COPY
+    YK_OP_RAW_ARRAY_COPY,
+    YK_OP_CALL_IMPORT
 } YkOpcode;
 
 static inline uint64_t yk_encode_insn_abc(uint8_t op, uint8_t subop, uint16_t a, uint16_t b, uint16_t c) {

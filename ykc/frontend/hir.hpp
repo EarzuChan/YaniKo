@@ -430,6 +430,11 @@ struct HirFunction {
     bool isCtor = false;
     bool isSingletonInit = false;
     bool isClosureEntry = false;
+    bool isExported = false;
+    bool isImported = false;
+    std::string exportSymbolKey;
+    std::string importModule;
+    uint64_t sigHash = 0;
     TypeId ownerStructType = INVALID_TYPE_ID;
     std::vector<HirCapture> captures;
     std::vector<HirAnnotation> annotations;
@@ -444,6 +449,12 @@ struct HirSingleton {
     uint32_t initFuncId = INVALID_LIR_ID;
 };
 
+struct HirContractEntry {
+    std::string moduleName;
+    std::string key;
+    uint64_t hash = 0;
+};
+
 struct HirModule {
     std::string moduleName;
     std::string sourceFile;
@@ -453,6 +464,11 @@ struct HirModule {
     std::vector<HirSingleton> singletons;
     std::unordered_map<TypeId, std::vector<HirCapture>> localTypeCaptures;
     std::unordered_map<TypeId, std::vector<HirAnnotation>> typeAnnotations;
+    std::vector<std::string> requiredDepModules;
+    std::vector<HirContractEntry> exportedTypeContracts;
+    std::vector<HirContractEntry> importedTypeContracts;
+    std::vector<HirContractEntry> exportedBodyContracts;
+    std::vector<HirContractEntry> importedBodyContracts;
 };
 
 } // namespace yk
