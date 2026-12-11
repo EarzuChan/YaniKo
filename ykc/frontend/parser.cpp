@@ -1049,9 +1049,13 @@ void Parser::parseEnumBody(AstTypeDecl& td) {
                 fld.loc = previous().loc;
                 fld.visibility = memMods.visibility;
                 fld.isVal = isValField;
+                fld.isConst = memMods.isConst;
                 fld.isOverride = memMods.isOverride;
                 fld.isLateinit = memMods.isLateinit;
                 fld.annotations = std::move(memMods.annotations);
+                if (fld.isConst) {
+                    m_diag.error(fld.loc, "'const' is only allowed on top-level, 'object', or 'companion' 'val' declarations");
+                }
                 if (tryParseDeclReceiver(false, fld.receiverType, fld.name)) {
                     fld.hasReceiver = true;
                 } else {
@@ -1198,10 +1202,21 @@ void Parser::parseTypeBody(AstTypeDecl& td) {
             fld.loc = previous().loc;
             fld.visibility = memMods.visibility;
             fld.isVal = isValField;
+            fld.isConst = memMods.isConst;
             fld.isOverride = memMods.isOverride;
             fld.isLateinit = memMods.isLateinit;
             fld.annotations = std::move(memMods.annotations);
-            if (fld.isLateinit && isValField) {
+            if (fld.isConst) {
+                if (!isValField) {
+                    m_diag.error(fld.loc, "'const' can only modify 'val'");
+                }
+                if (fld.isLateinit) {
+                    m_diag.error(fld.loc, "'lateinit' cannot be combined with 'const'");
+                }
+                if (td.kind != AstTypeDeclKind::Object && td.kind != AstTypeDeclKind::Companion) {
+                    m_diag.error(fld.loc, "'const' is only allowed on top-level, 'object', or 'companion' 'val' declarations");
+                }
+            } else if (fld.isLateinit && isValField) {
                 m_diag.error(fld.loc, "'lateinit' can only modify 'var'");
             }
             if (tryParseDeclReceiver(false, fld.receiverType, fld.name)) {

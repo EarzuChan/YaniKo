@@ -101,6 +101,7 @@ typedef struct YkVmImportFunc {
     uint64_t sig_hash;
     uint32_t call_sig_idx;
     uint8_t first_param_mut_ref;
+    uint32_t mut_ptr_mask;
 } YkVmImportFunc;
 
 typedef struct YkVmContractEntry {

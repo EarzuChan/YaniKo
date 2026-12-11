@@ -630,3 +630,339 @@ fun main(): Int {
 
     fs::remove_all(tmpRoot, ec);
 }
+
+namespace {
+
+void testCrossNativeAdd(YkSpace* sp, void* args, void* ret) {
+    (void)sp;
+    struct Args {
+        int32_t a;
+        int32_t b;
+    };
+    Args in{};
+    memcpy(&in, args, sizeof(in));
+    int32_t out = in.a * 10 + in.b;
+    memcpy(ret, &out, sizeof(out));
+}
+
+} // namespace
+
+YK_TEST(bugfix_cross_module_const_external_mutptr_and_dep_layout) {
+    fs::path tmpRoot = fs::temp_directory_path() / ("yk_bugfix_mm_" + std::to_string(GetCurrentProcessId()));
+    std::error_code ec;
+    fs::remove_all(tmpRoot, ec);
+    fs::path yaniExe = fs::path(YK_DEFAULT_BIN_DIR) / "yani.exe";
+    fs::path extDllDir = fs::path(YK_DEFAULT_BIN_DIR).parent_path() / "ext_test_dll";
+    yk_vm_install();
+
+    // =========================================================================
+    // 1. Bug 1：跨模块 public const val（顶层 + object + companion）折叠与 const: 契约指纹
+    // =========================================================================
+    {
+        std::string libSrcV1 = R"(
+public const val VK_UP: NUInt = 0x26u
+public const val TAG: String = "vk"
+
+public object KeyTable {
+    public const val ENTER: Int = 13
+    public const val ESC: Int = 27
+}
+
+public class ScaleCfg {
+    companion {
+        public const val MUL: Int = 5
+    }
+}
+)";
+        std::string appSrc = R"(
+import const_lib.*
+
+// 故意在下游分配 g_0，验证跨模块 const val 绝不会误读本模块 g_0
+val g0: NUInt = 999u
+
+fun main(): Int {
+    val a = if (VK_UP == 0x26u && g0 == 999u) 10 else 0
+    val b = if (TAG == "vk") 20 else 0
+    val c = KeyTable.ENTER + KeyTable.ESC
+    val d = ScaleCfg.MUL
+    // 10 + 20 + (13 + 27) + 5 = 75
+    return a + b + c + d
+}
+)";
+        writeTextFile(tmpRoot / "const_lib" / "yaniko.module.yaml", "name: const_lib\n");
+        writeTextFile(tmpRoot / "const_lib" / "src" / "Consts.yk", libSrcV1);
+        writeTextFile(tmpRoot / "const_app" / "yaniko.module.yaml", "name: const_app\ndependencies:\n  const_lib: ../const_lib\n");
+        writeTextFile(tmpRoot / "const_app" / "src" / "Main.yk", appSrc);
+
+        fs::path cYkb = tmpRoot / "const_ykb";
+        fs::path cYkn = tmpRoot / "const_ykn";
+        YK_ASSERT_EQ(runCmdSilent(L"\"" + yaniExe.wstring() + L"\" build \"" + (tmpRoot / "const_app").wstring() + L"\" --bytecode --out \"" + cYkb.wstring() + L"\""), 0);
+        YK_ASSERT_EQ(runCmdSilent(L"\"" + yaniExe.wstring() + L"\" build \"" + (tmpRoot / "const_app").wstring() + L"\" --aot --out \"" + cYkn.wstring() + L"\""), 0);
+
+        auto runConstPair = [&](bool libAot, bool appAot) -> int32_t {
+            YkSpace* sp = yk_space_create();
+            YK_ASSERT_TRUE(sp != nullptr);
+            yk_space_register_std_natives(sp);
+            YK_ASSERT_EQ(yk_space_load_module_file(sp, libAot ? YK_STD_YKN_PATH : YK_STD_YKB_PATH, nullptr, 0u), YK_OK);
+            YK_ASSERT_EQ(yk_space_load_module_file(sp, (libAot ? (cYkn / "const_lib.ykn") : (cYkb / "const_lib.ykb")).string().c_str(), nullptr, 0u), YK_OK);
+            YK_ASSERT_EQ(yk_space_load_module_file(sp, (appAot ? (cYkn / "const_app.ykn") : (cYkb / "const_app.ykb")).string().c_str(), nullptr, 0u), YK_OK);
+            int32_t rc = 0;
+            YK_ASSERT_EQ(yk_space_call_main(sp, "const_app", &rc), YK_OK);
+            yk_space_destroy(sp);
+            return rc;
+        };
+        YK_ASSERT_EQ(runConstPair(false, false), 75);
+        YK_ASSERT_EQ(runConstPair(true, true), 75);
+        YK_ASSERT_EQ(runConstPair(true, false), 75);
+        YK_ASSERT_EQ(runConstPair(false, true), 75);
+
+        // 改动上游顶层 const val 值并仅重编上游 -> 旧下游必须因 const: 契约不匹配被拒载
+        std::string libSrcV2 = libSrcV1;
+        auto pos = libSrcV2.find("0x26u");
+        YK_ASSERT_TRUE(pos != std::string::npos);
+        libSrcV2.replace(pos, 5, "0x27u");
+        auto libV2Bytes = compileModToBytecode("const_lib", {{"Consts.yk", libSrcV2}}, {}, true);
+        {
+            YkSpace* sp = yk_space_create();
+            yk_space_register_std_natives(sp);
+            YK_ASSERT_EQ(yk_space_load_module_file(sp, YK_STD_YKB_PATH, nullptr, 0u), YK_OK);
+            YK_ASSERT_EQ(yk_space_load_module(sp, libV2Bytes.data(), libV2Bytes.size(), nullptr, 0u), YK_OK);
+            YK_ASSERT_TRUE(yk_space_load_module_file(sp, (cYkb / "const_app.ykb").string().c_str(), nullptr, 0u) != YK_OK);
+            YK_ASSERT_CONTAINS(yk_space_last_error(sp), "VK_UP");
+            yk_space_destroy(sp);
+        }
+
+        // 改动上游 object const val 值并仅重编上游 -> 旧下游同样必须被拒载
+        std::string libSrcV3 = libSrcV1;
+        auto posObj = libSrcV3.find("ENTER: Int = 13");
+        YK_ASSERT_TRUE(posObj != std::string::npos);
+        libSrcV3.replace(posObj, 15, "ENTER: Int = 14");
+        auto libV3Bytes = compileModToBytecode("const_lib", {{"Consts.yk", libSrcV3}}, {}, true);
+        {
+            YkSpace* sp = yk_space_create();
+            yk_space_register_std_natives(sp);
+            YK_ASSERT_EQ(yk_space_load_module_file(sp, YK_STD_YKB_PATH, nullptr, 0u), YK_OK);
+            YK_ASSERT_EQ(yk_space_load_module(sp, libV3Bytes.data(), libV3Bytes.size(), nullptr, 0u), YK_OK);
+            YK_ASSERT_TRUE(yk_space_load_module_file(sp, (cYkb / "const_app.ykb").string().c_str(), nullptr, 0u) != YK_OK);
+            YK_ASSERT_CONTAINS(yk_space_last_error(sp), "ENTER");
+            yk_space_destroy(sp);
+        }
+    }
+
+    // =========================================================================
+    // 2. Bug 3：跨模块 public @External（标量/双标量/大结构体 @MutPtr + @Ptr + @WStr）与 public @Native 四模混跑 + sigHash 校验
+    // =========================================================================
+    {
+        writeTextFile(tmpRoot / "ffi_lib" / "yaniko.module.yaml", "name: ffi_lib\n");
+        writeTextFile(tmpRoot / "ffi_lib" / "src" / "Ffi.yk", R"(
+public struct Big24(public var a: Long, public var b: Long, public var c: Long)
+
+@External("yk_ext_test.dll", name = "yk_ext_inc_i32")
+public fun extInc(@MutPtr p: Int, delta: Int)
+
+@External("yk_ext_test.dll", name = "yk_ext_swap_i32")
+public fun extSwap(@MutPtr a: Int, @MutPtr b: Int)
+
+@External("yk_ext_test.dll", name = "yk_ext_scale_big")
+public fun extScaleBig(@MutPtr p: Big24, k: Long)
+
+@External("yk_ext_test.dll", name = "yk_ext_sum_big_opt")
+public fun extSumBigOpt(@Ptr p: Big24?): Long
+
+@External("yk_ext_test.dll", name = "yk_ext_wstr_checksum")
+public fun extWstrChecksum(@WStr s: String?, @MutPtr outLen: Int): Int
+
+@Native("test_cross_nat")
+public fun crossNative(a: Int, b: Int): Int
+)");
+
+        writeTextFile(tmpRoot / "ffi_app" / "yaniko.module.yaml", "name: ffi_app\ndependencies:\n  ffi_lib: ../ffi_lib\n");
+        writeTextFile(tmpRoot / "ffi_app" / "src" / "Main.yk", R"(
+import ffi_lib.*
+
+fun main(): Int {
+    // 1. 标量 @MutPtr 写回
+    var v = 10
+    extInc(v, 7)
+
+    // 2. 双标量 @MutPtr 交换写回
+    var x = 3
+    var y = 9
+    extSwap(x, y)
+
+    // 3. 24 字节结构体 @MutPtr 原地写回 + 可空 @Ptr 只读
+    var big = Big24(1L, 2L, 3L)
+    extScaleBig(big, 3L)
+    val optSum = extSumBigOpt(big)
+    val nullSum = extSumBigOpt(null)
+
+    // 4. @WStr + 标量 @MutPtr 混合
+    var wlen = 0
+    val wchk = extWstrChecksum("AB", wlen)
+
+    // 5. 跨模块 public @Native
+    val natRes = crossNative(4, 5)
+
+    // 校验：v=17, x=9, y=3, big=(3,6,9)->optSum=18, nullSum=-999, wlen=2, wchk=65+66=131, natRes=45
+    if (v != 17) return 1
+    if (x != 9 || y != 3) return 2
+    if (big.a != 3L || big.b != 6L || big.c != 9L) return 3
+    if (optSum != 18L || nullSum != -999L) return 4
+    if (wlen != 2 || wchk != 131) return 5
+    if (natRes != 45) return 6
+    return 100
+}
+)");
+
+        fs::path fYkb = tmpRoot / "ffi_ykb";
+        fs::path fYkn = tmpRoot / "ffi_ykn";
+        YK_ASSERT_EQ(runCmdSilent(L"\"" + yaniExe.wstring() + L"\" build \"" + (tmpRoot / "ffi_app").wstring() + L"\" --bytecode --out \"" + fYkb.wstring() + L"\""), 0);
+        YK_ASSERT_EQ(runCmdSilent(L"\"" + yaniExe.wstring() + L"\" build \"" + (tmpRoot / "ffi_app").wstring() + L"\" --aot --out \"" + fYkn.wstring() + L"\""), 0);
+
+        auto runFfiCombo = [&](bool libAot, bool appAot) -> int32_t {
+            YkSpace* sp = yk_space_create();
+            YK_ASSERT_TRUE(sp != nullptr);
+            yk_space_register_std_natives(sp);
+            yk_space_set_external_enabled(sp, 1);
+            YK_ASSERT_EQ(yk_space_add_external_search_dir(sp, extDllDir.string().c_str()), YK_OK);
+            YK_ASSERT_EQ(yk_space_register_native(sp, "test_cross_nat", testCrossNativeAdd), YK_OK);
+            YK_ASSERT_EQ(yk_space_load_module_file(sp, libAot ? YK_STD_YKN_PATH : YK_STD_YKB_PATH, nullptr, 0u), YK_OK);
+            YK_ASSERT_EQ(yk_space_load_module_file(sp, (libAot ? (fYkn / "ffi_lib.ykn") : (fYkb / "ffi_lib.ykb")).string().c_str(), nullptr, 0u), YK_OK);
+            YK_ASSERT_EQ(yk_space_load_module_file(sp, (appAot ? (fYkn / "ffi_app.ykn") : (fYkb / "ffi_app.ykb")).string().c_str(), nullptr, 0u), YK_OK);
+            int32_t rc = 0;
+            YK_ASSERT_EQ(yk_space_call_main(sp, "ffi_app", &rc), YK_OK);
+            yk_space_destroy(sp);
+            return rc;
+        };
+
+        // 覆盖全部四种混跑组合：VM->VM、AOT->AOT、VM->AOT、AOT->VM
+        YK_ASSERT_EQ(runFfiCombo(false, false), 100);
+        YK_ASSERT_EQ(runFfiCombo(true, true), 100);
+        YK_ASSERT_EQ(runFfiCombo(true, false), 100);
+        YK_ASSERT_EQ(runFfiCombo(false, true), 100);
+
+        // 改动 @MutPtr -> @Ptr 必须触发 sigHash 变更并拒载旧下游
+        auto ffiMutated = compileModToBytecode("ffi_lib", {{"Ffi.yk", R"(
+public struct Big24(public var a: Long, public var b: Long, public var c: Long)
+
+@External("yk_ext_test.dll", name = "yk_ext_inc_i32")
+public fun extInc(@Ptr p: Int, delta: Int)
+
+@External("yk_ext_test.dll", name = "yk_ext_swap_i32")
+public fun extSwap(@MutPtr a: Int, @MutPtr b: Int)
+
+@External("yk_ext_test.dll", name = "yk_ext_scale_big")
+public fun extScaleBig(@MutPtr p: Big24, k: Long)
+
+@External("yk_ext_test.dll", name = "yk_ext_sum_big_opt")
+public fun extSumBigOpt(@Ptr p: Big24?): Long
+
+@External("yk_ext_test.dll", name = "yk_ext_wstr_checksum")
+public fun extWstrChecksum(@WStr s: String?, @MutPtr outLen: Int): Int
+
+@Native("test_cross_nat")
+public fun crossNative(a: Int, b: Int): Int
+)"}},
+                                               {}, true);
+        {
+            YkSpace* sp = yk_space_create();
+            yk_space_register_std_natives(sp);
+            yk_space_set_external_enabled(sp, 1);
+            YK_ASSERT_EQ(yk_space_add_external_search_dir(sp, extDllDir.string().c_str()), YK_OK);
+            YK_ASSERT_EQ(yk_space_register_native(sp, "test_cross_nat", testCrossNativeAdd), YK_OK);
+            YK_ASSERT_EQ(yk_space_load_module_file(sp, YK_STD_YKB_PATH, nullptr, 0u), YK_OK);
+            YK_ASSERT_EQ(yk_space_load_module(sp, ffiMutated.data(), ffiMutated.size(), nullptr, 0u), YK_OK);
+            YK_ASSERT_TRUE(yk_space_load_module_file(sp, (fYkb / "ffi_app.ykb").string().c_str(), nullptr, 0u) != YK_OK);
+            YK_ASSERT_CONTAINS(yk_space_last_error(sp), "extInc");
+            yk_space_destroy(sp);
+        }
+    }
+
+    // =========================================================================
+    // 3. Bug 4：依赖类含 internal 值类型私有字段与无标注推断字段 + 递归 GC 偏移布局指纹校验
+    // =========================================================================
+    {
+        std::string uiSrcV1 = R"(
+internal struct InternalMsg(var code: Int, var tag: String)
+
+internal fun makeDefaultMsg(): InternalMsg = InternalMsg(7, "ok")
+
+public class WinBox(public val id: Int) {
+    private var explicitBuf: InternalMsg = InternalMsg(1, "init")
+    private var inferredBuf = makeDefaultMsg()
+    public var width: Int = 640
+
+    public fun summary(): Int = id + width + explicitBuf.code + inferredBuf.code
+}
+)";
+        std::string uiAppSrc = R"(
+import ui_lib.*
+
+fun main(): Int {
+    val w = WinBox(10)
+    // id(10) + width(640) + explicitBuf.code(1) + inferredBuf.code(7) = 658
+    if (w.width != 640) return 1
+    return w.summary()
+}
+)";
+        writeTextFile(tmpRoot / "ui_lib" / "yaniko.module.yaml", "name: ui_lib\n");
+        writeTextFile(tmpRoot / "ui_lib" / "src" / "Window.yk", uiSrcV1);
+        writeTextFile(tmpRoot / "ui_app" / "yaniko.module.yaml", "name: ui_app\ndependencies:\n  ui_lib: ../ui_lib\n");
+        writeTextFile(tmpRoot / "ui_app" / "src" / "Main.yk", uiAppSrc);
+
+        fs::path uYkb = tmpRoot / "ui_ykb";
+        fs::path uYkn = tmpRoot / "ui_ykn";
+        YK_ASSERT_EQ(runCmdSilent(L"\"" + yaniExe.wstring() + L"\" build \"" + (tmpRoot / "ui_app").wstring() + L"\" --bytecode --out \"" + uYkb.wstring() + L"\""), 0);
+        YK_ASSERT_EQ(runCmdSilent(L"\"" + yaniExe.wstring() + L"\" build \"" + (tmpRoot / "ui_app").wstring() + L"\" --aot --out \"" + uYkn.wstring() + L"\""), 0);
+
+        auto runUiCombo = [&](bool libAot, bool appAot) -> int32_t {
+            YkSpace* sp = yk_space_create();
+            YK_ASSERT_TRUE(sp != nullptr);
+            yk_space_register_std_natives(sp);
+            YK_ASSERT_EQ(yk_space_load_module_file(sp, libAot ? YK_STD_YKN_PATH : YK_STD_YKB_PATH, nullptr, 0u), YK_OK);
+            YK_ASSERT_EQ(yk_space_load_module_file(sp, (libAot ? (uYkn / "ui_lib.ykn") : (uYkb / "ui_lib.ykb")).string().c_str(), nullptr, 0u), YK_OK);
+            YK_ASSERT_EQ(yk_space_load_module_file(sp, (appAot ? (uYkn / "ui_app.ykn") : (uYkb / "ui_app.ykb")).string().c_str(), nullptr, 0u), YK_OK);
+            int32_t rc = 0;
+            YK_ASSERT_EQ(yk_space_call_main(sp, "ui_app", &rc), YK_OK);
+            yk_space_destroy(sp);
+            return rc;
+        };
+        YK_ASSERT_EQ(runUiCombo(false, false), 658);
+        YK_ASSERT_EQ(runUiCombo(true, true), 658);
+        YK_ASSERT_EQ(runUiCombo(true, false), 658);
+        YK_ASSERT_EQ(runUiCombo(false, true), 658);
+
+        // 下游直接引用上游 internal 类型或 internal 函数仍必须编译报错
+        std::string errMsg;
+        (void)compileModToBytecode("ui_bad", {{"Main.yk", "import ui_lib.*\nfun main(): Int { val m = InternalMsg(1, \"x\"); return m.code }\n"}}, {{"ui_lib", false, {{"Window.yk", uiSrcV1}}}}, false, &errMsg);
+        YK_ASSERT_TRUE(!errMsg.empty());
+
+        // 4C：内部值类型 InternalMsg 字段顺序由 (Int, String) 改为 (String, Int)（大小均为 16B，但 GC 引用偏移变化！）
+        // 仅重编 ui_lib 后装载旧 ui_app 必须因 WinBox 递归布局指纹变化被拒载！
+        std::string uiSrcV2 = R"(
+internal struct InternalMsg(var tag: String, var code: Int)
+
+internal fun makeDefaultMsg(): InternalMsg = InternalMsg("ok", 7)
+
+public class WinBox(public val id: Int) {
+    private var explicitBuf: InternalMsg = InternalMsg("init", 1)
+    private var inferredBuf = makeDefaultMsg()
+    public var width: Int = 640
+
+    public fun summary(): Int = id + width + explicitBuf.code + inferredBuf.code
+}
+)";
+        auto uiV2Bytes = compileModToBytecode("ui_lib", {{"Window.yk", uiSrcV2}}, {}, true);
+        {
+            YkSpace* sp = yk_space_create();
+            yk_space_register_std_natives(sp);
+            YK_ASSERT_EQ(yk_space_load_module_file(sp, YK_STD_YKB_PATH, nullptr, 0u), YK_OK);
+            YK_ASSERT_EQ(yk_space_load_module(sp, uiV2Bytes.data(), uiV2Bytes.size(), nullptr, 0u), YK_OK);
+            YK_ASSERT_TRUE(yk_space_load_module_file(sp, (uYkb / "ui_app.ykb").string().c_str(), nullptr, 0u) != YK_OK);
+            YK_ASSERT_CONTAINS(yk_space_last_error(sp), "WinBox");
+            yk_space_destroy(sp);
+        }
+    }
+
+    fs::remove_all(tmpRoot, ec);
+}

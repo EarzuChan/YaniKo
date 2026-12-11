@@ -340,7 +340,7 @@ C11EmitOutput emitC11(const LirModule& mod) {
             seenFuncSymbols.insert(sym);
         }
         funcSymbols.push_back(std::move(sym));
-        if (fn.isNative) {
+        if (fn.isNative && !fn.isImported) {
             auto it = nativeMap.find(fn.nativeName);
             if (it != nativeMap.end()) {
                 funcNativeIndices[fi] = it->second;
@@ -351,7 +351,7 @@ C11EmitOutput emitC11(const LirModule& mod) {
                 funcNativeIndices[fi] = nidx;
             }
         }
-        if (fn.isExternal) {
+        if (fn.isExternal && !fn.isImported) {
             std::string key = fn.externalDll + '\0' + fn.externalSymbol;
             auto it = externalMap.find(key);
             if (it != externalMap.end()) {
@@ -922,7 +922,8 @@ C11EmitOutput emitC11(const LirModule& mod) {
         if (!ifn.paramTypes.empty()) {
             out << "    typedef struct {\n";
             for (size_t pi = 0; pi < ifn.paramTypes.size(); ++pi) {
-                if (pi == 0 && ifn.firstParamIsMutatingRef) {
+                bool isPtrSlot = (pi == 0 && ifn.firstParamIsMutatingRef) || (ifn.isExternal && pi < ifn.externalParamModes.size() && ifn.externalParamModes[pi] == ExternalParamMode::MutPtr);
+                if (isPtrSlot) {
                     out << "        " << cParamTypeDecl(mod.types, ifn, pi) << " p_" << pi << ";\n";
                 } else {
                     out << "        " << cTypeName(mod.types, ifn.paramTypes[pi]) << " p_" << pi << ";\n";
@@ -934,7 +935,8 @@ C11EmitOutput emitC11(const LirModule& mod) {
                 if (pi > 0) {
                     out << ", ";
                 }
-                if (isCByPtrParam(mod.types, ifn, pi) && !(pi == 0 && ifn.firstParamIsMutatingRef)) {
+                bool isPtrSlot = (pi == 0 && ifn.firstParamIsMutatingRef) || (ifn.isExternal && pi < ifn.externalParamModes.size() && ifn.externalParamModes[pi] == ExternalParamMode::MutPtr);
+                if (isCByPtrParam(mod.types, ifn, pi) && !isPtrSlot) {
                     out << "(*ykc_p" << pi << ")";
                 } else {
                     out << "ykc_p" << pi;
@@ -2028,7 +2030,8 @@ C11EmitOutput emitC11(const LirModule& mod) {
         } else {
             out << "    typedef struct {\n";
             for (size_t pi = 0; pi < fn.paramTypes.size(); ++pi) {
-                if (pi == 0 && fn.firstParamIsMutatingRef) {
+                bool isPtrSlot = (pi == 0 && fn.firstParamIsMutatingRef) || (fn.isExternal && pi < fn.externalParamModes.size() && fn.externalParamModes[pi] == ExternalParamMode::MutPtr);
+                if (isPtrSlot) {
                     out << "        " << cParamTypeDecl(mod.types, fn, pi) << " p_" << pi << ";\n";
                 } else {
                     out << "        " << cTypeName(mod.types, fn.paramTypes[pi]) << " p_" << pi << ";\n";
@@ -2046,7 +2049,8 @@ C11EmitOutput emitC11(const LirModule& mod) {
             out << "    " << cTypeName(mod.types, fn.returnType) << " ykc_r = " << funcSymbols[fi] << "(ykc_sp";
         }
         for (size_t pi = 0; pi < fn.paramTypes.size(); ++pi) {
-            if (isCByPtrParam(mod.types, fn, pi) && !(pi == 0 && fn.firstParamIsMutatingRef)) {
+            bool isPtrSlot = (pi == 0 && fn.firstParamIsMutatingRef) || (fn.isExternal && pi < fn.externalParamModes.size() && fn.externalParamModes[pi] == ExternalParamMode::MutPtr);
+            if (isCByPtrParam(mod.types, fn, pi) && !isPtrSlot) {
                 out << ", &ykc_wa.p_" << pi;
             } else {
                 out << ", ykc_wa.p_" << pi;

@@ -404,6 +404,7 @@ struct AstStructFieldDecl {
     SourceLoc loc;
     AstVisibility visibility = AstVisibility::Internal;
     bool isVal = true;
+    bool isConst = false;
     bool isOverride = false;
     bool isLateinit = false;
     std::vector<AstAnnotation> annotations;

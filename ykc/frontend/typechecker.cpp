@@ -953,10 +953,14 @@ const TypeChecker::LocalFuncInfo* TypeChecker::lookupLocalFunc(const std::string
     return m_localFuncs[ov->front()].get();
 }
 
-const TypeChecker::GlobalInfo* TypeChecker::lookupGlobal(const std::string& name) const {
+const TypeChecker::GlobalInfo* TypeChecker::lookupGlobalInFile(const std::string& name, const std::string& file) const {
+    const FileScope* cur = file.empty() ? currentFileScope() : fileScopeByPath(file);
+    if (cur == nullptr) {
+        cur = currentFileScope();
+    }
     auto it = m_globals.find(name);
     if (it != m_globals.end()) {
-        if (matchSymbolInCurrentFile(name, it->second.ownerModule, it->second.ownerNamespace, it->second.ownerFileId, it->second.visibility, it->second.isPublishedApi, name) > 0) {
+        if (matchSymbolInFileScope(cur, name, it->second.ownerModule, it->second.ownerNamespace, it->second.ownerFileId, it->second.visibility, it->second.isPublishedApi, name) > 0) {
             return &it->second;
         }
     }
@@ -974,7 +978,7 @@ const TypeChecker::GlobalInfo* TypeChecker::lookupGlobal(const std::string& name
             if (dot != std::string::npos) {
                 shortName = shortName.substr(dot + 1);
             }
-            int prio = matchSymbolInCurrentFile(shortName, git->second.ownerModule, git->second.ownerNamespace, git->second.ownerFileId, git->second.visibility, git->second.isPublishedApi, name);
+            int prio = matchSymbolInFileScope(cur, shortName, git->second.ownerModule, git->second.ownerNamespace, git->second.ownerFileId, git->second.visibility, git->second.isPublishedApi, name);
             if (prio > bestPrio) {
                 bestPrio = prio;
                 best = &git->second;
@@ -984,19 +988,118 @@ const TypeChecker::GlobalInfo* TypeChecker::lookupGlobal(const std::string& name
             return best;
         }
     }
-    // 检查当前文件精确 import 别名（如 `import a.b.foo as bar`）
-    const FileScope* cur = currentFileScope();
+    // 检查目标文件精确 import 别名（如 `import a.b.foo as bar`）
     if (cur != nullptr) {
         auto exIt = cur->exactImports.find(name);
         if (exIt != cur->exactImports.end()) {
             std::string fq = exIt->second.first + "." + exIt->second.second;
             auto git = m_globals.find(fq);
-            if (git != m_globals.end() && matchSymbolInCurrentFile(exIt->second.second, git->second.ownerModule, git->second.ownerNamespace, git->second.ownerFileId, git->second.visibility, git->second.isPublishedApi, name) > 0) {
+            if (git != m_globals.end() && matchSymbolInFileScope(cur, exIt->second.second, git->second.ownerModule, git->second.ownerNamespace, git->second.ownerFileId, git->second.visibility, git->second.isPublishedApi, name) > 0) {
                 return &git->second;
             }
         }
     }
     return nullptr;
+}
+
+TypeChecker::GlobalInfo* TypeChecker::lookupGlobalInFileMut(const std::string& name, const std::string& file) {
+    return const_cast<GlobalInfo*>(lookupGlobalInFile(name, file));
+}
+
+const TypeChecker::GlobalInfo* TypeChecker::lookupGlobal(const std::string& name) const {
+    return lookupGlobalInFile(name, m_currentFile);
+}
+
+bool TypeChecker::ensureGlobalConstEvaluated(GlobalInfo& gi) {
+    if (!gi.isConst) {
+        return false;
+    }
+    if (gi.hasConstVal) {
+        return true;
+    }
+    if (gi.checking || gi.astDecl == nullptr || gi.astDecl->initExpr == nullptr) {
+        return false;
+    }
+    gi.checking = true;
+    ConstVal cv;
+    bool ok = evalConstExpr(*gi.astDecl->initExpr, gi.type, cv, gi.sourceFile);
+    gi.checking = false;
+    if (!ok) {
+        return false;
+    }
+    if (m_types.isValid(gi.type) && cv.type != gi.type) {
+        diagError(gi.sourceFile, gi.loc, "type mismatch in 'const val': expected '" + m_types.nameOf(gi.type) + "', got '" + m_types.nameOf(cv.type) + "'");
+        return false;
+    }
+    gi.type = cv.type;
+    gi.constVal = std::move(cv);
+    gi.hasConstVal = true;
+    gi.initialized = true;
+    return true;
+}
+
+bool TypeChecker::ensurePropConstEvaluated(StructMeta& meta, PropMeta& pm) {
+    if (!pm.isConst) {
+        return false;
+    }
+    if (pm.hasConstVal) {
+        return true;
+    }
+    if (pm.constChecking || pm.astField == nullptr || pm.astField->initExpr == nullptr) {
+        return false;
+    }
+    pm.constChecking = true;
+    TypeId savedStructType = m_state.currentStructType;
+    m_state.currentStructType = meta.typeId;
+    ConstVal cv;
+    bool ok = evalConstExpr(*pm.astField->initExpr, pm.type, cv, meta.sourceFile);
+    m_state.currentStructType = savedStructType;
+    pm.constChecking = false;
+    if (!ok) {
+        return false;
+    }
+    if (m_types.isValid(pm.type) && cv.type != pm.type) {
+        diagError(meta.sourceFile, pm.loc, "type mismatch in 'const val': expected '" + m_types.nameOf(pm.type) + "', got '" + m_types.nameOf(cv.type) + "'");
+        return false;
+    }
+    pm.type = cv.type;
+    pm.constVal = std::move(cv);
+    pm.hasConstVal = true;
+    return true;
+}
+
+std::unique_ptr<HirExpr> TypeChecker::makeConstValExpr(const ConstVal& cv, const SourceLoc& loc) const {
+    auto out = std::make_unique<HirExpr>();
+    out->loc = loc;
+    out->type = cv.type;
+    switch (cv.kind) {
+    case ConstVal::Kind::Int:
+        out->kind = HirExpr::Kind::IntLit;
+        out->rawIntBits = cv.intBits;
+        break;
+    case ConstVal::Kind::Float:
+        out->kind = HirExpr::Kind::FloatLit;
+        out->floatValue = cv.floatVal;
+        out->isFloat32 = (cv.type == m_types.floatType());
+        break;
+    case ConstVal::Kind::Bool:
+        out->kind = HirExpr::Kind::BoolLit;
+        out->boolValue = cv.boolVal;
+        break;
+    case ConstVal::Kind::Char:
+        out->kind = HirExpr::Kind::CharLit;
+        out->charValue = cv.charVal;
+        break;
+    case ConstVal::Kind::String:
+        out->kind = HirExpr::Kind::StringLit;
+        out->stringValue = cv.strVal;
+        break;
+    default:
+        out->kind = HirExpr::Kind::UnitLit;
+        out->type = m_types.invalidType();
+        break;
+    }
+    return out;
 }
 
 uint32_t TypeChecker::parseAlignAnnotation(const std::vector<AstAnnotation>& anns, const std::string& file) {
@@ -1147,20 +1250,181 @@ bool TypeChecker::evalConstExpr(const AstExpr& expr, TypeId expectedType, ConstV
         out.strVal = expr.stringValue;
         return true;
     case AstExpr::Kind::Ident: {
-        auto it = m_constVals.find(expr.name);
-        if (it != m_constVals.end()) {
-            out = it->second;
-            return true;
+        // 1. 若当前处于 object/companion 或带 companion 的类型体内，先查本类型及伴生对象上的 const val
+        if (m_types.isValid(m_state.currentStructType)) {
+            auto tryEvalTypeConst = [&](TypeId targetTid) -> bool {
+                auto tsit = m_structs.find(targetTid);
+                if (tsit == m_structs.end()) {
+                    return false;
+                }
+                auto& tmeta = tsit->second;
+                auto pit = tmeta.props.find(expr.name);
+                if (pit != tmeta.props.end() && pit->second.isConst && ensurePropConstEvaluated(tmeta, pit->second)) {
+                    if (tmeta.isDep) {
+                        recordDepConstContract(tmeta.ownerModule, pit->second.constContractKey, pit->second.constVal, file);
+                    }
+                    out = pit->second.constVal;
+                    return true;
+                }
+                if (pit == tmeta.props.end() && tmeta.astDecl != nullptr && (tmeta.astDecl->kind == AstTypeDeclKind::Object || tmeta.astDecl->kind == AstTypeDeclKind::Companion)) {
+                    for (const auto& bf : tmeta.astDecl->bodyFields) {
+                        if (!bf.isConst || bf.name != expr.name || bf.initExpr == nullptr) {
+                            continue;
+                        }
+                        if (!m_constFieldEvalStack.insert(&bf).second) {
+                            break;
+                        }
+                        TypeId annotT = bf.hasTypeAnnot ? resolveTypeName(bf.typeAnnot, tmeta.sourceFile) : INVALID_TYPE_ID;
+                        TypeId savedSt = m_state.currentStructType;
+                        m_state.currentStructType = targetTid;
+                        ConstVal cv;
+                        bool ok = evalConstExpr(*bf.initExpr, annotT, cv, tmeta.sourceFile);
+                        m_state.currentStructType = savedSt;
+                        m_constFieldEvalStack.erase(&bf);
+                        if (ok && (!m_types.isValid(annotT) || cv.type == annotT)) {
+                            if (tmeta.isDep) {
+                                std::string ckey = "const:" + m_types.get(targetTid).mangleName + "." + bf.name;
+                                recordDepConstContract(tmeta.ownerModule, ckey, cv, file);
+                            }
+                            out = std::move(cv);
+                            return true;
+                        }
+                        break;
+                    }
+                }
+                return false;
+            };
+            TypeId walkTid = m_state.currentStructType;
+            while (m_types.isValid(walkTid)) {
+                auto sit = m_structs.find(walkTid);
+                if (sit == m_structs.end()) {
+                    break;
+                }
+                if (tryEvalTypeConst(walkTid)) {
+                    return true;
+                }
+                TypeId compTid = sit->second.companionTypeId;
+                TypeId nextWalk = sit->second.outerTypeId;
+                if (m_types.isValid(compTid) && tryEvalTypeConst(compTid)) {
+                    return true;
+                }
+                walkTid = nextWalk;
+            }
+        }
+        // 2. 按文件作用域解析可见的顶层 const val（尊重命名空间、import、as 别名与可见性）
+        if (GlobalInfo* gb = lookupGlobalInFileMut(expr.name, file)) {
+            if (gb->isConst && ensureGlobalConstEvaluated(*gb)) {
+                if (gb->isDep) {
+                    recordDepConstContract(gb->ownerModule, gb->constContractKey, gb->constVal, file);
+                }
+                out = gb->constVal;
+                return true;
+            }
         }
         return false;
     }
-    case AstExpr::Kind::MemberAccess:
+    case AstExpr::Kind::MemberAccess: {
         if (expr.object && expr.object->kind == AstExpr::Kind::Ident) {
             if (lookupBoundaryConstant(expr.object->name, expr.name, out)) {
                 return true;
             }
         }
+        // 解析 Obj.CONST / Foo.CONST（companion）/ Outer.Inner.CONST
+        if (expr.object) {
+            std::string prefixPath;
+            const AstExpr* curPath = expr.object.get();
+            while (curPath != nullptr) {
+                if (curPath->kind == AstExpr::Kind::Ident) {
+                    prefixPath = curPath->name + (prefixPath.empty() ? "" : "." + prefixPath);
+                    break;
+                }
+                if (curPath->kind == AstExpr::Kind::MemberAccess) {
+                    prefixPath = curPath->name + (prefixPath.empty() ? "" : "." + prefixPath);
+                    curPath = curPath->object.get();
+                } else {
+                    prefixPath.clear();
+                    break;
+                }
+            }
+            if (!prefixPath.empty()) {
+                TypeId ownerTid = lookupNamedType(prefixPath, file);
+                if (ownerTid != INVALID_TYPE_ID) {
+                    TypeId targetObjTid = INVALID_TYPE_ID;
+                    if (m_types.get(ownerTid).kind == TypeKind::Interface) {
+                        const auto& im = m_interfaces[ownerTid];
+                        if (m_types.isValid(im.companionTypeId)) {
+                            targetObjTid = im.companionTypeId;
+                        }
+                    } else {
+                        auto sit = m_structs.find(ownerTid);
+                        if (sit != m_structs.end()) {
+                            if (sit->second.isSingleton) {
+                                targetObjTid = ownerTid;
+                            } else if (m_types.isValid(sit->second.companionTypeId)) {
+                                targetObjTid = sit->second.companionTypeId;
+                            }
+                        }
+                    }
+                    if (targetObjTid != INVALID_TYPE_ID) {
+                        auto& tmeta = m_structs[targetObjTid];
+                        const FileScope* useFs = file.empty() ? currentFileScope() : fileScopeByPath(file);
+                        std::string useMod = (useFs != nullptr) ? useFs->moduleName : m_moduleName;
+                        std::string ownerMod = tmeta.ownerModule.empty() ? m_moduleName : tmeta.ownerModule;
+                        auto isFieldVisible = [&](AstVisibility vis, bool pubApi) -> bool {
+                            if (vis == AstVisibility::Private && !isSameOrNestedTypeAccess(targetObjTid)) {
+                                return false;
+                            }
+                            if (vis == AstVisibility::Internal && ownerMod != useMod && !(pubApi && (m_state.inPublicInline || m_inGenericInstantiation))) {
+                                return false;
+                            }
+                            return true;
+                        };
+                        auto pit = tmeta.props.find(expr.name);
+                        if (pit != tmeta.props.end() && pit->second.isConst) {
+                            if (isFieldVisible(pit->second.visibility, pit->second.isPublishedApi) && ensurePropConstEvaluated(tmeta, pit->second)) {
+                                if (tmeta.isDep) {
+                                    recordDepConstContract(tmeta.ownerModule, pit->second.constContractKey, pit->second.constVal, file);
+                                }
+                                out = pit->second.constVal;
+                                return true;
+                            }
+                        } else if (tmeta.astDecl != nullptr) {
+                            // 支持在 registerTypeMembers 尚未运行到 targetObjTid 前（如 @Align(Obj.ALIGN) 或顶层 const val 引用）按需直接从 AST 求值
+                            for (const auto& bf : tmeta.astDecl->bodyFields) {
+                                if (!bf.isConst || bf.name != expr.name || bf.initExpr == nullptr) {
+                                    continue;
+                                }
+                                bool pubApi = hasPublishedApiAnnotation(bf.annotations, bf.visibility, tmeta.sourceFile);
+                                if (!isFieldVisible(bf.visibility, pubApi)) {
+                                    break;
+                                }
+                                if (!m_constFieldEvalStack.insert(&bf).second) {
+                                    break;
+                                }
+                                TypeId annotT = bf.hasTypeAnnot ? resolveTypeName(bf.typeAnnot, tmeta.sourceFile) : INVALID_TYPE_ID;
+                                TypeId savedStructType = m_state.currentStructType;
+                                m_state.currentStructType = targetObjTid;
+                                ConstVal cv;
+                                bool ok = evalConstExpr(*bf.initExpr, annotT, cv, tmeta.sourceFile);
+                                m_state.currentStructType = savedStructType;
+                                m_constFieldEvalStack.erase(&bf);
+                                if (ok && (!m_types.isValid(annotT) || cv.type == annotT)) {
+                                    if (tmeta.isDep) {
+                                        std::string ckey = "const:" + m_types.get(targetObjTid).mangleName + "." + bf.name;
+                                        recordDepConstContract(tmeta.ownerModule, ckey, cv, file);
+                                    }
+                                    out = std::move(cv);
+                                    return true;
+                                }
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
         return false;
+    }
     case AstExpr::Kind::Unary: {
         ConstVal inner;
         if (!evalConstExpr(*expr.operand, expectedType, inner, file)) {
@@ -2586,8 +2850,70 @@ bool TypeChecker::exprUsesFieldKeyword(const AstExpr* expr) const {
     }
 }
 
-void TypeChecker::collectAssignedFields(const AstExpr* expr, std::unordered_map<uint32_t, bool>& outAssigned, TypeId ownerType) const {
-    if (expr == nullptr) {
+bool TypeChecker::isWhenHirExhaustive(const HirExpr& expr) const {
+    for (const auto& entry : expr.whenEntries) {
+        if (entry.isElse) {
+            return true;
+        }
+    }
+    if (!expr.hasWhenSubject || !expr.whenSubject || !m_types.isValid(expr.whenSubject->type)) {
+        return false;
+    }
+    TypeId subjType = expr.whenSubject->type;
+    bool isNullSubj = m_types.isNullable(subjType);
+    TypeId baseSubj = m_types.unwrapNullable(subjType);
+    bool coveredNull = !isNullSubj;
+    bool coveredTrue = false;
+    bool coveredFalse = false;
+    std::unordered_set<uint32_t> coveredEnumOrds;
+    std::unordered_map<TypeId, bool> matchedTypes;
+    for (const auto& entry : expr.whenEntries) {
+        for (const auto& cond : entry.conditions) {
+            if (cond.kind == HirWhenCondition::Kind::Expr && cond.expr) {
+                if (cond.expr->kind == HirExpr::Kind::NullLit) {
+                    coveredNull = true;
+                } else if (cond.expr->kind == HirExpr::Kind::BoolLit) {
+                    if (cond.expr->boolValue) {
+                        coveredTrue = true;
+                    } else {
+                        coveredFalse = true;
+                    }
+                } else if (cond.expr->kind == HirExpr::Kind::EnumConstruct) {
+                    coveredEnumOrds.insert(cond.expr->enumVariantIndex);
+                }
+            } else if (cond.kind == HirWhenCondition::Kind::IsType) {
+                if (cond.enumVariantOrdinal >= 0) {
+                    coveredEnumOrds.insert(static_cast<uint32_t>(cond.enumVariantOrdinal));
+                } else if (m_types.isValid(cond.targetType)) {
+                    matchedTypes[cond.targetType] = true;
+                    if (m_types.isNullable(cond.targetType)) {
+                        coveredNull = true;
+                    }
+                }
+            }
+        }
+    }
+    if (!coveredNull) {
+        return false;
+    }
+    if (baseSubj == m_types.booleanType()) {
+        return coveredTrue && coveredFalse;
+    }
+    if (m_types.get(baseSubj).kind == TypeKind::Enum) {
+        auto sit = m_structs.find(baseSubj);
+        return sit != m_structs.end() && coveredEnumOrds.size() >= sit->second.enumVariants.size();
+    }
+    if (m_types.get(baseSubj).kind == TypeKind::Interface) {
+        auto iit = m_interfaces.find(baseSubj);
+        if (iit != m_interfaces.end() && iit->second.isSealed) {
+            return isSealedSubtreeCovered(baseSubj, matchedTypes);
+        }
+    }
+    return false;
+}
+
+void TypeChecker::analyzeHirFieldAssignments(const HirExpr& expr, uint32_t selfLocalId, TypeId ownerType, const std::string& file, FieldAssignState& state, bool inLoop) {
+    if (state.diverges) {
         return;
     }
     auto sit = m_structs.find(ownerType);
@@ -2595,26 +2921,205 @@ void TypeChecker::collectAssignedFields(const AstExpr* expr, std::unordered_map<
         return;
     }
     const auto& meta = sit->second;
-    if (expr->kind == AstExpr::Kind::Block) {
-        for (const auto& st : expr->stmts) {
-            if (st->kind == AstStmt::Kind::Assign && st->target) {
-                const AstExpr* t = st->target.get();
-                std::string fname;
-                if (t->kind == AstExpr::Kind::Ident) {
-                    fname = t->name;
-                } else if (t->kind == AstExpr::Kind::MemberAccess && t->object && t->object->kind == AstExpr::Kind::This) {
-                    fname = t->name;
+    auto findPropByFieldIdx = [&](uint32_t fidx) -> const PropMeta* {
+        for (const auto& pname : meta.propOrder) {
+            auto pit = meta.props.find(pname);
+            if (pit != meta.props.end() && pit->second.hasBackingField && pit->second.physicalFieldIndex == fidx) {
+                return &pit->second;
+            }
+        }
+        return nullptr;
+    };
+    auto intersectSets = [](const std::unordered_set<uint32_t>& a, const std::unordered_set<uint32_t>& b) {
+        std::unordered_set<uint32_t> out;
+        for (uint32_t x : a) {
+            if (b.count(x) > 0) {
+                out.insert(x);
+            }
+        }
+        return out;
+    };
+
+    switch (expr.kind) {
+    case HirExpr::Kind::Block:
+    case HirExpr::Kind::InlineBlock:
+        for (const auto& s : expr.stmts) {
+            if (!s || state.diverges) {
+                break;
+            }
+            switch (s->kind) {
+            case HirStmt::Kind::VarDecl:
+            case HirStmt::Kind::DestructureDecl:
+                if (s->value) {
+                    analyzeHirFieldAssignments(*s->value, selfLocalId, ownerType, file, state, inLoop);
                 }
-                if (!fname.empty()) {
-                    auto pit = meta.props.find(fname);
-                    if (pit != meta.props.end() && pit->second.hasBackingField) {
-                        outAssigned[pit->second.physicalFieldIndex] = true;
+                break;
+            case HirStmt::Kind::Assign: {
+                if (s->value) {
+                    analyzeHirFieldAssignments(*s->value, selfLocalId, ownerType, file, state, inLoop);
+                }
+                if (state.diverges) {
+                    break;
+                }
+                const auto& lv = s->lvalue;
+                bool isSelfRoot = (lv.rootKind == HirLValue::RootKind::Local && lv.rootId == selfLocalId) || (lv.rootKind == HirLValue::RootKind::This);
+                if (isSelfRoot && lv.steps.size() == 1 && (lv.steps[0].kind == HirLValueStep::Kind::ClassField || lv.steps[0].kind == HirLValueStep::Kind::Field)) {
+                    uint32_t fidx = lv.steps[0].fieldIndex;
+                    const PropMeta* pm = findPropByFieldIdx(fidx);
+                    if (pm != nullptr && pm->isVal) {
+                        if (s->assignOp != AssignOp::Assign || inLoop || state.maybe.count(fidx) > 0) {
+                            diagError(file, s->loc, "'val' property '" + pm->name + "' cannot be reassigned");
+                        }
+                    }
+                    state.def.insert(fidx);
+                    state.maybe.insert(fidx);
+                }
+                break;
+            }
+            case HirStmt::Kind::IncDec: {
+                const auto& lv = s->lvalue;
+                bool isSelfRoot = (lv.rootKind == HirLValue::RootKind::Local && lv.rootId == selfLocalId) || (lv.rootKind == HirLValue::RootKind::This);
+                if (isSelfRoot && lv.steps.size() == 1 && (lv.steps[0].kind == HirLValueStep::Kind::ClassField || lv.steps[0].kind == HirLValueStep::Kind::Field)) {
+                    const PropMeta* pm = findPropByFieldIdx(lv.steps[0].fieldIndex);
+                    if (pm != nullptr && pm->isVal) {
+                        diagError(file, s->loc, "'val' property '" + pm->name + "' cannot be reassigned");
                     }
                 }
+                break;
             }
-            collectAssignedFields(st->body.get(), outAssigned, ownerType);
+            case HirStmt::Kind::Expr:
+                if (s->expr) {
+                    analyzeHirFieldAssignments(*s->expr, selfLocalId, ownerType, file, state, inLoop);
+                }
+                break;
+            case HirStmt::Kind::While: {
+                if (s->cond) {
+                    analyzeHirFieldAssignments(*s->cond, selfLocalId, ownerType, file, state, inLoop);
+                }
+                if (!state.diverges && s->body) {
+                    FieldAssignState bodyState = state;
+                    analyzeHirFieldAssignments(*s->body, selfLocalId, ownerType, file, bodyState, true);
+                    state.maybe.insert(bodyState.maybe.begin(), bodyState.maybe.end());
+                }
+                break;
+            }
+            case HirStmt::Kind::DoWhile: {
+                if (s->body) {
+                    analyzeHirFieldAssignments(*s->body, selfLocalId, ownerType, file, state, true);
+                }
+                if (!state.diverges && s->cond) {
+                    analyzeHirFieldAssignments(*s->cond, selfLocalId, ownerType, file, state, true);
+                }
+                break;
+            }
+            case HirStmt::Kind::For: {
+                if (s->iterable) {
+                    analyzeHirFieldAssignments(*s->iterable, selfLocalId, ownerType, file, state, inLoop);
+                }
+                if (!state.diverges && s->body) {
+                    FieldAssignState bodyState = state;
+                    analyzeHirFieldAssignments(*s->body, selfLocalId, ownerType, file, bodyState, true);
+                    state.maybe.insert(bodyState.maybe.begin(), bodyState.maybe.end());
+                }
+                break;
+            }
+            case HirStmt::Kind::Defer:
+                if (s->body) {
+                    FieldAssignState deferState = state;
+                    analyzeHirFieldAssignments(*s->body, selfLocalId, ownerType, file, deferState, inLoop);
+                    state.maybe.insert(deferState.maybe.begin(), deferState.maybe.end());
+                }
+                break;
+            case HirStmt::Kind::LocalFunc:
+                break;
+            }
         }
-        collectAssignedFields(expr->tailExpr.get(), outAssigned, ownerType);
+        if (!state.diverges && expr.tailExpr) {
+            analyzeHirFieldAssignments(*expr.tailExpr, selfLocalId, ownerType, file, state, inLoop);
+        }
+        break;
+    case HirExpr::Kind::If: {
+        if (expr.cond) {
+            analyzeHirFieldAssignments(*expr.cond, selfLocalId, ownerType, file, state, inLoop);
+        }
+        if (state.diverges) {
+            break;
+        }
+        FieldAssignState thenSt = state;
+        FieldAssignState elseSt = state;
+        if (expr.thenBranch) {
+            analyzeHirFieldAssignments(*expr.thenBranch, selfLocalId, ownerType, file, thenSt, inLoop);
+        }
+        if (expr.elseBranch) {
+            analyzeHirFieldAssignments(*expr.elseBranch, selfLocalId, ownerType, file, elseSt, inLoop);
+        }
+        state.maybe.insert(thenSt.maybe.begin(), thenSt.maybe.end());
+        state.maybe.insert(elseSt.maybe.begin(), elseSt.maybe.end());
+        if (thenSt.diverges && elseSt.diverges) {
+            state.diverges = true;
+        } else if (thenSt.diverges) {
+            state.def = std::move(elseSt.def);
+        } else if (elseSt.diverges) {
+            state.def = std::move(thenSt.def);
+        } else {
+            state.def = intersectSets(thenSt.def, elseSt.def);
+        }
+        break;
+    }
+    case HirExpr::Kind::When: {
+        if (expr.whenSubject) {
+            analyzeHirFieldAssignments(*expr.whenSubject, selfLocalId, ownerType, file, state, inLoop);
+        }
+        if (state.diverges) {
+            break;
+        }
+        bool exhaustive = isWhenHirExhaustive(expr);
+        bool hasNonDiv = false;
+        std::unordered_set<uint32_t> mergedDef;
+        FieldAssignState baseSt = state;
+        for (const auto& entry : expr.whenEntries) {
+            FieldAssignState brSt = baseSt;
+            for (const auto& c : entry.conditions) {
+                if (c.expr) {
+                    analyzeHirFieldAssignments(*c.expr, selfLocalId, ownerType, file, brSt, inLoop);
+                }
+            }
+            if (!brSt.diverges && entry.body) {
+                analyzeHirFieldAssignments(*entry.body, selfLocalId, ownerType, file, brSt, inLoop);
+            }
+            state.maybe.insert(brSt.maybe.begin(), brSt.maybe.end());
+            if (!brSt.diverges) {
+                if (!hasNonDiv) {
+                    mergedDef = std::move(brSt.def);
+                    hasNonDiv = true;
+                } else {
+                    mergedDef = intersectSets(mergedDef, brSt.def);
+                }
+            }
+        }
+        if (exhaustive) {
+            if (!hasNonDiv) {
+                state.diverges = true;
+            } else {
+                state.def = std::move(mergedDef);
+            }
+        }
+        break;
+    }
+    case HirExpr::Kind::Return:
+    case HirExpr::Kind::InlineReturn:
+    case HirExpr::Kind::Break:
+    case HirExpr::Kind::Continue:
+        if (expr.returnValue) {
+            analyzeHirFieldAssignments(*expr.returnValue, selfLocalId, ownerType, file, state, inLoop);
+        }
+        state.diverges = true;
+        break;
+    default:
+        if (expr.type == m_types.nothingType()) {
+            state.diverges = true;
+        }
+        break;
     }
 }
 
@@ -3643,6 +4148,19 @@ void TypeChecker::registerTypeMembers(TypeId tid, HirModule& mod) {
     auto& meta = m_structs[tid];
     const auto& st = *meta.astDecl;
     const std::string& file = meta.sourceFile;
+    struct ScopedTypeCtx {
+        TypeChecker& tc;
+        TypeId savedStructType;
+        std::string savedFile;
+        ScopedTypeCtx(TypeChecker& t, TypeId curTid, const std::string& curFile) : tc(t), savedStructType(t.m_state.currentStructType), savedFile(t.m_currentFile) {
+            tc.m_state.currentStructType = curTid;
+            tc.m_currentFile = curFile;
+        }
+        ~ScopedTypeCtx() {
+            tc.m_state.currentStructType = savedStructType;
+            tc.m_currentFile = std::move(savedFile);
+        }
+    } scopedCtx(*this, tid, file);
     bool isClass = (m_types.get(tid).kind == TypeKind::Class);
     bool isEnum = (m_types.get(tid).kind == TypeKind::Enum);
 
@@ -3878,20 +4396,44 @@ void TypeChecker::registerTypeMembers(TypeId tid, HirModule& mod) {
             continue;
         }
         TypeId ft = bf.hasTypeAnnot ? resolveTypeName(bf.typeAnnot, file) : m_types.invalidType();
-        if (!bf.hasTypeAnnot && bf.initExpr) {
+        if (!bf.hasTypeAnnot && !bf.isConst && bf.initExpr) {
             ConstVal cv;
             if (evalConstExpr(*bf.initExpr, INVALID_TYPE_ID, cv, file)) {
                 ft = cv.type;
             }
         }
 
+        bool isObjOrComp = (st.kind == AstTypeDeclKind::Object || st.kind == AstTypeDeclKind::Companion);
         bool isDelegatedProp = (bf.delegateExpr != nullptr);
         if (isDelegatedProp && !isClass) {
             diagError(file, bf.loc, isEnum ? "'enum' properties cannot use delegation 'by'" : "'struct' properties cannot use delegation 'by'");
         }
         bool hasCustomGet = bf.getter.present;
         bool hasCustomSet = bf.setter.present && bf.setter.body != nullptr;
-        bool hasBacking = !isDelegatedProp && ((bf.initExpr != nullptr) || (!hasCustomGet && !hasCustomSet) || exprUsesFieldKeyword(bf.getter.body.get()) || exprUsesFieldKeyword(bf.setter.body.get()));
+        bool hasBacking = !bf.isConst && !isDelegatedProp && ((bf.initExpr != nullptr) || (!hasCustomGet && !hasCustomSet) || exprUsesFieldKeyword(bf.getter.body.get()) || exprUsesFieldKeyword(bf.setter.body.get()));
+
+        if (bf.isConst) {
+            if (!isObjOrComp) {
+                diagError(file, bf.loc, "'const' is only allowed on top-level, 'object', or 'companion' 'val' declarations");
+            }
+            if (!bf.isVal) {
+                diagError(file, bf.loc, "'const' can only modify 'val'");
+            }
+            if (bf.isOverride) {
+                diagError(file, bf.loc, "'const val' cannot be marked 'override'");
+            }
+            if (bf.isLateinit) {
+                diagError(file, bf.loc, "'lateinit' cannot be combined with 'const'");
+            }
+            if (isDelegatedProp || hasCustomGet || hasCustomSet) {
+                diagError(file, bf.loc, "'const val' cannot have custom getter, setter, or delegate");
+            }
+            if (bf.initExpr == nullptr) {
+                diagError(file, bf.loc, "'const val' must have a compile-time constant initializer");
+            }
+            rejectAlignAnnotation(bf.annotations, file);
+            rejectInteropAnnotations(bf.annotations, file);
+        }
 
         if (isEnum) {
             if (!bf.isVal || bf.isLateinit || hasBacking || hasCustomSet || !hasCustomGet || bf.initExpr != nullptr) {
@@ -3932,7 +4474,9 @@ void TypeChecker::registerTypeMembers(TypeId tid, HirModule& mod) {
         pm.loc = bf.loc;
         pm.visibility = bf.visibility;
         pm.setterVisibility = bf.setter.present ? bf.setter.visibility : bf.visibility;
+        pm.isPublishedApi = hasPublishedApiAnnotation(bf.annotations, bf.visibility, file);
         pm.isVal = bf.isVal;
+        pm.isConst = bf.isConst;
         pm.isOverride = bf.isOverride;
         pm.hasBackingField = hasBacking;
         pm.isLateinit = bf.isLateinit;
@@ -3941,6 +4485,9 @@ void TypeChecker::registerTypeMembers(TypeId tid, HirModule& mod) {
         pm.hasCustomSetter = hasCustomSet;
         pm.isDelegated = isDelegatedProp;
         pm.astField = &bf;
+        if (bf.isConst) {
+            pm.constContractKey = "const:" + m_types.get(tid).mangleName + "." + bf.name;
+        }
 
         if (hasBacking && !isEnum) {
             uint32_t fidx = static_cast<uint32_t>(fields.size());
@@ -3949,12 +4496,26 @@ void TypeChecker::registerTypeMembers(TypeId tid, HirModule& mod) {
             uint32_t fAlign = parseAlignAnnotation(bf.annotations, file);
             fields.push_back(StructFieldInfo{bf.name, ft, 0u, fAlign, bf.isVal, false});
             pm.physicalFieldIndex = fidx;
-        } else {
+        } else if (!bf.isConst) {
             rejectAlignAnnotation(bf.annotations, file);
         }
 
         meta.props.emplace(bf.name, std::move(pm));
         meta.propOrder.push_back(bf.name);
+    }
+
+    // 对 object / companion 内的 const val 完成编译期常量求值
+    if (st.kind == AstTypeDeclKind::Object || st.kind == AstTypeDeclKind::Companion) {
+        for (const auto& pname : meta.propOrder) {
+            auto& pm = meta.props[pname];
+            if (!pm.isConst || pm.astField == nullptr || pm.astField->initExpr == nullptr) {
+                continue;
+            }
+            size_t errBefore = m_diag.items().size();
+            if (!ensurePropConstEvaluated(meta, pm) && !pm.hasConstVal && !meta.isDep && m_diag.items().size() == errBefore) {
+                diagError(file, pm.loc, "'const val' initializer must be a compile-time constant expression");
+            }
+        }
     }
 
     if (isClass && !meta.classDelegates.empty()) {
@@ -3971,64 +4532,9 @@ void TypeChecker::registerTypeMembers(TypeId tid, HirModule& mod) {
         m_types.finalizeStructLayout(tid, std::move(fields));
     }
 
-    // 推断未写类型标注的属性（含带初始化器的体字段或自定义 getter）
-    bool changed = false;
-    for (const auto& pname : meta.propOrder) {
-        auto& pm = meta.props[pname];
-        if (pm.astField == nullptr || pm.isDelegated || m_types.isValid(pm.type)) {
-            continue;
-        }
-        const auto& bf = *pm.astField;
-        if (bf.initExpr != nullptr) {
-            FuncCheckState saved = std::move(m_state);
-            m_state = FuncCheckState{};
-            if (!saved.activeLocalTypes.empty()) {
-                size_t keepN = std::min(saved.activeLocalTypes.back().barrierScopeDepth, saved.scopes.size());
-                m_state.scopes.assign(saved.scopes.begin(), saved.scopes.begin() + static_cast<ptrdiff_t>(keepN));
-                m_state.localFuncScopes.assign(saved.localFuncScopes.begin(), saved.localFuncScopes.begin() + static_cast<ptrdiff_t>(std::min(keepN, saved.localFuncScopes.size())));
-                m_state.localTypeScopes.assign(saved.localTypeScopes.begin(), saved.localTypeScopes.begin() + static_cast<ptrdiff_t>(std::min(keepN, saved.localTypeScopes.size())));
-                m_state.activeLocalTypes = std::move(saved.activeLocalTypes);
-                m_state.activeLocalFuncs = std::move(saved.activeLocalFuncs);
-            }
-            pushScope();
-            for (const auto& pp : st.primaryParams) {
-                LocalBinding lb;
-                lb.id = m_state.nextLocalId++;
-                lb.isParam = true;
-                lb.isVal = true;
-                lb.type = resolveTypeName(pp.type, file);
-                declareLocal(pp.name, lb, pp.loc);
-            }
-            auto inf = checkExpr(*bf.initExpr, INVALID_TYPE_ID, false);
-            popScope();
-            if (!m_state.activeLocalTypes.empty()) {
-                saved.activeLocalTypes = std::move(m_state.activeLocalTypes);
-                saved.activeLocalFuncs = std::move(m_state.activeLocalFuncs);
-            }
-            m_state = std::move(saved);
-            if (m_types.isValid(inf->type) && inf->type != m_types.nothingType()) {
-                pm.type = inf->type;
-                isTypeVisibleAndDegradeAnon(pm.type, pm.visibility, bf.loc, file);
-                if (pm.hasBackingField) {
-                    auto updated = m_types.get(tid).fields;
-                    if (pm.physicalFieldIndex < updated.size()) {
-                        updated[pm.physicalFieldIndex].type = pm.type;
-                        if (isClass) {
-                            m_types.finalizeClassLayout(tid, std::move(updated));
-                        } else {
-                            m_types.finalizeStructLayout(tid, std::move(updated));
-                        }
-                    }
-                    changed = true;
-                }
-            } else {
-                diagError(file, bf.loc, "cannot infer type for property '" + bf.name + "'");
-            }
-        } else if (!bf.getter.present) {
-            diagError(file, bf.loc, "property '" + bf.name + "' must declare a type or initializer");
-        }
+    if (m_topLevelFuncsRegistered) {
+        inferOneTypeUntypedProperties(tid, mod);
     }
-    (void)changed;
 
     // 注册自定义属性访问器函数签名
     for (const auto& pname : meta.propOrder) {
@@ -4632,11 +5138,14 @@ void TypeChecker::collectAndCheckTypes(HirModule& mod) {
             continue;
         }
         GlobalInfo info;
-        info.id = static_cast<uint32_t>(mod.globals.size());
+        info.id = INVALID_LIR_ID;
         info.isVal = g.isVal;
         info.isConst = g.isConst;
+        info.astDecl = &g;
+        info.sourceFile = file;
         info.isLateinit = g.isLateinit;
         info.visibility = g.visibility;
+        info.isPublishedApi = hasPublishedApiAnnotation(g.annotations, g.visibility, file);
         info.loc = g.loc;
         info.type = g.hasTypeAnnot ? resolveTypeName(g.typeAnnot, file) : m_types.invalidType();
         if (g.isLateinit) {
@@ -4663,11 +5172,14 @@ void TypeChecker::collectAndCheckTypes(HirModule& mod) {
         info.ownerNamespace = (gfs != nullptr) ? gfs->namespaceName : m_moduleName;
         info.ownerFileId = (gfs != nullptr) ? gfs->fileId : 0u;
         info.isDep = (gfs != nullptr && gfs->isDep);
-        std::string gMapKey = info.ownerNamespace + "." + g.name;
+        std::string gMapKey = (g.visibility == AstVisibility::Private) ? (info.ownerNamespace + ".#f" + std::to_string(info.ownerFileId) + "." + g.name) : (info.ownerNamespace + "." + g.name);
+        if (g.isConst) {
+            info.constContractKey = "const:" + info.ownerNamespace + "." + g.name;
+        }
         if (g.name != "<invalid>" && m_globals.find(gMapKey) != m_globals.end()) {
             diagError(file, g.loc, "redeclaration of top-level variable '" + g.name + "'");
         } else if (g.name != "<invalid>") {
-            if (info.isDep && !g.isConst) {
+            if (info.isDep && !g.isConst && (g.visibility == AstVisibility::Public || info.isPublishedApi)) {
                 // 依赖模块的顶层变量不占本模块 globals 槽，改为注册跨模块导入 getter/setter
                 FuncSig getSig;
                 getSig.name = "__yk_gget_" + gMapKey;
@@ -4730,24 +5242,12 @@ void TypeChecker::collectAndCheckTypes(HirModule& mod) {
             m_globals.emplace(gMapKey, info);
             m_globalKeysByShortName[g.name].push_back(gMapKey);
         }
-        if (g.isConst && g.initExpr) {
-            ConstVal cv;
-            if (evalConstExpr(*g.initExpr, info.type, cv, file)) {
-                if (m_types.isValid(info.type) && cv.type != info.type) {
-                    diagError(file, g.loc, "type mismatch in 'const val': expected '" + m_types.nameOf(info.type) + "', got '" + m_types.nameOf(cv.type) + "'");
-                } else {
-                    info.type = cv.type;
-                    if (g.name != "<invalid>") {
-                        m_constVals[g.name] = cv;
-                        m_constVals[gMapKey] = cv;
-                        m_globals[gMapKey].type = cv.type;
-                    }
-                }
-            } else {
-                diagError(file, g.loc, "'const val' initializer must be a compile-time constant expression");
+        if (g.isConst) {
+            if (!info.isDep) {
+                rejectInteropAnnotations(g.annotations, file);
+                rejectAlignAnnotation(g.annotations, file);
             }
-        }
-        if (!info.isDep) {
+        } else if (!info.isDep) {
             HirGlobalVar hg;
             hg.id = static_cast<uint32_t>(mod.globals.size());
             if (g.name != "<invalid>") {
@@ -4755,14 +5255,10 @@ void TypeChecker::collectAndCheckTypes(HirModule& mod) {
             }
             hg.loc = g.loc;
             hg.isVal = g.isVal;
-            hg.isConst = g.isConst;
+            hg.isConst = false;
             hg.isLateinit = g.isLateinit;
             rejectInteropAnnotations(g.annotations, file);
-            if (g.isConst) {
-                rejectAlignAnnotation(g.annotations, file);
-            } else {
-                hg.explicitAlign = parseAlignAnnotation(g.annotations, file);
-            }
+            hg.explicitAlign = parseAlignAnnotation(g.annotations, file);
             hg.name = g.name;
             hg.type = info.type;
             hg.annotations = checkAnnotations(g.annotations, file);
@@ -4770,10 +5266,29 @@ void TypeChecker::collectAndCheckTypes(HirModule& mod) {
         }
     }
 
+    // 预求值顶层 const val（供结构体字段 InlineArray<T, N> / @Align(N) 等编译期表达式使用；跨文件依赖支持按需递归求值）
+    for (auto& [gkey, gi] : m_globals) {
+        (void)gkey;
+        if (gi.isConst && gi.astDecl != nullptr && gi.astDecl->initExpr != nullptr) {
+            ensureGlobalConstEvaluated(gi);
+        }
+    }
+
     // 第四步：注册所有 struct / class / object / companion / enum 的字段、属性访问器、构造与方法
     // 按索引遍历，避免注册成员期间触发泛型实例化向 m_typeOrder 追加元素导致迭代器失效
     for (size_t i = 0, n = m_typeOrder.size(); i < n; ++i) {
         registerTypeMembers(m_typeOrder[i], mod);
+    }
+
+    // 二次求值尚未解出的顶层 const val（例如引用了 object / companion 中 const val 的顶层常量）并报告非法常量初始化错误
+    for (auto& [gkey, gi] : m_globals) {
+        (void)gkey;
+        if (gi.isConst && !gi.hasConstVal && gi.astDecl != nullptr && gi.astDecl->initExpr != nullptr) {
+            size_t errBefore = m_diag.items().size();
+            if (!ensureGlobalConstEvaluated(gi) && !gi.isDep && m_diag.items().size() == errBefore) {
+                diagError(gi.sourceFile, gi.loc, "'const val' initializer must be a compile-time constant expression");
+            }
+        }
     }
 
     // 校验所有类型与接口上的注解（放在 registerTypeMembers 之后以便解析 enum 变体常量），记录 @DslMarker 与 Typed HIR 注解
@@ -5346,7 +5861,9 @@ void TypeChecker::resolveOneTypeDelegatedProperties(TypeId tid, bool preserveOut
         std::unique_ptr<HirExpr> delProbe;
         if (preserveOuterState) {
             std::string savedFile = m_currentFile;
+            bool savedSuppress = m_suppressImportRecording;
             m_currentFile = file;
+            m_suppressImportRecording = meta.isDep;
             pushScope();
             for (const auto& pp : st.primaryParams) {
                 LocalBinding lb;
@@ -5358,13 +5875,16 @@ void TypeChecker::resolveOneTypeDelegatedProperties(TypeId tid, bool preserveOut
             }
             delProbe = checkExpr(*bf.delegateExpr, INVALID_TYPE_ID, false);
             popScope();
+            m_suppressImportRecording = savedSuppress;
             m_currentFile = savedFile;
         } else {
             // 在主构造参数作用域下推断委托表达式类型
             FuncCheckState saved = std::move(m_state);
             std::string savedFile = m_currentFile;
+            bool savedSuppress = m_suppressImportRecording;
             m_state = FuncCheckState{};
             m_currentFile = file;
+            m_suppressImportRecording = meta.isDep;
             pushScope();
             for (const auto& pp : st.primaryParams) {
                 LocalBinding lb;
@@ -5376,6 +5896,7 @@ void TypeChecker::resolveOneTypeDelegatedProperties(TypeId tid, bool preserveOut
             }
             delProbe = checkExpr(*bf.delegateExpr, INVALID_TYPE_ID, false);
             popScope();
+            m_suppressImportRecording = savedSuppress;
             m_currentFile = savedFile;
             m_state = std::move(saved);
         }
@@ -5547,6 +6068,102 @@ void TypeChecker::resolveOneTypeDelegatedProperties(TypeId tid, bool preserveOut
             pm.setterFuncId = registerSynth(std::move(ssig), std::move(shf));
             m_funcChecked[pm.setterFuncId] = true;
         }
+    }
+    m_types.refreshCompositeLayouts();
+}
+
+void TypeChecker::inferOneTypeUntypedProperties(TypeId tid, HirModule& mod) {
+    auto sit = m_structs.find(tid);
+    if (sit == m_structs.end() || sit->second.astDecl == nullptr) {
+        return;
+    }
+    auto& meta = sit->second;
+    const auto& st = *meta.astDecl;
+    const std::string& file = meta.sourceFile;
+    bool isClass = (m_types.get(tid).kind == TypeKind::Class);
+
+    for (const auto& pname : meta.propOrder) {
+        auto& pm = meta.props[pname];
+        if (pm.astField == nullptr || pm.isDelegated || pm.isConst || m_types.isValid(pm.type)) {
+            continue;
+        }
+        const auto& bf = *pm.astField;
+        if (bf.hasTypeAnnot) {
+            continue;
+        }
+        if (bf.initExpr != nullptr) {
+            FuncCheckState saved = std::move(m_state);
+            std::string savedFile = m_currentFile;
+            bool savedSuppress = m_suppressImportRecording;
+            m_state = FuncCheckState{};
+            m_currentFile = file;
+            m_suppressImportRecording = meta.isDep;
+            if (!saved.activeLocalTypes.empty()) {
+                size_t keepN = std::min(saved.activeLocalTypes.back().barrierScopeDepth, saved.scopes.size());
+                m_state.scopes.assign(saved.scopes.begin(), saved.scopes.begin() + static_cast<ptrdiff_t>(keepN));
+                m_state.localFuncScopes.assign(saved.localFuncScopes.begin(), saved.localFuncScopes.begin() + static_cast<ptrdiff_t>(std::min(keepN, saved.localFuncScopes.size())));
+                m_state.localTypeScopes.assign(saved.localTypeScopes.begin(), saved.localTypeScopes.begin() + static_cast<ptrdiff_t>(std::min(keepN, saved.localTypeScopes.size())));
+                m_state.activeLocalTypes = std::move(saved.activeLocalTypes);
+                m_state.activeLocalFuncs = std::move(saved.activeLocalFuncs);
+            }
+            m_state.currentStructType = tid;
+            pushScope();
+            for (const auto& pp : st.primaryParams) {
+                LocalBinding lb;
+                lb.id = m_state.nextLocalId++;
+                lb.isParam = true;
+                lb.isVal = true;
+                lb.type = resolveTypeName(pp.type, file);
+                declareLocal(pp.name, lb, pp.loc);
+            }
+            auto inf = checkExpr(*bf.initExpr, INVALID_TYPE_ID, false);
+            popScope();
+            m_suppressImportRecording = savedSuppress;
+            m_currentFile = savedFile;
+            if (!m_state.activeLocalTypes.empty()) {
+                saved.activeLocalTypes = std::move(m_state.activeLocalTypes);
+                saved.activeLocalFuncs = std::move(m_state.activeLocalFuncs);
+            }
+            m_state = std::move(saved);
+            if (m_types.isValid(inf->type) && inf->type != m_types.nothingType()) {
+                pm.type = inf->type;
+                isTypeVisibleAndDegradeAnon(pm.type, pm.visibility, bf.loc, file);
+                if (pm.hasBackingField) {
+                    auto updated = m_types.get(tid).fields;
+                    if (pm.physicalFieldIndex < updated.size()) {
+                        updated[pm.physicalFieldIndex].type = pm.type;
+                        if (isClass) {
+                            m_types.finalizeClassLayout(tid, std::move(updated));
+                        } else {
+                            m_types.finalizeStructLayout(tid, std::move(updated));
+                        }
+                    }
+                }
+                if (pm.hasCustomGetter && pm.getterFuncId != INVALID_LIR_ID && pm.getterFuncId < m_funcSigs.size() && !m_funcSigs[pm.getterFuncId].returnTypeKnown) {
+                    m_funcSigs[pm.getterFuncId].returnType = pm.type;
+                    m_funcSigs[pm.getterFuncId].returnTypeKnown = true;
+                    if (pm.getterFuncId < mod.functions.size()) {
+                        mod.functions[pm.getterFuncId].returnType = pm.type;
+                    }
+                }
+                if (pm.hasCustomSetter && pm.setterFuncId != INVALID_LIR_ID && pm.setterFuncId < m_funcSigs.size() && m_funcSigs[pm.setterFuncId].paramTypes.size() >= 2) {
+                    m_funcSigs[pm.setterFuncId].paramTypes[1] = pm.type;
+                    if (pm.setterFuncId < mod.functions.size() && mod.functions[pm.setterFuncId].params.size() >= 2) {
+                        mod.functions[pm.setterFuncId].params[1].type = pm.type;
+                    }
+                }
+            } else {
+                diagError(file, bf.loc, "cannot infer type for property '" + bf.name + "'");
+            }
+        } else if (!bf.getter.present) {
+            diagError(file, bf.loc, "property '" + bf.name + "' must declare a type or initializer");
+        }
+    }
+}
+
+void TypeChecker::inferUntypedMemberProperties(HirModule& mod) {
+    for (size_t i = 0, n = m_typeOrder.size(); i < n; ++i) {
+        inferOneTypeUntypedProperties(m_typeOrder[i], mod);
     }
     m_types.refreshCompositeLayouts();
 }
@@ -7895,7 +8512,9 @@ void TypeChecker::checkGlobal(const AstGlobalVarDecl& astGlobal, uint32_t global
                 synthSetId = registerSynth(std::move(ssig), std::move(shf));
             }
             const FileScope* gfs = fileScopeByPath(file);
-            std::string gKey = ((gfs != nullptr) ? gfs->namespaceName : m_moduleName) + "." + astGlobal.name;
+            std::string gNs = (gfs != nullptr) ? gfs->namespaceName : m_moduleName;
+            uint32_t gFid = (gfs != nullptr) ? gfs->fileId : 0u;
+            std::string gKey = (astGlobal.visibility == AstVisibility::Private) ? (gNs + ".#f" + std::to_string(gFid) + "." + astGlobal.name) : (gNs + "." + astGlobal.name);
             auto it = m_globals.find(gKey);
             if (it != m_globals.end()) {
                 it->second.type = propType;
@@ -7924,7 +8543,9 @@ void TypeChecker::checkGlobal(const AstGlobalVarDecl& astGlobal, uint32_t global
         mod.globals[globalId].type = finalType;
         mod.globals[globalId].initExpr = std::move(initHir);
         const FileScope* gfs = fileScopeByPath(file);
-        std::string gKey = ((gfs != nullptr) ? gfs->namespaceName : m_moduleName) + "." + astGlobal.name;
+        std::string gNs = (gfs != nullptr) ? gfs->namespaceName : m_moduleName;
+        uint32_t gFid = (gfs != nullptr) ? gfs->fileId : 0u;
+        std::string gKey = (astGlobal.visibility == AstVisibility::Private) ? (gNs + ".#f" + std::to_string(gFid) + "." + astGlobal.name) : (gNs + "." + astGlobal.name);
         auto it = m_globals.find(gKey);
         if (it != m_globals.end()) {
             it->second.type = finalType;
@@ -7932,7 +8553,9 @@ void TypeChecker::checkGlobal(const AstGlobalVarDecl& astGlobal, uint32_t global
         }
     } else if (astGlobal.isLateinit) {
         const FileScope* gfs = fileScopeByPath(file);
-        std::string gKey = ((gfs != nullptr) ? gfs->namespaceName : m_moduleName) + "." + astGlobal.name;
+        std::string gNs = (gfs != nullptr) ? gfs->namespaceName : m_moduleName;
+        uint32_t gFid = (gfs != nullptr) ? gfs->fileId : 0u;
+        std::string gKey = (astGlobal.visibility == AstVisibility::Private) ? (gNs + ".#f" + std::to_string(gFid) + "." + astGlobal.name) : (gNs + "." + astGlobal.name);
         auto it = m_globals.find(gKey);
         if (it != m_globals.end()) {
             it->second.initialized = true;
@@ -8027,12 +8650,13 @@ void TypeChecker::checkTypePrimaryCtor(StructMeta& meta, HirModule& mod) {
     }
     bodyBlk->stmts.push_back(std::move(selfDecl));
 
-    std::unordered_map<uint32_t, bool> assignedFields;
+    FieldAssignState assignState;
     uint32_t fldCounter = 0;
     for (size_t pi = 0; pi < st.primaryParams.size(); ++pi) {
         if (st.primaryParams[pi].hasValVar) {
             uint32_t fidx = fldCounter++;
-            assignedFields[fidx] = true;
+            assignState.def.insert(fidx);
+            assignState.maybe.insert(fidx);
             TypeId pType = m_funcSigs[funcId].paramTypes[pi];
             auto assign = std::make_unique<HirStmt>();
             assign->kind = HirStmt::Kind::Assign;
@@ -8064,7 +8688,8 @@ void TypeChecker::checkTypePrimaryCtor(StructMeta& meta, HirModule& mod) {
         m_state.currentStructType = INVALID_TYPE_ID;
         m_state.enclosingThisStack.clear();
         for (const auto& cdi : meta.classDelegates) {
-            assignedFields[cdi.fieldIndex] = true;
+            assignState.def.insert(cdi.fieldIndex);
+            assignState.maybe.insert(cdi.fieldIndex);
             auto delVal = checkExpr(*cdi.expr, cdi.ifaceType, false);
             if (m_types.isValid(delVal->type) && !m_types.isSubtype(delVal->type, cdi.ifaceType) && delVal->type != m_types.nothingType()) {
                 diagError(file, cdi.loc, "delegate expression type '" + m_types.nameOf(delVal->type) + "' does not implement interface '" + m_types.nameOf(cdi.ifaceType) + "'");
@@ -8095,7 +8720,8 @@ void TypeChecker::checkTypePrimaryCtor(StructMeta& meta, HirModule& mod) {
             auto pit = meta.props.find(bf.name);
             if (pit != meta.props.end() && pit->second.isDelegated && bf.delegateExpr != nullptr && pit->second.delegateFieldIndex != INVALID_LIR_ID) {
                 uint32_t dfidx = pit->second.delegateFieldIndex;
-                assignedFields[dfidx] = true;
+                assignState.def.insert(dfidx);
+                assignState.maybe.insert(dfidx);
                 TypeId dType = pit->second.delegateType;
                 auto delVal = checkExpr(*bf.delegateExpr, dType, false);
                 delVal = coerceExprToType(std::move(delVal), dType, bf.delegateExpr->loc, nullptr);
@@ -8120,7 +8746,8 @@ void TypeChecker::checkTypePrimaryCtor(StructMeta& meta, HirModule& mod) {
                 continue;
             }
             uint32_t fidx = it->second;
-            assignedFields[fidx] = true;
+            assignState.def.insert(fidx);
+            assignState.maybe.insert(fidx);
             TypeId fType = m_types.get(meta.typeId).fields[fidx].type;
             auto initVal = checkExpr(*bf.initExpr, fType, false);
             if (m_types.isValid(fType) && m_types.isValid(initVal->type) && !m_types.isSubtype(initVal->type, fType) && initVal->type != m_types.nothingType()) {
@@ -8142,8 +8769,8 @@ void TypeChecker::checkTypePrimaryCtor(StructMeta& meta, HirModule& mod) {
             assign->value = std::move(initVal);
             bodyBlk->stmts.push_back(std::move(assign));
         } else {
-            collectAssignedFields(st.initBlocks[item.index].get(), assignedFields, meta.typeId);
             auto blkHir = checkBlock(*st.initBlocks[item.index], m_types.unitType(), true);
+            analyzeHirFieldAssignments(*blkHir, selfLocalId, meta.typeId, file, assignState, false);
             auto stExpr = std::make_unique<HirStmt>();
             stExpr->kind = HirStmt::Kind::Expr;
             stExpr->loc = st.initBlocks[item.index]->loc;
@@ -8163,7 +8790,8 @@ void TypeChecker::checkTypePrimaryCtor(StructMeta& meta, HirModule& mod) {
         mod.functions[funcId].params.push_back(HirParam{pid, st.loc, "__cap_" + std::to_string(ci), meta.captures[ci].type});
 
         uint32_t fidx = meta.captures[ci].innerParamIndex;
-        assignedFields[fidx] = true;
+        assignState.def.insert(fidx);
+        assignState.maybe.insert(fidx);
         auto assign = std::make_unique<HirStmt>();
         assign->kind = HirStmt::Kind::Assign;
         assign->loc = st.loc;
@@ -8186,10 +8814,10 @@ void TypeChecker::checkTypePrimaryCtor(StructMeta& meta, HirModule& mod) {
     }
     bodyBlk->stmts.insert(bodyBlk->stmts.begin() + 1, std::make_move_iterator(capStmts.begin()), std::make_move_iterator(capStmts.end()));
 
-    if (isClass) {
+    if (!assignState.diverges) {
         for (const auto& pname : meta.propOrder) {
             const auto& pm = meta.props[pname];
-            if (pm.hasBackingField && !pm.isLateinit && !assignedFields[pm.physicalFieldIndex]) {
+            if (pm.hasBackingField && !pm.isLateinit && assignState.def.count(pm.physicalFieldIndex) == 0) {
                 diagError(file, pm.loc, "property '" + pm.name + "' must be initialized");
             }
         }
@@ -8310,7 +8938,7 @@ void TypeChecker::checkTypeSecondaryCtor(StructMeta& meta, size_t secIdx, uint32
     selfDecl->varType = meta.typeId;
     selfDecl->varName = "__self";
 
-    std::unordered_map<uint32_t, bool> assignedFields;
+    FieldAssignState assignState;
     if (sc.hasDelegateThis) {
         std::vector<uint32_t> cands;
         if (meta.primaryCtorFuncId != INVALID_LIR_ID) {
@@ -8338,7 +8966,6 @@ void TypeChecker::checkTypeSecondaryCtor(StructMeta& meta, size_t secIdx, uint32
             std::vector<std::string> userPN(dsig.paramNames.begin(), dsig.paramNames.begin() + static_cast<ptrdiff_t>(userCount));
             std::vector<const AstExpr*> userPD(dsig.paramDefaults.begin(), dsig.paramDefaults.begin() + static_cast<ptrdiff_t>(userCount));
             delCall->callArgs = checkAndOrderCallArgs(delViews, userPT, userPN, userPD, 0u);
-            m_state.inStructCtorOrInit = true;
             for (size_t ci = 0; ci < meta.captures.size(); ++ci) {
                 auto cRef = std::make_unique<HirExpr>();
                 cRef->kind = HirExpr::Kind::ParamRef;
@@ -8349,6 +8976,9 @@ void TypeChecker::checkTypeSecondaryCtor(StructMeta& meta, size_t secIdx, uint32
             }
             selfDecl->value = std::move(delCall);
         }
+        // 已委托主构造/其他次构造：对象初始化已完成，次构造体内不得再篡改 val 字段
+        m_state.inStructCtorOrInit = false;
+        m_state.enclosingThisStack.back().isCtorOrInit = false;
         bodyBlk->stmts.push_back(std::move(selfDecl));
     } else {
         if (isClass) {
@@ -8364,7 +8994,8 @@ void TypeChecker::checkTypeSecondaryCtor(StructMeta& meta, size_t secIdx, uint32
         } else {
             for (size_t ci = 0; ci < meta.captures.size(); ++ci) {
                 uint32_t fidx = meta.captures[ci].innerParamIndex;
-                assignedFields[fidx] = true;
+                assignState.def.insert(fidx);
+                assignState.maybe.insert(fidx);
                 auto assign = std::make_unique<HirStmt>();
                 assign->kind = HirStmt::Kind::Assign;
                 assign->loc = sc.loc;
@@ -8393,7 +9024,8 @@ void TypeChecker::checkTypeSecondaryCtor(StructMeta& meta, size_t secIdx, uint32
                         continue;
                     }
                     uint32_t fidx = it->second;
-                    assignedFields[fidx] = true;
+                    assignState.def.insert(fidx);
+                    assignState.maybe.insert(fidx);
                     TypeId fType = sInfo.fields[fidx].type;
                     auto initVal = checkExpr(*bf.initExpr, fType, false);
                     auto assign = std::make_unique<HirStmt>();
@@ -8411,8 +9043,8 @@ void TypeChecker::checkTypeSecondaryCtor(StructMeta& meta, size_t secIdx, uint32
                     assign->value = std::move(initVal);
                     bodyBlk->stmts.push_back(std::move(assign));
                 } else {
-                    collectAssignedFields(st.initBlocks[item.index].get(), assignedFields, meta.typeId);
                     auto blkHir = checkBlock(*st.initBlocks[item.index], m_types.unitType(), true);
+                    analyzeHirFieldAssignments(*blkHir, selfLocalId, meta.typeId, file, assignState, false);
                     auto stExpr = std::make_unique<HirStmt>();
                     stExpr->kind = HirStmt::Kind::Expr;
                     stExpr->expr = std::move(blkHir);
@@ -8423,10 +9055,10 @@ void TypeChecker::checkTypeSecondaryCtor(StructMeta& meta, size_t secIdx, uint32
     }
 
     if (sc.body) {
-        if (!sc.hasDelegateThis) {
-            collectAssignedFields(sc.body.get(), assignedFields, meta.typeId);
-        }
         auto userBody = checkBlock(*sc.body, m_types.unitType(), true);
+        if (!sc.hasDelegateThis) {
+            analyzeHirFieldAssignments(*userBody, selfLocalId, meta.typeId, file, assignState, false);
+        }
         auto stExpr = std::make_unique<HirStmt>();
         stExpr->kind = HirStmt::Kind::Expr;
         stExpr->loc = sc.body->loc;
@@ -8434,10 +9066,10 @@ void TypeChecker::checkTypeSecondaryCtor(StructMeta& meta, size_t secIdx, uint32
         bodyBlk->stmts.push_back(std::move(stExpr));
     }
 
-    if (isClass && !sc.hasDelegateThis && !st.hasPrimaryCtor) {
+    if (!sc.hasDelegateThis && !st.hasPrimaryCtor && !assignState.diverges) {
         for (const auto& pname : meta.propOrder) {
             const auto& pm = meta.props[pname];
-            if (pm.hasBackingField && !pm.isLateinit && !assignedFields[pm.physicalFieldIndex]) {
+            if (pm.hasBackingField && !pm.isLateinit && assignState.def.count(pm.physicalFieldIndex) == 0) {
                 diagError(file, pm.loc, "property '" + pm.name + "' must be initialized");
             }
         }
@@ -8523,14 +9155,15 @@ void TypeChecker::checkSingletonInit(StructMeta& meta, HirModule& mod) {
     selfDecl->value = std::move(alloc);
     bodyBlk->stmts.push_back(std::move(selfDecl));
 
-    std::unordered_map<uint32_t, bool> assignedFields;
+    FieldAssignState assignState;
     if (!meta.classDelegates.empty()) {
         TypeId savedStructType = m_state.currentStructType;
         auto savedThisStack = m_state.enclosingThisStack;
         m_state.currentStructType = INVALID_TYPE_ID;
         m_state.enclosingThisStack.clear();
         for (const auto& cdi : meta.classDelegates) {
-            assignedFields[cdi.fieldIndex] = true;
+            assignState.def.insert(cdi.fieldIndex);
+            assignState.maybe.insert(cdi.fieldIndex);
             auto delVal = checkExpr(*cdi.expr, cdi.ifaceType, false);
             if (m_types.isValid(delVal->type) && !m_types.isSubtype(delVal->type, cdi.ifaceType) && delVal->type != m_types.nothingType()) {
                 diagError(file, cdi.loc, "delegate expression type '" + m_types.nameOf(delVal->type) + "' does not implement interface '" + m_types.nameOf(cdi.ifaceType) + "'");
@@ -8560,7 +9193,8 @@ void TypeChecker::checkSingletonInit(StructMeta& meta, HirModule& mod) {
             auto pit = meta.props.find(bf.name);
             if (pit != meta.props.end() && pit->second.isDelegated && bf.delegateExpr != nullptr && pit->second.delegateFieldIndex != INVALID_LIR_ID) {
                 uint32_t dfidx = pit->second.delegateFieldIndex;
-                assignedFields[dfidx] = true;
+                assignState.def.insert(dfidx);
+                assignState.maybe.insert(dfidx);
                 TypeId dType = pit->second.delegateType;
                 auto delVal = checkExpr(*bf.delegateExpr, dType, false);
                 delVal = coerceExprToType(std::move(delVal), dType, bf.delegateExpr->loc, nullptr);
@@ -8585,7 +9219,8 @@ void TypeChecker::checkSingletonInit(StructMeta& meta, HirModule& mod) {
                 continue;
             }
             uint32_t fidx = it->second;
-            assignedFields[fidx] = true;
+            assignState.def.insert(fidx);
+            assignState.maybe.insert(fidx);
             TypeId fType = sInfo.fields[fidx].type;
             auto initVal = checkExpr(*bf.initExpr, fType, false);
             if (m_types.isValid(fType) && m_types.isValid(initVal->type) && !m_types.isSubtype(initVal->type, fType) && initVal->type != m_types.nothingType()) {
@@ -8607,8 +9242,8 @@ void TypeChecker::checkSingletonInit(StructMeta& meta, HirModule& mod) {
             assign->value = std::move(initVal);
             bodyBlk->stmts.push_back(std::move(assign));
         } else {
-            collectAssignedFields(st.initBlocks[item.index].get(), assignedFields, meta.typeId);
             auto blkHir = checkBlock(*st.initBlocks[item.index], m_types.unitType(), true);
+            analyzeHirFieldAssignments(*blkHir, selfLocalId, meta.typeId, file, assignState, false);
             auto stExpr = std::make_unique<HirStmt>();
             stExpr->kind = HirStmt::Kind::Expr;
             stExpr->loc = st.initBlocks[item.index]->loc;
@@ -8617,10 +9252,12 @@ void TypeChecker::checkSingletonInit(StructMeta& meta, HirModule& mod) {
         }
     }
 
-    for (const auto& pname : meta.propOrder) {
-        const auto& pm = meta.props[pname];
-        if (pm.hasBackingField && !pm.isLateinit && !assignedFields[pm.physicalFieldIndex]) {
-            diagError(file, pm.loc, "property '" + pm.name + "' must be initialized");
+    if (!assignState.diverges) {
+        for (const auto& pname : meta.propOrder) {
+            const auto& pm = meta.props[pname];
+            if (pm.hasBackingField && !pm.isLateinit && assignState.def.count(pm.physicalFieldIndex) == 0) {
+                diagError(file, pm.loc, "property '" + pm.name + "' must be initialized");
+            }
         }
     }
 
@@ -9026,56 +9663,28 @@ HirModule TypeChecker::checkFiles(const std::vector<ModuleFileInput>& files) {
         m_fileScopes.push_back(std::move(fs));
     }
 
-    // 2. 收集所有文件的顶层声明（依赖文件仅收集 public 与 @PublishedApi internal，跳过 main）
-    auto isDepDeclKept = [&](AstVisibility vis, const std::vector<AstAnnotation>& anns) -> bool {
-        if (vis == AstVisibility::Public) {
-            return true;
-        }
-        if (vis == AstVisibility::Internal) {
-            for (const auto& a : anns) {
-                if (a.name == "PublishedApi") {
-                    return true;
-                }
-            }
-        }
-        return false;
-    };
-
+    // 2. 收集所有文件的顶层声明（依赖文件保留内部/私有类型与声明供依赖自身字段布局计算与推断，可见性统一由 matchSymbolInFileScope 拦截，仅跳过依赖的 main）
     for (const auto& f : files) {
         if (f.ast == nullptr) {
             continue;
         }
         const AstModule& ast = *f.ast;
         for (const auto& g : ast.globals) {
-            if (f.isDep && !isDepDeclKept(g.visibility, g.annotations)) {
-                continue;
-            }
             m_allGlobals.push_back(&g);
             m_globalFiles.push_back(f.filePath);
         }
         for (const auto& s : ast.structs) {
-            if (f.isDep && !isDepDeclKept(s.visibility, s.annotations)) {
-                continue;
-            }
             m_allTypes.push_back(&s);
             m_typeFiles.push_back(f.filePath);
         }
         for (const auto& fn : ast.functions) {
-            if (f.isDep) {
-                if (fn.name == "main" && !fn.hasReceiver) {
-                    continue;
-                }
-                if (!isDepDeclKept(fn.visibility, fn.annotations)) {
-                    continue;
-                }
+            if (f.isDep && fn.name == "main" && !fn.hasReceiver) {
+                continue;
             }
             m_allFuncs.push_back(&fn);
             m_funcFiles.push_back(f.filePath);
         }
         for (const auto& ta : ast.typeAliases) {
-            if (f.isDep && !isDepDeclKept(ta.visibility, ta.annotations)) {
-                continue;
-            }
             m_allTypeAliases.push_back(&ta);
             m_typeAliasFiles.push_back(f.filePath);
         }
@@ -9139,6 +9748,8 @@ HirModule TypeChecker::checkFiles(const std::vector<ModuleFileInput>& files) {
         }
     }
     m_funcChecked.assign(m_funcSigs.size(), false);
+    m_topLevelFuncsRegistered = true;
+    inferUntypedMemberProperties(mod);
     resolveDelegatedMemberProperties(mod);
 
     size_t baseTypeCount = m_typeOrder.size();
@@ -9197,7 +9808,7 @@ HirModule TypeChecker::checkFiles(const std::vector<ModuleFileInput>& files) {
 
     uint32_t globalIdx = 0;
     for (size_t i = 0; i < m_allGlobals.size(); ++i) {
-        if (m_allGlobals[i]->hasReceiver) {
+        if (m_allGlobals[i]->hasReceiver || m_allGlobals[i]->isConst) {
             continue;
         }
         const FileScope* gfs = fileScopeByPath(m_globalFiles[i]);

@@ -4,6 +4,16 @@
 #include <string>
 #include <vector>
 
+#ifndef YK_NOINLINE
+#if defined(_MSC_VER)
+#define YK_NOINLINE __declspec(noinline)
+#elif defined(__GNUC__) || defined(__clang__)
+#define YK_NOINLINE __attribute__((noinline))
+#else
+#define YK_NOINLINE
+#endif
+#endif
+
 namespace yk {
 
 struct SourceLoc {

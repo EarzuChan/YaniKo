@@ -1,0 +1,122 @@
+class TrackedRes(val name: String) : AutoCloseable {
+    override fun close() {
+        println("close:" + name)
+    }
+}
+
+struct ValTracked(val tag: String) : AutoCloseable {
+    override fun close() {
+        println("vclose:" + tag)
+    }
+}
+
+object ConstCfg {
+    public const val ARR_N: Int = 4
+    public const val MAGIC: NUInt = 0x26u
+    val sideEffect: Int = initSideEffect()
+}
+
+fun initSideEffect(): Int {
+    println("SIDE_EFFECT_SHOULD_NOT_RUN")
+    return 1
+}
+
+class WithComp {
+    companion {
+        public const val FACTOR: Int = 3
+    }
+}
+
+enum Mode { Fast, Safe }
+
+class DefAssignClass(flag: Boolean, m: Mode) {
+    val a: Int
+    val b: Int
+
+    init {
+        if (flag) {
+            a = 10
+        } else {
+            a = 20
+        }
+        when (m) {
+            Mode.Fast -> b = 1
+            Mode.Safe -> b = 2
+        }
+    }
+}
+
+struct DefAssignStruct {
+    val x: Int
+    val y: Int
+
+    constructor(flag: Boolean) {
+        if (flag) {
+            x = 7
+        } else {
+            x = 8
+        }
+        y = x * 2
+    }
+}
+
+inline fun runInlineWithDefer(v: Int?, f: (Int) -> Int): Int? {
+    defer {
+        val d = 5.let { it + 1 }
+        println("defer_inl:" + d.toString())
+    }
+    val x = v?
+    return f(x)
+}
+
+fun testBreakWithLoopDefer(): Int {
+    var acc = 0
+    var i = 0
+    while (i < 5) {
+        defer {
+            var j = 0
+            while (j < 2) {
+                acc += 1
+                j++
+            }
+        }
+        if (i == 2) {
+            break
+        }
+        i++
+    }
+    return acc
+}
+
+fun main(): Int {
+    // Bug 2: use { } 展开后主函数后续语句必须正常执行（含 Unit 返回、值返回、嵌套、struct 值类型）
+    TrackedRes("outer").use { r ->
+        println("in:" + r.name)
+        val innerVal = ValTracked("inner").use { vr ->
+            println("in:" + vr.tag)
+            42
+        }
+        println("innerVal=" + innerVal.toString())
+    }
+    println("after_use")
+
+    // Bug 2 同根：Propagate + defer 内嵌 inline 调用 & Break + defer 内嵌循环
+    val p1 = runInlineWithDefer(10) { it + 5 }
+    val p2 = runInlineWithDefer(null) { it + 5 }
+    println("prop=" + p1.toString() + "," + p2.toString())
+    println("brk_acc=" + testBreakWithLoopDefer().toString())
+
+    // Bug 1E：object / companion const val 折叠不触发单例初始化，可用于 InlineArray 长度与 when
+    val arr = InlineArray<Int, ConstCfg.ARR_N> { idx -> idx * WithComp.FACTOR }
+    val matched = when (ConstCfg.MAGIC) {
+        0x26u -> 1
+        else -> 0
+    }
+    println("const=" + arr.size.toString() + "," + arr[3].toString() + "," + matched.toString())
+
+    // 3.2：class 与 struct 在 if/else 与穷尽 when 中的 val 明确赋值
+    val dc = DefAssignClass(true, Mode.Safe)
+    val ds = DefAssignStruct(false)
+    println("def=" + dc.a.toString() + "," + dc.b.toString() + "," + ds.x.toString() + "," + ds.y.toString())
+    return 0
+}
