@@ -1264,7 +1264,7 @@ bool TypeChecker::evalConstExpr(const AstExpr& expr, TypeId expectedType, ConstV
     }
 }
 
-TypeId TypeChecker::lookupNamedType(const std::string& name) const {
+TypeId TypeChecker::lookupNamedType(const std::string& name, const std::string& file) const {
     for (size_t idx = m_state.localTypeScopes.size(); idx > 0; --idx) {
         auto it = m_state.localTypeScopes[idx - 1].find(name);
         if (it != m_state.localTypeScopes[idx - 1].end()) {
@@ -1295,38 +1295,54 @@ TypeId TypeChecker::lookupNamedType(const std::string& name) const {
     if (it != m_typeByName.end()) {
         return it->second;
     }
-    auto sitList = m_typesByShortName.find(name);
-    if (sitList != m_typesByShortName.end()) {
+    const FileScope* curFs = file.empty() ? currentFileScope() : fileScopeByPath(file);
+    if (curFs == nullptr) {
+        curFs = currentFileScope();
+    }
+    {
         TypeId bestTid = INVALID_TYPE_ID;
         int bestPrio = 0;
-        for (TypeId cand : sitList->second) {
-            const TypeInfo& ti = m_types.get(cand);
-            std::string ownerMod;
-            std::string ownerNs;
-            uint32_t ownerFid = 0;
-            AstVisibility vis = AstVisibility::Public;
-            bool pubApi = false;
-            auto sm = m_structs.find(cand);
-            if (sm != m_structs.end()) {
-                ownerMod = sm->second.ownerModule;
-                ownerNs = sm->second.ownerNamespace;
-                ownerFid = sm->second.ownerFileId;
-                vis = sm->second.visibility;
-                pubApi = sm->second.isPublishedApi;
-            } else {
-                auto im = m_interfaces.find(cand);
-                if (im != m_interfaces.end()) {
-                    ownerMod = im->second.ownerModule;
-                    ownerNs = im->second.ownerNamespace;
-                    ownerFid = im->second.ownerFileId;
-                    vis = im->second.visibility;
-                    pubApi = im->second.isPublishedApi;
+        auto scanShortKey = [&](const std::string& key) {
+            auto sitList = m_typesByShortName.find(key);
+            if (sitList == m_typesByShortName.end()) {
+                return;
+            }
+            for (TypeId cand : sitList->second) {
+                const TypeInfo& ti = m_types.get(cand);
+                std::string ownerMod;
+                std::string ownerNs;
+                uint32_t ownerFid = 0;
+                AstVisibility vis = AstVisibility::Public;
+                bool pubApi = false;
+                auto sm = m_structs.find(cand);
+                if (sm != m_structs.end()) {
+                    ownerMod = sm->second.ownerModule;
+                    ownerNs = sm->second.ownerNamespace;
+                    ownerFid = sm->second.ownerFileId;
+                    vis = sm->second.visibility;
+                    pubApi = sm->second.isPublishedApi;
+                } else {
+                    auto im = m_interfaces.find(cand);
+                    if (im != m_interfaces.end()) {
+                        ownerMod = im->second.ownerModule;
+                        ownerNs = im->second.ownerNamespace;
+                        ownerFid = im->second.ownerFileId;
+                        vis = im->second.visibility;
+                        pubApi = im->second.isPublishedApi;
+                    }
+                }
+                int prio = matchSymbolInFileScope(curFs, ti.name, ownerMod, ownerNs, ownerFid, vis, pubApi, name);
+                if (prio > bestPrio) {
+                    bestPrio = prio;
+                    bestTid = cand;
                 }
             }
-            int prio = matchSymbolInCurrentFile(ti.name, ownerMod, ownerNs, ownerFid, vis, pubApi, name);
-            if (prio > bestPrio) {
-                bestPrio = prio;
-                bestTid = cand;
+        };
+        scanShortKey(name);
+        if (curFs != nullptr) {
+            auto exIt = curFs->exactImports.find(name);
+            if (exIt != curFs->exactImports.end() && exIt->second.second != name) {
+                scanShortKey(exIt->second.second);
             }
         }
         if (m_types.isValid(bestTid)) {
@@ -1337,7 +1353,7 @@ TypeId TypeChecker::lookupNamedType(const std::string& name) const {
     if (dotPos != std::string::npos) {
         std::string outerName = name.substr(0, dotPos);
         std::string innerName = name.substr(dotPos + 1);
-        TypeId outerTid = lookupNamedType(outerName);
+        TypeId outerTid = lookupNamedType(outerName, file);
         if (m_types.isValid(outerTid)) {
             if (m_types.get(outerTid).kind == TypeKind::Interface) {
                 auto iit = m_interfaces.find(outerTid);
@@ -1358,30 +1374,20 @@ TypeId TypeChecker::lookupNamedType(const std::string& name) const {
             }
         }
     }
-    const FileScope* curFs = currentFileScope();
-    if (curFs != nullptr) {
-        auto exIt = curFs->exactImports.find(name);
-        if (exIt != curFs->exactImports.end()) {
-            std::string fq = exIt->second.first + "." + exIt->second.second;
-            auto fqIt = m_typeByName.find(fq);
-            if (fqIt != m_typeByName.end()) {
-                return fqIt->second;
-            }
-        }
-    }
-    auto ait = m_typeAliases.find(name);
-    if (ait != m_typeAliases.end() && ait->second.resolved) {
-        return ait->second.resolvedType;
+    const TypeAliasInfo* tai = lookupTypeAliasInfo(name, file);
+    if (tai != nullptr && tai->resolved) {
+        return tai->resolvedType;
     }
     return INVALID_TYPE_ID;
 }
 
 TypeId TypeChecker::resolveTypeAlias(const std::string& name, const SourceLoc& useLoc, const std::string& file) {
-    auto it = m_typeAliases.find(name);
-    if (it == m_typeAliases.end()) {
+    TypeAliasInfo* tai = lookupTypeAliasInfo(name, file);
+    if (tai == nullptr || tai->decl == nullptr) {
         return INVALID_TYPE_ID;
     }
-    auto& info = it->second;
+    auto& info = *tai;
+    checkPrivateDepLeak(info.ownerModule, info.decl->name, useLoc, file);
     if (info.resolved) {
         return info.resolvedType;
     }
@@ -1799,12 +1805,19 @@ TypeChecker::OperatorMatch TypeChecker::lookupOperatorMethod(TypeId recvType, co
             }
         }
     }
-    // 查找顶层扩展 operator fun
+    // 查找顶层扩展 operator fun（按当前文件命名空间 / import 过滤并择优）
     auto extIt = m_extFuncs.find(opName);
     if (extIt != m_extFuncs.end()) {
+        uint32_t bestMid = INVALID_LIR_ID;
+        int bestPrio = 0;
         for (uint32_t mid : extIt->second) {
             const auto& sig = m_funcSigs[mid];
             if (!sig.isOperator || (sig.isMutating && !allowMutating)) {
+                continue;
+            }
+            std::string shortName = (sig.astDecl != nullptr) ? sig.astDecl->name : opName;
+            int prio = matchSymbolInCurrentFile(shortName, sig.ownerModule, sig.ownerNamespace, sig.ownerFileId, sig.visibility, sig.isPublishedApi, opName);
+            if (prio <= 0) {
                 continue;
             }
             if (sig.paramTypes.size() != 1u + argTypes.size()) {
@@ -1820,21 +1833,30 @@ TypeChecker::OperatorMatch TypeChecker::lookupOperatorMethod(TypeId recvType, co
                     break;
                 }
             }
-            if (ok) {
-                if (!m_funcChecked[mid] && sig.astDecl != nullptr) {
-                    checkFunction(mid, *m_hirMod);
-                }
-                const auto& csig = m_funcSigs[mid];
-                res.found = true;
-                res.isVirtual = false;
-                res.funcId = mid;
-                res.returnType = csig.returnType;
-                res.isMutating = csig.isMutating;
-                res.paramTypes = csig.paramTypes;
-                res.paramNames = csig.paramNames;
-                res.paramDefaults = csig.paramDefaults;
-                return res;
+            if (ok && prio > bestPrio) {
+                bestPrio = prio;
+                bestMid = mid;
             }
+        }
+        if (bestMid != INVALID_LIR_ID) {
+            const auto& sig = m_funcSigs[bestMid];
+            checkPrivateDepLeak(sig.ownerModule, opName, sig.loc, m_currentFile);
+            if (sig.isDep && sig.isInline && sig.astDecl != nullptr) {
+                recordImportedBodyContract(sig.ownerModule, "inline:" + computeFuncExportSymbolKey(sig), sig.astDecl->bodyTokenHash);
+            }
+            if (!m_funcChecked[bestMid] && sig.astDecl != nullptr) {
+                checkFunction(bestMid, *m_hirMod);
+            }
+            const auto& csig = m_funcSigs[bestMid];
+            res.found = true;
+            res.isVirtual = false;
+            res.funcId = bestMid;
+            res.returnType = csig.returnType;
+            res.isMutating = csig.isMutating;
+            res.paramTypes = csig.paramTypes;
+            res.paramNames = csig.paramNames;
+            res.paramDefaults = csig.paramDefaults;
+            return res;
         }
     }
     return res;
@@ -1959,27 +1981,62 @@ TypeChecker::OperatorMatch TypeChecker::lookupInfixMethod(TypeId recvType, const
             return res;
         }
     }
-    // 查找顶层扩展 infix fun
-    auto extIt = m_extFuncs.find(infixName);
-    if (extIt != m_extFuncs.end()) {
-        for (uint32_t mid : extIt->second) {
-            const auto& sig = m_funcSigs[mid];
-            if (!sig.isInfix || sig.paramTypes.size() != 2u) {
-                continue;
+    // 查找顶层扩展 infix fun（按当前文件命名空间 / import 过滤并择优）
+    {
+        const FileScope* curFs = currentFileScope();
+        std::string lookupName = infixName;
+        if (curFs != nullptr) {
+            auto exIt = curFs->exactImports.find(infixName);
+            if (exIt != curFs->exactImports.end()) {
+                lookupName = exIt->second.second;
             }
-            if (!m_types.isSubtype(recvType, sig.receiverType)) {
-                continue;
+        }
+        uint32_t bestMid = INVALID_LIR_ID;
+        int bestPrio = 0;
+        auto scanKey = [&](const std::string& key) {
+            auto extIt = m_extFuncs.find(key);
+            if (extIt == m_extFuncs.end()) {
+                return;
             }
-            if (m_types.isValid(rhsType) && !m_types.isSubtype(rhsType, sig.paramTypes[1])) {
-                continue;
+            for (uint32_t mid : extIt->second) {
+                const auto& sig = m_funcSigs[mid];
+                if (!sig.isInfix || sig.paramTypes.size() != 2u) {
+                    continue;
+                }
+                std::string shortName = (sig.astDecl != nullptr) ? sig.astDecl->name : key;
+                int prio = matchSymbolInCurrentFile(shortName, sig.ownerModule, sig.ownerNamespace, sig.ownerFileId, sig.visibility, sig.isPublishedApi, infixName);
+                if (prio <= 0) {
+                    continue;
+                }
+                if (!m_types.isSubtype(recvType, sig.receiverType)) {
+                    continue;
+                }
+                if (m_types.isValid(rhsType) && !m_types.isSubtype(rhsType, sig.paramTypes[1])) {
+                    continue;
+                }
+                if (prio > bestPrio) {
+                    bestPrio = prio;
+                    bestMid = mid;
+                }
             }
-            if (!m_funcChecked[mid] && sig.astDecl != nullptr) {
-                checkFunction(mid, *m_hirMod);
+        };
+        scanKey(lookupName);
+        if (lookupName != infixName) {
+            scanKey(infixName);
+        }
+        if (bestMid != INVALID_LIR_ID) {
+            const auto& sig = m_funcSigs[bestMid];
+            checkPrivateDepLeak(sig.ownerModule, infixName, sig.loc, m_currentFile);
+            if (sig.isDep && sig.isInline && sig.astDecl != nullptr) {
+                recordImportedBodyContract(sig.ownerModule, "inline:" + computeFuncExportSymbolKey(sig), sig.astDecl->bodyTokenHash);
             }
-            const auto& csig = m_funcSigs[mid];
+            if (!m_funcChecked[bestMid] && sig.astDecl != nullptr) {
+                checkFunction(bestMid, *m_hirMod);
+            }
+            const auto& csig = m_funcSigs[bestMid];
             res.found = true;
             res.isVirtual = false;
-            res.funcId = mid;
+            res.funcId = bestMid;
             res.returnType = csig.returnType;
             res.isMutating = csig.isMutating;
             res.paramTypes = csig.paramTypes;
@@ -2114,7 +2171,7 @@ TypeId TypeChecker::resolveTypeName(const AstTypeName& tn, const std::string& fi
 
     if (!tn.typeArgs.empty()) {
         // 1. 泛型 typealias
-        if (auto tait = m_typeAliases.find(tn.name); tait != m_typeAliases.end() && tait->second.decl != nullptr && !tait->second.decl->typeParams.empty()) {
+        if (const auto* tai = lookupTypeAliasInfo(tn.name, file); tai != nullptr && tai->decl != nullptr && !tai->decl->typeParams.empty()) {
             TypeId aliased = resolveGenericTypeAlias(tn.name, tn.typeArgs, tn.loc, file);
             if (m_types.isValid(aliased)) {
                 return wrapNullableIfNeeded(aliased);
@@ -2122,7 +2179,7 @@ TypeId TypeChecker::resolveTypeName(const AstTypeName& tn, const std::string& fi
             return m_types.invalidType();
         }
         // 2. 泛型类型实例化（class / struct / interface / enum）
-        if (m_genericTypes.count(tn.name)) {
+        if (lookupGenericTypeTemplate(tn.name, file) != nullptr) {
             std::vector<TypeId> resolvedArgs;
             resolvedArgs.reserve(tn.typeArgs.size());
             for (const auto& ta : tn.typeArgs) {
@@ -2157,7 +2214,7 @@ TypeId TypeChecker::resolveTypeName(const AstTypeName& tn, const std::string& fi
         return m_types.invalidType();
     }
 
-    if (m_genericTypes.count(tn.name)) {
+    if (lookupGenericTypeTemplate(tn.name, file) != nullptr) {
         diagError(file, tn.loc, "generic type '" + tn.name + "' requires type arguments");
         return m_types.invalidType();
     }
@@ -2166,13 +2223,15 @@ TypeId TypeChecker::resolveTypeName(const AstTypeName& tn, const std::string& fi
     if (builtin != INVALID_TYPE_ID) {
         return wrapNullableIfNeeded(builtin);
     }
-    TypeId found = lookupNamedType(tn.name);
+    if (const auto* tai = lookupTypeAliasInfo(tn.name, file); tai != nullptr && tai->decl != nullptr && tai->decl->typeParams.empty()) {
+        TypeId aliased = resolveTypeAlias(tn.name, tn.loc, file);
+        if (aliased != INVALID_TYPE_ID) {
+            return wrapNullableIfNeeded(aliased);
+        }
+    }
+    TypeId found = lookupNamedType(tn.name, file);
     if (found != INVALID_TYPE_ID) {
         return wrapNullableIfNeeded(found);
-    }
-    TypeId aliased = resolveTypeAlias(tn.name, tn.loc, file);
-    if (aliased != INVALID_TYPE_ID) {
-        return wrapNullableIfNeeded(aliased);
     }
     if (tn.name != "<invalid>") {
         diagError(file, tn.loc, "unknown type '" + tn.name + "'");
@@ -2942,6 +3001,9 @@ void TypeChecker::reserveAllTypes(const AstTypeDecl& decl, const std::string& fi
     } else {
         displayName = decl.name;
         mangleName = ownerNs + "." + decl.name;
+        if (decl.visibility == AstVisibility::Private) {
+            mangleName += "$f" + std::to_string(ownerFid);
+        }
     }
 
     if (decl.isAnnotation) {
@@ -2971,7 +3033,42 @@ void TypeChecker::reserveAllTypes(const AstTypeDecl& decl, const std::string& fi
 
     if (!isLocal && !decl.isAnonymous && decl.kind != AstTypeDeclKind::Companion) {
         if (!m_types.isValid(outerTypeId)) {
-            if (m_types.lookupBuiltin(decl.name) != INVALID_TYPE_ID || m_typeByName.find(mangleName) != m_typeByName.end()) {
+            bool dup = (m_types.lookupBuiltin(decl.name) != INVALID_TYPE_ID || m_typeByName.find(mangleName) != m_typeByName.end());
+            if (!dup) {
+                auto sitList = m_typesByShortName.find(decl.name);
+                if (sitList != m_typesByShortName.end()) {
+                    for (TypeId prevTid : sitList->second) {
+                        std::string prevNs;
+                        uint32_t prevFid = 0;
+                        AstVisibility prevVis = AstVisibility::Public;
+                        if (auto sm = m_structs.find(prevTid); sm != m_structs.end()) {
+                            prevNs = sm->second.ownerNamespace;
+                            prevFid = sm->second.ownerFileId;
+                            prevVis = sm->second.visibility;
+                        } else if (auto im = m_interfaces.find(prevTid); im != m_interfaces.end()) {
+                            prevNs = im->second.ownerNamespace;
+                            prevFid = im->second.ownerFileId;
+                            prevVis = im->second.visibility;
+                        }
+                        if (prevNs == ownerNs && !(prevVis == AstVisibility::Private && decl.visibility == AstVisibility::Private && prevFid != ownerFid)) {
+                            dup = true;
+                            break;
+                        }
+                    }
+                }
+                if (!dup) {
+                    auto gtit = m_genericTypes.find(decl.name);
+                    if (gtit != m_genericTypes.end()) {
+                        for (const auto& prevGt : gtit->second) {
+                            if (prevGt.ownerNamespace == ownerNs && !(prevGt.astDecl->visibility == AstVisibility::Private && decl.visibility == AstVisibility::Private && prevGt.ownerFileId != ownerFid)) {
+                                dup = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            if (dup) {
                 diagError(file, decl.loc, "redeclaration of type '" + decl.name + "'");
                 return;
             }
@@ -3254,7 +3351,12 @@ void TypeChecker::resolveSupertypesAndCheckInterfaces(HirModule& mod) {
         auto registerIfaceDefaultFunc = [&](FuncSig sig, HirFunction hf) -> uint32_t {
             uint32_t id = static_cast<uint32_t>(m_funcSigs.size());
             sig.id = id;
+            sig.ownerModule = im.ownerModule;
+            sig.ownerNamespace = im.ownerNamespace;
+            sig.ownerFileId = im.ownerFileId;
+            sig.isDep = im.isDep;
             hf.id = id;
+            hf.ownerNamespace = im.ownerNamespace;
             m_funcSigs.push_back(std::move(sig));
             mod.functions.push_back(std::move(hf));
             return id;
@@ -3547,13 +3649,14 @@ void TypeChecker::registerTypeMembers(TypeId tid, HirModule& mod) {
     auto registerFuncSig = [&](FuncSig sig, HirFunction hf) -> uint32_t {
         uint32_t id = static_cast<uint32_t>(m_funcSigs.size());
         sig.id = id;
-        hf.id = id;
-        if (meta.isDep && meta.typeParamBindings.empty()) {
+        sig.ownerModule = meta.ownerModule;
+        sig.ownerNamespace = meta.ownerNamespace;
+        sig.ownerFileId = meta.ownerFileId;
+        if (meta.isDep) {
             sig.isDep = true;
-            sig.ownerModule = meta.ownerModule;
-            sig.ownerNamespace = meta.ownerNamespace;
-            sig.ownerFileId = meta.ownerFileId;
         }
+        hf.id = id;
+        hf.ownerNamespace = meta.ownerNamespace;
         m_funcSigs.push_back(std::move(sig));
         mod.functions.push_back(std::move(hf));
         return id;
@@ -4087,6 +4190,18 @@ void TypeChecker::registerTypeMembers(TypeId tid, HirModule& mod) {
 
     // 注册方法签名
     for (const auto& m : st.methods) {
+        if (meta.isDep) {
+            bool mPubApi = false;
+            for (const auto& a : m.annotations) {
+                if (a.name == "PublishedApi") {
+                    mPubApi = true;
+                    break;
+                }
+            }
+            if (m.visibility == AstVisibility::Private || (m.visibility == AstVisibility::Internal && !mPubApi)) {
+                continue;
+            }
+        }
         rejectAlignAnnotation(m.annotations, file);
         rejectInteropAnnotations(m.annotations, file);
         for (size_t pi = 0; pi < m.params.size(); ++pi) {
@@ -4308,20 +4423,37 @@ void TypeChecker::collectAndCheckTypes(HirModule& mod) {
     for (size_t i = 0; i < m_allTypes.size(); ++i) {
         if (!m_allTypes[i]->typeParams.empty()) {
             const auto& td = *m_allTypes[i];
-            if (m_genericTypes.count(td.name) || m_typeByName.count(td.name)) {
+            const FileScope* gfs = fileScopeByPath(m_typeFiles[i]);
+            std::string gOwnerMod = (gfs != nullptr) ? gfs->moduleName : m_moduleName;
+            std::string gOwnerNs = (gfs != nullptr) ? gfs->namespaceName : m_moduleName;
+            uint32_t gOwnerFid = (gfs != nullptr) ? gfs->fileId : 0u;
+            bool gIsDep = (gfs != nullptr && gfs->isDep);
+            bool dup = (m_types.lookupBuiltin(td.name) != INVALID_TYPE_ID);
+            if (!dup) {
+                auto gtit = m_genericTypes.find(td.name);
+                if (gtit != m_genericTypes.end()) {
+                    for (const auto& prev : gtit->second) {
+                        if (prev.ownerNamespace == gOwnerNs && !(prev.astDecl->visibility == AstVisibility::Private && td.visibility == AstVisibility::Private && prev.ownerFileId != gOwnerFid)) {
+                            dup = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if (dup) {
                 diagError(m_typeFiles[i], td.loc, "duplicate type declaration '" + td.name + "'");
                 continue;
             }
-            const FileScope* gfs = fileScopeByPath(m_typeFiles[i]);
             GenericTypeTemplate gt;
             gt.name = td.name;
             gt.sourceFile = m_typeFiles[i];
             gt.astDecl = &td;
-            gt.ownerModule = (gfs != nullptr) ? gfs->moduleName : m_moduleName;
-            gt.ownerNamespace = (gfs != nullptr) ? gfs->namespaceName : m_moduleName;
-            gt.ownerFileId = (gfs != nullptr) ? gfs->fileId : 0u;
-            gt.isDep = (gfs != nullptr && gfs->isDep);
-            m_genericTypes.emplace(td.name, std::move(gt));
+            gt.isPublishedApi = hasPublishedApiAnnotation(td.annotations, td.visibility, m_typeFiles[i]);
+            gt.ownerModule = gOwnerMod;
+            gt.ownerNamespace = gOwnerNs;
+            gt.ownerFileId = gOwnerFid;
+            gt.isDep = gIsDep;
+            m_genericTypes[td.name].push_back(std::move(gt));
             continue;
         }
         reserveAllTypes(*m_allTypes[i], m_typeFiles[i], INVALID_TYPE_ID, false);
@@ -4415,11 +4547,17 @@ void TypeChecker::collectAndCheckTypes(HirModule& mod) {
             std::string epNs = (epFs != nullptr) ? epFs->namespaceName : m_moduleName;
             uint32_t epFileId = (epFs != nullptr) ? epFs->fileId : 0u;
             bool epIsDep = (epFs != nullptr && epFs->isDep);
+            ep.isPublishedApi = hasPublishedApiAnnotation(g.annotations, g.visibility, file);
+            ep.ownerModule = epMod;
+            ep.ownerNamespace = epNs;
+            ep.ownerFileId = epFileId;
+            ep.isDep = epIsDep;
             if (g.getter.present) {
                 FuncSig gsig;
                 gsig.name = "<ext_get-" + g.name + ">";
                 gsig.sourceFile = file;
                 gsig.visibility = g.visibility;
+                gsig.isPublishedApi = ep.isPublishedApi;
                 gsig.isExtension = true;
                 gsig.receiverType = recvT;
                 gsig.loc = g.getter.loc;
@@ -4438,14 +4576,16 @@ void TypeChecker::collectAndCheckTypes(HirModule& mod) {
                 HirFunction ghf;
                 ghf.loc = g.getter.loc;
                 ghf.sourceFile = file;
+                ghf.ownerNamespace = epNs;
                 ghf.name = gsig.name;
+                ghf.isPublishedApi = ep.isPublishedApi;
                 ghf.isExprBody = g.getter.isExprBody;
                 ghf.params = {HirParam{0u, g.getter.loc, "this", recvT}};
                 ghf.returnType = propT;
                 ghf.annotations = checkAnnotations(g.annotations, file);
                 ghf.isImported = epIsDep;
                 ghf.importModule = epIsDep ? epMod : "";
-                ghf.isExported = (!epIsDep && g.visibility == AstVisibility::Public);
+                ghf.isExported = (!epIsDep && (g.visibility == AstVisibility::Public || ep.isPublishedApi));
                 ghf.exportSymbolKey = gsig.exportSymbolKey;
                 ghf.sigHash = gsig.sigHash;
                 ep.getterFuncId = registerFuncSigEarly(std::move(gsig), std::move(ghf));
@@ -4456,6 +4596,7 @@ void TypeChecker::collectAndCheckTypes(HirModule& mod) {
                 ssig.name = "<ext_set-" + g.name + ">";
                 ssig.sourceFile = file;
                 ssig.visibility = ep.setterVisibility;
+                ssig.isPublishedApi = ep.isPublishedApi;
                 ssig.isExtension = true;
                 ssig.receiverType = recvT;
                 ssig.loc = g.setter.loc;
@@ -4474,13 +4615,15 @@ void TypeChecker::collectAndCheckTypes(HirModule& mod) {
                 HirFunction shf;
                 shf.loc = g.setter.loc;
                 shf.sourceFile = file;
+                shf.ownerNamespace = epNs;
                 shf.name = ssig.name;
+                shf.isPublishedApi = ep.isPublishedApi;
                 shf.isExprBody = g.setter.isExprBody;
                 shf.params = {HirParam{0u, g.setter.loc, "this", recvT}, HirParam{1u, g.setter.loc, pName, propT}};
                 shf.returnType = m_types.unitType();
                 shf.isImported = epIsDep;
                 shf.importModule = epIsDep ? epMod : "";
-                shf.isExported = (!epIsDep && ep.setterVisibility == AstVisibility::Public);
+                shf.isExported = (!epIsDep && (ep.setterVisibility == AstVisibility::Public || ep.isPublishedApi));
                 shf.exportSymbolKey = ssig.exportSymbolKey;
                 shf.sigHash = ssig.sigHash;
                 ep.setterFuncId = registerFuncSigEarly(std::move(ssig), std::move(shf));
@@ -4541,6 +4684,7 @@ void TypeChecker::collectAndCheckTypes(HirModule& mod) {
                 HirFunction getHf;
                 getHf.loc = g.loc;
                 getHf.sourceFile = file;
+                getHf.ownerNamespace = info.ownerNamespace;
                 getHf.name = getSig.name;
                 getHf.returnType = info.type;
                 getHf.isImported = true;
@@ -4568,6 +4712,7 @@ void TypeChecker::collectAndCheckTypes(HirModule& mod) {
                     HirFunction setHf;
                     setHf.loc = g.loc;
                     setHf.sourceFile = file;
+                    setHf.ownerNamespace = info.ownerNamespace;
                     setHf.name = setSig.name;
                     setHf.params.push_back(HirParam{0u, g.loc, "value", info.type});
                     setHf.returnType = m_types.unitType();
@@ -4698,6 +4843,7 @@ void TypeChecker::collectAndCheckTypes(HirModule& mod) {
             ssig.sigHash = computeFuncSigHash(ssig);
             HirFunction shf;
             shf.sourceFile = meta.sourceFile;
+            shf.ownerNamespace = ns;
             shf.name = ssig.name;
             shf.returnType = tid;
             shf.isImported = true;
@@ -4722,6 +4868,7 @@ void TypeChecker::collectAndCheckTypes(HirModule& mod) {
             gft.sourceFile = file;
             gft.astDecl = &f;
             gft.isExtension = f.hasReceiver;
+            gft.isPublishedApi = hasPublishedApiAnnotation(f.annotations, f.visibility, file);
             gft.ownerModule = fOwnerMod;
             gft.ownerNamespace = fOwnerNs;
             gft.ownerFileId = fOwnerFid;
@@ -4752,6 +4899,7 @@ void TypeChecker::collectAndCheckTypes(HirModule& mod) {
         HirFunction hf;
         hf.loc = f.loc;
         hf.sourceFile = file;
+        hf.ownerNamespace = fOwnerNs;
         hf.name = f.name;
         hf.isInline = f.isInline;
         hf.isPublishedApi = sig.isPublishedApi;
@@ -5030,7 +5178,9 @@ void TypeChecker::collectAndCheckTypes(HirModule& mod) {
             auto extIt = m_extFuncs.find(f.name);
             if (extIt != m_extFuncs.end()) {
                 for (uint32_t prevId : extIt->second) {
-                    if (m_funcSigs[prevId].paramTypes == sig.paramTypes) {
+                    const auto& prev = m_funcSigs[prevId];
+                    bool sameScope = (prev.ownerNamespace == sig.ownerNamespace) && !(prev.visibility == AstVisibility::Private && sig.visibility == AstVisibility::Private && prev.ownerFileId != sig.ownerFileId);
+                    if (sameScope && prev.paramTypes == sig.paramTypes) {
                         diagError(file, f.loc, "conflicting overloads for extension function '" + f.name + "'");
                         break;
                     }
@@ -5046,15 +5196,22 @@ void TypeChecker::collectAndCheckTypes(HirModule& mod) {
         if (!f.isPrelude) {
             auto overIt = m_funcOverloads.find(f.name);
             if (overIt != m_funcOverloads.end()) {
-                if (f.name == "main") {
-                    diagError(file, f.loc, "duplicate entry point 'main' in module");
+                if (f.name == "main" && !fIsDep) {
+                    for (uint32_t prevId : overIt->second) {
+                        if (!m_funcSigs[prevId].isDep && m_funcSigs[prevId].ownerModule == sig.ownerModule) {
+                            diagError(file, f.loc, "duplicate entry point 'main' in module");
+                            break;
+                        }
+                    }
                 } else {
                     for (uint32_t prevId : overIt->second) {
-                        if (m_funcSigs[prevId].isPrelude && m_funcSigs[prevId].paramTypes == sig.paramTypes) {
+                        const auto& prev = m_funcSigs[prevId];
+                        if (prev.isPrelude && prev.paramTypes == sig.paramTypes) {
                             diagError(file, f.loc, "cannot redeclare prelude function '" + f.name + "'");
                             break;
                         }
-                        if (m_funcSigs[prevId].paramTypes == sig.paramTypes) {
+                        bool sameScope = (prev.ownerNamespace == sig.ownerNamespace) && !(prev.visibility == AstVisibility::Private && sig.visibility == AstVisibility::Private && prev.ownerFileId != sig.ownerFileId);
+                        if (sameScope && prev.paramTypes == sig.paramTypes) {
                             diagError(file, f.loc, "conflicting overloads for function '" + f.name + "'");
                             break;
                         }
@@ -5154,10 +5311,19 @@ bool TypeChecker::resolvePropertyDelegate(TypeId delegateType, bool isVal, TypeI
 }
 
 void TypeChecker::resolveOneTypeDelegatedProperties(TypeId tid, bool preserveOuterState, HirModule& mod) {
+    if (m_types.get(tid).kind != TypeKind::Class) {
+        return;
+    }
+    auto& meta = m_structs[tid];
     auto registerSynth = [&](FuncSig sig, HirFunction hf) -> uint32_t {
         uint32_t id = static_cast<uint32_t>(m_funcSigs.size());
         sig.id = id;
+        sig.ownerModule = meta.ownerModule;
+        sig.ownerNamespace = meta.ownerNamespace;
+        sig.ownerFileId = meta.ownerFileId;
+        sig.isDep = meta.isDep;
         hf.id = id;
+        hf.ownerNamespace = meta.ownerNamespace;
         m_funcSigs.push_back(std::move(sig));
         mod.functions.push_back(std::move(hf));
         if (m_funcChecked.size() <= id) {
@@ -5165,11 +5331,6 @@ void TypeChecker::resolveOneTypeDelegatedProperties(TypeId tid, bool preserveOut
         }
         return id;
     };
-
-    if (m_types.get(tid).kind != TypeKind::Class) {
-        return;
-    }
-    auto& meta = m_structs[tid];
     const auto& st = *meta.astDecl;
     const std::string& file = meta.sourceFile;
 
@@ -5397,6 +5558,9 @@ void TypeChecker::resolveDelegatedMemberProperties(HirModule& mod) {
 void TypeChecker::checkInterfaceDefaults(HirModule& mod) {
     for (TypeId iid : m_ifaceOrder) {
         auto& im = m_interfaces[iid];
+        if (im.isDep) {
+            continue;
+        }
         const std::string& file = im.sourceFile;
 
         // 检查接口默认方法体
@@ -5725,25 +5889,53 @@ TypeChecker::ExtPropMatch TypeChecker::lookupExtensionProp(TypeId recvType, cons
             return res;
         }
     }
-    // 2. 再查顶层扩展属性（优先精确匹配，其次子类型匹配）
-    auto tit = m_extProps.find(propName);
-    if (tit != m_extProps.end()) {
+    // 2. 再查顶层扩展属性（按当前文件命名空间 / import 过滤，优先精确 receiver 匹配，其次子类型匹配）
+    const FileScope* curFs = currentFileScope();
+    std::string lookupName = propName;
+    if (curFs != nullptr) {
+        auto exIt = curFs->exactImports.find(propName);
+        if (exIt != curFs->exactImports.end()) {
+            lookupName = exIt->second.second;
+        }
+    }
+    const ExtensionPropMeta* bestExact = nullptr;
+    int bestExactPrio = 0;
+    const ExtensionPropMeta* bestSub = nullptr;
+    int bestSubPrio = 0;
+    auto scanKey = [&](const std::string& key) {
+        auto tit = m_extProps.find(key);
+        if (tit == m_extProps.end()) {
+            return;
+        }
         for (const auto& ep : tit->second) {
+            int prio = matchSymbolInCurrentFile(ep.name, ep.ownerModule, ep.ownerNamespace, ep.ownerFileId, ep.visibility, ep.isPublishedApi, propName);
+            if (prio <= 0) {
+                continue;
+            }
             if (ep.receiverType == recvType) {
-                res.found = true;
-                res.isMemberExt = false;
-                res.prop = &ep;
-                return res;
+                if (prio > bestExactPrio) {
+                    bestExactPrio = prio;
+                    bestExact = &ep;
+                }
+            } else if (m_types.isSubtype(recvType, ep.receiverType)) {
+                if (prio > bestSubPrio) {
+                    bestSubPrio = prio;
+                    bestSub = &ep;
+                }
             }
         }
-        for (const auto& ep : tit->second) {
-            if (m_types.isSubtype(recvType, ep.receiverType)) {
-                res.found = true;
-                res.isMemberExt = false;
-                res.prop = &ep;
-                return res;
-            }
-        }
+    };
+    scanKey(lookupName);
+    if (lookupName != propName) {
+        scanKey(propName);
+    }
+    const ExtensionPropMeta* chosen = (bestExact != nullptr) ? bestExact : bestSub;
+    if (chosen != nullptr) {
+        checkPrivateDepLeak(chosen->ownerModule, chosen->name, loc, m_currentFile);
+        res.found = true;
+        res.isMemberExt = false;
+        res.prop = chosen;
+        return res;
     }
     return res;
 }
@@ -5753,15 +5945,22 @@ TypeChecker::ExtFuncMatch TypeChecker::resolveExtensionCall(TypeId recvType, con
     if (!m_types.isValid(recvType)) {
         return res;
     }
-    auto tryCandidates = [&](const std::vector<uint32_t>& allCands, size_t prefixParams, bool isMemberExt, size_t dispatchIdx) -> bool {
+    auto tryCandidates = [&](const std::vector<uint32_t>& allCands, const std::vector<int>* candPrios, size_t prefixParams, bool isMemberExt, size_t dispatchIdx) -> bool {
         std::vector<uint32_t> eligible;
-        for (uint32_t mid : allCands) {
+        std::unordered_map<uint32_t, int> prioMap;
+        for (size_t ci = 0; ci < allCands.size(); ++ci) {
+            uint32_t mid = allCands[ci];
+            int prio = (candPrios != nullptr && ci < candPrios->size()) ? (*candPrios)[ci] : 4;
+            if (prio <= 0) {
+                continue;
+            }
             const auto& sig = m_funcSigs[mid];
             if (sig.paramTypes.size() < prefixParams) {
                 continue;
             }
             if (m_types.isSubtype(recvType, sig.receiverType)) {
                 eligible.push_back(mid);
+                prioMap[mid] = prio;
             }
         }
         if (eligible.empty()) {
@@ -5888,8 +6087,31 @@ TypeChecker::ExtFuncMatch TypeChecker::resolveExtensionCall(TypeId recvType, con
                 matchedIds.push_back(mid);
             }
         }
+        if (matchedIds.size() > 1 && !isMemberExt) {
+            int topPrio = 0;
+            for (uint32_t mid : matchedIds) {
+                if (prioMap[mid] > topPrio) {
+                    topPrio = prioMap[mid];
+                }
+            }
+            std::vector<uint32_t> bestTier;
+            for (uint32_t mid : matchedIds) {
+                if (prioMap[mid] == topPrio) {
+                    bestTier.push_back(mid);
+                }
+            }
+            matchedIds = std::move(bestTier);
+        }
         if (matchedIds.size() == 1) {
             uint32_t chosen = matchedIds[0];
+            if (!isMemberExt) {
+                const auto& cs = m_funcSigs[chosen];
+                std::string shortName = (cs.astDecl != nullptr) ? cs.astDecl->name : fnName;
+                checkPrivateDepLeak(cs.ownerModule, shortName, loc, m_currentFile);
+                if (cs.isDep && cs.isInline && cs.astDecl != nullptr) {
+                    recordImportedBodyContract(cs.ownerModule, "inline:" + computeFuncExportSymbolKey(cs), cs.astDecl->bodyTokenHash);
+                }
+            }
             if (!m_funcChecked[chosen] && m_funcSigs[chosen].astDecl != nullptr) {
                 checkFunction(chosen, *m_hirMod);
             }
@@ -5927,15 +6149,43 @@ TypeChecker::ExtFuncMatch TypeChecker::resolveExtensionCall(TypeId recvType, con
         }
         auto fit = sit->second.memberExtFuncs.find(fnName);
         if (fit != sit->second.memberExtFuncs.end()) {
-            if (tryCandidates(fit->second, 2u, true, ti)) {
+            if (tryCandidates(fit->second, nullptr, 2u, true, ti)) {
                 return res;
             }
         }
     }
-    // 2. 顶层扩展函数
-    auto tit = m_extFuncs.find(fnName);
-    if (tit != m_extFuncs.end()) {
-        if (tryCandidates(tit->second, 1u, false, 0u)) {
+    // 2. 顶层扩展函数（按当前文件命名空间 / import 过滤）
+    const FileScope* curFs = currentFileScope();
+    std::string lookupName = fnName;
+    if (curFs != nullptr) {
+        auto exIt = curFs->exactImports.find(fnName);
+        if (exIt != curFs->exactImports.end()) {
+            lookupName = exIt->second.second;
+        }
+    }
+    std::vector<uint32_t> topCands;
+    std::vector<int> topPrios;
+    auto collectKey = [&](const std::string& key) {
+        auto tit = m_extFuncs.find(key);
+        if (tit == m_extFuncs.end()) {
+            return;
+        }
+        for (uint32_t mid : tit->second) {
+            const auto& sig = m_funcSigs[mid];
+            std::string shortName = (sig.astDecl != nullptr) ? sig.astDecl->name : key;
+            int prio = matchSymbolInCurrentFile(shortName, sig.ownerModule, sig.ownerNamespace, sig.ownerFileId, sig.visibility, sig.isPublishedApi, fnName);
+            if (prio > 0) {
+                topCands.push_back(mid);
+                topPrios.push_back(prio);
+            }
+        }
+    };
+    collectKey(lookupName);
+    if (lookupName != fnName) {
+        collectKey(fnName);
+    }
+    if (!topCands.empty()) {
+        if (tryCandidates(topCands, &topPrios, 1u, false, 0u)) {
             return res;
         }
     }
@@ -5955,6 +6205,10 @@ void TypeChecker::validateTypeInterfaceOverrides(StructMeta& meta, HirModule& mo
         sig.id = id;
         sig.name = tInfo.mangleName + "." + name;
         sig.sourceFile = file;
+        sig.ownerModule = meta.ownerModule;
+        sig.ownerNamespace = meta.ownerNamespace;
+        sig.ownerFileId = meta.ownerFileId;
+        sig.isDep = meta.isDep;
         sig.isStructMethod = !isClass;
         sig.isClassMethod = isClass;
         sig.ownerStructType = tid;
@@ -5973,6 +6227,7 @@ void TypeChecker::validateTypeInterfaceOverrides(StructMeta& meta, HirModule& mo
         hf.id = id;
         hf.loc = stAst.loc;
         hf.sourceFile = file;
+        hf.ownerNamespace = meta.ownerNamespace;
         hf.name = tInfo.mangleName + "." + name;
         hf.params = std::move(params);
         hf.returnType = retType;
@@ -6712,6 +6967,14 @@ void TypeChecker::synthesizeTypeSpecialMembers(StructMeta& meta, HirModule& mod)
         sig.id = id;
         sig.name = sInfo.mangleName + "." + name;
         sig.sourceFile = file;
+        if (name != "<any_equals>") {
+            sig.visibility = meta.visibility;
+            sig.isPublishedApi = meta.isPublishedApi;
+        }
+        sig.ownerModule = meta.ownerModule;
+        sig.ownerNamespace = meta.ownerNamespace;
+        sig.ownerFileId = meta.ownerFileId;
+        sig.isDep = meta.isDep;
         sig.isStructMethod = !isClass;
         sig.isClassMethod = isClass;
         sig.ownerStructType = meta.typeId;
@@ -6730,6 +6993,7 @@ void TypeChecker::synthesizeTypeSpecialMembers(StructMeta& meta, HirModule& mod)
         hf.id = id;
         hf.loc = stAst.loc;
         hf.sourceFile = file;
+        hf.ownerNamespace = meta.ownerNamespace;
         hf.name = sInfo.mangleName + "." + name;
         hf.params = std::move(params);
         hf.returnType = retType;
@@ -7449,8 +7713,8 @@ void TypeChecker::synthesizeTypeSpecialMembers(StructMeta& meta, HirModule& mod)
         }
     }
 
-    // 为 class 填充固定 3 槽根引用虚表（0=toString, 1=hashCode, 2=equals）
-    if (isClass) {
+    // 为本模块定义的 class 填充固定 3 槽根引用虚表（0=toString, 1=hashCode, 2=equals）
+    if (isClass && !meta.isDep) {
         if (meta.equalsFuncId != INVALID_LIR_ID) {
             std::vector<HirParam> params = {
                 HirParam{0u, stAst.loc, "this", meta.typeId},
@@ -8478,7 +8742,8 @@ void TypeChecker::checkFunction(uint32_t funcId, HirModule& mod) {
     std::string savedFile = m_currentFile;
     m_state = FuncCheckState{};
     m_state.inPublicInline = (m_funcSigs[funcId].isInline && m_funcSigs[funcId].visibility == AstVisibility::Public);
-    if (!m_funcSigs[funcId].isDep && (m_state.inPublicInline || m_funcSigs[funcId].isPublishedApi)) {
+    const bool isFromCurrentMod = m_funcSigs[funcId].ownerModule.empty() || m_funcSigs[funcId].ownerModule == m_moduleName;
+    if (!m_funcSigs[funcId].isDep && isFromCurrentMod && (m_state.inPublicInline || m_funcSigs[funcId].isPublishedApi)) {
         m_state.forbidPrivateDeps = true;
         m_state.privateDepContext = m_state.inPublicInline ? "public inline function" : "@PublishedApi declaration";
     }
@@ -8814,27 +9079,53 @@ HirModule TypeChecker::checkFiles(const std::vector<ModuleFileInput>& files) {
     for (size_t i = 0; i < m_allTypeAliases.size(); ++i) {
         const auto* ta = m_allTypeAliases[i];
         const FileScope* tafs = fileScopeByPath(m_typeAliasFiles[i]);
-        if (m_typeAliases.find(ta->name) != m_typeAliases.end()) {
+        std::string taOwnerMod = (tafs != nullptr) ? tafs->moduleName : m_moduleName;
+        std::string taOwnerNs = (tafs != nullptr) ? tafs->namespaceName : m_moduleName;
+        uint32_t taOwnerFid = (tafs != nullptr) ? tafs->fileId : 0u;
+        bool taIsDep = (tafs != nullptr && tafs->isDep);
+        bool dup = false;
+        auto tait = m_typeAliases.find(ta->name);
+        if (tait != m_typeAliases.end()) {
+            for (const auto& prev : tait->second) {
+                if (prev.ownerNamespace == taOwnerNs && !(prev.decl->visibility == AstVisibility::Private && ta->visibility == AstVisibility::Private && prev.ownerFileId != taOwnerFid)) {
+                    dup = true;
+                    break;
+                }
+            }
+        }
+        if (dup) {
             diagError(m_typeAliasFiles[i], ta->loc, "duplicate typealias '" + ta->name + "'");
         } else {
             TypeAliasInfo tai;
             tai.decl = ta;
             tai.sourceFile = m_typeAliasFiles[i];
-            tai.ownerModule = (tafs != nullptr) ? tafs->moduleName : m_moduleName;
-            tai.ownerNamespace = (tafs != nullptr) ? tafs->namespaceName : m_moduleName;
-            tai.ownerFileId = (tafs != nullptr) ? tafs->fileId : 0u;
-            tai.isDep = (tafs != nullptr && tafs->isDep);
-            m_typeAliases[ta->name] = std::move(tai);
+            tai.isPublishedApi = hasPublishedApiAnnotation(ta->annotations, ta->visibility, m_typeAliasFiles[i]);
+            tai.ownerModule = taOwnerMod;
+            tai.ownerNamespace = taOwnerNs;
+            tai.ownerFileId = taOwnerFid;
+            tai.isDep = taIsDep;
+            m_typeAliases[ta->name].push_back(std::move(tai));
         }
     }
 
     collectAndCheckTypes(mod);
     analyzeGenericRuntimeTypeUsage();
-    for (size_t i = 0; i < m_allTypeAliases.size(); ++i) {
-        if (!m_allTypeAliases[i]->typeParams.empty()) {
-            continue;
+    for (auto& [taKey, taVec] : m_typeAliases) {
+        (void)taKey;
+        for (auto& info : taVec) {
+            if (info.decl == nullptr || !info.decl->typeParams.empty() || info.resolved) {
+                continue;
+            }
+            info.resolving = true;
+            TypeId target = resolveTypeName(info.decl->targetType, info.sourceFile);
+            info.resolving = false;
+            info.resolved = true;
+            info.resolvedType = target;
+            if (!info.isDep && m_types.isValid(target)) {
+                isTypeVisibleAndDegradeAnon(info.resolvedType, info.decl->visibility, info.decl->loc, info.sourceFile);
+                checkSignatureVisibility(info.resolvedType, info.decl->visibility, info.isPublishedApi, info.decl->loc, info.sourceFile);
+            }
         }
-        (void)resolveTypeAlias(m_allTypeAliases[i]->name, m_allTypeAliases[i]->loc, m_typeAliasFiles[i]);
     }
     for (const auto& sig : m_funcSigs) {
         if (!sig.isPrelude && !sig.isDep) {
@@ -8848,10 +9139,54 @@ HirModule TypeChecker::checkFiles(const std::vector<ModuleFileInput>& files) {
     size_t baseTypeCount = m_typeOrder.size();
     for (size_t ti = 0; ti < baseTypeCount; ++ti) {
         auto& meta = m_structs[m_typeOrder[ti]];
-        if (meta.isDep) {
-            continue;
+        if (!meta.isDep) {
+            validateTypeInterfaceOverrides(meta, mod);
+        } else {
+            // 为导入的依赖类型同步从父接口继承的默认方法与计算属性，供具体类型实例直接调用
+            for (TypeId iid : m_types.get(meta.typeId).implementedInterfaces) {
+                const auto& iim = m_interfaces[iid];
+                for (const auto& sl : iim.slots) {
+                    if (!sl.hasDefault || sl.defaultFuncId == INVALID_LIR_ID) {
+                        continue;
+                    }
+                    if (sl.kind == InterfaceSlotSpec::Kind::Method) {
+                        auto& ovs = meta.methodOverloads[sl.name];
+                        bool exists = false;
+                        for (uint32_t efid : ovs) {
+                            if (m_funcSigs[efid].paramTypes.size() == 1u + sl.paramTypes.size()) {
+                                exists = true;
+                                break;
+                            }
+                        }
+                        if (!exists) {
+                            ovs.push_back(sl.defaultFuncId);
+                        }
+                    } else if (sl.kind == InterfaceSlotSpec::Kind::PropGet && meta.props.find(sl.name) == meta.props.end()) {
+                        uint32_t setFn = INVALID_LIR_ID;
+                        for (const auto& sl2 : iim.slots) {
+                            if (sl2.kind == InterfaceSlotSpec::Kind::PropSet && sl2.name == sl.name && sl2.hasDefault) {
+                                setFn = sl2.defaultFuncId;
+                                break;
+                            }
+                        }
+                        PropMeta pm;
+                        pm.name = sl.name;
+                        pm.loc = meta.astDecl->loc;
+                        pm.visibility = AstVisibility::Public;
+                        pm.setterVisibility = AstVisibility::Public;
+                        pm.isVal = (setFn == INVALID_LIR_ID);
+                        pm.hasBackingField = false;
+                        pm.type = sl.returnType;
+                        pm.hasCustomGetter = true;
+                        pm.hasCustomSetter = !pm.isVal;
+                        pm.getterFuncId = sl.defaultFuncId;
+                        pm.setterFuncId = setFn;
+                        meta.props.emplace(sl.name, std::move(pm));
+                        meta.propOrder.push_back(sl.name);
+                    }
+                }
+            }
         }
-        validateTypeInterfaceOverrides(meta, mod);
         synthesizeTypeSpecialMembers(meta, mod);
     }
 

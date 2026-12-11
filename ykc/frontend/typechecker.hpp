@@ -293,6 +293,7 @@ private:
         std::string sourceFile;
         AstVisibility visibility = AstVisibility::Internal;
         AstVisibility setterVisibility = AstVisibility::Internal;
+        bool isPublishedApi = false;
         bool isVal = true;
         TypeId ownerStructType = INVALID_TYPE_ID; // 非 INVALID 表示成员扩展属性
         TypeId receiverType = INVALID_TYPE_ID;
@@ -301,6 +302,10 @@ private:
         uint32_t setterFuncId = INVALID_LIR_ID;
         const AstGlobalVarDecl* astGlobal = nullptr;
         const AstStructFieldDecl* astField = nullptr;
+        std::string ownerModule;
+        std::string ownerNamespace;
+        uint32_t ownerFileId = 0;
+        bool isDep = false;
     };
 
     struct StructMeta {
@@ -395,6 +400,7 @@ private:
         TypeId resolvedType = INVALID_TYPE_ID;
         bool resolved = false;
         bool resolving = false;
+        bool isPublishedApi = false;
         std::string ownerModule;
         std::string ownerNamespace;
         uint32_t ownerFileId = 0;
@@ -406,6 +412,7 @@ private:
         std::string sourceFile;
         const AstTypeDecl* astDecl = nullptr;
         std::vector<bool> paramNeedsRuntimeType;
+        bool isPublishedApi = false;
         std::string ownerModule;
         std::string ownerNamespace;
         uint32_t ownerFileId = 0;
@@ -418,6 +425,7 @@ private:
         const AstFuncDecl* astDecl = nullptr;
         bool isExtension = false;
         std::vector<bool> paramNeedsRuntimeType;
+        bool isPublishedApi = false;
         std::string ownerModule;
         std::string ownerNamespace;
         uint32_t ownerFileId = 0;
@@ -646,7 +654,7 @@ private:
     void diagError(const std::string& file, const SourceLoc& loc, std::string msg);
 
     TypeId resolveTypeName(const AstTypeName& tn, const std::string& file);
-    TypeId lookupNamedType(const std::string& name) const;
+    TypeId lookupNamedType(const std::string& name, const std::string& file = "") const;
     uint32_t parseAlignAnnotation(const std::vector<AstAnnotation>& anns, const std::string& file);
     void rejectAlignAnnotation(const std::vector<AstAnnotation>& anns, const std::string& file);
     void rejectInteropAnnotations(const std::vector<AstAnnotation>& anns, const std::string& file, bool allowNative = false, bool allowExternal = false, bool allowParamModes = false);
@@ -784,7 +792,12 @@ private:
     const FileScope* currentFileScope() const;
     const FileScope* fileScopeByPath(const std::string& path) const;
     bool isModuleApiDep(const std::string& modName) const;
+    int matchSymbolInFileScope(const FileScope* cur, const std::string& symName, const std::string& ownerModule, const std::string& ownerNs, uint32_t ownerFileId, AstVisibility vis, bool isPublishedApi, const std::string& queryName) const;
     int matchSymbolInCurrentFile(const std::string& symName, const std::string& ownerModule, const std::string& ownerNs, uint32_t ownerFileId, AstVisibility vis, bool isPublishedApi, const std::string& queryName) const;
+    TypeAliasInfo* lookupTypeAliasInfo(const std::string& queryName, const std::string& file = "");
+    const TypeAliasInfo* lookupTypeAliasInfo(const std::string& queryName, const std::string& file = "") const;
+    const GenericTypeTemplate* lookupGenericTypeTemplate(const std::string& queryName, const std::string& file = "") const;
+    bool canPreMaterializeSharedGeneric(const GenericTypeTemplate& gt) const;
     void checkPrivateDepLeak(const std::string& targetOwnerModule, const std::string& symbolName, const SourceLoc& loc, const std::string& file);
     void checkTypePrivateDepLeak(TypeId tid, const SourceLoc& loc, const std::string& file);
     void checkSignatureVisibility(TypeId tid, AstVisibility declVis, bool declPublishedApi, const SourceLoc& loc, const std::string& file);
@@ -825,8 +838,8 @@ private:
     std::vector<std::string> m_typeFiles;
     std::vector<std::string> m_funcFiles;
     std::vector<std::string> m_typeAliasFiles;
-    std::unordered_map<std::string, TypeAliasInfo> m_typeAliases;
-    std::unordered_map<std::string, GenericTypeTemplate> m_genericTypes;
+    std::unordered_map<std::string, std::vector<TypeAliasInfo>> m_typeAliases;
+    std::unordered_map<std::string, std::vector<GenericTypeTemplate>> m_genericTypes;
     std::unordered_map<std::string, std::vector<GenericFuncTemplate>> m_genericFuncs;
     std::unordered_map<std::string, std::vector<GenericFuncTemplate>> m_genericExtFuncs;
     std::unordered_map<std::string, TypeId> m_genericTypeInstCache;

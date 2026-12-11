@@ -183,6 +183,7 @@ struct LirFunction {
     bool isClosureEntry = false;
     bool isExported = false;
     bool isImported = false;
+    std::string ownerNamespace;
     std::string exportSymbolKey;
     std::string importModule;
     uint64_t sigHash = 0;

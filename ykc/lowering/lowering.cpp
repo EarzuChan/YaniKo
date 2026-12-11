@@ -4573,16 +4573,13 @@ LirModule Lowering::lower(const HirModule& hir) {
         lf.isClosureEntry = hf.isClosureEntry;
         lf.isExported = hf.isExported;
         lf.isImported = hf.isImported;
+        lf.ownerNamespace = hf.ownerNamespace;
         lf.exportSymbolKey = hf.exportSymbolKey;
         lf.importModule = hf.importModule;
         lf.sigHash = hf.sigHash;
-        if (hf.isImported) {
-            lf.importIndex = static_cast<uint32_t>(mod.imports.size());
-            mod.imports.push_back(LirImportFunc{lf.importIndex, lf.id, hf.importModule, hf.exportSymbolKey, hf.sigHash});
-        }
         lf.firstParamIsMutatingRef = hf.isMutating;
         lf.declLine = hf.loc.line;
-        if (hf.name == "main" && hf.params.empty() && !hf.isStructMethod && !hf.isClassMethod && !hf.isPrelude && !hf.isNative && !hf.isExternal && !hf.isImported) {
+        if (hf.name == "main" && (hf.ownerNamespace.empty() || hf.ownerNamespace == hir.moduleName) && hf.params.empty() && !hf.isStructMethod && !hf.isClassMethod && !hf.isPrelude && !hf.isNative && !hf.isExternal && !hf.isImported) {
             mod.mainFuncIndex = static_cast<int32_t>(lf.id);
         }
 
@@ -4685,15 +4682,18 @@ LirModule Lowering::lower(const HirModule& hir) {
         mod.importedBodyContracts.push_back(LirContractEntry{c.moduleName, c.key, c.hash});
     }
 
-    // 将指向导入函数的 LirOp::Call 统一改写为 LirOp::CallImport
-    if (!mod.imports.empty()) {
-        for (auto& fn : mod.functions) {
-            for (auto& bb : fn.blocks) {
-                for (auto& inst : bb.insts) {
-                    if (inst.op == LirOp::Call && inst.targetId < mod.functions.size() && mod.functions[inst.targetId].isImported) {
-                        inst.op = LirOp::CallImport;
-                        inst.targetId = mod.functions[inst.targetId].importIndex;
+    // 按实际调用到的跨模块函数按需登记导入表，并将 LirOp::Call 统一改写为 LirOp::CallImport
+    for (auto& fn : mod.functions) {
+        for (auto& bb : fn.blocks) {
+            for (auto& inst : bb.insts) {
+                if (inst.op == LirOp::Call && inst.targetId < mod.functions.size() && mod.functions[inst.targetId].isImported) {
+                    auto& targetFn = mod.functions[inst.targetId];
+                    if (targetFn.importIndex == INVALID_LIR_ID) {
+                        targetFn.importIndex = static_cast<uint32_t>(mod.imports.size());
+                        mod.imports.push_back(LirImportFunc{targetFn.importIndex, targetFn.id, targetFn.importModule, targetFn.exportSymbolKey, targetFn.sigHash});
                     }
+                    inst.op = LirOp::CallImport;
+                    inst.targetId = targetFn.importIndex;
                 }
             }
         }

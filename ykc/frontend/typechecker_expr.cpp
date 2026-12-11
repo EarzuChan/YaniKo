@@ -566,7 +566,7 @@ bool TypeChecker::resolveTypeOrEnumVariant(const AstTypeName& tn, TypeId subject
     }
 
     // 含点路径：先查嵌套真实类型，否则解析为 EnumType.Variant
-    TypeId exactNamed = lookupNamedType(tn.name);
+    TypeId exactNamed = lookupNamedType(tn.name, file);
     if (exactNamed != INVALID_TYPE_ID) {
         if (tn.isNullable) {
             outType = m_types.internNullable(exactNamed);
@@ -578,7 +578,7 @@ bool TypeChecker::resolveTypeOrEnumVariant(const AstTypeName& tn, TypeId subject
 
     std::string prefix = tn.name.substr(0, dotPos);
     std::string suffix = tn.name.substr(dotPos + 1);
-    TypeId candEnum = lookupNamedType(prefix);
+    TypeId candEnum = lookupNamedType(prefix, file);
     if (candEnum != INVALID_TYPE_ID && m_types.get(candEnum).kind == TypeKind::Enum) {
         const auto& emeta = m_structs[candEnum];
         auto vit = emeta.enumVariantByName.find(suffix);
@@ -4275,13 +4275,14 @@ std::unique_ptr<HirExpr> TypeChecker::checkFuncRefExpr(const AstExpr& expr, Type
         }
         // 1. 构造器引用 ::Type（支持非泛型 class/struct、泛型 class/struct 与自动 Boxed）
         {
-            TypeId ctorTid = lookupNamedType(name);
-            if (ctorTid == INVALID_TYPE_ID && m_genericTypes.count(name) && hasFnExp) {
-                const auto& decl = *m_genericTypes[name].astDecl;
+            TypeId ctorTid = lookupNamedType(name, m_currentFile);
+            const auto* gtmpl = lookupGenericTypeTemplate(name, m_currentFile);
+            if (ctorTid == INVALID_TYPE_ID && gtmpl != nullptr && gtmpl->astDecl != nullptr && hasFnExp) {
+                const auto& decl = *gtmpl->astDecl;
                 if (decl.kind == AstTypeDeclKind::Class || decl.kind == AstTypeDeclKind::Struct) {
                     std::vector<TypeId> inferred;
                     AstTypeName selfRet;
-                    selfRet.name = name;
+                    selfRet.name = gtmpl->name;
                     for (const auto& tp : decl.typeParams) {
                         AstTypeName argTn;
                         argTn.name = tp.name;
@@ -4296,6 +4297,8 @@ std::unique_ptr<HirExpr> TypeChecker::checkFuncRefExpr(const AstExpr& expr, Type
             }
             if (ctorTid != INVALID_TYPE_ID && (m_types.get(ctorTid).kind == TypeKind::Class || m_types.get(ctorTid).kind == TypeKind::Struct)) {
                 const auto& meta = m_structs[ctorTid];
+                checkTypePrivateDepLeak(ctorTid, expr.loc, m_currentFile);
+                checkPublicInlineAccess(meta.visibility, meta.isPublishedApi, m_types.nameOf(ctorTid), expr.loc);
                 if (!meta.isSingleton && meta.primaryCtorFuncId != INVALID_LIR_ID) {
                     std::vector<uint32_t> ctorIds = {meta.primaryCtorFuncId};
                     for (uint32_t sid : meta.secondaryCtorFuncIds) {
@@ -4372,13 +4375,36 @@ std::unique_ptr<HirExpr> TypeChecker::checkFuncRefExpr(const AstExpr& expr, Type
                 }
             }
         }
-        auto overIt = m_funcOverloads.find(name);
-        if (overIt == m_funcOverloads.end()) {
+        const FileScope* curFs = currentFileScope();
+        std::string lookupName = name;
+        if (curFs != nullptr) {
+            auto exIt = curFs->exactImports.find(name);
+            if (exIt != curFs->exactImports.end()) {
+                lookupName = exIt->second.second;
+            }
+        }
+        std::vector<uint32_t> visibleCands;
+        auto overIt = m_funcOverloads.find(lookupName);
+        if (overIt != m_funcOverloads.end()) {
+            int bestPrio = 0;
+            for (uint32_t cid : overIt->second) {
+                const auto& cs = m_funcSigs[cid];
+                int prio = matchSymbolInCurrentFile(cs.name, cs.ownerModule, cs.ownerNamespace, cs.ownerFileId, cs.visibility, cs.isPublishedApi, name);
+                if (prio > bestPrio) {
+                    bestPrio = prio;
+                    visibleCands.clear();
+                    visibleCands.push_back(cid);
+                } else if (prio > 0 && prio == bestPrio) {
+                    visibleCands.push_back(cid);
+                }
+            }
+        }
+        if (visibleCands.empty()) {
             diagError(m_currentFile, expr.loc, "unresolved function reference '::" + name + "'");
             return errOut();
         }
         std::vector<uint32_t> matches;
-        for (uint32_t candId : overIt->second) {
+        for (uint32_t candId : visibleCands) {
             if (!m_funcSigs[candId].returnTypeKnown) {
                 if (m_funcSigs[candId].checking) {
                     diagError(m_currentFile, expr.loc, "recursive function reference '::" + name + "' requires explicit return type");
@@ -4400,6 +4426,16 @@ std::unique_ptr<HirExpr> TypeChecker::checkFuncRefExpr(const AstExpr& expr, Type
             return errOut();
         }
         const auto& sig = m_funcSigs[matches[0]];
+        checkPrivateDepLeak(sig.ownerModule, sig.name, expr.loc, m_currentFile);
+        if (!sig.isBuiltin && !sig.isPrelude) {
+            checkPublicInlineAccess(sig.visibility, sig.isPublishedApi, sig.name, expr.loc);
+        }
+        if (sig.isDep && sig.isInline && sig.astDecl != nullptr) {
+            recordImportedBodyContract(sig.ownerModule, "inline:" + computeFuncExportSymbolKey(sig), sig.astDecl->bodyTokenHash);
+            if (sig.id < m_funcChecked.size() && !m_funcChecked[sig.id] && !sig.checking) {
+                checkFunction(sig.id, *m_hirMod);
+            }
+        }
         if (sig.isExternal) {
             for (ExternalParamMode m : sig.externalParamModes) {
                 if (m == ExternalParamMode::MutPtr) {
@@ -4448,22 +4484,23 @@ std::unique_ptr<HirExpr> TypeChecker::checkFuncRefExpr(const AstExpr& expr, Type
         std::string rootName = (dotPos == std::string::npos) ? qualPath : qualPath.substr(0, dotPos);
         bool shadowed = (lookupLocal(rootName) != nullptr || lookupGlobal(rootName) != nullptr);
         if (!shadowed) {
-            if (!expr.funcRefTypeArgs.empty() && m_genericTypes.count(qualPath)) {
+            const auto* gtmpl = lookupGenericTypeTemplate(qualPath, m_currentFile);
+            if (!expr.funcRefTypeArgs.empty() && gtmpl != nullptr) {
                 std::vector<TypeId> rArgs;
                 for (const auto& ta : expr.funcRefTypeArgs) {
                     rArgs.push_back(resolveTypeName(ta, m_currentFile));
                 }
                 qualTypeId = instantiateGenericType(qualPath, rArgs, expr.loc, m_currentFile);
             } else {
-                qualTypeId = lookupNamedType(qualPath);
-                if (qualTypeId == INVALID_TYPE_ID && m_genericTypes.count(qualPath) && hasFnExp) {
-                    const auto& gdecl = *m_genericTypes[qualPath].astDecl;
+                qualTypeId = lookupNamedType(qualPath, m_currentFile);
+                if (qualTypeId == INVALID_TYPE_ID && gtmpl != nullptr && gtmpl->astDecl != nullptr && hasFnExp) {
+                    const auto& gdecl = *gtmpl->astDecl;
                     if (gdecl.kind == AstTypeDeclKind::Enum) {
                         for (const auto& ev : gdecl.enumVariants) {
                             if (ev.name == mName) {
                                 std::vector<TypeId> inferred;
                                 AstTypeName selfRet;
-                                selfRet.name = qualPath;
+                                selfRet.name = gtmpl->name;
                                 for (const auto& tp : gdecl.typeParams) {
                                     AstTypeName argTn;
                                     argTn.name = tp.name;
@@ -5446,13 +5483,13 @@ std::unique_ptr<HirExpr> TypeChecker::checkCallExpr(const AstExpr& expr, TypeId 
             }
         }
 
-        // 顶层泛型类型构造器 / 自动 Boxed(v) / 泛型函数调用
-        if (m_genericTypes.count(name)) {
+        // 顶层泛型类型构造器 / 自动 Boxed(v)
+        if (lookupGenericTypeTemplate(name, m_currentFile) != nullptr) {
             if (auto gctor = tryResolveGenericTypeCtorCall(expr, name, argViews, expectedType)) {
                 return gctor;
             }
         }
-        if (name == "Boxed" && !m_typeByName.count("Boxed") && !m_genericTypes.count("Boxed") && argViews.size() == 1 && argViews[0].value != nullptr) {
+        if (name == "Boxed" && lookupNamedType("Boxed", m_currentFile) == INVALID_TYPE_ID && lookupGenericTypeTemplate("Boxed", m_currentFile) == nullptr && argViews.size() == 1 && argViews[0].value != nullptr) {
             TypeId elemT = INVALID_TYPE_ID;
             if (expr.callTypeArgs.size() == 1) {
                 elemT = resolveTypeName(expr.callTypeArgs[0], m_currentFile);
@@ -5481,11 +5518,6 @@ std::unique_ptr<HirExpr> TypeChecker::checkCallExpr(const AstExpr& expr, TypeId 
             err->loc = expr.loc;
             err->type = m_types.invalidType();
             return err;
-        }
-        if (m_genericFuncs.count(name) && (!expr.callTypeArgs.empty() || !m_funcOverloads.count(name))) {
-            if (auto gcall = tryResolveGenericFuncCall(expr, name, argViews, expectedType)) {
-                return gcall;
-            }
         }
 
         // 顶层函数调用（按当前文件命名空间 / import 优先级过滤候选）
@@ -5517,10 +5549,8 @@ std::unique_ptr<HirExpr> TypeChecker::checkCallExpr(const AstExpr& expr, TypeId 
             }
         }
         if (visibleCands.empty()) {
-            if (m_genericFuncs.count(lookupName)) {
-                if (auto gcall = tryResolveGenericFuncCall(expr, lookupName, argViews, expectedType)) {
-                    return gcall;
-                }
+            if (auto gcall = tryResolveGenericFuncCall(expr, name, argViews, expectedType)) {
+                return gcall;
             }
             if (!name.empty() && name != "<invalid>") {
                 diagError(m_currentFile, expr.loc, "unresolved function '" + name + "'");
@@ -5530,21 +5560,19 @@ std::unique_ptr<HirExpr> TypeChecker::checkCallExpr(const AstExpr& expr, TypeId 
         }
         uint32_t matchedId = INVALID_LIR_ID;
         std::vector<uint32_t> evalMap;
-        if (!expr.callTypeArgs.empty() && m_genericFuncs.count(lookupName)) {
-            if (auto gcall = tryResolveGenericFuncCall(expr, lookupName, argViews, expectedType)) {
+        if (!expr.callTypeArgs.empty()) {
+            if (auto gcall = tryResolveGenericFuncCall(expr, name, argViews, expectedType)) {
                 return gcall;
             }
         }
         size_t savedErrs = m_diag.items().size();
         if (matchOverload(visibleCands, argViews, nullptr, matchedId, evalMap, expr.loc, name) != 0) {
-            if (m_genericFuncs.count(lookupName)) {
-                m_diag.truncate(savedErrs);
-                if (auto gcall = tryResolveGenericFuncCall(expr, lookupName, argViews, expectedType)) {
-                    return gcall;
-                }
-                // 泛型也不匹配时恢复非泛型错误提示
-                (void)matchOverload(visibleCands, argViews, nullptr, matchedId, evalMap, expr.loc, name);
+            m_diag.truncate(savedErrs);
+            if (auto gcall = tryResolveGenericFuncCall(expr, name, argViews, expectedType)) {
+                return gcall;
             }
+            // 泛型也不匹配时恢复非泛型错误提示
+            (void)matchOverload(visibleCands, argViews, nullptr, matchedId, evalMap, expr.loc, name);
             out->type = m_types.invalidType();
             return out;
         }
@@ -5668,8 +5696,8 @@ std::unique_ptr<HirExpr> TypeChecker::checkCallExpr(const AstExpr& expr, TypeId 
                 if (lastDot != std::string::npos) {
                     std::string enumPath = qualPath.substr(0, lastDot);
                     std::string varName = qualPath.substr(lastDot + 1);
-                    TypeId enumTid = lookupNamedType(enumPath);
-                    if (enumTid == INVALID_TYPE_ID && m_genericTypes.count(enumPath)) {
+                    TypeId enumTid = lookupNamedType(enumPath, m_currentFile);
+                    if (enumTid == INVALID_TYPE_ID && lookupGenericTypeTemplate(enumPath, m_currentFile) != nullptr) {
                         auto argViews = buildCallArgViews(expr.callArgs, expr.trailingLambda.get(), varName);
                         if (auto gev = tryResolveGenericEnumVariantCall(expr, enumPath, varName, argViews, expectedType)) {
                             return gev;
@@ -6267,11 +6295,9 @@ std::unique_ptr<HirExpr> TypeChecker::checkCallOnMemberExpr(const AstExpr& expr,
         }
     }
 
-    // 泛型顶层扩展函数调用（如 x.also { ... } / x.let { ... }）
-    if (m_genericExtFuncs.count(mName)) {
-        if (auto gext = tryResolveGenericExtCall(expr, recv, mName, argViews, rawRecvAst, expectedType)) {
-            return gext;
-        }
+    // 泛型顶层扩展函数调用（如 x.also { ... } / x.let { ... }，支持 import as 别名）
+    if (auto gext = tryResolveGenericExtCall(expr, recv, mName, argViews, rawRecvAst, expectedType)) {
+        return gext;
     }
 
     // 支持接收者函数值以成员语法调用：scope.fn(args...) -> fn(scope, args...)
@@ -7660,14 +7686,34 @@ std::unique_ptr<HirExpr> TypeChecker::checkExpr(const AstExpr& expr, TypeId expe
                 call->callArgs.push_back(HirCallArgInit{static_cast<uint32_t>(pOff), coerceExprToType(std::move(out->rhs), pt, expr.rhs->loc, nullptr)});
                 return call;
             }
-            // 查找泛型顶层扩展 infix fun（如 `infix fun <A, B> A.to(that: B): Pair<A, B>`）
-            if (m_genericExtFuncs.count(expr.infixName)) {
-                bool hasGenericInfix = false;
-                for (const auto& gt : m_genericExtFuncs[expr.infixName]) {
-                    if (gt.astDecl != nullptr && gt.astDecl->isInfix && gt.astDecl->params.size() == 1u) {
-                        hasGenericInfix = true;
-                        break;
+            // 查找泛型顶层扩展 infix fun（如 `infix fun <A, B> A.to(that: B): Pair<A, B>`，按当前文件可见性过滤）
+            {
+                const FileScope* curFs = currentFileScope();
+                std::string lookupName = expr.infixName;
+                if (curFs != nullptr) {
+                    auto exIt = curFs->exactImports.find(expr.infixName);
+                    if (exIt != curFs->exactImports.end()) {
+                        lookupName = exIt->second.second;
                     }
+                }
+                bool hasGenericInfix = false;
+                auto checkKey = [&](const std::string& key) {
+                    auto git = m_genericExtFuncs.find(key);
+                    if (git == m_genericExtFuncs.end()) {
+                        return;
+                    }
+                    for (const auto& gt : git->second) {
+                        if (gt.astDecl != nullptr && gt.astDecl->isInfix && gt.astDecl->params.size() == 1u) {
+                            if (matchSymbolInCurrentFile(gt.astDecl->name, gt.ownerModule, gt.ownerNamespace, gt.ownerFileId, gt.astDecl->visibility, gt.isPublishedApi, expr.infixName) > 0) {
+                                hasGenericInfix = true;
+                                break;
+                            }
+                        }
+                    }
+                };
+                checkKey(lookupName);
+                if (!hasGenericInfix && lookupName != expr.infixName) {
+                    checkKey(expr.infixName);
                 }
                 if (hasGenericInfix) {
                     AstExpr synthCall;

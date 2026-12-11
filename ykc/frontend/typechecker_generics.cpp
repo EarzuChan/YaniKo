@@ -118,39 +118,40 @@ void TypeChecker::analyzeGenericRuntimeTypeUsage() {
         std::string calleeName;
         std::vector<std::string> forwardedParams;
     };
-    std::unordered_map<std::string, std::vector<CallEdge>> typeCallEdges;
+    std::unordered_map<const AstTypeDecl*, std::vector<CallEdge>> typeCallEdges;
     for (auto& kv : m_genericTypes) {
-        auto& tmpl = kv.second;
-        const auto& decl = *tmpl.astDecl;
-        tmpl.paramNeedsRuntimeType.assign(decl.typeParams.size(), false);
-        std::unordered_set<std::string> pset;
-        for (const auto& tp : decl.typeParams) {
-            pset.insert(tp.name);
-        }
-        std::unordered_set<std::string> directUsed;
-        std::vector<std::pair<std::string, std::vector<std::string>>> calls;
-        for (const auto& ib : decl.initBlocks) {
-            scanExprRuntimeTypeParams(ib.get(), pset, directUsed, calls);
-        }
-        for (const auto& bf : decl.bodyFields) {
-            scanExprRuntimeTypeParams(bf.initExpr.get(), pset, directUsed, calls);
-            if (bf.getter.present) {
-                scanExprRuntimeTypeParams(bf.getter.body.get(), pset, directUsed, calls);
+        for (auto& tmpl : kv.second) {
+            const auto& decl = *tmpl.astDecl;
+            tmpl.paramNeedsRuntimeType.assign(decl.typeParams.size(), false);
+            std::unordered_set<std::string> pset;
+            for (const auto& tp : decl.typeParams) {
+                pset.insert(tp.name);
             }
-            if (bf.setter.present) {
-                scanExprRuntimeTypeParams(bf.setter.body.get(), pset, directUsed, calls);
+            std::unordered_set<std::string> directUsed;
+            std::vector<std::pair<std::string, std::vector<std::string>>> calls;
+            for (const auto& ib : decl.initBlocks) {
+                scanExprRuntimeTypeParams(ib.get(), pset, directUsed, calls);
             }
-        }
-        for (const auto& m : decl.methods) {
-            scanExprRuntimeTypeParams(m.body.get(), pset, directUsed, calls);
-        }
-        for (size_t i = 0; i < decl.typeParams.size(); ++i) {
-            if (directUsed.count(decl.typeParams[i].name)) {
-                tmpl.paramNeedsRuntimeType[i] = true;
+            for (const auto& bf : decl.bodyFields) {
+                scanExprRuntimeTypeParams(bf.initExpr.get(), pset, directUsed, calls);
+                if (bf.getter.present) {
+                    scanExprRuntimeTypeParams(bf.getter.body.get(), pset, directUsed, calls);
+                }
+                if (bf.setter.present) {
+                    scanExprRuntimeTypeParams(bf.setter.body.get(), pset, directUsed, calls);
+                }
             }
-        }
-        for (auto& c : calls) {
-            typeCallEdges[kv.first].push_back(CallEdge{std::move(c.first), std::move(c.second)});
+            for (const auto& m : decl.methods) {
+                scanExprRuntimeTypeParams(m.body.get(), pset, directUsed, calls);
+            }
+            for (size_t i = 0; i < decl.typeParams.size(); ++i) {
+                if (directUsed.count(decl.typeParams[i].name)) {
+                    tmpl.paramNeedsRuntimeType[i] = true;
+                }
+            }
+            for (auto& c : calls) {
+                typeCallEdges[tmpl.astDecl].push_back(CallEdge{std::move(c.first), std::move(c.second)});
+            }
         }
     }
 
@@ -209,15 +210,16 @@ void TypeChecker::analyzeGenericRuntimeTypeUsage() {
         }
         auto tit = m_genericTypes.find(calleeName);
         if (tit != m_genericTypes.end()) {
-            const auto& gt = tit->second;
-            if (explicitPos) {
-                if (argIdx < gt.paramNeedsRuntimeType.size() && gt.paramNeedsRuntimeType[argIdx]) {
-                    return true;
-                }
-            } else {
-                for (bool b : gt.paramNeedsRuntimeType) {
-                    if (b) {
+            for (const auto& gt : tit->second) {
+                if (explicitPos) {
+                    if (argIdx < gt.paramNeedsRuntimeType.size() && gt.paramNeedsRuntimeType[argIdx]) {
                         return true;
+                    }
+                } else {
+                    for (bool b : gt.paramNeedsRuntimeType) {
+                        if (b) {
+                            return true;
+                        }
                     }
                 }
             }
@@ -263,7 +265,9 @@ void TypeChecker::analyzeGenericRuntimeTypeUsage() {
             }
         }
         for (auto& kv : m_genericTypes) {
-            propagateForList(kv.second.astDecl->typeParams, kv.second.paramNeedsRuntimeType, typeCallEdges[kv.first]);
+            for (auto& tmpl : kv.second) {
+                propagateForList(tmpl.astDecl->typeParams, tmpl.paramNeedsRuntimeType, typeCallEdges[tmpl.astDecl]);
+            }
         }
     }
 }
@@ -456,12 +460,13 @@ TypeId TypeChecker::resolveSharedRefTypeParamBinding(const std::string& tpName, 
 }
 
 TypeId TypeChecker::resolveGenericTypeAlias(const std::string& name, const std::vector<AstTypeName>& rawTypeArgs, const SourceLoc& useLoc, const std::string& file) {
-    auto it = m_typeAliases.find(name);
-    if (it == m_typeAliases.end() || it->second.decl == nullptr) {
+    TypeAliasInfo* tai = lookupTypeAliasInfo(name, file);
+    if (tai == nullptr || tai->decl == nullptr) {
         return INVALID_TYPE_ID;
     }
-    auto& info = it->second;
+    auto& info = *tai;
     const auto& decl = *info.decl;
+    checkPrivateDepLeak(info.ownerModule, decl.name, useLoc, file);
     if (decl.typeParams.size() != rawTypeArgs.size()) {
         diagError(file, useLoc, "typealias '" + name + "' expects " + std::to_string(decl.typeParams.size()) + " type argument(s), got " + std::to_string(rawTypeArgs.size()));
         return INVALID_TYPE_ID;
@@ -495,23 +500,29 @@ TypeId TypeChecker::resolveGenericTypeAlias(const std::string& name, const std::
 }
 
 TypeId TypeChecker::instantiateGenericType(const std::string& baseName, const std::vector<TypeId>& rawArgs, const SourceLoc& loc, const std::string& file) {
-    auto it = m_genericTypes.find(baseName);
-    if (it == m_genericTypes.end() || it->second.astDecl == nullptr) {
+    const GenericTypeTemplate* tmplPtr = lookupGenericTypeTemplate(baseName, file);
+    if (tmplPtr == nullptr || tmplPtr->astDecl == nullptr) {
         return INVALID_TYPE_ID;
     }
-    const GenericTypeTemplate& tmpl = it->second;
+    const GenericTypeTemplate& tmpl = *tmplPtr;
     const AstTypeDecl& decl = *tmpl.astDecl;
-    checkPrivateDepLeak(tmpl.ownerModule, tmpl.name, loc, file);
+    const std::string& realName = tmpl.name;
+    checkPrivateDepLeak(tmpl.ownerModule, realName, loc, file);
     if (tmpl.isDep && tmpl.ownerModule != m_moduleName) {
         std::string ns = tmpl.ownerNamespace.empty() ? tmpl.ownerModule : tmpl.ownerNamespace;
-        recordImportedBodyContract(tmpl.ownerModule, "gtype:" + ns + "::" + tmpl.name, decl.bodyTokenHash);
+        recordImportedBodyContract(tmpl.ownerModule, "gtype:" + ns + "::" + realName, decl.bodyTokenHash);
     }
     if (!checkTypeParamConstraints(decl.typeParams, decl.whereConstraints, rawArgs, loc, file)) {
         return INVALID_TYPE_ID;
     }
 
+    std::string manglePrefix = tmpl.ownerNamespace.empty() ? realName : (tmpl.ownerNamespace + "." + realName);
+    if (decl.visibility == AstVisibility::Private) {
+        manglePrefix += "$f" + std::to_string(tmpl.ownerFileId);
+    }
+
     auto buildKey = [&](const std::vector<TypeId>& args) {
-        std::string k = baseName + "<";
+        std::string k = manglePrefix + "<";
         for (size_t i = 0; i < args.size(); ++i) {
             if (i > 0) {
                 k += ",";
@@ -548,10 +559,10 @@ TypeId TypeChecker::instantiateGenericType(const std::string& baseName, const st
             hasValueOrSpecializedArg = true;
         }
     }
-    (void)hasValueOrSpecializedArg;
+    const bool canonIsExternalShared = tmpl.isDep && !tmpl.ownerModule.empty() && tmpl.ownerModule != m_moduleName && !hasValueOrSpecializedArg && canPreMaterializeSharedGeneric(tmpl);
 
     auto formatDisplayName = [&](const std::vector<TypeId>& args) {
-        std::string s = baseName + "<";
+        std::string s = realName + "<";
         for (size_t i = 0; i < args.size(); ++i) {
             if (i > 0) {
                 s += ", ";
@@ -562,7 +573,7 @@ TypeId TypeChecker::instantiateGenericType(const std::string& baseName, const st
         return s;
     };
     auto formatRuntimeName = [&]() {
-        std::string s = baseName + "<";
+        std::string s = realName + "<";
         for (size_t i = 0; i < canonArgs.size(); ++i) {
             if (i > 0) {
                 s += ", ";
@@ -573,7 +584,7 @@ TypeId TypeChecker::instantiateGenericType(const std::string& baseName, const st
         return s;
     };
     auto formatMangleName = [&](const std::vector<TypeId>& args) {
-        std::string s = baseName + "$";
+        std::string s = manglePrefix + "$";
         for (size_t i = 0; i < args.size(); ++i) {
             if (i > 0) {
                 s += "_";
@@ -600,9 +611,13 @@ TypeId TypeChecker::instantiateGenericType(const std::string& baseName, const st
             im.astDecl = &decl;
             im.sourceFile = tmpl.sourceFile;
             im.visibility = decl.visibility;
-            im.isPublishedApi = hasPublishedApiAnnotation(decl.annotations, decl.visibility, tmpl.sourceFile);
+            im.isPublishedApi = tmpl.isPublishedApi;
             im.isSealed = decl.isSealed;
             im.isFunInterface = decl.isFunInterface;
+            im.ownerModule = tmpl.ownerModule;
+            im.ownerNamespace = tmpl.ownerNamespace;
+            im.ownerFileId = tmpl.ownerFileId;
+            im.isDep = canonIsExternalShared;
             m_interfaces.emplace(canonTid, std::move(im));
             m_ifaceOrder.push_back(canonTid);
         } else {
@@ -627,10 +642,14 @@ TypeId TypeChecker::instantiateGenericType(const std::string& baseName, const st
             meta.sourceFile = tmpl.sourceFile;
             meta.declKind = decl.kind;
             meta.visibility = decl.visibility;
-            meta.isPublishedApi = hasPublishedApiAnnotation(decl.annotations, decl.visibility, tmpl.sourceFile);
+            meta.isPublishedApi = tmpl.isPublishedApi;
             meta.isData = decl.isData;
             meta.hasPrimaryCtor = decl.hasPrimaryCtor;
             meta.isEnum = (decl.kind == AstTypeDeclKind::Enum);
+            meta.ownerModule = tmpl.ownerModule;
+            meta.ownerNamespace = tmpl.ownerNamespace;
+            meta.ownerFileId = tmpl.ownerFileId;
+            meta.isDep = canonIsExternalShared;
             for (size_t i = 0; i < decl.typeParams.size(); ++i) {
                 meta.typeParamBindings[decl.typeParams[i].name] = canonArgs[i];
             }
@@ -638,7 +657,7 @@ TypeId TypeChecker::instantiateGenericType(const std::string& baseName, const st
             m_typeOrder.push_back(canonTid);
         }
 
-        m_types.setGenericMetadata(canonTid, baseName, canonRuntime, canonArgs, argIsShared);
+        m_types.setGenericMetadata(canonTid, realName, canonRuntime, canonArgs, argIsShared);
         // 立刻写入缓存，防止自引用（如 class Node<T>(val next: Node<T>?)）无限递归
         m_genericTypeInstCache[canonKey] = canonTid;
 
@@ -665,8 +684,55 @@ TypeId TypeChecker::instantiateGenericType(const std::string& baseName, const st
                 registerTypeMembers(canonTid, *m_hirMod);
                 synthesizeTypeSpecialMembers(m_structs[canonTid], *m_hirMod);
                 resolveOneTypeDelegatedProperties(canonTid, true, *m_hirMod);
-                validateTypeInterfaceOverrides(m_structs[canonTid], *m_hirMod);
-                m_pendingGenericTypeBodies.push_back(PendingGenericTypeBody{canonTid, scope.bindings});
+                if (!canonIsExternalShared) {
+                    validateTypeInterfaceOverrides(m_structs[canonTid], *m_hirMod);
+                    m_pendingGenericTypeBodies.push_back(PendingGenericTypeBody{canonTid, scope.bindings});
+                } else {
+                    auto& cmeta = m_structs[canonTid];
+                    for (TypeId iid : m_types.get(canonTid).implementedInterfaces) {
+                        const auto& iim = m_interfaces[iid];
+                        for (const auto& sl : iim.slots) {
+                            if (!sl.hasDefault || sl.defaultFuncId == INVALID_LIR_ID) {
+                                continue;
+                            }
+                            if (sl.kind == InterfaceSlotSpec::Kind::Method) {
+                                auto& ovs = cmeta.methodOverloads[sl.name];
+                                bool exists = false;
+                                for (uint32_t efid : ovs) {
+                                    if (m_funcSigs[efid].paramTypes.size() == 1u + sl.paramTypes.size()) {
+                                        exists = true;
+                                        break;
+                                    }
+                                }
+                                if (!exists) {
+                                    ovs.push_back(sl.defaultFuncId);
+                                }
+                            } else if (sl.kind == InterfaceSlotSpec::Kind::PropGet && cmeta.props.find(sl.name) == cmeta.props.end()) {
+                                uint32_t setFn = INVALID_LIR_ID;
+                                for (const auto& sl2 : iim.slots) {
+                                    if (sl2.kind == InterfaceSlotSpec::Kind::PropSet && sl2.name == sl.name && sl2.hasDefault) {
+                                        setFn = sl2.defaultFuncId;
+                                        break;
+                                    }
+                                }
+                                PropMeta pm;
+                                pm.name = sl.name;
+                                pm.loc = decl.loc;
+                                pm.visibility = AstVisibility::Public;
+                                pm.setterVisibility = AstVisibility::Public;
+                                pm.isVal = (setFn == INVALID_LIR_ID);
+                                pm.hasBackingField = false;
+                                pm.type = sl.returnType;
+                                pm.hasCustomGetter = true;
+                                pm.hasCustomSetter = !pm.isVal;
+                                pm.getterFuncId = sl.defaultFuncId;
+                                pm.setterFuncId = setFn;
+                                cmeta.props.emplace(sl.name, std::move(pm));
+                                cmeta.propOrder.push_back(sl.name);
+                            }
+                        }
+                    }
+                }
             }
         }
         m_typeParamStack.pop_back();
@@ -679,7 +745,7 @@ TypeId TypeChecker::instantiateGenericType(const std::string& baseName, const st
 
     // 2. 存在被共享的引用类型实参：创建逻辑视图类型（共享 canonTid 的物理布局、YkTypeDesc、TypeId 和方法代码）
     std::string viewDisplay = formatDisplayName(rawArgs);
-    TypeId viewTid = m_types.createSharedGenericView(canonTid, viewDisplay, baseName, rawArgs, argIsShared);
+    TypeId viewTid = m_types.createSharedGenericView(canonTid, viewDisplay, realName, rawArgs, argIsShared);
     m_genericTypeInstCache[displayKey] = viewTid;
 
     GenericTypeArgScope viewScope;
@@ -951,7 +1017,14 @@ void TypeChecker::unifyTypeName(const AstTypeName& pattern, TypeId concrete, con
             return;
         }
         auto tryMatchGenericInfo = [&](const TypeInfo& ti) -> bool {
-            if (ti.genericBaseName == pattern.name && ti.genericDisplayArgs.size() == pattern.typeArgs.size()) {
+            bool nameMatches = (ti.genericBaseName == pattern.name);
+            if (!nameMatches) {
+                const auto* pgt = lookupGenericTypeTemplate(pattern.name);
+                if (pgt != nullptr && pgt->name == ti.genericBaseName) {
+                    nameMatches = true;
+                }
+            }
+            if (nameMatches && ti.genericDisplayArgs.size() == pattern.typeArgs.size()) {
                 for (size_t i = 0; i < pattern.typeArgs.size(); ++i) {
                     unifyTypeName(pattern.typeArgs[i], ti.genericDisplayArgs[i], paramSet, inferred);
                 }
@@ -1057,7 +1130,8 @@ uint32_t TypeChecker::instantiateGenericFunc(const GenericFuncTemplate& tmpl, si
         }
     }
 
-    std::string cacheKey = std::to_string(tmplId) + "<";
+    (void)tmplId;
+    std::string cacheKey = std::to_string(reinterpret_cast<uintptr_t>(tmpl.astDecl)) + "<";
     for (size_t i = 0; i < canonArgs.size(); ++i) {
         if (i > 0) {
             cacheKey += ",";
@@ -1122,13 +1196,17 @@ uint32_t TypeChecker::instantiateGenericFunc(const GenericFuncTemplate& tmpl, si
     sig.isOperator = f.isOperator;
     sig.isInfix = f.isInfix;
     sig.isInline = f.isInline;
-    sig.isPublishedApi = hasPublishedApiAnnotation(f.annotations, f.visibility, tmpl.sourceFile);
+    sig.isPublishedApi = tmpl.isPublishedApi;
     sig.loc = f.loc;
     sig.astDecl = &f;
+    sig.ownerModule = tmpl.ownerModule;
+    sig.ownerNamespace = tmpl.ownerNamespace;
+    sig.ownerFileId = tmpl.ownerFileId;
 
     HirFunction hf;
     hf.loc = f.loc;
     hf.sourceFile = tmpl.sourceFile;
+    hf.ownerNamespace = tmpl.ownerNamespace;
     hf.name = instName;
     hf.isInline = f.isInline;
     hf.isPublishedApi = sig.isPublishedApi;
@@ -1246,8 +1324,40 @@ std::unique_ptr<HirExpr> TypeChecker::wrapUncheckedRefCastIfNeeded(std::unique_p
 }
 
 std::unique_ptr<HirExpr> TypeChecker::tryResolveGenericFuncCall(const AstExpr& expr, const std::string& name, const std::vector<AstCallArgView>& argViews, TypeId expectedType) {
-    auto it = m_genericFuncs.find(name);
-    if (it == m_genericFuncs.end() || it->second.empty()) {
+    const FileScope* curFs = currentFileScope();
+    std::string lookupName = name;
+    if (curFs != nullptr) {
+        auto exIt = curFs->exactImports.find(name);
+        if (exIt != curFs->exactImports.end()) {
+            lookupName = exIt->second.second;
+        }
+    }
+    std::vector<const GenericFuncTemplate*> cands;
+    int bestPrio = 0;
+    auto collectKey = [&](const std::string& key) {
+        auto it = m_genericFuncs.find(key);
+        if (it == m_genericFuncs.end()) {
+            return;
+        }
+        for (const auto& tmpl : it->second) {
+            if (tmpl.astDecl == nullptr) {
+                continue;
+            }
+            int prio = matchSymbolInCurrentFile(tmpl.astDecl->name, tmpl.ownerModule, tmpl.ownerNamespace, tmpl.ownerFileId, tmpl.astDecl->visibility, tmpl.isPublishedApi, name);
+            if (prio > bestPrio) {
+                bestPrio = prio;
+                cands.clear();
+                cands.push_back(&tmpl);
+            } else if (prio > 0 && prio == bestPrio) {
+                cands.push_back(&tmpl);
+            }
+        }
+    };
+    collectKey(lookupName);
+    if (lookupName != name) {
+        collectKey(name);
+    }
+    if (cands.empty()) {
         return nullptr;
     }
     std::vector<TypeId> explicitArgs;
@@ -1278,8 +1388,8 @@ std::unique_ptr<HirExpr> TypeChecker::tryResolveGenericFuncCall(const AstExpr& e
         }
     }
 
-    for (size_t ti = 0; ti < it->second.size(); ++ti) {
-        const auto& tmpl = it->second[ti];
+    for (size_t ti = 0; ti < cands.size(); ++ti) {
+        const auto& tmpl = *cands[ti];
         const auto& f = *tmpl.astDecl;
         int32_t varargIdx = -1;
         for (size_t pi = 0; pi < f.params.size(); ++pi) {
@@ -1305,9 +1415,21 @@ std::unique_ptr<HirExpr> TypeChecker::tryResolveGenericFuncCall(const AstExpr& e
                 }
                 if (argViews[ai].isSpread) {
                     const TypeInfo& ati = m_types.get(at);
+                    if (ati.kind == TypeKind::InlineArray) {
+                        inferArgTypes[static_cast<size_t>(varargIdx)] = ati.elemType;
+                        break;
+                    }
                     if (!ati.genericDisplayArgs.empty()) {
                         inferArgTypes[static_cast<size_t>(varargIdx)] = ati.genericDisplayArgs[0];
                         break;
+                    }
+                    auto iterOp = lookupOperatorMethod(at, "iterator", {}, false);
+                    if (iterOp.found && m_types.isValid(iterOp.returnType)) {
+                        auto nextOp = lookupOperatorMethod(iterOp.returnType, "next", {}, true);
+                        if (nextOp.found && m_types.isValid(nextOp.returnType)) {
+                            inferArgTypes[static_cast<size_t>(varargIdx)] = nextOp.returnType;
+                            break;
+                        }
                     }
                 } else {
                     inferArgTypes[static_cast<size_t>(varargIdx)] = at;
@@ -1318,7 +1440,7 @@ std::unique_ptr<HirExpr> TypeChecker::tryResolveGenericFuncCall(const AstExpr& e
         std::vector<TypeId> inferred;
         const AstTypeName* retAst = f.hasReturnType ? &f.returnType : nullptr;
         if (!tryInferGenericArgs(f.typeParams, nullptr, INVALID_TYPE_ID, f.params, inferArgTypes, retAst, expectedType, explicitArgs, inferred)) {
-            if (it->second.size() == 1) {
+            if (cands.size() == 1) {
                 bool replayedArgErr = false;
                 for (size_t ai = 0; ai < argViews.size(); ++ai) {
                     if (preArgHadErr[ai] && argViews[ai].value) {
@@ -1339,7 +1461,7 @@ std::unique_ptr<HirExpr> TypeChecker::tryResolveGenericFuncCall(const AstExpr& e
         bool usedSharing = false;
         TypeId logicalRet = INVALID_TYPE_ID;
         std::vector<TypeId> logicalParams;
-        uint32_t fid = instantiateGenericFunc(tmpl, ti + 100000u + std::hash<std::string>{}(name) % 100000u, inferred, expr.loc, usedSharing, logicalRet, logicalParams);
+        uint32_t fid = instantiateGenericFunc(tmpl, ti, inferred, expr.loc, usedSharing, logicalRet, logicalParams);
         if (fid == INVALID_LIR_ID) {
             auto err = std::make_unique<HirExpr>();
             err->loc = expr.loc;
@@ -1384,10 +1506,42 @@ std::unique_ptr<HirExpr> TypeChecker::tryResolveGenericFuncCall(const AstExpr& e
 }
 
 std::unique_ptr<HirExpr> TypeChecker::tryResolveGenericExtCall(const AstExpr& expr, std::unique_ptr<HirExpr>& recv, const std::string& mName, const std::vector<AstCallArgView>& argViews, const AstExpr* rawRecvAst, TypeId expectedType) {
-    auto it = m_genericExtFuncs.find(mName);
-    if (it == m_genericExtFuncs.end() || it->second.empty() || !recv || !m_types.isValid(recv->type)) {
+    if (!recv || !m_types.isValid(recv->type)) {
         return nullptr;
     }
+    const FileScope* curFs = currentFileScope();
+    std::string lookupName = mName;
+    if (curFs != nullptr) {
+        auto exIt = curFs->exactImports.find(mName);
+        if (exIt != curFs->exactImports.end()) {
+            lookupName = exIt->second.second;
+        }
+    }
+    std::vector<std::pair<int, const GenericFuncTemplate*>> cands;
+    auto collectKey = [&](const std::string& key) {
+        auto it = m_genericExtFuncs.find(key);
+        if (it == m_genericExtFuncs.end()) {
+            return;
+        }
+        for (const auto& tmpl : it->second) {
+            if (tmpl.astDecl == nullptr) {
+                continue;
+            }
+            int prio = matchSymbolInCurrentFile(tmpl.astDecl->name, tmpl.ownerModule, tmpl.ownerNamespace, tmpl.ownerFileId, tmpl.astDecl->visibility, tmpl.isPublishedApi, mName);
+            if (prio > 0) {
+                cands.push_back({prio, &tmpl});
+            }
+        }
+    };
+    collectKey(lookupName);
+    if (lookupName != mName) {
+        collectKey(mName);
+    }
+    if (cands.empty()) {
+        return nullptr;
+    }
+    std::stable_sort(cands.begin(), cands.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+
     std::vector<TypeId> explicitArgs;
     for (const auto& ta : expr.callTypeArgs) {
         TypeId tid = resolveTypeName(ta, m_currentFile);
@@ -1413,8 +1567,8 @@ std::unique_ptr<HirExpr> TypeChecker::tryResolveGenericExtCall(const AstExpr& ex
         }
     }
 
-    for (size_t ti = 0; ti < it->second.size(); ++ti) {
-        const auto& tmpl = it->second[ti];
+    for (size_t ti = 0; ti < cands.size(); ++ti) {
+        const auto& tmpl = *cands[ti].second;
         const auto& f = *tmpl.astDecl;
         if (argViews.size() > f.params.size()) {
             continue;
@@ -1481,7 +1635,7 @@ std::unique_ptr<HirExpr> TypeChecker::tryResolveGenericExtCall(const AstExpr& ex
         bool usedSharing = false;
         TypeId logicalRet = INVALID_TYPE_ID;
         std::vector<TypeId> logicalParams;
-        uint32_t fid = instantiateGenericFunc(tmpl, ti + 500000u + std::hash<std::string>{}(mName) % 100000u, inferred, expr.loc, usedSharing, logicalRet, logicalParams);
+        uint32_t fid = instantiateGenericFunc(tmpl, ti, inferred, expr.loc, usedSharing, logicalRet, logicalParams);
         if (fid == INVALID_LIR_ID) {
             auto err = std::make_unique<HirExpr>();
             err->loc = expr.loc;
@@ -1531,11 +1685,11 @@ std::unique_ptr<HirExpr> TypeChecker::tryResolveGenericExtCall(const AstExpr& ex
 }
 
 std::unique_ptr<HirExpr> TypeChecker::tryResolveGenericTypeCtorCall(const AstExpr& expr, const std::string& typeName, const std::vector<AstCallArgView>& argViews, TypeId expectedType) {
-    auto it = m_genericTypes.find(typeName);
-    if (it == m_genericTypes.end() || it->second.astDecl == nullptr) {
+    const auto* tmpl = lookupGenericTypeTemplate(typeName, m_currentFile);
+    if (tmpl == nullptr || tmpl->astDecl == nullptr) {
         return nullptr;
     }
-    const auto& decl = *it->second.astDecl;
+    const auto& decl = *tmpl->astDecl;
     if (decl.kind != AstTypeDeclKind::Class && decl.kind != AstTypeDeclKind::Struct) {
         return nullptr;
     }
@@ -1569,7 +1723,7 @@ std::unique_ptr<HirExpr> TypeChecker::tryResolveGenericTypeCtorCall(const AstExp
         }
         // 也可从 expectedType 推导（如 val h: Holder<String?> = Holder(null)）
         AstTypeName selfRet;
-        selfRet.name = typeName;
+        selfRet.name = tmpl->name;
         for (const auto& tp : decl.typeParams) {
             AstTypeName argTn;
             argTn.name = tp.name;
@@ -1592,6 +1746,7 @@ std::unique_ptr<HirExpr> TypeChecker::tryResolveGenericTypeCtorCall(const AstExp
         return err;
     }
     const auto& meta = m_structs[instTid];
+    checkPublicInlineAccess(meta.visibility, meta.isPublishedApi, m_types.nameOf(instTid), expr.loc);
     uint32_t ctorId = meta.primaryCtorFuncId;
     if (ctorId == INVALID_LIR_ID) {
         diagError(m_currentFile, expr.loc, "type '" + m_types.nameOf(instTid) + "' has no primary constructor");
@@ -1615,11 +1770,11 @@ std::unique_ptr<HirExpr> TypeChecker::tryResolveGenericTypeCtorCall(const AstExp
 }
 
 std::unique_ptr<HirExpr> TypeChecker::tryResolveGenericEnumVariantCall(const AstExpr& expr, const std::string& enumName, const std::string& varName, const std::vector<AstCallArgView>& argViews, TypeId expectedType) {
-    auto it = m_genericTypes.find(enumName);
-    if (it == m_genericTypes.end() || it->second.astDecl == nullptr || it->second.astDecl->kind != AstTypeDeclKind::Enum) {
+    const auto* tmpl = lookupGenericTypeTemplate(enumName, m_currentFile);
+    if (tmpl == nullptr || tmpl->astDecl == nullptr || tmpl->astDecl->kind != AstTypeDeclKind::Enum) {
         return nullptr;
     }
-    const auto& decl = *it->second.astDecl;
+    const auto& decl = *tmpl->astDecl;
     const AstEnumVariantDecl* targetVar = nullptr;
     uint32_t varIdx = 0;
     for (size_t vi = 0; vi < decl.enumVariants.size(); ++vi) {
@@ -1662,7 +1817,7 @@ std::unique_ptr<HirExpr> TypeChecker::tryResolveGenericEnumVariantCall(const Ast
             }
         }
         AstTypeName selfRet;
-        selfRet.name = enumName;
+        selfRet.name = tmpl->name;
         for (const auto& tp : decl.typeParams) {
             AstTypeName argTn;
             argTn.name = tp.name;
@@ -1785,8 +1940,8 @@ bool TypeChecker::extractResultTypes(TypeId tid, TypeId& outOkType, TypeId& outE
 }
 
 TypeId TypeChecker::ensureBoxedClass(TypeId valueType, const SourceLoc& loc) {
-    // 1. 若当前模块（或未来 std）定义了泛型 class Boxed<T : AnyValue>，优先使用之
-    if (m_genericTypes.count("Boxed")) {
+    // 1. 若当前模块（或 std）定义了泛型 class Boxed<T : AnyValue>，优先使用之
+    if (lookupGenericTypeTemplate("Boxed", m_currentFile) != nullptr) {
         return instantiateGenericType("Boxed", {valueType}, loc, m_currentFile);
     }
     // 2. 否则按需自动合成标准 Boxed<T> 引用类（用于二期独立测试与 toAny()）

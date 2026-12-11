@@ -57,8 +57,8 @@ bool TypeChecker::isModuleApiDep(const std::string& modName) const {
     return it != m_depIsApi.end() && it->second;
 }
 
-int TypeChecker::matchSymbolInCurrentFile(const std::string& symName, const std::string& ownerModule, const std::string& ownerNs, uint32_t ownerFileId, AstVisibility vis, bool isPublishedApi, const std::string& queryName) const {
-    const FileScope* cur = currentFileScope();
+int TypeChecker::matchSymbolInFileScope(const FileScope* cur, const std::string& symName, const std::string& ownerModule, const std::string& ownerNs, uint32_t ownerFileId, AstVisibility vis, bool isPublishedApi,
+                                        const std::string& queryName) const {
     std::string effectiveOwnerMod = ownerModule.empty() ? m_moduleName : ownerModule;
     std::string effectiveOwnerNs = ownerNs.empty() ? effectiveOwnerMod : ownerNs;
 
@@ -115,6 +115,158 @@ int TypeChecker::matchSymbolInCurrentFile(const std::string& symName, const std:
     }
 
     return 0;
+}
+
+int TypeChecker::matchSymbolInCurrentFile(const std::string& symName, const std::string& ownerModule, const std::string& ownerNs, uint32_t ownerFileId, AstVisibility vis, bool isPublishedApi, const std::string& queryName) const {
+    return matchSymbolInFileScope(currentFileScope(), symName, ownerModule, ownerNs, ownerFileId, vis, isPublishedApi, queryName);
+}
+
+const TypeChecker::TypeAliasInfo* TypeChecker::lookupTypeAliasInfo(const std::string& queryName, const std::string& file) const {
+    if (queryName.empty()) {
+        return nullptr;
+    }
+    const FileScope* fs = file.empty() ? currentFileScope() : fileScopeByPath(file);
+    if (fs == nullptr) {
+        fs = currentFileScope();
+    }
+    const TypeAliasInfo* best = nullptr;
+    int bestPrio = 0;
+    auto scanKey = [&](const std::string& key) {
+        auto it = m_typeAliases.find(key);
+        if (it == m_typeAliases.end()) {
+            return;
+        }
+        for (const auto& info : it->second) {
+            if (info.decl == nullptr) {
+                continue;
+            }
+            int prio = matchSymbolInFileScope(fs, info.decl->name, info.ownerModule, info.ownerNamespace, info.ownerFileId, info.decl->visibility, info.isPublishedApi, queryName);
+            if (prio > bestPrio) {
+                bestPrio = prio;
+                best = &info;
+            }
+        }
+    };
+    scanKey(queryName);
+    if (fs != nullptr) {
+        auto exIt = fs->exactImports.find(queryName);
+        if (exIt != fs->exactImports.end() && exIt->second.second != queryName) {
+            scanKey(exIt->second.second);
+        }
+    }
+    return best;
+}
+
+TypeChecker::TypeAliasInfo* TypeChecker::lookupTypeAliasInfo(const std::string& queryName, const std::string& file) {
+    const auto* cthis = this;
+    return const_cast<TypeAliasInfo*>(cthis->lookupTypeAliasInfo(queryName, file));
+}
+
+const TypeChecker::GenericTypeTemplate* TypeChecker::lookupGenericTypeTemplate(const std::string& queryName, const std::string& file) const {
+    if (queryName.empty()) {
+        return nullptr;
+    }
+    const FileScope* fs = file.empty() ? currentFileScope() : fileScopeByPath(file);
+    if (fs == nullptr) {
+        fs = currentFileScope();
+    }
+    const GenericTypeTemplate* best = nullptr;
+    int bestPrio = 0;
+    auto scanKey = [&](const std::string& key) {
+        auto it = m_genericTypes.find(key);
+        if (it == m_genericTypes.end()) {
+            return;
+        }
+        for (const auto& gt : it->second) {
+            if (gt.astDecl == nullptr) {
+                continue;
+            }
+            int prio = matchSymbolInFileScope(fs, gt.name, gt.ownerModule, gt.ownerNamespace, gt.ownerFileId, gt.astDecl->visibility, gt.isPublishedApi, queryName);
+            if (prio > bestPrio) {
+                bestPrio = prio;
+                best = &gt;
+            }
+        }
+    };
+    scanKey(queryName);
+    if (fs != nullptr) {
+        auto exIt = fs->exactImports.find(queryName);
+        if (exIt != fs->exactImports.end() && exIt->second.second != queryName) {
+            scanKey(exIt->second.second);
+        }
+    }
+    return best;
+}
+
+bool TypeChecker::canPreMaterializeSharedGeneric(const GenericTypeTemplate& gt) const {
+    if (gt.astDecl == nullptr || gt.astDecl->typeParams.empty()) {
+        return false;
+    }
+    for (bool needsRt : gt.paramNeedsRuntimeType) {
+        if (needsRt) {
+            return false;
+        }
+    }
+    std::unordered_set<std::string> pset;
+    for (const auto& tp : gt.astDecl->typeParams) {
+        pset.insert(tp.name);
+    }
+    auto refsTypeParam = [&](auto&& self, const AstTypeName& tn) -> bool {
+        if (tn.isFuncType) {
+            if (tn.receiverType && self(self, *tn.receiverType)) {
+                return true;
+            }
+            for (const auto& p : tn.funcParamTypes) {
+                if (self(self, p)) {
+                    return true;
+                }
+            }
+            if (tn.funcReturnType && self(self, *tn.funcReturnType)) {
+                return true;
+            }
+            return false;
+        }
+        if (tn.typeArgs.empty() && pset.count(tn.name) > 0) {
+            return true;
+        }
+        for (const auto& ta : tn.typeArgs) {
+            if (self(self, ta)) {
+                return true;
+            }
+        }
+        return false;
+    };
+    auto checkBound = [&](const AstTypeName& bound) -> bool {
+        if (bound.isFuncType || bound.name == "AnyValue") {
+            return false;
+        }
+        if (refsTypeParam(refsTypeParam, bound)) {
+            return false;
+        }
+        if (bound.name == "AnyRef" && bound.typeArgs.empty()) {
+            return true;
+        }
+        if (bound.isNullable) {
+            return false;
+        }
+        if (bound.typeArgs.empty()) {
+            TypeId btid = lookupNamedType(bound.name, gt.sourceFile);
+            return m_types.isValid(btid) && m_types.get(btid).kind == TypeKind::Interface;
+        }
+        const auto* bgt = lookupGenericTypeTemplate(bound.name, gt.sourceFile);
+        return bgt != nullptr && bgt->astDecl != nullptr && bgt->astDecl->kind == AstTypeDeclKind::Interface;
+    };
+    for (const auto& tp : gt.astDecl->typeParams) {
+        if (tp.hasUpperBound && !checkBound(tp.upperBound)) {
+            return false;
+        }
+    }
+    for (const auto& wc : gt.astDecl->whereConstraints) {
+        if (!checkBound(wc.bound)) {
+            return false;
+        }
+    }
+    return true;
 }
 
 void TypeChecker::checkPrivateDepLeak(const std::string& targetOwnerModule, const std::string& symbolName, const SourceLoc& loc, const std::string& file) {
@@ -221,7 +373,7 @@ void TypeChecker::checkGenericTemplatesForPrivateDepLeaks() {
         if (name.empty()) {
             return false;
         }
-        TypeId tid = lookupNamedType(name);
+        TypeId tid = lookupNamedType(name, m_currentFile);
         if (m_types.isValid(tid)) {
             auto sit = m_structs.find(tid);
             if (sit != m_structs.end() && !sit->second.ownerModule.empty() && sit->second.ownerModule != m_moduleName && !isModuleApiDep(sit->second.ownerModule)) {
@@ -234,9 +386,14 @@ void TypeChecker::checkGenericTemplatesForPrivateDepLeaks() {
                 return true;
             }
         }
-        auto gtit = m_genericTypes.find(name);
-        if (gtit != m_genericTypes.end() && !gtit->second.ownerModule.empty() && gtit->second.ownerModule != m_moduleName && !isModuleApiDep(gtit->second.ownerModule)) {
-            outDepMod = gtit->second.ownerModule;
+        const auto* gt = lookupGenericTypeTemplate(name, m_currentFile);
+        if (gt != nullptr && !gt->ownerModule.empty() && gt->ownerModule != m_moduleName && !isModuleApiDep(gt->ownerModule)) {
+            outDepMod = gt->ownerModule;
+            return true;
+        }
+        const auto* tai = lookupTypeAliasInfo(name, m_currentFile);
+        if (tai != nullptr && !tai->ownerModule.empty() && tai->ownerModule != m_moduleName && !isModuleApiDep(tai->ownerModule)) {
+            outDepMod = tai->ownerModule;
             return true;
         }
         return false;
@@ -409,41 +566,43 @@ void TypeChecker::checkGenericTemplatesForPrivateDepLeaks() {
             }
         }
     }
-    for (const auto& [name, gt] : m_genericTypes) {
+    for (const auto& [name, list] : m_genericTypes) {
         (void)name;
-        if (gt.isDep || gt.astDecl == nullptr) {
-            continue;
-        }
-        bool pubApi = hasPublishedApiAnnotation(gt.astDecl->annotations, gt.astDecl->visibility, gt.sourceFile);
-        if (gt.astDecl->visibility != AstVisibility::Public && !pubApi) {
-            continue;
-        }
-        std::string ctx = pubApi ? "@PublishedApi generic type" : "public generic type";
-        std::string savedFile = m_currentFile;
-        m_currentFile = gt.sourceFile;
-        for (const auto& p : gt.astDecl->primaryParams) {
-            scanTypeName(scanTypeName, p.type, gt.sourceFile, ctx);
-            scanExpr(scanExpr, scanStmt, p.defaultValue.get(), gt.sourceFile, ctx);
-        }
-        for (const auto& si : gt.astDecl->superInterfaces) {
-            scanTypeName(scanTypeName, si, gt.sourceFile, ctx);
-        }
-        for (const auto& bf : gt.astDecl->bodyFields) {
-            if (bf.hasTypeAnnot) {
-                scanTypeName(scanTypeName, bf.typeAnnot, gt.sourceFile, ctx);
+        for (const auto& gt : list) {
+            if (gt.isDep || gt.astDecl == nullptr) {
+                continue;
             }
-            scanExpr(scanExpr, scanStmt, bf.initExpr.get(), gt.sourceFile, ctx);
-            scanExpr(scanExpr, scanStmt, bf.delegateExpr.get(), gt.sourceFile, ctx);
-            scanExpr(scanExpr, scanStmt, bf.getter.body.get(), gt.sourceFile, ctx);
-            scanExpr(scanExpr, scanStmt, bf.setter.body.get(), gt.sourceFile, ctx);
+            bool pubApi = gt.isPublishedApi;
+            if (gt.astDecl->visibility != AstVisibility::Public && !pubApi) {
+                continue;
+            }
+            std::string ctx = pubApi ? "@PublishedApi generic type" : "public generic type";
+            std::string savedFile = m_currentFile;
+            m_currentFile = gt.sourceFile;
+            for (const auto& p : gt.astDecl->primaryParams) {
+                scanTypeName(scanTypeName, p.type, gt.sourceFile, ctx);
+                scanExpr(scanExpr, scanStmt, p.defaultValue.get(), gt.sourceFile, ctx);
+            }
+            for (const auto& si : gt.astDecl->superInterfaces) {
+                scanTypeName(scanTypeName, si, gt.sourceFile, ctx);
+            }
+            for (const auto& bf : gt.astDecl->bodyFields) {
+                if (bf.hasTypeAnnot) {
+                    scanTypeName(scanTypeName, bf.typeAnnot, gt.sourceFile, ctx);
+                }
+                scanExpr(scanExpr, scanStmt, bf.initExpr.get(), gt.sourceFile, ctx);
+                scanExpr(scanExpr, scanStmt, bf.delegateExpr.get(), gt.sourceFile, ctx);
+                scanExpr(scanExpr, scanStmt, bf.getter.body.get(), gt.sourceFile, ctx);
+                scanExpr(scanExpr, scanStmt, bf.setter.body.get(), gt.sourceFile, ctx);
+            }
+            for (const auto& ib : gt.astDecl->initBlocks) {
+                scanExpr(scanExpr, scanStmt, ib.get(), gt.sourceFile, ctx);
+            }
+            for (const auto& m : gt.astDecl->methods) {
+                scanFuncDecl(m, gt.sourceFile, ctx);
+            }
+            m_currentFile = savedFile;
         }
-        for (const auto& ib : gt.astDecl->initBlocks) {
-            scanExpr(scanExpr, scanStmt, ib.get(), gt.sourceFile, ctx);
-        }
-        for (const auto& m : gt.astDecl->methods) {
-            scanFuncDecl(m, gt.sourceFile, ctx);
-        }
-        m_currentFile = savedFile;
     }
 }
 
@@ -569,51 +728,34 @@ void TypeChecker::recordImportedTypeContract(TypeId tid) {
 }
 
 void TypeChecker::materializeSharedGenericExports(HirModule& mod) {
-    // 对本模块的 public / @PublishedApi 泛型类型，若所有类型参数均允许引用类型（无 AnyValue 约束），
+    // 对本模块的 public / @PublishedApi 泛型类型，若满足全引用共享物化条件（无 AnyValue / 自引用约束 / 运行期类型依赖），
     // 自动物化规范引用共享实例（如 ArrayList<AnyRef>、HashMap<AnyRef, AnyRef>）并导出，供下游零重复代码共享（B3-5 + B5-2）
-    std::vector<std::string> baseNames;
-    baseNames.reserve(m_genericTypes.size());
-    for (const auto& [name, gt] : m_genericTypes) {
-        if (gt.isDep || gt.astDecl == nullptr) {
-            continue;
-        }
-        bool pubApi = hasPublishedApiAnnotation(gt.astDecl->annotations, gt.astDecl->visibility, gt.sourceFile);
-        if (gt.astDecl->visibility != AstVisibility::Public && !pubApi) {
-            continue;
-        }
-        bool allAllowRef = true;
-        for (const auto& tp : gt.astDecl->typeParams) {
-            if (tp.hasUpperBound && tp.upperBound.name == "AnyValue") {
-                allAllowRef = false;
-                break;
+    std::vector<std::pair<std::string, std::string>> targets;
+    for (const auto& [name, list] : m_genericTypes) {
+        (void)name;
+        for (const auto& gt : list) {
+            if (gt.isDep || gt.astDecl == nullptr) {
+                continue;
             }
-            if (tp.hasUpperBound && tp.upperBound.name != "AnyRef") {
-                // 带具体接口约束的泛型参数仍用解析后的共享约束类型，除非约束本身是 AnyValue
-                TypeId boundTid = lookupNamedType(tp.upperBound.name);
-                if (m_types.isValid(boundTid) && m_types.get(boundTid).kind != TypeKind::Interface) {
-                    allAllowRef = false;
-                    break;
-                }
+            if (gt.astDecl->visibility != AstVisibility::Public && !gt.isPublishedApi) {
+                continue;
             }
-        }
-        for (const auto& wc : gt.astDecl->whereConstraints) {
-            if (wc.bound.name == "AnyValue") {
-                allAllowRef = false;
-                break;
+            if (canPreMaterializeSharedGeneric(gt)) {
+                targets.push_back({gt.name, gt.sourceFile});
             }
-        }
-        if (allAllowRef) {
-            baseNames.push_back(name);
         }
     }
-    for (const auto& bn : baseNames) {
-        const auto& gt = m_genericTypes[bn];
-        std::vector<TypeId> sharedArgs;
-        sharedArgs.reserve(gt.astDecl->typeParams.size());
-        for (const auto& tp : gt.astDecl->typeParams) {
-            sharedArgs.push_back(resolveSharedRefTypeParamBinding(tp.name, gt.astDecl->typeParams, gt.astDecl->whereConstraints, gt.sourceFile));
+    for (const auto& [bn, srcFile] : targets) {
+        const auto* gt = lookupGenericTypeTemplate(bn, srcFile);
+        if (gt == nullptr || gt->astDecl == nullptr) {
+            continue;
         }
-        (void)instantiateGenericType(bn, sharedArgs, gt.astDecl->loc, gt.sourceFile);
+        std::vector<TypeId> sharedArgs;
+        sharedArgs.reserve(gt->astDecl->typeParams.size());
+        for (const auto& tp : gt->astDecl->typeParams) {
+            sharedArgs.push_back(resolveSharedRefTypeParamBinding(tp.name, gt->astDecl->typeParams, gt->astDecl->whereConstraints, gt->sourceFile));
+        }
+        (void)instantiateGenericType(bn, sharedArgs, gt->astDecl->loc, gt->sourceFile);
     }
     drainPendingGenericInstantiations(mod);
 }
@@ -654,6 +796,7 @@ void TypeChecker::finalizeModuleContractsAndImports(HirModule& mod) {
             hf.id = getFid;
             hf.loc = gi.loc;
             hf.sourceFile = m_sourceFile;
+            hf.ownerNamespace = ns;
             hf.name = sig.name;
             hf.returnType = gi.type;
             hf.isExprBody = true;
@@ -691,6 +834,7 @@ void TypeChecker::finalizeModuleContractsAndImports(HirModule& mod) {
             hf.id = setFid;
             hf.loc = gi.loc;
             hf.sourceFile = m_sourceFile;
+            hf.ownerNamespace = ns;
             hf.name = sig.name;
             hf.params.push_back(HirParam{0u, gi.loc, "value", gi.type});
             hf.returnType = m_types.unitType();
@@ -751,6 +895,7 @@ void TypeChecker::finalizeModuleContractsAndImports(HirModule& mod) {
         hf.id = getFid;
         hf.loc = SourceLoc{1, 1, 0, 0};
         hf.sourceFile = m_sourceFile;
+        hf.ownerNamespace = ns;
         hf.name = sig.name;
         hf.returnType = tid;
         hf.isExprBody = true;
@@ -779,8 +924,23 @@ void TypeChecker::finalizeModuleContractsAndImports(HirModule& mod) {
         bool isDepFunc = sig.isDep;
         std::string depMod = sig.ownerModule;
         if (!isDepFunc && m_types.isValid(sig.ownerStructType)) {
+            bool ownerIsDep = false;
+            std::string ownerMod;
+            std::string ownerNs;
             auto sit = m_structs.find(sig.ownerStructType);
-            if (sit != m_structs.end() && sit->second.isDep && sit->second.ownerModule != m_moduleName) {
+            if (sit != m_structs.end()) {
+                ownerIsDep = sit->second.isDep;
+                ownerMod = sit->second.ownerModule;
+                ownerNs = sit->second.ownerNamespace;
+            } else {
+                auto iit = m_interfaces.find(sig.ownerStructType);
+                if (iit != m_interfaces.end()) {
+                    ownerIsDep = iit->second.isDep;
+                    ownerMod = iit->second.ownerModule;
+                    ownerNs = iit->second.ownerNamespace;
+                }
+            }
+            if (ownerIsDep && !ownerMod.empty() && ownerMod != m_moduleName) {
                 // 非泛型类型或全共享引用泛型由定义模块导出；含值类型特化实参的泛型在当前模块本地编译
                 const TypeInfo& oti = m_types.get(sig.ownerStructType);
                 bool hasValueSpec = false;
@@ -792,10 +952,10 @@ void TypeChecker::finalizeModuleContractsAndImports(HirModule& mod) {
                 }
                 if (!hasValueSpec) {
                     isDepFunc = true;
-                    depMod = sit->second.ownerModule;
+                    depMod = ownerMod;
                     sig.isDep = true;
-                    sig.ownerModule = sit->second.ownerModule;
-                    sig.ownerNamespace = sit->second.ownerNamespace;
+                    sig.ownerModule = ownerMod;
+                    sig.ownerNamespace = ownerNs;
                 }
             }
         }
@@ -821,15 +981,24 @@ void TypeChecker::finalizeModuleContractsAndImports(HirModule& mod) {
         }
         bool isPubOrPublished = (sig.visibility == AstVisibility::Public || sig.isPublishedApi);
         if (!isPubOrPublished && m_types.isValid(sig.ownerStructType)) {
+            auto endsWith = [&](const std::string& suf) { return sig.name.size() >= suf.size() && sig.name.compare(sig.name.size() - suf.size(), suf.size(), suf) == 0; };
             auto sit = m_structs.find(sig.ownerStructType);
             if (sit != m_structs.end() && (sit->second.visibility == AstVisibility::Public || sit->second.isPublishedApi)) {
-                auto endsWith = [&](const std::string& suf) { return sig.name.size() >= suf.size() && sig.name.compare(sig.name.size() - suf.size(), suf.size(), suf) == 0; };
-                if (sig.isCtor || endsWith(".toString") || endsWith(".hashCode") || endsWith(".equals") || endsWith(".copy")) {
+                if ((sig.isCtor && !sig.isSingletonInit) || endsWith(".toString") || endsWith(".hashCode") || endsWith(".equals") || endsWith(".copy") || sig.name.find(".component") != std::string::npos ||
+                    sig.name.find(".<iface_") != std::string::npos || sig.name.find(".<delegate_") != std::string::npos) {
                     isPubOrPublished = true;
+                }
+            } else {
+                auto iit = m_interfaces.find(sig.ownerStructType);
+                if (iit != m_interfaces.end() && (iit->second.visibility == AstVisibility::Public || iit->second.isPublishedApi)) {
+                    if (endsWith("$default")) {
+                        isPubOrPublished = true;
+                    }
                 }
             }
         }
-        if (isPubOrPublished && !sig.isInline && !hf.isClosureEntry) {
+        bool ownedByCurrentMod = sig.ownerModule.empty() || sig.ownerModule == m_moduleName;
+        if (isPubOrPublished && ownedByCurrentMod && !sig.isInline && !hf.isClosureEntry) {
             hf.isExported = true;
             hf.exportSymbolKey = computeFuncExportSymbolKey(sig);
             hf.sigHash = computeFuncSigHash(sig);
@@ -852,7 +1021,7 @@ void TypeChecker::finalizeModuleContractsAndImports(HirModule& mod) {
             m_recordedImportedTypes.insert(canon);
             continue;
         }
-        if (sit->second.visibility == AstVisibility::Public || sit->second.isPublishedApi) {
+        if ((sit->second.ownerModule.empty() || sit->second.ownerModule == m_moduleName) && (sit->second.visibility == AstVisibility::Public || sit->second.isPublishedApi)) {
             if (seenExpTypes.insert(ti.mangleName).second) {
                 mod.exportedTypeContracts.push_back(HirContractEntry{m_moduleName, ti.mangleName, computeTypeLayoutHash(canon)});
             }
@@ -916,16 +1085,18 @@ void TypeChecker::finalizeModuleContractsAndImports(HirModule& mod) {
             }
         }
     }
-    for (const auto& [name, gt] : m_genericTypes) {
-        if (gt.isDep || gt.astDecl == nullptr) {
-            continue;
-        }
-        bool pubApi = hasPublishedApiAnnotation(gt.astDecl->annotations, gt.astDecl->visibility, gt.sourceFile);
-        if (gt.astDecl->visibility == AstVisibility::Public || pubApi) {
-            std::string ns = gt.ownerNamespace.empty() ? m_moduleName : gt.ownerNamespace;
-            std::string bkey = "gtype:" + ns + "::" + name;
-            if (seenExpBodies.insert(bkey).second) {
-                mod.exportedBodyContracts.push_back(HirContractEntry{m_moduleName, bkey, gt.astDecl->bodyTokenHash});
+    for (const auto& [name, list] : m_genericTypes) {
+        (void)name;
+        for (const auto& gt : list) {
+            if (gt.isDep || gt.astDecl == nullptr) {
+                continue;
+            }
+            if (gt.astDecl->visibility == AstVisibility::Public || gt.isPublishedApi) {
+                std::string ns = gt.ownerNamespace.empty() ? m_moduleName : gt.ownerNamespace;
+                std::string bkey = "gtype:" + ns + "::" + gt.name;
+                if (seenExpBodies.insert(bkey).second) {
+                    mod.exportedBodyContracts.push_back(HirContractEntry{m_moduleName, bkey, gt.astDecl->bodyTokenHash});
+                }
             }
         }
     }
@@ -1047,68 +1218,69 @@ std::unique_ptr<HirExpr> TypeChecker::buildVarargListExpr(TypeId elemType, const
 
     for (const auto& av : varargViews) {
         if (av.isSpread) {
-            auto spreadHir = checkExpr(*av.value, retType, false);
-            if (m_types.isValid(spreadHir->type) && m_types.isValid(retType) && !m_types.isSubtype(spreadHir->type, retType)) {
-                diagError(m_currentFile, av.loc, "spread operand must have type '" + m_types.nameOf(retType) + "', got '" + m_types.nameOf(spreadHir->type) + "'");
+            auto spreadHir = checkExpr(*av.value, INVALID_TYPE_ID, false);
+            TypeId spType = spreadHir->type;
+            if (!m_types.isValid(spType)) {
                 continue;
             }
-            // 生成循环：val __sp = spreadHir; var __i = 0; while (__i < __sp.size) { list.add(__sp[__i]); __i = __i + 1 }
-            uint32_t spLocal = allocLocalId();
-            TypeId spType = spreadHir->type;
-            auto spDecl = std::make_unique<HirStmt>();
-            spDecl->kind = HirStmt::Kind::VarDecl;
-            spDecl->loc = av.loc;
-            spDecl->varId = spLocal;
-            spDecl->varName = "__spread_src";
-            spDecl->varType = spType;
-            spDecl->isVal = true;
-            spDecl->value = std::move(spreadHir);
-            blk->stmts.push_back(std::move(spDecl));
+            const TypeInfo& spInfo = m_types.get(spType);
+            // 分支 1：InlineArray<U, N> 原生定长连续数组展开
+            if (spInfo.kind == TypeKind::InlineArray) {
+                if (m_types.isValid(elemType) && !m_types.isSubtype(spInfo.elemType, elemType)) {
+                    diagError(m_currentFile, av.loc, "spread InlineArray element type mismatch: expected '" + m_types.nameOf(elemType) + "', got '" + m_types.nameOf(spInfo.elemType) + "'");
+                    continue;
+                }
+                uint32_t spLocal = allocLocalId();
+                auto spDecl = std::make_unique<HirStmt>();
+                spDecl->kind = HirStmt::Kind::VarDecl;
+                spDecl->loc = av.loc;
+                spDecl->varId = spLocal;
+                spDecl->varName = "__spread_arr";
+                spDecl->varType = spType;
+                spDecl->isVal = true;
+                spDecl->value = std::move(spreadHir);
+                blk->stmts.push_back(std::move(spDecl));
 
-            uint32_t idxLocal = allocLocalId();
-            auto idxInit = std::make_unique<HirExpr>();
-            idxInit->kind = HirExpr::Kind::IntLit;
-            idxInit->loc = av.loc;
-            idxInit->type = m_types.intType();
-            idxInit->rawIntBits = 0;
-            auto idxDecl = std::make_unique<HirStmt>();
-            idxDecl->kind = HirStmt::Kind::VarDecl;
-            idxDecl->loc = av.loc;
-            idxDecl->varId = idxLocal;
-            idxDecl->varName = "__spread_i";
-            idxDecl->varType = m_types.intType();
-            idxDecl->isVal = false;
-            idxDecl->value = std::move(idxInit);
-            blk->stmts.push_back(std::move(idxDecl));
+                uint32_t idxLocal = allocLocalId();
+                auto idxInit = std::make_unique<HirExpr>();
+                idxInit->kind = HirExpr::Kind::IntLit;
+                idxInit->loc = av.loc;
+                idxInit->type = m_types.intType();
+                idxInit->rawIntBits = 0;
+                auto idxDecl = std::make_unique<HirStmt>();
+                idxDecl->kind = HirStmt::Kind::VarDecl;
+                idxDecl->loc = av.loc;
+                idxDecl->varId = idxLocal;
+                idxDecl->varName = "__spread_i";
+                idxDecl->varType = m_types.intType();
+                idxDecl->isVal = false;
+                idxDecl->value = std::move(idxInit);
+                blk->stmts.push_back(std::move(idxDecl));
 
-            auto spRefForSize = std::make_unique<HirExpr>();
-            spRefForSize->kind = HirExpr::Kind::LocalRef;
-            spRefForSize->loc = av.loc;
-            spRefForSize->symbolId = spLocal;
-            spRefForSize->type = spType;
-            auto sizeExpr = checkMemberAccessOnExpr(av.loc, "size", std::move(spRefForSize));
+                auto lenLit = std::make_unique<HirExpr>();
+                lenLit->kind = HirExpr::Kind::IntLit;
+                lenLit->loc = av.loc;
+                lenLit->type = m_types.intType();
+                lenLit->rawIntBits = spInfo.arrayLen;
 
-            auto cond = std::make_unique<HirExpr>();
-            cond->kind = HirExpr::Kind::Binary;
-            cond->loc = av.loc;
-            cond->binaryOp = HirBinaryOp::Lt;
-            cond->type = m_types.booleanType();
-            auto iRef1 = std::make_unique<HirExpr>();
-            iRef1->kind = HirExpr::Kind::LocalRef;
-            iRef1->loc = av.loc;
-            iRef1->symbolId = idxLocal;
-            iRef1->type = m_types.intType();
-            cond->lhs = std::move(iRef1);
-            cond->rhs = std::move(sizeExpr);
+                auto cond = std::make_unique<HirExpr>();
+                cond->kind = HirExpr::Kind::Binary;
+                cond->loc = av.loc;
+                cond->binaryOp = HirBinaryOp::Lt;
+                cond->type = m_types.booleanType();
+                auto iRef1 = std::make_unique<HirExpr>();
+                iRef1->kind = HirExpr::Kind::LocalRef;
+                iRef1->loc = av.loc;
+                iRef1->symbolId = idxLocal;
+                iRef1->type = m_types.intType();
+                cond->lhs = std::move(iRef1);
+                cond->rhs = std::move(lenLit);
 
-            auto loopBody = std::make_unique<HirExpr>();
-            loopBody->kind = HirExpr::Kind::Block;
-            loopBody->loc = av.loc;
-            loopBody->type = m_types.unitType();
+                auto loopBody = std::make_unique<HirExpr>();
+                loopBody->kind = HirExpr::Kind::Block;
+                loopBody->loc = av.loc;
+                loopBody->type = m_types.unitType();
 
-            // __sp.get(__i)
-            auto getOp = lookupOperatorMethod(spType, "get", {m_types.intType()}, false);
-            if (getOp.found) {
                 auto spRef2 = std::make_unique<HirExpr>();
                 spRef2->kind = HirExpr::Kind::LocalRef;
                 spRef2->loc = av.loc;
@@ -1119,21 +1291,13 @@ std::unique_ptr<HirExpr> TypeChecker::buildVarargListExpr(TypeId elemType, const
                 iRef2->loc = av.loc;
                 iRef2->symbolId = idxLocal;
                 iRef2->type = m_types.intType();
-                auto getCall = std::make_unique<HirExpr>();
-                getCall->loc = av.loc;
-                getCall->type = elemType;
-                if (getOp.isVirtual) {
-                    getCall->kind = HirExpr::Kind::VirtualCall;
-                    getCall->vcallIfaceHash = getOp.ifaceHash;
-                    getCall->vcallSlotIdx = getOp.slotIdx;
-                    getCall->object = std::move(spRef2);
-                    getCall->callArgs.push_back(HirCallArgInit{0u, std::move(iRef2)});
-                } else {
-                    getCall->kind = HirExpr::Kind::MethodCall;
-                    getCall->symbolId = getOp.funcId;
-                    getCall->object = std::move(spRef2);
-                    getCall->callArgs.push_back(HirCallArgInit{1u, std::move(iRef2)});
-                }
+                auto arrGet = std::make_unique<HirExpr>();
+                arrGet->kind = HirExpr::Kind::IndexAccess;
+                arrGet->loc = av.loc;
+                arrGet->type = spInfo.elemType;
+                arrGet->object = std::move(spRef2);
+                arrGet->indexExpr = std::move(iRef2);
+
                 auto addCall = std::make_unique<HirExpr>();
                 addCall->kind = HirExpr::Kind::MethodCall;
                 addCall->loc = av.loc;
@@ -1145,50 +1309,306 @@ std::unique_ptr<HirExpr> TypeChecker::buildVarargListExpr(TypeId elemType, const
                 lref->symbolId = listLocalId;
                 lref->type = arrListTid;
                 addCall->object = std::move(lref);
-                auto wrappedElem = wrapUncheckedRefCastIfNeeded(std::move(getCall), addParamType);
-                addCall->callArgs.push_back(HirCallArgInit{1u, std::move(wrappedElem)});
+                auto coercedElem = coerceExprToType(std::move(arrGet), addParamType, av.loc, nullptr);
+                addCall->callArgs.push_back(HirCallArgInit{1u, wrapUncheckedRefCastIfNeeded(std::move(coercedElem), addParamType)});
                 auto addSt = std::make_unique<HirStmt>();
                 addSt->kind = HirStmt::Kind::Expr;
                 addSt->loc = av.loc;
                 addSt->expr = std::move(addCall);
                 loopBody->stmts.push_back(std::move(addSt));
+
+                auto incAssign = std::make_unique<HirStmt>();
+                incAssign->kind = HirStmt::Kind::Assign;
+                incAssign->loc = av.loc;
+                incAssign->assignOp = AssignOp::Assign;
+                incAssign->lvalue.rootKind = HirLValue::RootKind::Local;
+                incAssign->lvalue.rootId = idxLocal;
+                incAssign->lvalue.rootType = m_types.intType();
+                auto addOne = std::make_unique<HirExpr>();
+                addOne->kind = HirExpr::Kind::Binary;
+                addOne->loc = av.loc;
+                addOne->binaryOp = HirBinaryOp::Add;
+                addOne->type = m_types.intType();
+                auto iRef3 = std::make_unique<HirExpr>();
+                iRef3->kind = HirExpr::Kind::LocalRef;
+                iRef3->loc = av.loc;
+                iRef3->symbolId = idxLocal;
+                iRef3->type = m_types.intType();
+                auto oneLit = std::make_unique<HirExpr>();
+                oneLit->kind = HirExpr::Kind::IntLit;
+                oneLit->loc = av.loc;
+                oneLit->type = m_types.intType();
+                oneLit->rawIntBits = 1;
+                addOne->lhs = std::move(iRef3);
+                addOne->rhs = std::move(oneLit);
+                incAssign->value = std::move(addOne);
+                loopBody->stmts.push_back(std::move(incAssign));
+
+                auto whileSt = std::make_unique<HirStmt>();
+                whileSt->kind = HirStmt::Kind::While;
+                whileSt->loc = av.loc;
+                whileSt->loopId = nextLoopId();
+                whileSt->cond = std::move(cond);
+                whileSt->body = std::move(loopBody);
+                blk->stmts.push_back(std::move(whileSt));
+                continue;
             }
 
-            // __i = __i + 1
-            auto incAssign = std::make_unique<HirStmt>();
-            incAssign->kind = HirStmt::Kind::Assign;
-            incAssign->loc = av.loc;
-            incAssign->assignOp = AssignOp::Assign;
-            incAssign->lvalue.rootKind = HirLValue::RootKind::Local;
-            incAssign->lvalue.rootId = idxLocal;
-            incAssign->lvalue.rootType = m_types.intType();
-            auto addOne = std::make_unique<HirExpr>();
-            addOne->kind = HirExpr::Kind::Binary;
-            addOne->loc = av.loc;
-            addOne->binaryOp = HirBinaryOp::Add;
-            addOne->type = m_types.intType();
-            auto iRef3 = std::make_unique<HirExpr>();
-            iRef3->kind = HirExpr::Kind::LocalRef;
-            iRef3->loc = av.loc;
-            iRef3->symbolId = idxLocal;
-            iRef3->type = m_types.intType();
-            auto oneLit = std::make_unique<HirExpr>();
-            oneLit->kind = HirExpr::Kind::IntLit;
-            oneLit->loc = av.loc;
-            oneLit->type = m_types.intType();
-            oneLit->rawIntBits = 1;
-            addOne->lhs = std::move(iRef3);
-            addOne->rhs = std::move(oneLit);
-            incAssign->value = std::move(addOne);
-            loopBody->stmts.push_back(std::move(incAssign));
+            // 分支 2：List<T> 快速下标循环展开
+            if (m_types.isValid(retType) && m_types.isSubtype(spType, retType)) {
+                uint32_t spLocal = allocLocalId();
+                auto spDecl = std::make_unique<HirStmt>();
+                spDecl->kind = HirStmt::Kind::VarDecl;
+                spDecl->loc = av.loc;
+                spDecl->varId = spLocal;
+                spDecl->varName = "__spread_src";
+                spDecl->varType = spType;
+                spDecl->isVal = true;
+                spDecl->value = std::move(spreadHir);
+                blk->stmts.push_back(std::move(spDecl));
 
-            auto whileSt = std::make_unique<HirStmt>();
-            whileSt->kind = HirStmt::Kind::While;
-            whileSt->loc = av.loc;
-            whileSt->loopId = nextLoopId();
-            whileSt->cond = std::move(cond);
-            whileSt->body = std::move(loopBody);
-            blk->stmts.push_back(std::move(whileSt));
+                uint32_t idxLocal = allocLocalId();
+                auto idxInit = std::make_unique<HirExpr>();
+                idxInit->kind = HirExpr::Kind::IntLit;
+                idxInit->loc = av.loc;
+                idxInit->type = m_types.intType();
+                idxInit->rawIntBits = 0;
+                auto idxDecl = std::make_unique<HirStmt>();
+                idxDecl->kind = HirStmt::Kind::VarDecl;
+                idxDecl->loc = av.loc;
+                idxDecl->varId = idxLocal;
+                idxDecl->varName = "__spread_i";
+                idxDecl->varType = m_types.intType();
+                idxDecl->isVal = false;
+                idxDecl->value = std::move(idxInit);
+                blk->stmts.push_back(std::move(idxDecl));
+
+                auto spRefForSize = std::make_unique<HirExpr>();
+                spRefForSize->kind = HirExpr::Kind::LocalRef;
+                spRefForSize->loc = av.loc;
+                spRefForSize->symbolId = spLocal;
+                spRefForSize->type = spType;
+                auto sizeExpr = checkMemberAccessOnExpr(av.loc, "size", std::move(spRefForSize));
+
+                auto cond = std::make_unique<HirExpr>();
+                cond->kind = HirExpr::Kind::Binary;
+                cond->loc = av.loc;
+                cond->binaryOp = HirBinaryOp::Lt;
+                cond->type = m_types.booleanType();
+                auto iRef1 = std::make_unique<HirExpr>();
+                iRef1->kind = HirExpr::Kind::LocalRef;
+                iRef1->loc = av.loc;
+                iRef1->symbolId = idxLocal;
+                iRef1->type = m_types.intType();
+                cond->lhs = std::move(iRef1);
+                cond->rhs = std::move(sizeExpr);
+
+                auto loopBody = std::make_unique<HirExpr>();
+                loopBody->kind = HirExpr::Kind::Block;
+                loopBody->loc = av.loc;
+                loopBody->type = m_types.unitType();
+
+                auto getOp = lookupOperatorMethod(spType, "get", {m_types.intType()}, false);
+                if (getOp.found) {
+                    auto spRef2 = std::make_unique<HirExpr>();
+                    spRef2->kind = HirExpr::Kind::LocalRef;
+                    spRef2->loc = av.loc;
+                    spRef2->symbolId = spLocal;
+                    spRef2->type = spType;
+                    auto iRef2 = std::make_unique<HirExpr>();
+                    iRef2->kind = HirExpr::Kind::LocalRef;
+                    iRef2->loc = av.loc;
+                    iRef2->symbolId = idxLocal;
+                    iRef2->type = m_types.intType();
+                    auto getCall = std::make_unique<HirExpr>();
+                    getCall->loc = av.loc;
+                    getCall->type = elemType;
+                    if (getOp.isVirtual) {
+                        getCall->kind = HirExpr::Kind::VirtualCall;
+                        getCall->vcallIfaceHash = getOp.ifaceHash;
+                        getCall->vcallSlotIdx = getOp.slotIdx;
+                        getCall->object = std::move(spRef2);
+                        getCall->callArgs.push_back(HirCallArgInit{0u, std::move(iRef2)});
+                    } else {
+                        getCall->kind = HirExpr::Kind::MethodCall;
+                        getCall->symbolId = getOp.funcId;
+                        getCall->object = std::move(spRef2);
+                        getCall->callArgs.push_back(HirCallArgInit{1u, std::move(iRef2)});
+                    }
+                    auto addCall = std::make_unique<HirExpr>();
+                    addCall->kind = HirExpr::Kind::MethodCall;
+                    addCall->loc = av.loc;
+                    addCall->symbolId = addFuncId;
+                    addCall->type = m_funcSigs[addFuncId].returnType;
+                    auto lref = std::make_unique<HirExpr>();
+                    lref->kind = HirExpr::Kind::LocalRef;
+                    lref->loc = av.loc;
+                    lref->symbolId = listLocalId;
+                    lref->type = arrListTid;
+                    addCall->object = std::move(lref);
+                    auto wrappedElem = wrapUncheckedRefCastIfNeeded(std::move(getCall), addParamType);
+                    addCall->callArgs.push_back(HirCallArgInit{1u, std::move(wrappedElem)});
+                    auto addSt = std::make_unique<HirStmt>();
+                    addSt->kind = HirStmt::Kind::Expr;
+                    addSt->loc = av.loc;
+                    addSt->expr = std::move(addCall);
+                    loopBody->stmts.push_back(std::move(addSt));
+                }
+
+                auto incAssign = std::make_unique<HirStmt>();
+                incAssign->kind = HirStmt::Kind::Assign;
+                incAssign->loc = av.loc;
+                incAssign->assignOp = AssignOp::Assign;
+                incAssign->lvalue.rootKind = HirLValue::RootKind::Local;
+                incAssign->lvalue.rootId = idxLocal;
+                incAssign->lvalue.rootType = m_types.intType();
+                auto addOne = std::make_unique<HirExpr>();
+                addOne->kind = HirExpr::Kind::Binary;
+                addOne->loc = av.loc;
+                addOne->binaryOp = HirBinaryOp::Add;
+                addOne->type = m_types.intType();
+                auto iRef3 = std::make_unique<HirExpr>();
+                iRef3->kind = HirExpr::Kind::LocalRef;
+                iRef3->loc = av.loc;
+                iRef3->symbolId = idxLocal;
+                iRef3->type = m_types.intType();
+                auto oneLit = std::make_unique<HirExpr>();
+                oneLit->kind = HirExpr::Kind::IntLit;
+                oneLit->loc = av.loc;
+                oneLit->type = m_types.intType();
+                oneLit->rawIntBits = 1;
+                addOne->lhs = std::move(iRef3);
+                addOne->rhs = std::move(oneLit);
+                incAssign->value = std::move(addOne);
+                loopBody->stmts.push_back(std::move(incAssign));
+
+                auto whileSt = std::make_unique<HirStmt>();
+                whileSt->kind = HirStmt::Kind::While;
+                whileSt->loc = av.loc;
+                whileSt->loopId = nextLoopId();
+                whileSt->cond = std::move(cond);
+                whileSt->body = std::move(loopBody);
+                blk->stmts.push_back(std::move(whileSt));
+                continue;
+            }
+
+            // 分支 3：通用结构化可迭代对象（Set<T> / Range / 自定义 operator fun iterator/hasNext/next）
+            auto iterOp = lookupOperatorMethod(spType, "iterator", {}, false);
+            if (iterOp.found && m_types.isValid(iterOp.returnType)) {
+                TypeId itType = iterOp.returnType;
+                auto hasNextOp = lookupOperatorMethod(itType, "hasNext", {}, false);
+                auto nextOp = lookupOperatorMethod(itType, "next", {}, true);
+                if (hasNextOp.found && hasNextOp.returnType == m_types.booleanType() && nextOp.found && (!m_types.isValid(elemType) || m_types.isSubtype(nextOp.returnType, elemType))) {
+                    auto iterCall = std::make_unique<HirExpr>();
+                    iterCall->loc = av.loc;
+                    iterCall->type = itType;
+                    if (iterOp.isVirtual) {
+                        iterCall->kind = HirExpr::Kind::VirtualCall;
+                        iterCall->vcallIfaceHash = iterOp.ifaceHash;
+                        iterCall->vcallSlotIdx = iterOp.slotIdx;
+                        iterCall->object = std::move(spreadHir);
+                    } else if (iterOp.isMemberExt) {
+                        iterCall->kind = HirExpr::Kind::Call;
+                        iterCall->symbolId = iterOp.funcId;
+                        iterCall->callArgs.push_back(HirCallArgInit{0u, buildThisRefExpr(m_state.enclosingThisStack[iterOp.dispatchThisIdx], av.loc)});
+                        iterCall->callArgs.push_back(HirCallArgInit{1u, std::move(spreadHir)});
+                    } else {
+                        iterCall->kind = HirExpr::Kind::MethodCall;
+                        iterCall->symbolId = iterOp.funcId;
+                        iterCall->object = std::move(spreadHir);
+                    }
+
+                    uint32_t itLocal = allocLocalId();
+                    auto itDecl = std::make_unique<HirStmt>();
+                    itDecl->kind = HirStmt::Kind::VarDecl;
+                    itDecl->loc = av.loc;
+                    itDecl->varId = itLocal;
+                    itDecl->varName = "__spread_it";
+                    itDecl->varType = itType;
+                    itDecl->isVal = !nextOp.isMutating;
+                    itDecl->value = std::move(iterCall);
+                    blk->stmts.push_back(std::move(itDecl));
+
+                    auto makeItRef = [&]() {
+                        auto r = std::make_unique<HirExpr>();
+                        r->kind = HirExpr::Kind::LocalRef;
+                        r->loc = av.loc;
+                        r->symbolId = itLocal;
+                        r->type = itType;
+                        return r;
+                    };
+
+                    auto cond = std::make_unique<HirExpr>();
+                    cond->loc = av.loc;
+                    cond->type = m_types.booleanType();
+                    if (hasNextOp.isVirtual) {
+                        cond->kind = HirExpr::Kind::VirtualCall;
+                        cond->vcallIfaceHash = hasNextOp.ifaceHash;
+                        cond->vcallSlotIdx = hasNextOp.slotIdx;
+                        cond->object = makeItRef();
+                    } else {
+                        cond->kind = HirExpr::Kind::MethodCall;
+                        cond->symbolId = hasNextOp.funcId;
+                        cond->object = makeItRef();
+                    }
+
+                    auto nextCall = std::make_unique<HirExpr>();
+                    nextCall->loc = av.loc;
+                    nextCall->type = nextOp.returnType;
+                    if (nextOp.isVirtual) {
+                        nextCall->kind = HirExpr::Kind::VirtualCall;
+                        nextCall->vcallIfaceHash = nextOp.ifaceHash;
+                        nextCall->vcallSlotIdx = nextOp.slotIdx;
+                        nextCall->object = makeItRef();
+                    } else {
+                        nextCall->kind = HirExpr::Kind::MethodCall;
+                        nextCall->symbolId = nextOp.funcId;
+                        nextCall->object = makeItRef();
+                        if (nextOp.isMutating) {
+                            nextCall->isMutatingCall = true;
+                            nextCall->mutatingLValue.rootKind = HirLValue::RootKind::Local;
+                            nextCall->mutatingLValue.rootId = itLocal;
+                            nextCall->mutatingLValue.rootType = itType;
+                        }
+                    }
+
+                    auto loopBody = std::make_unique<HirExpr>();
+                    loopBody->kind = HirExpr::Kind::Block;
+                    loopBody->loc = av.loc;
+                    loopBody->type = m_types.unitType();
+
+                    auto addCall = std::make_unique<HirExpr>();
+                    addCall->kind = HirExpr::Kind::MethodCall;
+                    addCall->loc = av.loc;
+                    addCall->symbolId = addFuncId;
+                    addCall->type = m_funcSigs[addFuncId].returnType;
+                    auto lref = std::make_unique<HirExpr>();
+                    lref->kind = HirExpr::Kind::LocalRef;
+                    lref->loc = av.loc;
+                    lref->symbolId = listLocalId;
+                    lref->type = arrListTid;
+                    addCall->object = std::move(lref);
+                    auto coercedElem = coerceExprToType(std::move(nextCall), addParamType, av.loc, nullptr);
+                    addCall->callArgs.push_back(HirCallArgInit{1u, wrapUncheckedRefCastIfNeeded(std::move(coercedElem), addParamType)});
+                    auto addSt = std::make_unique<HirStmt>();
+                    addSt->kind = HirStmt::Kind::Expr;
+                    addSt->loc = av.loc;
+                    addSt->expr = std::move(addCall);
+                    loopBody->stmts.push_back(std::move(addSt));
+
+                    auto whileSt = std::make_unique<HirStmt>();
+                    whileSt->kind = HirStmt::Kind::While;
+                    whileSt->loc = av.loc;
+                    whileSt->loopId = nextLoopId();
+                    whileSt->cond = std::move(cond);
+                    whileSt->body = std::move(loopBody);
+                    blk->stmts.push_back(std::move(whileSt));
+                    continue;
+                }
+            }
+
+            diagError(m_currentFile, av.loc, "spread operand of type '" + m_types.nameOf(spType) + "' is not an iterable or InlineArray of '" + m_types.nameOf(elemType) + "'");
+            continue;
         } else {
             auto argHir = checkExpr(*av.value, elemType, false);
             if (m_types.isValid(elemType) && m_types.isValid(argHir->type) && !m_types.isSubtype(argHir->type, elemType) && argHir->type != m_types.nothingType()) {

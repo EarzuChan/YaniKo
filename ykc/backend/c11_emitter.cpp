@@ -7,6 +7,7 @@
 #include <limits>
 #include <sstream>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace yk {
@@ -312,10 +313,16 @@ C11EmitOutput emitC11(const LirModule& mod) {
     std::vector<ExternalImportEntry> externalImports;
     std::unordered_map<std::string, uint32_t> externalMap;
     std::vector<uint32_t> funcExternalIndices(mod.functions.size(), INVALID_LIR_ID);
+    std::unordered_set<std::string> seenFuncSymbols;
     for (size_t fi = 0; fi < mod.functions.size(); ++fi) {
         const auto& fn = mod.functions[fi];
-        std::string ns = fn.isPrelude ? "prelude" : "";
-        funcSymbols.push_back(mangleFuncSymbol(mod.moduleName, ns, fn.name, fn.paramTypes, mod.types, fn.isInit));
+        std::string ns = fn.isPrelude ? "prelude" : fn.ownerNamespace;
+        std::string sym = mangleFuncSymbol(mod.moduleName, ns, fn.name, fn.paramTypes, mod.types, fn.isInit);
+        if (!seenFuncSymbols.insert(sym).second) {
+            sym += "_" + std::to_string(fi);
+            seenFuncSymbols.insert(sym);
+        }
+        funcSymbols.push_back(std::move(sym));
         if (fn.isNative) {
             auto it = nativeMap.find(fn.nativeName);
             if (it != nativeMap.end()) {
@@ -896,7 +903,7 @@ C11EmitOutput emitC11(const LirModule& mod) {
         if (!ifn.paramTypes.empty()) {
             out << "    typedef struct {\n";
             for (size_t pi = 0; pi < ifn.paramTypes.size(); ++pi) {
-                if (isCByPtrParam(mod.types, ifn, pi)) {
+                if (pi == 0 && ifn.firstParamIsMutatingRef) {
                     out << "        " << cParamTypeDecl(mod.types, ifn, pi) << " p_" << pi << ";\n";
                 } else {
                     out << "        " << cTypeName(mod.types, ifn.paramTypes[pi]) << " p_" << pi << ";\n";
@@ -908,7 +915,11 @@ C11EmitOutput emitC11(const LirModule& mod) {
                 if (pi > 0) {
                     out << ", ";
                 }
-                out << "ykc_p" << pi;
+                if (isCByPtrParam(mod.types, ifn, pi) && !(pi == 0 && ifn.firstParamIsMutatingRef)) {
+                    out << "(*ykc_p" << pi << ")";
+                } else {
+                    out << "ykc_p" << pi;
+                }
             }
             out << " };\n";
         }
@@ -1997,7 +2008,7 @@ C11EmitOutput emitC11(const LirModule& mod) {
         } else {
             out << "    typedef struct {\n";
             for (size_t pi = 0; pi < fn.paramTypes.size(); ++pi) {
-                if (isCByPtrParam(mod.types, fn, pi)) {
+                if (pi == 0 && fn.firstParamIsMutatingRef) {
                     out << "        " << cParamTypeDecl(mod.types, fn, pi) << " p_" << pi << ";\n";
                 } else {
                     out << "        " << cTypeName(mod.types, fn.paramTypes[pi]) << " p_" << pi << ";\n";
@@ -2015,7 +2026,11 @@ C11EmitOutput emitC11(const LirModule& mod) {
             out << "    " << cTypeName(mod.types, fn.returnType) << " ykc_r = " << funcSymbols[fi] << "(ykc_sp";
         }
         for (size_t pi = 0; pi < fn.paramTypes.size(); ++pi) {
-            out << ", ykc_wa.p_" << pi;
+            if (isCByPtrParam(mod.types, fn, pi) && !(pi == 0 && fn.firstParamIsMutatingRef)) {
+                out << ", &ykc_wa.p_" << pi;
+            } else {
+                out << ", ykc_wa.p_" << pi;
+            }
         }
         out << ");\n";
         if (!isVoidRet) {
