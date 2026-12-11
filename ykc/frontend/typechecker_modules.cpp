@@ -4,6 +4,7 @@
 #include "frontend/parser.hpp"
 
 #include <algorithm>
+#include <cstring>
 #include <unordered_set>
 
 namespace yk {
@@ -667,14 +668,19 @@ std::string TypeChecker::computeFuncExportSymbolKey(const FuncSig& sig) const {
 uint64_t TypeChecker::computeFuncSigHash(const FuncSig& sig) const {
     std::string desc = computeFuncExportSymbolKey(sig);
     desc += "|mut=" + std::to_string(sig.isMutating ? 1 : 0);
+    desc += "|nat=" + std::to_string(sig.isNative ? 1 : 0);
+    desc += "|ext=" + std::to_string(sig.isExternal ? 1 : 0);
     desc += "|ret=" + canonicalTypeSigString(sig.returnType);
-    for (TypeId pt : sig.paramTypes) {
-        desc += "|p=" + canonicalTypeSigString(pt);
+    for (size_t i = 0; i < sig.paramTypes.size(); ++i) {
+        desc += "|p=" + canonicalTypeSigString(sig.paramTypes[i]);
+        if (sig.isExternal && i < sig.externalParamModes.size()) {
+            desc += ":em=" + std::to_string(static_cast<unsigned>(sig.externalParamModes[i]));
+        }
     }
     return fnv1a64Str(desc);
 }
 
-uint64_t TypeChecker::computeTypeLayoutHash(TypeId tid) const {
+uint64_t TypeChecker::computeTypeLayoutHashImpl(TypeId tid, std::unordered_set<TypeId>& visited) const {
     if (!m_types.isValid(tid)) {
         return 0;
     }
@@ -687,11 +693,58 @@ uint64_t TypeChecker::computeTypeLayoutHash(TypeId tid) const {
     h = fnv1a64U64(ti.heapSize, h);
     h = fnv1a64U64(ti.heapAlign, h);
     h = fnv1a64U64(ti.explicitAlign, h);
+    h = fnv1a64U64(ti.hasRefs ? 1ULL : 0ULL, h);
+    h = fnv1a64U64(ti.hasConditionalRefs ? 1ULL : 0ULL, h);
+    h = fnv1a64U64(ti.refOffsets.size(), h);
+    for (uint32_t ro : ti.refOffsets) {
+        h = fnv1a64U64(ro, h);
+    }
+    h = fnv1a64U64(ti.heapRefOffsets.size(), h);
+    for (uint32_t hro : ti.heapRefOffsets) {
+        h = fnv1a64U64(hro, h);
+    }
+    if (!visited.insert(canon).second) {
+        return h;
+    }
+    auto isValueComposite = [&](TypeId ft) -> bool {
+        if (!m_types.isValid(ft)) {
+            return false;
+        }
+        const TypeInfo& fti = m_types.get(m_types.canonicalOf(ft));
+        return fti.kind == TypeKind::Struct || fti.kind == TypeKind::Enum || fti.kind == TypeKind::InlineArray || (fti.kind == TypeKind::Nullable && fti.isNullableValue);
+    };
+    if (ti.kind == TypeKind::InlineArray) {
+        h = fnv1a64U64(ti.arrayLen, h);
+        h = fnv1a64U64(ti.elemStride, h);
+        h = fnv1a64Str(canonicalTypeSigString(ti.elemType), h);
+        if (isValueComposite(ti.elemType)) {
+            h = fnv1a64U64(computeTypeLayoutHashImpl(ti.elemType, visited), h);
+        }
+    } else if (ti.kind == TypeKind::Nullable && ti.isNullableValue) {
+        h = fnv1a64U64(ti.nullableHasOffset, h);
+        h = fnv1a64Str(canonicalTypeSigString(ti.elemType), h);
+        if (isValueComposite(ti.elemType)) {
+            h = fnv1a64U64(computeTypeLayoutHashImpl(ti.elemType, visited), h);
+        }
+    }
+    h = fnv1a64U64(ti.subFields.size(), h);
+    for (const auto& sf : ti.subFields) {
+        h = fnv1a64U64(sf.offset, h);
+        h = fnv1a64U64(sf.count, h);
+        h = fnv1a64U64(sf.stride, h);
+        h = fnv1a64Str(canonicalTypeSigString(sf.type), h);
+        if (isValueComposite(sf.type)) {
+            h = fnv1a64U64(computeTypeLayoutHashImpl(sf.type, visited), h);
+        }
+    }
     h = fnv1a64U64(ti.fields.size(), h);
     for (const auto& f : ti.fields) {
         h = fnv1a64Str(f.name + ":" + canonicalTypeSigString(f.type), h);
         h = fnv1a64U64(f.offset, h);
         h = fnv1a64U64(f.explicitAlign, h);
+        if (isValueComposite(f.type)) {
+            h = fnv1a64U64(computeTypeLayoutHashImpl(f.type, visited), h);
+        }
     }
     if (ti.kind == TypeKind::Enum) {
         h = fnv1a64U64(ti.enumVariants.size(), h);
@@ -699,17 +752,70 @@ uint64_t TypeChecker::computeTypeLayoutHash(TypeId tid) const {
             h = fnv1a64Str(ev.name, h);
             h = fnv1a64U64(ev.ordinal, h);
             h = fnv1a64U64(ev.size, h);
+            h = fnv1a64U64(ev.refOffsets.size(), h);
+            for (uint32_t ero : ev.refOffsets) {
+                h = fnv1a64U64(ero, h);
+            }
             for (const auto& ef : ev.fields) {
                 h = fnv1a64Str(ef.name + ":" + canonicalTypeSigString(ef.type), h);
                 h = fnv1a64U64(ef.offsetInEnum, h);
+                if (isValueComposite(ef.type)) {
+                    h = fnv1a64U64(computeTypeLayoutHashImpl(ef.type, visited), h);
+                }
             }
         }
     }
+    visited.erase(canon);
     return h;
 }
 
+uint64_t TypeChecker::computeTypeLayoutHash(TypeId tid) const {
+    std::unordered_set<TypeId> visited;
+    return computeTypeLayoutHashImpl(tid, visited);
+}
+
+uint64_t TypeChecker::computeConstValHash(const ConstVal& cv) const {
+    uint64_t h = fnv1a64Str("constval:" + canonicalTypeSigString(cv.type));
+    h = fnv1a64U64(static_cast<uint64_t>(cv.kind), h);
+    switch (cv.kind) {
+    case ConstVal::Kind::Int:
+        h = fnv1a64U64(cv.intBits, h);
+        break;
+    case ConstVal::Kind::Float: {
+        uint64_t fbits = 0;
+        std::memcpy(&fbits, &cv.floatVal, sizeof(fbits));
+        h = fnv1a64U64(fbits, h);
+        break;
+    }
+    case ConstVal::Kind::Bool:
+        h = fnv1a64U64(cv.boolVal ? 1ULL : 0ULL, h);
+        break;
+    case ConstVal::Kind::Char:
+        h = fnv1a64U64(static_cast<uint64_t>(cv.charVal), h);
+        break;
+    case ConstVal::Kind::String:
+        h = fnv1a64U64(static_cast<uint64_t>(cv.strVal.size()), h);
+        h = fnv1a64Str(cv.strVal, h);
+        break;
+    default:
+        break;
+    }
+    return (h == 0ULL) ? 1ULL : h;
+}
+
+void TypeChecker::recordDepConstContract(const std::string& ownerModule, const std::string& contractKey, const ConstVal& cv, const std::string& useFile) {
+    if (ownerModule.empty() || ownerModule == m_moduleName || contractKey.empty()) {
+        return;
+    }
+    const FileScope* useFs = useFile.empty() ? currentFileScope() : fileScopeByPath(useFile);
+    if (useFs != nullptr && useFs->isDep) {
+        return;
+    }
+    recordImportedBodyContract(ownerModule, contractKey, computeConstValHash(cv));
+}
+
 void TypeChecker::recordImportedBodyContract(const std::string& depMod, const std::string& bodyKey, uint64_t hash) {
-    if (depMod.empty() || depMod == m_moduleName || hash == 0) {
+    if (m_suppressImportRecording || depMod.empty() || depMod == m_moduleName || hash == 0) {
         return;
     }
     std::string fullKey = depMod + "|" + bodyKey;
@@ -717,13 +823,237 @@ void TypeChecker::recordImportedBodyContract(const std::string& depMod, const st
 }
 
 void TypeChecker::recordImportedTypeContract(TypeId tid) {
-    if (!m_types.isValid(tid)) {
+    if (m_suppressImportRecording || !m_types.isValid(tid)) {
         return;
     }
     TypeId canon = m_types.canonicalOf(tid);
     auto sit = m_structs.find(canon);
-    if (sit != m_structs.end() && sit->second.isDep && !sit->second.ownerModule.empty() && sit->second.ownerModule != m_moduleName) {
+    if (sit != m_structs.end() && sit->second.isDep && !sit->second.ownerModule.empty() && sit->second.ownerModule != m_moduleName && (sit->second.visibility == AstVisibility::Public || sit->second.isPublishedApi)) {
         m_recordedImportedTypes.insert(canon);
+    }
+}
+
+void TypeChecker::collectUsedImportedTypes(const HirModule& mod) {
+    std::unordered_set<TypeId> visitedTypes;
+    auto visitType = [&](auto& self, TypeId tid) -> void {
+        if (!m_types.isValid(tid)) {
+            return;
+        }
+        TypeId canon = m_types.canonicalOf(tid);
+        if (!visitedTypes.insert(canon).second) {
+            return;
+        }
+        const TypeInfo& ti = m_types.get(canon);
+        if (ti.kind == TypeKind::Nullable || ti.kind == TypeKind::InlineArray || ti.kind == TypeKind::Range || ti.kind == TypeKind::RawArray) {
+            self(self, ti.elemType);
+            return;
+        }
+        if (ti.kind == TypeKind::Function) {
+            for (TypeId pt : ti.funcParamTypes) {
+                self(self, pt);
+            }
+            self(self, ti.funcReturnType);
+            return;
+        }
+        for (TypeId ga : ti.genericDisplayArgs) {
+            self(self, ga);
+        }
+        auto sit = m_structs.find(canon);
+        if (sit != m_structs.end()) {
+            if (sit->second.isDep && !sit->second.ownerModule.empty() && sit->second.ownerModule != m_moduleName && (sit->second.visibility == AstVisibility::Public || sit->second.isPublishedApi)) {
+                m_recordedImportedTypes.insert(canon);
+            }
+            for (const auto& f : ti.fields) {
+                self(self, f.type);
+            }
+            for (const auto& ev : ti.enumVariants) {
+                for (const auto& ef : ev.fields) {
+                    self(self, ef.type);
+                }
+            }
+        }
+    };
+
+    auto visitLValue = [&](auto& selfExpr, const HirLValue& lv) -> void {
+        visitType(visitType, lv.rootType);
+        if (lv.rootExpr) {
+            selfExpr(selfExpr, *lv.rootExpr);
+        }
+        for (const auto& st : lv.steps) {
+            visitType(visitType, st.resultType);
+            if (st.indexExpr) {
+                selfExpr(selfExpr, *st.indexExpr);
+            }
+            for (const auto& ia : st.indexArgs) {
+                if (ia) {
+                    selfExpr(selfExpr, *ia);
+                }
+            }
+        }
+    };
+
+    auto visitExpr = [&](auto& selfExpr, const HirExpr& e) -> void {
+        visitType(visitType, e.type);
+        visitType(visitType, e.castTargetType);
+        visitType(visitType, e.closureEnvType);
+        if (e.object) {
+            selfExpr(selfExpr, *e.object);
+        }
+        if (e.indexExpr) {
+            selfExpr(selfExpr, *e.indexExpr);
+        }
+        if (e.safeAction) {
+            selfExpr(selfExpr, *e.safeAction);
+        }
+        if (e.fallbackExpr) {
+            selfExpr(selfExpr, *e.fallbackExpr);
+        }
+        for (const auto& a : e.enumPayloadArgs) {
+            if (a) {
+                selfExpr(selfExpr, *a);
+            }
+        }
+        if (e.operand) {
+            selfExpr(selfExpr, *e.operand);
+        }
+        if (e.lhs) {
+            selfExpr(selfExpr, *e.lhs);
+        }
+        if (e.rhs) {
+            selfExpr(selfExpr, *e.rhs);
+        }
+        for (const auto& ca : e.callArgs) {
+            if (ca.value) {
+                selfExpr(selfExpr, *ca.value);
+            }
+            if (ca.isMutPtr) {
+                visitLValue(selfExpr, ca.mutPtrLValue);
+            }
+        }
+        if (e.isMutatingCall) {
+            visitLValue(selfExpr, e.mutatingLValue);
+        }
+        if (e.arrayInitBody) {
+            selfExpr(selfExpr, *e.arrayInitBody);
+        }
+        for (const auto& ae : e.arrayElems) {
+            if (ae) {
+                selfExpr(selfExpr, *ae);
+            }
+        }
+        if (e.closureFunc) {
+            for (const auto& p : e.closureFunc->params) {
+                visitType(visitType, p.type);
+            }
+            visitType(visitType, e.closureFunc->returnType);
+            if (e.closureFunc->body) {
+                selfExpr(selfExpr, *e.closureFunc->body);
+            }
+        }
+        for (const auto& c : e.closureCaptureExprs) {
+            if (c) {
+                selfExpr(selfExpr, *c);
+            }
+        }
+        if (e.cond) {
+            selfExpr(selfExpr, *e.cond);
+        }
+        if (e.thenBranch) {
+            selfExpr(selfExpr, *e.thenBranch);
+        }
+        if (e.elseBranch) {
+            selfExpr(selfExpr, *e.elseBranch);
+        }
+        if (e.whenSubject) {
+            selfExpr(selfExpr, *e.whenSubject);
+        }
+        for (const auto& we : e.whenEntries) {
+            for (const auto& c : we.conditions) {
+                visitType(visitType, c.targetType);
+                if (c.expr) {
+                    selfExpr(selfExpr, *c.expr);
+                }
+            }
+            if (we.body) {
+                selfExpr(selfExpr, *we.body);
+            }
+        }
+        for (const auto& s : e.stmts) {
+            if (!s) {
+                continue;
+            }
+            visitType(visitType, s->varType);
+            visitType(visitType, s->forElemType);
+            visitType(visitType, s->forIterObjType);
+            for (const auto& d : s->destructureItems) {
+                visitType(visitType, d.varType);
+            }
+            if (s->value) {
+                selfExpr(selfExpr, *s->value);
+            }
+            if (s->kind == HirStmt::Kind::Assign || s->kind == HirStmt::Kind::IncDec) {
+                visitLValue(selfExpr, s->lvalue);
+            }
+            if (s->cond) {
+                selfExpr(selfExpr, *s->cond);
+            }
+            if (s->body) {
+                selfExpr(selfExpr, *s->body);
+            }
+            if (s->iterable) {
+                selfExpr(selfExpr, *s->iterable);
+            }
+            if (s->localFunc) {
+                for (const auto& p : s->localFunc->params) {
+                    visitType(visitType, p.type);
+                }
+                visitType(visitType, s->localFunc->returnType);
+                if (s->localFunc->body) {
+                    selfExpr(selfExpr, *s->localFunc->body);
+                }
+            }
+            if (s->expr) {
+                selfExpr(selfExpr, *s->expr);
+            }
+        }
+        if (e.tailExpr) {
+            selfExpr(selfExpr, *e.tailExpr);
+        }
+        if (e.returnValue) {
+            selfExpr(selfExpr, *e.returnValue);
+        }
+        for (const auto& te : e.templateExprs) {
+            if (te) {
+                selfExpr(selfExpr, *te);
+            }
+        }
+    };
+
+    for (const auto& g : mod.globals) {
+        visitType(visitType, g.type);
+        if (g.initExpr) {
+            visitExpr(visitExpr, *g.initExpr);
+        }
+    }
+    for (const auto& hf : mod.functions) {
+        if (hf.isImported || hf.isBuiltin || hf.isPrelude) {
+            continue;
+        }
+        for (const auto& p : hf.params) {
+            visitType(visitType, p.type);
+        }
+        visitType(visitType, hf.returnType);
+        if (hf.body) {
+            visitExpr(visitExpr, *hf.body);
+        }
+    }
+    for (TypeId tid : m_typeOrder) {
+        TypeId canon = m_types.canonicalOf(tid);
+        auto sit = m_structs.find(canon);
+        if (sit == m_structs.end() || sit->second.isDep) {
+            continue;
+        }
+        visitType(visitType, canon);
     }
 }
 
@@ -1005,7 +1335,7 @@ void TypeChecker::finalizeModuleContractsAndImports(HirModule& mod) {
         }
     }
 
-    // 4. 导出与导入类型布局契约
+    // 4. 导出与导入类型布局契约（仅收集下游实际引用到的依赖 public / @PublishedApi 类型）
     std::unordered_set<std::string> seenExpTypes;
     for (TypeId tid : m_typeOrder) {
         TypeId canon = m_types.canonicalOf(tid);
@@ -1014,11 +1344,7 @@ void TypeChecker::finalizeModuleContractsAndImports(HirModule& mod) {
             continue;
         }
         auto sit = m_structs.find(canon);
-        if (sit == m_structs.end()) {
-            continue;
-        }
-        if (sit->second.isDep) {
-            m_recordedImportedTypes.insert(canon);
+        if (sit == m_structs.end() || sit->second.isDep) {
             continue;
         }
         if ((sit->second.ownerModule.empty() || sit->second.ownerModule == m_moduleName) && (sit->second.visibility == AstVisibility::Public || sit->second.isPublishedApi)) {
@@ -1027,11 +1353,15 @@ void TypeChecker::finalizeModuleContractsAndImports(HirModule& mod) {
             }
         }
     }
+    collectUsedImportedTypes(mod);
     std::unordered_set<std::string> seenImpTypes;
     for (TypeId tid : m_recordedImportedTypes) {
         TypeId canon = m_types.canonicalOf(tid);
         auto sit = m_structs.find(canon);
         if (sit == m_structs.end() || !sit->second.isDep || sit->second.ownerModule.empty() || sit->second.ownerModule == m_moduleName) {
+            continue;
+        }
+        if (sit->second.visibility != AstVisibility::Public && !sit->second.isPublishedApi) {
             continue;
         }
         const TypeInfo& ti = m_types.get(canon);
@@ -1096,6 +1426,39 @@ void TypeChecker::finalizeModuleContractsAndImports(HirModule& mod) {
                 std::string bkey = "gtype:" + ns + "::" + gt.name;
                 if (seenExpBodies.insert(bkey).second) {
                     mod.exportedBodyContracts.push_back(HirContractEntry{m_moduleName, bkey, gt.astDecl->bodyTokenHash});
+                }
+            }
+        }
+    }
+    // 导出本模块 public / @PublishedApi 的 const val（顶层及 object / companion）值指纹，防止上游改动常量值而下游未重编
+    for (const auto& [gkey, gi] : m_globals) {
+        (void)gkey;
+        if (gi.isDep || !gi.isConst || !gi.hasConstVal || gi.constContractKey.empty()) {
+            continue;
+        }
+        if (gi.visibility == AstVisibility::Public || gi.isPublishedApi) {
+            if (seenExpBodies.insert(gi.constContractKey).second) {
+                mod.exportedBodyContracts.push_back(HirContractEntry{m_moduleName, gi.constContractKey, computeConstValHash(gi.constVal)});
+            }
+        }
+    }
+    for (TypeId tid : m_typeOrder) {
+        auto sit = m_structs.find(tid);
+        if (sit == m_structs.end() || sit->second.isDep) {
+            continue;
+        }
+        const auto& meta = sit->second;
+        if (meta.declKind != AstTypeDeclKind::Object && meta.declKind != AstTypeDeclKind::Companion) {
+            continue;
+        }
+        for (const auto& pname : meta.propOrder) {
+            auto pit = meta.props.find(pname);
+            if (pit == meta.props.end() || !pit->second.isConst || !pit->second.hasConstVal || pit->second.constContractKey.empty()) {
+                continue;
+            }
+            if (pit->second.visibility == AstVisibility::Public || pit->second.isPublishedApi) {
+                if (seenExpBodies.insert(pit->second.constContractKey).second) {
+                    mod.exportedBodyContracts.push_back(HirContractEntry{m_moduleName, pit->second.constContractKey, computeConstValHash(pit->second.constVal)});
                 }
             }
         }

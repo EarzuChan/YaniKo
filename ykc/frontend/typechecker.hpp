@@ -71,10 +71,33 @@ private:
         }
     };
 
+    struct ConstVal {
+        enum class Kind : uint8_t {
+            None = 0,
+            Int,
+            Float,
+            Bool,
+            Char,
+            String
+        };
+        Kind kind = Kind::None;
+        TypeId type = INVALID_TYPE_ID;
+        uint64_t intBits = 0;
+        double floatVal = 0.0;
+        bool boolVal = false;
+        uint32_t charVal = 0;
+        std::string strVal;
+    };
+
     struct GlobalInfo {
-        uint32_t id = 0;
+        uint32_t id = INVALID_LIR_ID;
         bool isVal = true;
         bool isConst = false;
+        bool hasConstVal = false;
+        ConstVal constVal;
+        std::string constContractKey;
+        const AstGlobalVarDecl* astDecl = nullptr;
+        std::string sourceFile;
         bool isLateinit = false;
         AstVisibility visibility = AstVisibility::Internal;
         bool isPublishedApi = false;
@@ -188,24 +211,6 @@ private:
     std::unique_ptr<HirExpr> checkMemberAccessOnExpr(const SourceLoc& loc, const std::string& name, std::unique_ptr<HirExpr> objHir);
     std::unique_ptr<HirExpr> checkCallOnMemberExpr(const AstExpr& expr, std::unique_ptr<HirExpr> recv, const std::string& mName, const AstExpr* rawRecvAst, TypeId expectedType);
 
-    struct ConstVal {
-        enum class Kind : uint8_t {
-            None = 0,
-            Int,
-            Float,
-            Bool,
-            Char,
-            String
-        };
-        Kind kind = Kind::None;
-        TypeId type = INVALID_TYPE_ID;
-        uint64_t intBits = 0;
-        double floatVal = 0.0;
-        bool boolVal = false;
-        uint32_t charVal = 0;
-        std::string strVal;
-    };
-
     struct FuncSig {
         uint32_t id = 0;
         std::string name;
@@ -261,7 +266,13 @@ private:
         SourceLoc loc;
         AstVisibility visibility = AstVisibility::Internal;
         AstVisibility setterVisibility = AstVisibility::Internal;
+        bool isPublishedApi = false;
         bool isVal = true;
+        bool isConst = false;
+        bool hasConstVal = false;
+        bool constChecking = false;
+        ConstVal constVal;
+        std::string constContractKey;
         bool isOverride = false;
         bool hasBackingField = true;
         bool isLateinit = false;
@@ -667,6 +678,8 @@ private:
     void collectAndCheckTypes(HirModule& mod);
     void resolveSupertypesAndCheckInterfaces(HirModule& mod);
     void registerTypeMembers(TypeId tid, HirModule& mod);
+    void inferOneTypeUntypedProperties(TypeId tid, HirModule& mod);
+    void inferUntypedMemberProperties(HirModule& mod);
     void synthesizeTypeSpecialMembers(StructMeta& meta, HirModule& mod);
     void checkPropertyAccessors(StructMeta& meta, HirModule& mod);
     void validateOperatorFunc(const FuncSig& sig, const std::string& file);
@@ -724,13 +737,41 @@ private:
     TypeId checkLocalOrAnonType(const AstTypeDecl& decl, bool isAnonymous, TypeId expectedType);
 
     std::unique_ptr<HirExpr> checkExpr(const AstExpr& expr, TypeId expectedType, bool isStmtPosition);
-    std::unique_ptr<HirExpr> checkBlock(const AstExpr& blockExpr, TypeId expectedType, bool isStmtPosition);
-    std::unique_ptr<HirExpr> checkWhenExpr(const AstExpr& expr, TypeId expectedType, bool isStmtPosition);
-    std::unique_ptr<HirExpr> checkCallExpr(const AstExpr& expr, TypeId expectedType);
+    YK_NOINLINE std::unique_ptr<HirExpr> checkLiteralExpr(const AstExpr& expr, TypeId expectedType);
+    YK_NOINLINE std::unique_ptr<HirExpr> checkStringTemplateExpr(const AstExpr& expr);
+    YK_NOINLINE std::unique_ptr<HirExpr> checkThisExpr(const AstExpr& expr);
+    YK_NOINLINE std::unique_ptr<HirExpr> checkObjectExpr(const AstExpr& expr, TypeId expectedType);
+    YK_NOINLINE std::unique_ptr<HirExpr> checkIdentExpr(const AstExpr& expr);
+    YK_NOINLINE std::unique_ptr<HirExpr> checkMemberAccessExpr(const AstExpr& expr);
+    YK_NOINLINE std::unique_ptr<HirExpr> checkSafeMemberAccessExpr(const AstExpr& expr);
+    YK_NOINLINE std::unique_ptr<HirExpr> checkIndexAccessExpr(const AstExpr& expr);
+    YK_NOINLINE std::unique_ptr<HirExpr> checkUnaryExpr(const AstExpr& expr, TypeId expectedType);
+    YK_NOINLINE std::unique_ptr<HirExpr> checkNullAssertExpr(const AstExpr& expr);
+    YK_NOINLINE std::unique_ptr<HirExpr> checkPropagateExpr(const AstExpr& expr);
+    YK_NOINLINE std::unique_ptr<HirExpr> checkTypeCheckExpr(const AstExpr& expr);
+    YK_NOINLINE std::unique_ptr<HirExpr> checkTypeCastExpr(const AstExpr& expr);
+    YK_NOINLINE std::unique_ptr<HirExpr> checkBinaryExpr(const AstExpr& expr, TypeId expectedType);
+    YK_NOINLINE std::unique_ptr<HirExpr> checkLambdaOrFuncRefSamExpr(const AstExpr& expr, TypeId expectedType);
+    YK_NOINLINE std::unique_ptr<HirExpr> checkIfExpr(const AstExpr& expr, TypeId expectedType, bool isStmtPosition);
+    YK_NOINLINE std::unique_ptr<HirExpr> checkReturnExpr(const AstExpr& expr);
+    YK_NOINLINE std::unique_ptr<HirExpr> checkBreakOrContinueExpr(const AstExpr& expr);
+    YK_NOINLINE std::unique_ptr<HirExpr> checkBlock(const AstExpr& blockExpr, TypeId expectedType, bool isStmtPosition);
+    YK_NOINLINE std::unique_ptr<HirExpr> checkWhenExpr(const AstExpr& expr, TypeId expectedType, bool isStmtPosition);
+    YK_NOINLINE std::unique_ptr<HirExpr> checkCallExpr(const AstExpr& expr, TypeId expectedType);
     std::unique_ptr<HirExpr> checkInlineArrayCtor(const AstExpr& expr, TypeId expectedType);
     std::unique_ptr<HirExpr> checkInlineArrayOf(const AstExpr& expr, TypeId expectedType);
     std::unique_ptr<HirStmt> checkStmt(const AstStmt& stmt);
-    std::unique_ptr<HirStmt> checkLocalFuncStmt(const AstFuncDecl& decl);
+    YK_NOINLINE std::unique_ptr<HirStmt> checkVarDeclStmt(const AstStmt& stmt);
+    YK_NOINLINE std::unique_ptr<HirStmt> checkDestructureDeclStmt(const AstStmt& stmt);
+    YK_NOINLINE std::unique_ptr<HirStmt> checkAssignStmt(const AstStmt& stmt);
+    YK_NOINLINE std::unique_ptr<HirStmt> checkIncDecStmt(const AstStmt& stmt);
+    YK_NOINLINE std::unique_ptr<HirStmt> checkWhileStmt(const AstStmt& stmt);
+    YK_NOINLINE std::unique_ptr<HirStmt> checkDoWhileStmt(const AstStmt& stmt);
+    YK_NOINLINE std::unique_ptr<HirStmt> checkForStmt(const AstStmt& stmt);
+    YK_NOINLINE std::unique_ptr<HirStmt> checkDeferStmt(const AstStmt& stmt);
+    YK_NOINLINE std::unique_ptr<HirStmt> checkLocalTypeStmt(const AstStmt& stmt);
+    YK_NOINLINE std::unique_ptr<HirStmt> checkExprStmt(const AstStmt& stmt);
+    YK_NOINLINE std::unique_ptr<HirStmt> checkLocalFuncStmt(const AstFuncDecl& decl);
     bool checkLValue(const AstExpr& expr, HirLValue& out, bool requireWritable, std::string& outErrReason);
     bool isWritableLValue(const AstExpr& expr, std::string& outErrReason);
     bool isTypeVisibleAndDegradeAnon(TypeId& ioType, AstVisibility vis, const SourceLoc& loc, const std::string& file);
@@ -739,7 +780,13 @@ private:
     bool isSameOrNestedTypeAccess(TypeId ownerType) const;
     TypeId commonReferenceType(TypeId a, TypeId b);
     bool exprUsesFieldKeyword(const AstExpr* expr) const;
-    void collectAssignedFields(const AstExpr* expr, std::unordered_map<uint32_t, bool>& outAssigned, TypeId ownerType) const;
+    struct FieldAssignState {
+        std::unordered_set<uint32_t> def;
+        std::unordered_set<uint32_t> maybe;
+        bool diverges = false;
+    };
+    void analyzeHirFieldAssignments(const HirExpr& expr, uint32_t selfLocalId, TypeId ownerType, const std::string& file, FieldAssignState& state, bool inLoop = false);
+    bool isWhenHirExhaustive(const HirExpr& expr) const;
 
     int matchOverload(const std::vector<uint32_t>& candidates, const std::vector<AstCallArgView>& callArgs, const std::vector<TypeId>* precheckedArgTypes, uint32_t& outMatchedId, std::vector<uint32_t>& outEvalOrderParamIdx,
                       const SourceLoc& callLoc, const std::string& funcDisplayName, const StructMeta* ownerMeta = nullptr);
@@ -762,9 +809,9 @@ private:
     TypeId unwrapFunExpected(TypeId expectedType) const;
     bool checkTypeCheckAndCastTargetAllowed(TypeId targetType, const SourceLoc& loc, const char* op) const;
     std::unique_ptr<HirExpr> wrapSamLambdaOrFuncRef(TypeId samIfaceType, const AstExpr& argAst, const SourceLoc& loc, const std::string& implicitLabel);
-    std::unique_ptr<HirExpr> checkLambdaExpr(const AstExpr& expr, TypeId expectedType, const std::string& implicitLabel, bool isInlineLambda = false, bool isCrossinline = false, const std::vector<TypeId>* overrideParamTypes = nullptr,
-                                             bool overrideIsRecvFn = false);
-    std::unique_ptr<HirExpr> checkFuncRefExpr(const AstExpr& expr, TypeId expectedType);
+    YK_NOINLINE std::unique_ptr<HirExpr> checkLambdaExpr(const AstExpr& expr, TypeId expectedType, const std::string& implicitLabel, bool isInlineLambda = false, bool isCrossinline = false,
+                                                         const std::vector<TypeId>* overrideParamTypes = nullptr, bool overrideIsRecvFn = false);
+    YK_NOINLINE std::unique_ptr<HirExpr> checkFuncRefExpr(const AstExpr& expr, TypeId expectedType);
     std::unique_ptr<HirExpr> checkClosureCall(const AstExpr& expr, std::unique_ptr<HirExpr> calleeHir, const std::vector<AstCallArgView>& args);
 
     uint32_t allocLocalId();
@@ -782,6 +829,13 @@ private:
     const LocalFuncInfo* lookupLocalFunc(const std::string& name) const;
     const std::vector<uint32_t>* lookupLocalFuncOverloads(const std::string& name) const;
     const GlobalInfo* lookupGlobal(const std::string& name) const;
+    const GlobalInfo* lookupGlobalInFile(const std::string& name, const std::string& file) const;
+    GlobalInfo* lookupGlobalInFileMut(const std::string& name, const std::string& file);
+    bool ensureGlobalConstEvaluated(GlobalInfo& gi);
+    bool ensurePropConstEvaluated(StructMeta& meta, PropMeta& pm);
+    std::unique_ptr<HirExpr> makeConstValExpr(const ConstVal& cv, const SourceLoc& loc) const;
+    uint64_t computeConstValHash(const ConstVal& cv) const;
+    void recordDepConstContract(const std::string& ownerModule, const std::string& contractKey, const ConstVal& cv, const std::string& useFile);
     bool lookupBoundaryConstant(const std::string& typeName, const std::string& memberName, ConstVal& outVal) const;
     uint32_t nextLoopId();
 
@@ -806,8 +860,10 @@ private:
     std::string computeFuncExportSymbolKey(const FuncSig& sig) const;
     uint64_t computeFuncSigHash(const FuncSig& sig) const;
     uint64_t computeTypeLayoutHash(TypeId tid) const;
+    uint64_t computeTypeLayoutHashImpl(TypeId tid, std::unordered_set<TypeId>& visited) const;
     void recordImportedBodyContract(const std::string& depMod, const std::string& bodyKey, uint64_t hash);
     void recordImportedTypeContract(TypeId tid);
+    void collectUsedImportedTypes(const HirModule& mod);
     void materializeSharedGenericExports(HirModule& mod);
     void finalizeModuleContractsAndImports(HirModule& mod);
     std::unique_ptr<HirExpr> buildVarargListExpr(TypeId elemType, const std::vector<AstCallArgView>& varargViews, const SourceLoc& callLoc);
@@ -848,6 +904,8 @@ private:
     std::vector<PendingGenericTypeBody> m_pendingGenericTypeBodies;
     std::vector<PendingGenericFuncBody> m_pendingGenericFuncBodies;
     bool m_inGenericInstantiation = false;
+    bool m_suppressImportRecording = false;
+    bool m_topLevelFuncsRegistered = false;
     std::unordered_map<TypeId, TypeId> m_autoBoxedClasses;
     std::unordered_map<std::string, TypeId> m_boundInterfaceCache;
     std::unordered_map<std::string, AnnotationClassMeta> m_annotationClasses;
@@ -855,7 +913,7 @@ private:
     std::unordered_map<std::string, std::vector<ExtensionPropMeta>> m_extProps;
 
     std::unordered_map<std::string, GlobalInfo> m_globals;
-    std::unordered_map<std::string, ConstVal> m_constVals;
+    std::unordered_set<const AstStructFieldDecl*> m_constFieldEvalStack;
     std::unordered_map<std::string, std::vector<uint32_t>> m_funcOverloads;
     std::vector<FuncSig> m_funcSigs;
     std::vector<bool> m_funcChecked;

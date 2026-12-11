@@ -1228,3 +1228,218 @@ inline fun badCap(f: () -> Unit): () -> Unit = { f() }
 )",
                    "crossinline");
 }
+
+YK_TEST(bugfix_const_val_definite_assign_and_file_scope) {
+    auto expectFailWith = [](const std::string& src, const std::string& needle) {
+        yk::DiagnosticEngine diag("bf_neg.yk");
+        (void)compileToHir(src, diag);
+        YK_ASSERT_TRUE(diag.hasErrors());
+        bool found = false;
+        for (const auto& d : diag.items()) {
+            if (d.message.find(needle) != std::string::npos) {
+                found = true;
+                break;
+            }
+        }
+        YK_ASSERT_TRUE(found);
+    };
+
+    auto expectOk = [](const std::string& src) {
+        yk::DiagnosticEngine diag("bf_ok.yk");
+        (void)compileToHir(src, diag);
+        YK_ASSERT_FALSE(diag.hasErrors());
+    };
+
+    // 1. const val 只能位于顶层、object 或 companion；在 class / struct / interface / enum 中必须报错
+    expectFailWith(R"(
+class BadCls {
+    const val X: Int = 1
+}
+)",
+                   "only allowed on top-level, 'object', or 'companion'");
+
+    expectFailWith(R"(
+struct BadSt {
+    const val X: Int = 1
+}
+)",
+                   "only allowed on top-level, 'object', or 'companion'");
+
+    expectFailWith(R"(
+enum BadEn {
+    A;
+    const val X: Int = 1
+}
+)",
+                   "only allowed on top-level, 'object', or 'companion'");
+
+    expectFailWith(R"(
+interface BadIf {
+    const val X: Int = 1
+}
+)",
+                   "only allowed on top-level, 'object', or 'companion'");
+
+    // 2. object / companion 中 const val 可用于 InlineArray 长度、@Align（含宿主类型内非限定直接引用 companion 常量）以及顶层 const val 表达式
+    expectOk(R"(
+object Limits {
+    const val LEN: Int = 4
+    const val ALIGN: Int = 16
+}
+class Holder {
+    companion {
+        const val DOUBLE_LEN: Int = Limits.LEN * 2
+    }
+}
+struct Packet(@Align(PKT_ALIGN) var payload: InlineArray<Byte, PKT_SIZE>) {
+    companion {
+        const val PKT_ALIGN: Int = 16
+        const val PKT_SIZE: Int = 32
+    }
+}
+const val TOP_DERIVED: Int = Holder.DOUBLE_LEN + 1
+@Align(Limits.ALIGN)
+struct AlignedBuf(var data: InlineArray<Int, TOP_DERIVED>)
+operator fun String.set(idx: Int, ch: Char) {}
+const val GREET: String = "hello"
+fun testConstNonWritableLValue() {
+    GREET[0] = 'H'
+}
+)");
+
+    // object 内 const val 类型不匹配仅报单条类型不匹配错误，不重报非常量表达式错误
+    {
+        yk::DiagnosticEngine diag("const_dup.yk");
+        (void)compileToHir("object BadObj {\n    const val N: Int = \"oops\"\n}\n", diag);
+        YK_ASSERT_TRUE(diag.hasErrors());
+        YK_ASSERT_EQ(diag.items().size(), static_cast<size_t>(1));
+        YK_ASSERT_TRUE(diag.items()[0].message.find("type mismatch in 'const val'") != std::string::npos);
+    }
+
+    // 3. 3.2: class 与 struct 的 val 明确赋值（if/else、穷尽 when、分支缺失、重复赋值、循环赋值、委托次构造禁止再赋 val）
+    expectOk(R"(
+enum Color { R, G }
+class GoodCls(flag: Boolean, c: Color) {
+    val a: Int
+    val b: Int
+    init {
+        if (flag) {
+            a = 1
+        } else {
+            a = 2
+        }
+        when (c) {
+            Color.R -> b = 10
+            Color.G -> b = 20
+        }
+    }
+}
+struct GoodSt {
+    val v: Int
+    constructor(flag: Boolean) {
+        if (flag) {
+            v = 3
+        } else {
+            v = 4
+        }
+    }
+}
+)");
+
+    // 缺 else 分支导致 val 未必赋值
+    expectFailWith(R"(
+class MissingElse(flag: Boolean) {
+    val a: Int
+    init {
+        if (flag) {
+            a = 1
+        }
+    }
+}
+)",
+                   "must be initialized");
+
+    expectFailWith(R"(
+struct MissingElseSt {
+    val a: Int
+    constructor(flag: Boolean) {
+        if (flag) {
+            a = 1
+        }
+    }
+}
+)",
+                   "must be initialized");
+
+    // 重复赋 val 报错
+    expectFailWith(R"(
+class DoubleAssign {
+    val a: Int
+    init {
+        a = 1
+        a = 2
+    }
+}
+)",
+                   "cannot be reassigned");
+
+    // 循环内赋 val 报错
+    expectFailWith(R"(
+struct LoopAssign {
+    val a: Int
+    constructor(n: Int) {
+        var i = 0
+        while (i < n) {
+            a = i
+            i++
+        }
+    }
+}
+)",
+                   "cannot be reassigned");
+
+    // 委托 : this(...) 的次构造体禁止篡改 val 字段
+    expectFailWith(R"(
+class DelegatingCtor(val x: Int) {
+    constructor() : this(1) {
+        x = 2
+    }
+}
+)",
+                   "cannot be reassigned");
+
+    // 4. 同模块多文件：不同命名空间同名 const val 互不串值，且次文件字段推断按次文件作用域解析并报次文件路径
+    {
+        std::string fA = R"(
+namespace m.a
+public const val K: Int = 10
+)";
+        std::string fB = R"(
+namespace m.b
+import m.a.K as KA
+public const val K: Int = 20
+private fun secretVal(): Int = KA + K
+public class BoxB {
+    private var inferred = secretVal()
+    private var bad: UnknownType = 1
+}
+)";
+        yk::DiagnosticEngine diag("a.yk");
+        yk::Lexer lexA(fA, diag);
+        yk::Parser parA(lexA.tokenize(), diag);
+        auto astA = parA.parseModule();
+        yk::Lexer lexB(fB, diag);
+        yk::Parser parB(lexB.tokenize(), diag);
+        auto astB = parB.parseModule();
+        yk::TypeChecker tc("m", "a.yk", diag);
+        std::vector<yk::ModuleFileInput> inputs;
+        inputs.push_back(yk::ModuleFileInput{"m", "a.yk", false, true, &astA});
+        inputs.push_back(yk::ModuleFileInput{"m", "b.yk", false, true, &astB});
+        (void)tc.checkFiles(inputs);
+        YK_ASSERT_TRUE(diag.hasErrors());
+        // 确认仅报 b.yk 上的 UnknownType 错误，且文件名精确为 b.yk，secretVal 推断正常无误报
+        YK_ASSERT_EQ(diag.items().size(), static_cast<size_t>(1));
+        YK_ASSERT_EQ(diag.items()[0].file, std::string("b.yk"));
+        YK_ASSERT_TRUE(diag.items()[0].message.find("UnknownType") != std::string::npos);
+    }
+}

@@ -1,0 +1,12 @@
+in:outer
+in:inner
+vclose:inner
+innerVal=42
+close:outer
+after_use
+defer_inl:6
+defer_inl:6
+prop=15,null
+brk_acc=6
+const=4,9,1
+def=10,2,8,16

@@ -317,6 +317,12 @@ target("yani")
             'YK_DEFAULT_STD_DIR="' .. norm(path.join(os.projectdir(), "std")) .. '"',
             'YK_DEFAULT_IMAGE_SUPPORT_SRC="' .. norm(path.join(os.projectdir(), "ykrt", "core", "image_support.c")) .. '"'
         )
+        local tc = get_config("toolchain") or "clang-cl"
+        if tc == "llvm" or tc == "clang" then
+            target:add("ldflags", "-Wl,/STACK:16777216", { force = true })
+        else
+            target:add("ldflags", "/STACK:16777216", { force = true })
+        end
     end)
 target_end()
 

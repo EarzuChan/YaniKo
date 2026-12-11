@@ -4,6 +4,9 @@
 #include "frontend/typechecker.hpp"
 #include "lowering/lowering.hpp"
 #include "test_framework.hpp"
+#include "yaniko/compiler.h"
+
+#include <windows.h>
 
 #include <string>
 
@@ -153,4 +156,112 @@ fun test(a: Animal, f: (Int) -> Int, optF: ((Int) -> Int)?): String {
     YK_ASSERT_CONTAINS(dump, "any.eq");
     YK_ASSERT_CONTAINS(dump, "any.hash");
     YK_ASSERT_CONTAINS(dump, "any.to_string");
+}
+
+YK_TEST(lowering_deep_nested_use_and_if_within_1mb_stack) {
+    // 回归：模拟 Windows 默认 1 MB 栈线程调用编译器，验证深层嵌套 .use 与深层嵌套 if 不会栈溢出
+    struct CompileJob {
+        const char* src = nullptr;
+        size_t len = 0;
+        bool okBytecode = false;
+        bool okC11 = false;
+    };
+
+    auto runOn1MbStack = [](const std::string& src) -> std::pair<bool, bool> {
+        CompileJob job{src.data(), src.size(), false, false};
+        auto proc = [](LPVOID param) -> DWORD {
+            auto* j = static_cast<CompileJob*>(param);
+            auto compileOne = [&](YkCompileMode mode) -> bool {
+                YkCompileOptions opts{};
+                opts.module_name = "deep_stack_test";
+                opts.file_path = "deep_stack_test.yk";
+                opts.source_utf8 = j->src;
+                opts.source_len = j->len;
+                opts.mode = mode;
+                opts.arch = YK_ARCH_X64;
+                YkCompileResult* res = yk_compile(&opts);
+                bool ok = (res != nullptr && yk_compile_succeeded(res) != 0);
+                yk_compile_result_destroy(res);
+                return ok;
+            };
+            j->okBytecode = compileOne(YK_COMPILE_BYTECODE);
+            j->okC11 = compileOne(YK_COMPILE_C11);
+            return 0;
+        };
+        constexpr SIZE_T kDefaultWinStack = 1u * 1024u * 1024u;
+        HANDLE th = CreateThread(nullptr, kDefaultWinStack, proc, &job, STACK_SIZE_PARAM_IS_A_RESERVATION, nullptr);
+        YK_ASSERT_TRUE(th != nullptr);
+        WaitForSingleObject(th, INFINITE);
+        CloseHandle(th);
+        return {job.okBytecode, job.okC11};
+    };
+
+    const std::string nestedUseSrc = R"(
+class Res(public val id: Int) : AutoCloseable {
+    public override fun close() {}
+}
+
+enum Ev {
+    None,
+    Key(k: Int),
+    Mouse(x: Int)
+}
+
+fun main(): Int {
+    var acc = 0
+    Res(1).use { r1 ->
+        Res(2).use { r2 ->
+            Res(3).use { r3 ->
+                Res(4).use { r4 ->
+                    var i = 0
+                    while (i < 2) {
+                        var j = 0
+                        while (j < 2) {
+                            val ev: Ev = Ev.Key(1)
+                            when (ev) {
+                                is Ev.None -> { acc += 1 }
+                                is Ev.Key -> {
+                                    when (ev.k) {
+                                        1 -> {
+                                            if (r1.id > 0) {
+                                                if (r2.id > 0) {
+                                                    if (r3.id > 0 && r4.id > 0) {
+                                                        acc += r1.id + r2.id + r3.id + r4.id
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        else -> {}
+                                    }
+                                }
+                                is Ev.Mouse -> { acc += ev.x }
+                            }
+                            j++
+                        }
+                        i++
+                    }
+                    0
+                }
+            }
+        }
+    }
+    return acc
+}
+)";
+    auto [useBcOk, useC11Ok] = runOn1MbStack(nestedUseSrc);
+    YK_ASSERT_TRUE(useBcOk);
+    YK_ASSERT_TRUE(useC11Ok);
+
+    std::string deepIfSrc = "fun main(): Int {\n    var x = 0\n";
+    for (int i = 0; i < 25; ++i) {
+        deepIfSrc += "    if (true) {\n";
+    }
+    deepIfSrc += "    x = x + 1\n";
+    for (int i = 0; i < 25; ++i) {
+        deepIfSrc += "    }\n";
+    }
+    deepIfSrc += "    return x\n}\n";
+    auto [ifBcOk, ifC11Ok] = runOn1MbStack(deepIfSrc);
+    YK_ASSERT_TRUE(ifBcOk);
+    YK_ASSERT_TRUE(ifC11Ok);
 }

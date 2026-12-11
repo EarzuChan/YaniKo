@@ -1248,7 +1248,7 @@ YkVmModule* ykvm_load_module(const uint8_t* data, size_t size, char* err_buf, si
         }
         for (uint32_t i = 0u; i < mod->import_func_count; ++i) {
             if (!read_str(&r, &mod->import_funcs[i].module_name, NULL) || !read_str(&r, &mod->import_funcs[i].symbol_key, NULL) || !read_u64(&r, &mod->import_funcs[i].sig_hash) || !read_u32(&r, &mod->import_funcs[i].call_sig_idx) ||
-                !read_u8(&r, &mod->import_funcs[i].first_param_mut_ref) || mod->import_funcs[i].call_sig_idx >= mod->call_sig_count) {
+                !read_u8(&r, &mod->import_funcs[i].first_param_mut_ref) || !read_u32(&r, &mod->import_funcs[i].mut_ptr_mask) || mod->import_funcs[i].call_sig_idx >= mod->call_sig_count) {
                 snprintf(err_buf, err_cap, "invalid bytecode: bad import function entry");
                 ykvm_free_module(mod);
                 return NULL;

@@ -327,11 +327,11 @@ std::vector<uint8_t> emitBytecode(const LirModule& mod, DiagnosticEngine& diag) 
         ef.fileIndex = internFile(fn.sourceFile);
         ef.retTypeIdx = mod.types.isValid(fn.returnType) ? fn.returnType : 0u;
         ef.firstParamMutRef = fn.firstParamIsMutatingRef ? 1u : 0u;
-        ef.isNative = fn.isNative ? 1u : 0u;
-        ef.nativeIndex = fn.isNative ? internNative(fn.nativeName) : 0u;
-        ef.isExternal = fn.isExternal ? 1u : 0u;
-        ef.externalIndex = fn.isExternal ? internExternal(fn.externalDll, fn.externalSymbol) : 0u;
-        if (fn.isExternal) {
+        ef.isNative = (fn.isNative && !fn.isImported) ? 1u : 0u;
+        ef.nativeIndex = (fn.isNative && !fn.isImported) ? internNative(fn.nativeName) : 0u;
+        ef.isExternal = (fn.isExternal && !fn.isImported) ? 1u : 0u;
+        ef.externalIndex = (fn.isExternal && !fn.isImported) ? internExternal(fn.externalDll, fn.externalSymbol) : 0u;
+        if (fn.isExternal && !fn.isImported) {
             ef.externalParamModes.reserve(fn.paramTypes.size());
             for (size_t pi = 0; pi < fn.paramTypes.size(); ++pi) {
                 ExternalParamMode pm = (pi < fn.externalParamModes.size()) ? fn.externalParamModes[pi] : ExternalParamMode::Value;
@@ -823,6 +823,15 @@ std::vector<uint8_t> emitBytecode(const LirModule& mod, DiagnosticEngine& diag) 
                         }
                     }
                     emitWithLine(yk_encode_insn_abc(YK_OP_CALL_IMPORT, static_cast<uint8_t>(inst.args.size()), dstReg, argWindowBase, static_cast<uint16_t>(inst.targetId)), line);
+                    if (calleeFn.isExternal) {
+                        for (size_t ai = 0; ai < inst.args.size(); ++ai) {
+                            if (ai < calleeFn.externalParamModes.size() && calleeFn.externalParamModes[ai] == ExternalParamMode::MutPtr && ai < calleeFn.paramTypes.size() && !mod.types.isAggregate(calleeFn.paramTypes[ai])) {
+                                uint16_t srcReg = static_cast<uint16_t>(inst.args[ai]);
+                                uint16_t winReg = static_cast<uint16_t>(argWindowBase + ai);
+                                emitWithLine(yk_encode_insn_abc(YK_OP_MOV, 0u, srcReg, winReg, 0u), line);
+                            }
+                        }
+                    }
                     break;
                 }
                 case LirOp::IsInstance:
@@ -1190,6 +1199,15 @@ std::vector<uint8_t> emitBytecode(const LirModule& mod, DiagnosticEngine& diag) 
         writeU64(out, imp.sigHash);
         writeU32(out, importCallSigIndices[ii]);
         writeU8(out, impFn.firstParamIsMutatingRef ? 1u : 0u);
+        uint32_t mutPtrMask = 0u;
+        if (impFn.isExternal) {
+            for (size_t pi = 0; pi < impFn.externalParamModes.size() && pi < 32u; ++pi) {
+                if (impFn.externalParamModes[pi] == ExternalParamMode::MutPtr) {
+                    mutPtrMask |= (1u << static_cast<uint32_t>(pi));
+                }
+            }
+        }
+        writeU32(out, mutPtrMask);
     }
 
     auto writeContractVec = [&](const std::vector<LirContractEntry>& vec) {

@@ -430,6 +430,7 @@ fun draw() {
 - **句柄、指针与按值 `struct`**：不透明句柄（如 `HWND`、`HANDLE`）与裸指针统一用 `NInt` / `NUInt`（`0` 为空指针）。按值传参或按值返回的外部兼容 `struct` 大小不得超过 16 字节（超出须改用 `@Ptr` / `@MutPtr`）；`InlineArray<T, N>` 只经 `@Ptr` / `@MutPtr` 传首地址。
 - **`@Ptr` 与 `@MutPtr`**：`@Ptr` 可传任意值表达式，修饰可空类型 `@Ptr x: T?` 时 `null` 传 `NULL`、非空传值地址且不写回；`@MutPtr` 仅修饰非空外部兼容值类型，调用处须为可写左值，调用返回后写回左值。
 - **`@WStr`、`@CStr` 与 `LastError`**：值为 `null` 时均传 `NULL`；非空 `@WStr` 在调用期生成以 `L'\0'` 结尾的临时 UTF-16LE 缓冲并于返回时释放，非空 `@CStr` 直接传 `String` 内部以 `\0` 结尾的 UTF-8 首地址。运行时保证 `@External` 返回清理路径不覆盖当前线程的 Win32 `LastError`。
+- **可见性与跨模块**：`@Native` 与 `@External` 函数同样遵循常规可见性（`public` / `internal` / `private` 及 `@PublishedApi`），跨模块调用保持完整参数语义（含 `@MutPtr` 写回）。
 
 ## 10. 热替换规则
 
