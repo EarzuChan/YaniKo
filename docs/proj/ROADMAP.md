@@ -111,6 +111,28 @@
 
 - 用纯 YaniKo 代码编写一套模拟声明式作用域嵌套（含双接收器成员扩展、`@DslMarker` 隔离、属性委托、`Result` 链式 `?.` 与 `?` 传播、值类型泛型 `MutableList<Vec2>` 原地修改、内联 `forEach` 中的非局部返回）的综合测试集，双模编译运行全过。
 - 多模块工程中 AOT 模块与字节码模块互相依赖、双向调用，结果在双模下一致；契约指纹不匹配的模块被拒绝装载并报出原因。
+- M4 关闭（M4ex 开启）时 `batch5` 封存，此后的新决策写入 `batch6`。
+
+---
+
+## M4ex：构建系统、AOT 工具链轻量化与清单解耦（xmake + Clang/LLD + 多 YAML）
+
+目标：将仓库构建系统从 CMake 一次性切换为 `xmake`，将用户侧 `yani build --aot` 后端从强依赖本机 MSVC / `libcmt.lib` 切换为轻量外部 Clang + `lld-link`，并确立进 Git 的 `yaniko.module.yaml` 与不进 Git 的 `yaniko.local.yaml` 本机配置解耦骨架，在完整保留 `.ykn` 零 CRT 约束、`@External` / `@Native` 与双模混跑的前提下，减轻开发与分发负担（详见 [m4ex.md](m4ex.md)）。
+
+范围：
+
+- 开发侧构建转轨：以 `xmake.lua` 完整替代 `CMakeLists.txt`、`CMakePresets.json` 与 `cmake/` 脚本（含 `ykrt_core` 零 `ykrt_vm` 符号检查、`std` 源码嵌入生成、`format-check` 与测试入口），不搞长期双轨。
+- 模块清单与本机环境解耦（见 [B6-2](../adr/batch6/2：模块清单拆为几个yaniko.xxx.yaml.md)）：将模块清单统一更名为 `yaniko.module.yaml`（不留旧名兼容别名），新增仅由 CLI 向上父目录查找读取、不进 Git 的 `yaniko.local.yaml`（首期仅含 `llvm_dir`，`ykc` 内核完全不感知）。
+- 用户侧 AOT 后端转轨（见 [B6-1](../adr/batch6/1：构建系统与AOT工具链转轨xmake与Clang-LLD.md)）：`yani.exe` 保持轻量不内置编译器，执行 `--aot` 时按“命令行显式参数/环境变量 -> 最近祖先 `yaniko.local.yaml` 的 `llvm_dir` -> 相邻 `toolchain/` 目录（供安装包可选捆绑）-> 系统 `PATH`”四级探测外部 `clang` + `lld-link`（Windows-MSVC target，显式路径缺失工具时直接报错不静默回退），生成 C11 仅依赖 Clang 内置 freestanding 头与 `aot.h`，彻底脱离 Visual Studio Build Tools 与 Windows SDK。
+- 零 `libcmt.lib` 支持：在 `ykimage_support` 中补齐 Clang 兼容分支（`-fno-builtin` 防 `memcpy`/`memset` 自递归）与轻量 x64 / ARM64 `__chkstk` 汇编，保持 `.pdata` 展开表、`panic` 栈回卷与零系统导入约束不变。
+- 文档同步：已立 [B6-1](../adr/batch6/1：构建系统与AOT工具链转轨xmake与Clang-LLD.md) 与 [B6-2](../adr/batch6/2：模块清单拆为几个yaniko.xxx.yaml.md)（与 M5 共用 `batch6`），完成转轨后同步更新 [LANG.md](../LANG.md) 与 [ARCHITECTURE.md](../ARCHITECTURE.md)。
+
+验收：
+
+- 仅用 `xmake` 全量构建通过，旧 CMake 文件彻底移除；`ykrt_core` 零 `ykrt_vm` 符号检查在 LLVM 工具链下生效。
+- 模块清单统一迁至 `yaniko.module.yaml`，`yaniko.local.yaml` 向上查找、未知键拦截与四级工具链定位（含显式路径 Fail-Fast）单测通过。
+- `yani build --aot` 在无 VS / 无 Windows SDK / 无 `libcmt.lib` 的纯 Clang/LLD 环境下正常产出 `.ykn`，全套测试（`yk_tests`、`pure_aot_test`、`host_tests`，含 `@External`、`@Align`、ACG、跨模块混跑与新增 `>16KB` 局部大栈帧 `__chkstk` / `panic` 回卷用例）在常规模式与 `YK_GC_STRESS=1` 下全绿。
+- x64 主机无需 ARM64 VS 组件即可直接交叉产出 ARM64 `.ykn`。
 
 ---
 
@@ -192,10 +214,6 @@
 ## 语言功能：原生 COM / C++ 虚表互操作语法糖
 
 在 `@External` 基础上直接支持声明 `@ComInterface("IID-...")`，编译器自动按 `IUnknown` 虚表布局生成方法调用与引用计数包装，方便免 C++ 胶水直调 Win32 COM / DirectX / WebView2 接口。
-
-## 体验增强：内置超轻量 C 编译器免 MSVC 出包
-
-在 `yani` 发行版中可选捆绑 Clang/LLD 精简版或 TinyCC（开发快编），让未安装 Visual Studio Build Tools 的机器也能完成 AOT 构建。换用的工具链仍须产出满足 `.ykn` 约束的映像（PE 格式、带展开表、无系统导入，见 [B3-6](../adr/batch3/6：模块装载接口与映像去CRT.md)），选型时据此筛选。
 
 ## 体验增强：宿主壳 + 模块单文件分发
 
