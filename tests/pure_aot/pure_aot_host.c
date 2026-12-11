@@ -48,7 +48,7 @@ static int read_file_bytes(const char* path_utf8, uint8_t** out_data, size_t* ou
     return 1;
 }
 
-static int verify_two_spaces_isolation(int use_memory_bytes, const char* ykn_path, const uint8_t* ykn_bytes, size_t ykn_size) {
+static int verify_two_spaces_isolation(int use_memory_bytes, const char* ykn_path, const uint8_t* ykn_bytes, size_t ykn_size, const uint8_t* std_bytes, size_t std_size) {
     YkSpace* s1 = yk_space_create();
     YkSpace* s2 = yk_space_create();
     if (s1 == NULL || s2 == NULL) {
@@ -60,6 +60,15 @@ static int verify_two_spaces_isolation(int use_memory_bytes, const char* ykn_pat
 
     yk_space_register_std_natives(s1);
     yk_space_register_std_natives(s2);
+
+    YkStatus std_st1 = use_memory_bytes ? yk_space_load_module(s1, std_bytes, std_size, NULL, 0u) : yk_space_load_module_file(s1, YK_STD_YKN_PATH, NULL, 0u);
+    YkStatus std_st2 = use_memory_bytes ? yk_space_load_module(s2, std_bytes, std_size, NULL, 0u) : yk_space_load_module_file(s2, YK_STD_YKN_PATH, NULL, 0u);
+    if (std_st1 != YK_OK || std_st2 != YK_OK) {
+        fprintf(stderr, "failed to preload std (%s): st1=%d(%s) st2=%d(%s)\n", use_memory_bytes ? "memory" : "file", (int)std_st1, yk_space_last_error(s1), (int)std_st2, yk_space_last_error(s2));
+        yk_space_destroy(s1);
+        yk_space_destroy(s2);
+        return 0;
+    }
 
     char name1[128] = {0};
     YkStatus st1 = use_memory_bytes ? yk_space_load_module(s1, ykn_bytes, ykn_size, name1, sizeof(name1)) : yk_space_load_module_file(s1, ykn_path, name1, sizeof(name1));
@@ -103,9 +112,17 @@ int main(void) {
         fprintf(stderr, "failed to read %s\n", YK_PURE_AOT_YKN_PATH);
         return 1;
     }
+    uint8_t* std_bytes = NULL;
+    size_t std_size = 0u;
+    if (!read_file_bytes(YK_STD_YKN_PATH, &std_bytes, &std_size)) {
+        fprintf(stderr, "failed to read %s\n", YK_STD_YKN_PATH);
+        free(ykn_bytes);
+        return 1;
+    }
 
     /* 1. 文件路径多空间装载与隔离 */
-    if (!verify_two_spaces_isolation(0, YK_PURE_AOT_YKN_PATH, ykn_bytes, ykn_size)) {
+    if (!verify_two_spaces_isolation(0, YK_PURE_AOT_YKN_PATH, ykn_bytes, ykn_size, std_bytes, std_size)) {
+        free(std_bytes);
         free(ykn_bytes);
         return 1;
     }
@@ -113,6 +130,7 @@ int main(void) {
     /* 2. 内存字节路径多空间装载、立即释放调用方缓冲与隔离 */
     uint8_t* temp_copy = (uint8_t*)malloc(ykn_size);
     if (temp_copy == NULL) {
+        free(std_bytes);
         free(ykn_bytes);
         return 1;
     }
@@ -121,9 +139,11 @@ int main(void) {
     YkSpace* mem_s2 = yk_space_create();
     yk_space_register_std_natives(mem_s1);
     yk_space_register_std_natives(mem_s2);
-    if (yk_space_load_module(mem_s1, temp_copy, ykn_size, NULL, 0u) != YK_OK || yk_space_load_module(mem_s2, temp_copy, ykn_size, NULL, 0u) != YK_OK) {
+    if (yk_space_load_module(mem_s1, std_bytes, std_size, NULL, 0u) != YK_OK || yk_space_load_module(mem_s2, std_bytes, std_size, NULL, 0u) != YK_OK || yk_space_load_module(mem_s1, temp_copy, ykn_size, NULL, 0u) != YK_OK ||
+        yk_space_load_module(mem_s2, temp_copy, ykn_size, NULL, 0u) != YK_OK) {
         fprintf(stderr, "memory load failed: %s\n", yk_space_last_error(mem_s1));
         free(temp_copy);
+        free(std_bytes);
         free(ykn_bytes);
         yk_space_destroy(mem_s1);
         yk_space_destroy(mem_s2);
@@ -137,6 +157,7 @@ int main(void) {
     int32_t m2 = 0;
     if (yk_space_call_main(mem_s1, "pure_aot_mod", &m1) != YK_OK || yk_space_call_main(mem_s2, "pure_aot_mod", &m2) != YK_OK || m1 != 15 || m2 != 15) {
         fprintf(stderr, "post-free memory image execution failed: m1=%d m2=%d\n", m1, m2);
+        free(std_bytes);
         free(ykn_bytes);
         yk_space_destroy(mem_s1);
         yk_space_destroy(mem_s2);
@@ -152,6 +173,7 @@ int main(void) {
     if (ykb_st != YK_ERR_BAD_BYTECODE || strstr(yk_space_last_error(vm_check), "VM") == NULL) {
         fprintf(stderr, "expected YK_ERR_BAD_BYTECODE without VM, got %d (%s)\n", (int)ykb_st, yk_space_last_error(vm_check));
         yk_space_destroy(vm_check);
+        free(std_bytes);
         free(ykn_bytes);
         return 1;
     }
@@ -167,19 +189,22 @@ int main(void) {
             fclose(fp);
             char tmp_utf8[1024] = {0};
             WideCharToMultiByte(CP_UTF8, 0, tmp_file, -1, tmp_utf8, (int)sizeof(tmp_utf8), NULL, NULL);
-            if (!verify_two_spaces_isolation(0, tmp_utf8, ykn_bytes, ykn_size)) {
+            if (!verify_two_spaces_isolation(0, tmp_utf8, ykn_bytes, ykn_size, std_bytes, std_size)) {
                 DeleteFileW(tmp_file);
+                free(std_bytes);
                 free(ykn_bytes);
                 return 1;
             }
             if (!DeleteFileW(tmp_file)) {
                 fprintf(stderr, "expected temp .ykn to be deletable after all spaces destroyed (FreeLibrary leak?)\n");
+                free(std_bytes);
                 free(ykn_bytes);
                 return 1;
             }
         }
     }
 
+    free(std_bytes);
     free(ykn_bytes);
     return 0;
 }

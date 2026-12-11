@@ -35,9 +35,33 @@ typedef struct YkCompileOptions {
     YkTargetArch arch;
 } YkCompileOptions;
 
+typedef struct YkSourceFile {
+    const char* file_path;
+    const char* source_utf8;
+    size_t source_len;
+} YkSourceFile;
+
+typedef struct YkDepModule {
+    const char* module_name;
+    int is_api;
+    const YkSourceFile* files;
+    size_t file_count;
+} YkDepModule;
+
+typedef struct YkCompileModuleOptions {
+    const char* module_name;
+    const YkSourceFile* files;
+    size_t file_count;
+    const YkDepModule* deps;
+    size_t dep_count;
+    YkCompileMode mode;
+    YkTargetArch arch;
+} YkCompileModuleOptions;
+
 typedef struct YkCompileResult YkCompileResult;
 
 YkCompileResult* yk_compile(const YkCompileOptions* options);
+YkCompileResult* yk_compile_module(const YkCompileModuleOptions* options);
 int yk_compile_succeeded(const YkCompileResult* result);
 size_t yk_compile_diag_count(const YkCompileResult* result);
 const YkDiagnostic* yk_compile_diag_at(const YkCompileResult* result, size_t index);

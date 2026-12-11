@@ -419,10 +419,42 @@ AstModule Parser::parseModule() {
         }
         skipSeparators();
     }
+    while (!isAtEnd() && check(TokenKind::KwImport)) {
+        AstImportDecl imp;
+        imp.loc = advance().loc;
+        std::string path = parseIdentifierName("import path");
+        while (match(TokenKind::Dot)) {
+            if (match(TokenKind::Star)) {
+                imp.isWildcard = true;
+                break;
+            }
+            path += "." + parseIdentifierName("import path segment");
+        }
+        imp.path = std::move(path);
+        if (!imp.isWildcard && match(TokenKind::KwAs)) {
+            imp.alias = parseIdentifierName("import alias");
+        }
+        mod.imports.push_back(std::move(imp));
+        if (!(mod.imports.back().isWildcard && !isAtEnd() && peek().loc.line > mod.imports.back().loc.line)) {
+            if (!expectSeparatorOrEnd("import declaration")) {
+                synchronizeTopLevel();
+            }
+        }
+        skipSeparators();
+    }
     while (!isAtEnd()) {
         if (check(TokenKind::KwNamespace)) {
             SourceLoc nsLoc = advance().loc;
             m_diag.error(nsLoc, "'namespace' declaration must appear at the top of the file");
+            while (!isAtEnd() && !check(TokenKind::Newline) && !check(TokenKind::Semicolon)) {
+                advance();
+            }
+            skipSeparators();
+            continue;
+        }
+        if (check(TokenKind::KwImport)) {
+            SourceLoc impLoc = advance().loc;
+            m_diag.error(impLoc, "'import' declaration must appear before other declarations");
             while (!isAtEnd() && !check(TokenKind::Newline) && !check(TokenKind::Semicolon)) {
                 advance();
             }
@@ -742,6 +774,7 @@ AstGlobalVarDecl Parser::parseGlobalVarDecl(bool isVal, DeclModifiers mods) {
 }
 
 AstFuncDecl Parser::parseFuncDecl(DeclModifiers mods, bool expectTrailingSep, bool allowAbstract) {
+    const size_t declStartPos = m_pos > 0 ? m_pos - 1 : 0;
     AstFuncDecl fn;
     fn.loc = previous().loc;
     fn.visibility = mods.visibility;
@@ -768,13 +801,16 @@ AstFuncDecl Parser::parseFuncDecl(DeclModifiers mods, bool expectTrailingSep, bo
         while (!isAtEnd()) {
             AstParam param;
             param.annotations = parseAnnotations();
-            while (checkSoftKeyword("noinline") || checkSoftKeyword("crossinline")) {
+            while (checkSoftKeyword("noinline") || checkSoftKeyword("crossinline") || checkSoftKeyword("vararg")) {
                 if (checkSoftKeyword("noinline")) {
                     advance();
                     param.isNoinline = true;
                 } else if (checkSoftKeyword("crossinline")) {
                     advance();
                     param.isCrossinline = true;
+                } else if (checkSoftKeyword("vararg")) {
+                    advance();
+                    param.isVararg = true;
                 }
             }
             param.loc = peek().loc;
@@ -843,6 +879,7 @@ AstFuncDecl Parser::parseFuncDecl(DeclModifiers mods, bool expectTrailingSep, bo
         }
     }
 
+    fn.bodyTokenHash = computeTokenRangeHash(declStartPos, m_pos);
     return fn;
 }
 
@@ -1215,6 +1252,7 @@ void Parser::parseTypeBody(AstTypeDecl& td) {
 }
 
 AstTypeDecl Parser::parseTypeDecl(AstTypeDeclKind kind, DeclModifiers mods, bool isFunInterface, bool isAnonymous, bool expectTrailingSep) {
+    const size_t declStartPos = m_pos > 0 ? m_pos - 1 : 0;
     AstTypeDecl td;
     td.kind = kind;
     td.loc = previous().loc;
@@ -1331,7 +1369,31 @@ AstTypeDecl Parser::parseTypeDecl(AstTypeDeclKind kind, DeclModifiers mods, bool
     if (expectTrailingSep) {
         expectSeparatorOrEnd("type declaration");
     }
+    td.bodyTokenHash = computeTokenRangeHash(declStartPos, m_pos);
     return td;
+}
+
+uint64_t Parser::computeTokenRangeHash(size_t startPos, size_t endPos) const {
+    uint64_t h = 14695981039346656037ULL;
+    auto mixByte = [&](uint8_t b) {
+        h ^= static_cast<uint64_t>(b);
+        h *= 1099511628211ULL;
+    };
+    const size_t limit = std::min(endPos, m_tokens.size());
+    for (size_t i = startPos; i < limit; ++i) {
+        const Token& tok = m_tokens[i];
+        if (tok.kind == TokenKind::Newline || tok.kind == TokenKind::EndOfFile) {
+            continue;
+        }
+        uint16_t k = static_cast<uint16_t>(tok.kind);
+        mixByte(static_cast<uint8_t>(k & 0xFFu));
+        mixByte(static_cast<uint8_t>((k >> 8u) & 0xFFu));
+        for (char c : tok.text) {
+            mixByte(static_cast<uint8_t>(c));
+        }
+        mixByte(0xFFu);
+    }
+    return h;
 }
 
 void Parser::parseCallArgs(std::vector<AstCallArg>& outArgs) {
@@ -1348,6 +1410,9 @@ void Parser::parseCallArgs(std::vector<AstCallArg>& outArgs) {
             sawNamed = true;
         } else if (sawNamed) {
             m_diag.error(peek().loc, "positional argument must appear before named arguments");
+        }
+        if (match(TokenKind::Star)) {
+            arg.isSpread = true;
         }
         arg.value = parseExpr();
         outArgs.push_back(std::move(arg));

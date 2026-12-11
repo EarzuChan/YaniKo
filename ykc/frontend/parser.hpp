@@ -88,6 +88,7 @@ private:
     bool tryParseInlineArrayCallArgs(const std::string& calleeName, std::vector<AstTypeName>& outTypeArgs, std::shared_ptr<AstExpr>& outLenExpr);
     bool tryParseGenericCallTypeArgs(std::vector<AstTypeName>& outTypeArgs);
     bool isKnownInfixOp(const Token& tok) const;
+    uint64_t computeTokenRangeHash(size_t startPos, size_t endPos) const;
     int binaryPrecedence(size_t offset, BinaryOp& outOp, std::string& outInfix, int& outConsumeCount) const;
 
     std::vector<Token> m_tokens;

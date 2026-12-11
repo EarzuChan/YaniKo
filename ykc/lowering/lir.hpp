@@ -81,6 +81,7 @@ enum class LirOp : uint8_t {
     RangeIsEmpty,
     Panic,
     Call,
+    CallImport,
     IsInstance,
     CastRef,
     NullableGetHas,
@@ -180,7 +181,27 @@ struct LirFunction {
     bool isStructMethod = false;
     bool isCtor = false;
     bool isClosureEntry = false;
+    bool isExported = false;
+    bool isImported = false;
+    std::string exportSymbolKey;
+    std::string importModule;
+    uint64_t sigHash = 0;
+    uint32_t importIndex = INVALID_LIR_ID;
     uint32_t declLine = 1;
+};
+
+struct LirImportFunc {
+    uint32_t importIndex = 0;
+    uint32_t funcId = 0;
+    std::string moduleName;
+    std::string symbolKey;
+    uint64_t sigHash = 0;
+};
+
+struct LirContractEntry {
+    std::string moduleName;
+    std::string key;
+    uint64_t hash = 0;
 };
 
 struct LirSingleton {
@@ -197,6 +218,12 @@ struct LirModule {
     std::vector<LirGlobal> globals;
     std::vector<LirFunction> functions;
     std::vector<LirSingleton> singletons;
+    std::vector<LirImportFunc> imports;
+    std::vector<std::string> requiredDepModules;
+    std::vector<LirContractEntry> exportedTypeContracts;
+    std::vector<LirContractEntry> importedTypeContracts;
+    std::vector<LirContractEntry> exportedBodyContracts;
+    std::vector<LirContractEntry> importedBodyContracts;
     int32_t initFuncIndex = -1;
     int32_t mainFuncIndex = -1;
 };

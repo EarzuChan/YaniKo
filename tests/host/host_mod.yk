@@ -200,13 +200,13 @@ fun testPhase4NativeClosureBridge(): Int {
     return ok1 * 100 + ok2 + (if (caught == -7777) 100000 else 0) + driveSamLoop(3)
 }
 
-interface PeerWorker {
-    fun work(cb: (Int) -> Int, x: Int): Int
-    val label: String
+public interface PeerWorker {
+    public fun work(cb: (Int) -> Int, x: Int): Int
+    public val label: String
 }
 
-fun interface SamCompute {
-    fun calc(v: Int): Int
+public fun interface SamCompute {
+    public fun calc(v: Int): Int
 }
 
 class AotPeerImpl(val bias: Int, override val label: String) : PeerWorker {

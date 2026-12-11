@@ -151,7 +151,23 @@ typedef struct YkExportFuncDesc {
     YkAotFuncFn entry;
     YkValueKind ret_kind;
     uint32_t param_count;
+    const char* symbol_key;
+    uint64_t sig_hash;
+    void* native_entry;
 } YkExportFuncDesc;
+
+typedef struct YkImportFuncDesc {
+    const char* module_name;
+    const char* symbol_key;
+    uint64_t sig_hash;
+    void* vm_thunk;
+} YkImportFuncDesc;
+
+typedef struct YkContractEntryDesc {
+    const char* module_name;
+    const char* key;
+    uint64_t hash;
+} YkContractEntryDesc;
 
 typedef enum YkSingletonState {
     YK_SINGLETON_UNINIT = 0,
@@ -199,6 +215,18 @@ struct YkModuleDesc {
     const YkGcSubField* global_sub_fields;
     uint32_t external_count;
     const YkExternalImportDesc* externals;
+    uint32_t dep_count;
+    const char* const* dep_names;
+    uint32_t import_func_count;
+    const YkImportFuncDesc* import_funcs;
+    uint32_t export_type_contract_count;
+    const YkContractEntryDesc* export_type_contracts;
+    uint32_t import_type_contract_count;
+    const YkContractEntryDesc* import_type_contracts;
+    uint32_t export_body_contract_count;
+    const YkContractEntryDesc* export_body_contracts;
+    uint32_t import_body_contract_count;
+    const YkContractEntryDesc* import_body_contracts;
 };
 
 /* 仅用于宿主原生资源兜底释放的不透明包装对象（不进入 runtime.h，AnyRef 不可挂 Finalizer） */
@@ -308,6 +336,8 @@ typedef struct YkRuntimeApi {
     void* (*space_singleton_get)(YkSpace* space, uint32_t slot_id, uint32_t singleton_idx);
     void (*space_call_native)(YkSpace* space, uint32_t slot_id, uint32_t native_idx, void* args, void* ret);
     void* (*space_external_get)(YkSpace* space, uint32_t slot_id, uint32_t external_idx);
+    void* (*space_import_get)(YkSpace* space, uint32_t slot_id, uint32_t import_idx);
+    void (*space_call_import_vm)(YkSpace* space, uint32_t slot_id, uint32_t import_idx, void* args, void* ret);
     void (*external_enter)(YkSpace* space);
     void (*external_leave)(YkSpace* space);
     const uint16_t* (*external_wstr_begin)(YkSpace* space, const YkString* str, uint16_t* stack_buf, uint32_t stack_cap, uint16_t** out_heap_buf);
@@ -391,6 +421,8 @@ extern YkRuntimeApi ykc_rt;
 #define yk_space_singleton_get (ykc_rt.space_singleton_get)
 #define yk_space_call_native (ykc_rt.space_call_native)
 #define yk_space_external_get (ykc_rt.space_external_get)
+#define yk_space_import_get (ykc_rt.space_import_get)
+#define yk_space_call_import_vm (ykc_rt.space_call_import_vm)
 #define yk_external_enter (ykc_rt.external_enter)
 #define yk_external_leave (ykc_rt.external_leave)
 #define yk_external_wstr_begin (ykc_rt.external_wstr_begin)
@@ -529,6 +561,8 @@ void* yk_space_module_globals(YkSpace* space, uint32_t slot_id);
 void* yk_space_singleton_get(YkSpace* space, uint32_t slot_id, uint32_t singleton_idx);
 void yk_space_call_native(YkSpace* space, uint32_t slot_id, uint32_t native_idx, void* args, void* ret);
 void* yk_space_external_get(YkSpace* space, uint32_t slot_id, uint32_t external_idx);
+void* yk_space_import_get(YkSpace* space, uint32_t slot_id, uint32_t import_idx);
+void yk_space_call_import_vm(YkSpace* space, uint32_t slot_id, uint32_t import_idx, void* args, void* ret);
 void yk_external_enter(YkSpace* space);
 void yk_external_leave(YkSpace* space);
 const uint16_t* yk_external_wstr_begin(YkSpace* space, const YkString* str, uint16_t* stack_buf, uint32_t stack_cap, uint16_t** out_heap_buf);

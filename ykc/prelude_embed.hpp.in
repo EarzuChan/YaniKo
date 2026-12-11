@@ -1,9 +1,0 @@
-#pragma once
-
-namespace yk {
-
-inline const char* builtinPreludeSource() {
-    return R"YKPRELUDE(@YK_PRELUDE_SRC_RAW@)YKPRELUDE";
-}
-
-} // namespace yk

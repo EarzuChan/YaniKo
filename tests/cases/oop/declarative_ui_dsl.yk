@@ -1,0 +1,197 @@
+import std.math.*
+
+// 声明式 UI 作用域标记（跨层隔离 + this@Outer 显式穿透）
+@DslMarker
+annotation class UiDsl
+
+// 值类型二维向量（用于验证值类型泛型 MutableList<Vec2> 原地写回与构造器引用 ::Vec2）
+data struct Vec2(var x: Int, var y: Int) {
+    mutating fun scale(factor: Int) {
+        x = x * factor
+        y = y * factor
+    }
+
+    operator fun plus(other: Vec2): Vec2 = Vec2(x + other.x, y + other.y)
+}
+
+// 简单属性委托（模拟响应式 state）
+class StateProp<T>(private var current: T, private val onChange: (T) -> Unit) {
+    operator fun getValue(): T = current
+    operator fun setValue(value: T) {
+        current = value
+        onChange(value)
+    }
+}
+
+fun <T> state(initial: T, onChange: (T) -> Unit): StateProp<T> = StateProp(initial, onChange)
+
+// 类委托与 AutoCloseable + use
+interface RenderSink {
+    fun emit(line: String)
+    fun summary(): String
+}
+
+class BufferSink : RenderSink {
+    private val lines: MutableList<String> = mutableListOf<String>()
+
+    override fun emit(line: String) {
+        lines.add(line)
+    }
+
+    override fun summary(): String = lines.joinToString("|")
+}
+
+class PrefixedSink(private val prefix: String, inner: RenderSink) : RenderSink by inner {
+    private val delegateInner = inner
+
+    override fun emit(line: String) {
+        delegateInner.emit("$prefix:$line")
+    }
+}
+
+class ScopedResource(val name: String, private val sink: RenderSink) : AutoCloseable {
+    override fun close() {
+        sink.emit("close($name)")
+    }
+}
+
+enum Align {
+    Start,
+    Center,
+    End
+}
+
+class UiNode(val id: String, val text: String, val tags: List<String>) {
+    fun describe(): String = "$id[$text]{${tags.joinToString(",")}}"
+}
+
+@UiDsl
+class PanelScope(val title: String, private val nodes: MutableList<UiNode>) {
+    fun item(id: String, text: String = "untitled", vararg tags: String) {
+        nodes.add(UiNode(id, "$title/$text", tags))
+    }
+
+    // 成员扩展：仅在 PanelScope 作用域内允许 String.emitText()
+    fun String.emitText() {
+        nodes.add(UiNode("auto", "$title/$this", emptyList<String>()))
+    }
+}
+
+@UiDsl
+class RootScope(val name: String, val events: MutableList<String>) {
+    val nodes: MutableList<UiNode> = mutableListOf<UiNode>()
+    val byId: MutableMap<String, UiNode> = mutableMapOf<String, UiNode>()
+    val points: MutableList<Vec2> = mutableListOf<Vec2>()
+
+    var theme: String by state("light") { next -> events.add("theme->$next") }
+    val banner: String by lazy<String> {
+        events.add("lazy-init")
+        """
+            === $name ===
+        """.trimIndent()
+    }
+
+    // 双接收器成员扩展：在 RootScope 内为 PanelScope 挂载便捷方法
+    fun PanelScope.tagged(id: String, text: String, vararg extra: String) {
+        this.item(id, text, *extra, this@RootScope.theme)
+    }
+
+    fun panel(title: String, block: PanelScope.() -> Unit) {
+        val ps = PanelScope(title, nodes)
+        ps.block()
+    }
+
+    fun indexNodes() {
+        for (n in nodes) {
+            byId[n.id] = n
+        }
+    }
+}
+
+fun buildUi(name: String, block: RootScope.() -> Unit): RootScope {
+    val root = RootScope(name, mutableListOf<String>())
+    root.block()
+    root.indexNodes()
+    return root
+}
+
+fun lookupText(root: RootScope, key: String): Result<String, String> {
+    val found = root.byId.tryGet(key)
+    return when (found) {
+        is Ok -> Result.Ok<String, String>(found.value.text)
+        is Err -> Result.Err<String, String>("missing:$key")
+    }
+}
+
+fun findFirstLongId(nodes: List<UiNode>, minLen: Int, log: MutableList<String>): Result<String, String> {
+    defer { log.add("find-defer") }
+    nodes.forEach { n ->
+        if (n.id.length >= minLen) {
+            return Result.Ok<String, String>(n.id)
+        }
+    }
+    return Result.Err<String, String>("none")
+}
+
+fun resolveChain(root: RootScope, key: String): Result<Int, String> {
+    val txt = lookupText(root, key)?
+    return Result.Ok<Int, String>(txt.length)
+}
+
+fun main() {
+    val baseTags = listOf("ui", "v1")
+    val ui = buildUi("App") {
+        theme = "dark"
+        panel("Header") {
+            "Welcome".emitText()
+            val curPanel = this
+            this@RootScope.run { curPanel.tagged("btn_ok", "Confirm", *baseTags) }
+            // 使用 this@RootScope 显式穿透 @DslMarker 限制
+            this@RootScope.points.add(Vec2(2, 3))
+            this@RootScope.points.add(Vec2(4, 5))
+        }
+    }
+
+    // 1. 属性委托（state + lazy）与 DSL 构建结果
+    println("banner=${ui.banner}|events=${ui.events.joinToString(",")}")
+    println("nodes=${ui.nodes.map { it.describe() }.joinToString(";")}")
+
+    // 2. 值类型泛型 MutableList<Vec2> 原地修改（零装箱写回）+ 构造器引用
+    val mkVec: (Int, Int) -> Vec2 = ::Vec2
+    ui.points.add(mkVec(1, 2))
+    ui.points[0].scale(3)
+    val sumPt = ui.points[0] + ui.points[2]
+    println("pts=${ui.points[0].x},${ui.points[0].y}|sum=${sumPt.x},${sumPt.y}")
+
+    // 3. Map<String, UiNode> 与 tryGet + Result 链式 ?. / ?: / !! / ?
+    val okLen = resolveChain(ui, "btn_ok")
+    val errLen = resolveChain(ui, "ghost")
+    val directTxt = lookupText(ui, "btn_ok")?.length ?: -1
+    val missTxt = lookupText(ui, "ghost")?.length ?: -9
+    println("res=${okLen!!},${errLen ?: -1},$directTxt,$missTxt")
+
+    // 4. Boxed<T>、toAny() 与 ::Boxed 构造器引用
+    val mkBox: (Int) -> Boxed<Int> = ::Boxed
+    val b1 = mkBox(42)
+    val a1: AnyRef = 42.toAny()
+    println("box=${b1.value}|anyEq=${a1 == b1}")
+
+    // 5. 内联 forEach 非局部 return + defer 清理
+    val log = mutableListOf<String>()
+    val hit = findFirstLongId(ui.nodes, 5, log)
+    println("hit=${hit!!}|log=${log.joinToString(",")}")
+
+    // 6. 类委托 + AutoCloseable.use + enum.entries + String.bytes + std.math
+    val rawSink = BufferSink()
+    val sink: RenderSink = PrefixedSink("P", rawSink)
+    ScopedResource("res1", sink).use { r ->
+        sink.emit("open(${r.name})")
+    }
+    var byteSum = 0
+    for (b in "ABC".bytes) {
+        byteSum += b.toInt()
+    }
+    val alignCount = Align.entries.size
+    val mval = clamp(abs(-15), min(2, 5), max(8, 10))
+    println("sink=${sink.summary()}|bytes=$byteSum|aligns=$alignCount|math=$mval")
+}

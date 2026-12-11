@@ -160,7 +160,7 @@ fun greet(name: String): String {
     val bs = BoxStr("hi " + name, 1)
     return bs.label
 }
-fun main() { println(greet("yk")) }
+fun main(): Int = greet("yk").length
 )";
     std::string cSource = compileSourceToC11(src, "str", "str.yk");
 
@@ -188,7 +188,20 @@ fun main(): Int {
     return extCall(1)
 }
 )";
-    std::string cSource = compileSourceToC11(src, "ident_check", "ident_check.yk");
+    YkCompileOptions opts{};
+    opts.module_name = "ident_check";
+    opts.file_path = "ident_check.yk";
+    opts.source_utf8 = src.data();
+    opts.source_len = src.size();
+    opts.mode = YK_COMPILE_C11;
+    opts.arch = YK_ARCH_X64;
+    YkCompileResult* cres = yk_compile(&opts);
+    YK_ASSERT_TRUE(cres != nullptr);
+    YK_ASSERT_EQ(yk_compile_succeeded(cres), 1);
+    size_t csz = 0;
+    const uint8_t* cptr = yk_compile_output_bytes(cres, &csz);
+    std::string cSource(reinterpret_cast<const char*>(cptr), csz);
+    yk_compile_result_destroy(cres);
     YK_ASSERT_CONTAINS(cSource, "yk_panic_str");
     YK_ASSERT_CONTAINS(cSource, "YK_MODULE_SLOT");
     YK_ASSERT_CONTAINS(cSource, "YK_MODULE_MAGIC");

@@ -39,6 +39,7 @@ YK_TEST(ykb_magic_and_version_validation) {
     YkSpace* space = yk_space_create();
     YK_ASSERT_TRUE(space != nullptr);
     yk_space_register_std_natives(space);
+    YK_ASSERT_EQ(yk_space_load_module_file(space, YK_STD_YKB_PATH, nullptr, 0u), YK_OK);
 
     char modName[128] = {0};
     YK_ASSERT_EQ(yk_space_load_module(space, good.data(), good.size(), modName, sizeof(modName)), YK_OK);
@@ -82,6 +83,7 @@ fun main(): Int = boom(0)
     yk_vm_install();
     YkSpace* space = yk_space_create();
     yk_space_register_std_natives(space);
+    YK_ASSERT_EQ(yk_space_load_module_file(space, YK_STD_YKB_PATH, nullptr, 0u), YK_OK);
     char modName[128] = {0};
     YK_ASSERT_EQ(yk_space_load_module(space, bc.data(), bc.size(), modName, sizeof(modName)), YK_OK);
     int32_t exitCode = 0;
@@ -115,6 +117,7 @@ fun main(): Int = failNow()
     yk_vm_install();
     YkSpace* space = yk_space_create();
     yk_space_register_std_natives(space);
+    YK_ASSERT_EQ(yk_space_load_module_file(space, YK_STD_YKB_PATH, nullptr, 0u), YK_OK);
     char modName[128] = {0};
     YK_ASSERT_EQ(yk_space_load_module(space, bc.data(), bc.size(), modName, sizeof(modName)), YK_OK);
     int32_t exitCode = 0;
@@ -205,6 +208,7 @@ fun main(): Int = down(5000)
     yk_vm_install();
     YkSpace* space = yk_space_create();
     yk_space_register_std_natives(space);
+    YK_ASSERT_EQ(yk_space_load_module_file(space, YK_STD_YKB_PATH, nullptr, 0u), YK_OK);
     char modName[128] = {0};
     YK_ASSERT_EQ(yk_space_load_module(space, bc.data(), bc.size(), modName, sizeof(modName)), YK_OK);
 
@@ -589,6 +593,7 @@ fun testPanicCaught(): Int {
     yk_vm_install();
     YkSpace* sp = yk_space_create();
     yk_space_register_std_natives(sp);
+    YK_ASSERT_EQ(yk_space_load_module_file(sp, YK_STD_YKB_PATH, nullptr, 0u), YK_OK);
     yk_space_register_native(sp, "vm_host.call_cb", yk_bind<&vmNativeCallClosure>());
     char modName[128] = {0};
     YK_ASSERT_EQ(yk_space_load_module(sp, bc.data(), bc.size(), modName, sizeof(modName)), YK_OK);
@@ -734,6 +739,7 @@ fun makeFn(k: Int): (Int) -> Int = { x -> x + k }
 )");
         YkSpace* sp = yk_space_create();
         yk_space_register_std_natives(sp);
+        YK_ASSERT_EQ(yk_space_load_module_file(sp, YK_STD_YKB_PATH, nullptr, 0u), YK_OK);
         char mn[64] = {0};
         YK_ASSERT_EQ(yk_space_load_module(sp, bc.data(), bc.size(), mn, sizeof(mn)), YK_OK);
 
@@ -774,6 +780,7 @@ fun readG(): Int = g
 )");
         YkSpace* sp = yk_space_create();
         yk_space_register_std_natives(sp);
+        YK_ASSERT_EQ(yk_space_load_module_file(sp, YK_STD_YKB_PATH, nullptr, 0u), YK_OK);
         char mn[64] = {0};
         YK_ASSERT_EQ(yk_space_load_module(sp, badInitBc.data(), badInitBc.size(), mn, sizeof(mn)), YK_ERR_PANIC);
         int32_t out = 0;
@@ -807,6 +814,7 @@ fun test(): String = callRefs("hi", true, 20, 22)
 )");
         YkSpace* sp = yk_space_create();
         yk_space_register_std_natives(sp);
+        YK_ASSERT_EQ(yk_space_load_module_file(sp, YK_STD_YKB_PATH, nullptr, 0u), YK_OK);
         yk_space_register_native(sp, "t.bind_refs", yk_bind<&bindConstRefs>());
         char mn[64] = {0};
         YK_ASSERT_EQ(yk_space_load_module(sp, nativeBc.data(), nativeBc.size(), mn, sizeof(mn)), YK_OK);

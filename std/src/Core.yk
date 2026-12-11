@@ -1,0 +1,96 @@
+namespace std
+
+// 运行时底层打印原语（仅 std 内部使用）
+@Native("yk.print")
+internal fun _nativePrint(s: String)
+
+@Native("yk.println")
+internal fun _nativePrintln(s: String)
+
+// 供 public inline 展开后经导入表调用的薄包装函数
+@PublishedApi
+internal fun _printString(s: String) {
+    _nativePrint(s)
+}
+
+@PublishedApi
+internal fun _printlnString(s: String) {
+    _nativePrintln(s)
+}
+
+// 泛型输出函数：零装箱转字符串后经跨模块导入表调用 std 的打印实现
+public inline fun <T> print(value: T) {
+    _printString("$value")
+}
+
+public inline fun <T> println(value: T) {
+    _printlnString("$value")
+}
+
+public fun println() {
+    _printlnString("")
+}
+
+// 语言级控制流原语（由编译器内建降级）
+public fun panic(message: String): Nothing
+
+// 值类型显式装箱包装类（B5-2）
+public class Boxed<T : AnyValue>(public val value: T) {
+    public fun equals(other: Boxed<T>): Boolean = this.value == other.value
+    public fun hashCode(): Int = this.value.hashCode()
+    public fun toString(): String = this.value.toString()
+}
+
+// 错误处理核心枚举（与可空类型共用 ?. / ?: / !! / ?）
+public enum Result<T, E> {
+    Ok(value: T),
+    Err(error: E);
+
+    public fun isOk(): Boolean = this is Ok
+    public fun isErr(): Boolean = this is Err
+
+    public fun getOrNull(): T? = when (this) {
+        is Ok -> this.value
+        is Err -> null
+    }
+
+    public fun getOrDefault(defaultValue: T): T = when (this) {
+        is Ok -> this.value
+        is Err -> defaultValue
+    }
+}
+
+public inline fun <T, E, R> Result<T, E>.map(transform: (T) -> R): Result<R, E> = when (this) {
+    is Result.Ok -> Result.Ok<R, E>(transform(this.value))
+    is Result.Err -> Result.Err<R, E>(this.error)
+}
+
+public inline fun <T, E, F> Result<T, E>.mapErr(transform: (E) -> F): Result<T, F> = when (this) {
+    is Result.Ok -> Result.Ok<T, F>(this.value)
+    is Result.Err -> Result.Err<T, F>(transform(this.error))
+}
+
+public inline fun <T, E, R> Result<T, E>.flatMap(transform: (T) -> Result<R, E>): Result<R, E> = when (this) {
+    is Result.Ok -> transform(this.value)
+    is Result.Err -> Result.Err<R, E>(this.error)
+}
+
+// 键值对值类型与中缀构造
+public data struct Pair<A, B>(public val first: A, public val second: B)
+
+public infix fun <A, B> A.to(that: B): Pair<A, B> = Pair(this, that)
+
+// 比较与资源释放基础接口
+public interface Comparable<T> {
+    public operator fun compareTo(other: T): Int
+}
+
+public interface AutoCloseable {
+    public fun close()
+}
+
+// 确定性资源释放（struct 实现 AutoCloseable 时零装箱）
+public inline fun <T : AutoCloseable, R> T.use(block: (T) -> R): R {
+    defer { this.close() }
+    return block(this)
+}
