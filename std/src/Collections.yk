@@ -42,6 +42,7 @@ internal class ListIndexIterator<T>(private val list: List<T>) : Iterator<T> {
 // 基于 std 内部连续 GC 数组原语的动态数组（值类型零装箱平铺）
 public class ArrayList<T>(initialCapacity: Int = 8) : MutableList<T> {
     private var data: RawArray<T> = rawArrayAlloc<T>(if (initialCapacity > 0) initialCapacity else 8)
+    private val zeroSlot: RawArray<T> = rawArrayAlloc<T>(1)
     private var count: Int = 0
 
     public override val size: Int
@@ -96,6 +97,7 @@ public class ArrayList<T>(initialCapacity: Int = 8) : MutableList<T> {
             rawArrayCopy(data, index, data, index + 1, tailCount)
         }
         count--
+        rawArrayCopy(data, count, zeroSlot, 0, 1)
         return removed
     }
 
@@ -177,6 +179,7 @@ public class HashSet<T>(initialCapacity: Int = 8) : MutableSet<T> {
     private var entries: RawArray<T> = rawArrayAlloc<T>(if (initialCapacity > 0) initialCapacity else 8)
     private var alive: RawArray<Boolean> = rawArrayAlloc<Boolean>(if (initialCapacity > 0) initialCapacity else 8)
     private var buckets: RawArray<Int> = rawArrayAlloc<Int>(16)
+    private val zeroEntry: RawArray<T> = rawArrayAlloc<T>(1)
     private var entryCount: Int = 0
     private var liveCount: Int = 0
 
@@ -198,6 +201,27 @@ public class HashSet<T>(initialCapacity: Int = 8) : MutableSet<T> {
     }
 
     private fun rehash(newBucketLen: Int) {
+        if (entryCount > liveCount) {
+            var newEntryCap = 8
+            while (newEntryCap < liveCount + 1) {
+                newEntryCap = newEntryCap * 2
+            }
+            val ne = rawArrayAlloc<T>(newEntryCap)
+            val na = rawArrayAlloc<Boolean>(newEntryCap)
+            var dst = 0
+            var src = 0
+            while (src < entryCount) {
+                if (alive[src]) {
+                    ne[dst] = entries[src]
+                    na[dst] = true
+                    dst++
+                }
+                src++
+            }
+            entries = ne
+            alive = na
+            entryCount = dst
+        }
         val nb = rawArrayAlloc<Int>(newBucketLen)
         initBuckets(nb)
         val mask = newBucketLen - 1
@@ -258,7 +282,8 @@ public class HashSet<T>(initialCapacity: Int = 8) : MutableSet<T> {
             return false
         }
         if ((entryCount + 1) * 2 >= buckets.length) {
-            rehash(buckets.length * 2)
+            val nextBuckets = if ((liveCount + 1) * 2 >= buckets.length) buckets.length * 2 else buckets.length
+            rehash(nextBuckets)
         }
         ensureEntryCapacity(entryCount + 1)
         val idx = entryCount
@@ -287,6 +312,7 @@ public class HashSet<T>(initialCapacity: Int = 8) : MutableSet<T> {
             }
             if (eidx >= 0 && alive[eidx] && entries[eidx] == element) {
                 alive[eidx] = false
+                rawArrayCopy(entries, eidx, zeroEntry, 0, 1)
                 buckets[slot] = -2
                 liveCount--
                 return true
@@ -358,6 +384,8 @@ public class HashMap<K, V>(initialCapacity: Int = 8) : MutableMap<K, V> {
     private var vals: RawArray<V> = rawArrayAlloc<V>(if (initialCapacity > 0) initialCapacity else 8)
     private var alive: RawArray<Boolean> = rawArrayAlloc<Boolean>(if (initialCapacity > 0) initialCapacity else 8)
     private var buckets: RawArray<Int> = rawArrayAlloc<Int>(16)
+    private val zeroKey: RawArray<K> = rawArrayAlloc<K>(1)
+    private val zeroVal: RawArray<V> = rawArrayAlloc<V>(1)
     private var entryCount: Int = 0
     private var liveCount: Int = 0
 
@@ -379,6 +407,30 @@ public class HashMap<K, V>(initialCapacity: Int = 8) : MutableMap<K, V> {
     }
 
     private fun rehash(newBucketLen: Int) {
+        if (entryCount > liveCount) {
+            var newEntryCap = 8
+            while (newEntryCap < liveCount + 1) {
+                newEntryCap = newEntryCap * 2
+            }
+            val nk = rawArrayAlloc<K>(newEntryCap)
+            val nv = rawArrayAlloc<V>(newEntryCap)
+            val na = rawArrayAlloc<Boolean>(newEntryCap)
+            var dst = 0
+            var src = 0
+            while (src < entryCount) {
+                if (alive[src]) {
+                    nk[dst] = keys[src]
+                    nv[dst] = vals[src]
+                    na[dst] = true
+                    dst++
+                }
+                src++
+            }
+            keys = nk
+            vals = nv
+            alive = na
+            entryCount = dst
+        }
         val nb = rawArrayAlloc<Int>(newBucketLen)
         initBuckets(nb)
         val mask = newBucketLen - 1
@@ -463,7 +515,8 @@ public class HashMap<K, V>(initialCapacity: Int = 8) : MutableMap<K, V> {
             return prev
         }
         if ((entryCount + 1) * 2 >= buckets.length) {
-            rehash(buckets.length * 2)
+            val nextBuckets = if ((liveCount + 1) * 2 >= buckets.length) buckets.length * 2 else buckets.length
+            rehash(nextBuckets)
         }
         ensureEntryCapacity(entryCount + 1)
         val idx = entryCount
@@ -498,6 +551,8 @@ public class HashMap<K, V>(initialCapacity: Int = 8) : MutableMap<K, V> {
             if (eidx >= 0 && alive[eidx] && keys[eidx] == key) {
                 val prev = vals[eidx]
                 alive[eidx] = false
+                rawArrayCopy(keys, eidx, zeroKey, 0, 1)
+                rawArrayCopy(vals, eidx, zeroVal, 0, 1)
                 buckets[slot] = -2
                 liveCount--
                 return prev

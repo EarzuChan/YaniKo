@@ -326,18 +326,17 @@ std::vector<std::pair<std::string, bool>> computeVisibleDepsForModule(const std:
             return;
         }
         for (const auto& [dname, depIsApi] : bit->second->directDeps) {
+            if (!depIsApi) {
+                continue;
+            }
             bool effApi = curIsApi && depIsApi;
             auto vit = visible.find(dname);
             if (vit == visible.end()) {
                 visible[dname] = effApi;
-                if (depIsApi) {
-                    self(self, dname, effApi);
-                }
+                self(self, dname, effApi);
             } else if (effApi && !vit->second) {
                 vit->second = true;
-                if (depIsApi) {
-                    self(self, dname, true);
-                }
+                self(self, dname, true);
             }
         }
     };

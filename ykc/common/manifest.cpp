@@ -18,6 +18,11 @@ fs::path utf8Path(const std::string& s) {
     return fs::path(std::u8string(reinterpret_cast<const char8_t*>(s.data()), s.size()));
 }
 
+std::string pathToUtf8(const fs::path& p) {
+    auto u8 = p.generic_u8string();
+    return std::string(reinterpret_cast<const char*>(u8.data()), u8.size());
+}
+
 struct YamlLine {
     uint32_t lineNo = 1;
     int indent = 0;
@@ -383,9 +388,9 @@ bool parseManifestYaml(const std::string& yamlText, const std::string& filePath,
     out = ModuleManifest{};
     out.manifestPath = filePath;
     if (!filePath.empty()) {
-        fs::path p(filePath);
+        fs::path p = utf8Path(filePath);
         if (p.has_parent_path()) {
-            out.manifestDir = p.parent_path().generic_string();
+            out.manifestDir = pathToUtf8(p.parent_path());
         }
     }
 
@@ -646,19 +651,19 @@ bool collectModuleSourceFiles(const ModuleManifest& manifest, std::vector<std::s
     }
     std::error_code ec;
     if (!fs::exists(srcRoot, ec) || !fs::is_directory(srcRoot, ec)) {
-        outError = "source directory not found for module '" + manifest.name + "': " + srcRoot.generic_string();
+        outError = "source directory not found for module '" + manifest.name + "': " + pathToUtf8(srcRoot);
         return false;
     }
     std::vector<std::pair<std::string, std::string>> relAndFull;
     for (auto it = fs::recursive_directory_iterator(srcRoot, ec); !ec && it != fs::recursive_directory_iterator(); it.increment(ec)) {
         if (it->is_regular_file(ec) && it->path().extension() == ".yk") {
             fs::path rel = fs::relative(it->path(), srcRoot, ec);
-            std::string relKey = rel.generic_string();
-            relAndFull.push_back({relKey, it->path().generic_string()});
+            std::string relKey = pathToUtf8(rel);
+            relAndFull.push_back({relKey, pathToUtf8(it->path())});
         }
     }
     if (ec) {
-        outError = "failed to scan source directory '" + srcRoot.generic_string() + "': " + ec.message();
+        outError = "failed to scan source directory '" + pathToUtf8(srcRoot) + "': " + ec.message();
         return false;
     }
     std::sort(relAndFull.begin(), relAndFull.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
@@ -697,7 +702,7 @@ bool loadModuleGraph(const std::string& entryDirOrYaml, const std::string& stdDi
         }
         if (fs::exists(sp, ec)) {
             fs::path spAbs = fs::weakly_canonical(sp, ec);
-            state.stdYamlAbs = (ec ? fs::absolute(sp) : spAbs).generic_string();
+            state.stdYamlAbs = pathToUtf8(ec ? fs::absolute(sp) : spAbs);
             state.hasStd = true;
         }
     }
@@ -766,18 +771,19 @@ bool loadModuleGraph(const std::string& entryDirOrYaml, const std::string& stdDi
                 depAbs = fs::absolute(depPath, ec);
             }
             if (!fs::exists(depAbs, ec)) {
-                outError = manifest.manifestPath + ":" + std::to_string(dep.line) + ": dependency '" + dep.name + "' manifest not found at '" + depAbs.generic_string() + "'";
+                outError = manifest.manifestPath + ":" + std::to_string(dep.line) + ": dependency '" + dep.name + "' manifest not found at '" + pathToUtf8(depAbs) + "'";
                 return false;
             }
             ModuleManifest depCheck;
-            if (!loadManifestFile(depAbs.generic_string(), depCheck, outError, false)) {
+            std::string depAbsStr = pathToUtf8(depAbs);
+            if (!loadManifestFile(depAbsStr, depCheck, outError, false)) {
                 return false;
             }
             if (depCheck.name != dep.name) {
                 outError = manifest.manifestPath + ":" + std::to_string(dep.line) + ": dependency key '" + dep.name + "' does not match target module name '" + depCheck.name + "'";
                 return false;
             }
-            if (!self(self, depAbs.generic_string(), false)) {
+            if (!self(self, depAbsStr, false)) {
                 return false;
             }
             node.directDeps.push_back({dep.name, dep.isApi});
@@ -789,16 +795,20 @@ bool loadModuleGraph(const std::string& entryDirOrYaml, const std::string& stdDi
         return true;
     };
 
-    bool entryIsStd = state.hasStd && (entryAbs.generic_string() == state.stdYamlAbs);
-    if (!entryIsStd) {
-        // 也允许直接指向 std/yani.yaml 时放行 name == "std"
+    std::string entryAbsStr = pathToUtf8(entryAbs);
+    bool entryIsStd = false;
+    if (state.hasStd) {
+        std::error_code eqEc;
+        entryIsStd = (entryAbsStr == state.stdYamlAbs) || (fs::exists(entryAbs, eqEc) && fs::equivalent(entryAbs, utf8Path(state.stdYamlAbs), eqEc) && !eqEc);
+    } else {
+        // 未传入外部 stdDir 时（例如独立编译 std/ 自身），放行 name == "std"
         ModuleManifest probe;
         std::string dummyErr;
-        if (loadManifestFile(entryAbs.generic_string(), probe, dummyErr, true) && probe.name == "std") {
+        if (loadManifestFile(entryAbsStr, probe, dummyErr, true) && probe.name == "std") {
             entryIsStd = true;
         }
     }
-    if (!visit(visit, entryAbs.generic_string(), entryIsStd)) {
+    if (!visit(visit, entryAbsStr, entryIsStd)) {
         return false;
     }
 

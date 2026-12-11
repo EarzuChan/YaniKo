@@ -178,6 +178,16 @@ external_dirs:
         YK_ASSERT_FALSE(yk::loadModuleGraph(mA.string(), YK_DEFAULT_STD_DIR, g, err));
         YK_ASSERT_CONTAINS(err, "does not match");
     }
+    // 4. 拒绝用户工程伪装成保留标准库名 name: std
+    {
+        fs::path fakeStd = tmpRoot / "fake_std";
+        writeTextFile(fakeStd / "yani.yaml", "name: std\n");
+        writeTextFile(fakeStd / "src" / "A.yk", "public fun a(): Int = 1\n");
+        std::vector<yk::LoadedModuleNode> g;
+        std::string err;
+        YK_ASSERT_FALSE(yk::loadModuleGraph(fakeStd.string(), YK_DEFAULT_STD_DIR, g, err));
+        YK_ASSERT_CONTAINS(err, "reserved");
+    }
 
     fs::remove_all(tmpRoot, ec);
 }
@@ -185,14 +195,20 @@ external_dirs:
 YK_TEST(m4_private_dep_isolation_and_two_tier_std) {
     const std::string privSrc = R"(
 public class Secret(public val code: Int)
+public class PrivGen<T>(public val item: T)
 public fun secretVal(): Int = 99
 )";
     const std::vector<std::pair<std::string, std::string>> privFiles = {{"priv/src/Secret.yk", privSrc}};
 
-    // 1. 私有依赖泄漏至 public 函数签名 -> 报错
+    // 1. 私有依赖泄漏至 public 函数签名（含非泛型与泛型类型） -> 报错
     {
         std::string err;
         compileModToBytecode("mid", {{"mid/src/Mid.yk", "import priv.Secret\npublic fun leak(): Secret = Secret(1)\n"}}, {{"priv", false, privFiles}}, false, &err);
+        YK_ASSERT_CONTAINS(err, "private dependency");
+    }
+    {
+        std::string err;
+        compileModToBytecode("mid", {{"mid/src/Mid.yk", "import priv.PrivGen\npublic fun leakGen(): PrivGen<String> = PrivGen(\"x\")\n"}}, {{"priv", false, privFiles}}, false, &err);
         YK_ASSERT_CONTAINS(err, "private dependency");
     }
 
@@ -239,6 +255,29 @@ public fun secretVal(): Int = 99
         int32_t rc = 0;
         YK_ASSERT_EQ(yk_space_call_main(sp, "math_with_imp", &rc), YK_OK);
         YK_ASSERT_EQ(rc, 9);
+        yk_space_destroy(sp);
+    }
+
+    // 7. 未导入 std.math 时用户自定义同名 abs 不冲突；同模块不同文件 private 类型/函数与不同子命名空间同名符号互不冲突
+    {
+        auto bc = compileModToBytecode("scoped_mod",
+                                       {
+                                           {"src/A.yk", "private struct LocalTag(val v: Int)\nprivate fun helper(): Int = LocalTag(10).v\nfun abs(x: Int): Int = x + 100\n"},
+                                           {"src/B.yk", "private struct LocalTag(val a: Int, val b: Int)\nprivate fun helper(): Int = LocalTag(3, 4).a + LocalTag(3, 4).b\npublic fun callB(): Int = helper()\n"},
+                                           {"src/Sub1.yk", "namespace scoped_mod.s1\npublic fun tagVal(): Int = 20\n"},
+                                           {"src/Sub2.yk", "namespace scoped_mod.s2\npublic fun tagVal(): Int = 30\n"},
+                                           {"src/Main.yk", "import scoped_mod.s1.tagVal as t1\nimport scoped_mod.s2.tagVal as t2\nfun main(): Int = abs(-5) + callB() + t1() + t2()\n"},
+                                       },
+                                       {}, true);
+        yk_vm_install();
+        YkSpace* sp = yk_space_create();
+        yk_space_register_std_natives(sp);
+        YK_ASSERT_EQ(yk_space_load_module_file(sp, YK_STD_YKB_PATH, nullptr, 0u), YK_OK);
+        YK_ASSERT_EQ(yk_space_load_module(sp, bc.data(), bc.size(), nullptr, 0u), YK_OK);
+        int32_t rc = 0;
+        YK_ASSERT_EQ(yk_space_call_main(sp, "scoped_mod", &rc), YK_OK);
+        // (-5 + 100) + 7 + 20 + 30 = 152
+        YK_ASSERT_EQ(rc, 152);
         yk_space_destroy(sp);
     }
 }
@@ -467,6 +506,127 @@ fun main(): Int = runDiamond()
     YK_ASSERT_EQ(runCombo(false, false, false, true, true), expected);
     // 4. .ykb 依赖 .ykn（app.ykb -> left.ykn/right.ykb -> base.ykn -> std.ykn）
     YK_ASSERT_EQ(runCombo(true, true, true, false, false), expected);
+
+    fs::remove_all(tmpRoot, ec);
+}
+
+YK_TEST(m4_multimodule_align_spread_churn_and_transitive_priv_isolation) {
+    fs::path tmpRoot = fs::temp_directory_path() / ("yk_m4_edges_" + std::to_string(GetCurrentProcessId()));
+    std::error_code ec;
+    fs::remove_all(tmpRoot, ec);
+
+    fs::path yaniExe = fs::path(YK_DEFAULT_BIN_DIR) / "yani.exe";
+
+    // 1. 传递私有依赖隔离（app -> mid -> leaf_priv，mid 未标记 api: true 时 app 不可直接 import leaf_priv）
+    {
+        writeTextFile(tmpRoot / "t_leaf" / "yani.yaml", "name: leaf_priv\n");
+        writeTextFile(tmpRoot / "t_leaf" / "src" / "Leaf.yk", "public fun hiddenLeaf(): Int = 77\n");
+        writeTextFile(tmpRoot / "t_mid" / "yani.yaml", "name: mid_mod\ndependencies:\n  leaf_priv: ../t_leaf\n");
+        writeTextFile(tmpRoot / "t_mid" / "src" / "Mid.yk", "import leaf_priv.hiddenLeaf\npublic fun callMid(): Int = hiddenLeaf()\n");
+        writeTextFile(tmpRoot / "t_app_bad" / "yani.yaml", "name: app_bad\ndependencies:\n  mid_mod: ../t_mid\n");
+        writeTextFile(tmpRoot / "t_app_bad" / "src" / "App.yk", "import leaf_priv.hiddenLeaf\nfun main(): Int = hiddenLeaf()\n");
+
+        std::wstring cmdBad = L"\"" + yaniExe.wstring() + L"\" build \"" + (tmpRoot / "t_app_bad").wstring() + L"\" --bytecode --out \"" + (tmpRoot / "out_bad").wstring() + L"\"";
+        YK_ASSERT_TRUE(runCmdSilent(cmdBad) != 0);
+    }
+
+    // 2. 跨模块 @Align(32) data struct 按值传参/解构/相等、跨模块共享泛型运行时类型一致性、vararg *Set/*InlineArray 展开与 HashMap/HashSet 反复增删压测
+    writeTextFile(tmpRoot / "vec_lib" / "yani.yaml", "name: vec_lib\n");
+    writeTextFile(tmpRoot / "vec_lib" / "src" / "Simd.yk", R"(
+@Align(32)
+public data struct Simd4(public val a: Int, public val b: Int, public val c: Int, public val d: Int)
+
+public interface SharedView<T> {
+    public val value: T
+}
+
+public class SharedBox<T>(public override val value: T) : SharedView<T>
+
+public fun transformSimd(tag: Int, v: Simd4, scale: Int): Simd4 {
+    return Simd4(v.a * scale + tag, v.b * scale, v.c * scale, v.d * scale)
+}
+
+public fun makeSharedBox(s: String): SharedView<String> = SharedBox(s)
+)");
+
+    writeTextFile(tmpRoot / "edge_app" / "yani.yaml", R"(
+name: edge_app
+dependencies:
+  vec_lib: ../vec_lib
+)");
+    writeTextFile(tmpRoot / "edge_app" / "src" / "Main.yk", R"(
+import vec_lib.*
+
+fun sumAll(vararg nums: Int): Int {
+    var total = 0
+    for (n in nums) {
+        total += n
+    }
+    return total
+}
+
+fun main(): Int {
+    // (a) 跨模块 @Align(32) 值参传递 + 解构 + 默认 equals / toString
+    val v0 = Simd4(1, 2, 3, 4)
+    val v1 = transformSimd(5, v0, 2)
+    val (x, y, z, w) = v1
+    val eqOk = if (v1 == Simd4(7, 4, 6, 8) && "$v0".length > 5) 1 else 0
+
+    // (b) 跨模块规范引用共享泛型在同一空间共享唯一 YkTypeDesc（is SharedBox<String> 精确命中）
+    val anyBox = makeSharedBox("ok")
+    val sharedHit = if (anyBox is SharedBox<String> && anyBox.value == "ok") 10 else 0
+
+    // (c) vararg 支持展开 Set<T> 与 InlineArray<T, N>
+    val s = setOf(10, 20, 10)
+    val ia = inlineArrayOf(3, 4)
+    val spreadSum = sumAll(1, *s, *ia, 2) // 1 + 30 + 7 + 2 = 40
+
+    // (d) HashMap / HashSet 反复增删（墓碑压缩与移除槽位引用清零）
+    val mp = HashMap<String, String>(4)
+    val st = HashSet<String>(4)
+    var i = 0
+    while (i < 48) {
+        val k = "k_" + i.toString()
+        mp[k] = "val_" + i.toString()
+        st.add(k)
+        mp.remove(k)
+        st.remove(k)
+        i++
+    }
+    mp["alive"] = "yes"
+    st.add("alive")
+    val churnScore = if (mp.size == 1 && st.size == 1 && mp["alive"] == "yes" && "alive" in st) 100 else 0
+
+    // (7 + 4 + 6 + 8)=25 + 1 + 10 + 40 + 100 = 176
+    return (x + y + z + w) + eqOk + sharedHit + spreadSum + churnScore
+}
+)");
+
+    fs::path outYkb = tmpRoot / "edge_ykb";
+    fs::path outYkn = tmpRoot / "edge_ykn";
+    YK_ASSERT_EQ(runCmdSilent(L"\"" + yaniExe.wstring() + L"\" build \"" + (tmpRoot / "edge_app").wstring() + L"\" --bytecode --out \"" + outYkb.wstring() + L"\""), 0);
+    YK_ASSERT_EQ(runCmdSilent(L"\"" + yaniExe.wstring() + L"\" build \"" + (tmpRoot / "edge_app").wstring() + L"\" --aot --out \"" + outYkn.wstring() + L"\""), 0);
+
+    yk_vm_install();
+    auto runPair = [&](bool libAot, bool appAot) -> int32_t {
+        YkSpace* sp = yk_space_create();
+        YK_ASSERT_TRUE(sp != nullptr);
+        yk_space_register_std_natives(sp);
+        YK_ASSERT_EQ(yk_space_load_module_file(sp, libAot ? YK_STD_YKN_PATH : YK_STD_YKB_PATH, nullptr, 0u), YK_OK);
+        fs::path libP = libAot ? (outYkn / "vec_lib.ykn") : (outYkb / "vec_lib.ykb");
+        fs::path appP = appAot ? (outYkn / "edge_app.ykn") : (outYkb / "edge_app.ykb");
+        YK_ASSERT_EQ(yk_space_load_module_file(sp, libP.string().c_str(), nullptr, 0u), YK_OK);
+        YK_ASSERT_EQ(yk_space_load_module_file(sp, appP.string().c_str(), nullptr, 0u), YK_OK);
+        int32_t rc = 0;
+        YK_ASSERT_EQ(yk_space_call_main(sp, "edge_app", &rc), YK_OK);
+        yk_space_destroy(sp);
+        return rc;
+    };
+
+    YK_ASSERT_EQ(runPair(false, false), 176);
+    YK_ASSERT_EQ(runPair(true, true), 176);
+    YK_ASSERT_EQ(runPair(true, false), 176);
+    YK_ASSERT_EQ(runPair(false, true), 176);
 
     fs::remove_all(tmpRoot, ec);
 }
