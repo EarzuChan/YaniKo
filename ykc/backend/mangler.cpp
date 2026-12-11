@@ -89,6 +89,8 @@ std::string encodeType(TypeId id, const TypeTable& types) {
         s += encodeType(ti.funcReturnType, types);
         return s;
     }
+    case TypeKind::RawArray:
+        return "W" + encodeType(ti.elemType, types);
     case TypeKind::Invalid:
         return "e";
     }

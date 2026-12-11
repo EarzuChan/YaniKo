@@ -277,7 +277,7 @@ void TypeChecker::checkPrivateDepLeak(const std::string& targetOwnerModule, cons
         return;
     }
     std::string ctx = m_state.privateDepContext.empty() ? "public API" : m_state.privateDepContext;
-    diagError(file.empty() ? m_currentFile : file, loc, "private dependency module '" + targetOwnerModule + "' symbol '" + symbolName + "' cannot be exposed in " + ctx + " (mark dependency with 'api: true' in yani.yaml)");
+    diagError(file.empty() ? m_currentFile : file, loc, "private dependency module '" + targetOwnerModule + "' symbol '" + symbolName + "' cannot be exposed in " + ctx + " (mark dependency with 'api: true' in yaniko.module.yaml)");
 }
 
 void TypeChecker::checkTypePrivateDepLeak(TypeId tid, const SourceLoc& loc, const std::string& file) {
@@ -363,7 +363,7 @@ void TypeChecker::checkSignatureVisibility(TypeId tid, AstVisibility declVis, bo
     }
     if (needApiDep && !ownerMod.empty() && ownerMod != m_moduleName && !isModuleApiDep(ownerMod)) {
         std::string ctx = declPublishedApi ? "@PublishedApi declaration" : "public signature";
-        diagError(file, loc, "private dependency module '" + ownerMod + "' type '" + ti.name + "' cannot be exposed in " + ctx + " (mark dependency with 'api: true' in yani.yaml)");
+        diagError(file, loc, "private dependency module '" + ownerMod + "' type '" + ti.name + "' cannot be exposed in " + ctx + " (mark dependency with 'api: true' in yaniko.module.yaml)");
     }
 }
 
@@ -437,7 +437,7 @@ void TypeChecker::checkGenericTemplatesForPrivateDepLeaks() {
     auto scanTypeName = [&](auto&& self, const AstTypeName& tn, const std::string& file, const std::string& ctx) -> void {
         std::string depMod;
         if (isPrivDepTypeName(tn.name, depMod)) {
-            diagError(file, tn.loc, "private dependency module '" + depMod + "' symbol '" + tn.name + "' cannot be used in " + ctx + " (mark dependency with 'api: true' in yani.yaml)");
+            diagError(file, tn.loc, "private dependency module '" + depMod + "' symbol '" + tn.name + "' cannot be used in " + ctx + " (mark dependency with 'api: true' in yaniko.module.yaml)");
         }
         for (const auto& ta : tn.typeArgs) {
             self(self, ta, file, ctx);
@@ -460,7 +460,7 @@ void TypeChecker::checkGenericTemplatesForPrivateDepLeaks() {
         if (e->kind == AstExpr::Kind::Ident) {
             std::string depMod;
             if (isPrivDepValueName(e->name, depMod)) {
-                diagError(file, e->loc, "private dependency module '" + depMod + "' symbol '" + e->name + "' cannot be used in " + ctx + " (mark dependency with 'api: true' in yani.yaml)");
+                diagError(file, e->loc, "private dependency module '" + depMod + "' symbol '" + e->name + "' cannot be used in " + ctx + " (mark dependency with 'api: true' in yaniko.module.yaml)");
             }
         }
         for (const auto& ta : e->callTypeArgs) {

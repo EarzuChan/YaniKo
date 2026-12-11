@@ -106,7 +106,7 @@ YK_TEST(m4_yani_yaml_strict_1_2_parsing_and_validation) {
 
     // 1. 合法清单（简写依赖 + api: true 内联与块映射 + external_dirs）
     {
-        fs::path p = tmpRoot / "ok" / "yani.yaml";
+        fs::path p = tmpRoot / "ok" / "yaniko.module.yaml";
         writeTextFile(p, R"(
 name: demo_app
 version: "0.1.0"
@@ -145,7 +145,7 @@ external_dirs:
         "name: bad\ndependencies:\n  std: ../std\n",
     };
     for (size_t i = 0; i < badYamls.size(); ++i) {
-        fs::path p = tmpRoot / ("bad_" + std::to_string(i)) / "yani.yaml";
+        fs::path p = tmpRoot / ("bad_" + std::to_string(i)) / "yaniko.module.yaml";
         writeTextFile(p, badYamls[i]);
         yk::ModuleManifest m;
         std::string err;
@@ -157,9 +157,9 @@ external_dirs:
     {
         fs::path cycA = tmpRoot / "cyc_a";
         fs::path cycB = tmpRoot / "cyc_b";
-        writeTextFile(cycA / "yani.yaml", "name: cyc_a\ndependencies:\n  cyc_b: ../cyc_b\n");
+        writeTextFile(cycA / "yaniko.module.yaml", "name: cyc_a\ndependencies:\n  cyc_b: ../cyc_b\n");
         writeTextFile(cycA / "src" / "A.yk", "public fun a(): Int = 1\n");
-        writeTextFile(cycB / "yani.yaml", "name: cyc_b\ndependencies:\n  cyc_a: ../cyc_a\n");
+        writeTextFile(cycB / "yaniko.module.yaml", "name: cyc_b\ndependencies:\n  cyc_a: ../cyc_a\n");
         writeTextFile(cycB / "src" / "B.yk", "public fun b(): Int = 2\n");
         std::vector<yk::LoadedModuleNode> g;
         std::string err;
@@ -169,9 +169,9 @@ external_dirs:
     {
         fs::path mA = tmpRoot / "mis_a";
         fs::path mB = tmpRoot / "mis_b";
-        writeTextFile(mA / "yani.yaml", "name: mis_a\ndependencies:\n  wrong_key: ../mis_b\n");
+        writeTextFile(mA / "yaniko.module.yaml", "name: mis_a\ndependencies:\n  wrong_key: ../mis_b\n");
         writeTextFile(mA / "src" / "A.yk", "public fun a(): Int = 1\n");
-        writeTextFile(mB / "yani.yaml", "name: real_b\n");
+        writeTextFile(mB / "yaniko.module.yaml", "name: real_b\n");
         writeTextFile(mB / "src" / "B.yk", "public fun b(): Int = 2\n");
         std::vector<yk::LoadedModuleNode> g;
         std::string err;
@@ -181,7 +181,7 @@ external_dirs:
     // 4. 拒绝用户工程伪装成保留标准库名 name: std
     {
         fs::path fakeStd = tmpRoot / "fake_std";
-        writeTextFile(fakeStd / "yani.yaml", "name: std\n");
+        writeTextFile(fakeStd / "yaniko.module.yaml", "name: std\n");
         writeTextFile(fakeStd / "src" / "A.yk", "public fun a(): Int = 1\n");
         std::vector<yk::LoadedModuleNode> g;
         std::string err;
@@ -384,7 +384,7 @@ YK_TEST(m4_diamond_multimodule_four_way_ykn_ykb_interop) {
     fs::remove_all(tmpRoot, ec);
 
     // 构造菱形工程：base <- left (api: true) & right (private) <- app
-    writeTextFile(tmpRoot / "base" / "yani.yaml", "name: base\nversion: 1.0.0\n");
+    writeTextFile(tmpRoot / "base" / "yaniko.module.yaml", "name: base\nversion: 1.0.0\n");
     writeTextFile(tmpRoot / "base" / "src" / "State.yk", R"(
 public var sharedCounter: Int = 10
 
@@ -406,7 +406,7 @@ public data struct Vec(public var x: Int, public var y: Int) {
 public class Wrapper<T>(public val item: T)
 )");
 
-    writeTextFile(tmpRoot / "left" / "yani.yaml", R"(
+    writeTextFile(tmpRoot / "left" / "yaniko.module.yaml", R"(
 name: left
 dependencies:
   base: { path: ../base, api: true }
@@ -423,7 +423,7 @@ public fun leftStep(items: MutableList<String>): Int {
 public fun makeWrapped(s: String): Wrapper<String> = Wrapper(s)
 )");
 
-    writeTextFile(tmpRoot / "right" / "yani.yaml", R"(
+    writeTextFile(tmpRoot / "right" / "yaniko.module.yaml", R"(
 name: right
 dependencies:
   base: ../base
@@ -437,7 +437,7 @@ public fun rightStep(items: MutableList<String>): Int {
 }
 )");
 
-    writeTextFile(tmpRoot / "app" / "yani.yaml", R"(
+    writeTextFile(tmpRoot / "app" / "yaniko.module.yaml", R"(
 name: app
 dependencies:
   left: ../left
@@ -519,11 +519,11 @@ YK_TEST(m4_multimodule_align_spread_churn_and_transitive_priv_isolation) {
 
     // 1. 传递私有依赖隔离（app -> mid -> leaf_priv，mid 未标记 api: true 时 app 不可直接 import leaf_priv）
     {
-        writeTextFile(tmpRoot / "t_leaf" / "yani.yaml", "name: leaf_priv\n");
+        writeTextFile(tmpRoot / "t_leaf" / "yaniko.module.yaml", "name: leaf_priv\n");
         writeTextFile(tmpRoot / "t_leaf" / "src" / "Leaf.yk", "public fun hiddenLeaf(): Int = 77\n");
-        writeTextFile(tmpRoot / "t_mid" / "yani.yaml", "name: mid_mod\ndependencies:\n  leaf_priv: ../t_leaf\n");
+        writeTextFile(tmpRoot / "t_mid" / "yaniko.module.yaml", "name: mid_mod\ndependencies:\n  leaf_priv: ../t_leaf\n");
         writeTextFile(tmpRoot / "t_mid" / "src" / "Mid.yk", "import leaf_priv.hiddenLeaf\npublic fun callMid(): Int = hiddenLeaf()\n");
-        writeTextFile(tmpRoot / "t_app_bad" / "yani.yaml", "name: app_bad\ndependencies:\n  mid_mod: ../t_mid\n");
+        writeTextFile(tmpRoot / "t_app_bad" / "yaniko.module.yaml", "name: app_bad\ndependencies:\n  mid_mod: ../t_mid\n");
         writeTextFile(tmpRoot / "t_app_bad" / "src" / "App.yk", "import leaf_priv.hiddenLeaf\nfun main(): Int = hiddenLeaf()\n");
 
         std::wstring cmdBad = L"\"" + yaniExe.wstring() + L"\" build \"" + (tmpRoot / "t_app_bad").wstring() + L"\" --bytecode --out \"" + (tmpRoot / "out_bad").wstring() + L"\"";
@@ -531,7 +531,7 @@ YK_TEST(m4_multimodule_align_spread_churn_and_transitive_priv_isolation) {
     }
 
     // 2. 跨模块 @Align(32) data struct 按值传参/解构/相等、跨模块共享泛型运行时类型一致性、vararg *Set/*InlineArray 展开与 HashMap/HashSet 反复增删压测
-    writeTextFile(tmpRoot / "vec_lib" / "yani.yaml", "name: vec_lib\n");
+    writeTextFile(tmpRoot / "vec_lib" / "yaniko.module.yaml", "name: vec_lib\n");
     writeTextFile(tmpRoot / "vec_lib" / "src" / "Simd.yk", R"(
 @Align(32)
 public data struct Simd4(public val a: Int, public val b: Int, public val c: Int, public val d: Int)
@@ -549,7 +549,7 @@ public fun transformSimd(tag: Int, v: Simd4, scale: Int): Simd4 {
 public fun makeSharedBox(s: String): SharedView<String> = SharedBox(s)
 )");
 
-    writeTextFile(tmpRoot / "edge_app" / "yani.yaml", R"(
+    writeTextFile(tmpRoot / "edge_app" / "yaniko.module.yaml", R"(
 name: edge_app
 dependencies:
   vec_lib: ../vec_lib

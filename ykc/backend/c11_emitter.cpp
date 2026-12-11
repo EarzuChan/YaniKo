@@ -182,9 +182,26 @@ bool isValueStorageType(const TypeTable& types, TypeId id) {
     return k != TypeKind::Invalid && k != TypeKind::Nothing;
 }
 
-void emitLineDirective(std::ostringstream& out, uint32_t line, const std::string& escapedFile) {
+std::string escapeLineDirectivePath(const std::string& s) {
+    std::string out;
+    out.reserve(s.size() + 8);
+    for (unsigned char ch : s) {
+        if (ch == '\\') {
+            out += "\\\\";
+        } else if (ch == '"') {
+            out += "\\\"";
+        } else if (ch == '\r' || ch == '\n') {
+            out.push_back(' ');
+        } else {
+            out.push_back(static_cast<char>(ch));
+        }
+    }
+    return out;
+}
+
+void emitLineDirective(std::ostringstream& out, uint32_t line, const std::string& lineFile) {
     uint32_t useLine = (line > 0) ? line : 1u;
-    out << "#line " << useLine << " \"" << escapedFile << "\"\n";
+    out << "#line " << useLine << " \"" << lineFile << "\"\n";
 }
 
 void collectTopoTypes(const TypeTable& types, TypeId id, std::vector<int>& state, std::vector<TypeId>& order) {
@@ -351,13 +368,15 @@ C11EmitOutput emitC11(const LirModule& mod) {
     std::ostringstream out;
     out << "#ifdef _MSC_VER\n";
     out << "#pragma warning(disable : 4324 4505 4702)\n";
+    out << "#endif\n";
+    out << "#ifdef __clang__\n";
+    out << "#pragma clang diagnostic ignored \"-Wunused-function\"\n";
+    out << "#pragma clang diagnostic ignored \"-Wunused-const-variable\"\n";
     out << "#endif\n\n";
     out << "#include <float.h>\n";
     out << "#include <limits.h>\n";
-    out << "#include <math.h>\n";
     out << "#include <stddef.h>\n";
     out << "#include <stdint.h>\n";
-    out << "#include <string.h>\n";
     out << "#include \"yaniko/aot.h\"\n\n";
 
     // 位模式转浮点辅助（零误差保留 -0.0 / NaN / Inf / DBL_TRUE_MIN 并避开 MSVC 常量警告）
@@ -943,6 +962,7 @@ C11EmitOutput emitC11(const LirModule& mod) {
         const std::string fiSym = "ykc_fi_" + sym;
         const std::string fnFile = fn.sourceFile.empty() ? mod.sourceFile : fn.sourceFile;
         const std::string escapedFile = escapeCString(fnFile);
+        const std::string lineFile = escapeLineDirectivePath(fnFile);
 
         out << "static const YkFuncInfo " << fiSym << " = { \"" << escapeCString(fn.name) << "\", \"" << escapedFile << "\" };\n\n";
 
@@ -1255,7 +1275,7 @@ C11EmitOutput emitC11(const LirModule& mod) {
             size_t instCounter = 0;
             for (const auto& inst : bb.insts) {
                 ++instCounter;
-                emitLineDirective(out, inst.loc.line, escapedFile);
+                emitLineDirective(out, inst.loc.line, lineFile);
                 uint32_t useLine = (inst.loc.line > 0 ? inst.loc.line : (fn.declLine > 0 ? fn.declLine : 1u));
                 switch (inst.op) {
                 case LirOp::ConstInt:
@@ -1895,7 +1915,7 @@ C11EmitOutput emitC11(const LirModule& mod) {
                 }
             }
 
-            emitLineDirective(out, bb.term.loc.line, escapedFile);
+            emitLineDirective(out, bb.term.loc.line, lineFile);
             switch (bb.term.kind) {
             case LirTerm::Kind::Jump:
                 out << "    goto ykc_bb_" << bb.term.targetTrue << ";\n";

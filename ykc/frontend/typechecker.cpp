@@ -4771,8 +4771,9 @@ void TypeChecker::collectAndCheckTypes(HirModule& mod) {
     }
 
     // 第四步：注册所有 struct / class / object / companion / enum 的字段、属性访问器、构造与方法
-    for (TypeId tid : m_typeOrder) {
-        registerTypeMembers(tid, mod);
+    // 按索引遍历，避免注册成员期间触发泛型实例化向 m_typeOrder 追加元素导致迭代器失效
+    for (size_t i = 0, n = m_typeOrder.size(); i < n; ++i) {
+        registerTypeMembers(m_typeOrder[i], mod);
     }
 
     // 校验所有类型与接口上的注解（放在 registerTypeMembers 之后以便解析 enum 变体常量），记录 @DslMarker 与 Typed HIR 注解
@@ -4785,7 +4786,8 @@ void TypeChecker::collectAndCheckTypes(HirModule& mod) {
             }
         }
     }
-    for (TypeId tid : m_typeOrder) {
+    for (size_t i = 0, n = m_typeOrder.size(); i < n; ++i) {
+        TypeId tid = m_typeOrder[i];
         auto& meta = m_structs[tid];
         if (meta.astDecl != nullptr) {
             auto anns = checkAnnotations(meta.astDecl->annotations, meta.sourceFile, &meta.dslMarkers);
@@ -4824,7 +4826,8 @@ void TypeChecker::collectAndCheckTypes(HirModule& mod) {
     };
 
     // 第五步：注册顶层函数（prelude + 依赖 + 用户函数）
-    for (TypeId tid : m_typeOrder) {
+    for (size_t i = 0, n = m_typeOrder.size(); i < n; ++i) {
+        TypeId tid = m_typeOrder[i];
         auto& meta = m_structs[tid];
         if (meta.isDep && meta.isSingleton && meta.depSingletonGetFuncId == INVALID_LIR_ID) {
             std::string ns = meta.ownerNamespace.empty() ? meta.ownerModule : meta.ownerNamespace;
@@ -5549,8 +5552,9 @@ void TypeChecker::resolveOneTypeDelegatedProperties(TypeId tid, bool preserveOut
 }
 
 void TypeChecker::resolveDelegatedMemberProperties(HirModule& mod) {
-    for (TypeId tid : m_typeOrder) {
-        resolveOneTypeDelegatedProperties(tid, false, mod);
+    // 按索引遍历，避免委托属性解析期间触发泛型实例化向 m_typeOrder 追加元素导致迭代器失效
+    for (size_t i = 0, n = m_typeOrder.size(); i < n; ++i) {
+        resolveOneTypeDelegatedProperties(m_typeOrder[i], false, mod);
     }
     m_types.refreshCompositeLayouts();
 }
@@ -5840,7 +5844,8 @@ void TypeChecker::checkExtensionPropBodies(HirModule& mod) {
             checkOneExtProp(ep, INVALID_TYPE_ID, false);
         }
     }
-    for (TypeId tid : m_typeOrder) {
+    for (size_t i = 0, n = m_typeOrder.size(); i < n; ++i) {
+        TypeId tid = m_typeOrder[i];
         const auto& meta = m_structs[tid];
         if (meta.isDep) {
             continue;

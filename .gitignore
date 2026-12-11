@@ -32,7 +32,9 @@ compile_commands.json
 *.vcxproj*
 Testing/
 
-# YaniKo 编译临时缓存
+# YaniKo 编译临时缓存与本机配置
 *.ykb
 *.yklib
 .yani_cache/
+.xmake/
+yaniko.local.yaml

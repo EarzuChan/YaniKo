@@ -7,7 +7,9 @@
 extern "C" {
 #endif
 
-#ifdef _MSC_VER
+#if defined(__clang__) || defined(__GNUC__)
+#define YKRT_NOINLINE __attribute__((noinline))
+#elif defined(_MSC_VER)
 #define YKRT_NOINLINE __declspec(noinline)
 #else
 #define YKRT_NOINLINE
@@ -351,6 +353,10 @@ typedef struct YkRuntimeApi {
 typedef const YkModuleDesc* (*YkGetModuleDescFn)(const YkRuntimeApi* api);
 
 #ifdef YK_AOT_IMAGE
+
+/* 零 Windows SDK / freestanding 映像编译模式下直接声明 memcpy / memset 原型（由 ykimage_support 提供转发） */
+void* memcpy(void* dst, const void* src, size_t n);
+void* memset(void* dst, int ch, size_t n);
 
 extern YkRuntimeApi ykc_rt;
 
