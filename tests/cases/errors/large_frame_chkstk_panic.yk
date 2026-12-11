@@ -1,0 +1,19 @@
+fun triggerLargeFramePanic(seed: Long): Long {
+    var buf = InlineArray<Long, 2560> { i -> seed + i.toLong() }
+    var sum = 0L
+    var idx = 0
+    while (idx < 2560) {
+        sum += buf[idx]
+        idx += 512
+    }
+    println(sum)
+    panic("large frame panic ok")
+}
+
+fun callerWrapper(): Long {
+    return triggerLargeFramePanic(7L)
+}
+
+fun main() {
+    println(callerWrapper())
+}

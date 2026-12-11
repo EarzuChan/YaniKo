@@ -115,7 +115,7 @@
 
 ---
 
-## M4ex：构建系统、AOT 工具链轻量化与清单解耦（xmake + Clang/LLD + 多 YAML）
+## M4ex：构建系统、AOT 工具链轻量化与清单解耦（xmake + Clang/LLD + 多 YAML）：已完成
 
 目标：将仓库构建系统从 CMake 一次性切换为 `xmake`，将用户侧 `yani build --aot` 后端从强依赖本机 MSVC / `libcmt.lib` 切换为轻量外部 Clang + `lld-link`，并确立进 Git 的 `yaniko.module.yaml` 与不进 Git 的 `yaniko.local.yaml` 本机配置解耦骨架，在完整保留 `.ykn` 零 CRT 约束、`@External` / `@Native` 与双模混跑的前提下，减轻开发与分发负担（详见 [m4ex.md](m4ex.md)）。
 

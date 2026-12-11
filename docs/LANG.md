@@ -394,7 +394,7 @@ fun draw() {
 ## 8. 空间、模块、命名空间与可见性
 
 - **空间**：空间是宿主层面的概念（见 [ARCHITECTURE.md](./ARCHITECTURE.md)），YaniKode 感知不到。顶层变量、`object` 单例、已加载的模块都只属于代码所在的空间；代码无法访问其他空间，也无法得知自己在哪个空间。
-- **模块**：一个 `yani.yaml` 是一个模块（无 `yani.yaml` 的单 `.yk` 文件视作隐式单文件模块）；标准库本身是名为 `std` 的独立模块，所有非 `std` 模块默认隐式 `api: true` 依赖 `std`。模块名只用小写字母、数字和 `_`，且以小写字母开头（用户模块名不得为 `std`）。
+- **模块**：一个 `yaniko.module.yaml` 是一个模块（无 `yaniko.module.yaml` 的单 `.yk` 文件视作隐式单文件模块）；标准库本身是名为 `std` 的独立模块，所有非 `std` 模块默认隐式 `api: true` 依赖 `std`。模块名只用小写字母、数字和 `_`，且以小写字母开头（用户模块名不得为 `std`）。本机私有工具链覆盖写在同级或祖先目录的 `yaniko.local.yaml` 中（不进版本库，仅 CLI 读取，不影响语言语义，见 [B6-2](./adr/batch6/2：模块清单拆为几个yaniko.xxx.yaml.md)）。
 - **命名空间**：
   - 文件顶部可写一行 `namespace a.b`，每个文件最多一行；不写则属于模块的根命名空间。
   - 命名空间的第一段必须是模块名（如模块 `ui` 只能写 `ui` 或 `ui.xxx`），与目录结构无关。
@@ -408,7 +408,7 @@ fun draw() {
 | `internal`（默认） | 本模块内 |
 | `private` | 顶层声明：本文件；成员：所在类型内部 |
 
-`public` 声明的签名中不得出现非 `public` 类型。本模块在 `yani.yaml` 中未标 `api: true` 的私有依赖模块，其符号不得出现在本模块的 `public` 签名、`public inline` 函数体、`public` 泛型（函数与类型）体及 `@PublishedApi internal` 声明中（见 [B5-1](./adr/batch5/1：yani.yaml模块清单与依赖隔离边界.md)）。
+`public` 声明的签名中不得出现非 `public` 类型。本模块在 `yaniko.module.yaml` 中未标 `api: true` 的私有依赖模块，其符号不得出现在本模块的 `public` 签名、`public inline` 函数体、`public` 泛型（函数与类型）体及 `@PublishedApi internal` 声明中（见 [B5-1](./adr/batch5/1：yani.yaml模块清单与依赖隔离边界.md)、[B6-2](./adr/batch6/2：模块清单拆为几个yaniko.xxx.yaml.md)）。
 
 ## 9. 内置属性
 

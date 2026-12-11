@@ -86,7 +86,7 @@ bool stripCommentAndValidate(const std::string& raw, uint32_t lineNo, const std:
             continue;
         }
         if (c == '\t') {
-            outError = filePath + ":" + std::to_string(lineNo) + ": tabs are forbidden in yani.yaml; use spaces for indentation";
+            outError = filePath + ":" + std::to_string(lineNo) + ": tabs are forbidden in yaniko.module.yaml; use spaces for indentation";
             return false;
         }
         if (c == '"') {
@@ -105,7 +105,7 @@ bool stripCommentAndValidate(const std::string& raw, uint32_t lineNo, const std:
         clean.push_back(c);
     }
     if (inSingle || inDouble) {
-        outError = filePath + ":" + std::to_string(lineNo) + ": unterminated string literal in yani.yaml";
+        outError = filePath + ":" + std::to_string(lineNo) + ": unterminated string literal in yaniko.module.yaml";
         return false;
     }
     outClean = clean;
@@ -176,11 +176,11 @@ bool parseScalarValue(const std::string& raw, uint32_t lineNo, const std::string
     }
     // 非引号标量：拦截 YAML 锚点/别名、自定义标签
     if (s.front() == '&' || s.front() == '*') {
-        outError = filePath + ":" + std::to_string(lineNo) + ": YAML anchors and aliases ('&'/'*') are forbidden in yani.yaml";
+        outError = filePath + ":" + std::to_string(lineNo) + ": YAML anchors and aliases ('&'/'*') are forbidden in yaniko.module.yaml";
         return false;
     }
     if (s.front() == '!') {
-        outError = filePath + ":" + std::to_string(lineNo) + ": YAML tags ('!'/'!!') are forbidden in yani.yaml";
+        outError = filePath + ":" + std::to_string(lineNo) + ": YAML tags ('!'/'!!') are forbidden in yaniko.module.yaml";
         return false;
     }
     outStr = s;
@@ -416,7 +416,7 @@ bool parseManifestYaml(const std::string& yamlText, const std::string& filePath,
             continue;
         }
         if (indent == 0 && (trimmed == "---" || trimmed == "...")) {
-            outError = filePath + ":" + std::to_string(lineNo) + ": multi-document YAML markers ('---'/'...') are forbidden in yani.yaml";
+            outError = filePath + ":" + std::to_string(lineNo) + ": multi-document YAML markers ('---'/'...') are forbidden in yaniko.module.yaml";
             return false;
         }
         lines.push_back(YamlLine{lineNo, indent, std::move(trimmed)});
@@ -609,7 +609,7 @@ bool parseManifestYaml(const std::string& yamlText, const std::string& filePath,
             continue;
         }
 
-        outError = filePath + ":" + std::to_string(ln.lineNo) + ": unknown top-level field '" + key + "' in yani.yaml";
+        outError = filePath + ":" + std::to_string(ln.lineNo) + ": unknown top-level field '" + key + "' in yaniko.module.yaml";
         return false;
     }
 
@@ -679,7 +679,7 @@ bool loadModuleGraph(const std::string& entryDirOrYaml, const std::string& stdDi
     fs::path entryPath = utf8Path(entryDirOrYaml);
     std::error_code ec;
     if (fs::is_directory(entryPath, ec)) {
-        entryPath /= "yani.yaml";
+        entryPath /= "yaniko.module.yaml";
     }
     fs::path entryAbs = fs::weakly_canonical(entryPath, ec);
     if (ec) {
@@ -698,7 +698,7 @@ bool loadModuleGraph(const std::string& entryDirOrYaml, const std::string& stdDi
     if (!stdDir.empty()) {
         fs::path sp = utf8Path(stdDir);
         if (fs::is_directory(sp, ec)) {
-            sp /= "yani.yaml";
+            sp /= "yaniko.module.yaml";
         }
         if (fs::exists(sp, ec)) {
             fs::path spAbs = fs::weakly_canonical(sp, ec);
@@ -764,7 +764,7 @@ bool loadModuleGraph(const std::string& entryDirOrYaml, const std::string& stdDi
                 depPath = curDir / depPath;
             }
             if (fs::is_directory(depPath, ec)) {
-                depPath /= "yani.yaml";
+                depPath /= "yaniko.module.yaml";
             }
             fs::path depAbs = fs::weakly_canonical(depPath, ec);
             if (ec) {

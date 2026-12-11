@@ -1,9 +1,12 @@
 #include "common/manifest.hpp"
-#include "msvc_toolchain.hpp"
+#include "llvm_toolchain.hpp"
 #include "yaniko/compiler.h"
 #include "yaniko/runtime.h"
 
 #include <windows.h>
+#if defined(_MSC_VER) && defined(_DEBUG)
+#include <crtdbg.h>
+#endif
 
 #include <cctype>
 #include <cstdint>
@@ -193,7 +196,7 @@ bool locateSdkPaths(SdkPaths& out, std::string& err) {
     stdCandidates.emplace_back(YK_DEFAULT_STD_DIR);
 #endif
     for (const auto& s : stdCandidates) {
-        if (std::filesystem::exists(s / "yani.yaml")) {
+        if (std::filesystem::exists(s / "yaniko.module.yaml")) {
             out.stdDir = s;
             break;
         }
@@ -227,7 +230,7 @@ bool isFileNewerOrMissing(const std::filesystem::path& objPath, const std::vecto
     return false;
 }
 
-bool resolveImageSupportObj(const SdkPaths& sdk, const yk::cli::MsvcEnv& msvcEnv, yk::cli::TargetArch arch, std::filesystem::path& outObj, std::string& err) {
+bool resolveImageSupportObj(const SdkPaths& sdk, const yk::cli::LlvmToolchain& llvmTc, yk::cli::TargetArch arch, std::filesystem::path& outObj, std::string& err) {
     std::string archTag = (arch == yk::cli::TargetArch::Arm64) ? "arm64" : "x64";
     std::string taggedName = "ykimage_support_" + archTag + ".obj";
     if (!sdk.libDir.empty()) {
@@ -257,7 +260,7 @@ bool resolveImageSupportObj(const SdkPaths& sdk, const yk::cli::MsvcEnv& msvcEnv
         sdk.includeDir / "yaniko" / "runtime.h",
     };
     if (isFileNewerOrMissing(cachedObj, deps)) {
-        if (!yk::cli::compileImageSupportObj(msvcEnv, sdk.imageSupportSrc, cachedObj, sdk.includeDir, err)) {
+        if (!yk::cli::compileImageSupportObj(llvmTc, sdk.imageSupportSrc, cachedObj, sdk.includeDir, err)) {
             return false;
         }
     }
@@ -277,8 +280,8 @@ void printDiagnostics(const YkCompileResult* res) {
 
 void printUsage() {
     std::cerr << "Usage:\n"
-              << "  yani run [--aot] <file.yk | dir | yani.yaml>\n"
-              << "  yani build <file.yk | dir | yani.yaml> [--aot | --bytecode] [--target x64|arm64] [-o|--out <dir>]\n";
+              << "  yani run [--aot] [--llvm-dir <dir>] <file.yk | dir | yaniko.module.yaml>\n"
+              << "  yani build <file.yk | dir | yaniko.module.yaml> [--aot | --bytecode] [--target x64|arm64] [--llvm-dir <dir>] [-o|--out <dir>]\n";
 }
 
 // 查找 SDK 目录下的预编译 std 产物（std.ykb 或 std_<arch>.ykn）
@@ -518,7 +521,22 @@ bool isManifestTarget(const std::filesystem::path& p) {
     if (std::filesystem::is_directory(p, ec)) {
         return true;
     }
-    return p.filename() == "yani.yaml";
+    return p.filename() == "yaniko.module.yaml";
+}
+
+std::filesystem::path resolveTargetStartDir(const std::filesystem::path& targetPath) {
+    std::error_code ec;
+    std::filesystem::path absPath = std::filesystem::absolute(targetPath, ec);
+    if (ec) {
+        absPath = targetPath;
+    }
+    if (std::filesystem::is_directory(absPath, ec)) {
+        return absPath;
+    }
+    if (absPath.has_parent_path()) {
+        return absPath.parent_path();
+    }
+    return std::filesystem::current_path(ec);
 }
 
 bool loadTopoBundles(const std::filesystem::path& targetPath, const SdkPaths& sdk, std::vector<ModuleSourceBundle>& outBundles, std::string& err) {
@@ -551,6 +569,7 @@ bool loadTopoBundles(const std::filesystem::path& targetPath, const SdkPaths& sd
 
 int cmdRun(int argc, wchar_t** argv) {
     bool isAot = false;
+    std::filesystem::path cliLlvmDir;
     std::wstring targetArgW;
     for (int i = 2; i < argc; ++i) {
         std::wstring argW = argv[i];
@@ -559,6 +578,14 @@ int cmdRun(int argc, wchar_t** argv) {
             isAot = true;
         } else if (arg == "--bytecode") {
             isAot = false;
+        } else if (arg == "--llvm-dir") {
+            if (i + 1 >= argc) {
+                printUsage();
+                return EXIT_USAGE_OR_IO;
+            }
+            cliLlvmDir = std::filesystem::path(argv[++i]);
+        } else if (arg.rfind("--llvm-dir=", 0) == 0) {
+            cliLlvmDir = utf8ToPath(arg.substr(11));
         } else if (!arg.empty() && arg[0] == '-') {
             std::cerr << "error: unknown flag '" << arg << "'\n";
             printUsage();
@@ -595,22 +622,26 @@ int cmdRun(int argc, wchar_t** argv) {
         }
     };
 
-    yk::cli::MsvcEnv msvcEnv;
+    yk::cli::LlvmToolchain llvmTc;
     std::filesystem::path supportObj;
-    bool msvcReady = false;
-    auto ensureMsvc = [&]() -> bool {
-        if (msvcReady) {
+    bool llvmReady = false;
+    auto ensureLlvm = [&]() -> bool {
+        if (llvmReady) {
             return true;
         }
-        if (!yk::cli::discoverMsvcEnv(hostArch, sdk.cacheDir, msvcEnv, err)) {
+        yk::cli::LlvmDiscoveryOptions discOpts;
+        discOpts.cliLlvmDir = cliLlvmDir;
+        discOpts.targetStartDir = resolveTargetStartDir(targetPath);
+        discOpts.exeDir = sdk.binDir;
+        if (!yk::cli::discoverLlvmToolchain(hostArch, discOpts, llvmTc, err)) {
             std::cerr << "error: " << err << "\n";
             return false;
         }
-        if (!resolveImageSupportObj(sdk, msvcEnv, hostArch, supportObj, err)) {
+        if (!resolveImageSupportObj(sdk, llvmTc, hostArch, supportObj, err)) {
             std::cerr << "error: " << err << "\n";
             return false;
         }
-        msvcReady = true;
+        llvmReady = true;
         return true;
     };
 
@@ -620,7 +651,7 @@ int cmdRun(int argc, wchar_t** argv) {
     bool builtDebug = true;
 #endif
 
-    // 1. 多模块 yani.yaml 工程运行
+    // 1. 多模块 yaniko.module.yaml 工程运行
     if (isManifestTarget(targetPath)) {
         std::vector<ModuleSourceBundle> bundles;
         if (!loadTopoBundles(targetPath, sdk, bundles, err)) {
@@ -665,7 +696,7 @@ int cmdRun(int argc, wchar_t** argv) {
             if (!isAot) {
                 runArgs.moduleByteBlobs.push_back(std::move(outBytes));
             } else {
-                if (!ensureMsvc()) {
+                if (!ensureLlvm()) {
                     return EXIT_USAGE_OR_IO;
                 }
                 ensureTmp();
@@ -675,7 +706,7 @@ int cmdRun(int argc, wchar_t** argv) {
                     std::cerr << "error: " << err << "\n";
                     return EXIT_USAGE_OR_IO;
                 }
-                if (!yk::cli::compileC11ToYkn(msvcEnv, cFile, yknFile, sdk.includeDir, supportObj, builtDebug, err)) {
+                if (!yk::cli::compileC11ToYkn(llvmTc, cFile, yknFile, sdk.includeDir, supportObj, builtDebug, err)) {
                     std::cerr << "error: " << err << "\n";
                     return EXIT_COMPILE_FAIL;
                 }
@@ -750,7 +781,7 @@ int cmdRun(int argc, wchar_t** argv) {
         if (!isAot) {
             runArgs.moduleByteBlobs.push_back(std::move(stdOut));
         } else {
-            if (!ensureMsvc()) {
+            if (!ensureLlvm()) {
                 return EXIT_USAGE_OR_IO;
             }
             ensureTmp();
@@ -760,7 +791,7 @@ int cmdRun(int argc, wchar_t** argv) {
                 std::cerr << "error: " << err << "\n";
                 return EXIT_USAGE_OR_IO;
             }
-            if (!yk::cli::compileC11ToYkn(msvcEnv, scFile, syknFile, sdk.includeDir, supportObj, builtDebug, err)) {
+            if (!yk::cli::compileC11ToYkn(llvmTc, scFile, syknFile, sdk.includeDir, supportObj, builtDebug, err)) {
                 std::cerr << "error: " << err << "\n";
                 return EXIT_COMPILE_FAIL;
             }
@@ -771,7 +802,7 @@ int cmdRun(int argc, wchar_t** argv) {
     if (!isAot) {
         runArgs.moduleByteBlobs.push_back(std::move(modBytes));
     } else {
-        if (!ensureMsvc()) {
+        if (!ensureLlvm()) {
             return EXIT_USAGE_OR_IO;
         }
         ensureTmp();
@@ -781,7 +812,7 @@ int cmdRun(int argc, wchar_t** argv) {
             std::cerr << "error: " << err << "\n";
             return EXIT_USAGE_OR_IO;
         }
-        if (!yk::cli::compileC11ToYkn(msvcEnv, cFile, yknFile, sdk.includeDir, supportObj, builtDebug, err)) {
+        if (!yk::cli::compileC11ToYkn(llvmTc, cFile, yknFile, sdk.includeDir, supportObj, builtDebug, err)) {
             std::cerr << "error: " << err << "\n";
             return EXIT_COMPILE_FAIL;
         }
@@ -796,6 +827,7 @@ int cmdBuild(int argc, wchar_t** argv) {
     yk::cli::TargetArch arch = hostBinaryArch();
     bool hasExplicitOut = false;
     std::filesystem::path outArg;
+    std::filesystem::path cliLlvmDir;
     std::wstring targetArgW;
 
     for (int i = 2; i < argc; ++i) {
@@ -819,6 +851,14 @@ int cmdBuild(int argc, wchar_t** argv) {
                 std::cerr << "error: unsupported target '" << val << "' (expected x64 or arm64)\n";
                 return EXIT_USAGE_OR_IO;
             }
+        } else if (arg == "--llvm-dir") {
+            if (i + 1 >= argc) {
+                printUsage();
+                return EXIT_USAGE_OR_IO;
+            }
+            cliLlvmDir = std::filesystem::path(argv[++i]);
+        } else if (arg.rfind("--llvm-dir=", 0) == 0) {
+            cliLlvmDir = utf8ToPath(arg.substr(11));
         } else if (arg == "--out" || arg == "-o") {
             if (i + 1 >= argc) {
                 printUsage();
@@ -871,14 +911,18 @@ int cmdBuild(int argc, wchar_t** argv) {
         std::filesystem::path outDir = hasExplicitOut ? outArg : (utf8ToPath(bundles.back().manifestDir) / "build");
         bool exactOutputFile = buildingStdSelf && hasExplicitOut && (outArg.extension() == ".ykb" || outArg.extension() == ".ykn");
 
-        yk::cli::MsvcEnv msvcEnv;
+        yk::cli::LlvmToolchain llvmTc;
         std::filesystem::path supportObj;
         if (isAot) {
-            if (!yk::cli::discoverMsvcEnv(arch, sdk.cacheDir, msvcEnv, err)) {
+            yk::cli::LlvmDiscoveryOptions discOpts;
+            discOpts.cliLlvmDir = cliLlvmDir;
+            discOpts.targetStartDir = resolveTargetStartDir(targetPath);
+            discOpts.exeDir = sdk.binDir;
+            if (!yk::cli::discoverLlvmToolchain(arch, discOpts, llvmTc, err)) {
                 std::cerr << "error: " << err << "\n";
                 return EXIT_USAGE_OR_IO;
             }
-            if (!resolveImageSupportObj(sdk, msvcEnv, arch, supportObj, err)) {
+            if (!resolveImageSupportObj(sdk, llvmTc, arch, supportObj, err)) {
                 std::cerr << "error: " << err << "\n";
                 return EXIT_USAGE_OR_IO;
             }
@@ -907,7 +951,7 @@ int cmdBuild(int argc, wchar_t** argv) {
                     std::cerr << "error: " << err << "\n";
                     return EXIT_USAGE_OR_IO;
                 }
-                if (!yk::cli::compileC11ToYkn(msvcEnv, cPath, yknPath, sdk.includeDir, supportObj, builtDebug, err)) {
+                if (!yk::cli::compileC11ToYkn(llvmTc, cPath, yknPath, sdk.includeDir, supportObj, builtDebug, err)) {
                     std::cerr << "error: " << err << "\n";
                     return EXIT_COMPILE_FAIL;
                 }
@@ -963,14 +1007,18 @@ int cmdBuild(int argc, wchar_t** argv) {
         return 0;
     }
 
-    yk::cli::MsvcEnv msvcEnv;
-    if (!yk::cli::discoverMsvcEnv(arch, sdk.cacheDir, msvcEnv, err)) {
+    yk::cli::LlvmToolchain llvmTc;
+    yk::cli::LlvmDiscoveryOptions discOpts;
+    discOpts.cliLlvmDir = cliLlvmDir;
+    discOpts.targetStartDir = resolveTargetStartDir(targetPath);
+    discOpts.exeDir = sdk.binDir;
+    if (!yk::cli::discoverLlvmToolchain(arch, discOpts, llvmTc, err)) {
         std::cerr << "error: " << err << "\n";
         return EXIT_USAGE_OR_IO;
     }
 
     std::filesystem::path supportObj;
-    if (!resolveImageSupportObj(sdk, msvcEnv, arch, supportObj, err)) {
+    if (!resolveImageSupportObj(sdk, llvmTc, arch, supportObj, err)) {
         std::cerr << "error: " << err << "\n";
         return EXIT_USAGE_OR_IO;
     }
@@ -982,7 +1030,7 @@ int cmdBuild(int argc, wchar_t** argv) {
         return EXIT_USAGE_OR_IO;
     }
 
-    if (!yk::cli::compileC11ToYkn(msvcEnv, cPath, yknPath, sdk.includeDir, supportObj, builtDebug, err)) {
+    if (!yk::cli::compileC11ToYkn(llvmTc, cPath, yknPath, sdk.includeDir, supportObj, builtDebug, err)) {
         std::cerr << "error: " << err << "\n";
         return EXIT_COMPILE_FAIL;
     }
@@ -995,6 +1043,12 @@ int cmdBuild(int argc, wchar_t** argv) {
 
 int wmain(int argc, wchar_t** argv) {
     SetConsoleOutputCP(CP_UTF8);
+#if defined(_MSC_VER) && defined(_DEBUG)
+    _CrtSetReportMode(_CRT_ASSERT, _CRTDBG_MODE_FILE);
+    _CrtSetReportFile(_CRT_ASSERT, _CRTDBG_FILE_STDERR);
+    _CrtSetReportMode(_CRT_ERROR, _CRTDBG_MODE_FILE);
+    _CrtSetReportFile(_CRT_ERROR, _CRTDBG_FILE_STDERR);
+#endif
     if (argc < 2) {
         printUsage();
         return EXIT_USAGE_OR_IO;

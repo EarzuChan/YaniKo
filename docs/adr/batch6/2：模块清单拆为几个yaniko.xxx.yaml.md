@@ -14,7 +14,7 @@ M4 落地了单一模块清单 `yani.yaml`。[B6-1](./1：构建系统与AOT工�
     - **`yaniko.module.yaml`（进 Git，`ykc` 与 `cli` 共读）**：直接取代原 `yani.yaml`（不保留旧文件名兼容别名，含 `std/yaniko.module.yaml`），仅承载跨机器一致的模块语义与契约信息（字段与依赖隔离规则保持 [B5-1](../batch5/1：yani.yaml模块清单与依赖隔离边界.md) 第 2~4 点不变）。无 `yaniko.module.yaml` 的单 `.yk` 文件仍为隐式单文件模块。
     - **`yaniko.local.yaml`（不进 Git、列入 `.gitignore`，仅 `cli` 读取）**：仅承载本机 CLI 环境覆盖。`ykc` 编译器内核与 `compiler.h` 完全不读取、不感知该文件，从物理分层上保证本机配置绝不影响语言语义、依赖可见性或 64 位模块契约指纹。
 2. **`yaniko.local.yaml` 首期字段保持极简**：
-    - 首期仅支持单个可选键 `llvm_dir`（指向含 `clang.exe` 与 `lld-link.exe` 的目录；若写相对路径，相对于该 `yaniko.local.yaml` 所在目录解析）。
+    - 首期仅支持单个可选键 `llvm_dir`（指向含 `clang.exe` 与 `lld-link.exe` 的目录；若写相对路径，相对于该 `yaniko.local.yaml` 所在目录解析；同时兼容 LLVM 根目录与 bin 目录）。
     - 出现未知键时直接报错退出，防止拼写错误静默失效；暂不引入 `external_dirs` 等尚无刚需的覆盖项。
 3. **向上查找与显式路径快速失败（Fail-Fast）**：
     - `yani` 执行命令时，从目标模块目录（单文件模式从该 `.yk` 文件所在目录）向上逐级父目录查找最近的一份 `yaniko.local.yaml`，找到即止；文件完全可选，多模块仓库只需在仓库根目录放置一份即可全仓共用。

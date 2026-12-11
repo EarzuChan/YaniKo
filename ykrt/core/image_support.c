@@ -1,6 +1,6 @@
 #include "yaniko/aot.h"
 
-#ifdef _MSC_VER
+#if !defined(__clang__) && defined(_MSC_VER)
 #include <intrin.h>
 #endif
 
@@ -11,10 +11,61 @@ extern const YkModuleDesc* const ykc_image_module_desc;
 YkRuntimeApi ykc_rt = {0};
 static volatile long ykc_rt_state = 0;
 
-/* MSVC 在使用浮点指令时要求存在 _fltused 符号 */
+/* Windows-MSVC 目标在使用浮点指令时要求存在 _fltused 符号 */
 int _fltused = 0x9875;
 
-#ifdef _MSC_VER
+#if defined(__clang__)
+/*
+ * 轻量 __chkstk 汇编实现（遵循 Windows MSVC ABI，源自 LLVM compiler-rt 约定）：
+ * - x64：入参 rax 为字节数，按 4KB 逐页向下触碰探测，不修改 rsp，保留全部通用寄存器；
+ * - ARM64：入参 x15 单位为 16 字节（实际字节数 = x15 << 4），以 x16/x17 按 4KB 逐页探测，不修改 sp。
+ */
+/* clang-format off */
+#if defined(__x86_64__)
+__extension__ __asm__(
+    ".text\n"
+    ".globl __chkstk\n"
+    ".def __chkstk; .scl 2; .type 32; .endef\n"
+    "__chkstk:\n"
+    "    pushq %rcx\n"
+    "    pushq %rax\n"
+    "    cmpq $0x1000, %rax\n"
+    "    leaq 24(%rsp), %rcx\n"
+    "    jb 1f\n"
+    "2:\n"
+    "    subq $0x1000, %rcx\n"
+    "    testb $0, (%rcx)\n"
+    "    subq $0x1000, %rax\n"
+    "    cmpq $0x1000, %rax\n"
+    "    ja 2b\n"
+    "1:\n"
+    "    subq %rax, %rcx\n"
+    "    testb $0, (%rcx)\n"
+    "    popq %rax\n"
+    "    popq %rcx\n"
+    "    retq\n");
+#elif defined(__aarch64__)
+__extension__ __asm__(
+    ".text\n"
+    ".p2align 2\n"
+    ".globl __chkstk\n"
+    ".def __chkstk; .scl 2; .type 32; .endef\n"
+    "__chkstk:\n"
+    "    lsl x16, x15, #4\n"
+    "    mov x17, sp\n"
+    "1:\n"
+    "    sub x17, x17, #0x1000\n"
+    "    subs x16, x16, #0x1000\n"
+    "    ldr xzr, [x17]\n"
+    "    b.gt 1b\n"
+    "    ret\n");
+#else
+#error "Unsupported architecture for __chkstk in image_support.c"
+#endif
+/* clang-format on */
+#endif
+
+#if !defined(__clang__) && defined(_MSC_VER)
 #pragma function(memcpy, memset)
 #endif
 
@@ -26,7 +77,29 @@ void* memset(void* dst, int value, size_t count) {
     return ykc_rt.rt_memset(dst, value, count);
 }
 
-#ifdef _MSC_VER
+static long state_cmpxchg(volatile long* ptr, long desired, long expected) {
+#if defined(__clang__) || defined(__GNUC__)
+    long exp = expected;
+    __atomic_compare_exchange_n(ptr, &exp, desired, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+    return exp;
+#elif defined(_MSC_VER)
+    return _InterlockedCompareExchange(ptr, desired, expected);
+#else
+#error "Unsupported compiler for atomic operations in image_support.c"
+#endif
+}
+
+static void state_store(volatile long* ptr, long val) {
+#if defined(__clang__) || defined(__GNUC__)
+    __atomic_store_n(ptr, val, __ATOMIC_RELEASE);
+#elif defined(_MSC_VER)
+    _InterlockedExchange(ptr, val);
+#else
+#error "Unsupported compiler for atomic operations in image_support.c"
+#endif
+}
+
+#if defined(_MSC_VER) || defined(__clang__)
 __declspec(dllexport)
 #endif
 const YkModuleDesc* yk_get_module_desc(const YkRuntimeApi* api) {
@@ -35,10 +108,10 @@ const YkModuleDesc* yk_get_module_desc(const YkRuntimeApi* api) {
     }
 
     for (;;) {
-        long prev = _InterlockedCompareExchange(&ykc_rt_state, 1, 0);
+        long prev = state_cmpxchg(&ykc_rt_state, 1, 0);
         if (prev == 0) {
             api->rt_memcpy(&ykc_rt, api, sizeof(YkRuntimeApi));
-            _InterlockedExchange(&ykc_rt_state, 2);
+            state_store(&ykc_rt_state, 2);
             return ykc_image_module_desc;
         }
         if (prev == 2) {
@@ -47,9 +120,9 @@ const YkModuleDesc* yk_get_module_desc(const YkRuntimeApi* api) {
                 return NULL;
             }
             /* 同一份 ykrt（例如宿主额外 LoadLibrary 导致 DLL 未卸载后重载）：刷新槽位与函数表 */
-            if (_InterlockedCompareExchange(&ykc_rt_state, 1, 2) == 2) {
+            if (state_cmpxchg(&ykc_rt_state, 1, 2) == 2) {
                 api->rt_memcpy(&ykc_rt, api, sizeof(YkRuntimeApi));
-                _InterlockedExchange(&ykc_rt_state, 2);
+                state_store(&ykc_rt_state, 2);
                 return ykc_image_module_desc;
             }
         }

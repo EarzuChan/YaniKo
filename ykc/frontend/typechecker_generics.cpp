@@ -88,28 +88,6 @@ void scanExprRuntimeTypeParams(const AstExpr* expr, const std::unordered_set<std
     }
 }
 
-void collectReferencedParamNamesInType(const AstTypeName& tn, const std::unordered_set<std::string>& paramNames, std::unordered_set<std::string>& out) {
-    if (tn.isFuncType) {
-        if (tn.receiverType) {
-            collectReferencedParamNamesInType(*tn.receiverType, paramNames, out);
-        }
-        for (const auto& p : tn.funcParamTypes) {
-            collectReferencedParamNamesInType(p, paramNames, out);
-        }
-        if (tn.funcReturnType) {
-            collectReferencedParamNamesInType(*tn.funcReturnType, paramNames, out);
-        }
-        return;
-    }
-    if (tn.typeArgs.empty() && paramNames.count(tn.name)) {
-        out.insert(tn.name);
-        return;
-    }
-    for (const auto& ta : tn.typeArgs) {
-        collectReferencedParamNamesInType(ta, paramNames, out);
-    }
-}
-
 } // namespace
 
 void TypeChecker::analyzeGenericRuntimeTypeUsage() {

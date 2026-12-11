@@ -4,7 +4,7 @@
 
 YaniKo 是一门目前暂面向 64 位 Windows（`x64` / `ARM64`）的轻量、静态类型、可嵌入编程语言，语法受 Kotlin 启发，源码后缀为 `.yk`（俗称 YaniKode）。
 
-YaniKo 代码运行在宿主创建的运行时空间（`YkSpace`）中：开发期编译为字节码（`.ykb`）解释执行，便于快速迭代与后续热替换；发布期转译为 C11 并由 MSVC 编译为零系统导入的原生模块映像（`.ykn`），由宿主在运行时从文件或内存字节直接装载。
+YaniKo 代码运行在宿主创建的运行时空间（`YkSpace`）中：开发期编译为字节码（`.ykb`）解释执行，零外部工具链依赖，便于快速迭代与后续热替换；发布期转译为 C11 并经外部 Clang + `lld-link`（Windows-MSVC target）编译链接为零系统导入的原生模块映像（`.ykn`），由宿主在运行时从文件或内存字节直接装载。
 
 ## 核心特点
 
@@ -29,7 +29,18 @@ fun main() {
 - `cli/`：`yani` 命令行工具与 `yani-host` 最小宿主壳
 - `tests/`：单元测、纯 AOT 宿主测试、双模混跑宿主测试与 `.yk` 双模一致性用例集
 
-**当前状态**：M1 ~ M3 已完成；M4（Kotlin 核心语法糖、真泛型、独立 `std` 标准库与 `yani.yaml` 多模块）进行中。
+**当前状态**：M1 ~ M4 及 M4ex（`xmake` 构建系统、Clang/LLD AOT 工具链与 `yaniko.module.yaml` / `yaniko.local.yaml` 清单解耦）已完成。
+
+## 构建与测试
+
+仓库使用 `xmake` + `clang-cl` / LLVM 构建：
+
+```powershell
+xmake f -m debug -a x64
+xmake
+xmake test-all
+xmake format-check
+```
 
 ## 文档导航
 
