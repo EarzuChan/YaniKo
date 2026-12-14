@@ -103,5 +103,5 @@ YaniKo 与原生代码有两条通道，取舍见 [B1-8：原生互操作分层]
 
 ## 注解的两类
 
-- **编译器内置属性**：`@Native`、`@External`、`@Ptr`、`@MutPtr`、`@WStr`、`@CStr`、`@Align`、`@DslMarker`、`@PublishedApi` 等，由 `ykc` 前端直接识别，不经过插件。
+- **编译器内置属性**：`@Native`、`@External`、`@Pointer`、`@MutablePointer`、`@WideString`、`@CString`、`@Align`、`@DslMarker`、`@PublishedApi` 等，由 `ykc` 前端直接识别，不经过插件。
 - **用户自定义注解**：`annotation class` 声明，完整保留到 Typed HIR，供插件读取和改写。

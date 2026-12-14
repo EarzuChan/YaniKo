@@ -10,10 +10,10 @@
 
 | 类别 | 内容 |
 | --- | --- |
-| **保留** | `fun` / `val` / `var`；`class`、`data class`、`interface`（含默认方法）、`sealed interface`、`fun interface`、`object` 与对象表达式 `object : I { }`；主构造、次构造 `constructor`、`init`、`lateinit`；类委托与属性委托 `by`；扩展函数/属性；带接收器的函数类型、尾随 Lambda、`it`；`inline` / `noinline` / `crossinline` 与内联 Lambda 的非局部返回；标签 `break@` / `continue@` / `return@`；具名/默认参数、`vararg` 与展开 `*`、`infix fun`；`if` / `when` 表达式、`when (val x = ...)`；`is` / `as` / `as?` 与智能转换（含局部 `var`）；`?.` / `?:` / `!!`；解构声明；区间 `..` / `..<` / `until` / `downTo` / `step`；位运算中缀函数 `and` / `or` / `xor` / `inv()` / `shl` / `shr` / `ushr`；`++` / `--`；字符串模板与原始字符串；`operator fun`、`const val`、`typealias`、`annotation class`、`@DslMarker`、`@PublishedApi`、`this@Label`；基础类型名（`Int`、`Long`、`Double`、`Boolean`、`String`、`Unit`、`Nothing`……）与字面量规则；`listOf` / `mutableListOf` / `mapOf` 等集合 API 与 `use { }`；无父类型的匿名对象 `object { ... }`；局部类型声明 |
-| **改动** | `Char` 是 4 字节 Unicode 标量值（Kotlin 为 UTF-16 码元）；窄整数运算各自封闭（`Byte + Byte -> Byte`，Kotlin 升格为 `Int`）；`String` 内部为 UTF-8 且不支持 `s[i]`；标识符只允许 ASCII（Kotlin 允许 Unicode）；`enum` 不带 `class` 且支持带负载变体；伴生写 `companion { }`；用 `namespace` 代替 `package`；默认可见性是 `internal`；`++` / `--` 只能作语句；嵌套可空合并；`?.` / `?:` / `!!` 同样作用于 `Result`；`Any` 改为 `AnyRef` 且只包含引用类型（值类型需显式 `Boxed(x)`），`T : AnyRef` 表示“引用类型”而非 Kotlin `T : Any` 的“非空”；struct 与 `enum` 默认逐字段相等；自定义 `equals` 的参数为本类型而非 `Any?`，且不写 `override`；闭包（含函数引用）一律按引用身份判等，`::foo == ::foo` 为 `false`；`sealed` 只能修饰接口；泛型不擦除值类型实参（`a is Boxed<Int>` 可判定），`x is T` 直接可用，不需要 `reified` |
-| **新增** | 值类型 `struct` / `data struct`、`mutating fun`、定长数组 `InlineArray<T, N>`、指针宽度整数 `NInt` / `NUInt`、后缀错误传播 `expr?`、`defer`、`AnyValue` 约束、`Boxed` 与 `toAny()`、内置属性 `@Native` / `@External` / `@Ptr` / `@MutPtr` / `@WStr` / `@CStr` / `@Align` |
-| **删除** | 类继承（`open` / `abstract` / `super` / `protected`）、`sealed class`、`try` / `catch` / `throw` / `finally`、`reified`、型变 `in` / `out` / 星投影、协程 `suspend`、反射（`::class`、`KProperty`、`::x.isInitialized`）、`inner` 类、`Array<T>` / `IntArray` 等数组类（用 `ArrayList` 或 `InlineArray`）、反引号标识符 |
+| **保留** | `fun` / `val` / `var`；`class`、`data class`、`interface`（含默认方法）、`sealed interface`、`fun interface`、`object` 与对象表达式 `object : I { }`；主构造、次构造 `constructor`、`init`、`lateinit`；类委托与属性委托 `by`；扩展函数/属性；带接收器的函数类型、尾随 Lambda、`it`；`inline` / `noinline` / `crossinline` 与内联 Lambda 的非局部返回；标签 `break@` / `continue@` / `return@`；具名/默认参数、`vararg` 与展开 `*`、`infix fun`；`if` / `when` 表达式、`when (val x = ...)`；`is` / `as` / `as?` 与智能转换（含局部 `var`）；`?.` / `?:` / `!!`；解构声明；区间 `..` / `..<` / `until` / `downTo` / `step`；位运算中缀函数 `and` / `or` / `xor` / `inv()` / `shl` / `shr` / `ushr`；`++` / `--`；字符串模板与原始字符串；`operator fun`、`const val`、`typealias`、`annotation class`、`@DslMarker`、`@PublishedApi`、`this@Label`；基础类型名（`Int`、`Long`、`Double`、`Boolean`、`String`、`Unit`、`Nothing`……）与字面量规则；`Array<T>` / `arrayOf`、`listOf` / `mutableListOf` / `mapOf` 等集合 API 与 `use { }`；无父类型的匿名对象 `object { ... }`；局部类型声明 |
+| **改动** | `Char` 是 4 字节 Unicode 标量值（Kotlin 为 UTF-16 码元）；窄整数运算各自封闭（`Byte + Byte -> Byte`，Kotlin 升格为 `Int`）；`String` 内部为 UTF-8 且不支持 `s[i]`；标识符只允许 ASCII（Kotlin 允许 Unicode）；`enum` 不带 `class` 且支持带负载变体；伴生写 `companion { }`；用 `namespace` 代替 `package`；默认可见性是 `internal`；`++` / `--` 只能作语句；嵌套可空合并；`?.` / `?:` / `!!` 同样作用于 `Result`；`Any` 改为 `AnyRef` 且只包含引用类型（值类型需显式 `Boxed(x)`），`T : AnyRef` 表示“引用类型”而非 Kotlin `T : Any` 的“非空”；`Array<T>` 对值类型同样零装箱连续平铺且实现只读 `List<T>`，`Array` / `ArrayList` / `HashSet` / `HashMap` 的 `==` 统一按元素内容判等（对象身份用 `===`）；struct 与 `enum` 默认逐字段相等；自定义 `equals` 的参数为本类型而非 `Any?`，且不写 `override`；闭包（含函数引用）一律按引用身份判等，`::foo == ::foo` 为 `false`；`sealed` 只能修饰接口；泛型不擦除值类型实参（`a is Boxed<Int>` 可判定），`x is T` 直接可用，不需要 `reified` |
+| **新增** | 值类型 `struct` / `data struct`、`mutating fun`、内联定长数组 `InlineArray<T, N>`、零拷贝切片 `Slice<T>` / `MutableSlice<T>`、零值初始化 `zeroed<T>()`、指针宽度整数 `NInt` / `NUInt`、后缀错误传播 `expr?`、`defer`、`AnyValue` 约束、`Boxed` 与 `toAny()`、内置属性 `@Native` / `@External` / `@Pointer` / `@MutablePointer` / `@WideString` / `@CString` / `@Align` |
+| **删除** | 类继承（`open` / `abstract` / `super` / `protected`）、`sealed class`、`try` / `catch` / `throw` / `finally`、`reified`、型变 `in` / `out` / 星投影、协程 `suspend`、反射（`::class`、`KProperty`、`::x.isInitialized`）、`inner` 类、`IntArray` / `ByteArray` 等专用原生数组类（`Array<T>` 已零装箱平铺，直接写 `Array<Int>` / `Array<UByte>`）、反引号标识符 |
 
 ## 2. 词法
 
@@ -69,15 +69,21 @@
 | `String` | 不可变字符串，GC 堆对象，内部 UTF-8 并在末尾额外保留 `\0`；`length` 按 UTF-8 字节计；访问规则见下文 |
 | `Unit` | 无返回值，属于 `AnyValue`；唯一值写作 `Unit`（可组成 `Unit?`、`Result<Unit, E>`） |
 | `Nothing` | 不会返回（`panic(...)`、`return`、`break`、`continue` 表达式的类型），可赋给任何类型；无期望类型的 `null` 字面量类型为 `Nothing?` |
-| `InlineArray<T, N>` | 定长数组，值类型，`N` 为编译期整数常量；布局同 C 数组；`a[i]` 越界 `panic` |
+| `InlineArray<T, N>` | 编译期定长内联数组，值类型，`N` 为编译期整数常量（`N >= 1`）；布局同 C 数组；`a[i]` 越界 `panic` |
+| `Array<T>` | 运行期定长连续数组，GC 堆引用类型（final），实现只读 `List<T>` 并支持 `a[i] = v`；值类型元素零装箱平铺；`a.size >= 0`，越界 `panic` |
 
-基础类型全部是值，不装箱；`Int?` 等可空形式见 3.3。
+除 `String` 与 `Array<T>` 为 GC 堆引用类型外，其余上表类型全部是值，不装箱；`Int?` 等可空形式见 3.3。
 
 > Win32 对照提示：Win32 的 `LONG` / `DWORD` 是 32 位，对应 `Int` / `UInt`；YaniKo 的 `Long` 是 64 位。`SIZE_T` / 指针宽度对应 `NUInt` / `NInt`。
 
-`InlineArray` 的构造：`InlineArray<Float, 16> { i -> 0f }`（按下标初始化）或 `inlineArrayOf(1, 2, 3)`（长度由参数个数决定）；`a.size` 是编译期常量。 要求 `N >= 1`。默认 `equals` 按元素逐个比较，`toString` 输出 `[e0, e1, ...]`。
+`InlineArray` 的构造与定位：`InlineArray<Float, 16> { i -> 0f }`（按下标初始化）、`inlineArrayOf(1, 2, 3)`（长度由参数个数决定），或当 `T` 为零值合法类型（见 [3.7](#37-零值初始化zeroed)）时直接写 `InlineArray<Float, 16>()`；`a.size` 是编译期常量，要求 `N >= 1`。作为无对象头的值类型布局原语，用于矩阵、向量或 C 结构体定长字段（大尺寸或运行期定长缓冲应使用 `Array<T>`）。默认 `equals` / `hashCode` 按元素逐个计算，`toString` 输出 `[e0, e1, ...]`。
 
-`String` 的访问：不支持 `s[i]` 按下标取字符；`for (c in s)` 按 `Char`（Unicode 标量值）逐个解码遍历；按字节访问用 `s.bytes`（只读，类型为 `List<UByte>`）。 `String + x` 对任意类型的 `x` 成立（调用 `x.toString()` 后拼接，与 Kotlin 一致）；`Int + String` 等左侧不是 `String` 的写法报错。
+`Array<T>` 与切片 `Slice<T>` / `MutableSlice<T>`（见 [B6-3](./adr/batch6/3：一等Array与Slice切片、零值初始化及互操作属性全拼化.md)）：
+- **`Array<T>` 的构造**：`Array<T>(size) { i -> ... }`（按下标初始化）、`arrayOf(...)`、`emptyArray<T>()`，或当 `T` 为零值合法类型时直接写 `Array<T>(size)`（`O(1)` 清零分配）；`size < 0` 时 `panic`。不设 `ByteArray` / `IntArray` 等别名，二进制缓冲直接使用 `Array<UByte>`。`==` 与 `hashCode` 按元素顺序逐个计算（比较同一堆对象身份用 `===` / `!==`），`toString` 输出 `[e0, e1, ...]`。`copyInto` / `fill` 均采用“起始偏移 + 元素个数”参数约定（与 `slice(startIndex, size)` 一致）。
+- **零拷贝切片**：标准库提供 16 字节值类型 `Slice<T>`（只读窗口）与 `MutableSlice<T>`（读写窗口，额外提供 `s[i] = v` 并可经 `asSlice()` 转为 `Slice<T>`），通过 `arr.asSlice()`、`arr.slice(startIndex, size)`、`arr.asMutableSlice()`、`arr.mutableSlice(startIndex, size)` 等构造（区间不满足 `0 <= startIndex`、`0 <= size` 且 `startIndex + size <= arr.size` 时 `panic`）；`ArrayList<T>` 仅当 `T` 为零值合法类型时开放底层零拷贝切片视图。切片的 `==`、`hashCode` 与 `toString` 同样按窗口内元素内容计算。
+- **二进制位转换**：`Float` 提供成员 `toRawBits(): Int` 与静态 `Float.fromBits(bits: Int): Float`；`Double` 提供成员 `toRawBits(): Long` 与静态 `Double.fromBits(bits: Long): Double`。`Array<UByte>`、`Slice<UByte>` 与 `MutableSlice<UByte>` 挂载的浮点大小端读写方法命名为 `readFloat32LE` / `readFloat32BE`、`readFloat64LE` / `readFloat64BE` 与对应 `writeFloat32*` / `writeFloat64*`（按位保真 `-0.0` 与 `NaN` bit pattern）。
+
+`String` 的访问：不支持 `s[i]` 按下标取字符；`for (c in s)` 按 `Char`（Unicode 标量值）逐个解码遍历；按字节只读访问用 `s.bytes`（类型为 `List<UByte>`），与字节数组/切片的 UTF-8 互转用 `s.encodeToUtf8(): Array<UByte>` 与 `Array<UByte>.decodeToUtf8()` / `Slice<UByte>.decodeToUtf8()`。`String` 内建实现 `Comparable<String>` 并支持 `<` / `<=` / `>` / `>=`（按 UTF-8 无符号字节序与长度比较，内部可含 `\0`）。`String + x` 对任意类型的 `x` 成立（调用 `x.toString()` 后拼接，与 Kotlin 一致）；`Int + String` 等左侧不是 `String` 的写法报错。
 
 `Char` 的构造与运算（与 Kotlin 一致）：`Char(code)` 由 `Int` 构造，`code` 小于 0、大于 `0x10FFFF` 或落在代理区 `0xD800..0xDFFF` 时 `panic`；`c + n` / `c - n`（`n: Int`）得 `Char`，`c1 - c2` 得 `Int`，可比较大小，可构成区间 `'a'..'z'` / `'a'..<'z'`；运算结果不是合法 Unicode 标量值时 `panic`。
 
@@ -93,7 +99,7 @@
 - **窄整数运算各自封闭**：`Byte` / `Short` / `UByte` / `UShort` 的算术与位运算结果仍是本类型，按本类型位宽回绕（`Byte + Byte -> Byte`）；不同整数类型之间不能直接运算，必须先显式转换。这与 Kotlin（升格为 `Int`）不同。
 - **除法**：整数 `/` 向零取整，`%` 的符号跟随被除数。除数为 0 时 `panic`。`MIN_VALUE / -1` 结果为 `MIN_VALUE`，`MIN_VALUE % -1` 为 0。
 - **位运算**：与 Kotlin 一样用中缀函数 `a and b`、`a or b`、`a xor b`、`a shl n`、`a shr n`、`a ushr n` 和方法 `a.inv()`，对所有整数类型内建；三个移位函数的右操作数一律为 `Int`（如 `1uL shl 40`）。移位位数按位宽取模（如 `Int` 取低 5 位）；`shr` 对有符号数为算术右移、对无符号数为逻辑右移，`ushr` 总是逻辑右移。
-- **浮点**：遵循 IEEE 754，除以 0 得无穷或 `NaN`，不 `panic`。
+- **浮点**：直接使用 `<` / `<=` / `>` / `>=` / `==` / `!=` 运算符时遵循 IEEE 754（除以 0 得无穷或 `NaN`，不 `panic`，`-0.0 == 0.0`，`NaN` 比较均为 `false`）。所有数值类型与 `Char` 内建实现 `Comparable<Self>` 及 `operator fun compareTo(other: Self): Int`；其中 `Float.compareTo` 与 `Double.compareTo`（含经 `Comparable<T>` 分派与 `sort()`）采用 IEEE 全序（`-0.0 < +0.0`、`NaN` 在最大端且 `NaN.compareTo(NaN) == 0`）。
 - **转字符串**：整数按十进制输出；浮点输出能精确还原原值的最短十进制表示，且总带小数部分（`1.0`、`0.0`、`-2.5`，不写成 `1`、`.0`），绝对值不在 `[1e-3, 1e7)` 内时用科学计数形式（如 `1.0E10`、`1.5E-4`），特殊值为 `NaN`、`Infinity`、`-Infinity`（与 Kotlin 一致）。 `-0.0` 输出 `-0.0`（`-0.0 == 0.0` 仍为 `true`）。
 
 ### 3.3 可空类型
@@ -131,6 +137,19 @@
 - **每个类型都有** `toString()`、`hashCode()`、`equals()`，与是否为 `AnyRef` 无关：class 默认按引用身份；struct 与 `enum` 默认逐字段（含变体标签）。因此任何类型都能用 `==`、放进字符串模板、作 `HashMap` 的键。
 - 与 Kotlin 的区别：Kotlin 的 `<T : Any>` 表示“非空”，YaniKo 的 `<T : AnyRef>` 表示“引用类型”。`listOf(1, "a")` 不能编译，需写 `listOf<AnyRef>(Boxed(1), "a")`。取舍见 [B1-10](./adr/batch1/10：类型体系与无继承无反射.md)、[B5-2](./adr/batch5/2：std独立模块、两层命名空间与Boxed改名.md)。
 
+### 3.7 零值初始化（`zeroed`）
+
+满足下列条件之一的类型称为**零值合法类型**（全 0 字节在运行时即为合法值，不破坏空安全或类型封装，见 [B6-3](./adr/batch6/3：一等Array与Slice切片、零值初始化及互操作属性全拼化.md)）：
+
+- 所有数值类型（零值为 `0` / `0u` / `0.0`）、`Boolean`（`false`）、`Char`（`'\u0000'`）、`Unit`；
+- 任意可空类型 `T?`（零值为 `null`）；
+- 元素类型 `T` 为零值合法类型的 `InlineArray<T, N>`；
+- 所有存储字段的类型递归均为零值合法类型、无 `init` 块、无字段默认初值表达式（含主构造存储字段的 `= expr` 默认参数与体内字段初值），且调用处对所有存储字段及主构造器（无非公开构造器拦截，即不绕过 `private` / 不可见构造器封装）均拥有合法访问权限的 `struct`。
+
+非空引用类型（`String`、`class`、`Array`、接口、闭包）、`enum` 及不满足上述条件的 `struct` 均**不是**零值合法类型。
+
+标准库提供内建 `fun <T> zeroed(): T`，返回全零初始化的 `T` 值（如 `var msg = zeroed<MSG>()`）；`T` 不是零值合法类型（或在未约束泛型参数上调用）时编译报错。`Array<T>(size)` 与 `InlineArray<T, N>()` 的无初始化器重载遵循同一判定规则。
+
 ## 4. 声明
 
 ### 4.1 变量与常量
@@ -156,7 +175,7 @@ inline fun <T> T.also(block: (T) -> Unit): T { block(this); return this }
 - 具名参数必须写在所有位置参数之后。
 - 允许局部函数（等同于闭包）。
 - 函数参数不可重新赋值；`struct` 参数按值传入，函数内不能修改，也不能对它调用 `mutating fun`。
-- **`vararg`**：`fun sum(vararg xs: Int): Int`，函数内 `xs` 的类型是 `List<T>`（每次调用新建）。每个函数最多一个 `vararg` 参数，只能是最后一个参数，或位于尾随 Lambda 参数之前。调用时可用 `*list` 展开已有集合。
+- **`vararg`**：`fun sum(vararg xs: Int): Int`，函数内 `xs` 的类型是 `List<T>`（底层以定长 `Array<T>` 承载，每次调用新建）。每个函数最多一个 `vararg` 参数，只能是最后一个参数，或位于尾随 Lambda 参数之前。调用时可用 `*xs` 展开已有 `List<T>`（含 `Array<T>`）、`Slice<T>` 或 `MutableSlice<T>`。
 - **`infix fun`**：`infix fun Vec2.dot(o: Vec2): Float`，可写成 `a dot b`。必须是成员函数或扩展函数，恰好一个参数，不能带默认值，也不能是 `vararg`。
 - **`inline fun`**：
   - 调用处展开函数体；函数类型参数传入的 Lambda 也一并展开，不创建闭包。
@@ -183,7 +202,7 @@ struct Vec2(var x: Float, var y: Float) {
 - **`mutating fun`**：方法默认不能修改 `this`；要修改自身字段必须标 `mutating fun`，且只能在可写左值上调用。扩展函数同理：`mutating fun Vec2.reset()`。
 - **可写左值与“取出-修改-写回”**：
   - 直接可写：局部 `var`、`mutating fun` 中的 `this`、可写左值的 `var` 字段、任意 class 引用的 `var` 字段、可写左值 `InlineArray` 的元素 `a[i]`。
-  - 带 `set` 的下标与属性：`list[i].x = 1`、`list[i].scale(2f)`、`obj.pos.x = 1`（`pos` 是带自定义访问器的 `var` 属性）一律展开为“取出副本 → 修改 → 写回”，即 `val t = list[i]; t.x = 1; list[i] = t`。因此对 `MutableList`、`MutableMap` 及用户类型都成立，效果等同原地修改。
+  - 带 `set` 的下标与属性：`list[i].x = 1`、`list[i].scale(2f)`、`obj.pos.x = 1`（`pos` 是带自定义访问器的 `var` 属性）一律展开为“取出副本 → 修改 → 写回”，即 `val t = list[i]; t.x = 1; list[i] = t`。因此对 `Array`、`MutableSlice`、`MutableList`、`MutableMap` 及用户类型都成立，效果等同原地修改。
   - `struct` 上自定义的 `var` 属性访问器中，`set(value)` 隐式具有 `mutating` 语义（可修改 `field` 或 `this` 的可变字段，且只能在可写左值上赋值）；`get()` 不带 `mutating`，不能修改字段。不额外设置 `mutating set` 语法。
   - 没有 `set` 的来源（普通函数返回值、只读下标、只读属性）是临时副本，对其赋字段或调用 `mutating fun`（如 `make().x = 1`）编译报错。`for (v in list)` 中的 `v` 是不可变副本。
 - **接口**：struct 可声明实现接口，但这些接口只能用作泛型约束；把 struct 值赋给接口类型的变量或参数，编译报错。struct 不能实现 `sealed interface` 或 `fun interface`。
@@ -273,7 +292,7 @@ enum Result<T, E> {
   - 作为表达式使用时必须穷尽：对 `Boolean`、`enum`、`sealed interface`、可空类型可以靠列全所有情况穷尽，否则必须写 `else`。若 `sealed interface` 在模块内存在非封闭子接口 `OpenSub`，`when` 穷尽检查**不**自动放行，必须写 `else` 或显式覆盖 `is OpenSub` 及全部其余分支；匹配中间 `sealed` 子接口 `is SealedSub` 视为覆盖其传递包含的全部具体子类型。
 - **循环**：
   - `while (cond) { }`、`do { } while (cond)`。
-  - `for (x in expr) { }`，`expr` 可以是区间、`InlineArray`，或提供 `operator fun iterator()` 的类型。迭代器需提供 `operator fun hasNext(): Boolean` 与 `operator fun next(): T`；迭代器是 struct 时，`next` 为 `mutating`。
+  - `for (x in expr) { }`，`expr` 可以是区间、`InlineArray`、`Array`、`Slice`、`MutableSlice`，或提供 `operator fun iterator()` 的类型。迭代器需提供 `operator fun hasNext(): Boolean` 与 `operator fun next(): T`；迭代器是 struct 时，`next` 为 `mutating`。
   - 标签：`outer@ for (...) { ... break@outer }`；`break` / `continue` 不带标签时作用于最内层循环。
 - **区间**：`a..b` 为闭区间，`a..<b` 为半开区间；标准库提供中缀函数 `until`（同 `..<`）、`downTo`、`step`，如 `for (i in 10 downTo 0 step 2)`。
 - **自增自减**：`i++`、`i--`（也可写 `++i`、`--i`，含义相同）等价于 `i += 1` / `i -= 1`，可用于任何可写左值（如 `list[i].count++`）。**只能作语句**，不能出现在表达式中（`val a = i++` 编译报错）。自定义类型通过 `operator fun inc()` / `dec()` 支持。
@@ -364,7 +383,7 @@ enum Result<T, E> {
 
 ### 7.2 `panic`
 
-- **触发**：`panic(msg)`（类型为 `Nothing`）、`!!` 失败、`lateinit` 未初始化、`InlineArray` 或集合越界、整数除以 0、`as` 失败、调用栈溢出。
+- **触发**：`panic(msg)`（类型为 `Nothing`）、`!!` 失败、`lateinit` 未初始化、`InlineArray` / `Array` / 切片或集合越界、整数除以 0、`as` 失败、调用栈溢出。
 - **固定文案**（双模逐字一致）：可空 `T?` 的 `!!` 失败为 `null assertion failed`；`Result<T, E>` 的 `!!` 失败为 `unwrap failed on Err: <e>`（`<e>` 为 `error.toString()`）；`as` 失败为 `cannot cast 'X' to 'Y'`（`X` 为运行期类型名，源值为 `null` 时为 `null`；`Y` 为源码中写出的目标类型；泛型实例的运行期类型名中值类型实参照写、引用类型实参写作 `*`，如 `cannot cast 'ArrayList<*>' to 'HashMap<String, Int>'`、`cannot cast 'Boxed<Long>' to 'Boxed<Int>'`）；`lateinit` 未初始化为 `lateinit property 'x' has not been initialized`。
 - **行为**：
   1. 打印源码级调用栈，并调用宿主注册的 `panic_hook`。
@@ -399,7 +418,7 @@ fun draw() {
   - 文件顶部可写一行 `namespace a.b`，每个文件最多一行；不写则属于模块的根命名空间。
   - 命名空间的第一段必须是模块名（如模块 `ui` 只能写 `ui` 或 `ui.xxx`），与目录结构无关。
   - 同一命名空间内的所有文件互相可见，无需 `import`。
-- **导入**：`import a.b.Symbol`、`import a.b.*`、`import a.b.Symbol as Alias`；`import` 必须写在 `namespace` 之后、其他声明之前。编译器对每个文件隐式注入 `import std.*`，自动导入根命名空间 `std` 下的全部公开符号（基础类型配套、`AnyRef`、`Boxed`、`Result`、`Pair`、`List` / `MutableList` / `ArrayList`、`Map` / `MutableMap` / `HashMap`、`Set` / `MutableSet` / `HashSet`、`listOf` / `mutableListOf` / `mapOf` / `mutableMapOf` / `setOf` / `emptyList` 等构造函数、区间步进、作用域函数、`use`、`lazy`、`print` / `println` / `panic`）；`std.<子名>` 子命名空间（如 `std.math` 等扩展库）不自动导入，需显式 `import`（见 [B5-2](./adr/batch5/2：std独立模块、两层命名空间与Boxed改名.md)）。`listOf` / `mutableListOf` / `mapOf` / `mutableMapOf` / `setOf` 等构造的集合按插入顺序遍历（与 Kotlin 一致），`HashMap` / `HashSet` 的遍历顺序不作保证。具体 API 以 `std/` 源码为准。
+- **导入**：`import a.b.Symbol`、`import a.b.*`、`import a.b.Symbol as Alias`；`import` 必须写在 `namespace` 之后、其他声明之前。编译器对每个文件隐式注入 `import std.*`，自动导入根命名空间 `std` 下的全部公开符号（基础类型配套、`AnyRef`、`Boxed`、`Result`、`Pair`、`zeroed`、`Array`、`Slice` / `MutableSlice`、`List` / `MutableList` / `ArrayList`、`Map` / `MutableMap` / `HashMap`、`Set` / `MutableSet` / `HashSet`、`arrayOf` / `emptyArray` / `listOf` / `mutableListOf` / `mapOf` / `mutableMapOf` / `setOf` / `emptyList` 等构造函数、区间步进、作用域函数、`use`、`lazy`、`print` / `println` / `panic`）；`std.<子名>` 子命名空间（如 `std.math` 等扩展库）不自动导入，需显式 `import`（见 [B5-2](./adr/batch5/2：std独立模块、两层命名空间与Boxed改名.md)）。`Array`、`Slice`、`MutableSlice`、`ArrayList`、`HashSet`、`HashMap` 的 `==` 与 `hashCode` 均按元素内容计算（引用容器的对象身份比较用 `===` / `!==`，见 [B6-3](./adr/batch6/3：一等Array与Slice切片、零值初始化及互操作属性全拼化.md)）；`listOf` / `mutableListOf` / `mapOf` / `mutableMapOf` / `setOf` 等构造的集合按插入顺序遍历（与 Kotlin 一致），`HashMap` / `HashSet` 的遍历顺序不作保证。具体 API 以 `std/` 源码为准。
 - **可见性**：
 
 | 修饰符 | 可见范围 |
@@ -417,20 +436,22 @@ fun draw() {
 | 属性 | 用途 |
 | --- | --- |
 | `@Native("name")` | 声明由宿主注册的原生函数（无函数体），见 [B1-8](./adr/batch1/8：原生互操作分层.md) |
-| `@External("user32.dll")` | 声明外部 DLL 导出函数（无函数体），可用 `@External("user32.dll", name = "MessageBoxW")` 指定导出名（省略 `name` 时取函数名）；空间默认禁用，由宿主显式开启，见 [B4-2](./adr/batch4/2：@External直接互操作与原生回调后置.md) |
-| `@Ptr` / `@MutPtr` | 仅用于 `@External` 函数参数，分别按只读指针（`const T*`）或可写指针（`T*`）传递外部兼容纯值类型 |
-| `@WStr` / `@CStr` | 仅用于 `@External` 函数的 `String` 或 `String?` 参数，分别传递临时 UTF-16LE `const wchar_t*` 或零拷贝 UTF-8 `const char*` |
+| `@External("user32.dll")` | 声明外部 DLL 导出函数（无函数体），可用 `@External("user32.dll", name = "MessageBoxW")` 指定导出名（省略 `name` 时取函数名）；空间默认禁用，由宿主显式开启，见 [B4-2](./adr/batch4/2：@External直接互操作与原生回调后置.md)、[B6-3](./adr/batch6/3：一等Array与Slice切片、零值初始化及互操作属性全拼化.md) |
+| `@Pointer` / `@MutablePointer` | 仅用于 `@External` 函数参数，分别按只读指针（`const T*`）或可写指针（`T*`）传递外部兼容纯值类型，或元素为外部兼容纯值类型的 `Array` / `Slice` / `MutableSlice` |
+| `@WideString` / `@CString` | 仅用于 `@External` 函数的 `String` 或 `String?` 参数，分别传递临时 UTF-16LE `const wchar_t*` 或零拷贝 UTF-8 `const char*` |
 | `@Align(N)` | 提高 `struct` 或存储字段（`struct` / `class` / `object` / `companion` 字段及顶层变量）的对齐；`N` 须为编译期整型常量，取值为 `1` 到 `4096` 之间的 `2` 的整数次幂（小于自然对齐时取自然对齐） |
 | `@DslMarker` | 标记一个注解类为 DSL 作用域标记 |
 | `@PublishedApi` | 允许 `public inline` 函数体使用该 `internal` 声明 |
 
 `@External` 的类型与传递规则：
 
-- **外部兼容纯值类型**：仅限基础标量（`Byte`~`Long`、`UByte`~`ULong`、`NInt`、`NUInt`、`Float`、`Double`、`Boolean`、`Char`；返回类型另含 `Unit`），以及字段递归全为外部兼容类型的非空 `struct` 与 `InlineArray<T, N>`。含任何 GC 引用（`String`、`class`、闭包）、接口、可空值类型或 `enum` 的类型不得跨过 `@External`；裸 `String` / `String?` 不得作为未标 `@WStr` / `@CStr` 的参数或返回值。
-- **句柄、指针与按值 `struct`**：不透明句柄（如 `HWND`、`HANDLE`）与裸指针统一用 `NInt` / `NUInt`（`0` 为空指针）。按值传参或按值返回的外部兼容 `struct` 大小不得超过 16 字节（超出须改用 `@Ptr` / `@MutPtr`）；`InlineArray<T, N>` 只经 `@Ptr` / `@MutPtr` 传首地址。
-- **`@Ptr` 与 `@MutPtr`**：`@Ptr` 可传任意值表达式，修饰可空类型 `@Ptr x: T?` 时 `null` 传 `NULL`、非空传值地址且不写回；`@MutPtr` 仅修饰非空外部兼容值类型，调用处须为可写左值，调用返回后写回左值。
-- **`@WStr`、`@CStr` 与 `LastError`**：值为 `null` 时均传 `NULL`；非空 `@WStr` 在调用期生成以 `L'\0'` 结尾的临时 UTF-16LE 缓冲并于返回时释放，非空 `@CStr` 直接传 `String` 内部以 `\0` 结尾的 UTF-8 首地址。运行时保证 `@External` 返回清理路径不覆盖当前线程的 Win32 `LastError`。
-- **可见性与跨模块**：`@Native` 与 `@External` 函数同样遵循常规可见性（`public` / `internal` / `private` 及 `@PublishedApi`），跨模块调用保持完整参数语义（含 `@MutPtr` 写回）。
+- **外部兼容纯值类型**：仅限基础标量（`Byte`~`Long`、`UByte`~`ULong`、`NInt`、`NUInt`、`Float`、`Double`、`Boolean`、`Char`；返回类型另含 `Unit`），以及字段递归全为外部兼容类型的非空 `struct` 与 `InlineArray<T, N>`。含任何 GC 引用（`String`、`class`、闭包）、接口、可空值类型或 `enum` 的类型不得跨过 `@External`（经 `@WideString` / `@CString` 传递的 `String` 与经 `@Pointer` / `@MutablePointer` 传递的外部兼容元素 `Array` / 切片除外）；裸 `String` / `String?` 不得作为未标 `@WideString` / `@CString` 的参数或返回值。
+- **句柄、指针与按值 `struct`**：不透明句柄（如 `HWND`、`HANDLE`）与裸指针统一用 `NInt` / `NUInt`（`0` 为空指针）。按值传参或按值返回的外部兼容 `struct` 大小不得超过 16 字节（超出须改用 `@Pointer` / `@MutablePointer`）；`InlineArray<T, N>` 只经 `@Pointer` / `@MutablePointer` 传首地址。
+- **`@Pointer` 与 `@MutablePointer`**：
+  - 修饰外部兼容纯值类型时：`@Pointer` 可传任意值表达式，修饰可空类型 `@Pointer x: T?` 时 `null` 传 `NULL`、非空传值地址且不写回；`@MutablePointer` 仅修饰非空外部兼容值类型，调用处须为可写左值，调用返回后写回左值。
+  - 修饰堆连续数组与切片（仅限元素 `T` 为外部兼容纯值类型）时：`@Pointer` 支持 `Array<T>`、`Array<T>?`、`Slice<T>`、`Slice<T>?`；`@MutablePointer` 支持 `Array<T>`、`Array<T>?`、`MutableSlice<T>`、`MutableSlice<T>?`（只读 `Slice` 不得用于 `@MutablePointer`）。值为 `null` 时传 `NULL`；非空时原地直接传递堆内元素偏移首地址（零拷贝，不走栈拷贝写回，也不要求实参变量本身标为 `var`）。
+- **`@WideString`、`@CString` 与 `LastError`**：值为 `null` 时均传 `NULL`；非空 `@WideString` 在调用期生成以 `L'\0'` 结尾的临时 UTF-16LE 缓冲并于返回时释放，非空 `@CString` 直接传 `String` 内部以 `\0` 结尾的 UTF-8 首地址。运行时保证 `@External` 返回清理路径不覆盖当前线程的 Win32 `LastError`。
+- **可见性与跨模块**：`@Native` 与 `@External` 函数同样遵循常规可见性（`public` / `internal` / `private` 及 `@PublishedApi`），跨模块调用保持完整参数语义（含 `@MutablePointer` 写回）。
 
 ## 10. 热替换规则
 

@@ -1147,7 +1147,7 @@ void TypeChecker::rejectInteropAnnotations(const std::vector<AstAnnotation>& ann
             diagError(file, ann.loc, "@Native is only allowed on top-level functions");
         } else if (ann.name == "External" && !allowExternal) {
             diagError(file, ann.loc, "@External is only allowed on top-level functions");
-        } else if ((ann.name == "Ptr" || ann.name == "MutPtr" || ann.name == "WStr" || ann.name == "CStr") && !allowParamModes) {
+        } else if ((ann.name == "Pointer" || ann.name == "MutablePointer" || ann.name == "WideString" || ann.name == "CString") && !allowParamModes) {
             diagError(file, ann.loc, "@" + ann.name + " is only allowed on @External function parameters");
         }
     }
@@ -1188,6 +1188,170 @@ bool TypeChecker::isExternalCompatibleValueType(TypeId tid, bool allowInlineArra
                 return false;
             }
         }
+        return true;
+    default:
+        return false;
+    }
+}
+
+bool TypeChecker::isZeroInitializableType(TypeId tid, const std::string& callerFile, std::string* outReason, std::unordered_set<TypeId>* visiting) const {
+    auto fail = [&](const std::string& msg) -> bool {
+        if (outReason != nullptr && outReason->empty()) {
+            *outReason = msg;
+        }
+        return false;
+    };
+    if (!m_types.isValid(tid)) {
+        return fail("invalid type");
+    }
+    const TypeInfo& ti = m_types.get(tid);
+    switch (ti.kind) {
+    case TypeKind::Boolean:
+    case TypeKind::I8:
+    case TypeKind::I16:
+    case TypeKind::I32:
+    case TypeKind::I64:
+    case TypeKind::U8:
+    case TypeKind::U16:
+    case TypeKind::U32:
+    case TypeKind::U64:
+    case TypeKind::NInt:
+    case TypeKind::NUInt:
+    case TypeKind::F32:
+    case TypeKind::F64:
+    case TypeKind::Char:
+    case TypeKind::Unit:
+    case TypeKind::Nullable:
+        return true;
+    case TypeKind::InlineArray:
+        return isZeroInitializableType(ti.elemType, callerFile, outReason, visiting);
+    case TypeKind::Struct: {
+        std::unordered_set<TypeId> localVisiting;
+        std::unordered_set<TypeId>* guard = (visiting != nullptr) ? visiting : &localVisiting;
+        if (!guard->insert(tid).second) {
+            return fail("recursive struct '" + m_types.nameOf(tid) + "' is not zero-initializable");
+        }
+        struct VisitGuardPop {
+            std::unordered_set<TypeId>* s;
+            TypeId id;
+            ~VisitGuardPop() {
+                s->erase(id);
+            }
+        } popGuard{guard, tid};
+
+        auto sit = m_structs.find(tid);
+        if (sit == m_structs.end() || sit->second.astDecl == nullptr || sit->second.isNoParentAnonymous) {
+            return fail("struct '" + m_types.nameOf(tid) + "' is not zero-initializable");
+        }
+        const auto& meta = sit->second;
+        const auto& st = *meta.astDecl;
+        if (!st.initBlocks.empty()) {
+            return fail("struct '" + m_types.nameOf(tid) + "' has an 'init' block");
+        }
+        for (const auto& pp : st.primaryParams) {
+            if (!pp.hasValVar) {
+                return fail("struct '" + m_types.nameOf(tid) + "' has non-field primary constructor parameter '" + pp.name + "'");
+            }
+            if (pp.defaultValue != nullptr) {
+                return fail("struct '" + m_types.nameOf(tid) + "' has a default value on field '" + pp.name + "'");
+            }
+        }
+        for (const auto& bf : st.bodyFields) {
+            if (!bf.hasReceiver && (bf.initExpr != nullptr || bf.delegateExpr != nullptr)) {
+                return fail("struct '" + m_types.nameOf(tid) + "' has a default value on field '" + bf.name + "'");
+            }
+        }
+
+        const std::string& useFile = callerFile.empty() ? m_currentFile : callerFile;
+        const FileScope* useFs = fileScopeByPath(useFile);
+        std::string useMod = (useFs != nullptr) ? useFs->moduleName : m_moduleName;
+        uint32_t useFid = (useFs != nullptr) ? useFs->fileId : 0u;
+        std::string ownerMod = meta.ownerModule.empty() ? m_moduleName : meta.ownerModule;
+        bool isInsideType = isSameOrNestedTypeAccess(tid);
+
+        // 构造器访问权限校验：若无主构造器（如仅声明了私有机次构造器）或主构造器对调用处不可见，则禁止绕过构造器零值化
+        if (meta.primaryCtorFuncId == INVALID_LIR_ID) {
+            return fail("struct '" + m_types.nameOf(tid) + "' has no accessible primary constructor");
+        }
+        auto checkVis = [&](AstVisibility vis, bool pubApi, bool isFieldVis) -> bool {
+            if (vis == AstVisibility::Private) {
+                if (isFieldVis) {
+                    return isInsideType;
+                }
+                if (m_types.isValid(meta.outerTypeId)) {
+                    return isSameOrNestedTypeAccess(meta.outerTypeId);
+                }
+                return ownerMod == useMod && meta.ownerFileId == useFid;
+            }
+            if (vis == AstVisibility::Internal) {
+                if (ownerMod == useMod) {
+                    return true;
+                }
+                if (pubApi && (m_state.inPublicInline || m_inGenericInstantiation)) {
+                    const FileScope* curFs = fileScopeByPath(m_currentFile);
+                    std::string curMod = (curFs != nullptr) ? curFs->moduleName : m_moduleName;
+                    return curMod == ownerMod;
+                }
+                return false;
+            }
+            return true;
+        };
+
+        if (!checkVis(meta.visibility, meta.isPublishedApi, false)) {
+            return fail("primary constructor of struct '" + m_types.nameOf(tid) + "' is not accessible at call site");
+        }
+        for (const auto& pname : meta.propOrder) {
+            auto pit = meta.props.find(pname);
+            if (pit == meta.props.end() || !pit->second.hasBackingField) {
+                continue;
+            }
+            const auto& pm = pit->second;
+            if (!checkVis(pm.visibility, pm.isPublishedApi || meta.isPublishedApi, true)) {
+                return fail("stored field '" + pm.name + "' of struct '" + m_types.nameOf(tid) + "' is not visible at call site");
+            }
+            TypeId ft = pm.type;
+            if (auto lfit = meta.logicalFieldTypes.find(pm.name); lfit != meta.logicalFieldTypes.end()) {
+                ft = lfit->second;
+            }
+            if (!isZeroInitializableType(ft, useFile, outReason, guard)) {
+                return false;
+            }
+        }
+        return true;
+    }
+    default:
+        return fail("type '" + m_types.nameOf(tid) + "' is not zero-initializable");
+    }
+}
+
+bool TypeChecker::isPureZeroInitExpr(const HirExpr* expr) {
+    while (expr != nullptr && expr->kind == HirExpr::Kind::Block && expr->stmts.empty() && expr->tailExpr != nullptr) {
+        expr = expr->tailExpr.get();
+    }
+    if (expr == nullptr) {
+        return false;
+    }
+    switch (expr->kind) {
+    case HirExpr::Kind::IntLit:
+        return expr->rawIntBits == 0ULL;
+    case HirExpr::Kind::FloatLit: {
+        if (expr->isFloat32) {
+            float fv = static_cast<float>(expr->floatValue);
+            uint32_t bits = 0;
+            std::memcpy(&bits, &fv, sizeof(bits));
+            return bits == 0u;
+        }
+        uint64_t bits = 0;
+        std::memcpy(&bits, &expr->floatValue, sizeof(bits));
+        return bits == 0ULL;
+    }
+    case HirExpr::Kind::BoolLit:
+        return !expr->boolValue;
+    case HirExpr::Kind::CharLit:
+        return expr->charValue == 0u;
+    case HirExpr::Kind::NullLit:
+    case HirExpr::Kind::UnitLit:
+    case HirExpr::Kind::ZeroInit:
         return true;
     default:
         return false;
@@ -1787,7 +1951,7 @@ void TypeChecker::validateInfixFunc(const FuncSig& sig, const std::string& file)
 std::vector<HirAnnotation> TypeChecker::checkAnnotations(const std::vector<AstAnnotation>& anns, const std::string& file, std::vector<TypeId>* outDslMarkers) {
     std::vector<HirAnnotation> result;
     auto isBuiltinAttr = [](const std::string& name) {
-        return name == "Native" || name == "External" || name == "Ptr" || name == "MutPtr" || name == "WStr" || name == "CStr" || name == "Align" || name == "DslMarker" || name == "PublishedApi";
+        return name == "Native" || name == "External" || name == "Pointer" || name == "MutablePointer" || name == "WideString" || name == "CString" || name == "Align" || name == "DslMarker" || name == "PublishedApi";
     };
     for (const auto& ann : anns) {
         if (isBuiltinAttr(ann.name)) {
@@ -4632,11 +4796,12 @@ void TypeChecker::registerTypeMembers(TypeId tid, HirModule& mod) {
                 m_funcChecked.resize(meta.singletonInitFuncId + 1, false);
             }
         }
-    } else {
+    } else if (!m_types.get(tid).isBuiltinArray) {
         if (st.hasPrimaryCtor || st.secondaryCtors.empty()) {
             FuncSig csig;
             csig.name = m_types.get(tid).mangleName + ".<init>";
             csig.sourceFile = file;
+            csig.visibility = meta.visibility;
             csig.isCtor = true;
             csig.ownerStructType = tid;
             csig.returnType = tid;
@@ -4666,6 +4831,7 @@ void TypeChecker::registerTypeMembers(TypeId tid, HirModule& mod) {
             FuncSig csig;
             csig.name = m_types.get(tid).mangleName + ".<ctor" + std::to_string(si) + ">";
             csig.sourceFile = file;
+            csig.visibility = sc.visibility;
             csig.isCtor = true;
             csig.ownerStructType = tid;
             csig.returnType = tid;
@@ -5559,13 +5725,13 @@ void TypeChecker::collectAndCheckTypes(HirModule& mod) {
                 bool hasMode = false;
                 for (const auto& pann : f.params[pi].annotations) {
                     ExternalParamMode curMode = ExternalParamMode::Value;
-                    if (pann.name == "Ptr") {
+                    if (pann.name == "Pointer") {
                         curMode = ExternalParamMode::Ptr;
-                    } else if (pann.name == "MutPtr") {
+                    } else if (pann.name == "MutablePointer") {
                         curMode = ExternalParamMode::MutPtr;
-                    } else if (pann.name == "WStr") {
+                    } else if (pann.name == "WideString") {
                         curMode = ExternalParamMode::WStr;
-                    } else if (pann.name == "CStr") {
+                    } else if (pann.name == "CString") {
                         curMode = ExternalParamMode::CStr;
                     } else {
                         continue;
@@ -5581,35 +5747,78 @@ void TypeChecker::collectAndCheckTypes(HirModule& mod) {
                     }
                 }
                 if (pmode == ExternalParamMode::MutPtr && f.params[pi].defaultValue != nullptr) {
-                    diagError(file, f.params[pi].loc, "@MutPtr parameter '" + f.params[pi].name + "' cannot have a default value");
+                    diagError(file, f.params[pi].loc, "@MutablePointer parameter '" + f.params[pi].name + "' cannot have a default value");
                 }
                 if (m_types.isValid(pt)) {
                     if (pmode == ExternalParamMode::WStr || pmode == ExternalParamMode::CStr) {
                         TypeId base = m_types.unwrapNullable(pt);
                         if (base != m_types.stringType()) {
-                            diagError(file, f.params[pi].loc, "@" + std::string(pmode == ExternalParamMode::WStr ? "WStr" : "CStr") + " parameter '" + f.params[pi].name + "' must have type 'String' or 'String?'");
+                            diagError(file, f.params[pi].loc, "@" + std::string(pmode == ExternalParamMode::WStr ? "WideString" : "CString") + " parameter '" + f.params[pi].name + "' must have type 'String' or 'String?'");
                         }
-                    } else if (pmode == ExternalParamMode::Ptr) {
+                    } else if (pmode == ExternalParamMode::Ptr || pmode == ExternalParamMode::MutPtr) {
                         TypeId base = m_types.unwrapNullable(pt);
-                        if (!isExternalCompatibleValueType(base, true)) {
-                            diagError(file, f.params[pi].loc, "unsupported @Ptr parameter type '" + m_types.nameOf(pt) + "' in @External function");
-                        }
-                    } else if (pmode == ExternalParamMode::MutPtr) {
-                        if (m_types.isNullable(pt)) {
-                            diagError(file, f.params[pi].loc, "@MutPtr parameter '" + f.params[pi].name + "' cannot be nullable");
-                        } else if (!isExternalCompatibleValueType(pt, true)) {
-                            diagError(file, f.params[pi].loc, "unsupported @MutPtr parameter type '" + m_types.nameOf(pt) + "' in @External function");
+                        const TypeInfo& baseInfo = m_types.get(base);
+                        auto baseStructOwnerStd = [&](TypeId tid) {
+                            auto sit = m_structs.find(tid);
+                            return sit != m_structs.end() && sit->second.ownerModule == "std";
+                        };
+                        bool isArr = (baseInfo.kind == TypeKind::Class && baseInfo.isBuiltinArray);
+                        bool isReadSlice = (baseInfo.kind == TypeKind::Struct && baseInfo.genericBaseName == "Slice" && !baseInfo.genericDisplayArgs.empty() && baseStructOwnerStd(base));
+                        bool isMutSlice = (baseInfo.kind == TypeKind::Struct && baseInfo.genericBaseName == "MutableSlice" && !baseInfo.genericDisplayArgs.empty() && baseStructOwnerStd(base));
+                        if (pmode == ExternalParamMode::Ptr) {
+                            if (isArr) {
+                                TypeId elemT = m_types.builtinArrayElemType(base);
+                                if (!m_types.isValid(elemT) || !isExternalCompatibleValueType(elemT, true)) {
+                                    diagError(file, f.params[pi].loc, "unsupported @Pointer array element type '" + m_types.nameOf(elemT) + "' in @External function");
+                                } else {
+                                    pmode = ExternalParamMode::PtrArray;
+                                }
+                            } else if (isReadSlice) {
+                                TypeId elemT = baseInfo.genericDisplayArgs[0];
+                                if (!m_types.isValid(elemT) || !isExternalCompatibleValueType(elemT, true)) {
+                                    diagError(file, f.params[pi].loc, "unsupported @Pointer slice element type '" + m_types.nameOf(elemT) + "' in @External function");
+                                } else {
+                                    pmode = ExternalParamMode::PtrSlice;
+                                }
+                            } else if (isMutSlice) {
+                                diagError(file, f.params[pi].loc, "@Pointer parameter '" + f.params[pi].name + "' cannot use 'MutableSlice'; use 'Slice' or '.asSlice()'");
+                            } else if (!isExternalCompatibleValueType(base, true)) {
+                                diagError(file, f.params[pi].loc, "unsupported @Pointer parameter type '" + m_types.nameOf(pt) + "' in @External function");
+                            }
+                        } else {
+                            if (isArr) {
+                                TypeId elemT = m_types.builtinArrayElemType(base);
+                                if (!m_types.isValid(elemT) || !isExternalCompatibleValueType(elemT, true)) {
+                                    diagError(file, f.params[pi].loc, "unsupported @MutablePointer array element type '" + m_types.nameOf(elemT) + "' in @External function");
+                                } else {
+                                    pmode = ExternalParamMode::MutPtrArray;
+                                }
+                            } else if (isMutSlice) {
+                                TypeId elemT = baseInfo.genericDisplayArgs[0];
+                                if (!m_types.isValid(elemT) || !isExternalCompatibleValueType(elemT, true)) {
+                                    diagError(file, f.params[pi].loc, "unsupported @MutablePointer slice element type '" + m_types.nameOf(elemT) + "' in @External function");
+                                } else {
+                                    pmode = ExternalParamMode::MutPtrSlice;
+                                }
+                            } else if (isReadSlice) {
+                                diagError(file, f.params[pi].loc, "@MutablePointer parameter '" + f.params[pi].name + "' cannot use read-only 'Slice'; use 'MutableSlice'");
+                            } else if (m_types.isNullable(pt)) {
+                                diagError(file, f.params[pi].loc, "@MutablePointer parameter '" + f.params[pi].name + "' cannot be nullable");
+                            } else if (!isExternalCompatibleValueType(pt, true)) {
+                                diagError(file, f.params[pi].loc, "unsupported @MutablePointer parameter type '" + m_types.nameOf(pt) + "' in @External function");
+                            }
                         }
                     } else {
                         TypeId base = m_types.unwrapNullable(pt);
                         if (base == m_types.stringType()) {
-                            diagError(file, f.params[pi].loc, "raw 'String' parameter '" + f.params[pi].name + "' is not allowed in @External function; use @WStr or @CStr");
+                            diagError(file, f.params[pi].loc, "raw 'String' parameter '" + f.params[pi].name + "' is not allowed in @External function; use @WideString or @CString");
                         } else if (m_types.get(pt).kind == TypeKind::InlineArray) {
-                            diagError(file, f.params[pi].loc, "'InlineArray' parameter '" + f.params[pi].name + "' cannot be passed by value in @External function; use @Ptr or @MutPtr");
+                            diagError(file, f.params[pi].loc, "'InlineArray' parameter '" + f.params[pi].name + "' cannot be passed by value in @External function; use @Pointer or @MutablePointer");
                         } else if (!isExternalCompatibleValueType(pt, false)) {
                             diagError(file, f.params[pi].loc, "unsupported parameter type '" + m_types.nameOf(pt) + "' in @External function");
                         } else if (m_types.get(pt).kind == TypeKind::Struct && m_types.sizeOf(pt) > 16u) {
-                            diagError(file, f.params[pi].loc, "by-value struct parameter '" + m_types.nameOf(pt) + "' (" + std::to_string(m_types.sizeOf(pt)) + " bytes) exceeds 16-byte limit in @External function; use @Ptr or @MutPtr");
+                            diagError(file, f.params[pi].loc,
+                                      "by-value struct parameter '" + m_types.nameOf(pt) + "' (" + std::to_string(m_types.sizeOf(pt)) + " bytes) exceeds 16-byte limit in @External function; use @Pointer or @MutablePointer");
                         }
                     }
                 }
@@ -6163,7 +6372,20 @@ void TypeChecker::inferOneTypeUntypedProperties(TypeId tid, HirModule& mod) {
 
 void TypeChecker::inferUntypedMemberProperties(HirModule& mod) {
     for (size_t i = 0, n = m_typeOrder.size(); i < n; ++i) {
-        inferOneTypeUntypedProperties(m_typeOrder[i], mod);
+        TypeId tid = m_typeOrder[i];
+        bool pushed = false;
+        bool savedInGen = m_inGenericInstantiation;
+        auto sit = m_structs.find(tid);
+        if (sit != m_structs.end() && !sit->second.typeParamBindings.empty()) {
+            m_typeParamStack.push_back(GenericTypeArgScope{sit->second.typeParamBindings});
+            m_inGenericInstantiation = true;
+            pushed = true;
+        }
+        inferOneTypeUntypedProperties(tid, mod);
+        if (pushed) {
+            m_inGenericInstantiation = savedInGen;
+            m_typeParamStack.pop_back();
+        }
     }
     m_types.refreshCompositeLayouts();
 }
@@ -6171,7 +6393,20 @@ void TypeChecker::inferUntypedMemberProperties(HirModule& mod) {
 void TypeChecker::resolveDelegatedMemberProperties(HirModule& mod) {
     // 按索引遍历，避免委托属性解析期间触发泛型实例化向 m_typeOrder 追加元素导致迭代器失效
     for (size_t i = 0, n = m_typeOrder.size(); i < n; ++i) {
-        resolveOneTypeDelegatedProperties(m_typeOrder[i], false, mod);
+        TypeId tid = m_typeOrder[i];
+        bool pushed = false;
+        bool savedInGen = m_inGenericInstantiation;
+        auto sit = m_structs.find(tid);
+        if (sit != m_structs.end() && !sit->second.typeParamBindings.empty()) {
+            m_typeParamStack.push_back(GenericTypeArgScope{sit->second.typeParamBindings});
+            m_inGenericInstantiation = true;
+            pushed = true;
+        }
+        resolveOneTypeDelegatedProperties(tid, false, mod);
+        if (pushed) {
+            m_inGenericInstantiation = savedInGen;
+            m_typeParamStack.pop_back();
+        }
     }
     m_types.refreshCompositeLayouts();
 }
@@ -9382,6 +9617,27 @@ void TypeChecker::checkFunction(uint32_t funcId, HirModule& mod) {
 
     FuncCheckState saved = std::move(m_state);
     std::string savedFile = m_currentFile;
+    // 若该函数归属已实例化泛型类型或本身是泛型函数实例，则在此补压其类型实参绑定，
+    // 防止从 main 等外部上下文按需触发 checkFunction（如 for 下标降级或返回推断）时栈空找不到 T。
+    bool pushedGenericScope = false;
+    bool savedInGen = m_inGenericInstantiation;
+    {
+        std::unordered_map<std::string, TypeId> mergedBindings;
+        if (m_types.isValid(ownerStructType)) {
+            auto oit = m_structs.find(ownerStructType);
+            if (oit != m_structs.end() && !oit->second.typeParamBindings.empty()) {
+                mergedBindings = oit->second.typeParamBindings;
+            }
+        }
+        for (const auto& kv : m_funcSigs[funcId].typeParamBindings) {
+            mergedBindings[kv.first] = kv.second;
+        }
+        if (!mergedBindings.empty()) {
+            m_typeParamStack.push_back(GenericTypeArgScope{std::move(mergedBindings)});
+            m_inGenericInstantiation = true;
+            pushedGenericScope = true;
+        }
+    }
     m_state = FuncCheckState{};
     m_state.inPublicInline = (m_funcSigs[funcId].isInline && m_funcSigs[funcId].visibility == AstVisibility::Public);
     const bool isFromCurrentMod = m_funcSigs[funcId].ownerModule.empty() || m_funcSigs[funcId].ownerModule == m_moduleName;
@@ -9486,6 +9742,10 @@ void TypeChecker::checkFunction(uint32_t funcId, HirModule& mod) {
         }
         popScope();
         m_currentFile = savedFile;
+        if (pushedGenericScope) {
+            m_inGenericInstantiation = savedInGen;
+            m_typeParamStack.pop_back();
+        }
         if (isLocalOwner) {
             saved.activeLocalTypes = std::move(m_state.activeLocalTypes);
             saved.activeLocalFuncs = std::move(m_state.activeLocalFuncs);
@@ -9547,6 +9807,10 @@ void TypeChecker::checkFunction(uint32_t funcId, HirModule& mod) {
     }
     popScope();
     m_currentFile = savedFile;
+    if (pushedGenericScope) {
+        m_inGenericInstantiation = savedInGen;
+        m_typeParamStack.pop_back();
+    }
     if (isLocalOwner) {
         saved.activeLocalTypes = std::move(m_state.activeLocalTypes);
         saved.activeLocalFuncs = std::move(m_state.activeLocalFuncs);
@@ -9749,15 +10013,22 @@ HirModule TypeChecker::checkFiles(const std::vector<ModuleFileInput>& files) {
     }
     m_funcChecked.assign(m_funcSigs.size(), false);
     m_topLevelFuncsRegistered = true;
+    // 若 std 模块注册了 Comparable<T>，将 String 注册为 Comparable<String>（运行时 itable 对齐 Comparable<AnyRef> 哈希）
+    if (const auto* compTmpl = lookupGenericTypeTemplate("Comparable", m_sourceFile); compTmpl != nullptr && compTmpl->ownerModule == "std") {
+        TypeId compStrTid = instantiateGenericType("Comparable", {m_types.stringType()}, SourceLoc{1, 1, 0, 0}, m_sourceFile);
+        if (m_types.isValid(compStrTid)) {
+            m_types.setTypeInterfaces(m_types.stringType(), {compStrTid});
+        }
+    }
     inferUntypedMemberProperties(mod);
     resolveDelegatedMemberProperties(mod);
 
     size_t baseTypeCount = m_typeOrder.size();
     for (size_t ti = 0; ti < baseTypeCount; ++ti) {
         auto& meta = m_structs[m_typeOrder[ti]];
-        if (!meta.isDep) {
+        if (!meta.isDep && meta.typeParamBindings.empty()) {
             validateTypeInterfaceOverrides(meta, mod);
-        } else {
+        } else if (meta.isDep) {
             // 为导入的依赖类型同步从父接口继承的默认方法与计算属性，供具体类型实例直接调用
             for (TypeId iid : m_types.get(meta.typeId).implementedInterfaces) {
                 const auto& iim = m_interfaces[iid];
@@ -9803,7 +10074,9 @@ HirModule TypeChecker::checkFiles(const std::vector<ModuleFileInput>& files) {
                 }
             }
         }
-        synthesizeTypeSpecialMembers(meta, mod);
+        if (meta.typeParamBindings.empty()) {
+            synthesizeTypeSpecialMembers(meta, mod);
+        }
     }
 
     uint32_t globalIdx = 0;

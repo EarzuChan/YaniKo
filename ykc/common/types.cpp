@@ -612,6 +612,10 @@ void TypeTable::finalizeClassLayout(TypeId classId, std::vector<StructFieldInfo>
     if (classId == INVALID_TYPE_ID || classId >= m_types.size()) {
         return;
     }
+    if (m_types[classId].isBuiltinArray) {
+        setBuiltinArrayElem(classId, m_types[classId].elemType);
+        return;
+    }
     // 堆对象头：16B YkObjHeader + 4B uint32_t 身份哈希
     uint32_t offset = 20u;
     uint32_t maxAlign = 8u;
@@ -647,6 +651,35 @@ void TypeTable::finalizeClassLayout(TypeId classId, std::vector<StructFieldInfo>
     m_types[classId].heapRefOffsets = std::move(heapRefs);
     m_types[classId].subFields = std::move(subFields);
     m_types[classId].fields = std::move(fields);
+}
+
+void TypeTable::setBuiltinArrayElem(TypeId classId, TypeId elemType) {
+    if (classId == INVALID_TYPE_ID || classId >= m_types.size() || !isValid(elemType)) {
+        return;
+    }
+    const TypeInfo& elemInfo = get(elemType);
+    uint32_t eAlign = (elemInfo.align > 0u) ? elemInfo.align : 1u;
+    uint32_t eSize = elemInfo.size;
+    TypeInfo& ti = m_types[classId];
+    ti.isBuiltinArray = true;
+    ti.elemType = elemType;
+    ti.elemStride = alignUpU32(eSize, eAlign);
+    ti.heapSize = 24u;
+    ti.heapAlign = std::max<uint32_t>(8u, eAlign);
+    ti.heapRefOffsets.clear();
+    ti.subFields.clear();
+    ti.fields.clear();
+}
+
+TypeId TypeTable::builtinArrayElemType(TypeId id) const {
+    if (!isValid(id)) {
+        return INVALID_TYPE_ID;
+    }
+    const TypeInfo& ti = get(id);
+    if (!ti.genericDisplayArgs.empty()) {
+        return ti.genericDisplayArgs[0];
+    }
+    return ti.elemType;
 }
 
 TypeId TypeTable::reserveInterface(const std::string& displayName, const std::string& mangleName, bool isSealed, bool isFun, bool isLocal) {
@@ -931,7 +964,7 @@ bool TypeTable::isSubtype(TypeId sub, TypeId sup) const {
     if (isReference(sub) && sup == m_anyRef) {
         return true;
     }
-    if ((subInfo.kind == TypeKind::Class || subInfo.kind == TypeKind::Interface) && supInfo.kind == TypeKind::Interface) {
+    if ((subInfo.kind == TypeKind::Class || subInfo.kind == TypeKind::Interface || subInfo.kind == TypeKind::String) && supInfo.kind == TypeKind::Interface) {
         if (supInfo.isIntersectionBound) {
             if (supInfo.implementedInterfaces.empty()) {
                 return true;
@@ -943,8 +976,9 @@ bool TypeTable::isSubtype(TypeId sub, TypeId sup) const {
             }
             return true;
         }
+        TypeId supCanon = canonicalOf(sup);
         for (TypeId iid : subInfo.implementedInterfaces) {
-            if (iid == sup) {
+            if (iid == sup || (sup == supCanon && canonicalOf(iid) == sup)) {
                 return true;
             }
         }

@@ -29,7 +29,7 @@ fun main() {
 - `cli/`：`yani` 命令行工具与 `yani-host` 最小宿主壳
 - `tests/`：单元测、纯 AOT 宿主测试、双模混跑宿主测试与 `.yk` 双模一致性用例集
 
-**当前状态**：M1 ~ M4 及 M4ex（`xmake` 构建系统、Clang/LLD AOT 工具链与 `yaniko.module.yaml` / `yaniko.local.yaml` 清单解耦）已完成。
+**当前状态**：M1 ~ M4、M4ex（`xmake` 构建系统、Clang/LLD AOT 工具链与 `yaniko.module.yaml` / `yaniko.local.yaml` 清单解耦）及 M4ex2（一等定长数组 `Array<T>`、零拷贝切片 `Slice<T>` / `MutableSlice<T>`、零值初始化 `zeroed<T>()`、`Array<UByte>` 二进制底座与互操作属性全拼化）已完成。
 
 ## 构建与测试
 

@@ -185,6 +185,7 @@ static void fill_runtime_api(YkRuntimeApi* api, uint32_t slot_id) {
     api->raw_array_len = yk_raw_array_len;
     api->raw_array_data = yk_raw_array_data;
     api->raw_array_copy = yk_raw_array_copy;
+    api->raw_array_clear = yk_raw_array_clear;
     api->native_wrapper_new = yk_native_wrapper_new;
     api->native_wrapper_ptr = yk_native_wrapper_ptr;
     api->string_concat = yk_string_concat;

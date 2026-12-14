@@ -16,7 +16,11 @@ enum class ExternalParamMode : uint8_t {
     Ptr = 1,
     MutPtr = 2,
     WStr = 3,
-    CStr = 4
+    CStr = 4,
+    PtrArray = 5,
+    MutPtrArray = 6,
+    PtrSlice = 7,
+    MutPtrSlice = 8
 };
 
 enum class TypeKind : uint8_t {
@@ -135,6 +139,7 @@ struct TypeInfo {
     uint32_t heapAlign = 8;
     std::vector<uint32_t> heapRefOffsets;
     bool isDataClass = false;
+    bool isBuiltinArray = false;
     bool isObject = false;
     bool isCompanion = false;
     bool isAnonymous = false;
@@ -235,6 +240,8 @@ public:
     TypeId canonicalOf(TypeId id) const;
     const std::string& runtimeNameOf(TypeId id) const;
     void finalizeClassLayout(TypeId classId, std::vector<StructFieldInfo> fields);
+    void setBuiltinArrayElem(TypeId classId, TypeId elemType);
+    TypeId builtinArrayElemType(TypeId id) const;
     TypeId reserveInterface(const std::string& displayName, const std::string& mangleName, bool isSealed, bool isFun, bool isLocal);
     void markIntersectionBound(TypeId typeId);
     void setTypeInterfaces(TypeId typeId, std::vector<TypeId> interfaces);

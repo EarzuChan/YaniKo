@@ -55,6 +55,21 @@ static void str_vwrap_equals(YkSpace* space, void* args, void* ret) {
     }
 }
 
+static void str_vwrap_compare_to(YkSpace* space, void* args, void* ret) {
+    (void)space;
+    struct {
+        const YkString* self;
+        const YkString* other;
+    } a = {NULL, NULL};
+    if (args != NULL) {
+        memcpy(&a, args, sizeof(a));
+    }
+    int32_t cmp = ykrt_string_cmp(a.self, a.other);
+    if (ret != NULL) {
+        memcpy(ret, &cmp, sizeof(cmp));
+    }
+}
+
 static void default_vwrap_to_string(YkSpace* space, void* args, void* ret) {
     void* self = NULL;
     if (args != NULL) {
@@ -98,6 +113,18 @@ static const YkVMethodEntry g_yk_string_base_vtable[YK_BASE_VTABLE_COUNT] = {
     {str_vwrap_equals, UINT32_MAX, 0u},
 };
 
+static const YkVMethodEntry g_yk_string_comparable_methods[1] = {
+    {str_vwrap_compare_to, UINT32_MAX, 0u},
+};
+
+static const uint64_t g_yk_string_interface_ids[1] = {
+    YKRT_COMPARABLE_ANYREF_TYPE_HASH,
+};
+
+static const YkITableEntry g_yk_string_itable[1] = {
+    {YKRT_COMPARABLE_ANYREF_TYPE_HASH, 1u, 0u, g_yk_string_comparable_methods},
+};
+
 static const YkVMethodEntry g_yk_closure_base_vtable[YK_BASE_VTABLE_COUNT] = {
     {default_vwrap_to_string, UINT32_MAX, 0u},
     {default_vwrap_hash_code, UINT32_MAX, 0u},
@@ -105,8 +132,29 @@ static const YkVMethodEntry g_yk_closure_base_vtable[YK_BASE_VTABLE_COUNT] = {
 };
 
 static const YkTypeDesc g_yk_opaque_type_desc = {0ULL, "Opaque", YK_TYPE_UNIT, (uint32_t)sizeof(YkObjHeader), (uint32_t)sizeof(void*), 0u, NULL, 0u, 0u, 0u, NULL, NULL, 0u, NULL, NULL, 0u, NULL, 0u, 0u, 0u, NULL, 0u, NULL};
-static const YkTypeDesc g_yk_string_type_desc = {
-    YK_STRING_TYPE_ID, "String", YK_TYPE_STRING, (uint32_t)sizeof(void*), (uint32_t)sizeof(void*), 0u, NULL, 0u, 0u, 0u, NULL, g_yk_string_base_vtable, 0u, NULL, NULL, 0u, NULL, 0u, 0u, 0u, NULL, 0u, NULL};
+static const YkTypeDesc g_yk_string_type_desc = {YK_STRING_TYPE_ID,
+                                                 "String",
+                                                 YK_TYPE_STRING,
+                                                 (uint32_t)sizeof(void*),
+                                                 (uint32_t)sizeof(void*),
+                                                 0u,
+                                                 NULL,
+                                                 0u,
+                                                 0u,
+                                                 1u,
+                                                 g_yk_string_interface_ids,
+                                                 g_yk_string_base_vtable,
+                                                 1u,
+                                                 g_yk_string_itable,
+                                                 NULL,
+                                                 0u,
+                                                 NULL,
+                                                 0u,
+                                                 0u,
+                                                 0u,
+                                                 NULL,
+                                                 0u,
+                                                 NULL};
 static const YkTypeDesc g_yk_native_wrapper_type_desc = {
     0x594B5F4E41545752ULL, "NativeWrapper", YK_TYPE_NATIVE_WRAPPER, (uint32_t)sizeof(YkNativeWrapper), (uint32_t)sizeof(void*), 0u, NULL, 0u, 0u, 0u, NULL, NULL, 0u, NULL, NULL, 0u, NULL, 0u, 0u, 0u, NULL, 0u, NULL};
 static const uint32_t g_yk_closure_ref_offsets[1] = {(uint32_t)offsetof(YkClosure, env)};
@@ -1184,6 +1232,28 @@ int32_t yk_string_equals(const YkString* a, const YkString* b) {
     return memcmp(a->data, b->data, a->byte_len) == 0 ? 1 : 0;
 }
 
+int32_t ykrt_string_cmp(const YkString* a, const YkString* b) {
+    if (a == b) {
+        return 0;
+    }
+    uint32_t alen = (a != NULL) ? a->byte_len : 0u;
+    uint32_t blen = (b != NULL) ? b->byte_len : 0u;
+    uint32_t minlen = (alen < blen) ? alen : blen;
+    if (minlen > 0u) {
+        int r = memcmp(a->data, b->data, (size_t)minlen);
+        if (r != 0) {
+            return (r < 0) ? -1 : 1;
+        }
+    }
+    if (alen < blen) {
+        return -1;
+    }
+    if (alen > blen) {
+        return 1;
+    }
+    return 0;
+}
+
 int32_t yk_string_hash(const YkString* str) {
     if (str == NULL) {
         return 0;
@@ -1434,4 +1504,27 @@ void yk_raw_array_copy(YkSpace* space, YkRawArray* dst, int32_t dst_off, const Y
     uint8_t* dst_ptr = (uint8_t*)dst + dst->data_offset + ((size_t)(uint32_t)dst_off * stride);
     const uint8_t* src_ptr = (const uint8_t*)src + src->data_offset + ((size_t)(uint32_t)src_off * stride);
     memmove(dst_ptr, src_ptr, (size_t)(uint32_t)count * stride);
+}
+
+void yk_raw_array_clear(YkSpace* space, YkRawArray* arr, int32_t off, int32_t count) {
+    if (arr == NULL) {
+        yk_panic(space, "null raw array in raw_array_clear");
+    }
+    const YkTypeDesc* td = ykrt_obj_type_desc(&arr->header);
+    if (td == NULL || td->kind != YK_TYPE_RAW_ARRAY) {
+        yk_panic(space, "invalid raw array type in raw_array_clear");
+    }
+    if (count < 0 || off < 0) {
+        yk_panic(space, "raw array clear index out of bounds");
+    }
+    uint64_t end = (uint64_t)(uint32_t)off + (uint64_t)(uint32_t)count;
+    if (end > (uint64_t)arr->length) {
+        yk_panic(space, "raw array clear range out of bounds");
+    }
+    if (count == 0 || td->elem_stride == 0u) {
+        return;
+    }
+    size_t stride = (size_t)td->elem_stride;
+    uint8_t* ptr = (uint8_t*)arr + arr->data_offset + ((size_t)(uint32_t)off * stride);
+    memset(ptr, 0, (size_t)(uint32_t)count * stride);
 }

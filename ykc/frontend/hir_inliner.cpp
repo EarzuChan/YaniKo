@@ -633,6 +633,11 @@ private:
         if (src.iterable) {
             out->iterable = cloneExprImpl(*src.iterable, ctx, doRemap);
         }
+        out->forIsIndexedArray = src.forIsIndexedArray;
+        out->forIsIndexedSlice = src.forIsIndexedSlice;
+        out->forIsIndexedList = src.forIsIndexedList;
+        out->forListSizeGetterFn = src.forListSizeGetterFn;
+        out->forListGetFn = src.forListGetFn;
         out->forIsIterator = src.forIsIterator;
         out->forIterObjType = src.forIterObjType;
         out->forIteratorFn = src.forIteratorFn;

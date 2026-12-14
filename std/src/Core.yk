@@ -31,8 +31,9 @@ public fun println() {
     _printlnString("")
 }
 
-// 语言级控制流原语（由编译器内建降级）
+// 语言级控制流与零值初始化原语（由编译器内建降级）
 public fun panic(message: String): Nothing
+public fun <T> zeroed(): T
 
 // 值类型显式装箱包装类（B5-2）
 public class Boxed<T : AnyValue>(public val value: T) {
@@ -93,4 +94,61 @@ public interface AutoCloseable {
 public inline fun <T : AutoCloseable, R> T.use(block: (T) -> R): R {
     defer { this.close() }
     return block(this)
+}
+
+@Native("yk.str_cmp")
+internal fun _nativeStrCmp(a: String, b: String): Int
+
+// 数值标量、Char 与 String 内建全序 compareTo 扩展（浮点 compareTo 采用 IEEE 全序：-0.0 < +0.0 且 NaN 最大）
+public operator fun Byte.compareTo(other: Byte): Int = if (this < other) -1 else if (this > other) 1 else 0
+public operator fun Short.compareTo(other: Short): Int = if (this < other) -1 else if (this > other) 1 else 0
+public operator fun Int.compareTo(other: Int): Int = if (this < other) -1 else if (this > other) 1 else 0
+public operator fun Long.compareTo(other: Long): Int = if (this < other) -1 else if (this > other) 1 else 0
+public operator fun UByte.compareTo(other: UByte): Int = if (this < other) -1 else if (this > other) 1 else 0
+public operator fun UShort.compareTo(other: UShort): Int = if (this < other) -1 else if (this > other) 1 else 0
+public operator fun UInt.compareTo(other: UInt): Int = if (this < other) -1 else if (this > other) 1 else 0
+public operator fun ULong.compareTo(other: ULong): Int = if (this < other) -1 else if (this > other) 1 else 0
+public operator fun NInt.compareTo(other: NInt): Int = if (this < other) -1 else if (this > other) 1 else 0
+public operator fun NUInt.compareTo(other: NUInt): Int = if (this < other) -1 else if (this > other) 1 else 0
+public operator fun Char.compareTo(other: Char): Int = if (this < other) -1 else if (this > other) 1 else 0
+public operator fun String.compareTo(other: String): Int = _nativeStrCmp(this, other)
+
+public operator fun Float.compareTo(other: Float): Int {
+    val ab = this.toRawBits()
+    val bb = other.toRawBits()
+    val aNan = (ab and 0x7FFFFFFF) > 0x7F800000
+    val bNan = (bb and 0x7FFFFFFF) > 0x7F800000
+    if (aNan) {
+        return if (bNan) 0 else 1
+    }
+    if (bNan) {
+        return -1
+    }
+    if (this < other) {
+        return -1
+    }
+    if (this > other) {
+        return 1
+    }
+    return if (ab < bb) -1 else if (ab > bb) 1 else 0
+}
+
+public operator fun Double.compareTo(other: Double): Int {
+    val ab = this.toRawBits()
+    val bb = other.toRawBits()
+    val aNan = (ab and 0x7FFFFFFFFFFFFFFFL) > 0x7FF0000000000000L
+    val bNan = (bb and 0x7FFFFFFFFFFFFFFFL) > 0x7FF0000000000000L
+    if (aNan) {
+        return if (bNan) 0 else 1
+    }
+    if (bNan) {
+        return -1
+    }
+    if (this < other) {
+        return -1
+    }
+    if (this > other) {
+        return 1
+    }
+    return if (ab < bb) -1 else if (ab > bb) 1 else 0
 }

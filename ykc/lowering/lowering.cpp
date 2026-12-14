@@ -72,6 +72,10 @@ const char* opName(LirOp op) {
         return "char.from_i32";
     case LirOp::CharCode:
         return "char.code";
+    case LirOp::FloatToBits:
+        return "float.to_bits";
+    case LirOp::FloatFromBits:
+        return "float.from_bits";
     case LirOp::CharAddInt:
         return "char.add_i32";
     case LirOp::CharSubInt:
@@ -190,6 +194,20 @@ const char* opName(LirOp op) {
         return "raw_array.set";
     case LirOp::RawArrayCopy:
         return "raw_array.copy";
+    case LirOp::RawArrayClear:
+        return "raw_array.clear";
+    case LirOp::HeapOffField:
+        return "heap.off_field";
+    case LirOp::HeapOffIndex:
+        return "heap.off_index";
+    case LirOp::HeapOffRawElem:
+        return "heap.off_raw_elem";
+    case LirOp::HeapOffGet:
+        return "heap.off_get";
+    case LirOp::HeapOffSet:
+        return "heap.off_set";
+    case LirOp::HeapOffZero:
+        return "heap.off_zero";
     }
     return "?";
 }
@@ -364,6 +382,7 @@ Lowering::ResolvedLValue Lowering::resolveLValueOnce(const HirLValue& lv) {
         rs.setterSlotIdx = step.setterSlotIdx;
         rs.containerType = curContainer;
         rs.resultType = step.resultType;
+        rs.setterResultType = step.setterResultType;
         if (step.kind == HirLValueStep::Kind::Index && step.indexExpr) {
             uint32_t idxLocal = lowerExpr(*step.indexExpr);
             uint32_t arrLen = m_hir->types.get(curContainer).arrayLen;
@@ -385,10 +404,240 @@ Lowering::ResolvedLValue Lowering::resolveLValueOnce(const HirLValue& lv) {
         out.steps.push_back(rs);
         curContainer = step.resultType;
     }
+
+    // 检测堆内嵌偏移链：查找最后一个 ClassField 或 RawArrayIndex 作为堆锚点，向后延伸 Field / Index
+    for (size_t i = out.steps.size(); i > 0; --i) {
+        size_t m = i - 1;
+        if (out.steps[m].kind == HirLValueStep::Kind::ClassField || out.steps[m].kind == HirLValueStep::Kind::RawArrayIndex) {
+            size_t t = m;
+            while (t + 1 < out.steps.size() && (out.steps[t + 1].kind == HirLValueStep::Kind::Field || out.steps[t + 1].kind == HirLValueStep::Kind::Index)) {
+                ++t;
+            }
+            if (t > m) {
+                out.hasHeapSpan = true;
+                out.heapAnchorStep = m;
+                out.heapLeafStep = t;
+            }
+            break;
+        }
+    }
     return out;
 }
 
-uint32_t Lowering::readLValueChain(const ResolvedLValue& rlv, std::vector<uint32_t>& outChainLocals, const SourceLoc& loc) {
+void Lowering::computeHeapSpanAddr(ResolvedLValue& rlv, std::vector<uint32_t>& outChainLocals, const SourceLoc& loc) {
+    outChainLocals.clear();
+    uint32_t rootLocal = INVALID_LIR_ID;
+    if (rlv.rootKind == HirLValue::RootKind::Global) {
+        rootLocal = newTemp(rlv.rootType, "");
+        LirInst ld;
+        ld.op = LirOp::LoadGlobal;
+        ld.loc = loc;
+        ld.type = rlv.rootType;
+        ld.dst = rootLocal;
+        ld.targetId = rlv.rootId;
+        emit(std::move(ld));
+    } else if (rlv.rootKind == HirLValue::RootKind::DelegatedGlobal) {
+        bool hasVal = (rlv.rootType != m_hir->types.unitType() && rlv.rootType != m_hir->types.nothingType());
+        rootLocal = newTemp(rlv.rootType, "");
+        LirInst call;
+        call.op = LirOp::Call;
+        call.loc = loc;
+        call.type = rlv.rootType;
+        call.dst = hasVal ? rootLocal : INVALID_LIR_ID;
+        call.targetId = m_hirFuncToLirId[rlv.delegateGetFuncId];
+        emit(std::move(call));
+        if (!hasVal && rlv.rootType == m_hir->types.unitType()) {
+            emit(LirInst{LirOp::ZeroInit, loc, rlv.rootType, INVALID_TYPE_ID, rootLocal});
+        }
+    } else if (rlv.rootKind == HirLValue::RootKind::DelegatedLocal) {
+        bool hasVal = (rlv.rootType != m_hir->types.unitType() && rlv.rootType != m_hir->types.nothingType());
+        rootLocal = newTemp(rlv.rootType, "");
+        LirInst call;
+        call.op = LirOp::Call;
+        call.loc = loc;
+        call.type = rlv.rootType;
+        call.dst = hasVal ? rootLocal : INVALID_LIR_ID;
+        call.targetId = m_hirFuncToLirId[rlv.delegateGetFuncId];
+        call.args.push_back(rlv.rootId);
+        emit(std::move(call));
+        if (!hasVal && rlv.rootType == m_hir->types.unitType()) {
+            emit(LirInst{LirOp::ZeroInit, loc, rlv.rootType, INVALID_TYPE_ID, rootLocal});
+        }
+    } else if (rlv.rootKind == HirLValue::RootKind::Expr) {
+        rootLocal = rlv.rootExprLocal;
+    } else {
+        rootLocal = rlv.rootId;
+    }
+    outChainLocals.push_back(rootLocal);
+
+    size_t m = rlv.heapAnchorStep;
+    for (size_t i = 0; i < m; ++i) {
+        const auto& s = rlv.steps[i];
+        uint32_t nextLocal = newTemp(s.resultType, "");
+        if (s.kind == HirLValueStep::Kind::Field) {
+            LirInst fg{LirOp::FieldGet, s.loc, s.resultType, s.containerType, nextLocal, outChainLocals[i]};
+            fg.targetId = s.fieldIndex;
+            emit(std::move(fg));
+        } else if (s.kind == HirLValueStep::Kind::ClassField) {
+            LirInst fg{LirOp::ClassFieldGet, s.loc, s.resultType, s.containerType, nextLocal, outChainLocals[i]};
+            fg.targetId = s.fieldIndex;
+            emit(std::move(fg));
+        } else if (s.kind == HirLValueStep::Kind::PropAccessor) {
+            bool hasPropVal = (s.resultType != m_hir->types.unitType() && s.resultType != m_hir->types.nothingType());
+            if (s.isVirtual) {
+                LirInst vc{LirOp::VCall, s.loc, s.resultType, s.containerType, hasPropVal ? nextLocal : INVALID_LIR_ID, outChainLocals[i]};
+                vc.immU64 = s.vcallIfaceHash;
+                vc.targetId = s.getterSlotIdx;
+                vc.args.push_back(outChainLocals[i]);
+                emit(std::move(vc));
+                if (!hasPropVal && s.resultType == m_hir->types.unitType()) {
+                    emit(LirInst{LirOp::ZeroInit, s.loc, s.resultType, INVALID_TYPE_ID, nextLocal});
+                }
+            } else if (s.getterFuncId != INVALID_LIR_ID) {
+                LirInst call{LirOp::Call, s.loc, s.resultType, INVALID_TYPE_ID, hasPropVal ? nextLocal : INVALID_LIR_ID};
+                call.targetId = m_hirFuncToLirId[s.getterFuncId];
+                call.args.push_back(outChainLocals[i]);
+                emit(std::move(call));
+                if (!hasPropVal && s.resultType == m_hir->types.unitType()) {
+                    emit(LirInst{LirOp::ZeroInit, s.loc, s.resultType, INVALID_TYPE_ID, nextLocal});
+                }
+            } else {
+                bool isCls = (m_hir->types.get(s.containerType).kind == TypeKind::Class);
+                LirInst fg{isCls ? LirOp::ClassFieldGet : LirOp::FieldGet, s.loc, s.resultType, s.containerType, nextLocal, outChainLocals[i]};
+                fg.targetId = s.fieldIndex;
+                emit(std::move(fg));
+            }
+        } else if (s.kind == HirLValueStep::Kind::OperatorIndex) {
+            bool hasElemVal = (s.resultType != m_hir->types.unitType() && s.resultType != m_hir->types.nothingType());
+            if (s.isVirtual) {
+                LirInst vc{LirOp::VCall, s.loc, s.resultType, s.containerType, hasElemVal ? nextLocal : INVALID_LIR_ID, outChainLocals[i]};
+                vc.immU64 = s.vcallIfaceHash;
+                vc.targetId = s.getterSlotIdx;
+                vc.args.push_back(outChainLocals[i]);
+                for (uint32_t al : s.indexArgLocals) {
+                    vc.args.push_back(al);
+                }
+                emit(std::move(vc));
+            } else {
+                LirInst call{LirOp::Call, s.loc, s.resultType, INVALID_TYPE_ID, hasElemVal ? nextLocal : INVALID_LIR_ID};
+                call.targetId = m_hirFuncToLirId[s.getterFuncId];
+                call.args.push_back(outChainLocals[i]);
+                for (uint32_t al : s.indexArgLocals) {
+                    call.args.push_back(al);
+                }
+                emit(std::move(call));
+            }
+            if (!hasElemVal && s.resultType == m_hir->types.unitType()) {
+                emit(LirInst{LirOp::ZeroInit, s.loc, s.resultType, INVALID_TYPE_ID, nextLocal});
+            }
+        } else if (s.kind == HirLValueStep::Kind::RawArrayIndex) {
+            LirInst ag{LirOp::RawArrayGet, s.loc, s.resultType, s.containerType, nextLocal, outChainLocals[i], s.indexLocal};
+            emit(std::move(ag));
+        } else {
+            LirInst ag{LirOp::ArrayGet, s.loc, s.resultType, s.containerType, nextLocal, outChainLocals[i], s.indexLocal};
+            emit(std::move(ag));
+        }
+        outChainLocals.push_back(nextLocal);
+    }
+
+    const auto& anchor = rlv.steps[m];
+    uint32_t snapObj = newTemp(anchor.containerType, "_hobj");
+    emitCopy(snapObj, outChainLocals[m], anchor.containerType, loc);
+    rlv.heapObjLocal = snapObj;
+
+    uint32_t off = newTemp(m_hir->types.ulongType(), "_hoff");
+    if (anchor.kind == HirLValueStep::Kind::ClassField) {
+        LirInst hf{LirOp::HeapOffField, anchor.loc, m_hir->types.ulongType(), anchor.containerType, off};
+        hf.immSubKind = 1u;
+        hf.targetId = anchor.fieldIndex;
+        emit(std::move(hf));
+    } else {
+        LirInst hr{LirOp::HeapOffRawElem, anchor.loc, m_hir->types.ulongType(), anchor.containerType, off, snapObj, anchor.indexLocal};
+        emit(std::move(hr));
+    }
+    for (size_t p = m + 1; p <= rlv.heapLeafStep; ++p) {
+        const auto& sp = rlv.steps[p];
+        if (sp.kind == HirLValueStep::Kind::Field) {
+            LirInst hf{LirOp::HeapOffField, sp.loc, m_hir->types.ulongType(), sp.containerType, off};
+            hf.immSubKind = 0u;
+            hf.targetId = sp.fieldIndex;
+            emit(std::move(hf));
+        } else {
+            LirInst hi{LirOp::HeapOffIndex, sp.loc, m_hir->types.ulongType(), sp.containerType, off, sp.indexLocal};
+            emit(std::move(hi));
+        }
+    }
+    rlv.heapOffLocal = off;
+    outChainLocals.resize(rlv.heapLeafStep + 2u, INVALID_LIR_ID);
+}
+
+uint32_t Lowering::readLValueChain(ResolvedLValue& rlv, std::vector<uint32_t>& outChainLocals, const SourceLoc& loc) {
+    if (rlv.hasHeapSpan) {
+        computeHeapSpanAddr(rlv, outChainLocals, loc);
+        const auto& leafStep = rlv.steps[rlv.heapLeafStep];
+        uint32_t leafLocal = newTemp(leafStep.resultType, "");
+        emit(LirInst{LirOp::HeapOffGet, leafStep.loc, leafStep.resultType, INVALID_TYPE_ID, leafLocal, rlv.heapObjLocal, rlv.heapOffLocal});
+        outChainLocals[rlv.heapLeafStep + 1u] = leafLocal;
+        for (size_t i = rlv.heapLeafStep + 1u; i < rlv.steps.size(); ++i) {
+            const auto& s = rlv.steps[i];
+            uint32_t nextLocal = newTemp(s.resultType, "");
+            if (s.kind == HirLValueStep::Kind::Field) {
+                LirInst fg{LirOp::FieldGet, s.loc, s.resultType, s.containerType, nextLocal, outChainLocals[i]};
+                fg.targetId = s.fieldIndex;
+                emit(std::move(fg));
+            } else if (s.kind == HirLValueStep::Kind::PropAccessor) {
+                bool hasPropVal = (s.resultType != m_hir->types.unitType() && s.resultType != m_hir->types.nothingType());
+                if (s.isVirtual) {
+                    LirInst vc{LirOp::VCall, s.loc, s.resultType, s.containerType, hasPropVal ? nextLocal : INVALID_LIR_ID, outChainLocals[i]};
+                    vc.immU64 = s.vcallIfaceHash;
+                    vc.targetId = s.getterSlotIdx;
+                    vc.args.push_back(outChainLocals[i]);
+                    emit(std::move(vc));
+                    if (!hasPropVal && s.resultType == m_hir->types.unitType()) {
+                        emit(LirInst{LirOp::ZeroInit, s.loc, s.resultType, INVALID_TYPE_ID, nextLocal});
+                    }
+                } else if (s.getterFuncId != INVALID_LIR_ID) {
+                    LirInst call{LirOp::Call, s.loc, s.resultType, INVALID_TYPE_ID, hasPropVal ? nextLocal : INVALID_LIR_ID};
+                    call.targetId = m_hirFuncToLirId[s.getterFuncId];
+                    call.args.push_back(outChainLocals[i]);
+                    emit(std::move(call));
+                    if (!hasPropVal && s.resultType == m_hir->types.unitType()) {
+                        emit(LirInst{LirOp::ZeroInit, s.loc, s.resultType, INVALID_TYPE_ID, nextLocal});
+                    }
+                } else {
+                    bool isCls = (m_hir->types.get(s.containerType).kind == TypeKind::Class);
+                    LirInst fg{isCls ? LirOp::ClassFieldGet : LirOp::FieldGet, s.loc, s.resultType, s.containerType, nextLocal, outChainLocals[i]};
+                    fg.targetId = s.fieldIndex;
+                    emit(std::move(fg));
+                }
+            } else if (s.kind == HirLValueStep::Kind::OperatorIndex) {
+                bool hasElemVal = (s.resultType != m_hir->types.unitType() && s.resultType != m_hir->types.nothingType());
+                if (s.isVirtual) {
+                    LirInst vc{LirOp::VCall, s.loc, s.resultType, s.containerType, hasElemVal ? nextLocal : INVALID_LIR_ID, outChainLocals[i]};
+                    vc.immU64 = s.vcallIfaceHash;
+                    vc.targetId = s.getterSlotIdx;
+                    vc.args.push_back(outChainLocals[i]);
+                    for (uint32_t al : s.indexArgLocals) {
+                        vc.args.push_back(al);
+                    }
+                    emit(std::move(vc));
+                } else {
+                    LirInst call{LirOp::Call, s.loc, s.resultType, INVALID_TYPE_ID, hasElemVal ? nextLocal : INVALID_LIR_ID};
+                    call.targetId = m_hirFuncToLirId[s.getterFuncId];
+                    call.args.push_back(outChainLocals[i]);
+                    for (uint32_t al : s.indexArgLocals) {
+                        call.args.push_back(al);
+                    }
+                    emit(std::move(call));
+                }
+                if (!hasElemVal && s.resultType == m_hir->types.unitType()) {
+                    emit(LirInst{LirOp::ZeroInit, s.loc, s.resultType, INVALID_TYPE_ID, nextLocal});
+                }
+            }
+            outChainLocals.push_back(nextLocal);
+        }
+        return outChainLocals.back();
+    }
     outChainLocals.clear();
     uint32_t rootLocal = INVALID_LIR_ID;
     if (rlv.rootKind == HirLValue::RootKind::Global) {
@@ -606,6 +855,13 @@ void Lowering::writeLValueChain(const ResolvedLValue& rlv, const std::vector<uin
     for (size_t idx = rlv.steps.size(); idx > 0; --idx) {
         size_t i = idx - 1;
         const auto& s = rlv.steps[i];
+        if (rlv.hasHeapSpan && i == rlv.heapLeafStep) {
+            LirInst ws{LirOp::HeapOffSet, loc, m_hir->types.unitType(), s.resultType, INVALID_LIR_ID, rlv.heapObjLocal, rlv.heapOffLocal};
+            ws.args.push_back(curVal);
+            emit(std::move(ws));
+            stoppedAtRef = true;
+            break;
+        }
         uint32_t containerLocal = chainLocals[i];
         if (s.kind == HirLValueStep::Kind::Field) {
             LirInst fs;
@@ -680,7 +936,8 @@ void Lowering::writeLValueChain(const ResolvedLValue& rlv, const std::vector<uin
                 }
             }
         } else if (s.kind == HirLValueStep::Kind::OperatorIndex) {
-            uint32_t setArg = ensureUnitLocal(curVal, s.resultType, s.loc);
+            TypeId setValType = m_hir->types.isValid(s.setterResultType) ? s.setterResultType : s.resultType;
+            uint32_t setArg = ensureUnitLocal(curVal, setValType, s.loc);
             if (s.isVirtual) {
                 LirInst vc;
                 vc.op = LirOp::VCall;
@@ -942,11 +1199,39 @@ void Lowering::lowerAssignStmt(const HirStmt& stmt) {
     }
     if (stmt.assignOp == AssignOp::Assign) {
         std::vector<uint32_t> chain;
+        if (rlv.hasHeapSpan && rlv.heapLeafStep + 1u == rlv.steps.size()) {
+            // 堆偏移链原地写入：先固定堆对象根与字节偏移，避免将大 struct / InlineArray 搬到 agg_stack
+            computeHeapSpanAddr(rlv, chain, stmt.loc);
+            if (stmt.value->kind == HirExpr::Kind::ZeroInit) {
+                LirInst hz{LirOp::HeapOffZero, stmt.loc, m_hir->types.unitType(), stmt.varType, INVALID_LIR_ID, rlv.heapObjLocal, rlv.heapOffLocal};
+                emit(std::move(hz));
+                return;
+            }
+            uint32_t rhsVal = lowerExpr(*stmt.value);
+            if (!isCurrentOpen()) {
+                return;
+            }
+            rhsVal = ensureUnitLocal(rhsVal, stmt.varType, stmt.loc);
+            if (rhsVal == INVALID_LIR_ID) {
+                return;
+            }
+            writeLValueChain(rlv, chain, rhsVal, stmt.loc);
+            return;
+        }
+        if (rlv.steps.size() == 1u && (rlv.steps[0].kind == HirLValueStep::Kind::ClassField || rlv.steps[0].kind == HirLValueStep::Kind::RawArrayIndex) && stmt.value->kind == HirExpr::Kind::ZeroInit) {
+            rlv.heapAnchorStep = 0u;
+            rlv.heapLeafStep = 0u;
+            computeHeapSpanAddr(rlv, chain, stmt.loc);
+            LirInst hz{LirOp::HeapOffZero, stmt.loc, m_hir->types.unitType(), stmt.varType, INVALID_LIR_ID, rlv.heapObjLocal, rlv.heapOffLocal};
+            emit(std::move(hz));
+            return;
+        }
         if (!rlv.steps.empty()) {
             // 先读父路径以固定中间副本链，再求值右侧（保证左到右求值顺序）
             ResolvedLValue parentRlv = rlv;
             auto lastStep = parentRlv.steps.back();
             parentRlv.steps.pop_back();
+            parentRlv.hasHeapSpan = false;
             readLValueChain(parentRlv, chain, stmt.loc);
             chain.push_back(INVALID_LIR_ID);
         }
@@ -1361,6 +1646,200 @@ void Lowering::lowerForArrayStmt(const HirStmt& stmt, uint32_t iterVal, TypeId i
     switchToBlock(exitBB);
 }
 
+void Lowering::emitRawArrayRangeForLoop(const HirStmt& stmt, uint32_t arrVal, TypeId arrType, uint32_t startIdxVal, uint32_t endIdxVal, const char* bbPrefix) {
+    TypeId elemType = stmt.forElemType;
+    TypeId physElemType = m_hir->types.get(arrType).elemType;
+
+    uint32_t idx = newTemp(m_hir->types.intType(), "");
+    emitCopy(idx, startIdxVal, m_hir->types.intType(), stmt.loc);
+
+    std::string pfx(bbPrefix);
+    uint32_t condBB = newBlock((pfx + "_cond").c_str());
+    uint32_t bodyBB = newBlock((pfx + "_body").c_str());
+    uint32_t stepBB = newBlock((pfx + "_step").c_str());
+    uint32_t exitBB = newBlock((pfx + "_exit").c_str());
+
+    terminateJump(condBB, stmt.loc);
+    switchToBlock(condBB);
+    uint32_t cond = newTemp(m_hir->types.booleanType(), "");
+    emit(LirInst{LirOp::Lt, stmt.loc, m_hir->types.intType(), INVALID_TYPE_ID, cond, idx, endIdxVal});
+    terminateBranch(cond, bodyBB, exitBB, stmt.loc);
+
+    switchToBlock(bodyBB);
+    uint32_t rawElem = newTemp(physElemType, "");
+    emit(LirInst{LirOp::RawArrayGet, stmt.loc, physElemType, arrType, rawElem, arrVal, idx});
+    uint32_t elemVal = rawElem;
+    if (elemType != physElemType) {
+        elemVal = newTemp(elemType, "");
+        emitCopy(elemVal, rawElem, elemType, stmt.loc);
+    }
+
+    if (!stmt.forIsDestructure) {
+        uint32_t varLirId = newTemp(stmt.varType, stmt.varName);
+        if (stmt.varId >= m_hirLocalMap.size()) {
+            m_hirLocalMap.resize(stmt.varId + 1, INVALID_LIR_ID);
+        }
+        m_hirLocalMap[stmt.varId] = varLirId;
+        emitCopy(varLirId, elemVal, elemType, stmt.loc);
+    } else {
+        lowerDestructure(true, stmt.destructureItems, elemVal, stmt.loc);
+    }
+
+    m_loopStack.push_back(LoopTargets{stmt.loopId, stepBB, exitBB, false, nullptr, INVALID_LIR_ID, m_deferStack.size()});
+    lowerBlock(*stmt.body, stmt.loopId);
+    if (isCurrentOpen()) {
+        terminateJump(stepBB, stmt.loc);
+    }
+    m_loopStack.pop_back();
+
+    switchToBlock(stepBB);
+    uint32_t one = newTemp(m_hir->types.intType(), "");
+    LirInst c1{LirOp::ConstInt, stmt.loc, m_hir->types.intType(), INVALID_TYPE_ID, one};
+    c1.immU64 = 1ULL;
+    emit(std::move(c1));
+    uint32_t nextIdx = newTemp(m_hir->types.intType(), "");
+    emit(LirInst{LirOp::Add, stmt.loc, m_hir->types.intType(), INVALID_TYPE_ID, nextIdx, idx, one});
+    emitCopy(idx, nextIdx, m_hir->types.intType(), stmt.loc);
+    terminateJump(condBB, stmt.loc);
+
+    switchToBlock(exitBB);
+}
+
+void Lowering::lowerForBuiltinArrayStmt(const HirStmt& stmt, uint32_t iterVal, TypeId iterType) {
+    uint32_t len = newTemp(m_hir->types.intType(), "_arr_len");
+    emit(LirInst{LirOp::RawArrayLen, stmt.loc, m_hir->types.intType(), iterType, len, iterVal});
+
+    uint32_t start = newTemp(m_hir->types.intType(), "");
+    LirInst z{LirOp::ConstInt, stmt.loc, m_hir->types.intType(), INVALID_TYPE_ID, start};
+    z.immU64 = 0ULL;
+    emit(std::move(z));
+
+    emitRawArrayRangeForLoop(stmt, iterVal, iterType, start, len, "for_barr");
+}
+
+void Lowering::lowerForIndexedSliceStmt(const HirStmt& stmt, uint32_t iterVal, TypeId iterType) {
+    const TypeInfo& sti = m_hir->types.get(iterType);
+    TypeId bufType = sti.fields[0].type;
+    uint32_t buf = newTemp(bufType, "_slice_buf");
+    LirInst getBuf;
+    getBuf.op = LirOp::FieldGet;
+    getBuf.loc = stmt.loc;
+    getBuf.type = bufType;
+    getBuf.srcType = iterType;
+    getBuf.dst = buf;
+    getBuf.lhs = iterVal;
+    getBuf.targetId = 0u;
+    emit(std::move(getBuf));
+
+    uint32_t start = newTemp(m_hir->types.intType(), "_slice_start");
+    LirInst getStart;
+    getStart.op = LirOp::FieldGet;
+    getStart.loc = stmt.loc;
+    getStart.type = m_hir->types.intType();
+    getStart.srcType = iterType;
+    getStart.dst = start;
+    getStart.lhs = iterVal;
+    getStart.targetId = 1u;
+    emit(std::move(getStart));
+
+    uint32_t len = newTemp(m_hir->types.intType(), "_slice_len");
+    LirInst getLen;
+    getLen.op = LirOp::FieldGet;
+    getLen.loc = stmt.loc;
+    getLen.type = m_hir->types.intType();
+    getLen.srcType = iterType;
+    getLen.dst = len;
+    getLen.lhs = iterVal;
+    getLen.targetId = 2u;
+    emit(std::move(getLen));
+
+    uint32_t end = newTemp(m_hir->types.intType(), "_slice_end");
+    emit(LirInst{LirOp::Add, stmt.loc, m_hir->types.intType(), INVALID_TYPE_ID, end, start, len});
+
+    emitRawArrayRangeForLoop(stmt, buf, bufType, start, end, "for_slice");
+}
+
+void Lowering::lowerForArrayListStmt(const HirStmt& stmt, uint32_t iterVal, TypeId iterType) {
+    (void)iterType;
+    TypeId elemType = stmt.forElemType;
+    uint32_t sizeFnLir = m_hirFuncToLirId[stmt.forListSizeGetterFn];
+    uint32_t getFnLir = m_hirFuncToLirId[stmt.forListGetFn];
+    TypeId physElemType = m_hir->functions[stmt.forListGetFn].returnType;
+
+    uint32_t idx = newTemp(m_hir->types.intType(), "");
+    LirInst z;
+    z.op = LirOp::ConstInt;
+    z.loc = stmt.loc;
+    z.type = m_hir->types.intType();
+    z.dst = idx;
+    z.immU64 = 0ULL;
+    emit(std::move(z));
+
+    uint32_t condBB = newBlock("for_list_cond");
+    uint32_t bodyBB = newBlock("for_list_body");
+    uint32_t stepBB = newBlock("for_list_step");
+    uint32_t exitBB = newBlock("for_list_exit");
+
+    terminateJump(condBB, stmt.loc);
+    switchToBlock(condBB);
+    uint32_t len = newTemp(m_hir->types.intType(), "");
+    LirInst sc{LirOp::Call, stmt.loc, m_hir->types.intType(), INVALID_TYPE_ID, len};
+    sc.targetId = sizeFnLir;
+    sc.args = {iterVal};
+    emit(std::move(sc));
+    uint32_t cond = newTemp(m_hir->types.booleanType(), "");
+    emit(LirInst{LirOp::Lt, stmt.loc, m_hir->types.intType(), INVALID_TYPE_ID, cond, idx, len});
+    terminateBranch(cond, bodyBB, exitBB, stmt.loc);
+
+    switchToBlock(bodyBB);
+    bool hasElem = (physElemType != m_hir->types.unitType() && physElemType != m_hir->types.nothingType());
+    uint32_t rawElem = hasElem ? newTemp(physElemType, "") : INVALID_LIR_ID;
+    LirInst gc{LirOp::Call, stmt.loc, physElemType, INVALID_TYPE_ID, rawElem};
+    gc.targetId = getFnLir;
+    gc.args = {iterVal, idx};
+    emit(std::move(gc));
+    if (!hasElem && elemType == m_hir->types.unitType()) {
+        rawElem = newTemp(elemType, "");
+        emit(LirInst{LirOp::ZeroInit, stmt.loc, elemType, INVALID_TYPE_ID, rawElem});
+        physElemType = elemType;
+    }
+    uint32_t elemVal = rawElem;
+    if (elemType != physElemType) {
+        elemVal = newTemp(elemType, "");
+        emitCopy(elemVal, rawElem, elemType, stmt.loc);
+    }
+
+    if (!stmt.forIsDestructure) {
+        uint32_t varLirId = newTemp(stmt.varType, stmt.varName);
+        if (stmt.varId >= m_hirLocalMap.size()) {
+            m_hirLocalMap.resize(stmt.varId + 1, INVALID_LIR_ID);
+        }
+        m_hirLocalMap[stmt.varId] = varLirId;
+        emitCopy(varLirId, elemVal, elemType, stmt.loc);
+    } else {
+        lowerDestructure(true, stmt.destructureItems, elemVal, stmt.loc);
+    }
+
+    m_loopStack.push_back(LoopTargets{stmt.loopId, stepBB, exitBB, false, nullptr, INVALID_LIR_ID, m_deferStack.size()});
+    lowerBlock(*stmt.body, stmt.loopId);
+    if (isCurrentOpen()) {
+        terminateJump(stepBB, stmt.loc);
+    }
+    m_loopStack.pop_back();
+
+    switchToBlock(stepBB);
+    uint32_t one = newTemp(m_hir->types.intType(), "");
+    LirInst c1{LirOp::ConstInt, stmt.loc, m_hir->types.intType(), INVALID_TYPE_ID, one};
+    c1.immU64 = 1ULL;
+    emit(std::move(c1));
+    uint32_t nextIdx = newTemp(m_hir->types.intType(), "");
+    emit(LirInst{LirOp::Add, stmt.loc, m_hir->types.intType(), INVALID_TYPE_ID, nextIdx, idx, one});
+    emitCopy(idx, nextIdx, m_hir->types.intType(), stmt.loc);
+    terminateJump(condBB, stmt.loc);
+
+    switchToBlock(exitBB);
+}
+
 void Lowering::lowerForStringStmt(const HirStmt& stmt, uint32_t iterVal) {
     uint32_t cursor = newTemp(m_hir->types.intType(), "");
     LirInst z{LirOp::ConstInt, stmt.loc, m_hir->types.intType(), INVALID_TYPE_ID, cursor};
@@ -1525,6 +2004,12 @@ void Lowering::lowerForStmt(const HirStmt& stmt) {
         lowerForRangeStmt(stmt, iterVal, iterType);
     } else if (ik == TypeKind::InlineArray) {
         lowerForArrayStmt(stmt, iterVal, iterType);
+    } else if (stmt.forIsIndexedArray) {
+        lowerForBuiltinArrayStmt(stmt, iterVal, iterType);
+    } else if (stmt.forIsIndexedSlice) {
+        lowerForIndexedSliceStmt(stmt, iterVal, iterType);
+    } else if (stmt.forIsIndexedList) {
+        lowerForArrayListStmt(stmt, iterVal, iterType);
     } else if (ik == TypeKind::String) {
         lowerForStringStmt(stmt, iterVal);
     } else if (stmt.forIsIterator) {
@@ -3440,6 +3925,77 @@ uint32_t Lowering::lowerLocalOrThisRefExpr(const HirExpr& expr) {
     }
 }
 
+uint32_t Lowering::tryLowerHeapOffsetRead(const HirExpr& expr) {
+    struct ChainStep {
+        bool isField = true;
+        TypeId containerType = INVALID_TYPE_ID;
+        uint32_t fieldIndex = 0;
+        const HirExpr* indexExpr = nullptr;
+        SourceLoc loc;
+    };
+    std::vector<ChainStep> steps;
+    const HirExpr* cur = &expr;
+    while (cur != nullptr && (cur->kind == HirExpr::Kind::FieldAccess || cur->kind == HirExpr::Kind::IndexAccess)) {
+        if (cur->kind == HirExpr::Kind::FieldAccess) {
+            steps.push_back(ChainStep{true, cur->object->type, cur->fieldIndex, nullptr, cur->loc});
+        } else {
+            steps.push_back(ChainStep{false, cur->object->type, 0u, cur->indexExpr.get(), cur->loc});
+        }
+        cur = cur->object.get();
+    }
+    if (steps.empty() || cur == nullptr) {
+        return INVALID_LIR_ID;
+    }
+    bool isClassAnchor = (cur->kind == HirExpr::Kind::ClassFieldAccess);
+    bool isRawAnchor = (cur->kind == HirExpr::Kind::RawArrayGet);
+    if (!isClassAnchor && !isRawAnchor) {
+        return INVALID_LIR_ID;
+    }
+    uint32_t objRaw = lowerExpr(*cur->object);
+    if (!isCurrentOpen() || objRaw == INVALID_LIR_ID) {
+        return INVALID_LIR_ID;
+    }
+    uint32_t snapObj = newTemp(cur->object->type, "_hobj");
+    emitCopy(snapObj, objRaw, cur->object->type, cur->loc);
+    uint32_t off = newTemp(m_hir->types.ulongType(), "_hoff");
+    if (isClassAnchor) {
+        LirInst hf{LirOp::HeapOffField, cur->loc, m_hir->types.ulongType(), cur->object->type, off};
+        hf.immSubKind = 1u;
+        hf.targetId = cur->fieldIndex;
+        emit(std::move(hf));
+    } else {
+        uint32_t rawIdx = lowerExpr(*cur->indexExpr);
+        if (!isCurrentOpen() || rawIdx == INVALID_LIR_ID) {
+            return INVALID_LIR_ID;
+        }
+        LirInst hr{LirOp::HeapOffRawElem, cur->loc, m_hir->types.ulongType(), cur->object->type, off, snapObj, rawIdx};
+        emit(std::move(hr));
+    }
+    for (size_t i = steps.size(); i > 0; --i) {
+        const auto& st = steps[i - 1];
+        if (st.isField) {
+            LirInst hf{LirOp::HeapOffField, st.loc, m_hir->types.ulongType(), st.containerType, off};
+            hf.immSubKind = 0u;
+            hf.targetId = st.fieldIndex;
+            emit(std::move(hf));
+        } else {
+            uint32_t idxLocal = lowerExpr(*st.indexExpr);
+            if (!isCurrentOpen() || idxLocal == INVALID_LIR_ID) {
+                return INVALID_LIR_ID;
+            }
+            uint32_t arrLen = m_hir->types.get(st.containerType).arrayLen;
+            LirInst bc{LirOp::BoundsCheck, st.loc, m_hir->types.intType(), INVALID_TYPE_ID, INVALID_LIR_ID, idxLocal};
+            bc.immU64 = arrLen;
+            emit(std::move(bc));
+            LirInst hi{LirOp::HeapOffIndex, st.loc, m_hir->types.ulongType(), st.containerType, off, idxLocal};
+            emit(std::move(hi));
+        }
+    }
+    uint32_t dst = newTemp(expr.type, "");
+    emit(LirInst{LirOp::HeapOffGet, expr.loc, expr.type, INVALID_TYPE_ID, dst, snapObj, off});
+    return dst;
+}
+
 uint32_t Lowering::lowerMemberAccessExpr(const HirExpr& expr) {
     switch (expr.kind) {
     case HirExpr::Kind::GlobalRef: {
@@ -3450,6 +4006,9 @@ uint32_t Lowering::lowerMemberAccessExpr(const HirExpr& expr) {
         return dst;
     }
     case HirExpr::Kind::FieldAccess: {
+        if (uint32_t hr = tryLowerHeapOffsetRead(expr); hr != INVALID_LIR_ID || !isCurrentOpen()) {
+            return hr;
+        }
         uint32_t obj = lowerExpr(*expr.object);
         if (!isCurrentOpen() || obj == INVALID_LIR_ID) {
             return INVALID_LIR_ID;
@@ -3506,6 +4065,9 @@ uint32_t Lowering::lowerMemberAccessExpr(const HirExpr& expr) {
         return dst;
     }
     case HirExpr::Kind::IndexAccess: {
+        if (uint32_t hr = tryLowerHeapOffsetRead(expr); hr != INVALID_LIR_ID || !isCurrentOpen()) {
+            return hr;
+        }
         uint32_t obj = lowerExpr(*expr.object);
         if (!isCurrentOpen() || obj == INVALID_LIR_ID) {
             return INVALID_LIR_ID;
@@ -3568,6 +4130,20 @@ uint32_t Lowering::lowerMemberAccessExpr(const HirExpr& expr) {
         emit(std::move(cp));
         return INVALID_LIR_ID;
     }
+    case HirExpr::Kind::RawArrayClear: {
+        std::vector<uint32_t> argLocals;
+        for (const auto& a : expr.callArgs) {
+            uint32_t al = lowerExpr(*a.value);
+            if (!isCurrentOpen() || al == INVALID_LIR_ID) {
+                return INVALID_LIR_ID;
+            }
+            argLocals.push_back(al);
+        }
+        LirInst cl{LirOp::RawArrayClear, expr.loc, m_hir->types.unitType(), INVALID_TYPE_ID, INVALID_LIR_ID};
+        cl.args = std::move(argLocals);
+        emit(std::move(cl));
+        return INVALID_LIR_ID;
+    }
     default:
         return INVALID_LIR_ID;
     }
@@ -3624,6 +4200,24 @@ uint32_t Lowering::lowerUnaryOrBuiltinExpr(const HirExpr& expr) {
         }
         uint32_t dst = newTemp(m_hir->types.intType(), "");
         emit(LirInst{LirOp::CharCode, expr.loc, m_hir->types.intType(), INVALID_TYPE_ID, dst, val});
+        return dst;
+    }
+    case HirExpr::Kind::FloatToBits: {
+        uint32_t val = lowerExpr(*expr.operand);
+        if (!isCurrentOpen() || val == INVALID_LIR_ID) {
+            return INVALID_LIR_ID;
+        }
+        uint32_t dst = newTemp(expr.type, "");
+        emit(LirInst{LirOp::FloatToBits, expr.loc, expr.type, expr.operand->type, dst, val});
+        return dst;
+    }
+    case HirExpr::Kind::FloatFromBits: {
+        uint32_t val = lowerExpr(*expr.operand);
+        if (!isCurrentOpen() || val == INVALID_LIR_ID) {
+            return INVALID_LIR_ID;
+        }
+        uint32_t dst = newTemp(expr.type, "");
+        emit(LirInst{LirOp::FloatFromBits, expr.loc, expr.type, expr.operand->type, dst, val});
         return dst;
     }
     case HirExpr::Kind::StringLen: {
@@ -4577,12 +5171,15 @@ uint32_t Lowering::lowerExpr(const HirExpr& expr) {
     case HirExpr::Kind::RawArrayLen:
     case HirExpr::Kind::RawArrayGet:
     case HirExpr::Kind::RawArrayCopy:
+    case HirExpr::Kind::RawArrayClear:
         return lowerMemberAccessExpr(expr);
     case HirExpr::Kind::Unary:
     case HirExpr::Kind::IntInv:
     case HirExpr::Kind::NumCast:
     case HirExpr::Kind::CharFromInt:
     case HirExpr::Kind::CharCode:
+    case HirExpr::Kind::FloatToBits:
+    case HirExpr::Kind::FloatFromBits:
     case HirExpr::Kind::StringLen:
     case HirExpr::Kind::StringTrimIndent:
     case HirExpr::Kind::Panic:
@@ -4608,6 +5205,11 @@ uint32_t Lowering::lowerExpr(const HirExpr& expr) {
         return lowerMethodCallExpr(expr);
     case HirExpr::Kind::DataCopyCall:
         return lowerDataCopyCallExpr(expr);
+    case HirExpr::Kind::ZeroInit: {
+        uint32_t dst = newTemp(expr.type, "");
+        emit(LirInst{LirOp::ZeroInit, expr.loc, expr.type, INVALID_TYPE_ID, dst});
+        return dst;
+    }
     case HirExpr::Kind::LocalFuncCall:
         return lowerLocalFuncCallExpr(expr);
     case HirExpr::Kind::ClosureCreate:
@@ -4697,9 +5299,13 @@ uint32_t Lowering::lowerCallArgsAndEmit(uint32_t targetHirFuncId, const std::vec
     inst.firstArgMutatingRef = (hasMutatingThis && m_hir->functions[targetHirFuncId].isMutating);
     inst.args = std::move(slotLocals);
     emit(std::move(inst));
-    for (const auto& wb : mutPtrWritebacks) {
+    for (auto& wb : mutPtrWritebacks) {
         std::vector<uint32_t> freshChain;
-        readLValueChain(wb.rlv, freshChain, loc);
+        if (wb.rlv.hasHeapSpan && wb.rlv.heapLeafStep + 1u == wb.rlv.steps.size()) {
+            computeHeapSpanAddr(wb.rlv, freshChain, loc);
+        } else {
+            readLValueChain(wb.rlv, freshChain, loc);
+        }
         if (!isCurrentOpen()) {
             return INVALID_LIR_ID;
         }
@@ -4973,6 +5579,8 @@ std::string dumpLir(const LirModule& mod) {
                 case LirOp::NumCast:
                 case LirOp::CharFromInt:
                 case LirOp::CharCode:
+                case LirOp::FloatToBits:
+                case LirOp::FloatFromBits:
                 case LirOp::StrLen:
                 case LirOp::StrHash:
                 case LirOp::StrTrimIndent:

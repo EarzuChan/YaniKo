@@ -610,6 +610,30 @@ static uint8_t vm_arm64_classify_hfa(const YkVmModule* mod, uint32_t type_idx, u
 
 #endif
 
+static uint64_t vm_ext_buffer_ptr(const YkTypeDesc* ptd, YkVmValue rv, uint8_t mode, const uint8_t* agg_stack) {
+    if (mode == (uint8_t)YK_EXT_PARAM_PTR_ARRAY || mode == (uint8_t)YK_EXT_PARAM_MUT_PTR_ARRAY) {
+        const YkRawArray* arr = (const YkRawArray*)rv.ptr;
+        return (arr != NULL) ? (uint64_t)(uintptr_t)((const uint8_t*)arr + arr->data_offset) : 0ULL;
+    }
+    const uint8_t* slice_bytes = agg_stack + rv.u64;
+    if (ptd->kind == YK_TYPE_NULLABLE_VALUE) {
+        uint8_t has = *(slice_bytes + ptd->nullable_has_offset);
+        if (has == 0u) {
+            return 0ULL;
+        }
+    }
+    const YkRawArray* buf = NULL;
+    int32_t start_idx = 0;
+    memcpy(&buf, slice_bytes, sizeof(buf));
+    memcpy(&start_idx, slice_bytes + sizeof(void*), sizeof(start_idx));
+    if (buf == NULL) {
+        return 0ULL;
+    }
+    const YkTypeDesc* btd = ykrt_obj_type_desc(&buf->header);
+    uint32_t stride = (btd != NULL) ? btd->elem_stride : 0u;
+    return (uint64_t)(uintptr_t)((const uint8_t*)buf + buf->data_offset + (size_t)(uint32_t)start_idx * (size_t)stride);
+}
+
 static void vm_call_external(YkSpace* space, YkVmSpaceState* st, YkVmLoadedModule* lm, const YkVmModule* mod, const YkVmFunction* callee, size_t fp, uint16_t ret_reg, uint16_t arg_base_reg) {
     if (lm->externals == NULL || callee->external_index >= mod->external_count || lm->externals[callee->external_index] == NULL) {
         yk_panic(space, "invalid external function dispatch");
@@ -668,6 +692,11 @@ static void vm_call_external(YkSpace* space, YkVmSpaceState* st, YkVmLoadedModul
             const YkString* s = (const YkString*)rv.ptr;
             const char* cs = (s != NULL) ? yk_string_data(s) : NULL;
             u[slot] = (uint64_t)(uintptr_t)cs;
+            if (slot < 4u) {
+                k[slot] = 0;
+            }
+        } else if (mode == (uint8_t)YK_EXT_PARAM_PTR_ARRAY || mode == (uint8_t)YK_EXT_PARAM_MUT_PTR_ARRAY || mode == (uint8_t)YK_EXT_PARAM_PTR_SLICE || mode == (uint8_t)YK_EXT_PARAM_MUT_PTR_SLICE) {
+            u[slot] = vm_ext_buffer_ptr(ptd, rv, mode, st->agg_stack);
             if (slot < 4u) {
                 k[slot] = 0;
             }
@@ -810,6 +839,13 @@ static void vm_call_external(YkSpace* space, YkVmSpaceState* st, YkVmLoadedModul
         } else if (mode == (uint8_t)YK_EXT_PARAM_CSTR) {
             const YkString* s = (const YkString*)rv.ptr;
             uint64_t pv = (uint64_t)(uintptr_t)((s != NULL) ? yk_string_data(s) : NULL);
+            if (nx < 8u) {
+                x[nx++] = pv;
+            } else {
+                stk[nstk++] = pv;
+            }
+        } else if (mode == (uint8_t)YK_EXT_PARAM_PTR_ARRAY || mode == (uint8_t)YK_EXT_PARAM_MUT_PTR_ARRAY || mode == (uint8_t)YK_EXT_PARAM_PTR_SLICE || mode == (uint8_t)YK_EXT_PARAM_MUT_PTR_SLICE) {
+            uint64_t pv = vm_ext_buffer_ptr(ptd, rv, mode, st->agg_stack);
             if (nx < 8u) {
                 x[nx++] = pv;
             } else {
@@ -1952,6 +1988,34 @@ static YkVmValue run_vm_loop(YkSpace* space, YkVmSpaceState* st, YkVmExecFrame* 
             regs[a].i32 = (int32_t)regs[b].u32;
             ++pc;
             break;
+        case YK_OP_FLOAT_TO_BITS:
+            regs[a].u64 = 0;
+            if (subop == (uint8_t)YK_STY_F32) {
+                int32_t bits = 0;
+                memcpy(&bits, &regs[b].f32, sizeof(bits));
+                regs[a].i32 = bits;
+            } else {
+                int64_t bits = 0;
+                memcpy(&bits, &regs[b].f64, sizeof(bits));
+                regs[a].i64 = bits;
+            }
+            ++pc;
+            break;
+        case YK_OP_FLOAT_FROM_BITS:
+            regs[a].u64 = 0;
+            if (subop == (uint8_t)YK_STY_F32) {
+                float fv = 0.0f;
+                int32_t bits = regs[b].i32;
+                memcpy(&fv, &bits, sizeof(fv));
+                regs[a].f32 = fv;
+            } else {
+                double dv = 0.0;
+                int64_t bits = regs[b].i64;
+                memcpy(&dv, &bits, sizeof(dv));
+                regs[a].f64 = dv;
+            }
+            ++pc;
+            break;
         case YK_OP_CHAR_ADD_INT:
             ef->yk_frame.line = lookup_line(fn, pc);
             regs[a].u64 = 0;
@@ -2493,6 +2557,108 @@ static YkVmValue run_vm_loop(YkSpace* space, YkVmSpaceState* st, YkVmExecFrame* 
             int32_t src_off = regs[a + 3u].i32;
             int32_t count = regs[a + 4u].i32;
             yk_raw_array_copy(space, dst, dst_off, src, src_off, count);
+            ++pc;
+            break;
+        }
+        case YK_OP_RAW_ARRAY_CLEAR: {
+            ef->yk_frame.line = lookup_line(fn, pc);
+            YkRawArray* arr = (YkRawArray*)regs[a].ptr;
+            int32_t off = regs[b].i32;
+            int32_t count = regs[c].i32;
+            yk_raw_array_clear(space, arr, off, count);
+            ++pc;
+            break;
+        }
+        case YK_OP_HEAP_OFF_FIELD: {
+            uint32_t imm = yk_insn_u32(insn);
+            uint32_t sty = imm >> 16u;
+            uint32_t fidx = imm & 0xFFFFu;
+            uint32_t foff = mod->types[sty].fields[fidx].offset;
+            if (subop == 1u) {
+                regs[a].u64 = (uint64_t)foff;
+            } else {
+                regs[a].u64 += (uint64_t)foff;
+            }
+            ++pc;
+            break;
+        }
+        case YK_OP_HEAP_OFF_INDEX: {
+            ef->yk_frame.line = lookup_line(fn, pc);
+            const YkVmTypeEntry* ate = &mod->types[c];
+            int32_t idx = regs[b].i32;
+            if (idx < 0 || (uint32_t)idx >= ate->array_len) {
+                yk_panic(space, "array index out of bounds");
+            }
+            uint32_t elem_sz = ate->desc.elem_stride;
+            if (elem_sz == 0u) {
+                elem_sz = mod->types[ate->elem_type_idx].desc.size;
+                if (elem_sz == 0u) {
+                    elem_sz = 1u;
+                }
+            }
+            regs[a].u64 += (uint64_t)(uint32_t)idx * (uint64_t)elem_sz;
+            ++pc;
+            break;
+        }
+        case YK_OP_HEAP_OFF_RAW_ELEM: {
+            ef->yk_frame.line = lookup_line(fn, pc);
+            const YkRawArray* arr = (const YkRawArray*)regs[b].ptr;
+            if (arr == NULL) {
+                yk_panic(space, "null raw array dereference");
+            }
+            int32_t idx = regs[c].i32;
+            if (idx < 0 || (uint32_t)idx >= arr->length) {
+                yk_panic(space, "RawArray index out of bounds");
+            }
+            const YkTypeDesc* td = ykrt_obj_type_desc(&arr->header);
+            regs[a].u64 = (uint64_t)arr->data_offset + ((uint64_t)(uint32_t)idx * (uint64_t)td->elem_stride);
+            ++pc;
+            break;
+        }
+        case YK_OP_HEAP_OFF_GET: {
+            ef->yk_frame.line = lookup_line(fn, pc);
+            const uint8_t* base = (const uint8_t*)regs[b].ptr;
+            if (base == NULL) {
+                yk_panic(space, "null object dereference");
+            }
+            const uint8_t* src = base + regs[c].u64;
+            if (subop == YK_STY_UNIT) {
+                regs[a].u64 = 0ULL;
+            } else if (subop == YK_STY_AGG) {
+                uint32_t lsz = mod->types[fn->local_type_indices[a]].desc.size;
+                if (lsz > 0u) {
+                    memcpy(st->agg_stack + regs[a].u64, src, lsz);
+                }
+            } else {
+                regs[a] = read_mem_val(src, subop);
+            }
+            ++pc;
+            break;
+        }
+        case YK_OP_HEAP_OFF_SET: {
+            ef->yk_frame.line = lookup_line(fn, pc);
+            uint8_t* base = (uint8_t*)regs[a].ptr;
+            if (base == NULL) {
+                yk_panic(space, "null object dereference");
+            }
+            if (subop != YK_STY_UNIT) {
+                uint8_t* dst = base + regs[b].u64;
+                uint32_t vsz = (subop == YK_STY_AGG) ? mod->types[fn->local_type_indices[c]].desc.size : 0u;
+                write_mem_val(dst, subop, regs[c], vsz, st->agg_stack);
+            }
+            ++pc;
+            break;
+        }
+        case YK_OP_HEAP_OFF_ZERO: {
+            ef->yk_frame.line = lookup_line(fn, pc);
+            uint8_t* base = (uint8_t*)regs[a].ptr;
+            if (base == NULL) {
+                yk_panic(space, "null object dereference");
+            }
+            uint32_t zsz = mod->types[c].desc.size;
+            if (subop != YK_STY_UNIT && zsz > 0u) {
+                memset(base + regs[b].u64, 0, zsz);
+            }
             ++pc;
             break;
         }
@@ -3140,7 +3306,7 @@ static YkVmValue run_vm_loop(YkSpace* space, YkVmSpaceState* st, YkVmExecFrame* 
                 uint64_t mut_scalars[24] = {0};
                 uint8_t mut_scalar_mask[24] = {0};
                 if ((imp->first_param_mut_ref || imp->mut_ptr_mask != 0u) && argc > 0u) {
-                    /* 首参为可变 struct 指针或含 @MutPtr 参数：按 C 参数帧打包指针槽与值槽 */
+                    /* 首参为可变 struct 指针或含 @MutablePointer 参数：按 C 参数帧打包指针槽与值槽 */
                     size_t off = 0u;
                     size_t max_align = 1u;
                     for (uint16_t pi = 0u; pi < argc; ++pi) {

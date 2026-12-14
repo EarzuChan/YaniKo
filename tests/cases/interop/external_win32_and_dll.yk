@@ -25,25 +25,25 @@ fun setLastError(code: UInt)
 fun getLastError(): UInt
 
 @External("kernel32.dll", name = "lstrlenW")
-fun lstrlenW(@WStr s: String?): Int
+fun lstrlenW(@WideString s: String?): Int
 
 @External("kernel32.dll", name = "lstrlenA")
-fun lstrlenA(@CStr s: String?): Int
+fun lstrlenA(@CString s: String?): Int
 
 @External("kernel32.dll", name = "GetSystemDirectoryW")
-fun getSystemDirectoryW(@MutPtr buf: InlineArray<UShort, 260>, size: UInt): UInt
+fun getSystemDirectoryW(@MutablePointer buf: InlineArray<UShort, 260>, size: UInt): UInt
 
 @External("user32.dll", name = "SetRect")
-fun setRect(@MutPtr rc: Rect, left: Int, top: Int, right: Int, bottom: Int): Int
+fun setRect(@MutablePointer rc: Rect, left: Int, top: Int, right: Int, bottom: Int): Int
 
 @External("user32.dll", name = "OffsetRect")
-fun offsetRect(@MutPtr rc: Rect, dx: Int, dy: Int): Int
+fun offsetRect(@MutablePointer rc: Rect, dx: Int, dy: Int): Int
 
 @External("user32.dll", name = "IsRectEmpty")
-fun isRectEmpty(@Ptr rc: Rect): Int
+fun isRectEmpty(@Pointer rc: Rect): Int
 
 @External("user32.dll", name = "PtInRect")
-fun ptInRect(@Ptr rc: Rect, pt: Point): Int
+fun ptInRect(@Pointer rc: Rect, pt: Point): Int
 
 @External("yk_ext_test.dll", name = "yk_ext_scalars")
 fun extScalars(i8: Byte, i16: Short, i32: Int, i64: Long, u8: UByte, u16: UShort, u32: UInt, u64: ULong, ni: NInt, nui: NUInt): Long
@@ -85,34 +85,34 @@ fun extVec3f(v: Vec3f, s: Float): Vec3f
 fun extVec2d(v: Vec2d, dx: Double, dy: Double): Vec2d
 
 @External("yk_ext_test.dll", name = "yk_ext_sum_big_opt")
-fun extSumBigOpt(@Ptr p: Big24?): Long
+fun extSumBigOpt(@Pointer p: Big24?): Long
 
 @External("yk_ext_test.dll", name = "yk_ext_read_opt_i32")
-fun extReadOptI32(@Ptr p: Int?): Int
+fun extReadOptI32(@Pointer p: Int?): Int
 
 @External("yk_ext_test.dll", name = "yk_ext_sum_i32_arr")
-fun extSumI32Arr(@Ptr arr: InlineArray<Int, 5>, count: Int): Int
+fun extSumI32Arr(@Pointer arr: InlineArray<Int, 5>, count: Int): Int
 
 @External("yk_ext_test.dll", name = "yk_ext_inc_i32")
-fun extIncI32(@MutPtr p: Int, delta: Int)
+fun extIncI32(@MutablePointer p: Int, delta: Int)
 
 @External("yk_ext_test.dll", name = "yk_ext_swap_i32")
-fun extSwapI32(@MutPtr a: Int, @MutPtr b: Int)
+fun extSwapI32(@MutablePointer a: Int, @MutablePointer b: Int)
 
 @External("yk_ext_test.dll", name = "yk_ext_scale_big")
-fun extScaleBig(@MutPtr p: Big24, k: Long)
+fun extScaleBig(@MutablePointer p: Big24, k: Long)
 
 @External("yk_ext_test.dll", name = "yk_ext_write_utf16")
-fun extWriteUtf16(@MutPtr buf: InlineArray<UShort, 32>, cap: Int): Int
+fun extWriteUtf16(@MutablePointer buf: InlineArray<UShort, 32>, cap: Int): Int
 
 @External("yk_ext_test.dll", name = "yk_ext_wstr_checksum")
-fun extWstrChecksum(@WStr s: String?, @MutPtr outLen: Int): Int
+fun extWstrChecksum(@WideString s: String?, @MutablePointer outLen: Int): Int
 
 @External("yk_ext_test.dll", name = "yk_ext_cstr_checksum")
-fun extCstrChecksum(@CStr s: String?, @MutPtr outLen: Int): Int
+fun extCstrChecksum(@CString s: String?, @MutablePointer outLen: Int): Int
 
 @External("yk_ext_test.dll", name = "yk_ext_wstr_set_last_error")
-fun extWstrSetLastError(@WStr s: String?, errCode: UInt): Int
+fun extWstrSetLastError(@WideString s: String?, errCode: UInt): Int
 
 var gCounter: Int = 100
 
@@ -168,7 +168,7 @@ fun main() {
     val rv2 = extVec2d(Vec2d(1.5, 2.5), 0.5, -1.0)
     println("structs=${r1.a}|${r3.a},${r3.b},${r3.c}|${r4.a},${r4.b}|${r8.a},${r8.b}|${r12.a},${r12.b},${r12.c}|${r16.lo},${r16.hi}|${rv3.x},${rv3.y},${rv3.z}|${rv2.x},${rv2.y}")
 
-    // 5. @Ptr（可空/非空/大结构体/InlineArray）
+    // 5. @Pointer（可空/非空/大结构体/InlineArray）
     val optNullBig = extSumBigOpt(null)
     val optValBig = extSumBigOpt(Big24(10L, 20L, 30L))
     val optNullI = extReadOptI32(null)
@@ -177,7 +177,7 @@ fun main() {
     val arrSum = extSumI32Arr(arr, 5)
     println("ptr=$optNullBig,$optValBig,$optNullI,$optValI,$arrSum")
 
-    // 6. @MutPtr（局部/顶层/数组元素/class 字段/双参数交换/大结构体/宽字符输出缓冲）
+    // 6. @MutablePointer（局部/顶层/数组元素/class 字段/双参数交换/大结构体/宽字符输出缓冲）
     var lv = 10
     extIncI32(lv, 32)
     extIncI32(gCounter, 23)
@@ -193,7 +193,7 @@ fun main() {
     val wwritten = extWriteUtf16(wbuf, 32)
     println("mut=$lv,$gCounter,${arrMut[2]},${box.v},${pair.a},${pair.b},${big.a},${big.b},${big.c},$wwritten,${wbuf[0]},${wbuf[3]},${wbuf[4]},${wbuf[5]}")
 
-    // 7. @WStr（null / 短串栈路径 / 长串堆路径）、@CStr 与 LastError 保护
+    // 7. @WideString（null / 短串栈路径 / 长串堆路径）、@CString 与 LastError 保护
     var outLen = 0
     val wsNull = extWstrChecksum(null, outLen)
     val wsNullLen = outLen

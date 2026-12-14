@@ -1,0 +1,39 @@
+struct Vec2(val x: Double, var y: Double)
+
+struct BoxedPair(val a: Int, val vec: Vec2, var note: String?)
+
+struct GenericWrap<T>(val value: T, var tag: Int)
+
+struct HasPriv(private val secret: Int, val shown: Int) {
+    companion {
+        fun makeZero(): HasPriv = zeroed()
+    }
+
+    fun inspect(): String = "${secret}:${shown}"
+}
+
+fun main() {
+    val i = zeroed<Int>()
+    val l: Long = zeroed()
+    val u: ULong = zeroed()
+    val f: Float = zeroed()
+    val d: Double = zeroed()
+    val b: Boolean = zeroed()
+    val c: Char = zeroed()
+    val s: String? = zeroed()
+    val oi: Int? = zeroed()
+    val bp: BoxedPair = zeroed()
+    val gw = zeroed<GenericWrap<String?>>()
+    val gi = zeroed<GenericWrap<Int>>()
+    val hp = HasPriv.makeZero()
+    val ia = InlineArray<Vec2, 3>()
+    val zFold = InlineArray<Int, 4> { 0 }
+    val dZero = InlineArray<Double, 2> { 0.0 }
+    val dNegZero = InlineArray<Double, 2> { -0.0 }
+
+    println("scalars=${i}|${l}|${u}|${f}|${d}|${b}|${c.code}")
+    println("nulls=${s}|${oi}|bp=${bp.a}:${bp.vec.x}:${bp.note}|gw=${gw.value}:${gw.tag}|gi=${gi.value}:${gi.tag}")
+    println("priv=${hp.inspect()}")
+    println("ia=${ia.size}:${ia[0].x}:${ia[2].y}|zFold=${zFold}")
+    println("signZero=${1.0 / dZero[0] > 0.0}|signNegZero=${1.0 / dNegZero[0] < 0.0}")
+}

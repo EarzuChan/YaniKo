@@ -1,0 +1,8 @@
+utf8=true,10,10,sub=中🎉,badBytes=[65, 239, 191, 189, 239, 191, 189, 66]
+intIO=-1234,48879,305419896,3735928559,-9876543210123456,72623859790382856
+fltIO=-2147483648,2143294004,-9223372036854775808,9221139075627767142
+strCmp=true,true,true,true,true,true
+fltSem=true,false,false,-1,1,0,-1
+sortInts=[-3, 2, 1, 0, -1, 3] bigEnd=15 strSort=pear,banana,apple,[97, 0, 122],[97, 0] boxSort=[Box(10), Box(20), Box(30)]
+sortDbl=-Infinity,-2.5,-9223372036854775808,0,1.5,Infinity,NaN
+clamp=10,charlie,Box(10)

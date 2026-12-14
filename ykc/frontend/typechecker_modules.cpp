@@ -726,6 +726,12 @@ uint64_t TypeChecker::computeTypeLayoutHashImpl(TypeId tid, std::unordered_set<T
         if (isValueComposite(ti.elemType)) {
             h = fnv1a64U64(computeTypeLayoutHashImpl(ti.elemType, visited), h);
         }
+    } else if (ti.kind == TypeKind::Class && ti.isBuiltinArray) {
+        h = fnv1a64U64(ti.elemStride, h);
+        h = fnv1a64Str(canonicalTypeSigString(ti.elemType), h);
+        if (isValueComposite(ti.elemType)) {
+            h = fnv1a64U64(computeTypeLayoutHashImpl(ti.elemType, visited), h);
+        }
     }
     h = fnv1a64U64(ti.subFields.size(), h);
     for (const auto& sf : ti.subFields) {
@@ -812,6 +818,56 @@ void TypeChecker::recordDepConstContract(const std::string& ownerModule, const s
         return;
     }
     recordImportedBodyContract(ownerModule, contractKey, computeConstValHash(cv));
+}
+
+static std::string formatAstTypeNameContractKey(const AstTypeName& tn) {
+    std::string out;
+    if (tn.isFuncType) {
+        if (tn.isReceiverFuncType && tn.receiverType) {
+            out += formatAstTypeNameContractKey(*tn.receiverType) + ".";
+        }
+        out += "(";
+        for (size_t i = 0; i < tn.funcParamTypes.size(); ++i) {
+            if (i > 0) {
+                out += ",";
+            }
+            out += formatAstTypeNameContractKey(tn.funcParamTypes[i]);
+        }
+        out += ")->";
+        out += tn.funcReturnType ? formatAstTypeNameContractKey(*tn.funcReturnType) : std::string("Unit");
+    } else {
+        out += tn.name;
+        if (!tn.typeArgs.empty()) {
+            out += "<";
+            for (size_t i = 0; i < tn.typeArgs.size(); ++i) {
+                if (i > 0) {
+                    out += ",";
+                }
+                out += formatAstTypeNameContractKey(tn.typeArgs[i]);
+            }
+            out += ">";
+        }
+    }
+    if (tn.isNullable) {
+        out += "?";
+    }
+    return out;
+}
+
+std::string TypeChecker::formatGenericFuncContractKey(const std::string& ns, const std::string& fnName, const AstFuncDecl& f) {
+    std::string key = "gfunc:" + ns + "::";
+    if (f.hasReceiver) {
+        key += "ext." + formatAstTypeNameContractKey(f.receiverType) + ".";
+    }
+    key += fnName + "(";
+    for (size_t i = 0; i < f.params.size(); ++i) {
+        if (i > 0) {
+            key += ",";
+        }
+        key += formatAstTypeNameContractKey(f.params[i].type);
+    }
+    key += ")";
+    return key;
 }
 
 void TypeChecker::recordImportedBodyContract(const std::string& depMod, const std::string& bodyKey, uint64_t hash) {
@@ -1393,7 +1449,7 @@ void TypeChecker::finalizeModuleContractsAndImports(HirModule& mod) {
             bool pubApi = hasPublishedApiAnnotation(gf.astDecl->annotations, gf.astDecl->visibility, gf.sourceFile);
             if (gf.astDecl->visibility == AstVisibility::Public || pubApi) {
                 std::string ns = gf.ownerNamespace.empty() ? m_moduleName : gf.ownerNamespace;
-                std::string bkey = "gfunc:" + ns + "::" + name + "#" + std::to_string(gf.astDecl->params.size());
+                std::string bkey = formatGenericFuncContractKey(ns, name, *gf.astDecl);
                 if (seenExpBodies.insert(bkey).second) {
                     mod.exportedBodyContracts.push_back(HirContractEntry{m_moduleName, bkey, gf.astDecl->bodyTokenHash});
                 }
@@ -1408,7 +1464,7 @@ void TypeChecker::finalizeModuleContractsAndImports(HirModule& mod) {
             bool pubApi = hasPublishedApiAnnotation(gf.astDecl->annotations, gf.astDecl->visibility, gf.sourceFile);
             if (gf.astDecl->visibility == AstVisibility::Public || pubApi) {
                 std::string ns = gf.ownerNamespace.empty() ? m_moduleName : gf.ownerNamespace;
-                std::string bkey = "gfunc:" + ns + "::ext." + gf.astDecl->receiverType.name + "." + name + "#" + std::to_string(gf.astDecl->params.size());
+                std::string bkey = formatGenericFuncContractKey(ns, name, *gf.astDecl);
                 if (seenExpBodies.insert(bkey).second) {
                     mod.exportedBodyContracts.push_back(HirContractEntry{m_moduleName, bkey, gf.astDecl->bodyTokenHash});
                 }
@@ -1482,53 +1538,489 @@ void TypeChecker::finalizeModuleContractsAndImports(HirModule& mod) {
     }
 }
 
-std::unique_ptr<HirExpr> TypeChecker::buildVarargListExpr(TypeId elemType, const std::vector<AstCallArgView>& varargViews, const SourceLoc& callLoc) {
-    // 构造 ArrayList<elemType>，依次加入每个普通实参或展开 *list 实参
-    TypeId arrListTid = instantiateGenericType("ArrayList", {elemType}, callLoc, m_currentFile);
-    if (!m_types.isValid(arrListTid)) {
-        diagError(m_currentFile, callLoc, "vararg requires standard library 'ArrayList<T>'");
-        auto err = std::make_unique<HirExpr>();
-        err->kind = HirExpr::Kind::UnitLit;
-        err->loc = callLoc;
-        err->type = m_types.invalidType();
-        return err;
-    }
-    TypeId canonArrList = m_types.canonicalOf(arrListTid);
-    auto sit = m_structs.find(canonArrList);
-    if (sit == m_structs.end() || sit->second.primaryCtorFuncId == INVALID_LIR_ID) {
-        diagError(m_currentFile, callLoc, "cannot construct 'ArrayList' for vararg");
-        auto err = std::make_unique<HirExpr>();
-        err->kind = HirExpr::Kind::UnitLit;
-        err->loc = callLoc;
-        err->type = m_types.invalidType();
-        return err;
-    }
-    uint32_t addFuncId = INVALID_LIR_ID;
-    auto addIt = sit->second.methodOverloads.find("add");
-    if (addIt != sit->second.methodOverloads.end()) {
-        for (uint32_t mid : addIt->second) {
-            if (m_funcSigs[mid].paramTypes.size() == 2) {
-                addFuncId = mid;
-                break;
+std::unique_ptr<HirExpr> TypeChecker::buildArrayAllocHir(TypeId arrTid, std::unique_ptr<HirExpr> sizeHir, const SourceLoc& loc) {
+    TypeId canonArr = m_types.canonicalOf(arrTid);
+    auto sit = m_structs.find(canonArr);
+    if (sit != m_structs.end() && sit->second.isDep && sit->second.ownerModule == "std" && m_moduleName != "std") {
+        uint32_t allocFnId = INVALID_LIR_ID;
+        if (auto oit = m_funcOverloads.find("_allocRefArray"); oit != m_funcOverloads.end()) {
+            for (uint32_t cid : oit->second) {
+                const auto& sig = m_funcSigs[cid];
+                if (sig.ownerModule == "std" && sig.paramTypes.size() == 1u) {
+                    allocFnId = cid;
+                    break;
+                }
             }
         }
+        if (allocFnId != INVALID_LIR_ID) {
+            recordImportedTypeContract(arrTid);
+            auto call = std::make_unique<HirExpr>();
+            call->kind = HirExpr::Kind::Call;
+            call->loc = loc;
+            call->symbolId = allocFnId;
+            call->type = m_funcSigs[allocFnId].returnType;
+            call->callArgs.push_back(HirCallArgInit{0u, std::move(sizeHir)});
+            return wrapUncheckedRefCastIfNeeded(std::move(call), arrTid);
+        }
     }
-    if (addFuncId == INVALID_LIR_ID) {
-        diagError(m_currentFile, callLoc, "'ArrayList' missing 'add' method for vararg packing");
+    auto alloc = std::make_unique<HirExpr>();
+    alloc->kind = HirExpr::Kind::RawArrayAlloc;
+    alloc->loc = loc;
+    alloc->type = arrTid;
+    alloc->operand = std::move(sizeHir);
+    return alloc;
+}
+
+std::unique_ptr<HirExpr> TypeChecker::buildCompactArrayFromElems(TypeId elemType, const std::vector<AstCallArgView>& varargViews, bool returnArrayType, const SourceLoc& callLoc) {
+    auto makeErr = [&]() {
         auto err = std::make_unique<HirExpr>();
         err->kind = HirExpr::Kind::UnitLit;
         err->loc = callLoc;
         err->type = m_types.invalidType();
         return err;
+    };
+    if (!m_types.isValid(elemType) || elemType == m_types.nothingType() || elemType == m_types.nullableNothingType()) {
+        diagError(m_currentFile, callLoc, "cannot instantiate 'Array' with invalid element type");
+        return makeErr();
+    }
+    TypeId arrTid = instantiateGenericType("Array", {elemType}, callLoc, m_currentFile);
+    if (!m_types.isValid(arrTid)) {
+        diagError(m_currentFile, callLoc, "Array requires standard library 'Array<T>'");
+        return makeErr();
+    }
+    TypeId listIfaceTid = instantiateGenericType("List", {elemType}, callLoc, m_currentFile);
+    TypeId retType = returnArrayType ? arrTid : (m_types.isValid(listIfaceTid) ? listIfaceTid : arrTid);
+
+    auto makeIntLit = [&](uint64_t val, const SourceLoc& loc) {
+        auto e = std::make_unique<HirExpr>();
+        e->kind = HirExpr::Kind::IntLit;
+        e->loc = loc;
+        e->type = m_types.intType();
+        e->rawIntBits = val;
+        return e;
+    };
+    auto makeLocalRef = [&](uint32_t lid, TypeId ty, const SourceLoc& loc) {
+        auto r = std::make_unique<HirExpr>();
+        r->kind = HirExpr::Kind::LocalRef;
+        r->loc = loc;
+        r->symbolId = lid;
+        r->type = ty;
+        return r;
+    };
+    auto makeVarDecl = [&](uint32_t lid, const std::string& vname, TypeId ty, bool isVal, std::unique_ptr<HirExpr> init, const SourceLoc& loc) {
+        auto vd = std::make_unique<HirStmt>();
+        vd->kind = HirStmt::Kind::VarDecl;
+        vd->loc = loc;
+        vd->varId = lid;
+        vd->varName = vname;
+        vd->varType = ty;
+        vd->isVal = isVal;
+        vd->value = std::move(init);
+        return vd;
+    };
+    auto makeAddInt = [&](std::unique_ptr<HirExpr> lhs, std::unique_ptr<HirExpr> rhs, const SourceLoc& loc) {
+        auto e = std::make_unique<HirExpr>();
+        e->kind = HirExpr::Kind::Binary;
+        e->loc = loc;
+        e->binaryOp = HirBinaryOp::Add;
+        e->type = m_types.intType();
+        e->lhs = std::move(lhs);
+        e->rhs = std::move(rhs);
+        return e;
+    };
+    auto makeArrayStoreStmt = [&](uint32_t arrLocal, std::unique_ptr<HirExpr> idxExpr, std::unique_ptr<HirExpr> valExpr, const SourceLoc& loc) {
+        auto st = std::make_unique<HirStmt>();
+        st->kind = HirStmt::Kind::Assign;
+        st->loc = loc;
+        st->assignOp = AssignOp::Assign;
+        st->lvalue.rootKind = HirLValue::RootKind::Local;
+        st->lvalue.rootId = arrLocal;
+        st->lvalue.rootType = arrTid;
+        HirLValueStep step;
+        step.kind = HirLValueStep::Kind::RawArrayIndex;
+        step.loc = loc;
+        step.indexExpr = std::move(idxExpr);
+        step.resultType = elemType;
+        st->lvalue.steps.push_back(std::move(step));
+        valExpr = coerceExprToType(std::move(valExpr), elemType, loc, nullptr);
+        st->value = std::move(valExpr);
+        return st;
+    };
+
+    if (varargViews.empty()) {
+        auto alloc = buildArrayAllocHir(arrTid, makeIntLit(0ULL, callLoc), callLoc);
+        return coerceExprToType(std::move(alloc), retType, callLoc, nullptr);
     }
 
-    TypeId listIfaceTid = instantiateGenericType("List", {elemType}, callLoc, m_currentFile);
-    TypeId retType = m_types.isValid(listIfaceTid) ? listIfaceTid : arrListTid;
+    struct PackedItem {
+        enum class Kind {
+            Single,
+            InlineSpread,
+            SizedSpread,
+            IterSpread
+        };
+        Kind kind = Kind::Single;
+        SourceLoc loc;
+        std::unique_ptr<HirExpr> expr;
+        TypeId spType = INVALID_TYPE_ID;
+        uint32_t inlineLen = 0;
+        bool isBuiltinArr = false;
+        OperatorMatch getOp;
+        OperatorMatch iterOp;
+        OperatorMatch hasNextOp;
+        OperatorMatch nextOp;
+    };
+    std::vector<PackedItem> items;
+    items.reserve(varargViews.size());
+    bool hasSizedSpread = false;
+    bool hasDynamicIterable = false;
+    uint64_t staticTotal = 0ULL;
+
+    for (const auto& av : varargViews) {
+        if (!av.isSpread) {
+            auto argHir = checkExpr(*av.value, elemType, false);
+            if (m_types.isValid(elemType) && m_types.isValid(argHir->type) && !m_types.isSubtype(argHir->type, elemType) && argHir->type != m_types.nothingType()) {
+                diagError(m_currentFile, av.loc, "element type mismatch: expected '" + m_types.nameOf(elemType) + "', got '" + m_types.nameOf(argHir->type) + "'");
+            }
+            PackedItem it;
+            it.kind = PackedItem::Kind::Single;
+            it.loc = av.loc;
+            it.expr = coerceExprToType(std::move(argHir), elemType, av.loc, nullptr);
+            items.push_back(std::move(it));
+            staticTotal += 1ULL;
+            continue;
+        }
+        auto spreadHir = checkExpr(*av.value, INVALID_TYPE_ID, false);
+        TypeId spType = spreadHir->type;
+        if (!m_types.isValid(spType)) {
+            continue;
+        }
+        const TypeInfo& spInfo = m_types.get(spType);
+        if (spInfo.kind == TypeKind::InlineArray) {
+            if (!m_types.isSubtype(spInfo.elemType, elemType)) {
+                diagError(m_currentFile, av.loc, "spread InlineArray element type mismatch: expected '" + m_types.nameOf(elemType) + "', got '" + m_types.nameOf(spInfo.elemType) + "'");
+                continue;
+            }
+            PackedItem it;
+            it.kind = PackedItem::Kind::InlineSpread;
+            it.loc = av.loc;
+            it.expr = std::move(spreadHir);
+            it.spType = spType;
+            it.inlineLen = spInfo.arrayLen;
+            items.push_back(std::move(it));
+            staticTotal += spInfo.arrayLen;
+            continue;
+        }
+        if (spInfo.kind == TypeKind::Class && spInfo.isBuiltinArray) {
+            TypeId arrElem = m_types.builtinArrayElemType(spType);
+            if (!m_types.isSubtype(arrElem, elemType)) {
+                diagError(m_currentFile, av.loc, "spread Array element type mismatch: expected '" + m_types.nameOf(elemType) + "', got '" + m_types.nameOf(arrElem) + "'");
+                continue;
+            }
+            PackedItem it;
+            it.kind = PackedItem::Kind::SizedSpread;
+            it.loc = av.loc;
+            it.expr = std::move(spreadHir);
+            it.spType = spType;
+            it.isBuiltinArr = true;
+            hasSizedSpread = true;
+            items.push_back(std::move(it));
+            continue;
+        }
+        bool isSliceSpread = (spInfo.kind == TypeKind::Struct && (spInfo.genericBaseName == "Slice" || spInfo.genericBaseName == "MutableSlice") && !spInfo.genericDisplayArgs.empty());
+        if ((m_types.isValid(listIfaceTid) && m_types.isSubtype(spType, listIfaceTid)) || isSliceSpread) {
+            if (isSliceSpread && !m_types.isSubtype(spInfo.genericDisplayArgs[0], elemType)) {
+                diagError(m_currentFile, av.loc, "spread " + spInfo.genericBaseName + " element type mismatch: expected '" + m_types.nameOf(elemType) + "', got '" + m_types.nameOf(spInfo.genericDisplayArgs[0]) + "'");
+                continue;
+            }
+            auto getOp = lookupOperatorMethod(spType, "get", {m_types.intType()}, false);
+            if (getOp.found) {
+                PackedItem it;
+                it.kind = PackedItem::Kind::SizedSpread;
+                it.loc = av.loc;
+                it.expr = std::move(spreadHir);
+                it.spType = spType;
+                it.getOp = std::move(getOp);
+                hasSizedSpread = true;
+                items.push_back(std::move(it));
+                continue;
+            }
+        }
+        auto iterOp = lookupOperatorMethod(spType, "iterator", {}, false);
+        if (iterOp.found && m_types.isValid(iterOp.returnType)) {
+            TypeId itType = iterOp.returnType;
+            auto hasNextOp = lookupOperatorMethod(itType, "hasNext", {}, false);
+            auto nextOp = lookupOperatorMethod(itType, "next", {}, true);
+            if (hasNextOp.found && hasNextOp.returnType == m_types.booleanType() && nextOp.found && m_types.isSubtype(nextOp.returnType, elemType)) {
+                PackedItem it;
+                it.kind = PackedItem::Kind::IterSpread;
+                it.loc = av.loc;
+                it.expr = std::move(spreadHir);
+                it.spType = spType;
+                it.iterOp = std::move(iterOp);
+                it.hasNextOp = std::move(hasNextOp);
+                it.nextOp = std::move(nextOp);
+                hasDynamicIterable = true;
+                items.push_back(std::move(it));
+                continue;
+            }
+        }
+        diagError(m_currentFile, av.loc, "spread operand of type '" + m_types.nameOf(spType) + "' is not an iterable or array of '" + m_types.nameOf(elemType) + "'");
+    }
 
     auto blk = std::make_unique<HirExpr>();
     blk->kind = HirExpr::Kind::Block;
     blk->loc = callLoc;
     blk->type = retType;
+
+    auto emitSizedGet = [&](const PackedItem& it, uint32_t spLocal, uint32_t idxLocal) -> std::unique_ptr<HirExpr> {
+        if (it.kind == PackedItem::Kind::InlineSpread) {
+            auto acc = std::make_unique<HirExpr>();
+            acc->kind = HirExpr::Kind::IndexAccess;
+            acc->loc = it.loc;
+            acc->type = m_types.get(it.spType).elemType;
+            acc->object = makeLocalRef(spLocal, it.spType, it.loc);
+            acc->indexExpr = makeLocalRef(idxLocal, m_types.intType(), it.loc);
+            return acc;
+        }
+        if (it.isBuiltinArr) {
+            TypeId physElem = m_types.get(it.spType).elemType;
+            TypeId logElem = m_types.builtinArrayElemType(it.spType);
+            auto acc = std::make_unique<HirExpr>();
+            acc->kind = HirExpr::Kind::RawArrayGet;
+            acc->loc = it.loc;
+            acc->type = physElem;
+            acc->object = makeLocalRef(spLocal, it.spType, it.loc);
+            acc->indexExpr = makeLocalRef(idxLocal, m_types.intType(), it.loc);
+            return wrapUncheckedRefCastIfNeeded(std::move(acc), logElem);
+        }
+        auto getCall = std::make_unique<HirExpr>();
+        getCall->loc = it.loc;
+        getCall->type = elemType;
+        if (it.getOp.isVirtual) {
+            getCall->kind = HirExpr::Kind::VirtualCall;
+            getCall->vcallIfaceHash = it.getOp.ifaceHash;
+            getCall->vcallSlotIdx = it.getOp.slotIdx;
+            getCall->object = makeLocalRef(spLocal, it.spType, it.loc);
+            getCall->callArgs.push_back(HirCallArgInit{0u, makeLocalRef(idxLocal, m_types.intType(), it.loc)});
+        } else {
+            getCall->kind = HirExpr::Kind::MethodCall;
+            getCall->symbolId = it.getOp.funcId;
+            getCall->object = makeLocalRef(spLocal, it.spType, it.loc);
+            getCall->callArgs.push_back(HirCallArgInit{1u, makeLocalRef(idxLocal, m_types.intType(), it.loc)});
+        }
+        return getCall;
+    };
+
+    auto emitSizedSize = [&](const PackedItem& it, uint32_t spLocal) -> std::unique_ptr<HirExpr> {
+        if (it.kind == PackedItem::Kind::InlineSpread) {
+            return makeIntLit(it.inlineLen, it.loc);
+        }
+        if (it.isBuiltinArr) {
+            auto rlen = std::make_unique<HirExpr>();
+            rlen->kind = HirExpr::Kind::RawArrayLen;
+            rlen->loc = it.loc;
+            rlen->type = m_types.intType();
+            rlen->object = makeLocalRef(spLocal, it.spType, it.loc);
+            return rlen;
+        }
+        return checkMemberAccessOnExpr(it.loc, "size", makeLocalRef(spLocal, it.spType, it.loc));
+    };
+
+    if (!hasDynamicIterable && !hasSizedSpread) {
+        // 静态定长快路径：仅 1 次紧凑 Array<T> 分配，零扩容、零迭代器开销
+        uint32_t arrLocal = allocLocalId();
+        blk->stmts.push_back(makeVarDecl(arrLocal, "__vararg_arr", arrTid, true, buildArrayAllocHir(arrTid, makeIntLit(staticTotal, callLoc), callLoc), callLoc));
+        uint64_t constOff = 0ULL;
+        for (auto& it : items) {
+            if (it.kind == PackedItem::Kind::Single) {
+                blk->stmts.push_back(makeArrayStoreStmt(arrLocal, makeIntLit(constOff, it.loc), std::move(it.expr), it.loc));
+                constOff += 1ULL;
+            } else {
+                uint32_t spLocal = allocLocalId();
+                blk->stmts.push_back(makeVarDecl(spLocal, "__sp_arr", it.spType, true, std::move(it.expr), it.loc));
+                uint32_t idxLocal = allocLocalId();
+                blk->stmts.push_back(makeVarDecl(idxLocal, "__sp_i", m_types.intType(), false, makeIntLit(0ULL, it.loc), it.loc));
+                auto cond = std::make_unique<HirExpr>();
+                cond->kind = HirExpr::Kind::Binary;
+                cond->loc = it.loc;
+                cond->binaryOp = HirBinaryOp::Lt;
+                cond->type = m_types.booleanType();
+                cond->lhs = makeLocalRef(idxLocal, m_types.intType(), it.loc);
+                cond->rhs = makeIntLit(it.inlineLen, it.loc);
+
+                auto loopBody = std::make_unique<HirExpr>();
+                loopBody->kind = HirExpr::Kind::Block;
+                loopBody->loc = it.loc;
+                loopBody->type = m_types.unitType();
+                auto dstIdx = (constOff == 0ULL) ? makeLocalRef(idxLocal, m_types.intType(), it.loc) : makeAddInt(makeIntLit(constOff, it.loc), makeLocalRef(idxLocal, m_types.intType(), it.loc), it.loc);
+                loopBody->stmts.push_back(makeArrayStoreStmt(arrLocal, std::move(dstIdx), emitSizedGet(it, spLocal, idxLocal), it.loc));
+
+                auto incSt = std::make_unique<HirStmt>();
+                incSt->kind = HirStmt::Kind::Assign;
+                incSt->loc = it.loc;
+                incSt->assignOp = AssignOp::Assign;
+                incSt->lvalue.rootKind = HirLValue::RootKind::Local;
+                incSt->lvalue.rootId = idxLocal;
+                incSt->lvalue.rootType = m_types.intType();
+                incSt->value = makeAddInt(makeLocalRef(idxLocal, m_types.intType(), it.loc), makeIntLit(1ULL, it.loc), it.loc);
+                loopBody->stmts.push_back(std::move(incSt));
+
+                auto wh = std::make_unique<HirStmt>();
+                wh->kind = HirStmt::Kind::While;
+                wh->loc = it.loc;
+                wh->loopId = nextLoopId();
+                wh->cond = std::move(cond);
+                wh->body = std::move(loopBody);
+                blk->stmts.push_back(std::move(wh));
+                constOff += it.inlineLen;
+            }
+        }
+        auto tailRef = makeLocalRef(arrLocal, arrTid, callLoc);
+        blk->tailExpr = wrapUncheckedRefCastIfNeeded(std::move(tailRef), retType);
+        return blk;
+    }
+
+    if (!hasDynamicIterable) {
+        // 全部展开源均为定长或 O(1) size 的切片/列表/数组：先左到右求值并统计精确总长度，再单次分配 Array<T>
+        struct EvalSlot {
+            uint32_t valLocal = INVALID_LIR_ID;
+            uint32_t sizeLocal = INVALID_LIR_ID;
+        };
+        std::vector<EvalSlot> slots(items.size());
+        uint32_t totalLocal = allocLocalId();
+        blk->stmts.push_back(makeVarDecl(totalLocal, "__vararg_n", m_types.intType(), false, makeIntLit(staticTotal, callLoc), callLoc));
+        for (size_t i = 0; i < items.size(); ++i) {
+            auto& it = items[i];
+            if (it.kind == PackedItem::Kind::Single) {
+                slots[i].valLocal = allocLocalId();
+                blk->stmts.push_back(makeVarDecl(slots[i].valLocal, "__va_elem", elemType, true, std::move(it.expr), it.loc));
+            } else if (it.kind == PackedItem::Kind::InlineSpread) {
+                slots[i].valLocal = allocLocalId();
+                blk->stmts.push_back(makeVarDecl(slots[i].valLocal, "__sp_arr", it.spType, true, std::move(it.expr), it.loc));
+            } else {
+                slots[i].valLocal = allocLocalId();
+                blk->stmts.push_back(makeVarDecl(slots[i].valLocal, "__sp_src", it.spType, true, std::move(it.expr), it.loc));
+                slots[i].sizeLocal = allocLocalId();
+                blk->stmts.push_back(makeVarDecl(slots[i].sizeLocal, "__sp_sz", m_types.intType(), true, emitSizedSize(it, slots[i].valLocal), it.loc));
+                auto addN = std::make_unique<HirStmt>();
+                addN->kind = HirStmt::Kind::Assign;
+                addN->loc = it.loc;
+                addN->assignOp = AssignOp::Assign;
+                addN->lvalue.rootKind = HirLValue::RootKind::Local;
+                addN->lvalue.rootId = totalLocal;
+                addN->lvalue.rootType = m_types.intType();
+                addN->value = makeAddInt(makeLocalRef(totalLocal, m_types.intType(), it.loc), makeLocalRef(slots[i].sizeLocal, m_types.intType(), it.loc), it.loc);
+                blk->stmts.push_back(std::move(addN));
+            }
+        }
+        uint32_t arrLocal = allocLocalId();
+        blk->stmts.push_back(makeVarDecl(arrLocal, "__vararg_arr", arrTid, true, buildArrayAllocHir(arrTid, makeLocalRef(totalLocal, m_types.intType(), callLoc), callLoc), callLoc));
+        uint32_t posLocal = allocLocalId();
+        blk->stmts.push_back(makeVarDecl(posLocal, "__vararg_pos", m_types.intType(), false, makeIntLit(0ULL, callLoc), callLoc));
+
+        for (size_t i = 0; i < items.size(); ++i) {
+            const auto& it = items[i];
+            if (it.kind == PackedItem::Kind::Single) {
+                blk->stmts.push_back(makeArrayStoreStmt(arrLocal, makeLocalRef(posLocal, m_types.intType(), it.loc), makeLocalRef(slots[i].valLocal, elemType, it.loc), it.loc));
+                auto incPos = std::make_unique<HirStmt>();
+                incPos->kind = HirStmt::Kind::Assign;
+                incPos->loc = it.loc;
+                incPos->assignOp = AssignOp::Assign;
+                incPos->lvalue.rootKind = HirLValue::RootKind::Local;
+                incPos->lvalue.rootId = posLocal;
+                incPos->lvalue.rootType = m_types.intType();
+                incPos->value = makeAddInt(makeLocalRef(posLocal, m_types.intType(), it.loc), makeIntLit(1ULL, it.loc), it.loc);
+                blk->stmts.push_back(std::move(incPos));
+            } else {
+                uint32_t idxLocal = allocLocalId();
+                blk->stmts.push_back(makeVarDecl(idxLocal, "__sp_i", m_types.intType(), false, makeIntLit(0ULL, it.loc), it.loc));
+                auto cond = std::make_unique<HirExpr>();
+                cond->kind = HirExpr::Kind::Binary;
+                cond->loc = it.loc;
+                cond->binaryOp = HirBinaryOp::Lt;
+                cond->type = m_types.booleanType();
+                cond->lhs = makeLocalRef(idxLocal, m_types.intType(), it.loc);
+                cond->rhs = (it.kind == PackedItem::Kind::InlineSpread) ? makeIntLit(it.inlineLen, it.loc) : makeLocalRef(slots[i].sizeLocal, m_types.intType(), it.loc);
+
+                auto loopBody = std::make_unique<HirExpr>();
+                loopBody->kind = HirExpr::Kind::Block;
+                loopBody->loc = it.loc;
+                loopBody->type = m_types.unitType();
+                loopBody->stmts.push_back(
+                    makeArrayStoreStmt(arrLocal, makeAddInt(makeLocalRef(posLocal, m_types.intType(), it.loc), makeLocalRef(idxLocal, m_types.intType(), it.loc), it.loc), emitSizedGet(it, slots[i].valLocal, idxLocal), it.loc));
+
+                auto incSt = std::make_unique<HirStmt>();
+                incSt->kind = HirStmt::Kind::Assign;
+                incSt->loc = it.loc;
+                incSt->assignOp = AssignOp::Assign;
+                incSt->lvalue.rootKind = HirLValue::RootKind::Local;
+                incSt->lvalue.rootId = idxLocal;
+                incSt->lvalue.rootType = m_types.intType();
+                incSt->value = makeAddInt(makeLocalRef(idxLocal, m_types.intType(), it.loc), makeIntLit(1ULL, it.loc), it.loc);
+                loopBody->stmts.push_back(std::move(incSt));
+
+                auto wh = std::make_unique<HirStmt>();
+                wh->kind = HirStmt::Kind::While;
+                wh->loc = it.loc;
+                wh->loopId = nextLoopId();
+                wh->cond = std::move(cond);
+                wh->body = std::move(loopBody);
+                blk->stmts.push_back(std::move(wh));
+
+                auto advPos = std::make_unique<HirStmt>();
+                advPos->kind = HirStmt::Kind::Assign;
+                advPos->loc = it.loc;
+                advPos->assignOp = AssignOp::Assign;
+                advPos->lvalue.rootKind = HirLValue::RootKind::Local;
+                advPos->lvalue.rootId = posLocal;
+                advPos->lvalue.rootType = m_types.intType();
+                auto addSz = (it.kind == PackedItem::Kind::InlineSpread) ? makeIntLit(it.inlineLen, it.loc) : makeLocalRef(slots[i].sizeLocal, m_types.intType(), it.loc);
+                advPos->value = makeAddInt(makeLocalRef(posLocal, m_types.intType(), it.loc), std::move(addSz), it.loc);
+                blk->stmts.push_back(std::move(advPos));
+            }
+        }
+        auto tailRef = makeLocalRef(arrLocal, arrTid, callLoc);
+        blk->tailExpr = wrapUncheckedRefCastIfNeeded(std::move(tailRef), retType);
+        return blk;
+    }
+
+    // 含未知长度的可迭代展开（如 Set / Range / 自定义 Iterator）：通过临时 ArrayList 收集再紧凑复制到 Array<T>
+    TypeId arrListTid = instantiateGenericType("ArrayList", {elemType}, callLoc, m_currentFile);
+    if (!m_types.isValid(arrListTid)) {
+        diagError(m_currentFile, callLoc, "vararg iterable spread requires standard library 'ArrayList<T>'");
+        return makeErr();
+    }
+    TypeId canonArrList = m_types.canonicalOf(arrListTid);
+    auto sit = m_structs.find(canonArrList);
+    if (sit == m_structs.end() || sit->second.primaryCtorFuncId == INVALID_LIR_ID) {
+        return makeErr();
+    }
+    uint32_t addFuncId = INVALID_LIR_ID;
+    if (auto addIt = sit->second.methodOverloads.find("add"); addIt != sit->second.methodOverloads.end()) {
+        for (uint32_t mid : addIt->second) {
+            if (m_funcSigs[mid].paramTypes.size() == 2u) {
+                addFuncId = mid;
+                break;
+            }
+        }
+    }
+    uint32_t getFuncId = INVALID_LIR_ID;
+    if (auto getIt = sit->second.methodOverloads.find("get"); getIt != sit->second.methodOverloads.end()) {
+        for (uint32_t mid : getIt->second) {
+            if (m_funcSigs[mid].paramTypes.size() == 2u) {
+                getFuncId = mid;
+                break;
+            }
+        }
+    }
+    uint32_t sizeGetterId = INVALID_LIR_ID;
+    if (auto spIt = sit->second.props.find("size"); spIt != sit->second.props.end()) {
+        sizeGetterId = spIt->second.getterFuncId;
+    }
+    if (addFuncId == INVALID_LIR_ID || getFuncId == INVALID_LIR_ID || sizeGetterId == INVALID_LIR_ID) {
+        return makeErr();
+    }
 
     uint32_t listLocalId = allocLocalId();
     auto ctorCall = std::make_unique<HirExpr>();
@@ -1536,7 +2028,6 @@ std::unique_ptr<HirExpr> TypeChecker::buildVarargListExpr(TypeId elemType, const
     ctorCall->loc = callLoc;
     ctorCall->symbolId = sit->second.primaryCtorFuncId;
     ctorCall->type = arrListTid;
-    // 若 ArrayList 主构造带默认参数（如 initialCapacity: Int = 8），补齐默认值
     const auto& ctorSig = m_funcSigs[sit->second.primaryCtorFuncId];
     for (size_t pi = 0; pi < ctorSig.paramTypes.size(); ++pi) {
         if (pi < ctorSig.paramDefaults.size() && ctorSig.paramDefaults[pi] != nullptr) {
@@ -1544,17 +2035,7 @@ std::unique_ptr<HirExpr> TypeChecker::buildVarargListExpr(TypeId elemType, const
             ctorCall->callArgs.push_back(HirCallArgInit{static_cast<uint32_t>(pi), std::move(defVal), true});
         }
     }
-
-    auto varDecl = std::make_unique<HirStmt>();
-    varDecl->kind = HirStmt::Kind::VarDecl;
-    varDecl->loc = callLoc;
-    varDecl->varId = listLocalId;
-    varDecl->varName = "__vararg_list";
-    varDecl->varType = arrListTid;
-    varDecl->isVal = true;
-    varDecl->value = std::move(ctorCall);
-    blk->stmts.push_back(std::move(varDecl));
-
+    blk->stmts.push_back(makeVarDecl(listLocalId, "__vararg_tmp", arrListTid, true, std::move(ctorCall), callLoc));
     const TypeId addParamType = m_funcSigs[addFuncId].paramTypes[1];
 
     auto makeAddStmt = [&](std::unique_ptr<HirExpr> elemVal, const SourceLoc& loc) {
@@ -1563,12 +2044,7 @@ std::unique_ptr<HirExpr> TypeChecker::buildVarargListExpr(TypeId elemType, const
         addCall->loc = loc;
         addCall->symbolId = addFuncId;
         addCall->type = m_funcSigs[addFuncId].returnType;
-        auto lref = std::make_unique<HirExpr>();
-        lref->kind = HirExpr::Kind::LocalRef;
-        lref->loc = loc;
-        lref->symbolId = listLocalId;
-        lref->type = arrListTid;
-        addCall->object = std::move(lref);
+        addCall->object = makeLocalRef(listLocalId, arrListTid, loc);
         elemVal = coerceExprToType(std::move(elemVal), addParamType, loc, nullptr);
         elemVal = wrapUncheckedRefCastIfNeeded(std::move(elemVal), addParamType);
         addCall->callArgs.push_back(HirCallArgInit{1u, std::move(elemVal)});
@@ -1576,418 +2052,187 @@ std::unique_ptr<HirExpr> TypeChecker::buildVarargListExpr(TypeId elemType, const
         st->kind = HirStmt::Kind::Expr;
         st->loc = loc;
         st->expr = std::move(addCall);
-        blk->stmts.push_back(std::move(st));
+        return st;
     };
 
-    for (const auto& av : varargViews) {
-        if (av.isSpread) {
-            auto spreadHir = checkExpr(*av.value, INVALID_TYPE_ID, false);
-            TypeId spType = spreadHir->type;
-            if (!m_types.isValid(spType)) {
-                continue;
+    for (auto& it : items) {
+        if (it.kind == PackedItem::Kind::Single) {
+            blk->stmts.push_back(makeAddStmt(std::move(it.expr), it.loc));
+        } else if (it.kind == PackedItem::Kind::IterSpread) {
+            TypeId itType = it.iterOp.returnType;
+            auto iterCall = std::make_unique<HirExpr>();
+            iterCall->loc = it.loc;
+            iterCall->type = itType;
+            if (it.iterOp.isVirtual) {
+                iterCall->kind = HirExpr::Kind::VirtualCall;
+                iterCall->vcallIfaceHash = it.iterOp.ifaceHash;
+                iterCall->vcallSlotIdx = it.iterOp.slotIdx;
+                iterCall->object = std::move(it.expr);
+            } else if (it.iterOp.isMemberExt) {
+                iterCall->kind = HirExpr::Kind::Call;
+                iterCall->symbolId = it.iterOp.funcId;
+                iterCall->callArgs.push_back(HirCallArgInit{0u, buildThisRefExpr(m_state.enclosingThisStack[it.iterOp.dispatchThisIdx], it.loc)});
+                iterCall->callArgs.push_back(HirCallArgInit{1u, std::move(it.expr)});
+            } else {
+                iterCall->kind = HirExpr::Kind::MethodCall;
+                iterCall->symbolId = it.iterOp.funcId;
+                iterCall->object = std::move(it.expr);
             }
-            const TypeInfo& spInfo = m_types.get(spType);
-            // 分支 1：InlineArray<U, N> 原生定长连续数组展开
-            if (spInfo.kind == TypeKind::InlineArray) {
-                if (m_types.isValid(elemType) && !m_types.isSubtype(spInfo.elemType, elemType)) {
-                    diagError(m_currentFile, av.loc, "spread InlineArray element type mismatch: expected '" + m_types.nameOf(elemType) + "', got '" + m_types.nameOf(spInfo.elemType) + "'");
-                    continue;
-                }
-                uint32_t spLocal = allocLocalId();
-                auto spDecl = std::make_unique<HirStmt>();
-                spDecl->kind = HirStmt::Kind::VarDecl;
-                spDecl->loc = av.loc;
-                spDecl->varId = spLocal;
-                spDecl->varName = "__spread_arr";
-                spDecl->varType = spType;
-                spDecl->isVal = true;
-                spDecl->value = std::move(spreadHir);
-                blk->stmts.push_back(std::move(spDecl));
+            uint32_t itLocal = allocLocalId();
+            blk->stmts.push_back(makeVarDecl(itLocal, "__spread_it", itType, !it.nextOp.isMutating, std::move(iterCall), it.loc));
 
-                uint32_t idxLocal = allocLocalId();
-                auto idxInit = std::make_unique<HirExpr>();
-                idxInit->kind = HirExpr::Kind::IntLit;
-                idxInit->loc = av.loc;
-                idxInit->type = m_types.intType();
-                idxInit->rawIntBits = 0;
-                auto idxDecl = std::make_unique<HirStmt>();
-                idxDecl->kind = HirStmt::Kind::VarDecl;
-                idxDecl->loc = av.loc;
-                idxDecl->varId = idxLocal;
-                idxDecl->varName = "__spread_i";
-                idxDecl->varType = m_types.intType();
-                idxDecl->isVal = false;
-                idxDecl->value = std::move(idxInit);
-                blk->stmts.push_back(std::move(idxDecl));
-
-                auto lenLit = std::make_unique<HirExpr>();
-                lenLit->kind = HirExpr::Kind::IntLit;
-                lenLit->loc = av.loc;
-                lenLit->type = m_types.intType();
-                lenLit->rawIntBits = spInfo.arrayLen;
-
-                auto cond = std::make_unique<HirExpr>();
-                cond->kind = HirExpr::Kind::Binary;
-                cond->loc = av.loc;
-                cond->binaryOp = HirBinaryOp::Lt;
-                cond->type = m_types.booleanType();
-                auto iRef1 = std::make_unique<HirExpr>();
-                iRef1->kind = HirExpr::Kind::LocalRef;
-                iRef1->loc = av.loc;
-                iRef1->symbolId = idxLocal;
-                iRef1->type = m_types.intType();
-                cond->lhs = std::move(iRef1);
-                cond->rhs = std::move(lenLit);
-
-                auto loopBody = std::make_unique<HirExpr>();
-                loopBody->kind = HirExpr::Kind::Block;
-                loopBody->loc = av.loc;
-                loopBody->type = m_types.unitType();
-
-                auto spRef2 = std::make_unique<HirExpr>();
-                spRef2->kind = HirExpr::Kind::LocalRef;
-                spRef2->loc = av.loc;
-                spRef2->symbolId = spLocal;
-                spRef2->type = spType;
-                auto iRef2 = std::make_unique<HirExpr>();
-                iRef2->kind = HirExpr::Kind::LocalRef;
-                iRef2->loc = av.loc;
-                iRef2->symbolId = idxLocal;
-                iRef2->type = m_types.intType();
-                auto arrGet = std::make_unique<HirExpr>();
-                arrGet->kind = HirExpr::Kind::IndexAccess;
-                arrGet->loc = av.loc;
-                arrGet->type = spInfo.elemType;
-                arrGet->object = std::move(spRef2);
-                arrGet->indexExpr = std::move(iRef2);
-
-                auto addCall = std::make_unique<HirExpr>();
-                addCall->kind = HirExpr::Kind::MethodCall;
-                addCall->loc = av.loc;
-                addCall->symbolId = addFuncId;
-                addCall->type = m_funcSigs[addFuncId].returnType;
-                auto lref = std::make_unique<HirExpr>();
-                lref->kind = HirExpr::Kind::LocalRef;
-                lref->loc = av.loc;
-                lref->symbolId = listLocalId;
-                lref->type = arrListTid;
-                addCall->object = std::move(lref);
-                auto coercedElem = coerceExprToType(std::move(arrGet), addParamType, av.loc, nullptr);
-                addCall->callArgs.push_back(HirCallArgInit{1u, wrapUncheckedRefCastIfNeeded(std::move(coercedElem), addParamType)});
-                auto addSt = std::make_unique<HirStmt>();
-                addSt->kind = HirStmt::Kind::Expr;
-                addSt->loc = av.loc;
-                addSt->expr = std::move(addCall);
-                loopBody->stmts.push_back(std::move(addSt));
-
-                auto incAssign = std::make_unique<HirStmt>();
-                incAssign->kind = HirStmt::Kind::Assign;
-                incAssign->loc = av.loc;
-                incAssign->assignOp = AssignOp::Assign;
-                incAssign->lvalue.rootKind = HirLValue::RootKind::Local;
-                incAssign->lvalue.rootId = idxLocal;
-                incAssign->lvalue.rootType = m_types.intType();
-                auto addOne = std::make_unique<HirExpr>();
-                addOne->kind = HirExpr::Kind::Binary;
-                addOne->loc = av.loc;
-                addOne->binaryOp = HirBinaryOp::Add;
-                addOne->type = m_types.intType();
-                auto iRef3 = std::make_unique<HirExpr>();
-                iRef3->kind = HirExpr::Kind::LocalRef;
-                iRef3->loc = av.loc;
-                iRef3->symbolId = idxLocal;
-                iRef3->type = m_types.intType();
-                auto oneLit = std::make_unique<HirExpr>();
-                oneLit->kind = HirExpr::Kind::IntLit;
-                oneLit->loc = av.loc;
-                oneLit->type = m_types.intType();
-                oneLit->rawIntBits = 1;
-                addOne->lhs = std::move(iRef3);
-                addOne->rhs = std::move(oneLit);
-                incAssign->value = std::move(addOne);
-                loopBody->stmts.push_back(std::move(incAssign));
-
-                auto whileSt = std::make_unique<HirStmt>();
-                whileSt->kind = HirStmt::Kind::While;
-                whileSt->loc = av.loc;
-                whileSt->loopId = nextLoopId();
-                whileSt->cond = std::move(cond);
-                whileSt->body = std::move(loopBody);
-                blk->stmts.push_back(std::move(whileSt));
-                continue;
+            auto cond = std::make_unique<HirExpr>();
+            cond->loc = it.loc;
+            cond->type = m_types.booleanType();
+            if (it.hasNextOp.isVirtual) {
+                cond->kind = HirExpr::Kind::VirtualCall;
+                cond->vcallIfaceHash = it.hasNextOp.ifaceHash;
+                cond->vcallSlotIdx = it.hasNextOp.slotIdx;
+                cond->object = makeLocalRef(itLocal, itType, it.loc);
+            } else {
+                cond->kind = HirExpr::Kind::MethodCall;
+                cond->symbolId = it.hasNextOp.funcId;
+                cond->object = makeLocalRef(itLocal, itType, it.loc);
             }
 
-            // 分支 2：List<T> 快速下标循环展开
-            if (m_types.isValid(retType) && m_types.isSubtype(spType, retType)) {
-                uint32_t spLocal = allocLocalId();
-                auto spDecl = std::make_unique<HirStmt>();
-                spDecl->kind = HirStmt::Kind::VarDecl;
-                spDecl->loc = av.loc;
-                spDecl->varId = spLocal;
-                spDecl->varName = "__spread_src";
-                spDecl->varType = spType;
-                spDecl->isVal = true;
-                spDecl->value = std::move(spreadHir);
-                blk->stmts.push_back(std::move(spDecl));
-
-                uint32_t idxLocal = allocLocalId();
-                auto idxInit = std::make_unique<HirExpr>();
-                idxInit->kind = HirExpr::Kind::IntLit;
-                idxInit->loc = av.loc;
-                idxInit->type = m_types.intType();
-                idxInit->rawIntBits = 0;
-                auto idxDecl = std::make_unique<HirStmt>();
-                idxDecl->kind = HirStmt::Kind::VarDecl;
-                idxDecl->loc = av.loc;
-                idxDecl->varId = idxLocal;
-                idxDecl->varName = "__spread_i";
-                idxDecl->varType = m_types.intType();
-                idxDecl->isVal = false;
-                idxDecl->value = std::move(idxInit);
-                blk->stmts.push_back(std::move(idxDecl));
-
-                auto spRefForSize = std::make_unique<HirExpr>();
-                spRefForSize->kind = HirExpr::Kind::LocalRef;
-                spRefForSize->loc = av.loc;
-                spRefForSize->symbolId = spLocal;
-                spRefForSize->type = spType;
-                auto sizeExpr = checkMemberAccessOnExpr(av.loc, "size", std::move(spRefForSize));
-
-                auto cond = std::make_unique<HirExpr>();
-                cond->kind = HirExpr::Kind::Binary;
-                cond->loc = av.loc;
-                cond->binaryOp = HirBinaryOp::Lt;
-                cond->type = m_types.booleanType();
-                auto iRef1 = std::make_unique<HirExpr>();
-                iRef1->kind = HirExpr::Kind::LocalRef;
-                iRef1->loc = av.loc;
-                iRef1->symbolId = idxLocal;
-                iRef1->type = m_types.intType();
-                cond->lhs = std::move(iRef1);
-                cond->rhs = std::move(sizeExpr);
-
-                auto loopBody = std::make_unique<HirExpr>();
-                loopBody->kind = HirExpr::Kind::Block;
-                loopBody->loc = av.loc;
-                loopBody->type = m_types.unitType();
-
-                auto getOp = lookupOperatorMethod(spType, "get", {m_types.intType()}, false);
-                if (getOp.found) {
-                    auto spRef2 = std::make_unique<HirExpr>();
-                    spRef2->kind = HirExpr::Kind::LocalRef;
-                    spRef2->loc = av.loc;
-                    spRef2->symbolId = spLocal;
-                    spRef2->type = spType;
-                    auto iRef2 = std::make_unique<HirExpr>();
-                    iRef2->kind = HirExpr::Kind::LocalRef;
-                    iRef2->loc = av.loc;
-                    iRef2->symbolId = idxLocal;
-                    iRef2->type = m_types.intType();
-                    auto getCall = std::make_unique<HirExpr>();
-                    getCall->loc = av.loc;
-                    getCall->type = elemType;
-                    if (getOp.isVirtual) {
-                        getCall->kind = HirExpr::Kind::VirtualCall;
-                        getCall->vcallIfaceHash = getOp.ifaceHash;
-                        getCall->vcallSlotIdx = getOp.slotIdx;
-                        getCall->object = std::move(spRef2);
-                        getCall->callArgs.push_back(HirCallArgInit{0u, std::move(iRef2)});
-                    } else {
-                        getCall->kind = HirExpr::Kind::MethodCall;
-                        getCall->symbolId = getOp.funcId;
-                        getCall->object = std::move(spRef2);
-                        getCall->callArgs.push_back(HirCallArgInit{1u, std::move(iRef2)});
-                    }
-                    auto addCall = std::make_unique<HirExpr>();
-                    addCall->kind = HirExpr::Kind::MethodCall;
-                    addCall->loc = av.loc;
-                    addCall->symbolId = addFuncId;
-                    addCall->type = m_funcSigs[addFuncId].returnType;
-                    auto lref = std::make_unique<HirExpr>();
-                    lref->kind = HirExpr::Kind::LocalRef;
-                    lref->loc = av.loc;
-                    lref->symbolId = listLocalId;
-                    lref->type = arrListTid;
-                    addCall->object = std::move(lref);
-                    auto wrappedElem = wrapUncheckedRefCastIfNeeded(std::move(getCall), addParamType);
-                    addCall->callArgs.push_back(HirCallArgInit{1u, std::move(wrappedElem)});
-                    auto addSt = std::make_unique<HirStmt>();
-                    addSt->kind = HirStmt::Kind::Expr;
-                    addSt->loc = av.loc;
-                    addSt->expr = std::move(addCall);
-                    loopBody->stmts.push_back(std::move(addSt));
-                }
-
-                auto incAssign = std::make_unique<HirStmt>();
-                incAssign->kind = HirStmt::Kind::Assign;
-                incAssign->loc = av.loc;
-                incAssign->assignOp = AssignOp::Assign;
-                incAssign->lvalue.rootKind = HirLValue::RootKind::Local;
-                incAssign->lvalue.rootId = idxLocal;
-                incAssign->lvalue.rootType = m_types.intType();
-                auto addOne = std::make_unique<HirExpr>();
-                addOne->kind = HirExpr::Kind::Binary;
-                addOne->loc = av.loc;
-                addOne->binaryOp = HirBinaryOp::Add;
-                addOne->type = m_types.intType();
-                auto iRef3 = std::make_unique<HirExpr>();
-                iRef3->kind = HirExpr::Kind::LocalRef;
-                iRef3->loc = av.loc;
-                iRef3->symbolId = idxLocal;
-                iRef3->type = m_types.intType();
-                auto oneLit = std::make_unique<HirExpr>();
-                oneLit->kind = HirExpr::Kind::IntLit;
-                oneLit->loc = av.loc;
-                oneLit->type = m_types.intType();
-                oneLit->rawIntBits = 1;
-                addOne->lhs = std::move(iRef3);
-                addOne->rhs = std::move(oneLit);
-                incAssign->value = std::move(addOne);
-                loopBody->stmts.push_back(std::move(incAssign));
-
-                auto whileSt = std::make_unique<HirStmt>();
-                whileSt->kind = HirStmt::Kind::While;
-                whileSt->loc = av.loc;
-                whileSt->loopId = nextLoopId();
-                whileSt->cond = std::move(cond);
-                whileSt->body = std::move(loopBody);
-                blk->stmts.push_back(std::move(whileSt));
-                continue;
-            }
-
-            // 分支 3：通用结构化可迭代对象（Set<T> / Range / 自定义 operator fun iterator/hasNext/next）
-            auto iterOp = lookupOperatorMethod(spType, "iterator", {}, false);
-            if (iterOp.found && m_types.isValid(iterOp.returnType)) {
-                TypeId itType = iterOp.returnType;
-                auto hasNextOp = lookupOperatorMethod(itType, "hasNext", {}, false);
-                auto nextOp = lookupOperatorMethod(itType, "next", {}, true);
-                if (hasNextOp.found && hasNextOp.returnType == m_types.booleanType() && nextOp.found && (!m_types.isValid(elemType) || m_types.isSubtype(nextOp.returnType, elemType))) {
-                    auto iterCall = std::make_unique<HirExpr>();
-                    iterCall->loc = av.loc;
-                    iterCall->type = itType;
-                    if (iterOp.isVirtual) {
-                        iterCall->kind = HirExpr::Kind::VirtualCall;
-                        iterCall->vcallIfaceHash = iterOp.ifaceHash;
-                        iterCall->vcallSlotIdx = iterOp.slotIdx;
-                        iterCall->object = std::move(spreadHir);
-                    } else if (iterOp.isMemberExt) {
-                        iterCall->kind = HirExpr::Kind::Call;
-                        iterCall->symbolId = iterOp.funcId;
-                        iterCall->callArgs.push_back(HirCallArgInit{0u, buildThisRefExpr(m_state.enclosingThisStack[iterOp.dispatchThisIdx], av.loc)});
-                        iterCall->callArgs.push_back(HirCallArgInit{1u, std::move(spreadHir)});
-                    } else {
-                        iterCall->kind = HirExpr::Kind::MethodCall;
-                        iterCall->symbolId = iterOp.funcId;
-                        iterCall->object = std::move(spreadHir);
-                    }
-
-                    uint32_t itLocal = allocLocalId();
-                    auto itDecl = std::make_unique<HirStmt>();
-                    itDecl->kind = HirStmt::Kind::VarDecl;
-                    itDecl->loc = av.loc;
-                    itDecl->varId = itLocal;
-                    itDecl->varName = "__spread_it";
-                    itDecl->varType = itType;
-                    itDecl->isVal = !nextOp.isMutating;
-                    itDecl->value = std::move(iterCall);
-                    blk->stmts.push_back(std::move(itDecl));
-
-                    auto makeItRef = [&]() {
-                        auto r = std::make_unique<HirExpr>();
-                        r->kind = HirExpr::Kind::LocalRef;
-                        r->loc = av.loc;
-                        r->symbolId = itLocal;
-                        r->type = itType;
-                        return r;
-                    };
-
-                    auto cond = std::make_unique<HirExpr>();
-                    cond->loc = av.loc;
-                    cond->type = m_types.booleanType();
-                    if (hasNextOp.isVirtual) {
-                        cond->kind = HirExpr::Kind::VirtualCall;
-                        cond->vcallIfaceHash = hasNextOp.ifaceHash;
-                        cond->vcallSlotIdx = hasNextOp.slotIdx;
-                        cond->object = makeItRef();
-                    } else {
-                        cond->kind = HirExpr::Kind::MethodCall;
-                        cond->symbolId = hasNextOp.funcId;
-                        cond->object = makeItRef();
-                    }
-
-                    auto nextCall = std::make_unique<HirExpr>();
-                    nextCall->loc = av.loc;
-                    nextCall->type = nextOp.returnType;
-                    if (nextOp.isVirtual) {
-                        nextCall->kind = HirExpr::Kind::VirtualCall;
-                        nextCall->vcallIfaceHash = nextOp.ifaceHash;
-                        nextCall->vcallSlotIdx = nextOp.slotIdx;
-                        nextCall->object = makeItRef();
-                    } else {
-                        nextCall->kind = HirExpr::Kind::MethodCall;
-                        nextCall->symbolId = nextOp.funcId;
-                        nextCall->object = makeItRef();
-                        if (nextOp.isMutating) {
-                            nextCall->isMutatingCall = true;
-                            nextCall->mutatingLValue.rootKind = HirLValue::RootKind::Local;
-                            nextCall->mutatingLValue.rootId = itLocal;
-                            nextCall->mutatingLValue.rootType = itType;
-                        }
-                    }
-
-                    auto loopBody = std::make_unique<HirExpr>();
-                    loopBody->kind = HirExpr::Kind::Block;
-                    loopBody->loc = av.loc;
-                    loopBody->type = m_types.unitType();
-
-                    auto addCall = std::make_unique<HirExpr>();
-                    addCall->kind = HirExpr::Kind::MethodCall;
-                    addCall->loc = av.loc;
-                    addCall->symbolId = addFuncId;
-                    addCall->type = m_funcSigs[addFuncId].returnType;
-                    auto lref = std::make_unique<HirExpr>();
-                    lref->kind = HirExpr::Kind::LocalRef;
-                    lref->loc = av.loc;
-                    lref->symbolId = listLocalId;
-                    lref->type = arrListTid;
-                    addCall->object = std::move(lref);
-                    auto coercedElem = coerceExprToType(std::move(nextCall), addParamType, av.loc, nullptr);
-                    addCall->callArgs.push_back(HirCallArgInit{1u, wrapUncheckedRefCastIfNeeded(std::move(coercedElem), addParamType)});
-                    auto addSt = std::make_unique<HirStmt>();
-                    addSt->kind = HirStmt::Kind::Expr;
-                    addSt->loc = av.loc;
-                    addSt->expr = std::move(addCall);
-                    loopBody->stmts.push_back(std::move(addSt));
-
-                    auto whileSt = std::make_unique<HirStmt>();
-                    whileSt->kind = HirStmt::Kind::While;
-                    whileSt->loc = av.loc;
-                    whileSt->loopId = nextLoopId();
-                    whileSt->cond = std::move(cond);
-                    whileSt->body = std::move(loopBody);
-                    blk->stmts.push_back(std::move(whileSt));
-                    continue;
+            auto nextCall = std::make_unique<HirExpr>();
+            nextCall->loc = it.loc;
+            nextCall->type = it.nextOp.returnType;
+            if (it.nextOp.isVirtual) {
+                nextCall->kind = HirExpr::Kind::VirtualCall;
+                nextCall->vcallIfaceHash = it.nextOp.ifaceHash;
+                nextCall->vcallSlotIdx = it.nextOp.slotIdx;
+                nextCall->object = makeLocalRef(itLocal, itType, it.loc);
+            } else {
+                nextCall->kind = HirExpr::Kind::MethodCall;
+                nextCall->symbolId = it.nextOp.funcId;
+                nextCall->object = makeLocalRef(itLocal, itType, it.loc);
+                if (it.nextOp.isMutating) {
+                    nextCall->isMutatingCall = true;
+                    nextCall->mutatingLValue.rootKind = HirLValue::RootKind::Local;
+                    nextCall->mutatingLValue.rootId = itLocal;
+                    nextCall->mutatingLValue.rootType = itType;
                 }
             }
 
-            diagError(m_currentFile, av.loc, "spread operand of type '" + m_types.nameOf(spType) + "' is not an iterable or InlineArray of '" + m_types.nameOf(elemType) + "'");
-            continue;
+            auto loopBody = std::make_unique<HirExpr>();
+            loopBody->kind = HirExpr::Kind::Block;
+            loopBody->loc = it.loc;
+            loopBody->type = m_types.unitType();
+            loopBody->stmts.push_back(makeAddStmt(std::move(nextCall), it.loc));
+
+            auto wh = std::make_unique<HirStmt>();
+            wh->kind = HirStmt::Kind::While;
+            wh->loc = it.loc;
+            wh->loopId = nextLoopId();
+            wh->cond = std::move(cond);
+            wh->body = std::move(loopBody);
+            blk->stmts.push_back(std::move(wh));
         } else {
-            auto argHir = checkExpr(*av.value, elemType, false);
-            if (m_types.isValid(elemType) && m_types.isValid(argHir->type) && !m_types.isSubtype(argHir->type, elemType) && argHir->type != m_types.nothingType()) {
-                diagError(m_currentFile, av.loc, "vararg element type mismatch: expected '" + m_types.nameOf(elemType) + "', got '" + m_types.nameOf(argHir->type) + "'");
-            }
-            makeAddStmt(std::move(argHir), av.loc);
+            uint32_t spLocal = allocLocalId();
+            blk->stmts.push_back(makeVarDecl(spLocal, "__sp_src", it.spType, true, std::move(it.expr), it.loc));
+            uint32_t szLocal = allocLocalId();
+            blk->stmts.push_back(makeVarDecl(szLocal, "__sp_sz", m_types.intType(), true, emitSizedSize(it, spLocal), it.loc));
+            uint32_t idxLocal = allocLocalId();
+            blk->stmts.push_back(makeVarDecl(idxLocal, "__sp_i", m_types.intType(), false, makeIntLit(0ULL, it.loc), it.loc));
+
+            auto cond = std::make_unique<HirExpr>();
+            cond->kind = HirExpr::Kind::Binary;
+            cond->loc = it.loc;
+            cond->binaryOp = HirBinaryOp::Lt;
+            cond->type = m_types.booleanType();
+            cond->lhs = makeLocalRef(idxLocal, m_types.intType(), it.loc);
+            cond->rhs = makeLocalRef(szLocal, m_types.intType(), it.loc);
+
+            auto loopBody = std::make_unique<HirExpr>();
+            loopBody->kind = HirExpr::Kind::Block;
+            loopBody->loc = it.loc;
+            loopBody->type = m_types.unitType();
+            loopBody->stmts.push_back(makeAddStmt(emitSizedGet(it, spLocal, idxLocal), it.loc));
+
+            auto incSt = std::make_unique<HirStmt>();
+            incSt->kind = HirStmt::Kind::Assign;
+            incSt->loc = it.loc;
+            incSt->assignOp = AssignOp::Assign;
+            incSt->lvalue.rootKind = HirLValue::RootKind::Local;
+            incSt->lvalue.rootId = idxLocal;
+            incSt->lvalue.rootType = m_types.intType();
+            incSt->value = makeAddInt(makeLocalRef(idxLocal, m_types.intType(), it.loc), makeIntLit(1ULL, it.loc), it.loc);
+            loopBody->stmts.push_back(std::move(incSt));
+
+            auto wh = std::make_unique<HirStmt>();
+            wh->kind = HirStmt::Kind::While;
+            wh->loc = it.loc;
+            wh->loopId = nextLoopId();
+            wh->cond = std::move(cond);
+            wh->body = std::move(loopBody);
+            blk->stmts.push_back(std::move(wh));
         }
     }
 
-    auto tailRef = std::make_unique<HirExpr>();
-    tailRef->kind = HirExpr::Kind::LocalRef;
-    tailRef->loc = callLoc;
-    tailRef->symbolId = listLocalId;
-    tailRef->type = arrListTid;
+    auto sizeCall = std::make_unique<HirExpr>();
+    sizeCall->kind = HirExpr::Kind::PropGetCall;
+    sizeCall->loc = callLoc;
+    sizeCall->symbolId = sizeGetterId;
+    sizeCall->type = m_types.intType();
+    sizeCall->object = makeLocalRef(listLocalId, arrListTid, callLoc);
+    uint32_t finalLenLocal = allocLocalId();
+    blk->stmts.push_back(makeVarDecl(finalLenLocal, "__va_len", m_types.intType(), true, std::move(sizeCall), callLoc));
+
+    uint32_t outArrLocal = allocLocalId();
+    blk->stmts.push_back(makeVarDecl(outArrLocal, "__vararg_arr", arrTid, true, buildArrayAllocHir(arrTid, makeLocalRef(finalLenLocal, m_types.intType(), callLoc), callLoc), callLoc));
+
+    uint32_t cIdxLocal = allocLocalId();
+    blk->stmts.push_back(makeVarDecl(cIdxLocal, "__va_ci", m_types.intType(), false, makeIntLit(0ULL, callLoc), callLoc));
+
+    auto cCond = std::make_unique<HirExpr>();
+    cCond->kind = HirExpr::Kind::Binary;
+    cCond->loc = callLoc;
+    cCond->binaryOp = HirBinaryOp::Lt;
+    cCond->type = m_types.booleanType();
+    cCond->lhs = makeLocalRef(cIdxLocal, m_types.intType(), callLoc);
+    cCond->rhs = makeLocalRef(finalLenLocal, m_types.intType(), callLoc);
+
+    auto copyBody = std::make_unique<HirExpr>();
+    copyBody->kind = HirExpr::Kind::Block;
+    copyBody->loc = callLoc;
+    copyBody->type = m_types.unitType();
+
+    auto listGet = std::make_unique<HirExpr>();
+    listGet->kind = HirExpr::Kind::MethodCall;
+    listGet->loc = callLoc;
+    listGet->symbolId = getFuncId;
+    listGet->type = m_funcSigs[getFuncId].returnType;
+    listGet->object = makeLocalRef(listLocalId, arrListTid, callLoc);
+    listGet->callArgs.push_back(HirCallArgInit{1u, makeLocalRef(cIdxLocal, m_types.intType(), callLoc)});
+    auto castedGet = wrapUncheckedRefCastIfNeeded(std::move(listGet), elemType);
+    copyBody->stmts.push_back(makeArrayStoreStmt(outArrLocal, makeLocalRef(cIdxLocal, m_types.intType(), callLoc), std::move(castedGet), callLoc));
+
+    auto incC = std::make_unique<HirStmt>();
+    incC->kind = HirStmt::Kind::Assign;
+    incC->loc = callLoc;
+    incC->assignOp = AssignOp::Assign;
+    incC->lvalue.rootKind = HirLValue::RootKind::Local;
+    incC->lvalue.rootId = cIdxLocal;
+    incC->lvalue.rootType = m_types.intType();
+    incC->value = makeAddInt(makeLocalRef(cIdxLocal, m_types.intType(), callLoc), makeIntLit(1ULL, callLoc), callLoc);
+    copyBody->stmts.push_back(std::move(incC));
+
+    auto copyWhile = std::make_unique<HirStmt>();
+    copyWhile->kind = HirStmt::Kind::While;
+    copyWhile->loc = callLoc;
+    copyWhile->loopId = nextLoopId();
+    copyWhile->cond = std::move(cCond);
+    copyWhile->body = std::move(copyBody);
+    blk->stmts.push_back(std::move(copyWhile));
+
+    auto tailRef = makeLocalRef(outArrLocal, arrTid, callLoc);
     blk->tailExpr = wrapUncheckedRefCastIfNeeded(std::move(tailRef), retType);
     return blk;
+}
+
+std::unique_ptr<HirExpr> TypeChecker::buildVarargListExpr(TypeId elemType, const std::vector<AstCallArgView>& varargViews, const SourceLoc& callLoc) {
+    return buildCompactArrayFromElems(elemType, varargViews, false, callLoc);
 }
 
 } // namespace yk

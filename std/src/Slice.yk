@@ -1,0 +1,576 @@
+namespace std
+
+@PublishedApi
+internal class SliceIterator<T>(private val buffer: Array<T>, private val startIndex: Int, private val count: Int) : Iterator<T> {
+    private var idx: Int = 0
+
+    public override operator fun hasNext(): Boolean = idx < count
+
+    public override operator fun next(): T {
+        if (idx >= count) {
+            panic("iterator has no more elements")
+        }
+        val item = buffer[startIndex + idx]
+        idx++
+        return item
+    }
+}
+
+// 16 字节零拷贝只读切片视图
+public struct Slice<T>(private val buffer: Array<T>, private val startIndex: Int, private val len: Int) : List<T> {
+    init {
+        if (startIndex < 0 || len < 0 || startIndex > buffer.size - len) {
+            panic("Slice range out of bounds")
+        }
+    }
+
+    public override val size: Int
+        get() = len
+
+    @PublishedApi
+    internal fun _rawBuffer(): Array<T> = buffer
+
+    @PublishedApi
+    internal fun _rawOffset(): Int = startIndex
+
+    public override fun isEmpty(): Boolean = len == 0
+
+    public override operator fun get(index: Int): T {
+        if (index < 0 || index >= len) {
+            panic("Slice index out of bounds")
+        }
+        return buffer[startIndex + index]
+    }
+
+    public override fun indexOf(element: T): Int {
+        var i = 0
+        while (i < len) {
+            if (buffer[startIndex + i] == element) {
+                return i
+            }
+            i++
+        }
+        return -1
+    }
+
+    public override operator fun contains(element: T): Boolean = indexOf(element) >= 0
+
+    public override operator fun iterator(): Iterator<T> = SliceIterator<T>(buffer, startIndex, len)
+
+    public fun slice(startIndex: Int = 0, size: Int = this.size - startIndex): Slice<T> {
+        if (startIndex < 0 || size < 0 || startIndex > this.len - size) {
+            panic("Slice range out of bounds")
+        }
+        return Slice<T>(buffer, this.startIndex + startIndex, size)
+    }
+
+    public fun asSlice(): Slice<T> = this
+
+    public fun copyInto(destination: Array<T>, destinationOffset: Int = 0, startIndex: Int = 0, count: Int = this.size - startIndex): Array<T> {
+        if (startIndex < 0 || count < 0 || startIndex > this.len - count) {
+            panic("Slice.copyInto range out of bounds")
+        }
+        rawArrayCopy(rawAsRawArray(destination), destinationOffset, rawAsRawArray(buffer), this.startIndex + startIndex, count)
+        return destination
+    }
+
+    public fun copyInto(destination: MutableSlice<T>, destinationOffset: Int = 0, startIndex: Int = 0, count: Int = this.size - startIndex): MutableSlice<T> {
+        if (startIndex < 0 || count < 0 || startIndex > this.len - count || destinationOffset < 0 || destinationOffset > destination.size - count) {
+            panic("Slice.copyInto range out of bounds")
+        }
+        rawArrayCopy(rawAsRawArray(destination._rawBuffer()), destination._rawOffset() + destinationOffset, rawAsRawArray(buffer), this.startIndex + startIndex, count)
+        return destination
+    }
+
+    public fun toArray(): Array<T> {
+        if (len == 0) {
+            return emptyArray<T>()
+        }
+        val out = rawAllocArray<T>(len)
+        rawArrayCopy(rawAsRawArray(out), 0, rawAsRawArray(buffer), startIndex, len)
+        return out
+    }
+
+    public fun toList(): List<T> = toArray()
+
+    public fun equals(other: Slice<T>): Boolean {
+        if (this.len != other.len) {
+            return false
+        }
+        if (this.buffer === other.buffer && this.startIndex == other.startIndex) {
+            return true
+        }
+        var i = 0
+        while (i < len) {
+            if (buffer[startIndex + i] != other.buffer[other.startIndex + i]) {
+                return false
+            }
+            i++
+        }
+        return true
+    }
+
+    public fun hashCode(): Int {
+        var h = 1
+        var i = 0
+        while (i < len) {
+            h = 31 * h + buffer[startIndex + i].hashCode()
+            i++
+        }
+        return h
+    }
+
+    public fun toString(): String {
+        val sb = ByteStringBuilder()
+        sb.append("[")
+        var i = 0
+        while (i < len) {
+            if (i > 0) {
+                sb.append(", ")
+            }
+            sb.append("${buffer[startIndex + i]}")
+            i++
+        }
+        sb.append("]")
+        return sb.toString()
+    }
+}
+
+// 16 字节零拷贝读写切片视图（set/fill 不修改自身结构体字段，不标 mutating，使 val 切片也可原地改元素）
+public struct MutableSlice<T>(private val buffer: Array<T>, private val startIndex: Int, private val len: Int) : List<T> {
+    init {
+        if (startIndex < 0 || len < 0 || startIndex > buffer.size - len) {
+            panic("MutableSlice range out of bounds")
+        }
+    }
+
+    public override val size: Int
+        get() = len
+
+    @PublishedApi
+    internal fun _rawBuffer(): Array<T> = buffer
+
+    @PublishedApi
+    internal fun _rawOffset(): Int = startIndex
+
+    public override fun isEmpty(): Boolean = len == 0
+
+    public override operator fun get(index: Int): T {
+        if (index < 0 || index >= len) {
+            panic("MutableSlice index out of bounds")
+        }
+        return buffer[startIndex + index]
+    }
+
+    public operator fun set(index: Int, value: T) {
+        if (index < 0 || index >= len) {
+            panic("MutableSlice index out of bounds")
+        }
+        buffer[startIndex + index] = value
+    }
+
+    public override fun indexOf(element: T): Int {
+        var i = 0
+        while (i < len) {
+            if (buffer[startIndex + i] == element) {
+                return i
+            }
+            i++
+        }
+        return -1
+    }
+
+    public override operator fun contains(element: T): Boolean = indexOf(element) >= 0
+
+    public override operator fun iterator(): Iterator<T> = SliceIterator<T>(buffer, startIndex, len)
+
+    public fun asSlice(startIndex: Int = 0, size: Int = this.size - startIndex): Slice<T> {
+        if (startIndex < 0 || size < 0 || startIndex > this.len - size) {
+            panic("MutableSlice range out of bounds")
+        }
+        return Slice<T>(buffer, this.startIndex + startIndex, size)
+    }
+
+    public fun slice(startIndex: Int = 0, size: Int = this.size - startIndex): MutableSlice<T> {
+        if (startIndex < 0 || size < 0 || startIndex > this.len - size) {
+            panic("MutableSlice range out of bounds")
+        }
+        return MutableSlice<T>(buffer, this.startIndex + startIndex, size)
+    }
+
+    public fun asMutableSlice(startIndex: Int = 0, size: Int = this.size - startIndex): MutableSlice<T> = slice(startIndex, size)
+
+    public fun mutableSlice(startIndex: Int = 0, size: Int = this.size - startIndex): MutableSlice<T> = slice(startIndex, size)
+
+    public fun copyInto(destination: Array<T>, destinationOffset: Int = 0, startIndex: Int = 0, count: Int = this.size - startIndex): Array<T> {
+        if (startIndex < 0 || count < 0 || startIndex > this.len - count) {
+            panic("MutableSlice.copyInto range out of bounds")
+        }
+        rawArrayCopy(rawAsRawArray(destination), destinationOffset, rawAsRawArray(buffer), this.startIndex + startIndex, count)
+        return destination
+    }
+
+    public fun copyInto(destination: MutableSlice<T>, destinationOffset: Int = 0, startIndex: Int = 0, count: Int = this.size - startIndex): MutableSlice<T> {
+        if (startIndex < 0 || count < 0 || startIndex > this.len - count || destinationOffset < 0 || destinationOffset > destination.size - count) {
+            panic("MutableSlice.copyInto range out of bounds")
+        }
+        rawArrayCopy(rawAsRawArray(destination._rawBuffer()), destination._rawOffset() + destinationOffset, rawAsRawArray(buffer), this.startIndex + startIndex, count)
+        return destination
+    }
+
+    public fun fill(element: T, startIndex: Int = 0, count: Int = this.size - startIndex) {
+        if (startIndex < 0 || count < 0 || startIndex > this.len - count) {
+            panic("MutableSlice.fill range out of bounds")
+        }
+        var i = 0
+        while (i < count) {
+            buffer[this.startIndex + startIndex + i] = element
+            i++
+        }
+    }
+
+    public fun reverse() {
+        var lo = startIndex
+        var hi = startIndex + len - 1
+        while (lo < hi) {
+            val tmp = buffer[lo]
+            buffer[lo] = buffer[hi]
+            buffer[hi] = tmp
+            lo++
+            hi--
+        }
+    }
+
+    public fun toArray(): Array<T> {
+        if (len == 0) {
+            return emptyArray<T>()
+        }
+        val out = rawAllocArray<T>(len)
+        rawArrayCopy(rawAsRawArray(out), 0, rawAsRawArray(buffer), startIndex, len)
+        return out
+    }
+
+    public fun toList(): List<T> = toArray()
+
+    public fun equals(other: MutableSlice<T>): Boolean {
+        if (this.len != other.len) {
+            return false
+        }
+        if (this.buffer === other.buffer && this.startIndex == other.startIndex) {
+            return true
+        }
+        var i = 0
+        while (i < len) {
+            if (buffer[startIndex + i] != other.buffer[other.startIndex + i]) {
+                return false
+            }
+            i++
+        }
+        return true
+    }
+
+    public fun hashCode(): Int {
+        var h = 1
+        var i = 0
+        while (i < len) {
+            h = 31 * h + buffer[startIndex + i].hashCode()
+            i++
+        }
+        return h
+    }
+
+    public fun toString(): String {
+        val sb = ByteStringBuilder()
+        sb.append("[")
+        var i = 0
+        while (i < len) {
+            if (i > 0) {
+                sb.append(", ")
+            }
+            sb.append("${buffer[startIndex + i]}")
+            i++
+        }
+        sb.append("]")
+        return sb.toString()
+    }
+}
+
+// Slice<T> 高阶 inline 扩展与常用集合辅助（值类型零装箱直访底层缓冲）
+public inline fun <T> Slice<T>.forEach(action: (T) -> Unit) {
+    val buf = this._rawBuffer()
+    val base = this._rawOffset()
+    val n = this.size
+    var i = 0
+    while (i < n) {
+        action(buf[base + i])
+        i++
+    }
+}
+
+public inline fun <T, R> Slice<T>.map(transform: (T) -> R): List<R> {
+    val out = ArrayList<R>(this.size)
+    val buf = this._rawBuffer()
+    val base = this._rawOffset()
+    val n = this.size
+    var i = 0
+    while (i < n) {
+        out.add(transform(buf[base + i]))
+        i++
+    }
+    return out
+}
+
+public inline fun <T> Slice<T>.filter(predicate: (T) -> Boolean): List<T> {
+    val out = ArrayList<T>(this.size)
+    val buf = this._rawBuffer()
+    val base = this._rawOffset()
+    val n = this.size
+    var i = 0
+    while (i < n) {
+        val elem = buf[base + i]
+        if (predicate(elem)) {
+            out.add(elem)
+        }
+        i++
+    }
+    return out
+}
+
+public inline fun <T> Slice<T>.any(predicate: (T) -> Boolean): Boolean {
+    val buf = this._rawBuffer()
+    val base = this._rawOffset()
+    val n = this.size
+    var i = 0
+    while (i < n) {
+        if (predicate(buf[base + i])) {
+            return true
+        }
+        i++
+    }
+    return false
+}
+
+public inline fun <T> Slice<T>.all(predicate: (T) -> Boolean): Boolean {
+    val buf = this._rawBuffer()
+    val base = this._rawOffset()
+    val n = this.size
+    var i = 0
+    while (i < n) {
+        if (!predicate(buf[base + i])) {
+            return false
+        }
+        i++
+    }
+    return true
+}
+
+public inline fun <T, R> Slice<T>.fold(initial: R, operation: (R, T) -> R): R {
+    var acc = initial
+    val buf = this._rawBuffer()
+    val base = this._rawOffset()
+    val n = this.size
+    var i = 0
+    while (i < n) {
+        acc = operation(acc, buf[base + i])
+        i++
+    }
+    return acc
+}
+
+public fun <T> Slice<T>.first(): T {
+    if (this.isEmpty()) {
+        panic("Slice is empty")
+    }
+    return this[0]
+}
+
+public fun <T> Slice<T>.firstOrNull(): T? = if (this.isEmpty()) null else this[0]
+
+public fun <T> Slice<T>.last(): T {
+    if (this.isEmpty()) {
+        panic("Slice is empty")
+    }
+    return this[this.size - 1]
+}
+
+public fun <T> Slice<T>.lastOrNull(): T? = if (this.isEmpty()) null else this[this.size - 1]
+
+public fun <T> Slice<T>.joinToString(separator: String = ", "): String {
+    val sb = ByteStringBuilder()
+    var i = 0
+    val n = this.size
+    while (i < n) {
+        if (i > 0) {
+            sb.append(separator)
+        }
+        sb.append("${this[i]}")
+        i++
+    }
+    return sb.toString()
+}
+
+public fun <T> Slice<T>.contentEquals(other: List<T>): Boolean {
+    val n = this.size
+    if (n != other.size) {
+        return false
+    }
+    var i = 0
+    while (i < n) {
+        if (this[i] != other[i]) {
+            return false
+        }
+        i++
+    }
+    return true
+}
+
+public fun <T> Slice<T>.contentEquals(other: Slice<T>): Boolean = this.equals(other)
+
+public fun <T> Slice<T>.contentEquals(other: MutableSlice<T>): Boolean {
+    val n = this.size
+    if (n != other.size) {
+        return false
+    }
+    var i = 0
+    while (i < n) {
+        if (this[i] != other[i]) {
+            return false
+        }
+        i++
+    }
+    return true
+}
+
+public fun <T> Slice<T>.toMutableList(): ArrayList<T> {
+    val out = ArrayList<T>(this.size)
+    out.addAll(this)
+    return out
+}
+
+// MutableSlice<T> 高阶 inline 扩展与排序
+public inline fun <T> MutableSlice<T>.forEach(action: (T) -> Unit) {
+    this.asSlice().forEach(action)
+}
+
+public inline fun <T, R> MutableSlice<T>.map(transform: (T) -> R): List<R> = this.asSlice().map(transform)
+
+public inline fun <T> MutableSlice<T>.filter(predicate: (T) -> Boolean): List<T> = this.asSlice().filter(predicate)
+
+public inline fun <T> MutableSlice<T>.any(predicate: (T) -> Boolean): Boolean = this.asSlice().any(predicate)
+
+public inline fun <T> MutableSlice<T>.all(predicate: (T) -> Boolean): Boolean = this.asSlice().all(predicate)
+
+public inline fun <T, R> MutableSlice<T>.fold(initial: R, operation: (R, T) -> R): R = this.asSlice().fold(initial, operation)
+
+public fun <T> MutableSlice<T>.first(): T = this.asSlice().first()
+
+public fun <T> MutableSlice<T>.firstOrNull(): T? = this.asSlice().firstOrNull()
+
+public fun <T> MutableSlice<T>.last(): T = this.asSlice().last()
+
+public fun <T> MutableSlice<T>.lastOrNull(): T? = this.asSlice().lastOrNull()
+
+public fun <T> MutableSlice<T>.joinToString(separator: String = ", "): String = this.asSlice().joinToString(separator)
+
+public fun <T> MutableSlice<T>.contentEquals(other: List<T>): Boolean = this.asSlice().contentEquals(other)
+
+public fun <T> MutableSlice<T>.contentEquals(other: Slice<T>): Boolean = this.asSlice().contentEquals(other)
+
+public fun <T> MutableSlice<T>.contentEquals(other: MutableSlice<T>): Boolean = this.equals(other)
+
+public fun <T> MutableSlice<T>.toMutableList(): ArrayList<T> {
+    val out = ArrayList<T>(this.size)
+    out.addAll(this)
+    return out
+}
+
+public fun <T : Comparable<T>> MutableSlice<T>.sort() {
+    _sortComparableRange(this._rawBuffer(), this._rawOffset(), this._rawOffset() + this.size)
+}
+
+public inline fun <T> MutableSlice<T>.sortWith(comparator: (T, T) -> Int) {
+    val n = this.size
+    if (n <= 1) {
+        return
+    }
+    val buf = this._rawBuffer()
+    val start = this._rawOffset()
+    var lo = start
+    var hi = start + n - 1
+    var loStack = InlineArray<Int, 64>()
+    var hiStack = InlineArray<Int, 64>()
+    var sp = 0
+    while (true) {
+        while (lo < hi) {
+            if (hi - lo < 16) {
+                var idx = lo + 1
+                while (idx <= hi) {
+                    val key = buf[idx]
+                    var k = idx - 1
+                    while (k >= lo && comparator(buf[k], key) > 0) {
+                        buf[k + 1] = buf[k]
+                        k--
+                    }
+                    buf[k + 1] = key
+                    idx++
+                }
+                break
+            }
+            val mid = lo + ((hi - lo) ushr 1)
+            if (comparator(buf[lo], buf[mid]) > 0) {
+                val t = buf[lo]
+                buf[lo] = buf[mid]
+                buf[mid] = t
+            }
+            if (comparator(buf[lo], buf[hi]) > 0) {
+                val t = buf[lo]
+                buf[lo] = buf[hi]
+                buf[hi] = t
+            }
+            if (comparator(buf[mid], buf[hi]) > 0) {
+                val t = buf[mid]
+                buf[mid] = buf[hi]
+                buf[hi] = t
+            }
+            val pivot = buf[mid]
+            var i = lo
+            var j = hi
+            while (i <= j) {
+                while (comparator(buf[i], pivot) < 0) {
+                    i++
+                }
+                while (comparator(buf[j], pivot) > 0) {
+                    j--
+                }
+                if (i <= j) {
+                    val t = buf[i]
+                    buf[i] = buf[j]
+                    buf[j] = t
+                    i++
+                    j--
+                }
+            }
+            if (j - lo < hi - i) {
+                if (i < hi) {
+                    loStack[sp] = i
+                    hiStack[sp] = hi
+                    sp++
+                }
+                hi = j
+            } else {
+                if (lo < j) {
+                    loStack[sp] = lo
+                    hiStack[sp] = j
+                    sp++
+                }
+                lo = i
+            }
+        }
+        if (sp == 0) {
+            break
+        }
+        sp--
+        lo = loStack[sp]
+        hi = hiStack[sp]
+    }
+}

@@ -1,0 +1,304 @@
+namespace std
+
+// 字节缓冲 Array<UByte> / Slice<UByte> / MutableSlice<UByte> 大小端整数与 IEEE 位保真浮点读写
+
+@PublishedApi
+internal fun _checkByteRange(size: Int, offset: Int, byteCount: Int, opName: String) {
+    if (offset < 0 || offset > size - byteCount) {
+        panic("$opName offset out of bounds")
+    }
+}
+
+public fun Array<UByte>.readUInt16LE(offset: Int): UShort {
+    _checkByteRange(this.size, offset, 2, "readUInt16LE")
+    val b0 = this[offset].toUInt()
+    val b1 = this[offset + 1].toUInt()
+    return (b0 or (b1 shl 8)).toUShort()
+}
+
+public fun Array<UByte>.readUInt16BE(offset: Int): UShort {
+    _checkByteRange(this.size, offset, 2, "readUInt16BE")
+    val b0 = this[offset].toUInt()
+    val b1 = this[offset + 1].toUInt()
+    return ((b0 shl 8) or b1).toUShort()
+}
+
+public fun Array<UByte>.readInt16LE(offset: Int): Short = this.readUInt16LE(offset).toShort()
+
+public fun Array<UByte>.readInt16BE(offset: Int): Short = this.readUInt16BE(offset).toShort()
+
+public fun Array<UByte>.readUInt32LE(offset: Int): UInt {
+    _checkByteRange(this.size, offset, 4, "readUInt32LE")
+    val lo = this.readUInt16LE(offset).toUInt()
+    val hi = this.readUInt16LE(offset + 2).toUInt()
+    return lo or (hi shl 16)
+}
+
+public fun Array<UByte>.readUInt32BE(offset: Int): UInt {
+    _checkByteRange(this.size, offset, 4, "readUInt32BE")
+    val hi = this.readUInt16BE(offset).toUInt()
+    val lo = this.readUInt16BE(offset + 2).toUInt()
+    return (hi shl 16) or lo
+}
+
+public fun Array<UByte>.readInt32LE(offset: Int): Int = this.readUInt32LE(offset).toInt()
+
+public fun Array<UByte>.readInt32BE(offset: Int): Int = this.readUInt32BE(offset).toInt()
+
+public fun Array<UByte>.readUInt64LE(offset: Int): ULong {
+    _checkByteRange(this.size, offset, 8, "readUInt64LE")
+    val lo = this.readUInt32LE(offset).toULong()
+    val hi = this.readUInt32LE(offset + 4).toULong()
+    return lo or (hi shl 32)
+}
+
+public fun Array<UByte>.readUInt64BE(offset: Int): ULong {
+    _checkByteRange(this.size, offset, 8, "readUInt64BE")
+    val hi = this.readUInt32BE(offset).toULong()
+    val lo = this.readUInt32BE(offset + 4).toULong()
+    return (hi shl 32) or lo
+}
+
+public fun Array<UByte>.readInt64LE(offset: Int): Long = this.readUInt64LE(offset).toLong()
+
+public fun Array<UByte>.readInt64BE(offset: Int): Long = this.readUInt64BE(offset).toLong()
+
+public fun Array<UByte>.readFloat32LE(offset: Int): Float = Float.fromBits(this.readInt32LE(offset))
+
+public fun Array<UByte>.readFloat32BE(offset: Int): Float = Float.fromBits(this.readInt32BE(offset))
+
+public fun Array<UByte>.readFloat64LE(offset: Int): Double = Double.fromBits(this.readInt64LE(offset))
+
+public fun Array<UByte>.readFloat64BE(offset: Int): Double = Double.fromBits(this.readInt64BE(offset))
+
+public fun Array<UByte>.writeUInt16LE(offset: Int, value: UShort) {
+    _checkByteRange(this.size, offset, 2, "writeUInt16LE")
+    val u = value.toUInt()
+    this[offset] = (u and 0xFFu).toUByte()
+    this[offset + 1] = ((u ushr 8) and 0xFFu).toUByte()
+}
+
+public fun Array<UByte>.writeUInt16BE(offset: Int, value: UShort) {
+    _checkByteRange(this.size, offset, 2, "writeUInt16BE")
+    val u = value.toUInt()
+    this[offset] = ((u ushr 8) and 0xFFu).toUByte()
+    this[offset + 1] = (u and 0xFFu).toUByte()
+}
+
+public fun Array<UByte>.writeInt16LE(offset: Int, value: Short) {
+    this.writeUInt16LE(offset, value.toUShort())
+}
+
+public fun Array<UByte>.writeInt16BE(offset: Int, value: Short) {
+    this.writeUInt16BE(offset, value.toUShort())
+}
+
+public fun Array<UByte>.writeUInt32LE(offset: Int, value: UInt) {
+    _checkByteRange(this.size, offset, 4, "writeUInt32LE")
+    this.writeUInt16LE(offset, (value and 0xFFFFu).toUShort())
+    this.writeUInt16LE(offset + 2, ((value ushr 16) and 0xFFFFu).toUShort())
+}
+
+public fun Array<UByte>.writeUInt32BE(offset: Int, value: UInt) {
+    _checkByteRange(this.size, offset, 4, "writeUInt32BE")
+    this.writeUInt16BE(offset, ((value ushr 16) and 0xFFFFu).toUShort())
+    this.writeUInt16BE(offset + 2, (value and 0xFFFFu).toUShort())
+}
+
+public fun Array<UByte>.writeInt32LE(offset: Int, value: Int) {
+    this.writeUInt32LE(offset, value.toUInt())
+}
+
+public fun Array<UByte>.writeInt32BE(offset: Int, value: Int) {
+    this.writeUInt32BE(offset, value.toUInt())
+}
+
+public fun Array<UByte>.writeUInt64LE(offset: Int, value: ULong) {
+    _checkByteRange(this.size, offset, 8, "writeUInt64LE")
+    this.writeUInt32LE(offset, (value and 0xFFFFFFFFuL).toUInt())
+    this.writeUInt32LE(offset + 4, (value ushr 32).toUInt())
+}
+
+public fun Array<UByte>.writeUInt64BE(offset: Int, value: ULong) {
+    _checkByteRange(this.size, offset, 8, "writeUInt64BE")
+    this.writeUInt32BE(offset, (value ushr 32).toUInt())
+    this.writeUInt32BE(offset + 4, (value and 0xFFFFFFFFuL).toUInt())
+}
+
+public fun Array<UByte>.writeInt64LE(offset: Int, value: Long) {
+    this.writeUInt64LE(offset, value.toULong())
+}
+
+public fun Array<UByte>.writeInt64BE(offset: Int, value: Long) {
+    this.writeUInt64BE(offset, value.toULong())
+}
+
+public fun Array<UByte>.writeFloat32LE(offset: Int, value: Float) {
+    this.writeInt32LE(offset, value.toRawBits())
+}
+
+public fun Array<UByte>.writeFloat32BE(offset: Int, value: Float) {
+    this.writeInt32BE(offset, value.toRawBits())
+}
+
+public fun Array<UByte>.writeFloat64LE(offset: Int, value: Double) {
+    this.writeInt64LE(offset, value.toRawBits())
+}
+
+public fun Array<UByte>.writeFloat64BE(offset: Int, value: Double) {
+    this.writeInt64BE(offset, value.toRawBits())
+}
+
+// Slice<UByte> 只读二进制转发
+public fun Slice<UByte>.readUInt16LE(offset: Int): UShort {
+    _checkByteRange(this.size, offset, 2, "readUInt16LE")
+    return this._rawBuffer().readUInt16LE(this._rawOffset() + offset)
+}
+
+public fun Slice<UByte>.readUInt16BE(offset: Int): UShort {
+    _checkByteRange(this.size, offset, 2, "readUInt16BE")
+    return this._rawBuffer().readUInt16BE(this._rawOffset() + offset)
+}
+
+public fun Slice<UByte>.readInt16LE(offset: Int): Short = this.readUInt16LE(offset).toShort()
+
+public fun Slice<UByte>.readInt16BE(offset: Int): Short = this.readUInt16BE(offset).toShort()
+
+public fun Slice<UByte>.readUInt32LE(offset: Int): UInt {
+    _checkByteRange(this.size, offset, 4, "readUInt32LE")
+    return this._rawBuffer().readUInt32LE(this._rawOffset() + offset)
+}
+
+public fun Slice<UByte>.readUInt32BE(offset: Int): UInt {
+    _checkByteRange(this.size, offset, 4, "readUInt32BE")
+    return this._rawBuffer().readUInt32BE(this._rawOffset() + offset)
+}
+
+public fun Slice<UByte>.readInt32LE(offset: Int): Int = this.readUInt32LE(offset).toInt()
+
+public fun Slice<UByte>.readInt32BE(offset: Int): Int = this.readUInt32BE(offset).toInt()
+
+public fun Slice<UByte>.readUInt64LE(offset: Int): ULong {
+    _checkByteRange(this.size, offset, 8, "readUInt64LE")
+    return this._rawBuffer().readUInt64LE(this._rawOffset() + offset)
+}
+
+public fun Slice<UByte>.readUInt64BE(offset: Int): ULong {
+    _checkByteRange(this.size, offset, 8, "readUInt64BE")
+    return this._rawBuffer().readUInt64BE(this._rawOffset() + offset)
+}
+
+public fun Slice<UByte>.readInt64LE(offset: Int): Long = this.readUInt64LE(offset).toLong()
+
+public fun Slice<UByte>.readInt64BE(offset: Int): Long = this.readUInt64BE(offset).toLong()
+
+public fun Slice<UByte>.readFloat32LE(offset: Int): Float = Float.fromBits(this.readInt32LE(offset))
+
+public fun Slice<UByte>.readFloat32BE(offset: Int): Float = Float.fromBits(this.readInt32BE(offset))
+
+public fun Slice<UByte>.readFloat64LE(offset: Int): Double = Double.fromBits(this.readInt64LE(offset))
+
+public fun Slice<UByte>.readFloat64BE(offset: Int): Double = Double.fromBits(this.readInt64BE(offset))
+
+// MutableSlice<UByte> 读写二进制转发
+public fun MutableSlice<UByte>.readUInt16LE(offset: Int): UShort = this.asSlice().readUInt16LE(offset)
+
+public fun MutableSlice<UByte>.readUInt16BE(offset: Int): UShort = this.asSlice().readUInt16BE(offset)
+
+public fun MutableSlice<UByte>.readInt16LE(offset: Int): Short = this.asSlice().readInt16LE(offset)
+
+public fun MutableSlice<UByte>.readInt16BE(offset: Int): Short = this.asSlice().readInt16BE(offset)
+
+public fun MutableSlice<UByte>.readUInt32LE(offset: Int): UInt = this.asSlice().readUInt32LE(offset)
+
+public fun MutableSlice<UByte>.readUInt32BE(offset: Int): UInt = this.asSlice().readUInt32BE(offset)
+
+public fun MutableSlice<UByte>.readInt32LE(offset: Int): Int = this.asSlice().readInt32LE(offset)
+
+public fun MutableSlice<UByte>.readInt32BE(offset: Int): Int = this.asSlice().readInt32BE(offset)
+
+public fun MutableSlice<UByte>.readUInt64LE(offset: Int): ULong = this.asSlice().readUInt64LE(offset)
+
+public fun MutableSlice<UByte>.readUInt64BE(offset: Int): ULong = this.asSlice().readUInt64BE(offset)
+
+public fun MutableSlice<UByte>.readInt64LE(offset: Int): Long = this.asSlice().readInt64LE(offset)
+
+public fun MutableSlice<UByte>.readInt64BE(offset: Int): Long = this.asSlice().readInt64BE(offset)
+
+public fun MutableSlice<UByte>.readFloat32LE(offset: Int): Float = this.asSlice().readFloat32LE(offset)
+
+public fun MutableSlice<UByte>.readFloat32BE(offset: Int): Float = this.asSlice().readFloat32BE(offset)
+
+public fun MutableSlice<UByte>.readFloat64LE(offset: Int): Double = this.asSlice().readFloat64LE(offset)
+
+public fun MutableSlice<UByte>.readFloat64BE(offset: Int): Double = this.asSlice().readFloat64BE(offset)
+
+public fun MutableSlice<UByte>.writeUInt16LE(offset: Int, value: UShort) {
+    _checkByteRange(this.size, offset, 2, "writeUInt16LE")
+    this._rawBuffer().writeUInt16LE(this._rawOffset() + offset, value)
+}
+
+public fun MutableSlice<UByte>.writeUInt16BE(offset: Int, value: UShort) {
+    _checkByteRange(this.size, offset, 2, "writeUInt16BE")
+    this._rawBuffer().writeUInt16BE(this._rawOffset() + offset, value)
+}
+
+public fun MutableSlice<UByte>.writeInt16LE(offset: Int, value: Short) {
+    this.writeUInt16LE(offset, value.toUShort())
+}
+
+public fun MutableSlice<UByte>.writeInt16BE(offset: Int, value: Short) {
+    this.writeUInt16BE(offset, value.toUShort())
+}
+
+public fun MutableSlice<UByte>.writeUInt32LE(offset: Int, value: UInt) {
+    _checkByteRange(this.size, offset, 4, "writeUInt32LE")
+    this._rawBuffer().writeUInt32LE(this._rawOffset() + offset, value)
+}
+
+public fun MutableSlice<UByte>.writeUInt32BE(offset: Int, value: UInt) {
+    _checkByteRange(this.size, offset, 4, "writeUInt32BE")
+    this._rawBuffer().writeUInt32BE(this._rawOffset() + offset, value)
+}
+
+public fun MutableSlice<UByte>.writeInt32LE(offset: Int, value: Int) {
+    this.writeUInt32LE(offset, value.toUInt())
+}
+
+public fun MutableSlice<UByte>.writeInt32BE(offset: Int, value: Int) {
+    this.writeUInt32BE(offset, value.toUInt())
+}
+
+public fun MutableSlice<UByte>.writeUInt64LE(offset: Int, value: ULong) {
+    _checkByteRange(this.size, offset, 8, "writeUInt64LE")
+    this._rawBuffer().writeUInt64LE(this._rawOffset() + offset, value)
+}
+
+public fun MutableSlice<UByte>.writeUInt64BE(offset: Int, value: ULong) {
+    _checkByteRange(this.size, offset, 8, "writeUInt64BE")
+    this._rawBuffer().writeUInt64BE(this._rawOffset() + offset, value)
+}
+
+public fun MutableSlice<UByte>.writeInt64LE(offset: Int, value: Long) {
+    this.writeUInt64LE(offset, value.toULong())
+}
+
+public fun MutableSlice<UByte>.writeInt64BE(offset: Int, value: Long) {
+    this.writeUInt64BE(offset, value.toULong())
+}
+
+public fun MutableSlice<UByte>.writeFloat32LE(offset: Int, value: Float) {
+    this.writeInt32LE(offset, value.toRawBits())
+}
+
+public fun MutableSlice<UByte>.writeFloat32BE(offset: Int, value: Float) {
+    this.writeInt32BE(offset, value.toRawBits())
+}
+
+public fun MutableSlice<UByte>.writeFloat64LE(offset: Int, value: Double) {
+    this.writeInt64LE(offset, value.toRawBits())
+}
+
+public fun MutableSlice<UByte>.writeFloat64BE(offset: Int, value: Double) {
+    this.writeInt64BE(offset, value.toRawBits())
+}

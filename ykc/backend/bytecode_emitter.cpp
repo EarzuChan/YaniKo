@@ -75,7 +75,7 @@ YkTypeKind toRuntimeTypeKind(const TypeTable& types, TypeId id) {
     case TypeKind::Interface:
         return YK_TYPE_INTERFACE;
     case TypeKind::Class:
-        return YK_TYPE_CLASS;
+        return types.get(id).isBuiltinArray ? YK_TYPE_RAW_ARRAY : YK_TYPE_CLASS;
     case TypeKind::Struct:
         return YK_TYPE_STRUCT;
     case TypeKind::InlineArray:
@@ -544,6 +544,16 @@ std::vector<uint8_t> emitBytecode(const LirModule& mod, DiagnosticEngine& diag) 
                 case LirOp::CharCode:
                     emitWithLine(yk_encode_insn_abc(YK_OP_CHAR_CODE, 0u, static_cast<uint16_t>(inst.dst), static_cast<uint16_t>(inst.lhs), 0u), line);
                     break;
+                case LirOp::FloatToBits: {
+                    uint8_t fsty = (inst.type == mod.types.intType()) ? static_cast<uint8_t>(YK_STY_F32) : static_cast<uint8_t>(YK_STY_F64);
+                    emitWithLine(yk_encode_insn_abc(YK_OP_FLOAT_TO_BITS, fsty, static_cast<uint16_t>(inst.dst), static_cast<uint16_t>(inst.lhs), 0u), line);
+                    break;
+                }
+                case LirOp::FloatFromBits: {
+                    uint8_t fsty = (inst.type == mod.types.floatType()) ? static_cast<uint8_t>(YK_STY_F32) : static_cast<uint8_t>(YK_STY_F64);
+                    emitWithLine(yk_encode_insn_abc(YK_OP_FLOAT_FROM_BITS, fsty, static_cast<uint16_t>(inst.dst), static_cast<uint16_t>(inst.lhs), 0u), line);
+                    break;
+                }
                 case LirOp::CharAddInt:
                     emitWithLine(yk_encode_insn_abc(YK_OP_CHAR_ADD_INT, 0u, static_cast<uint16_t>(inst.dst), static_cast<uint16_t>(inst.lhs), static_cast<uint16_t>(inst.rhs)), line);
                     break;
@@ -724,6 +734,43 @@ std::vector<uint8_t> emitBytecode(const LirModule& mod, DiagnosticEngine& diag) 
                         emitWithLine(yk_encode_insn_abc(YK_OP_MOV, 0u, static_cast<uint16_t>(argBase + ai), static_cast<uint16_t>(inst.args[ai]), 0u), line);
                     }
                     emitWithLine(yk_encode_insn_abc(YK_OP_RAW_ARRAY_COPY, 0u, argBase, 0u, 0u), line);
+                    break;
+                }
+                case LirOp::RawArrayClear:
+                    emitWithLine(yk_encode_insn_abc(YK_OP_RAW_ARRAY_CLEAR, 0u, static_cast<uint16_t>(inst.args[0]), static_cast<uint16_t>(inst.args[1]), static_cast<uint16_t>(inst.args[2])), line);
+                    break;
+                case LirOp::HeapOffField: {
+                    uint32_t canonSty = mod.types.canonicalOf(inst.srcType);
+                    if (!checkU16Val(canonSty, "bytecode type index", inst.loc) || !checkU16Val(inst.targetId, "bytecode field index", inst.loc)) {
+                        return {};
+                    }
+                    uint32_t packed = (canonSty << 16u) | static_cast<uint32_t>(inst.targetId);
+                    emitWithLine(yk_encode_insn_aimm(YK_OP_HEAP_OFF_FIELD, inst.immSubKind, static_cast<uint16_t>(inst.dst), packed), line);
+                    break;
+                }
+                case LirOp::HeapOffIndex: {
+                    uint32_t canonArr = mod.types.canonicalOf(inst.srcType);
+                    if (!checkU16Val(canonArr, "bytecode type index", inst.loc)) {
+                        return {};
+                    }
+                    emitWithLine(yk_encode_insn_abc(YK_OP_HEAP_OFF_INDEX, 0u, static_cast<uint16_t>(inst.dst), static_cast<uint16_t>(inst.lhs), static_cast<uint16_t>(canonArr)), line);
+                    break;
+                }
+                case LirOp::HeapOffRawElem:
+                    emitWithLine(yk_encode_insn_abc(YK_OP_HEAP_OFF_RAW_ELEM, 0u, static_cast<uint16_t>(inst.dst), static_cast<uint16_t>(inst.lhs), static_cast<uint16_t>(inst.rhs)), line);
+                    break;
+                case LirOp::HeapOffGet:
+                    emitWithLine(yk_encode_insn_abc(YK_OP_HEAP_OFF_GET, sub, static_cast<uint16_t>(inst.dst), static_cast<uint16_t>(inst.lhs), static_cast<uint16_t>(inst.rhs)), line);
+                    break;
+                case LirOp::HeapOffSet:
+                    emitWithLine(yk_encode_insn_abc(YK_OP_HEAP_OFF_SET, toSubType(mod.types, inst.srcType), static_cast<uint16_t>(inst.lhs), static_cast<uint16_t>(inst.rhs), static_cast<uint16_t>(inst.args[0])), line);
+                    break;
+                case LirOp::HeapOffZero: {
+                    uint32_t canonLeaf = mod.types.canonicalOf(inst.srcType);
+                    if (!checkU16Val(canonLeaf, "bytecode type index", inst.loc)) {
+                        return {};
+                    }
+                    emitWithLine(yk_encode_insn_abc(YK_OP_HEAP_OFF_ZERO, toSubType(mod.types, inst.srcType), static_cast<uint16_t>(inst.lhs), static_cast<uint16_t>(inst.rhs), static_cast<uint16_t>(canonLeaf)), line);
                     break;
                 }
                 case LirOp::RangeMake:

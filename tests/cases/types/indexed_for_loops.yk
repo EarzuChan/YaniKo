@@ -1,0 +1,63 @@
+// M4ex2 Phase 2: indexed for loop lowering on Array<T> and ArrayList<T>
+
+data struct Pair2(val a: Int, val b: String)
+
+fun main() {
+    // 1. Array<Int> and Array<String> with break / continue / defer / closure capture
+    val arr = arrayOf(1, 2, 3, 4, 5)
+    var sum = 0
+    val defers = ArrayList<Int>(4)
+    val closures = ArrayList<() -> Int>(4)
+    for (x in arr) {
+        defer { defers.add(x * 10) }
+        if (x == 2) {
+            continue
+        }
+        if (x == 5) {
+            break
+        }
+        closures.add { -> x * 3 }
+        sum += x
+    }
+    val words = arrayOf("hi", "ko", "!")
+    var joined = ""
+    for (w in words) {
+        joined = joined + w
+    }
+    println("arr=$sum $joined def=$defers clo=${closures[0]()},${closures[1]()},${closures[2]()}")
+
+    // 2. Destructuring over Array<Pair2>
+    val pairs = arrayOf(Pair2(10, "a"), Pair2(20, "b"))
+    var pOut = ""
+    for ((n, s) in pairs) {
+        pOut = pOut + "$s=$n;"
+    }
+
+    // 3. ArrayList<T> indexed for sees live dynamic size growth + nested labelled break/continue
+    val al = ArrayList<Int>(4)
+    al.add(1)
+    al.add(2)
+    al.add(3)
+    var alSum = 0
+    for (v in al) {
+        if (v == 2) {
+            al.add(100)
+        }
+        alSum += v
+    }
+
+    val nested = arrayOf(arrayOf(1, 2, 3), arrayOf(4, 5, 6), arrayOf(7, 8, 9))
+    var nSum = 0
+    outer@ for (row in nested) {
+        for (cell in row) {
+            if (cell == 2) {
+                continue@outer
+            }
+            if (cell == 5) {
+                break@outer
+            }
+            nSum += cell
+        }
+    }
+    println("destr=$pOut al=$alSum alList=$al nested=$nSum")
+}

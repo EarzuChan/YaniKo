@@ -69,6 +69,7 @@ struct HirLValueStep {
     std::unique_ptr<HirExpr> indexExpr;
     std::vector<std::unique_ptr<HirExpr>> indexArgs;
     TypeId resultType = INVALID_TYPE_ID;
+    TypeId setterResultType = INVALID_TYPE_ID;
 };
 
 struct HirLValue {
@@ -166,6 +167,8 @@ struct HirExpr {
         CharCode,
         StringLen,
         StringTrimIndent,
+        FloatToBits,
+        FloatFromBits,
         Panic,
         ToString,
         HashCode,
@@ -183,6 +186,7 @@ struct HirExpr {
         ClassAlloc,
         GetSingleton,
         DataCopyCall,
+        ZeroInit,
         ArrayInitLambda,
         ArrayInitList,
         If,
@@ -210,6 +214,7 @@ struct HirExpr {
         RawArrayLen,
         RawArrayGet,
         RawArrayCopy,
+        RawArrayClear,
         InlineBlock,
         InlineReturn,
         UncheckedRefCast
@@ -341,6 +346,11 @@ struct HirStmt {
     bool forIsDestructure = false;
     TypeId forElemType = INVALID_TYPE_ID;
     std::unique_ptr<HirExpr> iterable;
+    bool forIsIndexedArray = false;
+    bool forIsIndexedSlice = false;
+    bool forIsIndexedList = false;
+    uint32_t forListSizeGetterFn = INVALID_LIR_ID;
+    uint32_t forListGetFn = INVALID_LIR_ID;
     bool forIsIterator = false;
     TypeId forIterObjType = INVALID_TYPE_ID;
     uint32_t forIteratorFn = INVALID_LIR_ID;

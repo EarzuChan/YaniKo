@@ -365,6 +365,45 @@ static int validate_function(const YkVmFunction* fn, const YkVmModule* mod, char
             }
             break;
         }
+        case YK_OP_RAW_ARRAY_CLEAR: {
+            if (a >= fn->reg_count || b >= fn->reg_count || c >= fn->reg_count) {
+                snprintf(err, err_cap, "invalid bytecode: raw_array_clear operand out of range");
+                return 0;
+            }
+            break;
+        }
+        case YK_OP_HEAP_OFF_FIELD: {
+            uint32_t sty = u32 >> 16u;
+            uint32_t fidx = u32 & 0xFFFFu;
+            if (a >= fn->reg_count || sty >= mod->type_count || fidx >= mod->types[sty].field_count) {
+                snprintf(err, err_cap, "invalid bytecode: heap_off_field operand out of range");
+                return 0;
+            }
+            break;
+        }
+        case YK_OP_HEAP_OFF_INDEX: {
+            if (a >= fn->reg_count || b >= fn->reg_count || c >= mod->type_count || mod->types[c].desc.kind != YK_TYPE_ARRAY) {
+                snprintf(err, err_cap, "invalid bytecode: heap_off_index operand out of range");
+                return 0;
+            }
+            break;
+        }
+        case YK_OP_HEAP_OFF_RAW_ELEM:
+        case YK_OP_HEAP_OFF_GET:
+        case YK_OP_HEAP_OFF_SET: {
+            if (a >= fn->reg_count || b >= fn->reg_count || c >= fn->reg_count) {
+                snprintf(err, err_cap, "invalid bytecode: heap_off operand out of range");
+                return 0;
+            }
+            break;
+        }
+        case YK_OP_HEAP_OFF_ZERO: {
+            if (a >= fn->reg_count || b >= fn->reg_count || c >= mod->type_count) {
+                snprintf(err, err_cap, "invalid bytecode: heap_off_zero operand out of range");
+                return 0;
+            }
+            break;
+        }
         case YK_OP_CALL_CLOSURE: {
             uint8_t argc = yk_insn_subop(insn);
             if (a >= fn->reg_count || (uint32_t)b + 1u + (uint32_t)argc > fn->reg_count || c >= mod->call_sig_count) {
@@ -386,6 +425,15 @@ static int validate_function(const YkVmFunction* fn, const YkVmModule* mod, char
             uint32_t sig_idx = mod->import_funcs[c].call_sig_idx;
             if (sig_idx >= mod->call_sig_count || mod->call_sigs[sig_idx].param_count != argc) {
                 snprintf(err, err_cap, "invalid bytecode: call_import signature arity mismatch");
+                return 0;
+            }
+            break;
+        }
+        case YK_OP_FLOAT_TO_BITS:
+        case YK_OP_FLOAT_FROM_BITS: {
+            uint8_t fsty = yk_insn_subop(insn);
+            if (a >= fn->reg_count || b >= fn->reg_count || (fsty != (uint8_t)YK_STY_F32 && fsty != (uint8_t)YK_STY_F64)) {
+                snprintf(err, err_cap, "invalid bytecode: float bit cast operand out of range");
                 return 0;
             }
             break;
@@ -1111,7 +1159,7 @@ YkVmModule* ykvm_load_module(const uint8_t* data, size_t size, char* err_buf, si
                     return NULL;
                 }
                 for (uint16_t pi = 0; pi < fn->param_count; ++pi) {
-                    if (!read_u8(&r, &fn->external_param_modes[pi]) || fn->external_param_modes[pi] > (uint8_t)YK_EXT_PARAM_CSTR) {
+                    if (!read_u8(&r, &fn->external_param_modes[pi]) || fn->external_param_modes[pi] > (uint8_t)YK_EXT_PARAM_MUT_PTR_SLICE) {
                         snprintf(err_buf, err_cap, "invalid bytecode: bad external parameter mode");
                         ykvm_free_module(mod);
                         return NULL;

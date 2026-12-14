@@ -1,0 +1,55 @@
+namespace std
+
+@Native("yk.raw_decode_utf8")
+@PublishedApi
+internal fun _nativeRawDecodeUtf8(raw: RawArray<UByte>, startIndex: Int, count: Int): String
+
+@Native("yk.raw_copy_str_bytes")
+@PublishedApi
+internal fun _nativeRawCopyStrBytes(s: String, dst: RawArray<UByte>, dstOffset: Int)
+
+// 轻量内部线性字节缓冲，消除集合 toString / joinToString 的 O(n^2) 分配
+@PublishedApi
+internal class ByteStringBuilder(initialCapacity: Int = 64) {
+    private var buf: RawArray<UByte> = rawArrayAlloc<UByte>(if (initialCapacity > 0) initialCapacity else 64)
+    private var len: Int = 0
+
+    private fun ensureCapacity(minCap: Int) {
+        val curLen = buf.length
+        if (minCap <= curLen) {
+            return
+        }
+        var newCap = if (curLen > 0) curLen else 64
+        while (newCap < minCap) {
+            if (newCap <= 1073741823) {
+                newCap = newCap * 2
+            } else {
+                newCap = minCap
+            }
+        }
+        val next = rawArrayAlloc<UByte>(newCap)
+        if (len > 0) {
+            rawArrayCopy(next, 0, buf, 0, len)
+        }
+        buf = next
+    }
+
+    public fun append(s: String): ByteStringBuilder {
+        val slen = s.length
+        if (slen > 0) {
+            ensureCapacity(len + slen)
+            _nativeRawCopyStrBytes(s, buf, len)
+            len += slen
+        }
+        return this
+    }
+
+    public fun appendAscii(code: UByte): ByteStringBuilder {
+        ensureCapacity(len + 1)
+        buf[len] = code
+        len++
+        return this
+    }
+
+    public fun toString(): String = _nativeRawDecodeUtf8(buf, 0, len)
+}

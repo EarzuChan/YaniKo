@@ -507,6 +507,71 @@ static void std_native_str_byte_at(YkSpace* space, void* args, void* ret) {
     }
 }
 
+static void std_native_raw_decode_utf8(YkSpace* space, void* args, void* ret) {
+    typedef struct {
+        YkRawArray* raw;
+        int32_t start_index;
+        int32_t count;
+    } RawDecodeUtf8Args;
+    if (args == NULL) {
+        yk_panic(space, "missing arguments for yk.raw_decode_utf8");
+    }
+    RawDecodeUtf8Args a;
+    memcpy(&a, args, sizeof(a));
+    if (a.raw == NULL) {
+        yk_panic(space, "null buffer in decodeToUtf8");
+    }
+    if (a.start_index < 0 || a.count < 0 || (uint32_t)a.start_index > a.raw->length || (uint32_t)a.count > a.raw->length - (uint32_t)a.start_index) {
+        yk_panic(space, "decodeToUtf8 range out of bounds");
+    }
+    const char* ptr = (const char*)((const uint8_t*)a.raw + a.raw->data_offset + (size_t)(uint32_t)a.start_index);
+    YkString* out = yk_string_new(space, ptr, (uint32_t)a.count);
+    if (ret != NULL) {
+        memcpy(ret, &out, sizeof(out));
+    }
+}
+
+static void std_native_raw_copy_str_bytes(YkSpace* space, void* args, void* ret) {
+    (void)ret;
+    typedef struct {
+        const YkString* str;
+        YkRawArray* dst;
+        int32_t dst_offset;
+    } RawCopyStrBytesArgs;
+    if (args == NULL) {
+        yk_panic(space, "missing arguments for yk.raw_copy_str_bytes");
+    }
+    RawCopyStrBytesArgs a;
+    memcpy(&a, args, sizeof(a));
+    if (a.str == NULL || a.dst == NULL) {
+        yk_panic(space, "null argument in yk.raw_copy_str_bytes");
+    }
+    uint32_t slen = yk_string_len(a.str);
+    if (a.dst_offset < 0 || (uint32_t)a.dst_offset > a.dst->length || slen > a.dst->length - (uint32_t)a.dst_offset) {
+        yk_panic(space, "string byte copy range out of bounds");
+    }
+    if (slen > 0u) {
+        uint8_t* dst_ptr = (uint8_t*)a.dst + a.dst->data_offset + (size_t)(uint32_t)a.dst_offset;
+        memcpy(dst_ptr, yk_string_data(a.str), (size_t)slen);
+    }
+}
+
+static void std_native_str_cmp(YkSpace* space, void* args, void* ret) {
+    typedef struct {
+        const YkString* a;
+        const YkString* b;
+    } StrCmpArgs;
+    if (args == NULL) {
+        yk_panic(space, "missing arguments for yk.str_cmp");
+    }
+    StrCmpArgs a;
+    memcpy(&a, args, sizeof(a));
+    int32_t cmp = ykrt_string_cmp(a.a, a.b);
+    if (ret != NULL) {
+        memcpy(ret, &cmp, sizeof(cmp));
+    }
+}
+
 YkStatus yk_space_register_std_natives(YkSpace* space) {
     if (space == NULL) {
         return YK_ERR_INVALID_ARG;
@@ -519,7 +584,19 @@ YkStatus yk_space_register_std_natives(YkSpace* space) {
     if (st != YK_OK) {
         return st;
     }
-    return yk_space_register_native(space, "yk.str_byte_at", std_native_str_byte_at);
+    st = yk_space_register_native(space, "yk.str_byte_at", std_native_str_byte_at);
+    if (st != YK_OK) {
+        return st;
+    }
+    st = yk_space_register_native(space, "yk.raw_decode_utf8", std_native_raw_decode_utf8);
+    if (st != YK_OK) {
+        return st;
+    }
+    st = yk_space_register_native(space, "yk.raw_copy_str_bytes", std_native_raw_copy_str_bytes);
+    if (st != YK_OK) {
+        return st;
+    }
+    return yk_space_register_native(space, "yk.str_cmp", std_native_str_cmp);
 }
 
 static void unwind_restore_entry(YkSpace* space, const YkUnwindEntry* entry) {
@@ -1508,7 +1585,7 @@ const uint16_t* yk_external_wstr_begin(YkSpace* space, const YkString* str, uint
         }
         uint16_t* heap = (uint16_t*)malloc(sizeof(uint16_t));
         if (heap == NULL) {
-            yk_panic(space, "out of memory converting @WStr");
+            yk_panic(space, "out of memory converting @WideString");
         }
         heap[0] = 0u;
         if (out_heap_buf != NULL) {
@@ -1517,7 +1594,7 @@ const uint16_t* yk_external_wstr_begin(YkSpace* space, const YkString* str, uint
         return heap;
     }
     if (str->byte_len > (uint32_t)INT_MAX) {
-        yk_panic(space, "string too long for @WStr conversion");
+        yk_panic(space, "string too long for @WideString conversion");
     }
     int needed = MultiByteToWideChar(CP_UTF8, 0u, str->data, (int)str->byte_len, NULL, 0);
     if (needed <= 0) {
@@ -1534,7 +1611,7 @@ const uint16_t* yk_external_wstr_begin(YkSpace* space, const YkString* str, uint
     }
     uint16_t* heap = (uint16_t*)malloc(total * sizeof(uint16_t));
     if (heap == NULL) {
-        yk_panic(space, "out of memory converting @WStr");
+        yk_panic(space, "out of memory converting @WideString");
     }
     int written = MultiByteToWideChar(CP_UTF8, 0u, str->data, (int)str->byte_len, (LPWSTR)heap, needed);
     if (written <= 0) {

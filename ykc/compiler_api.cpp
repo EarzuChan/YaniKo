@@ -212,3 +212,48 @@ void yk_compile_result_destroy(YkCompileResult* result) {
 }
 
 } // extern "C"
+
+namespace yk {
+
+std::string compileWithStdToLirDump(const std::string& src, std::string* outFirstErr) {
+    DiagnosticEngine diag("test.yk");
+    struct ParsedEntry {
+        std::string modName;
+        std::string filePath;
+        bool isDep = false;
+        bool isApiDep = false;
+        AstModule ast;
+    };
+    std::vector<ParsedEntry> parsed;
+    for (const auto& ef : builtinStdSourceFiles()) {
+        Lexer lex(std::string(ef.sourceUtf8, ef.sourceLen), diag);
+        Parser par(lex.tokenize(), diag, true);
+        parsed.push_back(ParsedEntry{"std", ef.filePath, true, true, par.parseModule()});
+    }
+    {
+        Lexer lex(src, diag);
+        Parser par(lex.tokenize(), diag);
+        parsed.push_back(ParsedEntry{"mod", "test.yk", false, true, par.parseModule()});
+    }
+    std::vector<ModuleFileInput> inputs;
+    inputs.reserve(parsed.size());
+    for (const auto& pe : parsed) {
+        inputs.push_back(ModuleFileInput{pe.modName, pe.filePath, pe.isDep, pe.isApiDep, &pe.ast});
+    }
+    TypeChecker checker("mod", "test.yk", diag);
+    auto hir = checker.checkFiles(inputs);
+    if (!diag.hasErrors()) {
+        inlineHirModule(hir, diag);
+    }
+    if (diag.hasErrors()) {
+        if (outFirstErr != nullptr && !diag.items().empty()) {
+            *outFirstErr = diag.items()[0].message;
+        }
+        return {};
+    }
+    Lowering lowering;
+    auto lir = lowering.lower(hir);
+    return dumpLir(lir);
+}
+
+} // namespace yk
