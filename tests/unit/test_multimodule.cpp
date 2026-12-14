@@ -750,7 +750,7 @@ fun main(): Int {
     }
 
     // =========================================================================
-    // 2. Bug 3：跨模块 public @External（标量/双标量/大结构体 @MutPtr + @Ptr + @WStr）与 public @Native 四模混跑 + sigHash 校验
+    // 2. Bug 3：跨模块 public @External（标量/双标量/大结构体 @MutablePointer + @Pointer + @WideString）与 public @Native 四模混跑 + sigHash 校验
     // =========================================================================
     {
         writeTextFile(tmpRoot / "ffi_lib" / "yaniko.module.yaml", "name: ffi_lib\n");
@@ -758,19 +758,19 @@ fun main(): Int {
 public struct Big24(public var a: Long, public var b: Long, public var c: Long)
 
 @External("yk_ext_test.dll", name = "yk_ext_inc_i32")
-public fun extInc(@MutPtr p: Int, delta: Int)
+public fun extInc(@MutablePointer p: Int, delta: Int)
 
 @External("yk_ext_test.dll", name = "yk_ext_swap_i32")
-public fun extSwap(@MutPtr a: Int, @MutPtr b: Int)
+public fun extSwap(@MutablePointer a: Int, @MutablePointer b: Int)
 
 @External("yk_ext_test.dll", name = "yk_ext_scale_big")
-public fun extScaleBig(@MutPtr p: Big24, k: Long)
+public fun extScaleBig(@MutablePointer p: Big24, k: Long)
 
 @External("yk_ext_test.dll", name = "yk_ext_sum_big_opt")
-public fun extSumBigOpt(@Ptr p: Big24?): Long
+public fun extSumBigOpt(@Pointer p: Big24?): Long
 
 @External("yk_ext_test.dll", name = "yk_ext_wstr_checksum")
-public fun extWstrChecksum(@WStr s: String?, @MutPtr outLen: Int): Int
+public fun extWstrChecksum(@WideString s: String?, @MutablePointer outLen: Int): Int
 
 @Native("test_cross_nat")
 public fun crossNative(a: Int, b: Int): Int
@@ -781,22 +781,22 @@ public fun crossNative(a: Int, b: Int): Int
 import ffi_lib.*
 
 fun main(): Int {
-    // 1. 标量 @MutPtr 写回
+    // 1. 标量 @MutablePointer 写回
     var v = 10
     extInc(v, 7)
 
-    // 2. 双标量 @MutPtr 交换写回
+    // 2. 双标量 @MutablePointer 交换写回
     var x = 3
     var y = 9
     extSwap(x, y)
 
-    // 3. 24 字节结构体 @MutPtr 原地写回 + 可空 @Ptr 只读
+    // 3. 24 字节结构体 @MutablePointer 原地写回 + 可空 @Pointer 只读
     var big = Big24(1L, 2L, 3L)
     extScaleBig(big, 3L)
     val optSum = extSumBigOpt(big)
     val nullSum = extSumBigOpt(null)
 
-    // 4. @WStr + 标量 @MutPtr 混合
+    // 4. @WideString + 标量 @MutablePointer 混合
     var wlen = 0
     val wchk = extWstrChecksum("AB", wlen)
 
@@ -841,24 +841,24 @@ fun main(): Int {
         YK_ASSERT_EQ(runFfiCombo(true, false), 100);
         YK_ASSERT_EQ(runFfiCombo(false, true), 100);
 
-        // 改动 @MutPtr -> @Ptr 必须触发 sigHash 变更并拒载旧下游
+        // 改动 @MutablePointer -> @Pointer 必须触发 sigHash 变更并拒载旧下游
         auto ffiMutated = compileModToBytecode("ffi_lib", {{"Ffi.yk", R"(
 public struct Big24(public var a: Long, public var b: Long, public var c: Long)
 
 @External("yk_ext_test.dll", name = "yk_ext_inc_i32")
-public fun extInc(@Ptr p: Int, delta: Int)
+public fun extInc(@Pointer p: Int, delta: Int)
 
 @External("yk_ext_test.dll", name = "yk_ext_swap_i32")
-public fun extSwap(@MutPtr a: Int, @MutPtr b: Int)
+public fun extSwap(@MutablePointer a: Int, @MutablePointer b: Int)
 
 @External("yk_ext_test.dll", name = "yk_ext_scale_big")
-public fun extScaleBig(@MutPtr p: Big24, k: Long)
+public fun extScaleBig(@MutablePointer p: Big24, k: Long)
 
 @External("yk_ext_test.dll", name = "yk_ext_sum_big_opt")
-public fun extSumBigOpt(@Ptr p: Big24?): Long
+public fun extSumBigOpt(@Pointer p: Big24?): Long
 
 @External("yk_ext_test.dll", name = "yk_ext_wstr_checksum")
-public fun extWstrChecksum(@WStr s: String?, @MutPtr outLen: Int): Int
+public fun extWstrChecksum(@WideString s: String?, @MutablePointer outLen: Int): Int
 
 @Native("test_cross_nat")
 public fun crossNative(a: Int, b: Int): Int
@@ -965,4 +965,222 @@ public class WinBox(public val id: Int) {
     }
 
     fs::remove_all(tmpRoot, ec);
+}
+
+YK_TEST(m4ex2_phase1_multimodule_zeroed_checks) {
+    std::string libDepSrc = R"(
+namespace z_lib
+
+public struct CleanPub(public var x: Int, public var s: String?)
+public struct HiddenFieldPub(public val a: Int, internal val hidden: Int)
+internal struct InternalOnly(public val a: Int)
+)";
+    std::vector<std::tuple<std::string, bool, std::vector<std::pair<std::string, std::string>>>> deps;
+    deps.push_back(std::make_tuple(std::string("z_lib"), true, std::vector<std::pair<std::string, std::string>>{{"Lib.yk", libDepSrc}}));
+
+    auto checkWithLib = [&](const std::string& appCode, bool expectOk, const std::string& expectSub) {
+        std::string firstErr;
+        (void)compileModToBytecode("z_app", {{"App.yk", appCode}}, deps, expectOk, &firstErr);
+        if (!expectOk) {
+            YK_ASSERT_CONTAINS(firstErr, expectSub);
+        }
+    };
+
+    checkWithLib("import z_lib.*\nfun main() { val p = zeroed<CleanPub>(); val arr = InlineArray<CleanPub, 2>() }\n", true, "");
+    checkWithLib("import z_lib.*\nfun main() { val p = zeroed<HiddenFieldPub>() }\n", false, "not visible at call site");
+    checkWithLib("import z_lib.*\nfun main() { val arr = InlineArray<HiddenFieldPub, 2>() }\n", false, "not visible at call site");
+}
+
+YK_TEST(m4ex2_phase2_multimodule_array_and_list) {
+    fs::path tmpRoot = fs::temp_directory_path() / "yk_m4ex2_p2_mm_9900";
+    std::error_code ec;
+    fs::remove_all(tmpRoot, ec);
+
+    fs::path yaniExe = fs::path(YK_DEFAULT_BIN_DIR) / "yani.exe";
+    YK_ASSERT_TRUE(fs::exists(yaniExe));
+
+    writeTextFile(tmpRoot / "arr_lib" / "yaniko.module.yaml", "name: arr_lib\n");
+    writeTextFile(tmpRoot / "arr_lib" / "src" / "Lib.yk", R"(
+namespace arr_lib
+
+@Align(32)
+public struct AlignedVec(public var a: Long, public var b: Long)
+
+public fun makeWords(): Array<String> = arrayOf("alpha", "beta", "gamma")
+
+public fun packVararg(vararg items: String): List<String> = items
+
+public fun makeBoxes(n: Int): Array<AlignedVec> = Array<AlignedVec>(n) { i -> AlignedVec(i.toLong() + 10L, i.toLong() * 3L) }
+
+public fun boxToAny(xs: List<Int>): AnyRef = xs
+)");
+
+    writeTextFile(tmpRoot / "arr_app" / "yaniko.module.yaml", R"(
+name: arr_app
+dependencies:
+  arr_lib: ../arr_lib
+)");
+    writeTextFile(tmpRoot / "arr_app" / "src" / "Main.yk", R"(
+import arr_lib.*
+
+fun main(): Int {
+    val w = makeWords()
+    val w2 = Array<String>(3) { i ->
+        if (i == 0) "alpha" else if (i == 1) "beta" else "gamma"
+    }
+    val eqOk = if (w == w2 && w !== w2 && w.hashCode() == w2.hashCode()) 1 else 0
+
+    val vList = packVararg("one", "two")
+    val varargOk = if ((vList is Array<String>) && vList.size == 2 && vList[1] == "two" && vList.toString() == "[one, two]") 10 else 0
+
+    val boxes = makeBoxes(3)
+    boxes[1].a += 5L
+    var boxSum = 0L
+    for (bx in boxes) {
+        boxSum += bx.a + bx.b
+    }
+    // boxes: (10+0) + (16+3) + (12+6) = 47
+    val boxOk = if (boxSum == 47L) 100 else 0
+
+    val anyL = boxToAny(listOf(4, 5))
+    val isListInt = if (anyL is List<Int>) 1000 else 0
+    val localI = listOf(4, 5)
+    val isArrInt = if (localI is Array<Int>) 10000 else 0
+
+    return eqOk + varargOk + boxOk + isListInt + isArrInt
+}
+)");
+
+    fs::path outYkb = tmpRoot / "out_ykb";
+    fs::path outYkn = tmpRoot / "out_ykn";
+    YK_ASSERT_EQ(runCmdSilent(L"\"" + yaniExe.wstring() + L"\" build \"" + (tmpRoot / "arr_app").wstring() + L"\" --bytecode --out \"" + outYkb.wstring() + L"\""), 0);
+    YK_ASSERT_EQ(runCmdSilent(L"\"" + yaniExe.wstring() + L"\" build \"" + (tmpRoot / "arr_app").wstring() + L"\" --aot --out \"" + outYkn.wstring() + L"\""), 0);
+
+    yk_vm_install();
+    auto runPair = [&](bool libAot, bool appAot) -> int32_t {
+        YkSpace* sp = yk_space_create();
+        YK_ASSERT_TRUE(sp != nullptr);
+        yk_space_register_std_natives(sp);
+        YK_ASSERT_EQ(yk_space_load_module_file(sp, libAot ? YK_STD_YKN_PATH : YK_STD_YKB_PATH, nullptr, 0u), YK_OK);
+        fs::path libP = libAot ? (outYkn / "arr_lib.ykn") : (outYkb / "arr_lib.ykb");
+        fs::path appP = appAot ? (outYkn / "arr_app.ykn") : (outYkb / "arr_app.ykb");
+        YK_ASSERT_EQ(yk_space_load_module_file(sp, libP.string().c_str(), nullptr, 0u), YK_OK);
+        YK_ASSERT_EQ(yk_space_load_module_file(sp, appP.string().c_str(), nullptr, 0u), YK_OK);
+        int32_t rc = 0;
+        YK_ASSERT_EQ(yk_space_call_main(sp, "arr_app", &rc), YK_OK);
+        yk_space_destroy(sp);
+        return rc;
+    };
+
+    YK_ASSERT_EQ(runPair(false, false), 11111);
+    YK_ASSERT_EQ(runPair(true, true), 11111);
+    YK_ASSERT_EQ(runPair(true, false), 11111);
+    YK_ASSERT_EQ(runPair(false, true), 11111);
+}
+
+YK_TEST(m4ex2_phase3_multimodule_slice_and_sort) {
+    fs::path tmpRoot = fs::temp_directory_path() / "yk_m4ex2_p3_mm_9901";
+    std::error_code ec;
+    fs::remove_all(tmpRoot, ec);
+    fs::create_directories(tmpRoot, ec);
+    fs::path yaniExe = fs::path(YK_DEFAULT_BIN_DIR) / "yani.exe";
+    fs::path extDllDir = fs::path(YK_DEFAULT_BIN_DIR).parent_path() / "ext_test_dll";
+
+    writeTextFile(tmpRoot / "slice_lib" / "yaniko.module.yaml", R"(
+name: slice_lib
+version: "0.1.0"
+src: src
+)");
+    writeTextFile(tmpRoot / "slice_lib" / "src" / "Lib.yk", R"(
+namespace slice_lib
+
+public class BoxItem(public val rank: Int) : Comparable<BoxItem> {
+    public override operator fun compareTo(other: BoxItem): Int = this.rank.compareTo(other.rank)
+}
+
+@External("yk_ext_test.dll", name = "yk_ext_sum_i32_ptr_opt")
+public fun extSumI32Slice(@Pointer p: Slice<Int>?, count: Int): Int
+
+@External("yk_ext_test.dll", name = "yk_ext_scale_i32_arr")
+public fun extScaleI32Mut(@MutablePointer p: MutableSlice<Int>?, count: Int, factor: Int): Int
+
+public fun foldSliceSum(s: Slice<Int>): Int {
+    var total = 0
+    for (v in s) {
+        total += v
+    }
+    return total
+}
+
+public fun sortItems(items: MutableSlice<BoxItem>) {
+    items.sort()
+}
+
+public fun readBE32(bytes: Slice<UByte>, offset: Int): Int = bytes.readInt32BE(offset)
+)");
+
+    writeTextFile(tmpRoot / "slice_app" / "yaniko.module.yaml", R"(
+name: slice_app
+version: "0.1.0"
+src: src
+dependencies:
+  slice_lib: ../slice_lib
+)");
+    writeTextFile(tmpRoot / "slice_app" / "src" / "Main.yk", R"(
+namespace slice_app
+import slice_lib.*
+
+fun main(): Int {
+    val arr = arrayOf(10, 20, 30, 40, 50)
+    val ro = arr.asSlice(1, 3)
+    val ms = arr.asMutableSlice(2, 2)
+    val extBefore = extSumI32Slice(ro, ro.size)
+    val extScaled = extScaleI32Mut(ms, ms.size, 3)
+    val loopAfter = foldSliceSum(ro)
+    val zeroRead = extSumI32Slice(null, 0)
+
+    val items = arrayOf(BoxItem(30), BoxItem(10), BoxItem(20))
+    sortItems(items.asMutableSlice())
+    val tags = arrayOf("zeta", "alpha", "mu")
+    tags.sort()
+
+    val bytes = Array<UByte>(8)
+    bytes.writeInt32BE(2, 0x01020304)
+    val beVal = readBE32(bytes.asSlice(2, 4), 0)
+
+    if (extBefore == 90 && extScaled == 210 && loopAfter == 230 && zeroRead == -777 &&
+        items[0].rank == 10 && items[2].rank == 30 && tags[0] == "alpha" && "ab" < "ac" && beVal == 0x01020304) {
+        return 30303
+    }
+    return -1
+}
+)");
+
+    fs::path outYkb = tmpRoot / "out_ykb";
+    fs::path outYkn = tmpRoot / "out_ykn";
+    YK_ASSERT_EQ(runCmdSilent(L"\"" + yaniExe.wstring() + L"\" build \"" + (tmpRoot / "slice_app").wstring() + L"\" --bytecode --out \"" + outYkb.wstring() + L"\""), 0);
+    YK_ASSERT_EQ(runCmdSilent(L"\"" + yaniExe.wstring() + L"\" build \"" + (tmpRoot / "slice_app").wstring() + L"\" --aot --out \"" + outYkn.wstring() + L"\""), 0);
+
+    yk_vm_install();
+    auto runPair = [&](bool libAot, bool appAot) -> int32_t {
+        YkSpace* sp = yk_space_create();
+        YK_ASSERT_TRUE(sp != nullptr);
+        yk_space_register_std_natives(sp);
+        yk_space_set_external_enabled(sp, 1);
+        YK_ASSERT_EQ(yk_space_add_external_search_dir(sp, extDllDir.string().c_str()), YK_OK);
+        YK_ASSERT_EQ(yk_space_load_module_file(sp, libAot ? YK_STD_YKN_PATH : YK_STD_YKB_PATH, nullptr, 0u), YK_OK);
+        fs::path libP = libAot ? (outYkn / "slice_lib.ykn") : (outYkb / "slice_lib.ykb");
+        fs::path appP = appAot ? (outYkn / "slice_app.ykn") : (outYkb / "slice_app.ykb");
+        YK_ASSERT_EQ(yk_space_load_module_file(sp, libP.string().c_str(), nullptr, 0u), YK_OK);
+        YK_ASSERT_EQ(yk_space_load_module_file(sp, appP.string().c_str(), nullptr, 0u), YK_OK);
+        int32_t rc = 0;
+        YK_ASSERT_EQ(yk_space_call_main(sp, "slice_app", &rc), YK_OK);
+        yk_space_destroy(sp);
+        return rc;
+    };
+
+    YK_ASSERT_EQ(runPair(false, false), 30303);
+    YK_ASSERT_EQ(runPair(true, true), 30303);
+    YK_ASSERT_EQ(runPair(true, false), 30303);
+    YK_ASSERT_EQ(runPair(false, true), 30303);
 }

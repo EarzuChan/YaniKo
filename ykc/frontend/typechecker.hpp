@@ -244,6 +244,7 @@ private:
         std::vector<std::string> paramNames;
         std::vector<TypeId> paramTypes;
         std::vector<const AstExpr*> paramDefaults;
+        std::unordered_map<std::string, TypeId> typeParamBindings;
         size_t captureTailCount = 0;
         TypeId returnType = INVALID_TYPE_ID;
         bool returnTypeKnown = false;
@@ -760,6 +761,15 @@ private:
     YK_NOINLINE std::unique_ptr<HirExpr> checkCallExpr(const AstExpr& expr, TypeId expectedType);
     std::unique_ptr<HirExpr> checkInlineArrayCtor(const AstExpr& expr, TypeId expectedType);
     std::unique_ptr<HirExpr> checkInlineArrayOf(const AstExpr& expr, TypeId expectedType);
+    std::unique_ptr<HirExpr> checkArrayCtor(const AstExpr& expr, TypeId expectedType);
+    std::unique_ptr<HirExpr> checkArrayOf(const AstExpr& expr, TypeId expectedType);
+    std::unique_ptr<HirExpr> checkEmptyArrayCall(const AstExpr& expr, TypeId expectedType);
+    std::unique_ptr<HirExpr> buildArrayAllocHir(TypeId arrTid, std::unique_ptr<HirExpr> sizeHir, const SourceLoc& loc);
+    std::unique_ptr<HirExpr> buildCompactArrayFromElems(TypeId elemType, const std::vector<AstCallArgView>& views, bool returnArrayType, const SourceLoc& callLoc);
+    std::unique_ptr<HirExpr> checkZeroedCall(const AstExpr& expr, TypeId expectedType);
+    bool isZeroInitializableType(TypeId tid, const std::string& callerFile, std::string* outReason = nullptr, std::unordered_set<TypeId>* visiting = nullptr) const;
+    static bool isPureZeroInitExpr(const HirExpr* expr);
+    static bool astTypeUsesUnwrappedTypeParam(const AstTypeName& tn, const std::unordered_set<std::string>& tparams, std::string& outParam);
     std::unique_ptr<HirStmt> checkStmt(const AstStmt& stmt);
     YK_NOINLINE std::unique_ptr<HirStmt> checkVarDeclStmt(const AstStmt& stmt);
     YK_NOINLINE std::unique_ptr<HirStmt> checkDestructureDeclStmt(const AstStmt& stmt);
@@ -862,6 +872,7 @@ private:
     uint64_t computeTypeLayoutHash(TypeId tid) const;
     uint64_t computeTypeLayoutHashImpl(TypeId tid, std::unordered_set<TypeId>& visited) const;
     void recordImportedBodyContract(const std::string& depMod, const std::string& bodyKey, uint64_t hash);
+    static std::string formatGenericFuncContractKey(const std::string& ns, const std::string& fnName, const AstFuncDecl& f);
     void recordImportedTypeContract(TypeId tid);
     void collectUsedImportedTypes(const HirModule& mod);
     void materializeSharedGenericExports(HirModule& mod);

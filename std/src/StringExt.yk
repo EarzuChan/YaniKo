@@ -35,3 +35,31 @@ internal class StringBytesList(private val s: String) : List<UByte> {
 
 public val String.bytes: List<UByte>
     get() = StringBytesList(this)
+
+// UTF-8 字节编码与解码（含任意 \0 字节保真；非法序列由运行时 yk_string_new 替换为 U+FFFD）
+public fun String.encodeToUtf8(): Array<UByte> {
+    val len = this.length
+    if (len == 0) {
+        return emptyArray<UByte>()
+    }
+    val out = Array<UByte>(len)
+    _nativeRawCopyStrBytes(this, rawAsRawArray(out), 0)
+    return out
+}
+
+public fun Array<UByte>.decodeToUtf8(startIndex: Int = 0, count: Int = this.size - startIndex): String =
+    _nativeRawDecodeUtf8(rawAsRawArray(this), startIndex, count)
+
+public fun Slice<UByte>.decodeToUtf8(startIndex: Int = 0, count: Int = this.size - startIndex): String {
+    if (startIndex < 0 || count < 0 || startIndex > this.size - count) {
+        panic("decodeToUtf8 range out of bounds")
+    }
+    return _nativeRawDecodeUtf8(rawAsRawArray(this._rawBuffer()), this._rawOffset() + startIndex, count)
+}
+
+public fun MutableSlice<UByte>.decodeToUtf8(startIndex: Int = 0, count: Int = this.size - startIndex): String {
+    if (startIndex < 0 || count < 0 || startIndex > this.size - count) {
+        panic("decodeToUtf8 range out of bounds")
+    }
+    return _nativeRawDecodeUtf8(rawAsRawArray(this._rawBuffer()), this._rawOffset() + startIndex, count)
+}

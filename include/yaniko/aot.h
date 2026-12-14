@@ -281,6 +281,7 @@ typedef struct YkRuntimeApi {
     int32_t (*raw_array_len)(const YkRawArray* arr);
     void* (*raw_array_data)(YkRawArray* arr);
     void (*raw_array_copy)(YkSpace* space, YkRawArray* dst, int32_t dst_off, const YkRawArray* src, int32_t src_off, int32_t count);
+    void (*raw_array_clear)(YkSpace* space, YkRawArray* arr, int32_t off, int32_t count);
     YkNativeWrapper* (*native_wrapper_new)(YkSpace* space, void* native_ptr, YkFinalizerFn finalizer);
     void* (*native_wrapper_ptr)(const YkNativeWrapper* wrapper);
     YkString* (*string_concat)(YkSpace* space, const YkString* a, const YkString* b);
@@ -375,6 +376,7 @@ extern YkRuntimeApi ykc_rt;
 #define yk_raw_array_len (ykc_rt.raw_array_len)
 #define yk_raw_array_data (ykc_rt.raw_array_data)
 #define yk_raw_array_copy (ykc_rt.raw_array_copy)
+#define yk_raw_array_clear (ykc_rt.raw_array_clear)
 #define yk_native_wrapper_new (ykc_rt.native_wrapper_new)
 #define yk_native_wrapper_ptr (ykc_rt.native_wrapper_ptr)
 #define yk_string_concat (ykc_rt.string_concat)
@@ -488,6 +490,7 @@ YkRawArray* yk_raw_array_new(YkSpace* space, const YkTypeDesc* type_desc, int32_
 int32_t yk_raw_array_len(const YkRawArray* arr);
 void* yk_raw_array_data(YkRawArray* arr);
 void yk_raw_array_copy(YkSpace* space, YkRawArray* dst, int32_t dst_off, const YkRawArray* src, int32_t src_off, int32_t count);
+void yk_raw_array_clear(YkSpace* space, YkRawArray* arr, int32_t off, int32_t count);
 YkNativeWrapper* yk_native_wrapper_new(YkSpace* space, void* native_ptr, YkFinalizerFn finalizer);
 void* yk_native_wrapper_ptr(const YkNativeWrapper* wrapper);
 YkString* yk_string_concat(YkSpace* space, const YkString* a, const YkString* b);

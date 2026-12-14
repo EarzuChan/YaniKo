@@ -1,0 +1,212 @@
+namespace std
+
+// 一等堆定长数组 Array<T> 与相关构造原语（底层共享 YkRawArray 连续内存表示）
+
+@PublishedApi
+internal fun _allocRefArray(size: Int): Array<AnyRef> = rawAllocArray<AnyRef>(size)
+
+public class Array<T> : List<T> {
+    public override val size: Int
+        get() = rawAsRawArray(this).length
+
+    public override fun isEmpty(): Boolean = this.size == 0
+
+    public override operator fun get(index: Int): T = rawAsRawArray(this)[index]
+
+    public operator fun set(index: Int, value: T) {
+        val raw = rawAsRawArray(this)
+        raw[index] = value
+    }
+
+    public override fun indexOf(element: T): Int {
+        var i = 0
+        val n = this.size
+        while (i < n) {
+            if (this[i] == element) {
+                return i
+            }
+            i++
+        }
+        return -1
+    }
+
+    public override operator fun contains(element: T): Boolean = indexOf(element) >= 0
+
+    public override operator fun iterator(): Iterator<T> = ListIndexIterator(this)
+
+    public fun asSlice(startIndex: Int = 0, size: Int = this.size - startIndex): Slice<T> = Slice<T>(this, startIndex, size)
+
+    public fun slice(startIndex: Int = 0, size: Int = this.size - startIndex): Slice<T> = Slice<T>(this, startIndex, size)
+
+    public fun asMutableSlice(startIndex: Int = 0, size: Int = this.size - startIndex): MutableSlice<T> = MutableSlice<T>(this, startIndex, size)
+
+    public fun mutableSlice(startIndex: Int = 0, size: Int = this.size - startIndex): MutableSlice<T> = MutableSlice<T>(this, startIndex, size)
+
+    public fun copyInto(destination: Array<T>, destinationOffset: Int = 0, startIndex: Int = 0, count: Int = this.size - startIndex): Array<T> {
+        rawArrayCopy(rawAsRawArray(destination), destinationOffset, rawAsRawArray(this), startIndex, count)
+        return destination
+    }
+
+    public fun copyInto(destination: MutableSlice<T>, destinationOffset: Int = 0, startIndex: Int = 0, count: Int = this.size - startIndex): MutableSlice<T> {
+        if (destinationOffset < 0 || count < 0 || destinationOffset > destination.size - count) {
+            panic("Array.copyInto range out of bounds")
+        }
+        rawArrayCopy(rawAsRawArray(destination._rawBuffer()), destination._rawOffset() + destinationOffset, rawAsRawArray(this), startIndex, count)
+        return destination
+    }
+
+    public fun fill(element: T, startIndex: Int = 0, count: Int = this.size - startIndex) {
+        val n = this.size
+        if (startIndex < 0 || count < 0 || startIndex > n - count) {
+            panic("Array.fill range out of bounds")
+        }
+        var i = 0
+        while (i < count) {
+            this[startIndex + i] = element
+            i++
+        }
+    }
+
+    public fun reverse() {
+        var lo = 0
+        var hi = this.size - 1
+        while (lo < hi) {
+            val tmp = this[lo]
+            this[lo] = this[hi]
+            this[hi] = tmp
+            lo++
+            hi--
+        }
+    }
+
+    public fun toList(): List<T> {
+        val n = this.size
+        if (n == 0) {
+            return emptyArray<T>()
+        }
+        val out = rawAllocArray<T>(n)
+        rawArrayCopy(rawAsRawArray(out), 0, rawAsRawArray(this), 0, n)
+        return out
+    }
+
+    public fun equals(other: Array<T>): Boolean {
+        if (this === other) {
+            return true
+        }
+        val n = this.size
+        if (n != other.size) {
+            return false
+        }
+        var i = 0
+        while (i < n) {
+            if (this[i] != other[i]) {
+                return false
+            }
+            i++
+        }
+        return true
+    }
+
+    public fun hashCode(): Int {
+        var h = 1
+        var i = 0
+        val n = this.size
+        while (i < n) {
+            h = 31 * h + this[i].hashCode()
+            i++
+        }
+        return h
+    }
+
+    public fun toString(): String {
+        val sb = ByteStringBuilder()
+        sb.append("[")
+        var i = 0
+        val n = this.size
+        while (i < n) {
+            if (i > 0) {
+                sb.append(", ")
+            }
+            sb.append("${this[i]}")
+            i++
+        }
+        sb.append("]")
+        return sb.toString()
+    }
+}
+
+// 内部 Comparable 排序原语（小区间插入排序 + 仅递归较小分区的三数取中快排，确保栈深 <= log2(n)）
+@PublishedApi
+internal fun <T : Comparable<T>> _sortComparableRange(buf: Array<T>, fromIdx: Int, toIdx: Int) {
+    var lo = fromIdx
+    var hi = toIdx - 1
+    while (lo < hi) {
+        if (hi - lo < 16) {
+            var idx = lo + 1
+            while (idx <= hi) {
+                val key = buf[idx]
+                var k = idx - 1
+                while (k >= lo && buf[k].compareTo(key) > 0) {
+                    buf[k + 1] = buf[k]
+                    k--
+                }
+                buf[k + 1] = key
+                idx++
+            }
+            return
+        }
+        val mid = lo + ((hi - lo) ushr 1)
+        if (buf[lo].compareTo(buf[mid]) > 0) {
+            val t = buf[lo]
+            buf[lo] = buf[mid]
+            buf[mid] = t
+        }
+        if (buf[lo].compareTo(buf[hi]) > 0) {
+            val t = buf[lo]
+            buf[lo] = buf[hi]
+            buf[hi] = t
+        }
+        if (buf[mid].compareTo(buf[hi]) > 0) {
+            val t = buf[mid]
+            buf[mid] = buf[hi]
+            buf[hi] = t
+        }
+        val pivot = buf[mid]
+        var i = lo
+        var j = hi
+        while (i <= j) {
+            while (buf[i].compareTo(pivot) < 0) {
+                i++
+            }
+            while (buf[j].compareTo(pivot) > 0) {
+                j--
+            }
+            if (i <= j) {
+                val t = buf[i]
+                buf[i] = buf[j]
+                buf[j] = t
+                i++
+                j--
+            }
+        }
+        if (j - lo < hi - i) {
+            if (lo < j) {
+                _sortComparableRange(buf, lo, j + 1)
+            }
+            lo = i
+        } else {
+            if (i < hi) {
+                _sortComparableRange(buf, i, hi + 1)
+            }
+            hi = j
+        }
+    }
+}
+
+public fun <T : Comparable<T>> Array<T>.sort() {
+    _sortComparableRange(this, 0, this.size)
+}
+
+public inline fun <T> Array<T>.sortWith(comparator: (T, T) -> Int) {
+    this.asMutableSlice().sortWith(comparator)
+}

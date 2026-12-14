@@ -60,8 +60,14 @@ private:
             std::vector<uint32_t> indexArgLocals;
             TypeId containerType = INVALID_TYPE_ID;
             TypeId resultType = INVALID_TYPE_ID;
+            TypeId setterResultType = INVALID_TYPE_ID;
         };
         std::vector<Step> steps;
+        bool hasHeapSpan = false;
+        size_t heapAnchorStep = 0;
+        size_t heapLeafStep = 0;
+        uint32_t heapObjLocal = INVALID_LIR_ID;
+        uint32_t heapOffLocal = INVALID_LIR_ID;
     };
 
     struct ActiveLocalFuncEntry {
@@ -85,8 +91,10 @@ private:
     void runSingleScopeDefers(size_t scopeIndex);
 
     ResolvedLValue resolveLValueOnce(const HirLValue& lv);
-    uint32_t readLValueChain(const ResolvedLValue& rlv, std::vector<uint32_t>& outChainLocals, const SourceLoc& loc);
+    void computeHeapSpanAddr(ResolvedLValue& rlv, std::vector<uint32_t>& outChainLocals, const SourceLoc& loc);
+    uint32_t readLValueChain(ResolvedLValue& rlv, std::vector<uint32_t>& outChainLocals, const SourceLoc& loc);
     void writeLValueChain(const ResolvedLValue& rlv, const std::vector<uint32_t>& chainLocals, uint32_t newLeafLocal, const SourceLoc& loc);
+    uint32_t tryLowerHeapOffsetRead(const HirExpr& expr);
 
     void lowerStmt(const HirStmt& stmt);
     YK_NOINLINE void lowerVarDeclStmt(const HirStmt& stmt);
@@ -98,6 +106,10 @@ private:
     YK_NOINLINE void lowerForStmt(const HirStmt& stmt);
     YK_NOINLINE void lowerForRangeStmt(const HirStmt& stmt, uint32_t iterVal, TypeId iterType);
     YK_NOINLINE void lowerForArrayStmt(const HirStmt& stmt, uint32_t iterVal, TypeId iterType);
+    YK_NOINLINE void emitRawArrayRangeForLoop(const HirStmt& stmt, uint32_t arrVal, TypeId arrType, uint32_t startIdxVal, uint32_t endIdxVal, const char* bbPrefix);
+    YK_NOINLINE void lowerForBuiltinArrayStmt(const HirStmt& stmt, uint32_t iterVal, TypeId iterType);
+    YK_NOINLINE void lowerForIndexedSliceStmt(const HirStmt& stmt, uint32_t iterVal, TypeId iterType);
+    YK_NOINLINE void lowerForArrayListStmt(const HirStmt& stmt, uint32_t iterVal, TypeId iterType);
     YK_NOINLINE void lowerForStringStmt(const HirStmt& stmt, uint32_t iterVal);
     YK_NOINLINE void lowerForIteratorStmt(const HirStmt& stmt, uint32_t iterVal, TypeId iterType);
     void lowerDestructure(bool isVal, const std::vector<HirDestructureBinding>& items, uint32_t srcLocal, const SourceLoc& loc);
@@ -168,5 +180,7 @@ private:
     std::vector<ActiveLocalFuncEntry> m_activeLocalFuncStack;
     const std::vector<uint32_t>* m_curCallParamSlots = nullptr;
 };
+
+std::string compileWithStdToLirDump(const std::string& src, std::string* outFirstErr = nullptr);
 
 } // namespace yk

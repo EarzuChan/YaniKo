@@ -1,0 +1,96 @@
+// M4ex2 Phase 2: first-class Array<T>, emptyArray, arrayOf, vararg/listOf/emptyList, and @Align structs
+
+struct InnerPair(var x: Int, var y: Int)
+
+@Align(64)
+struct Wide64(var inner: InnerPair, var tag: Int)
+
+enum OptVal {
+    None,
+    Some(text: String)
+}
+
+fun buildEarlyExit(trigger: Int): Int {
+    val arr = Array<Int>(5) { i ->
+        if (i == trigger) {
+            return 700 + i
+        }
+        i * 10
+    }
+    return arr.size
+}
+
+var evalOrder = 0
+fun trackEval(v: Int): Int {
+    evalOrder = evalOrder * 10 + v
+    return v
+}
+
+fun packVarargInfo(vararg xs: Int): String {
+    val dynArr = (xs is Array<Int>)
+    return "$dynArr:${xs.size}:$xs"
+}
+
+fun main() {
+    // 1. constructors, zero-init, zero-lambda folding, and closure capture
+    val z = Array<Int>(4)
+    val nz = Array<Int>(4) { it * 10 + 1 }
+    val zf = Array(3) { 0 }
+    val genFn: (Int) -> Int = { i -> i * i }
+    val sq = Array<Int>(4, genFn)
+    val fns = Array(3) { i -> { -> i * 2 + 1 } }
+    println("z=$z nz=$nz zf=$zf sq=$sq fns=${fns[0]()},${fns[1]()},${fns[2]()}")
+    println("early=${buildEarlyExit(2)} full=${buildEarlyExit(99)}")
+
+    // 2. mutability on val ref, get/set, size, isEmpty, contains, indexOf, iterator
+    nz[2] = 99
+    val emptyS = emptyArray<String>()
+    val litS = arrayOf("a", "b", "c")
+    println("empty=${emptyS.isEmpty()},${emptyS.size} idx=${litS.indexOf("b")},${litS.contains("x")},${nz[2]}")
+
+    // 3. copyInto (offset + count + overlapping) and fill
+    val src = arrayOf(10, 20, 30, 40, 50)
+    val dst = Array<Int>(6)
+    val retRef = src.copyInto(dst, destinationOffset = 1, startIndex = 2, count = 3)
+    src.copyInto(src, destinationOffset = 1, startIndex = 0, count = 3)
+    val fillArr = Array<Int>(5)
+    fillArr.fill(9, startIndex = 1, count = 3)
+    val fillFull = Array<Int>(3)
+    fillFull.fill(4)
+    println("copySame=${retRef === dst} dst=$dst overlap=$src fill=$fillArr,$fillFull")
+
+    // 4. content equals, hashCode, AnyRef & List<T> virtual dispatch
+    val a1 = arrayOf(1, 2, 3)
+    val a2 = Array<Int>(3) { it + 1 }
+    val a3 = arrayOf(1, 2, 4)
+    val l1: List<Int> = a1
+    val any1: AnyRef = a1
+    val any2: AnyRef = a2
+    println("eq=${a1 == a2},${a1 != a3},${a1 === a2},${any1 == any2},${a1.hashCode() == a2.hashCode()}")
+    println("list=${l1.size},${l1[1]},${l1.contains(3)},${any1}")
+
+    val km = HashMap<Array<Int>, String>(4)
+    km[a1] = "hit"
+    println("mapHit=${km[a2]}")
+
+    // 5. listOf, emptyList, and vararg packing with mixed spreads & evaluation order
+    val eList = emptyList<String>()
+    val pList = listOf("x", "y")
+    val ia = inlineArrayOf(2, 3)
+    val st = setOf(5, 6)
+    val packed = packVarargInfo(trackEval(1), *ia, *arrayOf(4), *st, *listOf(7), trackEval(8))
+    println("lists=${eList is Array<String>},${pList is Array<String>},${pList.size} eval=$evalOrder $packed")
+
+    // 6. nullable values, payload enums, and @Align(64) nested structs
+    val ni = Array<Int?>(3)
+    ni[1] = 42
+    val ns = Array<String?>(3)
+    ns[0] = "ok"
+    val eo = arrayOf(OptVal.None, OptVal.Some("val"))
+    val w64 = Array<Wide64>(2)
+    w64[1].inner.x = 12
+    w64[1].inner.x += 5
+    w64[1].tag = 99
+    println("nulls=$ni $ns opts=$eo")
+    println("w64=${w64[0].inner.x},${w64[1].inner.x},${w64[1].tag}")
+}

@@ -139,7 +139,7 @@ YK_EXT_EXPORT YkExtVec2d yk_ext_vec2d(YkExtVec2d v, double dx, double dy) {
     return out;
 }
 
-/* @Ptr 只读指针（含 NULL、大结构体、InlineArray） */
+/* @Pointer 只读指针（含 NULL、大结构体、InlineArray） */
 YK_EXT_EXPORT int64_t yk_ext_sum_big_opt(const YkExtBig24* p) {
     if (p == NULL) {
         return -999;
@@ -162,7 +162,7 @@ YK_EXT_EXPORT int32_t yk_ext_sum_i32_arr(const int32_t* arr, int32_t count) {
     return sum;
 }
 
-/* @MutPtr 可写指针（标量、结构体、双参数交换、UTF-16 宽字符输出缓冲） */
+/* @MutablePointer 可写指针（标量、结构体、双参数交换、UTF-16 宽字符输出缓冲） */
 YK_EXT_EXPORT void yk_ext_inc_i32(int32_t* p, int32_t delta) {
     if (p != NULL) {
         *p += delta;
@@ -195,7 +195,7 @@ YK_EXT_EXPORT int32_t yk_ext_write_utf16(uint16_t* buf, int32_t cap) {
     return len;
 }
 
-/* @WStr / @CStr 与 Win32 LastError 保护测试 */
+/* @WideString / @CString 与 Win32 LastError 保护测试 */
 YK_EXT_EXPORT int32_t yk_ext_wstr_checksum(const uint16_t* s, int32_t* out_len) {
     if (s == NULL) {
         if (out_len != NULL) {
@@ -248,4 +248,54 @@ YK_EXT_EXPORT int32_t yk_ext_wstr_set_last_error(const uint16_t* s, uint32_t err
 /* 运行期真实地址观测辅助 */
 YK_EXT_EXPORT uint64_t yk_ext_ptr_addr(const void* p) {
     return (uint64_t)(uintptr_t)p;
+}
+
+/* M4ex2 三期：Array / Slice / MutableSlice 零拷贝缓冲与高对齐结构体跨步测试 */
+YK_EXT_EXPORT int32_t yk_ext_sum_i32_ptr_opt(const int32_t* arr, int32_t count) {
+    if (arr == NULL) {
+        return -777;
+    }
+    int32_t sum = 0;
+    for (int32_t i = 0; i < count; ++i) {
+        sum += arr[i];
+    }
+    return sum;
+}
+
+YK_EXT_EXPORT int32_t yk_ext_scale_i32_arr(int32_t* arr, int32_t count, int32_t factor) {
+    if (arr == NULL) {
+        return -1;
+    }
+    int32_t sum = 0;
+    for (int32_t i = 0; i < count; ++i) {
+        arr[i] *= factor;
+        sum += arr[i];
+    }
+    return sum;
+}
+
+YK_EXT_EXPORT int32_t yk_ext_xor_bytes(uint8_t* buf, int32_t count, uint8_t key) {
+    if (buf == NULL) {
+        return -1;
+    }
+    int32_t sum = 0;
+    for (int32_t i = 0; i < count; ++i) {
+        buf[i] ^= key;
+        sum += (int32_t)buf[i];
+    }
+    return sum;
+}
+
+YK_EXT_EXPORT int32_t yk_ext_bump_aligned64(uint8_t* buf, int32_t count, int32_t stride, int32_t delta) {
+    if (buf == NULL || stride < 8) {
+        return -1;
+    }
+    int32_t sum = 0;
+    for (int32_t i = 0; i < count; ++i) {
+        int32_t* fields = (int32_t*)(buf + (size_t)i * (size_t)stride);
+        fields[0] += delta;
+        fields[1] += delta * 2;
+        sum += fields[0] + fields[1];
+    }
+    return sum;
 }

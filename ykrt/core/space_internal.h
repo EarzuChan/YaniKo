@@ -146,6 +146,9 @@ static inline void ykrt_obj_set_mark(YkObjHeader* hdr, uint8_t mark) {
     }
 }
 
+#define YKRT_COMPARABLE_ANYREF_TYPE_HASH 0x3FDEBAA1CABDD136ULL
+
+int32_t ykrt_string_cmp(const YkString* a, const YkString* b);
 void ykrt_space_enter(YkSpace* space);
 void ykrt_space_leave(YkSpace* space);
 void ykrt_space_format_error(YkSpace* space, const char* fmt, ...);

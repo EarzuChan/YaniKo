@@ -41,8 +41,7 @@ internal class ListIndexIterator<T>(private val list: List<T>) : Iterator<T> {
 
 // 基于 std 内部连续 GC 数组原语的动态数组（值类型零装箱平铺）
 public class ArrayList<T>(initialCapacity: Int = 8) : MutableList<T> {
-    private var data: RawArray<T> = rawArrayAlloc<T>(if (initialCapacity > 0) initialCapacity else 8)
-    private val zeroSlot: RawArray<T> = rawArrayAlloc<T>(1)
+    private var data: Array<T> = rawAllocArray<T>(if (initialCapacity > 0) initialCapacity else 8)
     private var count: Int = 0
 
     public override val size: Int
@@ -50,20 +49,38 @@ public class ArrayList<T>(initialCapacity: Int = 8) : MutableList<T> {
 
     public override fun isEmpty(): Boolean = count == 0
 
-    private fun ensureCapacity(minCap: Int) {
-        val curLen = data.length
-        if (minCap <= curLen) {
+    public fun ensureCapacity(minCapacity: Int) {
+        val curLen = data.size
+        if (minCapacity <= curLen) {
             return
         }
         var newCap = if (curLen > 0) curLen * 2 else 8
-        while (newCap < minCap) {
-            newCap = newCap * 2
+        while (newCap < minCapacity) {
+            if (newCap <= 1073741823) {
+                newCap = newCap * 2
+            } else {
+                newCap = minCapacity
+            }
         }
-        val next = rawArrayAlloc<T>(newCap)
+        val next = rawAllocArray<T>(newCap)
         if (count > 0) {
-            rawArrayCopy(next, 0, data, 0, count)
+            rawArrayCopy(rawAsRawArray(next), 0, rawAsRawArray(data), 0, count)
         }
         data = next
+    }
+
+    public fun trimToSize() {
+        val curLen = data.size
+        if (count >= curLen) {
+            return
+        }
+        if (count == 0) {
+            data = emptyArray<T>()
+        } else {
+            val next = rawAllocArray<T>(count)
+            rawArrayCopy(rawAsRawArray(next), 0, rawAsRawArray(data), 0, count)
+            data = next
+        }
     }
 
     public override operator fun get(index: Int): T {
@@ -87,6 +104,34 @@ public class ArrayList<T>(initialCapacity: Int = 8) : MutableList<T> {
         return true
     }
 
+    public fun addAll(elements: List<T>): Boolean {
+        val addN = elements.size
+        if (addN == 0) {
+            return false
+        }
+        ensureCapacity(count + addN)
+        var i = 0
+        while (i < addN) {
+            data[count + i] = elements[i]
+            i++
+        }
+        count += addN
+        return true
+    }
+
+    public fun addAll(elements: Slice<T>): Boolean {
+        val addN = elements.size
+        if (addN == 0) {
+            return false
+        }
+        ensureCapacity(count + addN)
+        rawArrayCopy(rawAsRawArray(data), count, rawAsRawArray(elements._rawBuffer()), elements._rawOffset(), addN)
+        count += addN
+        return true
+    }
+
+    public fun addAll(elements: MutableSlice<T>): Boolean = addAll(elements.asSlice())
+
     public override fun removeAt(index: Int): T {
         if (index < 0 || index >= count) {
             panic("ArrayList index out of bounds")
@@ -94,17 +139,83 @@ public class ArrayList<T>(initialCapacity: Int = 8) : MutableList<T> {
         val removed = data[index]
         val tailCount = count - index - 1
         if (tailCount > 0) {
-            rawArrayCopy(data, index, data, index + 1, tailCount)
+            rawArrayCopy(rawAsRawArray(data), index, rawAsRawArray(data), index + 1, tailCount)
         }
         count--
-        rawArrayCopy(data, count, zeroSlot, 0, 1)
+        rawArrayClear(rawAsRawArray(data), count, 1)
         return removed
     }
 
-    public override fun clear() {
-        count = 0
-        data = rawArrayAlloc<T>(8)
+    public fun removeLast(): T {
+        if (count == 0) {
+            panic("ArrayList is empty")
+        }
+        return removeAt(count - 1)
     }
+
+    public fun removeLastOrNull(): T? = if (count == 0) null else removeAt(count - 1)
+
+    public override fun clear() {
+        if (count > 0) {
+            rawArrayClear(rawAsRawArray(data), 0, count)
+            count = 0
+        }
+    }
+
+    public fun fill(element: T, startIndex: Int = 0, count: Int = this.size - startIndex) {
+        if (startIndex < 0 || count < 0 || startIndex > this.count - count) {
+            panic("ArrayList.fill range out of bounds")
+        }
+        var i = 0
+        while (i < count) {
+            data[startIndex + i] = element
+            i++
+        }
+    }
+
+    public fun reverse() {
+        var lo = 0
+        var hi = count - 1
+        while (lo < hi) {
+            val tmp = data[lo]
+            data[lo] = data[hi]
+            data[hi] = tmp
+            lo++
+            hi--
+        }
+    }
+
+    @PublishedApi
+    internal fun _backingArray(): Array<T> = data
+
+    public fun toArray(): Array<T> {
+        if (count == 0) {
+            return emptyArray<T>()
+        }
+        val out = rawAllocArray<T>(count)
+        rawArrayCopy(rawAsRawArray(out), 0, rawAsRawArray(data), 0, count)
+        return out
+    }
+
+    public fun toList(): List<T> = toArray()
+
+    public fun asSlice(startIndex: Int = 0, size: Int = this.size - startIndex): Slice<T> {
+        if (startIndex < 0 || size < 0 || startIndex > count - size) {
+            panic("ArrayList slice range out of bounds")
+        }
+        return Slice<T>(data, startIndex, size)
+    }
+
+    public fun slice(startIndex: Int = 0, size: Int = this.size - startIndex): Slice<T> = asSlice(startIndex, size)
+
+    public fun asMutableSlice(startIndex: Int = 0, size: Int = this.size - startIndex): MutableSlice<T> {
+        if (startIndex < 0 || size < 0 || startIndex > count - size) {
+            panic("ArrayList slice range out of bounds")
+        }
+        return MutableSlice<T>(data, startIndex, size)
+    }
+
+    public fun mutableSlice(startIndex: Int = 0, size: Int = this.size - startIndex): MutableSlice<T> = asMutableSlice(startIndex, size)
 
     public override fun indexOf(element: T): Int {
         var i = 0
@@ -121,17 +232,46 @@ public class ArrayList<T>(initialCapacity: Int = 8) : MutableList<T> {
 
     public override operator fun iterator(): Iterator<T> = ListIndexIterator(this)
 
+    public fun equals(other: ArrayList<T>): Boolean {
+        if (this === other) {
+            return true
+        }
+        if (count != other.count) {
+            return false
+        }
+        var i = 0
+        while (i < count) {
+            if (data[i] != other.data[i]) {
+                return false
+            }
+            i++
+        }
+        return true
+    }
+
+    public fun hashCode(): Int {
+        var h = 1
+        var i = 0
+        while (i < count) {
+            h = 31 * h + data[i].hashCode()
+            i++
+        }
+        return h
+    }
+
     public fun toString(): String {
-        var out = "["
+        val sb = ByteStringBuilder()
+        sb.append("[")
         var i = 0
         while (i < count) {
             if (i > 0) {
-                out = out + ", "
+                sb.append(", ")
             }
-            out = out + "${data[i]}"
+            sb.append("${data[i]}")
             i++
         }
-        return out + "]"
+        sb.append("]")
+        return sb.toString()
     }
 }
 
@@ -179,7 +319,6 @@ public class HashSet<T>(initialCapacity: Int = 8) : MutableSet<T> {
     private var entries: RawArray<T> = rawArrayAlloc<T>(if (initialCapacity > 0) initialCapacity else 8)
     private var alive: RawArray<Boolean> = rawArrayAlloc<Boolean>(if (initialCapacity > 0) initialCapacity else 8)
     private var buckets: RawArray<Int> = rawArrayAlloc<Int>(16)
-    private val zeroEntry: RawArray<T> = rawArrayAlloc<T>(1)
     private var entryCount: Int = 0
     private var liveCount: Int = 0
 
@@ -312,7 +451,7 @@ public class HashSet<T>(initialCapacity: Int = 8) : MutableSet<T> {
             }
             if (eidx >= 0 && alive[eidx] && entries[eidx] == element) {
                 alive[eidx] = false
-                rawArrayCopy(entries, eidx, zeroEntry, 0, 1)
+                rawArrayClear(entries, eidx, 1)
                 buckets[slot] = -2
                 liveCount--
                 return true
@@ -324,15 +463,64 @@ public class HashSet<T>(initialCapacity: Int = 8) : MutableSet<T> {
     }
 
     public override fun clear() {
-        entries = rawArrayAlloc<T>(8)
-        alive = rawArrayAlloc<Boolean>(8)
-        buckets = rawArrayAlloc<Int>(16)
+        if (entryCount > 0) {
+            rawArrayClear(entries, 0, entryCount)
+            rawArrayClear(alive, 0, entryCount)
+        }
         initBuckets(buckets)
         entryCount = 0
         liveCount = 0
     }
 
     public override operator fun iterator(): Iterator<T> = SetEntryIterator<T>(entries, alive, entryCount)
+
+    public fun equals(other: HashSet<T>): Boolean {
+        if (this === other) {
+            return true
+        }
+        if (this.liveCount != other.liveCount) {
+            return false
+        }
+        var i = 0
+        while (i < entryCount) {
+            if (alive[i] && !other.contains(entries[i])) {
+                return false
+            }
+            i++
+        }
+        return true
+    }
+
+    public fun hashCode(): Int {
+        var h = 0
+        var i = 0
+        while (i < entryCount) {
+            if (alive[i]) {
+                h = h + entries[i].hashCode()
+            }
+            i++
+        }
+        return h
+    }
+
+    public fun toString(): String {
+        val sb = ByteStringBuilder()
+        sb.append("[")
+        var first = true
+        var i = 0
+        while (i < entryCount) {
+            if (alive[i]) {
+                if (!first) {
+                    sb.append(", ")
+                }
+                sb.append("${entries[i]}")
+                first = false
+            }
+            i++
+        }
+        sb.append("]")
+        return sb.toString()
+    }
 }
 
 // 映射接口与哈希映射实现（含 tryGet 区分“键不存在”与“值为 null”）
@@ -384,8 +572,6 @@ public class HashMap<K, V>(initialCapacity: Int = 8) : MutableMap<K, V> {
     private var vals: RawArray<V> = rawArrayAlloc<V>(if (initialCapacity > 0) initialCapacity else 8)
     private var alive: RawArray<Boolean> = rawArrayAlloc<Boolean>(if (initialCapacity > 0) initialCapacity else 8)
     private var buckets: RawArray<Int> = rawArrayAlloc<Int>(16)
-    private val zeroKey: RawArray<K> = rawArrayAlloc<K>(1)
-    private val zeroVal: RawArray<V> = rawArrayAlloc<V>(1)
     private var entryCount: Int = 0
     private var liveCount: Int = 0
 
@@ -551,8 +737,8 @@ public class HashMap<K, V>(initialCapacity: Int = 8) : MutableMap<K, V> {
             if (eidx >= 0 && alive[eidx] && keys[eidx] == key) {
                 val prev = vals[eidx]
                 alive[eidx] = false
-                rawArrayCopy(keys, eidx, zeroKey, 0, 1)
-                rawArrayCopy(vals, eidx, zeroVal, 0, 1)
+                rawArrayClear(keys, eidx, 1)
+                rawArrayClear(vals, eidx, 1)
                 buckets[slot] = -2
                 liveCount--
                 return prev
@@ -564,20 +750,96 @@ public class HashMap<K, V>(initialCapacity: Int = 8) : MutableMap<K, V> {
     }
 
     public override fun clear() {
-        keys = rawArrayAlloc<K>(8)
-        vals = rawArrayAlloc<V>(8)
-        alive = rawArrayAlloc<Boolean>(8)
-        buckets = rawArrayAlloc<Int>(16)
+        if (entryCount > 0) {
+            rawArrayClear(keys, 0, entryCount)
+            rawArrayClear(vals, 0, entryCount)
+            rawArrayClear(alive, 0, entryCount)
+        }
         initBuckets(buckets)
         entryCount = 0
         liveCount = 0
     }
 
     public override operator fun iterator(): Iterator<Pair<K, V>> = MapEntryIterator(keys, vals, alive, entryCount)
+
+    public fun equals(other: HashMap<K, V>): Boolean {
+        if (this === other) {
+            return true
+        }
+        if (this.liveCount != other.liveCount) {
+            return false
+        }
+        var i = 0
+        while (i < entryCount) {
+            if (alive[i]) {
+                val k = keys[i]
+                if (!other.containsKey(k)) {
+                    return false
+                }
+                if (other[k] != vals[i]) {
+                    return false
+                }
+            }
+            i++
+        }
+        return true
+    }
+
+    public fun hashCode(): Int {
+        var h = 0
+        var i = 0
+        while (i < entryCount) {
+            if (alive[i]) {
+                h = h + (keys[i].hashCode() xor vals[i].hashCode())
+            }
+            i++
+        }
+        return h
+    }
+
+    public fun toString(): String {
+        val sb = ByteStringBuilder()
+        sb.append("{")
+        var first = true
+        var i = 0
+        while (i < entryCount) {
+            if (alive[i]) {
+                if (!first) {
+                    sb.append(", ")
+                }
+                sb.append("${keys[i]}=${vals[i]}")
+                first = false
+            }
+            i++
+        }
+        sb.append("}")
+        return sb.toString()
+    }
 }
 
 // 集合保序构造辅助函数
-public fun <T> emptyList(): List<T> = ArrayList<T>(0)
+public fun <T> emptyList(): List<T> = emptyArray<T>()
+
+public inline fun <T> MutableList(size: Int, init: (Int) -> T): ArrayList<T> {
+    if (size < 0) {
+        panic("MutableList negative size")
+    }
+    val out = ArrayList<T>(size)
+    var i = 0
+    while (i < size) {
+        out.add(init(i))
+        i++
+    }
+    return out
+}
+
+public fun <T : Comparable<T>> ArrayList<T>.sort() {
+    _sortComparableRange(this._backingArray(), 0, this.size)
+}
+
+public inline fun <T> ArrayList<T>.sortWith(comparator: (T, T) -> Int) {
+    MutableSlice<T>(this._backingArray(), 0, this.size).sortWith(comparator)
+}
 
 public fun <T> listOf(vararg items: T): List<T> = items
 
@@ -729,15 +991,47 @@ public fun <T> List<T>.last(): T {
 
 public fun <T> List<T>.lastOrNull(): T? = if (this.isEmpty()) null else this[this.size - 1]
 
-public fun <T> List<T>.joinToString(separator: String = ", "): String {
-    var out = ""
+public fun <T> List<T>.contentEquals(other: List<T>): Boolean {
+    val n = this.size
+    if (n != other.size) {
+        return false
+    }
     var i = 0
-    while (i < this.size) {
-        if (i > 0) {
-            out = out + separator
+    while (i < n) {
+        if (this[i] != other[i]) {
+            return false
         }
-        out = out + "${this[i]}"
         i++
     }
+    return true
+}
+
+public fun <T> List<T>.toList(): List<T> {
+    val n = this.size
+    if (n == 0) {
+        return emptyArray<T>()
+    }
+    val out = ArrayList<T>(n)
+    out.addAll(this)
+    return out.toArray()
+}
+
+public fun <T> List<T>.toMutableList(): ArrayList<T> {
+    val out = ArrayList<T>(this.size)
+    out.addAll(this)
     return out
+}
+
+public fun <T> List<T>.joinToString(separator: String = ", "): String {
+    val sb = ByteStringBuilder()
+    var i = 0
+    val n = this.size
+    while (i < n) {
+        if (i > 0) {
+            sb.append(separator)
+        }
+        sb.append("${this[i]}")
+        i++
+    }
+    return sb.toString()
 }

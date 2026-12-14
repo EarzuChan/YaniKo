@@ -1,0 +1,85 @@
+// M4ex2 Phase 3: Array<UByte> UTF-8 & endian binary I/O, Float/Double rawBits, Comparable & sort
+
+class BoxNum(val v: Int) : Comparable<BoxNum> {
+    public override operator fun compareTo(other: BoxNum): Int = this.v.compareTo(other.v)
+
+    public fun toString(): String = "Box(${this.v})"
+}
+
+fun cmpDescInt(a: Int, b: Int): Int = b.compareTo(a)
+
+fun <T : Comparable<T>> clampGeneric(x: T, lo: T, hi: T): T {
+    if (x.compareTo(lo) < 0) {
+        return lo
+    }
+    if (x.compareTo(hi) > 0) {
+        return hi
+    }
+    return x
+}
+
+fun main() {
+    // 1. UTF-8 encode/decode (ASCII, CJK/Emoji, embedded \0, invalid sequences -> U+FFFD)
+    val msg = "Hi\u0000中🎉"
+    val utf8 = msg.encodeToUtf8()
+    val backArr = utf8.decodeToUtf8()
+    val backSub = utf8.asSlice(3, utf8.size - 3).decodeToUtf8()
+    val bad = arrayOf<UByte>(0x41u, 0xFFu, 0x80u, 0x42u)
+    val sanitized = bad.asMutableSlice(0, 4).decodeToUtf8()
+    println("utf8=${backArr == msg},${utf8.size},${backArr.length},sub=$backSub,badBytes=${sanitized.encodeToUtf8()}")
+
+    // 2. Endian binary R/W (Int16..Int64, Float32/64, -0.0 & NaN bit-pattern fidelity)
+    val bin = Array<UByte>(56)
+    val msBin = bin.asMutableSlice(8, 40)
+    bin.writeInt16LE(0, -1234.toShort())
+    bin.writeUInt16BE(2, 0xBEEFu.toUShort())
+    bin.writeInt32BE(4, 0x12345678)
+    msBin.writeUInt32LE(0, 0xDEADBEEFu)
+    msBin.writeInt64LE(4, -9876543210123456L)
+    msBin.writeUInt64BE(12, 0x0102030405060708uL)
+
+    val negZeroF = Float.fromBits(-0x7FFFFFFF - 1)
+    val nanPayloadF = Float.fromBits(0x7FC01234)
+    val negZeroD = Double.fromBits(-0x7FFFFFFFFFFFFFFFL - 1L)
+    val nanPayloadD = Double.fromBits(0x7FF8112233445566L)
+    msBin.writeFloat32LE(20, negZeroF)
+    msBin.writeFloat32BE(24, nanPayloadF)
+    msBin.writeFloat64LE(28, negZeroD)
+    val roBin = bin.asSlice(8, 40)
+    bin.writeFloat64BE(48, nanPayloadD)
+    println("intIO=${bin.readInt16LE(0)},${bin.readUInt16BE(2)},${bin.readInt32BE(4)},${roBin.readUInt32LE(0)},${roBin.readInt64LE(4)},${roBin.readUInt64BE(12)}")
+    println("fltIO=${roBin.readFloat32LE(20).toRawBits()},${roBin.readFloat32BE(24).toRawBits()},${roBin.readFloat64LE(28).toRawBits()},${bin.readFloat64BE(48).toRawBits()}")
+
+    // 3. String comparison (< <= > >= with \0) & IEEE 754 vs compareTo total order
+    val s0 = "a\u0000"
+    val s1 = "a\u0000b"
+    val s2 = "a"
+    val ieeeEq = (negZeroD == 0.0)
+    val ieeeLt = (Double.NaN < 1.0)
+    val ieeeEqNan = (Double.NaN == Double.NaN)
+    val cmpZeroD = negZeroD.compareTo(0.0)
+    val cmpNanInfD = Double.NaN.compareTo(Double.POSITIVE_INFINITY)
+    val cmpNanNanD = Double.NaN.compareTo(nanPayloadD)
+    val cmpZeroF = negZeroF.compareTo(0.0f)
+    println("strCmp=${s2 < s0},${s0 < s1},${s1 > s0},${s0 <= s0},${s1 >= s0},${"abc".compareTo("abd") < 0}")
+    println("fltSem=$ieeeEq,$ieeeLt,$ieeeEqNan,$cmpZeroD,$cmpNanInfD,$cmpNanNanD,$cmpZeroF")
+
+    // 4. Generic Comparable<T> dispatch (scalars, String, custom class) & sort / sortWith
+    val ints = arrayOf(5, 1, 9, 2, 8, 3, 7, 4, 6, 0, -3, 12, 11, -1, 10, 14, 13, 15)
+    ints.sort()
+    val intsSlice = ints.asMutableSlice(1, 4)
+    intsSlice.sortWith(::cmpDescInt)
+    val doubles = arrayOf(Double.NaN, 1.5, 0.0, Double.NEGATIVE_INFINITY, negZeroD, -2.5, Double.POSITIVE_INFINITY)
+    doubles.sort()
+    val strs = arrayListOf("pear", "apple", "banana", "a\u0000z", "a\u0000")
+    strs.sort()
+    strs.sortWith { a, b -> b.compareTo(a) }
+    val boxes = arrayOf(BoxNum(30), BoxNum(10), BoxNum(20))
+    boxes.sort()
+    val clInt = clampGeneric(15, 0, 10)
+    val clStr = clampGeneric("delta", "alpha", "charlie")
+    val clBox = clampGeneric(BoxNum(5), BoxNum(10), BoxNum(20))
+    println("sortInts=${ints.asSlice(0, 6)} bigEnd=${ints[17]} strSort=${strs[0]},${strs[1]},${strs[2]},${strs[3].encodeToUtf8()},${strs[4].encodeToUtf8()} boxSort=$boxes")
+    println("sortDbl=${doubles[0]},${doubles[1]},${doubles[2].toRawBits()},${doubles[3].toRawBits()},${doubles[4]},${doubles[5]},${doubles[6]}")
+    println("clamp=$clInt,$clStr,$clBox")
+}

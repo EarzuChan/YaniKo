@@ -1,0 +1,4 @@
+board=15|100|42|corner
+cache=1234|50|77|read=0|log=r=50;i1=10;r1=77;i2=2;i3=3;
+closure=0|369|12285
+cleared=0|0

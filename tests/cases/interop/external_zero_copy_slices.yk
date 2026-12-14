@@ -1,0 +1,84 @@
+// M4ex2 Phase 3: @External zero-copy Array<T>(?), Slice<T>(?), MutableSlice<T>(?)
+
+@Align(64)
+struct WideNode(var a: Int, var b: Int)
+
+@External("yk_ext_test.dll", name = "yk_ext_ptr_addr")
+fun extAddrArr(@Pointer arr: Array<Int>?): ULong
+
+@External("yk_ext_test.dll", name = "yk_ext_ptr_addr")
+fun extAddrSlice(@Pointer s: Slice<Int>?): ULong
+
+@External("yk_ext_test.dll", name = "yk_ext_ptr_addr")
+fun extAddrMutSlice(@MutablePointer s: MutableSlice<Int>?): ULong
+
+@External("yk_ext_test.dll", name = "yk_ext_sum_i32_ptr_opt")
+fun extSumPtrArr(@Pointer arr: Array<Int>?, count: Int): Int
+
+@External("yk_ext_test.dll", name = "yk_ext_sum_i32_ptr_opt")
+fun extSumPtrSlice(@Pointer s: Slice<Int>?, count: Int): Int
+
+@External("yk_ext_test.dll", name = "yk_ext_scale_i32_arr")
+fun extScaleMutArr(@MutablePointer arr: Array<Int>?, count: Int, factor: Int): Int
+
+@External("yk_ext_test.dll", name = "yk_ext_scale_i32_arr")
+fun extScaleMutSlice(@MutablePointer s: MutableSlice<Int>?, count: Int, factor: Int): Int
+
+@External("yk_ext_test.dll", name = "yk_ext_xor_bytes")
+fun extXorBytes(@MutablePointer buf: MutableSlice<UByte>?, count: Int, key: UByte): Int
+
+@External("yk_ext_test.dll", name = "yk_ext_bump_aligned64")
+fun extBumpWideArr(@MutablePointer arr: Array<WideNode>, count: Int, stride: Int, delta: Int): Int
+
+@External("yk_ext_test.dll", name = "yk_ext_bump_aligned64")
+fun extBumpWideSlice(@MutablePointer s: MutableSlice<WideNode>, count: Int, stride: Int, delta: Int): Int
+
+fun main() {
+    // 1. 零拷贝偏移地址等价性与 null -> NULL 校验
+    val arr = arrayOf(10, 20, 30, 40, 50)
+    val baseAddr = extAddrArr(arr)
+    val sliceAddr = extAddrSlice(arr.asSlice(2, 2))
+    val mutAddr = extAddrMutSlice(arr.asMutableSlice(3, 2))
+    val nullAddrA = extAddrArr(null)
+    val nullAddrS = extAddrSlice(null)
+    val nullAddrM = extAddrMutSlice(null)
+    println("addrDiff=${sliceAddr - baseAddr},${mutAddr - baseAddr},nulls=${nullAddrA},${nullAddrS},${nullAddrM}")
+
+    // 2. @Pointer Array<Int>(?) 与 Slice<Int>(?)（含子切片非零 offset）
+    val roNullA = extSumPtrArr(null, 3)
+    val roNullS = extSumPtrSlice(null, 3)
+    val roSumA = extSumPtrArr(arr, arr.size)
+    val sub = arr.asSlice(1, 3).slice(1, 2)
+    val roSumS = extSumPtrSlice(sub, sub.size)
+    println("ro=$roNullA,$roNullS,$roSumA,$roSumS")
+
+    // 3. @MutablePointer Array<Int>(?) 与 MutableSlice<Int>(?) 原地修改（含 val 切片、临时切片、ArrayList 切片）
+    val mutNullA = extScaleMutArr(null, 1, 2)
+    val mutNullM = extScaleMutSlice(null, 1, 2)
+    val mutSum1 = extScaleMutSlice(arr.asMutableSlice(1, 3), 3, 10)
+    val mview = arr.asMutableSlice(2, 2)
+    val mutSum2 = extScaleMutSlice(mview, mview.size, 2)
+    val mArr = arrayOf(1, 2, 3)
+    val mutSumA = extScaleMutArr(mArr, mArr.size, 5)
+    println("mut=$mutNullA,$mutNullM,$mutSum1,$mutSum2,$mutSumA arr=$arr mArr=$mArr")
+
+    // 4. @MutablePointer ArrayList<Int>.asMutableSlice 原地修改
+    val al = ArrayList<Int>(4)
+    al.add(3)
+    al.add(4)
+    al.add(5)
+    al.add(6)
+    val alScaled = extScaleMutSlice(al.asMutableSlice(1, 2), 2, 10)
+    println("alScaled=$alScaled al=$al")
+
+    // 5. @MutablePointer MutableSlice<UByte> 原地按字节改写（UTF-8 解码验证零拷贝）
+    val rawBytes = "ABCD".encodeToUtf8()
+    val xorSum = extXorBytes(rawBytes.asMutableSlice(1, 2), 2, 0x20u)
+    println("xor=$xorSum text=${rawBytes.decodeToUtf8()}")
+
+    // 6. @Align(64) 结构体数组与非零偏移 MutableSlice 零拷贝 C 跨步读写
+    val w = Array<WideNode>(4) { i -> WideNode(i + 1, (i + 1) * 10) }
+    val wSum1 = extBumpWideArr(w, 2, 64, 5)
+    val wSum2 = extBumpWideSlice(w.asMutableSlice(2, 2), 2, 64, 100)
+    println("wide=$wSum1,$wSum2 w0=${w[0].a},${w[0].b} w1=${w[1].a},${w[1].b} w2=${w[2].a},${w[2].b} w3=${w[3].a},${w[3].b}")
+}

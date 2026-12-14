@@ -25,22 +25,22 @@ class AlignedHolder(
 )
 
 @External("yk_ext_test.dll", name = "yk_ext_ptr_addr")
-fun addrOf32(@Ptr v: Aligned32): NUInt
+fun addrOf32(@Pointer v: Aligned32): NUInt
 
 @External("yk_ext_test.dll", name = "yk_ext_ptr_addr")
-fun addrOf64(@Ptr v: Aligned64): NUInt
+fun addrOf64(@Pointer v: Aligned64): NUInt
 
 @External("yk_ext_test.dll", name = "yk_ext_ptr_addr")
-fun addrOf256(@Ptr v: Aligned256): NUInt
+fun addrOf256(@Pointer v: Aligned256): NUInt
 
 @External("yk_ext_test.dll", name = "yk_ext_ptr_addr")
-fun addrOf1024(@Ptr v: Aligned1024): NUInt
+fun addrOf1024(@Pointer v: Aligned1024): NUInt
 
 @External("yk_ext_test.dll", name = "yk_ext_ptr_addr")
-fun addrOf4096(@Ptr v: Aligned4096): NUInt
+fun addrOf4096(@Pointer v: Aligned4096): NUInt
 
 @External("yk_ext_test.dll", name = "yk_ext_ptr_addr")
-fun addrOfFieldAligned(@Ptr v: FieldAligned): NUInt
+fun addrOfFieldAligned(@Pointer v: FieldAligned): NUInt
 
 var gA32 = Aligned32(1, 2L)
 var gA64 = Aligned64(3, 4)

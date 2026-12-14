@@ -46,6 +46,8 @@ enum class LirOp : uint8_t {
     CharAddInt,
     CharSubInt,
     CharSubChar,
+    FloatToBits,
+    FloatFromBits,
     StrLen,
     StrConcat,
     StrEq,
@@ -101,7 +103,14 @@ enum class LirOp : uint8_t {
     RawArrayLen,
     RawArrayGet,
     RawArraySet,
-    RawArrayCopy
+    RawArrayCopy,
+    RawArrayClear,
+    HeapOffField,
+    HeapOffIndex,
+    HeapOffRawElem,
+    HeapOffGet,
+    HeapOffSet,
+    HeapOffZero
 };
 
 struct LirInst {

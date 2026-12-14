@@ -1322,18 +1322,22 @@ bool TypeChecker::checkLValue(const AstExpr& expr, HirLValue& out, bool requireW
             out.steps.push_back(std::move(st));
             return true;
         }
-        if (m_types.get(baseType).kind == TypeKind::RawArray) {
+        if (m_types.get(baseType).kind == TypeKind::RawArray || (m_types.get(baseType).kind == TypeKind::Class && m_types.get(baseType).isBuiltinArray)) {
             if (rawIdxAsts.size() != 1) {
-                outErrReason = "RawArray indexing expects exactly 1 index";
+                outErrReason = "array indexing expects exactly 1 index";
                 return false;
             }
-            if (!baseExprHir) {
-                baseExprHir = checkExpr(*expr.object, INVALID_TYPE_ID, false);
+            if (baseIsLv) {
+                out = std::move(baseLv);
+            } else {
+                if (!baseExprHir) {
+                    baseExprHir = checkExpr(*expr.object, INVALID_TYPE_ID, false);
+                }
+                out.rootKind = HirLValue::RootKind::Expr;
+                out.loc = expr.object->loc;
+                out.rootType = baseType;
+                out.rootExpr = std::move(baseExprHir);
             }
-            out.rootKind = HirLValue::RootKind::Expr;
-            out.loc = expr.object->loc;
-            out.rootType = baseType;
-            out.rootExpr = std::move(baseExprHir);
             auto idxHir = checkExpr(*rawIdxAsts[0], m_types.intType(), false);
             if (m_types.isValid(idxHir->type) && idxHir->type != m_types.intType() && idxHir->type != m_types.nothingType()) {
                 diagError(m_currentFile, rawIdxAsts[0]->loc, "array index must have type 'Int', got '" + m_types.nameOf(idxHir->type) + "'");
@@ -1342,7 +1346,7 @@ bool TypeChecker::checkLValue(const AstExpr& expr, HirLValue& out, bool requireW
             st.kind = HirLValueStep::Kind::RawArrayIndex;
             st.loc = expr.loc;
             st.indexExpr = std::move(idxHir);
-            st.resultType = m_types.get(baseType).elemType;
+            st.resultType = (m_types.get(baseType).kind == TypeKind::RawArray) ? m_types.get(baseType).elemType : m_types.builtinArrayElemType(baseType);
             out.steps.push_back(std::move(st));
             return true;
         }
@@ -1373,13 +1377,17 @@ bool TypeChecker::checkLValue(const AstExpr& expr, HirLValue& out, bool requireW
             outErrReason = "type '" + m_types.nameOf(baseType) + "' does not define 'operator fun set'";
             return false;
         }
-        if (!m_types.isValid(elemType) && setM.found) {
+        TypeId setValType = INVALID_TYPE_ID;
+        if (setM.found) {
             size_t valParamIdx = setM.isVirtual ? idxTypes.size() : (1u + idxTypes.size());
             if (valParamIdx < setM.paramTypes.size()) {
-                elemType = setM.paramTypes[valParamIdx];
+                setValType = setM.paramTypes[valParamIdx];
             }
         }
-        if (m_types.get(baseType).kind == TypeKind::Struct) {
+        if (!m_types.isValid(elemType) && m_types.isValid(setValType)) {
+            elemType = setValType;
+        }
+        if (m_types.get(baseType).kind == TypeKind::Struct && (!setM.found || setM.isMutating)) {
             if (!checkLValue(*expr.object, out, requireWritable && setM.isMutating, outErrReason)) {
                 return false;
             }
@@ -1401,6 +1409,7 @@ bool TypeChecker::checkLValue(const AstExpr& expr, HirLValue& out, bool requireW
         st.setterSlotIdx = setM.slotIdx;
         st.indexArgs = std::move(idxHirs);
         st.resultType = elemType;
+        st.setterResultType = m_types.isValid(setValType) ? setValType : elemType;
         out.steps.push_back(std::move(st));
         return true;
     }
@@ -1940,14 +1949,14 @@ std::vector<HirCallArgInit> TypeChecker::checkAndOrderCallArgs(const std::vector
             HirLValue lv;
             std::string lvErr;
             if (!ca.value || !checkLValue(*ca.value, lv, true, lvErr)) {
-                diagError(m_currentFile, ca.loc, "argument for @MutPtr parameter '" + paramNames[paramOffset + targetPi] + "' must be a writable lvalue" + (lvErr.empty() ? "" : (": " + lvErr)));
+                diagError(m_currentFile, ca.loc, "argument for @MutablePointer parameter '" + paramNames[paramOffset + targetPi] + "' must be a writable lvalue" + (lvErr.empty() ? "" : (": " + lvErr)));
                 std::unique_ptr<HirExpr> fallback = ca.value ? checkExpr(*ca.value, expected, false) : std::make_unique<HirExpr>();
                 result.push_back(HirCallArgInit{static_cast<uint32_t>(paramOffset + targetPi), std::move(fallback)});
                 continue;
             }
             TypeId lvType = lv.steps.empty() ? lv.rootType : lv.steps.back().resultType;
             if (m_types.isValid(expected) && m_types.isValid(lvType) && lvType != expected) {
-                diagError(m_currentFile, ca.loc, "argument type mismatch for @MutPtr parameter '" + paramNames[paramOffset + targetPi] + "': expected '" + m_types.nameOf(expected) + "', got '" + m_types.nameOf(lvType) + "'");
+                diagError(m_currentFile, ca.loc, "argument type mismatch for @MutablePointer parameter '" + paramNames[paramOffset + targetPi] + "': expected '" + m_types.nameOf(expected) + "', got '" + m_types.nameOf(lvType) + "'");
             }
             HirCallArgInit init;
             init.paramIndex = static_cast<uint32_t>(paramOffset + targetPi);
@@ -2728,6 +2737,12 @@ std::unique_ptr<HirStmt> TypeChecker::checkAssignStmt(const AstStmt& stmt) {
         diagError(m_currentFile, stmt.loc, "cannot reassign 'this' directly");
     }
     TypeId targetType = out->lvalue.steps.empty() ? out->lvalue.rootType : out->lvalue.steps.back().resultType;
+    if (stmt.assignOp == AssignOp::Assign && !out->lvalue.steps.empty()) {
+        const auto& backStep = out->lvalue.steps.back();
+        if (backStep.kind == HirLValueStep::Kind::OperatorIndex && m_types.isValid(backStep.setterResultType)) {
+            targetType = backStep.setterResultType;
+        }
+    }
     out->varType = targetType;
 
     auto rhsHir = checkExpr(*stmt.value, (stmt.assignOp == AssignOp::Assign || m_types.isNumeric(targetType)) ? targetType : INVALID_TYPE_ID, false);
@@ -2791,6 +2806,12 @@ std::unique_ptr<HirStmt> TypeChecker::checkIncDecStmt(const AstStmt& stmt) {
         diagError(m_currentFile, stmt.loc, "cannot increment/decrement 'this' directly");
     }
     TypeId targetType = out->lvalue.steps.empty() ? out->lvalue.rootType : out->lvalue.steps.back().resultType;
+    if (stmt.assignOp == AssignOp::Assign && !out->lvalue.steps.empty()) {
+        const auto& backStep = out->lvalue.steps.back();
+        if (backStep.kind == HirLValueStep::Kind::OperatorIndex && m_types.isValid(backStep.setterResultType)) {
+            targetType = backStep.setterResultType;
+        }
+    }
     out->varType = targetType;
     if (m_types.isValid(targetType) && !m_types.isNumeric(targetType) && targetType != m_types.charType()) {
         std::string opName = stmt.isIncrement ? "inc" : "dec";
@@ -2901,36 +2922,82 @@ std::unique_ptr<HirStmt> TypeChecker::checkForStmt(const AstStmt& stmt) {
         TypeKind k = m_types.get(iterType).kind;
         if (k == TypeKind::Range || k == TypeKind::InlineArray) {
             elemType = m_types.get(iterType).elemType;
+        } else if (k == TypeKind::Class && m_types.get(iterType).isBuiltinArray) {
+            out->forIsIndexedArray = true;
+            elemType = m_types.builtinArrayElemType(iterType);
+        } else if (k == TypeKind::Struct && (m_types.get(iterType).genericBaseName == "Slice" || m_types.get(iterType).genericBaseName == "MutableSlice") && !m_types.get(iterType).genericDisplayArgs.empty()) {
+            auto sit = m_structs.find(iterType);
+            if (sit != m_structs.end() && sit->second.ownerModule == "std") {
+                out->forIsIndexedSlice = true;
+                elemType = m_types.get(iterType).genericDisplayArgs[0];
+            } else {
+                goto check_for_list_or_iter;
+            }
         } else if (k == TypeKind::String) {
             elemType = m_types.charType();
         } else {
-            OperatorMatch itM = lookupOperatorMethod(iterType, "iterator", {}, false);
-            if (itM.found && m_types.isValid(itM.returnType)) {
-                TypeId itObjType = itM.returnType;
-                OperatorMatch hasM = lookupOperatorMethod(itObjType, "hasNext", {}, false);
-                OperatorMatch nextM = lookupOperatorMethod(itObjType, "next", {}, true);
-                if (hasM.found && hasM.returnType == m_types.booleanType() && nextM.found && m_types.isValid(nextM.returnType)) {
-                    out->forIsIterator = true;
-                    out->forIterObjType = itObjType;
-                    out->forIteratorFn = itM.funcId;
-                    out->forIteratorVirtual = itM.isVirtual;
-                    out->forIteratorIfaceHash = itM.ifaceHash;
-                    out->forIteratorSlotIdx = itM.slotIdx;
-                    out->forHasNextFn = hasM.funcId;
-                    out->forHasNextVirtual = hasM.isVirtual;
-                    out->forHasNextIfaceHash = hasM.ifaceHash;
-                    out->forHasNextSlotIdx = hasM.slotIdx;
-                    out->forNextFn = nextM.funcId;
-                    out->forNextVirtual = nextM.isVirtual;
-                    out->forNextIfaceHash = nextM.ifaceHash;
-                    out->forNextSlotIdx = nextM.slotIdx;
-                    out->forNextIsMutating = nextM.isMutating;
-                    elemType = nextM.returnType;
-                } else {
-                    diagError(m_currentFile, stmt.iterable->loc, "iterator type '" + m_types.nameOf(itObjType) + "' must define 'operator fun hasNext(): Boolean' and 'operator fun next()'");
+        check_for_list_or_iter:;
+            bool matchedArrayList = false;
+            if (k == TypeKind::Class) {
+                TypeId canonIter = m_types.canonicalOf(iterType);
+                const auto& canonTi = m_types.get(canonIter);
+                auto sit = m_structs.find(iterType);
+                if (canonTi.genericBaseName == "ArrayList" && sit != m_structs.end() && sit->second.ownerModule == "std") {
+                    const auto& viewMeta = sit->second;
+                    uint32_t sizeGetterFn = INVALID_LIR_ID;
+                    if (auto spIt = viewMeta.props.find("size"); spIt != viewMeta.props.end()) {
+                        sizeGetterFn = spIt->second.getterFuncId;
+                    }
+                    uint32_t getFn = INVALID_LIR_ID;
+                    if (auto git = viewMeta.methodOverloads.find("get"); git != viewMeta.methodOverloads.end()) {
+                        for (uint32_t mid : git->second) {
+                            if (m_funcSigs[mid].paramTypes.size() == 2u && m_funcSigs[mid].paramTypes[1] == m_types.intType()) {
+                                getFn = mid;
+                                break;
+                            }
+                        }
+                    }
+                    if (sizeGetterFn != INVALID_LIR_ID && getFn != INVALID_LIR_ID) {
+                        matchedArrayList = true;
+                        out->forIsIndexedList = true;
+                        out->forListSizeGetterFn = sizeGetterFn;
+                        out->forListGetFn = getFn;
+                        elemType = m_funcSigs[getFn].returnType;
+                        if (auto lrit = viewMeta.logicalMethodRetTypes.find(getFn); lrit != viewMeta.logicalMethodRetTypes.end() && m_types.isValid(lrit->second)) {
+                            elemType = lrit->second;
+                        }
+                    }
                 }
-            } else {
-                diagError(m_currentFile, stmt.iterable->loc, "type '" + m_types.nameOf(iterType) + "' is not iterable in 'for' loop");
+            }
+            if (!matchedArrayList) {
+                OperatorMatch itM = lookupOperatorMethod(iterType, "iterator", {}, false);
+                if (itM.found && m_types.isValid(itM.returnType)) {
+                    TypeId itObjType = itM.returnType;
+                    OperatorMatch hasM = lookupOperatorMethod(itObjType, "hasNext", {}, false);
+                    OperatorMatch nextM = lookupOperatorMethod(itObjType, "next", {}, true);
+                    if (hasM.found && hasM.returnType == m_types.booleanType() && nextM.found && m_types.isValid(nextM.returnType)) {
+                        out->forIsIterator = true;
+                        out->forIterObjType = itObjType;
+                        out->forIteratorFn = itM.funcId;
+                        out->forIteratorVirtual = itM.isVirtual;
+                        out->forIteratorIfaceHash = itM.ifaceHash;
+                        out->forIteratorSlotIdx = itM.slotIdx;
+                        out->forHasNextFn = hasM.funcId;
+                        out->forHasNextVirtual = hasM.isVirtual;
+                        out->forHasNextIfaceHash = hasM.ifaceHash;
+                        out->forHasNextSlotIdx = hasM.slotIdx;
+                        out->forNextFn = nextM.funcId;
+                        out->forNextVirtual = nextM.isVirtual;
+                        out->forNextIfaceHash = nextM.ifaceHash;
+                        out->forNextSlotIdx = nextM.slotIdx;
+                        out->forNextIsMutating = nextM.isMutating;
+                        elemType = nextM.returnType;
+                    } else {
+                        diagError(m_currentFile, stmt.iterable->loc, "iterator type '" + m_types.nameOf(itObjType) + "' must define 'operator fun hasNext(): Boolean' and 'operator fun next()'");
+                    }
+                } else {
+                    diagError(m_currentFile, stmt.iterable->loc, "type '" + m_types.nameOf(iterType) + "' is not iterable in 'for' loop");
+                }
             }
         }
     }
@@ -3526,18 +3593,78 @@ std::unique_ptr<HirExpr> TypeChecker::checkWhenExpr(const AstExpr& expr, TypeId 
     return out;
 }
 
+std::unique_ptr<HirExpr> TypeChecker::checkZeroedCall(const AstExpr& expr, TypeId expectedType) {
+    auto out = std::make_unique<HirExpr>();
+    out->kind = HirExpr::Kind::ZeroInit;
+    out->loc = expr.loc;
+    out->type = m_types.invalidType();
+
+    if (expr.trailingLambda != nullptr) {
+        diagError(m_currentFile, expr.trailingLambda->loc, "'zeroed' does not accept a trailing lambda");
+    }
+    if (!expr.callArgs.empty()) {
+        diagError(m_currentFile, expr.callArgs[0].loc, "'zeroed<T>()' expects 0 arguments");
+    }
+
+    TypeId targetType = INVALID_TYPE_ID;
+    if (!m_typeParamStack.empty() && expr.callTypeArgs.size() == 1u) {
+        std::unordered_set<std::string> activeTps;
+        for (const auto& scope : m_typeParamStack) {
+            for (const auto& kv : scope.bindings) {
+                activeTps.insert(kv.first);
+            }
+        }
+        std::string badTp;
+        if (astTypeUsesUnwrappedTypeParam(expr.callTypeArgs[0], activeTps, badTp)) {
+            diagError(m_currentFile, expr.loc, "cannot call 'zeroed' with unconstrained type parameter '" + badTp + "'; require a concrete zero-initializable type");
+            return out;
+        }
+    }
+    if (expr.callTypeArgs.size() == 1) {
+        targetType = resolveTypeName(expr.callTypeArgs[0], m_currentFile);
+        if (m_types.isValid(targetType)) {
+            checkNotMaterializedNullableNothing(targetType, expr.callTypeArgs[0].loc, m_currentFile, "'zeroed'");
+        }
+    } else if (expr.callTypeArgs.empty() && m_types.isValid(expectedType) && checkNotMaterializedNullableNothing(expectedType, expr.loc, m_currentFile, "'zeroed'")) {
+        targetType = expectedType;
+    } else if (expr.callTypeArgs.size() > 1) {
+        diagError(m_currentFile, expr.loc, "'zeroed' expects exactly 1 type argument: zeroed<T>()");
+        return out;
+    } else {
+        diagError(m_currentFile, expr.loc, "cannot infer type argument for 'zeroed<T>()'; specify it explicitly");
+        return out;
+    }
+
+    if (!m_types.isValid(targetType) || targetType == m_types.nothingType() || targetType == m_types.nullableNothingType()) {
+        return out;
+    }
+
+    checkTypePrivateDepLeak(targetType, expr.loc, m_currentFile);
+    if (auto sit = m_structs.find(targetType); sit != m_structs.end()) {
+        checkPublicInlineAccess(sit->second.visibility, sit->second.isPublishedApi, m_types.nameOf(targetType), expr.loc);
+    }
+
+    std::string zeroErr;
+    if (!isZeroInitializableType(targetType, m_currentFile, &zeroErr)) {
+        diagError(m_currentFile, expr.loc, "type '" + m_types.nameOf(targetType) + "' cannot be zero-initialized via 'zeroed'" + (zeroErr.empty() ? "" : (": " + zeroErr)));
+        return out;
+    }
+    out->type = targetType;
+    return out;
+}
+
 std::unique_ptr<HirExpr> TypeChecker::checkInlineArrayCtor(const AstExpr& expr, TypeId expectedType) {
     auto out = std::make_unique<HirExpr>();
     out->kind = HirExpr::Kind::ArrayInitLambda;
     out->loc = expr.loc;
 
     if (expr.callTypeArgs.size() != 1 || !expr.callArrayLenExpr) {
-        diagError(m_currentFile, expr.loc, "InlineArray expects InlineArray<T, N> { i -> ... }");
+        diagError(m_currentFile, expr.loc, "InlineArray expects InlineArray<T, N>() or InlineArray<T, N> { i -> ... }");
         out->type = m_types.invalidType();
         return out;
     }
-    if (!expr.trailingLambda || !expr.callArgs.empty()) {
-        diagError(m_currentFile, expr.loc, "InlineArray constructor requires an initializer lambda { i -> ... }");
+    if (!expr.callArgs.empty()) {
+        diagError(m_currentFile, expr.callArgs[0].loc, "InlineArray constructor does not accept value arguments");
         out->type = m_types.invalidType();
         return out;
     }
@@ -3563,6 +3690,28 @@ std::unique_ptr<HirExpr> TypeChecker::checkInlineArrayCtor(const AstExpr& expr, 
 
     TypeId arrType = m_types.internArray(elemType, static_cast<uint32_t>(n));
     out->type = arrType;
+
+    if (!expr.trailingLambda) {
+        if (!m_typeParamStack.empty() && expr.callTypeArgs.size() == 1u) {
+            std::unordered_set<std::string> activeTps;
+            for (const auto& scope : m_typeParamStack) {
+                for (const auto& kv : scope.bindings) {
+                    activeTps.insert(kv.first);
+                }
+            }
+            std::string badTp;
+            if (astTypeUsesUnwrappedTypeParam(expr.callTypeArgs[0], activeTps, badTp)) {
+                diagError(m_currentFile, expr.loc, "cannot construct zero-initialized 'InlineArray' with unconstrained type parameter '" + badTp + "'; require a concrete zero-initializable type");
+            }
+        }
+        std::string zeroErr;
+        if (!isZeroInitializableType(elemType, m_currentFile, &zeroErr)) {
+            diagError(m_currentFile, expr.loc, "InlineArray<T, N>() requires a zero-initializable element type, got '" + m_types.nameOf(elemType) + "'" + (zeroErr.empty() ? "" : (": " + zeroErr)));
+        }
+        out->kind = HirExpr::Kind::ZeroInit;
+        (void)expectedType;
+        return out;
+    }
 
     pushScope();
     std::string idxName = "it";
@@ -3593,6 +3742,10 @@ std::unique_ptr<HirExpr> TypeChecker::checkInlineArrayCtor(const AstExpr& expr, 
     }
     out->arrayInitBody = coerceExprToType(std::move(out->arrayInitBody), elemType, tl.loc, nullptr);
     popScope();
+    if (isPureZeroInitExpr(out->arrayInitBody.get()) && isZeroInitializableType(elemType, m_currentFile)) {
+        out->kind = HirExpr::Kind::ZeroInit;
+        out->arrayInitBody.reset();
+    }
     (void)expectedType;
     return out;
 }
@@ -3655,6 +3808,459 @@ std::unique_ptr<HirExpr> TypeChecker::checkInlineArrayOf(const AstExpr& expr, Ty
 
     out->type = m_types.internArray(elemType, static_cast<uint32_t>(out->arrayElems.size()));
     return out;
+}
+
+std::unique_ptr<HirExpr> TypeChecker::checkArrayCtor(const AstExpr& expr, TypeId expectedType) {
+    auto errOut = [&]() {
+        auto err = std::make_unique<HirExpr>();
+        err->kind = HirExpr::Kind::UnitLit;
+        err->loc = expr.loc;
+        err->type = m_types.invalidType();
+        return err;
+    };
+    if (expr.callArrayLenExpr != nullptr) {
+        diagError(m_currentFile, expr.loc, "Array<T> takes runtime length argument 'Array<T>(size)', not compile-time 'Array<T, N>'");
+        return errOut();
+    }
+    auto argViews = buildCallArgViews(expr.callArgs, expr.trailingLambda.get(), "Array");
+    for (const auto& av : argViews) {
+        if (av.isSpread) {
+            diagError(m_currentFile, av.loc, "spread operator '*' is not allowed in 'Array' constructor");
+            return errOut();
+        }
+    }
+    if (argViews.empty() || argViews.size() > 2u) {
+        diagError(m_currentFile, expr.loc, "Array constructor expects 'Array<T>(size)' or 'Array<T>(size) { i -> ... }'");
+        return errOut();
+    }
+
+    TypeId elemType = INVALID_TYPE_ID;
+    if (expr.callTypeArgs.size() == 1u) {
+        elemType = resolveTypeName(expr.callTypeArgs[0], m_currentFile);
+        if (m_types.isValid(elemType) && !checkNotMaterializedNullableNothing(elemType, expr.callTypeArgs[0].loc, m_currentFile, "'Array'")) {
+            return errOut();
+        }
+    } else if (expr.callTypeArgs.size() > 1u) {
+        diagError(m_currentFile, expr.loc, "'Array' expects at most 1 type argument: Array<T>");
+        return errOut();
+    } else if (m_types.isValid(expectedType)) {
+        TypeId expBase = m_types.unwrapNullable(expectedType);
+        if (m_types.get(expBase).kind == TypeKind::Class && m_types.get(expBase).isBuiltinArray) {
+            elemType = m_types.builtinArrayElemType(expBase);
+        }
+    }
+
+    if (!argViews[0].name.empty() && argViews[0].name != "size") {
+        diagError(m_currentFile, argViews[0].loc, "unexpected named argument '" + argViews[0].name + "' in 'Array' constructor");
+    }
+    auto sizeHir = checkExpr(*argViews[0].value, m_types.intType(), false);
+    if (m_types.isValid(sizeHir->type) && sizeHir->type != m_types.intType() && sizeHir->type != m_types.nothingType()) {
+        diagError(m_currentFile, argViews[0].loc, "'Array' size must have type 'Int', got '" + m_types.nameOf(sizeHir->type) + "'");
+    }
+    sizeHir = coerceExprToType(std::move(sizeHir), m_types.intType(), argViews[0].loc, nullptr);
+
+    if (argViews.size() == 1u) {
+        if (!m_typeParamStack.empty() && expr.callTypeArgs.size() == 1u) {
+            std::unordered_set<std::string> activeTps;
+            for (const auto& scope : m_typeParamStack) {
+                for (const auto& kv : scope.bindings) {
+                    activeTps.insert(kv.first);
+                }
+            }
+            std::string badTp;
+            if (astTypeUsesUnwrappedTypeParam(expr.callTypeArgs[0], activeTps, badTp)) {
+                diagError(m_currentFile, expr.loc, "cannot construct zero-initialized 'Array' with unconstrained type parameter '" + badTp + "'; require a concrete zero-initializable type");
+                return errOut();
+            }
+        }
+        if (!m_types.isValid(elemType)) {
+            diagError(m_currentFile, expr.loc, "cannot infer element type for 'Array<T>(size)'; specify type argument explicitly");
+            return errOut();
+        }
+        if (elemType == m_types.nothingType() || elemType == m_types.nullableNothingType()) {
+            diagError(m_currentFile, expr.loc, "invalid Array element type '" + m_types.nameOf(elemType) + "'");
+            return errOut();
+        }
+        checkTypePrivateDepLeak(elemType, expr.loc, m_currentFile);
+        std::string zeroErr;
+        if (!isZeroInitializableType(elemType, m_currentFile, &zeroErr)) {
+            diagError(m_currentFile, expr.loc, "Array<T>(size) requires a zero-initializable element type, got '" + m_types.nameOf(elemType) + "'" + (zeroErr.empty() ? "" : (": " + zeroErr)));
+            return errOut();
+        }
+        TypeId arrTid = instantiateGenericType("Array", {elemType}, expr.loc, m_currentFile);
+        if (!m_types.isValid(arrTid)) {
+            return errOut();
+        }
+        return buildArrayAllocHir(arrTid, std::move(sizeHir), expr.loc);
+    }
+
+    if (!argViews[1].name.empty() && argViews[1].name != "init") {
+        diagError(m_currentFile, argViews[1].loc, "unexpected named argument '" + argViews[1].name + "' in 'Array' constructor");
+    }
+
+    auto makeIntLit = [&](uint64_t v, const SourceLoc& loc) {
+        auto lit = std::make_unique<HirExpr>();
+        lit->kind = HirExpr::Kind::IntLit;
+        lit->loc = loc;
+        lit->type = m_types.intType();
+        lit->rawIntBits = v;
+        return lit;
+    };
+    auto makeLocalRef = [&](uint32_t lid, TypeId ty, const SourceLoc& loc) {
+        auto r = std::make_unique<HirExpr>();
+        r->kind = HirExpr::Kind::LocalRef;
+        r->loc = loc;
+        r->symbolId = lid;
+        r->type = ty;
+        return r;
+    };
+    auto makeVarDecl = [&](uint32_t lid, const std::string& vname, TypeId ty, bool isVal, std::unique_ptr<HirExpr> init, const SourceLoc& loc) {
+        auto vd = std::make_unique<HirStmt>();
+        vd->kind = HirStmt::Kind::VarDecl;
+        vd->loc = loc;
+        vd->varId = lid;
+        vd->varName = vname;
+        vd->varType = ty;
+        vd->isVal = isVal;
+        vd->value = std::move(init);
+        return vd;
+    };
+
+    const AstExpr& initAst = *argViews[1].value;
+    if (initAst.kind == AstExpr::Kind::Lambda) {
+        pushScope();
+        std::string idxName = "it";
+        if (initAst.hasExplicitArrow) {
+            if (initAst.lambdaParams.size() != 1u || initAst.lambdaParams[0].isDestructure) {
+                diagError(m_currentFile, initAst.loc, "Array initializer lambda expects 1 index parameter");
+            } else {
+                if (initAst.lambdaParams[0].hasTypeAnnot) {
+                    TypeId pt = resolveTypeName(initAst.lambdaParams[0].typeAnnot, m_currentFile);
+                    if (m_types.isValid(pt) && pt != m_types.intType()) {
+                        diagError(m_currentFile, initAst.loc, "Array initializer lambda parameter must have type 'Int', got '" + m_types.nameOf(pt) + "'");
+                    }
+                }
+                idxName = initAst.lambdaParams[0].name;
+            }
+        } else if (!initAst.lambdaParams.empty()) {
+            idxName = initAst.lambdaParams[0].name;
+        }
+        LocalBinding idxLb;
+        idxLb.id = allocLocalId();
+        idxLb.isParam = false;
+        idxLb.isVal = true;
+        idxLb.type = m_types.intType();
+        if (idxName != "_") {
+            declareLocal(idxName, idxLb, initAst.loc);
+        }
+
+        auto lamBody = checkExpr(*initAst.lambdaBody, elemType, false);
+        popScope();
+
+        if (!m_types.isValid(elemType) && m_types.isValid(lamBody->type) && lamBody->type != m_types.nothingType() && lamBody->type != m_types.nullableNothingType()) {
+            elemType = lamBody->type;
+        }
+        if (!m_types.isValid(elemType) || elemType == m_types.nothingType() || elemType == m_types.nullableNothingType()) {
+            diagError(m_currentFile, expr.loc, "cannot infer valid element type for 'Array'");
+            return errOut();
+        }
+        if (m_types.isValid(lamBody->type) && !m_types.isSubtype(lamBody->type, elemType) && lamBody->type != m_types.nothingType()) {
+            diagError(m_currentFile, initAst.loc, "Array initializer type mismatch: expected '" + m_types.nameOf(elemType) + "', got '" + m_types.nameOf(lamBody->type) + "'");
+        }
+        lamBody = coerceExprToType(std::move(lamBody), elemType, initAst.loc, nullptr);
+
+        TypeId arrTid = instantiateGenericType("Array", {elemType}, expr.loc, m_currentFile);
+        if (!m_types.isValid(arrTid)) {
+            return errOut();
+        }
+        if (isPureZeroInitExpr(lamBody.get()) && isZeroInitializableType(elemType, m_currentFile)) {
+            return buildArrayAllocHir(arrTid, std::move(sizeHir), expr.loc);
+        }
+
+        auto blk = std::make_unique<HirExpr>();
+        blk->kind = HirExpr::Kind::Block;
+        blk->loc = expr.loc;
+        blk->type = arrTid;
+
+        uint32_t nLocal = allocLocalId();
+        blk->stmts.push_back(makeVarDecl(nLocal, "__arr_n", m_types.intType(), true, std::move(sizeHir), expr.loc));
+        uint32_t arrLocal = allocLocalId();
+        blk->stmts.push_back(makeVarDecl(arrLocal, "__arr", arrTid, true, buildArrayAllocHir(arrTid, makeLocalRef(nLocal, m_types.intType(), expr.loc), expr.loc), expr.loc));
+        uint32_t idxLocal = allocLocalId();
+        blk->stmts.push_back(makeVarDecl(idxLocal, "__arr_i", m_types.intType(), false, makeIntLit(0ULL, expr.loc), expr.loc));
+
+        auto cond = std::make_unique<HirExpr>();
+        cond->kind = HirExpr::Kind::Binary;
+        cond->loc = expr.loc;
+        cond->binaryOp = HirBinaryOp::Lt;
+        cond->type = m_types.booleanType();
+        cond->lhs = makeLocalRef(idxLocal, m_types.intType(), expr.loc);
+        cond->rhs = makeLocalRef(nLocal, m_types.intType(), expr.loc);
+
+        auto loopBody = std::make_unique<HirExpr>();
+        loopBody->kind = HirExpr::Kind::Block;
+        loopBody->loc = initAst.loc;
+        loopBody->type = m_types.unitType();
+        loopBody->stmts.push_back(makeVarDecl(idxLb.id, idxName, m_types.intType(), true, makeLocalRef(idxLocal, m_types.intType(), initAst.loc), initAst.loc));
+
+        auto storeSt = std::make_unique<HirStmt>();
+        storeSt->kind = HirStmt::Kind::Assign;
+        storeSt->loc = initAst.loc;
+        storeSt->assignOp = AssignOp::Assign;
+        storeSt->lvalue.rootKind = HirLValue::RootKind::Local;
+        storeSt->lvalue.rootId = arrLocal;
+        storeSt->lvalue.rootType = arrTid;
+        HirLValueStep step;
+        step.kind = HirLValueStep::Kind::RawArrayIndex;
+        step.loc = initAst.loc;
+        step.indexExpr = makeLocalRef(idxLocal, m_types.intType(), initAst.loc);
+        step.resultType = elemType;
+        storeSt->lvalue.steps.push_back(std::move(step));
+        storeSt->value = std::move(lamBody);
+        loopBody->stmts.push_back(std::move(storeSt));
+
+        auto addOne = std::make_unique<HirExpr>();
+        addOne->kind = HirExpr::Kind::Binary;
+        addOne->loc = expr.loc;
+        addOne->binaryOp = HirBinaryOp::Add;
+        addOne->type = m_types.intType();
+        addOne->lhs = makeLocalRef(idxLocal, m_types.intType(), expr.loc);
+        addOne->rhs = makeIntLit(1ULL, expr.loc);
+        auto incSt = std::make_unique<HirStmt>();
+        incSt->kind = HirStmt::Kind::Assign;
+        incSt->loc = expr.loc;
+        incSt->assignOp = AssignOp::Assign;
+        incSt->lvalue.rootKind = HirLValue::RootKind::Local;
+        incSt->lvalue.rootId = idxLocal;
+        incSt->lvalue.rootType = m_types.intType();
+        incSt->value = std::move(addOne);
+        loopBody->stmts.push_back(std::move(incSt));
+
+        auto wh = std::make_unique<HirStmt>();
+        wh->kind = HirStmt::Kind::While;
+        wh->loc = expr.loc;
+        wh->loopId = nextLoopId();
+        wh->cond = std::move(cond);
+        wh->body = std::move(loopBody);
+        blk->stmts.push_back(std::move(wh));
+        blk->tailExpr = makeLocalRef(arrLocal, arrTid, expr.loc);
+        return blk;
+    }
+
+    TypeId expFnType = m_types.isValid(elemType) ? m_types.internFunction({m_types.intType()}, elemType) : INVALID_TYPE_ID;
+    auto fnHir = checkExpr(initAst, expFnType, false);
+    TypeId fnType = fnHir->type;
+    if (!m_types.isValid(fnType) || m_types.get(fnType).kind != TypeKind::Function || m_types.get(fnType).funcParamTypes.size() != 1u || m_types.get(fnType).funcParamTypes[0] != m_types.intType()) {
+        diagError(m_currentFile, argViews[1].loc, "Array initializer must be '(Int) -> T'");
+        return errOut();
+    }
+    TypeId retElem = m_types.get(fnType).funcReturnType;
+    if (!m_types.isValid(elemType)) {
+        elemType = retElem;
+    } else if (!m_types.isSubtype(retElem, elemType)) {
+        diagError(m_currentFile, argViews[1].loc, "Array initializer return type mismatch: expected '" + m_types.nameOf(elemType) + "', got '" + m_types.nameOf(retElem) + "'");
+    }
+    if (!m_types.isValid(elemType) || elemType == m_types.nothingType() || elemType == m_types.nullableNothingType()) {
+        diagError(m_currentFile, expr.loc, "invalid Array element type");
+        return errOut();
+    }
+    TypeId arrTid = instantiateGenericType("Array", {elemType}, expr.loc, m_currentFile);
+    if (!m_types.isValid(arrTid)) {
+        return errOut();
+    }
+
+    auto blk = std::make_unique<HirExpr>();
+    blk->kind = HirExpr::Kind::Block;
+    blk->loc = expr.loc;
+    blk->type = arrTid;
+
+    uint32_t nLocal = allocLocalId();
+    blk->stmts.push_back(makeVarDecl(nLocal, "__arr_n", m_types.intType(), true, std::move(sizeHir), expr.loc));
+    uint32_t arrLocal = allocLocalId();
+    blk->stmts.push_back(makeVarDecl(arrLocal, "__arr", arrTid, true, buildArrayAllocHir(arrTid, makeLocalRef(nLocal, m_types.intType(), expr.loc), expr.loc), expr.loc));
+    uint32_t fnLocal = allocLocalId();
+    blk->stmts.push_back(makeVarDecl(fnLocal, "__arr_fn", fnType, true, std::move(fnHir), argViews[1].loc));
+    uint32_t idxLocal = allocLocalId();
+    blk->stmts.push_back(makeVarDecl(idxLocal, "__arr_i", m_types.intType(), false, makeIntLit(0ULL, expr.loc), expr.loc));
+
+    auto cond = std::make_unique<HirExpr>();
+    cond->kind = HirExpr::Kind::Binary;
+    cond->loc = expr.loc;
+    cond->binaryOp = HirBinaryOp::Lt;
+    cond->type = m_types.booleanType();
+    cond->lhs = makeLocalRef(idxLocal, m_types.intType(), expr.loc);
+    cond->rhs = makeLocalRef(nLocal, m_types.intType(), expr.loc);
+
+    auto loopBody = std::make_unique<HirExpr>();
+    loopBody->kind = HirExpr::Kind::Block;
+    loopBody->loc = argViews[1].loc;
+    loopBody->type = m_types.unitType();
+
+    auto call = std::make_unique<HirExpr>();
+    call->kind = HirExpr::Kind::ClosureCall;
+    call->loc = argViews[1].loc;
+    call->type = retElem;
+    call->object = makeLocalRef(fnLocal, fnType, argViews[1].loc);
+    call->callArgs.push_back(HirCallArgInit{0u, makeLocalRef(idxLocal, m_types.intType(), argViews[1].loc)});
+
+    auto storeSt = std::make_unique<HirStmt>();
+    storeSt->kind = HirStmt::Kind::Assign;
+    storeSt->loc = argViews[1].loc;
+    storeSt->assignOp = AssignOp::Assign;
+    storeSt->lvalue.rootKind = HirLValue::RootKind::Local;
+    storeSt->lvalue.rootId = arrLocal;
+    storeSt->lvalue.rootType = arrTid;
+    HirLValueStep step;
+    step.kind = HirLValueStep::Kind::RawArrayIndex;
+    step.loc = argViews[1].loc;
+    step.indexExpr = makeLocalRef(idxLocal, m_types.intType(), argViews[1].loc);
+    step.resultType = elemType;
+    storeSt->lvalue.steps.push_back(std::move(step));
+    storeSt->value = coerceExprToType(std::move(call), elemType, argViews[1].loc, nullptr);
+    loopBody->stmts.push_back(std::move(storeSt));
+
+    auto addOne = std::make_unique<HirExpr>();
+    addOne->kind = HirExpr::Kind::Binary;
+    addOne->loc = expr.loc;
+    addOne->binaryOp = HirBinaryOp::Add;
+    addOne->type = m_types.intType();
+    addOne->lhs = makeLocalRef(idxLocal, m_types.intType(), expr.loc);
+    addOne->rhs = makeIntLit(1ULL, expr.loc);
+    auto incSt = std::make_unique<HirStmt>();
+    incSt->kind = HirStmt::Kind::Assign;
+    incSt->loc = expr.loc;
+    incSt->assignOp = AssignOp::Assign;
+    incSt->lvalue.rootKind = HirLValue::RootKind::Local;
+    incSt->lvalue.rootId = idxLocal;
+    incSt->lvalue.rootType = m_types.intType();
+    incSt->value = std::move(addOne);
+    loopBody->stmts.push_back(std::move(incSt));
+
+    auto wh = std::make_unique<HirStmt>();
+    wh->kind = HirStmt::Kind::While;
+    wh->loc = expr.loc;
+    wh->loopId = nextLoopId();
+    wh->cond = std::move(cond);
+    wh->body = std::move(loopBody);
+    blk->stmts.push_back(std::move(wh));
+    blk->tailExpr = makeLocalRef(arrLocal, arrTid, expr.loc);
+    return blk;
+}
+
+std::unique_ptr<HirExpr> TypeChecker::checkEmptyArrayCall(const AstExpr& expr, TypeId expectedType) {
+    auto errOut = [&]() {
+        auto err = std::make_unique<HirExpr>();
+        err->kind = HirExpr::Kind::UnitLit;
+        err->loc = expr.loc;
+        err->type = m_types.invalidType();
+        return err;
+    };
+    if (expr.trailingLambda != nullptr) {
+        diagError(m_currentFile, expr.trailingLambda->loc, "'emptyArray' does not accept a trailing lambda");
+    }
+    if (!expr.callArgs.empty()) {
+        diagError(m_currentFile, expr.callArgs[0].loc, "'emptyArray<T>()' expects 0 arguments");
+    }
+    TypeId elemType = INVALID_TYPE_ID;
+    if (expr.callTypeArgs.size() == 1u) {
+        elemType = resolveTypeName(expr.callTypeArgs[0], m_currentFile);
+        if (m_types.isValid(elemType) && !checkNotMaterializedNullableNothing(elemType, expr.callTypeArgs[0].loc, m_currentFile, "'emptyArray'")) {
+            return errOut();
+        }
+    } else if (expr.callTypeArgs.size() > 1u) {
+        diagError(m_currentFile, expr.loc, "'emptyArray' expects 1 type argument");
+        return errOut();
+    } else if (m_types.isValid(expectedType)) {
+        TypeId expBase = m_types.unwrapNullable(expectedType);
+        if (m_types.get(expBase).kind == TypeKind::Class && m_types.get(expBase).isBuiltinArray) {
+            elemType = m_types.builtinArrayElemType(expBase);
+        }
+    }
+    if (!m_types.isValid(elemType)) {
+        diagError(m_currentFile, expr.loc, "cannot infer element type for 'emptyArray<T>()'; specify type argument explicitly");
+        return errOut();
+    }
+    return buildCompactArrayFromElems(elemType, {}, true, expr.loc);
+}
+
+std::unique_ptr<HirExpr> TypeChecker::checkArrayOf(const AstExpr& expr, TypeId expectedType) {
+    auto errOut = [&]() {
+        auto err = std::make_unique<HirExpr>();
+        err->kind = HirExpr::Kind::UnitLit;
+        err->loc = expr.loc;
+        err->type = m_types.invalidType();
+        return err;
+    };
+    if (expr.trailingLambda != nullptr) {
+        diagError(m_currentFile, expr.trailingLambda->loc, "'arrayOf' does not accept a trailing lambda");
+    }
+    auto argViews = buildCallArgViews(expr.callArgs, nullptr, "arrayOf");
+    for (const auto& av : argViews) {
+        if (!av.name.empty()) {
+            diagError(m_currentFile, av.loc, "named arguments are not allowed in 'arrayOf'");
+        }
+    }
+    TypeId elemType = INVALID_TYPE_ID;
+    if (!expr.callTypeArgs.empty()) {
+        if (expr.callTypeArgs.size() != 1u) {
+            diagError(m_currentFile, expr.loc, "'arrayOf' accepts at most 1 type argument");
+        }
+        elemType = resolveTypeName(expr.callTypeArgs[0], m_currentFile);
+        if (m_types.isValid(elemType) && !checkNotMaterializedNullableNothing(elemType, expr.callTypeArgs[0].loc, m_currentFile, "'arrayOf'")) {
+            return errOut();
+        }
+    } else if (m_types.isValid(expectedType)) {
+        TypeId expBase = m_types.unwrapNullable(expectedType);
+        if (m_types.get(expBase).kind == TypeKind::Class && m_types.get(expBase).isBuiltinArray) {
+            elemType = m_types.builtinArrayElemType(expBase);
+        }
+    }
+    if (!m_types.isValid(elemType)) {
+        for (const auto& av : argViews) {
+            if (av.value == nullptr || av.value->kind == AstExpr::Kind::Lambda || av.value->kind == AstExpr::Kind::FuncRef || av.value->kind == AstExpr::Kind::NullLit) {
+                continue;
+            }
+            size_t saved = m_diag.items().size();
+            auto probe = checkExpr(*av.value, INVALID_TYPE_ID, false);
+            TypeId candT = INVALID_TYPE_ID;
+            if (m_diag.items().size() == saved && m_types.isValid(probe->type) && probe->type != m_types.nothingType()) {
+                if (!av.isSpread) {
+                    candT = probe->type;
+                } else {
+                    const TypeInfo& pti = m_types.get(probe->type);
+                    if (pti.kind == TypeKind::InlineArray) {
+                        candT = pti.elemType;
+                    } else if (pti.kind == TypeKind::Class && pti.isBuiltinArray) {
+                        candT = m_types.builtinArrayElemType(probe->type);
+                    } else if (pti.genericBaseName == "List" && !pti.genericDisplayArgs.empty()) {
+                        candT = pti.genericDisplayArgs[0];
+                    } else {
+                        for (TypeId iid : pti.implementedInterfaces) {
+                            const TypeInfo& iti = m_types.get(iid);
+                            if (iti.genericBaseName == "List" && !iti.genericDisplayArgs.empty()) {
+                                candT = iti.genericDisplayArgs[0];
+                                break;
+                            }
+                        }
+                    }
+                }
+            } else {
+                m_diag.truncate(saved);
+            }
+            if (m_types.isValid(candT)) {
+                if (!m_types.isValid(elemType)) {
+                    elemType = candT;
+                } else if (TypeId common = commonBranchType(elemType, candT); m_types.isValid(common)) {
+                    elemType = common;
+                }
+            }
+        }
+    }
+    if (!m_types.isValid(elemType)) {
+        diagError(m_currentFile, expr.loc, "cannot infer valid element type for 'arrayOf'");
+        return errOut();
+    }
+    return buildCompactArrayFromElems(elemType, argViews, true, expr.loc);
 }
 
 std::unique_ptr<HirExpr> TypeChecker::wrapSamLambdaOrFuncRef(TypeId samIfaceType, const AstExpr& argAst, const SourceLoc& loc, const std::string& implicitLabel) {
@@ -4341,7 +4947,7 @@ std::unique_ptr<HirExpr> TypeChecker::checkFuncRefExpr(const AstExpr& expr, Type
             }
         }
 
-        if (name == "print" || name == "println" || name == "InlineArray" || name == "inlineArrayOf" || name == "Char") {
+        if (name == "print" || name == "println" || name == "InlineArray" || name == "inlineArrayOf" || name == "Array" || name == "arrayOf" || name == "emptyArray" || name == "Char") {
             diagError(m_currentFile, expr.loc, "cannot create function reference to built-in '" + name + "'");
             return errOut();
         }
@@ -4510,8 +5116,8 @@ std::unique_ptr<HirExpr> TypeChecker::checkFuncRefExpr(const AstExpr& expr, Type
         }
         if (sig.isExternal) {
             for (ExternalParamMode m : sig.externalParamModes) {
-                if (m == ExternalParamMode::MutPtr) {
-                    diagError(m_currentFile, expr.loc, "cannot create function reference to @External function '" + name + "' with @MutPtr parameter");
+                if (m == ExternalParamMode::MutPtr || m == ExternalParamMode::MutPtrArray || m == ExternalParamMode::MutPtrSlice) {
+                    diagError(m_currentFile, expr.loc, "cannot create function reference to @External function '" + name + "' with @MutablePointer parameter");
                     return errOut();
                 }
             }
@@ -4694,6 +5300,16 @@ std::unique_ptr<HirExpr> TypeChecker::checkFuncRefExpr(const AstExpr& expr, Type
             diagError(m_currentFile, expr.loc, "unresolved method reference '" + qualPath + "::" + mName + "'");
             return errOut();
         }
+        if (meta.ownerModule == "std" && m_types.get(m_types.canonicalOf(qualTypeId)).genericBaseName == "ArrayList" && (mName == "asSlice" || mName == "asMutableSlice" || mName == "slice" || mName == "mutableSlice")) {
+            const auto& rti = m_types.get(qualTypeId);
+            if (!rti.genericDisplayArgs.empty()) {
+                std::string zreason;
+                if (!isZeroInitializableType(rti.genericDisplayArgs[0], m_currentFile, &zreason)) {
+                    diagError(m_currentFile, expr.loc, "ArrayList." + mName + "() requires zero-initializable element type, got '" + m_types.nameOf(rti.genericDisplayArgs[0]) + "' (" + zreason + ")");
+                    return errOut();
+                }
+            }
+        }
         bool isSingle = meta.isSingleton;
         std::vector<uint32_t> matches;
         for (uint32_t mid : mit->second) {
@@ -4849,6 +5465,16 @@ std::unique_ptr<HirExpr> TypeChecker::checkFuncRefExpr(const AstExpr& expr, Type
         const auto& meta = m_structs[recvType];
         auto mit = meta.methodOverloads.find(mName);
         if (mit != meta.methodOverloads.end()) {
+            if (meta.ownerModule == "std" && m_types.get(m_types.canonicalOf(recvType)).genericBaseName == "ArrayList" && (mName == "asSlice" || mName == "asMutableSlice" || mName == "slice" || mName == "mutableSlice")) {
+                const auto& rti = m_types.get(recvType);
+                if (!rti.genericDisplayArgs.empty()) {
+                    std::string zreason;
+                    if (!isZeroInitializableType(rti.genericDisplayArgs[0], m_currentFile, &zreason)) {
+                        diagError(m_currentFile, expr.loc, "ArrayList." + mName + "() requires zero-initializable element type, got '" + m_types.nameOf(rti.genericDisplayArgs[0]) + "' (" + zreason + ")");
+                        return errOut();
+                    }
+                }
+            }
             std::vector<uint32_t> matches;
             for (uint32_t mid : mit->second) {
                 if (!m_funcChecked[mid] && m_funcSigs[mid].astDecl != nullptr) {
@@ -4968,6 +5594,18 @@ std::unique_ptr<HirExpr> TypeChecker::checkCallExpr(const AstExpr& expr, TypeId 
         if (name == "inlineArrayOf") {
             return checkInlineArrayOf(expr, expectedType);
         }
+        if (name == "Array") {
+            return checkArrayCtor(expr, expectedType);
+        }
+        if (name == "arrayOf") {
+            return checkArrayOf(expr, expectedType);
+        }
+        if (name == "emptyArray") {
+            return checkEmptyArrayCall(expr, expectedType);
+        }
+        if (name == "zeroed") {
+            return checkZeroedCall(expr, expectedType);
+        }
         if (name == "rawArrayAlloc") {
             auto out = std::make_unique<HirExpr>();
             out->kind = HirExpr::Kind::RawArrayAlloc;
@@ -5054,6 +5692,106 @@ std::unique_ptr<HirExpr> TypeChecker::checkCallExpr(const AstExpr& expr, TypeId 
             out->callArgs.push_back(HirCallArgInit{3u, std::move(srcOffHir)});
             out->callArgs.push_back(HirCallArgInit{4u, std::move(countHir)});
             return out;
+        }
+        if (name == "rawArrayClear") {
+            auto out = std::make_unique<HirExpr>();
+            out->kind = HirExpr::Kind::RawArrayClear;
+            out->loc = expr.loc;
+            out->type = m_types.unitType();
+            const FileScope* rawFs = fileScopeByPath(m_currentFile);
+            bool isStdOrigin = (m_moduleName == "std") || (rawFs != nullptr && rawFs->moduleName == "std");
+            if (!isStdOrigin) {
+                diagError(m_currentFile, expr.loc, "'rawArrayClear' is an internal primitive only accessible inside module 'std'");
+                out->type = m_types.invalidType();
+                return out;
+            }
+            if (!expr.callTypeArgs.empty() || expr.callArgs.size() != 3 || expr.trailingLambda != nullptr) {
+                diagError(m_currentFile, expr.loc, "'rawArrayClear(arr, off, count)' expects 3 arguments");
+                return out;
+            }
+            for (const auto& ca : expr.callArgs) {
+                if (!ca.name.empty()) {
+                    diagError(m_currentFile, ca.loc, "'rawArrayClear' does not support named arguments");
+                }
+            }
+            auto arrHir = checkExpr(*expr.callArgs[0].value, INVALID_TYPE_ID, false);
+            auto offHir = checkExpr(*expr.callArgs[1].value, m_types.intType(), false);
+            auto countHir = checkExpr(*expr.callArgs[2].value, m_types.intType(), false);
+            if (m_types.isValid(arrHir->type) && m_types.get(arrHir->type).kind != TypeKind::RawArray) {
+                diagError(m_currentFile, expr.callArgs[0].loc, "'rawArrayClear' arr must be a RawArray");
+            }
+            if (m_types.isValid(offHir->type) && offHir->type != m_types.intType()) {
+                diagError(m_currentFile, expr.callArgs[1].loc, "'rawArrayClear' off must have type 'Int'");
+            }
+            if (m_types.isValid(countHir->type) && countHir->type != m_types.intType()) {
+                diagError(m_currentFile, expr.callArgs[2].loc, "'rawArrayClear' count must have type 'Int'");
+            }
+            out->callArgs.push_back(HirCallArgInit{0u, std::move(arrHir)});
+            out->callArgs.push_back(HirCallArgInit{1u, std::move(offHir)});
+            out->callArgs.push_back(HirCallArgInit{2u, std::move(countHir)});
+            return out;
+        }
+        if (name == "rawAllocArray") {
+            auto out = std::make_unique<HirExpr>();
+            out->kind = HirExpr::Kind::RawArrayAlloc;
+            out->loc = expr.loc;
+            const FileScope* rawFs = fileScopeByPath(m_currentFile);
+            bool isStdOrigin = (m_moduleName == "std") || (rawFs != nullptr && rawFs->moduleName == "std");
+            if (!isStdOrigin) {
+                diagError(m_currentFile, expr.loc, "'rawAllocArray' is an internal primitive only accessible inside module 'std'");
+                out->type = m_types.invalidType();
+                return out;
+            }
+            if (expr.callTypeArgs.size() != 1u || expr.callArgs.size() != 1u || expr.trailingLambda != nullptr) {
+                diagError(m_currentFile, expr.loc, "'rawAllocArray<T>(size)' expects 1 type arg and 1 Int argument");
+                out->type = m_types.invalidType();
+                return out;
+            }
+            TypeId elemType = resolveTypeName(expr.callTypeArgs[0], m_currentFile);
+            out->operand = checkExpr(*expr.callArgs[0].value, m_types.intType(), false);
+            if (m_types.isValid(out->operand->type) && out->operand->type != m_types.intType() && out->operand->type != m_types.nothingType()) {
+                diagError(m_currentFile, expr.callArgs[0].loc, "'rawAllocArray' size must have type 'Int'");
+            }
+            TypeId arrTid = m_types.isValid(elemType) ? instantiateGenericType("Array", {elemType}, expr.loc, m_currentFile) : m_types.invalidType();
+            if (!m_types.isValid(arrTid)) {
+                out->type = m_types.invalidType();
+                return out;
+            }
+            return buildArrayAllocHir(arrTid, std::move(out->operand), expr.loc);
+        }
+        if (name == "rawAsRawArray") {
+            const FileScope* rawFs = fileScopeByPath(m_currentFile);
+            bool isStdOrigin = (m_moduleName == "std") || (rawFs != nullptr && rawFs->moduleName == "std");
+            if (!isStdOrigin) {
+                auto err = std::make_unique<HirExpr>();
+                err->kind = HirExpr::Kind::UnitLit;
+                err->loc = expr.loc;
+                err->type = m_types.invalidType();
+                diagError(m_currentFile, expr.loc, "'rawAsRawArray' is an internal primitive only accessible inside module 'std'");
+                return err;
+            }
+            if (!expr.callTypeArgs.empty() || expr.callArgs.size() != 1u || expr.trailingLambda != nullptr) {
+                auto err = std::make_unique<HirExpr>();
+                err->kind = HirExpr::Kind::UnitLit;
+                err->loc = expr.loc;
+                err->type = m_types.invalidType();
+                diagError(m_currentFile, expr.loc, "'rawAsRawArray(arr)' expects 1 Array argument");
+                return err;
+            }
+            auto arrHir = checkExpr(*expr.callArgs[0].value, INVALID_TYPE_ID, false);
+            TypeId at = arrHir->type;
+            if (!m_types.isValid(at) || m_types.get(at).kind != TypeKind::Class || !m_types.get(at).isBuiltinArray) {
+                diagError(m_currentFile, expr.callArgs[0].loc, "'rawAsRawArray' requires an 'Array<T>' argument");
+                arrHir->type = m_types.invalidType();
+                return arrHir;
+            }
+            TypeId rawTid = m_types.internRawArray(m_types.get(at).elemType);
+            auto cast = std::make_unique<HirExpr>();
+            cast->kind = HirExpr::Kind::UncheckedRefCast;
+            cast->loc = expr.loc;
+            cast->type = rawTid;
+            cast->operand = std::move(arrHir);
+            return cast;
         }
         if (name == "Char") {
             if (expr.trailingLambda != nullptr) {
@@ -5709,6 +6447,29 @@ std::unique_ptr<HirExpr> TypeChecker::checkCallExpr(const AstExpr& expr, TypeId 
             std::string rootName = (dotPos == std::string::npos) ? qualPath : qualPath.substr(0, dotPos);
             bool shadowed = (lookupLocal(rootName) != nullptr || lookupGlobal(rootName) != nullptr);
             if (!shadowed) {
+                if (qualPath == "std.zeroed") {
+                    return checkZeroedCall(expr, expectedType);
+                }
+                if (qualPath == "Float.fromBits" || qualPath == "std.Float.fromBits" || qualPath == "Double.fromBits" || qualPath == "std.Double.fromBits") {
+                    bool isDouble = (qualPath == "Double.fromBits" || qualPath == "std.Double.fromBits");
+                    TypeId paramT = isDouble ? m_types.longType() : m_types.intType();
+                    TypeId retT = isDouble ? m_types.doubleType() : m_types.floatType();
+                    if (!expr.callTypeArgs.empty() || expr.callArgs.size() != 1u || expr.trailingLambda != nullptr) {
+                        diagError(m_currentFile, expr.loc, std::string("'") + (isDouble ? "Double" : "Float") + ".fromBits(bits)' expects 1 argument");
+                    }
+                    auto out = std::make_unique<HirExpr>();
+                    out->kind = HirExpr::Kind::FloatFromBits;
+                    out->loc = expr.loc;
+                    out->type = retT;
+                    if (!expr.callArgs.empty() && expr.callArgs[0].value != nullptr) {
+                        auto argHir = checkExpr(*expr.callArgs[0].value, paramT, false);
+                        if (m_types.isValid(argHir->type) && argHir->type != paramT && argHir->type != m_types.nothingType()) {
+                            diagError(m_currentFile, expr.callArgs[0].loc, std::string("'") + (isDouble ? "Double" : "Float") + ".fromBits' expects '" + m_types.nameOf(paramT) + "', got '" + m_types.nameOf(argHir->type) + "'");
+                        }
+                        out->operand = coerceExprToType(std::move(argHir), paramT, expr.callArgs[0].loc, nullptr);
+                    }
+                    return out;
+                }
                 TypeId nestedTid = lookupNamedType(qualPath);
                 if (nestedTid != INVALID_TYPE_ID) {
                     auto argViews = buildCallArgViews(expr.callArgs, expr.trailingLambda.get(), mem.name);
@@ -6020,6 +6781,19 @@ std::unique_ptr<HirExpr> TypeChecker::checkCallOnMemberExpr(const AstExpr& expr,
         return out;
     }
 
+    if (mName == "toRawBits" && (recvType == m_types.floatType() || recvType == m_types.doubleType())) {
+        rejectTrailing("toRawBits");
+        if (!expr.callArgs.empty()) {
+            diagError(m_currentFile, expr.loc, "'toRawBits()' takes 0 arguments");
+        }
+        auto out = std::make_unique<HirExpr>();
+        out->kind = HirExpr::Kind::FloatToBits;
+        out->loc = expr.loc;
+        out->type = (recvType == m_types.floatType()) ? m_types.intType() : m_types.longType();
+        out->operand = std::move(recv);
+        return out;
+    }
+
     if (mName == "trimIndent" && recvType == m_types.stringType()) {
         rejectTrailing("trimIndent");
         if (!expr.callArgs.empty()) {
@@ -6211,6 +6985,15 @@ std::unique_ptr<HirExpr> TypeChecker::checkCallOnMemberExpr(const AstExpr& expr,
             }
             if (m_funcSigs[matchedId].visibility == AstVisibility::Private && !isSameOrNestedTypeAccess(recvType)) {
                 diagError(m_currentFile, expr.loc, "cannot call private method '" + mName + "' on type '" + m_types.nameOf(recvType) + "'");
+            }
+            if (meta.ownerModule == "std" && m_types.get(m_types.canonicalOf(recvType)).genericBaseName == "ArrayList" && (mName == "asSlice" || mName == "asMutableSlice" || mName == "slice" || mName == "mutableSlice")) {
+                const auto& rti = m_types.get(recvType);
+                if (!rti.genericDisplayArgs.empty()) {
+                    std::string zreason;
+                    if (!isZeroInitializableType(rti.genericDisplayArgs[0], m_currentFile, &zreason)) {
+                        diagError(m_currentFile, expr.loc, "ArrayList." + mName + "() requires zero-initializable element type, got '" + m_types.nameOf(rti.genericDisplayArgs[0]) + "' (" + zreason + ")");
+                    }
+                }
             }
             if (!m_funcChecked[matchedId] && m_funcSigs[matchedId].astDecl != nullptr) {
                 checkFunction(matchedId, *m_hirMod);
@@ -7298,12 +8081,12 @@ std::unique_ptr<HirExpr> TypeChecker::checkIndexAccessExpr(const AstExpr& expr) 
         out->indexExpr = std::move(idxHir);
         return out;
     }
-    if (m_types.isValid(objHir->type) && m_types.get(objHir->type).kind == TypeKind::RawArray) {
+    if (m_types.isValid(objHir->type) && (m_types.get(objHir->type).kind == TypeKind::RawArray || (m_types.get(objHir->type).kind == TypeKind::Class && m_types.get(objHir->type).isBuiltinArray))) {
         auto out = std::make_unique<HirExpr>();
         out->kind = HirExpr::Kind::RawArrayGet;
         out->loc = expr.loc;
         if (rawIdxAsts.size() != 1) {
-            diagError(m_currentFile, expr.loc, "RawArray indexing expects 1 index");
+            diagError(m_currentFile, expr.loc, "array indexing expects 1 index");
             out->type = m_types.invalidType();
             return out;
         }
@@ -7311,10 +8094,13 @@ std::unique_ptr<HirExpr> TypeChecker::checkIndexAccessExpr(const AstExpr& expr) 
         if (m_types.isValid(idxHir->type) && idxHir->type != m_types.intType() && idxHir->type != m_types.nothingType()) {
             diagError(m_currentFile, rawIdxAsts[0]->loc, "index must have type 'Int', got '" + m_types.nameOf(idxHir->type) + "'");
         }
-        out->type = m_types.get(objHir->type).elemType;
+        const bool isBuiltinArr = (m_types.get(objHir->type).kind == TypeKind::Class);
+        TypeId physElem = m_types.get(objHir->type).elemType;
+        TypeId logElem = isBuiltinArr ? m_types.builtinArrayElemType(objHir->type) : physElem;
+        out->type = physElem;
         out->object = std::move(objHir);
         out->indexExpr = std::move(idxHir);
-        return out;
+        return wrapUncheckedRefCastIfNeeded(std::move(out), logElem);
     }
     std::vector<std::unique_ptr<HirExpr>> idxHirs;
     std::vector<TypeId> idxTypes;
@@ -8368,6 +9154,12 @@ std::unique_ptr<HirExpr> TypeChecker::checkMemberAccessOnExpr(const SourceLoc& l
         return out;
     }
     if (m_types.get(objType).kind == TypeKind::RawArray && name == "length") {
+        out->kind = HirExpr::Kind::RawArrayLen;
+        out->type = m_types.intType();
+        out->object = std::move(objHir);
+        return out;
+    }
+    if (m_types.get(objType).kind == TypeKind::Class && m_types.get(objType).isBuiltinArray && name == "size") {
         out->kind = HirExpr::Kind::RawArrayLen;
         out->type = m_types.intType();
         out->object = std::move(objHir);

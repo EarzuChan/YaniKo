@@ -1,0 +1,55 @@
+struct Cell(var score: Int, var label: String?) {
+    mutating fun addScore(delta: Int) {
+        score += delta
+    }
+}
+
+class Board {
+    var flat: InlineArray<Int, 4096> = zeroed()
+    var grid: InlineArray<InlineArray<Cell, 16>, 64> = zeroed()
+}
+
+object GlobalCache {
+    var buf: InlineArray<Long, 2048> = zeroed()
+    var cells: InlineArray<Cell, 128> = zeroed()
+}
+
+var sideLog = ""
+fun traceIdx(tag: String, v: Int): Int {
+    sideLog = "${sideLog}${tag}=${v};"
+    return v
+}
+fun traceRhs(tag: String, v: Int): Int {
+    sideLog = "${sideLog}${tag}=${v};"
+    return v
+}
+
+fun main() {
+    // 1. 大型 class 内嵌 InlineArray & 二维嵌套 struct 原地读写（zero stack agg copies）
+    val b = Board()
+    b.flat[0] = 10
+    b.flat[4095] = 99
+    b.flat[4095]++
+    b.flat[0] += 5
+    b.grid[63][15].score = 7
+    b.grid[63][15].label = "corner"
+    b.grid[63][15].addScore(35)
+    println("board=${b.flat[0]}|${b.flat[4095]}|${b.grid[63][15].score}|${b.grid[63][15].label}")
+
+    // 2. 单例对象大字段原地读写与求值顺序校验
+    GlobalCache.buf[2047] = 1000L
+    GlobalCache.buf[2047] += 234L
+    GlobalCache.cells[100].score = traceRhs("r", 50)
+    GlobalCache.cells[traceIdx("i1", 10)].score = traceRhs("r1", 77)
+    val readOrder = b.grid[traceIdx("i2", 2)][traceIdx("i3", 3)].score
+    println("cache=${GlobalCache.buf[2047]}|${GlobalCache.cells[100].score}|${GlobalCache.cells[10].score}|read=${readOrder}|log=${sideLog}")
+
+    // 3. 闭包捕获大数组并在闭包内通过环境对象字段原地索引读
+    val captured = InlineArray<Int, 4096> { i -> i * 3 }
+    val reader = { idx: Int -> captured[idx] }
+    println("closure=${reader(0)}|${reader(123)}|${reader(4095)}")
+
+    // 4. zeroed() 对齐覆盖大字段重置
+    b.flat = zeroed()
+    println("cleared=${b.flat[0]}|${b.flat[4095]}")
+}

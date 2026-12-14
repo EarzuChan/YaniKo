@@ -136,6 +136,28 @@
 
 ---
 
+## M4ex2：一等定长数组 `Array<T>`、零拷贝切片 `Slice<T>`、零值初始化与互操作属性全拼化：已完成
+
+目标：厘清栈/内联布局原语 `InlineArray<T, N>`、堆上运行期定长数组 `Array<T>` 与动态扩容 `ArrayList<T>` 的职责边界，补齐零堆分配切片 `Slice<T>` / `MutableSlice<T>`、静态零值初始化 `zeroed<T>()`、`Array<UByte>` 二进制/UTF-8 底座及 `@External` 连续缓冲零拷贝直传，并将互操作内置属性统一为 Kotlin 风格全拼命名（详见 [m4ex2.md](m4ex2.md)、[B6-3](../adr/batch6/3：一等Array与Slice切片、零值初始化及互操作属性全拼化.md)）。
+
+范围：
+
+- 互操作属性全拼化：将 `@Ptr`、`@MutPtr`、`@WStr`、`@CStr` 一次性更名为 `@Pointer`、`@MutablePointer`、`@WideString`、`@CString`（不留旧缩写别名）。
+- 静态零值初始化与内部清零原语：实现零值合法类型判定（数值、`Boolean`、`Char`、`Unit`、`T?`、以及满足无 `init` / 无默认初值 / 字段全可见且递归零值合法的 `struct` 与 `InlineArray`），开放 `zeroed<T>()`、`Array<T>(size)`（`O(1)` 清零分配 + 纯零常量初始化 Lambda 折叠）与 `InlineArray<T, N>()`；在 `std` 内部补充 `rawArrayClear` 原语，移除 `ArrayList` / `HashSet` / `HashMap` 的 `zeroSlot` 额外堆对象。
+- 一等 `Array<T>` 扶正与 `InlineArray` 原地读写优化：基于 `YkRawArray` 物理底座公开一等引用类型 `Array<T>`（final，`size >= 0`，1 次指针解引用，挂载 `base_vtable` 与只读 `List<T>` 的 `itable` 并支持 `a[i] = v`），将 `listOf(...)` 与 `vararg` 底层切换为紧凑 `Array<T>`；同时补齐 LIR 与 VM 对堆对象内嵌 `InlineArray` / `struct` 子元素的原地偏移读写，消除整块 `agg_stack` 往返拷贝。
+- 值类型切片、`Array<UByte>` 二进制底座与 `@External` 零拷贝互操作：提供 16 字节 `struct` 切片 `Slice<T>`（只读）与 `MutableSlice<T>`（读写），支持对零值合法元素的 `ArrayList<T>` 取零拷贝切片视图，支持 `*slice` 变长展开；在 `String`、`Array<UByte>`、`Slice<UByte>` / `MutableSlice<UByte>` 上提供 UTF-8 编解码与大小端整数读写 API；开放外部兼容纯值元素 `T` 的 `Array<T>(?)`、`Slice<T>(?)`（仅 `@Pointer`）、`MutableSlice<T>(?)` 经 `@Pointer` / `@MutablePointer` 原地零拷贝传递堆内偏移首地址。
+- 集合相等统一、遍历降级与常用方法补齐：统一 `Array`、`Slice`、`MutableSlice`、`ArrayList`、`HashSet`、`HashMap` 的 `==` / `hashCode` 按元素内容计算（对象身份用 `===` / `!==`，`List<T>` 补 `contentEquals`）；将 `Array`、`Slice`、`MutableSlice` 与 `ArrayList` 的 `for (x in ...)` 降级为下标循环；补齐 `ArrayList` 常用方法并消除 `toString()` / `joinToString()` 的 `O(n^2)` 拼接。
+
+验收：
+
+- 全仓代码与测试完成 `@Pointer` / `@MutablePointer` / `@WideString` / `@CString` 迁移，旧缩写属性名被编译器作为未知内置属性/未解析注解拦截。
+- `zeroed<T>()`、`Array<T>(size)`、`InlineArray<T, N>()` 对零值合法类型（含嵌套 `struct` / `InlineArray` 与 `T?`）在双模下行为一致；对非空引用、`enum`、带 `init` 或含跨模块不可见字段的 `struct` 准确编译报错。
+- `Array<T>`（值类型特化、高对齐 `@Align(N)` 元素、引用类型跨模块共享、向上转型为 `List<T>`、`is` / `as`、`vararg` / `listOf` 承载）与 `Slice<T>` / `MutableSlice<T>`（边界校验、内容 `==` / `===`、`Array<UByte>` UTF-8 及大小端整数读写）在双模与 `YK_GC_STRESS=1` 下全绿；非零值合法元素的 `ArrayList<String>` 无法获取底层零拷贝切片以严守空安全。
+- 双模下通过 `@External` 向 Win32 / 测试 C DLL 以 `@Pointer` / `@MutablePointer` 传递 `Array<T>(?)`、`Slice<T>(?)`、`MutableSlice<T>(?)`（含非零 `offset` 子切片与 `null`）零拷贝读写结果一致，高压力 GC 下无悬垂或回收异常。
+- VM 执行大尺寸堆对象内嵌 `InlineArray` 元素读写不再触发整块聚合往返拷贝，双模语义与求值顺序保持一致。
+
+---
+
 ## M5：Typed HIR 编译器插件系统
 
 目标：开放编译期元编程扩展点，允许外部仓库在不修改 `ykc` 源码的前提下对函数与类型进行构建时代码增强。
@@ -261,10 +283,6 @@
 
 须在 M6 定稿 `runtime.h` 之前完成。
 
-## 语言功能：字节数组底座
-
-在 `std` 内基于 `RawArray<Byte>` 提供一等动态字节数组（与 `String` UTF-8 互转、基础整数读写、`@Ptr` / `@MutPtr` 直传外部 DLL），作为文件、网络与二进制协议的共用底座。
-
 ## 语言功能：运行环境读取
 
 提供可选的命令行参数、环境变量与工作目录读取（嵌入宿主模式下由空间决定是否开放或注入，不破沙箱边界）能力。
@@ -281,3 +299,7 @@
 ## 能力扩展：零反射 JSON 与编译期序列化插件
 
 提供极简纯 `.yk` 的 JSON 读写器与 DOM，配合 M5 Typed HIR 编译器插件在编译期为 `data struct` / `data class` 自动生成静态序列化与反序列化代码，不引入运行时反射。
+
+## 性能优化：LIR 临时寄存器合并与小常量复用
+
+当前 LIR 到字节码保持 1:1 机械直译（见 [B2-1](../adr/batch2/1：降级LIR职责与定长字节码格式.md)），存在不少三地址临时寄存器的冗余 `MOV` 以及同一基本块内重复装载相同小常量（`CONST_IMM32`）。后续可在 LIR 层补充轻量拷贝折叠（Copy Coalescing）与基本块内常量复用 Pass，在不破坏双模语义一致性的前提下压减字节码指令数与寄存器槽数。

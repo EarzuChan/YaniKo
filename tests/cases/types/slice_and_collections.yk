@@ -1,0 +1,107 @@
+// M4ex2 Phase 3: Slice<T>, MutableSlice<T>, *slice spread, for lowering, ArrayList/HashSet/HashMap upgrades
+
+struct Point2(var x: Int, var y: Int) {
+    mutating fun scale(k: Int) {
+        x *= k
+        y *= k
+    }
+}
+
+fun packSliceArgs(vararg xs: Int): String = "${xs.size}:$xs"
+
+fun main() {
+    // 1. Slice & MutableSlice zero-copy views, sub-slices, non-mutating set, element writeback
+    val backing = arrayOf(10, 20, 30, 40, 50, 60)
+    val ro = backing.asSlice(1, 4)
+    val sub = ro.slice(1, 2)
+    val ms = backing.asMutableSlice(2, 3)
+    ms[1] = 44
+    backing.asMutableSlice(1, 2)[0] = 22
+    println("ro=$ro sub=$sub ms=$ms back=$backing roHas44=${ro.contains(44)} idx=${ms.indexOf(50)}")
+
+    // 2. MutableSlice<Struct> read-modify-writeback via val slice & temporary slice
+    val pts = Array<Point2>(3) { i -> Point2(i + 1, (i + 1) * 10) }
+    val pms = pts.asMutableSlice(1, 2)
+    pms[0].x += 10
+    pms[1].scale(3)
+    println("pts=${pts[0].x},${pts[0].y}|${pts[1].x},${pts[1].y}|${pts[2].x},${pts[2].y}")
+
+    // 3. Slice / MutableSlice indexed for-loop lowering (break/continue/defer/closure) & *slice spread
+    var sum = 0
+    val clo = ArrayList<() -> Int>(4)
+    val defs = ArrayList<Int>(4)
+    for (v in ro) {
+        defer { defs.add(v) }
+        if (v == 22) {
+            continue
+        }
+        if (v == 50) {
+            break
+        }
+        clo.add { -> v + 1 }
+        sum += v
+    }
+    val packed = packSliceArgs(1, *sub, *ms, 9)
+    val viaArrayOf = arrayOf(*ro)
+    println("for=$sum defs=$defs clo=${clo[0]()},${clo[1]()} pack=$packed via=${viaArrayOf}")
+
+    // 4. copyInto (Array & MutableSlice + overlapping), fill, reverse, toArray, toList, contentEquals
+    val cDst = Array<Int>(6)
+    val cRet1 = ro.copyInto(cDst, destinationOffset = 1, startIndex = 1, count = 2)
+    val mDst = cDst.asMutableSlice(3, 3)
+    val cRet2 = ms.copyInto(mDst, destinationOffset = 0, startIndex = 0, count = 3)
+    ms.copyInto(ms, destinationOffset = 1, startIndex = 0, count = 2)
+    val fArr = Array<Int>(5)
+    val fMs = fArr.asMutableSlice(1, 3)
+    fMs.fill(7, startIndex = 1, count = 2)
+    fArr.reverse()
+    val snap = sub.toArray()
+    val snapList = ro.toList()
+    println("copy=${cRet1 === cDst} dst=$cDst ret2=${cRet2.toArray()} fArr=$fArr snap=$snap ce=${ro.contentEquals(snapList)}")
+
+    // 5. Higher-order inline extensions on Slice / MutableSlice & == / hashCode
+    val mapped = ro.map { x -> x * 2 }
+    val filtered = ms.filter { x -> x > 30 }
+    val folded = sub.fold(0) { acc, x -> acc + x }
+    val sEq1 = arrayOf(30, 30).asSlice()
+    val sEq2 = sub
+    val msEq = arrayOf(30, 30, 44).asMutableSlice()
+    println("ho=$mapped|$filtered|$folded|${ro.first()}|${ro.last()}|${emptyArray<Int>().asSlice().firstOrNull()}|${ro.joinToString("-")}")
+    println("sliceEq=${sEq1 == sEq2},${sEq1.hashCode() == sEq2.hashCode()},${ms == msEq},${ms.hashCode() == msEq.hashCode()},${ms.contentEquals(sEq1)}")
+
+    // 6. ArrayList<T> complete APIs & String toArray() & linear ByteStringBuilder on large collections
+    val ml = MutableList<Int>(4) { i -> (i + 1) * 10 }
+    ml.ensureCapacity(32)
+    ml.addAll(sub)
+    val lastV = ml.removeLast()
+    ml.fill(99, startIndex = 1, count = 2)
+    ml.reverse()
+    ml.trimToSize()
+    val sl = ArrayList<String>(4)
+    sl.add("alpha")
+    sl.add("beta")
+    val strArr = sl.toArray()
+    sl.add("gamma")
+    val lastS = sl.removeLastOrNull()
+    val ml2 = arrayListOf(30, 40, 99, 99, 10)
+    println("ml=$ml lastV=$lastV mlEq=${ml == ml2},${ml.hashCode() == ml2.hashCode()} strArr=$strArr strSize=${sl.size},$lastS")
+
+    // 7. HashSet & HashMap content equals, order-independent hashCode, null-vs-missing & linear toString
+    val hs1 = setOf(1, 2, 3)
+    val hs2 = setOf(3, 1, 2)
+    val hs3 = setOf(1, 2, 4)
+    val hm1 = mutableMapOf("a" to 1, "b" to 2)
+    val hm2 = mutableMapOf("b" to 2, "a" to 1)
+    val hmOpt1 = HashMap<String, Int?>(4)
+    hmOpt1["k"] = null
+    val hmOpt2 = HashMap<String, Int?>(4)
+    val big = ArrayList<Int>(200)
+    var bi = 0
+    while (bi < 200) {
+        big.add(bi)
+        bi++
+    }
+    val bigStr = big.toString()
+    println("hs=${hs1 == hs2},${hs1 != hs3},${hs1.hashCode() == hs2.hashCode()}")
+    println("hm=${hm1 == hm2},${hm1.hashCode() == hm2.hashCode()},${hmOpt1 == hmOpt2} bigLen=${bigStr.length}")
+}

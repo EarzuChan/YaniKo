@@ -1,4 +1,5 @@
 #include "common/diagnostic.hpp"
+#include "common/types.hpp"
 #include "frontend/hir_inliner.hpp"
 #include "frontend/lexer.hpp"
 #include "frontend/parser.hpp"
@@ -764,7 +765,7 @@ YK_TEST(m3_external_align_and_main_frontend_checks) {
         YK_ASSERT_TRUE(found);
     };
 
-    // 1. 合法 @External 声明与调用（含省略 name、指定 name、@Ptr 可空、@MutPtr 左值、@WStr/@CStr、16B struct）
+    // 1. 合法 @External 声明与调用（含省略 name、指定 name、@Pointer 可空、@MutablePointer 左值、@WideString/@CString、16B struct）
     {
         yk::DiagnosticEngine diag("m3_ok.yk");
         auto hir = compileToHir(R"(
@@ -776,7 +777,7 @@ struct Big24(var a: Long, var b: Long, var c: Long)
 fun GetLastError(): UInt
 
 @External("demo.dll", name = "demo_call")
-fun demoCall(s: S16, @Ptr opt: Big24?, @MutPtr outVal: Int, @WStr ws: String?, @CStr cs: String?): S16
+fun demoCall(s: S16, @Pointer opt: Big24?, @MutablePointer outVal: Int, @WideString ws: String?, @CString cs: String?): S16
 
 fun main() {
     var v = 1
@@ -812,9 +813,14 @@ fun main() {
     expectFailWith(R"(@Native("x") @External("a.dll") fun f())", "cannot be both @Native and @External");
     expectFailWith(R"(class C { @External("a.dll") fun f() })", "@External is only allowed on top-level functions");
     expectFailWith(R"(fun outer() { @External("a.dll") fun inner() })", "@External is only allowed on top-level functions");
-    expectFailWith(R"(fun normal(@Ptr x: Int) {})", "@Ptr is only allowed on @External function parameters");
-    expectFailWith(R"(@External("a.dll") fun f(@Ptr(1) x: Int))", "@Ptr does not accept arguments");
-    expectFailWith(R"(@External("a.dll") fun f(@Ptr @MutPtr x: Int))", "cannot combine multiple external passing attributes");
+    expectFailWith(R"(fun normal(@Pointer x: Int) {})", "@Pointer is only allowed on @External function parameters");
+    expectFailWith(R"(@External("a.dll") fun f(@Pointer(1) x: Int))", "@Pointer does not accept arguments");
+    expectFailWith(R"(@External("a.dll") fun f(@Pointer @MutablePointer x: Int))", "cannot combine multiple external passing attributes");
+    // 旧缩写属性名不再保留兼容别名
+    expectFailWith(R"(@External("a.dll") fun f(@Ptr x: Int))", "unknown annotation '@Ptr'");
+    expectFailWith(R"(@External("a.dll") fun f(@MutPtr x: Int))", "unknown annotation '@MutPtr'");
+    expectFailWith(R"(@External("a.dll") fun f(@WStr x: String))", "unknown annotation '@WStr'");
+    expectFailWith(R"(@External("a.dll") fun f(@CStr x: String))", "unknown annotation '@CStr'");
 
     // 3. @External 类型禁令：裸 String、返回 String、> 16B 按值 struct、按值 InlineArray、含 GC 引用/enum/可空/class/闭包
     expectFailWith(R"(@External("a.dll") fun f(s: String))", "raw 'String'");
@@ -829,14 +835,14 @@ fun main() {
 @External("a.dll") fun f(): Big24)",
                    "exceeds 16-byte");
     expectFailWith(R"(struct HasStr(val s: String)
-@External("a.dll") fun f(@Ptr x: HasStr))",
-                   "unsupported @Ptr parameter type");
+@External("a.dll") fun f(@Pointer x: HasStr))",
+                   "unsupported @Pointer parameter type");
     expectFailWith(R"(struct Empty()
 @External("a.dll") fun f(e: Empty))",
                    "unsupported parameter type");
     expectFailWith(R"(struct Empty()
-@External("a.dll") fun f(@Ptr e: Empty))",
-                   "unsupported @Ptr parameter type");
+@External("a.dll") fun f(@Pointer e: Empty))",
+                   "unsupported @Pointer parameter type");
     expectFailWith(R"(struct Empty()
 @External("a.dll") fun f(): Empty)",
                    "unsupported return type");
@@ -847,23 +853,23 @@ fun main() {
 @External("a.dll") fun f(o: Obj))",
                    "unsupported parameter type");
     expectFailWith(R"(@External("a.dll") fun f(x: Int?))", "unsupported parameter type");
-    expectFailWith(R"(@External("a.dll") fun f(@WStr x: Int))", "must have type 'String' or 'String?'");
-    expectFailWith(R"(@External("a.dll") fun f(@CStr x: Int))", "must have type 'String' or 'String?'");
+    expectFailWith(R"(@External("a.dll") fun f(@WideString x: Int))", "must have type 'String' or 'String?'");
+    expectFailWith(R"(@External("a.dll") fun f(@CString x: Int))", "must have type 'String' or 'String?'");
 
-    // 4. @MutPtr 约束：禁止可空、禁止默认值、禁止非可写左值、禁止函数引用
-    expectFailWith(R"(@External("a.dll") fun f(@MutPtr x: Int?))", "cannot be nullable");
-    expectFailWith(R"(@External("a.dll") fun f(@MutPtr x: Int = 1))", "cannot have a default value");
-    expectFailWith(R"(@External("a.dll") fun f(@MutPtr x: Int)
+    // 4. @MutablePointer 约束：禁止可空、禁止默认值、禁止非可写左值、禁止函数引用
+    expectFailWith(R"(@External("a.dll") fun f(@MutablePointer x: Int?))", "cannot be nullable");
+    expectFailWith(R"(@External("a.dll") fun f(@MutablePointer x: Int = 1))", "cannot have a default value");
+    expectFailWith(R"(@External("a.dll") fun f(@MutablePointer x: Int)
 fun main() { val k = 1; f(k) })",
                    "writable lvalue");
-    expectFailWith(R"(@External("a.dll") fun f(@MutPtr x: Int)
+    expectFailWith(R"(@External("a.dll") fun f(@MutablePointer x: Int)
 fun main() { f(123) })",
                    "writable lvalue");
-    expectFailWith(R"(@External("a.dll") fun f(@MutPtr x: Int)
+    expectFailWith(R"(@External("a.dll") fun f(@MutablePointer x: Int)
 fun make(): Int = 1
 fun main() { f(make()) })",
                    "writable lvalue");
-    expectFailWith(R"(@External("a.dll") fun f(@MutPtr x: Int)
+    expectFailWith(R"(@External("a.dll") fun f(@MutablePointer x: Int)
 fun main() { val cb: (Int) -> Unit = ::f })",
                    "cannot create function reference to @External function");
 
@@ -1442,4 +1448,342 @@ public class BoxB {
         YK_ASSERT_EQ(diag.items()[0].file, std::string("b.yk"));
         YK_ASSERT_TRUE(diag.items()[0].message.find("UnknownType") != std::string::npos);
     }
+}
+
+YK_TEST(m4ex2_phase1_zeroed_and_inline_array_checks) {
+    auto expectOk = [](const std::string& src) {
+        yk::DiagnosticEngine diag("m4ex2_p1_ok.yk");
+        (void)compileToHir(src, diag);
+        YK_ASSERT_FALSE(diag.hasErrors());
+    };
+    auto expectFailWith = [](const std::string& src, const std::string& expectedSub) {
+        yk::DiagnosticEngine diag("m4ex2_p1_neg.yk");
+        (void)compileToHir(src, diag);
+        YK_ASSERT_TRUE(diag.hasErrors());
+        bool found = false;
+        for (const auto& d : diag.items()) {
+            if (d.message.find(expectedSub) != std::string::npos) {
+                found = true;
+                break;
+            }
+        }
+        YK_ASSERT_TRUE(found);
+    };
+
+    // 1. 合法零值初始化（含基本类型、可空引用/值、递归合法 struct、InlineArray<T, N>() 与泛型共享视图）
+    expectOk(R"(
+struct Vec2(val x: Double, var y: Double)
+struct Wrapper(val v: Vec2, var note: String?, val opt: Int?) {
+    companion {
+        fun makeZero(): Wrapper = zeroed()
+    }
+}
+struct WithPriv(private val s: Int) {
+    companion {
+        fun make(): WithPriv = zeroed()
+    }
+}
+struct GenBox<T>(val item: T)
+fun main() {
+    val a: Int = zeroed()
+    val b = zeroed<Boolean>()
+    val c: String? = zeroed()
+    val d = zeroed<Int?>()
+    val e: Wrapper = zeroed()
+    val f = InlineArray<Vec2, 4>()
+    val g = Wrapper.makeZero()
+    val h = WithPriv.make()
+    val gb1 = zeroed<GenBox<Int>>()
+    val gb2 = zeroed<GenBox<String?>>()
+    val gb3 = InlineArray<GenBox<String?>, 2>()
+}
+)");
+
+    // 2. 纯零常量 lambda 折叠与 -0.0 不折叠检查
+    {
+        yk::DiagnosticEngine diagZero("zfold.yk");
+        auto hirZero = compileToHir(R"(
+fun testFold(): InlineArray<Int, 4> = InlineArray<Int, 4> { 0 }
+fun testFloatZero(): InlineArray<Double, 4> = InlineArray<Double, 4> { 0.0 }
+fun testNegFloatZero(): InlineArray<Double, 4> = InlineArray<Double, 4> { -0.0 }
+)",
+                                    diagZero);
+        YK_ASSERT_FALSE(diagZero.hasErrors());
+        YK_ASSERT_TRUE(hirZero.functions.size() >= 3u);
+        auto getBody = [&](const std::string& fnName) -> const yk::HirExpr* {
+            for (const auto& f : hirZero.functions) {
+                if (f.name == fnName || (f.name.size() > fnName.size() + 1u && f.name.compare(f.name.size() - fnName.size() - 1u, fnName.size() + 1u, "." + fnName) == 0)) {
+                    const yk::HirExpr* e = f.body.get();
+                    if (e != nullptr && e->kind == yk::HirExpr::Kind::Block) {
+                        if (e->tailExpr != nullptr) {
+                            e = e->tailExpr.get();
+                        } else if (!e->stmts.empty() && e->stmts[0] != nullptr && e->stmts[0]->expr != nullptr) {
+                            e = e->stmts[0]->expr.get();
+                        }
+                    }
+                    if (e != nullptr && e->kind == yk::HirExpr::Kind::Return && e->returnValue != nullptr) {
+                        return e->returnValue.get();
+                    }
+                    return e;
+                }
+            }
+            return nullptr;
+        };
+        const yk::HirExpr* z1 = getBody("testFold");
+        const yk::HirExpr* z2 = getBody("testFloatZero");
+        const yk::HirExpr* nz = getBody("testNegFloatZero");
+        YK_ASSERT_TRUE(z1 != nullptr && z1->kind == yk::HirExpr::Kind::ZeroInit);
+        YK_ASSERT_TRUE(z2 != nullptr && z2->kind == yk::HirExpr::Kind::ZeroInit);
+        YK_ASSERT_TRUE(nz != nullptr && nz->kind == yk::HirExpr::Kind::ArrayInitLambda);
+    }
+
+    // 3. zeroed<T>() / InlineArray<T, N>() 静态拦截矩阵
+    expectFailWith("fun main() { val s = zeroed<String>() }", "not zero-initializable");
+    expectFailWith("class C(val x: Int)\nfun main() { val c = zeroed<C>() }", "not zero-initializable");
+    expectFailWith("enum E { A, B }\nfun main() { val e = zeroed<E>() }", "not zero-initializable");
+    expectFailWith("struct S(val x: Int) { init {} }\nfun main() { val s = zeroed<S>() }", "'init' block");
+    expectFailWith("struct S(val x: Int = 5)\nfun main() { val s = zeroed<S>() }", "default value");
+    expectFailWith("struct S { var x: Int = 5 }\nfun main() { val s = zeroed<S>() }", "default value");
+    expectFailWith("struct S { val x: Int\n constructor(v: Int) { x = v } }\nfun main() { val s = zeroed<S>() }", "no accessible primary constructor");
+    expectFailWith("struct S(guard: String, val x: Int)\nfun main() { val s = zeroed<S>() }", "non-field primary constructor parameter");
+    expectFailWith("struct S(val a: Int, private val secret: Int)\nfun main() { val s = zeroed<S>() }", "is not visible at call site");
+    expectFailWith("struct S(val s: String)\nfun main() { val x = InlineArray<S, 4>() }", "not zero-initializable");
+    expectFailWith("struct GenBox<T>(val item: T)\nfun main() { val b = zeroed<GenBox<String>>() }", "not zero-initializable");
+    expectFailWith("fun <T> mk(): T = zeroed()", "concrete zero-initializable type");
+    expectFailWith("fun <T> mk(): T = zeroed<T>()\nfun main() { val x = mk<Int>() }", "unconstrained type parameter");
+    expectFailWith("fun <T> mkArr(): InlineArray<T, 2> = InlineArray<T, 2>()\nfun main() { val x = mkArr<Int>() }", "unconstrained type parameter");
+    expectOk("fun <T> mkOpt(): T? = zeroed()\nfun <T> mkWrapOpt(): GenBox<T?> = zeroed()\nstruct GenBox<T>(val x: T)\nfun main() { val a = mkOpt<String>(); val b = mkWrapOpt<Int>() }");
+    expectFailWith("fun main() { val x = zeroed<Int>(1) }", "0 arguments");
+    expectFailWith("fun main() { val x = zeroed() }", "infer type argument");
+    expectFailWith("fun main() { rawArrayClear(1, 0, 1) }", "only accessible inside module 'std'");
+
+    // 4. 同模块跨文件 private struct 主构造器不可绕过
+    {
+        std::string fA = R"(
+namespace m.a
+private struct Secret(public val x: Int)
+)";
+        std::string fB = R"(
+namespace m.b
+import m.a.*
+fun main() { val s: m.a.Secret = zeroed() }
+)";
+        yk::DiagnosticEngine diag("a.yk");
+        yk::Lexer lexA(fA, diag);
+        yk::Parser parA(lexA.tokenize(), diag);
+        auto astA = parA.parseModule();
+        yk::Lexer lexB(fB, diag);
+        yk::Parser parB(lexB.tokenize(), diag);
+        auto astB = parB.parseModule();
+        yk::TypeChecker tc("m", "a.yk", diag);
+        std::vector<yk::ModuleFileInput> inputs;
+        inputs.push_back(yk::ModuleFileInput{"m", "a.yk", false, true, &astA});
+        inputs.push_back(yk::ModuleFileInput{"m", "b.yk", false, true, &astB});
+        (void)tc.checkFiles(inputs);
+        YK_ASSERT_TRUE(diag.hasErrors());
+    }
+}
+
+YK_TEST(m4ex2_phase2_array_frontend_checks) {
+    auto expectOk = [&](const std::string& src) {
+        YkCompileOptions opts{};
+        opts.module_name = "m";
+        opts.file_path = "t.yk";
+        opts.source_utf8 = src.data();
+        opts.source_len = src.size();
+        opts.mode = YK_COMPILE_BYTECODE;
+        opts.arch = YK_ARCH_X64;
+        YkCompileResult* res = yk_compile(&opts);
+        YK_ASSERT_TRUE(res != nullptr);
+        if (yk_compile_succeeded(res) != 1) {
+            for (size_t i = 0; i < yk_compile_diag_count(res); ++i) {
+                const YkDiagnostic* d = yk_compile_diag_at(res, i);
+                if (d != nullptr && d->message != nullptr) {
+                    std::fprintf(stderr, "unexpected diag: %s\n", d->message);
+                }
+            }
+        }
+        YK_ASSERT_EQ(yk_compile_succeeded(res), 1);
+        yk_compile_result_destroy(res);
+    };
+    auto expectFailWith = [&](const std::string& src, const std::string& substr) {
+        YkCompileOptions opts{};
+        opts.module_name = "m";
+        opts.file_path = "t.yk";
+        opts.source_utf8 = src.data();
+        opts.source_len = src.size();
+        opts.mode = YK_COMPILE_BYTECODE;
+        opts.arch = YK_ARCH_X64;
+        YkCompileResult* res = yk_compile(&opts);
+        YK_ASSERT_TRUE(res != nullptr);
+        YK_ASSERT_EQ(yk_compile_succeeded(res), 0);
+        bool found = false;
+        size_t n = yk_compile_diag_count(res);
+        for (size_t i = 0; i < n; ++i) {
+            const YkDiagnostic* d = yk_compile_diag_at(res, i);
+            if (d != nullptr && d->message != nullptr && std::string(d->message).find(substr) != std::string::npos) {
+                found = true;
+                break;
+            }
+        }
+        yk_compile_result_destroy(res);
+        YK_ASSERT_TRUE(found);
+    };
+
+    // 1. Array<T>(size) 零初始化边界约束与 struct 可见性规则
+    expectOk(R"(
+struct GoodS(val x: Int, var tag: String?)
+enum Tok { Empty, Val(n: Int) }
+fun main() {
+    val a = Array<Int>(4)
+    val b = Array<Int?>(3)
+    val c = Array<String?>(2)
+    val d = Array<Tok?>(2)
+    val e = Array<GoodS>(3)
+    val f: Array<Int> = Array(2)
+}
+)");
+    expectFailWith("fun main() { val a = Array<String>(3) }", "zero-initializable");
+    expectFailWith("class Foo(val x: Int)\nfun main() { val a = Array<Foo>(2) }", "zero-initializable");
+    expectFailWith("struct BadDef(val x: Int = 1)\nfun main() { val a = Array<BadDef>(2) }", "default value");
+    expectFailWith("struct BadPriv(val x: Int, private val s: Int)\nfun main() { val a = Array<BadPriv>(2) }", "is not visible");
+    expectFailWith("fun <T> mk(n: Int): Array<T> = Array<T>(n)", "unconstrained type parameter");
+    expectFailWith("fun <T> mk(n: Int): Array<T> = Array<T>(n)\nfun main() { val x = mk<Int>(2) }", "unconstrained type parameter");
+    expectFailWith("fun <T> mkBare(n: Int): Array<T> = Array(n)\nfun main() { val x = mkBare<Int>(2) }", "unconstrained type parameter");
+    expectFailWith("fun <T> mkLocal(n: Int): Array<T> { val a: Array<T> = Array(n); return a }\nfun main() { val x = mkLocal<Int>(2) }", "unconstrained type parameter");
+    expectOk("fun <T> mkOpt(n: Int): Array<T?> = Array<T?>(n)\nfun main() { val x = mkOpt<String>(2) }");
+
+    // 2. lambda 构造、emptyArray、arrayOf、只读 List 协变/不变性与 erased is/as 检查
+    expectOk(R"(
+fun main() {
+    val a = Array(4) { i -> i * 2 }
+    val e1 = emptyArray<String>()
+    val e2: Array<Int> = emptyArray()
+    val f = arrayOf("x", "y")
+    val l: List<String> = f
+    val chk1 = (l is Array<String>)
+    val iList: List<Int> = arrayOf(1, 2)
+    val chk2 = (iList is Array<Int>)
+}
+)");
+    expectFailWith("fun main() { val a: AnyRef = arrayOf(\"x\"); val bad = a is Array<String> }", "erased generic");
+    expectFailWith("fun main() { val r = ::Array }", "function reference");
+    expectFailWith("fun main() { val r = ::arrayOf }", "function reference");
+    expectFailWith("fun main() { val r = ::emptyArray }", "function reference");
+    expectFailWith("fun main() { val r = rawAllocArray<Int>(2) }", "only accessible inside module 'std'");
+    expectFailWith("fun main() { val a = arrayOf(1); val r = rawAsRawArray(a) }", "only accessible inside module 'std'");
+    expectFailWith("fun main() { val e = emptyArray() }", "infer element type");
+    expectFailWith("fun main() { val a = Array<Int>(-1, \"bad\") }", "Array initializer");
+}
+
+YK_TEST(m4ex2_phase3_frontend_checks) {
+    // 校验 runtime C 侧硬编码的 Comparable<AnyRef> 接口哈希与编译器 TypeTable 一致
+    YK_ASSERT_EQ(yk::TypeTable::computeTypeHash("interface:std.Comparable$AnyRef"), 0x3FDEBAA1CABDD136ULL);
+
+    auto expectOk = [&](const std::string& src) {
+        YkCompileOptions opts{};
+        opts.module_name = "m3p";
+        opts.file_path = "t3p.yk";
+        opts.source_utf8 = src.data();
+        opts.source_len = src.size();
+        opts.mode = YK_COMPILE_BYTECODE;
+        opts.arch = YK_ARCH_X64;
+        YkCompileResult* res = yk_compile(&opts);
+        YK_ASSERT_TRUE(res != nullptr);
+        if (yk_compile_succeeded(res) != 1) {
+            for (size_t i = 0; i < yk_compile_diag_count(res); ++i) {
+                const YkDiagnostic* d = yk_compile_diag_at(res, i);
+                if (d != nullptr && d->message != nullptr) {
+                    std::fprintf(stderr, "unexpected diag: %s\n", d->message);
+                }
+            }
+        }
+        YK_ASSERT_EQ(yk_compile_succeeded(res), 1);
+        yk_compile_result_destroy(res);
+    };
+    auto expectFailWith = [&](const std::string& src, const std::string& substr) {
+        YkCompileOptions opts{};
+        opts.module_name = "m3n";
+        opts.file_path = "t3n.yk";
+        opts.source_utf8 = src.data();
+        opts.source_len = src.size();
+        opts.mode = YK_COMPILE_BYTECODE;
+        opts.arch = YK_ARCH_X64;
+        YkCompileResult* res = yk_compile(&opts);
+        YK_ASSERT_TRUE(res != nullptr);
+        YK_ASSERT_EQ(yk_compile_succeeded(res), 0);
+        bool matched = false;
+        for (size_t i = 0; i < yk_compile_diag_count(res); ++i) {
+            const YkDiagnostic* d = yk_compile_diag_at(res, i);
+            if (d != nullptr && d->message != nullptr && std::string(d->message).find(substr) != std::string::npos) {
+                matched = true;
+                break;
+            }
+        }
+        if (!matched) {
+            std::fprintf(stderr, "missing diag substring '%s' for:\n%s\n", substr.c_str(), src.c_str());
+            for (size_t i = 0; i < yk_compile_diag_count(res); ++i) {
+                const YkDiagnostic* d = yk_compile_diag_at(res, i);
+                if (d != nullptr && d->message != nullptr) {
+                    std::fprintf(stderr, "  got diag: %s\n", d->message);
+                }
+            }
+        }
+        YK_ASSERT_TRUE(matched);
+        yk_compile_result_destroy(res);
+    };
+
+    // 正向：零拷贝 @Pointer / @MutablePointer 缓冲、Slice 零值、String 比较与 Float/Double 位转换
+    expectOk(R"(
+@External("yk_ext_test.dll") fun f1(@Pointer a: Array<Int>?): Int
+@External("yk_ext_test.dll") fun f2(@Pointer s: Slice<UByte>?): Int
+@External("yk_ext_test.dll") fun f3(@MutablePointer a: Array<Int>?): Int
+@External("yk_ext_test.dll") fun f4(@MutablePointer ms: MutableSlice<Long>?): Int
+fun main() {
+    val al = ArrayList<Int>(4)
+    val s1 = al.asSlice()
+    val s2 = al.asMutableSlice()
+    val s3: Slice<Int> = emptyArray<Int>().asSlice()
+    val zArr: Array<Int>? = zeroed<Array<Int>?>()
+    val ok = "a" < "b" && "c".compareTo("d") < 0
+    val bits = Float.fromBits(0).toRawBits()
+    val dbits = Double.fromBits(0L).toRawBits()
+}
+)");
+
+    // 负向 1：非零值合法元素的 ArrayList 禁止取零拷贝切片
+    expectFailWith("fun main() { val al = ArrayList<String>(2); val s = al.asSlice() }", "ArrayList.asSlice() requires zero-initializable element type");
+    expectFailWith("fun main() { val al = ArrayList<String>(2); val s = al.asMutableSlice() }", "ArrayList.asMutableSlice() requires zero-initializable element type");
+    expectFailWith("struct WithDef(val x: Int = 1)\nfun main() { val al = ArrayList<WithDef>(2); val s = al.slice() }", "ArrayList.slice() requires zero-initializable element type");
+    expectFailWith("struct WithInit(val x: Int) { init {} }\nfun main() { val al = ArrayList<WithInit>(2); val s = al.mutableSlice() }", "ArrayList.mutableSlice() requires zero-initializable element type");
+    expectFailWith("fun main() { val al = ArrayList<String>(2); val f = al::asSlice }", "ArrayList.asSlice() requires zero-initializable element type");
+    expectFailWith("fun main() { val al = ArrayList<String>(2); val f: (Int, Int) -> Slice<String> = al::asSlice }", "ArrayList.asSlice() requires zero-initializable element type");
+    expectFailWith("fun main() { val al = ArrayList<String>(2); val f: (Int, Int) -> MutableSlice<String> = al::asMutableSlice }", "ArrayList.asMutableSlice() requires zero-initializable element type");
+    expectFailWith("fun main() { val f: (ArrayList<String>, Int, Int) -> Slice<String> = ArrayList<String>::slice }", "ArrayList.slice() requires zero-initializable element type");
+    expectFailWith("fun main() { val f: (ArrayList<String>, Int, Int) -> MutableSlice<String> = ArrayList<String>::mutableSlice }", "ArrayList.mutableSlice() requires zero-initializable element type");
+
+    // 负向 2：Slice 只读写入拦截 + 不可通过 zeroed 绕过非空 Array 与 init 约束
+    expectFailWith("fun main() { val s = arrayOf(1, 2).asSlice(); s[0] = 3 }", "operator fun set");
+    expectFailWith("fun main() { val s = zeroed<Slice<Int>>() }", "cannot be zero-initialized");
+    expectFailWith("fun main() { val s = zeroed<MutableSlice<Int>>() }", "cannot be zero-initialized");
+    expectFailWith("fun main() { val s = zeroed<Slice<String>>() }", "cannot be zero-initialized");
+    expectFailWith("fun main() { val s = zeroed<MutableSlice<String>>() }", "cannot be zero-initialized");
+
+    // 负向 3：@External @Pointer / @MutablePointer 与切片/数组元素限制及函数引用拦截
+    expectFailWith("@External(\"foo.dll\") fun bad(@Pointer s: MutableSlice<Int>): Int", "cannot use 'MutableSlice'");
+    expectFailWith("@External(\"foo.dll\") fun bad(@MutablePointer s: Slice<Int>): Int", "cannot use read-only 'Slice'");
+    expectFailWith("@External(\"foo.dll\") fun bad(@Pointer a: Array<String>): Int", "unsupported @Pointer array element type");
+    expectFailWith("@External(\"foo.dll\") fun bad(@Pointer s: Slice<String>): Int", "unsupported @Pointer slice element type");
+    expectFailWith("class Box(val x: Int)\n@External(\"foo.dll\") fun bad(@MutablePointer a: Array<Box>): Int", "unsupported @MutablePointer array element type");
+    expectFailWith("class Box(val x: Int)\n@External(\"foo.dll\") fun bad(@MutablePointer s: MutableSlice<Box>): Int", "unsupported @MutablePointer slice element type");
+    expectFailWith("@External(\"foo.dll\") fun mutS(@MutablePointer s: MutableSlice<Int>): Int\nfun main() { val r = ::mutS }", "cannot create function reference to @External function");
+    expectFailWith("@External(\"foo.dll\") fun mutA(@MutablePointer a: Array<Int>?): Int\nfun main() { val r = ::mutA }", "cannot create function reference to @External function");
+
+    // 负向 4：旧互操作缩写属性彻底移除 + Comparable 约束拦截
+    expectFailWith("@External(\"foo.dll\") fun old1(@Ptr x: Int): Int", "unknown annotation");
+    expectFailWith("@External(\"foo.dll\") fun old2(@MutPtr x: Int): Int", "unknown annotation");
+    expectFailWith("@External(\"foo.dll\") fun old3(@WStr s: String?): Int", "unknown annotation");
+    expectFailWith("@External(\"foo.dll\") fun old4(@CStr s: String?): Int", "unknown annotation");
+    expectFailWith("class NotComp(val x: Int)\nfun <T : Comparable<T>> checkC(x: T) {}\nfun main() { checkC(NotComp(1)) }", "does not satisfy constraint");
+    expectFailWith("fun main() { val ok = (arrayOf(1) < arrayOf(2)) }", "operator fun compareTo");
 }

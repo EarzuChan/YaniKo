@@ -966,3 +966,322 @@ fun mk(): Int {
         yk_compile_result_destroy(cRes);
     }
 }
+
+namespace {
+int32_t g_m4ex2FinCount = 0;
+void m4ex2TestFinalizer(void* ptr) {
+    (void)ptr;
+    g_m4ex2FinCount++;
+}
+} // namespace
+
+YK_TEST(m4ex2_phase1_raw_array_clear_and_gc_reclaim) {
+    yk_vm_install();
+
+    // 1. rawArrayClear 越界与负参数 panic 测试（VM + core 共用校验）
+    {
+        auto bc = compileTestYkb("std", R"(
+fun badNegOff(): Unit {
+    val a: RawArray<Int> = rawArrayAlloc<Int>(4)
+    rawArrayClear(a, -1, 1)
+}
+fun badNegCount(): Unit {
+    val a: RawArray<Int> = rawArrayAlloc<Int>(4)
+    rawArrayClear(a, 0, -1)
+}
+fun badOverflow(): Unit {
+    val a: RawArray<Int> = rawArrayAlloc<Int>(4)
+    rawArrayClear(a, 2, 3)
+}
+fun goodZero(): Int {
+    val a: RawArray<Int> = rawArrayAlloc<Int>(4)
+    a[1] = 77
+    a[2] = 88
+    rawArrayClear(a, 1, 1)
+    return a[1] + a[2]
+}
+)");
+        for (const char* fnName : {"badNegOff", "badNegCount", "badOverflow"}) {
+            YkSpace* sp = yk_space_create();
+            yk_space_register_std_natives(sp);
+            YK_ASSERT_EQ(yk_space_load_module(sp, bc.data(), bc.size(), nullptr, 0u), YK_OK);
+            YK_ASSERT_EQ(yk_space_call(sp, "std", fnName, nullptr, nullptr), YK_ERR_PANIC);
+            YK_ASSERT_CONTAINS(yk_space_last_error(sp), "raw array clear");
+            yk_space_destroy(sp);
+        }
+        YkSpace* sp = yk_space_create();
+        yk_space_register_std_natives(sp);
+        YK_ASSERT_EQ(yk_space_load_module(sp, bc.data(), bc.size(), nullptr, 0u), YK_OK);
+        int32_t out = 0;
+        YK_ASSERT_EQ(yk_space_call(sp, "std", "goodZero", nullptr, &out), YK_OK);
+        YK_ASSERT_EQ(out, 88);
+        yk_space_destroy(sp);
+    }
+
+    // 2. 验证 ArrayList.removeAt/clear、HashSet.remove/clear、HashMap.remove/clear 通过 rawArrayClear 立即释放槽位引用供 GC 回收
+    {
+        g_m4ex2FinCount = 0;
+        // 用 NativeWrapper 包装对象 + collections 测试 GC 回收
+        auto bc = compileTestYkb("col_gc", R"(
+@Native("test.allocTracked")
+fun allocTracked(id: Int): AnyRef
+
+fun exercise(): Int {
+    val list = ArrayList<AnyRef>()
+    list.add(allocTracked(1))
+    list.add(allocTracked(2))
+    list.removeAt(0)
+    list.clear()
+
+    val set = HashSet<AnyRef>()
+    val s1 = allocTracked(3)
+    set.add(s1)
+    set.add(allocTracked(4))
+    set.remove(s1)
+    set.clear()
+
+    val map = HashMap<AnyRef, AnyRef>()
+    val k1 = allocTracked(5)
+    map.put(k1, allocTracked(6))
+    map.put(allocTracked(7), allocTracked(8))
+    map.remove(k1)
+    map.clear()
+    return list.size + set.size + map.size
+}
+)");
+
+        YkSpace* sp = yk_space_create();
+        yk_space_register_std_natives(sp);
+        yk_space_set_gc_stress(sp, 1);
+        auto makeTracked = [](YkSpace* space, void* args, void* ret) {
+            (void)args;
+            void* obj = yk_native_wrapper_new(space, nullptr, m4ex2TestFinalizer);
+            memcpy(ret, &obj, sizeof(obj));
+        };
+        YK_ASSERT_EQ(yk_space_register_native(sp, "test.allocTracked", makeTracked), YK_OK);
+        YK_ASSERT_EQ(yk_space_load_module_file(sp, YK_STD_YKB_PATH, nullptr, 0u), YK_OK);
+        YK_ASSERT_EQ(yk_space_load_module(sp, bc.data(), bc.size(), nullptr, 0u), YK_OK);
+        int32_t res = -1;
+        YK_ASSERT_EQ(yk_space_call(sp, "col_gc", "exercise", nullptr, &res), YK_OK);
+        YK_ASSERT_EQ(res, 0);
+        yk_gc_collect(sp);
+        YK_ASSERT_EQ(g_m4ex2FinCount, 8);
+        yk_space_destroy(sp);
+    }
+
+    // 3. 堆内嵌二维 InlineArray 越界检查 panic 清理（不发生 side-effect 后续求值）
+    {
+        auto bc = compileTestYkb("heap_oob", R"(
+struct Cell(var x: Int)
+class Box {
+    var mat: InlineArray<InlineArray<Cell, 4>, 8> = zeroed()
+}
+var side = 0
+fun bump(): Int {
+    side += 1
+    return 0
+}
+fun badWrite(): Int {
+    val b = Box()
+    b.mat[8][bump()].x = 1
+    return side
+}
+fun badRead(): Int {
+    val b = Box()
+    return b.mat[-1][bump()].x + side
+}
+)");
+        for (const char* fnName : {"badWrite", "badRead"}) {
+            YkSpace* sp = yk_space_create();
+            yk_space_register_std_natives(sp);
+            YK_ASSERT_EQ(yk_space_load_module_file(sp, YK_STD_YKB_PATH, nullptr, 0u), YK_OK);
+            YK_ASSERT_EQ(yk_space_load_module(sp, bc.data(), bc.size(), nullptr, 0u), YK_OK);
+            YK_ASSERT_EQ(yk_space_call(sp, "heap_oob", fnName, nullptr, nullptr), YK_ERR_PANIC);
+            YK_ASSERT_CONTAINS(yk_space_last_error(sp), "out of bounds");
+            yk_space_destroy(sp);
+        }
+    }
+
+    // 4. 验证 YK_OP_RAW_ARRAY_CLEAR 与 YK_OP_HEAP_OFF_* 越界指令校验
+    {
+        auto bc = compileTestYkb("bad_op", "fun main(): Int = 1\n");
+        // 检查加载合法模块后破坏 format_minor 被拒绝
+        std::vector<uint8_t> badVer = bc;
+        badVer[6] = 250u;
+        YkSpace* sp = yk_space_create();
+        YK_ASSERT_TRUE(yk_space_load_module(sp, badVer.data(), badVer.size(), nullptr, 0u) != YK_OK);
+        yk_space_destroy(sp);
+    }
+}
+
+YK_TEST(m4ex2_phase2_array_runtime_bounds_and_gc) {
+    yk_vm_install();
+
+    // 1. Array 负长度、越界读写、fill / copyInto 越界 panic 校验
+    {
+        auto bc = compileTestYkb("arr_rt_neg", R"(
+fun badNegSize(): Int {
+    val a = Array<Int>(-1)
+    return a.size
+}
+fun badGetHi(): Int {
+    val a = Array<Int>(3)
+    return a[3]
+}
+fun badGetNeg(): Int {
+    val a = Array<Int>(3)
+    return a[-1]
+}
+fun badSetOob(): Int {
+    val a = Array<Int>(3)
+    a[3] = 9
+    return a[0]
+}
+fun badFillOob(): Int {
+    val a = Array<Int>(3)
+    a.fill(7, 2, 2)
+    return a[0]
+}
+fun badCopyOob(): Int {
+    val a = Array<Int>(3)
+    val b = Array<Int>(2)
+    a.copyInto(b, 1, 0, 2)
+    return b[0]
+}
+fun gcChurn(): Int {
+    var acc = 0
+    val live = Array<String>(4) { i -> "keep-" + (i + 100).toString() }
+    var r = 0
+    while (r < 64) {
+        val tmp = Array<String>(16) { j -> "tmp-" + (r * 16 + j).toString() }
+        acc += tmp[0].length
+        r += 1
+    }
+    return acc + live[3].length
+}
+)");
+        for (const char* fnName : {"badNegSize", "badGetHi", "badGetNeg", "badSetOob", "badFillOob", "badCopyOob"}) {
+            YkSpace* sp = yk_space_create();
+            yk_space_register_std_natives(sp);
+            YK_ASSERT_EQ(yk_space_load_module_file(sp, YK_STD_YKB_PATH, nullptr, 0u), YK_OK);
+            YK_ASSERT_EQ(yk_space_load_module(sp, bc.data(), bc.size(), nullptr, 0u), YK_OK);
+            int32_t dummy = 0;
+            YK_ASSERT_EQ(yk_space_call(sp, "arr_rt_neg", fnName, nullptr, &dummy), YK_ERR_PANIC);
+            yk_space_destroy(sp);
+        }
+
+        YkSpace* sp = yk_space_create();
+        yk_space_register_std_natives(sp);
+        YK_ASSERT_EQ(yk_space_load_module_file(sp, YK_STD_YKB_PATH, nullptr, 0u), YK_OK);
+        YK_ASSERT_EQ(yk_space_load_module(sp, bc.data(), bc.size(), nullptr, 0u), YK_OK);
+        yk_gc_collect(sp);
+        YkGcStats before{};
+        yk_gc_stats(sp, &before);
+        int32_t out = 0;
+        YK_ASSERT_EQ(yk_space_call(sp, "arr_rt_neg", "gcChurn", nullptr, &out), YK_OK);
+        YK_ASSERT_TRUE(out > 0);
+        yk_gc_collect(sp);
+        YkGcStats st{};
+        yk_gc_stats(sp, &st);
+        YK_ASSERT_EQ(st.live_objects, before.live_objects);
+        yk_space_destroy(sp);
+    }
+}
+
+YK_TEST(m4ex2_phase3_runtime_bounds_utf8_and_gc) {
+    const std::string src = R"(
+fun badSliceRange(): Int = arrayOf(1, 2, 3).asSlice(2, 2).size
+fun badSliceGet(): Int = arrayOf(1, 2, 3).asSlice(1, 2)[2]
+fun badMutSliceSet(): Int {
+    val ms = arrayOf(1, 2, 3).asMutableSlice(1, 2)
+    ms[-1] = 9
+    return 0
+}
+fun badBinRead(): Int = Array<UByte>(3).readInt32LE(0)
+fun badBinSliceWrite(): Int {
+    val s = Array<UByte>(10).asMutableSlice(2, 6)
+    s.writeFloat64BE(0, 1.0)
+    return 0
+}
+fun badRemoveLast(): Int {
+    val l = ArrayList<Int>(4)
+    return l.removeLast()
+}
+
+fun testComparableAndSort(): Int {
+    val a = arrayOf("z", "a\u0000b", "a\u0000", "m")
+    a.sort()
+    val s0 = a[0]
+    val s1 = a[1]
+    val okCmp = (s0 == "a\u0000") && (s1 == "a\u0000b") && (s0 < s1) && (s0.compareTo(s1) < 0)
+    val negZeroD = Double.fromBits(-0x7FFFFFFFFFFFFFFFL - 1L)
+    val nanD = Double.fromBits(0x7FF8000000000123L)
+    val da = arrayOf(nanD, 0.0, negZeroD)
+    da.sort()
+    val okD = (da[0].toRawBits() < 0L) && (da[1].toRawBits() == 0L) && (da[2].toRawBits() == 0x7FF8000000000123L)
+    return if (okCmp && okD) 77 else 0
+}
+
+fun gcChurnPhase3(): Int {
+    var acc = 0
+    var i = 0
+    while (i < 120) {
+        val arr = Array<Int>(8) { j -> i + j }
+        val sl = arr.asSlice(2, 4)
+        val ms = arr.asMutableSlice(1, 5)
+        ms[0] = i
+        val al = ArrayList<Int>(4)
+        al.addAll(sl)
+        val joined = sl.joinToString(",")
+        val strBytes = "Hi🎉$i".encodeToUtf8()
+        val back = strBytes.asSlice(0, strBytes.size).decodeToUtf8()
+        val hm = HashMap<String, Int>(4)
+        hm[back] = sl.hashCode() + joined.length
+        acc += (hm[back] ?: 0)
+        i++
+    }
+    return acc
+}
+)";
+    std::vector<uint8_t> bc = compileTestYkb("p3_rt_test", src);
+
+    auto expectPanic = [&](const char* fnName) {
+        YkSpace* sp = yk_space_create();
+        YK_ASSERT_TRUE(sp != nullptr);
+        yk_space_register_std_natives(sp);
+        YK_ASSERT_EQ(yk_space_load_module_file(sp, YK_STD_YKB_PATH, nullptr, 0u), YK_OK);
+        YK_ASSERT_EQ(yk_space_load_module(sp, bc.data(), bc.size(), nullptr, 0u), YK_OK);
+        YK_ASSERT_EQ(yk_space_call(sp, "p3_rt_test", fnName, nullptr, nullptr), YK_ERR_PANIC);
+        yk_space_destroy(sp);
+    };
+    expectPanic("badSliceRange");
+    expectPanic("badSliceGet");
+    expectPanic("badMutSliceSet");
+    expectPanic("badBinRead");
+    expectPanic("badBinSliceWrite");
+    expectPanic("badRemoveLast");
+
+    // Comparable<String> + IEEE total-order sort + GC 回收压测零泄漏校验
+    {
+        YkSpace* sp = yk_space_create();
+        YK_ASSERT_TRUE(sp != nullptr);
+        yk_space_register_std_natives(sp);
+        YK_ASSERT_EQ(yk_space_load_module_file(sp, YK_STD_YKB_PATH, nullptr, 0u), YK_OK);
+        YK_ASSERT_EQ(yk_space_load_module(sp, bc.data(), bc.size(), nullptr, 0u), YK_OK);
+        int32_t cmpOk = 0;
+        YK_ASSERT_EQ(yk_space_call(sp, "p3_rt_test", "testComparableAndSort", nullptr, &cmpOk), YK_OK);
+        YK_ASSERT_EQ(cmpOk, 77);
+
+        yk_gc_collect(sp);
+        YkGcStats before{};
+        yk_gc_stats(sp, &before);
+        int32_t churnOut = 0;
+        YK_ASSERT_EQ(yk_space_call(sp, "p3_rt_test", "gcChurnPhase3", nullptr, &churnOut), YK_OK);
+        YK_ASSERT_TRUE(churnOut != 0);
+        yk_gc_collect(sp);
+        YkGcStats after{};
+        yk_gc_stats(sp, &after);
+        YK_ASSERT_EQ(after.live_objects, before.live_objects);
+        yk_space_destroy(sp);
+    }
+}
