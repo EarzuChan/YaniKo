@@ -418,7 +418,7 @@ fun draw() {
   - 文件顶部可写一行 `namespace a.b`，每个文件最多一行；不写则属于模块的根命名空间。
   - 命名空间的第一段必须是模块名（如模块 `ui` 只能写 `ui` 或 `ui.xxx`），与目录结构无关。
   - 同一命名空间内的所有文件互相可见，无需 `import`。
-- **导入**：`import a.b.Symbol`、`import a.b.*`、`import a.b.Symbol as Alias`；`import` 必须写在 `namespace` 之后、其他声明之前。编译器对每个文件隐式注入 `import std.*`，自动导入根命名空间 `std` 下的全部公开符号（基础类型配套、`AnyRef`、`Boxed`、`Result`、`Pair`、`zeroed`、`Array`、`Slice` / `MutableSlice`、`List` / `MutableList` / `ArrayList`、`Map` / `MutableMap` / `HashMap`、`Set` / `MutableSet` / `HashSet`、`arrayOf` / `emptyArray` / `listOf` / `mutableListOf` / `mapOf` / `mutableMapOf` / `setOf` / `emptyList` 等构造函数、区间步进、作用域函数、`use`、`lazy`、`print` / `println` / `panic`）；`std.<子名>` 子命名空间（如 `std.math` 等扩展库）不自动导入，需显式 `import`（见 [B5-2](./adr/batch5/2：std独立模块、两层命名空间与Boxed改名.md)）。`Array`、`Slice`、`MutableSlice`、`ArrayList`、`HashSet`、`HashMap` 的 `==` 与 `hashCode` 均按元素内容计算（引用容器的对象身份比较用 `===` / `!==`，见 [B6-3](./adr/batch6/3：一等Array与Slice切片、零值初始化及互操作属性全拼化.md)）；`listOf` / `mutableListOf` / `mapOf` / `mutableMapOf` / `setOf` 等构造的集合按插入顺序遍历（与 Kotlin 一致），`HashMap` / `HashSet` 的遍历顺序不作保证。具体 API 以 `std/` 源码为准。
+- **导入**：`import a.b.Symbol`、`import a.b.*`、`import a.b.Symbol as Alias`；`import` 必须写在 `namespace` 之后、其他声明之前。编译器对每个文件隐式注入 `import std.*`，自动导入根命名空间 `std` 下的全部公开符号（基础类型配套、`AnyRef`、`Boxed`、`Result`、`Pair`、`zeroed`、`Array`、`Slice` / `MutableSlice`、`List` / `MutableList` / `ArrayList`、`Map` / `MutableMap` / `HashMap`、`Set` / `MutableSet` / `HashSet`、`arrayOf` / `emptyArray` / `listOf` / `mutableListOf` / `mapOf` / `mutableMapOf` / `setOf` / `emptyList` 等构造函数、区间步进、作用域函数、`use`、`lazy`、`print` / `println` / `panic`）；`std.<子名>` 子命名空间（如 `std.math`、`std.ffi` 等扩展库）不自动导入，需显式 `import`（见 [B5-2](./adr/batch5/2：std独立模块、两层命名空间与Boxed改名.md)、[B6-4](./adr/batch6/4：双层FFI模型与std.ffi作用域内存固定.md)）。`Array`、`Slice`、`MutableSlice`、`ArrayList`、`HashSet`、`HashMap` 的 `==` 与 `hashCode` 均按元素内容计算（引用容器的对象身份比较用 `===` / `!==`，见 [B6-3](./adr/batch6/3：一等Array与Slice切片、零值初始化及互操作属性全拼化.md)）；`listOf` / `mutableListOf` / `mapOf` / `mutableMapOf` / `setOf` 等构造的集合按插入顺序遍历（与 Kotlin 一致），`HashMap` / `HashSet` 的遍历顺序不作保证。具体 API 以 `std/` 源码为准。
 - **可见性**：
 
 | 修饰符 | 可见范围 |
@@ -452,6 +452,7 @@ fun draw() {
   - 修饰堆连续数组与切片（仅限元素 `T` 为外部兼容纯值类型）时：`@Pointer` 支持 `Array<T>`、`Array<T>?`、`Slice<T>`、`Slice<T>?`；`@MutablePointer` 支持 `Array<T>`、`Array<T>?`、`MutableSlice<T>`、`MutableSlice<T>?`（只读 `Slice` 不得用于 `@MutablePointer`）。值为 `null` 时传 `NULL`；非空时原地直接传递堆内元素偏移首地址（零拷贝，不走栈拷贝写回，也不要求实参变量本身标为 `var`）。
 - **`@WideString`、`@CString` 与 `LastError`**：值为 `null` 时均传 `NULL`；非空 `@WideString` 在调用期生成以 `L'\0'` 结尾的临时 UTF-16LE 缓冲并于返回时释放，非空 `@CString` 直接传 `String` 内部以 `\0` 结尾的 UTF-8 首地址。运行时保证 `@External` 返回清理路径不覆盖当前线程的 Win32 `LastError`。
 - **可见性与跨模块**：`@Native` 与 `@External` 函数同样遵循常规可见性（`public` / `internal` / `private` 及 `@PublishedApi`），跨模块调用保持完整参数语义（含 `@MutablePointer` 写回）。
+- **作用域内存固定与裸指针辅助（`std.ffi`）**：针对 C 结构体字段内嵌裸指针、原生函数返回裸字符串指针或映射裸地址读写场景，显式 `import std.ffi.*` 后可使用 `memScope { ... }`（提供 `wideString(s)`、`cString(s)`、以及仅限外部兼容纯值类型 `T` 的 `pin(arrayOrSlice)` 与 `pinValue(v)`，返回在当前块内保活有效的 `NInt` 首地址，`null` 返回 `0`；块退出后 `MemScope` 立即失效，再次调用其方法触发 `panic`），以及 `readWideString`、`readCString`、`readBytes`、`writeBytes`（见 [B6-4](./adr/batch6/4：双层FFI模型与std.ffi作用域内存固定.md)）。上述 `std.ffi` 能力仅在宿主已为所在空间开启 `@External` 时可用，未开启时调用触发 `panic`。
 
 ## 10. 热替换规则
 

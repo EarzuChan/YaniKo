@@ -299,3 +299,105 @@ YK_EXT_EXPORT int32_t yk_ext_bump_aligned64(uint8_t* buf, int32_t count, int32_t
     }
     return sum;
 }
+
+/* M4ex3：结构体字段内嵌裸指针（双 NUL 宽多串、UTF-8、切片、64B 对齐纯值、可写输出缓冲）与边界指针解码测试 */
+typedef struct YkExtFfiAlignedSub {
+    int64_t id;
+    int32_t flags;
+    int32_t _pad;
+} YkExtFfiAlignedSub;
+
+typedef struct YkExtFfiPacket {
+    const uint16_t* wide_multi;
+    const char* utf8_label;
+    const int32_t* scores;
+    int32_t score_count;
+    int32_t stride_hint;
+    const uint8_t* aligned_sub;
+    uint8_t* out_bytes;
+    int32_t out_cap;
+    int32_t reserved;
+} YkExtFfiPacket;
+
+YK_EXT_EXPORT int32_t yk_ext_process_ffi_packet(const YkExtFfiPacket* pkt) {
+    if (pkt == NULL || pkt->wide_multi == NULL || pkt->utf8_label == NULL || pkt->scores == NULL || pkt->aligned_sub == NULL || pkt->out_bytes == NULL) {
+        return -1;
+    }
+    if ((((uintptr_t)pkt->aligned_sub) & 63u) != 0u) {
+        return -2;
+    }
+    YkExtFfiAlignedSub sub;
+    memcpy(&sub, pkt->aligned_sub, sizeof(sub));
+
+    /* 扫描双 NUL 结尾 UTF-16LE 多字符串 */
+    int32_t w_items = 0;
+    int32_t w_units = 0;
+    size_t idx = 0u;
+    for (;;) {
+        if (pkt->wide_multi[idx] == 0u) {
+            break;
+        }
+        ++w_items;
+        while (pkt->wide_multi[idx] != 0u) {
+            ++w_units;
+            ++idx;
+        }
+        ++idx;
+    }
+
+    int32_t label_sum = 0;
+    for (const uint8_t* p = (const uint8_t*)pkt->utf8_label; *p != 0u; ++p) {
+        label_sum += (int32_t)(*p);
+    }
+
+    int32_t score_sum = 0;
+    for (int32_t i = 0; i < pkt->score_count; ++i) {
+        score_sum += pkt->scores[i];
+    }
+
+    for (int32_t i = 0; i < pkt->out_cap; ++i) {
+        pkt->out_bytes[i] = (uint8_t)(0xA0 + i);
+    }
+
+    return (w_items * 1000) + (w_units * 10) + label_sum + score_sum + (int32_t)(sub.id % 10000) + sub.flags + pkt->stride_hint;
+}
+
+YK_EXT_EXPORT const uint16_t* yk_ext_get_edge_wide_ptr(int32_t mode) {
+    static const uint16_t k_surrogate[] = {0x0041u, 0xD83Du, 0xDE00u, 0x0000u};
+    static const uint16_t k_isolated[] = {0x0058u, 0xD800u, 0x0059u, 0xDC00u, 0x0000u, 0x005Au, 0x0000u};
+    if (mode == 1) {
+        return k_surrogate;
+    }
+    if (mode == 2) {
+        return k_isolated;
+    }
+    return NULL;
+}
+
+YK_EXT_EXPORT const char* yk_ext_get_edge_cstr_ptr(int32_t mode) {
+    static const char k_embedded_nul[] = {'H', 'i', '\0', 'B', 'i', 'n', '!', '\0'};
+    static const char k_invalid_utf8[] = {'A', (char)0xFFu, 'B', '\0'};
+    if (mode == 1) {
+        return k_embedded_nul;
+    }
+    if (mode == 2) {
+        return k_invalid_utf8;
+    }
+    return NULL;
+}
+
+YK_EXT_EXPORT const uint8_t* yk_ext_get_ro_bytes_ptr(int32_t* out_len) {
+    static const uint8_t k_pattern[8] = {0x10u, 0x20u, 0x33u, 0x44u, 0x55u, 0x66u, 0x77u, 0x88u};
+    if (out_len != NULL) {
+        *out_len = 8;
+    }
+    return k_pattern;
+}
+
+YK_EXT_EXPORT void yk_ext_set_last_error_val(uint32_t err) {
+    SetLastError(err);
+}
+
+YK_EXT_EXPORT uint32_t yk_ext_get_last_error_val(void) {
+    return GetLastError();
+}

@@ -94,12 +94,12 @@ flowchart LR
 
 ## 原生互操作
 
-YaniKo 与原生代码有两条通道，取舍见 [B1-8：原生互操作分层](./adr/batch1/8：原生互操作分层.md) 与 [B4-2：@External直接互操作与原生回调后置](./adr/batch4/2：@External直接互操作与原生回调后置.md)：
+YaniKo 与原生代码有两条通道，取舍见 [B1-8：原生互操作分层](./adr/batch1/8：原生互操作分层.md)、[B4-2：@External直接互操作与原生回调后置](./adr/batch4/2：@External直接互操作与原生回调后置.md) 与 [B6-4：双层FFI模型与std.ffi作用域内存固定](./adr/batch6/4：双层FFI模型与std.ffi作用域内存固定.md)：
 
 - **`@Native`（宿主注册函数）**：宿主通过 `runtime.h` 按名字为空间注册原生函数，统一调用约定为 `void fn(YkSpace*, void* args, void* ret)`，`args` / `ret` 按 YaniKo 声明的签名以 C 布局排列。解释器与 AOT 都不需要平台相关的调用桩。
 - **`@External`（直接调用 C/Win32 DLL 导出）**：AOT 经模块的外部函数槽调用，目标由 ykrt-core 装载模块时优先按空间登记的外部 DLL 搜索目录（`LoadLibraryExW`）及系统默认路径（`LoadLibraryW`）解析并用 `GetProcAddress` 填入（映像本身不导入系统 DLL）；解释器由 ykrt-vm 用纯 C 的固定形状函数指针调用实现；原生回调通过 `ykrt-core` 双模共用的空间绑定蹦床槽与显式生命周期句柄实现（M6）。
 
-**能力按空间划分**：宿主（含作为官方宿主壳的 `yani.exe` 与 `yani-host.exe`，统一经公开 `runtime.h` 配置，不设双轨）为每个空间注册 `@Native` 函数、配置外部 DLL 搜索目录并决定是否开启 `@External`。新建空间**默认禁用 `@External`**（禁用时，含 `@External` 的模块拒绝装载并返回 `YK_ERR_DENIED`）；`yani.exe` / `yani-host.exe` 显式开启，嵌入宿主可让插件空间保持默认关闭而只用 `@Native`。YaniKo 不提供安全沙箱，加载的代码须为受信任代码。
+**能力按空间划分**：宿主（含作为官方宿主壳的 `yani.exe` 与 `yani-host.exe`，统一经公开 `runtime.h` 配置，不设双轨）为每个空间注册 `@Native` 函数、配置外部 DLL 搜索目录并决定是否开启 `@External`。新建空间**默认禁用 `@External`**（禁用时，含 `@External` 的模块拒绝装载并返回 `YK_ERR_DENIED`，且运行期调用 `std.ffi` 裸地址辅助原语会直接 `panic`）；`yani.exe` / `yani-host.exe` 显式开启，嵌入宿主可让插件空间保持默认关闭而只用 `@Native`。YaniKo 不提供安全沙箱，加载的代码须为受信任代码。
 
 ## 注解的两类
 

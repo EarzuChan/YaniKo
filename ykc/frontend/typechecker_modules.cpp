@@ -567,6 +567,24 @@ void TypeChecker::checkGenericTemplatesForPrivateDepLeaks() {
             }
         }
     }
+    for (const auto& [tid, smeta] : m_structs) {
+        (void)tid;
+        if (smeta.isDep || (smeta.visibility != AstVisibility::Public && !smeta.isPublishedApi)) {
+            continue;
+        }
+        for (const auto& [mname, list] : smeta.genericMethods) {
+            (void)mname;
+            for (const auto& gf : list) {
+                if (gf.isDep || gf.astDecl == nullptr) {
+                    continue;
+                }
+                bool pubApi = hasPublishedApiAnnotation(gf.astDecl->annotations, gf.astDecl->visibility, gf.sourceFile);
+                if (gf.astDecl->visibility == AstVisibility::Public || pubApi) {
+                    scanFuncDecl(*gf.astDecl, gf.sourceFile, pubApi ? "@PublishedApi generic method" : "public generic method");
+                }
+            }
+        }
+    }
     for (const auto& [name, list] : m_genericTypes) {
         (void)name;
         for (const auto& gt : list) {
@@ -1309,7 +1327,8 @@ void TypeChecker::finalizeModuleContractsAndImports(HirModule& mod) {
         }
         bool isDepFunc = sig.isDep;
         std::string depMod = sig.ownerModule;
-        if (!isDepFunc && m_types.isValid(sig.ownerStructType)) {
+        bool isMethodLevelGeneric = (sig.astDecl != nullptr && !sig.astDecl->typeParams.empty());
+        if (!isDepFunc && !isMethodLevelGeneric && m_types.isValid(sig.ownerStructType)) {
             bool ownerIsDep = false;
             std::string ownerMod;
             std::string ownerNs;
@@ -1467,6 +1486,27 @@ void TypeChecker::finalizeModuleContractsAndImports(HirModule& mod) {
                 std::string bkey = formatGenericFuncContractKey(ns, name, *gf.astDecl);
                 if (seenExpBodies.insert(bkey).second) {
                     mod.exportedBodyContracts.push_back(HirContractEntry{m_moduleName, bkey, gf.astDecl->bodyTokenHash});
+                }
+            }
+        }
+    }
+    for (const auto& [tid, smeta] : m_structs) {
+        if (smeta.isDep || (smeta.visibility != AstVisibility::Public && !smeta.isPublishedApi)) {
+            continue;
+        }
+        std::string ownerMangle = m_types.get(tid).mangleName;
+        for (const auto& [mname, list] : smeta.genericMethods) {
+            for (const auto& gf : list) {
+                if (gf.isDep || gf.astDecl == nullptr) {
+                    continue;
+                }
+                bool pubApi = hasPublishedApiAnnotation(gf.astDecl->annotations, gf.astDecl->visibility, gf.sourceFile);
+                if (gf.astDecl->visibility == AstVisibility::Public || pubApi) {
+                    std::string ns = gf.ownerNamespace.empty() ? m_moduleName : gf.ownerNamespace;
+                    std::string bkey = formatGenericFuncContractKey(ns, ownerMangle + "." + mname, *gf.astDecl);
+                    if (seenExpBodies.insert(bkey).second) {
+                        mod.exportedBodyContracts.push_back(HirContractEntry{m_moduleName, bkey, gf.astDecl->bodyTokenHash});
+                    }
                 }
             }
         }
