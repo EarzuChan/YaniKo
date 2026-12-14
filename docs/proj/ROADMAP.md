@@ -158,6 +158,24 @@
 
 ---
 
+## M4ex3：双层 FFI 闭环与 `std.ffi` 作用域内存固定（`memScope` 与裸指针读写）：已完成
+
+目标：在不引入 `CPointer<T>` / `.ptr` / `CVar` 且不改动 `@External` 参数属性快车道的前提下，于显式导入的 `namespace std.ffi` 中补齐基于非移动 GC 堆保活的 `memScope { ... }` 及原生裸指针字符串/字节读写辅助，彻底解决 Win32 / D3D11 结构体字段内嵌裸指针、原生函数返回裸字符串指针与映射裸地址读写痛点（详见 [m4ex3.md](m4ex3.md)、[B6-4](../adr/batch6/4：双层FFI模型与std.ffi作用域内存固定.md)）。
+
+范围：
+
+- 空间外部能力统一门控：`std.ffi` 底层运行时原语统一检查当前 `YkSpace` 的 `external_enabled`，未开启外部能力的空间调用时立即 `panic("external interop is disabled in this space")`，严防受限空间泄露堆地址或读写进程裸内存。
+- 零原生泄漏的作用域固定器 `memScope { ... }`：提供 `MemScope` 及带接收器的 `inline fun <R> memScope(block: MemScope.() -> R): R`（退出时 `defer` 关闭并防逃逸误用），内置 `wideString(s: String?): NInt`（保留内嵌 `\0` 并补 `L'\0'`）、`cString(s: String?): NInt`（零拷贝保活）、`pin(arrayOrSlice): NInt` 与 `pinValue(v: T): NInt`（后两者静态要求 `T` 为外部兼容纯值类型，含未约束泛型模板与函数引用拦截）；临时缓冲全部承载于非移动 GC 堆，`panic` 回卷亦零原生内存泄漏。
+- 原生裸指针字符串解码与字节块读写：在 `std.ffi` 提供 `readWideString(ptr)` / `readWideString(ptr, unitCount)`、`readCString(ptr)` / `readCString(ptr, byteCount)`（非法序列按规范替换为 `U+FFFD`），以及 `readBytes` / `writeBytes`（支持 `Array<UByte>`、`Slice<UByte>`、`MutableSlice<UByte>` 与 `NInt` 裸地址双向拷贝）。
+
+验收：
+
+- 未显式 `import std.ffi.*` 的普通模块名字空间不受污染；未启用 `external_enabled` 的 `YkSpace` 调用任一 `std.ffi` 原语均触发确定性 `panic` 并安全回卷。
+- 前端准确拦截对非外部兼容类型（如 `Array<String>`、含引用的 `struct`、未约束泛型参数 `T` 及对应绑定/未绑定方法引用）调用 `MemScope.pin` / `pinValue`；逃逸 `MemScope` 实例在块外调用方法触发确定性 `panic`。
+- 双模与 `YK_GC_STRESS=1` 下，通过 `memScope` 构造含多个裸指针字段（宽字符串含内嵌 `\0`、C 字符串、高对齐 `@Align(N)` 数组/子切片与嵌套子 `struct` 指针）的 C / Win32 结构体传给 `@External` 校验通过，且块内故意触发 `panic` 回卷后空间可无泄漏续用；`readWideString` / `readCString` / `readBytes` / `writeBytes` 双模结果逐字一致。
+
+---
+
 ## M5：Typed HIR 编译器插件系统
 
 目标：开放编译期元编程扩展点，允许外部仓库在不修改 `ykc` 源码的前提下对函数与类型进行构建时代码增强。

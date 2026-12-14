@@ -1,0 +1,178 @@
+// M4ex3：std.ffi memScope / pin / pinValue / 字符串解码 / 字节搬运与结构体内嵌裸指针双模验证
+
+import std.ffi.*
+
+@Align(64)
+struct FfiAlignedSub(val id: Long, val flags: Int, val _pad: Int = 0)
+
+struct FfiPacket(
+    var wideMulti: NInt,
+    var utf8Label: NInt,
+    var scores: NInt,
+    var scoreCount: Int,
+    var strideHint: Int,
+    var alignedSub: NInt,
+    var outBytes: NInt,
+    var outCap: Int,
+    var reserved: Int = 0
+)
+
+@External("yk_ext_test.dll", name = "yk_ext_process_ffi_packet")
+fun extProcessPacket(@MutablePointer pkt: FfiPacket): Int
+
+@External("yk_ext_test.dll", name = "yk_ext_get_edge_wide_ptr")
+fun extGetEdgeWidePtr(mode: Int): NInt
+
+@External("yk_ext_test.dll", name = "yk_ext_get_edge_cstr_ptr")
+fun extGetEdgeCStrPtr(mode: Int): NInt
+
+@External("yk_ext_test.dll", name = "yk_ext_get_ro_bytes_ptr")
+fun extGetRoBytesPtr(@MutablePointer outLen: Array<Int>?): NInt
+
+@External("yk_ext_test.dll", name = "yk_ext_set_last_error_val")
+fun extSetLastError(err: UInt)
+
+@External("yk_ext_test.dll", name = "yk_ext_get_last_error_val")
+fun extGetLastError(): UInt
+
+fun earlyReturnInScope(takeEarly: Boolean): Int {
+    return memScope {
+        val label = cString("early")
+        val wide = wideString("路径")
+        if (takeEarly && label != 0 && wide != 0) {
+            return 321
+        }
+        654
+    }
+}
+
+fun maybeFail(ok: Boolean): Result<Int, String> {
+    return if (ok) Ok(77) else Err("boom")
+}
+
+fun propagateInScope(ok: Boolean): Result<Int, String> {
+    return memScope {
+        val arr = arrayOf(10, 20)
+        val ptr = pin(arr)
+        val got = maybeFail(ok)?
+        Ok(got + (if (ptr != 0) arr[1] else 0))
+    }
+}
+
+fun sameBytes(a: Array<UByte>, b: Array<UByte>): Boolean {
+    if (a.size != b.size) {
+        return false
+    }
+    var i = 0
+    while (i < a.size) {
+        if (a[i] != b[i]) {
+            return false
+        }
+        i++
+    }
+    return true
+}
+
+fun main() {
+    // 1. 复合结构体内嵌多路裸指针（双 NUL UTF-16LE 多串、UTF-8、切片、64B 对齐单值、可写字节切片）
+    val scores = arrayOf(100, 10, 20, 30, 999)
+    val outBuf = Array<UByte>(8)
+    val pkt = memScope {
+        val pWide = wideString("Alpha\u0000Beta😀\u0000")
+        val pUtf8 = cString("YK!")
+        val pScores = pin(scores.asSlice(1, 3))
+        val pSub = pinValue(FfiAlignedSub(1234L, 5))
+        val pOut = pin(outBuf.asMutableSlice(2, 4))
+        val pZeroArr = pin(emptyArray<Int>())
+        val pZeroSlice = pin(scores.asSlice(scores.size, 0))
+        val pZeroMut = pin(outBuf.asMutableSlice(3, 0))
+        val zeroNonNull = (pZeroArr != 0 && pZeroSlice != 0 && pZeroMut != 0 && (pSub and 63L.toNInt()) == 0)
+        var pktLocal = FfiPacket(pWide, pUtf8, pScores, 3, 7, pSub, pOut, 4)
+        val rc = extProcessPacket(pktLocal)
+        println("pkt=$rc zeroOk=$zeroNonNull")
+        rc
+    }
+    println("out=${outBuf[0]},${outBuf[1]},${outBuf[2]},${outBuf[3]},${outBuf[4]},${outBuf[5]},${outBuf[6]},${outBuf[7]}")
+
+    // 2. null / 空长度 / 代理对 / 孤立代理 / 非法 UTF-8 / 内嵌 \0 解码 + 往返验证
+    val nilW = readWideString(extGetEdgeWidePtr(0))
+    val nilC = readCString(extGetEdgeCStrPtr(0))
+    val emptyW0 = readWideString(0, 0)
+    val emptyC0 = readCString(0, 0)
+    val surrW = readWideString(extGetEdgeWidePtr(1))
+    val isoWNull = readWideString(extGetEdgeWidePtr(2))
+    val isoWExact = readWideString(extGetEdgeWidePtr(2), 6)
+    val nulCStr = readCString(extGetEdgeCStrPtr(1))
+    val fullCStr = readCString(extGetEdgeCStrPtr(1), 7)
+    val badUtf8 = readCString(extGetEdgeCStrPtr(2))
+
+    val expectIsoExact = "X\uFFFDY\uFFFD\u0000Z".encodeToUtf8()
+    val expectFullC = "Hi\u0000Bin!".encodeToUtf8()
+    val roundTripOk = memScope {
+        val pW = wideString("中\u0000😀")
+        val sW = readWideString(pW, 4)
+        val pC = cString("ab\u0000cd")
+        val sC = readCString(pC, 5)
+        sameBytes(sW.encodeToUtf8(), "中\u0000😀".encodeToUtf8()) && sameBytes(sC.encodeToUtf8(), "ab\u0000cd".encodeToUtf8())
+    }
+    println("decode=${nilW == null},${nilC == null},${emptyW0 == ""},${emptyC0 == ""},${surrW == "A😀"},${isoWNull == "X\uFFFDY\uFFFD"},${sameBytes(isoWExact.encodeToUtf8(), expectIsoExact)},${nulCStr == "Hi"},${sameBytes(fullCStr.encodeToUtf8(), expectFullC)},${badUtf8 == "A\uFFFDB"},$roundTripOk")
+
+    // 3. readBytes / writeBytes（Array / Slice / MutableSlice）+ 重叠 memmove + Win32 LastError 零污染
+    val roLenArr = arrayOf(0)
+    val roPtr = extGetRoBytesPtr(roLenArr)
+    val readAll = readBytes(roPtr, roLenArr[0])
+    val dstArr = Array<UByte>(8)
+    readBytes(roPtr, dstArr)
+    val dstSlBuf = Array<UByte>(6)
+    readBytes(roPtr + 2, dstSlBuf.asMutableSlice(1, 4))
+
+    val emptyRead = readBytes(0, 0)
+    readBytes(0, dstSlBuf.asMutableSlice(2, 0))
+    writeBytes(0, dstSlBuf.asSlice(2, 0))
+
+    val overlapOk = memScope {
+        val work = arrayOf<UByte>(1u, 2u, 3u, 4u, 5u, 6u)
+        val pBase = pin(work)
+        writeBytes(pBase + 2, work.asSlice(0, 4))
+        val fwdOk = (work[2] == 1u.toUByte() && work[3] == 2u.toUByte() && work[4] == 3u.toUByte() && work[5] == 4u.toUByte())
+        readBytes(pBase + 2, work.asMutableSlice(0, 4))
+        val bwdOk = (work[0] == 1u.toUByte() && work[1] == 2u.toUByte() && work[2] == 3u.toUByte() && work[3] == 4u.toUByte())
+        writeBytes(pBase + 4, arrayOf<UByte>(88u, 99u))
+        fwdOk && bwdOk && work[4] == 88u.toUByte() && work[5] == 99u.toUByte()
+    }
+
+    extSetLastError(0x12345678u)
+    memScope {
+        val w = wideString("测试😀")
+        val c = cString("test")
+        val s1 = readWideString(w)
+        val s2 = readCString(c)
+        val b1 = readBytes(c, 4)
+        if ((s1?.length ?: 0) == 0 || (s2?.length ?: 0) == 0 || b1.size != 4) {
+            panic("unexpected empty result")
+        }
+    }
+    val preservedErr = extGetLastError()
+    println("bytes=${readAll[0]},${dstArr[7]},${dstSlBuf[1]},${dstSlBuf[4]},${emptyRead.size},$overlapOk,${preservedErr == 0x12345678u}")
+
+    // 4. return / ? 早退 + GC 分配压力循环
+    val rEarly = earlyReturnInScope(true)
+    val rOk = propagateInScope(true)
+    val rErr = propagateInScope(false)
+    var stressSum = 0
+    var it = 0
+    while (it < 60) {
+        val step = memScope {
+            val s = cString("iter_$it")
+            val w = wideString("W$it😀")
+            val arr = arrayOf(it, it + 1, it + 2)
+            val pa = pin(arr)
+            val pv = pinValue(FfiAlignedSub(it.toLong(), it))
+            val got = readWideString(w) ?: ""
+            if (s != 0 && pa != 0 && (pv and 63L.toNInt()) == 0) got.length else 0
+        }
+        stressSum += step
+        it++
+    }
+    println("flow=$rEarly,${rOk.isOk()},${rErr.isErr()},$stressSum pkt=$pkt")
+}

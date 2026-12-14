@@ -385,6 +385,7 @@ struct AstTypeAliasDecl {
 struct AstSecondaryCtor {
     SourceLoc loc;
     AstVisibility visibility = AstVisibility::Internal;
+    std::vector<AstAnnotation> annotations;
     std::vector<AstParam> params;
     bool hasDelegateThis = false;
     std::vector<AstCallArg> delegateArgs;

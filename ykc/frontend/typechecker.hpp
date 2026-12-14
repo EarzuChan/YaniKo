@@ -320,6 +320,20 @@ private:
         bool isDep = false;
     };
 
+    struct GenericFuncTemplate {
+        std::string name;
+        std::string sourceFile;
+        const AstFuncDecl* astDecl = nullptr;
+        bool isExtension = false;
+        TypeId ownerStructType = INVALID_TYPE_ID;
+        std::vector<bool> paramNeedsRuntimeType;
+        bool isPublishedApi = false;
+        std::string ownerModule;
+        std::string ownerNamespace;
+        uint32_t ownerFileId = 0;
+        bool isDep = false;
+    };
+
     struct StructMeta {
         TypeId typeId = INVALID_TYPE_ID;
         const AstTypeDecl* astDecl = nullptr;
@@ -342,6 +356,7 @@ private:
         std::unordered_map<std::string, PropMeta> props;
         std::vector<std::string> propOrder;
         std::unordered_map<std::string, std::vector<uint32_t>> methodOverloads;
+        std::unordered_map<std::string, std::vector<GenericFuncTemplate>> genericMethods;
         std::unordered_map<std::string, TypeId> nestedTypes;
         bool isEnum = false;
         std::vector<EnumVariantMeta> enumVariants;
@@ -423,19 +438,6 @@ private:
         std::string name;
         std::string sourceFile;
         const AstTypeDecl* astDecl = nullptr;
-        std::vector<bool> paramNeedsRuntimeType;
-        bool isPublishedApi = false;
-        std::string ownerModule;
-        std::string ownerNamespace;
-        uint32_t ownerFileId = 0;
-        bool isDep = false;
-    };
-
-    struct GenericFuncTemplate {
-        std::string name;
-        std::string sourceFile;
-        const AstFuncDecl* astDecl = nullptr;
-        bool isExtension = false;
         std::vector<bool> paramNeedsRuntimeType;
         bool isPublishedApi = false;
         std::string ownerModule;
@@ -671,6 +673,9 @@ private:
     void rejectAlignAnnotation(const std::vector<AstAnnotation>& anns, const std::string& file);
     void rejectInteropAnnotations(const std::vector<AstAnnotation>& anns, const std::string& file, bool allowNative = false, bool allowExternal = false, bool allowParamModes = false);
     bool isExternalCompatibleValueType(TypeId tid, bool allowInlineArray) const;
+    bool isStdFfiMemScopeType(TypeId tid) const;
+    bool checkMemScopePinArgType(TypeId elemOrValType, const std::string& methodName, const SourceLoc& loc);
+    void checkMemberOrCtorVisibility(const StructMeta& meta, const FuncSig& sig, const std::string& label, const SourceLoc& loc);
     bool evalConstExpr(const AstExpr& expr, TypeId expectedType, ConstVal& out, const std::string& file);
     bool checkNoStructCycles();
     bool dfsStructCycle(TypeId cur, std::unordered_map<TypeId, int>& state, const std::string& file, const SourceLoc& loc);
@@ -701,6 +706,10 @@ private:
     uint32_t instantiateGenericFunc(const GenericFuncTemplate& tmpl, size_t tmplId, const std::vector<TypeId>& rawArgs, const SourceLoc& loc, bool& outUsedSharing, TypeId& outLogicalRetType, std::vector<TypeId>& outLogicalParamTypes);
     std::unique_ptr<HirExpr> tryResolveGenericFuncCall(const AstExpr& expr, const std::string& name, const std::vector<AstCallArgView>& argViews, TypeId expectedType);
     std::unique_ptr<HirExpr> tryResolveGenericExtCall(const AstExpr& expr, std::unique_ptr<HirExpr>& recv, const std::string& mName, const std::vector<AstCallArgView>& argViews, const AstExpr* rawRecvAst, TypeId expectedType);
+    std::unique_ptr<HirExpr> tryResolveGenericMethodCall(const AstExpr& expr, TypeId recvType, std::unique_ptr<HirExpr>& recv, const std::string& mName, const std::vector<AstCallArgView>& argViews, const AstExpr* rawRecvAst,
+                                                         TypeId expectedType, const EnclosingThisCtx* implicitThisCtx = nullptr);
+    std::unique_ptr<HirExpr> resolveGenericMethodRefExpr(const AstExpr& expr, TypeId recvType, std::unique_ptr<HirExpr>* recvHirPtr, const StructMeta& meta, const std::string& mName, bool isUnbound, const std::vector<TypeId>& expParams,
+                                                         TypeId expRet, bool hasFnExp, TypeId expectedType);
     std::unique_ptr<HirExpr> tryResolveGenericTypeCtorCall(const AstExpr& expr, const std::string& typeName, const std::vector<AstCallArgView>& argViews, TypeId expectedType);
     std::unique_ptr<HirExpr> tryResolveGenericEnumVariantCall(const AstExpr& expr, const std::string& enumName, const std::string& varName, const std::vector<AstCallArgView>& argViews, TypeId expectedType);
     bool canInferSharedGenericTargetFromStatic(TypeId lhsType, TypeId targetType) const;

@@ -1787,3 +1787,186 @@ fun main() {
     expectFailWith("class NotComp(val x: Int)\nfun <T : Comparable<T>> checkC(x: T) {}\nfun main() { checkC(NotComp(1)) }", "does not satisfy constraint");
     expectFailWith("fun main() { val ok = (arrayOf(1) < arrayOf(2)) }", "operator fun compareTo");
 }
+
+YK_TEST(m4ex3_std_ffi_frontend_checks) {
+    auto compileSrcWithStd = [](const std::string& src) -> YkCompileResult* {
+        YkCompileOptions opts{};
+        opts.module_name = "m";
+        opts.file_path = "t.yk";
+        opts.source_utf8 = src.data();
+        opts.source_len = src.size();
+        opts.mode = YK_COMPILE_BYTECODE;
+        opts.arch = YK_ARCH_X64;
+        YkCompileResult* res = yk_compile(&opts);
+        YK_ASSERT_TRUE(res != nullptr);
+        return res;
+    };
+    auto expectPass = [&](const std::string& src) {
+        YkCompileResult* res = compileSrcWithStd(src);
+        if (yk_compile_succeeded(res) != 1) {
+            for (size_t i = 0; i < yk_compile_diag_count(res); ++i) {
+                const YkDiagnostic* d = yk_compile_diag_at(res, i);
+                if (d != nullptr && d->message != nullptr) {
+                    std::fprintf(stderr, "unexpected m4ex3 diag: %s\n", d->message);
+                }
+            }
+        }
+        YK_ASSERT_EQ(yk_compile_succeeded(res), 1);
+        yk_compile_result_destroy(res);
+    };
+    auto expectFail = [&](const std::string& src) {
+        YkCompileResult* res = compileSrcWithStd(src);
+        YK_ASSERT_EQ(yk_compile_succeeded(res), 0);
+        yk_compile_result_destroy(res);
+    };
+    auto expectFailWith = [&](const std::string& src, const std::string& expectedSub) {
+        YkCompileResult* res = compileSrcWithStd(src);
+        YK_ASSERT_EQ(yk_compile_succeeded(res), 0);
+        bool matched = false;
+        std::string allMsgs;
+        for (size_t i = 0; i < yk_compile_diag_count(res); ++i) {
+            const YkDiagnostic* d = yk_compile_diag_at(res, i);
+            if (d != nullptr && d->message != nullptr) {
+                allMsgs += d->message;
+                allMsgs += "\n";
+                if (std::string(d->message).find(expectedSub) != std::string::npos) {
+                    matched = true;
+                }
+            }
+        }
+        if (!matched) {
+            std::fprintf(stderr, "missing '%s' in diagnostics:\n%s", expectedSub.c_str(), allMsgs.c_str());
+        }
+        YK_ASSERT_TRUE(matched);
+        yk_compile_result_destroy(res);
+    };
+
+    // 1. std.ffi 命名空间默认不可见；显式导入方可使用，且不污染根 std
+    expectFail("fun main() { val x = memScope { 1 } }");
+    expectFail("fun main(): String? = readCString(0)");
+    expectFail("fun main(): String? = readWideString(0)");
+    expectFail("fun main(): Array<UByte> = readBytes(0, 0)");
+    expectFail("fun main() { writeBytes(0, emptyArray<UByte>()) }");
+    expectPass(R"(
+fun memScope(): Int = 7
+class MemScope(val v: Int = 9)
+fun readCString(): Int = 11
+fun main(): Int = memScope() + MemScope().v + readCString()
+)");
+
+    // 2. 正向完整能力矩阵与合法绑定/未绑定方法引用
+    expectPass(R"(
+import std.ffi.*
+
+@Align(64)
+struct AlignedVal(val a: Long, val b: Double)
+
+struct PureNested(val count: Int, val vec: InlineArray<Int, 3>, val sub: AlignedVal)
+
+fun <R> withPinnedConcrete(arr: Array<Int>, fn: (NInt) -> R): R {
+    return memScope {
+        val p = pin(arr)
+        fn(p)
+    }
+}
+
+fun testExplicitAndRefs(): NInt {
+    val arr = arrayOf(1, 2, 3)
+    val ms = arr.asMutableSlice()
+    val s: Slice<Int> = arr.asSlice()
+    val nested = PureNested(2, inlineArrayOf(1, 2, 3), AlignedVal(7L, 1.5))
+    val bArr = arrayOf<UByte>(1u, 2u, 3u)
+    return memScope {
+        val p0 = wideString(null)
+        val p1 = wideString("hello")
+        val p2 = cString(null)
+        val p3 = cString("world")
+        val p4 = pin<Int>(null)
+        val p5 = pin(arr)
+        val p6 = pin(s)
+        val p7 = pin(ms)
+        val p8 = pinValue(nested)
+        val p9 = pinValue(42)
+        val p10 = pinValue('A')
+        val f1: (Array<Int>?) -> NInt = this::pin
+        val f2: (Array<Int>) -> NInt = this::pin
+        val f3: (Slice<Int>) -> NInt = this::pin
+        val f4: (MutableSlice<Int>) -> NInt = this::pin
+        val f5: (MemScope, Array<Int>?) -> NInt = MemScope::pin
+        val f6: (PureNested) -> NInt = this::pinValue
+        val f7: (MemScope, Int) -> NInt = MemScope::pinValue
+        val r0 = readCString(p3)
+        val r1 = readCString(p3, 3)
+        val r2 = readWideString(p1)
+        val r3 = readWideString(p1, 2)
+        val rb0 = readBytes(p5, 4)
+        readBytes(p5, bArr.asMutableSlice())
+        readBytes(p5, bArr)
+        writeBytes(p5, bArr.asSlice())
+        writeBytes(p5, bArr.asMutableSlice())
+        writeBytes(p5, bArr)
+        val unused = withPinnedConcrete<NInt>(arr) { ptr -> ptr }
+        val r0Len = r0?.length ?: 0
+        val r2Len = r2?.length ?: 0
+        p0 + p1 + p2 + p3 + p4 + p5 + p6 + p7 + p8 + p9 + p10 + f1(arr) + f2(arr) + f3(s) + f4(ms) + f5(this, arr) + f6(nested) + f7(this, 9) + rb0.size.toNInt() + r0Len.toNInt() + r1.length.toNInt() + r2Len.toNInt() + r3.length.toNInt() + unused
+    }
+}
+fun main() { val x = testExplicitAndRefs() }
+)");
+
+    // 3. MemScope 非公开构造器与 internal 清理方法不可在用户代码直接构造/调用
+    expectFailWith("import std.ffi.*\nfun main() { val s = MemScope() }", "internal constructor");
+    expectFail("fun main() { val s = std.ffi.MemScope() }");
+    expectFailWith("import std.ffi.*\nfun main() { val f = ::MemScope }", "internal constructor");
+    expectFailWith("import std.ffi.*\nfun main() { val f: () -> MemScope = ::MemScope }", "internal constructor");
+    expectFailWith("import std.ffi.*\nfun main() { memScope { _close() } }", "cannot access internal method");
+    expectFailWith("import std.ffi.*\nfun main() { memScope { this._close() } }", "cannot access internal method");
+    expectFailWith("import std.ffi.*\nfun main() { val f: (MemScope) -> Unit = MemScope::_close }", "cannot access internal method");
+    expectFailWith("import std.ffi.*\nfun main() { memScope { _requireOpen() } }", "cannot access internal method");
+    expectFailWith("import std.ffi.*\nfun main() { val a = arrayOf(1); memScope { _keep(a) } }", "cannot access internal method");
+    expectFail("import std.ffi.*\nfun main() { _ffiCheckExternal() }");
+
+    // 4. pin / pinValue 拒绝非外部兼容值类型（含可空、String、class、含引用 struct、enum、Char、Closure、Unit）
+    expectFailWith("import std.ffi.*\nfun main() { val a = arrayOf(\"hi\"); memScope { pin(a) } }", "external-compatible value type");
+    expectFailWith("import std.ffi.*\nfun main() { memScope { pin<String>(null) } }", "external-compatible value type");
+    expectFailWith("import std.ffi.*\nfun main() { val a = arrayOf(\"hi\").asSlice(); memScope { pin(a) } }", "external-compatible value type");
+    expectFailWith("import std.ffi.*\nfun main() { val a = arrayOf(\"hi\").asMutableSlice(); memScope { pin(a) } }", "external-compatible value type");
+    expectFailWith("import std.ffi.*\nclass Box(val x: Int)\nfun main() { val a = arrayOf(Box(1)); memScope { pin(a) } }", "external-compatible value type");
+    expectFailWith("import std.ffi.*\nclass Box(val x: Int)\nfun main() { memScope { pinValue(Box(1)) } }", "external-compatible value type");
+    expectFailWith("import std.ffi.*\nstruct WithRef(val s: String)\nfun main() { val a = arrayOf(WithRef(\"x\")); memScope { pin(a) } }", "external-compatible value type");
+    expectFailWith("import std.ffi.*\nstruct WithRef(val s: String)\nfun main() { memScope { pinValue(WithRef(\"x\")) } }", "external-compatible value type");
+    expectFailWith("import std.ffi.*\nenum Color { Red, Blue }\nfun main() { memScope { pinValue(Color.Red) } }", "external-compatible value type");
+    expectFailWith("import std.ffi.*\nenum Color { Red, Blue }\nfun main() { val a = arrayOf(Color.Red); memScope { pin(a) } }", "external-compatible value type");
+    expectFailWith("import std.ffi.*\nfun main() { memScope { pinValue(\"abc\") } }", "external-compatible value type");
+    expectFailWith("import std.ffi.*\nfun main() { val opt: Int? = 1; memScope { pinValue(opt) } }", "external-compatible value type");
+    expectFailWith("import std.ffi.*\nstruct Empty {}\nfun main() { memScope { pinValue(Empty()) } }", "external-compatible value type");
+    expectFailWith("import std.ffi.*\nfun main() { val fn: () -> Int = { 1 }; memScope { pinValue(fn) } }", "external-compatible value type");
+    expectFailWith("import std.ffi.*\nfun main() { memScope { pinValue(Unit) } }", "external-compatible value type");
+    expectFail("import std.ffi.*\nfun main() { memScope { pin(null) } }");
+
+    // 5. 封堵未受约束泛型模板绕过（即使从未实例化也直接编译失败）
+    expectFailWith("import std.ffi.*\nfun <T> gPinArr(s: MemScope, a: Array<T>): NInt = s.pin(a)\nfun main() {}", "unconstrained type parameter");
+    expectFailWith("import std.ffi.*\nfun <T> gPinSlice(s: MemScope, sl: Slice<T>): NInt = s.pin(sl)\nfun main() {}", "unconstrained type parameter");
+    expectFailWith("import std.ffi.*\nfun <T> gPinVal(s: MemScope, v: T): NInt = s.pinValue(v)\nfun main() {}", "unconstrained type parameter");
+    expectFailWith("import std.ffi.*\nfun <T> gPinImpl(a: Array<T>): NInt = memScope { pin(a) }\nfun main() {}", "unconstrained type parameter");
+    expectFailWith("import std.ffi.*\nfun <T> gPinExp(s: MemScope): NInt = s.pin<T>(null)\nfun main() {}", "unconstrained type parameter");
+    expectFailWith("import std.ffi.*\nfun pin(): Int = 0\nfun getScope(): MemScope = panic(\"x\")\nfun <T> gPinExprRecv(a: Array<T>): NInt = getScope().pin(a)\nfun main() {}", "unconstrained type parameter");
+    expectFailWith("import std.ffi.*\nclass Holder<T>(val v: T) { fun bad(s: MemScope): NInt = s.pinValue(v) }\nfun main() {}", "unconstrained type parameter");
+
+    // 6. 封堵绑定/未绑定方法引用绕过（含无期望类型、不兼容目标类型、泛型模板方法引用）
+    expectFailWith("import std.ffi.*\nfun main() { memScope { val f = this::pin } }", "external-compatible function type");
+    expectFailWith("import std.ffi.*\nfun main() { memScope { val f = this::pinValue } }", "external-compatible function type");
+    expectFailWith("import std.ffi.*\nfun main() { val f = MemScope::pin }", "external-compatible function type");
+    expectFailWith("import std.ffi.*\nfun main() { val f = MemScope::pinValue }", "external-compatible function type");
+    expectFailWith("import std.ffi.*\nfun main() { memScope { val f: (Array<String>?) -> NInt = this::pin } }", "external-compatible value type");
+    expectFailWith("import std.ffi.*\nfun main() { memScope { val f: (Array<String>) -> NInt = this::pin } }", "external-compatible value type");
+    expectFailWith("import std.ffi.*\nfun main() { memScope { val f: (Slice<String>) -> NInt = this::pin } }", "external-compatible value type");
+    expectFailWith("import std.ffi.*\nclass Box(val x: Int)\nfun main() { memScope { val f: (MutableSlice<Box>) -> NInt = this::pin } }", "external-compatible value type");
+    expectFailWith("import std.ffi.*\nfun main() { memScope { val f: (String) -> NInt = this::pinValue } }", "external-compatible value type");
+    expectFailWith("import std.ffi.*\nfun main() { memScope { val f: (AnyValue) -> NInt = this::pinValue } }", "AnyValue");
+    expectFailWith("import std.ffi.*\nfun main() { memScope { val f: (AnyRef) -> NInt = this::pinValue } }", "external-compatible value type");
+    expectFailWith("import std.ffi.*\nfun main() { val f: (MemScope, String) -> NInt = MemScope::pinValue }", "external-compatible value type");
+    expectFailWith("import std.ffi.*\nfun main() { val f: (MemScope, Array<String>?) -> NInt = MemScope::pin }", "external-compatible value type");
+    expectFailWith("import std.ffi.*\nfun <T> gRef1(s: MemScope): (Array<T>?) -> NInt = s::pin\nfun main() {}", "unconstrained type parameter");
+    expectFailWith("import std.ffi.*\nfun <T> gRef2(s: MemScope) { val f = s::pinValue }\nfun main() {}", "without an explicit external-compatible function type");
+}

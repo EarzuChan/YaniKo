@@ -1,0 +1,199 @@
+namespace std.ffi
+
+import std.*
+
+// std.ffi 底层 runtime 原语：全部在 C11 侧前置校验 space->external_enabled，且不污染 Win32 LastError
+
+@Native("yk.ffi.check_external")
+@PublishedApi
+internal fun _ffiCheckExternal()
+
+@Native("yk.ffi.cstr_addr")
+@PublishedApi
+internal fun _ffiCStrAddr(s: String): NInt
+
+@Native("yk.ffi.utf16_len")
+@PublishedApi
+internal fun _ffiUtf16Len(s: String): Int
+
+@Native("yk.ffi.write_utf16")
+@PublishedApi
+internal fun _ffiWriteUtf16(s: String, dst: RawArray<UShort>)
+
+@Native("yk.ffi.raw_array_addr")
+@PublishedApi
+internal fun _ffiRawArrayAddr(raw: AnyRef, elemOffset: Int): NInt
+
+@Native("yk.ffi.read_cstr")
+@PublishedApi
+internal fun _ffiReadCStr(ptr: NInt): String?
+
+@Native("yk.ffi.read_cstr_n")
+@PublishedApi
+internal fun _ffiReadCStrN(ptr: NInt, byteCount: Int): String
+
+@Native("yk.ffi.read_wstr")
+@PublishedApi
+internal fun _ffiReadWStr(ptr: NInt): String?
+
+@Native("yk.ffi.read_wstr_n")
+@PublishedApi
+internal fun _ffiReadWStrN(ptr: NInt, unitCount: Int): String
+
+@Native("yk.ffi.read_bytes")
+@PublishedApi
+internal fun _ffiReadBytes(src: NInt, dst: RawArray<UByte>, dstOffset: Int, byteCount: Int)
+
+@Native("yk.ffi.write_bytes")
+@PublishedApi
+internal fun _ffiWriteBytes(dst: NInt, src: RawArray<UByte>, srcOffset: Int, byteCount: Int)
+
+// 仅文件内部使用的链表节点，避免 MemScope 在未启用 std.ffi 的用户模块中引入 ArrayList 泛型实例化
+private class _FfiPinNode(val ref: AnyRef, val next: _FfiPinNode?)
+
+// 作用域受控的 FFI 临时内存固定器：仅能通过 memScope { ... } 构造与激活，退出时自动解除保活
+public class MemScope {
+    private var _head: _FfiPinNode?
+    private var _closed: Boolean
+
+    @PublishedApi
+    internal constructor() {
+        _head = null
+        _closed = false
+    }
+
+    @PublishedApi
+    internal fun _close() {
+        _closed = true
+        _head = null
+    }
+
+    @PublishedApi
+    internal fun _requireOpen() {
+        if (_closed) {
+            panic("MemScope has already been closed")
+        }
+        _ffiCheckExternal()
+    }
+
+    @PublishedApi
+    internal fun _keep(obj: AnyRef) {
+        _head = _FfiPinNode(obj, _head)
+    }
+
+    // 编码为 UTF-16LE 并追加末尾 0u 挂入保活表；若 s 为 null 则返回 0
+    public fun wideString(s: String?): NInt {
+        _requireOpen()
+        if (s == null) {
+            return 0
+        }
+        val unitCount = _ffiUtf16Len(s)
+        val buf = Array<UShort>(unitCount + 1)
+        _ffiWriteUtf16(s, rawAsRawArray(buf))
+        _keep(buf)
+        return _ffiRawArrayAddr(rawAsRawArray(buf), 0)
+    }
+
+    // 直接固定 String 内部 UTF-8 缓冲并返回 C 字符串首地址；若 s 为 null 则返回 0
+    public fun cString(s: String?): NInt {
+        _requireOpen()
+        if (s == null) {
+            return 0
+        }
+        _keep(s)
+        return _ffiCStrAddr(s)
+    }
+
+    // 固定一等定长数组并返回起始元素地址（即使 size == 0 也保活非 null 数组）
+    public fun <T> pin(array: Array<T>?): NInt {
+        _requireOpen()
+        if (array == null) {
+            return 0
+        }
+        _keep(array)
+        return _ffiRawArrayAddr(rawAsRawArray(array), 0)
+    }
+
+    // 固定只读切片底层数组并返回切片起始元素偏移地址
+    public fun <T> pin(slice: Slice<T>): NInt {
+        _requireOpen()
+        val buf = slice._rawBuffer()
+        _keep(buf)
+        return _ffiRawArrayAddr(rawAsRawArray(buf), slice._rawOffset())
+    }
+
+    // 固定可变切片底层数组并返回切片起始元素偏移地址
+    public fun <T> pin(slice: MutableSlice<T>): NInt {
+        _requireOpen()
+        val buf = slice._rawBuffer()
+        _keep(buf)
+        return _ffiRawArrayAddr(rawAsRawArray(buf), slice._rawOffset())
+    }
+
+    // 将单个纯值写入单元素 GC 数组保活并返回对齐首地址（自然遵守 @Align(N)）
+    public fun <T> pinValue(value: T): NInt {
+        _requireOpen()
+        val buf = rawAllocArray<T>(1)
+        buf[0] = value
+        _keep(buf)
+        return _ffiRawArrayAddr(rawAsRawArray(buf), 0)
+    }
+}
+
+// 进入 FFI 临时内存固定作用域；通过 defer 确保无论正常返回、早退或错误传播皆关闭作用域
+public inline fun <R> memScope(block: MemScope.() -> R): R {
+    _ffiCheckExternal()
+    val scope = MemScope()
+    defer {
+        scope._close()
+    }
+    return scope.block()
+}
+
+// 将空指针或 NUL 结尾 UTF-8 C 字符串指针解码为 String?
+public fun readCString(ptr: NInt): String? = _ffiReadCStr(ptr)
+
+// 从 C 字节指针按明确字节数解码 UTF-8 String（保留内嵌 \0，byteCount == 0 返回 ""）
+public fun readCString(ptr: NInt, byteCount: Int): String = _ffiReadCStrN(ptr, byteCount)
+
+// 将空指针或 NUL 结尾 UTF-16LE 宽字符串指针解码为 String?
+public fun readWideString(ptr: NInt): String? = _ffiReadWStr(ptr)
+
+// 从 UTF-16LE 宽字符指针按明确码元数解码 String（保留内嵌 \0，孤立代理替换为 U+FFFD）
+public fun readWideString(ptr: NInt, unitCount: Int): String = _ffiReadWStrN(ptr, unitCount)
+
+// 从原生地址拷贝指定字节数到新建 Array<UByte>（使用 memmove 语义）
+public fun readBytes(src: NInt, byteCount: Int): Array<UByte> {
+    _ffiCheckExternal()
+    if (byteCount < 0) {
+        panic("readBytes byteCount must be non-negative")
+    }
+    val out = Array<UByte>(byteCount)
+    _ffiReadBytes(src, rawAsRawArray(out), 0, byteCount)
+    return out
+}
+
+// 从原生地址按目标可变切片长度拷贝字节到切片区间
+public fun readBytes(src: NInt, dst: MutableSlice<UByte>) {
+    _ffiReadBytes(src, rawAsRawArray(dst._rawBuffer()), dst._rawOffset(), dst.size)
+}
+
+// 从原生地址按目标数组长度拷贝字节到数组
+public fun readBytes(src: NInt, dst: Array<UByte>) {
+    _ffiReadBytes(src, rawAsRawArray(dst), 0, dst.size)
+}
+
+// 将只读切片字节内容按长度拷贝到原生目标地址
+public fun writeBytes(dst: NInt, src: Slice<UByte>) {
+    _ffiWriteBytes(dst, rawAsRawArray(src._rawBuffer()), src._rawOffset(), src.size)
+}
+
+// 将可变切片字节内容按长度拷贝到原生目标地址
+public fun writeBytes(dst: NInt, src: MutableSlice<UByte>) {
+    _ffiWriteBytes(dst, rawAsRawArray(src._rawBuffer()), src._rawOffset(), src.size)
+}
+
+// 将字节数组内容按长度拷贝到原生目标地址
+public fun writeBytes(dst: NInt, src: Array<UByte>) {
+    _ffiWriteBytes(dst, rawAsRawArray(src), 0, src.size)
+}

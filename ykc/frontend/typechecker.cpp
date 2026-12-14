@@ -4802,8 +4802,13 @@ void TypeChecker::registerTypeMembers(TypeId tid, HirModule& mod) {
             csig.name = m_types.get(tid).mangleName + ".<init>";
             csig.sourceFile = file;
             csig.visibility = meta.visibility;
+            csig.isPublishedApi = meta.isPublishedApi;
             csig.isCtor = true;
             csig.ownerStructType = tid;
+            csig.ownerModule = meta.ownerModule;
+            csig.ownerNamespace = meta.ownerNamespace;
+            csig.ownerFileId = meta.ownerFileId;
+            csig.isDep = meta.isDep;
             csig.returnType = tid;
             csig.returnTypeKnown = true;
             csig.loc = st.loc;
@@ -4811,6 +4816,7 @@ void TypeChecker::registerTypeMembers(TypeId tid, HirModule& mod) {
             chf.loc = st.loc;
             chf.sourceFile = file;
             chf.name = csig.name;
+            chf.isPublishedApi = csig.isPublishedApi;
             chf.returnType = tid;
             chf.isCtor = true;
             chf.ownerStructType = tid;
@@ -4828,12 +4834,20 @@ void TypeChecker::registerTypeMembers(TypeId tid, HirModule& mod) {
         }
         for (size_t si = 0; si < st.secondaryCtors.size(); ++si) {
             const auto& sc = st.secondaryCtors[si];
+            rejectAlignAnnotation(sc.annotations, file);
+            rejectInteropAnnotations(sc.annotations, file);
+            bool scPubApi = hasPublishedApiAnnotation(sc.annotations, sc.visibility, file);
             FuncSig csig;
             csig.name = m_types.get(tid).mangleName + ".<ctor" + std::to_string(si) + ">";
             csig.sourceFile = file;
             csig.visibility = sc.visibility;
+            csig.isPublishedApi = scPubApi;
             csig.isCtor = true;
             csig.ownerStructType = tid;
+            csig.ownerModule = meta.ownerModule;
+            csig.ownerNamespace = meta.ownerNamespace;
+            csig.ownerFileId = meta.ownerFileId;
+            csig.isDep = meta.isDep;
             csig.returnType = tid;
             csig.returnTypeKnown = true;
             csig.loc = sc.loc;
@@ -4841,6 +4855,7 @@ void TypeChecker::registerTypeMembers(TypeId tid, HirModule& mod) {
             chf.loc = sc.loc;
             chf.sourceFile = file;
             chf.name = csig.name;
+            chf.isPublishedApi = scPubApi;
             chf.returnType = tid;
             chf.isCtor = true;
             chf.ownerStructType = tid;
@@ -4879,6 +4894,35 @@ void TypeChecker::registerTypeMembers(TypeId tid, HirModule& mod) {
         for (size_t pi = 0; pi < m.params.size(); ++pi) {
             rejectInteropAnnotations(m.params[pi].annotations, file);
         }
+        if (!m.typeParams.empty()) {
+            if (m.hasReceiver) {
+                diagError(file, m.loc, "generic member extension functions are not supported yet");
+                continue;
+            }
+            if ((isClass || isEnum) && m.isMutating) {
+                diagError(file, m.loc, isEnum ? "'mutating' is not allowed on 'enum' methods" : "'mutating' is only allowed on 'struct' methods");
+            }
+            if (st.isData && isClass) {
+                if (m.name == "copy") {
+                    diagError(file, m.loc, "'data class' cannot declare custom 'copy'");
+                } else if (m.name.rfind("component", 0) == 0 && m.name.size() > 9 && std::isdigit(static_cast<unsigned char>(m.name[9]))) {
+                    diagError(file, m.loc, "'data class' cannot declare custom '" + m.name + "'");
+                }
+            }
+            GenericFuncTemplate gft;
+            gft.name = m.name;
+            gft.sourceFile = file;
+            gft.astDecl = &m;
+            gft.isExtension = false;
+            gft.ownerStructType = tid;
+            gft.isPublishedApi = hasPublishedApiAnnotation(m.annotations, m.visibility, file);
+            gft.ownerModule = meta.ownerModule;
+            gft.ownerNamespace = meta.ownerNamespace;
+            gft.ownerFileId = meta.ownerFileId;
+            gft.isDep = meta.isDep;
+            meta.genericMethods[m.name].push_back(std::move(gft));
+            continue;
+        }
         if (m.hasReceiver) {
             TypeId recvT = resolveTypeName(m.receiverType, file);
             if (m.isMutating) {
@@ -4899,6 +4943,10 @@ void TypeChecker::registerTypeMembers(TypeId tid, HirModule& mod) {
             msig.isExtension = true;
             msig.isMemberExtension = true;
             msig.ownerStructType = tid;
+            msig.ownerModule = meta.ownerModule;
+            msig.ownerNamespace = meta.ownerNamespace;
+            msig.ownerFileId = meta.ownerFileId;
+            msig.isDep = meta.isDep;
             msig.receiverType = recvT;
             msig.loc = m.loc;
             msig.astDecl = &m;
@@ -4998,6 +5046,10 @@ void TypeChecker::registerTypeMembers(TypeId tid, HirModule& mod) {
         msig.isStructMethod = !isClass;
         msig.isClassMethod = isClass;
         msig.ownerStructType = tid;
+        msig.ownerModule = meta.ownerModule;
+        msig.ownerNamespace = meta.ownerNamespace;
+        msig.ownerFileId = meta.ownerFileId;
+        msig.isDep = meta.isDep;
         msig.loc = m.loc;
         msig.astDecl = &m;
         msig.paramNames.push_back("this");

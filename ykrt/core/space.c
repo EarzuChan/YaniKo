@@ -572,6 +572,513 @@ static void std_native_str_cmp(YkSpace* space, void* args, void* ret) {
     }
 }
 
+/* 检查空间级 @External 能力开关；std.ffi 所有底层原语入口均须前置调用。 */
+static void ffi_require_external(YkSpace* space) {
+    if (space == NULL || !space->external_enabled) {
+        yk_panic(space, "external interop is disabled in this space");
+    }
+}
+
+/* 按标准 UTF-8 规则读取下一个码位；遇到孤立/非法字节时回退为 U+FFFD。 */
+static uint32_t ffi_utf8_next_cp(const uint8_t* bytes, uint32_t len, uint32_t* io_pos) {
+    uint32_t pos = *io_pos;
+    uint8_t b0 = bytes[pos];
+    if (b0 < 0x80u) {
+        *io_pos = pos + 1u;
+        return (uint32_t)b0;
+    }
+    if ((b0 >= 0xC2u && b0 <= 0xDFu) && (pos + 1u) < len) {
+        uint8_t b1 = bytes[pos + 1u];
+        if ((b1 & 0xC0u) == 0x80u) {
+            *io_pos = pos + 2u;
+            return ((uint32_t)(b0 & 0x1Fu) << 6) | (uint32_t)(b1 & 0x3Fu);
+        }
+    } else if ((b0 >= 0xE0u && b0 <= 0xEFu) && (pos + 2u) < len) {
+        uint8_t b1 = bytes[pos + 1u];
+        uint8_t b2 = bytes[pos + 2u];
+        if ((b1 & 0xC0u) == 0x80u && (b2 & 0xC0u) == 0x80u) {
+            uint32_t cp = ((uint32_t)(b0 & 0x0Fu) << 12) | ((uint32_t)(b1 & 0x3Fu) << 6) | (uint32_t)(b2 & 0x3Fu);
+            if (cp >= 0x800u && (cp < 0xD800u || cp > 0xDFFFu)) {
+                *io_pos = pos + 3u;
+                return cp;
+            }
+        }
+    } else if ((b0 >= 0xF0u && b0 <= 0xF4u) && (pos + 3u) < len) {
+        uint8_t b1 = bytes[pos + 1u];
+        uint8_t b2 = bytes[pos + 2u];
+        uint8_t b3 = bytes[pos + 3u];
+        if ((b1 & 0xC0u) == 0x80u && (b2 & 0xC0u) == 0x80u && (b3 & 0xC0u) == 0x80u) {
+            uint32_t cp = ((uint32_t)(b0 & 0x07u) << 18) | ((uint32_t)(b1 & 0x3Fu) << 12) | ((uint32_t)(b2 & 0x3Fu) << 6) | (uint32_t)(b3 & 0x3Fu);
+            if (cp >= 0x10000u && cp <= 0x10FFFFu) {
+                *io_pos = pos + 4u;
+                return cp;
+            }
+        }
+    }
+    *io_pos = pos + 1u;
+    return 0xFFFDu;
+}
+
+/* 统计 UTF-8 字节串转为 UTF-16LE 所需的码元数（不含末尾 NUL，保留中间 \0）。 */
+static uint32_t ffi_utf16_count_from_utf8(const uint8_t* bytes, uint32_t len) {
+    uint32_t pos = 0u;
+    uint32_t units = 0u;
+    while (pos < len) {
+        uint32_t cp = ffi_utf8_next_cp(bytes, len, &pos);
+        units += (cp <= 0xFFFFu) ? 1u : 2u;
+    }
+    return units;
+}
+
+/* 纯 C11 将 UTF-8 字节串编码为 UTF-16LE 码元并追加末尾 0x0000（绝不触碰 Win32 LastError）。 */
+static void ffi_write_utf16_from_utf8(const uint8_t* bytes, uint32_t len, uint16_t* dst) {
+    uint32_t pos = 0u;
+    uint32_t out_idx = 0u;
+    while (pos < len) {
+        uint32_t cp = ffi_utf8_next_cp(bytes, len, &pos);
+        if (cp <= 0xFFFFu) {
+            dst[out_idx++] = (uint16_t)cp;
+        } else {
+            uint32_t v = cp - 0x10000u;
+            dst[out_idx++] = (uint16_t)(0xD800u + (v >> 10));
+            dst[out_idx++] = (uint16_t)(0xDC00u + (v & 0x3FFu));
+        }
+    }
+    dst[out_idx] = 0u;
+}
+
+static size_t ffi_utf8_len_of_cp(uint32_t cp) {
+    if (cp < 0x80u) {
+        return 1u;
+    }
+    if (cp < 0x800u) {
+        return 2u;
+    }
+    if (cp <= 0xFFFFu) {
+        return 3u;
+    }
+    return 4u;
+}
+
+static size_t ffi_emit_utf8_cp(uint8_t* dst, size_t off, uint32_t cp) {
+    if (cp < 0x80u) {
+        dst[off] = (uint8_t)cp;
+        return off + 1u;
+    }
+    if (cp < 0x800u) {
+        dst[off] = (uint8_t)(0xC0u | (cp >> 6));
+        dst[off + 1u] = (uint8_t)(0x80u | (cp & 0x3Fu));
+        return off + 2u;
+    }
+    if (cp <= 0xFFFFu) {
+        dst[off] = (uint8_t)(0xE0u | (cp >> 12));
+        dst[off + 1u] = (uint8_t)(0x80u | ((cp >> 6) & 0x3Fu));
+        dst[off + 2u] = (uint8_t)(0x80u | (cp & 0x3Fu));
+        return off + 3u;
+    }
+    dst[off] = (uint8_t)(0xF0u | (cp >> 18));
+    dst[off + 1u] = (uint8_t)(0x80u | ((cp >> 12) & 0x3Fu));
+    dst[off + 2u] = (uint8_t)(0x80u | ((cp >> 6) & 0x3Fu));
+    dst[off + 3u] = (uint8_t)(0x80u | (cp & 0x3Fu));
+    return off + 4u;
+}
+
+/* 纯 C11 将 UTF-16LE 码元序列解码为 YaniKo UTF-8 String（孤立代理转 U+FFFD，保留内嵌 \0）。 */
+static YkString* ffi_utf16_decode_to_string(YkSpace* space, const uint8_t* raw_bytes, size_t unit_count) {
+    if (unit_count == 0u) {
+        return yk_string_new(space, "", 0u);
+    }
+    size_t total_utf8 = 0u;
+    for (size_t i = 0u; i < unit_count;) {
+        uint16_t u = 0u;
+        memcpy(&u, raw_bytes + (i * sizeof(uint16_t)), sizeof(u));
+        uint32_t cp = 0u;
+        if (u >= 0xD800u && u <= 0xDBFFu) {
+            if ((i + 1u) < unit_count) {
+                uint16_t u2 = 0u;
+                memcpy(&u2, raw_bytes + ((i + 1u) * sizeof(uint16_t)), sizeof(u2));
+                if (u2 >= 0xDC00u && u2 <= 0xDFFFu) {
+                    cp = 0x10000u + (((uint32_t)(u - 0xD800u) << 10) | (uint32_t)(u2 - 0xDC00u));
+                    i += 2u;
+                } else {
+                    cp = 0xFFFDu;
+                    i += 1u;
+                }
+            } else {
+                cp = 0xFFFDu;
+                i += 1u;
+            }
+        } else if (u >= 0xDC00u && u <= 0xDFFFu) {
+            cp = 0xFFFDu;
+            i += 1u;
+        } else {
+            cp = (uint32_t)u;
+            i += 1u;
+        }
+        size_t add = ffi_utf8_len_of_cp(cp);
+        if (total_utf8 > ((size_t)UINT32_MAX - 1u) - add) {
+            yk_panic(space, "decoded wide string exceeds maximum String length");
+        }
+        total_utf8 += add;
+    }
+
+    uint8_t stack_buf[4096];
+    uint8_t* out_buf = stack_buf;
+    uint8_t* heap_buf = NULL;
+    if (total_utf8 > sizeof(stack_buf)) {
+        heap_buf = (uint8_t*)malloc(total_utf8);
+        if (heap_buf == NULL) {
+            yk_panic(space, "out of memory decoding wide string");
+        }
+        out_buf = heap_buf;
+    }
+
+    size_t w = 0u;
+    for (size_t i = 0u; i < unit_count;) {
+        uint16_t u = 0u;
+        memcpy(&u, raw_bytes + (i * sizeof(uint16_t)), sizeof(u));
+        uint32_t cp = 0u;
+        if (u >= 0xD800u && u <= 0xDBFFu) {
+            if ((i + 1u) < unit_count) {
+                uint16_t u2 = 0u;
+                memcpy(&u2, raw_bytes + ((i + 1u) * sizeof(uint16_t)), sizeof(u2));
+                if (u2 >= 0xDC00u && u2 <= 0xDFFFu) {
+                    cp = 0x10000u + (((uint32_t)(u - 0xD800u) << 10) | (uint32_t)(u2 - 0xDC00u));
+                    i += 2u;
+                } else {
+                    cp = 0xFFFDu;
+                    i += 1u;
+                }
+            } else {
+                cp = 0xFFFDu;
+                i += 1u;
+            }
+        } else if (u >= 0xDC00u && u <= 0xDFFFu) {
+            cp = 0xFFFDu;
+            i += 1u;
+        } else {
+            cp = (uint32_t)u;
+            i += 1u;
+        }
+        w = ffi_emit_utf8_cp(out_buf, w, cp);
+    }
+
+    /* heap_buf 仅做纯临时转换缓冲；为防极端 OOM 下 panic 泄漏，先置空并尽快释放。 */
+    YkString* res = yk_string_new(space, (const char*)out_buf, (uint32_t)total_utf8);
+    if (heap_buf != NULL) {
+        free(heap_buf);
+    }
+    return res;
+}
+
+static void std_native_ffi_check_external(YkSpace* space, void* args, void* ret) {
+    (void)args;
+    (void)ret;
+    ffi_require_external(space);
+}
+
+static void std_native_ffi_cstr_addr(YkSpace* space, void* args, void* ret) {
+    typedef struct {
+        const YkString* str;
+    } FfiCStrAddrArgs;
+    ffi_require_external(space);
+    if (args == NULL) {
+        yk_panic(space, "missing arguments for yk.ffi.cstr_addr");
+    }
+    FfiCStrAddrArgs a;
+    memcpy(&a, args, sizeof(a));
+    if (a.str == NULL) {
+        yk_panic(space, "null string in std.ffi");
+    }
+    int64_t addr = (int64_t)(intptr_t)(const void*)yk_string_data(a.str);
+    if (ret != NULL) {
+        memcpy(ret, &addr, sizeof(addr));
+    }
+}
+
+static void std_native_ffi_utf16_len(YkSpace* space, void* args, void* ret) {
+    typedef struct {
+        const YkString* str;
+    } FfiUtf16LenArgs;
+    ffi_require_external(space);
+    if (args == NULL) {
+        yk_panic(space, "missing arguments for yk.ffi.utf16_len");
+    }
+    FfiUtf16LenArgs a;
+    memcpy(&a, args, sizeof(a));
+    if (a.str == NULL) {
+        yk_panic(space, "null string in std.ffi");
+    }
+    uint32_t len = yk_string_len(a.str);
+    uint32_t units = ffi_utf16_count_from_utf8((const uint8_t*)yk_string_data(a.str), len);
+    if (units > (uint32_t)INT32_MAX - 1u) {
+        yk_panic(space, "wide string length exceeds Int range");
+    }
+    int32_t out = (int32_t)units;
+    if (ret != NULL) {
+        memcpy(ret, &out, sizeof(out));
+    }
+}
+
+static void std_native_ffi_write_utf16(YkSpace* space, void* args, void* ret) {
+    (void)ret;
+    typedef struct {
+        const YkString* str;
+        YkRawArray* dst;
+    } FfiWriteUtf16Args;
+    ffi_require_external(space);
+    if (args == NULL) {
+        yk_panic(space, "missing arguments for yk.ffi.write_utf16");
+    }
+    FfiWriteUtf16Args a;
+    memcpy(&a, args, sizeof(a));
+    if (a.str == NULL || a.dst == NULL) {
+        yk_panic(space, "null argument in yk.ffi.write_utf16");
+    }
+    const YkTypeDesc* td = ykrt_obj_type_desc(&a.dst->header);
+    if (td == NULL || td->kind != YK_TYPE_RAW_ARRAY || td->elem_stride != (uint32_t)sizeof(uint16_t)) {
+        yk_panic(space, "invalid UTF-16 destination array in std.ffi");
+    }
+    uint32_t len = yk_string_len(a.str);
+    const uint8_t* src = (const uint8_t*)yk_string_data(a.str);
+    uint32_t units = ffi_utf16_count_from_utf8(src, len);
+    if (a.dst->length <= units) {
+        yk_panic(space, "UTF-16 destination buffer too small");
+    }
+    uint16_t* dst_ptr = (uint16_t*)((uint8_t*)a.dst + a.dst->data_offset);
+    ffi_write_utf16_from_utf8(src, len, dst_ptr);
+}
+
+static void std_native_ffi_raw_array_addr(YkSpace* space, void* args, void* ret) {
+    typedef struct {
+        YkRawArray* raw;
+        int32_t elem_offset;
+    } FfiRawArrayAddrArgs;
+    ffi_require_external(space);
+    if (args == NULL) {
+        yk_panic(space, "missing arguments for yk.ffi.raw_array_addr");
+    }
+    FfiRawArrayAddrArgs a;
+    memcpy(&a, args, sizeof(a));
+    if (a.raw == NULL) {
+        yk_panic(space, "null array in std.ffi");
+    }
+    const YkTypeDesc* td = ykrt_obj_type_desc(&a.raw->header);
+    if (td == NULL || td->kind != YK_TYPE_RAW_ARRAY) {
+        yk_panic(space, "expected RawArray in std.ffi");
+    }
+    if (a.elem_offset < 0 || (uint32_t)a.elem_offset > a.raw->length) {
+        yk_panic(space, "array pin offset out of bounds");
+    }
+    uintptr_t p = (uintptr_t)((const uint8_t*)a.raw + a.raw->data_offset + ((size_t)(uint32_t)a.elem_offset * (size_t)td->elem_stride));
+    int64_t addr = (int64_t)p;
+    if (ret != NULL) {
+        memcpy(ret, &addr, sizeof(addr));
+    }
+}
+
+static void std_native_ffi_read_cstr(YkSpace* space, void* args, void* ret) {
+    typedef struct {
+        int64_t ptr;
+    } FfiReadCStrArgs;
+    ffi_require_external(space);
+    if (args == NULL) {
+        yk_panic(space, "missing arguments for yk.ffi.read_cstr");
+    }
+    FfiReadCStrArgs a;
+    memcpy(&a, args, sizeof(a));
+    YkString* out = NULL;
+    if (a.ptr != 0) {
+        const char* p = (const char*)(intptr_t)a.ptr;
+        size_t len = strlen(p);
+        if (len > (size_t)(UINT32_MAX / 4u)) {
+            yk_panic(space, "C string length exceeds limit");
+        }
+        out = yk_string_new(space, p, (uint32_t)len);
+    }
+    if (ret != NULL) {
+        memcpy(ret, &out, sizeof(out));
+    }
+}
+
+static void std_native_ffi_read_cstr_n(YkSpace* space, void* args, void* ret) {
+    typedef struct {
+        int64_t ptr;
+        int32_t byte_count;
+    } FfiReadCStrNArgs;
+    ffi_require_external(space);
+    if (args == NULL) {
+        yk_panic(space, "missing arguments for yk.ffi.read_cstr_n");
+    }
+    FfiReadCStrNArgs a;
+    memcpy(&a, args, sizeof(a));
+    if (a.byte_count < 0) {
+        yk_panic(space, "readCString byteCount must be non-negative");
+    }
+    YkString* out = NULL;
+    if (a.byte_count == 0) {
+        out = yk_string_new(space, "", 0u);
+    } else {
+        if (a.ptr == 0) {
+            yk_panic(space, "null pointer in readCString");
+        }
+        out = yk_string_new(space, (const char*)(intptr_t)a.ptr, (uint32_t)a.byte_count);
+    }
+    if (ret != NULL) {
+        memcpy(ret, &out, sizeof(out));
+    }
+}
+
+static void std_native_ffi_read_wstr(YkSpace* space, void* args, void* ret) {
+    typedef struct {
+        int64_t ptr;
+    } FfiReadWStrArgs;
+    ffi_require_external(space);
+    if (args == NULL) {
+        yk_panic(space, "missing arguments for yk.ffi.read_wstr");
+    }
+    FfiReadWStrArgs a;
+    memcpy(&a, args, sizeof(a));
+    YkString* out = NULL;
+    if (a.ptr != 0) {
+        const uint8_t* raw = (const uint8_t*)(intptr_t)a.ptr;
+        size_t units = 0u;
+        size_t max_units = ((size_t)UINT32_MAX - 1u) / 3u;
+        for (;;) {
+            uint16_t u = 0u;
+            memcpy(&u, raw + (units * sizeof(uint16_t)), sizeof(u));
+            if (u == 0u) {
+                break;
+            }
+            if (units >= max_units) {
+                yk_panic(space, "wide string length exceeds limit");
+            }
+            ++units;
+        }
+        out = ffi_utf16_decode_to_string(space, raw, units);
+    }
+    if (ret != NULL) {
+        memcpy(ret, &out, sizeof(out));
+    }
+}
+
+static void std_native_ffi_read_wstr_n(YkSpace* space, void* args, void* ret) {
+    typedef struct {
+        int64_t ptr;
+        int32_t unit_count;
+    } FfiReadWStrNArgs;
+    ffi_require_external(space);
+    if (args == NULL) {
+        yk_panic(space, "missing arguments for yk.ffi.read_wstr_n");
+    }
+    FfiReadWStrNArgs a;
+    memcpy(&a, args, sizeof(a));
+    if (a.unit_count < 0) {
+        yk_panic(space, "readWideString unitCount must be non-negative");
+    }
+    YkString* out = NULL;
+    if (a.unit_count == 0) {
+        out = yk_string_new(space, "", 0u);
+    } else {
+        if (a.ptr == 0) {
+            yk_panic(space, "null pointer in readWideString");
+        }
+        out = ffi_utf16_decode_to_string(space, (const uint8_t*)(intptr_t)a.ptr, (size_t)(uint32_t)a.unit_count);
+    }
+    if (ret != NULL) {
+        memcpy(ret, &out, sizeof(out));
+    }
+}
+
+static void std_native_ffi_read_bytes(YkSpace* space, void* args, void* ret) {
+    (void)ret;
+    typedef struct {
+        int64_t src;
+        YkRawArray* dst;
+        int32_t dst_offset;
+        int32_t byte_count;
+    } FfiReadBytesArgs;
+    ffi_require_external(space);
+    if (args == NULL) {
+        yk_panic(space, "missing arguments for yk.ffi.read_bytes");
+    }
+    FfiReadBytesArgs a;
+    memcpy(&a, args, sizeof(a));
+    if (a.dst == NULL) {
+        yk_panic(space, "null destination buffer in readBytes");
+    }
+    const YkTypeDesc* td = ykrt_obj_type_desc(&a.dst->header);
+    if (td == NULL || td->kind != YK_TYPE_RAW_ARRAY || td->elem_stride != 1u) {
+        yk_panic(space, "invalid byte buffer in readBytes");
+    }
+    if (a.byte_count < 0) {
+        yk_panic(space, "readBytes byteCount must be non-negative");
+    }
+    if (a.dst_offset < 0 || (uint32_t)a.dst_offset > a.dst->length || (uint32_t)a.byte_count > a.dst->length - (uint32_t)a.dst_offset) {
+        yk_panic(space, "readBytes destination range out of bounds");
+    }
+    if (a.byte_count == 0) {
+        return;
+    }
+    if (a.src == 0) {
+        yk_panic(space, "null pointer in readBytes");
+    }
+    uint8_t* dst_ptr = (uint8_t*)a.dst + a.dst->data_offset + (size_t)(uint32_t)a.dst_offset;
+    memmove(dst_ptr, (const void*)(intptr_t)a.src, (size_t)(uint32_t)a.byte_count);
+}
+
+static void std_native_ffi_write_bytes(YkSpace* space, void* args, void* ret) {
+    (void)ret;
+    typedef struct {
+        int64_t dst;
+        YkRawArray* src;
+        int32_t src_offset;
+        int32_t byte_count;
+    } FfiWriteBytesArgs;
+    ffi_require_external(space);
+    if (args == NULL) {
+        yk_panic(space, "missing arguments for yk.ffi.write_bytes");
+    }
+    FfiWriteBytesArgs a;
+    memcpy(&a, args, sizeof(a));
+    if (a.src == NULL) {
+        yk_panic(space, "null source buffer in writeBytes");
+    }
+    const YkTypeDesc* td = ykrt_obj_type_desc(&a.src->header);
+    if (td == NULL || td->kind != YK_TYPE_RAW_ARRAY || td->elem_stride != 1u) {
+        yk_panic(space, "invalid byte buffer in writeBytes");
+    }
+    if (a.byte_count < 0) {
+        yk_panic(space, "writeBytes byteCount must be non-negative");
+    }
+    if (a.src_offset < 0 || (uint32_t)a.src_offset > a.src->length || (uint32_t)a.byte_count > a.src->length - (uint32_t)a.src_offset) {
+        yk_panic(space, "writeBytes source range out of bounds");
+    }
+    if (a.byte_count == 0) {
+        return;
+    }
+    if (a.dst == 0) {
+        yk_panic(space, "null pointer in writeBytes");
+    }
+    const uint8_t* src_ptr = (const uint8_t*)a.src + a.src->data_offset + (size_t)(uint32_t)a.src_offset;
+    memmove((void*)(intptr_t)a.dst, src_ptr, (size_t)(uint32_t)a.byte_count);
+}
+
+/* 判断给定函数是否为 std 自带叶子级 C11 运行时原语（无宿主帧或回调，允许 panic 正常展开）。 */
+static int is_std_internal_native(YkNativeFn fn) {
+    static const YkNativeFn k_std_natives[] = {
+        std_native_print,           std_native_println,        std_native_str_byte_at,     std_native_raw_decode_utf8,    std_native_raw_copy_str_bytes, std_native_str_cmp,         std_native_ffi_check_external,
+        std_native_ffi_cstr_addr,   std_native_ffi_utf16_len,  std_native_ffi_write_utf16, std_native_ffi_raw_array_addr, std_native_ffi_read_cstr,      std_native_ffi_read_cstr_n, std_native_ffi_read_wstr,
+        std_native_ffi_read_wstr_n, std_native_ffi_read_bytes, std_native_ffi_write_bytes,
+    };
+    for (size_t i = 0u; i < (sizeof(k_std_natives) / sizeof(k_std_natives[0])); ++i) {
+        if (fn == k_std_natives[i]) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 YkStatus yk_space_register_std_natives(YkSpace* space) {
     if (space == NULL) {
         return YK_ERR_INVALID_ARG;
@@ -596,7 +1103,51 @@ YkStatus yk_space_register_std_natives(YkSpace* space) {
     if (st != YK_OK) {
         return st;
     }
-    return yk_space_register_native(space, "yk.str_cmp", std_native_str_cmp);
+    st = yk_space_register_native(space, "yk.str_cmp", std_native_str_cmp);
+    if (st != YK_OK) {
+        return st;
+    }
+    st = yk_space_register_native(space, "yk.ffi.check_external", std_native_ffi_check_external);
+    if (st != YK_OK) {
+        return st;
+    }
+    st = yk_space_register_native(space, "yk.ffi.cstr_addr", std_native_ffi_cstr_addr);
+    if (st != YK_OK) {
+        return st;
+    }
+    st = yk_space_register_native(space, "yk.ffi.utf16_len", std_native_ffi_utf16_len);
+    if (st != YK_OK) {
+        return st;
+    }
+    st = yk_space_register_native(space, "yk.ffi.write_utf16", std_native_ffi_write_utf16);
+    if (st != YK_OK) {
+        return st;
+    }
+    st = yk_space_register_native(space, "yk.ffi.raw_array_addr", std_native_ffi_raw_array_addr);
+    if (st != YK_OK) {
+        return st;
+    }
+    st = yk_space_register_native(space, "yk.ffi.read_cstr", std_native_ffi_read_cstr);
+    if (st != YK_OK) {
+        return st;
+    }
+    st = yk_space_register_native(space, "yk.ffi.read_cstr_n", std_native_ffi_read_cstr_n);
+    if (st != YK_OK) {
+        return st;
+    }
+    st = yk_space_register_native(space, "yk.ffi.read_wstr", std_native_ffi_read_wstr);
+    if (st != YK_OK) {
+        return st;
+    }
+    st = yk_space_register_native(space, "yk.ffi.read_wstr_n", std_native_ffi_read_wstr_n);
+    if (st != YK_OK) {
+        return st;
+    }
+    st = yk_space_register_native(space, "yk.ffi.read_bytes", std_native_ffi_read_bytes);
+    if (st != YK_OK) {
+        return st;
+    }
+    return yk_space_register_native(space, "yk.ffi.write_bytes", std_native_ffi_write_bytes);
 }
 
 static void unwind_restore_entry(YkSpace* space, const YkUnwindEntry* entry) {
@@ -1362,9 +1913,12 @@ void yk_call_native(YkSpace* space, YkNativeFn fn, void* args, void* ret) {
     if (space == NULL || fn == NULL) {
         yk_panic(space, "null native function");
     }
-    ++space->native_depth;
+    int is_std_leaf = is_std_internal_native(fn);
+    if (!is_std_leaf) {
+        ++space->native_depth;
+    }
     fn(space, args, ret);
-    if (space->native_depth > 0u) {
+    if (!is_std_leaf && space->native_depth > 0u) {
         --space->native_depth;
     }
 }

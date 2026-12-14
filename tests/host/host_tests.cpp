@@ -1292,6 +1292,174 @@ int32_t cppHoldSpaceForConcurrencyTest(YkSpace* /*space*/, int32_t a, int32_t b)
     return a + b;
 }
 
+void runM4ex3FfiHostTests() {
+    std::filesystem::path tmpDir = std::filesystem::temp_directory_path() / ("yk_host_m4ex3_" + std::to_string(GetCurrentProcessId()));
+    std::error_code ec;
+    std::filesystem::remove_all(tmpDir, ec);
+    std::filesystem::create_directories(tmpDir, ec);
+
+    const std::string disabledSrc = R"(
+import std.ffi.*
+
+fun testDisabledMemScope(): Int = memScope { 1 }
+fun testDisabledReadWStr(): Int = if (readWideString(0) == null) 1 else 0
+fun testDisabledReadCStr(): Int = if (readCString(0) == null) 1 else 0
+fun testDisabledReadBytes(): Int = readBytes(0, 0).size
+fun testDisabledWriteBytes(): Int {
+    writeBytes(0, Array<UByte>(0))
+    return 1
+}
+)";
+
+    const std::string ffiSrc = R"(
+import std.ffi.*
+
+@Align(64)
+struct HostFfiSub(val id: Long, val flags: Int, val _pad: Int = 0)
+
+struct HostFfiPkt(
+    var wideMulti: NInt,
+    var utf8Label: NInt,
+    var scores: NInt,
+    var scoreCount: Int,
+    var strideHint: Int,
+    var alignedSub: NInt,
+    var outBytes: NInt,
+    var outCap: Int,
+    var reserved: Int = 0
+)
+
+@External("yk_ext_test.dll", name = "yk_ext_process_ffi_packet")
+fun extProcessPkt(@MutablePointer pkt: HostFfiPkt): Int
+
+fun testClosedEscape(): Int {
+    var escaped: MemScope? = null
+    memScope {
+        escaped = this
+    }
+    return if (escaped!!.cString("x") != 0) 1 else 0
+}
+
+fun testPanicInScope(): Int {
+    return memScope {
+        val pw = wideString("temp-wide-payload-0123456789")
+        val pc = cString("temp-cstr-payload-0123456789")
+        val pv = pinValue(HostFfiSub(99L, 3))
+        if (pw != 0 && pc != 0 && pv != 0) {
+            panic("host-ffi-boom")
+        }
+        0
+    }
+}
+
+fun testSuccessInterop(): Int {
+    val scores = arrayOf(5, 10, 15)
+    val outBuf = Array<UByte>(4)
+    val rc = memScope {
+        var pkt = HostFfiPkt(
+            wideString("One\u0000"),
+            cString("OK"),
+            pin(scores.asSlice(0, 3)),
+            3,
+            2,
+            pinValue(HostFfiSub(100L, 4)),
+            pin(outBuf.asMutableSlice(0, 4)),
+            4
+        )
+        val r = extProcessPkt(pkt)
+        val back = readWideString(pkt.wideMulti) ?: ""
+        val backC = readCString(pkt.utf8Label) ?: ""
+        val copied = readBytes(pkt.outBytes, 4)
+        if (back != "One" || backC != "OK" || copied[3].toInt() != 163) {
+            return -999
+        }
+        r
+    }
+    return if (outBuf[0].toInt() == 160 && outBuf[3].toInt() == 163) rc else -888
+}
+)";
+
+    auto disabledBc = compileInlineSourceToBytecode("host_m4ex3_disabled_mod", disabledSrc);
+    std::filesystem::path disabledYknPath = buildInlineSourceToYkn(tmpDir, "host_m4ex3_disabled_mod", disabledSrc);
+    auto disabledYknBytes = readFileBytes(disabledYknPath.string().c_str());
+
+    auto bc = compileInlineSourceToBytecode("host_m4ex3_mod", ffiSrc);
+    std::filesystem::path yknPath = buildInlineSourceToYkn(tmpDir, "host_m4ex3_mod", ffiSrc);
+    auto yknBytes = readFileBytes(yknPath.string().c_str());
+
+    const LoadMode allModes[3] = {LoadMode::VmBytes, LoadMode::AotFile, LoadMode::AotBytes};
+    for (LoadMode mode : allModes) {
+        // 1. external_enabled == 0：无 @External 的模块可正常装载，但调用所有 std.ffi 原语均立即 panic
+        {
+            YkSpace* sp = yk_space_create();
+            CHECK(sp != nullptr);
+            CHECK(yk_space_register_std_natives(sp) == YK_OK);
+            CHECK(yk_space_load_module_file(sp, mode == LoadMode::VmBytes ? YK_STD_YKB_PATH : YK_STD_YKN_PATH, nullptr, 0u) == YK_OK);
+            if (mode == LoadMode::VmBytes) {
+                CHECK(yk_space_load_module(sp, disabledBc.data(), disabledBc.size(), nullptr, 0u) == YK_OK);
+            } else if (mode == LoadMode::AotFile) {
+                CHECK(yk_space_load_module_file(sp, disabledYknPath.string().c_str(), nullptr, 0u) == YK_OK);
+            } else {
+                CHECK(yk_space_load_module(sp, disabledYknBytes.data(), disabledYknBytes.size(), nullptr, 0u) == YK_OK);
+            }
+            for (const char* fn : {"testDisabledMemScope", "testDisabledReadWStr", "testDisabledReadCStr", "testDisabledReadBytes", "testDisabledWriteBytes"}) {
+                int32_t out = 0;
+                CHECK(yk_space_call(sp, "host_m4ex3_disabled_mod", fn, nullptr, &out) == YK_ERR_PANIC);
+                CHECK(std::string(yk_space_last_error(sp)).find("external interop is disabled in this space") != std::string::npos);
+            }
+            yk_space_destroy(sp);
+        }
+
+        // 2. 开启 external 与测试 DLL 目录：完整互操作 + 已关闭拦截 + panic 回卷零泄漏
+        {
+            YkSpace* sp = yk_space_create();
+            CHECK(sp != nullptr);
+            CHECK(yk_space_register_std_natives(sp) == YK_OK);
+            yk_space_set_external_enabled(sp, 1);
+            CHECK(yk_space_add_external_search_dir(sp, YK_EXT_TEST_DIR) == YK_OK);
+            CHECK(yk_space_load_module_file(sp, mode == LoadMode::VmBytes ? YK_STD_YKB_PATH : YK_STD_YKN_PATH, nullptr, 0u) == YK_OK);
+            if (mode == LoadMode::VmBytes) {
+                CHECK(yk_space_load_module(sp, bc.data(), bc.size(), nullptr, 0u) == YK_OK);
+            } else if (mode == LoadMode::AotFile) {
+                CHECK(yk_space_load_module_file(sp, yknPath.string().c_str(), nullptr, 0u) == YK_OK);
+            } else {
+                CHECK(yk_space_load_module(sp, yknBytes.data(), yknBytes.size(), nullptr, 0u) == YK_OK);
+            }
+
+            int32_t okRc = 0;
+            CHECK(yk_space_call(sp, "host_m4ex3_mod", "testSuccessInterop", nullptr, &okRc) == YK_OK);
+            // 1*1000 + 3*10 + (79+75) + 30 + 100 + 4 + 2 = 1320
+            CHECK(okRc == 1320);
+
+            int32_t closedOut = 0;
+            CHECK(yk_space_call(sp, "host_m4ex3_mod", "testClosedEscape", nullptr, &closedOut) == YK_ERR_PANIC);
+            CHECK(std::string(yk_space_last_error(sp)).find("MemScope has already been closed") != std::string::npos);
+
+            yk_gc_collect(sp);
+            YkGcStats before{};
+            yk_gc_stats(sp, &before);
+
+            for (int i = 0; i < 16; ++i) {
+                int32_t out = 0;
+                CHECK(yk_space_call(sp, "host_m4ex3_mod", "testPanicInScope", nullptr, &out) == YK_ERR_PANIC);
+                CHECK(std::string(yk_space_last_error(sp)).find("host-ffi-boom") != std::string::npos);
+            }
+
+            okRc = 0;
+            CHECK(yk_space_call(sp, "host_m4ex3_mod", "testSuccessInterop", nullptr, &okRc) == YK_OK);
+            CHECK(okRc == 1320);
+
+            yk_gc_collect(sp);
+            YkGcStats after{};
+            yk_gc_stats(sp, &after);
+            CHECK(after.live_objects == before.live_objects);
+            CHECK(after.live_bytes == before.live_bytes);
+            yk_space_destroy(sp);
+        }
+    }
+    std::filesystem::remove_all(tmpDir, ec);
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1419,6 +1587,7 @@ int main(int argc, char** argv) {
     runPhase4HostTests(hostYkn, initPanicYkn, bc, peerBc);
     runImageLoaderAndSecurityTests(hostYkn, bc, peerBc);
     runExternalPermissionAndAlignHostTests();
+    runM4ex3FfiHostTests();
 
     // 子进程异常退出与 ACG 策略断言
     SubprocResult conc = runSelfMode(argv[0], "--child-concurrent-space");

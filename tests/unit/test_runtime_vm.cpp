@@ -1285,3 +1285,190 @@ fun gcChurnPhase3(): Int {
         yk_space_destroy(sp);
     }
 }
+
+YK_TEST(m4ex3_std_ffi_runtime_security_and_gc) {
+    const std::string src = R"(
+import std.ffi.*
+
+fun callMemScope(): Int = memScope { 42 }
+fun callReadCStr(): Int = if (readCString(0) == null) 1 else 0
+fun callReadCStrN(): Int = readCString(0, 0).length
+fun callReadWStr(): Int = if (readWideString(0) == null) 1 else 0
+fun callReadWStrN(): Int = readWideString(0, 0).length
+fun callReadBytesAlloc(): Int = readBytes(0, 0).size
+fun callReadBytesArr(): Int {
+    readBytes(0, Array<UByte>(0))
+    return 1
+}
+fun callReadBytesMut(): Int {
+    readBytes(0, Array<UByte>(0).asMutableSlice())
+    return 1
+}
+fun callWriteBytesArr(): Int {
+    writeBytes(0, Array<UByte>(0))
+    return 1
+}
+fun callWriteBytesSlice(): Int {
+    writeBytes(0, Array<UByte>(0).asSlice())
+    return 1
+}
+fun callWriteBytesMut(): Int {
+    writeBytes(0, Array<UByte>(0).asMutableSlice())
+    return 1
+}
+
+fun makeErrRes(): Result<Int, String> = Err("e")
+
+fun captureAndClose(mode: Int): MemScope? {
+    var escaped: MemScope? = null
+    if (mode == 0) {
+        memScope { escaped = this }
+    } else if (mode == 1) {
+        fun helper(): Int {
+            return memScope {
+                escaped = this
+                if (true) {
+                    return 9
+                }
+                0
+            }
+        }
+        val ignored = helper()
+    } else {
+        fun step(): Result<Int, String> {
+            return memScope {
+                escaped = this
+                val v: Int = makeErrRes()?
+                Ok(v)
+            }
+        }
+        val ignored = step()
+    }
+    return escaped
+}
+
+fun callClosedOp(mode: Int, op: Int): Int {
+    val s = captureAndClose(mode)!!
+    val arr = arrayOf(1, 2, 3)
+    return when (op) {
+        0 -> if (s.wideString("hi") >= 0) 1 else 0
+        1 -> if (s.wideString(null) == 0) 1 else 0
+        2 -> if (s.cString("hi") >= 0) 1 else 0
+        3 -> if (s.cString(null) == 0) 1 else 0
+        4 -> if (s.pin(arr) >= 0) 1 else 0
+        5 -> if (s.pin(arr.asSlice(1, 2)) >= 0) 1 else 0
+        6 -> if (s.pin(arr.asMutableSlice(0, 2)) >= 0) 1 else 0
+        else -> if (s.pinValue(123) >= 0) 1 else 0
+    }
+}
+
+fun badNegCStrN(): String = readCString(0, -1)
+fun badNullCStrN(): String = readCString(0, 4)
+fun badNegWStrN(): String = readWideString(0, -1)
+fun badNullWStrN(): String = readWideString(0, 4)
+fun badNegBytes(): Int = readBytes(0, -1).size
+fun badNullReadBytes(): Int {
+    readBytes(0, Array<UByte>(4))
+    return 1
+}
+fun badNullWriteBytes(): Int {
+    writeBytes(0, Array<UByte>(4))
+    return 1
+}
+
+fun panicInsideMemScope(): Int {
+    return memScope {
+        val pW = wideString("large-temp-wide-buffer-0123456789abcdef")
+        val pC = cString("large-temp-cstr-buffer-0123456789abcdef")
+        val arr = Array<Long>(64) { i -> i.toLong() }
+        val pA = pin(arr)
+        val pV = pinValue(arr[1])
+        if (pW != 0 && pC != 0 && pA != 0 && pV != 0) {
+            panic("memscope-boom")
+        }
+        0
+    }
+}
+
+fun okMemScopeRoundTrip(): Int {
+    return memScope {
+        val p = wideString("ok😀")
+        val back = readWideString(p) ?: ""
+        if (back == "ok😀") 88 else 0
+    }
+}
+)";
+    std::vector<uint8_t> bc = compileTestYkb("m4ex3_rt", src);
+
+    // 1. external_enabled == 0 时，所有 std.ffi 原语入口均必须 panic
+    {
+        YkSpace* sp = yk_space_create();
+        YK_ASSERT_TRUE(sp != nullptr);
+        yk_space_register_std_natives(sp);
+        YK_ASSERT_EQ(yk_space_load_module_file(sp, YK_STD_YKB_PATH, nullptr, 0u), YK_OK);
+        YK_ASSERT_EQ(yk_space_load_module(sp, bc.data(), bc.size(), nullptr, 0u), YK_OK);
+        YK_ASSERT_EQ(yk_space_get_external_enabled(sp), 0);
+
+        const char* disabledFns[] = {
+            "callMemScope", "callReadCStr", "callReadCStrN", "callReadWStr", "callReadWStrN", "callReadBytesAlloc", "callReadBytesArr", "callReadBytesMut", "callWriteBytesArr", "callWriteBytesSlice", "callWriteBytesMut",
+        };
+        for (const char* fn : disabledFns) {
+            int32_t out = 0;
+            YK_ASSERT_EQ(yk_space_call(sp, "m4ex3_rt", fn, nullptr, &out), YK_ERR_PANIC);
+            YK_ASSERT_CONTAINS(yk_space_last_error(sp), "external interop is disabled in this space");
+        }
+        yk_space_destroy(sp);
+    }
+
+    // 2. 开启 external 后：已关闭 MemScope 调用与越界/空指针防御全部可控 panic；panic 回卷零泄漏
+    {
+        YkSpace* sp = yk_space_create();
+        YK_ASSERT_TRUE(sp != nullptr);
+        yk_space_register_std_natives(sp);
+        yk_space_set_external_enabled(sp, 1);
+        YK_ASSERT_EQ(yk_space_load_module_file(sp, YK_STD_YKB_PATH, nullptr, 0u), YK_OK);
+        YK_ASSERT_EQ(yk_space_load_module(sp, bc.data(), bc.size(), nullptr, 0u), YK_OK);
+
+        for (int32_t mode = 0; mode < 3; ++mode) {
+            for (int32_t op = 0; op < 8; ++op) {
+                struct {
+                    int32_t mode;
+                    int32_t op;
+                } args = {mode, op};
+                int32_t out = 0;
+                YK_ASSERT_EQ(yk_space_call(sp, "m4ex3_rt", "callClosedOp", &args, &out), YK_ERR_PANIC);
+                YK_ASSERT_CONTAINS(yk_space_last_error(sp), "MemScope has already been closed");
+            }
+        }
+
+        for (const char* badFn : {"badNegCStrN", "badNullCStrN", "badNegWStrN", "badNullWStrN", "badNegBytes", "badNullReadBytes", "badNullWriteBytes"}) {
+            YK_ASSERT_EQ(yk_space_call(sp, "m4ex3_rt", badFn, nullptr, nullptr), YK_ERR_PANIC);
+        }
+
+        // 先预热一次正常调用，再记录 GC 基线并压测 memScope 内 panic 回卷回收
+        int32_t okOut = 0;
+        YK_ASSERT_EQ(yk_space_call(sp, "m4ex3_rt", "okMemScopeRoundTrip", nullptr, &okOut), YK_OK);
+        YK_ASSERT_EQ(okOut, 88);
+
+        yk_gc_collect(sp);
+        YkGcStats before{};
+        yk_gc_stats(sp, &before);
+
+        for (int i = 0; i < 25; ++i) {
+            int32_t out = 0;
+            YK_ASSERT_EQ(yk_space_call(sp, "m4ex3_rt", "panicInsideMemScope", nullptr, &out), YK_ERR_PANIC);
+            YK_ASSERT_CONTAINS(yk_space_last_error(sp), "memscope-boom");
+        }
+
+        okOut = 0;
+        YK_ASSERT_EQ(yk_space_call(sp, "m4ex3_rt", "okMemScopeRoundTrip", nullptr, &okOut), YK_OK);
+        YK_ASSERT_EQ(okOut, 88);
+
+        yk_gc_collect(sp);
+        YkGcStats after{};
+        yk_gc_stats(sp, &after);
+        YK_ASSERT_EQ(after.live_objects, before.live_objects);
+        YK_ASSERT_EQ(after.live_bytes, before.live_bytes);
+        yk_space_destroy(sp);
+    }
+}

@@ -1152,6 +1152,7 @@ void Parser::parseTypeBody(AstTypeDecl& td) {
             AstSecondaryCtor ctor;
             ctor.loc = cLoc;
             ctor.visibility = memMods.visibility;
+            ctor.annotations = std::move(memMods.annotations);
             expect(TokenKind::LParen, "expected '(' after 'constructor'");
             if (!check(TokenKind::RParen)) {
                 while (!isAtEnd()) {

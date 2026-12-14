@@ -115,6 +115,30 @@ bool isBareZeroArrayCallAst(const AstExpr* expr) {
     return isNamedCallAst(expr, "Array") && expr->callTypeArgs.empty() && expr->callArgs.size() == 1u && expr->trailingLambda == nullptr;
 }
 
+bool astTypeMentionsTypeParam(const AstTypeName& tn, const std::unordered_set<std::string>& tparams, std::string& outParam) {
+    if (tn.typeArgs.empty() && !tn.isFuncType && tparams.count(tn.name)) {
+        outParam = tn.name;
+        return true;
+    }
+    if (tn.receiverType && astTypeMentionsTypeParam(*tn.receiverType, tparams, outParam)) {
+        return true;
+    }
+    for (const auto& fp : tn.funcParamTypes) {
+        if (astTypeMentionsTypeParam(fp, tparams, outParam)) {
+            return true;
+        }
+    }
+    if (tn.funcReturnType && astTypeMentionsTypeParam(*tn.funcReturnType, tparams, outParam)) {
+        return true;
+    }
+    for (const auto& ta : tn.typeArgs) {
+        if (astTypeMentionsTypeParam(ta, tparams, outParam)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 } // namespace
 
 bool TypeChecker::astTypeUsesUnwrappedTypeParam(const AstTypeName& tn, const std::unordered_set<std::string>& tparams, std::string& outParam) {
@@ -231,6 +255,323 @@ void TypeChecker::analyzeGenericRuntimeTypeUsage() {
         scan(scan, root, retTypeAnnot);
     };
 
+    // 扫描泛型模板中对 std.ffi.MemScope.pin / pinValue（含调用与 ::pin / ::pinValue 方法引用）的未约束类型参数用法
+    auto hasNonMemScopeMemberNamed = [&](const std::string& methodName) -> bool {
+        if (m_genericExtFuncs.count(methodName) || m_extFuncs.count(methodName)) {
+            return true;
+        }
+        for (const auto& [tid, smeta] : m_structs) {
+            if (!isStdFfiMemScopeType(tid) && (smeta.methodOverloads.count(methodName) || smeta.genericMethods.count(methodName) || smeta.memberExtFuncs.count(methodName))) {
+                return true;
+            }
+        }
+        for (const auto& [iid, imeta] : m_interfaces) {
+            (void)iid;
+            for (const auto& am : imeta.abstractMethods) {
+                if (am.name == methodName) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    };
+    const bool nonMemScopeMemberPinExists = hasNonMemScopeMemberNamed("pin");
+    const bool nonMemScopeMemberPinValueExists = hasNonMemScopeMemberNamed("pinValue");
+
+    struct TemplatePinEnv {
+        std::unordered_map<std::string, const AstTypeName*> declTypes;
+        std::unordered_map<std::string, const AstExpr*> initExprs;
+    };
+    auto checkTemplateMemScopePin = [&](const AstExpr* root, const std::unordered_set<std::string>& pset, const std::string& file, const TemplatePinEnv& baseEnv, const AstTypeName* retTypeAnnot) {
+        if (root == nullptr || pset.empty()) {
+            return;
+        }
+        auto isMemScopeAccessibleInFile = [&]() -> bool {
+            if (lookupNamedType("MemScope", file) != INVALID_TYPE_ID) {
+                return true;
+            }
+            const FileScope* fs = fileScopeByPath(file);
+            if (fs != nullptr) {
+                if (fs->namespaceName == "std.ffi") {
+                    return true;
+                }
+                for (const auto& w : fs->wildcardImports) {
+                    if (w == "std.ffi") {
+                        return true;
+                    }
+                }
+                for (const auto& [alias, target] : fs->exactImports) {
+                    (void)alias;
+                    if (target.first == "std.ffi") {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        };
+        if (!isMemScopeAccessibleInFile()) {
+            return;
+        }
+
+        auto isMemScopeNamedExpr = [&](const AstExpr* obj, const TemplatePinEnv& env, bool inMemScopeLam, const std::string& mName, bool isTypeQualifier) -> bool {
+            if (obj == nullptr) {
+                if (inMemScopeLam) {
+                    return true;
+                }
+                if (auto tit = env.declTypes.find("this"); tit != env.declTypes.end()) {
+                    TypeId tid = resolveTypeName(*tit->second, file);
+                    if (m_types.isValid(tid)) {
+                        return isStdFfiMemScopeType(tid);
+                    }
+                }
+                return false;
+            }
+            if (isTypeQualifier && obj->kind == AstExpr::Kind::Ident) {
+                TypeId tid = lookupNamedType(obj->name, file);
+                if (m_types.isValid(tid)) {
+                    return isStdFfiMemScopeType(tid);
+                }
+            }
+            if (obj->kind == AstExpr::Kind::This) {
+                if (auto tit = env.declTypes.find("this"); tit != env.declTypes.end()) {
+                    TypeId tid = resolveTypeName(*tit->second, file);
+                    if (m_types.isValid(tid)) {
+                        return isStdFfiMemScopeType(tid);
+                    }
+                }
+                return inMemScopeLam;
+            }
+            if (obj->kind == AstExpr::Kind::Ident) {
+                auto it = env.declTypes.find(obj->name);
+                if (it != env.declTypes.end()) {
+                    std::string dummy;
+                    if (!astTypeMentionsTypeParam(*it->second, pset, dummy)) {
+                        TypeId tid = resolveTypeName(*it->second, file);
+                        if (m_types.isValid(tid)) {
+                            return isStdFfiMemScopeType(tid);
+                        }
+                    }
+                }
+            }
+            if (obj->kind == AstExpr::Kind::TypeCast) {
+                TypeId tid = resolveTypeName(obj->targetType, file);
+                if (m_types.isValid(tid)) {
+                    return isStdFfiMemScopeType(tid);
+                }
+            }
+            return !(mName == "pin" ? nonMemScopeMemberPinExists : nonMemScopeMemberPinValueExists);
+        };
+
+        auto exprMentionsTypeParam = [&](auto& self, const AstExpr* e, const TemplatePinEnv& env, std::string& outParam, std::unordered_set<const AstExpr*>& visiting) -> bool {
+            if (e == nullptr || !visiting.insert(e).second) {
+                return false;
+            }
+            for (const auto& ta : e->callTypeArgs) {
+                if (astTypeMentionsTypeParam(ta, pset, outParam)) {
+                    return true;
+                }
+            }
+            if (e->kind == AstExpr::Kind::TypeCast || e->kind == AstExpr::Kind::TypeCheck) {
+                if (astTypeMentionsTypeParam(e->targetType, pset, outParam)) {
+                    return true;
+                }
+            }
+            if (e->kind == AstExpr::Kind::Ident) {
+                if (auto dit = env.declTypes.find(e->name); dit != env.declTypes.end()) {
+                    if (astTypeMentionsTypeParam(*dit->second, pset, outParam)) {
+                        return true;
+                    }
+                }
+                if (auto iit = env.initExprs.find(e->name); iit != env.initExprs.end()) {
+                    if (self(self, iit->second, env, outParam, visiting)) {
+                        return true;
+                    }
+                }
+            }
+            if (self(self, e->object.get(), env, outParam, visiting) || self(self, e->operand.get(), env, outParam, visiting) || self(self, e->lhs.get(), env, outParam, visiting) || self(self, e->rhs.get(), env, outParam, visiting)) {
+                return true;
+            }
+            for (const auto& ca : e->callArgs) {
+                if (self(self, ca.value.get(), env, outParam, visiting)) {
+                    return true;
+                }
+            }
+            return false;
+        };
+
+        auto isMemScopeCallAst = [&](const AstExpr* callAst) -> bool {
+            if (callAst == nullptr || callAst->kind != AstExpr::Kind::Call || callAst->callee == nullptr) {
+                return false;
+            }
+            if (callAst->callee->kind == AstExpr::Kind::Ident) {
+                return callAst->callee->name == "memScope";
+            }
+            return callAst->callee->kind == AstExpr::Kind::MemberAccess && callAst->callee->name == "memScope";
+        };
+
+        auto scan = [&](auto& self, const AstExpr* e, const TemplatePinEnv& env, bool inMemScopeLam, const AstTypeName* activeExpectedType) -> void {
+            if (e == nullptr) {
+                return;
+            }
+            TemplatePinEnv curEnv = env;
+            if (e->kind == AstExpr::Kind::Lambda) {
+                for (const auto& lp : e->lambdaParams) {
+                    if (lp.isDestructure) {
+                        for (const auto& di : lp.destructureItems) {
+                            if (!di.isWildcard && !di.name.empty()) {
+                                if (di.hasTypeAnnot) {
+                                    curEnv.declTypes[di.name] = &di.typeAnnot;
+                                } else {
+                                    curEnv.declTypes.erase(di.name);
+                                }
+                                curEnv.initExprs.erase(di.name);
+                            }
+                        }
+                    } else if (!lp.name.empty()) {
+                        if (lp.hasTypeAnnot) {
+                            curEnv.declTypes[lp.name] = &lp.typeAnnot;
+                        } else {
+                            curEnv.declTypes.erase(lp.name);
+                        }
+                        curEnv.initExprs.erase(lp.name);
+                    }
+                }
+            }
+            if (e->kind == AstExpr::Kind::Call && e->callee != nullptr) {
+                std::string mName;
+                const AstExpr* recvAst = nullptr;
+                if (e->callee->kind == AstExpr::Kind::Ident) {
+                    mName = e->callee->name;
+                } else if (e->callee->kind == AstExpr::Kind::MemberAccess || e->callee->kind == AstExpr::Kind::SafeMemberAccess) {
+                    mName = e->callee->name;
+                    recvAst = e->callee->object.get();
+                }
+                if ((mName == "pin" || mName == "pinValue") && isMemScopeNamedExpr(recvAst, curEnv, inMemScopeLam, mName, false)) {
+                    std::string badTp;
+                    bool bad = false;
+                    for (const auto& ta : e->callTypeArgs) {
+                        if (astTypeMentionsTypeParam(ta, pset, badTp)) {
+                            bad = true;
+                            break;
+                        }
+                    }
+                    if (!bad) {
+                        std::unordered_set<const AstExpr*> visiting;
+                        for (const auto& ca : e->callArgs) {
+                            if (exprMentionsTypeParam(exprMentionsTypeParam, ca.value.get(), curEnv, badTp, visiting)) {
+                                bad = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (bad) {
+                        diagError(file, e->loc, "cannot call 'std.ffi.MemScope." + mName + "' with unconstrained type parameter '" + badTp + "' in generic template");
+                    }
+                }
+            } else if (e->kind == AstExpr::Kind::FuncRef && (e->name == "pin" || e->name == "pinValue")) {
+                const AstExpr* targetObj = e->hasQualifier ? e->object.get() : nullptr;
+                if (isMemScopeNamedExpr(targetObj, curEnv, inMemScopeLam, e->name, e->hasQualifier)) {
+                    std::string badTp;
+                    if (activeExpectedType == nullptr) {
+                        diagError(file, e->loc, "cannot create reference to 'std.ffi.MemScope." + e->name + "' inside generic template without an explicit external-compatible function type");
+                    } else if (astTypeMentionsTypeParam(*activeExpectedType, pset, badTp)) {
+                        diagError(file, e->loc, "cannot create reference to 'std.ffi.MemScope." + e->name + "' with unconstrained type parameter '" + badTp + "' in generic template");
+                    }
+                }
+            } else if (e->kind == AstExpr::Kind::Return && e->returnValue != nullptr) {
+                self(self, e->returnValue.get(), curEnv, inMemScopeLam, retTypeAnnot);
+                return;
+            }
+
+            if (e->kind == AstExpr::Kind::Call && isMemScopeCallAst(e)) {
+                self(self, e->object.get(), curEnv, inMemScopeLam, nullptr);
+                self(self, e->callee.get(), curEnv, inMemScopeLam, nullptr);
+                for (const auto& ca : e->callArgs) {
+                    bool argIsLam = (ca.value && ca.value->kind == AstExpr::Kind::Lambda);
+                    self(self, ca.value.get(), curEnv, argIsLam ? true : inMemScopeLam, nullptr);
+                }
+                self(self, e->trailingLambda.get(), curEnv, true, activeExpectedType);
+                return;
+            }
+
+            self(self, e->object.get(), curEnv, inMemScopeLam, nullptr);
+            self(self, e->indexExpr.get(), curEnv, inMemScopeLam, nullptr);
+            for (const auto& ia : e->indexArgs) {
+                self(self, ia.get(), curEnv, inMemScopeLam, nullptr);
+            }
+            if (e->kind == AstExpr::Kind::TypeCast) {
+                self(self, e->operand.get(), curEnv, inMemScopeLam, &e->targetType);
+            } else {
+                self(self, e->operand.get(), curEnv, inMemScopeLam, nullptr);
+            }
+            self(self, e->lhs.get(), curEnv, inMemScopeLam, nullptr);
+            self(self, e->rhs.get(), curEnv, inMemScopeLam, nullptr);
+            self(self, e->callee.get(), curEnv, inMemScopeLam, nullptr);
+            for (const auto& ca : e->callArgs) {
+                self(self, ca.value.get(), curEnv, inMemScopeLam, nullptr);
+            }
+            self(self, e->trailingLambda.get(), curEnv, inMemScopeLam, nullptr);
+            self(self, e->lambdaBody.get(), curEnv, inMemScopeLam, activeExpectedType);
+            self(self, e->cond.get(), curEnv, inMemScopeLam, nullptr);
+            self(self, e->thenBranch.get(), curEnv, inMemScopeLam, activeExpectedType);
+            self(self, e->elseBranch.get(), curEnv, inMemScopeLam, activeExpectedType);
+            self(self, e->whenSubject.get(), curEnv, inMemScopeLam, nullptr);
+            for (const auto& we : e->whenEntries) {
+                for (const auto& wc : we.conditions) {
+                    self(self, wc.expr.get(), curEnv, inMemScopeLam, nullptr);
+                }
+                self(self, we.body.get(), curEnv, inMemScopeLam, activeExpectedType);
+            }
+            for (const auto& s : e->stmts) {
+                if (!s) {
+                    continue;
+                }
+                if (s->kind == AstStmt::Kind::VarDecl) {
+                    const AstTypeName* vt = s->hasTypeAnnot ? &s->typeAnnot : nullptr;
+                    self(self, s->initExpr.get(), curEnv, inMemScopeLam, vt);
+                    if (s->hasTypeAnnot) {
+                        curEnv.declTypes[s->varName] = &s->typeAnnot;
+                        curEnv.initExprs.erase(s->varName);
+                    } else if (s->initExpr) {
+                        curEnv.initExprs[s->varName] = s->initExpr.get();
+                    }
+                    continue;
+                }
+                if (s->kind == AstStmt::Kind::Assign && s->target && s->target->kind == AstExpr::Kind::Ident) {
+                    const AstTypeName* lt = curEnv.declTypes.count(s->target->name) ? curEnv.declTypes.at(s->target->name) : nullptr;
+                    self(self, s->value.get(), curEnv, inMemScopeLam, lt);
+                    if (lt == nullptr && s->value) {
+                        curEnv.initExprs[s->target->name] = s->value.get();
+                    }
+                    continue;
+                }
+                self(self, s->initExpr.get(), curEnv, inMemScopeLam, nullptr);
+                self(self, s->delegateExpr.get(), curEnv, inMemScopeLam, nullptr);
+                self(self, s->target.get(), curEnv, inMemScopeLam, nullptr);
+                self(self, s->value.get(), curEnv, inMemScopeLam, nullptr);
+                self(self, s->cond.get(), curEnv, inMemScopeLam, nullptr);
+                self(self, s->body.get(), curEnv, inMemScopeLam, nullptr);
+                self(self, s->iterable.get(), curEnv, inMemScopeLam, nullptr);
+                self(self, s->expr.get(), curEnv, inMemScopeLam, activeExpectedType);
+                if (s->localFunc && s->localFunc->body) {
+                    TemplatePinEnv lenv = curEnv;
+                    for (const auto& lp : s->localFunc->params) {
+                        lenv.declTypes[lp.name] = &lp.type;
+                        lenv.initExprs.erase(lp.name);
+                    }
+                    const AstTypeName* lret = s->localFunc->hasReturnType ? &s->localFunc->returnType : nullptr;
+                    self(self, s->localFunc->body.get(), lenv, false, lret);
+                }
+            }
+            self(self, e->tailExpr.get(), curEnv, inMemScopeLam, activeExpectedType);
+            self(self, e->returnValue.get(), curEnv, inMemScopeLam, retTypeAnnot);
+            for (const auto& te : e->templateExprs) {
+                self(self, te.get(), curEnv, inMemScopeLam, nullptr);
+            }
+        };
+        scan(scan, root, baseEnv, false, retTypeAnnot);
+    };
+
     // 1. 直接扫描每个泛型类型模板体内的 is T / as T
     struct CallEdge {
         std::string calleeName;
@@ -246,21 +587,41 @@ void TypeChecker::analyzeGenericRuntimeTypeUsage() {
                 pset.insert(tp.name);
             }
             if (!tmpl.isDep) {
+                TemplatePinEnv typeEnv;
+                for (const auto& pp : decl.primaryParams) {
+                    typeEnv.declTypes[pp.name] = &pp.type;
+                }
+                for (const auto& bf : decl.bodyFields) {
+                    if (bf.hasTypeAnnot) {
+                        typeEnv.declTypes[bf.name] = &bf.typeAnnot;
+                    } else if (bf.initExpr) {
+                        typeEnv.initExprs[bf.name] = bf.initExpr.get();
+                    }
+                }
                 for (const auto& ib : decl.initBlocks) {
                     checkTemplateZeroInit(ib.get(), pset, tmpl.sourceFile, nullptr);
+                    checkTemplateMemScopePin(ib.get(), pset, tmpl.sourceFile, typeEnv, nullptr);
                 }
                 for (const auto& bf : decl.bodyFields) {
                     const AstTypeName* fRet = bf.hasTypeAnnot ? &bf.typeAnnot : nullptr;
                     checkTemplateZeroInit(bf.initExpr.get(), pset, tmpl.sourceFile, fRet);
+                    checkTemplateMemScopePin(bf.initExpr.get(), pset, tmpl.sourceFile, typeEnv, fRet);
                     if (bf.getter.present) {
                         checkTemplateZeroInit(bf.getter.body.get(), pset, tmpl.sourceFile, fRet);
+                        checkTemplateMemScopePin(bf.getter.body.get(), pset, tmpl.sourceFile, typeEnv, fRet);
                     }
                     if (bf.setter.present) {
                         checkTemplateZeroInit(bf.setter.body.get(), pset, tmpl.sourceFile, nullptr);
+                        checkTemplateMemScopePin(bf.setter.body.get(), pset, tmpl.sourceFile, typeEnv, nullptr);
                     }
                 }
                 for (const auto& sc : decl.secondaryCtors) {
+                    TemplatePinEnv cenv = typeEnv;
+                    for (const auto& cp : sc.params) {
+                        cenv.declTypes[cp.name] = &cp.type;
+                    }
                     checkTemplateZeroInit(sc.body.get(), pset, tmpl.sourceFile, nullptr);
+                    checkTemplateMemScopePin(sc.body.get(), pset, tmpl.sourceFile, cenv, nullptr);
                 }
                 for (const auto& m : decl.methods) {
                     std::unordered_set<std::string> mpset = pset;
@@ -268,7 +629,12 @@ void TypeChecker::analyzeGenericRuntimeTypeUsage() {
                         mpset.insert(mtp.name);
                     }
                     const AstTypeName* mRet = m.hasReturnType ? &m.returnType : nullptr;
+                    TemplatePinEnv menv = typeEnv;
+                    for (const auto& mp : m.params) {
+                        menv.declTypes[mp.name] = &mp.type;
+                    }
                     checkTemplateZeroInit(m.body.get(), mpset, tmpl.sourceFile, mRet);
+                    checkTemplateMemScopePin(m.body.get(), mpset, tmpl.sourceFile, menv, mRet);
                 }
             }
             std::unordered_set<std::string> directUsed;
@@ -312,6 +678,14 @@ void TypeChecker::analyzeGenericRuntimeTypeUsage() {
                 if (!tmpl.isDep && decl.body != nullptr) {
                     const AstTypeName* fRet = decl.hasReturnType ? &decl.returnType : nullptr;
                     checkTemplateZeroInit(decl.body.get(), pset, tmpl.sourceFile, fRet);
+                    TemplatePinEnv fenv;
+                    if (decl.hasReceiver) {
+                        fenv.declTypes["this"] = &decl.receiverType;
+                    }
+                    for (const auto& fp : decl.params) {
+                        fenv.declTypes[fp.name] = &fp.type;
+                    }
+                    checkTemplateMemScopePin(decl.body.get(), pset, tmpl.sourceFile, fenv, fRet);
                 }
                 std::unordered_set<std::string> directUsed;
                 std::vector<std::pair<std::string, std::vector<std::string>>> calls;
@@ -330,6 +704,10 @@ void TypeChecker::analyzeGenericRuntimeTypeUsage() {
     std::unordered_map<const AstFuncDecl*, std::vector<CallEdge>> funcEdges;
     scanFuncMap(m_genericFuncs, funcEdges);
     scanFuncMap(m_genericExtFuncs, funcEdges);
+    for (auto& [tid, smeta] : m_structs) {
+        (void)tid;
+        scanFuncMap(smeta.genericMethods, funcEdges);
+    }
 
     // 3. 沿泛型调用图不动点向上传递“需要运行期类型”标记（B3-5 第 2 条）
     auto calleeAnyNeedsRuntime = [&](const std::string& calleeName, size_t argIdx, bool explicitPos) -> bool {
@@ -355,6 +733,12 @@ void TypeChecker::analyzeGenericRuntimeTypeUsage() {
         };
         if (checkMap(m_genericFuncs) || checkMap(m_genericExtFuncs)) {
             return true;
+        }
+        for (const auto& [tid, smeta] : m_structs) {
+            (void)tid;
+            if (checkMap(smeta.genericMethods)) {
+                return true;
+            }
         }
         auto tit = m_genericTypes.find(calleeName);
         if (tit != m_genericTypes.end()) {
@@ -410,6 +794,14 @@ void TypeChecker::analyzeGenericRuntimeTypeUsage() {
         for (auto& kv : m_genericExtFuncs) {
             for (auto& tmpl : kv.second) {
                 propagateForList(tmpl.astDecl->typeParams, tmpl.paramNeedsRuntimeType, funcEdges[tmpl.astDecl]);
+            }
+        }
+        for (auto& [tid, smeta] : m_structs) {
+            (void)tid;
+            for (auto& kv : smeta.genericMethods) {
+                for (auto& tmpl : kv.second) {
+                    propagateForList(tmpl.astDecl->typeParams, tmpl.paramNeedsRuntimeType, funcEdges[tmpl.astDecl]);
+                }
             }
         }
         for (auto& kv : m_genericTypes) {
@@ -1047,7 +1439,8 @@ TypeId TypeChecker::instantiateGenericType(const std::string& baseName, const st
         // 记录成员方法的逻辑参数与返回类型
         for (const auto& kv : vmeta.methodOverloads) {
             for (uint32_t fid : kv.second) {
-                const auto& sig = m_funcSigs[fid];
+                // 值拷贝 FuncSig，防止后续闭包适配器构建或类型转换扩容 m_funcSigs 导致引用悬空
+                FuncSig sig = m_funcSigs[fid];
                 if (sig.astDecl != nullptr) {
                     std::vector<TypeId> lps;
                     lps.push_back(viewTid);
@@ -1257,10 +1650,16 @@ uint32_t TypeChecker::instantiateGenericFunc(const GenericFuncTemplate& tmpl, si
     outLogicalRetType = INVALID_TYPE_ID;
     outLogicalParamTypes.clear();
     const AstFuncDecl& f = *tmpl.astDecl;
-    checkPrivateDepLeak(tmpl.ownerModule, tmpl.name, loc, m_currentFile);
+    const bool isMemberMethod = m_types.isValid(tmpl.ownerStructType);
+    if (isMemberMethod) {
+        checkTypePrivateDepLeak(tmpl.ownerStructType, loc, m_currentFile);
+    } else {
+        checkPrivateDepLeak(tmpl.ownerModule, tmpl.name, loc, m_currentFile);
+    }
     if (tmpl.isDep && tmpl.ownerModule != m_moduleName) {
         std::string ns = tmpl.ownerNamespace.empty() ? tmpl.ownerModule : tmpl.ownerNamespace;
-        std::string bkey = formatGenericFuncContractKey(ns, tmpl.name, f);
+        std::string contractSym = isMemberMethod ? (m_types.get(tmpl.ownerStructType).mangleName + "." + tmpl.name) : tmpl.name;
+        std::string bkey = formatGenericFuncContractKey(ns, contractSym, f);
         recordImportedBodyContract(tmpl.ownerModule, bkey, f.bodyTokenHash);
     }
     if (!checkTypeParamConstraints(f.typeParams, f.whereConstraints, rawArgs, loc, tmpl.sourceFile)) {
@@ -1270,11 +1669,20 @@ uint32_t TypeChecker::instantiateGenericFunc(const GenericFuncTemplate& tmpl, si
     // 计算调用点精确逻辑签名（rawArgs）
     {
         GenericTypeArgScope rawScope;
+        if (isMemberMethod) {
+            if (auto sit = m_structs.find(tmpl.ownerStructType); sit != m_structs.end()) {
+                for (const auto& [k, v] : sit->second.typeParamBindings) {
+                    rawScope.bindings[k] = v;
+                }
+            }
+        }
         for (size_t i = 0; i < f.typeParams.size(); ++i) {
             rawScope.bindings[f.typeParams[i].name] = rawArgs[i];
         }
         m_typeParamStack.push_back(std::move(rawScope));
-        if (f.hasReceiver) {
+        if (isMemberMethod) {
+            outLogicalParamTypes.push_back(tmpl.ownerStructType);
+        } else if (f.hasReceiver) {
             outLogicalParamTypes.push_back(resolveTypeName(f.receiverType, tmpl.sourceFile));
         }
         for (const auto& p : f.params) {
@@ -1303,7 +1711,11 @@ uint32_t TypeChecker::instantiateGenericFunc(const GenericFuncTemplate& tmpl, si
     }
 
     (void)tmplId;
-    std::string cacheKey = std::to_string(reinterpret_cast<uintptr_t>(tmpl.astDecl)) + "<";
+    std::string cacheKey;
+    if (isMemberMethod) {
+        cacheKey = "@" + std::to_string(tmpl.ownerStructType) + "::";
+    }
+    cacheKey += std::to_string(reinterpret_cast<uintptr_t>(tmpl.astDecl)) + "<";
     for (size_t i = 0; i < canonArgs.size(); ++i) {
         if (i > 0) {
             cacheKey += ",";
@@ -1317,6 +1729,13 @@ uint32_t TypeChecker::instantiateGenericFunc(const GenericFuncTemplate& tmpl, si
             // 表达式体函数尚未写返回类型时，先检查物理函数体以取得返回类型
             if (!m_funcChecked[fid]) {
                 GenericTypeArgScope cs;
+                if (isMemberMethod) {
+                    if (auto sit = m_structs.find(tmpl.ownerStructType); sit != m_structs.end()) {
+                        for (const auto& [k, v] : sit->second.typeParamBindings) {
+                            cs.bindings[k] = v;
+                        }
+                    }
+                }
                 for (size_t i = 0; i < f.typeParams.size(); ++i) {
                     cs.bindings[f.typeParams[i].name] = canonArgs[i];
                 }
@@ -1340,6 +1759,13 @@ uint32_t TypeChecker::instantiateGenericFunc(const GenericFuncTemplate& tmpl, si
 
     // 创建新的实例化函数签名与 HirFunction
     GenericTypeArgScope canonScope;
+    if (isMemberMethod) {
+        if (auto sit = m_structs.find(tmpl.ownerStructType); sit != m_structs.end()) {
+            for (const auto& [k, v] : sit->second.typeParamBindings) {
+                canonScope.bindings[k] = v;
+            }
+        }
+    }
     for (size_t i = 0; i < f.typeParams.size(); ++i) {
         canonScope.bindings[f.typeParams[i].name] = canonArgs[i];
     }
@@ -1362,7 +1788,7 @@ uint32_t TypeChecker::instantiateGenericFunc(const GenericFuncTemplate& tmpl, si
     }
 
     FuncSig sig;
-    sig.name = instName;
+    sig.name = isMemberMethod ? (m_types.get(tmpl.ownerStructType).mangleName + "." + instName) : instName;
     sig.sourceFile = tmpl.sourceFile;
     sig.visibility = f.visibility;
     sig.isOperator = f.isOperator;
@@ -1379,12 +1805,30 @@ uint32_t TypeChecker::instantiateGenericFunc(const GenericFuncTemplate& tmpl, si
     hf.loc = f.loc;
     hf.sourceFile = tmpl.sourceFile;
     hf.ownerNamespace = tmpl.ownerNamespace;
-    hf.name = instName;
+    hf.name = sig.name;
     hf.isInline = f.isInline;
     hf.isPublishedApi = sig.isPublishedApi;
     hf.isExprBody = f.isExprBody;
 
-    if (f.hasReceiver) {
+    if (isMemberMethod) {
+        bool ownerIsClass = (m_types.get(tmpl.ownerStructType).kind == TypeKind::Class);
+        sig.isStructMethod = !ownerIsClass;
+        sig.isClassMethod = ownerIsClass;
+        sig.isMutating = f.isMutating;
+        sig.ownerStructType = tmpl.ownerStructType;
+        hf.isStructMethod = !ownerIsClass;
+        hf.isClassMethod = ownerIsClass;
+        hf.isMutating = f.isMutating;
+        hf.ownerStructType = tmpl.ownerStructType;
+        sig.paramNames.push_back("this");
+        sig.paramTypes.push_back(tmpl.ownerStructType);
+        sig.paramDefaults.push_back(nullptr);
+        sig.paramIsNoinline.push_back(false);
+        sig.paramIsCrossinline.push_back(false);
+        hf.paramIsNoinline.push_back(false);
+        hf.paramIsCrossinline.push_back(false);
+        hf.params.push_back(HirParam{0u, f.loc, "this", tmpl.ownerStructType});
+    } else if (f.hasReceiver) {
         TypeId recvT = resolveTypeName(f.receiverType, tmpl.sourceFile);
         sig.isExtension = true;
         sig.receiverType = recvT;
@@ -1399,7 +1843,7 @@ uint32_t TypeChecker::instantiateGenericFunc(const GenericFuncTemplate& tmpl, si
         hf.paramIsCrossinline.push_back(false);
         hf.params.push_back(HirParam{0u, f.loc, "this", recvT});
     }
-    uint32_t paramBase = f.hasReceiver ? 1u : 0u;
+    uint32_t paramBase = (isMemberMethod || f.hasReceiver) ? 1u : 0u;
     // 收集每个类型参数的接口约束（供共享 AnyRef 形参在函数体内调用约束接口方法）
     std::unordered_map<std::string, std::vector<TypeId>> tpIfaceBounds;
     auto collectBound = [&](const std::string& tpName, const AstTypeName& boundAst) {
@@ -1613,23 +2057,94 @@ std::unique_ptr<HirExpr> TypeChecker::tryResolveGenericFuncCall(const AstExpr& e
         std::vector<TypeId> inferred;
         const AstTypeName* retAst = f.hasReturnType ? &f.returnType : nullptr;
         if (!tryInferGenericArgs(f.typeParams, nullptr, INVALID_TYPE_ID, f.params, inferArgTypes, retAst, expectedType, explicitArgs, inferred)) {
-            if (cands.size() == 1) {
-                bool replayedArgErr = false;
-                for (size_t ai = 0; ai < argViews.size(); ++ai) {
-                    if (preArgHadErr[ai] && argViews[ai].value) {
-                        (void)checkExpr(*argViews[ai].value, INVALID_TYPE_ID, false);
-                        replayedArgErr = true;
+            if (explicitArgs.empty() && varargIdx < 0) {
+                std::unordered_set<std::string> pset;
+                for (const auto& tp : f.typeParams) {
+                    pset.insert(tp.name);
+                }
+                std::unordered_map<std::string, TypeId> partial;
+                for (size_t pi = 0; pi < f.params.size() && pi < inferArgTypes.size(); ++pi) {
+                    if (m_types.isValid(inferArgTypes[pi])) {
+                        unifyTypeName(f.params[pi].type, inferArgTypes[pi], pset, partial);
                     }
                 }
-                if (!replayedArgErr) {
-                    diagError(m_currentFile, expr.loc, "cannot infer type arguments for generic function '" + name + "'; specify them explicitly");
+                if (retAst != nullptr && m_types.isValid(expectedType)) {
+                    unifyTypeName(*retAst, expectedType, pset, partial);
                 }
-                auto err = std::make_unique<HirExpr>();
-                err->loc = expr.loc;
-                err->type = m_types.invalidType();
-                return err;
+                for (size_t ai = 0; ai < argViews.size(); ++ai) {
+                    size_t pi = argViews[ai].name.empty() ? ai : f.params.size();
+                    if (!argViews[ai].name.empty()) {
+                        for (size_t j = 0; j < f.params.size(); ++j) {
+                            if (f.params[j].name == argViews[ai].name) {
+                                pi = j;
+                                break;
+                            }
+                        }
+                    }
+                    if (pi < f.params.size() && argViews[ai].value && argViews[ai].value->kind == AstExpr::Kind::Lambda && f.params[pi].type.isFuncType) {
+                        GenericTypeArgScope pscope{partial};
+                        m_typeParamStack.push_back(pscope);
+                        std::vector<TypeId> lamExpParams;
+                        bool isRecvLam = f.params[pi].type.isReceiverFuncType && f.params[pi].type.receiverType != nullptr;
+                        bool paramsOk = true;
+                        if (isRecvLam) {
+                            size_t se = m_diag.items().size();
+                            TypeId rt = resolveTypeName(*f.params[pi].type.receiverType, tmpl.sourceFile);
+                            if (m_diag.items().size() != se || !m_types.isValid(rt)) {
+                                m_diag.truncate(se);
+                                paramsOk = false;
+                            } else {
+                                lamExpParams.push_back(rt);
+                            }
+                        }
+                        for (const auto& fp : f.params[pi].type.funcParamTypes) {
+                            size_t se = m_diag.items().size();
+                            TypeId pt = resolveTypeName(fp, tmpl.sourceFile);
+                            if (m_diag.items().size() != se || !m_types.isValid(pt)) {
+                                m_diag.truncate(se);
+                                paramsOk = false;
+                                break;
+                            }
+                            lamExpParams.push_back(pt);
+                        }
+                        m_typeParamStack.pop_back();
+                        if (paramsOk) {
+                            size_t se = m_diag.items().size();
+                            auto lamHir = checkLambdaExpr(*argViews[ai].value, INVALID_TYPE_ID, argViews[ai].implicitLabel, f.isInline, f.params[pi].isCrossinline, &lamExpParams, isRecvLam);
+                            if (m_diag.items().size() == se && m_types.isValid(lamHir->type)) {
+                                inferArgTypes[pi] = lamHir->type;
+                            } else if (cands.size() == 1 && m_diag.items().size() > se) {
+                                // 单候选泛型函数的 Lambda 参数形参已全确定，保留其真实诊断以免被泛化为“无法推导类型参数”
+                                auto err = std::make_unique<HirExpr>();
+                                err->loc = expr.loc;
+                                err->type = m_types.invalidType();
+                                return err;
+                            } else {
+                                m_diag.truncate(se);
+                            }
+                        }
+                    }
+                }
             }
-            continue;
+            if (!tryInferGenericArgs(f.typeParams, nullptr, INVALID_TYPE_ID, f.params, inferArgTypes, retAst, expectedType, explicitArgs, inferred)) {
+                if (cands.size() == 1) {
+                    bool replayedArgErr = false;
+                    for (size_t ai = 0; ai < argViews.size(); ++ai) {
+                        if (preArgHadErr[ai] && argViews[ai].value) {
+                            (void)checkExpr(*argViews[ai].value, INVALID_TYPE_ID, false);
+                            replayedArgErr = true;
+                        }
+                    }
+                    if (!replayedArgErr) {
+                        diagError(m_currentFile, expr.loc, "cannot infer type arguments for generic function '" + name + "'; specify them explicitly");
+                    }
+                    auto err = std::make_unique<HirExpr>();
+                    err->loc = expr.loc;
+                    err->type = m_types.invalidType();
+                    return err;
+                }
+                continue;
+            }
         }
         bool usedSharing = false;
         TypeId logicalRet = INVALID_TYPE_ID;
@@ -1650,7 +2165,8 @@ std::unique_ptr<HirExpr> TypeChecker::tryResolveGenericFuncCall(const AstExpr& e
                 logicalParams[static_cast<size_t>(varargIdx)] = listT;
             }
         }
-        const auto& sig = m_funcSigs[fid];
+        // 值拷贝 FuncSig，防止后续闭包适配器构建或类型转换扩容 m_funcSigs 导致引用悬空
+        FuncSig sig = m_funcSigs[fid];
         FuncSig callSigCopy = sig;
         if (varargIdx >= 0) {
             callSigCopy.varargParamIndex = varargIdx;
@@ -1950,8 +2466,9 @@ std::unique_ptr<HirExpr> TypeChecker::tryResolveGenericExtCall(const AstExpr& ex
         return nullptr;
     }
     checkPublicInlineAccess(m_funcSigs[fid].visibility, m_funcSigs[fid].isPublishedApi, m_funcSigs[fid].name, expr.loc);
-    const auto& sig = m_funcSigs[fid];
-    if (sig.isMutating) {
+    // 拷贝 FuncSig 避免 checkAndOrderCallArgs 内嵌检查 Lambda 触发 m_funcSigs 扩容使引用悬空
+    FuncSig sigCopy = m_funcSigs[fid];
+    if (sigCopy.isMutating) {
         auto out = std::make_unique<HirExpr>();
         out->kind = HirExpr::Kind::MethodCall;
         out->loc = expr.loc;
@@ -1962,20 +2479,20 @@ std::unique_ptr<HirExpr> TypeChecker::tryResolveGenericExtCall(const AstExpr& ex
             diagError(m_currentFile, expr.loc, "cannot call 'mutating fun " + mName + "' on immutable or temporary value (" + errReason + ")");
         }
         out->object = std::move(recv);
-        out->type = sig.returnType;
-        out->callArgs = checkAndOrderCallArgs(argViews, logicalParams, sig.paramNames, sig.paramDefaults, 1u, nullptr, &sig);
+        out->type = sigCopy.returnType;
+        out->callArgs = checkAndOrderCallArgs(argViews, logicalParams, sigCopy.paramNames, sigCopy.paramDefaults, 1u, nullptr, &sigCopy);
         if (usedSharing && m_types.isValid(logicalRet) && logicalRet != out->type) {
             return wrapUncheckedRefCastIfNeeded(std::move(out), logicalRet);
         }
         return out;
     }
-    auto ordered = checkAndOrderCallArgs(argViews, logicalParams, sig.paramNames, sig.paramDefaults, 1u, nullptr, &sig);
+    auto ordered = checkAndOrderCallArgs(argViews, logicalParams, sigCopy.paramNames, sigCopy.paramDefaults, 1u, nullptr, &sigCopy);
     auto out = std::make_unique<HirExpr>();
     out->kind = HirExpr::Kind::Call;
     out->loc = expr.loc;
     out->symbolId = fid;
-    out->type = sig.returnType;
-    out->callArgs.push_back(HirCallArgInit{0u, coerceExprToType(std::move(recv), sig.paramTypes[0], expr.loc, nullptr)});
+    out->type = sigCopy.returnType;
+    out->callArgs.push_back(HirCallArgInit{0u, coerceExprToType(std::move(recv), sigCopy.paramTypes[0], expr.loc, nullptr)});
     for (auto& a : ordered) {
         out->callArgs.push_back(std::move(a));
     }
@@ -1983,6 +2500,647 @@ std::unique_ptr<HirExpr> TypeChecker::tryResolveGenericExtCall(const AstExpr& ex
         return wrapUncheckedRefCastIfNeeded(std::move(out), logicalRet);
     }
     return out;
+}
+
+bool TypeChecker::isStdFfiMemScopeType(TypeId tid) const {
+    if (!m_types.isValid(tid)) {
+        return false;
+    }
+    TypeId base = m_types.canonicalOf(m_types.unwrapNullable(tid));
+    auto sit = m_structs.find(base);
+    if (sit == m_structs.end()) {
+        return false;
+    }
+    const TypeInfo& ti = m_types.get(base);
+    return sit->second.ownerModule == "std" && sit->second.ownerNamespace == "std.ffi" && (ti.name == "MemScope" || ti.name == "std.ffi.MemScope");
+}
+
+bool TypeChecker::checkMemScopePinArgType(TypeId elemOrValType, const std::string& methodName, const SourceLoc& loc) {
+    if (!m_types.isValid(elemOrValType) || !isExternalCompatibleValueType(elemOrValType, true)) {
+        std::string got = m_types.isValid(elemOrValType) ? m_types.nameOf(elemOrValType) : "<unknown>";
+        diagError(m_currentFile, loc, "std.ffi.MemScope." + methodName + " requires an external-compatible value type, got '" + got + "'");
+        return false;
+    }
+    return true;
+}
+
+void TypeChecker::checkMemberOrCtorVisibility(const StructMeta& meta, const FuncSig& sig, const std::string& label, const SourceLoc& loc) {
+    if (sig.visibility == AstVisibility::Private) {
+        bool sameType = isSameOrNestedTypeAccess(meta.typeId);
+        const FileScope* curFs = currentFileScope();
+        // private top-level/nested class 的主构造器继承类本身的文件级可见性，同文件内允许构造
+        bool sameFilePrimaryCtor = (sig.isCtor && sig.id == meta.primaryCtorFuncId && meta.visibility == AstVisibility::Private && curFs != nullptr && curFs->fileId == meta.ownerFileId);
+        if (!sameType && !sameFilePrimaryCtor) {
+            diagError(m_currentFile, loc, "cannot access private " + label);
+        }
+    } else if (sig.visibility == AstVisibility::Internal && meta.isDep) {
+        const FileScope* curFs = currentFileScope();
+        if (curFs != nullptr && !meta.ownerModule.empty() && meta.ownerModule != curFs->moduleName) {
+            diagError(m_currentFile, loc, "cannot access internal " + label + " from another module");
+        }
+    }
+    checkPublicInlineAccess(sig.visibility, sig.isPublishedApi, label, loc);
+}
+
+std::unique_ptr<HirExpr> TypeChecker::tryResolveGenericMethodCall(const AstExpr& expr, TypeId recvType, std::unique_ptr<HirExpr>& recv, const std::string& mName, const std::vector<AstCallArgView>& argViews, const AstExpr* rawRecvAst,
+                                                                  TypeId expectedType, const EnclosingThisCtx* implicitThisCtx) {
+    if (!recv || !m_types.isValid(recvType)) {
+        return nullptr;
+    }
+    auto sit = m_structs.find(recvType);
+    if (sit == m_structs.end()) {
+        return nullptr;
+    }
+    const auto& meta = sit->second;
+    auto git = meta.genericMethods.find(mName);
+    if (git == meta.genericMethods.end() || git->second.empty()) {
+        return nullptr;
+    }
+
+    std::vector<TypeId> explicitArgs;
+    for (const auto& ta : expr.callTypeArgs) {
+        TypeId tid = resolveTypeName(ta, m_currentFile);
+        if (!m_types.isValid(tid)) {
+            auto err = std::make_unique<HirExpr>();
+            err->loc = expr.loc;
+            err->type = m_types.invalidType();
+            return err;
+        }
+        explicitArgs.push_back(tid);
+    }
+
+    std::vector<TypeId> preArgTypes(argViews.size(), INVALID_TYPE_ID);
+    for (size_t i = 0; i < argViews.size(); ++i) {
+        if (argViews[i].value && argViews[i].value->kind != AstExpr::Kind::Lambda && argViews[i].value->kind != AstExpr::Kind::FuncRef && argViews[i].value->kind != AstExpr::Kind::NullLit) {
+            size_t savedErrs = m_diag.items().size();
+            auto h = checkExpr(*argViews[i].value, INVALID_TYPE_ID, false);
+            if (m_diag.items().size() == savedErrs && m_types.isValid(h->type)) {
+                preArgTypes[i] = h->type;
+            } else {
+                m_diag.truncate(savedErrs);
+            }
+        }
+    }
+
+    size_t bestTi = git->second.size();
+    int bestScore = -1000000;
+    std::vector<TypeId> bestInferred;
+    size_t fallbackTi = git->second.size();
+    std::vector<TypeId> fallbackInferred;
+
+    for (size_t ti = 0; ti < git->second.size(); ++ti) {
+        const auto& tmpl = git->second[ti];
+        if (tmpl.astDecl == nullptr) {
+            continue;
+        }
+        const auto& f = *tmpl.astDecl;
+        if (argViews.size() > f.params.size()) {
+            continue;
+        }
+        std::vector<TypeId> candPreArgs = preArgTypes;
+        std::vector<TypeId> inferred;
+        const AstTypeName* retAst = f.hasReturnType ? &f.returnType : nullptr;
+
+        GenericTypeArgScope outerScope;
+        for (const auto& [k, v] : meta.typeParamBindings) {
+            outerScope.bindings[k] = v;
+        }
+        m_typeParamStack.push_back(std::move(outerScope));
+        bool inferredOk = tryInferGenericArgs(f.typeParams, nullptr, INVALID_TYPE_ID, f.params, candPreArgs, retAst, expectedType, explicitArgs, inferred);
+        if (!inferredOk) {
+            std::unordered_set<std::string> pset;
+            for (const auto& tp : f.typeParams) {
+                pset.insert(tp.name);
+            }
+            std::unordered_map<std::string, TypeId> partial;
+            for (size_t ai = 0; ai < f.params.size() && ai < candPreArgs.size(); ++ai) {
+                if (m_types.isValid(candPreArgs[ai])) {
+                    unifyTypeName(f.params[ai].type, candPreArgs[ai], pset, partial);
+                }
+            }
+            for (size_t ai = 0; ai < f.params.size() && ai < argViews.size(); ++ai) {
+                if (argViews[ai].value && argViews[ai].value->kind == AstExpr::Kind::Lambda && f.params[ai].type.isFuncType) {
+                    GenericTypeArgScope pscope{partial};
+                    m_typeParamStack.push_back(pscope);
+                    std::vector<TypeId> lamExpParams;
+                    bool isRecvLam = f.params[ai].type.isReceiverFuncType && f.params[ai].type.receiverType != nullptr;
+                    bool paramsOk = true;
+                    if (isRecvLam) {
+                        size_t se = m_diag.items().size();
+                        TypeId rt = resolveTypeName(*f.params[ai].type.receiverType, tmpl.sourceFile);
+                        if (m_diag.items().size() != se || !m_types.isValid(rt)) {
+                            m_diag.truncate(se);
+                            paramsOk = false;
+                        } else {
+                            lamExpParams.push_back(rt);
+                        }
+                    }
+                    for (const auto& fp : f.params[ai].type.funcParamTypes) {
+                        size_t se = m_diag.items().size();
+                        TypeId pt = resolveTypeName(fp, tmpl.sourceFile);
+                        if (m_diag.items().size() != se || !m_types.isValid(pt)) {
+                            m_diag.truncate(se);
+                            paramsOk = false;
+                            break;
+                        }
+                        lamExpParams.push_back(pt);
+                    }
+                    m_typeParamStack.pop_back();
+                    if (paramsOk) {
+                        size_t se = m_diag.items().size();
+                        auto lamHir = checkLambdaExpr(*argViews[ai].value, INVALID_TYPE_ID, argViews[ai].implicitLabel, f.isInline, f.params[ai].isCrossinline, &lamExpParams, isRecvLam);
+                        if (m_diag.items().size() == se && m_types.isValid(lamHir->type)) {
+                            candPreArgs[ai] = lamHir->type;
+                        } else {
+                            m_diag.truncate(se);
+                        }
+                    }
+                }
+            }
+            inferredOk = tryInferGenericArgs(f.typeParams, nullptr, INVALID_TYPE_ID, f.params, candPreArgs, retAst, expectedType, explicitArgs, inferred);
+        }
+        if (!inferredOk) {
+            m_typeParamStack.pop_back();
+            continue;
+        }
+
+        GenericTypeArgScope probeScope;
+        for (const auto& [k, v] : meta.typeParamBindings) {
+            probeScope.bindings[k] = v;
+        }
+        for (size_t k = 0; k < f.typeParams.size() && k < inferred.size(); ++k) {
+            probeScope.bindings[f.typeParams[k].name] = inferred[k];
+        }
+        m_typeParamStack.push_back(std::move(probeScope));
+        size_t probeDiagSaved = m_diag.items().size();
+        std::vector<TypeId> candParams(f.params.size(), INVALID_TYPE_ID);
+        bool typesResolved = true;
+        for (size_t pi = 0; pi < f.params.size(); ++pi) {
+            candParams[pi] = resolveTypeName(f.params[pi].type, tmpl.sourceFile);
+            if (m_diag.items().size() != probeDiagSaved || !m_types.isValid(candParams[pi])) {
+                typesResolved = false;
+                break;
+            }
+        }
+        m_diag.truncate(probeDiagSaved);
+        m_typeParamStack.pop_back();
+        m_typeParamStack.pop_back();
+        if (!typesResolved) {
+            continue;
+        }
+        if (fallbackTi == git->second.size()) {
+            fallbackTi = ti;
+            fallbackInferred = inferred;
+        }
+
+        int score = 20;
+        std::vector<bool> bound(f.params.size(), false);
+        bool argsOk = true;
+        bool sawNamed = false;
+        for (size_t ai = 0; ai < argViews.size(); ++ai) {
+            size_t pi = f.params.size();
+            if (argViews[ai].name.empty()) {
+                if (sawNamed) {
+                    argsOk = false;
+                    break;
+                }
+                pi = ai;
+            } else {
+                sawNamed = true;
+                for (size_t j = 0; j < f.params.size(); ++j) {
+                    if (f.params[j].name == argViews[ai].name) {
+                        pi = j;
+                        break;
+                    }
+                }
+            }
+            if (pi >= f.params.size() || bound[pi]) {
+                argsOk = false;
+                break;
+            }
+            bound[pi] = true;
+            const AstExpr* av = argViews[ai].value;
+            if (av == nullptr) {
+                argsOk = false;
+                break;
+            }
+            if (av->kind == AstExpr::Kind::IntLit || av->kind == AstExpr::Kind::FloatLit) {
+                uint64_t bits = 0;
+                std::string err;
+                if (!checkLiteralFitsType(*av, candParams[pi], bits, err)) {
+                    argsOk = false;
+                    break;
+                }
+                score += scoreLiteralSpecificity(*av, candParams[pi]);
+            } else if (av->kind == AstExpr::Kind::Lambda || av->kind == AstExpr::Kind::FuncRef) {
+                int lfScore = 0;
+                if (!canMatchLambdaOrFuncRef(*av, candParams[pi], lfScore)) {
+                    argsOk = false;
+                    break;
+                }
+                score += lfScore;
+            } else if (av->kind == AstExpr::Kind::NullLit) {
+                if (!m_types.isNullable(candParams[pi])) {
+                    argsOk = false;
+                    break;
+                }
+                score += 10;
+            } else if (m_types.isValid(candPreArgs[ai])) {
+                if (!m_types.isSubtype(candPreArgs[ai], candParams[pi])) {
+                    argsOk = false;
+                    break;
+                }
+                if (candPreArgs[ai] == candParams[pi]) {
+                    score += 20;
+                } else if (candParams[pi] == m_types.anyRefType()) {
+                    score += 6;
+                } else {
+                    score += 12;
+                }
+            }
+        }
+        int defaultsUsed = 0;
+        for (size_t pi = 0; pi < f.params.size() && argsOk; ++pi) {
+            if (!bound[pi]) {
+                if (f.params[pi].defaultValue == nullptr) {
+                    argsOk = false;
+                } else {
+                    ++defaultsUsed;
+                }
+            }
+        }
+        if (!argsOk) {
+            continue;
+        }
+        score -= defaultsUsed;
+        if (bestTi == git->second.size() || score > bestScore) {
+            bestTi = ti;
+            bestScore = score;
+            bestInferred = std::move(inferred);
+        }
+    }
+
+    size_t chosenTi = (bestTi < git->second.size()) ? bestTi : fallbackTi;
+    if (chosenTi >= git->second.size()) {
+        return nullptr;
+    }
+    const auto& tmpl = git->second[chosenTi];
+    std::vector<TypeId> chosenInferred = (bestTi < git->second.size()) ? std::move(bestInferred) : std::move(fallbackInferred);
+    if (isStdFfiMemScopeType(recvType) && (mName == "pin" || mName == "pinValue") && !chosenInferred.empty()) {
+        if (!checkMemScopePinArgType(chosenInferred[0], mName, expr.loc)) {
+            auto err = std::make_unique<HirExpr>();
+            err->loc = expr.loc;
+            err->type = m_types.invalidType();
+            return err;
+        }
+    }
+
+    bool usedSharing = false;
+    TypeId logicalRet = INVALID_TYPE_ID;
+    std::vector<TypeId> logicalParams;
+    uint32_t fid = instantiateGenericFunc(tmpl, chosenTi, chosenInferred, expr.loc, usedSharing, logicalRet, logicalParams);
+    if (fid == INVALID_LIR_ID) {
+        auto err = std::make_unique<HirExpr>();
+        err->loc = expr.loc;
+        err->type = m_types.invalidType();
+        return err;
+    }
+
+    if (!m_funcChecked[fid] && m_funcSigs[fid].astDecl != nullptr) {
+        bool savedInGen = m_inGenericInstantiation;
+        m_inGenericInstantiation = true;
+        checkFunction(fid, *m_hirMod);
+        m_inGenericInstantiation = savedInGen;
+    }
+    // 拷贝 FuncSig 防止 checkAndOrderCallArgs 过程中 m_funcSigs 扩容引起引用悬空
+    FuncSig sigCopy = m_funcSigs[fid];
+    checkMemberOrCtorVisibility(meta, sigCopy, "method '" + mName + "' on type '" + m_types.nameOf(recvType) + "'", expr.loc);
+
+    auto out = std::make_unique<HirExpr>();
+    out->kind = HirExpr::Kind::MethodCall;
+    out->loc = expr.loc;
+    out->symbolId = fid;
+    out->isMutatingCall = sigCopy.isMutating;
+    if (sigCopy.isMutating) {
+        if (implicitThisCtx != nullptr) {
+            bool crossed = hasCrossedBarrierForScope(implicitThisCtx->scopeIdx);
+            if (!implicitThisCtx->isClass && (implicitThisCtx->isMutating || implicitThisCtx->isCtorOrInit) && crossed) {
+                diagError(m_currentFile, expr.loc, "cannot capture 'this' of a mutating struct method or initializer in a closure or local declaration");
+            }
+            if (!implicitThisCtx->isClass && ((!implicitThisCtx->isMutating && !implicitThisCtx->isCtorOrInit) || crossed)) {
+                diagError(m_currentFile, expr.loc, "cannot call 'mutating fun " + mName + "' from non-mutating method or captured closure");
+            }
+            out->mutatingLValue.rootKind = (!implicitThisCtx->isParam) ? HirLValue::RootKind::Local : HirLValue::RootKind::This;
+            out->mutatingLValue.rootId = (!implicitThisCtx->isParam) ? implicitThisCtx->localId : 0u;
+            out->mutatingLValue.rootType = implicitThisCtx->structType;
+        } else {
+            std::string errReason;
+            if (!rawRecvAst || !checkLValue(*rawRecvAst, out->mutatingLValue, true, errReason)) {
+                diagError(m_currentFile, expr.loc, "cannot call 'mutating fun " + mName + "' on immutable or temporary value (" + errReason + ")");
+            } else if (out->mutatingLValue.rootKind == HirLValue::RootKind::Local) {
+                m_state.smartCasts.invalidateRoot(SmartCastKey::RootKind::Local, out->mutatingLValue.rootId);
+            } else if (out->mutatingLValue.rootKind == HirLValue::RootKind::This) {
+                m_state.smartCasts.invalidateRoot(SmartCastKey::RootKind::This, 0u);
+            }
+        }
+    }
+    out->object = std::move(recv);
+    out->type = sigCopy.returnType;
+    out->callArgs = checkAndOrderCallArgs(argViews, logicalParams, sigCopy.paramNames, sigCopy.paramDefaults, 1u, nullptr, &sigCopy);
+    if (usedSharing && m_types.isValid(logicalRet) && logicalRet != out->type) {
+        return wrapUncheckedRefCastIfNeeded(std::move(out), logicalRet);
+    }
+    return out;
+}
+
+std::unique_ptr<HirExpr> TypeChecker::resolveGenericMethodRefExpr(const AstExpr& expr, TypeId recvType, std::unique_ptr<HirExpr>* recvHirPtr, const StructMeta& meta, const std::string& mName, bool isUnbound,
+                                                                  const std::vector<TypeId>& expParams, TypeId expRet, bool hasFnExp, TypeId expectedType) {
+    auto git = meta.genericMethods.find(mName);
+    if (git == meta.genericMethods.end() || git->second.empty()) {
+        return nullptr;
+    }
+    auto errOut = [&]() {
+        auto err = std::make_unique<HirExpr>();
+        err->loc = expr.loc;
+        err->type = m_types.invalidType();
+        return err;
+    };
+    if (!hasFnExp) {
+        if (isStdFfiMemScopeType(recvType) && (mName == "pin" || mName == "pinValue")) {
+            diagError(m_currentFile, expr.loc, "cannot create reference to 'std.ffi.MemScope." + mName + "' without an explicit external-compatible function type");
+        } else {
+            diagError(m_currentFile, expr.loc, "cannot infer type arguments for generic method reference '" + mName + "'; provide an explicit function type");
+        }
+        return errOut();
+    }
+
+    std::vector<TypeId> methodExpParams;
+    if (isUnbound && !meta.isSingleton) {
+        if (expParams.empty() || expParams[0] != recvType) {
+            diagError(m_currentFile, expr.loc, "no matching overload for method reference '" + m_types.nameOf(recvType) + "::" + mName + "'");
+            return errOut();
+        }
+        methodExpParams.assign(expParams.begin() + 1, expParams.end());
+    } else {
+        methodExpParams = expParams;
+    }
+
+    struct MatchCand {
+        size_t ti = 0;
+        int score = 0;
+        std::vector<TypeId> inferred;
+    };
+    std::vector<MatchCand> matches;
+    for (size_t ti = 0; ti < git->second.size(); ++ti) {
+        const auto& tmpl = git->second[ti];
+        if (tmpl.astDecl == nullptr) {
+            continue;
+        }
+        const auto& f = *tmpl.astDecl;
+        if (f.params.size() != methodExpParams.size()) {
+            continue;
+        }
+        GenericTypeArgScope outerScope;
+        for (const auto& [k, v] : meta.typeParamBindings) {
+            outerScope.bindings[k] = v;
+        }
+        m_typeParamStack.push_back(std::move(outerScope));
+        std::vector<TypeId> inferred;
+        const AstTypeName* retAst = f.hasReturnType ? &f.returnType : nullptr;
+        bool ok = tryInferGenericArgs(f.typeParams, nullptr, INVALID_TYPE_ID, f.params, methodExpParams, retAst, expRet, {}, inferred);
+        if (!ok) {
+            m_typeParamStack.pop_back();
+            continue;
+        }
+        GenericTypeArgScope probeScope;
+        for (const auto& [k, v] : meta.typeParamBindings) {
+            probeScope.bindings[k] = v;
+        }
+        for (size_t k = 0; k < f.typeParams.size() && k < inferred.size(); ++k) {
+            probeScope.bindings[f.typeParams[k].name] = inferred[k];
+        }
+        m_typeParamStack.push_back(std::move(probeScope));
+        size_t probeDiag = m_diag.items().size();
+        std::vector<TypeId> candParams(f.params.size(), INVALID_TYPE_ID);
+        bool resolved = true;
+        for (size_t pi = 0; pi < f.params.size(); ++pi) {
+            candParams[pi] = resolveTypeName(f.params[pi].type, tmpl.sourceFile);
+            if (m_diag.items().size() != probeDiag || !m_types.isValid(candParams[pi])) {
+                resolved = false;
+                break;
+            }
+        }
+        TypeId candRet = INVALID_TYPE_ID;
+        if (resolved) {
+            candRet = f.hasReturnType ? resolveTypeName(f.returnType, tmpl.sourceFile) : (!f.isExprBody ? m_types.unitType() : expRet);
+            if (m_diag.items().size() != probeDiag) {
+                resolved = false;
+            }
+        }
+        m_diag.truncate(probeDiag);
+        m_typeParamStack.pop_back();
+        m_typeParamStack.pop_back();
+        if (!resolved) {
+            continue;
+        }
+
+        bool paramsMatch = true;
+        int score = 0;
+        for (size_t pi = 0; pi < candParams.size(); ++pi) {
+            if (methodExpParams[pi] == candParams[pi]) {
+                score += 20;
+            } else if (m_types.isSubtype(methodExpParams[pi], candParams[pi])) {
+                score += 10;
+            } else {
+                paramsMatch = false;
+                break;
+            }
+        }
+        if (!paramsMatch) {
+            continue;
+        }
+        if (m_types.isValid(expRet) && m_types.isValid(candRet)) {
+            if (expRet == m_types.unitType()) {
+                if (candRet != m_types.unitType() && candRet != m_types.nothingType()) {
+                    continue;
+                }
+            } else if (candRet != expRet && !m_types.isSubtype(candRet, expRet)) {
+                continue;
+            }
+        }
+        matches.push_back(MatchCand{ti, score, std::move(inferred)});
+    }
+    if (matches.empty()) {
+        diagError(m_currentFile, expr.loc, "no matching overload for method reference '" + mName + "'");
+        return errOut();
+    }
+    int maxScore = matches[0].score;
+    for (const auto& m : matches) {
+        if (m.score > maxScore) {
+            maxScore = m.score;
+        }
+    }
+    std::vector<MatchCand> best;
+    for (auto& m : matches) {
+        if (m.score == maxScore) {
+            best.push_back(std::move(m));
+        }
+    }
+    if (best.size() > 1) {
+        diagError(m_currentFile, expr.loc, "overload resolution ambiguity for method reference '" + mName + "'");
+        return errOut();
+    }
+    const auto& chosen = best[0];
+    if (isStdFfiMemScopeType(recvType) && (mName == "pin" || mName == "pinValue") && !chosen.inferred.empty()) {
+        if (!checkMemScopePinArgType(chosen.inferred[0], mName, expr.loc)) {
+            return errOut();
+        }
+    }
+
+    const auto& tmpl = git->second[chosen.ti];
+    bool usedSharing = false;
+    TypeId logicalRet = INVALID_TYPE_ID;
+    std::vector<TypeId> logicalParams;
+    uint32_t fid = instantiateGenericFunc(tmpl, chosen.ti, chosen.inferred, expr.loc, usedSharing, logicalRet, logicalParams);
+    if (fid == INVALID_LIR_ID) {
+        return errOut();
+    }
+    if (!m_funcChecked[fid] && m_funcSigs[fid].astDecl != nullptr) {
+        bool savedInGen = m_inGenericInstantiation;
+        m_inGenericInstantiation = true;
+        checkFunction(fid, *m_hirMod);
+        m_inGenericInstantiation = savedInGen;
+    }
+    // 值拷贝 FuncSig，防止后续闭包适配器构建或类型转换扩容 m_funcSigs 导致引用悬空
+    FuncSig sig = m_funcSigs[fid];
+    checkMemberOrCtorVisibility(meta, sig, "method '" + mName + "' on type '" + m_types.nameOf(recvType) + "'", expr.loc);
+    if (sig.isMutating) {
+        diagError(m_currentFile, expr.loc, "cannot create function reference to 'mutating fun " + mName + "'");
+        return errOut();
+    }
+
+    auto makeFnAdapter = [&](const std::vector<TypeId>& userParams, const std::vector<std::string>& userParamNames, TypeId retType, TypeId envClsId, std::vector<std::unique_ptr<HirExpr>> envInits,
+                             auto&& buildCallNode) -> std::unique_ptr<HirExpr> {
+        auto fn = std::make_unique<HirFunction>();
+        fn->id = 0u;
+        fn->loc = expr.loc;
+        fn->sourceFile = m_currentFile;
+        uint32_t lamNum = m_nextLambdaId++;
+        fn->name = "__fref_" + std::to_string(lamNum);
+        fn->isExprBody = true;
+        fn->isClosureEntry = true;
+        fn->returnType = retType;
+        fn->localCount = static_cast<uint32_t>(1u + userParams.size());
+        fn->params.push_back(HirParam{0u, expr.loc, "__env", m_types.isValid(envClsId) ? envClsId : m_types.anyRefType()});
+        for (size_t pi = 0; pi < userParams.size(); ++pi) {
+            std::string pn = (pi < userParamNames.size() && !userParamNames[pi].empty()) ? userParamNames[pi] : ("p" + std::to_string(pi));
+            fn->params.push_back(HirParam{static_cast<uint32_t>(1u + pi), expr.loc, std::move(pn), userParams[pi]});
+        }
+        fn->body = buildCallNode(m_types.isValid(envClsId) ? envClsId : m_types.anyRefType());
+
+        auto out = std::make_unique<HirExpr>();
+        out->kind = HirExpr::Kind::ClosureCreate;
+        out->loc = expr.loc;
+        out->type = m_types.internFunction(userParams, retType);
+        out->closureFunc = std::move(fn);
+        out->closureEnvType = envClsId;
+        out->closureCaptureExprs = std::move(envInits);
+        if (m_types.isValid(expectedType) && m_types.isNullable(expectedType) && out->type != expectedType && m_types.isSubtype(out->type, expectedType)) {
+            out = coerceExprToType(std::move(out), expectedType, expr.loc, nullptr);
+        }
+        return out;
+    };
+
+    if (isUnbound) {
+        std::vector<TypeId> up;
+        std::vector<std::string> upn;
+        if (!meta.isSingleton) {
+            up.push_back(recvType);
+            upn.push_back("self");
+        }
+        up.insert(up.end(), methodExpParams.begin(), methodExpParams.end());
+        upn.insert(upn.end(), sig.paramNames.begin() + 1, sig.paramNames.end());
+        TypeId retT = m_types.isValid(logicalRet) ? logicalRet : sig.returnType;
+        return makeFnAdapter(up, upn, retT, INVALID_TYPE_ID, {}, [&](TypeId) {
+            std::unique_ptr<HirExpr> rExpr;
+            if (meta.isSingleton) {
+                auto sing = std::make_unique<HirExpr>();
+                sing->kind = HirExpr::Kind::GetSingleton;
+                sing->loc = expr.loc;
+                sing->symbolId = meta.singletonId;
+                sing->type = recvType;
+                rExpr = std::move(sing);
+            } else {
+                auto rRef = std::make_unique<HirExpr>();
+                rRef->kind = HirExpr::Kind::ParamRef;
+                rRef->loc = expr.loc;
+                rRef->symbolId = 1u;
+                rRef->type = recvType;
+                rExpr = std::move(rRef);
+            }
+            auto call = std::make_unique<HirExpr>();
+            call->kind = HirExpr::Kind::MethodCall;
+            call->loc = expr.loc;
+            call->symbolId = sig.id;
+            call->type = sig.returnType;
+            call->object = std::move(rExpr);
+            size_t argBaseParamIdx = meta.isSingleton ? 1u : 2u;
+            for (size_t pi = 1; pi < sig.paramTypes.size(); ++pi) {
+                auto pRef = std::make_unique<HirExpr>();
+                pRef->kind = HirExpr::Kind::ParamRef;
+                pRef->loc = expr.loc;
+                pRef->symbolId = static_cast<uint32_t>(argBaseParamIdx + (pi - 1));
+                pRef->type = methodExpParams[pi - 1];
+                call->callArgs.push_back(HirCallArgInit{static_cast<uint32_t>(pi), coerceExprToType(std::move(pRef), sig.paramTypes[pi], expr.loc, nullptr)});
+            }
+            if (usedSharing && m_types.isValid(logicalRet) && logicalRet != sig.returnType) {
+                return wrapUncheckedRefCastIfNeeded(std::move(call), logicalRet);
+            }
+            return call;
+        });
+    }
+
+    uint32_t envNum = m_nextLambdaId++;
+    TypeId envClsId = m_types.reserveClass("$Env_fref_" + std::to_string(envNum), "__Env_fref_" + std::to_string(envNum), false, false, false, false, true);
+    m_types.finalizeClassLayout(envClsId, {StructFieldInfo{"__recv", recvType, 0u, 0u, true, false}});
+    m_types.refreshCompositeLayouts();
+    std::vector<std::unique_ptr<HirExpr>> envInits;
+    if (recvHirPtr != nullptr) {
+        envInits.push_back(std::move(*recvHirPtr));
+    }
+    std::vector<std::string> upn(sig.paramNames.begin() + 1, sig.paramNames.end());
+    TypeId retT = m_types.isValid(logicalRet) ? logicalRet : sig.returnType;
+    return makeFnAdapter(methodExpParams, upn, retT, envClsId, std::move(envInits), [&](TypeId envParamType) {
+        auto envRef = std::make_unique<HirExpr>();
+        envRef->kind = HirExpr::Kind::ParamRef;
+        envRef->loc = expr.loc;
+        envRef->symbolId = 0u;
+        envRef->type = envParamType;
+        auto recvGet = std::make_unique<HirExpr>();
+        recvGet->kind = HirExpr::Kind::ClassFieldAccess;
+        recvGet->loc = expr.loc;
+        recvGet->object = std::move(envRef);
+        recvGet->fieldIndex = 0u;
+        recvGet->type = recvType;
+        auto call = std::make_unique<HirExpr>();
+        call->kind = HirExpr::Kind::MethodCall;
+        call->loc = expr.loc;
+        call->symbolId = sig.id;
+        call->type = sig.returnType;
+        call->object = std::move(recvGet);
+        for (size_t pi = 1; pi < sig.paramTypes.size(); ++pi) {
+            auto pRef = std::make_unique<HirExpr>();
+            pRef->kind = HirExpr::Kind::ParamRef;
+            pRef->loc = expr.loc;
+            pRef->symbolId = static_cast<uint32_t>(1u + (pi - 1));
+            pRef->type = methodExpParams[pi - 1];
+            call->callArgs.push_back(HirCallArgInit{static_cast<uint32_t>(pi), coerceExprToType(std::move(pRef), sig.paramTypes[pi], expr.loc, nullptr)});
+        }
+        if (usedSharing && m_types.isValid(logicalRet) && logicalRet != sig.returnType) {
+            return wrapUncheckedRefCastIfNeeded(std::move(call), logicalRet);
+        }
+        return call;
+    });
 }
 
 std::unique_ptr<HirExpr> TypeChecker::tryResolveGenericTypeCtorCall(const AstExpr& expr, const std::string& typeName, const std::vector<AstCallArgView>& argViews, TypeId expectedType) {

@@ -4881,6 +4881,15 @@ std::unique_ptr<HirExpr> TypeChecker::checkFuncRefExpr(const AstExpr& expr, Type
                 const auto& meta = m_structs[tctx.structType];
                 auto mit = meta.methodOverloads.find(name);
                 if (mit == meta.methodOverloads.end()) {
+                    if (meta.genericMethods.count(name)) {
+                        if (isReceiverBlockedByDslMarker(ti - 1)) {
+                            diagError(m_currentFile, expr.loc, "implicit access to outer receiver '" + tctx.typeLabel + "' is forbidden by @DslMarker; use 'this@" + tctx.typeLabel + "' explicitly");
+                        }
+                        auto selfRecv = buildThisRefExpr(tctx, expr.loc);
+                        if (auto gmr = resolveGenericMethodRefExpr(expr, tctx.structType, &selfRecv, meta, name, false, expParams, expRet, hasFnExp, expectedType)) {
+                            return gmr;
+                        }
+                    }
                     continue;
                 }
                 std::vector<uint32_t> matches;
@@ -4903,6 +4912,7 @@ std::unique_ptr<HirExpr> TypeChecker::checkFuncRefExpr(const AstExpr& expr, Type
                     return errOut();
                 }
                 const auto& sig = m_funcSigs[matches[0]];
+                checkMemberOrCtorVisibility(meta, sig, "method '" + name + "' on type '" + tctx.typeLabel + "'", expr.loc);
                 if (sig.isMutating) {
                     diagError(m_currentFile, expr.loc, "cannot create function reference to 'mutating fun " + name + "'");
                     return errOut();
@@ -4977,8 +4987,11 @@ std::unique_ptr<HirExpr> TypeChecker::checkFuncRefExpr(const AstExpr& expr, Type
                 const auto& meta = m_structs[ctorTid];
                 checkTypePrivateDepLeak(ctorTid, expr.loc, m_currentFile);
                 checkPublicInlineAccess(meta.visibility, meta.isPublishedApi, m_types.nameOf(ctorTid), expr.loc);
-                if (!meta.isSingleton && meta.primaryCtorFuncId != INVALID_LIR_ID) {
-                    std::vector<uint32_t> ctorIds = {meta.primaryCtorFuncId};
+                if (!meta.isSingleton && (meta.primaryCtorFuncId != INVALID_LIR_ID || !meta.secondaryCtorFuncIds.empty())) {
+                    std::vector<uint32_t> ctorIds;
+                    if (meta.primaryCtorFuncId != INVALID_LIR_ID) {
+                        ctorIds.push_back(meta.primaryCtorFuncId);
+                    }
                     for (uint32_t sid : meta.secondaryCtorFuncIds) {
                         ctorIds.push_back(sid);
                     }
@@ -4996,6 +5009,7 @@ std::unique_ptr<HirExpr> TypeChecker::checkFuncRefExpr(const AstExpr& expr, Type
                     if (matches.size() == 1) {
                         uint32_t cid = matches[0];
                         const auto& csig = m_funcSigs[cid];
+                        checkMemberOrCtorVisibility(meta, csig, "constructor of '" + name + "'", expr.loc);
                         std::vector<TypeId> lps = csig.paramTypes;
                         if (auto lpit = meta.logicalMethodParamTypes.find(cid); lpit != meta.logicalMethodParamTypes.end()) {
                             lps = lpit->second;
@@ -5297,6 +5311,9 @@ std::unique_ptr<HirExpr> TypeChecker::checkFuncRefExpr(const AstExpr& expr, Type
         const auto& meta = m_structs[qualTypeId];
         auto mit = meta.methodOverloads.find(mName);
         if (mit == meta.methodOverloads.end()) {
+            if (auto gmr = resolveGenericMethodRefExpr(expr, qualTypeId, nullptr, meta, mName, true, expParams, expRet, hasFnExp, expectedType)) {
+                return gmr;
+            }
             diagError(m_currentFile, expr.loc, "unresolved method reference '" + qualPath + "::" + mName + "'");
             return errOut();
         }
@@ -5335,9 +5352,7 @@ std::unique_ptr<HirExpr> TypeChecker::checkFuncRefExpr(const AstExpr& expr, Type
             return errOut();
         }
         const auto& sig = m_funcSigs[matches[0]];
-        if (sig.visibility == AstVisibility::Private && !isSameOrNestedTypeAccess(qualTypeId)) {
-            diagError(m_currentFile, expr.loc, "cannot create reference to private method '" + mName + "' on type '" + qualPath + "'");
-        }
+        checkMemberOrCtorVisibility(meta, sig, "method '" + mName + "' on type '" + qualPath + "'", expr.loc);
         if (sig.isMutating) {
             diagError(m_currentFile, expr.loc, "cannot create function reference to 'mutating fun " + mName + "'");
             return errOut();
@@ -5495,9 +5510,7 @@ std::unique_ptr<HirExpr> TypeChecker::checkFuncRefExpr(const AstExpr& expr, Type
                 return errOut();
             }
             const auto& sig = m_funcSigs[matches[0]];
-            if (sig.visibility == AstVisibility::Private && !isSameOrNestedTypeAccess(recvType)) {
-                diagError(m_currentFile, expr.loc, "cannot create reference to private method '" + mName + "'");
-            }
+            checkMemberOrCtorVisibility(meta, sig, "method '" + mName + "' on type '" + m_types.nameOf(recvType) + "'", expr.loc);
             if (sig.isMutating) {
                 diagError(m_currentFile, expr.loc, "cannot create function reference to 'mutating fun " + mName + "'");
                 return errOut();
@@ -5538,6 +5551,11 @@ std::unique_ptr<HirExpr> TypeChecker::checkFuncRefExpr(const AstExpr& expr, Type
                 }
                 return call;
             });
+        }
+        if (meta.genericMethods.count(mName)) {
+            if (auto gmr = resolveGenericMethodRefExpr(expr, recvType, &recvHir, meta, mName, false, expParams, expRet, hasFnExp, expectedType)) {
+                return gmr;
+            }
         }
     }
 
@@ -5971,7 +5989,7 @@ std::unique_ptr<HirExpr> TypeChecker::checkCallExpr(const AstExpr& expr, TypeId 
                 }
                 const auto& meta = sit->second;
                 auto mit = meta.methodOverloads.find(name);
-                if (mit != meta.methodOverloads.end()) {
+                if (expr.callTypeArgs.empty() && mit != meta.methodOverloads.end()) {
                     if (isReceiverBlockedByDslMarker(ti - 1)) {
                         diagError(m_currentFile, expr.loc, "implicit access to outer receiver '" + tctx.typeLabel + "' is forbidden by @DslMarker; use 'this@" + tctx.typeLabel + "' explicitly");
                     }
@@ -5990,7 +6008,7 @@ std::unique_ptr<HirExpr> TypeChecker::checkCallExpr(const AstExpr& expr, TypeId 
                             checkFunction(matchedId, *m_hirMod);
                         }
                         const auto& checkedSig = m_funcSigs[matchedId];
-                        checkPublicInlineAccess(checkedSig.visibility, checkedSig.isPublishedApi, checkedSig.name, expr.loc);
+                        checkMemberOrCtorVisibility(meta, checkedSig, "method '" + name + "' on type '" + m_types.nameOf(tctx.structType) + "'", expr.loc);
                         auto out = std::make_unique<HirExpr>();
                         out->kind = HirExpr::Kind::MethodCall;
                         out->loc = expr.loc;
@@ -6010,6 +6028,15 @@ std::unique_ptr<HirExpr> TypeChecker::checkCallExpr(const AstExpr& expr, TypeId 
                     err->loc = expr.loc;
                     err->type = m_types.invalidType();
                     return err;
+                }
+                if (meta.genericMethods.count(name)) {
+                    if (isReceiverBlockedByDslMarker(ti - 1)) {
+                        diagError(m_currentFile, expr.loc, "implicit access to outer receiver '" + tctx.typeLabel + "' is forbidden by @DslMarker; use 'this@" + tctx.typeLabel + "' explicitly");
+                    }
+                    auto selfRecv = buildThisRefExpr(tctx, expr.loc);
+                    if (auto gmCall = tryResolveGenericMethodCall(expr, tctx.structType, selfRecv, name, argViews, nullptr, expectedType, &tctx)) {
+                        return gmCall;
+                    }
                 }
                 auto pit = meta.props.find(name);
                 if (pit != meta.props.end() && m_types.isValid(pit->second.type) && m_types.get(m_types.unwrapNullable(pit->second.type)).kind == TypeKind::Function) {
@@ -6168,6 +6195,7 @@ std::unique_ptr<HirExpr> TypeChecker::checkCallExpr(const AstExpr& expr, TypeId 
             out->type = ctorTypeId;
             if (matchOverload(ctorCands, argViews, nullptr, matchedId, evalMap, expr.loc, name) == 0) {
                 const auto& sig = m_funcSigs[matchedId];
+                checkMemberOrCtorVisibility(meta, sig, "constructor of '" + name + "'", expr.loc);
                 out->symbolId = matchedId;
                 std::vector<TypeId> userPT(sig.paramTypes.begin(), sig.paramTypes.begin() + static_cast<ptrdiff_t>(sig.paramTypes.size() - sig.captureTailCount));
                 std::vector<std::string> userPN(sig.paramNames.begin(), sig.paramNames.begin() + static_cast<ptrdiff_t>(sig.paramNames.size() - sig.captureTailCount));
@@ -6520,6 +6548,7 @@ std::unique_ptr<HirExpr> TypeChecker::checkCallExpr(const AstExpr& expr, TypeId 
                     out->type = nestedTid;
                     if (matchOverload(ctorCands, argViews, nullptr, matchedId, evalMap, expr.loc, qualPath) == 0) {
                         const auto& sig = m_funcSigs[matchedId];
+                        checkMemberOrCtorVisibility(nmeta, sig, "constructor of '" + qualPath + "'", expr.loc);
                         out->symbolId = matchedId;
                         out->callArgs = checkAndOrderCallArgs(argViews, sig.paramTypes, sig.paramNames, sig.paramDefaults, 0u);
                     }
@@ -6974,7 +7003,7 @@ std::unique_ptr<HirExpr> TypeChecker::checkCallOnMemberExpr(const AstExpr& expr,
         }
 
         auto mit = meta.methodOverloads.find(mName);
-        if (mit != meta.methodOverloads.end()) {
+        if (expr.callTypeArgs.empty() && mit != meta.methodOverloads.end()) {
             uint32_t matchedId = INVALID_LIR_ID;
             std::vector<uint32_t> evalMap;
             if (matchOverload(mit->second, argViews, nullptr, matchedId, evalMap, expr.loc, mName, &meta) != 0) {
@@ -6982,9 +7011,6 @@ std::unique_ptr<HirExpr> TypeChecker::checkCallOnMemberExpr(const AstExpr& expr,
                 err->loc = expr.loc;
                 err->type = m_types.invalidType();
                 return err;
-            }
-            if (m_funcSigs[matchedId].visibility == AstVisibility::Private && !isSameOrNestedTypeAccess(recvType)) {
-                diagError(m_currentFile, expr.loc, "cannot call private method '" + mName + "' on type '" + m_types.nameOf(recvType) + "'");
             }
             if (meta.ownerModule == "std" && m_types.get(m_types.canonicalOf(recvType)).genericBaseName == "ArrayList" && (mName == "asSlice" || mName == "asMutableSlice" || mName == "slice" || mName == "mutableSlice")) {
                 const auto& rti = m_types.get(recvType);
@@ -6999,7 +7025,7 @@ std::unique_ptr<HirExpr> TypeChecker::checkCallOnMemberExpr(const AstExpr& expr,
                 checkFunction(matchedId, *m_hirMod);
             }
             const auto& sig = m_funcSigs[matchedId];
-            checkPublicInlineAccess(sig.visibility, sig.isPublishedApi, sig.name, expr.loc);
+            checkMemberOrCtorVisibility(meta, sig, "method '" + mName + "' on type '" + m_types.nameOf(recvType) + "'", expr.loc);
             auto out = std::make_unique<HirExpr>();
             out->kind = HirExpr::Kind::MethodCall;
             out->loc = expr.loc;
@@ -7028,6 +7054,11 @@ std::unique_ptr<HirExpr> TypeChecker::checkCallOnMemberExpr(const AstExpr& expr,
                 return wrapUncheckedRefCastIfNeeded(std::move(out), lrit->second);
             }
             return out;
+        }
+        if (meta.genericMethods.count(mName)) {
+            if (auto gmCall = tryResolveGenericMethodCall(expr, recvType, recv, mName, argViews, rawRecvAst, expectedType)) {
+                return gmCall;
+            }
         }
         auto pit = meta.props.find(mName);
         if (pit != meta.props.end() && m_types.isValid(pit->second.type) && m_types.get(m_types.unwrapNullable(pit->second.type)).kind == TypeKind::Function) {
