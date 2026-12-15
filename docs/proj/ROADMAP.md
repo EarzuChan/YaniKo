@@ -125,7 +125,7 @@
 - 模块清单与本机环境解耦（见 [B6-2](../adr/batch6/2：模块清单拆为几个yaniko.xxx.yaml.md)）：将模块清单统一更名为 `yaniko.module.yaml`（不留旧名兼容别名），新增仅由 CLI 向上父目录查找读取、不进 Git 的 `yaniko.local.yaml`（首期仅含 `llvm_dir`，`ykc` 内核完全不感知）。
 - 用户侧 AOT 后端转轨（见 [B6-1](../adr/batch6/1：构建系统与AOT工具链转轨xmake与Clang-LLD.md)）：`yani.exe` 保持轻量不内置编译器，执行 `--aot` 时按“命令行显式参数/环境变量 -> 最近祖先 `yaniko.local.yaml` 的 `llvm_dir` -> 相邻 `toolchain/` 目录（供安装包可选捆绑）-> 系统 `PATH`”四级探测外部 `clang` + `lld-link`（Windows-MSVC target，显式路径缺失工具时直接报错不静默回退），生成 C11 仅依赖 Clang 内置 freestanding 头与 `aot.h`，彻底脱离 Visual Studio Build Tools 与 Windows SDK。
 - 零 `libcmt.lib` 支持：在 `ykimage_support` 中补齐 Clang 兼容分支（`-fno-builtin` 防 `memcpy`/`memset` 自递归）与轻量 x64 / ARM64 `__chkstk` 汇编，保持 `.pdata` 展开表、`panic` 栈回卷与零系统导入约束不变。
-- 文档同步：已立 [B6-1](../adr/batch6/1：构建系统与AOT工具链转轨xmake与Clang-LLD.md) 与 [B6-2](../adr/batch6/2：模块清单拆为几个yaniko.xxx.yaml.md)（与 M5 共用 `batch6`），完成转轨后同步更新 [LANG.md](../LANG.md) 与 [ARCHITECTURE.md](../ARCHITECTURE.md)。
+- 文档同步：已立 [B6-1](../adr/batch6/1：构建系统与AOT工具链转轨xmake与Clang-LLD.md) 与 [B6-2](../adr/batch6/2：模块清单拆为几个yaniko.xxx.yaml.md)，完成转轨后同步更新 [LANG.md](../LANG.md) 与 [ARCHITECTURE.md](../ARCHITECTURE.md)。
 
 验收：
 
@@ -176,20 +176,23 @@
 
 ---
 
-## M5：Typed HIR 编译器插件系统
+## M5pre：核心健壮性修缮与 Typed HIR 基础设施重整
 
-目标：开放编译期元编程扩展点，允许外部仓库在不修改 `ykc` 源码的前提下对函数与类型进行构建时代码增强。
+先独立验收无插件编译路径，详见 [M5pre 清单](./m5pre.md)。M5pre 与 M5 的架构决策统一收录在 [batch7](../adr/batch7/)，取代 M4ex 系列归档中与 M5 共用批次的原计划。
 
-范围：
+- 修复 VM 资源清理、编译器诊断与 C ABI 异常边界、内联检查问题。建立编译、GC 与 VM 性能基线，按实测结果选择优化。
+- 统一 HIR 遍历、构建与校验，拆分逻辑 HIR、泛型最终实例化、内联与模块契约定稿，预留空变换阶段。
+- 验收要求包括缺陷回归、常规与 GC 压力下的完整测试、双模与混跑一致性、重构前后的性能对照。
 
-- 规范化 Typed HIR 数据结构，公开 `include/yaniko/plugin.h` 查询与变换 API，并实现插件改写后的 IR 合法性校验器。
-- 支持 `yani --plugin=<path.dll>` 命令行挂载与 C++ 宿主内存直接注册 Pass；插件 ABI 版本精确校验，多插件按声明顺序串行执行。
-- `test` 测试模块、测试发现插件与 `yani test`（见验收）。
+---
 
-验收：
+## M5：Typed HIR 编译器插件系统与测试框架
 
-- 编写两个独立测试插件 DLL（例如：自动为带特定注解的函数织入隐藏上下文首参并在函数体首尾包裹钩子调用；基于参数类型自动注入相等性短路判断），在解释执行与 AOT 模式下均产出正确行为；非法篡改类型的负面插件能被校验器精准拦截报错。
-- 用插件系统实现测试发现：`test` 模块（断言函数与普通 `annotation class Test`，不属于自动导入的标准库核心）+ 测试发现插件（编译期收集 `@Test` 函数生成注册表）+ `yani test` 子命令；每个测试作为一次独立宿主调用并在双模下各跑一次，`panic` 只使当前测试失败。
+M5pre 验收后，通过公开的 `include/yaniko/plugin.h` 允许外部仓库在构建时增强函数与类型。详见 [M5 清单与验收矩阵](./m5.md)。
+
+- 通过 CLI 挂载 DLL 或宿主注册内存 Pass，精确校验 ABI 版本。插件按声明顺序串行改写逻辑 Typed HIR，每次改写后检查受影响范围。
+- 支持直接变换实现签名、自动同步调用与模块契约。用上下文织入、相等性短路两个独立 DLL 验证组合、双模与跨模块行为，用非法插件验证诊断。
+- 以独立 `test` 模块、测试发现插件与 `yani test` 验收实际使用。每个测试在双模下各独立调用一次，`panic` 仅使当次测试失败。
 
 ---
 
