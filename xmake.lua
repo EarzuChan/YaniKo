@@ -226,6 +226,8 @@ target("ykc")
         "ykc/frontend/typechecker_generics.cpp",
         "ykc/frontend/typechecker_modules.cpp",
         "ykc/frontend/hir_inliner.cpp",
+        "ykc/frontend/hir_verify.cpp",
+        "ykc/frontend/hir_pipeline.cpp",
         "ykc/lowering/lowering.cpp",
         "ykc/backend/bytecode_emitter.cpp",
         "ykc/backend/mangler.cpp",
@@ -458,6 +460,19 @@ target("yk_std_modules")
     end)
 target_end()
 
+-- 性能基准由 tests/bench.ps1 单独运行
+target("yk_bench")
+    set_kind("binary")
+    set_default(false)
+    add_rules("yk.common")
+    set_targetdir(yk_bin_dir())
+    add_deps("ykc", "ykrt_vm", "ykrt_core")
+    add_deps("yk_std_modules", {inherit = false})
+    add_files("tests/bench.cpp")
+    add_includedirs("ykc", "ykrt", yk_gen_dir())
+    add_syslinks("psapi")
+target_end()
+
 -- 测试套件与双模运行器
 target("yk_tests")
     set_kind("binary")
@@ -477,7 +492,14 @@ target("yk_tests")
         "cli/local_config.cpp",
         "cli/llvm_toolchain.cpp"
     )
-    add_includedirs("include", "ykc", "ykrt", "cli", "tests")
+    -- 测试专用副本使用独立符号，避免给发布库增加故障开关。
+    add_files("ykrt/vm/vm.c", "ykc/compiler_api.cpp", "tests/unit/test_m5pre.cpp", {defines = {
+        "YK_FAULT_TEST", "yk_vm_install=yk_test_vm_install", "compileWithStdToLirDump=testCompileWithStdToLirDump",
+        "yk_compile=yk_test_compile", "yk_compile_module=yk_test_compile_module", "yk_compile_succeeded=yk_test_compile_succeeded",
+        "yk_compile_diag_at=yk_test_compile_diag_at", "yk_compile_diag_count=yk_test_compile_diag_count", "yk_compile_output_bytes=yk_test_compile_output_bytes",
+        "yk_compile_module_symbol=yk_test_compile_module_symbol", "yk_compile_result_destroy=yk_test_compile_result_destroy"
+    }})
+    add_includedirs("include", "ykc", "ykrt", "cli", "tests", yk_gen_dir())
     add_syslinks("shell32")
     on_load(function(target)
         local arch_tag = is_arch("arm64") and "arm64" or "x64"

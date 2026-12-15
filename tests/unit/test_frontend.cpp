@@ -1,6 +1,5 @@
 #include "common/diagnostic.hpp"
 #include "common/types.hpp"
-#include "frontend/hir_inliner.hpp"
 #include "frontend/lexer.hpp"
 #include "frontend/parser.hpp"
 #include "frontend/typechecker.hpp"
@@ -1088,12 +1087,10 @@ fun main() {
 }
 
 YK_TEST(m4_phase2_frontend_checks) {
-    auto expectFailWith = [](const std::string& src, const std::string& needle, bool runInliner = false) {
+    auto expectFailWith = [](const std::string& src, const std::string& needle) {
         yk::DiagnosticEngine diag("m4_p2_neg.yk");
         auto hir = compileToHir(src, diag);
-        if (runInliner && !diag.hasErrors()) {
-            yk::inlineHirModule(hir, diag);
-        }
+
         YK_ASSERT_TRUE(diag.hasErrors());
         bool found = false;
         for (const auto& d : diag.items()) {
@@ -1116,14 +1113,14 @@ YK_TEST(m4_phase2_frontend_checks) {
 inline fun rec(n: Int): Int = if (n <= 0) 0 else rec(n - 1)
 fun main() { rec(2) }
 )",
-                   "recursive", true);
+                   "recursive");
 
     expectFailWith(R"(
 inline fun a(n: Int): Int = if (n <= 0) 0 else b(n - 1)
 inline fun b(n: Int): Int = a(n)
 fun main() { a(2) }
 )",
-                   "recursive", true);
+                   "recursive");
 
     // 2. public inline 函数体不能访问未标 @PublishedApi 的 internal 函数
     expectFailWith(R"(

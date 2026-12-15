@@ -3440,6 +3440,13 @@ static void vm_scan_roots(void* vm_state, YkRootVisitFn visitor, void* ctx) {
     }
 }
 
+#ifdef YK_FAULT_TEST
+void* ykvm_test_calloc(size_t count, size_t size, const char* site);
+void ykvm_test_free(void* ptr);
+#define calloc(count, size) ykvm_test_calloc(count, size, #size)
+#define free(ptr) ykvm_test_free(ptr)
+#endif
+
 static void vm_free_loaded_module(YkVmLoadedModule* lm) {
     if (lm == NULL) {
         return;
@@ -3723,80 +3730,52 @@ static YkStatus vm_load_bytecode(YkSpace* space, void** vm_state_slot, const uin
         return YK_ERR_OOM;
     }
     lm->imports = imports;
+    lm->module = mod;
+    lm->natives = natives;
+    lm->externals = externals;
 
-    YkVmValue* globals = NULL;
     if (mod->global_count > 0) {
-        globals = (YkVmValue*)calloc(mod->global_count, sizeof(YkVmValue));
-        if (globals == NULL) {
-            free(lm);
-            free(externals);
-            free(natives);
-            ykvm_free_module(mod);
+        lm->globals = (YkVmValue*)calloc(mod->global_count, sizeof(YkVmValue));
+        if (lm->globals == NULL) {
+            vm_free_loaded_module(lm);
             return YK_ERR_OOM;
         }
     }
-    uint8_t* global_agg_mem = NULL;
-    uint8_t* global_agg_alloc = NULL;
     if (mod->global_agg_size > 0) {
         size_t ga = (mod->global_agg_align > 16u) ? mod->global_agg_align : 16u;
         if (ga <= 16u) {
-            global_agg_alloc = (uint8_t*)calloc(1, mod->global_agg_size);
-            global_agg_mem = global_agg_alloc;
+            lm->global_agg_alloc = (uint8_t*)calloc(1, mod->global_agg_size);
+            lm->global_agg_mem = lm->global_agg_alloc;
         } else if (mod->global_agg_size <= (SIZE_MAX - (ga - 1u))) {
-            global_agg_alloc = (uint8_t*)calloc(1, mod->global_agg_size + (ga - 1u));
-            if (global_agg_alloc != NULL) {
-                global_agg_mem = (uint8_t*)(((uintptr_t)global_agg_alloc + (uintptr_t)(ga - 1u)) & ~(uintptr_t)(ga - 1u));
+            lm->global_agg_alloc = (uint8_t*)calloc(1, mod->global_agg_size + (ga - 1u));
+            if (lm->global_agg_alloc != NULL) {
+                lm->global_agg_mem = (uint8_t*)(((uintptr_t)lm->global_agg_alloc + (uintptr_t)(ga - 1u)) & ~(uintptr_t)(ga - 1u));
             }
         }
-        if (global_agg_alloc == NULL) {
-            free(globals);
-            free(lm);
-            free(externals);
-            free(natives);
-            ykvm_free_module(mod);
+        if (lm->global_agg_alloc == NULL) {
+            vm_free_loaded_module(lm);
             return YK_ERR_OOM;
         }
     }
-    YkString** const_strings = NULL;
     if (mod->const_count > 0) {
-        const_strings = (YkString**)calloc(mod->const_count, sizeof(YkString*));
-        if (const_strings == NULL) {
-            free(global_agg_alloc);
-            free(globals);
-            free(lm);
-            free(externals);
-            free(natives);
-            ykvm_free_module(mod);
+        lm->const_strings = (YkString**)calloc(mod->const_count, sizeof(YkString*));
+        if (lm->const_strings == NULL) {
+            vm_free_loaded_module(lm);
             return YK_ERR_OOM;
         }
     }
-    YkSingletonSlot* singletons = NULL;
     if (mod->singleton_count > 0) {
-        singletons = (YkSingletonSlot*)calloc(mod->singleton_count, sizeof(YkSingletonSlot));
-        if (singletons == NULL) {
-            free(const_strings);
-            free(global_agg_alloc);
-            free(globals);
-            free(lm);
-            free(externals);
-            free(natives);
-            ykvm_free_module(mod);
+        lm->singletons = (YkSingletonSlot*)calloc(mod->singleton_count, sizeof(YkSingletonSlot));
+        if (lm->singletons == NULL) {
+            vm_free_loaded_module(lm);
             return YK_ERR_OOM;
         }
         for (uint32_t si = 0; si < mod->singleton_count; ++si) {
-            singletons[si].name = mod->singletons[si].name;
-            singletons[si].state = YK_SINGLETON_UNINIT;
+            lm->singletons[si].name = mod->singletons[si].name;
+            lm->singletons[si].state = YK_SINGLETON_UNINIT;
         }
     }
 
-    lm->module = mod;
-    lm->globals = globals;
-    lm->global_agg_mem = global_agg_mem;
-    lm->global_agg_alloc = global_agg_alloc;
-    lm->const_strings = const_strings;
-    lm->natives = natives;
-    lm->externals = externals;
-    lm->singletons = singletons;
     if (mod->func_count > 0) {
         lm->closure_targets = (YkVmTrampolineTarget*)calloc(mod->func_count, sizeof(YkVmTrampolineTarget));
         if (lm->closure_targets == NULL) {
@@ -3819,7 +3798,7 @@ static YkStatus vm_load_bytecode(YkSpace* space, void** vm_state_slot, const uin
 
     for (uint32_t ci = 0; ci < mod->const_count; ++ci) {
         if (mod->consts[ci].kind == 1) {
-            const_strings[ci] = yk_string_new(space, mod->consts[ci].str_val, mod->consts[ci].str_len);
+            lm->const_strings[ci] = yk_string_new(space, mod->consts[ci].str_val, mod->consts[ci].str_len);
         }
     }
 

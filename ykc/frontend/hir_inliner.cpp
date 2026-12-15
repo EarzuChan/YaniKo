@@ -1,3 +1,4 @@
+#include "frontend/hir_visit.hpp"
 #include "frontend/hir_inliner.hpp"
 
 #include <algorithm>
@@ -8,56 +9,10 @@
 namespace yk {
 namespace {
 
-class HirInliner {
-public:
-    HirInliner(HirModule& mod, DiagnosticEngine& diag) : m_mod(mod), m_diag(diag) {}
-
-    void run() {
-        // 1. 扫描模块内最大 loopId，避免内联副本与宿主循环标签冲突
-        for (const auto& fn : m_mod.functions) {
-            if (fn.body) {
-                scanMaxLoopId(*fn.body);
-            }
-        }
-        for (const auto& g : m_mod.globals) {
-            if (g.initExpr) {
-                scanMaxLoopId(*g.initExpr);
-            }
-        }
-
-        // 2. 检测直接或间接 inline 递归
-        if (!checkNoInlineRecursion()) {
-            return;
-        }
-
-        // 3. 先快照所有 inline 函数的原始未展开模板体，避免预展开丢失转发给内层 inline 的 Lambda 实参或冲掉内层非局部返回边界
-        m_origInlineBodies.resize(m_mod.functions.size());
-        for (size_t i = 0; i < m_mod.functions.size(); ++i) {
-            if (m_mod.functions[i].isInline && m_mod.functions[i].body) {
-                m_origInlineBodies[i] = clonePlainExpr(*m_mod.functions[i].body);
-            }
-        }
-
-        // 4. 展开所有函数（以及全局变量初始化）体内的内联调用
-        for (size_t i = 0; i < m_mod.functions.size(); ++i) {
-            auto& fn = m_mod.functions[i];
-            if (!fn.body) {
-                continue;
-            }
-            uint32_t nextLocal = std::max(fn.localCount, static_cast<uint32_t>(fn.params.size()));
-            expandExprInPlace(fn.body, nextLocal, 0);
-            fn.localCount = nextLocal;
-        }
-        for (auto& g : m_mod.globals) {
-            if (!g.initExpr) {
-                continue;
-            }
-            uint32_t nextLocal = 0;
-            expandExprInPlace(g.initExpr, nextLocal, 0);
-        }
-    }
-
-private:
+class HirCloner {
+protected:
+    uint32_t m_nextLoopId = 100000u;
+    uint32_t m_nextInlineBlockId = 1u;
     struct RemapCtx {
         uint32_t& nextLocalId;
         uint32_t& nextLoopId;
@@ -104,262 +59,7 @@ private:
         }
     };
 
-    void scanMaxLoopId(const HirExpr& expr) {
-        if (expr.object) {
-            scanMaxLoopId(*expr.object);
-        }
-        if (expr.indexExpr) {
-            scanMaxLoopId(*expr.indexExpr);
-        }
-        if (expr.safeAction) {
-            scanMaxLoopId(*expr.safeAction);
-        }
-        if (expr.fallbackExpr) {
-            scanMaxLoopId(*expr.fallbackExpr);
-        }
-        for (const auto& a : expr.enumPayloadArgs) {
-            if (a) {
-                scanMaxLoopId(*a);
-            }
-        }
-        if (expr.operand) {
-            scanMaxLoopId(*expr.operand);
-        }
-        if (expr.lhs) {
-            scanMaxLoopId(*expr.lhs);
-        }
-        if (expr.rhs) {
-            scanMaxLoopId(*expr.rhs);
-        }
-        for (const auto& ca : expr.callArgs) {
-            if (ca.value) {
-                scanMaxLoopId(*ca.value);
-            }
-        }
-        if (expr.arrayInitBody) {
-            scanMaxLoopId(*expr.arrayInitBody);
-        }
-        for (const auto& e : expr.arrayElems) {
-            if (e) {
-                scanMaxLoopId(*e);
-            }
-        }
-        if (expr.closureFunc && expr.closureFunc->body) {
-            scanMaxLoopId(*expr.closureFunc->body);
-        }
-        for (const auto& c : expr.closureCaptureExprs) {
-            if (c) {
-                scanMaxLoopId(*c);
-            }
-        }
-        if (expr.cond) {
-            scanMaxLoopId(*expr.cond);
-        }
-        if (expr.thenBranch) {
-            scanMaxLoopId(*expr.thenBranch);
-        }
-        if (expr.elseBranch) {
-            scanMaxLoopId(*expr.elseBranch);
-        }
-        if (expr.whenSubject) {
-            scanMaxLoopId(*expr.whenSubject);
-        }
-        for (const auto& e : expr.whenEntries) {
-            for (const auto& c : e.conditions) {
-                if (c.expr) {
-                    scanMaxLoopId(*c.expr);
-                }
-            }
-            if (e.body) {
-                scanMaxLoopId(*e.body);
-            }
-        }
-        for (const auto& s : expr.stmts) {
-            if (s) {
-                scanMaxLoopIdStmt(*s);
-            }
-        }
-        if (expr.tailExpr) {
-            scanMaxLoopId(*expr.tailExpr);
-        }
-        if (expr.returnValue) {
-            scanMaxLoopId(*expr.returnValue);
-        }
-        for (const auto& te : expr.templateExprs) {
-            if (te) {
-                scanMaxLoopId(*te);
-            }
-        }
-    }
-
-    void scanMaxLoopIdStmt(const HirStmt& stmt) {
-        if (stmt.loopId >= m_nextLoopId) {
-            m_nextLoopId = stmt.loopId + 1u;
-        }
-        if (stmt.value) {
-            scanMaxLoopId(*stmt.value);
-        }
-        if (stmt.cond) {
-            scanMaxLoopId(*stmt.cond);
-        }
-        if (stmt.body) {
-            scanMaxLoopId(*stmt.body);
-        }
-        if (stmt.iterable) {
-            scanMaxLoopId(*stmt.iterable);
-        }
-        if (stmt.localFunc && stmt.localFunc->body) {
-            scanMaxLoopId(*stmt.localFunc->body);
-        }
-        if (stmt.expr) {
-            scanMaxLoopId(*stmt.expr);
-        }
-    }
-
-    void collectInlineCallsExpr(const HirExpr& expr, std::vector<uint32_t>& out) const {
-        if ((expr.kind == HirExpr::Kind::Call || expr.kind == HirExpr::Kind::MethodCall) && expr.symbolId < m_mod.functions.size() && m_mod.functions[expr.symbolId].isInline) {
-            out.push_back(expr.symbolId);
-        }
-        if (expr.object) {
-            collectInlineCallsExpr(*expr.object, out);
-        }
-        if (expr.indexExpr) {
-            collectInlineCallsExpr(*expr.indexExpr, out);
-        }
-        if (expr.safeAction) {
-            collectInlineCallsExpr(*expr.safeAction, out);
-        }
-        if (expr.fallbackExpr) {
-            collectInlineCallsExpr(*expr.fallbackExpr, out);
-        }
-        for (const auto& a : expr.enumPayloadArgs) {
-            if (a) {
-                collectInlineCallsExpr(*a, out);
-            }
-        }
-        if (expr.operand) {
-            collectInlineCallsExpr(*expr.operand, out);
-        }
-        if (expr.lhs) {
-            collectInlineCallsExpr(*expr.lhs, out);
-        }
-        if (expr.rhs) {
-            collectInlineCallsExpr(*expr.rhs, out);
-        }
-        for (const auto& ca : expr.callArgs) {
-            if (ca.value) {
-                collectInlineCallsExpr(*ca.value, out);
-            }
-        }
-        if (expr.arrayInitBody) {
-            collectInlineCallsExpr(*expr.arrayInitBody, out);
-        }
-        for (const auto& e : expr.arrayElems) {
-            if (e) {
-                collectInlineCallsExpr(*e, out);
-            }
-        }
-        if (expr.closureFunc && expr.closureFunc->body) {
-            collectInlineCallsExpr(*expr.closureFunc->body, out);
-        }
-        for (const auto& c : expr.closureCaptureExprs) {
-            if (c) {
-                collectInlineCallsExpr(*c, out);
-            }
-        }
-        if (expr.cond) {
-            collectInlineCallsExpr(*expr.cond, out);
-        }
-        if (expr.thenBranch) {
-            collectInlineCallsExpr(*expr.thenBranch, out);
-        }
-        if (expr.elseBranch) {
-            collectInlineCallsExpr(*expr.elseBranch, out);
-        }
-        if (expr.whenSubject) {
-            collectInlineCallsExpr(*expr.whenSubject, out);
-        }
-        for (const auto& e : expr.whenEntries) {
-            for (const auto& c : e.conditions) {
-                if (c.expr) {
-                    collectInlineCallsExpr(*c.expr, out);
-                }
-            }
-            if (e.body) {
-                collectInlineCallsExpr(*e.body, out);
-            }
-        }
-        for (const auto& s : expr.stmts) {
-            if (s) {
-                collectInlineCallsStmt(*s, out);
-            }
-        }
-        if (expr.tailExpr) {
-            collectInlineCallsExpr(*expr.tailExpr, out);
-        }
-        if (expr.returnValue) {
-            collectInlineCallsExpr(*expr.returnValue, out);
-        }
-        for (const auto& te : expr.templateExprs) {
-            if (te) {
-                collectInlineCallsExpr(*te, out);
-            }
-        }
-    }
-
-    void collectInlineCallsStmt(const HirStmt& stmt, std::vector<uint32_t>& out) const {
-        if (stmt.value) {
-            collectInlineCallsExpr(*stmt.value, out);
-        }
-        if (stmt.cond) {
-            collectInlineCallsExpr(*stmt.cond, out);
-        }
-        if (stmt.body) {
-            collectInlineCallsExpr(*stmt.body, out);
-        }
-        if (stmt.iterable) {
-            collectInlineCallsExpr(*stmt.iterable, out);
-        }
-        if (stmt.localFunc && stmt.localFunc->body) {
-            collectInlineCallsExpr(*stmt.localFunc->body, out);
-        }
-        if (stmt.expr) {
-            collectInlineCallsExpr(*stmt.expr, out);
-        }
-    }
-
-    bool checkNoInlineRecursion() {
-        size_t n = m_mod.functions.size();
-        std::vector<std::vector<uint32_t>> adj(n);
-        for (size_t i = 0; i < n; ++i) {
-            if (m_mod.functions[i].isInline && m_mod.functions[i].body) {
-                collectInlineCallsExpr(*m_mod.functions[i].body, adj[i]);
-            }
-        }
-        std::vector<uint8_t> color(n, 0);
-        bool ok = true;
-        auto dfs = [&](auto& self, uint32_t u) -> void {
-            color[u] = 1;
-            for (uint32_t v : adj[u]) {
-                if (color[v] == 1) {
-                    const auto& fn = m_mod.functions[v];
-                    m_diag.error(fn.sourceFile.empty() ? m_mod.sourceFile : fn.sourceFile, fn.loc, "inline function '" + fn.name + "' cannot be directly or indirectly recursive");
-                    ok = false;
-                } else if (color[v] == 0) {
-                    self(self, v);
-                }
-            }
-            color[u] = 2;
-        };
-        for (size_t i = 0; i < n; ++i) {
-            if (m_mod.functions[i].isInline && color[i] == 0) {
-                dfs(dfs, static_cast<uint32_t>(i));
-            }
-        }
-        return ok;
-    }
-
-    // 原样克隆（不做重映射，用于把闭包捕获表达式安全插入多个位置）
+public:
     std::unique_ptr<HirExpr> clonePlainExpr(const HirExpr& src) {
         uint32_t dummyLocal = 0;
         uint32_t dummyLoop = 0;
@@ -368,6 +68,7 @@ private:
         return cloneExprImpl(src, noop, false);
     }
 
+protected:
     HirLValue cloneLValue(const HirLValue& src, RemapCtx& ctx, bool doRemap) {
         HirLValue out;
         out.rootKind = src.rootKind;
@@ -388,9 +89,7 @@ private:
                 }
             }
         }
-        if (src.rootExpr) {
-            out.rootExpr = cloneExprImpl(*src.rootExpr, ctx, doRemap);
-        }
+
         out.steps.reserve(src.steps.size());
         for (const auto& s : src.steps) {
             HirLValueStep ns;
@@ -404,16 +103,11 @@ private:
             ns.getterSlotIdx = s.getterSlotIdx;
             ns.setterSlotIdx = s.setterSlotIdx;
             ns.resultType = s.resultType;
-            if (s.indexExpr) {
-                ns.indexExpr = cloneExprImpl(*s.indexExpr, ctx, doRemap);
-            }
-            for (const auto& ia : s.indexArgs) {
-                if (ia) {
-                    ns.indexArgs.push_back(cloneExprImpl(*ia, ctx, doRemap));
-                }
-            }
+            ns.setterResultType = s.setterResultType;
+            ns.indexArgs.resize(s.indexArgs.size());
             out.steps.push_back(std::move(ns));
         }
+        cloneChildren(src, out, ctx, doRemap);
         return out;
     }
 
@@ -425,6 +119,12 @@ private:
         out->name = src.name;
         out->params = src.params;
         out->returnType = src.returnType;
+        out->templateId = src.templateId;
+        out->instanceRevision = src.instanceRevision;
+        out->declarationModule = src.declarationModule;
+        out->privateDependency = src.privateDependency;
+        out->canonicalArguments = src.canonicalArguments;
+        out->runtimeTypeRequired = src.runtimeTypeRequired;
         out->isExprBody = src.isExprBody;
         out->isInline = src.isInline;
         out->isPublishedApi = src.isPublishedApi;
@@ -444,6 +144,12 @@ private:
         out->isCtor = src.isCtor;
         out->isSingletonInit = src.isSingletonInit;
         out->isClosureEntry = src.isClosureEntry;
+        out->isExported = src.isExported;
+        out->isImported = src.isImported;
+        out->ownerNamespace = src.ownerNamespace;
+        out->exportSymbolKey = src.exportSymbolKey;
+        out->importModule = src.importModule;
+        out->sigHash = src.sigHash;
         out->ownerStructType = src.ownerStructType;
         out->captures = src.captures;
         if (doRemap) {
@@ -480,7 +186,7 @@ private:
         return out;
     }
 
-    void bindInnerLambdaNonLocalExits(HirExpr& node, uint32_t targetBlkId) {
+    void bindExit(HirExpr& node, uint32_t targetBlkId) {
         if (node.kind == HirExpr::Kind::Return && node.isNonLocalReturn) {
             node.kind = HirExpr::Kind::InlineReturn;
             node.symbolId = targetBlkId;
@@ -489,107 +195,36 @@ private:
             node.propagateInlineTargetId = targetBlkId;
             node.isNonLocalReturn = false;
         }
-        if (node.object) {
-            bindInnerLambdaNonLocalExits(*node.object, targetBlkId);
-        }
-        if (node.indexExpr) {
-            bindInnerLambdaNonLocalExits(*node.indexExpr, targetBlkId);
-        }
-        if (node.safeAction) {
-            bindInnerLambdaNonLocalExits(*node.safeAction, targetBlkId);
-        }
-        if (node.fallbackExpr) {
-            bindInnerLambdaNonLocalExits(*node.fallbackExpr, targetBlkId);
-        }
-        for (auto& a : node.enumPayloadArgs) {
-            if (a) {
-                bindInnerLambdaNonLocalExits(*a, targetBlkId);
-            }
-        }
-        if (node.operand) {
-            bindInnerLambdaNonLocalExits(*node.operand, targetBlkId);
-        }
-        if (node.lhs) {
-            bindInnerLambdaNonLocalExits(*node.lhs, targetBlkId);
-        }
-        if (node.rhs) {
-            bindInnerLambdaNonLocalExits(*node.rhs, targetBlkId);
-        }
-        for (auto& ca : node.callArgs) {
-            if (ca.value) {
-                bindInnerLambdaNonLocalExits(*ca.value, targetBlkId);
-            }
-        }
-        if (node.arrayInitBody) {
-            bindInnerLambdaNonLocalExits(*node.arrayInitBody, targetBlkId);
-        }
-        for (auto& e : node.arrayElems) {
-            if (e) {
-                bindInnerLambdaNonLocalExits(*e, targetBlkId);
-            }
-        }
-        if (node.closureFunc && node.closureFunc->body) {
-            bindInnerLambdaNonLocalExits(*node.closureFunc->body, targetBlkId);
-        }
-        for (auto& c : node.closureCaptureExprs) {
-            if (c) {
-                bindInnerLambdaNonLocalExits(*c, targetBlkId);
-            }
-        }
-        if (node.cond) {
-            bindInnerLambdaNonLocalExits(*node.cond, targetBlkId);
-        }
-        if (node.thenBranch) {
-            bindInnerLambdaNonLocalExits(*node.thenBranch, targetBlkId);
-        }
-        if (node.elseBranch) {
-            bindInnerLambdaNonLocalExits(*node.elseBranch, targetBlkId);
-        }
-        if (node.whenSubject) {
-            bindInnerLambdaNonLocalExits(*node.whenSubject, targetBlkId);
-        }
-        for (auto& e : node.whenEntries) {
-            for (auto& c : e.conditions) {
-                if (c.expr) {
-                    bindInnerLambdaNonLocalExits(*c.expr, targetBlkId);
+    }
+
+    void bindInnerLambdaNonLocalExits(HirExpr& node, uint32_t id) {
+        transformHir(
+            node, [](auto&) {},
+            [&]<class N>(N& n) {
+                if constexpr (std::is_same_v<N, HirFunction>)
+                    return n.isClosureEntry;
+                if constexpr (std::is_same_v<N, HirExpr>)
+                    bindExit(n, id);
+                return true;
+            });
+    }
+
+    template <class N> void cloneChildren(const N& src, N& out, RemapCtx& ctx, bool remap) {
+        hirChildren(
+            src,
+            [&]<class T>(const T& from, T& to) {
+                if constexpr (std::is_same_v<T, HirLValue>)
+                    to = cloneLValue(from, ctx, remap);
+                else if (from) {
+                    if constexpr (std::is_same_v<T, std::unique_ptr<HirExpr>>)
+                        to = cloneExprImpl(*from, ctx, remap);
+                    else if constexpr (std::is_same_v<T, std::unique_ptr<HirStmt>>)
+                        to = cloneStmtImpl(*from, ctx, remap);
+                    else
+                        to = cloneFunction(*from, ctx, remap);
                 }
-            }
-            if (e.body) {
-                bindInnerLambdaNonLocalExits(*e.body, targetBlkId);
-            }
-        }
-        for (auto& s : node.stmts) {
-            if (!s) {
-                continue;
-            }
-            if (s->value) {
-                bindInnerLambdaNonLocalExits(*s->value, targetBlkId);
-            }
-            if (s->cond) {
-                bindInnerLambdaNonLocalExits(*s->cond, targetBlkId);
-            }
-            if (s->body) {
-                bindInnerLambdaNonLocalExits(*s->body, targetBlkId);
-            }
-            if (s->iterable) {
-                bindInnerLambdaNonLocalExits(*s->iterable, targetBlkId);
-            }
-            if (s->expr) {
-                bindInnerLambdaNonLocalExits(*s->expr, targetBlkId);
-            }
-            // 注意：不递归进入 s->localFunc，因为局部函数拥有独立的非局部返回边界
-        }
-        if (node.tailExpr) {
-            bindInnerLambdaNonLocalExits(*node.tailExpr, targetBlkId);
-        }
-        if (node.returnValue) {
-            bindInnerLambdaNonLocalExits(*node.returnValue, targetBlkId);
-        }
-        for (auto& te : node.templateExprs) {
-            if (te) {
-                bindInnerLambdaNonLocalExits(*te, targetBlkId);
-            }
-        }
+            },
+            out);
     }
 
     std::unique_ptr<HirStmt> cloneStmtImpl(const HirStmt& src, RemapCtx& ctx, bool doRemap) {
@@ -601,9 +236,7 @@ private:
         out->isLateinit = src.isLateinit;
         out->varType = src.varType;
         out->varName = src.varName;
-        if (src.value) {
-            out->value = cloneExprImpl(*src.value, ctx, doRemap);
-        }
+
         out->destructureItems = src.destructureItems;
         if (doRemap) {
             for (auto& d : out->destructureItems) {
@@ -614,25 +247,15 @@ private:
         }
         out->assignOp = src.assignOp;
         out->isIncrement = src.isIncrement;
-        if (src.kind == HirStmt::Kind::Assign || src.kind == HirStmt::Kind::IncDec) {
-            out->lvalue = cloneLValue(src.lvalue, ctx, doRemap);
-        }
         out->operatorFuncId = src.operatorFuncId;
         out->operatorIsVirtual = src.operatorIsVirtual;
         out->operatorIfaceHash = src.operatorIfaceHash;
         out->operatorSlotIdx = src.operatorSlotIdx;
         out->loopId = (doRemap && (src.kind == HirStmt::Kind::While || src.kind == HirStmt::Kind::DoWhile || src.kind == HirStmt::Kind::For)) ? ctx.mapLoop(src.loopId) : src.loopId;
-        if (src.cond) {
-            out->cond = cloneExprImpl(*src.cond, ctx, doRemap);
-        }
-        if (src.body) {
-            out->body = cloneExprImpl(*src.body, ctx, doRemap);
-        }
+
         out->forIsDestructure = src.forIsDestructure;
         out->forElemType = src.forElemType;
-        if (src.iterable) {
-            out->iterable = cloneExprImpl(*src.iterable, ctx, doRemap);
-        }
+
         out->forIsIndexedArray = src.forIsIndexedArray;
         out->forIsIndexedSlice = src.forIsIndexedSlice;
         out->forIsIndexedList = src.forIsIndexedList;
@@ -653,12 +276,7 @@ private:
         out->forNextIfaceHash = src.forNextIfaceHash;
         out->forNextSlotIdx = src.forNextSlotIdx;
         out->forNextIsMutating = src.forNextIsMutating;
-        if (src.localFunc) {
-            out->localFunc = cloneFunction(*src.localFunc, ctx, doRemap);
-        }
-        if (src.expr) {
-            out->expr = cloneExprImpl(*src.expr, ctx, doRemap);
-        }
+        cloneChildren(src, *out, ctx, doRemap);
         return out;
     }
 
@@ -785,9 +403,7 @@ private:
         out->charValue = src.charValue;
         out->stringValue = src.stringValue;
         out->templateParts = src.templateParts;
-        for (const auto& te : src.templateExprs) {
-            out->templateExprs.push_back(te ? cloneExprImpl(*te, ctx, doRemap) : nullptr);
-        }
+        out->templateExprs.resize(src.templateExprs.size());
 
         out->symbolId = src.symbolId;
         if (doRemap) {
@@ -802,12 +418,6 @@ private:
             }
         }
 
-        if (src.object) {
-            out->object = cloneExprImpl(*src.object, ctx, doRemap);
-        }
-        if (src.indexExpr) {
-            out->indexExpr = cloneExprImpl(*src.indexExpr, ctx, doRemap);
-        }
         out->fieldIndex = src.fieldIndex;
         out->vcallIfaceHash = src.vcallIfaceHash;
         out->vcallSlotIdx = src.vcallSlotIdx;
@@ -820,79 +430,34 @@ private:
         out->enumVariantIndex = src.enumVariantIndex;
         out->checkEnumVariantOrdinal = src.checkEnumVariantOrdinal;
         out->castTargetType = src.castTargetType;
-        if (src.safeAction) {
-            out->safeAction = cloneExprImpl(*src.safeAction, ctx, doRemap);
-        }
-        if (src.fallbackExpr) {
-            out->fallbackExpr = cloneExprImpl(*src.fallbackExpr, ctx, doRemap);
-        }
-        for (const auto& a : src.enumPayloadArgs) {
-            out->enumPayloadArgs.push_back(a ? cloneExprImpl(*a, ctx, doRemap) : nullptr);
-        }
+
+        out->enumPayloadArgs.resize(src.enumPayloadArgs.size());
         out->lateinitPropName = src.lateinitPropName;
 
         out->unaryOp = src.unaryOp;
-        if (src.operand) {
-            out->operand = cloneExprImpl(*src.operand, ctx, doRemap);
-        }
+
         out->binaryOp = src.binaryOp;
-        if (src.lhs) {
-            out->lhs = cloneExprImpl(*src.lhs, ctx, doRemap);
-        }
-        if (src.rhs) {
-            out->rhs = cloneExprImpl(*src.rhs, ctx, doRemap);
-        }
 
         for (const auto& ca : src.callArgs) {
             HirCallArgInit nca;
             nca.paramIndex = ca.paramIndex;
             nca.isDefault = ca.isDefault;
             nca.isMutPtr = ca.isMutPtr;
-            if (ca.value) {
-                nca.value = cloneExprImpl(*ca.value, ctx, doRemap);
-            }
-            if (ca.isMutPtr) {
-                nca.mutPtrLValue = cloneLValue(ca.mutPtrLValue, ctx, doRemap);
-            }
             out->callArgs.push_back(std::move(nca));
         }
+        out->genericCall = src.genericCall;
         out->isMutatingCall = src.isMutatingCall;
-        if (src.isMutatingCall) {
-            out->mutatingLValue = cloneLValue(src.mutatingLValue, ctx, doRemap);
-        }
-
         out->arrayIdxLocalId = (doRemap && src.kind == HirExpr::Kind::ArrayInitLambda) ? ctx.mapLocal(src.arrayIdxLocalId) : src.arrayIdxLocalId;
-        if (src.arrayInitBody) {
-            out->arrayInitBody = cloneExprImpl(*src.arrayInitBody, ctx, doRemap);
-        }
-        for (const auto& e : src.arrayElems) {
-            out->arrayElems.push_back(e ? cloneExprImpl(*e, ctx, doRemap) : nullptr);
-        }
 
-        if (src.closureFunc) {
-            out->closureFunc = cloneFunction(*src.closureFunc, ctx, doRemap);
-        }
+        out->arrayElems.resize(src.arrayElems.size());
+
         out->closureEnvType = src.closureEnvType;
-        for (const auto& c : src.closureCaptureExprs) {
-            out->closureCaptureExprs.push_back(c ? cloneExprImpl(*c, ctx, doRemap) : nullptr);
-        }
-
-        if (src.cond) {
-            out->cond = cloneExprImpl(*src.cond, ctx, doRemap);
-        }
-        if (src.thenBranch) {
-            out->thenBranch = cloneExprImpl(*src.thenBranch, ctx, doRemap);
-        }
-        if (src.elseBranch) {
-            out->elseBranch = cloneExprImpl(*src.elseBranch, ctx, doRemap);
-        }
+        out->closureCaptureExprs.resize(src.closureCaptureExprs.size());
 
         out->hasWhenSubject = src.hasWhenSubject;
         out->hasWhenSubjectVal = src.hasWhenSubjectVal;
         out->whenSubjectLocalId = (doRemap && src.hasWhenSubject) ? ctx.mapLocal(src.whenSubjectLocalId) : src.whenSubjectLocalId;
-        if (src.whenSubject) {
-            out->whenSubject = cloneExprImpl(*src.whenSubject, ctx, doRemap);
-        }
+
         for (const auto& e : src.whenEntries) {
             HirWhenEntry ne;
             ne.loc = e.loc;
@@ -903,38 +468,117 @@ private:
                 nc.loc = c.loc;
                 nc.targetType = c.targetType;
                 nc.enumVariantOrdinal = c.enumVariantOrdinal;
-                if (c.expr) {
-                    nc.expr = cloneExprImpl(*c.expr, ctx, doRemap);
-                }
                 ne.conditions.push_back(std::move(nc));
-            }
-            if (e.body) {
-                ne.body = cloneExprImpl(*e.body, ctx, doRemap);
             }
             out->whenEntries.push_back(std::move(ne));
         }
 
-        for (const auto& s : src.stmts) {
-            out->stmts.push_back(s ? cloneStmtImpl(*s, ctx, doRemap) : nullptr);
-        }
-        if (src.tailExpr) {
-            out->tailExpr = cloneExprImpl(*src.tailExpr, ctx, doRemap);
-        }
-
         out->isNonLocalReturn = src.isNonLocalReturn;
         out->propagateInlineTargetId = src.propagateInlineTargetId;
+        out->stmts.resize(src.stmts.size());
+        cloneChildren(src, *out, ctx, doRemap);
         if (doRemap && out->propagateInlineTargetId != INVALID_LIR_ID) {
             out->propagateInlineTargetId = ctx.lookupInlineBlock(out->propagateInlineTargetId);
         }
         if (doRemap && src.kind == HirExpr::Kind::Propagate && !src.isNonLocalReturn && ctx.targetInlineBlockId != INVALID_LIR_ID && out->propagateInlineTargetId == INVALID_LIR_ID) {
             out->propagateInlineTargetId = ctx.targetInlineBlockId;
         }
-        if (src.returnValue) {
-            out->returnValue = cloneExprImpl(*src.returnValue, ctx, doRemap);
-        }
+
         return out;
     }
+};
 
+class HirInliner : private HirCloner {
+public:
+    HirInliner(HirModule& mod, DiagnosticEngine& diag) : m_mod(mod), m_diag(diag) {}
+
+    void run() {
+        // 1. 扫描模块内最大 loopId，避免内联副本与宿主循环标签冲突
+        walkHir(m_mod, [&]<class N>(const N& node) {
+            if constexpr (std::is_same_v<N, HirStmt>) {
+                if (node.loopId >= m_nextLoopId)
+                    m_nextLoopId = node.loopId + 1;
+            }
+            return true;
+        });
+
+        // 2. 检测直接或间接 inline 递归
+        if (!checkNoInlineRecursion()) {
+            return;
+        }
+
+        // 3. 先快照所有 inline 函数的原始未展开模板体，避免预展开丢失转发给内层 inline 的 Lambda 实参或冲掉内层非局部返回边界
+
+        for (size_t i = 0; i < m_mod.functions.size(); ++i) {
+            if (m_mod.functions[i].isInline && m_mod.functions[i].body) {
+                auto& f = m_mod.functions[i];
+                if (!f.unexpandedBody)
+                    f.unexpandedBody = clonePlainExpr(*f.body);
+            }
+        }
+
+        // 4. 展开所有函数（以及全局变量初始化）体内的内联调用
+        for (size_t i = 0; i < m_mod.functions.size(); ++i) {
+            auto& fn = m_mod.functions[i];
+            if (!fn.body) {
+                continue;
+            }
+            uint32_t nextLocal = std::max(fn.localCount, static_cast<uint32_t>(fn.params.size()));
+            expandExprInPlace(fn.body, nextLocal, 0);
+            fn.localCount = nextLocal;
+        }
+        for (auto& g : m_mod.globals) {
+            if (!g.initExpr) {
+                continue;
+            }
+            uint32_t nextLocal = 0;
+            expandExprInPlace(g.initExpr, nextLocal, 0);
+        }
+    }
+
+private:
+    bool isInlineCall(const HirExpr& e) const {
+        return (e.kind == HirExpr::Kind::Call || e.kind == HirExpr::Kind::MethodCall) && e.symbolId < m_mod.functions.size() && m_mod.functions[e.symbolId].isInline;
+    }
+
+    bool checkNoInlineRecursion() {
+        size_t n = m_mod.functions.size();
+        std::vector<std::vector<uint32_t>> adj(n);
+        for (size_t i = 0; i < n; ++i) {
+            if (m_mod.functions[i].isInline && m_mod.functions[i].body) {
+                walkHir(*m_mod.functions[i].body, [&]<class N>(const N& node) {
+                    if constexpr (std::is_same_v<N, HirExpr>) {
+                        if (isInlineCall(node))
+                            adj[i].push_back(node.symbolId);
+                    }
+                    return true;
+                });
+            }
+        }
+        std::vector<uint8_t> color(n, 0);
+        bool ok = true;
+        auto dfs = [&](auto& self, uint32_t u) -> void {
+            color[u] = 1;
+            for (uint32_t v : adj[u]) {
+                if (color[v] == 1) {
+                    const auto& fn = m_mod.functions[v];
+                    m_diag.error(fn.sourceFile.empty() ? m_mod.sourceFile : fn.sourceFile, fn.loc, "inline function '" + fn.name + "' cannot be directly or indirectly recursive");
+                    ok = false;
+                } else if (color[v] == 0) {
+                    self(self, v);
+                }
+            }
+            color[u] = 2;
+        };
+        for (size_t i = 0; i < n; ++i) {
+            if (m_mod.functions[i].isInline && color[i] == 0) {
+                dfs(dfs, static_cast<uint32_t>(i));
+            }
+        }
+        return ok;
+    }
+
+    // 原样克隆（不做重映射，用于把闭包捕获表达式安全插入多个位置）
     std::unique_ptr<HirExpr> buildLValueReadExpr(const HirLValue& lv) {
         std::unique_ptr<HirExpr> cur;
         switch (lv.rootKind) {
@@ -1045,9 +689,9 @@ private:
         return cur;
     }
 
-    std::unique_ptr<HirExpr> inlineFunctionCall(const HirExpr& callExpr, uint32_t& hostNextLocal) {
+    std::unique_ptr<HirExpr> inlineFunctionCall(HirExpr& callExpr, uint32_t& hostNextLocal) {
         const HirFunction& callee = m_mod.functions[callExpr.symbolId];
-        const HirExpr* tmplBody = (callExpr.symbolId < m_origInlineBodies.size() && m_origInlineBodies[callExpr.symbolId]) ? m_origInlineBodies[callExpr.symbolId].get() : callee.body.get();
+        const HirExpr* tmplBody = callee.unexpandedBody.get();
         uint32_t blkId = m_nextInlineBlockId++;
         auto blk = std::make_unique<HirExpr>();
         blk->kind = HirExpr::Kind::InlineBlock;
@@ -1094,15 +738,7 @@ private:
                     ref->type = et;
                     e = std::move(ref);
                 };
-                if (pinnedLv.rootKind == HirLValue::RootKind::Expr || pinnedLv.rootExpr) {
-                    pinExprToLocal(pinnedLv.rootExpr);
-                }
-                for (auto& st : pinnedLv.steps) {
-                    pinExprToLocal(st.indexExpr);
-                    for (auto& ia : st.indexArgs) {
-                        pinExprToLocal(ia);
-                    }
-                }
+                hirChildren(pinnedLv, pinExprToLocal);
                 TypeId recvType = callee.params[0].type;
                 uint32_t recvLocal = hostNextLocal++;
                 ctx.paramToLocal[0u] = recvLocal;
@@ -1172,9 +808,26 @@ private:
         }
 
         // 2. 按调用点求值顺序绑定各实参（非 noinline 的 Lambda 字面量不生成闭包，登记供原地展开）
-        for (const auto& ca : callExpr.callArgs) {
+        for (auto& ca : callExpr.callArgs) {
             if (ca.paramIndex >= callee.params.size() || !ca.value) {
                 continue;
+            }
+            // 调用展开后不再有调用参数槽，直接引用按求值顺序绑定好的实参。
+            if (ca.isDefault) {
+                rewriteDefaultRefs(*ca.value, [&](HirExpr& ref) {
+                    if (ref.kind != HirExpr::Kind::CallArgParamRef)
+                        return;
+                    if (auto it = ctx.paramToLocal.find(ref.symbolId); it != ctx.paramToLocal.end()) {
+                        ref.kind = HirExpr::Kind::LocalRef;
+                        ref.symbolId = it->second;
+                    } else if (ref.symbolId == 0u && ctx.keepThisAsHostThis) {
+                        ref.kind = HirExpr::Kind::ThisRef;
+                    } else if (auto arg = ctx.inlinedLambdaArgs.find(ref.symbolId); arg != ctx.inlinedLambdaArgs.end()) {
+                        ref = std::move(*clonePlainExpr(*arg->second));
+                    } else {
+                        m_diag.error(ref.loc, "unbound default argument in inline call");
+                    }
+                });
             }
             bool isNo = (ca.paramIndex < callee.paramIsNoinline.size()) && callee.paramIsNoinline[ca.paramIndex];
             TypeId pt = callee.params[ca.paramIndex].type;
@@ -1203,142 +856,30 @@ private:
         return blk;
     }
 
-    void expandLValue(HirLValue& lv, uint32_t& hostNextLocal, int depth) {
-        if (lv.rootExpr) {
-            expandExprInPlace(lv.rootExpr, hostNextLocal, depth);
-        }
-        for (auto& s : lv.steps) {
-            if (s.indexExpr) {
-                expandExprInPlace(s.indexExpr, hostNextLocal, depth);
+    template <class N> void expandChildren(N& node, uint32_t& next, int depth) {
+        hirChildren(node, [&]<class T>(T& child) {
+            if constexpr (std::is_same_v<T, HirLValue>)
+                expandChildren(child, next, depth);
+            else if (child) {
+                if constexpr (std::is_same_v<T, std::unique_ptr<HirExpr>>)
+                    expandExprInPlace(child, next, depth);
+                else if constexpr (std::is_same_v<T, std::unique_ptr<HirStmt>>)
+                    expandChildren(*child, next, depth);
+                else
+                    expandExprInPlace(child->body, child->localCount, depth);
             }
-            for (auto& ia : s.indexArgs) {
-                if (ia) {
-                    expandExprInPlace(ia, hostNextLocal, depth);
-                }
-            }
-        }
+        });
     }
-
-    void expandStmtInPlace(std::unique_ptr<HirStmt>& stmt, uint32_t& hostNextLocal, int depth) {
-        if (!stmt) {
-            return;
-        }
-        if (stmt->value) {
-            expandExprInPlace(stmt->value, hostNextLocal, depth);
-        }
-        if (stmt->kind == HirStmt::Kind::Assign || stmt->kind == HirStmt::Kind::IncDec) {
-            expandLValue(stmt->lvalue, hostNextLocal, depth);
-        }
-        if (stmt->cond) {
-            expandExprInPlace(stmt->cond, hostNextLocal, depth);
-        }
-        if (stmt->body) {
-            expandExprInPlace(stmt->body, hostNextLocal, depth);
-        }
-        if (stmt->iterable) {
-            expandExprInPlace(stmt->iterable, hostNextLocal, depth);
-        }
-        if (stmt->localFunc && stmt->localFunc->body) {
-            uint32_t lfNext = std::max(stmt->localFunc->localCount, static_cast<uint32_t>(stmt->localFunc->params.size()));
-            expandExprInPlace(stmt->localFunc->body, lfNext, depth);
-            stmt->localFunc->localCount = lfNext;
-        }
-        if (stmt->expr) {
-            expandExprInPlace(stmt->expr, hostNextLocal, depth);
-        }
-    }
-
     void expandExprInPlace(std::unique_ptr<HirExpr>& expr, uint32_t& hostNextLocal, int depth) {
-        if (!expr || depth > 64) {
+        if (!expr || m_diag.hasErrors())
             return;
-        }
-        // 先自底向上展开子表达式
-        if (expr->object) {
-            expandExprInPlace(expr->object, hostNextLocal, depth);
-        }
-        if (expr->indexExpr) {
-            expandExprInPlace(expr->indexExpr, hostNextLocal, depth);
-        }
-        if (expr->safeAction) {
-            expandExprInPlace(expr->safeAction, hostNextLocal, depth);
-        }
-        if (expr->fallbackExpr) {
-            expandExprInPlace(expr->fallbackExpr, hostNextLocal, depth);
-        }
-        for (auto& a : expr->enumPayloadArgs) {
-            expandExprInPlace(a, hostNextLocal, depth);
-        }
-        if (expr->operand) {
-            expandExprInPlace(expr->operand, hostNextLocal, depth);
-        }
-        if (expr->lhs) {
-            expandExprInPlace(expr->lhs, hostNextLocal, depth);
-        }
-        if (expr->rhs) {
-            expandExprInPlace(expr->rhs, hostNextLocal, depth);
-        }
-        for (auto& ca : expr->callArgs) {
-            if (ca.value) {
-                expandExprInPlace(ca.value, hostNextLocal, depth);
-            }
-            if (ca.isMutPtr) {
-                expandLValue(ca.mutPtrLValue, hostNextLocal, depth);
-            }
-        }
-        if (expr->isMutatingCall) {
-            expandLValue(expr->mutatingLValue, hostNextLocal, depth);
-        }
-        if (expr->arrayInitBody) {
-            expandExprInPlace(expr->arrayInitBody, hostNextLocal, depth);
-        }
-        for (auto& e : expr->arrayElems) {
-            expandExprInPlace(e, hostNextLocal, depth);
-        }
-        if (expr->closureFunc && expr->closureFunc->body) {
-            uint32_t cNext = std::max(expr->closureFunc->localCount, static_cast<uint32_t>(expr->closureFunc->params.size()));
-            expandExprInPlace(expr->closureFunc->body, cNext, depth);
-            expr->closureFunc->localCount = cNext;
-        }
-        for (auto& c : expr->closureCaptureExprs) {
-            expandExprInPlace(c, hostNextLocal, depth);
-        }
-        if (expr->cond) {
-            expandExprInPlace(expr->cond, hostNextLocal, depth);
-        }
-        if (expr->thenBranch) {
-            expandExprInPlace(expr->thenBranch, hostNextLocal, depth);
-        }
-        if (expr->elseBranch) {
-            expandExprInPlace(expr->elseBranch, hostNextLocal, depth);
-        }
-        if (expr->whenSubject) {
-            expandExprInPlace(expr->whenSubject, hostNextLocal, depth);
-        }
-        for (auto& e : expr->whenEntries) {
-            for (auto& c : e.conditions) {
-                if (c.expr) {
-                    expandExprInPlace(c.expr, hostNextLocal, depth);
-                }
-            }
-            if (e.body) {
-                expandExprInPlace(e.body, hostNextLocal, depth);
-            }
-        }
-        for (auto& s : expr->stmts) {
-            expandStmtInPlace(s, hostNextLocal, depth);
-        }
-        if (expr->tailExpr) {
-            expandExprInPlace(expr->tailExpr, hostNextLocal, depth);
-        }
-        if (expr->returnValue) {
-            expandExprInPlace(expr->returnValue, hostNextLocal, depth);
-        }
-        for (auto& te : expr->templateExprs) {
-            expandExprInPlace(te, hostNextLocal, depth);
-        }
-
+        expandChildren(*expr, hostNextLocal, depth);
         // 若当前节点是对 inline 函数的调用，原地展开并递归展开结果内部可能引入的新 inline 调用
-        if ((expr->kind == HirExpr::Kind::Call || expr->kind == HirExpr::Kind::MethodCall) && expr->symbolId < m_mod.functions.size() && m_mod.functions[expr->symbolId].isInline) {
+        if (isInlineCall(*expr)) {
+            if (depth >= 64) {
+                m_diag.error(expr->loc, "inline expansion depth limit exceeded");
+                return;
+            }
             expr = inlineFunctionCall(*expr, hostNextLocal);
             expandExprInPlace(expr, hostNextLocal, depth + 1);
         }
@@ -1346,12 +887,13 @@ private:
 
     HirModule& m_mod;
     DiagnosticEngine& m_diag;
-    std::vector<std::unique_ptr<HirExpr>> m_origInlineBodies;
-    uint32_t m_nextLoopId = 100000u;
-    uint32_t m_nextInlineBlockId = 1u;
 };
 
 } // namespace
+
+std::unique_ptr<HirExpr> cloneHir(const HirExpr& src) {
+    return HirCloner{}.clonePlainExpr(src);
+}
 
 void inlineHirModule(HirModule& mod, DiagnosticEngine& diag) {
     HirInliner inliner(mod, diag);

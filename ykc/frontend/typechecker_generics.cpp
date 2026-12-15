@@ -1699,15 +1699,8 @@ uint32_t TypeChecker::instantiateGenericFunc(const GenericFuncTemplate& tmpl, si
     // B3-5 规范化：inline 泛型函数按具体实参特化；非 inline 泛型函数对不需要运行期类型的引用实参共享 AnyRef
     std::vector<TypeId> canonArgs(rawArgs.size(), INVALID_TYPE_ID);
     for (size_t i = 0; i < rawArgs.size(); ++i) {
-        bool needsRt = f.isInline || (i < tmpl.paramNeedsRuntimeType.size() && tmpl.paramNeedsRuntimeType[i]);
-        if (m_types.isReference(rawArgs[i]) && !needsRt) {
-            canonArgs[i] = m_types.anyRefType();
-            if (rawArgs[i] != m_types.anyRefType()) {
-                outUsedSharing = true;
-            }
-        } else {
-            canonArgs[i] = rawArgs[i];
-        }
+        canonArgs[i] = canonicalArgument(m_types, rawArgs[i], f.isInline, tmpl.paramNeedsRuntimeType, i);
+        outUsedSharing |= canonArgs[i] != rawArgs[i];
     }
 
     (void)tmplId;
@@ -1802,6 +1795,8 @@ uint32_t TypeChecker::instantiateGenericFunc(const GenericFuncTemplate& tmpl, si
     sig.ownerFileId = tmpl.ownerFileId;
 
     HirFunction hf;
+    hf.runtimeTypeRequired = tmpl.paramNeedsRuntimeType;
+    hf.canonicalArguments = canonArgs;
     hf.loc = f.loc;
     hf.sourceFile = tmpl.sourceFile;
     hf.ownerNamespace = tmpl.ownerNamespace;
@@ -2184,6 +2179,7 @@ std::unique_ptr<HirExpr> TypeChecker::tryResolveGenericFuncCall(const AstExpr& e
         out->kind = HirExpr::Kind::Call;
         out->loc = expr.loc;
         out->symbolId = fid;
+        out->genericCall = std::make_shared<HirGenericCall>(HirGenericCall{inferred, logicalParams});
         out->type = sig.returnType;
         out->callArgs = checkAndOrderCallArgs(argViews, logicalParams, sig.paramNames, sig.paramDefaults, 0u, nullptr, &callSigCopy);
         if (usedSharing && m_types.isValid(logicalRet) && logicalRet != out->type) {
@@ -2473,6 +2469,7 @@ std::unique_ptr<HirExpr> TypeChecker::tryResolveGenericExtCall(const AstExpr& ex
         out->kind = HirExpr::Kind::MethodCall;
         out->loc = expr.loc;
         out->symbolId = fid;
+        out->genericCall = std::make_shared<HirGenericCall>(HirGenericCall{chosenInferred, logicalParams});
         out->isMutatingCall = true;
         std::string errReason;
         if (!rawRecvAst || !checkLValue(*rawRecvAst, out->mutatingLValue, true, errReason)) {
@@ -2491,6 +2488,7 @@ std::unique_ptr<HirExpr> TypeChecker::tryResolveGenericExtCall(const AstExpr& ex
     out->kind = HirExpr::Kind::Call;
     out->loc = expr.loc;
     out->symbolId = fid;
+    out->genericCall = std::make_shared<HirGenericCall>(HirGenericCall{chosenInferred, logicalParams});
     out->type = sigCopy.returnType;
     out->callArgs.push_back(HirCallArgInit{0u, coerceExprToType(std::move(recv), sigCopy.paramTypes[0], expr.loc, nullptr)});
     for (auto& a : ordered) {
@@ -2820,6 +2818,7 @@ std::unique_ptr<HirExpr> TypeChecker::tryResolveGenericMethodCall(const AstExpr&
     out->kind = HirExpr::Kind::MethodCall;
     out->loc = expr.loc;
     out->symbolId = fid;
+    out->genericCall = std::make_shared<HirGenericCall>(HirGenericCall{chosenInferred, logicalParams});
     out->isMutatingCall = sigCopy.isMutating;
     if (sigCopy.isMutating) {
         if (implicitThisCtx != nullptr) {
@@ -3082,6 +3081,7 @@ std::unique_ptr<HirExpr> TypeChecker::resolveGenericMethodRefExpr(const AstExpr&
             call->kind = HirExpr::Kind::MethodCall;
             call->loc = expr.loc;
             call->symbolId = sig.id;
+            call->genericCall = std::make_shared<HirGenericCall>(HirGenericCall{chosen.inferred, logicalParams});
             call->type = sig.returnType;
             call->object = std::move(rExpr);
             size_t argBaseParamIdx = meta.isSingleton ? 1u : 2u;
@@ -3126,6 +3126,7 @@ std::unique_ptr<HirExpr> TypeChecker::resolveGenericMethodRefExpr(const AstExpr&
         call->kind = HirExpr::Kind::MethodCall;
         call->loc = expr.loc;
         call->symbolId = sig.id;
+        call->genericCall = std::make_shared<HirGenericCall>(HirGenericCall{chosen.inferred, logicalParams});
         call->type = sig.returnType;
         call->object = std::move(recvGet);
         for (size_t pi = 1; pi < sig.paramTypes.size(); ++pi) {

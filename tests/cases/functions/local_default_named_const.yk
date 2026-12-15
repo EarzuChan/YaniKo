@@ -9,6 +9,12 @@ fun trace(tag: String, v: Int): Int {
 
 fun calc(a: Int, b: Int = a * 2, c: Int = b + 1): Int = a * 100 + b * 10 + c
 
+fun choose(x: Int, y: Int = when (x) { 1 -> 2; else -> 3 }): Int = y
+fun fromCaller(x: Int): Int = choose(1) + x
+fun captureDefault(x: Int, read: () -> Int = { x }): Int = read()
+inline fun addOne(x: Int, y: Int = x + 1): Int = y
+inline fun nested(x: Int, y: Int? = null, z: Int = y ?: calc(x + 1)): Int = z
+
 fun outerCalc(base: Int, scale: Int): Int {
     val offset = 5
     fun rec(n: Int): Int = if (n <= 0) offset + base else n * scale + rec(n - 1)
@@ -23,4 +29,9 @@ fun main() {
     val r = calc(c = trace("C", 1), a = trace("A", 2))
     println("named=${r} order=${evalOrder}")
     println("local=${outerCalc(10, 2)}")
+    println(fromCaller(0))
+    println(captureDefault(3))
+    println(addOne(trace("D", 3)))
+    println(nested(2))
+    println(evalOrder)
 }
