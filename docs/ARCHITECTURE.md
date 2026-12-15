@@ -25,24 +25,49 @@ YaniKo（源文件后缀 `.yk`，命令行工具 `yani`）是一门面向 Window
 
 构建目标（`xmake.lua`，默认 `clang-cl` 工具链并自动导出 `compile_commands.json`）：`ykrt_core`、`ykrt_vm`、`ykimage_support`、`ykc`、`yani`、`yani_host`、`yk_std_modules`、`c_header_check`、`c_aot_image_header_check`、`yk_ext_test`、`yk_ext_iso_a`、`yk_ext_iso_b`、`yk_tests`、`pure_aot_test`、`host_tests`，以及自定义任务 `format-check`、`test-all`。
 
+## 当前编译与运行路径
+
 ```mermaid
 flowchart LR
-    SRC[".yk 源码 / 依赖源码"] --> FE["ykc 前端\n解析 + 类型推导"]
-    YKLIB_IN[".yklib 依赖契约包"] --> HIR["Typed HIR"]
-    FE --> HIR
-    PLUGIN["外部编译器插件\n(.dll 或宿主内存 Pass)"] <--> HIR
-    HIR --> MONO["内联 + 泛型实例化\n(值类型特化 / 引用类型共享)"]
-    MONO --> BC["字节码 (.ykb)"]
-    MONO --> C11["生成 C11 源码"]
+    SRC[".yk 源码 / 依赖源码"] --> FE["词法与语法分析"]
+    FE --> TC["类型检查、泛型实例化与模块契约"]
+    TC --> HIR["Typed HIR"]
+    HIR --> INLINE["内联展开"]
+    INLINE --> LIR["共用 CFG LIR"]
+    LIR --> BC["字节码 (.ykb)"]
+    LIR --> C11["生成 C11 源码"]
     C11 --> LLVM["Clang + lld-link\n(Windows-MSVC target)"]
-    LLVM --> YKN["模块映像 (.ykn)\n每架构一份，可装进 .yklib"]
+    LLVM --> YKN["模块映像 (.ykn)，每架构一份"]
     YKN -->|"运行时装载（文件 / 字节）"| HOST
-    BC -->|"运行时加载 / 热替换"| HOST
+    BC -->|"运行时加载"| HOST
     subgraph HOST["宿主进程（一份 ykrt 代码）"]
         S1["空间 A：堆 + 顶层状态 + 模块表 + 导入表"]
         S2["空间 B ..."]
     end
 ```
+
+## Typed HIR 变换边界（M5pre / M5 目标）
+
+当前类型检查期间已产生泛型实例并计算模块契约。下图是 [B7-1](./adr/batch7/1：TypedHIR阶段划分与泛型实例化时序.md) 确定的目标路径。M5pre 以空变换阶段跑通，M5 再接入外部 Pass。
+
+```mermaid
+flowchart TD
+    T["逻辑 Typed HIR：已解析的声明、调用与模板"] --> P["按声明顺序执行 Pass"]
+    P --> V["校验改动及受影响的引用"]
+    V -->|还有 Pass| P
+    V -->|通过且全部完成| S["保留变换后的公开泛型与内联模板"]
+    T -->|无插件| S
+    S --> G["确定泛型实例与归属"]
+    G --> I["内联展开"]
+    I --> F["全量 HIR 校验"]
+    F --> C["模块契约定稿"]
+    S -->|展开前的模板| C
+    C --> L["共用 CFG LIR"]
+```
+
+- **插件宿主**位于 `ykc`。CLI 加载的 DLL 与嵌入宿主注册的 Pass 共用 C11 接口和校验路径。插件处理逻辑 HIR，不依赖所选后端。运行时无需加载编译器插件。
+- **变换职责**由插件指定变换意图、隐藏参数来源与传播规则，编译器维护函数身份、调用、捕获、分派和实例的一致性。直接改写实现签名，不保留旧签名包装入口，见 [B7-4](./adr/batch7/4：逻辑签名、隐藏参数与直接签名变换.md)。
+- **跨模块边界**由定义方提供最终调用契约和已改写的可复用模板。使用方消费模板时不重复织入。ABI 与函数体指纹分别反映最终实现签名和展开前模板，见 [B7-5](./adr/batch7/5：插件变换后的模块契约与函数体指纹.md)。
 
 ## 部署形态
 
@@ -88,7 +113,7 @@ flowchart LR
 模块（Module）是编译、分发与 `internal` 可见性的单位：一个 `yaniko.module.yaml`（严格 YAML 1.2 子集，见 [B5-1](./adr/batch5/1：yani.yaml模块清单与依赖隔离边界.md)、[B6-2](./adr/batch6/2：模块清单拆为几个yaniko.xxx.yaml.md)）对应一个模块，声明模块名、依赖项（默认私有，`api: true` 表示公开透出；私有依赖符号不得出现在本模块 `public` 签名、`public inline` 体、`public` 泛型体及 `@PublishedApi` 声明中）、外部 DLL 搜索目录及后续挂载的编译器插件与打包架构，编译产出单个模块的 `.ykn` 或 `.ykb`（不合并打入依赖模块代码）。本机私有 CLI 环境配置（如 `llvm_dir`）物理隔离在列入 `.gitignore` 的 `yaniko.local.yaml` 中，仅由 `cli` 向上查找读取，`ykc` 与 `compiler.h` 完全不感知。标准库本身是名为 `std` 的独立模块（所有非 `std` 模块默认隐式 `api: true` 依赖 `std`，见 [B5-2](./adr/batch5/2：std独立模块、两层命名空间与Boxed改名.md)）。空间内所有模块地位平等、无主从之分；ykrt 不内置磁盘模块搜索路径，由宿主在安全点按依赖拓扑序（含率先装入 `std`）显式装载并立即执行顶层初始化（见 [B4-1](./adr/batch4/1：空间外部能力、描述符魔数与模块装载模型.md)）。模块内的命名空间（`namespace`）只负责命名，规则见 [LANG.md](./LANG.md)。第三方库支持两种引入形态（详见 [B1-7：模块契约与yklib依赖分发](./adr/batch1/7：模块契约与yklib依赖分发.md)）：
 
 - **源码依赖**：直接引用含 `yaniko.module.yaml` 的本地目录参与联合编译。
-- **预编译契约包（`.yklib`）**：内含模块契约（导出符号、版本、契约指纹与所需系统 DLL）、供下游实例化泛型与内联的 Typed HIR、非泛型代码与引用类型规范实例的 `.ykb` 字节码，以及每个目标架构一份 `.ykn` 模块映像。
+- **预编译契约包（`.yklib`，M6 目标）**：内含模块契约（导出符号、版本、契约指纹与所需系统 DLL）、供下游实例化泛型与内联的 Typed HIR、非泛型代码与引用类型规范实例的 `.ykb` 字节码，以及每个目标架构一份 `.ykn` 模块映像。
 
 `.ykb` 文件头带魔数 `0D 00 07 21` 与格式版本号：同一大版本内向后兼容，大版本不同拒绝加载。ykrt-vm 加载 `.ykb` 时做结构校验，防止损坏文件导致崩溃（这不是安全沙箱）。`.ykn` 保持标准 PE 头并在 `YkModuleDesc` 首字段携带魔数 `0x0D000721`，装载时校验魔数、ykrt ABI 版本与各导入项的契约指纹，不匹配即拒绝装载（见 [B3-4](./adr/batch3/4：原生模块映像与空间导入表.md)、[B4-1](./adr/batch4/1：空间外部能力、描述符魔数与模块装载模型.md)）。
 
