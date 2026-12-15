@@ -8638,9 +8638,10 @@ void TypeChecker::synthesizeTypeSpecialMembers(StructMeta& meta, HirModule& mod)
             auto otherRef = std::make_unique<HirExpr>();
             otherRef->kind = HirExpr::Kind::ParamRef;
             otherRef->loc = stAst.loc;
-            otherRef->type = meta.typeId;
+            otherRef->type = params[1].type;
             otherRef->symbolId = 1u;
-            callEq->callArgs.push_back(HirCallArgInit{1u, std::move(otherRef)});
+            // 保留虚表入口的 AnyRef 参数类型，在转调具体 equals 时显式恢复接收者类型。
+            callEq->callArgs.push_back(HirCallArgInit{1u, wrapUncheckedRefCastIfNeeded(std::move(otherRef), meta.typeId)});
 
             auto retEq = std::make_unique<HirExpr>();
             retEq->kind = HirExpr::Kind::Return;
@@ -9882,8 +9883,7 @@ HirModule TypeChecker::check(const AstModule& userAst) {
     return checkFiles(files);
 }
 
-HirModule TypeChecker::checkFiles(const std::vector<ModuleFileInput>& files) {
-    HirModule mod;
+void TypeChecker::checkDeclarations(const std::vector<ModuleFileInput>& files, HirModule& mod) {
     mod.moduleName = m_moduleName;
     mod.sourceFile = m_sourceFile;
     m_hirMod = &mod;
@@ -10176,11 +10176,7 @@ HirModule TypeChecker::checkFiles(const std::vector<ModuleFileInput>& files) {
     drainPendingGenericInstantiations(mod);
     checkInterfaceDefaults(mod);
     drainPendingGenericInstantiations(mod);
-    finalizeModuleContractsAndImports(mod);
-
     m_hirMod = nullptr;
-    mod.types = m_types;
-    return mod;
 }
 
 } // namespace yk

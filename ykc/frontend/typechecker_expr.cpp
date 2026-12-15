@@ -1,4 +1,5 @@
 #include "frontend/typechecker.hpp"
+#include "frontend/hir_visit.hpp"
 
 #include <limits>
 
@@ -1445,36 +1446,13 @@ std::unique_ptr<HirExpr> TypeChecker::checkDefaultExprImpl(const AstExpr& expr, 
     }
     auto res = checkExpr(expr, expectedType, false);
     // 把 ParamRef / ThisRef 转为 CallArgParamRef 供调用点读取对应参数槽
-    auto rewrite = [&](auto& self, HirExpr* node) -> void {
-        if (node == nullptr) {
-            return;
-        }
-        if (node->kind == HirExpr::Kind::ParamRef) {
-            node->kind = HirExpr::Kind::CallArgParamRef;
-        } else if (node->kind == HirExpr::Kind::ThisRef) {
-            node->kind = HirExpr::Kind::CallArgParamRef;
-            node->symbolId = 0u;
-        }
-        self(self, node->object.get());
-        self(self, node->indexExpr.get());
-        self(self, node->operand.get());
-        self(self, node->lhs.get());
-        self(self, node->rhs.get());
-        self(self, node->cond.get());
-        self(self, node->thenBranch.get());
-        self(self, node->elseBranch.get());
-        self(self, node->returnValue.get());
-        for (auto& a : node->callArgs) {
-            self(self, a.value.get());
-        }
-        for (auto& e : node->templateExprs) {
-            self(self, e.get());
-        }
-        for (auto& e : node->arrayElems) {
-            self(self, e.get());
-        }
-    };
-    rewrite(rewrite, res.get());
+    if (res) {
+        rewriteDefaultRefs(*res, [](HirExpr& node) {
+            if (node.kind == HirExpr::Kind::ThisRef)
+                node.symbolId = 0u;
+            node.kind = HirExpr::Kind::CallArgParamRef;
+        });
+    }
     popScope();
     m_state = std::move(saved);
     return res;
@@ -4658,70 +4636,18 @@ std::unique_ptr<HirExpr> TypeChecker::checkLambdaExpr(const AstExpr& expr, TypeI
         m_types.finalizeClassLayout(envClsId, std::move(envFields));
         m_types.refreshCompositeLayouts();
         fn->params[0].type = envClsId;
-        // 遍历当前 lambda 最终存活的 HIR 子树回填 __env 参数类型，避免暂态节点释放导致悬空指针
-        auto patchLValue = [&](auto& selfExpr, HirLValue& lv) -> void {
-            selfExpr(selfExpr, lv.rootExpr.get());
-            for (auto& st : lv.steps) {
-                selfExpr(selfExpr, st.indexExpr.get());
-            }
-        };
-        auto patchExpr = [&](auto& selfExpr, HirExpr* node) -> void {
-            if (node == nullptr) {
-                return;
-            }
-            if (node->kind == HirExpr::Kind::ParamRef && node->symbolId == 0u) {
-                node->type = envClsId;
-            }
-            for (auto& te : node->templateExprs) {
-                selfExpr(selfExpr, te.get());
-            }
-            selfExpr(selfExpr, node->object.get());
-            selfExpr(selfExpr, node->indexExpr.get());
-            selfExpr(selfExpr, node->safeAction.get());
-            selfExpr(selfExpr, node->fallbackExpr.get());
-            for (auto& ea : node->enumPayloadArgs) {
-                selfExpr(selfExpr, ea.get());
-            }
-            selfExpr(selfExpr, node->operand.get());
-            selfExpr(selfExpr, node->lhs.get());
-            selfExpr(selfExpr, node->rhs.get());
-            for (auto& ca : node->callArgs) {
-                selfExpr(selfExpr, ca.value.get());
-                patchLValue(selfExpr, ca.mutPtrLValue);
-            }
-            patchLValue(selfExpr, node->mutatingLValue);
-            selfExpr(selfExpr, node->arrayInitBody.get());
-            for (auto& ae : node->arrayElems) {
-                selfExpr(selfExpr, ae.get());
-            }
-            for (auto& ce : node->closureCaptureExprs) {
-                selfExpr(selfExpr, ce.get());
-            }
-            selfExpr(selfExpr, node->cond.get());
-            selfExpr(selfExpr, node->thenBranch.get());
-            selfExpr(selfExpr, node->elseBranch.get());
-            selfExpr(selfExpr, node->whenSubject.get());
-            for (auto& we : node->whenEntries) {
-                for (auto& wc : we.conditions) {
-                    selfExpr(selfExpr, wc.expr.get());
-                }
-                selfExpr(selfExpr, we.body.get());
-            }
-            for (auto& st : node->stmts) {
-                if (!st) {
-                    continue;
-                }
-                selfExpr(selfExpr, st->value.get());
-                patchLValue(selfExpr, st->lvalue);
-                selfExpr(selfExpr, st->cond.get());
-                selfExpr(selfExpr, st->body.get());
-                selfExpr(selfExpr, st->iterable.get());
-                selfExpr(selfExpr, st->expr.get());
-            }
-            selfExpr(selfExpr, node->tailExpr.get());
-            selfExpr(selfExpr, node->returnValue.get());
-        };
-        patchExpr(patchExpr, bodyHir.get());
+        // 闭包捕获表达式属于外层，嵌套函数体有独立的参数编号。
+        if (bodyHir) {
+            transformHir(
+                *bodyHir, [](auto&) {},
+                [&]<class N>(N& node) {
+                    if constexpr (std::is_same_v<N, HirExpr>) {
+                        if (node.kind == HirExpr::Kind::ParamRef && node.symbolId == 0u)
+                            node.type = envClsId;
+                    }
+                    return !std::is_same_v<N, HirFunction>;
+                });
+        }
     }
 
     fn->returnType = finalRet;

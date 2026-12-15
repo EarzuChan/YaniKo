@@ -1,0 +1,37 @@
+struct Counter(var value: Int) {
+    mutating inline fun add(delta: Int) {
+        value += delta
+    }
+}
+
+class Table {
+    var cell = Counter(3)
+    operator fun get(row: Int, col: Int): Counter = cell
+    operator fun set(row: Int, col: Int, item: Counter) {
+        cell = item
+    }
+}
+
+val TABLE = Table()
+
+fun table(): Table {
+    println("receiver")
+    return TABLE
+}
+
+inline fun mark(n: Int): Int {
+    println(n)
+    return n
+}
+
+fun update(t: Table, row: Int, col: Int): () -> Unit = {
+    t[mark(row), mark(col)] = Counter(9)
+}
+
+fun main() {
+    table()[mark(1), mark(2)].add(mark(4))
+    println(TABLE.cell.value)
+    val applyUpdate = update(TABLE, 5, 6)
+    applyUpdate()
+    println(TABLE.cell.value)
+}

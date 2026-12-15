@@ -29,7 +29,7 @@ fun main() {
 - `cli/`：`yani` 命令行工具与 `yani-host` 最小宿主壳
 - `tests/`：单元测、纯 AOT 宿主测试、双模混跑宿主测试与 `.yk` 双模一致性用例集
 
-**当前状态**：M1 ~ M4、M4ex（`xmake` 构建系统、Clang/LLD AOT 工具链与 `yaniko.module.yaml` / `yaniko.local.yaml` 清单解耦）、M4ex2（一等定长数组 `Array<T>`、零拷贝切片 `Slice<T>` / `MutableSlice<T>`、零值初始化 `zeroed<T>()`、`Array<UByte>` 二进制底座与互操作属性全拼化）及 M4ex3（`std.ffi` 作用域内存固定 `memScope` 与原生裸指针字符串/字节读写）已完成。
+**当前状态**　M1 至 M4、M4ex 系列及 [M5pre](docs/proj/m5pre.md) 已完成。下一阶段为 [M5 编译器插件系统与测试框架](docs/proj/m5.md)。各阶段成果见[路线图](docs/proj/ROADMAP.md)。
 
 ## 构建与测试
 

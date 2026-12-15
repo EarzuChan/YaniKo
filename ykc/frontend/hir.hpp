@@ -138,6 +138,16 @@ struct HirCapture {
     uint32_t innerParamIndex = 0;
 };
 
+// 调用点保留规范化前的实参和已解析参数类型，实例编号仍指向共享实现。
+inline TypeId canonicalArgument(const TypeTable& types, TypeId raw, bool isInline, const std::vector<bool>& runtime, size_t index) {
+    return !isInline && !(index < runtime.size() && runtime[index]) && types.isReference(raw) ? types.anyRefType() : raw;
+}
+
+struct HirGenericCall {
+    std::vector<TypeId> arguments;
+    std::vector<TypeId> parameters;
+};
+
 struct HirExpr {
     enum class Kind : uint8_t {
         IntLit,
@@ -268,6 +278,7 @@ struct HirExpr {
     std::unique_ptr<HirExpr> rhs;
 
     // 函数/构造/方法调用
+    std::shared_ptr<const HirGenericCall> genericCall;
     std::vector<HirCallArgInit> callArgs;
     bool isMutatingCall = false;
     HirLValue mutatingLValue;
@@ -421,6 +432,13 @@ struct HirFunction {
     std::string name;
     std::vector<HirParam> params;
     TypeId returnType = INVALID_TYPE_ID;
+    std::string declarationModule;
+    bool privateDependency = false;
+    uint32_t templateId = INVALID_LIR_ID;
+    uint32_t instanceRevision = 0;
+    std::vector<bool> runtimeTypeRequired;
+    std::vector<TypeId> canonicalArguments;
+    std::unique_ptr<HirExpr> unexpandedBody;
     bool isExprBody = false;
     bool isInline = false;
     bool isPublishedApi = false;
@@ -466,10 +484,28 @@ struct HirContractEntry {
     uint64_t hash = 0;
 };
 
+// 模板按源码声明去重。只有已检查的实例才有带类型的函数体。
+struct HirTemplate {
+    std::string name;
+    std::string sourceFile;
+    SourceLoc loc;
+    std::vector<AstTypeParam> parameters;
+    std::vector<AstWhereConstraint> constraints;
+    std::vector<uint32_t> instances;
+    bool dependency = false;
+    bool published = false;
+    bool typeDeclaration = false;
+    uint32_t revision = 0;
+    // 函数编号与类型编号属于不同编号空间。类型实例包含规范实例及其逻辑视图。
+    std::vector<TypeId> typeInstances;
+};
+
 struct HirModule {
     std::string moduleName;
     std::string sourceFile;
     TypeTable types;
+    std::unordered_map<uint64_t, size_t> interfaceSlotCounts;
+    std::vector<HirTemplate> templates;
     std::vector<HirGlobalVar> globals;
     std::vector<HirFunction> functions;
     std::vector<HirSingleton> singletons;

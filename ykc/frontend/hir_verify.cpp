@@ -1,0 +1,370 @@
+#include "frontend/hir_verify.hpp"
+#include "frontend/hir_visit.hpp"
+#include <algorithm>
+
+namespace yk {
+std::unique_ptr<HirExpr> HirBuilder::integer(TypeId type, uint64_t bits, SourceLoc loc) const {
+    if (!m_types.isValid(type) || !m_types.isInteger(type))
+        return {};
+    auto e = std::make_unique<HirExpr>();
+    e->kind = HirExpr::Kind::IntLit;
+    e->type = type;
+    e->rawIntBits = bits;
+    e->loc = loc;
+    return e;
+}
+bool HirBuilder::replace(std::unique_ptr<HirExpr>& slot, std::unique_ptr<HirExpr> value) const {
+    if (!slot || !value || !m_types.isValid(value->type) || value->type != slot->type)
+        return false;
+    slot = std::move(value);
+    return true;
+}
+
+namespace {
+using E = HirExpr::Kind;
+using S = HirStmt::Kind;
+struct Verifier {
+    const HirModule& mod;
+    DiagnosticEngine& diag;
+    const TypeTable& types;
+    bool expanded;
+    const HirFunction* fn = nullptr;
+    std::vector<uint32_t> loops, blocks;
+    std::vector<uint32_t> localFunctions;
+    std::vector<TypeId> localTypes;
+    bool exposed = false;
+    void dispatch(uint64_t hash, uint32_t slot, SourceLoc loc) {
+        auto it = mod.interfaceSlotCounts.find(hash);
+        if (!hash || it == mod.interfaceSlotCounts.end() || slot >= it->second)
+            error(loc, "invalid virtual dispatch");
+    }
+    void error(SourceLoc loc, const std::string& msg) {
+        diag.error(fn && !fn->sourceFile.empty() ? fn->sourceFile : mod.sourceFile, loc, "invalid HIR in '" + (fn ? fn->name : mod.moduleName) + "': " + msg);
+    }
+    bool compatible(TypeId a, TypeId b) const {
+        return types.isValid(a) && types.isValid(b) && (a == b || a == types.nothingType() || types.isSubtype(a, b) || types.canonicalOf(a) == types.canonicalOf(b));
+    }
+    template <class N> void children(const N& n) {
+        hirChildren(n, [&](const auto& child) {
+            if constexpr (requires { child.get(); }) {
+                if (child)
+                    check(*child);
+            } else
+                check(child);
+        });
+    }
+    void check(const HirCapture& cap) {
+        if (!types.isValid(cap.type) || !fn || cap.innerParamIndex >= fn->params.size())
+            error(fn ? fn->loc : SourceLoc{}, "invalid capture");
+    }
+    void checkBodyResult(const HirFunction& f, const HirExpr& body) {
+        // 块体由各个 return 提供结果，Unit 表达式体允许丢弃末值。
+        if (f.isExprBody && f.returnType != types.unitType() && !compatible(body.type, f.returnType))
+            error(body.loc, "expression body result type mismatch");
+    }
+    void check(const HirFunction& f, bool snapshot = false) {
+        auto outer = fn;
+        fn = &f;
+        if (f.templateId != INVALID_LIR_ID && (f.templateId >= mod.templates.size() || mod.templates[f.templateId].revision != f.instanceRevision))
+            error(f.loc, "stale generic instance");
+        if (!types.isValid(f.returnType))
+            error(f.loc, "invalid return type");
+        for (auto& p : f.params)
+            if (!types.isValid(p.type))
+                error(p.loc, "invalid parameter type");
+        for (auto& c : f.captures)
+            if (!outer || c.outerVarId >= (c.outerIsParam ? outer->params.size() : outer->localCount))
+                error(f.loc, "capture outside enclosing function");
+        auto saved = std::move(loops);
+        loops.clear();
+        auto outerTypes = std::move(localTypes);
+        localTypes.assign(f.localCount, INVALID_TYPE_ID);
+        const auto& body = snapshot ? f.unexpandedBody : f.body;
+        if (body)
+            checkBodyResult(f, *body);
+        if (snapshot)
+            check(*body);
+        else
+            children(f);
+        localTypes = std::move(outerTypes);
+        loops = std::move(saved);
+        fn = outer;
+    }
+    void check(const HirLValue& lv) {
+        if (!types.isValid(lv.rootType))
+            error(lv.loc, "invalid lvalue type");
+        if (fn && lv.rootKind == HirLValue::RootKind::Local && lv.rootId >= fn->localCount)
+            error(lv.loc, "invalid local lvalue");
+        if (lv.rootKind == HirLValue::RootKind::Global && lv.rootId >= mod.globals.size())
+            error(lv.loc, "invalid global lvalue");
+        if (lv.rootKind == HirLValue::RootKind::Expr && !lv.rootExpr)
+            error(lv.loc, "missing lvalue receiver");
+        for (auto& step : lv.steps) {
+            if ((step.kind == HirLValueStep::Kind::Index || step.kind == HirLValueStep::Kind::RawArrayIndex) && !step.indexExpr)
+                error(step.loc, "missing index");
+            for (auto& arg : step.indexArgs)
+                if (!arg)
+                    error(step.loc, "missing index argument");
+        }
+        children(lv);
+    }
+    void check(const HirStmt& s) {
+        bool loop = s.kind == S::For || s.kind == S::While || s.kind == S::DoWhile;
+        if (loop)
+            loops.push_back(s.loopId);
+        if ((loop && !s.body) || (s.kind == S::LocalFunc && !s.localFunc) || (s.kind == S::Assign && !s.value))
+            error(s.loc, "missing statement operand");
+        if (loop && s.kind != S::For && (!s.cond || s.cond->type != types.booleanType()))
+            error(s.loc, "invalid loop condition");
+        if (s.kind == S::For && !s.iterable)
+            error(s.loc, "missing iterable");
+        auto declareLocal = [&](uint32_t id, TypeId type) {
+            if (!types.isValid(type))
+                error(s.loc, "invalid variable type");
+            if (fn && id < localTypes.size())
+                localTypes[id] = type;
+        };
+        if (s.kind == S::VarDecl || (s.kind == S::For && !s.forIsDestructure))
+            declareLocal(s.varId, s.varType);
+        for (auto& binding : s.destructureItems)
+            if (!binding.isWildcard)
+                declareLocal(binding.varId, binding.varType);
+        children(s);
+        if (loop)
+            loops.pop_back();
+    }
+    void call(const HirExpr& e) {
+        if (e.symbolId >= mod.functions.size()) {
+            error(e.loc, "unknown call target");
+            return;
+        }
+        auto& callee = mod.functions[e.symbolId];
+        if (exposed && callee.privateDependency)
+            error(e.loc, "private dependency in public template");
+        if (!callee.body && !callee.isNative && !callee.isExternal && !callee.isImported && !callee.isBuiltin && !callee.isPrelude && expanded)
+            error(e.loc, "unresolved call to " + callee.name);
+        if (e.kind == E::MethodCall && !e.object && !e.isMutatingCall)
+            error(e.loc, "missing receiver");
+        if (expanded && callee.isInline)
+            error(e.loc, "unexpanded inline call");
+        const size_t offset = e.kind == E::MethodCall ? 1 : 0;
+        if (e.callArgs.size() + offset != callee.params.size()) {
+            error(e.loc, "argument count for " + callee.name);
+            return;
+        }
+        if (!compatible(callee.returnType, e.type) && !compatible(e.type, callee.returnType))
+            error(e.loc, "result type for " + callee.name);
+        if (e.genericCall) {
+            if (e.genericCall->parameters.size() != callee.params.size())
+                error(e.loc, "invalid logical signature");
+            if (e.genericCall->arguments.size() != callee.canonicalArguments.size())
+                error(e.loc, "generic arity mismatch");
+            else
+                for (size_t i = 0; i < callee.canonicalArguments.size(); ++i) {
+                    auto raw = e.genericCall->arguments[i], key = callee.canonicalArguments[i];
+                    if (canonicalArgument(types, raw, callee.isInline, callee.runtimeTypeRequired, i) != key)
+                        error(e.loc, "generic instance key mismatch");
+                }
+            for (auto t : e.genericCall->arguments)
+                if (!types.isValid(t))
+                    error(e.loc, "invalid logical type argument");
+        }
+        std::vector<bool> seen(callee.params.size());
+        for (auto& a : e.callArgs) {
+            if (a.paramIndex < offset || a.paramIndex >= seen.size() || seen[a.paramIndex] || (!a.value && !a.isMutPtr)) {
+                error(e.loc, "invalid argument slot for " + callee.name);
+                continue;
+            }
+            seen[a.paramIndex] = true;
+            if (!a.value)
+                continue;
+            auto actual = a.value->type;
+            auto physical = callee.params[a.paramIndex].type;
+            if (compatible(actual, physical))
+                continue;
+            if (e.genericCall && a.paramIndex < e.genericCall->parameters.size() && compatible(actual, e.genericCall->parameters[a.paramIndex]))
+                continue;
+            // 泛型类的共享构造器以 AnyRef 接收可空引用。
+            if (types.isValid(callee.ownerStructType) && physical == types.anyRefType() && types.isNullableRef(actual)) {
+                const auto& shared = types.get(callee.ownerStructType).genericArgIsShared;
+                if (std::find(shared.begin(), shared.end(), true) != shared.end())
+                    continue;
+            }
+            error(a.value->loc, "argument type for " + callee.name + " (" + std::to_string(actual) + " vs " + std::to_string(physical) + ")");
+        }
+    }
+    void check(const HirExpr& e) {
+        if (!types.isValid(e.type)) {
+            error(e.loc, "invalid expression type");
+            return;
+        }
+        const auto saved = localFunctions.size();
+        if (e.propagateInlineTargetId != INVALID_LIR_ID && std::find(blocks.begin(), blocks.end(), e.propagateInlineTargetId) == blocks.end())
+            error(e.loc, "unknown propagation target");
+        switch (e.kind) {
+        case E::Block:
+        case E::InlineBlock:
+            if (e.kind == E::InlineBlock)
+                blocks.push_back(e.symbolId);
+            for (auto& stmt : e.stmts) {
+                if (!stmt)
+                    error(e.loc, "missing statement");
+                else if (stmt->localFunc)
+                    localFunctions.push_back(stmt->localFunc->id);
+            }
+            break;
+        case E::LocalFuncCall:
+            if (std::find(localFunctions.begin(), localFunctions.end(), e.symbolId) == localFunctions.end())
+                error(e.loc, "unknown local function");
+            break;
+        case E::IntLit:
+            if (!types.isInteger(e.type))
+                error(e.loc, "invalid integer literal");
+            break;
+        case E::StringLit:
+            if (e.type != types.stringType())
+                error(e.loc, "invalid string literal");
+            break;
+        case E::FloatLit:
+            if (!types.isFloat(e.type))
+                error(e.loc, "invalid float literal");
+            break;
+        case E::ClosureCall:
+            if (!e.object)
+                error(e.loc, "missing closure");
+            break;
+        case E::Return:
+            if (!fn)
+                error(e.loc, "return outside function");
+            else if (!e.isNonLocalReturn && !compatible(e.returnValue ? e.returnValue->type : types.unitType(), fn->returnType))
+                error(e.loc, "return type mismatch");
+            break;
+        case E::Call:
+        case E::MethodCall:
+            call(e);
+            break;
+        case E::VirtualCall:
+            if (!e.object)
+                error(e.loc, "missing virtual receiver");
+            dispatch(e.vcallIfaceHash, e.vcallSlotIdx, e.loc);
+            break;
+        case E::ClosureCreate:
+            if (!e.closureFunc || (e.closureEnvType == INVALID_TYPE_ID ? !e.closureCaptureExprs.empty() : !types.isValid(e.closureEnvType) || types.get(e.closureEnvType).fields.size() != e.closureCaptureExprs.size()))
+                error(e.loc, "invalid closure captures");
+            else if (types.isValid(e.closureEnvType)) {
+                auto& fields = types.get(e.closureEnvType).fields;
+                for (size_t i = 0; i < fields.size(); ++i)
+                    if (!e.closureCaptureExprs[i] || !compatible(e.closureCaptureExprs[i]->type, fields[i].type))
+                        error(e.loc, "capture type mismatch");
+            }
+            break;
+        case E::LocalRef:
+            if (fn && e.symbolId >= fn->localCount)
+                error(e.loc, "local outside function");
+            // 安全调用等隐式临时槽没有 VarDecl，只对有声明的槽核对引用类型。
+            else if (fn && types.isValid(localTypes[e.symbolId]) && localTypes[e.symbolId] != e.type)
+                error(e.loc, "local reference type mismatch");
+            break;
+        case E::ParamRef: {
+            if (!fn) {
+                error(e.loc, "parameter outside function");
+                break;
+            }
+            auto param = std::find_if(fn->params.begin(), fn->params.end(), [&](const auto& p) { return p.id == e.symbolId; });
+            if (param == fn->params.end())
+                error(e.loc, "parameter outside function");
+            else if (param->type != e.type)
+                error(e.loc, "parameter reference type mismatch");
+            break;
+        }
+        case E::GlobalRef:
+            if (e.symbolId >= mod.globals.size())
+                error(e.loc, "unknown global");
+            break;
+        case E::NullLit:
+            if (!types.isNullable(e.type))
+                error(e.loc, "null in non-null type");
+            break;
+        case E::BoolLit:
+            if (e.type != types.booleanType())
+                error(e.loc, "invalid Boolean literal");
+            break;
+        case E::Binary:
+            if (!e.lhs || !e.rhs)
+                error(e.loc, "missing binary operand");
+            break;
+        case E::If:
+            if (!e.cond || !e.thenBranch || e.cond->type != types.booleanType())
+                error(e.loc, "invalid condition");
+            break;
+        case E::Break:
+        case E::Continue:
+            if (std::find(loops.begin(), loops.end(), e.symbolId) == loops.end())
+                error(e.loc, "unknown loop");
+            break;
+
+        case E::InlineReturn:
+            if (std::find(blocks.begin(), blocks.end(), e.symbolId) == blocks.end())
+                error(e.loc, "unknown inline block");
+            break;
+        default:
+            break;
+        }
+        children(e);
+        localFunctions.resize(saved);
+        if (e.kind == E::InlineBlock)
+            blocks.pop_back();
+    }
+};
+} // namespace
+bool verifyHir(const HirModule& mod, DiagnosticEngine& diag, HirChanges changes, bool expanded) {
+    Verifier v{mod, diag, mod.types, expanded};
+    if (!changes.declarationsChanged) {
+        for (auto id : changes.bodies) {
+            if (id >= mod.functions.size())
+                v.error({}, "unknown changed function");
+            else
+                v.check(mod.functions[id]);
+        }
+        return !diag.hasErrors();
+    }
+    for (auto& f : mod.functions) {
+        if (f.id != &f - mod.functions.data())
+            v.error(f.loc, "function id mismatch");
+
+        if (f.isImported && (f.importModule.empty() || f.importModule == mod.moduleName))
+            v.error(f.loc, "invalid import owner");
+        if (f.body)
+            v.check(f);
+        if (f.unexpandedBody && expanded) {
+            v.expanded = false;
+            v.exposed = f.templateId < mod.templates.size() && mod.templates[f.templateId].published && !mod.templates[f.templateId].dependency;
+            v.check(f, true);
+            v.exposed = false;
+            v.expanded = true;
+        }
+    }
+    for (auto& g : mod.globals) {
+        if (g.id != &g - mod.globals.data() || !mod.types.isValid(g.type))
+            v.error(g.loc, "invalid global declaration");
+        if (g.initExpr)
+            v.check(*g.initExpr);
+    }
+    for (auto& [id, caps] : mod.localTypeCaptures) {
+        const auto& fields = mod.types.get(id).fields;
+        for (auto& c : caps)
+            if (c.innerParamIndex >= fields.size() || fields[c.innerParamIndex].type != c.type)
+                v.error({}, "invalid local type capture");
+    }
+    for (auto& t : mod.types.allTypes()) {
+        for (auto id : t.genericDisplayArgs)
+            if (!mod.types.isValid(id))
+                v.error({}, "invalid generic argument");
+        for (auto& table : t.itable)
+            for (auto id : table.methodFuncIds)
+                if (id != INVALID_LIR_ID && id >= mod.functions.size())
+                    v.error({}, "invalid dispatch target");
+    }
+    return !diag.hasErrors();
+}
+} // namespace yk

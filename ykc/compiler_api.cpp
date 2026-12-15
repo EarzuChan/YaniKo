@@ -3,7 +3,6 @@
 #include "backend/bytecode_emitter.hpp"
 #include "backend/c11_emitter.hpp"
 #include "common/diagnostic.hpp"
-#include "frontend/hir_inliner.hpp"
 #include "frontend/lexer.hpp"
 #include "frontend/parser.hpp"
 #include "frontend/typechecker.hpp"
@@ -21,6 +20,12 @@ struct YkCompileResult {
     std::vector<uint8_t> outputBytes;
     std::string moduleSymbol;
 };
+
+#ifdef YK_FAULT_TEST
+namespace yk {
+thread_local int compileFault = 0;
+}
+#endif
 
 extern "C" {
 
@@ -45,134 +50,138 @@ YkCompileResult* yk_compile(const YkCompileOptions* options) {
     return yk_compile_module(&mopt);
 }
 
-YkCompileResult* yk_compile_module(const YkCompileModuleOptions* options) {
-    auto* res = new (std::nothrow) YkCompileResult();
-    if (res == nullptr) {
-        return nullptr;
+static void compileModuleImpl(const YkCompileModuleOptions* options, YkCompileResult* res, yk::DiagnosticEngine& diag) {
+    std::string modName = options->module_name;
+    std::string primaryFile = (options->files[0].file_path != nullptr) ? options->files[0].file_path : "<memory>";
+
+    struct OwnedParsedFile {
+        std::string moduleName;
+        std::string filePath;
+        bool isDep = false;
+        bool isApiDep = true;
+        yk::AstModule ast;
+    };
+    std::vector<OwnedParsedFile> parsed;
+    size_t totalFiles = options->file_count;
+    bool hasExplicitStdDep = false;
+    if (options->deps != nullptr) {
+        for (size_t di = 0; di < options->dep_count; ++di) {
+            if (options->deps[di].module_name != nullptr && std::string(options->deps[di].module_name) == "std") {
+                hasExplicitStdDep = true;
+            }
+            totalFiles += options->deps[di].file_count;
+        }
+    }
+    const bool injectBuiltinStd = (modName != "std" && !hasExplicitStdDep);
+    if (injectBuiltinStd) {
+        totalFiles += yk::builtinStdSourceFiles().size();
+    }
+    parsed.reserve(totalFiles);
+
+    auto parseOne = [&](const char* fmod, const YkSourceFile& sf, bool isDep, bool isApiDep) {
+        std::string fpath = (sf.file_path != nullptr) ? sf.file_path : "<memory>";
+        std::string src(sf.source_utf8 != nullptr ? sf.source_utf8 : "", sf.source_len);
+        yk::DiagnosticEngine fdiag(fpath);
+        yk::Lexer lexer(std::move(src), fdiag);
+        auto tokens = lexer.tokenize();
+        yk::Parser parser(std::move(tokens), fdiag, std::string(fmod) == "std");
+        auto ast = parser.parseModule();
+        for (const auto& d : fdiag.items()) {
+            diag.error(d.file, yk::SourceLoc{d.line, d.column, 0, 0}, d.message);
+        }
+        parsed.push_back(OwnedParsedFile{fmod, std::move(fpath), isDep, isApiDep, std::move(ast)});
+    };
+
+    if (injectBuiltinStd) {
+        for (const auto& ef : yk::builtinStdSourceFiles()) {
+            YkSourceFile sf{ef.filePath, ef.sourceUtf8, ef.sourceLen};
+            parseOne("std", sf, true, true);
+        }
+    }
+    if (options->deps != nullptr) {
+        for (size_t di = 0; di < options->dep_count; ++di) {
+            const auto& dep = options->deps[di];
+            if (dep.module_name == nullptr || dep.files == nullptr) {
+                continue;
+            }
+            for (size_t fi = 0; fi < dep.file_count; ++fi) {
+                parseOne(dep.module_name, dep.files[fi], true, dep.is_api != 0);
+            }
+        }
+    }
+    for (size_t fi = 0; fi < options->file_count; ++fi) {
+        parseOne(modName.c_str(), options->files[fi], false, true);
     }
 
+    std::vector<yk::ModuleFileInput> inputs;
+    inputs.reserve(parsed.size());
+    for (const auto& p : parsed) {
+        inputs.push_back(yk::ModuleFileInput{p.moduleName, p.filePath, p.isDep, p.isApiDep, &p.ast});
+    }
+
+    yk::TypeChecker checker(modName, primaryFile, diag);
+    auto hir = checker.checkFiles(inputs);
+
+#ifdef YK_FAULT_TEST
+    if (yk::compileFault) {
+        throw std::bad_alloc();
+    }
+#endif
+    if (diag.hasErrors()) {
+        res->succeeded = 0;
+        return;
+    }
+
+    yk::Lowering lowering;
+    auto lir = lowering.lower(hir);
+
+    if (options->mode == YK_COMPILE_BYTECODE) {
+        res->outputBytes = yk::emitBytecode(lir, diag);
+        res->succeeded = diag.hasErrors() ? 0 : 1;
+    } else {
+        auto c11 = yk::emitC11(lir);
+        res->outputBytes.assign(c11.cSource.begin(), c11.cSource.end());
+        res->moduleSymbol = std::move(c11.moduleSymbol);
+        res->succeeded = 1;
+    }
+}
+
+YkCompileResult* yk_compile_module(const YkCompileModuleOptions* options) {
     try {
-        if (options == nullptr || options->module_name == nullptr || options->module_name[0] == '\0' || options->files == nullptr || options->file_count == 0u) {
-            res->diags.push_back(yk::Diagnostic{"<compiler>", 1, 1, true, "invalid compile options"});
-            res->cDiags.push_back(YkDiagnostic{res->diags.back().file.c_str(), 1, 1, 1, res->diags.back().message.c_str()});
-            return res;
-        }
-
-        std::string modName = options->module_name;
-        std::string primaryFile = (options->files[0].file_path != nullptr) ? options->files[0].file_path : "<memory>";
-        yk::DiagnosticEngine diag(primaryFile);
-
-        struct OwnedParsedFile {
-            std::string moduleName;
-            std::string filePath;
-            bool isDep = false;
-            bool isApiDep = true;
-            yk::AstModule ast;
-        };
-        std::vector<OwnedParsedFile> parsed;
-        size_t totalFiles = options->file_count;
-        bool hasExplicitStdDep = false;
-        if (options->deps != nullptr) {
-            for (size_t di = 0; di < options->dep_count; ++di) {
-                if (options->deps[di].module_name != nullptr && std::string(options->deps[di].module_name) == "std") {
-                    hasExplicitStdDep = true;
-                }
-                totalFiles += options->deps[di].file_count;
+        auto res = std::make_unique<YkCompileResult>();
+        const bool valid = options && options->module_name && options->module_name[0] && options->files && options->file_count;
+        yk::DiagnosticEngine diag(valid && options->files[0].file_path ? options->files[0].file_path : "<memory>");
+        try {
+            if (valid) {
+                compileModuleImpl(options, res.get(), diag);
+            } else {
+                diag.error("<compiler>", {}, "invalid compile options");
             }
-        }
-        const bool injectBuiltinStd = (modName != "std" && !hasExplicitStdDep);
-        if (injectBuiltinStd) {
-            totalFiles += yk::builtinStdSourceFiles().size();
-        }
-        parsed.reserve(totalFiles);
-
-        auto parseOne = [&](const char* fmod, const YkSourceFile& sf, bool isDep, bool isApiDep) {
-            std::string fpath = (sf.file_path != nullptr) ? sf.file_path : "<memory>";
-            std::string src(sf.source_utf8 != nullptr ? sf.source_utf8 : "", sf.source_len);
-            yk::DiagnosticEngine fdiag(fpath);
-            yk::Lexer lexer(std::move(src), fdiag);
-            auto tokens = lexer.tokenize();
-            yk::Parser parser(std::move(tokens), fdiag, std::string(fmod) == "std");
-            auto ast = parser.parseModule();
-            for (const auto& d : fdiag.items()) {
-                diag.error(d.file, yk::SourceLoc{d.line, d.column, 0, 0}, d.message);
+        } catch (const std::exception& ex) {
+#ifdef YK_FAULT_TEST
+            if (yk::compileFault == 2) {
+                throw std::bad_alloc();
             }
-            parsed.push_back(OwnedParsedFile{fmod, std::move(fpath), isDep, isApiDep, std::move(ast)});
-        };
-
-        if (injectBuiltinStd) {
-            for (const auto& ef : yk::builtinStdSourceFiles()) {
-                YkSourceFile sf{ef.filePath, ef.sourceUtf8, ef.sourceLen};
-                parseOne("std", sf, true, true);
-            }
+#endif
+            diag.error("<compiler>", {}, std::string("internal compiler error: ") + ex.what());
+        } catch (...) {
+            diag.error("<compiler>", {}, "unknown internal compiler error");
         }
-        if (options->deps != nullptr) {
-            for (size_t di = 0; di < options->dep_count; ++di) {
-                const auto& dep = options->deps[di];
-                if (dep.module_name == nullptr || dep.files == nullptr) {
-                    continue;
-                }
-                for (size_t fi = 0; fi < dep.file_count; ++fi) {
-                    parseOne(dep.module_name, dep.files[fi], true, dep.is_api != 0);
-                }
-            }
+        if (diag.hasErrors()) {
+            res->succeeded = 0;
+            res->outputBytes.clear();
+            res->moduleSymbol.clear();
         }
-        for (size_t fi = 0; fi < options->file_count; ++fi) {
-            parseOne(modName.c_str(), options->files[fi], false, true);
-        }
-
-        std::vector<yk::ModuleFileInput> inputs;
-        inputs.reserve(parsed.size());
-        for (const auto& p : parsed) {
-            inputs.push_back(yk::ModuleFileInput{p.moduleName, p.filePath, p.isDep, p.isApiDep, &p.ast});
-        }
-
-        yk::TypeChecker checker(modName, primaryFile, diag);
-        auto hir = checker.checkFiles(inputs);
-        if (!diag.hasErrors()) {
-            yk::inlineHirModule(hir, diag);
-        }
-
-        res->diags = diag.items();
+        // 字符串归属固定之后才发布借用指针。
+        res->diags = std::move(diag).takeItems();
         res->cDiags.reserve(res->diags.size());
         for (const auto& d : res->diags) {
             res->cDiags.push_back(YkDiagnostic{d.file.c_str(), d.line, d.column, d.isError ? 1 : 0, d.message.c_str()});
         }
-
-        if (diag.hasErrors()) {
-            res->succeeded = 0;
-            return res;
-        }
-
-        yk::Lowering lowering;
-        auto lir = lowering.lower(hir);
-
-        if (options->mode == YK_COMPILE_BYTECODE) {
-            res->outputBytes = yk::emitBytecode(lir, diag);
-            res->diags = diag.items();
-            res->cDiags.clear();
-            res->cDiags.reserve(res->diags.size());
-            for (const auto& d : res->diags) {
-                res->cDiags.push_back(YkDiagnostic{d.file.c_str(), d.line, d.column, d.isError ? 1 : 0, d.message.c_str()});
-            }
-            res->succeeded = diag.hasErrors() ? 0 : 1;
-        } else {
-            auto c11 = yk::emitC11(lir);
-            res->outputBytes.assign(c11.cSource.begin(), c11.cSource.end());
-            res->moduleSymbol = std::move(c11.moduleSymbol);
-            res->succeeded = 1;
-        }
-    } catch (const std::exception& ex) {
-        res->diags.push_back(yk::Diagnostic{"<compiler>", 1, 1, true, std::string("internal compiler error: ") + ex.what()});
-        res->cDiags.push_back(YkDiagnostic{res->diags.back().file.c_str(), 1, 1, 1, res->diags.back().message.c_str()});
-        res->succeeded = 0;
+        return res.release();
     } catch (...) {
-        res->diags.push_back(yk::Diagnostic{"<compiler>", 1, 1, true, "unknown internal compiler error"});
-        res->cDiags.push_back(YkDiagnostic{res->diags.back().file.c_str(), 1, 1, 1, res->diags.back().message.c_str()});
-        res->succeeded = 0;
+        return nullptr;
     }
-
-    return res;
 }
 
 int yk_compile_succeeded(const YkCompileResult* result) {
@@ -242,9 +251,7 @@ std::string compileWithStdToLirDump(const std::string& src, std::string* outFirs
     }
     TypeChecker checker("mod", "test.yk", diag);
     auto hir = checker.checkFiles(inputs);
-    if (!diag.hasErrors()) {
-        inlineHirModule(hir, diag);
-    }
+
     if (diag.hasErrors()) {
         if (outFirstErr != nullptr && !diag.items().empty()) {
             *outFirstErr = diag.items()[0].message;

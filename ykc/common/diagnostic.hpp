@@ -61,6 +61,10 @@ public:
         return m_filePath;
     }
 
+    std::vector<Diagnostic> takeItems() && {
+        return std::move(m_items);
+    }
+
     void truncate(size_t count) {
         if (count >= m_items.size()) {
             return;

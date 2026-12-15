@@ -1,3 +1,4 @@
+#include "frontend/hir_visit.hpp"
 #include "frontend/typechecker.hpp"
 
 #include "frontend/lexer.hpp"
@@ -948,179 +949,35 @@ void TypeChecker::collectUsedImportedTypes(const HirModule& mod) {
         }
     };
 
-    auto visitLValue = [&](auto& selfExpr, const HirLValue& lv) -> void {
-        visitType(visitType, lv.rootType);
-        if (lv.rootExpr) {
-            selfExpr(selfExpr, *lv.rootExpr);
-        }
-        for (const auto& st : lv.steps) {
-            visitType(visitType, st.resultType);
-            if (st.indexExpr) {
-                selfExpr(selfExpr, *st.indexExpr);
-            }
-            for (const auto& ia : st.indexArgs) {
-                if (ia) {
-                    selfExpr(selfExpr, *ia);
-                }
-            }
-        }
-    };
-
-    auto visitExpr = [&](auto& selfExpr, const HirExpr& e) -> void {
-        visitType(visitType, e.type);
-        visitType(visitType, e.castTargetType);
-        visitType(visitType, e.closureEnvType);
-        if (e.object) {
-            selfExpr(selfExpr, *e.object);
-        }
-        if (e.indexExpr) {
-            selfExpr(selfExpr, *e.indexExpr);
-        }
-        if (e.safeAction) {
-            selfExpr(selfExpr, *e.safeAction);
-        }
-        if (e.fallbackExpr) {
-            selfExpr(selfExpr, *e.fallbackExpr);
-        }
-        for (const auto& a : e.enumPayloadArgs) {
-            if (a) {
-                selfExpr(selfExpr, *a);
-            }
-        }
-        if (e.operand) {
-            selfExpr(selfExpr, *e.operand);
-        }
-        if (e.lhs) {
-            selfExpr(selfExpr, *e.lhs);
-        }
-        if (e.rhs) {
-            selfExpr(selfExpr, *e.rhs);
-        }
-        for (const auto& ca : e.callArgs) {
-            if (ca.value) {
-                selfExpr(selfExpr, *ca.value);
-            }
-            if (ca.isMutPtr) {
-                visitLValue(selfExpr, ca.mutPtrLValue);
-            }
-        }
-        if (e.isMutatingCall) {
-            visitLValue(selfExpr, e.mutatingLValue);
-        }
-        if (e.arrayInitBody) {
-            selfExpr(selfExpr, *e.arrayInitBody);
-        }
-        for (const auto& ae : e.arrayElems) {
-            if (ae) {
-                selfExpr(selfExpr, *ae);
-            }
-        }
-        if (e.closureFunc) {
-            for (const auto& p : e.closureFunc->params) {
-                visitType(visitType, p.type);
-            }
-            visitType(visitType, e.closureFunc->returnType);
-            if (e.closureFunc->body) {
-                selfExpr(selfExpr, *e.closureFunc->body);
-            }
-        }
-        for (const auto& c : e.closureCaptureExprs) {
-            if (c) {
-                selfExpr(selfExpr, *c);
-            }
-        }
-        if (e.cond) {
-            selfExpr(selfExpr, *e.cond);
-        }
-        if (e.thenBranch) {
-            selfExpr(selfExpr, *e.thenBranch);
-        }
-        if (e.elseBranch) {
-            selfExpr(selfExpr, *e.elseBranch);
-        }
-        if (e.whenSubject) {
-            selfExpr(selfExpr, *e.whenSubject);
-        }
-        for (const auto& we : e.whenEntries) {
-            for (const auto& c : we.conditions) {
-                visitType(visitType, c.targetType);
-                if (c.expr) {
-                    selfExpr(selfExpr, *c.expr);
-                }
-            }
-            if (we.body) {
-                selfExpr(selfExpr, *we.body);
-            }
-        }
-        for (const auto& s : e.stmts) {
-            if (!s) {
-                continue;
-            }
-            visitType(visitType, s->varType);
-            visitType(visitType, s->forElemType);
-            visitType(visitType, s->forIterObjType);
-            for (const auto& d : s->destructureItems) {
-                visitType(visitType, d.varType);
-            }
-            if (s->value) {
-                selfExpr(selfExpr, *s->value);
-            }
-            if (s->kind == HirStmt::Kind::Assign || s->kind == HirStmt::Kind::IncDec) {
-                visitLValue(selfExpr, s->lvalue);
-            }
-            if (s->cond) {
-                selfExpr(selfExpr, *s->cond);
-            }
-            if (s->body) {
-                selfExpr(selfExpr, *s->body);
-            }
-            if (s->iterable) {
-                selfExpr(selfExpr, *s->iterable);
-            }
-            if (s->localFunc) {
-                for (const auto& p : s->localFunc->params) {
-                    visitType(visitType, p.type);
-                }
-                visitType(visitType, s->localFunc->returnType);
-                if (s->localFunc->body) {
-                    selfExpr(selfExpr, *s->localFunc->body);
-                }
-            }
-            if (s->expr) {
-                selfExpr(selfExpr, *s->expr);
-            }
-        }
-        if (e.tailExpr) {
-            selfExpr(selfExpr, *e.tailExpr);
-        }
-        if (e.returnValue) {
-            selfExpr(selfExpr, *e.returnValue);
-        }
-        for (const auto& te : e.templateExprs) {
-            if (te) {
-                selfExpr(selfExpr, *te);
-            }
-        }
-    };
-
-    for (const auto& g : mod.globals) {
-        visitType(visitType, g.type);
-        if (g.initExpr) {
-            visitExpr(visitExpr, *g.initExpr);
-        }
-    }
-    for (const auto& hf : mod.functions) {
-        if (hf.isImported || hf.isBuiltin || hf.isPrelude) {
-            continue;
-        }
-        for (const auto& p : hf.params) {
-            visitType(visitType, p.type);
-        }
-        visitType(visitType, hf.returnType);
-        if (hf.body) {
-            visitExpr(visitExpr, *hf.body);
-        }
-    }
+    auto visit = [&](TypeId type) { visitType(visitType, type); };
+    walkHir(mod, [&]<class N>(const N& n) {
+        if constexpr (std::is_same_v<N, HirFunction>) {
+            if (n.isImported || n.isBuiltin || n.isPrelude)
+                return false;
+            visit(n.returnType);
+            for (auto& p : n.params)
+                visit(p.type);
+        } else if constexpr (std::is_same_v<N, HirExpr>) {
+            visit(n.type);
+            visit(n.castTargetType);
+            visit(n.closureEnvType);
+            for (auto& entry : n.whenEntries)
+                for (auto& c : entry.conditions)
+                    visit(c.targetType);
+        } else if constexpr (std::is_same_v<N, HirLValue>) {
+            visit(n.rootType);
+            for (auto& step : n.steps)
+                visit(step.resultType);
+        } else if constexpr (std::is_same_v<N, HirStmt>) {
+            visit(n.varType);
+            visit(n.forElemType);
+            visit(n.forIterObjType);
+            for (auto& d : n.destructureItems)
+                visit(d.varType);
+        } else if constexpr (std::is_same_v<N, HirGlobalVar>)
+            visit(n.type);
+        return true;
+    });
     for (TypeId tid : m_typeOrder) {
         TypeId canon = m_types.canonicalOf(tid);
         auto sit = m_structs.find(canon);
@@ -1164,7 +1021,7 @@ void TypeChecker::materializeSharedGenericExports(HirModule& mod) {
     drainPendingGenericInstantiations(mod);
 }
 
-void TypeChecker::finalizeModuleContractsAndImports(HirModule& mod) {
+void TypeChecker::synthesizeModuleAccessors(HirModule& mod) {
     // 1. 为本模块所有 public / @PublishedApi 顶层全局变量生成导出 getter/setter，方便下游跨模块访问
     for (const auto& [gkey, gi] : m_globals) {
         if (gi.isDep || gi.isConst) {
@@ -1193,7 +1050,6 @@ void TypeChecker::finalizeModuleContractsAndImports(HirModule& mod) {
             sig.ownerNamespace = ns;
             sig.isSyntheticExportHelper = true;
             sig.exportSymbolKey = ns + "::__gget." + shortName + "()->" + canonicalTypeSigString(gi.type);
-            sig.sigHash = computeFuncSigHash(sig);
             m_funcSigs.push_back(sig);
 
             HirFunction hf;
@@ -1204,9 +1060,6 @@ void TypeChecker::finalizeModuleContractsAndImports(HirModule& mod) {
             hf.name = sig.name;
             hf.returnType = gi.type;
             hf.isExprBody = true;
-            hf.isExported = true;
-            hf.exportSymbolKey = sig.exportSymbolKey;
-            hf.sigHash = sig.sigHash;
             auto gRef = std::make_unique<HirExpr>();
             gRef->kind = HirExpr::Kind::GlobalRef;
             gRef->loc = gi.loc;
@@ -1231,7 +1084,6 @@ void TypeChecker::finalizeModuleContractsAndImports(HirModule& mod) {
             sig.ownerNamespace = ns;
             sig.isSyntheticExportHelper = true;
             sig.exportSymbolKey = ns + "::__gset." + shortName + "(" + canonicalTypeSigString(gi.type) + ")->Unit";
-            sig.sigHash = computeFuncSigHash(sig);
             m_funcSigs.push_back(sig);
 
             HirFunction hf;
@@ -1243,9 +1095,6 @@ void TypeChecker::finalizeModuleContractsAndImports(HirModule& mod) {
             hf.params.push_back(HirParam{0u, gi.loc, "value", gi.type});
             hf.returnType = m_types.unitType();
             hf.localCount = 1u;
-            hf.isExported = true;
-            hf.exportSymbolKey = sig.exportSymbolKey;
-            hf.sigHash = sig.sigHash;
             auto blk = std::make_unique<HirExpr>();
             blk->kind = HirExpr::Kind::Block;
             blk->loc = gi.loc;
@@ -1292,7 +1141,6 @@ void TypeChecker::finalizeModuleContractsAndImports(HirModule& mod) {
         sig.ownerNamespace = ns;
         sig.isSyntheticExportHelper = true;
         sig.exportSymbolKey = ns + "::__sget." + tname + "()->" + canonicalTypeSigString(tid);
-        sig.sigHash = computeFuncSigHash(sig);
         m_funcSigs.push_back(sig);
 
         HirFunction hf;
@@ -1303,9 +1151,6 @@ void TypeChecker::finalizeModuleContractsAndImports(HirModule& mod) {
         hf.name = sig.name;
         hf.returnType = tid;
         hf.isExprBody = true;
-        hf.isExported = true;
-        hf.exportSymbolKey = sig.exportSymbolKey;
-        hf.sigHash = sig.sigHash;
         auto sRef = std::make_unique<HirExpr>();
         sRef->kind = HirExpr::Kind::GetSingleton;
         sRef->symbolId = meta.singletonId;
@@ -1313,22 +1158,16 @@ void TypeChecker::finalizeModuleContractsAndImports(HirModule& mod) {
         hf.body = std::move(sRef);
         mod.functions.push_back(std::move(hf));
     }
+}
 
-    // 3. 标记所有本模块导出函数 & 依赖模块导入函数的 symbolKey / sigHash
-    std::unordered_set<std::string> usedDepModules;
-    for (const auto& d : m_depModuleOrder) {
-        usedDepModules.insert(d);
-    }
-    for (size_t fi = 0; fi < m_funcSigs.size() && fi < mod.functions.size(); ++fi) {
-        auto& sig = m_funcSigs[fi];
-        auto& hf = mod.functions[fi];
-        if (sig.isBuiltin || sig.isPrelude) {
+void TypeChecker::resolveInstanceOwners(HirModule& mod) {
+    for (auto& fn : mod.functions) {
+        auto& sig = m_funcSigs[fn.id];
+        if (sig.isBuiltin || sig.isPrelude)
             continue;
-        }
-        bool isDepFunc = sig.isDep;
-        std::string depMod = sig.ownerModule;
+
         bool isMethodLevelGeneric = (sig.astDecl != nullptr && !sig.astDecl->typeParams.empty());
-        if (!isDepFunc && !isMethodLevelGeneric && m_types.isValid(sig.ownerStructType)) {
+        if (!sig.isDep && !isMethodLevelGeneric && m_types.isValid(sig.ownerStructType)) {
             bool ownerIsDep = false;
             std::string ownerMod;
             std::string ownerNs;
@@ -1356,20 +1195,49 @@ void TypeChecker::finalizeModuleContractsAndImports(HirModule& mod) {
                     }
                 }
                 if (!hasValueSpec) {
-                    isDepFunc = true;
-                    depMod = ownerMod;
                     sig.isDep = true;
                     sig.ownerModule = ownerMod;
                     sig.ownerNamespace = ownerNs;
                 }
             }
         }
-        if (isDepFunc) {
+        fn.declarationModule = sig.ownerModule;
+        fn.privateDependency = !isModuleApiDep(sig.ownerModule);
+        if (sig.isDep && !sig.isInline) {
+            fn.isImported = true;
+            fn.importModule = sig.ownerModule;
+        }
+    }
+}
+
+void TypeChecker::finalizeModuleContractsAndImports(HirModule& mod) {
+    mod.exportedTypeContracts.clear();
+    mod.importedTypeContracts.clear();
+    mod.exportedBodyContracts.clear();
+    mod.importedBodyContracts.clear();
+    // 3. 标记所有本模块导出函数 & 依赖模块导入函数的 symbolKey / sigHash
+    std::unordered_set<std::string> usedDepModules;
+    for (const auto& d : m_depModuleOrder) {
+        usedDepModules.insert(d);
+    }
+    for (size_t fi = 0; fi < m_funcSigs.size() && fi < mod.functions.size(); ++fi) {
+        auto& sig = m_funcSigs[fi];
+        auto& hf = mod.functions[fi];
+        if (sig.isBuiltin || sig.isPrelude) {
+            continue;
+        }
+        if (sig.isSyntheticExportHelper && !sig.isDep) {
+            hf.isExported = true;
+            hf.exportSymbolKey = sig.exportSymbolKey;
+            hf.sigHash = computeFuncSigHash(sig);
+            continue;
+        }
+        const auto& depMod = sig.ownerModule;
+        if (sig.isDep) {
             if (sig.isInline) {
                 continue;
             }
-            hf.isImported = true;
-            hf.importModule = depMod;
+
             if (hf.exportSymbolKey.empty()) {
                 hf.exportSymbolKey = computeFuncExportSymbolKey(sig);
             }

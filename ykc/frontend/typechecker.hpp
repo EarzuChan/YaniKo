@@ -4,6 +4,7 @@
 #include "frontend/ast.hpp"
 #include "frontend/hir.hpp"
 
+#include <functional>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -19,12 +20,26 @@ struct ModuleFileInput {
     const AstModule* ast = nullptr;
 };
 
+// 内部变换仅描述一次声明级编辑，不向调用方暴露可变实例。
+struct TemplateEdit {
+    SourceLoc target;
+    std::shared_ptr<const HirExpr> replacement;
+};
+using TemplateTransform = std::function<std::vector<TemplateEdit>(const HirTemplate&, const HirFunction&, const HirModule&)>;
+struct HirTimings {
+    double inlineMs = 0;
+    double verifyMs = 0;
+    double contractMs = 0;
+};
+
 class TypeChecker {
 public:
     TypeChecker(std::string moduleName, std::string sourceFile, DiagnosticEngine& diag);
 
     HirModule check(const AstModule& userAst);
-    HirModule checkFiles(const std::vector<ModuleFileInput>& files);
+    // 仅在本次检查的输入 AST 仍存活时重算。
+    void finalizeModuleContractsAndImports(HirModule& mod);
+    HirModule checkFiles(const std::vector<ModuleFileInput>& files, const TemplateTransform& transform = {}, HirTimings* timings = nullptr);
 
 private:
     struct LocalBinding {
@@ -885,7 +900,11 @@ private:
     void recordImportedTypeContract(TypeId tid);
     void collectUsedImportedTypes(const HirModule& mod);
     void materializeSharedGenericExports(HirModule& mod);
-    void finalizeModuleContractsAndImports(HirModule& mod);
+    void checkDeclarations(const std::vector<ModuleFileInput>& files, HirModule& mod);
+    void synthesizeModuleAccessors(HirModule& mod);
+    void prepareTemplates(HirModule& mod);
+    void resolveInstanceOwners(HirModule& mod);
+
     std::unique_ptr<HirExpr> buildVarargListExpr(TypeId elemType, const std::vector<AstCallArgView>& varargViews, const SourceLoc& callLoc);
 
     std::string m_moduleName;
