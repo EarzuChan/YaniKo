@@ -2399,7 +2399,7 @@ static YkVmValue run_vm_loop(YkSpace* space, YkVmSpaceState* st, YkVmExecFrame* 
             }
             const YkTypeDesc* ta = ykrt_obj_type_desc((const YkObjHeader*)oa);
             const YkTypeDesc* tb = ykrt_obj_type_desc((const YkObjHeader*)ob);
-            if (ta == NULL || tb == NULL || ta->type_id != tb->type_id) {
+            if (ta == NULL || tb == NULL || ta->type_id != tb->type_id || ta->equality_key != tb->equality_key) {
                 regs[a].u64 = 0;
                 regs[a].b = 0u;
                 ++pc;

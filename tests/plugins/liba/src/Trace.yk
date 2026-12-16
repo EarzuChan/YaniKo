@@ -1,0 +1,26 @@
+namespace liba
+
+public annotation class Trace
+
+var hits: Int = 0
+
+public fun context(): Int = 1
+
+public fun enter(value: Int) {
+    hits += value
+}
+
+public fun leave(value: Int) {
+    hits += value
+}
+
+public fun count(): Int = hits
+
+@Trace
+public fun add(value: Int): Int = value + 1
+
+@Trace
+public inline fun twice(value: Int): Int = value * 2
+
+@Trace
+public fun <T> identity(value: T): T = value

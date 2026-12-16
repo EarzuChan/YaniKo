@@ -1,0 +1,11 @@
+namespace test
+
+public annotation class Test
+
+public fun assertTrue(value: Boolean, message: String = "Expected true") {
+    if (!value) panic(message)
+}
+
+public fun assertEquals(expected: Int, actual: Int) {
+    if (expected != actual) panic("Expected $expected, got $actual")
+}

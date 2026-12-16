@@ -122,7 +122,7 @@
 ### 3.5 泛型
 
 - `class Holder<T>(val v: T)`、`fun <T : Comparable<T>> max(a: T, b: T): T`，多个约束写 `where T : A, T : B`。
-- 没有型变（见 [B1-3](./adr/batch1/3：全单态化真泛型且无型变.md)）。值类型实参按具体类型生成专用代码，引用类型实参共用一份代码，运行时不区分 `ArrayList<String>` 与 `ArrayList<Foo>`（见 [B3-5](./adr/batch3/5：泛型值类型特化与引用类型共享.md)）。`x is T`、`x as T` 在泛型函数内照样直接可用，不需要 `reified`。
+- 没有型变（见 [B1-3](./adr/batch1/3：全单态化真泛型且无型变.md)）。值类型实参按具体类型生成专用代码，引用类型实参在绑定等价时共用代码。需要不同重载或分派实现时可以分别生成代码，仅此差异不改变对象的运行时类型身份和布局，运行时不区分 `ArrayList<String>` 与 `ArrayList<Foo>`（见 [B3-5](./adr/batch3/5：泛型值类型特化与引用类型共享.md)）。`x is T`、`x as T` 在泛型函数内照样直接可用，不需要 `reified`。
 - 带引用类型实参的泛型类型作 `is` / `!is` / `as` / `as?` 的目标时，类型实参必须能从被判定值的静态类型推出：`list: List<Foo>` 上可写 `list is ArrayList<Foo>`；`x: AnyRef` 上写 `x is ArrayList<String>` 编译报错。值类型实参不受此限（如 `x is Boxed<Int>`）。暂不支持判断“任意实参的 `ArrayList`”（Kotlin 的 `is ArrayList<*>`）。
 - 同一泛型接口不能以不同类型实参多次实现（含经父接口间接实现），如 `class A : Comparable<A>, Comparable<B>` 编译报错。
 - 只有 `InlineArray` 接受整数常量作类型参数，用户泛型的参数只能是类型。
@@ -170,6 +170,7 @@ inline fun <T> T.also(block: (T) -> Unit): T { block(this); return this }
 ```
 
 - 块体函数省略返回类型时为 `Unit`；表达式体函数可推断返回类型，但 `public` 函数必须显式写出（`Unit` 除外）。
+- 默认实参在声明处解析名称，可引用前序参数和合法接收器。省略该实参时，在调用点用本次调用的逻辑类型实参求值。
 - 支持按参数类型重载；默认参数导致调用有歧义时编译报错。
 - **字面量参与重载**：实参是无后缀字面量且多个重载都能接受时，按 Kotlin 规则优先选默认类型：整数优先 `Int`，其次 `Long`；浮点优先 `Double`。例如同时有 `f(x: Byte)` 与 `f(x: Int)` 时，`f(1)` 选 `f(x: Int)`。
 - 具名参数必须写在所有位置参数之后。
@@ -228,7 +229,7 @@ class Counter(val name: String, start: Int = 0) : Clickable, Logger by ConsoleLo
 - 属性可自定义 `get()` / `set(value)`，访问器中用 `field` 访问幕后字段；访问器可单独加可见性。
 - 实现接口成员必须写 `override`。
 - 可嵌套声明类型（只作命名作用域，没有 `inner`）。
-- **相等**：未定义 `equals` 时，`==` 等同 `===`（引用相等），默认 `toString()` 为 `类名@身份哈希`（身份哈希的小写十六进制，与 Kotlin 一致；不是对象地址，同一程序在解释与 AOT 下输出一致）。局部类沿用其自身类名（`Foo@<hex>`）；匿名对象一律输出 `<anonymous>@<hex>`；`companion` 输出 `Outer.Companion@<hex>`。自定义相等写 `fun equals(other: Foo): Boolean`（参数为本类型，不写 `override`）；静态类型为 `AnyRef` 或接口时按运行期类型分派：类型不同为 `false`，相同则调用该类型的 `equals`，`hashCode` 同理。`===` / `!==` 只能用于引用类型。当 `==` / `===` 两侧静态上可证明不可能为同一对象时（两个不同的具体 `class`，或一个具体 `class` 与一个它未实现的 `interface`）编译报错；至少一侧为 `AnyRef` 或该类实现的接口时允许编译并走运行期比较。
+- **相等**：未定义 `equals` 时，`==` 等同 `===`（引用相等），默认 `toString()` 为 `类名@身份哈希`（身份哈希的小写十六进制，与 Kotlin 一致；不是对象地址，同一程序在解释与 AOT 下输出一致）。局部类沿用其自身类名（`Foo@<hex>`）；匿名对象一律输出 `<anonymous>@<hex>`；`companion` 输出 `Outer.Companion@<hex>`。自定义相等写 `fun equals(other: Foo): Boolean`（参数为本类型，不写 `override`）；静态类型为 `AnyRef` 或接口时按运行期类型分派：类型不同为 `false`，相同则调用该类型的 `equals`。若泛型实例的 `equals` 或 `hashCode` 依赖不兼容的具体实参绑定，经接口或 `AnyRef` 比较时双方均返回 `false`，不调用不兼容的实现。无关方法的特化不影响相等性。相等对象须有相同哈希码，`hashCode` 同理。`===` / `!==` 只能用于引用类型。当 `==` / `===` 两侧静态上可证明不可能为同一对象时（两个不同的具体 `class`，或一个具体 `class` 与一个它未实现的 `interface`）编译报错；至少一侧为 `AnyRef` 或该类实现的接口时允许编译并走运行期比较。
 - `data class`：自动生成按主构造参数比较的 `equals`、`hashCode`、`toString`（格式同 `struct`：`Foo(a=1, b=2)`），以及 `copy`、`componentN`。主构造至少有一个参数且必须**全部**标为 `val` / `var`；不允许手写 `copy` 或 `componentN`（编译报错）；可手写 `equals` / `hashCode` / `toString` 覆盖自动生成实现。
 
 ### 4.5 `interface`
@@ -282,10 +283,11 @@ enum Result<T, E> {
 - **局部类型**：函数体内可声明 `class` / `data class` / `struct` / `data struct` / `enum` / `interface`，只在所在块内可见；局部类可捕获外层变量，规则同 Lambda。
 - **解构声明**：`val (a, b) = expr`、`for ((k, v) in map)`、Lambda 参数 `{ (k, v) -> ... }`。按位置依次调用 `component1()`、`component2()`……；用 `_` 跳过不需要的位置。
 - `typealias Handler = (Int) -> Unit`，可带泛型参数。
-- `annotation class Arrangable(val key: String = "")`：参数类型限于基础类型、`String`、无负载 `enum`。注解可用于函数、类型、属性、参数，原样保留给编译器插件（见 [B1-5](./adr/batch1/5：开放Typed-HIR编译器插件接口.md)）。
+- `annotation class Arrangable(val key: String = "")`：参数类型限于基础类型、`String`、无负载 `enum`。用户注解类与普通类型共用声明名称空间，遵守 §8 的导入、别名及可见性规则。注解可用于函数、类型、属性、参数，原样保留给编译器插件（见 [B1-5](./adr/batch1/5：开放Typed-HIR编译器插件接口.md)）。
 
-### 4.9 编译器插件与隐藏参数（M5 目标语义，尚未实现）
+### 4.9 编译器插件与隐藏参数（M5）
 
+- 泛型模板中，依赖类型实参的调用可以保留候选声明，结果类型也可以依赖实参。插件可查询候选、依赖结果类型及待诊断状态，不得把待定结果当作已确定类型使用。实例化时重新决议，所有可执行实例都必须完成类型检查。仅因插件读取模板，不提前报告原本在实例化时才报告的错误。
 - 插件按声明顺序处理已完成类型检查的程序。后一个插件看到前一个插件的改写结果。泛型声明上的改写由其实例继承，内联调用展开的是改写后的函数体。
 - 插件可为函数添加隐藏参数。源码仍按原声明调用，隐藏参数不能由源码显式指定，不参与重载决议、泛型实参推导或具名参数匹配，也不改变源码看到的函数类型。
 - 例如，给 `Greeting(name: String)` 添加隐藏上下文后，源码仍写 `Greeting("Alice")`。直接调用、递归调用与跨模块调用都须能按插件规则取得所需上下文，否则编译报错。

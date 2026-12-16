@@ -1,0 +1,9 @@
+import liba.*
+
+fun main(): Int {
+    val a = add(1)
+    val b = twice(2)
+    val c = identity(3)
+    val d = identity("ok")
+    return a + b + c + d.length + count()
+}

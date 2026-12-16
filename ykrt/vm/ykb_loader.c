@@ -568,7 +568,7 @@ YkVmModule* ykvm_load_module(const uint8_t* data, size_t size, char* err_buf, si
         snprintf(err_buf, err_cap, "invalid bytecode: truncated version header");
         return NULL;
     }
-    if (major != YK_YKB_FORMAT_MAJOR || minor != YK_YKB_FORMAT_MINOR) {
+    if (major != YK_YKB_FORMAT_MAJOR || (minor != 15u && minor != YK_YKB_FORMAT_MINOR)) {
         snprintf(err_buf, err_cap, "unsupported bytecode version %u.%u", (unsigned)major, (unsigned)minor);
         return NULL;
     }
@@ -654,6 +654,12 @@ YkVmModule* ykvm_load_module(const uint8_t* data, size_t size, char* err_buf, si
         te->desc.kind = (YkTypeKind)kind;
         te->desc.ref_offset_count = ro_count;
         te->desc.interface_count = iface_count;
+        if (has_base_vt > (minor >= 16u ? 3u : 1u) || ((has_base_vt & 2u) && !read_u64(&r, &te->desc.equality_key))) {
+            snprintf(err_buf, err_cap, "invalid bytecode: malformed equality descriptor");
+            ykvm_free_module(mod);
+            return NULL;
+        }
+        has_base_vt &= 1u;
         te->has_base_vtable = has_base_vt;
         te->itable_count = itable_count;
         te->desc.itable_count = itable_count;

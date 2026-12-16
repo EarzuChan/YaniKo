@@ -1,0 +1,33 @@
+annotation class Trace
+
+var hits: Int = 0
+var providers: Int = 0
+
+fun context(): Int {
+    providers += 1
+    return 1
+}
+
+fun enter(value: Int) {
+    hits += value
+}
+
+fun leave(value: Int) {
+    hits += value
+}
+
+@Trace
+fun descend(n: Int, step: Int = 1): Int {
+    if (n == 0) return 0
+    val next = n - step
+    return step + descend(next)
+}
+
+@Trace
+inline fun plus(x: Int, y: Int = x): Int = x + y
+
+fun main(): Int {
+    val a = descend(3)
+    val b = plus(2)
+    return a + b + hits + providers * 10
+}

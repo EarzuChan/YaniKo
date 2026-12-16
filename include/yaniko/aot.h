@@ -111,6 +111,7 @@ struct YkTypeDesc {
     const YkTypeDesc* elem_desc;
     uint32_t enum_variant_count;
     const YkEnumVariantGcDesc* enum_variants;
+    uint64_t equality_key;
 };
 
 /* GC 堆对象头（16 字节：desc_and_mark 低 2 位存放 GC 标记，高位存放对齐的 YkTypeDesc*） */

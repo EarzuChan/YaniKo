@@ -1,0 +1,6 @@
+import test.*
+
+@Test
+fun last() {
+    assertTrue(true)
+}

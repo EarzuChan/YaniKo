@@ -1,9 +1,20 @@
 #include "frontend/typechecker.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <unordered_set>
 
 namespace yk {
+TypeChecker::GenericTypeArgScope TypeChecker::interfaceTypeScope(TypeId id) const {
+    GenericTypeArgScope scope;
+    if (auto* decl = m_interfaces.at(id).astDecl) {
+        auto& args = m_types.get(id).genericDisplayArgs;
+        for (size_t i = 0; i < decl->typeParams.size() && i < args.size(); ++i)
+            scope.bindings.emplace(decl->typeParams[i].name, args[i]);
+    }
+    return scope;
+}
+
 namespace {
 
 // 静态扫描 AST 表达式，收集直接用于 is / !is / as / as? / when is 的类型参数名，以及静态调用的泛型函数名
@@ -578,6 +589,7 @@ void TypeChecker::analyzeGenericRuntimeTypeUsage() {
         std::vector<std::string> forwardedParams;
     };
     std::unordered_map<const AstTypeDecl*, std::vector<CallEdge>> typeCallEdges;
+    std::unordered_map<const AstExpr*, std::vector<std::string>> bodyCalls;
     for (auto& kv : m_genericTypes) {
         for (auto& tmpl : kv.second) {
             const auto& decl = *tmpl.astDecl;
@@ -639,21 +651,23 @@ void TypeChecker::analyzeGenericRuntimeTypeUsage() {
             }
             std::unordered_set<std::string> directUsed;
             std::vector<std::pair<std::string, std::vector<std::string>>> calls;
-            for (const auto& ib : decl.initBlocks) {
-                scanExprRuntimeTypeParams(ib.get(), pset, directUsed, calls);
+            auto scanBody = [&](const AstExpr* body) {
+                if (!body)
+                    return;
+                size_t first = calls.size();
+                scanExprRuntimeTypeParams(body, pset, directUsed, calls);
+                for (size_t i = first; i < calls.size(); ++i)
+                    bodyCalls[body].push_back(calls[i].first);
+            };
+            for (auto& ib : decl.initBlocks)
+                scanBody(ib.get());
+            for (auto& bf : decl.bodyFields) {
+                scanBody(bf.initExpr.get());
+                scanBody(bf.getter.body.get());
+                scanBody(bf.setter.body.get());
             }
-            for (const auto& bf : decl.bodyFields) {
-                scanExprRuntimeTypeParams(bf.initExpr.get(), pset, directUsed, calls);
-                if (bf.getter.present) {
-                    scanExprRuntimeTypeParams(bf.getter.body.get(), pset, directUsed, calls);
-                }
-                if (bf.setter.present) {
-                    scanExprRuntimeTypeParams(bf.setter.body.get(), pset, directUsed, calls);
-                }
-            }
-            for (const auto& m : decl.methods) {
-                scanExprRuntimeTypeParams(m.body.get(), pset, directUsed, calls);
-            }
+            for (auto& m : decl.methods)
+                scanBody(m.body.get());
             for (size_t i = 0; i < decl.typeParams.size(); ++i) {
                 if (directUsed.count(decl.typeParams[i].name)) {
                     tmpl.paramNeedsRuntimeType[i] = true;
@@ -671,6 +685,8 @@ void TypeChecker::analyzeGenericRuntimeTypeUsage() {
             for (auto& tmpl : kv.second) {
                 const auto& decl = *tmpl.astDecl;
                 tmpl.paramNeedsRuntimeType.assign(decl.typeParams.size(), false);
+                if (m_logical && m_logical->replacedBodies.contains(&decl))
+                    continue;
                 std::unordered_set<std::string> pset;
                 for (const auto& tp : decl.typeParams) {
                     pset.insert(tp.name);
@@ -689,7 +705,15 @@ void TypeChecker::analyzeGenericRuntimeTypeUsage() {
                 }
                 std::unordered_set<std::string> directUsed;
                 std::vector<std::pair<std::string, std::vector<std::string>>> calls;
-                scanExprRuntimeTypeParams(decl.body.get(), pset, directUsed, calls);
+                if (m_logical && m_logical->edits.contains(&decl)) {
+                    const auto& body = m_logical->functions.at(m_logical->edits.at(&decl)).body.value();
+                    if (body.kind == AstExpr::Kind::TypeCheck)
+                        directUsed.insert(body.typeArgs.at(0).name);
+                    else if (body.kind == AstExpr::Kind::Call)
+                        scanExprRuntimeTypeParams(decl.body.get(), pset, directUsed, calls);
+                } else {
+                    scanExprRuntimeTypeParams(decl.body.get(), pset, directUsed, calls);
+                }
                 for (size_t i = 0; i < decl.typeParams.size(); ++i) {
                     if (directUsed.count(decl.typeParams[i].name)) {
                         tmpl.paramNeedsRuntimeType[i] = true;
@@ -854,6 +878,12 @@ bool TypeChecker::checkTypeParamConstraints(const std::vector<AstTypeParam>& tps
     m_typeParamStack.push_back(std::move(scope));
 
     auto checkOneBound = [&](const std::string& tpName, TypeId actualArg, const AstTypeName& boundAst, const SourceLoc& boundLoc) {
+        if (m_parameters.contains(actualArg)) {
+            // 占位符不参加约束满足性检查，但约束本身仍需在声明文件绑定。
+            if (boundAst.name != "AnyValue")
+                resolveTypeName(boundAst, file);
+            return;
+        }
         if (actualArg == m_types.nothingType()) {
             // B4-3：Nothing 作为底类型满足任意泛型约束
             return;
@@ -1071,11 +1101,14 @@ TypeId TypeChecker::instantiateGenericType(const std::string& baseName, const st
     checkPrivateDepLeak(tmpl.ownerModule, realName, loc, file);
     if (tmpl.isDep && tmpl.ownerModule != m_moduleName) {
         std::string ns = tmpl.ownerNamespace.empty() ? tmpl.ownerModule : tmpl.ownerNamespace;
-        recordImportedBodyContract(tmpl.ownerModule, "gtype:" + ns + "::" + realName, decl.bodyTokenHash);
+        deferBody(tmpl.ownerModule, "gtype:" + ns + "::" + realName, decl);
     }
-    if (!checkTypeParamConstraints(decl.typeParams, decl.whereConstraints, rawArgs, loc, file)) {
+    if (!checkTypeParamConstraints(decl.typeParams, decl.whereConstraints, rawArgs, loc, tmpl.sourceFile)) {
         return INVALID_TYPE_ID;
     }
+
+    // 实参已在调用点解析。声明不能捕获触发实例化的函数或外层类的参数。
+    DeclarationScope declarationScope(*this, false, true, false);
 
     std::string manglePrefix = tmpl.ownerNamespace.empty() ? realName : (tmpl.ownerNamespace + "." + realName);
     if (decl.visibility == AstVisibility::Private) {
@@ -1103,10 +1136,16 @@ TypeId TypeChecker::instantiateGenericType(const std::string& baseName, const st
     // 注：泛型 interface 仍按规范化实参构造（实现类共享/特化与接口保持一致）
     std::vector<TypeId> canonArgs(rawArgs.size(), INVALID_TYPE_ID);
     std::vector<bool> argIsShared(rawArgs.size(), false);
+    if (decl.kind != AstTypeDeclKind::Interface && std::ranges::any_of(rawArgs, [&](auto t) { return m_types.isReference(t) && t != m_types.anyRefType(); }))
+        ensureSharingPlan();
+    auto proofKey = m_proof ? std::string{} : instanceKey(&decl, rawArgs);
+    bool split = decl.kind != AstTypeDeclKind::Interface && (m_proof || !m_plan.proven.contains(proofKey));
     bool anyShared = false;
     bool hasValueOrSpecializedArg = false;
     for (size_t i = 0; i < rawArgs.size(); ++i) {
         bool needsRt = (i < tmpl.paramNeedsRuntimeType.size()) && tmpl.paramNeedsRuntimeType[i];
+        if (split && m_types.isReference(rawArgs[i]) && rawArgs[i] != m_types.anyRefType())
+            needsRt = true;
         // struct / enum 是值类型，若某个类型参数用于结构体字段且是引用类型，也可按 AnyRef (8B pointer) 共享
         if (m_types.isReference(rawArgs[i]) && !needsRt) {
             canonArgs[i] = m_types.anyRefType();
@@ -1120,7 +1159,7 @@ TypeId TypeChecker::instantiateGenericType(const std::string& baseName, const st
             hasValueOrSpecializedArg = true;
         }
     }
-    const bool canonIsExternalShared = tmpl.isDep && !tmpl.ownerModule.empty() && tmpl.ownerModule != m_moduleName && !hasValueOrSpecializedArg && canPreMaterializeSharedGeneric(tmpl);
+    const bool canonIsExternalShared = !m_proof && tmpl.isDep && !tmpl.ownerModule.empty() && tmpl.ownerModule != m_moduleName && !hasValueOrSpecializedArg && canPreMaterializeSharedGeneric(tmpl);
 
     auto formatDisplayName = [&](const std::vector<TypeId>& args) {
         std::string s = realName + "<";
@@ -1219,6 +1258,25 @@ TypeId TypeChecker::instantiateGenericType(const std::string& baseName, const st
         }
 
         m_types.setGenericMetadata(canonTid, realName, canonRuntime, canonArgs, argIsShared);
+        if (split && hasValueOrSpecializedArg) {
+            auto runtimeArgs = canonArgs;
+            std::string runtimeName = realName + "<";
+            for (size_t j = 0; j < runtimeArgs.size(); ++j) {
+                bool erased = m_types.isReference(rawArgs[j]) && !(j < tmpl.paramNeedsRuntimeType.size() && tmpl.paramNeedsRuntimeType[j]);
+                if (erased)
+                    runtimeArgs[j] = m_types.anyRefType();
+                if (j)
+                    runtimeName += ", ";
+                runtimeName += erased ? "*" : m_types.nameOf(rawArgs[j]);
+            }
+            m_types.setGenericMetadata(canonTid, realName, runtimeName + ">", canonArgs, argIsShared);
+            m_types.setDispatchIdentity(canonTid,
+                                        TypeTable::computeTypeHash((decl.kind == AstTypeDeclKind::Class  ? "class:"
+                                                                    : decl.kind == AstTypeDeclKind::Enum ? "enum:"
+                                                                                                         : "struct:") +
+                                                                   formatMangleName(runtimeArgs)),
+                                        m_plan.equality.contains(proofKey) ? m_plan.equality.at(proofKey) : 0);
+        }
         if (realName == "Array" && tmpl.ownerModule == "std" && canonArgs.size() == 1u) {
             m_types.setBuiltinArrayElem(canonTid, canonArgs[0]);
         }
@@ -1302,6 +1360,8 @@ TypeId TypeChecker::instantiateGenericType(const std::string& baseName, const st
         m_typeParamStack.pop_back();
     }
 
+    if (m_proof && !m_templatesOnly && split && std::ranges::any_of(rawArgs, [&](auto t) { return m_types.isReference(t) && t != m_types.anyRefType(); }))
+        m_typeRequests.push_back({tmpl, rawArgs, canonTid});
     if (!anyShared) {
         m_genericTypeInstCache[displayKey] = canonTid;
         return canonTid;
@@ -1356,6 +1416,8 @@ TypeId TypeChecker::instantiateGenericType(const std::string& baseName, const st
         for (size_t mi = 0; mi < decl.methods.size() && mi < vim.abstractMethods.size(); ++mi) {
             const auto& m = decl.methods[mi];
             auto& ms = vim.abstractMethods[mi];
+            // 默认实参绑定到声明接口的逻辑视图，分派仍使用共享的运行时类型哈希
+            ms.declaringInterface = viewTid;
             ms.paramTypes.clear();
             for (const auto& p : m.params) {
                 ms.paramTypes.push_back(resolveTypeName(p.type, tmpl.sourceFile));
@@ -1393,6 +1455,9 @@ TypeId TypeChecker::instantiateGenericType(const std::string& baseName, const st
         StructMeta vmeta = m_structs[canonTid];
         vmeta.typeId = viewTid;
         vmeta.typeParamBindings = viewScope.bindings;
+        for (auto& [name, methods] : vmeta.genericMethods)
+            for (auto& method : methods)
+                method.ownerStructType = viewTid;
 
         // 解析视图逻辑父接口列表（使 ArrayList<Foo> 成为 List<Foo> 的子类型！）
         std::vector<TypeId> viewIfaces;
@@ -1450,6 +1515,8 @@ TypeId TypeChecker::instantiateGenericType(const std::string& baseName, const st
                     vmeta.logicalMethodParamTypes[fid] = std::move(lps);
                     if (sig.astDecl->hasReturnType) {
                         vmeta.logicalMethodRetTypes[fid] = resolveTypeName(sig.astDecl->returnType, tmpl.sourceFile);
+                    } else if (auto results = m_plan.memberResults.find(proofKey); results != m_plan.memberResults.end() && results->second.contains(sig.astDecl)) {
+                        vmeta.logicalMethodRetTypes[fid] = rawArgs.at(results->second.at(sig.astDecl));
                     }
                 }
             }
@@ -1495,6 +1562,8 @@ void TypeChecker::drainPendingGenericInstantiations(HirModule& mod) {
                 auto& meta = sit->second;
                 std::string savedFile = m_currentFile;
                 m_currentFile = meta.sourceFile;
+                auto savedCollect = m_collectTemplate;
+                m_collectTemplate = item.typeId == m_inspectingOwner;
                 checkPropertyAccessors(meta, mod);
                 if (meta.primaryCtorFuncId != INVALID_LIR_ID) {
                     checkTypePrimaryCtor(meta, mod);
@@ -1509,6 +1578,7 @@ void TypeChecker::drainPendingGenericInstantiations(HirModule& mod) {
                         }
                     }
                 }
+                m_collectTemplate = savedCollect;
                 m_currentFile = savedFile;
             }
             m_typeParamStack.pop_back();
@@ -1659,8 +1729,9 @@ uint32_t TypeChecker::instantiateGenericFunc(const GenericFuncTemplate& tmpl, si
     if (tmpl.isDep && tmpl.ownerModule != m_moduleName) {
         std::string ns = tmpl.ownerNamespace.empty() ? tmpl.ownerModule : tmpl.ownerNamespace;
         std::string contractSym = isMemberMethod ? (m_types.get(tmpl.ownerStructType).mangleName + "." + tmpl.name) : tmpl.name;
-        std::string bkey = formatGenericFuncContractKey(ns, contractSym, f);
-        recordImportedBodyContract(tmpl.ownerModule, bkey, f.bodyTokenHash);
+        // 占位符绑定完成后再编码重载，保留同一声明在不同所有者上的导入。
+        if (!m_suppressImportRecording)
+            m_importGenericFunctions[&f].insert(tmpl.ownerModule + "|gfunc:" + ns + "::" + contractSym);
     }
     if (!checkTypeParamConstraints(f.typeParams, f.whereConstraints, rawArgs, loc, tmpl.sourceFile)) {
         return INVALID_LIR_ID;
@@ -1697,9 +1768,18 @@ uint32_t TypeChecker::instantiateGenericFunc(const GenericFuncTemplate& tmpl, si
     }
 
     // B3-5 规范化：inline 泛型函数按具体实参特化；非 inline 泛型函数对不需要运行期类型的引用实参共享 AnyRef
+    if (!f.isInline && std::ranges::any_of(rawArgs, [&](auto t) { return m_types.isReference(t) && t != m_types.anyRefType(); }))
+        ensureSharingPlan();
+    auto proofKey = m_proof ? std::string{} : instanceKey(&f, rawArgs, tmpl.ownerStructType);
+    auto required = tmpl.paramNeedsRuntimeType;
+    if (auto ret = m_plan.inferredParameter.find(proofKey); ret != m_plan.inferredParameter.end())
+        outLogicalRetType = rawArgs.at(ret->second);
+    required.resize(rawArgs.size());
     std::vector<TypeId> canonArgs(rawArgs.size(), INVALID_TYPE_ID);
     for (size_t i = 0; i < rawArgs.size(); ++i) {
-        canonArgs[i] = canonicalArgument(m_types, rawArgs[i], f.isInline, tmpl.paramNeedsRuntimeType, i);
+        if ((m_proof || !m_plan.proven.contains(proofKey)) && m_types.isReference(rawArgs[i]) && rawArgs[i] != m_types.anyRefType())
+            required[i] = true;
+        canonArgs[i] = canonicalArgument(m_types, rawArgs[i], f.isInline, required, i);
         outUsedSharing |= canonArgs[i] != rawArgs[i];
     }
 
@@ -1736,7 +1816,7 @@ uint32_t TypeChecker::instantiateGenericFunc(const GenericFuncTemplate& tmpl, si
                 m_inGenericInstantiation = true;
                 m_typeParamStack.push_back(cs);
                 for (size_t i = 0; i < f.typeParams.size(); ++i) {
-                    bool needsRt = f.isInline || (i < tmpl.paramNeedsRuntimeType.size() && tmpl.paramNeedsRuntimeType[i]);
+                    bool needsRt = f.isInline || required[i];
                     if (m_types.isReference(rawArgs[i]) && !needsRt) {
                         m_typeParamStack.back().bindings[f.typeParams[i].name] = resolveSharedRefTypeParamBinding(f.typeParams[i].name, f.typeParams, f.whereConstraints, tmpl.sourceFile);
                     }
@@ -1764,7 +1844,7 @@ uint32_t TypeChecker::instantiateGenericFunc(const GenericFuncTemplate& tmpl, si
     }
     m_typeParamStack.push_back(canonScope);
     for (size_t i = 0; i < f.typeParams.size(); ++i) {
-        bool needsRt = f.isInline || (i < tmpl.paramNeedsRuntimeType.size() && tmpl.paramNeedsRuntimeType[i]);
+        bool needsRt = f.isInline || required[i];
         if (m_types.isReference(rawArgs[i]) && !needsRt) {
             TypeId boundTid = resolveSharedRefTypeParamBinding(f.typeParams[i].name, f.typeParams, f.whereConstraints, tmpl.sourceFile);
             m_typeParamStack.back().bindings[f.typeParams[i].name] = boundTid;
@@ -1795,7 +1875,7 @@ uint32_t TypeChecker::instantiateGenericFunc(const GenericFuncTemplate& tmpl, si
     sig.ownerFileId = tmpl.ownerFileId;
 
     HirFunction hf;
-    hf.runtimeTypeRequired = tmpl.paramNeedsRuntimeType;
+    hf.runtimeTypeRequired = required;
     hf.canonicalArguments = canonArgs;
     hf.loc = f.loc;
     hf.sourceFile = tmpl.sourceFile;
@@ -1902,6 +1982,8 @@ uint32_t TypeChecker::instantiateGenericFunc(const GenericFuncTemplate& tmpl, si
         m_funcChecked.resize(fid + 1, false);
     }
     m_genericFuncInstCache[cacheKey] = fid;
+    if (m_proof && !m_templatesOnly && (isMemberMethod || std::ranges::any_of(rawArgs, [&](auto t) { return m_types.isReference(t) && t != m_types.anyRefType(); })))
+        m_functionRequests.push_back({tmpl, rawArgs, fid});
 
     if (!m_funcSigs[fid].returnTypeKnown) {
         bool savedInGen = m_inGenericInstantiation;
@@ -1972,6 +2054,9 @@ std::unique_ptr<HirExpr> TypeChecker::tryResolveGenericFuncCall(const AstExpr& e
     if (cands.empty()) {
         return nullptr;
     }
+    if (m_collectTemplate)
+        for (auto t : cands)
+            m_templateFacts[&expr].candidates.push_back(t->astDecl);
     std::vector<TypeId> explicitArgs;
     for (const auto& ta : expr.callTypeArgs) {
         TypeId tid = resolveTypeName(ta, m_currentFile);
@@ -2163,6 +2248,8 @@ std::unique_ptr<HirExpr> TypeChecker::tryResolveGenericFuncCall(const AstExpr& e
         // 值拷贝 FuncSig，防止后续闭包适配器构建或类型转换扩容 m_funcSigs 导致引用悬空
         FuncSig sig = m_funcSigs[fid];
         FuncSig callSigCopy = sig;
+        for (size_t i = 0; i < inferred.size(); ++i)
+            callSigCopy.typeParamBindings[f.typeParams[i].name] = inferred[i];
         if (varargIdx >= 0) {
             callSigCopy.varargParamIndex = varargIdx;
             if (static_cast<size_t>(varargIdx) < f.params.size()) {
@@ -2464,6 +2551,8 @@ std::unique_ptr<HirExpr> TypeChecker::tryResolveGenericExtCall(const AstExpr& ex
     checkPublicInlineAccess(m_funcSigs[fid].visibility, m_funcSigs[fid].isPublishedApi, m_funcSigs[fid].name, expr.loc);
     // 拷贝 FuncSig 避免 checkAndOrderCallArgs 内嵌检查 Lambda 触发 m_funcSigs 扩容使引用悬空
     FuncSig sigCopy = m_funcSigs[fid];
+    for (size_t i = 0; i < chosenInferred.size(); ++i)
+        sigCopy.typeParamBindings[tmpl.astDecl->typeParams[i].name] = chosenInferred[i];
     if (sigCopy.isMutating) {
         auto out = std::make_unique<HirExpr>();
         out->kind = HirExpr::Kind::MethodCall;
@@ -2782,6 +2871,9 @@ std::unique_ptr<HirExpr> TypeChecker::tryResolveGenericMethodCall(const AstExpr&
     if (chosenTi >= git->second.size()) {
         return nullptr;
     }
+    if (m_collectTemplate)
+        for (auto& candidate : git->second)
+            m_templateFacts[&expr].candidates.push_back(candidate.astDecl);
     const auto& tmpl = git->second[chosenTi];
     std::vector<TypeId> chosenInferred = (bestTi < git->second.size()) ? std::move(bestInferred) : std::move(fallbackInferred);
     if (isStdFfiMemScopeType(recvType) && (mName == "pin" || mName == "pinValue") && !chosenInferred.empty()) {
@@ -2812,6 +2904,8 @@ std::unique_ptr<HirExpr> TypeChecker::tryResolveGenericMethodCall(const AstExpr&
     }
     // 拷贝 FuncSig 防止 checkAndOrderCallArgs 过程中 m_funcSigs 扩容引起引用悬空
     FuncSig sigCopy = m_funcSigs[fid];
+    for (size_t i = 0; i < chosenInferred.size(); ++i)
+        sigCopy.typeParamBindings[tmpl.astDecl->typeParams[i].name] = chosenInferred[i];
     checkMemberOrCtorVisibility(meta, sigCopy, "method '" + mName + "' on type '" + m_types.nameOf(recvType) + "'", expr.loc);
 
     auto out = std::make_unique<HirExpr>();
@@ -3215,7 +3309,8 @@ std::unique_ptr<HirExpr> TypeChecker::tryResolveGenericTypeCtorCall(const AstExp
         err->type = m_types.invalidType();
         return err;
     }
-    const auto& ctorSig = m_funcSigs[ctorId];
+    auto ctorSig = m_funcSigs[ctorId];
+    ctorSig.typeParamBindings = meta.typeParamBindings;
     std::vector<TypeId> logicalParams = ctorSig.paramTypes;
     if (auto lpit = meta.logicalMethodParamTypes.find(ctorId); lpit != meta.logicalMethodParamTypes.end()) {
         logicalParams = lpit->second;
@@ -3225,7 +3320,9 @@ std::unique_ptr<HirExpr> TypeChecker::tryResolveGenericTypeCtorCall(const AstExp
     out->loc = expr.loc;
     out->symbolId = ctorId;
     out->type = instTid;
-    out->callArgs = checkAndOrderCallArgs(argViews, logicalParams, ctorSig.paramNames, ctorSig.paramDefaults, 0u);
+    if (logicalParams != ctorSig.paramTypes)
+        out->genericCall = std::make_shared<HirGenericCall>(HirGenericCall{{}, logicalParams});
+    out->callArgs = checkAndOrderCallArgs(argViews, logicalParams, ctorSig.paramNames, ctorSig.paramDefaults, 0u, nullptr, &ctorSig);
     return out;
 }
 
@@ -3328,8 +3425,8 @@ bool TypeChecker::canInferSharedGenericTargetFromStatic(TypeId lhsType, TypeId t
     TypeId tgtBase = m_types.unwrapNullable(targetType);
     const TypeInfo& ti = m_types.get(tgtBase);
     bool hasSharedRefArg = false;
-    for (bool sh : ti.genericArgIsShared) {
-        if (sh) {
+    for (auto arg : ti.genericDisplayArgs) {
+        if (m_types.isReference(arg)) {
             hasSharedRefArg = true;
             break;
         }
@@ -3366,7 +3463,7 @@ bool TypeChecker::canInferSharedGenericTargetFromStatic(TypeId lhsType, TypeId t
     }
     // 确认 tgtBase 的每个共享引用实参都出现在 lhsBase 的精确类型实参中
     for (size_t i = 0; i < ti.genericDisplayArgs.size(); ++i) {
-        if (!ti.genericArgIsShared[i]) {
+        if (!m_types.isReference(ti.genericDisplayArgs[i])) {
             continue;
         }
         bool foundInLhs = false;

@@ -4569,7 +4569,7 @@ uint32_t Lowering::lowerCallOrConstructExpr(const HirExpr& expr) {
             std::vector<uint32_t> slotLocals(pTypes.size(), INVALID_LIR_ID);
             const std::vector<uint32_t>* savedCallSlots = m_curCallParamSlots;
             for (const auto& ca : expr.callArgs) {
-                m_curCallParamSlots = ca.isDefault ? &slotLocals : savedCallSlots;
+                m_curCallParamSlots = ca.defaultSlot ? &slotLocals : savedCallSlots;
                 uint32_t v = lowerExpr(*ca.value);
                 if (!isCurrentOpen()) {
                     m_curCallParamSlots = savedCallSlots;
@@ -4605,7 +4605,7 @@ uint32_t Lowering::lowerCallOrConstructExpr(const HirExpr& expr) {
             std::vector<uint32_t> slotLocals(pTypes.size(), INVALID_LIR_ID);
             const std::vector<uint32_t>* savedCallSlots = m_curCallParamSlots;
             for (const auto& ca : expr.callArgs) {
-                m_curCallParamSlots = ca.isDefault ? &slotLocals : savedCallSlots;
+                m_curCallParamSlots = ca.defaultSlot ? &slotLocals : savedCallSlots;
                 uint32_t v = lowerExpr(*ca.value);
                 if (!isCurrentOpen()) {
                     m_curCallParamSlots = savedCallSlots;
@@ -4662,7 +4662,7 @@ uint32_t Lowering::lowerVirtualCallExpr(const HirExpr& expr) {
     argLocals[0] = recvLocal;
     const std::vector<uint32_t>* savedCallSlots = m_curCallParamSlots;
     for (const auto& ca : expr.callArgs) {
-        m_curCallParamSlots = ca.isDefault ? &argLocals : savedCallSlots;
+        m_curCallParamSlots = ca.defaultSlot ? &argLocals : savedCallSlots;
         uint32_t v = lowerExpr(*ca.value);
         if (!isCurrentOpen()) {
             m_curCallParamSlots = savedCallSlots;
@@ -4796,7 +4796,7 @@ uint32_t Lowering::lowerLocalFuncCallExpr(const HirExpr& expr) {
     const std::vector<uint32_t>* savedCallSlots = m_curCallParamSlots;
     const auto& targetFn = (liftedId >= m_numBaseLirFuncs) ? m_liftedFuncs[liftedId - m_numBaseLirFuncs] : m_mod->functions[liftedId];
     for (const auto& ca : expr.callArgs) {
-        m_curCallParamSlots = ca.isDefault ? &argLocals : savedCallSlots;
+        m_curCallParamSlots = ca.defaultSlot ? &argLocals : savedCallSlots;
         uint32_t v = lowerExpr(*ca.value);
         if (!isCurrentOpen()) {
             m_curCallParamSlots = savedCallSlots;
@@ -5272,7 +5272,7 @@ uint32_t Lowering::lowerCallArgsAndEmit(uint32_t targetHirFuncId, const std::vec
             mutPtrWritebacks.push_back(MutPtrWriteback{std::move(rlv), tmp});
             continue;
         }
-        m_curCallParamSlots = ca.isDefault ? &slotLocals : savedCallSlots;
+        m_curCallParamSlots = ca.defaultSlot ? &slotLocals : savedCallSlots;
         uint32_t v = lowerExpr(*ca.value);
         if (!isCurrentOpen()) {
             m_curCallParamSlots = savedCallSlots;

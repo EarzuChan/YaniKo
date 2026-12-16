@@ -23,7 +23,7 @@ template <bool skipNestedDefaults = false, class N, class F, class... D> void hi
             visit(n.mutatingLValue, dst.mutatingLValue...);
         for (size_t i = 0; i < n.callArgs.size(); ++i) {
             if constexpr (skipNestedDefaults) {
-                if (n.callArgs[i].isDefault)
+                if (n.callArgs[i].defaultSlot)
                     continue;
             }
             visit(n.callArgs[i].value, dst.callArgs[i].value...);

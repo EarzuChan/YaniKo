@@ -1073,12 +1073,14 @@ std::vector<uint8_t> emitBytecode(const LirModule& mod, DiagnosticEngine& diag) 
         writeU32(out, static_cast<uint32_t>(ti.fields.size()));
         writeU32(out, static_cast<uint32_t>(refVec.size()));
         writeU32(out, static_cast<uint32_t>(ti.interfaceTypeHashes.size()));
-        writeU8(out, ti.hasBaseVTable ? 1u : 0u);
+        writeU8(out, (ti.hasBaseVTable ? 1u : 0u) | (ti.equalityKey ? 2u : 0u));
         writeU32(out, static_cast<uint32_t>(ti.itable.size()));
         writeU32(out, ti.nullableHasOffset);
         writeU32(out, ti.elemStride);
         writeU32(out, subCount);
         writeU32(out, evCount);
+        if (ti.equalityKey)
+            writeU64(out, ti.equalityKey);
         for (const auto& f : ti.fields) {
             writeU32(out, f.offset);
             writeU32(out, mod.types.isValid(f.type) ? f.type : 0u);

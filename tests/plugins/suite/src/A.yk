@@ -1,0 +1,11 @@
+import test.*
+
+@Test
+fun first() {
+    assertEquals(4, 2 + 2)
+}
+
+@Test
+fun fails() {
+    assertTrue(false, "Expected failure")
+}
