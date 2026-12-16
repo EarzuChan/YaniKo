@@ -228,6 +228,11 @@ target("ykc")
         "ykc/frontend/hir_inliner.cpp",
         "ykc/frontend/hir_verify.cpp",
         "ykc/frontend/hir_pipeline.cpp",
+        "ykc/frontend/hir_logical.cpp",
+        "ykc/frontend/hir_sharing.cpp",
+        "ykc/frontend/hir_layers.cpp",
+        "ykc/frontend/hir_fingerprint.cpp",
+        "ykc/frontend/plugin_host.cpp",
         "ykc/lowering/lowering.cpp",
         "ykc/backend/bytecode_emitter.cpp",
         "ykc/backend/mangler.cpp",
@@ -302,6 +307,7 @@ target("yani")
     add_deps("ykc", "ykrt_vm", "ykrt_core", "ykimage_support")
     add_files(
         "cli/main.cpp",
+        "cli/discovery.cpp",
         "cli/local_config.cpp",
         "cli/llvm_toolchain.cpp"
     )
@@ -474,15 +480,37 @@ target("yk_bench")
 target_end()
 
 -- 测试套件与双模运行器
+for offset, name in ipairs({"probe", "mismatch"}) do
+    target("yk_plugin_" .. name)
+        set_kind("shared")
+        add_rules("yk.common")
+        set_targetdir(yk_bin_dir())
+        add_includedirs("include")
+        add_defines("VERSION_OFFSET=" .. (offset - 1))
+        add_files("tests/plugins/probe.c")
+    target_end()
+end
+
+for _, name in ipairs({"context", "guard", "invalid"}) do
+    target("yk_plugin_" .. name)
+        set_kind("shared")
+        add_rules("yk.common")
+        set_targetdir(yk_bin_dir())
+        add_includedirs("include")
+        add_files("tests/plugins/" .. name .. ".c")
+    target_end()
+end
+
 target("yk_tests")
     set_kind("binary")
     add_rules("yk.common")
     set_targetdir(yk_bin_dir())
-    add_deps("ykc", "ykrt_vm", "ykrt_core", "c_header_check")
+    add_deps("ykc", "ykrt_vm", "ykrt_core", "c_header_check", "yk_plugin_probe", "yk_plugin_mismatch", "yk_plugin_context", "yk_plugin_guard", "yk_plugin_invalid")
     add_deps("c_aot_image_header_check", "yk_ext_test", "yk_std_modules", "yani", "yani_host", { inherit = false })
     add_files(
         "tests/main.cpp",
         "tests/unit/test_frontend.cpp",
+        "tests/unit/test_m5.cpp",
         "tests/unit/test_lowering.cpp",
         "tests/unit/test_runtime_vm.cpp",
         "tests/unit/test_aot.cpp",
@@ -492,9 +520,12 @@ target("yk_tests")
         "cli/local_config.cpp",
         "cli/llvm_toolchain.cpp"
     )
+    for _, name in ipairs({"context", "guard", "invalid"}) do
+        add_files("tests/plugins/" .. name .. ".c", {defines = {"yk_plugin_pass=yk_memory_" .. name}})
+    end
     -- 测试专用副本使用独立符号，避免给发布库增加故障开关。
     add_files("ykrt/vm/vm.c", "ykc/compiler_api.cpp", "tests/unit/test_m5pre.cpp", {defines = {
-        "YK_FAULT_TEST", "yk_vm_install=yk_test_vm_install", "compileWithStdToLirDump=testCompileWithStdToLirDump",
+        "YK_FAULT_TEST", "yk_vm_install=yk_test_vm_install", "compileWithStdToLirDump=testCompileWithStdToLirDump", "yk_compile_with_plugins=yk_test_compile_with_plugins", "yk_compile_linked=yk_test_compile_linked",
         "yk_compile=yk_test_compile", "yk_compile_module=yk_test_compile_module", "yk_compile_succeeded=yk_test_compile_succeeded",
         "yk_compile_diag_at=yk_test_compile_diag_at", "yk_compile_diag_count=yk_test_compile_diag_count", "yk_compile_output_bytes=yk_test_compile_output_bytes",
         "yk_compile_module_symbol=yk_test_compile_module_symbol", "yk_compile_result_destroy=yk_test_compile_result_destroy"
@@ -699,7 +730,10 @@ task("test-all")
             "--aot",
         }
 
+        local plugin_args = {"-NoProfile", "-ExecutionPolicy", "Bypass", "-File", path.join(os.projectdir(), "tests", "m5.ps1"), "-Bin", path.directory(yani:targetfile())}
         local suites = {
+            { name = "M5 plugins", exe = "powershell.exe", args = plugin_args, stress = false },
+            { name = "M5 plugins (YK_GC_STRESS=1)", exe = "powershell.exe", args = plugin_args, stress = true },
             { name = "yk_tests", exe = yk_tests:targetfile(), args = yk_args, stress = false },
             { name = "yk_tests (YK_GC_STRESS=1)", exe = yk_tests:targetfile(), args = yk_args, stress = true },
             { name = "pure_aot_test", exe = pure_aot:targetfile(), args = {}, stress = false },

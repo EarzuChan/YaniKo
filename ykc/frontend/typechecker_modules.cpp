@@ -1,5 +1,6 @@
 #include "frontend/hir_visit.hpp"
 #include "frontend/typechecker.hpp"
+#include <chrono>
 
 #include "frontend/lexer.hpp"
 #include "frontend/parser.hpp"
@@ -164,6 +165,30 @@ TypeChecker::TypeAliasInfo* TypeChecker::lookupTypeAliasInfo(const std::string& 
     return const_cast<TypeAliasInfo*>(cthis->lookupTypeAliasInfo(queryName, file));
 }
 
+int TypeChecker::matchTypePath(const FileScope* fs, const std::string& path, const std::string& file, const std::string& query) const {
+    auto* source = fileScopeByPath(file);
+    auto found = m_typePaths.find(file);
+    if (!source || found == m_typePaths.end())
+        return 0;
+    auto root = path.substr(0, path.find('.'));
+    auto requested = query.substr(0, query.find('.'));
+    int priority = 0;
+    for (size_t end = path.find('.');; end = path.find('.', end + 1)) {
+        auto it = found->second.find(path.substr(0, end));
+        if (it == found->second.end())
+            return 0;
+        auto& d = *it->second;
+        auto published = std::ranges::any_of(d.annotations, [](auto& a) { return a.name == "PublishedApi"; });
+        int rank = matchSymbolInFileScope(fs, root, source->moduleName, source->namespaceName, source->fileId, d.visibility, published, requested);
+        if (!rank)
+            return 0;
+        if (!priority)
+            priority = rank;
+        if (end == std::string::npos)
+            return priority;
+    }
+}
+
 const TypeChecker::GenericTypeTemplate* TypeChecker::lookupGenericTypeTemplate(const std::string& queryName, const std::string& file) const {
     if (queryName.empty()) {
         return nullptr;
@@ -171,6 +196,25 @@ const TypeChecker::GenericTypeTemplate* TypeChecker::lookupGenericTypeTemplate(c
     const FileScope* fs = file.empty() ? currentFileScope() : fileScopeByPath(file);
     if (fs == nullptr) {
         fs = currentFileScope();
+    }
+    // 从当前声明逐级向外查找。成员签名与函数体使用相同的词法路径。
+    if (auto owner = m_structs.find(m_state.currentStructType); owner != m_structs.end() && (file.empty() || owner->second.sourceFile == file)) {
+        auto& meta = owner->second;
+        auto& info = m_types.get(owner->first);
+        std::string scope = info.genericBaseName;
+        if (scope.empty() && info.mangleName.starts_with(meta.ownerNamespace + "."))
+            scope = info.mangleName.substr(meta.ownerNamespace.size() + 1);
+        while (!scope.empty()) {
+            auto it = m_genericTypes.find(scope + "." + queryName);
+            if (it != m_genericTypes.end())
+                for (auto& candidate : it->second)
+                    if (candidate.sourceFile == meta.sourceFile)
+                        return &candidate;
+            auto dot = scope.rfind('.');
+            if (dot == std::string::npos)
+                break;
+            scope.resize(dot);
+        }
     }
     const GenericTypeTemplate* best = nullptr;
     int bestPrio = 0;
@@ -183,7 +227,8 @@ const TypeChecker::GenericTypeTemplate* TypeChecker::lookupGenericTypeTemplate(c
             if (gt.astDecl == nullptr) {
                 continue;
             }
-            int prio = matchSymbolInFileScope(fs, gt.name, gt.ownerModule, gt.ownerNamespace, gt.ownerFileId, gt.astDecl->visibility, gt.isPublishedApi, queryName);
+            int prio = gt.name.find('.') != std::string::npos ? matchTypePath(fs, gt.name, gt.sourceFile, queryName)
+                                                              : matchSymbolInFileScope(fs, gt.name, gt.ownerModule, gt.ownerNamespace, gt.ownerFileId, gt.astDecl->visibility, gt.isPublishedApi, queryName);
             if (prio > bestPrio) {
                 bestPrio = prio;
                 best = &gt;
@@ -192,16 +237,17 @@ const TypeChecker::GenericTypeTemplate* TypeChecker::lookupGenericTypeTemplate(c
     };
     scanKey(queryName);
     if (fs != nullptr) {
-        auto exIt = fs->exactImports.find(queryName);
-        if (exIt != fs->exactImports.end() && exIt->second.second != queryName) {
-            scanKey(exIt->second.second);
+        auto root = queryName.substr(0, queryName.find('.'));
+        auto exIt = fs->exactImports.find(root);
+        if (exIt != fs->exactImports.end() && exIt->second.second != root) {
+            scanKey(exIt->second.second + queryName.substr(root.size()));
         }
     }
     return best;
 }
 
 bool TypeChecker::canPreMaterializeSharedGeneric(const GenericTypeTemplate& gt) const {
-    if (gt.astDecl == nullptr || gt.astDecl->typeParams.empty()) {
+    if (m_plan.invalidShared.contains(gt.astDecl) || gt.astDecl == nullptr || gt.astDecl->typeParams.empty()) {
         return false;
     }
     for (bool needsRt : gt.paramNeedsRuntimeType) {
@@ -627,29 +673,55 @@ void TypeChecker::checkGenericTemplatesForPrivateDepLeaks() {
 }
 
 std::string TypeChecker::canonicalTypeSigString(TypeId tid) const {
+    return typeSignature(tid, false);
+}
+
+std::string TypeChecker::typeSignature(TypeId tid, bool logical) const {
+    auto child = [&](TypeId t) { return typeSignature(t, logical); };
     if (!m_types.isValid(tid)) {
         return "<invalid>";
     }
-    TypeId canon = m_types.canonicalOf(tid);
+    TypeId canon = logical ? tid : m_types.canonicalOf(tid);
     const TypeInfo& ti = m_types.get(canon);
+    if (logical) {
+        if (auto p = m_parameterKeys.find(tid); p != m_parameterKeys.end())
+            return p->second;
+        if (ti.isLocal || ti.isAnonymous)
+            return "local:" + ti.name;
+        std::string module;
+        auto canonical = m_types.canonicalOf(tid);
+        if (auto i = m_structs.find(canonical); i != m_structs.end())
+            module = i->second.ownerModule;
+        else if (auto j = m_interfaces.find(canonical); j != m_interfaces.end())
+            module = j->second.ownerModule;
+        auto qualified = module.empty() ? "" : module + "::";
+        if (!ti.genericBaseName.empty()) {
+            std::string key = qualified + ti.mangleName.substr(0, ti.mangleName.find('$')) + "<";
+            for (auto arg : ti.genericDisplayArgs)
+                key += child(arg) + ",";
+            return key + ">";
+        }
+        if (!module.empty())
+            return qualified + ti.mangleName.substr(0, ti.mangleName.find("$f"));
+    }
     switch (ti.kind) {
     case TypeKind::Nullable:
-        return canonicalTypeSigString(ti.elemType) + "?";
+        return child(ti.elemType) + "?";
     case TypeKind::InlineArray:
-        return "InlineArray<" + canonicalTypeSigString(ti.elemType) + "," + std::to_string(ti.arrayLen) + ">";
+        return "InlineArray<" + child(ti.elemType) + "," + std::to_string(ti.arrayLen) + ">";
     case TypeKind::Range:
-        return "Range<" + canonicalTypeSigString(ti.elemType) + ">";
+        return "Range<" + child(ti.elemType) + ">";
     case TypeKind::RawArray:
-        return "RawArray<" + canonicalTypeSigString(ti.elemType) + ">";
+        return "RawArray<" + child(ti.elemType) + ">";
     case TypeKind::Function: {
-        std::string s = "(";
+        std::string s = logical && ti.isReceiverFunc ? "receiver(" : "(";
         for (size_t i = 0; i < ti.funcParamTypes.size(); ++i) {
             if (i > 0) {
                 s += ",";
             }
-            s += canonicalTypeSigString(ti.funcParamTypes[i]);
+            s += child(ti.funcParamTypes[i]);
         }
-        s += ")->" + canonicalTypeSigString(ti.funcReturnType);
+        s += ")->" + child(ti.funcReturnType);
         return s;
     }
     default:
@@ -839,54 +911,59 @@ void TypeChecker::recordDepConstContract(const std::string& ownerModule, const s
     recordImportedBodyContract(ownerModule, contractKey, computeConstValHash(cv));
 }
 
-static std::string formatAstTypeNameContractKey(const AstTypeName& tn) {
-    std::string out;
-    if (tn.isFuncType) {
-        if (tn.isReceiverFuncType && tn.receiverType) {
-            out += formatAstTypeNameContractKey(*tn.receiverType) + ".";
-        }
-        out += "(";
-        for (size_t i = 0; i < tn.funcParamTypes.size(); ++i) {
-            if (i > 0) {
-                out += ",";
-            }
-            out += formatAstTypeNameContractKey(tn.funcParamTypes[i]);
-        }
-        out += ")->";
-        out += tn.funcReturnType ? formatAstTypeNameContractKey(*tn.funcReturnType) : std::string("Unit");
-    } else {
-        out += tn.name;
-        if (!tn.typeArgs.empty()) {
-            out += "<";
-            for (size_t i = 0; i < tn.typeArgs.size(); ++i) {
-                if (i > 0) {
-                    out += ",";
-                }
-                out += formatAstTypeNameContractKey(tn.typeArgs[i]);
-            }
-            out += ">";
-        }
-    }
-    if (tn.isNullable) {
-        out += "?";
-    }
-    return out;
+std::string TypeChecker::genericFunctionKey(const std::string& prefix, const AstFuncDecl& decl) const {
+    return prefix + "#" + std::to_string(overloadFingerprint(decl));
 }
 
-std::string TypeChecker::formatGenericFuncContractKey(const std::string& ns, const std::string& fnName, const AstFuncDecl& f) {
-    std::string key = "gfunc:" + ns + "::";
-    if (f.hasReceiver) {
-        key += "ext." + formatAstTypeNameContractKey(f.receiverType) + ".";
-    }
-    key += fnName + "(";
-    for (size_t i = 0; i < f.params.size(); ++i) {
-        if (i > 0) {
-            key += ",";
+std::string TypeChecker::genericTypeContractKey(const AstTypeDecl& decl) const {
+    for (const auto& [name, list] : m_genericTypes)
+        for (const auto& t : list)
+            if (t.astDecl == &decl)
+                return "gtype:" + (t.ownerNamespace.empty() ? t.ownerModule : t.ownerNamespace) + "::" + t.name;
+    return {};
+}
+
+// 经接口分派的调用没有被调函数签名，默认值按接口声明及方法位置命名，参数槽含接收器
+std::string TypeChecker::interfaceDefaultKey(TypeId iface, const InterfaceMethodSig& method, size_t slot) const {
+    auto it = m_interfaces.find(iface);
+    if (it == m_interfaces.end() || !it->second.astDecl)
+        return {};
+    const auto& decl = *it->second.astDecl;
+    auto type = m_types.get(iface).genericBaseName.empty() ? "type:" + m_types.get(iface).mangleName : genericTypeContractKey(decl);
+    auto m = std::ranges::find_if(decl.methods, [&](const AstFuncDecl& f) { return &f == method.astDecl; });
+    if (type.empty() || m == decl.methods.end())
+        return {};
+    return "default:" + type + "." + m->name + "#" + std::to_string(m - decl.methods.begin()) + ":" + std::to_string(slot);
+}
+
+// 默认值随所属模板命名：普通声明用导出符号，泛型函数用模板键，泛型类型成员用类型键及成员位置
+std::string TypeChecker::defaultContractKey(const FuncSig& sig, size_t slot) {
+    std::string owner;
+    if (m_types.isValid(sig.ownerStructType) && !m_types.get(sig.ownerStructType).genericBaseName.empty()) {
+        const AstTypeDecl* type = nullptr;
+        if (auto it = m_structs.find(sig.ownerStructType); it != m_structs.end())
+            type = it->second.astDecl;
+        else if (auto iface = m_interfaces.find(sig.ownerStructType); iface != m_interfaces.end())
+            type = iface->second.astDecl;
+        owner = type ? genericTypeContractKey(*type) : std::string{};
+        if (owner.empty())
+            return {};
+        if (sig.isCtor) {
+            owner += sig.name.substr(sig.name.rfind('.'));
+        } else {
+            auto it = std::ranges::find_if(type->methods, [&](const AstFuncDecl& m) { return &m == sig.astDecl; });
+            if (it == type->methods.end())
+                return {};
+            owner += "." + it->name + "#" + std::to_string(it - type->methods.begin());
         }
-        key += formatAstTypeNameContractKey(f.params[i].type);
+    } else if (sig.astDecl && !sig.astDecl->typeParams.empty()) {
+        auto ns = sig.ownerNamespace.empty() ? sig.ownerModule : sig.ownerNamespace;
+        auto symbol = m_types.isValid(sig.ownerStructType) ? m_types.get(sig.ownerStructType).mangleName + "." + sig.astDecl->name : sig.astDecl->name;
+        owner = genericFunctionKey("gfunc:" + ns + "::" + symbol, *sig.astDecl);
+    } else {
+        owner = computeFuncExportSymbolKey(sig);
     }
-    key += ")";
-    return key;
+    return "default:" + owner + ":" + std::to_string(slot);
 }
 
 void TypeChecker::recordImportedBodyContract(const std::string& depMod, const std::string& bodyKey, uint64_t hash) {
@@ -1019,6 +1096,121 @@ void TypeChecker::materializeSharedGenericExports(HirModule& mod) {
         (void)instantiateGenericType(bn, sharedArgs, gt->astDecl->loc, gt->sourceFile);
     }
     drainPendingGenericInstantiations(mod);
+}
+
+void TypeChecker::materializeSharedFunctions(const std::vector<ModuleFileInput>& files, HirModule& mod) {
+    // 未使用函数可能只对部分值类型成立。试检使用独立的诊断、符号表和实例缓存。
+    // 先整批尝试，失败再二分，避免合法库每个声明都重建一次前端。
+    struct Candidate {
+        const AstFuncDecl* decl;
+        std::string owner;
+    };
+    std::vector<Candidate> candidates;
+    auto collect = [&](const AstFuncDecl* decl, const auto& groups, const std::string& owner) {
+        if (decl->typeParams.empty() || decl->isInline || !decl->body)
+            return;
+        auto group = groups.find(decl->name);
+        if (group == groups.end())
+            return;
+        for (auto& t : group->second) {
+            if (t.astDecl != decl || t.isDep || (decl->visibility != AstVisibility::Public && !t.isPublishedApi))
+                continue;
+            if (std::find(t.paramNeedsRuntimeType.begin(), t.paramNeedsRuntimeType.end(), true) != t.paramNeedsRuntimeType.end())
+                continue;
+            bool valueOnly = false;
+            for (auto& p : decl->typeParams)
+                valueOnly |= p.hasUpperBound && p.upperBound.name == "AnyValue";
+            for (auto& c : decl->whereConstraints)
+                valueOnly |= c.bound.name == "AnyValue";
+            if (!valueOnly)
+                candidates.push_back({decl, owner});
+        }
+    };
+    for (auto* decl : m_allFuncs)
+        collect(decl, decl->hasReceiver ? m_genericExtFuncs : m_genericFuncs, {});
+    for (auto id : m_typeOrder) {
+        auto& meta = m_structs.at(id);
+        const auto& type = m_types.get(id);
+        if (meta.isDep || !meta.astDecl || (meta.visibility != AstVisibility::Public && !meta.isPublishedApi) || m_types.canonicalOf(id) != id || std::ranges::find(type.genericArgIsShared, false) != type.genericArgIsShared.end())
+            continue;
+        for (auto& method : meta.astDecl->methods)
+            collect(&method, meta.genericMethods, type.mangleName);
+    }
+    using Batch = std::span<const Candidate>;
+    auto generate = [](TypeChecker& tc, HirModule& out, Batch batch) {
+        auto saved = tc.m_currentFile;
+        tc.m_hirMod = &out;
+        for (auto& [decl, owner] : batch) {
+            auto* methods = decl->hasReceiver ? &tc.m_genericExtFuncs : &tc.m_genericFuncs;
+            if (!owner.empty()) {
+                auto found = std::ranges::find_if(tc.m_typeOrder, [&](TypeId id) { return tc.m_types.get(id).mangleName == owner && tc.m_types.canonicalOf(id) == id; });
+                if (found == tc.m_typeOrder.end()) {
+                    tc.m_diag.error(decl->loc, "missing generic owner " + owner);
+                    break;
+                }
+                methods = &tc.m_structs.at(*found).genericMethods;
+            }
+            auto& groups = *methods;
+            for (auto& t : groups.at(decl->name)) {
+                if (t.astDecl != decl)
+                    continue;
+                tc.m_currentFile = t.sourceFile;
+                std::vector<TypeId> args, params;
+                // 先把约束里的自引用规范化，再以实际接口约束建立外层共享作用域。
+                GenericTypeArgScope scope;
+                if (!owner.empty())
+                    scope.bindings = tc.m_structs.at(t.ownerStructType).typeParamBindings;
+                for (auto& p : decl->typeParams)
+                    scope.bindings[p.name] = tc.m_types.anyRefType();
+                tc.m_typeParamStack.push_back(scope);
+                for (auto& p : decl->typeParams) {
+                    auto bound = tc.resolveSharedRefTypeParamBinding(p.name, decl->typeParams, decl->whereConstraints, t.sourceFile);
+                    args.push_back(tc.m_types.canonicalOf(bound));
+                    scope.bindings[p.name] = args.back();
+                }
+                tc.m_typeParamStack.back() = std::move(scope);
+                bool savedInstantiation = tc.m_inGenericInstantiation;
+                tc.m_inGenericInstantiation = true;
+                bool shared = false;
+                TypeId result = INVALID_TYPE_ID;
+                if (!tc.m_diag.hasErrors())
+                    tc.instantiateGenericFunc(t, 0, args, decl->loc, shared, result, params);
+                tc.m_inGenericInstantiation = savedInstantiation;
+                tc.m_typeParamStack.pop_back();
+                break;
+            }
+            if (tc.m_diag.hasErrors())
+                break;
+        }
+        if (!tc.m_diag.hasErrors())
+            tc.drainPendingGenericInstantiations(out);
+        tc.m_currentFile = saved;
+    };
+    auto probe = [&](auto& self, Batch batch) -> void {
+        if (batch.empty())
+            return;
+        auto start = m_timings ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+        DiagnosticEngine diagnostics(m_sourceFile);
+        {
+            auto trial = std::make_unique<TypeChecker>(m_moduleName, m_sourceFile, diagnostics);
+            trial->m_probingShared = true;
+            trial->m_plan = m_plan;
+            trial->m_logical = m_logical;
+            HirModule scratch;
+            trial->checkDeclarations(files, scratch);
+            if (!diagnostics.hasErrors())
+                generate(*trial, scratch, batch);
+        }
+        if (m_timings)
+            m_timings->sharedMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+        if (!diagnostics.hasErrors()) {
+            generate(*this, mod, batch);
+        } else if (batch.size() > 1) {
+            self(self, batch.first(batch.size() / 2));
+            self(self, batch.subspan(batch.size() / 2));
+        }
+    };
+    probe(probe, candidates);
 }
 
 void TypeChecker::synthesizeModuleAccessors(HirModule& mod) {
@@ -1167,6 +1359,13 @@ void TypeChecker::resolveInstanceOwners(HirModule& mod) {
             continue;
 
         bool isMethodLevelGeneric = (sig.astDecl != nullptr && !sig.astDecl->typeParams.empty());
+        // 使用方仍检查实际请求的模板，以便在真实调用时报告延迟诊断。全共享实例只保留定义方的入口。
+        bool sharedOwner = !m_types.isValid(sig.ownerStructType) || (m_structs.contains(sig.ownerStructType) && m_structs.at(sig.ownerStructType).isDep);
+        if (isMethodLevelGeneric && !sig.isInline && sharedOwner && !sig.ownerModule.empty() && sig.ownerModule != m_moduleName && (sig.visibility == AstVisibility::Public || sig.isPublishedApi) && !fn.canonicalArguments.empty() &&
+            std::ranges::all_of(fn.canonicalArguments, [&](TypeId t) { return t == m_types.anyRefType(); }) && std::find(fn.runtimeTypeRequired.begin(), fn.runtimeTypeRequired.end(), true) == fn.runtimeTypeRequired.end()) {
+            sig.isDep = true;
+            fn.body.reset();
+        }
         if (!sig.isDep && !isMethodLevelGeneric && m_types.isValid(sig.ownerStructType)) {
             bool ownerIsDep = false;
             std::string ownerMod;
@@ -1278,6 +1477,20 @@ void TypeChecker::finalizeModuleContractsAndImports(HirModule& mod) {
         }
     }
 
+    // 源码符号键始终使用逻辑签名。链接摘要还要覆盖实际入口的参数和布局。
+    if (m_logical) {
+        for (auto& fn : mod.functions) {
+            auto& sig = m_funcSigs.at(fn.id);
+            if (fn.params.size() == sig.paramTypes.size() || (!fn.isExported && !fn.isImported))
+                continue;
+            auto hash = fnv1a64Str("implementation", fn.sigHash);
+            for (auto& p : fn.params) {
+                hash = fnv1a64Str(canonicalTypeSigString(p.type), hash);
+                hash = fnv1a64U64(computeTypeLayoutHash(p.type), hash);
+            }
+            fn.sigHash = hash;
+        }
+    }
     // 4. 导出与导入类型布局契约（仅收集下游实际引用到的依赖 public / @PublishedApi 类型）
     std::unordered_set<std::string> seenExpTypes;
     for (TypeId tid : m_typeOrder) {
@@ -1315,83 +1528,64 @@ void TypeChecker::finalizeModuleContractsAndImports(HirModule& mod) {
         }
     }
 
-    // 5. 导出与导入内联/泛型体契约
+    // 5. 导出与导入内联/泛型体契约。模板本体不含形参默认值，默认值按参数槽单独导出
     std::unordered_set<std::string> seenExpBodies;
+    auto exportBody = [&](const std::string& key, auto&& hash) {
+        if (seenExpBodies.insert(key).second)
+            mod.exportedBodyContracts.push_back(HirContractEntry{m_moduleName, key, hash()});
+    };
+    auto exportDefaults = [&](const std::string& owner, const std::vector<AstParam>& params, size_t offset) {
+        for (size_t i = 0; i < params.size(); ++i)
+            if (const auto* value = params[i].defaultValue.get())
+                exportBody("default:" + owner + ":" + std::to_string(offset + i), [&] { return defaultFingerprint(*value); });
+    };
     for (const auto& sig : m_funcSigs) {
-        if (sig.isDep || !sig.isInline || sig.astDecl == nullptr) {
-            continue;
-        }
-        if (sig.visibility == AstVisibility::Public || sig.isPublishedApi) {
-            std::string bkey = "inline:" + computeFuncExportSymbolKey(sig);
-            if (seenExpBodies.insert(bkey).second) {
-                mod.exportedBodyContracts.push_back(HirContractEntry{m_moduleName, bkey, sig.astDecl->bodyTokenHash});
-            }
-        }
+        if (!sig.isDep && (sig.visibility == AstVisibility::Public || sig.isPublishedApi) && (sig.ownerModule.empty() || sig.ownerModule == m_moduleName) &&
+            (!m_types.isValid(sig.ownerStructType) || m_types.get(sig.ownerStructType).genericBaseName.empty()) && (!sig.astDecl || sig.astDecl->typeParams.empty()))
+            for (size_t i = 0; i < sig.paramDefaults.size(); ++i)
+                if (const auto* expr = sig.paramDefaults[i])
+                    exportBody(defaultContractKey(sig, i), [&] { return defaultFingerprint(*expr); });
+        if (!sig.isDep && sig.isInline && sig.astDecl != nullptr && (sig.visibility == AstVisibility::Public || sig.isPublishedApi))
+            exportBody("inline:" + computeFuncExportSymbolKey(sig), [&] { return bodyFingerprint(*sig.astDecl); });
     }
-    for (const auto& [name, list] : m_genericFuncs) {
-        for (const auto& gf : list) {
-            if (gf.isDep || gf.astDecl == nullptr) {
-                continue;
-            }
-            bool pubApi = hasPublishedApiAnnotation(gf.astDecl->annotations, gf.astDecl->visibility, gf.sourceFile);
-            if (gf.astDecl->visibility == AstVisibility::Public || pubApi) {
-                std::string ns = gf.ownerNamespace.empty() ? m_moduleName : gf.ownerNamespace;
-                std::string bkey = formatGenericFuncContractKey(ns, name, *gf.astDecl);
-                if (seenExpBodies.insert(bkey).second) {
-                    mod.exportedBodyContracts.push_back(HirContractEntry{m_moduleName, bkey, gf.astDecl->bodyTokenHash});
-                }
-            }
-        }
-    }
-    for (const auto& [name, list] : m_genericExtFuncs) {
-        for (const auto& gf : list) {
-            if (gf.isDep || gf.astDecl == nullptr) {
-                continue;
-            }
-            bool pubApi = hasPublishedApiAnnotation(gf.astDecl->annotations, gf.astDecl->visibility, gf.sourceFile);
-            if (gf.astDecl->visibility == AstVisibility::Public || pubApi) {
-                std::string ns = gf.ownerNamespace.empty() ? m_moduleName : gf.ownerNamespace;
-                std::string bkey = formatGenericFuncContractKey(ns, name, *gf.astDecl);
-                if (seenExpBodies.insert(bkey).second) {
-                    mod.exportedBodyContracts.push_back(HirContractEntry{m_moduleName, bkey, gf.astDecl->bodyTokenHash});
-                }
-            }
-        }
-    }
-    for (const auto& [tid, smeta] : m_structs) {
-        if (smeta.isDep || (smeta.visibility != AstVisibility::Public && !smeta.isPublishedApi)) {
-            continue;
-        }
-        std::string ownerMangle = m_types.get(tid).mangleName;
-        for (const auto& [mname, list] : smeta.genericMethods) {
+    auto exportFunctions = [&](const auto& groups, const std::string& owner, bool defaults) {
+        for (const auto& [name, list] : groups)
             for (const auto& gf : list) {
-                if (gf.isDep || gf.astDecl == nullptr) {
+                if (gf.isDep || gf.astDecl == nullptr || (gf.astDecl->visibility != AstVisibility::Public && !hasPublishedApiAnnotation(gf.astDecl->annotations, gf.astDecl->visibility, gf.sourceFile)))
                     continue;
-                }
-                bool pubApi = hasPublishedApiAnnotation(gf.astDecl->annotations, gf.astDecl->visibility, gf.sourceFile);
-                if (gf.astDecl->visibility == AstVisibility::Public || pubApi) {
-                    std::string ns = gf.ownerNamespace.empty() ? m_moduleName : gf.ownerNamespace;
-                    std::string bkey = formatGenericFuncContractKey(ns, ownerMangle + "." + mname, *gf.astDecl);
-                    if (seenExpBodies.insert(bkey).second) {
-                        mod.exportedBodyContracts.push_back(HirContractEntry{m_moduleName, bkey, gf.astDecl->bodyTokenHash});
-                    }
-                }
+                std::string ns = gf.ownerNamespace.empty() ? m_moduleName : gf.ownerNamespace;
+                std::string bkey = genericFunctionKey("gfunc:" + ns + "::" + owner + name, *gf.astDecl);
+                exportBody(bkey, [&] { return bodyFingerprint(*gf.astDecl); });
+                if (defaults)
+                    exportDefaults(bkey, gf.astDecl->params, gf.astDecl->hasReceiver || !owner.empty() ? 1 : 0);
             }
-        }
-    }
+    };
+    exportFunctions(m_genericFuncs, {}, true);
+    exportFunctions(m_genericExtFuncs, {}, true);
+    // 泛型类型的成员默认值随类型模板导出，物化实例的编码名不作默认值契约键
+    for (const auto& [tid, smeta] : m_structs)
+        if (!smeta.isDep && (smeta.visibility == AstVisibility::Public || smeta.isPublishedApi))
+            exportFunctions(smeta.genericMethods, m_types.get(tid).mangleName + ".", m_types.get(tid).genericBaseName.empty());
+    for (const auto& [id, iface] : m_interfaces)
+        if (!iface.isDep && (iface.visibility == AstVisibility::Public || iface.isPublishedApi) && m_types.get(id).genericBaseName.empty())
+            for (const auto& method : iface.abstractMethods)
+                for (size_t i = 0; method.declaringInterface == id && i < method.paramDefaults.size(); ++i)
+                    if (const auto* value = method.paramDefaults[i])
+                        if (auto key = interfaceDefaultKey(id, method, i + 1); !key.empty())
+                            exportBody(key, [&] { return defaultFingerprint(*value); });
     for (const auto& [name, list] : m_genericTypes) {
         (void)name;
         for (const auto& gt : list) {
-            if (gt.isDep || gt.astDecl == nullptr) {
+            if (gt.isDep || gt.astDecl == nullptr || (gt.astDecl->visibility != AstVisibility::Public && !gt.isPublishedApi))
                 continue;
-            }
-            if (gt.astDecl->visibility == AstVisibility::Public || gt.isPublishedApi) {
-                std::string ns = gt.ownerNamespace.empty() ? m_moduleName : gt.ownerNamespace;
-                std::string bkey = "gtype:" + ns + "::" + gt.name;
-                if (seenExpBodies.insert(bkey).second) {
-                    mod.exportedBodyContracts.push_back(HirContractEntry{m_moduleName, bkey, gt.astDecl->bodyTokenHash});
-                }
-            }
+            const auto& decl = *gt.astDecl;
+            std::string bkey = "gtype:" + (gt.ownerNamespace.empty() ? m_moduleName : gt.ownerNamespace) + "::" + gt.name;
+            exportBody(bkey, [&] { return bodyFingerprint(decl); });
+            exportDefaults(bkey + ".<init>", decl.primaryParams, 0);
+            for (size_t i = 0; i < decl.secondaryCtors.size(); ++i)
+                exportDefaults(bkey + ".<ctor" + std::to_string(i) + ">", decl.secondaryCtors[i].params, 0);
+            for (size_t i = 0; i < decl.methods.size(); ++i)
+                exportDefaults(bkey + "." + decl.methods[i].name + "#" + std::to_string(i), decl.methods[i].params, 1);
         }
     }
     // 导出本模块 public / @PublishedApi 的 const val（顶层及 object / companion）值指纹，防止上游改动常量值而下游未重编
@@ -1427,6 +1621,15 @@ void TypeChecker::finalizeModuleContractsAndImports(HirModule& mod) {
             }
         }
     }
+    for (auto& [key, expr] : m_importDefaults)
+        m_recordedBodyContracts[key] = defaultFingerprint(*expr);
+    for (auto& [decl, prefixes] : m_importGenericFunctions)
+        for (auto& prefix : prefixes)
+            m_recordedBodyContracts[genericFunctionKey(prefix, *decl)] = bodyFingerprint(*decl);
+    for (auto& [key, decl] : m_importFunctions)
+        m_recordedBodyContracts[key] = bodyFingerprint(*decl);
+    for (auto& [key, decl] : m_importTypes)
+        m_recordedBodyContracts[key] = bodyFingerprint(*decl);
     for (const auto& [fullKey, hash] : m_recordedBodyContracts) {
         auto bar = fullKey.find('|');
         if (bar != std::string::npos) {
@@ -1937,12 +2140,7 @@ std::unique_ptr<HirExpr> TypeChecker::buildCompactArrayFromElems(TypeId elemType
     ctorCall->symbolId = sit->second.primaryCtorFuncId;
     ctorCall->type = arrListTid;
     const auto& ctorSig = m_funcSigs[sit->second.primaryCtorFuncId];
-    for (size_t pi = 0; pi < ctorSig.paramTypes.size(); ++pi) {
-        if (pi < ctorSig.paramDefaults.size() && ctorSig.paramDefaults[pi] != nullptr) {
-            auto defVal = checkExpr(*ctorSig.paramDefaults[pi], ctorSig.paramTypes[pi], false);
-            ctorCall->callArgs.push_back(HirCallArgInit{static_cast<uint32_t>(pi), std::move(defVal), true});
-        }
-    }
+    ctorCall->callArgs = checkAndOrderCallArgs({}, ctorSig.paramTypes, ctorSig.paramNames, ctorSig.paramDefaults, 0, nullptr, &ctorSig);
     blk->stmts.push_back(makeVarDecl(listLocalId, "__vararg_tmp", arrListTid, true, std::move(ctorCall), callLoc));
     const TypeId addParamType = m_funcSigs[addFuncId].paramTypes[1];
 

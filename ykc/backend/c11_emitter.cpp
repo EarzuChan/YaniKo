@@ -682,7 +682,8 @@ C11EmitOutput emitC11(const LirModule& mod) {
         return "&ykc_td_" + std::to_string(mod.types.canonicalOf(tid));
     };
 
-    out << "static const YkTypeDesc ykc_td_ref_slot = { 0ULL, \"AnyRef\", YK_TYPE_ANYREF, (uint32_t)sizeof(void*), (uint32_t)_Alignof(void*), 0u, NULL, 0u, 0u, 0u, NULL, NULL, 0u, NULL, NULL, 0u, NULL, 0u, 0u, 0u, NULL, 0u, NULL };\n\n";
+    out << "static const YkTypeDesc ykc_td_ref_slot = { 0ULL, \"AnyRef\", YK_TYPE_ANYREF, (uint32_t)sizeof(void*), (uint32_t)_Alignof(void*), 0u, NULL, 0u, 0u, 0u, NULL, NULL, 0u, NULL, NULL, 0u, NULL, 0u, 0u, 0u, NULL, 0u, NULL, 0ULL "
+           "};\n\n";
 
     for (TypeId tid : topoOrder) {
         if (!needsValueTd[tid]) {
@@ -763,7 +764,7 @@ C11EmitOutput emitC11(const LirModule& mod) {
             << "\"" << escapeCString(ti.name) << "\", " << rtKind << ", " << ti.size << "u, " << ti.align << "u, " << ti.refOffsets.size() << "u, " << (!ti.refOffsets.empty() ? ("ykc_val_refs_" + std::to_string(tid)) : "NULL") << ", "
             << "0u, 0u, 0u, NULL, NULL, 0u, NULL, NULL, " << ti.subFields.size() << "u, " << (!ti.subFields.empty() ? ("ykc_val_subs_" + std::to_string(tid)) : "NULL") << ", " << ti.nullableHasOffset << "u, " << ti.elemStride << "u, "
             << ti.arrayLen << "u, " << elemTdExpr << ", " << (ti.kind == TypeKind::Enum && ti.isPayloadEnum ? ti.enumVariants.size() : 0u) << "u, "
-            << (ti.kind == TypeKind::Enum && ti.isPayloadEnum && !ti.enumVariants.empty() ? ("ykc_ev_tbl_" + std::to_string(tid)) : "NULL") << " };\n\n";
+            << (ti.kind == TypeKind::Enum && ti.isPayloadEnum && !ti.enumVariants.empty() ? ("ykc_ev_tbl_" + std::to_string(tid)) : "NULL") << ", 0ULL };\n\n";
     }
 
     // 输出 RawArray 类型描述符（含元素 stride、对齐与精确 GC 扫描 elem_desc）
@@ -775,7 +776,7 @@ C11EmitOutput emitC11(const LirModule& mod) {
         std::string elemTdExpr = (mod.types.isValid(ti.elemType) && mod.types.get(ti.elemType).hasRefs) ? tdRefExpr(ti.elemType) : "NULL";
         out << "static const YkTypeDesc ykc_raw_arr_td_" << tid << " = { "
             << "0x" << std::hex << ti.typeHash << std::dec << "ULL, "
-            << "\"" << escapeCString(ti.name) << "\", YK_TYPE_RAW_ARRAY, 8u, 8u, 0u, NULL, 24u, " << ti.heapAlign << "u, 0u, NULL, NULL, 0u, NULL, NULL, 0u, NULL, 0u, " << ti.elemStride << "u, 0u, " << elemTdExpr << ", 0u, NULL };\n";
+            << "\"" << escapeCString(ti.name) << "\", YK_TYPE_RAW_ARRAY, 8u, 8u, 0u, NULL, 24u, " << ti.heapAlign << "u, 0u, NULL, NULL, 0u, NULL, NULL, 0u, NULL, 0u, " << ti.elemStride << "u, 0u, " << elemTdExpr << ", 0u, NULL, 0ULL };\n";
     }
     out << "\n";
 
@@ -907,7 +908,7 @@ C11EmitOutput emitC11(const LirModule& mod) {
                 << "24u, " << ti.heapAlign << "u, " << ti.interfaceTypeHashes.size() << "u, " << (!ti.interfaceTypeHashes.empty() ? ("ykc_cls_ifaces_" + std::to_string(tid)) : "NULL") << ", "
                 << (ti.hasBaseVTable ? ("ykc_cls_bvt_" + std::to_string(tid)) : "NULL") << ", " << ti.itable.size() << "u, " << (!ti.itable.empty() ? ("ykc_cls_itable_" + std::to_string(tid)) : "NULL") << ", "
                 << "NULL, 0u, NULL, "
-                << "0u, " << ti.elemStride << "u, 0u, " << elemTdExpr << ", 0u, NULL };\n\n";
+                << "0u, " << ti.elemStride << "u, 0u, " << elemTdExpr << ", 0u, NULL, 0ULL };\n\n";
         } else {
             out << "static const YkTypeDesc ykc_td_" << tid << " = { "
                 << "0x" << std::hex << ti.typeHash << std::dec << "ULL, "
@@ -918,7 +919,7 @@ C11EmitOutput emitC11(const LirModule& mod) {
                 << "(uint32_t)sizeof(" << ctag << "), " << ti.heapAlign << "u, " << ti.interfaceTypeHashes.size() << "u, " << (!ti.interfaceTypeHashes.empty() ? ("ykc_cls_ifaces_" + std::to_string(tid)) : "NULL") << ", "
                 << (ti.hasBaseVTable ? ("ykc_cls_bvt_" + std::to_string(tid)) : "NULL") << ", " << ti.itable.size() << "u, " << (!ti.itable.empty() ? ("ykc_cls_itable_" + std::to_string(tid)) : "NULL") << ", "
                 << "NULL, " << ti.subFields.size() << "u, " << (!ti.subFields.empty() ? ("ykc_cls_subs_" + std::to_string(tid)) : "NULL") << ", "
-                << "0u, 0u, 0u, NULL, 0u, NULL };\n\n";
+                << "0u, 0u, 0u, NULL, 0u, NULL, " << ti.equalityKey << "ULL };\n\n";
         }
     }
 

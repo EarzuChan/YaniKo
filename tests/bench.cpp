@@ -1,3 +1,4 @@
+#include <algorithm>
 #include "backend/bytecode_emitter.hpp"
 #include "backend/c11_emitter.hpp"
 #include "frontend/hir_inliner.hpp"
@@ -27,7 +28,7 @@ void require(bool ok, const char* why) {
         std::exit(1);
     }
 }
-void compileBench(const std::string& src, int rep) {
+void compileBench(const std::string& src, int rep, bool exports = false, int scale = 0) {
     using namespace yk;
     auto t = Clock::now();
     DiagnosticEngine diag("Bench.yk");
@@ -66,9 +67,21 @@ void compileBench(const std::string& src, int rep) {
     double cTime = elapsed(t);
     PROCESS_MEMORY_COUNTERS mem{};
     require(GetProcessMemoryInfo(GetCurrentProcess(), &mem, sizeof(mem)) != 0, "memory stats failed");
-    std::cout << "compile " << rep << " " << stdTime << " " << parseTime << " " << checkTime << " " << inlineTime << " " << lowerTime << " " << bc << " " << cTime << " " << mem.PeakWorkingSetSize << " " << timings.verifyMs << " "
-              << timings.contractMs << "\n";
-    if (rep == 7)
+    size_t shared = 0, specialized = 0;
+    for (auto& fn : hir.functions) {
+        if (fn.canonicalArguments.empty() || fn.isInline || !fn.body || fn.sourceFile != "Bench.yk")
+            continue;
+        if (std::ranges::all_of(fn.canonicalArguments, [&](TypeId t) { return t == hir.types.anyRefType(); }))
+            ++shared;
+        else
+            ++specialized;
+    }
+    std::cout << (scale     ? "scale" + std::to_string(scale) + " "
+                  : exports ? "exports "
+                            : "compile ")
+              << rep << " " << stdTime << " " << parseTime << " " << checkTime << " " << inlineTime << " " << lowerTime << " " << bc << " " << cTime << " " << mem.PeakWorkingSetSize << " " << timings.verifyMs << " " << timings.contractMs
+              << " " << timings.sharedMs << " " << timings.symbolicMs << " " << timings.fingerprintMs << " " << timings.proofMs << " " << timings.templateMs << " " << timings.comparisonMs << " " << shared << " " << specialized << "\n";
+    if (!exports && rep == 7)
         std::ofstream("bench.c") << c.cSource;
 }
 
@@ -122,6 +135,20 @@ int main() {
         src += "fun f" + std::to_string(i) + "(x: Int): Int = plusOne(keep(x + " + std::to_string(i) + "))\n";
     for (int i = 0; i < 8; ++i)
         compileBench(src, i);
+    std::string library;
+    for (int i = 0; i < 32; ++i)
+        library += "public fun <T> identity" + std::to_string(i) + "(x: T): T = x\n";
+    for (int i = 0; i < 8; ++i)
+        compileBench(library, i, true);
+    for (int scale : {8, 32, 128}) {
+        std::string calls = "fun <T : AnyRef> identity(x: T): T = x\n";
+        for (int i = 0; i < scale; i++) {
+            auto n = std::to_string(i);
+            calls += "class A" + n + "\nfun run" + n + "(): A" + n + " = identity(A" + n + "())\n";
+        }
+        for (int i = 0; i < 5; ++i)
+            compileBench(calls, i, true, scale);
+    }
     yk_vm_install();
     vmBench("math", "x + 1");
     vmBench("call", "step(x)");

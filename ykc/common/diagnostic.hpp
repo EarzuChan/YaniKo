@@ -53,6 +53,12 @@ public:
         return m_hasErrors;
     }
 
+    void prefixErrors(const std::string& prefix) {
+        for (auto& item : m_items)
+            if (item.isError)
+                item.message.insert(0, prefix);
+    }
+
     const std::vector<Diagnostic>& items() const {
         return m_items;
     }

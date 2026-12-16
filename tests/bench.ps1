@@ -11,10 +11,11 @@ try {
         if ($LASTEXITCODE) { throw "Benchmark failed" }
         foreach ($line in $lines) {
             $fields = $line.Split(' ')
-            if ($fields[0] -eq 'compile') {
+            if ($fields[0] -in 'compile','exports','scale8','scale32','scale128') {
                 $prefix = if ($fields[1] -eq '0') { 'cold' } else { 'warm' }
+                if ($fields[0] -ne 'compile') { $prefix = "$($fields[0])-$prefix" }
                 $i = 2
-                foreach ($stage in 'std','parse','check','inline','lower','bytecode','c11','peak','verify','contract') {
+                foreach ($stage in 'std','parse','check','inline','lower','bytecode','c11','peak','verify','contract','shared','symbolic','fingerprint','proof','template','comparison','sharedInstances','specializedInstances') {
                     Add-BenchSample "$prefix-$stage" $fields[$i++]
                 }
             } else {

@@ -3,6 +3,7 @@
 #include "common/diagnostic.hpp"
 #include "frontend/ast.hpp"
 #include "frontend/hir.hpp"
+#include "frontend/hir_logical.hpp"
 
 #include <functional>
 #include <string>
@@ -27,9 +28,15 @@ struct TemplateEdit {
 };
 using TemplateTransform = std::function<std::vector<TemplateEdit>(const HirTemplate&, const HirFunction&, const HirModule&)>;
 struct HirTimings {
+    double proofMs = 0;
+    double templateMs = 0;
+    double comparisonMs = 0;
     double inlineMs = 0;
     double verifyMs = 0;
     double contractMs = 0;
+    double sharedMs = 0;
+    double symbolicMs = 0;
+    double fingerprintMs = 0;
 };
 
 class TypeChecker {
@@ -40,6 +47,7 @@ public:
     // 仅在本次检查的输入 AST 仍存活时重算。
     void finalizeModuleContractsAndImports(HirModule& mod);
     HirModule checkFiles(const std::vector<ModuleFileInput>& files, const TemplateTransform& transform = {}, HirTimings* timings = nullptr);
+    HirModule checkPasses(const std::vector<ModuleFileInput>& files, std::span<const LogicalPass> passes, const LogicalPass& restore = {});
 
 private:
     struct LocalBinding {
@@ -464,6 +472,23 @@ private:
     struct GenericTypeArgScope {
         std::unordered_map<std::string, TypeId> bindings;
     };
+    GenericTypeArgScope interfaceTypeScope(TypeId id) const;
+
+    // 声明在自身的类型环境中检查，不继承触发者的实例绑定与实例标记，正式绑定事实因此与首次触发者和检查顺序无关
+    // 局部声明保留外层环境；resetImports 表示声明自身的导入需求不随触发者被抑制
+    class DeclarationScope {
+    public:
+        DeclarationScope(TypeChecker& checker, bool inheritOuter, bool instance, bool resetImports);
+        ~DeclarationScope();
+        DeclarationScope(const DeclarationScope&) = delete;
+        DeclarationScope& operator=(const DeclarationScope&) = delete;
+
+    private:
+        TypeChecker& m_checker;
+        std::vector<GenericTypeArgScope> m_types;
+        bool m_instantiation;
+        bool m_suppress;
+    };
 
     struct PendingGenericTypeBody {
         TypeId typeId = INVALID_TYPE_ID;
@@ -682,6 +707,14 @@ private:
 
     void diagError(const std::string& file, const SourceLoc& loc, std::string msg);
 
+    // 只以源节点关联本轮检查。跨检查器仅传递已展开、与类型表无关的逻辑身份。
+    std::unordered_map<const AstTypeName*, std::string> m_typeFacts;
+    std::unordered_map<TypeId, std::string> m_parameterKeys;
+    std::string typeSignature(TypeId tid, bool logical) const;
+    std::string logicalSignature(TypeId tid) const {
+        return typeSignature(tid, true);
+    }
+    TypeId resolveTypeImpl(const AstTypeName& tn, const std::string& file);
     TypeId resolveTypeName(const AstTypeName& tn, const std::string& file);
     TypeId lookupNamedType(const std::string& name, const std::string& file = "") const;
     uint32_t parseAlignAnnotation(const std::vector<AstAnnotation>& anns, const std::string& file);
@@ -695,7 +728,7 @@ private:
     bool checkNoStructCycles();
     bool dfsStructCycle(TypeId cur, std::unordered_map<TypeId, int>& state, const std::string& file, const SourceLoc& loc);
 
-    void reserveAllTypes(const AstTypeDecl& decl, const std::string& file, TypeId outerTypeId, bool isLocal);
+    void reserveAllTypes(const AstTypeDecl& decl, const std::string& file, TypeId outerTypeId, bool isLocal, std::string ownerPath = {});
     void collectAndCheckTypes(HirModule& mod);
     void resolveSupertypesAndCheckInterfaces(HirModule& mod);
     void registerTypeMembers(TypeId tid, HirModule& mod);
@@ -762,6 +795,26 @@ private:
     TypeId checkLocalOrAnonType(const AstTypeDecl& decl, bool isAnonymous, TypeId expectedType);
 
     std::unique_ptr<HirExpr> checkExpr(const AstExpr& expr, TypeId expectedType, bool isStmtPosition);
+    std::unique_ptr<HirExpr> checkExprImpl(const AstExpr& expr, TypeId expectedType, bool isStmtPosition);
+
+    struct TemplateFact {
+        SymbolicType type;
+        const AstFuncDecl* target = nullptr;
+        std::vector<const AstFuncDecl*> candidates;
+        std::vector<AstTypeName> arguments;
+        std::vector<std::string> argumentKeys;
+    };
+    std::unordered_map<const AstExpr*, TemplateFact> m_templateFacts;
+    std::unordered_map<TypeId, std::string> m_parameters;
+    TypeId m_inspectingOwner = INVALID_TYPE_ID;
+    const AstFuncDecl* m_inspecting = nullptr;
+    bool m_collectTemplate = false;
+    bool m_observing = false;
+    bool m_dependent = false;
+    AstTypeName symbolicArgument(TypeId type) const;
+    bool dependsOnParameter(TypeId type) const;
+    void inspectTemplates(HirModule& mod, TypeChecker& destination);
+
     YK_NOINLINE std::unique_ptr<HirExpr> checkLiteralExpr(const AstExpr& expr, TypeId expectedType);
     YK_NOINLINE std::unique_ptr<HirExpr> checkStringTemplateExpr(const AstExpr& expr);
     YK_NOINLINE std::unique_ptr<HirExpr> checkThisExpr(const AstExpr& expr);
@@ -831,7 +884,6 @@ private:
                                                       size_t paramOffset, const std::vector<ExternalParamMode>* externalParamModes = nullptr, const FuncSig* inlineCalleeSig = nullptr);
     std::vector<AstCallArgView> buildCallArgViews(const std::vector<AstCallArg>& callArgs, const AstExpr* trailingLambda, const std::string& implicitLabel) const;
     bool canMatchLambdaOrFuncRef(const AstExpr& argAst, TypeId expectedType, int& outMatchScore) const;
-    std::unique_ptr<HirExpr> cloneWithParamSubstitution(const AstExpr& defaultAst, TypeId expectedType, const std::vector<TypeId>& paramTypes, const std::vector<std::string>& paramNames);
     std::unique_ptr<HirExpr> checkDefaultExprImpl(const AstExpr& expr, TypeId expectedType, const std::vector<TypeId>& paramTypes, const std::vector<std::string>& paramNames, size_t maxParamIdx);
 
     void collectBoxedVarDeclsForFunc(const AstFuncDecl& astFunc);
@@ -896,13 +948,91 @@ private:
     uint64_t computeTypeLayoutHash(TypeId tid) const;
     uint64_t computeTypeLayoutHashImpl(TypeId tid, std::unordered_set<TypeId>& visited) const;
     void recordImportedBodyContract(const std::string& depMod, const std::string& bodyKey, uint64_t hash);
-    static std::string formatGenericFuncContractKey(const std::string& ns, const std::string& fnName, const AstFuncDecl& f);
+    uint64_t overloadFingerprint(const AstFuncDecl& decl) const;
+    std::string genericFunctionKey(const std::string& prefix, const AstFuncDecl& decl) const;
+    std::unordered_map<const AstFuncDecl*, std::unordered_set<std::string>> m_importGenericFunctions;
     void recordImportedTypeContract(TypeId tid);
     void collectUsedImportedTypes(const HirModule& mod);
     void materializeSharedGenericExports(HirModule& mod);
+    void materializeSharedFunctions(const std::vector<ModuleFileInput>& files, HirModule& mod);
+
+    struct SharingPlan {
+        std::unordered_set<std::string> proven;
+        std::unordered_map<std::string, uint64_t> equality;
+        std::unordered_map<std::string, std::unordered_map<const AstFuncDecl*, size_t>> memberResults;
+        std::unordered_set<const AstTypeDecl*> invalidShared;
+        std::unordered_map<std::string, size_t> inferredParameter;
+    };
+    SharingPlan m_plan;
+    bool m_proof = false;
+    bool m_templatesOnly = false;
+    bool m_planned = false;
+    void ensureSharingPlan();
+    struct FunctionRequest {
+        GenericFuncTemplate tmpl;
+        std::vector<TypeId> args;
+        uint32_t id;
+    };
+    struct TypeRequest {
+        GenericTypeTemplate tmpl;
+        std::vector<TypeId> args;
+        TypeId id;
+    };
+    std::vector<FunctionRequest> m_functionRequests;
+    std::vector<TypeRequest> m_typeRequests;
+    std::string instanceKey(const void* decl, const std::vector<TypeId>& args, TypeId owner = INVALID_TYPE_ID) const;
+    void planSharing(const std::vector<ModuleFileInput>& files, bool compare = true);
+    void compareInstances(HirModule& scratch, SharingPlan& plan);
+    bool m_probingShared = false;
+    HirTimings* m_timings = nullptr;
     void checkDeclarations(const std::vector<ModuleFileInput>& files, HirModule& mod);
     void synthesizeModuleAccessors(HirModule& mod);
     void prepareTemplates(HirModule& mod);
+    void prepareLogical(const std::vector<ModuleFileInput>& files, LogicalProgram& program, bool contractsOnly = false, bool indexOnly = false);
+    void projectExpressionFacts(LogicalFunction& fn, const LogicalProgram& program, const AstExpr* root = nullptr);
+    std::vector<ModuleFileInput> m_contractInputs;
+
+    std::unique_ptr<LogicalProgram> m_semantics;
+    std::unordered_map<const AstExpr*, CheckedBinding> m_facts;
+    std::unordered_map<const AstExpr*, std::vector<std::pair<uint32_t, const AstExpr*>>> m_usedDefaults;
+    void encodeDefaults(const AstExpr& expr, const std::function<void(uint64_t)>& append);
+    // 依赖默认值的隔离绑定需求在检查期收集；导入契约只按最终展开的代码登记
+    std::unordered_set<const AstExpr*> m_defaultUses;
+    std::unordered_map<std::string, const AstExpr*> m_importDefaults;
+    std::string defaultContractKey(const FuncSig& sig, size_t slot);
+    std::string interfaceDefaultKey(TypeId iface, const InterfaceMethodSig& method, size_t slot) const;
+    std::string genericTypeContractKey(const AstTypeDecl& decl) const;
+    // 源码调用、插件构造调用与隐藏参数的提供调用共用同一套依赖准备与契约登记
+    void prepareCallee(uint32_t id);
+    void prepareLogicalDependencies(HirModule& mod);
+    void recordExpansionContracts(const HirModule& mod);
+    uint64_t defaultFingerprint(const AstExpr& expr);
+    uint64_t calleeFingerprint(const LogicalProgram& program, const LogicalFunction& fn);
+    std::unordered_map<const AstExpr*, std::string> m_globalFacts;
+    std::unordered_map<std::string, const AstFuncDecl*> m_importFunctions;
+    std::unordered_map<std::string, const AstTypeDecl*> m_importTypes;
+    template <class D> void deferBody(const std::string& module, const std::string& key, const D& decl) {
+        if (m_suppressImportRecording || module.empty() || module == m_moduleName)
+            return;
+        if constexpr (std::is_same_v<D, AstFuncDecl>)
+            m_importFunctions[module + "|" + key] = &decl;
+        else
+            m_importTypes[module + "|" + key] = &decl;
+    }
+    std::vector<uint32_t> visibleFunctions(const std::string& name, const FileScope* scope) const;
+    uint64_t expressionBinding(const AstExpr& expr);
+    const LogicalProgram& semanticIndex();
+    const LogicalFunction* semanticFunction(const AstFuncDecl& decl);
+    std::unordered_set<const AstFuncDecl*> m_encoding;
+
+    std::unordered_map<const AstFuncDecl*, uint64_t> m_bodyHashes;
+    std::unordered_map<const AstTypeDecl*, uint64_t> m_typeBodyHashes;
+    uint64_t bodyFingerprint(const AstFuncDecl& decl);
+    uint64_t bodyFingerprint(const AstTypeDecl& decl);
+    void checkLogicalInput(const std::vector<ModuleFileInput>& files, HirModule& mod);
+    void finishHir(HirModule& mod, HirTimings* timings);
+    std::unique_ptr<HirExpr> checkLogicalBody(const AstFuncDecl& decl, TypeId expected);
+    const LogicalProgram* m_logical = nullptr;
     void resolveInstanceOwners(HirModule& mod);
 
     std::unique_ptr<HirExpr> buildVarargListExpr(TypeId elemType, const std::vector<AstCallArgView>& varargViews, const SourceLoc& callLoc);
@@ -935,6 +1065,9 @@ private:
     std::vector<std::string> m_typeAliasFiles;
     std::unordered_map<std::string, std::vector<TypeAliasInfo>> m_typeAliases;
     std::unordered_map<std::string, std::vector<GenericTypeTemplate>> m_genericTypes;
+    // 嵌套声明按定义文件和完整所有者路径登记，外层模板不必物化。
+    std::unordered_map<std::string, std::unordered_map<std::string, const AstTypeDecl*>> m_typePaths;
+    int matchTypePath(const FileScope* fs, const std::string& path, const std::string& file, const std::string& query) const;
     std::unordered_map<std::string, std::vector<GenericFuncTemplate>> m_genericFuncs;
     std::unordered_map<std::string, std::vector<GenericFuncTemplate>> m_genericExtFuncs;
     std::unordered_map<std::string, TypeId> m_genericTypeInstCache;
@@ -947,7 +1080,7 @@ private:
     bool m_topLevelFuncsRegistered = false;
     std::unordered_map<TypeId, TypeId> m_autoBoxedClasses;
     std::unordered_map<std::string, TypeId> m_boundInterfaceCache;
-    std::unordered_map<std::string, AnnotationClassMeta> m_annotationClasses;
+    std::unordered_map<TypeId, AnnotationClassMeta> m_annotationClasses;
     std::unordered_map<std::string, std::vector<uint32_t>> m_extFuncs;
     std::unordered_map<std::string, std::vector<ExtensionPropMeta>> m_extProps;
 

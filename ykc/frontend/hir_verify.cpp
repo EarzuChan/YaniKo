@@ -147,6 +147,9 @@ struct Verifier {
             error(e.loc, "missing receiver");
         if (expanded && callee.isInline)
             error(e.loc, "unexpanded inline call");
+        // 展开前的内联调用必须有可复制的模板，否则展开结果会缺少返回值
+        if (!expanded && callee.isInline && !callee.body && !callee.unexpandedBody)
+            error(e.loc, "missing inline template for " + callee.name);
         const size_t offset = e.kind == E::MethodCall ? 1 : 0;
         if (e.callArgs.size() + offset != callee.params.size()) {
             error(e.loc, "argument count for " + callee.name);

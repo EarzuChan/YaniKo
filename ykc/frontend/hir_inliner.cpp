@@ -144,6 +144,7 @@ protected:
         out->isCtor = src.isCtor;
         out->isSingletonInit = src.isSingletonInit;
         out->isClosureEntry = src.isClosureEntry;
+        out->isFunctionReference = src.isFunctionReference;
         out->isExported = src.isExported;
         out->isImported = src.isImported;
         out->ownerNamespace = src.ownerNamespace;
@@ -441,7 +442,7 @@ protected:
         for (const auto& ca : src.callArgs) {
             HirCallArgInit nca;
             nca.paramIndex = ca.paramIndex;
-            nca.isDefault = ca.isDefault;
+            nca.defaultSlot = ca.defaultSlot;
             nca.isMutPtr = ca.isMutPtr;
             out->callArgs.push_back(std::move(nca));
         }
@@ -813,7 +814,7 @@ private:
                 continue;
             }
             // 调用展开后不再有调用参数槽，直接引用按求值顺序绑定好的实参。
-            if (ca.isDefault) {
+            if (ca.defaultSlot) {
                 rewriteDefaultRefs(*ca.value, [&](HirExpr& ref) {
                     if (ref.kind != HirExpr::Kind::CallArgParamRef)
                         return;
@@ -850,9 +851,11 @@ private:
         }
 
         // 3. 克隆被调函数原始模板体
-        if (tmplBody) {
-            blk->tailExpr = cloneExprImpl(*tmplBody, ctx, true);
+        if (!tmplBody) {
+            m_diag.error(callExpr.loc, "internal error: missing inline template for '" + callee.name + "'");
+            return blk;
         }
+        blk->tailExpr = cloneExprImpl(*tmplBody, ctx, true);
         return blk;
     }
 

@@ -29,7 +29,7 @@ fun main() {
 - `cli/`：`yani` 命令行工具与 `yani-host` 最小宿主壳
 - `tests/`：单元测、纯 AOT 宿主测试、双模混跑宿主测试与 `.yk` 双模一致性用例集
 
-**当前状态**　M1 至 M4、M4ex 系列及 [M5pre](docs/proj/m5pre.md) 已完成。下一阶段为 [M5 编译器插件系统与测试框架](docs/proj/m5.md)。各阶段成果见[路线图](docs/proj/ROADMAP.md)。
+**当前状态**　M1 至 M4、M4ex 系列、[M5pre](docs/proj/m5pre.md) 及 [M5 编译器插件系统与测试框架](docs/proj/m5.md) 已完成。各阶段成果见[路线图](docs/proj/ROADMAP.md)。
 
 ## 构建与测试
 
@@ -41,6 +41,18 @@ xmake
 xmake test-all
 xmake format-check
 ```
+
+## 插件与测试
+
+`run`、`build` 和 `test` 支持重复指定 `--plugin=<path.dll>`，从左到右执行。DLL 以原生代码在编译进程内运行，只加载你信任的插件。接口与示例见 [plugin.h](include/yaniko/plugin.h)、[上下文插件](tests/plugins/context.c) 和 [短路插件](tests/plugins/guard.c)。
+
+```powershell
+$bin = "build/windows/x64/debug/bin"
+& "$bin/yani.exe" run "--plugin=$bin/yk_plugin_context.dll" "--plugin=$bin/yk_plugin_guard.dll" tests/plugins/order.yk
+& "$bin/yani.exe" test tests/plugins/suite
+```
+
+第一个示例预期退出码为 54。第二个示例刻意让中间一项失败，VM 和 AOT 均应报告 2/3，进程返回 1。自己的项目中，在[清单](tests/plugins/suite/yaniko.module.yaml)里显式依赖 [test](test/)，再用 `import test.*` 和 `@Test` 标记无参数、非泛型、返回 Unit 的顶层函数。测试共享各自模式的模块状态。发现插件按模块、命名空间及声明名识别框架注解。插件 ABI 7 可查询声明的直接所有者、模块和命名空间，调用目标绑定状态与返回类型状态独立。旧插件须用当前头文件重新构建 DLL。用户注解支持精确导入及别名。运行时 ABI 10 的描述符包含相等性兼容键，旧原生映像需要重新构建。
 
 ## 文档导航
 

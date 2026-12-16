@@ -103,6 +103,7 @@ struct TypeInfo {
     std::string runtimeName;
     std::string mangleName;
     uint64_t typeHash = 0;
+    uint64_t equalityKey = 0;
     // 泛型实例元数据（B3-5 共享/特化）
     std::string genericBaseName;
     std::vector<TypeId> genericDisplayArgs;
@@ -250,6 +251,10 @@ public:
     void refreshCompositeLayouts();
 
     const TypeInfo& get(TypeId id) const;
+    void setDispatchIdentity(TypeId id, uint64_t runtimeId, uint64_t equalityKey) {
+        m_types.at(id).typeHash = runtimeId;
+        m_types.at(id).equalityKey = equalityKey;
+    }
     const std::string& nameOf(TypeId id) const;
     uint32_t sizeOf(TypeId id) const;
     uint32_t alignOf(TypeId id) const;

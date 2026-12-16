@@ -1,6 +1,7 @@
 #include "common/manifest.hpp"
+#include "discovery.hpp"
 #include "llvm_toolchain.hpp"
-#include "yaniko/compiler.h"
+#include "yaniko/plugin.h"
 #include "yaniko/runtime.h"
 
 #include <windows.h>
@@ -278,10 +279,58 @@ void printDiagnostics(const YkCompileResult* res) {
     }
 }
 
+struct PluginList {
+    std::unordered_map<std::string, std::shared_ptr<YkCompileResult>> modules;
+    std::vector<HMODULE> libraries;
+    std::vector<YkPluginPass> passes;
+    ~PluginList() {
+        modules.clear();
+        for (auto it = libraries.rbegin(); it != libraries.rend(); ++it)
+            if (*it)
+                FreeLibrary(*it);
+    }
+    bool load(const std::wstring& path) {
+        std::error_code ec;
+        auto absolute = std::filesystem::absolute(path, ec);
+        libraries.push_back(nullptr);
+        auto& dll = libraries.back();
+        if (path.empty() || ec || !(dll = LoadLibraryExW(absolute.c_str(), nullptr, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS))) {
+            std::cerr << "error: cannot load plugin '" << wideToUtf8(path) << "'\n";
+            return false;
+        }
+        auto entry = reinterpret_cast<YkGetPluginPass>(GetProcAddress(dll, "yk_plugin_pass"));
+        try {
+            auto p = entry ? entry() : nullptr;
+            if (p && p->abi_version == YK_PLUGIN_ABI_VERSION && p->run && p->plugin_name && p->pass_name) {
+                passes.push_back(*p);
+                return true;
+            }
+        } catch (...) {
+            std::cerr << "error: plugin entry threw an exception in '" << wideToUtf8(path) << "'\n";
+            return false;
+        }
+        std::cerr << "error: missing or invalid yk_plugin_pass or plugin ABI version mismatch in '" << wideToUtf8(path) << "'\n";
+        return false;
+    }
+};
+
+PluginList plugins;
+yk::cli::Registry* testRegistry = nullptr;
+
+YkCompileResult* compileSingle(const YkCompileOptions& o) {
+    YkSourceFile file{o.file_path, o.source_utf8, o.source_len};
+    YkCompileModuleOptions module{o.module_name, &file, 1, nullptr, 0, o.mode, o.arch};
+    auto passes = plugins.passes;
+    if (testRegistry)
+        passes.push_back(yk::cli::discovery(*testRegistry));
+    return yk_compile_with_plugins(&module, passes.data(), passes.size());
+}
+
 void printUsage() {
     std::cerr << "Usage:\n"
-              << "  yani run [--aot] [--llvm-dir <dir>] <file.yk | dir | yaniko.module.yaml>\n"
-              << "  yani build <file.yk | dir | yaniko.module.yaml> [--aot | --bytecode] [--target x64|arm64] [--llvm-dir <dir>] [-o|--out <dir>]\n";
+              << "  yani test [--plugin=<path.dll>]... [--llvm-dir <dir>] <dir | yaniko.module.yaml>\n"
+              << "  yani run [--plugin=<path.dll>]... [--aot] [--llvm-dir <dir>] <file.yk | dir | yaniko.module.yaml>\n"
+              << "  yani build [--plugin=<path.dll>]... <file.yk | dir | yaniko.module.yaml> [--aot | --bytecode] [--target x64|arm64] [--llvm-dir <dir>] [-o|--out <dir>]\n";
 }
 
 // 查找 SDK 目录下的预编译 std 产物（std.ykb 或 std_<arch>.ykn）
@@ -405,7 +454,15 @@ bool compileBundleToOutputBytes(const ModuleSourceBundle& target, const std::vec
     mopts.mode = mode;
     mopts.arch = arch;
 
-    YkCompileResult* res = yk_compile_module(&mopts);
+    auto passes = plugins.passes;
+    if (testRegistry && &target == &topoBundles.back() && target.name != "std")
+        passes.push_back(yk::cli::discovery(*testRegistry));
+    std::vector<const YkCompileResult*> deps;
+    for (auto& dep : depMods) {
+        auto it = plugins.modules.find(dep.module_name);
+        deps.push_back(it == plugins.modules.end() ? nullptr : it->second.get());
+    }
+    YkCompileResult* res = yk_compile_linked(&mopts, passes.data(), passes.size(), deps.data());
     if (res == nullptr) {
         std::cerr << "error: out of memory compiling module '" << target.name << "'\n";
         return false;
@@ -418,7 +475,10 @@ bool compileBundleToOutputBytes(const ModuleSourceBundle& target, const std::vec
     size_t outSize = 0;
     const uint8_t* outData = yk_compile_output_bytes(res, &outSize);
     outBytes.assign(outData, outData + outSize);
-    yk_compile_result_destroy(res);
+    if (!plugins.passes.empty())
+        plugins.modules[target.name] = std::shared_ptr<YkCompileResult>(res, yk_compile_result_destroy);
+    else
+        yk_compile_result_destroy(res);
     return true;
 }
 
@@ -484,6 +544,22 @@ int runModuleSequenceInSpace(const RunSequenceArgs& args) {
         }
     }
 
+    if (testRegistry) {
+        size_t passed = 0;
+        auto mode = args.useFiles ? "AOT" : "VM";
+        for (auto& entry : *testRegistry) {
+            uint64_t result = 0;
+            auto status = yk_space_call(space, entryName, entry.symbol.c_str(), nullptr, &result);
+            if (status == YK_OK)
+                ++passed;
+            std::cout << (status == YK_OK ? "[PASS] " : "[FAIL] ") << mode << " " << entry.name << "\n";
+            if (status != YK_OK && status != YK_ERR_PANIC)
+                std::cerr << "error: " << yk_space_last_error(space) << "\n";
+        }
+        std::cout << mode << " " << passed << "/" << testRegistry->size() << " passed\n";
+        yk_space_destroy(space);
+        return passed == testRegistry->size() ? 0 : 1;
+    }
     int32_t exitCode = 0;
     YkStatus runStatus = yk_space_call_main(space, entryName, &exitCode);
     if (runStatus == YK_ERR_PANIC) {
@@ -733,7 +809,7 @@ int cmdRun(int argc, wchar_t** argv) {
     opts.mode = isAot ? YK_COMPILE_C11 : YK_COMPILE_BYTECODE;
     opts.arch = ykArch;
 
-    YkCompileResult* res = yk_compile(&opts);
+    YkCompileResult* res = compileSingle(opts);
     if (res == nullptr) {
         std::cerr << "error: out of memory\n";
         return EXIT_COMPILE_FAIL;
@@ -980,7 +1056,7 @@ int cmdBuild(int argc, wchar_t** argv) {
     opts.mode = isAot ? YK_COMPILE_C11 : YK_COMPILE_BYTECODE;
     opts.arch = ykArch;
 
-    YkCompileResult* res = yk_compile(&opts);
+    YkCompileResult* res = compileSingle(opts);
     if (res == nullptr) {
         std::cerr << "error: out of memory\n";
         return EXIT_COMPILE_FAIL;
@@ -1049,6 +1125,17 @@ int wmain(int argc, wchar_t** argv) {
     _CrtSetReportMode(_CRT_ERROR, _CRTDBG_MODE_FILE);
     _CrtSetReportFile(_CRT_ERROR, _CRTDBG_FILE_STDERR);
 #endif
+    int kept = 1;
+    for (int i = 1; i < argc; ++i) {
+        std::wstring arg(argv[i]);
+        if (arg.starts_with(L"--plugin=")) {
+            if (!plugins.load(arg.substr(9)))
+                return EXIT_COMPILE_FAIL;
+        } else
+            argv[kept++] = argv[i];
+    }
+    argc = kept;
+    argv[argc] = nullptr;
     if (argc < 2) {
         printUsage();
         return EXIT_USAGE_OR_IO;
@@ -1058,6 +1145,25 @@ int wmain(int argc, wchar_t** argv) {
     if (cmd == "--help" || cmd == "-h") {
         printUsage();
         return 0;
+    }
+    if (cmd == "test") {
+        yk::cli::Registry registry;
+        testRegistry = &registry;
+        int result = 0;
+        std::vector<wchar_t*> arguments(argv, argv + argc);
+        for (std::wstring mode : {L"--bytecode", L"--aot"}) {
+            registry.clear();
+            arguments.resize(argc);
+            arguments.push_back(mode.data());
+            int status = cmdRun(argc + 1, arguments.data());
+            if (status > 1) {
+                result = status;
+                break;
+            }
+            result |= status;
+        }
+        testRegistry = nullptr;
+        return result;
     }
     if (cmd == "run") {
         return cmdRun(argc, argv);

@@ -1,0 +1,547 @@
+#include "frontend/typechecker.hpp"
+#include "frontend/hir_visit.hpp"
+#include <algorithm>
+#include <chrono>
+namespace yk {
+// 只在一次编译的相同 AST 上关联隔离检查与正式生成。物理视图可能已有相同的编码名。
+std::string TypeChecker::instanceKey(const void* decl, const std::vector<TypeId>& args, TypeId owner) const {
+    std::string key = std::to_string(reinterpret_cast<uintptr_t>(decl));
+    if (m_types.isValid(owner))
+        key += ":" + logicalSignature(owner);
+    key += "/";
+    for (auto t : args)
+        key += ":" + logicalSignature(t);
+    return key;
+}
+
+void TypeChecker::ensureSharingPlan() {
+    if (!m_proof && !m_planned && !m_probingShared) {
+        m_planned = true;
+        planSharing(m_contractInputs);
+    }
+}
+void TypeChecker::planSharing(const std::vector<ModuleFileInput>& files, bool compare) {
+    m_plan = {};
+    auto start = std::chrono::steady_clock::now();
+    DiagnosticEngine diag(m_sourceFile);
+    auto trial = std::make_unique<TypeChecker>(m_moduleName, m_sourceFile, diag);
+    trial->m_probingShared = true;
+    trial->m_proof = true;
+    trial->m_templatesOnly = !compare;
+    trial->m_logical = m_logical;
+    HirModule scratch;
+    trial->checkDeclarations(files, scratch);
+    auto bound = std::chrono::steady_clock::now();
+    // 具体检查本身失败时不授予任何共享许可。
+    bool valid = !diag.hasErrors();
+    if (compare)
+        trial->compareInstances(scratch, m_plan);
+    if (!valid)
+        m_plan.proven.clear();
+    auto compared = std::chrono::steady_clock::now();
+    m_templateFacts.clear();
+    trial->inspectTemplates(scratch, *this);
+    if (m_timings) {
+        m_timings->comparisonMs += std::chrono::duration<double, std::milli>(compared - bound).count();
+        m_timings->templateMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - compared).count();
+        m_timings->proofMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+    }
+}
+
+AstTypeName TypeChecker::symbolicArgument(TypeId type) const {
+    AstTypeName result;
+    if (!m_types.isValid(type))
+        return result;
+    result.isNullable = m_types.isNullable(type);
+    auto base = m_types.unwrapNullable(type);
+    auto& info = m_types.get(base);
+    if (auto p = m_parameters.find(base); p != m_parameters.end())
+        result.name = p->second;
+    else if (info.kind == TypeKind::Function) {
+        result.isFuncType = true;
+        for (auto arg : info.funcParamTypes)
+            result.funcParamTypes.push_back(symbolicArgument(arg));
+        result.funcReturnType = std::make_shared<AstTypeName>(symbolicArgument(info.funcReturnType));
+    } else {
+        result.name = info.genericBaseName.empty() ? m_types.nameOf(base) : info.genericBaseName;
+        for (auto arg : info.genericDisplayArgs)
+            result.typeArgs.push_back(symbolicArgument(arg));
+    }
+    return result;
+}
+
+bool TypeChecker::dependsOnParameter(TypeId type) const {
+    if (!m_types.isValid(type))
+        return false;
+    type = m_types.unwrapNullable(type);
+    if (m_parameters.contains(type))
+        return true;
+    auto& info = m_types.get(type);
+    auto depends = [&](TypeId t) { return dependsOnParameter(t); };
+    return depends(info.elemType) || std::ranges::any_of(info.genericDisplayArgs, depends) || std::ranges::any_of(info.funcParamTypes, depends) || depends(info.funcReturnType);
+}
+// 在隔离上下文以独立的类型参数占位符检查整个声明。无论是否存在实际调用，都不采用某次特化的结果。
+void TypeChecker::inspectTemplates(HirModule& mod, TypeChecker& destination) {
+    m_hirMod = &mod;
+
+    std::unordered_set<const AstFuncDecl*> used;
+    for (auto* checker : {this, &destination})
+        for (auto& [decl, prefixes] : checker->m_importGenericFunctions)
+            used.insert(decl);
+    auto parameters = [&](const auto& d) {
+        std::vector<TypeId> args;
+        for (auto& p : d.typeParams) {
+            auto id = m_types.reserveClass(p.name, "$parameter" + std::to_string(m_parameters.size()), false, false, false, false, false);
+            m_parameters.emplace(id, p.name);
+            m_parameterKeys.emplace(id, (std::is_same_v<std::decay_t<decltype(d)>, AstTypeDecl> ? "#owner" : "#function") + std::to_string(args.size()));
+            args.push_back(id);
+        }
+        return args;
+    };
+    auto inspect = [&](auto& groups) {
+        for (auto& [name, list] : groups)
+            for (auto t : list) {
+                auto& d = *t.astDecl;
+                if (m_inspectingOwner == INVALID_TYPE_ID && t.isDep && !used.contains(&d))
+                    continue;
+                if (!d.body || (!destination.m_observing && !destination.m_logical && d.visibility != AstVisibility::Public && !t.isPublishedApi))
+                    continue;
+                m_inspecting = &d;
+                m_currentFile = t.sourceFile;
+                m_diag.truncate(0);
+                auto args = parameters(d);
+                std::vector<TypeId> params;
+                bool shared = false;
+                TypeId result;
+                m_collectTemplate = true;
+                instantiateGenericFunc(t, 0, args, d.loc, shared, result, params);
+                drainPendingGenericInstantiations(mod);
+                m_collectTemplate = false;
+            }
+    };
+    inspect(m_genericFuncs);
+    inspect(m_genericExtFuncs);
+    // 非泛型所有者的方法模板同样可能由消费模块实例化。检查期间类型表可增长。
+    auto registered = m_typeOrder;
+    for (auto id : registered) {
+        auto& owner = m_structs.at(id);
+        if (!owner.genericMethods.empty() && m_types.get(id).genericBaseName.empty()) {
+            auto methods = owner.genericMethods;
+            inspect(methods);
+        }
+    }
+    std::unordered_set<const AstTypeDecl*> owners;
+    for (auto& [key, decl] : m_importTypes)
+        owners.insert(decl);
+    for (auto& [key, decl] : destination.m_importTypes)
+        owners.insert(decl);
+    for (auto& [name, list] : m_genericTypes)
+        for (auto t : list) {
+            auto& d = *t.astDecl;
+            if (t.isDep ? !owners.contains(&d) : (!destination.m_observing && !destination.m_logical && d.visibility != AstVisibility::Public && !t.isPublishedApi))
+                continue;
+            m_diag.truncate(0);
+            m_currentFile = t.sourceFile;
+            m_inspecting = nullptr;
+            m_collectTemplate = true;
+            auto id = instantiateGenericType(t.name, parameters(d), d.loc, t.sourceFile);
+            m_inspectingOwner = id;
+            drainPendingGenericInstantiations(mod);
+            if (auto it = m_structs.find(id); it != m_structs.end()) {
+                auto methods = it->second.genericMethods;
+                inspect(methods);
+            }
+            m_collectTemplate = false;
+            m_inspectingOwner = INVALID_TYPE_ID;
+        }
+    // 默认值在隔离上下文单独绑定，未调用时不产生正式诊断或实例。
+    m_inspecting = nullptr;
+    m_collectTemplate = true;
+    std::unordered_set<const AstExpr*> defaults;
+    for (auto* checker : {this, &destination})
+        defaults.insert(checker->m_defaultUses.begin(), checker->m_defaultUses.end());
+    for (auto* checker : {this, &destination})
+        for (auto& [call, entries] : checker->m_usedDefaults)
+            for (auto& [index, expr] : entries)
+                defaults.insert(expr);
+    const size_t limit = m_funcSigs.size();
+    for (size_t i = 0; i < limit; ++i) {
+        auto& entry = m_funcSigs[i];
+        bool exported = !entry.isDep && visibleInPublicInline(entry.visibility, entry.isPublishedApi);
+        if (!std::ranges::any_of(entry.paramDefaults, [&](auto p) { return p && (exported || defaults.contains(p)); }))
+            continue;
+        if (entry.astDecl && !entry.astDecl->typeParams.empty() && !std::ranges::any_of(entry.typeParamBindings, [&](auto& p) { return m_parameters.contains(p.second); }))
+            continue;
+        if (m_types.isValid(entry.ownerStructType) && !m_types.get(entry.ownerStructType).genericBaseName.empty() && !dependsOnParameter(entry.ownerStructType))
+            continue;
+        auto sig = entry;
+        m_currentFile = sig.sourceFile;
+        auto scope = sig.typeParamBindings;
+        if (auto owner = m_structs.find(sig.ownerStructType); owner != m_structs.end())
+            scope.insert(owner->second.typeParamBindings.begin(), owner->second.typeParamBindings.end());
+        m_typeParamStack.push_back({std::move(scope)});
+        for (size_t p = 0; p < sig.paramDefaults.size(); ++p)
+            if (auto expr = sig.paramDefaults[p]) {
+                m_diag.truncate(0);
+                m_dependent = false;
+                m_templateFacts.erase(expr);
+                checkDefaultExprImpl(*expr, sig.paramTypes.at(p), sig.paramTypes, sig.paramNames, p);
+            }
+        m_typeParamStack.pop_back();
+    }
+    // 接口分派的默认值没有被调签名，按接口方法同样绑定；泛型接口只处理占位实例
+    std::vector<TypeId> interfaces;
+    for (auto& [id, iface] : m_interfaces)
+        interfaces.push_back(id);
+    for (auto id : interfaces) {
+        auto iface = m_interfaces.at(id);
+        auto& info = m_types.get(id);
+        if (!iface.astDecl || (!info.genericBaseName.empty() && !dependsOnParameter(id)))
+            continue;
+        bool exported = !iface.isDep && visibleInPublicInline(iface.visibility, iface.isPublishedApi);
+        m_typeParamStack.push_back(interfaceTypeScope(id));
+        m_currentFile = iface.sourceFile;
+        for (auto& method : iface.abstractMethods) {
+            if (method.declaringInterface != id)
+                continue;
+            std::vector<TypeId> types{id};
+            std::vector<std::string> names{"this"};
+            types.insert(types.end(), method.paramTypes.begin(), method.paramTypes.end());
+            names.insert(names.end(), method.paramNames.begin(), method.paramNames.end());
+            for (size_t p = 0; p < method.paramDefaults.size(); ++p)
+                if (auto expr = method.paramDefaults[p]; expr && (exported || defaults.contains(expr))) {
+                    m_diag.truncate(0);
+                    m_dependent = false;
+                    m_templateFacts.erase(expr);
+                    checkDefaultExprImpl(*expr, method.paramTypes.at(p), types, names, p + 1);
+                }
+        }
+        m_typeParamStack.pop_back();
+    }
+    m_collectTemplate = false;
+    destination.m_globalFacts.insert(m_globalFacts.begin(), m_globalFacts.end());
+    for (auto& [node, key] : m_typeFacts)
+        destination.m_typeFacts[node] = std::move(key);
+    for (auto& [call, entries] : m_usedDefaults)
+        destination.m_usedDefaults[call] = std::move(entries);
+    destination.m_templateFacts = std::move(m_templateFacts);
+    m_inspecting = nullptr;
+    m_hirMod = nullptr;
+}
+void TypeChecker::compareInstances(HirModule& mod, SharingPlan& plan) {
+    m_hirMod = &mod;
+    struct Pair {
+        std::string key;
+        uint32_t raw, canonical;
+        bool equality;
+    };
+    std::vector<Pair> pairs;
+    std::unordered_set<std::string> rejected;
+    std::unordered_map<TypeId, TypeId> canonicalOwners;
+    std::unordered_map<uint32_t, std::string> funcs;
+    std::unordered_map<uint32_t, std::vector<uint64_t>> runtimeArguments;
+    std::unordered_map<uint32_t, std::string> members;
+    std::unordered_map<TypeId, std::string> types;
+    auto erased = [&](auto args, const auto& needs) {
+        for (size_t i = 0; i < args.size(); ++i)
+            if (m_types.isReference(args[i]) && (i >= needs.size() || !needs[i]))
+                args[i] = m_types.anyRefType();
+        return args;
+    };
+    auto failed = [&](size_t n) {
+        bool bad = m_diag.items().size() != n;
+        m_diag.truncate(n);
+        return bad;
+    };
+    auto role = [&](const FuncSig& sig) {
+        if (!m_types.isValid(sig.ownerStructType))
+            return sig.name;
+        auto prefix = m_types.get(sig.ownerStructType).mangleName + ".";
+        return sig.name.starts_with(prefix) ? sig.name.substr(prefix.size()) : sig.name;
+    };
+    size_t ti = 0, fi = 0;
+    // 检查一个规范候选可能再请求另一类实例，两个队列必须共同排空。
+    while (ti < m_typeRequests.size() || fi < m_functionRequests.size()) {
+        while (ti < m_typeRequests.size()) {
+            auto [t, args, id] = m_typeRequests[ti++];
+            auto key = instanceKey(t.astDecl, args);
+            types[id] = key;
+            auto canonical = erased(args, t.paramNeedsRuntimeType);
+            if (args == canonical)
+                continue;
+            m_currentFile = t.sourceFile;
+            auto n = m_diag.items().size();
+            auto other = instantiateGenericType(t.name, canonical, t.astDecl->loc, t.sourceFile);
+            drainPendingGenericInstantiations(mod);
+            bool invalid = failed(n) || !m_types.isValid(other);
+            if (invalid) {
+                rejected.insert(key);
+                plan.invalidShared.insert(t.astDecl);
+            }
+            if (!invalid)
+                canonicalOwners[id] = other;
+            size_t count = 0;
+            for (auto& sig : m_funcSigs) {
+                if (sig.ownerStructType != id || (sig.astDecl && !sig.astDecl->typeParams.empty()))
+                    continue;
+                ++count;
+                auto name = role(sig);
+                auto it = std::ranges::find_if(m_funcSigs, [&](auto& c) { return c.ownerStructType == other && c.astDecl == sig.astDecl && role(c) == name; });
+                if (sig.astDecl && !sig.astDecl->hasReturnType && sig.astDecl->isExprBody && it != m_funcSigs.end() && sig.returnType != it->returnType) {
+                    auto pos = std::ranges::find(args, sig.returnType);
+                    if (pos != args.end() && canonical[pos - args.begin()] == it->returnType)
+                        plan.memberResults[key][sig.astDecl] = pos - args.begin();
+                    else
+                        rejected.insert(key);
+                }
+                members[sig.id] = key + "#" + std::to_string(sig.id);
+                pairs.push_back({key, sig.id, invalid || it == m_funcSigs.end() ? INVALID_LIR_ID : it->id, sig.astDecl && (sig.astDecl->name == "equals" || sig.astDecl->name == "hashCode")});
+            }
+            if (!count)
+                rejected.insert(key);
+        }
+        while (fi < m_functionRequests.size()) {
+            auto [t, args, id] = m_functionRequests[fi++];
+            auto key = instanceKey(t.astDecl, args, t.ownerStructType);
+            funcs[id] = key;
+            // 试检强制按逻辑实参生成的代码不代表语言要求保留这些运行时类型。
+            for (size_t j = 0; j < args.size(); ++j)
+                if (j < t.paramNeedsRuntimeType.size() && t.paramNeedsRuntimeType[j])
+                    runtimeArguments[id].push_back(m_types.get(args[j]).typeHash);
+            auto canonical = erased(args, t.paramNeedsRuntimeType);
+            auto owner = t.ownerStructType;
+            if (canonicalOwners.contains(owner))
+                t.ownerStructType = canonicalOwners.at(owner);
+            if (canonical == args && owner == t.ownerStructType)
+                continue;
+            m_currentFile = t.sourceFile;
+            auto n = m_diag.items().size();
+            bool sharing = false;
+            TypeId result;
+            std::vector<TypeId> params;
+            auto other = instantiateGenericFunc(t, 0, canonical, t.astDecl->loc, sharing, result, params);
+            drainPendingGenericInstantiations(mod);
+            if (failed(n) || other >= mod.functions.size()) {
+                rejected.insert(key);
+                if (types.contains(owner))
+                    rejected.insert(types.at(owner));
+                pairs.push_back({key, id, INVALID_LIR_ID, false});
+                continue;
+            }
+            if (!t.astDecl->hasReturnType && t.astDecl->isExprBody) {
+                auto ret = mod.functions[id].returnType;
+                if (ret != result) {
+                    auto it = std::ranges::find(args, ret);
+                    if (it != args.end() && canonical[it - args.begin()] == result)
+                        plan.inferredParameter[key] = it - args.begin();
+                    else
+                        rejected.insert(key);
+                }
+            }
+            pairs.push_back({key, id, other, false});
+        }
+    }
+    // 遍历真实 HIR 的所有权边（包括闭包适配器）。递归调用只记录引用，不沿调用栈展开。
+    // 枚举扩充后必须复核新节点的语义引用边，所有权边由 hirChildren 统一遍历。
+    static_assert(static_cast<int>(HirExpr::Kind::UncheckedRefCast) == 77);
+    static_assert(static_cast<int>(HirStmt::Kind::Expr) == 9);
+    static_assert(static_cast<int>(HirLValueStep::Kind::RawArrayIndex) == 5);
+    struct Evidence {
+        std::vector<uint64_t> ops;
+        // 同一隔离检查内直接比对声明。地址不进入跨模块相等性兼容键。
+        std::vector<const AstFuncDecl*> targets;
+        std::vector<std::string> deps;
+        bool complete = true;
+    };
+    auto evidence = [&](uint32_t id) {
+        Evidence out;
+        if (id >= mod.functions.size() || !mod.functions[id].body) {
+            out.complete = false;
+            return out;
+        }
+        auto& v = out.ops;
+        auto reference = [&](uint32_t fid) {
+            if (fid == INVALID_LIR_ID)
+                return;
+            if (fid >= m_funcSigs.size()) {
+                out.complete = false;
+                return;
+            }
+            auto& sig = m_funcSigs[fid];
+            out.targets.push_back(sig.astDecl);
+            std::string binding = sig.ownerModule + "|" + sig.ownerNamespace + "|";
+            if (!sig.astDecl)
+                binding += role(sig);
+            else if (!m_types.isValid(sig.ownerStructType) && sig.astDecl->typeParams.empty())
+                binding += computeFuncExportSymbolKey(sig);
+            else
+                binding += std::to_string(overloadFingerprint(*sig.astDecl));
+            if (m_types.isValid(sig.ownerStructType))
+                binding += "|" + std::to_string(m_types.get(sig.ownerStructType).typeHash);
+            v.push_back(TypeTable::computeTypeHash(binding));
+            if (auto args = runtimeArguments.find(fid); args != runtimeArguments.end())
+                v.insert(v.end(), args->second.begin(), args->second.end());
+            if (funcs.contains(fid))
+                out.deps.push_back(funcs.at(fid));
+            else if (members.contains(fid))
+                out.deps.push_back(members.at(fid));
+            else if (types.contains(sig.ownerStructType))
+                out.deps.push_back(types.at(sig.ownerStructType));
+        };
+        walkHir(*mod.functions[id].body, [&](const auto& e) {
+            using K = HirExpr::Kind;
+            if constexpr (std::is_same_v<std::decay_t<decltype(e)>, HirExpr>) {
+                // 引用的动态字符串转换对 String 是恒等操作。
+                if (e.kind == K::AnyToString || (e.kind == K::ToString && e.operand && m_types.isReference(e.operand->type)))
+                    return true;
+                if (e.kind == K::UncheckedRefCast)
+                    return true;
+                if (e.kind > K::UncheckedRefCast || !m_types.isValid(e.type))
+                    out.complete = false;
+                // B3-5 规定引用的基础方法可通过描述符调用同一个实现。
+                auto op = e.kind;
+                if (op == K::MethodCall && e.object && m_types.isReference(e.object->type) && e.callArgs.empty() && e.symbolId < m_funcSigs.size()) {
+                    auto& method = m_funcSigs[e.symbolId];
+                    if (method.isClassMethod && !method.isExtension && !method.isMutating && method.astDecl) {
+                        if (method.astDecl->name == "hashCode" && e.type == m_types.intType())
+                            op = K::AnyHashCode;
+                        if (method.astDecl->name == "toString" && e.type == m_types.stringType())
+                            return true;
+                    }
+                }
+                if (op == K::Equals || op == K::HashCode) {
+                    const auto* receiver = e.operand ? e.operand.get() : e.lhs ? e.lhs.get() : e.object.get();
+                    if (receiver && m_types.isReference(receiver->type))
+                        op = op == K::Equals ? K::AnyEquals : K::AnyHashCode;
+                }
+                v.push_back(static_cast<uint64_t>(op));
+                if (m_types.isValid(e.type) && !m_types.isReference(e.type))
+                    v.push_back(m_types.get(e.type).typeHash);
+                if (e.kind == K::StructConstruct || e.kind == K::Call || op == K::MethodCall || (e.kind == K::PropGetCall && !e.isVirtualProp))
+                    reference(e.symbolId);
+                if (e.kind == K::ClassAlloc || e.kind == K::StructConstruct) {
+                    if (types.contains(e.type))
+                        out.deps.push_back(types.at(e.type));
+                    if (m_types.isValid(e.type))
+                        v.push_back(m_types.get(e.type).typeHash);
+                }
+                if (e.kind == K::TypeCheck || e.kind == K::TypeCast)
+                    v.push_back(m_types.get(e.castTargetType).typeHash);
+                if (e.kind == K::VirtualCall || e.isVirtualProp) {
+                    v.push_back(e.vcallIfaceHash);
+                    v.push_back(e.vcallSlotIdx);
+                }
+                if (e.kind == K::FieldAccess || e.kind == K::ClassFieldAccess)
+                    v.push_back(e.fieldIndex);
+                if (e.kind == K::GlobalRef) {
+                    if (e.symbolId < mod.globals.size())
+                        v.push_back(TypeTable::computeTypeHash(mod.globals[e.symbolId].name));
+                    else
+                        out.complete = false;
+                }
+                if (e.kind == K::ParamRef || e.kind == K::LocalRef || e.kind == K::CallArgParamRef)
+                    v.push_back(e.symbolId);
+                v.push_back(e.callArgs.size());
+                for (auto& arg : e.callArgs) {
+                    v.push_back(arg.paramIndex);
+                    v.push_back(arg.defaultSlot.value_or(UINT32_MAX));
+                    v.push_back(arg.isMutPtr);
+                }
+                v.push_back(e.rawIntBits);
+                v.push_back(static_cast<uint64_t>(e.binaryOp));
+                v.push_back(static_cast<uint64_t>(e.unaryOp));
+                v.push_back(e.enumVariantIndex);
+            } else if constexpr (std::is_same_v<std::decay_t<decltype(e)>, HirStmt>) {
+                if (e.kind > HirStmt::Kind::Expr)
+                    out.complete = false;
+                v.insert(v.end(),
+                         {UINT64_MAX, static_cast<uint64_t>(e.kind), e.operatorIfaceHash, e.operatorSlotIdx, e.forIteratorIfaceHash, e.forIteratorSlotIdx, e.forHasNextIfaceHash, e.forHasNextSlotIdx, e.forNextIfaceHash, e.forNextSlotIdx});
+                for (auto fn : {e.operatorFuncId, e.forListSizeGetterFn, e.forListGetFn, e.forIteratorFn, e.forHasNextFn, e.forNextFn})
+                    reference(fn);
+                for (auto& item : e.destructureItems)
+                    if (!item.isWildcard)
+                        reference(item.componentFuncId);
+            } else if constexpr (std::is_same_v<std::decay_t<decltype(e)>, HirLValue>) {
+                reference(e.delegateGetFuncId);
+                reference(e.delegateSetFuncId);
+                for (auto& step : e.steps) {
+                    if (step.kind > HirLValueStep::Kind::RawArrayIndex)
+                        out.complete = false;
+                    v.insert(v.end(), {static_cast<uint64_t>(step.kind), step.fieldIndex, step.vcallIfaceHash, step.getterSlotIdx, step.setterSlotIdx});
+                    reference(step.getterFuncId);
+                    reference(step.setterFuncId);
+                }
+            }
+            return true;
+        });
+        return out;
+    };
+    // 反向工作队列求最小不动点。相等性只从两个入口按调用顺序遍历有差异的子图。
+    std::unordered_map<std::string, std::vector<std::string>> callers, roots;
+    std::unordered_map<std::string, Evidence> graph;
+    std::unordered_set<std::string> needs;
+    std::unordered_map<uint32_t, Evidence> candidates;
+    for (auto& pair : pairs) {
+        auto raw = evidence(pair.raw);
+        auto [slot, fresh] = candidates.try_emplace(pair.canonical);
+        if (fresh)
+            slot->second = evidence(pair.canonical);
+        auto& other = slot->second;
+        if (!raw.complete || !other.complete)
+            rejected.insert(pair.key);
+        auto source = members.contains(pair.raw) ? members.at(pair.raw) : pair.key;
+        if (source != pair.key)
+            callers[source].push_back(pair.key);
+        if (funcs.contains(pair.raw) && types.contains(m_funcSigs[pair.raw].ownerStructType))
+            callers[pair.key].push_back(types.at(m_funcSigs[pair.raw].ownerStructType));
+        if (pair.equality)
+            roots[pair.key].push_back(source);
+        if (!raw.complete || !other.complete || raw.targets != other.targets || raw.ops != other.ops)
+            needs.insert(source);
+        for (auto& dep : raw.deps)
+            callers[dep].push_back(source);
+        graph.emplace(source, std::move(raw));
+    }
+    needs.insert(rejected.begin(), rejected.end());
+    std::vector<std::string> work(needs.begin(), needs.end());
+    for (size_t i = 0; i < work.size(); ++i)
+        for (auto& caller : callers[work[i]])
+            if (needs.insert(caller).second)
+                work.push_back(caller);
+    for (auto& pair : pairs)
+        if (!needs.contains(pair.key))
+            plan.proven.insert(pair.key);
+    for (auto& [key, entries] : roots) {
+        std::string encoded;
+        std::unordered_map<std::string, size_t> visited;
+        // 仅用根内首次访问的次序编码回边，不持久化本次检查的编号。
+        auto visit = [&](auto& self, const std::string& node) -> void {
+            if (!needs.contains(node) || !graph.contains(node))
+                return;
+            auto [it, first] = visited.try_emplace(node, visited.size());
+            if (!first) {
+                encoded += "@" + std::to_string(it->second) + ",";
+                return;
+            }
+            auto& facts = graph.at(node);
+            encoded += "(";
+            for (auto op : facts.ops)
+                encoded += std::to_string(op) + ",";
+            for (size_t i = 0; i < facts.deps.size(); ++i) {
+                auto& dep = facts.deps[i];
+                if (needs.contains(dep) && graph.contains(dep)) {
+                    encoded += "/" + std::to_string(i);
+                    self(self, dep);
+                }
+            }
+            encoded += ")";
+        };
+        for (auto& root : entries)
+            if (needs.contains(root))
+                visit(visit, root);
+        if (!encoded.empty())
+            plan.equality[key] = TypeTable::computeTypeHash(encoded);
+    }
+    m_hirMod = nullptr;
+}
+} // namespace yk

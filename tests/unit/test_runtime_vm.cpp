@@ -683,6 +683,9 @@ bool locateYkbTypeRecord(const std::vector<uint8_t>& buf, const std::string& tar
         uint32_t sCount = readU32Le(buf, pos);
         uint32_t evCount = readU32Le(buf, pos + 4u);
         pos += 8u;
+        if ((hasBaseVt & 2u) != 0u)
+            pos += 8u;
+        hasBaseVt &= 1u;
         size_t firstFieldTypeOff = pos + 4u;
         pos += static_cast<size_t>(fCount) * 8u;
         pos += static_cast<size_t>(rCount) * 4u;

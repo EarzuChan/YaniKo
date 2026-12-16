@@ -6,6 +6,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -95,7 +96,8 @@ struct HirLValue {
 struct HirCallArgInit {
     uint32_t paramIndex = 0;
     std::unique_ptr<HirExpr> value;
-    bool isDefault = false;
+    // 省略实参时保留声明中的槽号，包含接收器，不随接口分派和隐藏参数改写而移动
+    std::optional<uint32_t> defaultSlot;
     bool isMutPtr = false;
     HirLValue mutPtrLValue;
 };
@@ -401,6 +403,7 @@ struct HirAnnotation {
     TypeId annotationType = INVALID_TYPE_ID;
     std::string name;
     std::vector<HirAnnotationArg> args;
+    std::string moduleName, namespaceName;
 };
 
 struct HirGlobalVar {
@@ -458,6 +461,7 @@ struct HirFunction {
     bool isCtor = false;
     bool isSingletonInit = false;
     bool isClosureEntry = false;
+    bool isFunctionReference = false;
     bool isExported = false;
     bool isImported = false;
     std::string ownerNamespace;

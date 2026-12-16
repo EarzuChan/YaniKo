@@ -984,7 +984,7 @@ uint8_t yk_any_equals(YkSpace* space, void* a, void* b) {
     }
     const YkTypeDesc* ta = ykrt_obj_type_desc((const YkObjHeader*)a);
     const YkTypeDesc* tb = ykrt_obj_type_desc((const YkObjHeader*)b);
-    if (ta == NULL || tb == NULL || ta->type_id != tb->type_id) {
+    if (ta == NULL || tb == NULL || ta->type_id != tb->type_id || ta->equality_key != tb->equality_key) {
         return 0u;
     }
     if (ta->base_vtable != NULL) {
