@@ -122,7 +122,7 @@
 ### 3.5 泛型
 
 - `class Holder<T>(val v: T)`、`fun <T : Comparable<T>> max(a: T, b: T): T`，多个约束写 `where T : A, T : B`。
-- 没有型变（见 [B1-3](./adr/batch1/3：全单态化真泛型且无型变.md)）。值类型实参按具体类型生成专用代码，引用类型实参在绑定等价时共用代码。需要不同重载或分派实现时可以分别生成代码，仅此差异不改变对象的运行时类型身份和布局，运行时不区分 `ArrayList<String>` 与 `ArrayList<Foo>`（见 [B3-5](./adr/batch3/5：泛型值类型特化与引用类型共享.md)）。`x is T`、`x as T` 在泛型函数内照样直接可用，不需要 `reified`。
+- 没有型变（见 [B1-3](./adr/batch1/3：全单态化真泛型且无型变.md)）。值类型实参按具体类型生成专用代码，引用类型实参在绑定等价时共用代码。需要不同重载或分派实现时可以分别生成代码，仅此差异不改变对象的运行时类型身份和布局，运行时不区分 `ArrayList<String>` 与 `ArrayList<Foo>`（见 [B3-5](./adr/batch3/5：泛型值类型特化与引用类型共享.md)、[B8-1](./adr/batch8/1：引用泛型函数按需类型见证与共享规则.md)）。`x is T`、`x as T` 在泛型函数内照样直接可用，不需要 `reified`。
 - 带引用类型实参的泛型类型作 `is` / `!is` / `as` / `as?` 的目标时，类型实参必须能从被判定值的静态类型推出：`list: List<Foo>` 上可写 `list is ArrayList<Foo>`；`x: AnyRef` 上写 `x is ArrayList<String>` 编译报错。值类型实参不受此限（如 `x is Boxed<Int>`）。暂不支持判断“任意实参的 `ArrayList`”（Kotlin 的 `is ArrayList<*>`）。
 - 同一泛型接口不能以不同类型实参多次实现（含经父接口间接实现），如 `class A : Comparable<A>, Comparable<B>` 编译报错。
 - 只有 `InlineArray` 接受整数常量作类型参数，用户泛型的参数只能是类型。
@@ -157,7 +157,8 @@
 - `val` 不可重新赋值，`var` 可以。局部变量可省略类型（由初始值推断）。
 - `const val MAX_SIZE = 42`：编译期常量，只能放在顶层、`object` 或 `companion` 里，类型限于基础类型和 `String`。
 - `lateinit var view: View`：只能用于非空引用类型的 `var`（`class` 属性、顶层或局部；不能用于 `struct` 字段），初始化前读取 `panic("lateinit property 'view' has not been initialized")`。
-- 顶层 `val` / `var` 在空间加载该模块时初始化，每个空间各一份：同一模块内按文件路径字典序、文件内按声明顺序。
+- 顶层 `@Native("name") val FOO: T`：声明由宿主在模块装载时按空间一次性注入的只读顶层值（值类型按值复制，引用类型保存同一空间内的对象引用并维持引用身份）。不支持 `@Native var`，且不得附带 `= expr` 初始化表达式、`const`、`lateinit` 或属性委托 `by`（见 [B8-4](./adr/batch8/4：@Native顶层值注入与空间分阶段原子装载.md)）。
+- 顶层初始化顺序与未就绪访问拦截：空间装载模块时，先完成全部静态契约与宿主绑定校验，再按模块内文件路径字典序、文件内声明顺序物化全部 `@Native val`，随后按同一顺序执行普通顶层 `val` / `var` 初始化（每个空间各一份）。初始化期间，无论直接读取还是经普通函数、构造器、`init` 块、`object` 单例间接读取本模块尚未完成物化的 `@Native val` 或尚未初始化的普通顶层变量（含循环初始化），一律触发 `panic`；访问已装载完毕的依赖模块及编译期 `const val` 不受此限。若模块装载中途因 `panic` 失败回滚，模块自身视为未装载；失败前已逃逸至其他已装载模块或宿主的对象与闭包在后续执行中若访问该失败模块的顶层变量、`@Native val` 或单例，一律触发 `panic`。
 
 ### 4.2 函数
 
@@ -393,7 +394,7 @@ enum Result<T, E> {
 
 ### 7.2 `panic`
 
-- **触发**：`panic(msg)`（类型为 `Nothing`）、`!!` 失败、`lateinit` 未初始化、`InlineArray` / `Array` / 切片或集合越界、整数除以 0、`as` 失败、调用栈溢出。
+- **触发**：`panic(msg)`（类型为 `Nothing`）、`!!` 失败、`lateinit` 未初始化、读取尚未完成初始化的顶层变量或 `@Native val`、`InlineArray` / `Array` / 切片或集合越界、整数除以 0、`as` 失败、调用栈溢出。
 - **固定文案**（双模逐字一致）：可空 `T?` 的 `!!` 失败为 `null assertion failed`；`Result<T, E>` 的 `!!` 失败为 `unwrap failed on Err: <e>`（`<e>` 为 `error.toString()`）；`as` 失败为 `cannot cast 'X' to 'Y'`（`X` 为运行期类型名，源值为 `null` 时为 `null`；`Y` 为源码中写出的目标类型；泛型实例的运行期类型名中值类型实参照写、引用类型实参写作 `*`，如 `cannot cast 'ArrayList<*>' to 'HashMap<String, Int>'`、`cannot cast 'Boxed<Long>' to 'Boxed<Int>'`）；`lateinit` 未初始化为 `lateinit property 'x' has not been initialized`。
 - **行为**：
   1. 打印源码级调用栈，并调用宿主注册的 `panic_hook`。
@@ -428,7 +429,7 @@ fun draw() {
   - 文件顶部可写一行 `namespace a.b`，每个文件最多一行；不写则属于模块的根命名空间。
   - 命名空间的第一段必须是模块名（如模块 `ui` 只能写 `ui` 或 `ui.xxx`），与目录结构无关。
   - 同一命名空间内的所有文件互相可见，无需 `import`。
-- **导入**：`import a.b.Symbol`、`import a.b.*`、`import a.b.Symbol as Alias`；`import` 必须写在 `namespace` 之后、其他声明之前。编译器对每个文件隐式注入 `import std.*`，自动导入根命名空间 `std` 下的全部公开符号（基础类型配套、`AnyRef`、`Boxed`、`Result`、`Pair`、`zeroed`、`Array`、`Slice` / `MutableSlice`、`List` / `MutableList` / `ArrayList`、`Map` / `MutableMap` / `HashMap`、`Set` / `MutableSet` / `HashSet`、`arrayOf` / `emptyArray` / `listOf` / `mutableListOf` / `mapOf` / `mutableMapOf` / `setOf` / `emptyList` 等构造函数、区间步进、作用域函数、`use`、`lazy`、`print` / `println` / `panic`）；`std.<子名>` 子命名空间（如 `std.math`、`std.ffi` 等扩展库）不自动导入，需显式 `import`（见 [B5-2](./adr/batch5/2：std独立模块、两层命名空间与Boxed改名.md)、[B6-4](./adr/batch6/4：双层FFI模型与std.ffi作用域内存固定.md)）。`Array`、`Slice`、`MutableSlice`、`ArrayList`、`HashSet`、`HashMap` 的 `==` 与 `hashCode` 均按元素内容计算（引用容器的对象身份比较用 `===` / `!==`，见 [B6-3](./adr/batch6/3：一等Array与Slice切片、零值初始化及互操作属性全拼化.md)）；`listOf` / `mutableListOf` / `mapOf` / `mutableMapOf` / `setOf` 等构造的集合按插入顺序遍历（与 Kotlin 一致），`HashMap` / `HashSet` 的遍历顺序不作保证。具体 API 以 `std/` 源码为准。
+- **导入**：`import a.b.Symbol`、`import a.b.*`、`import a.b.Symbol as Alias`；`import` 必须写在 `namespace` 之后、其他声明之前。编译器对每个文件隐式注入 `import std.*`，自动导入根命名空间 `std` 下的全部公开符号（基础类型配套、`AnyRef`、`NativeHandle`、`Boxed`、`Result`、`Pair`、`zeroed`、`Array`、`Slice` / `MutableSlice`、`List` / `MutableList` / `ArrayList`、`Map` / `MutableMap` / `HashMap`、`Set` / `MutableSet` / `HashSet`、`arrayOf` / `emptyArray` / `listOf` / `mutableListOf` / `mapOf` / `mutableMapOf` / `setOf` / `emptyList` 等构造函数、区间步进、作用域函数、`use`、`lazy`、`print` / `println` / `panic`）；`std.<子名>` 子命名空间（如 `std.math`、`std.ffi` 等扩展库）不自动导入，需显式 `import`（见 [B5-2](./adr/batch5/2：std独立模块、两层命名空间与Boxed改名.md)、[B6-4](./adr/batch6/4：双层FFI模型与std.ffi作用域内存固定.md)）。`Array`、`Slice`、`MutableSlice`、`ArrayList`、`HashSet`、`HashMap` 的 `==` 与 `hashCode` 均按元素内容计算（引用容器的对象身份比较用 `===` / `!==`，见 [B6-3](./adr/batch6/3：一等Array与Slice切片、零值初始化及互操作属性全拼化.md)）；`listOf` / `mutableListOf` / `mapOf` / `mutableMapOf` / `setOf` 等构造的集合按插入顺序遍历（与 Kotlin 一致），`HashMap` / `HashSet` 的遍历顺序不作保证。具体 API 以 `std/` 源码为准。
 - **可见性**：
 
 | 修饰符 | 可见范围 |
@@ -445,13 +446,19 @@ fun draw() {
 
 | 属性 | 用途 |
 | --- | --- |
-| `@Native("name")` | 声明由宿主注册的原生函数（无函数体），见 [B1-8](./adr/batch1/8：原生互操作分层.md) |
+| `@Native("name")` | 声明由宿主绑定的原生函数（无函数体）或装载期按空间注入一次的顶层只读值 `val`（无初始化器），见 [B8-3](./adr/batch8/3：宿主类型绑定、构造契约与C-C++双层SDK.md)、[B8-4](./adr/batch8/4：@Native顶层值注入与空间分阶段原子装载.md) |
 | `@External("user32.dll")` | 声明外部 DLL 导出函数（无函数体），可用 `@External("user32.dll", name = "MessageBoxW")` 指定导出名（省略 `name` 时取函数名）；空间默认禁用，由宿主显式开启，见 [B4-2](./adr/batch4/2：@External直接互操作与原生回调后置.md)、[B6-3](./adr/batch6/3：一等Array与Slice切片、零值初始化及互操作属性全拼化.md) |
 | `@Pointer` / `@MutablePointer` | 仅用于 `@External` 函数参数，分别按只读指针（`const T*`）或可写指针（`T*`）传递外部兼容纯值类型，或元素为外部兼容纯值类型的 `Array` / `Slice` / `MutableSlice` |
 | `@WideString` / `@CString` | 仅用于 `@External` 函数的 `String` 或 `String?` 参数，分别传递临时 UTF-16LE `const wchar_t*` 或零拷贝 UTF-8 `const char*` |
 | `@Align(N)` | 提高 `struct` 或存储字段（`struct` / `class` / `object` / `companion` 字段及顶层变量）的对齐；`N` 须为编译期整型常量，取值为 `1` 到 `4096` 之间的 `2` 的整数次幂（小于自然对齐时取自然对齐） |
 | `@DslMarker` | 标记一个注解类为 DSL 作用域标记 |
 | `@PublishedApi` | 允许 `public inline` 函数体使用该 `internal` 声明 |
+
+`@Native` 与宿主绑定规则：
+
+- **声明范围与可见性**：`@Native("name")` 仅用于无函数体的函数声明与顶层无初始化表达式的 `val`（不支持 `@Native var`，也不得与 `const`、`lateinit` 或 `by` 组合）；`@Native` 声明本身遵循常规可见性（`public` / `internal` / `private` 及 `@PublishedApi`）。
+- **宿主绑定类型的公开要求**：凡由宿主直接绑定的自定义类型（`struct` / `enum` / `class`），以及被宿主访问的构造器、字段、属性、方法，均必须声明为 `public`（`class` 未暴露给宿主的内部实现字段与辅助成员仍可为 `private` / `internal`）。模块在执行任何顶层初始化前校验宿主绑定与签名/布局契约，缺失或不匹配时直接拒绝装载（见 [B8-3](./adr/batch8/3：宿主类型绑定、构造契约与C-C++双层SDK.md)）。
+- **不透明宿主资源句柄（`NativeHandle`）**：标准库公开无公开构造器的引用类型 `NativeHandle`，仅由宿主经 `@Native` 创建并交由强类型 `class`（通常实现 `AutoCloseable`）封装管理。`NativeHandle` 属于宿主主动提供的受控能力，不依赖空间的 `@External` 开关（见 [B8-5](./adr/batch8/5：宿主引用句柄、原生资源所有权、数组与宿主闭包.md)）。
 
 `@External` 的类型与传递规则：
 
@@ -463,16 +470,26 @@ fun draw() {
 - **`@WideString`、`@CString` 与 `LastError`**：值为 `null` 时均传 `NULL`；非空 `@WideString` 在调用期生成以 `L'\0'` 结尾的临时 UTF-16LE 缓冲并于返回时释放，非空 `@CString` 直接传 `String` 内部以 `\0` 结尾的 UTF-8 首地址。运行时保证 `@External` 返回清理路径不覆盖当前线程的 Win32 `LastError`。
 - **可见性与跨模块**：`@Native` 与 `@External` 函数同样遵循常规可见性（`public` / `internal` / `private` 及 `@PublishedApi`），跨模块调用保持完整参数语义（含 `@MutablePointer` 写回）。
 - **作用域内存固定与裸指针辅助（`std.ffi`）**：针对 C 结构体字段内嵌裸指针、原生函数返回裸字符串指针或映射裸地址读写场景，显式 `import std.ffi.*` 后可使用 `memScope { ... }`（提供 `wideString(s)`、`cString(s)`、以及仅限外部兼容纯值类型 `T` 的 `pin(arrayOrSlice)` 与 `pinValue(v)`，返回在当前块内保活有效的 `NInt` 首地址，`null` 返回 `0`；块退出后 `MemScope` 立即失效，再次调用其方法触发 `panic`），以及 `readWideString`、`readCString`、`readBytes`、`writeBytes`（见 [B6-4](./adr/batch6/4：双层FFI模型与std.ffi作用域内存固定.md)）。上述 `std.ffi` 能力仅在宿主已为所在空间开启 `@External` 时可用，未开启时调用触发 `panic`。
+- **原生函数指针回调（`std.ffi`）**：显式 `import std.ffi.*` 后，可通过 `nativeCallback(fn)`（蹦床槽耗尽时 `panic`）或 `tryNativeCallback(fn)`（返回 `Result<NativeCallback<F>, CallbackError>`）将函数值包装为 `NativeCallback<F>`（实现 `AutoCloseable`，提供 `val address: NInt`、`val isClosed: Boolean` 与幂等的 `override fun close()`；关闭后读取 `address` 触发 `panic`，见 [B8-6](./adr/batch8/6：双模原生回调、非拥有槽生命周期与线程边界.md)）：
+  - **签名限制**：`F` 须为非可空、不带接收器的函数类型 `(P1, ..., Pn) -> R`（禁止以未具体化的泛型类型参数绕过，也禁止取未特化的 `::nativeCallback` / `::tryNativeCallback` 函数引用）；所有参数类型 `Pi` 与返回类型 `R` 均须为 `@External` 外部兼容纯值类型（按值 `struct` 大小不超过 16 字节，`R` 另可为 `Unit`）。外部 C 传入的字符串或大结构体指针在回调签名中统一写 `NInt`，并在回调体内配合 `readWideString`、`readCString`、`readBytes`、`writeBytes` 读写；函数类型参数不支持 `@WideString`、`@Pointer` 等互操作属性。
+  - **保活与注销契约**：`NativeCallback<F>` 句柄是回调生命周期的所有者。**只要外部 C / Win32 代码仍可能使用某回调地址，YaniKo 代码就必须持续强引用对应的 `NativeCallback` 句柄**（仅保存 `address: NInt` 整数不构成保活；句柄不可达时底层槽位会被 GC 兜底注销）。同步回调推荐配合 `use { cb -> ... }`；长期异步回调（如 `WndProc`）须由生命周期足够长的对象持有句柄，且必须先在外部系统解除注册并确保不再发生调用后再执行 `close()`。
+  - **权限、线程与 `panic`**：仅在宿主已为所在空间开启 `@External` 时可用，未开启时调用触发 `panic`。回调默认绑定创建时的注册线程，允许同线程重入，拒绝其他系统线程擅自经回调进入空间。裸 C / Win32 回调内发生未被更内层宿主受保护入口捕获的 `panic` 时，打印源码调用栈并调用 `panic_hook` 后直接终止进程。
 
 ## 10. 热替换规则
 
-只有以字节码加载的模块可以热替换，且只在安全点（该空间调用栈上没有 YaniKo 帧时）执行；执行中的代码不会被中途替换（见 [ARCHITECTURE.md](./ARCHITECTURE.md)）。
+只有以字节码加载的模块可以热替换，且只在安全点（该空间调用栈上没有 YaniKo 帧时）执行；执行中的代码不会被中途替换（见 [ARCHITECTURE.md](./ARCHITECTURE.md)、[B8-2](./adr/batch8/2：泛型依赖粒度、函数体契约与热替换兼容性.md)）。
 
-- **拒绝并要求冷重启**：已有 `struct` / `class` / `enum` 的布局有变化；被其他模块或宿主引用的函数签名有变化；已有顶层变量的类型有变化；被 AOT 模块内联使用的 `inline` 函数体，或被 AOT 模块以值类型实参实例化的泛型函数体有变化。
-- **内联函数与泛型实例**：`inline` 函数或泛型函数的函数体变化时，同一次热替换中自动重新编译所有内联使用它、或以值类型实参实例化它的字节码函数。
-- **顶层变量**：已有的保留当前值，不重新初始化；新增的在本次替换时执行初始化。
-- **函数**：替换后，所有指向该函数的闭包下次调用时进入新实现。
-- **Lambda 与对象表达式的身份**：按“外层函数编码名 + 同签名 Lambda（或同接口对象表达式）的出现序号”匹配，且签名与捕获列表都必须一致，否则视为新的。旧闭包继续执行旧代码，直到被 GC 回收。
+- **拒绝并要求冷重启**：
+  - 已有 `struct` / `class` / `enum` 的布局或宿主绑定契约有变化；
+  - 类的实现接口集合、接口槽位顺序或签名、分派描述符映射或相等性兼容键发生无法原地安全迁移的变化；
+  - 被其他模块或宿主直接引用的函数最终实现签名（含插件隐藏参数与内部类型见证槽的逻辑绑定语义）有变化；
+  - 已有顶层变量（含 `@Native val`）的类型有变化，或新增 `@Native` 声明缺少合法宿主绑定；
+  - 共享泛型函数体变化后，下游已有的逻辑实参组合不再满足静态类型检查、共享条件或调用契约；
+  - 已被无法更新的 AOT 模块实际嵌入的 `inline` 函数体、实际使用的默认参数表达式、实际消费的编译期常量 `const val`（含顶层、`object` 与 `companion`），或实际生成的本地特化泛型实现（含值类型特化及因绑定差异产生的引用类型特化）有变化，以及任何无法证明语义与 ABI 安全的情形。
+- **内联函数、默认参数、编译期常量与泛型实例**：普通导入调用在调用契约兼容时直接替换；仅以共享方式调用的泛型导入在重新验证下游既有逻辑实例合法且仍满足共享与调用契约后直接替换；下游字节码模块已实际展开的 `inline` 函数体、默认参数表达式、实际消费的 `const val` 值或已生成的本地特化泛型实现（不限于值类型实参）有变化时，在同一热替换事务中自动联动重新编译并替换受影响的字节码下游（未被任何下游实际消费的 `const val` 变化不阻塞替换）。
+- **顶层变量、单例与 `@Native val`**：已有的普通顶层变量与已注入的 `@Native val` 保留当前值，不重新注入或重新初始化；已有的 `object` 与 `companion` 单例保留既有初始化状态（含永久失败态）与实例身份；新增的 `@Native val` 与新增的普通顶层变量按装载期顺序（先物化新增 `@Native val`，再初始化新增普通顶层变量）执行。
+- **函数、存量对象动态分派与回调**：替换后，存量普通对象经接口调用方法以及调用 `toString` / `equals` / `hashCode` 等动态分派入口时自动进入新实现；所有指向被替换函数的兼容闭包（含 `NativeCallback` 持有的闭包）下次调用时同样进入新实现。
+- **Lambda 与对象表达式的身份**：按“外层函数编码名 + 同签名 Lambda（或同接口对象表达式）的出现序号”匹配，且签名与捕获列表都必须一致，否则视为新的。不兼容的旧闭包保留旧代码与必要元数据继续执行，直到随引用者一同被 GC 回收。
   - 注意：在同签名的 Lambda 前插入新 Lambda 会让序号错位，导致旧闭包被路由到错误的新逻辑；这不会破坏类型安全，重新执行外层函数即可恢复。
 
 ## 11. 码风
