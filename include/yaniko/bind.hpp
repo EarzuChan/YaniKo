@@ -1871,7 +1871,7 @@ void invokeHostClosureImpl(YkSpace* space, CallableT& fn, const void* const* cap
             (void)ret;
             fn(space, capturedRefs, capturedRefCount, readParamAt<TupleT, Is>(space, args)...);
         } else {
-            writeReturnVal(space, ret, fn(space, capturedRefs, capturedRefCount, readParamAt<TupleT, Is>(space, args)...));
+            writeReturnVal(space, ret, static_cast<RetT>(fn(space, capturedRefs, capturedRefCount, readParamAt<TupleT, Is>(space, args)...)));
         }
     } else if constexpr (std::is_invocable_v<CallableT&, YkSpace*, std::tuple_element_t<Is, TupleT>...>) {
         (void)capturedRefs;
@@ -1880,7 +1880,7 @@ void invokeHostClosureImpl(YkSpace* space, CallableT& fn, const void* const* cap
             (void)ret;
             fn(space, readParamAt<TupleT, Is>(space, args)...);
         } else {
-            writeReturnVal(space, ret, fn(space, readParamAt<TupleT, Is>(space, args)...));
+            writeReturnVal(space, ret, static_cast<RetT>(fn(space, readParamAt<TupleT, Is>(space, args)...)));
         }
     } else {
         (void)capturedRefs;
@@ -1889,7 +1889,7 @@ void invokeHostClosureImpl(YkSpace* space, CallableT& fn, const void* const* cap
             (void)ret;
             fn(readParamAt<TupleT, Is>(space, args)...);
         } else {
-            writeReturnVal(space, ret, fn(readParamAt<TupleT, Is>(space, args)...));
+            writeReturnVal(space, ret, static_cast<RetT>(fn(readParamAt<TupleT, Is>(space, args)...)));
         }
     }
 }
@@ -2126,14 +2126,15 @@ private:
 
     template <typename R, typename... SigArgs, typename... CallArgs> R invokeFnHelper(Fn<R(SigArgs...)>*, const CallArgs&... args) const {
         static_assert(sizeof...(SigArgs) == sizeof...(CallArgs), "argument count mismatch in Rooted<Fn<...>>::operator()");
+        // 按闭包声明签名转换后再打包，不能用调用点实参类型决定 ABI 布局
         if constexpr (std::is_void_v<R>) {
-            YkStatus st = invoke_closure<void>(m_space, m_ref.closure, nullptr, args...);
+            YkStatus st = invoke_closure<void, SigArgs...>(m_space, m_ref.closure, nullptr, args...);
             if (st != YK_OK) {
                 throw HostError(st, m_space != nullptr ? yk_space_last_error(m_space) : "closure call failed");
             }
         } else {
             R out{};
-            YkStatus st = invoke_closure<R>(m_space, m_ref.closure, &out, args...);
+            YkStatus st = invoke_closure<R, SigArgs...>(m_space, m_ref.closure, &out, args...);
             if (st != YK_OK) {
                 throw HostError(st, m_space != nullptr ? yk_space_last_error(m_space) : "closure call failed");
             }

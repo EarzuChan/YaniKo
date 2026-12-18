@@ -4874,17 +4874,21 @@ bool parseOuterSections(const uint8_t* data, size_t size, std::vector<RawSection
     return true;
 }
 
-std::string makeVirtualYklibFilePath(const std::string& modName, size_t fileIndex, const char* rawPath) {
-    std::string base = "module.yk";
-    if (rawPath != nullptr && rawPath[0] != '\0') {
-        std::string_view sv(rawPath);
-        size_t slash = sv.find_last_of("/\\");
-        std::string_view fn = (slash == std::string_view::npos) ? sv : sv.substr(slash + 1u);
-        if (!fn.empty()) {
-            base.assign(fn.data(), fn.size());
-        }
+void virtualizeYklibPaths(const std::string& modName, std::vector<std::string>& paths) {
+    // 顶层初始化按路径字典序执行，虚拟路径须保留原路径次序，不能让第 10 号文件排到第 2 号之前
+    std::vector<size_t> order(paths.size());
+    for (size_t i = 0; i < paths.size(); ++i) {
+        std::replace(paths[i].begin(), paths[i].end(), '\\', '/');
+        order[i] = i;
     }
-    return "yklib:" + modName + "/" + std::to_string(fileIndex) + "/" + base;
+    std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) { return paths[a] < paths[b]; });
+    const size_t width = std::to_string(paths.size() - 1u).size();
+    for (size_t rank = 0; rank < order.size(); ++rank) {
+        auto& path = paths[order[rank]];
+        std::string base = path.substr(path.find_last_of('/') + 1u);
+        std::string index = std::to_string(rank);
+        path = "yklib:" + modName + "/" + std::string(width - index.size(), '0') + index + "/" + (base.empty() ? "module.yk" : base);
+    }
 }
 
 } // namespace
@@ -4972,7 +4976,16 @@ namespace {
 void compileModuleExCore(const YkCompileModuleExOptions& options, YkCompileResult* res, DiagnosticEngine& diag, std::span<const YkPluginPass> passes, const YkCompileResult* const* dependencies, bool normalizeSelfPathsForPack,
                          const std::string& packVersion, const std::vector<YklibDirectDep>& packDirectDeps, YklibPackCompileArtifacts* outPackArtifacts) {
     std::string modName = options.module_name;
-    std::string primaryFile = normalizeSelfPathsForPack ? makeVirtualYklibFilePath(modName, 0u, options.files[0].file_path) : ((options.files[0].file_path != nullptr) ? options.files[0].file_path : "<memory>");
+    std::vector<std::string> selfPaths;
+    selfPaths.reserve(options.file_count);
+    for (size_t i = 0; i < options.file_count; ++i) {
+        const char* path = options.files[i].file_path;
+        selfPaths.emplace_back(path != nullptr ? path : (normalizeSelfPathsForPack ? "module.yk" : "<memory>"));
+    }
+    if (normalizeSelfPathsForPack) {
+        virtualizeYklibPaths(modName, selfPaths);
+    }
+    const std::string& primaryFile = selfPaths.front();
 
     struct OwnedParsedFile {
         std::string moduleName;
@@ -5073,8 +5086,7 @@ void compileModuleExCore(const YkCompileModuleExOptions& options, YkCompileResul
     }
     for (size_t fi = 0; fi < options.file_count; ++fi) {
         const auto& sf = options.files[fi];
-        std::string fp = normalizeSelfPathsForPack ? makeVirtualYklibFilePath(modName, fi, sf.file_path) : ((sf.file_path != nullptr) ? sf.file_path : "<memory>");
-        parseOne(modName.c_str(), fp, sf.source_utf8, sf.source_len, false, true);
+        parseOne(modName.c_str(), selfPaths[fi], sf.source_utf8, sf.source_len, false, true);
     }
 
     if (diag.hasErrors()) {
@@ -5150,8 +5162,7 @@ void compileModuleExCore(const YkCompileModuleExOptions& options, YkCompileResul
     }
     for (size_t i = 0; i < options.file_count; ++i) {
         const auto& file = options.files[i];
-        std::string fp = normalizeSelfPathsForPack ? makeVirtualYklibFilePath(modName, i, file.file_path) : (file.file_path ? file.file_path : "<memory>");
-        res->sources.emplace_back(std::move(fp), std::string(file.source_utf8 ? file.source_utf8 : "", file.source_len));
+        res->sources.emplace_back(std::move(selfPaths[i]), std::string(file.source_utf8 ? file.source_utf8 : "", file.source_len));
     }
 
     if (diag.hasErrors() || !activeChecker) {
