@@ -1550,6 +1550,38 @@ fun main(): Int = 0
     }
 }
 
+YK_TEST(m6_2_host_closure_signature_ownership_and_active_capture) {
+    struct Context {
+        YkClosure* closure = nullptr;
+        int cleanups = 0;
+    } ctx;
+    yk::Space owner;
+    yk::Space other;
+    auto identity = owner.closure<float(float)>([](float x) { return x; });
+    auto answer = owner.closure<float()>([]() { return 42; });
+    YK_ASSERT_EQ(identity(42), 42.0f);
+    YK_ASSERT_EQ(answer(), 42.0f);
+    float out = 0.0f;
+    YK_ASSERT_EQ(yk_closure_call(other, answer, nullptr, &out), YK_ERR_INVALID_ARG);
+    YK_ASSERT_EQ(out, 0.0f);
+
+    YkHostFuncSig sig{0u, 0u, nullptr, "Int"};
+    auto call = [](YkSpace* space, void* data, const void* const*, uint32_t, void*, void* ret) {
+        auto& capture = *static_cast<Context*>(data);
+        yk_root_remove(space, capture.closure);
+        yk_gc_collect(space);
+        *static_cast<int32_t*>(ret) = capture.cleanups;
+    };
+    auto cleanup = [](void* data) { ++static_cast<Context*>(data)->cleanups; };
+    YK_ASSERT_EQ(yk_closure_from_host(owner, &sig, call, &ctx, cleanup, 0u, nullptr, &ctx.closure), YK_OK);
+    yk_root_add(owner, ctx.closure);
+    int32_t during = -1;
+    YK_ASSERT_EQ(yk_closure_call(owner, ctx.closure, nullptr, &during), YK_OK);
+    YK_ASSERT_EQ(during, 0);
+    yk_gc_collect(owner);
+    YK_ASSERT_EQ(ctx.cleanups, 1);
+}
+
 YK_TEST(m6_3_native_callback_frontend_validation_and_permission_guards) {
     yk_vm_install();
 
@@ -1582,7 +1614,12 @@ YK_TEST(m6_3_native_callback_frontend_validation_and_permission_guards) {
     // 1. 禁止直接构造 NativeCallback 或访问 std 内部原语
     expectCompileError("import std.ffi.*\nfun main(): Int { val c = NativeCallback<(Int) -> Int>(0L.toNInt()); return 0 }\n", "has no accessible constructor");
     expectCompileError("import std.ffi.*\nfun main(): Int { val f = ::NativeCallback; return 0 }\n", "has no accessible constructor");
+    expectCompileError("import std.ffi.NativeCallback as Callback\nfun main() { val f = ::Callback }\n", "has no accessible constructor");
     expectCompileError("import std.ffi.*\nfun main(): Int { val h = rawNativeCallbackAlloc({ x: Int -> x }, false); return 0 }\n", "only accessible inside module 'std'");
+
+    DiagnosticEngine nameDiag("Names.yk");
+    checkWithStd("names", "Names.yk", {{"names", "Names.yk", false, true, "class NativeCallback(val id: Int)\nfun main() { val ctor: (Int) -> NativeCallback = ::NativeCallback }\n"}}, nameDiag);
+    YK_ASSERT_FALSE(nameDiag.hasErrors());
 
     // 2. 非函数类型、可空函数类型、带接收者函数类型
     expectCompileError("import std.ffi.*\nfun main(): Int { val c = nativeCallback(123); return 0 }\n", "requires a non-nullable function type");
@@ -3326,6 +3363,30 @@ uint16_t readPeMachine(const fs::path& pePath) {
 }
 
 } // namespace
+
+YK_TEST(m6_6_pack_preserves_global_initialization_order) {
+    yk_vm_install();
+    YklibPackCompileInput input;
+    input.moduleName = "ordered";
+    std::vector<std::pair<std::string, std::string>> files;
+    for (int i = 10; i >= 0; --i) {
+        std::string expr = i == 0 ? "0" : "step" + std::to_string(i - 1) + " + 1";
+        files.emplace_back("src\\" + std::to_string(100 + i) + ".yk", "val step" + std::to_string(i) + ": Int = " + expr + "\n");
+    }
+    files.front().second += "public fun read(): Int = step10\n";
+    for (const auto& [path, text] : files) {
+        input.files.push_back({path.c_str(), text.data(), text.size()});
+    }
+    auto pack = compileModuleForYklib(input);
+    yk_compile_result_destroy(pack.compileResult);
+    YK_ASSERT_TRUE(pack.succeeded);
+    yk::Space space;
+    YK_ASSERT_EQ(space.load_module_file(YK_STD_YKB_PATH), YK_OK);
+    YK_ASSERT_EQ(space.load_module(pack.bytecodeSection), YK_OK);
+    int32_t result = 0;
+    YK_ASSERT_EQ(yk_space_call(space, "ordered", "read", nullptr, &result), YK_OK);
+    YK_ASSERT_EQ(result, 10);
+}
 
 YK_TEST(m6_6_yklib_sourceless_pack_consume_and_cli_matrix) {
     TempDirGuard tmp("m6_6_e2e");

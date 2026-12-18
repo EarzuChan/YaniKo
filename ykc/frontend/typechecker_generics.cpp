@@ -4743,7 +4743,7 @@ std::unique_ptr<HirExpr> TypeChecker::tryResolveGenericTypeCtorCall(const AstExp
     if (decl.kind != AstTypeDeclKind::Class && decl.kind != AstTypeDeclKind::Struct) {
         return nullptr;
     }
-    if (tmpl->ownerModule == "std" && tmpl->name == "NativeCallback") {
+    if (isStdFfiNativeCallbackType(*tmpl)) {
         const FileScope* curFs = currentFileScope();
         if (curFs == nullptr || curFs->moduleName != "std") {
             diagError(m_currentFile, expr.loc, "type 'NativeCallback' has no accessible constructor");

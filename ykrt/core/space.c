@@ -3987,6 +3987,10 @@ YkStatus yk_closure_call(YkSpace* space, YkClosure* closure, void* args, void* r
     if (tst != YK_OK) {
         return tst;
     }
+    if (!ykrt_gc_owns_object(space, closure) || !yk_is_instance(closure, YK_CLOSURE_TYPE_ID)) {
+        ykrt_space_set_error(space, "expected a closure belonging to this space");
+        return YK_ERR_INVALID_ARG;
+    }
     if (closure->entry == NULL) {
         ykrt_space_format_error(space, "closure has no entry point");
         return YK_ERR_INVALID_ARG;
@@ -6299,12 +6303,17 @@ static void ykrt_host_closure_entry(YkSpace* space, void* env_ptr, void* vm_ctx,
     if (space == NULL || env == NULL || env->fn == NULL) {
         yk_panic(space, "invalid host closure invocation");
     }
+    /* 回调可能注销最后一个持有者并触发 GC，返回前不能析构捕获上下文 */
+    static const YkFuncInfo info = {"<host_closure>", "<host>"};
+    YkFrame frame = {NULL, &info, 1, 1u, &env_ptr, 0u, NULL};
+    yk_frame_push(space, &frame);
     const void* const* caps = (env->captured_ref_count > 0u) ? (const void* const*)env->captured_refs : NULL;
     ++space->native_depth;
     env->fn(space, env->user_data, caps, env->captured_ref_count, (void*)args, ret);
     if (space->native_depth > 0u) {
         --space->native_depth;
     }
+    yk_frame_pop(space, &frame);
 }
 
 YkStatus yk_closure_from_host(YkSpace* space, const YkHostFuncSig* sig, YkHostClosureFn fn, void* user_data, YkHostCleanupFn cleanup, uint32_t captured_ref_count, void* const* captured_refs, YkClosure** out_closure) {

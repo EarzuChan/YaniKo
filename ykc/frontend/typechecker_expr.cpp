@@ -4935,10 +4935,6 @@ std::unique_ptr<HirExpr> TypeChecker::checkFuncRefExpr(const AstExpr& expr, Type
             diagError(m_currentFile, expr.loc, "type 'NativeHandle' has no accessible constructor");
             return errOut();
         }
-        if ((name == "NativeCallback" || name == "std.ffi.NativeCallback") && (currentFileScope() == nullptr || currentFileScope()->moduleName != "std")) {
-            diagError(m_currentFile, expr.loc, "type 'NativeCallback' has no accessible constructor");
-            return errOut();
-        }
         if (name == "print" || name == "println" || name == "InlineArray" || name == "inlineArrayOf" || name == "Array" || name == "arrayOf" || name == "emptyArray" || name == "Char") {
             diagError(m_currentFile, expr.loc, "cannot create function reference to built-in '" + name + "'");
             return errOut();
@@ -4947,6 +4943,10 @@ std::unique_ptr<HirExpr> TypeChecker::checkFuncRefExpr(const AstExpr& expr, Type
         {
             TypeId ctorTid = lookupNamedType(name, m_currentFile);
             const auto* gtmpl = lookupGenericTypeTemplate(name, m_currentFile);
+            if (ctorTid == INVALID_TYPE_ID && gtmpl != nullptr && isStdFfiNativeCallbackType(*gtmpl) && (currentFileScope() == nullptr || currentFileScope()->moduleName != "std")) {
+                diagError(m_currentFile, expr.loc, "type 'NativeCallback' has no accessible constructor");
+                return errOut();
+            }
             if (ctorTid == INVALID_TYPE_ID && gtmpl != nullptr && gtmpl->astDecl != nullptr && hasFnExp) {
                 const auto& decl = *gtmpl->astDecl;
                 if (decl.kind == AstTypeDeclKind::Class || decl.kind == AstTypeDeclKind::Struct) {
