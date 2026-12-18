@@ -27,6 +27,38 @@ namespace {
 SymbolicType declared(const LogicalFunction& fn, const AstTypeName& name) {
     return {declaredResolution(fn, name), name};
 }
+
+std::shared_ptr<AstExpr> buildLogicalAstExpr(const SymbolicExpr& body, SourceLoc fallbackLoc) {
+    auto identifier = [](SourceLoc loc, const std::string& name) {
+        auto expr = std::make_unique<AstExpr>();
+        expr->kind = AstExpr::Kind::Ident;
+        expr->loc = loc;
+        expr->name = name;
+        return expr;
+    };
+    if (body.kind == AstExpr::Kind::Call) {
+        auto call = std::make_shared<AstExpr>();
+        call->kind = body.kind;
+        call->loc = body.loc;
+        call->callee = identifier(body.loc, body.name);
+        call->callTypeArgs = body.typeArgs;
+        for (size_t i = 0; i < body.operands.size(); ++i) {
+            auto& operand = body.operands[i];
+            call->callArgs.push_back({operand.loc, body.argumentNames.at(i), body.spreads.at(i), identifier(operand.loc, operand.name)});
+        }
+        return call;
+    }
+    if (body.kind == AstExpr::Kind::TypeCheck) {
+        auto check = std::make_shared<AstExpr>();
+        check->kind = AstExpr::Kind::TypeCheck;
+        check->loc = fallbackLoc;
+        check->targetType = body.typeArgs.at(0);
+        check->targetType.loc = fallbackLoc;
+        check->lhs = identifier(fallbackLoc, body.operands.at(0).name);
+        return check;
+    }
+    return nullptr;
+}
 } // namespace
 
 void TypeChecker::prepareLogical(const std::vector<ModuleFileInput>& files, LogicalProgram& program, bool contractsOnly, bool indexOnly) {
@@ -248,6 +280,7 @@ bool LogicalBuilder::replace(uint32_t id, LogicalEdit edit, const std::string& r
         body.integer = static_cast<uint32_t>(edit.value);
     }
     fn.body = std::move(body);
+    fn.body->synthesizedAst = buildLogicalAstExpr(*fn.body, decl.body ? decl.body->loc : decl.loc);
     fn.layers.clear();
     m_program.replacedBodies.erase(&decl);
     m_program.edits[&decl] = id;
@@ -258,6 +291,7 @@ bool LogicalBuilder::replace(uint32_t id, LogicalEdit edit, const std::string& r
 void LogicalBuilder::restore(uint32_t id, const SymbolicExpr& replacement) {
     auto& f = m_program.functions.at(id);
     f.body = replacement;
+    f.body->synthesizedAst = buildLogicalAstExpr(*f.body, f.declaration && f.declaration->body ? f.declaration->body->loc : f.body->loc);
     m_program.edits[f.declaration] = id;
     ++m_program.revision;
 }
@@ -291,6 +325,7 @@ bool LogicalBuilder::redirectArgument(uint32_t id, uint32_t argument, uint32_t p
     }
     operand = SymbolicExpr{operand.loc, AstExpr::Kind::Ident, replacement, param.name};
     operand.localBinding = true;
+    fn.body->synthesizedAst = buildLogicalAstExpr(*fn.body, decl.body ? decl.body->loc : decl.loc);
     m_program.edits[&decl] = id;
     ++m_program.revision;
     return true;
@@ -303,41 +338,21 @@ std::unique_ptr<HirExpr> TypeChecker::checkLogicalBody(const AstFuncDecl& decl, 
     auto& body = m_logical->functions.at(it->second).body.value();
     if (body.kind == AstExpr::Kind::IntLit)
         return HirBuilder(m_types).integer(m_types.intType(), body.integer, body.loc);
-    auto identifier = [](SourceLoc loc, const std::string& name) {
-        auto expr = std::make_unique<AstExpr>();
-        expr->kind = AstExpr::Kind::Ident;
-        expr->loc = loc;
-        expr->name = name;
-        return expr;
-    };
-    if (body.kind == AstExpr::Kind::Call) {
-        AstExpr call;
-        call.kind = body.kind;
-        call.loc = body.loc;
-        call.callee = identifier(body.loc, body.name);
-        call.callTypeArgs = body.typeArgs;
-        for (size_t i = 0; i < body.operands.size(); ++i) {
-            auto& operand = body.operands[i];
-            call.callArgs.push_back({operand.loc, body.argumentNames.at(i), body.spreads.at(i), identifier(operand.loc, operand.name)});
-        }
-        return checkCallExpr(call, expected);
-    }
-    AstExpr check;
-    check.kind = AstExpr::Kind::TypeCheck;
-    check.loc = decl.body->loc;
-    check.targetType = body.typeArgs.at(0);
-    check.targetType.loc = check.loc;
-    check.lhs = identifier(check.loc, body.operands.at(0).name);
-    return checkTypeCheckExpr(check);
+    if (body.synthesizedAst)
+        return checkExpr(*body.synthesizedAst, expected, false);
+    auto tmpAst = buildLogicalAstExpr(body, decl.body ? decl.body->loc : decl.loc);
+    return checkExpr(*tmpAst, expected, false);
 }
 
-HirModule TypeChecker::checkPasses(const std::vector<ModuleFileInput>& files, std::span<const LogicalPass> passes, const LogicalPass& restore) {
-    if (passes.empty() && !restore)
+HirModule TypeChecker::checkPasses(const std::vector<ModuleFileInput>& files, std::span<const LogicalPass> passes, const LogicalPass& restore, std::unique_ptr<TypeChecker>* outChecker, std::unique_ptr<LogicalProgram>* outProgram) {
+    if (passes.empty() && !restore && outChecker == nullptr)
         return checkFiles(files);
-    LogicalProgram program;
+    auto programPtr = std::make_unique<LogicalProgram>();
+    LogicalProgram& program = *programPtr;
     HirModule mod;
 
     auto checker = std::make_unique<TypeChecker>(m_moduleName, m_sourceFile, m_diag);
+    checker->m_sharedVerifyProbes = m_sharedVerifyProbes;
     LogicalBuilder builder(program, m_diag);
     if (restore) {
         // 先按声明身份恢复定义方的编辑，首次试检和真实实例化均不可读取旧模板。
@@ -407,6 +422,7 @@ HirModule TypeChecker::checkPasses(const std::vector<ModuleFileInput>& files, st
             // 绑定和运行时类型需求可能沿调用链传递。丢弃整个检查上下文，按需重建，避免复用任何旧实例。
             mod = HirModule{};
             checker = std::make_unique<TypeChecker>(m_moduleName, m_sourceFile, m_diag);
+            checker->m_sharedVerifyProbes = m_sharedVerifyProbes;
 
             checker->m_observing = true;
             checker->m_logical = &program;
@@ -430,6 +446,15 @@ HirModule TypeChecker::checkPasses(const std::vector<ModuleFileInput>& files, st
             return mod;
     }
     checker->finishHir(mod, nullptr);
+    if (outChecker != nullptr) {
+        if (outProgram != nullptr) {
+            *outProgram = std::move(programPtr);
+            checker->m_logical = outProgram->get();
+        } else {
+            checker->m_logical = nullptr;
+        }
+        *outChecker = std::move(checker);
+    }
     return mod;
 }
 } // namespace yk

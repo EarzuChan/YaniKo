@@ -29,6 +29,13 @@ void TypeChecker::planSharing(const std::vector<ModuleFileInput>& files, bool co
     trial->m_proof = true;
     trial->m_templatesOnly = !compare;
     trial->m_logical = m_logical;
+    trial->m_sharedVerifyProbes = m_sharedVerifyProbes;
+    trial->m_symExprCheckBindings = m_symExprCheckBindings;
+    trial->m_symWhenCondBindings = m_symWhenCondBindings;
+    trial->m_symCallArgBindings = m_symCallArgBindings;
+    trial->m_declParamNeedsWitness = m_declParamNeedsWitness;
+    trial->m_declParamForceSpecialize = m_declParamForceSpecialize;
+    trial->m_typeDeclParamNeedsRuntime = m_typeDeclParamNeedsRuntime;
     HirModule scratch;
     trial->checkDeclarations(files, scratch);
     auto bound = std::chrono::steady_clock::now();
@@ -117,6 +124,7 @@ void TypeChecker::inspectTemplates(HirModule& mod, TypeChecker& destination) {
                 instantiateGenericFunc(t, 0, args, d.loc, shared, result, params);
                 drainPendingGenericInstantiations(mod);
                 m_collectTemplate = false;
+                m_inspecting = nullptr;
             }
     };
     inspect(m_genericFuncs);
@@ -143,8 +151,10 @@ void TypeChecker::inspectTemplates(HirModule& mod, TypeChecker& destination) {
             m_diag.truncate(0);
             m_currentFile = t.sourceFile;
             m_inspecting = nullptr;
+            m_inspectingType = &d;
             m_collectTemplate = true;
             auto id = instantiateGenericType(t.name, parameters(d), d.loc, t.sourceFile);
+            m_inspectingType = nullptr;
             m_inspectingOwner = id;
             drainPendingGenericInstantiations(mod);
             if (auto it = m_structs.find(id); it != m_structs.end()) {
@@ -343,7 +353,7 @@ void TypeChecker::compareInstances(HirModule& mod, SharingPlan& plan) {
     }
     // 遍历真实 HIR 的所有权边（包括闭包适配器）。递归调用只记录引用，不沿调用栈展开。
     // 枚举扩充后必须复核新节点的语义引用边，所有权边由 hirChildren 统一遍历。
-    static_assert(static_cast<int>(HirExpr::Kind::UncheckedRefCast) == 77);
+    static_assert(static_cast<int>(HirExpr::Kind::UncheckedRefCast) == 79);
     static_assert(static_cast<int>(HirStmt::Kind::Expr) == 9);
     static_assert(static_cast<int>(HirLValueStep::Kind::RawArrayIndex) == 5);
     struct Evidence {
@@ -396,6 +406,10 @@ void TypeChecker::compareInstances(HirModule& mod, SharingPlan& plan) {
                     return true;
                 if (e.kind == K::UncheckedRefCast)
                     return true;
+                if (e.kind == K::SmartCastRef && e.checkEnumVariantOrdinal < 0 && e.object && m_types.isReference(e.object->type) && m_types.isReference(e.type))
+                    return true;
+                if (e.kind == K::NullableWrap && e.object && m_types.isReference(e.object->type) && m_types.isReference(e.type))
+                    return true;
                 if (e.kind > K::UncheckedRefCast || !m_types.isValid(e.type))
                     out.complete = false;
                 // B3-5 规定引用的基础方法可通过描述符调用同一个实现。
@@ -417,16 +431,69 @@ void TypeChecker::compareInstances(HirModule& mod, SharingPlan& plan) {
                 v.push_back(static_cast<uint64_t>(op));
                 if (m_types.isValid(e.type) && !m_types.isReference(e.type))
                     v.push_back(m_types.get(e.type).typeHash);
-                if (e.kind == K::StructConstruct || e.kind == K::Call || op == K::MethodCall || (e.kind == K::PropGetCall && !e.isVirtualProp))
+                if (e.kind == K::StructConstruct || e.kind == K::Call || op == K::MethodCall || (e.kind == K::PropGetCall && !e.isVirtualProp)) {
                     reference(e.symbolId);
+                    if ((e.kind == K::Call || op == K::MethodCall) && e.genericCall && e.symbolId < m_funcSigs.size()) {
+                        if (const auto* calleeDecl = m_funcSigs[e.symbolId].astDecl; calleeDecl && m_declParamNeedsWitness.contains(calleeDecl)) {
+                            const auto& calleeWit = m_declParamNeedsWitness.at(calleeDecl);
+                            for (size_t r = 0; r < calleeWit.size(); ++r) {
+                                if (!calleeWit[r])
+                                    continue;
+                                if (r < e.genericCall->argBindings.size() && e.genericCall->argBindings[r].callerTypeParamIndex >= 0) {
+                                    v.push_back(0x57465744ULL);
+                                    v.push_back(static_cast<uint64_t>(e.genericCall->argBindings[r].callerTypeParamIndex));
+                                    v.push_back(e.genericCall->argBindings[r].derivedNullable ? 1ULL : 0ULL);
+                                } else if (r < e.genericCall->arguments.size()) {
+                                    TypeId argT = e.genericCall->arguments[r];
+                                    TypeId baseT = m_types.unwrapNullable(argT);
+                                    v.push_back(0x57434E43ULL);
+                                    v.push_back(m_types.get(baseT).typeHash);
+                                    v.push_back(m_types.isNullable(argT) ? 1ULL : 0ULL);
+                                    v.push_back(TypeTable::computeTypeHash(m_types.nameOf(baseT)));
+                                }
+                            }
+                        }
+                    }
+                }
                 if (e.kind == K::ClassAlloc || e.kind == K::StructConstruct) {
                     if (types.contains(e.type))
                         out.deps.push_back(types.at(e.type));
                     if (m_types.isValid(e.type))
                         v.push_back(m_types.get(e.type).typeHash);
                 }
-                if (e.kind == K::TypeCheck || e.kind == K::TypeCast)
-                    v.push_back(m_types.get(e.castTargetType).typeHash);
+                if (e.kind == K::TypeCheck || e.kind == K::TypeCast) {
+                    if (e.witnessTypeParamIndex >= 0 && m_types.isReference(e.castTargetType)) {
+                        v.push_back(0x5749544EULL);
+                        v.push_back(static_cast<uint64_t>(e.witnessTypeParamIndex));
+                        v.push_back(e.witnessSiteNullable ? 1ULL : 0ULL);
+                        v.push_back(e.isSafeCast ? 1ULL : 0ULL);
+                        v.push_back(e.isNegatedCheck ? 1ULL : 0ULL);
+                    } else {
+                        v.push_back(m_types.get(e.castTargetType).typeHash);
+                        v.push_back(e.isSafeCast ? 1ULL : 0ULL);
+                        v.push_back(e.isNegatedCheck ? 1ULL : 0ULL);
+                    }
+                }
+                if (e.kind == K::When) {
+                    v.push_back(e.whenEntries.size());
+                    for (const auto& we : e.whenEntries) {
+                        v.push_back(we.isElse ? 1ULL : 0ULL);
+                        v.push_back(we.conditions.size());
+                        for (const auto& wc : we.conditions) {
+                            v.push_back(static_cast<uint64_t>(wc.kind));
+                            if (wc.kind == HirWhenCondition::Kind::IsType || wc.kind == HirWhenCondition::Kind::NotIsType) {
+                                if (wc.witnessTypeParamIndex >= 0 && m_types.isReference(wc.targetType)) {
+                                    v.push_back(0x5749544EULL);
+                                    v.push_back(static_cast<uint64_t>(wc.witnessTypeParamIndex));
+                                    v.push_back(wc.witnessSiteNullable ? 1ULL : 0ULL);
+                                } else {
+                                    v.push_back(m_types.get(wc.targetType).typeHash);
+                                    v.push_back(static_cast<uint64_t>(static_cast<uint32_t>(wc.enumVariantOrdinal)));
+                                }
+                            }
+                        }
+                    }
+                }
                 if (e.kind == K::VirtualCall || e.isVirtualProp) {
                     v.push_back(e.vcallIfaceHash);
                     v.push_back(e.vcallSlotIdx);

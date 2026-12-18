@@ -66,7 +66,24 @@ static int is_std_module_path_w(const wchar_t* p) {
     if (base == NULL) {
         return 0;
     }
-    return _wcsicmp(base, L"std.ykb") == 0 || _wcsicmp(base, L"std.ykn") == 0 || _wcsicmp(base, L"std_x64.ykn") == 0 || _wcsicmp(base, L"std_arm64.ykn") == 0;
+    return _wcsicmp(base, L"std.ykb") == 0 || _wcsicmp(base, L"std.ykn") == 0 || _wcsicmp(base, L"std_x64.ykn") == 0 || _wcsicmp(base, L"std_arm64.ykn") == 0 || _wcsicmp(base, L"std.yklib") == 0;
+}
+
+static int probe_is_yklib_file(const wchar_t* path) {
+    HANDLE hf = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (hf == INVALID_HANDLE_VALUE) {
+        return 0;
+    }
+    uint8_t hdr[8] = {0};
+    DWORD nread = 0u;
+    int is_yklib = 0;
+    if (ReadFile(hf, hdr, 8u, &nread, NULL) && nread == 8u) {
+        if (hdr[0] == (uint8_t)'Y' && hdr[1] == (uint8_t)'K' && hdr[2] == (uint8_t)'L' && hdr[3] == (uint8_t)'I' && hdr[4] == (uint8_t)'B' && hdr[5] == 0x01u && hdr[6] == 0x07u && hdr[7] == 0x21u) {
+            is_yklib = 1;
+        }
+    }
+    CloseHandle(hf);
+    return is_yklib;
 }
 
 static int probe_is_ykb_file(const wchar_t* path) {
@@ -159,8 +176,8 @@ static int run_host_main(int argc, wchar_t** argv) {
         }
     }
 
+    int prefer_ykb = probe_is_ykb_file(argv[argc - 1]);
     if (!has_explicit_std) {
-        int prefer_ykb = probe_is_ykb_file(argv[argc - 1]);
         if (!try_preload_sdk_std(space, prefer_ykb)) {
             yk_space_destroy(space);
             return YK_HOST_EXIT_USAGE;
@@ -177,7 +194,15 @@ static int run_host_main(int argc, wchar_t** argv) {
             return YK_HOST_EXIT_USAGE;
         }
         char mod_name[256] = {0};
-        YkStatus st = yk_space_load_module_file(space, utf8_path, mod_name, sizeof(mod_name));
+        YkStatus st;
+        if (probe_is_yklib_file(argv[i])) {
+            st = yk_space_load_yklib_file(space, utf8_path, !prefer_ykb, mod_name, sizeof(mod_name));
+            if (st == YK_ERR_NOT_FOUND) {
+                st = yk_space_load_module_file(space, utf8_path, mod_name, sizeof(mod_name));
+            }
+        } else {
+            st = yk_space_load_module_file(space, utf8_path, mod_name, sizeof(mod_name));
+        }
         if (st != YK_OK) {
             int code = (st == YK_ERR_PANIC) ? YK_HOST_EXIT_PANIC : YK_HOST_EXIT_USAGE;
             if (st != YK_ERR_PANIC) {

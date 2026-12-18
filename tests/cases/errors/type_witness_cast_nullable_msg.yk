@@ -1,0 +1,9 @@
+class Other
+
+fun <T> castAs(x: AnyRef?): T = x as T
+fun <T> forwardCastNullable(x: AnyRef?): T? = castAs<T?>(x)
+
+fun main() {
+    val s = forwardCastNullable<String?>(Other())
+    println(s ?: "")
+}

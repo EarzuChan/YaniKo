@@ -1,0 +1,93 @@
+interface Greeter {
+    fun greet(): String
+}
+
+class Person(val name: String) : Greeter {
+    override fun greet(): String = name
+}
+
+class Other
+
+class Holder {
+    fun <U> check(x: AnyRef?): Boolean = x is U
+    fun <U> cast(x: AnyRef?): U = x as U
+    fun <U> checkSample(x: AnyRef?, sample: U?): Boolean = x is U
+}
+
+fun <T> matches(x: AnyRef?): Boolean = x is T
+fun <T> notMatches(x: AnyRef?): Boolean = x !is T
+fun <T> castAs(x: AnyRef?): T = x as T
+fun <T> tryCastAs(x: AnyRef?): T? = x as? T
+
+fun <T> forwardNullable(x: AnyRef?): Boolean = matches<T?>(x)
+fun <T> forwardCastNullable(x: AnyRef?): T? = castAs<T?>(x)
+
+fun <T> whenKind(x: AnyRef?): Int = when (x) {
+    is T -> 1
+    else -> 0
+}
+
+fun <T> checkFinal(p: Person): Boolean = p is T
+fun <T> castList(xs: List<String>): T = xs as T
+
+fun <A, B> ping(x: AnyRef?, depth: Int): Int {
+    if (depth == 0) {
+        return if (x is A) 10 else 0
+    }
+    return (if (x is A) 100 else 0) + pong<B, A>(x, depth - 1)
+}
+
+fun <A, B> pong(x: AnyRef?, depth: Int): Int {
+    if (depth == 0) {
+        return if (x is A) 1 else 0
+    }
+    return (if (x is A) 20 else 0) + ping<B, A>(x, depth - 1)
+}
+
+fun <A, B> makeNestedTester(): (AnyRef?, AnyRef?) -> Boolean {
+    fun localCheckFirst(v: AnyRef?): Boolean = v is A
+    return { first: AnyRef?, second: AnyRef? ->
+        fun innerCheckSecond(w: AnyRef?): Boolean = w is B
+        val nested = { z: AnyRef? -> localCheckFirst(first) && innerCheckSecond(z) }
+        nested(second)
+    }
+}
+
+fun main() {
+    println(matches<String>("hello"))
+    println(matches<String>(null))
+    println(matches<String?>(null))
+    println(notMatches<String>(Other()))
+    println(forwardNullable<String>(null))
+    println(forwardNullable<String?>(null))
+    println(forwardCastNullable<String?>(null) == null)
+    println(castAs<String>("world"))
+    println(tryCastAs<String>(Other()) == null)
+    println(tryCastAs<Greeter>(Person("ada"))?.greet() ?: "none")
+    println(whenKind<Greeter>(Person("grace")))
+    println(whenKind<Greeter>(Other()))
+    println(checkFinal<Other>(Person("linus")))
+    println(checkFinal<Greeter>(Person("linus")))
+
+    val listRef: List<String> = arrayListOf("a", "b")
+    println(castList<ArrayList<String>>(listRef).size)
+
+    println(ping<String, Person>("s", 2))
+    println(ping<String, Person>(Person("p"), 2))
+
+    val fStr: (AnyRef?) -> String = ::castAs
+    println(fStr("ref"))
+    val fNullStr: (AnyRef?) -> String? = ::castAs
+    println(fNullStr(null) == null)
+    val mUnbound: (Holder, AnyRef?) -> String = Holder::cast
+    println(mUnbound(Holder(), "ok"))
+    val mUnboundCheck: (Holder, AnyRef?, String?) -> Boolean = Holder::checkSample
+    println(mUnboundCheck(Holder(), "ok", null))
+    val h = Holder()
+    val mBound: (AnyRef?) -> String? = h::cast
+    println(mBound("bnd") ?: "")
+
+    val pred = makeNestedTester<Person, String>()
+    println(pred(Person("x"), "y"))
+    println(pred("y", Person("x")))
+}

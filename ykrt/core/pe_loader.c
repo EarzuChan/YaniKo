@@ -228,6 +228,9 @@ static void fill_runtime_api(YkRuntimeApi* api, uint32_t slot_id) {
     api->is_instance = yk_is_instance;
     api->check_cast = yk_check_cast;
     api->check_cast_nullable = yk_check_cast_nullable;
+    api->is_instance_witness = yk_is_instance_witness;
+    api->check_cast_witness = yk_check_cast_witness;
+    api->try_cast_witness = yk_try_cast_witness;
     api->itable_lookup = yk_itable_lookup;
     api->vcall = yk_vcall;
     api->any_to_string = yk_any_to_string;
@@ -253,6 +256,10 @@ static void fill_runtime_api(YkRuntimeApi* api, uint32_t slot_id) {
     api->frame_push = yk_frame_push;
     api->frame_pop = yk_frame_pop;
     api->check_stack_margin = yk_check_stack_margin;
+    api->space_global_begin_init = yk_space_global_begin_init;
+    api->space_global_finish_init = yk_space_global_finish_init;
+    api->space_global_check_ready = yk_space_global_check_ready;
+    api->callback_alloc = yk_callback_alloc;
 }
 
 /* ---- 进程级槽位管理（解除 256 上限，随引用归零回收槽位） ---- */
@@ -708,6 +715,22 @@ static int validate_module_desc(YkSpace* space, const YkModuleDesc* desc) {
         ykrt_space_set_error(space, "invalid module descriptor: empty module name");
         return 0;
     }
+    if (desc->native_count > 0u && desc->natives == NULL) {
+        ykrt_space_set_error(space, "invalid module descriptor: missing native requirement table");
+        return 0;
+    }
+    if (desc->host_type_count > 0u && desc->host_types == NULL) {
+        ykrt_space_set_error(space, "invalid module descriptor: missing host type contract table");
+        return 0;
+    }
+    if (desc->global_slot_count > 0u && desc->global_slots == NULL) {
+        ykrt_space_set_error(space, "invalid module descriptor: missing global slot table");
+        return 0;
+    }
+    if (desc->value_array_desc_count > 0u && desc->value_array_descs == NULL) {
+        ykrt_space_set_error(space, "invalid module descriptor: missing value array descriptor table");
+        return 0;
+    }
     if (desc->external_count > 0u) {
         if (desc->externals == NULL) {
             ykrt_space_set_error(space, "invalid module descriptor: missing external import table");
@@ -754,11 +777,12 @@ YkStatus ykrt_image_acquire_from_memory(YkSpace* space, const uint8_t* data, siz
     uint8_t hash[32];
     sha256_compute(data, size, hash);
 
-    /* 先查进程级内存映像缓存（同内容字节只映射一次） */
+    /* 先查进程级内存映像缓存（同内容字节跨空间共享；若本空间已在该槽位持有退役失败映像则单独分配新槽位以隔离已逃逸旧对象） */
     AcquireSRWLockExclusive(&g_image_lock);
     for (uint32_t i = 0u; i < g_image_cap; ++i) {
         YkLoadedImage* existing = g_images[i];
-        if (existing != NULL && existing->active && !existing->is_file && existing->raw_size == size && memcmp(existing->sha256, hash, 32u) == 0) {
+        if (existing != NULL && existing->active && !existing->is_file && existing->raw_size == size && memcmp(existing->sha256, hash, 32u) == 0 &&
+            !(existing->slot_id < space->module_cap && space->modules[existing->slot_id].image != NULL)) {
             ++existing->ref_count;
             ReleaseSRWLockExclusive(&g_image_lock);
             *out_image = existing;
@@ -876,10 +900,11 @@ YkStatus ykrt_image_acquire_from_memory(YkSpace* space, const uint8_t* data, siz
     img->raw_size = size;
 
     AcquireSRWLockExclusive(&g_image_lock);
-    /* 双重检查：若并发线程已装入同内容映像则复用之并释放重复映射 */
+    /* 双重检查：若并发线程已装入同内容映像且本空间未占用该槽位则复用之并释放重复映射 */
     for (uint32_t i = 0u; i < g_image_cap; ++i) {
         YkLoadedImage* existing = g_images[i];
-        if (existing != NULL && existing->active && !existing->is_file && existing->raw_size == size && memcmp(existing->sha256, hash, 32u) == 0) {
+        if (existing != NULL && existing->active && !existing->is_file && existing->raw_size == size && memcmp(existing->sha256, hash, 32u) == 0 &&
+            !(existing->slot_id < space->module_cap && space->modules[existing->slot_id].image != NULL)) {
             ++existing->ref_count;
             ReleaseSRWLockExclusive(&g_image_lock);
             destroy_image_backing(img);

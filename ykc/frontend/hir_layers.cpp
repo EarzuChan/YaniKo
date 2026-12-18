@@ -62,6 +62,8 @@ void shiftSlots(HirFunction& fn, uint32_t first) {
     };
     for (auto& p : fn.params)
         shift(p.id);
+    for (auto& ws : fn.witnessSlots)
+        shift(ws.physicalParamIndex);
     ++fn.localCount;
     for (auto* flags : {&fn.paramIsNoinline, &fn.paramIsCrossinline}) {
         flags->resize(fn.params.size());
@@ -164,7 +166,10 @@ template <class T> void supply(T& node, CallGraph& graph, const Binding* caller)
     if constexpr (std::is_same_v<T, HirExpr>) {
         if (node.kind == E::ClosureCreate && node.closureFunc && node.closureFunc->body) {
             auto& fn = *node.closureFunc;
-            auto* context = fn.isFunctionReference ? graph.target(*fn.body) : nullptr;
+            const HirExpr* frefBody = fn.body.get();
+            while (frefBody && (frefBody->kind == E::UncheckedRefCast || frefBody->kind == E::NullableWrap))
+                frefBody = frefBody->operand ? frefBody->operand.get() : frefBody->object.get();
+            auto* context = (fn.isFunctionReference && frefBody) ? graph.target(*frefBody) : nullptr;
             if (!context && caller && caller->context.propagate) {
                 walkHir(*fn.body, [&]<class N>(const N& n) {
                     if constexpr (std::is_same_v<N, HirExpr>) {

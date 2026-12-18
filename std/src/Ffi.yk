@@ -48,6 +48,18 @@ internal fun _ffiReadBytes(src: NInt, dst: RawArray<UByte>, dstOffset: Int, byte
 @PublishedApi
 internal fun _ffiWriteBytes(dst: NInt, src: RawArray<UByte>, srcOffset: Int, byteCount: Int)
 
+@Native("yk.ffi.cb_address")
+@PublishedApi
+internal fun _ffiCallbackAddress(handle: AnyRef): NInt
+
+@Native("yk.ffi.cb_is_closed")
+@PublishedApi
+internal fun _ffiCallbackIsClosed(handle: AnyRef): Boolean
+
+@Native("yk.ffi.cb_close")
+@PublishedApi
+internal fun _ffiCallbackClose(handle: AnyRef)
+
 // 仅文件内部使用的链表节点，避免 MemScope 在未启用 std.ffi 的用户模块中引入 ArrayList 泛型实例化
 private class _FfiPinNode(val ref: AnyRef, val next: _FfiPinNode?)
 
@@ -196,4 +208,40 @@ public fun writeBytes(dst: NInt, src: MutableSlice<UByte>) {
 // 将字节数组内容按长度拷贝到原生目标地址
 public fun writeBytes(dst: NInt, src: Array<UByte>) {
     _ffiWriteBytes(dst, rawAsRawArray(src), 0, src.size)
+}
+
+// 原生回调静态池分配错误码
+public enum CallbackError {
+    PoolExhausted,
+}
+
+// 原生函数指针回调句柄：单向强引用闭包并与静态短桩槽保持非拥有关联
+public class NativeCallback<F> : AutoCloseable {
+    private val _handle: AnyRef
+
+    @PublishedApi
+    internal constructor(handle: AnyRef) {
+        _handle = handle
+    }
+
+    public val address: NInt
+        get() = _ffiCallbackAddress(_handle)
+
+    public val isClosed: Boolean
+        get() = _ffiCallbackIsClosed(_handle)
+
+    public override fun close() {
+        _ffiCallbackClose(_handle)
+    }
+}
+
+// 将外部兼容函数值包装为原生回调句柄（512 槽耗尽或未开启 @External 时直接 panic）
+public fun <F> nativeCallback(fn: F): NativeCallback<F> {
+    return NativeCallback<F>(rawNativeCallbackAlloc<F>(fn, false))
+}
+
+// 尝试将外部兼容函数值包装为原生回调句柄（槽耗尽返回 Err(CallbackError.PoolExhausted)，未开启 @External 仍直接 panic）
+public fun <F> tryNativeCallback(fn: F): Result<NativeCallback<F>, CallbackError> {
+    val h = rawNativeCallbackAlloc<F>(fn, true) ?: return Result.Err(CallbackError.PoolExhausted)
+    return Result.Ok(NativeCallback<F>(h))
 }

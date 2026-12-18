@@ -1,5 +1,6 @@
 #include "common/manifest.hpp"
 #include "test_framework.hpp"
+#include "yaniko/bind.hpp"
 #include "yaniko/compiler.h"
 #include "yaniko/runtime.h"
 
@@ -825,7 +826,7 @@ fun main(): Int {
             yk_space_register_std_natives(sp);
             yk_space_set_external_enabled(sp, 1);
             YK_ASSERT_EQ(yk_space_add_external_search_dir(sp, extDllDir.string().c_str()), YK_OK);
-            YK_ASSERT_EQ(yk_space_register_native(sp, "test_cross_nat", testCrossNativeAdd), YK_OK);
+            YK_ASSERT_EQ(yk::bind_raw_native(sp, "test_cross_nat", testCrossNativeAdd, {"Int", "Int"}, "Int"), YK_OK);
             YK_ASSERT_EQ(yk_space_load_module_file(sp, libAot ? YK_STD_YKN_PATH : YK_STD_YKB_PATH, nullptr, 0u), YK_OK);
             YK_ASSERT_EQ(yk_space_load_module_file(sp, (libAot ? (fYkn / "ffi_lib.ykn") : (fYkb / "ffi_lib.ykb")).string().c_str(), nullptr, 0u), YK_OK);
             YK_ASSERT_EQ(yk_space_load_module_file(sp, (appAot ? (fYkn / "ffi_app.ykn") : (fYkb / "ffi_app.ykb")).string().c_str(), nullptr, 0u), YK_OK);
@@ -869,7 +870,7 @@ public fun crossNative(a: Int, b: Int): Int
             yk_space_register_std_natives(sp);
             yk_space_set_external_enabled(sp, 1);
             YK_ASSERT_EQ(yk_space_add_external_search_dir(sp, extDllDir.string().c_str()), YK_OK);
-            YK_ASSERT_EQ(yk_space_register_native(sp, "test_cross_nat", testCrossNativeAdd), YK_OK);
+            YK_ASSERT_EQ(yk::bind_raw_native(sp, "test_cross_nat", testCrossNativeAdd, {"Int", "Int"}, "Int"), YK_OK);
             YK_ASSERT_EQ(yk_space_load_module_file(sp, YK_STD_YKB_PATH, nullptr, 0u), YK_OK);
             YK_ASSERT_EQ(yk_space_load_module(sp, ffiMutated.data(), ffiMutated.size(), nullptr, 0u), YK_OK);
             YK_ASSERT_TRUE(yk_space_load_module_file(sp, (fYkb / "ffi_app.ykb").string().c_str(), nullptr, 0u) != YK_OK);

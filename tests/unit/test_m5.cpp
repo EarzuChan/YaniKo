@@ -125,7 +125,7 @@ fun main(): Int = outer("s") + outer(Item()) + route(1, 3) + route(2L, 4L)
     auto ast = parser.parseModule();
     TypeChecker checker("probe", "Probe.yk", diag);
     unsigned visited = 0;
-    auto check = [&](const HirModule& mod, bool specialized) {
+    auto check = [&](const HirModule& mod, bool witnessDemanded) {
         unsigned outer = 0, route = 0, probe = 0;
         for (auto& fn : mod.functions) {
             if (fn.templateId == INVALID_LIR_ID)
@@ -133,13 +133,16 @@ fun main(): Int = outer("s") + outer(Item()) + route(1, 3) + route(2L, 4L)
             auto& name = mod.templates.at(fn.templateId).name;
             if (name == "probe") {
                 ++probe;
-                YK_ASSERT_TRUE(fn.body->kind == (specialized ? HirExpr::Kind::TypeCheck : HirExpr::Kind::BoolLit));
+                YK_ASSERT_TRUE(fn.body->kind == (witnessDemanded ? HirExpr::Kind::TypeCheck : HirExpr::Kind::BoolLit));
+                YK_ASSERT_EQ(fn.canonicalArguments.at(0), mod.types.anyRefType());
+                YK_ASSERT_EQ(fn.witnessSlots.size(), witnessDemanded ? 1u : 0u);
             }
             if (name == "outer" || name == "route") {
                 auto key = fn.canonicalArguments.at(0);
                 if (name == "outer") {
                     ++outer;
-                    YK_ASSERT_EQ(key != mod.types.anyRefType(), specialized || key == mod.types.stringType());
+                    YK_ASSERT_TRUE(key == mod.types.anyRefType() || key == mod.types.stringType());
+                    YK_ASSERT_EQ(fn.witnessSlots.size(), (witnessDemanded && key == mod.types.anyRefType()) ? 1u : 0u);
                 } else {
                     ++route;
                     YK_ASSERT_FALSE(mod.types.isReference(key));
@@ -159,7 +162,7 @@ fun main(): Int = outer("s") + outer(Item()) + route(1, 3) + route(2L, 4L)
             }
         }
         YK_ASSERT_EQ(outer, 2u);
-        YK_ASSERT_EQ(probe, specialized ? 2u : 1u);
+        YK_ASSERT_EQ(probe, 1u);
         YK_ASSERT_EQ(route, 2u);
     };
     LogicalPass first = [&](const LogicalProgram& program, const HirModule& mod, LogicalBuilder& builder) {
@@ -264,11 +267,12 @@ public class Holder {
         if (fn.templateId == INVALID_LIR_ID)
             continue;
         auto& name = lib.templates.at(fn.templateId).name;
-        YK_ASSERT_TRUE(name == "identity" || name == "echo");
+        YK_ASSERT_TRUE(name == "identity" || name == "matches" || name == "echo");
+        YK_ASSERT_EQ(fn.witnessSlots.size(), name == "matches" ? 1u : 0u);
         YK_ASSERT_TRUE(fn.isExported && fn.body && !fn.exportSymbolKey.empty());
         YK_ASSERT_TRUE(exports.emplace(fn.exportSymbolKey, fn.sigHash).second);
     }
-    YK_ASSERT_EQ(exports.size(), 2u);
+    YK_ASSERT_EQ(exports.size(), 3u);
     auto use = [&](const std::string& source) {
         Lexer lex(source, diag);
         Parser p(lex.tokenize(), diag);
@@ -297,8 +301,8 @@ fun main(): Int {
             ++local;
         }
     }
-    YK_ASSERT_EQ(imports, 2u);
-    YK_ASSERT_EQ(local, 3u);
+    YK_ASSERT_EQ(imports, 3u);
+    YK_ASSERT_EQ(local, 2u);
     use("import liba.dormant\nfun main(): Int = dormant(\"a\")");
     YK_ASSERT_TRUE(diag.hasErrors());
     YK_ASSERT_CONTAINS(diag.items().front().message, "unresolved function 'missing'");

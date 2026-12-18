@@ -1,4 +1,4 @@
-data struct Point(var x: Int, var y: Int)
+public data struct Point(public var x: Int, public var y: Int)
 
 @Native("host.add_i32")
 fun hostAdd(a: Int, b: Int): Int
@@ -17,32 +17,32 @@ fun hostReenterAndPanic(): Int
 
 var counter = 10
 
-fun stepCounter(delta: Int): Int {
+public fun stepCounter(delta: Int): Int {
     counter += delta
     return counter
 }
 
-fun computeNative(a: Int, b: Int): Int = hostAdd(a, b) + 1
+public fun computeNative(a: Int, b: Int): Int = hostAdd(a, b) + 1
 
-fun transformPoint(x: Int, y: Int, scale: Int): Point = hostFlipPoint(Point(x, y), scale)
+public fun transformPoint(x: Int, y: Int, scale: Int): Point = hostFlipPoint(Point(x, y), scale)
 
-fun roundtripText(name: String, count: Int): String = hostGreet(name, count)
+public fun roundtripText(name: String, count: Int): String = hostGreet(name, count)
 
 fun boomHelper(d: Int): Int = 42 / d
 
-fun triggerPanic(): Int = boomHelper(0)
+public fun triggerPanic(): Int = boomHelper(0)
 
-fun triggerNativeAbort() {
+public fun triggerNativeAbort() {
     hostCallNativePanic()
 }
 
-fun triggerReenterPanic(): Int = hostReenterAndPanic()
+public fun triggerReenterPanic(): Int = hostReenterAndPanic()
 
-fun triggerUserPanic(): Int {
+public fun triggerUserPanic(): Int {
     panic("user panic primitive")
 }
 
-fun deepDown(n: Int): Int = if (n == 0) 0 else deepDown(n - 1) + 1
+public fun deepDown(n: Int): Int = if (n == 0) 0 else deepDown(n - 1) + 1
 
 struct StrBox(var text: String) {
     mutating fun appendAndDiscard(suffix: String, count: Int) {
@@ -58,13 +58,13 @@ struct StrBox(var text: String) {
     }
 }
 
-fun churnStringsWithMutating(iters: Int): String {
+public fun churnStringsWithMutating(iters: Int): String {
     var box = StrBox("seed")
     box.appendAndDiscard("!", iters)
     return box.text
 }
 
-fun largeFrameDown(n: Int): Long {
+public fun largeFrameDown(n: Int): Long {
     val big = InlineArray<Long, 5000> { i -> i.toLong() }
     if (n <= 0) {
         return big[3]
@@ -80,7 +80,7 @@ object SpaceCounter {
     }
 }
 
-fun bumpSpaceCounter(): Int = SpaceCounter.inc()
+public fun bumpSpaceCounter(): Int = SpaceCounter.inc()
 
 fun failInitHelper(): Int = boomHelper(0)
 
@@ -92,9 +92,9 @@ object HealthyObj {
     val msg: String = "healthy"
 }
 
-fun accessFailOnce(): Int = FailOnce.value
+public fun accessFailOnce(): Int = FailOnce.value
 
-fun accessHealthyObj(): String = HealthyObj.msg
+public fun accessHealthyObj(): String = HealthyObj.msg
 
 class CycleNode(val label: String) {
     var next: CycleNode
@@ -103,7 +103,7 @@ class CycleNode(val label: String) {
     }
 }
 
-fun churnCycleNodes(iters: Int): Int {
+public fun churnCycleNodes(iters: Int): Int {
     var i = 0
     var totalLen = 0
     while (i < iters) {
@@ -119,13 +119,13 @@ fun churnCycleNodes(iters: Int): Int {
     return totalLen
 }
 
-enum HostColor {
+public enum HostColor {
     Red,
     Green,
     Blue
 }
 
-class HostNode(val id: Int, val name: String)
+public class HostNode(public val id: Int, public val name: String)
 
 @Native("host.opt_str_echo")
 fun hostOptStrEcho(s: String?, color: HostColor): String?
@@ -133,7 +133,7 @@ fun hostOptStrEcho(s: String?, color: HostColor): String?
 @Native("host.node_opt")
 fun hostInspectNode(node: HostNode?, returnNil: Boolean): HostNode?
 
-fun testPhase3HostBridge(mode: Int): String {
+public fun testPhase3HostBridge(mode: Int): String {
     val asNil = (mode == 1)
     val c = when (mode) {
         0 -> HostColor.Green
@@ -157,7 +157,7 @@ fun interface AotSamOp {
     fun run(v: Int): Int
 }
 
-fun makeAotClosure(seed: Int, inner: (Int) -> Int): (Int) -> Int {
+public fun makeAotClosure(seed: Int, inner: (Int) -> Int): (Int) -> Int {
     var acc = seed
     return { delta ->
         val tag = "a_${delta}"
@@ -167,7 +167,7 @@ fun makeAotClosure(seed: Int, inner: (Int) -> Int): (Int) -> Int {
     }
 }
 
-fun driveClosureChurn(cb: (Int) -> Int, iters: Int): Int {
+public fun driveClosureChurn(cb: (Int) -> Int, iters: Int): Int {
     var total = 0
     var i = 0
     while (i < iters) {
@@ -184,7 +184,7 @@ fun driveSamLoop(x: Int): Int {
     return sam.run(x)
 }
 
-fun testPhase4NativeClosureBridge(): Int {
+public fun testPhase4NativeClosureBridge(): Int {
     var sum = 10
     val good: (Int) -> Int = { v ->
         sum += v
@@ -228,14 +228,14 @@ class AotReenterAny(val cb: (Int) -> Int, val tag: String) {
     }
 }
 
-fun makeAotWorker(bias: Int, label: String): PeerWorker = AotPeerImpl(bias, label)
-fun callViaInterface(w: PeerWorker, cb: (Int) -> Int, x: Int): Int = w.work(cb, x) + w.label.length
-fun makeAotSam(k: Int): SamCompute = SamCompute { it * k + 3 }
-fun callViaSam(s: SamCompute, x: Int): Int = s.calc(x)
-fun inspectAnyPair(a: AnyRef, b: AnyRef): String = "${a.toString()}|${a.hashCode()}|${a == b}"
-fun makeAotReenterAny(cb: (Int) -> Int, tag: String): AnyRef = AotReenterAny(cb, tag)
+public fun makeAotWorker(bias: Int, label: String): PeerWorker = AotPeerImpl(bias, label)
+public fun callViaInterface(w: PeerWorker, cb: (Int) -> Int, x: Int): Int = w.work(cb, x) + w.label.length
+public fun makeAotSam(k: Int): SamCompute = SamCompute { it * k + 3 }
+public fun callViaSam(s: SamCompute, x: Int): Int = s.calc(x)
+public fun inspectAnyPair(a: AnyRef, b: AnyRef): String = "${a.toString()}|${a.hashCode()}|${a == b}"
+public fun makeAotReenterAny(cb: (Int) -> Int, tag: String): AnyRef = AotReenterAny(cb, tag)
 
-fun makeMutuallyCapturingCycle(seed: Int): () -> Int {
+public fun makeMutuallyCapturingCycle(seed: Int): () -> Int {
     var f: (Int) -> Int = { it }
     var g: (Int) -> Int = { it }
     val tag = "cyc_${seed}"
@@ -245,7 +245,7 @@ fun makeMutuallyCapturingCycle(seed: Int): () -> Int {
     return entry
 }
 
-fun churnMutuallyCapturingCycle(iters: Int): Int {
+public fun churnMutuallyCapturingCycle(iters: Int): Int {
     var sum = 0
     var i = 0
     while (i < iters) {
@@ -257,7 +257,7 @@ fun churnMutuallyCapturingCycle(iters: Int): Int {
 }
 
 @Align(64)
-struct AlignedVec64(val x: Int, val y: Int)
+public struct AlignedVec64(public val x: Int, public val y: Int)
 
 class AlignedHolder64(val v: AlignedVec64)
 
@@ -270,7 +270,7 @@ fun hostCheckAlign64Arg(v: AlignedVec64): Boolean
 @Native("host.throw_cpp_ex")
 fun hostThrowCppException(): Int
 
-fun verifyAlign64Objects(): Boolean {
+public fun verifyAlign64Objects(): Boolean {
     val holder = AlignedHolder64(AlignedVec64(11, 22))
     var capVec = AlignedVec64(33, 44)
     val mutFn: () -> Int = {
@@ -281,4 +281,4 @@ fun verifyAlign64Objects(): Boolean {
     return hostCheckAlign64(holder) && hostCheckAlign64Arg(holder.v) && vecFn(holder.v) && holder.v.x == 11 && mutFn() == 79
 }
 
-fun triggerCppExceptionFromNative(): Int = hostThrowCppException()
+public fun triggerCppExceptionFromNative(): Int = hostThrowCppException()

@@ -40,6 +40,8 @@ struct HirTimings {
 };
 
 class TypeChecker {
+    friend struct YklibInterfaceExtractor;
+
 public:
     TypeChecker(std::string moduleName, std::string sourceFile, DiagnosticEngine& diag);
 
@@ -47,7 +49,23 @@ public:
     // 仅在本次检查的输入 AST 仍存活时重算。
     void finalizeModuleContractsAndImports(HirModule& mod);
     HirModule checkFiles(const std::vector<ModuleFileInput>& files, const TemplateTransform& transform = {}, HirTimings* timings = nullptr);
-    HirModule checkPasses(const std::vector<ModuleFileInput>& files, std::span<const LogicalPass> passes, const LogicalPass& restore = {});
+    HirModule checkPasses(const std::vector<ModuleFileInput>& files, std::span<const LogicalPass> passes, const LogicalPass& restore = {}, std::unique_ptr<TypeChecker>* outChecker = nullptr,
+                          std::unique_ptr<LogicalProgram>* outProgram = nullptr);
+
+    struct SharedGenericVerifyProbe {
+        std::string moduleName;
+        std::string templateKey;
+        std::string exportSymbolKey;
+        std::vector<std::string> logicalTypeArgs;
+        uint64_t expectedSigHash = 0;
+        std::string targetFile;
+        uint32_t targetOffset = 0;
+        std::string targetName;
+        bool isTypeTemplate = false;
+    };
+    void setSharedGenericVerifyProbes(std::vector<SharedGenericVerifyProbe> probes) {
+        m_sharedVerifyProbes = std::move(probes);
+    }
 
 private:
     struct LocalBinding {
@@ -122,16 +140,21 @@ private:
         const AstGlobalVarDecl* astDecl = nullptr;
         std::string sourceFile;
         bool isLateinit = false;
+        bool isNative = false;
+        std::string nativeName;
         AstVisibility visibility = AstVisibility::Internal;
         bool isPublishedApi = false;
         TypeId type = INVALID_TYPE_ID;
         bool initialized = false;
         bool checking = false;
+        bool checked = false;
         SourceLoc loc;
         bool isDelegated = false;
         TypeId delegateType = INVALID_TYPE_ID;
         uint32_t getterFuncId = INVALID_LIR_ID;
         uint32_t setterFuncId = INVALID_LIR_ID;
+        uint32_t hostGetterFuncId = INVALID_LIR_ID;
+        uint32_t hostSetterFuncId = INVALID_LIR_ID;
         bool setterIsMutating = false;
         std::string ownerModule;
         std::string ownerNamespace;
@@ -306,6 +329,8 @@ private:
         bool hasCustomSetter = false;
         uint32_t getterFuncId = INVALID_LIR_ID;
         uint32_t setterFuncId = INVALID_LIR_ID;
+        uint32_t hostGetterFuncId = INVALID_LIR_ID;
+        uint32_t hostSetterFuncId = INVALID_LIR_ID;
         const AstStructFieldDecl* astField = nullptr;
         TypeId declaringInterface = INVALID_TYPE_ID;
         uint32_t slotIdxGet = 0;
@@ -335,6 +360,8 @@ private:
         TypeId propType = INVALID_TYPE_ID;
         uint32_t getterFuncId = INVALID_LIR_ID;
         uint32_t setterFuncId = INVALID_LIR_ID;
+        uint32_t hostGetterFuncId = INVALID_LIR_ID;
+        uint32_t hostSetterFuncId = INVALID_LIR_ID;
         const AstGlobalVarDecl* astGlobal = nullptr;
         const AstStructFieldDecl* astField = nullptr;
         std::string ownerModule;
@@ -350,6 +377,7 @@ private:
         bool isExtension = false;
         TypeId ownerStructType = INVALID_TYPE_ID;
         std::vector<bool> paramNeedsRuntimeType;
+        std::vector<bool> paramNeedsWitness;
         bool isPublishedApi = false;
         std::string ownerModule;
         std::string ownerNamespace;
@@ -544,6 +572,7 @@ private:
         bool resolving = false;
         bool resolved = false;
         TypeId companionTypeId = INVALID_TYPE_ID;
+        TypeId outerTypeId = INVALID_TYPE_ID;
         std::vector<TypeId> directSupers;
         std::vector<TypeId> allSupers;
         std::vector<InterfaceMethodSig> abstractMethods;
@@ -553,6 +582,7 @@ private:
         std::unordered_map<std::string, TypeId> nestedTypes;
         std::vector<TypeId> sealedImplementors;
         bool hasOpenSubInterface = false;
+        bool hasHiddenSealedSubtype = false;
         std::vector<TypeId> directSubInterfaces;
         std::vector<TypeId> directImplementors;
         std::vector<TypeId> transitiveSealedImplementors;
@@ -694,6 +724,8 @@ private:
         std::string privateDepContext;
         bool allowingInlineParamForward = false;
         std::unordered_map<uint32_t, std::vector<TypeId>> paramInterfaceBounds;
+        std::unordered_map<std::string, uint32_t> currentFuncTypeParams;
+        const AstFuncDecl* currentFuncAstDecl = nullptr;
         std::vector<ActiveLocalFuncCtx> activeLocalFuncs;
         std::vector<ActiveLocalTypeCtx> activeLocalTypes;
         std::vector<ActiveLambdaCtx> activeLambdas;
@@ -723,6 +755,9 @@ private:
     bool isExternalCompatibleValueType(TypeId tid, bool allowInlineArray) const;
     bool isStdFfiMemScopeType(TypeId tid) const;
     bool checkMemScopePinArgType(TypeId elemOrValType, const std::string& methodName, const SourceLoc& loc);
+    bool isStdFfiNativeCallbackType(const GenericTypeTemplate& tmpl) const;
+    bool isStdFfiNativeCallbackFunc(const GenericFuncTemplate& tmpl) const;
+    bool checkNativeCallbackFuncType(TypeId fnTid, const std::string& apiName, const SourceLoc& loc, const std::string& file);
     void checkMemberOrCtorVisibility(const StructMeta& meta, const FuncSig& sig, const std::string& label, const SourceLoc& loc);
     bool evalConstExpr(const AstExpr& expr, TypeId expectedType, ConstVal& out, const std::string& file);
     bool checkNoStructCycles();
@@ -743,6 +778,12 @@ private:
     TypeId resolveTypeAlias(const std::string& name, const SourceLoc& useLoc, const std::string& file);
     TypeId resolveGenericTypeAlias(const std::string& name, const std::vector<AstTypeName>& rawTypeArgs, const SourceLoc& useLoc, const std::string& file);
     void analyzeGenericRuntimeTypeUsage();
+    void analyzeBoundGenericRuntimeDemands(const std::vector<ModuleFileInput>& files);
+    void materializeTypeWitnesses(HirModule& mod);
+    HirGenericArgBinding classifySymbolicType(TypeId tid) const;
+    HirGenericArgBinding classifyCurrentFuncTypeName(const AstTypeName& tn) const;
+    std::vector<HirGenericArgBinding> buildCallArgBindings(const AstExpr& expr, const std::vector<TypeId>& resolvedArgs, const std::vector<AstTypeName>& explicitTypeArgs) const;
+    std::unique_ptr<HirExpr> resolveGenericTopLevelFuncRefExpr(const AstExpr& expr, const std::string& name, const std::vector<TypeId>& expParams, TypeId expRet, bool hasFnExp, TypeId expectedType);
     bool checkNotMaterializedNullableNothing(TypeId t, const SourceLoc& loc, const std::string& file, const char* context);
     bool checkTypeParamConstraints(const std::vector<AstTypeParam>& tps, const std::vector<AstWhereConstraint>& wheres, const std::vector<TypeId>& args, const SourceLoc& loc, const std::string& file);
     TypeId resolveSharedRefTypeParamBinding(const std::string& tpName, const std::vector<AstTypeParam>& tps, const std::vector<AstWhereConstraint>& wheres, const std::string& file);
@@ -787,6 +828,7 @@ private:
     void resolveDelegatedMemberProperties(HirModule& mod);
     void checkInterfaceDefaults(HirModule& mod);
     bool resolvePropertyDelegate(TypeId delegateType, bool isVal, TypeId expectedPropType, SourceLoc loc, const std::string& file, uint32_t& outGetFn, uint32_t& outSetFn, bool& outSetMutating, TypeId& outPropType);
+    void ensureGlobalTypeResolved(const GlobalInfo* gb, const SourceLoc& useLoc);
     void checkGlobal(const AstGlobalVarDecl& astGlobal, uint32_t globalId, const std::string& file, HirModule& mod);
     void checkFunction(uint32_t funcId, HirModule& mod);
     void checkTypePrimaryCtor(StructMeta& meta, HirModule& mod);
@@ -806,11 +848,26 @@ private:
     };
     std::unordered_map<const AstExpr*, TemplateFact> m_templateFacts;
     std::unordered_map<TypeId, std::string> m_parameters;
+    bool m_analyzingDemands = false;
+    bool m_collectDemandBindings = false;
+    const AstFuncDecl* m_demandInspecting = nullptr;
+    TypeId m_demandInspectingOwner = INVALID_TYPE_ID;
+    std::unordered_map<TypeId, uint32_t> m_demandFuncParamIndex;
+    std::unordered_map<TypeId, uint32_t> m_demandOwnerParamIndex;
+    std::unordered_map<const AstExpr*, HirGenericArgBinding> m_symExprCheckBindings;
+    std::unordered_map<const AstWhenCondition*, HirGenericArgBinding> m_symWhenCondBindings;
+    std::unordered_map<const AstExpr*, std::vector<HirGenericArgBinding>> m_symCallArgBindings;
+    std::unordered_map<const AstFuncDecl*, std::vector<bool>> m_declParamNeedsWitness;
+    std::unordered_map<const AstFuncDecl*, std::vector<bool>> m_declParamForceSpecialize;
+    std::unordered_map<const AstTypeDecl*, std::vector<bool>> m_typeDeclParamNeedsRuntime;
+    std::unordered_map<std::string, HirEmbeddedBodyDep> m_recordedConstDeps;
     TypeId m_inspectingOwner = INVALID_TYPE_ID;
     const AstFuncDecl* m_inspecting = nullptr;
+    const AstTypeDecl* m_inspectingType = nullptr;
     bool m_collectTemplate = false;
     bool m_observing = false;
     bool m_dependent = false;
+    bool m_preMaterializingSharedType = false;
     AstTypeName symbolicArgument(TypeId type) const;
     bool dependsOnParameter(TypeId type) const;
     void inspectTemplates(HirModule& mod, TypeChecker& destination);
@@ -917,6 +974,7 @@ private:
     const GlobalInfo* lookupGlobal(const std::string& name) const;
     const GlobalInfo* lookupGlobalInFile(const std::string& name, const std::string& file) const;
     GlobalInfo* lookupGlobalInFileMut(const std::string& name, const std::string& file);
+    bool applyPrecomputedConst(const AstPrecomputedConst& pc, TypeId annotType, ConstVal& out);
     bool ensureGlobalConstEvaluated(GlobalInfo& gi);
     bool ensurePropConstEvaluated(StructMeta& meta, PropMeta& pm);
     std::unique_ptr<HirExpr> makeConstValExpr(const ConstVal& cv, const SourceLoc& loc) const;
@@ -941,6 +999,8 @@ private:
     void checkPrivateDepLeak(const std::string& targetOwnerModule, const std::string& symbolName, const SourceLoc& loc, const std::string& file);
     void checkTypePrivateDepLeak(TypeId tid, const SourceLoc& loc, const std::string& file);
     void checkSignatureVisibility(TypeId tid, AstVisibility declVis, bool declPublishedApi, const SourceLoc& loc, const std::string& file);
+    void checkNativeTypeVisibility(TypeId tid, const SourceLoc& loc, const std::string& file);
+    bool isPublicHostContractNominalType(TypeId tid) const;
     void checkGenericTemplatesForPrivateDepLeaks();
     std::string canonicalTypeSigString(TypeId tid) const;
     std::string computeFuncExportSymbolKey(const FuncSig& sig) const;
@@ -984,6 +1044,9 @@ private:
     void planSharing(const std::vector<ModuleFileInput>& files, bool compare = true);
     void compareInstances(HirModule& scratch, SharingPlan& plan);
     bool m_probingShared = false;
+    std::vector<SharedGenericVerifyProbe> m_sharedVerifyProbes;
+    TypeId resolveLogicalTypeSignature(const std::string& sig, const std::string& preferFile = "");
+    void runSharedGenericVerifyProbes(HirModule& mod);
     HirTimings* m_timings = nullptr;
     void checkDeclarations(const std::vector<ModuleFileInput>& files, HirModule& mod);
     void synthesizeModuleAccessors(HirModule& mod);
@@ -1003,9 +1066,19 @@ private:
     std::string interfaceDefaultKey(TypeId iface, const InterfaceMethodSig& method, size_t slot) const;
     std::string genericTypeContractKey(const AstTypeDecl& decl) const;
     // 源码调用、插件构造调用与隐藏参数的提供调用共用同一套依赖准备与契约登记
+    struct PendingSharedGenericCall {
+        uint32_t calleeFuncId = INVALID_LIR_ID;
+        TypeId sharedCanonType = INVALID_TYPE_ID;
+        std::string moduleName;
+        std::string templateKey;
+        std::vector<std::string> logicalTypeArgs;
+        const AstFuncDecl* astDecl = nullptr;
+        const AstTypeDecl* typeDecl = nullptr;
+    };
+    std::vector<PendingSharedGenericCall> m_pendingSharedGenericCalls;
     void prepareCallee(uint32_t id);
     void prepareLogicalDependencies(HirModule& mod);
-    void recordExpansionContracts(const HirModule& mod);
+    void recordExpansionContracts(HirModule& mod);
     uint64_t defaultFingerprint(const AstExpr& expr);
     uint64_t calleeFingerprint(const LogicalProgram& program, const LogicalFunction& fn);
     std::unordered_map<const AstExpr*, std::string> m_globalFacts;

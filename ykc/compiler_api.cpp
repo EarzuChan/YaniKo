@@ -3,26 +3,20 @@
 #include "backend/bytecode_emitter.hpp"
 #include "backend/c11_emitter.hpp"
 #include "common/diagnostic.hpp"
+#include "compile_result_internal.hpp"
 #include "frontend/lexer.hpp"
 #include "frontend/parser.hpp"
 #include "frontend/plugin_host.hpp"
 #include "frontend/typechecker.hpp"
 #include "lowering/lowering.hpp"
 #include "yk_std_sources.hpp"
+#ifndef YK_FAULT_TEST
+#include "yklib_archive.hpp"
+#endif
 
 #include <exception>
 #include <string>
 #include <vector>
-
-struct YkCompileResult {
-    int succeeded = 0;
-    std::vector<yk::Diagnostic> diags;
-    std::vector<YkDiagnostic> cDiags;
-    std::vector<uint8_t> outputBytes;
-    std::string moduleSymbol;
-    yk::ModulePlan plan;
-    std::vector<std::pair<std::string, std::string>> sources;
-};
 
 #ifdef YK_FAULT_TEST
 namespace yk {
@@ -163,8 +157,34 @@ static void compileModuleImpl(const YkCompileModuleOptions* options, YkCompileRe
         return;
     }
 
+    res->plan.sharedGenericCallDeps = hir.sharedGenericCallDeps;
+    res->plan.specializedGenericDeps = hir.specializedGenericDeps;
+    res->plan.embeddedBodyDeps = hir.embeddedBodyDeps;
+
     yk::Lowering lowering;
     auto lir = lowering.lower(hir);
+
+    res->contracts.moduleName = modName;
+    res->contracts.requiredDepModules = hir.requiredDepModules;
+    res->contracts.exportedTypeContracts = hir.exportedTypeContracts;
+    res->contracts.importedTypeContracts = hir.importedTypeContracts;
+    res->contracts.exportedBodyContracts = hir.exportedBodyContracts;
+    res->contracts.importedBodyContracts = hir.importedBodyContracts;
+    res->contracts.hostTypeContracts = hir.hostTypeContracts;
+    res->contracts.nativeRequirements = hir.nativeRequirements;
+    for (const auto& fn : lir.functions) {
+        if (fn.isExported && !fn.isImported) {
+            res->contracts.exportedFuncs.push_back(yk::CompiledFuncContract{modName, fn.exportSymbolKey.empty() ? fn.name : fn.exportSymbolKey, fn.sigHash});
+        }
+    }
+    for (const auto& imp : lir.imports) {
+        res->contracts.importedFuncs.push_back(yk::CompiledFuncContract{imp.moduleName, imp.symbolKey, imp.sigHash});
+    }
+    for (const auto& t : hir.templates) {
+        if (!t.dependency && t.published && !t.contractKey.empty()) {
+            res->contracts.exportedTemplates.push_back(yk::CompiledTemplateLoc{t.contractKey, t.name, t.sourceFile, t.loc.line, t.loc.column, t.loc.offset, t.typeDeclaration});
+        }
+    }
 
     if (options->mode == YK_COMPILE_BYTECODE) {
         res->outputBytes = yk::emitBytecode(lir, diag);
@@ -301,5 +321,212 @@ std::string compileWithStdToLirDump(const std::string& src, std::string* outFirs
     auto lir = lowering.lower(hir);
     return dumpLir(lir);
 }
+
+#ifndef YK_FAULT_TEST
+const ModulePlan& compileResultPlan(const YkCompileResult& result) {
+    return result.plan;
+}
+
+const CompiledContractSnapshot& compileResultContracts(const YkCompileResult& result) {
+    return result.contracts;
+}
+
+const std::vector<std::pair<std::string, std::string>>& compileResultSources(const YkCompileResult& result) {
+    return result.sources;
+}
+
+bool verifySharedGenericDeps(const std::string& consumerModule, const std::vector<std::pair<std::string, std::string>>& consumerSources, const std::vector<SharedVerifyDepInput>& visibleDeps,
+                             const std::vector<HirSharedGenericCallDep>& probesToVerify, std::string& outFailureReason) {
+    outFailureReason.clear();
+    if (probesToVerify.empty()) {
+        return true;
+    }
+
+    std::vector<TypeChecker::SharedGenericVerifyProbe> probes;
+    probes.reserve(probesToVerify.size());
+    for (const auto& dep : probesToVerify) {
+        const SharedVerifyDepInput* targetDep = nullptr;
+        for (const auto& vd : visibleDeps) {
+            if (vd.moduleName == dep.moduleName) {
+                targetDep = &vd;
+                break;
+            }
+        }
+        if (targetDep == nullptr || targetDep->compileResult == nullptr || !targetDep->compileResult->succeeded) {
+            outFailureReason = "module '" + consumerModule + "' depends on unavailable module '" + dep.moduleName + "' for shared generic '" + dep.templateKey + "'";
+            return false;
+        }
+        const auto& snap = targetDep->compileResult->contracts;
+        const CompiledTemplateLoc* matchedLoc = nullptr;
+        for (const auto& tl : snap.exportedTemplates) {
+            if (tl.contractKey == dep.templateKey) {
+                matchedLoc = &tl;
+                break;
+            }
+        }
+        bool hasBodyExport = false;
+        for (const auto& bc : snap.exportedBodyContracts) {
+            if (bc.key == dep.templateKey) {
+                hasBodyExport = true;
+                break;
+            }
+        }
+        if (matchedLoc == nullptr || !hasBodyExport) {
+            outFailureReason = "module '" + consumerModule + "' depends on shared generic template '" + dep.templateKey + "' in '" + dep.moduleName + "', which was removed or changed signature";
+            return false;
+        }
+        probes.push_back(TypeChecker::SharedGenericVerifyProbe{dep.moduleName, dep.templateKey, dep.exportSymbolKey, dep.logicalTypeArgs, dep.sigHash, matchedLoc->sourceFile, matchedLoc->offset, matchedLoc->name, matchedLoc->isType});
+    }
+
+    struct OwnedParsedFile {
+        std::string moduleName;
+        std::string filePath;
+        bool isDep = false;
+        bool isApiDep = true;
+        AstModule ast;
+    };
+    std::vector<OwnedParsedFile> parsed;
+    std::unordered_set<std::string> seenFilePaths;
+    DiagnosticEngine diag("__ykdev_probe__.yk");
+
+    auto parseFile = [&](const std::string& modName, std::string fpath, const std::string& srcText, bool isDep, bool isApiDep, bool disambiguatePath) {
+        if (fpath.empty()) {
+            fpath = modName + ".yk";
+        }
+        if (disambiguatePath && seenFilePaths.contains(fpath)) {
+            fpath = "__consumer__:" + modName + ":" + std::to_string(parsed.size()) + ":" + fpath;
+        }
+        seenFilePaths.insert(fpath);
+        DiagnosticEngine fdiag(fpath);
+        Lexer lexer(srcText, fdiag);
+        auto tokens = lexer.tokenize();
+        Parser parser(std::move(tokens), fdiag, modName == "std");
+        auto ast = parser.parseModule();
+        for (const auto& d : fdiag.items()) {
+            diag.error(d.file, SourceLoc{d.line, d.column, 0, 0}, d.message);
+        }
+        parsed.push_back(OwnedParsedFile{modName, std::move(fpath), isDep, isApiDep, std::move(ast)});
+    };
+
+    bool hasExplicitStd = false;
+    for (const auto& vd : visibleDeps) {
+        if (vd.moduleName == "std") {
+            hasExplicitStd = true;
+            break;
+        }
+    }
+    if (!hasExplicitStd && consumerModule != "std") {
+        for (const auto& ef : builtinStdSourceFiles()) {
+            parseFile("std", ef.filePath, std::string(ef.sourceUtf8, ef.sourceLen), true, true, false);
+        }
+    }
+
+    std::vector<YklibLoadedPackage> loadedYklibDeps;
+    loadedYklibDeps.reserve(visibleDeps.size());
+    std::vector<const ModulePlan*> plans;
+    for (const auto& vd : visibleDeps) {
+        if (vd.yklibData != nullptr && vd.yklibSize > 0u) {
+            YklibLoadedPackage pkg;
+            std::string loadErr;
+            if (!validateAndLoadYklib(vd.yklibData, vd.yklibSize, vd.moduleName, pkg, loadErr)) {
+                outFailureReason = "shared generic re-verification failed loading .yklib '" + vd.moduleName + "': " + loadErr;
+                return false;
+            }
+            if (!pkg.plan.edits.empty()) {
+                plans.push_back(&pkg.plan);
+            }
+            loadedYklibDeps.push_back(std::move(pkg));
+            continue;
+        }
+        for (const auto& [fpath, text] : vd.sources) {
+            parseFile(vd.moduleName, fpath, text, true, vd.isApi, false);
+        }
+        if (vd.compileResult != nullptr && !vd.compileResult->plan.edits.empty()) {
+            plans.push_back(&vd.compileResult->plan);
+        }
+    }
+    for (const auto& [fpath, text] : consumerSources) {
+        parseFile(consumerModule, fpath, text, true, false, true);
+    }
+
+    std::string probeModName = "__ykdev_probe__";
+    std::string probeFileName = "__ykdev_probe__.yk";
+    while (seenFilePaths.contains(probeFileName)) {
+        probeFileName = "_" + probeFileName;
+    }
+    parsed.push_back(OwnedParsedFile{probeModName, probeFileName, false, true, AstModule{}});
+
+    if (diag.hasErrors()) {
+        outFailureReason = "shared generic re-verification parse error for '" + consumerModule + "': " + diag.items().front().message;
+        return false;
+    }
+
+    std::unordered_set<std::string> providedNames;
+    providedNames.insert("std");
+    for (const auto& vd : visibleDeps) {
+        providedNames.insert(vd.moduleName);
+    }
+
+    std::vector<ModuleFileInput> inputs;
+    for (const auto& p : parsed) {
+        if (p.moduleName == probeModName) {
+            continue;
+        }
+        inputs.push_back(ModuleFileInput{p.moduleName, p.filePath, p.isDep, p.isApiDep, &p.ast});
+    }
+    size_t yklibIdx = 0;
+    for (const auto& vd : visibleDeps) {
+        if (vd.yklibData != nullptr && vd.yklibSize > 0u) {
+            const auto& pkg = loadedYklibDeps[yklibIdx++];
+            for (const auto& df : pkg.files) {
+                if (df.isOpaquePrivateDepStub && providedNames.contains(df.ownerModule)) {
+                    continue;
+                }
+                inputs.push_back(ModuleFileInput{df.ownerModule, df.filePath, true, df.isOpaquePrivateDepStub ? false : vd.isApi, &df.ast});
+            }
+        }
+    }
+    for (const auto& p : parsed) {
+        if (p.moduleName == probeModName) {
+            inputs.push_back(ModuleFileInput{p.moduleName, p.filePath, p.isDep, p.isApiDep, &p.ast});
+        }
+    }
+
+    TypeChecker checker(probeModName, probeFileName, diag);
+    checker.setSharedGenericVerifyProbes(std::move(probes));
+    ModulePlan probePlan;
+    probePlan.module = probeModName;
+    HirModule hir = plans.empty() ? checker.checkFiles(inputs) : runPlugins(checker, inputs, {}, diag, probePlan, plans);
+    if (diag.hasErrors()) {
+        outFailureReason = "module '" + consumerModule + "' shared generic call incompatible after edit: " + diag.items().front().message;
+        return false;
+    }
+
+    for (const auto& dep : probesToVerify) {
+        for (const auto& spec : hir.specializedGenericDeps) {
+            if (spec.moduleName == dep.moduleName && spec.templateKey == dep.templateKey && spec.logicalTypeArgs == dep.logicalTypeArgs) {
+                outFailureReason = "module '" + consumerModule + "' shared generic call to '" + dep.templateKey + "' in '" + dep.moduleName + "' now requires local specialization due to binding divergence";
+                return false;
+            }
+        }
+        const HirSharedGenericCallDep* matched = nullptr;
+        for (const auto& sh : hir.sharedGenericCallDeps) {
+            if (sh.moduleName == dep.moduleName && sh.templateKey == dep.templateKey && sh.logicalTypeArgs == dep.logicalTypeArgs) {
+                matched = &sh;
+                break;
+            }
+        }
+        if (matched == nullptr) {
+            outFailureReason = "module '" + consumerModule + "' shared generic call to '" + dep.templateKey + "' in '" + dep.moduleName + "' is no longer shared";
+            return false;
+        }
+        if (matched->exportSymbolKey != dep.exportSymbolKey || matched->sigHash != dep.sigHash) {
+            outFailureReason = "module '" + consumerModule + "' shared generic call to '" + dep.templateKey + "' in '" + dep.moduleName + "' changed exported symbol or TypeWitness signature";
+            return false;
+        }
+    }
+    return true;
+}
+#endif
 
 } // namespace yk

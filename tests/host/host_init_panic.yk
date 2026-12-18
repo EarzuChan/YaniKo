@@ -5,4 +5,4 @@ fun failInInit(): Int {
 
 val badGlobal: Int = failInInit()
 
-fun probe(): Int = badGlobal + 10
+public fun probe(): Int = badGlobal + 10

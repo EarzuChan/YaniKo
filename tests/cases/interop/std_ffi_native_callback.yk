@@ -1,0 +1,345 @@
+// M6.3：std.ffi nativeCallback / tryNativeCallback 双模 C ABI 蹦床、小结构体按值与真实 Win32 WndProc 用例
+
+import std.ffi.*
+
+struct S1(var a: UByte)
+struct S3(var a: UByte, var b: UByte, var c: UByte)
+struct S4(var a: Short, var b: Short)
+struct S8(var a: Int, var b: Int)
+struct S12(var a: Int, var b: Int, var c: Int)
+struct S16(var lo: Long, var hi: Long)
+struct Vec3f(var x: Float, var y: Float, var z: Float)
+struct Vec2d(var x: Double, var y: Double)
+
+struct WndClassExW(
+    var cbSize: UInt,
+    var style: UInt,
+    var lpfnWndProc: NInt,
+    var cbClsExtra: Int,
+    var cbWndExtra: Int,
+    var hInstance: NInt,
+    var hIcon: NInt,
+    var hCursor: NInt,
+    var hbrBackground: NInt,
+    var lpszMenuName: NInt,
+    var lpszClassName: NInt,
+    var hIconSm: NInt
+)
+
+@External("kernel32.dll", name = "GetCurrentProcessId")
+fun getCurrentProcessId(): UInt
+
+@External("kernel32.dll", name = "GetCurrentThreadId")
+fun getCurrentThreadId(): UInt
+
+@External("kernel32.dll", name = "GetModuleHandleW")
+fun getModuleHandleW(@WideString name: String?): NInt
+
+@External("kernel32.dll", name = "SetLastError")
+fun setLastError(code: UInt)
+
+@External("user32.dll", name = "EnumWindows")
+fun enumWindows(lpEnumFunc: NInt, lParam: NInt): Int
+
+@External("user32.dll", name = "RegisterClassExW")
+fun registerClassExW(@Pointer wcx: WndClassExW): UShort
+
+@External("user32.dll", name = "UnregisterClassW")
+fun unregisterClassW(lpClassName: NInt, hInstance: NInt): Int
+
+@External("user32.dll", name = "CreateWindowExW")
+fun createWindowExW(
+    dwExStyle: UInt,
+    lpClassName: NInt,
+    @WideString lpWindowName: String?,
+    dwStyle: UInt,
+    x: Int,
+    y: Int,
+    nWidth: Int,
+    nHeight: Int,
+    hWndParent: NInt,
+    hMenu: NInt,
+    hInstance: NInt,
+    lpParam: NInt
+): NInt
+
+@External("user32.dll", name = "SendMessageW")
+fun sendMessageW(hWnd: NInt, msg: UInt, wParam: NUInt, lParam: NInt): NInt
+
+@External("user32.dll", name = "DefWindowProcW")
+fun defWindowProcW(hWnd: NInt, msg: UInt, wParam: NUInt, lParam: NInt): NInt
+
+@External("user32.dll", name = "DestroyWindow")
+fun destroyWindow(hWnd: NInt): Int
+
+@External("yk_ext_test.dll", name = "yk_ext_cb_enum_items")
+fun extCbEnumItems(fnAddr: NInt, ctx: NInt): Int
+
+@External("yk_ext_test.dll", name = "yk_ext_cb_register_wndproc")
+fun extCbRegisterWndProc(fnAddr: NInt)
+
+@External("yk_ext_test.dll", name = "yk_ext_cb_send_msg")
+fun extCbSendMsg(hwnd: NInt, msg: UInt, wParam: NUInt, lParam: NInt): NInt
+
+@External("yk_ext_test.dll", name = "yk_ext_cb_nested_reenter")
+fun extCbNestedReenter(fnAddr: NInt, depth: Int, seed: Int): Int
+
+@External("yk_ext_test.dll", name = "yk_ext_cb_call_scalars10")
+fun extCbCallScalars10(fnAddr: NInt): Long
+
+@External("yk_ext_test.dll", name = "yk_ext_cb_call_mixed12")
+fun extCbCallMixed12(fnAddr: NInt): Double
+
+@External("yk_ext_test.dll", name = "yk_ext_cb_call_ret_primitives")
+fun extCbCallRetPrimitives(fnF32: NInt, fnBool: NInt, fnChar: NInt, fnVoid: NInt, @MutablePointer outSummary: Int): Float
+
+@External("yk_ext_test.dll", name = "yk_ext_cb_call_max24")
+fun extCbCallMax24(fnAddr: NInt): Int
+
+@External("yk_ext_test.dll", name = "yk_ext_cb_call_s1")
+fun extCbCallS1(fnAddr: NInt, v: S1, add: UByte): S1
+
+@External("yk_ext_test.dll", name = "yk_ext_cb_call_s3")
+fun extCbCallS3(fnAddr: NInt, v: S3, add: UByte): S3
+
+@External("yk_ext_test.dll", name = "yk_ext_cb_call_s4")
+fun extCbCallS4(fnAddr: NInt, v: S4, dx: Short, dy: Short): S4
+
+@External("yk_ext_test.dll", name = "yk_ext_cb_call_s8")
+fun extCbCallS8(fnAddr: NInt, v: S8, k: Int): S8
+
+@External("yk_ext_test.dll", name = "yk_ext_cb_call_s12")
+fun extCbCallS12(fnAddr: NInt, v: S12, k: Int): S12
+
+@External("yk_ext_test.dll", name = "yk_ext_cb_call_s16")
+fun extCbCallS16(fnAddr: NInt, v: S16, dlo: Long, dhi: Long): S16
+
+@External("yk_ext_test.dll", name = "yk_ext_cb_call_vec3f")
+fun extCbCallVec3f(fnAddr: NInt, v: Vec3f, s: Float): Vec3f
+
+@External("yk_ext_test.dll", name = "yk_ext_cb_call_vec2d")
+fun extCbCallVec2d(fnAddr: NInt, v: Vec2d, dx: Double, dy: Double): Vec2d
+
+@External("yk_ext_test.dll", name = "yk_ext_cb_call_multi_structs")
+fun extCbCallMultiStructs(fnAddr: NInt): Vec3f
+
+@External("yk_ext_test.dll", name = "yk_ext_cb_check_last_error")
+fun extCbCheckLastError(fnAddr: NInt, preErr: UInt, arg: Int, @MutablePointer outErr: UInt): Int
+
+fun main() {
+    // 1. 同步枚举回调、尾随 lambda 类型推导、字符串读取与幂等 close
+    var enumAcc = 0
+    var enumLog = ""
+    var insideClosed = true
+    var escapedCb: NativeCallback<(Int, NInt, NInt, NInt) -> Boolean>? = null
+    val visited = nativeCallback { idx: Int, cName: NInt, wTag: NInt, ctx: NInt ->
+        val name = readCString(cName) ?: ""
+        val tag = readWideString(wTag) ?: ""
+        if (enumLog.length > 0) {
+            enumLog = enumLog + "|"
+        }
+        enumLog = enumLog + "$idx:$name:$tag"
+        enumAcc += ctx.toInt() + idx
+        idx < 2
+    }.use { cb ->
+        insideClosed = cb.isClosed
+        escapedCb = cb
+        extCbEnumItems(cb.address, 100L.toNInt())
+    }
+    val afterClosed = escapedCb?.isClosed ?: false
+    escapedCb?.close()
+    val stillClosed = escapedCb?.isClosed ?: false
+    println("enum=$visited,$enumAcc,$enumLog,$insideClosed,${afterClosed && stillClosed}")
+
+    // 2. 存储式 WndProc 连续派发与 3 层嵌套同步重入
+    var storedR1: NInt = 0L.toNInt()
+    var storedR2: NInt = 0L.toNInt()
+    nativeCallback { hwnd: NInt, msg: UInt, wParam: NUInt, lParam: NInt ->
+        hwnd + msg.toLong().toNInt() + (wParam.toLong() * 2L).toNInt() - lParam
+    }.use { cb ->
+        extCbRegisterWndProc(cb.address)
+        storedR1 = extCbSendMsg(1000L.toNInt(), 10u, 5uL.toNUInt(), 3L.toNInt())
+        storedR2 = extCbSendMsg(2000L.toNInt(), 20u, 7uL.toNUInt(), 4L.toNInt())
+        extCbRegisterWndProc(0L.toNInt())
+    }
+
+    var reCbHolder: NativeCallback<(Int, Int) -> Int>? = null
+    val reenterVal = nativeCallback { depth: Int, seed: Int ->
+        if (depth <= 0) {
+            seed + 1
+        } else {
+            val innerAddr = reCbHolder?.address ?: 0L.toNInt()
+            depth * 100 + extCbNestedReenter(innerAddr, depth - 1, seed * 2)
+        }
+    }.use { cb ->
+        reCbHolder = cb
+        extCbNestedReenter(cb.address, 3, 5)
+    }
+    println("stored=${storedR1.toLong()},${storedR2.toLong()} reenter=$reenterVal")
+
+    // 3. 10 参数全整数窄宽混合、12 参数整数+Float+Double+Boolean+Char 跨栈槽、基本返回类型与 24 参数上限
+    val sum10 = nativeCallback { i8: Byte, i16: Short, i32: Int, i64: Long, u8: UByte, u16: UShort, u32: UInt, u64: ULong, ni: NInt, nui: NUInt ->
+        i8.toLong() + i16.toLong() + i32.toLong() + i64 + u8.toLong() + u16.toLong() + u32.toLong() + u64.toLong() + ni.toLong() + nui.toLong()
+    }.use { cb -> extCbCallScalars10(cb.address) }
+
+    val mixed12 = nativeCallback { a: Int, b: Float, c: Double, flag: Boolean, ch: Char, f: Long, g: Float, h: Double, i: Short, j: UShort, k: NInt, m: NUInt ->
+        val bonus = if (flag) ch.code.toDouble() else 0.0
+        a.toDouble() + b.toDouble() + c + bonus + (f / 100000000L).toDouble() + g.toDouble() + h + i.toDouble() + j.toDouble() + k.toLong().toDouble() + m.toULong().toDouble()
+    }.use { cb -> extCbCallMixed12(cb.address) }
+
+    var voidAcc = 0
+    var primSummary = 0
+    val retF32 = nativeCallback { x: Float, y: Float -> x * 2.0f + y }.use { cbF32 ->
+        nativeCallback { x: Int -> x > 0 }.use { cbBool ->
+            nativeCallback { c: Char, d: Int -> c + d }.use { cbChar ->
+                nativeCallback { x: Int -> voidAcc += x }.use { cbVoid ->
+                    extCbCallRetPrimitives(cbF32.address, cbBool.address, cbChar.address, cbVoid.address, primSummary)
+                }
+            }
+        }
+    }
+
+    val max24 = nativeCallback {
+        p1: Int, p2: Int, p3: Int, p4: Int, p5: Int, p6: Int, p7: Int, p8: Int,
+        p9: Int, p10: Int, p11: Int, p12: Int, p13: Int, p14: Int, p15: Int, p16: Int,
+        p17: Int, p18: Int, p19: Int, p20: Int, p21: Int, p22: Int, p23: Int, p24: Int ->
+        val plain = p1 + p2 + p3 + p4 + p5 + p6 + p7 + p8 + p9 + p10 + p11 + p12 + p13 + p14 + p15 + p16 + p17 + p18 + p19 + p20 + p21 + p22 + p23 + p24
+        plain + p1 * 1 + p5 * 2 + p12 * 3 + p24 * 4
+    }.use { cb -> extCbCallMax24(cb.address) }
+    println("abi=$sum10,${(mixed12 * 100.0).toInt()},${(retF32 * 10.0f).toInt()},$primSummary,$voidAcc,$max24")
+
+    // 4. <=16B 结构体（1B / 3B 非二次幂 sret / 4B / 8B / 12B / 16B / Vec3f HFA / Vec2d HFA / 多结构体跨栈槽）按值传参与按值返回
+    val rS1 = nativeCallback { v: S1, add: UByte -> S1((v.a + add).toUByte()) }.use { cb -> extCbCallS1(cb.address, S1(10u), 5u) }
+    val rS3 = nativeCallback { v: S3, add: UByte ->
+        S3((v.a + add).toUByte(), (v.b + add).toUByte(), (v.c + add).toUByte())
+    }.use { cb -> extCbCallS3(cb.address, S3(1u, 2u, 3u), 10u) }
+    val rS4 = nativeCallback { v: S4, dx: Short, dy: Short ->
+        S4((v.a + dx).toShort(), (v.b + dy).toShort())
+    }.use { cb -> extCbCallS4(cb.address, S4(100.toShort(), (-50).toShort()), 25.toShort(), 75.toShort()) }
+    val rS8 = nativeCallback { v: S8, k: Int -> S8(v.a * k, v.b * k) }.use { cb -> extCbCallS8(cb.address, S8(7, -9), 3) }
+    val rS12 = nativeCallback { v: S12, k: Int -> S12(v.a + k, v.b + k * 2, v.c + k * 3) }.use { cb -> extCbCallS12(cb.address, S12(10, 20, 30), 4) }
+    val rS16 = nativeCallback { v: S16, dlo: Long, dhi: Long -> S16(v.lo + dlo, v.hi + dhi) }.use { cb -> extCbCallS16(cb.address, S16(10000000000L, -20000000000L), 5L, 9L) }
+    val rV3 = nativeCallback { v: Vec3f, s: Float -> Vec3f(v.x * s, v.y * s, v.z * s) }.use { cb -> extCbCallVec3f(cb.address, Vec3f(1.5f, -2.0f, 4.25f), 2.0f) }
+    val rV2 = nativeCallback { v: Vec2d, dx: Double, dy: Double -> Vec2d(v.x + dx, v.y + dy) }.use { cb -> extCbCallVec2d(cb.address, Vec2d(10.25, -3.75), 1.75, 8.75) }
+    val rMulti = nativeCallback { tag: Int, s3: S3, v3: Vec3f, s8: S8, v2: Vec2d, s16: S16, tail: Double ->
+        val rx = (tag + s3.a.toInt() + s8.a).toFloat() + v3.x
+        val ry = (s3.b.toInt() + s8.b).toFloat() + v3.y + v2.x.toFloat()
+        val rz = (s3.c.toInt() + (s16.lo + s16.hi).toInt()).toFloat() + v3.z + (v2.y + tail).toFloat()
+        Vec3f(rx, ry, rz)
+    }.use { cb -> extCbCallMultiStructs(cb.address) }
+    val sPart1 = "${rS1.a}|${rS3.a},${rS3.b},${rS3.c}|${rS4.a},${rS4.b}|${rS8.a},${rS8.b}|${rS12.a},${rS12.b},${rS12.c}|${rS16.lo},${rS16.hi}"
+    val sPart2 = "${(rV3.x * 10.0f).toInt()},${(rV3.y * 10.0f).toInt()},${(rV3.z * 10.0f).toInt()}|${rV2.x.toInt()},${rV2.y.toInt()}|${(rMulti.x * 10.0f).toInt()},${(rMulti.y * 10.0f).toInt()},${(rMulti.z * 10.0f).toInt()}"
+    println("structs=$sPart1|$sPart2")
+
+    // 5. Win32 LastError 跨回调边界保留 + tryNativeCallback 512 槽耗尽与释放复用
+    var outErrA: UInt = 0u
+    val rcA = nativeCallback { x: Int ->
+        val tmp = "alloc_err_$x"
+        setLastError(0xCAFE1234u)
+        x + tmp.length - 3
+    }.use { cb -> extCbCheckLastError(cb.address, 0x11112222u, 42, outErrA) }
+
+    var outErrB: UInt = 0u
+    val rcB = nativeCallback { x: Int ->
+        val tmp = arrayOf(x, x + 1, x + 2)
+        tmp[0] + tmp[0]
+    }.use { cb -> extCbCheckLastError(cb.address, 0x13572468u, 11, outErrB) }
+
+    val poolList = ArrayList<NativeCallback<(Int) -> Int>>()
+    var k = 0
+    while (k < 512) {
+        when (val r = tryNativeCallback { v: Int -> v + 1 }) {
+            is Ok -> poolList.add(r.value)
+            is Err -> panic("unexpected early pool exhaustion")
+        }
+        k++
+    }
+    val exhaustedOk = when (val extra = tryNativeCallback { v: Int -> v + 2 }) {
+        is Ok -> {
+            extra.value.close()
+            false
+        }
+        is Err -> extra.error == CallbackError.PoolExhausted
+    }
+    var idx = 0
+    while (idx < poolList.size) {
+        poolList[idx].close()
+        idx++
+    }
+    val reusedOk = when (val afterClose = tryNativeCallback { v: Int -> v * 3 }) {
+        is Ok -> {
+            var dummyErr: UInt = 0u
+            val got = extCbCheckLastError(afterClose.value.address, 0u, 9, dummyErr)
+            afterClose.value.close()
+            got == 27
+        }
+        is Err -> false
+    }
+    println("err_pool=${outErrA == 0xCAFE1234u},$rcA,${outErrB == 0x13572468u},$rcB,${poolList.size},$exhaustedOk,$reusedOk")
+
+    // 6. 真实 Win32 EnumWindows 与无头 HWND_MESSAGE 消息窗口 WndProc 回调
+    var enumLParamOk = false
+    val enumRc = nativeCallback { _: NInt, lParam: NInt ->
+        enumLParamOk = (lParam == 0x5A5AL.toNInt())
+        0
+    }.use { cb -> enumWindows(cb.address, 0x5A5AL.toNInt()) }
+    val enumOk = (enumRc != 0 || enumLParamOk)
+
+    var wmAppHits = 0
+    var totalWndMsgs = 0
+    var msgReply: NInt = 0L.toNInt()
+    var hwndCreated = false
+    val clsName = "YkM63Msg_${getCurrentProcessId()}_${getCurrentThreadId()}"
+    val hInst = getModuleHandleW(null)
+    nativeCallback { hwnd: NInt, msg: UInt, wParam: NUInt, lParam: NInt ->
+        totalWndMsgs += 1
+        if (msg == 0x8007u) {
+            wmAppHits += 1
+            (wParam.toLong() * 10L + lParam.toLong()).toNInt()
+        } else {
+            defWindowProcW(hwnd, msg, wParam, lParam)
+        }
+    }.use { wndCb ->
+        memScope {
+            val pCls = wideString(clsName)
+            var wcx = WndClassExW(
+                80u,
+                0u,
+                wndCb.address,
+                0,
+                0,
+                hInst,
+                0L.toNInt(),
+                0L.toNInt(),
+                0L.toNInt(),
+                0L.toNInt(),
+                pCls,
+                0L.toNInt()
+            )
+            val atom = registerClassExW(wcx)
+            if (atom != 0u.toUShort()) {
+                val hwnd = createWindowExW(
+                    0u,
+                    pCls,
+                    "YkHeadlessMsg",
+                    0u,
+                    0,
+                    0,
+                    0,
+                    0,
+                    (-3L).toNInt(),
+                    0L.toNInt(),
+                    hInst,
+                    0L.toNInt()
+                )
+                if (hwnd != 0L.toNInt()) {
+                    hwndCreated = true
+                    msgReply = sendMessageW(hwnd, 0x8007u, 12uL.toNUInt(), 34L.toNInt())
+                    destroyWindow(hwnd)
+                }
+                unregisterClassW(pCls, hInst)
+            }
+        }
+    }
+    println("win32=$enumOk,$hwndCreated,${msgReply.toLong()},$wmAppHits,${totalWndMsgs >= 3}")
+}

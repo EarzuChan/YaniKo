@@ -1,6 +1,135 @@
+public struct PureVec(public var x: Int, public var y: Int) {
+    public mutating fun translate(dx: Int, dy: Int): Int {
+        x += dx
+        y += dy
+        return x + y
+    }
+}
+
+public class PureBox(public val label: String, public var score: Int) {
+    public var readOnlyDouble: Int
+        get() = score * 2
+        private set(v) {}
+
+    init {
+        score += 1
+    }
+
+    public fun boost(delta: Int): Int {
+        score += delta
+        return score
+    }
+}
+
+@Native("pure.dot")
+fun pureDot(v: PureVec, bias: Int): Int
+
+@Native("pure.init_vec")
+public val INIT_VEC: PureVec
+
+@Native("pure.boot_box")
+public val BOOT_BOX: PureBox
+
+val bootScoreSnapshot: Int = BOOT_BOX.score + INIT_VEC.x + INIT_VEC.y
+
 var counter = 10
 
-fun main(): Int {
-    counter += 5
+public fun readBootSnapshot(): Int = bootScoreSnapshot
+
+@Native("pure.tex_alloc")
+fun nativeTexAlloc(id: Int): NativeHandle
+
+@Native("pure.tex_read")
+fun nativeTexRead(h: NativeHandle): Int
+
+@Native("pure.tex_close")
+fun nativeTexClose(h: NativeHandle): Boolean
+
+public class PureTexture : AutoCloseable {
+    private val _h: NativeHandle
+
+    internal constructor(h: NativeHandle) {
+        _h = h
+    }
+
+    public fun sample(): Int = nativeTexRead(_h)
+    public fun rawHandle(): NativeHandle = _h
+    public override fun close() {
+        nativeTexClose(_h)
+    }
+}
+
+public fun openPureTexture(id: Int): PureTexture = PureTexture(nativeTexAlloc(id))
+
+public fun usePureTextureOnce(id: Int): Int {
+    return openPureTexture(id).use { tex ->
+        tex.sample() * 10
+    }
+}
+
+public fun dropUnclosedPureTexture(id: Int): Int {
+    val tex = openPureTexture(id)
+    return tex.sample()
+}
+
+public fun sumAndMutateBytes(arr: Array<UByte>): Int {
+    val asList: List<UByte> = arr
+    var sum = asList.size * 1000
+    for (b in arr) {
+        sum += b.toInt()
+    }
+    if (arr.size > 0) {
+        arr[0] = (arr[0].toInt() + 5).toUByte()
+    }
+    return sum
+}
+
+public fun sumPureVecArray(arr: Array<PureVec>): Int {
+    val asList: List<PureVec> = arr
+    var total = asList.size * 100
+    for (v in asList) {
+        total += v.x + v.y
+    }
+    if (arr.size > 1) {
+        arr[1] = PureVec(arr[1].x + 10, arr[1].y + 20)
+    }
+    return total
+}
+
+public class PureCycleNode(public val tag: Int, public var cb: ((Int) -> Int)? = null)
+
+public fun invokeHostClosureTwice(fn: (Int) -> Int, base: Int): Int {
+    val list = ArrayList<(Int) -> Int>()
+    list.add(fn)
+    val f0 = list[0]
+    return f0(base) + f0(base + 1)
+}
+
+public enum PureMode {
+    Fast,
+    Accurate
+}
+
+public struct PureComposite(public val tag: String, public val box: PureBox)
+
+public fun makePureComposite(tag: String, score: Int): PureComposite {
+    return PureComposite(tag, PureBox(tag + "_box", score))
+}
+
+public fun evalPureComposite(c: PureComposite, mode: PureMode): Int {
+    val factor = when (mode) {
+        PureMode.Fast -> 1
+        PureMode.Accurate -> 10
+    }
+    return c.tag.length * 100 + c.box.score * factor
+}
+
+public fun triggerCycleNode(node: PureCycleNode, x: Int): Int {
+    val f = node.cb
+    return f?.invoke(x) ?: -1
+}
+
+public fun main(): Int {
+    counter += pureDot(PureVec(2, 3), 0)
     return counter
 }

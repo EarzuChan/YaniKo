@@ -764,7 +764,16 @@ AstGlobalVarDecl Parser::parseGlobalVarDecl(bool isVal, DeclModifiers mods) {
     } else if (decl.hasReceiver) {
         parsePropertyAccessors(decl.name, decl.visibility, decl.isVal, decl.getter, decl.setter);
     } else if (!decl.isLateinit) {
-        m_diag.error(peek().loc, "top-level variable must have an initializer");
+        bool hasNativeAnn = false;
+        for (const auto& ann : decl.annotations) {
+            if (ann.name == "Native") {
+                hasNativeAnn = true;
+                break;
+            }
+        }
+        if (!hasNativeAnn) {
+            m_diag.error(peek().loc, "top-level variable must have an initializer");
+        }
     }
 
     if (!expectSeparatorOrEnd("top-level variable declaration")) {

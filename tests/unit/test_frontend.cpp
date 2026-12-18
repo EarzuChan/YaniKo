@@ -273,7 +273,7 @@ fun bad(): Int {
 YK_TEST(typechecker_native_annotation_validation) {
     yk::DiagnosticEngine okDiag("nat_ok.yk");
     compileToHir(R"(
-struct Pt(val x: Int, val y: Int)
+public struct Pt(public val x: Int, public val y: Int)
 @Native("host.sum")
 fun sum(a: Int, b: Int): Int
 @Native("host.pt")
@@ -282,6 +282,15 @@ fun main(): Int = sum(1, 2)
 )",
                  okDiag);
     YK_ASSERT_FALSE(okDiag.hasErrors());
+
+    yk::DiagnosticEngine dNonPub("nat_nonpub.yk");
+    compileToHir(R"(
+struct InternalPt(val x: Int, val y: Int)
+@Native("host.pt")
+fun makePt(s: String): InternalPt
+)",
+                 dNonPub);
+    YK_ASSERT_TRUE(dNonPub.hasErrors());
 
     yk::DiagnosticEngine dBody("nat_body.yk");
     compileToHir("@Native(\"x\") fun bad(): Int = 1", dBody);

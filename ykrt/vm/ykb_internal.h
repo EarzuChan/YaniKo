@@ -41,11 +41,18 @@ typedef struct YkVmTypeEntry {
     uint32_t* sub_field_type_indices;
     YkEnumVariantGcDesc* enum_variants;
     YkVmEnumVariantStorage* enum_variant_storage;
+    uint8_t mig_kind;
+    char* mig_primary_key;
+    char* mig_fallback_key;
+    uint64_t mig_layout_hash;
 } YkVmTypeEntry;
 
 typedef struct YkVmSingleton {
     char* name;
     uint32_t init_func_idx;
+    uint32_t type_idx;
+    char* mig_primary_key;
+    char* mig_fallback_key;
 } YkVmSingleton;
 
 typedef struct YkVmConstEntry {
@@ -81,6 +88,13 @@ typedef struct YkVmFunction {
     uint32_t line_count;
     uint64_t* insns;
     YkVmLineEntry* lines;
+    uint8_t mig_closure_kind;
+    char* mig_primary_key;
+    char* mig_fallback_key;
+    uint64_t mig_call_sig_hash;
+    uint64_t mig_vslot_sig_hash;
+    uint32_t mig_closure_env_type_idx;
+    uint64_t mig_closure_env_layout_hash;
 } YkVmFunction;
 
 typedef struct YkVmCallSig {
@@ -110,7 +124,23 @@ typedef struct YkVmContractEntry {
     uint64_t hash;
 } YkVmContractEntry;
 
+typedef struct YkVmGlobalDesc {
+    char* name;
+    uint8_t is_native_val;
+    uint8_t allows_null;
+    char* native_name;
+    char* type_sig;
+    uint8_t mig_flags;
+    char* mig_primary_key;
+    char* mig_fallback_key;
+    char* mig_type_key;
+    uint64_t mig_layout_hash;
+} YkVmGlobalDesc;
+
 typedef struct YkVmModule {
+    uint16_t format_major;
+    uint16_t format_minor;
+    uint8_t has_hotswap_meta;
     char* name;
     uint32_t file_count;
     char** files;
@@ -119,12 +149,13 @@ typedef struct YkVmModule {
     uint32_t const_count;
     YkVmConstEntry* consts;
     uint32_t native_count;
-    char** native_names;
+    YkNativeReqDesc* natives;
     uint32_t external_count;
     YkVmExternalImport* externals;
     uint32_t global_count;
     uint32_t* global_type_indices;
     uint32_t* global_explicit_aligns;
+    YkVmGlobalDesc* global_descs;
     size_t* global_agg_offsets;
     size_t global_agg_size;
     size_t global_agg_align;
@@ -148,6 +179,13 @@ typedef struct YkVmModule {
     YkVmContractEntry* export_body_contracts;
     uint32_t import_body_contract_count;
     YkVmContractEntry* import_body_contracts;
+    uint32_t host_type_count;
+    YkTypeContractDesc* host_types;
+    uint32_t value_array_desc_count;
+    YkValueArrayDesc* value_array_descs;
+    uint32_t callback_sig_count;
+    YkCallbackSigDesc* callback_sigs;
+    YkCallbackParamDesc** callback_sig_params;
     int32_t init_func_index;
     int32_t main_func_index;
 } YkVmModule;

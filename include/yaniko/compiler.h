@@ -8,6 +8,8 @@
 extern "C" {
 #endif
 
+#define YK_COMPILER_ABI_VERSION 1u
+
 typedef enum YkCompileMode {
     YK_COMPILE_BYTECODE = 0,
     YK_COMPILE_C11 = 1
@@ -58,10 +60,30 @@ typedef struct YkCompileModuleOptions {
     YkTargetArch arch;
 } YkCompileModuleOptions;
 
+typedef struct YkPrecompiledDep {
+    const char* module_name;
+    int is_api;
+    const uint8_t* yklib_data;
+    size_t yklib_size;
+} YkPrecompiledDep;
+
+typedef struct YkCompileModuleExOptions {
+    const char* module_name;
+    const YkSourceFile* files;
+    size_t file_count;
+    const YkDepModule* deps;
+    size_t dep_count;
+    const YkPrecompiledDep* precompiled_deps;
+    size_t precompiled_dep_count;
+    YkCompileMode mode;
+    YkTargetArch arch;
+} YkCompileModuleExOptions;
+
 typedef struct YkCompileResult YkCompileResult;
 
 YkCompileResult* yk_compile(const YkCompileOptions* options);
 YkCompileResult* yk_compile_module(const YkCompileModuleOptions* options);
+YkCompileResult* yk_compile_module_with_yklibs(const YkCompileModuleExOptions* options);
 int yk_compile_succeeded(const YkCompileResult* result);
 size_t yk_compile_diag_count(const YkCompileResult* result);
 const YkDiagnostic* yk_compile_diag_at(const YkCompileResult* result, size_t index);

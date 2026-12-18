@@ -41,13 +41,16 @@ typedef enum YkTypeKind {
     YK_TYPE_ENUM_TAG = 22,
     YK_TYPE_NULLABLE_VALUE = 23,
     YK_TYPE_CLOSURE = 24,
-    YK_TYPE_RAW_ARRAY = 25
+    YK_TYPE_RAW_ARRAY = 25,
+    YK_TYPE_HOST_CLOSURE_ENV = 26,
+    YK_TYPE_CALLBACK_HANDLE = 27
 } YkTypeKind;
 
 /* 公共动态类型与根引用虚表槽位常量 */
 #define YK_STRING_TYPE_ID 0x58B4B3ECD4EB6238ULL
 #define YK_ANYREF_TYPE_ID 0x47C32D9C7E3804FAULL
 #define YK_CLOSURE_TYPE_ID 0x594B5F434C4F5352ULL
+#define YK_NATIVE_HANDLE_TYPE_ID 0x1D0D7DF0009F49D4ULL
 #define YK_BASE_VSLOT_TO_STRING 0u
 #define YK_BASE_VSLOT_HASH_CODE 1u
 #define YK_BASE_VSLOT_EQUALS 2u
@@ -199,6 +202,114 @@ typedef struct YkExternalImportDesc {
     const char* symbol_name;
 } YkExternalImportDesc;
 
+/* 模块只读宿主类型契约属性标志位 */
+#define YK_HOST_TYPE_POD_VALUE (1u << 0)
+#define YK_HOST_TYPE_HAS_GC_REFS (1u << 1)
+#define YK_HOST_TYPE_HAS_INIT_BLOCK (1u << 2)
+#define YK_HOST_TYPE_HAS_FIELD_DEFAULTS (1u << 3)
+#define YK_HOST_TYPE_HAS_NON_PUBLIC_FIELDS (1u << 4)
+#define YK_HOST_TYPE_HAS_NON_PUBLIC_CTOR (1u << 5)
+#define YK_HOST_TYPE_HAS_CUSTOM_ACCESSORS (1u << 6)
+#define YK_HOST_TYPE_HAS_NON_POD_FIELD (1u << 7)
+
+typedef struct YkNativeReqDesc {
+    const char* name;
+    uint8_t is_val;
+    uint32_t param_count;
+    const char* const* param_type_sigs;
+    const char* ret_type_sig;
+} YkNativeReqDesc;
+
+typedef struct YkTypeFieldContractDesc {
+    const char* name;
+    const char* type_sig;
+    uint32_t offset;
+    uint32_t size;
+    uint32_t align;
+    uint8_t is_mutable;
+} YkTypeFieldContractDesc;
+
+typedef struct YkEnumVariantContractDesc {
+    const char* name;
+    uint32_t ordinal;
+    uint32_t payload_field_count;
+    const YkTypeFieldContractDesc* payload_fields;
+} YkEnumVariantContractDesc;
+
+typedef enum YkGlobalState {
+    YK_GLOBAL_UNINIT = 0,
+    YK_GLOBAL_INITIALIZING = 1,
+    YK_GLOBAL_READY = 2,
+    YK_GLOBAL_FAILED = 3
+} YkGlobalState;
+
+typedef struct YkGlobalSlotDesc {
+    const char* name;
+    uint32_t byte_offset;
+    uint32_t size;
+    uint8_t is_native_val;
+    uint8_t is_ref;
+    uint8_t allows_null;
+    const char* native_name;
+    const char* type_sig;
+    uint64_t ref_type_id;
+} YkGlobalSlotDesc;
+
+typedef struct YkTypeCtorContractDesc {
+    uint32_t param_count;
+    const char* const* param_type_sigs;
+    const char* export_symbol_key;
+    uint8_t has_hidden_context;
+} YkTypeCtorContractDesc;
+
+typedef struct YkTypePropContractDesc {
+    const char* name;
+    const char* type_sig;
+    uint8_t has_public_setter;
+    const char* getter_symbol_key;
+    const char* setter_symbol_key;
+    uint8_t getter_has_hidden_context;
+    uint8_t setter_has_hidden_context;
+} YkTypePropContractDesc;
+
+typedef struct YkTypeMethodContractDesc {
+    const char* name;
+    uint32_t param_count;
+    const char* const* param_type_sigs;
+    const char* ret_type_sig;
+    uint8_t is_mutating;
+    const char* export_symbol_key;
+    uint8_t has_hidden_context;
+} YkTypeMethodContractDesc;
+
+typedef struct YkTypeContractDesc {
+    const char* qualified_name;
+    uint8_t kind;
+    uint32_t flags;
+    uint64_t type_id;
+    uint32_t size;
+    uint32_t align;
+    uint64_t layout_hash;
+    uint32_t field_count;
+    const YkTypeFieldContractDesc* fields;
+    uint32_t enum_payload_offset;
+    uint32_t variant_count;
+    const YkEnumVariantContractDesc* variants;
+    uint32_t ctor_count;
+    const YkTypeCtorContractDesc* ctors;
+    uint32_t prop_count;
+    const YkTypePropContractDesc* props;
+    uint32_t method_count;
+    const YkTypeMethodContractDesc* methods;
+    const YkTypeDesc* value_gc_desc;
+    const YkTypeDesc* array_type_desc;
+} YkTypeContractDesc;
+
+typedef struct YkValueArrayDesc {
+    const char* elem_type_sig;
+    const YkTypeDesc* array_type_desc;
+} YkValueArrayDesc;
+
 struct YkModuleDesc {
     uint32_t magic;
     uint32_t abi_version;
@@ -211,7 +322,7 @@ struct YkModuleDesc {
     uint32_t global_ref_count;
     const uint32_t* global_ref_offsets;
     uint32_t native_count;
-    const char* const* native_names;
+    const YkNativeReqDesc* natives;
     uint32_t singleton_count;
     const YkSingletonDesc* singletons;
     uint32_t global_sub_field_count;
@@ -230,16 +341,25 @@ struct YkModuleDesc {
     const YkContractEntryDesc* export_body_contracts;
     uint32_t import_body_contract_count;
     const YkContractEntryDesc* import_body_contracts;
+    uint32_t host_type_count;
+    const YkTypeContractDesc* host_types;
+    uint32_t global_slot_count;
+    const YkGlobalSlotDesc* global_slots;
+    uint32_t value_array_desc_count;
+    const YkValueArrayDesc* value_array_descs;
 };
 
-/* 仅用于宿主原生资源兜底释放的不透明包装对象（不进入 runtime.h，AnyRef 不可挂 Finalizer） */
-typedef void (*YkFinalizerFn)(void* native_ptr);
-
-typedef struct YkNativeWrapper {
+/* 不透明宿主原生资源句柄对象（兼容内部 YkNativeWrapper 别名，共享唯一释放权） */
+struct YkNativeHandle {
     YkObjHeader header;
+    uint32_t id_hash;
+    uint32_t reserved;
+    uint64_t type_tag;
     void* native_ptr;
     YkFinalizerFn finalizer;
-} YkNativeWrapper;
+};
+
+typedef YkNativeHandle YkNativeWrapper;
 
 /* 闭包对象头（AOT 与 VM 共用） */
 struct YkClosure {
@@ -251,12 +371,60 @@ struct YkClosure {
     void* vm_ctx;
 };
 
-/* 仅对 std 内部开放的动态连续 GC 数组对象头（元素区紧随 data_offset 之后按 elem_align 平铺） */
-typedef struct YkRawArray {
+/* 动态连续 GC 数组对象头（元素区紧随 data_offset 之后按 elem_align 平铺，与 runtime.h 的 YkArray 共用底层结构） */
+struct YkArray {
     YkObjHeader header;
     uint32_t length;
     uint32_t data_offset;
-} YkRawArray;
+};
+
+typedef YkArray YkRawArray;
+
+/* 内部按需类型见证（编译器与运行时内部 ABI，不暴露反射接口，零 GC 引用） */
+typedef struct YkTypeWitness {
+    uint64_t target_type_id;
+    const char* base_type_name;
+    uint8_t allows_null;
+    uint8_t reserved[7];
+} YkTypeWitness;
+
+static inline YkTypeWitness yk_make_type_witness(uint64_t target_type_id, const char* base_type_name, uint8_t allows_null) {
+    YkTypeWitness w = {target_type_id, base_type_name, (uint8_t)(allows_null != 0u ? 1u : 0u), {0u, 0u, 0u, 0u, 0u, 0u, 0u}};
+    return w;
+}
+
+static inline YkTypeWitness yk_derive_nullable_witness(YkTypeWitness witness) {
+    witness.allows_null = 1u;
+    return witness;
+}
+
+/* std.ffi 原生回调静态签名描述符（编译器在具体函数类型明确处静态生成，零运行期反射） */
+#define YK_CALLBACK_MAX_PARAMS 24u
+#define YK_CB_HFA_NONE 0u
+#define YK_CB_HFA_F32 1u
+#define YK_CB_HFA_F64 2u
+
+typedef struct YkCallbackParamDesc {
+    uint8_t kind;
+    uint8_t hfa_kind;
+    uint8_t hfa_count;
+    uint8_t align;
+    uint16_t size;
+    uint16_t frame_offset;
+} YkCallbackParamDesc;
+
+typedef struct YkCallbackSigDesc {
+    uint8_t param_count;
+    uint8_t ret_kind;
+    uint8_t ret_hfa_kind;
+    uint8_t ret_hfa_count;
+    uint8_t ret_align;
+    uint8_t reserved;
+    uint16_t ret_size;
+    uint16_t args_frame_size;
+    uint16_t args_frame_align;
+    const YkCallbackParamDesc* params;
+} YkCallbackSigDesc;
 
 /* 原生模块映像（.ykn）装载握手时由 ykrt 注入的进程级运行时函数表 */
 typedef struct YkRuntimeApi {
@@ -325,6 +493,9 @@ typedef struct YkRuntimeApi {
     int32_t (*is_instance)(const void* obj, uint64_t target_type_id);
     void* (*check_cast)(YkSpace* space, void* obj, uint64_t target_type_id, const char* target_type_name);
     void* (*check_cast_nullable)(YkSpace* space, void* obj, uint64_t target_type_id, const char* target_type_name);
+    int32_t (*is_instance_witness)(const void* obj, YkTypeWitness witness, uint8_t site_nullable);
+    void* (*check_cast_witness)(YkSpace* space, void* obj, YkTypeWitness witness, uint8_t site_nullable);
+    void* (*try_cast_witness)(const void* obj, YkTypeWitness witness);
     const YkVMethodEntry* (*itable_lookup)(const YkObjHeader* obj, uint64_t iface_id, uint32_t slot_idx);
     void (*vcall)(YkSpace* space, void* obj, uint64_t iface_id, uint32_t slot_idx, void* args, void* ret);
     YkString* (*any_to_string)(YkSpace* space, void* obj);
@@ -350,6 +521,10 @@ typedef struct YkRuntimeApi {
     void (*frame_push)(YkSpace* space, YkFrame* frame);
     void (*frame_pop)(YkSpace* space, YkFrame* frame);
     void (*check_stack_margin)(YkSpace* space, size_t needed_bytes);
+    void (*space_global_begin_init)(YkSpace* space, uint32_t slot_id, uint32_t global_idx);
+    void (*space_global_finish_init)(YkSpace* space, uint32_t slot_id, uint32_t global_idx);
+    void (*space_global_check_ready)(YkSpace* space, uint32_t slot_id, uint32_t global_idx);
+    void* (*callback_alloc)(YkSpace* space, YkClosure* closure, const YkCallbackSigDesc* sig, uint8_t try_mode);
 } YkRuntimeApi;
 
 typedef const YkModuleDesc* (*YkGetModuleDescFn)(const YkRuntimeApi* api);
@@ -420,6 +595,9 @@ extern YkRuntimeApi ykc_rt;
 #define yk_is_instance (ykc_rt.is_instance)
 #define yk_check_cast (ykc_rt.check_cast)
 #define yk_check_cast_nullable (ykc_rt.check_cast_nullable)
+#define yk_is_instance_witness (ykc_rt.is_instance_witness)
+#define yk_check_cast_witness (ykc_rt.check_cast_witness)
+#define yk_try_cast_witness (ykc_rt.try_cast_witness)
 #define yk_itable_lookup (ykc_rt.itable_lookup)
 #define yk_vcall (ykc_rt.vcall)
 #define yk_any_to_string (ykc_rt.any_to_string)
@@ -440,6 +618,10 @@ extern YkRuntimeApi ykc_rt;
 #define yk_frame_push (ykc_rt.frame_push)
 #define yk_frame_pop (ykc_rt.frame_pop)
 #define yk_check_stack_margin (ykc_rt.check_stack_margin)
+#define yk_space_global_begin_init (ykc_rt.space_global_begin_init)
+#define yk_space_global_finish_init (ykc_rt.space_global_finish_init)
+#define yk_space_global_check_ready (ykc_rt.space_global_check_ready)
+#define yk_callback_alloc (ykc_rt.callback_alloc)
 
 #if defined(__cplusplus)
 #define YK_AOT_NORETURN [[noreturn]]
@@ -539,6 +721,9 @@ YkString* yk_default_to_string(YkSpace* space, void* obj);
 int32_t yk_is_instance(const void* obj, uint64_t target_type_id);
 void* yk_check_cast(YkSpace* space, void* obj, uint64_t target_type_id, const char* target_type_name);
 void* yk_check_cast_nullable(YkSpace* space, void* obj, uint64_t target_type_id, const char* target_type_name);
+int32_t yk_is_instance_witness(const void* obj, YkTypeWitness witness, uint8_t site_nullable);
+void* yk_check_cast_witness(YkSpace* space, void* obj, YkTypeWitness witness, uint8_t site_nullable);
+void* yk_try_cast_witness(const void* obj, YkTypeWitness witness);
 const YkVMethodEntry* yk_itable_lookup(const YkObjHeader* obj, uint64_t iface_id, uint32_t slot_idx);
 void yk_vcall(YkSpace* space, void* obj, uint64_t iface_id, uint32_t slot_idx, void* args, void* ret);
 YkString* yk_any_to_string(YkSpace* space, void* obj);
@@ -581,6 +766,10 @@ void yk_call_native(YkSpace* space, YkNativeFn fn, void* args, void* ret);
 void yk_frame_push(YkSpace* space, YkFrame* frame);
 void yk_frame_pop(YkSpace* space, YkFrame* frame);
 void yk_check_stack_margin(YkSpace* space, size_t needed_bytes);
+void yk_space_global_begin_init(YkSpace* space, uint32_t slot_id, uint32_t global_idx);
+void yk_space_global_finish_init(YkSpace* space, uint32_t slot_id, uint32_t global_idx);
+void yk_space_global_check_ready(YkSpace* space, uint32_t slot_id, uint32_t global_idx);
+void* yk_callback_alloc(YkSpace* space, YkClosure* closure, const YkCallbackSigDesc* sig, uint8_t try_mode);
 
 #if defined(__cplusplus)
 [[noreturn]]

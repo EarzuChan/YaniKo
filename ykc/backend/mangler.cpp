@@ -65,6 +65,8 @@ std::string encodeType(TypeId id, const TypeTable& types) {
         return "T";
     case TypeKind::AnyRef:
         return "Y";
+    case TypeKind::NativeHandle:
+        return "H";
     case TypeKind::Interface:
         return "J" + encodeSegment(ti.mangleName) + "_";
     case TypeKind::Class:
@@ -91,6 +93,8 @@ std::string encodeType(TypeId id, const TypeTable& types) {
     }
     case TypeKind::RawArray:
         return "W" + encodeType(ti.elemType, types);
+    case TypeKind::TypeWitness:
+        return "w";
     case TypeKind::Invalid:
         return "e";
     }

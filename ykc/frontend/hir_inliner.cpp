@@ -125,6 +125,7 @@ protected:
         out->privateDependency = src.privateDependency;
         out->canonicalArguments = src.canonicalArguments;
         out->runtimeTypeRequired = src.runtimeTypeRequired;
+        out->witnessSlots = src.witnessSlots;
         out->isExprBody = src.isExprBody;
         out->isInline = src.isInline;
         out->isPublishedApi = src.isPublishedApi;
@@ -431,6 +432,8 @@ protected:
         out->enumVariantIndex = src.enumVariantIndex;
         out->checkEnumVariantOrdinal = src.checkEnumVariantOrdinal;
         out->castTargetType = src.castTargetType;
+        out->witnessTypeParamIndex = src.witnessTypeParamIndex;
+        out->witnessSiteNullable = src.witnessSiteNullable;
 
         out->enumPayloadArgs.resize(src.enumPayloadArgs.size());
         out->lateinitPropName = src.lateinitPropName;
@@ -469,6 +472,8 @@ protected:
                 nc.loc = c.loc;
                 nc.targetType = c.targetType;
                 nc.enumVariantOrdinal = c.enumVariantOrdinal;
+                nc.witnessTypeParamIndex = c.witnessTypeParamIndex;
+                nc.witnessSiteNullable = c.witnessSiteNullable;
                 ne.conditions.push_back(std::move(nc));
             }
             out->whenEntries.push_back(std::move(ne));

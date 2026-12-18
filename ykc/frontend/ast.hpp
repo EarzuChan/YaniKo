@@ -60,6 +60,25 @@ enum class AssignOp : uint8_t {
     RemAssign
 };
 
+struct AstPrecomputedConst {
+    enum class Kind : uint8_t {
+        None = 0,
+        Int,
+        UInt,
+        Float,
+        Bool,
+        Char,
+        String
+    };
+    Kind kind = Kind::None;
+    int64_t intVal = 0;
+    uint64_t uintVal = 0;
+    double floatVal = 0.0;
+    bool boolVal = false;
+    uint32_t charVal = 0;
+    std::string strVal;
+};
+
 struct AstTypeName {
     SourceLoc loc;
     std::string name;
@@ -71,6 +90,8 @@ struct AstTypeName {
     std::shared_ptr<AstTypeName> receiverType;
     std::vector<AstTypeName> funcParamTypes;
     std::shared_ptr<AstTypeName> funcReturnType;
+    // .yklib 预计算逻辑类型签名（用于剥离初始化器后的隐式类型声明）
+    std::string precomputedLogicalSig;
 };
 
 struct AstTypeParam {
@@ -340,6 +361,12 @@ struct AstFuncDecl {
     bool isExprBody = false;
     std::unique_ptr<AstExpr> body;
     uint64_t bodyTokenHash = 0;
+    // .yklib 无源码剥离元数据（保持 hasReturnType / returnType 原貌以确保签名指纹一致）
+    std::string strippedInferredReturnSig;
+    std::string strippedInferredReturnTypeName;
+    bool hasStrippedDefaultBody = false;
+    std::vector<uint8_t> precomputedForceSpecialize;
+    std::vector<uint8_t> precomputedNeedsWitness;
 };
 
 struct AstPropertyAccessor {
@@ -351,6 +378,7 @@ struct AstPropertyAccessor {
     bool isExprBody = false;
     std::unique_ptr<AstExpr> body;
     uint64_t bodyTokenHash = 0;
+    bool hasStrippedBody = false;
 };
 
 struct AstGlobalVarDecl {
@@ -371,6 +399,7 @@ struct AstGlobalVarDecl {
     std::unique_ptr<AstExpr> delegateExpr;
     AstPropertyAccessor getter;
     AstPropertyAccessor setter;
+    AstPrecomputedConst precomputedConst;
 };
 
 struct AstTypeAliasDecl {
@@ -418,6 +447,10 @@ struct AstStructFieldDecl {
     std::unique_ptr<AstExpr> delegateExpr;
     AstPropertyAccessor getter;
     AstPropertyAccessor setter;
+    AstPrecomputedConst precomputedConst;
+    uint8_t precomputedBackingMode = 0; // 0 = 自动推断，1 = 无支持字段，2 = 有支持字段
+    bool hasStrippedDefault = false;
+    std::string strippedDelegateTypeSig;
 };
 
 struct AstEnumVariantDecl {
@@ -462,6 +495,10 @@ struct AstTypeDecl {
     std::unique_ptr<AstTypeDecl> companion;
     std::vector<std::unique_ptr<AstTypeDecl>> nestedTypes;
     uint64_t bodyTokenHash = 0;
+    bool hasStrippedInitBlock = false;
+    bool hasHiddenSealedSubtype = false;
+    std::vector<uint8_t> hasStrippedSuperDelegates;
+    std::vector<uint8_t> precomputedNeedsRuntimeType;
 };
 
 using AstStructDecl = AstTypeDecl;

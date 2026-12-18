@@ -41,6 +41,7 @@ struct SymbolicExpr {
     std::vector<std::string> argumentKeys;
     bool localBinding = false;
     std::string boundGlobal;
+    std::shared_ptr<AstExpr> synthesizedAst;
 };
 struct LogicalType {
     const AstTypeDecl* declaration;

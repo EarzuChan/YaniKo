@@ -69,7 +69,7 @@ rule("yk.common")
     end)
 rule_end()
 
--- 运行时核心（C11，严禁引用 ykrt_vm 符号）
+-- 运行时核心（C11，严禁引用 ykrt_vm / ykc / ykdev 符号）
 target("ykrt_core")
     set_kind("static")
     add_rules("yk.common")
@@ -78,7 +78,9 @@ target("ykrt_core")
         "ykrt/core/space.c",
         "ykrt/core/pe_loader.c",
         "ykrt/core/gc_string.c",
-        "ykrt/core/format.c"
+        "ykrt/core/format.c",
+        "ykrt/core/callback_trampoline.c",
+        "ykrt/core/yklib_loader.c"
     )
     add_includedirs("include", { public = true })
     add_includedirs("ykrt")
@@ -115,17 +117,22 @@ target("ykrt_core")
             outdata = os.iorunv(llvm_nm, { "--undefined-only", lib_file })
         else
             local dumpbin = find_program("dumpbin")
-            assert(dumpbin, "neither llvm-nm nor dumpbin found to verify ykrt_core has zero ykrt_vm references")
+            assert(dumpbin, "neither llvm-nm nor dumpbin found to verify ykrt_core symbol isolation")
             outdata = os.iorunv(dumpbin, { "/SYMBOLS", lib_file })
         end
 
         for _, line in ipairs((outdata or ""):split("\n", { plain = true })) do
             local is_undef = (llvm_nm ~= nil) or (line:find("UNDEF", 1, true) ~= nil)
-            if is_undef and (line:find("ykvm_", 1, true) or line:find("yk_vm_", 1, true) or line:find("ykb_", 1, true) or line:find("yk_vm_install", 1, true)) then
-                raise("ykrt_core must not reference ykrt_vm symbols, found: " .. line)
+            if is_undef then
+                if line:find("ykvm_", 1, true) or line:find("yk_vm_", 1, true) or line:find("ykb_", 1, true) or line:find("yk_vm_install", 1, true) then
+                    raise("ykrt_core must not reference ykrt_vm symbols, found: " .. line)
+                end
+                if line:find("yk_compile", 1, true) or line:find("yk_plugin_", 1, true) or line:find("yk_dev_", 1, true) or line:find("@yk@@", 1, true) or line:find("_ZN2yk", 1, true) then
+                    raise("ykrt_core must not reference ykc/ykdev symbols, found: " .. line)
+                end
             end
         end
-        cprint("${color.success}[check] Verified ykrt_core has zero references to ykrt_vm symbols")
+        cprint("${color.success}[check] Verified ykrt_core has zero references to ykrt_vm/ykc/ykdev symbols")
     end)
 target_end()
 
@@ -237,7 +244,8 @@ target("ykc")
         "ykc/backend/bytecode_emitter.cpp",
         "ykc/backend/mangler.cpp",
         "ykc/backend/c11_emitter.cpp",
-        "ykc/compiler_api.cpp"
+        "ykc/compiler_api.cpp",
+        "ykc/yklib_archive.cpp"
     )
     add_includedirs("include", { public = true })
     add_includedirs("ykc", "ykrt", yk_gen_dir())
@@ -288,6 +296,17 @@ target("ykc")
     end)
 target_end()
 
+-- 开发期热更新编排库（C++20）
+target("ykdev")
+    set_kind("static")
+    add_rules("yk.common")
+    set_targetdir(yk_lib_dir())
+    add_deps("ykc", "ykrt_vm", "ykrt_core")
+    add_files("ykdev/dev_session.cpp")
+    add_includedirs("include", { public = true })
+    add_includedirs("ykdev", "ykc", "ykrt")
+target_end()
+
 -- 最小宿主壳：yani-host.exe
 target("yani_host")
     set_kind("binary")
@@ -304,7 +323,7 @@ target("yani")
     set_kind("binary")
     add_rules("yk.common")
     set_targetdir(yk_bin_dir())
-    add_deps("ykc", "ykrt_vm", "ykrt_core", "ykimage_support")
+    add_deps("ykdev", "ykc", "ykrt_vm", "ykrt_core", "ykimage_support")
     add_files(
         "cli/main.cpp",
         "cli/discovery.cpp",
@@ -505,12 +524,13 @@ target("yk_tests")
     set_kind("binary")
     add_rules("yk.common")
     set_targetdir(yk_bin_dir())
-    add_deps("ykc", "ykrt_vm", "ykrt_core", "c_header_check", "yk_plugin_probe", "yk_plugin_mismatch", "yk_plugin_context", "yk_plugin_guard", "yk_plugin_invalid")
+    add_deps("ykdev", "ykc", "ykrt_vm", "ykrt_core", "c_header_check", "yk_plugin_probe", "yk_plugin_mismatch", "yk_plugin_context", "yk_plugin_guard", "yk_plugin_invalid")
     add_deps("c_aot_image_header_check", "yk_ext_test", "yk_std_modules", "yani", "yani_host", { inherit = false })
     add_files(
         "tests/main.cpp",
         "tests/unit/test_frontend.cpp",
         "tests/unit/test_m5.cpp",
+        "tests/unit/test_m6.cpp",
         "tests/unit/test_lowering.cpp",
         "tests/unit/test_runtime_vm.cpp",
         "tests/unit/test_aot.cpp",
@@ -620,10 +640,10 @@ if not yk_is_cross() then
         set_kind("binary")
         add_rules("yk.common")
         set_targetdir(yk_bin_dir())
-        add_deps("ykc", "ykrt_vm", "ykrt_core")
+        add_deps("ykdev", "ykc", "ykrt_vm", "ykrt_core")
         add_deps("host_mod_images", "yk_std_modules", "yani", "yk_ext_test", "yk_ext_iso_a", "yk_ext_iso_b", { inherit = false })
-        add_files("tests/host/host_tests.cpp")
-        add_includedirs("include")
+        add_files("tests/host/host_tests.cpp", "tests/host/c11_host_suite.c")
+        add_includedirs("include", "tests/host")
         on_load(function(target)
             local arch_tag = is_arch("arm64") and "arm64" or "x64"
             local plat = get_config("plat") or "windows"
@@ -682,6 +702,7 @@ task("format-check")
             "include/**.h", "include/**.hpp",
             "ykrt/**.h", "ykrt/**.c",
             "ykc/**.h", "ykc/**.hpp", "ykc/**.cpp",
+            "ykdev/**.h", "ykdev/**.hpp", "ykdev/**.cpp",
             "cli/**.h", "cli/**.hpp", "cli/**.c", "cli/**.cpp",
             "tests/**.h", "tests/**.hpp", "tests/**.c", "tests/**.cpp",
         }

@@ -1,4 +1,5 @@
 #include "common/manifest.hpp"
+#include "yklib_archive.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -600,8 +601,58 @@ bool parseManifestYaml(const std::string& yamlText, const std::string& filePath,
             continue;
         }
 
-        if (key == "plugins" || key == "targets") {
-            // 预留字段（M5/M6），跳过其块内容
+        if (key == "targets") {
+            std::vector<std::string> rawTargets;
+            if (!val.empty()) {
+                if (!parseInlineStringList(val, ln.lineNo, filePath, rawTargets, outError)) {
+                    return false;
+                }
+                ++i;
+            } else {
+                ++i;
+                int listIndent = -1;
+                while (i < lines.size() && lines[i].indent > 0) {
+                    const auto& sub = lines[i];
+                    if (listIndent < 0) {
+                        listIndent = sub.indent;
+                    } else if (sub.indent != listIndent) {
+                        outError = filePath + ":" + std::to_string(sub.lineNo) + ": inconsistent indentation in targets";
+                        return false;
+                    }
+                    if (sub.text.size() < 2 || sub.text[0] != '-' || sub.text[1] != ' ') {
+                        outError = filePath + ":" + std::to_string(sub.lineNo) + ": expected '- <arch>' sequence item in targets";
+                        return false;
+                    }
+                    std::string archVal;
+                    bool quoted = false;
+                    if (!parseScalarValue(sub.text.substr(2), sub.lineNo, filePath, archVal, quoted, outError)) {
+                        return false;
+                    }
+                    rawTargets.push_back(std::move(archVal));
+                    ++i;
+                }
+            }
+            if (rawTargets.empty()) {
+                outError = filePath + ":" + std::to_string(ln.lineNo) + ": 'targets' list cannot be empty (expected 'x64' and/or 'arm64')";
+                return false;
+            }
+            std::unordered_set<std::string> seenTargets;
+            for (const auto& t : rawTargets) {
+                if (t != "x64" && t != "arm64") {
+                    outError = filePath + ":" + std::to_string(ln.lineNo) + ": unsupported target architecture '" + t + "' in 'targets' (expected 'x64' or 'arm64')";
+                    return false;
+                }
+                if (!seenTargets.insert(t).second) {
+                    outError = filePath + ":" + std::to_string(ln.lineNo) + ": duplicate target architecture '" + t + "' in 'targets'";
+                    return false;
+                }
+                out.targets.push_back(t);
+            }
+            continue;
+        }
+
+        if (key == "plugins") {
+            // 预留字段（M5），跳过其块内容
             ++i;
             while (i < lines.size() && lines[i].indent > 0) {
                 ++i;
@@ -689,11 +740,20 @@ bool loadModuleGraph(const std::string& entryDirOrYaml, const std::string& stdDi
     struct GraphState {
         std::unordered_map<std::string, int> visitState; // 0=unvisited, 1=visiting, 2=done
         std::unordered_map<std::string, std::string> nameToYamlPath;
+        std::unordered_map<std::string, std::pair<std::string, bool>> explicitDepPaths; // name -> (absPath, isYklib)
         std::vector<std::string> stack;
         std::vector<LoadedModuleNode> topo;
         std::string stdYamlAbs;
         bool hasStd = false;
     } state;
+
+    auto isYklibFilePath = [](const fs::path& p) -> bool {
+        std::string ext = pathToUtf8(p.extension());
+        for (char& c : ext) {
+            c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        }
+        return ext == ".yklib";
+    };
 
     if (!stdDir.empty()) {
         fs::path sp = utf8Path(stdDir);
@@ -707,7 +767,162 @@ bool loadModuleGraph(const std::string& entryDirOrYaml, const std::string& stdDi
         }
     }
 
-    auto visit = [&](auto&& self, const std::string& yamlAbsPath, bool allowStd) -> bool {
+    // 预扫描可达源码清单中显式声明的依赖路径，供传递 .yklib 依赖按模块名优先匹配
+    {
+        std::unordered_set<std::string> preScanned;
+        auto preScan = [&](auto&& self, const std::string& yamlAbs) -> void {
+            if (!preScanned.insert(yamlAbs).second) {
+                return;
+            }
+            ModuleManifest mm;
+            std::string dummyErr;
+            if (!loadManifestFile(yamlAbs, mm, dummyErr, true)) {
+                return;
+            }
+            fs::path curDir = utf8Path(mm.manifestDir);
+            for (const auto& dep : mm.dependencies) {
+                if (dep.name == "std") {
+                    continue;
+                }
+                fs::path dp = utf8Path(dep.path);
+                if (dp.is_relative()) {
+                    dp = curDir / dp;
+                }
+                bool isPkg = isYklibFilePath(dp);
+                if (!isPkg && fs::is_directory(dp, ec)) {
+                    dp /= "yaniko.module.yaml";
+                }
+                fs::path dpAbs = fs::weakly_canonical(dp, ec);
+                if (ec) {
+                    dpAbs = fs::absolute(dp, ec);
+                }
+                if (fs::exists(dpAbs, ec)) {
+                    std::string dpStr = pathToUtf8(dpAbs);
+                    state.explicitDepPaths.try_emplace(dep.name, std::make_pair(dpStr, isPkg));
+                    if (!isPkg) {
+                        self(self, dpStr);
+                    }
+                }
+            }
+        };
+        preScan(preScan, pathToUtf8(entryAbs));
+    }
+
+    auto visitYklib = [&](auto&& selfVisit, auto&& selfYklib, const std::string& yklibAbsPath, const std::string& expectedName, const std::string& referrerLoc) -> bool {
+        auto it = state.visitState.find(yklibAbsPath);
+        if (it != state.visitState.end()) {
+            if (it->second == 2) {
+                return true;
+            }
+            if (it->second == 1) {
+                std::string cycle;
+                for (const auto& s : state.stack) {
+                    if (!cycle.empty()) {
+                        cycle += " -> ";
+                    }
+                    cycle += s;
+                }
+                cycle += " -> " + yklibAbsPath;
+                outError = "cyclic module dependency detected: " + cycle;
+                return false;
+            }
+        }
+
+        std::ifstream ifs(utf8Path(yklibAbsPath), std::ios::binary | std::ios::ate);
+        if (!ifs) {
+            outError = referrerLoc + "failed to open precompiled package '" + yklibAbsPath + "'";
+            return false;
+        }
+        std::streamsize fsz = ifs.tellg();
+        if (fsz < 0) {
+            outError = referrerLoc + "failed to read size of precompiled package '" + yklibAbsPath + "'";
+            return false;
+        }
+        ifs.seekg(0, std::ios::beg);
+        std::vector<uint8_t> bytes(static_cast<size_t>(fsz));
+        if (fsz > 0 && !ifs.read(reinterpret_cast<char*>(bytes.data()), fsz)) {
+            outError = referrerLoc + "failed to read precompiled package '" + yklibAbsPath + "'";
+            return false;
+        }
+
+        YklibManifestContract mc;
+        std::string mcErr;
+        if (!inspectYklibManifest(bytes.data(), bytes.size(), mc, mcErr)) {
+            outError = referrerLoc + "invalid precompiled package '" + yklibAbsPath + "': " + mcErr;
+            return false;
+        }
+        if (!expectedName.empty() && mc.moduleName != expectedName) {
+            outError = referrerLoc + "dependency key '" + expectedName + "' does not match .yklib module name '" + mc.moduleName + "'";
+            return false;
+        }
+
+        auto existingName = state.nameToYamlPath.find(mc.moduleName);
+        if (existingName != state.nameToYamlPath.end() && existingName->second != yklibAbsPath) {
+            outError = "duplicate module name '" + mc.moduleName + "' at '" + yklibAbsPath + "' and '" + existingName->second + "'";
+            return false;
+        }
+        state.nameToYamlPath[mc.moduleName] = yklibAbsPath;
+        state.visitState[yklibAbsPath] = 1;
+        state.stack.push_back(mc.moduleName);
+
+        LoadedModuleNode node;
+        node.isPrecompiledYklib = true;
+        node.yklibPath = yklibAbsPath;
+        node.yklibBytes = std::move(bytes);
+        node.manifest.name = mc.moduleName;
+        node.manifest.version = mc.moduleVersion;
+        node.manifest.manifestPath = yklibAbsPath;
+        fs::path pkgParent = utf8Path(yklibAbsPath).parent_path();
+        node.manifest.manifestDir = pathToUtf8(pkgParent);
+
+        if (mc.moduleName != "std" && state.hasStd) {
+            if (!selfVisit(selfVisit, selfYklib, state.stdYamlAbs, true)) {
+                return false;
+            }
+            node.directDeps.push_back({"std", true});
+        }
+
+        for (const auto& tdep : mc.directDeps) {
+            if (tdep.name == "std") {
+                continue;
+            }
+            bool resolvedDep = false;
+            if (auto eit = state.explicitDepPaths.find(tdep.name); eit != state.explicitDepPaths.end()) {
+                if (eit->second.second) {
+                    if (!selfYklib(selfVisit, selfYklib, eit->second.first, tdep.name, yklibAbsPath + ": ")) {
+                        return false;
+                    }
+                } else {
+                    if (!selfVisit(selfVisit, selfYklib, eit->second.first, false)) {
+                        return false;
+                    }
+                }
+                resolvedDep = true;
+            } else {
+                fs::path sibCand = pkgParent / (tdep.name + ".yklib");
+                if (fs::exists(sibCand, ec) && fs::is_regular_file(sibCand, ec)) {
+                    fs::path sibAbs = fs::weakly_canonical(sibCand, ec);
+                    std::string sibStr = pathToUtf8(ec ? fs::absolute(sibCand) : sibAbs);
+                    if (!selfYklib(selfVisit, selfYklib, sibStr, tdep.name, yklibAbsPath + ": ")) {
+                        return false;
+                    }
+                    resolvedDep = true;
+                }
+            }
+            if (!resolvedDep && tdep.isApi) {
+                outError = yklibAbsPath + ": precompiled package '" + mc.moduleName + "' requires transitive 'api: true' dependency '" + tdep.name + "', which was not found";
+                return false;
+            }
+            node.directDeps.push_back({tdep.name, tdep.isApi});
+        }
+
+        state.stack.pop_back();
+        state.visitState[yklibAbsPath] = 2;
+        state.topo.push_back(std::move(node));
+        return true;
+    };
+
+    auto visit = [&](auto&& self, auto&& selfYklib, const std::string& yamlAbsPath, bool allowStd) -> bool {
         auto it = state.visitState.find(yamlAbsPath);
         if (it != state.visitState.end()) {
             if (it->second == 2) {
@@ -747,7 +962,7 @@ bool loadModuleGraph(const std::string& entryDirOrYaml, const std::string& stdDi
 
         // 所有非 std 模块默认隐式 api: true 依赖 std
         if (manifest.name != "std" && state.hasStd) {
-            if (!self(self, state.stdYamlAbs, true)) {
+            if (!self(self, selfYklib, state.stdYamlAbs, true)) {
                 return false;
             }
             node.directDeps.push_back({"std", true});
@@ -763,6 +978,23 @@ bool loadModuleGraph(const std::string& entryDirOrYaml, const std::string& stdDi
             if (depPath.is_relative()) {
                 depPath = curDir / depPath;
             }
+            if (isYklibFilePath(depPath)) {
+                fs::path depAbs = fs::weakly_canonical(depPath, ec);
+                if (ec) {
+                    depAbs = fs::absolute(depPath, ec);
+                }
+                if (!fs::exists(depAbs, ec) || !fs::is_regular_file(depAbs, ec)) {
+                    outError = manifest.manifestPath + ":" + std::to_string(dep.line) + ": dependency '" + dep.name + "' .yklib package not found at '" + pathToUtf8(depAbs) + "'";
+                    return false;
+                }
+                std::string locPrefix = manifest.manifestPath + ":" + std::to_string(dep.line) + ": ";
+                if (!selfYklib(self, selfYklib, pathToUtf8(depAbs), dep.name, locPrefix)) {
+                    return false;
+                }
+                node.directDeps.push_back({dep.name, dep.isApi});
+                continue;
+            }
+
             if (fs::is_directory(depPath, ec)) {
                 depPath /= "yaniko.module.yaml";
             }
@@ -783,7 +1015,7 @@ bool loadModuleGraph(const std::string& entryDirOrYaml, const std::string& stdDi
                 outError = manifest.manifestPath + ":" + std::to_string(dep.line) + ": dependency key '" + dep.name + "' does not match target module name '" + depCheck.name + "'";
                 return false;
             }
-            if (!self(self, depAbsStr, false)) {
+            if (!self(self, selfYklib, depAbsStr, false)) {
                 return false;
             }
             node.directDeps.push_back({dep.name, dep.isApi});
@@ -796,6 +1028,14 @@ bool loadModuleGraph(const std::string& entryDirOrYaml, const std::string& stdDi
     };
 
     std::string entryAbsStr = pathToUtf8(entryAbs);
+    if (isYklibFilePath(entryAbs)) {
+        if (!visitYklib(visit, visitYklib, entryAbsStr, "", "")) {
+            return false;
+        }
+        outTopoOrder = std::move(state.topo);
+        return true;
+    }
+
     bool entryIsStd = false;
     if (state.hasStd) {
         std::error_code eqEc;
@@ -808,7 +1048,7 @@ bool loadModuleGraph(const std::string& entryDirOrYaml, const std::string& stdDi
             entryIsStd = true;
         }
     }
-    if (!visit(visit, entryAbsStr, entryIsStd)) {
+    if (!visit(visit, visitYklib, entryAbsStr, entryIsStd)) {
         return false;
     }
 

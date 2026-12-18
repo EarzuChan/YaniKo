@@ -1,0 +1,6 @@
+fun <T> castNullableList(xs: List<String>?): T = xs as T
+
+fun main() {
+    val list: ArrayList<String> = castNullableList<ArrayList<String>>(null)
+    println(list.size)
+}

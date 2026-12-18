@@ -69,6 +69,22 @@ TypeTable::TypeTable() {
     m_types[m_string].refOffsets.push_back(0u);
     m_anyRef = addBuiltin(TypeKind::AnyRef, "AnyRef", 8u, 8u, true);
     m_types[m_anyRef].refOffsets.push_back(0u);
+    m_nativeHandle = addBuiltin(TypeKind::NativeHandle, "NativeHandle", 8u, 8u, true);
+    m_types[m_nativeHandle].refOffsets.push_back(0u);
+    {
+        TypeId twId = static_cast<TypeId>(m_types.size());
+        TypeInfo tw;
+        tw.id = twId;
+        tw.kind = TypeKind::TypeWitness;
+        tw.name = "$TypeWitness";
+        tw.mangleName = "$TypeWitness";
+        tw.typeHash = computeTypeHash("$TypeWitness");
+        tw.size = 24u;
+        tw.align = 8u;
+        tw.hasRefs = false;
+        m_types.push_back(std::move(tw));
+        m_typeWitness = twId;
+    }
 }
 
 TypeId TypeTable::addBuiltin(TypeKind kind, std::string name, uint32_t size, uint32_t align, bool hasRefs) {
@@ -571,6 +587,7 @@ TypeId TypeTable::createSharedGenericView(TypeId canonicalId, const std::string&
     TypeId id = static_cast<TypeId>(m_types.size());
     view.id = id;
     view.name = displayName;
+    view.runtimeName.clear();
     view.genericBaseName = genericBaseName;
     view.genericDisplayArgs = std::move(displayArgs);
     view.genericArgIsShared = std::move(argIsShared);
@@ -897,7 +914,7 @@ bool TypeTable::isAggregate(TypeId id) const {
     if (ti.kind == TypeKind::Enum) {
         return ti.isPayloadEnum;
     }
-    return ti.kind == TypeKind::Struct || ti.kind == TypeKind::InlineArray || ti.kind == TypeKind::Range;
+    return ti.kind == TypeKind::Struct || ti.kind == TypeKind::InlineArray || ti.kind == TypeKind::Range || ti.kind == TypeKind::TypeWitness;
 }
 
 bool TypeTable::isReference(TypeId id) const {
@@ -905,7 +922,7 @@ bool TypeTable::isReference(TypeId id) const {
     if (ti.kind == TypeKind::Nullable) {
         return !ti.isNullableValue;
     }
-    return ti.kind == TypeKind::String || ti.kind == TypeKind::AnyRef || ti.kind == TypeKind::Interface || ti.kind == TypeKind::Class || ti.kind == TypeKind::Function || ti.kind == TypeKind::RawArray;
+    return ti.kind == TypeKind::String || ti.kind == TypeKind::AnyRef || ti.kind == TypeKind::NativeHandle || ti.kind == TypeKind::Interface || ti.kind == TypeKind::Class || ti.kind == TypeKind::Function || ti.kind == TypeKind::RawArray;
 }
 
 bool TypeTable::isNullable(TypeId id) const {
@@ -1011,6 +1028,245 @@ uint32_t TypeTable::intBitWidth(TypeId id) const {
     default:
         return 32u;
     }
+}
+
+std::string TypeTable::hostTypeSigOf(TypeId id) const {
+    if (!isValid(id)) {
+        return "<invalid>";
+    }
+    const TypeInfo& ti = get(id);
+    switch (ti.kind) {
+    case TypeKind::Unit:
+        return "Unit";
+    case TypeKind::Nothing:
+        return "Nothing";
+    case TypeKind::NullableNothing:
+        return "Nothing?";
+    case TypeKind::Boolean:
+        return "Boolean";
+    case TypeKind::I8:
+        return "Byte";
+    case TypeKind::I16:
+        return "Short";
+    case TypeKind::I32:
+        return "Int";
+    case TypeKind::I64:
+        return "Long";
+    case TypeKind::U8:
+        return "UByte";
+    case TypeKind::U16:
+        return "UShort";
+    case TypeKind::U32:
+        return "UInt";
+    case TypeKind::U64:
+        return "ULong";
+    case TypeKind::NInt:
+        return "NInt";
+    case TypeKind::NUInt:
+        return "NUInt";
+    case TypeKind::F32:
+        return "Float";
+    case TypeKind::F64:
+        return "Double";
+    case TypeKind::Char:
+        return "Char";
+    case TypeKind::String:
+        return "String";
+    case TypeKind::AnyRef:
+        return "AnyRef";
+    case TypeKind::NativeHandle:
+        return "NativeHandle";
+    case TypeKind::Nullable: {
+        std::string inner = hostTypeSigOf(ti.elemType);
+        if (isValid(ti.elemType) && get(ti.elemType).kind == TypeKind::Function) {
+            return "(" + inner + ")?";
+        }
+        return inner + "?";
+    }
+    case TypeKind::InlineArray:
+        return "InlineArray<" + hostTypeSigOf(ti.elemType) + "," + std::to_string(ti.arrayLen) + ">";
+    case TypeKind::RawArray:
+        return "RawArray<" + hostTypeSigOf(ti.elemType) + ">";
+    case TypeKind::Range:
+        return "Range<" + hostTypeSigOf(ti.elemType) + ">";
+    case TypeKind::Function: {
+        std::string s = "Fn(";
+        for (size_t i = 0; i < ti.funcParamTypes.size(); ++i) {
+            if (i > 0) {
+                s += ",";
+            }
+            s += hostTypeSigOf(ti.funcParamTypes[i]);
+        }
+        s += ")->" + hostTypeSigOf(ti.funcReturnType);
+        return s;
+    }
+    default:
+        break;
+    }
+    if (ti.kind == TypeKind::Class && ti.isBuiltinArray) {
+        return "Array<" + hostTypeSigOf(builtinArrayElemType(id)) + ">";
+    }
+    if (!ti.genericBaseName.empty()) {
+        std::string base = ti.mangleName.empty() ? ti.genericBaseName : ti.mangleName.substr(0, ti.mangleName.find('$'));
+        std::string s = base + "<";
+        for (size_t i = 0; i < ti.genericDisplayArgs.size(); ++i) {
+            if (i > 0) {
+                s += ",";
+            }
+            s += hostTypeSigOf(ti.genericDisplayArgs[i]);
+        }
+        s += ">";
+        return s;
+    }
+    if (!ti.mangleName.empty()) {
+        return ti.mangleName.substr(0, ti.mangleName.find("$f"));
+    }
+    return ti.name;
+}
+
+namespace {
+
+uint8_t callbackRuntimeTypeKind(const TypeTable& types, TypeId id) {
+    switch (types.get(id).kind) {
+    case TypeKind::Unit:
+        return 0u; // YK_TYPE_UNIT
+    case TypeKind::Boolean:
+        return 1u; // YK_TYPE_BOOL
+    case TypeKind::I8:
+        return 2u; // YK_TYPE_I8
+    case TypeKind::I16:
+        return 3u; // YK_TYPE_I16
+    case TypeKind::I32:
+        return 4u; // YK_TYPE_I32
+    case TypeKind::I64:
+    case TypeKind::NInt:
+        return 5u; // YK_TYPE_I64
+    case TypeKind::U8:
+        return 6u; // YK_TYPE_U8
+    case TypeKind::U16:
+        return 7u; // YK_TYPE_U16
+    case TypeKind::U32:
+        return 8u; // YK_TYPE_U32
+    case TypeKind::U64:
+    case TypeKind::NUInt:
+        return 9u; // YK_TYPE_U64
+    case TypeKind::F32:
+        return 10u; // YK_TYPE_F32
+    case TypeKind::F64:
+        return 11u; // YK_TYPE_F64
+    case TypeKind::Char:
+        return 12u; // YK_TYPE_CHAR
+    case TypeKind::Struct:
+        return 14u; // YK_TYPE_STRUCT
+    default:
+        return 0u;
+    }
+}
+
+bool collectArm64HfaElements(const TypeTable& types, TypeId id, uint8_t& ioElemKind, uint32_t& ioCount) {
+    if (!types.isValid(id)) {
+        return false;
+    }
+    const TypeInfo& ti = types.get(id);
+    if (ti.kind == TypeKind::F32 || ti.kind == TypeKind::F64) {
+        uint8_t ek = (ti.kind == TypeKind::F32) ? 1u : 2u;
+        if (ioElemKind == 0u) {
+            ioElemKind = ek;
+        } else if (ioElemKind != ek) {
+            return false;
+        }
+        ioCount += 1u;
+        return ioCount <= 4u;
+    }
+    if (ti.kind == TypeKind::InlineArray) {
+        if (ti.arrayLen == 0u || ti.arrayLen > 4u) {
+            return false;
+        }
+        for (uint32_t i = 0u; i < ti.arrayLen; ++i) {
+            if (!collectArm64HfaElements(types, ti.elemType, ioElemKind, ioCount)) {
+                return false;
+            }
+        }
+        return true;
+    }
+    if (ti.kind == TypeKind::Struct) {
+        if (ti.fields.empty()) {
+            return false;
+        }
+        for (const auto& f : ti.fields) {
+            if (!collectArm64HfaElements(types, f.type, ioElemKind, ioCount)) {
+                return false;
+            }
+        }
+        return true;
+    }
+    return false;
+}
+
+void classifyArm64HfaType(const TypeTable& types, TypeId id, uint8_t& outKind, uint8_t& outCount) {
+    outKind = 0u;
+    outCount = 0u;
+    if (!types.isValid(id) || types.get(id).kind != TypeKind::Struct) {
+        return;
+    }
+    uint8_t ek = 0u;
+    uint32_t cnt = 0u;
+    if (!collectArm64HfaElements(types, id, ek, cnt) || cnt == 0u) {
+        return;
+    }
+    uint32_t elemSz = (ek == 1u) ? 4u : 8u;
+    if (((ek == 1u && cnt <= 4u) || (ek == 2u && cnt <= 2u)) && types.sizeOf(id) == cnt * elemSz) {
+        outKind = ek;
+        outCount = static_cast<uint8_t>(cnt);
+    }
+}
+
+} // namespace
+
+ComputedCallbackSig computeCallbackSigDesc(const TypeTable& types, TypeId funcType) {
+    ComputedCallbackSig out;
+    if (!types.isValid(funcType) || types.get(funcType).kind != TypeKind::Function) {
+        return out;
+    }
+    const TypeInfo& fti = types.get(funcType);
+    TypeId rt = fti.funcReturnType;
+    out.retRuntimeKind = callbackRuntimeTypeKind(types, rt);
+    if (types.isValid(rt) && rt != types.unitType()) {
+        uint32_t rsz = types.sizeOf(rt);
+        uint32_t ral = types.alignOf(rt);
+        out.retSize = static_cast<uint16_t>(rsz > 0u ? rsz : 1u);
+        out.retAlign = static_cast<uint8_t>(ral > 0u ? ral : 1u);
+        classifyArm64HfaType(types, rt, out.retHfaKind, out.retHfaCount);
+    }
+
+    uint32_t curOff = 0u;
+    uint32_t maxAlign = 1u;
+    out.params.reserve(fti.funcParamTypes.size());
+    for (TypeId pt : fti.funcParamTypes) {
+        uint32_t sz = types.sizeOf(pt);
+        uint32_t al = types.alignOf(pt);
+        if (sz == 0u) {
+            sz = 1u;
+        }
+        if (al == 0u) {
+            al = 1u;
+        }
+        if (al > maxAlign) {
+            maxAlign = al;
+        }
+        curOff = (curOff + al - 1u) & ~(al - 1u);
+        ComputedCallbackParam cp;
+        cp.runtimeKind = callbackRuntimeTypeKind(types, pt);
+        classifyArm64HfaType(types, pt, cp.hfaKind, cp.hfaCount);
+        cp.align = static_cast<uint8_t>(al);
+        cp.size = static_cast<uint16_t>(sz);
+        cp.frameOffset = static_cast<uint16_t>(curOff);
+        out.params.push_back(cp);
+        curOff += sz;
+    }
+    out.argsFrameAlign = static_cast<uint16_t>(maxAlign);
+    out.argsFrameSize = fti.funcParamTypes.empty() ? 0u : static_cast<uint16_t>((curOff + maxAlign - 1u) & ~(maxAlign - 1u));
+    return out;
 }
 
 } // namespace yk
