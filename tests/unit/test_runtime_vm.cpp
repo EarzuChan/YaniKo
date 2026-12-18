@@ -52,8 +52,12 @@ YK_TEST(ykb_magic_and_version_validation) {
     YK_ASSERT_EQ(yk_space_load_module(space, badMagic.data(), badMagic.size(), modName, sizeof(modName)), YK_ERR_BAD_MODULE);
 
     std::vector<uint8_t> badVer = good;
-    badVer[4] = 1;
+    badVer[4] = static_cast<uint8_t>(YK_YKB_FORMAT_MAJOR + 1u);
     YK_ASSERT_EQ(yk_space_load_module(space, badVer.data(), badVer.size(), modName, sizeof(modName)), YK_ERR_BAD_BYTECODE);
+
+    std::vector<uint8_t> legacyZeroVer = good;
+    legacyZeroVer[4] = 0u;
+    YK_ASSERT_EQ(yk_space_load_module(space, legacyZeroVer.data(), legacyZeroVer.size(), modName, sizeof(modName)), YK_ERR_BAD_BYTECODE);
 
     YK_ASSERT_EQ(yk_space_load_module(space, good.data(), good.size() / 2, modName, sizeof(modName)), YK_ERR_BAD_BYTECODE);
 
@@ -536,7 +540,7 @@ YK_TEST(gc_scans_conditional_typed_roots_and_ignores_dirty_union_bits) {
 
 namespace {
 
-int32_t vmNativeCallClosure(YkSpace* space, YkClosure* cb, int32_t x) {
+int32_t vmNativeCallClosure(YkSpace* space, yk::Fn<int32_t(int32_t)> cb, int32_t x) {
     int32_t res = 0;
     YkStatus st = yk_closure_call(space, cb, &x, &res);
     if (st == YK_ERR_PANIC) {
@@ -594,7 +598,7 @@ fun testPanicCaught(): Int {
     YkSpace* sp = yk_space_create();
     yk_space_register_std_natives(sp);
     YK_ASSERT_EQ(yk_space_load_module_file(sp, YK_STD_YKB_PATH, nullptr, 0u), YK_OK);
-    yk_space_register_native(sp, "vm_host.call_cb", yk_bind<&vmNativeCallClosure>());
+    YK_ASSERT_EQ(yk::bind_native<&vmNativeCallClosure>(sp, "vm_host.call_cb"), YK_OK);
     char modName[128] = {0};
     YK_ASSERT_EQ(yk_space_load_module(sp, bc.data(), bc.size(), modName, sizeof(modName)), YK_OK);
 
@@ -818,7 +822,7 @@ fun test(): String = callRefs("hi", true, 20, 22)
         YkSpace* sp = yk_space_create();
         yk_space_register_std_natives(sp);
         YK_ASSERT_EQ(yk_space_load_module_file(sp, YK_STD_YKB_PATH, nullptr, 0u), YK_OK);
-        yk_space_register_native(sp, "t.bind_refs", yk_bind<&bindConstRefs>());
+        YK_ASSERT_EQ(yk::bind_native<&bindConstRefs>(sp, "t.bind_refs"), YK_OK);
         char mn[64] = {0};
         YK_ASSERT_EQ(yk_space_load_module(sp, nativeBc.data(), nativeBc.size(), mn, sizeof(mn)), YK_OK);
         YkString* sOut = nullptr;
@@ -1061,7 +1065,7 @@ fun exercise(): Int {
             void* obj = yk_native_wrapper_new(space, nullptr, m4ex2TestFinalizer);
             memcpy(ret, &obj, sizeof(obj));
         };
-        YK_ASSERT_EQ(yk_space_register_native(sp, "test.allocTracked", makeTracked), YK_OK);
+        YK_ASSERT_EQ(yk::bind_raw_native(sp, "test.allocTracked", makeTracked, {"Int"}, "AnyRef"), YK_OK);
         YK_ASSERT_EQ(yk_space_load_module_file(sp, YK_STD_YKB_PATH, nullptr, 0u), YK_OK);
         YK_ASSERT_EQ(yk_space_load_module(sp, bc.data(), bc.size(), nullptr, 0u), YK_OK);
         int32_t res = -1;

@@ -154,7 +154,7 @@ private:
     YK_NOINLINE uint32_t lowerEquals(uint32_t lhsLocal, uint32_t rhsLocal, TypeId type, const SourceLoc& loc);
     YK_NOINLINE uint32_t lowerHashCode(uint32_t valLocal, TypeId type, const SourceLoc& loc);
     YK_NOINLINE uint32_t lowerToString(uint32_t valLocal, TypeId type, const SourceLoc& loc);
-    YK_NOINLINE uint32_t lowerTypeCheckValue(uint32_t srcLocal, TypeId srcType, TypeId targetType, int32_t enumVarOrd, bool isNegated, const SourceLoc& loc);
+    YK_NOINLINE uint32_t lowerTypeCheckValue(uint32_t srcLocal, TypeId srcType, TypeId targetType, int32_t enumVarOrd, bool isNegated, const SourceLoc& loc, const HirExpr* witnessExpr = nullptr, bool witnessSiteNullable = false);
     YK_NOINLINE uint32_t lowerIsNullCheck(uint32_t srcLocal, TypeId srcType, const SourceLoc& loc);
     YK_NOINLINE uint32_t lowerSafeMemberOrCall(const HirExpr& expr);
     YK_NOINLINE uint32_t lowerCallArgsAndEmit(uint32_t targetHirFuncId, const std::vector<HirCallArgInit>& callArgs, const std::vector<TypeId>& paramTypes, bool hasMutatingThis, uint32_t mutatingRecvLocal, TypeId retType,
@@ -173,8 +173,9 @@ private:
     std::vector<DeferScope> m_deferStack;
     std::vector<InlineBlockTarget> m_inlineBlockStack;
 
-    // 局部函数提升映射
+    // 局部函数与闭包提升映射
     std::vector<LirFunction> m_liftedFuncs;
+    std::unordered_map<const HirFunction*, uint32_t> m_liftedHirToLirId;
     std::unordered_map<uint32_t, uint32_t> m_localFuncToLirId;
     std::unordered_map<uint32_t, std::vector<HirCapture>> m_localFuncCaptures;
     std::vector<ActiveLocalFuncEntry> m_activeLocalFuncStack;

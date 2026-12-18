@@ -22,26 +22,64 @@ typedef struct YkSpaceModuleSlot {
     const YkModuleDesc* desc;
     void* globals;
     void* globals_alloc;
+    uint8_t* global_states;
     YkNativeFn* natives;
     void** externals;
     void** imports;
     YkVmImportTarget* import_vm_targets;
     YkSingletonSlot* singletons;
+    uint8_t failed;
+    char* failed_module_name;
 } YkSpaceModuleSlot;
+
+typedef enum YkNativeValProvideKind {
+    YK_PROVIDE_VALUE = 1,
+    YK_PROVIDE_REF = 2,
+    YK_PROVIDE_CONSTRUCT = 3
+} YkNativeValProvideKind;
+
+typedef struct YkStoredHostArg {
+    YkHostArgKind kind;
+    char* type_sig;
+    uint8_t* val_bytes;
+    size_t val_size;
+    char* utf8_str;
+    uint32_t utf8_len;
+    void* ref_obj;
+} YkStoredHostArg;
+
+typedef struct YkNativeValProvider {
+    char* name;
+    YkNativeValProvideKind kind;
+    char* type_sig;
+    uint8_t* val_bytes;
+    size_t val_size;
+    void* ref_obj;
+    char* ctor_qualified_type;
+    uint32_t ctor_arg_count;
+    YkStoredHostArg* ctor_args;
+} YkNativeValProvider;
 
 typedef struct YkNativeEntry {
     char* name;
     YkNativeFn fn;
+    uint8_t is_internal_std;
+    uint8_t is_val;
+    uint32_t param_count;
+    char** param_types;
+    char* return_type;
 } YkNativeEntry;
 
 typedef struct YkUnwindEntry {
     jmp_buf buf;
     struct YkUnwindEntry* prev;
     YkFrame* frame_watermark;
+    struct YkActiveCallbackCall* active_cb_watermark;
     size_t enter_depth;
     uint32_t native_depth_watermark;
     uint32_t singleton_init_watermark;
     void* vm_frame_watermark;
+    void* temp_alloc;
 } YkUnwindEntry;
 
 #define YKRT_GC_NUM_SIZE_CLASSES 23u
@@ -76,10 +114,69 @@ typedef struct YkExplicitRoot {
     uint32_t ref_count;
 } YkExplicitRoot;
 
+typedef struct YkHostClosureEnv {
+    YkObjHeader header;
+    YkHostClosureFn fn;
+    void* user_data;
+    YkHostCleanupFn cleanup;
+    uint32_t captured_ref_count;
+    uint32_t pad;
+    void* captured_refs[1];
+} YkHostClosureEnv;
+
+typedef struct YkPendingHostCleanup {
+    YkHostCleanupFn cleanup;
+    void* user_data;
+} YkPendingHostCleanup;
+
+#define YKRT_CALLBACK_POOL_CAPACITY 512u
+
+typedef struct YkCallbackHandle {
+    YkObjHeader header;
+    YkClosure* closure;
+    int32_t slot_id;
+    uint8_t closed;
+    uint8_t pad[3];
+} YkCallbackHandle;
+
+typedef struct YkActiveCallbackCall {
+    struct YkActiveCallbackCall* prev;
+    YkCallbackHandle* handle;
+    YkClosure* closure;
+} YkActiveCallbackCall;
+
+typedef struct YkSynthArrayDescEntry {
+    char* elem_type_sig;
+    char* runtime_name;
+    YkTypeDesc desc;
+} YkSynthArrayDescEntry;
+
+typedef struct YkProvenBodyOverride {
+    char* importer_module;
+    char* provider_module;
+    char* body_key;
+    uint64_t effective_hash;
+} YkProvenBodyOverride;
+
+struct YkValueRoot {
+    YkSpace* space;
+    struct YkValueRoot* prev;
+    struct YkValueRoot* next;
+    char* type_sig;
+    size_t value_size;
+    size_t value_align;
+    uint8_t* data;
+    void* data_alloc;
+    const YkTypeDesc* gc_desc;
+    YkTypeDesc* owned_descs;
+    uint32_t owned_desc_count;
+};
+
 struct YkSpace {
     char last_error[512];
     YkFrame* top_frame;
     volatile long owner_thread_id;
+    volatile long pinned_thread_id;
     uint32_t enter_depth;
     uint32_t native_depth;
     uint32_t vm_max_frames;
@@ -88,12 +185,22 @@ struct YkSpace {
     void* vm_state;
     YkSpaceModuleSlot* modules;
     uint32_t module_cap;
+    YkSpaceModuleSlot* retired_aot_modules;
+    uint32_t retired_aot_count;
+    uint32_t retired_aot_cap;
     YkUnwindEntry* unwind_top;
+    YkActiveCallbackCall* active_callbacks;
 
-    /* 原生函数按空间注册表 */
+    /* 原生函数、@Native val 提供项与宿主类型契约按空间注册表 */
     YkNativeEntry* natives;
     uint32_t native_count;
     uint32_t native_cap;
+    YkNativeValProvider* val_providers;
+    uint32_t val_provider_count;
+    uint32_t val_provider_cap;
+    YkHostTypeSpec* host_types;
+    uint32_t host_type_count;
+    uint32_t host_type_cap;
 
     /* 空间级 @External 权限、搜索目录与已加载外部 DLL 句柄（新建空间默认禁用） */
     int external_enabled;
@@ -128,12 +235,26 @@ struct YkSpace {
     size_t gc_heap_blocks_bytes;
     int gc_stress;
     int in_finalizer;
+    int in_host_cleanup;
+    YkValueRoot* value_roots;
+    YkPendingHostCleanup* pending_host_cleanups;
+    uint32_t pending_host_cleanup_count;
+    uint32_t pending_host_cleanup_cap;
+    YkSynthArrayDescEntry** synth_array_descs;
+    uint32_t synth_array_desc_count;
+    uint32_t synth_array_desc_cap;
 
-    /* 单例初始化状态栈（panic 回卷时标记为永久失败）与空间确定性身份哈希状态 */
+    /* 单例初始化状态栈（panic 回卷时标记为永久失败）、热替换临时视图与空间确定性身份哈希状态 */
     YkSingletonSlot** singleton_init_stack;
     uint32_t singleton_init_len;
     uint32_t singleton_init_cap;
     uint64_t identity_rng_state;
+    const YkHotSwapOverlayOps* hot_swap_overlay;
+    YkProvenBodyOverride* proven_body_overrides;
+    uint32_t proven_body_override_count;
+    uint32_t proven_body_override_cap;
+    YkProvenBodyOverride* pending_body_overrides;
+    uint32_t pending_body_override_count;
 };
 
 static inline uint8_t ykrt_obj_mark(const YkObjHeader* hdr) {
@@ -151,9 +272,23 @@ static inline void ykrt_obj_set_mark(YkObjHeader* hdr, uint8_t mark) {
 int32_t ykrt_string_cmp(const YkString* a, const YkString* b);
 void ykrt_space_enter(YkSpace* space);
 void ykrt_space_leave(YkSpace* space);
+YkStatus ykrt_space_check_thread_access(YkSpace* space);
 void ykrt_space_format_error(YkSpace* space, const char* fmt, ...);
+YkStatus ykrt_space_register_internal_native(YkSpace* space, const char* name, YkNativeFn fn);
 void ykrt_gc_init_space(YkSpace* space);
 void ykrt_gc_destroy_space(YkSpace* space);
+int ykrt_gc_reserve_host_cleanup(YkSpace* space);
+void ykrt_value_root_free_node(YkValueRoot* root);
+extern const YkVMethodEntry g_yk_default_base_vtable[YK_BASE_VTABLE_COUNT];
+extern const YkTypeDesc g_yk_anyref_slot_type_desc;
+extern const YkTypeDesc g_yk_host_closure_env_type_desc;
+extern const YkTypeDesc g_yk_callback_handle_type_desc;
+int ykrt_space_external_enabled(const YkSpace* space);
+int64_t ykrt_callback_address(YkSpace* space, YkCallbackHandle* handle);
+uint8_t ykrt_callback_is_closed(const YkCallbackHandle* handle);
+void ykrt_callback_close(YkSpace* space, YkCallbackHandle* handle);
+void ykrt_callback_sweep_orphan(YkSpace* space, YkCallbackHandle* handle);
+void ykrt_callback_destroy_space(YkSpace* space);
 void ykrt_scan_vm_roots(YkSpace* space, YkRootVisitFn visitor, void* ctx);
 void ykrt_vm_closure_trampoline(YkSpace* space, void* env, void* vm_ctx, const void* args, void* ret);
 void ykrt_call_vm_vmethod(YkSpace* space, void* vm_module, uint32_t vm_func_idx, void* args, void* ret);
@@ -163,6 +298,7 @@ YkStatus ykrt_image_acquire_from_file(YkSpace* space, const wchar_t* full_path, 
 void ykrt_image_release(YkLoadedImage* image);
 const YkModuleDesc* ykrt_image_desc(const YkLoadedImage* image);
 uint32_t ykrt_image_slot_id(const YkLoadedImage* image);
+YkStatus ykrt_yklib_select_runtime_payload(const uint8_t* yklib_data, size_t yklib_size, int prefer_aot, int allow_fallback, int vm_available, const uint8_t** out_payload, size_t* out_payload_size, char* err_buf, size_t err_cap);
 
 #ifdef __cplusplus
 }

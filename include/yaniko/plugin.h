@@ -121,6 +121,7 @@ typedef const YkPluginPass* (*YkGetPluginPass)(void);
 // 仅借用至本次调用结束。定义模块的插件无需重新加载。
 YkCompileResult* yk_compile_linked(const YkCompileModuleOptions* options, const YkPluginPass* passes, size_t count, const YkCompileResult* const* dependencies);
 YkCompileResult* yk_compile_with_plugins(const YkCompileModuleOptions* options, const YkPluginPass* passes, size_t count);
+YkCompileResult* yk_compile_linked_with_yklibs(const YkCompileModuleExOptions* options, const YkPluginPass* passes, size_t count, const YkCompileResult* const* dependencies);
 
 #ifdef __cplusplus
 }

@@ -43,6 +43,7 @@ enum class TypeKind : uint8_t {
     Char,
     String,
     AnyRef,
+    NativeHandle,
     Interface,
     Class,
     Struct,
@@ -52,7 +53,8 @@ enum class TypeKind : uint8_t {
     Nullable,
     NullableNothing,
     Function,
-    RawArray
+    RawArray,
+    TypeWitness
 };
 
 struct GcSubFieldInfo {
@@ -224,6 +226,12 @@ public:
     TypeId anyRefType() const {
         return m_anyRef;
     }
+    TypeId nativeHandleType() const {
+        return m_nativeHandle;
+    }
+    TypeId typeWitnessType() const {
+        return m_typeWitness;
+    }
 
     TypeId lookupBuiltin(const std::string& name) const;
     TypeId internArray(TypeId elemType, uint32_t len);
@@ -275,6 +283,7 @@ public:
     bool hasConditionalReferences(TypeId id) const;
     bool isSubtype(TypeId sub, TypeId sup) const;
     uint32_t intBitWidth(TypeId id) const;
+    std::string hostTypeSigOf(TypeId id) const;
 
     const std::vector<TypeInfo>& allTypes() const {
         return m_types;
@@ -312,6 +321,117 @@ private:
     TypeId m_char = INVALID_TYPE_ID;
     TypeId m_string = INVALID_TYPE_ID;
     TypeId m_anyRef = INVALID_TYPE_ID;
+    TypeId m_nativeHandle = INVALID_TYPE_ID;
+    TypeId m_typeWitness = INVALID_TYPE_ID;
 };
+
+// 只读宿主类型契约与 @Native 强签名元数据（与 runtime.h / aot.h 二进制布局编码对齐）
+enum class HostContractTypeKind : uint8_t {
+    Struct = 1,
+    Enum = 2,
+    Class = 3,
+    Interface = 4
+};
+
+constexpr uint32_t HOST_TYPE_FLAG_POD_VALUE = (1u << 0);
+constexpr uint32_t HOST_TYPE_FLAG_HAS_GC_REFS = (1u << 1);
+constexpr uint32_t HOST_TYPE_FLAG_HAS_INIT_BLOCK = (1u << 2);
+constexpr uint32_t HOST_TYPE_FLAG_HAS_FIELD_DEFAULTS = (1u << 3);
+constexpr uint32_t HOST_TYPE_FLAG_HAS_NON_PUBLIC_FIELDS = (1u << 4);
+constexpr uint32_t HOST_TYPE_FLAG_HAS_NON_PUBLIC_CTOR = (1u << 5);
+constexpr uint32_t HOST_TYPE_FLAG_HAS_CUSTOM_ACCESSORS = (1u << 6);
+constexpr uint32_t HOST_TYPE_FLAG_HAS_NON_POD_FIELD = (1u << 7);
+
+struct HostFieldContract {
+    std::string name;
+    std::string typeSig;
+    uint32_t offset = 0;
+    uint32_t size = 0;
+    uint32_t align = 1;
+    bool isMutable = false;
+};
+
+struct HostEnumVariantContract {
+    std::string name;
+    uint32_t ordinal = 0;
+    std::vector<HostFieldContract> payloadFields;
+};
+
+struct HostCtorContract {
+    std::vector<std::string> paramTypeSigs;
+    std::string exportSymbolKey;
+    bool hasHiddenContext = false;
+};
+
+struct HostPropContract {
+    std::string name;
+    std::string typeSig;
+    bool hasPublicSetter = false;
+    std::string getterSymbolKey;
+    std::string setterSymbolKey;
+    bool getterHasHiddenContext = false;
+    bool setterHasHiddenContext = false;
+};
+
+struct HostMethodContract {
+    std::string name;
+    std::vector<std::string> paramTypeSigs;
+    std::string retTypeSig;
+    bool isMutating = false;
+    std::string exportSymbolKey;
+    bool hasHiddenContext = false;
+};
+
+struct HostTypeContract {
+    std::string qualifiedName;
+    HostContractTypeKind kind = HostContractTypeKind::Struct;
+    uint32_t flags = 0;
+    uint64_t typeId = 0;
+    uint32_t size = 0;
+    uint32_t align = 1;
+    uint64_t layoutHash = 0;
+    std::vector<HostFieldContract> fields;
+    uint32_t enumPayloadOffset = 0;
+    std::vector<HostEnumVariantContract> variants;
+    std::vector<HostCtorContract> ctors;
+    std::vector<HostPropContract> props;
+    std::vector<HostMethodContract> methods;
+    TypeId typeIdInModule = INVALID_TYPE_ID;
+    TypeId valueArrayTypeId = INVALID_TYPE_ID;
+};
+
+struct HostValueArrayDesc {
+    std::string elemTypeSig;
+    TypeId arrayTypeId = INVALID_TYPE_ID;
+};
+
+struct HostNativeReq {
+    std::string name;
+    bool isVal = false;
+    std::vector<std::string> paramTypeSigs;
+    std::string retTypeSig;
+};
+
+struct ComputedCallbackParam {
+    uint8_t runtimeKind = 0;
+    uint8_t hfaKind = 0;
+    uint8_t hfaCount = 0;
+    uint8_t align = 1;
+    uint16_t size = 0;
+    uint16_t frameOffset = 0;
+};
+
+struct ComputedCallbackSig {
+    uint8_t retRuntimeKind = 0;
+    uint8_t retHfaKind = 0;
+    uint8_t retHfaCount = 0;
+    uint8_t retAlign = 1;
+    uint16_t retSize = 0;
+    uint16_t argsFrameSize = 0;
+    uint16_t argsFrameAlign = 1;
+    std::vector<ComputedCallbackParam> params;
+};
+
+ComputedCallbackSig computeCallbackSigDesc(const TypeTable& types, TypeId funcType);
 
 } // namespace yk

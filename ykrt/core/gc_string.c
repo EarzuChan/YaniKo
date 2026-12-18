@@ -125,11 +125,42 @@ static const YkITableEntry g_yk_string_itable[1] = {
     {YKRT_COMPARABLE_ANYREF_TYPE_HASH, 1u, 0u, g_yk_string_comparable_methods},
 };
 
-static const YkVMethodEntry g_yk_closure_base_vtable[YK_BASE_VTABLE_COUNT] = {
+const YkVMethodEntry g_yk_default_base_vtable[YK_BASE_VTABLE_COUNT] = {
     {default_vwrap_to_string, UINT32_MAX, 0u},
     {default_vwrap_hash_code, UINT32_MAX, 0u},
     {default_vwrap_equals, UINT32_MAX, 0u},
 };
+
+const YkTypeDesc g_yk_anyref_slot_type_desc = {YK_ANYREF_TYPE_ID, "AnyRef", YK_TYPE_ANYREF, (uint32_t)sizeof(void*), (uint32_t)sizeof(void*), 0u, NULL, 0u, 0u, 0u, NULL, NULL, 0u, NULL, NULL, 0u, NULL, 0u, 0u, 0u, NULL, 0u, NULL, 0ULL};
+
+const YkTypeDesc g_yk_host_closure_env_type_desc = {
+    0ULL, "<host_closure_env>", YK_TYPE_HOST_CLOSURE_ENV, (uint32_t)sizeof(YkHostClosureEnv), (uint32_t)sizeof(void*), 0u, NULL, 0u, 0u, 0u, NULL, NULL, 0u, NULL, NULL, 0u, NULL, 0u, 0u, 0u, NULL, 0u, NULL, 0ULL};
+
+static const uint32_t g_yk_callback_handle_ref_offsets[1] = {(uint32_t)offsetof(YkCallbackHandle, closure)};
+const YkTypeDesc g_yk_callback_handle_type_desc = {0ULL,
+                                                   "<callback_handle>",
+                                                   YK_TYPE_CALLBACK_HANDLE,
+                                                   (uint32_t)sizeof(void*),
+                                                   (uint32_t)sizeof(void*),
+                                                   1u,
+                                                   g_yk_callback_handle_ref_offsets,
+                                                   (uint32_t)sizeof(YkCallbackHandle),
+                                                   (uint32_t)sizeof(void*),
+                                                   0u,
+                                                   NULL,
+                                                   g_yk_default_base_vtable,
+                                                   0u,
+                                                   NULL,
+                                                   NULL,
+                                                   0u,
+                                                   NULL,
+                                                   0u,
+                                                   0u,
+                                                   0u,
+                                                   NULL,
+                                                   0u,
+                                                   NULL,
+                                                   0ULL};
 
 static const YkTypeDesc g_yk_opaque_type_desc = {0ULL, "Opaque", YK_TYPE_UNIT, (uint32_t)sizeof(YkObjHeader), (uint32_t)sizeof(void*), 0u, NULL, 0u, 0u, 0u, NULL, NULL, 0u, NULL, NULL, 0u, NULL, 0u, 0u, 0u, NULL, 0u, NULL};
 static const YkTypeDesc g_yk_string_type_desc = {YK_STRING_TYPE_ID,
@@ -155,11 +186,33 @@ static const YkTypeDesc g_yk_string_type_desc = {YK_STRING_TYPE_ID,
                                                  NULL,
                                                  0u,
                                                  NULL};
-static const YkTypeDesc g_yk_native_wrapper_type_desc = {
-    0x594B5F4E41545752ULL, "NativeWrapper", YK_TYPE_NATIVE_WRAPPER, (uint32_t)sizeof(YkNativeWrapper), (uint32_t)sizeof(void*), 0u, NULL, 0u, 0u, 0u, NULL, NULL, 0u, NULL, NULL, 0u, NULL, 0u, 0u, 0u, NULL, 0u, NULL};
+static const YkTypeDesc g_yk_native_wrapper_type_desc = {YK_NATIVE_HANDLE_TYPE_ID,
+                                                         "NativeHandle",
+                                                         YK_TYPE_NATIVE_WRAPPER,
+                                                         (uint32_t)sizeof(void*),
+                                                         (uint32_t)sizeof(void*),
+                                                         0u,
+                                                         NULL,
+                                                         (uint32_t)sizeof(YkNativeHandle),
+                                                         (uint32_t)sizeof(void*),
+                                                         0u,
+                                                         NULL,
+                                                         g_yk_default_base_vtable,
+                                                         0u,
+                                                         NULL,
+                                                         NULL,
+                                                         0u,
+                                                         NULL,
+                                                         0u,
+                                                         0u,
+                                                         0u,
+                                                         NULL,
+                                                         0u,
+                                                         NULL,
+                                                         0ULL};
 static const uint32_t g_yk_closure_ref_offsets[1] = {(uint32_t)offsetof(YkClosure, env)};
 static const YkTypeDesc g_yk_closure_type_desc = {
-    YK_CLOSURE_TYPE_ID, "<lambda>", YK_TYPE_CLOSURE, (uint32_t)sizeof(YkClosure), (uint32_t)sizeof(void*), 1u, g_yk_closure_ref_offsets, 0u, 0u, 0u, NULL, g_yk_closure_base_vtable, 0u, NULL, NULL, 0u, NULL, 0u, 0u, 0u, NULL, 0u, NULL};
+    YK_CLOSURE_TYPE_ID, "<lambda>", YK_TYPE_CLOSURE, (uint32_t)sizeof(YkClosure), (uint32_t)sizeof(void*), 1u, g_yk_closure_ref_offsets, 0u, 0u, 0u, NULL, g_yk_default_base_vtable, 0u, NULL, NULL, 0u, NULL, 0u, 0u, 0u, NULL, 0u, NULL};
 
 static size_t align_up_size(size_t v, size_t align) {
     return (v + align - 1u) & ~(align - 1u);
@@ -228,10 +281,12 @@ void ykrt_gc_scan_value(const void* base, const YkTypeDesc* td, YkRootVisitFn vi
     switch (td->kind) {
     case YK_TYPE_STRING:
     case YK_TYPE_ANYREF:
+    case YK_TYPE_NATIVE_WRAPPER:
     case YK_TYPE_INTERFACE:
     case YK_TYPE_CLASS:
     case YK_TYPE_CLOSURE:
-    case YK_TYPE_RAW_ARRAY: {
+    case YK_TYPE_RAW_ARRAY:
+    case YK_TYPE_CALLBACK_HANDLE: {
         void* obj = NULL;
         memcpy(&obj, base, sizeof(void*));
         if (obj != NULL) {
@@ -300,6 +355,13 @@ static void gc_mark_children(YkSpace* space, const YkObjHeader* hdr) {
     if (td == NULL) {
         return;
     }
+    if (td->kind == YK_TYPE_HOST_CLOSURE_ENV) {
+        const YkHostClosureEnv* env = (const YkHostClosureEnv*)hdr;
+        for (uint32_t idx = 0u; idx < env->captured_ref_count; ++idx) {
+            gc_mark_object(space, env->captured_refs[idx]);
+        }
+        return;
+    }
     if (td->kind == YK_TYPE_RAW_ARRAY) {
         const YkRawArray* arr = (const YkRawArray*)hdr;
         if (arr->length > 0u && td->elem_desc != NULL && td->elem_stride > 0u) {
@@ -329,6 +391,42 @@ static void gc_drain_mark_stack(YkSpace* space) {
     }
 }
 
+int ykrt_gc_owns_object(const YkSpace* space, const void* ptr) {
+    if (space == NULL || ptr == NULL) {
+        return 0;
+    }
+    uintptr_t addr = (uintptr_t)ptr;
+    if ((addr & ((uintptr_t)_Alignof(void*) - 1u)) != 0u) {
+        return 0;
+    }
+    for (uint32_t cls = 0u; cls < YKRT_GC_NUM_SIZE_CLASSES; ++cls) {
+        const YkGcSlabBlock* lists[2] = {space->gc_partial_slabs[cls], space->gc_full_slabs[cls]};
+        for (int li = 0; li < 2; ++li) {
+            const YkGcSlabBlock* blk = lists[li];
+            while (blk != NULL) {
+                uintptr_t base = (uintptr_t)blk->data;
+                size_t active_bytes = (size_t)blk->bump_idx * (size_t)blk->slot_size;
+                if (addr >= base && addr < base + active_bytes) {
+                    if (((addr - base) % (size_t)blk->slot_size) != 0u) {
+                        return 0;
+                    }
+                    const YkObjHeader* hdr = (const YkObjHeader*)ptr;
+                    return (hdr->desc_and_mark & YKRT_GC_DESC_MASK) != 0u ? 1 : 0;
+                }
+                blk = blk->next;
+            }
+        }
+    }
+    const YkGcLargeBlock* lg = space->gc_large_blocks;
+    while (lg != NULL) {
+        if ((const void*)lg->payload == ptr) {
+            return (lg->payload->desc_and_mark & YKRT_GC_DESC_MASK) != 0u ? 1 : 0;
+        }
+        lg = lg->next;
+    }
+    return 0;
+}
+
 static void gc_mark_all_roots(YkSpace* space) {
     /* 1. 遍历 AOT 与 VM 共用的统一帧链 Shadow Stack（无条件指针槽 + 条件值类型根槽） */
     const YkFrame* frame = space->top_frame;
@@ -344,9 +442,22 @@ static void gc_mark_all_roots(YkSpace* space) {
         frame = frame->prev;
     }
 
-    /* 2. 遍历已加载 AOT 模块的全局引用偏移、条件全局子字段与 object 单例槽 */
+    /* 1b. 遍历活跃执行中的原生回调栈节点（仅在 active_calls > 0 期间临时保活句柄与闭包，平时零全局强根） */
+    {
+        const YkActiveCallbackCall* ac = space->active_callbacks;
+        while (ac != NULL) {
+            gc_mark_object(space, ac->handle);
+            gc_mark_object(space, ac->closure);
+            ac = ac->prev;
+        }
+    }
+
+    /* 2. 遍历活跃 AOT 模块的全局引用偏移、条件全局子字段与 object 单例槽（跳过已回滚退役槽） */
     if (space->modules != NULL) {
         for (uint32_t mi = 0u; mi < space->module_cap; ++mi) {
+            if (space->modules[mi].failed != 0u) {
+                continue;
+            }
             const YkModuleDesc* desc = space->modules[mi].desc;
             const uint8_t* globals = (const uint8_t*)space->modules[mi].globals;
             if (desc != NULL && globals != NULL) {
@@ -369,13 +480,137 @@ static void gc_mark_all_roots(YkSpace* space) {
         }
     }
 
-    /* 3. 遍历宿主显式根表 */
+    /* 3. 遍历宿主显式根表、复合值托管根槽与空间级 @Native val 提供项中的 GC 对象引用 */
     for (uint32_t i = 0u; i < space->explicit_root_count; ++i) {
         gc_mark_object(space, space->explicit_roots[i].obj);
+    }
+    {
+        const YkValueRoot* vr = space->value_roots;
+        while (vr != NULL) {
+            if (vr->gc_desc != NULL && vr->data != NULL) {
+                ykrt_gc_scan_value(vr->data, vr->gc_desc, gc_root_visitor, space);
+            }
+            vr = vr->next;
+        }
+    }
+    for (uint32_t pi = 0u; pi < space->val_provider_count; ++pi) {
+        const YkNativeValProvider* vp = &space->val_providers[pi];
+        if (vp->kind == YK_PROVIDE_REF && vp->ref_obj != NULL) {
+            gc_mark_object(space, vp->ref_obj);
+        } else if (vp->kind == YK_PROVIDE_VALUE && vp->val_bytes != NULL && vp->val_size >= sizeof(void*)) {
+            for (size_t off = 0u; off + sizeof(void*) <= vp->val_size; off += _Alignof(void*)) {
+                void* cand = NULL;
+                memcpy(&cand, vp->val_bytes + off, sizeof(void*));
+                if (cand != NULL && ykrt_gc_owns_object(space, cand)) {
+                    gc_mark_object(space, cand);
+                }
+            }
+        } else if (vp->kind == YK_PROVIDE_CONSTRUCT && vp->ctor_args != NULL) {
+            for (uint32_t ai = 0u; ai < vp->ctor_arg_count; ++ai) {
+                const YkStoredHostArg* arg = &vp->ctor_args[ai];
+                if (arg->kind == YK_ARG_REF && arg->ref_obj != NULL) {
+                    gc_mark_object(space, arg->ref_obj);
+                } else if (arg->kind == YK_ARG_VALUE && arg->val_bytes != NULL && arg->val_size >= sizeof(void*)) {
+                    for (size_t off = 0u; off + sizeof(void*) <= arg->val_size; off += _Alignof(void*)) {
+                        void* cand = NULL;
+                        memcpy(&cand, arg->val_bytes + off, sizeof(void*));
+                        if (cand != NULL && ykrt_gc_owns_object(space, cand)) {
+                            gc_mark_object(space, cand);
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /* 4. 回调 VM 扫描常量串表、VM 全局变量与活跃寄存器/聚合帧根 */
     ykrt_scan_vm_roots(space, gc_root_visitor, space);
+}
+
+int ykrt_gc_reserve_host_cleanup(YkSpace* space) {
+    if (space == NULL) {
+        return 0;
+    }
+    uint32_t live_cleanups = space->pending_host_cleanup_count + 1u;
+    const YkObjHeader* cur = space->gc_objects;
+    while (cur != NULL) {
+        const YkTypeDesc* td = ykrt_obj_type_desc(cur);
+        if (td != NULL && td->kind == YK_TYPE_HOST_CLOSURE_ENV) {
+            const YkHostClosureEnv* env = (const YkHostClosureEnv*)cur;
+            if (env->cleanup != NULL) {
+                ++live_cleanups;
+            }
+        }
+        cur = cur->gc_next;
+    }
+    if (live_cleanups <= space->pending_host_cleanup_cap) {
+        return 1;
+    }
+    uint32_t new_cap = (space->pending_host_cleanup_cap == 0u) ? 16u : space->pending_host_cleanup_cap;
+    while (new_cap < live_cleanups) {
+        new_cap *= 2u;
+    }
+    YkPendingHostCleanup* grown = (YkPendingHostCleanup*)realloc(space->pending_host_cleanups, sizeof(YkPendingHostCleanup) * (size_t)new_cap);
+    if (grown == NULL) {
+        return 0;
+    }
+    space->pending_host_cleanups = grown;
+    space->pending_host_cleanup_cap = new_cap;
+    return 1;
+}
+
+static void gc_enqueue_host_cleanup(YkSpace* space, YkHostCleanupFn cleanup, void* user_data) {
+    if (space == NULL || cleanup == NULL) {
+        return;
+    }
+    if (space->pending_host_cleanup_count >= space->pending_host_cleanup_cap) {
+        uint32_t new_cap = (space->pending_host_cleanup_cap == 0u) ? 16u : (space->pending_host_cleanup_cap * 2u);
+        YkPendingHostCleanup* grown = (YkPendingHostCleanup*)realloc(space->pending_host_cleanups, sizeof(YkPendingHostCleanup) * (size_t)new_cap);
+        if (grown == NULL) {
+            yk_panic(space, "out of memory queuing host closure cleanup");
+        }
+        space->pending_host_cleanups = grown;
+        space->pending_host_cleanup_cap = new_cap;
+    }
+    space->pending_host_cleanups[space->pending_host_cleanup_count].cleanup = cleanup;
+    space->pending_host_cleanups[space->pending_host_cleanup_count].user_data = user_data;
+    ++space->pending_host_cleanup_count;
+}
+
+static void gc_run_pending_host_cleanups(YkSpace* space) {
+    if (space == NULL || space->pending_host_cleanup_count == 0u) {
+        return;
+    }
+    space->in_host_cleanup = 1;
+    uint32_t idx = 0u;
+    while (idx < space->pending_host_cleanup_count) {
+        YkPendingHostCleanup item = space->pending_host_cleanups[idx++];
+        if (item.cleanup != NULL) {
+            item.cleanup(item.user_data);
+        }
+    }
+    space->pending_host_cleanup_count = 0u;
+    space->in_host_cleanup = 0;
+}
+
+static void gc_finalize_one_native_wrapper(YkSpace* space, YkNativeWrapper* w) {
+    if (w->type_tag != 0ULL) {
+        void* nptr = InterlockedExchangePointer(&w->native_ptr, NULL);
+        YkFinalizerFn fn = w->finalizer;
+        w->finalizer = NULL;
+        if (fn != NULL && nptr != NULL) {
+            space->in_finalizer = 1;
+            fn(nptr);
+            space->in_finalizer = 0;
+        }
+    } else if (w->finalizer != NULL) {
+        YkFinalizerFn fn = w->finalizer;
+        void* nptr = w->native_ptr;
+        w->finalizer = NULL;
+        space->in_finalizer = 1;
+        fn(nptr);
+        space->in_finalizer = 0;
+    }
 }
 
 static void gc_finalize_dead_wrappers(YkSpace* space) {
@@ -384,14 +619,13 @@ static void gc_finalize_dead_wrappers(YkSpace* space) {
         if (ykrt_obj_mark(cur) == 0u) {
             const YkTypeDesc* td = ykrt_obj_type_desc(cur);
             if (td != NULL && td->kind == YK_TYPE_NATIVE_WRAPPER) {
-                YkNativeWrapper* w = (YkNativeWrapper*)cur;
-                if (w->finalizer != NULL) {
-                    YkFinalizerFn fn = w->finalizer;
-                    void* nptr = w->native_ptr;
-                    w->finalizer = NULL;
-                    space->in_finalizer = 1;
-                    fn(nptr);
-                    space->in_finalizer = 0;
+                gc_finalize_one_native_wrapper(space, (YkNativeWrapper*)cur);
+            } else if (td != NULL && td->kind == YK_TYPE_HOST_CLOSURE_ENV) {
+                YkHostClosureEnv* env = (YkHostClosureEnv*)cur;
+                if (env->cleanup != NULL) {
+                    gc_enqueue_host_cleanup(space, env->cleanup, env->user_data);
+                    env->cleanup = NULL;
+                    env->user_data = NULL;
                 }
             }
         }
@@ -424,6 +658,10 @@ static void gc_sweep_slab_list(YkSpace* space, uint32_t cls, YkGcSlabBlock* list
                 ++(*io_live_objs);
                 *io_live_bytes += (size_t)blk->slot_size;
             } else {
+                const YkTypeDesc* dead_td = ykrt_obj_type_desc(hdr);
+                if (dead_td != NULL && dead_td->kind == YK_TYPE_CALLBACK_HANDLE) {
+                    ykrt_callback_sweep_orphan(space, (YkCallbackHandle*)hdr);
+                }
                 memset(slot_ptr, 0, blk->slot_size);
                 YkGcFreeSlot* fs = (YkGcFreeSlot*)slot_ptr;
                 fs->zero_tag = 0u;
@@ -487,6 +725,10 @@ static void gc_sweep(YkSpace* space) {
             new_heap_bytes += lb->alloc_bytes;
             link = &lb->next;
         } else {
+            const YkTypeDesc* dead_td = ykrt_obj_type_desc(hdr);
+            if (dead_td != NULL && dead_td->kind == YK_TYPE_CALLBACK_HANDLE) {
+                ykrt_callback_sweep_orphan(space, (YkCallbackHandle*)hdr);
+            }
             freed_bytes += lb->payload_size;
             *link = lb->next;
             free(lb);
@@ -512,6 +754,7 @@ static void gc_collect_locked(YkSpace* space) {
     gc_drain_mark_stack(space);
     gc_finalize_dead_wrappers(space);
     gc_sweep(space);
+    gc_run_pending_host_cleanups(space);
 }
 
 void ykrt_gc_init_space(YkSpace* space) {
@@ -531,22 +774,34 @@ void ykrt_gc_destroy_space(YkSpace* space) {
         return;
     }
 
-    /* 销毁空间前对仍存活的原生包装对象统一执行一次 Finalizer 兜底清理 */
+    /* 兜底注销该空间名下全部剩余的 std.ffi 原生回调蹦床槽 */
+    ykrt_callback_destroy_space(space);
+
+    /* 销毁空间前对仍存活的原生包装对象统一执行一次 Finalizer 兜底清理，并在退出 in_finalizer 后执行宿主闭包清理队列 */
     YkObjHeader* cur = space->gc_objects;
     while (cur != NULL) {
         const YkTypeDesc* td = ykrt_obj_type_desc(cur);
         if (td != NULL && td->kind == YK_TYPE_NATIVE_WRAPPER) {
-            YkNativeWrapper* w = (YkNativeWrapper*)cur;
-            if (w->finalizer != NULL) {
-                YkFinalizerFn fn = w->finalizer;
-                void* nptr = w->native_ptr;
-                w->finalizer = NULL;
-                space->in_finalizer = 1;
-                fn(nptr);
-                space->in_finalizer = 0;
+            gc_finalize_one_native_wrapper(space, (YkNativeWrapper*)cur);
+        } else if (td != NULL && td->kind == YK_TYPE_HOST_CLOSURE_ENV) {
+            YkHostClosureEnv* env = (YkHostClosureEnv*)cur;
+            if (env->cleanup != NULL) {
+                gc_enqueue_host_cleanup(space, env->cleanup, env->user_data);
+                env->cleanup = NULL;
+                env->user_data = NULL;
             }
         }
         cur = cur->gc_next;
+    }
+    gc_run_pending_host_cleanups(space);
+
+    while (space->value_roots != NULL) {
+        YkValueRoot* vr = space->value_roots;
+        space->value_roots = vr->next;
+        vr->prev = NULL;
+        vr->next = NULL;
+        vr->space = NULL;
+        ykrt_value_root_free_node(vr);
     }
 
     for (uint32_t cls = 0u; cls < YKRT_GC_NUM_SIZE_CLASSES; ++cls) {
@@ -583,6 +838,10 @@ void ykrt_gc_destroy_space(YkSpace* space) {
     space->explicit_roots = NULL;
     space->explicit_root_count = 0u;
     space->explicit_root_cap = 0u;
+    free(space->pending_host_cleanups);
+    space->pending_host_cleanups = NULL;
+    space->pending_host_cleanup_count = 0u;
+    space->pending_host_cleanup_cap = 0u;
     space->gc_live_objects = 0u;
     space->gc_live_bytes = 0u;
     space->gc_heap_blocks_bytes = 0u;
@@ -592,7 +851,7 @@ void yk_gc_collect(YkSpace* space) {
     if (space == NULL) {
         return;
     }
-    if (space->in_finalizer) {
+    if (space->in_finalizer || space->in_host_cleanup) {
         yk_panic(space, "GC collection is forbidden inside a finalizer");
     }
     ykrt_space_enter(space);
@@ -605,7 +864,7 @@ int yk_gc_step(YkSpace* space, size_t work_budget) {
     if (space == NULL) {
         return 0;
     }
-    if (space->in_finalizer) {
+    if (space->in_finalizer || space->in_host_cleanup) {
         yk_panic(space, "GC step is forbidden inside a finalizer");
     }
     ykrt_space_enter(space);
@@ -649,7 +908,7 @@ void* yk_alloc(YkSpace* space, const YkTypeDesc* type_desc, size_t size) {
     if (space == NULL) {
         yk_panic(NULL, "cannot allocate GC object without active space");
     }
-    if (space->in_finalizer) {
+    if (space->in_finalizer || space->in_host_cleanup) {
         yk_panic(space, "GC allocation is forbidden inside a finalizer");
     }
 
@@ -762,13 +1021,59 @@ void* yk_alloc(YkSpace* space, const YkTypeDesc* type_desc, size_t size) {
 
 YkNativeWrapper* yk_native_wrapper_new(YkSpace* space, void* native_ptr, YkFinalizerFn finalizer) {
     YkNativeWrapper* w = (YkNativeWrapper*)yk_alloc(space, &g_yk_native_wrapper_type_desc, sizeof(YkNativeWrapper));
+    w->id_hash = 0u;
+    w->type_tag = 0ULL;
     w->native_ptr = native_ptr;
     w->finalizer = finalizer;
     return w;
 }
 
 void* yk_native_wrapper_ptr(const YkNativeWrapper* wrapper) {
-    return (wrapper != NULL) ? wrapper->native_ptr : NULL;
+    return (wrapper != NULL) ? InterlockedCompareExchangePointer((void* volatile*)&wrapper->native_ptr, NULL, NULL) : NULL;
+}
+
+YkNativeHandle* yk_native_handle_new(YkSpace* space, uint64_t type_tag, void* native_ptr, YkFinalizerFn finalizer) {
+    if (space == NULL) {
+        return NULL;
+    }
+    if (space->in_finalizer || space->in_host_cleanup) {
+        yk_panic(space, "GC allocation is forbidden inside a finalizer");
+    }
+    if (ykrt_space_check_thread_access(space) != YK_OK) {
+        return NULL;
+    }
+    if (type_tag == 0ULL) {
+        ykrt_space_set_error(space, "yk_native_handle_new requires a non-zero type_tag");
+        return NULL;
+    }
+    YkNativeHandle* h = (YkNativeHandle*)yk_alloc(space, &g_yk_native_wrapper_type_desc, sizeof(YkNativeHandle));
+    h->id_hash = 0u;
+    h->type_tag = type_tag;
+    h->native_ptr = native_ptr;
+    h->finalizer = (native_ptr != NULL) ? finalizer : NULL;
+    return h;
+}
+
+void* yk_native_handle_get(const YkNativeHandle* handle, uint64_t expected_type_tag) {
+    if (handle == NULL || expected_type_tag == 0ULL || handle->type_tag != expected_type_tag) {
+        return NULL;
+    }
+    return InterlockedCompareExchangePointer((void* volatile*)&handle->native_ptr, NULL, NULL);
+}
+
+void* yk_native_handle_take(YkNativeHandle* handle, uint64_t expected_type_tag) {
+    if (handle == NULL || expected_type_tag == 0ULL || handle->type_tag != expected_type_tag) {
+        return NULL;
+    }
+    void* ptr = InterlockedExchangePointer(&handle->native_ptr, NULL);
+    if (ptr != NULL) {
+        handle->finalizer = NULL;
+    }
+    return ptr;
+}
+
+uint64_t yk_native_handle_tag(const YkNativeHandle* handle) {
+    return (handle != NULL) ? handle->type_tag : 0ULL;
 }
 
 YkClosure* yk_closure_new(YkSpace* space, YkClosureEntryFn entry, void* env, uint32_t param_count) {
@@ -800,7 +1105,7 @@ int32_t yk_object_identity_hash(YkSpace* space, void* obj) {
         return yk_string_hash((const YkString*)obj);
     }
     uint32_t h = 0u;
-    if (td != NULL && (td->kind == YK_TYPE_CLASS || td->kind == YK_TYPE_CLOSURE)) {
+    if (td != NULL && (td->kind == YK_TYPE_CLASS || td->kind == YK_TYPE_CLOSURE || td->kind == YK_TYPE_NATIVE_WRAPPER)) {
         memcpy(&h, (const uint8_t*)obj + sizeof(YkObjHeader), sizeof(uint32_t));
     }
     if (h == 0u) {
@@ -817,7 +1122,7 @@ int32_t yk_object_identity_hash(YkSpace* space, void* obj) {
         if (h == 0u) {
             h = 1u;
         }
-        if (td != NULL && (td->kind == YK_TYPE_CLASS || td->kind == YK_TYPE_CLOSURE)) {
+        if (td != NULL && (td->kind == YK_TYPE_CLASS || td->kind == YK_TYPE_CLOSURE || td->kind == YK_TYPE_NATIVE_WRAPPER)) {
             memcpy((uint8_t*)obj + sizeof(YkObjHeader), &h, sizeof(uint32_t));
         }
     }
@@ -897,6 +1202,43 @@ void* yk_check_cast_nullable(YkSpace* space, void* obj, uint64_t target_type_id,
         yk_panic_cast(space, actual, target);
     }
     return obj;
+}
+
+int32_t yk_is_instance_witness(const void* obj, YkTypeWitness witness, uint8_t site_nullable) {
+    uint8_t allow_null = (uint8_t)((witness.allows_null != 0u || site_nullable != 0u) ? 1u : 0u);
+    if (obj == NULL) {
+        return allow_null != 0u ? 1 : 0;
+    }
+    return yk_is_instance(obj, witness.target_type_id);
+}
+
+void* yk_check_cast_witness(YkSpace* space, void* obj, YkTypeWitness witness, uint8_t site_nullable) {
+    uint8_t allow_null = (uint8_t)((witness.allows_null != 0u || site_nullable != 0u) ? 1u : 0u);
+    const char* base_name = (witness.base_type_name != NULL) ? witness.base_type_name : "<type>";
+    if (obj == NULL) {
+        if (allow_null != 0u) {
+            return NULL;
+        }
+        yk_panic_cast(space, "null", base_name);
+    }
+    if (!yk_is_instance(obj, witness.target_type_id)) {
+        const YkTypeDesc* td = ykrt_obj_type_desc((const YkObjHeader*)obj);
+        const char* actual = (td != NULL && td->name != NULL) ? td->name : "Object";
+        if (allow_null != 0u) {
+            char target_buf[480];
+            snprintf(target_buf, sizeof(target_buf), "%s?", base_name);
+            yk_panic_cast(space, actual, target_buf);
+        }
+        yk_panic_cast(space, actual, base_name);
+    }
+    return obj;
+}
+
+void* yk_try_cast_witness(const void* obj, YkTypeWitness witness) {
+    if (obj == NULL) {
+        return NULL;
+    }
+    return yk_is_instance(obj, witness.target_type_id) != 0 ? (void*)obj : NULL;
 }
 
 const YkVMethodEntry* yk_itable_lookup(const YkObjHeader* obj, uint64_t iface_id, uint32_t slot_idx) {
@@ -1011,7 +1353,7 @@ void yk_root_add(YkSpace* space, void* obj) {
     if (space == NULL || obj == NULL) {
         return;
     }
-    if (space->in_finalizer) {
+    if (space->in_finalizer || space->in_host_cleanup) {
         yk_panic(space, "explicit root modification is forbidden inside a finalizer");
     }
     for (uint32_t i = 0; i < space->explicit_root_count; ++i) {
@@ -1467,6 +1809,13 @@ YkRawArray* yk_raw_array_new(YkSpace* space, const YkTypeDesc* type_desc, int32_
 }
 
 int32_t yk_raw_array_len(const YkRawArray* arr) {
+    if (arr == NULL) {
+        return 0;
+    }
+    return (int32_t)arr->length;
+}
+
+int32_t yk_array_len(const YkArray* arr) {
     if (arr == NULL) {
         return 0;
     }

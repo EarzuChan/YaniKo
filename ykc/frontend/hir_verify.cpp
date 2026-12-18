@@ -310,6 +310,18 @@ struct Verifier {
             if (std::find(blocks.begin(), blocks.end(), e.symbolId) == blocks.end())
                 error(e.loc, "unknown inline block");
             break;
+        case E::TypeWitnessConst:
+            if (e.type != types.typeWitnessType() || !types.isValid(e.castTargetType))
+                error(e.loc, "invalid type witness constant");
+            break;
+        case E::TypeWitnessDeriveNullable:
+            if (e.type != types.typeWitnessType() || !e.operand || e.operand->type != types.typeWitnessType())
+                error(e.loc, "invalid nullable type witness derivation");
+            break;
+        case E::CallbackAlloc:
+            if (!e.operand || !types.isValid(e.castTargetType) || types.get(e.castTargetType).kind != TypeKind::Function)
+                error(e.loc, "invalid native callback allocation");
+            break;
         default:
             break;
         }

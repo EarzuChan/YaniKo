@@ -72,11 +72,14 @@ YkTypeKind toRuntimeTypeKind(const TypeTable& types, TypeId id) {
         return YK_TYPE_STRING;
     case TypeKind::AnyRef:
         return YK_TYPE_ANYREF;
+    case TypeKind::NativeHandle:
+        return YK_TYPE_NATIVE_WRAPPER;
     case TypeKind::Interface:
         return YK_TYPE_INTERFACE;
     case TypeKind::Class:
         return types.get(id).isBuiltinArray ? YK_TYPE_RAW_ARRAY : YK_TYPE_CLASS;
     case TypeKind::Struct:
+    case TypeKind::TypeWitness:
         return YK_TYPE_STRUCT;
     case TypeKind::InlineArray:
         return YK_TYPE_ARRAY;
@@ -128,12 +131,14 @@ uint8_t toSubType(const TypeTable& types, TypeId id) {
     case TypeKind::String:
         return YK_STY_STR;
     case TypeKind::AnyRef:
+    case TypeKind::NativeHandle:
     case TypeKind::Interface:
     case TypeKind::Class:
         return YK_STY_REF;
     case TypeKind::Struct:
     case TypeKind::InlineArray:
     case TypeKind::Range:
+    case TypeKind::TypeWitness:
         return YK_STY_AGG;
     case TypeKind::Enum:
         return static_cast<uint8_t>(types.get(id).isPayloadEnum ? YK_STY_AGG : YK_STY_I32);
@@ -242,16 +247,26 @@ std::vector<uint8_t> emitBytecode(const LirModule& mod, DiagnosticEngine& diag) 
         std::vector<LineEntry> lines;
     };
 
-    std::vector<std::string> nativeNames;
+    std::vector<HostNativeReq> nativeReqs = mod.nativeRequirements;
     std::unordered_map<std::string, uint32_t> nativeMap;
-    auto internNative = [&](const std::string& nname) -> uint32_t {
-        auto it = nativeMap.find(nname);
+    for (size_t ni = 0; ni < nativeReqs.size(); ++ni) {
+        nativeMap.emplace(nativeReqs[ni].name, static_cast<uint32_t>(ni));
+    }
+    auto internNative = [&](const LirFunction& lfn) -> uint32_t {
+        auto it = nativeMap.find(lfn.nativeName);
         if (it != nativeMap.end()) {
             return it->second;
         }
-        uint32_t idx = static_cast<uint32_t>(nativeNames.size());
-        nativeNames.push_back(nname);
-        nativeMap.emplace(nname, idx);
+        uint32_t idx = static_cast<uint32_t>(nativeReqs.size());
+        HostNativeReq fallbackReq;
+        fallbackReq.name = lfn.nativeName;
+        fallbackReq.isVal = false;
+        for (TypeId pt : lfn.paramTypes) {
+            fallbackReq.paramTypeSigs.push_back(mod.types.hostTypeSigOf(pt));
+        }
+        fallbackReq.retTypeSig = mod.types.hostTypeSigOf(lfn.returnType);
+        nativeReqs.push_back(std::move(fallbackReq));
+        nativeMap.emplace(lfn.nativeName, idx);
         return idx;
     };
 
@@ -270,6 +285,19 @@ std::vector<uint8_t> emitBytecode(const LirModule& mod, DiagnosticEngine& diag) 
         uint32_t idx = static_cast<uint32_t>(externalImports.size());
         externalImports.push_back(ExternalImportEntry{dll, sym});
         externalMap.emplace(std::move(key), idx);
+        return idx;
+    };
+
+    std::vector<ComputedCallbackSig> callbackSigs;
+    std::unordered_map<TypeId, uint32_t> callbackSigByType;
+    auto internCallbackSig = [&](TypeId fnTypeId) -> uint32_t {
+        auto it = callbackSigByType.find(fnTypeId);
+        if (it != callbackSigByType.end()) {
+            return it->second;
+        }
+        uint32_t idx = static_cast<uint32_t>(callbackSigs.size());
+        callbackSigs.push_back(computeCallbackSigDesc(mod.types, fnTypeId));
+        callbackSigByType.emplace(fnTypeId, idx);
         return idx;
     };
 
@@ -328,7 +356,7 @@ std::vector<uint8_t> emitBytecode(const LirModule& mod, DiagnosticEngine& diag) 
         ef.retTypeIdx = mod.types.isValid(fn.returnType) ? fn.returnType : 0u;
         ef.firstParamMutRef = fn.firstParamIsMutatingRef ? 1u : 0u;
         ef.isNative = (fn.isNative && !fn.isImported) ? 1u : 0u;
-        ef.nativeIndex = (fn.isNative && !fn.isImported) ? internNative(fn.nativeName) : 0u;
+        ef.nativeIndex = (fn.isNative && !fn.isImported) ? internNative(fn) : 0u;
         ef.isExternal = (fn.isExternal && !fn.isImported) ? 1u : 0u;
         ef.externalIndex = (fn.isExternal && !fn.isImported) ? internExternal(fn.externalDll, fn.externalSymbol) : 0u;
         if (fn.isExternal && !fn.isImported) {
@@ -473,7 +501,16 @@ std::vector<uint8_t> emitBytecode(const LirModule& mod, DiagnosticEngine& diag) 
                     emitWithLine(yk_encode_insn_aimm(YK_OP_LOAD_GLOBAL, sub, static_cast<uint16_t>(inst.dst), inst.targetId), line);
                     break;
                 case LirOp::StoreGlobal:
-                    emitWithLine(yk_encode_insn_aimm(YK_OP_STORE_GLOBAL, sub, static_cast<uint16_t>(inst.lhs), inst.targetId), line);
+                    emitWithLine(yk_encode_insn_aimm(YK_OP_STORE_GLOBAL, static_cast<uint8_t>(sub | (inst.immBool ? 0x80u : 0u)), static_cast<uint16_t>(inst.lhs), inst.targetId), line);
+                    break;
+                case LirOp::GlobalBeginInit:
+                    emitWithLine(yk_encode_insn_aimm(YK_OP_GLOBAL_BEGIN_INIT, 0u, 0u, inst.targetId), line);
+                    break;
+                case LirOp::GlobalFinishInit:
+                    emitWithLine(yk_encode_insn_aimm(YK_OP_GLOBAL_FINISH_INIT, 0u, 0u, inst.targetId), line);
+                    break;
+                case LirOp::GlobalIsReady:
+                    emitWithLine(yk_encode_insn_aimm(YK_OP_GLOBAL_IS_READY, YK_STY_BOOL, static_cast<uint16_t>(inst.dst), inst.targetId), line);
                     break;
                 case LirOp::Neg:
                     emitWithLine(yk_encode_insn_abc(YK_OP_NEG, sub, static_cast<uint16_t>(inst.dst), static_cast<uint16_t>(inst.lhs), 0u), line);
@@ -887,6 +924,23 @@ std::vector<uint8_t> emitBytecode(const LirModule& mod, DiagnosticEngine& diag) 
                 case LirOp::CastRef:
                     emitWithLine(yk_encode_insn_abc(YK_OP_CAST_REF, inst.immSubKind, static_cast<uint16_t>(inst.dst), static_cast<uint16_t>(inst.lhs), static_cast<uint16_t>(inst.type)), line);
                     break;
+                case LirOp::MakeWitness: {
+                    uint32_t cidx = internStr(inst.immStr);
+                    if (!checkU16Val(inst.type, "bytecode witness type index", inst.loc) || !checkU16Val(cidx, "bytecode witness name constant index", inst.loc)) {
+                        return {};
+                    }
+                    emitWithLine(yk_encode_insn_abc(YK_OP_MAKE_WITNESS, inst.immBool ? 1u : 0u, static_cast<uint16_t>(inst.dst), static_cast<uint16_t>(inst.type), static_cast<uint16_t>(cidx)), line);
+                    break;
+                }
+                case LirOp::DeriveWitnessNullable:
+                    emitWithLine(yk_encode_insn_abc(YK_OP_DERIVE_WITNESS_NULLABLE, 0u, static_cast<uint16_t>(inst.dst), static_cast<uint16_t>(inst.lhs), 0u), line);
+                    break;
+                case LirOp::IsInstanceWitness:
+                    emitWithLine(yk_encode_insn_abc(YK_OP_IS_INSTANCE_WITNESS, inst.immBool ? 1u : 0u, static_cast<uint16_t>(inst.dst), static_cast<uint16_t>(inst.lhs), static_cast<uint16_t>(inst.rhs)), line);
+                    break;
+                case LirOp::CastRefWitness:
+                    emitWithLine(yk_encode_insn_abc(YK_OP_CAST_REF_WITNESS, inst.immSubKind, static_cast<uint16_t>(inst.dst), static_cast<uint16_t>(inst.lhs), static_cast<uint16_t>(inst.rhs)), line);
+                    break;
                 case LirOp::NullableGetHas:
                     emitWithLine(yk_encode_insn_abc(YK_OP_NULLABLE_GET_HAS, 0u, static_cast<uint16_t>(inst.dst), static_cast<uint16_t>(inst.lhs), 0u), line);
                     break;
@@ -937,6 +991,14 @@ std::vector<uint8_t> emitBytecode(const LirModule& mod, DiagnosticEngine& diag) 
                     uint8_t hasEnv = (inst.lhs != INVALID_LIR_ID) ? 1u : 0u;
                     uint16_t envReg = hasEnv ? static_cast<uint16_t>(inst.lhs) : 0u;
                     emitWithLine(yk_encode_insn_abc(YK_OP_CLOSURE_NEW, hasEnv, static_cast<uint16_t>(inst.dst), envReg, static_cast<uint16_t>(inst.targetId)), line);
+                    break;
+                }
+                case LirOp::CallbackAlloc: {
+                    uint32_t cbSigIdx = internCallbackSig(inst.srcType);
+                    if (!checkU16Val(cbSigIdx, "bytecode callback signature index", inst.loc)) {
+                        return {};
+                    }
+                    emitWithLine(yk_encode_insn_abc(YK_OP_CALLBACK_ALLOC, inst.immBool ? 1u : 0u, static_cast<uint16_t>(inst.dst), static_cast<uint16_t>(inst.lhs), static_cast<uint16_t>(cbSigIdx)), line);
                     break;
                 }
                 case LirOp::CallClosure: {
@@ -1135,9 +1197,15 @@ std::vector<uint8_t> emitBytecode(const LirModule& mod, DiagnosticEngine& diag) 
         }
     }
 
-    writeU32(out, static_cast<uint32_t>(nativeNames.size()));
-    for (const auto& nn : nativeNames) {
-        writeString(out, nn);
+    writeU32(out, static_cast<uint32_t>(nativeReqs.size()));
+    for (const auto& nr : nativeReqs) {
+        writeString(out, nr.name);
+        writeU8(out, nr.isVal ? 1u : 0u);
+        writeU32(out, static_cast<uint32_t>(nr.paramTypeSigs.size()));
+        for (const auto& ps : nr.paramTypeSigs) {
+            writeString(out, ps);
+        }
+        writeString(out, nr.retTypeSig);
     }
 
     writeU32(out, static_cast<uint32_t>(externalImports.size()));
@@ -1154,6 +1222,11 @@ std::vector<uint8_t> emitBytecode(const LirModule& mod, DiagnosticEngine& diag) 
     for (const auto& g : mod.globals) {
         writeU32(out, mod.types.isValid(g.type) ? g.type : 0u);
         writeU32(out, g.explicitAlign);
+        writeString(out, g.name);
+        writeU8(out, g.isNative ? 1u : 0u);
+        writeU8(out, mod.types.isNullable(g.type) ? 1u : 0u);
+        writeString(out, g.isNative ? g.nativeName : "");
+        writeString(out, mod.types.hostTypeSigOf(g.type));
     }
 
     writeU32(out, static_cast<uint32_t>(mod.singletons.size()));
@@ -1271,6 +1344,156 @@ std::vector<uint8_t> emitBytecode(const LirModule& mod, DiagnosticEngine& diag) 
     writeContractVec(mod.importedTypeContracts);
     writeContractVec(mod.exportedBodyContracts);
     writeContractVec(mod.importedBodyContracts);
+
+    // 写入只读宿主类型契约表（M6.2a）
+    auto writeFieldContract = [&](const HostFieldContract& f) {
+        writeString(out, f.name);
+        writeString(out, f.typeSig);
+        writeU32(out, f.offset);
+        writeU32(out, f.size);
+        writeU32(out, f.align);
+        writeU8(out, f.isMutable ? 1u : 0u);
+    };
+    writeU32(out, static_cast<uint32_t>(mod.hostTypeContracts.size()));
+    for (const auto& ht : mod.hostTypeContracts) {
+        writeString(out, ht.qualifiedName);
+        writeU8(out, static_cast<uint8_t>(ht.kind));
+        writeU32(out, ht.flags);
+        writeU64(out, ht.typeId);
+        writeU32(out, ht.size);
+        writeU32(out, ht.align);
+        writeU64(out, ht.layoutHash);
+        writeU32(out, static_cast<uint32_t>(ht.fields.size()));
+        for (const auto& f : ht.fields) {
+            writeFieldContract(f);
+        }
+        writeU32(out, ht.enumPayloadOffset);
+        writeU32(out, static_cast<uint32_t>(ht.variants.size()));
+        for (const auto& v : ht.variants) {
+            writeString(out, v.name);
+            writeU32(out, v.ordinal);
+            writeU32(out, static_cast<uint32_t>(v.payloadFields.size()));
+            for (const auto& vf : v.payloadFields) {
+                writeFieldContract(vf);
+            }
+        }
+        writeU32(out, static_cast<uint32_t>(ht.ctors.size()));
+        for (const auto& c : ht.ctors) {
+            writeU32(out, static_cast<uint32_t>(c.paramTypeSigs.size()));
+            for (const auto& ps : c.paramTypeSigs) {
+                writeString(out, ps);
+            }
+            writeString(out, c.exportSymbolKey);
+            writeU8(out, c.hasHiddenContext ? 1u : 0u);
+        }
+        writeU32(out, static_cast<uint32_t>(ht.props.size()));
+        for (const auto& p : ht.props) {
+            writeString(out, p.name);
+            writeString(out, p.typeSig);
+            writeU8(out, p.hasPublicSetter ? 1u : 0u);
+            writeString(out, p.getterSymbolKey);
+            writeString(out, p.setterSymbolKey);
+            writeU8(out, p.getterHasHiddenContext ? 1u : 0u);
+            writeU8(out, p.setterHasHiddenContext ? 1u : 0u);
+        }
+        writeU32(out, static_cast<uint32_t>(ht.methods.size()));
+        for (const auto& m : ht.methods) {
+            writeString(out, m.name);
+            writeU32(out, static_cast<uint32_t>(m.paramTypeSigs.size()));
+            for (const auto& ps : m.paramTypeSigs) {
+                writeString(out, ps);
+            }
+            writeString(out, m.retTypeSig);
+            writeU8(out, m.isMutating ? 1u : 0u);
+            writeString(out, m.exportSymbolKey);
+            writeU8(out, m.hasHiddenContext ? 1u : 0u);
+        }
+        uint32_t valueGcTypeIdx = 0u;
+        if ((ht.kind == HostContractTypeKind::Struct || ht.kind == HostContractTypeKind::Enum) && mod.types.isValid(ht.typeIdInModule) && mod.types.get(ht.typeIdInModule).hasRefs) {
+            valueGcTypeIdx = static_cast<uint32_t>(mod.types.canonicalOf(ht.typeIdInModule));
+        }
+        uint32_t valueArrayTypeIdx = mod.types.isValid(ht.valueArrayTypeId) ? static_cast<uint32_t>(mod.types.canonicalOf(ht.valueArrayTypeId)) : 0u;
+        writeU32(out, valueGcTypeIdx);
+        writeU32(out, valueArrayTypeIdx);
+    }
+
+    writeU32(out, static_cast<uint32_t>(mod.valueArrayDescs.size()));
+    for (const auto& vad : mod.valueArrayDescs) {
+        writeString(out, vad.elemTypeSig);
+        uint32_t arrIdx = mod.types.isValid(vad.arrayTypeId) ? static_cast<uint32_t>(mod.types.canonicalOf(vad.arrayTypeId)) : 0u;
+        writeU32(out, arrIdx);
+    }
+
+    writeU32(out, static_cast<uint32_t>(callbackSigs.size()));
+    for (const auto& cs : callbackSigs) {
+        writeU8(out, static_cast<uint8_t>(cs.params.size()));
+        writeU8(out, cs.retRuntimeKind);
+        writeU8(out, cs.retHfaKind);
+        writeU8(out, cs.retHfaCount);
+        writeU8(out, cs.retAlign);
+        writeU16(out, cs.retSize);
+        writeU16(out, cs.argsFrameSize);
+        writeU16(out, cs.argsFrameAlign);
+        for (const auto& p : cs.params) {
+            writeU8(out, p.runtimeKind);
+            writeU8(out, p.hfaKind);
+            writeU8(out, p.hfaCount);
+            writeU8(out, p.align);
+            writeU16(out, p.size);
+            writeU16(out, p.frameOffset);
+        }
+    }
+
+    // M6.4（v1.4）：热替换稳定迁移身份与结构布局指纹尾段
+    for (size_t ti = 0; ti < mod.types.allTypes().size(); ++ti) {
+        LirTypeMigrationMeta meta{};
+        if (ti < mod.typeMigrationMetas.size()) {
+            meta = mod.typeMigrationMetas[ti];
+        }
+        writeU8(out, meta.migKind);
+        writeString(out, meta.primaryKey);
+        writeString(out, meta.fallbackKey);
+        writeU64(out, meta.layoutHash);
+    }
+
+    for (const auto& g : mod.globals) {
+        uint8_t gflags = 0u;
+        if (g.isVal) {
+            gflags |= YK_YKB_GFLAG_IS_VAL;
+        }
+        if (g.isLateinit) {
+            gflags |= YK_YKB_GFLAG_IS_LATEINIT;
+        }
+        if (g.isNative) {
+            gflags |= YK_YKB_GFLAG_IS_NATIVE_VAL;
+        }
+        if (g.isPrivate) {
+            gflags |= YK_YKB_GFLAG_IS_PRIVATE;
+        }
+        writeU8(out, gflags);
+        writeString(out, g.migPrimaryKey);
+        writeString(out, g.migFallbackKey);
+        writeString(out, g.migTypeKey);
+        writeU64(out, g.migLayoutHash);
+    }
+
+    for (const auto& s : mod.singletons) {
+        uint32_t sTypeIdx = mod.types.isValid(s.type) ? static_cast<uint32_t>(mod.types.canonicalOf(s.type)) : 0u;
+        writeU32(out, sTypeIdx);
+        writeString(out, s.migPrimaryKey);
+        writeString(out, s.migFallbackKey);
+    }
+
+    for (const auto& fn : mod.functions) {
+        writeU8(out, fn.migClosureKind);
+        writeString(out, fn.migPrimaryKey);
+        writeString(out, fn.migFallbackKey);
+        writeU64(out, fn.migCallSigHash);
+        writeU64(out, fn.migVSlotSigHash);
+        uint32_t envTypeIdx = mod.types.isValid(fn.migClosureEnvType) ? static_cast<uint32_t>(mod.types.canonicalOf(fn.migClosureEnvType)) : 0xFFFFFFFFu;
+        writeU32(out, envTypeIdx);
+        writeU64(out, fn.migClosureEnvLayoutHash);
+    }
 
     return out;
 }

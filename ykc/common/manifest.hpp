@@ -20,6 +20,7 @@ struct ModuleManifest {
     std::string srcDir = "src";
     std::vector<DepSpec> dependencies;
     std::vector<std::string> externalDirs;
+    std::vector<std::string> targets;
     std::string manifestPath;
     std::string manifestDir;
 };
@@ -28,6 +29,9 @@ struct LoadedModuleNode {
     ModuleManifest manifest;
     std::vector<std::string> sourceFiles;
     std::vector<std::pair<std::string, bool>> directDeps;
+    bool isPrecompiledYklib = false;
+    std::string yklibPath;
+    std::vector<uint8_t> yklibBytes;
 };
 
 bool isValidModuleName(const std::string& name);

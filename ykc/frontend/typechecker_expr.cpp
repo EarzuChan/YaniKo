@@ -610,8 +610,8 @@ bool TypeChecker::isSealedSubtreeCovered(TypeId ifaceId, const std::unordered_ma
         return false;
     }
     const auto& im = iit->second;
-    if (!im.isSealed) {
-        // 开放子接口未被 is OpenSub 显式覆盖时，即使具体实现类全写了也不算穷尽
+    if (!im.isSealed || im.hasHiddenSealedSubtype) {
+        // 开放子接口未被 is OpenSub 显式覆盖，或存在跨模块剥离的非公开密封子类型时不算穷尽
         return false;
     }
     if (im.directSubInterfaces.empty() && im.directImplementors.empty()) {
@@ -742,6 +742,7 @@ bool TypeChecker::isWritableLValue(const AstExpr& expr, std::string& outErrReaso
             }
         }
         if (const GlobalInfo* gb = lookupGlobal(expr.name)) {
+            ensureGlobalTypeResolved(gb, expr.loc);
             if (gb->isVal || gb->isConst) {
                 outErrReason = "'val' variable '" + expr.name + "' cannot be reassigned";
                 return false;
@@ -1097,6 +1098,7 @@ bool TypeChecker::checkLValue(const AstExpr& expr, HirLValue& out, bool requireW
             }
         }
         if (const GlobalInfo* gb = lookupGlobal(expr.name)) {
+            ensureGlobalTypeResolved(gb, expr.loc);
             if (gb->isConst) {
                 if (requireWritable) {
                     outErrReason = "'val' variable '" + expr.name + "' cannot be reassigned";
@@ -3345,10 +3347,29 @@ std::unique_ptr<HirExpr> TypeChecker::checkWhenExpr(const AstExpr& expr, TypeId 
                     TypeId targetT = INVALID_TYPE_ID;
                     int32_t varOrd = -1;
                     bool asVariant = false;
+                    HirGenericArgBinding wb;
                     if (resolveTypeOrEnumVariant(ac.typeAnnot, subjType, m_currentFile, targetT, varOrd, asVariant)) {
+                        if (varOrd < 0 && !asVariant) {
+                            if (m_collectDemandBindings) {
+                                wb = classifySymbolicType(targetT);
+                                m_symWhenCondBindings[&ac] = wb;
+                            } else if (auto sit = m_symWhenCondBindings.find(&ac); sit != m_symWhenCondBindings.end()) {
+                                wb = sit->second;
+                            } else {
+                                wb = classifyCurrentFuncTypeName(ac.typeAnnot);
+                            }
+                            if (wb.callerTypeParamIndex >= 0) {
+                                hc.witnessTypeParamIndex = wb.callerTypeParamIndex;
+                                hc.witnessSiteNullable = wb.derivedNullable;
+                            }
+                        }
                         checkTypeCheckAndCastTargetAllowed(targetT, ac.loc, isNeg ? "!is" : "is");
                         if (!checkStaticTypeRelation(subjType, targetT, varOrd)) {
-                            diagError(m_currentFile, ac.loc, "incompatible 'is' condition in 'when': '" + m_types.nameOf(subjType) + "' and '" + ac.typeAnnot.name + "'");
+                            bool allowGenericRefWitness =
+                                m_inGenericInstantiation && varOrd < 0 && (wb.callerTypeParamIndex >= 0 || wb.isCompound) && (m_types.isReference(subjType) || subjType == m_types.nullableNothingType()) && m_types.isReference(targetT);
+                            if (!allowGenericRefWitness) {
+                                diagError(m_currentFile, ac.loc, "incompatible 'is' condition in 'when': '" + m_types.nameOf(subjType) + "' and '" + ac.typeAnnot.name + "'");
+                            }
                         }
                     }
                     hc.targetType = targetT;
@@ -3366,7 +3387,7 @@ std::unique_ptr<HirExpr> TypeChecker::checkWhenExpr(const AstExpr& expr, TypeId 
                             if (m_types.isNullable(targetT)) {
                                 coveredNull = true;
                             }
-                        } else if (m_types.isSubtype(baseSubj, m_types.unwrapNullable(targetT))) {
+                        } else if (wb.callerTypeParamIndex < 0 && m_types.isSubtype(baseSubj, m_types.unwrapNullable(targetT))) {
                             coveredAllViaType = true;
                             if (m_types.isNullable(targetT)) {
                                 coveredNull = true;
@@ -4910,6 +4931,14 @@ std::unique_ptr<HirExpr> TypeChecker::checkFuncRefExpr(const AstExpr& expr, Type
             }
         }
 
+        if (name == "NativeHandle" || name == "std.NativeHandle") {
+            diagError(m_currentFile, expr.loc, "type 'NativeHandle' has no accessible constructor");
+            return errOut();
+        }
+        if ((name == "NativeCallback" || name == "std.ffi.NativeCallback") && (currentFileScope() == nullptr || currentFileScope()->moduleName != "std")) {
+            diagError(m_currentFile, expr.loc, "type 'NativeCallback' has no accessible constructor");
+            return errOut();
+        }
         if (name == "print" || name == "println" || name == "InlineArray" || name == "inlineArrayOf" || name == "Array" || name == "arrayOf" || name == "emptyArray" || name == "Char") {
             diagError(m_currentFile, expr.loc, "cannot create function reference to built-in '" + name + "'");
             return errOut();
@@ -5026,6 +5055,9 @@ std::unique_ptr<HirExpr> TypeChecker::checkFuncRefExpr(const AstExpr& expr, Type
                 if (auto* d = m_funcSigs[id].astDecl)
                     m_templateFacts[&expr].candidates.push_back(d);
         if (visibleCands.empty()) {
+            if (auto gfr = resolveGenericTopLevelFuncRefExpr(expr, name, expParams, expRet, hasFnExp, expectedType)) {
+                return gfr;
+            }
             diagError(m_currentFile, expr.loc, "unresolved function reference '::" + name + "'");
             return errOut();
         }
@@ -5044,6 +5076,9 @@ std::unique_ptr<HirExpr> TypeChecker::checkFuncRefExpr(const AstExpr& expr, Type
             }
         }
         if (matches.empty()) {
+            if (auto gfr = resolveGenericTopLevelFuncRefExpr(expr, name, expParams, expRet, hasFnExp, expectedType)) {
+                return gfr;
+            }
             diagError(m_currentFile, expr.loc, "no matching overload for function reference '::" + name + "'");
             return errOut();
         }
@@ -5741,6 +5776,43 @@ std::unique_ptr<HirExpr> TypeChecker::checkCallExpr(const AstExpr& expr, TypeId 
             cast->operand = std::move(arrHir);
             return cast;
         }
+        if (name == "rawNativeCallbackAlloc") {
+            const FileScope* rawFs = fileScopeByPath(m_currentFile);
+            bool isStdOrigin = (m_moduleName == "std") || (rawFs != nullptr && rawFs->moduleName == "std");
+            auto errOut = [&]() {
+                auto err = std::make_unique<HirExpr>();
+                err->kind = HirExpr::Kind::UnitLit;
+                err->loc = expr.loc;
+                err->type = m_types.invalidType();
+                return err;
+            };
+            if (!isStdOrigin) {
+                diagError(m_currentFile, expr.loc, "'rawNativeCallbackAlloc' is an internal primitive only accessible inside module 'std'");
+                return errOut();
+            }
+            if (expr.callTypeArgs.size() != 1u || expr.callArgs.size() != 2u || expr.trailingLambda != nullptr || expr.callArgs[1].value == nullptr || expr.callArgs[1].value->kind != AstExpr::Kind::BoolLit) {
+                diagError(m_currentFile, expr.loc, "'rawNativeCallbackAlloc<F>(fn, tryMode)' expects 1 type arg and (fn, BoolLit) arguments");
+                return errOut();
+            }
+            bool tryMode = expr.callArgs[1].value->boolValue;
+            TypeId fnType = resolveTypeName(expr.callTypeArgs[0], m_currentFile);
+            if (!m_types.isValid(fnType)) {
+                return errOut();
+            }
+            auto fnHir = checkExpr(*expr.callArgs[0].value, fnType, false);
+            bool isSymbolicTrial = (m_proof && m_parameters.contains(fnType)) || (m_analyzingDemands && classifySymbolicType(fnType).mentionedCallerParamMask != 0ULL);
+            if (!isSymbolicTrial && !checkNativeCallbackFuncType(fnType, "std.ffi.nativeCallback", expr.loc, m_currentFile)) {
+                return errOut();
+            }
+            auto out = std::make_unique<HirExpr>();
+            out->kind = HirExpr::Kind::CallbackAlloc;
+            out->loc = expr.loc;
+            out->castTargetType = fnType;
+            out->boolValue = tryMode;
+            out->operand = coerceExprToType(std::move(fnHir), fnType, expr.callArgs[0].loc, nullptr);
+            out->type = tryMode ? m_types.internNullable(m_types.anyRefType()) : m_types.anyRefType();
+            return out;
+        }
         if (name == "Char") {
             if (expr.trailingLambda != nullptr) {
                 diagError(m_currentFile, expr.trailingLambda->loc, "'Char' does not accept a trailing lambda");
@@ -6069,6 +6141,27 @@ std::unique_ptr<HirExpr> TypeChecker::checkCallExpr(const AstExpr& expr, TypeId 
         }
 
         // struct / class / enum 构造函数与 fun interface SAM 构造调用
+        {
+            TypeId builtinCand = m_types.lookupBuiltin(name);
+            if (builtinCand == INVALID_TYPE_ID && name.size() > 4u && name.compare(0, 4, "std.") == 0) {
+                builtinCand = m_types.lookupBuiltin(name.substr(4));
+            }
+            if (builtinCand == INVALID_TYPE_ID) {
+                if (const FileScope* curFs = currentFileScope(); curFs != nullptr) {
+                    auto exIt = curFs->exactImports.find(name);
+                    if (exIt != curFs->exactImports.end() && exIt->second.first == "std") {
+                        builtinCand = m_types.lookupBuiltin(exIt->second.second);
+                    }
+                }
+            }
+            if (builtinCand == m_types.nativeHandleType()) {
+                diagError(m_currentFile, expr.loc, "type 'NativeHandle' has no accessible constructor");
+                auto err = std::make_unique<HirExpr>();
+                err->loc = expr.loc;
+                err->type = m_types.invalidType();
+                return err;
+            }
+        }
         TypeId ctorTypeId = lookupNamedType(name);
         if (ctorTypeId != INVALID_TYPE_ID) {
             if (m_types.get(ctorTypeId).kind == TypeKind::Interface) {
@@ -6231,6 +6324,7 @@ std::unique_ptr<HirExpr> TypeChecker::checkCallExpr(const AstExpr& expr, TypeId 
 
         // 全局变量若为函数类型直接调用
         if (const GlobalInfo* gb = lookupGlobal(name)) {
+            ensureGlobalTypeResolved(gb, expr.loc);
             if (m_types.isValid(gb->type)) {
                 TypeId base = m_types.unwrapNullable(gb->type);
                 if (m_types.get(base).kind == TypeKind::Function) {
@@ -6404,6 +6498,13 @@ std::unique_ptr<HirExpr> TypeChecker::checkCallExpr(const AstExpr& expr, TypeId 
                         out->operand = coerceExprToType(std::move(argHir), paramT, expr.callArgs[0].loc, nullptr);
                     }
                     return out;
+                }
+                if (qualPath == "std.NativeHandle") {
+                    diagError(m_currentFile, expr.loc, "type 'NativeHandle' has no accessible constructor");
+                    auto err = std::make_unique<HirExpr>();
+                    err->loc = expr.loc;
+                    err->type = m_types.invalidType();
+                    return err;
                 }
                 if (lookupGenericTypeTemplate(qualPath, m_currentFile)) {
                     auto args = buildCallArgViews(expr.callArgs, expr.trailingLambda.get(), qualPath);
@@ -7024,7 +7125,7 @@ std::unique_ptr<HirExpr> TypeChecker::checkCallOnMemberExpr(const AstExpr& expr,
         return out;
     }
     if (mName == "equals" && argViews.size() == 1 && argViews[0].name.empty()) {
-        bool dynEq = (rKind == TypeKind::AnyRef || rKind == TypeKind::Interface || rKind == TypeKind::Function);
+        bool dynEq = (rKind == TypeKind::AnyRef || rKind == TypeKind::NativeHandle || rKind == TypeKind::Interface || rKind == TypeKind::Function);
         TypeId expRhs = dynEq ? m_types.internNullable(m_types.anyRefType()) : recvType;
         auto rhs = checkExpr(*argViews[0].value, expRhs, false);
         if (!dynEq && m_types.isValid(rhs->type) && !m_types.isSubtype(rhs->type, recvType) && rhs->type != m_types.nothingType()) {
@@ -7126,6 +7227,7 @@ std::unique_ptr<HirExpr> TypeChecker::checkCallOnMemberExpr(const AstExpr& expr,
         }
         if (!fnVal) {
             if (const GlobalInfo* gb = lookupGlobal(mName)) {
+                ensureGlobalTypeResolved(gb, expr.loc);
                 if (m_types.isValid(gb->type) && m_types.get(gb->type).kind == TypeKind::Function && m_types.get(gb->type).isReceiverFunc) {
                     fnVal = std::make_unique<HirExpr>();
                     fnVal->loc = expr.loc;
@@ -7384,6 +7486,9 @@ std::unique_ptr<HirExpr> TypeChecker::checkIdentExpr(const AstExpr& expr) {
             checkPrivateDepLeak(meta.ownerModule, expr.name, expr.loc, m_currentFile);
             checkPublicInlineAccess(pm.visibility, pm.isPublishedApi, expr.name, expr.loc);
             if (pm.hasConstVal) {
+                if ((!m_proof || m_collectTemplate) && !pm.constContractKey.empty()) {
+                    m_globalFacts[&expr] = meta.ownerModule + "|" + pm.constContractKey + "=" + std::to_string(computeConstValHash(pm.constVal));
+                }
                 if (meta.isDep) {
                     recordDepConstContract(meta.ownerModule, pm.constContractKey, pm.constVal, m_currentFile);
                 }
@@ -7537,6 +7642,9 @@ std::unique_ptr<HirExpr> TypeChecker::checkIdentExpr(const AstExpr& expr) {
                         checkPrivateDepLeak(cmeta.ownerModule, expr.name, expr.loc, m_currentFile);
                         checkPublicInlineAccess(pm.visibility, pm.isPublishedApi, expr.name, expr.loc);
                         if (pm.hasConstVal) {
+                            if ((!m_proof || m_collectTemplate) && !pm.constContractKey.empty()) {
+                                m_globalFacts[&expr] = cmeta.ownerModule + "|" + pm.constContractKey + "=" + std::to_string(computeConstValHash(pm.constVal));
+                            }
                             if (cmeta.isDep) {
                                 recordDepConstContract(cmeta.ownerModule, pm.constContractKey, pm.constVal, m_currentFile);
                             }
@@ -7585,8 +7693,12 @@ std::unique_ptr<HirExpr> TypeChecker::checkIdentExpr(const AstExpr& expr) {
     if (const GlobalInfo* gb = lookupGlobal(expr.name)) {
         checkPrivateDepLeak(gb->ownerModule, expr.name, expr.loc, m_currentFile);
         checkPublicInlineAccess(gb->visibility, gb->isPublishedApi, expr.name, expr.loc);
+        ensureGlobalTypeResolved(gb, expr.loc);
         if (gb->isConst) {
             if (gb->hasConstVal) {
+                if ((!m_proof || m_collectTemplate) && !gb->constContractKey.empty()) {
+                    m_globalFacts[&expr] = gb->ownerModule + "|" + gb->constContractKey + "=" + std::to_string(computeConstValHash(gb->constVal));
+                }
                 if (gb->isDep) {
                     recordDepConstContract(gb->ownerModule, gb->constContractKey, gb->constVal, m_currentFile);
                 }
@@ -7598,9 +7710,6 @@ std::unique_ptr<HirExpr> TypeChecker::checkIdentExpr(const AstExpr& expr) {
         }
         if ((!m_proof || m_collectTemplate) && gb->astDecl)
             m_globalFacts[&expr] = gb->ownerModule + "|" + gb->ownerNamespace + "|" + gb->astDecl->name;
-        if (m_state.inGlobalInit && !gb->initialized && !gb->isConst && !gb->isLateinit) {
-            diagError(m_currentFile, expr.loc, "top-level variable '" + expr.name + "' referenced before initialization");
-        }
         if (gb->isDelegated && gb->getterFuncId != INVALID_LIR_ID) {
             out->kind = HirExpr::Kind::Call;
             out->symbolId = gb->getterFuncId;
@@ -7787,6 +7896,9 @@ std::unique_ptr<HirExpr> TypeChecker::checkMemberAccessExpr(const AstExpr& expr)
                                 checkPrivateDepLeak(cmeta.ownerModule, expr.name, expr.loc, m_currentFile);
                                 checkPublicInlineAccess(pm.visibility, pm.isPublishedApi, expr.name, expr.loc);
                                 if (pm.hasConstVal) {
+                                    if ((!m_proof || m_collectTemplate) && !pm.constContractKey.empty()) {
+                                        m_globalFacts[&expr] = cmeta.ownerModule + "|" + pm.constContractKey + "=" + std::to_string(computeConstValHash(pm.constVal));
+                                    }
                                     if (cmeta.isDep) {
                                         recordDepConstContract(cmeta.ownerModule, pm.constContractKey, pm.constVal, m_currentFile);
                                     }
@@ -8260,20 +8372,35 @@ std::unique_ptr<HirExpr> TypeChecker::checkTypeCheckExpr(const AstExpr& expr) {
     TypeId targetT = INVALID_TYPE_ID;
     int32_t varOrd = -1;
     bool asVariant = false;
+    HirGenericArgBinding wb;
     if (resolveTypeOrEnumVariant(expr.targetType, lhs->type, m_currentFile, targetT, varOrd, asVariant)) {
+        if (varOrd < 0 && !asVariant) {
+            if (m_collectDemandBindings) {
+                wb = classifySymbolicType(targetT);
+                m_symExprCheckBindings[&expr] = wb;
+            } else if (auto sit = m_symExprCheckBindings.find(&expr); sit != m_symExprCheckBindings.end()) {
+                wb = sit->second;
+            } else {
+                wb = classifyCurrentFuncTypeName(expr.targetType);
+            }
+        }
         checkTypeCheckAndCastTargetAllowed(targetT, expr.loc, expr.isNegatedCheck ? "!is" : "is");
         if (varOrd < 0 && !canInferSharedGenericTargetFromStatic(lhs->type, targetT)) {
             diagError(m_currentFile, expr.loc, "cannot check for instance of erased generic type '" + m_types.nameOf(targetT) + "'; type arguments cannot be inferred from static type '" + m_types.nameOf(lhs->type) + "'");
         } else if (!checkStaticTypeRelation(lhs->type, targetT, varOrd)) {
             if (m_inGenericInstantiation) {
-                auto folded = std::make_unique<HirExpr>();
-                folded->kind = HirExpr::Kind::BoolLit;
-                folded->loc = expr.loc;
-                folded->type = m_types.booleanType();
-                folded->boolValue = expr.isNegatedCheck;
-                return folded;
+                bool keepForRefWitness = varOrd < 0 && wb.callerTypeParamIndex >= 0 && (m_types.isReference(lhs->type) || lhs->type == m_types.nullableNothingType()) && m_types.isReference(targetT);
+                if (!keepForRefWitness) {
+                    auto folded = std::make_unique<HirExpr>();
+                    folded->kind = HirExpr::Kind::BoolLit;
+                    folded->loc = expr.loc;
+                    folded->type = m_types.booleanType();
+                    folded->boolValue = expr.isNegatedCheck;
+                    return folded;
+                }
+            } else {
+                diagError(m_currentFile, expr.loc, "incompatible type check: '" + m_types.nameOf(lhs->type) + "' can never be '" + expr.targetType.name + "'");
             }
-            diagError(m_currentFile, expr.loc, "incompatible type check: '" + m_types.nameOf(lhs->type) + "' can never be '" + expr.targetType.name + "'");
         }
     }
     auto out = std::make_unique<HirExpr>();
@@ -8284,6 +8411,10 @@ std::unique_ptr<HirExpr> TypeChecker::checkTypeCheckExpr(const AstExpr& expr) {
     out->castTargetType = targetT;
     out->checkEnumVariantOrdinal = varOrd;
     out->isNegatedCheck = expr.isNegatedCheck;
+    if (varOrd < 0 && wb.callerTypeParamIndex >= 0) {
+        out->witnessTypeParamIndex = wb.callerTypeParamIndex;
+        out->witnessSiteNullable = wb.derivedNullable;
+    }
     return out;
 }
 
@@ -8293,7 +8424,18 @@ std::unique_ptr<HirExpr> TypeChecker::checkTypeCastExpr(const AstExpr& expr) {
     TypeId targetT = INVALID_TYPE_ID;
     int32_t varOrd = -1;
     bool asVariant = false;
+    HirGenericArgBinding wb;
     if (resolveTypeOrEnumVariant(expr.targetType, lhs->type, m_currentFile, targetT, varOrd, asVariant)) {
+        if (!asVariant) {
+            if (m_collectDemandBindings) {
+                wb = classifySymbolicType(targetT);
+                m_symExprCheckBindings[&expr] = wb;
+            } else if (auto sit = m_symExprCheckBindings.find(&expr); sit != m_symExprCheckBindings.end()) {
+                wb = sit->second;
+            } else {
+                wb = classifyCurrentFuncTypeName(expr.targetType);
+            }
+        }
         checkTypeCheckAndCastTargetAllowed(targetT, expr.loc, expr.isSafeCast ? "as?" : "as");
         if (asVariant) {
             diagError(m_currentFile, expr.loc, "enum variant '" + expr.targetType.name + "' is not a standalone type and cannot be used with 'as'/'as?'; use 'is' or 'when' instead");
@@ -8310,6 +8452,10 @@ std::unique_ptr<HirExpr> TypeChecker::checkTypeCastExpr(const AstExpr& expr) {
     out->object = std::move(lhs);
     out->castTargetType = targetT;
     out->isSafeCast = expr.isSafeCast;
+    if (!asVariant && wb.callerTypeParamIndex >= 0) {
+        out->witnessTypeParamIndex = wb.callerTypeParamIndex;
+        out->witnessSiteNullable = wb.derivedNullable;
+    }
     if (!m_types.isValid(targetT)) {
         out->type = m_types.invalidType();
     } else if (expr.isSafeCast) {
@@ -8625,11 +8771,8 @@ std::unique_ptr<HirExpr> TypeChecker::checkBinaryExpr(const AstExpr& expr, TypeI
                 checkKey(expr.infixName);
             }
             if (hasGenericInfix) {
-                AstExpr synthCall;
-                synthCall.kind = AstExpr::Kind::Call;
-                synthCall.loc = expr.loc;
                 std::vector<AstCallArgView> infViews = {AstCallArgView{expr.rhs->loc, "", false, expr.rhs.get(), ""}};
-                if (auto gext = tryResolveGenericExtCall(synthCall, out->lhs, expr.infixName, infViews, expr.lhs.get(), expectedType)) {
+                if (auto gext = tryResolveGenericExtCall(expr, out->lhs, expr.infixName, infViews, expr.lhs.get(), expectedType)) {
                     return gext;
                 }
             }

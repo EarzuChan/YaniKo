@@ -1,6 +1,10 @@
 #include "lowering/lowering.hpp"
 
+#include <algorithm>
+#include <cctype>
+#include <cstring>
 #include <sstream>
+#include <unordered_set>
 
 namespace yk {
 
@@ -158,6 +162,14 @@ const char* opName(LirOp op) {
         return "is.instance";
     case LirOp::CastRef:
         return "cast.ref";
+    case LirOp::MakeWitness:
+        return "witness.make";
+    case LirOp::DeriveWitnessNullable:
+        return "witness.derive_nullable";
+    case LirOp::IsInstanceWitness:
+        return "is.instance.witness";
+    case LirOp::CastRefWitness:
+        return "cast.ref.witness";
     case LirOp::NullableGetHas:
         return "nullable.get_has";
     case LirOp::NullableGetVal:
@@ -208,6 +220,14 @@ const char* opName(LirOp op) {
         return "heap.off_set";
     case LirOp::HeapOffZero:
         return "heap.off_zero";
+    case LirOp::GlobalBeginInit:
+        return "global.begin_init";
+    case LirOp::GlobalFinishInit:
+        return "global.finish_init";
+    case LirOp::CallbackAlloc:
+        return "callback.alloc";
+    case LirOp::GlobalIsReady:
+        return "global.is_ready";
     }
     return "?";
 }
@@ -1088,6 +1108,7 @@ uint32_t Lowering::lowerLiftedFunc(const HirFunction& lf) {
     outFn.declLine = lf.loc.line;
 
     m_liftedFuncs.push_back(std::move(outFn));
+    m_liftedHirToLirId[&lf] = liftedId;
     size_t liftedVecIdx = m_liftedFuncs.size() - 1;
 
     m_fn = &m_liftedFuncs[liftedVecIdx];
@@ -2206,7 +2227,7 @@ uint32_t Lowering::lowerWhen(const HirExpr& expr) {
             const auto& c = entry.conditions[ci];
             uint32_t condVal = INVALID_LIR_ID;
             if (c.kind == HirWhenCondition::Kind::IsType || c.kind == HirWhenCondition::Kind::NotIsType) {
-                condVal = lowerTypeCheckValue(subjLocal, subjType, c.targetType, c.enumVariantOrdinal, (c.kind == HirWhenCondition::Kind::NotIsType), c.loc);
+                condVal = lowerTypeCheckValue(subjLocal, subjType, c.targetType, c.enumVariantOrdinal, (c.kind == HirWhenCondition::Kind::NotIsType), c.loc, c.expr.get(), c.witnessSiteNullable);
             } else if (c.kind == HirWhenCondition::Kind::Expr) {
                 uint32_t cExprVal = lowerExpr(*c.expr);
                 if (!isCurrentOpen() || cExprVal == INVALID_LIR_ID) {
@@ -2469,6 +2490,10 @@ uint32_t Lowering::lowerEquals(uint32_t lhsLocal, uint32_t rhsLocal, TypeId type
         emit(std::move(inst));
         return dst;
     }
+    if (tk == TypeKind::NativeHandle) {
+        emit(LirInst{LirOp::RefEq, loc, m_hir->types.booleanType(), type, dst, lhsLocal, rhsLocal});
+        return dst;
+    }
     if (tk == TypeKind::AnyRef || tk == TypeKind::Interface || tk == TypeKind::Function) {
         emit(LirInst{LirOp::AnyEq, loc, m_hir->types.booleanType(), INVALID_TYPE_ID, dst, lhsLocal, rhsLocal});
         return dst;
@@ -2602,6 +2627,10 @@ uint32_t Lowering::lowerHashCode(uint32_t valLocal, TypeId type, const SourceLoc
         emit(LirInst{LirOp::StrHash, loc, m_hir->types.intType(), INVALID_TYPE_ID, dst, valLocal});
         return dst;
     }
+    if (tk == TypeKind::NativeHandle) {
+        emit(LirInst{LirOp::ObjIdentityHash, loc, m_hir->types.intType(), type, dst, valLocal});
+        return dst;
+    }
     if (tk == TypeKind::AnyRef || tk == TypeKind::Interface || tk == TypeKind::Function) {
         emit(LirInst{LirOp::AnyHash, loc, m_hir->types.intType(), INVALID_TYPE_ID, dst, valLocal});
         return dst;
@@ -2728,6 +2757,10 @@ uint32_t Lowering::lowerToString(uint32_t valLocal, TypeId type, const SourceLoc
             terminateJump(mergeBB, loc);
         }
         switchToBlock(mergeBB);
+        return dst;
+    }
+    if (tk == TypeKind::NativeHandle) {
+        emit(LirInst{LirOp::DefaultToString, loc, m_hir->types.stringType(), type, dst, valLocal});
         return dst;
     }
     if (tk == TypeKind::AnyRef || tk == TypeKind::Interface || tk == TypeKind::Function) {
@@ -2859,10 +2892,32 @@ uint32_t Lowering::lowerIsNullCheck(uint32_t srcLocal, TypeId srcType, const Sou
     return dst;
 }
 
-uint32_t Lowering::lowerTypeCheckValue(uint32_t srcLocal, TypeId srcType, TypeId targetType, int32_t enumVarOrd, bool isNegated, const SourceLoc& loc) {
+uint32_t Lowering::lowerTypeCheckValue(uint32_t srcLocal, TypeId srcType, TypeId targetType, int32_t enumVarOrd, bool isNegated, const SourceLoc& loc, const HirExpr* witnessExpr, bool witnessSiteNullable) {
     uint32_t res = newTemp(m_hir->types.booleanType(), "");
     TypeId targetUnwrapped = m_hir->types.unwrapNullable(targetType);
     bool targetNullable = m_hir->types.isNullable(targetType);
+
+    if (witnessExpr != nullptr) {
+        uint32_t wLocal = lowerExpr(*witnessExpr);
+        if (!isCurrentOpen() || wLocal == INVALID_LIR_ID) {
+            return INVALID_LIR_ID;
+        }
+        if (srcType == m_hir->types.nullableNothingType()) {
+            uint32_t nullPtr = newTemp(m_hir->types.anyRefType(), "");
+            emit(LirInst{LirOp::ZeroInit, loc, m_hir->types.anyRefType(), INVALID_TYPE_ID, nullPtr});
+            srcLocal = nullPtr;
+            srcType = m_hir->types.anyRefType();
+        }
+        uint32_t ok = newTemp(m_hir->types.booleanType(), "");
+        LirInst iw{LirOp::IsInstanceWitness, loc, m_hir->types.booleanType(), srcType, ok, srcLocal, wLocal};
+        iw.immBool = witnessSiteNullable;
+        emit(std::move(iw));
+        if (isNegated) {
+            emit(LirInst{LirOp::Not, loc, m_hir->types.booleanType(), INVALID_TYPE_ID, res, ok});
+            return res;
+        }
+        return ok;
+    }
 
     if (enumVarOrd >= 0) {
         if (srcType == m_hir->types.nullableNothingType()) {
@@ -3649,7 +3704,7 @@ uint32_t Lowering::lowerTypeCheckExpr(const HirExpr& expr) {
     if (!isCurrentOpen()) {
         return INVALID_LIR_ID;
     }
-    return lowerTypeCheckValue(src, expr.object->type, expr.castTargetType, expr.checkEnumVariantOrdinal, expr.isNegatedCheck, expr.loc);
+    return lowerTypeCheckValue(src, expr.object->type, expr.castTargetType, expr.checkEnumVariantOrdinal, expr.isNegatedCheck, expr.loc, expr.rhs.get(), expr.witnessSiteNullable);
 }
 
 uint32_t Lowering::lowerTypeCastExpr(const HirExpr& expr) {
@@ -3660,6 +3715,23 @@ uint32_t Lowering::lowerTypeCastExpr(const HirExpr& expr) {
     uint32_t src = lowerExpr(*expr.object);
     if (!isCurrentOpen()) {
         return INVALID_LIR_ID;
+    }
+    if (expr.rhs != nullptr) {
+        uint32_t wLocal = lowerExpr(*expr.rhs);
+        if (!isCurrentOpen() || wLocal == INVALID_LIR_ID) {
+            return INVALID_LIR_ID;
+        }
+        if (srcType == m_hir->types.nullableNothingType()) {
+            uint32_t nullPtr = newTemp(m_hir->types.anyRefType(), "");
+            emit(LirInst{LirOp::ZeroInit, expr.loc, m_hir->types.anyRefType(), INVALID_TYPE_ID, nullPtr});
+            src = nullPtr;
+            srcType = m_hir->types.anyRefType();
+        }
+        uint32_t dst = newTemp(expr.type, "");
+        LirInst crw{LirOp::CastRefWitness, expr.loc, expr.type, srcType, dst, src, wLocal};
+        crw.immSubKind = expr.isSafeCast ? 2u : (expr.witnessSiteNullable ? 1u : 0u);
+        emit(std::move(crw));
+        return dst;
     }
     if (srcType == m_hir->types.nullableNothingType()) {
         if (expr.isSafeCast || targetNullable) {
@@ -5210,6 +5282,36 @@ uint32_t Lowering::lowerExpr(const HirExpr& expr) {
         emit(LirInst{LirOp::ZeroInit, expr.loc, expr.type, INVALID_TYPE_ID, dst});
         return dst;
     }
+    case HirExpr::Kind::TypeWitnessConst: {
+        TypeId targetBase = m_hir->types.unwrapNullable(expr.castTargetType);
+        bool allowsNull = m_hir->types.isNullable(expr.castTargetType);
+        uint32_t dst = newTemp(m_hir->types.typeWitnessType(), "");
+        LirInst mw{LirOp::MakeWitness, expr.loc, m_hir->types.canonicalOf(targetBase), INVALID_TYPE_ID, dst};
+        mw.immStr = m_hir->types.nameOf(targetBase);
+        mw.immBool = allowsNull;
+        emit(std::move(mw));
+        return dst;
+    }
+    case HirExpr::Kind::TypeWitnessDeriveNullable: {
+        uint32_t inner = lowerExpr(*expr.operand);
+        if (!isCurrentOpen() || inner == INVALID_LIR_ID) {
+            return INVALID_LIR_ID;
+        }
+        uint32_t dst = newTemp(m_hir->types.typeWitnessType(), "");
+        emit(LirInst{LirOp::DeriveWitnessNullable, expr.loc, m_hir->types.typeWitnessType(), INVALID_TYPE_ID, dst, inner});
+        return dst;
+    }
+    case HirExpr::Kind::CallbackAlloc: {
+        uint32_t cloLocal = lowerExpr(*expr.operand);
+        if (!isCurrentOpen() || cloLocal == INVALID_LIR_ID) {
+            return INVALID_LIR_ID;
+        }
+        uint32_t dst = newTemp(expr.type, "");
+        LirInst inst{LirOp::CallbackAlloc, expr.loc, expr.type, expr.castTargetType, dst, cloLocal};
+        inst.immBool = expr.boolValue;
+        emit(std::move(inst));
+        return dst;
+    }
     case HirExpr::Kind::LocalFuncCall:
         return lowerLocalFuncCallExpr(expr);
     case HirExpr::Kind::ClosureCreate:
@@ -5329,6 +5431,7 @@ LirModule Lowering::lower(const HirModule& hir) {
     m_mod = &mod;
 
     m_liftedFuncs.clear();
+    m_liftedHirToLirId.clear();
     m_localFuncToLirId.clear();
     m_localFuncCaptures.clear();
     m_activeLocalFuncStack.clear();
@@ -5342,7 +5445,17 @@ LirModule Lowering::lower(const HirModule& hir) {
     }
 
     for (const auto& g : hir.globals) {
-        mod.globals.push_back(LirGlobal{g.id, g.type, g.explicitAlign, g.name});
+        LirGlobal lg;
+        lg.id = g.id;
+        lg.type = g.type;
+        lg.explicitAlign = g.explicitAlign;
+        lg.name = g.name;
+        lg.isVal = g.isVal;
+        lg.isLateinit = g.isLateinit;
+        lg.isNative = g.isNative;
+        lg.isPrivate = g.isPrivate;
+        lg.nativeName = g.nativeName;
+        mod.globals.push_back(std::move(lg));
     }
     for (const auto& s : hir.singletons) {
         uint32_t initLirId = (s.initFuncId < m_hirFuncToLirId.size()) ? m_hirFuncToLirId[s.initFuncId] : INVALID_LIR_ID;
@@ -5448,7 +5561,14 @@ LirModule Lowering::lower(const HirModule& hir) {
     }
     m_liftedFuncs.clear();
 
-    if (!hir.globals.empty()) {
+    bool hasStage3Globals = false;
+    for (const auto& g : hir.globals) {
+        if (!g.isNative) {
+            hasStage3Globals = true;
+            break;
+        }
+    }
+    if (hasStage3Globals) {
         LirFunction initFn;
         initFn.id = static_cast<uint32_t>(mod.functions.size());
         initFn.name = "<init>";
@@ -5469,15 +5589,48 @@ LirModule Lowering::lower(const HirModule& hir) {
         uint32_t entryBB = newBlock("entry");
         switchToBlock(entryBB);
         for (const auto& g : hir.globals) {
+            if (g.isNative) {
+                continue;
+            }
+            m_hirLocalMap.clear();
+            uint32_t initBB = newBlock("g_init_" + std::to_string(g.id));
+            uint32_t nextBB = newBlock("g_next_" + std::to_string(g.id));
+            if (isCurrentOpen()) {
+                uint32_t readyLoc = newTemp(hir.types.booleanType(), "");
+                LirInst chk{LirOp::GlobalIsReady, g.loc, hir.types.booleanType(), INVALID_TYPE_ID, readyLoc};
+                chk.targetId = g.id;
+                emit(std::move(chk));
+                terminateBranch(readyLoc, nextBB, initBB, g.loc);
+            }
+            switchToBlock(initBB);
             if (g.initExpr) {
+                if (isCurrentOpen()) {
+                    LirInst beg{LirOp::GlobalBeginInit, g.loc, hir.types.unitType(), INVALID_TYPE_ID, INVALID_LIR_ID};
+                    beg.targetId = g.id;
+                    emit(std::move(beg));
+                }
                 uint32_t val = lowerExpr(*g.initExpr);
                 val = ensureUnitLocal(val, g.type, g.loc);
                 if (isCurrentOpen() && val != INVALID_LIR_ID) {
                     LirInst st{LirOp::StoreGlobal, g.loc, g.type, INVALID_TYPE_ID, INVALID_LIR_ID, val};
                     st.targetId = g.id;
+                    st.immBool = true;
                     emit(std::move(st));
                 }
+                if (isCurrentOpen()) {
+                    LirInst fin{LirOp::GlobalFinishInit, g.loc, hir.types.unitType(), INVALID_TYPE_ID, INVALID_LIR_ID};
+                    fin.targetId = g.id;
+                    emit(std::move(fin));
+                }
+            } else if (isCurrentOpen()) {
+                LirInst fin{LirOp::GlobalFinishInit, g.loc, hir.types.unitType(), INVALID_TYPE_ID, INVALID_LIR_ID};
+                fin.targetId = g.id;
+                emit(std::move(fin));
             }
+            if (isCurrentOpen()) {
+                terminateJump(nextBB, g.loc);
+            }
+            switchToBlock(nextBB);
         }
         if (isCurrentOpen()) {
             terminateReturn(false, INVALID_LIR_ID, SourceLoc{1, 1, 0, 0});
@@ -5503,6 +5656,9 @@ LirModule Lowering::lower(const HirModule& hir) {
     for (const auto& c : hir.importedBodyContracts) {
         mod.importedBodyContracts.push_back(LirContractEntry{c.moduleName, c.key, c.hash});
     }
+    mod.hostTypeContracts = hir.hostTypeContracts;
+    mod.valueArrayDescs = hir.valueArrayDescs;
+    mod.nativeRequirements = hir.nativeRequirements;
 
     // 按实际调用到的跨模块函数按需登记导入表，并将 LirOp::Call 统一改写为 LirOp::CallImport
     for (auto& fn : mod.functions) {
@@ -5517,6 +5673,714 @@ LirModule Lowering::lower(const HirModule& hir) {
                     inst.op = LirOp::CallImport;
                     inst.targetId = targetFn.importIndex;
                 }
+            }
+        }
+    }
+
+    // M6.4：生成独立于模块全局递增编号的热替换迁移身份与结构布局指纹
+    {
+        auto migFnvBytes = [](const void* data, size_t len, uint64_t seed = 14695981039346656037ULL) -> uint64_t {
+            const auto* bytes = static_cast<const uint8_t*>(data);
+            uint64_t h = seed;
+            for (size_t i = 0; i < len; ++i) {
+                h ^= static_cast<uint64_t>(bytes[i]);
+                h *= 1099511628211ULL;
+            }
+            return h;
+        };
+        auto migFnvStr = [&](const std::string& s, uint64_t seed = 14695981039346656037ULL) -> uint64_t {
+            uint64_t h = migFnvBytes(s.data(), s.size(), seed);
+            uint8_t sep = 0xFFu;
+            return migFnvBytes(&sep, 1u, h);
+        };
+        auto migFnvU64 = [&](uint64_t v, uint64_t seed = 14695981039346656037ULL) -> uint64_t { return migFnvBytes(&v, sizeof(v), seed); };
+        auto normFile = [](std::string p) -> std::string {
+            std::replace(p.begin(), p.end(), '\\', '/');
+            return p;
+        };
+        auto stripPrivFileTag = [](const std::string& s) -> std::string {
+            std::string out;
+            out.reserve(s.size());
+            size_t i = 0;
+            while (i < s.size()) {
+                if (i + 2 < s.size() && s[i] == '$' && s[i + 1] == 'f' && std::isdigit(static_cast<unsigned char>(s[i + 2]))) {
+                    size_t j = i + 2;
+                    while (j < s.size() && std::isdigit(static_cast<unsigned char>(s[j]))) {
+                        ++j;
+                    }
+                    if (j == s.size() || s[j] == '.' || s[j] == '$') {
+                        i = j;
+                        continue;
+                    }
+                }
+                out.push_back(s[i]);
+                ++i;
+            }
+            return out;
+        };
+
+        const size_t totalTypes = mod.types.allTypes().size();
+        mod.typeMigrationMetas.assign(totalTypes, LirTypeMigrationMeta{});
+        std::vector<uint8_t> localOrAnonAssigned(totalTypes, 0u);
+
+        auto isSyntheticClosureEnvClass = [](const TypeInfo& t) -> bool {
+            if (t.kind != TypeKind::Class) {
+                return false;
+            }
+            if (t.name.rfind("$Env_", 0) == 0 || t.name.find(".$Env_") != std::string::npos || t.name.rfind("__plugin_env_", 0) == 0 || t.name.find(".__plugin_env_") != std::string::npos || t.name.rfind("__witness_env_", 0) == 0 ||
+                t.name.find(".__witness_env_") != std::string::npos) {
+                return true;
+            }
+            return t.mangleName.rfind("__Env_", 0) == 0 || t.mangleName.find(".__Env_") != std::string::npos || t.mangleName.find("$__Env_") != std::string::npos;
+        };
+
+        for (size_t ti = 0; ti < totalTypes; ++ti) {
+            TypeId tid = static_cast<TypeId>(ti);
+            if (mod.types.canonicalOf(tid) != tid) {
+                mod.typeMigrationMetas[ti].migKind = 0u;
+                continue;
+            }
+            const TypeInfo& info = mod.types.get(tid);
+            auto& tm = mod.typeMigrationMetas[ti];
+            if (hir.varBoxValueTypes.find(tid) != hir.varBoxValueTypes.end()) {
+                tm.migKind = 2u; // YK_YKB_TMIG_VAR_BOX
+            } else if (hir.samWrapperIfaceTypes.find(tid) != hir.samWrapperIfaceTypes.end()) {
+                tm.migKind = 3u; // YK_YKB_TMIG_SAM_WRAPPER
+            } else if (info.isAnonymous) {
+                tm.migKind = 4u; // YK_YKB_TMIG_ANON_OBJECT
+            } else if (isSyntheticClosureEnvClass(info)) {
+                tm.migKind = 5u; // YK_YKB_TMIG_CLOSURE_ENV
+            } else if (info.isLocal) {
+                tm.migKind = 6u; // YK_YKB_TMIG_LOCAL_NOMINAL
+            } else if (info.kind == TypeKind::Class || info.kind == TypeKind::Struct || info.kind == TypeKind::Enum || info.kind == TypeKind::Interface) {
+                tm.migKind = 1u; // YK_YKB_TMIG_NOMINAL
+                tm.primaryKey = info.mangleName.empty() ? info.name : info.mangleName;
+                std::string stripped = stripPrivFileTag(tm.primaryKey);
+                if (stripped != tm.primaryKey) {
+                    tm.fallbackKey = std::move(stripped);
+                }
+            } else {
+                tm.migKind = 0u; // YK_YKB_TMIG_STRUCTURAL
+            }
+        }
+
+        auto buildTypeKey = [&](auto&& self, TypeId tid, bool useFallback) -> std::string {
+            if (!mod.types.isValid(tid)) {
+                return "<invalid>";
+            }
+            TypeId canon = mod.types.canonicalOf(tid);
+            const TypeInfo& ti = mod.types.get(canon);
+            if (auto vbit = hir.varBoxValueTypes.find(canon); vbit != hir.varBoxValueTypes.end()) {
+                return "varbox:" + self(self, vbit->second, useFallback);
+            }
+            if (auto smit = hir.samWrapperIfaceTypes.find(canon); smit != hir.samWrapperIfaceTypes.end()) {
+                return "sam:" + self(self, smit->second, useFallback);
+            }
+            if (canon < mod.typeMigrationMetas.size()) {
+                const auto& tm = mod.typeMigrationMetas[canon];
+                if (useFallback && !tm.fallbackKey.empty()) {
+                    return tm.fallbackKey;
+                }
+                if (!tm.primaryKey.empty()) {
+                    return useFallback ? stripPrivFileTag(tm.primaryKey) : tm.primaryKey;
+                }
+            }
+            switch (ti.kind) {
+            case TypeKind::Nullable:
+                return self(self, ti.elemType, useFallback) + "?";
+            case TypeKind::InlineArray:
+                return "InlineArray<" + self(self, ti.elemType, useFallback) + "," + std::to_string(ti.arrayLen) + ">";
+            case TypeKind::Range:
+                return "Range<" + self(self, ti.elemType, useFallback) + ">";
+            case TypeKind::RawArray:
+                return "RawArray<" + self(self, ti.elemType, useFallback) + ">";
+            case TypeKind::Function: {
+                std::string s = ti.isReceiverFunc ? "recv(" : "(";
+                for (size_t i = 0; i < ti.funcParamTypes.size(); ++i) {
+                    if (i > 0) {
+                        s += ",";
+                    }
+                    s += self(self, ti.funcParamTypes[i], useFallback);
+                }
+                s += ")->" + self(self, ti.funcReturnType, useFallback);
+                return s;
+            }
+            default: {
+                std::string raw = ti.mangleName.empty() ? ti.name : ti.mangleName;
+                return useFallback ? stripPrivFileTag(raw) : raw;
+            }
+            }
+        };
+        auto typePrimaryKey = [&](TypeId tid) { return buildTypeKey(buildTypeKey, tid, false); };
+        auto typeFallbackKey = [&](TypeId tid) { return buildTypeKey(buildTypeKey, tid, true); };
+
+        for (size_t ti = 0; ti < totalTypes; ++ti) {
+            TypeId tid = static_cast<TypeId>(ti);
+            auto& tm = mod.typeMigrationMetas[ti];
+            if (tm.migKind == 0u || tm.migKind == 2u || tm.migKind == 3u) {
+                tm.primaryKey = typePrimaryKey(tid);
+                std::string fb = typeFallbackKey(tid);
+                if (fb != tm.primaryKey) {
+                    tm.fallbackKey = std::move(fb);
+                }
+            }
+        }
+
+        auto buildHirFuncKeys = [&](const HirFunction& hf) -> std::pair<std::string, std::string> {
+            std::string ns = hf.ownerNamespace.empty() ? hir.moduleName : hf.ownerNamespace;
+            auto formatWithMode = [&](bool fb) -> std::string {
+                std::string prefix;
+                if (mod.types.isValid(hf.ownerStructType)) {
+                    prefix = (fb ? typeFallbackKey(hf.ownerStructType) : typePrimaryKey(hf.ownerStructType)) + "::" + hf.name;
+                } else if (hf.isPrivate) {
+                    if (fb) {
+                        prefix = "priv:" + ns + "::" + hf.name;
+                    } else {
+                        prefix = "priv:" + ns + "::" + normFile(hf.sourceFile.empty() ? hir.sourceFile : hf.sourceFile) + "::" + hf.name;
+                    }
+                } else if (!hf.exportSymbolKey.empty() && !fb) {
+                    return hf.exportSymbolKey;
+                } else {
+                    prefix = ns + "::" + hf.name;
+                }
+                prefix += "(";
+                for (size_t pi = 0; pi < hf.params.size(); ++pi) {
+                    if (pi > 0) {
+                        prefix += ",";
+                    }
+                    if (pi == 0 && hf.isMutating) {
+                        prefix += "mut&";
+                    }
+                    prefix += fb ? typeFallbackKey(hf.params[pi].type) : typePrimaryKey(hf.params[pi].type);
+                }
+                prefix += ")->" + (fb ? typeFallbackKey(hf.returnType) : typePrimaryKey(hf.returnType));
+                return prefix;
+            };
+            std::string pk = formatWithMode(false);
+            std::string fk = formatWithMode(true);
+            if (fk == pk) {
+                fk.clear();
+            }
+            return {std::move(pk), std::move(fk)};
+        };
+
+        struct MigScopeCtx {
+            std::string primaryKey;
+            std::string fallbackKey;
+            std::unordered_map<std::string, uint32_t> lambdaOrdBySig;
+            std::unordered_map<std::string, uint32_t> anonOrdByIfaces;
+            std::unordered_map<std::string, uint32_t> localTypeOrdByName;
+            std::unordered_map<std::string, uint32_t> localFnOrdBySig;
+        };
+
+        std::unordered_map<uint32_t, std::pair<std::string, std::string>> localFuncKeyMap;
+
+        auto scanHirTree = [&](auto&& self, const HirExpr* expr, MigScopeCtx& scope) -> void {
+            if (expr == nullptr) {
+                return;
+            }
+            auto visitType = [&](auto&& vself, TypeId tid) -> void {
+                if (!mod.types.isValid(tid)) {
+                    return;
+                }
+                TypeId canon = mod.types.canonicalOf(tid);
+                const TypeInfo& ti = mod.types.get(canon);
+                if (ti.kind == TypeKind::Nullable || ti.kind == TypeKind::InlineArray || ti.kind == TypeKind::Range || ti.kind == TypeKind::RawArray) {
+                    vself(vself, ti.elemType);
+                    return;
+                }
+                if (ti.kind == TypeKind::Function) {
+                    for (TypeId pt : ti.funcParamTypes) {
+                        vself(vself, pt);
+                    }
+                    vself(vself, ti.funcReturnType);
+                    return;
+                }
+                if (isSyntheticClosureEnvClass(ti)) {
+                    return;
+                }
+                if ((ti.isAnonymous || ti.isLocal) && canon < localOrAnonAssigned.size() && localOrAnonAssigned[canon] == 0u) {
+                    localOrAnonAssigned[canon] = 1u;
+                    auto& tm = mod.typeMigrationMetas[canon];
+                    if (ti.isAnonymous) {
+                        std::string ifacesPk;
+                        std::string ifacesFk;
+                        for (size_t ii = 0; ii < ti.implementedInterfaces.size(); ++ii) {
+                            if (ii > 0) {
+                                ifacesPk += "&";
+                                ifacesFk += "&";
+                            }
+                            ifacesPk += typePrimaryKey(ti.implementedInterfaces[ii]);
+                            ifacesFk += typeFallbackKey(ti.implementedInterfaces[ii]);
+                        }
+                        uint32_t ord = scope.anonOrdByIfaces[ifacesPk]++;
+                        tm.migKind = 4u;
+                        tm.primaryKey = "anon:" + scope.primaryKey + "/$obj(" + ifacesPk + ")#" + std::to_string(ord);
+                        std::string baseFk = scope.fallbackKey.empty() ? scope.primaryKey : scope.fallbackKey;
+                        std::string candFk = "anon:" + baseFk + "/$obj(" + ifacesFk + ")#" + std::to_string(ord);
+                        if (candFk != tm.primaryKey) {
+                            tm.fallbackKey = std::move(candFk);
+                        }
+                    } else {
+                        uint32_t ord = scope.localTypeOrdByName[ti.name]++;
+                        tm.migKind = 6u;
+                        tm.primaryKey = "local:" + scope.primaryKey + "/$type:" + ti.name + "#" + std::to_string(ord);
+                        if (!scope.fallbackKey.empty()) {
+                            tm.fallbackKey = "local:" + scope.fallbackKey + "/$type:" + ti.name + "#" + std::to_string(ord);
+                        }
+                    }
+                    for (size_t mfi = 0; mfi < hir.functions.size(); ++mfi) {
+                        const auto& mhf = hir.functions[mfi];
+                        if (mhf.isBuiltin || !mod.types.isValid(mhf.ownerStructType) || mod.types.canonicalOf(mhf.ownerStructType) != canon) {
+                            continue;
+                        }
+                        auto [mpk, mfk] = buildHirFuncKeys(mhf);
+                        uint32_t mlirId = m_hirFuncToLirId[mfi];
+                        if (mlirId < mod.functions.size()) {
+                            mod.functions[mlirId].migClosureKind = 0u;
+                            mod.functions[mlirId].migPrimaryKey = mpk;
+                            mod.functions[mlirId].migFallbackKey = mfk;
+                        }
+                        if (mhf.body != nullptr && !mhf.isImported && !mhf.isNative && !mhf.isExternal) {
+                            MigScopeCtx mscope{mpk, mfk, {}, {}, {}, {}};
+                            self(self, mhf.body.get(), mscope);
+                        }
+                    }
+                }
+            };
+
+            auto scanLV = [&](const HirLValue& lv) {
+                visitType(visitType, lv.rootType);
+                self(self, lv.rootExpr.get(), scope);
+                for (const auto& step : lv.steps) {
+                    visitType(visitType, step.resultType);
+                    self(self, step.indexExpr.get(), scope);
+                    for (const auto& ia : step.indexArgs) {
+                        self(self, ia.get(), scope);
+                    }
+                }
+            };
+
+            auto scanSt = [&](const HirStmt* st) -> void {
+                if (st == nullptr) {
+                    return;
+                }
+                visitType(visitType, st->varType);
+                visitType(visitType, st->forElemType);
+                visitType(visitType, st->forIterObjType);
+                for (const auto& d : st->destructureItems) {
+                    visitType(visitType, d.varType);
+                }
+                if (st->kind == HirStmt::Kind::LocalFunc && st->localFunc != nullptr) {
+                    const HirFunction& lf = *st->localFunc;
+                    auto fmtLocalFn = [&](bool fb) {
+                        std::string s = lf.name + "(";
+                        size_t userN = lf.params.size() >= lf.captures.size() ? (lf.params.size() - lf.captures.size()) : lf.params.size();
+                        for (size_t pi = 0; pi < userN; ++pi) {
+                            if (pi > 0) {
+                                s += ",";
+                            }
+                            s += fb ? typeFallbackKey(lf.params[pi].type) : typePrimaryKey(lf.params[pi].type);
+                        }
+                        s += ")->" + (fb ? typeFallbackKey(lf.returnType) : typePrimaryKey(lf.returnType));
+                        return s;
+                    };
+                    std::string lsigPk = fmtLocalFn(false);
+                    std::string lsigFk = fmtLocalFn(true);
+                    uint32_t lord = scope.localFnOrdBySig[lsigPk]++;
+                    std::string lpk = scope.primaryKey + "/$lfn:" + lsigPk + "#" + std::to_string(lord);
+                    std::string baseFk = scope.fallbackKey.empty() ? scope.primaryKey : scope.fallbackKey;
+                    std::string lfk = baseFk + "/$lfn:" + lsigFk + "#" + std::to_string(lord);
+                    if (lfk == lpk) {
+                        lfk.clear();
+                    }
+                    localFuncKeyMap[lf.id] = {lpk, lfk};
+                    if (auto lit = m_liftedHirToLirId.find(&lf); lit != m_liftedHirToLirId.end() && lit->second < mod.functions.size()) {
+                        auto& outFn = mod.functions[lit->second];
+                        outFn.migClosureKind = 3u; // YK_YKB_FN_LOCAL
+                        outFn.migPrimaryKey = lpk;
+                        outFn.migFallbackKey = lfk;
+                    }
+                    MigScopeCtx lscope{lpk, lfk, {}, {}, {}, {}};
+                    self(self, lf.body.get(), lscope);
+                    return;
+                }
+                self(self, st->value.get(), scope);
+                scanLV(st->lvalue);
+                self(self, st->iterable.get(), scope);
+                self(self, st->cond.get(), scope);
+                self(self, st->body.get(), scope);
+                self(self, st->expr.get(), scope);
+            };
+
+            if ((expr->kind == HirExpr::Kind::Call || expr->kind == HirExpr::Kind::MethodCall || expr->kind == HirExpr::Kind::StructConstruct) && expr->symbolId < hir.functions.size()) {
+                visitType(visitType, hir.functions[expr->symbolId].ownerStructType);
+            }
+            visitType(visitType, expr->type);
+            visitType(visitType, expr->castTargetType);
+
+            if (expr->kind == HirExpr::Kind::ClosureCreate && expr->closureFunc != nullptr) {
+                for (const auto& ce : expr->closureCaptureExprs) {
+                    self(self, ce.get(), scope);
+                }
+                const HirFunction& cf = *expr->closureFunc;
+                std::string sigPk = typePrimaryKey(expr->type);
+                std::string sigFk = typeFallbackKey(expr->type);
+                uint32_t lirId = INVALID_LIR_ID;
+                if (auto cit = m_liftedHirToLirId.find(&cf); cit != m_liftedHirToLirId.end()) {
+                    lirId = cit->second;
+                }
+                if (!cf.isFunctionReference) {
+                    uint32_t ord = scope.lambdaOrdBySig[sigPk]++;
+                    std::string pk = scope.primaryKey + "/$lam(" + sigPk + ")#" + std::to_string(ord);
+                    std::string baseFk = scope.fallbackKey.empty() ? scope.primaryKey : scope.fallbackKey;
+                    std::string fk = baseFk + "/$lam(" + sigFk + ")#" + std::to_string(ord);
+                    if (fk == pk) {
+                        fk.clear();
+                    }
+                    if (mod.types.isValid(expr->closureEnvType)) {
+                        TypeId envCanon = mod.types.canonicalOf(expr->closureEnvType);
+                        if (envCanon < mod.typeMigrationMetas.size()) {
+                            mod.typeMigrationMetas[envCanon].migKind = 5u;
+                            mod.typeMigrationMetas[envCanon].primaryKey = "lamenv:" + pk;
+                            mod.typeMigrationMetas[envCanon].fallbackKey = fk.empty() ? std::string{} : ("lamenv:" + fk);
+                        }
+                    }
+                    if (lirId < mod.functions.size()) {
+                        auto& outFn = mod.functions[lirId];
+                        outFn.migClosureKind = 2u; // YK_YKB_FN_LAMBDA
+                        outFn.migPrimaryKey = pk;
+                        outFn.migFallbackKey = fk;
+                        outFn.migClosureEnvType = expr->closureEnvType;
+                    }
+                    MigScopeCtx cscope{pk, fk, {}, {}, {}, {}};
+                    self(self, cf.body.get(), cscope);
+                } else {
+                    const HirExpr* inner = cf.body.get();
+                    while (inner != nullptr && (inner->kind == HirExpr::Kind::NullableWrap || inner->kind == HirExpr::Kind::UncheckedRefCast || inner->kind == HirExpr::Kind::SmartCastRef)) {
+                        inner = inner->operand.get();
+                    }
+                    bool hasEnv = mod.types.isValid(expr->closureEnvType);
+                    std::string pk;
+                    std::string fk;
+                    if (inner != nullptr && (inner->kind == HirExpr::Kind::Call || inner->kind == HirExpr::Kind::MethodCall) && inner->symbolId < hir.functions.size()) {
+                        visitType(visitType, hir.functions[inner->symbolId].ownerStructType);
+                        auto [tpk, tfk] = buildHirFuncKeys(hir.functions[inner->symbolId]);
+                        std::string tag = hasEnv ? "fref:bound:" : "fref:fn:";
+                        pk = tag + tpk + "|sig=" + sigPk;
+                        std::string bfk = tfk.empty() ? tpk : tfk;
+                        fk = tag + bfk + "|sig=" + sigFk;
+                    } else if (inner != nullptr && inner->kind == HirExpr::Kind::VirtualCall) {
+                        pk = "fref:vcall:" + std::to_string(inner->vcallIfaceHash) + ":" + std::to_string(inner->vcallSlotIdx) + "|sig=" + sigPk;
+                        fk = "fref:vcall:" + std::to_string(inner->vcallIfaceHash) + ":" + std::to_string(inner->vcallSlotIdx) + "|sig=" + sigFk;
+                    } else if (inner != nullptr && inner->kind == HirExpr::Kind::EnumConstruct) {
+                        pk = "fref:enumv:" + typePrimaryKey(inner->type) + ":" + std::to_string(inner->enumVariantIndex) + "|sig=" + sigPk;
+                        fk = "fref:enumv:" + typeFallbackKey(inner->type) + ":" + std::to_string(inner->enumVariantIndex) + "|sig=" + sigFk;
+                    } else if (inner != nullptr && inner->kind == HirExpr::Kind::LocalFuncCall) {
+                        auto lfit = localFuncKeyMap.find(inner->symbolId);
+                        std::string lpk = (lfit != localFuncKeyMap.end()) ? lfit->second.first : ("lfn#" + std::to_string(inner->symbolId));
+                        std::string lfk = (lfit != localFuncKeyMap.end() && !lfit->second.second.empty()) ? lfit->second.second : lpk;
+                        pk = "fref:lfn:" + lpk + "|sig=" + sigPk;
+                        fk = "fref:lfn:" + lfk + "|sig=" + sigFk;
+                    } else {
+                        pk = "fref:expr:" + scope.primaryKey + "|sig=" + sigPk;
+                        std::string bfk = scope.fallbackKey.empty() ? scope.primaryKey : scope.fallbackKey;
+                        fk = "fref:expr:" + bfk + "|sig=" + sigFk;
+                    }
+                    if (fk == pk) {
+                        fk.clear();
+                    }
+                    if (hasEnv) {
+                        TypeId envCanon = mod.types.canonicalOf(expr->closureEnvType);
+                        if (envCanon < mod.typeMigrationMetas.size()) {
+                            mod.typeMigrationMetas[envCanon].migKind = 5u;
+                            mod.typeMigrationMetas[envCanon].primaryKey = "frefenv:" + pk;
+                            mod.typeMigrationMetas[envCanon].fallbackKey = fk.empty() ? std::string{} : ("frefenv:" + fk);
+                        }
+                    }
+                    if (lirId < mod.functions.size()) {
+                        auto& outFn = mod.functions[lirId];
+                        outFn.migClosureKind = 1u; // YK_YKB_FN_FREF_ADAPTER
+                        outFn.migPrimaryKey = pk;
+                        outFn.migFallbackKey = fk;
+                        outFn.migClosureEnvType = expr->closureEnvType;
+                    }
+                }
+                return;
+            }
+
+            for (const auto& te : expr->templateExprs) {
+                self(self, te.get(), scope);
+            }
+            self(self, expr->object.get(), scope);
+            self(self, expr->indexExpr.get(), scope);
+            self(self, expr->safeAction.get(), scope);
+            self(self, expr->fallbackExpr.get(), scope);
+            for (const auto& ea : expr->enumPayloadArgs) {
+                self(self, ea.get(), scope);
+            }
+            self(self, expr->operand.get(), scope);
+            self(self, expr->lhs.get(), scope);
+            self(self, expr->rhs.get(), scope);
+            if (expr->isMutatingCall) {
+                scanLV(expr->mutatingLValue);
+            }
+            for (const auto& ca : expr->callArgs) {
+                self(self, ca.value.get(), scope);
+                if (ca.isMutPtr) {
+                    scanLV(ca.mutPtrLValue);
+                }
+            }
+            self(self, expr->arrayInitBody.get(), scope);
+            for (const auto& ae : expr->arrayElems) {
+                self(self, ae.get(), scope);
+            }
+            for (const auto& ce : expr->closureCaptureExprs) {
+                self(self, ce.get(), scope);
+            }
+            self(self, expr->cond.get(), scope);
+            self(self, expr->thenBranch.get(), scope);
+            self(self, expr->elseBranch.get(), scope);
+            self(self, expr->whenSubject.get(), scope);
+            for (const auto& we : expr->whenEntries) {
+                for (const auto& wc : we.conditions) {
+                    visitType(visitType, wc.targetType);
+                    self(self, wc.expr.get(), scope);
+                }
+                self(self, we.body.get(), scope);
+            }
+            for (const auto& st : expr->stmts) {
+                scanSt(st.get());
+            }
+            self(self, expr->tailExpr.get(), scope);
+            self(self, expr->returnValue.get(), scope);
+        };
+
+        // 1. 填充顶层变量稳定键并扫描其初值中的闭包/匿名对象
+        for (size_t gi = 0; gi < hir.globals.size() && gi < mod.globals.size(); ++gi) {
+            const auto& hg = hir.globals[gi];
+            auto& lg = mod.globals[gi];
+            std::string ns = hg.ownerNamespace.empty() ? hir.moduleName : hg.ownerNamespace;
+            if (hg.isPrivate) {
+                lg.migPrimaryKey = "priv:" + ns + "::" + normFile(hg.sourceFile.empty() ? hir.sourceFile : hg.sourceFile) + "::" + hg.name;
+                lg.migFallbackKey = "priv:" + ns + "::" + hg.name;
+            } else {
+                lg.migPrimaryKey = "pub:" + ns + "::" + hg.name;
+                lg.migFallbackKey.clear();
+            }
+            if (!hg.isNative && hg.initExpr != nullptr) {
+                MigScopeCtx gscope{"ginit:" + lg.migPrimaryKey, lg.migFallbackKey.empty() ? std::string{} : ("ginit:" + lg.migFallbackKey), {}, {}, {}, {}};
+                scanHirTree(scanHirTree, hg.initExpr.get(), gscope);
+            }
+        }
+
+        // 2. 扫描所有非局部/非匿名宿主的顶层、成员、构造与单例初始化函数
+        for (size_t fi = 0; fi < hir.functions.size(); ++fi) {
+            const auto& hf = hir.functions[fi];
+            if (hf.isBuiltin) {
+                continue;
+            }
+            if (mod.types.isValid(hf.ownerStructType)) {
+                TypeId ownerCanon = mod.types.canonicalOf(hf.ownerStructType);
+                const TypeInfo& oti = mod.types.get(ownerCanon);
+                if (oti.isAnonymous || oti.isLocal) {
+                    continue;
+                }
+            }
+            auto [pk, fk] = buildHirFuncKeys(hf);
+            uint32_t lirId = m_hirFuncToLirId[fi];
+            if (lirId < mod.functions.size()) {
+                mod.functions[lirId].migClosureKind = 0u;
+                mod.functions[lirId].migPrimaryKey = pk;
+                mod.functions[lirId].migFallbackKey = fk;
+            }
+            if (hf.body != nullptr && !hf.isImported && !hf.isNative && !hf.isExternal) {
+                MigScopeCtx fscope{pk, fk, {}, {}, {}, {}};
+                scanHirTree(scanHirTree, hf.body.get(), fscope);
+            }
+        }
+
+        // 兜底：若存在未被宿主表达式触达的局部/匿名类型成员函数，补充其默认迁移键
+        for (size_t fi = 0; fi < hir.functions.size(); ++fi) {
+            const auto& hf = hir.functions[fi];
+            if (hf.isBuiltin) {
+                continue;
+            }
+            uint32_t lirId = m_hirFuncToLirId[fi];
+            if (lirId < mod.functions.size() && mod.functions[lirId].migPrimaryKey.empty()) {
+                auto [pk, fk] = buildHirFuncKeys(hf);
+                mod.functions[lirId].migClosureKind = 0u;
+                mod.functions[lirId].migPrimaryKey = std::move(pk);
+                mod.functions[lirId].migFallbackKey = std::move(fk);
+            }
+        }
+        if (mod.initFuncIndex >= 0 && static_cast<size_t>(mod.initFuncIndex) < mod.functions.size()) {
+            mod.functions[static_cast<size_t>(mod.initFuncIndex)].migClosureKind = 0u;
+            mod.functions[static_cast<size_t>(mod.initFuncIndex)].migPrimaryKey = mod.moduleName + "::<init>()";
+        }
+
+        // 3. 计算独立于合成计数器的结构布局指纹
+        std::vector<uint64_t> layoutMemo(totalTypes, 0ULL);
+        std::unordered_set<TypeId> layoutVisiting;
+        auto computeMigLayoutHash = [&](auto&& self, TypeId tid) -> uint64_t {
+            if (!mod.types.isValid(tid)) {
+                return 0ULL;
+            }
+            TypeId canon = mod.types.canonicalOf(tid);
+            if (canon < layoutMemo.size() && layoutMemo[canon] != 0ULL) {
+                return layoutMemo[canon];
+            }
+            const TypeInfo& ti = mod.types.get(canon);
+            if (ti.kind == TypeKind::Interface) {
+                uint64_t ih = 0ULL;
+                if (auto iit = hir.interfaceContractHashes.find(canon); iit != hir.interfaceContractHashes.end()) {
+                    ih = iit->second;
+                } else {
+                    ih = migFnvStr("iface:" + typeFallbackKey(canon));
+                }
+                if (ih == 0ULL) {
+                    ih = 1ULL;
+                }
+                layoutMemo[canon] = ih;
+                return ih;
+            }
+            uint64_t h = migFnvU64(static_cast<uint64_t>(ti.kind));
+            h = migFnvU64(ti.size, h);
+            h = migFnvU64(ti.align, h);
+            h = migFnvU64(ti.heapSize, h);
+            h = migFnvU64(ti.heapAlign, h);
+            h = migFnvU64(ti.explicitAlign, h);
+            h = migFnvU64(ti.hasRefs ? 1ULL : 0ULL, h);
+            h = migFnvU64(ti.hasConditionalRefs ? 1ULL : 0ULL, h);
+            h = migFnvU64(ti.refOffsets.size(), h);
+            for (uint32_t ro : ti.refOffsets) {
+                h = migFnvU64(ro, h);
+            }
+            h = migFnvU64(ti.heapRefOffsets.size(), h);
+            for (uint32_t hro : ti.heapRefOffsets) {
+                h = migFnvU64(hro, h);
+            }
+            if (!layoutVisiting.insert(canon).second) {
+                return (h == 0ULL) ? 1ULL : h;
+            }
+            auto isValueComposite = [&](TypeId ft) -> bool {
+                if (!mod.types.isValid(ft)) {
+                    return false;
+                }
+                const TypeInfo& fti = mod.types.get(mod.types.canonicalOf(ft));
+                return fti.kind == TypeKind::Struct || fti.kind == TypeKind::Enum || fti.kind == TypeKind::InlineArray || (fti.kind == TypeKind::Nullable && fti.isNullableValue);
+            };
+            if (ti.kind == TypeKind::InlineArray) {
+                h = migFnvU64(ti.arrayLen, h);
+                h = migFnvU64(ti.elemStride, h);
+                h = migFnvStr(typeFallbackKey(ti.elemType), h);
+                if (isValueComposite(ti.elemType)) {
+                    h = migFnvU64(self(self, ti.elemType), h);
+                }
+            } else if (ti.kind == TypeKind::Nullable && ti.isNullableValue) {
+                h = migFnvU64(ti.nullableHasOffset, h);
+                h = migFnvStr(typeFallbackKey(ti.elemType), h);
+                if (isValueComposite(ti.elemType)) {
+                    h = migFnvU64(self(self, ti.elemType), h);
+                }
+            } else if ((ti.kind == TypeKind::Class && ti.isBuiltinArray) || ti.kind == TypeKind::RawArray) {
+                h = migFnvU64(ti.elemStride, h);
+                h = migFnvStr(typeFallbackKey(ti.elemType), h);
+                if (isValueComposite(ti.elemType)) {
+                    h = migFnvU64(self(self, ti.elemType), h);
+                }
+            }
+            h = migFnvU64(ti.subFields.size(), h);
+            for (const auto& sf : ti.subFields) {
+                h = migFnvU64(sf.offset, h);
+                h = migFnvU64(sf.count, h);
+                h = migFnvU64(sf.stride, h);
+                h = migFnvStr(typeFallbackKey(sf.type), h);
+                if (isValueComposite(sf.type)) {
+                    h = migFnvU64(self(self, sf.type), h);
+                }
+            }
+            h = migFnvU64(ti.fields.size(), h);
+            for (const auto& f : ti.fields) {
+                h = migFnvStr(f.name, h);
+                h = migFnvStr(typeFallbackKey(f.type), h);
+                h = migFnvU64(f.offset, h);
+                h = migFnvU64(f.explicitAlign, h);
+                if (isValueComposite(f.type)) {
+                    h = migFnvU64(self(self, f.type), h);
+                }
+            }
+            if (ti.kind == TypeKind::Enum) {
+                h = migFnvU64(ti.enumVariants.size(), h);
+                for (const auto& ev : ti.enumVariants) {
+                    h = migFnvStr(ev.name, h);
+                    h = migFnvU64(ev.ordinal, h);
+                    h = migFnvU64(ev.size, h);
+                    h = migFnvU64(ev.refOffsets.size(), h);
+                    for (uint32_t ero : ev.refOffsets) {
+                        h = migFnvU64(ero, h);
+                    }
+                    for (const auto& ef : ev.fields) {
+                        h = migFnvStr(ef.name, h);
+                        h = migFnvStr(typeFallbackKey(ef.type), h);
+                        h = migFnvU64(ef.offsetInEnum, h);
+                        if (isValueComposite(ef.type)) {
+                            h = migFnvU64(self(self, ef.type), h);
+                        }
+                    }
+                }
+            }
+            layoutVisiting.erase(canon);
+            if (h == 0ULL) {
+                h = 1ULL;
+            }
+            layoutMemo[canon] = h;
+            return h;
+        };
+
+        for (size_t ti = 0; ti < totalTypes; ++ti) {
+            TypeId tid = static_cast<TypeId>(ti);
+            mod.typeMigrationMetas[ti].layoutHash = computeMigLayoutHash(computeMigLayoutHash, tid);
+        }
+
+        for (auto& lg : mod.globals) {
+            lg.migTypeKey = typeFallbackKey(lg.type);
+            lg.migLayoutHash = computeMigLayoutHash(computeMigLayoutHash, lg.type);
+        }
+
+        for (auto& ls : mod.singletons) {
+            ls.migPrimaryKey = typePrimaryKey(ls.type);
+            std::string fb = typeFallbackKey(ls.type);
+            if (fb != ls.migPrimaryKey) {
+                ls.migFallbackKey = std::move(fb);
+            }
+        }
+
+        for (auto& fn : mod.functions) {
+            size_t sigStart = (fn.isClosureEntry && !fn.paramTypes.empty()) ? 1u : 0u;
+            uint64_t ch = migFnvU64(fn.firstParamIsMutatingRef ? 1ULL : 0ULL);
+            ch = migFnvU64(static_cast<uint64_t>(fn.paramTypes.size() - sigStart), ch);
+            for (size_t pi = sigStart; pi < fn.paramTypes.size(); ++pi) {
+                ch = migFnvStr(typeFallbackKey(fn.paramTypes[pi]), ch);
+                ch = migFnvU64(computeMigLayoutHash(computeMigLayoutHash, fn.paramTypes[pi]), ch);
+            }
+            ch = migFnvStr(typeFallbackKey(fn.returnType), ch);
+            ch = migFnvU64(computeMigLayoutHash(computeMigLayoutHash, fn.returnType), ch);
+            fn.migCallSigHash = (ch == 0ULL) ? 1ULL : ch;
+
+            uint64_t vh = migFnvU64(fn.paramTypes.size() > 0u ? static_cast<uint64_t>(fn.paramTypes.size() - 1u) : 0ULL);
+            for (size_t pi = 1u; pi < fn.paramTypes.size(); ++pi) {
+                vh = migFnvStr(typeFallbackKey(fn.paramTypes[pi]), vh);
+                vh = migFnvU64(computeMigLayoutHash(computeMigLayoutHash, fn.paramTypes[pi]), vh);
+            }
+            vh = migFnvStr(typeFallbackKey(fn.returnType), vh);
+            vh = migFnvU64(computeMigLayoutHash(computeMigLayoutHash, fn.returnType), vh);
+            fn.migVSlotSigHash = (vh == 0ULL) ? 1ULL : vh;
+
+            if (mod.types.isValid(fn.migClosureEnvType)) {
+                fn.migClosureEnvLayoutHash = computeMigLayoutHash(computeMigLayoutHash, fn.migClosureEnvType);
+            } else {
+                fn.migClosureEnvLayoutHash = 0ULL;
             }
         }
     }
@@ -5590,6 +6454,9 @@ std::string dumpLir(const LirModule& mod) {
                     out << " %" << inst.lhs;
                     break;
                 case LirOp::LoadGlobal:
+                case LirOp::GlobalBeginInit:
+                case LirOp::GlobalFinishInit:
+                case LirOp::GlobalIsReady:
                     out << " @" << inst.targetId;
                     break;
                 case LirOp::StoreGlobal:

@@ -124,6 +124,8 @@ struct Session {
         auto& d = *f.declaration;
         if (d.hasReturnType)
             return typeName(d.returnType);
+        if (!d.strippedInferredReturnTypeName.empty())
+            return d.strippedInferredReturnTypeName;
         if (!d.isExprBody)
             return "Unit";
         if (f.body && f.body->type.resolution == Resolution::Known)
@@ -469,7 +471,8 @@ const YkPluginApi api{YK_PLUGIN_ABI_VERSION,
                       [](YkPluginContext c, YkHandle h, YkHandle p, int propagate) { return guarded(c, [&](Session& s) { return s.prepend(h, p, propagate != 0); }); }};
 } // namespace
 
-HirModule runPlugins(TypeChecker& checker, const std::vector<ModuleFileInput>& files, std::span<const YkPluginPass> passes, DiagnosticEngine& diag, ModulePlan& plan, std::span<const ModulePlan* const> dependencies) {
+HirModule runPlugins(TypeChecker& checker, const std::vector<ModuleFileInput>& files, std::span<const YkPluginPass> passes, DiagnosticEngine& diag, ModulePlan& plan, std::span<const ModulePlan* const> dependencies,
+                     std::unique_ptr<TypeChecker>* outChecker, std::unique_ptr<LogicalProgram>* outProgram) {
     std::vector<LogicalPass> list;
     std::string prefix;
     LogicalPass replay;
@@ -559,6 +562,7 @@ HirModule runPlugins(TypeChecker& checker, const std::vector<ModuleFileInput>& f
                 edit.replacement = f.body;
                 auto detach = [](auto& self, SymbolicExpr& e) -> void {
                     e.origin = nullptr;
+                    e.synthesizedAst.reset();
                     e.target = INVALID_LIR_ID;
                     e.inferredArguments.clear();
                     e.argumentKeys.clear();
@@ -571,7 +575,7 @@ HirModule runPlugins(TypeChecker& checker, const std::vector<ModuleFileInput>& f
             }
         }
     });
-    auto result = checker.checkPasses(files, list, replay);
+    auto result = checker.checkPasses(files, list, replay, outChecker, outProgram);
     if (!prefix.empty() && diag.hasErrors())
         diag.prefixErrors(prefix + ": ");
     return result;

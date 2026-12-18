@@ -115,6 +115,8 @@ struct HirWhenCondition {
     std::unique_ptr<HirExpr> expr;
     TypeId targetType = INVALID_TYPE_ID;
     int32_t enumVariantOrdinal = -1;
+    int32_t witnessTypeParamIndex = -1;
+    bool witnessSiteNullable = false;
 };
 
 struct HirWhenEntry {
@@ -145,9 +147,18 @@ inline TypeId canonicalArgument(const TypeTable& types, TypeId raw, bool isInlin
     return !isInline && !(index < runtime.size() && runtime[index]) && types.isReference(raw) ? types.anyRefType() : raw;
 }
 
+struct HirGenericArgBinding {
+    int32_t callerTypeParamIndex = -1;
+    bool derivedNullable = false;
+    bool isCompound = false;
+    uint64_t mentionedCallerParamMask = 0;
+    uint64_t mentionedOwnerParamMask = 0;
+};
+
 struct HirGenericCall {
     std::vector<TypeId> arguments;
     std::vector<TypeId> parameters;
+    std::vector<HirGenericArgBinding> argBindings;
 };
 
 struct HirExpr {
@@ -229,7 +240,10 @@ struct HirExpr {
         RawArrayClear,
         InlineBlock,
         InlineReturn,
-        UncheckedRefCast
+        TypeWitnessConst,
+        TypeWitnessDeriveNullable,
+        UncheckedRefCast,
+        CallbackAlloc
     };
 
     Kind kind = Kind::IntLit;
@@ -267,6 +281,8 @@ struct HirExpr {
     uint32_t enumVariantIndex = 0;
     int32_t checkEnumVariantOrdinal = -1;
     TypeId castTargetType = INVALID_TYPE_ID;
+    int32_t witnessTypeParamIndex = -1;
+    bool witnessSiteNullable = false;
     std::unique_ptr<HirExpr> safeAction;
     std::unique_ptr<HirExpr> fallbackExpr;
     std::vector<std::unique_ptr<HirExpr>> enumPayloadArgs;
@@ -412,6 +428,11 @@ struct HirGlobalVar {
     bool isVal = true;
     bool isConst = false;
     bool isLateinit = false;
+    bool isNative = false;
+    bool isPrivate = false;
+    std::string nativeName;
+    std::string ownerNamespace;
+    std::string sourceFile;
     uint32_t explicitAlign = 0;
     std::string name;
     TypeId type = INVALID_TYPE_ID;
@@ -428,6 +449,13 @@ struct HirParam {
     std::vector<HirAnnotation> annotations;
 };
 
+// 隐藏类型见证参数槽契约：编码物理参数下标、对应的源逻辑类型参数位置及派生规则（B8-1 第 4 点）
+struct HirWitnessSlot {
+    uint32_t physicalParamIndex = 0;
+    uint32_t logicalTypeParamIndex = 0;
+    uint8_t derivationRule = 0;
+};
+
 struct HirFunction {
     uint32_t id = 0;
     SourceLoc loc;
@@ -441,6 +469,7 @@ struct HirFunction {
     uint32_t instanceRevision = 0;
     std::vector<bool> runtimeTypeRequired;
     std::vector<TypeId> canonicalArguments;
+    std::vector<HirWitnessSlot> witnessSlots;
     std::unique_ptr<HirExpr> unexpandedBody;
     bool isExprBody = false;
     bool isInline = false;
@@ -462,6 +491,7 @@ struct HirFunction {
     bool isSingletonInit = false;
     bool isClosureEntry = false;
     bool isFunctionReference = false;
+    bool isPrivate = false;
     bool isExported = false;
     bool isImported = false;
     std::string ownerNamespace;
@@ -488,6 +518,38 @@ struct HirContractEntry {
     uint64_t hash = 0;
 };
 
+// 1. 共享泛型调用依赖：下游仅经导入表调用上游导出的共享实现，不嵌入函数体，记录具体逻辑实参组合（B8-2）
+struct HirSharedGenericCallDep {
+    std::string moduleName;
+    std::string templateKey;
+    std::string exportSymbolKey;
+    std::vector<std::string> logicalTypeArgs;
+    uint64_t sigHash = 0;
+    uint64_t bodyHash = 0;
+};
+
+// 2. 嵌入特化实现依赖：下游在本地生成了特化代码（值类型特化、引用绑定差异特化、复合见证回退特化或泛型类型特化）（B8-2）
+struct HirSpecializedGenericDep {
+    std::string moduleName;
+    std::string templateKey;
+    std::vector<std::string> logicalTypeArgs;
+    uint64_t bodyHash = 0;
+    bool isTypeSpecialization = false;
+};
+
+// 3. 嵌入展开体与编译期常量依赖：下游实际展开的 inline 函数体、实际省略实参的默认参数表达式及实际消费的 const val（B8-2）
+struct HirEmbeddedBodyDep {
+    enum class Kind : uint8_t {
+        InlineFunc = 0,
+        DefaultArg = 1,
+        ConstVal = 2
+    };
+    Kind kind = Kind::InlineFunc;
+    std::string moduleName;
+    std::string contractKey;
+    uint64_t hash = 0;
+};
+
 // 模板按源码声明去重。只有已检查的实例才有带类型的函数体。
 struct HirTemplate {
     std::string name;
@@ -502,6 +564,11 @@ struct HirTemplate {
     uint32_t revision = 0;
     // 函数编号与类型编号属于不同编号空间。类型实例包含规范实例及其逻辑视图。
     std::vector<TypeId> typeInstances;
+    std::string contractKey;
+    std::string ownerModule;
+    std::string ownerNamespace;
+    std::vector<bool> paramNeedsRuntimeType;
+    std::vector<bool> paramNeedsWitness;
 };
 
 struct HirModule {
@@ -520,6 +587,16 @@ struct HirModule {
     std::vector<HirContractEntry> importedTypeContracts;
     std::vector<HirContractEntry> exportedBodyContracts;
     std::vector<HirContractEntry> importedBodyContracts;
+    std::vector<HirSharedGenericCallDep> sharedGenericCallDeps;
+    std::vector<HirSpecializedGenericDep> specializedGenericDeps;
+    std::vector<HirEmbeddedBodyDep> embeddedBodyDeps;
+    std::vector<HostTypeContract> hostTypeContracts;
+    std::vector<HostValueArrayDesc> valueArrayDescs;
+    std::vector<HostNativeReq> nativeRequirements;
+    std::unordered_map<TypeId, TypeId> varBoxValueTypes;
+    std::unordered_map<TypeId, TypeId> samWrapperIfaceTypes;
+    std::unordered_map<TypeId, uint64_t> interfaceContractHashes;
+    std::unordered_map<TypeId, bool> typeIsPrivate;
 };
 
 } // namespace yk

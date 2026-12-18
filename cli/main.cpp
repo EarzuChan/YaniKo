@@ -1,16 +1,21 @@
 #include "common/manifest.hpp"
 #include "discovery.hpp"
 #include "llvm_toolchain.hpp"
+#include "yaniko/dev.h"
 #include "yaniko/plugin.h"
 #include "yaniko/runtime.h"
+#include "yklib_archive.hpp"
 
 #include <windows.h>
 #if defined(_MSC_VER) && defined(_DEBUG)
 #include <crtdbg.h>
 #endif
 
+#include <atomic>
 #include <cctype>
+#include <chrono>
 #include <cstdint>
+#include <cstdio>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -329,8 +334,9 @@ YkCompileResult* compileSingle(const YkCompileOptions& o) {
 void printUsage() {
     std::cerr << "Usage:\n"
               << "  yani test [--plugin=<path.dll>]... [--llvm-dir <dir>] <dir | yaniko.module.yaml>\n"
-              << "  yani run [--plugin=<path.dll>]... [--aot] [--llvm-dir <dir>] <file.yk | dir | yaniko.module.yaml>\n"
-              << "  yani build [--plugin=<path.dll>]... <file.yk | dir | yaniko.module.yaml> [--aot | --bytecode] [--target x64|arm64] [--llvm-dir <dir>] [-o|--out <dir>]\n";
+              << "  yani run [--plugin=<path.dll>]... [--aot] [--llvm-dir <dir>] [--watch [--watch-max-events=<N>] [--watch-timeout-ms=<ms>] [--on-reload=<func>] [--no-rerun-main]] <file.yk | dir | yaniko.module.yaml>\n"
+              << "  yani build [--plugin=<path.dll>]... <file.yk | dir | yaniko.module.yaml> [--aot | --bytecode] [--target x64|arm64] [--llvm-dir <dir>] [-o|--out <dir>]\n"
+              << "  yani pack [--plugin=<path.dll>]... [file.yk | dir | yaniko.module.yaml] [--target x64|arm64|x64,arm64] [--bytecode-only] [--llvm-dir <dir>] [-o|--out <file.yklib | dir>]\n";
 }
 
 // 查找 SDK 目录下的预编译 std 产物（std.ykb 或 std_<arch>.ykn）
@@ -354,11 +360,16 @@ std::filesystem::path locatePrebuiltStdArtifact(const SdkPaths& sdk, bool isAot,
 
 struct ModuleSourceBundle {
     std::string name;
+    std::string version = "0.1.0";
     std::vector<std::string> filePaths;
     std::vector<std::string> fileContents;
     std::vector<std::pair<std::string, bool>> directDeps;
     std::vector<std::string> externalDirs;
+    std::vector<std::string> targets;
     std::string manifestDir;
+    bool isPrecompiledYklib = false;
+    std::string yklibPath;
+    std::vector<uint8_t> yklibBytes;
 };
 
 // 计算某模块在拓扑图中所有可见依赖（直接依赖 + 传递 api: true 依赖）
@@ -431,9 +442,15 @@ bool compileBundleToOutputBytes(const ModuleSourceBundle& target, const std::vec
     depFileArrays.reserve(visibleDeps.size());
     std::vector<YkDepModule> depMods;
     depMods.reserve(visibleDeps.size());
+    std::vector<YkPrecompiledDep> precompiledDeps;
+    precompiledDeps.reserve(visibleDeps.size());
     for (const auto& [dname, isApi] : visibleDeps) {
         const auto* db = byName[dname];
         if (db == nullptr) {
+            continue;
+        }
+        if (db->isPrecompiledYklib) {
+            precompiledDeps.push_back(YkPrecompiledDep{db->name.c_str(), isApi ? 1 : 0, db->yklibBytes.data(), db->yklibBytes.size()});
             continue;
         }
         std::vector<YkSourceFile> dfs;
@@ -445,12 +462,14 @@ bool compileBundleToOutputBytes(const ModuleSourceBundle& target, const std::vec
         depMods.push_back(YkDepModule{db->name.c_str(), isApi ? 1 : 0, depFileArrays.back().data(), depFileArrays.back().size()});
     }
 
-    YkCompileModuleOptions mopts{};
+    YkCompileModuleExOptions mopts{};
     mopts.module_name = target.name.c_str();
     mopts.files = targetFiles.data();
     mopts.file_count = targetFiles.size();
     mopts.deps = depMods.empty() ? nullptr : depMods.data();
     mopts.dep_count = depMods.size();
+    mopts.precompiled_deps = precompiledDeps.empty() ? nullptr : precompiledDeps.data();
+    mopts.precompiled_dep_count = precompiledDeps.size();
     mopts.mode = mode;
     mopts.arch = arch;
 
@@ -462,7 +481,7 @@ bool compileBundleToOutputBytes(const ModuleSourceBundle& target, const std::vec
         auto it = plugins.modules.find(dep.module_name);
         deps.push_back(it == plugins.modules.end() ? nullptr : it->second.get());
     }
-    YkCompileResult* res = yk_compile_linked(&mopts, passes.data(), passes.size(), deps.data());
+    YkCompileResult* res = yk_compile_linked_with_yklibs(&mopts, passes.data(), passes.size(), deps.empty() ? nullptr : deps.data());
     if (res == nullptr) {
         std::cerr << "error: out of memory compiling module '" << target.name << "'\n";
         return false;
@@ -592,6 +611,257 @@ int runSeqOnWorkerThread(RunSequenceArgs& args) {
     return args.exitCode;
 }
 
+std::atomic<bool> g_watchStopRequested{false};
+
+BOOL WINAPI watchConsoleCtrlHandler(DWORD ctrlType) {
+    if (ctrlType == CTRL_C_EVENT || ctrlType == CTRL_BREAK_EVENT || ctrlType == CTRL_CLOSE_EVENT) {
+        g_watchStopRequested.store(true);
+        return TRUE;
+    }
+    return FALSE;
+}
+
+struct WatchRunArgs {
+    std::filesystem::path targetPath;
+    std::vector<uint8_t> stdBytecodeBlob;
+    std::vector<std::filesystem::path> searchDirs;
+    std::vector<yk::LoadedModuleNode> manifestNodes;
+    bool isProject = false;
+    std::string singleModName;
+    std::string singleDiskFile;
+    std::string entryModule;
+    bool hasMaxEvents = false;
+    size_t maxEvents = 0;
+    bool hasTimeoutMs = false;
+    uint64_t timeoutMs = 0;
+    std::string onReloadFunc;
+    bool noRerunMain = false;
+    int exitCode = EXIT_USAGE_OR_IO;
+};
+
+void flushCliStreams() {
+    std::cout.flush();
+    std::fflush(stdout);
+    std::cerr.flush();
+    std::fflush(stderr);
+}
+
+void printDevEventDiagnostics(const YkDevEvent* ev) {
+    if (ev == nullptr) {
+        return;
+    }
+    for (size_t i = 0; i < ev->diagnostic_count; ++i) {
+        const YkDiagnostic& d = ev->diagnostics[i];
+        std::cerr << (d.file != nullptr ? d.file : "<unknown>") << ":" << d.line << ":" << d.column << ": " << (d.is_error != 0 ? "error" : "warning") << ": " << (d.message != nullptr ? d.message : "") << "\n";
+    }
+}
+
+int runWatchInSpace(const WatchRunArgs& args) {
+    yk_vm_install();
+    YkSpace* space = yk_space_create();
+    if (space == nullptr) {
+        std::cerr << "error: failed to create runtime space\n";
+        return EXIT_USAGE_OR_IO;
+    }
+    yk_space_register_std_natives(space);
+    yk_space_set_external_enabled(space, 1);
+    for (const auto& dir : args.searchDirs) {
+        if (!dir.empty()) {
+            yk_space_add_external_search_dir(space, pathToUtf8(dir).c_str());
+        }
+    }
+
+    if (!args.stdBytecodeBlob.empty()) {
+        YkStatus stdSt = yk_space_load_module(space, args.stdBytecodeBlob.data(), args.stdBytecodeBlob.size(), nullptr, 0u);
+        if (stdSt != YK_OK) {
+            std::cerr << "error: failed to load std.ykb: " << yk_space_last_error(space) << "\n";
+            yk_space_destroy(space);
+            return stdSt == YK_ERR_PANIC ? EXIT_PANIC : EXIT_USAGE_OR_IO;
+        }
+    }
+
+    YkDevSessionOptions devOpts{};
+    devOpts.enable_file_watcher = 1;
+    devOpts.debounce_ms = 45u;
+    devOpts.passes = plugins.passes.empty() ? nullptr : plugins.passes.data();
+    devOpts.pass_count = plugins.passes.size();
+
+    YkDevSession* session = yk_dev_session_create(space, &devOpts);
+    if (session == nullptr) {
+        std::cerr << "error: failed to create YkDevSession\n";
+        yk_space_destroy(space);
+        return EXIT_USAGE_OR_IO;
+    }
+
+    if (args.isProject) {
+        bool watchingStdSelf = (!args.manifestNodes.empty() && args.manifestNodes.back().manifest.name == "std");
+        for (const auto& n : args.manifestNodes) {
+            if (n.manifest.name == "std" && !watchingStdSelf) {
+                continue;
+            }
+            std::vector<YkDevDepSpec> depSpecs;
+            depSpecs.reserve(n.directDeps.size());
+            for (const auto& [dname, isApi] : n.directDeps) {
+                if (dname == "std" && !watchingStdSelf) {
+                    continue;
+                }
+                depSpecs.push_back(YkDevDepSpec{dname.c_str(), isApi ? 1 : 0});
+            }
+            if (n.isPrecompiledYklib) {
+                YkDevYklibModuleSpec yspec{};
+                yspec.module_name = n.manifest.name.c_str();
+                yspec.yklib_data = n.yklibBytes.data();
+                yspec.yklib_size = n.yklibBytes.size();
+                yspec.load_into_space = 1;
+                yspec.deps = depSpecs.empty() ? nullptr : depSpecs.data();
+                yspec.dep_count = depSpecs.size();
+                YkStatus ast = yk_dev_add_yklib_module(session, &yspec);
+                if (ast != YK_OK) {
+                    std::cerr << "error: " << yk_dev_last_error(session) << "\n";
+                    yk_dev_session_destroy(session);
+                    yk_space_destroy(space);
+                    return EXIT_COMPILE_FAIL;
+                }
+                continue;
+            }
+            YkDevModuleSpec mspec{};
+            mspec.module_name = n.manifest.name.c_str();
+            mspec.root_dir = n.manifest.manifestDir.c_str();
+            mspec.deps = depSpecs.empty() ? nullptr : depSpecs.data();
+            mspec.dep_count = depSpecs.size();
+            YkStatus ast = yk_dev_add_bytecode_module(session, &mspec);
+            if (ast != YK_OK) {
+                std::cerr << "error: " << yk_dev_last_error(session) << "\n";
+                yk_dev_session_destroy(session);
+                yk_space_destroy(space);
+                return EXIT_COMPILE_FAIL;
+            }
+        }
+    } else {
+        const char* filePtr = args.singleDiskFile.c_str();
+        YkDevModuleSpec mspec{};
+        mspec.module_name = args.singleModName.c_str();
+        mspec.disk_files = &filePtr;
+        mspec.disk_file_count = 1u;
+        YkStatus ast = yk_dev_add_bytecode_module(session, &mspec);
+        if (ast != YK_OK) {
+            std::cerr << "error: " << yk_dev_last_error(session) << "\n";
+            yk_dev_session_destroy(session);
+            yk_space_destroy(space);
+            return EXIT_COMPILE_FAIL;
+        }
+    }
+
+    YkStatus loadSt = yk_dev_load_modules(session);
+    if (loadSt != YK_OK) {
+        const YkDevEvent* ev = yk_dev_last_event(session);
+        if (ev != nullptr && ev->diagnostic_count > 0u) {
+            printDevEventDiagnostics(ev);
+        } else {
+            std::cerr << "error: " << yk_dev_last_error(session) << "\n";
+        }
+        flushCliStreams();
+        yk_dev_session_destroy(session);
+        yk_space_destroy(space);
+        return loadSt == YK_ERR_PANIC ? EXIT_PANIC : EXIT_COMPILE_FAIL;
+    }
+
+    int32_t initialExit = 0;
+    YkStatus mainSt = yk_space_call_main(space, args.entryModule.c_str(), &initialExit);
+    if (mainSt != YK_OK && mainSt != YK_ERR_NOT_FOUND && mainSt != YK_ERR_PANIC) {
+        std::cerr << "error: " << yk_space_last_error(space) << "\n";
+    }
+    flushCliStreams();
+    std::cerr << "[watch] ready (entry '" << args.entryModule << "', generation " << yk_dev_generation(session) << ")\n";
+    flushCliStreams();
+
+    auto startClock = std::chrono::steady_clock::now();
+    size_t processedEvents = 0u;
+    while (!g_watchStopRequested.load()) {
+        if (args.hasMaxEvents && processedEvents >= args.maxEvents) {
+            break;
+        }
+        uint32_t sliceMs = 200u;
+        if (args.hasTimeoutMs) {
+            auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - startClock).count();
+            if (elapsed >= 0 && static_cast<uint64_t>(elapsed) >= args.timeoutMs) {
+                break;
+            }
+            uint64_t rem = args.timeoutMs - static_cast<uint64_t>(elapsed > 0 ? elapsed : 0);
+            if (rem < sliceMs) {
+                sliceMs = static_cast<uint32_t>(rem);
+            }
+        }
+
+        const YkDevEvent* ev = nullptr;
+        YkDevStatus dst = yk_dev_wait_and_poll(session, sliceMs, &ev);
+        if (dst == YK_DEV_STATUS_IDLE || ev == nullptr) {
+            continue;
+        }
+        ++processedEvents;
+
+        if (dst == YK_DEV_STATUS_APPLIED) {
+            std::cerr << "[watch] " << (ev->message != nullptr ? ev->message : "hot-replaced") << " (generation " << ev->generation << ")\n";
+            flushCliStreams();
+            if (!args.onReloadFunc.empty()) {
+                YkStatus cst = yk_space_call(space, args.entryModule.c_str(), args.onReloadFunc.c_str(), nullptr, nullptr);
+                if (cst != YK_OK && cst != YK_ERR_PANIC) {
+                    std::cerr << "[watch] reload callback '" << args.onReloadFunc << "' failed: " << yk_space_last_error(space) << "\n";
+                }
+            } else if (!args.noRerunMain) {
+                int32_t reloadExit = 0;
+                YkStatus cst = yk_space_call_main(space, args.entryModule.c_str(), &reloadExit);
+                if (cst != YK_OK && cst != YK_ERR_NOT_FOUND && cst != YK_ERR_PANIC) {
+                    std::cerr << "[watch] main failed: " << yk_space_last_error(space) << "\n";
+                }
+            }
+            flushCliStreams();
+        } else if (dst == YK_DEV_STATUS_COMPILE_ERROR) {
+            std::cerr << "[watch] compile error";
+            if (ev->failed_module != nullptr && ev->failed_module[0] != '\0') {
+                std::cerr << " in '" << ev->failed_module << "'";
+            }
+            std::cerr << ":\n";
+            if (ev->diagnostic_count > 0u) {
+                printDevEventDiagnostics(ev);
+            } else if (ev->message != nullptr && ev->message[0] != '\0') {
+                std::cerr << "  " << ev->message << "\n";
+            }
+            flushCliStreams();
+        } else if (dst == YK_DEV_STATUS_RESTART_REQUIRED) {
+            std::cerr << "[watch] hot-replace rejected (restart required): " << (ev->message != nullptr ? ev->message : "") << "\n";
+            flushCliStreams();
+        } else {
+            std::cerr << "[watch] runtime error during hot-replace: " << (ev->message != nullptr ? ev->message : "") << "\n";
+            flushCliStreams();
+        }
+    }
+
+    yk_dev_session_destroy(session);
+    yk_space_destroy(space);
+    return 0;
+}
+
+DWORD WINAPI runWatchWorkerProc(LPVOID param) {
+    auto* args = static_cast<WatchRunArgs*>(param);
+    args->exitCode = runWatchInSpace(*args);
+    return 0;
+}
+
+int runWatchOnWorkerThread(WatchRunArgs& args) {
+    g_watchStopRequested.store(false);
+    SetConsoleCtrlHandler(watchConsoleCtrlHandler, TRUE);
+    HANDLE thread = CreateThread(nullptr, CLI_WORKER_STACK_BYTES, runWatchWorkerProc, &args, STACK_SIZE_PARAM_IS_A_RESERVATION, nullptr);
+    if (thread == nullptr) {
+        runWatchWorkerProc(&args);
+    } else {
+        WaitForSingleObject(thread, INFINITE);
+        CloseHandle(thread);
+    }
+    SetConsoleCtrlHandler(watchConsoleCtrlHandler, FALSE);
+    return args.exitCode;
+}
+
 bool isManifestTarget(const std::filesystem::path& p) {
     std::error_code ec;
     if (std::filesystem::is_directory(p, ec)) {
@@ -626,17 +896,24 @@ bool loadTopoBundles(const std::filesystem::path& targetPath, const SdkPaths& sd
     for (const auto& n : nodes) {
         ModuleSourceBundle b;
         b.name = n.manifest.name;
+        b.version = n.manifest.version;
         b.directDeps = n.directDeps;
         b.externalDirs = n.manifest.externalDirs;
+        b.targets = n.manifest.targets;
         b.manifestDir = n.manifest.manifestDir;
-        b.filePaths = n.sourceFiles;
-        b.fileContents.reserve(n.sourceFiles.size());
-        for (const auto& fp : n.sourceFiles) {
-            std::string content;
-            if (!readFileBytes(utf8ToPath(fp), content, err)) {
-                return false;
+        b.isPrecompiledYklib = n.isPrecompiledYklib;
+        b.yklibPath = n.yklibPath;
+        b.yklibBytes = n.yklibBytes;
+        if (!n.isPrecompiledYklib) {
+            b.filePaths = n.sourceFiles;
+            b.fileContents.reserve(n.sourceFiles.size());
+            for (const auto& fp : n.sourceFiles) {
+                std::string content;
+                if (!readFileBytes(utf8ToPath(fp), content, err)) {
+                    return false;
+                }
+                b.fileContents.push_back(std::move(content));
             }
-            b.fileContents.push_back(std::move(content));
         }
         outBundles.push_back(std::move(b));
     }
@@ -645,8 +922,35 @@ bool loadTopoBundles(const std::filesystem::path& targetPath, const SdkPaths& sd
 
 int cmdRun(int argc, wchar_t** argv) {
     bool isAot = false;
+    bool isWatch = false;
+    bool hasWatchMaxEvents = false;
+    size_t watchMaxEvents = 0;
+    bool hasWatchTimeoutMs = false;
+    uint64_t watchTimeoutMs = 0;
+    std::string onReloadFunc;
+    bool noRerunMain = false;
     std::filesystem::path cliLlvmDir;
     std::wstring targetArgW;
+
+    auto parseUnsignedU64 = [](const std::string& s, uint64_t& out) -> bool {
+        if (s.empty()) {
+            return false;
+        }
+        uint64_t val = 0;
+        for (char c : s) {
+            if (c < '0' || c > '9') {
+                return false;
+            }
+            uint64_t digit = static_cast<uint64_t>(c - '0');
+            if (val > (UINT64_MAX - digit) / 10ULL) {
+                return false;
+            }
+            val = val * 10ULL + digit;
+        }
+        out = val;
+        return true;
+    };
+
     for (int i = 2; i < argc; ++i) {
         std::wstring argW = argv[i];
         std::string arg = wideToUtf8(argW);
@@ -654,6 +958,66 @@ int cmdRun(int argc, wchar_t** argv) {
             isAot = true;
         } else if (arg == "--bytecode") {
             isAot = false;
+        } else if (arg == "--watch") {
+            isWatch = true;
+        } else if (arg == "--no-rerun-main") {
+            noRerunMain = true;
+        } else if (arg.rfind("--watch-max-events=", 0) == 0) {
+            uint64_t n = 0;
+            if (!parseUnsignedU64(arg.substr(19), n)) {
+                std::cerr << "error: invalid integer for --watch-max-events\n";
+                return EXIT_USAGE_OR_IO;
+            }
+            hasWatchMaxEvents = true;
+            watchMaxEvents = static_cast<size_t>(n);
+        } else if (arg == "--watch-max-events") {
+            if (i + 1 >= argc) {
+                printUsage();
+                return EXIT_USAGE_OR_IO;
+            }
+            uint64_t n = 0;
+            if (!parseUnsignedU64(wideToUtf8(argv[++i]), n)) {
+                std::cerr << "error: invalid integer for --watch-max-events\n";
+                return EXIT_USAGE_OR_IO;
+            }
+            hasWatchMaxEvents = true;
+            watchMaxEvents = static_cast<size_t>(n);
+        } else if (arg.rfind("--watch-timeout-ms=", 0) == 0) {
+            uint64_t ms = 0;
+            if (!parseUnsignedU64(arg.substr(19), ms)) {
+                std::cerr << "error: invalid integer for --watch-timeout-ms\n";
+                return EXIT_USAGE_OR_IO;
+            }
+            hasWatchTimeoutMs = true;
+            watchTimeoutMs = ms;
+        } else if (arg == "--watch-timeout-ms") {
+            if (i + 1 >= argc) {
+                printUsage();
+                return EXIT_USAGE_OR_IO;
+            }
+            uint64_t ms = 0;
+            if (!parseUnsignedU64(wideToUtf8(argv[++i]), ms)) {
+                std::cerr << "error: invalid integer for --watch-timeout-ms\n";
+                return EXIT_USAGE_OR_IO;
+            }
+            hasWatchTimeoutMs = true;
+            watchTimeoutMs = ms;
+        } else if (arg.rfind("--on-reload=", 0) == 0) {
+            onReloadFunc = arg.substr(12);
+            if (onReloadFunc.empty()) {
+                std::cerr << "error: --on-reload requires a non-empty function name\n";
+                return EXIT_USAGE_OR_IO;
+            }
+        } else if (arg == "--on-reload") {
+            if (i + 1 >= argc) {
+                printUsage();
+                return EXIT_USAGE_OR_IO;
+            }
+            onReloadFunc = wideToUtf8(argv[++i]);
+            if (onReloadFunc.empty()) {
+                std::cerr << "error: --on-reload requires a non-empty function name\n";
+                return EXIT_USAGE_OR_IO;
+            }
         } else if (arg == "--llvm-dir") {
             if (i + 1 >= argc) {
                 printUsage();
@@ -676,6 +1040,16 @@ int cmdRun(int argc, wchar_t** argv) {
     if (targetArgW.empty()) {
         printUsage();
         return EXIT_USAGE_OR_IO;
+    }
+    if (isWatch) {
+        if (testRegistry != nullptr) {
+            std::cerr << "error: --watch is only supported with 'yani run'\n";
+            return EXIT_USAGE_OR_IO;
+        }
+        if (isAot) {
+            std::cerr << "error: --watch cannot be combined with --aot (hot-replace requires bytecode mode)\n";
+            return EXIT_USAGE_OR_IO;
+        }
     }
 
     SdkPaths sdk;
@@ -727,6 +1101,79 @@ int cmdRun(int argc, wchar_t** argv) {
     bool builtDebug = true;
 #endif
 
+    // 0. 开发期热更新监听模式（yani run --watch）
+    if (isWatch) {
+        WatchRunArgs wargs;
+        wargs.targetPath = targetPath;
+        wargs.isProject = isManifestTarget(targetPath);
+        wargs.hasMaxEvents = hasWatchMaxEvents;
+        wargs.maxEvents = watchMaxEvents;
+        wargs.hasTimeoutMs = hasWatchTimeoutMs;
+        wargs.timeoutMs = watchTimeoutMs;
+        wargs.onReloadFunc = onReloadFunc;
+        wargs.noRerunMain = noRerunMain;
+
+        bool watchingStdSelf = false;
+        if (wargs.isProject) {
+            std::string stdDirStr = sdk.stdDir.empty() ? "" : pathToUtf8(sdk.stdDir);
+            if (!yk::loadModuleGraph(pathToUtf8(targetPath), stdDirStr, wargs.manifestNodes, err) || wargs.manifestNodes.empty()) {
+                std::cerr << "error: " << err << "\n";
+                return EXIT_COMPILE_FAIL;
+            }
+            wargs.entryModule = wargs.manifestNodes.back().manifest.name;
+            watchingStdSelf = (wargs.entryModule == "std");
+            for (const auto& n : wargs.manifestNodes) {
+                if (!n.manifest.manifestDir.empty()) {
+                    wargs.searchDirs.push_back(utf8ToPath(n.manifest.manifestDir));
+                }
+                for (const auto& ed : n.manifest.externalDirs) {
+                    std::filesystem::path ep = utf8ToPath(ed);
+                    if (ep.is_relative() && !n.manifest.manifestDir.empty()) {
+                        ep = utf8ToPath(n.manifest.manifestDir) / ep;
+                    }
+                    wargs.searchDirs.push_back(ep);
+                }
+            }
+        } else {
+            if (!std::filesystem::exists(targetPath, ec) || !std::filesystem::is_regular_file(targetPath, ec)) {
+                std::cerr << "error: cannot open file: " << pathToUtf8(targetPath) << "\n";
+                return EXIT_USAGE_OR_IO;
+            }
+            std::filesystem::path absSrc = std::filesystem::absolute(targetPath, ec);
+            if (ec) {
+                absSrc = targetPath;
+            }
+            if (absSrc.has_parent_path()) {
+                wargs.searchDirs.push_back(absSrc.parent_path());
+            }
+            wargs.singleModName = sanitizeModuleName(targetPath);
+            wargs.singleDiskFile = pathToUtf8(absSrc);
+            wargs.entryModule = wargs.singleModName;
+        }
+
+        if (!watchingStdSelf) {
+            std::filesystem::path prebuiltStd = locatePrebuiltStdArtifact(sdk, false, hostArch);
+            if (!prebuiltStd.empty()) {
+                std::string sbytes;
+                if (!readFileBytes(prebuiltStd, sbytes, err)) {
+                    std::cerr << "error: " << err << "\n";
+                    return EXIT_USAGE_OR_IO;
+                }
+                wargs.stdBytecodeBlob.assign(sbytes.begin(), sbytes.end());
+            } else if (!sdk.stdDir.empty()) {
+                std::vector<ModuleSourceBundle> stdBundles;
+                if (!loadTopoBundles(sdk.stdDir, sdk, stdBundles, err) || stdBundles.empty()) {
+                    std::cerr << "error: failed to load std module: " << err << "\n";
+                    return EXIT_COMPILE_FAIL;
+                }
+                if (!compileBundleToOutputBytes(stdBundles.back(), stdBundles, YK_COMPILE_BYTECODE, ykArch, wargs.stdBytecodeBlob)) {
+                    return EXIT_COMPILE_FAIL;
+                }
+            }
+        }
+        return runWatchOnWorkerThread(wargs);
+    }
+
     // 1. 多模块 yaniko.module.yaml 工程运行
     if (isManifestTarget(targetPath)) {
         std::vector<ModuleSourceBundle> bundles;
@@ -751,6 +1198,8 @@ int cmdRun(int argc, wchar_t** argv) {
         }
 
         std::filesystem::path prebuiltStd = locatePrebuiltStdArtifact(sdk, isAot, hostArch);
+        YkRuntimeArch hostRtArch = (hostArch == yk::cli::TargetArch::Arm64) ? YK_RT_ARCH_ARM64 : YK_RT_ARCH_X64;
+        const char* hostArchLabel = (hostArch == yk::cli::TargetArch::Arm64) ? "arm64" : "x64";
         for (const auto& b : bundles) {
             if (b.name == "std" && !prebuiltStd.empty()) {
                 if (isAot) {
@@ -762,6 +1211,33 @@ int cmdRun(int argc, wchar_t** argv) {
                         return EXIT_USAGE_OR_IO;
                     }
                     runArgs.moduleByteBlobs.emplace_back(sbytes.begin(), sbytes.end());
+                }
+                continue;
+            }
+            if (b.isPrecompiledYklib) {
+                char extErr[256] = {0};
+                if (!isAot) {
+                    const uint8_t* bcPtr = nullptr;
+                    size_t bcSize = 0;
+                    if (yk_yklib_extract_bytecode(b.yklibBytes.data(), b.yklibBytes.size(), &bcPtr, &bcSize, extErr, sizeof(extErr)) != YK_OK) {
+                        std::cerr << "error: precompiled package '" << b.name << "' does not contain bytecode (.ykb): " << extErr << "\n";
+                        return EXIT_COMPILE_FAIL;
+                    }
+                    runArgs.moduleByteBlobs.emplace_back(bcPtr, bcPtr + bcSize);
+                } else {
+                    const uint8_t* yknPtr = nullptr;
+                    size_t yknSize = 0;
+                    if (yk_yklib_extract_aot(b.yklibBytes.data(), b.yklibBytes.size(), hostRtArch, &yknPtr, &yknSize, extErr, sizeof(extErr)) != YK_OK) {
+                        std::cerr << "error: precompiled package '" << b.name << "' is missing native AOT image (.ykn) for target architecture '" << hostArchLabel << "': " << extErr << "\n";
+                        return EXIT_COMPILE_FAIL;
+                    }
+                    ensureTmp();
+                    std::filesystem::path yknFile = tmp.dir / (b.name + ".ykn");
+                    if (!writeFileBytes(yknFile, yknPtr, yknSize, err)) {
+                        std::cerr << "error: " << err << "\n";
+                        return EXIT_USAGE_OR_IO;
+                    }
+                    runArgs.moduleFiles.push_back(yknFile);
                 }
                 continue;
             }
@@ -986,10 +1462,38 @@ int cmdBuild(int argc, wchar_t** argv) {
         bool buildingStdSelf = (!bundles.empty() && bundles.back().name == "std");
         std::filesystem::path outDir = hasExplicitOut ? outArg : (utf8ToPath(bundles.back().manifestDir) / "build");
         bool exactOutputFile = buildingStdSelf && hasExplicitOut && (outArg.extension() == ".ykb" || outArg.extension() == ".ykn");
+        YkRuntimeArch targetRtArch = (arch == yk::cli::TargetArch::Arm64) ? YK_RT_ARCH_ARM64 : YK_RT_ARCH_X64;
+        const char* targetArchLabel = (arch == yk::cli::TargetArch::Arm64) ? "arm64" : "x64";
+
+        // 预校验所有 .yklib 预编译依赖包是否包含请求构建形态与目标架构的产物
+        bool anySourceModuleToCompileAot = false;
+        for (const auto& b : bundles) {
+            if (b.name == "std" && !buildingStdSelf) {
+                continue;
+            }
+            if (b.isPrecompiledYklib) {
+                char extErr[256] = {0};
+                const uint8_t* dummyPtr = nullptr;
+                size_t dummySize = 0;
+                if (!isAot) {
+                    if (yk_yklib_extract_bytecode(b.yklibBytes.data(), b.yklibBytes.size(), &dummyPtr, &dummySize, extErr, sizeof(extErr)) != YK_OK) {
+                        std::cerr << "error: precompiled package '" << b.name << "' does not contain bytecode (.ykb): " << extErr << "\n";
+                        return EXIT_COMPILE_FAIL;
+                    }
+                } else {
+                    if (yk_yklib_extract_aot(b.yklibBytes.data(), b.yklibBytes.size(), targetRtArch, &dummyPtr, &dummySize, extErr, sizeof(extErr)) != YK_OK) {
+                        std::cerr << "error: precompiled package '" << b.name << "' is missing native AOT image (.ykn) for target architecture '" << targetArchLabel << "': " << extErr << "\n";
+                        return EXIT_COMPILE_FAIL;
+                    }
+                }
+            } else if (isAot) {
+                anySourceModuleToCompileAot = true;
+            }
+        }
 
         yk::cli::LlvmToolchain llvmTc;
         std::filesystem::path supportObj;
-        if (isAot) {
+        if (isAot && anySourceModuleToCompileAot) {
             yk::cli::LlvmDiscoveryOptions discOpts;
             discOpts.cliLlvmDir = cliLlvmDir;
             discOpts.targetStartDir = resolveTargetStartDir(targetPath);
@@ -1006,6 +1510,37 @@ int cmdBuild(int argc, wchar_t** argv) {
 
         for (const auto& b : bundles) {
             if (b.name == "std" && !buildingStdSelf) {
+                continue;
+            }
+            if (b.isPrecompiledYklib) {
+                char extErr[256] = {0};
+                if (!isAot) {
+                    const uint8_t* bcPtr = nullptr;
+                    size_t bcSize = 0;
+                    if (yk_yklib_extract_bytecode(b.yklibBytes.data(), b.yklibBytes.size(), &bcPtr, &bcSize, extErr, sizeof(extErr)) != YK_OK) {
+                        std::cerr << "error: precompiled package '" << b.name << "' does not contain bytecode (.ykb): " << extErr << "\n";
+                        return EXIT_COMPILE_FAIL;
+                    }
+                    std::filesystem::path ykbPath = outDir / (b.name + ".ykb");
+                    if (!writeFileBytes(ykbPath, bcPtr, bcSize, err)) {
+                        std::cerr << "error: " << err << "\n";
+                        return EXIT_USAGE_OR_IO;
+                    }
+                    std::cout << "Built " << pathToUtf8(ykbPath) << "\n";
+                } else {
+                    const uint8_t* yknPtr = nullptr;
+                    size_t yknSize = 0;
+                    if (yk_yklib_extract_aot(b.yklibBytes.data(), b.yklibBytes.size(), targetRtArch, &yknPtr, &yknSize, extErr, sizeof(extErr)) != YK_OK) {
+                        std::cerr << "error: precompiled package '" << b.name << "' is missing native AOT image (.ykn) for target architecture '" << targetArchLabel << "': " << extErr << "\n";
+                        return EXIT_COMPILE_FAIL;
+                    }
+                    std::filesystem::path yknPath = outDir / (b.name + ".ykn");
+                    if (!writeFileBytes(yknPath, yknPtr, yknSize, err)) {
+                        std::cerr << "error: " << err << "\n";
+                        return EXIT_USAGE_OR_IO;
+                    }
+                    std::cout << "Built " << pathToUtf8(yknPath) << "\n";
+                }
                 continue;
             }
             std::vector<uint8_t> bytes;
@@ -1115,6 +1650,299 @@ int cmdBuild(int argc, wchar_t** argv) {
     return 0;
 }
 
+int cmdPack(int argc, wchar_t** argv) {
+    bool bytecodeOnly = false;
+    bool hasExplicitTargets = false;
+    std::vector<yk::cli::TargetArch> packTargets;
+    bool hasExplicitOut = false;
+    std::filesystem::path outArg;
+    std::filesystem::path cliLlvmDir;
+    std::wstring targetArgW;
+
+    auto appendTargetString = [&](const std::string& rawList) -> bool {
+        if (rawList.empty()) {
+            std::cerr << "error: --target requires at least one architecture (x64 or arm64)\n";
+            return false;
+        }
+        std::stringstream ss(rawList);
+        std::string token;
+        while (std::getline(ss, token, ',')) {
+            if (token.empty()) {
+                std::cerr << "error: empty target architecture in '" << rawList << "'\n";
+                return false;
+            }
+            yk::cli::TargetArch parsed = yk::cli::TargetArch::X64;
+            if (token == "x64") {
+                parsed = yk::cli::TargetArch::X64;
+            } else if (token == "arm64") {
+                parsed = yk::cli::TargetArch::Arm64;
+            } else {
+                std::cerr << "error: unsupported target '" << token << "' (expected x64 or arm64)\n";
+                return false;
+            }
+            if (std::find(packTargets.begin(), packTargets.end(), parsed) == packTargets.end()) {
+                packTargets.push_back(parsed);
+            }
+        }
+        hasExplicitTargets = true;
+        return true;
+    };
+
+    for (int i = 2; i < argc; ++i) {
+        std::wstring argW = argv[i];
+        std::string arg = wideToUtf8(argW);
+        if (arg == "--bytecode-only") {
+            bytecodeOnly = true;
+        } else if (arg == "--target" || arg == "--arch") {
+            if (i + 1 >= argc) {
+                printUsage();
+                return EXIT_USAGE_OR_IO;
+            }
+            if (!appendTargetString(wideToUtf8(argv[++i]))) {
+                return EXIT_USAGE_OR_IO;
+            }
+        } else if (arg.rfind("--target=", 0) == 0) {
+            if (!appendTargetString(arg.substr(9))) {
+                return EXIT_USAGE_OR_IO;
+            }
+        } else if (arg == "--llvm-dir") {
+            if (i + 1 >= argc) {
+                printUsage();
+                return EXIT_USAGE_OR_IO;
+            }
+            cliLlvmDir = std::filesystem::path(argv[++i]);
+        } else if (arg.rfind("--llvm-dir=", 0) == 0) {
+            cliLlvmDir = utf8ToPath(arg.substr(11));
+        } else if (arg == "--out" || arg == "-o") {
+            if (i + 1 >= argc) {
+                printUsage();
+                return EXIT_USAGE_OR_IO;
+            }
+            outArg = std::filesystem::path(argv[++i]);
+            hasExplicitOut = true;
+        } else if (arg.rfind("--out=", 0) == 0) {
+            outArg = utf8ToPath(arg.substr(6));
+            hasExplicitOut = true;
+        } else if (!arg.empty() && arg[0] == '-') {
+            std::cerr << "error: unknown flag '" << arg << "'\n";
+            printUsage();
+            return EXIT_USAGE_OR_IO;
+        } else if (targetArgW.empty()) {
+            targetArgW = std::move(argW);
+        } else {
+            printUsage();
+            return EXIT_USAGE_OR_IO;
+        }
+    }
+
+    if (bytecodeOnly && hasExplicitTargets) {
+        std::cerr << "error: --bytecode-only cannot be combined with --target\n";
+        return EXIT_USAGE_OR_IO;
+    }
+
+    std::error_code ec;
+    std::filesystem::path targetPath = targetArgW.empty() ? std::filesystem::current_path(ec) : std::filesystem::path(targetArgW);
+    bool isProject = isManifestTarget(targetPath);
+
+    SdkPaths sdk;
+    std::string err;
+    if (!locateSdkPaths(sdk, err)) {
+        std::cerr << "error: " << err << "\n";
+        return EXIT_USAGE_OR_IO;
+    }
+
+#ifdef NDEBUG
+    bool builtDebug = false;
+#else
+    bool builtDebug = true;
+#endif
+
+    yk::YklibPackCompileInput packInput;
+    packInput.includeBytecode = true;
+    packInput.pluginPasses = plugins.passes;
+
+    std::vector<ModuleSourceBundle> bundles;
+    std::vector<std::vector<YkSourceFile>> depFileArrays;
+    std::string singleSource;
+    std::string singleFileStr;
+    std::filesystem::path defaultOutPath;
+
+    if (isProject) {
+        if (!loadTopoBundles(targetPath, sdk, bundles, err) || bundles.empty()) {
+            std::cerr << "error: " << err << "\n";
+            return EXIT_COMPILE_FAIL;
+        }
+        const auto& targetBundle = bundles.back();
+        if (targetBundle.isPrecompiledYklib) {
+            std::cerr << "error: target '" << pathToUtf8(targetPath) << "' is already a precompiled .yklib archive\n";
+            return EXIT_USAGE_OR_IO;
+        }
+        if (targetBundle.name == "std") {
+            std::cerr << "error: packing the built-in 'std' module as .yklib is not supported\n";
+            return EXIT_USAGE_OR_IO;
+        }
+
+        if (!bytecodeOnly && !hasExplicitTargets) {
+            if (!targetBundle.targets.empty()) {
+                for (const auto& t : targetBundle.targets) {
+                    packTargets.push_back(t == "arm64" ? yk::cli::TargetArch::Arm64 : yk::cli::TargetArch::X64);
+                }
+            } else {
+                packTargets.push_back(hostBinaryArch());
+            }
+        }
+
+        // 若启用了插件且存在上游源码依赖，先按拓扑序编译上游源码依赖以传播 ModulePlan
+        if (!plugins.passes.empty()) {
+            YkTargetArch hostYkArch = (hostBinaryArch() == yk::cli::TargetArch::Arm64) ? YK_ARCH_ARM64 : YK_ARCH_X64;
+            for (size_t bi = 0; bi + 1u < bundles.size(); ++bi) {
+                if (bundles[bi].name == "std" || bundles[bi].isPrecompiledYklib) {
+                    continue;
+                }
+                std::vector<uint8_t> dummyOut;
+                if (!compileBundleToOutputBytes(bundles[bi], bundles, YK_COMPILE_BYTECODE, hostYkArch, dummyOut)) {
+                    return EXIT_COMPILE_FAIL;
+                }
+            }
+        }
+
+        packInput.moduleName = targetBundle.name;
+        packInput.moduleVersion = targetBundle.version;
+        for (const auto& [dname, isApi] : targetBundle.directDeps) {
+            if (dname != "std") {
+                packInput.directDeps.push_back(yk::YklibDirectDep{dname, isApi});
+            }
+        }
+        packInput.files.reserve(targetBundle.filePaths.size());
+        for (size_t i = 0; i < targetBundle.filePaths.size(); ++i) {
+            packInput.files.push_back(YkSourceFile{targetBundle.filePaths[i].c_str(), targetBundle.fileContents[i].data(), targetBundle.fileContents[i].size()});
+        }
+
+        std::unordered_map<std::string, const ModuleSourceBundle*> byName;
+        for (const auto& b : bundles) {
+            byName[b.name] = &b;
+        }
+        auto visibleDeps = computeVisibleDepsForModule(targetBundle.name, bundles);
+        depFileArrays.reserve(visibleDeps.size());
+        for (const auto& [dname, isApi] : visibleDeps) {
+            if (dname == "std") {
+                continue;
+            }
+            const auto* db = byName[dname];
+            if (db == nullptr) {
+                continue;
+            }
+            if (db->isPrecompiledYklib) {
+                packInput.precompiledDeps.push_back(YkPrecompiledDep{db->name.c_str(), isApi ? 1 : 0, db->yklibBytes.data(), db->yklibBytes.size()});
+            } else {
+                std::vector<YkSourceFile> dfs;
+                dfs.reserve(db->filePaths.size());
+                for (size_t i = 0; i < db->filePaths.size(); ++i) {
+                    dfs.push_back(YkSourceFile{db->filePaths[i].c_str(), db->fileContents[i].data(), db->fileContents[i].size()});
+                }
+                depFileArrays.push_back(std::move(dfs));
+                packInput.sourceDeps.push_back(YkDepModule{db->name.c_str(), isApi ? 1 : 0, depFileArrays.back().data(), depFileArrays.back().size()});
+                auto pit = plugins.modules.find(db->name);
+                packInput.sourceDepResults.push_back(pit == plugins.modules.end() ? nullptr : pit->second.get());
+            }
+        }
+        defaultOutPath = utf8ToPath(targetBundle.manifestDir) / "build" / (targetBundle.name + ".yklib");
+    } else {
+        if (!readFileBytes(targetPath, singleSource, err)) {
+            std::cerr << "error: " << err << "\n";
+            return EXIT_USAGE_OR_IO;
+        }
+        if (!bytecodeOnly && !hasExplicitTargets) {
+            packTargets.push_back(hostBinaryArch());
+        }
+        packInput.moduleName = sanitizeModuleName(targetPath);
+        singleFileStr = pathToUtf8(targetPath);
+        packInput.files.push_back(YkSourceFile{singleFileStr.c_str(), singleSource.data(), singleSource.size()});
+        defaultOutPath = std::filesystem::current_path(ec) / (packInput.moduleName + ".yklib");
+    }
+
+    packInput.emitC11ForAot = !packTargets.empty();
+    auto artifacts = yk::compileModuleForYklib(packInput);
+    if (artifacts.compileResult != nullptr) {
+        printDiagnostics(artifacts.compileResult);
+        yk_compile_result_destroy(artifacts.compileResult);
+        artifacts.compileResult = nullptr;
+    }
+    if (!artifacts.succeeded) {
+        return EXIT_COMPILE_FAIL;
+    }
+
+    ScopeTempDir tmp;
+    std::vector<yk::YklibAotImageInput> aotImages;
+    if (!packTargets.empty()) {
+        tmp.dir = std::filesystem::temp_directory_path(ec) / ("yani_pack_" + std::to_string(GetCurrentProcessId()) + "_" + std::to_string(GetTickCount64()));
+        std::filesystem::create_directories(tmp.dir, ec);
+
+        std::filesystem::path cPath = tmp.dir / (packInput.moduleName + ".c");
+        if (!writeFileBytes(cPath, artifacts.c11Source.data(), artifacts.c11Source.size(), err)) {
+            std::cerr << "error: " << err << "\n";
+            return EXIT_USAGE_OR_IO;
+        }
+
+        for (yk::cli::TargetArch tarch : packTargets) {
+            yk::cli::LlvmToolchain llvmTc;
+            yk::cli::LlvmDiscoveryOptions discOpts;
+            discOpts.cliLlvmDir = cliLlvmDir;
+            discOpts.targetStartDir = resolveTargetStartDir(targetPath);
+            discOpts.exeDir = sdk.binDir;
+            if (!yk::cli::discoverLlvmToolchain(tarch, discOpts, llvmTc, err)) {
+                std::cerr << "error: " << err << "\n";
+                return EXIT_USAGE_OR_IO;
+            }
+            std::filesystem::path supportObj;
+            if (!resolveImageSupportObj(sdk, llvmTc, tarch, supportObj, err)) {
+                std::cerr << "error: " << err << "\n";
+                return EXIT_USAGE_OR_IO;
+            }
+            std::string archTag = (tarch == yk::cli::TargetArch::Arm64) ? "arm64" : "x64";
+            std::filesystem::path yknPath = tmp.dir / (packInput.moduleName + "_" + archTag + ".ykn");
+            if (!yk::cli::compileC11ToYkn(llvmTc, cPath, yknPath, sdk.includeDir, supportObj, builtDebug, err)) {
+                std::cerr << "error: " << err << "\n";
+                return EXIT_COMPILE_FAIL;
+            }
+            std::string yknRaw;
+            if (!readFileBytes(yknPath, yknRaw, err)) {
+                std::cerr << "error: " << err << "\n";
+                return EXIT_USAGE_OR_IO;
+            }
+            yk::YklibAotImageInput img;
+            img.arch = (tarch == yk::cli::TargetArch::Arm64) ? YK_ARCH_ARM64 : YK_ARCH_X64;
+            img.yknBytes.assign(yknRaw.begin(), yknRaw.end());
+            aotImages.push_back(std::move(img));
+        }
+    }
+
+    std::vector<uint8_t> yklibBytes;
+    if (!yk::assembleYklibArchive(artifacts.manifestContractSection, artifacts.typedHirSection, &artifacts.bytecodeSection, aotImages, yklibBytes, err)) {
+        std::cerr << "error: " << err << "\n";
+        return EXIT_COMPILE_FAIL;
+    }
+
+    std::filesystem::path finalOutPath = defaultOutPath;
+    if (hasExplicitOut) {
+        std::string ext = pathToUtf8(outArg.extension());
+        for (char& c : ext) {
+            c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        }
+        if (ext == ".yklib") {
+            finalOutPath = outArg;
+        } else {
+            finalOutPath = outArg / (packInput.moduleName + ".yklib");
+        }
+    }
+    if (!writeFileBytes(finalOutPath, yklibBytes.data(), yklibBytes.size(), err)) {
+        std::cerr << "error: " << err << "\n";
+        return EXIT_USAGE_OR_IO;
+    }
+    std::cout << "Packed " << pathToUtf8(finalOutPath) << "\n";
+    return 0;
+}
+
 } // namespace
 
 int wmain(int argc, wchar_t** argv) {
@@ -1170,6 +1998,9 @@ int wmain(int argc, wchar_t** argv) {
     }
     if (cmd == "build") {
         return cmdBuild(argc, argv);
+    }
+    if (cmd == "pack") {
+        return cmdPack(argc, argv);
     }
 
     std::cerr << "error: unknown command '" << cmd << "'\n";

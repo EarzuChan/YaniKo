@@ -113,12 +113,16 @@ std::string cTypeName(const TypeTable& types, TypeId id) {
     case TypeKind::AnyRef:
     case TypeKind::Interface:
         return "void*";
+    case TypeKind::NativeHandle:
+        return "YkNativeHandle*";
     case TypeKind::Class:
         return types.get(id).isBuiltinArray ? "YkRawArray*" : (cClassTag(types, id) + "*");
     case TypeKind::Function:
         return "YkClosure*";
     case TypeKind::RawArray:
         return "YkRawArray*";
+    case TypeKind::TypeWitness:
+        return "YkTypeWitness";
     case TypeKind::Struct:
     case TypeKind::InlineArray:
     case TypeKind::Range:
@@ -320,8 +324,11 @@ C11EmitOutput emitC11(const LirModule& mod) {
 
     std::vector<std::string> funcSymbols;
     funcSymbols.reserve(mod.functions.size());
-    std::vector<std::string> nativeNames;
+    std::vector<HostNativeReq> nativeReqs = mod.nativeRequirements;
     std::unordered_map<std::string, uint32_t> nativeMap;
+    for (size_t ni = 0; ni < nativeReqs.size(); ++ni) {
+        nativeMap.emplace(nativeReqs[ni].name, static_cast<uint32_t>(ni));
+    }
     std::vector<uint32_t> funcNativeIndices(mod.functions.size(), INVALID_LIR_ID);
     struct ExternalImportEntry {
         std::string dll;
@@ -345,8 +352,15 @@ C11EmitOutput emitC11(const LirModule& mod) {
             if (it != nativeMap.end()) {
                 funcNativeIndices[fi] = it->second;
             } else {
-                uint32_t nidx = static_cast<uint32_t>(nativeNames.size());
-                nativeNames.push_back(fn.nativeName);
+                uint32_t nidx = static_cast<uint32_t>(nativeReqs.size());
+                HostNativeReq fallbackReq;
+                fallbackReq.name = fn.nativeName;
+                fallbackReq.isVal = false;
+                for (TypeId pt : fn.paramTypes) {
+                    fallbackReq.paramTypeSigs.push_back(mod.types.hostTypeSigOf(pt));
+                }
+                fallbackReq.retTypeSig = mod.types.hostTypeSigOf(fn.returnType);
+                nativeReqs.push_back(std::move(fallbackReq));
                 nativeMap.emplace(fn.nativeName, nidx);
                 funcNativeIndices[fi] = nidx;
             }
@@ -607,6 +621,44 @@ C11EmitOutput emitC11(const LirModule& mod) {
     }
     out << "\n";
 
+    // 预生成本模块用到的全部 std.ffi 原生回调静态签名描述符表
+    std::unordered_map<TypeId, uint32_t> callbackSigIndexByType;
+    std::vector<ComputedCallbackSig> emittedCallbackSigs;
+    for (const auto& fn : mod.functions) {
+        if (fn.isImported) {
+            continue;
+        }
+        for (const auto& bb : fn.blocks) {
+            for (const auto& inst : bb.insts) {
+                if (inst.op == LirOp::CallbackAlloc && mod.types.isValid(inst.srcType)) {
+                    if (callbackSigIndexByType.find(inst.srcType) == callbackSigIndexByType.end()) {
+                        uint32_t idx = static_cast<uint32_t>(emittedCallbackSigs.size());
+                        callbackSigIndexByType.emplace(inst.srcType, idx);
+                        emittedCallbackSigs.push_back(computeCallbackSigDesc(mod.types, inst.srcType));
+                    }
+                }
+            }
+        }
+    }
+    for (size_t csi = 0; csi < emittedCallbackSigs.size(); ++csi) {
+        const auto& cs = emittedCallbackSigs[csi];
+        if (!cs.params.empty()) {
+            out << "static const YkCallbackParamDesc ykc_cb_params_" << csi << "[" << cs.params.size() << "] = {\n";
+            for (size_t pi = 0; pi < cs.params.size(); ++pi) {
+                const auto& p = cs.params[pi];
+                out << "    { " << static_cast<uint32_t>(p.runtimeKind) << "u, " << static_cast<uint32_t>(p.hfaKind) << "u, " << static_cast<uint32_t>(p.hfaCount) << "u, " << static_cast<uint32_t>(p.align) << "u, "
+                    << static_cast<uint32_t>(p.size) << "u, " << static_cast<uint32_t>(p.frameOffset) << "u },\n";
+            }
+            out << "};\n";
+        }
+        out << "static const YkCallbackSigDesc ykc_cb_sig_" << csi << " = { " << cs.params.size() << "u, " << static_cast<uint32_t>(cs.retRuntimeKind) << "u, " << static_cast<uint32_t>(cs.retHfaKind) << "u, "
+            << static_cast<uint32_t>(cs.retHfaCount) << "u, " << static_cast<uint32_t>(cs.retAlign) << "u, 0u, " << static_cast<uint32_t>(cs.retSize) << "u, " << static_cast<uint32_t>(cs.argsFrameSize) << "u, "
+            << static_cast<uint32_t>(cs.argsFrameAlign) << "u, " << (cs.params.empty() ? "NULL" : ("ykc_cb_params_" + std::to_string(csi))) << " };\n";
+    }
+    if (!emittedCallbackSigs.empty()) {
+        out << "\n";
+    }
+
     // 收集需要输出 YkTypeDesc 的值类型（供 Class/Global sub_fields 与 YkFrame::typed_roots 使用）
     std::vector<bool> needsValueTd(allTypes.size(), false);
     auto markValueTdRec = [&](auto& self, TypeId tid) -> void {
@@ -672,6 +724,11 @@ C11EmitOutput emitC11(const LirModule& mod) {
             if (!directRef && !plainStruct) {
                 markValueTdRec(markValueTdRec, loc.type);
             }
+        }
+    }
+    for (const auto& ht : mod.hostTypeContracts) {
+        if ((ht.kind == HostContractTypeKind::Struct || ht.kind == HostContractTypeKind::Enum) && mod.types.isValid(ht.typeIdInModule) && mod.types.get(ht.typeIdInModule).hasRefs) {
+            markValueTdRec(markValueTdRec, ht.typeIdInModule);
         }
     }
 
@@ -908,7 +965,7 @@ C11EmitOutput emitC11(const LirModule& mod) {
                 << "24u, " << ti.heapAlign << "u, " << ti.interfaceTypeHashes.size() << "u, " << (!ti.interfaceTypeHashes.empty() ? ("ykc_cls_ifaces_" + std::to_string(tid)) : "NULL") << ", "
                 << (ti.hasBaseVTable ? ("ykc_cls_bvt_" + std::to_string(tid)) : "NULL") << ", " << ti.itable.size() << "u, " << (!ti.itable.empty() ? ("ykc_cls_itable_" + std::to_string(tid)) : "NULL") << ", "
                 << "NULL, 0u, NULL, "
-                << "0u, " << ti.elemStride << "u, 0u, " << elemTdExpr << ", 0u, NULL, 0ULL };\n\n";
+                << "0u, " << ti.elemStride << "u, 0u, " << elemTdExpr << ", 0u, NULL, " << ti.equalityKey << "ULL };\n\n";
         } else {
             out << "static const YkTypeDesc ykc_td_" << tid << " = { "
                 << "0x" << std::hex << ti.typeHash << std::dec << "ULL, "
@@ -1368,10 +1425,25 @@ C11EmitOutput emitC11(const LirModule& mod) {
                     }
                     break;
                 case LirOp::LoadGlobal:
+                    out << "    ykc_frame.line = " << static_cast<int32_t>(useLine) << ";\n";
+                    out << "    yk_space_global_check_ready(ykc_sp, YK_MODULE_SLOT, " << inst.targetId << "u);\n";
                     out << "    ykc_l" << inst.dst << " = ykc_g->g_" << inst.targetId << ";\n";
                     break;
                 case LirOp::StoreGlobal:
+                    if (!inst.immBool) {
+                        out << "    ykc_frame.line = " << static_cast<int32_t>(useLine) << ";\n";
+                        out << "    yk_space_global_check_ready(ykc_sp, YK_MODULE_SLOT, " << inst.targetId << "u);\n";
+                    }
                     out << "    ykc_g->g_" << inst.targetId << " = " << localValExpr(inst.lhs) << ";\n";
+                    break;
+                case LirOp::GlobalBeginInit:
+                    out << "    yk_space_global_begin_init(ykc_sp, YK_MODULE_SLOT, " << inst.targetId << "u);\n";
+                    break;
+                case LirOp::GlobalFinishInit:
+                    out << "    yk_space_global_finish_init(ykc_sp, YK_MODULE_SLOT, " << inst.targetId << "u);\n";
+                    break;
+                case LirOp::GlobalIsReady:
+                    out << "    ykc_l" << inst.dst << " = 0u;\n";
                     break;
                 case LirOp::Neg:
                     if (mod.types.isFloat(inst.type)) {
@@ -1938,6 +2010,27 @@ C11EmitOutput emitC11(const LirModule& mod) {
                     }
                     break;
                 }
+                case LirOp::MakeWitness: {
+                    uint64_t tidHash = mod.types.get(inst.type).typeHash;
+                    out << "    ykc_l" << inst.dst << " = yk_make_type_witness(0x" << std::hex << tidHash << std::dec << "ULL, \"" << escapeCString(inst.immStr) << "\", " << (inst.immBool ? "1u" : "0u") << ");\n";
+                    break;
+                }
+                case LirOp::DeriveWitnessNullable:
+                    out << "    ykc_l" << inst.dst << " = yk_derive_nullable_witness(" << localValExpr(inst.lhs) << ");\n";
+                    break;
+                case LirOp::IsInstanceWitness:
+                    out << "    ykc_l" << inst.dst << " = (uint8_t)(yk_is_instance_witness((const void*)" << localValExpr(inst.lhs) << ", " << localValExpr(inst.rhs) << ", " << (inst.immBool ? "1u" : "0u") << ") != 0);\n";
+                    break;
+                case LirOp::CastRefWitness: {
+                    std::string dstC = cTypeName(mod.types, inst.type);
+                    if (inst.immSubKind == 2u) {
+                        out << "    ykc_l" << inst.dst << " = (" << dstC << ")yk_try_cast_witness((const void*)" << localValExpr(inst.lhs) << ", " << localValExpr(inst.rhs) << ");\n";
+                    } else {
+                        out << "    ykc_frame.line = " << static_cast<int32_t>(useLine) << ";\n";
+                        out << "    ykc_l" << inst.dst << " = (" << dstC << ")yk_check_cast_witness(ykc_sp, (void*)" << localValExpr(inst.lhs) << ", " << localValExpr(inst.rhs) << ", " << (inst.immSubKind == 1u ? "1u" : "0u") << ");\n";
+                    }
+                    break;
+                }
                 case LirOp::NullableGetHas:
                     out << "    ykc_l" << inst.dst << " = " << localPtrExpr(inst.lhs) << "->has;\n";
                     break;
@@ -1997,6 +2090,15 @@ C11EmitOutput emitC11(const LirModule& mod) {
                     std::string envExpr = (inst.lhs != INVALID_LIR_ID) ? ("(void*)" + localValExpr(inst.lhs)) : "NULL";
                     size_t cloParamCount = (!mod.functions[inst.targetId].paramTypes.empty()) ? (mod.functions[inst.targetId].paramTypes.size() - 1u) : 0u;
                     out << "    ykc_l" << inst.dst << " = yk_closure_new(ykc_sp, ykc_clo_" << inst.targetId << ", " << envExpr << ", " << cloParamCount << "u);\n";
+                    break;
+                }
+                case LirOp::CallbackAlloc: {
+                    if (totalRootSlots > 0) {
+                        emitSyncRoots();
+                    }
+                    uint32_t cbSigIdx = callbackSigIndexByType.at(inst.srcType);
+                    out << "    ykc_frame.line = " << static_cast<int32_t>(useLine) << ";\n";
+                    out << "    ykc_l" << inst.dst << " = yk_callback_alloc(ykc_sp, (YkClosure*)" << localValExpr(inst.lhs) << ", &ykc_cb_sig_" << cbSigIdx << ", " << (inst.immBool ? "1u" : "0u") << ");\n";
                     break;
                 }
                 case LirOp::CallClosure: {
@@ -2209,11 +2311,29 @@ C11EmitOutput emitC11(const LirModule& mod) {
         out << "};\n\n";
     }
 
-    if (!nativeNames.empty()) {
-        out << "static const char* const ykc_native_names[] = {\n";
-        for (size_t ni = 0; ni < nativeNames.size(); ++ni) {
-            out << "    \"" << escapeCString(nativeNames[ni]) << "\"";
-            if (ni + 1 < nativeNames.size()) {
+    if (!nativeReqs.empty()) {
+        for (size_t ni = 0; ni < nativeReqs.size(); ++ni) {
+            if (!nativeReqs[ni].paramTypeSigs.empty()) {
+                out << "static const char* const ykc_native_req_params_" << ni << "[] = { ";
+                for (size_t pi = 0; pi < nativeReqs[ni].paramTypeSigs.size(); ++pi) {
+                    if (pi > 0) {
+                        out << ", ";
+                    }
+                    out << "\"" << escapeCString(nativeReqs[ni].paramTypeSigs[pi]) << "\"";
+                }
+                out << " };\n";
+            }
+        }
+        out << "static const YkNativeReqDesc ykc_native_reqs[] = {\n";
+        for (size_t ni = 0; ni < nativeReqs.size(); ++ni) {
+            out << "    { \"" << escapeCString(nativeReqs[ni].name) << "\", " << (nativeReqs[ni].isVal ? "1u" : "0u") << ", " << nativeReqs[ni].paramTypeSigs.size() << "u, ";
+            if (!nativeReqs[ni].paramTypeSigs.empty()) {
+                out << "ykc_native_req_params_" << ni;
+            } else {
+                out << "NULL";
+            }
+            out << ", \"" << escapeCString(nativeReqs[ni].retTypeSig) << "\" }";
+            if (ni + 1 < nativeReqs.size()) {
                 out << ",";
             }
             out << "\n";
@@ -2372,6 +2492,235 @@ C11EmitOutput emitC11(const LirModule& mod) {
     emitContractTable("ykc_export_body_contracts", mod.exportedBodyContracts);
     emitContractTable("ykc_import_body_contracts", mod.importedBodyContracts);
 
+    if (!mod.hostTypeContracts.empty()) {
+        auto emitOptCStr = [&](const std::string& s) {
+            if (s.empty()) {
+                out << "NULL";
+            } else {
+                out << "\"" << escapeCString(s) << "\"";
+            }
+        };
+        for (size_t ti = 0; ti < mod.hostTypeContracts.size(); ++ti) {
+            const auto& ht = mod.hostTypeContracts[ti];
+            if (!ht.fields.empty()) {
+                out << "static const YkTypeFieldContractDesc ykc_ht_fields_" << ti << "[] = {\n";
+                for (size_t fi = 0; fi < ht.fields.size(); ++fi) {
+                    const auto& f = ht.fields[fi];
+                    out << "    { \"" << escapeCString(f.name) << "\", \"" << escapeCString(f.typeSig) << "\", " << f.offset << "u, " << f.size << "u, " << f.align << "u, " << (f.isMutable ? "1u" : "0u") << " }";
+                    if (fi + 1 < ht.fields.size()) {
+                        out << ",";
+                    }
+                    out << "\n";
+                }
+                out << "};\n";
+            }
+            if (!ht.variants.empty()) {
+                for (size_t vi = 0; vi < ht.variants.size(); ++vi) {
+                    const auto& v = ht.variants[vi];
+                    if (!v.payloadFields.empty()) {
+                        out << "static const YkTypeFieldContractDesc ykc_ht_vfields_" << ti << "_" << vi << "[] = {\n";
+                        for (size_t fi = 0; fi < v.payloadFields.size(); ++fi) {
+                            const auto& f = v.payloadFields[fi];
+                            out << "    { \"" << escapeCString(f.name) << "\", \"" << escapeCString(f.typeSig) << "\", " << f.offset << "u, " << f.size << "u, " << f.align << "u, 0u }";
+                            if (fi + 1 < v.payloadFields.size()) {
+                                out << ",";
+                            }
+                            out << "\n";
+                        }
+                        out << "};\n";
+                    }
+                }
+                out << "static const YkEnumVariantContractDesc ykc_ht_variants_" << ti << "[] = {\n";
+                for (size_t vi = 0; vi < ht.variants.size(); ++vi) {
+                    const auto& v = ht.variants[vi];
+                    out << "    { \"" << escapeCString(v.name) << "\", " << v.ordinal << "u, " << v.payloadFields.size() << "u, ";
+                    if (!v.payloadFields.empty()) {
+                        out << "ykc_ht_vfields_" << ti << "_" << vi;
+                    } else {
+                        out << "NULL";
+                    }
+                    out << " }";
+                    if (vi + 1 < ht.variants.size()) {
+                        out << ",";
+                    }
+                    out << "\n";
+                }
+                out << "};\n";
+            }
+            if (!ht.ctors.empty()) {
+                for (size_t ci = 0; ci < ht.ctors.size(); ++ci) {
+                    if (!ht.ctors[ci].paramTypeSigs.empty()) {
+                        out << "static const char* const ykc_ht_ctor_params_" << ti << "_" << ci << "[] = { ";
+                        for (size_t pi = 0; pi < ht.ctors[ci].paramTypeSigs.size(); ++pi) {
+                            if (pi > 0) {
+                                out << ", ";
+                            }
+                            out << "\"" << escapeCString(ht.ctors[ci].paramTypeSigs[pi]) << "\"";
+                        }
+                        out << " };\n";
+                    }
+                }
+                out << "static const YkTypeCtorContractDesc ykc_ht_ctors_" << ti << "[] = {\n";
+                for (size_t ci = 0; ci < ht.ctors.size(); ++ci) {
+                    const auto& c = ht.ctors[ci];
+                    out << "    { " << c.paramTypeSigs.size() << "u, ";
+                    if (!c.paramTypeSigs.empty()) {
+                        out << "ykc_ht_ctor_params_" << ti << "_" << ci;
+                    } else {
+                        out << "NULL";
+                    }
+                    out << ", ";
+                    emitOptCStr(c.exportSymbolKey);
+                    out << ", " << (c.hasHiddenContext ? "1u" : "0u") << " }";
+                    if (ci + 1 < ht.ctors.size()) {
+                        out << ",";
+                    }
+                    out << "\n";
+                }
+                out << "};\n";
+            }
+            if (!ht.props.empty()) {
+                out << "static const YkTypePropContractDesc ykc_ht_props_" << ti << "[] = {\n";
+                for (size_t pi = 0; pi < ht.props.size(); ++pi) {
+                    const auto& p = ht.props[pi];
+                    out << "    { \"" << escapeCString(p.name) << "\", \"" << escapeCString(p.typeSig) << "\", " << (p.hasPublicSetter ? "1u" : "0u") << ", ";
+                    emitOptCStr(p.getterSymbolKey);
+                    out << ", ";
+                    emitOptCStr(p.setterSymbolKey);
+                    out << ", " << (p.getterHasHiddenContext ? "1u" : "0u") << ", " << (p.setterHasHiddenContext ? "1u" : "0u") << " }";
+                    if (pi + 1 < ht.props.size()) {
+                        out << ",";
+                    }
+                    out << "\n";
+                }
+                out << "};\n";
+            }
+            if (!ht.methods.empty()) {
+                for (size_t mi = 0; mi < ht.methods.size(); ++mi) {
+                    if (!ht.methods[mi].paramTypeSigs.empty()) {
+                        out << "static const char* const ykc_ht_method_params_" << ti << "_" << mi << "[] = { ";
+                        for (size_t pi = 0; pi < ht.methods[mi].paramTypeSigs.size(); ++pi) {
+                            if (pi > 0) {
+                                out << ", ";
+                            }
+                            out << "\"" << escapeCString(ht.methods[mi].paramTypeSigs[pi]) << "\"";
+                        }
+                        out << " };\n";
+                    }
+                }
+                out << "static const YkTypeMethodContractDesc ykc_ht_methods_" << ti << "[] = {\n";
+                for (size_t mi = 0; mi < ht.methods.size(); ++mi) {
+                    const auto& m = ht.methods[mi];
+                    out << "    { \"" << escapeCString(m.name) << "\", " << m.paramTypeSigs.size() << "u, ";
+                    if (!m.paramTypeSigs.empty()) {
+                        out << "ykc_ht_method_params_" << ti << "_" << mi;
+                    } else {
+                        out << "NULL";
+                    }
+                    out << ", \"" << escapeCString(m.retTypeSig) << "\", " << (m.isMutating ? "1u" : "0u") << ", ";
+                    emitOptCStr(m.exportSymbolKey);
+                    out << ", " << (m.hasHiddenContext ? "1u" : "0u") << " }";
+                    if (mi + 1 < ht.methods.size()) {
+                        out << ",";
+                    }
+                    out << "\n";
+                }
+                out << "};\n";
+            }
+        }
+        out << "static const YkTypeContractDesc ykc_host_types[] = {\n";
+        for (size_t ti = 0; ti < mod.hostTypeContracts.size(); ++ti) {
+            const auto& ht = mod.hostTypeContracts[ti];
+            out << "    { \"" << escapeCString(ht.qualifiedName) << "\", " << static_cast<unsigned>(ht.kind) << "u, 0x" << std::hex << ht.flags << std::dec << "u, 0x" << std::hex << ht.typeId << std::dec << "ULL, " << ht.size << "u, "
+                << ht.align << "u, 0x" << std::hex << ht.layoutHash << std::dec << "ULL, " << ht.fields.size() << "u, ";
+            out << (!ht.fields.empty() ? ("ykc_ht_fields_" + std::to_string(ti)) : "NULL") << ", " << ht.enumPayloadOffset << "u, " << ht.variants.size() << "u, ";
+            out << (!ht.variants.empty() ? ("ykc_ht_variants_" + std::to_string(ti)) : "NULL") << ", " << ht.ctors.size() << "u, ";
+            out << (!ht.ctors.empty() ? ("ykc_ht_ctors_" + std::to_string(ti)) : "NULL") << ", " << ht.props.size() << "u, ";
+            out << (!ht.props.empty() ? ("ykc_ht_props_" + std::to_string(ti)) : "NULL") << ", " << ht.methods.size() << "u, ";
+            out << (!ht.methods.empty() ? ("ykc_ht_methods_" + std::to_string(ti)) : "NULL") << ", ";
+            std::string gcDescExpr = "NULL";
+            if ((ht.kind == HostContractTypeKind::Struct || ht.kind == HostContractTypeKind::Enum) && mod.types.isValid(ht.typeIdInModule)) {
+                TypeId canonHt = mod.types.canonicalOf(ht.typeIdInModule);
+                if (canonHt < needsValueTd.size() && needsValueTd[canonHt]) {
+                    gcDescExpr = "&ykc_td_" + std::to_string(canonHt);
+                }
+            }
+            std::string arrDescExpr = "NULL";
+            if (mod.types.isValid(ht.valueArrayTypeId)) {
+                TypeId canonArr = mod.types.canonicalOf(ht.valueArrayTypeId);
+                if (mod.types.get(canonArr).kind == TypeKind::Class && mod.types.get(canonArr).isBuiltinArray) {
+                    arrDescExpr = "&ykc_td_" + std::to_string(canonArr);
+                }
+            }
+            out << gcDescExpr << ", " << arrDescExpr << " }";
+            if (ti + 1 < mod.hostTypeContracts.size()) {
+                out << ",";
+            }
+            out << "\n";
+        }
+        out << "};\n\n";
+    }
+
+    if (!mod.globals.empty()) {
+        out << "static const YkGlobalSlotDesc ykc_global_slots[] = {\n";
+        for (size_t gi = 0; gi < mod.globals.size(); ++gi) {
+            const auto& g = mod.globals[gi];
+            bool gIsRef = mod.types.isReference(g.type);
+            bool gAllowsNull = mod.types.isNullable(g.type);
+            uint64_t gRefTypeId = 0ULL;
+            if (gIsRef) {
+                TypeId base = mod.types.canonicalOf(mod.types.unwrapNullable(g.type));
+                TypeKind bk = mod.types.get(base).kind;
+                if (bk == TypeKind::String) {
+                    gRefTypeId = 0x58B4B3ECD4EB6238ULL;
+                } else if (bk == TypeKind::AnyRef) {
+                    gRefTypeId = 0x47C32D9C7E3804FAULL;
+                } else if (bk == TypeKind::NativeHandle) {
+                    gRefTypeId = 0x1D0D7DF0009F49D4ULL;
+                } else if (bk == TypeKind::Function) {
+                    gRefTypeId = 0x594B5F434C4F5352ULL;
+                } else if (bk == TypeKind::Class || bk == TypeKind::Interface) {
+                    gRefTypeId = mod.types.get(base).typeHash;
+                }
+            }
+            out << "    { \"" << escapeCString(g.name) << "\", (uint32_t)offsetof(" << globalStructTag << ", g_" << g.id << "), (uint32_t)sizeof(((" << globalStructTag << "*)0)->g_" << g.id << "), " << (g.isNative ? "1u" : "0u") << ", "
+                << (gIsRef ? "1u" : "0u") << ", " << (gAllowsNull ? "1u" : "0u") << ", ";
+            if (g.isNative) {
+                out << "\"" << escapeCString(g.nativeName) << "\"";
+            } else {
+                out << "NULL";
+            }
+            out << ", \"" << escapeCString(mod.types.hostTypeSigOf(g.type)) << "\", 0x" << std::hex << gRefTypeId << std::dec << "ULL }";
+            if (gi + 1 < mod.globals.size()) {
+                out << ",";
+            }
+            out << "\n";
+        }
+        out << "};\n\n";
+    }
+
+    std::vector<std::pair<std::string, TypeId>> validValueArrayDescs;
+    for (const auto& vad : mod.valueArrayDescs) {
+        if (!mod.types.isValid(vad.arrayTypeId)) {
+            continue;
+        }
+        TypeId canonArr = mod.types.canonicalOf(vad.arrayTypeId);
+        if (mod.types.get(canonArr).kind == TypeKind::Class && mod.types.get(canonArr).isBuiltinArray) {
+            validValueArrayDescs.emplace_back(vad.elemTypeSig, canonArr);
+        }
+    }
+    if (!validValueArrayDescs.empty()) {
+        out << "static const YkValueArrayDesc ykc_value_array_descs[] = {\n";
+        for (size_t vi = 0; vi < validValueArrayDescs.size(); ++vi) {
+            out << "    { \"" << escapeCString(validValueArrayDescs[vi].first) << "\", &ykc_td_" << validValueArrayDescs[vi].second << " }";
+            if (vi + 1 < validValueArrayDescs.size()) {
+                out << ",";
+            }
+            out << "\n";
+        }
+        out << "};\n\n";
+    }
+
     out << "const YkModuleDesc " << result.moduleSymbol << " = {\n";
     out << "    YK_MODULE_MAGIC,\n";
     out << "    YK_RUNTIME_ABI_VERSION,\n";
@@ -2383,8 +2732,8 @@ C11EmitOutput emitC11(const LirModule& mod) {
     out << "    " << (!exports.empty() ? "ykc_exports" : "NULL") << ",\n";
     out << "    " << globalRefOffsetExprs.size() << "u,\n";
     out << "    " << (!globalRefOffsetExprs.empty() ? "ykc_global_ref_offsets" : "NULL") << ",\n";
-    out << "    " << nativeNames.size() << "u,\n";
-    out << "    " << (!nativeNames.empty() ? "ykc_native_names" : "NULL") << ",\n";
+    out << "    " << nativeReqs.size() << "u,\n";
+    out << "    " << (!nativeReqs.empty() ? "ykc_native_reqs" : "NULL") << ",\n";
     out << "    " << mod.singletons.size() << "u,\n";
     out << "    " << (!mod.singletons.empty() ? "ykc_singletons" : "NULL") << ",\n";
     out << "    " << globalSubFieldExprs.size() << "u,\n";
@@ -2402,7 +2751,13 @@ C11EmitOutput emitC11(const LirModule& mod) {
     out << "    " << mod.exportedBodyContracts.size() << "u,\n";
     out << "    " << (!mod.exportedBodyContracts.empty() ? "ykc_export_body_contracts" : "NULL") << ",\n";
     out << "    " << mod.importedBodyContracts.size() << "u,\n";
-    out << "    " << (!mod.importedBodyContracts.empty() ? "ykc_import_body_contracts" : "NULL") << "\n";
+    out << "    " << (!mod.importedBodyContracts.empty() ? "ykc_import_body_contracts" : "NULL") << ",\n";
+    out << "    " << mod.hostTypeContracts.size() << "u,\n";
+    out << "    " << (!mod.hostTypeContracts.empty() ? "ykc_host_types" : "NULL") << ",\n";
+    out << "    " << mod.globals.size() << "u,\n";
+    out << "    " << (!mod.globals.empty() ? "ykc_global_slots" : "NULL") << ",\n";
+    out << "    " << validValueArrayDescs.size() << "u,\n";
+    out << "    " << (!validValueArrayDescs.empty() ? "ykc_value_array_descs" : "NULL") << "\n";
     out << "};\n\n";
     out << "const YkModuleDesc* const ykc_image_module_desc = &" << result.moduleSymbol << ";\n";
 

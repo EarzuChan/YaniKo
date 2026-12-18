@@ -415,6 +415,114 @@ void TypeChecker::checkSignatureVisibility(TypeId tid, AstVisibility declVis, bo
     }
 }
 
+bool TypeChecker::isPublicHostContractNominalType(TypeId tid) const {
+    if (!m_types.isValid(tid)) {
+        return false;
+    }
+    TypeId cur = m_types.canonicalOf(tid);
+    while (m_types.isValid(cur)) {
+        const TypeInfo& ti = m_types.get(cur);
+        if (ti.isLocal || ti.isAnonymous || ti.isBuiltinArray || !ti.genericBaseName.empty()) {
+            return false;
+        }
+        auto sit = m_structs.find(cur);
+        if (sit != m_structs.end()) {
+            const auto& meta = sit->second;
+            if (meta.isSingleton || meta.declKind == AstTypeDeclKind::Object || meta.declKind == AstTypeDeclKind::Companion) {
+                return false;
+            }
+            if (meta.visibility != AstVisibility::Public || (meta.astDecl != nullptr && !meta.astDecl->typeParams.empty())) {
+                return false;
+            }
+            cur = meta.outerTypeId;
+            continue;
+        }
+        auto iit = m_interfaces.find(cur);
+        if (iit != m_interfaces.end()) {
+            const auto& im = iit->second;
+            if (im.visibility != AstVisibility::Public || (im.astDecl != nullptr && !im.astDecl->typeParams.empty())) {
+                return false;
+            }
+            cur = im.outerTypeId;
+            continue;
+        }
+        return false;
+    }
+    return true;
+}
+
+void TypeChecker::checkNativeTypeVisibility(TypeId tid, const SourceLoc& loc, const std::string& file) {
+    if (!m_types.isValid(tid)) {
+        return;
+    }
+    const TypeInfo& ti = m_types.get(tid);
+    if (ti.kind == TypeKind::Nullable || ti.kind == TypeKind::InlineArray || ti.kind == TypeKind::Range || ti.kind == TypeKind::RawArray) {
+        checkNativeTypeVisibility(ti.elemType, loc, file);
+        return;
+    }
+    if (ti.kind == TypeKind::Function) {
+        for (TypeId pt : ti.funcParamTypes) {
+            checkNativeTypeVisibility(pt, loc, file);
+        }
+        checkNativeTypeVisibility(ti.funcReturnType, loc, file);
+        return;
+    }
+    if (ti.kind == TypeKind::Class && ti.isBuiltinArray) {
+        checkNativeTypeVisibility(m_types.builtinArrayElemType(tid), loc, file);
+        return;
+    }
+    for (TypeId ga : ti.genericDisplayArgs) {
+        checkNativeTypeVisibility(ga, loc, file);
+    }
+
+    TypeId canon = m_types.canonicalOf(tid);
+    bool isCustomNominal = (m_structs.contains(canon) || m_interfaces.contains(canon) || m_annotationClasses.contains(canon));
+    if (!isCustomNominal) {
+        return;
+    }
+
+    TypeId cur = canon;
+    while (m_types.isValid(cur)) {
+        const TypeInfo& cti = m_types.get(cur);
+        if (cti.isLocal || cti.isAnonymous) {
+            diagError(file, loc, "@Native signature cannot use local or anonymous type '" + ti.name + "'; custom types in @Native must be declared 'public'");
+            return;
+        }
+        auto sit = m_structs.find(cur);
+        if (sit != m_structs.end()) {
+            if (sit->second.visibility != AstVisibility::Public) {
+                diagError(file, loc, "@Native signature cannot use non-public type '" + ti.name + "'; custom types in @Native must be declared 'public'");
+                return;
+            }
+            if (!sit->second.ownerModule.empty() && sit->second.ownerModule != m_moduleName && !isModuleApiDep(sit->second.ownerModule)) {
+                diagError(file, loc, "private dependency module '" + sit->second.ownerModule + "' type '" + ti.name + "' cannot be used in @Native signature");
+                return;
+            }
+            cur = sit->second.outerTypeId;
+            continue;
+        }
+        auto iit = m_interfaces.find(cur);
+        if (iit != m_interfaces.end()) {
+            if (iit->second.visibility != AstVisibility::Public) {
+                diagError(file, loc, "@Native signature cannot use non-public type '" + ti.name + "'; custom types in @Native must be declared 'public'");
+                return;
+            }
+            if (!iit->second.ownerModule.empty() && iit->second.ownerModule != m_moduleName && !isModuleApiDep(iit->second.ownerModule)) {
+                diagError(file, loc, "private dependency module '" + iit->second.ownerModule + "' type '" + ti.name + "' cannot be used in @Native signature");
+                return;
+            }
+            cur = iit->second.outerTypeId;
+            continue;
+        }
+        auto ait = m_annotationClasses.find(cur);
+        if (ait != m_annotationClasses.end() && ait->second.astDecl != nullptr && ait->second.astDecl->visibility != AstVisibility::Public) {
+            diagError(file, loc, "@Native signature cannot use non-public type '" + ti.name + "'; custom types in @Native must be declared 'public'");
+            return;
+        }
+        break;
+    }
+}
+
 // 扫描本模块中尚未实例化的 public 泛型模板与 @PublishedApi 模板体，拦截对私有依赖符号的直接引用（B5-1 第 3 点）
 void TypeChecker::checkGenericTemplatesForPrivateDepLeaks() {
     auto isPrivDepTypeName = [&](const std::string& name, std::string& outDepMod) -> bool {
@@ -843,6 +951,28 @@ uint64_t TypeChecker::computeTypeLayoutHashImpl(TypeId tid, std::unordered_set<T
             h = fnv1a64U64(computeTypeLayoutHashImpl(f.type, visited), h);
         }
     }
+    if (ti.kind == TypeKind::Interface) {
+        if (auto iit = m_interfaces.find(canon); iit != m_interfaces.end()) {
+            const auto& im = iit->second;
+            h = fnv1a64U64(im.isSealed ? 1ULL : 0ULL, h);
+            h = fnv1a64U64(im.isFunInterface ? 1ULL : 0ULL, h);
+            h = fnv1a64U64(im.allSupers.size(), h);
+            for (TypeId sup : im.allSupers) {
+                h = fnv1a64Str(canonicalTypeSigString(sup), h);
+            }
+            h = fnv1a64U64(im.slots.size(), h);
+            for (const auto& sl : im.slots) {
+                h = fnv1a64U64(static_cast<uint64_t>(sl.kind), h);
+                h = fnv1a64Str(sl.name, h);
+                h = fnv1a64U64(sl.slotIdx, h);
+                h = fnv1a64U64(sl.paramTypes.size(), h);
+                for (TypeId pt : sl.paramTypes) {
+                    h = fnv1a64Str(canonicalTypeSigString(pt), h);
+                }
+                h = fnv1a64Str(canonicalTypeSigString(sl.returnType), h);
+            }
+        }
+    }
     if (ti.kind == TypeKind::Enum) {
         h = fnv1a64U64(ti.enumVariants.size(), h);
         for (const auto& ev : ti.enumVariants) {
@@ -901,14 +1031,16 @@ uint64_t TypeChecker::computeConstValHash(const ConstVal& cv) const {
 }
 
 void TypeChecker::recordDepConstContract(const std::string& ownerModule, const std::string& contractKey, const ConstVal& cv, const std::string& useFile) {
-    if (ownerModule.empty() || ownerModule == m_moduleName || contractKey.empty()) {
+    if (m_suppressImportRecording || m_proof || m_collectTemplate || m_analyzingDemands || ownerModule.empty() || ownerModule == m_moduleName || contractKey.empty()) {
         return;
     }
     const FileScope* useFs = useFile.empty() ? currentFileScope() : fileScopeByPath(useFile);
     if (useFs != nullptr && useFs->isDep) {
         return;
     }
-    recordImportedBodyContract(ownerModule, contractKey, computeConstValHash(cv));
+    uint64_t hash = computeConstValHash(cv);
+    m_recordedConstDeps[ownerModule + "|" + contractKey] = HirEmbeddedBodyDep{HirEmbeddedBodyDep::Kind::ConstVal, ownerModule, contractKey, hash};
+    recordImportedBodyContract(ownerModule, contractKey, hash);
 }
 
 std::string TypeChecker::genericFunctionKey(const std::string& prefix, const AstFuncDecl& decl) const {
@@ -982,6 +1114,9 @@ void TypeChecker::recordImportedTypeContract(TypeId tid) {
     auto sit = m_structs.find(canon);
     if (sit != m_structs.end() && sit->second.isDep && !sit->second.ownerModule.empty() && sit->second.ownerModule != m_moduleName && (sit->second.visibility == AstVisibility::Public || sit->second.isPublishedApi)) {
         m_recordedImportedTypes.insert(canon);
+    } else if (auto iit = m_interfaces.find(canon); iit != m_interfaces.end() && iit->second.isDep && !iit->second.ownerModule.empty() && iit->second.ownerModule != m_moduleName &&
+                                                    (iit->second.visibility == AstVisibility::Public || iit->second.isPublishedApi) && m_types.get(canon).genericBaseName.empty()) {
+        m_recordedImportedTypes.insert(canon);
     }
 }
 
@@ -1009,6 +1144,17 @@ void TypeChecker::collectUsedImportedTypes(const HirModule& mod) {
         }
         for (TypeId ga : ti.genericDisplayArgs) {
             self(self, ga);
+        }
+        for (TypeId implIface : ti.implementedInterfaces) {
+            self(self, implIface);
+        }
+        if (auto iit = m_interfaces.find(canon); iit != m_interfaces.end()) {
+            if (iit->second.isDep && !iit->second.ownerModule.empty() && iit->second.ownerModule != m_moduleName && (iit->second.visibility == AstVisibility::Public || iit->second.isPublishedApi) && ti.genericBaseName.empty()) {
+                m_recordedImportedTypes.insert(canon);
+            }
+            for (TypeId sup : iit->second.allSupers) {
+                self(self, sup);
+            }
         }
         auto sit = m_structs.find(canon);
         if (sit != m_structs.end()) {
@@ -1093,7 +1239,23 @@ void TypeChecker::materializeSharedGenericExports(HirModule& mod) {
         for (const auto& tp : gt->astDecl->typeParams) {
             sharedArgs.push_back(resolveSharedRefTypeParamBinding(tp.name, gt->astDecl->typeParams, gt->astDecl->whereConstraints, gt->sourceFile));
         }
+        m_preMaterializingSharedType = true;
         (void)instantiateGenericType(bn, sharedArgs, gt->astDecl->loc, gt->sourceFile);
+        m_preMaterializingSharedType = false;
+    }
+    if (m_moduleName == "std") {
+        if (auto arrIt = m_genericTypes.find("Array"); arrIt != m_genericTypes.end()) {
+            for (const auto& gt : arrIt->second) {
+                if (!gt.isDep && gt.astDecl != nullptr && gt.astDecl->typeParams.size() == 1u) {
+                    const TypeId builtinPrimTypes[] = {m_types.booleanType(), m_types.byteType(),  m_types.shortType(), m_types.intType(),   m_types.longType(),  m_types.ubyteType(),  m_types.ushortType(),
+                                                       m_types.uintType(),    m_types.ulongType(), m_types.nintType(),  m_types.nuintType(), m_types.floatType(), m_types.doubleType(), m_types.charType()};
+                    for (TypeId primTid : builtinPrimTypes) {
+                        (void)instantiateGenericType("Array", {primTid}, gt.astDecl->loc, gt.sourceFile);
+                    }
+                    break;
+                }
+            }
+        }
     }
     drainPendingGenericInstantiations(mod);
 }
@@ -1196,6 +1358,12 @@ void TypeChecker::materializeSharedFunctions(const std::vector<ModuleFileInput>&
             trial->m_probingShared = true;
             trial->m_plan = m_plan;
             trial->m_logical = m_logical;
+            trial->m_symExprCheckBindings = m_symExprCheckBindings;
+            trial->m_symWhenCondBindings = m_symWhenCondBindings;
+            trial->m_symCallArgBindings = m_symCallArgBindings;
+            trial->m_declParamNeedsWitness = m_declParamNeedsWitness;
+            trial->m_declParamForceSpecialize = m_declParamForceSpecialize;
+            trial->m_typeDeclParamNeedsRuntime = m_typeDeclParamNeedsRuntime;
             HirModule scratch;
             trial->checkDeclarations(files, scratch);
             if (!diagnostics.hasErrors())
@@ -1350,6 +1518,161 @@ void TypeChecker::synthesizeModuleAccessors(HirModule& mod) {
         hf.body = std::move(sRef);
         mod.functions.push_back(std::move(hf));
     }
+
+    // 3. 为本模块 public 非泛型 class 与 struct 的 public 存储属性生成导出访问器，供宿主类型绑定调用（M6.2a/M6.2b）
+    for (TypeId tid : m_typeOrder) {
+        auto sit = m_structs.find(tid);
+        if (sit == m_structs.end()) {
+            continue;
+        }
+        auto& meta = sit->second;
+        TypeKind tk = m_types.get(tid).kind;
+        if (meta.isDep || (!meta.ownerModule.empty() && meta.ownerModule != m_moduleName) || (tk != TypeKind::Class && tk != TypeKind::Struct) || !isPublicHostContractNominalType(tid)) {
+            continue;
+        }
+        bool isClass = (tk == TypeKind::Class);
+        std::string ns = meta.ownerNamespace.empty() ? m_moduleName : meta.ownerNamespace;
+        std::string tname = m_types.get(tid).mangleName;
+        for (const auto& pname : meta.propOrder) {
+            auto pit = meta.props.find(pname);
+            if (pit == meta.props.end()) {
+                continue;
+            }
+            auto& pm = pit->second;
+            if (pm.isConst || pm.visibility != AstVisibility::Public || !pm.hasBackingField || pm.physicalFieldIndex == INVALID_LIR_ID) {
+                continue;
+            }
+            if (pm.getterFuncId == INVALID_LIR_ID && pm.hostGetterFuncId == INVALID_LIR_ID) {
+                uint32_t getFid = static_cast<uint32_t>(m_funcSigs.size());
+                FuncSig sig;
+                sig.id = getFid;
+                sig.name = "__yk_pget_" + tname + "." + pname;
+                sig.sourceFile = meta.sourceFile;
+                sig.visibility = AstVisibility::Public;
+                sig.isClassMethod = isClass;
+                sig.isStructMethod = !isClass;
+                sig.ownerStructType = tid;
+                sig.paramNames = {"this"};
+                sig.paramTypes = {tid};
+                sig.paramDefaults = {nullptr};
+                sig.returnType = pm.type;
+                sig.returnTypeKnown = true;
+                sig.ownerModule = m_moduleName;
+                sig.ownerNamespace = ns;
+                sig.isSyntheticExportHelper = true;
+                sig.exportSymbolKey = tname + "::<get-" + pname + ">(" + canonicalTypeSigString(tid) + ")->" + canonicalTypeSigString(pm.type);
+                m_funcSigs.push_back(sig);
+
+                HirFunction hf;
+                hf.id = getFid;
+                hf.loc = pm.loc;
+                hf.sourceFile = meta.sourceFile;
+                hf.ownerNamespace = ns;
+                hf.name = sig.name;
+                hf.isClassMethod = isClass;
+                hf.isStructMethod = !isClass;
+                hf.ownerStructType = tid;
+                hf.params.push_back(HirParam{0u, pm.loc, "this", tid});
+                hf.returnType = pm.type;
+                hf.localCount = 1u;
+                hf.isExprBody = true;
+
+                auto thisRef = std::make_unique<HirExpr>();
+                thisRef->kind = HirExpr::Kind::ParamRef;
+                thisRef->loc = pm.loc;
+                thisRef->symbolId = 0u;
+                thisRef->type = tid;
+
+                auto fld = std::make_unique<HirExpr>();
+                fld->kind = isClass ? HirExpr::Kind::ClassFieldAccess : HirExpr::Kind::FieldAccess;
+                fld->loc = pm.loc;
+                fld->type = pm.type;
+                fld->object = std::move(thisRef);
+                fld->fieldIndex = pm.physicalFieldIndex;
+
+                if (pm.isLateinit) {
+                    auto chk = std::make_unique<HirExpr>();
+                    chk->kind = HirExpr::Kind::LateinitCheck;
+                    chk->loc = pm.loc;
+                    chk->type = pm.type;
+                    chk->lateinitPropName = pname;
+                    chk->object = std::move(fld);
+                    fld = std::move(chk);
+                }
+                hf.body = std::move(fld);
+                mod.functions.push_back(std::move(hf));
+                pm.hostGetterFuncId = getFid;
+            }
+            if (!pm.isVal && pm.setterVisibility == AstVisibility::Public && pm.setterFuncId == INVALID_LIR_ID && pm.hostSetterFuncId == INVALID_LIR_ID) {
+                uint32_t setFid = static_cast<uint32_t>(m_funcSigs.size());
+                FuncSig sig;
+                sig.id = setFid;
+                sig.name = "__yk_pset_" + tname + "." + pname;
+                sig.sourceFile = meta.sourceFile;
+                sig.visibility = AstVisibility::Public;
+                sig.isClassMethod = isClass;
+                sig.isStructMethod = !isClass;
+                sig.isMutating = !isClass;
+                sig.ownerStructType = tid;
+                sig.paramNames = {"this", "value"};
+                sig.paramTypes = {tid, pm.type};
+                sig.paramDefaults = {nullptr, nullptr};
+                sig.returnType = m_types.unitType();
+                sig.returnTypeKnown = true;
+                sig.ownerModule = m_moduleName;
+                sig.ownerNamespace = ns;
+                sig.isSyntheticExportHelper = true;
+                sig.exportSymbolKey = tname + "::<set-" + pname + ">(" + canonicalTypeSigString(tid) + "," + canonicalTypeSigString(pm.type) + ")->Unit";
+                m_funcSigs.push_back(sig);
+
+                HirFunction hf;
+                hf.id = setFid;
+                hf.loc = pm.loc;
+                hf.sourceFile = meta.sourceFile;
+                hf.ownerNamespace = ns;
+                hf.name = sig.name;
+                hf.isClassMethod = isClass;
+                hf.isStructMethod = !isClass;
+                hf.isMutating = !isClass;
+                hf.ownerStructType = tid;
+                hf.params.push_back(HirParam{0u, pm.loc, "this", tid});
+                hf.params.push_back(HirParam{1u, pm.loc, "value", pm.type});
+                hf.returnType = m_types.unitType();
+                hf.localCount = 2u;
+
+                auto blk = std::make_unique<HirExpr>();
+                blk->kind = HirExpr::Kind::Block;
+                blk->loc = pm.loc;
+                blk->type = m_types.unitType();
+
+                auto assign = std::make_unique<HirStmt>();
+                assign->kind = HirStmt::Kind::Assign;
+                assign->loc = pm.loc;
+                assign->assignOp = AssignOp::Assign;
+                assign->lvalue.rootKind = HirLValue::RootKind::Local;
+                assign->lvalue.rootId = 0u;
+                assign->lvalue.rootType = tid;
+                HirLValueStep step;
+                step.kind = isClass ? HirLValueStep::Kind::ClassField : HirLValueStep::Kind::Field;
+                step.loc = pm.loc;
+                step.fieldIndex = pm.physicalFieldIndex;
+                step.resultType = pm.type;
+                assign->lvalue.steps.push_back(std::move(step));
+
+                auto valRef = std::make_unique<HirExpr>();
+                valRef->kind = HirExpr::Kind::ParamRef;
+                valRef->loc = pm.loc;
+                valRef->symbolId = 1u;
+                valRef->type = pm.type;
+                assign->value = std::move(valRef);
+
+                blk->stmts.push_back(std::move(assign));
+                hf.body = std::move(blk);
+                mod.functions.push_back(std::move(hf));
+                pm.hostSetterFuncId = setFid;
+            }
+        }
+    }
 }
 
 void TypeChecker::resolveInstanceOwners(HirModule& mod) {
@@ -1359,8 +1682,9 @@ void TypeChecker::resolveInstanceOwners(HirModule& mod) {
             continue;
 
         bool isMethodLevelGeneric = (sig.astDecl != nullptr && !sig.astDecl->typeParams.empty());
-        // 使用方仍检查实际请求的模板，以便在真实调用时报告延迟诊断。全共享实例只保留定义方的入口。
-        bool sharedOwner = !m_types.isValid(sig.ownerStructType) || (m_structs.contains(sig.ownerStructType) && m_structs.at(sig.ownerStructType).isDep);
+        // 使用方仍检查实际请求的模板，以便在真实调用时报告延迟诊断，全共享实例只保留定义方的入口
+        bool sharedOwner = !m_types.isValid(sig.ownerStructType) || (m_structs.contains(sig.ownerStructType) && m_structs.at(sig.ownerStructType).isDep &&
+                                                                     std::ranges::find(m_types.get(sig.ownerStructType).genericArgIsShared, false) == m_types.get(sig.ownerStructType).genericArgIsShared.end());
         if (isMethodLevelGeneric && !sig.isInline && sharedOwner && !sig.ownerModule.empty() && sig.ownerModule != m_moduleName && (sig.visibility == AstVisibility::Public || sig.isPublishedApi) && !fn.canonicalArguments.empty() &&
             std::ranges::all_of(fn.canonicalArguments, [&](TypeId t) { return t == m_types.anyRefType(); }) && std::find(fn.runtimeTypeRequired.begin(), fn.runtimeTypeRequired.end(), true) == fn.runtimeTypeRequired.end()) {
             sig.isDep = true;
@@ -1414,6 +1738,35 @@ void TypeChecker::finalizeModuleContractsAndImports(HirModule& mod) {
     mod.importedTypeContracts.clear();
     mod.exportedBodyContracts.clear();
     mod.importedBodyContracts.clear();
+    mod.hostTypeContracts.clear();
+    mod.valueArrayDescs.clear();
+    mod.nativeRequirements.clear();
+    mod.varBoxValueTypes.clear();
+    mod.samWrapperIfaceTypes.clear();
+    mod.interfaceContractHashes.clear();
+    mod.typeIsPrivate.clear();
+    for (const auto& [valTid, boxTid] : m_varBoxClasses) {
+        mod.varBoxValueTypes[boxTid] = valTid;
+    }
+    for (const auto& [ifaceTid, info] : m_samWrappers) {
+        mod.samWrapperIfaceTypes[info.classType] = ifaceTid;
+    }
+    for (TypeId iid : m_ifaceOrder) {
+        TypeId canon = m_types.canonicalOf(iid);
+        mod.interfaceContractHashes[canon] = computeTypeLayoutHash(canon);
+        if (auto iit = m_interfaces.find(canon); iit != m_interfaces.end()) {
+            mod.typeIsPrivate[canon] = (iit->second.visibility == AstVisibility::Private);
+        }
+    }
+    for (TypeId tid : m_typeOrder) {
+        TypeId canon = m_types.canonicalOf(tid);
+        if (auto sit = m_structs.find(canon); sit != m_structs.end()) {
+            mod.typeIsPrivate[canon] = (sit->second.visibility == AstVisibility::Private);
+        }
+    }
+    for (size_t fi = 0; fi < m_funcSigs.size() && fi < mod.functions.size(); ++fi) {
+        mod.functions[fi].isPrivate = (m_funcSigs[fi].visibility == AstVisibility::Private);
+    }
     // 3. 标记所有本模块导出函数 & 依赖模块导入函数的 symbolKey / sigHash
     std::unordered_set<std::string> usedDepModules;
     for (const auto& d : m_depModuleOrder) {
@@ -1477,19 +1830,28 @@ void TypeChecker::finalizeModuleContractsAndImports(HirModule& mod) {
         }
     }
 
-    // 源码符号键始终使用逻辑签名。链接摘要还要覆盖实际入口的参数和布局。
-    if (m_logical) {
-        for (auto& fn : mod.functions) {
-            auto& sig = m_funcSigs.at(fn.id);
-            if (fn.params.size() == sig.paramTypes.size() || (!fn.isExported && !fn.isImported))
-                continue;
-            auto hash = fnv1a64Str("implementation", fn.sigHash);
-            for (auto& p : fn.params) {
-                hash = fnv1a64Str(canonicalTypeSigString(p.type), hash);
-                hash = fnv1a64U64(computeTypeLayoutHash(p.type), hash);
-            }
-            fn.sigHash = hash;
+    // 源码符号键始终使用逻辑签名，链接摘要覆盖实际入口的物理参数布局以及逻辑类型见证槽绑定（B8-1 第 4 点）
+    for (auto& fn : mod.functions) {
+        if (fn.id >= m_funcSigs.size() || (!fn.isExported && !fn.isImported))
+            continue;
+        auto& sig = m_funcSigs.at(fn.id);
+        if (fn.params.size() == sig.paramTypes.size() && fn.witnessSlots.empty())
+            continue;
+        auto hash = fnv1a64Str("implementation", fn.sigHash);
+        for (auto& p : fn.params) {
+            hash = fnv1a64Str(canonicalTypeSigString(p.type), hash);
+            hash = fnv1a64U64(computeTypeLayoutHash(p.type), hash);
         }
+        if (!fn.witnessSlots.empty()) {
+            hash = fnv1a64Str("witness_slots", hash);
+            hash = fnv1a64U64(static_cast<uint64_t>(fn.witnessSlots.size()), hash);
+            for (const auto& ws : fn.witnessSlots) {
+                hash = fnv1a64U64(ws.physicalParamIndex, hash);
+                hash = fnv1a64U64(ws.logicalTypeParamIndex, hash);
+                hash = fnv1a64U64(ws.derivationRule, hash);
+            }
+        }
+        fn.sigHash = hash;
     }
     // 4. 导出与导入类型布局契约（仅收集下游实际引用到的依赖 public / @PublishedApi 类型）
     std::unordered_set<std::string> seenExpTypes;
@@ -1509,22 +1871,43 @@ void TypeChecker::finalizeModuleContractsAndImports(HirModule& mod) {
             }
         }
     }
+    for (TypeId iid : m_ifaceOrder) {
+        TypeId canon = m_types.canonicalOf(iid);
+        const TypeInfo& ti = m_types.get(canon);
+        if (ti.isLocal || !ti.genericBaseName.empty()) {
+            continue;
+        }
+        auto iit = m_interfaces.find(canon);
+        if (iit == m_interfaces.end() || iit->second.isDep) {
+            continue;
+        }
+        if ((iit->second.ownerModule.empty() || iit->second.ownerModule == m_moduleName) && (iit->second.visibility == AstVisibility::Public || iit->second.isPublishedApi)) {
+            if (seenExpTypes.insert(ti.mangleName).second) {
+                mod.exportedTypeContracts.push_back(HirContractEntry{m_moduleName, ti.mangleName, computeTypeLayoutHash(canon)});
+            }
+        }
+    }
     collectUsedImportedTypes(mod);
     std::unordered_set<std::string> seenImpTypes;
     for (TypeId tid : m_recordedImportedTypes) {
         TypeId canon = m_types.canonicalOf(tid);
-        auto sit = m_structs.find(canon);
-        if (sit == m_structs.end() || !sit->second.isDep || sit->second.ownerModule.empty() || sit->second.ownerModule == m_moduleName) {
-            continue;
+        std::string depOwnerMod;
+        bool depVisible = false;
+        if (auto sit = m_structs.find(canon); sit != m_structs.end() && sit->second.isDep) {
+            depOwnerMod = sit->second.ownerModule;
+            depVisible = (sit->second.visibility == AstVisibility::Public || sit->second.isPublishedApi);
+        } else if (auto iit = m_interfaces.find(canon); iit != m_interfaces.end() && iit->second.isDep && m_types.get(canon).genericBaseName.empty()) {
+            depOwnerMod = iit->second.ownerModule;
+            depVisible = (iit->second.visibility == AstVisibility::Public || iit->second.isPublishedApi);
         }
-        if (sit->second.visibility != AstVisibility::Public && !sit->second.isPublishedApi) {
+        if (!depVisible || depOwnerMod.empty() || depOwnerMod == m_moduleName) {
             continue;
         }
         const TypeInfo& ti = m_types.get(canon);
-        std::string dedup = sit->second.ownerModule + "|" + ti.mangleName;
+        std::string dedup = depOwnerMod + "|" + ti.mangleName;
         if (seenImpTypes.insert(dedup).second) {
-            mod.importedTypeContracts.push_back(HirContractEntry{sit->second.ownerModule, ti.mangleName, computeTypeLayoutHash(canon)});
-            usedDepModules.insert(sit->second.ownerModule);
+            mod.importedTypeContracts.push_back(HirContractEntry{depOwnerMod, ti.mangleName, computeTypeLayoutHash(canon)});
+            usedDepModules.insert(depOwnerMod);
         }
     }
 
@@ -1621,15 +2004,81 @@ void TypeChecker::finalizeModuleContractsAndImports(HirModule& mod) {
             }
         }
     }
-    for (auto& [key, expr] : m_importDefaults)
-        m_recordedBodyContracts[key] = defaultFingerprint(*expr);
-    for (auto& [decl, prefixes] : m_importGenericFunctions)
-        for (auto& prefix : prefixes)
-            m_recordedBodyContracts[genericFunctionKey(prefix, *decl)] = bodyFingerprint(*decl);
-    for (auto& [key, decl] : m_importFunctions)
-        m_recordedBodyContracts[key] = bodyFingerprint(*decl);
-    for (auto& [key, decl] : m_importTypes)
-        m_recordedBodyContracts[key] = bodyFingerprint(*decl);
+    // 汇总细粒度跨模块依赖（B8-2 第 1 点），并同步生成冷装载所需的保守函数体与常量指纹（B8-2 第 3 点）
+    for (const auto& p : m_pendingSharedGenericCalls) {
+        if (p.calleeFuncId != INVALID_LIR_ID && p.calleeFuncId < mod.functions.size()) {
+            const auto& callee = mod.functions[p.calleeFuncId];
+            uint64_t bhash = p.astDecl != nullptr ? bodyFingerprint(*p.astDecl) : 0u;
+            mod.sharedGenericCallDeps.push_back(HirSharedGenericCallDep{p.moduleName, p.templateKey, callee.exportSymbolKey, p.logicalTypeArgs, callee.sigHash, bhash});
+        } else if (m_types.isValid(p.sharedCanonType) && p.typeDecl != nullptr) {
+            uint64_t lhash = m_structs.contains(p.sharedCanonType) ? computeTypeLayoutHash(p.sharedCanonType) : 0u;
+            uint64_t bhash = bodyFingerprint(*p.typeDecl);
+            mod.sharedGenericCallDeps.push_back(HirSharedGenericCallDep{p.moduleName, p.templateKey, m_types.get(p.sharedCanonType).mangleName, p.logicalTypeArgs, lhash, bhash});
+        }
+    }
+    auto sortAndUniqueSharedDeps = [](std::vector<HirSharedGenericCallDep>& vec) {
+        auto less = [](const HirSharedGenericCallDep& a, const HirSharedGenericCallDep& b) {
+            return std::tie(a.moduleName, a.templateKey, a.exportSymbolKey, a.logicalTypeArgs) < std::tie(b.moduleName, b.templateKey, b.exportSymbolKey, b.logicalTypeArgs);
+        };
+        auto eq = [](const HirSharedGenericCallDep& a, const HirSharedGenericCallDep& b) {
+            return std::tie(a.moduleName, a.templateKey, a.exportSymbolKey, a.logicalTypeArgs) == std::tie(b.moduleName, b.templateKey, b.exportSymbolKey, b.logicalTypeArgs);
+        };
+        std::sort(vec.begin(), vec.end(), less);
+        vec.erase(std::unique(vec.begin(), vec.end(), eq), vec.end());
+    };
+    auto sortAndUniqueSpecDeps = [](std::vector<HirSpecializedGenericDep>& vec) {
+        auto less = [](const HirSpecializedGenericDep& a, const HirSpecializedGenericDep& b) {
+            return std::tie(a.moduleName, a.templateKey, a.isTypeSpecialization, a.logicalTypeArgs) < std::tie(b.moduleName, b.templateKey, b.isTypeSpecialization, b.logicalTypeArgs);
+        };
+        auto eq = [](const HirSpecializedGenericDep& a, const HirSpecializedGenericDep& b) {
+            return std::tie(a.moduleName, a.templateKey, a.isTypeSpecialization, a.logicalTypeArgs) == std::tie(b.moduleName, b.templateKey, b.isTypeSpecialization, b.logicalTypeArgs);
+        };
+        std::sort(vec.begin(), vec.end(), less);
+        vec.erase(std::unique(vec.begin(), vec.end(), eq), vec.end());
+    };
+    auto sortAndUniqueEmbeddedDeps = [](std::vector<HirEmbeddedBodyDep>& vec) {
+        auto less = [](const HirEmbeddedBodyDep& a, const HirEmbeddedBodyDep& b) { return std::tie(a.kind, a.moduleName, a.contractKey) < std::tie(b.kind, b.moduleName, b.contractKey); };
+        auto eq = [](const HirEmbeddedBodyDep& a, const HirEmbeddedBodyDep& b) { return std::tie(a.kind, a.moduleName, a.contractKey) == std::tie(b.kind, b.moduleName, b.contractKey); };
+        std::sort(vec.begin(), vec.end(), less);
+        vec.erase(std::unique(vec.begin(), vec.end(), eq), vec.end());
+    };
+
+    for (const auto& [fullKey, decl] : m_importFunctions) {
+        auto bar = fullKey.find('|');
+        if (bar != std::string::npos && decl != nullptr) {
+            mod.embeddedBodyDeps.push_back(HirEmbeddedBodyDep{HirEmbeddedBodyDep::Kind::InlineFunc, fullKey.substr(0, bar), fullKey.substr(bar + 1), bodyFingerprint(*decl)});
+        }
+    }
+    for (const auto& [fullKey, expr] : m_importDefaults) {
+        auto bar = fullKey.find('|');
+        if (bar != std::string::npos && expr != nullptr) {
+            mod.embeddedBodyDeps.push_back(HirEmbeddedBodyDep{HirEmbeddedBodyDep::Kind::DefaultArg, fullKey.substr(0, bar), fullKey.substr(bar + 1), defaultFingerprint(*expr)});
+        }
+    }
+    for (const auto& [fullKey, dep] : m_recordedConstDeps) {
+        (void)fullKey;
+        mod.embeddedBodyDeps.push_back(dep);
+    }
+
+    sortAndUniqueSharedDeps(mod.sharedGenericCallDeps);
+    sortAndUniqueSpecDeps(mod.specializedGenericDeps);
+    sortAndUniqueEmbeddedDeps(mod.embeddedBodyDeps);
+
+    for (const auto& d : mod.sharedGenericCallDeps) {
+        if (d.bodyHash != 0u) {
+            m_recordedBodyContracts[d.moduleName + "|" + d.templateKey] = d.bodyHash;
+        }
+    }
+    for (const auto& d : mod.specializedGenericDeps) {
+        if (d.bodyHash != 0u) {
+            m_recordedBodyContracts[d.moduleName + "|" + d.templateKey] = d.bodyHash;
+        }
+    }
+    for (const auto& d : mod.embeddedBodyDeps) {
+        if (d.hash != 0u) {
+            m_recordedBodyContracts[d.moduleName + "|" + d.contractKey] = d.hash;
+        }
+    }
     for (const auto& [fullKey, hash] : m_recordedBodyContracts) {
         auto bar = fullKey.find('|');
         if (bar != std::string::npos) {
@@ -1646,6 +2095,430 @@ void TypeChecker::finalizeModuleContractsAndImports(HirModule& mod) {
         if (usedDepModules.count(d) > 0 && d != m_moduleName) {
             mod.requiredDepModules.push_back(d);
         }
+    }
+
+    // 7. 只读宿主类型契约与 @Native 需求签名表（M6.2a：仅导出本模块 public 非泛型类型，绝不泄露非 public 类型字段）
+    std::unordered_map<TypeId, uint32_t> structFlagsMemo;
+    std::unordered_set<TypeId> structFlagsVisiting;
+    auto computeStructHostFlags = [&](auto&& self, TypeId structTid) -> uint32_t {
+        TypeId canon = m_types.canonicalOf(structTid);
+        if (auto mit = structFlagsMemo.find(canon); mit != structFlagsMemo.end()) {
+            return mit->second;
+        }
+        if (!structFlagsVisiting.insert(canon).second) {
+            return HOST_TYPE_FLAG_HAS_NON_POD_FIELD;
+        }
+        const TypeInfo& ti = m_types.get(canon);
+        uint32_t flags = 0u;
+        if (ti.hasRefs || ti.hasConditionalRefs) {
+            flags |= HOST_TYPE_FLAG_HAS_GC_REFS;
+        }
+        auto sit = m_structs.find(canon);
+        if (sit == m_structs.end() || sit->second.astDecl == nullptr) {
+            structFlagsVisiting.erase(canon);
+            flags |= HOST_TYPE_FLAG_HAS_NON_POD_FIELD;
+            structFlagsMemo[canon] = flags;
+            return flags;
+        }
+        const auto& meta = sit->second;
+        const auto& st = *meta.astDecl;
+        if (!st.initBlocks.empty() || st.hasStrippedInitBlock) {
+            flags |= HOST_TYPE_FLAG_HAS_INIT_BLOCK;
+        }
+        for (const auto& pp : st.primaryParams) {
+            if (pp.defaultValue != nullptr) {
+                flags |= HOST_TYPE_FLAG_HAS_FIELD_DEFAULTS;
+            }
+        }
+        for (const auto& bf : st.bodyFields) {
+            if (bf.isConst || bf.hasReceiver) {
+                continue;
+            }
+            auto pit = meta.props.find(bf.name);
+            if (pit != meta.props.end() && pit->second.hasBackingField && (bf.initExpr != nullptr || bf.hasStrippedDefault)) {
+                flags |= HOST_TYPE_FLAG_HAS_FIELD_DEFAULTS;
+            }
+        }
+        if (!st.hasPrimaryCtor || meta.primaryCtorFuncId == INVALID_LIR_ID || m_funcSigs[meta.primaryCtorFuncId].visibility != AstVisibility::Public || st.primaryParams.size() != ti.fields.size()) {
+            flags |= HOST_TYPE_FLAG_HAS_NON_PUBLIC_CTOR;
+        } else {
+            for (const auto& pp : st.primaryParams) {
+                if (!pp.hasValVar) {
+                    flags |= HOST_TYPE_FLAG_HAS_NON_PUBLIC_CTOR;
+                    break;
+                }
+            }
+        }
+
+        size_t publicStoredCount = 0u;
+        for (const auto& pname : meta.propOrder) {
+            auto pit = meta.props.find(pname);
+            if (pit == meta.props.end()) {
+                continue;
+            }
+            const auto& pm = pit->second;
+            if (pm.isConst) {
+                continue;
+            }
+            if (pm.isDelegated || ((pm.hasCustomGetter || pm.hasCustomSetter) && pm.hasBackingField)) {
+                flags |= HOST_TYPE_FLAG_HAS_CUSTOM_ACCESSORS;
+                continue;
+            }
+            if (!pm.hasBackingField) {
+                continue;
+            }
+            if (pm.visibility != AstVisibility::Public || (!pm.isVal && pm.setterVisibility != AstVisibility::Public)) {
+                flags |= HOST_TYPE_FLAG_HAS_NON_PUBLIC_FIELDS;
+            } else {
+                ++publicStoredCount;
+            }
+        }
+        if (!meta.captures.empty() || publicStoredCount != ti.fields.size()) {
+            flags |= HOST_TYPE_FLAG_HAS_NON_PUBLIC_FIELDS;
+        }
+
+        auto isPodFieldType = [&](auto&& selfType, TypeId ft) -> bool {
+            if (!m_types.isValid(ft)) {
+                return false;
+            }
+            TypeId fc = m_types.canonicalOf(ft);
+            const TypeInfo& fti = m_types.get(fc);
+            switch (fti.kind) {
+            case TypeKind::Boolean:
+            case TypeKind::I8:
+            case TypeKind::I16:
+            case TypeKind::I32:
+            case TypeKind::I64:
+            case TypeKind::U8:
+            case TypeKind::U16:
+            case TypeKind::U32:
+            case TypeKind::U64:
+            case TypeKind::NInt:
+            case TypeKind::NUInt:
+            case TypeKind::F32:
+            case TypeKind::F64:
+            case TypeKind::Char:
+                return true;
+            case TypeKind::Nullable:
+                return fti.isNullableValue && selfType(selfType, fti.elemType);
+            case TypeKind::InlineArray:
+                return selfType(selfType, fti.elemType);
+            case TypeKind::Enum:
+                return !fti.isPayloadEnum && isPublicHostContractNominalType(fc);
+            case TypeKind::Struct:
+                return isPublicHostContractNominalType(fc) && (self(self, fc) & HOST_TYPE_FLAG_POD_VALUE) != 0u;
+            default:
+                return false;
+            }
+        };
+        for (const auto& f : ti.fields) {
+            if (!isPodFieldType(isPodFieldType, f.type)) {
+                flags |= HOST_TYPE_FLAG_HAS_NON_POD_FIELD;
+                break;
+            }
+        }
+
+        const uint32_t disqualifiers = HOST_TYPE_FLAG_HAS_GC_REFS | HOST_TYPE_FLAG_HAS_INIT_BLOCK | HOST_TYPE_FLAG_HAS_FIELD_DEFAULTS | HOST_TYPE_FLAG_HAS_NON_PUBLIC_FIELDS | HOST_TYPE_FLAG_HAS_NON_PUBLIC_CTOR |
+                                       HOST_TYPE_FLAG_HAS_CUSTOM_ACCESSORS | HOST_TYPE_FLAG_HAS_NON_POD_FIELD;
+        if ((flags & disqualifiers) == 0u) {
+            flags |= HOST_TYPE_FLAG_POD_VALUE;
+        }
+        structFlagsVisiting.erase(canon);
+        structFlagsMemo[canon] = flags;
+        return flags;
+    };
+
+    auto ensureExportedFuncKey = [&](uint32_t fid) -> std::string {
+        if (fid == INVALID_LIR_ID || fid >= m_funcSigs.size() || fid >= mod.functions.size()) {
+            return {};
+        }
+        const auto& fs = m_funcSigs[fid];
+        auto& hf = mod.functions[fid];
+        if (fs.isInline || fs.isDep) {
+            return {};
+        }
+        if (!hf.isExported) {
+            hf.isExported = true;
+            hf.exportSymbolKey = computeFuncExportSymbolKey(fs);
+            hf.sigHash = computeFuncSigHash(fs);
+        } else if (hf.exportSymbolKey.empty()) {
+            hf.exportSymbolKey = computeFuncExportSymbolKey(fs);
+        }
+        return hf.exportSymbolKey;
+    };
+
+    std::unordered_map<TypeId, TypeId> pureValueArrayMap;
+    std::unordered_set<std::string> seenValueArraySigs;
+    const auto& allTypesSnap = m_types.allTypes();
+    for (TypeId tid = 1; tid < static_cast<TypeId>(allTypesSnap.size()); ++tid) {
+        const TypeInfo& ati = m_types.get(tid);
+        if (ati.kind != TypeKind::Class || !ati.isBuiltinArray || ati.canonicalTypeId != INVALID_TYPE_ID || !m_types.isValid(ati.elemType)) {
+            continue;
+        }
+        TypeId canonElem = m_types.canonicalOf(ati.elemType);
+        const TypeInfo& eti = m_types.get(canonElem);
+        if (m_types.isReference(canonElem) || eti.hasRefs || eti.hasConditionalRefs || eti.isLocal || eti.isAnonymous) {
+            continue;
+        }
+        if (eti.kind == TypeKind::Unit || eti.kind == TypeKind::Nothing || eti.kind == TypeKind::NullableNothing || eti.kind == TypeKind::Invalid || eti.kind == TypeKind::TypeWitness) {
+            continue;
+        }
+        std::string elemSig = m_types.hostTypeSigOf(canonElem);
+        if (elemSig.empty() || elemSig == "?") {
+            continue;
+        }
+        pureValueArrayMap.emplace(canonElem, tid);
+        if (seenValueArraySigs.insert(elemSig).second) {
+            mod.valueArrayDescs.push_back(HostValueArrayDesc{std::move(elemSig), tid});
+        }
+    }
+
+    std::unordered_set<std::string> seenHostTypes;
+    for (TypeId tid : m_typeOrder) {
+        TypeId canon = m_types.canonicalOf(tid);
+        auto sit = m_structs.find(canon);
+        if (sit == m_structs.end() || sit->second.isDep || (!sit->second.ownerModule.empty() && sit->second.ownerModule != m_moduleName)) {
+            continue;
+        }
+        if (!isPublicHostContractNominalType(canon)) {
+            continue;
+        }
+        const auto& meta = sit->second;
+        const TypeInfo& ti = m_types.get(canon);
+        std::string qname = m_types.hostTypeSigOf(canon);
+        if (!seenHostTypes.insert(qname).second) {
+            continue;
+        }
+
+        HostTypeContract hc;
+        hc.qualifiedName = qname;
+        hc.typeId = ti.typeHash;
+        hc.layoutHash = computeTypeLayoutHash(canon);
+        hc.typeIdInModule = canon;
+        if (ti.kind == TypeKind::Struct) {
+            hc.kind = HostContractTypeKind::Struct;
+            hc.size = ti.size;
+            hc.align = std::max<uint32_t>(1u, ti.align);
+            hc.flags = computeStructHostFlags(computeStructHostFlags, canon);
+            if ((hc.flags & HOST_TYPE_FLAG_HAS_NON_PUBLIC_FIELDS) == 0u) {
+                for (const auto& f : ti.fields) {
+                    const TypeInfo& fInfo = m_types.get(f.type);
+                    HostFieldContract fc;
+                    fc.name = f.name;
+                    fc.typeSig = m_types.hostTypeSigOf(f.type);
+                    fc.offset = f.offset;
+                    fc.size = fInfo.size;
+                    fc.align = std::max<uint32_t>(1u, fInfo.align);
+                    fc.isMutable = !f.isVal;
+                    hc.fields.push_back(std::move(fc));
+                }
+            }
+        } else if (ti.kind == TypeKind::Enum) {
+            hc.kind = HostContractTypeKind::Enum;
+            hc.size = ti.size;
+            hc.align = std::max<uint32_t>(1u, ti.align);
+            hc.enumPayloadOffset = ti.isPayloadEnum ? ti.enumUnionOffset : 0u;
+            if (ti.hasRefs || ti.hasConditionalRefs) {
+                hc.flags |= HOST_TYPE_FLAG_HAS_GC_REFS;
+            }
+            if (!ti.isPayloadEnum) {
+                hc.flags |= HOST_TYPE_FLAG_POD_VALUE;
+            }
+            for (const auto& ev : ti.enumVariants) {
+                HostEnumVariantContract vc;
+                vc.name = ev.name;
+                vc.ordinal = ev.ordinal;
+                for (const auto& vf : ev.fields) {
+                    const TypeInfo& vfInfo = m_types.get(vf.type);
+                    HostFieldContract fc;
+                    fc.name = vf.name;
+                    fc.typeSig = m_types.hostTypeSigOf(vf.type);
+                    fc.offset = vf.offsetInEnum;
+                    fc.size = vfInfo.size;
+                    fc.align = std::max<uint32_t>(1u, vfInfo.align);
+                    fc.isMutable = false;
+                    vc.payloadFields.push_back(std::move(fc));
+                }
+                hc.variants.push_back(std::move(vc));
+            }
+        } else if (ti.kind == TypeKind::Class) {
+            hc.kind = HostContractTypeKind::Class;
+            hc.size = ti.size;
+            hc.align = std::max<uint32_t>(1u, ti.align);
+            hc.flags = HOST_TYPE_FLAG_HAS_GC_REFS;
+        } else {
+            continue;
+        }
+
+        if ((hc.flags & HOST_TYPE_FLAG_POD_VALUE) != 0u) {
+            if (auto ait = pureValueArrayMap.find(canon); ait != pureValueArrayMap.end()) {
+                hc.valueArrayTypeId = ait->second;
+            }
+        }
+
+        // 收集 public 构造器（仅 struct / class）
+        if (hc.kind == HostContractTypeKind::Struct || hc.kind == HostContractTypeKind::Class) {
+            auto appendCtorIfPublic = [&](uint32_t cid) {
+                if (cid == INVALID_LIR_ID || cid >= m_funcSigs.size()) {
+                    return;
+                }
+                const auto& csig = m_funcSigs[cid];
+                if (csig.visibility != AstVisibility::Public || csig.isSingletonInit) {
+                    return;
+                }
+                HostCtorContract cc;
+                cc.paramTypeSigs.reserve(csig.paramTypes.size());
+                for (TypeId pt : csig.paramTypes) {
+                    cc.paramTypeSigs.push_back(m_types.hostTypeSigOf(pt));
+                }
+                cc.exportSymbolKey = ensureExportedFuncKey(cid);
+                cc.hasHiddenContext = (cid < mod.functions.size() && mod.functions[cid].params.size() != csig.paramTypes.size());
+                hc.ctors.push_back(std::move(cc));
+            };
+            appendCtorIfPublic(meta.primaryCtorFuncId);
+            for (uint32_t scid : meta.secondaryCtorFuncIds) {
+                appendCtorIfPublic(scid);
+            }
+        }
+
+        // 收集 public 属性（不含 const val）
+        for (const auto& pname : meta.propOrder) {
+            auto pit = meta.props.find(pname);
+            if (pit == meta.props.end()) {
+                continue;
+            }
+            const auto& pm = pit->second;
+            if (pm.isConst || pm.visibility != AstVisibility::Public) {
+                continue;
+            }
+            HostPropContract pc;
+            pc.name = pname;
+            pc.typeSig = m_types.hostTypeSigOf(pm.type);
+            pc.hasPublicSetter = (!pm.isVal && pm.setterVisibility == AstVisibility::Public);
+            uint32_t gfid = (pm.getterFuncId != INVALID_LIR_ID) ? pm.getterFuncId : pm.hostGetterFuncId;
+            uint32_t sfid = pc.hasPublicSetter ? ((pm.setterFuncId != INVALID_LIR_ID) ? pm.setterFuncId : pm.hostSetterFuncId) : INVALID_LIR_ID;
+            pc.getterSymbolKey = ensureExportedFuncKey(gfid);
+            pc.setterSymbolKey = ensureExportedFuncKey(sfid);
+            pc.getterHasHiddenContext = (gfid != INVALID_LIR_ID && gfid < mod.functions.size() && mod.functions[gfid].params.size() != 1u);
+            pc.setterHasHiddenContext = (sfid != INVALID_LIR_ID && sfid < mod.functions.size() && mod.functions[sfid].params.size() != 2u);
+            hc.props.push_back(std::move(pc));
+        }
+
+        // 收集按声明顺序排列的 public 非泛型非内联方法（含类委托转发方法与继承的同模块接口默认方法）
+        std::vector<std::pair<uint32_t, std::string>> methodEntries;
+        for (const auto& [mname, mids] : meta.methodOverloads) {
+            if (mname.empty() || mname[0] == '<') {
+                continue;
+            }
+            for (uint32_t mid : mids) {
+                if (mid < m_funcSigs.size()) {
+                    const auto& msig = m_funcSigs[mid];
+                    bool isDelegatedOrIfaceDefault = (msig.name.find(".<delegate_") != std::string::npos) || (msig.name.size() >= 8u && msig.name.compare(msig.name.size() - 8u, 8u, "$default") == 0);
+                    if ((msig.visibility == AstVisibility::Public || isDelegatedOrIfaceDefault) && !msig.isInline && !msig.isDep && !msig.isExtension && !msig.isMemberExtension) {
+                        methodEntries.push_back({mid, mname});
+                    }
+                }
+            }
+        }
+        std::sort(methodEntries.begin(), methodEntries.end());
+        methodEntries.erase(std::unique(methodEntries.begin(), methodEntries.end()), methodEntries.end());
+        for (const auto& [mid, logicalName] : methodEntries) {
+            const auto& msig = m_funcSigs[mid];
+            HostMethodContract mc;
+            mc.name = logicalName;
+            for (size_t pi = 1u; pi < msig.paramTypes.size(); ++pi) {
+                mc.paramTypeSigs.push_back(m_types.hostTypeSigOf(msig.paramTypes[pi]));
+            }
+            mc.retTypeSig = m_types.hostTypeSigOf(msig.returnType);
+            mc.isMutating = msig.isMutating;
+            mc.exportSymbolKey = ensureExportedFuncKey(mid);
+            mc.hasHiddenContext = (mid < mod.functions.size() && mod.functions[mid].params.size() != msig.paramTypes.size());
+            hc.methods.push_back(std::move(mc));
+        }
+
+        mod.hostTypeContracts.push_back(std::move(hc));
+    }
+
+    for (TypeId tid : m_ifaceOrder) {
+        TypeId canon = m_types.canonicalOf(tid);
+        auto iit = m_interfaces.find(canon);
+        if (iit == m_interfaces.end() || iit->second.isDep || (!iit->second.ownerModule.empty() && iit->second.ownerModule != m_moduleName)) {
+            continue;
+        }
+        if (!isPublicHostContractNominalType(canon)) {
+            continue;
+        }
+        const auto& im = iit->second;
+        const TypeInfo& ti = m_types.get(canon);
+        std::string qname = m_types.hostTypeSigOf(canon);
+        if (!seenHostTypes.insert(qname).second) {
+            continue;
+        }
+        HostTypeContract hc;
+        hc.qualifiedName = qname;
+        hc.kind = HostContractTypeKind::Interface;
+        hc.flags = HOST_TYPE_FLAG_HAS_GC_REFS;
+        hc.typeId = ti.typeHash;
+        hc.size = ti.size;
+        hc.align = std::max<uint32_t>(1u, ti.align);
+        hc.layoutHash = 0u;
+        for (const auto& pname : im.propOrder) {
+            auto pit = im.abstractProps.find(pname);
+            if (pit == im.abstractProps.end()) {
+                continue;
+            }
+            const auto& pm = pit->second;
+            HostPropContract pc;
+            pc.name = pname;
+            pc.typeSig = m_types.hostTypeSigOf(pm.type);
+            pc.hasPublicSetter = !pm.isVal;
+            hc.props.push_back(std::move(pc));
+        }
+        for (const auto& m : im.abstractMethods) {
+            HostMethodContract mc;
+            mc.name = m.name;
+            for (TypeId pt : m.paramTypes) {
+                mc.paramTypeSigs.push_back(m_types.hostTypeSigOf(pt));
+            }
+            mc.retTypeSig = m_types.hostTypeSigOf(m.returnType);
+            mc.isMutating = false;
+            hc.methods.push_back(std::move(mc));
+        }
+        mod.hostTypeContracts.push_back(std::move(hc));
+    }
+
+    // 8. 收集本模块所有 @Native 函数的强类型签名契约（与后端 native 索引表顺序一致）
+    std::unordered_set<std::string> seenNativeNames;
+    for (size_t fi = 0; fi < mod.functions.size(); ++fi) {
+        const auto& hf = mod.functions[fi];
+        if (hf.isBuiltin || !hf.isNative || hf.isImported) {
+            continue;
+        }
+        if (!seenNativeNames.insert(hf.nativeName).second) {
+            continue;
+        }
+        HostNativeReq req;
+        req.name = hf.nativeName;
+        req.isVal = false;
+        req.paramTypeSigs.reserve(hf.params.size());
+        for (const auto& p : hf.params) {
+            req.paramTypeSigs.push_back(m_types.hostTypeSigOf(p.type));
+        }
+        req.retTypeSig = m_types.hostTypeSigOf(hf.returnType);
+        mod.nativeRequirements.push_back(std::move(req));
+    }
+    for (const auto& hg : mod.globals) {
+        if (!hg.isNative) {
+            continue;
+        }
+        if (!seenNativeNames.insert(hg.nativeName).second) {
+            continue;
+        }
+        HostNativeReq req;
+        req.name = hg.nativeName;
+        req.isVal = true;
+        req.retTypeSig = m_types.hostTypeSigOf(hg.type);
+        mod.nativeRequirements.push_back(std::move(req));
     }
 }
 
@@ -2339,6 +3212,525 @@ std::unique_ptr<HirExpr> TypeChecker::buildCompactArrayFromElems(TypeId elemType
 
 std::unique_ptr<HirExpr> TypeChecker::buildVarargListExpr(TypeId elemType, const std::vector<AstCallArgView>& varargViews, const SourceLoc& callLoc) {
     return buildCompactArrayFromElems(elemType, varargViews, false, callLoc);
+}
+
+namespace {
+
+bool splitTopLevelLogicalArgs(std::string_view inner, std::vector<std::string>& out, bool allowTrailingEmpty) {
+    out.clear();
+    if (inner.empty()) {
+        return true;
+    }
+    int angleDepth = 0;
+    int parenDepth = 0;
+    size_t start = 0;
+    for (size_t i = 0; i < inner.size(); ++i) {
+        char c = inner[i];
+        if (c == '<') {
+            ++angleDepth;
+        } else if (c == '>') {
+            if (i > 0 && inner[i - 1] == '-') {
+                continue;
+            }
+            --angleDepth;
+            if (angleDepth < 0) {
+                return false;
+            }
+        } else if (c == '(') {
+            ++parenDepth;
+        } else if (c == ')') {
+            --parenDepth;
+            if (parenDepth < 0) {
+                return false;
+            }
+        } else if (c == ',' && angleDepth == 0 && parenDepth == 0) {
+            out.emplace_back(inner.substr(start, i - start));
+            start = i + 1;
+        }
+    }
+    if (angleDepth != 0 || parenDepth != 0) {
+        return false;
+    }
+    if (start < inner.size()) {
+        out.emplace_back(inner.substr(start));
+    } else if (!allowTrailingEmpty) {
+        return false;
+    }
+    return true;
+}
+
+} // namespace
+
+TypeId TypeChecker::resolveLogicalTypeSignature(const std::string& sig, const std::string& preferFile) {
+    if (sig.empty() || sig == "<invalid>" || sig.starts_with("local:") || sig.starts_with("#")) {
+        return INVALID_TYPE_ID;
+    }
+    auto verifyRoundTrip = [&](TypeId tid) -> TypeId {
+        if (!m_types.isValid(tid)) {
+            return INVALID_TYPE_ID;
+        }
+        return (logicalSignature(tid) == sig) ? tid : INVALID_TYPE_ID;
+    };
+
+    if (sig.back() == '?') {
+        TypeId base = resolveLogicalTypeSignature(sig.substr(0, sig.size() - 1), preferFile);
+        if (!m_types.isValid(base)) {
+            return INVALID_TYPE_ID;
+        }
+        TypeId res = (base == m_types.nothingType()) ? m_types.nullableNothingType() : m_types.internNullable(base);
+        return verifyRoundTrip(res);
+    }
+
+    if (sig.starts_with("(") || sig.starts_with("receiver(")) {
+        bool isRecv = sig.starts_with("receiver(");
+        size_t openPos = isRecv ? 8u : 0u;
+        int parenDepth = 0;
+        int angleDepth = 0;
+        size_t closePos = std::string::npos;
+        for (size_t i = openPos; i < sig.size(); ++i) {
+            char c = sig[i];
+            if (c == '(') {
+                ++parenDepth;
+            } else if (c == ')') {
+                --parenDepth;
+                if (parenDepth == 0 && angleDepth == 0) {
+                    closePos = i;
+                    break;
+                }
+            } else if (c == '<') {
+                ++angleDepth;
+            } else if (c == '>' && !(i > 0 && sig[i - 1] == '-')) {
+                --angleDepth;
+            }
+        }
+        if (closePos == std::string::npos || closePos + 3u > sig.size() || sig.compare(closePos + 1u, 2u, "->") != 0) {
+            return INVALID_TYPE_ID;
+        }
+        std::vector<std::string> paramStrs;
+        std::string_view paramsView(sig.data() + openPos + 1u, closePos - openPos - 1u);
+        if (!paramsView.empty() && !splitTopLevelLogicalArgs(paramsView, paramStrs, false)) {
+            return INVALID_TYPE_ID;
+        }
+        std::vector<TypeId> paramTids;
+        paramTids.reserve(paramStrs.size());
+        for (const auto& ps : paramStrs) {
+            TypeId pt = resolveLogicalTypeSignature(ps, preferFile);
+            if (!m_types.isValid(pt)) {
+                return INVALID_TYPE_ID;
+            }
+            paramTids.push_back(pt);
+        }
+        TypeId retTid = resolveLogicalTypeSignature(sig.substr(closePos + 3u), preferFile);
+        if (!m_types.isValid(retTid)) {
+            return INVALID_TYPE_ID;
+        }
+        return verifyRoundTrip(m_types.internFunction(paramTids, retTid, isRecv));
+    }
+
+    if (sig.starts_with("InlineArray<") && sig.back() == '>') {
+        std::vector<std::string> parts;
+        if (!splitTopLevelLogicalArgs(std::string_view(sig.data() + 12u, sig.size() - 13u), parts, false) || parts.size() != 2u) {
+            return INVALID_TYPE_ID;
+        }
+        TypeId elemTid = resolveLogicalTypeSignature(parts[0], preferFile);
+        if (!m_types.isValid(elemTid)) {
+            return INVALID_TYPE_ID;
+        }
+        uint32_t arrLen = 0;
+        try {
+            unsigned long parsed = std::stoul(parts[1]);
+            arrLen = static_cast<uint32_t>(parsed);
+        } catch (...) {
+            return INVALID_TYPE_ID;
+        }
+        return verifyRoundTrip(m_types.internArray(elemTid, arrLen));
+    }
+    if (sig.starts_with("Range<") && sig.back() == '>') {
+        TypeId elemTid = resolveLogicalTypeSignature(sig.substr(6u, sig.size() - 7u), preferFile);
+        return m_types.isValid(elemTid) ? verifyRoundTrip(m_types.internRange(elemTid)) : INVALID_TYPE_ID;
+    }
+    if (sig.starts_with("RawArray<") && sig.back() == '>') {
+        TypeId elemTid = resolveLogicalTypeSignature(sig.substr(9u, sig.size() - 10u), preferFile);
+        return m_types.isValid(elemTid) ? verifyRoundTrip(m_types.internRawArray(elemTid)) : INVALID_TYPE_ID;
+    }
+    if (sig.starts_with("Array<") && sig.back() == '>') {
+        std::vector<std::string> parts;
+        if (!splitTopLevelLogicalArgs(std::string_view(sig.data() + 6u, sig.size() - 7u), parts, true) || parts.size() != 1u) {
+            return INVALID_TYPE_ID;
+        }
+        TypeId elemTid = resolveLogicalTypeSignature(parts[0], preferFile);
+        if (!m_types.isValid(elemTid)) {
+            return INVALID_TYPE_ID;
+        }
+        auto arrIt = m_genericTypes.find("Array");
+        if (arrIt != m_genericTypes.end()) {
+            for (const auto& gt : arrIt->second) {
+                if (gt.ownerModule == "std" && gt.astDecl != nullptr) {
+                    return verifyRoundTrip(instantiateGenericType(gt.name, {elemTid}, gt.astDecl->loc, gt.sourceFile));
+                }
+            }
+        }
+        return INVALID_TYPE_ID;
+    }
+
+    size_t firstAngle = sig.find('<');
+    size_t dcolon = sig.find("::");
+    if (dcolon != std::string::npos && (firstAngle == std::string::npos || dcolon < firstAngle)) {
+        std::string modName = sig.substr(0, dcolon);
+        std::string rest = sig.substr(dcolon + 2u);
+        size_t lt = rest.find('<');
+        if (lt != std::string::npos) {
+            if (rest.back() != '>') {
+                return INVALID_TYPE_ID;
+            }
+            std::string nsAndPath = rest.substr(0, lt);
+            std::vector<std::string> argStrs;
+            if (!splitTopLevelLogicalArgs(std::string_view(rest.data() + lt + 1u, rest.size() - lt - 2u), argStrs, true) || argStrs.empty()) {
+                return INVALID_TYPE_ID;
+            }
+            std::vector<TypeId> argTids;
+            argTids.reserve(argStrs.size());
+            for (const auto& as : argStrs) {
+                TypeId at = resolveLogicalTypeSignature(as, preferFile);
+                if (!m_types.isValid(at)) {
+                    return INVALID_TYPE_ID;
+                }
+                argTids.push_back(at);
+            }
+            const GenericTypeTemplate* matchedGt = nullptr;
+            const GenericTypeTemplate* preferredGt = nullptr;
+            size_t matchCount = 0;
+            size_t preferredCount = 0;
+            for (const auto& [gname, glist] : m_genericTypes) {
+                (void)gname;
+                for (const auto& gt : glist) {
+                    if (gt.ownerModule != modName || gt.astDecl == nullptr) {
+                        continue;
+                    }
+                    std::string effNs = gt.ownerNamespace.empty() ? gt.ownerModule : gt.ownerNamespace;
+                    if (effNs + "." + gt.name == nsAndPath) {
+                        matchedGt = &gt;
+                        ++matchCount;
+                        if (!preferFile.empty() && gt.sourceFile == preferFile) {
+                            preferredGt = &gt;
+                            ++preferredCount;
+                        }
+                    }
+                }
+            }
+            if (matchCount > 1) {
+                if (preferredCount == 1) {
+                    matchedGt = preferredGt;
+                } else {
+                    return INVALID_TYPE_ID;
+                }
+            }
+            if (matchedGt == nullptr || matchedGt->astDecl->typeParams.size() != argTids.size()) {
+                return INVALID_TYPE_ID;
+            }
+            TypeId tid = instantiateGenericType(matchedGt->name, argTids, matchedGt->astDecl->loc, matchedGt->sourceFile);
+            return verifyRoundTrip(tid);
+        }
+
+        TypeId matchedTid = INVALID_TYPE_ID;
+        TypeId preferredTid = INVALID_TYPE_ID;
+        size_t matchCount = 0;
+        size_t preferredCount = 0;
+        auto tryMatchNominal = [&](TypeId tid, const std::string& ownerMod, const std::string& srcFile) {
+            TypeId canon = m_types.canonicalOf(tid);
+            const TypeInfo& ti = m_types.get(canon);
+            if (!ti.genericBaseName.empty() || ti.isLocal || ti.isAnonymous || ownerMod != modName) {
+                return;
+            }
+            std::string stripped = ti.mangleName.substr(0, ti.mangleName.find("$f"));
+            if (stripped == rest) {
+                if (!m_types.isValid(matchedTid) || matchedTid != canon) {
+                    matchedTid = canon;
+                    ++matchCount;
+                }
+                if (!preferFile.empty() && srcFile == preferFile && (!m_types.isValid(preferredTid) || preferredTid != canon)) {
+                    preferredTid = canon;
+                    ++preferredCount;
+                }
+            }
+        };
+        for (const auto& [tid, sm] : m_structs) {
+            tryMatchNominal(tid, sm.ownerModule, sm.sourceFile);
+        }
+        for (const auto& [tid, im] : m_interfaces) {
+            tryMatchNominal(tid, im.ownerModule, im.sourceFile);
+        }
+        if (matchCount > 1) {
+            if (preferredCount == 1) {
+                matchedTid = preferredTid;
+            } else {
+                return INVALID_TYPE_ID;
+            }
+        }
+        return verifyRoundTrip(matchedTid);
+    }
+
+    if (auto annIt = m_typeByName.find(sig); annIt != m_typeByName.end() && m_annotationClasses.contains(annIt->second)) {
+        return verifyRoundTrip(annIt->second);
+    }
+
+    TypeId builtin = m_types.lookupBuiltin(sig);
+    if (!m_types.isValid(builtin)) {
+        if (sig == "AnyRef") {
+            builtin = m_types.anyRefType();
+        } else if (sig == "NativeHandle") {
+            builtin = m_types.nativeHandleType();
+        } else if (sig == "Nothing") {
+            builtin = m_types.nothingType();
+        } else if (sig == "Unit") {
+            builtin = m_types.unitType();
+        } else if (sig == "TypeWitness") {
+            builtin = m_types.typeWitnessType();
+        }
+    }
+    return verifyRoundTrip(builtin);
+}
+
+void TypeChecker::runSharedGenericVerifyProbes(HirModule& mod) {
+    std::unordered_set<std::string> probedModules;
+    for (const auto& p : m_sharedVerifyProbes) {
+        probedModules.insert(p.moduleName);
+    }
+
+    // 预先物化被探测依赖模块的可共享泛型宿主类型，确保其上的泛型成员方法模板已登记到 m_structs
+    std::vector<std::pair<std::string, std::string>> depSharedOwners;
+    for (const auto& [gname, glist] : m_genericTypes) {
+        (void)gname;
+        for (const auto& gt : glist) {
+            if (gt.isDep && probedModules.contains(gt.ownerModule) && canPreMaterializeSharedGeneric(gt)) {
+                depSharedOwners.emplace_back(gt.name, gt.sourceFile);
+            }
+        }
+    }
+    for (const auto& [bn, srcFile] : depSharedOwners) {
+        const auto* gt = lookupGenericTypeTemplate(bn, srcFile);
+        if (gt == nullptr || gt->astDecl == nullptr) {
+            continue;
+        }
+        std::vector<TypeId> sharedArgs;
+        sharedArgs.reserve(gt->astDecl->typeParams.size());
+        for (const auto& tp : gt->astDecl->typeParams) {
+            sharedArgs.push_back(resolveSharedRefTypeParamBinding(tp.name, gt->astDecl->typeParams, gt->astDecl->whereConstraints, gt->sourceFile));
+        }
+        m_preMaterializingSharedType = true;
+        (void)instantiateGenericType(bn, sharedArgs, gt->astDecl->loc, gt->sourceFile);
+        m_preMaterializingSharedType = false;
+    }
+    drainPendingGenericInstantiations(mod);
+
+    auto makePanicPlaceholder = [&](const SourceLoc& loc) {
+        auto msg = std::make_unique<HirExpr>();
+        msg->kind = HirExpr::Kind::StringLit;
+        msg->loc = loc;
+        msg->type = m_types.stringType();
+        msg->stringValue = "probe";
+
+        auto p = std::make_unique<HirExpr>();
+        p->kind = HirExpr::Kind::Panic;
+        p->loc = loc;
+        p->type = m_types.nothingType();
+        p->operand = std::move(msg);
+        return p;
+    };
+
+    for (size_t pi = 0; pi < m_sharedVerifyProbes.size(); ++pi) {
+        const auto& probe = m_sharedVerifyProbes[pi];
+        SourceLoc probeLoc{1, 1, 0, 0};
+
+        std::vector<TypeId> rawArgs;
+        rawArgs.reserve(probe.logicalTypeArgs.size());
+        bool argsOk = true;
+        for (const auto& argSig : probe.logicalTypeArgs) {
+            TypeId tid = resolveLogicalTypeSignature(argSig);
+            if (!m_types.isValid(tid)) {
+                diagError(m_sourceFile, probeLoc, "cannot resolve logical type argument '" + argSig + "' for shared generic '" + probe.templateKey + "'");
+                argsOk = false;
+                break;
+            }
+            rawArgs.push_back(tid);
+        }
+        drainPendingGenericInstantiations(mod);
+        if (!argsOk) {
+            continue;
+        }
+
+        if (probe.isTypeTemplate) {
+            const GenericTypeTemplate* matchedGt = nullptr;
+            for (const auto& [gname, glist] : m_genericTypes) {
+                (void)gname;
+                for (const auto& gt : glist) {
+                    if (gt.ownerModule == probe.moduleName && gt.sourceFile == probe.targetFile && gt.astDecl != nullptr && gt.astDecl->loc.offset == probe.targetOffset && gt.name == probe.targetName) {
+                        matchedGt = &gt;
+                        break;
+                    }
+                }
+                if (matchedGt != nullptr) {
+                    break;
+                }
+            }
+            if (matchedGt == nullptr || matchedGt->astDecl->typeParams.size() != rawArgs.size()) {
+                diagError(m_sourceFile, probeLoc, "missing or arity-changed generic type template '" + probe.templateKey + "'");
+                continue;
+            }
+            std::string savedFile = m_currentFile;
+            m_currentFile = m_sourceFile;
+            TypeId instTid = instantiateGenericType(matchedGt->name, rawArgs, matchedGt->astDecl->loc, matchedGt->sourceFile);
+            drainPendingGenericInstantiations(mod);
+            m_currentFile = savedFile;
+            if (!m_types.isValid(instTid)) {
+                diagError(m_sourceFile, probeLoc, "failed to instantiate generic type template '" + probe.templateKey + "'");
+                continue;
+            }
+
+            uint32_t fnId = static_cast<uint32_t>(m_funcSigs.size());
+            FuncSig sig;
+            sig.id = fnId;
+            sig.name = "__ykdev_probe_type_" + std::to_string(pi);
+            sig.sourceFile = m_sourceFile;
+            sig.visibility = AstVisibility::Private;
+            sig.paramNames = {"p"};
+            sig.paramTypes = {instTid};
+            sig.paramDefaults = {nullptr};
+            sig.returnType = m_types.unitType();
+            sig.returnTypeKnown = true;
+            sig.ownerModule = m_moduleName;
+            sig.ownerNamespace = m_moduleName;
+            m_funcSigs.push_back(std::move(sig));
+            m_funcChecked.push_back(true);
+
+            HirFunction hf;
+            hf.id = fnId;
+            hf.loc = probeLoc;
+            hf.sourceFile = m_sourceFile;
+            hf.ownerNamespace = m_moduleName;
+            hf.name = "__ykdev_probe_type_" + std::to_string(pi);
+            hf.params.push_back(HirParam{0u, probeLoc, "p", instTid});
+            hf.returnType = m_types.unitType();
+            hf.localCount = 1u;
+            hf.isExprBody = true;
+            auto unitExpr = std::make_unique<HirExpr>();
+            unitExpr->kind = HirExpr::Kind::UnitLit;
+            unitExpr->loc = probeLoc;
+            unitExpr->type = m_types.unitType();
+            hf.body = std::move(unitExpr);
+            mod.functions.push_back(std::move(hf));
+            continue;
+        }
+
+        size_t hashPos = probe.templateKey.rfind('#');
+        std::string expectedKeyPrefix = (hashPos == std::string::npos) ? probe.templateKey : probe.templateKey.substr(0, hashPos);
+        const GenericFuncTemplate* matchedGf = nullptr;
+        auto tryMatchGroup = [&](const std::unordered_map<std::string, std::vector<GenericFuncTemplate>>& groups, TypeId ownerTid) {
+            for (const auto& [fname, flist] : groups) {
+                (void)fname;
+                for (const auto& gf : flist) {
+                    if (gf.ownerModule != probe.moduleName || gf.sourceFile != probe.targetFile || gf.astDecl == nullptr || gf.astDecl->loc.offset != probe.targetOffset) {
+                        continue;
+                    }
+                    std::string ns = gf.ownerNamespace.empty() ? gf.ownerModule : gf.ownerNamespace;
+                    std::string ownerPrefix;
+                    if (m_types.isValid(ownerTid)) {
+                        ownerPrefix = m_types.get(m_types.canonicalOf(ownerTid)).mangleName + ".";
+                    }
+                    if ("gfunc:" + ns + "::" + ownerPrefix + gf.astDecl->name == expectedKeyPrefix) {
+                        matchedGf = &gf;
+                        return;
+                    }
+                }
+            }
+        };
+        tryMatchGroup(m_genericFuncs, INVALID_TYPE_ID);
+        if (matchedGf == nullptr) {
+            tryMatchGroup(m_genericExtFuncs, INVALID_TYPE_ID);
+        }
+        if (matchedGf == nullptr) {
+            for (const auto& [tid, sm] : m_structs) {
+                if (sm.ownerModule == probe.moduleName) {
+                    tryMatchGroup(sm.genericMethods, tid);
+                    if (matchedGf != nullptr) {
+                        break;
+                    }
+                }
+            }
+        }
+        if (matchedGf == nullptr || matchedGf->astDecl->typeParams.size() != rawArgs.size()) {
+            diagError(m_sourceFile, probeLoc, "missing or arity-changed generic function template '" + probe.templateKey + "'");
+            continue;
+        }
+
+        std::string savedFile = m_currentFile;
+        m_currentFile = m_sourceFile;
+        bool usedSharing = false;
+        TypeId logicalRet = INVALID_TYPE_ID;
+        std::vector<TypeId> logicalParams;
+        uint32_t calleeFid = instantiateGenericFunc(*matchedGf, 0u, rawArgs, matchedGf->astDecl->loc, usedSharing, logicalRet, logicalParams);
+        drainPendingGenericInstantiations(mod);
+        m_currentFile = savedFile;
+        if (calleeFid == INVALID_LIR_ID || calleeFid >= mod.functions.size()) {
+            diagError(m_sourceFile, probeLoc, "failed to instantiate generic function template '" + probe.templateKey + "'");
+            continue;
+        }
+
+        const auto& calleeFn = mod.functions[calleeFid];
+        auto callExpr = std::make_unique<HirExpr>();
+        callExpr->kind = HirExpr::Kind::Call;
+        callExpr->loc = probeLoc;
+        callExpr->symbolId = calleeFid;
+        callExpr->type = calleeFn.returnType;
+        for (size_t ai = 0; ai < calleeFn.params.size(); ++ai) {
+            callExpr->callArgs.push_back(HirCallArgInit{static_cast<uint32_t>(ai), makePanicPlaceholder(probeLoc)});
+        }
+        auto gc = std::make_shared<HirGenericCall>();
+        gc->arguments = rawArgs;
+        gc->parameters = (logicalParams.size() == calleeFn.params.size()) ? logicalParams : std::vector<TypeId>{};
+        if (gc->parameters.empty()) {
+            for (const auto& cp : calleeFn.params) {
+                gc->parameters.push_back(cp.type);
+            }
+        }
+        gc->argBindings.resize(rawArgs.size());
+        callExpr->genericCall = std::move(gc);
+
+        auto stmt = std::make_unique<HirStmt>();
+        stmt->kind = HirStmt::Kind::Expr;
+        stmt->loc = probeLoc;
+        stmt->expr = std::move(callExpr);
+
+        auto blk = std::make_unique<HirExpr>();
+        blk->kind = HirExpr::Kind::Block;
+        blk->loc = probeLoc;
+        blk->type = m_types.unitType();
+        blk->stmts.push_back(std::move(stmt));
+
+        uint32_t fnId = static_cast<uint32_t>(m_funcSigs.size());
+        FuncSig sig;
+        sig.id = fnId;
+        sig.name = "__ykdev_probe_fn_" + std::to_string(pi);
+        sig.sourceFile = m_sourceFile;
+        sig.visibility = AstVisibility::Private;
+        sig.returnType = m_types.unitType();
+        sig.returnTypeKnown = true;
+        sig.ownerModule = m_moduleName;
+        sig.ownerNamespace = m_moduleName;
+        m_funcSigs.push_back(std::move(sig));
+        m_funcChecked.push_back(true);
+
+        HirFunction hf;
+        hf.id = fnId;
+        hf.loc = probeLoc;
+        hf.sourceFile = m_sourceFile;
+        hf.ownerNamespace = m_moduleName;
+        hf.name = "__ykdev_probe_fn_" + std::to_string(pi);
+        hf.returnType = m_types.unitType();
+        hf.localCount = 0u;
+        hf.body = std::move(blk);
+        mod.functions.push_back(std::move(hf));
+    }
 }
 
 } // namespace yk

@@ -86,6 +86,10 @@ enum class LirOp : uint8_t {
     CallImport,
     IsInstance,
     CastRef,
+    MakeWitness,
+    DeriveWitnessNullable,
+    IsInstanceWitness,
+    CastRefWitness,
     NullableGetHas,
     NullableGetVal,
     NullableSetVal,
@@ -110,7 +114,11 @@ enum class LirOp : uint8_t {
     HeapOffRawElem,
     HeapOffGet,
     HeapOffSet,
-    HeapOffZero
+    HeapOffZero,
+    GlobalBeginInit,
+    GlobalFinishInit,
+    CallbackAlloc,
+    GlobalIsReady
 };
 
 struct LirInst {
@@ -168,6 +176,22 @@ struct LirGlobal {
     TypeId type = INVALID_TYPE_ID;
     uint32_t explicitAlign = 0;
     std::string name;
+    bool isVal = true;
+    bool isLateinit = false;
+    bool isNative = false;
+    bool isPrivate = false;
+    std::string nativeName;
+    std::string migPrimaryKey;
+    std::string migFallbackKey;
+    std::string migTypeKey;
+    uint64_t migLayoutHash = 0;
+};
+
+struct LirTypeMigrationMeta {
+    uint8_t migKind = 0;
+    std::string primaryKey;
+    std::string fallbackKey;
+    uint64_t layoutHash = 0;
 };
 
 struct LirFunction {
@@ -198,6 +222,13 @@ struct LirFunction {
     uint64_t sigHash = 0;
     uint32_t importIndex = INVALID_LIR_ID;
     uint32_t declLine = 1;
+    uint8_t migClosureKind = 0;
+    std::string migPrimaryKey;
+    std::string migFallbackKey;
+    uint64_t migCallSigHash = 0;
+    uint64_t migVSlotSigHash = 0;
+    TypeId migClosureEnvType = INVALID_TYPE_ID;
+    uint64_t migClosureEnvLayoutHash = 0;
 };
 
 struct LirImportFunc {
@@ -219,6 +250,8 @@ struct LirSingleton {
     TypeId type = INVALID_TYPE_ID;
     std::string name;
     uint32_t initFuncId = INVALID_LIR_ID;
+    std::string migPrimaryKey;
+    std::string migFallbackKey;
 };
 
 struct LirModule {
@@ -234,6 +267,10 @@ struct LirModule {
     std::vector<LirContractEntry> importedTypeContracts;
     std::vector<LirContractEntry> exportedBodyContracts;
     std::vector<LirContractEntry> importedBodyContracts;
+    std::vector<HostTypeContract> hostTypeContracts;
+    std::vector<HostValueArrayDesc> valueArrayDescs;
+    std::vector<HostNativeReq> nativeRequirements;
+    std::vector<LirTypeMigrationMeta> typeMigrationMetas;
     int32_t initFuncIndex = -1;
     int32_t mainFuncIndex = -1;
 };

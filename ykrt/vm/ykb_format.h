@@ -15,8 +15,30 @@ extern "C" {
 #define YK_YKB_MAGIC_2 0x07u
 #define YK_YKB_MAGIC_3 0x21u
 
-#define YK_YKB_FORMAT_MAJOR 0u
-#define YK_YKB_FORMAT_MINOR 16u
+#define YK_YKB_FORMAT_MAJOR YK_BYTECODE_MAJOR_VERSION
+#define YK_YKB_FORMAT_MINOR 4u
+
+typedef enum YkYkbTypeMigKind {
+    YK_YKB_TMIG_STRUCTURAL = 0,
+    YK_YKB_TMIG_NOMINAL = 1,
+    YK_YKB_TMIG_VAR_BOX = 2,
+    YK_YKB_TMIG_SAM_WRAPPER = 3,
+    YK_YKB_TMIG_ANON_OBJECT = 4,
+    YK_YKB_TMIG_CLOSURE_ENV = 5,
+    YK_YKB_TMIG_LOCAL_NOMINAL = 6
+} YkYkbTypeMigKind;
+
+typedef enum YkYkbFuncMigKind {
+    YK_YKB_FN_NORMAL = 0,
+    YK_YKB_FN_FREF_ADAPTER = 1,
+    YK_YKB_FN_LAMBDA = 2,
+    YK_YKB_FN_LOCAL = 3
+} YkYkbFuncMigKind;
+
+#define YK_YKB_GFLAG_IS_VAL (1u << 0)
+#define YK_YKB_GFLAG_IS_LATEINIT (1u << 1)
+#define YK_YKB_GFLAG_IS_NATIVE_VAL (1u << 2)
+#define YK_YKB_GFLAG_IS_PRIVATE (1u << 3)
 
 typedef enum YkVmExtParamMode {
     YK_EXT_PARAM_VALUE = 0,
@@ -149,7 +171,15 @@ typedef enum YkOpcode {
     YK_OP_HEAP_OFF_ZERO,
     YK_OP_CALL_IMPORT,
     YK_OP_FLOAT_TO_BITS,
-    YK_OP_FLOAT_FROM_BITS
+    YK_OP_FLOAT_FROM_BITS,
+    YK_OP_MAKE_WITNESS,
+    YK_OP_DERIVE_WITNESS_NULLABLE,
+    YK_OP_IS_INSTANCE_WITNESS,
+    YK_OP_CAST_REF_WITNESS,
+    YK_OP_GLOBAL_BEGIN_INIT,
+    YK_OP_GLOBAL_FINISH_INIT,
+    YK_OP_CALLBACK_ALLOC,
+    YK_OP_GLOBAL_IS_READY
 } YkOpcode;
 
 static inline uint64_t yk_encode_insn_abc(uint8_t op, uint8_t subop, uint16_t a, uint16_t b, uint16_t c) {
