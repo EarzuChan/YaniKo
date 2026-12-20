@@ -322,7 +322,8 @@ public fun runAll(): Int {
         YK_ASSERT_EQ(yk_space_load_module(sp, baseV1Bc.data(), baseV1Bc.size(), nullptr, 0u), YK_OK);
         YK_ASSERT_EQ(yk_space_load_module(sp, userBc.data(), userBc.size(), nullptr, 0u), YK_OK);
         int32_t out = 0;
-        YK_ASSERT_EQ(yk_space_call(sp, "user", "runAll", nullptr, &out), YK_OK);
+        const YkHostFuncSig runAllSig{0u, 0u, nullptr, "Int"};
+        YK_ASSERT_EQ(yk_space_call(sp, "user", "runAll", &runAllSig, nullptr, &out), YK_OK);
         YK_ASSERT_EQ(out, 20);
         yk_space_destroy(sp);
     }

@@ -348,8 +348,8 @@ bool compileC11ToYkn(const LlvmToolchain& tc, const fs::path& cFile, const fs::p
 
     std::wstring machineFlag = (tc.arch == TargetArch::Arm64) ? L"/MACHINE:ARM64" : L"/MACHINE:X64";
     std::wstring debugFlag = debugMode ? (L"/DEBUG /PDB:\"" + pdbFile.wstring() + L"\" ") : L"";
-    std::wstring linkCmd = L"\"" + tc.lldLinkExe.wstring() + L"\" /nologo /DLL /NOENTRY /NODEFAULTLIB /INCREMENTAL:NO " + machineFlag + L" " + debugFlag + L"/IMPLIB:\"" + tmpImplib.wstring() + L"\" /OUT:\"" + yknFile.wstring() + L"\" \"" +
-                           objFile.wstring() + L"\" \"" + imageSupportObj.wstring() + L"\"";
+    std::wstring linkCmd = L"\"" + tc.lldLinkExe.wstring() + L"\" /nologo /DLL /NOENTRY /NODEFAULTLIB /INCREMENTAL:NO /INCLUDE:ykc_image_meta " + machineFlag + L" " + debugFlag + L"/IMPLIB:\"" + tmpImplib.wstring() + L"\" /OUT:\"" +
+                           yknFile.wstring() + L"\" \"" + objFile.wstring() + L"\" \"" + imageSupportObj.wstring() + L"\"";
     ExecResult linkRes = spawnCaptured(linkCmd, false);
 
     fs::remove(objFile, ec);

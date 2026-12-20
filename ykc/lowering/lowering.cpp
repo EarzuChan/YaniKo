@@ -4940,6 +4940,9 @@ uint32_t Lowering::lowerClosureCreateExpr(const HirExpr& expr) {
         }
     }
     uint32_t cloFuncId = lowerLiftedFunc(*expr.closureFunc);
+    if (cloFuncId >= m_numBaseLirFuncs && (cloFuncId - m_numBaseLirFuncs) < m_liftedFuncs.size()) {
+        m_liftedFuncs[cloFuncId - m_numBaseLirFuncs].closureTypeSig = m_hir->types.hostTypeSigOf(m_hir->types.unwrapNullable(expr.type));
+    }
     uint32_t dst = newTemp(expr.type, "");
     LirInst clo{LirOp::ClosureNew, expr.loc, expr.type, INVALID_TYPE_ID, dst, envLocal};
     clo.targetId = cloFuncId;
@@ -5504,6 +5507,7 @@ LirModule Lowering::lower(const HirModule& hir) {
         lf.isStructMethod = hf.isStructMethod || hf.isClassMethod;
         lf.isCtor = (hf.name.find(".<") != std::string::npos);
         lf.isClosureEntry = hf.isClosureEntry;
+        lf.isTestEntry = hf.isTestEntry;
         lf.isExported = hf.isExported;
         lf.isImported = hf.isImported;
         lf.ownerNamespace = hf.ownerNamespace;
@@ -5659,6 +5663,7 @@ LirModule Lowering::lower(const HirModule& hir) {
     mod.hostTypeContracts = hir.hostTypeContracts;
     mod.valueArrayDescs = hir.valueArrayDescs;
     mod.nativeRequirements = hir.nativeRequirements;
+    mod.hostExportFuncs = hir.hostExportFuncs;
 
     // 按实际调用到的跨模块函数按需登记导入表，并将 LirOp::Call 统一改写为 LirOp::CallImport
     for (auto& fn : mod.functions) {
@@ -6366,6 +6371,9 @@ LirModule Lowering::lower(const HirModule& hir) {
             }
             ch = migFnvStr(typeFallbackKey(fn.returnType), ch);
             ch = migFnvU64(computeMigLayoutHash(computeMigLayoutHash, fn.returnType), ch);
+            if (!fn.closureTypeSig.empty()) {
+                ch = migFnvStr(fn.closureTypeSig, ch);
+            }
             fn.migCallSigHash = (ch == 0ULL) ? 1ULL : ch;
 
             uint64_t vh = migFnvU64(fn.paramTypes.size() > 0u ? static_cast<uint64_t>(fn.paramTypes.size() - 1u) : 0ULL);

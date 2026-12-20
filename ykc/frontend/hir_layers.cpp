@@ -8,6 +8,7 @@ uint32_t LogicalBuilder::declareUnit(const std::string& name) {
     auto ast = std::make_unique<AstModule>();
     auto& d = ast->functions.emplace_back();
     d.name = name;
+    d.isTestEntry = true;
     d.sourceFile = "<generated:" + name + ">";
     d.body = std::make_unique<AstExpr>();
     d.body->kind = AstExpr::Kind::Block;
@@ -339,7 +340,7 @@ void materializeLayers(const LogicalProgram& program, HirModule& mod, Diagnostic
         if (fn.provider == INVALID_LIR_ID)
             continue;
         auto& src = program.functions.at(fn.provider);
-        if (src.instances.size() != 1 || src.provider != INVALID_LIR_ID || (!fn.owner && fn.declaration->name == "main")) {
+        if (src.instances.size() != 1 || src.provider != INVALID_LIR_ID || (!fn.owner && (fn.declaration->name == "main" || fn.declaration->isTestEntry))) {
             diag.error(fn.file, fn.declaration->loc, "invalid context provider, entry point or inconsistent dispatch slot for '" + fn.declaration->name + "'");
             return;
         }

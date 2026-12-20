@@ -263,7 +263,7 @@ static int verify_pure_c11_host_ops(YkSpace* space) {
     g_pure_tex_releases = 0;
     int32_t tex_id = 7;
     int32_t used_val = 0;
-    if (yk_space_call(space, "pure_aot_mod", "usePureTextureOnce", &tex_id, &used_val) != YK_OK || used_val != 70 || g_pure_tex_releases != 1) {
+    if (YK_CALL_FUNC(space, "pure_aot_mod", "usePureTextureOnce", YK_SIG_INT, &tex_id, &used_val, YK_SIG_INT) != YK_OK || used_val != 70 || g_pure_tex_releases != 1) {
         return 0;
     }
     yk_gc_collect(space);
@@ -272,7 +272,7 @@ static int verify_pure_c11_host_ops(YkSpace* space) {
     }
     int32_t dropped_val = 0;
     int32_t tex_id2 = 9;
-    if (yk_space_call(space, "pure_aot_mod", "dropUnclosedPureTexture", &tex_id2, &dropped_val) != YK_OK || dropped_val != 9) {
+    if (YK_CALL_FUNC(space, "pure_aot_mod", "dropUnclosedPureTexture", YK_SIG_INT, &tex_id2, &dropped_val, YK_SIG_INT) != YK_OK || dropped_val != 9) {
         return 0;
     }
     yk_gc_collect(space);
@@ -294,7 +294,7 @@ static int verify_pure_c11_host_ops(YkSpace* space) {
     }
     yk_root_add(space, byte_arr);
     int32_t byte_sum = 0;
-    if (yk_space_call(space, "pure_aot_mod", "sumAndMutateBytes", &byte_arr, &byte_sum) != YK_OK || byte_sum != 4100) {
+    if (YK_CALL_FUNC(space, "pure_aot_mod", "sumAndMutateBytes", YK_SIG_INT, &byte_arr, &byte_sum, YK_SIG_ARRAY(YK_SIG_UBYTE)) != YK_OK || byte_sum != 4100) {
         yk_root_remove(space, byte_arr);
         return 0;
     }
@@ -310,7 +310,7 @@ static int verify_pure_c11_host_ops(YkSpace* space) {
         return 0;
     }
     mut_ptr[3] = 99u;
-    if (yk_space_call(space, "pure_aot_mod", "sumAndMutateBytes", &byte_arr, &byte_sum) != YK_OK || byte_sum != (4000 + 15 + 20 + 30 + 99)) {
+    if (YK_CALL_FUNC(space, "pure_aot_mod", "sumAndMutateBytes", YK_SIG_INT, &byte_arr, &byte_sum, YK_SIG_ARRAY(YK_SIG_UBYTE)) != YK_OK || byte_sum != (4000 + 15 + 20 + 30 + 99)) {
         yk_root_remove(space, byte_arr);
         return 0;
     }
@@ -323,7 +323,7 @@ static int verify_pure_c11_host_ops(YkSpace* space) {
     }
     yk_root_add(space, vec_arr);
     int32_t vec_total = 0;
-    if (yk_space_call(space, "pure_aot_mod", "sumPureVecArray", &vec_arr, &vec_total) != YK_OK || vec_total != 210) {
+    if (YK_CALL_FUNC(space, "pure_aot_mod", "sumPureVecArray", YK_SIG_INT, &vec_arr, &vec_total, YK_SIG_ARRAY("pure_aot_mod.PureVec")) != YK_OK || vec_total != 210) {
         yk_root_remove(space, vec_arr);
         return 0;
     }
@@ -344,7 +344,7 @@ static int verify_pure_c11_host_ops(YkSpace* space) {
             int32_t score;
         } make_comp_args = {comp_tag, 19};
         uint8_t comp_buf[64] = {0};
-        if (yk_space_call(space, "pure_aot_mod", "makePureComposite", &make_comp_args, comp_buf) != YK_OK) {
+        if (YK_CALL_FUNC(space, "pure_aot_mod", "makePureComposite", "pure_aot_mod.PureComposite", &make_comp_args, comp_buf, YK_SIG_STRING, YK_SIG_INT) != YK_OK) {
             yk_root_remove(space, comp_tag);
             return 0;
         }
@@ -369,7 +369,7 @@ static int verify_pure_c11_host_ops(YkSpace* space) {
         memcpy(&eval_comp_args, yk_value_root_get(comp_root), sizeof(void*) * 2u);
         eval_comp_args.mode = PURE_MODE_ACCURATE;
         int32_t comp_res = 0;
-        YkStatus eval_st = yk_space_call(space, "pure_aot_mod", "evalPureComposite", &eval_comp_args, &comp_res);
+        YkStatus eval_st = YK_CALL_FUNC(space, "pure_aot_mod", "evalPureComposite", YK_SIG_INT, &eval_comp_args, &comp_res, "pure_aot_mod.PureComposite", "pure_aot_mod.PureMode");
         yk_value_root_destroy(comp_root);
         if (eval_st != YK_OK || comp_res != (4 * 100 + 20 * 10)) {
             return 0;
@@ -398,13 +398,13 @@ static int verify_pure_c11_host_ops(YkSpace* space) {
         int32_t base;
     } invoke_args = {host_clo, 5};
     int32_t invoke_res = 0;
-    if (yk_space_call(space, "pure_aot_mod", "invokeHostClosureTwice", &invoke_args, &invoke_res) != YK_OK || invoke_res != ((5 + 10) + (6 + 20))) {
+    if (YK_CALL_FUNC(space, "pure_aot_mod", "invokeHostClosureTwice", YK_SIG_INT, &invoke_args, &invoke_res, YK_SIG_FN(YK_SIG_INT, YK_SIG_INT), YK_SIG_INT) != YK_OK || invoke_res != ((5 + 10) + (6 + 20))) {
         yk_root_remove(space, host_clo);
         return 0;
     }
     int32_t direct_arg = 100;
     int32_t direct_ret = 0;
-    if (yk_closure_call(space, host_clo, &direct_arg, &direct_ret) != YK_OK || direct_ret != 130) {
+    if (YK_CLOSURE_CALL(space, host_clo, YK_SIG_INT, &direct_arg, &direct_ret, YK_SIG_INT) != YK_OK || direct_ret != 130) {
         yk_root_remove(space, host_clo);
         return 0;
     }
@@ -449,7 +449,7 @@ static int verify_pure_c11_host_ops(YkSpace* space) {
         int32_t x;
     } trig_args = {cycle_node, 3};
     int32_t trig_out = 0;
-    if (yk_space_call(space, "pure_aot_mod", "triggerCycleNode", &trig_args, &trig_out) != YK_OK || trig_out != (3 + 10 + 500)) {
+    if (YK_CALL_FUNC(space, "pure_aot_mod", "triggerCycleNode", YK_SIG_INT, &trig_args, &trig_out, "pure_aot_mod.PureCycleNode", YK_SIG_INT) != YK_OK || trig_out != (3 + 10 + 500)) {
         yk_root_remove(space, cycle_node);
         return 0;
     }
@@ -570,11 +570,22 @@ static int verify_two_spaces_isolation(int use_memory_bytes, const char* ykn_pat
 
     int32_t snap1 = 0;
     int32_t snap2 = 0;
-    if (yk_space_call(s1, "pure_aot_mod", "readBootSnapshot", NULL, &snap1) != YK_OK || yk_space_call(s2, "pure_aot_mod", "readBootSnapshot", NULL, &snap2) != YK_OK || snap1 != 108 || snap2 != 208) {
+    if (YK_CALL_FUNC0(s1, "pure_aot_mod", "readBootSnapshot", YK_SIG_INT, &snap1) != YK_OK || YK_CALL_FUNC0(s2, "pure_aot_mod", "readBootSnapshot", YK_SIG_INT, &snap2) != YK_OK || snap1 != 108 || snap2 != 208) {
         fprintf(stderr, "@Native val deferred construct isolation mismatch (%s): snap1=%d snap2=%d\n", use_memory_bytes ? "memory" : "file", snap1, snap2);
         yk_space_destroy(s1);
         yk_space_destroy(s2);
         return 0;
+    }
+    {
+        YkFuncHandle* fh = NULL;
+        int32_t fh_snap = 0;
+        if (YK_RESOLVE_FUNC0(s1, "pure_aot_mod", "readBootSnapshot", YK_SIG_INT, &fh) != YK_OK || fh == NULL || yk_func_handle_call(s1, fh, NULL, &fh_snap) != YK_OK || fh_snap != 108 ||
+            yk_func_handle_call(s2, fh, NULL, &fh_snap) != YK_ERR_INVALID_ARG || yk_func_handle_release(s2, fh) != YK_ERR_INVALID_ARG || yk_func_handle_release(s1, fh) != YK_OK) {
+            fprintf(stderr, "pure AOT YkFuncHandle lifecycle/cross-space check failed\n");
+            yk_space_destroy(s1);
+            yk_space_destroy(s2);
+            return 0;
+        }
     }
 
     if (!verify_pure_c11_host_ops(s1)) {

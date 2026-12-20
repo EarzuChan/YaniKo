@@ -491,6 +491,7 @@ struct HirFunction {
     bool isSingletonInit = false;
     bool isClosureEntry = false;
     bool isFunctionReference = false;
+    bool isTestEntry = false;
     bool isPrivate = false;
     bool isExported = false;
     bool isImported = false;
@@ -593,6 +594,7 @@ struct HirModule {
     std::vector<HostTypeContract> hostTypeContracts;
     std::vector<HostValueArrayDesc> valueArrayDescs;
     std::vector<HostNativeReq> nativeRequirements;
+    std::vector<HostExportFuncContract> hostExportFuncs;
     std::unordered_map<TypeId, TypeId> varBoxValueTypes;
     std::unordered_map<TypeId, TypeId> samWrapperIfaceTypes;
     std::unordered_map<TypeId, uint64_t> interfaceContractHashes;

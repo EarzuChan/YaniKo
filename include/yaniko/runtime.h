@@ -8,8 +8,8 @@
 extern "C" {
 #endif
 
-#define YK_RUNTIME_ABI_VERSION 16u
-#define YK_BYTECODE_MAJOR_VERSION 1u
+#define YK_RUNTIME_ABI_VERSION 20u
+#define YK_BYTECODE_MAJOR_VERSION 2u
 #define YK_YKLIB_FORMAT_VERSION 1u
 
 typedef enum YkStatus {
@@ -38,6 +38,7 @@ typedef struct YkClosure YkClosure;
 typedef struct YkNativeHandle YkNativeHandle;
 typedef struct YkArray YkArray;
 typedef struct YkValueRoot YkValueRoot;
+typedef struct YkFuncHandle YkFuncHandle;
 
 /* panic 钩子收到的源码级栈帧条目 */
 typedef struct YkStackFrameInfo {
@@ -51,19 +52,26 @@ typedef void (*YkNativeFn)(YkSpace* space, void* args, void* ret);
 typedef void (*YkFinalizerFn)(void* native_ptr);
 typedef void (*YkHostClosureFn)(YkSpace* space, void* user_data, const void* const* captured_refs, uint32_t captured_ref_count, void* args, void* ret);
 typedef void (*YkHostCleanupFn)(void* user_data);
+typedef void (*YkNativeExFn)(YkSpace* space, void* user_data, void* args, void* ret);
 
 /* 空间生命周期与配置 */
+/*
+ * 空间线程门禁：空间被固定到其他线程时，修改配置、绑定、提供项、外部能力与搜索目录、GC 根、复合值根、触发 GC、
+ * 分配对象、装载、替换、调用或销毁空间的入口一律返回 YK_ERR_DENIED，且不改写 last_error 与任何空间状态；
+ * 返回指针的分配或借用入口返回 NULL，yk_gc_step 返回 -1。其他线程正在该空间内执行时进入会终止进程。
+ * 同线程重入、解除固定后的空闲迁移与 NativeCallback 注册线程约束不变
+ */
 YkSpace* yk_space_create(void);
-void yk_space_destroy(YkSpace* space);
+YkStatus yk_space_destroy(YkSpace* space);
 const char* yk_space_last_error(const YkSpace* space);
-void yk_space_set_panic_hook(YkSpace* space, YkPanicHookFn hook, void* user_data);
+YkStatus yk_space_set_panic_hook(YkSpace* space, YkPanicHookFn hook, void* user_data);
 
 /* 设置与查询空间内 VM 最大调用帧深度（传 0 恢复默认值 16384） */
-void yk_space_set_vm_max_frames(YkSpace* space, uint32_t max_frames);
+YkStatus yk_space_set_vm_max_frames(YkSpace* space, uint32_t max_frames);
 uint32_t yk_space_get_vm_max_frames(const YkSpace* space);
 
 /* 空间级 @External 能力开关（新建空间默认禁用）与外部 DLL 搜索目录 */
-void yk_space_set_external_enabled(YkSpace* space, int enabled);
+YkStatus yk_space_set_external_enabled(YkSpace* space, int enabled);
 int yk_space_get_external_enabled(const YkSpace* space);
 YkStatus yk_space_add_external_search_dir(YkSpace* space, const char* dir_utf8);
 
@@ -193,6 +201,11 @@ static inline YkHostArg yk_host_arg_ref(const char* type_sig, void* obj) {
 YkStatus yk_space_register_std_natives(YkSpace* space);
 YkStatus yk_space_bind_type(YkSpace* space, const YkHostTypeSpec* spec);
 YkStatus yk_space_bind_native(YkSpace* space, const char* name, YkNativeFn fn, const YkHostFuncSig* sig);
+/* 带宿主载荷的原生函数：载荷按引用计数归属空间注册表与已绑定模块，注册失败立即调用 cleanup，重绑后旧载荷在最后一个已装载模块释放时清理 */
+YkStatus yk_space_bind_native_ex(YkSpace* space, const char* name, YkNativeExFn fn, void* user_data, YkHostCleanupFn cleanup, const YkHostFuncSig* sig);
+/* 空间级宿主上下文槽：按宿主自选键挂接上下文，替换或空间销毁时调用 cleanup；键通常取宿主内某静态对象地址 */
+YkStatus yk_space_set_host_context(YkSpace* space, const void* key, void* context, YkHostCleanupFn cleanup);
+void* yk_space_get_host_context(const YkSpace* space, const void* key);
 YkStatus yk_space_provide_val(YkSpace* space, const char* name, const char* type_sig, const void* value_ptr, size_t value_size);
 YkStatus yk_space_provide_ref(YkSpace* space, const char* name, const char* type_sig, void* obj);
 YkStatus yk_space_provide_construct(YkSpace* space, const char* name, const char* qualified_type_name, uint32_t arg_count, const YkHostArg* args);
@@ -223,8 +236,13 @@ YkStatus yk_space_load_module_file(YkSpace* space, const char* path_utf8, char* 
 YkStatus yk_space_hot_replace_modules(YkSpace* space, const YkBytecodePatch* patches, size_t patch_count);
 YkStatus yk_space_hot_replace_module(YkSpace* space, const uint8_t* data, size_t size);
 YkStatus yk_space_call_main(YkSpace* space, const char* module_name, int32_t* out_exit_code);
-YkStatus yk_space_call(YkSpace* space, const char* module_name, const char* func_name, void* args, void* ret);
-YkStatus yk_closure_call(YkSpace* space, YkClosure* closure, void* args, void* ret);
+YkStatus yk_space_call_test_entry(YkSpace* space, const char* module_name, const char* entry_symbol);
+YkStatus yk_space_resolve_func(YkSpace* space, const char* module_name, const char* func_name, const YkHostFuncSig* sig, YkFuncHandle** out_handle);
+YkStatus yk_func_handle_release(YkSpace* space, YkFuncHandle* handle);
+YkStatus yk_func_handle_call(YkSpace* space, YkFuncHandle* handle, void* args, void* ret);
+YkStatus yk_space_call(YkSpace* space, const char* module_name, const char* func_name, const YkHostFuncSig* sig, void* args, void* ret);
+YkStatus yk_space_unbind_call(YkSpace* space, const char* module_name, const char* func_name, const YkHostFuncSig* sig);
+YkStatus yk_closure_call(YkSpace* space, YkClosure* closure, const YkHostFuncSig* sig, void* args, void* ret);
 
 /* 合法宿主实例构造、公开属性读写与公开方法调用 */
 YkStatus yk_space_construct(YkSpace* space, const char* qualified_type_name, uint32_t param_count, const char* const* param_types, void* args, void* out_result);
@@ -244,12 +262,13 @@ typedef struct YkGcStats {
     size_t heap_blocks_bytes;
 } YkGcStats;
 
-void yk_root_add(YkSpace* space, void* obj);
-void yk_root_remove(YkSpace* space, void* obj);
-void yk_gc_collect(YkSpace* space);
+YkStatus yk_root_add(YkSpace* space, void* obj);
+YkStatus yk_root_remove(YkSpace* space, void* obj);
+YkStatus yk_gc_collect(YkSpace* space);
+/* 返回 1 表示执行了一轮收集，0 表示未达阈值，-1 表示当前线程无权访问该空间 */
 int yk_gc_step(YkSpace* space, size_t work_budget);
 void yk_gc_stats(const YkSpace* space, YkGcStats* out_stats);
-void yk_space_set_gc_stress(YkSpace* space, int enabled);
+YkStatus yk_space_set_gc_stress(YkSpace* space, int enabled);
 int yk_space_get_gc_stress(const YkSpace* space);
 
 /* 字符串对象只读视图与创建接口 */
@@ -275,7 +294,7 @@ void* yk_array_data_mut(YkSpace* space, YkArray* arr, const char* expected_elem_
 YkStatus yk_value_root_create(YkSpace* space, const char* type_sig, const void* initial_value, YkValueRoot** out_root);
 const void* yk_value_root_get(const YkValueRoot* root);
 YkStatus yk_value_root_set(YkValueRoot* root, const void* new_value);
-void yk_value_root_destroy(YkValueRoot* root);
+YkStatus yk_value_root_destroy(YkValueRoot* root);
 YkStatus yk_space_copy_value(YkSpace* src_space, YkSpace* dst_space, const char* type_sig, const void* src_val, void* dst_val);
 
 /* 宿主 C 函数包装为标准 YkClosure（零 std.ffi 蹦床占用，清扫后延迟清理捕获上下文） */

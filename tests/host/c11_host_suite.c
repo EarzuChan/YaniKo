@@ -81,6 +81,15 @@ static const char k_c11_dual_mod_src[] = "namespace c11_dual_mod\n"
                                          "@Native(\"c11.res_close\")\n"
                                          "fun nativeResClose(h: NativeHandle): Boolean\n"
                                          "\n"
+                                         "@Native(\"c11.forbidden_hit\")\n"
+                                         "fun nativeForbiddenHit(): Int\n"
+                                         "\n"
+                                         "@Native(\"c11.bad_ret_clo\")\n"
+                                         "fun nativeBadRetClo(): (Int) -> Int\n"
+                                         "\n"
+                                         "@Native(\"c11.init_cb\")\n"
+                                         "public val INIT_CB: (Int) -> Int\n"
+                                         "\n"
                                          "@Native(\"c11.default_vec\")\n"
                                          "public val DEFAULT_VEC: CVec2\n"
                                          "\n"
@@ -193,7 +202,25 @@ static const char k_c11_dual_mod_src[] = "namespace c11_dual_mod\n"
                                          "public fun fireWindowTick(w: CWindow, step: Int): Int {\n"
                                          "    val cb = w.onTick\n"
                                          "    return cb?.invoke(step) ?: -1\n"
-                                         "}\n";
+                                         "}\n"
+                                         "\n"
+                                         "public fun selectOrderA(v: Int): Int = 1\n"
+                                         "public fun selectOrderA(v: Float): Int = 2\n"
+                                         "\n"
+                                         "public fun selectOrderB(v: Float): Int = 2\n"
+                                         "public fun selectOrderB(v: Int): Int = 1\n"
+                                         "\n"
+                                         "public fun checkScriptSelect(): Int = selectOrderA(42.0f) * 10 + selectOrderB(42.0f)\n"
+                                         "\n"
+                                         "private fun privSecret(x: Int): Int = nativeForbiddenHit() + x\n"
+                                         "internal fun internalSecret(x: Int): Int = nativeForbiddenHit() + x\n"
+                                         "@PublishedApi\n"
+                                         "internal fun publishedInternalSecret(x: Int): Int = nativeForbiddenHit() + x\n"
+                                         "public fun retCheckOnly(x: Int): Int = nativeForbiddenHit() + x\n"
+                                         "\n"
+                                         "public fun invokeInitCb(x: Int): Int = INIT_CB(x)\n"
+                                         "public fun makeAdderClosure(base: Int): (Int) -> Int = { x: Int -> base + x }\n"
+                                         "public fun triggerBadNativeRetClo(): Int = nativeBadRetClo()(5)\n";
 
 static const char k_c11_peer_mod_src[] = "namespace c11_peer_mod\n"
                                          "\n"
@@ -252,6 +279,7 @@ typedef struct C11ClosureCtx {
 
 static int g_c11_init_runs = 0;
 static int g_c11_res_releases = 0;
+static int g_c11_forbidden_hits = 0;
 
 #define C11_CHECK(cond)                                                                                                                                                                                                                        \
     do {                                                                                                                                                                                                                                       \
@@ -400,6 +428,56 @@ static void c11_tick_closure_cleanup(void* user_data) {
     }
 }
 
+static void c11_native_forbidden_hit(YkSpace* space, void* args, void* ret) {
+    (void)space;
+    (void)args;
+    ++g_c11_forbidden_hits;
+    int32_t v = g_c11_forbidden_hits;
+    if (ret != NULL) {
+        memcpy(ret, &v, sizeof(v));
+    }
+}
+
+static void c11_plus7_i32_closure_fn(YkSpace* space, void* user_data, const void* const* captured_refs, uint32_t captured_ref_count, void* args, void* ret) {
+    (void)space;
+    (void)user_data;
+    (void)captured_refs;
+    (void)captured_ref_count;
+    int32_t x = 0;
+    if (args != NULL) {
+        memcpy(&x, args, sizeof(x));
+    }
+    int32_t out = x + 7;
+    if (ret != NULL) {
+        memcpy(ret, &out, sizeof(out));
+    }
+}
+
+static void c11_spoof_f32_closure_fn(YkSpace* space, void* user_data, const void* const* captured_refs, uint32_t captured_ref_count, void* args, void* ret) {
+    (void)space;
+    (void)user_data;
+    (void)captured_refs;
+    (void)captured_ref_count;
+    ++g_c11_forbidden_hits;
+    float x = 0.0f;
+    if (args != NULL) {
+        memcpy(&x, args, sizeof(x));
+    }
+    float out = x * 2.0f;
+    if (ret != NULL) {
+        memcpy(ret, &out, sizeof(out));
+    }
+}
+
+static void c11_native_bad_ret_clo(YkSpace* space, void* args, void* ret) {
+    (void)args;
+    YkClosure* spoofed = NULL;
+    (void)YK_HOST_CLOSURE(space, c11_spoof_f32_closure_fn, NULL, NULL, 0u, NULL, &spoofed, YK_SIG_FLOAT, YK_SIG_FLOAT);
+    if (ret != NULL) {
+        memcpy(ret, &spoofed, sizeof(spoofed));
+    }
+}
+
 static int bind_all_c11_contracts(YkSpace* space) {
     YK_DEFINE_STRUCT(vec2_spec, CVec2, "c11_dual_mod.CVec2", YK_FIELD(CVec2, x, YK_SIG_FLOAT), YK_FIELD(CVec2, y, YK_SIG_FLOAT));
     YK_DEFINE_STRUCT(rect_spec, CRect, "c11_dual_mod.CRect", YK_FIELD_STRUCT(CRect, CVec2, min_pt, "c11_dual_mod.CVec2"), YK_FIELD_STRUCT(CRect, CVec2, max_pt, "c11_dual_mod.CVec2"),
@@ -424,6 +502,12 @@ static int bind_all_c11_contracts(YkSpace* space) {
     C11_CHECK(YK_BIND_NATIVE_FN(space, "c11.res_open", c11_native_res_open, YK_SIG_NATIVE_HANDLE, YK_SIG_INT) == YK_OK);
     C11_CHECK(YK_BIND_NATIVE_FN(space, "c11.res_read", c11_native_res_read, YK_SIG_INT, YK_SIG_NATIVE_HANDLE) == YK_OK);
     C11_CHECK(YK_BIND_NATIVE_FN(space, "c11.res_close", c11_native_res_close, YK_SIG_BOOL, YK_SIG_NATIVE_HANDLE) == YK_OK);
+    C11_CHECK(YK_BIND_NATIVE_FN0(space, "c11.forbidden_hit", c11_native_forbidden_hit, YK_SIG_INT) == YK_OK);
+    C11_CHECK(YK_BIND_NATIVE_FN0(space, "c11.bad_ret_clo", c11_native_bad_ret_clo, YK_SIG_FN(YK_SIG_INT, YK_SIG_INT)) == YK_OK);
+
+    YkClosure* init_cb = NULL;
+    C11_CHECK(YK_HOST_CLOSURE(space, c11_plus7_i32_closure_fn, NULL, NULL, 0u, NULL, &init_cb, YK_SIG_INT, YK_SIG_INT) == YK_OK && init_cb != NULL);
+    C11_CHECK(yk_space_provide_ref(space, "c11.init_cb", YK_SIG_FN(YK_SIG_INT, YK_SIG_INT), init_cb) == YK_OK);
 
     CVec2 def_vec = {3.0f, 7.0f};
     CVec2 main_sz = {10.0f, 20.0f};
@@ -457,20 +541,20 @@ static int run_c11_single_mode_checks(int mode, const char* std_ykb_path, const 
 
     /* 1. 验证 @Native val 与同模块延迟构造计划物化结果及引用同一性 */
     YkString* summary = NULL;
-    C11_CHECK(yk_space_call(sp, "c11_dual_mod", "getBootSummary", NULL, &summary) == YK_OK);
+    C11_CHECK(YK_CALL_FUNC0(sp, "c11_dual_mod", "getBootSummary", YK_SIG_STRING, &summary) == YK_OK);
     C11_CHECK(summary != NULL && strcmp(yk_string_data(summary), "C11App|Primary|210") == 0);
 
     void* main_win = NULL;
-    C11_CHECK(yk_space_call(sp, "c11_dual_mod", "getMainWindow", NULL, &main_win) == YK_OK && main_win != NULL);
+    C11_CHECK(YK_CALL_FUNC0(sp, "c11_dual_mod", "getMainWindow", "c11_dual_mod.CWindow", &main_win) == YK_OK && main_win != NULL);
     yk_root_add(sp, main_win);
     uint8_t is_same = 0u;
-    C11_CHECK(yk_space_call(sp, "c11_dual_mod", "isMainWindow", &main_win, &is_same) == YK_OK && is_same == 1u);
+    C11_CHECK(YK_CALL_FUNC(sp, "c11_dual_mod", "isMainWindow", YK_SIG_BOOL, &main_win, &is_same, "c11_dual_mod.CWindow") == YK_OK && is_same == 1u);
     yk_root_remove(sp, main_win);
 
     /* 2. 验证嵌套 struct、值可空 Int?、无载荷 enum 与带载荷 enum 零拷贝往返 */
     float pad = 2.0f;
     int64_t cmd_total = 0;
-    C11_CHECK(yk_space_call(sp, "c11_dual_mod", "testRectAndEnumRoundtrip", &pad, &cmd_total) == YK_OK);
+    C11_CHECK(YK_CALL_FUNC(sp, "c11_dual_mod", "testRectAndEnumRoundtrip", YK_SIG_LONG, &pad, &cmd_total, YK_SIG_FLOAT) == YK_OK);
     /* r0=(1,2)-(5,6), pad=2 -> (-1,0)-(7,8) => w=8, dy=8, layer=10+5=15 => h=23; 8*23 + 1 = 185 */
     C11_CHECK(cmd_total == 185LL);
 
@@ -524,13 +608,13 @@ static int run_c11_single_mode_checks(int mode, const char* std_ykb_path, const 
     g_c11_res_releases = 0;
     int32_t code1 = 7;
     int32_t res_out = 0;
-    C11_CHECK(yk_space_call(sp, "c11_dual_mod", "useResourceOnce", &code1, &res_out) == YK_OK && res_out == 73);
+    C11_CHECK(YK_CALL_FUNC(sp, "c11_dual_mod", "useResourceOnce", YK_SIG_INT, &code1, &res_out, YK_SIG_INT) == YK_OK && res_out == 73);
     C11_CHECK(g_c11_res_releases == 1);
     yk_gc_collect(sp);
     C11_CHECK(g_c11_res_releases == 1);
 
     int32_t code2 = 9;
-    C11_CHECK(yk_space_call(sp, "c11_dual_mod", "leakUnclosedResource", &code2, &res_out) == YK_OK && res_out == 9);
+    C11_CHECK(YK_CALL_FUNC(sp, "c11_dual_mod", "leakUnclosedResource", YK_SIG_INT, &code2, &res_out, YK_SIG_INT) == YK_OK && res_out == 9);
     yk_gc_collect(sp);
     C11_CHECK(g_c11_res_releases == 2);
 
@@ -547,12 +631,12 @@ static int run_c11_single_mode_checks(int mode, const char* std_ykb_path, const 
     C11_CHECK(byte_arr != NULL);
     yk_root_add(sp, byte_arr);
     int32_t byte_res = 0;
-    C11_CHECK(yk_space_call(sp, "c11_dual_mod", "processBytes", &byte_arr, &byte_res) == YK_OK && byte_res == 306);
+    C11_CHECK(YK_CALL_FUNC(sp, "c11_dual_mod", "processBytes", YK_SIG_INT, &byte_arr, &byte_res, YK_SIG_ARRAY(YK_SIG_UBYTE)) == YK_OK && byte_res == 306);
     size_t byte_cnt = 0u;
     uint8_t* byte_mut = YK_ARRAY_DATA_MUT(uint8_t, sp, byte_arr, YK_SIG_UBYTE, &byte_cnt);
     C11_CHECK(byte_mut != NULL && byte_cnt == 3u && byte_mut[0] == 10u);
     byte_mut[2] = 50u;
-    C11_CHECK(yk_space_call(sp, "c11_dual_mod", "processBytes", &byte_arr, &byte_res) == YK_OK && byte_res == (300 + 10 + 2 + 50));
+    C11_CHECK(YK_CALL_FUNC(sp, "c11_dual_mod", "processBytes", YK_SIG_INT, &byte_arr, &byte_res, YK_SIG_ARRAY(YK_SIG_UBYTE)) == YK_OK && byte_res == (300 + 10 + 2 + 50));
     yk_root_remove(sp, byte_arr);
 
     const CVec2 init_vecs[2] = {{1.5f, 2.5f}, {3.0f, 4.0f}};
@@ -560,7 +644,7 @@ static int run_c11_single_mode_checks(int mode, const char* std_ykb_path, const 
     C11_CHECK(YK_ARRAY_NEW_VALUES(sp, "c11_dual_mod.CVec2", 2, init_vecs, &vec_arr) == YK_OK && vec_arr != NULL);
     yk_root_add(sp, vec_arr);
     float vec_sum = 0.0f;
-    C11_CHECK(yk_space_call(sp, "c11_dual_mod", "processVecArray", &vec_arr, &vec_sum) == YK_OK && vec_sum == 11.0f);
+    C11_CHECK(YK_CALL_FUNC(sp, "c11_dual_mod", "processVecArray", YK_SIG_FLOAT, &vec_arr, &vec_sum, YK_SIG_ARRAY("c11_dual_mod.CVec2")) == YK_OK && vec_sum == 11.0f);
     size_t vec_cnt = 0u;
     const CVec2* vec_ro = YK_ARRAY_DATA_RO(CVec2, sp, vec_arr, "c11_dual_mod.CVec2", &vec_cnt);
     C11_CHECK(vec_ro != NULL && vec_cnt == 2u && vec_ro[1].x == 8.0f && vec_ro[1].y == 11.0f);
@@ -583,11 +667,11 @@ static int run_c11_single_mode_checks(int mode, const char* std_ykb_path, const 
             float w;
             float h;
         } mk_args = {h_lbl, 3.0f, 9.0f};
-        C11_CHECK(yk_space_call(sp, "c11_dual_mod", "makeCompositeHolder", &mk_args, holder_buf) == YK_OK);
+        C11_CHECK(YK_CALL_FUNC(sp, "c11_dual_mod", "makeCompositeHolder", "c11_dual_mod.CCompositeHolder", &mk_args, holder_buf, YK_SIG_STRING, YK_SIG_FLOAT, YK_SIG_FLOAT) == YK_OK);
         C11_CHECK(yk_value_root_create(sp, "c11_dual_mod.CCompositeHolder", holder_buf, &holder_root) == YK_OK);
         memset(holder_buf, 0, sizeof(holder_buf));
 
-        C11_CHECK(yk_space_call(sp, "c11_dual_mod", "makeCompositeEvent", &mk_args, event_buf) == YK_OK);
+        C11_CHECK(YK_CALL_FUNC(sp, "c11_dual_mod", "makeCompositeEvent", "c11_dual_mod.CCompositeEvent", &mk_args, event_buf, YK_SIG_STRING, YK_SIG_FLOAT, YK_SIG_FLOAT) == YK_OK);
         C11_CHECK(yk_value_root_create(sp, "c11_dual_mod.CCompositeEvent", event_buf, &event_root) == YK_OK);
         memset(event_buf, 0, sizeof(event_buf));
         yk_root_remove(sp, h_lbl);
@@ -603,9 +687,9 @@ static int run_c11_single_mode_checks(int mode, const char* std_ykb_path, const 
 
     YkString* holder_str = NULL;
     YkString* event_str = NULL;
-    C11_CHECK(yk_space_call(sp, "c11_dual_mod", "readCompositeHolder", (void*)yk_value_root_get(holder_root), &holder_str) == YK_OK);
+    C11_CHECK(YK_CALL_FUNC(sp, "c11_dual_mod", "readCompositeHolder", YK_SIG_STRING, (void*)yk_value_root_get(holder_root), &holder_str, "c11_dual_mod.CCompositeHolder") == YK_OK);
     C11_CHECK(holder_str != NULL && strcmp(yk_string_data(holder_str), "Hold:Hold_w:27") == 0);
-    C11_CHECK(yk_space_call(sp, "c11_dual_mod", "readCompositeEvent", (void*)yk_value_root_get(event_root), &event_str) == YK_OK);
+    C11_CHECK(YK_CALL_FUNC(sp, "c11_dual_mod", "readCompositeEvent", YK_SIG_STRING, (void*)yk_value_root_get(event_root), &event_str, "c11_dual_mod.CCompositeEvent") == YK_OK);
     C11_CHECK(event_str != NULL && strcmp(yk_string_data(event_str), "Hold:Hold_ev:27") == 0);
     yk_value_root_destroy(holder_root);
     yk_value_root_destroy(event_root);
@@ -630,7 +714,7 @@ static int run_c11_single_mode_checks(int mode, const char* std_ykb_path, const 
         } b_args = {b_name, 11, 29, 4.0f, 8.0f};
         uint8_t src_bundle[64] = {0};
         uint8_t dst_bundle[64] = {0};
-        C11_CHECK(yk_space_call(sp, "c11_dual_mod", "makeCopyBundle", &b_args, src_bundle) == YK_OK);
+        C11_CHECK(YK_CALL_FUNC(sp, "c11_dual_mod", "makeCopyBundle", "c11_dual_mod.CCopyBundle", &b_args, src_bundle, YK_SIG_STRING, YK_SIG_INT, YK_SIG_INT, YK_SIG_FLOAT, YK_SIG_FLOAT) == YK_OK);
         yk_root_remove(sp, b_name);
         YkValueRoot* src_root = NULL;
         C11_CHECK(yk_value_root_create(sp, "c11_dual_mod.CCopyBundle", src_bundle, &src_root) == YK_OK);
@@ -641,7 +725,7 @@ static int run_c11_single_mode_checks(int mode, const char* std_ykb_path, const 
         C11_CHECK(yk_value_root_create(dst_sp, "c11_dual_mod.CCopyBundle", dst_bundle, &dst_root) == YK_OK);
         yk_gc_collect(dst_sp);
         YkString* bundle_info = NULL;
-        C11_CHECK(yk_space_call(dst_sp, "c11_dual_mod", "inspectCopyBundle", (void*)yk_value_root_get(dst_root), &bundle_info) == YK_OK);
+        C11_CHECK(YK_CALL_FUNC(dst_sp, "c11_dual_mod", "inspectCopyBundle", YK_SIG_STRING, (void*)yk_value_root_get(dst_root), &bundle_info, "c11_dual_mod.CCopyBundle") == YK_OK);
         C11_CHECK(bundle_info != NULL && strcmp(yk_string_data(bundle_info), "Bundle|40|12") == 0);
 
         void* out_denied = NULL;
@@ -666,7 +750,7 @@ static int run_c11_single_mode_checks(int mode, const char* std_ykb_path, const 
         int32_t step;
     } fire_args = {sub_win, 3};
     int32_t tick_res = 0;
-    C11_CHECK(yk_space_call(sp, "c11_dual_mod", "fireWindowTick", &fire_args, &tick_res) == YK_OK);
+    C11_CHECK(YK_CALL_FUNC(sp, "c11_dual_mod", "fireWindowTick", YK_SIG_INT, &fire_args, &tick_res, "c11_dual_mod.CWindow", YK_SIG_INT) == YK_OK);
     /* step=3*100 + calls=1*10 + revision=4 = 314 */
     C11_CHECK(tick_res == 314);
 
@@ -674,6 +758,89 @@ static int run_c11_single_mode_checks(int mode, const char* std_ykb_path, const 
     sub_win = NULL;
     yk_gc_collect(sp);
     C11_CHECK(closure_destroys == 1);
+
+    /* 10. R01 纯 C11 重载选择（与声明顺序无关）、非 public / 返回错配零执行拦截、显式 YkFuncHandle 生命周期与跨空间拒绝 */
+    {
+        float farg = 42.0f;
+        int32_t iarg = 42;
+        int32_t sel_out = 0;
+        int32_t script_sel = 0;
+        C11_CHECK(YK_CALL_FUNC(sp, "c11_dual_mod", "selectOrderA", YK_SIG_INT, &farg, &sel_out, YK_SIG_FLOAT) == YK_OK && sel_out == 2);
+        C11_CHECK(YK_CALL_FUNC(sp, "c11_dual_mod", "selectOrderB", YK_SIG_INT, &farg, &sel_out, YK_SIG_FLOAT) == YK_OK && sel_out == 2);
+        C11_CHECK(YK_CALL_FUNC(sp, "c11_dual_mod", "selectOrderA", YK_SIG_INT, &iarg, &sel_out, YK_SIG_INT) == YK_OK && sel_out == 1);
+        C11_CHECK(YK_CALL_FUNC(sp, "c11_dual_mod", "selectOrderB", YK_SIG_INT, &iarg, &sel_out, YK_SIG_INT) == YK_OK && sel_out == 1);
+        C11_CHECK(YK_CALL_FUNC0(sp, "c11_dual_mod", "checkScriptSelect", YK_SIG_INT, &script_sel) == YK_OK && script_sel == 22);
+
+        YkFuncHandle* h_sel_a = NULL;
+        YkFuncHandle* h_sel_b = NULL;
+        C11_CHECK(YK_RESOLVE_FUNC(sp, "c11_dual_mod", "selectOrderA", YK_SIG_INT, &h_sel_a, YK_SIG_FLOAT) == YK_OK && h_sel_a != NULL);
+        C11_CHECK(YK_RESOLVE_FUNC(sp, "c11_dual_mod", "c11_dual_mod.selectOrderB", YK_SIG_INT, &h_sel_b, YK_SIG_FLOAT) == YK_OK && h_sel_b != NULL);
+        sel_out = 0;
+        C11_CHECK(yk_func_handle_call(sp, h_sel_a, &farg, &sel_out) == YK_OK && sel_out == 2);
+        sel_out = 0;
+        C11_CHECK(yk_func_handle_call(sp, h_sel_b, &farg, &sel_out) == YK_OK && sel_out == 2);
+
+        /* 跨空间调用或释放句柄必须返回 YK_ERR_INVALID_ARG 且不破坏原空间句柄 */
+        YkSpace* other_sp = yk_space_create();
+        C11_CHECK(other_sp != NULL);
+        C11_CHECK(yk_func_handle_call(other_sp, h_sel_a, &farg, &sel_out) == YK_ERR_INVALID_ARG);
+        C11_CHECK(yk_func_handle_release(other_sp, h_sel_a) == YK_ERR_INVALID_ARG);
+        sel_out = 0;
+        C11_CHECK(yk_func_handle_call(sp, h_sel_a, &farg, &sel_out) == YK_OK && sel_out == 2);
+        C11_CHECK(yk_func_handle_release(sp, h_sel_a) == YK_OK);
+        C11_CHECK(yk_func_handle_release(sp, h_sel_a) == YK_ERR_INVALID_ARG);
+        C11_CHECK(yk_func_handle_release(sp, h_sel_b) == YK_OK);
+        C11_CHECK(YK_UNBIND_CALL(sp, "c11_dual_mod", "selectOrderA", YK_SIG_INT, YK_SIG_FLOAT) == YK_OK);
+        C11_CHECK(YK_UNBIND_CALL(sp, "c11_dual_mod", "selectOrderA", YK_SIG_INT, YK_SIG_FLOAT) == YK_ERR_NOT_FOUND);
+
+        /* private / internal / @PublishedApi internal / 返回错配 / 参数错配 / 不存在名字：断言函数体绝对未执行 */
+        g_c11_forbidden_hits = 0;
+        int32_t probe_x = 9;
+        int32_t probe_out = 0;
+        float bad_ret_out = 0.0f;
+        YkFuncHandle* bad_h = NULL;
+        C11_CHECK(YK_CALL_FUNC(sp, "c11_dual_mod", "privSecret", YK_SIG_INT, &probe_x, &probe_out, YK_SIG_INT) == YK_ERR_DENIED);
+        C11_CHECK(YK_RESOLVE_FUNC(sp, "c11_dual_mod", "privSecret", YK_SIG_INT, &bad_h, YK_SIG_INT) == YK_ERR_DENIED && bad_h == NULL);
+        C11_CHECK(YK_CALL_FUNC(sp, "c11_dual_mod", "internalSecret", YK_SIG_INT, &probe_x, &probe_out, YK_SIG_INT) == YK_ERR_DENIED);
+        C11_CHECK(YK_RESOLVE_FUNC(sp, "c11_dual_mod", "internalSecret", YK_SIG_INT, &bad_h, YK_SIG_INT) == YK_ERR_DENIED && bad_h == NULL);
+        C11_CHECK(YK_CALL_FUNC(sp, "c11_dual_mod", "publishedInternalSecret", YK_SIG_INT, &probe_x, &probe_out, YK_SIG_INT) == YK_ERR_DENIED);
+        C11_CHECK(YK_RESOLVE_FUNC(sp, "c11_dual_mod", "publishedInternalSecret", YK_SIG_INT, &bad_h, YK_SIG_INT) == YK_ERR_DENIED && bad_h == NULL);
+        C11_CHECK(YK_CALL_FUNC(sp, "c11_dual_mod", "retCheckOnly", YK_SIG_FLOAT, &probe_x, &bad_ret_out, YK_SIG_INT) == YK_ERR_INVALID_ARG);
+        C11_CHECK(YK_RESOLVE_FUNC(sp, "c11_dual_mod", "retCheckOnly", YK_SIG_FLOAT, &bad_h, YK_SIG_INT) == YK_ERR_INVALID_ARG && bad_h == NULL);
+        YkString* dummy_str = yk_string_from_cstr(sp, "x");
+        yk_root_add(sp, dummy_str);
+        C11_CHECK(YK_CALL_FUNC(sp, "c11_dual_mod", "selectOrderA", YK_SIG_INT, &dummy_str, &probe_out, YK_SIG_STRING) == YK_ERR_INVALID_ARG);
+        yk_root_remove(sp, dummy_str);
+        C11_CHECK(YK_CALL_FUNC0(sp, "c11_dual_mod", "noSuchExportedFn", YK_SIG_INT, &probe_out) == YK_ERR_NOT_FOUND);
+        C11_CHECK(g_c11_forbidden_hits == 0);
+
+        /* 11. R03 纯 C11 闭包真实签名核验、跨空间拒绝与 @Native 返回伪造闭包拦截 */
+        int32_t cb_in = 10;
+        int32_t cb_out = 0;
+        C11_CHECK(YK_CALL_FUNC(sp, "c11_dual_mod", "invokeInitCb", YK_SIG_INT, &cb_in, &cb_out, YK_SIG_INT) == YK_OK && cb_out == 17);
+
+        int32_t add_base = 30;
+        YkClosure* adder_clo = NULL;
+        C11_CHECK(YK_CALL_FUNC(sp, "c11_dual_mod", "makeAdderClosure", YK_SIG_FN(YK_SIG_INT, YK_SIG_INT), &add_base, &adder_clo, YK_SIG_INT) == YK_OK && adder_clo != NULL);
+        yk_root_add(sp, adder_clo);
+        int32_t add_arg = 12;
+        int32_t add_res = 0;
+        C11_CHECK(YK_CLOSURE_CALL(sp, adder_clo, YK_SIG_INT, &add_arg, &add_res, YK_SIG_INT) == YK_OK && add_res == 42);
+
+        float spoof_f_in = 12.0f;
+        float spoof_f_out = 0.0f;
+        C11_CHECK(YK_CLOSURE_CALL(sp, adder_clo, YK_SIG_FLOAT, &spoof_f_in, &spoof_f_out, YK_SIG_FLOAT) == YK_ERR_INVALID_ARG);
+        C11_CHECK(YK_CLOSURE_CALL(sp, adder_clo, YK_SIG_FLOAT, &add_arg, &spoof_f_out, YK_SIG_INT) == YK_ERR_INVALID_ARG);
+        C11_CHECK(YK_CLOSURE_CALL(other_sp, adder_clo, YK_SIG_INT, &add_arg, &add_res, YK_SIG_INT) == YK_ERR_INVALID_ARG);
+        yk_root_remove(sp, adder_clo);
+
+        int32_t bad_ret_res = 0;
+        C11_CHECK(YK_CALL_FUNC0(sp, "c11_dual_mod", "triggerBadNativeRetClo", YK_SIG_INT, &bad_ret_res) == YK_ERR_PANIC);
+        C11_CHECK(g_c11_forbidden_hits == 0);
+        C11_CHECK(strstr(yk_space_last_error(sp), "closure signature mismatch") != NULL);
+
+        yk_space_destroy(other_sp);
+    }
 
     yk_space_destroy(sp);
     return 1;
@@ -740,6 +907,28 @@ static int run_c11_mismatch_checks(int mode, const char* std_ykb_path, const cha
         C11_CHECK(g_c11_init_runs == before);
         yk_space_destroy(sp);
     }
+
+    /* 5. R03 将 Float -> Float 宿主闭包冒充 Fn(Int)->Int 注入 @Native val（provide_ref / provide_val）：必须在初始化前拒绝 */
+    {
+        YkSpace* sp = yk_space_create();
+        C11_CHECK(yk_space_register_std_natives(sp) == YK_OK);
+        C11_CHECK(yk_space_load_module_file(sp, (mode == 0) ? std_ykb_path : std_ykn_path, NULL, 0u) == YK_OK);
+        YkClosure* bad_float_clo = NULL;
+        C11_CHECK(YK_HOST_CLOSURE(sp, c11_spoof_f32_closure_fn, NULL, NULL, 0u, NULL, &bad_float_clo, YK_SIG_FLOAT, YK_SIG_FLOAT) == YK_OK && bad_float_clo != NULL);
+        yk_root_add(sp, bad_float_clo);
+        g_c11_forbidden_hits = 0;
+        C11_CHECK(yk_space_provide_ref(sp, "c11.init_cb", YK_SIG_FN(YK_SIG_INT, YK_SIG_INT), bad_float_clo) == YK_ERR_INVALID_ARG);
+        C11_CHECK(strstr(yk_space_last_error(sp), "closure signature mismatch") != NULL);
+        C11_CHECK(yk_space_provide_val(sp, "c11.init_cb", YK_SIG_FN(YK_SIG_INT, YK_SIG_INT), &bad_float_clo, sizeof(bad_float_clo)) == YK_ERR_INVALID_ARG);
+        C11_CHECK(strstr(yk_space_last_error(sp), "closure signature mismatch") != NULL);
+        int before = g_c11_init_runs;
+        /* 由于伪造闭包未写入提供表，缺少 c11.init_cb 提供项，模块在 init_fn 运行前即被拒绝 */
+        C11_CHECK(load_c11_mod_for_mode(sp, mode, mod_ykb, mod_ykb_len, mod_ykn_path, mod_ykn, mod_ykn_len) != YK_OK);
+        C11_CHECK(g_c11_init_runs == before);
+        C11_CHECK(g_c11_forbidden_hits == 0);
+        yk_root_remove(sp, bad_float_clo);
+        yk_space_destroy(sp);
+    }
     return 1;
 }
 
@@ -778,7 +967,7 @@ int run_c11_dual_mode_host_suite(const char* std_ykb_path, const char* std_ykn_p
         yk_root_add(sp, extra_win);
 
         int32_t mixed_area = 0;
-        C11_CHECK(yk_space_call(sp, "c11_peer_mod", "peerMeasureMainAndCustom", &extra_win, &mixed_area) == YK_OK);
+        C11_CHECK(YK_CALL_FUNC(sp, "c11_peer_mod", "peerMeasureMainAndCustom", YK_SIG_INT, &extra_win, &mixed_area, "c11_dual_mod.CWindow") == YK_OK);
         /* MAIN_WIN(200) + extra_win(40) + DEFAULT_VEC.x(3) = 243 */
         C11_CHECK(mixed_area == 243);
 

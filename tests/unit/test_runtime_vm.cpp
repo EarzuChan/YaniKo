@@ -7,8 +7,23 @@
 
 #include <cstdlib>
 #include <cstring>
+#include <initializer_list>
 #include <string>
 #include <vector>
+
+namespace {
+
+YkStatus rtCall0(YkSpace* sp, const char* mod, const char* fn, const char* retSig, void* ret) {
+    const YkHostFuncSig sig{0u, 0u, nullptr, retSig};
+    return yk_space_call(sp, mod, fn, &sig, nullptr, ret);
+}
+
+YkStatus rtCall(YkSpace* sp, const char* mod, const char* fn, std::initializer_list<const char*> params, const char* retSig, void* args, void* ret) {
+    const YkHostFuncSig sig{0u, static_cast<uint32_t>(params.size()), params.size() > 0u ? params.begin() : nullptr, retSig};
+    return yk_space_call(sp, mod, fn, &sig, args, ret);
+}
+
+} // namespace
 
 YK_TEST(ykb_magic_and_version_validation) {
     const std::string src = "fun main(): Int = 42";
@@ -191,7 +206,7 @@ YK_TEST(runtime_dragon4_format_and_utf8_validation) {
 
 YK_TEST(vm_deep_recursion_uses_heap_frames_and_respects_limit) {
     const std::string src = R"(
-fun down(n: Int): Int = if (n == 0) 0 else down(n - 1) + 1
+public fun down(n: Int): Int = if (n == 0) 0 else down(n - 1) + 1
 fun main(): Int = down(5000)
 )";
     YkCompileOptions opts{};
@@ -226,12 +241,12 @@ fun main(): Int = down(5000)
     YK_ASSERT_EQ(yk_space_get_vm_max_frames(space), 128u);
     int32_t arg500 = 500;
     int32_t out500 = 0;
-    YK_ASSERT_EQ(yk_space_call(space, modName, "down", &arg500, &out500), YK_ERR_PANIC);
+    YK_ASSERT_EQ(rtCall(space, modName, "down", {"Int"}, "Int", &arg500, &out500), YK_ERR_PANIC);
     YK_ASSERT_CONTAINS(yk_space_last_error(space), "stack overflow");
 
     int32_t arg50 = 50;
     int32_t out50 = 0;
-    YK_ASSERT_EQ(yk_space_call(space, modName, "down", &arg50, &out50), YK_OK);
+    YK_ASSERT_EQ(rtCall(space, modName, "down", {"Int"}, "Int", &arg50, &out50), YK_OK);
     YK_ASSERT_EQ(out50, 50);
 
     yk_space_destroy(space);
@@ -542,7 +557,9 @@ namespace {
 
 int32_t vmNativeCallClosure(YkSpace* space, yk::Fn<int32_t(int32_t)> cb, int32_t x) {
     int32_t res = 0;
-    YkStatus st = yk_closure_call(space, cb, &x, &res);
+    const char* pTypes[1] = {"Int"};
+    const YkHostFuncSig sig{0u, 1u, pTypes, "Int"};
+    YkStatus st = yk_closure_call(space, cb, &sig, &x, &res);
     if (st == YK_ERR_PANIC) {
         return -4242;
     }
@@ -556,7 +573,7 @@ YK_TEST(runtime_phase4_yk_closure_call_inside_native_unwind) {
 @Native("vm_host.call_cb")
 fun callCb(cb: (Int) -> Int, x: Int): Int
 
-fun testOk(k: Int): Int {
+public fun testOk(k: Int): Int {
     var base = 10
     val cb: (Int) -> Int = { x ->
         base += x
@@ -567,7 +584,7 @@ fun testOk(k: Int): Int {
     return a * 100 + b
 }
 
-fun testPanicCaught(): Int {
+public fun testPanicCaught(): Int {
     var touched = 0
     val bomb: (Int) -> Int = { x ->
         touched += x
@@ -604,11 +621,11 @@ fun testPanicCaught(): Int {
 
     int32_t arg = 3;
     int32_t out = 0;
-    YK_ASSERT_EQ(yk_space_call(sp, modName, "testOk", &arg, &out), YK_OK);
+    YK_ASSERT_EQ(rtCall(sp, modName, "testOk", {"Int"}, "Int", &arg, &out), YK_OK);
     YK_ASSERT_EQ(out, 1316);
 
     int32_t pOut = 0;
-    YK_ASSERT_EQ(yk_space_call(sp, modName, "testPanicCaught", nullptr, &pOut), YK_OK);
+    YK_ASSERT_EQ(rtCall0(sp, modName, "testPanicCaught", "Int", &pOut), YK_OK);
     YK_ASSERT_EQ(pOut, -4242 + 5);
 
     yk_space_destroy(sp);
@@ -739,10 +756,10 @@ YK_TEST(runtime_m2_duplicate_module_init_panic_args_align_and_bind) {
     // 1. 同空间同名 .ykb 拒绝覆盖（不触发 UAF）+ args==NULL 参数检查
     {
         auto bc = compileTestYkb("dup_mod", R"(
-class Box(val v: Int)
-fun makeBox(v: Int): Box = Box(v)
-fun addTwo(a: Int, b: Int): Int = a + b
-fun makeFn(k: Int): (Int) -> Int = { x -> x + k }
+public class Box(public val v: Int)
+public fun makeBox(v: Int): Box = Box(v)
+public fun addTwo(a: Int, b: Int): Int = a + b
+public fun makeFn(k: Int): (Int) -> Int = { x -> x + k }
 )");
         YkSpace* sp = yk_space_create();
         yk_space_register_std_natives(sp);
@@ -752,7 +769,7 @@ fun makeFn(k: Int): (Int) -> Int = { x -> x + k }
 
         void* aliveObj = nullptr;
         int32_t v = 77;
-        YK_ASSERT_EQ(yk_space_call(sp, "dup_mod", "makeBox", &v, &aliveObj), YK_OK);
+        YK_ASSERT_EQ(rtCall(sp, "dup_mod", "makeBox", {"Int"}, "dup_mod.Box", &v, &aliveObj), YK_OK);
         yk_root_add(sp, aliveObj);
 
         char mn2[64] = {0};
@@ -761,15 +778,17 @@ fun makeFn(k: Int): (Int) -> Int = { x -> x + k }
 
         int32_t ab[2] = {3, 4};
         int32_t sum = 0;
-        YK_ASSERT_EQ(yk_space_call(sp, "dup_mod", "addTwo", ab, &sum), YK_OK);
+        YK_ASSERT_EQ(rtCall(sp, "dup_mod", "addTwo", {"Int", "Int"}, "Int", ab, &sum), YK_OK);
         YK_ASSERT_EQ(sum, 7);
-        YK_ASSERT_EQ(yk_space_call(sp, "dup_mod", "addTwo", nullptr, &sum), YK_ERR_INVALID_ARG);
+        YK_ASSERT_EQ(rtCall(sp, "dup_mod", "addTwo", {"Int", "Int"}, "Int", nullptr, &sum), YK_ERR_INVALID_ARG);
 
         YkClosure* fn = nullptr;
         int32_t k = 10;
-        YK_ASSERT_EQ(yk_space_call(sp, "dup_mod", "makeFn", &k, &fn), YK_OK);
+        YK_ASSERT_EQ(rtCall(sp, "dup_mod", "makeFn", {"Int"}, "Fn(Int)->Int", &k, &fn), YK_OK);
         YK_ASSERT_TRUE(fn != nullptr);
-        YK_ASSERT_EQ(yk_closure_call(sp, fn, nullptr, &sum), YK_ERR_INVALID_ARG);
+        const char* pInt[1] = {"Int"};
+        const YkHostFuncSig fnSig{0u, 1u, pInt, "Int"};
+        YK_ASSERT_EQ(yk_closure_call(sp, fn, &fnSig, nullptr, &sum), YK_ERR_INVALID_ARG);
 
         yk_root_remove(sp, aliveObj);
         yk_space_destroy(sp);
@@ -783,7 +802,7 @@ fun boom(): Int {
     return 1
 }
 val g: Int = boom()
-fun readG(): Int = g
+public fun readG(): Int = g
 )");
         YkSpace* sp = yk_space_create();
         yk_space_register_std_natives(sp);
@@ -791,7 +810,7 @@ fun readG(): Int = g
         char mn[64] = {0};
         YK_ASSERT_EQ(yk_space_load_module(sp, badInitBc.data(), badInitBc.size(), mn, sizeof(mn)), YK_ERR_PANIC);
         int32_t out = 0;
-        YK_ASSERT_TRUE(yk_space_call(sp, "vm_init_fail", "readG", nullptr, &out) != YK_OK);
+        YK_ASSERT_TRUE(rtCall0(sp, "vm_init_fail", "readG", "Int", &out) != YK_OK);
         yk_gc_collect(sp);
         yk_space_destroy(sp);
     }
@@ -817,7 +836,7 @@ fun readG(): Int = g
         auto nativeBc = compileTestYkb("bind_ref_mod", R"(
 @Native("t.bind_refs")
 fun callRefs(s: String, f: Boolean, a: Int, b: Int): String
-fun test(): String = callRefs("hi", true, 20, 22)
+public fun test(): String = callRefs("hi", true, 20, 22)
 )");
         YkSpace* sp = yk_space_create();
         yk_space_register_std_natives(sp);
@@ -826,7 +845,7 @@ fun test(): String = callRefs("hi", true, 20, 22)
         char mn[64] = {0};
         YK_ASSERT_EQ(yk_space_load_module(sp, nativeBc.data(), nativeBc.size(), mn, sizeof(mn)), YK_OK);
         YkString* sOut = nullptr;
-        YK_ASSERT_EQ(yk_space_call(sp, "bind_ref_mod", "test", nullptr, &sOut), YK_OK);
+        YK_ASSERT_EQ(rtCall0(sp, "bind_ref_mod", "test", "String", &sOut), YK_OK);
         YK_ASSERT_TRUE(sOut != nullptr);
         YK_ASSERT_EQ(std::string(yk_string_data(sOut), yk_string_len(sOut)), std::string("hi:T:42"));
         yk_space_destroy(sp);
@@ -907,7 +926,7 @@ struct Entry(var tag: Int, var label: String, var note: String?) {
     }
 }
 
-fun runStress(): String {
+public fun runStress(): String {
     val arr: RawArray<Entry> = rawArrayAlloc<Entry>(8)
     var i = 0
     while (i < 8) {
@@ -938,7 +957,7 @@ fun runStress(): String {
         char mn[64] = {0};
         YK_ASSERT_EQ(yk_space_load_module(sp, bc.data(), bc.size(), mn, sizeof(mn)), YK_OK);
         YkString* outStr = nullptr;
-        YK_ASSERT_EQ(yk_space_call(sp, "std", "runStress", nullptr, &outStr), YK_OK);
+        YK_ASSERT_EQ(rtCall0(sp, "std", "runStress", "String", &outStr), YK_OK);
         YK_ASSERT_TRUE(outStr != nullptr);
         YK_ASSERT_EQ(std::string(yk_string_data(outStr), yk_string_len(outStr)), std::string("4|item_1:null|12:item_2!:even_2|item_3|item_4"));
         yk_space_destroy(sp);
@@ -966,7 +985,7 @@ fun mk(): Int {
         size_t cLen = 0;
         const uint8_t* cBytes = yk_compile_output_bytes(cRes, &cLen);
         std::string cCode(reinterpret_cast<const char*>(cBytes), cLen);
-        size_t rawNewPos = cCode.find("yk_raw_array_new(");
+        size_t rawNewPos = cCode.find("yk_aot_raw_array_new(ykc_sp, yk_inst, ");
         YK_ASSERT_TRUE(rawNewPos != std::string::npos);
         size_t rootSyncPos = cCode.rfind("ykc_roots[", rawNewPos);
         YK_ASSERT_TRUE(rootSyncPos != std::string::npos);
@@ -988,19 +1007,19 @@ YK_TEST(m4ex2_phase1_raw_array_clear_and_gc_reclaim) {
     // 1. rawArrayClear 越界与负参数 panic 测试（VM + core 共用校验）
     {
         auto bc = compileTestYkb("std", R"(
-fun badNegOff(): Unit {
+public fun badNegOff(): Unit {
     val a: RawArray<Int> = rawArrayAlloc<Int>(4)
     rawArrayClear(a, -1, 1)
 }
-fun badNegCount(): Unit {
+public fun badNegCount(): Unit {
     val a: RawArray<Int> = rawArrayAlloc<Int>(4)
     rawArrayClear(a, 0, -1)
 }
-fun badOverflow(): Unit {
+public fun badOverflow(): Unit {
     val a: RawArray<Int> = rawArrayAlloc<Int>(4)
     rawArrayClear(a, 2, 3)
 }
-fun goodZero(): Int {
+public fun goodZero(): Int {
     val a: RawArray<Int> = rawArrayAlloc<Int>(4)
     a[1] = 77
     a[2] = 88
@@ -1012,7 +1031,7 @@ fun goodZero(): Int {
             YkSpace* sp = yk_space_create();
             yk_space_register_std_natives(sp);
             YK_ASSERT_EQ(yk_space_load_module(sp, bc.data(), bc.size(), nullptr, 0u), YK_OK);
-            YK_ASSERT_EQ(yk_space_call(sp, "std", fnName, nullptr, nullptr), YK_ERR_PANIC);
+            YK_ASSERT_EQ(rtCall0(sp, "std", fnName, "Unit", nullptr), YK_ERR_PANIC);
             YK_ASSERT_CONTAINS(yk_space_last_error(sp), "raw array clear");
             yk_space_destroy(sp);
         }
@@ -1020,7 +1039,7 @@ fun goodZero(): Int {
         yk_space_register_std_natives(sp);
         YK_ASSERT_EQ(yk_space_load_module(sp, bc.data(), bc.size(), nullptr, 0u), YK_OK);
         int32_t out = 0;
-        YK_ASSERT_EQ(yk_space_call(sp, "std", "goodZero", nullptr, &out), YK_OK);
+        YK_ASSERT_EQ(rtCall0(sp, "std", "goodZero", "Int", &out), YK_OK);
         YK_ASSERT_EQ(out, 88);
         yk_space_destroy(sp);
     }
@@ -1033,7 +1052,7 @@ fun goodZero(): Int {
 @Native("test.allocTracked")
 fun allocTracked(id: Int): AnyRef
 
-fun exercise(): Int {
+public fun exercise(): Int {
     val list = ArrayList<AnyRef>()
     list.add(allocTracked(1))
     list.add(allocTracked(2))
@@ -1069,7 +1088,7 @@ fun exercise(): Int {
         YK_ASSERT_EQ(yk_space_load_module_file(sp, YK_STD_YKB_PATH, nullptr, 0u), YK_OK);
         YK_ASSERT_EQ(yk_space_load_module(sp, bc.data(), bc.size(), nullptr, 0u), YK_OK);
         int32_t res = -1;
-        YK_ASSERT_EQ(yk_space_call(sp, "col_gc", "exercise", nullptr, &res), YK_OK);
+        YK_ASSERT_EQ(rtCall0(sp, "col_gc", "exercise", "Int", &res), YK_OK);
         YK_ASSERT_EQ(res, 0);
         yk_gc_collect(sp);
         YK_ASSERT_EQ(g_m4ex2FinCount, 8);
@@ -1088,12 +1107,12 @@ fun bump(): Int {
     side += 1
     return 0
 }
-fun badWrite(): Int {
+public fun badWrite(): Int {
     val b = Box()
     b.mat[8][bump()].x = 1
     return side
 }
-fun badRead(): Int {
+public fun badRead(): Int {
     val b = Box()
     return b.mat[-1][bump()].x + side
 }
@@ -1103,7 +1122,8 @@ fun badRead(): Int {
             yk_space_register_std_natives(sp);
             YK_ASSERT_EQ(yk_space_load_module_file(sp, YK_STD_YKB_PATH, nullptr, 0u), YK_OK);
             YK_ASSERT_EQ(yk_space_load_module(sp, bc.data(), bc.size(), nullptr, 0u), YK_OK);
-            YK_ASSERT_EQ(yk_space_call(sp, "heap_oob", fnName, nullptr, nullptr), YK_ERR_PANIC);
+            int32_t dummy = 0;
+            YK_ASSERT_EQ(rtCall0(sp, "heap_oob", fnName, "Int", &dummy), YK_ERR_PANIC);
             YK_ASSERT_CONTAINS(yk_space_last_error(sp), "out of bounds");
             yk_space_destroy(sp);
         }
@@ -1127,35 +1147,35 @@ YK_TEST(m4ex2_phase2_array_runtime_bounds_and_gc) {
     // 1. Array 负长度、越界读写、fill / copyInto 越界 panic 校验
     {
         auto bc = compileTestYkb("arr_rt_neg", R"(
-fun badNegSize(): Int {
+public fun badNegSize(): Int {
     val a = Array<Int>(-1)
     return a.size
 }
-fun badGetHi(): Int {
+public fun badGetHi(): Int {
     val a = Array<Int>(3)
     return a[3]
 }
-fun badGetNeg(): Int {
+public fun badGetNeg(): Int {
     val a = Array<Int>(3)
     return a[-1]
 }
-fun badSetOob(): Int {
+public fun badSetOob(): Int {
     val a = Array<Int>(3)
     a[3] = 9
     return a[0]
 }
-fun badFillOob(): Int {
+public fun badFillOob(): Int {
     val a = Array<Int>(3)
     a.fill(7, 2, 2)
     return a[0]
 }
-fun badCopyOob(): Int {
+public fun badCopyOob(): Int {
     val a = Array<Int>(3)
     val b = Array<Int>(2)
     a.copyInto(b, 1, 0, 2)
     return b[0]
 }
-fun gcChurn(): Int {
+public fun gcChurn(): Int {
     var acc = 0
     val live = Array<String>(4) { i -> "keep-" + (i + 100).toString() }
     var r = 0
@@ -1173,7 +1193,7 @@ fun gcChurn(): Int {
             YK_ASSERT_EQ(yk_space_load_module_file(sp, YK_STD_YKB_PATH, nullptr, 0u), YK_OK);
             YK_ASSERT_EQ(yk_space_load_module(sp, bc.data(), bc.size(), nullptr, 0u), YK_OK);
             int32_t dummy = 0;
-            YK_ASSERT_EQ(yk_space_call(sp, "arr_rt_neg", fnName, nullptr, &dummy), YK_ERR_PANIC);
+            YK_ASSERT_EQ(rtCall0(sp, "arr_rt_neg", fnName, "Int", &dummy), YK_ERR_PANIC);
             yk_space_destroy(sp);
         }
 
@@ -1185,7 +1205,7 @@ fun gcChurn(): Int {
         YkGcStats before{};
         yk_gc_stats(sp, &before);
         int32_t out = 0;
-        YK_ASSERT_EQ(yk_space_call(sp, "arr_rt_neg", "gcChurn", nullptr, &out), YK_OK);
+        YK_ASSERT_EQ(rtCall0(sp, "arr_rt_neg", "gcChurn", "Int", &out), YK_OK);
         YK_ASSERT_TRUE(out > 0);
         yk_gc_collect(sp);
         YkGcStats st{};
@@ -1197,25 +1217,25 @@ fun gcChurn(): Int {
 
 YK_TEST(m4ex2_phase3_runtime_bounds_utf8_and_gc) {
     const std::string src = R"(
-fun badSliceRange(): Int = arrayOf(1, 2, 3).asSlice(2, 2).size
-fun badSliceGet(): Int = arrayOf(1, 2, 3).asSlice(1, 2)[2]
-fun badMutSliceSet(): Int {
+public fun badSliceRange(): Int = arrayOf(1, 2, 3).asSlice(2, 2).size
+public fun badSliceGet(): Int = arrayOf(1, 2, 3).asSlice(1, 2)[2]
+public fun badMutSliceSet(): Int {
     val ms = arrayOf(1, 2, 3).asMutableSlice(1, 2)
     ms[-1] = 9
     return 0
 }
-fun badBinRead(): Int = Array<UByte>(3).readInt32LE(0)
-fun badBinSliceWrite(): Int {
+public fun badBinRead(): Int = Array<UByte>(3).readInt32LE(0)
+public fun badBinSliceWrite(): Int {
     val s = Array<UByte>(10).asMutableSlice(2, 6)
     s.writeFloat64BE(0, 1.0)
     return 0
 }
-fun badRemoveLast(): Int {
+public fun badRemoveLast(): Int {
     val l = ArrayList<Int>(4)
     return l.removeLast()
 }
 
-fun testComparableAndSort(): Int {
+public fun testComparableAndSort(): Int {
     val a = arrayOf("z", "a\u0000b", "a\u0000", "m")
     a.sort()
     val s0 = a[0]
@@ -1229,7 +1249,7 @@ fun testComparableAndSort(): Int {
     return if (okCmp && okD) 77 else 0
 }
 
-fun gcChurnPhase3(): Int {
+public fun gcChurnPhase3(): Int {
     var acc = 0
     var i = 0
     while (i < 120) {
@@ -1258,7 +1278,8 @@ fun gcChurnPhase3(): Int {
         yk_space_register_std_natives(sp);
         YK_ASSERT_EQ(yk_space_load_module_file(sp, YK_STD_YKB_PATH, nullptr, 0u), YK_OK);
         YK_ASSERT_EQ(yk_space_load_module(sp, bc.data(), bc.size(), nullptr, 0u), YK_OK);
-        YK_ASSERT_EQ(yk_space_call(sp, "p3_rt_test", fnName, nullptr, nullptr), YK_ERR_PANIC);
+        int32_t dummy = 0;
+        YK_ASSERT_EQ(rtCall0(sp, "p3_rt_test", fnName, "Int", &dummy), YK_ERR_PANIC);
         yk_space_destroy(sp);
     };
     expectPanic("badSliceRange");
@@ -1276,14 +1297,14 @@ fun gcChurnPhase3(): Int {
         YK_ASSERT_EQ(yk_space_load_module_file(sp, YK_STD_YKB_PATH, nullptr, 0u), YK_OK);
         YK_ASSERT_EQ(yk_space_load_module(sp, bc.data(), bc.size(), nullptr, 0u), YK_OK);
         int32_t cmpOk = 0;
-        YK_ASSERT_EQ(yk_space_call(sp, "p3_rt_test", "testComparableAndSort", nullptr, &cmpOk), YK_OK);
+        YK_ASSERT_EQ(rtCall0(sp, "p3_rt_test", "testComparableAndSort", "Int", &cmpOk), YK_OK);
         YK_ASSERT_EQ(cmpOk, 77);
 
         yk_gc_collect(sp);
         YkGcStats before{};
         yk_gc_stats(sp, &before);
         int32_t churnOut = 0;
-        YK_ASSERT_EQ(yk_space_call(sp, "p3_rt_test", "gcChurnPhase3", nullptr, &churnOut), YK_OK);
+        YK_ASSERT_EQ(rtCall0(sp, "p3_rt_test", "gcChurnPhase3", "Int", &churnOut), YK_OK);
         YK_ASSERT_TRUE(churnOut != 0);
         yk_gc_collect(sp);
         YkGcStats after{};
@@ -1297,29 +1318,29 @@ YK_TEST(m4ex3_std_ffi_runtime_security_and_gc) {
     const std::string src = R"(
 import std.ffi.*
 
-fun callMemScope(): Int = memScope { 42 }
-fun callReadCStr(): Int = if (readCString(0) == null) 1 else 0
-fun callReadCStrN(): Int = readCString(0, 0).length
-fun callReadWStr(): Int = if (readWideString(0) == null) 1 else 0
-fun callReadWStrN(): Int = readWideString(0, 0).length
-fun callReadBytesAlloc(): Int = readBytes(0, 0).size
-fun callReadBytesArr(): Int {
+public fun callMemScope(): Int = memScope { 42 }
+public fun callReadCStr(): Int = if (readCString(0) == null) 1 else 0
+public fun callReadCStrN(): Int = readCString(0, 0).length
+public fun callReadWStr(): Int = if (readWideString(0) == null) 1 else 0
+public fun callReadWStrN(): Int = readWideString(0, 0).length
+public fun callReadBytesAlloc(): Int = readBytes(0, 0).size
+public fun callReadBytesArr(): Int {
     readBytes(0, Array<UByte>(0))
     return 1
 }
-fun callReadBytesMut(): Int {
+public fun callReadBytesMut(): Int {
     readBytes(0, Array<UByte>(0).asMutableSlice())
     return 1
 }
-fun callWriteBytesArr(): Int {
+public fun callWriteBytesArr(): Int {
     writeBytes(0, Array<UByte>(0))
     return 1
 }
-fun callWriteBytesSlice(): Int {
+public fun callWriteBytesSlice(): Int {
     writeBytes(0, Array<UByte>(0).asSlice())
     return 1
 }
-fun callWriteBytesMut(): Int {
+public fun callWriteBytesMut(): Int {
     writeBytes(0, Array<UByte>(0).asMutableSlice())
     return 1
 }
@@ -1354,14 +1375,14 @@ fun captureAndClose(mode: Int): MemScope? {
     return escaped
 }
 
-fun callClosedOp(mode: Int, op: Int): Int {
+public fun callClosedOp(mode: Int, op: Int): Int {
     val s = captureAndClose(mode)!!
     val arr = arrayOf(1, 2, 3)
     return when (op) {
         0 -> if (s.wideString("hi") >= 0) 1 else 0
         1 -> if (s.wideString(null) == 0) 1 else 0
         2 -> if (s.cString("hi") >= 0) 1 else 0
-        3 -> if (s.cString(null) == 0) 1 else 0
+        3 -> if (s.cString(null) == 0) 0 else 1
         4 -> if (s.pin(arr) >= 0) 1 else 0
         5 -> if (s.pin(arr.asSlice(1, 2)) >= 0) 1 else 0
         6 -> if (s.pin(arr.asMutableSlice(0, 2)) >= 0) 1 else 0
@@ -1369,21 +1390,21 @@ fun callClosedOp(mode: Int, op: Int): Int {
     }
 }
 
-fun badNegCStrN(): String = readCString(0, -1)
-fun badNullCStrN(): String = readCString(0, 4)
-fun badNegWStrN(): String = readWideString(0, -1)
-fun badNullWStrN(): String = readWideString(0, 4)
-fun badNegBytes(): Int = readBytes(0, -1).size
-fun badNullReadBytes(): Int {
+public fun badNegCStrN(): String = readCString(0, -1)
+public fun badNullCStrN(): String = readCString(0, 4)
+public fun badNegWStrN(): String = readWideString(0, -1)
+public fun badNullWStrN(): String = readWideString(0, 4)
+public fun badNegBytes(): Int = readBytes(0, -1).size
+public fun badNullReadBytes(): Int {
     readBytes(0, Array<UByte>(4))
     return 1
 }
-fun badNullWriteBytes(): Int {
+public fun badNullWriteBytes(): Int {
     writeBytes(0, Array<UByte>(4))
     return 1
 }
 
-fun panicInsideMemScope(): Int {
+public fun panicInsideMemScope(): Int {
     return memScope {
         val pW = wideString("large-temp-wide-buffer-0123456789abcdef")
         val pC = cString("large-temp-cstr-buffer-0123456789abcdef")
@@ -1397,7 +1418,7 @@ fun panicInsideMemScope(): Int {
     }
 }
 
-fun okMemScopeRoundTrip(): Int {
+public fun okMemScopeRoundTrip(): Int {
     return memScope {
         val p = wideString("ok😀")
         val back = readWideString(p) ?: ""
@@ -1421,7 +1442,7 @@ fun okMemScopeRoundTrip(): Int {
         };
         for (const char* fn : disabledFns) {
             int32_t out = 0;
-            YK_ASSERT_EQ(yk_space_call(sp, "m4ex3_rt", fn, nullptr, &out), YK_ERR_PANIC);
+            YK_ASSERT_EQ(rtCall0(sp, "m4ex3_rt", fn, "Int", &out), YK_ERR_PANIC);
             YK_ASSERT_CONTAINS(yk_space_last_error(sp), "external interop is disabled in this space");
         }
         yk_space_destroy(sp);
@@ -1443,18 +1464,23 @@ fun okMemScopeRoundTrip(): Int {
                     int32_t op;
                 } args = {mode, op};
                 int32_t out = 0;
-                YK_ASSERT_EQ(yk_space_call(sp, "m4ex3_rt", "callClosedOp", &args, &out), YK_ERR_PANIC);
+                YK_ASSERT_EQ(rtCall(sp, "m4ex3_rt", "callClosedOp", {"Int", "Int"}, "Int", &args, &out), YK_ERR_PANIC);
                 YK_ASSERT_CONTAINS(yk_space_last_error(sp), "MemScope has already been closed");
             }
         }
 
-        for (const char* badFn : {"badNegCStrN", "badNullCStrN", "badNegWStrN", "badNullWStrN", "badNegBytes", "badNullReadBytes", "badNullWriteBytes"}) {
-            YK_ASSERT_EQ(yk_space_call(sp, "m4ex3_rt", badFn, nullptr, nullptr), YK_ERR_PANIC);
+        for (const char* badFn : {"badNegCStrN", "badNullCStrN", "badNegWStrN", "badNullWStrN"}) {
+            YkString* dummyStr = nullptr;
+            YK_ASSERT_EQ(rtCall0(sp, "m4ex3_rt", badFn, "String", &dummyStr), YK_ERR_PANIC);
+        }
+        for (const char* badFn : {"badNegBytes", "badNullReadBytes", "badNullWriteBytes"}) {
+            int32_t dummyInt = 0;
+            YK_ASSERT_EQ(rtCall0(sp, "m4ex3_rt", badFn, "Int", &dummyInt), YK_ERR_PANIC);
         }
 
         // 先预热一次正常调用，再记录 GC 基线并压测 memScope 内 panic 回卷回收
         int32_t okOut = 0;
-        YK_ASSERT_EQ(yk_space_call(sp, "m4ex3_rt", "okMemScopeRoundTrip", nullptr, &okOut), YK_OK);
+        YK_ASSERT_EQ(rtCall0(sp, "m4ex3_rt", "okMemScopeRoundTrip", "Int", &okOut), YK_OK);
         YK_ASSERT_EQ(okOut, 88);
 
         yk_gc_collect(sp);
@@ -1463,12 +1489,12 @@ fun okMemScopeRoundTrip(): Int {
 
         for (int i = 0; i < 25; ++i) {
             int32_t out = 0;
-            YK_ASSERT_EQ(yk_space_call(sp, "m4ex3_rt", "panicInsideMemScope", nullptr, &out), YK_ERR_PANIC);
+            YK_ASSERT_EQ(rtCall0(sp, "m4ex3_rt", "panicInsideMemScope", "Int", &out), YK_ERR_PANIC);
             YK_ASSERT_CONTAINS(yk_space_last_error(sp), "memscope-boom");
         }
 
         okOut = 0;
-        YK_ASSERT_EQ(yk_space_call(sp, "m4ex3_rt", "okMemScopeRoundTrip", nullptr, &okOut), YK_OK);
+        YK_ASSERT_EQ(rtCall0(sp, "m4ex3_rt", "okMemScopeRoundTrip", "Int", &okOut), YK_OK);
         YK_ASSERT_EQ(okOut, 88);
 
         yk_gc_collect(sp);

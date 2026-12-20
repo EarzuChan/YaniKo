@@ -1,0 +1,6 @@
+#ifndef YK_TESTS_HOST_BATCH5_THREAD_BIND_TESTS_H
+#define YK_TESTS_HOST_BATCH5_THREAD_BIND_TESTS_H
+
+int runBatch5R08R09R13RegressionTests();
+
+#endif

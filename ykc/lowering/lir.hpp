@@ -214,10 +214,12 @@ struct LirFunction {
     bool isStructMethod = false;
     bool isCtor = false;
     bool isClosureEntry = false;
+    bool isTestEntry = false;
     bool isExported = false;
     bool isImported = false;
     std::string ownerNamespace;
     std::string exportSymbolKey;
+    std::string closureTypeSig;
     std::string importModule;
     uint64_t sigHash = 0;
     uint32_t importIndex = INVALID_LIR_ID;
@@ -270,6 +272,7 @@ struct LirModule {
     std::vector<HostTypeContract> hostTypeContracts;
     std::vector<HostValueArrayDesc> valueArrayDescs;
     std::vector<HostNativeReq> nativeRequirements;
+    std::vector<HostExportFuncContract> hostExportFuncs;
     std::vector<LirTypeMigrationMeta> typeMigrationMetas;
     int32_t initFuncIndex = -1;
     int32_t mainFuncIndex = -1;

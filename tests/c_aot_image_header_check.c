@@ -9,14 +9,18 @@ int yk_c_aot_image_header_smoke(YkSpace* sp, double a, double b) {
         yk_panic(sp, "smoke");
     }
     double r = fmod(a, b);
-    uint32_t slot = YK_MODULE_SLOT;
+    const YkAotImportSlot* (*import_get_fn)(YkSpace*, uint32_t, uint32_t) = yk_space_import_get;
+    void* (*aot_alloc_fn)(YkSpace*, uint32_t, const YkTypeDesc*, size_t) = yk_aot_alloc;
     YkTypeWitness w = yk_derive_nullable_witness(yk_make_type_witness(YK_STRING_TYPE_ID, "String", 0u));
     YkCallbackSigDesc cb_sig = {0u, (uint8_t)YK_TYPE_UNIT, YK_CB_HFA_NONE, 0u, 1u, 0u, 0u, 0u, 1u, NULL};
     void* (*cb_alloc_fn)(YkSpace*, YkClosure*, const YkCallbackSigDesc*, uint8_t) = yk_callback_alloc;
+    YkClosure* (*clo_new_fn)(YkSpace*, uint32_t, YkClosureEntryFn, void*, uint32_t, const char*) = yk_aot_closure_new;
     (void)r;
-    (void)slot;
+    (void)import_get_fn;
+    (void)aot_alloc_fn;
     (void)w;
     (void)cb_sig;
     (void)cb_alloc_fn;
+    (void)clo_new_fn;
     return 0;
 }

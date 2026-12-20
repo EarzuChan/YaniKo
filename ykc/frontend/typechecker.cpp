@@ -5839,6 +5839,7 @@ void TypeChecker::collectAndCheckTypes(HirModule& mod) {
         sig.sourceFile = file;
         sig.visibility = f.visibility;
         sig.isPrelude = f.isPrelude;
+        sig.isTestEntry = f.isTestEntry;
         sig.isOperator = f.isOperator;
         sig.isInfix = f.isInfix;
         sig.isInline = f.isInline;
@@ -5858,6 +5859,7 @@ void TypeChecker::collectAndCheckTypes(HirModule& mod) {
         hf.isInline = f.isInline;
         hf.isPublishedApi = sig.isPublishedApi;
         hf.isPrelude = f.isPrelude;
+        hf.isTestEntry = f.isTestEntry;
         hf.isExprBody = f.isExprBody;
 
         // 解析 @Native("name") 与 @External("dll", name = "...") 注解

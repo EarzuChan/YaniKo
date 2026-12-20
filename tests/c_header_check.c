@@ -12,6 +12,14 @@
 #error "unexpected YK_DEV_ABI_VERSION"
 #endif
 
+#if YK_RUNTIME_ABI_VERSION != 20u
+#error "unexpected YK_RUNTIME_ABI_VERSION"
+#endif
+
+#if YK_BYTECODE_MAJOR_VERSION != 2u
+#error "unexpected YK_BYTECODE_MAJOR_VERSION"
+#endif
+
 typedef struct YkSmokeVec2 {
     float x;
     float y;
@@ -93,6 +101,7 @@ int yk_c_header_smoke(void) {
     if (space != 0) {
         void* out_obj = 0;
         YkClosure* out_clo = 0;
+        YkFuncHandle* out_fh = 0;
         YkArray* out_arr = 0;
         size_t elem_cnt = 0u;
         (void)YK_BIND_NATIVE_FN0(space, "mod.ping", yk_smoke_native_fn, YK_SIG_UNIT);
@@ -106,6 +115,17 @@ int yk_c_header_smoke(void) {
         (void)YK_CALL_METHOD(space, "mod.Window", out_obj, "resize", YK_SIG_UNIT, &sample_i32, 0, YK_SIG_INT);
         (void)YK_HOST_CLOSURE0(space, yk_smoke_closure_fn, 0, 0, 0u, 0, &out_clo, YK_SIG_INT);
         (void)YK_HOST_CLOSURE(space, yk_smoke_closure_fn, 0, 0, 0u, 0, &out_clo, YK_SIG_INT, YK_SIG_INT);
+        (void)YK_RESOLVE_FUNC0(space, "mod", "ping", YK_SIG_UNIT, &out_fh);
+        (void)YK_RESOLVE_FUNC(space, "mod", "eval", YK_SIG_INT, &out_fh, YK_SIG_INT);
+        (void)yk_func_handle_call(space, out_fh, &sample_i32, &sample_i32);
+        (void)yk_func_handle_release(space, out_fh);
+        (void)YK_CALL_FUNC0(space, "mod", "ping", YK_SIG_UNIT, 0);
+        (void)YK_CALL_FUNC(space, "mod", "eval", YK_SIG_INT, &sample_i32, &sample_i32, YK_SIG_INT);
+        (void)YK_UNBIND_CALL0(space, "mod", "ping", YK_SIG_UNIT);
+        (void)YK_UNBIND_CALL(space, "mod", "eval", YK_SIG_INT, YK_SIG_INT);
+        (void)YK_CLOSURE_CALL0(space, out_clo, YK_SIG_INT, &sample_i32);
+        (void)YK_CLOSURE_CALL(space, out_clo, YK_SIG_INT, &sample_i32, &sample_i32, YK_SIG_INT);
+        (void)yk_space_call_test_entry(space, "mod", "ykTestEntry0");
         (void)YK_ARRAY_NEW_VALUES(space, "mod.Vec2", 0, 0, &out_arr);
         (void)YK_ARRAY_DATA_RO(YkSmokeVec2, space, out_arr, "mod.Vec2", &elem_cnt);
         (void)YK_ARRAY_DATA_MUT(YkSmokeVec2, space, out_arr, "mod.Vec2", &elem_cnt);
@@ -135,9 +155,27 @@ int yk_c_header_smoke(void) {
     YkStatus (*fn_vroot_create)(YkSpace*, const char*, const void*, YkValueRoot**) = yk_value_root_create;
     const void* (*fn_vroot_get)(const YkValueRoot*) = yk_value_root_get;
     YkStatus (*fn_vroot_set)(YkValueRoot*, const void*) = yk_value_root_set;
-    void (*fn_vroot_destroy)(YkValueRoot*) = yk_value_root_destroy;
+    YkStatus (*fn_vroot_destroy)(YkValueRoot*) = yk_value_root_destroy;
+    YkStatus (*fn_sp_destroy)(YkSpace*) = yk_space_destroy;
+    YkStatus (*fn_set_hook)(YkSpace*, YkPanicHookFn, void*) = yk_space_set_panic_hook;
+    YkStatus (*fn_set_frames)(YkSpace*, uint32_t) = yk_space_set_vm_max_frames;
+    YkStatus (*fn_set_ext)(YkSpace*, int) = yk_space_set_external_enabled;
+    YkStatus (*fn_root_add)(YkSpace*, void*) = yk_root_add;
+    YkStatus (*fn_root_rm)(YkSpace*, void*) = yk_root_remove;
+    YkStatus (*fn_gc)(YkSpace*) = yk_gc_collect;
+    YkStatus (*fn_gc_stress)(YkSpace*, int) = yk_space_set_gc_stress;
+    YkStatus (*fn_bind_ex)(YkSpace*, const char*, YkNativeExFn, void*, YkHostCleanupFn, const YkHostFuncSig*) = yk_space_bind_native_ex;
+    YkStatus (*fn_set_ctx)(YkSpace*, const void*, void*, YkHostCleanupFn) = yk_space_set_host_context;
+    void* (*fn_get_ctx)(const YkSpace*, const void*) = yk_space_get_host_context;
     YkStatus (*fn_copy_val)(YkSpace*, YkSpace*, const char*, const void*, void*) = yk_space_copy_value;
     YkStatus (*fn_host_clo)(YkSpace*, const YkHostFuncSig*, YkHostClosureFn, void*, YkHostCleanupFn, uint32_t, void* const*, YkClosure**) = yk_closure_from_host;
+    YkStatus (*fn_clo_call)(YkSpace*, YkClosure*, const YkHostFuncSig*, void*, void*) = yk_closure_call;
+    YkStatus (*fn_res_func)(YkSpace*, const char*, const char*, const YkHostFuncSig*, YkFuncHandle**) = yk_space_resolve_func;
+    YkStatus (*fn_fh_rel)(YkSpace*, YkFuncHandle*) = yk_func_handle_release;
+    YkStatus (*fn_fh_call)(YkSpace*, YkFuncHandle*, void*, void*) = yk_func_handle_call;
+    YkStatus (*fn_sp_call)(YkSpace*, const char*, const char*, const YkHostFuncSig*, void*, void*) = yk_space_call;
+    YkStatus (*fn_sp_unbind)(YkSpace*, const char*, const char*, const YkHostFuncSig*) = yk_space_unbind_call;
+    YkStatus (*fn_sp_test)(YkSpace*, const char*, const char*) = yk_space_call_test_entry;
     YkBytecodePatch smoke_patch = {0, 0u};
     YkStatus (*fn_hot_replace_mods)(YkSpace*, const YkBytecodePatch*, size_t) = yk_space_hot_replace_modules;
     YkStatus (*fn_hot_replace_mod)(YkSpace*, const uint8_t*, size_t) = yk_space_hot_replace_module;
@@ -158,6 +196,17 @@ int yk_c_header_smoke(void) {
     void (*fn_dev_cb)(YkDevSession*, YkDevEventFn, void*) = yk_dev_set_event_callback;
     YkDevStatus (*fn_dev_poll)(YkDevSession*, const YkDevEvent**) = yk_dev_poll;
     YkDevStatus (*fn_dev_wait_poll)(YkDevSession*, uint32_t, const YkDevEvent**) = yk_dev_wait_and_poll;
+    (void)fn_sp_destroy;
+    (void)fn_set_hook;
+    (void)fn_set_frames;
+    (void)fn_set_ext;
+    (void)fn_root_add;
+    (void)fn_root_rm;
+    (void)fn_gc;
+    (void)fn_gc_stress;
+    (void)fn_bind_ex;
+    (void)fn_set_ctx;
+    (void)fn_get_ctx;
     (void)opts;
     (void)frame_info;
     (void)stats;
@@ -203,6 +252,13 @@ int yk_c_header_smoke(void) {
     (void)fn_vroot_destroy;
     (void)fn_copy_val;
     (void)fn_host_clo;
+    (void)fn_clo_call;
+    (void)fn_res_func;
+    (void)fn_fh_rel;
+    (void)fn_fh_call;
+    (void)fn_sp_call;
+    (void)fn_sp_unbind;
+    (void)fn_sp_test;
     (void)smoke_patch;
     (void)fn_hot_replace_mods;
     (void)fn_hot_replace_mod;

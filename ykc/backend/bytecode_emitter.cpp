@@ -232,6 +232,7 @@ std::vector<uint8_t> emitBytecode(const LirModule& mod, DiagnosticEngine& diag) 
     // 预生成每函数指令与常量池项
     struct EmittedFunc {
         std::string name;
+        std::string closureTypeSig;
         uint32_t fileIndex = 0;
         uint32_t retTypeIdx = 0;
         uint8_t firstParamMutRef = 0;
@@ -352,6 +353,7 @@ std::vector<uint8_t> emitBytecode(const LirModule& mod, DiagnosticEngine& diag) 
 
         EmittedFunc ef;
         ef.name = fn.name;
+        ef.closureTypeSig = fn.closureTypeSig;
         ef.fileIndex = internFile(fn.sourceFile);
         ef.retTypeIdx = mod.types.isValid(fn.returnType) ? fn.returnType : 0u;
         ef.firstParamMutRef = fn.firstParamIsMutatingRef ? 1u : 0u;
@@ -1237,6 +1239,7 @@ std::vector<uint8_t> emitBytecode(const LirModule& mod, DiagnosticEngine& diag) 
 
     for (const auto& ef : emittedFuncs) {
         writeString(out, ef.name);
+        writeString(out, ef.closureTypeSig);
         writeU32(out, ef.fileIndex);
         writeU32(out, ef.retTypeIdx);
         writeU8(out, ef.firstParamMutRef);
@@ -1444,7 +1447,41 @@ std::vector<uint8_t> emitBytecode(const LirModule& mod, DiagnosticEngine& diag) 
         }
     }
 
-    // M6.4（v1.4）：热替换稳定迁移身份与结构布局指纹尾段
+    // .ykb 2.0：顶层函数宿主解析契约表与专用单元测试入口表（B8-7）
+    writeU32(out, static_cast<uint32_t>(mod.hostExportFuncs.size()));
+    for (const auto& hf : mod.hostExportFuncs) {
+        writeString(out, hf.qualifiedName);
+        writeString(out, hf.shortName);
+        writeU8(out, hf.isRootNs ? 1u : 0u);
+        writeU8(out, hf.visibility);
+        writeU8(out, hf.hasHiddenContext ? 1u : 0u);
+        writeU32(out, static_cast<uint32_t>(hf.paramTypeSigs.size()));
+        for (const auto& ps : hf.paramTypeSigs) {
+            writeString(out, ps);
+        }
+        writeString(out, hf.retTypeSig);
+        writeString(out, hf.exportSymbolKey);
+        writeU64(out, hf.sigHash);
+    }
+
+    struct YkbTestEntry {
+        std::string symbol;
+        uint32_t funcIdx = 0;
+    };
+    std::vector<YkbTestEntry> ykbTestEntries;
+    for (size_t fi = 0; fi < mod.functions.size(); ++fi) {
+        const auto& fn = mod.functions[fi];
+        if (fn.isTestEntry && !fn.isImported && fn.paramTypes.empty()) {
+            ykbTestEntries.push_back(YkbTestEntry{fn.name, static_cast<uint32_t>(fi)});
+        }
+    }
+    writeU32(out, static_cast<uint32_t>(ykbTestEntries.size()));
+    for (const auto& te : ykbTestEntries) {
+        writeString(out, te.symbol);
+        writeU32(out, te.funcIdx);
+    }
+
+    // 热替换稳定迁移身份与结构布局指纹段
     for (size_t ti = 0; ti < mod.types.allTypes().size(); ++ti) {
         LirTypeMigrationMeta meta{};
         if (ti < mod.typeMigrationMetas.size()) {

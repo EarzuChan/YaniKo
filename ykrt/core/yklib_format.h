@@ -27,7 +27,7 @@ extern "C" {
 
 /* 与 compiler.h / plugin.h / ykb_format.h 编译期静态核对一致的期望 ABI 常量 */
 #define YK_YKLIB_EXPECTED_COMPILER_ABI 1u
-#define YK_YKLIB_EXPECTED_YKB_MINOR 4u
+#define YK_YKLIB_EXPECTED_YKB_MINOR 0u
 #define YK_YKLIB_EXPECTED_PLUGIN_ABI 7u
 
 /* .yklib 节类型与架构标记 */

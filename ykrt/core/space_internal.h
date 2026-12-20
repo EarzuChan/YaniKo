@@ -11,26 +11,17 @@ extern "C" {
 #endif
 
 typedef struct YkLoadedImage YkLoadedImage;
+typedef struct YkAotModuleInstance YkAotModuleInstance;
 
 typedef struct YkVmImportTarget {
     void* vm_module;
     uint32_t vm_func_idx;
 } YkVmImportTarget;
 
-typedef struct YkSpaceModuleSlot {
-    YkLoadedImage* image;
-    const YkModuleDesc* desc;
-    void* globals;
-    void* globals_alloc;
-    uint8_t* global_states;
-    YkNativeFn* natives;
-    void** externals;
-    void** imports;
-    YkVmImportTarget* import_vm_targets;
-    YkSingletonSlot* singletons;
-    uint8_t failed;
-    char* failed_module_name;
-} YkSpaceModuleSlot;
+typedef struct YkGcVersionWork {
+    void* vm_version;
+    uint32_t aot_inst_id;
+} YkGcVersionWork;
 
 typedef enum YkNativeValProvideKind {
     YK_PROVIDE_VALUE = 1,
@@ -60,9 +51,18 @@ typedef struct YkNativeValProvider {
     YkStoredHostArg* ctor_args;
 } YkNativeValProvider;
 
+struct YkNativeBinding {
+    YkSpace* space;
+    YkNativeExFn fn;
+    void* user_data;
+    YkHostCleanupFn cleanup;
+    uint32_t refs;
+};
+
 typedef struct YkNativeEntry {
     char* name;
     YkNativeFn fn;
+    YkNativeBinding* binding;
     uint8_t is_internal_std;
     uint8_t is_val;
     uint32_t param_count;
@@ -109,6 +109,12 @@ typedef struct YkGcLargeBlock {
     YkObjHeader* payload;
 } YkGcLargeBlock;
 
+typedef struct YkHostContextSlot {
+    const void* key;
+    void* context;
+    YkHostCleanupFn cleanup;
+} YkHostContextSlot;
+
 typedef struct YkExplicitRoot {
     void* obj;
     uint32_t ref_count;
@@ -119,6 +125,7 @@ typedef struct YkHostClosureEnv {
     YkHostClosureFn fn;
     void* user_data;
     YkHostCleanupFn cleanup;
+    char* owned_type_sig;
     uint32_t captured_ref_count;
     uint32_t pad;
     void* captured_refs[1];
@@ -158,6 +165,31 @@ typedef struct YkProvenBodyOverride {
     uint64_t effective_hash;
 } YkProvenBodyOverride;
 
+typedef struct YkSigAbiLayout {
+    uint32_t size;
+    uint32_t align;
+    uint8_t is_ref;
+    uint8_t allows_null;
+    uint64_t ref_type_id;
+} YkSigAbiLayout;
+
+typedef struct YkImplicitCallBinding YkImplicitCallBinding;
+
+/* 热替换候选视图撤销日志项：存量对象或闭包、复合值根描述符及其旧值 */
+typedef struct YkHeapUndoEntry {
+    YkObjHeader* obj;
+    YkValueRoot* value_root;
+    YkTypeDesc* owned_desc;
+    const YkTypeDesc* old_desc;
+    void* old_vm_ctx;
+    const char* old_type_sig;
+} YkHeapUndoEntry;
+
+struct YkHeapMigrationUndo {
+    YkHeapUndoEntry* entries;
+    size_t count;
+};
+
 struct YkValueRoot {
     YkSpace* space;
     struct YkValueRoot* prev;
@@ -183,13 +215,21 @@ struct YkSpace {
     uintptr_t stack_low_limit;
     uintptr_t stack_high_limit;
     void* vm_state;
-    YkSpaceModuleSlot* modules;
-    uint32_t module_cap;
-    YkSpaceModuleSlot* retired_aot_modules;
-    uint32_t retired_aot_count;
-    uint32_t retired_aot_cap;
+
+    /* AOT 装载实例表（按实例号索引，0 号保留，实例物理释放后实例号才可复用）与活跃实例列表 */
+    YkAotModuleInstance** aot_instances;
+    uint32_t aot_instance_cap;
+    uint32_t aot_next_id_hint;
+    YkAotModuleInstance** aot_active;
+    uint32_t aot_active_count;
+    uint32_t aot_active_cap;
     YkUnwindEntry* unwind_top;
     YkActiveCallbackCall* active_callbacks;
+
+    /* 空间级宿主上下文槽 */
+    YkHostContextSlot* host_contexts;
+    uint32_t host_context_count;
+    uint32_t host_context_cap;
 
     /* 原生函数、@Native val 提供项与宿主类型契约按空间注册表 */
     YkNativeEntry* natives;
@@ -223,6 +263,10 @@ struct YkSpace {
     YkObjHeader** gc_mark_stack;
     size_t gc_mark_cap;
     size_t gc_mark_top;
+    YkGcVersionWork* gc_version_stack;
+    size_t gc_version_cap;
+    size_t gc_version_top;
+    uint32_t gc_version_epoch;
     YkExplicitRoot* explicit_roots;
     uint32_t explicit_root_count;
     uint32_t explicit_root_cap;
@@ -250,11 +294,21 @@ struct YkSpace {
     uint32_t singleton_init_cap;
     uint64_t identity_rng_state;
     const YkHotSwapOverlayOps* hot_swap_overlay;
+    const YkHeapMigrationUndo* hot_swap_undo;
+    uint64_t hot_swap_generation;
     YkProvenBodyOverride* proven_body_overrides;
     uint32_t proven_body_override_count;
     uint32_t proven_body_override_cap;
     YkProvenBodyOverride* pending_body_overrides;
     uint32_t pending_body_override_count;
+
+    /* 显式导出函数调用句柄与一次性调用隐式契约保护表（B8-7） */
+    YkFuncHandle** func_handles;
+    uint32_t func_handle_count;
+    uint32_t func_handle_cap;
+    YkImplicitCallBinding* implicit_call_bindings;
+    uint32_t implicit_call_binding_count;
+    uint32_t implicit_call_binding_cap;
 };
 
 static inline uint8_t ykrt_obj_mark(const YkObjHeader* hdr) {
@@ -273,6 +327,18 @@ int32_t ykrt_string_cmp(const YkString* a, const YkString* b);
 void ykrt_space_enter(YkSpace* space);
 void ykrt_space_leave(YkSpace* space);
 YkStatus ykrt_space_check_thread_access(YkSpace* space);
+/* 当前线程是否允许改写空间状态（含 last_error），供参数错误诊断前判断 */
+int ykrt_space_thread_owns(const YkSpace* space);
+/* 仅核对线程归属（固定线程不符返回拒绝，其他线程正在执行时终止进程），不涉及 Finalizer 状态 */
+YkStatus ykrt_space_check_thread_affinity(YkSpace* space);
+/* 公开入口的线程门禁：被固定到其他线程时返回拒绝且不改写 last_error 与任何空间状态 */
+#define YKRT_GATE_OR_RETURN(space)                                                                                                                                                                                                             \
+    do {                                                                                                                                                                                                                                       \
+        YkStatus ykrt_gate_st_ = ykrt_space_check_thread_access(space);                                                                                                                                                                        \
+        if (ykrt_gate_st_ != YK_OK) {                                                                                                                                                                                                          \
+            return ykrt_gate_st_;                                                                                                                                                                                                              \
+        }                                                                                                                                                                                                                                      \
+    } while (0)
 void ykrt_space_format_error(YkSpace* space, const char* fmt, ...);
 YkStatus ykrt_space_register_internal_native(YkSpace* space, const char* name, YkNativeFn fn);
 void ykrt_gc_init_space(YkSpace* space);
@@ -289,7 +355,9 @@ uint8_t ykrt_callback_is_closed(const YkCallbackHandle* handle);
 void ykrt_callback_close(YkSpace* space, YkCallbackHandle* handle);
 void ykrt_callback_sweep_orphan(YkSpace* space, YkCallbackHandle* handle);
 void ykrt_callback_destroy_space(YkSpace* space);
-void ykrt_scan_vm_roots(YkSpace* space, YkRootVisitFn visitor, void* ctx);
+void ykrt_scan_vm_roots(YkSpace* space, YkRootVisitFn visitor, YkVersionVisitFn ver_visitor, void* ctx);
+void ykrt_trace_retired_vm_version(YkSpace* space, void* version, YkRootVisitFn visitor, YkVersionVisitFn ver_visitor, void* ctx);
+void ykrt_release_unmarked_vm_versions(YkSpace* space, uint32_t epoch);
 void ykrt_vm_closure_trampoline(YkSpace* space, void* env, void* vm_ctx, const void* args, void* ret);
 void ykrt_call_vm_vmethod(YkSpace* space, void* vm_module, uint32_t vm_func_idx, void* args, void* ret);
 
@@ -297,8 +365,19 @@ YkStatus ykrt_image_acquire_from_memory(YkSpace* space, const uint8_t* data, siz
 YkStatus ykrt_image_acquire_from_file(YkSpace* space, const wchar_t* full_path, YkLoadedImage** out_image);
 void ykrt_image_release(YkLoadedImage* image);
 const YkModuleDesc* ykrt_image_desc(const YkLoadedImage* image);
-uint32_t ykrt_image_slot_id(const YkLoadedImage* image);
 YkStatus ykrt_yklib_select_runtime_payload(const uint8_t* yklib_data, size_t yklib_size, int prefer_aot, int allow_fallback, int vm_available, const uint8_t** out_payload, size_t* out_payload_size, char* err_buf, size_t err_cap);
+
+uint64_t ykrt_compute_array_class_type_id(const char* elem_sig, size_t elem_len);
+int ykrt_is_builtin_pure_value_prim_sig(const char* sig, size_t sig_len, uint32_t* out_size, uint32_t* out_align);
+int ykrt_resolve_sig_abi_layout(const YkSpace* space, const char* loading_mod, uint32_t loading_type_count, const YkTypeContractDesc* loading_types, const char* sig, size_t sig_len, uint32_t depth, YkSigAbiLayout* out);
+const YkTypeContractDesc* ykrt_find_type_contract_in_space_or_loading(const YkSpace* space, const char* loading_mod, uint32_t loading_type_count, const YkTypeContractDesc* loading_types, const char* qname, size_t qname_len);
+const YkModuleDesc* ykrt_find_loaded_aot_module(const YkSpace* space, const char* module_name);
+int ykrt_find_loaded_host_export_funcs(const YkSpace* space, const char* module_name, int* out_is_aot, const YkModuleDesc** out_aot_desc, const YkHostExportFuncDesc** out_funcs, uint32_t* out_count);
+YkStatus ykrt_run_protected_export_call(YkSpace* space, int is_aot, const YkModuleDesc* aot_desc, const char* vm_mod_name, const char* symbol_key, void* args, void* ret, void* heap_args_to_free);
+YkStatus ykrt_run_protected_aot_fn(YkSpace* space, YkAotFuncFn fn, uint32_t inst_id, void* args, void* ret);
+void ykrt_space_debug_version_stats(const YkSpace* space, uint32_t* out_active_aot, uint32_t* out_retired_aot, uint32_t* out_retired_vm);
+YkStatus ykrt_run_protected_vm_test_entry(YkSpace* space, const char* module_name, const char* entry_symbol);
+YkStatus ykrt_run_protected_closure_entry(YkSpace* space, YkClosure* closure, void* args, void* ret);
 
 #ifdef __cplusplus
 }

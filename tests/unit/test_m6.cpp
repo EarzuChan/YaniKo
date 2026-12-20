@@ -1,5 +1,6 @@
 #include "backend/bytecode_emitter.hpp"
 #include "core/dev_bridge.h"
+#include "core/image_meta.h"
 #include "core/yklib_format.h"
 #include "frontend/hir_visit.hpp"
 #include "frontend/lexer.hpp"
@@ -42,10 +43,20 @@ namespace {
 
 namespace fs = std::filesystem;
 
-static_assert(YK_RUNTIME_ABI_VERSION >= 16u, "M6.4 requires bumped YK_RUNTIME_ABI_VERSION");
-static_assert(YK_BYTECODE_MAJOR_VERSION == 1u, "M6.4 bytecode major version must be 1");
-static_assert(YK_YKB_FORMAT_MAJOR == 1u && YK_YKB_FORMAT_MINOR >= 4u, "M6.4 requires .ykb format >= 1.4");
+static_assert(YK_RUNTIME_ABI_VERSION == 20u, "Batch 6 .ykmeta image metadata requires YK_RUNTIME_ABI_VERSION == 20");
+static_assert(YK_BYTECODE_MAJOR_VERSION == 2u, "Batch 1 bytecode major version must be 2");
+static_assert(YK_YKB_FORMAT_MAJOR == 2u && YK_YKB_FORMAT_MINOR == 0u, "Batch 1 requires .ykb format 2.0");
 static_assert(sizeof(YkTypeWitness) == 24u, "YkTypeWitness must remain 24 bytes");
+
+YkStatus m6Call0(YkSpace* sp, const char* mod, const char* fn, const char* retSig, void* ret) {
+    const YkHostFuncSig sig{0u, 0u, nullptr, retSig};
+    return yk_space_call(sp, mod, fn, &sig, nullptr, ret);
+}
+
+YkStatus m6Call(YkSpace* sp, const char* mod, const char* fn, std::initializer_list<const char*> params, const char* retSig, void* args, void* ret) {
+    const YkHostFuncSig sig{0u, static_cast<uint32_t>(params.size()), params.size() > 0u ? params.begin() : nullptr, retSig};
+    return yk_space_call(sp, mod, fn, &sig, args, ret);
+}
 
 struct ProcOut {
     int exitCode = -1;
@@ -980,10 +991,10 @@ YK_TEST(m6_2a_legacy_version_and_std_internal_native_rejection) {
         const uint8_t* ptr = yk_compile_output_bytes(res.get(), &sz);
         std::vector<uint8_t> legacyYkb(ptr, ptr + sz);
         YK_ASSERT_TRUE(legacyYkb.size() > 8u);
-        // 校验当前产物头版本号为 1.4，再篡改为旧 0.17
-        YK_ASSERT_EQ(legacyYkb[4], 1u);
+        // 校验当前产物头版本号为 2.0，再篡改为旧 0.17
+        YK_ASSERT_EQ(legacyYkb[4], 2u);
         YK_ASSERT_EQ(legacyYkb[5], 0u);
-        YK_ASSERT_EQ(legacyYkb[6], 4u);
+        YK_ASSERT_EQ(legacyYkb[6], 0u);
         YK_ASSERT_EQ(legacyYkb[7], 0u);
         legacyYkb[4] = 0u;
         legacyYkb[5] = 0u;
@@ -1542,7 +1553,7 @@ fun main(): Int = 0
             YK_ASSERT_EQ(yk_space_load_module_file(sp.get(), modPath.string().c_str(), nullptr, 0u), YK_OK);
 
             YkString* outStr = nullptr;
-            YK_ASSERT_EQ(yk_space_call(sp.get(), "nh_mod", "exerciseNativeHandle", nullptr, &outStr), YK_OK);
+            YK_ASSERT_EQ(m6Call0(sp.get(), "nh_mod", "exerciseNativeHandle", "String", &outStr), YK_OK);
             YK_ASSERT_TRUE(outStr != nullptr);
             YK_ASSERT_EQ(std::string(yk_string_data(outStr), yk_string_len(outStr)), "NativeHandle@333");
         }
@@ -1562,7 +1573,8 @@ YK_TEST(m6_2_host_closure_signature_ownership_and_active_capture) {
     YK_ASSERT_EQ(identity(42), 42.0f);
     YK_ASSERT_EQ(answer(), 42.0f);
     float out = 0.0f;
-    YK_ASSERT_EQ(yk_closure_call(other, answer, nullptr, &out), YK_ERR_INVALID_ARG);
+    const YkHostFuncSig float0Sig{0u, 0u, nullptr, "Float"};
+    YK_ASSERT_EQ(yk_closure_call(other, answer, &float0Sig, nullptr, &out), YK_ERR_INVALID_ARG);
     YK_ASSERT_EQ(out, 0.0f);
 
     YkHostFuncSig sig{0u, 0u, nullptr, "Int"};
@@ -1576,7 +1588,7 @@ YK_TEST(m6_2_host_closure_signature_ownership_and_active_capture) {
     YK_ASSERT_EQ(yk_closure_from_host(owner, &sig, call, &ctx, cleanup, 0u, nullptr, &ctx.closure), YK_OK);
     yk_root_add(owner, ctx.closure);
     int32_t during = -1;
-    YK_ASSERT_EQ(yk_closure_call(owner, ctx.closure, nullptr, &during), YK_OK);
+    YK_ASSERT_EQ(yk_closure_call(owner, ctx.closure, &sig, nullptr, &during), YK_OK);
     YK_ASSERT_EQ(during, 0);
     yk_gc_collect(owner);
     YK_ASSERT_EQ(ctx.cleanups, 1);
@@ -1751,28 +1763,28 @@ public fun closeStashedCallback(): Boolean {
 
         // 默认 external_enabled == 0 时，nativeCallback 与 tryNativeCallback 均必须立即 panic 拒绝
         int32_t outRc = 0;
-        YK_ASSERT_EQ(yk_space_call(sp.get(), "cb_guard", "tryAllocWhenDisabled", nullptr, &outRc), YK_ERR_PANIC);
+        YK_ASSERT_EQ(m6Call0(sp.get(), "cb_guard", "tryAllocWhenDisabled", "Int", &outRc), YK_ERR_PANIC);
         YK_ASSERT_CONTAINS(std::string(yk_space_last_error(sp.get())), "external interop is disabled in this space");
 
-        YK_ASSERT_EQ(yk_space_call(sp.get(), "cb_guard", "tryResultAllocWhenDisabled", nullptr, &outRc), YK_ERR_PANIC);
+        YK_ASSERT_EQ(m6Call0(sp.get(), "cb_guard", "tryResultAllocWhenDisabled", "Int", &outRc), YK_ERR_PANIC);
         YK_ASSERT_CONTAINS(std::string(yk_space_last_error(sp.get())), "external interop is disabled in this space");
 
         // 开启 external_enabled 后正常分配；随后关闭 external_enabled 时读取 cb.address 也必须拦截，而 close() 仍安全释放
         yk_space_set_external_enabled(sp.get(), 1);
         uint8_t edgesOk = 0;
-        YK_ASSERT_EQ(yk_space_call(sp.get(), "cb_guard", "runConcreteGenericEdges", nullptr, &edgesOk), YK_OK);
+        YK_ASSERT_EQ(m6Call0(sp.get(), "cb_guard", "runConcreteGenericEdges", "Boolean", &edgesOk), YK_OK);
         YK_ASSERT_EQ(edgesOk, 1u);
         intptr_t addr = 0;
-        YK_ASSERT_EQ(yk_space_call(sp.get(), "cb_guard", "stashOpenCallback", nullptr, &addr), YK_OK);
+        YK_ASSERT_EQ(m6Call0(sp.get(), "cb_guard", "stashOpenCallback", "NInt", &addr), YK_OK);
         YK_ASSERT_TRUE(addr != 0);
 
         yk_space_set_external_enabled(sp.get(), 0);
         intptr_t addrBlocked = 0;
-        YK_ASSERT_EQ(yk_space_call(sp.get(), "cb_guard", "readStashedAddress", nullptr, &addrBlocked), YK_ERR_PANIC);
+        YK_ASSERT_EQ(m6Call0(sp.get(), "cb_guard", "readStashedAddress", "NInt", &addrBlocked), YK_ERR_PANIC);
         YK_ASSERT_CONTAINS(std::string(yk_space_last_error(sp.get())), "external interop is disabled in this space");
 
         uint8_t closedOk = 0;
-        YK_ASSERT_EQ(yk_space_call(sp.get(), "cb_guard", "closeStashedCallback", nullptr, &closedOk), YK_OK);
+        YK_ASSERT_EQ(m6Call0(sp.get(), "cb_guard", "closeStashedCallback", "Boolean", &closedOk), YK_OK);
         YK_ASSERT_EQ(closedOk, 1u);
     }
 }
@@ -1815,7 +1827,7 @@ struct M64WireBuf {
 struct M64SyntheticSpec {
     uint32_t magic = 0x2107000Du;
     uint16_t major = YK_YKB_FORMAT_MAJOR;
-    uint16_t minor = 3u;
+    uint16_t minor = YK_YKB_FORMAT_MINOR;
     std::string modName = "wire_probe";
     bool rawBadUtf8ModName = false;
     bool rawEmbeddedNulModName = false;
@@ -1851,6 +1863,8 @@ struct M64SyntheticSpec {
     uint16_t fnParamCount = 0u;
     uint16_t fn1ParamCount = 0u;
     uint16_t fnRegCount = 8u;
+    std::string fn0ClosureSig;
+    std::string fn1ClosureSig;
     std::vector<uint32_t> fnLocalTypes = {1u, 1u, 2u, 3u, 4u, 5u, 6u, 7u};
     std::vector<uint64_t> fnInsns;
 
@@ -1858,6 +1872,7 @@ struct M64SyntheticSpec {
     uint32_t callSigRetTypeIdx = 1u;
     uint32_t callSigParamTypeIdx = 1u;
     uint32_t importCallSigIdx = 0u;
+    bool emitAmbiguousHostExports = false;
 };
 
 std::vector<uint8_t> buildM64SyntheticYkb(const M64SyntheticSpec& sp) {
@@ -2056,6 +2071,7 @@ std::vector<uint8_t> buildM64SyntheticYkb(const M64SyntheticSpec& sp) {
         }
         uint32_t insnCnt = (sp.overflowInsnCount != 0u) ? sp.overflowInsnCount : static_cast<uint32_t>(code.size());
         w.str("main");
+        w.str(sp.fn0ClosureSig);
         w.u32(0u);
         w.u32(sp.fnRetTypeIdx);
         w.u8(0u);
@@ -2081,6 +2097,7 @@ std::vector<uint8_t> buildM64SyntheticYkb(const M64SyntheticSpec& sp) {
     {
         uint16_t regCnt1 = (sp.fn1ParamCount > 1u) ? sp.fn1ParamCount : 1u;
         w.str("initSingleton");
+        w.str(sp.fn1ClosureSig);
         w.u32(0u);
         w.u32(4u);
         w.u8(0u);
@@ -2111,15 +2128,26 @@ std::vector<uint8_t> buildM64SyntheticYkb(const M64SyntheticSpec& sp) {
         return w.b;
     }
     w.u32(0u); // deps
-    w.u32(0u); // export_funcs
-    // import_funcs = 1
-    w.u32(1u);
-    w.str("ext_mod");
-    w.str("ext_mod::foo");
-    w.u64(0x1234ULL);
-    w.u32(sp.importCallSigIdx);
-    w.u8(0u);
-    w.u32(0u);
+    if (sp.emitAmbiguousHostExports) {
+        w.u32(2u); // export_funcs
+        w.str("wire_probe::compute$0");
+        w.u32(0u);
+        w.u64(0x5551ULL);
+        w.str("wire_probe::compute$1");
+        w.u32(0u);
+        w.u64(0x5552ULL);
+        w.u32(0u); // import_funcs
+    } else {
+        w.u32(0u); // export_funcs
+        // import_funcs = 1
+        w.u32(1u);
+        w.str("ext_mod");
+        w.str("ext_mod::foo");
+        w.u64(0x1234ULL);
+        w.u32(sp.importCallSigIdx);
+        w.u8(0u);
+        w.u32(0u);
+    }
 
     w.u32(0u); // export_type_contracts
     w.u32(0u); // import_type_contracts
@@ -2144,31 +2172,63 @@ std::vector<uint8_t> buildM64SyntheticYkb(const M64SyntheticSpec& sp) {
     w.u16(4u); // param[0].size
     w.u16(0u); // param[0].frame_offset
 
-    return w.b;
-}
+    if (sp.emitAmbiguousHostExports) {
+        // 两条同参数签名 (Int) 但返回类型分别为 Int 与 String 的导出条目，用于验证返回类型不参与重载消歧且歧义立即拒绝
+        w.u32(2u);
+        w.str("wire_probe.compute");
+        w.str("compute");
+        w.u8(1u);
+        w.u8(0u);
+        w.u8(0u);
+        w.u32(1u);
+        w.str("Int");
+        w.str("Int");
+        w.str("wire_probe::compute$0");
+        w.u64(0x5551ULL);
 
-size_t computeV13PrefixLength(const std::vector<uint8_t>& ykb) {
-    char err[256] = {0};
-    YkVmModule* m = ykvm_load_module(ykb.data(), ykb.size(), err, sizeof(err));
-    YK_ASSERT_TRUE(m != nullptr);
-    YK_ASSERT_TRUE(m->has_hotswap_meta != 0u);
-    auto strBytes = [](const char* s) -> size_t { return 4u + (s != nullptr ? std::strlen(s) : 0u); };
-    size_t tail = 0u;
-    for (uint32_t ti = 0u; ti < m->type_count; ++ti) {
-        tail += 1u + strBytes(m->types[ti].mig_primary_key) + strBytes(m->types[ti].mig_fallback_key) + 8u;
+        w.str("wire_probe.compute");
+        w.str("compute");
+        w.u8(1u);
+        w.u8(0u);
+        w.u8(0u);
+        w.u32(1u);
+        w.str("Int");
+        w.str("String");
+        w.str("wire_probe::compute$1");
+        w.u64(0x5552ULL);
+    } else {
+        w.u32(0u); // host_export_funcs
     }
-    for (uint32_t gi = 0u; gi < m->global_count; ++gi) {
-        tail += 1u + strBytes(m->global_descs[gi].mig_primary_key) + strBytes(m->global_descs[gi].mig_fallback_key) + strBytes(m->global_descs[gi].mig_type_key) + 8u;
+    w.u32(0u); // test_entries
+
+    // .ykb 2.0 迁移身份元数据段
+    for (uint32_t ti = 0u; ti < 9u; ++ti) {
+        w.u8(0u);
+        w.str("");
+        w.str("");
+        w.u64(0ULL);
     }
-    for (uint32_t si = 0u; si < m->singleton_count; ++si) {
-        tail += 4u + strBytes(m->singletons[si].mig_primary_key) + strBytes(m->singletons[si].mig_fallback_key);
+    for (uint32_t gi = 0u; gi < gCount; ++gi) {
+        w.u8(0u);
+        w.str("g0");
+        w.str("");
+        w.str("Int");
+        w.u64(0ULL);
     }
-    for (uint32_t fi = 0u; fi < m->func_count; ++fi) {
-        tail += 1u + strBytes(m->funcs[fi].mig_primary_key) + strBytes(m->funcs[fi].mig_fallback_key) + 8u + 8u + 4u + 8u;
+    w.u32(4u); // singleton[0].class_type_idx = wire_probe.C
+    w.str("wire_probe.Obj");
+    w.str("");
+    for (uint32_t fi = 0u; fi < fCount; ++fi) {
+        w.u8(0u);
+        w.str("");
+        w.str("");
+        w.u64(0ULL);
+        w.u64(0ULL);
+        w.u32(UINT32_MAX);
+        w.u64(0ULL);
     }
-    ykvm_free_module(m);
-    YK_ASSERT_TRUE(tail > 0u && tail < ykb.size());
-    return ykb.size() - tail;
+
+    return w.b;
 }
 
 } // namespace
@@ -2244,7 +2304,7 @@ public fun main(): Int {
                      (bytes.size() >= 4u && bytes[0] == 0x0Du && bytes[1] == 0x00u && bytes[2] == 0x07u && bytes[3] == 0x21u) ? YK_ERR_BAD_BYTECODE : YK_ERR_BAD_MODULE);
     };
 
-    // 1. 版本号规则：错误魔数、错误主版本（0.17、2.0）、更高次版本（1.99）拒绝，同主版本旧次版本（1.3）兼容装载但拒绝作为热替换补丁
+    // 1. 版本号规则（B8-11 / .ykb 2.0）：错误魔数、历史主版本（0.17、1.3、1.4）、未来主版本（3.0）及更高次版本（2.1、2.99）均必须在头部即刻拒绝并提示重编
     {
         auto badMagic = richYkb;
         badMagic[0] = 0xAAu;
@@ -2255,38 +2315,35 @@ public fun main(): Int {
         ver017[5] = 0u;
         ver017[6] = 17u;
         ver017[7] = 0u;
-        expectBadBytecode(ver017, "major version");
+        expectBadBytecode(ver017, "rebuild");
 
-        auto ver20 = richYkb;
-        ver20[4] = 2u;
-        ver20[5] = 0u;
-        ver20[6] = 0u;
-        ver20[7] = 0u;
-        expectBadBytecode(ver20, "major version");
+        auto ver13 = richYkb;
+        ver13[4] = 1u;
+        ver13[5] = 0u;
+        ver13[6] = 3u;
+        ver13[7] = 0u;
+        expectBadBytecode(ver13, "1.3");
 
-        auto ver199 = richYkb;
-        ver199[4] = 1u;
-        ver199[5] = 0u;
-        ver199[6] = 99u;
-        ver199[7] = 0u;
-        expectBadBytecode(ver199, "unsupported newer bytecode minor version");
+        auto ver14 = richYkb;
+        ver14[4] = 1u;
+        ver14[5] = 0u;
+        ver14[6] = 4u;
+        ver14[7] = 0u;
+        expectBadBytecode(ver14, "1.4");
 
-        size_t v13Len = computeV13PrefixLength(richYkb);
-        std::vector<uint8_t> legacy13(richYkb.begin(), richYkb.begin() + static_cast<std::ptrdiff_t>(v13Len));
-        legacy13[6] = 3u;
-        legacy13[7] = 0u;
+        auto ver30 = richYkb;
+        ver30[4] = 3u;
+        ver30[5] = 0u;
+        ver30[6] = 0u;
+        ver30[7] = 0u;
+        expectBadBytecode(ver30, "3.0");
 
-        std::unique_ptr<YkSpace, decltype(&yk_space_destroy)> sp(yk_space_create(), yk_space_destroy);
-        yk_space_register_std_natives(sp.get());
-        YK_ASSERT_EQ(yk_space_load_module_file(sp.get(), YK_STD_YKB_PATH, nullptr, 0u), YK_OK);
-        YK_ASSERT_EQ(yk_space_load_module(sp.get(), legacy13.data(), legacy13.size(), nullptr, 0u), YK_OK);
-        int32_t rc = 0;
-        YK_ASSERT_EQ(yk_space_call_main(sp.get(), "rich_ykb", &rc), YK_OK);
-        YK_ASSERT_EQ(rc, 21); // 10 + (3+4) + "ok#5".length(4) = 21
-
-        // 1.3 字节码无 v1.4 迁移元数据，作为热替换补丁时必须干净拒绝为 YK_ERR_BAD_BYTECODE
-        YK_ASSERT_EQ(yk_space_hot_replace_module(sp.get(), legacy13.data(), legacy13.size()), YK_ERR_BAD_BYTECODE);
-        YK_ASSERT_CONTAINS(std::string(yk_space_last_error(sp.get())), "migration metadata");
+        auto ver299 = richYkb;
+        ver299[4] = 2u;
+        ver299[5] = 0u;
+        ver299[6] = 99u;
+        ver299[7] = 0u;
+        expectBadBytecode(ver299, "2.99");
     }
 
     // 2. 任意每 16 字节边界以及头尾逐字节截断：零崩溃、零泄漏、全部返回 YK_ERR_BAD_BYTECODE
@@ -2491,6 +2548,25 @@ public fun main(): Int {
     expectInsnsRejected({yk_encode_insn_abc(YK_OP_MOV, YK_STY_AGG, 3u, 3u, 99u), yk_encode_insn_abc(YK_OP_RET, 0u, 0u, 0u, 0u)}, "aggregate mov");
     expectInsnsRejected({yk_encode_insn_abc(YK_OP_FIELD_GET, YK_STY_STR, 2u, 3u, 5u), yk_encode_insn_abc(YK_OP_RET, 0u, 0u, 0u, 0u)}, "field index");
     expectInsnsRejected({yk_encode_insn_abc(YK_OP_CLASS_FIELD_GET, YK_STY_STR, 2u, 4u, 5u), yk_encode_insn_abc(YK_OP_RET, 0u, 0u, 0u, 0u)}, "field index");
+
+    // YK_OP_CLOSURE_NEW 目标函数缺少合法 closure_type_sig（空串或非 Fn(...)->R）必须拒绝，合法签名则放行
+    {
+        M64SyntheticSpec sEmpty;
+        sEmpty.fnInsns = {yk_encode_insn_abc(YK_OP_CLOSURE_NEW, 0u, 5u, 0u, 1u), yk_encode_insn_aimm(YK_OP_CONST_POOL, 0u, 0u, 0u), yk_encode_insn_abc(YK_OP_RET, 0u, 0u, 0u, 0u)};
+        expectSpecRejected(sEmpty, "closure_type_sig");
+
+        M64SyntheticSpec sBadSig = sEmpty;
+        sBadSig.fn1ClosureSig = "Int->Int";
+        expectSpecRejected(sBadSig, "closure_type_sig");
+
+        M64SyntheticSpec sGoodSig = sEmpty;
+        sGoodSig.fn1ClosureSig = "Fn()->wire_probe.C";
+        auto goodBytes = buildM64SyntheticYkb(sGoodSig);
+        char errBuf[256] = {0};
+        YkVmModule* goodMod = ykvm_load_module(goodBytes.data(), goodBytes.size(), errBuf, sizeof(errBuf));
+        YK_ASSERT_TRUE(goodMod != nullptr);
+        ykvm_free_module(goodMod);
+    }
 }
 
 YK_TEST(m6_4_proven_shared_generic_transition_and_m5_dispatch_rejection) {
@@ -2617,7 +2693,7 @@ public fun runApp(): String {
             YK_ASSERT_EQ(yk_space_load_module(sp.get(), app1Bytes.data(), app1Bytes.size(), nullptr, 0u), YK_OK);
 
             YkString* r1 = nullptr;
-            YK_ASSERT_EQ(yk_space_call(sp.get(), "p_app", "runApp", nullptr, &r1), YK_OK);
+            YK_ASSERT_EQ(m6Call0(sp.get(), "p_app", "runApp", "String", &r1), YK_OK);
             YK_ASSERT_EQ(std::string(yk_string_data(r1), yk_string_len(r1)), "alpha:1");
 
             // 公开 API 不传证明五元组时，严格拒绝函数体契约漂移
@@ -2635,19 +2711,19 @@ public fun runApp(): String {
             YkProvenBodyTransition goodTr{"p_app", "p_lib", bodyKey.c_str(), h1, h2};
             YK_ASSERT_EQ(ykrt_space_hot_replace_modules_proven(sp.get(), &patch2, 1u, &goodTr, 1u), YK_OK);
             YkString* r2 = nullptr;
-            YK_ASSERT_EQ(yk_space_call(sp.get(), "p_app", "runApp", nullptr, &r2), YK_OK);
+            YK_ASSERT_EQ(m6Call0(sp.get(), "p_app", "runApp", "String", &r2), YK_OK);
             YK_ASSERT_EQ(std::string(yk_string_data(r2), yk_string_len(r2)), "alpha:11");
 
             // 后续仅修改非泛型辅助函数（chooseShared 保持 h2 不变）可通过公开 API 正常热替换
             YK_ASSERT_EQ(yk_space_hot_replace_module(sp.get(), lib2bBytes.data(), lib2bBytes.size()), YK_OK);
             YkString* r2b = nullptr;
-            YK_ASSERT_EQ(yk_space_call(sp.get(), "p_app", "runApp", nullptr, &r2b), YK_OK);
+            YK_ASSERT_EQ(m6Call0(sp.get(), "p_app", "runApp", "String", &r2b), YK_OK);
             YK_ASSERT_EQ(std::string(yk_string_data(r2b), yk_string_len(r2b)), "alpha:1021");
 
             // 后续再次改动 chooseShared（h2 -> h3）而无新证明时必须再次拒绝，证明五元组绝非持久白名单开关
             YK_ASSERT_EQ(yk_space_hot_replace_module(sp.get(), lib3Bytes.data(), lib3Bytes.size()), YK_ERR_BAD_MODULE);
             YkString* rStill2b = nullptr;
-            YK_ASSERT_EQ(yk_space_call(sp.get(), "p_app", "runApp", nullptr, &rStill2b), YK_OK);
+            YK_ASSERT_EQ(m6Call0(sp.get(), "p_app", "runApp", "String", &rStill2b), YK_OK);
             YK_ASSERT_EQ(std::string(yk_string_data(rStill2b), yk_string_len(rStill2b)), "alpha:1031");
         }
     }
@@ -2752,15 +2828,15 @@ public fun isHeldMorph(): Boolean = (heldShared != null && heldErase != null)
             yk_space_register_std_natives(sp.get());
             YK_ASSERT_EQ(yk_space_load_module_file(sp.get(), YK_STD_YKB_PATH, nullptr, 0u), YK_OK);
             YK_ASSERT_EQ(yk_space_load_module(sp.get(), bEq1.data(), bEq1.size(), nullptr, 0u), YK_OK);
-            YK_ASSERT_EQ(yk_space_call(sp.get(), "eq_mod", "setupBoxes", nullptr, nullptr), YK_OK);
+            YK_ASSERT_EQ(m6Call0(sp.get(), "eq_mod", "setupBoxes", "Unit", nullptr), YK_OK);
             uint8_t eqOut = 0u;
-            YK_ASSERT_EQ(yk_space_call(sp.get(), "eq_mod", "checkBoxesEqual", nullptr, &eqOut), YK_OK);
+            YK_ASSERT_EQ(m6Call0(sp.get(), "eq_mod", "checkBoxesEqual", "Boolean", &eqOut), YK_OK);
             YK_ASSERT_EQ(eqOut, 1u);
 
             // SplitBox$String 的 equality_key 改变必须被拒绝，且既有实例保持正常
             YK_ASSERT_EQ(yk_space_hot_replace_module(sp.get(), bEq2.data(), bEq2.size()), YK_ERR_BAD_MODULE);
             eqOut = 0u;
-            YK_ASSERT_EQ(yk_space_call(sp.get(), "eq_mod", "checkBoxesEqual", nullptr, &eqOut), YK_OK);
+            YK_ASSERT_EQ(m6Call0(sp.get(), "eq_mod", "checkBoxesEqual", "Boolean", &eqOut), YK_OK);
             YK_ASSERT_EQ(eqOut, 1u);
         }
 
@@ -2771,12 +2847,12 @@ public fun isHeldMorph(): Boolean = (heldShared != null && heldErase != null)
             yk_space_register_std_natives(sp.get());
             YK_ASSERT_EQ(yk_space_load_module_file(sp.get(), YK_STD_YKB_PATH, nullptr, 0u), YK_OK);
             YK_ASSERT_EQ(yk_space_load_module(sp.get(), bSh1.data(), bSh1.size(), nullptr, 0u), YK_OK);
-            YK_ASSERT_EQ(yk_space_call(sp.get(), "eq_mod", "initShared", nullptr, nullptr), YK_OK);
+            YK_ASSERT_EQ(m6Call0(sp.get(), "eq_mod", "initShared", "Unit", nullptr), YK_OK);
 
             // 既有存活共享实例 MorphBox$AnyRef 在 v2 中新拆出 MorphBox$String 分派描述符时必须被拒绝
             YK_ASSERT_EQ(yk_space_hot_replace_module(sp.get(), bSh2.data(), bSh2.size()), YK_ERR_BAD_MODULE);
             uint8_t stillOk = 0u;
-            YK_ASSERT_EQ(yk_space_call(sp.get(), "eq_mod", "isHeldMorph", nullptr, &stillOk), YK_OK);
+            YK_ASSERT_EQ(m6Call0(sp.get(), "eq_mod", "isHeldMorph", "Boolean", &stillOk), YK_OK);
             YK_ASSERT_EQ(stillOk, 1u);
         }
     }
@@ -3009,13 +3085,13 @@ public fun probeAotMatch(matchSelf: Boolean): String {
 
         auto callApp = [&]() {
             YkString* out = nullptr;
-            YK_ASSERT_EQ(yk_space_call(sp.get(), "j_app", "runApp", nullptr, &out), YK_OK);
+            YK_ASSERT_EQ(m6Call0(sp.get(), "j_app", "runApp", "String", &out), YK_OK);
             return std::string(yk_string_data(out), yk_string_len(out));
         };
         auto callAot = [&](bool matchSelf) {
             uint8_t arg = matchSelf ? 1u : 0u;
             YkString* out = nullptr;
-            YK_ASSERT_EQ(yk_space_call(sp.get(), "j_aot", "probeAotMatch", &arg, &out), YK_OK);
+            YK_ASSERT_EQ(m6Call(sp.get(), "j_aot", "probeAotMatch", {"Boolean"}, "String", &arg, &out), YK_OK);
             return std::string(yk_string_data(out), yk_string_len(out));
         };
 
@@ -3384,7 +3460,7 @@ YK_TEST(m6_6_pack_preserves_global_initialization_order) {
     YK_ASSERT_EQ(space.load_module_file(YK_STD_YKB_PATH), YK_OK);
     YK_ASSERT_EQ(space.load_module(pack.bytecodeSection), YK_OK);
     int32_t result = 0;
-    YK_ASSERT_EQ(yk_space_call(space, "ordered", "read", nullptr, &result), YK_OK);
+    YK_ASSERT_EQ(m6Call0(space, "ordered", "read", "Int", &result), YK_OK);
     YK_ASSERT_EQ(result, 10);
 }
 
@@ -3835,7 +3911,7 @@ public fun probeDev(): String {
         YK_ASSERT_EQ(yk_dev_load_modules(dev.get()), YK_OK);
 
         YkString* out1 = nullptr;
-        YK_ASSERT_EQ(yk_space_call(sp.get(), "dev_app", "probeDev", nullptr, &out1), YK_OK);
+        YK_ASSERT_EQ(m6Call0(sp.get(), "dev_app", "probeDev", "String", &out1), YK_OK);
         YK_ASSERT_EQ(std::string(yk_string_data(out1), yk_string_len(out1)), "v1:11:Hi-Devx2:15:42:314");
 
         const std::string devAppV2 = R"(namespace dev_app
@@ -3854,7 +3930,7 @@ public fun probeDev(): String {
         YK_ASSERT_EQ(yk_dev_wait_and_poll(dev.get(), 5000u, &ev), YK_DEV_STATUS_APPLIED);
 
         YkString* out2 = nullptr;
-        YK_ASSERT_EQ(yk_space_call(sp.get(), "dev_app", "probeDev", nullptr, &out2), YK_OK);
+        YK_ASSERT_EQ(m6Call0(sp.get(), "dev_app", "probeDev", "String", &out2), YK_OK);
         YK_ASSERT_EQ(std::string(yk_string_data(out2), yk_string_len(out2)), "v2:12:15:42:77");
     }
 
@@ -4156,4 +4232,457 @@ public inline fun exportedInline(x: Int): Int = x * 4 + SEC_CONST
     expectCompileReject("sec_pkg", validBytes, "import sec_pkg.*\nfun main(): Int = GuardedBox(1).hiddenSeed\n", "");
     expectCompileReject("sec_pkg", validBytes, "import sec_pkg.*\nfun main(): Int = zeroed<GuardedBox>().openVal\n", "zeroed");
     expectCompileReject("sec_pkg", validBytes, "import sec_pkg.*\nfun check(c: GuardedChoice): Int = when (c) { is PublicArm -> c.v }\nfun main(): Int = check(PublicArm(1))\n", "exhaustive");
+}
+
+YK_TEST(m6_batch1_r12_legacy_ykb_v1_4_and_ykn_abi16_rejection) {
+    yk_vm_install();
+
+    fs::path legacyDir = fs::path(YK_DEFAULT_STD_DIR).parent_path() / "tests/fixtures/legacy_m6_v1";
+    fs::path legacyYkbPath = legacyDir / "legacypkg_v1_4.ykb";
+#if defined(_M_ARM64) || defined(__aarch64__)
+    fs::path legacyYknPath = legacyDir / "legacypkg_abi16_arm64.ykn";
+#else
+    fs::path legacyYknPath = legacyDir / "legacypkg_abi16_x64.ykn";
+#endif
+    YK_ASSERT_TRUE(fs::exists(legacyYkbPath));
+    YK_ASSERT_TRUE(fs::exists(legacyYknPath));
+
+    auto readBinVec = [](const fs::path& p) {
+        std::ifstream ifs(p, std::ios::binary);
+        return std::vector<uint8_t>((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+    };
+    std::vector<uint8_t> legacyYkbBytes = readBinVec(legacyYkbPath);
+    std::vector<uint8_t> legacyYknBytes = readBinVec(legacyYknPath);
+
+    // 确认保留的真实 .ykb 1.4 产物头部未被篡改或重新生成
+    YK_ASSERT_TRUE(legacyYkbBytes.size() > 32u);
+    YK_ASSERT_EQ(legacyYkbBytes[0], 0x0Du);
+    YK_ASSERT_EQ(legacyYkbBytes[1], 0x00u);
+    YK_ASSERT_EQ(legacyYkbBytes[2], 0x07u);
+    YK_ASSERT_EQ(legacyYkbBytes[3], 0x21u);
+    YK_ASSERT_EQ(legacyYkbBytes[4], 1u);
+    YK_ASSERT_EQ(legacyYkbBytes[5], 0u);
+    YK_ASSERT_EQ(legacyYkbBytes[6], 4u);
+    YK_ASSERT_EQ(legacyYkbBytes[7], 0u);
+
+    // 1. 直接调用 ykvm_load_module 解码真实 .ykb 1.4 必须在 8 字节头部立即拒绝
+    {
+        char errBuf[256] = {0};
+        YkVmModule* mod = ykvm_load_module(legacyYkbBytes.data(), legacyYkbBytes.size(), errBuf, sizeof(errBuf));
+        YK_ASSERT_TRUE(mod == nullptr);
+        std::string err(errBuf);
+        YK_ASSERT_CONTAINS(err, "1.4");
+        YK_ASSERT_CONTAINS(err, "2.0");
+        YK_ASSERT_CONTAINS(err, "rebuild");
+    }
+
+    const YkHostFuncSig i32VoidSig = {0u, 0u, nullptr, "Int"};
+
+    // 2. YkSpace 冷装载真实 .ykb 1.4（文件装载 + 内存字节装载）均须在初始化前拒绝
+    for (bool fromFile : {true, false}) {
+        std::unique_ptr<YkSpace, decltype(&yk_space_destroy)> sp(yk_space_create(), yk_space_destroy);
+        YK_ASSERT_EQ(yk_space_register_std_natives(sp.get()), YK_OK);
+        YK_ASSERT_EQ(yk_space_load_module_file(sp.get(), YK_STD_YKB_PATH, nullptr, 0u), YK_OK);
+        YkStatus st = fromFile ? yk_space_load_module_file(sp.get(), legacyYkbPath.string().c_str(), nullptr, 0u) : yk_space_load_module(sp.get(), legacyYkbBytes.data(), legacyYkbBytes.size(), nullptr, 0u);
+        YK_ASSERT_EQ(st, YK_ERR_BAD_BYTECODE);
+        std::string err(yk_space_last_error(sp.get()));
+        YK_ASSERT_CONTAINS(err, "1.4");
+        YK_ASSERT_CONTAINS(err, "2.0");
+        YK_ASSERT_CONTAINS(err, "rebuild");
+        int32_t dummy = 0;
+        YK_ASSERT_EQ(yk_space_call(sp.get(), "legacypkg", "answer", &i32VoidSig, nullptr, &dummy), YK_ERR_NOT_FOUND);
+    }
+
+    // 3. 新版 .ykb 2.0 冷装载正常，企图以真实 .ykb 1.4 热替换时在执行前拒绝且存量状态无损，随后合法 .ykb 2.0 热替换成功
+    {
+        auto compileV2Bytecode = [](const std::string& src) {
+            YkCompileOptions opts{};
+            opts.module_name = "legacypkg";
+            opts.file_path = "Lib.yk";
+            opts.source_utf8 = src.data();
+            opts.source_len = src.size();
+            opts.mode = YK_COMPILE_BYTECODE;
+#if defined(_M_ARM64) || defined(__aarch64__)
+            opts.arch = YK_ARCH_ARM64;
+#else
+            opts.arch = YK_ARCH_X64;
+#endif
+            std::unique_ptr<YkCompileResult, decltype(&yk_compile_result_destroy)> res(yk_compile(&opts), yk_compile_result_destroy);
+            YK_ASSERT_TRUE(res != nullptr && yk_compile_succeeded(res.get()) == 1);
+            size_t sz = 0;
+            const uint8_t* ptr = yk_compile_output_bytes(res.get(), &sz);
+            YK_ASSERT_TRUE(ptr != nullptr && sz > 8u);
+            YK_ASSERT_EQ(ptr[4], 2u);
+            YK_ASSERT_EQ(ptr[6], 0u);
+            return std::vector<uint8_t>(ptr, ptr + sz);
+        };
+
+        auto v2ModA = compileV2Bytecode("namespace legacypkg\n"
+                                        "public var sideEffectCount: Int = 99\n"
+                                        "public fun bumpSideEffects(): Int { sideEffectCount += 1; return sideEffectCount }\n"
+                                        "public fun readSideEffects(): Int = sideEffectCount\n"
+                                        "public fun answer(): Int = 42\n");
+        auto v2ModB = compileV2Bytecode("namespace legacypkg\n"
+                                        "public var sideEffectCount: Int = 99\n"
+                                        "public fun bumpSideEffects(): Int { sideEffectCount += 10; return sideEffectCount }\n"
+                                        "public fun readSideEffects(): Int = sideEffectCount\n"
+                                        "public fun answer(): Int = 84\n");
+
+        std::unique_ptr<YkSpace, decltype(&yk_space_destroy)> sp(yk_space_create(), yk_space_destroy);
+        YK_ASSERT_EQ(yk_space_register_std_natives(sp.get()), YK_OK);
+        YK_ASSERT_EQ(yk_space_load_module_file(sp.get(), YK_STD_YKB_PATH, nullptr, 0u), YK_OK);
+        YK_ASSERT_EQ(yk_space_load_module(sp.get(), v2ModA.data(), v2ModA.size(), nullptr, 0u), YK_OK);
+
+        int32_t ans = 0;
+        int32_t se = 0;
+        YK_ASSERT_EQ(yk_space_call(sp.get(), "legacypkg", "answer", &i32VoidSig, nullptr, &ans), YK_OK);
+        YK_ASSERT_EQ(ans, 42);
+        YK_ASSERT_EQ(yk_space_call(sp.get(), "legacypkg", "bumpSideEffects", &i32VoidSig, nullptr, &se), YK_OK);
+        YK_ASSERT_EQ(se, 100);
+
+        YK_ASSERT_EQ(yk_space_hot_replace_module(sp.get(), legacyYkbBytes.data(), legacyYkbBytes.size()), YK_ERR_BAD_BYTECODE);
+        std::string err(yk_space_last_error(sp.get()));
+        YK_ASSERT_CONTAINS(err, "1.4");
+        YK_ASSERT_CONTAINS(err, "2.0");
+        YK_ASSERT_CONTAINS(err, "rebuild");
+
+        // 被拒绝的旧版热替换绝不污染已加载的 .ykb 2.0 实例
+        YK_ASSERT_EQ(yk_space_call(sp.get(), "legacypkg", "answer", &i32VoidSig, nullptr, &ans), YK_OK);
+        YK_ASSERT_EQ(ans, 42);
+        YK_ASSERT_EQ(yk_space_call(sp.get(), "legacypkg", "readSideEffects", &i32VoidSig, nullptr, &se), YK_OK);
+        YK_ASSERT_EQ(se, 100);
+
+        // 随后热替换为合法 .ykb 2.0 新版成功，顶层变量状态保留
+        YK_ASSERT_EQ(yk_space_hot_replace_module(sp.get(), v2ModB.data(), v2ModB.size()), YK_OK);
+        YK_ASSERT_EQ(yk_space_call(sp.get(), "legacypkg", "answer", &i32VoidSig, nullptr, &ans), YK_OK);
+        YK_ASSERT_EQ(ans, 84);
+        YK_ASSERT_EQ(yk_space_call(sp.get(), "legacypkg", "readSideEffects", &i32VoidSig, nullptr, &se), YK_OK);
+        YK_ASSERT_EQ(se, 100);
+    }
+
+    // 4. YkSpace 冷装载真实 ABI 16 .ykn（文件装载 + 内存字节装载）均须在初始化前拒绝并报告 ABI 16 与当前运行时 ABI 的不匹配
+    YK_ASSERT_TRUE(legacyYknBytes.size() > 64u);
+    for (bool fromFile : {true, false}) {
+        std::unique_ptr<YkSpace, decltype(&yk_space_destroy)> sp(yk_space_create(), yk_space_destroy);
+        YK_ASSERT_EQ(yk_space_register_std_natives(sp.get()), YK_OK);
+        YK_ASSERT_EQ(yk_space_load_module_file(sp.get(), YK_STD_YKN_PATH, nullptr, 0u), YK_OK);
+        YkStatus st = fromFile ? yk_space_load_module_file(sp.get(), legacyYknPath.string().c_str(), nullptr, 0u) : yk_space_load_module(sp.get(), legacyYknBytes.data(), legacyYknBytes.size(), nullptr, 0u);
+        YK_ASSERT_EQ(st, YK_ERR_BAD_MODULE);
+        int32_t dummy = 0;
+        YK_ASSERT_EQ(yk_space_call(sp.get(), "legacypkg", "answer", &i32VoidSig, nullptr, &dummy), YK_ERR_NOT_FOUND);
+    }
+
+    // 4b. 从保留的真实 legacypkg_fmt1.yklib 归档中无篡改提取原装 ABI 16 PE .ykn 段（sec kind=4），在文件装载（LoadLibraryW）与内存自装载两条路径上精确验证 ABI 16 与当前运行时 ABI 的诊断
+    {
+        fs::path legacyYklibPath = legacyDir / "legacypkg_fmt1.yklib";
+        YK_ASSERT_TRUE(fs::exists(legacyYklibPath));
+        std::vector<uint8_t> yklibBytes = readBinVec(legacyYklibPath);
+        YK_ASSERT_TRUE(yklibBytes.size() > YK_YKLIB_HEADER_SIZE);
+
+        auto readU32LE = [&](size_t off) -> uint32_t {
+            return static_cast<uint32_t>(yklibBytes[off]) | (static_cast<uint32_t>(yklibBytes[off + 1u]) << 8u) | (static_cast<uint32_t>(yklibBytes[off + 2u]) << 16u) | (static_cast<uint32_t>(yklibBytes[off + 3u]) << 24u);
+        };
+        auto readU64LE = [&](size_t off) -> uint64_t {
+            uint64_t v = 0ULL;
+            for (unsigned b = 0u; b < 8u; ++b) {
+                v |= static_cast<uint64_t>(yklibBytes[off + b]) << (b * 8u);
+            }
+            return v;
+        };
+
+        YK_ASSERT_EQ(readU32LE(16u), 16u); // 归档头部记录的真实历史 runtime_abi_version == 16
+        uint32_t secCount = readU32LE(32u);
+#if defined(_M_ARM64) || defined(__aarch64__)
+        const uint32_t wantArch = YK_YKLIB_ARCH_ARM64;
+#else
+        const uint32_t wantArch = YK_YKLIB_ARCH_X64;
+#endif
+        std::vector<uint8_t> realAbi16PeYkn;
+        for (uint32_t si = 0u; si < secCount; ++si) {
+            size_t eoff = YK_YKLIB_HEADER_SIZE + static_cast<size_t>(si) * YK_YKLIB_SECTION_ENTRY_SIZE;
+            uint32_t skind = readU32LE(eoff);
+            uint32_t sarch = readU32LE(eoff + 4u);
+            uint64_t soff = readU64LE(eoff + 8u);
+            uint64_t ssz = readU64LE(eoff + 16u);
+            if (skind == YK_YKLIB_SEC_AOT_IMAGE && sarch == wantArch) {
+                YK_ASSERT_TRUE(soff + ssz <= yklibBytes.size() && ssz > 64u);
+                realAbi16PeYkn.assign(yklibBytes.begin() + static_cast<std::ptrdiff_t>(soff), yklibBytes.begin() + static_cast<std::ptrdiff_t>(soff + ssz));
+                break;
+            }
+        }
+        YK_ASSERT_TRUE(realAbi16PeYkn.size() > 64u && realAbi16PeYkn[0] == 'M' && realAbi16PeYkn[1] == 'Z');
+
+        TempDirGuard peTmp("r12_real_abi16_pe");
+        fs::path extractedPePath = peTmp.dir / "legacypkg_real_abi16.ykn";
+        {
+            std::ofstream ofs(extractedPePath, std::ios::binary | std::ios::trunc);
+            ofs.write(reinterpret_cast<const char*>(realAbi16PeYkn.data()), static_cast<std::streamsize>(realAbi16PeYkn.size()));
+        }
+
+        for (bool fromFile : {true, false}) {
+            std::unique_ptr<YkSpace, decltype(&yk_space_destroy)> sp(yk_space_create(), yk_space_destroy);
+            YK_ASSERT_EQ(yk_space_register_std_natives(sp.get()), YK_OK);
+            YK_ASSERT_EQ(yk_space_load_module_file(sp.get(), YK_STD_YKN_PATH, nullptr, 0u), YK_OK);
+            YkStatus st = fromFile ? yk_space_load_module_file(sp.get(), extractedPePath.string().c_str(), nullptr, 0u) : yk_space_load_module(sp.get(), realAbi16PeYkn.data(), realAbi16PeYkn.size(), nullptr, 0u);
+            YK_ASSERT_EQ(st, YK_ERR_BAD_MODULE);
+            std::string err(yk_space_last_error(sp.get()));
+            YK_ASSERT_CONTAINS(err, "16");
+            YK_ASSERT_CONTAINS(err, std::to_string(YK_RUNTIME_ABI_VERSION));
+            YK_ASSERT_CONTAINS(err, "rebuild");
+            int32_t dummy = 0;
+            YK_ASSERT_EQ(yk_space_call(sp.get(), "legacypkg", "answer", &i32VoidSig, nullptr, &dummy), YK_ERR_NOT_FOUND);
+        }
+    }
+
+    // 5. R01 重载选择仅依据参数类型列表：当产物中存在两条同参数列表 (Int) 但返回类型不同的导出条目时，返回类型不得参与消歧，必须按歧义拒绝且函数体不执行
+    {
+        M64SyntheticSpec ambSpec;
+        ambSpec.fnParamCount = 1u;
+        ambSpec.emitAmbiguousHostExports = true;
+        auto ambYkb = buildM64SyntheticYkb(ambSpec);
+
+        std::unique_ptr<YkSpace, decltype(&yk_space_destroy)> sp(yk_space_create(), yk_space_destroy);
+        YK_ASSERT_EQ(yk_space_register_std_natives(sp.get()), YK_OK);
+        YK_ASSERT_EQ(yk_space_load_module(sp.get(), ambYkb.data(), ambYkb.size(), nullptr, 0u), YK_OK);
+
+        const char* pInt = "Int";
+        const YkHostFuncSig sigRetInt{0u, 1u, &pInt, "Int"};
+        const YkHostFuncSig sigRetStr{0u, 1u, &pInt, "String"};
+        int32_t arg = 7;
+        int32_t outInt = 999;
+        void* outStr = nullptr;
+        YkFuncHandle* hAmb = nullptr;
+        YK_ASSERT_EQ(yk_space_call(sp.get(), "wire_probe", "compute", &sigRetInt, &arg, &outInt), YK_ERR_INVALID_ARG);
+        YK_ASSERT_EQ(outInt, 999);
+        YK_ASSERT_CONTAINS(std::string(yk_space_last_error(sp.get())), "ambiguous");
+        YK_ASSERT_EQ(yk_space_call(sp.get(), "wire_probe", "compute", &sigRetStr, &arg, &outStr), YK_ERR_INVALID_ARG);
+        YK_ASSERT_CONTAINS(std::string(yk_space_last_error(sp.get())), "ambiguous");
+        YK_ASSERT_EQ(yk_space_resolve_func(sp.get(), "wire_probe", "compute", &sigRetStr, &hAmb), YK_ERR_INVALID_ARG);
+        YK_ASSERT_TRUE(hAmb == nullptr);
+    }
+}
+
+// 第六批 R12：真实格式 1 旧包，以及外层头为当前版本但包内混装旧 .ykb 1.x、旧 ABI .ykn 或其他模块产物的归档，须在包校验、切片提取、空间直装与无源码编译消费全路径上执行前拒绝
+namespace {
+
+struct YklibSection {
+    uint32_t kind = 0;
+    uint32_t arch = 0;
+    std::vector<uint8_t> payload;
+};
+
+std::vector<YklibSection> splitYklibSections(const std::vector<uint8_t>& bytes) {
+    auto u32 = [&](size_t off) { return static_cast<uint32_t>(bytes[off]) | (static_cast<uint32_t>(bytes[off + 1u]) << 8u) | (static_cast<uint32_t>(bytes[off + 2u]) << 16u) | (static_cast<uint32_t>(bytes[off + 3u]) << 24u); };
+    auto u64 = [&](size_t off) {
+        uint64_t v = 0ULL;
+        for (unsigned b = 0u; b < 8u; ++b) {
+            v |= static_cast<uint64_t>(bytes[off + b]) << (b * 8u);
+        }
+        return v;
+    };
+    std::vector<YklibSection> out;
+    uint32_t count = u32(32u);
+    for (uint32_t i = 0; i < count; ++i) {
+        size_t e = YK_YKLIB_HEADER_SIZE + static_cast<size_t>(i) * YK_YKLIB_SECTION_ENTRY_SIZE;
+        YklibSection s;
+        s.kind = u32(e);
+        s.arch = u32(e + 4u);
+        uint64_t off = u64(e + 8u);
+        uint64_t sz = u64(e + 16u);
+        s.payload.assign(bytes.begin() + static_cast<std::ptrdiff_t>(off), bytes.begin() + static_cast<std::ptrdiff_t>(off + sz));
+        out.push_back(std::move(s));
+    }
+    return out;
+}
+
+// 保留原外层头字段，只替换节内容并重排偏移、总长与校验和（模拟以新版外层头混装旧产物）
+std::vector<uint8_t> rebuildYklib(const std::vector<uint8_t>& original, const std::vector<YklibSection>& sections) {
+    std::vector<uint8_t> out(original.begin(), original.begin() + YK_YKLIB_HEADER_SIZE);
+    auto put32 = [&](size_t off, uint32_t v) {
+        for (unsigned b = 0u; b < 4u; ++b) {
+            out[off + b] = static_cast<uint8_t>((v >> (b * 8u)) & 0xFFu);
+        }
+    };
+    auto put64 = [&](size_t off, uint64_t v) {
+        for (unsigned b = 0u; b < 8u; ++b) {
+            out[off + b] = static_cast<uint8_t>((v >> (b * 8u)) & 0xFFu);
+        }
+    };
+    size_t tableEnd = YK_YKLIB_HEADER_SIZE + sections.size() * YK_YKLIB_SECTION_ENTRY_SIZE;
+    out.resize(tableEnd, 0u);
+    put32(32u, static_cast<uint32_t>(sections.size()));
+    for (size_t i = 0; i < sections.size(); ++i) {
+        while (out.size() % 8u != 0u) {
+            out.push_back(0u);
+        }
+        size_t e = YK_YKLIB_HEADER_SIZE + i * YK_YKLIB_SECTION_ENTRY_SIZE;
+        put32(e, sections[i].kind);
+        put32(e + 4u, sections[i].arch);
+        put64(e + 8u, out.size());
+        put64(e + 16u, sections[i].payload.size());
+        out.insert(out.end(), sections[i].payload.begin(), sections[i].payload.end());
+    }
+    put64(40u, out.size());
+    put64(48u, ykrt_yklib_fnv1a64(out.data() + YK_YKLIB_HEADER_SIZE, out.size() - YK_YKLIB_HEADER_SIZE));
+    return out;
+}
+
+std::vector<uint8_t> replaceSection(const std::vector<uint8_t>& original, uint32_t kind, uint32_t arch, const std::vector<uint8_t>& payload) {
+    auto secs = splitYklibSections(original);
+    bool replaced = false;
+    for (auto& s : secs) {
+        if (s.kind == kind && (kind != YK_YKLIB_SEC_AOT_IMAGE || s.arch == arch)) {
+            s.payload = payload;
+            replaced = true;
+        }
+    }
+    if (!replaced) {
+        throw test::TestFailure("section to replace not found");
+    }
+    return rebuildYklib(original, secs);
+}
+
+std::string compileAgainstYklib(const std::vector<uint8_t>& pkg, bool& outOk) {
+    const std::string app = "import legacypkg.answer\n\nfun main(): Int = answer()\n";
+    YkSourceFile sf{"App.yk", app.data(), app.size()};
+    YkPrecompiledDep pdep{"legacypkg", 0, pkg.data(), pkg.size()};
+    YkCompileModuleExOptions opts{};
+    opts.module_name = "b6_app";
+    opts.files = &sf;
+    opts.file_count = 1u;
+    opts.precompiled_deps = &pdep;
+    opts.precompiled_dep_count = 1u;
+    opts.mode = YK_COMPILE_BYTECODE;
+    opts.arch = YK_ARCH_X64;
+    std::unique_ptr<YkCompileResult, decltype(&yk_compile_result_destroy)> res(yk_compile_module_with_yklibs(&opts), yk_compile_result_destroy);
+    outOk = res != nullptr && yk_compile_succeeded(res.get()) == 1;
+    std::string all;
+    for (size_t i = 0; res && i < yk_compile_diag_count(res.get()); ++i) {
+        all += yk_compile_diag_at(res.get(), i)->message;
+        all += "\n";
+    }
+    return all;
+}
+
+// 全部运行时与编译期入口都必须在执行前拒绝，并给出包含 expected 的英文诊断
+void expectYklibRejectedEverywhere(const std::string& label, const std::vector<uint8_t>& pkg, const std::string& expected, bool affectsAot, bool affectsBytecode) {
+    char name[128] = {0};
+    char err[512] = {0};
+    auto check = [&](bool rejected, const std::string& what, const std::string& msg) {
+        if (!rejected || msg.find(expected) == std::string::npos) {
+            throw test::TestFailure(label + ": " + what + " not rejected with '" + expected + "', got: " + msg);
+        }
+    };
+    YkStatus vst = yk_yklib_validate(pkg.data(), pkg.size(), name, sizeof(name), err, sizeof(err));
+    check(vst != YK_OK, "validate", err);
+    const uint8_t* slice = nullptr;
+    size_t sliceLen = 0;
+    if (affectsBytecode) {
+        YkStatus est = yk_yklib_extract_bytecode(pkg.data(), pkg.size(), &slice, &sliceLen, err, sizeof(err));
+        check(est != YK_OK, "extract bytecode", err);
+    }
+    if (affectsAot) {
+        YkStatus xst = yk_yklib_extract_aot(pkg.data(), pkg.size(), YK_RT_ARCH_X64, &slice, &sliceLen, err, sizeof(err));
+        check(xst != YK_OK, "extract x64", err);
+        YkStatus ast = yk_yklib_extract_aot(pkg.data(), pkg.size(), YK_RT_ARCH_ARM64, &slice, &sliceLen, err, sizeof(err));
+        check(ast != YK_OK, "extract arm64", err);
+    }
+    for (int preferAot : {0, 1}) {
+        std::unique_ptr<YkSpace, decltype(&yk_space_destroy)> sp(yk_space_create(), yk_space_destroy);
+        YK_ASSERT_EQ(yk_space_register_std_natives(sp.get()), YK_OK);
+        YK_ASSERT_EQ(yk_space_load_module_file(sp.get(), preferAot ? YK_STD_YKN_PATH : YK_STD_YKB_PATH, nullptr, 0u), YK_OK);
+        YkStatus lst = yk_space_load_yklib(sp.get(), pkg.data(), pkg.size(), preferAot, name, sizeof(name));
+        check(lst != YK_OK, preferAot ? "load aot" : "load vm", yk_space_last_error(sp.get()));
+        YkStatus mst = yk_space_load_module(sp.get(), pkg.data(), pkg.size(), nullptr, 0u);
+        check(mst != YK_OK, "load_module auto-detect", yk_space_last_error(sp.get()));
+        const YkHostFuncSig sig{0u, 0u, nullptr, "Int"};
+        int32_t out = 0;
+        YK_ASSERT_EQ(yk_space_call(sp.get(), "legacypkg", "answer", &sig, nullptr, &out), YK_ERR_NOT_FOUND);
+    }
+    bool ok = true;
+    std::string diags = compileAgainstYklib(pkg, ok);
+    check(!ok, "sourceless compile consumption", diags);
+}
+
+} // namespace
+
+YK_TEST(m6_batch6_r12_yklib_format1_and_mixed_archive_rejection) {
+    yk_vm_install();
+    fs::path legacyDir = fs::path(YK_DEFAULT_STD_DIR).parent_path() / "tests/fixtures/legacy_m6_v1";
+    std::vector<uint8_t> fmt1 = readBinVec(legacyDir / "legacypkg_fmt1.yklib");
+    std::vector<uint8_t> legacyYkb = readBinVec(legacyDir / "legacypkg_v1_4.ykb");
+    std::vector<uint8_t> legacyX64 = readBinVec(legacyDir / "legacypkg_abi16_x64.ykn");
+    std::vector<uint8_t> legacyArm64 = readBinVec(legacyDir / "legacypkg_abi16_arm64.ykn");
+    YK_ASSERT_TRUE(fmt1.size() > YK_YKLIB_HEADER_SIZE && legacyYkb.size() > 8u && legacyX64.size() > 64u && legacyArm64.size() > 64u);
+
+    // 1. 真实格式 1 旧包（头部记录运行时 ABI 16）
+    expectYklibRejectedEverywhere("legacy format 1 package", fmt1, "archive has 16, expected " + std::to_string(YK_RUNTIME_ABI_VERSION), true, true);
+    {
+        char err[512] = {0};
+        yk_yklib_validate(fmt1.data(), fmt1.size(), nullptr, 0u, err, sizeof(err));
+        YK_ASSERT_CONTAINS(std::string(err), "repack");
+    }
+
+    // 2. 以当前工具链重新打包同名模块，得到外层头与内容均为当前版本的合法归档
+    TempDirGuard tmp("b6_r12_mixed");
+    fs::path yaniExe = fs::path(YK_DEFAULT_BIN_DIR) / "yani.exe";
+    fs::path srcDir = tmp.dir / "legacypkg";
+    writeLfFile(srcDir / "yaniko.module.yaml", "name: legacypkg\nversion: 0.1.0\ntargets: [x64, arm64]\n");
+    writeLfFile(srcDir / "src/Lib.yk", "namespace legacypkg\n\npublic var sideEffectCount: Int = 99\npublic fun answer(): Int = 42\npublic inline fun twice(x: Int): Int = x * 2\n");
+    fs::path current = tmp.dir / "legacypkg.yklib";
+    ProcOut packRes = runCmdCapture(L"\"" + yaniExe.wstring() + L"\" pack \"" + srcDir.wstring() + L"\" --out \"" + current.wstring() + L"\"");
+    if (packRes.exitCode != 0) {
+        throw test::TestFailure("pack current legacypkg failed: " + packRes.err + " / " + packRes.out);
+    }
+    std::vector<uint8_t> good = readBinVec(current);
+    {
+        char name[128] = {0};
+        char err[512] = {0};
+        YK_ASSERT_EQ(yk_yklib_validate(good.data(), good.size(), name, sizeof(name), err, sizeof(err)), YK_OK);
+        bool ok = false;
+        std::string diags = compileAgainstYklib(good, ok);
+        if (!ok) {
+            throw test::TestFailure("current package must compile: " + diags);
+        }
+        auto rebuilt = rebuildYklib(good, splitYklibSections(good));
+        YK_ASSERT_EQ(yk_yklib_validate(rebuilt.data(), rebuilt.size(), name, sizeof(name), err, sizeof(err)), YK_OK);
+    }
+
+    // 3. 当前外层头混装真实旧产物与其他模块产物
+    expectYklibRejectedEverywhere("current header + legacy .ykb 1.4", replaceSection(good, YK_YKLIB_SEC_BYTECODE, YK_YKLIB_ARCH_ANY, legacyYkb), "embedded .ykb format version 1.4", false, true);
+    expectYklibRejectedEverywhere("current header + legacy ABI 16 x64 .ykn", replaceSection(good, YK_YKLIB_SEC_AOT_IMAGE, YK_YKLIB_ARCH_X64, legacyX64), "embedded x64 .ykn in .yklib archive has no valid .ykmeta", true, false);
+    expectYklibRejectedEverywhere("current header + legacy ABI 16 arm64 .ykn", replaceSection(good, YK_YKLIB_SEC_AOT_IMAGE, YK_YKLIB_ARCH_ARM64, legacyArm64), "embedded arm64 .ykn in .yklib archive has no valid .ykmeta", true, false);
+    std::vector<uint8_t> stdYkn = readBinVec(fs::path(YK_STD_YKN_PATH));
+    std::vector<uint8_t> stdYkb = readBinVec(fs::path(YK_STD_YKB_PATH));
+    expectYklibRejectedEverywhere("current header + other module .ykn", replaceSection(good, YK_YKLIB_SEC_AOT_IMAGE, YK_YKLIB_ARCH_X64, stdYkn), "belongs to module 'std', not 'legacypkg'", true, false);
+    expectYklibRejectedEverywhere("current header + other module .ykb", replaceSection(good, YK_YKLIB_SEC_BYTECODE, YK_YKLIB_ARCH_ANY, stdYkb), "does not belong to module 'legacypkg'", false, true);
+
+    // 4. 打包端同样拒绝混装旧产物，不能产出上述归档
+    auto secs = splitYklibSections(good);
+    std::vector<uint8_t> manifest;
+    std::vector<uint8_t> hir;
+    for (auto& s : secs) {
+        if (s.kind == YK_YKLIB_SEC_MANIFEST_CONTRACT) {
+            manifest = s.payload;
+        } else if (s.kind == YK_YKLIB_SEC_TYPED_HIR) {
+            hir = s.payload;
+        }
+    }
+    std::vector<uint8_t> assembled;
+    std::string asmErr;
+    YK_ASSERT_FALSE(yk::assembleYklibArchive(manifest, hir, &legacyYkb, {}, assembled, asmErr));
+    YK_ASSERT_CONTAINS(asmErr, "1.4");
+    std::vector<yk::YklibAotImageInput> legacyImages{{YK_ARCH_X64, legacyX64}};
+    YK_ASSERT_FALSE(yk::assembleYklibArchive(manifest, hir, nullptr, legacyImages, assembled, asmErr));
+    YK_ASSERT_CONTAINS(asmErr, ".ykmeta");
+
+    // 5. 当前版 .ykn 自带 .ykmeta，文件与内存装载核对其 ABI 与模块名
+    for (const auto& s : secs) {
+        if (s.kind == YK_YKLIB_SEC_AOT_IMAGE) {
+            YkrtImageMetaView meta;
+            YK_ASSERT_EQ(ykrt_read_image_meta(s.payload.data(), s.payload.size(), &meta), YKRT_IMAGE_META_OK);
+            YK_ASSERT_EQ(meta.abi_version, YK_RUNTIME_ABI_VERSION);
+            YK_ASSERT_EQ(std::string(meta.module_name), std::string("legacypkg"));
+        }
+    }
 }

@@ -56,8 +56,9 @@ typedef enum YkTypeKind {
 #define YK_BASE_VSLOT_EQUALS 2u
 #define YK_BASE_VTABLE_COUNT 3u
 
-typedef void (*YkModuleInitFn)(YkSpace* space, void* globals);
-typedef void (*YkAotFuncFn)(YkSpace* space, void* args, void* ret);
+/* 生成函数首参 YkSpace* 后紧跟所属装载实例号（空间内唯一，存活与退役期间不复用） */
+typedef void (*YkModuleInitFn)(YkSpace* space, uint32_t inst_id, void* globals);
+typedef void (*YkAotFuncFn)(YkSpace* space, uint32_t inst_id, void* args, void* ret);
 typedef void (*YkClosureEntryFn)(YkSpace* space, void* env, void* vm_ctx, const void* args, void* ret);
 
 typedef struct YkVMethodEntry {
@@ -115,6 +116,8 @@ struct YkTypeDesc {
     uint32_t enum_variant_count;
     const YkEnumVariantGcDesc* enum_variants;
     uint64_t equality_key;
+    uint32_t module_td_index;
+    uint32_t aot_inst_id;
 };
 
 /* GC 堆对象头（16 字节：desc_and_mark 低 2 位存放 GC 标记，高位存放对齐的 YkTypeDesc*） */
@@ -149,6 +152,7 @@ typedef struct YkFrame {
     uint32_t nroots;
     void** roots;
     uint32_t ntyped_roots;
+    uint32_t inst_id;
     const YkTypedRoot* typed_roots;
 } YkFrame;
 
@@ -310,6 +314,26 @@ typedef struct YkValueArrayDesc {
     const YkTypeDesc* array_type_desc;
 } YkValueArrayDesc;
 
+/* 顶层非泛型函数宿主解析与契约表项（visibility: 0=public, 1=internal 含 @PublishedApi, 2=private） */
+typedef struct YkHostExportFuncDesc {
+    const char* qualified_name;
+    const char* short_name;
+    uint8_t is_root_ns;
+    uint8_t visibility;
+    uint8_t has_hidden_context;
+    uint32_t param_count;
+    const char* const* param_type_sigs;
+    const char* ret_type_sig;
+    const char* export_symbol_key;
+    uint64_t sig_hash;
+} YkHostExportFuncDesc;
+
+/* 专用单元测试注册表入口描述（仅供 yk_space_call_test_entry 调用） */
+typedef struct YkTestEntryDesc {
+    const char* symbol;
+    YkAotFuncFn entry;
+} YkTestEntryDesc;
+
 struct YkModuleDesc {
     uint32_t magic;
     uint32_t abi_version;
@@ -347,6 +371,14 @@ struct YkModuleDesc {
     const YkGlobalSlotDesc* global_slots;
     uint32_t value_array_desc_count;
     const YkValueArrayDesc* value_array_descs;
+    YkAotFuncFn main_entry;
+    YkValueKind main_ret_kind;
+    uint32_t host_func_count;
+    const YkHostExportFuncDesc* host_funcs;
+    uint32_t test_entry_count;
+    const YkTestEntryDesc* test_entries;
+    uint32_t type_desc_count;
+    const YkTypeDesc* const* type_descs;
 };
 
 /* 不透明宿主原生资源句柄对象（兼容内部 YkNativeWrapper 别名，共享唯一释放权） */
@@ -361,6 +393,11 @@ struct YkNativeHandle {
 
 typedef YkNativeHandle YkNativeWrapper;
 
+/* 闭包来源：AOT 闭包的 vm_ctx 存放所属装载实例号，VM 闭包的 vm_ctx 首成员为所属执行版本 */
+#define YK_CLOSURE_ORIGIN_HOST 0u
+#define YK_CLOSURE_ORIGIN_AOT 1u
+#define YK_CLOSURE_ORIGIN_VM 2u
+
 /* 闭包对象头（AOT 与 VM 共用） */
 struct YkClosure {
     YkObjHeader header;
@@ -369,7 +406,17 @@ struct YkClosure {
     YkClosureEntryFn entry;
     void* env;
     void* vm_ctx;
+    const char* type_sig;
+    uint32_t origin;
+    uint32_t aot_inst_id;
 };
+
+/* 跨模块导入槽：目标为 AOT 时填目标实例号，目标为 VM 时填导入方自身实例号（经转接函数进入 VM） */
+typedef struct YkAotImportSlot {
+    void* fn;
+    uint32_t call_inst_id;
+    uint32_t reserved;
+} YkAotImportSlot;
 
 /* 动态连续 GC 数组对象头（元素区紧随 data_offset 之后按 elem_align 平铺，与 runtime.h 的 YkArray 共用底层结构） */
 struct YkArray {
@@ -430,7 +477,7 @@ typedef struct YkCallbackSigDesc {
 typedef struct YkRuntimeApi {
     uint32_t abi_version;
     uint32_t table_size;
-    uint32_t module_slot_id;
+    uint32_t reserved0;
     uint32_t reserved;
     const void* runtime_token;
 
@@ -445,8 +492,8 @@ typedef struct YkRuntimeApi {
     uint32_t (*string_len)(const YkString* str);
     void (*panic)(YkSpace* space, const char* message);
 
-    void* (*alloc)(YkSpace* space, const YkTypeDesc* type_desc, size_t size);
-    YkRawArray* (*raw_array_new)(YkSpace* space, const YkTypeDesc* type_desc, int32_t length);
+    void* (*aot_alloc)(YkSpace* space, uint32_t inst_id, const YkTypeDesc* type_desc, size_t size);
+    YkRawArray* (*aot_raw_array_new)(YkSpace* space, uint32_t inst_id, const YkTypeDesc* type_desc, int32_t length);
     int32_t (*raw_array_len)(const YkRawArray* arr);
     void* (*raw_array_data)(YkRawArray* arr);
     void (*raw_array_copy)(YkSpace* space, YkRawArray* dst, int32_t dst_off, const YkRawArray* src, int32_t src_off, int32_t count);
@@ -486,7 +533,7 @@ typedef struct YkRuntimeApi {
     uint32_t (*char_sub_i32)(YkSpace* space, uint32_t ch, int32_t delta);
     void (*bounds_check)(YkSpace* space, int32_t index, uint32_t size);
 
-    YkClosure* (*closure_new)(YkSpace* space, YkClosureEntryFn entry, void* env, uint32_t param_count);
+    YkClosure* (*aot_closure_new)(YkSpace* space, uint32_t inst_id, YkClosureEntryFn entry, void* env, uint32_t param_count, const char* type_sig);
     void (*closure_invoke)(YkSpace* space, YkClosure* closure, const void* args, void* ret);
     int32_t (*object_identity_hash)(YkSpace* space, void* obj);
     YkString* (*default_to_string)(YkSpace* space, void* obj);
@@ -507,12 +554,12 @@ typedef struct YkRuntimeApi {
     void (*panic_lateinit)(YkSpace* space, const char* prop_name);
     void (*panic_str)(YkSpace* space, const YkString* message);
 
-    void* (*space_module_globals)(YkSpace* space, uint32_t slot_id);
-    void* (*space_singleton_get)(YkSpace* space, uint32_t slot_id, uint32_t singleton_idx);
-    void (*space_call_native)(YkSpace* space, uint32_t slot_id, uint32_t native_idx, void* args, void* ret);
-    void* (*space_external_get)(YkSpace* space, uint32_t slot_id, uint32_t external_idx);
-    void* (*space_import_get)(YkSpace* space, uint32_t slot_id, uint32_t import_idx);
-    void (*space_call_import_vm)(YkSpace* space, uint32_t slot_id, uint32_t import_idx, void* args, void* ret);
+    void* (*space_module_globals)(YkSpace* space, uint32_t inst_id);
+    void* (*space_singleton_get)(YkSpace* space, uint32_t inst_id, uint32_t singleton_idx);
+    void (*space_call_native)(YkSpace* space, uint32_t inst_id, uint32_t native_idx, void* args, void* ret);
+    void* (*space_external_get)(YkSpace* space, uint32_t inst_id, uint32_t external_idx);
+    const YkAotImportSlot* (*space_import_get)(YkSpace* space, uint32_t inst_id, uint32_t import_idx);
+    void (*space_call_import_vm)(YkSpace* space, uint32_t inst_id, uint32_t import_idx, void* args, void* ret);
     void (*external_enter)(YkSpace* space);
     void (*external_leave)(YkSpace* space);
     const uint16_t* (*external_wstr_begin)(YkSpace* space, const YkString* str, uint16_t* stack_buf, uint32_t stack_cap, uint16_t** out_heap_buf);
@@ -521,9 +568,9 @@ typedef struct YkRuntimeApi {
     void (*frame_push)(YkSpace* space, YkFrame* frame);
     void (*frame_pop)(YkSpace* space, YkFrame* frame);
     void (*check_stack_margin)(YkSpace* space, size_t needed_bytes);
-    void (*space_global_begin_init)(YkSpace* space, uint32_t slot_id, uint32_t global_idx);
-    void (*space_global_finish_init)(YkSpace* space, uint32_t slot_id, uint32_t global_idx);
-    void (*space_global_check_ready)(YkSpace* space, uint32_t slot_id, uint32_t global_idx);
+    void (*space_global_begin_init)(YkSpace* space, uint32_t inst_id, uint32_t global_idx);
+    void (*space_global_finish_init)(YkSpace* space, uint32_t inst_id, uint32_t global_idx);
+    void (*space_global_check_ready)(YkSpace* space, uint32_t inst_id, uint32_t global_idx);
     void* (*callback_alloc)(YkSpace* space, YkClosure* closure, const YkCallbackSigDesc* sig, uint8_t try_mode);
 } YkRuntimeApi;
 
@@ -537,8 +584,6 @@ void* memset(void* dst, int ch, size_t n);
 
 extern YkRuntimeApi ykc_rt;
 
-#define YK_MODULE_SLOT (ykc_rt.module_slot_id)
-
 #define fmod (ykc_rt.rt_fmod)
 #define fmodf (ykc_rt.rt_fmodf)
 
@@ -547,8 +592,8 @@ extern YkRuntimeApi ykc_rt;
 #define yk_string_data (ykc_rt.string_data)
 #define yk_string_len (ykc_rt.string_len)
 
-#define yk_alloc (ykc_rt.alloc)
-#define yk_raw_array_new (ykc_rt.raw_array_new)
+#define yk_aot_alloc (ykc_rt.aot_alloc)
+#define yk_aot_raw_array_new (ykc_rt.aot_raw_array_new)
 #define yk_raw_array_len (ykc_rt.raw_array_len)
 #define yk_raw_array_data (ykc_rt.raw_array_data)
 #define yk_raw_array_copy (ykc_rt.raw_array_copy)
@@ -588,7 +633,7 @@ extern YkRuntimeApi ykc_rt;
 #define yk_char_sub_i32 (ykc_rt.char_sub_i32)
 #define yk_bounds_check (ykc_rt.bounds_check)
 
-#define yk_closure_new (ykc_rt.closure_new)
+#define yk_aot_closure_new (ykc_rt.aot_closure_new)
 #define yk_closure_invoke (ykc_rt.closure_invoke)
 #define yk_object_identity_hash (ykc_rt.object_identity_hash)
 #define yk_default_to_string (ykc_rt.default_to_string)
@@ -670,6 +715,8 @@ static inline YK_AOT_NORETURN void ykc_rt_panic_lateinit(YkSpace* space, const c
 /* 堆分配、原生包装对象与字符串运行时支持接口 */
 void* yk_alloc(YkSpace* space, const YkTypeDesc* type_desc, size_t size);
 YkRawArray* yk_raw_array_new(YkSpace* space, const YkTypeDesc* type_desc, int32_t length);
+void* yk_aot_alloc(YkSpace* space, uint32_t inst_id, const YkTypeDesc* type_desc, size_t size);
+YkRawArray* yk_aot_raw_array_new(YkSpace* space, uint32_t inst_id, const YkTypeDesc* type_desc, int32_t length);
 int32_t yk_raw_array_len(const YkRawArray* arr);
 void* yk_raw_array_data(YkRawArray* arr);
 void yk_raw_array_copy(YkSpace* space, YkRawArray* dst, int32_t dst_off, const YkRawArray* src, int32_t src_off, int32_t count);
@@ -714,7 +761,8 @@ uint32_t yk_char_sub_i32(YkSpace* space, uint32_t ch, int32_t delta);
 void yk_bounds_check(YkSpace* space, int32_t index, uint32_t size);
 
 /* 引用类型身份哈希、默认 toString 与动态分派、三期类型检查及四期闭包接口 */
-YkClosure* yk_closure_new(YkSpace* space, YkClosureEntryFn entry, void* env, uint32_t param_count);
+YkClosure* yk_closure_new(YkSpace* space, YkClosureEntryFn entry, void* env, uint32_t param_count, const char* type_sig);
+YkClosure* yk_aot_closure_new(YkSpace* space, uint32_t inst_id, YkClosureEntryFn entry, void* env, uint32_t param_count, const char* type_sig);
 void yk_closure_invoke(YkSpace* space, YkClosure* closure, const void* args, void* ret);
 int32_t yk_object_identity_hash(YkSpace* space, void* obj);
 YkString* yk_default_to_string(YkSpace* space, void* obj);
@@ -752,12 +800,12 @@ _Noreturn
 void yk_panic_lateinit(YkSpace* space, const char* prop_name);
 
 /* AOT 与 VM 共同使用的底层运行时支持接口 */
-void* yk_space_module_globals(YkSpace* space, uint32_t slot_id);
-void* yk_space_singleton_get(YkSpace* space, uint32_t slot_id, uint32_t singleton_idx);
-void yk_space_call_native(YkSpace* space, uint32_t slot_id, uint32_t native_idx, void* args, void* ret);
-void* yk_space_external_get(YkSpace* space, uint32_t slot_id, uint32_t external_idx);
-void* yk_space_import_get(YkSpace* space, uint32_t slot_id, uint32_t import_idx);
-void yk_space_call_import_vm(YkSpace* space, uint32_t slot_id, uint32_t import_idx, void* args, void* ret);
+void* yk_space_module_globals(YkSpace* space, uint32_t inst_id);
+void* yk_space_singleton_get(YkSpace* space, uint32_t inst_id, uint32_t singleton_idx);
+void yk_space_call_native(YkSpace* space, uint32_t inst_id, uint32_t native_idx, void* args, void* ret);
+void* yk_space_external_get(YkSpace* space, uint32_t inst_id, uint32_t external_idx);
+const YkAotImportSlot* yk_space_import_get(YkSpace* space, uint32_t inst_id, uint32_t import_idx);
+void yk_space_call_import_vm(YkSpace* space, uint32_t inst_id, uint32_t import_idx, void* args, void* ret);
 void yk_external_enter(YkSpace* space);
 void yk_external_leave(YkSpace* space);
 const uint16_t* yk_external_wstr_begin(YkSpace* space, const YkString* str, uint16_t* stack_buf, uint32_t stack_cap, uint16_t** out_heap_buf);
@@ -766,9 +814,9 @@ void yk_call_native(YkSpace* space, YkNativeFn fn, void* args, void* ret);
 void yk_frame_push(YkSpace* space, YkFrame* frame);
 void yk_frame_pop(YkSpace* space, YkFrame* frame);
 void yk_check_stack_margin(YkSpace* space, size_t needed_bytes);
-void yk_space_global_begin_init(YkSpace* space, uint32_t slot_id, uint32_t global_idx);
-void yk_space_global_finish_init(YkSpace* space, uint32_t slot_id, uint32_t global_idx);
-void yk_space_global_check_ready(YkSpace* space, uint32_t slot_id, uint32_t global_idx);
+void yk_space_global_begin_init(YkSpace* space, uint32_t inst_id, uint32_t global_idx);
+void yk_space_global_finish_init(YkSpace* space, uint32_t inst_id, uint32_t global_idx);
+void yk_space_global_check_ready(YkSpace* space, uint32_t inst_id, uint32_t global_idx);
 void* yk_callback_alloc(YkSpace* space, YkClosure* closure, const YkCallbackSigDesc* sig, uint8_t try_mode);
 
 #if defined(__cplusplus)

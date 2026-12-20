@@ -1,3 +1,4 @@
+#include "core/image_meta.h"
 #include "core/space_internal.h"
 
 #include <math.h>
@@ -161,11 +162,11 @@ static float rt_fmodf_shim(float x, float y) {
     return fmodf(x, y);
 }
 
-static void fill_runtime_api(YkRuntimeApi* api, uint32_t slot_id) {
+static void fill_runtime_api(YkRuntimeApi* api) {
     memset(api, 0, sizeof(*api));
     api->abi_version = YK_RUNTIME_ABI_VERSION;
     api->table_size = (uint32_t)sizeof(YkRuntimeApi);
-    api->module_slot_id = slot_id;
+    api->reserved0 = 0u;
     api->reserved = 0u;
     api->runtime_token = &g_ykrt_runtime_token;
 
@@ -180,8 +181,8 @@ static void fill_runtime_api(YkRuntimeApi* api, uint32_t slot_id) {
     api->string_len = yk_string_len;
     api->panic = yk_panic;
 
-    api->alloc = yk_alloc;
-    api->raw_array_new = yk_raw_array_new;
+    api->aot_alloc = yk_aot_alloc;
+    api->aot_raw_array_new = yk_aot_raw_array_new;
     api->raw_array_len = yk_raw_array_len;
     api->raw_array_data = yk_raw_array_data;
     api->raw_array_copy = yk_raw_array_copy;
@@ -221,7 +222,7 @@ static void fill_runtime_api(YkRuntimeApi* api, uint32_t slot_id) {
     api->char_sub_i32 = yk_char_sub_i32;
     api->bounds_check = yk_bounds_check;
 
-    api->closure_new = yk_closure_new;
+    api->aot_closure_new = yk_aot_closure_new;
     api->closure_invoke = yk_closure_invoke;
     api->object_identity_hash = yk_object_identity_hash;
     api->default_to_string = yk_default_to_string;
@@ -698,8 +699,90 @@ static int apply_pe_relocations(YkSpace* space, uint8_t* base, const YkPeParsed*
     return 1;
 }
 
-static int validate_module_desc(YkSpace* space, const YkModuleDesc* desc) {
+static int probe_mismatched_abi_in_mapped_image(const uint8_t* mapped_base, uint32_t* out_abi) {
+    if (mapped_base == NULL || out_abi == NULL) {
+        return 0;
+    }
+    const IMAGE_DOS_HEADER* dos = (const IMAGE_DOS_HEADER*)mapped_base;
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew < (LONG)sizeof(IMAGE_DOS_HEADER)) {
+        return 0;
+    }
+    const IMAGE_NT_HEADERS64* nt = (const IMAGE_NT_HEADERS64*)(mapped_base + (size_t)dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE || nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC) {
+        return 0;
+    }
+    uint32_t size_of_image = nt->OptionalHeader.SizeOfImage;
+    uint16_t nsec = nt->FileHeader.NumberOfSections;
+    const IMAGE_SECTION_HEADER* secs = IMAGE_FIRST_SECTION(nt);
+    uintptr_t lo = (uintptr_t)mapped_base;
+    uintptr_t hi = lo + (uintptr_t)size_of_image;
+
+    for (uint16_t i = 0u; i < nsec; ++i) {
+        const IMAGE_SECTION_HEADER* s = &secs[i];
+        if ((s->Characteristics & IMAGE_SCN_MEM_EXECUTE) != 0u || (s->Characteristics & IMAGE_SCN_MEM_READ) == 0u || (s->Characteristics & IMAGE_SCN_MEM_DISCARDABLE) != 0u) {
+            continue;
+        }
+        uint32_t span = (s->Misc.VirtualSize > 0u && s->Misc.VirtualSize < s->SizeOfRawData) ? s->Misc.VirtualSize : s->SizeOfRawData;
+        if (s->VirtualAddress >= size_of_image || span < 16u) {
+            continue;
+        }
+        if (span > size_of_image - s->VirtualAddress) {
+            span = size_of_image - s->VirtualAddress;
+        }
+        const uint8_t* sec_ptr = mapped_base + s->VirtualAddress;
+        for (uint32_t off = 0u; off <= span - 16u; off += 4u) {
+            uint32_t magic = 0u;
+            uint32_t abi = 0u;
+            uintptr_t name_addr = 0u;
+            memcpy(&magic, sec_ptr + off, sizeof(uint32_t));
+            if (magic != YK_MODULE_MAGIC) {
+                continue;
+            }
+            memcpy(&abi, sec_ptr + off + 4u, sizeof(uint32_t));
+            if (abi == YK_RUNTIME_ABI_VERSION || abi < 1u || abi > 10000u) {
+                continue;
+            }
+            memcpy(&name_addr, sec_ptr + off + 8u, sizeof(uintptr_t));
+            if (name_addr < lo || name_addr >= hi) {
+                continue;
+            }
+            uint8_t ch = *((const uint8_t*)name_addr);
+            if (!((ch >= (uint8_t)'a' && ch <= (uint8_t)'z') || (ch >= (uint8_t)'A' && ch <= (uint8_t)'Z') || ch == (uint8_t)'_')) {
+                continue;
+            }
+            *out_abi = abi;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* 握手前核对映像元数据节：缺失时按旧版映像探测并报告其 ABI，ABI 不符直接拒绝，不执行映像内任何代码 */
+static int check_mapped_image_meta(YkSpace* space, const uint8_t* mapped_base, YkrtImageMetaView* out_meta) {
+    const IMAGE_DOS_HEADER* dos = (const IMAGE_DOS_HEADER*)mapped_base;
+    const IMAGE_NT_HEADERS64* nt = (const IMAGE_NT_HEADERS64*)(mapped_base + (size_t)dos->e_lfanew);
+    YkrtImageMetaStatus ms = ykrt_read_image_meta_ex(mapped_base, (size_t)nt->OptionalHeader.SizeOfImage, 1, out_meta);
+    if (ms == YKRT_IMAGE_META_OK && out_meta->abi_version == YK_RUNTIME_ABI_VERSION) {
+        return 1;
+    }
+    uint32_t legacy_abi = 0u;
+    if (ms == YKRT_IMAGE_META_OK) {
+        legacy_abi = out_meta->abi_version;
+    } else if (!probe_mismatched_abi_in_mapped_image(mapped_base, &legacy_abi)) {
+        ykrt_space_set_error(space, "invalid module image: missing or corrupted .ykmeta image metadata; rebuild the .ykn module with a matching toolchain");
+        return 0;
+    }
+    ykrt_space_format_error(space, "module ABI version %u does not match runtime ABI version %u; rebuild the .ykn module with a matching toolchain", (unsigned)legacy_abi, (unsigned)YK_RUNTIME_ABI_VERSION);
+    return 0;
+}
+
+static int validate_module_desc(YkSpace* space, const uint8_t* mapped_base, const YkModuleDesc* desc, const YkrtImageMetaView* meta) {
     if (desc == NULL) {
+        uint32_t legacy_abi = 0u;
+        if (probe_mismatched_abi_in_mapped_image(mapped_base, &legacy_abi)) {
+            ykrt_space_format_error(space, "module ABI version %u does not match runtime ABI version %u; rebuild the .ykn module with a matching toolchain", (unsigned)legacy_abi, (unsigned)YK_RUNTIME_ABI_VERSION);
+            return 0;
+        }
         ykrt_space_set_error(space, "module image handshake rejected (ABI mismatch or already bound to another ykrt instance)");
         return 0;
     }
@@ -708,11 +791,15 @@ static int validate_module_desc(YkSpace* space, const YkModuleDesc* desc) {
         return 0;
     }
     if (desc->abi_version != YK_RUNTIME_ABI_VERSION) {
-        ykrt_space_format_error(space, "module ABI version %u does not match runtime ABI version %u", (unsigned)desc->abi_version, (unsigned)YK_RUNTIME_ABI_VERSION);
+        ykrt_space_format_error(space, "module ABI version %u does not match runtime ABI version %u; rebuild the .ykn module with a matching toolchain", (unsigned)desc->abi_version, (unsigned)YK_RUNTIME_ABI_VERSION);
         return 0;
     }
     if (desc->name == NULL || desc->name[0] == '\0') {
         ykrt_space_set_error(space, "invalid module descriptor: empty module name");
+        return 0;
+    }
+    if (strcmp(desc->name, meta->module_name) != 0) {
+        ykrt_space_format_error(space, "invalid module image: .ykmeta names module '%s' but the descriptor names '%s'", meta->module_name, desc->name);
         return 0;
     }
     if (desc->native_count > 0u && desc->natives == NULL) {
@@ -729,6 +816,14 @@ static int validate_module_desc(YkSpace* space, const YkModuleDesc* desc) {
     }
     if (desc->value_array_desc_count > 0u && desc->value_array_descs == NULL) {
         ykrt_space_set_error(space, "invalid module descriptor: missing value array descriptor table");
+        return 0;
+    }
+    if (desc->host_func_count > 0u && desc->host_funcs == NULL) {
+        ykrt_space_set_error(space, "invalid module descriptor: missing host export function table");
+        return 0;
+    }
+    if (desc->test_entry_count > 0u && desc->test_entries == NULL) {
+        ykrt_space_set_error(space, "invalid module descriptor: missing unit test entry table");
         return 0;
     }
     if (desc->external_count > 0u) {
@@ -777,12 +872,11 @@ YkStatus ykrt_image_acquire_from_memory(YkSpace* space, const uint8_t* data, siz
     uint8_t hash[32];
     sha256_compute(data, size, hash);
 
-    /* 先查进程级内存映像缓存（同内容字节跨空间共享；若本空间已在该槽位持有退役失败映像则单独分配新槽位以隔离已逃逸旧对象） */
+    /* 先查进程级内存映像缓存（同内容字节按 SHA-256 跨空间与跨实例共享，可变状态全部归装载实例） */
     AcquireSRWLockExclusive(&g_image_lock);
     for (uint32_t i = 0u; i < g_image_cap; ++i) {
         YkLoadedImage* existing = g_images[i];
-        if (existing != NULL && existing->active && !existing->is_file && existing->raw_size == size && memcmp(existing->sha256, hash, 32u) == 0 &&
-            !(existing->slot_id < space->module_cap && space->modules[existing->slot_id].image != NULL)) {
+        if (existing != NULL && existing->active && !existing->is_file && existing->raw_size == size && memcmp(existing->sha256, hash, 32u) == 0) {
             ++existing->ref_count;
             ReleaseSRWLockExclusive(&g_image_lock);
             *out_image = existing;
@@ -900,11 +994,10 @@ YkStatus ykrt_image_acquire_from_memory(YkSpace* space, const uint8_t* data, siz
     img->raw_size = size;
 
     AcquireSRWLockExclusive(&g_image_lock);
-    /* 双重检查：若并发线程已装入同内容映像且本空间未占用该槽位则复用之并释放重复映射 */
+    /* 双重检查：若并发线程已装入同内容映像则复用之并释放重复映射 */
     for (uint32_t i = 0u; i < g_image_cap; ++i) {
         YkLoadedImage* existing = g_images[i];
-        if (existing != NULL && existing->active && !existing->is_file && existing->raw_size == size && memcmp(existing->sha256, hash, 32u) == 0 &&
-            !(existing->slot_id < space->module_cap && space->modules[existing->slot_id].image != NULL)) {
+        if (existing != NULL && existing->active && !existing->is_file && existing->raw_size == size && memcmp(existing->sha256, hash, 32u) == 0) {
             ++existing->ref_count;
             ReleaseSRWLockExclusive(&g_image_lock);
             destroy_image_backing(img);
@@ -921,11 +1014,17 @@ YkStatus ykrt_image_acquire_from_memory(YkSpace* space, const uint8_t* data, siz
         return YK_ERR_OOM;
     }
 
+    YkrtImageMetaView meta;
+    if (!check_mapped_image_meta(space, base, &meta)) {
+        ReleaseSRWLockExclusive(&g_image_lock);
+        destroy_image_backing(img);
+        return YK_ERR_BAD_MODULE;
+    }
     YkRuntimeApi api;
-    fill_runtime_api(&api, slot_id);
+    fill_runtime_api(&api);
     YkGetModuleDescFn get_desc = (YkGetModuleDescFn)(uintptr_t)(base + entry_rva);
     const YkModuleDesc* desc = get_desc(&api);
-    if (!validate_module_desc(space, desc)) {
+    if (!validate_module_desc(space, base, desc, &meta)) {
         ReleaseSRWLockExclusive(&g_image_lock);
         destroy_image_backing(img);
         return YK_ERR_BAD_MODULE;
@@ -1107,11 +1206,18 @@ YkStatus ykrt_image_acquire_from_file(YkSpace* space, const wchar_t* full_path, 
         return YK_ERR_OOM;
     }
 
+    YkrtImageMetaView meta;
+    if (!check_mapped_image_meta(space, (const uint8_t*)hmod, &meta)) {
+        ReleaseSRWLockExclusive(&g_image_lock);
+        free(img);
+        FreeLibrary(hmod);
+        return YK_ERR_BAD_MODULE;
+    }
     YkRuntimeApi api;
-    fill_runtime_api(&api, slot_id);
+    fill_runtime_api(&api);
     YkGetModuleDescFn get_desc = (YkGetModuleDescFn)(uintptr_t)proc;
     const YkModuleDesc* desc = get_desc(&api);
-    if (!validate_module_desc(space, desc)) {
+    if (!validate_module_desc(space, (const uint8_t*)hmod, desc, &meta)) {
         ReleaseSRWLockExclusive(&g_image_lock);
         free(img);
         FreeLibrary(hmod);
@@ -1156,8 +1262,4 @@ void ykrt_image_release(YkLoadedImage* image) {
 
 const YkModuleDesc* ykrt_image_desc(const YkLoadedImage* image) {
     return (image != NULL) ? image->desc : NULL;
-}
-
-uint32_t ykrt_image_slot_id(const YkLoadedImage* image) {
-    return (image != NULL) ? image->slot_id : UINT32_MAX;
 }

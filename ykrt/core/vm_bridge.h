@@ -10,6 +10,32 @@ extern "C" {
 
 typedef void (*YkRootVisitFn)(void* ctx, void* obj);
 
+/* 已绑定到某模块实例或执行版本的原生函数：普通函数只有 fn，带载荷函数另持一份绑定引用 */
+typedef struct YkNativeBinding YkNativeBinding;
+typedef struct YkBoundNative {
+    YkNativeFn fn;
+    YkNativeBinding* binding;
+} YkBoundNative;
+
+void ykrt_call_bound_native(YkSpace* space, const YkBoundNative* bn, void* args, void* ret);
+void ykrt_release_bound_natives(YkBoundNative* natives, uint32_t count);
+static inline int ykrt_bound_native_empty(const YkBoundNative* bn) {
+    return bn->fn == NULL && bn->binding == NULL;
+}
+/* 执行版本可达性访问器：VM 版本传版本头指针，AOT 实例传实例号 */
+typedef void (*YkVersionVisitFn)(void* ctx, void* vm_version, uint32_t aot_inst_id);
+
+/* VM 执行版本的可达性标记头（YkVmLoadedModule 首成员） */
+typedef struct YkVmVersionHeader {
+    uint32_t gc_epoch;
+    uint32_t retired;
+} YkVmVersionHeader;
+
+/* VM 闭包 vm_ctx 首成员指向所属执行版本 */
+typedef struct YkVmClosureCtxHeader {
+    YkVmVersionHeader* version;
+} YkVmClosureCtxHeader;
+
 typedef struct YkHotSwapOverlayOps {
     void* ctx;
     int (*has_patched_module)(void* ctx, const char* module_name);
@@ -17,6 +43,7 @@ typedef struct YkHotSwapOverlayOps {
     int (*find_type_contract)(void* ctx, const char* module_name, const char* type_key, uint64_t* out_hash);
     int (*find_body_contract)(void* ctx, const char* module_name, const char* body_key, int* out_has_old, uint64_t* out_old_hash, uint64_t* out_new_hash);
     int (*find_host_type_contract)(void* ctx, const char* module_name, const char* qualified_name, const YkTypeContractDesc** out_desc);
+    int (*find_host_export_funcs)(void* ctx, const char* module_name, const YkHostExportFuncDesc** out_funcs, uint32_t* out_count);
 } YkHotSwapOverlayOps;
 
 typedef struct YkDescMigrationPair {
@@ -24,15 +51,20 @@ typedef struct YkDescMigrationPair {
     const YkTypeDesc* new_td;
 } YkDescMigrationPair;
 
-typedef void* (*YkClosureMigrateFn)(void* ctx, void* old_vm_ctx);
+typedef void* (*YkClosureMigrateFn)(void* ctx, void* old_vm_ctx, const char** out_new_type_sig);
+typedef struct YkHeapMigrationUndo YkHeapMigrationUndo;
+typedef struct YkAotVmImportSnapshot YkAotVmImportSnapshot;
 
 typedef struct YkVmHooks {
     void (*destroy_space)(void* vm_state);
     YkStatus (*load_bytecode)(YkSpace* space, void** vm_state_slot, const uint8_t* data, size_t size, char* out_module_name, size_t out_name_cap);
     int (*has_module)(void* vm_state, const char* module_name);
     YkStatus (*call_main)(YkSpace* space, void* vm_state, const char* module_name, int32_t* out_exit_code);
-    YkStatus (*call_func)(YkSpace* space, void* vm_state, const char* module_name, const char* func_name, void* args, void* ret);
-    void (*scan_vm_roots)(void* vm_state, YkRootVisitFn visitor, void* ctx);
+    YkStatus (*call_test_entry)(YkSpace* space, void* vm_state, const char* module_name, const char* entry_symbol);
+    int (*find_host_export_funcs)(void* vm_state, const char* module_name, const YkHostExportFuncDesc** out_funcs, uint32_t* out_count);
+    void (*scan_vm_roots)(void* vm_state, YkRootVisitFn visitor, YkVersionVisitFn ver_visitor, void* ctx);
+    void (*trace_retired_version)(void* vm_state, void* version, YkRootVisitFn visitor, YkVersionVisitFn ver_visitor, void* ctx);
+    void (*release_unmarked_versions)(void* vm_state, uint32_t epoch);
     void* (*get_frame_watermark)(void* vm_state);
     void (*restore_frame_watermark)(void* vm_state, void* watermark);
     void (*invoke_trampoline)(YkSpace* space, void* vm_state, void* vm_ctx, void* env, const void* args, void* ret);
@@ -45,6 +77,7 @@ typedef struct YkVmHooks {
     int (*find_value_array_desc)(void* vm_state, const char* elem_type_sig, const YkTypeDesc** out_desc);
     YkStatus (*call_export_by_key)(YkSpace* space, void* vm_state, const char* module_name, const char* symbol_key, void* args, void* ret);
     YkStatus (*hot_replace_modules)(YkSpace* space, void* vm_state, const YkBytecodePatch* patches, size_t patch_count, const YkProvenBodyTransition* transitions, size_t transition_count);
+    uint32_t (*retired_version_count)(void* vm_state);
 } YkVmHooks;
 
 #define YKRT_GC_MARK_MASK ((uintptr_t)0x3u)
@@ -55,18 +88,21 @@ static inline const YkTypeDesc* ykrt_obj_type_desc(const YkObjHeader* hdr) {
 }
 
 void ykrt_register_vm(const YkVmHooks* hooks);
-YkClosure* ykrt_vm_closure_new(YkSpace* space, void* env, void* vm_ctx, uint32_t param_count);
+YkClosure* ykrt_vm_closure_new(YkSpace* space, void* env, void* vm_ctx, uint32_t param_count, const char* type_sig);
+YkStatus ykrt_check_native_return(YkSpace* space, const char* module_name, const char* func_label, const char* ret_sig, size_t ret_sig_len, const void* ret_ptr, char* err_buf, size_t err_cap);
+YkStatus ykrt_host_verify_hot_swap_contracts(YkSpace* space, const YkHotSwapOverlayOps* overlay);
 void ykrt_gc_scan_value(const void* base, const YkTypeDesc* td, YkRootVisitFn visitor, void* ctx);
 void ykrt_space_set_error(YkSpace* space, const char* message);
+void ykrt_space_format_error(YkSpace* space, const char* fmt, ...);
 int ykrt_space_has_active_frames(const YkSpace* space);
 int ykrt_space_has_aot_module(const YkSpace* space, const char* module_name);
 int ykrt_space_has_module(const YkSpace* space, const char* module_name);
 YkStatus ykrt_space_resolve_import_func(YkSpace* space, const char* importer_name, const char* target_module, const char* symbol_key, uint64_t expected_sig_hash, int for_bytecode, int* out_is_aot, YkAotFuncFn* out_aot_frame_entry,
-                                        void** out_aot_native_entry, void** out_vm_module, uint32_t* out_vm_func_idx);
+                                        void** out_aot_native_entry, uint32_t* out_aot_inst_id, void** out_vm_module, uint32_t* out_vm_func_idx);
 YkStatus ykrt_space_verify_type_contract(YkSpace* space, const char* importer_name, const char* target_module, const char* type_key, uint64_t expected_hash, int for_bytecode);
 YkStatus ykrt_space_verify_body_contract(YkSpace* space, const char* importer_name, const char* target_module, const char* body_key, uint64_t expected_hash, int for_bytecode);
 YkStatus ykrt_space_validate_and_bind_host_contracts(YkSpace* space, const char* module_name, uint32_t mod_type_count, const YkTypeContractDesc* mod_types, uint32_t native_req_count, const YkNativeReqDesc* native_reqs,
-                                                     YkNativeFn* out_bound_natives);
+                                                     YkBoundNative* out_bound_natives);
 int ykrt_gc_owns_object(const YkSpace* space, const void* ptr);
 void ykrt_space_upgrade_array_descs(YkSpace* space);
 YkStatus ykrt_space_validate_native_val_slot(YkSpace* space, const char* module_name, const char* native_name, const char* type_sig, uint32_t expected_size, uint8_t is_ref, uint8_t allows_null, uint64_t expected_ref_type_id,
@@ -83,7 +119,7 @@ YkStatus ykrt_space_verify_type_contract_overlay(YkSpace* space, const char* imp
 YkStatus ykrt_space_verify_body_contract_overlay(YkSpace* space, const char* importer_name, int importer_is_patched, const char* target_module, const char* body_key, uint64_t static_expected_hash, const YkHotSwapOverlayOps* overlay,
                                                  const YkProvenBodyTransition* transitions, size_t transition_count);
 YkStatus ykrt_space_resolve_import_func_overlay(YkSpace* space, const char* importer_name, const char* target_module, const char* symbol_key, uint64_t expected_sig_hash, const YkHotSwapOverlayOps* overlay, int* out_is_aot,
-                                                YkAotFuncFn* out_aot_frame_entry, void** out_aot_native_entry, void** out_vm_module, uint32_t* out_vm_func_idx);
+                                                YkAotFuncFn* out_aot_frame_entry, void** out_aot_native_entry, uint32_t* out_aot_inst_id, void** out_vm_module, uint32_t* out_vm_func_idx);
 YkStatus ykrt_space_verify_aot_importers_for_hot_swap(YkSpace* space, const YkHotSwapOverlayOps* overlay, const YkProvenBodyTransition* transitions, size_t transition_count);
 int ykrt_space_prepare_proven_body_overrides(YkSpace* space, const YkProvenBodyTransition* transitions, size_t transition_count);
 void ykrt_space_discard_proven_body_overrides(YkSpace* space);
@@ -91,7 +127,11 @@ void ykrt_space_commit_proven_body_overrides(YkSpace* space, const YkHotSwapOver
 void ykrt_space_rebind_aot_vm_imports(YkSpace* space);
 int ykrt_space_has_live_instances_of_desc(const YkSpace* space, const YkTypeDesc* td);
 int ykrt_space_has_live_implementor_of_iface(const YkSpace* space, uint64_t iface_id);
-void ykrt_space_commit_object_and_closure_migrations(YkSpace* space, const YkDescMigrationPair* td_pairs, size_t td_pair_count, YkClosureMigrateFn clo_fn, void* clo_ctx);
+/* 候选视图：存量对象、兼容闭包与复合值根切换到候选描述符并记录撤销日志（日志在结束前是 GC 临时根） */
+YkStatus ykrt_space_begin_candidate_migrations(YkSpace* space, const YkDescMigrationPair* td_pairs, size_t td_pair_count, YkClosureMigrateFn clo_fn, void* clo_ctx, YkHeapMigrationUndo** out_undo);
+void ykrt_space_end_candidate_migrations(YkSpace* space, YkHeapMigrationUndo* undo, int rollback);
+YkStatus ykrt_space_begin_candidate_aot_vm_imports(YkSpace* space, YkAotVmImportSnapshot** out_snap);
+void ykrt_space_end_candidate_aot_vm_imports(YkSpace* space, YkAotVmImportSnapshot* snap, int rollback);
 YkStatus ykrt_space_run_protected_hot_swap_init(YkSpace* space, YkStatus (*init_cb)(YkSpace* space, void* ctx), void* ctx);
 
 #if defined(__cplusplus)

@@ -13,10 +13,10 @@ YaniKo（源文件后缀 `.yk`，命令行工具 `yani`）是一门面向 Window
 
 | 目录 | 职责 | 对外头文件 |
 | --- | --- | --- |
-| `ykrt/core/` | 运行时核心（C11）：空间与可选线程固定（`space.c`）、`.ykn` 双路径模块映像装载与零 CRT 支持对象（`pe_loader.c`、`image_support.c`）、`.yklib` 容器校验与提取（`yklib_loader.c`）、非移动标记-清除 GC 与 `YkString` / `YkClosure` / `YkTypeDesc` 动态分派、`NativeHandle`、纯值 `Array<T>`、复合值根、宿主闭包及退役模块延迟物理回收（`gc_string.c`、`space.c`）、Dragon4 统一数值格式化（`format.c`）、宿主类型与 `@Native`（函数及顶层 `val`）初始化前双向契约校验与三阶段装载、`@External` 空间开关与 DLL 解析、512 槽只读静态原生回调短桩池与 x64/ARM64 汇编分发（`callback_trampoline.c`）、`panic` 源码栈回卷与 `panic_hook`。纯 AOT 宿主只需要它 | `runtime.h`、`bind.h`（C11 声明式绑定宏）、`aot.h`（供生成 C11/VM 使用）、`bind.hpp`（C++20 绑定 DSL） |
-| `ykrt/vm/` | 字节码层（C11）：`.ykb` 加载与完备节边界/无环值类型/逐指令结构校验（`ykb_loader.c`）、非移动块帧栈非递归寄存器解释器、VM 根扫描回调、闭包进入蹦床、`@External` 解释器固定形状调用桩与安全点多模块原子热替换（含存量对象动态分派与闭包迁移，`vm.c`）。通过 `yk_vm_install` 向 core 注册，不链接时 core 照常工作 | `runtime.h`（同一头文件，`yk_vm_install` 可选） |
+| `ykrt/core/` | 运行时核心（C11）：空间、全部公开入口的线程门禁、空间级宿主上下文槽与带载荷原生绑定（`space.c`）、宿主导出函数句柄与强签名调用契约（`host_call.c`）、`.ykn` 双路径模块映像装载（握手前核对 `.ykmeta` 映像元数据）与零 CRT 支持对象（`pe_loader.c`、`image_support.c`、`image_meta.h`）、映像与每次装载实例分离（实例号、实例本地类型描述符副本、失败实例永久隔离与退役实例回收，`module_instance.c`）、`.yklib` 容器及内嵌 `.ykb` / `.ykn` 版本与身份校验和提取（`yklib_loader.c`）、热替换候选视图的存量堆迁移撤销日志与 AOT 导入路由快照（`hot_swap_support.c`）、非移动标记-清除 GC 与 `YkString` / `YkClosure` / `YkTypeDesc` 动态分派、`NativeHandle`、纯值 `Array<T>`、复合值根、宿主闭包，以及按真实可达性标记并在清扫与宿主清理之后物理回收退役 VM 版本和失败 AOT 实例（`gc_string.c`）、Dragon4 统一数值格式化（`format.c`）、宿主类型与 `@Native`（函数及顶层 `val`）初始化前双向契约校验与三阶段装载、`@External` 空间开关与 DLL 解析、512 槽只读静态原生回调短桩池与 x64/ARM64 汇编分发（`callback_trampoline.c`）、`panic` 源码栈回卷与 `panic_hook`。纯 AOT 宿主只需要它 | `runtime.h`、`bind.h`（C11 声明式绑定宏）、`aot.h`（供生成 C11/VM 使用）、`bind.hpp`（C++20 绑定 DSL） |
+| `ykrt/vm/` | 字节码层（C11）：`.ykb` 加载与完备节边界/无环值类型/逐指令结构校验（`ykb_loader.c`）、非移动块帧栈非递归寄存器解释器、执行版本头与折叠转发、VM 根与版本可达性扫描回调、闭包进入蹦床、`@External` 解释器固定形状调用桩（`vm.c`、`vm_internal.h`）、与 `ykdev` 共用且不接触空间的热替换静态兼容判定器（`vm_compat.c`），以及安全点多模块热替换的一致候选执行视图与可逆路由事务（`vm_hotswap.c`）。通过 `yk_vm_install` 向 core 注册，不链接时 core 照常工作 | `runtime.h`（同一头文件，`yk_vm_install` 可选） |
 | `ykc/` | 编译器（C++20）：基础类型布局与 `yaniko.module.yaml` 清单解析（`common/`）、多文件词法/语法/Typed HIR 检查、内联展开、双宇宙泛型实例化（值类型特化、引用类型共享与按需 `TypeWitness`，见 [B3-5](./adr/batch3/5：泛型值类型特化与引用类型共享.md)、[B8-1](./adr/batch8/1：引用泛型函数按需类型见证与共享规则.md)）、细粒度跨模块契约指纹与宿主契约表（`frontend/`）、共用 CFG LIR 降级（`lowering/`）、符号编码 + `.ykb` + C11 生成（`backend/`）、无源码 `.yklib` 归档序列化与消费（`yklib_archive.cpp`）；Typed HIR 插件宿主 | `compiler.h`、`plugin.h` |
-| `ykdev/` | 开发期热更新编排（C++20）：可选的 Win32 目录监视、后台线程调用 `ykc` 增量重编译、精确兼容性判定（共享泛型重验与嵌入依赖联动重编）、诊断通知，以及宿主安全点 `yk_dev_poll` 提交替换（`dev_session.cpp`） | `dev.h` |
+| `ykdev/` | 开发期热更新编排（C++20）：可选的 Win32 目录监视、后台线程调用 `ykc` 增量重编译、精确兼容性判定（静态部分调用 `ykrt/vm/vm_compat.c`，另有共享泛型重验与嵌入依赖联动重编）、候选的请求序号 / 基础代数 / 空间热替换代数身份核验、诊断通知，以及宿主安全点 `yk_dev_poll` 提交替换（`dev_session.cpp`）；仅测试链接的同步钩子见 `dev_test_hooks.hpp` | `dev.h` |
 | `std/` | 标准库模块 `std`（`.yk` 源码）：M1~M3 为内置合并的过渡 `std/prelude/Prelude.yk`；M4 起为独立一等模块（随 SDK 产出 `std.ykb` 与 `std_<arch>.ykn`，根 `namespace std` 自动导入、`std.<领域>` 显式导入，见 [B5-2](./adr/batch5/2：std独立模块、两层命名空间与Boxed改名.md)） | — |
 | `cli/` | `yani.exe`（`main.cpp` + `discovery.cpp` + `local_config.cpp` + `llvm_toolchain.cpp`，含 `ykdev` + `ykc` + `ykrt_vm` + `ykrt_core`；`run` / `run --watch` / `build` / `pack` / `test`、`yaniko.local.yaml` 读取、四级 Clang/LLD 探测与零 CRT `.ykn` 链接）与 `yani-host.exe`（`host_main.c` 最小 `.ykb` / `.ykn` / `.yklib` 宿主壳，经公开 `runtime.h` 装载运行） | — |
 | `tests/` | 单元测试（`unit/`）、双模一致性 `.yk` 用例（`cases/`、`runner/`，覆盖 `.ykb` 与文件/字节 `.ykn`）、独立输出目录原生测试 DLL（`ext_dll/`）、纯 AOT 仅链 `ykrt_core` 测试（`pure_aot/`）、纯 C11 头文件检查（`c_header_check.c`、`c_aot_header_check.c`、`c_aot_image_header_check.c`）与纯 C11 / C++20 双宿主多空间、双向契约校验、`@Native val`、`NativeHandle`、`@External` 与 `NativeCallback`、AOT↔VM 混跑、热替换、`.yklib` 无源码消费及 PE/ACG 测试（`host/`） | — |
@@ -118,30 +118,30 @@ flowchart TD
 
 | 层 | 位置 | 职责 |
 | --- | --- | --- |
-| 替换机制 | ykrt-vm | 在安全点批量替换 `.ykb`，保留 GC 堆、已有顶层值和单例身份。新增顶层项初始化成功后才迁移存量对象分派、兼容闭包和跨模块导入；失败时恢复模块槽，不恢复共享对象字段。成功替换后，旧版本及其字符串常量目前保留到空间销毁 |
-| 编排 | ykdev | 后台线程基于不可变快照调用 `ykc` 增量重编译；对比新旧布局/分派/契约、重验共享泛型实例并联动重编内嵌变更的字节码下游；宿主主线程在安全点调用 `yk_dev_poll()` 提交替换 |
+| 替换机制 | ykrt-vm | 在安全点批量替换 `.ykb`，保留 GC 堆、已有顶层值和单例身份。整批静态预检通过后、物化新增 `@Native val` 之前切换到一致候选执行视图（模块槽、VM 与 AOT 导入、旧版本转发、存量对象分派与兼容闭包），全部初始化成功才发布；失败时按撤销日志恢复全部路由与旧模块槽，失败候选转为失败退役版本，不恢复共享对象字段与数组元素。退役版本只在仍被对象、闭包、活跃帧或根引用时保留，转发链提交时折叠为一跳 |
+| 编排 | ykdev | 后台线程基于不可变快照调用 `ykc` 增量重编译；以与 VM 提交相同的静态判定器对比新旧布局/分派/全局，重验共享泛型实例并联动重编内嵌变更的字节码下游；只有请求序号、活跃代数与空间热替换代数都与当前一致的候选才会在宿主安全点 `yk_dev_poll()` 中提交 |
 | 文件监视 | ykdev（可选） | 自带 Win32 重叠目录监视，或接收宿主送入的内存源码与文件变化通知；`yani run --watch` 直接复用 `ykdev` |
 
 具体可替换与拒绝的规则见 [LANG.md](./LANG.md) 的“热替换规则”。
 
 ## 模块与依赖契约
 
-模块（Module）是编译、分发与 `internal` 可见性的单位：一个 `yaniko.module.yaml`（严格 YAML 1.2 子集，见 [B5-1](./adr/batch5/1：yani.yaml模块清单与依赖隔离边界.md)、[B6-2](./adr/batch6/2：模块清单拆为几个yaniko.xxx.yaml.md)）对应一个模块，声明模块名、依赖项（默认私有，`api: true` 表示公开透出；私有依赖符号不得出现在本模块 `public` 签名、`public inline` 体、`public` 泛型体及 `@PublishedApi` 声明中）、外部 DLL 搜索目录、编译器插件与目标架构，编译产出单个模块的 `.ykn` 或 `.ykb`，或经 `yani pack` 打包为 `.yklib`（不合并打入依赖模块代码）。本机私有 CLI 环境配置（如 `llvm_dir`）物理隔离在列入 `.gitignore` 的 `yaniko.local.yaml` 中，仅由 `cli` 向上查找读取，`ykc` 与 `compiler.h` 完全不感知。标准库本身是名为 `std` 的独立模块（所有非 `std` 模块默认隐式 `api: true` 依赖 `std`，见 [B5-2](./adr/batch5/2：std独立模块、两层命名空间与Boxed改名.md)）。空间内所有模块地位平等、无主从之分；ykrt 不内置磁盘模块搜索路径，由宿主在安全点按依赖拓扑序（含率先装入 `std`）显式分三阶段装载：① 校验静态依赖与宿主绑定契约 -> ② 物化 `@Native val`（含同模块延迟构造计划） -> ③ 执行普通顶层初始化；阶段 ②/③ 发生可恢复 `panic` 时立即从活跃模块表逻辑回滚，并将可能已被堆对象/闭包引用的描述符与映像转入空间退役列表延迟物理释放（见 [B4-1](./adr/batch4/1：空间外部能力、描述符魔数与模块装载模型.md)、[B8-4](./adr/batch8/4：@Native顶层值注入与空间分阶段原子装载.md)）。模块内的命名空间（`namespace`）只负责命名，规则见 [LANG.md](./LANG.md)。第三方库支持两种引入形态（详见 [B1-7](./adr/batch1/7：模块契约与yklib依赖分发.md)）：
+模块（Module）是编译、分发与 `internal` 可见性的单位：一个 `yaniko.module.yaml`（严格 YAML 1.2 子集，见 [B5-1](./adr/batch5/1：yani.yaml模块清单与依赖隔离边界.md)、[B6-2](./adr/batch6/2：模块清单拆为几个yaniko.xxx.yaml.md)）对应一个模块，声明模块名、依赖项（默认私有，`api: true` 表示公开透出；私有依赖符号不得出现在本模块 `public` 签名、`public inline` 体、`public` 泛型体及 `@PublishedApi` 声明中）、外部 DLL 搜索目录、编译器插件与目标架构，编译产出单个模块的 `.ykn` 或 `.ykb`，或经 `yani pack` 打包为 `.yklib`（不合并打入依赖模块代码）。本机私有 CLI 环境配置（如 `llvm_dir`）物理隔离在列入 `.gitignore` 的 `yaniko.local.yaml` 中，仅由 `cli` 向上查找读取，`ykc` 与 `compiler.h` 完全不感知。标准库本身是名为 `std` 的独立模块（所有非 `std` 模块默认隐式 `api: true` 依赖 `std`，见 [B5-2](./adr/batch5/2：std独立模块、两层命名空间与Boxed改名.md)）。空间内所有模块地位平等、无主从之分；ykrt 不内置磁盘模块搜索路径，由宿主在安全点按依赖拓扑序（含率先装入 `std`）显式分三阶段装载：① 校验静态依赖与宿主绑定契约 -> ② 物化 `@Native val`（含同模块延迟构造计划） -> ③ 执行普通顶层初始化；阶段 ②/③ 发生可恢复 `panic` 时立即从活跃模块表撤下，失败实例或版本永久保持失败态（逃逸对象与闭包访问其模块状态确定性 `panic`，从不转发到同名新实例），在不再可达后由 GC 物理释放描述符、代码与映像（见 [B4-1](./adr/batch4/1：空间外部能力、描述符魔数与模块装载模型.md)、[B8-4](./adr/batch8/4：@Native顶层值注入与空间分阶段原子装载.md)）。模块内的命名空间（`namespace`）只负责命名，规则见 [LANG.md](./LANG.md)。第三方库支持两种引入形态（详见 [B1-7](./adr/batch1/7：模块契约与yklib依赖分发.md)）：
 
 - **源码依赖**：直接引用含 `yaniko.module.yaml` 的本地目录参与联合编译。
-- **预编译契约包（`.yklib`）**：带魔数 `"YKLIB\x01\x07\x21"`、版本信息与载荷校验和。供编译器消费的部分含公开契约、剥离后的声明与模板 AST、预计算的语义信息和插件变换计划。下游恢复这些输入后仍经类型检查，不依赖上游源码。运行时可直接提取包内的 `.ykb` 或目标架构的 `.ykn`。
+- **预编译契约包（`.yklib`）**：带魔数 `"YKLIB\x01\x07\x21"`、版本信息与载荷校验和（当前仍为格式 `1`）。供编译器消费的部分含公开契约、剥离后的声明与模板 AST、预计算的语义信息和插件变换计划。下游恢复这些输入后仍经类型检查，不依赖上游源码；[B8-10](./adr/batch8/10：预编译包中的符号化TypedHIR.md) 的符号化 Typed HIR 与格式 `2` 尚未落地。外层头之外，包校验、提取、空间直装与编译消费都逐一核对内嵌 `.ykb` 的格式版本与模块名、内嵌 `.ykn` 的 `.ykmeta` ABI、模块名与机器类型，打包端拒绝混装。运行时可直接提取包内的 `.ykb` 或目标架构的 `.ykn`。
 
-`.ykb` 文件头带魔数 `0D 00 07 21` 与主/次格式版本号（当前 `1.4`）。版本检查拒绝不同主版本及更高次版本。旧次版本还须满足对应的节布局；热替换另需 `1.4` 引入的迁移元数据。`ykrt-vm` 检查节边界、值类型图是否有环、操作码与寄存器窗口，这不是安全沙箱。
+`.ykb` 文件头带魔数 `0D 00 07 21` 与主/次格式版本号（当前 `2.0`）。版本检查拒绝不同主版本及更高次版本，冷装载与热替换都在读取版本相关内容前拒绝 `1.x`（见 [B8-11](./adr/batch8/11：强契约产物的版本迁移.md)）。`ykrt-vm` 检查节边界、值类型图是否有环、操作码与寄存器窗口，这不是安全沙箱。
 
-`.ykn` 使用标准 PE 头，`YkModuleDesc` 以魔数 `0x0D000721` 开头。装载时校验魔数、运行时 ABI、宿主契约与导入指纹，不匹配则在初始化前拒绝（见 [B3-4](./adr/batch3/4：原生模块映像与空间导入表.md)、[B4-1](./adr/batch4/1：空间外部能力、描述符魔数与模块装载模型.md)、[B8-3](./adr/batch8/3：宿主类型绑定、构造契约与C-C++双层SDK.md)）。
+`.ykn` 使用标准 PE 头，带 `.ykmeta` 映像元数据节（运行时 ABI 与模块名，无需执行映像即可核对），`YkModuleDesc` 以魔数 `0x0D000721` 开头。映像只读共享，每次装载创建独立实例。装载时先核对 `.ykmeta`，再校验描述符魔数、运行时 ABI、宿主契约与导入指纹，不匹配则在初始化前拒绝（见 [B3-4](./adr/batch3/4：原生模块映像与空间导入表.md)、[B4-1](./adr/batch4/1：空间外部能力、描述符魔数与模块装载模型.md)、[B8-3](./adr/batch8/3：宿主类型绑定、构造契约与C-C++双层SDK.md)）。
 
 ## 原生互操作
 
-宿主主动调用脚本顶层函数与脚本调用 `@Native` 是两个方向。前者目前按模块和函数名查找首个匹配项，不按宿主实参消解重载。后者在装载时校验声明签名，但闭包对象本身不携带可供跨界核对的完整函数签名。
+宿主主动调用脚本顶层函数与脚本调用 `@Native` 是两个方向。前者只能选择 `public` 导出，按模块、函数名与参数类型列表唯一匹配后核对返回类型，可解析为 `YkFuncHandle` 复用（`host_call.c`）；后者在装载时校验声明签名。闭包携带规范化函数类型签名，`yk_closure_call` 跨界调用前核对（见 [B8-7](./adr/batch8/7：宿主导出调用与闭包签名契约.md)）。
 
 YaniKo 与原生代码有两条通道，取舍见 [B1-8：原生互操作分层](./adr/batch1/8：原生互操作分层.md)、[B4-2：@External直接互操作与原生回调后置](./adr/batch4/2：@External直接互操作与原生回调后置.md)、[B6-4：双层FFI模型与std.ffi作用域内存固定](./adr/batch6/4：双层FFI模型与std.ffi作用域内存固定.md) 与 [batch8](./adr/batch8/)：
 
-- **`@Native`（宿主绑定能力与顶层值注入）**：宿主经纯 C11（`runtime.h` + `bind.h`）或 C++20（`bind.hpp`）为空间声明公开类型契约、注册带签名契约的原生函数（统一参数帧调用约定 `void fn(YkSpace*, void* args, void* ret)`）并一次性注入顶层 `@Native val`（支持同模块类型的延迟构造计划），装载期在顶层初始化前完成双向契约硬校验；`class` 实例统一经编译器导出的合法构造与公开属性/方法入口访问（严禁裸按偏移写 GC 对象）；原生资源走 `std.NativeHandle` 唯一释放权与 Finalizer，纯值 `Array<T>` 支持借用期零拷贝访问，宿主 C/C++ 函数可包装为带可追踪捕获与清扫后延迟清理的 `YkClosure`。
+- **`@Native`（宿主绑定能力与顶层值注入）**：宿主经纯 C11（`runtime.h` + `bind.h`）或 C++20（`bind.hpp`）为空间声明公开类型契约、注册带签名契约的原生函数（统一参数帧调用约定 `void fn(YkSpace*, void* args, void* ret)`；`yk_space_bind_native_ex` 另带引用计数管理的宿主载荷，`bind.hpp` 的运行期函数指针绑定即基于它，C++ 动态类型映射存放在空间级宿主上下文槽）并一次性注入顶层 `@Native val`（支持同模块类型的延迟构造计划），装载期在顶层初始化前完成双向契约硬校验；`class` 实例统一经编译器导出的合法构造与公开属性/方法入口访问（严禁裸按偏移写 GC 对象）；原生资源走 `std.NativeHandle` 唯一释放权与 Finalizer，纯值 `Array<T>` 支持借用期零拷贝访问，宿主 C/C++ 函数可包装为带可追踪捕获与清扫后延迟清理的 `YkClosure`。
 - **`@External`（直接调用 C/Win32 DLL 导出与原生回调）**：AOT 经模块的外部函数槽调用，目标由 `ykrt-core` 装载模块时优先按空间登记的外部 DLL 搜索目录（`LoadLibraryExW`）及系统默认路径（`LoadLibraryW`）解析并用 `GetProcAddress` 填入（映像本身不导入系统 DLL）；解释器由 `ykrt-vm` 用纯 C 的固定形状函数指针调用实现；原生回调由 `ykrt-core` 双模共用的 512 槽只读静态短桩池 + x64/ARM64 汇编统一入口（零动态可执行代码、保持 ACG 兼容）配合 `std.ffi.NativeCallback<F>` 单向无环所有权句柄（非拥有槽关联 + GC 清扫孤儿槽注销 + 默认绑定注册线程）实现（见 [B8-6](./adr/batch8/6：双模原生回调、非拥有槽生命周期与线程边界.md)）。
 
 **能力按空间划分**：宿主（含作为官方宿主壳的 `yani.exe` 与 `yani-host.exe`，统一经公开 `runtime.h` 配置，不设双轨）为每个空间注册 `@Native` 函数、配置外部 DLL 搜索目录并决定是否开启 `@External`。新建空间**默认禁用 `@External`**（禁用时，含 `@External` 的模块拒绝装载并返回 `YK_ERR_DENIED`，且运行期调用 `std.ffi` 裸地址辅助原语会直接 `panic`）；`yani.exe` / `yani-host.exe` 显式开启，嵌入宿主可让插件空间保持默认关闭而只用 `@Native`。YaniKo 不提供安全沙箱，加载的代码须为受信任代码。
