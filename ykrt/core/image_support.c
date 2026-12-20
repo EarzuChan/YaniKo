@@ -103,7 +103,13 @@ static void state_store(volatile long* ptr, long val) {
 __declspec(dllexport)
 #endif
 const YkModuleDesc* yk_get_module_desc(const YkRuntimeApi* api) {
-    if (api == NULL || api->abi_version != YK_RUNTIME_ABI_VERSION || api->table_size != (uint32_t)sizeof(YkRuntimeApi) || api->rt_memcpy == NULL || api->rt_memset == NULL || api->runtime_token == NULL) {
+    if (api == NULL) {
+        return NULL;
+    }
+    if (api->abi_version != YK_RUNTIME_ABI_VERSION) {
+        return ykc_image_module_desc;
+    }
+    if (api->table_size != (uint32_t)sizeof(YkRuntimeApi) || api->rt_memcpy == NULL || api->rt_memset == NULL || api->runtime_token == NULL) {
         return NULL;
     }
 
@@ -119,12 +125,8 @@ const YkModuleDesc* yk_get_module_desc(const YkRuntimeApi* api) {
             if (ykc_rt.runtime_token != api->runtime_token) {
                 return NULL;
             }
-            /* 同一份 ykrt（例如宿主额外 LoadLibrary 导致 DLL 未卸载后重载）：刷新槽位与函数表 */
-            if (state_cmpxchg(&ykc_rt_state, 1, 2) == 2) {
-                api->rt_memcpy(&ykc_rt, api, sizeof(YkRuntimeApi));
-                state_store(&ykc_rt_state, 2);
-                return ykc_image_module_desc;
-            }
+            /* 同一份 ykrt 重复握手：函数表与实例无关，绑定后只读，直接复用 */
+            return ykc_image_module_desc;
         }
     }
 }

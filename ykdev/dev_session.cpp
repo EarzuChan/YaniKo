@@ -1,7 +1,9 @@
 #include "yaniko/dev.h"
 
 #include "core/dev_bridge.h"
+#include "dev_test_hooks.hpp"
 #include "frontend/plugin_host.hpp"
+#include "vm/vm_compat.h"
 #include "vm/ykb_internal.h"
 #include "yklib_archive.hpp"
 
@@ -165,346 +167,15 @@ bool collectDirectoryYkFiles(const fs::path& rootDir, std::vector<fs::path>& out
     return true;
 }
 
-bool isAggKind(YkTypeKind k) {
-    return k == YK_TYPE_STRUCT || k == YK_TYPE_ARRAY || k == YK_TYPE_RANGE || k == YK_TYPE_ENUM || k == YK_TYPE_NULLABLE_VALUE;
-}
-
-const char* effFallbackKey(const char* pk, const char* fk) {
-    return (fk != nullptr && fk[0] != '\0') ? fk : pk;
-}
-
-uint32_t matchTypeEntry(const YkVmModule* oldMod, uint32_t oldTi, const std::vector<uint8_t>& oldMatched, const YkVmModule* newMod, const std::vector<uint8_t>& newMatched, bool& outViaFallback) {
-    outViaFallback = false;
-    const YkVmTypeEntry* ote = &oldMod->types[oldTi];
-    if (ote->mig_primary_key == nullptr || ote->mig_primary_key[0] == '\0') {
-        return UINT32_MAX;
-    }
-    for (uint32_t nti = 0u; nti < newMod->type_count; ++nti) {
-        if (newMatched[nti] != 0u) {
-            continue;
-        }
-        const YkVmTypeEntry* nte = &newMod->types[nti];
-        if (nte->mig_kind == ote->mig_kind && nte->mig_primary_key != nullptr && std::strcmp(ote->mig_primary_key, nte->mig_primary_key) == 0) {
-            return nti;
+/* 与 VM 安全点提交共用的判定器作用域：类型键属于本批任一候选模块 */
+int batchCompatScope(void* ctx, const char* typeKey, const char* defaultModule) {
+    const auto* names = static_cast<const std::vector<std::string>*>(ctx);
+    for (const auto& n : *names) {
+        if (ykvm_compat_type_key_owned_by(typeKey, defaultModule, n.c_str())) {
+            return 1;
         }
     }
-    if (ote->mig_fallback_key == nullptr || ote->mig_fallback_key[0] == '\0') {
-        return UINT32_MAX;
-    }
-    uint32_t oldFbCnt = 0u;
-    for (uint32_t i = 0u; i < oldMod->type_count; ++i) {
-        if ((i == oldTi || oldMatched[i] == 0u) && oldMod->types[i].mig_kind == ote->mig_kind) {
-            const char* k = effFallbackKey(oldMod->types[i].mig_primary_key, oldMod->types[i].mig_fallback_key);
-            if (k != nullptr && std::strcmp(k, ote->mig_fallback_key) == 0) {
-                ++oldFbCnt;
-            }
-        }
-    }
-    if (oldFbCnt != 1u) {
-        return UINT32_MAX;
-    }
-    uint32_t found = UINT32_MAX;
-    uint32_t newFbCnt = 0u;
-    for (uint32_t nti = 0u; nti < newMod->type_count; ++nti) {
-        if (newMatched[nti] != 0u || newMod->types[nti].mig_kind != ote->mig_kind) {
-            continue;
-        }
-        const char* k = effFallbackKey(newMod->types[nti].mig_primary_key, newMod->types[nti].mig_fallback_key);
-        if (k != nullptr && std::strcmp(k, ote->mig_fallback_key) == 0) {
-            found = nti;
-            ++newFbCnt;
-        }
-    }
-    if (newFbCnt == 1u) {
-        outViaFallback = true;
-        return found;
-    }
-    return UINT32_MAX;
-}
-
-uint32_t matchGlobalEntry(const YkVmModule* oldMod, uint32_t oldGi, const std::vector<uint8_t>& oldMatched, const YkVmModule* newMod, const std::vector<uint8_t>& newMatched) {
-    const YkVmGlobalDesc* og = &oldMod->global_descs[oldGi];
-    if (og->mig_primary_key == nullptr || og->mig_primary_key[0] == '\0') {
-        return UINT32_MAX;
-    }
-    for (uint32_t ngi = 0u; ngi < newMod->global_count; ++ngi) {
-        if (newMatched[ngi] != 0u) {
-            continue;
-        }
-        const YkVmGlobalDesc* ng = &newMod->global_descs[ngi];
-        if (ng->mig_primary_key != nullptr && std::strcmp(og->mig_primary_key, ng->mig_primary_key) == 0) {
-            return ngi;
-        }
-    }
-    if (og->mig_fallback_key == nullptr || og->mig_fallback_key[0] == '\0') {
-        return UINT32_MAX;
-    }
-    uint32_t oldCnt = 0u;
-    for (uint32_t i = 0u; i < oldMod->global_count; ++i) {
-        if (i == oldGi || oldMatched[i] == 0u) {
-            const char* k = effFallbackKey(oldMod->global_descs[i].mig_primary_key, oldMod->global_descs[i].mig_fallback_key);
-            if (k != nullptr && std::strcmp(k, og->mig_fallback_key) == 0) {
-                ++oldCnt;
-            }
-        }
-    }
-    if (oldCnt != 1u) {
-        return UINT32_MAX;
-    }
-    uint32_t found = UINT32_MAX;
-    uint32_t newCnt = 0u;
-    for (uint32_t ngi = 0u; ngi < newMod->global_count; ++ngi) {
-        if (newMatched[ngi] != 0u) {
-            continue;
-        }
-        const char* k = effFallbackKey(newMod->global_descs[ngi].mig_primary_key, newMod->global_descs[ngi].mig_fallback_key);
-        if (k != nullptr && std::strcmp(k, og->mig_fallback_key) == 0) {
-            found = ngi;
-            ++newCnt;
-        }
-    }
-    return (newCnt == 1u) ? found : UINT32_MAX;
-}
-
-bool typeDescsLayoutCompatible(const YkVmTypeEntry* oldTe, const YkVmTypeEntry* newTe) {
-    const YkTypeDesc* o = &oldTe->desc;
-    const YkTypeDesc* n = &newTe->desc;
-    if (oldTe->mig_layout_hash != newTe->mig_layout_hash) {
-        return false;
-    }
-    if (o->kind != n->kind || o->size != n->size || o->align != n->align || o->heap_size != n->heap_size || o->heap_align != n->heap_align || o->nullable_has_offset != n->nullable_has_offset) {
-        return false;
-    }
-    if (o->ref_offset_count != n->ref_offset_count) {
-        return false;
-    }
-    for (uint32_t i = 0u; i < o->ref_offset_count; ++i) {
-        if (o->ref_offsets[i] != n->ref_offsets[i]) {
-            return false;
-        }
-    }
-    if (o->sub_field_count != n->sub_field_count) {
-        return false;
-    }
-    for (uint32_t i = 0u; i < o->sub_field_count; ++i) {
-        if (o->sub_fields[i].offset != n->sub_fields[i].offset || o->sub_fields[i].count != n->sub_fields[i].count || o->sub_fields[i].stride != n->sub_fields[i].stride) {
-            return false;
-        }
-    }
-    if (o->enum_variant_count != n->enum_variant_count) {
-        return false;
-    }
-    for (uint32_t vi = 0u; vi < o->enum_variant_count; ++vi) {
-        const YkEnumVariantGcDesc* ov = &o->enum_variants[vi];
-        const YkEnumVariantGcDesc* nv = &n->enum_variants[vi];
-        if (ov->ref_offset_count != nv->ref_offset_count || ov->sub_field_count != nv->sub_field_count) {
-            return false;
-        }
-        for (uint32_t ri = 0u; ri < ov->ref_offset_count; ++ri) {
-            if (ov->ref_offsets[ri] != nv->ref_offsets[ri]) {
-                return false;
-            }
-        }
-        for (uint32_t si = 0u; si < ov->sub_field_count; ++si) {
-            if (ov->sub_fields[si].offset != nv->sub_fields[si].offset || ov->sub_fields[si].count != nv->sub_fields[si].count || ov->sub_fields[si].stride != nv->sub_fields[si].stride) {
-                return false;
-            }
-        }
-    }
-    return true;
-}
-
-bool classDispatchCompatible(const YkVmModule* oldMod, const YkVmTypeEntry* oldTe, const YkVmModule* newMod, const YkVmTypeEntry* newTe, bool allowSyntheticTidShift, std::string& outReason) {
-    const char* tname = (oldTe->desc.name != nullptr) ? oldTe->desc.name : "<class>";
-    if (!typeDescsLayoutCompatible(oldTe, newTe)) {
-        outReason = std::string("incompatible class field layout change on '") + tname + "' in module '" + newMod->name + "'";
-        return false;
-    }
-    if (!allowSyntheticTidShift) {
-        if (oldTe->desc.type_id != newTe->desc.type_id) {
-            outReason = std::string("incompatible class runtime type identity change on '") + tname + "' in module '" + newMod->name + "'";
-            return false;
-        }
-        if (oldTe->desc.equality_key != newTe->desc.equality_key) {
-            outReason = std::string("incompatible equality_key change on '") + tname + "' in module '" + newMod->name + "'";
-            return false;
-        }
-    } else if ((oldTe->desc.equality_key == 0ULL) != (newTe->desc.equality_key == 0ULL)) {
-        outReason = std::string("incompatible equality_key change on '") + tname + "' in module '" + newMod->name + "'";
-        return false;
-    }
-    if (oldTe->desc.interface_count != newTe->desc.interface_count) {
-        outReason = std::string("incompatible implemented interface set change on '") + tname + "' in module '" + newMod->name + "'";
-        return false;
-    }
-    for (uint32_t i = 0u; i < oldTe->desc.interface_count; ++i) {
-        if (oldTe->desc.interface_ids[i] != newTe->desc.interface_ids[i]) {
-            outReason = std::string("incompatible implemented interface set change on '") + tname + "' in module '" + newMod->name + "'";
-            return false;
-        }
-    }
-    if (oldTe->itable_count != newTe->itable_count) {
-        outReason = std::string("incompatible interface dispatch table change on '") + tname + "' in module '" + newMod->name + "'";
-        return false;
-    }
-    for (uint32_t k = 0u; k < oldTe->itable_count; ++k) {
-        const YkITableEntry* oi = &oldTe->itable[k];
-        const YkITableEntry* ni = &newTe->itable[k];
-        if (oi->iface_id != ni->iface_id || oi->method_count != ni->method_count) {
-            outReason = std::string("incompatible interface slot count or order change on '") + tname + "' in module '" + newMod->name + "'";
-            return false;
-        }
-        for (uint32_t m = 0u; m < oi->method_count; ++m) {
-            uint32_t ofi = oi->methods[m].vm_func_idx;
-            uint32_t nfi = ni->methods[m].vm_func_idx;
-            if ((ofi == UINT32_MAX) != (nfi == UINT32_MAX)) {
-                outReason = std::string("incompatible interface slot implementation change on '") + tname + "' in module '" + newMod->name + "'";
-                return false;
-            }
-            if (ofi != UINT32_MAX) {
-                if (ofi >= oldMod->func_count || nfi >= newMod->func_count) {
-                    outReason = std::string("invalid interface dispatch function index on '") + tname + "' in module '" + newMod->name + "'";
-                    return false;
-                }
-                const YkVmFunction* ofn = &oldMod->funcs[ofi];
-                const YkVmFunction* nfn = &newMod->funcs[nfi];
-                if (ofn->param_count != nfn->param_count || ofn->mig_vslot_sig_hash != nfn->mig_vslot_sig_hash) {
-                    outReason = std::string("incompatible interface method signature change on '") + tname + "' in module '" + newMod->name + "'";
-                    return false;
-                }
-            }
-        }
-    }
-    return true;
-}
-
-bool checkIntraModuleCompatibility(const YkVmModule* oldMod, const YkVmModule* newMod, std::string& outReason) {
-    std::vector<uint8_t> oldTMatched(oldMod->type_count > 0u ? oldMod->type_count : 1u, 0u);
-    std::vector<uint8_t> newTMatched(newMod->type_count > 0u ? newMod->type_count : 1u, 0u);
-    std::vector<uint32_t> typePartner(oldMod->type_count > 0u ? oldMod->type_count : 1u, UINT32_MAX);
-    std::vector<uint8_t> typeViaFb(oldMod->type_count > 0u ? oldMod->type_count : 1u, 0u);
-
-    for (uint32_t oti = 0u; oti < oldMod->type_count; ++oti) {
-        const YkVmTypeEntry* ote = &oldMod->types[oti];
-        if (ote->mig_kind == static_cast<uint8_t>(YK_YKB_TMIG_CLOSURE_ENV) || ote->mig_primary_key == nullptr || ote->mig_primary_key[0] == '\0') {
-            continue;
-        }
-        for (uint32_t nti = 0u; nti < newMod->type_count; ++nti) {
-            if (newTMatched[nti] != 0u) {
-                continue;
-            }
-            const YkVmTypeEntry* nte = &newMod->types[nti];
-            if (nte->mig_kind == ote->mig_kind && nte->mig_primary_key != nullptr && std::strcmp(ote->mig_primary_key, nte->mig_primary_key) == 0) {
-                typePartner[oti] = nti;
-                oldTMatched[oti] = 1u;
-                newTMatched[nti] = 1u;
-                break;
-            }
-        }
-    }
-    for (uint32_t oti = 0u; oti < oldMod->type_count; ++oti) {
-        if (oldTMatched[oti] != 0u || oldMod->types[oti].mig_kind == static_cast<uint8_t>(YK_YKB_TMIG_CLOSURE_ENV)) {
-            continue;
-        }
-        bool viaFb = false;
-        uint32_t nti = matchTypeEntry(oldMod, oti, oldTMatched, newMod, newTMatched, viaFb);
-        if (nti != UINT32_MAX) {
-            typePartner[oti] = nti;
-            typeViaFb[oti] = viaFb ? 1u : 0u;
-            oldTMatched[oti] = 1u;
-            newTMatched[nti] = 1u;
-        }
-    }
-
-    for (uint32_t oti = 0u; oti < oldMod->type_count; ++oti) {
-        const YkVmTypeEntry* ote = &oldMod->types[oti];
-        uint32_t nti = typePartner[oti];
-        uint8_t mk = ote->mig_kind;
-        if (mk == static_cast<uint8_t>(YK_YKB_TMIG_NOMINAL) || mk == static_cast<uint8_t>(YK_YKB_TMIG_LOCAL_NOMINAL)) {
-            if (nti != UINT32_MAX) {
-                const YkVmTypeEntry* nte = &newMod->types[nti];
-                bool allowTidShift = (mk == static_cast<uint8_t>(YK_YKB_TMIG_LOCAL_NOMINAL) || typeViaFb[oti] != 0u);
-                if (ote->desc.kind == YK_TYPE_INTERFACE) {
-                    if (ote->mig_layout_hash != nte->mig_layout_hash || (!allowTidShift && ote->desc.type_id != nte->desc.type_id)) {
-                        const char* iname = (ote->desc.name != nullptr) ? ote->desc.name : "<interface>";
-                        outReason = std::string("incompatible interface contract change on '") + iname + "' in module '" + newMod->name + "'";
-                        return false;
-                    }
-                } else if (ote->desc.kind == YK_TYPE_CLASS) {
-                    if (!classDispatchCompatible(oldMod, ote, newMod, nte, allowTidShift, outReason)) {
-                        return false;
-                    }
-                } else {
-                    if (!typeDescsLayoutCompatible(ote, nte)) {
-                        const char* vname = (ote->desc.name != nullptr) ? ote->desc.name : "<type>";
-                        outReason = std::string("incompatible value type layout change on '") + vname + "' in module '" + newMod->name + "'";
-                        return false;
-                    }
-                }
-            } else if (ote->desc.kind == YK_TYPE_CLASS && ote->desc.heap_size > 0u && ote->desc.type_id != 0ULL) {
-                for (uint32_t cand = 0u; cand < newMod->type_count; ++cand) {
-                    const YkVmTypeEntry* cnte = &newMod->types[cand];
-                    if ((cnte->mig_kind == static_cast<uint8_t>(YK_YKB_TMIG_NOMINAL) || cnte->mig_kind == static_cast<uint8_t>(YK_YKB_TMIG_LOCAL_NOMINAL)) && cnte->desc.kind == YK_TYPE_CLASS && cnte->desc.heap_size > 0u &&
-                        cnte->desc.type_id == ote->desc.type_id) {
-                        const char* cname = (ote->desc.name != nullptr) ? ote->desc.name : "<class>";
-                        outReason = std::string("incompatible generic dispatch descriptor mapping change on '") + cname + "' in module '" + newMod->name + "'";
-                        return false;
-                    }
-                }
-            }
-        }
-    }
-
-    std::vector<uint8_t> oldGMatched(oldMod->global_count > 0u ? oldMod->global_count : 1u, 0u);
-    std::vector<uint8_t> newGMatched(newMod->global_count > 0u ? newMod->global_count : 1u, 0u);
-    std::vector<uint32_t> globalForward(oldMod->global_count > 0u ? oldMod->global_count : 1u, UINT32_MAX);
-    for (uint32_t ogi = 0u; ogi < oldMod->global_count; ++ogi) {
-        const YkVmGlobalDesc* og = &oldMod->global_descs[ogi];
-        if (og->mig_primary_key == nullptr) {
-            continue;
-        }
-        for (uint32_t ngi = 0u; ngi < newMod->global_count; ++ngi) {
-            if (newGMatched[ngi] == 0u && newMod->global_descs[ngi].mig_primary_key != nullptr && std::strcmp(og->mig_primary_key, newMod->global_descs[ngi].mig_primary_key) == 0) {
-                globalForward[ogi] = ngi;
-                oldGMatched[ogi] = 1u;
-                newGMatched[ngi] = 1u;
-                break;
-            }
-        }
-    }
-    for (uint32_t ogi = 0u; ogi < oldMod->global_count; ++ogi) {
-        if (oldGMatched[ogi] != 0u) {
-            continue;
-        }
-        uint32_t ngi = matchGlobalEntry(oldMod, ogi, oldGMatched, newMod, newGMatched);
-        if (ngi != UINT32_MAX) {
-            globalForward[ogi] = ngi;
-            oldGMatched[ogi] = 1u;
-            newGMatched[ngi] = 1u;
-        }
-    }
-    for (uint32_t ogi = 0u; ogi < oldMod->global_count; ++ogi) {
-        uint32_t ngi = globalForward[ogi];
-        if (ngi == UINT32_MAX) {
-            continue;
-        }
-        const YkVmGlobalDesc* og = &oldMod->global_descs[ogi];
-        const YkVmGlobalDesc* ng = &newMod->global_descs[ngi];
-        const YkTypeDesc* otd = &oldMod->types[oldMod->global_type_indices[ogi]].desc;
-        const YkTypeDesc* ntd = &newMod->types[newMod->global_type_indices[ngi]].desc;
-        bool kindOk = (og->is_native_val == ng->is_native_val) && ((og->mig_flags & YK_YKB_GFLAG_IS_LATEINIT) == (ng->mig_flags & YK_YKB_GFLAG_IS_LATEINIT));
-        if (kindOk && og->is_native_val != 0u) {
-            kindOk = (og->native_name != nullptr && ng->native_name != nullptr && std::strcmp(og->native_name, ng->native_name) == 0);
-        }
-        bool typeOk = (og->mig_type_key != nullptr && ng->mig_type_key != nullptr && std::strcmp(og->mig_type_key, ng->mig_type_key) == 0) && (og->mig_layout_hash == ng->mig_layout_hash) && (otd->kind == ntd->kind) &&
-                      (isAggKind(otd->kind) == isAggKind(ntd->kind)) && (otd->size == ntd->size);
-        if (!kindOk || !typeOk) {
-            const char* gname = (ng->name != nullptr) ? ng->name : "<global>";
-            outReason = std::string("incompatible type or kind change on existing top-level variable '") + gname + "' in module '" + newMod->name + "'";
-            return false;
-        }
-    }
-    return true;
+    return 0;
 }
 
 std::optional<uint64_t> findContractHash(const std::vector<HirContractEntry>& entries, const std::string& key) {
@@ -602,7 +273,12 @@ struct OwnedTransition {
     uint64_t provenNewHash = 0;
 };
 
+/* 候选身份：所对应的变更请求、编译所依据的会话活跃代数与空间热替换代数，以及实际编译的源码指纹 */
 struct PreparedCandidate {
+    uint64_t requestSeq = 0;
+    uint64_t baseGeneration = 0;
+    uint64_t baseSpaceHotSwapGen = 0;
+    std::unordered_map<std::string, uint64_t> compiledSourceHashes;
     YkDevStatus status = YK_DEV_STATUS_IDLE;
     bool readyToApply = false;
     std::string message;
@@ -688,6 +364,11 @@ public:
     uint64_t generation() const {
         std::lock_guard<std::mutex> lock(m_mutex);
         return m_generation;
+    }
+
+    void setTestHooks(const DevTestHooks* hooks) {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        m_testHooks = (hooks != nullptr) ? *hooks : DevTestHooks{};
     }
 
     void setEventCallback(YkDevEventFn cb, void* userData) {
@@ -980,6 +661,7 @@ public:
 
         m_loaded = true;
         m_generation = 1u;
+        m_spaceHotSwapGen = ykrt_space_hot_swap_generation(m_space);
         startWorkersUnlocked();
         return YK_OK;
     }
@@ -1068,8 +750,28 @@ public:
             if (!m_readyCandidate.has_value()) {
                 return YK_DEV_STATUS_IDLE;
             }
+            if (!candidateCurrentUnlocked(*m_readyCandidate)) {
+                // 候选已落后于最新请求或活跃代数：不提交、不推进代数，等待后台按最新请求重新判定
+                return YK_DEV_STATUS_IDLE;
+            }
             cand = std::move(m_readyCandidate);
             m_readyCandidate.reset();
+        }
+
+        if (cand->readyToApply && ykrt_space_hot_swap_generation(m_space) != cand->baseSpaceHotSwapGen) {
+            std::string msg = "space was hot-replaced outside this dev session after the candidate was compiled; candidate discarded, restart the session to resynchronize";
+            {
+                std::lock_guard<std::mutex> lock(m_mutex);
+                m_lastError = msg;
+                m_published.populate(YK_DEV_STATUS_RESTART_REQUIRED, m_generation, msg, cand->patches.empty() ? std::string{} : cand->patches.front().moduleName, {}, {});
+            }
+            if (outEvent != nullptr) {
+                *outEvent = &m_published.event;
+            }
+            if (m_eventCallback != nullptr) {
+                m_eventCallback(&m_published.event, m_eventUserData);
+            }
+            return YK_DEV_STATUS_RESTART_REQUIRED;
         }
 
         if (!cand->readyToApply) {
@@ -1106,6 +808,7 @@ public:
                 std::lock_guard<std::mutex> lock(m_mutex);
                 ++m_generation;
                 newGen = m_generation;
+                m_spaceHotSwapGen = ykrt_space_hot_swap_generation(m_space);
                 m_lastError.clear();
                 updatedNames.reserve(cand->patches.size());
                 for (auto& p : cand->patches) {
@@ -1188,6 +891,39 @@ private:
     YkStatus setErrorUnlocked(YkStatus st, std::string msg) {
         m_lastError = std::move(msg);
         return st;
+    }
+
+    bool candidateCurrentUnlocked(const PreparedCandidate& cand) const {
+        return cand.requestSeq == m_requestSeq && cand.baseGeneration == m_generation;
+    }
+
+    /* 同一活跃代数下，若最新源码与候选实际编译的源码逐模块一致，则候选对新请求依然有效 */
+    bool candidateMatchesSourcesUnlocked(const PreparedCandidate& cand, const std::unordered_map<std::string, std::pair<std::vector<std::pair<std::string, std::string>>, uint64_t>>& latest) const {
+        if (cand.baseGeneration != m_generation || cand.compiledSourceHashes.empty()) {
+            return false;
+        }
+        for (const auto& [name, srcAndHash] : latest) {
+            auto it = cand.compiledSourceHashes.find(name);
+            if (it == cand.compiledSourceHashes.end() || it->second != srcAndHash.second) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    template <typename Fn> void runTestHook(std::unique_lock<std::mutex>& lock, Fn&& fn) {
+        DevTestHooks hooks = m_testHooks;
+        if (hooks.beforeCompile == nullptr && hooks.beforePublish == nullptr && hooks.afterPublish == nullptr) {
+            return;
+        }
+        bool relock = lock.owns_lock();
+        if (relock) {
+            lock.unlock();
+        }
+        fn(hooks);
+        if (relock) {
+            lock.lock();
+        }
     }
 
     static bool loadDiskModuleSources(const ModuleRecord& rec, std::vector<std::pair<std::string, std::string>>& outSources, std::string& outErr) {
@@ -1446,7 +1182,6 @@ private:
         };
 
         auto compileDirtyBytecode = [&](const std::string& modName) -> bool {
-            const auto& rec = graph.modules.at(modName);
             const auto& [srcs, shash] = latestSources.at(modName);
             CompiledPatchUnit unit;
             std::vector<OwnedDiagnostic> diags;
@@ -1457,14 +1192,6 @@ private:
                 cand.failedModule = modName;
                 cand.message = std::move(errMsg);
                 cand.diagnostics = std::move(diags);
-                return false;
-            }
-            std::string compatReason;
-            if (rec.activeVmMod && !checkIntraModuleCompatibility(rec.activeVmMod.get(), unit.vmMod.get(), compatReason)) {
-                cand.status = YK_DEV_STATUS_RESTART_REQUIRED;
-                cand.readyToApply = false;
-                cand.failedModule = modName;
-                cand.message = std::move(compatReason);
                 return false;
             }
             patchOrder.push_back(modName);
@@ -1630,6 +1357,25 @@ private:
                         transitions.push_back(OwnedTransition{modName, sh.moduleName, sh.templateKey, *oldActiveHash, *newHash});
                     }
                 }
+            }
+        }
+
+        // 整批组装完成后按与 VM 提交相同的批次作用域执行共用静态判定，存活堆条件仍由运行时在安全点核对
+        for (const auto& mname : patchOrder) {
+            const auto& active = graph.modules.at(mname).activeVmMod;
+            if (!active) {
+                continue;
+            }
+            YkVmCompatPlan plan{};
+            char reason[256] = {0};
+            YkVmCompatStatus cst = ykvm_compat_build_plan(active.get(), batch.at(mname).vmMod.get(), batchCompatScope, &patchOrder, &plan, reason, sizeof(reason));
+            ykvm_compat_free_plan(&plan);
+            if (cst != YK_VM_COMPAT_OK) {
+                cand.status = YK_DEV_STATUS_RESTART_REQUIRED;
+                cand.readyToApply = false;
+                cand.failedModule = mname;
+                cand.message = reason;
+                return cand;
             }
         }
 
@@ -1885,6 +1631,9 @@ private:
                 ioCand.readyToApply = false;
                 ioCand.failedModule = diskFailedMod;
                 ioCand.message = diskIoErr;
+                ioCand.requestSeq = seq;
+                ioCand.baseGeneration = m_generation;
+                ioCand.baseSpaceHotSwapGen = m_spaceHotSwapGen;
                 m_readyCandidate = std::move(ioCand);
                 m_completedSeq = seq;
                 m_compiling = false;
@@ -1924,21 +1673,70 @@ private:
                 }
             }
 
+            if (dirtySet.empty()) {
+                // 最新源码与活跃版本一致（如 A -> B -> A）：任何尚未提交的旧候选都已过期
+                m_readyCandidate.reset();
+            } else if (m_readyCandidate.has_value() && seq == m_requestSeq && candidateMatchesSourcesUnlocked(*m_readyCandidate, latestSources)) {
+                // 连续相同保存：已有候选正是按这组源码与当前活跃代数编译的，续期到最新请求即可
+                m_readyCandidate->requestSeq = seq;
+                m_completedSeq = seq;
+                m_compiling = false;
+                m_doneCv.notify_all();
+                continue;
+            }
             if (dirtySet.empty() || (!wasExplicit && !anyChangedSinceLastAttempt)) {
+                if (m_readyCandidate.has_value() && !candidateMatchesSourcesUnlocked(*m_readyCandidate, latestSources)) {
+                    m_readyCandidate.reset();
+                }
                 m_completedSeq = seq;
                 m_compiling = false;
                 m_doneCv.notify_all();
                 continue;
             }
 
+            m_readyCandidate.reset();
             ActiveGraphSnapshot graphSnap = captureGraphSnapshotUnlocked();
+            uint64_t baseGen = m_generation;
+            uint64_t baseSpaceGen = m_spaceHotSwapGen;
+            runTestHook(lock, [&](const DevTestHooks& h) {
+                if (h.beforeCompile != nullptr) {
+                    h.beforeCompile(h.user, seq);
+                }
+            });
             lock.unlock();
             PreparedCandidate cand = runBackgroundCompileTransaction(graphSnap, latestSources, dirtySet);
+            cand.requestSeq = seq;
+            cand.baseGeneration = baseGen;
+            cand.baseSpaceHotSwapGen = baseSpaceGen;
+            for (const auto& [name, srcAndHash] : latestSources) {
+                cand.compiledSourceHashes.emplace(name, srcAndHash.second);
+            }
+            {
+                DevTestHooks hooks;
+                {
+                    std::lock_guard<std::mutex> hookLock(m_mutex);
+                    hooks = m_testHooks;
+                }
+                if (hooks.beforePublish != nullptr) {
+                    hooks.beforePublish(hooks.user, seq);
+                }
+            }
             lock.lock();
 
-            if (!m_workRequested) {
+            // 发布前核验：期间若有更新请求或活跃代数变化，则丢弃本候选
+            bool published = candidateCurrentUnlocked(cand);
+            if (published) {
                 m_readyCandidate = std::move(cand);
+            } else if (cand.requestSeq == m_requestSeq) {
+                // 请求仍是最新但活跃代数已变：按新的活跃版本重新编译，不丢失最新源码
+                m_workRequested = true;
+                m_immediateWork = true;
             }
+            runTestHook(lock, [&](const DevTestHooks& h) {
+                if (h.afterPublish != nullptr) {
+                    h.afterPublish(h.user, seq, published);
+                }
+            });
             m_completedSeq = seq;
             m_compiling = false;
             m_doneCv.notify_all();
@@ -1966,6 +1764,8 @@ private:
     uint64_t m_requestSeq = 0;
     uint64_t m_completedSeq = 0;
     uint64_t m_generation = 0;
+    uint64_t m_spaceHotSwapGen = 0;
+    DevTestHooks m_testHooks{};
 
     std::string m_lastError;
     std::vector<std::string> m_registrationOrder;
@@ -1989,6 +1789,16 @@ struct YkDevSession {
     yk::dev::DevSessionImpl impl;
     YkDevSession(YkSpace* space, const YkDevSessionOptions* options) : impl(space, options) {}
 };
+
+namespace yk::dev {
+
+void setDevTestHooks(YkDevSession* session, const DevTestHooks* hooks) {
+    if (session != nullptr) {
+        session->impl.setTestHooks(hooks);
+    }
+}
+
+} // namespace yk::dev
 
 extern "C" {
 

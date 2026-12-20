@@ -349,6 +349,7 @@ struct AstFuncDecl {
     bool isInfix = false;
     bool isInline = false;
     bool isPrelude = false;
+    bool isTestEntry = false;
     std::vector<AstAnnotation> annotations;
     std::vector<AstTypeParam> typeParams;
     std::vector<AstWhereConstraint> whereConstraints;

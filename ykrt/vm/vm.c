@@ -1,5 +1,4 @@
-#include "core/vm_bridge.h"
-#include "vm/ykb_internal.h"
+#include "vm/vm_internal.h"
 
 #include <limits.h>
 #include <math.h>
@@ -7,163 +6,32 @@
 #include <stdlib.h>
 #include <string.h>
 
-typedef union YkVmValue {
-    int8_t i8;
-    int16_t i16;
-    int32_t i32;
-    int64_t i64;
-    uint8_t u8;
-    uint16_t u16;
-    uint32_t u32;
-    uint64_t u64;
-    float f32;
-    double f64;
-    uint8_t b;
-    void* ptr;
-} YkVmValue;
-
-typedef struct YkVmLoadedModule YkVmLoadedModule;
-
-typedef struct YkVmTrampolineTarget {
-    YkVmLoadedModule* lm;
-    uint32_t func_idx;
-    uint8_t prepend_env;
-} YkVmTrampolineTarget;
-
-typedef struct YkVmBoundImport {
-    uint8_t is_aot;
-    YkAotFuncFn aot_frame_entry;
-    YkVmLoadedModule* vm_mod;
-    uint32_t vm_func_idx;
-} YkVmBoundImport;
-
-struct YkVmLoadedModule {
-    YkVmModule* module;
-    YkVmValue* globals;
-    uint8_t* global_states;
-    uint8_t* global_agg_mem;
-    uint8_t* global_agg_alloc;
-    YkString** const_strings;
-    YkNativeFn* natives;
-    void** externals;
-    YkVmBoundImport* imports;
-    YkSingletonSlot* singletons;
-    YkVmTrampolineTarget* closure_targets;
-    uint8_t initializing;
-    uint8_t failed;
-    uint8_t retired_hot_swap;
-    YkVmLoadedModule* replaced_by;
-    uint32_t* global_forward;
-    uint32_t* singleton_forward;
-    uint32_t* func_forward;
-};
-
-#define YKVM_FRAME_CHUNK_CAP 64u
-
-typedef struct YkVmExecFrame {
-    struct YkVmExecFrame* prev;
-    YkFrame yk_frame;
-    const YkVmModule* module;
-    const YkVmFunction* fn;
-    YkVmLoadedModule* loaded_mod;
-    YkSingletonSlot* init_singleton_slot;
-    uint32_t pc;
-    size_t fp;
-    size_t agg_base;
-    size_t callee_top;
-    size_t next_agg_base;
-    size_t saved_reg_top;
-    size_t saved_agg_top;
-    uint16_t ret_reg;
-    uint8_t has_ret_agg;
-    size_t ret_agg_off;
-    uint32_t chunk_idx;
-    uint32_t slot_idx;
-} YkVmExecFrame;
-
-typedef struct YkVmFrameChunk {
-    YkVmExecFrame frames[YKVM_FRAME_CHUNK_CAP];
-} YkVmFrameChunk;
-
-typedef struct YkVmSpaceState {
-    YkVmLoadedModule** modules;
-    uint32_t module_count;
-    uint32_t module_cap;
-    YkVmLoadedModule** retired_modules;
-    uint32_t retired_count;
-    uint32_t retired_cap;
-    YkVmLoadedModule** pending_old_modules;
-    uint32_t pending_old_count;
-    YkVmValue* reg_stack;
-    size_t reg_cap;
-    size_t reg_top;
-    uint8_t* agg_stack;
-    uint8_t* agg_stack_alloc;
-    size_t agg_cap;
-    size_t agg_top;
-    YkVmFrameChunk** frame_chunks;
-    uint32_t frame_chunk_count;
-    uint32_t frame_chunk_cap;
-    uint32_t frame_depth;
-    YkVmExecFrame* exec_frame_top;
-} YkVmSpaceState;
-
-static size_t align_up_sz(size_t v, size_t a) {
-    if (a <= 1u) {
-        return v;
-    }
-    return (v + a - 1u) & ~(a - 1u);
-}
-
-static int is_agg_kind(YkTypeKind k) {
-    return k == YK_TYPE_STRUCT || k == YK_TYPE_ARRAY || k == YK_TYPE_RANGE || k == YK_TYPE_ENUM || k == YK_TYPE_NULLABLE_VALUE;
-}
-
-static int is_ref_kind(YkTypeKind k) {
-    return k == YK_TYPE_STRING || k == YK_TYPE_CLASS || k == YK_TYPE_INTERFACE || k == YK_TYPE_ANYREF || k == YK_TYPE_NATIVE_WRAPPER || k == YK_TYPE_CLOSURE || k == YK_TYPE_RAW_ARRAY || k == YK_TYPE_CALLBACK_HANDLE;
-}
-
-static uint64_t vm_expected_ref_type_id(const YkTypeDesc* td) {
-    if (td == NULL) {
-        return 0ULL;
-    }
-    if (td->kind == YK_TYPE_STRING) {
-        return YK_STRING_TYPE_ID;
-    }
-    if (td->kind == YK_TYPE_ANYREF) {
-        return YK_ANYREF_TYPE_ID;
-    }
-    if (td->kind == YK_TYPE_NATIVE_WRAPPER) {
-        return YK_NATIVE_HANDLE_TYPE_ID;
-    }
-    if (td->kind == YK_TYPE_CLOSURE) {
-        return YK_CLOSURE_TYPE_ID;
-    }
-    return td->type_id;
-}
-
+/* 提交后转发链已折叠为一跳；候选视图期间旧版本临时转发到候选版本，因此按链解析到第一个未转发槽位 */
 static void vm_resolve_forwarded_global(YkVmLoadedModule* lm, uint32_t gi, YkVmLoadedModule** out_lm, uint32_t* out_gi) {
-    while (lm != NULL && lm->replaced_by != NULL && lm->global_forward != NULL && lm->module != NULL && gi < lm->module->global_count && lm->global_forward[gi] != UINT32_MAX) {
-        gi = lm->global_forward[gi];
-        lm = lm->replaced_by;
+    while (lm->forwarded != 0u && lm->global_fwd != NULL && gi < lm->module->global_count && lm->global_fwd[gi].lm != NULL) {
+        const YkVmForward* f = &lm->global_fwd[gi];
+        lm = f->lm;
+        gi = f->idx;
     }
     *out_lm = lm;
     *out_gi = gi;
 }
 
 static void vm_resolve_forwarded_singleton(YkVmLoadedModule* lm, uint32_t si, YkVmLoadedModule** out_lm, uint32_t* out_si) {
-    while (lm != NULL && lm->replaced_by != NULL && lm->singleton_forward != NULL && lm->module != NULL && si < lm->module->singleton_count && lm->singleton_forward[si] != UINT32_MAX) {
-        si = lm->singleton_forward[si];
-        lm = lm->replaced_by;
+    while (lm->forwarded != 0u && lm->singleton_fwd != NULL && si < lm->module->singleton_count && lm->singleton_fwd[si].lm != NULL) {
+        const YkVmForward* f = &lm->singleton_fwd[si];
+        lm = f->lm;
+        si = f->idx;
     }
     *out_lm = lm;
     *out_si = si;
 }
 
 static void vm_resolve_forwarded_func(YkVmLoadedModule* lm, uint32_t fi, YkVmLoadedModule** out_lm, uint32_t* out_fi) {
-    while (lm != NULL && lm->replaced_by != NULL && lm->func_forward != NULL && lm->module != NULL && fi < lm->module->func_count && lm->func_forward[fi] != UINT32_MAX) {
-        fi = lm->func_forward[fi];
-        lm = lm->replaced_by;
+    while (lm->forwarded != 0u && lm->func_fwd != NULL && fi < lm->module->func_count && lm->func_fwd[fi].lm != NULL) {
+        const YkVmForward* f = &lm->func_fwd[fi];
+        lm = f->lm;
+        fi = f->idx;
     }
     *out_lm = lm;
     *out_fi = fi;
@@ -1399,7 +1267,7 @@ static YkVmValue run_vm_loop(YkSpace* space, YkVmSpaceState* st, YkVmExecFrame* 
             uint32_t gi = yk_insn_u32(insn);
             YkVmLoadedModule* eff_lm = lm;
             uint32_t eff_gi = gi;
-            if (lm->replaced_by != NULL) {
+            if (lm->forwarded != 0u) {
                 vm_resolve_forwarded_global(lm, gi, &eff_lm, &eff_gi);
             }
             const YkVmModule* eff_mod = eff_lm->module;
@@ -1423,7 +1291,7 @@ static YkVmValue run_vm_loop(YkSpace* space, YkVmSpaceState* st, YkVmExecFrame* 
             uint32_t gi = yk_insn_u32(insn);
             YkVmLoadedModule* eff_lm = lm;
             uint32_t eff_gi = gi;
-            if (lm->replaced_by != NULL) {
+            if (lm->forwarded != 0u) {
                 vm_resolve_forwarded_global(lm, gi, &eff_lm, &eff_gi);
             }
             const YkVmModule* eff_mod = eff_lm->module;
@@ -1473,7 +1341,7 @@ static YkVmValue run_vm_loop(YkSpace* space, YkVmSpaceState* st, YkVmExecFrame* 
             uint32_t gi = yk_insn_u32(insn);
             YkVmLoadedModule* eff_lm = lm;
             uint32_t eff_gi = gi;
-            if (lm->replaced_by != NULL) {
+            if (lm->forwarded != 0u) {
                 vm_resolve_forwarded_global(lm, gi, &eff_lm, &eff_gi);
             }
             uint8_t rdy = (eff_lm->failed == 0u && eff_lm->global_states != NULL && eff_lm->module != NULL && eff_gi < eff_lm->module->global_count && eff_lm->global_states[eff_gi] == (uint8_t)YK_GLOBAL_READY) ? 1u : 0u;
@@ -2364,7 +2232,7 @@ static YkVmValue run_vm_loop(YkSpace* space, YkVmSpaceState* st, YkVmExecFrame* 
             uint32_t sidx = yk_insn_u32(insn);
             YkVmLoadedModule* target_lm = lm;
             uint32_t target_sidx = sidx;
-            if (lm->replaced_by != NULL) {
+            if (lm->forwarded != 0u) {
                 vm_resolve_forwarded_singleton(lm, sidx, &target_lm, &target_sidx);
             }
             const YkVmModule* target_mod = target_lm->module;
@@ -2447,7 +2315,7 @@ static YkVmValue run_vm_loop(YkSpace* space, YkVmSpaceState* st, YkVmExecFrame* 
             const YkVMethodEntry* entry = (td != NULL && td->base_vtable != NULL) ? &td->base_vtable[YK_BASE_VSLOT_TO_STRING] : NULL;
             if (entry != NULL && entry->aot_fn != NULL) {
                 YkString* res_str = NULL;
-                entry->aot_fn(space, &obj, &res_str);
+                entry->aot_fn(space, td->aot_inst_id, &obj, &res_str);
                 regs = &st->reg_stack[fp];
                 regs[a].ptr = res_str;
                 ++pc;
@@ -2499,7 +2367,7 @@ static YkVmValue run_vm_loop(YkSpace* space, YkVmSpaceState* st, YkVmExecFrame* 
             const YkVMethodEntry* entry = (td != NULL && td->base_vtable != NULL) ? &td->base_vtable[YK_BASE_VSLOT_HASH_CODE] : NULL;
             if (entry != NULL && entry->aot_fn != NULL) {
                 int32_t res_h = 0;
-                entry->aot_fn(space, &obj, &res_h);
+                entry->aot_fn(space, td->aot_inst_id, &obj, &res_h);
                 regs = &st->reg_stack[fp];
                 regs[a].u64 = 0;
                 regs[a].i32 = res_h;
@@ -2565,7 +2433,7 @@ static YkVmValue run_vm_loop(YkSpace* space, YkVmSpaceState* st, YkVmExecFrame* 
                     void* b;
                 } eq_args = {oa, ob};
                 uint8_t eq_res = 0u;
-                entry->aot_fn(space, &eq_args, &eq_res);
+                entry->aot_fn(space, ta->aot_inst_id, &eq_args, &eq_res);
                 regs = &st->reg_stack[fp];
                 regs[a].u64 = 0;
                 regs[a].b = eq_res;
@@ -2985,7 +2853,7 @@ static YkVmValue run_vm_loop(YkSpace* space, YkVmSpaceState* st, YkVmExecFrame* 
             ef->yk_frame.line = lookup_line(fn, pc);
             YkVmLoadedModule* target_lm = lm;
             uint32_t callee_idx = (uint32_t)c;
-            if (lm->replaced_by != NULL) {
+            if (lm->forwarded != 0u) {
                 vm_resolve_forwarded_func(lm, callee_idx, &target_lm, &callee_idx);
             }
             const YkVmModule* target_mod = target_lm->module;
@@ -2998,9 +2866,20 @@ static YkVmValue run_vm_loop(YkSpace* space, YkVmSpaceState* st, YkVmExecFrame* 
                 _Alignas(16) uint8_t ret_stack[256];
                 YkVmAlignedBuf ret_buf = vm_prepare_c_ret_buf(space, rtd, ret_stack, sizeof(ret_stack), &args_buf);
 
-                yk_call_native(space, target_lm->natives[callee->native_index], args_size > 0u ? args_buf.ptr : NULL, ret_buf.ptr);
+                ykrt_call_bound_native(space, &target_lm->natives[callee->native_index], args_size > 0u ? args_buf.ptr : NULL, ret_buf.ptr);
+                regs = &st->reg_stack[fp];
 
                 vm_free_aligned_buf(&args_buf);
+                if (callee->native_index < target_mod->native_count && target_mod->natives != NULL) {
+                    const YkNativeReqDesc* req = &target_mod->natives[callee->native_index];
+                    if (req->ret_type_sig != NULL) {
+                        char err_buf[512];
+                        if (ykrt_check_native_return(space, target_mod->name, req->name, req->ret_type_sig, strlen(req->ret_type_sig), ret_buf.ptr, err_buf, sizeof(err_buf)) != YK_OK) {
+                            vm_free_aligned_buf(&ret_buf);
+                            yk_panic(space, err_buf);
+                        }
+                    }
+                }
                 vm_store_c_ret_buf(st, fp, a, rtd, &ret_buf);
                 ++pc;
                 break;
@@ -3078,7 +2957,7 @@ static YkVmValue run_vm_loop(YkSpace* space, YkVmSpaceState* st, YkVmExecFrame* 
                 const YkTypeDesc* rtd = &mod->types[sig->ret_type_idx].desc;
                 _Alignas(16) uint8_t ret_stack[256];
                 YkVmAlignedBuf ret_buf = vm_prepare_c_ret_buf(space, rtd, ret_stack, sizeof(ret_stack), &args_buf);
-                entry->aot_fn(space, args_size > 0u ? args_buf.ptr : NULL, ret_buf.ptr);
+                entry->aot_fn(space, ykrt_obj_type_desc((const YkObjHeader*)recv)->aot_inst_id, args_size > 0u ? args_buf.ptr : NULL, ret_buf.ptr);
                 regs = &st->reg_stack[fp];
                 vm_free_aligned_buf(&args_buf);
                 vm_store_c_ret_buf(st, fp, a, rtd, &ret_buf);
@@ -3340,7 +3219,7 @@ static YkVmValue run_vm_loop(YkSpace* space, YkVmSpaceState* st, YkVmExecFrame* 
             void* vm_ctx = (void*)&lm->closure_targets[c];
             const YkVmFunction* target_fn = &mod->funcs[c];
             uint32_t clo_param_count = (target_fn->param_count > lm->closure_targets[c].prepend_env) ? (uint32_t)(target_fn->param_count - lm->closure_targets[c].prepend_env) : 0u;
-            regs[a].ptr = ykrt_vm_closure_new(space, env, vm_ctx, clo_param_count);
+            regs[a].ptr = ykrt_vm_closure_new(space, env, vm_ctx, clo_param_count, target_fn->closure_type_sig);
             regs = &st->reg_stack[fp];
             ++pc;
             break;
@@ -3361,7 +3240,7 @@ static YkVmValue run_vm_loop(YkSpace* space, YkVmSpaceState* st, YkVmExecFrame* 
             if (clo == NULL || clo->entry == NULL) {
                 yk_panic(space, "null closure invocation");
             }
-            if (clo->vm_ctx != NULL) {
+            if (clo->origin == YK_CLOSURE_ORIGIN_VM && clo->vm_ctx != NULL) {
                 const YkVmTrampolineTarget* target = (const YkVmTrampolineTarget*)clo->vm_ctx;
                 YkVmLoadedModule* target_lm = target->lm;
                 const YkVmModule* target_mod = target_lm->module;
@@ -3438,7 +3317,7 @@ static YkVmValue run_vm_loop(YkSpace* space, YkVmSpaceState* st, YkVmExecFrame* 
                 const YkVmModule* target_mod = target_lm->module;
                 const YkVmFunction* callee = &target_mod->funcs[bound->vm_func_idx];
                 if (callee->is_native) {
-                    if (callee->native_index >= target_mod->native_count || target_lm->natives[callee->native_index] == NULL) {
+                    if (callee->native_index >= target_mod->native_count || ykrt_bound_native_empty(&target_lm->natives[callee->native_index])) {
                         yk_panic(space, "unresolved @Native function");
                     }
                     _Alignas(16) uint8_t args_stack[256];
@@ -3448,10 +3327,20 @@ static YkVmValue run_vm_loop(YkSpace* space, YkVmSpaceState* st, YkVmExecFrame* 
                     _Alignas(16) uint8_t ret_stack[256];
                     YkVmAlignedBuf ret_buf = vm_prepare_c_ret_buf(space, rtd, ret_stack, sizeof(ret_stack), &args_buf);
 
-                    yk_call_native(space, target_lm->natives[callee->native_index], args_size > 0u ? args_buf.ptr : NULL, ret_buf.ptr);
+                    ykrt_call_bound_native(space, &target_lm->natives[callee->native_index], args_size > 0u ? args_buf.ptr : NULL, ret_buf.ptr);
                     regs = &st->reg_stack[fp];
 
                     vm_free_aligned_buf(&args_buf);
+                    if (callee->native_index < target_mod->native_count && target_mod->natives != NULL) {
+                        const YkNativeReqDesc* req = &target_mod->natives[callee->native_index];
+                        if (req->ret_type_sig != NULL) {
+                            char err_buf[512];
+                            if (ykrt_check_native_return(space, target_mod->name, req->name, req->ret_type_sig, strlen(req->ret_type_sig), ret_buf.ptr, err_buf, sizeof(err_buf)) != YK_OK) {
+                                vm_free_aligned_buf(&ret_buf);
+                                yk_panic(space, err_buf);
+                            }
+                        }
+                    }
                     vm_store_c_ret_buf(st, fp, a, rtd, &ret_buf);
                     ++pc;
                     break;
@@ -3569,7 +3458,7 @@ static YkVmValue run_vm_loop(YkSpace* space, YkVmSpaceState* st, YkVmExecFrame* 
                 const YkTypeDesc* rtd = &mod->types[sig->ret_type_idx].desc;
                 _Alignas(16) uint8_t ret_stack[256];
                 YkVmAlignedBuf ret_buf = vm_prepare_c_ret_buf(space, rtd, ret_stack, sizeof(ret_stack), &args_buf);
-                bound->aot_frame_entry(space, args_size > 0u ? args_buf.ptr : NULL, ret_buf.ptr);
+                bound->aot_frame_entry(space, bound->aot_inst_id, args_size > 0u ? args_buf.ptr : NULL, ret_buf.ptr);
                 regs = &st->reg_stack[fp];
                 if (imp->mut_ptr_mask != 0u) {
                     for (uint16_t pi = 0u; pi < argc && pi < 24u; ++pi) {
@@ -3624,7 +3513,32 @@ static void vm_scan_loaded_module_roots(YkVmLoadedModule* lm, int consts_only, Y
     }
 }
 
-static void vm_scan_roots(void* vm_state, YkRootVisitFn visitor, void* ctx) {
+static void vm_visit_import_versions(const YkVmLoadedModule* lm, YkVersionVisitFn ver_visitor, void* ctx) {
+    if (lm->imports == NULL || lm->module == NULL) {
+        return;
+    }
+    for (uint32_t ii = 0u; ii < lm->module->import_func_count; ++ii) {
+        const YkVmBoundImport* bi = &lm->imports[ii];
+        if (bi->is_aot != 0u) {
+            ver_visitor(ctx, NULL, bi->aot_inst_id);
+        } else if (bi->vm_mod != NULL) {
+            ver_visitor(ctx, bi->vm_mod, 0u);
+        }
+    }
+}
+
+static void vm_visit_forward_versions(const YkVmForward* fwd, uint32_t count, YkVersionVisitFn ver_visitor, void* ctx) {
+    const YkVmLoadedModule* last = NULL;
+    for (uint32_t i = 0u; fwd != NULL && i < count; ++i) {
+        if (fwd[i].lm != NULL && fwd[i].lm != last) {
+            last = fwd[i].lm;
+            ver_visitor(ctx, fwd[i].lm, 0u);
+        }
+    }
+}
+
+/* 根集：活跃模块、热替换期间保活的旧模块快照与活跃执行帧；退役版本不是强根，只在被引用时由 GC 追踪 */
+static void vm_scan_roots(void* vm_state, YkRootVisitFn visitor, YkVersionVisitFn ver_visitor, void* ctx) {
     YkVmSpaceState* st = (YkVmSpaceState*)vm_state;
     if (st == NULL || visitor == NULL) {
         return;
@@ -3632,16 +3546,17 @@ static void vm_scan_roots(void* vm_state, YkRootVisitFn visitor, void* ctx) {
 
     for (uint32_t mi = 0; mi < st->module_count; ++mi) {
         vm_scan_loaded_module_roots(st->modules[mi], 0, visitor, ctx);
+        if (ver_visitor != NULL && st->modules[mi] != NULL) {
+            ver_visitor(ctx, st->modules[mi], 0u);
+            vm_visit_import_versions(st->modules[mi], ver_visitor, ctx);
+        }
     }
     if (st->pending_old_modules != NULL) {
         for (uint32_t pi = 0u; pi < st->pending_old_count; ++pi) {
             vm_scan_loaded_module_roots(st->pending_old_modules[pi], 0, visitor, ctx);
-        }
-    }
-    for (uint32_t ri = 0u; ri < st->retired_count; ++ri) {
-        YkVmLoadedModule* rlm = st->retired_modules[ri];
-        if (rlm != NULL && rlm->retired_hot_swap != 0u) {
-            vm_scan_loaded_module_roots(rlm, 1, visitor, ctx);
+            if (ver_visitor != NULL && st->pending_old_modules[pi] != NULL) {
+                ver_visitor(ctx, st->pending_old_modules[pi], 0u);
+            }
         }
     }
 
@@ -3649,6 +3564,9 @@ static void vm_scan_roots(void* vm_state, YkRootVisitFn visitor, void* ctx) {
     while (ef != NULL) {
         const YkVmModule* mod = ef->module;
         const YkVmFunction* fn = ef->fn;
+        if (ver_visitor != NULL && ef->loaded_mod != NULL) {
+            ver_visitor(ctx, ef->loaded_mod, 0u);
+        }
         for (uint16_t ri = 0; ri < fn->reg_count; ++ri) {
             uint32_t tidx = fn->local_type_indices[ri];
             const YkTypeDesc* td = &mod->types[tidx].desc;
@@ -3663,6 +3581,20 @@ static void vm_scan_roots(void* vm_state, YkRootVisitFn visitor, void* ctx) {
     }
 }
 
+/* 退役版本首次被标记：保留其常量串、导入目标与折叠后的转发目标 */
+static void vm_trace_retired_version(void* vm_state, void* version, YkRootVisitFn visitor, YkVersionVisitFn ver_visitor, void* ctx) {
+    (void)vm_state;
+    const YkVmLoadedModule* lm = (const YkVmLoadedModule*)version;
+    if (lm == NULL || lm->module == NULL) {
+        return;
+    }
+    vm_scan_loaded_module_roots((YkVmLoadedModule*)lm, 1, visitor, ctx);
+    vm_visit_import_versions(lm, ver_visitor, ctx);
+    vm_visit_forward_versions(lm->func_fwd, lm->module->func_count, ver_visitor, ctx);
+    vm_visit_forward_versions(lm->global_fwd, lm->module->global_count, ver_visitor, ctx);
+    vm_visit_forward_versions(lm->singleton_fwd, lm->module->singleton_count, ver_visitor, ctx);
+}
+
 #ifdef YK_FAULT_TEST
 void* ykvm_test_calloc(size_t count, size_t size, const char* site);
 void ykvm_test_free(void* ptr);
@@ -3670,9 +3602,12 @@ void ykvm_test_free(void* ptr);
 #define free(ptr) ykvm_test_free(ptr)
 #endif
 
-static void vm_free_loaded_module(YkVmLoadedModule* lm) {
+void ykvm_free_loaded_module(YkVmLoadedModule* lm) {
     if (lm == NULL) {
         return;
+    }
+    if (lm->module != NULL) {
+        ykrt_release_bound_natives(lm->natives, lm->module->native_count);
     }
     ykvm_free_module(lm->module);
     free(lm->globals);
@@ -3684,9 +3619,9 @@ static void vm_free_loaded_module(YkVmLoadedModule* lm) {
     free(lm->imports);
     free(lm->singletons);
     free(lm->closure_targets);
-    free(lm->global_forward);
-    free(lm->singleton_forward);
-    free(lm->func_forward);
+    free(lm->global_fwd);
+    free(lm->singleton_fwd);
+    free(lm->func_fwd);
     free(lm);
 }
 
@@ -3696,11 +3631,11 @@ static void vm_destroy_space(void* vm_state) {
         return;
     }
     for (uint32_t i = 0; i < st->module_count; ++i) {
-        vm_free_loaded_module(st->modules[i]);
+        ykvm_free_loaded_module(st->modules[i]);
     }
     free(st->modules);
     for (uint32_t i = 0; i < st->retired_count; ++i) {
-        vm_free_loaded_module(st->retired_modules[i]);
+        ykvm_free_loaded_module(st->retired_modules[i]);
     }
     free(st->retired_modules);
     for (uint32_t i = 0; i < st->frame_chunk_count; ++i) {
@@ -3712,12 +3647,13 @@ static void vm_destroy_space(void* vm_state) {
     free(st);
 }
 
-static void vm_retire_loaded_module(YkVmSpaceState* st, YkVmLoadedModule* lm) {
+void ykvm_retire_loaded_module(YkVmSpaceState* st, YkVmLoadedModule* lm) {
     if (st == NULL || lm == NULL) {
         return;
     }
     lm->initializing = 0u;
     lm->failed = 1u;
+    lm->ver.retired = 1u;
     if (lm->module != NULL) {
         if (lm->globals != NULL && lm->module->global_count > 0u) {
             memset(lm->globals, 0, sizeof(YkVmValue) * (size_t)lm->module->global_count);
@@ -3727,9 +3663,6 @@ static void vm_retire_loaded_module(YkVmSpaceState* st, YkVmLoadedModule* lm) {
         }
         if (lm->global_agg_mem != NULL && lm->module->global_agg_size > 0u) {
             memset(lm->global_agg_mem, 0, lm->module->global_agg_size);
-        }
-        if (lm->const_strings != NULL && lm->module->const_count > 0u) {
-            memset(lm->const_strings, 0, sizeof(YkString*) * (size_t)lm->module->const_count);
         }
         if (lm->singletons != NULL) {
             for (uint32_t si = 0u; si < lm->module->singleton_count; ++si) {
@@ -3750,6 +3683,24 @@ static void vm_retire_loaded_module(YkVmSpaceState* st, YkVmLoadedModule* lm) {
     st->retired_modules[st->retired_count++] = lm;
 }
 
+/* 清扫与宿主清理全部结束后释放本轮未被标记的退役版本 */
+static void vm_release_unmarked_versions(void* vm_state, uint32_t epoch) {
+    YkVmSpaceState* st = (YkVmSpaceState*)vm_state;
+    if (st == NULL) {
+        return;
+    }
+    uint32_t kept = 0u;
+    for (uint32_t i = 0u; i < st->retired_count; ++i) {
+        YkVmLoadedModule* rlm = st->retired_modules[i];
+        if (rlm != NULL && rlm->ver.gc_epoch != epoch) {
+            ykvm_free_loaded_module(rlm);
+            continue;
+        }
+        st->retired_modules[kept++] = rlm;
+    }
+    st->retired_count = kept;
+}
+
 static void vm_rollback_initializing_modules(YkVmSpaceState* st) {
     if (st == NULL) {
         return;
@@ -3761,8 +3712,8 @@ static void vm_rollback_initializing_modules(YkVmSpaceState* st) {
         }
         --st->module_count;
         st->modules[st->module_count] = NULL;
-        /* 若初始化途中已分配本模块类实例，推迟到销毁空间时（GC 堆清空后）释放 YkTypeDesc，避免后续 GC 清扫 UAF */
-        vm_retire_loaded_module(st, lm);
+        /* 初始化途中可能已逃逸本模块对象或闭包，转入退役列表按可达性回收 */
+        ykvm_retire_loaded_module(st, lm);
     }
 }
 
@@ -3793,7 +3744,33 @@ static void vm_restore_frame_watermark(void* vm_state, void* watermark) {
     }
 }
 
-static YkStatus invoke_vm_entry(YkSpace* space, YkVmSpaceState* st, YkVmLoadedModule* lm, uint32_t fn_idx, void* args, void* ret, int32_t* out_int_ret);
+YkStatus ykvm_materialize_native_global(YkSpace* space, YkVmLoadedModule* lm, uint32_t gi) {
+    const YkVmModule* mod = lm->module;
+    const YkVmGlobalDesc* gd = &mod->global_descs[gi];
+    const YkTypeDesc* gtd = &mod->types[mod->global_type_indices[gi]].desc;
+    uint8_t g_is_ref = (uint8_t)(is_ref_kind(gtd->kind) ? 1u : 0u);
+    uint32_t g_size = g_is_ref ? (uint32_t)sizeof(void*) : (gtd->size > 0u ? gtd->size : 1u);
+    lm->global_states[gi] = (uint8_t)YK_GLOBAL_INITIALIZING;
+    if (is_agg_kind(gtd->kind)) {
+        YkStatus mst = ykrt_space_materialize_native_val(space, mod->name, gd->native_name, gd->type_sig, g_size, 0u, gd->allows_null, 0ULL, lm->global_agg_mem + mod->global_agg_offsets[gi]);
+        if (mst != YK_OK) {
+            return mst;
+        }
+    } else {
+        _Alignas(16) uint8_t scalar_buf[16] = {0};
+        YkStatus mst = ykrt_space_materialize_native_val(space, mod->name, gd->native_name, gd->type_sig, g_size, g_is_ref, gd->allows_null, g_is_ref ? vm_expected_ref_type_id(gtd) : 0ULL, scalar_buf);
+        if (mst != YK_OK) {
+            return mst;
+        }
+        if (g_is_ref) {
+            memcpy(&lm->globals[gi].ptr, scalar_buf, sizeof(void*));
+        } else {
+            lm->globals[gi] = read_mem_val(scalar_buf, subtype_from_type_kind(gtd->kind));
+        }
+    }
+    lm->global_states[gi] = (uint8_t)YK_GLOBAL_READY;
+    return YK_OK;
+}
 
 static YkStatus vm_load_bytecode(YkSpace* space, void** vm_state_slot, const uint8_t* data, size_t size, char* out_module_name, size_t out_name_cap) {
     YkVmSpaceState* st = (YkVmSpaceState*)(*vm_state_slot);
@@ -3836,7 +3813,7 @@ static YkStatus vm_load_bytecode(YkSpace* space, void** vm_state_slot, const uin
         return YK_ERR_DENIED;
     }
 
-    YkNativeFn* natives = NULL;
+    YkBoundNative* natives = NULL;
     if (mod->dep_count > 0u && mod->dep_names != NULL) {
         for (uint32_t di = 0u; di < mod->dep_count; ++di) {
             if (!ykrt_space_has_module(space, mod->dep_names[di])) {
@@ -3885,13 +3862,15 @@ static YkStatus vm_load_bytecode(YkSpace* space, void** vm_state_slot, const uin
             void* aot_native = NULL;
             void* vm_mod = NULL;
             uint32_t vm_fidx = 0u;
-            YkStatus ist = ykrt_space_resolve_import_func(space, mod->name, imp->module_name, imp->symbol_key, imp->sig_hash, 1, &is_aot, &aot_frame, &aot_native, &vm_mod, &vm_fidx);
+            uint32_t aot_inst_id = 0u;
+            YkStatus ist = ykrt_space_resolve_import_func(space, mod->name, imp->module_name, imp->symbol_key, imp->sig_hash, 1, &is_aot, &aot_frame, &aot_native, &aot_inst_id, &vm_mod, &vm_fidx);
             if (ist != YK_OK) {
                 free(imports);
                 ykvm_free_module(mod);
                 return ist;
             }
             imports[ii].is_aot = (uint8_t)(is_aot != 0 ? 1u : 0u);
+            imports[ii].aot_inst_id = aot_inst_id;
             imports[ii].aot_frame_entry = aot_frame;
             imports[ii].vm_mod = (YkVmLoadedModule*)vm_mod;
             imports[ii].vm_func_idx = vm_fidx;
@@ -3905,7 +3884,7 @@ static YkStatus vm_load_bytecode(YkSpace* space, void** vm_state_slot, const uin
         return hst;
     }
     if (mod->native_count > 0) {
-        natives = (YkNativeFn*)calloc(mod->native_count, sizeof(YkNativeFn));
+        natives = (YkBoundNative*)calloc(mod->native_count, sizeof(YkBoundNative));
         if (natives == NULL) {
             free(imports);
             ykvm_free_module(mod);
@@ -3913,6 +3892,7 @@ static YkStatus vm_load_bytecode(YkSpace* space, void** vm_state_slot, const uin
         }
         hst = ykrt_space_validate_and_bind_host_contracts(space, mod->name, mod->host_type_count, mod->host_types, mod->native_count, mod->natives, natives);
         if (hst != YK_OK) {
+            ykrt_release_bound_natives(natives, mod->native_count);
             free(natives);
             free(imports);
             ykvm_free_module(mod);
@@ -3929,6 +3909,7 @@ static YkStatus vm_load_bytecode(YkSpace* space, void** vm_state_slot, const uin
             YkStatus vst =
                 ykrt_space_validate_native_val_slot(space, mod->name, mod->global_descs[gi].native_name, mod->global_descs[gi].type_sig, g_size, g_is_ref, mod->global_descs[gi].allows_null, g_ref_tid, mod->host_type_count, mod->host_types);
             if (vst != YK_OK) {
+                ykrt_release_bound_natives(natives, mod->native_count);
                 free(natives);
                 free(imports);
                 ykvm_free_module(mod);
@@ -3941,6 +3922,7 @@ static YkStatus vm_load_bytecode(YkSpace* space, void** vm_state_slot, const uin
     if (mod->external_count > 0) {
         externals = (void**)calloc(mod->external_count, sizeof(void*));
         if (externals == NULL) {
+            ykrt_release_bound_natives(natives, mod->native_count);
             free(natives);
             free(imports);
             ykvm_free_module(mod);
@@ -3950,6 +3932,7 @@ static YkStatus vm_load_bytecode(YkSpace* space, void** vm_state_slot, const uin
             YkStatus est = ykrt_space_resolve_external(space, mod->externals[ei].dll_name, mod->externals[ei].symbol_name, &externals[ei]);
             if (est != YK_OK) {
                 free(externals);
+                ykrt_release_bound_natives(natives, mod->native_count);
                 free(natives);
                 free(imports);
                 ykvm_free_module(mod);
@@ -3963,6 +3946,7 @@ static YkStatus vm_load_bytecode(YkSpace* space, void** vm_state_slot, const uin
         st = (YkVmSpaceState*)calloc(1, sizeof(YkVmSpaceState));
         if (st == NULL) {
             free(externals);
+            ykrt_release_bound_natives(natives, mod->native_count);
             free(natives);
             free(imports);
             ykvm_free_module(mod);
@@ -3977,6 +3961,7 @@ static YkStatus vm_load_bytecode(YkSpace* space, void** vm_state_slot, const uin
         YkVmLoadedModule** grown = (YkVmLoadedModule**)realloc(st->modules, sizeof(YkVmLoadedModule*) * new_cap);
         if (grown == NULL) {
             free(externals);
+            ykrt_release_bound_natives(natives, mod->native_count);
             free(natives);
             free(imports);
             ykvm_free_module(mod);
@@ -3990,6 +3975,7 @@ static YkStatus vm_load_bytecode(YkSpace* space, void** vm_state_slot, const uin
     YkVmLoadedModule* lm = (YkVmLoadedModule*)calloc(1, sizeof(YkVmLoadedModule));
     if (lm == NULL) {
         free(externals);
+        ykrt_release_bound_natives(natives, mod->native_count);
         free(natives);
         free(imports);
         ykvm_free_module(mod);
@@ -4004,7 +3990,7 @@ static YkStatus vm_load_bytecode(YkSpace* space, void** vm_state_slot, const uin
         lm->globals = (YkVmValue*)calloc(mod->global_count, sizeof(YkVmValue));
         lm->global_states = (uint8_t*)calloc(mod->global_count, sizeof(uint8_t));
         if (lm->globals == NULL || lm->global_states == NULL) {
-            vm_free_loaded_module(lm);
+            ykvm_free_loaded_module(lm);
             return YK_ERR_OOM;
         }
     }
@@ -4020,21 +4006,21 @@ static YkStatus vm_load_bytecode(YkSpace* space, void** vm_state_slot, const uin
             }
         }
         if (lm->global_agg_alloc == NULL) {
-            vm_free_loaded_module(lm);
+            ykvm_free_loaded_module(lm);
             return YK_ERR_OOM;
         }
     }
     if (mod->const_count > 0) {
         lm->const_strings = (YkString**)calloc(mod->const_count, sizeof(YkString*));
         if (lm->const_strings == NULL) {
-            vm_free_loaded_module(lm);
+            ykvm_free_loaded_module(lm);
             return YK_ERR_OOM;
         }
     }
     if (mod->singleton_count > 0) {
         lm->singletons = (YkSingletonSlot*)calloc(mod->singleton_count, sizeof(YkSingletonSlot));
         if (lm->singletons == NULL) {
-            vm_free_loaded_module(lm);
+            ykvm_free_loaded_module(lm);
             return YK_ERR_OOM;
         }
         for (uint32_t si = 0; si < mod->singleton_count; ++si) {
@@ -4046,7 +4032,7 @@ static YkStatus vm_load_bytecode(YkSpace* space, void** vm_state_slot, const uin
     if (mod->func_count > 0) {
         lm->closure_targets = (YkVmTrampolineTarget*)calloc(mod->func_count, sizeof(YkVmTrampolineTarget));
         if (lm->closure_targets == NULL) {
-            vm_free_loaded_module(lm);
+            ykvm_free_loaded_module(lm);
             return YK_ERR_OOM;
         }
         for (uint32_t fi = 0; fi < mod->func_count; ++fi) {
@@ -4082,38 +4068,16 @@ static YkStatus vm_load_bytecode(YkSpace* space, void** vm_state_slot, const uin
         if (mod->global_descs == NULL || mod->global_descs[gi].is_native_val == 0u) {
             continue;
         }
-        const YkTypeDesc* gtd = &mod->types[mod->global_type_indices[gi]].desc;
-        uint8_t g_is_ref = (uint8_t)(is_ref_kind(gtd->kind) ? 1u : 0u);
-        int g_is_agg = is_agg_kind(gtd->kind);
-        uint32_t g_size = g_is_ref ? (uint32_t)sizeof(void*) : (gtd->size > 0u ? gtd->size : 1u);
-        uint64_t g_ref_tid = g_is_ref ? vm_expected_ref_type_id(gtd) : 0ULL;
-        lm->global_states[gi] = (uint8_t)YK_GLOBAL_INITIALIZING;
-        if (g_is_agg) {
-            YkStatus mst =
-                ykrt_space_materialize_native_val(space, mod->name, mod->global_descs[gi].native_name, mod->global_descs[gi].type_sig, g_size, 0u, mod->global_descs[gi].allows_null, 0ULL, lm->global_agg_mem + mod->global_agg_offsets[gi]);
-            if (mst != YK_OK) {
-                vm_rollback_initializing_modules(st);
-                return mst;
-            }
-        } else {
-            _Alignas(16) uint8_t scalar_buf[16] = {0};
-            YkStatus mst = ykrt_space_materialize_native_val(space, mod->name, mod->global_descs[gi].native_name, mod->global_descs[gi].type_sig, g_size, g_is_ref, mod->global_descs[gi].allows_null, g_ref_tid, scalar_buf);
-            if (mst != YK_OK) {
-                vm_rollback_initializing_modules(st);
-                return mst;
-            }
-            if (g_is_ref) {
-                memcpy(&lm->globals[gi].ptr, scalar_buf, sizeof(void*));
-            } else {
-                lm->globals[gi] = read_mem_val(scalar_buf, subtype_from_type_kind(gtd->kind));
-            }
+        YkStatus mst = ykvm_materialize_native_global(space, lm, gi);
+        if (mst != YK_OK) {
+            vm_rollback_initializing_modules(st);
+            return mst;
         }
-        lm->global_states[gi] = (uint8_t)YK_GLOBAL_READY;
     }
 
     /* 阶段 ③：执行普通顶层变量初始化器 */
     if (mod->init_func_index >= 0) {
-        YkStatus init_st = invoke_vm_entry(space, st, lm, (uint32_t)mod->init_func_index, NULL, NULL, NULL);
+        YkStatus init_st = ykvm_invoke_entry(space, st, lm, (uint32_t)mod->init_func_index, NULL, NULL, NULL);
         if (init_st != YK_OK) {
             vm_rollback_initializing_modules(st);
             return init_st;
@@ -4218,7 +4182,7 @@ static YkStatus invoke_vm_entry_ex(YkSpace* space, YkVmSpaceState* st, YkVmLoade
     }
 
     if (fn->is_native) {
-        if (fn->native_index >= mod->native_count || lm->natives[fn->native_index] == NULL) {
+        if (fn->native_index >= mod->native_count || ykrt_bound_native_empty(&lm->natives[fn->native_index])) {
             st->agg_top = saved_agg_top;
             yk_panic(space, "unresolved @Native function");
         }
@@ -4229,8 +4193,20 @@ static YkStatus invoke_vm_entry_ex(YkSpace* space, YkVmSpaceState* st, YkVmLoade
         YkVmAlignedBuf n_args_buf = vm_prepare_c_args_buf(space, st, mod, fn->local_type_indices, fn->param_count, base_fp, n_args_stack, sizeof(n_args_stack), &n_args_size);
         _Alignas(16) uint8_t n_ret_stack[256];
         YkVmAlignedBuf n_ret_buf = vm_prepare_c_ret_buf(space, rtd, n_ret_stack, sizeof(n_ret_stack), &n_args_buf);
-        yk_call_native(space, lm->natives[fn->native_index], n_args_size > 0u ? n_args_buf.ptr : NULL, n_ret_buf.ptr);
+        ykrt_call_bound_native(space, &lm->natives[fn->native_index], n_args_size > 0u ? n_args_buf.ptr : NULL, n_ret_buf.ptr);
         vm_free_aligned_buf(&n_args_buf);
+        if (fn->native_index < mod->native_count && mod->natives != NULL) {
+            const YkNativeReqDesc* req = &mod->natives[fn->native_index];
+            if (req->ret_type_sig != NULL) {
+                char err_buf[512];
+                if (ykrt_check_native_return(space, mod->name, req->name, req->ret_type_sig, strlen(req->ret_type_sig), n_ret_buf.ptr, err_buf, sizeof(err_buf)) != YK_OK) {
+                    vm_free_aligned_buf(&n_ret_buf);
+                    st->reg_top = base_fp;
+                    st->agg_top = saved_agg_top;
+                    yk_panic(space, err_buf);
+                }
+            }
+        }
         if (out_int_ret != NULL) {
             int32_t iv = 0;
             if (rtd->kind == YK_TYPE_I32 && n_ret_buf.ptr != NULL) {
@@ -4310,7 +4286,7 @@ static YkStatus invoke_vm_entry_ex(YkSpace* space, YkVmSpaceState* st, YkVmLoade
     return YK_OK;
 }
 
-static YkStatus invoke_vm_entry(YkSpace* space, YkVmSpaceState* st, YkVmLoadedModule* lm, uint32_t fn_idx, void* args, void* ret, int32_t* out_int_ret) {
+YkStatus ykvm_invoke_entry(YkSpace* space, YkVmSpaceState* st, YkVmLoadedModule* lm, uint32_t fn_idx, void* args, void* ret, int32_t* out_int_ret) {
     return invoke_vm_entry_ex(space, st, lm, fn_idx, 0u, NULL, args, ret, out_int_ret);
 }
 
@@ -4359,34 +4335,54 @@ static YkStatus vm_call_main(YkSpace* space, void* vm_state, const char* module_
         ykrt_space_set_error(space, "no entry point 'main'");
         return YK_ERR_NOT_FOUND;
     }
-    return invoke_vm_entry(space, st, lm, (uint32_t)lm->module->main_func_index, NULL, NULL, out_exit_code);
+    return ykvm_invoke_entry(space, st, lm, (uint32_t)lm->module->main_func_index, NULL, NULL, out_exit_code);
 }
 
-static YkStatus vm_call_func(YkSpace* space, void* vm_state, const char* module_name, const char* func_name, void* args, void* ret) {
+static YkStatus vm_call_test_entry(YkSpace* space, void* vm_state, const char* module_name, const char* entry_symbol) {
     YkVmSpaceState* st = (YkVmSpaceState*)vm_state;
-    if (st == NULL || module_name == NULL || func_name == NULL) {
+    if (st == NULL || module_name == NULL || entry_symbol == NULL) {
         ykrt_space_set_error(space, "module is not loaded");
         return YK_ERR_NOT_FOUND;
     }
     YkVmLoadedModule* lm = NULL;
-    for (uint32_t i = 0; i < st->module_count; ++i) {
+    for (uint32_t i = 0u; i < st->module_count; ++i) {
         if (strcmp(st->modules[i]->module->name, module_name) == 0) {
             lm = st->modules[i];
             break;
         }
     }
     if (lm == NULL) {
-        ykrt_space_set_error(space, "module is not loaded");
+        ykrt_space_format_error(space, "module '%s' is not loaded", module_name);
         return YK_ERR_NOT_FOUND;
     }
-    for (uint32_t fi = 0; fi < lm->module->func_count; ++fi) {
-        const YkVmFunction* fn = &lm->module->funcs[fi];
-        if (!fn->is_native && !fn->is_external && (int32_t)fi != lm->module->init_func_index && strcmp(fn->name, func_name) == 0) {
-            return invoke_vm_entry(space, st, lm, fi, args, ret, NULL);
+    for (uint32_t ti = 0u; ti < lm->module->test_entry_count; ++ti) {
+        const YkVmTestEntry* te = &lm->module->test_entries[ti];
+        if (te->symbol != NULL && strcmp(te->symbol, entry_symbol) == 0 && te->func_idx < lm->module->func_count) {
+            return ykvm_invoke_entry(space, st, lm, te->func_idx, NULL, NULL, NULL);
         }
     }
-    ykrt_space_set_error(space, "function not found");
+    ykrt_space_format_error(space, "test entry '%s' not found in module '%s'", entry_symbol, module_name);
     return YK_ERR_NOT_FOUND;
+}
+
+static int vm_find_host_export_funcs(void* vm_state, const char* module_name, const YkHostExportFuncDesc** out_funcs, uint32_t* out_count) {
+    YkVmSpaceState* st = (YkVmSpaceState*)vm_state;
+    if (st == NULL || module_name == NULL) {
+        return 0;
+    }
+    for (uint32_t i = 0u; i < st->module_count; ++i) {
+        const YkVmModule* mod = st->modules[i]->module;
+        if (strcmp(mod->name, module_name) == 0) {
+            if (out_funcs != NULL) {
+                *out_funcs = mod->host_funcs;
+            }
+            if (out_count != NULL) {
+                *out_count = mod->host_func_count;
+            }
+            return 1;
+        }
+    }
+    return 0;
 }
 
 static int vm_has_module(void* vm_state, const char* module_name) {
@@ -4537,7 +4533,7 @@ static YkStatus vm_call_export_by_key(YkSpace* space, void* vm_state, const char
         for (uint32_t ei = 0u; ei < lm->module->export_func_count; ++ei) {
             const YkVmExportFunc* ef = &lm->module->export_funcs[ei];
             if (ef->symbol_key != NULL && strcmp(ef->symbol_key, symbol_key) == 0) {
-                return invoke_vm_entry(space, st, lm, ef->func_idx, args, ret, NULL);
+                return ykvm_invoke_entry(space, st, lm, ef->func_idx, args, ret, NULL);
             }
         }
         char msg[256];
@@ -4605,1593 +4601,19 @@ static int vm_find_value_array_desc(void* vm_state, const char* elem_type_sig, c
 
 /* ---- M6.4：安全点原子字节码热替换、全空间契约核验与存量对象/闭包原地迁移 ---- */
 
-typedef struct YkVmHotSwapPatchItem {
-    uint32_t slot_idx;
-    YkVmLoadedModule* old_lm;
-    YkVmModule* new_mod;
-    YkVmLoadedModule* new_lm;
-    uint8_t* anon_compat;
-    uint32_t* closure_func_map;
-    uint32_t* global_forward;
-    uint32_t* new_global_from_old;
-    uint32_t* singleton_forward;
-    uint32_t* new_singleton_from_old;
-    uint32_t* func_forward;
-} YkVmHotSwapPatchItem;
-
-typedef struct YkVmHotSwapBatchCtx {
-    YkSpace* space;
-    YkVmSpaceState* st;
-    YkVmHotSwapPatchItem* items;
-    size_t count;
-    uint32_t* exec_order;
-    YkVmBoundImport** unpatched_imports;
-    uint8_t* slot_is_patched;
-    YkDescMigrationPair* td_pairs;
-    size_t td_pair_count;
-    size_t td_pair_cap;
-} YkVmHotSwapBatchCtx;
-
-static int vm_hs_append_td_pair(YkVmHotSwapBatchCtx* batch, const YkTypeDesc* old_td, const YkTypeDesc* new_td) {
-    if (old_td == NULL || new_td == NULL || old_td == new_td) {
-        return 1;
-    }
-    for (size_t i = 0u; i < batch->td_pair_count; ++i) {
-        if (batch->td_pairs[i].old_td == old_td) {
-            batch->td_pairs[i].new_td = new_td;
-            return 1;
-        }
-    }
-    if (batch->td_pair_count >= batch->td_pair_cap) {
-        size_t new_cap = (batch->td_pair_cap == 0u) ? 32u : (batch->td_pair_cap * 2u);
-        YkDescMigrationPair* grown = (YkDescMigrationPair*)calloc(new_cap, sizeof(YkDescMigrationPair));
-        if (grown == NULL) {
-            return 0;
-        }
-        if (batch->td_pairs != NULL && batch->td_pair_count > 0u) {
-            memcpy(grown, batch->td_pairs, sizeof(YkDescMigrationPair) * batch->td_pair_count);
-        }
-        free(batch->td_pairs);
-        batch->td_pairs = grown;
-        batch->td_pair_cap = new_cap;
-    }
-    batch->td_pairs[batch->td_pair_count].old_td = old_td;
-    batch->td_pairs[batch->td_pair_count].new_td = new_td;
-    ++batch->td_pair_count;
-    return 1;
-}
-
-static int vm_hs_overlay_has_patched_module(void* ctx_ptr, const char* module_name) {
-    const YkVmHotSwapBatchCtx* batch = (const YkVmHotSwapBatchCtx*)ctx_ptr;
-    if (batch == NULL || module_name == NULL) {
-        return 0;
-    }
-    for (size_t i = 0u; i < batch->count; ++i) {
-        if (batch->items[i].new_mod != NULL && strcmp(batch->items[i].new_mod->name, module_name) == 0) {
-            return 1;
-        }
-    }
-    return 0;
-}
-
-static int vm_hs_overlay_find_export_func(void* ctx_ptr, const char* module_name, const char* symbol_key, uint64_t* out_sig_hash, void** out_vm_module, uint32_t* out_vm_func_idx) {
-    const YkVmHotSwapBatchCtx* batch = (const YkVmHotSwapBatchCtx*)ctx_ptr;
-    if (batch == NULL || module_name == NULL || symbol_key == NULL) {
-        return 0;
-    }
-    for (size_t i = 0u; i < batch->count; ++i) {
-        const YkVmModule* mod = batch->items[i].new_mod;
-        if (mod == NULL || strcmp(mod->name, module_name) != 0) {
-            continue;
-        }
-        for (uint32_t ei = 0u; ei < mod->export_func_count; ++ei) {
-            const YkVmExportFunc* ef = &mod->export_funcs[ei];
-            if (ef->symbol_key != NULL && strcmp(ef->symbol_key, symbol_key) == 0) {
-                if (out_sig_hash != NULL) {
-                    *out_sig_hash = ef->sig_hash;
-                }
-                if (out_vm_module != NULL) {
-                    *out_vm_module = batch->items[i].new_lm;
-                }
-                if (out_vm_func_idx != NULL) {
-                    *out_vm_func_idx = ef->func_idx;
-                }
-                return 1;
-            }
-        }
-        return 0;
-    }
-    return 0;
-}
-
-static int vm_hs_overlay_find_type_contract(void* ctx_ptr, const char* module_name, const char* type_key, uint64_t* out_hash) {
-    const YkVmHotSwapBatchCtx* batch = (const YkVmHotSwapBatchCtx*)ctx_ptr;
-    if (batch == NULL || module_name == NULL || type_key == NULL) {
-        return 0;
-    }
-    for (size_t i = 0u; i < batch->count; ++i) {
-        const YkVmModule* mod = batch->items[i].new_mod;
-        if (mod == NULL || strcmp(mod->name, module_name) != 0) {
-            continue;
-        }
-        for (uint32_t ci = 0u; ci < mod->export_type_contract_count; ++ci) {
-            if (mod->export_type_contracts[ci].key != NULL && strcmp(mod->export_type_contracts[ci].key, type_key) == 0) {
-                if (out_hash != NULL) {
-                    *out_hash = mod->export_type_contracts[ci].hash;
-                }
-                return 1;
-            }
-        }
-        return 0;
-    }
-    return 0;
-}
-
-static int vm_hs_overlay_find_body_contract(void* ctx_ptr, const char* module_name, const char* body_key, int* out_has_old, uint64_t* out_old_hash, uint64_t* out_new_hash) {
-    const YkVmHotSwapBatchCtx* batch = (const YkVmHotSwapBatchCtx*)ctx_ptr;
-    if (batch == NULL || module_name == NULL || body_key == NULL) {
-        return 0;
-    }
-    for (size_t i = 0u; i < batch->count; ++i) {
-        const YkVmModule* new_mod = batch->items[i].new_mod;
-        const YkVmModule* old_mod = (batch->items[i].old_lm != NULL) ? batch->items[i].old_lm->module : NULL;
-        if (new_mod == NULL || strcmp(new_mod->name, module_name) != 0) {
-            continue;
-        }
-        int found_new = 0;
-        for (uint32_t ci = 0u; ci < new_mod->export_body_contract_count; ++ci) {
-            if (new_mod->export_body_contracts[ci].key != NULL && strcmp(new_mod->export_body_contracts[ci].key, body_key) == 0) {
-                if (out_new_hash != NULL) {
-                    *out_new_hash = new_mod->export_body_contracts[ci].hash;
-                }
-                found_new = 1;
-                break;
-            }
-        }
-        if (!found_new) {
-            return 0;
-        }
-        int found_old = 0;
-        uint64_t old_h = 0u;
-        if (old_mod != NULL) {
-            for (uint32_t ci = 0u; ci < old_mod->export_body_contract_count; ++ci) {
-                if (old_mod->export_body_contracts[ci].key != NULL && strcmp(old_mod->export_body_contracts[ci].key, body_key) == 0) {
-                    old_h = old_mod->export_body_contracts[ci].hash;
-                    found_old = 1;
-                    break;
-                }
-            }
-        }
-        if (out_has_old != NULL) {
-            *out_has_old = found_old;
-        }
-        if (out_old_hash != NULL) {
-            *out_old_hash = old_h;
-        }
-        return 1;
-    }
-    return 0;
-}
-
-static int vm_hs_overlay_find_host_type_contract(void* ctx_ptr, const char* module_name, const char* qualified_name, const YkTypeContractDesc** out_desc) {
-    const YkVmHotSwapBatchCtx* batch = (const YkVmHotSwapBatchCtx*)ctx_ptr;
-    if (batch == NULL || module_name == NULL || qualified_name == NULL) {
-        return 0;
-    }
-    for (size_t i = 0u; i < batch->count; ++i) {
-        const YkVmModule* mod = batch->items[i].new_mod;
-        if (mod == NULL || strcmp(mod->name, module_name) != 0) {
-            continue;
-        }
-        for (uint32_t ti = 0u; ti < mod->host_type_count; ++ti) {
-            if (mod->host_types[ti].qualified_name != NULL && strcmp(mod->host_types[ti].qualified_name, qualified_name) == 0) {
-                if (out_desc != NULL) {
-                    *out_desc = &mod->host_types[ti];
-                }
-                return 1;
-            }
-        }
-        return 0;
-    }
-    return 0;
-}
-
-static int vm_hs_type_key_belongs_to_patched(const YkVmHotSwapBatchCtx* batch, const char* primary_key, const char* default_mod_name) {
-    if (primary_key == NULL || primary_key[0] == '\0') {
-        return vm_hs_overlay_has_patched_module((void*)batch, default_mod_name);
-    }
-    if (strncmp(primary_key, "local:", 6u) == 0 || strncmp(primary_key, "anon:", 5u) == 0) {
-        return vm_hs_overlay_has_patched_module((void*)batch, default_mod_name);
-    }
-    const char* dot = strchr(primary_key, '.');
-    if (dot == NULL || dot == primary_key) {
-        return vm_hs_overlay_has_patched_module((void*)batch, default_mod_name);
-    }
-    size_t mlen = (size_t)(dot - primary_key);
-    for (size_t i = 0u; i < batch->count; ++i) {
-        const YkVmModule* mod = batch->items[i].new_mod;
-        if (mod != NULL && mod->name != NULL && strlen(mod->name) == mlen && memcmp(mod->name, primary_key, mlen) == 0) {
-            return 1;
-        }
-    }
-    return 0;
-}
-
-static int vm_type_descs_layout_compatible(const YkVmTypeEntry* old_te, const YkVmTypeEntry* new_te) {
-    const YkTypeDesc* o = &old_te->desc;
-    const YkTypeDesc* n = &new_te->desc;
-    if (o->kind != n->kind || old_te->mig_layout_hash != new_te->mig_layout_hash) {
-        return 0;
-    }
-    if (o->size != n->size || o->align != n->align || o->heap_size != n->heap_size || o->heap_align != n->heap_align) {
-        return 0;
-    }
-    if (o->elem_stride != n->elem_stride || o->array_len != n->array_len || o->nullable_has_offset != n->nullable_has_offset) {
-        return 0;
-    }
-    if (o->ref_offset_count != n->ref_offset_count) {
-        return 0;
-    }
-    for (uint32_t i = 0u; i < o->ref_offset_count; ++i) {
-        if (o->ref_offsets[i] != n->ref_offsets[i]) {
-            return 0;
-        }
-    }
-    if (o->sub_field_count != n->sub_field_count) {
-        return 0;
-    }
-    for (uint32_t i = 0u; i < o->sub_field_count; ++i) {
-        if (o->sub_fields[i].offset != n->sub_fields[i].offset || o->sub_fields[i].count != n->sub_fields[i].count || o->sub_fields[i].stride != n->sub_fields[i].stride) {
-            return 0;
-        }
-    }
-    if (o->enum_variant_count != n->enum_variant_count) {
-        return 0;
-    }
-    for (uint32_t vi = 0u; vi < o->enum_variant_count; ++vi) {
-        const YkEnumVariantGcDesc* ov = &o->enum_variants[vi];
-        const YkEnumVariantGcDesc* nv = &n->enum_variants[vi];
-        if (ov->ref_offset_count != nv->ref_offset_count || ov->sub_field_count != nv->sub_field_count) {
-            return 0;
-        }
-        for (uint32_t ri = 0u; ri < ov->ref_offset_count; ++ri) {
-            if (ov->ref_offsets[ri] != nv->ref_offsets[ri]) {
-                return 0;
-            }
-        }
-        for (uint32_t si = 0u; si < ov->sub_field_count; ++si) {
-            if (ov->sub_fields[si].offset != nv->sub_fields[si].offset || ov->sub_fields[si].count != nv->sub_fields[si].count || ov->sub_fields[si].stride != nv->sub_fields[si].stride) {
-                return 0;
-            }
-        }
-    }
-    return 1;
-}
-
-static int vm_class_dispatch_compatible(const YkVmModule* old_mod, const YkVmTypeEntry* old_te, const YkVmModule* new_mod, const YkVmTypeEntry* new_te, int allow_synthetic_tid_shift) {
-    if (!vm_type_descs_layout_compatible(old_te, new_te)) {
-        return 0;
-    }
-    if (!allow_synthetic_tid_shift) {
-        if (old_te->desc.type_id != new_te->desc.type_id || old_te->desc.equality_key != new_te->desc.equality_key) {
-            return 0;
-        }
-    } else if ((old_te->desc.equality_key == 0ULL) != (new_te->desc.equality_key == 0ULL)) {
-        return 0;
-    }
-    if (old_te->desc.interface_count != new_te->desc.interface_count) {
-        return 0;
-    }
-    for (uint32_t i = 0u; i < old_te->desc.interface_count; ++i) {
-        if (old_te->desc.interface_ids[i] != new_te->desc.interface_ids[i]) {
-            return 0;
-        }
-    }
-    if (old_te->itable_count != new_te->itable_count) {
-        return 0;
-    }
-    for (uint32_t k = 0u; k < old_te->itable_count; ++k) {
-        const YkITableEntry* oi = &old_te->itable[k];
-        const YkITableEntry* ni = &new_te->itable[k];
-        if (oi->iface_id != ni->iface_id || oi->method_count != ni->method_count) {
-            return 0;
-        }
-        for (uint32_t m = 0u; m < oi->method_count; ++m) {
-            uint32_t ofi = oi->methods[m].vm_func_idx;
-            uint32_t nfi = ni->methods[m].vm_func_idx;
-            if ((ofi == UINT32_MAX) != (nfi == UINT32_MAX)) {
-                return 0;
-            }
-            if (ofi != UINT32_MAX) {
-                if (ofi >= old_mod->func_count || nfi >= new_mod->func_count) {
-                    return 0;
-                }
-                const YkVmFunction* ofn = &old_mod->funcs[ofi];
-                const YkVmFunction* nfn = &new_mod->funcs[nfi];
-                if (ofn->param_count != nfn->param_count || ofn->mig_vslot_sig_hash != nfn->mig_vslot_sig_hash) {
-                    return 0;
-                }
-            }
-        }
-    }
-    return 1;
-}
-
-static const char* vm_eff_fb_key(const char* pk, const char* fk) {
-    return (fk != NULL && fk[0] != '\0') ? fk : pk;
-}
-
-static uint32_t vm_match_type_entry(const YkVmModule* old_mod, uint32_t old_ti, const uint8_t* old_matched, const YkVmModule* new_mod, const uint8_t* new_matched, int* out_via_fallback) {
-    *out_via_fallback = 0;
-    const YkVmTypeEntry* ote = &old_mod->types[old_ti];
-    if (ote->mig_primary_key == NULL || ote->mig_primary_key[0] == '\0') {
-        return UINT32_MAX;
-    }
-    for (uint32_t nti = 0u; nti < new_mod->type_count; ++nti) {
-        if (new_matched[nti] != 0u) {
-            continue;
-        }
-        const YkVmTypeEntry* nte = &new_mod->types[nti];
-        if (nte->mig_kind == ote->mig_kind && nte->mig_primary_key != NULL && strcmp(ote->mig_primary_key, nte->mig_primary_key) == 0) {
-            return nti;
-        }
-    }
-    if (ote->mig_fallback_key == NULL || ote->mig_fallback_key[0] == '\0') {
-        return UINT32_MAX;
-    }
-    uint32_t old_fb_cnt = 0u;
-    for (uint32_t i = 0u; i < old_mod->type_count; ++i) {
-        if ((i == old_ti || old_matched[i] == 0u) && old_mod->types[i].mig_kind == ote->mig_kind) {
-            const char* k = vm_eff_fb_key(old_mod->types[i].mig_primary_key, old_mod->types[i].mig_fallback_key);
-            if (k != NULL && strcmp(k, ote->mig_fallback_key) == 0) {
-                ++old_fb_cnt;
-            }
-        }
-    }
-    if (old_fb_cnt != 1u) {
-        return UINT32_MAX;
-    }
-    uint32_t found = UINT32_MAX;
-    uint32_t new_fb_cnt = 0u;
-    for (uint32_t nti = 0u; nti < new_mod->type_count; ++nti) {
-        if (new_matched[nti] != 0u || new_mod->types[nti].mig_kind != ote->mig_kind) {
-            continue;
-        }
-        const char* k = vm_eff_fb_key(new_mod->types[nti].mig_primary_key, new_mod->types[nti].mig_fallback_key);
-        if (k != NULL && strcmp(k, ote->mig_fallback_key) == 0) {
-            found = nti;
-            ++new_fb_cnt;
-        }
-    }
-    if (new_fb_cnt == 1u) {
-        *out_via_fallback = 1;
-        return found;
-    }
-    return UINT32_MAX;
-}
-
-static uint32_t vm_match_global_entry(const YkVmModule* old_mod, uint32_t old_gi, const uint8_t* old_matched, const YkVmModule* new_mod, const uint8_t* new_matched) {
-    const YkVmGlobalDesc* og = &old_mod->global_descs[old_gi];
-    if (og->mig_primary_key == NULL || og->mig_primary_key[0] == '\0') {
-        return UINT32_MAX;
-    }
-    for (uint32_t ngi = 0u; ngi < new_mod->global_count; ++ngi) {
-        if (new_matched[ngi] != 0u) {
-            continue;
-        }
-        const YkVmGlobalDesc* ng = &new_mod->global_descs[ngi];
-        if (ng->mig_primary_key != NULL && strcmp(og->mig_primary_key, ng->mig_primary_key) == 0) {
-            return ngi;
-        }
-    }
-    if (og->mig_fallback_key == NULL || og->mig_fallback_key[0] == '\0') {
-        return UINT32_MAX;
-    }
-    uint32_t old_cnt = 0u;
-    for (uint32_t i = 0u; i < old_mod->global_count; ++i) {
-        if (i == old_gi || old_matched[i] == 0u) {
-            const char* k = vm_eff_fb_key(old_mod->global_descs[i].mig_primary_key, old_mod->global_descs[i].mig_fallback_key);
-            if (k != NULL && strcmp(k, og->mig_fallback_key) == 0) {
-                ++old_cnt;
-            }
-        }
-    }
-    if (old_cnt != 1u) {
-        return UINT32_MAX;
-    }
-    uint32_t found = UINT32_MAX;
-    uint32_t new_cnt = 0u;
-    for (uint32_t ngi = 0u; ngi < new_mod->global_count; ++ngi) {
-        if (new_matched[ngi] != 0u) {
-            continue;
-        }
-        const char* k = vm_eff_fb_key(new_mod->global_descs[ngi].mig_primary_key, new_mod->global_descs[ngi].mig_fallback_key);
-        if (k != NULL && strcmp(k, og->mig_fallback_key) == 0) {
-            found = ngi;
-            ++new_cnt;
-        }
-    }
-    return (new_cnt == 1u) ? found : UINT32_MAX;
-}
-
-static uint32_t vm_match_singleton_entry(const YkVmModule* old_mod, uint32_t old_si, const uint8_t* old_matched, const YkVmModule* new_mod, const uint8_t* new_matched) {
-    const YkVmSingleton* os = &old_mod->singletons[old_si];
-    if (os->mig_primary_key == NULL || os->mig_primary_key[0] == '\0') {
-        return UINT32_MAX;
-    }
-    for (uint32_t nsi = 0u; nsi < new_mod->singleton_count; ++nsi) {
-        if (new_matched[nsi] != 0u) {
-            continue;
-        }
-        const YkVmSingleton* ns = &new_mod->singletons[nsi];
-        if (ns->mig_primary_key != NULL && strcmp(os->mig_primary_key, ns->mig_primary_key) == 0) {
-            return nsi;
-        }
-    }
-    if (os->mig_fallback_key == NULL || os->mig_fallback_key[0] == '\0') {
-        return UINT32_MAX;
-    }
-    uint32_t old_cnt = 0u;
-    for (uint32_t i = 0u; i < old_mod->singleton_count; ++i) {
-        if (i == old_si || old_matched[i] == 0u) {
-            const char* k = vm_eff_fb_key(old_mod->singletons[i].mig_primary_key, old_mod->singletons[i].mig_fallback_key);
-            if (k != NULL && strcmp(k, os->mig_fallback_key) == 0) {
-                ++old_cnt;
-            }
-        }
-    }
-    if (old_cnt != 1u) {
-        return UINT32_MAX;
-    }
-    uint32_t found = UINT32_MAX;
-    uint32_t new_cnt = 0u;
-    for (uint32_t nsi = 0u; nsi < new_mod->singleton_count; ++nsi) {
-        if (new_matched[nsi] != 0u) {
-            continue;
-        }
-        const char* k = vm_eff_fb_key(new_mod->singletons[nsi].mig_primary_key, new_mod->singletons[nsi].mig_fallback_key);
-        if (k != NULL && strcmp(k, os->mig_fallback_key) == 0) {
-            found = nsi;
-            ++new_cnt;
-        }
-    }
-    return (new_cnt == 1u) ? found : UINT32_MAX;
-}
-
-static uint32_t vm_match_func_entry(const YkVmModule* old_mod, uint32_t old_fi, const YkVmModule* new_mod) {
-    const YkVmFunction* ofn = &old_mod->funcs[old_fi];
-    if (ofn->mig_primary_key == NULL || ofn->mig_primary_key[0] == '\0') {
-        return UINT32_MAX;
-    }
-    for (uint32_t nfi = 0u; nfi < new_mod->func_count; ++nfi) {
-        if ((int32_t)nfi == new_mod->init_func_index) {
-            continue;
-        }
-        const YkVmFunction* nfn = &new_mod->funcs[nfi];
-        if (nfn->mig_closure_kind == ofn->mig_closure_kind && nfn->mig_primary_key != NULL && strcmp(ofn->mig_primary_key, nfn->mig_primary_key) == 0) {
-            return nfi;
-        }
-    }
-    if (ofn->mig_fallback_key == NULL || ofn->mig_fallback_key[0] == '\0') {
-        return UINT32_MAX;
-    }
-    uint32_t old_cnt = 0u;
-    for (uint32_t i = 0u; i < old_mod->func_count; ++i) {
-        if ((int32_t)i == old_mod->init_func_index || old_mod->funcs[i].mig_closure_kind != ofn->mig_closure_kind) {
-            continue;
-        }
-        const char* k = vm_eff_fb_key(old_mod->funcs[i].mig_primary_key, old_mod->funcs[i].mig_fallback_key);
-        if (k != NULL && strcmp(k, ofn->mig_fallback_key) == 0) {
-            ++old_cnt;
-        }
-    }
-    if (old_cnt != 1u) {
-        return UINT32_MAX;
-    }
-    uint32_t found = UINT32_MAX;
-    uint32_t new_cnt = 0u;
-    for (uint32_t nfi = 0u; nfi < new_mod->func_count; ++nfi) {
-        if ((int32_t)nfi == new_mod->init_func_index || new_mod->funcs[nfi].mig_closure_kind != ofn->mig_closure_kind) {
-            continue;
-        }
-        const char* k = vm_eff_fb_key(new_mod->funcs[nfi].mig_primary_key, new_mod->funcs[nfi].mig_fallback_key);
-        if (k != NULL && strcmp(k, ofn->mig_fallback_key) == 0) {
-            found = nfi;
-            ++new_cnt;
-        }
-    }
-    return (new_cnt == 1u) ? found : UINT32_MAX;
-}
-
-static YkVmLoadedModule* vm_alloc_loaded_module_shell(YkVmModule* mod, YkNativeFn* natives, void** externals) {
-    YkVmLoadedModule* lm = (YkVmLoadedModule*)calloc(1u, sizeof(YkVmLoadedModule));
-    if (lm == NULL) {
-        return NULL;
-    }
-    lm->module = mod;
-    lm->natives = natives;
-    lm->externals = externals;
-
-    if (mod->global_count > 0u) {
-        lm->globals = (YkVmValue*)calloc(mod->global_count, sizeof(YkVmValue));
-        lm->global_states = (uint8_t*)calloc(mod->global_count, sizeof(uint8_t));
-        if (lm->globals == NULL || lm->global_states == NULL) {
-            lm->module = NULL;
-            lm->natives = NULL;
-            lm->externals = NULL;
-            vm_free_loaded_module(lm);
-            return NULL;
-        }
-    }
-    if (mod->global_agg_size > 0u) {
-        size_t ga = (mod->global_agg_align > 16u) ? mod->global_agg_align : 16u;
-        if (ga <= 16u) {
-            lm->global_agg_alloc = (uint8_t*)calloc(1u, mod->global_agg_size);
-            lm->global_agg_mem = lm->global_agg_alloc;
-        } else if (mod->global_agg_size <= (SIZE_MAX - (ga - 1u))) {
-            lm->global_agg_alloc = (uint8_t*)calloc(1u, mod->global_agg_size + (ga - 1u));
-            if (lm->global_agg_alloc != NULL) {
-                lm->global_agg_mem = (uint8_t*)(((uintptr_t)lm->global_agg_alloc + (uintptr_t)(ga - 1u)) & ~(uintptr_t)(ga - 1u));
-            }
-        }
-        if (lm->global_agg_alloc == NULL) {
-            lm->module = NULL;
-            lm->natives = NULL;
-            lm->externals = NULL;
-            vm_free_loaded_module(lm);
-            return NULL;
-        }
-    }
-    if (mod->const_count > 0u) {
-        lm->const_strings = (YkString**)calloc(mod->const_count, sizeof(YkString*));
-        if (lm->const_strings == NULL) {
-            lm->module = NULL;
-            lm->natives = NULL;
-            lm->externals = NULL;
-            vm_free_loaded_module(lm);
-            return NULL;
-        }
-    }
-    if (mod->singleton_count > 0u) {
-        lm->singletons = (YkSingletonSlot*)calloc(mod->singleton_count, sizeof(YkSingletonSlot));
-        if (lm->singletons == NULL) {
-            lm->module = NULL;
-            lm->natives = NULL;
-            lm->externals = NULL;
-            vm_free_loaded_module(lm);
-            return NULL;
-        }
-        for (uint32_t si = 0u; si < mod->singleton_count; ++si) {
-            lm->singletons[si].name = mod->singletons[si].name;
-            lm->singletons[si].state = YK_SINGLETON_UNINIT;
-        }
-    }
-    if (mod->func_count > 0u) {
-        lm->closure_targets = (YkVmTrampolineTarget*)calloc(mod->func_count, sizeof(YkVmTrampolineTarget));
-        if (lm->closure_targets == NULL) {
-            lm->module = NULL;
-            lm->natives = NULL;
-            lm->externals = NULL;
-            vm_free_loaded_module(lm);
-            return NULL;
-        }
-        for (uint32_t fi = 0u; fi < mod->func_count; ++fi) {
-            lm->closure_targets[fi].lm = lm;
-            lm->closure_targets[fi].func_idx = fi;
-            lm->closure_targets[fi].prepend_env = 1u;
-        }
-    }
-    for (uint32_t ti = 0u; ti < mod->type_count; ++ti) {
-        mod->types[ti].desc.vm_module = lm;
-    }
-    return lm;
-}
-
-static YkStatus vm_verify_and_build_vm_imports(YkSpace* space, const YkVmModule* mod, int importer_is_patched, const YkHotSwapOverlayOps* overlay, const YkProvenBodyTransition* transitions, size_t transition_count,
-                                               YkVmBoundImport** out_imports) {
-    *out_imports = NULL;
-    if (mod->dep_count > 0u && mod->dep_names != NULL) {
-        for (uint32_t di = 0u; di < mod->dep_count; ++di) {
-            if (!ykrt_space_has_module(space, mod->dep_names[di])) {
-                char msg[256];
-                snprintf(msg, sizeof(msg), "missing dependency module '%s' required by '%s'", mod->dep_names[di], mod->name);
-                ykrt_space_set_error(space, msg);
-                return YK_ERR_NOT_FOUND;
-            }
-        }
-    }
-    for (uint32_t ci = 0u; ci < mod->import_type_contract_count; ++ci) {
-        const YkVmContractEntry* c = &mod->import_type_contracts[ci];
-        YkStatus cst = ykrt_space_verify_type_contract_overlay(space, mod->name, c->module_name, c->key, c->hash, overlay);
-        if (cst != YK_OK) {
-            return cst;
-        }
-    }
-    for (uint32_t bi = 0u; bi < mod->import_body_contract_count; ++bi) {
-        const YkVmContractEntry* c = &mod->import_body_contracts[bi];
-        YkStatus bst = ykrt_space_verify_body_contract_overlay(space, mod->name, importer_is_patched, c->module_name, c->key, c->hash, overlay, transitions, transition_count);
-        if (bst != YK_OK) {
-            return bst;
-        }
-    }
-    if (mod->import_func_count == 0u) {
-        return YK_OK;
-    }
-    YkVmBoundImport* imports = (YkVmBoundImport*)calloc(mod->import_func_count, sizeof(YkVmBoundImport));
-    if (imports == NULL) {
-        ykrt_space_set_error(space, "out of memory allocating VM import table");
-        return YK_ERR_OOM;
-    }
-    for (uint32_t ii = 0u; ii < mod->import_func_count; ++ii) {
-        const YkVmImportFunc* imp = &mod->import_funcs[ii];
-        int is_aot = 0;
-        YkAotFuncFn aot_frame = NULL;
-        void* aot_native = NULL;
-        void* vm_mod = NULL;
-        uint32_t vm_fidx = 0u;
-        YkStatus ist = ykrt_space_resolve_import_func_overlay(space, mod->name, imp->module_name, imp->symbol_key, imp->sig_hash, overlay, &is_aot, &aot_frame, &aot_native, &vm_mod, &vm_fidx);
-        if (ist != YK_OK) {
-            free(imports);
-            return ist;
-        }
-        imports[ii].is_aot = (uint8_t)(is_aot != 0 ? 1u : 0u);
-        imports[ii].aot_frame_entry = aot_frame;
-        imports[ii].vm_mod = (YkVmLoadedModule*)vm_mod;
-        imports[ii].vm_func_idx = vm_fidx;
-    }
-    *out_imports = imports;
-    return YK_OK;
-}
-
-static int vm_ensure_retired_spare_cap(YkVmSpaceState* st, size_t extra_needed) {
-    if (extra_needed > (size_t)UINT32_MAX || (size_t)st->retired_count > ((size_t)UINT32_MAX - extra_needed)) {
-        return 0;
-    }
-    uint32_t need = st->retired_count + (uint32_t)extra_needed;
-    if (need <= st->retired_cap) {
-        return 1;
-    }
-    uint32_t new_cap = (st->retired_cap == 0u) ? 4u : st->retired_cap;
-    while (new_cap < need) {
-        if (new_cap > (UINT32_MAX / 2u)) {
-            new_cap = need;
-            break;
-        }
-        new_cap *= 2u;
-    }
-    YkVmLoadedModule** grown = (YkVmLoadedModule**)calloc(new_cap, sizeof(YkVmLoadedModule*));
-    if (grown == NULL) {
-        return 0;
-    }
-    if (st->retired_modules != NULL && st->retired_count > 0u) {
-        memcpy(grown, st->retired_modules, sizeof(YkVmLoadedModule*) * (size_t)st->retired_count);
-    }
-    free(st->retired_modules);
-    st->retired_modules = grown;
-    st->retired_cap = new_cap;
-    return 1;
-}
-
-static void* vm_hot_swap_migrate_closure_cb(void* ctx_ptr, void* old_vm_ctx) {
-    const YkVmHotSwapBatchCtx* batch = (const YkVmHotSwapBatchCtx*)ctx_ptr;
-    const YkVmTrampolineTarget* tgt = (const YkVmTrampolineTarget*)old_vm_ctx;
-    if (batch == NULL || tgt == NULL || tgt->lm == NULL) {
-        return NULL;
-    }
-    for (size_t p = 0u; p < batch->count; ++p) {
-        const YkVmHotSwapPatchItem* item = &batch->items[p];
-        if (tgt->lm == item->old_lm && item->old_lm->module != NULL && tgt->func_idx < item->old_lm->module->func_count) {
-            uint32_t new_fi = item->closure_func_map[tgt->func_idx];
-            if (new_fi != UINT32_MAX && new_fi < item->new_mod->func_count) {
-                return (void*)&item->new_lm->closure_targets[new_fi];
-            }
-            return NULL;
-        }
-    }
-    return NULL;
-}
-
-static YkStatus vm_hot_swap_run_init_stages_cb(YkSpace* space, void* ctx_ptr) {
-    YkVmHotSwapBatchCtx* batch = (YkVmHotSwapBatchCtx*)ctx_ptr;
-    for (size_t oi = 0u; oi < batch->count; ++oi) {
-        YkVmHotSwapPatchItem* item = &batch->items[batch->exec_order[oi]];
-        YkVmLoadedModule* lm = item->new_lm;
-        const YkVmModule* mod = item->new_mod;
-        for (uint32_t ci = 0u; ci < mod->const_count; ++ci) {
-            if (mod->consts[ci].kind == 1u) {
-                lm->const_strings[ci] = yk_string_new(space, mod->consts[ci].str_val, mod->consts[ci].str_len);
-            }
-        }
-    }
-    for (size_t oi = 0u; oi < batch->count; ++oi) {
-        YkVmHotSwapPatchItem* item = &batch->items[batch->exec_order[oi]];
-        YkVmLoadedModule* lm = item->new_lm;
-        const YkVmModule* mod = item->new_mod;
-
-        /* 阶段 ②：仅物化新增的 @Native val 槽位（既有 READY 槽位保持原值不重跑） */
-        for (uint32_t gi = 0u; gi < mod->global_count; ++gi) {
-            if (mod->global_descs == NULL || mod->global_descs[gi].is_native_val == 0u || lm->global_states[gi] == (uint8_t)YK_GLOBAL_READY) {
-                continue;
-            }
-            const YkTypeDesc* gtd = &mod->types[mod->global_type_indices[gi]].desc;
-            uint8_t g_is_ref = (uint8_t)(is_ref_kind(gtd->kind) ? 1u : 0u);
-            int g_is_agg = is_agg_kind(gtd->kind);
-            uint32_t g_size = g_is_ref ? (uint32_t)sizeof(void*) : (gtd->size > 0u ? gtd->size : 1u);
-            uint64_t g_ref_tid = g_is_ref ? vm_expected_ref_type_id(gtd) : 0ULL;
-            lm->global_states[gi] = (uint8_t)YK_GLOBAL_INITIALIZING;
-            if (g_is_agg) {
-                YkStatus mst = ykrt_space_materialize_native_val(space, mod->name, mod->global_descs[gi].native_name, mod->global_descs[gi].type_sig, g_size, 0u, mod->global_descs[gi].allows_null, 0ULL,
-                                                                 lm->global_agg_mem + mod->global_agg_offsets[gi]);
-                if (mst != YK_OK) {
-                    return mst;
-                }
-            } else {
-                _Alignas(16) uint8_t scalar_buf[16] = {0};
-                YkStatus mst = ykrt_space_materialize_native_val(space, mod->name, mod->global_descs[gi].native_name, mod->global_descs[gi].type_sig, g_size, g_is_ref, mod->global_descs[gi].allows_null, g_ref_tid, scalar_buf);
-                if (mst != YK_OK) {
-                    return mst;
-                }
-                if (g_is_ref) {
-                    memcpy(&lm->globals[gi].ptr, scalar_buf, sizeof(void*));
-                } else {
-                    lm->globals[gi] = read_mem_val(scalar_buf, subtype_from_type_kind(gtd->kind));
-                }
-            }
-            lm->global_states[gi] = (uint8_t)YK_GLOBAL_READY;
-        }
-
-        /* 阶段 ③：执行 <init>（内部经 YK_OP_GLOBAL_IS_READY 跳过所有已迁移的 READY 顶层变量，仅执行新增普通顶层变量初值） */
-        if (mod->init_func_index >= 0) {
-            YkStatus init_st = invoke_vm_entry(space, batch->st, lm, (uint32_t)mod->init_func_index, NULL, NULL, NULL);
-            if (init_st != YK_OK) {
-                return init_st;
-            }
-        }
-    }
-    return YK_OK;
-}
-
-static void vm_hs_free_batch_precommit(YkSpace* space, YkVmHotSwapBatchCtx* batch) {
-    ykrt_space_set_hot_swap_overlay(space, NULL);
-    ykrt_space_discard_proven_body_overrides(space);
-    if (batch->items != NULL) {
-        for (size_t p = 0u; p < batch->count; ++p) {
-            YkVmHotSwapPatchItem* it = &batch->items[p];
-            if (it->new_lm != NULL) {
-                vm_free_loaded_module(it->new_lm);
-                it->new_lm = NULL;
-                it->new_mod = NULL;
-            } else if (it->new_mod != NULL) {
-                ykvm_free_module(it->new_mod);
-                it->new_mod = NULL;
-            }
-            free(it->anon_compat);
-            free(it->closure_func_map);
-            free(it->global_forward);
-            free(it->new_global_from_old);
-            free(it->singleton_forward);
-            free(it->new_singleton_from_old);
-            free(it->func_forward);
-        }
-        free(batch->items);
-    }
-    if (batch->unpatched_imports != NULL && batch->st != NULL) {
-        for (uint32_t m = 0u; m < batch->st->module_count; ++m) {
-            free(batch->unpatched_imports[m]);
-        }
-    }
-    free(batch->unpatched_imports);
-    free(batch->slot_is_patched);
-    free(batch->exec_order);
-    free(batch->td_pairs);
-}
-
-static YkStatus vm_hot_replace_modules(YkSpace* space, void* vm_state, const YkBytecodePatch* patches, size_t patch_count, const YkProvenBodyTransition* transitions, size_t transition_count) {
-    YkVmSpaceState* st = (YkVmSpaceState*)vm_state;
-    if (st != NULL && (st->frame_depth > 0u || st->exec_frame_top != NULL || st->pending_old_count > 0u)) {
-        ykrt_space_set_error(space, "hot-replace requires a quiescent VM state with zero active frames");
-        return YK_ERR_DENIED;
-    }
-
-    YkVmHotSwapBatchCtx batch;
-    memset(&batch, 0, sizeof(batch));
-    batch.space = space;
-    batch.st = st;
-    batch.count = patch_count;
-    batch.items = (YkVmHotSwapPatchItem*)calloc(patch_count, sizeof(YkVmHotSwapPatchItem));
-    batch.exec_order = (uint32_t*)calloc(patch_count, sizeof(uint32_t));
-    if (batch.items == NULL || batch.exec_order == NULL) {
-        vm_hs_free_batch_precommit(space, &batch);
-        ykrt_space_set_error(space, "out of memory allocating hot-replace batch context");
-        return YK_ERR_OOM;
-    }
-
-    /* 1. 解析并完备结构校验全部新 .ykb 补丁，确认目标均为已加载 VM 字节码模块且无重复 */
-    for (size_t p = 0u; p < patch_count; ++p) {
-        char err_buf[256] = {0};
-        YkVmModule* mod = ykvm_load_module(patches[p].data, patches[p].size, err_buf, sizeof(err_buf));
-        if (mod == NULL) {
-            ykrt_space_set_error(space, err_buf);
-            vm_hs_free_batch_precommit(space, &batch);
-            return YK_ERR_BAD_BYTECODE;
-        }
-        batch.items[p].new_mod = mod;
-        if (mod->has_hotswap_meta == 0u) {
-            char msg[256];
-            snprintf(msg, sizeof(msg), "bytecode patch for module '%s' lacks v1.4 hot-replace migration metadata", mod->name);
-            ykrt_space_set_error(space, msg);
-            vm_hs_free_batch_precommit(space, &batch);
-            return YK_ERR_BAD_BYTECODE;
-        }
-        for (size_t prev = 0u; prev < p; ++prev) {
-            if (strcmp(batch.items[prev].new_mod->name, mod->name) == 0) {
-                char msg[256];
-                snprintf(msg, sizeof(msg), "duplicate module '%s' in hot-replace patch batch", mod->name);
-                ykrt_space_set_error(space, msg);
-                vm_hs_free_batch_precommit(space, &batch);
-                return YK_ERR_INVALID_ARG;
-            }
-        }
-        if (ykrt_space_has_aot_module(space, mod->name)) {
-            char msg[256];
-            snprintf(msg, sizeof(msg), "cannot hot-replace AOT module '%s'", mod->name);
-            ykrt_space_set_error(space, msg);
-            vm_hs_free_batch_precommit(space, &batch);
-            return YK_ERR_DENIED;
-        }
-        YkVmLoadedModule* old_lm = NULL;
-        uint32_t found_slot = UINT32_MAX;
-        if (st != NULL) {
-            for (uint32_t mi = 0u; mi < st->module_count; ++mi) {
-                if (st->modules[mi] != NULL && st->modules[mi]->failed == 0u && st->modules[mi]->module != NULL && strcmp(st->modules[mi]->module->name, mod->name) == 0) {
-                    old_lm = st->modules[mi];
-                    found_slot = mi;
-                    break;
-                }
-            }
-        }
-        if (old_lm == NULL) {
-            char msg[256];
-            snprintf(msg, sizeof(msg), "module '%s' is not loaded in space", mod->name);
-            ykrt_space_set_error(space, msg);
-            vm_hs_free_batch_precommit(space, &batch);
-            return YK_ERR_NOT_FOUND;
-        }
-        if (mod->external_count > 0u && !ykrt_space_external_enabled(space)) {
-            char msg[256];
-            snprintf(msg, sizeof(msg), "module '%s' requires @External which is disabled in this space", mod->name);
-            ykrt_space_set_error(space, msg);
-            vm_hs_free_batch_precommit(space, &batch);
-            return YK_ERR_DENIED;
-        }
-        batch.items[p].old_lm = old_lm;
-        batch.items[p].slot_idx = found_slot;
-        batch.exec_order[p] = (uint32_t)p;
-    }
-
-    /* 按空间既有模块拓扑装载槽位升序排列初始化顺序，使批次对传入数组次序无关 */
-    for (size_t i = 0u; i < patch_count; ++i) {
-        for (size_t j = i + 1u; j < patch_count; ++j) {
-            if (batch.items[batch.exec_order[j]].slot_idx < batch.items[batch.exec_order[i]].slot_idx) {
-                uint32_t tmp = batch.exec_order[i];
-                batch.exec_order[i] = batch.exec_order[j];
-                batch.exec_order[j] = tmp;
-            }
-        }
-    }
-
-    batch.slot_is_patched = (uint8_t*)calloc(st->module_count > 0u ? st->module_count : 1u, sizeof(uint8_t));
-    batch.unpatched_imports = (YkVmBoundImport**)calloc(st->module_count > 0u ? st->module_count : 1u, sizeof(YkVmBoundImport*));
-    if (batch.slot_is_patched == NULL || batch.unpatched_imports == NULL) {
-        vm_hs_free_batch_precommit(space, &batch);
-        ykrt_space_set_error(space, "out of memory allocating hot-replace import buffers");
-        return YK_ERR_OOM;
-    }
-    for (size_t p = 0u; p < patch_count; ++p) {
-        batch.slot_is_patched[batch.items[p].slot_idx] = 1u;
-    }
-
-    YkHotSwapOverlayOps overlay;
-    overlay.ctx = &batch;
-    overlay.has_patched_module = vm_hs_overlay_has_patched_module;
-    overlay.find_export_func = vm_hs_overlay_find_export_func;
-    overlay.find_type_contract = vm_hs_overlay_find_type_contract;
-    overlay.find_body_contract = vm_hs_overlay_find_body_contract;
-    overlay.find_host_type_contract = vm_hs_overlay_find_host_type_contract;
-    ykrt_space_set_hot_swap_overlay(space, &overlay);
-
-    /* 2. 校验宿主类型契约、@Native fun / @Native val 绑定、@External 符号，并预先创建新模块运行壳 */
-    for (size_t p = 0u; p < patch_count; ++p) {
-        YkVmHotSwapPatchItem* item = &batch.items[p];
-        YkVmModule* mod = item->new_mod;
-
-        YkNativeFn* natives = NULL;
-        if (mod->native_count > 0u) {
-            natives = (YkNativeFn*)calloc(mod->native_count, sizeof(YkNativeFn));
-            if (natives == NULL) {
-                vm_hs_free_batch_precommit(space, &batch);
-                ykrt_space_set_error(space, "out of memory allocating native table");
-                return YK_ERR_OOM;
-            }
-        }
-        YkStatus hst = ykrt_space_validate_and_bind_host_contracts(space, mod->name, mod->host_type_count, mod->host_types, mod->native_count, mod->natives, natives);
-        if (hst != YK_OK) {
-            free(natives);
-            vm_hs_free_batch_precommit(space, &batch);
-            return hst;
-        }
-
-        for (uint32_t gi = 0u; gi < mod->global_count; ++gi) {
-            if (mod->global_descs != NULL && mod->global_descs[gi].is_native_val != 0u) {
-                const YkTypeDesc* gtd = &mod->types[mod->global_type_indices[gi]].desc;
-                uint8_t g_is_ref = (uint8_t)(is_ref_kind(gtd->kind) ? 1u : 0u);
-                uint32_t g_size = g_is_ref ? (uint32_t)sizeof(void*) : (gtd->size > 0u ? gtd->size : 1u);
-                uint64_t g_ref_tid = g_is_ref ? vm_expected_ref_type_id(gtd) : 0ULL;
-                YkStatus vst = ykrt_space_validate_native_val_slot(space, mod->name, mod->global_descs[gi].native_name, mod->global_descs[gi].type_sig, g_size, g_is_ref, mod->global_descs[gi].allows_null, g_ref_tid, mod->host_type_count,
-                                                                   mod->host_types);
-                if (vst != YK_OK) {
-                    free(natives);
-                    vm_hs_free_batch_precommit(space, &batch);
-                    return vst;
-                }
-            }
-        }
-
-        void** externals = NULL;
-        if (mod->external_count > 0u) {
-            externals = (void**)calloc(mod->external_count, sizeof(void*));
-            if (externals == NULL) {
-                free(natives);
-                vm_hs_free_batch_precommit(space, &batch);
-                ykrt_space_set_error(space, "out of memory allocating external table");
-                return YK_ERR_OOM;
-            }
-            for (uint32_t ei = 0u; ei < mod->external_count; ++ei) {
-                YkStatus est = ykrt_space_resolve_external(space, mod->externals[ei].dll_name, mod->externals[ei].symbol_name, &externals[ei]);
-                if (est != YK_OK) {
-                    free(externals);
-                    free(natives);
-                    vm_hs_free_batch_precommit(space, &batch);
-                    return est;
-                }
-            }
-        }
-
-        item->new_lm = vm_alloc_loaded_module_shell(mod, natives, externals);
-        if (item->new_lm == NULL) {
-            free(externals);
-            free(natives);
-            vm_hs_free_batch_precommit(space, &batch);
-            ykrt_space_set_error(space, "out of memory allocating loaded module state");
-            return YK_ERR_OOM;
-        }
-    }
-
-    /* 3. 逐模块校验类型物理布局、接口槽位与分派描述符兼容性、顶层变量兼容性，并构建描述符与闭包迁移映射 */
-    for (size_t p = 0u; p < patch_count; ++p) {
-        YkVmHotSwapPatchItem* item = &batch.items[p];
-        const YkVmModule* old_mod = item->old_lm->module;
-        const YkVmModule* new_mod = item->new_mod;
-
-        uint8_t* old_t_matched = (uint8_t*)calloc(old_mod->type_count > 0u ? old_mod->type_count : 1u, sizeof(uint8_t));
-        uint8_t* new_t_matched = (uint8_t*)calloc(new_mod->type_count > 0u ? new_mod->type_count : 1u, sizeof(uint8_t));
-        item->anon_compat = (uint8_t*)calloc(old_mod->type_count > 0u ? old_mod->type_count : 1u, sizeof(uint8_t));
-        item->closure_func_map = (uint32_t*)calloc(old_mod->func_count > 0u ? old_mod->func_count : 1u, sizeof(uint32_t));
-        item->func_forward = (uint32_t*)calloc(old_mod->func_count > 0u ? old_mod->func_count : 1u, sizeof(uint32_t));
-        item->global_forward = (uint32_t*)calloc(old_mod->global_count > 0u ? old_mod->global_count : 1u, sizeof(uint32_t));
-        item->new_global_from_old = (uint32_t*)calloc(new_mod->global_count > 0u ? new_mod->global_count : 1u, sizeof(uint32_t));
-        item->singleton_forward = (uint32_t*)calloc(old_mod->singleton_count > 0u ? old_mod->singleton_count : 1u, sizeof(uint32_t));
-        item->new_singleton_from_old = (uint32_t*)calloc(new_mod->singleton_count > 0u ? new_mod->singleton_count : 1u, sizeof(uint32_t));
-
-        if (old_t_matched == NULL || new_t_matched == NULL || item->anon_compat == NULL || item->closure_func_map == NULL || item->func_forward == NULL || item->global_forward == NULL || item->new_global_from_old == NULL ||
-            item->singleton_forward == NULL || item->new_singleton_from_old == NULL) {
-            free(old_t_matched);
-            free(new_t_matched);
-            vm_hs_free_batch_precommit(space, &batch);
-            ykrt_space_set_error(space, "out of memory allocating migration tables");
-            return YK_ERR_OOM;
-        }
-
-        for (uint32_t fi = 0u; fi < old_mod->func_count; ++fi) {
-            item->closure_func_map[fi] = UINT32_MAX;
-            item->func_forward[fi] = UINT32_MAX;
-        }
-        for (uint32_t gi = 0u; gi < old_mod->global_count; ++gi) {
-            item->global_forward[gi] = UINT32_MAX;
-        }
-        for (uint32_t gi = 0u; gi < new_mod->global_count; ++gi) {
-            item->new_global_from_old[gi] = UINT32_MAX;
-        }
-        for (uint32_t si = 0u; si < old_mod->singleton_count; ++si) {
-            item->singleton_forward[si] = UINT32_MAX;
-        }
-        for (uint32_t si = 0u; si < new_mod->singleton_count; ++si) {
-            item->new_singleton_from_old[si] = UINT32_MAX;
-        }
-
-        /* 3a. 先做精确 primary_key 第一遍类型配对，再做唯一 fallback_key 第二遍配对 */
-        uint32_t* type_partner = (uint32_t*)calloc(old_mod->type_count > 0u ? old_mod->type_count : 1u, sizeof(uint32_t));
-        uint8_t* type_via_fb = (uint8_t*)calloc(old_mod->type_count > 0u ? old_mod->type_count : 1u, sizeof(uint8_t));
-        if (type_partner == NULL || type_via_fb == NULL) {
-            free(type_partner);
-            free(type_via_fb);
-            free(old_t_matched);
-            free(new_t_matched);
-            vm_hs_free_batch_precommit(space, &batch);
-            ykrt_space_set_error(space, "out of memory allocating type partner table");
-            return YK_ERR_OOM;
-        }
-        for (uint32_t oti = 0u; oti < old_mod->type_count; ++oti) {
-            type_partner[oti] = UINT32_MAX;
-            const YkVmTypeEntry* ote = &old_mod->types[oti];
-            if (ote->mig_kind == (uint8_t)YK_YKB_TMIG_CLOSURE_ENV || ote->mig_primary_key == NULL || ote->mig_primary_key[0] == '\0') {
-                continue;
-            }
-            for (uint32_t nti = 0u; nti < new_mod->type_count; ++nti) {
-                if (new_t_matched[nti] != 0u) {
-                    continue;
-                }
-                const YkVmTypeEntry* nte = &new_mod->types[nti];
-                if (nte->mig_kind == ote->mig_kind && nte->mig_primary_key != NULL && strcmp(ote->mig_primary_key, nte->mig_primary_key) == 0) {
-                    type_partner[oti] = nti;
-                    old_t_matched[oti] = 1u;
-                    new_t_matched[nti] = 1u;
-                    break;
-                }
-            }
-        }
-        for (uint32_t oti = 0u; oti < old_mod->type_count; ++oti) {
-            if (old_t_matched[oti] != 0u || old_mod->types[oti].mig_kind == (uint8_t)YK_YKB_TMIG_CLOSURE_ENV) {
-                continue;
-            }
-            int via_fb = 0;
-            uint32_t nti = vm_match_type_entry(old_mod, oti, old_t_matched, new_mod, new_t_matched, &via_fb);
-            if (nti != UINT32_MAX) {
-                type_partner[oti] = nti;
-                type_via_fb[oti] = (uint8_t)(via_fb ? 1u : 0u);
-                old_t_matched[oti] = 1u;
-                new_t_matched[nti] = 1u;
-            }
-        }
-
-        for (uint32_t oti = 0u; oti < old_mod->type_count; ++oti) {
-            const YkVmTypeEntry* ote = &old_mod->types[oti];
-            uint32_t nti = type_partner[oti];
-            uint8_t mk = ote->mig_kind;
-
-            if (mk == (uint8_t)YK_YKB_TMIG_NOMINAL || mk == (uint8_t)YK_YKB_TMIG_LOCAL_NOMINAL) {
-                if (nti != UINT32_MAX) {
-                    const YkVmTypeEntry* nte = &new_mod->types[nti];
-                    int allow_tid_shift = (mk == (uint8_t)YK_YKB_TMIG_LOCAL_NOMINAL || type_via_fb[oti] != 0u);
-                    if (ote->desc.kind == YK_TYPE_INTERFACE) {
-                        if (ote->mig_layout_hash != nte->mig_layout_hash || (!allow_tid_shift && ote->desc.type_id != nte->desc.type_id)) {
-                            char msg[256];
-                            snprintf(msg, sizeof(msg), "incompatible interface contract change on '%s' in module '%s'", ote->desc.name != NULL ? ote->desc.name : "<interface>", new_mod->name);
-                            ykrt_space_set_error(space, msg);
-                            free(type_partner);
-                            free(type_via_fb);
-                            free(old_t_matched);
-                            free(new_t_matched);
-                            vm_hs_free_batch_precommit(space, &batch);
-                            return YK_ERR_BAD_MODULE;
-                        }
-                    } else if (ote->desc.kind == YK_TYPE_CLASS) {
-                        if (!vm_class_dispatch_compatible(old_mod, ote, new_mod, nte, allow_tid_shift)) {
-                            char msg[256];
-                            snprintf(msg, sizeof(msg), "incompatible class layout or dispatch table change on '%s' in module '%s'", ote->desc.name != NULL ? ote->desc.name : "<class>", new_mod->name);
-                            ykrt_space_set_error(space, msg);
-                            free(type_partner);
-                            free(type_via_fb);
-                            free(old_t_matched);
-                            free(new_t_matched);
-                            vm_hs_free_batch_precommit(space, &batch);
-                            return YK_ERR_BAD_MODULE;
-                        }
-                        if (ote->desc.heap_size > 0u && !vm_hs_append_td_pair(&batch, &ote->desc, &nte->desc)) {
-                            free(type_partner);
-                            free(type_via_fb);
-                            free(old_t_matched);
-                            free(new_t_matched);
-                            vm_hs_free_batch_precommit(space, &batch);
-                            ykrt_space_set_error(space, "out of memory recording descriptor migration");
-                            return YK_ERR_OOM;
-                        }
-                    } else {
-                        if (!vm_type_descs_layout_compatible(ote, nte)) {
-                            char msg[256];
-                            snprintf(msg, sizeof(msg), "incompatible value type layout change on '%s' in module '%s'", ote->desc.name != NULL ? ote->desc.name : "<type>", new_mod->name);
-                            ykrt_space_set_error(space, msg);
-                            free(type_partner);
-                            free(type_via_fb);
-                            free(old_t_matched);
-                            free(new_t_matched);
-                            vm_hs_free_batch_precommit(space, &batch);
-                            return YK_ERR_BAD_MODULE;
-                        }
-                        if (!vm_hs_append_td_pair(&batch, &ote->desc, &nte->desc)) {
-                            free(type_partner);
-                            free(type_via_fb);
-                            free(old_t_matched);
-                            free(new_t_matched);
-                            vm_hs_free_batch_precommit(space, &batch);
-                            ykrt_space_set_error(space, "out of memory recording value descriptor migration");
-                            return YK_ERR_OOM;
-                        }
-                    }
-                } else if (vm_hs_type_key_belongs_to_patched(&batch, ote->mig_primary_key, old_mod->name)) {
-                    if (ote->desc.kind == YK_TYPE_INTERFACE) {
-                        if (ykrt_space_has_live_implementor_of_iface(space, ote->desc.type_id)) {
-                            char msg[256];
-                            snprintf(msg, sizeof(msg), "cannot delete interface '%s' in module '%s' while live implementing objects exist", ote->desc.name != NULL ? ote->desc.name : "<interface>", new_mod->name);
-                            ykrt_space_set_error(space, msg);
-                            free(type_partner);
-                            free(type_via_fb);
-                            free(old_t_matched);
-                            free(new_t_matched);
-                            vm_hs_free_batch_precommit(space, &batch);
-                            return YK_ERR_DENIED;
-                        }
-                    } else {
-                        if (ykrt_space_has_live_instances_of_desc(space, &ote->desc)) {
-                            char msg[256];
-                            snprintf(msg, sizeof(msg), "cannot delete type '%s' in module '%s' while live instances exist", ote->desc.name != NULL ? ote->desc.name : "<type>", new_mod->name);
-                            ykrt_space_set_error(space, msg);
-                            free(type_partner);
-                            free(type_via_fb);
-                            free(old_t_matched);
-                            free(new_t_matched);
-                            vm_hs_free_batch_precommit(space, &batch);
-                            return YK_ERR_DENIED;
-                        }
-                        if (ote->desc.kind == YK_TYPE_CLASS && ote->desc.heap_size > 0u && ote->desc.type_id != 0ULL) {
-                            for (uint32_t cand = 0u; cand < new_mod->type_count; ++cand) {
-                                const YkVmTypeEntry* cnte = &new_mod->types[cand];
-                                if ((cnte->mig_kind == (uint8_t)YK_YKB_TMIG_NOMINAL || cnte->mig_kind == (uint8_t)YK_YKB_TMIG_LOCAL_NOMINAL) && cnte->desc.kind == YK_TYPE_CLASS && cnte->desc.heap_size > 0u &&
-                                    cnte->desc.type_id == ote->desc.type_id) {
-                                    char msg[256];
-                                    snprintf(msg, sizeof(msg), "incompatible generic dispatch descriptor mapping change on '%s' in module '%s'", ote->desc.name != NULL ? ote->desc.name : "<class>", new_mod->name);
-                                    ykrt_space_set_error(space, msg);
-                                    free(type_partner);
-                                    free(type_via_fb);
-                                    free(old_t_matched);
-                                    free(new_t_matched);
-                                    vm_hs_free_batch_precommit(space, &batch);
-                                    return YK_ERR_BAD_MODULE;
-                                }
-                            }
-                        }
-                    }
-                }
-            } else if (mk == (uint8_t)YK_YKB_TMIG_ANON_OBJECT) {
-                if (nti != UINT32_MAX) {
-                    const YkVmTypeEntry* nte = &new_mod->types[nti];
-                    if (vm_class_dispatch_compatible(old_mod, ote, new_mod, nte, 1)) {
-                        item->anon_compat[oti] = 1u;
-                        if (ote->desc.heap_size > 0u && !vm_hs_append_td_pair(&batch, &ote->desc, &nte->desc)) {
-                            free(type_partner);
-                            free(type_via_fb);
-                            free(old_t_matched);
-                            free(new_t_matched);
-                            vm_hs_free_batch_precommit(space, &batch);
-                            ykrt_space_set_error(space, "out of memory recording anonymous object migration");
-                            return YK_ERR_OOM;
-                        }
-                    }
-                }
-            } else if (mk == (uint8_t)YK_YKB_TMIG_STRUCTURAL || mk == (uint8_t)YK_YKB_TMIG_VAR_BOX || mk == (uint8_t)YK_YKB_TMIG_SAM_WRAPPER) {
-                if (nti != UINT32_MAX) {
-                    const YkVmTypeEntry* nte = &new_mod->types[nti];
-                    int skip_null_cls_ptr = (ote->desc.kind == YK_TYPE_CLASS && ote->desc.heap_size == 0u);
-                    if (!skip_null_cls_ptr && vm_type_descs_layout_compatible(ote, nte)) {
-                        if (!vm_hs_append_td_pair(&batch, &ote->desc, &nte->desc)) {
-                            free(type_partner);
-                            free(type_via_fb);
-                            free(old_t_matched);
-                            free(new_t_matched);
-                            vm_hs_free_batch_precommit(space, &batch);
-                            ykrt_space_set_error(space, "out of memory recording auxiliary descriptor migration");
-                            return YK_ERR_OOM;
-                        }
-                    }
-                }
-            }
-        }
-
-        /* 核查新模块是否新增了与既有存活共享泛型实例同 type_id 的拆分特化描述符 */
-        for (uint32_t nti = 0u; nti < new_mod->type_count; ++nti) {
-            if (new_t_matched[nti] != 0u) {
-                continue;
-            }
-            const YkVmTypeEntry* nte = &new_mod->types[nti];
-            if (nte->mig_kind != (uint8_t)YK_YKB_TMIG_NOMINAL || nte->desc.kind != YK_TYPE_CLASS || nte->desc.heap_size == 0u || nte->desc.type_id == 0ULL) {
-                continue;
-            }
-            for (uint32_t oti = 0u; oti < old_mod->type_count; ++oti) {
-                const YkVmTypeEntry* ote = &old_mod->types[oti];
-                if (ote->mig_kind == (uint8_t)YK_YKB_TMIG_NOMINAL && ote->desc.kind == YK_TYPE_CLASS && ote->desc.heap_size > 0u && ote->desc.type_id == nte->desc.type_id && ykrt_space_has_live_instances_of_desc(space, &ote->desc)) {
-                    char msg[256];
-                    snprintf(msg, sizeof(msg), "incompatible generic dispatch descriptor split on '%s' while live shared instances exist in module '%s'", nte->desc.name != NULL ? nte->desc.name : "<class>", new_mod->name);
-                    ykrt_space_set_error(space, msg);
-                    free(type_partner);
-                    free(type_via_fb);
-                    free(old_t_matched);
-                    free(new_t_matched);
-                    vm_hs_free_batch_precommit(space, &batch);
-                    return YK_ERR_BAD_MODULE;
-                }
-            }
-        }
-
-        free(type_partner);
-        free(type_via_fb);
-        free(old_t_matched);
-        free(new_t_matched);
-
-        /* 3b. 构建闭包（Lambda 与函数引用适配器）及常规命名函数迁移映射 */
-        for (uint32_t ofi = 0u; ofi < old_mod->func_count; ++ofi) {
-            if ((int32_t)ofi == old_mod->init_func_index) {
-                continue;
-            }
-            const YkVmFunction* ofn = &old_mod->funcs[ofi];
-            if (ofn->mig_closure_kind == (uint8_t)YK_YKB_FN_LAMBDA || ofn->mig_closure_kind == (uint8_t)YK_YKB_FN_FREF_ADAPTER) {
-                uint32_t nfi = vm_match_func_entry(old_mod, ofi, new_mod);
-                if (nfi != UINT32_MAX) {
-                    const YkVmFunction* nfn = &new_mod->funcs[nfi];
-                    int env_match = ((ofn->mig_closure_env_type_idx == UINT32_MAX) == (nfn->mig_closure_env_type_idx == UINT32_MAX)) && (ofn->mig_closure_env_layout_hash == nfn->mig_closure_env_layout_hash);
-                    if (env_match && ofn->mig_closure_env_type_idx != UINT32_MAX) {
-                        env_match = vm_type_descs_layout_compatible(&old_mod->types[ofn->mig_closure_env_type_idx], &new_mod->types[nfn->mig_closure_env_type_idx]);
-                    }
-                    if (env_match && ofn->param_count == nfn->param_count && ofn->first_param_mut_ref == nfn->first_param_mut_ref && ofn->mig_call_sig_hash == nfn->mig_call_sig_hash) {
-                        item->closure_func_map[ofi] = nfi;
-                        if (ofn->mig_closure_env_type_idx != UINT32_MAX) {
-                            if (!vm_hs_append_td_pair(&batch, &old_mod->types[ofn->mig_closure_env_type_idx].desc, &new_mod->types[nfn->mig_closure_env_type_idx].desc)) {
-                                vm_hs_free_batch_precommit(space, &batch);
-                                ykrt_space_set_error(space, "out of memory recording closure environment migration");
-                                return YK_ERR_OOM;
-                            }
-                        }
-                    }
-                }
-            } else if (ofn->mig_closure_kind == (uint8_t)YK_YKB_FN_NORMAL) {
-                if (ofn->mig_primary_key != NULL && strncmp(ofn->mig_primary_key, "anon:", 5u) == 0) {
-                    int owner_ok = 0;
-                    for (uint32_t oti = 0u; oti < old_mod->type_count; ++oti) {
-                        const YkVmTypeEntry* ote = &old_mod->types[oti];
-                        if (ote->mig_kind == (uint8_t)YK_YKB_TMIG_ANON_OBJECT && item->anon_compat[oti] != 0u && ote->mig_primary_key != NULL) {
-                            size_t klen = strlen(ote->mig_primary_key);
-                            if (strncmp(ofn->mig_primary_key, ote->mig_primary_key, klen) == 0 && ofn->mig_primary_key[klen] == ':' && ofn->mig_primary_key[klen + 1u] == ':') {
-                                owner_ok = 1;
-                                break;
-                            }
-                        }
-                    }
-                    if (!owner_ok) {
-                        continue;
-                    }
-                }
-                uint32_t nfi = vm_match_func_entry(old_mod, ofi, new_mod);
-                if (nfi != UINT32_MAX) {
-                    const YkVmFunction* nfn = &new_mod->funcs[nfi];
-                    if (ofn->param_count == nfn->param_count && ofn->first_param_mut_ref == nfn->first_param_mut_ref && ofn->mig_call_sig_hash == nfn->mig_call_sig_hash) {
-                        item->func_forward[ofi] = nfi;
-                    }
-                }
-            }
-        }
-
-        /* 3c. 校验既有顶层变量与 @Native val 种类及类型布局兼容性 */
-        uint8_t* old_g_matched = (uint8_t*)calloc(old_mod->global_count > 0u ? old_mod->global_count : 1u, sizeof(uint8_t));
-        uint8_t* new_g_matched = (uint8_t*)calloc(new_mod->global_count > 0u ? new_mod->global_count : 1u, sizeof(uint8_t));
-        if (old_g_matched == NULL || new_g_matched == NULL) {
-            free(old_g_matched);
-            free(new_g_matched);
-            vm_hs_free_batch_precommit(space, &batch);
-            ykrt_space_set_error(space, "out of memory allocating global match flags");
-            return YK_ERR_OOM;
-        }
-        for (uint32_t ogi = 0u; ogi < old_mod->global_count; ++ogi) {
-            const YkVmGlobalDesc* og = &old_mod->global_descs[ogi];
-            if (og->mig_primary_key == NULL) {
-                continue;
-            }
-            for (uint32_t ngi = 0u; ngi < new_mod->global_count; ++ngi) {
-                if (new_g_matched[ngi] == 0u && new_mod->global_descs[ngi].mig_primary_key != NULL && strcmp(og->mig_primary_key, new_mod->global_descs[ngi].mig_primary_key) == 0) {
-                    item->global_forward[ogi] = ngi;
-                    item->new_global_from_old[ngi] = ogi;
-                    old_g_matched[ogi] = 1u;
-                    new_g_matched[ngi] = 1u;
-                    break;
-                }
-            }
-        }
-        for (uint32_t ogi = 0u; ogi < old_mod->global_count; ++ogi) {
-            if (old_g_matched[ogi] != 0u) {
-                continue;
-            }
-            uint32_t ngi = vm_match_global_entry(old_mod, ogi, old_g_matched, new_mod, new_g_matched);
-            if (ngi != UINT32_MAX) {
-                item->global_forward[ogi] = ngi;
-                item->new_global_from_old[ngi] = ogi;
-                old_g_matched[ogi] = 1u;
-                new_g_matched[ngi] = 1u;
-            }
-        }
-        free(old_g_matched);
-        free(new_g_matched);
-
-        for (uint32_t ogi = 0u; ogi < old_mod->global_count; ++ogi) {
-            uint32_t ngi = item->global_forward[ogi];
-            if (ngi == UINT32_MAX) {
-                continue;
-            }
-            const YkVmGlobalDesc* og = &old_mod->global_descs[ogi];
-            const YkVmGlobalDesc* ng = &new_mod->global_descs[ngi];
-            const YkTypeDesc* otd = &old_mod->types[old_mod->global_type_indices[ogi]].desc;
-            const YkTypeDesc* ntd = &new_mod->types[new_mod->global_type_indices[ngi]].desc;
-            int kind_ok = (og->is_native_val == ng->is_native_val) && ((og->mig_flags & YK_YKB_GFLAG_IS_LATEINIT) == (ng->mig_flags & YK_YKB_GFLAG_IS_LATEINIT));
-            if (kind_ok && og->is_native_val != 0u) {
-                kind_ok = (og->native_name != NULL && ng->native_name != NULL && strcmp(og->native_name, ng->native_name) == 0);
-            }
-            int type_ok = (og->mig_type_key != NULL && ng->mig_type_key != NULL && strcmp(og->mig_type_key, ng->mig_type_key) == 0) && (og->mig_layout_hash == ng->mig_layout_hash) && (otd->kind == ntd->kind) &&
-                          (is_agg_kind(otd->kind) == is_agg_kind(ntd->kind)) && (otd->size == ntd->size);
-            if (!kind_ok || !type_ok) {
-                char msg[256];
-                snprintf(msg, sizeof(msg), "incompatible type or kind change on existing top-level variable '%s' in module '%s'", ng->name != NULL ? ng->name : "<global>", new_mod->name);
-                ykrt_space_set_error(space, msg);
-                vm_hs_free_batch_precommit(space, &batch);
-                return YK_ERR_BAD_MODULE;
-            }
-        }
-
-        /* 3d. 配对 object 与 companion 单例槽位 */
-        uint8_t* old_s_matched = (uint8_t*)calloc(old_mod->singleton_count > 0u ? old_mod->singleton_count : 1u, sizeof(uint8_t));
-        uint8_t* new_s_matched = (uint8_t*)calloc(new_mod->singleton_count > 0u ? new_mod->singleton_count : 1u, sizeof(uint8_t));
-        if (old_s_matched == NULL || new_s_matched == NULL) {
-            free(old_s_matched);
-            free(new_s_matched);
-            vm_hs_free_batch_precommit(space, &batch);
-            ykrt_space_set_error(space, "out of memory allocating singleton match flags");
-            return YK_ERR_OOM;
-        }
-        for (uint32_t osi = 0u; osi < old_mod->singleton_count; ++osi) {
-            const YkVmSingleton* os = &old_mod->singletons[osi];
-            if (os->mig_primary_key == NULL) {
-                continue;
-            }
-            for (uint32_t nsi = 0u; nsi < new_mod->singleton_count; ++nsi) {
-                if (new_s_matched[nsi] == 0u && new_mod->singletons[nsi].mig_primary_key != NULL && strcmp(os->mig_primary_key, new_mod->singletons[nsi].mig_primary_key) == 0) {
-                    item->singleton_forward[osi] = nsi;
-                    item->new_singleton_from_old[nsi] = osi;
-                    old_s_matched[osi] = 1u;
-                    new_s_matched[nsi] = 1u;
-                    break;
-                }
-            }
-        }
-        for (uint32_t osi = 0u; osi < old_mod->singleton_count; ++osi) {
-            if (old_s_matched[osi] != 0u) {
-                continue;
-            }
-            uint32_t nsi = vm_match_singleton_entry(old_mod, osi, old_s_matched, new_mod, new_s_matched);
-            if (nsi != UINT32_MAX) {
-                item->singleton_forward[osi] = nsi;
-                item->new_singleton_from_old[nsi] = osi;
-                old_s_matched[osi] = 1u;
-                new_s_matched[nsi] = 1u;
-            }
-        }
-        free(old_s_matched);
-        free(new_s_matched);
-    }
-
-    /* 4. 全空间跨模块契约核验（覆盖补丁模块、未更新 VM 模块与已加载 AOT 模块）并预构建新导入表 */
-    for (size_t p = 0u; p < patch_count; ++p) {
-        YkVmHotSwapPatchItem* item = &batch.items[p];
-        YkStatus ist = vm_verify_and_build_vm_imports(space, item->new_mod, 1, &overlay, transitions, transition_count, &item->new_lm->imports);
-        if (ist != YK_OK) {
-            vm_hs_free_batch_precommit(space, &batch);
-            return ist;
-        }
-    }
-    for (uint32_t m = 0u; m < st->module_count; ++m) {
-        if (batch.slot_is_patched[m] != 0u) {
-            continue;
-        }
-        YkVmLoadedModule* ulm = st->modules[m];
-        if (ulm == NULL || ulm->failed != 0u || ulm->module == NULL) {
-            continue;
-        }
-        YkStatus ust = vm_verify_and_build_vm_imports(space, ulm->module, 0, &overlay, transitions, transition_count, &batch.unpatched_imports[m]);
-        if (ust != YK_OK) {
-            vm_hs_free_batch_precommit(space, &batch);
-            return ust;
-        }
-    }
-    {
-        YkStatus ast = ykrt_space_verify_aot_importers_for_hot_swap(space, &overlay, transitions, transition_count);
-        if (ast != YK_OK) {
-            vm_hs_free_batch_precommit(space, &batch);
-            return ast;
-        }
-    }
-
-    if (!vm_ensure_retired_spare_cap(st, patch_count) || !ykrt_space_prepare_proven_body_overrides(space, transitions, transition_count)) {
-        vm_hs_free_batch_precommit(space, &batch);
-        ykrt_space_set_error(space, "out of memory reserving hot-replace commit buffers");
-        return YK_ERR_OOM;
-    }
-
-    YkVmLoadedModule** saved_old_lms = (YkVmLoadedModule**)calloc(patch_count, sizeof(YkVmLoadedModule*));
-    if (saved_old_lms == NULL) {
-        vm_hs_free_batch_precommit(space, &batch);
-        ykrt_space_set_error(space, "out of memory allocating rollback snapshot");
-        return YK_ERR_OOM;
-    }
-
-    ykrt_space_set_hot_swap_overlay(space, NULL);
-
-    /* 5. 按稳定键拷贝既有 READY 顶层变量（含 @Native val 与 lateinit）及单例状态到新模块候选槽，保持旧模块原封不动以备 panic 原子回滚 */
-    for (size_t p = 0u; p < patch_count; ++p) {
-        YkVmHotSwapPatchItem* item = &batch.items[p];
-        const YkVmLoadedModule* old_lm = item->old_lm;
-        const YkVmModule* old_mod = old_lm->module;
-        YkVmLoadedModule* new_lm = item->new_lm;
-        const YkVmModule* new_mod = item->new_mod;
-
-        for (uint32_t ngi = 0u; ngi < new_mod->global_count; ++ngi) {
-            uint32_t ogi = item->new_global_from_old[ngi];
-            if (ogi == UINT32_MAX || old_lm->global_states == NULL) {
-                continue;
-            }
-            uint8_t ost = old_lm->global_states[ogi];
-            if (ost == (uint8_t)YK_GLOBAL_READY) {
-                const YkTypeDesc* gtd = &new_mod->types[new_mod->global_type_indices[ngi]].desc;
-                if (is_agg_kind(gtd->kind)) {
-                    if (gtd->size > 0u && new_lm->global_agg_mem != NULL && old_lm->global_agg_mem != NULL) {
-                        memcpy(new_lm->global_agg_mem + new_mod->global_agg_offsets[ngi], old_lm->global_agg_mem + old_mod->global_agg_offsets[ogi], gtd->size);
-                    }
-                } else {
-                    new_lm->globals[ngi] = old_lm->globals[ogi];
-                }
-                new_lm->global_states[ngi] = (uint8_t)YK_GLOBAL_READY;
-            } else if (ost == (uint8_t)YK_GLOBAL_FAILED) {
-                new_lm->global_states[ngi] = (uint8_t)YK_GLOBAL_FAILED;
-            }
-        }
-
-        for (uint32_t nsi = 0u; nsi < new_mod->singleton_count; ++nsi) {
-            uint32_t osi = item->new_singleton_from_old[nsi];
-            if (osi == UINT32_MAX || old_lm->singletons == NULL) {
-                continue;
-            }
-            new_lm->singletons[nsi].state = old_lm->singletons[osi].state;
-            new_lm->singletons[nsi].instance = old_lm->singletons[osi].instance;
-        }
-
-        saved_old_lms[p] = item->old_lm;
-    }
-
-    /* 6. 临时挂入新模块候选并根固定旧模块快照，在受保护上下文中仅物化新增 @Native val 与执行新增顶层初始化器 */
-    st->pending_old_modules = saved_old_lms;
-    st->pending_old_count = (uint32_t)patch_count;
-    for (size_t p = 0u; p < patch_count; ++p) {
-        st->modules[batch.items[p].slot_idx] = batch.items[p].new_lm;
-    }
-
-    YkStatus stage_st = ykrt_space_run_protected_hot_swap_init(space, vm_hot_swap_run_init_stages_cb, &batch);
-    if (stage_st != YK_OK) {
-        for (size_t p = 0u; p < patch_count; ++p) {
-            st->modules[batch.items[p].slot_idx] = saved_old_lms[p];
-        }
-        st->pending_old_modules = NULL;
-        st->pending_old_count = 0u;
-        for (size_t p = 0u; p < patch_count; ++p) {
-            YkVmLoadedModule* failed_new = batch.items[p].new_lm;
-            batch.items[p].new_lm = NULL;
-            batch.items[p].new_mod = NULL;
-            vm_retire_loaded_module(st, failed_new);
-        }
-        free(saved_old_lms);
-        vm_hs_free_batch_precommit(space, &batch);
-        return stage_st;
-    }
-
-    /* 7. 零分配失败点原子提交：切换导入表、迁移全堆存量对象描述符与兼容闭包、退役旧模块并建立转发链 */
-    st->pending_old_modules = NULL;
-    st->pending_old_count = 0u;
-    free(saved_old_lms);
-
-    for (uint32_t m = 0u; m < st->module_count; ++m) {
-        if (batch.slot_is_patched[m] != 0u) {
-            continue;
-        }
-        YkVmLoadedModule* ulm = st->modules[m];
-        if (ulm != NULL && ulm->failed == 0u && ulm->module != NULL) {
-            free(ulm->imports);
-            ulm->imports = batch.unpatched_imports[m];
-            batch.unpatched_imports[m] = NULL;
-        }
-    }
-
-    /* 同步更新过往热替换退役模块中残存不兼容旧闭包使用的跨模块 VM 导入目标 */
-    for (uint32_t ri = 0u; ri < st->retired_count; ++ri) {
-        YkVmLoadedModule* rlm = st->retired_modules[ri];
-        if (rlm == NULL || rlm->retired_hot_swap == 0u || rlm->module == NULL || rlm->imports == NULL) {
-            continue;
-        }
-        for (uint32_t ii = 0u; ii < rlm->module->import_func_count; ++ii) {
-            if (rlm->imports[ii].is_aot != 0u) {
-                continue;
-            }
-            const YkVmImportFunc* imp = &rlm->module->import_funcs[ii];
-            void* new_vm_mod = NULL;
-            uint32_t new_vm_fidx = 0u;
-            uint64_t new_sig = 0u;
-            if (vm_hs_overlay_find_export_func(&batch, imp->module_name, imp->symbol_key, &new_sig, &new_vm_mod, &new_vm_fidx)) {
-                if (imp->sig_hash == 0ULL || imp->sig_hash == new_sig) {
-                    rlm->imports[ii].vm_mod = (YkVmLoadedModule*)new_vm_mod;
-                    rlm->imports[ii].vm_func_idx = new_vm_fidx;
-                }
-            }
-        }
-    }
-
-    ykrt_space_rebind_aot_vm_imports(space);
-    ykrt_space_commit_object_and_closure_migrations(space, batch.td_pairs, batch.td_pair_count, vm_hot_swap_migrate_closure_cb, &batch);
-    ykrt_space_commit_proven_body_overrides(space, &overlay);
-
-    for (size_t p = 0u; p < patch_count; ++p) {
-        YkVmHotSwapPatchItem* item = &batch.items[p];
-        YkVmLoadedModule* old_lm = item->old_lm;
-        YkVmLoadedModule* new_lm = item->new_lm;
-
-        old_lm->initializing = 0u;
-        old_lm->failed = 0u;
-        old_lm->retired_hot_swap = 1u;
-        old_lm->replaced_by = new_lm;
-        old_lm->global_forward = item->global_forward;
-        item->global_forward = NULL;
-        old_lm->singleton_forward = item->singleton_forward;
-        item->singleton_forward = NULL;
-        old_lm->func_forward = item->func_forward;
-        item->func_forward = NULL;
-
-        if (old_lm->module != NULL) {
-            if (old_lm->globals != NULL && old_lm->module->global_count > 0u) {
-                memset(old_lm->globals, 0, sizeof(YkVmValue) * (size_t)old_lm->module->global_count);
-            }
-            if (old_lm->global_states != NULL && old_lm->module->global_count > 0u) {
-                memset(old_lm->global_states, (int)YK_GLOBAL_FAILED, (size_t)old_lm->module->global_count);
-            }
-            if (old_lm->global_agg_mem != NULL && old_lm->module->global_agg_size > 0u) {
-                memset(old_lm->global_agg_mem, 0, old_lm->module->global_agg_size);
-            }
-            if (old_lm->singletons != NULL) {
-                for (uint32_t si = 0u; si < old_lm->module->singleton_count; ++si) {
-                    old_lm->singletons[si].instance = NULL;
-                    old_lm->singletons[si].state = (uint8_t)YK_SINGLETON_FAILED;
-                }
-            }
-        }
-        st->retired_modules[st->retired_count++] = old_lm;
-
-        /* 转移所有权后置空，避免预提交清理由此误删新运行态模块 */
-        item->new_lm = NULL;
-        item->new_mod = NULL;
-    }
-
-    vm_hs_free_batch_precommit(space, &batch);
-    ykrt_space_upgrade_array_descs(space);
-    return YK_OK;
+static uint32_t vm_retired_version_count(void* vm_state) {
+    const YkVmSpaceState* st = (const YkVmSpaceState*)vm_state;
+    return (st != NULL) ? st->retired_count : 0u;
 }
 
 void yk_vm_install(void) {
-    YkVmHooks hooks;
+    YkVmHooks hooks = {0};
     hooks.destroy_space = vm_destroy_space;
     hooks.load_bytecode = vm_load_bytecode;
     hooks.has_module = vm_has_module;
     hooks.call_main = vm_call_main;
-    hooks.call_func = vm_call_func;
+    hooks.call_test_entry = vm_call_test_entry;
+    hooks.find_host_export_funcs = vm_find_host_export_funcs;
     hooks.scan_vm_roots = vm_scan_roots;
     hooks.get_frame_watermark = vm_get_frame_watermark;
     hooks.restore_frame_watermark = vm_restore_frame_watermark;
@@ -6204,6 +4626,9 @@ void yk_vm_install(void) {
     hooks.find_any_host_type_contract = vm_find_any_host_type_contract;
     hooks.find_value_array_desc = vm_find_value_array_desc;
     hooks.call_export_by_key = vm_call_export_by_key;
-    hooks.hot_replace_modules = vm_hot_replace_modules;
+    hooks.hot_replace_modules = ykvm_hot_replace_modules;
+    hooks.retired_version_count = vm_retired_version_count;
+    hooks.trace_retired_version = vm_trace_retired_version;
+    hooks.release_unmarked_versions = vm_release_unmarked_versions;
     ykrt_register_vm(&hooks);
 }

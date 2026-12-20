@@ -3,6 +3,7 @@
 #include "yaniko/bind.h"
 #include "yaniko/runtime.h"
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -18,7 +19,9 @@
 #include <string_view>
 #include <tuple>
 #include <type_traits>
+#include <typeindex>
 #include <typeinfo>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -102,6 +105,7 @@ template <typename R, typename... Args> struct NullableFn<R(Args...)> {
 template <typename Tag, bool Nullable = false> struct Ref;
 template <typename Tag> using NullableRef = Ref<Tag, true>;
 template <typename T = void*> class Rooted;
+template <typename Sig> class FuncHandle;
 template <typename ClassContractT> class ConstructPlan;
 class SpaceRef;
 class Space;
@@ -136,14 +140,78 @@ template <typename T> struct ValueNullable {
 
 namespace detail {
 
-template <typename T> inline std::string& dynamicHostTypeSigSlot() {
-    static std::string s;
-    return s;
+// 空间级 C++ 绑定上下文：只记录已在该空间成功登记的 C++ 类型到 YaniKo 类型名映射，经 runtime.h 宿主上下文槽归空间所有
+struct SpaceBindContext {
+    std::mutex mutex;
+    std::unordered_map<std::type_index, std::vector<std::string>> typeNames;
+};
+
+inline constexpr char kSpaceBindContextKey = 0;
+
+inline SpaceBindContext* spaceBindContext(YkSpace* space, bool create) {
+    if (space == nullptr) {
+        return nullptr;
+    }
+    auto* ctx = static_cast<SpaceBindContext*>(yk_space_get_host_context(space, &kSpaceBindContextKey));
+    if (ctx == nullptr && create) {
+        ctx = new SpaceBindContext();
+        if (yk_space_set_host_context(space, &kSpaceBindContextKey, ctx, [](void* p) { delete static_cast<SpaceBindContext*>(p); }) != YK_OK) {
+            delete ctx;
+            return nullptr;
+        }
+    }
+    return ctx;
 }
 
-template <typename T> inline void registerDynamicHostTypeSig(std::string_view qualifiedName) {
-    using CleanT = std::remove_cvref_t<T>;
-    dynamicHostTypeSigSlot<CleanT>().assign(qualifiedName.data(), qualifiedName.size());
+template <typename T> inline void registerSpaceHostType(YkSpace* space, std::string_view qualifiedName) {
+    SpaceBindContext* ctx = spaceBindContext(space, true);
+    if (ctx == nullptr) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(ctx->mutex);
+    auto& names = ctx->typeNames[std::type_index(typeid(std::remove_cvref_t<T>))];
+    if (std::find(names.begin(), names.end(), qualifiedName) == names.end()) {
+        names.emplace_back(qualifiedName);
+    }
+}
+
+// 当前线程正在为哪个空间计算宿主签名：由携带空间参数的 bind.hpp 入口以 RAII 设置，不形成跨空间共享状态
+inline thread_local YkSpace* t_sigSpace = nullptr;
+
+class SigSpaceScope {
+public:
+    explicit SigSpaceScope(YkSpace* space) noexcept : m_prev(t_sigSpace) {
+        t_sigSpace = space;
+    }
+    ~SigSpaceScope() {
+        t_sigSpace = m_prev;
+    }
+    SigSpaceScope(const SigSpaceScope&) = delete;
+    SigSpaceScope& operator=(const SigSpaceScope&) = delete;
+
+private:
+    YkSpace* m_prev;
+};
+
+template <typename T> inline std::string spaceHostTypeSig() {
+    YkSpace* space = t_sigSpace;
+    SpaceBindContext* ctx = spaceBindContext(space, false);
+    if (ctx == nullptr) {
+        throw HostError(YK_ERR_INVALID_ARG, "host C++ struct/enum type is not bound in this space; bind it via yk::structure<T>(...).bind_to(space) first");
+    }
+    std::lock_guard<std::mutex> lock(ctx->mutex);
+    auto it = ctx->typeNames.find(std::type_index(typeid(T)));
+    if (it == ctx->typeNames.end() || it->second.empty()) {
+        throw HostError(YK_ERR_INVALID_ARG, "host C++ struct/enum type is not bound in this space; bind it via yk::structure<T>(...).bind_to(space) first");
+    }
+    if (it->second.size() > 1u) {
+        std::string all;
+        for (const auto& n : it->second) {
+            all += (all.empty() ? "" : ", ") + n;
+        }
+        throw HostError(YK_ERR_INVALID_ARG, "host C++ type is mapped to several YaniKo types in this space (" + all + "); pass the YaniKo type name explicitly");
+    }
+    return it->second.front();
 }
 
 template <typename T>
@@ -162,11 +230,7 @@ template <typename T, typename Enable = void> struct HostTypeTrait {
     static std::string sig() {
         using CleanT = std::remove_cvref_t<T>;
         static_assert(std::is_class_v<CleanT> || std::is_enum_v<CleanT>, "unsupported C++ type in HostTypeTrait");
-        const std::string& s = detail::dynamicHostTypeSigSlot<CleanT>();
-        if (s.empty()) {
-            throw HostError(YK_ERR_INVALID_ARG, "unregistered host C++ struct/enum type; bind via yk::structure<T>(\"...\" ) or YK_DECLARE_HOST_TYPE first");
-        }
-        return s;
+        return detail::spaceHostTypeSig<CleanT>();
     }
 };
 
@@ -914,56 +978,44 @@ template <typename StatelessCallableT> void statelessCallableNativeThunk(YkSpace
     }
 }
 
-// 运行期传入普通函数指针 space.bind("name", &fn) 的静态去重分派槽池（零动态代码生成，ACG 100% 兼容）
-template <typename FnPtrT> struct RuntimeFnPtrPool {
-    static constexpr size_t kMaxSlots = 64u;
-    inline static std::mutex s_mutex;
-    inline static std::array<FnPtrT, kMaxSlots> s_ptrs{};
-    inline static size_t s_count = 0u;
-
-    template <size_t Slot> static void slotThunk(YkSpace* space, void* args, void* ret) noexcept {
-        try {
-            using Traits = FuncTraits<FnPtrT>;
-            constexpr size_t arity = std::tuple_size_v<typename Traits::ArgTuple>;
-            FnPtrT fn = s_ptrs[Slot];
-            invokeCallableBoundImpl<Traits>(fn, space, args, ret, std::make_index_sequence<arity>{});
-        } catch (const std::exception& ex) {
-            yk_panic(space, (ex.what() != nullptr && ex.what()[0] != '\0') ? ex.what() : "uncaught C++ exception in native callback");
-        } catch (...) {
-            yk_panic(space, "uncaught C++ exception in native callback");
-        }
+// 运行期传入的普通函数指针经 yk_space_bind_native_ex 的宿主载荷携带，零静态槽上限、零动态代码（ACG 兼容）
+template <typename FnPtrT> void runtimeFnPtrThunk(YkSpace* space, void* userData, void* args, void* ret) noexcept {
+    try {
+        using Traits = FuncTraits<FnPtrT>;
+        constexpr size_t arity = std::tuple_size_v<typename Traits::ArgTuple>;
+        FnPtrT fn = reinterpret_cast<FnPtrT>(reinterpret_cast<uintptr_t>(userData));
+        invokeCallableBoundImpl<Traits>(fn, space, args, ret, std::make_index_sequence<arity>{});
+    } catch (const std::exception& ex) {
+        yk_panic(space, (ex.what() != nullptr && ex.what()[0] != '\0') ? ex.what() : "uncaught C++ exception in native callback");
+    } catch (...) {
+        yk_panic(space, "uncaught C++ exception in native callback");
     }
-
-    template <size_t... Is> static const std::array<YkNativeFn, kMaxSlots>& thunkTableImpl(std::index_sequence<Is...>) noexcept {
-        static const std::array<YkNativeFn, kMaxSlots> table = {&slotThunk<Is>...};
-        return table;
-    }
-
-    static YkNativeFn acquire(FnPtrT fn) {
-        if (fn == nullptr) {
-            return nullptr;
-        }
-        const auto& thunks = thunkTableImpl(std::make_index_sequence<kMaxSlots>{});
-        std::lock_guard<std::mutex> lock(s_mutex);
-        for (size_t i = 0; i < s_count; ++i) {
-            if (s_ptrs[i] == fn) {
-                return thunks[i];
-            }
-        }
-        if (s_count >= kMaxSlots) {
-            return nullptr;
-        }
-        size_t idx = s_count++;
-        s_ptrs[idx] = fn;
-        return thunks[idx];
-    }
-};
+}
 
 template <typename TupleT, size_t... Is> std::vector<std::string> buildTupleParamSigs(std::index_sequence<Is...>) {
     return {HostTypeTrait<std::remove_cvref_t<std::tuple_element_t<Is, TupleT>>>::sig()...};
 }
 
+template <typename Traits> YkStatus buildTraitsSig(YkSpace* space, std::vector<std::string>& paramStrs, std::vector<const char*>& paramPtrs, std::string& retStr, YkHostFuncSig& sig) {
+    detail::SigSpaceScope ykSigScope(space);
+    using TupleT = typename Traits::ArgTuple;
+    using RetT = std::remove_cvref_t<typename Traits::Ret>;
+    constexpr size_t arity = std::tuple_size_v<TupleT>;
+    paramStrs = buildTupleParamSigs<TupleT>(std::make_index_sequence<arity>{});
+    paramPtrs.clear();
+    for (const auto& s : paramStrs) {
+        paramPtrs.push_back(s.c_str());
+    }
+    retStr = HostTypeTrait<RetT>::sig();
+    sig = YkHostFuncSig{};
+    sig.param_count = static_cast<uint32_t>(paramPtrs.size());
+    sig.param_types = paramPtrs.empty() ? nullptr : paramPtrs.data();
+    sig.return_type = retStr.c_str();
+    return YK_OK;
+}
+
 template <typename Traits> YkStatus bindThunkWithTraits(YkSpace* space, const char* name, YkNativeFn thunk) {
+    detail::SigSpaceScope ykSigScope(space);
     if (thunk == nullptr) {
         return YK_ERR_INVALID_ARG;
     }
@@ -1099,11 +1151,19 @@ inline YkStatus bind_native(YkSpace* space, const char* name, F&& fn) {
     using CleanF = std::decay_t<F>;
     using Traits = detail::FuncTraits<CleanF>;
     if constexpr (std::is_pointer_v<CleanF> && std::is_function_v<std::remove_pointer_t<CleanF>>) {
-        YkNativeFn thunk = detail::RuntimeFnPtrPool<CleanF>::acquire(fn);
-        if (thunk == nullptr) {
-            return (fn == nullptr) ? YK_ERR_INVALID_ARG : YK_ERR_OOM;
+        if (fn == nullptr) {
+            return YK_ERR_INVALID_ARG;
         }
-        return detail::bindThunkWithTraits<Traits>(space, name, thunk);
+        std::vector<std::string> paramStrs;
+        std::vector<const char*> paramPtrs;
+        std::string retStr;
+        YkHostFuncSig sig{};
+        try {
+            detail::buildTraitsSig<Traits>(space, paramStrs, paramPtrs, retStr, sig);
+        } catch (const HostError& e) {
+            return e.status();
+        }
+        return yk_space_bind_native_ex(space, name, &detail::runtimeFnPtrThunk<CleanF>, reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(fn)), nullptr, &sig);
     } else {
         static_assert(std::is_empty_v<CleanF>, "yk_space_bind_native requires a function pointer or captureless lambda; for stateful C++ callables use space.closure<Sig>(...)");
         return detail::bindThunkWithTraits<Traits>(space, name, &detail::statelessCallableNativeThunk<CleanF>);
@@ -1128,9 +1188,7 @@ template <auto Fn> inline YkStatus bind_native(YkSpace* space, const char* name,
 // 空间无关的宿主既有 C/C++ struct 强布局契约描述器（自动登记 HostTypeTrait 动态签名并推导成员偏移）
 template <typename StructT> class StructDescriptor {
 public:
-    explicit StructDescriptor(std::string qualifiedName) : m_name(std::move(qualifiedName)) {
-        detail::registerDynamicHostTypeSig<StructT>(m_name);
-    }
+    explicit StructDescriptor(std::string qualifiedName) : m_name(std::move(qualifiedName)) {}
 
     template <typename FieldT> StructDescriptor& field(const char* fieldName, FieldT StructT::* member) {
         return field(fieldName, member, detail::computeMemberOffset<StructT>(member));
@@ -1140,7 +1198,7 @@ public:
         using CleanF = std::remove_cvref_t<FieldT>;
         FieldItem item;
         item.name = fieldName;
-        item.typeSig = HostTypeTrait<CleanF>::sig();
+        item.sigFn = &HostTypeTrait<CleanF>::sig;
         item.offset = static_cast<uint32_t>(byteOffset);
         item.size = static_cast<uint32_t>(sizeof(CleanF));
         item.align = static_cast<uint32_t>(alignof(CleanF));
@@ -1149,11 +1207,21 @@ public:
     }
 
     YkStatus bind_to(YkSpace* space) const {
-        detail::registerDynamicHostTypeSig<StructT>(m_name);
+        detail::SigSpaceScope ykSigScope(space);
+        std::vector<std::string> sigs;
+        sigs.reserve(m_fields.size());
+        try {
+            for (const auto& f : m_fields) {
+                sigs.push_back(f.sigFn());
+            }
+        } catch (const HostError& e) {
+            return e.status();
+        }
         std::vector<YkHostFieldSpec> cFields;
         cFields.reserve(m_fields.size());
-        for (const auto& f : m_fields) {
-            cFields.push_back(YkHostFieldSpec{f.name.c_str(), f.typeSig.c_str(), f.offset, f.size, f.align});
+        for (size_t i = 0; i < m_fields.size(); ++i) {
+            const auto& f = m_fields[i];
+            cFields.push_back(YkHostFieldSpec{f.name.c_str(), sigs[i].c_str(), f.offset, f.size, f.align});
         }
         YkHostTypeSpec spec{};
         spec.qualified_name = m_name.c_str();
@@ -1163,13 +1231,17 @@ public:
         spec.align = static_cast<uint32_t>(alignof(StructT));
         spec.field_count = static_cast<uint32_t>(cFields.size());
         spec.fields = cFields.empty() ? nullptr : cFields.data();
-        return yk_space_bind_type(space, &spec);
+        YkStatus st = yk_space_bind_type(space, &spec);
+        if (st == YK_OK) {
+            detail::registerSpaceHostType<StructT>(space, m_name);
+        }
+        return st;
     }
 
 private:
     struct FieldItem {
         std::string name;
-        std::string typeSig;
+        std::string (*sigFn)() = nullptr;
         uint32_t offset = 0;
         uint32_t size = 0;
         uint32_t align = 1;
@@ -1231,10 +1303,7 @@ template <typename StructT, typename FieldT> struct MemberPtrTraits<FieldT Struc
 template <FixedString QualifiedName, typename StructT, typename... Members> struct Struct {
     static constexpr const char* yk_type_name = QualifiedName.data;
     using CppType = StructT;
-    inline static const bool s_autoRegistered = (detail::registerDynamicHostTypeSig<StructT>(QualifiedName.view()), true);
-
     static YkStatus bind_to(YkSpace* space) {
-        (void)s_autoRegistered;
         StructDescriptor<StructT> desc(std::string(QualifiedName.view()));
         (desc.field(Members::field_name.c_str(), Members::member_ptr), ...);
         return desc.bind_to(space);
@@ -1244,22 +1313,20 @@ template <FixedString QualifiedName, typename StructT, typename... Members> stru
 // 空间无关的 C++ enum（含无载荷枚举与带载荷标签联合结构体）契约描述器
 struct EnumPayloadField {
     std::string name;
-    std::string typeSig;
+    std::string (*sigFn)() = nullptr;
     uint32_t offset = 0;
     uint32_t size = 0;
     uint32_t align = 1;
 
     template <typename FieldT> static EnumPayloadField make(const char* fieldName, size_t byteOffset) {
         using CleanF = std::remove_cvref_t<FieldT>;
-        return EnumPayloadField{fieldName, HostTypeTrait<CleanF>::sig(), static_cast<uint32_t>(byteOffset), static_cast<uint32_t>(sizeof(CleanF)), static_cast<uint32_t>(alignof(CleanF))};
+        return EnumPayloadField{fieldName, &HostTypeTrait<CleanF>::sig, static_cast<uint32_t>(byteOffset), static_cast<uint32_t>(sizeof(CleanF)), static_cast<uint32_t>(alignof(CleanF))};
     }
 };
 
 template <typename EnumT> class EnumDescriptor {
 public:
-    explicit EnumDescriptor(std::string qualifiedName) : m_name(std::move(qualifiedName)) {
-        detail::registerDynamicHostTypeSig<EnumT>(m_name);
-    }
+    explicit EnumDescriptor(std::string qualifiedName) : m_name(std::move(qualifiedName)) {}
 
     template <typename OrdT = EnumT> EnumDescriptor& variant(const char* variantName, OrdT enumVal) {
         VariantItem v;
@@ -1279,15 +1346,26 @@ public:
     }
 
     YkStatus bind_to(YkSpace* space) const {
-        detail::registerDynamicHostTypeSig<EnumT>(m_name);
+        detail::SigSpaceScope ykSigScope(space);
+        std::vector<std::vector<std::string>> fieldSigs(m_variants.size());
+        try {
+            for (size_t vi = 0; vi < m_variants.size(); ++vi) {
+                for (const auto& f : m_variants[vi].fields) {
+                    fieldSigs[vi].push_back(f.sigFn());
+                }
+            }
+        } catch (const HostError& e) {
+            return e.status();
+        }
         std::vector<std::vector<YkHostFieldSpec>> fieldStorage(m_variants.size());
         std::vector<YkHostEnumVariantSpec> cVars;
         cVars.reserve(m_variants.size());
         for (size_t vi = 0; vi < m_variants.size(); ++vi) {
             const auto& v = m_variants[vi];
             fieldStorage[vi].reserve(v.fields.size());
-            for (const auto& f : v.fields) {
-                fieldStorage[vi].push_back(YkHostFieldSpec{f.name.c_str(), f.typeSig.c_str(), f.offset, f.size, f.align});
+            for (size_t fi = 0; fi < v.fields.size(); ++fi) {
+                const auto& f = v.fields[fi];
+                fieldStorage[vi].push_back(YkHostFieldSpec{f.name.c_str(), fieldSigs[vi][fi].c_str(), f.offset, f.size, f.align});
             }
             cVars.push_back(YkHostEnumVariantSpec{v.name.c_str(), v.ordinal, static_cast<uint32_t>(fieldStorage[vi].size()), fieldStorage[vi].empty() ? nullptr : fieldStorage[vi].data()});
         }
@@ -1299,7 +1377,11 @@ public:
         spec.align = static_cast<uint32_t>(alignof(EnumT));
         spec.variant_count = static_cast<uint32_t>(cVars.size());
         spec.variants = cVars.empty() ? nullptr : cVars.data();
-        return yk_space_bind_type(space, &spec);
+        YkStatus st = yk_space_bind_type(space, &spec);
+        if (st == YK_OK) {
+            detail::registerSpaceHostType<EnumT>(space, m_name);
+        }
+        return st;
     }
 
 private:
@@ -1353,10 +1435,7 @@ template <FixedString Name, auto EnumVal> struct EnumValue {
 template <FixedString QualifiedName, typename EnumT, typename... Values> struct Enum {
     static constexpr const char* yk_type_name = QualifiedName.data;
     using CppType = EnumT;
-    inline static const bool s_autoRegistered = (detail::registerDynamicHostTypeSig<EnumT>(QualifiedName.view()), true);
-
     static YkStatus bind_to(YkSpace* space) {
-        (void)s_autoRegistered;
         EnumDescriptor<EnumT> desc(std::string(QualifiedName.view()));
         (desc.variant(Values::variant_name.c_str(), Values::value), ...);
         return desc.bind_to(space);
@@ -1369,52 +1448,76 @@ public:
     explicit ClassDescriptor(std::string qualifiedName) : m_name(std::move(qualifiedName)) {}
 
     template <typename... Args> ClassDescriptor& ctor() {
-        m_ctors.push_back(std::vector<std::string>{HostTypeTrait<std::remove_cvref_t<Args>>::sig()...});
+        m_ctors.push_back(std::vector<SigFn>{&HostTypeTrait<std::remove_cvref_t<Args>>::sig...});
         return *this;
     }
 
     template <typename PropT> ClassDescriptor& prop_ro(const char* propName) {
-        m_props.push_back(PropItem{propName, HostTypeTrait<std::remove_cvref_t<PropT>>::sig(), false});
+        m_props.push_back(PropItem{propName, &HostTypeTrait<std::remove_cvref_t<PropT>>::sig, false});
         return *this;
     }
 
     template <typename PropT> ClassDescriptor& prop_rw(const char* propName) {
-        m_props.push_back(PropItem{propName, HostTypeTrait<std::remove_cvref_t<PropT>>::sig(), true});
+        m_props.push_back(PropItem{propName, &HostTypeTrait<std::remove_cvref_t<PropT>>::sig, true});
         return *this;
     }
 
     template <typename RetT, typename... Args> ClassDescriptor& method(const char* methodName) {
         MethodItem m;
         m.name = methodName;
-        m.paramSigs = {HostTypeTrait<std::remove_cvref_t<Args>>::sig()...};
-        m.retSig = HostTypeTrait<std::remove_cvref_t<RetT>>::sig();
+        m.paramSigs = {&HostTypeTrait<std::remove_cvref_t<Args>>::sig...};
+        m.retSig = &HostTypeTrait<std::remove_cvref_t<RetT>>::sig;
         m_methods.push_back(std::move(m));
         return *this;
     }
 
+    // 成员签名在登记到具体空间时才按该空间的类型映射解析
     YkStatus bind_to(YkSpace* space) const {
+        detail::SigSpaceScope ykSigScope(space);
+        std::vector<std::vector<std::string>> ctorSigs(m_ctors.size());
+        std::vector<std::string> propSigs;
+        std::vector<std::vector<std::string>> methodSigs(m_methods.size());
+        std::vector<std::string> methodRets;
+        try {
+            for (size_t ci = 0; ci < m_ctors.size(); ++ci) {
+                for (SigFn f : m_ctors[ci]) {
+                    ctorSigs[ci].push_back(f());
+                }
+            }
+            for (const auto& p : m_props) {
+                propSigs.push_back(p.sigFn());
+            }
+            for (size_t mi = 0; mi < m_methods.size(); ++mi) {
+                for (SigFn f : m_methods[mi].paramSigs) {
+                    methodSigs[mi].push_back(f());
+                }
+                methodRets.push_back(m_methods[mi].retSig());
+            }
+        } catch (const HostError& e) {
+            return e.status();
+        }
         std::vector<std::vector<const char*>> ctorParamPtrs(m_ctors.size());
         std::vector<YkHostCtorSpec> cCtors;
         cCtors.reserve(m_ctors.size());
         for (size_t ci = 0; ci < m_ctors.size(); ++ci) {
-            for (const auto& ps : m_ctors[ci]) {
+            for (const auto& ps : ctorSigs[ci]) {
                 ctorParamPtrs[ci].push_back(ps.c_str());
             }
             cCtors.push_back(YkHostCtorSpec{static_cast<uint32_t>(ctorParamPtrs[ci].size()), ctorParamPtrs[ci].empty() ? nullptr : ctorParamPtrs[ci].data()});
         }
         std::vector<YkHostPropSpec> cProps;
         cProps.reserve(m_props.size());
-        for (const auto& p : m_props) {
-            cProps.push_back(YkHostPropSpec{p.name.c_str(), p.typeSig.c_str(), static_cast<uint8_t>(p.writable ? 1u : 0u)});
+        for (size_t pi = 0; pi < m_props.size(); ++pi) {
+            cProps.push_back(YkHostPropSpec{m_props[pi].name.c_str(), propSigs[pi].c_str(), static_cast<uint8_t>(m_props[pi].writable ? 1u : 0u)});
         }
         std::vector<std::vector<const char*>> methodParamPtrs(m_methods.size());
         std::vector<YkHostMethodSpec> cMethods;
         cMethods.reserve(m_methods.size());
         for (size_t mi = 0; mi < m_methods.size(); ++mi) {
-            for (const auto& ps : m_methods[mi].paramSigs) {
+            for (const auto& ps : methodSigs[mi]) {
                 methodParamPtrs[mi].push_back(ps.c_str());
             }
-            cMethods.push_back(YkHostMethodSpec{m_methods[mi].name.c_str(), static_cast<uint32_t>(methodParamPtrs[mi].size()), methodParamPtrs[mi].empty() ? nullptr : methodParamPtrs[mi].data(), m_methods[mi].retSig.c_str()});
+            cMethods.push_back(YkHostMethodSpec{m_methods[mi].name.c_str(), static_cast<uint32_t>(methodParamPtrs[mi].size()), methodParamPtrs[mi].empty() ? nullptr : methodParamPtrs[mi].data(), methodRets[mi].c_str()});
         }
         YkHostTypeSpec spec{};
         spec.qualified_name = m_name.c_str();
@@ -1432,20 +1535,22 @@ public:
     }
 
 private:
+    using SigFn = std::string (*)();
+
     struct PropItem {
         std::string name;
-        std::string typeSig;
+        SigFn sigFn = nullptr;
         bool writable = false;
     };
 
     struct MethodItem {
         std::string name;
-        std::vector<std::string> paramSigs;
-        std::string retSig;
+        std::vector<SigFn> paramSigs;
+        SigFn retSig = nullptr;
     };
 
     std::string m_name;
-    std::vector<std::vector<std::string>> m_ctors;
+    std::vector<std::vector<SigFn>> m_ctors;
     std::vector<PropItem> m_props;
     std::vector<MethodItem> m_methods;
 };
@@ -1499,7 +1604,7 @@ public:
         using CleanT = std::remove_cvref_t<T>;
         HostArg out;
         out.m_kind = YK_ARG_VALUE;
-        out.m_typeSig = HostTypeTrait<CleanT>::sig();
+        out.m_sigFn = &HostTypeTrait<CleanT>::sig;
         if constexpr (std::is_same_v<CleanT, bool>) {
             uint8_t b = v ? 1u : 0u;
             out.m_bytes.assign(&b, &b + 1u);
@@ -1546,6 +1651,13 @@ public:
         return ref(HostTypeTrait<Ref<Tag, Nullable>>::sig(), r.ptr);
     }
 
+    // 值实参的类型签名在交给具体空间时才按该空间的类型映射解析
+    void resolveSig() const {
+        if (m_typeSig.empty() && m_sigFn != nullptr) {
+            m_typeSig = m_sigFn();
+        }
+    }
+
     YkHostArg toCApi() const noexcept {
         if (m_kind == YK_ARG_UTF8_STR) {
             return YkHostArg{YK_ARG_UTF8_STR, m_typeSig.c_str(), m_str.data(), m_str.size()};
@@ -1558,13 +1670,27 @@ public:
 
 private:
     YkHostArgKind m_kind = YK_ARG_VALUE;
-    std::string m_typeSig;
+    mutable std::string m_typeSig;
+    std::string (*m_sigFn)() = nullptr;
     std::vector<uint8_t> m_bytes;
     std::string m_str;
     void* m_ref = nullptr;
 };
 
 namespace detail {
+
+template <typename ArgRange> YkStatus hostArgsToCApi(YkSpace* space, const ArgRange& args, std::vector<YkHostArg>& out) {
+    detail::SigSpaceScope ykSigScope(space);
+    try {
+        for (const auto& a : args) {
+            a.resolveSig();
+            out.push_back(a.toCApi());
+        }
+    } catch (const HostError& e) {
+        return e.status();
+    }
+    return YK_OK;
+}
 
 template <typename T> HostArg autoMakeHostArg(const T& arg) {
     using CleanT = std::remove_cvref_t<T>;
@@ -1621,8 +1747,8 @@ public:
     YkStatus provide_to(YkSpace* space, const char* nativeValName) const {
         std::vector<YkHostArg> cArgs;
         cArgs.reserve(m_args.size());
-        for (const auto& a : m_args) {
-            cArgs.push_back(a.toCApi());
+        if (YkStatus st = detail::hostArgsToCApi(space, m_args, cArgs); st != YK_OK) {
+            return st;
         }
         return yk_space_provide_construct(space, nativeValName, ClassContractT::yk_type_name, static_cast<uint32_t>(cArgs.size()), cArgs.empty() ? nullptr : cArgs.data());
     }
@@ -1683,11 +1809,13 @@ inline YkStatus provide_ref(YkSpace* space, const char* name, const char* typeSi
 }
 
 template <typename Tag, bool Nullable> inline YkStatus provide_ref(YkSpace* space, const char* name, Ref<Tag, Nullable> r) {
+    detail::SigSpaceScope ykSigScope(space);
     std::string sig = HostTypeTrait<Ref<Tag, Nullable>>::sig();
     return yk_space_provide_ref(space, name, sig.c_str(), r.ptr);
 }
 
 template <typename T> inline YkStatus provide_val(YkSpace* space, const char* name, const T& val) {
+    detail::SigSpaceScope ykSigScope(space);
     using CleanT = std::remove_cvref_t<T>;
     if constexpr (detail::IsConstructPlan<CleanT>::value) {
         return val.provide_to(space, name);
@@ -1724,24 +1852,26 @@ template <typename T> inline YkStatus provide_val(YkSpace* space, const char* na
 inline YkStatus provide_construct(YkSpace* space, const char* name, const char* qualifiedTypeName, std::initializer_list<HostArg> args) {
     std::vector<YkHostArg> cArgs;
     cArgs.reserve(args.size());
-    for (const auto& a : args) {
-        cArgs.push_back(a.toCApi());
+    if (YkStatus st = detail::hostArgsToCApi(space, args, cArgs); st != YK_OK) {
+        return st;
     }
     return yk_space_provide_construct(space, name, qualifiedTypeName, static_cast<uint32_t>(cArgs.size()), cArgs.empty() ? nullptr : cArgs.data());
 }
 
 template <typename... Args> inline YkStatus provide_construct_args(YkSpace* space, const char* name, const char* qualifiedTypeName, const Args&... args) {
+    detail::SigSpaceScope ykSigScope(space);
     std::vector<HostArg> held = {detail::autoMakeHostArg(args)...};
     std::vector<YkHostArg> cArgs;
     cArgs.reserve(held.size());
-    for (const auto& a : held) {
-        cArgs.push_back(a.toCApi());
+    if (YkStatus st = detail::hostArgsToCApi(space, held, cArgs); st != YK_OK) {
+        return st;
     }
     return yk_space_provide_construct(space, name, qualifiedTypeName, static_cast<uint32_t>(cArgs.size()), cArgs.empty() ? nullptr : cArgs.data());
 }
 
 // C++20 合法宿主构造、公开属性读写与公开方法调用辅助函数
 template <typename... Args> inline YkStatus construct_into(YkSpace* space, const char* qualifiedTypeName, void* outResultBuf, const Args&... args) {
+    detail::SigSpaceScope ykSigScope(space);
     auto tup = std::make_tuple(detail::normalizeCallArg(args)...);
     using TupleT = decltype(tup);
     constexpr size_t arity = sizeof...(Args);
@@ -1768,6 +1898,7 @@ template <typename ResultT, typename... Args> inline YkStatus construct(YkSpace*
 }
 
 template <typename PropT> inline YkStatus get_prop(YkSpace* space, const char* qualifiedTypeName, const void* instanceOrValue, const char* propName, PropT& outVal) {
+    detail::SigSpaceScope ykSigScope(space);
     using CleanP = std::remove_cvref_t<PropT>;
     using AbiP = typename detail::AbiParamTrait<CleanP>::AbiT;
     std::string sig = HostTypeTrait<CleanP>::sig();
@@ -1780,6 +1911,7 @@ template <typename PropT> inline YkStatus get_prop(YkSpace* space, const char* q
 }
 
 template <typename PropT> inline YkStatus set_prop(YkSpace* space, const char* qualifiedTypeName, void* instanceOrValue, const char* propName, const PropT& inVal) {
+    detail::SigSpaceScope ykSigScope(space);
     auto normVal = detail::normalizeCallArg(inVal);
     using EffP = std::remove_cvref_t<decltype(normVal)>;
     using AbiP = typename detail::AbiParamTrait<EffP>::AbiT;
@@ -1790,6 +1922,7 @@ template <typename PropT> inline YkStatus set_prop(YkSpace* space, const char* q
 }
 
 template <typename RetT, typename... Args> inline YkStatus call_method(YkSpace* space, const char* qualifiedTypeName, void* instanceOrValue, const char* methodName, RetT* outRet, const Args&... args) {
+    detail::SigSpaceScope ykSigScope(space);
     auto tup = std::make_tuple(detail::normalizeCallArg(args)...);
     using TupleT = decltype(tup);
     constexpr size_t arity = sizeof...(Args);
@@ -1821,20 +1954,35 @@ template <typename... Args> inline YkStatus call_method_void(YkSpace* space, con
     return call_method<void>(space, qualifiedTypeName, instanceOrValue, methodName, nullptr, args...);
 }
 
-// 强类型模块导出函数与闭包调用辅助（自动打包 std::string / bool / struct / Ref / Rooted 等参数并维护调用期临时根）
+// 强类型模块公开导出函数与闭包调用辅助（自动生成 YkHostFuncSig、打包参数并维护调用期临时根）
 template <typename RetT = void, typename... Args> inline YkStatus call_module_fn(YkSpace* space, const char* moduleName, const char* funcName, RetT* outRet, const Args&... args) {
+    detail::SigSpaceScope ykSigScope(space);
     auto tup = std::make_tuple(detail::normalizeCallArg(args)...);
+    using TupleT = decltype(tup);
     constexpr size_t arity = sizeof...(Args);
+    std::vector<std::string> paramStrs = detail::buildTupleParamSigs<TupleT>(std::make_index_sequence<arity>{});
+    std::vector<const char*> paramPtrs;
+    paramPtrs.reserve(paramStrs.size());
+    for (const auto& s : paramStrs) {
+        paramPtrs.push_back(s.c_str());
+    }
+    std::string retSig = HostTypeTrait<std::remove_cvref_t<RetT>>::sig();
+    YkHostFuncSig sig{};
+    sig.is_val = 0u;
+    sig.param_count = static_cast<uint32_t>(arity);
+    sig.param_types = paramPtrs.empty() ? nullptr : paramPtrs.data();
+    sig.return_type = retSig.c_str();
+
     detail::ScopedTempRoots roots(space);
     std::vector<uint8_t> packed = detail::packHostCallArgs(space, roots, tup, std::make_index_sequence<arity>{});
     if constexpr (std::is_void_v<RetT>) {
         (void)outRet;
-        return yk_space_call(space, moduleName, funcName, packed.empty() ? nullptr : packed.data(), nullptr);
+        return yk_space_call(space, moduleName, funcName, &sig, packed.empty() ? nullptr : packed.data(), nullptr);
     } else {
         using CleanR = std::remove_cvref_t<RetT>;
         using AbiR = typename detail::AbiParamTrait<CleanR>::AbiT;
         AbiR raw{};
-        YkStatus st = yk_space_call(space, moduleName, funcName, packed.empty() ? nullptr : packed.data(), &raw);
+        YkStatus st = yk_space_call(space, moduleName, funcName, &sig, packed.empty() ? nullptr : packed.data(), &raw);
         if (st == YK_OK && outRet != nullptr) {
             *outRet = detail::AbiParamTrait<CleanR>::fromAbi(raw, space);
         }
@@ -1843,23 +1991,196 @@ template <typename RetT = void, typename... Args> inline YkStatus call_module_fn
 }
 
 template <typename RetT = void, typename... Args> inline YkStatus invoke_closure(YkSpace* space, YkClosure* closure, RetT* outRet, const Args&... args) {
+    detail::SigSpaceScope ykSigScope(space);
     auto tup = std::make_tuple(detail::normalizeCallArg(args)...);
+    using TupleT = decltype(tup);
     constexpr size_t arity = sizeof...(Args);
+    std::vector<std::string> paramStrs = detail::buildTupleParamSigs<TupleT>(std::make_index_sequence<arity>{});
+    std::vector<const char*> paramPtrs;
+    paramPtrs.reserve(paramStrs.size());
+    for (const auto& s : paramStrs) {
+        paramPtrs.push_back(s.c_str());
+    }
+    std::string retSig = HostTypeTrait<std::remove_cvref_t<RetT>>::sig();
+    YkHostFuncSig sig{};
+    sig.is_val = 0u;
+    sig.param_count = static_cast<uint32_t>(arity);
+    sig.param_types = paramPtrs.empty() ? nullptr : paramPtrs.data();
+    sig.return_type = retSig.c_str();
+
     detail::ScopedTempRoots roots(space);
     std::vector<uint8_t> packed = detail::packHostCallArgs(space, roots, tup, std::make_index_sequence<arity>{});
     if constexpr (std::is_void_v<RetT>) {
         (void)outRet;
-        return yk_closure_call(space, closure, packed.empty() ? nullptr : packed.data(), nullptr);
+        return yk_closure_call(space, closure, &sig, packed.empty() ? nullptr : packed.data(), nullptr);
     } else {
         using CleanR = std::remove_cvref_t<RetT>;
         using AbiR = typename detail::AbiParamTrait<CleanR>::AbiT;
         AbiR raw{};
-        YkStatus st = yk_closure_call(space, closure, packed.empty() ? nullptr : packed.data(), &raw);
+        YkStatus st = yk_closure_call(space, closure, &sig, packed.empty() ? nullptr : packed.data(), &raw);
         if (st == YK_OK && outRet != nullptr) {
             *outRet = detail::AbiParamTrait<CleanR>::fromAbi(raw, space);
         }
         return st;
     }
+}
+
+// 模块公开顶层函数显式句柄 RAII 包装（热替换期间保护契约，兼容热替换后自动走新实现）
+template <typename R, typename... SigArgs> class FuncHandle<R(SigArgs...)> {
+public:
+    using ReturnType = R;
+
+    constexpr FuncHandle() noexcept = default;
+    constexpr FuncHandle(YkSpace* space, YkFuncHandle* handle) noexcept : m_space(space), m_handle(handle) {}
+
+    FuncHandle(const FuncHandle&) = delete;
+    FuncHandle& operator=(const FuncHandle&) = delete;
+
+    FuncHandle(FuncHandle&& other) noexcept : m_space(other.m_space), m_handle(other.m_handle) {
+        other.m_space = nullptr;
+        other.m_handle = nullptr;
+    }
+
+    FuncHandle& operator=(FuncHandle&& other) noexcept {
+        if (this != &other) {
+            reset();
+            m_space = other.m_space;
+            m_handle = other.m_handle;
+            other.m_space = nullptr;
+            other.m_handle = nullptr;
+        }
+        return *this;
+    }
+
+    ~FuncHandle() {
+        reset();
+    }
+
+    void reset() noexcept {
+        if (m_space != nullptr && m_handle != nullptr) {
+            (void)yk_func_handle_release(m_space, m_handle);
+        }
+        m_space = nullptr;
+        m_handle = nullptr;
+    }
+
+    YkFuncHandle* detach() noexcept {
+        YkFuncHandle* h = m_handle;
+        m_space = nullptr;
+        m_handle = nullptr;
+        return h;
+    }
+
+    constexpr YkFuncHandle* raw() const noexcept {
+        return m_handle;
+    }
+
+    constexpr YkSpace* space() const noexcept {
+        return m_space;
+    }
+
+    constexpr bool valid() const noexcept {
+        return m_space != nullptr && m_handle != nullptr;
+    }
+
+    constexpr explicit operator bool() const noexcept {
+        return valid();
+    }
+
+    template <typename... CallArgs> YkStatus try_call(R* outRet, const CallArgs&... args) const {
+        static_assert(sizeof...(SigArgs) == sizeof...(CallArgs), "argument count mismatch in FuncHandle::try_call");
+        if (m_space == nullptr || m_handle == nullptr) {
+            return YK_ERR_INVALID_ARG;
+        }
+        auto tup = std::make_tuple(detail::normalizeCallArg(static_cast<std::remove_cvref_t<SigArgs>>(args))...);
+        constexpr size_t arity = sizeof...(SigArgs);
+        detail::ScopedTempRoots roots(m_space);
+        std::vector<uint8_t> packed = detail::packHostCallArgs(m_space, roots, tup, std::make_index_sequence<arity>{});
+        if constexpr (std::is_void_v<R>) {
+            (void)outRet;
+            return yk_func_handle_call(m_space, m_handle, packed.empty() ? nullptr : packed.data(), nullptr);
+        } else {
+            using CleanR = std::remove_cvref_t<R>;
+            using AbiR = typename detail::AbiParamTrait<CleanR>::AbiT;
+            AbiR raw{};
+            YkStatus st = yk_func_handle_call(m_space, m_handle, packed.empty() ? nullptr : packed.data(), &raw);
+            if (st == YK_OK && outRet != nullptr) {
+                *outRet = detail::AbiParamTrait<CleanR>::fromAbi(raw, m_space);
+            }
+            return st;
+        }
+    }
+
+    template <typename... CallArgs> R operator()(const CallArgs&... args) const {
+        if constexpr (std::is_void_v<R>) {
+            YkStatus st = try_call(nullptr, args...);
+            if (st != YK_OK) {
+                throw HostError(st, m_space != nullptr ? yk_space_last_error(m_space) : "invalid FuncHandle call");
+            }
+        } else {
+            R out{};
+            YkStatus st = try_call(&out, args...);
+            if (st != YK_OK) {
+                throw HostError(st, m_space != nullptr ? yk_space_last_error(m_space) : "invalid FuncHandle call");
+            }
+            return out;
+        }
+    }
+
+private:
+    YkSpace* m_space = nullptr;
+    YkFuncHandle* m_handle = nullptr;
+};
+
+namespace detail {
+
+template <typename Sig> struct HostSigBuilder;
+
+template <typename R, typename... Args> struct HostSigBuilder<R(Args...)> {
+    using TupleT = std::tuple<std::remove_cvref_t<Args>...>;
+    static constexpr size_t arity = sizeof...(Args);
+
+    static YkStatus resolve(YkSpace* space, const char* moduleName, const char* funcName, FuncHandle<R(Args...)>& outHandle) {
+        detail::SigSpaceScope ykSigScope(space);
+        outHandle.reset();
+        std::vector<std::string> paramStrs = buildTupleParamSigs<TupleT>(std::make_index_sequence<arity>{});
+        std::vector<const char*> paramPtrs;
+        paramPtrs.reserve(paramStrs.size());
+        for (const auto& s : paramStrs) {
+            paramPtrs.push_back(s.c_str());
+        }
+        std::string retSig = HostTypeTrait<std::remove_cvref_t<R>>::sig();
+        YkHostFuncSig sig{0u, static_cast<uint32_t>(arity), paramPtrs.empty() ? nullptr : paramPtrs.data(), retSig.c_str()};
+        YkFuncHandle* raw = nullptr;
+        YkStatus st = yk_space_resolve_func(space, moduleName, funcName, &sig, &raw);
+        if (st == YK_OK) {
+            outHandle = FuncHandle<R(Args...)>(space, raw);
+        }
+        return st;
+    }
+
+    static YkStatus unbind_call(YkSpace* space, const char* moduleName, const char* funcName) {
+        detail::SigSpaceScope ykSigScope(space);
+        std::vector<std::string> paramStrs = buildTupleParamSigs<TupleT>(std::make_index_sequence<arity>{});
+        std::vector<const char*> paramPtrs;
+        paramPtrs.reserve(paramStrs.size());
+        for (const auto& s : paramStrs) {
+            paramPtrs.push_back(s.c_str());
+        }
+        std::string retSig = HostTypeTrait<std::remove_cvref_t<R>>::sig();
+        YkHostFuncSig sig{0u, static_cast<uint32_t>(arity), paramPtrs.empty() ? nullptr : paramPtrs.data(), retSig.c_str()};
+        return yk_space_unbind_call(space, moduleName, funcName, &sig);
+    }
+};
+
+} // namespace detail
+
+template <typename Sig> inline YkStatus resolve_func(YkSpace* space, const char* moduleName, const char* funcName, FuncHandle<Sig>& outHandle) {
+    return detail::HostSigBuilder<Sig>::resolve(space, moduleName, funcName, outHandle);
+}
+
+template <typename Sig> inline YkStatus unbind_call_fn(YkSpace* space, const char* moduleName, const char* funcName) {
+    return detail::HostSigBuilder<Sig>::unbind_call(space, moduleName, funcName);
 }
 
 namespace detail {
@@ -2128,13 +2449,30 @@ private:
         static_assert(sizeof...(SigArgs) == sizeof...(CallArgs), "argument count mismatch in Rooted<Fn<...>>::operator()");
         // 按闭包声明签名转换后再打包，不能用调用点实参类型决定 ABI 布局
         if constexpr (std::is_void_v<R>) {
-            YkStatus st = invoke_closure<void, SigArgs...>(m_space, m_ref.closure, nullptr, args...);
+            YkStatus st = invoke_closure<void, std::remove_cvref_t<SigArgs>...>(m_space, m_ref.closure, nullptr, static_cast<std::remove_cvref_t<SigArgs>>(args)...);
             if (st != YK_OK) {
                 throw HostError(st, m_space != nullptr ? yk_space_last_error(m_space) : "closure call failed");
             }
         } else {
             R out{};
-            YkStatus st = invoke_closure<R, SigArgs...>(m_space, m_ref.closure, &out, args...);
+            YkStatus st = invoke_closure<R, std::remove_cvref_t<SigArgs>...>(m_space, m_ref.closure, &out, static_cast<std::remove_cvref_t<SigArgs>>(args)...);
+            if (st != YK_OK) {
+                throw HostError(st, m_space != nullptr ? yk_space_last_error(m_space) : "closure call failed");
+            }
+            return out;
+        }
+    }
+
+    template <typename R, typename... SigArgs, typename... CallArgs> R invokeFnHelper(NullableFn<R(SigArgs...)>*, const CallArgs&... args) const {
+        static_assert(sizeof...(SigArgs) == sizeof...(CallArgs), "argument count mismatch in Rooted<NullableFn<...>>::operator()");
+        if constexpr (std::is_void_v<R>) {
+            YkStatus st = invoke_closure<void, std::remove_cvref_t<SigArgs>...>(m_space, m_ref.closure, nullptr, static_cast<std::remove_cvref_t<SigArgs>>(args)...);
+            if (st != YK_OK) {
+                throw HostError(st, m_space != nullptr ? yk_space_last_error(m_space) : "closure call failed");
+            }
+        } else {
+            R out{};
+            YkStatus st = invoke_closure<R, std::remove_cvref_t<SigArgs>...>(m_space, m_ref.closure, &out, static_cast<std::remove_cvref_t<SigArgs>>(args)...);
             if (st != YK_OK) {
                 throw HostError(st, m_space != nullptr ? yk_space_last_error(m_space) : "closure call failed");
             }
@@ -2152,6 +2490,7 @@ public:
     ValueRoot() noexcept = default;
 
     ValueRoot(YkSpace* space, const T& initialVal) {
+        detail::SigSpaceScope ykSigScope(space);
         std::string sig = HostTypeTrait<std::remove_cvref_t<T>>::sig();
         YkStatus st = yk_value_root_create(space, sig.c_str(), &initialVal, &m_root);
         if (st != YK_OK) {
@@ -2187,6 +2526,7 @@ public:
     }
 
     static YkStatus create(YkSpace* space, const T& initialVal, ValueRoot<T>& out) {
+        detail::SigSpaceScope ykSigScope(space);
         out.reset();
         std::string sig = HostTypeTrait<std::remove_cvref_t<T>>::sig();
         return yk_value_root_create(space, sig.c_str(), &initialVal, &out.m_root);
@@ -2234,6 +2574,7 @@ private:
 
 // 纯值 Array<ElemT> 创建与零拷贝 std::span 访问辅助函数
 template <typename ElemT> inline YkStatus make_value_array(YkSpace* space, std::span<const ElemT> values, ArrayRef<ElemT>& outArr) {
+    detail::SigSpaceScope ykSigScope(space);
     static_assert(std::is_trivially_copyable_v<ElemT>, "make_value_array requires a trivially copyable pure-value element type");
     std::string sig = HostTypeTrait<std::remove_cvref_t<ElemT>>::sig();
     YkArray* raw = nullptr;
@@ -2243,6 +2584,7 @@ template <typename ElemT> inline YkStatus make_value_array(YkSpace* space, std::
 }
 
 template <typename ElemT> inline std::span<const ElemT> array_span_ro(YkSpace* space, const YkArray* arr) {
+    detail::SigSpaceScope ykSigScope(space);
     static_assert(std::is_trivially_copyable_v<ElemT>, "array_span_ro requires a trivially copyable pure-value element type");
     std::string sig = HostTypeTrait<std::remove_cvref_t<ElemT>>::sig();
     size_t byteLen = 0u;
@@ -2254,6 +2596,7 @@ template <typename ElemT> inline std::span<const ElemT> array_span_ro(YkSpace* s
 }
 
 template <typename ElemT> inline std::span<ElemT> array_span_mut(YkSpace* space, YkArray* arr) {
+    detail::SigSpaceScope ykSigScope(space);
     static_assert(std::is_trivially_copyable_v<ElemT>, "array_span_mut requires a trivially copyable pure-value element type");
     std::string sig = HostTypeTrait<std::remove_cvref_t<ElemT>>::sig();
     size_t byteLen = 0u;
@@ -2268,6 +2611,7 @@ template <typename ElemT> inline std::span<ElemT> array_span_mut(YkSpace* space,
 template <typename Sig, typename F> inline YkStatus make_host_closure(YkSpace* space, F&& callable, std::span<void* const> capturedRefs, Fn<Sig>& outClosure);
 
 template <typename R, typename... Args, typename F> inline YkStatus make_host_closure_impl(YkSpace* space, F&& callable, std::span<void* const> capturedRefs, Fn<R(Args...)>& outClosure) {
+    detail::SigSpaceScope ykSigScope(space);
     outClosure.closure = nullptr;
     using CallableT = std::decay_t<F>;
     using TupleT = std::tuple<Args...>;
@@ -2479,6 +2823,27 @@ public:
         return yk_space_call_main(m_space, moduleName, outExitCode);
     }
 
+    YkStatus call_test_entry(const char* moduleName, const char* entrySymbol) const {
+        return yk_space_call_test_entry(m_space, moduleName, entrySymbol);
+    }
+
+    template <typename Sig> YkStatus try_resolve(const char* moduleName, const char* funcName, FuncHandle<Sig>& outHandle) const {
+        return resolve_func<Sig>(m_space, moduleName, funcName, outHandle);
+    }
+
+    template <typename Sig> FuncHandle<Sig> resolve(const char* moduleName, const char* funcName) const {
+        FuncHandle<Sig> out;
+        YkStatus st = try_resolve<Sig>(moduleName, funcName, out);
+        if (st != YK_OK) {
+            throw HostError(st, std::string(last_error()));
+        }
+        return out;
+    }
+
+    template <typename Sig> YkStatus unbind_call(const char* moduleName, const char* funcName) const {
+        return unbind_call_fn<Sig>(m_space, moduleName, funcName);
+    }
+
     template <typename RetT = void, typename... Args> YkStatus try_call(const char* moduleName, const char* funcName, RetT* outRet, const Args&... args) const {
         return call_module_fn<RetT>(m_space, moduleName, funcName, outRet, args...);
     }
@@ -2616,6 +2981,7 @@ public:
     }
 
     template <typename T> YkStatus copy_value_to(YkSpace* dstSpace, const T& srcVal, T& dstVal) const {
+        detail::SigSpaceScope ykSigScope(m_space);
         std::string sig = HostTypeTrait<std::remove_cvref_t<T>>::sig();
         return yk_space_copy_value(m_space, dstSpace, sig.c_str(), &srcVal, &dstVal);
     }

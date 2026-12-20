@@ -699,6 +699,55 @@ static int validate_function(const YkVmFunction* fn, const YkVmModule* mod, char
                 snprintf(err, err_cap, "invalid bytecode: closure_new operand out of range");
                 return 0;
             }
+            const char* csig = mod->funcs[c].closure_type_sig;
+            if (csig == NULL || strncmp(csig, "Fn(", 3u) != 0) {
+                snprintf(err, err_cap, "invalid bytecode: closure_new target function lacks valid closure_type_sig");
+                return 0;
+            }
+            {
+                size_t clen = strlen(csig);
+                int pdepth = 1;
+                int adepth = 0;
+                size_t close_idx = SIZE_MAX;
+                int bad = (clen < 7u);
+                for (size_t si = 3u; !bad && si < clen; ++si) {
+                    char ch = csig[si];
+                    if (ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n') {
+                        bad = 1;
+                        break;
+                    }
+                    if (ch == '(') {
+                        ++pdepth;
+                    } else if (ch == ')') {
+                        --pdepth;
+                        if (pdepth == 0) {
+                            if (adepth != 0) {
+                                bad = 1;
+                            }
+                            close_idx = si;
+                            break;
+                        }
+                    } else if (ch == '<') {
+                        ++adepth;
+                    } else if (ch == '>' && !(si > 0u && csig[si - 1u] == '-')) {
+                        --adepth;
+                        if (adepth < 0) {
+                            bad = 1;
+                        }
+                    }
+                }
+                if (bad || close_idx == SIZE_MAX || close_idx + 3u >= clen || csig[close_idx + 1u] != '-' || csig[close_idx + 2u] != '>') {
+                    snprintf(err, err_cap, "invalid bytecode: closure_new target function has malformed closure_type_sig");
+                    return 0;
+                }
+                for (size_t ri = close_idx + 3u; ri < clen; ++ri) {
+                    char ch = csig[ri];
+                    if (ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n') {
+                        snprintf(err, err_cap, "invalid bytecode: closure_new target function has malformed closure_type_sig");
+                        return 0;
+                    }
+                }
+            }
             break;
         }
         case YK_OP_RAW_ARRAY_NEW: {
@@ -964,7 +1013,7 @@ static int vm_type_desc_has_gc_refs(const YkTypeDesc* td, uint32_t depth) {
 }
 
 YkVmModule* ykvm_load_module(const uint8_t* data, size_t size, char* err_buf, size_t err_cap) {
-    if (data == NULL || size < 32) {
+    if (data == NULL || size < 8u) {
         snprintf(err_buf, err_cap, "invalid bytecode: file too small");
         return NULL;
     }
@@ -982,11 +1031,16 @@ YkVmModule* ykvm_load_module(const uint8_t* data, size_t size, char* err_buf, si
         return NULL;
     }
     if (major != YK_YKB_FORMAT_MAJOR) {
-        snprintf(err_buf, err_cap, "unsupported bytecode major version %u.%u (expected %u.x)", (unsigned)major, (unsigned)minor, (unsigned)YK_YKB_FORMAT_MAJOR);
+        snprintf(err_buf, err_cap, "unsupported bytecode format version %u.%u (runtime expects %u.%u); rebuild the .ykb module with a matching toolchain", (unsigned)major, (unsigned)minor, (unsigned)YK_YKB_FORMAT_MAJOR,
+                 (unsigned)YK_YKB_FORMAT_MINOR);
         return NULL;
     }
     if (minor > YK_YKB_FORMAT_MINOR) {
-        snprintf(err_buf, err_cap, "unsupported newer bytecode minor version %u.%u (max supported %u.%u)", (unsigned)major, (unsigned)minor, (unsigned)YK_YKB_FORMAT_MAJOR, (unsigned)YK_YKB_FORMAT_MINOR);
+        snprintf(err_buf, err_cap, "unsupported newer bytecode minor version %u.%u (max supported %u.%u); rebuild with a matching toolchain", (unsigned)major, (unsigned)minor, (unsigned)YK_YKB_FORMAT_MAJOR, (unsigned)YK_YKB_FORMAT_MINOR);
+        return NULL;
+    }
+    if (size < 32u) {
+        snprintf(err_buf, err_cap, "invalid bytecode: file too small");
         return NULL;
     }
 
@@ -1688,9 +1742,9 @@ YkVmModule* ykvm_load_module(const uint8_t* data, size_t size, char* err_buf, si
                 return NULL;
             }
             fn->name = read_string(&r, name_len);
-            if (fn->name == NULL || !read_u32(&r, &fn->file_index) || !read_u32(&r, &fn->ret_type_idx) || !read_u8(&r, &fn->first_param_mut_ref) || !read_u8(&r, &fn->is_native) || fn->is_native > 1u || !read_u32(&r, &fn->native_index) ||
-                !read_u8(&r, &fn->is_external) || fn->is_external > 1u || !read_u32(&r, &fn->external_index) || !read_u16(&r, &fn->param_count) || !read_u16(&r, &fn->reg_count) || !read_u32(&r, &fn->insn_count) ||
-                !read_u32(&r, &fn->line_count)) {
+            if (fn->name == NULL || !read_str(&r, &fn->closure_type_sig, NULL) || !read_u32(&r, &fn->file_index) || !read_u32(&r, &fn->ret_type_idx) || !read_u8(&r, &fn->first_param_mut_ref) || !read_u8(&r, &fn->is_native) ||
+                fn->is_native > 1u || !read_u32(&r, &fn->native_index) || !read_u8(&r, &fn->is_external) || fn->is_external > 1u || !read_u32(&r, &fn->external_index) || !read_u16(&r, &fn->param_count) || !read_u16(&r, &fn->reg_count) ||
+                !read_u32(&r, &fn->insn_count) || !read_u32(&r, &fn->line_count)) {
                 snprintf(err_buf, err_cap, "invalid bytecode: truncated function metadata");
                 ykvm_free_module(mod);
                 return NULL;
@@ -2235,51 +2289,122 @@ YkVmModule* ykvm_load_module(const uint8_t* data, size_t size, char* err_buf, si
         }
     }
 
-    /* M6.4（minor >= 4）：读取热替换稳定迁移身份与结构布局指纹尾段；minor <= 3 保持向后兼容 */
-    if (minor >= 4u) {
-        for (uint32_t ti = 0u; ti < mod->type_count; ++ti) {
-            YkVmTypeEntry* te = &mod->types[ti];
-            if (!read_u8(&r, &te->mig_kind) || te->mig_kind > (uint8_t)YK_YKB_TMIG_LOCAL_NOMINAL || !read_str(&r, &te->mig_primary_key, NULL) || !read_str(&r, &te->mig_fallback_key, NULL) || !read_u64(&r, &te->mig_layout_hash)) {
-                snprintf(err_buf, err_cap, "invalid bytecode: malformed v1.4 type migration metadata");
-                ykvm_free_module(mod);
-                return NULL;
-            }
-        }
-        for (uint32_t gi = 0u; gi < mod->global_count; ++gi) {
-            YkVmGlobalDesc* gd = &mod->global_descs[gi];
-            if (!read_u8(&r, &gd->mig_flags) || (gd->mig_flags & 0xF0u) != 0u || !read_str(&r, &gd->mig_primary_key, NULL) || gd->mig_primary_key[0] == '\0' || !read_str(&r, &gd->mig_fallback_key, NULL) ||
-                !read_str(&r, &gd->mig_type_key, NULL) || gd->mig_type_key[0] == '\0' || !read_u64(&r, &gd->mig_layout_hash)) {
-                snprintf(err_buf, err_cap, "invalid bytecode: malformed v1.4 global migration metadata");
-                ykvm_free_module(mod);
-                return NULL;
-            }
-        }
-        for (uint32_t si = 0u; si < mod->singleton_count; ++si) {
-            YkVmSingleton* sg = &mod->singletons[si];
-            if (!read_u32(&r, &sg->type_idx) || sg->type_idx >= mod->type_count || mod->types[sg->type_idx].desc.kind != YK_TYPE_CLASS || !read_str(&r, &sg->mig_primary_key, NULL) || sg->mig_primary_key[0] == '\0' ||
-                !read_str(&r, &sg->mig_fallback_key, NULL)) {
-                snprintf(err_buf, err_cap, "invalid bytecode: malformed v1.4 singleton migration metadata");
-                ykvm_free_module(mod);
-                return NULL;
-            }
-        }
-        for (uint32_t fi = 0u; fi < mod->func_count; ++fi) {
-            YkVmFunction* fn = &mod->funcs[fi];
-            if (!read_u8(&r, &fn->mig_closure_kind) || fn->mig_closure_kind > (uint8_t)YK_YKB_FN_LOCAL || !read_str(&r, &fn->mig_primary_key, NULL) || !read_str(&r, &fn->mig_fallback_key, NULL) || !read_u64(&r, &fn->mig_call_sig_hash) ||
-                !read_u64(&r, &fn->mig_vslot_sig_hash) || !read_u32(&r, &fn->mig_closure_env_type_idx) || !read_u64(&r, &fn->mig_closure_env_layout_hash)) {
-                snprintf(err_buf, err_cap, "invalid bytecode: malformed v1.4 function migration metadata");
-                ykvm_free_module(mod);
-                return NULL;
-            }
-            if (fn->mig_closure_env_type_idx != UINT32_MAX &&
-                (fn->mig_closure_env_type_idx >= mod->type_count || mod->types[fn->mig_closure_env_type_idx].desc.kind != YK_TYPE_CLASS || mod->types[fn->mig_closure_env_type_idx].desc.heap_size < sizeof(YkObjHeader))) {
-                snprintf(err_buf, err_cap, "invalid bytecode: invalid v1.4 closure env type index");
-                ykvm_free_module(mod);
-                return NULL;
-            }
-        }
-        mod->has_hotswap_meta = 1u;
+    /* .ykb 2.0：顶层函数宿主解析契约表与专用单元测试入口表（B8-7） */
+    if (!read_u32(&r, &mod->host_func_count) || mod->host_func_count > 1000000u || (size_t)mod->host_func_count > (r.size - r.pos) / 31u) {
+        snprintf(err_buf, err_cap, "invalid bytecode: bad host export function count");
+        ykvm_free_module(mod);
+        return NULL;
     }
+    if (mod->host_func_count > 0u) {
+        mod->host_funcs = (YkHostExportFuncDesc*)calloc(mod->host_func_count, sizeof(YkHostExportFuncDesc));
+        if (mod->host_funcs == NULL) {
+            snprintf(err_buf, err_cap, "out of memory");
+            ykvm_free_module(mod);
+            return NULL;
+        }
+        for (uint32_t hi = 0u; hi < mod->host_func_count; ++hi) {
+            YkHostExportFuncDesc* hf = &mod->host_funcs[hi];
+            if (!read_cstr_opt(&r, &hf->qualified_name, 0) || hf->qualified_name[0] == '\0' || !read_cstr_opt(&r, &hf->short_name, 0) || hf->short_name[0] == '\0' || !read_u8(&r, &hf->is_root_ns) || hf->is_root_ns > 1u ||
+                !read_u8(&r, &hf->visibility) || hf->visibility > 2u || !read_u8(&r, &hf->has_hidden_context) || hf->has_hidden_context > 1u || !read_u32(&r, &hf->param_count) || hf->param_count > 65535u ||
+                (size_t)hf->param_count > (r.size - r.pos) / 5u) {
+                snprintf(err_buf, err_cap, "invalid bytecode: bad host export function header");
+                ykvm_free_module(mod);
+                return NULL;
+            }
+            if (hf->param_count > 0u) {
+                const char** psigs = (const char**)calloc(hf->param_count, sizeof(const char*));
+                if (psigs == NULL) {
+                    snprintf(err_buf, err_cap, "out of memory");
+                    ykvm_free_module(mod);
+                    return NULL;
+                }
+                hf->param_type_sigs = psigs;
+                for (uint32_t pi = 0u; pi < hf->param_count; ++pi) {
+                    if (!read_cstr_opt(&r, &psigs[pi], 0) || psigs[pi][0] == '\0') {
+                        snprintf(err_buf, err_cap, "invalid bytecode: bad host export function param signature");
+                        ykvm_free_module(mod);
+                        return NULL;
+                    }
+                }
+            }
+            if (!read_cstr_opt(&r, &hf->ret_type_sig, 0) || hf->ret_type_sig[0] == '\0' || !read_cstr_opt(&r, &hf->export_symbol_key, 1) || !read_u64(&r, &hf->sig_hash)) {
+                snprintf(err_buf, err_cap, "invalid bytecode: bad host export function return or symbol key");
+                ykvm_free_module(mod);
+                return NULL;
+            }
+            if ((hf->visibility == 0u && hf->has_hidden_context == 0u && (hf->export_symbol_key == NULL || hf->export_symbol_key[0] == '\0')) || ((hf->visibility != 0u || hf->has_hidden_context != 0u) && hf->export_symbol_key != NULL)) {
+                snprintf(err_buf, err_cap, "invalid bytecode: inconsistent host export function visibility/symbol key");
+                ykvm_free_module(mod);
+                return NULL;
+            }
+        }
+    }
+
+    if (!read_u32(&r, &mod->test_entry_count) || mod->test_entry_count > 1000000u || (size_t)mod->test_entry_count > (r.size - r.pos) / 9u) {
+        snprintf(err_buf, err_cap, "invalid bytecode: bad test entry count");
+        ykvm_free_module(mod);
+        return NULL;
+    }
+    if (mod->test_entry_count > 0u) {
+        mod->test_entries = (YkVmTestEntry*)calloc(mod->test_entry_count, sizeof(YkVmTestEntry));
+        if (mod->test_entries == NULL) {
+            snprintf(err_buf, err_cap, "out of memory");
+            ykvm_free_module(mod);
+            return NULL;
+        }
+        for (uint32_t ti = 0u; ti < mod->test_entry_count; ++ti) {
+            if (!read_str(&r, &mod->test_entries[ti].symbol, NULL) || mod->test_entries[ti].symbol[0] == '\0' || !read_u32(&r, &mod->test_entries[ti].func_idx) || mod->test_entries[ti].func_idx >= mod->func_count ||
+                mod->funcs[mod->test_entries[ti].func_idx].param_count != 0u) {
+                snprintf(err_buf, err_cap, "invalid bytecode: bad test entry descriptor");
+                ykvm_free_module(mod);
+                return NULL;
+            }
+        }
+    }
+
+    /* 热替换稳定迁移身份与结构布局指纹尾段（.ykb 2.0 强制要求） */
+    for (uint32_t ti = 0u; ti < mod->type_count; ++ti) {
+        YkVmTypeEntry* te = &mod->types[ti];
+        if (!read_u8(&r, &te->mig_kind) || te->mig_kind > (uint8_t)YK_YKB_TMIG_LOCAL_NOMINAL || !read_str(&r, &te->mig_primary_key, NULL) || !read_str(&r, &te->mig_fallback_key, NULL) || !read_u64(&r, &te->mig_layout_hash)) {
+            snprintf(err_buf, err_cap, "invalid bytecode: malformed type migration metadata");
+            ykvm_free_module(mod);
+            return NULL;
+        }
+    }
+    for (uint32_t gi = 0u; gi < mod->global_count; ++gi) {
+        YkVmGlobalDesc* gd = &mod->global_descs[gi];
+        if (!read_u8(&r, &gd->mig_flags) || (gd->mig_flags & 0xF0u) != 0u || !read_str(&r, &gd->mig_primary_key, NULL) || gd->mig_primary_key[0] == '\0' || !read_str(&r, &gd->mig_fallback_key, NULL) ||
+            !read_str(&r, &gd->mig_type_key, NULL) || gd->mig_type_key[0] == '\0' || !read_u64(&r, &gd->mig_layout_hash)) {
+            snprintf(err_buf, err_cap, "invalid bytecode: malformed global migration metadata");
+            ykvm_free_module(mod);
+            return NULL;
+        }
+    }
+    for (uint32_t si = 0u; si < mod->singleton_count; ++si) {
+        YkVmSingleton* sg = &mod->singletons[si];
+        if (!read_u32(&r, &sg->type_idx) || sg->type_idx >= mod->type_count || mod->types[sg->type_idx].desc.kind != YK_TYPE_CLASS || !read_str(&r, &sg->mig_primary_key, NULL) || sg->mig_primary_key[0] == '\0' ||
+            !read_str(&r, &sg->mig_fallback_key, NULL)) {
+            snprintf(err_buf, err_cap, "invalid bytecode: malformed singleton migration metadata");
+            ykvm_free_module(mod);
+            return NULL;
+        }
+    }
+    for (uint32_t fi = 0u; fi < mod->func_count; ++fi) {
+        YkVmFunction* fn = &mod->funcs[fi];
+        if (!read_u8(&r, &fn->mig_closure_kind) || fn->mig_closure_kind > (uint8_t)YK_YKB_FN_LOCAL || !read_str(&r, &fn->mig_primary_key, NULL) || !read_str(&r, &fn->mig_fallback_key, NULL) || !read_u64(&r, &fn->mig_call_sig_hash) ||
+            !read_u64(&r, &fn->mig_vslot_sig_hash) || !read_u32(&r, &fn->mig_closure_env_type_idx) || !read_u64(&r, &fn->mig_closure_env_layout_hash)) {
+            snprintf(err_buf, err_cap, "invalid bytecode: malformed function migration metadata");
+            ykvm_free_module(mod);
+            return NULL;
+        }
+        if (fn->mig_closure_env_type_idx != UINT32_MAX &&
+            (fn->mig_closure_env_type_idx >= mod->type_count || mod->types[fn->mig_closure_env_type_idx].desc.kind != YK_TYPE_CLASS || mod->types[fn->mig_closure_env_type_idx].desc.heap_size < sizeof(YkObjHeader))) {
+            snprintf(err_buf, err_cap, "invalid bytecode: invalid closure env type index");
+            ykvm_free_module(mod);
+            return NULL;
+        }
+    }
+    mod->has_hotswap_meta = 1u;
 
     if (r.pos != r.size) {
         snprintf(err_buf, err_cap, "invalid bytecode: trailing bytes at end of module");
@@ -2423,6 +2548,7 @@ void ykvm_free_module(YkVmModule* mod) {
     if (mod->funcs != NULL) {
         for (uint32_t i = 0; i < mod->func_count; ++i) {
             free(mod->funcs[i].name);
+            free(mod->funcs[i].closure_type_sig);
             free(mod->funcs[i].external_param_modes);
             free(mod->funcs[i].local_type_indices);
             free(mod->funcs[i].reg_agg_offsets);
@@ -2534,5 +2660,27 @@ void ykvm_free_module(YkVmModule* mod) {
         free(mod->callback_sig_params);
     }
     free(mod->callback_sigs);
+    if (mod->host_funcs != NULL) {
+        for (uint32_t hi = 0u; hi < mod->host_func_count; ++hi) {
+            YkHostExportFuncDesc* hf = &mod->host_funcs[hi];
+            free((void*)hf->qualified_name);
+            free((void*)hf->short_name);
+            if (hf->param_type_sigs != NULL) {
+                for (uint32_t pi = 0u; pi < hf->param_count; ++pi) {
+                    free((void*)hf->param_type_sigs[pi]);
+                }
+                free((void*)hf->param_type_sigs);
+            }
+            free((void*)hf->ret_type_sig);
+            free((void*)hf->export_symbol_key);
+        }
+        free(mod->host_funcs);
+    }
+    if (mod->test_entries != NULL) {
+        for (uint32_t ti = 0u; ti < mod->test_entry_count; ++ti) {
+            free(mod->test_entries[ti].symbol);
+        }
+        free(mod->test_entries);
+    }
     free(mod);
 }

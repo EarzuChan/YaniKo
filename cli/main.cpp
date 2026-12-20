@@ -259,7 +259,8 @@ bool resolveImageSupportObj(const SdkPaths& sdk, const yk::cli::LlvmToolchain& l
         return false;
     }
 
-    std::filesystem::path cachedObj = sdk.cacheDir / taggedName;
+    std::string cachedName = "ykimage_support_" + std::string(arch == yk::cli::TargetArch::Arm64 ? "arm64" : "x64") + "_abi" + std::to_string(YK_RUNTIME_ABI_VERSION) + ".obj";
+    std::filesystem::path cachedObj = sdk.cacheDir / cachedName;
     std::vector<std::filesystem::path> deps = {
         sdk.imageSupportSrc,
         sdk.includeDir / "yaniko" / "aot.h",
@@ -567,8 +568,7 @@ int runModuleSequenceInSpace(const RunSequenceArgs& args) {
         size_t passed = 0;
         auto mode = args.useFiles ? "AOT" : "VM";
         for (auto& entry : *testRegistry) {
-            uint64_t result = 0;
-            auto status = yk_space_call(space, entryName, entry.symbol.c_str(), nullptr, &result);
+            auto status = yk_space_call_test_entry(space, entryName, entry.symbol.c_str());
             if (status == YK_OK)
                 ++passed;
             std::cout << (status == YK_OK ? "[PASS] " : "[FAIL] ") << mode << " " << entry.name << "\n";
@@ -804,7 +804,8 @@ int runWatchInSpace(const WatchRunArgs& args) {
             std::cerr << "[watch] " << (ev->message != nullptr ? ev->message : "hot-replaced") << " (generation " << ev->generation << ")\n";
             flushCliStreams();
             if (!args.onReloadFunc.empty()) {
-                YkStatus cst = yk_space_call(space, args.entryModule.c_str(), args.onReloadFunc.c_str(), nullptr, nullptr);
+                YkHostFuncSig reloadSig{0u, 0u, nullptr, "Unit"};
+                YkStatus cst = yk_space_call(space, args.entryModule.c_str(), args.onReloadFunc.c_str(), &reloadSig, nullptr, nullptr);
                 if (cst != YK_OK && cst != YK_ERR_PANIC) {
                     std::cerr << "[watch] reload callback '" << args.onReloadFunc << "' failed: " << yk_space_last_error(space) << "\n";
                 }

@@ -1191,12 +1191,12 @@ void TypeChecker::analyzeBoundGenericRuntimeDemands(const std::vector<ModuleFile
         return;
     }
 
-    // 快速探测是否存在任何包含运行期类型检查或转换的非 std 泛型模板（或插件逻辑改写）
+    // 快速探测是否存在任何包含运行期类型检查、转换或闭包创建的非 std 泛型模板（或插件逻辑改写）
     auto exprHasRuntimeTypeCheckOrCast = [](auto& self, const AstExpr* e) -> bool {
         if (e == nullptr) {
             return false;
         }
-        if (e->kind == AstExpr::Kind::TypeCheck || e->kind == AstExpr::Kind::TypeCast) {
+        if (e->kind == AstExpr::Kind::TypeCheck || e->kind == AstExpr::Kind::TypeCast || e->kind == AstExpr::Kind::Lambda || e->kind == AstExpr::Kind::FuncRef) {
             return true;
         }
         for (const auto& we : e->whenEntries) {
@@ -1510,9 +1510,31 @@ void TypeChecker::analyzeBoundGenericRuntimeDemands(const std::vector<ModuleFile
         }
     };
 
+    std::unordered_set<const HirExpr*> inlinedClosureCreates;
     auto scanBoundHirTree = [&](auto& self, const HirExpr& root, const AstFuncDecl* curFuncDecl, const AstTypeDecl* curOwnerDecl, bool insideLocalClass) -> void {
         walkHir(root, [&]<class N>(const N& node) {
             if constexpr (std::is_same_v<N, HirExpr>) {
+                if ((node.kind == HirExpr::Kind::Call || node.kind == HirExpr::Kind::MethodCall) && node.symbolId < scratchMod.functions.size() && scratchMod.functions[node.symbolId].isInline) {
+                    const auto& calleeFn = scratchMod.functions[node.symbolId];
+                    for (const auto& ca : node.callArgs) {
+                        if (ca.paramIndex >= calleeFn.params.size() || !ca.value) {
+                            continue;
+                        }
+                        bool isNo = (ca.paramIndex < calleeFn.paramIsNoinline.size()) && calleeFn.paramIsNoinline[ca.paramIndex];
+                        TypeId pt = calleeFn.params[ca.paramIndex].type;
+                        bool isFuncParam = trial.m_types.isValid(pt) && trial.m_types.get(trial.m_types.unwrapNullable(pt)).kind == TypeKind::Function;
+                        if (!isNo && isFuncParam && ca.value->kind == HirExpr::Kind::ClosureCreate && ca.value->closureFunc) {
+                            inlinedClosureCreates.insert(ca.value.get());
+                        }
+                    }
+                }
+                if (node.kind == HirExpr::Kind::ClosureCreate && !inlinedClosureCreates.contains(&node)) {
+                    if (trial.m_types.isValid(node.type)) {
+                        HirGenericArgBinding b = trial.classifySymbolicType(node.type);
+                        recordMasksToOwner(b.mentionedOwnerParamMask, curOwnerDecl);
+                        recordMasksToFuncForce(b.mentionedCallerParamMask, curFuncDecl);
+                    }
+                }
                 if (node.kind == HirExpr::Kind::TypeCheck || node.kind == HirExpr::Kind::TypeCast) {
                     if (node.checkEnumVariantOrdinal < 0 && trial.m_types.isValid(node.castTargetType)) {
                         HirGenericArgBinding b = trial.classifySymbolicType(node.castTargetType);

@@ -176,6 +176,7 @@ data struct Tagged(var text: String, val num: Long)
 @Native("host.ext")
 fun extCall(x: Int): Int
 var gText = "init"
+public fun pubCheck(x: Int): Int = x + 1
 fun main(): Int {
     val e = Empty()
     val t = Tagged("abc", 42L)
@@ -185,7 +186,7 @@ fun main(): Int {
         }
     }
     println("${e.toString()} ${t.hashCode()} ${gText}")
-    return extCall(1)
+    return extCall(pubCheck(0))
 }
 )";
     YkCompileOptions opts{};
@@ -203,10 +204,13 @@ fun main(): Int {
     std::string cSource(reinterpret_cast<const char*>(cptr), csz);
     yk_compile_result_destroy(cres);
     YK_ASSERT_CONTAINS(cSource, "yk_panic_str");
-    YK_ASSERT_CONTAINS(cSource, "YK_MODULE_SLOT");
+    YK_ASSERT_TRUE(cSource.find("YK_MODULE_SLOT") == std::string::npos);
+    YK_ASSERT_CONTAINS(cSource, "uint32_t yk_inst");
+    YK_ASSERT_CONTAINS(cSource, "ykc_type_descs");
     YK_ASSERT_CONTAINS(cSource, "YK_MODULE_MAGIC");
     YK_ASSERT_CONTAINS(cSource, "ykc_image_module_desc");
     YK_ASSERT_CONTAINS(cSource, "ykc_exports");
+    YK_ASSERT_CONTAINS(cSource, "ykc_host_funcs");
     assertNoReservedLeadingUnderscoreIdentifiers(cSource);
 }
 
@@ -319,7 +323,7 @@ fun main(): Int = useAll(Handler { it + 5 }, 3)
 )";
     std::string cSource = compileSourceToC11(src, "p4_check", "p4_check.yk");
     YK_ASSERT_CONTAINS(cSource, "YkClosure*");
-    YK_ASSERT_CONTAINS(cSource, "yk_closure_new");
+    YK_ASSERT_CONTAINS(cSource, "yk_aot_closure_new(ykc_sp, yk_inst");
     YK_ASSERT_CONTAINS(cSource, "yk_closure_invoke");
     YK_ASSERT_CONTAINS(cSource, "ykc_clo_");
     YK_ASSERT_TRUE(cSource.find("g_yk_closure_type_desc") == std::string::npos);

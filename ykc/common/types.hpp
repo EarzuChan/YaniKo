@@ -412,6 +412,18 @@ struct HostNativeReq {
     std::string retTypeSig;
 };
 
+struct HostExportFuncContract {
+    std::string qualifiedName;
+    std::string shortName;
+    bool isRootNs = false;
+    uint8_t visibility = 1; // 0=public, 1=internal(含 @PublishedApi), 2=private
+    bool hasHiddenContext = false;
+    std::vector<std::string> paramTypeSigs;
+    std::string retTypeSig;
+    std::string exportSymbolKey;
+    uint64_t sigHash = 0;
+};
+
 struct ComputedCallbackParam {
     uint8_t runtimeKind = 0;
     uint8_t hfaKind = 0;

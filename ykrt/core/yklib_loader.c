@@ -1,3 +1,4 @@
+#include "core/image_meta.h"
 #include "core/space_internal.h"
 #include "core/yklib_format.h"
 
@@ -73,6 +74,57 @@ static const char* arch_tag_name(uint32_t arch) {
     return (arch == YK_YKLIB_ARCH_ARM64) ? "arm64" : "x64";
 }
 
+/* 外层头不能替代包内产物各自的版本与身份：逐一核对内嵌 .ykb 的格式版本与模块名、内嵌 .ykn 的 .ykmeta 运行时 ABI、模块名与机器类型 */
+static YkStatus validate_embedded_artifacts(const YkYklibParsedView* view, uint32_t bc_major, uint32_t bc_minor, char* err_buf, size_t err_cap) {
+    size_t name_len = strlen(view->module_name);
+    if (view->bytecode_data != NULL) {
+        const uint8_t* bc = view->bytecode_data;
+        if (view->bytecode_size < 12u) {
+            format_err_buf(err_buf, err_cap, "truncated embedded .ykb in .yklib archive");
+            return YK_ERR_BAD_MODULE;
+        }
+        uint32_t major = (uint32_t)bc[4] | ((uint32_t)bc[5] << 8u);
+        uint32_t minor = (uint32_t)bc[6] | ((uint32_t)bc[7] << 8u);
+        if (major != YK_BYTECODE_MAJOR_VERSION || minor > YK_YKLIB_EXPECTED_YKB_MINOR || major != bc_major || minor != bc_minor) {
+            format_err_buf(err_buf, err_cap, "embedded .ykb format version %u.%u in .yklib archive does not match the archive header %u.%u or runtime %u.%u; repack the module with a matching toolchain", (unsigned)major, (unsigned)minor,
+                           (unsigned)bc_major, (unsigned)bc_minor, (unsigned)YK_BYTECODE_MAJOR_VERSION, (unsigned)YK_YKLIB_EXPECTED_YKB_MINOR);
+            return YK_ERR_BAD_MODULE;
+        }
+        uint32_t bc_name_len = read_le_u32(bc + 8u);
+        if (bc_name_len != name_len || (size_t)bc_name_len > view->bytecode_size - 12u || memcmp(bc + 12u, view->module_name, name_len) != 0) {
+            format_err_buf(err_buf, err_cap, "embedded .ykb in .yklib archive does not belong to module '%s'", view->module_name);
+            return YK_ERR_BAD_MODULE;
+        }
+    }
+    for (int ai = 0; ai < 2; ++ai) {
+        const uint8_t* pe = (ai == 0) ? view->aot_x64_data : view->aot_arm64_data;
+        size_t pe_size = (ai == 0) ? view->aot_x64_size : view->aot_arm64_size;
+        if (pe == NULL) {
+            continue;
+        }
+        const char* tag = (ai == 0) ? "x64" : "arm64";
+        YkrtImageMetaView meta;
+        YkrtImageMetaStatus ms = ykrt_read_image_meta(pe, pe_size, &meta);
+        if (ms != YKRT_IMAGE_META_OK) {
+            format_err_buf(err_buf, err_cap, "embedded %s .ykn in .yklib archive has no valid .ykmeta image metadata (built by an older toolchain); repack the module with a matching toolchain", tag);
+            return YK_ERR_BAD_MODULE;
+        }
+        if (meta.machine != ((ai == 0) ? 0x8664u : 0xAA64u)) {
+            format_err_buf(err_buf, err_cap, "embedded %s .ykn machine type does not match its .yklib architecture tag", tag);
+            return YK_ERR_BAD_MODULE;
+        }
+        if (meta.abi_version != YK_RUNTIME_ABI_VERSION) {
+            format_err_buf(err_buf, err_cap, "embedded %s .ykn in .yklib archive has runtime ABI version %u, expected %u; repack the module with a matching toolchain", tag, (unsigned)meta.abi_version, (unsigned)YK_RUNTIME_ABI_VERSION);
+            return YK_ERR_BAD_MODULE;
+        }
+        if (strcmp(meta.module_name, view->module_name) != 0) {
+            format_err_buf(err_buf, err_cap, "embedded %s .ykn in .yklib archive belongs to module '%s', not '%s'", tag, meta.module_name, view->module_name);
+            return YK_ERR_BAD_MODULE;
+        }
+    }
+    return YK_OK;
+}
+
 static YkStatus parse_and_validate_yklib(const uint8_t* data, size_t size, YkYklibParsedView* out_view, char* err_buf, size_t err_cap) {
     if (err_buf != NULL && err_cap > 0u) {
         err_buf[0] = '\0';
@@ -113,27 +165,27 @@ static YkStatus parse_and_validate_yklib(const uint8_t* data, size_t size, YkYkl
     uint64_t reserved = read_le_u64(data + 56u);
 
     if (fmt_ver != YK_YKLIB_FORMAT_VERSION) {
-        format_err_buf(err_buf, err_cap, "unsupported .yklib format version %u (expected %u)", (unsigned)fmt_ver, (unsigned)YK_YKLIB_FORMAT_VERSION);
+        format_err_buf(err_buf, err_cap, "unsupported .yklib format version %u (expected %u); repack the module with a matching toolchain", (unsigned)fmt_ver, (unsigned)YK_YKLIB_FORMAT_VERSION);
         return YK_ERR_BAD_MODULE;
     }
     if (comp_abi != YK_YKLIB_EXPECTED_COMPILER_ABI) {
-        format_err_buf(err_buf, err_cap, ".yklib compiler ABI version mismatch: archive has %u, expected %u", (unsigned)comp_abi, (unsigned)YK_YKLIB_EXPECTED_COMPILER_ABI);
+        format_err_buf(err_buf, err_cap, ".yklib compiler ABI version mismatch: archive has %u, expected %u; repack the module with a matching toolchain", (unsigned)comp_abi, (unsigned)YK_YKLIB_EXPECTED_COMPILER_ABI);
         return YK_ERR_BAD_MODULE;
     }
     if (rt_abi != YK_RUNTIME_ABI_VERSION) {
-        format_err_buf(err_buf, err_cap, ".yklib runtime ABI version mismatch: archive has %u, expected %u", (unsigned)rt_abi, (unsigned)YK_RUNTIME_ABI_VERSION);
+        format_err_buf(err_buf, err_cap, ".yklib runtime ABI version mismatch: archive has %u, expected %u; repack the module with a matching toolchain", (unsigned)rt_abi, (unsigned)YK_RUNTIME_ABI_VERSION);
         return YK_ERR_BAD_MODULE;
     }
     if (bc_major != YK_BYTECODE_MAJOR_VERSION) {
-        format_err_buf(err_buf, err_cap, ".yklib bytecode major version mismatch: archive has %u, expected %u", (unsigned)bc_major, (unsigned)YK_BYTECODE_MAJOR_VERSION);
+        format_err_buf(err_buf, err_cap, ".yklib bytecode major version mismatch: archive has %u, expected %u; repack the module with a matching toolchain", (unsigned)bc_major, (unsigned)YK_BYTECODE_MAJOR_VERSION);
         return YK_ERR_BAD_MODULE;
     }
     if (bc_minor > YK_YKLIB_EXPECTED_YKB_MINOR) {
-        format_err_buf(err_buf, err_cap, ".yklib bytecode minor version %u is newer than supported %u", (unsigned)bc_minor, (unsigned)YK_YKLIB_EXPECTED_YKB_MINOR);
+        format_err_buf(err_buf, err_cap, ".yklib bytecode minor version %u is newer than supported %u; repack the module with a matching toolchain", (unsigned)bc_minor, (unsigned)YK_YKLIB_EXPECTED_YKB_MINOR);
         return YK_ERR_BAD_MODULE;
     }
     if (plug_abi != YK_YKLIB_EXPECTED_PLUGIN_ABI) {
-        format_err_buf(err_buf, err_cap, ".yklib plugin ABI version mismatch: archive has %u, expected %u", (unsigned)plug_abi, (unsigned)YK_YKLIB_EXPECTED_PLUGIN_ABI);
+        format_err_buf(err_buf, err_cap, ".yklib plugin ABI version mismatch: archive has %u, expected %u; repack the module with a matching toolchain", (unsigned)plug_abi, (unsigned)YK_YKLIB_EXPECTED_PLUGIN_ABI);
         return YK_ERR_BAD_MODULE;
     }
     if (flags != 0u || reserved != 0ULL) {
@@ -282,7 +334,7 @@ static YkStatus parse_and_validate_yklib(const uint8_t* data, size_t size, YkYkl
             return YK_ERR_BAD_MODULE;
         }
     }
-    return YK_OK;
+    return validate_embedded_artifacts(out_view, bc_major, bc_minor, err_buf, err_cap);
 }
 
 YkStatus yk_yklib_validate(const uint8_t* yklib_data, size_t yklib_size, char* out_module_name, size_t out_name_cap, char* err_buf, size_t err_cap) {

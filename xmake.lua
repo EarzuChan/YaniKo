@@ -76,6 +76,9 @@ target("ykrt_core")
     set_targetdir(yk_lib_dir())
     add_files(
         "ykrt/core/space.c",
+        "ykrt/core/module_instance.c",
+        "ykrt/core/hot_swap_support.c",
+        "ykrt/core/host_call.c",
         "ykrt/core/pe_loader.c",
         "ykrt/core/gc_string.c",
         "ykrt/core/format.c",
@@ -144,6 +147,8 @@ target("ykrt_vm")
     add_deps("ykrt_core")
     add_files(
         "ykrt/vm/ykb_loader.c",
+        "ykrt/vm/vm_compat.c",
+        "ykrt/vm/vm_hotswap.c",
         "ykrt/vm/vm.c"
     )
     add_includedirs("include", { public = true })
@@ -544,7 +549,7 @@ target("yk_tests")
         add_files("tests/plugins/" .. name .. ".c", {defines = {"yk_plugin_pass=yk_memory_" .. name}})
     end
     -- 测试专用副本使用独立符号，避免给发布库增加故障开关。
-    add_files("ykrt/vm/vm.c", "ykc/compiler_api.cpp", "tests/unit/test_m5pre.cpp", {defines = {
+    add_files("ykrt/vm/vm.c", "ykrt/vm/vm_hotswap.c", "ykc/compiler_api.cpp", "tests/unit/test_m5pre.cpp", {defines = {
         "YK_FAULT_TEST", "yk_vm_install=yk_test_vm_install", "compileWithStdToLirDump=testCompileWithStdToLirDump", "yk_compile_with_plugins=yk_test_compile_with_plugins", "yk_compile_linked=yk_test_compile_linked",
         "yk_compile=yk_test_compile", "yk_compile_module=yk_test_compile_module", "yk_compile_succeeded=yk_test_compile_succeeded",
         "yk_compile_diag_at=yk_test_compile_diag_at", "yk_compile_diag_count=yk_test_compile_diag_count", "yk_compile_output_bytes=yk_test_compile_output_bytes",
@@ -641,9 +646,9 @@ if not yk_is_cross() then
         add_rules("yk.common")
         set_targetdir(yk_bin_dir())
         add_deps("ykdev", "ykc", "ykrt_vm", "ykrt_core")
-        add_deps("host_mod_images", "yk_std_modules", "yani", "yk_ext_test", "yk_ext_iso_a", "yk_ext_iso_b", { inherit = false })
-        add_files("tests/host/host_tests.cpp", "tests/host/c11_host_suite.c")
-        add_includedirs("include", "tests/host")
+        add_deps("host_mod_images", "yk_std_modules", "yani", "yk_plugin_context", "yk_ext_test", "yk_ext_iso_a", "yk_ext_iso_b", { inherit = false })
+        add_files("tests/host/host_tests.cpp", "tests/host/c11_host_suite.c", "tests/host/batch2_instance_tests.cpp", "tests/host/batch3_hotswap_tests.cpp", "tests/host/batch4_dev_tests.cpp", "tests/host/batch5_thread_bind_tests.cpp")
+        add_includedirs("include", "tests/host", "ykdev")
         on_load(function(target)
             local arch_tag = is_arch("arm64") and "arm64" or "x64"
             local plat = get_config("plat") or "windows"

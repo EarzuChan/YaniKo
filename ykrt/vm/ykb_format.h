@@ -16,7 +16,7 @@ extern "C" {
 #define YK_YKB_MAGIC_3 0x21u
 
 #define YK_YKB_FORMAT_MAJOR YK_BYTECODE_MAJOR_VERSION
-#define YK_YKB_FORMAT_MINOR 4u
+#define YK_YKB_FORMAT_MINOR 0u
 
 typedef enum YkYkbTypeMigKind {
     YK_YKB_TMIG_STRUCTURAL = 0,

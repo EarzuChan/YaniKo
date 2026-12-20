@@ -16,6 +16,8 @@ typedef struct YkProvenBodyTransition {
     uint64_t proven_new_hash;
 } YkProvenBodyTransition;
 
+/* 每次 VM 热替换成功提交后递增，供 ykdev 核对候选所依据的空间状态（只能在空间所属线程读取） */
+uint64_t ykrt_space_hot_swap_generation(const YkSpace* space);
 YkStatus ykrt_space_hot_replace_modules_proven(YkSpace* space, const YkBytecodePatch* patches, size_t patch_count, const YkProvenBodyTransition* transitions, size_t transition_count);
 
 #ifdef __cplusplus

@@ -1741,6 +1741,7 @@ void TypeChecker::finalizeModuleContractsAndImports(HirModule& mod) {
     mod.hostTypeContracts.clear();
     mod.valueArrayDescs.clear();
     mod.nativeRequirements.clear();
+    mod.hostExportFuncs.clear();
     mod.varBoxValueTypes.clear();
     mod.samWrapperIfaceTypes.clear();
     mod.interfaceContractHashes.clear();
@@ -2519,6 +2520,50 @@ void TypeChecker::finalizeModuleContractsAndImports(HirModule& mod) {
         req.isVal = true;
         req.retTypeSig = m_types.hostTypeSigOf(hg.type);
         mod.nativeRequirements.push_back(std::move(req));
+    }
+
+    // 9. 收集本模块所有非泛型顶层函数的宿主解析与契约元数据（B8-7）
+    for (size_t fi = 0; fi < m_funcSigs.size() && fi < mod.functions.size(); ++fi) {
+        const auto& sig = m_funcSigs[fi];
+        const auto& hf = mod.functions[fi];
+        if (sig.isBuiltin || sig.isPrelude || sig.isDep || sig.isNative || sig.isExternal || sig.isSyntheticExportHelper || sig.isTestEntry || sig.isInline) {
+            continue;
+        }
+        if (!sig.ownerModule.empty() && sig.ownerModule != m_moduleName) {
+            continue;
+        }
+        if (sig.astDecl == nullptr || !sig.astDecl->typeParams.empty()) {
+            continue;
+        }
+        if (m_types.isValid(sig.ownerStructType) || sig.isStructMethod || sig.isClassMethod || sig.isCtor || sig.isSingletonInit || sig.isExtension || sig.isMemberExtension || hf.isClosureEntry) {
+            continue;
+        }
+        HostExportFuncContract he;
+        std::string effNs = sig.ownerNamespace.empty() ? m_moduleName : sig.ownerNamespace;
+        he.isRootNs = (effNs == m_moduleName);
+        he.shortName = sig.name;
+        he.qualifiedName = effNs + "." + sig.name;
+        if (sig.visibility == AstVisibility::Public) {
+            he.visibility = 0u;
+        } else if (sig.visibility == AstVisibility::Internal) {
+            he.visibility = 1u;
+        } else {
+            he.visibility = 2u;
+        }
+        he.hasHiddenContext = (hf.params.size() != sig.paramTypes.size());
+        he.paramTypeSigs.reserve(sig.paramTypes.size());
+        for (TypeId pt : sig.paramTypes) {
+            he.paramTypeSigs.push_back(m_types.hostTypeSigOf(pt));
+        }
+        he.retTypeSig = m_types.hostTypeSigOf(sig.returnType);
+        if (he.visibility == 0u && !he.hasHiddenContext) {
+            he.exportSymbolKey = ensureExportedFuncKey(static_cast<uint32_t>(fi));
+            he.sigHash = mod.functions[fi].sigHash;
+        } else {
+            he.exportSymbolKey.clear();
+            he.sigHash = (hf.sigHash != 0u) ? hf.sigHash : computeFuncSigHash(sig);
+        }
+        mod.hostExportFuncs.push_back(std::move(he));
     }
 }
 

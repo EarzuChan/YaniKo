@@ -69,6 +69,7 @@ typedef struct YkVmExternalImport {
 
 typedef struct YkVmFunction {
     char* name;
+    char* closure_type_sig;
     uint32_t file_index;
     YkFuncInfo func_info;
     uint32_t ret_type_idx;
@@ -137,6 +138,11 @@ typedef struct YkVmGlobalDesc {
     uint64_t mig_layout_hash;
 } YkVmGlobalDesc;
 
+typedef struct YkVmTestEntry {
+    char* symbol;
+    uint32_t func_idx;
+} YkVmTestEntry;
+
 typedef struct YkVmModule {
     uint16_t format_major;
     uint16_t format_minor;
@@ -186,6 +192,10 @@ typedef struct YkVmModule {
     uint32_t callback_sig_count;
     YkCallbackSigDesc* callback_sigs;
     YkCallbackParamDesc** callback_sig_params;
+    uint32_t host_func_count;
+    YkHostExportFuncDesc* host_funcs;
+    uint32_t test_entry_count;
+    YkVmTestEntry* test_entries;
     int32_t init_func_index;
     int32_t main_func_index;
 } YkVmModule;

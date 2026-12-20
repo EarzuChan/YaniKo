@@ -3,6 +3,7 @@
 #include "backend/bytecode_emitter.hpp"
 #include "backend/c11_emitter.hpp"
 #include "compile_result_internal.hpp"
+#include "core/image_meta.h"
 #include "core/yklib_format.h"
 #include "frontend/lexer.hpp"
 #include "frontend/parser.hpp"
@@ -2535,11 +2536,12 @@ bool crossCheckEmbeddedYkb(const uint8_t* ykbData, size_t ykbSize, const YklibMa
 
     for (uint32_t i = 0; i < funcCount; ++i) {
         std::string fname;
+        std::string closureSig;
         uint8_t mutRef = 0, isNat = 0, isExt = 0;
         uint32_t natIdx = 0, extIdx = 0, insnCount = 0, lineCount = 0;
         uint16_t paramCount = 0, regCount = 0;
-        if (!r.readStr(fname) || !r.skip(8u) || !r.readU8(mutRef) || !r.readU8(isNat) || !r.readU32(natIdx) || !r.readU8(isExt) || !r.readU32(extIdx) || !r.readU16(paramCount) || !r.readU16(regCount) || !r.readU32(insnCount) ||
-            !r.readU32(lineCount)) {
+        if (!r.readStr(fname) || !r.readStr(closureSig) || !r.skip(8u) || !r.readU8(mutRef) || !r.readU8(isNat) || !r.readU32(natIdx) || !r.readU8(isExt) || !r.readU32(extIdx) || !r.readU16(paramCount) || !r.readU16(regCount) ||
+            !r.readU32(insnCount) || !r.readU32(lineCount)) {
             outErr = "corrupted embedded .ykb function header";
             return false;
         }
@@ -2657,7 +2659,7 @@ bool crossCheckEmbeddedYkb(const uint8_t* ykbData, size_t ykbSize, const YklibMa
     return true;
 }
 
-bool validateEmbeddedYknPe(const uint8_t* peData, size_t peSize, YkTargetArch expectedArch, std::string& outErr) {
+bool validateEmbeddedYknPe(const uint8_t* peData, size_t peSize, YkTargetArch expectedArch, const std::string& moduleName, std::string& outErr) {
     if (peData == nullptr || peSize < 0x100u || peData[0] != 'M' || peData[1] != 'Z') {
         outErr = "invalid embedded .ykn PE image: missing MZ header";
         return false;
@@ -2671,6 +2673,41 @@ bool validateEmbeddedYknPe(const uint8_t* peData, size_t peSize, YkTargetArch ex
     uint16_t expectedMachine = (expectedArch == YK_ARCH_ARM64) ? 0xAA64u : 0x8664u;
     if (machine != expectedMachine) {
         outErr = "embedded .ykn PE machine architecture does not match .yklib section architecture tag";
+        return false;
+    }
+    // 外层头不能替代内嵌映像自身的 ABI 与身份：无需装载映像即可从 .ykmeta 核对
+    YkrtImageMetaView meta;
+    if (ykrt_read_image_meta(peData, peSize, &meta) != YKRT_IMAGE_META_OK) {
+        outErr = "embedded .ykn has no valid .ykmeta image metadata (built by an older toolchain); repack the module with a matching toolchain";
+        return false;
+    }
+    if (meta.abi_version != YK_RUNTIME_ABI_VERSION) {
+        outErr = "embedded .ykn has runtime ABI version " + std::to_string(meta.abi_version) + ", expected " + std::to_string(YK_RUNTIME_ABI_VERSION) + "; repack the module with a matching toolchain";
+        return false;
+    }
+    if (meta.module_name != moduleName) {
+        outErr = "embedded .ykn belongs to module '" + std::string(meta.module_name) + "', not '" + moduleName + "'";
+        return false;
+    }
+    return true;
+}
+
+// 内嵌 .ykb 的格式版本与模块名须与当前工具链及清单一致，旧版字节码不得借新外层头混入
+bool validateEmbeddedYkbHeader(const uint8_t* ykb, size_t size, const std::string& moduleName, std::string& outErr) {
+    if (ykb == nullptr || size < 12u || ykb[0] != 0x0Du || ykb[1] != 0x00u || ykb[2] != 0x07u || ykb[3] != 0x21u) {
+        outErr = "invalid embedded .ykb in .yklib archive";
+        return false;
+    }
+    uint32_t major = static_cast<uint32_t>(ykb[4]) | (static_cast<uint32_t>(ykb[5]) << 8u);
+    uint32_t minor = static_cast<uint32_t>(ykb[6]) | (static_cast<uint32_t>(ykb[7]) << 8u);
+    if (major != YK_YKB_FORMAT_MAJOR || minor > YK_YKB_FORMAT_MINOR) {
+        outErr = "embedded .ykb format version " + std::to_string(major) + "." + std::to_string(minor) + " is not supported (expected " + std::to_string(YK_YKB_FORMAT_MAJOR) + "." + std::to_string(YK_YKB_FORMAT_MINOR) +
+                 "); repack the module with a matching toolchain";
+        return false;
+    }
+    uint32_t nameLen = static_cast<uint32_t>(ykb[8]) | (static_cast<uint32_t>(ykb[9]) << 8u) | (static_cast<uint32_t>(ykb[10]) << 16u) | (static_cast<uint32_t>(ykb[11]) << 24u);
+    if (nameLen != moduleName.size() || nameLen > size - 12u || std::memcmp(ykb + 12u, moduleName.data(), nameLen) != 0) {
+        outErr = "embedded .ykb does not belong to module '" + moduleName + "'";
         return false;
     }
     return true;
@@ -4851,7 +4888,7 @@ uint64_t readLeU64(const uint8_t* p) {
 }
 
 bool parseOuterSections(const uint8_t* data, size_t size, std::vector<RawSectionSlice>& outSlices, std::string& outErr) {
-    char errBuf[256];
+    char errBuf[512];
     errBuf[0] = '\0';
     if (yk_yklib_validate(data, size, nullptr, 0u, errBuf, sizeof(errBuf)) != YK_OK) {
         outErr = errBuf[0] != '\0' ? std::string(errBuf) : "invalid .yklib archive";
@@ -4930,9 +4967,6 @@ bool validateAndLoadYklib(const uint8_t* data, size_t size, const std::string& e
             ykbSlice = &sl;
         } else if (sl.kind == YK_YKLIB_SEC_AOT_IMAGE) {
             YkTargetArch tarch = (sl.arch == YK_YKLIB_ARCH_ARM64) ? YK_ARCH_ARM64 : YK_ARCH_X64;
-            if (!validateEmbeddedYknPe(sl.ptr, sl.size, tarch, outErr)) {
-                return false;
-            }
             outPkg.aotImages.push_back(YklibAotSlice{tarch, sl.ptr, sl.size});
         }
     }
@@ -4947,6 +4981,14 @@ bool validateAndLoadYklib(const uint8_t* data, size_t size, const std::string& e
     }
     if (!expectedModuleName.empty() && outPkg.manifest.moduleName != expectedModuleName) {
         outErr = "precompiled .yklib module name mismatch: dependency declared as '" + expectedModuleName + "', but archive contains module '" + outPkg.manifest.moduleName + "'";
+        return false;
+    }
+    for (const auto& img : outPkg.aotImages) {
+        if (!validateEmbeddedYknPe(img.data, img.size, img.arch, outPkg.manifest.moduleName, outErr)) {
+            return false;
+        }
+    }
+    if (ykbSlice != nullptr && !validateEmbeddedYkbHeader(ykbSlice->ptr, ykbSlice->size, outPkg.manifest.moduleName, outErr)) {
         return false;
     }
 
@@ -5305,6 +5347,30 @@ bool assembleYklibArchive(const std::vector<uint8_t>& manifestContractSection, c
         uint32_t arch = YK_YKLIB_ARCH_ANY;
         const std::vector<uint8_t>* payload = nullptr;
     };
+    // 打包端拒绝混装：内嵌字节码与各架构映像必须与清单模块及当前工具链版本一致
+    std::string moduleName;
+    if (manifestContractSection.size() >= 4u) {
+        uint32_t nameLen = static_cast<uint32_t>(manifestContractSection[0]) | (static_cast<uint32_t>(manifestContractSection[1]) << 8u) | (static_cast<uint32_t>(manifestContractSection[2]) << 16u) |
+                           (static_cast<uint32_t>(manifestContractSection[3]) << 24u);
+        if (nameLen <= manifestContractSection.size() - 4u) {
+            moduleName.assign(reinterpret_cast<const char*>(manifestContractSection.data() + 4u), nameLen);
+        }
+    }
+    if (moduleName.empty()) {
+        outErr = "cannot assemble .yklib: manifest contract section has no module name";
+        return false;
+    }
+    if (bytecodeSection != nullptr && !bytecodeSection->empty() && !validateEmbeddedYkbHeader(bytecodeSection->data(), bytecodeSection->size(), moduleName, outErr)) {
+        outErr = "cannot assemble .yklib: " + outErr;
+        return false;
+    }
+    for (const auto& img : aotImages) {
+        if (!img.yknBytes.empty() && !validateEmbeddedYknPe(img.yknBytes.data(), img.yknBytes.size(), img.arch, moduleName, outErr)) {
+            outErr = "cannot assemble .yklib: " + outErr;
+            return false;
+        }
+    }
+
     std::vector<PendingSec> secs;
     secs.push_back(PendingSec{YK_YKLIB_SEC_MANIFEST_CONTRACT, YK_YKLIB_ARCH_ANY, &manifestContractSection});
     secs.push_back(PendingSec{YK_YKLIB_SEC_TYPED_HIR, YK_YKLIB_ARCH_ANY, &typedHirSection});

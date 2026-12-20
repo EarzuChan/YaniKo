@@ -144,10 +144,13 @@ int main(int argc, char** argv) {
     std::filesystem::path casesDir;
     std::filesystem::path extDllPath;
     bool runAot = false;
+    std::string onlyFilter;
 
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
-        if (arg == "--yani" && i + 1 < argc) {
+        if (arg == "--only" && i + 1 < argc) {
+            onlyFilter = argv[++i];
+        } else if (arg == "--yani" && i + 1 < argc) {
             yaniExe = argv[++i];
         } else if (arg == "--yani-host" && i + 1 < argc) {
             yaniHostExe = argv[++i];
@@ -163,6 +166,10 @@ int main(int argc, char** argv) {
     int unitPassed = 0;
     int unitFailed = 0;
     for (const auto& tc : yk::test::registry()) {
+        // 针对性回归：只运行名称包含过滤串的单元测试
+        if (!onlyFilter.empty() && std::string(tc.name).find(onlyFilter) == std::string::npos) {
+            continue;
+        }
         try {
             tc.fn();
             ++unitPassed;

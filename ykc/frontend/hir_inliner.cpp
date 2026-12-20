@@ -146,6 +146,7 @@ protected:
         out->isSingletonInit = src.isSingletonInit;
         out->isClosureEntry = src.isClosureEntry;
         out->isFunctionReference = src.isFunctionReference;
+        out->isTestEntry = src.isTestEntry;
         out->isExported = src.isExported;
         out->isImported = src.isImported;
         out->ownerNamespace = src.ownerNamespace;

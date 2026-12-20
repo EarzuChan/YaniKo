@@ -264,6 +264,7 @@ private:
         AstVisibility visibility = AstVisibility::Internal;
         bool isPrelude = false;
         bool isBuiltin = false;
+        bool isTestEntry = false;
         bool isNative = false;
         std::string nativeName;
         bool isExternal = false;

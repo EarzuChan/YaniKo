@@ -1,3 +1,4 @@
+#include "core/module_instance.h"
 #include "core/space_internal.h"
 
 #include <stdio.h>
@@ -17,7 +18,8 @@ static const uint32_t g_gc_size_classes[YKRT_GC_NUM_SIZE_CLASSES] = {
     16u, 32u, 48u, 64u, 80u, 96u, 112u, 128u, 160u, 192u, 224u, 256u, 320u, 384u, 448u, 512u, 640u, 768u, 1024u, 1536u, 2048u, 3072u, 4096u,
 };
 
-static void str_vwrap_to_string(YkSpace* space, void* args, void* ret) {
+static void str_vwrap_to_string(YkSpace* space, uint32_t inst_id, void* args, void* ret) {
+    (void)inst_id;
     (void)space;
     const YkString* self = NULL;
     if (args != NULL) {
@@ -28,7 +30,8 @@ static void str_vwrap_to_string(YkSpace* space, void* args, void* ret) {
     }
 }
 
-static void str_vwrap_hash_code(YkSpace* space, void* args, void* ret) {
+static void str_vwrap_hash_code(YkSpace* space, uint32_t inst_id, void* args, void* ret) {
+    (void)inst_id;
     (void)space;
     const YkString* self = NULL;
     if (args != NULL) {
@@ -40,7 +43,8 @@ static void str_vwrap_hash_code(YkSpace* space, void* args, void* ret) {
     }
 }
 
-static void str_vwrap_equals(YkSpace* space, void* args, void* ret) {
+static void str_vwrap_equals(YkSpace* space, uint32_t inst_id, void* args, void* ret) {
+    (void)inst_id;
     (void)space;
     struct {
         const YkString* self;
@@ -55,7 +59,8 @@ static void str_vwrap_equals(YkSpace* space, void* args, void* ret) {
     }
 }
 
-static void str_vwrap_compare_to(YkSpace* space, void* args, void* ret) {
+static void str_vwrap_compare_to(YkSpace* space, uint32_t inst_id, void* args, void* ret) {
+    (void)inst_id;
     (void)space;
     struct {
         const YkString* self;
@@ -70,7 +75,8 @@ static void str_vwrap_compare_to(YkSpace* space, void* args, void* ret) {
     }
 }
 
-static void default_vwrap_to_string(YkSpace* space, void* args, void* ret) {
+static void default_vwrap_to_string(YkSpace* space, uint32_t inst_id, void* args, void* ret) {
+    (void)inst_id;
     void* self = NULL;
     if (args != NULL) {
         memcpy(&self, args, sizeof(self));
@@ -81,7 +87,8 @@ static void default_vwrap_to_string(YkSpace* space, void* args, void* ret) {
     }
 }
 
-static void default_vwrap_hash_code(YkSpace* space, void* args, void* ret) {
+static void default_vwrap_hash_code(YkSpace* space, uint32_t inst_id, void* args, void* ret) {
+    (void)inst_id;
     void* self = NULL;
     if (args != NULL) {
         memcpy(&self, args, sizeof(self));
@@ -92,7 +99,8 @@ static void default_vwrap_hash_code(YkSpace* space, void* args, void* ret) {
     }
 }
 
-static void default_vwrap_equals(YkSpace* space, void* args, void* ret) {
+static void default_vwrap_equals(YkSpace* space, uint32_t inst_id, void* args, void* ret) {
+    (void)inst_id;
     (void)space;
     struct {
         void* self;
@@ -257,6 +265,67 @@ static void gc_root_visitor(void* ctx, void* obj) {
     gc_mark_object((YkSpace*)ctx, obj);
 }
 
+static void gc_push_version_work(YkSpace* space, void* vm_version, uint32_t aot_inst_id) {
+    if (space->gc_version_top >= space->gc_version_cap) {
+        size_t new_cap = (space->gc_version_cap == 0u) ? 16u : (space->gc_version_cap * 2u);
+        YkGcVersionWork* grown = (YkGcVersionWork*)realloc(space->gc_version_stack, sizeof(YkGcVersionWork) * new_cap);
+        if (grown == NULL) {
+            yk_panic(space, "out of memory expanding GC version stack");
+        }
+        space->gc_version_stack = grown;
+        space->gc_version_cap = new_cap;
+    }
+    space->gc_version_stack[space->gc_version_top].vm_version = vm_version;
+    space->gc_version_stack[space->gc_version_top].aot_inst_id = aot_inst_id;
+    ++space->gc_version_top;
+}
+
+/* 执行版本可达性：本轮首次标记的 AOT 实例追踪其导入目标，首次标记的退役 VM 版本再追踪常量、导入与转发目标 */
+static void gc_mark_aot_instance(YkSpace* space, uint32_t inst_id) {
+    YkAotModuleInstance* inst = ykrt_aot_instance_at(space, inst_id);
+    if (inst == NULL || inst->gc_epoch == space->gc_version_epoch) {
+        return;
+    }
+    inst->gc_epoch = space->gc_version_epoch;
+    gc_push_version_work(space, NULL, inst_id);
+}
+
+static void gc_mark_vm_version(YkSpace* space, void* version) {
+    YkVmVersionHeader* vh = (YkVmVersionHeader*)version;
+    if (vh == NULL || vh->gc_epoch == space->gc_version_epoch) {
+        return;
+    }
+    vh->gc_epoch = space->gc_version_epoch;
+    if (vh->retired != 0u) {
+        gc_push_version_work(space, version, 0u);
+    }
+}
+
+/* 宿主自建的可空值或内联数组包装节点没有版本归属，沿元素描述符找到模块描述符后保活其执行版本 */
+static void gc_mark_desc_versions(YkSpace* space, const YkTypeDesc* td) {
+    for (uint32_t depth = 0u; td != NULL && depth < 64u; ++depth) {
+        if (td->aot_inst_id != 0u) {
+            gc_mark_aot_instance(space, td->aot_inst_id);
+            return;
+        }
+        if (td->vm_module != NULL) {
+            gc_mark_vm_version(space, td->vm_module);
+            return;
+        }
+        td = td->elem_desc;
+    }
+}
+
+static void gc_version_visitor(void* ctx, void* vm_version, uint32_t aot_inst_id) {
+    YkSpace* space = (YkSpace*)ctx;
+    if (vm_version != NULL) {
+        gc_mark_vm_version(space, vm_version);
+    }
+    if (aot_inst_id != 0u) {
+        gc_mark_aot_instance(space, aot_inst_id);
+    }
+}
+
 static void gc_scan_sub_fields(const void* base, uint32_t sub_count, const YkGcSubField* subs, YkRootVisitFn visitor, void* ctx) {
     if (base == NULL || subs == NULL || sub_count == 0u || visitor == NULL) {
         return;
@@ -355,6 +424,19 @@ static void gc_mark_children(YkSpace* space, const YkObjHeader* hdr) {
     if (td == NULL) {
         return;
     }
+    if (td->aot_inst_id != 0u) {
+        gc_mark_aot_instance(space, td->aot_inst_id);
+    } else if (td->vm_module != NULL) {
+        gc_mark_vm_version(space, td->vm_module);
+    }
+    if (td->kind == YK_TYPE_CLOSURE) {
+        const YkClosure* c = (const YkClosure*)hdr;
+        if (c->origin == YK_CLOSURE_ORIGIN_AOT) {
+            gc_mark_aot_instance(space, c->aot_inst_id);
+        } else if (c->origin == YK_CLOSURE_ORIGIN_VM && c->vm_ctx != NULL) {
+            gc_mark_vm_version(space, ((const YkVmClosureCtxHeader*)c->vm_ctx)->version);
+        }
+    }
     if (td->kind == YK_TYPE_HOST_CLOSURE_ENV) {
         const YkHostClosureEnv* env = (const YkHostClosureEnv*)hdr;
         for (uint32_t idx = 0u; idx < env->captured_ref_count; ++idx) {
@@ -385,9 +467,23 @@ static void gc_mark_children(YkSpace* space, const YkObjHeader* hdr) {
 }
 
 static void gc_drain_mark_stack(YkSpace* space) {
-    while (space->gc_mark_top > 0u) {
-        const YkObjHeader* hdr = space->gc_mark_stack[--space->gc_mark_top];
-        gc_mark_children(space, hdr);
+    for (;;) {
+        while (space->gc_mark_top > 0u) {
+            const YkObjHeader* hdr = space->gc_mark_stack[--space->gc_mark_top];
+            gc_mark_children(space, hdr);
+        }
+        if (space->gc_version_top == 0u) {
+            break;
+        }
+        YkGcVersionWork w = space->gc_version_stack[--space->gc_version_top];
+        if (w.aot_inst_id != 0u) {
+            const YkAotModuleInstance* inst = ykrt_aot_instance_at(space, w.aot_inst_id);
+            if (inst != NULL) {
+                ykrt_aot_instance_trace(inst, gc_version_visitor, space);
+            }
+        } else if (w.vm_version != NULL) {
+            ykrt_trace_retired_vm_version(space, w.vm_version, gc_root_visitor, gc_version_visitor, space);
+        }
     }
 }
 
@@ -431,6 +527,9 @@ static void gc_mark_all_roots(YkSpace* space) {
     /* 1. 遍历 AOT 与 VM 共用的统一帧链 Shadow Stack（无条件指针槽 + 条件值类型根槽） */
     const YkFrame* frame = space->top_frame;
     while (frame != NULL) {
+        if (frame->inst_id != 0u) {
+            gc_mark_aot_instance(space, frame->inst_id);
+        }
         for (uint32_t i = 0u; i < frame->nroots; ++i) {
             gc_mark_object(space, frame->roots[i]);
         }
@@ -452,14 +551,13 @@ static void gc_mark_all_roots(YkSpace* space) {
         }
     }
 
-    /* 2. 遍历活跃 AOT 模块的全局引用偏移、条件全局子字段与 object 单例槽（跳过已回滚退役槽） */
-    if (space->modules != NULL) {
-        for (uint32_t mi = 0u; mi < space->module_cap; ++mi) {
-            if (space->modules[mi].failed != 0u) {
-                continue;
-            }
-            const YkModuleDesc* desc = space->modules[mi].desc;
-            const uint8_t* globals = (const uint8_t*)space->modules[mi].globals;
+    /* 2. 遍历活跃 AOT 实例的全局引用偏移、条件全局子字段与 object 单例槽（失败实例的状态已清零，仅按可达性保留） */
+    {
+        for (uint32_t mi = 0u; mi < space->aot_active_count; ++mi) {
+            const YkAotModuleInstance* inst = space->aot_active[mi];
+            gc_mark_aot_instance(space, inst->inst_id);
+            const YkModuleDesc* desc = inst->desc;
+            const uint8_t* globals = (const uint8_t*)inst->globals;
             if (desc != NULL && globals != NULL) {
                 if (desc->global_ref_count > 0u && desc->global_ref_offsets != NULL) {
                     for (uint32_t gi = 0u; gi < desc->global_ref_count; ++gi) {
@@ -472,9 +570,9 @@ static void gc_mark_all_roots(YkSpace* space) {
                     gc_scan_sub_fields(globals, desc->global_sub_field_count, desc->global_sub_fields, gc_root_visitor, space);
                 }
             }
-            if (desc != NULL && space->modules[mi].singletons != NULL) {
+            if (desc != NULL && inst->singletons != NULL) {
                 for (uint32_t si = 0u; si < desc->singleton_count; ++si) {
-                    gc_mark_object(space, space->modules[mi].singletons[si].instance);
+                    gc_mark_object(space, inst->singletons[si].instance);
                 }
             }
         }
@@ -488,6 +586,7 @@ static void gc_mark_all_roots(YkSpace* space) {
         const YkValueRoot* vr = space->value_roots;
         while (vr != NULL) {
             if (vr->gc_desc != NULL && vr->data != NULL) {
+                gc_mark_desc_versions(space, vr->gc_desc);
                 ykrt_gc_scan_value(vr->data, vr->gc_desc, gc_root_visitor, space);
             }
             vr = vr->next;
@@ -523,8 +622,15 @@ static void gc_mark_all_roots(YkSpace* space) {
         }
     }
 
+    /* 3b. 热替换候选期间撤销日志中的存量对象与闭包是临时根，保证失败回滚时写回的仍是原对象 */
+    if (space->hot_swap_undo != NULL) {
+        for (size_t ui = 0u; ui < space->hot_swap_undo->count; ++ui) {
+            gc_mark_object(space, space->hot_swap_undo->entries[ui].obj);
+        }
+    }
+
     /* 4. 回调 VM 扫描常量串表、VM 全局变量与活跃寄存器/聚合帧根 */
-    ykrt_scan_vm_roots(space, gc_root_visitor, space);
+    ykrt_scan_vm_roots(space, gc_root_visitor, gc_version_visitor, space);
 }
 
 int ykrt_gc_reserve_host_cleanup(YkSpace* space) {
@@ -622,6 +728,8 @@ static void gc_finalize_dead_wrappers(YkSpace* space) {
                 gc_finalize_one_native_wrapper(space, (YkNativeWrapper*)cur);
             } else if (td != NULL && td->kind == YK_TYPE_HOST_CLOSURE_ENV) {
                 YkHostClosureEnv* env = (YkHostClosureEnv*)cur;
+                free(env->owned_type_sig);
+                env->owned_type_sig = NULL;
                 if (env->cleanup != NULL) {
                     gc_enqueue_host_cleanup(space, env->cleanup, env->user_data);
                     env->cleanup = NULL;
@@ -750,11 +858,18 @@ static void gc_sweep(YkSpace* space) {
 
 static void gc_collect_locked(YkSpace* space) {
     space->gc_mark_top = 0u;
+    space->gc_version_top = 0u;
+    if (++space->gc_version_epoch == 0u) {
+        space->gc_version_epoch = 1u;
+    }
     gc_mark_all_roots(space);
     gc_drain_mark_stack(space);
     gc_finalize_dead_wrappers(space);
     gc_sweep(space);
     gc_run_pending_host_cleanups(space);
+    /* 依赖旧描述符的清扫、Finalizer 与宿主清理全部结束后，才物理释放本轮不可达的退役执行版本 */
+    ykrt_release_unmarked_vm_versions(space, space->gc_version_epoch);
+    ykrt_aot_instances_release_unmarked(space, space->gc_version_epoch);
 }
 
 void ykrt_gc_init_space(YkSpace* space) {
@@ -785,6 +900,8 @@ void ykrt_gc_destroy_space(YkSpace* space) {
             gc_finalize_one_native_wrapper(space, (YkNativeWrapper*)cur);
         } else if (td != NULL && td->kind == YK_TYPE_HOST_CLOSURE_ENV) {
             YkHostClosureEnv* env = (YkHostClosureEnv*)cur;
+            free(env->owned_type_sig);
+            env->owned_type_sig = NULL;
             if (env->cleanup != NULL) {
                 gc_enqueue_host_cleanup(space, env->cleanup, env->user_data);
                 env->cleanup = NULL;
@@ -834,6 +951,10 @@ void ykrt_gc_destroy_space(YkSpace* space) {
     space->gc_mark_stack = NULL;
     space->gc_mark_cap = 0u;
     space->gc_mark_top = 0u;
+    free(space->gc_version_stack);
+    space->gc_version_stack = NULL;
+    space->gc_version_cap = 0u;
+    space->gc_version_top = 0u;
     free(space->explicit_roots);
     space->explicit_roots = NULL;
     space->explicit_root_count = 0u;
@@ -847,9 +968,13 @@ void ykrt_gc_destroy_space(YkSpace* space) {
     space->gc_heap_blocks_bytes = 0u;
 }
 
-void yk_gc_collect(YkSpace* space) {
+YkStatus yk_gc_collect(YkSpace* space) {
     if (space == NULL) {
-        return;
+        return YK_ERR_INVALID_ARG;
+    }
+    YkStatus ast = ykrt_space_check_thread_affinity(space);
+    if (ast != YK_OK) {
+        return ast;
     }
     if (space->in_finalizer || space->in_host_cleanup) {
         yk_panic(space, "GC collection is forbidden inside a finalizer");
@@ -857,12 +982,16 @@ void yk_gc_collect(YkSpace* space) {
     ykrt_space_enter(space);
     gc_collect_locked(space);
     ykrt_space_leave(space);
+    return YK_OK;
 }
 
 int yk_gc_step(YkSpace* space, size_t work_budget) {
     (void)work_budget;
     if (space == NULL) {
         return 0;
+    }
+    if (ykrt_space_check_thread_affinity(space) != YK_OK) {
+        return -1;
     }
     if (space->in_finalizer || space->in_host_cleanup) {
         yk_panic(space, "GC step is forbidden inside a finalizer");
@@ -894,10 +1023,13 @@ void yk_gc_stats(const YkSpace* space, YkGcStats* out_stats) {
     out_stats->heap_blocks_bytes = space->gc_heap_blocks_bytes;
 }
 
-void yk_space_set_gc_stress(YkSpace* space, int enabled) {
-    if (space != NULL) {
-        space->gc_stress = (enabled != 0) ? 1 : 0;
+YkStatus yk_space_set_gc_stress(YkSpace* space, int enabled) {
+    if (space == NULL) {
+        return YK_ERR_INVALID_ARG;
     }
+    YKRT_GATE_OR_RETURN(space);
+    space->gc_stress = (enabled != 0) ? 1 : 0;
+    return YK_OK;
 }
 
 int yk_space_get_gc_stress(const YkSpace* space) {
@@ -1076,24 +1208,29 @@ uint64_t yk_native_handle_tag(const YkNativeHandle* handle) {
     return (handle != NULL) ? handle->type_tag : 0ULL;
 }
 
-YkClosure* yk_closure_new(YkSpace* space, YkClosureEntryFn entry, void* env, uint32_t param_count) {
+static YkClosure* closure_new_with_origin(YkSpace* space, uint32_t origin, uint32_t aot_inst_id, YkClosureEntryFn entry, void* env, void* vm_ctx, uint32_t param_count, const char* type_sig) {
     YkClosure* c = (YkClosure*)yk_alloc(space, &g_yk_closure_type_desc, sizeof(YkClosure));
     c->id_hash = 0u;
     c->param_count = param_count;
     c->entry = entry;
     c->env = env;
-    c->vm_ctx = NULL;
+    c->vm_ctx = vm_ctx;
+    c->type_sig = type_sig;
+    c->origin = origin;
+    c->aot_inst_id = aot_inst_id;
     return c;
 }
 
-YkClosure* ykrt_vm_closure_new(YkSpace* space, void* env, void* vm_ctx, uint32_t param_count) {
-    YkClosure* c = (YkClosure*)yk_alloc(space, &g_yk_closure_type_desc, sizeof(YkClosure));
-    c->id_hash = 0u;
-    c->param_count = param_count;
-    c->entry = ykrt_vm_closure_trampoline;
-    c->env = env;
-    c->vm_ctx = vm_ctx;
-    return c;
+YkClosure* yk_closure_new(YkSpace* space, YkClosureEntryFn entry, void* env, uint32_t param_count, const char* type_sig) {
+    return closure_new_with_origin(space, YK_CLOSURE_ORIGIN_HOST, 0u, entry, env, NULL, param_count, type_sig);
+}
+
+YkClosure* yk_aot_closure_new(YkSpace* space, uint32_t inst_id, YkClosureEntryFn entry, void* env, uint32_t param_count, const char* type_sig) {
+    return closure_new_with_origin(space, YK_CLOSURE_ORIGIN_AOT, inst_id, entry, env, (void*)(uintptr_t)inst_id, param_count, type_sig);
+}
+
+YkClosure* ykrt_vm_closure_new(YkSpace* space, void* env, void* vm_ctx, uint32_t param_count, const char* type_sig) {
+    return closure_new_with_origin(space, YK_CLOSURE_ORIGIN_VM, 0u, ykrt_vm_closure_trampoline, env, vm_ctx, param_count, type_sig);
 }
 
 int32_t yk_object_identity_hash(YkSpace* space, void* obj) {
@@ -1270,7 +1407,7 @@ void yk_vcall(YkSpace* space, void* obj, uint64_t iface_id, uint32_t slot_idx, v
         yk_panic(space, "missing virtual dispatch target");
     }
     if (entry->aot_fn != NULL) {
-        entry->aot_fn(space, args, ret);
+        entry->aot_fn(space, td->aot_inst_id, args, ret);
     } else if (entry->vm_func_idx != UINT32_MAX && td != NULL && td->vm_module != NULL) {
         ykrt_call_vm_vmethod(space, td->vm_module, entry->vm_func_idx, args, ret);
     } else {
@@ -1287,7 +1424,7 @@ YkString* yk_any_to_string(YkSpace* space, void* obj) {
         const YkVMethodEntry* entry = &td->base_vtable[YK_BASE_VSLOT_TO_STRING];
         if (entry->aot_fn != NULL) {
             YkString* out = NULL;
-            entry->aot_fn(space, &obj, &out);
+            entry->aot_fn(space, td->aot_inst_id, &obj, &out);
             return out;
         }
         if (entry->vm_func_idx != UINT32_MAX && td->vm_module != NULL) {
@@ -1308,7 +1445,7 @@ int32_t yk_any_hash_code(YkSpace* space, void* obj) {
         const YkVMethodEntry* entry = &td->base_vtable[YK_BASE_VSLOT_HASH_CODE];
         if (entry->aot_fn != NULL) {
             int32_t out = 0;
-            entry->aot_fn(space, &obj, &out);
+            entry->aot_fn(space, td->aot_inst_id, &obj, &out);
             return out;
         }
         if (entry->vm_func_idx != UINT32_MAX && td->vm_module != NULL) {
@@ -1337,7 +1474,7 @@ uint8_t yk_any_equals(YkSpace* space, void* a, void* b) {
         } args = {a, b};
         if (entry->aot_fn != NULL) {
             uint8_t out = 0u;
-            entry->aot_fn(space, &args, &out);
+            entry->aot_fn(space, ta->aot_inst_id, &args, &out);
             return out;
         }
         if (entry->vm_func_idx != UINT32_MAX && ta->vm_module != NULL) {
@@ -1349,9 +1486,13 @@ uint8_t yk_any_equals(YkSpace* space, void* a, void* b) {
     return (uint8_t)(a == b);
 }
 
-void yk_root_add(YkSpace* space, void* obj) {
+YkStatus yk_root_add(YkSpace* space, void* obj) {
     if (space == NULL || obj == NULL) {
-        return;
+        return YK_ERR_INVALID_ARG;
+    }
+    YkStatus ast = ykrt_space_check_thread_affinity(space);
+    if (ast != YK_OK) {
+        return ast;
     }
     if (space->in_finalizer || space->in_host_cleanup) {
         yk_panic(space, "explicit root modification is forbidden inside a finalizer");
@@ -1359,7 +1500,7 @@ void yk_root_add(YkSpace* space, void* obj) {
     for (uint32_t i = 0; i < space->explicit_root_count; ++i) {
         if (space->explicit_roots[i].obj == obj) {
             ++space->explicit_roots[i].ref_count;
-            return;
+            return YK_OK;
         }
     }
     if (space->explicit_root_count >= space->explicit_root_cap) {
@@ -1374,11 +1515,16 @@ void yk_root_add(YkSpace* space, void* obj) {
     space->explicit_roots[space->explicit_root_count].obj = obj;
     space->explicit_roots[space->explicit_root_count].ref_count = 1u;
     ++space->explicit_root_count;
+    return YK_OK;
 }
 
-void yk_root_remove(YkSpace* space, void* obj) {
+YkStatus yk_root_remove(YkSpace* space, void* obj) {
     if (space == NULL || obj == NULL) {
-        return;
+        return YK_ERR_INVALID_ARG;
+    }
+    YkStatus ast = ykrt_space_check_thread_affinity(space);
+    if (ast != YK_OK) {
+        return ast;
     }
     if (space->in_finalizer) {
         yk_panic(space, "explicit root modification is forbidden inside a finalizer");
@@ -1391,9 +1537,10 @@ void yk_root_remove(YkSpace* space, void* obj) {
                 space->explicit_roots[i] = space->explicit_roots[space->explicit_root_count - 1u];
                 --space->explicit_root_count;
             }
-            return;
+            return YK_OK;
         }
     }
+    return YK_ERR_NOT_FOUND;
 }
 
 static uint32_t utf8_step(const uint8_t* bytes, uint32_t len, uint32_t pos, int* out_valid) {
@@ -1465,6 +1612,9 @@ static uint32_t utf8_step(const uint8_t* bytes, uint32_t len, uint32_t pos, int*
 YkString* yk_string_new(YkSpace* space, const char* utf8, uint32_t byte_len) {
     if (space == NULL) {
         yk_panic(NULL, "cannot create String without active space");
+    }
+    if (ykrt_space_check_thread_affinity(space) != YK_OK) {
+        return NULL;
     }
     if (utf8 == NULL || byte_len == 0) {
         YkString* empty = (YkString*)yk_alloc(space, &g_yk_string_type_desc, offsetof(YkString, data) + 1u);
@@ -1806,6 +1956,23 @@ YkRawArray* yk_raw_array_new(YkSpace* space, const YkTypeDesc* type_desc, int32_
     arr->length = (uint32_t)length;
     arr->data_offset = (uint32_t)data_off;
     return arr;
+}
+
+/* AOT 生成代码按映像内静态描述符的模块序号盖上当前实例的描述符副本 */
+static const YkTypeDesc* aot_instance_desc(YkSpace* space, uint32_t inst_id, const YkTypeDesc* static_td) {
+    const YkAotModuleInstance* inst = ykrt_aot_instance_at(space, inst_id);
+    if (inst == NULL || inst->type_descs == NULL || static_td == NULL || static_td->module_td_index >= inst->desc->type_desc_count) {
+        yk_panic(space, "invalid module instance type descriptor");
+    }
+    return &inst->type_descs[static_td->module_td_index];
+}
+
+void* yk_aot_alloc(YkSpace* space, uint32_t inst_id, const YkTypeDesc* type_desc, size_t size) {
+    return yk_alloc(space, aot_instance_desc(space, inst_id, type_desc), size);
+}
+
+YkRawArray* yk_aot_raw_array_new(YkSpace* space, uint32_t inst_id, const YkTypeDesc* type_desc, int32_t length) {
+    return yk_raw_array_new(space, aot_instance_desc(space, inst_id, type_desc), length);
 }
 
 int32_t yk_raw_array_len(const YkRawArray* arr) {

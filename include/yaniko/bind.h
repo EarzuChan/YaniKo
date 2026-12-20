@@ -286,6 +286,47 @@ static inline YkStatus yk_bind_host_closure(YkSpace* space, const char* return_t
     return yk_closure_from_host(space, &sig, fn, user_data, cleanup, captured_ref_count, captured_refs, out_closure);
 }
 
+/* 顶层公开函数显式句柄解析、一次性强签名调用、隐式契约解绑与强签名闭包调用内联辅助（B8-7） */
+static inline YkStatus yk_bind_resolve_func0(YkSpace* space, const char* module_name, const char* func_name, const char* return_type, YkFuncHandle** out_handle) {
+    YkHostFuncSig sig = {0u, 0u, NULL, return_type};
+    return yk_space_resolve_func(space, module_name, func_name, &sig, out_handle);
+}
+
+static inline YkStatus yk_bind_resolve_func(YkSpace* space, const char* module_name, const char* func_name, const char* return_type, uint32_t param_count, const char* const* param_types, YkFuncHandle** out_handle) {
+    YkHostFuncSig sig = {0u, param_count, param_types, return_type};
+    return yk_space_resolve_func(space, module_name, func_name, &sig, out_handle);
+}
+
+static inline YkStatus yk_bind_call_func0(YkSpace* space, const char* module_name, const char* func_name, const char* return_type, void* out_ret) {
+    YkHostFuncSig sig = {0u, 0u, NULL, return_type};
+    return yk_space_call(space, module_name, func_name, &sig, NULL, out_ret);
+}
+
+static inline YkStatus yk_bind_call_func(YkSpace* space, const char* module_name, const char* func_name, const char* return_type, uint32_t param_count, const char* const* param_types, void* args, void* out_ret) {
+    YkHostFuncSig sig = {0u, param_count, param_types, return_type};
+    return yk_space_call(space, module_name, func_name, &sig, args, out_ret);
+}
+
+static inline YkStatus yk_bind_unbind_call0(YkSpace* space, const char* module_name, const char* func_name, const char* return_type) {
+    YkHostFuncSig sig = {0u, 0u, NULL, return_type};
+    return yk_space_unbind_call(space, module_name, func_name, &sig);
+}
+
+static inline YkStatus yk_bind_unbind_call(YkSpace* space, const char* module_name, const char* func_name, const char* return_type, uint32_t param_count, const char* const* param_types) {
+    YkHostFuncSig sig = {0u, param_count, param_types, return_type};
+    return yk_space_unbind_call(space, module_name, func_name, &sig);
+}
+
+static inline YkStatus yk_bind_closure_call0(YkSpace* space, YkClosure* closure, const char* return_type, void* out_ret) {
+    YkHostFuncSig sig = {0u, 0u, NULL, return_type};
+    return yk_closure_call(space, closure, &sig, NULL, out_ret);
+}
+
+static inline YkStatus yk_bind_closure_call(YkSpace* space, YkClosure* closure, const char* return_type, uint32_t param_count, const char* const* param_types, void* args, void* out_ret) {
+    YkHostFuncSig sig = {0u, param_count, param_types, return_type};
+    return yk_closure_call(space, closure, &sig, args, out_ret);
+}
+
 #ifdef __cplusplus
 }
 #endif
@@ -334,7 +375,9 @@ static inline YkStatus yk_bind_host_closure(YkSpace* space, const char* return_t
         YkNativeHandle*: _Alignof(YkNativeHandle*),                                                                                                                                                                                            \
         const YkNativeHandle*: _Alignof(const YkNativeHandle*),                                                                                                                                                                                \
         YkArray*: _Alignof(YkArray*),                                                                                                                                                                                                          \
-        const YkArray*: _Alignof(const YkArray*))
+        const YkArray*: _Alignof(const YkArray*),                                                                                                                                                                                              \
+        YkFuncHandle*: _Alignof(YkFuncHandle*),                                                                                                                                                                                                \
+        const YkFuncHandle*: _Alignof(const YkFuncHandle*))
 
 /* C11 struct / enum 字段声明式描述宏（嵌套自定义 struct / enum / 数组字段请使用 YK_FIELD_T 或 YK_FIELD_STRUCT） */
 #define YK_FIELD(CStruct, member, type_sig_str) {#member, (type_sig_str), (uint32_t)offsetof(CStruct, member), (uint32_t)sizeof(((CStruct*)0)->member), (uint32_t)YK_BIND_ALIGNOF_EXPR_(((CStruct*)0)->member)}
@@ -476,6 +519,26 @@ static inline YkStatus yk_bind_host_closure(YkSpace* space, const char* return_t
 #define YK_HOST_CLOSURE(space, fn_ptr, user_data_ptr, cleanup_fn, captured_ref_count, captured_refs_ptr, out_closure_ptr, ret_sig_str, ...)                                                                                                    \
     yk_bind_host_closure((space), (ret_sig_str), (uint32_t)(sizeof((const char* const[]){__VA_ARGS__}) / sizeof(const char*)), (const char* const[]){__VA_ARGS__}, (fn_ptr), (user_data_ptr), (cleanup_fn), (captured_ref_count),              \
                          (captured_refs_ptr), (out_closure_ptr))
+
+#define YK_RESOLVE_FUNC0(space, module_name_str, func_name_str, ret_sig_str, out_handle_ptr) yk_bind_resolve_func0((space), (module_name_str), (func_name_str), (ret_sig_str), (out_handle_ptr))
+
+#define YK_RESOLVE_FUNC(space, module_name_str, func_name_str, ret_sig_str, out_handle_ptr, ...)                                                                                                                                               \
+    yk_bind_resolve_func((space), (module_name_str), (func_name_str), (ret_sig_str), (uint32_t)(sizeof((const char* const[]){__VA_ARGS__}) / sizeof(const char*)), (const char* const[]){__VA_ARGS__}, (out_handle_ptr))
+
+#define YK_CALL_FUNC0(space, module_name_str, func_name_str, ret_sig_str, out_ret_ptr) yk_bind_call_func0((space), (module_name_str), (func_name_str), (ret_sig_str), (out_ret_ptr))
+
+#define YK_CALL_FUNC(space, module_name_str, func_name_str, ret_sig_str, args_ptr, out_ret_ptr, ...)                                                                                                                                           \
+    yk_bind_call_func((space), (module_name_str), (func_name_str), (ret_sig_str), (uint32_t)(sizeof((const char* const[]){__VA_ARGS__}) / sizeof(const char*)), (const char* const[]){__VA_ARGS__}, (args_ptr), (out_ret_ptr))
+
+#define YK_UNBIND_CALL0(space, module_name_str, func_name_str, ret_sig_str) yk_bind_unbind_call0((space), (module_name_str), (func_name_str), (ret_sig_str))
+
+#define YK_UNBIND_CALL(space, module_name_str, func_name_str, ret_sig_str, ...)                                                                                                                                                                \
+    yk_bind_unbind_call((space), (module_name_str), (func_name_str), (ret_sig_str), (uint32_t)(sizeof((const char* const[]){__VA_ARGS__}) / sizeof(const char*)), (const char* const[]){__VA_ARGS__})
+
+#define YK_CLOSURE_CALL0(space, closure_ptr, ret_sig_str, out_ret_ptr) yk_bind_closure_call0((space), (closure_ptr), (ret_sig_str), (out_ret_ptr))
+
+#define YK_CLOSURE_CALL(space, closure_ptr, ret_sig_str, args_ptr, out_ret_ptr, ...)                                                                                                                                                           \
+    yk_bind_closure_call((space), (closure_ptr), (ret_sig_str), (uint32_t)(sizeof((const char* const[]){__VA_ARGS__}) / sizeof(const char*)), (const char* const[]){__VA_ARGS__}, (args_ptr), (out_ret_ptr))
 
 #endif /* !defined(__cplusplus) */
 
