@@ -1,5 +1,7 @@
 #include "core/host_call.h"
+#include "core/hot_swap_txn.h"
 #include "core/module_instance.h"
+#include "core/type_sig.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -19,6 +21,9 @@ struct YkFuncHandle {
     size_t* param_offsets;
     char* ret_type_sig;
     uint8_t is_void_ret;
+    /* 候选初始化期间取得的句柄记录事务号；事务回滚后永久失效，不再随同名函数重新生效 */
+    uint8_t failed;
+    uint64_t txn_id;
 };
 
 static size_t align_up_sz(size_t v, size_t a) {
@@ -137,87 +142,6 @@ void ykrt_host_destroy_space_bindings(YkSpace* space) {
     space->implicit_call_binding_cap = 0u;
 }
 
-/* 校验规范函数类型签名 Fn(P0,P1,...)->R 的括号配对与返回段结构 */
-static int validate_fn_type_sig_rec(const char* sig, size_t sig_len, const char** out_ret_sig, size_t* out_ret_len, uint32_t depth) {
-    if (sig == NULL || sig_len < 7u || depth > 32u || memcmp(sig, "Fn(", 3u) != 0) {
-        return 0;
-    }
-    int paren_depth = 1;
-    int angle_depth = 0;
-    size_t close_pos = SIZE_MAX;
-    size_t param_start = 3u;
-    for (size_t i = 3u; i < sig_len; ++i) {
-        char ch = sig[i];
-        if (ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n') {
-            return 0;
-        }
-        if (ch == '(') {
-            ++paren_depth;
-        } else if (ch == ')') {
-            --paren_depth;
-            if (paren_depth == 0) {
-                if (angle_depth != 0) {
-                    return 0;
-                }
-                close_pos = i;
-                break;
-            }
-        } else if (ch == '<') {
-            ++angle_depth;
-        } else if (ch == '>' && !(i > 0u && sig[i - 1u] == '-')) {
-            --angle_depth;
-            if (angle_depth < 0) {
-                return 0;
-            }
-        } else if (ch == ',' && paren_depth == 1 && angle_depth == 0) {
-            if (i == param_start) {
-                return 0;
-            }
-            size_t plen = i - param_start;
-            if (plen >= 3u && memcmp(sig + param_start, "Fn(", 3u) == 0 && !validate_fn_type_sig_rec(sig + param_start, plen, NULL, NULL, depth + 1u)) {
-                return 0;
-            }
-            param_start = i + 1u;
-        }
-    }
-    if (close_pos == SIZE_MAX) {
-        return 0;
-    }
-    if (close_pos > 3u) {
-        if (param_start == close_pos) {
-            return 0;
-        }
-        size_t plen = close_pos - param_start;
-        if (plen >= 3u && memcmp(sig + param_start, "Fn(", 3u) == 0 && !validate_fn_type_sig_rec(sig + param_start, plen, NULL, NULL, depth + 1u)) {
-            return 0;
-        }
-    }
-    if (close_pos + 3u >= sig_len || sig[close_pos + 1u] != '-' || sig[close_pos + 2u] != '>') {
-        return 0;
-    }
-    const char* ret_s = sig + close_pos + 3u;
-    size_t ret_l = sig_len - (close_pos + 3u);
-    for (size_t i = 0u; i < ret_l; ++i) {
-        if (ret_s[i] == ' ' || ret_s[i] == '\t' || ret_s[i] == '\r' || ret_s[i] == '\n') {
-            return 0;
-        }
-    }
-    if (ret_l >= 3u && memcmp(ret_s, "Fn(", 3u) == 0 && !validate_fn_type_sig_rec(ret_s, ret_l, NULL, NULL, depth + 1u)) {
-        return 0;
-    }
-    if (out_ret_sig != NULL) {
-        *out_ret_sig = ret_s;
-    }
-    if (out_ret_len != NULL) {
-        *out_ret_len = ret_l;
-    }
-    return 1;
-}
-
-int ykrt_is_valid_fn_type_sig(const char* sig, size_t sig_len, const char** out_ret_sig, size_t* out_ret_len) {
-    return validate_fn_type_sig_rec(sig, sig_len, out_ret_sig, out_ret_len, 0u);
-}
-
 static int format_fn_sig_into(const YkHostFuncSig* sig, char* stack_buf, size_t stack_cap, char** out_str, char** out_heap) {
     *out_str = NULL;
     *out_heap = NULL;
@@ -277,532 +201,6 @@ char* ykrt_format_canonical_fn_sig(const YkHostFuncSig* sig) {
     return heap;
 }
 
-typedef struct YkSpaceOwnScanCtx {
-    const YkSpace* space;
-    int ok;
-} YkSpaceOwnScanCtx;
-
-static void check_space_own_visitor(void* ctx_ptr, void* obj) {
-    YkSpaceOwnScanCtx* ctx = (YkSpaceOwnScanCtx*)ctx_ptr;
-    if (!ctx->ok || obj == NULL) {
-        return;
-    }
-    if (!ykrt_gc_owns_object(ctx->space, obj)) {
-        ctx->ok = 0;
-    }
-}
-
-/* 深度核对任意跨界值、引用、数组与嵌套闭包的真实运行期类型及闭包签名（B8-7 / R03） */
-YkStatus ykrt_validate_value_against_sig(YkSpace* space, const char* loading_mod, uint32_t loading_type_count, const YkTypeContractDesc* loading_types, const char* sig, size_t sig_len, const void* val_ptr, int allow_unloaded_nominal,
-                                         int ref_slot_only, char* err_buf, size_t err_cap, uint32_t depth) {
-    if (space == NULL || sig == NULL || sig_len == 0u || depth > 32u) {
-        if (err_buf != NULL && err_cap > 0u) {
-            snprintf(err_buf, err_cap, "invalid type signature in value validation");
-        }
-        return YK_ERR_INVALID_ARG;
-    }
-    for (size_t i = 0u; i < sig_len; ++i) {
-        if (sig[i] == ' ' || sig[i] == '\t' || sig[i] == '\r' || sig[i] == '\n') {
-            if (err_buf != NULL && err_cap > 0u) {
-                snprintf(err_buf, err_cap, "malformed whitespace in type signature '%.*s'", (int)sig_len, sig);
-            }
-            return YK_ERR_INVALID_ARG;
-        }
-    }
-
-    if (sig_len == 4u && memcmp(sig, "Unit", 4u) == 0) {
-        if (ref_slot_only) {
-            if (err_buf != NULL && err_cap > 0u) {
-                snprintf(err_buf, err_cap, "value type 'Unit' cannot be provided as an object reference");
-            }
-            return YK_ERR_INVALID_ARG;
-        }
-        return YK_OK;
-    }
-    if (sig_len == 7u && memcmp(sig, "Nothing", 7u) == 0) {
-        if (err_buf != NULL && err_cap > 0u) {
-            snprintf(err_buf, err_cap, "uninhabited type 'Nothing' cannot have a runtime value");
-        }
-        return YK_ERR_INVALID_ARG;
-    }
-    if (ykrt_is_builtin_pure_value_prim_sig(sig, sig_len, NULL, NULL)) {
-        if (ref_slot_only) {
-            if (err_buf != NULL && err_cap > 0u) {
-                snprintf(err_buf, err_cap, "primitive value type '%.*s' cannot be provided as an object reference", (int)sig_len, sig);
-            }
-            return YK_ERR_INVALID_ARG;
-        }
-        return (val_ptr != NULL) ? YK_OK : YK_ERR_INVALID_ARG;
-    }
-    if (val_ptr == NULL) {
-        if (err_buf != NULL && err_cap > 0u) {
-            snprintf(err_buf, err_cap, "null value buffer for type '%.*s'", (int)sig_len, sig);
-        }
-        return YK_ERR_INVALID_ARG;
-    }
-
-    if (sig_len == 8u && memcmp(sig, "Nothing?", 8u) == 0) {
-        void* obj = NULL;
-        memcpy(&obj, val_ptr, sizeof(void*));
-        if (obj != NULL) {
-            if (err_buf != NULL && err_cap > 0u) {
-                snprintf(err_buf, err_cap, "expected null for type 'Nothing?'");
-            }
-            return YK_ERR_INVALID_ARG;
-        }
-        return YK_OK;
-    }
-
-    /* 可空类型：(Fn(...)->R)? 或 T? */
-    if (sig_len >= 2u && sig[sig_len - 1u] == '?') {
-        if (sig[0] == '(' && sig[sig_len - 2u] == ')') {
-            const char* inner = sig + 1u;
-            size_t inner_len = sig_len - 3u;
-            if (!ykrt_is_valid_fn_type_sig(inner, inner_len, NULL, NULL)) {
-                if (err_buf != NULL && err_cap > 0u) {
-                    snprintf(err_buf, err_cap, "malformed nullable function type signature '%.*s'", (int)sig_len, sig);
-                }
-                return YK_ERR_INVALID_ARG;
-            }
-            void* obj = NULL;
-            memcpy(&obj, val_ptr, sizeof(void*));
-            if (obj == NULL) {
-                return YK_OK;
-            }
-            return ykrt_validate_value_against_sig(space, loading_mod, loading_type_count, loading_types, inner, inner_len, val_ptr, allow_unloaded_nominal, ref_slot_only, err_buf, err_cap, depth + 1u);
-        }
-        const char* inner = sig;
-        size_t inner_len = sig_len - 1u;
-        if (inner_len >= 3u && memcmp(inner, "Fn(", 3u) == 0) {
-            if (err_buf != NULL && err_cap > 0u) {
-                snprintf(err_buf, err_cap, "nullable function type must be parenthesized as '(%.*s)?'", (int)inner_len, inner);
-            }
-            return YK_ERR_INVALID_ARG;
-        }
-        YkSigAbiLayout inner_layout;
-        if (ykrt_resolve_sig_abi_layout(space, loading_mod, loading_type_count, loading_types, inner, inner_len, depth + 1u, &inner_layout)) {
-            if (inner_layout.is_ref != 0u) {
-                void* obj = NULL;
-                memcpy(&obj, val_ptr, sizeof(void*));
-                if (obj == NULL) {
-                    return YK_OK;
-                }
-                return ykrt_validate_value_against_sig(space, loading_mod, loading_type_count, loading_types, inner, inner_len, val_ptr, allow_unloaded_nominal, ref_slot_only, err_buf, err_cap, depth + 1u);
-            }
-            if (ref_slot_only) {
-                if (err_buf != NULL && err_cap > 0u) {
-                    snprintf(err_buf, err_cap, "nullable value type '%.*s' cannot be provided as an object reference", (int)sig_len, sig);
-                }
-                return YK_ERR_INVALID_ARG;
-            }
-            uint32_t isz = inner_layout.size > 0u ? inner_layout.size : 1u;
-            uint8_t has = *((const uint8_t*)val_ptr + isz);
-            if (has == 0u) {
-                return YK_OK;
-            }
-            return ykrt_validate_value_against_sig(space, loading_mod, loading_type_count, loading_types, inner, inner_len, val_ptr, allow_unloaded_nominal, 0, err_buf, err_cap, depth + 1u);
-        }
-        if (allow_unloaded_nominal && memchr(inner, '.', inner_len) != NULL) {
-            if (ref_slot_only) {
-                void* obj = NULL;
-                memcpy(&obj, val_ptr, sizeof(void*));
-                if (obj == NULL) {
-                    return YK_OK;
-                }
-                return ykrt_validate_value_against_sig(space, loading_mod, loading_type_count, loading_types, inner, inner_len, val_ptr, 1, 1, err_buf, err_cap, depth + 1u);
-            }
-            return YK_OK;
-        }
-        if (err_buf != NULL && err_cap > 0u) {
-            snprintf(err_buf, err_cap, "unknown or non-public nullable target type '%.*s'", (int)sig_len, sig);
-        }
-        return YK_ERR_INVALID_ARG;
-    }
-
-    /* 闭包引用 Fn(P0,...)->R */
-    if (sig_len >= 3u && memcmp(sig, "Fn(", 3u) == 0) {
-        if (!ykrt_is_valid_fn_type_sig(sig, sig_len, NULL, NULL)) {
-            if (err_buf != NULL && err_cap > 0u) {
-                snprintf(err_buf, err_cap, "malformed function type signature '%.*s'", (int)sig_len, sig);
-            }
-            return YK_ERR_INVALID_ARG;
-        }
-        void* obj = NULL;
-        memcpy(&obj, val_ptr, sizeof(void*));
-        if (obj == NULL) {
-            if (err_buf != NULL && err_cap > 0u) {
-                snprintf(err_buf, err_cap, "null closure passed for non-nullable function type '%.*s'", (int)sig_len, sig);
-            }
-            return YK_ERR_INVALID_ARG;
-        }
-        if (!ykrt_gc_owns_object(space, obj) || !yk_is_instance(obj, YK_CLOSURE_TYPE_ID)) {
-            if (err_buf != NULL && err_cap > 0u) {
-                snprintf(err_buf, err_cap, "object is not a valid closure belonging to this space (expected '%.*s')", (int)sig_len, sig);
-            }
-            return YK_ERR_INVALID_ARG;
-        }
-        const YkClosure* clo = (const YkClosure*)obj;
-        if (clo->entry == NULL || clo->type_sig == NULL || strlen(clo->type_sig) != sig_len || memcmp(clo->type_sig, sig, sig_len) != 0) {
-            if (err_buf != NULL && err_cap > 0u) {
-                snprintf(err_buf, err_cap, "closure signature mismatch: expected '%.*s', got '%s'", (int)sig_len, sig, (clo->type_sig != NULL) ? clo->type_sig : "<untyped>");
-            }
-            return YK_ERR_INVALID_ARG;
-        }
-        return YK_OK;
-    }
-
-    /* 内置引用类型：String / AnyRef / NativeHandle */
-    if (sig_len == 6u && memcmp(sig, "String", 6u) == 0) {
-        void* obj = NULL;
-        memcpy(&obj, val_ptr, sizeof(void*));
-        if (obj == NULL || !ykrt_gc_owns_object(space, obj) || !yk_is_instance(obj, YK_STRING_TYPE_ID)) {
-            if (err_buf != NULL && err_cap > 0u) {
-                snprintf(err_buf, err_cap, "value is not a valid non-null 'String' belonging to this space");
-            }
-            return YK_ERR_INVALID_ARG;
-        }
-        return YK_OK;
-    }
-    if (sig_len == 6u && memcmp(sig, "AnyRef", 6u) == 0) {
-        void* obj = NULL;
-        memcpy(&obj, val_ptr, sizeof(void*));
-        if (obj == NULL || !ykrt_gc_owns_object(space, obj)) {
-            if (err_buf != NULL && err_cap > 0u) {
-                snprintf(err_buf, err_cap, "value is not a valid non-null 'AnyRef' belonging to this space");
-            }
-            return YK_ERR_INVALID_ARG;
-        }
-        return YK_OK;
-    }
-    if (sig_len == 12u && memcmp(sig, "NativeHandle", 12u) == 0) {
-        void* obj = NULL;
-        memcpy(&obj, val_ptr, sizeof(void*));
-        if (obj == NULL || !ykrt_gc_owns_object(space, obj) || !yk_is_instance(obj, YK_NATIVE_HANDLE_TYPE_ID)) {
-            if (err_buf != NULL && err_cap > 0u) {
-                snprintf(err_buf, err_cap, "value is not a valid non-null 'NativeHandle' belonging to this space");
-            }
-            return YK_ERR_INVALID_ARG;
-        }
-        return YK_OK;
-    }
-
-    /* 动态数组引用 Array<E> / RawArray<E> */
-    if (((sig_len > 7u && memcmp(sig, "Array<", 6u) == 0) || (sig_len > 10u && memcmp(sig, "RawArray<", 9u) == 0)) && sig[sig_len - 1u] == '>') {
-        size_t pfx = (sig[0] == 'A') ? 6u : 9u;
-        const char* elem_sig = sig + pfx;
-        size_t elem_len = sig_len - pfx - 1u;
-        void* obj = NULL;
-        memcpy(&obj, val_ptr, sizeof(void*));
-        if (obj == NULL || !ykrt_gc_owns_object(space, obj)) {
-            if (err_buf != NULL && err_cap > 0u) {
-                snprintf(err_buf, err_cap, "value is not a valid non-null '%.*s' belonging to this space", (int)sig_len, sig);
-            }
-            return YK_ERR_INVALID_ARG;
-        }
-        const YkTypeDesc* td = ykrt_obj_type_desc((const YkObjHeader*)obj);
-        if (td == NULL || td->kind != YK_TYPE_RAW_ARRAY) {
-            if (err_buf != NULL && err_cap > 0u) {
-                snprintf(err_buf, err_cap, "object is not an Array instance (expected '%.*s')", (int)sig_len, sig);
-            }
-            return YK_ERR_INVALID_ARG;
-        }
-        if (pfx == 6u) {
-            uint64_t expected_arr_tid = 0ULL;
-            if (ykrt_is_builtin_pure_value_prim_sig(elem_sig, elem_len, NULL, NULL)) {
-                expected_arr_tid = ykrt_compute_array_class_type_id(elem_sig, elem_len);
-            } else if (memchr(elem_sig, '<', elem_len) == NULL && elem_sig[elem_len - 1u] != '?') {
-                const YkTypeContractDesc* emt = ykrt_find_type_contract_in_space_or_loading(space, loading_mod, loading_type_count, loading_types, elem_sig, elem_len);
-                if (emt != NULL && (emt->kind == (uint8_t)YK_HOST_TYPE_STRUCT || emt->kind == (uint8_t)YK_HOST_TYPE_ENUM) && (emt->flags & YK_HOST_TYPE_HAS_GC_REFS) == 0u) {
-                    expected_arr_tid = ykrt_compute_array_class_type_id(elem_sig, elem_len);
-                }
-            }
-            if (expected_arr_tid != 0ULL) {
-                if (td->type_id != expected_arr_tid) {
-                    if (err_buf != NULL && err_cap > 0u) {
-                        snprintf(err_buf, err_cap, "value Array element type mismatch for '%.*s'", (int)sig_len, sig);
-                    }
-                    return YK_ERR_INVALID_ARG;
-                }
-                return YK_OK;
-            }
-        }
-        const YkRawArray* arr = (const YkRawArray*)obj;
-        if (arr->length > 0u && td->elem_stride > 0u && !ykrt_is_builtin_pure_value_prim_sig(elem_sig, elem_len, NULL, NULL)) {
-            YkSigAbiLayout elem_layout;
-            if (ykrt_resolve_sig_abi_layout(space, loading_mod, loading_type_count, loading_types, elem_sig, elem_len, depth + 1u, &elem_layout)) {
-                uint32_t need_stride = (uint32_t)align_up_sz(elem_layout.size > 0u ? elem_layout.size : 1u, elem_layout.align > 0u ? elem_layout.align : 1u);
-                if (td->elem_stride != need_stride || ((elem_layout.is_ref != 0u) && td->elem_desc == NULL)) {
-                    if (err_buf != NULL && err_cap > 0u) {
-                        snprintf(err_buf, err_cap, "Array element layout mismatch for '%.*s'", (int)sig_len, sig);
-                    }
-                    return YK_ERR_INVALID_ARG;
-                }
-                const uint8_t* elem_base = (const uint8_t*)arr + arr->data_offset;
-                for (uint32_t idx = 0u; idx < arr->length; ++idx) {
-                    YkStatus est = ykrt_validate_value_against_sig(space, loading_mod, loading_type_count, loading_types, elem_sig, elem_len, elem_base + ((size_t)idx * (size_t)td->elem_stride), allow_unloaded_nominal, 0, err_buf, err_cap,
-                                                                   depth + 1u);
-                    if (est != YK_OK) {
-                        return est;
-                    }
-                }
-            }
-        }
-        return YK_OK;
-    }
-
-    /* 内联定长值数组 InlineArray<E,N> */
-    if (sig_len > 13u && memcmp(sig, "InlineArray<", 12u) == 0 && sig[sig_len - 1u] == '>') {
-        if (ref_slot_only) {
-            if (err_buf != NULL && err_cap > 0u) {
-                snprintf(err_buf, err_cap, "value type '%.*s' cannot be provided as an object reference", (int)sig_len, sig);
-            }
-            return YK_ERR_INVALID_ARG;
-        }
-        const char* inner = sig + 12u;
-        size_t inner_len = sig_len - 13u;
-        int nest = 0;
-        size_t comma_pos = SIZE_MAX;
-        for (size_t i = 0u; i < inner_len; ++i) {
-            char ch = inner[i];
-            if (ch == '<' || ch == '(') {
-                ++nest;
-            } else if ((ch == '>' && !(i > 0u && inner[i - 1u] == '-')) || ch == ')') {
-                --nest;
-            } else if (ch == ',' && nest == 0) {
-                comma_pos = i;
-            }
-        }
-        if (comma_pos == SIZE_MAX || comma_pos == 0u || comma_pos + 1u >= inner_len) {
-            return YK_ERR_INVALID_ARG;
-        }
-        uint64_t arr_len = 0ULL;
-        for (size_t i = comma_pos + 1u; i < inner_len; ++i) {
-            if (inner[i] < '0' || inner[i] > '9') {
-                return YK_ERR_INVALID_ARG;
-            }
-            arr_len = arr_len * 10ULL + (uint64_t)(inner[i] - '0');
-            if (arr_len > 100000000ULL) {
-                return YK_ERR_INVALID_ARG;
-            }
-        }
-        if (ykrt_is_builtin_pure_value_prim_sig(inner, comma_pos, NULL, NULL)) {
-            return YK_OK;
-        }
-        YkSigAbiLayout elem_layout;
-        if (!ykrt_resolve_sig_abi_layout(space, loading_mod, loading_type_count, loading_types, inner, comma_pos, depth + 1u, &elem_layout)) {
-            if (allow_unloaded_nominal) {
-                return YK_OK;
-            }
-            return YK_ERR_INVALID_ARG;
-        }
-        size_t stride = align_up_sz(elem_layout.size > 0u ? elem_layout.size : 1u, elem_layout.align > 0u ? elem_layout.align : 1u);
-        for (uint64_t idx = 0ULL; idx < arr_len; ++idx) {
-            YkStatus est = ykrt_validate_value_against_sig(space, loading_mod, loading_type_count, loading_types, inner, comma_pos, (const uint8_t*)val_ptr + ((size_t)idx * stride), allow_unloaded_nominal, 0, err_buf, err_cap, depth + 1u);
-            if (est != YK_OK) {
-                return est;
-            }
-        }
-        return YK_OK;
-    }
-
-    if (sig_len > 7u && memcmp(sig, "Range<", 6u) == 0 && sig[sig_len - 1u] == '>') {
-        if (ref_slot_only) {
-            return YK_ERR_INVALID_ARG;
-        }
-        return YK_OK;
-    }
-
-    if (memchr(sig, '<', sig_len) != NULL) {
-        if (sig_len > 4u && memcmp(sig, "std.", 4u) == 0) {
-            void* obj = NULL;
-            memcpy(&obj, val_ptr, sizeof(void*));
-            if (obj == NULL || !ykrt_gc_owns_object(space, obj)) {
-                if (err_buf != NULL && err_cap > 0u) {
-                    snprintf(err_buf, err_cap, "value is not a valid non-null '%.*s' belonging to this space", (int)sig_len, sig);
-                }
-                return YK_ERR_INVALID_ARG;
-            }
-            const YkTypeDesc* td = ykrt_obj_type_desc((const YkObjHeader*)obj);
-            if (td == NULL || (td->kind != YK_TYPE_CLASS && td->kind != YK_TYPE_STRING && td->kind != YK_TYPE_RAW_ARRAY)) {
-                if (err_buf != NULL && err_cap > 0u) {
-                    snprintf(err_buf, err_cap, "object is not a valid instance for '%.*s'", (int)sig_len, sig);
-                }
-                return YK_ERR_INVALID_ARG;
-            }
-            return YK_OK;
-        }
-        if (err_buf != NULL && err_cap > 0u) {
-            snprintf(err_buf, err_cap, "unsupported generic host type signature '%.*s'", (int)sig_len, sig);
-        }
-        return YK_ERR_INVALID_ARG;
-    }
-
-    const YkTypeContractDesc* mt = ykrt_find_type_contract_in_space_or_loading(space, loading_mod, loading_type_count, loading_types, sig, sig_len);
-    if (mt == NULL) {
-        if (allow_unloaded_nominal && memchr(sig, '.', sig_len) != NULL) {
-            if (ref_slot_only) {
-                void* obj = NULL;
-                memcpy(&obj, val_ptr, sizeof(void*));
-                if (obj == NULL || !ykrt_gc_owns_object(space, obj)) {
-                    if (err_buf != NULL && err_cap > 0u) {
-                        snprintf(err_buf, err_cap, "provided object for '%.*s' is null or does not belong to this space", (int)sig_len, sig);
-                    }
-                    return YK_ERR_INVALID_ARG;
-                }
-                const YkTypeDesc* td = ykrt_obj_type_desc((const YkObjHeader*)obj);
-                if (td == NULL || td->kind != YK_TYPE_CLASS) {
-                    if (err_buf != NULL && err_cap > 0u) {
-                        snprintf(err_buf, err_cap, "provided object is not a nominal class/interface instance for '%.*s'", (int)sig_len, sig);
-                    }
-                    return YK_ERR_INVALID_ARG;
-                }
-            }
-            return YK_OK;
-        }
-        if (err_buf != NULL && err_cap > 0u) {
-            snprintf(err_buf, err_cap, "type '%.*s' is not loaded as a public host-bindable type in space", (int)sig_len, sig);
-        }
-        return YK_ERR_INVALID_ARG;
-    }
-
-    if (mt->kind == (uint8_t)YK_HOST_TYPE_CLASS || mt->kind == (uint8_t)YK_HOST_TYPE_INTERFACE) {
-        void* obj = NULL;
-        memcpy(&obj, val_ptr, sizeof(void*));
-        if (obj == NULL || !ykrt_gc_owns_object(space, obj) || !yk_is_instance(obj, mt->type_id)) {
-            if (err_buf != NULL && err_cap > 0u) {
-                snprintf(err_buf, err_cap, "object is not a valid instance of '%.*s' in this space", (int)sig_len, sig);
-            }
-            return YK_ERR_INVALID_ARG;
-        }
-        return YK_OK;
-    }
-
-    if (ref_slot_only) {
-        if (err_buf != NULL && err_cap > 0u) {
-            snprintf(err_buf, err_cap, "value type '%.*s' cannot be provided via yk_space_provide_ref", (int)sig_len, sig);
-        }
-        return YK_ERR_INVALID_ARG;
-    }
-
-    if (mt->kind == (uint8_t)YK_HOST_TYPE_STRUCT) {
-        if ((mt->flags & YK_HOST_TYPE_POD_VALUE) != 0u) {
-            return YK_OK;
-        }
-        if ((mt->flags & YK_HOST_TYPE_HAS_GC_REFS) != 0u && mt->value_gc_desc != NULL) {
-            YkSpaceOwnScanCtx own_ctx = {space, 1};
-            ykrt_gc_scan_value(val_ptr, mt->value_gc_desc, check_space_own_visitor, &own_ctx);
-            if (!own_ctx.ok) {
-                if (err_buf != NULL && err_cap > 0u) {
-                    snprintf(err_buf, err_cap, "struct '%.*s' contains a GC reference not owned by this space", (int)sig_len, sig);
-                }
-                return YK_ERR_INVALID_ARG;
-            }
-        }
-        if (mt->field_count > 0u && mt->fields != NULL) {
-            int sub_allow_unloaded = allow_unloaded_nominal || ((mt->flags & YK_HOST_TYPE_HAS_NON_PUBLIC_FIELDS) != 0u);
-            for (uint32_t fi = 0u; fi < mt->field_count; ++fi) {
-                const YkTypeFieldContractDesc* mf = &mt->fields[fi];
-                if (mf->type_sig == NULL) {
-                    continue;
-                }
-                YkStatus fst =
-                    ykrt_validate_value_against_sig(space, loading_mod, loading_type_count, loading_types, mf->type_sig, strlen(mf->type_sig), (const uint8_t*)val_ptr + mf->offset, sub_allow_unloaded, 0, err_buf, err_cap, depth + 1u);
-                if (fst != YK_OK) {
-                    return fst;
-                }
-            }
-        }
-        return YK_OK;
-    }
-
-    if (mt->kind == (uint8_t)YK_HOST_TYPE_ENUM) {
-        uint32_t tag = 0u;
-        memcpy(&tag, val_ptr, sizeof(uint32_t));
-        if (tag >= mt->variant_count) {
-            if (err_buf != NULL && err_cap > 0u) {
-                snprintf(err_buf, err_cap, "enum '%.*s' tag %u is out of range (variant_count=%u)", (int)sig_len, sig, (unsigned)tag, (unsigned)mt->variant_count);
-            }
-            return YK_ERR_INVALID_ARG;
-        }
-        if ((mt->flags & YK_HOST_TYPE_POD_VALUE) != 0u || mt->variants == NULL) {
-            return YK_OK;
-        }
-        if ((mt->flags & YK_HOST_TYPE_HAS_GC_REFS) != 0u && mt->value_gc_desc != NULL) {
-            YkSpaceOwnScanCtx own_ctx = {space, 1};
-            ykrt_gc_scan_value(val_ptr, mt->value_gc_desc, check_space_own_visitor, &own_ctx);
-            if (!own_ctx.ok) {
-                if (err_buf != NULL && err_cap > 0u) {
-                    snprintf(err_buf, err_cap, "enum '%.*s' contains a GC reference not owned by this space", (int)sig_len, sig);
-                }
-                return YK_ERR_INVALID_ARG;
-            }
-        }
-        const YkEnumVariantContractDesc* mv = NULL;
-        if (mt->variants[tag].ordinal == tag) {
-            mv = &mt->variants[tag];
-        } else {
-            for (uint32_t vi = 0u; vi < mt->variant_count; ++vi) {
-                if (mt->variants[vi].ordinal == tag) {
-                    mv = &mt->variants[vi];
-                    break;
-                }
-            }
-        }
-        if (mv == NULL) {
-            return YK_ERR_INVALID_ARG;
-        }
-        for (uint32_t pfi = 0u; pfi < mv->payload_field_count; ++pfi) {
-            const YkTypeFieldContractDesc* pf = &mv->payload_fields[pfi];
-            if (pf->type_sig == NULL) {
-                continue;
-            }
-            YkStatus pst = ykrt_validate_value_against_sig(space, loading_mod, loading_type_count, loading_types, pf->type_sig, strlen(pf->type_sig), (const uint8_t*)val_ptr + pf->offset, 1, 0, err_buf, err_cap, depth + 1u);
-            if (pst != YK_OK) {
-                return pst;
-            }
-        }
-        return YK_OK;
-    }
-
-    return YK_OK;
-}
-
-YkStatus ykrt_validate_host_arg_or_error(YkSpace* space, const char* context_label, const char* sig, size_t sig_len, const void* val_ptr) {
-    if (ykrt_is_builtin_pure_value_prim_sig(sig, sig_len, NULL, NULL)) {
-        return YK_OK;
-    }
-    char err_buf[320];
-    err_buf[0] = '\0';
-    YkStatus st = ykrt_validate_value_against_sig(space, NULL, 0u, NULL, sig, sig_len, val_ptr, 0, 0, err_buf, sizeof(err_buf), 0u);
-    if (st != YK_OK) {
-        if (context_label != NULL && context_label[0] != '\0') {
-            ykrt_space_format_error(space, "%s: %s", context_label, err_buf[0] != '\0' ? err_buf : "argument contract mismatch");
-        } else {
-            ykrt_space_set_error(space, err_buf[0] != '\0' ? err_buf : "argument contract mismatch");
-        }
-    }
-    return st;
-}
-
-YkStatus ykrt_check_native_return(YkSpace* space, const char* module_name, const char* func_label, const char* ret_sig, size_t ret_sig_len, const void* ret_ptr, char* err_buf, size_t err_cap) {
-    if (ret_sig == NULL || ret_sig_len == 0u) {
-        return YK_OK;
-    }
-    if (module_name != NULL && strcmp(module_name, "std") == 0) {
-        return YK_OK;
-    }
-    if ((ret_sig_len == 4u && memcmp(ret_sig, "Unit", 4u) == 0) || (ret_sig_len == 7u && memcmp(ret_sig, "Nothing", 7u) == 0) || ykrt_is_builtin_pure_value_prim_sig(ret_sig, ret_sig_len, NULL, NULL)) {
-        return YK_OK;
-    }
-    char detail[256];
-    detail[0] = '\0';
-    YkStatus st = ykrt_validate_value_against_sig(space, NULL, 0u, NULL, ret_sig, ret_sig_len, ret_ptr, 0, 0, detail, sizeof(detail), 0u);
-    if (st != YK_OK && err_buf != NULL && err_cap > 0u) {
-        snprintf(err_buf, err_cap, "invalid return value from '%s': %s", (func_label != NULL) ? func_label : "<native>", detail[0] != '\0' ? detail : "signature mismatch");
-    }
-    return st;
-}
-
 static int host_func_name_matches(const char* module_name, const char* query_name, const char* entry_qualified, const char* entry_short, uint8_t entry_is_root_ns) {
     if (module_name == NULL || query_name == NULL || entry_qualified == NULL || entry_short == NULL) {
         return 0;
@@ -853,6 +251,14 @@ static YkStatus validate_host_func_sig_input(YkSpace* space, const char* func_na
             ykrt_space_format_error(space, "empty parameter #%u type signature for function '%s'", (unsigned)pi, func_name != NULL ? func_name : "<func>");
             return YK_ERR_INVALID_ARG;
         }
+        if (!ykrt_type_sig_well_formed(sig->param_types[pi], strlen(sig->param_types[pi]))) {
+            ykrt_space_format_error(space, "malformed parameter #%u type signature '%s' for function '%s'", (unsigned)pi, sig->param_types[pi], func_name != NULL ? func_name : "<func>");
+            return YK_ERR_INVALID_ARG;
+        }
+    }
+    if (!ykrt_type_sig_well_formed(sig->return_type, strlen(sig->return_type))) {
+        ykrt_space_format_error(space, "malformed return type signature '%s' for function '%s'", sig->return_type, func_name != NULL ? func_name : "<func>");
+        return YK_ERR_INVALID_ARG;
     }
     return YK_OK;
 }
@@ -983,6 +389,7 @@ static YkStatus register_implicit_call_binding(YkSpace* space, const char* modul
     fresh.ret_type_sig = dup_str(entry->ret_type_sig);
     fresh.export_symbol_key = dup_str(entry->export_symbol_key);
     fresh.sig_hash = entry->sig_hash;
+    fresh.txn_id = ykrt_hot_swap_txn_id(space);
     if (fresh.module_name == NULL || fresh.qualified_name == NULL || fresh.short_name == NULL || fresh.ret_type_sig == NULL || fresh.export_symbol_key == NULL ||
         !dup_str_array(entry->param_type_sigs, entry->param_count, &fresh.param_type_sigs)) {
         free_implicit_binding_contents(&fresh);
@@ -997,15 +404,13 @@ YkStatus yk_space_resolve_func(YkSpace* space, const char* module_name, const ch
     if (out_handle != NULL) {
         *out_handle = NULL;
     }
-    if (space == NULL || out_handle == NULL) {
-        if (ykrt_space_thread_owns(space)) {
-            ykrt_space_set_error(space, "out_handle cannot be null");
-        }
+    if (space == NULL) {
         return YK_ERR_INVALID_ARG;
     }
-    YkStatus tst = ykrt_space_check_thread_access(space);
-    if (tst != YK_OK) {
-        return tst;
+    YKRT_GATE_OR_RETURN(space);
+    if (out_handle == NULL) {
+        ykrt_space_set_error(space, "out_handle cannot be null");
+        return YK_ERR_INVALID_ARG;
     }
 
     int is_aot = 0;
@@ -1023,6 +428,7 @@ YkStatus yk_space_resolve_func(YkSpace* space, const char* module_name, const ch
         return YK_ERR_OOM;
     }
     h->owner_space = space;
+    h->txn_id = ykrt_hot_swap_txn_id(space);
     h->is_aot = is_aot;
     h->aot_desc = aot_desc;
     h->module_name = dup_str(module_name);
@@ -1096,15 +502,16 @@ static int find_owned_handle_index(const YkSpace* space, const YkFuncHandle* han
 }
 
 YkStatus yk_func_handle_release(YkSpace* space, YkFuncHandle* handle) {
-    if (space == NULL || handle == NULL) {
-        if (ykrt_space_thread_owns(space)) {
-            ykrt_space_set_error(space, "handle cannot be null");
-        }
+    if (space == NULL) {
         return YK_ERR_INVALID_ARG;
     }
-    YkStatus tst = ykrt_space_check_thread_access(space);
-    if (tst != YK_OK) {
-        return tst;
+    YkStatus gst = ykrt_space_check_release_access(space);
+    if (gst != YK_OK) {
+        return gst;
+    }
+    if (handle == NULL) {
+        ykrt_space_set_error(space, "handle cannot be null");
+        return YK_ERR_INVALID_ARG;
     }
     uint32_t idx = 0u;
     if (!find_owned_handle_index(space, handle, &idx)) {
@@ -1118,19 +525,21 @@ YkStatus yk_func_handle_release(YkSpace* space, YkFuncHandle* handle) {
 }
 
 YkStatus yk_func_handle_call(YkSpace* space, YkFuncHandle* handle, void* args, void* ret) {
-    if (space == NULL || handle == NULL) {
-        if (ykrt_space_thread_owns(space)) {
-            ykrt_space_set_error(space, "handle cannot be null");
-        }
+    if (space == NULL) {
         return YK_ERR_INVALID_ARG;
     }
-    YkStatus tst = ykrt_space_check_thread_access(space);
-    if (tst != YK_OK) {
-        return tst;
+    YKRT_GATE_OR_RETURN(space);
+    if (handle == NULL) {
+        ykrt_space_set_error(space, "handle cannot be null");
+        return YK_ERR_INVALID_ARG;
     }
     if (!find_owned_handle_index(space, handle, NULL)) {
         ykrt_space_set_error(space, "YkFuncHandle does not belong to this space or has already been released");
         return YK_ERR_INVALID_ARG;
+    }
+    if (handle->failed != 0u) {
+        ykrt_space_format_error(space, "function handle for '%s' was acquired during a failed hot-replace and is permanently invalid", handle->qualified_name);
+        return YK_ERR_DENIED;
     }
     if (handle->param_count > 0u && args == NULL) {
         ykrt_space_format_error(space, "missing argument buffer for function '%s'", handle->qualified_name);
@@ -1170,6 +579,11 @@ YkStatus yk_space_call(YkSpace* space, const char* module_name, const char* func
     if (rst != YK_OK) {
         return rst;
     }
+    /* B8-7：解析成功即按空间去重登记隐式引用，与参数核验结果及函数体是否正常返回无关 */
+    YkStatus bst = register_implicit_call_binding(space, module_name, matched);
+    if (bst != YK_OK) {
+        return bst;
+    }
     if (matched->param_count > 0u && args == NULL) {
         ykrt_space_format_error(space, "missing argument buffer for function '%s'", matched->qualified_name);
         return YK_ERR_INVALID_ARG;
@@ -1198,23 +612,17 @@ YkStatus yk_space_call(YkSpace* space, const char* module_name, const char* func
         off += (size_t)sz;
     }
 
-    YkStatus call_st = ykrt_run_protected_export_call(space, is_aot, aot_desc, module_name, matched->export_symbol_key, matched->param_count > 0u ? args : NULL, ret, NULL);
-    if (call_st != YK_OK) {
-        return call_st;
-    }
-    return register_implicit_call_binding(space, module_name, matched);
+    return ykrt_run_protected_export_call(space, is_aot, aot_desc, module_name, matched->export_symbol_key, matched->param_count > 0u ? args : NULL, ret, NULL);
 }
 
 YkStatus yk_space_unbind_call(YkSpace* space, const char* module_name, const char* func_name, const YkHostFuncSig* sig) {
-    if (space == NULL || module_name == NULL || module_name[0] == '\0' || func_name == NULL || func_name[0] == '\0') {
-        if (ykrt_space_thread_owns(space)) {
-            ykrt_space_set_error(space, "invalid module_name or func_name in yk_space_unbind_call");
-        }
+    if (space == NULL) {
         return YK_ERR_INVALID_ARG;
     }
-    YkStatus tst = ykrt_space_check_thread_access(space);
-    if (tst != YK_OK) {
-        return tst;
+    YKRT_GATE_OR_RETURN(space);
+    if (module_name == NULL || module_name[0] == '\0' || func_name == NULL || func_name[0] == '\0') {
+        ykrt_space_set_error(space, "invalid module_name or func_name in yk_space_unbind_call");
+        return YK_ERR_INVALID_ARG;
     }
     YkStatus sst = validate_host_func_sig_input(space, func_name, sig);
     if (sst != YK_OK) {
@@ -1240,15 +648,13 @@ YkStatus yk_space_unbind_call(YkSpace* space, const char* module_name, const cha
 }
 
 YkStatus yk_space_call_test_entry(YkSpace* space, const char* module_name, const char* entry_symbol) {
-    if (space == NULL || module_name == NULL || module_name[0] == '\0' || entry_symbol == NULL || entry_symbol[0] == '\0') {
-        if (ykrt_space_thread_owns(space)) {
-            ykrt_space_set_error(space, "invalid arguments for yk_space_call_test_entry");
-        }
+    if (space == NULL) {
         return YK_ERR_INVALID_ARG;
     }
-    YkStatus tst = ykrt_space_check_thread_access(space);
-    if (tst != YK_OK) {
-        return tst;
+    YKRT_GATE_OR_RETURN(space);
+    if (module_name == NULL || module_name[0] == '\0' || entry_symbol == NULL || entry_symbol[0] == '\0') {
+        ykrt_space_set_error(space, "invalid arguments for yk_space_call_test_entry");
+        return YK_ERR_INVALID_ARG;
     }
     const YkAotModuleInstance* test_inst = ykrt_aot_instance_find_active(space, module_name);
     if (test_inst != NULL) {
@@ -1265,15 +671,13 @@ YkStatus yk_space_call_test_entry(YkSpace* space, const char* module_name, const
 }
 
 YkStatus yk_closure_call(YkSpace* space, YkClosure* closure, const YkHostFuncSig* sig, void* args, void* ret) {
-    if (space == NULL || closure == NULL || sig == NULL) {
-        if (ykrt_space_thread_owns(space)) {
-            ykrt_space_set_error(space, (closure == NULL) ? "closure is null" : "closure signature descriptor is null");
-        }
+    if (space == NULL) {
         return YK_ERR_INVALID_ARG;
     }
-    YkStatus tst = ykrt_space_check_thread_access(space);
-    if (tst != YK_OK) {
-        return tst;
+    YKRT_GATE_OR_RETURN(space);
+    if (closure == NULL || sig == NULL) {
+        ykrt_space_set_error(space, (closure == NULL) ? "closure is null" : "closure signature descriptor is null");
+        return YK_ERR_INVALID_ARG;
     }
     if (!ykrt_gc_owns_object(space, closure) || !yk_is_instance(closure, YK_CLOSURE_TYPE_ID)) {
         ykrt_space_set_error(space, "expected a closure belonging to this space");
@@ -1291,7 +695,7 @@ YkStatus yk_closure_call(YkSpace* space, YkClosure* closure, const YkHostFuncSig
         ykrt_space_set_error(space, "invalid YkHostFuncSig for yk_closure_call");
         return YK_ERR_INVALID_ARG;
     }
-    if (closure->param_count != sig->param_count || strcmp(closure->type_sig, fn_sig) != 0) {
+    if (closure->param_count != sig->param_count || !ykrt_type_sig_same(closure->type_sig, strlen(closure->type_sig), fn_sig, strlen(fn_sig))) {
         ykrt_space_format_error(space, "closure signature mismatch: caller expected '%s', closure has '%s'", fn_sig, closure->type_sig);
         free(heap_fn_sig);
         return YK_ERR_INVALID_ARG;
@@ -1388,6 +792,9 @@ YkStatus ykrt_host_verify_hot_swap_contracts(YkSpace* space, const YkHotSwapOver
     }
     for (uint32_t i = 0u; i < space->func_handle_count; ++i) {
         const YkFuncHandle* h = space->func_handles[i];
+        if (h->failed != 0u) {
+            continue;
+        }
         YkStatus st = verify_one_protected_contract(space, overlay, h->module_name, h->qualified_name, h->param_count, (const char* const*)h->param_type_sigs, h->ret_type_sig, h->export_symbol_key, h->sig_hash);
         if (st != YK_OK) {
             return st;
@@ -1401,4 +808,36 @@ YkStatus ykrt_host_verify_hot_swap_contracts(YkSpace* space, const YkHotSwapOver
         }
     }
     return YK_OK;
+}
+
+void ykrt_host_bindings_end_txn(YkSpace* space, uint64_t txn_id, int commit) {
+    if (space == NULL || txn_id == 0u) {
+        return;
+    }
+    for (uint32_t i = 0u; i < space->func_handle_count; ++i) {
+        YkFuncHandle* h = space->func_handles[i];
+        if (h->txn_id != txn_id) {
+            continue;
+        }
+        h->txn_id = 0u;
+        if (!commit) {
+            h->failed = 1u;
+        }
+    }
+    uint32_t w = 0u;
+    for (uint32_t i = 0u; i < space->implicit_call_binding_count; ++i) {
+        YkImplicitCallBinding* b = &space->implicit_call_bindings[i];
+        if (b->txn_id == txn_id) {
+            b->txn_id = 0u;
+            if (!commit) {
+                free_implicit_binding_contents(b);
+                continue;
+            }
+        }
+        if (w != i) {
+            space->implicit_call_bindings[w] = *b;
+        }
+        ++w;
+    }
+    space->implicit_call_binding_count = w;
 }

@@ -1522,7 +1522,7 @@ std::vector<uint8_t> emitBytecode(const LirModule& mod, DiagnosticEngine& diag) 
     }
 
     for (const auto& fn : mod.functions) {
-        writeU8(out, fn.migClosureKind);
+        writeU8(out, static_cast<uint8_t>(fn.migClosureKind | (fn.receiverRouted && fn.migClosureKind == 0u ? YK_YKB_FN_RECV_ROUTED : 0u)));
         writeString(out, fn.migPrimaryKey);
         writeString(out, fn.migFallbackKey);
         writeU64(out, fn.migCallSigHash);

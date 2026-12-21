@@ -213,6 +213,8 @@ struct LirFunction {
     std::vector<ExternalParamMode> externalParamModes;
     bool isStructMethod = false;
     bool isCtor = false;
+    // 类成员（含属性访问器与成员扩展）：以第 0 个参数（接收者）所属的执行实例运行（S01）
+    bool receiverRouted = false;
     bool isClosureEntry = false;
     bool isTestEntry = false;
     bool isExported = false;

@@ -1,10 +1,12 @@
 #include "backend/c11_emitter.hpp"
 #include "backend/mangler.hpp"
+#include "vm/ykb_format.h"
 
 #include <cstdio>
 #include <cstring>
 #include <iomanip>
 #include <limits>
+#include <map>
 #include <sstream>
 #include <unordered_map>
 #include <unordered_set>
@@ -734,9 +736,9 @@ C11EmitOutput emitC11(const LirModule& mod) {
 
     // 模块类型描述符表：每个静态描述符记录自身序号，运行时据此为每个装载实例克隆副本
     std::vector<std::string> tdTableSyms;
-    auto tdIndexTail = [&](const std::string& sym) -> std::string {
+    auto tdIndexTail = [&](const std::string& sym, const std::string& memberTail = ", 0u, NULL") -> std::string {
         tdTableSyms.push_back(sym);
-        return ", " + std::to_string(tdTableSyms.size() - 1u) + "u, 0u";
+        return ", " + std::to_string(tdTableSyms.size() - 1u) + "u, 0u" + memberTail;
     };
 
     auto tdRefExpr = [&](TypeId tid) -> std::string {
@@ -869,8 +871,38 @@ C11EmitOutput emitC11(const LirModule& mod) {
             }
         }
     }
+    // 类成员路由（S01）：按所属类收集成员；成员表以统一参数帧包装为入口，供其他实例或 VM 版本经接收者转入
+    std::map<TypeId, std::vector<uint32_t>> routedMembersByClass;
+    std::vector<bool> isRoutedMember(mod.functions.size(), false);
+    for (size_t fi = 0; fi < mod.functions.size(); ++fi) {
+        const auto& rf = mod.functions[fi];
+        if (!rf.receiverRouted || rf.isImported || rf.isNative || rf.isExternal || rf.paramTypes.empty() || rf.migPrimaryKey.empty()) {
+            continue;
+        }
+        routedMembersByClass[mod.types.canonicalOf(rf.paramTypes[0])].push_back(static_cast<uint32_t>(fi));
+        isRoutedMember[fi] = true;
+        markVWrapFunc(static_cast<uint32_t>(fi));
+    }
     for (uint32_t fid : vwrapFuncOrder) {
         out << "static void ykc_vwrap_fn_" << fid << "(YkSpace* ykc_sp, uint32_t yk_inst, void* ykc_args, void* ykc_ret);\n";
+    }
+    auto memberKeyHash = [&](const LirFunction& rf) -> uint64_t { return ykb_member_key_hash(rf.migPrimaryKey.data(), rf.migPrimaryKey.size()); };
+    for (const auto& [ownerTid, fids] : routedMembersByClass) {
+        for (uint32_t fid : fids) {
+            const auto& rf = mod.functions[fid];
+            out << "static const YkMemberKey ykc_mk_" << fid << " = { 0x" << std::hex << memberKeyHash(rf) << "ULL, 0x" << rf.migCallSigHash << std::dec << "ULL, \"" << escapeCString(rf.name) << "\" };\n";
+            out << "typedef struct {\n";
+            for (size_t pi = 0; pi < rf.paramTypes.size(); ++pi) {
+                out << "    " << cTypeName(mod.types, rf.paramTypes[pi]) << " p_" << pi << ";\n";
+            }
+            out << "} YkcMemArgs_" << fid << ";\n";
+        }
+        out << "static const YkMemberEntry ykc_members_" << ownerTid << "[] = {\n";
+        for (size_t mi = 0; mi < fids.size(); ++mi) {
+            const auto& rf = mod.functions[fids[mi]];
+            out << "    { 0x" << std::hex << memberKeyHash(rf) << "ULL, 0x" << rf.migCallSigHash << std::dec << "ULL, ykc_vwrap_fn_" << fids[mi] << " }" << (mi + 1 < fids.size() ? "," : "") << "\n";
+        }
+        out << "};\n";
     }
     if (!vwrapFuncOrder.empty()) {
         out << "\n";
@@ -984,7 +1016,9 @@ C11EmitOutput emitC11(const LirModule& mod) {
                 << "(uint32_t)sizeof(" << ctag << "), " << ti.heapAlign << "u, " << ti.interfaceTypeHashes.size() << "u, " << (!ti.interfaceTypeHashes.empty() ? ("ykc_cls_ifaces_" + std::to_string(tid)) : "NULL") << ", "
                 << (ti.hasBaseVTable ? ("ykc_cls_bvt_" + std::to_string(tid)) : "NULL") << ", " << ti.itable.size() << "u, " << (!ti.itable.empty() ? ("ykc_cls_itable_" + std::to_string(tid)) : "NULL") << ", "
                 << "NULL, " << ti.subFields.size() << "u, " << (!ti.subFields.empty() ? ("ykc_cls_subs_" + std::to_string(tid)) : "NULL") << ", "
-                << "0u, 0u, 0u, NULL, 0u, NULL, " << ti.equalityKey << "ULL" << tdIndexTail("ykc_td_" + std::to_string(tid)) << " };\n\n";
+                << "0u, 0u, 0u, NULL, 0u, NULL, " << ti.equalityKey << "ULL"
+                << tdIndexTail("ykc_td_" + std::to_string(tid), routedMembersByClass.count(tid) != 0u ? (", " + std::to_string(routedMembersByClass[tid].size()) + "u, ykc_members_" + std::to_string(tid)) : std::string(", 0u, NULL"))
+                << " };\n\n";
         }
     }
 
@@ -1270,6 +1304,32 @@ C11EmitOutput emitC11(const LirModule& mod) {
 
         for (size_t pi = 0; pi < fn.paramTypes.size(); ++pi) {
             out << "    (void)ykc_l" << pi << ";\n";
+        }
+        // 成员入口按接收者所属实例执行（S01）：同映像的其他实例直接改用其实例号，其他映像或 VM 版本经成员表转入
+        if (isRoutedMember[fi]) {
+            out << "    if (ykc_l0 != NULL && yk_member_owner_inst(ykc_l0) != yk_inst) {\n";
+            out << "        uint32_t ykc_ri = yk_member_enter(ykc_sp, yk_inst, ykc_l0);\n";
+            out << "        if (ykc_ri == 0u) {\n";
+            out << "            YkcMemArgs_" << fi << " ykc_ma;\n";
+            for (size_t pi = 0; pi < fn.paramTypes.size(); ++pi) {
+                if (isCByPtrParam(mod.types, fn, pi)) {
+                    out << "            memcpy(&ykc_ma.p_" << pi << ", ykc_l" << pi << ", sizeof(ykc_ma.p_" << pi << "));\n";
+                } else {
+                    out << "            ykc_ma.p_" << pi << " = ykc_l" << pi << ";\n";
+                }
+            }
+            if (isVoidRet) {
+                out << "            yk_member_forward(ykc_sp, ykc_l0, &ykc_mk_" << fi << ", &ykc_ma, NULL);\n";
+                out << "            return;\n";
+            } else {
+                out << "            " << cTypeName(mod.types, fn.returnType) << " ykc_mr;\n";
+                out << "            memset(&ykc_mr, 0, sizeof(ykc_mr));\n";
+                out << "            yk_member_forward(ykc_sp, ykc_l0, &ykc_mk_" << fi << ", &ykc_ma, &ykc_mr);\n";
+                out << "            return ykc_mr;\n";
+            }
+            out << "        }\n";
+            out << "        yk_inst = ykc_ri;\n";
+            out << "    }\n";
         }
 
         auto localPtrExpr = [&](uint32_t id) -> std::string {

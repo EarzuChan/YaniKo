@@ -751,7 +751,10 @@ public:
                 return YK_DEV_STATUS_IDLE;
             }
             if (!candidateCurrentUnlocked(*m_readyCandidate)) {
-                // 候选已落后于最新请求或活跃代数：不提交、不推进代数，等待后台按最新请求重新判定
+                // 候选已落后于最新请求或活跃代数：不提交、不推进代数；若它仍是最新请求，只是活跃代数已变，则交后台按当前版本重新判定
+                if (m_readyCandidate->requestSeq == m_requestSeq) {
+                    requestRejudgeUnlocked();
+                }
                 return YK_DEV_STATUS_IDLE;
             }
             cand = std::move(m_readyCandidate);
@@ -809,6 +812,7 @@ public:
                 ++m_generation;
                 newGen = m_generation;
                 m_spaceHotSwapGen = ykrt_space_hot_swap_generation(m_space);
+                bool rejudge = m_readyCandidate.has_value() && m_readyCandidate->baseGeneration != m_generation;
                 m_lastError.clear();
                 updatedNames.reserve(cand->patches.size());
                 for (auto& p : cand->patches) {
@@ -821,6 +825,13 @@ public:
                     rec.activePlan = std::move(p.plan);
                     rec.activeContracts = std::move(p.contracts);
                     updatedNames.push_back(p.moduleName);
+                }
+                // D4：开始执行替换即为提交点；执行期间的保存（含按旧活跃代数编译的候选、因与旧版本相同而判为无变化的保存）在提交后一律按新版本重判，最新保存不丢失
+                for (const auto& [name, rec] : m_modules) {
+                    rejudge = rejudge || (rec.kind == ModuleKind::Bytecode && (rec.pendingHash != rec.activeHash || rec.pendingSources != rec.activeSources));
+                }
+                if (rejudge) {
+                    requestRejudgeUnlocked();
                 }
                 std::string summary = "hot-replaced ";
                 for (size_t i = 0; i < updatedNames.size(); ++i) {
@@ -891,6 +902,14 @@ private:
     YkStatus setErrorUnlocked(YkStatus st, std::string msg) {
         m_lastError = std::move(msg);
         return st;
+    }
+
+    // 丢弃依据旧活跃代数的候选并立即请求后台按最新源码与当前活跃版本重新判定或重编
+    void requestRejudgeUnlocked() {
+        m_readyCandidate.reset();
+        m_workRequested = true;
+        m_immediateWork = true;
+        m_cv.notify_all();
     }
 
     bool candidateCurrentUnlocked(const PreparedCandidate& cand) const {
@@ -1688,6 +1707,12 @@ private:
                 if (m_readyCandidate.has_value() && !candidateMatchesSourcesUnlocked(*m_readyCandidate, latestSources)) {
                     m_readyCandidate.reset();
                 }
+                // 无须编译即完成的请求同样经过测试同步点（未发布候选）
+                runTestHook(lock, [&](const DevTestHooks& h) {
+                    if (h.afterPublish != nullptr) {
+                        h.afterPublish(h.user, seq, false);
+                    }
+                });
                 m_completedSeq = seq;
                 m_compiling = false;
                 m_doneCv.notify_all();

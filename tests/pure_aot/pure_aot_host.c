@@ -59,12 +59,12 @@ static void pure_tex_alloc_native(YkSpace* space, void* args, void* ret) {
 }
 
 static void pure_tex_read_native(YkSpace* space, void* args, void* ret) {
-    (void)space;
     YkNativeHandle* h = NULL;
     if (args != NULL) {
         memcpy(&h, args, sizeof(h));
     }
-    const PureTexNative* t = YK_NATIVE_HANDLE_GET(const PureTexNative, h, PURE_TEX_TAG);
+    void* raw = NULL;
+    const PureTexNative* t = (YK_NATIVE_HANDLE_GET(space, h, PURE_TEX_TAG, &raw) == YK_OK) ? (const PureTexNative*)raw : NULL;
     int32_t val = (t != NULL) ? t->id : -1;
     if (ret != NULL) {
         memcpy(ret, &val, sizeof(val));
@@ -72,12 +72,12 @@ static void pure_tex_read_native(YkSpace* space, void* args, void* ret) {
 }
 
 static void pure_tex_close_native(YkSpace* space, void* args, void* ret) {
-    (void)space;
     YkNativeHandle* h = NULL;
     if (args != NULL) {
         memcpy(&h, args, sizeof(h));
     }
-    PureTexNative* t = YK_NATIVE_HANDLE_TAKE(PureTexNative, h, PURE_TEX_TAG);
+    void* raw = NULL;
+    PureTexNative* t = (YK_NATIVE_HANDLE_TAKE(space, h, PURE_TEX_TAG, &raw) == YK_OK) ? (PureTexNative*)raw : NULL;
     uint8_t closed = 0u;
     if (t != NULL) {
         pure_tex_finalizer(t);
@@ -281,8 +281,16 @@ static int verify_pure_c11_host_ops(YkSpace* space) {
     }
     int dummy_font = 123;
     YkNativeHandle* font_h = yk_native_handle_new(space, PURE_FONT_TAG, &dummy_font, NULL);
-    if (font_h == NULL || yk_native_handle_tag(font_h) != PURE_FONT_TAG || yk_native_handle_get(font_h, PURE_TEX_TAG) != NULL || yk_native_handle_take(font_h, PURE_TEX_TAG) != NULL ||
-        yk_native_handle_get(font_h, PURE_FONT_TAG) != &dummy_font || yk_native_handle_take(font_h, PURE_FONT_TAG) != &dummy_font || yk_native_handle_get(font_h, PURE_FONT_TAG) != NULL) {
+    uint64_t font_tag = 0u;
+    void* nh_ptr = NULL;
+    if (font_h == NULL || yk_native_handle_tag(space, font_h, &font_tag) != YK_OK || font_tag != PURE_FONT_TAG) {
+        return 0;
+    }
+    if (yk_native_handle_get(space, font_h, PURE_TEX_TAG, &nh_ptr) != YK_ERR_INVALID_ARG || nh_ptr != NULL || yk_native_handle_take(space, font_h, PURE_TEX_TAG, &nh_ptr) != YK_ERR_INVALID_ARG || nh_ptr != NULL) {
+        return 0;
+    }
+    if (yk_native_handle_get(space, font_h, PURE_FONT_TAG, &nh_ptr) != YK_OK || nh_ptr != &dummy_font || yk_native_handle_take(space, font_h, PURE_FONT_TAG, &nh_ptr) != YK_OK || nh_ptr != &dummy_font ||
+        yk_native_handle_get(space, font_h, PURE_FONT_TAG, &nh_ptr) != YK_OK || nh_ptr != NULL) {
         return 0;
     }
 

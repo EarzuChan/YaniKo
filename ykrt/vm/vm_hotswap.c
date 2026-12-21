@@ -548,7 +548,33 @@ typedef struct YkHotSwapTxn {
     uint8_t unpatched_swapped;
 } YkHotSwapTxn;
 
-/* 退役版本中残存不兼容旧闭包使用的跨模块 VM 导入，同样随候选视图指向候选目标 */
+/* 单个旧版本的跨模块 VM 导入改指候选目标：被调函数已删除或调用契约不兼容时保留旧实现（D3） */
+static size_t vm_txn_rewire_version_imports(YkVmHotSwapBatchCtx* batch, YkVmLoadedModule* rlm, YkVmImportUndo* log) {
+    size_t n = 0u;
+    for (uint32_t ii = 0u; ii < rlm->module->import_func_count; ++ii) {
+        if (rlm->imports[ii].is_aot != 0u) {
+            continue;
+        }
+        const YkVmImportFunc* imp = &rlm->module->import_funcs[ii];
+        void* new_vm_mod = NULL;
+        uint32_t new_vm_fidx = 0u;
+        uint64_t new_sig = 0u;
+        if (!vm_hs_overlay_find_export_func(batch, imp->module_name, imp->symbol_key, &new_sig, &new_vm_mod, &new_vm_fidx) || (imp->sig_hash != 0ULL && imp->sig_hash != new_sig)) {
+            continue;
+        }
+        if (log != NULL) {
+            log[n].slot = &rlm->imports[ii];
+            log[n].old_vm_mod = rlm->imports[ii].vm_mod;
+            log[n].old_vm_func_idx = rlm->imports[ii].vm_func_idx;
+            rlm->imports[ii].vm_mod = (YkVmLoadedModule*)new_vm_mod;
+            rlm->imports[ii].vm_func_idx = new_vm_fidx;
+        }
+        ++n;
+    }
+    return n;
+}
+
+/* 既有退役版本与本批即将退役的旧版本中残存不兼容旧闭包使用的跨模块 VM 导入，同样随候选视图指向候选目标 */
 static size_t vm_txn_rewire_retired_imports(YkVmHotSwapBatchCtx* batch, YkVmImportUndo* log) {
     YkVmSpaceState* st = batch->st;
     size_t n = 0u;
@@ -557,26 +583,14 @@ static size_t vm_txn_rewire_retired_imports(YkVmHotSwapBatchCtx* batch, YkVmImpo
         if (rlm == NULL || rlm->retired_hot_swap == 0u || rlm->module == NULL || rlm->imports == NULL) {
             continue;
         }
-        for (uint32_t ii = 0u; ii < rlm->module->import_func_count; ++ii) {
-            if (rlm->imports[ii].is_aot != 0u) {
-                continue;
-            }
-            const YkVmImportFunc* imp = &rlm->module->import_funcs[ii];
-            void* new_vm_mod = NULL;
-            uint32_t new_vm_fidx = 0u;
-            uint64_t new_sig = 0u;
-            if (!vm_hs_overlay_find_export_func(batch, imp->module_name, imp->symbol_key, &new_sig, &new_vm_mod, &new_vm_fidx) || (imp->sig_hash != 0ULL && imp->sig_hash != new_sig)) {
-                continue;
-            }
-            if (log != NULL) {
-                log[n].slot = &rlm->imports[ii];
-                log[n].old_vm_mod = rlm->imports[ii].vm_mod;
-                log[n].old_vm_func_idx = rlm->imports[ii].vm_func_idx;
-                rlm->imports[ii].vm_mod = (YkVmLoadedModule*)new_vm_mod;
-                rlm->imports[ii].vm_func_idx = new_vm_fidx;
-            }
-            ++n;
+        n += vm_txn_rewire_version_imports(batch, rlm, (log != NULL) ? &log[n] : NULL);
+    }
+    for (size_t p = 0u; p < batch->count; ++p) {
+        YkVmLoadedModule* old_lm = batch->items[p].old_lm;
+        if (old_lm == NULL || old_lm->module == NULL || old_lm->imports == NULL) {
+            continue;
         }
+        n += vm_txn_rewire_version_imports(batch, old_lm, (log != NULL) ? &log[n] : NULL);
     }
     return n;
 }
@@ -627,11 +641,13 @@ static YkStatus vm_txn_begin_candidate_view(YkSpace* space, YkVmHotSwapBatchCtx*
     for (size_t p = 0u; p < batch->count; ++p) {
         txn->saved_old_lms[p] = batch->items[p].old_lm;
     }
+    ykrt_hot_swap_txn_begin(space);
     size_t rewire = vm_txn_rewire_retired_imports(batch, NULL);
     if (rewire > 0u) {
         txn->retired_imports = (YkVmImportUndo*)calloc(rewire, sizeof(YkVmImportUndo));
         if (txn->retired_imports == NULL) {
             ykrt_space_set_error(space, "out of memory reserving hot-replace rollback log");
+            ykrt_hot_swap_txn_end(space, 0);
             return YK_ERR_OOM;
         }
     }
@@ -648,6 +664,7 @@ static YkStatus vm_txn_begin_candidate_view(YkSpace* space, YkVmHotSwapBatchCtx*
         vm_txn_set_slots(batch, txn, 0);
         free(txn->retired_imports);
         txn->retired_imports = NULL;
+        ykrt_hot_swap_txn_end(space, 0);
         return st;
     }
     vm_txn_swap_unpatched_imports(batch);
@@ -679,6 +696,7 @@ static void vm_txn_rollback(YkSpace* space, YkVmHotSwapBatchCtx* batch, YkHotSwa
         batch->items[p].new_mod = NULL;
         ykvm_retire_loaded_module(batch->st, failed_new);
     }
+    ykrt_hot_swap_txn_end(space, 0);
 }
 
 /* 全部成功：零分配发布，旧版本转为退役版本并折叠转发链 */
@@ -691,6 +709,7 @@ static void vm_txn_commit(YkSpace* space, YkVmHotSwapBatchCtx* batch, YkHotSwapT
     st->pending_old_modules = NULL;
     st->pending_old_count = 0u;
     ykrt_space_commit_proven_body_overrides(space, overlay);
+    ykrt_hot_swap_txn_end(space, 1);
 
     for (size_t p = 0u; p < batch->count; ++p) {
         YkVmHotSwapPatchItem* item = &batch->items[p];

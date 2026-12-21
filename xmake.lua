@@ -79,6 +79,10 @@ target("ykrt_core")
         "ykrt/core/module_instance.c",
         "ykrt/core/hot_swap_support.c",
         "ykrt/core/host_call.c",
+        "ykrt/core/type_sig.c",
+        "ykrt/core/host_types.c",
+        "ykrt/core/hot_swap_txn.c",
+        "ykrt/core/member_route.c",
         "ykrt/core/pe_loader.c",
         "ykrt/core/gc_string.c",
         "ykrt/core/format.c",
@@ -224,37 +228,12 @@ target("ykimage_support")
 target_end()
 
 -- 编译器库（C++20）
-target("ykc")
-    set_kind("static")
-    add_rules("yk.common")
-    set_targetdir(yk_lib_dir())
-    add_files(
-        "ykc/common/manifest.cpp",
-        "ykc/common/types.cpp",
-        "ykc/frontend/lexer.cpp",
-        "ykc/frontend/parser.cpp",
-        "ykc/frontend/typechecker.cpp",
-        "ykc/frontend/typechecker_expr.cpp",
-        "ykc/frontend/typechecker_generics.cpp",
-        "ykc/frontend/typechecker_modules.cpp",
-        "ykc/frontend/hir_inliner.cpp",
-        "ykc/frontend/hir_verify.cpp",
-        "ykc/frontend/hir_pipeline.cpp",
-        "ykc/frontend/hir_logical.cpp",
-        "ykc/frontend/hir_sharing.cpp",
-        "ykc/frontend/hir_layers.cpp",
-        "ykc/frontend/hir_fingerprint.cpp",
-        "ykc/frontend/plugin_host.cpp",
-        "ykc/lowering/lowering.cpp",
-        "ykc/backend/bytecode_emitter.cpp",
-        "ykc/backend/mangler.cpp",
-        "ykc/backend/c11_emitter.cpp",
-        "ykc/compiler_api.cpp",
-        "ykc/yklib_archive.cpp"
-    )
-    add_includedirs("include", { public = true })
-    add_includedirs("ykc", "ykrt", yk_gen_dir())
-    before_build(function(target)
+-- 内嵌 std 源码头文件（yk_std_sources.hpp）生成：build.fence 使依赖目标在生成完成后才开始编译，
+-- 避免跨目标并行编译在干净的构建目录（如 ARM64 交叉构建）中先于生成编译包含它的源文件
+target("yk_std_sources")
+    set_kind("phony")
+    set_policy("build.fence", true)
+    on_build(function(target)
         local arch_tag = is_arch("arm64") and "arm64" or "x64"
         local plat = get_config("plat") or "windows"
         local mode = get_config("mode") or "debug"
@@ -299,6 +278,39 @@ target("ykc")
         end
         io.writefile(out_file, content, { encoding = "binary" })
     end)
+target_end()
+
+target("ykc")
+    set_kind("static")
+    add_rules("yk.common")
+    set_targetdir(yk_lib_dir())
+    add_files(
+        "ykc/common/manifest.cpp",
+        "ykc/common/types.cpp",
+        "ykc/frontend/lexer.cpp",
+        "ykc/frontend/parser.cpp",
+        "ykc/frontend/typechecker.cpp",
+        "ykc/frontend/typechecker_expr.cpp",
+        "ykc/frontend/typechecker_generics.cpp",
+        "ykc/frontend/typechecker_modules.cpp",
+        "ykc/frontend/hir_inliner.cpp",
+        "ykc/frontend/hir_verify.cpp",
+        "ykc/frontend/hir_pipeline.cpp",
+        "ykc/frontend/hir_logical.cpp",
+        "ykc/frontend/hir_sharing.cpp",
+        "ykc/frontend/hir_layers.cpp",
+        "ykc/frontend/hir_fingerprint.cpp",
+        "ykc/frontend/plugin_host.cpp",
+        "ykc/lowering/lowering.cpp",
+        "ykc/backend/bytecode_emitter.cpp",
+        "ykc/backend/mangler.cpp",
+        "ykc/backend/c11_emitter.cpp",
+        "ykc/compiler_api.cpp",
+        "ykc/yklib_archive.cpp"
+    )
+    add_deps("yk_std_sources")
+    add_includedirs("include", { public = true })
+    add_includedirs("ykc", "ykrt", yk_gen_dir())
 target_end()
 
 -- 开发期热更新编排库（C++20）
@@ -498,6 +510,7 @@ target("yk_bench")
     set_targetdir(yk_bin_dir())
     add_deps("ykc", "ykrt_vm", "ykrt_core")
     add_deps("yk_std_modules", {inherit = false})
+    add_deps("yk_std_sources", { inherit = false })
     add_files("tests/bench.cpp")
     add_includedirs("ykc", "ykrt", yk_gen_dir())
     add_syslinks("psapi")
@@ -531,6 +544,7 @@ target("yk_tests")
     set_targetdir(yk_bin_dir())
     add_deps("ykdev", "ykc", "ykrt_vm", "ykrt_core", "c_header_check", "yk_plugin_probe", "yk_plugin_mismatch", "yk_plugin_context", "yk_plugin_guard", "yk_plugin_invalid")
     add_deps("c_aot_image_header_check", "yk_ext_test", "yk_std_modules", "yani", "yani_host", { inherit = false })
+    add_deps("yk_std_sources", { inherit = false })
     add_files(
         "tests/main.cpp",
         "tests/unit/test_frontend.cpp",
@@ -647,7 +661,8 @@ if not yk_is_cross() then
         set_targetdir(yk_bin_dir())
         add_deps("ykdev", "ykc", "ykrt_vm", "ykrt_core")
         add_deps("host_mod_images", "yk_std_modules", "yani", "yk_plugin_context", "yk_ext_test", "yk_ext_iso_a", "yk_ext_iso_b", { inherit = false })
-        add_files("tests/host/host_tests.cpp", "tests/host/c11_host_suite.c", "tests/host/batch2_instance_tests.cpp", "tests/host/batch3_hotswap_tests.cpp", "tests/host/batch4_dev_tests.cpp", "tests/host/batch5_thread_bind_tests.cpp")
+        add_files("tests/host/host_tests.cpp", "tests/host/c11_host_suite.c", "tests/host/batch2_instance_tests.cpp", "tests/host/batch3_hotswap_tests.cpp", "tests/host/batch4_dev_tests.cpp", "tests/host/batch5_thread_bind_tests.cpp", "tests/host/batch7_gate_tests.cpp",
+                  "tests/host/batch7_contract_tests.cpp", "tests/host/batch7_txn_tests.cpp", "tests/host/batch7_instance_tests.cpp", "tests/host/batch7_dev_tests.cpp")
         add_includedirs("include", "tests/host", "ykdev")
         on_load(function(target)
             local arch_tag = is_arch("arm64") and "arm64" or "x64"
@@ -671,6 +686,37 @@ if not yk_is_cross() then
         end)
     target_end()
 end
+
+
+-- S06 回滚记录生命周期的确定性复现：运行时核心与 VM 以 AddressSanitizer 编译（不在默认构建中，手动 xmake build host_asan_txn）
+target("host_asan_txn")
+    set_kind("binary")
+    set_default(false)
+    add_rules("yk.common")
+    set_targetdir(yk_bin_dir())
+    add_deps("ykc")
+    add_deps("yk_std_modules", { inherit = false })
+    set_policy("build.sanitizer.address", true)
+    add_files("ykrt/core/*.c|image_support.c", "ykrt/vm/*.c", "tests/host/asan_txn_main.cpp")
+    add_includedirs("include", "ykrt", "tests/host")
+    add_syslinks("user32", "bcrypt", "psapi", "shell32")
+    -- 与未插桩的 ykc.lib 混链：关闭 MSVC STL 容器注解，避免 /failifmismatch
+    add_defines("_DISABLE_STRING_ANNOTATION=1", "_DISABLE_VECTOR_ANNOTATION=1", "_DISABLE_OPTIONAL_ANNOTATION=1", "_DISABLE_STL_ANNOTATION=1")
+    -- 只检查堆与栈：混链时字符串字面量的 COMDAT 合并会让全局变量红区误报
+    add_cxflags("-mllvm -asan-globals=0", { force = true })
+    on_load(function(target)
+        local arch_tag = is_arch("arm64") and "arm64" or "x64"
+        local plat = get_config("plat") or "windows"
+        local mode = get_config("mode") or "debug"
+        local bin_dir = path.join(os.projectdir(), "build", plat, arch_tag, mode, "bin")
+        local function norm(p) return (path.translate(p):gsub("\\", "/")) end
+        target:add("defines",
+            'YK_STD_YKB_PATH="' .. norm(path.join(bin_dir, "std.ykb")) .. '"',
+            'YK_STD_YKN_PATH="' .. norm(path.join(bin_dir, "std_" .. arch_tag .. ".ykn")) .. '"',
+            'YK_YANI_EXE_PATH="' .. norm(path.join(bin_dir, "yani.exe")) .. '"'
+        )
+    end)
+target_end()
 
 -- 自定义任务：clang-format 检查（原 cmake/CheckFormat.cmake）
 task("format-check")

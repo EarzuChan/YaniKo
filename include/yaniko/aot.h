@@ -67,6 +67,20 @@ typedef struct YkVMethodEntry {
     uint32_t reserved;
 } YkVMethodEntry;
 
+/* 类成员路由表项（S01）：成员迁移主键哈希与调用签名哈希定位同一成员，invoke 为统一参数帧适配入口 */
+typedef struct YkMemberEntry {
+    uint64_t key_hash;
+    uint64_t sig_hash;
+    YkAotFuncFn invoke;
+} YkMemberEntry;
+
+/* 生成代码中成员入口的静态路由键（name 仅用于诊断） */
+typedef struct YkMemberKey {
+    uint64_t key_hash;
+    uint64_t sig_hash;
+    const char* name;
+} YkMemberKey;
+
 typedef struct YkITableEntry {
     uint64_t iface_id;
     uint32_t method_count;
@@ -118,6 +132,9 @@ struct YkTypeDesc {
     uint64_t equality_key;
     uint32_t module_td_index;
     uint32_t aot_inst_id;
+    /* 类的成员路由表：其他实例或 VM 版本的代码以本类型对象为接收者时，经此转入对象所属实例执行 */
+    uint32_t member_count;
+    const YkMemberEntry* members;
 };
 
 /* GC 堆对象头（16 字节：desc_and_mark 低 2 位存放 GC 标记，高位存放对齐的 YkTypeDesc*） */
@@ -572,6 +589,8 @@ typedef struct YkRuntimeApi {
     void (*space_global_finish_init)(YkSpace* space, uint32_t inst_id, uint32_t global_idx);
     void (*space_global_check_ready)(YkSpace* space, uint32_t inst_id, uint32_t global_idx);
     void* (*callback_alloc)(YkSpace* space, YkClosure* closure, const YkCallbackSigDesc* sig, uint8_t try_mode);
+    uint32_t (*member_enter)(YkSpace* space, uint32_t inst_id, const void* receiver);
+    void (*member_forward)(YkSpace* space, const void* receiver, const YkMemberKey* key, void* args, void* ret);
 } YkRuntimeApi;
 
 typedef const YkModuleDesc* (*YkGetModuleDescFn)(const YkRuntimeApi* api);
@@ -667,6 +686,8 @@ extern YkRuntimeApi ykc_rt;
 #define yk_space_global_finish_init (ykc_rt.space_global_finish_init)
 #define yk_space_global_check_ready (ykc_rt.space_global_check_ready)
 #define yk_callback_alloc (ykc_rt.callback_alloc)
+#define yk_member_enter (ykc_rt.member_enter)
+#define yk_member_forward (ykc_rt.member_forward)
 
 #if defined(__cplusplus)
 #define YK_AOT_NORETURN [[noreturn]]
@@ -818,6 +839,9 @@ void yk_space_global_begin_init(YkSpace* space, uint32_t inst_id, uint32_t globa
 void yk_space_global_finish_init(YkSpace* space, uint32_t inst_id, uint32_t global_idx);
 void yk_space_global_check_ready(YkSpace* space, uint32_t inst_id, uint32_t global_idx);
 void* yk_callback_alloc(YkSpace* space, YkClosure* closure, const YkCallbackSigDesc* sig, uint8_t try_mode);
+/* 接收者属于与 inst_id 共享映像的另一实例时返回其实例号；属于其他映像或 VM 版本时返回 0，由调用方经 yk_member_forward 转入 */
+uint32_t yk_member_enter(YkSpace* space, uint32_t inst_id, const void* receiver);
+void yk_member_forward(YkSpace* space, const void* receiver, const YkMemberKey* key, void* args, void* ret);
 
 #if defined(__cplusplus)
 [[noreturn]]
@@ -827,6 +851,12 @@ _Noreturn
 void yk_panic_str(YkSpace* space, const YkString* message);
 
 #endif
+
+/* 成员入口快速判定：接收者对象类型描述符记录的所属 AOT 实例号（VM 版本对象为 0） */
+static inline uint32_t yk_member_owner_inst(const void* receiver) {
+    const YkObjHeader* hdr = (const YkObjHeader*)receiver;
+    return ((const YkTypeDesc*)(hdr->desc_and_mark & ~(uintptr_t)3u))->aot_inst_id;
+}
 
 #ifdef __cplusplus
 }

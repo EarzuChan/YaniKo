@@ -43,9 +43,9 @@ namespace {
 
 namespace fs = std::filesystem;
 
-static_assert(YK_RUNTIME_ABI_VERSION == 20u, "Batch 6 .ykmeta image metadata requires YK_RUNTIME_ABI_VERSION == 20");
+static_assert(YK_RUNTIME_ABI_VERSION == 21u, "Batch 7 object-scoped NativeHandle and member routing ABI requires YK_RUNTIME_ABI_VERSION == 21");
 static_assert(YK_BYTECODE_MAJOR_VERSION == 2u, "Batch 1 bytecode major version must be 2");
-static_assert(YK_YKB_FORMAT_MAJOR == 2u && YK_YKB_FORMAT_MINOR == 0u, "Batch 1 requires .ykb format 2.0");
+static_assert(YK_YKB_FORMAT_MAJOR == 2u && YK_YKB_FORMAT_MINOR == 1u, "Batch 7 member routing requires .ykb format 2.1");
 static_assert(sizeof(YkTypeWitness) == 24u, "YkTypeWitness must remain 24 bytes");
 
 YkStatus m6Call0(YkSpace* sp, const char* mod, const char* fn, const char* retSig, void* ret) {
@@ -991,10 +991,10 @@ YK_TEST(m6_2a_legacy_version_and_std_internal_native_rejection) {
         const uint8_t* ptr = yk_compile_output_bytes(res.get(), &sz);
         std::vector<uint8_t> legacyYkb(ptr, ptr + sz);
         YK_ASSERT_TRUE(legacyYkb.size() > 8u);
-        // 校验当前产物头版本号为 2.0，再篡改为旧 0.17
+        // 校验当前产物头版本号为 2.1（第七批成员路由标记），再篡改为旧 0.17
         YK_ASSERT_EQ(legacyYkb[4], 2u);
         YK_ASSERT_EQ(legacyYkb[5], 0u);
-        YK_ASSERT_EQ(legacyYkb[6], 0u);
+        YK_ASSERT_EQ(legacyYkb[6], 1u);
         YK_ASSERT_EQ(legacyYkb[7], 0u);
         legacyYkb[4] = 0u;
         legacyYkb[5] = 0u;
@@ -1534,8 +1534,8 @@ fun main(): Int = 0
             return yk_native_handle_new(sp, yk::native_type_tag<DummyHandleObj>(), d, fin);
         }
 
-        static int32_t read(YkNativeHandle* h) {
-            auto* d = yk::get_native_handle<DummyHandleObj>(h);
+        static int32_t read(YkSpace* sp, YkNativeHandle* h) {
+            auto* d = yk::get_native_handle<DummyHandleObj>(sp, h);
             return d != nullptr ? d->seed : -999;
         }
     };
@@ -2304,7 +2304,7 @@ public fun main(): Int {
                      (bytes.size() >= 4u && bytes[0] == 0x0Du && bytes[1] == 0x00u && bytes[2] == 0x07u && bytes[3] == 0x21u) ? YK_ERR_BAD_BYTECODE : YK_ERR_BAD_MODULE);
     };
 
-    // 1. 版本号规则（B8-11 / .ykb 2.0）：错误魔数、历史主版本（0.17、1.3、1.4）、未来主版本（3.0）及更高次版本（2.1、2.99）均必须在头部即刻拒绝并提示重编
+    // 1. 版本号规则（B8-11 / .ykb 2.0）：错误魔数、历史主版本（0.17、1.3、1.4）、未来主版本（3.0）及高于当前 2.1 的次版本（2.99）均必须在头部即刻拒绝并提示重编
     {
         auto badMagic = richYkb;
         badMagic[0] = 0xAAu;
@@ -4272,7 +4272,7 @@ YK_TEST(m6_batch1_r12_legacy_ykb_v1_4_and_ykn_abi16_rejection) {
         YK_ASSERT_TRUE(mod == nullptr);
         std::string err(errBuf);
         YK_ASSERT_CONTAINS(err, "1.4");
-        YK_ASSERT_CONTAINS(err, "2.0");
+        YK_ASSERT_CONTAINS(err, "2.1");
         YK_ASSERT_CONTAINS(err, "rebuild");
     }
 
@@ -4287,13 +4287,13 @@ YK_TEST(m6_batch1_r12_legacy_ykb_v1_4_and_ykn_abi16_rejection) {
         YK_ASSERT_EQ(st, YK_ERR_BAD_BYTECODE);
         std::string err(yk_space_last_error(sp.get()));
         YK_ASSERT_CONTAINS(err, "1.4");
-        YK_ASSERT_CONTAINS(err, "2.0");
+        YK_ASSERT_CONTAINS(err, "2.1");
         YK_ASSERT_CONTAINS(err, "rebuild");
         int32_t dummy = 0;
         YK_ASSERT_EQ(yk_space_call(sp.get(), "legacypkg", "answer", &i32VoidSig, nullptr, &dummy), YK_ERR_NOT_FOUND);
     }
 
-    // 3. 新版 .ykb 2.0 冷装载正常，企图以真实 .ykb 1.4 热替换时在执行前拒绝且存量状态无损，随后合法 .ykb 2.0 热替换成功
+    // 3. 新版 .ykb 2.1 冷装载正常，企图以真实 .ykb 1.4 热替换时在执行前拒绝且存量状态无损，随后合法 .ykb 2.1 热替换成功
     {
         auto compileV2Bytecode = [](const std::string& src) {
             YkCompileOptions opts{};
@@ -4313,7 +4313,7 @@ YK_TEST(m6_batch1_r12_legacy_ykb_v1_4_and_ykn_abi16_rejection) {
             const uint8_t* ptr = yk_compile_output_bytes(res.get(), &sz);
             YK_ASSERT_TRUE(ptr != nullptr && sz > 8u);
             YK_ASSERT_EQ(ptr[4], 2u);
-            YK_ASSERT_EQ(ptr[6], 0u);
+            YK_ASSERT_EQ(ptr[6], 1u);
             return std::vector<uint8_t>(ptr, ptr + sz);
         };
 
@@ -4343,7 +4343,7 @@ YK_TEST(m6_batch1_r12_legacy_ykb_v1_4_and_ykn_abi16_rejection) {
         YK_ASSERT_EQ(yk_space_hot_replace_module(sp.get(), legacyYkbBytes.data(), legacyYkbBytes.size()), YK_ERR_BAD_BYTECODE);
         std::string err(yk_space_last_error(sp.get()));
         YK_ASSERT_CONTAINS(err, "1.4");
-        YK_ASSERT_CONTAINS(err, "2.0");
+        YK_ASSERT_CONTAINS(err, "2.1");
         YK_ASSERT_CONTAINS(err, "rebuild");
 
         // 被拒绝的旧版热替换绝不污染已加载的 .ykb 2.0 实例

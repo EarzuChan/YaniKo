@@ -2,6 +2,7 @@
 #include "batch3_hotswap_tests.h"
 #include "batch4_dev_tests.h"
 #include "batch5_thread_bind_tests.h"
+#include "batch7_tests.h"
 #include "c11_host_suite.h"
 #include "yaniko/aot.h"
 #include "yaniko/bind.hpp"
@@ -482,10 +483,15 @@ void runSpaceTests(LoadMode mode, const std::vector<uint8_t>& ykn, const std::ve
 }
 
 static YkSpace* g_badFinalizerSpace = nullptr;
+static int g_badFinalizerRejected = 0;
 
+// Finalizer 内的分配、显式根与 GC 等重入统一被门禁拒绝（第七批 S05），不改为静默成功
 void badAllocFinalizer(void* /*nativePtr*/) {
     if (g_badFinalizerSpace != nullptr) {
-        (void)yk_string_from_cstr(g_badFinalizerSpace, "forbidden");
+        bool rejected = yk_string_from_cstr(g_badFinalizerSpace, "forbidden") == nullptr;
+        rejected = rejected && yk_gc_collect(g_badFinalizerSpace) == YK_ERR_DENIED;
+        rejected = rejected && yk_space_set_external_enabled(g_badFinalizerSpace, 1) == YK_ERR_DENIED;
+        g_badFinalizerRejected = rejected ? 1 : -1;
     }
 }
 
@@ -2720,13 +2726,13 @@ YkNativeHandle* m62cNativeOpenTex(YkSpace* sp, int32_t w, int32_t h) {
     return yk::make_native_handle(sp, tex, fin);
 }
 
-int32_t m62cNativeTexArea(YkNativeHandle* h) {
-    auto* tex = yk::get_native_handle<M62cTexNative>(h);
+int32_t m62cNativeTexArea(YkSpace* sp, YkNativeHandle* h) {
+    auto* tex = yk::get_native_handle<M62cTexNative>(sp, h);
     return (tex != nullptr) ? (tex->width * tex->height) : -1;
 }
 
-bool m62cNativeCloseTex(YkNativeHandle* h) {
-    auto* tex = yk::take_native_handle<M62cTexNative>(h);
+bool m62cNativeCloseTex(YkSpace* sp, YkNativeHandle* h) {
+    auto* tex = yk::take_native_handle<M62cTexNative>(sp, h);
     if (tex == nullptr) {
         return false;
     }
@@ -2751,8 +2757,8 @@ YkNativeHandle* m62cNativeAllocTracker(YkSpace* sp, int32_t marker) {
     return yk::make_native_handle(sp, tr, fin);
 }
 
-int32_t m62cNativeReadTracker(YkNativeHandle* h) {
-    auto* tr = yk::get_native_handle<M62cTrackNative>(h);
+int32_t m62cNativeReadTracker(YkSpace* sp, YkNativeHandle* h) {
+    auto* tr = yk::get_native_handle<M62cTrackNative>(sp, h);
     return (tr != nullptr) ? tr->marker : -1;
 }
 
@@ -3048,9 +3054,12 @@ public fun addSimple(a: Int, b: Int): Int = a + b
         YkNativeHandle* fh2 = yk::make_native_handle(sp, &font2, nullptr);
         yk::Rooted<YkNativeHandle*> rootedFh2(sp, fh2);
         CHECK(yk_native_handle_new(sp, 0ULL, &font1, nullptr) == nullptr);
-        CHECK(yk::get_native_handle<M62cTexNative>(fh1) == nullptr);
-        CHECK(yk::take_native_handle<M62cTexNative>(fh1) == nullptr);
-        CHECK(yk::get_native_handle<M62cFontNative>(fh1) == &font1);
+        {
+            M62cTexNative* wrongTag = nullptr;
+            CHECK(yk::get_native_handle<M62cTexNative>(sp, fh1, wrongTag) == YK_ERR_INVALID_ARG && wrongTag == nullptr);
+            CHECK(yk::take_native_handle<M62cTexNative>(sp, fh1, wrongTag) == YK_ERR_INVALID_ARG && wrongTag == nullptr);
+        }
+        CHECK(yk::get_native_handle<M62cFontNative>(sp, fh1) == &font1);
         struct {
             YkNativeHandle* h1;
             YkNativeHandle* h2;
@@ -3058,9 +3067,9 @@ public fun addSimple(a: Int, b: Int): Int = a + b
         uint8_t nhOk = 0u;
         CHECK(hostCall(sp, "m62c_mod", "checkNativeHandleAnyRefOps", {"NativeHandle", "NativeHandle"}, "Boolean", &nhPair, &nhOk) == YK_OK);
         CHECK(nhOk == 1u);
-        CHECK(yk::take_native_handle<M62cFontNative>(fh1) == &font1);
-        CHECK(yk::get_native_handle<M62cFontNative>(fh1) == nullptr);
-        CHECK(yk::take_native_handle<M62cFontNative>(fh1) == nullptr);
+        CHECK(yk::take_native_handle<M62cFontNative>(sp, fh1) == &font1);
+        CHECK(yk::get_native_handle<M62cFontNative>(sp, fh1) == nullptr);
+        CHECK(yk::take_native_handle<M62cFontNative>(sp, fh1) == nullptr);
         rootedFh1.reset();
         rootedFh2.reset();
 
@@ -3531,13 +3540,13 @@ YkNativeHandle* m62dOpenTex(YkSpace* sp, int32_t mips) {
     return yk::make_owned_native_handle(sp, new M62dD3DTexture{mips, g_m62dTexDestroyPtr});
 }
 
-int32_t m62dReadTexMips(YkNativeHandle* h) {
-    auto* t = yk::get_native_handle<M62dD3DTexture>(h);
+int32_t m62dReadTexMips(YkSpace* sp, YkNativeHandle* h) {
+    auto* t = yk::get_native_handle<M62dD3DTexture>(sp, h);
     return (t != nullptr) ? t->mipLevels : -1;
 }
 
-bool m62dCloseTex(YkNativeHandle* h) {
-    auto* t = yk::take_native_handle<M62dD3DTexture>(h);
+bool m62dCloseTex(YkSpace* sp, YkNativeHandle* h) {
+    auto* t = yk::take_native_handle<M62dD3DTexture>(sp, h);
     if (t == nullptr) {
         return false;
     }
@@ -3809,9 +3818,12 @@ public fun peerCombineWindows(extra: WindowInfo): Int {
 
         M62dD3DShader localShader{3};
         auto shaderHandle = space.native_handle<M62dD3DShader>(&localShader);
-        CHECK(yk::get_native_handle<M62dD3DTexture>(shaderHandle) == nullptr);
-        CHECK(yk::take_native_handle<M62dD3DTexture>(shaderHandle) == nullptr);
-        CHECK(yk::take_native_handle<M62dD3DShader>(shaderHandle) == &localShader);
+        {
+            M62dD3DTexture* wrongTag = nullptr;
+            CHECK(yk::get_native_handle<M62dD3DTexture>(space, shaderHandle, wrongTag) == YK_ERR_INVALID_ARG && wrongTag == nullptr);
+            CHECK(yk::take_native_handle<M62dD3DTexture>(space, shaderHandle, wrongTag) == YK_ERR_INVALID_ARG && wrongTag == nullptr);
+        }
+        CHECK(yk::take_native_handle<M62dD3DShader>(space, shaderHandle) == &localShader);
         shaderHandle.reset();
 
         // 4. 验证 Array<M62dEngineVec2> 创建与零拷贝 std::span 读写
@@ -6798,6 +6810,11 @@ int main(int argc, char** argv) {
             (void)yk_native_handle_new(sp, 1ULL, &dummyRes, badAllocFinalizer);
             yk_gc_collect(sp);
             yk_space_destroy(sp);
+            if (g_badFinalizerRejected == 1) {
+                std::cerr << "finalizer re-entry rejected\n";
+                return 7;
+            }
+            std::cerr << "finalizer re-entry was not rejected (state " << g_badFinalizerRejected << ")\n";
             return 0;
         }
         if (mode == "--child-cpp-exception-aot-file" || mode == "--child-cpp-exception-aot-bytes" || mode == "--child-cpp-exception-vm") {
@@ -6962,6 +6979,26 @@ int main(int argc, char** argv) {
         if (mode == "--only-batch5") {
             return runBatch5R08R09R13RegressionTests() == 0 ? 0 : 1;
         }
+        if (mode == "--only-batch7") {
+            std::string group = (argc >= 3) ? argv[2] : std::string("all");
+            int failures = 0;
+            if (group == "all" || group == "gate") {
+                failures += runBatch7GateTests();
+            }
+            if (group == "all" || group == "contract") {
+                failures += runBatch7ContractTests();
+            }
+            if (group == "all" || group == "txn") {
+                failures += runBatch7TxnTests();
+            }
+            if (group == "all" || group == "instance") {
+                failures += runBatch7InstanceTests();
+            }
+            if (group == "all" || group == "dev") {
+                failures += runBatch7DevTests();
+            }
+            return failures == 0 ? 0 : 1;
+        }
         if (mode == "--child-acg-win32-cb" && argc >= 3) {
             std::string yknFile = argv[2];
             PROCESS_MITIGATION_DYNAMIC_CODE_POLICY policy{};
@@ -7025,6 +7062,11 @@ int main(int argc, char** argv) {
     CHECK(runBatch3R04R05R11RegressionTests() == 0);
     CHECK(runBatch4R06RegressionTests() == 0);
     CHECK(runBatch5R08R09R13RegressionTests() == 0);
+    CHECK(runBatch7GateTests() == 0);
+    CHECK(runBatch7ContractTests() == 0);
+    CHECK(runBatch7TxnTests() == 0);
+    CHECK(runBatch7InstanceTests() == 0);
+    CHECK(runBatch7DevTests() == 0);
 
     // 子进程异常退出与 ACG 策略断言
     SubprocResult conc = runSelfMode(argv[0], "--child-concurrent-space");
@@ -7038,8 +7080,8 @@ int main(int argc, char** argv) {
     }
 
     SubprocResult finAlloc = runSelfMode(argv[0], "--child-finalizer-alloc");
-    CHECK(finAlloc.exitCode != 0);
-    CHECK(finAlloc.stderrText.find("finalizer") != std::string::npos);
+    CHECK(finAlloc.exitCode == 7);
+    CHECK(finAlloc.stderrText.find("finalizer re-entry rejected") != std::string::npos);
 
     for (const char* flag : {"--child-cpp-exception-aot-file", "--child-cpp-exception-aot-bytes", "--child-cpp-exception-vm"}) {
         SubprocResult r = runSelfMode(argv[0], flag);

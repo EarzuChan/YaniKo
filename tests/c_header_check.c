@@ -12,7 +12,7 @@
 #error "unexpected YK_DEV_ABI_VERSION"
 #endif
 
-#if YK_RUNTIME_ABI_VERSION != 20u
+#if YK_RUNTIME_ABI_VERSION != 21u
 #error "unexpected YK_RUNTIME_ABI_VERSION"
 #endif
 
@@ -129,8 +129,9 @@ int yk_c_header_smoke(void) {
         (void)YK_ARRAY_NEW_VALUES(space, "mod.Vec2", 0, 0, &out_arr);
         (void)YK_ARRAY_DATA_RO(YkSmokeVec2, space, out_arr, "mod.Vec2", &elem_cnt);
         (void)YK_ARRAY_DATA_MUT(YkSmokeVec2, space, out_arr, "mod.Vec2", &elem_cnt);
-        (void)YK_NATIVE_HANDLE_GET(YkSmokeVec2, 0, nh_tag);
-        (void)YK_NATIVE_HANDLE_TAKE(YkSmokeVec2, 0, nh_tag);
+        void* nh_raw = 0;
+        (void)YK_NATIVE_HANDLE_GET(space, 0, nh_tag, &nh_raw);
+        (void)YK_NATIVE_HANDLE_TAKE(space, 0, nh_tag, &nh_raw);
     }
 
     YkStatus (*fn_provide_val)(YkSpace*, const char*, const char*, const void*, size_t) = yk_space_provide_val;
@@ -144,9 +145,9 @@ int yk_c_header_smoke(void) {
     YkStatus (*fn_unpin_thread)(YkSpace*) = yk_space_unpin_thread;
     uint32_t (*fn_get_pinned_tid)(const YkSpace*) = yk_space_get_pinned_thread_id;
     YkNativeHandle* (*fn_nh_new)(YkSpace*, uint64_t, void*, YkFinalizerFn) = yk_native_handle_new;
-    void* (*fn_nh_get)(const YkNativeHandle*, uint64_t) = yk_native_handle_get;
-    void* (*fn_nh_take)(YkNativeHandle*, uint64_t) = yk_native_handle_take;
-    uint64_t (*fn_nh_tag)(const YkNativeHandle*) = yk_native_handle_tag;
+    YkStatus (*fn_nh_get)(YkSpace*, const YkNativeHandle*, uint64_t, void**) = yk_native_handle_get;
+    YkStatus (*fn_nh_take)(YkSpace*, YkNativeHandle*, uint64_t, void**) = yk_native_handle_take;
+    YkStatus (*fn_nh_tag)(YkSpace*, const YkNativeHandle*, uint64_t*) = yk_native_handle_tag;
     YkArray* (*fn_byte_arr_new)(YkSpace*, const uint8_t*, int32_t) = yk_byte_array_new;
     YkStatus (*fn_val_arr_new)(YkSpace*, const char*, int32_t, const void*, YkArray**) = yk_array_new_values;
     int32_t (*fn_arr_len)(const YkArray*) = yk_array_len;

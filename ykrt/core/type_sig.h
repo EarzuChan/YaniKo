@@ -1,0 +1,98 @@
+#ifndef YKRT_CORE_TYPE_SIG_H
+#define YKRT_CORE_TYPE_SIG_H
+
+#include "core/space_internal.h"
+
+#include <string.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/*
+ * 跨界类型签名的结构化表示：宿主与模块契约中的签名文本统一先解析为节点树，
+ * ABI 布局、值核验、闭包签名与宿主类型绑定都在同一棵树上工作，不再各自切字符串
+ */
+
+#define YKRT_SIG_MAX_NODES 64u
+#define YKRT_SIG_NONE 0xFFFFu
+
+typedef enum YkSigKind {
+    YK_SIGK_UNIT = 1,
+    YK_SIGK_NOTHING = 2,
+    YK_SIGK_PRIM = 3,
+    YK_SIGK_STRING = 4,
+    YK_SIGK_ANYREF = 5,
+    YK_SIGK_NATIVE_HANDLE = 6,
+    YK_SIGK_NULLABLE = 7,
+    YK_SIGK_FN = 8,
+    YK_SIGK_ARRAY = 9,
+    YK_SIGK_RAW_ARRAY = 10,
+    YK_SIGK_INLINE_ARRAY = 11,
+    YK_SIGK_RANGE = 12,
+    YK_SIGK_GENERIC = 13,
+    YK_SIGK_NOMINAL = 14
+} YkSigKind;
+
+/* 节点覆盖签名文本中的一段；函数类型的子节点依次为各参数，最后一个为返回类型 */
+typedef struct YkSigNode {
+    uint8_t kind;
+    uint8_t prim_size;
+    uint8_t prim_align;
+    uint8_t reserved;
+    uint16_t text_off;
+    uint16_t text_len;
+    uint16_t name_len;
+    uint16_t first_child;
+    uint16_t next_sibling;
+    uint16_t child_count;
+    uint32_t array_len;
+} YkSigNode;
+
+typedef struct YkTypeSig {
+    const char* text;
+    uint32_t len;
+    uint32_t node_count;
+    YkSigNode nodes[YKRT_SIG_MAX_NODES];
+} YkTypeSig;
+
+/* 解析期装载中的模块契约（宿主类型尚未进入空间时用于名义类型查找） */
+typedef struct YkContractScope {
+    const char* loading_mod;
+    uint32_t loading_type_count;
+    const YkTypeContractDesc* loading_types;
+} YkContractScope;
+
+/* 值核验选项：允许尚未装载的名义类型；仅接受对象引用槽（@Native val 引用注入） */
+#define YKRT_SIG_ALLOW_UNLOADED 1u
+#define YKRT_SIG_REF_SLOT_ONLY 2u
+
+/* 解析成功返回 1；签名须为唯一规范形式（无空白，可空函数写作 (Fn(...)->R)?） */
+int ykrt_type_sig_parse(const char* text, size_t len, YkTypeSig* out);
+int ykrt_type_sig_well_formed(const char* text, size_t len);
+/* 规范形式唯一，因此结构相同等价于两段文本都合法且逐字节相同 */
+int ykrt_type_sig_same(const char* a, size_t a_len, const char* b, size_t b_len);
+static inline int ykrt_type_sig_same_cstr(const char* a, const char* b) {
+    return a != NULL && b != NULL && ykrt_type_sig_same(a, strlen(a), b, strlen(b));
+}
+static inline const YkSigNode* ykrt_type_sig_child(const YkTypeSig* sig, const YkSigNode* node, uint32_t index) {
+    uint32_t cur = node->first_child;
+    while (cur != YKRT_SIG_NONE && index > 0u) {
+        cur = sig->nodes[cur].next_sibling;
+        --index;
+    }
+    return (cur != YKRT_SIG_NONE) ? &sig->nodes[cur] : NULL;
+}
+
+int ykrt_type_sig_node_layout(const YkSpace* space, const YkContractScope* scope, const YkTypeSig* sig, const YkSigNode* node, uint32_t depth, YkSigAbiLayout* out);
+YkStatus ykrt_type_sig_validate_node(YkSpace* space, const YkContractScope* scope, const YkTypeSig* sig, const YkSigNode* node, const void* val_ptr, uint32_t flags, char* err_buf, size_t err_cap, uint32_t depth);
+
+/* 宿主类型绑定：枚举签名中按值嵌入（不经引用、闭包或数组间接）的名义类型 */
+typedef YkStatus (*YkSigValueNominalFn)(void* ctx, const char* qname, size_t qname_len);
+YkStatus ykrt_type_sig_visit_value_nominals(const char* text, size_t len, YkSigValueNominalFn fn, void* ctx);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif

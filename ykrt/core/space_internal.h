@@ -267,6 +267,8 @@ struct YkSpace {
     size_t gc_version_cap;
     size_t gc_version_top;
     uint32_t gc_version_epoch;
+    /* 本空间 NativeHandle 的类型描述符副本：句柄头部指向它，借此在常数时间内确认句柄所属空间 */
+    YkTypeDesc native_handle_desc;
     YkExplicitRoot* explicit_roots;
     uint32_t explicit_root_count;
     uint32_t explicit_root_cap;
@@ -296,6 +298,10 @@ struct YkSpace {
     const YkHotSwapOverlayOps* hot_swap_overlay;
     const YkHeapMigrationUndo* hot_swap_undo;
     uint64_t hot_swap_generation;
+    /* 进行中的热替换事务号（0 表示无事务）、事务序号与事务期间销毁、待事务结束释放的复合值根 */
+    uint64_t hot_swap_txn_id;
+    uint64_t hot_swap_txn_serial;
+    YkValueRoot* txn_deferred_roots;
     YkProvenBodyOverride* proven_body_overrides;
     uint32_t proven_body_override_count;
     uint32_t proven_body_override_cap;
@@ -331,6 +337,10 @@ YkStatus ykrt_space_check_thread_access(YkSpace* space);
 int ykrt_space_thread_owns(const YkSpace* space);
 /* 仅核对线程归属（固定线程不符返回拒绝，其他线程正在执行时终止进程），不涉及 Finalizer 状态 */
 YkStatus ykrt_space_check_thread_affinity(YkSpace* space);
+/* 释放类入口（解除显式根、销毁复合值根、释放调用句柄）的门禁：宿主 cleanup 中允许，Finalizer 中拒绝 */
+YkStatus ykrt_space_check_release_access(YkSpace* space);
+/* 在宿主清理上下文中调用 cleanup：期间修改类入口一律被门禁拒绝 */
+void ykrt_run_host_cleanup(YkSpace* space, YkHostCleanupFn cleanup, void* user_data);
 /* 公开入口的线程门禁：被固定到其他线程时返回拒绝且不改写 last_error 与任何空间状态 */
 #define YKRT_GATE_OR_RETURN(space)                                                                                                                                                                                                             \
     do {                                                                                                                                                                                                                                       \
@@ -343,6 +353,7 @@ void ykrt_space_format_error(YkSpace* space, const char* fmt, ...);
 YkStatus ykrt_space_register_internal_native(YkSpace* space, const char* name, YkNativeFn fn);
 void ykrt_gc_init_space(YkSpace* space);
 void ykrt_gc_destroy_space(YkSpace* space);
+void ykrt_gc_destroy_roots(YkSpace* space);
 int ykrt_gc_reserve_host_cleanup(YkSpace* space);
 void ykrt_value_root_free_node(YkValueRoot* root);
 extern const YkVMethodEntry g_yk_default_base_vtable[YK_BASE_VTABLE_COUNT];

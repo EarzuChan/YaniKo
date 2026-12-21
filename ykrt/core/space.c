@@ -1,4 +1,7 @@
 #include "core/host_call.h"
+#include "core/host_types.h"
+#include "core/hot_swap_txn.h"
+#include "core/type_sig.h"
 #include "core/module_instance.h"
 #include "core/space_internal.h"
 #include "core/yklib_format.h"
@@ -56,6 +59,13 @@ void ykrt_trace_retired_vm_version(YkSpace* space, void* version, YkRootVisitFn 
     }
 }
 
+void ykrt_vm_call_member(YkSpace* space, void* version, const YkMemberKey* key, void* args, void* ret) {
+    if (!g_vm_registered || g_vm_hooks.call_member == NULL || space->vm_state == NULL) {
+        yk_panic(space, "bytecode VM is not installed");
+    }
+    g_vm_hooks.call_member(space, space->vm_state, version, key->key_hash, key->sig_hash, key->name, args, ret);
+}
+
 void ykrt_release_unmarked_vm_versions(YkSpace* space, uint32_t epoch) {
     if (space != NULL && g_vm_registered && g_vm_hooks.release_unmarked_versions != NULL && space->vm_state != NULL) {
         g_vm_hooks.release_unmarked_versions(space->vm_state, epoch);
@@ -96,22 +106,26 @@ YkSpace* yk_space_create(void) {
     return space;
 }
 
+void ykrt_run_host_cleanup(YkSpace* space, YkHostCleanupFn cleanup, void* user_data) {
+    if (cleanup == NULL) {
+        return;
+    }
+    int prev = (space != NULL) ? space->in_host_cleanup : 0;
+    if (space != NULL) {
+        space->in_host_cleanup = 1;
+    }
+    cleanup(user_data);
+    if (space != NULL) {
+        space->in_host_cleanup = prev;
+    }
+}
+
 /* 带载荷绑定的最后一份引用释放时，在宿主清理上下文中调用 cleanup（不得重入空间） */
 static void native_binding_release(YkNativeBinding* b) {
     if (b == NULL || b->refs == 0u || --b->refs != 0u) {
         return;
     }
-    if (b->cleanup != NULL) {
-        YkSpace* sp = b->space;
-        int prev = (sp != NULL) ? sp->in_host_cleanup : 0;
-        if (sp != NULL) {
-            sp->in_host_cleanup = 1;
-        }
-        b->cleanup(b->user_data);
-        if (sp != NULL) {
-            sp->in_host_cleanup = prev;
-        }
-    }
+    ykrt_run_host_cleanup(b->space, b->cleanup, b->user_data);
     free(b);
 }
 
@@ -149,64 +163,6 @@ static void free_native_entry_contents(YkNativeEntry* entry) {
     }
     free(entry->return_type);
     memset(entry, 0, sizeof(*entry));
-}
-
-static void free_host_field_specs(const YkHostFieldSpec* fields, uint32_t count) {
-    if (fields == NULL) {
-        return;
-    }
-    for (uint32_t i = 0u; i < count; ++i) {
-        free((void*)fields[i].name);
-        free((void*)fields[i].type_sig);
-    }
-    free((void*)fields);
-}
-
-static void free_host_type_spec_contents(YkHostTypeSpec* spec) {
-    if (spec == NULL) {
-        return;
-    }
-    free((void*)spec->qualified_name);
-    free_host_field_specs(spec->fields, spec->field_count);
-    if (spec->variants != NULL) {
-        for (uint32_t vi = 0u; vi < spec->variant_count; ++vi) {
-            free((void*)spec->variants[vi].name);
-            free_host_field_specs(spec->variants[vi].payload_fields, spec->variants[vi].payload_field_count);
-        }
-        free((void*)spec->variants);
-    }
-    if (spec->ctors != NULL) {
-        for (uint32_t ci = 0u; ci < spec->ctor_count; ++ci) {
-            if (spec->ctors[ci].param_types != NULL) {
-                for (uint32_t pi = 0u; pi < spec->ctors[ci].param_count; ++pi) {
-                    free((void*)spec->ctors[ci].param_types[pi]);
-                }
-                free((void*)spec->ctors[ci].param_types);
-            }
-        }
-        free((void*)spec->ctors);
-    }
-    if (spec->props != NULL) {
-        for (uint32_t pi = 0u; pi < spec->prop_count; ++pi) {
-            free((void*)spec->props[pi].name);
-            free((void*)spec->props[pi].type_sig);
-        }
-        free((void*)spec->props);
-    }
-    if (spec->methods != NULL) {
-        for (uint32_t mi = 0u; mi < spec->method_count; ++mi) {
-            free((void*)spec->methods[mi].name);
-            if (spec->methods[mi].param_types != NULL) {
-                for (uint32_t pi = 0u; pi < spec->methods[mi].param_count; ++pi) {
-                    free((void*)spec->methods[mi].param_types[pi]);
-                }
-                free((void*)spec->methods[mi].param_types);
-            }
-            free((void*)spec->methods[mi].return_type);
-        }
-        free((void*)spec->methods);
-    }
-    memset(spec, 0, sizeof(*spec));
 }
 
 static void free_stored_host_arg_contents(YkStoredHostArg* arg) {
@@ -268,12 +224,7 @@ YkStatus yk_space_destroy(YkSpace* space) {
         }
         free(space->val_providers);
     }
-    if (space->host_types != NULL) {
-        for (uint32_t i = 0u; i < space->host_type_count; ++i) {
-            free_host_type_spec_contents(&space->host_types[i]);
-        }
-        free(space->host_types);
-    }
+    ykrt_host_types_destroy_space(space);
     if (space->external_dlls != NULL) {
         for (uint32_t i = 0; i < space->external_dll_count; ++i) {
             if (space->external_dlls[i] != NULL) {
@@ -314,12 +265,12 @@ YkStatus yk_space_destroy(YkSpace* space) {
         }
         free(space->pending_body_overrides);
     }
-    ykrt_host_destroy_space_bindings(space);
     for (uint32_t i = space->host_context_count; i > 0u; --i) {
-        if (space->host_contexts[i - 1u].cleanup != NULL) {
-            space->host_contexts[i - 1u].cleanup(space->host_contexts[i - 1u].context);
-        }
+        ykrt_run_host_cleanup(space, space->host_contexts[i - 1u].cleanup, space->host_contexts[i - 1u].context);
     }
+    /* 宿主 cleanup 全部结束后才释放调用句柄、显式根与复合值根：cleanup 中仍可释放先前持有的资源 */
+    ykrt_host_destroy_space_bindings(space);
+    ykrt_gc_destroy_roots(space);
     free(space->host_contexts);
     free(space);
     return YK_OK;
@@ -340,6 +291,18 @@ YkStatus ykrt_space_check_thread_access(YkSpace* space) {
     }
     if (space->in_finalizer || space->in_host_cleanup) {
         ykrt_space_set_error(space, "space re-entry is forbidden inside a finalizer or host cleanup callback");
+        return YK_ERR_DENIED;
+    }
+    return YK_OK;
+}
+
+YkStatus ykrt_space_check_release_access(YkSpace* space) {
+    YkStatus st = ykrt_space_check_thread_affinity(space);
+    if (st != YK_OK) {
+        return st;
+    }
+    if (space->in_finalizer) {
+        ykrt_space_set_error(space, "space re-entry is forbidden inside a finalizer");
         return YK_ERR_DENIED;
     }
     return YK_OK;
@@ -505,10 +468,14 @@ static wchar_t* to_full_path_alloc(const wchar_t* path) {
 }
 
 YkStatus yk_space_add_external_search_dir(YkSpace* space, const char* dir_utf8) {
-    if (space == NULL || dir_utf8 == NULL || dir_utf8[0] == '\0') {
+    if (space == NULL) {
         return YK_ERR_INVALID_ARG;
     }
     YKRT_GATE_OR_RETURN(space);
+    if (dir_utf8 == NULL || dir_utf8[0] == '\0') {
+        ykrt_space_set_error(space, "invalid arguments for yk_space_add_external_search_dir");
+        return YK_ERR_INVALID_ARG;
+    }
     wchar_t* wide = utf8_to_wide_alloc(dir_utf8);
     if (wide == NULL) {
         ykrt_space_set_error(space, "invalid UTF-8 path for external search directory");
@@ -756,34 +723,6 @@ static int dup_cstr_array(const char* const* src, uint32_t count, char*** out_ar
     return 1;
 }
 
-static int dup_host_field_specs(const YkHostFieldSpec* src, uint32_t count, const YkHostFieldSpec** out_fields) {
-    *out_fields = NULL;
-    if (count == 0u) {
-        return 1;
-    }
-    if (src == NULL) {
-        return 0;
-    }
-    YkHostFieldSpec* dst = (YkHostFieldSpec*)calloc(count, sizeof(YkHostFieldSpec));
-    if (dst == NULL) {
-        return 0;
-    }
-    for (uint32_t i = 0u; i < count; ++i) {
-        dst[i].name = dup_cstr(src[i].name);
-        dst[i].type_sig = dup_cstr(src[i].type_sig);
-        dst[i].offset = src[i].offset;
-        dst[i].size = src[i].size;
-        dst[i].align = src[i].align;
-        if (dst[i].name == NULL || dst[i].type_sig == NULL) {
-            free_host_field_specs(dst, i + 1u);
-            return 0;
-        }
-    }
-    *out_fields = dst;
-    return 1;
-}
-
-/* 仅对 ykrt 内部 std 原语开放的未带显式签名注册入口（装载期严格限制 module_name == "std"） */
 YkStatus ykrt_space_register_internal_native(YkSpace* space, const char* name, YkNativeFn fn) {
     if (space == NULL || name == NULL || name[0] == '\0' || fn == NULL) {
         return YK_ERR_INVALID_ARG;
@@ -894,17 +833,29 @@ static YkStatus bind_native_common(YkSpace* space, const char* name, YkNativeFn 
 }
 
 YkStatus yk_space_bind_native(YkSpace* space, const char* name, YkNativeFn fn, const YkHostFuncSig* sig) {
-    if (space == NULL || name == NULL || name[0] == '\0' || fn == NULL || sig == NULL) {
+    if (space == NULL) {
         return YK_ERR_INVALID_ARG;
     }
     YKRT_GATE_OR_RETURN(space);
+    if (name == NULL || name[0] == '\0' || fn == NULL || sig == NULL) {
+        ykrt_space_set_error(space, "yk_space_bind_native requires a name, a function and a signature");
+        return YK_ERR_INVALID_ARG;
+    }
     return bind_native_common(space, name, fn, NULL, sig);
 }
 
 YkStatus yk_space_bind_native_ex(YkSpace* space, const char* name, YkNativeExFn fn, void* user_data, YkHostCleanupFn cleanup, const YkHostFuncSig* sig) {
-    YkStatus st = YK_ERR_INVALID_ARG;
-    if (space != NULL && name != NULL && name[0] != '\0' && fn != NULL && sig != NULL) {
-        st = ykrt_space_check_thread_access(space);
+    YkStatus st = (space != NULL) ? ykrt_space_check_thread_access(space) : YK_ERR_INVALID_ARG;
+    if (st != YK_OK) {
+        /* 门禁拒绝：不触碰空间状态，载荷直接交还宿主 */
+        if (cleanup != NULL) {
+            cleanup(user_data);
+        }
+        return st;
+    }
+    if (name == NULL || name[0] == '\0' || fn == NULL || sig == NULL) {
+        ykrt_space_set_error(space, "yk_space_bind_native_ex requires a name, a function and a signature");
+        st = YK_ERR_INVALID_ARG;
     }
     YkNativeBinding* binding = NULL;
     if (st == YK_OK) {
@@ -922,28 +873,30 @@ YkStatus yk_space_bind_native_ex(YkSpace* space, const char* name, YkNativeExFn 
         }
     }
     if (st != YK_OK) {
-        /* 注册失败：载荷从未被空间引用，立即交还宿主清理 */
+        /* 注册失败：载荷从未被空间引用，立即在宿主清理上下文中交还 */
         free(binding);
-        if (cleanup != NULL) {
-            cleanup(user_data);
-        }
+        ykrt_run_host_cleanup(space, cleanup, user_data);
     }
     return st;
 }
 
 YkStatus yk_space_set_host_context(YkSpace* space, const void* key, void* context, YkHostCleanupFn cleanup) {
-    if (space == NULL || key == NULL) {
+    if (space == NULL) {
         return YK_ERR_INVALID_ARG;
     }
     YKRT_GATE_OR_RETURN(space);
+    if (key == NULL) {
+        ykrt_space_set_error(space, "host context key cannot be null");
+        return YK_ERR_INVALID_ARG;
+    }
     for (uint32_t i = 0u; i < space->host_context_count; ++i) {
         YkHostContextSlot* slot = &space->host_contexts[i];
         if (slot->key == key) {
             YkHostContextSlot old = *slot;
             slot->context = context;
             slot->cleanup = cleanup;
-            if (old.cleanup != NULL && old.context != context) {
-                old.cleanup(old.context);
+            if (old.context != context) {
+                ykrt_run_host_cleanup(space, old.cleanup, old.context);
             }
             return YK_OK;
         }
@@ -966,233 +919,12 @@ YkStatus yk_space_set_host_context(YkSpace* space, const void* key, void* contex
 }
 
 void* yk_space_get_host_context(const YkSpace* space, const void* key) {
-    for (uint32_t i = 0u; space != NULL && i < space->host_context_count; ++i) {
-        if (space->host_contexts[i].key == key) {
-            return space->host_contexts[i].context;
-        }
-    }
-    return NULL;
-}
-
-YkStatus yk_space_bind_type(YkSpace* space, const YkHostTypeSpec* spec) {
-    if (space == NULL || spec == NULL || spec->qualified_name == NULL || spec->qualified_name[0] == '\0') {
-        return YK_ERR_INVALID_ARG;
-    }
-    YKRT_GATE_OR_RETURN(space);
-    if (ykrt_space_has_active_frames(space)) {
-        ykrt_space_set_error(space, "cannot bind host type while space has active call frames");
-        return YK_ERR_INVALID_ARG;
-    }
-    const char* dot = strchr(spec->qualified_name, '.');
-    if (dot == NULL || dot == spec->qualified_name || dot[1] == '\0') {
-        ykrt_space_format_error(space, "host type qualified_name '%s' must include module prefix ('<module>.<Type>')", spec->qualified_name);
-        return YK_ERR_INVALID_ARG;
-    }
-    if (spec->kind < YK_HOST_TYPE_STRUCT || spec->kind > YK_HOST_TYPE_INTERFACE) {
-        ykrt_space_format_error(space, "invalid host type kind %d for '%s'", (int)spec->kind, spec->qualified_name);
-        return YK_ERR_INVALID_ARG;
-    }
-    if ((spec->field_count > 0u && spec->fields == NULL) || (spec->variant_count > 0u && spec->variants == NULL) || (spec->ctor_count > 0u && spec->ctors == NULL) || (spec->prop_count > 0u && spec->props == NULL) ||
-        (spec->method_count > 0u && spec->methods == NULL)) {
-        ykrt_space_format_error(space, "null sub-descriptor array in YkHostTypeSpec for '%s'", spec->qualified_name);
-        return YK_ERR_INVALID_ARG;
-    }
-    for (uint32_t fi = 0u; fi < spec->field_count; ++fi) {
-        if (spec->fields[fi].name == NULL || spec->fields[fi].name[0] == '\0' || spec->fields[fi].type_sig == NULL || spec->fields[fi].type_sig[0] == '\0') {
-            ykrt_space_format_error(space, "invalid field #%u descriptor in YkHostTypeSpec for '%s'", (unsigned)fi, spec->qualified_name);
-            return YK_ERR_INVALID_ARG;
-        }
-    }
-    for (uint32_t vi = 0u; vi < spec->variant_count; ++vi) {
-        if (spec->variants[vi].name == NULL || spec->variants[vi].name[0] == '\0' || (spec->variants[vi].payload_field_count > 0u && spec->variants[vi].payload_fields == NULL)) {
-            ykrt_space_format_error(space, "invalid enum variant #%u descriptor in YkHostTypeSpec for '%s'", (unsigned)vi, spec->qualified_name);
-            return YK_ERR_INVALID_ARG;
-        }
-        for (uint32_t pfi = 0u; pfi < spec->variants[vi].payload_field_count; ++pfi) {
-            const YkHostFieldSpec* pf = &spec->variants[vi].payload_fields[pfi];
-            if (pf->name == NULL || pf->name[0] == '\0' || pf->type_sig == NULL || pf->type_sig[0] == '\0') {
-                ykrt_space_format_error(space, "invalid payload field #%u on enum variant '%s' in '%s'", (unsigned)pfi, spec->variants[vi].name, spec->qualified_name);
-                return YK_ERR_INVALID_ARG;
-            }
-        }
-    }
-    for (uint32_t ci = 0u; ci < spec->ctor_count; ++ci) {
-        if (spec->ctors[ci].param_count > 0u && spec->ctors[ci].param_types == NULL) {
-            ykrt_space_format_error(space, "invalid constructor #%u descriptor in YkHostTypeSpec for '%s'", (unsigned)ci, spec->qualified_name);
-            return YK_ERR_INVALID_ARG;
-        }
-        for (uint32_t pi = 0u; pi < spec->ctors[ci].param_count; ++pi) {
-            if (spec->ctors[ci].param_types[pi] == NULL || spec->ctors[ci].param_types[pi][0] == '\0') {
-                ykrt_space_format_error(space, "invalid parameter #%u on constructor #%u in '%s'", (unsigned)pi, (unsigned)ci, spec->qualified_name);
-                return YK_ERR_INVALID_ARG;
-            }
-        }
-    }
-    for (uint32_t pi = 0u; pi < spec->prop_count; ++pi) {
-        if (spec->props[pi].name == NULL || spec->props[pi].name[0] == '\0' || spec->props[pi].type_sig == NULL || spec->props[pi].type_sig[0] == '\0') {
-            ykrt_space_format_error(space, "invalid property #%u descriptor in YkHostTypeSpec for '%s'", (unsigned)pi, spec->qualified_name);
-            return YK_ERR_INVALID_ARG;
-        }
-    }
-    for (uint32_t mi = 0u; mi < spec->method_count; ++mi) {
-        if (spec->methods[mi].name == NULL || spec->methods[mi].name[0] == '\0' || spec->methods[mi].return_type == NULL || spec->methods[mi].return_type[0] == '\0' ||
-            (spec->methods[mi].param_count > 0u && spec->methods[mi].param_types == NULL)) {
-            ykrt_space_format_error(space, "invalid method #%u descriptor in YkHostTypeSpec for '%s'", (unsigned)mi, spec->qualified_name);
-            return YK_ERR_INVALID_ARG;
-        }
-        for (uint32_t pi = 0u; pi < spec->methods[mi].param_count; ++pi) {
-            if (spec->methods[mi].param_types[pi] == NULL || spec->methods[mi].param_types[pi][0] == '\0') {
-                ykrt_space_format_error(space, "invalid parameter #%u on method '%s' in '%s'", (unsigned)pi, spec->methods[mi].name, spec->qualified_name);
-                return YK_ERR_INVALID_ARG;
-            }
-        }
-    }
-
-    YkHostTypeSpec copy;
-    memset(&copy, 0, sizeof(copy));
-    copy.qualified_name = dup_cstr(spec->qualified_name);
-    copy.kind = spec->kind;
-    copy.flags = spec->flags;
-    copy.size = spec->size;
-    copy.align = spec->align;
-    copy.field_count = spec->field_count;
-    if (copy.qualified_name == NULL || !dup_host_field_specs(spec->fields, spec->field_count, &copy.fields)) {
-        free_host_type_spec_contents(&copy);
-        ykrt_space_format_error(space, "out of memory copying YkHostTypeSpec for '%s'", spec->qualified_name);
-        return YK_ERR_OOM;
-    }
-    if (spec->variant_count > 0u) {
-        YkHostEnumVariantSpec* vars = (YkHostEnumVariantSpec*)calloc(spec->variant_count, sizeof(YkHostEnumVariantSpec));
-        if (vars == NULL) {
-            free_host_type_spec_contents(&copy);
-            return YK_ERR_OOM;
-        }
-        copy.variant_count = spec->variant_count;
-        copy.variants = vars;
-        for (uint32_t vi = 0u; vi < spec->variant_count; ++vi) {
-            vars[vi].name = dup_cstr(spec->variants[vi].name);
-            vars[vi].ordinal = spec->variants[vi].ordinal;
-            vars[vi].payload_field_count = spec->variants[vi].payload_field_count;
-            if (vars[vi].name == NULL || !dup_host_field_specs(spec->variants[vi].payload_fields, spec->variants[vi].payload_field_count, &vars[vi].payload_fields)) {
-                free_host_type_spec_contents(&copy);
-                return YK_ERR_OOM;
-            }
-        }
-    }
-    if (spec->ctor_count > 0u) {
-        YkHostCtorSpec* ctors = (YkHostCtorSpec*)calloc(spec->ctor_count, sizeof(YkHostCtorSpec));
-        if (ctors == NULL) {
-            free_host_type_spec_contents(&copy);
-            return YK_ERR_OOM;
-        }
-        copy.ctor_count = spec->ctor_count;
-        copy.ctors = ctors;
-        for (uint32_t ci = 0u; ci < spec->ctor_count; ++ci) {
-            char** pts = NULL;
-            if (!dup_cstr_array(spec->ctors[ci].param_types, spec->ctors[ci].param_count, &pts)) {
-                free_host_type_spec_contents(&copy);
-                return YK_ERR_OOM;
-            }
-            ctors[ci].param_count = spec->ctors[ci].param_count;
-            ctors[ci].param_types = (const char* const*)pts;
-        }
-    }
-    if (spec->prop_count > 0u) {
-        YkHostPropSpec* props = (YkHostPropSpec*)calloc(spec->prop_count, sizeof(YkHostPropSpec));
-        if (props == NULL) {
-            free_host_type_spec_contents(&copy);
-            return YK_ERR_OOM;
-        }
-        copy.prop_count = spec->prop_count;
-        copy.props = props;
-        for (uint32_t pi = 0u; pi < spec->prop_count; ++pi) {
-            props[pi].name = dup_cstr(spec->props[pi].name);
-            props[pi].type_sig = dup_cstr(spec->props[pi].type_sig);
-            props[pi].is_writable = (uint8_t)(spec->props[pi].is_writable != 0u ? 1u : 0u);
-            if (props[pi].name == NULL || props[pi].type_sig == NULL) {
-                free_host_type_spec_contents(&copy);
-                return YK_ERR_OOM;
-            }
-        }
-    }
-    if (spec->method_count > 0u) {
-        YkHostMethodSpec* methods = (YkHostMethodSpec*)calloc(spec->method_count, sizeof(YkHostMethodSpec));
-        if (methods == NULL) {
-            free_host_type_spec_contents(&copy);
-            return YK_ERR_OOM;
-        }
-        copy.method_count = spec->method_count;
-        copy.methods = methods;
-        for (uint32_t mi = 0u; mi < spec->method_count; ++mi) {
-            char** pts = NULL;
-            methods[mi].name = dup_cstr(spec->methods[mi].name);
-            methods[mi].return_type = dup_cstr(spec->methods[mi].return_type);
-            methods[mi].param_count = spec->methods[mi].param_count;
-            if (methods[mi].name == NULL || methods[mi].return_type == NULL || !dup_cstr_array(spec->methods[mi].param_types, spec->methods[mi].param_count, &pts)) {
-                free_host_type_spec_contents(&copy);
-                return YK_ERR_OOM;
-            }
-            methods[mi].param_types = (const char* const*)pts;
-        }
-    }
-
-    for (uint32_t i = 0u; i < space->host_type_count; ++i) {
-        if (strcmp(space->host_types[i].qualified_name, spec->qualified_name) == 0) {
-            free_host_type_spec_contents(&space->host_types[i]);
-            space->host_types[i] = copy;
-            return YK_OK;
-        }
-    }
-    if (space->host_type_count >= space->host_type_cap) {
-        uint32_t new_cap = (space->host_type_cap == 0u) ? 16u : (space->host_type_cap * 2u);
-        YkHostTypeSpec* grown = (YkHostTypeSpec*)realloc(space->host_types, sizeof(YkHostTypeSpec) * new_cap);
-        if (grown == NULL) {
-            free_host_type_spec_contents(&copy);
-            ykrt_space_format_error(space, "out of memory expanding host type binding table for '%s'", spec->qualified_name);
-            return YK_ERR_OOM;
-        }
-        space->host_types = grown;
-        space->host_type_cap = new_cap;
-    }
-    space->host_types[space->host_type_count++] = copy;
-    return YK_OK;
-}
-
-static const char* host_type_kind_name(uint8_t kind) {
-    switch (kind) {
-    case (uint8_t)YK_HOST_TYPE_STRUCT:
-        return "struct";
-    case (uint8_t)YK_HOST_TYPE_ENUM:
-        return "enum";
-    case (uint8_t)YK_HOST_TYPE_CLASS:
-        return "class";
-    case (uint8_t)YK_HOST_TYPE_INTERFACE:
-        return "interface";
-    default:
-        return "unknown";
-    }
-}
-
-static int qualified_name_targets_module(const char* qualified_name, const char* module_name) {
-    if (qualified_name == NULL || module_name == NULL) {
-        return 0;
-    }
-    const char* dot = strchr(qualified_name, '.');
-    if (dot == NULL) {
-        return 0;
-    }
-    size_t prefix_len = (size_t)(dot - qualified_name);
-    return strlen(module_name) == prefix_len && memcmp(qualified_name, module_name, prefix_len) == 0;
-}
-
-static const YkHostTypeSpec* find_registered_host_type_spec(const YkSpace* space, const char* qname, size_t qlen) {
-    if (space == NULL || qname == NULL || qlen == 0u) {
+    if (space == NULL || ykrt_space_check_thread_access((YkSpace*)space) != YK_OK) {
         return NULL;
     }
-    for (uint32_t i = 0u; i < space->host_type_count; ++i) {
-        const char* cur = space->host_types[i].qualified_name;
-        if (cur != NULL && strlen(cur) == qlen && memcmp(cur, qname, qlen) == 0) {
-            return &space->host_types[i];
+    for (uint32_t i = 0u; i < space->host_context_count; ++i) {
+        if (space->host_contexts[i].key == key) {
+            return space->host_contexts[i].context;
         }
     }
     return NULL;
@@ -1260,268 +992,6 @@ const YkTypeContractDesc* ykrt_find_type_contract_in_space_or_loading(const YkSp
     return NULL;
 }
 
-static YkStatus validate_one_host_type_spec(YkSpace* space, const char* loading_mod, uint32_t loading_type_count, const YkTypeContractDesc* loading_types, const YkHostTypeSpec* spec, const YkTypeContractDesc* mt, const char* owner_mod,
-                                            uint32_t depth);
-
-static YkStatus check_value_types_in_sig(YkSpace* space, const char* loading_mod, uint32_t loading_type_count, const YkTypeContractDesc* loading_types, const char* context_kind, const char* context_name, const char* sig, size_t sig_len,
-                                         uint32_t depth) {
-    if (sig == NULL || sig_len == 0u || depth > 32u) {
-        return YK_OK;
-    }
-    /* 1. 可空类型 T?：函数指针 (Fn(...)->R)? 与引用类型（String?/AnyRef?/Array<T>?/Class?）为指针传递，仅值可空 T? 嵌入物理值布局 */
-    if (sig_len >= 2u && sig[sig_len - 1u] == '?') {
-        if (sig[0] == '(' && sig[sig_len - 2u] == ')') {
-            return YK_OK;
-        }
-        return check_value_types_in_sig(space, loading_mod, loading_type_count, loading_types, context_kind, context_name, sig, sig_len - 1u, depth + 1u);
-    }
-    /* 2. 闭包指针 Fn(...) 与动态数组指针 Array<...> / RawArray<...> 不按 C 原始值结构体传递 */
-    if ((sig_len >= 3u && memcmp(sig, "Fn(", 3u) == 0) || (sig_len >= 6u && memcmp(sig, "Array<", 6u) == 0) || (sig_len >= 9u && memcmp(sig, "RawArray<", 9u) == 0) || (sig_len >= 6u && memcmp(sig, "Range<", 6u) == 0)) {
-        return YK_OK;
-    }
-    /* 3. InlineArray<Elem,N> 内联平铺元素值布局，递归检查 Elem */
-    if (sig_len > 13u && memcmp(sig, "InlineArray<", 12u) == 0 && sig[sig_len - 1u] == '>') {
-        const char* inner = sig + 12u;
-        size_t inner_len = sig_len - 13u;
-        int nest = 0;
-        size_t comma_pos = SIZE_MAX;
-        for (size_t i = 0u; i < inner_len; ++i) {
-            char ch = inner[i];
-            if (ch == '<' || ch == '(') {
-                ++nest;
-            } else if ((ch == '>' && !(i > 0u && inner[i - 1u] == '-')) || ch == ')') {
-                --nest;
-            } else if (ch == ',' && nest == 0) {
-                comma_pos = i;
-            }
-        }
-        if (comma_pos != SIZE_MAX && comma_pos > 0u) {
-            return check_value_types_in_sig(space, loading_mod, loading_type_count, loading_types, context_kind, context_name, inner, comma_pos, depth + 1u);
-        }
-        return YK_OK;
-    }
-    /* 4. 基础标量与内置引用（无 '.' 模块前缀，或泛型类实例含 '<'） */
-    if (memchr(sig, '.', sig_len) == NULL || memchr(sig, '<', sig_len) != NULL) {
-        return YK_OK;
-    }
-
-    const YkTypeContractDesc* mt = ykrt_find_type_contract_in_space_or_loading(space, loading_mod, loading_type_count, loading_types, sig, sig_len);
-    if (mt == NULL || (mt->kind != (uint8_t)YK_HOST_TYPE_STRUCT && mt->kind != (uint8_t)YK_HOST_TYPE_ENUM)) {
-        return YK_OK;
-    }
-
-    const YkHostTypeSpec* spec = find_registered_host_type_spec(space, sig, sig_len);
-    if (spec == NULL || (spec->flags & YK_HOST_BIND_CONTRACT_ONLY) != 0u) {
-        char qbuf[256];
-        size_t n = (sig_len < sizeof(qbuf) - 1u) ? sig_len : (sizeof(qbuf) - 1u);
-        memcpy(qbuf, sig, n);
-        qbuf[n] = '\0';
-        ykrt_space_format_error(space, "%s '%s' uses value %s '%s' without a registered raw layout YkHostTypeSpec (call yk_space_bind_type first)", context_kind, context_name, host_type_kind_name(mt->kind), qbuf);
-        return YK_ERR_BAD_MODULE;
-    }
-
-    const char* dot = (const char*)memchr(sig, '.', sig_len);
-    char owner_buf[128];
-    size_t olen = (dot != NULL && (size_t)(dot - sig) < sizeof(owner_buf) - 1u) ? (size_t)(dot - sig) : 0u;
-    memcpy(owner_buf, sig, olen);
-    owner_buf[olen] = '\0';
-    return validate_one_host_type_spec(space, loading_mod, loading_type_count, loading_types, spec, mt, owner_buf, depth + 1u);
-}
-
-static YkStatus validate_one_host_type_spec(YkSpace* space, const char* loading_mod, uint32_t loading_type_count, const YkTypeContractDesc* loading_types, const YkHostTypeSpec* spec, const YkTypeContractDesc* mt, const char* owner_mod,
-                                            uint32_t depth) {
-    if (depth > 32u) {
-        return YK_OK;
-    }
-    if (mt == NULL) {
-        ykrt_space_format_error(space, "host bound type '%s' was not found as a public non-generic type in module '%s'", spec->qualified_name, owner_mod != NULL ? owner_mod : "");
-        return YK_ERR_BAD_MODULE;
-    }
-    if ((uint8_t)spec->kind != mt->kind) {
-        ykrt_space_format_error(space, "host bound type '%s' kind mismatch: host registered %s, module '%s' declares %s", spec->qualified_name, host_type_kind_name((uint8_t)spec->kind), owner_mod != NULL ? owner_mod : "",
-                                host_type_kind_name(mt->kind));
-        return YK_ERR_BAD_MODULE;
-    }
-
-    if (spec->kind == YK_HOST_TYPE_STRUCT && (spec->flags & YK_HOST_BIND_CONTRACT_ONLY) == 0u) {
-        if ((mt->flags & YK_HOST_TYPE_POD_VALUE) == 0u) {
-            if ((mt->flags & YK_HOST_TYPE_HAS_INIT_BLOCK) != 0u) {
-                ykrt_space_format_error(space, "struct '%s' has an init block and cannot be bound as a direct host struct", spec->qualified_name);
-            } else if ((mt->flags & YK_HOST_TYPE_HAS_FIELD_DEFAULTS) != 0u) {
-                ykrt_space_format_error(space, "struct '%s' has field default values and cannot be bound as a direct host struct", spec->qualified_name);
-            } else if ((mt->flags & YK_HOST_TYPE_HAS_NON_PUBLIC_FIELDS) != 0u) {
-                ykrt_space_format_error(space, "struct '%s' has non-public fields and cannot be bound as a direct host struct", spec->qualified_name);
-            } else if ((mt->flags & YK_HOST_TYPE_HAS_NON_PUBLIC_CTOR) != 0u) {
-                ykrt_space_format_error(space, "struct '%s' does not have a public direct value constructor and cannot be bound as a direct host struct", spec->qualified_name);
-            } else if ((mt->flags & YK_HOST_TYPE_HAS_CUSTOM_ACCESSORS) != 0u) {
-                ykrt_space_format_error(space, "struct '%s' has custom or delegated property accessors and cannot be bound as a direct host struct", spec->qualified_name);
-            } else if ((mt->flags & YK_HOST_TYPE_HAS_GC_REFS) != 0u) {
-                ykrt_space_format_error(space, "struct '%s' contains GC reference fields and cannot be bound as a direct host struct", spec->qualified_name);
-            } else {
-                ykrt_space_format_error(space, "struct '%s' contains a non-POD field type and cannot be bound as a direct host struct", spec->qualified_name);
-            }
-            return YK_ERR_BAD_MODULE;
-        }
-        if (spec->size != mt->size || spec->align != mt->align) {
-            ykrt_space_format_error(space, "host struct '%s' layout mismatch: host size=%u align=%u, module size=%u align=%u", spec->qualified_name, (unsigned)spec->size, (unsigned)spec->align, (unsigned)mt->size, (unsigned)mt->align);
-            return YK_ERR_BAD_MODULE;
-        }
-        if (spec->field_count != mt->field_count) {
-            ykrt_space_format_error(space, "host struct '%s' field count mismatch: host has %u field(s), module has %u", spec->qualified_name, (unsigned)spec->field_count, (unsigned)mt->field_count);
-            return YK_ERR_BAD_MODULE;
-        }
-        for (uint32_t fi = 0u; fi < mt->field_count; ++fi) {
-            const YkHostFieldSpec* hf = &spec->fields[fi];
-            const YkTypeFieldContractDesc* mf = &mt->fields[fi];
-            if (strcmp(hf->name, mf->name) != 0) {
-                ykrt_space_format_error(space, "host struct '%s' field #%u name mismatch: host has '%s', module has '%s'", spec->qualified_name, (unsigned)fi, hf->name, mf->name);
-                return YK_ERR_BAD_MODULE;
-            }
-            if (strcmp(hf->type_sig, mf->type_sig) != 0) {
-                ykrt_space_format_error(space, "host struct '%s' field '%s' type mismatch: host has '%s', module has '%s'", spec->qualified_name, mf->name, hf->type_sig, mf->type_sig);
-                return YK_ERR_BAD_MODULE;
-            }
-            if (hf->offset != mf->offset || hf->size != mf->size || hf->align != mf->align) {
-                ykrt_space_format_error(space, "host struct '%s' field '%s' layout mismatch: host offset=%u size=%u align=%u, module offset=%u size=%u align=%u", spec->qualified_name, mf->name, (unsigned)hf->offset, (unsigned)hf->size,
-                                        (unsigned)hf->align, (unsigned)mf->offset, (unsigned)mf->size, (unsigned)mf->align);
-                return YK_ERR_BAD_MODULE;
-            }
-            YkStatus nst = check_value_types_in_sig(space, loading_mod, loading_type_count, loading_types, "struct", spec->qualified_name, mf->type_sig, strlen(mf->type_sig), depth + 1u);
-            if (nst != YK_OK) {
-                return nst;
-            }
-        }
-    } else if (spec->kind == YK_HOST_TYPE_ENUM && (spec->flags & YK_HOST_BIND_CONTRACT_ONLY) == 0u) {
-        if ((mt->flags & YK_HOST_TYPE_HAS_GC_REFS) != 0u) {
-            ykrt_space_format_error(space, "enum '%s' contains GC references in variant payloads and cannot be bound as a direct host enum", spec->qualified_name);
-            return YK_ERR_BAD_MODULE;
-        }
-        if (spec->size != mt->size || spec->align != mt->align) {
-            ykrt_space_format_error(space, "host enum '%s' layout mismatch: host size=%u align=%u, module size=%u align=%u", spec->qualified_name, (unsigned)spec->size, (unsigned)spec->align, (unsigned)mt->size, (unsigned)mt->align);
-            return YK_ERR_BAD_MODULE;
-        }
-        if (spec->variant_count != mt->variant_count) {
-            ykrt_space_format_error(space, "host enum '%s' variant count mismatch: host has %u variant(s), module has %u", spec->qualified_name, (unsigned)spec->variant_count, (unsigned)mt->variant_count);
-            return YK_ERR_BAD_MODULE;
-        }
-        for (uint32_t vi = 0u; vi < mt->variant_count; ++vi) {
-            const YkHostEnumVariantSpec* hv = &spec->variants[vi];
-            const YkEnumVariantContractDesc* mv = &mt->variants[vi];
-            if (strcmp(hv->name, mv->name) != 0) {
-                ykrt_space_format_error(space, "host enum '%s' variant #%u name mismatch: host has '%s', module has '%s'", spec->qualified_name, (unsigned)vi, hv->name, mv->name);
-                return YK_ERR_BAD_MODULE;
-            }
-            if (hv->ordinal != mv->ordinal) {
-                ykrt_space_format_error(space, "host enum '%s' variant '%s' ordinal mismatch: host has %u, module has %u", spec->qualified_name, mv->name, (unsigned)hv->ordinal, (unsigned)mv->ordinal);
-                return YK_ERR_BAD_MODULE;
-            }
-            if (hv->payload_field_count != mv->payload_field_count) {
-                ykrt_space_format_error(space, "host enum '%s' variant '%s' payload field count mismatch: host has %u, module has %u", spec->qualified_name, mv->name, (unsigned)hv->payload_field_count, (unsigned)mv->payload_field_count);
-                return YK_ERR_BAD_MODULE;
-            }
-            for (uint32_t pfi = 0u; pfi < mv->payload_field_count; ++pfi) {
-                const YkHostFieldSpec* hf = &hv->payload_fields[pfi];
-                const YkTypeFieldContractDesc* mf = &mv->payload_fields[pfi];
-                if (strcmp(hf->name, mf->name) != 0) {
-                    ykrt_space_format_error(space, "host enum '%s.%s' payload field #%u name mismatch: host has '%s', module has '%s'", spec->qualified_name, mv->name, (unsigned)pfi, hf->name, mf->name);
-                    return YK_ERR_BAD_MODULE;
-                }
-                if (strcmp(hf->type_sig, mf->type_sig) != 0) {
-                    ykrt_space_format_error(space, "host enum '%s.%s' payload field '%s' type mismatch: host has '%s', module has '%s'", spec->qualified_name, mv->name, mf->name, hf->type_sig, mf->type_sig);
-                    return YK_ERR_BAD_MODULE;
-                }
-                if (hf->offset != mf->offset || hf->size != mf->size || hf->align != mf->align) {
-                    ykrt_space_format_error(space, "host enum '%s.%s' payload field '%s' layout mismatch: host offset=%u size=%u align=%u, module offset=%u size=%u align=%u", spec->qualified_name, mv->name, mf->name, (unsigned)hf->offset,
-                                            (unsigned)hf->size, (unsigned)hf->align, (unsigned)mf->offset, (unsigned)mf->size, (unsigned)mf->align);
-                    return YK_ERR_BAD_MODULE;
-                }
-                YkStatus nst = check_value_types_in_sig(space, loading_mod, loading_type_count, loading_types, "enum", spec->qualified_name, mf->type_sig, strlen(mf->type_sig), depth + 1u);
-                if (nst != YK_OK) {
-                    return nst;
-                }
-            }
-        }
-    }
-
-    for (uint32_t ci = 0u; ci < spec->ctor_count; ++ci) {
-        const YkHostCtorSpec* hc = &spec->ctors[ci];
-        int matched = 0;
-        for (uint32_t mci = 0u; mci < mt->ctor_count; ++mci) {
-            const YkTypeCtorContractDesc* mc = &mt->ctors[mci];
-            if (hc->param_count != mc->param_count) {
-                continue;
-            }
-            int params_eq = 1;
-            for (uint32_t pi = 0u; pi < hc->param_count; ++pi) {
-                if (strcmp(hc->param_types[pi], mc->param_type_sigs[pi]) != 0) {
-                    params_eq = 0;
-                    break;
-                }
-            }
-            if (params_eq) {
-                matched = 1;
-                break;
-            }
-        }
-        if (!matched) {
-            ykrt_space_format_error(space, "host bound constructor #%u (%u parameter(s)) on '%s' does not match any public constructor in module '%s'", (unsigned)ci, (unsigned)hc->param_count, spec->qualified_name,
-                                    owner_mod != NULL ? owner_mod : "");
-            return YK_ERR_BAD_MODULE;
-        }
-    }
-
-    for (uint32_t pi = 0u; pi < spec->prop_count; ++pi) {
-        const YkHostPropSpec* hp = &spec->props[pi];
-        const YkTypePropContractDesc* found_prop = NULL;
-        for (uint32_t mpi = 0u; mpi < mt->prop_count; ++mpi) {
-            if (strcmp(mt->props[mpi].name, hp->name) == 0) {
-                found_prop = &mt->props[mpi];
-                break;
-            }
-        }
-        if (found_prop == NULL) {
-            ykrt_space_format_error(space, "host bound property '%s.%s' was not found as a public property in module '%s'", spec->qualified_name, hp->name, owner_mod != NULL ? owner_mod : "");
-            return YK_ERR_BAD_MODULE;
-        }
-        if (strcmp(hp->type_sig, found_prop->type_sig) != 0) {
-            ykrt_space_format_error(space, "host bound property '%s.%s' type mismatch: host bound '%s', module declares '%s'", spec->qualified_name, hp->name, hp->type_sig, found_prop->type_sig);
-            return YK_ERR_BAD_MODULE;
-        }
-        if (hp->is_writable != 0u && found_prop->has_public_setter == 0u) {
-            ykrt_space_format_error(space, "host bound property '%s.%s' as writable, but module declares it read-only ('val' or non-public setter)", spec->qualified_name, hp->name);
-            return YK_ERR_BAD_MODULE;
-        }
-    }
-
-    for (uint32_t mi = 0u; mi < spec->method_count; ++mi) {
-        const YkHostMethodSpec* hm = &spec->methods[mi];
-        int matched = 0;
-        for (uint32_t mmi = 0u; mmi < mt->method_count; ++mmi) {
-            const YkTypeMethodContractDesc* mm = &mt->methods[mmi];
-            if (strcmp(hm->name, mm->name) != 0 || hm->param_count != mm->param_count || strcmp(hm->return_type, mm->ret_type_sig) != 0) {
-                continue;
-            }
-            int params_eq = 1;
-            for (uint32_t pi = 0u; pi < hm->param_count; ++pi) {
-                if (strcmp(hm->param_types[pi], mm->param_type_sigs[pi]) != 0) {
-                    params_eq = 0;
-                    break;
-                }
-            }
-            if (params_eq) {
-                matched = 1;
-                break;
-            }
-        }
-        if (!matched) {
-            ykrt_space_format_error(space, "host bound method '%s.%s' does not match any public method signature in module '%s'", spec->qualified_name, hm->name, owner_mod != NULL ? owner_mod : "");
-            return YK_ERR_BAD_MODULE;
-        }
-    }
-
-    return YK_OK;
-}
-
 static const YkNativeValProvider* find_val_provider(const YkSpace* space, const char* name) {
     if (space == NULL || name == NULL) {
         return NULL;
@@ -1587,206 +1057,6 @@ static size_t align_up_abi(size_t v, size_t a) {
     return (v + a - 1u) & ~(a - 1u);
 }
 
-int ykrt_resolve_sig_abi_layout(const YkSpace* space, const char* loading_mod, uint32_t loading_type_count, const YkTypeContractDesc* loading_types, const char* sig, size_t sig_len, uint32_t depth, YkSigAbiLayout* out) {
-    if (sig == NULL || sig_len == 0u || out == NULL || depth > 32u) {
-        return 0;
-    }
-    memset(out, 0, sizeof(*out));
-    if ((sig_len == 4u && memcmp(sig, "Unit", 4u) == 0) || (sig_len == 7u && memcmp(sig, "Nothing", 7u) == 0)) {
-        out->size = 0u;
-        out->align = 1u;
-        return 1;
-    }
-    if ((sig_len == 7u && memcmp(sig, "Boolean", 7u) == 0) || (sig_len == 4u && memcmp(sig, "Byte", 4u) == 0) || (sig_len == 5u && memcmp(sig, "UByte", 5u) == 0)) {
-        out->size = 1u;
-        out->align = 1u;
-        return 1;
-    }
-    if ((sig_len == 5u && memcmp(sig, "Short", 5u) == 0) || (sig_len == 6u && memcmp(sig, "UShort", 6u) == 0)) {
-        out->size = 2u;
-        out->align = 2u;
-        return 1;
-    }
-    if ((sig_len == 3u && memcmp(sig, "Int", 3u) == 0) || (sig_len == 4u && memcmp(sig, "UInt", 4u) == 0) || (sig_len == 5u && memcmp(sig, "Float", 5u) == 0) || (sig_len == 4u && memcmp(sig, "Char", 4u) == 0)) {
-        out->size = 4u;
-        out->align = 4u;
-        return 1;
-    }
-    if ((sig_len == 4u && memcmp(sig, "Long", 4u) == 0) || (sig_len == 5u && memcmp(sig, "ULong", 5u) == 0) || (sig_len == 6u && memcmp(sig, "Double", 6u) == 0)) {
-        out->size = 8u;
-        out->align = 8u;
-        return 1;
-    }
-    if ((sig_len == 4u && memcmp(sig, "NInt", 4u) == 0) || (sig_len == 5u && memcmp(sig, "NUInt", 5u) == 0)) {
-        out->size = (uint32_t)sizeof(size_t);
-        out->align = (uint32_t)_Alignof(size_t);
-        return 1;
-    }
-    if (sig_len == 6u && memcmp(sig, "String", 6u) == 0) {
-        out->size = (uint32_t)sizeof(void*);
-        out->align = (uint32_t)_Alignof(void*);
-        out->is_ref = 1u;
-        out->ref_type_id = YK_STRING_TYPE_ID;
-        return 1;
-    }
-    if (sig_len == 6u && memcmp(sig, "AnyRef", 6u) == 0) {
-        out->size = (uint32_t)sizeof(void*);
-        out->align = (uint32_t)_Alignof(void*);
-        out->is_ref = 1u;
-        out->ref_type_id = YK_ANYREF_TYPE_ID;
-        return 1;
-    }
-    if (sig_len == 12u && memcmp(sig, "NativeHandle", 12u) == 0) {
-        out->size = (uint32_t)sizeof(void*);
-        out->align = (uint32_t)_Alignof(void*);
-        out->is_ref = 1u;
-        out->ref_type_id = YK_NATIVE_HANDLE_TYPE_ID;
-        return 1;
-    }
-    if (sig_len == 8u && memcmp(sig, "Nothing?", 8u) == 0) {
-        out->size = (uint32_t)sizeof(void*);
-        out->align = (uint32_t)_Alignof(void*);
-        out->is_ref = 1u;
-        out->allows_null = 1u;
-        return 1;
-    }
-    if (sig_len >= 2u && sig[sig_len - 1u] == '?') {
-        if (sig[0] == '(' && sig[sig_len - 2u] == ')') {
-            YkSigAbiLayout inner;
-            if (!ykrt_resolve_sig_abi_layout(space, loading_mod, loading_type_count, loading_types, sig + 1u, sig_len - 3u, depth + 1u, &inner) || inner.is_ref == 0u) {
-                return 0;
-            }
-            *out = inner;
-            out->allows_null = 1u;
-            return 1;
-        }
-        YkSigAbiLayout inner;
-        if (!ykrt_resolve_sig_abi_layout(space, loading_mod, loading_type_count, loading_types, sig, sig_len - 1u, depth + 1u, &inner)) {
-            return 0;
-        }
-        if (inner.is_ref != 0u) {
-            *out = inner;
-            out->allows_null = 1u;
-            return 1;
-        }
-        uint32_t isz = inner.size > 0u ? inner.size : 1u;
-        uint32_t ial = inner.align > 0u ? inner.align : 1u;
-        out->size = (uint32_t)align_up_abi((size_t)isz + 1u, (size_t)ial);
-        out->align = ial;
-        out->is_ref = 0u;
-        out->allows_null = 1u;
-        return 1;
-    }
-    if (sig_len >= 3u && memcmp(sig, "Fn(", 3u) == 0) {
-        out->size = (uint32_t)sizeof(void*);
-        out->align = (uint32_t)_Alignof(void*);
-        out->is_ref = 1u;
-        out->ref_type_id = YK_CLOSURE_TYPE_ID;
-        return 1;
-    }
-    if ((sig_len >= 6u && memcmp(sig, "Array<", 6u) == 0) || (sig_len >= 9u && memcmp(sig, "RawArray<", 9u) == 0)) {
-        out->size = (uint32_t)sizeof(void*);
-        out->align = (uint32_t)_Alignof(void*);
-        out->is_ref = 1u;
-        if (sig_len > 7u && memcmp(sig, "Array<", 6u) == 0 && sig[sig_len - 1u] == '>') {
-            const char* inner_sig = sig + 6u;
-            size_t inner_len = sig_len - 7u;
-            if (ykrt_is_builtin_pure_value_prim_sig(inner_sig, inner_len, NULL, NULL)) {
-                out->ref_type_id = ykrt_compute_array_class_type_id(inner_sig, inner_len);
-            } else if (memchr(inner_sig, '<', inner_len) == NULL && inner_sig[inner_len - 1u] != '?') {
-                const YkTypeContractDesc* emt = ykrt_find_type_contract_in_space_or_loading(space, loading_mod, loading_type_count, loading_types, inner_sig, inner_len);
-                if (emt != NULL && (emt->kind == (uint8_t)YK_HOST_TYPE_STRUCT || emt->kind == (uint8_t)YK_HOST_TYPE_ENUM) && (emt->flags & YK_HOST_TYPE_HAS_GC_REFS) == 0u) {
-                    out->ref_type_id = ykrt_compute_array_class_type_id(inner_sig, inner_len);
-                }
-            }
-        }
-        return 1;
-    }
-    if (sig_len > 13u && memcmp(sig, "InlineArray<", 12u) == 0 && sig[sig_len - 1u] == '>') {
-        const char* inner = sig + 12u;
-        size_t inner_len = sig_len - 13u;
-        int nest = 0;
-        size_t comma_pos = SIZE_MAX;
-        for (size_t i = 0u; i < inner_len; ++i) {
-            char ch = inner[i];
-            if (ch == '<' || ch == '(') {
-                ++nest;
-            } else if ((ch == '>' && !(i > 0u && inner[i - 1u] == '-')) || ch == ')') {
-                --nest;
-            } else if (ch == ',' && nest == 0) {
-                comma_pos = i;
-            }
-        }
-        if (comma_pos == SIZE_MAX || comma_pos == 0u || comma_pos + 1u >= inner_len) {
-            return 0;
-        }
-        uint64_t arr_len = 0ULL;
-        for (size_t i = comma_pos + 1u; i < inner_len; ++i) {
-            if (inner[i] < '0' || inner[i] > '9') {
-                return 0;
-            }
-            arr_len = arr_len * 10ULL + (uint64_t)(inner[i] - '0');
-            if (arr_len > 100000000ULL) {
-                return 0;
-            }
-        }
-        YkSigAbiLayout elem;
-        if (!ykrt_resolve_sig_abi_layout(space, loading_mod, loading_type_count, loading_types, inner, comma_pos, depth + 1u, &elem)) {
-            return 0;
-        }
-        uint32_t eal = elem.align > 0u ? elem.align : 1u;
-        uint32_t esz = elem.size > 0u ? elem.size : 1u;
-        size_t stride = align_up_abi((size_t)esz, (size_t)eal);
-        size_t total = (arr_len > 0ULL) ? (stride * (size_t)arr_len) : 1u;
-        out->size = (uint32_t)total;
-        out->align = eal;
-        out->is_ref = 0u;
-        return 1;
-    }
-    if (sig_len > 7u && memcmp(sig, "Range<", 6u) == 0 && sig[sig_len - 1u] == '>') {
-        uint32_t elem_sz = 0u;
-        uint32_t elem_al = 0u;
-        if (!ykrt_is_builtin_pure_value_prim_sig(sig + 6u, sig_len - 7u, &elem_sz, &elem_al) || elem_sz == 0u || elem_al == 0u) {
-            return 0;
-        }
-        uint32_t max_al = (elem_al > 8u) ? elem_al : 8u;
-        size_t off = 0u;
-        off = align_up_abi(off, (size_t)elem_al) + (size_t)elem_sz;
-        off = align_up_abi(off, (size_t)elem_al) + (size_t)elem_sz;
-        off = align_up_abi(off, 8u) + 8u;
-        off += 2u;
-        out->size = (uint32_t)align_up_abi(off, (size_t)max_al);
-        out->align = max_al;
-        out->is_ref = 0u;
-        return 1;
-    }
-    if (memchr(sig, '<', sig_len) != NULL) {
-        /* std 泛型集合/序列接口与类（List/MutableList/Set/Map/Iterable/Iterator/Sequence/Comparable）均为引用指针 */
-        if (sig_len > 4u && memcmp(sig, "std.", 4u) == 0) {
-            out->size = (uint32_t)sizeof(void*);
-            out->align = (uint32_t)_Alignof(void*);
-            out->is_ref = 1u;
-            return 1;
-        }
-        return 0;
-    }
-    const YkTypeContractDesc* mt = ykrt_find_type_contract_in_space_or_loading(space, loading_mod, loading_type_count, loading_types, sig, sig_len);
-    if (mt == NULL) {
-        return 0;
-    }
-    if (mt->kind == (uint8_t)YK_HOST_TYPE_CLASS || mt->kind == (uint8_t)YK_HOST_TYPE_INTERFACE) {
-        out->size = (uint32_t)sizeof(void*);
-        out->align = (uint32_t)_Alignof(void*);
-        out->is_ref = 1u;
-        out->ref_type_id = mt->type_id;
-        return 1;
-    }
-    out->size = mt->size > 0u ? mt->size : 1u;
-    out->align = mt->align > 0u ? mt->align : 1u;
-    out->is_ref = 0u;
-    return 1;
-}
-
 static YkStatus install_val_provider(YkSpace* space, YkNativeValProvider* fresh) {
     for (uint32_t i = 0u; i < space->val_provider_count; ++i) {
         if (strcmp(space->val_providers[i].name, fresh->name) == 0) {
@@ -1813,10 +1083,14 @@ static YkStatus install_val_provider(YkSpace* space, YkNativeValProvider* fresh)
 }
 
 YkStatus yk_space_provide_val(YkSpace* space, const char* name, const char* type_sig, const void* value_ptr, size_t value_size) {
-    if (space == NULL || name == NULL || name[0] == '\0' || type_sig == NULL || type_sig[0] == '\0' || value_ptr == NULL || value_size == 0u) {
+    if (space == NULL) {
         return YK_ERR_INVALID_ARG;
     }
     YKRT_GATE_OR_RETURN(space);
+    if (name == NULL || name[0] == '\0' || type_sig == NULL || type_sig[0] == '\0' || value_ptr == NULL || value_size == 0u) {
+        ykrt_space_set_error(space, "invalid arguments for yk_space_provide_val");
+        return YK_ERR_INVALID_ARG;
+    }
     if (ykrt_space_has_active_frames(space)) {
         ykrt_space_set_error(space, "cannot provide @Native val while space has active call frames");
         return YK_ERR_INVALID_ARG;
@@ -1862,10 +1136,14 @@ YkStatus yk_space_provide_val(YkSpace* space, const char* name, const char* type
 }
 
 YkStatus yk_space_provide_ref(YkSpace* space, const char* name, const char* type_sig, void* obj) {
-    if (space == NULL || name == NULL || name[0] == '\0' || type_sig == NULL || type_sig[0] == '\0') {
+    if (space == NULL) {
         return YK_ERR_INVALID_ARG;
     }
     YKRT_GATE_OR_RETURN(space);
+    if (name == NULL || name[0] == '\0' || type_sig == NULL || type_sig[0] == '\0') {
+        ykrt_space_set_error(space, "invalid arguments for yk_space_provide_ref");
+        return YK_ERR_INVALID_ARG;
+    }
     if (ykrt_space_has_active_frames(space)) {
         ykrt_space_set_error(space, "cannot provide @Native val reference while space has active call frames");
         return YK_ERR_INVALID_ARG;
@@ -1898,10 +1176,14 @@ YkStatus yk_space_provide_ref(YkSpace* space, const char* name, const char* type
 }
 
 YkStatus yk_space_provide_construct(YkSpace* space, const char* name, const char* qualified_type_name, uint32_t arg_count, const YkHostArg* args) {
-    if (space == NULL || name == NULL || name[0] == '\0' || qualified_type_name == NULL || qualified_type_name[0] == '\0' || (arg_count > 0u && args == NULL)) {
+    if (space == NULL) {
         return YK_ERR_INVALID_ARG;
     }
     YKRT_GATE_OR_RETURN(space);
+    if (name == NULL || name[0] == '\0' || qualified_type_name == NULL || qualified_type_name[0] == '\0' || (arg_count > 0u && args == NULL)) {
+        ykrt_space_set_error(space, "invalid arguments for yk_space_provide_construct");
+        return YK_ERR_INVALID_ARG;
+    }
     if (ykrt_space_has_active_frames(space)) {
         ykrt_space_set_error(space, "cannot register deferred construction plan while space has active call frames");
         return YK_ERR_INVALID_ARG;
@@ -2122,7 +1404,7 @@ YkStatus ykrt_space_validate_native_val_slot(YkSpace* space, const char* module_
             }
             return YK_OK;
         }
-        YkStatus cvst = check_value_types_in_sig(space, module_name, self_type_count, self_types, "@Native val", native_name, type_sig, strlen(type_sig), 0u);
+        YkStatus cvst = ykrt_host_types_check_value_sig(space, &(YkContractScope){module_name, self_type_count, self_types}, "@Native val", native_name, type_sig, strlen(type_sig));
         if (cvst != YK_OK) {
             return cvst;
         }
@@ -2179,7 +1461,7 @@ YkStatus ykrt_space_validate_native_val_slot(YkSpace* space, const char* module_
         return YK_ERR_BAD_MODULE;
     }
     if (mt->kind != (uint8_t)YK_HOST_TYPE_CLASS && mt->kind != (uint8_t)YK_HOST_TYPE_STRUCT) {
-        ykrt_space_format_error(space, "deferred construction target '%s' for @Native val '%s' must be a public class or struct, got %s", vp->ctor_qualified_type, native_name, host_type_kind_name(mt->kind));
+        ykrt_space_format_error(space, "deferred construction target '%s' for @Native val '%s' must be a public class or struct, got %s", vp->ctor_qualified_type, native_name, ykrt_host_type_kind_name(mt->kind));
         return YK_ERR_BAD_MODULE;
     }
     const YkTypeCtorContractDesc* mc = match_deferred_plan_ctor(mt, vp);
@@ -2208,7 +1490,7 @@ YkStatus ykrt_space_validate_native_val_slot(YkSpace* space, const char* module_
                 ykrt_space_format_error(space, "deferred constructor argument #%u ('%s') size mismatch for @Native val '%s': got %zu, expected %u", (unsigned)ai, p_sig, native_name, arg->val_size, (unsigned)p_layout.size);
                 return YK_ERR_BAD_MODULE;
             }
-            YkStatus vst = check_value_types_in_sig(space, module_name, self_type_count, self_types, "@Native val", native_name, p_sig, strlen(p_sig), 0u);
+            YkStatus vst = ykrt_host_types_check_value_sig(space, &(YkContractScope){module_name, self_type_count, self_types}, "@Native val", native_name, p_sig, strlen(p_sig));
             if (vst != YK_OK) {
                 return vst;
             }
@@ -2250,24 +1532,10 @@ YkStatus ykrt_space_validate_and_bind_host_contracts(YkSpace* space, const char*
     }
 
     /* 1. 校验宿主在当前空间中针对该模块注册的全部 YkHostTypeSpec */
-    for (uint32_t i = 0u; i < space->host_type_count; ++i) {
-        const YkHostTypeSpec* spec = &space->host_types[i];
-        if (!qualified_name_targets_module(spec->qualified_name, module_name)) {
-            continue;
-        }
-        const YkTypeContractDesc* found_mt = NULL;
-        if (mod_types != NULL) {
-            for (uint32_t ti = 0u; ti < mod_type_count; ++ti) {
-                if (mod_types[ti].qualified_name != NULL && strcmp(mod_types[ti].qualified_name, spec->qualified_name) == 0) {
-                    found_mt = &mod_types[ti];
-                    break;
-                }
-            }
-        }
-        YkStatus tst = validate_one_host_type_spec(space, module_name, mod_type_count, mod_types, spec, found_mt, module_name, 0u);
-        if (tst != YK_OK) {
-            return tst;
-        }
+    const YkContractScope scope = {module_name, mod_type_count, mod_types};
+    YkStatus hst = ykrt_host_types_validate_module(space, &scope);
+    if (hst != YK_OK) {
+        return hst;
     }
 
     /* 2. 校验模块声明的全部 @Native 签名需求，并写入绑定函数表 */
@@ -2331,23 +1599,23 @@ YkStatus ykrt_space_validate_and_bind_host_contracts(YkSpace* space, const char*
             return YK_ERR_BAD_MODULE;
         }
         for (uint32_t pi = 0u; pi < req->param_count; ++pi) {
-            if (req->param_type_sigs[pi] == NULL || strcmp(found->param_types[pi], req->param_type_sigs[pi]) != 0) {
+            if (req->param_type_sigs[pi] == NULL || !ykrt_type_sig_same_cstr(found->param_types[pi], req->param_type_sigs[pi])) {
                 ykrt_space_format_error(space, "native '%s' parameter #%u type mismatch in module '%s': host bound '%s', module requires '%s'", req->name, (unsigned)pi, module_name, found->param_types[pi],
                                         req->param_type_sigs[pi] != NULL ? req->param_type_sigs[pi] : "<null>");
                 return YK_ERR_BAD_MODULE;
             }
         }
-        if (strcmp(found->return_type, req->ret_type_sig) != 0) {
+        if (!ykrt_type_sig_same_cstr(found->return_type, req->ret_type_sig)) {
             ykrt_space_format_error(space, "native '%s' return type mismatch in module '%s': host bound '%s', module requires '%s'", req->name, module_name, found->return_type, req->ret_type_sig);
             return YK_ERR_BAD_MODULE;
         }
         for (uint32_t pi = 0u; pi < req->param_count; ++pi) {
-            YkStatus vst = check_value_types_in_sig(space, module_name, mod_type_count, mod_types, "@Native", req->name, req->param_type_sigs[pi], strlen(req->param_type_sigs[pi]), 0u);
+            YkStatus vst = ykrt_host_types_check_value_sig(space, &scope, "@Native", req->name, req->param_type_sigs[pi], strlen(req->param_type_sigs[pi]));
             if (vst != YK_OK) {
                 return vst;
             }
         }
-        YkStatus rvst = check_value_types_in_sig(space, module_name, mod_type_count, mod_types, "@Native", req->name, req->ret_type_sig, strlen(req->ret_type_sig), 0u);
+        YkStatus rvst = ykrt_host_types_check_value_sig(space, &scope, "@Native", req->name, req->ret_type_sig, strlen(req->ret_type_sig));
         if (rvst != YK_OK) {
             return rvst;
         }
@@ -3751,12 +3019,13 @@ static YkStatus space_load_yklib_internal(YkSpace* space, const uint8_t* data, s
 }
 
 YkStatus yk_space_load_yklib(YkSpace* space, const uint8_t* yklib_data, size_t yklib_size, int prefer_aot, char* out_module_name, size_t out_name_cap) {
-    if (space == NULL || yklib_data == NULL || yklib_size == 0u) {
+    if (space == NULL) {
         return YK_ERR_INVALID_ARG;
     }
-    YkStatus tst = ykrt_space_check_thread_access(space);
-    if (tst != YK_OK) {
-        return tst;
+    YKRT_GATE_OR_RETURN(space);
+    if (yklib_data == NULL || yklib_size == 0u) {
+        ykrt_space_set_error(space, "invalid arguments for yk_space_load_yklib");
+        return YK_ERR_INVALID_ARG;
     }
     if (ykrt_space_has_active_frames(space)) {
         ykrt_space_set_error(space, "cannot load module while space has active call frames");
@@ -3766,12 +3035,13 @@ YkStatus yk_space_load_yklib(YkSpace* space, const uint8_t* yklib_data, size_t y
 }
 
 YkStatus yk_space_load_module(YkSpace* space, const uint8_t* data, size_t size, char* out_module_name, size_t out_name_cap) {
-    if (space == NULL || data == NULL || size == 0u) {
+    if (space == NULL) {
         return YK_ERR_INVALID_ARG;
     }
-    YkStatus tst = ykrt_space_check_thread_access(space);
-    if (tst != YK_OK) {
-        return tst;
+    YKRT_GATE_OR_RETURN(space);
+    if (data == NULL || size == 0u) {
+        ykrt_space_set_error(space, "invalid arguments for yk_space_load_module");
+        return YK_ERR_INVALID_ARG;
     }
     if (ykrt_space_has_active_frames(space)) {
         ykrt_space_set_error(space, "cannot load module while space has active call frames");
@@ -3824,12 +3094,13 @@ static YkStatus read_whole_win32_file(YkSpace* space, HANDLE hfile, const char* 
 }
 
 YkStatus yk_space_load_yklib_file(YkSpace* space, const char* path_utf8, int prefer_aot, char* out_module_name, size_t out_name_cap) {
-    if (space == NULL || path_utf8 == NULL || path_utf8[0] == '\0') {
+    if (space == NULL) {
         return YK_ERR_INVALID_ARG;
     }
-    YkStatus tst = ykrt_space_check_thread_access(space);
-    if (tst != YK_OK) {
-        return tst;
+    YKRT_GATE_OR_RETURN(space);
+    if (path_utf8 == NULL || path_utf8[0] == '\0') {
+        ykrt_space_set_error(space, "invalid arguments for yk_space_load_yklib_file");
+        return YK_ERR_INVALID_ARG;
     }
     if (ykrt_space_has_active_frames(space)) {
         ykrt_space_set_error(space, "cannot load module while space has active call frames");
@@ -3870,12 +3141,13 @@ YkStatus yk_space_load_yklib_file(YkSpace* space, const char* path_utf8, int pre
 }
 
 YkStatus yk_space_load_module_file(YkSpace* space, const char* path_utf8, char* out_module_name, size_t out_name_cap) {
-    if (space == NULL || path_utf8 == NULL || path_utf8[0] == '\0') {
+    if (space == NULL) {
         return YK_ERR_INVALID_ARG;
     }
-    YkStatus tst = ykrt_space_check_thread_access(space);
-    if (tst != YK_OK) {
-        return tst;
+    YKRT_GATE_OR_RETURN(space);
+    if (path_utf8 == NULL || path_utf8[0] == '\0') {
+        ykrt_space_set_error(space, "invalid arguments for yk_space_load_module_file");
+        return YK_ERR_INVALID_ARG;
     }
     if (ykrt_space_has_active_frames(space)) {
         ykrt_space_set_error(space, "cannot load module while space has active call frames");
@@ -3960,12 +3232,13 @@ YkStatus yk_space_load_module_file(YkSpace* space, const char* path_utf8, char* 
 }
 
 YkStatus yk_space_call_main(YkSpace* space, const char* module_name, int32_t* out_exit_code) {
-    if (space == NULL || module_name == NULL) {
+    if (space == NULL) {
         return YK_ERR_INVALID_ARG;
     }
-    YkStatus tst = ykrt_space_check_thread_access(space);
-    if (tst != YK_OK) {
-        return tst;
+    YKRT_GATE_OR_RETURN(space);
+    if (module_name == NULL) {
+        ykrt_space_set_error(space, "invalid arguments for yk_space_call_main");
+        return YK_ERR_INVALID_ARG;
     }
     int32_t exit_code = 0;
     if (out_exit_code != NULL) {
@@ -4105,6 +3378,7 @@ YkStatus ykrt_run_protected_closure_entry(YkSpace* space, YkClosure* closure, vo
     return YK_OK;
 }
 
+/* 宿主成员入口的接收者与参数、字段一样经结构化签名核验：对象须属于本空间且为该类型实例，值类型接收者逐字段核对（含闭包签名） */
 static YkStatus validate_host_receiver(YkSpace* space, const YkTypeContractDesc* contract, const void* instance_or_value) {
     if (instance_or_value == NULL) {
         ykrt_space_format_error(space, "receiver for '%s' cannot be null", contract->qualified_name);
@@ -4114,13 +3388,10 @@ static YkStatus validate_host_receiver(YkSpace* space, const YkTypeContractDesc*
         ykrt_space_format_error(space, "direct host member access requires a concrete public class or struct type, got interface '%s'", contract->qualified_name);
         return YK_ERR_INVALID_ARG;
     }
-    if (contract->kind == (uint8_t)YK_HOST_TYPE_CLASS) {
-        if (!ykrt_gc_owns_object(space, instance_or_value) || !yk_is_instance(instance_or_value, contract->type_id)) {
-            ykrt_space_format_error(space, "receiver object is not a valid instance of '%s' in this space", contract->qualified_name);
-            return YK_ERR_INVALID_ARG;
-        }
-    }
-    return YK_OK;
+    const void* slot = (contract->kind == (uint8_t)YK_HOST_TYPE_CLASS) ? (const void*)&instance_or_value : instance_or_value;
+    char label[300];
+    snprintf(label, sizeof(label), "receiver of '%s'", contract->qualified_name);
+    return ykrt_validate_host_arg_or_error(space, label, contract->qualified_name, strlen(contract->qualified_name), slot);
 }
 
 YkStatus ykrt_run_protected_export_call(YkSpace* space, int is_aot, const YkModuleDesc* aot_desc, const char* vm_mod_name, const char* symbol_key, void* args, void* ret, void* heap_args_to_free) {
@@ -4147,12 +3418,13 @@ YkStatus ykrt_run_protected_export_call(YkSpace* space, int is_aot, const YkModu
 }
 
 YkStatus yk_space_construct(YkSpace* space, const char* qualified_type_name, uint32_t param_count, const char* const* param_types, void* args, void* out_result) {
-    if (space == NULL || qualified_type_name == NULL || qualified_type_name[0] == '\0' || out_result == NULL) {
+    if (space == NULL) {
         return YK_ERR_INVALID_ARG;
     }
-    YkStatus tst = ykrt_space_check_thread_access(space);
-    if (tst != YK_OK) {
-        return tst;
+    YKRT_GATE_OR_RETURN(space);
+    if (qualified_type_name == NULL || qualified_type_name[0] == '\0' || out_result == NULL) {
+        ykrt_space_set_error(space, "invalid arguments for yk_space_construct");
+        return YK_ERR_INVALID_ARG;
     }
     if (param_count > 0u && (param_types == NULL || args == NULL)) {
         ykrt_space_format_error(space, "missing parameter types or argument buffer for constructing '%s'", qualified_type_name);
@@ -4173,7 +3445,7 @@ YkStatus yk_space_construct(YkSpace* space, const char* qualified_type_name, uin
         return YK_ERR_NOT_FOUND;
     }
     if (contract->kind != (uint8_t)YK_HOST_TYPE_CLASS && contract->kind != (uint8_t)YK_HOST_TYPE_STRUCT) {
-        ykrt_space_format_error(space, "cannot construct %s '%s' via yk_space_construct", host_type_kind_name(contract->kind), qualified_type_name);
+        ykrt_space_format_error(space, "cannot construct %s '%s' via yk_space_construct", ykrt_host_type_kind_name(contract->kind), qualified_type_name);
         return YK_ERR_INVALID_ARG;
     }
 
@@ -4225,12 +3497,13 @@ YkStatus yk_space_construct(YkSpace* space, const char* qualified_type_name, uin
 }
 
 YkStatus yk_space_get_prop(YkSpace* space, const char* qualified_type_name, const void* instance_or_value, const char* prop_name, const char* expected_type_sig, void* out_val) {
-    if (space == NULL || qualified_type_name == NULL || qualified_type_name[0] == '\0' || prop_name == NULL || prop_name[0] == '\0' || expected_type_sig == NULL || expected_type_sig[0] == '\0' || out_val == NULL) {
+    if (space == NULL) {
         return YK_ERR_INVALID_ARG;
     }
-    YkStatus tst = ykrt_space_check_thread_access(space);
-    if (tst != YK_OK) {
-        return tst;
+    YKRT_GATE_OR_RETURN(space);
+    if (qualified_type_name == NULL || qualified_type_name[0] == '\0' || prop_name == NULL || prop_name[0] == '\0' || expected_type_sig == NULL || expected_type_sig[0] == '\0' || out_val == NULL) {
+        ykrt_space_set_error(space, "invalid arguments for yk_space_get_prop");
+        return YK_ERR_INVALID_ARG;
     }
     int is_aot = 0;
     const YkModuleDesc* aot_desc = NULL;
@@ -4286,12 +3559,13 @@ YkStatus yk_space_get_prop(YkSpace* space, const char* qualified_type_name, cons
 }
 
 YkStatus yk_space_set_prop(YkSpace* space, const char* qualified_type_name, void* instance_or_value, const char* prop_name, const char* expected_type_sig, const void* in_val) {
-    if (space == NULL || qualified_type_name == NULL || qualified_type_name[0] == '\0' || prop_name == NULL || prop_name[0] == '\0' || expected_type_sig == NULL || expected_type_sig[0] == '\0' || in_val == NULL) {
+    if (space == NULL) {
         return YK_ERR_INVALID_ARG;
     }
-    YkStatus tst = ykrt_space_check_thread_access(space);
-    if (tst != YK_OK) {
-        return tst;
+    YKRT_GATE_OR_RETURN(space);
+    if (qualified_type_name == NULL || qualified_type_name[0] == '\0' || prop_name == NULL || prop_name[0] == '\0' || expected_type_sig == NULL || expected_type_sig[0] == '\0' || in_val == NULL) {
+        ykrt_space_set_error(space, "invalid arguments for yk_space_set_prop");
+        return YK_ERR_INVALID_ARG;
     }
     int is_aot = 0;
     const YkModuleDesc* aot_desc = NULL;
@@ -4367,12 +3641,13 @@ YkStatus yk_space_set_prop(YkSpace* space, const char* qualified_type_name, void
 
 YkStatus yk_space_call_method(YkSpace* space, const char* qualified_type_name, void* instance_or_value, const char* method_name, uint32_t param_count, const char* const* param_types, const char* expected_ret_type, void* args,
                               void* out_ret) {
-    if (space == NULL || qualified_type_name == NULL || qualified_type_name[0] == '\0' || method_name == NULL || method_name[0] == '\0' || expected_ret_type == NULL || expected_ret_type[0] == '\0') {
+    if (space == NULL) {
         return YK_ERR_INVALID_ARG;
     }
-    YkStatus tst = ykrt_space_check_thread_access(space);
-    if (tst != YK_OK) {
-        return tst;
+    YKRT_GATE_OR_RETURN(space);
+    if (qualified_type_name == NULL || qualified_type_name[0] == '\0' || method_name == NULL || method_name[0] == '\0' || expected_ret_type == NULL || expected_ret_type[0] == '\0') {
+        ykrt_space_set_error(space, "invalid arguments for yk_space_call_method");
+        return YK_ERR_INVALID_ARG;
     }
     if (param_count > 0u && (param_types == NULL || args == NULL)) {
         ykrt_space_format_error(space, "missing parameter types or argument buffer for method '%s.%s'", qualified_type_name, method_name);
@@ -5242,7 +4517,7 @@ static YkStatus validate_pure_value_array_elem(YkSpace* space, const char* elem_
         return YK_ERR_DENIED;
     }
     if (require_host_bound) {
-        const YkHostTypeSpec* spec = find_registered_host_type_spec(space, qbuf, elem_len);
+        const YkHostTypeSpec* spec = ykrt_find_registered_host_type_spec(space, qbuf, elem_len);
         if (spec == NULL || (spec->flags & YK_HOST_BIND_CONTRACT_ONLY) != 0u) {
             ykrt_space_format_error(space, "pure-value Array<%s> requires a raw-layout YkHostTypeSpec bound via yk_space_bind_type", qbuf);
             return YK_ERR_DENIED;
@@ -5263,9 +4538,6 @@ static YkStatus validate_pure_value_array_elem(YkSpace* space, const char* elem_
 YkArray* yk_byte_array_new(YkSpace* space, const uint8_t* initial_data, int32_t length) {
     if (space == NULL) {
         return NULL;
-    }
-    if (space->in_finalizer || space->in_host_cleanup) {
-        yk_panic(space, "GC allocation is forbidden inside a finalizer");
     }
     if (ykrt_space_check_thread_access(space) != YK_OK) {
         return NULL;
@@ -5289,18 +4561,13 @@ YkStatus yk_array_new_values(YkSpace* space, const char* elem_type_sig, int32_t 
     if (out_array != NULL) {
         *out_array = NULL;
     }
-    if (space == NULL || elem_type_sig == NULL || elem_type_sig[0] == '\0' || out_array == NULL) {
-        if (ykrt_space_thread_owns(space)) {
-            ykrt_space_set_error(space, "invalid arguments for yk_array_new_values");
-        }
+    if (space == NULL) {
         return YK_ERR_INVALID_ARG;
     }
-    if (space->in_finalizer || space->in_host_cleanup) {
-        yk_panic(space, "GC allocation is forbidden inside a finalizer");
-    }
-    YkStatus tst = ykrt_space_check_thread_access(space);
-    if (tst != YK_OK) {
-        return tst;
+    YKRT_GATE_OR_RETURN(space);
+    if (elem_type_sig == NULL || elem_type_sig[0] == '\0' || out_array == NULL) {
+        ykrt_space_set_error(space, "invalid arguments for yk_array_new_values");
+        return YK_ERR_INVALID_ARG;
     }
     if (length < 0) {
         ykrt_space_set_error(space, "negative array length");
@@ -5416,175 +4683,123 @@ void* yk_array_data_mut(YkSpace* space, YkArray* arr, const char* expected_elem_
     return access_pure_value_array_data(space, arr, expected_elem_type_sig, out_byte_len);
 }
 
-static int parse_inline_array_sig(const char* sig, size_t sig_len, const char** out_elem_sig, size_t* out_elem_len, uint32_t* out_count) {
-    if (sig_len <= 13u || memcmp(sig, "InlineArray<", 12u) != 0 || sig[sig_len - 1u] != '>') {
-        return 0;
-    }
-    const char* inner = sig + 12u;
-    size_t inner_len = sig_len - 13u;
-    int nest = 0;
-    size_t comma_pos = SIZE_MAX;
-    for (size_t i = 0u; i < inner_len; ++i) {
-        char ch = inner[i];
-        if (ch == '<' || ch == '(') {
-            ++nest;
-        } else if ((ch == '>' && !(i > 0u && inner[i - 1u] == '-')) || ch == ')') {
-            --nest;
-        } else if (ch == ',' && nest == 0) {
-            comma_pos = i;
-        }
-    }
-    if (comma_pos == SIZE_MAX || comma_pos == 0u || comma_pos + 1u >= inner_len) {
-        return 0;
-    }
-    uint64_t arr_len = 0ULL;
-    for (size_t i = comma_pos + 1u; i < inner_len; ++i) {
-        if (inner[i] < '0' || inner[i] > '9') {
-            return 0;
-        }
-        arr_len = arr_len * 10ULL + (uint64_t)(inner[i] - '0');
-        if (arr_len > 100000000ULL) {
-            return 0;
-        }
-    }
-    *out_elem_sig = inner;
-    *out_elem_len = comma_pos;
-    *out_count = (uint32_t)arr_len;
-    return 1;
-}
-
-static int count_value_gc_wrapper_descs(const YkSpace* space, const char* sig, size_t sig_len, uint32_t depth, uint32_t* io_count, int* out_has_refs) {
+/* 复合值根的 GC 描述符：可空值与内联数组包装按结构化签名逐层合成，名义值类型取契约描述符 */
+static int count_value_gc_wrapper_descs(const YkSpace* space, const YkTypeSig* ts, const YkSigNode* node, uint32_t depth, uint32_t* io_count, int* out_has_refs) {
     *out_has_refs = 0;
-    if (sig == NULL || sig_len == 0u || depth > 32u) {
-        return 0;
-    }
     YkSigAbiLayout layout;
-    if (!ykrt_resolve_sig_abi_layout(space, NULL, 0u, NULL, sig, sig_len, 0u, &layout)) {
+    if (depth > 32u || !ykrt_type_sig_node_layout(space, NULL, ts, node, 0u, &layout)) {
         return 0;
     }
     if (layout.is_ref != 0u) {
         *out_has_refs = 1;
         return 1;
     }
-    if (sig_len >= 2u && sig[sig_len - 1u] == '?') {
+    switch ((YkSigKind)node->kind) {
+    case YK_SIGK_NULLABLE:
+    case YK_SIGK_INLINE_ARRAY: {
         int inner_refs = 0;
-        if (!count_value_gc_wrapper_descs(space, sig, sig_len - 1u, depth + 1u, io_count, &inner_refs)) {
+        if (!count_value_gc_wrapper_descs(space, ts, ykrt_type_sig_child(ts, node, 0u), depth + 1u, io_count, &inner_refs)) {
             return 0;
         }
-        if (inner_refs) {
+        if (inner_refs && (node->kind == YK_SIGK_NULLABLE || node->array_len > 0u)) {
             ++(*io_count);
             *out_has_refs = 1;
         }
         return 1;
     }
-    const char* ia_elem = NULL;
-    size_t ia_elem_len = 0u;
-    uint32_t ia_count = 0u;
-    if (parse_inline_array_sig(sig, sig_len, &ia_elem, &ia_elem_len, &ia_count)) {
-        int inner_refs = 0;
-        if (!count_value_gc_wrapper_descs(space, ia_elem, ia_elem_len, depth + 1u, io_count, &inner_refs)) {
+    case YK_SIGK_PRIM:
+    case YK_SIGK_RANGE:
+        return 1;
+    case YK_SIGK_NOMINAL: {
+        char qbuf[512];
+        if (node->text_len >= sizeof(qbuf)) {
             return 0;
         }
-        if (inner_refs && ia_count > 0u) {
-            ++(*io_count);
+        memcpy(qbuf, ts->text + node->text_off, node->text_len);
+        qbuf[node->text_len] = '\0';
+        const YkTypeContractDesc* mt = NULL;
+        if (!find_loaded_type_contract(space, qbuf, NULL, NULL, NULL, &mt) || mt == NULL) {
+            return 0;
+        }
+        if ((mt->flags & YK_HOST_TYPE_HAS_GC_REFS) != 0u) {
+            if (mt->value_gc_desc == NULL) {
+                return 0;
+            }
             *out_has_refs = 1;
         }
         return 1;
     }
-    if (ykrt_is_builtin_pure_value_prim_sig(sig, sig_len, NULL, NULL) || (sig_len >= 6u && memcmp(sig, "Range<", 6u) == 0)) {
-        return 1;
-    }
-    if (sig_len >= 512u) {
+    default:
         return 0;
     }
-    char qbuf[512];
-    memcpy(qbuf, sig, sig_len);
-    qbuf[sig_len] = '\0';
-    const YkTypeContractDesc* mt = NULL;
-    if (!find_loaded_type_contract(space, qbuf, NULL, NULL, NULL, &mt) || mt == NULL) {
-        return 0;
-    }
-    if ((mt->flags & YK_HOST_TYPE_HAS_GC_REFS) != 0u) {
-        if (mt->value_gc_desc == NULL) {
-            return 0;
-        }
-        *out_has_refs = 1;
-    }
-    return 1;
 }
 
-static const YkTypeDesc* build_value_gc_desc_rec(const YkSpace* space, const char* sig, size_t sig_len, YkTypeDesc* pool, uint32_t* io_used) {
+static const YkTypeDesc* build_value_gc_desc_rec(const YkSpace* space, const YkTypeSig* ts, const YkSigNode* node, YkTypeDesc* pool, uint32_t* io_used) {
     YkSigAbiLayout layout;
-    if (!ykrt_resolve_sig_abi_layout(space, NULL, 0u, NULL, sig, sig_len, 0u, &layout)) {
+    if (!ykrt_type_sig_node_layout(space, NULL, ts, node, 0u, &layout)) {
         return NULL;
     }
     if (layout.is_ref != 0u) {
         return &g_yk_anyref_slot_type_desc;
     }
-    if (sig_len >= 2u && sig[sig_len - 1u] == '?') {
-        const YkTypeDesc* inner_td = build_value_gc_desc_rec(space, sig, sig_len - 1u, pool, io_used);
-        if (inner_td == NULL) {
-            return NULL;
-        }
+    switch ((YkSigKind)node->kind) {
+    case YK_SIGK_NULLABLE: {
+        const YkSigNode* inner = ykrt_type_sig_child(ts, node, 0u);
+        const YkTypeDesc* inner_td = build_value_gc_desc_rec(space, ts, inner, pool, io_used);
         YkSigAbiLayout inner_layout;
-        if (!ykrt_resolve_sig_abi_layout(space, NULL, 0u, NULL, sig, sig_len - 1u, 0u, &inner_layout)) {
+        if (inner_td == NULL || !ykrt_type_sig_node_layout(space, NULL, ts, inner, 0u, &inner_layout)) {
             return NULL;
         }
-        YkTypeDesc* node = &pool[(*io_used)++];
-        memset(node, 0, sizeof(*node));
-        node->name = "ValueNullable";
-        node->kind = YK_TYPE_NULLABLE_VALUE;
-        node->size = layout.size;
-        node->align = layout.align;
-        node->nullable_has_offset = inner_layout.size > 0u ? inner_layout.size : 1u;
-        node->elem_desc = inner_td;
-        return node;
+        YkTypeDesc* wrap = &pool[(*io_used)++];
+        memset(wrap, 0, sizeof(*wrap));
+        wrap->name = "ValueNullable";
+        wrap->kind = YK_TYPE_NULLABLE_VALUE;
+        wrap->size = layout.size;
+        wrap->align = layout.align;
+        wrap->nullable_has_offset = inner_layout.size > 0u ? inner_layout.size : 1u;
+        wrap->elem_desc = inner_td;
+        return wrap;
     }
-    const char* ia_elem = NULL;
-    size_t ia_elem_len = 0u;
-    uint32_t ia_count = 0u;
-    if (parse_inline_array_sig(sig, sig_len, &ia_elem, &ia_elem_len, &ia_count)) {
-        if (ia_count == 0u) {
+    case YK_SIGK_INLINE_ARRAY: {
+        const YkSigNode* elem = ykrt_type_sig_child(ts, node, 0u);
+        if (node->array_len == 0u) {
             return NULL;
         }
-        const YkTypeDesc* elem_td = build_value_gc_desc_rec(space, ia_elem, ia_elem_len, pool, io_used);
-        if (elem_td == NULL) {
-            return NULL;
-        }
+        const YkTypeDesc* elem_td = build_value_gc_desc_rec(space, ts, elem, pool, io_used);
         YkSigAbiLayout elem_layout;
-        if (!ykrt_resolve_sig_abi_layout(space, NULL, 0u, NULL, ia_elem, ia_elem_len, 0u, &elem_layout)) {
+        if (elem_td == NULL || !ykrt_type_sig_node_layout(space, NULL, ts, elem, 0u, &elem_layout)) {
             return NULL;
         }
-        uint32_t eal = elem_layout.align > 0u ? elem_layout.align : 1u;
-        uint32_t esz = elem_layout.size > 0u ? elem_layout.size : 1u;
-        YkTypeDesc* node = &pool[(*io_used)++];
-        memset(node, 0, sizeof(*node));
-        node->name = "InlineArray";
-        node->kind = YK_TYPE_ARRAY;
-        node->size = layout.size;
-        node->align = layout.align;
-        node->elem_stride = (uint32_t)align_up_abi((size_t)esz, (size_t)eal);
-        node->array_len = ia_count;
-        node->elem_desc = elem_td;
-        return node;
+        YkTypeDesc* wrap = &pool[(*io_used)++];
+        memset(wrap, 0, sizeof(*wrap));
+        wrap->name = "InlineArray";
+        wrap->kind = YK_TYPE_ARRAY;
+        wrap->size = layout.size;
+        wrap->align = layout.align;
+        wrap->elem_stride = (uint32_t)align_up_abi((size_t)(elem_layout.size > 0u ? elem_layout.size : 1u), (size_t)(elem_layout.align > 0u ? elem_layout.align : 1u));
+        wrap->array_len = node->array_len;
+        wrap->elem_desc = elem_td;
+        return wrap;
     }
-    if (ykrt_is_builtin_pure_value_prim_sig(sig, sig_len, NULL, NULL) || (sig_len >= 6u && memcmp(sig, "Range<", 6u) == 0)) {
+    case YK_SIGK_NOMINAL: {
+        char qbuf[512];
+        if (node->text_len >= sizeof(qbuf)) {
+            return NULL;
+        }
+        memcpy(qbuf, ts->text + node->text_off, node->text_len);
+        qbuf[node->text_len] = '\0';
+        const YkTypeContractDesc* mt = NULL;
+        const YkModuleDesc* owner_aot = NULL;
+        int owner_is_aot = 0;
+        if (!find_loaded_type_contract(space, qbuf, &owner_is_aot, &owner_aot, NULL, &mt) || mt == NULL || (mt->flags & YK_HOST_TYPE_HAS_GC_REFS) == 0u) {
+            return NULL;
+        }
+        /* AOT 契约描述符映射到当前实例副本，使复合值根能按描述符保活所属执行版本 */
+        return owner_is_aot ? ykrt_aot_instance_map_desc(ykrt_aot_instance_find_active_by_desc(space, owner_aot), mt->value_gc_desc) : mt->value_gc_desc;
+    }
+    default:
         return NULL;
     }
-    char qbuf[512];
-    memcpy(qbuf, sig, sig_len);
-    qbuf[sig_len] = '\0';
-    const YkTypeContractDesc* mt = NULL;
-    const YkModuleDesc* owner_aot = NULL;
-    int owner_is_aot = 0;
-    if (!find_loaded_type_contract(space, qbuf, &owner_is_aot, &owner_aot, NULL, &mt) || mt == NULL) {
-        return NULL;
-    }
-    if ((mt->flags & YK_HOST_TYPE_HAS_GC_REFS) == 0u) {
-        return NULL;
-    }
-    /* AOT 契约描述符映射到当前实例副本，使复合值根能按描述符保活所属执行版本 */
-    return owner_is_aot ? ykrt_aot_instance_map_desc(ykrt_aot_instance_find_active_by_desc(space, owner_aot), mt->value_gc_desc) : mt->value_gc_desc;
 }
 
 typedef struct YkValueRefCheckCtx {
@@ -5683,18 +4898,13 @@ YkStatus yk_value_root_create(YkSpace* space, const char* type_sig, const void* 
     if (out_root != NULL) {
         *out_root = NULL;
     }
-    if (space == NULL || type_sig == NULL || type_sig[0] == '\0' || initial_value == NULL || out_root == NULL) {
-        if (ykrt_space_thread_owns(space)) {
-            ykrt_space_set_error(space, "invalid arguments for yk_value_root_create");
-        }
+    if (space == NULL) {
         return YK_ERR_INVALID_ARG;
     }
-    if (space->in_finalizer || space->in_host_cleanup) {
-        yk_panic(space, "value root modification is forbidden inside a finalizer");
-    }
-    YkStatus tst = ykrt_space_check_thread_access(space);
-    if (tst != YK_OK) {
-        return tst;
+    YKRT_GATE_OR_RETURN(space);
+    if (type_sig == NULL || type_sig[0] == '\0' || initial_value == NULL || out_root == NULL) {
+        ykrt_space_set_error(space, "invalid arguments for yk_value_root_create");
+        return YK_ERR_INVALID_ARG;
     }
     size_t sig_len = strlen(type_sig);
     YkSigAbiLayout layout;
@@ -5709,7 +4919,8 @@ YkStatus yk_value_root_create(YkSpace* space, const char* type_sig, const void* 
 
     uint32_t wrapper_count = 0u;
     int has_refs = 0;
-    if (!count_value_gc_wrapper_descs(space, type_sig, sig_len, 0u, &wrapper_count, &has_refs)) {
+    YkTypeSig ts;
+    if (!ykrt_type_sig_parse(type_sig, sig_len, &ts) || !count_value_gc_wrapper_descs(space, &ts, &ts.nodes[0], 0u, &wrapper_count, &has_refs)) {
         ykrt_space_format_error(space, "failed resolving GC metadata for value type '%s'", type_sig);
         return YK_ERR_INVALID_ARG;
     }
@@ -5723,7 +4934,7 @@ YkStatus yk_value_root_create(YkSpace* space, const char* type_sig, const void* 
             return YK_ERR_OOM;
         }
     }
-    const YkTypeDesc* gc_desc = has_refs ? build_value_gc_desc_rec(space, type_sig, sig_len, pool, &used_wrappers) : NULL;
+    const YkTypeDesc* gc_desc = has_refs ? build_value_gc_desc_rec(space, &ts, &ts.nodes[0], pool, &used_wrappers) : NULL;
     if (has_refs && gc_desc == NULL) {
         free(pool);
         ykrt_space_format_error(space, "missing value GC descriptor for '%s'", type_sig);
@@ -5780,26 +4991,21 @@ YkStatus yk_value_root_create(YkSpace* space, const char* type_sig, const void* 
 }
 
 const void* yk_value_root_get(const YkValueRoot* root) {
-    if (root == NULL || root->space == NULL) {
+    if (root == NULL || root->space == NULL || ykrt_space_check_thread_access(root->space) != YK_OK) {
         return NULL;
     }
     return root->data;
 }
 
 YkStatus yk_value_root_set(YkValueRoot* root, const void* new_value) {
-    if (root == NULL || root->space == NULL || new_value == NULL) {
-        if (root != NULL && ykrt_space_thread_owns(root->space)) {
-            ykrt_space_set_error(root->space, "invalid arguments for yk_value_root_set");
-        }
+    if (root == NULL || root->space == NULL) {
         return YK_ERR_INVALID_ARG;
     }
     YkSpace* space = root->space;
-    if (space->in_finalizer || space->in_host_cleanup) {
-        yk_panic(space, "value root modification is forbidden inside a finalizer");
-    }
-    YkStatus tst = ykrt_space_check_thread_access(space);
-    if (tst != YK_OK) {
-        return tst;
+    YKRT_GATE_OR_RETURN(space);
+    if (new_value == NULL) {
+        ykrt_space_set_error(space, "invalid arguments for yk_value_root_set");
+        return YK_ERR_INVALID_ARG;
     }
     if (!validate_value_root_payload(space, new_value, root->gc_desc)) {
         return YK_ERR_INVALID_ARG;
@@ -5820,11 +5026,9 @@ YkStatus yk_value_root_destroy(YkValueRoot* root) {
     }
     YkSpace* space = root->space;
     if (space != NULL) {
-        if (!space->in_finalizer) {
-            YKRT_GATE_OR_RETURN(space);
-        }
-        if (space->in_finalizer) {
-            yk_panic(space, "value root modification is forbidden inside a finalizer");
+        YkStatus gst = ykrt_space_check_release_access(space);
+        if (gst != YK_OK) {
+            return gst;
         }
         if (root->prev != NULL) {
             root->prev->next = root->next;
@@ -5837,6 +5041,10 @@ YkStatus yk_value_root_destroy(YkValueRoot* root) {
         root->space = NULL;
         root->prev = NULL;
         root->next = NULL;
+        /* 热替换候选初始化期间销毁：回滚记录可能仍引用该根及其自有描述符，延后到事务结束释放 */
+        if (ykrt_hot_swap_txn_defer_value_root(space, root)) {
+            return YK_OK;
+        }
     }
     ykrt_value_root_free_node(root);
     return YK_OK;
@@ -5849,24 +5057,40 @@ static void set_dual_space_error(YkSpace* src_space, YkSpace* dst_space, const c
     }
 }
 
-static YkStatus prevalidate_cross_space_copy(YkSpace* src_space, YkSpace* dst_space, const char* sig, size_t sig_len, const void* src_val, uint32_t depth, size_t* io_needed_roots, uint32_t* out_size, uint32_t* out_align) {
-    if (sig == NULL || sig_len == 0u || depth > 32u || sig_len >= 512u) {
+static YkStatus prevalidate_cross_space_copy(YkSpace* src_space, YkSpace* dst_space, const YkTypeSig* ts, const YkSigNode* node, const void* src_val, uint32_t depth, size_t* io_needed_roots, uint32_t* out_size, uint32_t* out_align);
+
+/* 契约成员签名单独解析后按同一结构化签名递归核对 */
+static YkStatus prevalidate_cross_space_copy_text(YkSpace* src_space, YkSpace* dst_space, const char* sig, size_t sig_len, const void* src_val, uint32_t depth, size_t* io_needed_roots, uint32_t* out_size, uint32_t* out_align) {
+    YkTypeSig ts;
+    if (sig == NULL || sig_len == 0u || sig_len >= 512u || depth > 32u || !ykrt_type_sig_parse(sig, sig_len, &ts)) {
         set_dual_space_error(src_space, dst_space, "invalid or overly nested type signature in yk_space_copy_value");
         return YK_ERR_INVALID_ARG;
     }
-    if (sig_len == 4u && memcmp(sig, "Unit", 4u) == 0) {
-        if (out_size != NULL) {
-            *out_size = 0u;
-        }
-        if (out_align != NULL) {
-            *out_align = 1u;
-        }
-        return YK_OK;
+    return prevalidate_cross_space_copy(src_space, dst_space, &ts, &ts.nodes[0], src_val, depth, io_needed_roots, out_size, out_align);
+}
+
+static void set_copy_layout(uint32_t* out_size, uint32_t* out_align, uint32_t size, uint32_t align) {
+    if (out_size != NULL) {
+        *out_size = size;
     }
-    uint32_t prim_sz = 0u;
-    uint32_t prim_al = 0u;
-    if (ykrt_is_builtin_pure_value_prim_sig(sig, sig_len, &prim_sz, &prim_al)) {
-        if (sig_len == 4u && memcmp(sig, "Char", 4u) == 0 && src_val != NULL) {
+    if (out_align != NULL) {
+        *out_align = align;
+    }
+}
+
+static YkStatus prevalidate_cross_space_copy(YkSpace* src_space, YkSpace* dst_space, const YkTypeSig* ts, const YkSigNode* node, const void* src_val, uint32_t depth, size_t* io_needed_roots, uint32_t* out_size, uint32_t* out_align) {
+    const char* sig = ts->text + node->text_off;
+    int sl = (int)node->text_len;
+    if (depth > 32u) {
+        set_dual_space_error(src_space, dst_space, "invalid or overly nested type signature in yk_space_copy_value");
+        return YK_ERR_INVALID_ARG;
+    }
+    switch ((YkSigKind)node->kind) {
+    case YK_SIGK_UNIT:
+        set_copy_layout(out_size, out_align, 0u, 1u);
+        return YK_OK;
+    case YK_SIGK_PRIM:
+        if (node->name_len == 4u && memcmp(sig, "Char", 4u) == 0 && src_val != NULL) {
             uint32_t ch = 0u;
             memcpy(&ch, src_val, sizeof(uint32_t));
             if (ch > 0x10FFFFu || (ch >= 0xD800u && ch <= 0xDFFFu)) {
@@ -5874,15 +5098,9 @@ static YkStatus prevalidate_cross_space_copy(YkSpace* src_space, YkSpace* dst_sp
                 return YK_ERR_INVALID_ARG;
             }
         }
-        if (out_size != NULL) {
-            *out_size = prim_sz;
-        }
-        if (out_align != NULL) {
-            *out_align = prim_al;
-        }
+        set_copy_layout(out_size, out_align, node->prim_size, node->prim_align);
         return YK_OK;
-    }
-    if (sig_len == 6u && memcmp(sig, "String", 6u) == 0) {
+    case YK_SIGK_STRING:
         if (src_val != NULL) {
             const YkString* s = NULL;
             memcpy(&s, src_val, sizeof(void*));
@@ -5896,26 +5114,21 @@ static YkStatus prevalidate_cross_space_copy(YkSpace* src_space, YkSpace* dst_sp
             }
             ++(*io_needed_roots);
         }
-        if (out_size != NULL) {
-            *out_size = (uint32_t)sizeof(void*);
-        }
-        if (out_align != NULL) {
-            *out_align = (uint32_t)_Alignof(void*);
-        }
+        set_copy_layout(out_size, out_align, (uint32_t)sizeof(void*), (uint32_t)_Alignof(void*));
         return YK_OK;
-    }
-    if (sig_len >= 2u && sig[sig_len - 1u] == '?') {
-        if (sig[0] == '(' && sig[sig_len - 2u] == ')') {
+    case YK_SIGK_NULLABLE: {
+        const YkSigNode* inner = ykrt_type_sig_child(ts, node, 0u);
+        if (inner->kind == YK_SIGK_FN) {
             char msg[512];
-            snprintf(msg, sizeof(msg), "cannot copy closure type '%.*s' across spaces", (int)sig_len, sig);
+            snprintf(msg, sizeof(msg), "cannot copy closure type '%.*s' across spaces", sl, sig);
             set_dual_space_error(src_space, dst_space, msg);
             return YK_ERR_DENIED;
         }
         YkSigAbiLayout src_inner;
         YkSigAbiLayout dst_inner;
-        if (!ykrt_resolve_sig_abi_layout(src_space, NULL, 0u, NULL, sig, sig_len - 1u, 0u, &src_inner) || !ykrt_resolve_sig_abi_layout(dst_space, NULL, 0u, NULL, sig, sig_len - 1u, 0u, &dst_inner)) {
+        if (!ykrt_type_sig_node_layout(src_space, NULL, ts, inner, 0u, &src_inner) || !ykrt_type_sig_node_layout(dst_space, NULL, ts, inner, 0u, &dst_inner)) {
             char msg[512];
-            snprintf(msg, sizeof(msg), "type '%.*s' is not loaded in both spaces", (int)(sig_len - 1u), sig);
+            snprintf(msg, sizeof(msg), "type '%.*s' is not loaded in both spaces", (int)inner->text_len, ts->text + inner->text_off);
             set_dual_space_error(src_space, dst_space, msg);
             return YK_ERR_NOT_FOUND;
         }
@@ -5924,42 +5137,32 @@ static YkStatus prevalidate_cross_space_copy(YkSpace* src_space, YkSpace* dst_sp
             if (src_val != NULL) {
                 memcpy(&ptr, src_val, sizeof(void*));
             }
-            YkStatus inner_st = prevalidate_cross_space_copy(src_space, dst_space, sig, sig_len - 1u, (src_val != NULL && ptr != NULL) ? src_val : NULL, depth + 1u, io_needed_roots, NULL, NULL);
+            YkStatus inner_st = prevalidate_cross_space_copy(src_space, dst_space, ts, inner, (src_val != NULL && ptr != NULL) ? src_val : NULL, depth + 1u, io_needed_roots, NULL, NULL);
             if (inner_st != YK_OK) {
                 return inner_st;
             }
-            if (out_size != NULL) {
-                *out_size = (uint32_t)sizeof(void*);
-            }
-            if (out_align != NULL) {
-                *out_align = (uint32_t)_Alignof(void*);
-            }
+            set_copy_layout(out_size, out_align, (uint32_t)sizeof(void*), (uint32_t)_Alignof(void*));
             return YK_OK;
         }
         uint32_t isz = 0u;
         uint32_t ial = 0u;
         uint8_t has = 0u;
-        uint32_t has_off = src_inner.size > 0u ? src_inner.size : 1u;
         if (src_val != NULL) {
-            has = *((const uint8_t*)src_val + has_off);
+            has = *((const uint8_t*)src_val + (src_inner.size > 0u ? src_inner.size : 1u));
         }
-        YkStatus inner_st = prevalidate_cross_space_copy(src_space, dst_space, sig, sig_len - 1u, (src_val != NULL && has != 0u) ? src_val : NULL, depth + 1u, io_needed_roots, &isz, &ial);
+        YkStatus inner_st = prevalidate_cross_space_copy(src_space, dst_space, ts, inner, (src_val != NULL && has != 0u) ? src_val : NULL, depth + 1u, io_needed_roots, &isz, &ial);
         if (inner_st != YK_OK) {
             return inner_st;
         }
         uint32_t eff_sz = isz > 0u ? isz : 1u;
         uint32_t eff_al = ial > 0u ? ial : 1u;
-        if (out_size != NULL) {
-            *out_size = (uint32_t)align_up_abi((size_t)eff_sz + 1u, (size_t)eff_al);
-        }
-        if (out_align != NULL) {
-            *out_align = eff_al;
-        }
+        set_copy_layout(out_size, out_align, (uint32_t)align_up_abi((size_t)eff_sz + 1u, (size_t)eff_al), eff_al);
         return YK_OK;
     }
-    if (sig_len > 7u && memcmp(sig, "Array<", 6u) == 0 && sig[sig_len - 1u] == '>') {
-        const char* elem_sig = sig + 6u;
-        size_t elem_len = sig_len - 7u;
+    case YK_SIGK_ARRAY: {
+        const YkSigNode* elem = ykrt_type_sig_child(ts, node, 0u);
+        const char* elem_sig = ts->text + elem->text_off;
+        size_t elem_len = elem->text_len;
         uint32_t src_esz = 0u;
         uint32_t src_eal = 0u;
         uint32_t dst_esz = 0u;
@@ -5996,54 +5199,41 @@ static YkStatus prevalidate_cross_space_copy(YkSpace* src_space, YkSpace* dst_sp
             }
             ++(*io_needed_roots);
         }
-        if (out_size != NULL) {
-            *out_size = (uint32_t)sizeof(void*);
-        }
-        if (out_align != NULL) {
-            *out_align = (uint32_t)_Alignof(void*);
-        }
+        set_copy_layout(out_size, out_align, (uint32_t)sizeof(void*), (uint32_t)_Alignof(void*));
         return YK_OK;
     }
-    const char* ia_elem = NULL;
-    size_t ia_elem_len = 0u;
-    uint32_t ia_count = 0u;
-    if (parse_inline_array_sig(sig, sig_len, &ia_elem, &ia_elem_len, &ia_count)) {
+    case YK_SIGK_INLINE_ARRAY: {
+        const YkSigNode* elem = ykrt_type_sig_child(ts, node, 0u);
         uint32_t esz = 0u;
         uint32_t eal = 0u;
-        YkStatus est = prevalidate_cross_space_copy(src_space, dst_space, ia_elem, ia_elem_len, NULL, depth + 1u, io_needed_roots, &esz, &eal);
+        YkStatus est = prevalidate_cross_space_copy(src_space, dst_space, ts, elem, NULL, depth + 1u, io_needed_roots, &esz, &eal);
         if (est != YK_OK) {
             return est;
         }
         uint32_t eff_al = eal > 0u ? eal : 1u;
-        uint32_t eff_sz = esz > 0u ? esz : 1u;
-        size_t stride = align_up_abi((size_t)eff_sz, (size_t)eff_al);
-        if (src_val != NULL) {
-            for (uint32_t i = 0u; i < ia_count; ++i) {
-                est = prevalidate_cross_space_copy(src_space, dst_space, ia_elem, ia_elem_len, (const uint8_t*)src_val + ((size_t)i * stride), depth + 1u, io_needed_roots, NULL, NULL);
-                if (est != YK_OK) {
-                    return est;
-                }
+        size_t stride = align_up_abi((size_t)(esz > 0u ? esz : 1u), (size_t)eff_al);
+        for (uint32_t i = 0u; src_val != NULL && i < node->array_len; ++i) {
+            est = prevalidate_cross_space_copy(src_space, dst_space, ts, elem, (const uint8_t*)src_val + ((size_t)i * stride), depth + 1u, io_needed_roots, NULL, NULL);
+            if (est != YK_OK) {
+                return est;
             }
         }
-        if (out_size != NULL) {
-            *out_size = (uint32_t)(ia_count > 0u ? (stride * (size_t)ia_count) : 1u);
-        }
-        if (out_align != NULL) {
-            *out_align = eff_al;
-        }
+        set_copy_layout(out_size, out_align, (uint32_t)(node->array_len > 0u ? (stride * (size_t)node->array_len) : 1u), eff_al);
         return YK_OK;
     }
-
-    char qbuf[512];
-    memcpy(qbuf, sig, sig_len);
-    qbuf[sig_len] = '\0';
-    if (strcmp(qbuf, "AnyRef") == 0 || strcmp(qbuf, "NativeHandle") == 0 || strcmp(qbuf, "Nothing") == 0 || strncmp(qbuf, "Fn(", 3u) == 0 || strncmp(qbuf, "RawArray<", 9u) == 0 || strchr(qbuf, '<') != NULL || strchr(qbuf, '.') == NULL) {
+    case YK_SIGK_NOMINAL:
+        break;
+    default: {
         char msg[512];
-        snprintf(msg, sizeof(msg), "type '%s' holds space-pinned references or code handles and cannot be copied across spaces", qbuf);
+        snprintf(msg, sizeof(msg), "type '%.*s' holds space-pinned references or code handles and cannot be copied across spaces", sl, sig);
         set_dual_space_error(src_space, dst_space, msg);
         return YK_ERR_DENIED;
     }
+    }
 
+    char qbuf[512];
+    memcpy(qbuf, sig, node->text_len);
+    qbuf[node->text_len] = '\0';
     const YkTypeContractDesc* src_mt = NULL;
     const YkTypeContractDesc* dst_mt = NULL;
     if (!find_loaded_type_contract(src_space, qbuf, NULL, NULL, NULL, &src_mt) || src_mt == NULL || !find_loaded_type_contract(dst_space, qbuf, NULL, NULL, NULL, &dst_mt) || dst_mt == NULL) {
@@ -6058,7 +5248,7 @@ static YkStatus prevalidate_cross_space_copy(YkSpace* src_space, YkSpace* dst_sp
     }
     if (src_mt->kind == (uint8_t)YK_HOST_TYPE_CLASS || src_mt->kind == (uint8_t)YK_HOST_TYPE_INTERFACE) {
         char msg[512];
-        snprintf(msg, sizeof(msg), "reference %s '%s' cannot be copied across spaces", host_type_kind_name(src_mt->kind), qbuf);
+        snprintf(msg, sizeof(msg), "reference %s '%s' cannot be copied across spaces", ykrt_host_type_kind_name(src_mt->kind), qbuf);
         set_dual_space_error(src_space, dst_space, msg);
         return YK_ERR_DENIED;
     }
@@ -6084,12 +5274,12 @@ static YkStatus prevalidate_cross_space_copy(YkSpace* src_space, YkSpace* dst_sp
             for (uint32_t fi = 0u; fi < src_mt->field_count; ++fi) {
                 const YkTypeFieldContractDesc* sf = &src_mt->fields[fi];
                 const YkTypeFieldContractDesc* df = &dst_mt->fields[fi];
-                if (strcmp(sf->name, df->name) != 0 || strcmp(sf->type_sig, df->type_sig) != 0 || sf->offset != df->offset || sf->size != df->size) {
+                if (strcmp(sf->name, df->name) != 0 || !ykrt_type_sig_same_cstr(sf->type_sig, df->type_sig) || sf->offset != df->offset || sf->size != df->size) {
                     set_dual_space_error(src_space, dst_space, "struct field layout mismatch between src_space and dst_space");
                     return YK_ERR_BAD_MODULE;
                 }
                 const void* fld_ptr = (src_val != NULL) ? ((const uint8_t*)src_val + sf->offset) : NULL;
-                YkStatus fst = prevalidate_cross_space_copy(src_space, dst_space, sf->type_sig, strlen(sf->type_sig), fld_ptr, depth + 1u, io_needed_roots, NULL, NULL);
+                YkStatus fst = prevalidate_cross_space_copy_text(src_space, dst_space, sf->type_sig, strlen(sf->type_sig), fld_ptr, depth + 1u, io_needed_roots, NULL, NULL);
                 if (fst != YK_OK) {
                     return fst;
                 }
@@ -6118,24 +5308,19 @@ static YkStatus prevalidate_cross_space_copy(YkSpace* src_space, YkSpace* dst_sp
             for (uint32_t pfi = 0u; pfi < sv->payload_field_count; ++pfi) {
                 const YkTypeFieldContractDesc* sf = &sv->payload_fields[pfi];
                 const YkTypeFieldContractDesc* df = &dv->payload_fields[pfi];
-                if (strcmp(sf->name, df->name) != 0 || strcmp(sf->type_sig, df->type_sig) != 0 || sf->offset != df->offset || sf->size != df->size) {
+                if (strcmp(sf->name, df->name) != 0 || !ykrt_type_sig_same_cstr(sf->type_sig, df->type_sig) || sf->offset != df->offset || sf->size != df->size) {
                     set_dual_space_error(src_space, dst_space, "enum payload field mismatch between src_space and dst_space");
                     return YK_ERR_BAD_MODULE;
                 }
                 const void* p_ptr = (src_val != NULL && vi == active_tag) ? ((const uint8_t*)src_val + sf->offset) : NULL;
-                YkStatus pst = prevalidate_cross_space_copy(src_space, dst_space, sf->type_sig, strlen(sf->type_sig), p_ptr, depth + 1u, io_needed_roots, NULL, NULL);
+                YkStatus pst = prevalidate_cross_space_copy_text(src_space, dst_space, sf->type_sig, strlen(sf->type_sig), p_ptr, depth + 1u, io_needed_roots, NULL, NULL);
                 if (pst != YK_OK) {
                     return pst;
                 }
             }
         }
     }
-    if (out_size != NULL) {
-        *out_size = src_mt->size > 0u ? src_mt->size : 1u;
-    }
-    if (out_align != NULL) {
-        *out_align = src_mt->align > 0u ? src_mt->align : 1u;
-    }
+    set_copy_layout(out_size, out_align, src_mt->size > 0u ? src_mt->size : 1u, src_mt->align > 0u ? src_mt->align : 1u);
     return YK_OK;
 }
 
@@ -6147,16 +5332,24 @@ typedef struct YkCrossCopyExecCtx {
     size_t root_used;
 } YkCrossCopyExecCtx;
 
-static YkStatus execute_cross_space_copy(YkCrossCopyExecCtx* ctx, const char* sig, size_t sig_len, const void* src_val, void* dst_val) {
-    if (sig_len == 4u && memcmp(sig, "Unit", 4u) == 0) {
-        return YK_OK;
+static YkStatus execute_cross_space_copy(YkCrossCopyExecCtx* ctx, const YkTypeSig* ts, const YkSigNode* node, const void* src_val, void* dst_val);
+
+static YkStatus execute_cross_space_copy_text(YkCrossCopyExecCtx* ctx, const char* sig, const void* src_val, void* dst_val) {
+    YkTypeSig ts;
+    if (sig == NULL || !ykrt_type_sig_parse(sig, strlen(sig), &ts)) {
+        return YK_ERR_INVALID_ARG;
     }
-    uint32_t prim_sz = 0u;
-    if (ykrt_is_builtin_pure_value_prim_sig(sig, sig_len, &prim_sz, NULL)) {
-        memcpy(dst_val, src_val, prim_sz);
+    return execute_cross_space_copy(ctx, &ts, &ts.nodes[0], src_val, dst_val);
+}
+
+static YkStatus execute_cross_space_copy(YkCrossCopyExecCtx* ctx, const YkTypeSig* ts, const YkSigNode* node, const void* src_val, void* dst_val) {
+    switch ((YkSigKind)node->kind) {
+    case YK_SIGK_UNIT:
         return YK_OK;
-    }
-    if (sig_len == 6u && memcmp(sig, "String", 6u) == 0) {
+    case YK_SIGK_PRIM:
+        memcpy(dst_val, src_val, node->prim_size);
+        return YK_OK;
+    case YK_SIGK_STRING: {
         const YkString* s = NULL;
         memcpy(&s, src_val, sizeof(void*));
         YkString* copy = yk_string_new(ctx->dst_space, yk_string_data(s), yk_string_len(s));
@@ -6166,28 +5359,26 @@ static YkStatus execute_cross_space_copy(YkCrossCopyExecCtx* ctx, const char* si
         memcpy(dst_val, &copy, sizeof(void*));
         return YK_OK;
     }
-    if (sig_len >= 2u && sig[sig_len - 1u] == '?') {
+    case YK_SIGK_NULLABLE: {
+        const YkSigNode* inner = ykrt_type_sig_child(ts, node, 0u);
         YkSigAbiLayout inner_layout;
-        if (!ykrt_resolve_sig_abi_layout(ctx->dst_space, NULL, 0u, NULL, sig, sig_len - 1u, 0u, &inner_layout)) {
+        if (!ykrt_type_sig_node_layout(ctx->dst_space, NULL, ts, inner, 0u, &inner_layout)) {
             return YK_ERR_NOT_FOUND;
         }
         if (inner_layout.is_ref != 0u) {
             void* ptr = NULL;
             memcpy(&ptr, src_val, sizeof(void*));
             if (ptr == NULL) {
-                void* null_ptr = NULL;
-                memcpy(dst_val, &null_ptr, sizeof(void*));
+                memcpy(dst_val, &ptr, sizeof(void*));
                 return YK_OK;
             }
-            return execute_cross_space_copy(ctx, sig, sig_len - 1u, src_val, dst_val);
+            return execute_cross_space_copy(ctx, ts, inner, src_val, dst_val);
         }
         uint32_t isz = inner_layout.size > 0u ? inner_layout.size : 1u;
         uint32_t ial = inner_layout.align > 0u ? inner_layout.align : 1u;
-        uint32_t outer_sz = (uint32_t)align_up_abi((size_t)isz + 1u, (size_t)ial);
-        memset(dst_val, 0, outer_sz);
-        uint8_t has = *((const uint8_t*)src_val + isz);
-        if (has != 0u) {
-            YkStatus st = execute_cross_space_copy(ctx, sig, sig_len - 1u, src_val, dst_val);
+        memset(dst_val, 0, align_up_abi((size_t)isz + 1u, (size_t)ial));
+        if (*((const uint8_t*)src_val + isz) != 0u) {
+            YkStatus st = execute_cross_space_copy(ctx, ts, inner, src_val, dst_val);
             if (st != YK_OK) {
                 return st;
             }
@@ -6195,16 +5386,16 @@ static YkStatus execute_cross_space_copy(YkCrossCopyExecCtx* ctx, const char* si
         }
         return YK_OK;
     }
-    if (sig_len > 7u && memcmp(sig, "Array<", 6u) == 0 && sig[sig_len - 1u] == '>') {
-        const char* elem_sig = sig + 6u;
-        size_t elem_len = sig_len - 7u;
+    case YK_SIGK_ARRAY: {
+        const YkSigNode* elem = ykrt_type_sig_child(ts, node, 0u);
+        const char* elem_sig = ts->text + elem->text_off;
         uint32_t esz = 0u;
         uint32_t eal = 0u;
-        YkStatus vst = validate_pure_value_array_elem(ctx->dst_space, elem_sig, elem_len, 0, &esz, &eal, NULL);
+        YkStatus vst = validate_pure_value_array_elem(ctx->dst_space, elem_sig, elem->text_len, 0, &esz, &eal, NULL);
         if (vst != YK_OK) {
             return vst;
         }
-        const YkTypeDesc* dst_td = get_or_create_pure_value_array_desc(ctx->dst_space, elem_sig, elem_len, esz, eal);
+        const YkTypeDesc* dst_td = get_or_create_pure_value_array_desc(ctx->dst_space, elem_sig, elem->text_len, esz, eal);
         if (dst_td == NULL) {
             return YK_ERR_OOM;
         }
@@ -6220,30 +5411,31 @@ static YkStatus execute_cross_space_copy(YkCrossCopyExecCtx* ctx, const char* si
         memcpy(dst_val, &dst_arr, sizeof(void*));
         return YK_OK;
     }
-    const char* ia_elem = NULL;
-    size_t ia_elem_len = 0u;
-    uint32_t ia_count = 0u;
-    if (parse_inline_array_sig(sig, sig_len, &ia_elem, &ia_elem_len, &ia_count)) {
+    case YK_SIGK_INLINE_ARRAY: {
+        const YkSigNode* elem = ykrt_type_sig_child(ts, node, 0u);
         YkSigAbiLayout elem_layout;
-        if (!ykrt_resolve_sig_abi_layout(ctx->dst_space, NULL, 0u, NULL, ia_elem, ia_elem_len, 0u, &elem_layout)) {
+        if (!ykrt_type_sig_node_layout(ctx->dst_space, NULL, ts, elem, 0u, &elem_layout)) {
             return YK_ERR_NOT_FOUND;
         }
-        uint32_t eal = elem_layout.align > 0u ? elem_layout.align : 1u;
-        uint32_t esz = elem_layout.size > 0u ? elem_layout.size : 1u;
-        size_t stride = align_up_abi((size_t)esz, (size_t)eal);
-        memset(dst_val, 0, ia_count > 0u ? (stride * (size_t)ia_count) : 1u);
-        for (uint32_t i = 0u; i < ia_count; ++i) {
-            YkStatus st = execute_cross_space_copy(ctx, ia_elem, ia_elem_len, (const uint8_t*)src_val + ((size_t)i * stride), (uint8_t*)dst_val + ((size_t)i * stride));
+        size_t stride = align_up_abi((size_t)(elem_layout.size > 0u ? elem_layout.size : 1u), (size_t)(elem_layout.align > 0u ? elem_layout.align : 1u));
+        memset(dst_val, 0, node->array_len > 0u ? (stride * (size_t)node->array_len) : 1u);
+        for (uint32_t i = 0u; i < node->array_len; ++i) {
+            YkStatus st = execute_cross_space_copy(ctx, ts, elem, (const uint8_t*)src_val + ((size_t)i * stride), (uint8_t*)dst_val + ((size_t)i * stride));
             if (st != YK_OK) {
                 return st;
             }
         }
         return YK_OK;
     }
+    case YK_SIGK_NOMINAL:
+        break;
+    default:
+        return YK_ERR_DENIED;
+    }
 
     char qbuf[512];
-    memcpy(qbuf, sig, sig_len);
-    qbuf[sig_len] = '\0';
+    memcpy(qbuf, ts->text + node->text_off, node->text_len);
+    qbuf[node->text_len] = '\0';
     const YkTypeContractDesc* mt = NULL;
     if (!find_loaded_type_contract(ctx->dst_space, qbuf, NULL, NULL, NULL, &mt) || mt == NULL) {
         return YK_ERR_NOT_FOUND;
@@ -6257,7 +5449,7 @@ static YkStatus execute_cross_space_copy(YkCrossCopyExecCtx* ctx, const char* si
         memset(dst_val, 0, tsz);
         for (uint32_t fi = 0u; fi < mt->field_count; ++fi) {
             const YkTypeFieldContractDesc* mf = &mt->fields[fi];
-            YkStatus st = execute_cross_space_copy(ctx, mf->type_sig, strlen(mf->type_sig), (const uint8_t*)src_val + mf->offset, (uint8_t*)dst_val + mf->offset);
+            YkStatus st = execute_cross_space_copy_text(ctx, mf->type_sig, (const uint8_t*)src_val + mf->offset, (uint8_t*)dst_val + mf->offset);
             if (st != YK_OK) {
                 return st;
             }
@@ -6272,7 +5464,7 @@ static YkStatus execute_cross_space_copy(YkCrossCopyExecCtx* ctx, const char* si
         const YkEnumVariantContractDesc* mv = &mt->variants[tag];
         for (uint32_t pfi = 0u; pfi < mv->payload_field_count; ++pfi) {
             const YkTypeFieldContractDesc* pf = &mv->payload_fields[pfi];
-            YkStatus st = execute_cross_space_copy(ctx, pf->type_sig, strlen(pf->type_sig), (const uint8_t*)src_val + pf->offset, (uint8_t*)dst_val + pf->offset);
+            YkStatus st = execute_cross_space_copy_text(ctx, pf->type_sig, (const uint8_t*)src_val + pf->offset, (uint8_t*)dst_val + pf->offset);
             if (st != YK_OK) {
                 return st;
             }
@@ -6285,7 +5477,7 @@ static YkStatus execute_cross_space_copy(YkCrossCopyExecCtx* ctx, const char* si
 static const YkFuncInfo g_yk_copy_value_frame_info = {"<yk_space_copy_value>", "<host>"};
 
 YkStatus yk_space_copy_value(YkSpace* src_space, YkSpace* dst_space, const char* type_sig, const void* src_val, void* dst_val) {
-    if (src_space == NULL || dst_space == NULL || type_sig == NULL || type_sig[0] == '\0' || src_val == NULL || dst_val == NULL) {
+    if (src_space == NULL || dst_space == NULL) {
         return YK_ERR_INVALID_ARG;
     }
     YkStatus st_src = ykrt_space_check_thread_access(src_space);
@@ -6296,6 +5488,10 @@ YkStatus yk_space_copy_value(YkSpace* src_space, YkSpace* dst_space, const char*
     if (st_dst != YK_OK) {
         return st_dst;
     }
+    if (type_sig == NULL || type_sig[0] == '\0' || src_val == NULL || dst_val == NULL) {
+        set_dual_space_error(src_space, dst_space, "invalid arguments for yk_space_copy_value");
+        return YK_ERR_INVALID_ARG;
+    }
 
     size_t sig_len = strlen(type_sig);
     size_t dummy_roots = 0u;
@@ -6303,11 +5499,11 @@ YkStatus yk_space_copy_value(YkSpace* src_space, YkSpace* dst_space, const char*
     uint32_t top_size = 0u;
     uint32_t top_align = 1u;
     /* 先校验类型与双空间契约静态可拷贝性（不解引用 src_val），再校验 src_val 活动指针归属与所需临时根槽数 */
-    YkStatus tst = prevalidate_cross_space_copy(src_space, dst_space, type_sig, sig_len, NULL, 0u, &dummy_roots, &top_size, &top_align);
+    YkStatus tst = prevalidate_cross_space_copy_text(src_space, dst_space, type_sig, sig_len, NULL, 0u, &dummy_roots, &top_size, &top_align);
     if (tst != YK_OK) {
         return tst;
     }
-    YkStatus vst = prevalidate_cross_space_copy(src_space, dst_space, type_sig, sig_len, src_val, 0u, &needed_roots, &top_size, &top_align);
+    YkStatus vst = prevalidate_cross_space_copy_text(src_space, dst_space, type_sig, sig_len, src_val, 0u, &needed_roots, &top_size, &top_align);
     if (vst != YK_OK) {
         return vst;
     }
@@ -6360,7 +5556,7 @@ YkStatus yk_space_copy_value(YkSpace* src_space, YkSpace* dst_space, const char*
     dst_space->top_frame = &copy_frame;
 
     YkCrossCopyExecCtx exec_ctx = {src_space, dst_space, root_slots, needed_roots, 0u};
-    YkStatus cst = execute_cross_space_copy(&exec_ctx, type_sig, sig_len, src_val, staging);
+    YkStatus cst = execute_cross_space_copy_text(&exec_ctx, type_sig, src_val, staging);
 
     dst_space->top_frame = copy_frame.prev;
     ykrt_space_leave(dst_space);
@@ -6407,18 +5603,13 @@ YkStatus yk_closure_from_host(YkSpace* space, const YkHostFuncSig* sig, YkHostCl
     if (out_closure != NULL) {
         *out_closure = NULL;
     }
-    if (space == NULL || sig == NULL || fn == NULL || out_closure == NULL) {
-        if (ykrt_space_thread_owns(space)) {
-            ykrt_space_set_error(space, "invalid arguments for yk_closure_from_host");
-        }
+    if (space == NULL) {
         return YK_ERR_INVALID_ARG;
     }
-    if (space->in_finalizer || space->in_host_cleanup) {
-        yk_panic(space, "GC allocation is forbidden inside a finalizer");
-    }
-    YkStatus tst = ykrt_space_check_thread_access(space);
-    if (tst != YK_OK) {
-        return tst;
+    YKRT_GATE_OR_RETURN(space);
+    if (sig == NULL || fn == NULL || out_closure == NULL) {
+        ykrt_space_set_error(space, "invalid arguments for yk_closure_from_host");
+        return YK_ERR_INVALID_ARG;
     }
     if (sig->is_val != 0u || sig->return_type == NULL || sig->return_type[0] == '\0' || sig->param_count > 65535u || (sig->param_count > 0u && sig->param_types == NULL)) {
         ykrt_space_set_error(space, "invalid YkHostFuncSig for yk_closure_from_host");
@@ -6434,7 +5625,7 @@ YkStatus yk_closure_from_host(YkSpace* space, const YkHostFuncSig* sig, YkHostCl
             ykrt_space_format_error(space, "cannot resolve parameter #%u type '%s' in yk_closure_from_host", (unsigned)pi, sig->param_types[pi]);
             return YK_ERR_INVALID_ARG;
         }
-        YkStatus pvst = check_value_types_in_sig(space, NULL, 0u, NULL, "host closure", "<closure>", sig->param_types[pi], strlen(sig->param_types[pi]), 0u);
+        YkStatus pvst = ykrt_host_types_check_value_sig(space, NULL, "host closure", "<closure>", sig->param_types[pi], strlen(sig->param_types[pi]));
         if (pvst != YK_OK) {
             return pvst;
         }
@@ -6445,7 +5636,7 @@ YkStatus yk_closure_from_host(YkSpace* space, const YkHostFuncSig* sig, YkHostCl
             ykrt_space_format_error(space, "cannot resolve return type '%s' in yk_closure_from_host", sig->return_type);
             return YK_ERR_INVALID_ARG;
         }
-        YkStatus rvst = check_value_types_in_sig(space, NULL, 0u, NULL, "host closure", "<closure>", sig->return_type, strlen(sig->return_type), 0u);
+        YkStatus rvst = ykrt_host_types_check_value_sig(space, NULL, "host closure", "<closure>", sig->return_type, strlen(sig->return_type));
         if (rvst != YK_OK) {
             return rvst;
         }
@@ -6859,6 +6050,7 @@ YkStatus ykrt_space_hot_replace_modules_proven(YkSpace* space, const YkBytecodeP
     if (space == NULL) {
         return YK_ERR_INVALID_ARG;
     }
+    YKRT_GATE_OR_RETURN(space);
     if (patches == NULL || patch_count == 0u) {
         ykrt_space_set_error(space, "hot-replace requires at least one bytecode patch");
         return YK_ERR_INVALID_ARG;
@@ -6881,10 +6073,6 @@ YkStatus ykrt_space_hot_replace_modules_proven(YkSpace* space, const YkBytecodeP
         }
     }
 
-    YkStatus tst = ykrt_space_check_thread_access(space);
-    if (tst != YK_OK) {
-        return tst;
-    }
     if (space->enter_depth != 0u || space->native_depth != 0u || ykrt_space_has_active_frames(space) || space->active_callbacks != NULL || space->unwind_top != NULL) {
         ykrt_space_set_error(space, "hot-replace requires a quiescent safe point with no active frames or callbacks");
         return YK_ERR_DENIED;
@@ -6912,6 +6100,7 @@ YkStatus yk_space_hot_replace_module(YkSpace* space, const uint8_t* data, size_t
     if (space == NULL) {
         return YK_ERR_INVALID_ARG;
     }
+    YKRT_GATE_OR_RETURN(space);
     if (data == NULL || size == 0u) {
         ykrt_space_set_error(space, "bytecode patch is empty");
         return YK_ERR_INVALID_ARG;

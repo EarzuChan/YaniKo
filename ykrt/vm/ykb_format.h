@@ -16,7 +16,10 @@ extern "C" {
 #define YK_YKB_MAGIC_3 0x21u
 
 #define YK_YKB_FORMAT_MAJOR YK_BYTECODE_MAJOR_VERSION
-#define YK_YKB_FORMAT_MINOR 0u
+/* 2.1：函数迁移种类字节的最高位标记按接收者实例路由的类成员（S01） */
+#define YK_YKB_FORMAT_MINOR 1u
+#define YK_YKB_FN_RECV_ROUTED 0x80u
+#define YK_YKB_FN_KIND_MASK 0x7Fu
 
 typedef enum YkYkbTypeMigKind {
     YK_YKB_TMIG_STRUCTURAL = 0,
@@ -34,6 +37,16 @@ typedef enum YkYkbFuncMigKind {
     YK_YKB_FN_LAMBDA = 2,
     YK_YKB_FN_LOCAL = 3
 } YkYkbFuncMigKind;
+
+/* 成员路由键：迁移主键的 FNV-1a 64 位哈希，编译器（AOT 成员表）与 VM 装载器共用 */
+static inline uint64_t ykb_member_key_hash(const char* s, size_t n) {
+    uint64_t h = 14695981039346656037ULL;
+    for (size_t i = 0u; i < n; ++i) {
+        h ^= (uint8_t)s[i];
+        h *= 1099511628211ULL;
+    }
+    return (h == 0ULL) ? 1ULL : h;
+}
 
 #define YK_YKB_GFLAG_IS_VAL (1u << 0)
 #define YK_YKB_GFLAG_IS_LATEINIT (1u << 1)

@@ -8,7 +8,7 @@
 extern "C" {
 #endif
 
-#define YK_RUNTIME_ABI_VERSION 20u
+#define YK_RUNTIME_ABI_VERSION 21u
 #define YK_BYTECODE_MAJOR_VERSION 2u
 #define YK_YKLIB_FORMAT_VERSION 1u
 
@@ -57,9 +57,12 @@ typedef void (*YkNativeExFn)(YkSpace* space, void* user_data, void* args, void* 
 /* 空间生命周期与配置 */
 /*
  * 空间线程门禁：空间被固定到其他线程时，修改配置、绑定、提供项、外部能力与搜索目录、GC 根、复合值根、触发 GC、
- * 分配对象、装载、替换、调用或销毁空间的入口一律返回 YK_ERR_DENIED，且不改写 last_error 与任何空间状态；
- * 返回指针的分配或借用入口返回 NULL，yk_gc_step 返回 -1。其他线程正在该空间内执行时进入会终止进程。
- * 同线程重入、解除固定后的空闲迁移与 NativeCallback 注册线程约束不变
+ * 分配对象、借用或夺取对象、装载、替换、调用或销毁空间的入口一律返回 YK_ERR_DENIED，且不改写 last_error 与任何空间状态；
+ * 返回指针的分配或借用入口返回 NULL，yk_gc_step 返回 -1。门禁先于参数检查，传入非法参数被拒绝时同样不改写 last_error；
+ * 其他线程正在该空间内执行时进入会终止进程。同线程重入、解除固定后的空闲迁移与 NativeCallback 注册线程约束不变；
+ * 对象级入口（显式根、NativeHandle、复合值根）只接受属于该空间的对象，其他空间的对象返回 YK_ERR_INVALID_ARG；
+ * Finalizer 与宿主 cleanup 回调（宿主上下文、带载荷原生绑定与宿主闭包的清理）期间拒绝重入，修改类入口返回 YK_ERR_DENIED；
+ * 宿主 cleanup 中只允许 yk_root_remove、yk_value_root_destroy 与 yk_func_handle_release 释放先前持有的资源，Finalizer 中这些释放入口同样被拒绝
  */
 YkSpace* yk_space_create(void);
 YkStatus yk_space_destroy(YkSpace* space);
@@ -199,6 +202,7 @@ static inline YkHostArg yk_host_arg_ref(const char* type_sig, void* obj) {
 
 /* 宿主类型契约、强签名原生函数与 @Native val 提供项注册（内部深拷贝字符串与描述表） */
 YkStatus yk_space_register_std_natives(YkSpace* space);
+/* 类型所属模块已装载时立即与其契约核对，不匹配返回 YK_ERR_BAD_MODULE 且保留原有绑定；模块尚未装载时在装载阶段核对 */
 YkStatus yk_space_bind_type(YkSpace* space, const YkHostTypeSpec* spec);
 YkStatus yk_space_bind_native(YkSpace* space, const char* name, YkNativeFn fn, const YkHostFuncSig* sig);
 /* 带宿主载荷的原生函数：载荷按引用计数归属空间注册表与已绑定模块，注册失败立即调用 cleanup，重绑后旧载荷在最后一个已装载模块释放时清理 */
@@ -277,11 +281,12 @@ YkString* yk_string_from_cstr(YkSpace* space, const char* cstr);
 const char* yk_string_data(const YkString* str);
 uint32_t yk_string_len(const YkString* str);
 
-/* 带原生类型标识核对与唯一释放权的 NativeHandle 接口（不依赖 external_enabled） */
+/* 带原生类型标识核对与唯一释放权的 NativeHandle 接口（不依赖 external_enabled）
+ * 对象级入口须传入句柄所属空间：先过线程门禁，再核对句柄确属该空间；被拒绝或类型标识不符时输出置空 */
 YkNativeHandle* yk_native_handle_new(YkSpace* space, uint64_t type_tag, void* native_ptr, YkFinalizerFn finalizer);
-void* yk_native_handle_get(const YkNativeHandle* handle, uint64_t expected_type_tag);
-void* yk_native_handle_take(YkNativeHandle* handle, uint64_t expected_type_tag);
-uint64_t yk_native_handle_tag(const YkNativeHandle* handle);
+YkStatus yk_native_handle_get(YkSpace* space, const YkNativeHandle* handle, uint64_t expected_type_tag, void** out_native_ptr);
+YkStatus yk_native_handle_take(YkSpace* space, YkNativeHandle* handle, uint64_t expected_type_tag, void** out_native_ptr);
+YkStatus yk_native_handle_tag(YkSpace* space, const YkNativeHandle* handle, uint64_t* out_type_tag);
 
 /* 纯值 Array<T> 创建、长度读取与调用期零拷贝元素缓冲访问（拒绝含 GC 引用元素数组） */
 YkArray* yk_byte_array_new(YkSpace* space, const uint8_t* initial_data, int32_t length);
