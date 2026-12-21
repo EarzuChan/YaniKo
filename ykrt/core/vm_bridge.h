@@ -78,6 +78,8 @@ typedef struct YkVmHooks {
     YkStatus (*call_export_by_key)(YkSpace* space, void* vm_state, const char* module_name, const char* symbol_key, void* args, void* ret);
     YkStatus (*hot_replace_modules)(YkSpace* space, void* vm_state, const YkBytecodePatch* patches, size_t patch_count, const YkProvenBodyTransition* transitions, size_t transition_count);
     uint32_t (*retired_version_count)(void* vm_state);
+    /* 以 VM 版本拥有的对象为接收者执行成员：按成员路由键在该版本（含转发）中定位并以统一参数帧调用 */
+    void (*call_member)(YkSpace* space, void* vm_state, void* version, uint64_t key_hash, uint64_t sig_hash, const char* name, void* args, void* ret);
 } YkVmHooks;
 
 #define YKRT_GC_MARK_MASK ((uintptr_t)0x3u)
@@ -88,6 +90,7 @@ static inline const YkTypeDesc* ykrt_obj_type_desc(const YkObjHeader* hdr) {
 }
 
 void ykrt_register_vm(const YkVmHooks* hooks);
+void ykrt_vm_call_member(YkSpace* space, void* version, const YkMemberKey* key, void* args, void* ret);
 YkClosure* ykrt_vm_closure_new(YkSpace* space, void* env, void* vm_ctx, uint32_t param_count, const char* type_sig);
 YkStatus ykrt_check_native_return(YkSpace* space, const char* module_name, const char* func_label, const char* ret_sig, size_t ret_sig_len, const void* ret_ptr, char* err_buf, size_t err_cap);
 YkStatus ykrt_host_verify_hot_swap_contracts(YkSpace* space, const YkHotSwapOverlayOps* overlay);
@@ -133,6 +136,9 @@ void ykrt_space_end_candidate_migrations(YkSpace* space, YkHeapMigrationUndo* un
 YkStatus ykrt_space_begin_candidate_aot_vm_imports(YkSpace* space, YkAotVmImportSnapshot** out_snap);
 void ykrt_space_end_candidate_aot_vm_imports(YkSpace* space, YkAotVmImportSnapshot* snap, int rollback);
 YkStatus ykrt_space_run_protected_hot_swap_init(YkSpace* space, YkStatus (*init_cb)(YkSpace* space, void* ctx), void* ctx);
+/* 核心侧热替换事务记录：进入候选视图前开启，提交或回滚后结束（见 core/hot_swap_txn.h） */
+void ykrt_hot_swap_txn_begin(YkSpace* space);
+void ykrt_hot_swap_txn_end(YkSpace* space, int commit);
 
 #if defined(__cplusplus)
 [[noreturn]]

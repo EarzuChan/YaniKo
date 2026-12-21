@@ -225,14 +225,18 @@ static inline YkStatus yk_bind_set_prop_cstr(YkSpace* space, const char* qualifi
     if (space == NULL) {
         return YK_ERR_INVALID_ARG;
     }
+    /* 字符串分配只会因线程门禁或清理期重入而返回 NULL */
     YkString* s = yk_string_from_cstr(space, (utf8_cstr != NULL) ? utf8_cstr : "");
     if (s == NULL) {
-        return YK_ERR_OOM;
+        return YK_ERR_DENIED;
     }
-    yk_root_add(space, s);
-    YkStatus st = yk_space_set_prop(space, qualified_type_name, instance_or_value, prop_name, YK_SIG_STRING, &s);
-    yk_root_remove(space, s);
-    return st;
+    YkStatus st = yk_root_add(space, s);
+    if (st != YK_OK) {
+        return st;
+    }
+    st = yk_space_set_prop(space, qualified_type_name, instance_or_value, prop_name, YK_SIG_STRING, &s);
+    YkStatus rst = yk_root_remove(space, s);
+    return (st != YK_OK) ? st : rst;
 }
 
 static inline YkStatus yk_bind_call_method0(YkSpace* space, const char* qualified_type_name, void* instance_or_value, const char* method_name, const char* expected_ret_type, void* out_ret) {
@@ -249,12 +253,13 @@ static inline YkNativeHandle* yk_bind_native_handle_new(YkSpace* space, uint64_t
     return yk_native_handle_new(space, type_tag, native_ptr, finalizer);
 }
 
-static inline void* yk_bind_native_handle_get(const YkNativeHandle* handle, uint64_t expected_type_tag) {
-    return yk_native_handle_get(handle, expected_type_tag);
+/* 借用或夺取原生指针：被门禁拒绝、句柄不属于该空间或类型标识不符时返回对应状态且输出为 NULL */
+static inline YkStatus yk_bind_native_handle_get(YkSpace* space, const YkNativeHandle* handle, uint64_t expected_type_tag, void** out_native_ptr) {
+    return yk_native_handle_get(space, handle, expected_type_tag, out_native_ptr);
 }
 
-static inline void* yk_bind_native_handle_take(YkNativeHandle* handle, uint64_t expected_type_tag) {
-    return yk_native_handle_take(handle, expected_type_tag);
+static inline YkStatus yk_bind_native_handle_take(YkSpace* space, YkNativeHandle* handle, uint64_t expected_type_tag, void** out_native_ptr) {
+    return yk_native_handle_take(space, handle, expected_type_tag, out_native_ptr);
 }
 
 static inline const void* yk_bind_array_elements_ro(YkSpace* space, const YkArray* arr, const char* elem_type_sig, size_t elem_size, size_t* out_count) {
@@ -339,8 +344,8 @@ static inline YkStatus yk_bind_closure_call(YkSpace* space, YkClosure* closure, 
 
 #define YK_PROVIDE_VAL(space, name_str, type_sig_str, lvalue_var) yk_space_provide_val((space), (name_str), (type_sig_str), &(lvalue_var), sizeof(lvalue_var))
 
-#define YK_NATIVE_HANDLE_GET(CType, handle, expected_tag) ((CType*)yk_native_handle_get((handle), (expected_tag)))
-#define YK_NATIVE_HANDLE_TAKE(CType, handle, expected_tag) ((CType*)yk_native_handle_take((handle), (expected_tag)))
+#define YK_NATIVE_HANDLE_GET(space, handle, expected_tag, out_native_ptr) yk_native_handle_get((space), (handle), (expected_tag), (out_native_ptr))
+#define YK_NATIVE_HANDLE_TAKE(space, handle, expected_tag, out_native_ptr) yk_native_handle_take((space), (handle), (expected_tag), (out_native_ptr))
 
 #define YK_ARRAY_NEW_VALUES(space, elem_sig_str, length_val, init_ptr, out_arr_ptr) yk_array_new_values((space), (elem_sig_str), (int32_t)(length_val), (init_ptr), (out_arr_ptr))
 #define YK_ARRAY_DATA_RO(ElemCType, space, arr, elem_sig_str, out_count_ptr) ((const ElemCType*)yk_bind_array_elements_ro((space), (arr), (elem_sig_str), sizeof(ElemCType), (out_count_ptr)))

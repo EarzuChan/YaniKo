@@ -2391,11 +2391,24 @@ YkVmModule* ykvm_load_module(const uint8_t* data, size_t size, char* err_buf, si
     }
     for (uint32_t fi = 0u; fi < mod->func_count; ++fi) {
         YkVmFunction* fn = &mod->funcs[fi];
-        if (!read_u8(&r, &fn->mig_closure_kind) || fn->mig_closure_kind > (uint8_t)YK_YKB_FN_LOCAL || !read_str(&r, &fn->mig_primary_key, NULL) || !read_str(&r, &fn->mig_fallback_key, NULL) || !read_u64(&r, &fn->mig_call_sig_hash) ||
-            !read_u64(&r, &fn->mig_vslot_sig_hash) || !read_u32(&r, &fn->mig_closure_env_type_idx) || !read_u64(&r, &fn->mig_closure_env_layout_hash)) {
+        uint8_t kind_byte = 0u;
+        if (!read_u8(&r, &kind_byte) || !read_str(&r, &fn->mig_primary_key, NULL) || !read_str(&r, &fn->mig_fallback_key, NULL) || !read_u64(&r, &fn->mig_call_sig_hash) || !read_u64(&r, &fn->mig_vslot_sig_hash) ||
+            !read_u32(&r, &fn->mig_closure_env_type_idx) || !read_u64(&r, &fn->mig_closure_env_layout_hash)) {
             snprintf(err_buf, err_cap, "invalid bytecode: malformed function migration metadata");
             ykvm_free_module(mod);
             return NULL;
+        }
+        /* 2.1 起最高位标记按接收者路由的类成员：只能出现在普通函数上且至少有接收者参数 */
+        fn->recv_routed = (mod->format_minor >= 1u && (kind_byte & YK_YKB_FN_RECV_ROUTED) != 0u) ? 1u : 0u;
+        fn->mig_closure_kind = (uint8_t)(mod->format_minor >= 1u ? (kind_byte & YK_YKB_FN_KIND_MASK) : kind_byte);
+        if (fn->mig_closure_kind > (uint8_t)YK_YKB_FN_LOCAL ||
+            (fn->recv_routed && (fn->mig_closure_kind != (uint8_t)YK_YKB_FN_NORMAL || fn->param_count == 0u || fn->mig_primary_key[0] == '\0' || mod->types[fn->local_type_indices[0]].desc.kind != YK_TYPE_CLASS))) {
+            snprintf(err_buf, err_cap, "invalid bytecode: malformed function migration metadata");
+            ykvm_free_module(mod);
+            return NULL;
+        }
+        if (fn->recv_routed) {
+            fn->mig_key_hash = ykb_member_key_hash(fn->mig_primary_key, strlen(fn->mig_primary_key));
         }
         if (fn->mig_closure_env_type_idx != UINT32_MAX &&
             (fn->mig_closure_env_type_idx >= mod->type_count || mod->types[fn->mig_closure_env_type_idx].desc.kind != YK_TYPE_CLASS || mod->types[fn->mig_closure_env_type_idx].desc.heap_size < sizeof(YkObjHeader))) {

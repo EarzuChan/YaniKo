@@ -1,4 +1,5 @@
 #include "core/module_instance.h"
+#include "core/hot_swap_txn.h"
 #include "core/space_internal.h"
 
 #include <stdio.h>
@@ -687,6 +688,7 @@ static void gc_run_pending_host_cleanups(YkSpace* space) {
     if (space == NULL || space->pending_host_cleanup_count == 0u) {
         return;
     }
+    int prev = space->in_host_cleanup;
     space->in_host_cleanup = 1;
     uint32_t idx = 0u;
     while (idx < space->pending_host_cleanup_count) {
@@ -696,7 +698,7 @@ static void gc_run_pending_host_cleanups(YkSpace* space) {
         }
     }
     space->pending_host_cleanup_count = 0u;
-    space->in_host_cleanup = 0;
+    space->in_host_cleanup = prev;
 }
 
 static void gc_finalize_one_native_wrapper(YkSpace* space, YkNativeWrapper* w) {
@@ -867,9 +869,12 @@ static void gc_collect_locked(YkSpace* space) {
     gc_finalize_dead_wrappers(space);
     gc_sweep(space);
     gc_run_pending_host_cleanups(space);
-    /* 依赖旧描述符的清扫、Finalizer 与宿主清理全部结束后，才物理释放本轮不可达的退役执行版本 */
-    ykrt_release_unmarked_vm_versions(space, space->gc_version_epoch);
-    ykrt_aot_instances_release_unmarked(space, space->gc_version_epoch);
+    /* 依赖旧描述符的清扫、Finalizer 与宿主清理全部结束后，才物理释放本轮不可达的退役执行版本；
+     * 热替换事务进行中时回滚记录可能引用退役版本的导入槽，物理释放推迟到事务结束后的下一轮收集 */
+    if (ykrt_hot_swap_txn_id(space) == 0u) {
+        ykrt_release_unmarked_vm_versions(space, space->gc_version_epoch);
+        ykrt_aot_instances_release_unmarked(space, space->gc_version_epoch);
+    }
 }
 
 void ykrt_gc_init_space(YkSpace* space) {
@@ -877,6 +882,7 @@ void ykrt_gc_init_space(YkSpace* space) {
         return;
     }
     space->gc_threshold_bytes = YKRT_GC_MIN_THRESHOLD;
+    space->native_handle_desc = g_yk_native_wrapper_type_desc;
     char env_buf[16];
     DWORD len = GetEnvironmentVariableA("YK_GC_STRESS", env_buf, (DWORD)sizeof(env_buf));
     if (len > 0u && len < (DWORD)sizeof(env_buf) && strcmp(env_buf, "1") == 0) {
@@ -912,15 +918,6 @@ void ykrt_gc_destroy_space(YkSpace* space) {
     }
     gc_run_pending_host_cleanups(space);
 
-    while (space->value_roots != NULL) {
-        YkValueRoot* vr = space->value_roots;
-        space->value_roots = vr->next;
-        vr->prev = NULL;
-        vr->next = NULL;
-        vr->space = NULL;
-        ykrt_value_root_free_node(vr);
-    }
-
     for (uint32_t cls = 0u; cls < YKRT_GC_NUM_SIZE_CLASSES; ++cls) {
         YkGcSlabBlock* b = space->gc_partial_slabs[cls];
         while (b != NULL) {
@@ -955,10 +952,6 @@ void ykrt_gc_destroy_space(YkSpace* space) {
     space->gc_version_stack = NULL;
     space->gc_version_cap = 0u;
     space->gc_version_top = 0u;
-    free(space->explicit_roots);
-    space->explicit_roots = NULL;
-    space->explicit_root_count = 0u;
-    space->explicit_root_cap = 0u;
     free(space->pending_host_cleanups);
     space->pending_host_cleanups = NULL;
     space->pending_host_cleanup_count = 0u;
@@ -968,17 +961,30 @@ void ykrt_gc_destroy_space(YkSpace* space) {
     space->gc_heap_blocks_bytes = 0u;
 }
 
+/* 空间销毁的最后一步：宿主上下文、带载荷原生绑定与宿主闭包的 cleanup 全部结束后才释放显式根与复合值根，cleanup 中仍可释放先前持有的根 */
+void ykrt_gc_destroy_roots(YkSpace* space) {
+    if (space == NULL) {
+        return;
+    }
+    while (space->value_roots != NULL) {
+        YkValueRoot* vr = space->value_roots;
+        space->value_roots = vr->next;
+        vr->prev = NULL;
+        vr->next = NULL;
+        vr->space = NULL;
+        ykrt_value_root_free_node(vr);
+    }
+    free(space->explicit_roots);
+    space->explicit_roots = NULL;
+    space->explicit_root_count = 0u;
+    space->explicit_root_cap = 0u;
+}
+
 YkStatus yk_gc_collect(YkSpace* space) {
     if (space == NULL) {
         return YK_ERR_INVALID_ARG;
     }
-    YkStatus ast = ykrt_space_check_thread_affinity(space);
-    if (ast != YK_OK) {
-        return ast;
-    }
-    if (space->in_finalizer || space->in_host_cleanup) {
-        yk_panic(space, "GC collection is forbidden inside a finalizer");
-    }
+    YKRT_GATE_OR_RETURN(space);
     ykrt_space_enter(space);
     gc_collect_locked(space);
     ykrt_space_leave(space);
@@ -990,11 +996,8 @@ int yk_gc_step(YkSpace* space, size_t work_budget) {
     if (space == NULL) {
         return 0;
     }
-    if (ykrt_space_check_thread_affinity(space) != YK_OK) {
+    if (ykrt_space_check_thread_access(space) != YK_OK) {
         return -1;
-    }
-    if (space->in_finalizer || space->in_host_cleanup) {
-        yk_panic(space, "GC step is forbidden inside a finalizer");
     }
     ykrt_space_enter(space);
     int collected = 0;
@@ -1152,7 +1155,7 @@ void* yk_alloc(YkSpace* space, const YkTypeDesc* type_desc, size_t size) {
 }
 
 YkNativeWrapper* yk_native_wrapper_new(YkSpace* space, void* native_ptr, YkFinalizerFn finalizer) {
-    YkNativeWrapper* w = (YkNativeWrapper*)yk_alloc(space, &g_yk_native_wrapper_type_desc, sizeof(YkNativeWrapper));
+    YkNativeWrapper* w = (YkNativeWrapper*)yk_alloc(space, &space->native_handle_desc, sizeof(YkNativeWrapper));
     w->id_hash = 0u;
     w->type_tag = 0ULL;
     w->native_ptr = native_ptr;
@@ -1165,20 +1168,14 @@ void* yk_native_wrapper_ptr(const YkNativeWrapper* wrapper) {
 }
 
 YkNativeHandle* yk_native_handle_new(YkSpace* space, uint64_t type_tag, void* native_ptr, YkFinalizerFn finalizer) {
-    if (space == NULL) {
-        return NULL;
-    }
-    if (space->in_finalizer || space->in_host_cleanup) {
-        yk_panic(space, "GC allocation is forbidden inside a finalizer");
-    }
-    if (ykrt_space_check_thread_access(space) != YK_OK) {
+    if (space == NULL || ykrt_space_check_thread_access(space) != YK_OK) {
         return NULL;
     }
     if (type_tag == 0ULL) {
         ykrt_space_set_error(space, "yk_native_handle_new requires a non-zero type_tag");
         return NULL;
     }
-    YkNativeHandle* h = (YkNativeHandle*)yk_alloc(space, &g_yk_native_wrapper_type_desc, sizeof(YkNativeHandle));
+    YkNativeHandle* h = (YkNativeHandle*)yk_alloc(space, &space->native_handle_desc, sizeof(YkNativeHandle));
     h->id_hash = 0u;
     h->type_tag = type_tag;
     h->native_ptr = native_ptr;
@@ -1186,26 +1183,60 @@ YkNativeHandle* yk_native_handle_new(YkSpace* space, uint64_t type_tag, void* na
     return h;
 }
 
-void* yk_native_handle_get(const YkNativeHandle* handle, uint64_t expected_type_tag) {
-    if (handle == NULL || expected_type_tag == 0ULL || handle->type_tag != expected_type_tag) {
-        return NULL;
+/* 对象级 NativeHandle 入口：先过门禁，再核对句柄由该空间创建且类型标识一致 */
+static YkStatus native_handle_access(YkSpace* space, const YkNativeHandle* handle, uint64_t expected_type_tag, int check_tag, void** out_ptr) {
+    if (out_ptr != NULL) {
+        *out_ptr = NULL;
     }
-    return InterlockedCompareExchangePointer((void* volatile*)&handle->native_ptr, NULL, NULL);
+    if (space == NULL) {
+        return YK_ERR_INVALID_ARG;
+    }
+    YKRT_GATE_OR_RETURN(space);
+    if (handle == NULL || out_ptr == NULL || (check_tag && expected_type_tag == 0ULL)) {
+        ykrt_space_set_error(space, "invalid arguments for NativeHandle access");
+        return YK_ERR_INVALID_ARG;
+    }
+    if (ykrt_obj_type_desc(&handle->header) != &space->native_handle_desc) {
+        ykrt_space_set_error(space, "NativeHandle does not belong to this space");
+        return YK_ERR_INVALID_ARG;
+    }
+    if (check_tag && handle->type_tag != expected_type_tag) {
+        ykrt_space_set_error(space, "NativeHandle type tag mismatch");
+        return YK_ERR_INVALID_ARG;
+    }
+    return YK_OK;
 }
 
-void* yk_native_handle_take(YkNativeHandle* handle, uint64_t expected_type_tag) {
-    if (handle == NULL || expected_type_tag == 0ULL || handle->type_tag != expected_type_tag) {
-        return NULL;
+YkStatus yk_native_handle_get(YkSpace* space, const YkNativeHandle* handle, uint64_t expected_type_tag, void** out_native_ptr) {
+    YkStatus st = native_handle_access(space, handle, expected_type_tag, 1, out_native_ptr);
+    if (st == YK_OK) {
+        *out_native_ptr = InterlockedCompareExchangePointer((void* volatile*)&handle->native_ptr, NULL, NULL);
     }
-    void* ptr = InterlockedExchangePointer(&handle->native_ptr, NULL);
-    if (ptr != NULL) {
-        handle->finalizer = NULL;
-    }
-    return ptr;
+    return st;
 }
 
-uint64_t yk_native_handle_tag(const YkNativeHandle* handle) {
-    return (handle != NULL) ? handle->type_tag : 0ULL;
+YkStatus yk_native_handle_take(YkSpace* space, YkNativeHandle* handle, uint64_t expected_type_tag, void** out_native_ptr) {
+    YkStatus st = native_handle_access(space, handle, expected_type_tag, 1, out_native_ptr);
+    if (st == YK_OK) {
+        void* ptr = InterlockedExchangePointer(&handle->native_ptr, NULL);
+        if (ptr != NULL) {
+            handle->finalizer = NULL;
+        }
+        *out_native_ptr = ptr;
+    }
+    return st;
+}
+
+YkStatus yk_native_handle_tag(YkSpace* space, const YkNativeHandle* handle, uint64_t* out_type_tag) {
+    if (out_type_tag != NULL) {
+        *out_type_tag = 0ULL;
+    }
+    void* unused = NULL;
+    YkStatus st = native_handle_access(space, handle, 0ULL, 0, out_type_tag != NULL ? &unused : NULL);
+    if (st == YK_OK) {
+        *out_type_tag = handle->type_tag;
+    }
+    return st;
 }
 
 static YkClosure* closure_new_with_origin(YkSpace* space, uint32_t origin, uint32_t aot_inst_id, YkClosureEntryFn entry, void* env, void* vm_ctx, uint32_t param_count, const char* type_sig) {
@@ -1487,15 +1518,13 @@ uint8_t yk_any_equals(YkSpace* space, void* a, void* b) {
 }
 
 YkStatus yk_root_add(YkSpace* space, void* obj) {
-    if (space == NULL || obj == NULL) {
+    if (space == NULL) {
         return YK_ERR_INVALID_ARG;
     }
-    YkStatus ast = ykrt_space_check_thread_affinity(space);
-    if (ast != YK_OK) {
-        return ast;
-    }
-    if (space->in_finalizer || space->in_host_cleanup) {
-        yk_panic(space, "explicit root modification is forbidden inside a finalizer");
+    YKRT_GATE_OR_RETURN(space);
+    if (obj == NULL) {
+        ykrt_space_set_error(space, "explicit root object cannot be null");
+        return YK_ERR_INVALID_ARG;
     }
     for (uint32_t i = 0; i < space->explicit_root_count; ++i) {
         if (space->explicit_roots[i].obj == obj) {
@@ -1503,11 +1532,16 @@ YkStatus yk_root_add(YkSpace* space, void* obj) {
             return YK_OK;
         }
     }
+    if (!ykrt_gc_owns_object(space, obj)) {
+        ykrt_space_set_error(space, "explicit root object does not belong to this space");
+        return YK_ERR_INVALID_ARG;
+    }
     if (space->explicit_root_count >= space->explicit_root_cap) {
         uint32_t new_cap = (space->explicit_root_cap == 0) ? 16u : (space->explicit_root_cap * 2u);
         YkExplicitRoot* grown = (YkExplicitRoot*)realloc(space->explicit_roots, sizeof(YkExplicitRoot) * new_cap);
         if (grown == NULL) {
-            yk_panic(space, "out of memory growing explicit root table");
+            ykrt_space_set_error(space, "out of memory growing explicit root table");
+            return YK_ERR_OOM;
         }
         space->explicit_roots = grown;
         space->explicit_root_cap = new_cap;
@@ -1519,15 +1553,16 @@ YkStatus yk_root_add(YkSpace* space, void* obj) {
 }
 
 YkStatus yk_root_remove(YkSpace* space, void* obj) {
-    if (space == NULL || obj == NULL) {
+    if (space == NULL) {
         return YK_ERR_INVALID_ARG;
     }
-    YkStatus ast = ykrt_space_check_thread_affinity(space);
-    if (ast != YK_OK) {
-        return ast;
+    YkStatus gst = ykrt_space_check_release_access(space);
+    if (gst != YK_OK) {
+        return gst;
     }
-    if (space->in_finalizer) {
-        yk_panic(space, "explicit root modification is forbidden inside a finalizer");
+    if (obj == NULL) {
+        ykrt_space_set_error(space, "explicit root object cannot be null");
+        return YK_ERR_INVALID_ARG;
     }
     for (uint32_t i = 0; i < space->explicit_root_count; ++i) {
         if (space->explicit_roots[i].obj == obj) {
@@ -1539,6 +1574,10 @@ YkStatus yk_root_remove(YkSpace* space, void* obj) {
             }
             return YK_OK;
         }
+    }
+    if (!ykrt_gc_owns_object(space, obj)) {
+        ykrt_space_set_error(space, "explicit root object does not belong to this space");
+        return YK_ERR_INVALID_ARG;
     }
     return YK_ERR_NOT_FOUND;
 }
@@ -1613,7 +1652,7 @@ YkString* yk_string_new(YkSpace* space, const char* utf8, uint32_t byte_len) {
     if (space == NULL) {
         yk_panic(NULL, "cannot create String without active space");
     }
-    if (ykrt_space_check_thread_affinity(space) != YK_OK) {
+    if (ykrt_space_check_thread_access(space) != YK_OK) {
         return NULL;
     }
     if (utf8 == NULL || byte_len == 0) {

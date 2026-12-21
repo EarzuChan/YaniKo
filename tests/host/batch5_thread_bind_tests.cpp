@@ -200,7 +200,7 @@ struct Pair {
     int32_t y;
 };
 
-const char* const kPairSrc = "\npublic struct Duo(val x: Int, val y: Int)\npublic fun sum(p: Duo): Int = p.x * 10 + p.y\n";
+const char* const kPairSrc = "\npublic struct Duo(public val x: Int, public val y: Int)\npublic fun sum(p: Duo): Int = p.x * 10 + p.y\n";
 
 int32_t pairSum(YkSpace* sp, const char* mod, Pair p, YkStatus* outSt) {
     int32_t out = -1;

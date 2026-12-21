@@ -372,12 +372,12 @@ static void c11_native_res_open(YkSpace* space, void* args, void* ret) {
 }
 
 static void c11_native_res_read(YkSpace* space, void* args, void* ret) {
-    (void)space;
     YkNativeHandle* h = NULL;
     if (args != NULL) {
         memcpy(&h, args, sizeof(h));
     }
-    const C11ResHandle* r = YK_NATIVE_HANDLE_GET(const C11ResHandle, h, c11_res_tag());
+    void* raw = NULL;
+    const C11ResHandle* r = (YK_NATIVE_HANDLE_GET(space, h, c11_res_tag(), &raw) == YK_OK) ? (const C11ResHandle*)raw : NULL;
     int32_t out = (r != NULL) ? r->code : -1;
     if (ret != NULL) {
         memcpy(ret, &out, sizeof(out));
@@ -385,12 +385,12 @@ static void c11_native_res_read(YkSpace* space, void* args, void* ret) {
 }
 
 static void c11_native_res_close(YkSpace* space, void* args, void* ret) {
-    (void)space;
     YkNativeHandle* h = NULL;
     if (args != NULL) {
         memcpy(&h, args, sizeof(h));
     }
-    C11ResHandle* r = YK_NATIVE_HANDLE_TAKE(C11ResHandle, h, c11_res_tag());
+    void* raw = NULL;
+    C11ResHandle* r = (YK_NATIVE_HANDLE_TAKE(space, h, c11_res_tag(), &raw) == YK_OK) ? (C11ResHandle*)raw : NULL;
     uint8_t closed = 0u;
     if (r != NULL) {
         c11_res_finalizer(r);
@@ -621,9 +621,10 @@ static int run_c11_single_mode_checks(int mode, const char* std_ykb_path, const 
     int dummy_other = 55;
     YkNativeHandle* other_h = yk_bind_native_handle_new(sp, c11_other_tag(), &dummy_other, NULL);
     C11_CHECK(other_h != NULL);
-    C11_CHECK(YK_NATIVE_HANDLE_GET(C11ResHandle, other_h, c11_res_tag()) == NULL);
-    C11_CHECK(YK_NATIVE_HANDLE_TAKE(C11ResHandle, other_h, c11_res_tag()) == NULL);
-    C11_CHECK(YK_NATIVE_HANDLE_TAKE(int, other_h, c11_other_tag()) == &dummy_other);
+    void* other_raw = &dummy_other;
+    C11_CHECK(YK_NATIVE_HANDLE_GET(sp, other_h, c11_res_tag(), &other_raw) == YK_ERR_INVALID_ARG && other_raw == NULL);
+    C11_CHECK(YK_NATIVE_HANDLE_TAKE(sp, other_h, c11_res_tag(), &other_raw) == YK_ERR_INVALID_ARG && other_raw == NULL);
+    C11_CHECK(YK_NATIVE_HANDLE_TAKE(sp, other_h, c11_other_tag(), &other_raw) == YK_OK && other_raw == &dummy_other);
 
     /* 6. 验证纯值 Array<UByte> 与 Array<CVec2> 零拷贝读写，以及含 GC 引用数组拒绝 */
     const uint8_t init_bytes[3] = {1u, 2u, 3u};

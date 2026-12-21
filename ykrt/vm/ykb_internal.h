@@ -90,6 +90,9 @@ typedef struct YkVmFunction {
     uint64_t* insns;
     YkVmLineEntry* lines;
     uint8_t mig_closure_kind;
+    /* 类成员：以接收者（第 0 个参数）所属的执行版本运行，mig_key_hash 为成员路由键（S01） */
+    uint8_t recv_routed;
+    uint64_t mig_key_hash;
     char* mig_primary_key;
     char* mig_fallback_key;
     uint64_t mig_call_sig_hash;

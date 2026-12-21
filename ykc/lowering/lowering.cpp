@@ -5516,6 +5516,13 @@ LirModule Lowering::lower(const HirModule& hir) {
         lf.sigHash = hf.sigHash;
         lf.firstParamIsMutatingRef = hf.isMutating;
         lf.declLine = hf.loc.line;
+        // 仅本模块声明的成员：下游嵌入的泛型方法特化在调用方模块内编译，不属于接收者所属实例的成员表
+        if (hf.isClassMethod && !hf.isCtor && !hf.isSingletonInit && !hf.isClosureEntry && !hf.isImported && !hf.params.empty() && mod.types.isValid(hf.ownerStructType) &&
+            (hf.declarationModule.empty() || hf.declarationModule == hir.moduleName)) {
+            TypeId ownerCanon = mod.types.canonicalOf(hf.ownerStructType);
+            const TypeInfo& oti = mod.types.get(ownerCanon);
+            lf.receiverRouted = oti.kind == TypeKind::Class && !oti.isBuiltinArray && mod.types.canonicalOf(hf.params[0].type) == ownerCanon;
+        }
         if (hf.name == "main" && (hf.ownerNamespace.empty() || hf.ownerNamespace == hir.moduleName) && hf.params.empty() && !hf.isStructMethod && !hf.isClassMethod && !hf.isPrelude && !hf.isNative && !hf.isExternal && !hf.isImported) {
             mod.mainFuncIndex = static_cast<int32_t>(lf.id);
         }

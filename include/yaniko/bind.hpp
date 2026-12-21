@@ -7,6 +7,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <exception>
 #include <initializer_list>
@@ -1037,6 +1038,13 @@ template <typename Traits> YkStatus bindThunkWithTraits(YkSpace* space, const ch
     return yk_space_bind_native(space, name, thunk, &sig);
 }
 
+// 析构与 noexcept 释放路径无法上抛：释放失败说明宿主在错误线程、Finalizer 中或空间销毁后释放资源，立即终止而不静默泄漏
+[[noreturn]] inline void releaseFailed(YkStatus st, const char* what) noexcept {
+    std::fprintf(stderr, "yaniko: %s failed with status %d (release on the owning thread before destroying the space)\n", what, static_cast<int>(st));
+    std::fflush(stderr);
+    std::terminate();
+}
+
 class ScopedTempRoots {
 public:
     explicit ScopedTempRoots(YkSpace* space) noexcept : m_space(space) {}
@@ -1046,13 +1054,19 @@ public:
 
     ~ScopedTempRoots() {
         for (void* obj : m_objs) {
-            yk_root_remove(m_space, obj);
+            YkStatus st = yk_root_remove(m_space, obj);
+            if (st != YK_OK) {
+                releaseFailed(st, "yk_root_remove of a temporary call root");
+            }
         }
     }
 
     void add(void* obj) {
         if (m_space != nullptr && obj != nullptr) {
-            yk_root_add(m_space, obj);
+            YkStatus st = yk_root_add(m_space, obj);
+            if (st != YK_OK) {
+                throw HostError(st, yk_space_last_error(m_space));
+            }
             m_objs.push_back(obj);
         }
     }
@@ -1231,6 +1245,10 @@ public:
         spec.align = static_cast<uint32_t>(alignof(StructT));
         spec.field_count = static_cast<uint32_t>(cFields.size());
         spec.fields = cFields.empty() ? nullptr : cFields.data();
+        /* 先取得空间级映射上下文，C 层登记成功后映射更新不会再失败，C11 与 C++20 结果一致 */
+        if (detail::spaceBindContext(space, true) == nullptr) {
+            return (space == nullptr) ? YK_ERR_INVALID_ARG : YK_ERR_DENIED;
+        }
         YkStatus st = yk_space_bind_type(space, &spec);
         if (st == YK_OK) {
             detail::registerSpaceHostType<StructT>(space, m_name);
@@ -1377,6 +1395,10 @@ public:
         spec.align = static_cast<uint32_t>(alignof(EnumT));
         spec.variant_count = static_cast<uint32_t>(cVars.size());
         spec.variants = cVars.empty() ? nullptr : cVars.data();
+        /* 先取得空间级映射上下文，C 层登记成功后映射更新不会再失败，C11 与 C++20 结果一致 */
+        if (detail::spaceBindContext(space, true) == nullptr) {
+            return (space == nullptr) ? YK_ERR_INVALID_ARG : YK_ERR_DENIED;
+        }
         YkStatus st = yk_space_bind_type(space, &spec);
         if (st == YK_OK) {
             detail::registerSpaceHostType<EnumT>(space, m_name);
@@ -1871,19 +1893,23 @@ template <typename... Args> inline YkStatus provide_construct_args(YkSpace* spac
 
 // C++20 合法宿主构造、公开属性读写与公开方法调用辅助函数
 template <typename... Args> inline YkStatus construct_into(YkSpace* space, const char* qualifiedTypeName, void* outResultBuf, const Args&... args) {
-    detail::SigSpaceScope ykSigScope(space);
-    auto tup = std::make_tuple(detail::normalizeCallArg(args)...);
-    using TupleT = decltype(tup);
-    constexpr size_t arity = sizeof...(Args);
-    std::vector<std::string> paramStrs = detail::buildTupleParamSigs<TupleT>(std::make_index_sequence<arity>{});
-    std::vector<const char*> paramPtrs;
-    paramPtrs.reserve(paramStrs.size());
-    for (const auto& s : paramStrs) {
-        paramPtrs.push_back(s.c_str());
+    try {
+        detail::SigSpaceScope ykSigScope(space);
+        auto tup = std::make_tuple(detail::normalizeCallArg(args)...);
+        using TupleT = decltype(tup);
+        constexpr size_t arity = sizeof...(Args);
+        std::vector<std::string> paramStrs = detail::buildTupleParamSigs<TupleT>(std::make_index_sequence<arity>{});
+        std::vector<const char*> paramPtrs;
+        paramPtrs.reserve(paramStrs.size());
+        for (const auto& s : paramStrs) {
+            paramPtrs.push_back(s.c_str());
+        }
+        detail::ScopedTempRoots roots(space);
+        std::vector<uint8_t> packed = detail::packHostCallArgs(space, roots, tup, std::make_index_sequence<arity>{});
+        return yk_space_construct(space, qualifiedTypeName, static_cast<uint32_t>(arity), paramPtrs.empty() ? nullptr : paramPtrs.data(), packed.empty() ? nullptr : packed.data(), outResultBuf);
+    } catch (const HostError& e) {
+        return e.status();
     }
-    detail::ScopedTempRoots roots(space);
-    std::vector<uint8_t> packed = detail::packHostCallArgs(space, roots, tup, std::make_index_sequence<arity>{});
-    return yk_space_construct(space, qualifiedTypeName, static_cast<uint32_t>(arity), paramPtrs.empty() ? nullptr : paramPtrs.data(), packed.empty() ? nullptr : packed.data(), outResultBuf);
 }
 
 template <typename ResultT, typename... Args> inline YkStatus construct(YkSpace* space, const char* qualifiedTypeName, ResultT& outResult, const Args&... args) {
@@ -1898,55 +1924,68 @@ template <typename ResultT, typename... Args> inline YkStatus construct(YkSpace*
 }
 
 template <typename PropT> inline YkStatus get_prop(YkSpace* space, const char* qualifiedTypeName, const void* instanceOrValue, const char* propName, PropT& outVal) {
-    detail::SigSpaceScope ykSigScope(space);
-    using CleanP = std::remove_cvref_t<PropT>;
-    using AbiP = typename detail::AbiParamTrait<CleanP>::AbiT;
-    std::string sig = HostTypeTrait<CleanP>::sig();
-    AbiP raw{};
-    YkStatus st = yk_space_get_prop(space, qualifiedTypeName, instanceOrValue, propName, sig.c_str(), &raw);
-    if (st == YK_OK) {
-        outVal = detail::AbiParamTrait<CleanP>::fromAbi(raw, space);
+    try {
+        detail::SigSpaceScope ykSigScope(space);
+        using CleanP = std::remove_cvref_t<PropT>;
+        using AbiP = typename detail::AbiParamTrait<CleanP>::AbiT;
+        std::string sig = HostTypeTrait<CleanP>::sig();
+        AbiP raw{};
+        YkStatus st = yk_space_get_prop(space, qualifiedTypeName, instanceOrValue, propName, sig.c_str(), &raw);
+        if (st == YK_OK) {
+            outVal = detail::AbiParamTrait<CleanP>::fromAbi(raw, space);
+        }
+        return st;
+    } catch (const HostError& e) {
+        return e.status();
     }
-    return st;
 }
 
 template <typename PropT> inline YkStatus set_prop(YkSpace* space, const char* qualifiedTypeName, void* instanceOrValue, const char* propName, const PropT& inVal) {
-    detail::SigSpaceScope ykSigScope(space);
-    auto normVal = detail::normalizeCallArg(inVal);
-    using EffP = std::remove_cvref_t<decltype(normVal)>;
-    using AbiP = typename detail::AbiParamTrait<EffP>::AbiT;
-    std::string sig = HostTypeTrait<EffP>::sig();
-    detail::ScopedTempRoots roots(space);
-    AbiP abiVal = detail::toHostCallAbi(space, roots, normVal);
-    return yk_space_set_prop(space, qualifiedTypeName, instanceOrValue, propName, sig.c_str(), &abiVal);
+    try {
+        detail::SigSpaceScope ykSigScope(space);
+        auto normVal = detail::normalizeCallArg(inVal);
+        using EffP = std::remove_cvref_t<decltype(normVal)>;
+        using AbiP = typename detail::AbiParamTrait<EffP>::AbiT;
+        std::string sig = HostTypeTrait<EffP>::sig();
+        detail::ScopedTempRoots roots(space);
+        AbiP abiVal = detail::toHostCallAbi(space, roots, normVal);
+        return yk_space_set_prop(space, qualifiedTypeName, instanceOrValue, propName, sig.c_str(), &abiVal);
+    } catch (const HostError& e) {
+        return e.status();
+    }
 }
 
 template <typename RetT, typename... Args> inline YkStatus call_method(YkSpace* space, const char* qualifiedTypeName, void* instanceOrValue, const char* methodName, RetT* outRet, const Args&... args) {
-    detail::SigSpaceScope ykSigScope(space);
-    auto tup = std::make_tuple(detail::normalizeCallArg(args)...);
-    using TupleT = decltype(tup);
-    constexpr size_t arity = sizeof...(Args);
-    std::vector<std::string> paramStrs = detail::buildTupleParamSigs<TupleT>(std::make_index_sequence<arity>{});
-    std::vector<const char*> paramPtrs;
-    paramPtrs.reserve(paramStrs.size());
-    for (const auto& s : paramStrs) {
-        paramPtrs.push_back(s.c_str());
-    }
-    std::string retSig = HostTypeTrait<std::remove_cvref_t<RetT>>::sig();
-    detail::ScopedTempRoots roots(space);
-    std::vector<uint8_t> packed = detail::packHostCallArgs(space, roots, tup, std::make_index_sequence<arity>{});
-    if constexpr (std::is_void_v<RetT>) {
-        (void)outRet;
-        return yk_space_call_method(space, qualifiedTypeName, instanceOrValue, methodName, static_cast<uint32_t>(arity), paramPtrs.empty() ? nullptr : paramPtrs.data(), retSig.c_str(), packed.empty() ? nullptr : packed.data(), nullptr);
-    } else {
-        using CleanR = std::remove_cvref_t<RetT>;
-        using AbiR = typename detail::AbiParamTrait<CleanR>::AbiT;
-        AbiR raw{};
-        YkStatus st = yk_space_call_method(space, qualifiedTypeName, instanceOrValue, methodName, static_cast<uint32_t>(arity), paramPtrs.empty() ? nullptr : paramPtrs.data(), retSig.c_str(), packed.empty() ? nullptr : packed.data(), &raw);
-        if (st == YK_OK && outRet != nullptr) {
-            *outRet = detail::AbiParamTrait<CleanR>::fromAbi(raw, space);
+    try {
+        detail::SigSpaceScope ykSigScope(space);
+        auto tup = std::make_tuple(detail::normalizeCallArg(args)...);
+        using TupleT = decltype(tup);
+        constexpr size_t arity = sizeof...(Args);
+        std::vector<std::string> paramStrs = detail::buildTupleParamSigs<TupleT>(std::make_index_sequence<arity>{});
+        std::vector<const char*> paramPtrs;
+        paramPtrs.reserve(paramStrs.size());
+        for (const auto& s : paramStrs) {
+            paramPtrs.push_back(s.c_str());
         }
-        return st;
+        std::string retSig = HostTypeTrait<std::remove_cvref_t<RetT>>::sig();
+        detail::ScopedTempRoots roots(space);
+        std::vector<uint8_t> packed = detail::packHostCallArgs(space, roots, tup, std::make_index_sequence<arity>{});
+        if constexpr (std::is_void_v<RetT>) {
+            (void)outRet;
+            return yk_space_call_method(space, qualifiedTypeName, instanceOrValue, methodName, static_cast<uint32_t>(arity), paramPtrs.empty() ? nullptr : paramPtrs.data(), retSig.c_str(), packed.empty() ? nullptr : packed.data(), nullptr);
+        } else {
+            using CleanR = std::remove_cvref_t<RetT>;
+            using AbiR = typename detail::AbiParamTrait<CleanR>::AbiT;
+            AbiR raw{};
+            YkStatus st =
+                yk_space_call_method(space, qualifiedTypeName, instanceOrValue, methodName, static_cast<uint32_t>(arity), paramPtrs.empty() ? nullptr : paramPtrs.data(), retSig.c_str(), packed.empty() ? nullptr : packed.data(), &raw);
+            if (st == YK_OK && outRet != nullptr) {
+                *outRet = detail::AbiParamTrait<CleanR>::fromAbi(raw, space);
+            }
+            return st;
+        }
+    } catch (const HostError& e) {
+        return e.status();
     }
 }
 
@@ -1956,72 +1995,80 @@ template <typename... Args> inline YkStatus call_method_void(YkSpace* space, con
 
 // 强类型模块公开导出函数与闭包调用辅助（自动生成 YkHostFuncSig、打包参数并维护调用期临时根）
 template <typename RetT = void, typename... Args> inline YkStatus call_module_fn(YkSpace* space, const char* moduleName, const char* funcName, RetT* outRet, const Args&... args) {
-    detail::SigSpaceScope ykSigScope(space);
-    auto tup = std::make_tuple(detail::normalizeCallArg(args)...);
-    using TupleT = decltype(tup);
-    constexpr size_t arity = sizeof...(Args);
-    std::vector<std::string> paramStrs = detail::buildTupleParamSigs<TupleT>(std::make_index_sequence<arity>{});
-    std::vector<const char*> paramPtrs;
-    paramPtrs.reserve(paramStrs.size());
-    for (const auto& s : paramStrs) {
-        paramPtrs.push_back(s.c_str());
-    }
-    std::string retSig = HostTypeTrait<std::remove_cvref_t<RetT>>::sig();
-    YkHostFuncSig sig{};
-    sig.is_val = 0u;
-    sig.param_count = static_cast<uint32_t>(arity);
-    sig.param_types = paramPtrs.empty() ? nullptr : paramPtrs.data();
-    sig.return_type = retSig.c_str();
-
-    detail::ScopedTempRoots roots(space);
-    std::vector<uint8_t> packed = detail::packHostCallArgs(space, roots, tup, std::make_index_sequence<arity>{});
-    if constexpr (std::is_void_v<RetT>) {
-        (void)outRet;
-        return yk_space_call(space, moduleName, funcName, &sig, packed.empty() ? nullptr : packed.data(), nullptr);
-    } else {
-        using CleanR = std::remove_cvref_t<RetT>;
-        using AbiR = typename detail::AbiParamTrait<CleanR>::AbiT;
-        AbiR raw{};
-        YkStatus st = yk_space_call(space, moduleName, funcName, &sig, packed.empty() ? nullptr : packed.data(), &raw);
-        if (st == YK_OK && outRet != nullptr) {
-            *outRet = detail::AbiParamTrait<CleanR>::fromAbi(raw, space);
+    try {
+        detail::SigSpaceScope ykSigScope(space);
+        auto tup = std::make_tuple(detail::normalizeCallArg(args)...);
+        using TupleT = decltype(tup);
+        constexpr size_t arity = sizeof...(Args);
+        std::vector<std::string> paramStrs = detail::buildTupleParamSigs<TupleT>(std::make_index_sequence<arity>{});
+        std::vector<const char*> paramPtrs;
+        paramPtrs.reserve(paramStrs.size());
+        for (const auto& s : paramStrs) {
+            paramPtrs.push_back(s.c_str());
         }
-        return st;
+        std::string retSig = HostTypeTrait<std::remove_cvref_t<RetT>>::sig();
+        YkHostFuncSig sig{};
+        sig.is_val = 0u;
+        sig.param_count = static_cast<uint32_t>(arity);
+        sig.param_types = paramPtrs.empty() ? nullptr : paramPtrs.data();
+        sig.return_type = retSig.c_str();
+
+        detail::ScopedTempRoots roots(space);
+        std::vector<uint8_t> packed = detail::packHostCallArgs(space, roots, tup, std::make_index_sequence<arity>{});
+        if constexpr (std::is_void_v<RetT>) {
+            (void)outRet;
+            return yk_space_call(space, moduleName, funcName, &sig, packed.empty() ? nullptr : packed.data(), nullptr);
+        } else {
+            using CleanR = std::remove_cvref_t<RetT>;
+            using AbiR = typename detail::AbiParamTrait<CleanR>::AbiT;
+            AbiR raw{};
+            YkStatus st = yk_space_call(space, moduleName, funcName, &sig, packed.empty() ? nullptr : packed.data(), &raw);
+            if (st == YK_OK && outRet != nullptr) {
+                *outRet = detail::AbiParamTrait<CleanR>::fromAbi(raw, space);
+            }
+            return st;
+        }
+    } catch (const HostError& e) {
+        return e.status();
     }
 }
 
 template <typename RetT = void, typename... Args> inline YkStatus invoke_closure(YkSpace* space, YkClosure* closure, RetT* outRet, const Args&... args) {
-    detail::SigSpaceScope ykSigScope(space);
-    auto tup = std::make_tuple(detail::normalizeCallArg(args)...);
-    using TupleT = decltype(tup);
-    constexpr size_t arity = sizeof...(Args);
-    std::vector<std::string> paramStrs = detail::buildTupleParamSigs<TupleT>(std::make_index_sequence<arity>{});
-    std::vector<const char*> paramPtrs;
-    paramPtrs.reserve(paramStrs.size());
-    for (const auto& s : paramStrs) {
-        paramPtrs.push_back(s.c_str());
-    }
-    std::string retSig = HostTypeTrait<std::remove_cvref_t<RetT>>::sig();
-    YkHostFuncSig sig{};
-    sig.is_val = 0u;
-    sig.param_count = static_cast<uint32_t>(arity);
-    sig.param_types = paramPtrs.empty() ? nullptr : paramPtrs.data();
-    sig.return_type = retSig.c_str();
-
-    detail::ScopedTempRoots roots(space);
-    std::vector<uint8_t> packed = detail::packHostCallArgs(space, roots, tup, std::make_index_sequence<arity>{});
-    if constexpr (std::is_void_v<RetT>) {
-        (void)outRet;
-        return yk_closure_call(space, closure, &sig, packed.empty() ? nullptr : packed.data(), nullptr);
-    } else {
-        using CleanR = std::remove_cvref_t<RetT>;
-        using AbiR = typename detail::AbiParamTrait<CleanR>::AbiT;
-        AbiR raw{};
-        YkStatus st = yk_closure_call(space, closure, &sig, packed.empty() ? nullptr : packed.data(), &raw);
-        if (st == YK_OK && outRet != nullptr) {
-            *outRet = detail::AbiParamTrait<CleanR>::fromAbi(raw, space);
+    try {
+        detail::SigSpaceScope ykSigScope(space);
+        auto tup = std::make_tuple(detail::normalizeCallArg(args)...);
+        using TupleT = decltype(tup);
+        constexpr size_t arity = sizeof...(Args);
+        std::vector<std::string> paramStrs = detail::buildTupleParamSigs<TupleT>(std::make_index_sequence<arity>{});
+        std::vector<const char*> paramPtrs;
+        paramPtrs.reserve(paramStrs.size());
+        for (const auto& s : paramStrs) {
+            paramPtrs.push_back(s.c_str());
         }
-        return st;
+        std::string retSig = HostTypeTrait<std::remove_cvref_t<RetT>>::sig();
+        YkHostFuncSig sig{};
+        sig.is_val = 0u;
+        sig.param_count = static_cast<uint32_t>(arity);
+        sig.param_types = paramPtrs.empty() ? nullptr : paramPtrs.data();
+        sig.return_type = retSig.c_str();
+
+        detail::ScopedTempRoots roots(space);
+        std::vector<uint8_t> packed = detail::packHostCallArgs(space, roots, tup, std::make_index_sequence<arity>{});
+        if constexpr (std::is_void_v<RetT>) {
+            (void)outRet;
+            return yk_closure_call(space, closure, &sig, packed.empty() ? nullptr : packed.data(), nullptr);
+        } else {
+            using CleanR = std::remove_cvref_t<RetT>;
+            using AbiR = typename detail::AbiParamTrait<CleanR>::AbiT;
+            AbiR raw{};
+            YkStatus st = yk_closure_call(space, closure, &sig, packed.empty() ? nullptr : packed.data(), &raw);
+            if (st == YK_OK && outRet != nullptr) {
+                *outRet = detail::AbiParamTrait<CleanR>::fromAbi(raw, space);
+            }
+            return st;
+        }
+    } catch (const HostError& e) {
+        return e.status();
     }
 }
 
@@ -2056,12 +2103,24 @@ public:
         reset();
     }
 
-    void reset() noexcept {
+    // 释放失败时保留句柄并返回状态，可在所属线程重试
+    YkStatus release() noexcept {
         if (m_space != nullptr && m_handle != nullptr) {
-            (void)yk_func_handle_release(m_space, m_handle);
+            YkStatus st = yk_func_handle_release(m_space, m_handle);
+            if (st != YK_OK) {
+                return st;
+            }
         }
         m_space = nullptr;
         m_handle = nullptr;
+        return YK_OK;
+    }
+
+    void reset() noexcept {
+        YkStatus st = release();
+        if (st != YK_OK) {
+            detail::releaseFailed(st, "yk_func_handle_release");
+        }
     }
 
     YkFuncHandle* detach() noexcept {
@@ -2088,26 +2147,30 @@ public:
     }
 
     template <typename... CallArgs> YkStatus try_call(R* outRet, const CallArgs&... args) const {
-        static_assert(sizeof...(SigArgs) == sizeof...(CallArgs), "argument count mismatch in FuncHandle::try_call");
-        if (m_space == nullptr || m_handle == nullptr) {
-            return YK_ERR_INVALID_ARG;
-        }
-        auto tup = std::make_tuple(detail::normalizeCallArg(static_cast<std::remove_cvref_t<SigArgs>>(args))...);
-        constexpr size_t arity = sizeof...(SigArgs);
-        detail::ScopedTempRoots roots(m_space);
-        std::vector<uint8_t> packed = detail::packHostCallArgs(m_space, roots, tup, std::make_index_sequence<arity>{});
-        if constexpr (std::is_void_v<R>) {
-            (void)outRet;
-            return yk_func_handle_call(m_space, m_handle, packed.empty() ? nullptr : packed.data(), nullptr);
-        } else {
-            using CleanR = std::remove_cvref_t<R>;
-            using AbiR = typename detail::AbiParamTrait<CleanR>::AbiT;
-            AbiR raw{};
-            YkStatus st = yk_func_handle_call(m_space, m_handle, packed.empty() ? nullptr : packed.data(), &raw);
-            if (st == YK_OK && outRet != nullptr) {
-                *outRet = detail::AbiParamTrait<CleanR>::fromAbi(raw, m_space);
+        try {
+            static_assert(sizeof...(SigArgs) == sizeof...(CallArgs), "argument count mismatch in FuncHandle::try_call");
+            if (m_space == nullptr || m_handle == nullptr) {
+                return YK_ERR_INVALID_ARG;
             }
-            return st;
+            auto tup = std::make_tuple(detail::normalizeCallArg(static_cast<std::remove_cvref_t<SigArgs>>(args))...);
+            constexpr size_t arity = sizeof...(SigArgs);
+            detail::ScopedTempRoots roots(m_space);
+            std::vector<uint8_t> packed = detail::packHostCallArgs(m_space, roots, tup, std::make_index_sequence<arity>{});
+            if constexpr (std::is_void_v<R>) {
+                (void)outRet;
+                return yk_func_handle_call(m_space, m_handle, packed.empty() ? nullptr : packed.data(), nullptr);
+            } else {
+                using CleanR = std::remove_cvref_t<R>;
+                using AbiR = typename detail::AbiParamTrait<CleanR>::AbiT;
+                AbiR raw{};
+                YkStatus st = yk_func_handle_call(m_space, m_handle, packed.empty() ? nullptr : packed.data(), &raw);
+                if (st == YK_OK && outRet != nullptr) {
+                    *outRet = detail::AbiParamTrait<CleanR>::fromAbi(raw, m_space);
+                }
+                return st;
+            }
+        } catch (const HostError& e) {
+            return e.status();
         }
     }
 
@@ -2236,12 +2299,38 @@ template <typename NativeT> inline YkNativeHandle* make_owned_native_handle(YkSp
     return h;
 }
 
-template <typename NativeT> inline NativeT* get_native_handle(const YkNativeHandle* handle) noexcept {
-    return static_cast<NativeT*>(yk_native_handle_get(handle, native_type_tag<NativeT>()));
+// 借用或夺取原生指针：被门禁拒绝、句柄不属于该空间或类型不符时返回非 YK_OK 且输出为 nullptr
+template <typename NativeT> inline YkStatus get_native_handle(YkSpace* space, const YkNativeHandle* handle, NativeT*& out) noexcept {
+    void* raw = nullptr;
+    YkStatus st = yk_native_handle_get(space, handle, native_type_tag<NativeT>(), &raw);
+    out = static_cast<NativeT*>(raw);
+    return st;
 }
 
-template <typename NativeT> inline NativeT* take_native_handle(YkNativeHandle* handle) noexcept {
-    return static_cast<NativeT*>(yk_native_handle_take(handle, native_type_tag<NativeT>()));
+template <typename NativeT> inline YkStatus take_native_handle(YkSpace* space, YkNativeHandle* handle, NativeT*& out) noexcept {
+    void* raw = nullptr;
+    YkStatus st = yk_native_handle_take(space, handle, native_type_tag<NativeT>(), &raw);
+    out = static_cast<NativeT*>(raw);
+    return st;
+}
+
+// 便利形式：失败时抛出 HostError，已被夺取时返回 nullptr
+template <typename NativeT> inline NativeT* get_native_handle(YkSpace* space, const YkNativeHandle* handle) {
+    NativeT* out = nullptr;
+    YkStatus st = get_native_handle<NativeT>(space, handle, out);
+    if (st != YK_OK) {
+        throw HostError(st, yk_space_last_error(space));
+    }
+    return out;
+}
+
+template <typename NativeT> inline NativeT* take_native_handle(YkSpace* space, YkNativeHandle* handle) {
+    NativeT* out = nullptr;
+    YkStatus st = take_native_handle<NativeT>(space, handle, out);
+    if (st != YK_OK) {
+        throw HostError(st, yk_space_last_error(space));
+    }
+    return out;
 }
 
 namespace detail {
@@ -2281,33 +2370,23 @@ public:
 
     Rooted(YkSpace* space, StorageT ref) : m_space(space), m_ref(ref) {
         syncSpaceOnRef();
-        void* p = raw();
-        if (m_space != nullptr && p != nullptr) {
-            yk_root_add(m_space, p);
-        }
+        addRootOrThrow(raw());
     }
 
     Rooted(YkSpace* space, void* rawPtr)
         requires(Meta::isClassTag)
         : m_space(space), m_ref(rawPtr, space) {
-        if (m_space != nullptr && rawPtr != nullptr) {
-            yk_root_add(m_space, rawPtr);
-        }
+        addRootOrThrow(rawPtr);
     }
 
     explicit Rooted(StorageT ref)
         requires(Meta::isTypedClassRef)
         : m_space(ref.space), m_ref(ref) {
-        if (m_space != nullptr && m_ref.ptr != nullptr) {
-            yk_root_add(m_space, m_ref.ptr);
-        }
+        addRootOrThrow(m_ref.ptr);
     }
 
     Rooted(const Rooted& other) : m_space(other.m_space), m_ref(other.m_ref) {
-        void* p = raw();
-        if (m_space != nullptr && p != nullptr) {
-            yk_root_add(m_space, p);
-        }
+        addRootOrThrow(raw());
     }
 
     Rooted& operator=(const Rooted& other) {
@@ -2315,10 +2394,7 @@ public:
             reset();
             m_space = other.m_space;
             m_ref = other.m_ref;
-            void* p = raw();
-            if (m_space != nullptr && p != nullptr) {
-                yk_root_add(m_space, p);
-            }
+            addRootOrThrow(raw());
         }
         return *this;
     }
@@ -2343,13 +2419,25 @@ public:
         reset();
     }
 
-    void reset() noexcept {
+    // 解除显式根：失败时保留根并返回状态，可在所属线程重试
+    YkStatus release() noexcept {
         void* p = raw();
         if (m_space != nullptr && p != nullptr) {
-            yk_root_remove(m_space, p);
+            YkStatus st = yk_root_remove(m_space, p);
+            if (st != YK_OK) {
+                return st;
+            }
         }
         m_space = nullptr;
         m_ref = StorageT{};
+        return YK_OK;
+    }
+
+    void reset() noexcept {
+        YkStatus st = release();
+        if (st != YK_OK) {
+            detail::releaseFailed(st, "yk_root_remove of yk::Rooted");
+        }
     }
 
     YkSpace* space() const noexcept {
@@ -2480,6 +2568,20 @@ private:
         }
     }
 
+    // 登记失败时清空并抛出，构造失败的对象不会显示为有效
+    void addRootOrThrow(void* p) {
+        if (m_space == nullptr || p == nullptr) {
+            return;
+        }
+        YkStatus st = yk_root_add(m_space, p);
+        if (st != YK_OK) {
+            YkSpace* sp = m_space;
+            m_space = nullptr;
+            m_ref = StorageT{};
+            throw HostError(st, yk_space_last_error(sp));
+        }
+    }
+
     YkSpace* m_space = nullptr;
     StorageT m_ref{};
 };
@@ -2561,10 +2663,22 @@ public:
         return m_root;
     }
 
-    void reset() noexcept {
+    // 销毁托管根：失败时保留并返回状态，可在所属线程重试
+    YkStatus release() noexcept {
         if (m_root != nullptr) {
-            yk_value_root_destroy(m_root);
+            YkStatus st = yk_value_root_destroy(m_root);
+            if (st != YK_OK) {
+                return st;
+            }
             m_root = nullptr;
+        }
+        return YK_OK;
+    }
+
+    void reset() noexcept {
+        YkStatus st = release();
+        if (st != YK_OK) {
+            detail::releaseFailed(st, "yk_value_root_destroy");
         }
     }
 
@@ -2704,12 +2818,16 @@ public:
         return yk_space_register_std_natives(m_space);
     }
 
-    void set_panic_hook(YkPanicHookFn hook, void* userData = nullptr) const {
-        yk_space_set_panic_hook(m_space, hook, userData);
+    YkStatus set_panic_hook(YkPanicHookFn hook, void* userData = nullptr) const {
+        return yk_space_set_panic_hook(m_space, hook, userData);
     }
 
-    void set_external_enabled(bool enabled) const {
-        yk_space_set_external_enabled(m_space, enabled ? 1 : 0);
+    YkStatus set_vm_max_frames(uint32_t maxFrames) const {
+        return yk_space_set_vm_max_frames(m_space, maxFrames);
+    }
+
+    YkStatus set_external_enabled(bool enabled) const {
+        return yk_space_set_external_enabled(m_space, enabled ? 1 : 0);
     }
 
     bool external_enabled() const {
@@ -2732,8 +2850,8 @@ public:
         return yk_space_get_pinned_thread_id(m_space);
     }
 
-    void collect_gc() const {
-        yk_gc_collect(m_space);
+    YkStatus collect_gc() const {
+        return yk_gc_collect(m_space);
     }
 
     int step_gc(size_t workBudget) const {
@@ -2746,8 +2864,8 @@ public:
         return stats;
     }
 
-    void set_gc_stress(bool enabled) const {
-        yk_space_set_gc_stress(m_space, enabled ? 1 : 0);
+    YkStatus set_gc_stress(bool enabled) const {
+        return yk_space_set_gc_stress(m_space, enabled ? 1 : 0);
     }
 
     bool gc_stress() const {
@@ -2998,7 +3116,13 @@ public:
             throw HostError(YK_ERR_OOM, "yk_space_create returned nullptr");
         }
         if (autoRegisterStdNatives) {
-            (void)yk_space_register_std_natives(m_space);
+            YkStatus st = yk_space_register_std_natives(m_space);
+            if (st != YK_OK) {
+                std::string msg = yk_space_last_error(m_space);
+                (void)yk_space_destroy(m_space);
+                m_space = nullptr;
+                throw HostError(st, msg);
+            }
         }
     }
 
@@ -3034,9 +3158,22 @@ public:
         return tmp;
     }
 
-    void reset(YkSpace* newSpace = nullptr) noexcept {
+    // 销毁空间：失败时保留所有权并返回状态，可在所属线程重试
+    YkStatus destroy() noexcept {
         if (m_space != nullptr) {
-            yk_space_destroy(m_space);
+            YkStatus st = yk_space_destroy(m_space);
+            if (st != YK_OK) {
+                return st;
+            }
+            m_space = nullptr;
+        }
+        return YK_OK;
+    }
+
+    void reset(YkSpace* newSpace = nullptr) noexcept {
+        YkStatus st = destroy();
+        if (st != YK_OK) {
+            detail::releaseFailed(st, "yk_space_destroy");
         }
         m_space = newSpace;
     }

@@ -45,6 +45,11 @@ _Noreturn static void vm_panic_global_unready(YkSpace* space, const YkVmLoadedMo
         yk_panic(space, msg);
     }
     const char* gname = (lm->module != NULL && lm->module->global_descs != NULL && gi < lm->module->global_count && lm->module->global_descs[gi].name != NULL) ? lm->module->global_descs[gi].name : "<global>";
+    if (lm->retired_hot_swap != 0u) {
+        /* D3：旧代码访问新版本中已删除的顶层变量 */
+        snprintf(msg, sizeof(msg), "top-level variable '%s' of module '%s' no longer exists after hot-replace", gname, mod_name);
+        yk_panic(space, msg);
+    }
     uint8_t state = (lm->global_states != NULL && lm->module != NULL && gi < lm->module->global_count) ? lm->global_states[gi] : (uint8_t)YK_GLOBAL_UNINIT;
     if (state == (uint8_t)YK_GLOBAL_INITIALIZING) {
         snprintf(msg, sizeof(msg), "top-level variable '%s' referenced during its own initialization", gname);
@@ -1136,6 +1141,86 @@ static YkVmExecFrame* push_vm_frame(YkSpace* space, YkVmSpaceState* st, YkVmLoad
     st->reg_top = ef->callee_top;
     st->agg_top = ef->next_agg_base;
     return ef;
+}
+
+/* ---- 成员实例路由（S01）：类成员按接收者对象所属的执行版本运行 ---- */
+
+/* 在 owner 版本中定位同一成员：先看提示下标，再按成员路由键与调用签名查找 */
+static int vm_find_member(const YkVmLoadedModule* owner, uint32_t hint_idx, uint64_t key_hash, uint64_t sig_hash, uint32_t* out_idx) {
+    const YkVmModule* om = owner->module;
+    if (om == NULL) {
+        return 0;
+    }
+    if (hint_idx < om->func_count && om->funcs[hint_idx].recv_routed != 0u && om->funcs[hint_idx].mig_key_hash == key_hash && om->funcs[hint_idx].mig_call_sig_hash == sig_hash) {
+        *out_idx = hint_idx;
+        return 1;
+    }
+    for (uint32_t i = 0u; i < om->func_count; ++i) {
+        const YkVmFunction* f = &om->funcs[i];
+        if (f->recv_routed != 0u && f->mig_key_hash == key_hash && f->mig_call_sig_hash == sig_hash) {
+            *out_idx = i;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static _Noreturn void vm_member_unavailable(YkSpace* space, const char* member, const YkTypeDesc* td) {
+    char msg[384];
+    snprintf(msg, sizeof(msg), "member '%s' is not available in the module instance that owns this '%s' object", member != NULL ? member : "<member>", (td != NULL && td->name != NULL) ? td->name : "<object>");
+    yk_panic(space, msg);
+}
+
+/*
+ * 按接收者确定成员的执行版本：VM 版本对象改指其所属版本中的同一成员（再按版本转发折叠），
+ * AOT 实例对象返回其成员表项与实例号，由调用方经统一参数帧转入
+ */
+static const YkMemberEntry* vm_route_member(YkSpace* space, YkVmLoadedModule** io_lm, uint32_t* io_idx, const void* recv, uint32_t* out_aot_inst) {
+    if (recv == NULL) {
+        return NULL;
+    }
+    const YkTypeDesc* td = ykrt_obj_type_desc((const YkObjHeader*)recv);
+    YkVmLoadedModule* owner = (YkVmLoadedModule*)td->vm_module;
+    if (owner == *io_lm) {
+        return NULL;
+    }
+    const YkVmFunction* fn = &(*io_lm)->module->funcs[*io_idx];
+    if (owner == NULL) {
+        if (td->aot_inst_id == 0u) {
+            return NULL;
+        }
+        for (uint32_t i = 0u; td->members != NULL && i < td->member_count; ++i) {
+            if (td->members[i].key_hash == fn->mig_key_hash && td->members[i].sig_hash == fn->mig_call_sig_hash && td->members[i].invoke != NULL) {
+                *out_aot_inst = td->aot_inst_id;
+                return &td->members[i];
+            }
+        }
+        vm_member_unavailable(space, fn->name, td);
+    }
+    uint32_t idx = 0u;
+    if (!vm_find_member(owner, *io_idx, fn->mig_key_hash, fn->mig_call_sig_hash, &idx)) {
+        vm_member_unavailable(space, fn->name, td);
+    }
+    YkVmLoadedModule* target = owner;
+    if (owner->forwarded != 0u) {
+        vm_resolve_forwarded_func(owner, idx, &target, &idx);
+    }
+    *io_lm = target;
+    *io_idx = idx;
+    return NULL;
+}
+
+/* 以 AOT 实例拥有的对象为接收者：按被调成员的参数类型从寄存器打包统一参数帧并转入其成员入口 */
+static void vm_invoke_aot_member(YkSpace* space, YkVmSpaceState* st, const YkVmModule* target_mod, const YkVmFunction* callee, const YkMemberEntry* entry, uint32_t inst_id, size_t fp, uint16_t a, uint16_t b) {
+    _Alignas(16) uint8_t args_stack[256];
+    size_t args_size = 0u;
+    YkVmAlignedBuf args_buf = vm_prepare_c_args_buf(space, st, target_mod, callee->local_type_indices, callee->param_count, fp + b, args_stack, sizeof(args_stack), &args_size);
+    const YkTypeDesc* rtd = &target_mod->types[callee->ret_type_idx].desc;
+    _Alignas(16) uint8_t ret_stack[256];
+    YkVmAlignedBuf ret_buf = vm_prepare_c_ret_buf(space, rtd, ret_stack, sizeof(ret_stack), &args_buf);
+    entry->invoke(space, inst_id, args_size > 0u ? args_buf.ptr : NULL, ret_buf.ptr);
+    vm_free_aligned_buf(&args_buf);
+    vm_store_c_ret_buf(st, fp, a, rtd, &ret_buf);
 }
 
 static YkVmValue run_vm_loop(YkSpace* space, YkVmSpaceState* st, YkVmExecFrame* stop_frame) {
@@ -2242,6 +2327,12 @@ static YkVmValue run_vm_loop(YkSpace* space, YkVmSpaceState* st, YkVmExecFrame* 
                          (target_sidx < target_mod->singleton_count && target_mod->singletons[target_sidx].name != NULL) ? target_mod->singletons[target_sidx].name : "<object>", target_mod->name != NULL ? target_mod->name : "<module>");
                 yk_panic(space, msg);
             }
+            if (target_lm->retired_hot_swap != 0u) {
+                char msg[256];
+                snprintf(msg, sizeof(msg), "singleton '%s' of module '%s' no longer exists after hot-replace", target_mod->singletons[target_sidx].name != NULL ? target_mod->singletons[target_sidx].name : "<object>",
+                         target_mod->name != NULL ? target_mod->name : "<module>");
+                yk_panic(space, msg);
+            }
             YkSingletonSlot* sslot = &target_lm->singletons[target_sidx];
             if (sslot->state == YK_SINGLETON_READY) {
                 regs[a].ptr = sslot->instance;
@@ -2856,6 +2947,16 @@ static YkVmValue run_vm_loop(YkSpace* space, YkVmSpaceState* st, YkVmExecFrame* 
             if (lm->forwarded != 0u) {
                 vm_resolve_forwarded_func(lm, callee_idx, &target_lm, &callee_idx);
             }
+            if (target_lm->module->funcs[callee_idx].recv_routed != 0u) {
+                uint32_t aot_inst = 0u;
+                const YkMemberEntry* ae = vm_route_member(space, &target_lm, &callee_idx, st->reg_stack[fp + b].ptr, &aot_inst);
+                if (ae != NULL) {
+                    vm_invoke_aot_member(space, st, target_lm->module, &target_lm->module->funcs[callee_idx], ae, aot_inst, fp, a, b);
+                    regs = &st->reg_stack[fp];
+                    ++pc;
+                    break;
+                }
+            }
             const YkVmModule* target_mod = target_lm->module;
             const YkVmFunction* callee = &target_mod->funcs[callee_idx];
             if (callee->is_native) {
@@ -3314,8 +3415,19 @@ static YkVmValue run_vm_loop(YkSpace* space, YkVmSpaceState* st, YkVmExecFrame* 
             uint16_t argc = sig->param_count;
             if (!bound->is_aot) {
                 YkVmLoadedModule* target_lm = bound->vm_mod;
+                uint32_t target_idx = bound->vm_func_idx;
+                if (target_lm->module->funcs[target_idx].recv_routed != 0u) {
+                    uint32_t aot_inst = 0u;
+                    const YkMemberEntry* ae = vm_route_member(space, &target_lm, &target_idx, st->reg_stack[fp + b].ptr, &aot_inst);
+                    if (ae != NULL) {
+                        vm_invoke_aot_member(space, st, target_lm->module, &target_lm->module->funcs[target_idx], ae, aot_inst, fp, a, b);
+                        regs = &st->reg_stack[fp];
+                        ++pc;
+                        break;
+                    }
+                }
                 const YkVmModule* target_mod = target_lm->module;
-                const YkVmFunction* callee = &target_mod->funcs[bound->vm_func_idx];
+                const YkVmFunction* callee = &target_mod->funcs[target_idx];
                 if (callee->is_native) {
                     if (callee->native_index >= target_mod->native_count || ykrt_bound_native_empty(&target_lm->natives[callee->native_index])) {
                         yk_panic(space, "unresolved @Native function");
@@ -3385,7 +3497,7 @@ static YkVmValue run_vm_loop(YkSpace* space, YkVmSpaceState* st, YkVmExecFrame* 
                 int callee_ret_agg = is_agg_kind(rtd->kind);
                 size_t callee_ret_off = callee_ret_agg ? (size_t)st->reg_stack[fp + a].u64 : 0u;
                 ef->pc = pc + 1u;
-                ef = push_vm_frame(space, st, target_lm, bound->vm_func_idx, next_fp, next_agg_base, ef->callee_top, ef->next_agg_base, a, callee_ret_agg, callee_ret_off);
+                ef = push_vm_frame(space, st, target_lm, target_idx, next_fp, next_agg_base, ef->callee_top, ef->next_agg_base, a, callee_ret_agg, callee_ret_off);
                 lm = ef->loaded_mod;
                 mod = ef->module;
                 fn = ef->fn;
@@ -4090,6 +4202,16 @@ static YkStatus vm_load_bytecode(YkSpace* space, void** vm_state_slot, const uin
 }
 
 static YkStatus invoke_vm_entry_ex(YkSpace* space, YkVmSpaceState* st, YkVmLoadedModule* lm, uint32_t fn_idx, uint8_t prepend_env, void* env, const void* args, void* ret, int32_t* out_int_ret) {
+    if (prepend_env == 0u && args != NULL && lm->module->funcs[fn_idx].recv_routed != 0u) {
+        void* recv = NULL;
+        memcpy(&recv, args, sizeof(void*));
+        uint32_t aot_inst = 0u;
+        const YkMemberEntry* ae = vm_route_member(space, &lm, &fn_idx, recv, &aot_inst);
+        if (ae != NULL) {
+            ae->invoke(space, aot_inst, (void*)args, ret);
+            return YK_OK;
+        }
+    }
     const YkVmModule* mod = lm->module;
     const YkVmFunction* fn = &mod->funcs[fn_idx];
     const YkTypeDesc* rtd = &mod->types[fn->ret_type_idx].desc;
@@ -4299,6 +4421,22 @@ static void vm_invoke_trampoline(YkSpace* space, void* vm_state, void* vm_ctx, v
     YkStatus s = invoke_vm_entry_ex(space, st, target->lm, target->func_idx, target->prepend_env, env, args, ret, NULL);
     if (s != YK_OK) {
         yk_panic(space, "VM trampoline call failed");
+    }
+}
+
+/* AOT 成员入口转入 VM 版本拥有的接收者 */
+static void vm_call_member(YkSpace* space, void* vm_state, void* version, uint64_t key_hash, uint64_t sig_hash, const char* name, void* args, void* ret) {
+    YkVmSpaceState* st = (YkVmSpaceState*)vm_state;
+    YkVmLoadedModule* lm = (YkVmLoadedModule*)version;
+    uint32_t idx = 0u;
+    if (st == NULL || lm == NULL || !vm_find_member(lm, UINT32_MAX, key_hash, sig_hash, &idx)) {
+        vm_member_unavailable(space, name, NULL);
+    }
+    if (lm->forwarded != 0u) {
+        vm_resolve_forwarded_func(lm, idx, &lm, &idx);
+    }
+    if (invoke_vm_entry_ex(space, st, lm, idx, 0u, NULL, args, ret, NULL) != YK_OK) {
+        yk_panic(space, "VM member call failed");
     }
 }
 
@@ -4619,6 +4757,7 @@ void yk_vm_install(void) {
     hooks.restore_frame_watermark = vm_restore_frame_watermark;
     hooks.invoke_trampoline = vm_invoke_trampoline;
     hooks.call_vm_vmethod = vm_call_vmethod;
+    hooks.call_member = vm_call_member;
     hooks.find_export_func = vm_find_export_func;
     hooks.find_type_contract = vm_find_type_contract;
     hooks.find_body_contract = vm_find_body_contract;
