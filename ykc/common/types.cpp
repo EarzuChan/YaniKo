@@ -582,6 +582,12 @@ TypeId TypeTable::reserveClass(const std::string& displayName, const std::string
     return id;
 }
 
+TypeId TypeTable::reserveClosureEnv(const std::string& displayName, const std::string& mangleName) {
+    TypeId id = reserveClass(displayName, mangleName, false, false, false, false, true);
+    m_types[id].isClosureEnv = true;
+    return id;
+}
+
 TypeId TypeTable::createSharedGenericView(TypeId canonicalId, const std::string& displayName, const std::string& genericBaseName, std::vector<TypeId> displayArgs, std::vector<bool> argIsShared) {
     TypeInfo view = get(canonicalId);
     TypeId id = static_cast<TypeId>(m_types.size());

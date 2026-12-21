@@ -45,6 +45,8 @@ typedef struct YkVmTypeEntry {
     char* mig_primary_key;
     char* mig_fallback_key;
     uint64_t mig_layout_hash;
+    char* decl_module;
+    uint64_t rep_hash;
 } YkVmTypeEntry;
 
 typedef struct YkVmSingleton {
@@ -90,9 +92,6 @@ typedef struct YkVmFunction {
     uint64_t* insns;
     YkVmLineEntry* lines;
     uint8_t mig_closure_kind;
-    /* 类成员：以接收者（第 0 个参数）所属的执行版本运行，mig_key_hash 为成员路由键（S01） */
-    uint8_t recv_routed;
-    uint64_t mig_key_hash;
     char* mig_primary_key;
     char* mig_fallback_key;
     uint64_t mig_call_sig_hash;
@@ -199,6 +198,9 @@ typedef struct YkVmModule {
     YkHostExportFuncDesc* host_funcs;
     uint32_t test_entry_count;
     YkVmTestEntry* test_entries;
+    /* 本模块引入的名义类型表示（D11），名称借用类型条目中的迁移键 */
+    uint32_t type_rep_count;
+    YkTypeRepDesc* type_reps;
     int32_t init_func_index;
     int32_t main_func_index;
 } YkVmModule;

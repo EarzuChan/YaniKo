@@ -147,6 +147,7 @@ struct TypeInfo {
     bool isCompanion = false;
     bool isAnonymous = false;
     bool isLocal = false;
+    bool isClosureEnv = false;
     bool isSealed = false;
     bool isFunInterface = false;
     bool isIntersectionBound = false;
@@ -244,6 +245,7 @@ public:
     TypeId reserveEnum(const std::string& displayName, const std::string& mangleName, bool isPayload, bool isLocal);
     void finalizeEnumLayout(TypeId enumId, std::vector<EnumVariantLayoutInfo> variants);
     TypeId reserveClass(const std::string& displayName, const std::string& mangleName, bool isData, bool isObject, bool isCompanion, bool isAnonymous, bool isLocal);
+    TypeId reserveClosureEnv(const std::string& displayName, const std::string& mangleName);
     TypeId createSharedGenericView(TypeId canonicalId, const std::string& displayName, const std::string& genericBaseName, std::vector<TypeId> displayArgs, std::vector<bool> argIsShared);
     void setGenericMetadata(TypeId id, std::string genericBaseName, std::string runtimeName, std::vector<TypeId> displayArgs, std::vector<bool> argIsShared);
     TypeId canonicalOf(TypeId id) const;

@@ -189,6 +189,12 @@ void ykrt_aot_instance_activate(YkSpace* space, YkAotModuleInstance* inst) {
     space->aot_active[space->aot_active_count++] = inst;
 }
 
+/* 失败实例：描述符属于该实例且类型声明于该模块的对象失去执行资格（下游特化的上游泛型类型按声明归上游，不受影响） */
+static int failed_instance_owns_desc(void* ctx, const YkTypeDesc* td) {
+    const YkAotModuleInstance* inst = (const YkAotModuleInstance*)ctx;
+    return td->aot_inst_id == inst->inst_id && td->decl_module != NULL && strcmp(td->decl_module, inst->module_name) == 0;
+}
+
 void ykrt_aot_instance_fail(YkSpace* space, YkAotModuleInstance* inst) {
     for (uint32_t i = 0u; i < space->aot_active_count; ++i) {
         if (space->aot_active[i] == inst) {
@@ -212,6 +218,7 @@ void ykrt_aot_instance_fail(YkSpace* space, YkAotModuleInstance* inst) {
             inst->singletons[si].state = (uint8_t)YK_SINGLETON_FAILED;
         }
     }
+    ykrt_mark_failed_source_objects(space, failed_instance_owns_desc, inst);
 }
 
 YkAotModuleInstance* ykrt_aot_instance_find_active(const YkSpace* space, const char* module_name) {

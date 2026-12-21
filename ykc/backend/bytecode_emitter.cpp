@@ -214,6 +214,19 @@ std::vector<uint8_t> emitBytecode(const LirModule& mod, DiagnosticEngine& diag) 
         return id;
     };
 
+    // 诊断标签（常量种类 2）：只供运行时错误信息使用，VM 装载时不物化为堆字符串
+    std::unordered_map<std::string, uint32_t> labelConstMap;
+    auto internLabel = [&](const std::string& s) -> uint32_t {
+        auto it = labelConstMap.find(s);
+        if (it != labelConstMap.end()) {
+            return it->second;
+        }
+        uint32_t id = static_cast<uint32_t>(constPool.size());
+        constPool.push_back(ConstPoolEntry{2u, 0ULL, s});
+        labelConstMap.emplace(s, id);
+        return id;
+    };
+
     std::vector<std::string> files;
     std::unordered_map<std::string, uint32_t> fileMap;
     auto internFile = [&](const std::string& f) -> uint32_t {
@@ -513,6 +526,15 @@ std::vector<uint8_t> emitBytecode(const LirModule& mod, DiagnosticEngine& diag) 
                     break;
                 case LirOp::GlobalIsReady:
                     emitWithLine(yk_encode_insn_aimm(YK_OP_GLOBAL_IS_READY, YK_STY_BOOL, static_cast<uint16_t>(inst.dst), inst.targetId), line);
+                    break;
+                case LirOp::ObjGuard:
+                    emitWithLine(yk_encode_insn_aimm(YK_OP_OBJ_GUARD, inst.immSubKind, static_cast<uint16_t>(inst.lhs), inst.immStr.empty() ? YK_OBJ_GUARD_NO_LABEL : internLabel(inst.immStr)), line);
+                    break;
+                case LirOp::CtorEnter:
+                    emitWithLine(yk_encode_insn_abc(YK_OP_CTOR_ENTER, 0u, static_cast<uint16_t>(inst.lhs), 0u, 0u), line);
+                    break;
+                case LirOp::CtorLeave:
+                    emitWithLine(yk_encode_insn_abc(YK_OP_CTOR_LEAVE, 0u, 0u, 0u, 0u), line);
                     break;
                 case LirOp::Neg:
                     emitWithLine(yk_encode_insn_abc(YK_OP_NEG, sub, static_cast<uint16_t>(inst.dst), static_cast<uint16_t>(inst.lhs), 0u), line);
@@ -1491,6 +1513,8 @@ std::vector<uint8_t> emitBytecode(const LirModule& mod, DiagnosticEngine& diag) 
         writeString(out, meta.primaryKey);
         writeString(out, meta.fallbackKey);
         writeU64(out, meta.layoutHash);
+        writeString(out, meta.declModule.empty() ? mod.moduleName : meta.declModule);
+        writeU64(out, meta.repHash);
     }
 
     for (const auto& g : mod.globals) {
@@ -1522,7 +1546,7 @@ std::vector<uint8_t> emitBytecode(const LirModule& mod, DiagnosticEngine& diag) 
     }
 
     for (const auto& fn : mod.functions) {
-        writeU8(out, static_cast<uint8_t>(fn.migClosureKind | (fn.receiverRouted && fn.migClosureKind == 0u ? YK_YKB_FN_RECV_ROUTED : 0u)));
+        writeU8(out, fn.migClosureKind);
         writeString(out, fn.migPrimaryKey);
         writeString(out, fn.migFallbackKey);
         writeU64(out, fn.migCallSigHash);

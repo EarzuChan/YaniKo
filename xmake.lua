@@ -82,7 +82,8 @@ target("ykrt_core")
         "ykrt/core/type_sig.c",
         "ykrt/core/host_types.c",
         "ykrt/core/hot_swap_txn.c",
-        "ykrt/core/member_route.c",
+        "ykrt/core/exec_eligibility.c",
+        "ykrt/core/type_rep.c",
         "ykrt/core/pe_loader.c",
         "ykrt/core/gc_string.c",
         "ykrt/core/format.c",
@@ -655,34 +656,68 @@ if not yk_is_cross() then
         end)
     target_end()
 
+    local host_test_files = {"tests/host/host_tests.cpp", "tests/host/c11_host_suite.c", "tests/host/batch2_instance_tests.cpp", "tests/host/batch3_hotswap_tests.cpp", "tests/host/batch4_dev_tests.cpp", "tests/host/batch5_thread_bind_tests.cpp",
+                             "tests/host/batch7_gate_tests.cpp", "tests/host/batch7_contract_tests.cpp", "tests/host/batch7_txn_tests.cpp", "tests/host/batch7_instance_tests.cpp", "tests/host/batch7_dev_tests.cpp",
+                             "tests/host/batch7r_eligibility_tests.cpp", "tests/host/batch7r_ctor_tests.cpp", "tests/host/batch7r_rep_tests.cpp", "tests/host/batch7r_view_tests.cpp", "tests/host/batch7r_sig_tests.cpp",
+                             "tests/host/batch7r_artifact_tests.cpp", "tests/host/batch7r_dev_tests.cpp"}
+    local function host_tests_on_load(target)
+        local arch_tag = is_arch("arm64") and "arm64" or "x64"
+        local plat = get_config("plat") or "windows"
+        local mode = get_config("mode") or "debug"
+        local root = path.join(os.projectdir(), "build", plat, arch_tag, mode)
+        local gen_dir = path.join(root, "generated")
+        local bin_dir = path.join(root, "bin")
+        local function norm(p) return (path.translate(p):gsub("\\", "/")) end
+        target:add("defines",
+            'YK_HOST_MOD_PATH="' .. norm(path.join(os.projectdir(), "tests", "host", "host_mod.yk")) .. '"',
+            'YK_HOST_MOD_YKN_PATH="' .. norm(path.join(gen_dir, "host_mod.ykn")) .. '"',
+            'YK_HOST_INIT_PANIC_YKN_PATH="' .. norm(path.join(gen_dir, "host_init_panic.ykn")) .. '"',
+            'YK_YANI_EXE_PATH="' .. norm(path.join(bin_dir, "yani.exe")) .. '"',
+            'YK_STD_YKB_PATH="' .. norm(path.join(bin_dir, "std.ykb")) .. '"',
+            'YK_STD_YKN_PATH="' .. norm(path.join(bin_dir, "std_" .. arch_tag .. ".ykn")) .. '"',
+            'YK_EXT_TEST_DIR="' .. norm(path.join(root, "ext_test_dll")) .. '"',
+            'YK_EXT_ISO_A_DIR="' .. norm(path.join(root, "ext_iso_a")) .. '"',
+            'YK_EXT_ISO_B_DIR="' .. norm(path.join(root, "ext_iso_b")) .. '"'
+        )
+    end
+
     target("host_tests")
         set_kind("binary")
         add_rules("yk.common")
         set_targetdir(yk_bin_dir())
         add_deps("ykdev", "ykc", "ykrt_vm", "ykrt_core")
         add_deps("host_mod_images", "yk_std_modules", "yani", "yk_plugin_context", "yk_ext_test", "yk_ext_iso_a", "yk_ext_iso_b", { inherit = false })
-        add_files("tests/host/host_tests.cpp", "tests/host/c11_host_suite.c", "tests/host/batch2_instance_tests.cpp", "tests/host/batch3_hotswap_tests.cpp", "tests/host/batch4_dev_tests.cpp", "tests/host/batch5_thread_bind_tests.cpp", "tests/host/batch7_gate_tests.cpp",
-                  "tests/host/batch7_contract_tests.cpp", "tests/host/batch7_txn_tests.cpp", "tests/host/batch7_instance_tests.cpp", "tests/host/batch7_dev_tests.cpp")
+        add_files(table.unpack(host_test_files))
         add_includedirs("include", "tests/host", "ykdev")
-        on_load(function(target)
-            local arch_tag = is_arch("arm64") and "arm64" or "x64"
-            local plat = get_config("plat") or "windows"
-            local mode = get_config("mode") or "debug"
-            local root = path.join(os.projectdir(), "build", plat, arch_tag, mode)
-            local gen_dir = path.join(root, "generated")
-            local bin_dir = path.join(root, "bin")
-            local function norm(p) return (path.translate(p):gsub("\\", "/")) end
-            target:add("defines",
-                'YK_HOST_MOD_PATH="' .. norm(path.join(os.projectdir(), "tests", "host", "host_mod.yk")) .. '"',
-                'YK_HOST_MOD_YKN_PATH="' .. norm(path.join(gen_dir, "host_mod.ykn")) .. '"',
-                'YK_HOST_INIT_PANIC_YKN_PATH="' .. norm(path.join(gen_dir, "host_init_panic.ykn")) .. '"',
-                'YK_YANI_EXE_PATH="' .. norm(path.join(bin_dir, "yani.exe")) .. '"',
-                'YK_STD_YKB_PATH="' .. norm(path.join(bin_dir, "std.ykb")) .. '"',
-                'YK_STD_YKN_PATH="' .. norm(path.join(bin_dir, "std_" .. arch_tag .. ".ykn")) .. '"',
-                'YK_EXT_TEST_DIR="' .. norm(path.join(root, "ext_test_dll")) .. '"',
-                'YK_EXT_ISO_A_DIR="' .. norm(path.join(root, "ext_iso_a")) .. '"',
-                'YK_EXT_ISO_B_DIR="' .. norm(path.join(root, "ext_iso_b")) .. '"'
-            )
+        on_load(host_tests_on_load)
+    target_end()
+
+    -- 完整 host_tests 的 AddressSanitizer 版本：运行时核心、VM 与开发服务插桩，编译器库未插桩混链（xmake test-all 常驻执行）
+    target("host_tests_asan")
+        set_kind("binary")
+        set_default(false)
+        add_rules("yk.common")
+        set_targetdir(yk_bin_dir())
+        add_deps("ykc")
+        add_deps("host_mod_images", "yk_std_modules", "yani", "yk_plugin_context", "yk_ext_test", "yk_ext_iso_a", "yk_ext_iso_b", { inherit = false })
+        set_policy("build.sanitizer.address", true)
+        add_files(table.unpack(host_test_files))
+        add_files("ykrt/core/*.c|image_support.c", "ykrt/vm/*.c", "ykdev/dev_session.cpp")
+        add_includedirs("include", "tests/host", "ykdev", "ykc", "ykrt")
+        add_syslinks("user32", "bcrypt", "psapi", "shell32")
+        -- 与未插桩的 ykc.lib 混链：关闭 MSVC STL 容器注解，避免 /failifmismatch
+        add_defines("_DISABLE_STRING_ANNOTATION=1", "_DISABLE_VECTOR_ANNOTATION=1", "_DISABLE_OPTIONAL_ANNOTATION=1", "_DISABLE_STL_ANNOTATION=1")
+        -- 只检查堆与栈：混链时字符串字面量的 COMDAT 合并会让全局变量红区误报
+        add_cxflags("-mllvm -asan-globals=0", { force = true })
+        on_load(host_tests_on_load)
+        -- 把工具链自带的 ASan 动态运行时放到可执行文件旁，使测试不依赖 PATH
+        after_build(function(target)
+            local cc = target:tool("cc")
+            local arch = is_arch("arm64") and "aarch64" or "x86_64"
+            local dlls = os.files(path.join(path.directory(cc), "..", "lib", "clang", "*", "lib", "windows", "clang_rt.asan_dynamic-" .. arch .. ".dll"))
+            if #dlls > 0 then
+                os.cp(dlls[1], target:targetdir())
+            end
         end)
     target_end()
 end
@@ -780,7 +815,7 @@ task_end()
 task("test-all")
     set_menu {
         usage = "xmake test-all",
-        description = "Run yk_tests, pure_aot_test, and host_tests in normal and YK_GC_STRESS=1 modes",
+        description = "Run yk_tests, pure_aot_test, and host_tests in normal and YK_GC_STRESS=1 modes, then host_tests under AddressSanitizer",
     }
     on_run(function()
         import("core.project.config")
@@ -820,6 +855,14 @@ task("test-all")
             os.execv(s.exe, s.args, { envs = envs })
             cprint("${color.success}==> Passed %s", s.name)
         end
-        cprint("${color.success}All test suites passed in both normal and YK_GC_STRESS=1 modes!")
+
+        -- 完整 host_tests 在 AddressSanitizer 下常驻执行（非默认构建目标，按需构建）
+        local host_asan = project.target("host_tests_asan")
+        cprint("${color.cyan}==> Building host_tests (AddressSanitizer) ...")
+        os.execv("xmake", {"build", "host_tests_asan"})
+        cprint("${color.cyan}==> Running host_tests (AddressSanitizer) ...")
+        os.execv(host_asan:targetfile(), {})
+        cprint("${color.success}==> Passed host_tests (AddressSanitizer)")
+        cprint("${color.success}All test suites passed in normal, YK_GC_STRESS=1 and AddressSanitizer modes!")
     end)
 task_end()

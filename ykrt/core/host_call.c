@@ -260,7 +260,8 @@ static YkStatus validate_host_func_sig_input(YkSpace* space, const char* func_na
         ykrt_space_format_error(space, "malformed return type signature '%s' for function '%s'", sig->return_type, func_name != NULL ? func_name : "<func>");
         return YK_ERR_INVALID_ARG;
     }
-    return YK_OK;
+    /* 宿主调用脚本：实参宿主流向脚本，返回值脚本流向宿主；不允许的签名在解析时拒绝，函数体不会执行 */
+    return ykrt_admit_func_sig(space, func_name != NULL ? func_name : "<func>", sig->param_count, sig->param_types, sig->return_type, 1);
 }
 
 static YkStatus resolve_host_export_contract(YkSpace* space, const char* module_name, const char* func_name, const YkHostFuncSig* sig, int* out_is_aot, const YkModuleDesc** out_aot_desc, const YkHostExportFuncDesc** out_entry,
@@ -701,6 +702,9 @@ YkStatus yk_closure_call(YkSpace* space, YkClosure* closure, const YkHostFuncSig
         return YK_ERR_INVALID_ARG;
     }
     free(heap_fn_sig);
+    if (ykrt_admit_func_sig(space, "yk_closure_call", sig->param_count, sig->param_types, sig->return_type, 1) != YK_OK) {
+        return YK_ERR_INVALID_ARG;
+    }
 
     if (sig->param_count > 0u && args == NULL) {
         ykrt_space_set_error(space, "missing arguments for closure call");

@@ -118,7 +118,12 @@ enum class LirOp : uint8_t {
     GlobalBeginInit,
     GlobalFinishInit,
     CallbackAlloc,
-    GlobalIsReady
+    GlobalIsReady,
+    // 对象守卫：lhs 为对象，immSubKind 为守卫种类（1 = 成员，2 = 字段），immStr 为成员显示名
+    ObjGuard,
+    // 构造边界：lhs 为正在构造的对象
+    CtorEnter,
+    CtorLeave
 };
 
 struct LirInst {
@@ -192,6 +197,9 @@ struct LirTypeMigrationMeta {
     std::string primaryKey;
     std::string fallbackKey;
     uint64_t layoutHash = 0;
+    // 声明该类型的模块（下游特化的上游泛型类型记为上游模块）与空间内表示哈希（D11，不参与核对的类型为 0）
+    std::string declModule;
+    uint64_t repHash = 0;
 };
 
 struct LirFunction {
@@ -213,8 +221,6 @@ struct LirFunction {
     std::vector<ExternalParamMode> externalParamModes;
     bool isStructMethod = false;
     bool isCtor = false;
-    // 类成员（含属性访问器与成员扩展）：以第 0 个参数（接收者）所属的执行实例运行（S01）
-    bool receiverRouted = false;
     bool isClosureEntry = false;
     bool isTestEntry = false;
     bool isExported = false;

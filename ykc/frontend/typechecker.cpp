@@ -456,6 +456,7 @@ const TypeChecker::SamWrapperInfo* TypeChecker::getOrCreateSamWrapper(TypeId ifa
         selfDecl->isVal = false;
         selfDecl->varType = clsId;
         selfDecl->varName = "__self";
+        selfDecl->isCtorSelf = true;
         auto alloc = std::make_unique<HirExpr>();
         alloc->kind = HirExpr::Kind::ClassAlloc;
         alloc->loc = samSig.loc;
@@ -5584,6 +5585,7 @@ void TypeChecker::collectAndCheckTypes(HirModule& mod) {
                     diagError(file, g.loc, "unsupported type '" + m_types.nameOf(info.type) + "' in @Native val");
                 } else if (!(info.ownerModule == "std" && info.nativeName.rfind("yk.", 0) == 0)) {
                     checkNativeTypeVisibility(info.type, g.loc, file);
+                    checkNativeFlowAdmission(info.type, true, g.loc, file);
                 }
                 for (const auto& [prevKey, prevGi] : m_globals) {
                     (void)prevKey;
@@ -6157,8 +6159,10 @@ void TypeChecker::collectAndCheckTypes(HirModule& mod) {
         if (sig.isNative && !fIsDep && !(fOwnerMod == "std" && sig.nativeName.rfind("yk.", 0) == 0)) {
             for (size_t pi = 0; pi < hf.params.size(); ++pi) {
                 checkNativeTypeVisibility(hf.params[pi].type, hf.params[pi].loc, file);
+                checkNativeFlowAdmission(hf.params[pi].type, false, hf.params[pi].loc, file);
             }
             checkNativeTypeVisibility(sig.returnType, f.loc, file);
+            checkNativeFlowAdmission(sig.returnType, true, f.loc, file);
             for (const auto& prev : m_funcSigs) {
                 if (!prev.isDep && prev.isNative && prev.ownerModule == sig.ownerModule && prev.nativeName == sig.nativeName) {
                     bool sameSig = (prev.paramTypes.size() == sig.paramTypes.size()) && (m_types.hostTypeSigOf(prev.returnType) == m_types.hostTypeSigOf(sig.returnType));
@@ -7702,6 +7706,7 @@ void TypeChecker::validateTypeInterfaceOverrides(StructMeta& meta, HirModule& mo
                     st->expr = std::move(ret);
                     blk->stmts.push_back(std::move(st));
                     pm.getterFuncId = addSynthBridge("<iface_get_" + pm.name + ">", {HirParam{0u, pm.loc, "this", tid}}, pm.type, std::move(blk), 1u);
+                    mod.functions.back().isFieldAccessor = true;
                 }
                 as.resolvedFuncId = pm.getterFuncId;
                 if (needSetter) {
@@ -7730,6 +7735,7 @@ void TypeChecker::validateTypeInterfaceOverrides(StructMeta& meta, HirModule& mo
                         blk->type = m_types.unitType();
                         blk->stmts.push_back(std::move(assign));
                         pm.setterFuncId = addSynthBridge("<iface_set_" + pm.name + ">", {HirParam{0u, pm.loc, "this", tid}, HirParam{1u, pm.loc, "value", pm.type}}, m_types.unitType(), std::move(blk), 2u);
+                        mod.functions.back().isFieldAccessor = true;
                     }
                     aggSlots[static_cast<size_t>(setAi)].resolvedFuncId = pm.setterFuncId;
                 }
@@ -9216,6 +9222,7 @@ void TypeChecker::checkTypePrimaryCtor(StructMeta& meta, HirModule& mod) {
     selfDecl->isVal = false;
     selfDecl->varType = meta.typeId;
     selfDecl->varName = "__self";
+    selfDecl->isCtorSelf = true;
     if (isClass) {
         auto alloc = std::make_unique<HirExpr>();
         alloc->kind = HirExpr::Kind::ClassAlloc;
@@ -9512,6 +9519,7 @@ void TypeChecker::checkTypeSecondaryCtor(StructMeta& meta, size_t secIdx, uint32
     selfDecl->isVal = false;
     selfDecl->varType = meta.typeId;
     selfDecl->varName = "__self";
+    selfDecl->isCtorSelf = true;
 
     FieldAssignState assignState;
     if (sc.hasDelegateThis) {
@@ -9723,6 +9731,7 @@ void TypeChecker::checkSingletonInit(StructMeta& meta, HirModule& mod) {
     selfDecl->isVal = false;
     selfDecl->varType = meta.typeId;
     selfDecl->varName = "__self";
+    selfDecl->isCtorSelf = true;
     auto alloc = std::make_unique<HirExpr>();
     alloc->kind = HirExpr::Kind::ClassAlloc;
     alloc->loc = st.loc;

@@ -78,6 +78,7 @@ typedef struct YkUnwindEntry {
     size_t enter_depth;
     uint32_t native_depth_watermark;
     uint32_t singleton_init_watermark;
+    uint32_t ctor_watermark;
     void* vm_frame_watermark;
     void* temp_alloc;
 } YkUnwindEntry;
@@ -294,6 +295,17 @@ struct YkSpace {
     YkSingletonSlot** singleton_init_stack;
     uint32_t singleton_init_len;
     uint32_t singleton_init_cap;
+    /* 未完成的构造调用（D12）：回卷越过登记时对象标记为构造失败；栈中对象同时是 GC 根 */
+    YkObjHeader** ctor_stack;
+    uint32_t ctor_len;
+    uint32_t ctor_cap;
+    /* 空间内名义类型的表示契约（D11）：按 TypeId 开放寻址的已确定表，以及本次装载或热替换暂存的新表示 */
+    struct YkTypeRepEntry* type_reps;
+    uint32_t type_rep_count;
+    uint32_t type_rep_cap;
+    struct YkTypeRepEntry* type_reps_staged;
+    uint32_t type_rep_staged_count;
+    uint32_t type_rep_staged_cap;
     uint64_t identity_rng_state;
     const YkHotSwapOverlayOps* hot_swap_overlay;
     const YkHeapMigrationUndo* hot_swap_undo;
@@ -323,11 +335,22 @@ static inline uint8_t ykrt_obj_mark(const YkObjHeader* hdr) {
 
 static inline void ykrt_obj_set_mark(YkObjHeader* hdr, uint8_t mark) {
     if (hdr != NULL) {
-        hdr->desc_and_mark = (hdr->desc_and_mark & YKRT_GC_DESC_MASK) | ((uintptr_t)mark & YKRT_GC_MARK_MASK);
+        hdr->desc_and_mark = (hdr->desc_and_mark & ~YKRT_GC_MARK_MASK) | ((uintptr_t)mark & YKRT_GC_MARK_MASK);
     }
 }
 
 #define YKRT_COMPARABLE_ANYREF_TYPE_HASH 0x3FDEBAA1CABDD136ULL
+
+/* 类对象身份哈希字的最高位：热替换事务期间分配的对象（身份哈希只用低 31 位） */
+#define YKRT_OBJ_ID_TXN_BORN 0x80000000u
+#define YKRT_OBJ_ID_HASH_MASK 0x7FFFFFFFu
+
+void ykrt_ctor_unwind_to(YkSpace* space, uint32_t watermark);
+void ykrt_ctor_visit_roots(YkSpace* space, YkRootVisitFn visitor, void* ctx);
+void ykrt_eligibility_destroy_space(YkSpace* space);
+void ykrt_txn_born_note_alloc(YkSpace* space, YkObjHeader* hdr, const YkTypeDesc* td);
+void ykrt_txn_born_clear_all(YkSpace* space);
+void ykrt_type_rep_destroy_space(YkSpace* space);
 
 int32_t ykrt_string_cmp(const YkString* a, const YkString* b);
 void ykrt_space_enter(YkSpace* space);

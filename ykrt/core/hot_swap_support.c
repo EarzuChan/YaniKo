@@ -75,8 +75,7 @@ static const YkTypeDesc* lookup_migrated_desc(const YkDescMigrationPair* td_pair
 }
 
 static void set_obj_desc(YkObjHeader* obj, const YkTypeDesc* td) {
-    uintptr_t mark = obj->desc_and_mark & YKRT_GC_MARK_MASK;
-    obj->desc_and_mark = (((uintptr_t)td) & YKRT_GC_DESC_MASK) | mark;
+    ykrt_obj_set_desc(obj, td);
 }
 
 /* 第一遍只统计，第二遍才改写，使撤销日志一次分配且改写阶段零失败点 */

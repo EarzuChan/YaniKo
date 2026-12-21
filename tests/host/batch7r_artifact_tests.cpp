@@ -1,0 +1,89 @@
+#include "batch7_common.hpp"
+#include "batch7r_tests.h"
+
+/*
+ * T02 / B8-11：.ykb 2.x 与 ABI 21 映像缺少执行资格、构造状态与表示契约所需的信息，不能证明等价，因而按不兼容处理：
+ * 冷装载（文件与字节）与热替换都在读取版本相关内容或执行初始化前拒绝；当前生成端产出 .ykb 3.0
+ */
+
+namespace {
+
+std::filesystem::path fixtureDir() {
+    return std::filesystem::path(YK_HOST_MOD_PATH).parent_path().parent_path() / "fixtures" / "legacy_m6_b7";
+}
+
+void bindRetryNatives(YkSpace* sp) {
+    const char* anyT = "AnyRef";
+    const YkHostFuncSig saveSig{0u, 1u, &anyT, "Unit"};
+    B7_REQUIRE(yk_space_bind_native(sp, "audit.save", [](YkSpace*, void*, void*) {}, &saveSig) == YK_OK);
+    uint8_t fail = 0u;
+    B7_REQUIRE(yk_space_provide_val(sp, "audit.fail", "Boolean", &fail, 1u) == YK_OK);
+}
+
+void expectLegacyYkb(const char* file, const char* version) {
+    std::string label = std::string("T02 ") + file;
+    std::filesystem::path p = fixtureDir() / file;
+    B7_REQUIRE(std::filesystem::exists(p));
+    std::vector<uint8_t> bytes = b7::readBytes(p);
+    B7_REQUIRE(bytes.size() > 8u && bytes[0] == 0x0Du && bytes[3] == 0x21u && bytes[4] == 2u);
+    for (bool fromFile : {true, false}) {
+        YkSpace* sp = b7::newVmSpace();
+        bindRetryNatives(sp);
+        YkStatus st = fromFile ? yk_space_load_module_file(sp, p.string().c_str(), nullptr, 0u) : yk_space_load_module(sp, bytes.data(), bytes.size(), nullptr, 0u);
+        std::string err = b7::lastError(sp);
+        B7_EXPECT(st == YK_ERR_BAD_BYTECODE, label + (fromFile ? " file" : " bytes") + " cold load rejected");
+        B7_EXPECT(err.find(version) != std::string::npos && err.find("3.0") != std::string::npos && err.find("rebuild") != std::string::npos, label + " diagnostic: " + err);
+        YkStatus callSt = YK_OK;
+        b7::callInt(sp, "retry", "fresh", &callSt);
+        B7_EXPECT(callSt == YK_ERR_NOT_FOUND, label + " module not loaded");
+        B7_REQUIRE(yk_space_destroy(sp) == YK_OK);
+    }
+    {
+        YkSpace* sp = b7::newVmSpace();
+        bindRetryNatives(sp);
+        std::vector<uint8_t> srcBytes = b7::readBytes(fixtureDir() / "retry.yk");
+        std::string src(srcBytes.begin(), srcBytes.end());
+        B7_REQUIRE(b7::loadVm(sp, "retry", src) == YK_OK);
+        B7_EXPECT(b7::callInt(sp, "retry", "fresh") == 42, label + " current build loads");
+        YkStatus st = yk_space_hot_replace_module(sp, bytes.data(), bytes.size());
+        B7_EXPECT(st == YK_ERR_BAD_BYTECODE, label + " hot replace rejected");
+        B7_EXPECT(b7::lastError(sp).find(version) != std::string::npos, label + " hot replace diagnostic: " + b7::lastError(sp));
+        B7_EXPECT(b7::callInt(sp, "retry", "fresh") == 42, label + " active version untouched");
+        B7_REQUIRE(yk_space_destroy(sp) == YK_OK);
+    }
+}
+
+void expectLegacyYkn() {
+    std::string label = "T02 retry_abi21_x64.ykn";
+    std::filesystem::path p = fixtureDir() / "retry_abi21_x64.ykn";
+    B7_REQUIRE(std::filesystem::exists(p));
+    std::vector<uint8_t> bytes = b7::readBytes(p);
+    for (bool fromFile : {true, false}) {
+        YkSpace* sp = b7::newAotSpace();
+        bindRetryNatives(sp);
+        YkStatus st = fromFile ? yk_space_load_module_file(sp, p.string().c_str(), nullptr, 0u) : yk_space_load_module(sp, bytes.data(), bytes.size(), nullptr, 0u);
+        std::string err = b7::lastError(sp);
+        B7_EXPECT(st == YK_ERR_BAD_MODULE, label + (fromFile ? " file" : " bytes") + " rejected before initialization");
+        B7_EXPECT(err.find("21") != std::string::npos && err.find("22") != std::string::npos, label + " diagnostic: " + err);
+        YkStatus callSt = YK_OK;
+        b7::callInt(sp, "retry", "fresh", &callSt);
+        B7_EXPECT(callSt == YK_ERR_NOT_FOUND, label + " module not loaded");
+        B7_REQUIRE(yk_space_destroy(sp) == YK_OK);
+    }
+}
+
+} // namespace
+
+int runBatch7rArtifactTests() {
+    int before = b7::failures();
+    expectLegacyYkb("retry_v2_0.ykb", "2.0");
+    expectLegacyYkb("retry_v2_1.ykb", "2.1");
+#if !defined(_M_ARM64) && !defined(__aarch64__)
+    expectLegacyYkn();
+#endif
+    std::vector<uint8_t> cur = b7::compileVm("b7art", "namespace b7art\n\npublic fun one(): Int = 1\n");
+    B7_EXPECT(cur.size() > 8u && cur[4] == 3u && cur[5] == 0u && cur[6] == 0u && cur[7] == 0u, "T02 current generator writes .ykb 3.0");
+    int n = b7::failures() - before;
+    std::cerr << "[batch7r] artifact failures: " << n << "\n";
+    return n;
+}

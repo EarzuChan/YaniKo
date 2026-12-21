@@ -25,10 +25,13 @@ static inline int ykrt_bound_native_empty(const YkBoundNative* bn) {
 /* 执行版本可达性访问器：VM 版本传版本头指针，AOT 实例传实例号 */
 typedef void (*YkVersionVisitFn)(void* ctx, void* vm_version, uint32_t aot_inst_id);
 
-/* VM 执行版本的可达性标记头（YkVmLoadedModule 首成员） */
+/* VM 执行版本头（YkVmLoadedModule 首成员）：可达性标记、退役与失败状态；failed 表示该版本永久失去执行资格（装载或候选失败） */
 typedef struct YkVmVersionHeader {
     uint32_t gc_epoch;
-    uint32_t retired;
+    uint8_t retired;
+    uint8_t failed;
+    uint8_t reserved[2];
+    const char* module_name;
 } YkVmVersionHeader;
 
 /* VM 闭包 vm_ctx 首成员指向所属执行版本 */
@@ -66,7 +69,7 @@ typedef struct YkVmHooks {
     void (*trace_retired_version)(void* vm_state, void* version, YkRootVisitFn visitor, YkVersionVisitFn ver_visitor, void* ctx);
     void (*release_unmarked_versions)(void* vm_state, uint32_t epoch);
     void* (*get_frame_watermark)(void* vm_state);
-    void (*restore_frame_watermark)(void* vm_state, void* watermark);
+    void (*restore_frame_watermark)(YkSpace* space, void* vm_state, void* watermark);
     void (*invoke_trampoline)(YkSpace* space, void* vm_state, void* vm_ctx, void* env, const void* args, void* ret);
     void (*call_vm_vmethod)(YkSpace* space, void* vm_state, void* vm_module, uint32_t vm_func_idx, void* args, void* ret);
     int (*find_export_func)(void* vm_state, const char* module_name, const char* symbol_key, uint64_t* out_sig_hash, void** out_vm_module, uint32_t* out_vm_func_idx);
@@ -78,19 +81,38 @@ typedef struct YkVmHooks {
     YkStatus (*call_export_by_key)(YkSpace* space, void* vm_state, const char* module_name, const char* symbol_key, void* args, void* ret);
     YkStatus (*hot_replace_modules)(YkSpace* space, void* vm_state, const YkBytecodePatch* patches, size_t patch_count, const YkProvenBodyTransition* transitions, size_t transition_count);
     uint32_t (*retired_version_count)(void* vm_state);
-    /* 以 VM 版本拥有的对象为接收者执行成员：按成员路由键在该版本（含转发）中定位并以统一参数帧调用 */
-    void (*call_member)(YkSpace* space, void* vm_state, void* version, uint64_t key_hash, uint64_t sig_hash, const char* name, void* args, void* ret);
 } YkVmHooks;
 
-#define YKRT_GC_MARK_MASK ((uintptr_t)0x3u)
-#define YKRT_GC_DESC_MASK (~YKRT_GC_MARK_MASK)
+/* 对象头低位：bit 0 为 GC 标记，bit 1 / bit 2 为对象状态位（见 aot.h），改写描述符或标记时须保留其余位 */
+#define YKRT_GC_MARK_MASK ((uintptr_t)0x1u)
+#define YKRT_OBJ_FLAG_MASK (YK_OBJ_FLAG_CTOR_FAILED | YK_OBJ_FLAG_SOURCE_FAILED)
+#define YKRT_GC_DESC_MASK YK_OBJ_DESC_MASK
 
 static inline const YkTypeDesc* ykrt_obj_type_desc(const YkObjHeader* hdr) {
     return (hdr != NULL) ? (const YkTypeDesc*)(hdr->desc_and_mark & YKRT_GC_DESC_MASK) : NULL;
 }
 
+static inline void ykrt_obj_set_desc(YkObjHeader* hdr, const YkTypeDesc* td) {
+    hdr->desc_and_mark = ((uintptr_t)td & YKRT_GC_DESC_MASK) | (hdr->desc_and_mark & ~YKRT_GC_DESC_MASK);
+}
+
 void ykrt_register_vm(const YkVmHooks* hooks);
-void ykrt_vm_call_member(YkSpace* space, void* version, const YkMemberKey* key, void* args, void* ret);
+
+/*
+ * 执行资格与构造边界（D9、D12，core/exec_eligibility.c）：
+ * 失败来源的标记按对象类型的声明模块判定；闭包按创建它的实例或版本判定
+ */
+typedef int (*YkFailedDescPredFn)(void* ctx, const YkTypeDesc* td);
+void ykrt_mark_failed_source_objects(YkSpace* space, YkFailedDescPredFn pred, void* ctx);
+void ykrt_mark_txn_born_failed(YkSpace* space, const char* const* module_names, size_t module_count);
+void ykrt_closure_check_eligible(YkSpace* space, const YkClosure* closure);
+
+/*
+ * 空间内名义类型的表示契约（D11，core/type_rep.c）：预检时按批暂存，进入初始化前一次性确定，失败时丢弃暂存
+ */
+YkStatus ykrt_type_rep_stage(YkSpace* space, const char* module_name, const YkTypeRepDesc* reps, uint32_t count);
+void ykrt_type_rep_commit_staged(YkSpace* space);
+void ykrt_type_rep_discard_staged(YkSpace* space);
 YkClosure* ykrt_vm_closure_new(YkSpace* space, void* env, void* vm_ctx, uint32_t param_count, const char* type_sig);
 YkStatus ykrt_check_native_return(YkSpace* space, const char* module_name, const char* func_label, const char* ret_sig, size_t ret_sig_len, const void* ret_ptr, char* err_buf, size_t err_cap);
 YkStatus ykrt_host_verify_hot_swap_contracts(YkSpace* space, const YkHotSwapOverlayOps* overlay);

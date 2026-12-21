@@ -451,6 +451,72 @@ bool TypeChecker::isPublicHostContractNominalType(TypeId tid) const {
     return true;
 }
 
+// 运行时可由宿主一侧证明的类型实参：内置标量、非泛型 struct / enum 及其可空形式；引用类型实参在共享实例中被擦除
+bool TypeChecker::isRuntimeProvableTypeArg(TypeId tid) const {
+    if (!m_types.isValid(tid)) {
+        return false;
+    }
+    const TypeInfo& ti = m_types.get(tid);
+    if (ti.kind >= TypeKind::Boolean && ti.kind <= TypeKind::Char) {
+        return true;
+    }
+    if (ti.kind == TypeKind::Nullable) {
+        return ti.isNullableValue && isRuntimeProvableTypeArg(ti.elemType);
+    }
+    return (ti.kind == TypeKind::Struct || ti.kind == TypeKind::Enum) && ti.genericBaseName.empty();
+}
+
+// D10 流向判定（LANG §9）：可空包装、按值字段与返回值保持流向，函数参数反转流向；宿主流向脚本的泛型实例不得含擦除的类型实参
+bool TypeChecker::nativeFlowViolation(TypeId tid, bool hostToScript, int depth, std::string& outReason) const {
+    if (!m_types.isValid(tid)) {
+        return false;
+    }
+    if (depth > 32) {
+        outReason = "type signature is nested too deeply";
+        return true;
+    }
+    const TypeInfo& ti = m_types.get(tid);
+    if (ti.kind == TypeKind::Nullable || ti.kind == TypeKind::InlineArray) {
+        return nativeFlowViolation(ti.elemType, hostToScript, depth + 1, outReason);
+    }
+    if (ti.kind == TypeKind::Function) {
+        for (TypeId p : ti.funcParamTypes) {
+            if (nativeFlowViolation(p, !hostToScript, depth + 1, outReason)) {
+                return true;
+            }
+        }
+        return nativeFlowViolation(ti.funcReturnType, hostToScript, depth + 1, outReason);
+    }
+    if (!ti.genericBaseName.empty()) {
+        if (!hostToScript) {
+            return false;
+        }
+        for (TypeId a : ti.genericDisplayArgs) {
+            if (!isRuntimeProvableTypeArg(a)) {
+                outReason = "'" + m_types.nameOf(tid) + "' would flow from host to script, but its type argument '" + m_types.nameOf(a) + "' is erased at run time; such values can only flow from script to host";
+                return true;
+            }
+        }
+        return false;
+    }
+    // 枚举和结构体都按值传递，准入与本次传入的变体无关
+    if (ti.kind == TypeKind::Struct || ti.kind == TypeKind::Enum) {
+        for (const auto& f : ti.fields) {
+            if (nativeFlowViolation(f.type, hostToScript, depth + 1, outReason)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+void TypeChecker::checkNativeFlowAdmission(TypeId tid, bool hostToScript, const SourceLoc& loc, const std::string& file) {
+    std::string reason;
+    if (nativeFlowViolation(tid, hostToScript, 0, reason)) {
+        diagError(file, loc, "@Native declaration: " + reason);
+    }
+}
+
 void TypeChecker::checkNativeTypeVisibility(TypeId tid, const SourceLoc& loc, const std::string& file) {
     if (!m_types.isValid(tid)) {
         return;
@@ -1571,6 +1637,7 @@ void TypeChecker::synthesizeModuleAccessors(HirModule& mod) {
                 hf.name = sig.name;
                 hf.isClassMethod = isClass;
                 hf.isStructMethod = !isClass;
+                hf.isFieldAccessor = true;
                 hf.ownerStructType = tid;
                 hf.params.push_back(HirParam{0u, pm.loc, "this", tid});
                 hf.returnType = pm.type;
@@ -1634,6 +1701,7 @@ void TypeChecker::synthesizeModuleAccessors(HirModule& mod) {
                 hf.isClassMethod = isClass;
                 hf.isStructMethod = !isClass;
                 hf.isMutating = !isClass;
+                hf.isFieldAccessor = true;
                 hf.ownerStructType = tid;
                 hf.params.push_back(HirParam{0u, pm.loc, "this", tid});
                 hf.params.push_back(HirParam{1u, pm.loc, "value", pm.type});

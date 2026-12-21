@@ -180,6 +180,20 @@ private:
     std::unordered_map<uint32_t, std::vector<HirCapture>> m_localFuncCaptures;
     std::vector<ActiveLocalFuncEntry> m_activeLocalFuncStack;
     const std::vector<uint32_t>* m_curCallParamSlots = nullptr;
+
+    // 对象守卫与构造边界（D9、D12）
+    uint8_t memberGuardKind(const HirFunction& hf) const;
+    bool classObjNeedsFieldGuard(uint32_t local) const;
+    void noteGuarded(uint32_t local);
+    std::unordered_map<TypeId, bool> m_internalClassTypes;
+    // 本帧已在入口核验的接收者参数与正在构造的自身对象：其状态位在本帧存活期间不会改变，可省略后续检查
+    uint32_t m_guardedReceiver = INVALID_LIR_ID;
+    uint32_t m_ctorSelfLocal = INVALID_LIR_ID;
+    bool m_ctorTracked = false;
+    bool m_inLiftedFunc = false;
+    // 当前基本块内已核验且之后未被改写的对象局部变量
+    uint32_t m_guardBlock = INVALID_LIR_ID;
+    std::vector<uint32_t> m_blockGuarded;
 };
 
 std::string compileWithStdToLirDump(const std::string& src, std::string* outFirstErr = nullptr);

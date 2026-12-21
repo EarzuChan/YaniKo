@@ -16,10 +16,13 @@ extern "C" {
 #define YK_YKB_MAGIC_3 0x21u
 
 #define YK_YKB_FORMAT_MAJOR YK_BYTECODE_MAJOR_VERSION
-/* 2.1：函数迁移种类字节的最高位标记按接收者实例路由的类成员（S01） */
-#define YK_YKB_FORMAT_MINOR 1u
-#define YK_YKB_FN_RECV_ROUTED 0x80u
-#define YK_YKB_FN_KIND_MASK 0x7Fu
+/* 3.0：对象守卫与构造边界指令、类型的声明模块与表示哈希（D9、D11、D12），2.x 不带这些信息因而整体拒绝 */
+#define YK_YKB_FORMAT_MINOR 0u
+
+/* 对象守卫种类：成员核验构造与来源状态，字段只核验构造状态 */
+#define YK_OBJ_GUARD_MEMBER 1u
+#define YK_OBJ_GUARD_FIELD 2u
+#define YK_OBJ_GUARD_NO_LABEL 0xFFFFFFFFu
 
 typedef enum YkYkbTypeMigKind {
     YK_YKB_TMIG_STRUCTURAL = 0,
@@ -37,16 +40,6 @@ typedef enum YkYkbFuncMigKind {
     YK_YKB_FN_LAMBDA = 2,
     YK_YKB_FN_LOCAL = 3
 } YkYkbFuncMigKind;
-
-/* 成员路由键：迁移主键的 FNV-1a 64 位哈希，编译器（AOT 成员表）与 VM 装载器共用 */
-static inline uint64_t ykb_member_key_hash(const char* s, size_t n) {
-    uint64_t h = 14695981039346656037ULL;
-    for (size_t i = 0u; i < n; ++i) {
-        h ^= (uint8_t)s[i];
-        h *= 1099511628211ULL;
-    }
-    return (h == 0ULL) ? 1ULL : h;
-}
 
 #define YK_YKB_GFLAG_IS_VAL (1u << 0)
 #define YK_YKB_GFLAG_IS_LATEINIT (1u << 1)
@@ -192,7 +185,12 @@ typedef enum YkOpcode {
     YK_OP_GLOBAL_BEGIN_INIT,
     YK_OP_GLOBAL_FINISH_INIT,
     YK_OP_CALLBACK_ALLOC,
-    YK_OP_GLOBAL_IS_READY
+    YK_OP_GLOBAL_IS_READY,
+    /* a = 对象寄存器，subop = 守卫种类，imm32 = 成员名常量下标或 YK_OBJ_GUARD_NO_LABEL */
+    YK_OP_OBJ_GUARD,
+    /* a = 正在构造的对象寄存器 */
+    YK_OP_CTOR_ENTER,
+    YK_OP_CTOR_LEAVE
 } YkOpcode;
 
 static inline uint64_t yk_encode_insn_abc(uint8_t op, uint8_t subop, uint16_t a, uint16_t b, uint16_t c) {

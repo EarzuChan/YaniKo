@@ -579,6 +579,9 @@ static void gc_mark_all_roots(YkSpace* space) {
         }
     }
 
+    /* 未完成构造调用中的对象（D12 构造栈） */
+    ykrt_ctor_visit_roots(space, gc_root_visitor, space);
+
     /* 3. 遍历宿主显式根表、复合值托管根槽与空间级 @Native val 提供项中的 GC 对象引用 */
     for (uint32_t i = 0u; i < space->explicit_root_count; ++i) {
         gc_mark_object(space, space->explicit_roots[i].obj);
@@ -1148,6 +1151,7 @@ void* yk_alloc(YkSpace* space, const YkTypeDesc* type_desc, size_t size) {
     hdr->desc_and_mark = ((uintptr_t)desc) & YKRT_GC_DESC_MASK;
     hdr->gc_next = space->gc_objects;
     space->gc_objects = hdr;
+    ykrt_txn_born_note_alloc(space, hdr, desc);
     ++space->gc_live_objects;
     space->gc_live_bytes += slot_sz;
     space->gc_total_alloc_bytes += slot_sz;
@@ -1276,6 +1280,8 @@ int32_t yk_object_identity_hash(YkSpace* space, void* obj) {
     if (td != NULL && (td->kind == YK_TYPE_CLASS || td->kind == YK_TYPE_CLOSURE || td->kind == YK_TYPE_NATIVE_WRAPPER)) {
         memcpy(&h, (const uint8_t*)obj + sizeof(YkObjHeader), sizeof(uint32_t));
     }
+    uint32_t born = h & YKRT_OBJ_ID_TXN_BORN;
+    h &= YKRT_OBJ_ID_HASH_MASK;
     if (h == 0u) {
         uint64_t z = 0ULL;
         if (space != NULL) {
@@ -1291,7 +1297,8 @@ int32_t yk_object_identity_hash(YkSpace* space, void* obj) {
             h = 1u;
         }
         if (td != NULL && (td->kind == YK_TYPE_CLASS || td->kind == YK_TYPE_CLOSURE || td->kind == YK_TYPE_NATIVE_WRAPPER)) {
-            memcpy((uint8_t*)obj + sizeof(YkObjHeader), &h, sizeof(uint32_t));
+            uint32_t word = h | born;
+            memcpy((uint8_t*)obj + sizeof(YkObjHeader), &word, sizeof(uint32_t));
         }
     }
     return (int32_t)h;

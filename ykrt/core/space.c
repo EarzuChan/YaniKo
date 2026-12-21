@@ -59,13 +59,6 @@ void ykrt_trace_retired_vm_version(YkSpace* space, void* version, YkRootVisitFn 
     }
 }
 
-void ykrt_vm_call_member(YkSpace* space, void* version, const YkMemberKey* key, void* args, void* ret) {
-    if (!g_vm_registered || g_vm_hooks.call_member == NULL || space->vm_state == NULL) {
-        yk_panic(space, "bytecode VM is not installed");
-    }
-    g_vm_hooks.call_member(space, space->vm_state, version, key->key_hash, key->sig_hash, key->name, args, ret);
-}
-
 void ykrt_release_unmarked_vm_versions(YkSpace* space, uint32_t epoch) {
     if (space != NULL && g_vm_registered && g_vm_hooks.release_unmarked_versions != NULL && space->vm_state != NULL) {
         g_vm_hooks.release_unmarked_versions(space->vm_state, epoch);
@@ -92,7 +85,7 @@ static void* get_vm_watermark(YkSpace* space) {
 
 static void restore_vm_watermark(YkSpace* space, void* wm) {
     if (g_vm_registered && g_vm_hooks.restore_frame_watermark != NULL && space->vm_state != NULL) {
-        g_vm_hooks.restore_frame_watermark(space->vm_state, wm);
+        g_vm_hooks.restore_frame_watermark(space, space->vm_state, wm);
     }
 }
 
@@ -209,6 +202,8 @@ YkStatus yk_space_destroy(YkSpace* space) {
     }
     ykrt_aot_instances_destroy_all(space);
     free(space->singleton_init_stack);
+    ykrt_eligibility_destroy_space(space);
+    ykrt_type_rep_destroy_space(space);
     space->singleton_init_stack = NULL;
     space->singleton_init_len = 0u;
     space->singleton_init_cap = 0u;
@@ -776,6 +771,11 @@ static YkStatus bind_native_common(YkSpace* space, const char* name, YkNativeFn 
             return YK_ERR_INVALID_ARG;
         }
     }
+    /* 原生函数：脚本传入实参（脚本流向宿主），宿主返回结果（宿主流向脚本）；@Native val 绑定只有宿主流向脚本的值 */
+    YkStatus admit_st = ykrt_admit_func_sig(space, name, sig->param_count, sig->param_types, sig->return_type, 0);
+    if (admit_st != YK_OK) {
+        return admit_st;
+    }
 
     int32_t replace_idx = -1;
     for (uint32_t i = 0u; i < space->native_count; ++i) {
@@ -1095,6 +1095,9 @@ YkStatus yk_space_provide_val(YkSpace* space, const char* name, const char* type
         ykrt_space_set_error(space, "cannot provide @Native val while space has active call frames");
         return YK_ERR_INVALID_ARG;
     }
+    if (ykrt_admit_value_sig(space, name, type_sig, strlen(type_sig), YKRT_FLOW_HOST_TO_SCRIPT) != YK_OK) {
+        return YK_ERR_INVALID_ARG;
+    }
     YkSigAbiLayout layout;
     if (ykrt_resolve_sig_abi_layout(space, NULL, 0u, NULL, type_sig, strlen(type_sig), 0u, &layout)) {
         if (layout.is_ref != 0u) {
@@ -1146,6 +1149,9 @@ YkStatus yk_space_provide_ref(YkSpace* space, const char* name, const char* type
     }
     if (ykrt_space_has_active_frames(space)) {
         ykrt_space_set_error(space, "cannot provide @Native val reference while space has active call frames");
+        return YK_ERR_INVALID_ARG;
+    }
+    if (ykrt_admit_value_sig(space, name, type_sig, strlen(type_sig), YKRT_FLOW_HOST_TO_SCRIPT) != YK_OK) {
         return YK_ERR_INVALID_ARG;
     }
     if (obj != NULL && !ykrt_gc_owns_object(space, obj)) {
@@ -2403,6 +2409,7 @@ static void unwind_init_entry(YkSpace* space, YkUnwindEntry* entry) {
     entry->enter_depth = space->enter_depth;
     entry->native_depth_watermark = space->native_depth;
     entry->singleton_init_watermark = space->singleton_init_len;
+    entry->ctor_watermark = space->ctor_len;
     entry->vm_frame_watermark = get_vm_watermark(space);
 }
 
@@ -2416,6 +2423,8 @@ static void unwind_restore_entry(YkSpace* space, YkUnwindEntry* entry) {
         s->instance = NULL;
         s->state = YK_SINGLETON_FAILED;
     }
+    /* D12：回卷越过的未完成构造调用，其对象永久标记为构造失败 */
+    ykrt_ctor_unwind_to(space, entry->ctor_watermark);
     space->top_frame = entry->frame_watermark;
     space->active_callbacks = entry->active_cb_watermark;
     restore_vm_watermark(space, entry->vm_frame_watermark);
@@ -2900,10 +2909,16 @@ static YkStatus space_bind_loaded_image(YkSpace* space, YkLoadedImage* image, ch
         return cst;
     }
     YkStatus bst = bind_instance_tables(space, inst);
+    if (bst == YK_OK) {
+        bst = ykrt_type_rep_stage(space, inst->module_name, desc->type_reps, desc->type_rep_count);
+    }
     if (bst != YK_OK) {
+        ykrt_type_rep_discard_staged(space);
         ykrt_aot_instance_destroy(space, inst);
         return bst;
     }
+    /* D11：预检全部通过、进入初始化前确定本次引入的类型表示，之后的失败不撤销 */
+    ykrt_type_rep_commit_staged(space);
     const char* module_name = inst->module_name;
     uint32_t inst_id = inst->inst_id;
     ykrt_aot_instance_activate(space, inst);
@@ -3316,6 +3331,7 @@ void yk_closure_invoke(YkSpace* space, YkClosure* closure, const void* args, voi
     if (closure == NULL || closure->entry == NULL) {
         yk_panic(space, "null closure invocation");
     }
+    ykrt_closure_check_eligible(space, closure);
     closure->entry(space, closure->env, closure->vm_ctx, args, ret);
 }
 
@@ -3371,6 +3387,7 @@ YkStatus ykrt_run_protected_closure_entry(YkSpace* space, YkClosure* closure, vo
         return YK_ERR_PANIC;
     }
 
+    ykrt_closure_check_eligible(space, closure);
     closure->entry(space, closure->env, closure->vm_ctx, args, ret);
 
     ykrt_space_leave(space);
@@ -3391,6 +3408,9 @@ static YkStatus validate_host_receiver(YkSpace* space, const YkTypeContractDesc*
     const void* slot = (contract->kind == (uint8_t)YK_HOST_TYPE_CLASS) ? (const void*)&instance_or_value : instance_or_value;
     char label[300];
     snprintf(label, sizeof(label), "receiver of '%s'", contract->qualified_name);
+    if (ykrt_admit_value_sig(space, label, contract->qualified_name, strlen(contract->qualified_name), YKRT_FLOW_HOST_TO_SCRIPT) != YK_OK) {
+        return YK_ERR_INVALID_ARG;
+    }
     return ykrt_validate_host_arg_or_error(space, label, contract->qualified_name, strlen(contract->qualified_name), slot);
 }
 
@@ -3475,6 +3495,9 @@ YkStatus yk_space_construct(YkSpace* space, const char* qualified_type_name, uin
         ykrt_space_format_error(space, "cannot invoke constructor of '%s' directly from host because it requires a compiler plugin hidden context parameter", qualified_type_name);
         return YK_ERR_INVALID_ARG;
     }
+    if (ykrt_admit_func_sig(space, qualified_type_name, param_count, param_types, NULL, 1) != YK_OK) {
+        return YK_ERR_INVALID_ARG;
+    }
 
     size_t src_off = 0u;
     for (uint32_t pi = 0u; pi < param_count; ++pi) {
@@ -3535,6 +3558,9 @@ YkStatus yk_space_get_prop(YkSpace* space, const char* qualified_type_name, cons
     }
     if (prop->getter_has_hidden_context != 0u || prop->getter_symbol_key == NULL) {
         ykrt_space_format_error(space, "cannot read property '%s.%s' directly from host because its getter requires a compiler plugin hidden context parameter", qualified_type_name, prop_name);
+        return YK_ERR_INVALID_ARG;
+    }
+    if (ykrt_admit_value_sig(space, prop_name, prop->type_sig, strlen(prop->type_sig), YKRT_FLOW_SCRIPT_TO_HOST) != YK_OK) {
         return YK_ERR_INVALID_ARG;
     }
 
@@ -3601,6 +3627,9 @@ YkStatus yk_space_set_prop(YkSpace* space, const char* qualified_type_name, void
     }
     if (prop->setter_has_hidden_context != 0u || prop->setter_symbol_key == NULL) {
         ykrt_space_format_error(space, "cannot write property '%s.%s' directly from host because its setter requires a compiler plugin hidden context parameter", qualified_type_name, prop_name);
+        return YK_ERR_INVALID_ARG;
+    }
+    if (ykrt_admit_value_sig(space, prop_name, prop->type_sig, strlen(prop->type_sig), YKRT_FLOW_HOST_TO_SCRIPT) != YK_OK) {
         return YK_ERR_INVALID_ARG;
     }
 
@@ -3716,6 +3745,9 @@ YkStatus yk_space_call_method(YkSpace* space, const char* qualified_type_name, v
         return YK_ERR_INVALID_ARG;
     }
 
+    if (ykrt_admit_func_sig(space, method_name, param_count, param_types, expected_ret_type, 1) != YK_OK) {
+        return YK_ERR_INVALID_ARG;
+    }
     int recv_is_ptr = (contract->kind == (uint8_t)YK_HOST_TYPE_CLASS || matched->is_mutating != 0u);
     size_t recv_sz = recv_is_ptr ? sizeof(void*) : (size_t)(contract->size > 0u ? contract->size : 1u);
     size_t dst_off = recv_sz;
@@ -4478,8 +4510,7 @@ void ykrt_space_upgrade_array_descs(YkSpace* space) {
         while (cur != NULL) {
             const YkTypeDesc* cur_td = ykrt_obj_type_desc(cur);
             if (cur_td == &entry->desc) {
-                uintptr_t mark = cur->desc_and_mark & YKRT_GC_MARK_MASK;
-                cur->desc_and_mark = (((uintptr_t)full_td) & YKRT_GC_DESC_MASK) | mark;
+                ykrt_obj_set_desc(cur, full_td);
             }
             cur = cur->gc_next;
         }
@@ -5620,6 +5651,12 @@ YkStatus yk_closure_from_host(YkSpace* space, const YkHostFuncSig* sig, YkHostCl
             ykrt_space_format_error(space, "empty parameter #%u type signature in yk_closure_from_host", (unsigned)pi);
             return YK_ERR_INVALID_ARG;
         }
+    }
+    /* 宿主闭包由脚本调用：参数脚本流向宿主，返回值宿主流向脚本 */
+    if (ykrt_admit_func_sig(space, "yk_closure_from_host", sig->param_count, sig->param_types, sig->return_type, 0) != YK_OK) {
+        return YK_ERR_INVALID_ARG;
+    }
+    for (uint32_t pi = 0u; pi < sig->param_count; ++pi) {
         YkSigAbiLayout playout;
         if (!ykrt_resolve_sig_abi_layout(space, NULL, 0u, NULL, sig->param_types[pi], strlen(sig->param_types[pi]), 0u, &playout)) {
             ykrt_space_format_error(space, "cannot resolve parameter #%u type '%s' in yk_closure_from_host", (unsigned)pi, sig->param_types[pi]);

@@ -1,0 +1,27 @@
+namespace retry
+
+@Native("audit.fail")
+val FAIL: Boolean
+@Native("audit.save")
+fun save(o: AnyRef)
+public interface Reader {
+    fun read(): Int
+}
+public class Probe : Reader {
+    public override fun read(): Int = code
+    public fun direct(): Int = code
+    public val current: Int
+        get() = code
+}
+var code: Int = 42
+val ready = setup()
+fun setup(): Int {
+    if (FAIL) {
+        save(Probe())
+        panic("first load")
+    }
+    return code
+}
+public fun viaInterface(obj: AnyRef): Int = (obj as Reader).read()
+public fun viaClass(obj: AnyRef): Int = (obj as Probe).read()
+public fun fresh(): Int = Probe().direct()

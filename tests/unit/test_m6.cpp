@@ -43,9 +43,9 @@ namespace {
 
 namespace fs = std::filesystem;
 
-static_assert(YK_RUNTIME_ABI_VERSION == 21u, "Batch 7 object-scoped NativeHandle and member routing ABI requires YK_RUNTIME_ABI_VERSION == 21");
-static_assert(YK_BYTECODE_MAJOR_VERSION == 2u, "Batch 1 bytecode major version must be 2");
-static_assert(YK_YKB_FORMAT_MAJOR == 2u && YK_YKB_FORMAT_MINOR == 1u, "Batch 7 member routing requires .ykb format 2.1");
+static_assert(YK_RUNTIME_ABI_VERSION == 22u, "Batch 7 continuation execution eligibility, construction state and representation ABI requires YK_RUNTIME_ABI_VERSION == 22");
+static_assert(YK_BYTECODE_MAJOR_VERSION == 3u, "Batch 7 continuation bytecode major version must be 3");
+static_assert(YK_YKB_FORMAT_MAJOR == 3u && YK_YKB_FORMAT_MINOR == 0u, "Batch 7 continuation object guards and type representations require .ykb format 3.0");
 static_assert(sizeof(YkTypeWitness) == 24u, "YkTypeWitness must remain 24 bytes");
 
 YkStatus m6Call0(YkSpace* sp, const char* mod, const char* fn, const char* retSig, void* ret) {
@@ -991,10 +991,10 @@ YK_TEST(m6_2a_legacy_version_and_std_internal_native_rejection) {
         const uint8_t* ptr = yk_compile_output_bytes(res.get(), &sz);
         std::vector<uint8_t> legacyYkb(ptr, ptr + sz);
         YK_ASSERT_TRUE(legacyYkb.size() > 8u);
-        // 校验当前产物头版本号为 2.1（第七批成员路由标记），再篡改为旧 0.17
-        YK_ASSERT_EQ(legacyYkb[4], 2u);
+        // 校验当前产物头版本号为 3.0（第七批续修：对象守卫、构造边界与类型表示），再篡改为旧 0.17
+        YK_ASSERT_EQ(legacyYkb[4], 3u);
         YK_ASSERT_EQ(legacyYkb[5], 0u);
-        YK_ASSERT_EQ(legacyYkb[6], 1u);
+        YK_ASSERT_EQ(legacyYkb[6], 0u);
         YK_ASSERT_EQ(legacyYkb[7], 0u);
         legacyYkb[4] = 0u;
         legacyYkb[5] = 0u;
@@ -2201,11 +2201,13 @@ std::vector<uint8_t> buildM64SyntheticYkb(const M64SyntheticSpec& sp) {
     }
     w.u32(0u); // test_entries
 
-    // .ykb 2.0 迁移身份元数据段
+    // 迁移身份元数据段（.ykb 3.0 起每个类型另带声明模块与空间内表示哈希）
     for (uint32_t ti = 0u; ti < 9u; ++ti) {
         w.u8(0u);
         w.str("");
         w.str("");
+        w.u64(0ULL);
+        w.str("wire_probe");
         w.u64(0ULL);
     }
     for (uint32_t gi = 0u; gi < gCount; ++gi) {
@@ -2304,7 +2306,7 @@ public fun main(): Int {
                      (bytes.size() >= 4u && bytes[0] == 0x0Du && bytes[1] == 0x00u && bytes[2] == 0x07u && bytes[3] == 0x21u) ? YK_ERR_BAD_BYTECODE : YK_ERR_BAD_MODULE);
     };
 
-    // 1. 版本号规则（B8-11 / .ykb 2.0）：错误魔数、历史主版本（0.17、1.3、1.4）、未来主版本（3.0）及高于当前 2.1 的次版本（2.99）均必须在头部即刻拒绝并提示重编
+    // 1. 版本号规则（B8-11 / .ykb 3.0）：错误魔数、历史主版本（0.17、1.3、1.4、2.0、2.1）、未来主版本（4.0）及高于当前 3.0 的次版本（3.99）均必须在头部即刻拒绝并提示重编
     {
         auto badMagic = richYkb;
         badMagic[0] = 0xAAu;
@@ -2331,19 +2333,33 @@ public fun main(): Int {
         ver14[7] = 0u;
         expectBadBytecode(ver14, "1.4");
 
-        auto ver30 = richYkb;
-        ver30[4] = 3u;
-        ver30[5] = 0u;
-        ver30[6] = 0u;
-        ver30[7] = 0u;
-        expectBadBytecode(ver30, "3.0");
+        auto ver20 = richYkb;
+        ver20[4] = 2u;
+        ver20[5] = 0u;
+        ver20[6] = 0u;
+        ver20[7] = 0u;
+        expectBadBytecode(ver20, "2.0");
 
-        auto ver299 = richYkb;
-        ver299[4] = 2u;
-        ver299[5] = 0u;
-        ver299[6] = 99u;
-        ver299[7] = 0u;
-        expectBadBytecode(ver299, "2.99");
+        auto ver21 = richYkb;
+        ver21[4] = 2u;
+        ver21[5] = 0u;
+        ver21[6] = 1u;
+        ver21[7] = 0u;
+        expectBadBytecode(ver21, "2.1");
+
+        auto ver40 = richYkb;
+        ver40[4] = 4u;
+        ver40[5] = 0u;
+        ver40[6] = 0u;
+        ver40[7] = 0u;
+        expectBadBytecode(ver40, "4.0");
+
+        auto ver399 = richYkb;
+        ver399[4] = 3u;
+        ver399[5] = 0u;
+        ver399[6] = 99u;
+        ver399[7] = 0u;
+        expectBadBytecode(ver399, "3.99");
     }
 
     // 2. 任意每 16 字节边界以及头尾逐字节截断：零崩溃、零泄漏、全部返回 YK_ERR_BAD_BYTECODE
@@ -2505,7 +2521,14 @@ public fun main(): Int {
 
     // 未知操作码 0xFF 与越界操作码
     expectInsnsRejected({yk_encode_insn_abc(0xFFu, 0u, 0u, 0u, 0u), yk_encode_insn_abc(YK_OP_RET, 0u, 0u, 0u, 0u)}, "unknown opcode");
-    expectInsnsRejected({yk_encode_insn_abc(static_cast<uint8_t>(YK_OP_GLOBAL_IS_READY + 1u), 0u, 0u, 0u, 0u), yk_encode_insn_abc(YK_OP_RET, 0u, 0u, 0u, 0u)}, "unknown opcode");
+    expectInsnsRejected({yk_encode_insn_abc(static_cast<uint8_t>(YK_OP_CTOR_LEAVE + 1u), 0u, 0u, 0u, 0u), yk_encode_insn_abc(YK_OP_RET, 0u, 0u, 0u, 0u)}, "unknown opcode");
+
+    // 对象守卫与构造边界指令（.ykb 3.0）：寄存器须为引用 / 类对象，守卫种类与诊断标签常量须合法
+    expectInsnsRejected({yk_encode_insn_aimm(YK_OP_OBJ_GUARD, YK_OBJ_GUARD_MEMBER, 0u, YK_OBJ_GUARD_NO_LABEL), yk_encode_insn_abc(YK_OP_RET, 0u, 0u, 0u, 0u)}, "obj_guard");
+    expectInsnsRejected({yk_encode_insn_aimm(YK_OP_OBJ_GUARD, 3u, 4u, YK_OBJ_GUARD_NO_LABEL), yk_encode_insn_abc(YK_OP_RET, 0u, 0u, 0u, 0u)}, "obj_guard");
+    expectInsnsRejected({yk_encode_insn_aimm(YK_OP_OBJ_GUARD, YK_OBJ_GUARD_MEMBER, 4u, 0u), yk_encode_insn_abc(YK_OP_RET, 0u, 0u, 0u, 0u)}, "obj_guard");
+    expectInsnsRejected({yk_encode_insn_aimm(YK_OP_OBJ_GUARD, YK_OBJ_GUARD_FIELD, 4u, 99u), yk_encode_insn_abc(YK_OP_RET, 0u, 0u, 0u, 0u)}, "obj_guard");
+    expectInsnsRejected({yk_encode_insn_abc(YK_OP_CTOR_ENTER, 0u, 2u, 0u, 0u), yk_encode_insn_abc(YK_OP_RET, 0u, 0u, 0u, 0u)}, "ctor_enter");
 
     // 寄存器 a / b / c >= reg_count
     expectInsnsRejected({yk_encode_insn_aimm(YK_OP_CONST_POOL, 0u, 8u, 0u), yk_encode_insn_abc(YK_OP_RET, 0u, 0u, 0u, 0u)}, "constant pool");
@@ -4272,7 +4295,7 @@ YK_TEST(m6_batch1_r12_legacy_ykb_v1_4_and_ykn_abi16_rejection) {
         YK_ASSERT_TRUE(mod == nullptr);
         std::string err(errBuf);
         YK_ASSERT_CONTAINS(err, "1.4");
-        YK_ASSERT_CONTAINS(err, "2.1");
+        YK_ASSERT_CONTAINS(err, "3.0");
         YK_ASSERT_CONTAINS(err, "rebuild");
     }
 
@@ -4287,7 +4310,7 @@ YK_TEST(m6_batch1_r12_legacy_ykb_v1_4_and_ykn_abi16_rejection) {
         YK_ASSERT_EQ(st, YK_ERR_BAD_BYTECODE);
         std::string err(yk_space_last_error(sp.get()));
         YK_ASSERT_CONTAINS(err, "1.4");
-        YK_ASSERT_CONTAINS(err, "2.1");
+        YK_ASSERT_CONTAINS(err, "3.0");
         YK_ASSERT_CONTAINS(err, "rebuild");
         int32_t dummy = 0;
         YK_ASSERT_EQ(yk_space_call(sp.get(), "legacypkg", "answer", &i32VoidSig, nullptr, &dummy), YK_ERR_NOT_FOUND);
@@ -4312,8 +4335,8 @@ YK_TEST(m6_batch1_r12_legacy_ykb_v1_4_and_ykn_abi16_rejection) {
             size_t sz = 0;
             const uint8_t* ptr = yk_compile_output_bytes(res.get(), &sz);
             YK_ASSERT_TRUE(ptr != nullptr && sz > 8u);
-            YK_ASSERT_EQ(ptr[4], 2u);
-            YK_ASSERT_EQ(ptr[6], 1u);
+            YK_ASSERT_EQ(ptr[4], 3u);
+            YK_ASSERT_EQ(ptr[6], 0u);
             return std::vector<uint8_t>(ptr, ptr + sz);
         };
 
@@ -4343,7 +4366,7 @@ YK_TEST(m6_batch1_r12_legacy_ykb_v1_4_and_ykn_abi16_rejection) {
         YK_ASSERT_EQ(yk_space_hot_replace_module(sp.get(), legacyYkbBytes.data(), legacyYkbBytes.size()), YK_ERR_BAD_BYTECODE);
         std::string err(yk_space_last_error(sp.get()));
         YK_ASSERT_CONTAINS(err, "1.4");
-        YK_ASSERT_CONTAINS(err, "2.1");
+        YK_ASSERT_CONTAINS(err, "3.0");
         YK_ASSERT_CONTAINS(err, "rebuild");
 
         // 被拒绝的旧版热替换绝不污染已加载的 .ykb 2.0 实例

@@ -4471,7 +4471,7 @@ std::unique_ptr<HirExpr> TypeChecker::resolveGenericMethodRefExpr(const AstExpr&
     }
 
     uint32_t envNum = m_nextLambdaId++;
-    TypeId envClsId = m_types.reserveClass("$Env_fref_" + std::to_string(envNum), "__Env_fref_" + std::to_string(envNum), false, false, false, false, true);
+    TypeId envClsId = m_types.reserveClosureEnv("$Env_fref_" + std::to_string(envNum), "__Env_fref_" + std::to_string(envNum));
     m_types.finalizeClassLayout(envClsId, {StructFieldInfo{"__recv", recvType, 0u, 0u, true, false}});
     m_types.refreshCompositeLayouts();
     std::vector<std::unique_ptr<HirExpr>> envInits;
@@ -5128,6 +5128,7 @@ TypeId TypeChecker::ensureBoxedClass(TypeId valueType, const SourceLoc& loc) {
     allocStmt->isVal = true;
     allocStmt->varType = clsId;
     allocStmt->varName = "$self";
+    allocStmt->isCtorSelf = true;
     auto allocExpr = std::make_unique<HirExpr>();
     allocExpr->kind = HirExpr::Kind::ClassAlloc;
     allocExpr->loc = loc;
@@ -5528,7 +5529,7 @@ void TypeChecker::materializeTypeWitnesses(HirModule& mod) {
                         node.closureCaptureExprs.push_back(makeWitnessRead(curEnv.at(wk), node.loc));
                         innerEnv[wk] = WitnessAccess{WitnessAccess::Kind::EnvField, fidx, INVALID_TYPE_ID};
                     }
-                    TypeId newEnv = mod.types.reserveClass(envName, envName, false, false, false, false, true);
+                    TypeId newEnv = mod.types.reserveClosureEnv(envName, envName);
                     mod.types.finalizeClassLayout(newEnv, std::move(fields));
                     mod.types.refreshCompositeLayouts();
                     cfn.params.at(0).type = newEnv;

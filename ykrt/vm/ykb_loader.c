@@ -284,6 +284,22 @@ static int validate_function(const YkVmFunction* fn, const YkVmModule* mod, char
         case YK_OP_NOP:
         case YK_OP_RET_VOID:
         case YK_OP_PANIC_NULL_ASSERT:
+        case YK_OP_CTOR_LEAVE:
+            break;
+        case YK_OP_OBJ_GUARD: {
+            YkTypeKind gk = (a < fn->reg_count) ? mod->types[fn->local_type_indices[a]].desc.kind : YK_TYPE_UNIT;
+            if (a >= fn->reg_count || (gk != YK_TYPE_CLASS && gk != YK_TYPE_INTERFACE && gk != YK_TYPE_ANYREF) || (subop != (uint8_t)YK_OBJ_GUARD_MEMBER && subop != (uint8_t)YK_OBJ_GUARD_FIELD) ||
+                (u32 != YK_OBJ_GUARD_NO_LABEL && (u32 >= mod->const_count || mod->consts[u32].kind != 2u))) {
+                snprintf(err, err_cap, "invalid bytecode: obj_guard operand out of range");
+                return 0;
+            }
+            break;
+        }
+        case YK_OP_CTOR_ENTER:
+            if (a >= fn->reg_count || mod->types[fn->local_type_indices[a]].desc.kind != YK_TYPE_CLASS) {
+                snprintf(err, err_cap, "invalid bytecode: ctor_enter register invalid");
+                return 0;
+            }
             break;
         case YK_OP_CONST_IMM32:
         case YK_OP_BOUNDS_CHECK:
@@ -1513,7 +1529,8 @@ YkVmModule* ykvm_load_module(const uint8_t* data, size_t size, char* err_buf, si
                     ykvm_free_module(mod);
                     return NULL;
                 }
-            } else if (mod->consts[ci].kind == 1) {
+            } else if (mod->consts[ci].kind == 1 || mod->consts[ci].kind == 2) {
+                /* 1 = 字符串常量（装载时物化为堆字符串），2 = 诊断标签（只供运行时错误信息使用，不物化） */
                 uint32_t slen = 0;
                 if (!read_u32(&r, &slen)) {
                     snprintf(err_buf, err_cap, "invalid bytecode: truncated string constant length");
@@ -2365,10 +2382,33 @@ YkVmModule* ykvm_load_module(const uint8_t* data, size_t size, char* err_buf, si
     /* 热替换稳定迁移身份与结构布局指纹尾段（.ykb 2.0 强制要求） */
     for (uint32_t ti = 0u; ti < mod->type_count; ++ti) {
         YkVmTypeEntry* te = &mod->types[ti];
-        if (!read_u8(&r, &te->mig_kind) || te->mig_kind > (uint8_t)YK_YKB_TMIG_LOCAL_NOMINAL || !read_str(&r, &te->mig_primary_key, NULL) || !read_str(&r, &te->mig_fallback_key, NULL) || !read_u64(&r, &te->mig_layout_hash)) {
+        if (!read_u8(&r, &te->mig_kind) || te->mig_kind > (uint8_t)YK_YKB_TMIG_LOCAL_NOMINAL || !read_str(&r, &te->mig_primary_key, NULL) || !read_str(&r, &te->mig_fallback_key, NULL) || !read_u64(&r, &te->mig_layout_hash) ||
+            !read_str(&r, &te->decl_module, NULL) || te->decl_module[0] == '\0' || !read_u64(&r, &te->rep_hash)) {
             snprintf(err_buf, err_cap, "invalid bytecode: malformed type migration metadata");
             ykvm_free_module(mod);
             return NULL;
+        }
+        te->desc.decl_module = te->decl_module;
+        if (te->rep_hash != 0u) {
+            ++mod->type_rep_count;
+        }
+    }
+    if (mod->type_rep_count > 0u) {
+        mod->type_reps = (YkTypeRepDesc*)calloc(mod->type_rep_count, sizeof(YkTypeRepDesc));
+        if (mod->type_reps == NULL) {
+            snprintf(err_buf, err_cap, "out of memory");
+            ykvm_free_module(mod);
+            return NULL;
+        }
+        uint32_t ri = 0u;
+        for (uint32_t ti = 0u; ti < mod->type_count; ++ti) {
+            const YkVmTypeEntry* rte = &mod->types[ti];
+            if (rte->rep_hash != 0u) {
+                mod->type_reps[ri].type_id = rte->desc.type_id;
+                mod->type_reps[ri].rep_hash = rte->rep_hash;
+                mod->type_reps[ri].name = (rte->mig_fallback_key != NULL && rte->mig_fallback_key[0] != '\0') ? rte->mig_fallback_key : rte->mig_primary_key;
+                ++ri;
+            }
         }
     }
     for (uint32_t gi = 0u; gi < mod->global_count; ++gi) {
@@ -2398,17 +2438,11 @@ YkVmModule* ykvm_load_module(const uint8_t* data, size_t size, char* err_buf, si
             ykvm_free_module(mod);
             return NULL;
         }
-        /* 2.1 起最高位标记按接收者路由的类成员：只能出现在普通函数上且至少有接收者参数 */
-        fn->recv_routed = (mod->format_minor >= 1u && (kind_byte & YK_YKB_FN_RECV_ROUTED) != 0u) ? 1u : 0u;
-        fn->mig_closure_kind = (uint8_t)(mod->format_minor >= 1u ? (kind_byte & YK_YKB_FN_KIND_MASK) : kind_byte);
-        if (fn->mig_closure_kind > (uint8_t)YK_YKB_FN_LOCAL ||
-            (fn->recv_routed && (fn->mig_closure_kind != (uint8_t)YK_YKB_FN_NORMAL || fn->param_count == 0u || fn->mig_primary_key[0] == '\0' || mod->types[fn->local_type_indices[0]].desc.kind != YK_TYPE_CLASS))) {
+        fn->mig_closure_kind = kind_byte;
+        if (fn->mig_closure_kind > (uint8_t)YK_YKB_FN_LOCAL) {
             snprintf(err_buf, err_cap, "invalid bytecode: malformed function migration metadata");
             ykvm_free_module(mod);
             return NULL;
-        }
-        if (fn->recv_routed) {
-            fn->mig_key_hash = ykb_member_key_hash(fn->mig_primary_key, strlen(fn->mig_primary_key));
         }
         if (fn->mig_closure_env_type_idx != UINT32_MAX &&
             (fn->mig_closure_env_type_idx >= mod->type_count || mod->types[fn->mig_closure_env_type_idx].desc.kind != YK_TYPE_CLASS || mod->types[fn->mig_closure_env_type_idx].desc.heap_size < sizeof(YkObjHeader))) {
@@ -2507,8 +2541,10 @@ void ykvm_free_module(YkVmModule* mod) {
             free(mod->types[i].enum_variants);
             free(mod->types[i].mig_primary_key);
             free(mod->types[i].mig_fallback_key);
+            free(mod->types[i].decl_module);
         }
         free(mod->types);
+        free(mod->type_reps);
     }
     if (mod->singletons != NULL) {
         for (uint32_t i = 0; i < mod->singleton_count; ++i) {

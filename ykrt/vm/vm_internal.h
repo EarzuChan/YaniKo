@@ -70,7 +70,6 @@ struct YkVmLoadedModule {
     YkSingletonSlot* singletons;
     YkVmTrampolineTarget* closure_targets;
     uint8_t initializing;
-    uint8_t failed;
     uint8_t retired_hot_swap;
     uint8_t forwarded;
     YkVmForward* global_fwd;
