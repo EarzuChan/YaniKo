@@ -7,6 +7,9 @@ _Static_assert(offsetof(YkModuleDesc, magic) == 0u, "YkModuleDesc::magic must be
 _Static_assert(offsetof(YkRuntimeApi, abi_version) == 0u, "YkRuntimeApi::abi_version must be the first field");
 _Static_assert(sizeof(YkFrame) == 48u, "YkFrame carries the executing instance id inside existing padding");
 _Static_assert(sizeof(YkAotImportSlot) == 16u, "YkAotImportSlot is { fn, call_inst_id }");
+_Static_assert((YK_OBJ_FLAG_CTOR_FAILED | YK_OBJ_FLAG_SOURCE_FAILED) == 6u && (YK_OBJ_DESC_MASK & 7u) == 0u, "object state bits sit beside the GC mark below the 8-byte aligned descriptor");
+_Static_assert(offsetof(YkTypeDesc, decl_module) > offsetof(YkTypeDesc, aot_inst_id), "YkTypeDesc ends with the declaring module (ABI 22)");
+_Static_assert(offsetof(YkModuleDesc, type_reps) > offsetof(YkModuleDesc, type_descs), "YkModuleDesc ends with the representation table (ABI 22)");
 
 /* 验证 AOT/VM 支持头可在纯 C11 严格模式下独立编译 */
 int yk_c_aot_header_smoke(void) {
@@ -26,6 +29,10 @@ int yk_c_aot_header_smoke(void) {
     YkHostExportFuncDesc host_fn_desc = {"mod.fn", "fn", 1u, 0u, 0u, 0u, 0, "Unit", "fn#v2#_", 1ULL};
     YkTestEntryDesc test_entry_desc = {"ykTestEntry0", 0};
     YkClosure clo_sample = {{0, 0}, 0u, 0u, 0, 0, 0, "Fn()->Unit", YK_CLOSURE_ORIGIN_AOT, 1u};
+    YkTypeRepDesc rep_sample = {1ULL, 2ULL, "mod.Type"};
+    void (*ctor_enter_fn)(YkSpace*, void*) = yk_ctor_enter;
+    void (*ctor_leave_fn)(YkSpace*) = yk_ctor_leave;
+    void (*guard_failed_fn)(YkSpace*, const void*, const char*) = yk_obj_guard_failed;
     (void)frame;
     (void)import_slot;
     (void)init_fn;
@@ -40,5 +47,9 @@ int yk_c_aot_header_smoke(void) {
     (void)host_fn_desc;
     (void)test_entry_desc;
     (void)clo_sample;
+    (void)rep_sample;
+    (void)ctor_enter_fn;
+    (void)ctor_leave_fn;
+    (void)guard_failed_fn;
     return 0;
 }

@@ -234,6 +234,7 @@ static YkVmLoadedModule* vm_alloc_loaded_module_shell(YkVmModule* mod, YkBoundNa
         return NULL;
     }
     lm->module = mod;
+    lm->ver.module_name = mod->name;
     lm->natives = natives;
     lm->externals = externals;
 
@@ -599,7 +600,7 @@ static void vm_txn_swap_unpatched_imports(YkVmHotSwapBatchCtx* batch) {
     YkVmSpaceState* st = batch->st;
     for (uint32_t m = 0u; m < st->module_count; ++m) {
         YkVmLoadedModule* ulm = st->modules[m];
-        if (batch->slot_is_patched[m] != 0u || ulm == NULL || ulm->failed != 0u || ulm->module == NULL) {
+        if (batch->slot_is_patched[m] != 0u || ulm == NULL || ulm->ver.failed != 0u || ulm->module == NULL) {
             continue;
         }
         YkVmBoundImport* tmp = ulm->imports;
@@ -690,6 +691,18 @@ static void vm_txn_rollback(YkSpace* space, YkVmHotSwapBatchCtx* batch, YkHotSwa
     ykrt_space_end_candidate_migrations(space, txn->heap_undo, 1);
     ykrt_space_end_candidate_aot_vm_imports(space, txn->aot_snap, 1);
     vm_txn_set_slots(batch, txn, 0);
+    /* 候选初始化期间新建的、本批模块中声明的类的实例按失败来源处理（LANG §10）；存量对象的分派已随撤销日志恢复 */
+    {
+        const char* names[64];
+        size_t n = 0u;
+        for (size_t p = 0u; p < batch->count; ++p) {
+            names[n++] = batch->items[p].new_mod->name;
+            if (n == 64u || p + 1u == batch->count) {
+                ykrt_mark_txn_born_failed(space, names, n);
+                n = 0u;
+            }
+        }
+    }
     for (size_t p = 0u; p < batch->count; ++p) {
         YkVmLoadedModule* failed_new = batch->items[p].new_lm;
         batch->items[p].new_lm = NULL;
@@ -716,7 +729,7 @@ static void vm_txn_commit(YkSpace* space, YkVmHotSwapBatchCtx* batch, YkHotSwapT
         YkVmLoadedModule* old_lm = item->old_lm;
 
         old_lm->initializing = 0u;
-        old_lm->failed = 0u;
+        old_lm->ver.failed = 0u;
         old_lm->retired_hot_swap = 1u;
         old_lm->ver.retired = 1u;
         item->global_fwd = NULL;
@@ -806,7 +819,7 @@ YkStatus ykvm_hot_replace_modules(YkSpace* space, void* vm_state, const YkByteco
         uint32_t found_slot = UINT32_MAX;
         if (st != NULL) {
             for (uint32_t mi = 0u; mi < st->module_count; ++mi) {
-                if (st->modules[mi] != NULL && st->modules[mi]->failed == 0u && st->modules[mi]->module != NULL && strcmp(st->modules[mi]->module->name, mod->name) == 0) {
+                if (st->modules[mi] != NULL && st->modules[mi]->ver.failed == 0u && st->modules[mi]->module != NULL && strcmp(st->modules[mi]->module->name, mod->name) == 0) {
                     old_lm = st->modules[mi];
                     found_slot = mi;
                     break;
@@ -955,8 +968,10 @@ YkStatus ykvm_hot_replace_modules(YkSpace* space, void* vm_state, const YkByteco
             if (live) {
                 ykvm_compat_format_live_reason(old_mod, new_mod, chk, reason, sizeof(reason));
                 ykrt_space_set_error(space, reason);
+                /* 释放批次会一并释放判定计划，先取出结论 */
+                YkStatus live_st = (chk->kind == (uint8_t)YK_VM_COMPAT_LIVE_SPLIT_DESC) ? YK_ERR_BAD_MODULE : YK_ERR_DENIED;
                 vm_hs_free_batch_precommit(space, &batch);
-                return (chk->kind == (uint8_t)YK_VM_COMPAT_LIVE_SPLIT_DESC) ? YK_ERR_BAD_MODULE : YK_ERR_DENIED;
+                return live_st;
             }
         }
         for (uint32_t ti = 0u; ti < item->plan.td_pair_count; ++ti) {
@@ -990,7 +1005,7 @@ YkStatus ykvm_hot_replace_modules(YkSpace* space, void* vm_state, const YkByteco
             continue;
         }
         YkVmLoadedModule* ulm = st->modules[m];
-        if (ulm == NULL || ulm->failed != 0u || ulm->module == NULL) {
+        if (ulm == NULL || ulm->ver.failed != 0u || ulm->module == NULL) {
             continue;
         }
         YkStatus ust = vm_verify_and_build_vm_imports(space, ulm->module, 0, &overlay, transitions, transition_count, &batch.unpatched_imports[m]);
@@ -1018,8 +1033,19 @@ YkStatus ykvm_hot_replace_modules(YkSpace* space, void* vm_state, const YkByteco
         return YK_ERR_OOM;
     }
 
+    /* D11：整批暂存本批引入的类型表示，与空间已确定的表示核对（含候选新增类型），进入候选初始化前才确定 */
+    for (size_t p = 0u; p < patch_count; ++p) {
+        YkStatus rst = ykrt_type_rep_stage(space, batch.items[p].new_mod->name, batch.items[p].new_mod->type_reps, batch.items[p].new_mod->type_rep_count);
+        if (rst != YK_OK) {
+            ykrt_type_rep_discard_staged(space);
+            vm_hs_free_batch_precommit(space, &batch);
+            return rst;
+        }
+    }
+
     YkVmLoadedModule** saved_old_lms = (YkVmLoadedModule**)calloc(patch_count, sizeof(YkVmLoadedModule*));
     if (saved_old_lms == NULL) {
+        ykrt_type_rep_discard_staged(space);
         vm_hs_free_batch_precommit(space, &batch);
         ykrt_space_set_error(space, "out of memory allocating rollback snapshot");
         return YK_ERR_OOM;
@@ -1074,10 +1100,12 @@ YkStatus ykvm_hot_replace_modules(YkSpace* space, void* vm_state, const YkByteco
     txn.saved_old_lms = saved_old_lms;
     YkStatus view_st = vm_txn_begin_candidate_view(space, &batch, &overlay, &txn);
     if (view_st != YK_OK) {
+        ykrt_type_rep_discard_staged(space);
         free(saved_old_lms);
         vm_hs_free_batch_precommit(space, &batch);
         return view_st;
     }
+    ykrt_type_rep_commit_staged(space);
     YkStatus stage_st = ykrt_space_run_protected_hot_swap_init(space, vm_hot_swap_run_init_stages_cb, &batch);
     if (stage_st != YK_OK) {
         vm_txn_rollback(space, &batch, &txn);

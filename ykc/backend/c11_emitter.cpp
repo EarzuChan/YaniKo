@@ -1,12 +1,10 @@
 #include "backend/c11_emitter.hpp"
 #include "backend/mangler.hpp"
-#include "vm/ykb_format.h"
 
 #include <cstdio>
 #include <cstring>
 #include <iomanip>
 #include <limits>
-#include <map>
 #include <sstream>
 #include <unordered_map>
 #include <unordered_set>
@@ -734,11 +732,23 @@ C11EmitOutput emitC11(const LirModule& mod) {
         }
     }
 
+    // 统一参数帧按自然对齐紧密排列，末尾不含结构体尾部填充：入口包装只读到最后一个参数的末尾
+    auto argFrameReadSize = [](const std::string& structTag, size_t lastIndex) -> std::string {
+        std::string last = "p_" + std::to_string(lastIndex);
+        return "offsetof(" + structTag + ", " + last + ") + sizeof(((" + structTag + "*)0)->" + last + ")";
+    };
+
     // 模块类型描述符表：每个静态描述符记录自身序号，运行时据此为每个装载实例克隆副本
     std::vector<std::string> tdTableSyms;
-    auto tdIndexTail = [&](const std::string& sym, const std::string& memberTail = ", 0u, NULL") -> std::string {
+    // 描述符尾部：模块内序号、实例号占位与声明模块（失败来源按声明归属判定）
+    auto tdIndexTail = [&](const std::string& sym, TypeId declTid = INVALID_TYPE_ID) -> std::string {
         tdTableSyms.push_back(sym);
-        return ", " + std::to_string(tdTableSyms.size() - 1u) + "u, 0u" + memberTail;
+        std::string decl = "NULL";
+        if (declTid != INVALID_TYPE_ID && declTid < mod.typeMigrationMetas.size()) {
+            const std::string& dm = mod.typeMigrationMetas[declTid].declModule;
+            decl = "\"" + escapeCString(dm.empty() ? mod.moduleName : dm) + "\"";
+        }
+        return ", " + std::to_string(tdTableSyms.size() - 1u) + "u, 0u, " + decl;
     };
 
     auto tdRefExpr = [&](TypeId tid) -> std::string {
@@ -830,7 +840,7 @@ C11EmitOutput emitC11(const LirModule& mod) {
             << "\"" << escapeCString(ti.name) << "\", " << rtKind << ", " << ti.size << "u, " << ti.align << "u, " << ti.refOffsets.size() << "u, " << (!ti.refOffsets.empty() ? ("ykc_val_refs_" + std::to_string(tid)) : "NULL") << ", "
             << "0u, 0u, 0u, NULL, NULL, 0u, NULL, NULL, " << ti.subFields.size() << "u, " << (!ti.subFields.empty() ? ("ykc_val_subs_" + std::to_string(tid)) : "NULL") << ", " << ti.nullableHasOffset << "u, " << ti.elemStride << "u, "
             << ti.arrayLen << "u, " << elemTdExpr << ", " << (ti.kind == TypeKind::Enum && ti.isPayloadEnum ? ti.enumVariants.size() : 0u) << "u, "
-            << (ti.kind == TypeKind::Enum && ti.isPayloadEnum && !ti.enumVariants.empty() ? ("ykc_ev_tbl_" + std::to_string(tid)) : "NULL") << ", 0ULL" << tdIndexTail("ykc_td_" + std::to_string(tid)) << " };\n\n";
+            << (ti.kind == TypeKind::Enum && ti.isPayloadEnum && !ti.enumVariants.empty() ? ("ykc_ev_tbl_" + std::to_string(tid)) : "NULL") << ", 0ULL" << tdIndexTail("ykc_td_" + std::to_string(tid), tid) << " };\n\n";
     }
 
     // 输出 RawArray 类型描述符（含元素 stride、对齐与精确 GC 扫描 elem_desc）
@@ -871,38 +881,8 @@ C11EmitOutput emitC11(const LirModule& mod) {
             }
         }
     }
-    // 类成员路由（S01）：按所属类收集成员；成员表以统一参数帧包装为入口，供其他实例或 VM 版本经接收者转入
-    std::map<TypeId, std::vector<uint32_t>> routedMembersByClass;
-    std::vector<bool> isRoutedMember(mod.functions.size(), false);
-    for (size_t fi = 0; fi < mod.functions.size(); ++fi) {
-        const auto& rf = mod.functions[fi];
-        if (!rf.receiverRouted || rf.isImported || rf.isNative || rf.isExternal || rf.paramTypes.empty() || rf.migPrimaryKey.empty()) {
-            continue;
-        }
-        routedMembersByClass[mod.types.canonicalOf(rf.paramTypes[0])].push_back(static_cast<uint32_t>(fi));
-        isRoutedMember[fi] = true;
-        markVWrapFunc(static_cast<uint32_t>(fi));
-    }
     for (uint32_t fid : vwrapFuncOrder) {
         out << "static void ykc_vwrap_fn_" << fid << "(YkSpace* ykc_sp, uint32_t yk_inst, void* ykc_args, void* ykc_ret);\n";
-    }
-    auto memberKeyHash = [&](const LirFunction& rf) -> uint64_t { return ykb_member_key_hash(rf.migPrimaryKey.data(), rf.migPrimaryKey.size()); };
-    for (const auto& [ownerTid, fids] : routedMembersByClass) {
-        for (uint32_t fid : fids) {
-            const auto& rf = mod.functions[fid];
-            out << "static const YkMemberKey ykc_mk_" << fid << " = { 0x" << std::hex << memberKeyHash(rf) << "ULL, 0x" << rf.migCallSigHash << std::dec << "ULL, \"" << escapeCString(rf.name) << "\" };\n";
-            out << "typedef struct {\n";
-            for (size_t pi = 0; pi < rf.paramTypes.size(); ++pi) {
-                out << "    " << cTypeName(mod.types, rf.paramTypes[pi]) << " p_" << pi << ";\n";
-            }
-            out << "} YkcMemArgs_" << fid << ";\n";
-        }
-        out << "static const YkMemberEntry ykc_members_" << ownerTid << "[] = {\n";
-        for (size_t mi = 0; mi < fids.size(); ++mi) {
-            const auto& rf = mod.functions[fids[mi]];
-            out << "    { 0x" << std::hex << memberKeyHash(rf) << "ULL, 0x" << rf.migCallSigHash << std::dec << "ULL, ykc_vwrap_fn_" << fids[mi] << " }" << (mi + 1 < fids.size() ? "," : "") << "\n";
-        }
-        out << "};\n";
     }
     if (!vwrapFuncOrder.empty()) {
         out << "\n";
@@ -1016,9 +996,7 @@ C11EmitOutput emitC11(const LirModule& mod) {
                 << "(uint32_t)sizeof(" << ctag << "), " << ti.heapAlign << "u, " << ti.interfaceTypeHashes.size() << "u, " << (!ti.interfaceTypeHashes.empty() ? ("ykc_cls_ifaces_" + std::to_string(tid)) : "NULL") << ", "
                 << (ti.hasBaseVTable ? ("ykc_cls_bvt_" + std::to_string(tid)) : "NULL") << ", " << ti.itable.size() << "u, " << (!ti.itable.empty() ? ("ykc_cls_itable_" + std::to_string(tid)) : "NULL") << ", "
                 << "NULL, " << ti.subFields.size() << "u, " << (!ti.subFields.empty() ? ("ykc_cls_subs_" + std::to_string(tid)) : "NULL") << ", "
-                << "0u, 0u, 0u, NULL, 0u, NULL, " << ti.equalityKey << "ULL"
-                << tdIndexTail("ykc_td_" + std::to_string(tid), routedMembersByClass.count(tid) != 0u ? (", " + std::to_string(routedMembersByClass[tid].size()) + "u, ykc_members_" + std::to_string(tid)) : std::string(", 0u, NULL"))
-                << " };\n\n";
+                << "0u, 0u, 0u, NULL, 0u, NULL, " << ti.equalityKey << "ULL" << tdIndexTail("ykc_td_" + std::to_string(tid), tid) << " };\n\n";
         }
     }
 
@@ -1305,32 +1283,6 @@ C11EmitOutput emitC11(const LirModule& mod) {
         for (size_t pi = 0; pi < fn.paramTypes.size(); ++pi) {
             out << "    (void)ykc_l" << pi << ";\n";
         }
-        // 成员入口按接收者所属实例执行（S01）：同映像的其他实例直接改用其实例号，其他映像或 VM 版本经成员表转入
-        if (isRoutedMember[fi]) {
-            out << "    if (ykc_l0 != NULL && yk_member_owner_inst(ykc_l0) != yk_inst) {\n";
-            out << "        uint32_t ykc_ri = yk_member_enter(ykc_sp, yk_inst, ykc_l0);\n";
-            out << "        if (ykc_ri == 0u) {\n";
-            out << "            YkcMemArgs_" << fi << " ykc_ma;\n";
-            for (size_t pi = 0; pi < fn.paramTypes.size(); ++pi) {
-                if (isCByPtrParam(mod.types, fn, pi)) {
-                    out << "            memcpy(&ykc_ma.p_" << pi << ", ykc_l" << pi << ", sizeof(ykc_ma.p_" << pi << "));\n";
-                } else {
-                    out << "            ykc_ma.p_" << pi << " = ykc_l" << pi << ";\n";
-                }
-            }
-            if (isVoidRet) {
-                out << "            yk_member_forward(ykc_sp, ykc_l0, &ykc_mk_" << fi << ", &ykc_ma, NULL);\n";
-                out << "            return;\n";
-            } else {
-                out << "            " << cTypeName(mod.types, fn.returnType) << " ykc_mr;\n";
-                out << "            memset(&ykc_mr, 0, sizeof(ykc_mr));\n";
-                out << "            yk_member_forward(ykc_sp, ykc_l0, &ykc_mk_" << fi << ", &ykc_ma, &ykc_mr);\n";
-                out << "            return ykc_mr;\n";
-            }
-            out << "        }\n";
-            out << "        yk_inst = ykc_ri;\n";
-            out << "    }\n";
-        }
 
         auto localPtrExpr = [&](uint32_t id) -> std::string {
             if (isPtrLocal(id)) {
@@ -1402,6 +1354,19 @@ C11EmitOutput emitC11(const LirModule& mod) {
                 break;
             }
         }
+        // 与 VM 读取同一组对象状态位：成员核验构造与来源，字段只核验构造
+        auto emitObjGuardC = [&](const LirInst& g, const std::string& obj, uint32_t line) {
+            bool member = g.immSubKind == 1u;
+            out << "    if ((((const YkObjHeader*)" << obj << ")->desc_and_mark & " << (member ? "(YK_OBJ_FLAG_CTOR_FAILED | YK_OBJ_FLAG_SOURCE_FAILED)" : "YK_OBJ_FLAG_CTOR_FAILED") << ") != 0u) {\n";
+            out << "        ykc_frame.line = " << static_cast<int32_t>(line) << ";\n";
+            out << "        yk_obj_guard_failed(ykc_sp, " << obj << ", " << ((member && !g.immStr.empty()) ? ("\"" + escapeCString(g.immStr) + "\"") : std::string("NULL")) << ");\n";
+            out << "    }\n";
+        };
+        // 成员入口先判执行资格再触及任何模块状态：入口守卫提到取模块全局区之前
+        bool entryGuardHoisted = !fn.blocks.empty() && !fn.blocks[0].insts.empty() && fn.blocks[0].insts[0].op == LirOp::ObjGuard && fn.blocks[0].insts[0].lhs < fn.paramTypes.size();
+        if (entryGuardHoisted) {
+            emitObjGuardC(fn.blocks[0].insts[0], "ykc_l" + std::to_string(fn.blocks[0].insts[0].lhs), fn.declLine > 0 ? fn.declLine : 1u);
+        }
         if (usesGlobals && !mod.globals.empty()) {
             out << "    YkGlobals_" << sanitizeIdent(mod.moduleName) << "* ykc_g = (YkGlobals_" << sanitizeIdent(mod.moduleName) << "*)yk_space_module_globals(ykc_sp, yk_inst);\n";
         }
@@ -1438,6 +1403,9 @@ C11EmitOutput emitC11(const LirModule& mod) {
             size_t instCounter = 0;
             for (const auto& inst : bb.insts) {
                 ++instCounter;
+                if (entryGuardHoisted && bb.id == fn.blocks[0].id && instCounter == 1u) {
+                    continue;
+                }
                 emitLineDirective(out, inst.loc.line, lineFile);
                 uint32_t useLine = (inst.loc.line > 0 ? inst.loc.line : (fn.declLine > 0 ? fn.declLine : 1u));
                 switch (inst.op) {
@@ -1512,6 +1480,16 @@ C11EmitOutput emitC11(const LirModule& mod) {
                     break;
                 case LirOp::GlobalIsReady:
                     out << "    ykc_l" << inst.dst << " = 0u;\n";
+                    break;
+                case LirOp::ObjGuard:
+                    emitObjGuardC(inst, localValExpr(inst.lhs), useLine);
+                    break;
+                case LirOp::CtorEnter:
+                    out << "    ykc_frame.line = " << static_cast<int32_t>(useLine) << ";\n";
+                    out << "    yk_ctor_enter(ykc_sp, " << localValExpr(inst.lhs) << ");\n";
+                    break;
+                case LirOp::CtorLeave:
+                    out << "    yk_ctor_leave(ykc_sp);\n";
                     break;
                 case LirOp::Neg:
                     if (mod.types.isFloat(inst.type)) {
@@ -2262,7 +2240,7 @@ C11EmitOutput emitC11(const LirModule& mod) {
                 out << "    } YkcCloEntryArgs_" << fi << ";\n";
                 out << "    if (ykc_args == NULL) { yk_panic(ykc_sp, \"missing arguments\"); }\n";
                 out << "    YkcCloEntryArgs_" << fi << " ykc_wa;\n";
-                out << "    memcpy(&ykc_wa, ykc_args, sizeof(ykc_wa));\n";
+                out << "    memcpy(&ykc_wa, ykc_args, " << argFrameReadSize("YkcCloEntryArgs_" + std::to_string(fi), fn.paramTypes.size() - 2u) << ");\n";
             }
             std::string envType = fn.paramTypes.empty() ? "void*" : cTypeName(mod.types, fn.paramTypes[0]);
             if (cloVoidRet) {
@@ -2329,7 +2307,7 @@ C11EmitOutput emitC11(const LirModule& mod) {
             out << "    } YkcExpArgs_" << fi << ";\n";
             out << "    if (ykc_args == NULL) { yk_panic(ykc_sp, \"missing arguments\"); }\n";
             out << "    YkcExpArgs_" << fi << " ykc_wa;\n";
-            out << "    memcpy(&ykc_wa, ykc_args, sizeof(ykc_wa));\n";
+            out << "    memcpy(&ykc_wa, ykc_args, " << argFrameReadSize("YkcExpArgs_" + std::to_string(fi), fn.paramTypes.size() - 1u) << ");\n";
         }
         if (isVoidRet) {
             out << "    (void)ykc_ret;\n";
@@ -2463,7 +2441,7 @@ C11EmitOutput emitC11(const LirModule& mod) {
             out << "    } YkcVwArgs_" << targetFi << ";\n";
             out << "    if (ykc_args == NULL) { yk_panic(ykc_sp, \"missing arguments\"); }\n";
             out << "    YkcVwArgs_" << targetFi << " ykc_wa;\n";
-            out << "    memcpy(&ykc_wa, ykc_args, sizeof(ykc_wa));\n";
+            out << "    memcpy(&ykc_wa, ykc_args, " << argFrameReadSize("YkcVwArgs_" + std::to_string(targetFi), vfn.paramTypes.size() - 1u) << ");\n";
         }
         if (vVoid) {
             out << "    (void)ykc_ret;\n";
@@ -2879,6 +2857,23 @@ C11EmitOutput emitC11(const LirModule& mod) {
     }
     out << "};\n\n";
 
+    // 本模块引入的名义类型表示（D11）：与字节码的类型尾段出自同一计算
+    size_t typeRepCount = 0;
+    for (size_t ti = 0; ti < mod.typeMigrationMetas.size(); ++ti) {
+        const auto& tm = mod.typeMigrationMetas[ti];
+        if (tm.repHash == 0u) {
+            continue;
+        }
+        if (typeRepCount == 0u) {
+            out << "static const YkTypeRepDesc ykc_type_reps[] = {\n";
+        }
+        out << "    { 0x" << std::hex << mod.types.get(static_cast<TypeId>(ti)).typeHash << "ULL, 0x" << tm.repHash << std::dec << "ULL, \"" << escapeCString(tm.fallbackKey.empty() ? tm.primaryKey : tm.fallbackKey) << "\" },\n";
+        ++typeRepCount;
+    }
+    if (typeRepCount > 0u) {
+        out << "};\n\n";
+    }
+
     out << "const YkModuleDesc " << result.moduleSymbol << " = {\n";
     out << "    YK_MODULE_MAGIC,\n";
     out << "    YK_RUNTIME_ABI_VERSION,\n";
@@ -2923,7 +2918,9 @@ C11EmitOutput emitC11(const LirModule& mod) {
     out << "    " << testEntries.size() << "u,\n";
     out << "    " << (!testEntries.empty() ? "ykc_test_entries" : "NULL") << ",\n";
     out << "    " << tdTableSyms.size() << "u,\n";
-    out << "    ykc_type_descs\n";
+    out << "    ykc_type_descs,\n";
+    out << "    " << typeRepCount << "u,\n";
+    out << "    " << (typeRepCount > 0u ? "ykc_type_reps" : "NULL") << "\n";
     out << "};\n\n";
     out << "const YkModuleDesc* const ykc_image_module_desc = &" << result.moduleSymbol << ";\n";
     // 映像元数据节 .ykmeta：装载、校验与打包时无需执行映像即可核对运行时 ABI 与模块名（布局见 ykrt/core/image_meta.h）

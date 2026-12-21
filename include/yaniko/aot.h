@@ -67,20 +67,6 @@ typedef struct YkVMethodEntry {
     uint32_t reserved;
 } YkVMethodEntry;
 
-/* 类成员路由表项（S01）：成员迁移主键哈希与调用签名哈希定位同一成员，invoke 为统一参数帧适配入口 */
-typedef struct YkMemberEntry {
-    uint64_t key_hash;
-    uint64_t sig_hash;
-    YkAotFuncFn invoke;
-} YkMemberEntry;
-
-/* 生成代码中成员入口的静态路由键（name 仅用于诊断） */
-typedef struct YkMemberKey {
-    uint64_t key_hash;
-    uint64_t sig_hash;
-    const char* name;
-} YkMemberKey;
-
 typedef struct YkITableEntry {
     uint64_t iface_id;
     uint32_t method_count;
@@ -132,12 +118,18 @@ struct YkTypeDesc {
     uint64_t equality_key;
     uint32_t module_td_index;
     uint32_t aot_inst_id;
-    /* 类的成员路由表：其他实例或 VM 版本的代码以本类型对象为接收者时，经此转入对象所属实例执行 */
-    uint32_t member_count;
-    const YkMemberEntry* members;
+    /* 声明该类型的模块：下游特化的上游泛型类型记为上游模块，失败来源按声明归属判定（D9） */
+    const char* decl_module;
 };
 
-/* GC 堆对象头（16 字节：desc_and_mark 低 2 位存放 GC 标记，高位存放对齐的 YkTypeDesc*） */
+/*
+ * GC 堆对象头（16 字节）：desc_and_mark 的 bit 0 为 GC 标记，bit 1 与 bit 2 为对象状态位，其余位为 8 字节对齐的 YkTypeDesc*
+ * 状态位：构造失败（D12，panic 回卷越过未完成的构造调用）与来源失败（D9，所属装载或热替换候选失败）
+ */
+#define YK_OBJ_FLAG_CTOR_FAILED ((uintptr_t)2u)
+#define YK_OBJ_FLAG_SOURCE_FAILED ((uintptr_t)4u)
+#define YK_OBJ_DESC_MASK (~(uintptr_t)7u)
+
 typedef struct YkObjHeader {
     uintptr_t desc_and_mark;
     struct YkObjHeader* gc_next;
@@ -345,6 +337,13 @@ typedef struct YkHostExportFuncDesc {
     uint64_t sig_hash;
 } YkHostExportFuncDesc;
 
+/* 模块引入的名义类型表示（D11）：type_id 为名义类型身份，rep_hash 覆盖字段、布局、嵌套值、枚举负载、GC 引用分布与接口约束，name 仅用于诊断 */
+typedef struct YkTypeRepDesc {
+    uint64_t type_id;
+    uint64_t rep_hash;
+    const char* name;
+} YkTypeRepDesc;
+
 /* 专用单元测试注册表入口描述（仅供 yk_space_call_test_entry 调用） */
 typedef struct YkTestEntryDesc {
     const char* symbol;
@@ -396,6 +395,8 @@ struct YkModuleDesc {
     const YkTestEntryDesc* test_entries;
     uint32_t type_desc_count;
     const YkTypeDesc* const* type_descs;
+    uint32_t type_rep_count;
+    const YkTypeRepDesc* type_reps;
 };
 
 /* 不透明宿主原生资源句柄对象（兼容内部 YkNativeWrapper 别名，共享唯一释放权） */
@@ -589,8 +590,9 @@ typedef struct YkRuntimeApi {
     void (*space_global_finish_init)(YkSpace* space, uint32_t inst_id, uint32_t global_idx);
     void (*space_global_check_ready)(YkSpace* space, uint32_t inst_id, uint32_t global_idx);
     void* (*callback_alloc)(YkSpace* space, YkClosure* closure, const YkCallbackSigDesc* sig, uint8_t try_mode);
-    uint32_t (*member_enter)(YkSpace* space, uint32_t inst_id, const void* receiver);
-    void (*member_forward)(YkSpace* space, const void* receiver, const YkMemberKey* key, void* args, void* ret);
+    void (*ctor_enter)(YkSpace* space, void* obj);
+    void (*ctor_leave)(YkSpace* space);
+    void (*obj_guard_failed)(YkSpace* space, const void* obj, const char* member);
 } YkRuntimeApi;
 
 typedef const YkModuleDesc* (*YkGetModuleDescFn)(const YkRuntimeApi* api);
@@ -686,8 +688,8 @@ extern YkRuntimeApi ykc_rt;
 #define yk_space_global_finish_init (ykc_rt.space_global_finish_init)
 #define yk_space_global_check_ready (ykc_rt.space_global_check_ready)
 #define yk_callback_alloc (ykc_rt.callback_alloc)
-#define yk_member_enter (ykc_rt.member_enter)
-#define yk_member_forward (ykc_rt.member_forward)
+#define yk_ctor_enter (ykc_rt.ctor_enter)
+#define yk_ctor_leave (ykc_rt.ctor_leave)
 
 #if defined(__cplusplus)
 #define YK_AOT_NORETURN [[noreturn]]
@@ -839,9 +841,9 @@ void yk_space_global_begin_init(YkSpace* space, uint32_t inst_id, uint32_t globa
 void yk_space_global_finish_init(YkSpace* space, uint32_t inst_id, uint32_t global_idx);
 void yk_space_global_check_ready(YkSpace* space, uint32_t inst_id, uint32_t global_idx);
 void* yk_callback_alloc(YkSpace* space, YkClosure* closure, const YkCallbackSigDesc* sig, uint8_t try_mode);
-/* 接收者属于与 inst_id 共享映像的另一实例时返回其实例号；属于其他映像或 VM 版本时返回 0，由调用方经 yk_member_forward 转入 */
-uint32_t yk_member_enter(YkSpace* space, uint32_t inst_id, const void* receiver);
-void yk_member_forward(YkSpace* space, const void* receiver, const YkMemberKey* key, void* args, void* ret);
+/* 构造边界（D12）：构造分配或委托构造返回后登记对象，构造函数正常返回时撤下；panic 回卷越过登记时对象标记为构造失败 */
+void yk_ctor_enter(YkSpace* space, void* obj);
+void yk_ctor_leave(YkSpace* space);
 
 #if defined(__cplusplus)
 [[noreturn]]
@@ -852,11 +854,24 @@ void yk_panic_str(YkSpace* space, const YkString* message);
 
 #endif
 
-/* 成员入口快速判定：接收者对象类型描述符记录的所属 AOT 实例号（VM 版本对象为 0） */
-static inline uint32_t yk_member_owner_inst(const void* receiver) {
-    const YkObjHeader* hdr = (const YkObjHeader*)receiver;
-    return ((const YkTypeDesc*)(hdr->desc_and_mark & ~(uintptr_t)3u))->aot_inst_id;
+/*
+ * 对象守卫失败：生成代码在成员入口与 inline 成员展开点核验构造与来源状态位，字段访问只核验构造状态位，VM 读取同一组位；
+ * 状态位只在回卷或装载失败时设置，那时观察过该对象的帧都已退出，所以同一帧内已核验过的引用可以省略重复检查
+ */
+#ifdef YK_AOT_IMAGE
+static inline YK_AOT_NORETURN void yk_obj_guard_failed(YkSpace* space, const void* obj, const char* member) {
+    ykc_rt.obj_guard_failed(space, obj, member);
+    for (;;) {
+    }
 }
+#else
+#if defined(__cplusplus)
+[[noreturn]]
+#else
+_Noreturn
+#endif
+void yk_obj_guard_failed(YkSpace* space, const void* obj, const char* member);
+#endif
 
 #ifdef __cplusplus
 }

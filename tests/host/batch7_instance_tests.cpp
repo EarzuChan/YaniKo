@@ -1,7 +1,10 @@
 #include "batch7_common.hpp"
 #include "batch7_tests.h"
 
-/* S01：失败实例的对象经任何路径执行成员代码，都按对象所属实例执行；名义类型身份不变，只读写对象自身字段仍可用 */
+/*
+ * S01（按 D9 更新）：失败实例的对象经任何路径都不能执行成员代码（包括不访问模块状态的成员），也不改道到同名活跃实例；
+ * 名义类型身份不变，读写对象自身字段仍可用
+ */
 
 namespace {
 
@@ -116,13 +119,12 @@ void runFailedInstanceRouting(Mode mode, const b7::BuiltModule& bm) {
     YkStatus st = YK_OK;
     B7_EXPECT(b7::callInt(sp, "b7i", "fresh") == 42, label + " reloaded instance works");
 
-    const char* panicking[] = {"viaInterface", "viaClass", "viaDirect", "viaGetter", "viaSetter"};
+    const char* panicking[] = {"viaInterface", "viaClass", "viaDirect", "viaGetter", "viaSetter", "viaPure"};
     for (const char* fn : panicking) {
         int32_t r = callWithObj(sp, "b7i", fn, old, &st);
         B7_EXPECT(st == YK_ERR_PANIC && r == -1, label + " " + fn + " on failed-instance object panics");
         B7_EXPECT(b7::lastError(sp).find("failed module 'b7i'") != std::string::npos, label + " " + fn + " diagnostic names failed module");
     }
-    B7_EXPECT(callWithObj(sp, "b7i", "viaPure", old, &st) == 10 && st == YK_OK, label + " pure member runs on the failed instance's object");
     B7_EXPECT(callWithObj(sp, "b7i", "viaField", old, &st) == 5 && st == YK_OK, label + " own field read stays available");
     {
         const YkHostFuncSig boolSig{0u, 1u, &anyT, "Boolean"};
@@ -145,7 +147,7 @@ void runFailedInstanceRouting(Mode mode, const b7::BuiltModule& bm) {
     int32_t seven = 7;
     B7_EXPECT(yk_space_set_prop(sp, "b7i.Probe", old, "tracked", "Int", &seven) == YK_ERR_PANIC, label + " host property setter");
     r = -1;
-    B7_EXPECT(yk_space_call_method(sp, "b7i.Probe", old, "pure", 0u, nullptr, "Int", nullptr, &r) == YK_OK && r == 10, label + " host pure method on failed-instance object");
+    B7_EXPECT(yk_space_call_method(sp, "b7i.Probe", old, "pure", 0u, nullptr, "Int", nullptr, &r) == YK_ERR_PANIC, label + " host pure method on failed-instance object panics (D9)");
     r = -1;
     B7_EXPECT(yk_space_get_prop(sp, "b7i.Probe", old, "field", "Int", &r) == YK_OK && r == 5, label + " host plain field property");
     B7_EXPECT(b7::callInt(sp, "b7i", "fresh") == 42, label + " active instance state untouched (code still 42)");
@@ -166,13 +168,13 @@ void runFailedInstanceRouting(Mode mode, const b7::BuiltModule& bm) {
         auto user = b7::compileVmWithDep("b7iu", kUserSrc, "b7i", kRetrySrc);
         B7_REQUIRE(yk_space_load_module(sp, user.data(), user.size(), nullptr, 0u) == YK_OK);
         B7_EXPECT(callWithObj(sp, "b7iu", "crossDirect", old, &st) == -1 && st == YK_ERR_PANIC, label + " cross-module direct member call");
-        B7_EXPECT(callWithObj(sp, "b7iu", "crossPure", old, &st) == 10 && st == YK_OK, label + " cross-module pure member call");
+        B7_EXPECT(callWithObj(sp, "b7iu", "crossPure", old, &st) == -1 && st == YK_ERR_PANIC, label + " cross-module pure member call panics (D9)");
     }
     B7_REQUIRE(yk_root_remove(sp, old) == YK_OK);
     B7_REQUIRE(yk_space_destroy(sp) == YK_OK);
 }
 
-/* 失败的热替换候选中逃逸的对象同样按其所属（失败）版本执行成员 */
+/* 失败的热替换候选中逃逸的本批类实例同样失去执行资格（D9），既不执行候选代码也不改道到活跃版本 */
 void runFailedCandidateObjects() {
     std::string label = "S01 failed candidate";
     YkSpace* sp = b7::newVmSpace();
@@ -189,7 +191,7 @@ void runFailedCandidateObjects() {
     YkStatus st = YK_OK;
     if (g_saved != nullptr) {
         B7_EXPECT(callWithObj(sp, "b7c1", "viaGet", g_saved, &st) == -1 && st == YK_ERR_PANIC, label + " state access through active code panics");
-        B7_EXPECT(callWithObj(sp, "b7c1", "viaTwice", g_saved, &st) == 12 && st == YK_OK, label + " pure member runs the candidate's own code");
+        B7_EXPECT(callWithObj(sp, "b7c1", "viaTwice", g_saved, &st) == -1 && st == YK_ERR_PANIC, label + " pure member of a failed candidate's object panics (D9)");
         B7_REQUIRE(yk_root_remove(sp, g_saved) == YK_OK);
     }
     B7_REQUIRE(yk_space_destroy(sp) == YK_OK);

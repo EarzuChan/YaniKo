@@ -261,8 +261,9 @@ static void fill_runtime_api(YkRuntimeApi* api) {
     api->space_global_finish_init = yk_space_global_finish_init;
     api->space_global_check_ready = yk_space_global_check_ready;
     api->callback_alloc = yk_callback_alloc;
-    api->member_enter = yk_member_enter;
-    api->member_forward = yk_member_forward;
+    api->ctor_enter = yk_ctor_enter;
+    api->ctor_leave = yk_ctor_leave;
+    api->obj_guard_failed = yk_obj_guard_failed;
 }
 
 /* ---- 进程级槽位管理（解除 256 上限，随引用归零回收槽位） ---- */

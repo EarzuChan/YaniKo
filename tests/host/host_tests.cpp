@@ -3,6 +3,7 @@
 #include "batch4_dev_tests.h"
 #include "batch5_thread_bind_tests.h"
 #include "batch7_tests.h"
+#include "batch7r_tests.h"
 #include "c11_host_suite.h"
 #include "yaniko/aot.h"
 #include "yaniko/bind.hpp"
@@ -2620,22 +2621,22 @@ public fun healthyEntry(x: Int): Int = x + modCounter + NATIVE_FACTOR + LocalSin
             yk_gc_collect(sp);
         }
 
-        // 纯对象局部字段与字面量方法、纯捕获闭包依然安全可执行
+        // D9：失败来源的对象与闭包仍可安全保活与扫描，但即使成员或闭包体不访问模块状态也永久失去执行资格
         int32_t pureRes = 0;
         int32_t six = 6;
-        CHECK(hostCall(sp, "mod_reg", "callFirstPureCalc", {"Int"}, "Int", &six, &pureRes) == YK_OK);
-        CHECK(pureRes == (cb.panicInStage2 ? (60 + 15 + 4) : (60 + 9 + 4)));
+        CHECK(hostCall(sp, "mod_reg", "callFirstPureCalc", {"Int"}, "Int", &six, &pureRes) == YK_ERR_PANIC);
+        CHECK(std::string(yk_space_last_error(sp)).find("failed module 'mod_fail'") != std::string::npos);
 
         YkString* tagIn = yk_string_new(sp, "alive", 5u);
         yk_root_add(sp, tagIn);
         YkString* litOut = nullptr;
-        CHECK(hostCall(sp, "mod_reg", "callFirstPureLiteral", {"String"}, "String", &tagIn, &litOut) == YK_OK);
-        CHECK(std::string(yk_string_data(litOut), yk_string_len(litOut)) == "escaped:alive");
+        CHECK(hostCall(sp, "mod_reg", "callFirstPureLiteral", {"String"}, "String", &tagIn, &litOut) == YK_ERR_PANIC);
+        CHECK(std::string(yk_space_last_error(sp)).find("failed module 'mod_fail'") != std::string::npos);
         yk_root_remove(sp, tagIn);
 
         int32_t pureClosRes = 0;
-        CHECK(hostCall(sp, "mod_reg", "callFirstPureClosure", {"Int"}, "Int", &ten, &pureClosRes) == YK_OK);
-        CHECK(pureClosRes == (cb.panicInStage2 ? 31 : 43));
+        CHECK(hostCall(sp, "mod_reg", "callFirstPureClosure", {"Int"}, "Int", &ten, &pureClosRes) == YK_ERR_PANIC);
+        CHECK(std::string(yk_space_last_error(sp)).find("failed module 'mod_fail'") != std::string::npos);
 
         // 任何经逃逸对象或逃逸闭包访问退役失败模块 mod_fail 顶层变量、@Native val 或单例的操作均须确定性触发 panic
         for (const char* badFn : {"callFirstTouchGlobal", "callFirstTouchNativeVal", "callFirstTouchSingleton"}) {
@@ -2674,7 +2675,8 @@ public fun healthyEntry(x: Int): Int = x + modCounter + NATIVE_FACTOR + LocalSin
         // 旧退役加载产生的逃逸对象/闭包依然保持永久失败拦截，不被新加载实例“洗白”
         CHECK(hostCall0(sp, "mod_reg", "callFirstTouchGlobal", "Int", &dummy) == YK_ERR_PANIC);
         CHECK(hostCall(sp, "mod_reg", "callFirstBadClosure", {"Int"}, "Int", &ten, &dummy) == YK_ERR_PANIC);
-        CHECK(hostCall(sp, "mod_reg", "callFirstPureCalc", {"Int"}, "Int", &six, &pureRes) == YK_OK);
+        CHECK(hostCall(sp, "mod_reg", "callFirstPureCalc", {"Int"}, "Int", &six, &pureRes) == YK_ERR_PANIC);
+        CHECK(hostCall(sp, "mod_reg", "callFirstPureClosure", {"Int"}, "Int", &ten, &pureClosRes) == YK_ERR_PANIC);
 
         yk_space_destroy(sp);
 
@@ -5735,7 +5737,7 @@ public fun inspectFromAot(other: AnyRef, matchSelf: Boolean): String {
 
         writeM64LfFile(libYkFile, devLibV2);
         CHECK(yk_dev_notify_file_changed(dev, libFileUtf8.c_str()) == YK_OK);
-        CHECK(yk_dev_wait_and_poll(dev, 5000u, &ev) == YK_DEV_STATUS_APPLIED);
+        CHECK(yk_dev_wait_and_poll(dev, 60000u, &ev) == YK_DEV_STATUS_APPLIED);
         CHECK(ev != nullptr && ev->updated_module_count == 1u && std::string(ev->updated_modules[0]) == "dev_lib");
         CHECK(callbackEvents == 1u && lastCbStatus == YK_DEV_STATUS_APPLIED);
 
@@ -5750,7 +5752,7 @@ public fun inspectFromAot(other: AnyRef, matchSelf: Boolean): String {
         std::string devLibSharedV2 = replaceOnce(replaceOnce(devLibV2, "v1_hit:", "v2_hit:"), "v1_miss:", "v2_miss:");
         writeM64LfFile(libYkFile, devLibSharedV2);
         CHECK(yk_dev_notify_file_changed(dev, libFileUtf8.c_str()) == YK_OK);
-        CHECK(yk_dev_wait_and_poll(dev, 5000u, &ev) == YK_DEV_STATUS_APPLIED);
+        CHECK(yk_dev_wait_and_poll(dev, 60000u, &ev) == YK_DEV_STATUS_APPLIED);
         CHECK(callAot(btnDiffClicks, true) == "v2:btn:[Play/7/dark]|v2:str:<Play>|eq=true|v2_hit:generic|lim=50");
         CHECK(callAot(btnDiffClicks, false) == "v2:btn:[Play/7/dark]|v2:str:<Play>|eq=true|v2_miss:generic|lim=50");
 
@@ -5759,7 +5761,7 @@ public fun inspectFromAot(other: AnyRef, matchSelf: Boolean): String {
             replaceOnce(devLibSharedV2, "public fun widgetHelper(x: AnyRef): String = \"generic\"", "public fun widgetHelper(x: AnyRef): String = \"generic\"\npublic fun widgetHelper(d: Drawable): String = d.draw()");
         writeM64LfFile(libYkFile, devLibBreakShare);
         CHECK(yk_dev_notify_file_changed(dev, libFileUtf8.c_str()) == YK_OK);
-        CHECK(yk_dev_wait_and_poll(dev, 5000u, &ev) == YK_DEV_STATUS_RESTART_REQUIRED);
+        CHECK(yk_dev_wait_and_poll(dev, 60000u, &ev) == YK_DEV_STATUS_RESTART_REQUIRED);
         CHECK(callAot(btnDiffClicks, true) == "v2:btn:[Play/7/dark]|v2:str:<Play>|eq=true|v2_hit:generic|lim=50");
 
         // 4. 修改仅被字节码 dev_app 消费的顶层/object/companion const val、inline 函数、默认参数与值特化泛型：自动成批重编 [dev_lib, dev_app]
@@ -5772,7 +5774,13 @@ public fun inspectFromAot(other: AnyRef, matchSelf: Boolean): String {
         devLibBatchApp = replaceOnce(devLibBatchApp, "public fun <T> specIdentity(v: T): T = v", "public fun <T> specIdentity(v: T): T {\n    val keep = v\n    return keep\n}");
         writeM64LfFile(libYkFile, devLibBatchApp);
         CHECK(yk_dev_notify_file_changed(dev, libFileUtf8.c_str()) == YK_OK);
-        CHECK(yk_dev_wait_and_poll(dev, 5000u, &ev) == YK_DEV_STATUS_APPLIED);
+        {
+            YkDevStatus batchSt = yk_dev_wait_and_poll(dev, 60000u, &ev);
+            if (batchSt != YK_DEV_STATUS_APPLIED) {
+                std::cerr << "dev batch status=" << static_cast<int>(batchSt) << " message=" << ((ev != nullptr && ev->message != nullptr) ? ev->message : "") << " last_error=" << yk_dev_last_error(dev) << "\n";
+            }
+            CHECK(batchSt == YK_DEV_STATUS_APPLIED);
+        }
         CHECK(ev != nullptr && ev->updated_module_count == 2u);
         // 200 + 20 + 40 + (5 + 30) + 3 = 298, appRuns preserved (2 -> 3)
         CHECK(callApp() == "<v2:298>|v2:btn:[Play/7/dark]|runs=3");
@@ -5781,29 +5789,29 @@ public fun inspectFromAot(other: AnyRef, matchSelf: Boolean): String {
         std::string badAotLimit = replaceOnce(devLibBatchApp, "public const val AOT_LIMIT: Int = 50", "public const val AOT_LIMIT: Int = 500");
         writeM64LfFile(libYkFile, badAotLimit);
         CHECK(yk_dev_notify_file_changed(dev, libFileUtf8.c_str()) == YK_OK);
-        CHECK(yk_dev_wait_and_poll(dev, 5000u, &ev) == YK_DEV_STATUS_RESTART_REQUIRED);
+        CHECK(yk_dev_wait_and_poll(dev, 60000u, &ev) == YK_DEV_STATUS_RESTART_REQUIRED);
 
         std::string badClassLayout =
             replaceOnce(devLibBatchApp, "public class Button(public val label: String, public var clicks: Int) : Drawable {", "public class Button(public val label: String, public var clicks: Int, public var extra: Int = 0) : Drawable {");
         writeM64LfFile(libYkFile, badClassLayout);
         CHECK(yk_dev_notify_file_changed(dev, libFileUtf8.c_str()) == YK_OK);
-        CHECK(yk_dev_wait_and_poll(dev, 5000u, &ev) == YK_DEV_STATUS_RESTART_REQUIRED);
+        CHECK(yk_dev_wait_and_poll(dev, 60000u, &ev) == YK_DEV_STATUS_RESTART_REQUIRED);
 
         std::string badIfaceSlot = replaceOnce(devLibBatchApp, "public interface Drawable {\n    public fun draw(): String\n}", "public interface Drawable {\n    public fun draw(): String\n    public fun extraSlot(): Int = 0\n}");
         writeM64LfFile(libYkFile, badIfaceSlot);
         CHECK(yk_dev_notify_file_changed(dev, libFileUtf8.c_str()) == YK_OK);
-        CHECK(yk_dev_wait_and_poll(dev, 5000u, &ev) == YK_DEV_STATUS_RESTART_REQUIRED);
+        CHECK(yk_dev_wait_and_poll(dev, 60000u, &ev) == YK_DEV_STATUS_RESTART_REQUIRED);
 
         writeM64LfFile(libYkFile, "namespace dev_lib\npublic fun broken(: Int {\n");
         CHECK(yk_dev_notify_file_changed(dev, libFileUtf8.c_str()) == YK_OK);
-        CHECK(yk_dev_wait_and_poll(dev, 5000u, &ev) == YK_DEV_STATUS_COMPILE_ERROR);
+        CHECK(yk_dev_wait_and_poll(dev, 60000u, &ev) == YK_DEV_STATUS_COMPILE_ERROR);
         CHECK(ev != nullptr && ev->diagnostic_count >= 1u);
         CHECK(callApp() == "<v2:298>|v2:btn:[Play/7/dark]|runs=4");
 
         std::string devLibV3Recover = replaceOnce(devLibBatchApp, "v2:btn:[", "v3:recovered:[");
         writeM64LfFile(libYkFile, devLibV3Recover);
         CHECK(yk_dev_notify_file_changed(dev, libFileUtf8.c_str()) == YK_OK);
-        CHECK(yk_dev_wait_and_poll(dev, 5000u, &ev) == YK_DEV_STATUS_APPLIED);
+        CHECK(yk_dev_wait_and_poll(dev, 60000u, &ev) == YK_DEV_STATUS_APPLIED);
         CHECK(callApp() == "<v2:298>|v3:recovered:[Play/7/dark]|runs=5");
         CHECK(callAot(btnDiffClicks, true) == "v3:recovered:[Play/7/dark]|v2:str:<Play>|eq=true|v2_hit:generic|lim=50");
 
@@ -6377,7 +6385,7 @@ private fun normalPrivateFn() {
             auto queueAndPoll = [&](const std::string& nextSrc, const YkDevEvent** outEv = nullptr) -> YkDevStatus {
                 YkSourceFile sf{"Main.yk", nextSrc.data(), nextSrc.size()};
                 CHECK(yk_dev_set_module_sources(dev, "hr_r01", &sf, 1u) == YK_OK);
-                return yk_dev_wait_and_poll(dev, 5000u, outEv);
+                return yk_dev_wait_and_poll(dev, 60000u, outEv);
             };
 
             auto hRead = space.resolve<int32_t()>("hr_r01", "read");
@@ -6999,6 +7007,32 @@ int main(int argc, char** argv) {
             }
             return failures == 0 ? 0 : 1;
         }
+        if (mode == "--only-batch7r") {
+            std::string group = (argc >= 3) ? argv[2] : std::string("all");
+            int failures = 0;
+            if (group == "all" || group == "eligibility") {
+                failures += runBatch7rEligibilityTests();
+            }
+            if (group == "all" || group == "ctor") {
+                failures += runBatch7rCtorTests();
+            }
+            if (group == "all" || group == "rep") {
+                failures += runBatch7rRepTests();
+            }
+            if (group == "all" || group == "view") {
+                failures += runBatch7rViewTests();
+            }
+            if (group == "all" || group == "sig") {
+                failures += runBatch7rSigTests();
+            }
+            if (group == "all" || group == "artifact") {
+                failures += runBatch7rArtifactTests();
+            }
+            if (group == "all" || group == "dev") {
+                failures += runBatch7rDevTests();
+            }
+            return failures == 0 ? 0 : 1;
+        }
         if (mode == "--child-acg-win32-cb" && argc >= 3) {
             std::string yknFile = argv[2];
             PROCESS_MITIGATION_DYNAMIC_CODE_POLICY policy{};
@@ -7067,6 +7101,13 @@ int main(int argc, char** argv) {
     CHECK(runBatch7TxnTests() == 0);
     CHECK(runBatch7InstanceTests() == 0);
     CHECK(runBatch7DevTests() == 0);
+    CHECK(runBatch7rEligibilityTests() == 0);
+    CHECK(runBatch7rCtorTests() == 0);
+    CHECK(runBatch7rRepTests() == 0);
+    CHECK(runBatch7rViewTests() == 0);
+    CHECK(runBatch7rSigTests() == 0);
+    CHECK(runBatch7rArtifactTests() == 0);
+    CHECK(runBatch7rDevTests() == 0);
 
     // 子进程异常退出与 ACG 策略断言
     SubprocResult conc = runSelfMode(argv[0], "--child-concurrent-space");

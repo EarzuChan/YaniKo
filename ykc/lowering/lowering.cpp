@@ -10,6 +10,30 @@ namespace yk {
 
 namespace {
 
+/* 守卫诊断中的成员显示名：去掉访问器与合成桥接的内部标记 */
+std::string memberDisplayName(std::string s) {
+    static const char* const kMarkers[] = {".<get-", ".<set-", ".<iface_get_", ".<iface_set_", ".<mext_get-", ".<mext_set-"};
+    for (const char* m : kMarkers) {
+        size_t p = s.find(m);
+        if (p != std::string::npos) {
+            size_t close = s.find('>', p);
+            if (close != std::string::npos) {
+                size_t start = p + std::strlen(m);
+                s = s.substr(0, p + 1u) + s.substr(start, close - start) + s.substr(close + 1u);
+            }
+        }
+    }
+    size_t mext = s.find(".<mext>");
+    if (mext != std::string::npos) {
+        s.erase(mext + 1u, 6u);
+    }
+    size_t def = s.rfind("$default");
+    if (def != std::string::npos && def + 8u == s.size()) {
+        s.erase(def);
+    }
+    return s;
+}
+
 const char* opName(LirOp op) {
     switch (op) {
     case LirOp::ConstInt:
@@ -228,6 +252,12 @@ const char* opName(LirOp op) {
         return "callback.alloc";
     case LirOp::GlobalIsReady:
         return "global.is_ready";
+    case LirOp::ObjGuard:
+        return "obj.guard";
+    case LirOp::CtorEnter:
+        return "ctor.enter";
+    case LirOp::CtorLeave:
+        return "ctor.leave";
     }
     return "?";
 }
@@ -258,11 +288,78 @@ bool Lowering::isCurrentOpen() const {
     return m_curBlock != INVALID_LIR_ID;
 }
 
+/*
+ * 对象守卫的检查义务由这里统一落实：类对象的字段读写（含经堆内偏移的原地访问）先核验构造状态（D12）；
+ * 只有能证明状态不可能改变时才省略：本帧入口已核验的接收者、构造中的自身对象、本基本块内已核验且未被改写的局部，
+ * 以及从不经构造调用分配的编译器内部类（闭包环境、可变捕获盒、SAM 包装）
+ */
 void Lowering::emit(LirInst inst) {
     if (!isCurrentOpen()) {
         return;
     }
+    if (m_guardBlock != m_curBlock) {
+        m_guardBlock = m_curBlock;
+        m_blockGuarded.clear();
+    }
+    switch (inst.op) {
+    case LirOp::ClassFieldGet:
+    case LirOp::ClassFieldSet:
+    case LirOp::HeapOffGet:
+    case LirOp::HeapOffSet:
+    case LirOp::HeapOffZero:
+        if (classObjNeedsFieldGuard(inst.lhs)) {
+            LirInst g{LirOp::ObjGuard, inst.loc, m_hir->types.unitType(), INVALID_TYPE_ID, INVALID_LIR_ID, inst.lhs};
+            g.immSubKind = 2u;
+            noteGuarded(inst.lhs);
+            m_fn->blocks[m_curBlock].insts.push_back(std::move(g));
+        }
+        break;
+    case LirOp::ObjGuard:
+        noteGuarded(inst.lhs);
+        break;
+    default:
+        break;
+    }
+    if (inst.dst != INVALID_LIR_ID) {
+        for (size_t i = 0; i < m_blockGuarded.size(); ++i) {
+            if (m_blockGuarded[i] == inst.dst) {
+                m_blockGuarded[i] = m_blockGuarded.back();
+                m_blockGuarded.pop_back();
+                break;
+            }
+        }
+    }
     m_fn->blocks[m_curBlock].insts.push_back(std::move(inst));
+}
+
+void Lowering::noteGuarded(uint32_t local) {
+    if (local != INVALID_LIR_ID && std::find(m_blockGuarded.begin(), m_blockGuarded.end(), local) == m_blockGuarded.end()) {
+        m_blockGuarded.push_back(local);
+    }
+}
+
+bool Lowering::classObjNeedsFieldGuard(uint32_t local) const {
+    if (local == INVALID_LIR_ID || local >= m_fn->locals.size() || local == m_guardedReceiver || local == m_ctorSelfLocal) {
+        return false;
+    }
+    TypeId t = m_hir->types.canonicalOf(m_fn->locals[local].type);
+    const TypeInfo& ti = m_hir->types.get(t);
+    if (ti.kind != TypeKind::Class || ti.isBuiltinArray || m_internalClassTypes.count(t) != 0u) {
+        return false;
+    }
+    return std::find(m_blockGuarded.begin(), m_blockGuarded.end(), local) == m_blockGuarded.end();
+}
+
+/* 成员入口的守卫种类：引用接收者的成员（含自定义访问器、成员扩展、接口默认方法与 data class 生成成员）核验构造与来源，默认访问器只按字段访问核验构造 */
+uint8_t Lowering::memberGuardKind(const HirFunction& hf) const {
+    if (!hf.isClassMethod || hf.isCtor || hf.isSingletonInit || hf.isClosureEntry || hf.isNative || hf.isExternal || hf.isImported || hf.params.empty()) {
+        return 0u;
+    }
+    const TypeInfo& ti = m_hir->types.get(m_hir->types.canonicalOf(hf.params[0].type));
+    if ((ti.kind != TypeKind::Class || ti.isBuiltinArray) && ti.kind != TypeKind::Interface) {
+        return 0u;
+    }
+    return hf.isFieldAccessor ? 2u : 1u;
 }
 
 void Lowering::emitCopy(uint32_t dst, uint32_t src, TypeId type, const SourceLoc& loc) {
@@ -323,6 +420,10 @@ void Lowering::terminateBranch(uint32_t condLocal, uint32_t trueTarget, uint32_t
 void Lowering::terminateReturn(bool hasValue, uint32_t valueLocal, const SourceLoc& loc) {
     if (!isCurrentOpen()) {
         return;
+    }
+    if (m_ctorTracked && !m_inLiftedFunc) {
+        // 构造函数正常返回：撤下本次构造登记（委托链中的外层构造在委托返回后重新登记）
+        emit(LirInst{LirOp::CtorLeave, loc, m_hir->types.unitType(), INVALID_TYPE_ID, INVALID_LIR_ID});
     }
     LirTerm& t = m_fn->blocks[m_curBlock].term;
     t.kind = LirTerm::Kind::Return;
@@ -1098,6 +1199,16 @@ uint32_t Lowering::lowerLiftedFunc(const HirFunction& lf) {
     auto savedLoops = std::move(m_loopStack);
     auto savedDefers = std::move(m_deferStack);
     auto savedInlineBlocks = std::move(m_inlineBlockStack);
+    uint32_t savedGuardedReceiver = m_guardedReceiver;
+    uint32_t savedCtorSelf = m_ctorSelfLocal;
+    bool savedInLifted = m_inLiftedFunc;
+    uint32_t savedGuardBlock = m_guardBlock;
+    auto savedBlockGuarded = std::move(m_blockGuarded);
+    m_guardedReceiver = INVALID_LIR_ID;
+    m_ctorSelfLocal = INVALID_LIR_ID;
+    m_inLiftedFunc = true;
+    m_guardBlock = INVALID_LIR_ID;
+    m_blockGuarded.clear();
 
     LirFunction outFn;
     outFn.id = liftedId;
@@ -1164,6 +1275,11 @@ uint32_t Lowering::lowerLiftedFunc(const HirFunction& lf) {
     m_loopStack = std::move(savedLoops);
     m_deferStack = std::move(savedDefers);
     m_inlineBlockStack = std::move(savedInlineBlocks);
+    m_guardedReceiver = savedGuardedReceiver;
+    m_ctorSelfLocal = savedCtorSelf;
+    m_inLiftedFunc = savedInLifted;
+    m_guardBlock = savedGuardBlock;
+    m_blockGuarded = std::move(savedBlockGuarded);
     return liftedId;
 }
 
@@ -1187,6 +1303,15 @@ void Lowering::lowerVarDeclStmt(const HirStmt& stmt) {
             return;
         }
         emitCopy(localId, val, stmt.varType, stmt.loc);
+        // 类构造函数的自身对象：分配后或委托构造返回后登记为未完成的构造调用，直到本构造函数正常返回（D12）
+        if (!m_inLiftedFunc && m_curHirFunc != nullptr && m_curHirFunc->isCtor && stmt.isCtorSelf) {
+            const TypeInfo& sti = m_hir->types.get(m_hir->types.canonicalOf(stmt.varType));
+            if (sti.kind == TypeKind::Class && !sti.isBuiltinArray) {
+                emit(LirInst{LirOp::CtorEnter, stmt.loc, m_hir->types.unitType(), INVALID_TYPE_ID, INVALID_LIR_ID, localId});
+                m_ctorSelfLocal = localId;
+                m_ctorTracked = true;
+            }
+        }
     } else {
         LirInst z;
         if (stmt.isLateinit) {
@@ -5315,6 +5440,19 @@ uint32_t Lowering::lowerExpr(const HirExpr& expr) {
         emit(std::move(inst));
         return dst;
     }
+    case HirExpr::Kind::ObjGuard: {
+        uint32_t objLocal = lowerExpr(*expr.object);
+        if (!isCurrentOpen() || objLocal == INVALID_LIR_ID) {
+            return INVALID_LIR_ID;
+        }
+        if (objLocal != m_guardedReceiver) {
+            LirInst g{LirOp::ObjGuard, expr.loc, m_hir->types.unitType(), INVALID_TYPE_ID, INVALID_LIR_ID, objLocal};
+            g.immSubKind = 1u;
+            g.immStr = memberDisplayName(expr.stringValue);
+            emit(std::move(g));
+        }
+        return INVALID_LIR_ID;
+    }
     case HirExpr::Kind::LocalFuncCall:
         return lowerLocalFuncCallExpr(expr);
     case HirExpr::Kind::ClosureCreate:
@@ -5439,6 +5577,22 @@ LirModule Lowering::lower(const HirModule& hir) {
     m_localFuncCaptures.clear();
     m_activeLocalFuncStack.clear();
 
+    // 从不经构造调用分配的编译器内部类：其对象不可能被标记为构造失败，字段访问无须守卫
+    m_internalClassTypes.clear();
+    for (const auto& [boxType, valueType] : hir.varBoxValueTypes) {
+        (void)valueType;
+        m_internalClassTypes[hir.types.canonicalOf(boxType)] = true;
+    }
+    for (const auto& [wrapperType, ifaceType] : hir.samWrapperIfaceTypes) {
+        (void)ifaceType;
+        m_internalClassTypes[hir.types.canonicalOf(wrapperType)] = true;
+    }
+    for (uint32_t tid = 0; tid < static_cast<uint32_t>(hir.types.allTypes().size()); ++tid) {
+        if (hir.types.get(tid).isClosureEnv) {
+            m_internalClassTypes[hir.types.canonicalOf(tid)] = true;
+        }
+    }
+
     m_hirFuncToLirId.assign(hir.functions.size(), INVALID_LIR_ID);
     m_numBaseLirFuncs = 0;
     for (size_t fi = 0; fi < hir.functions.size(); ++fi) {
@@ -5516,13 +5670,6 @@ LirModule Lowering::lower(const HirModule& hir) {
         lf.sigHash = hf.sigHash;
         lf.firstParamIsMutatingRef = hf.isMutating;
         lf.declLine = hf.loc.line;
-        // 仅本模块声明的成员：下游嵌入的泛型方法特化在调用方模块内编译，不属于接收者所属实例的成员表
-        if (hf.isClassMethod && !hf.isCtor && !hf.isSingletonInit && !hf.isClosureEntry && !hf.isImported && !hf.params.empty() && mod.types.isValid(hf.ownerStructType) &&
-            (hf.declarationModule.empty() || hf.declarationModule == hir.moduleName)) {
-            TypeId ownerCanon = mod.types.canonicalOf(hf.ownerStructType);
-            const TypeInfo& oti = mod.types.get(ownerCanon);
-            lf.receiverRouted = oti.kind == TypeKind::Class && !oti.isBuiltinArray && mod.types.canonicalOf(hf.params[0].type) == ownerCanon;
-        }
         if (hf.name == "main" && (hf.ownerNamespace.empty() || hf.ownerNamespace == hir.moduleName) && hf.params.empty() && !hf.isStructMethod && !hf.isClassMethod && !hf.isPrelude && !hf.isNative && !hf.isExternal && !hf.isImported) {
             mod.mainFuncIndex = static_cast<int32_t>(lf.id);
         }
@@ -5534,6 +5681,12 @@ LirModule Lowering::lower(const HirModule& hir) {
         m_loopStack.clear();
         m_deferStack.clear();
         m_inlineBlockStack.clear();
+        m_guardedReceiver = INVALID_LIR_ID;
+        m_ctorSelfLocal = INVALID_LIR_ID;
+        m_ctorTracked = false;
+        m_inLiftedFunc = false;
+        m_guardBlock = INVALID_LIR_ID;
+        m_blockGuarded.clear();
 
         for (size_t pi = 0; pi < hf.params.size(); ++pi) {
             lf.paramTypes.push_back(hf.params[pi].type);
@@ -5549,6 +5702,17 @@ LirModule Lowering::lower(const HirModule& hir) {
         if (!hf.isNative && !hf.isExternal && !hf.isImported) {
             uint32_t entryBB = newBlock("entry");
             switchToBlock(entryBB);
+            // 成员入口先判执行资格再执行（D9）：无论经直接调用、分派、成员引用、宿主入口还是旧实现回退进入，都经过这里
+            if (uint8_t gk = memberGuardKind(hf); gk != 0u) {
+                uint32_t recv = m_hirLocalMap[hf.params[0].id];
+                LirInst g{LirOp::ObjGuard, hf.loc, hir.types.unitType(), INVALID_TYPE_ID, INVALID_LIR_ID, recv};
+                g.immSubKind = gk;
+                g.immStr = memberDisplayName(hf.name);
+                emit(std::move(g));
+                if (gk == 1u) {
+                    m_guardedReceiver = recv;
+                }
+            }
 
             if (hf.isExprBody && hf.body) {
                 uint32_t val = lowerExpr(*hf.body);
@@ -5596,6 +5760,12 @@ LirModule Lowering::lower(const HirModule& hir) {
         m_loopStack.clear();
         m_deferStack.clear();
         m_inlineBlockStack.clear();
+        m_guardedReceiver = INVALID_LIR_ID;
+        m_ctorSelfLocal = INVALID_LIR_ID;
+        m_ctorTracked = false;
+        m_inLiftedFunc = false;
+        m_guardBlock = INVALID_LIR_ID;
+        m_blockGuarded.clear();
 
         uint32_t entryBB = newBlock("entry");
         switchToBlock(entryBB);
@@ -5735,17 +5905,6 @@ LirModule Lowering::lower(const HirModule& hir) {
         mod.typeMigrationMetas.assign(totalTypes, LirTypeMigrationMeta{});
         std::vector<uint8_t> localOrAnonAssigned(totalTypes, 0u);
 
-        auto isSyntheticClosureEnvClass = [](const TypeInfo& t) -> bool {
-            if (t.kind != TypeKind::Class) {
-                return false;
-            }
-            if (t.name.rfind("$Env_", 0) == 0 || t.name.find(".$Env_") != std::string::npos || t.name.rfind("__plugin_env_", 0) == 0 || t.name.find(".__plugin_env_") != std::string::npos || t.name.rfind("__witness_env_", 0) == 0 ||
-                t.name.find(".__witness_env_") != std::string::npos) {
-                return true;
-            }
-            return t.mangleName.rfind("__Env_", 0) == 0 || t.mangleName.find(".__Env_") != std::string::npos || t.mangleName.find("$__Env_") != std::string::npos;
-        };
-
         for (size_t ti = 0; ti < totalTypes; ++ti) {
             TypeId tid = static_cast<TypeId>(ti);
             if (mod.types.canonicalOf(tid) != tid) {
@@ -5760,7 +5919,7 @@ LirModule Lowering::lower(const HirModule& hir) {
                 tm.migKind = 3u; // YK_YKB_TMIG_SAM_WRAPPER
             } else if (info.isAnonymous) {
                 tm.migKind = 4u; // YK_YKB_TMIG_ANON_OBJECT
-            } else if (isSyntheticClosureEnvClass(info)) {
+            } else if (info.isClosureEnv) {
                 tm.migKind = 5u; // YK_YKB_TMIG_CLOSURE_ENV
             } else if (info.isLocal) {
                 tm.migKind = 6u; // YK_YKB_TMIG_LOCAL_NOMINAL
@@ -5908,7 +6067,7 @@ LirModule Lowering::lower(const HirModule& hir) {
                     vself(vself, ti.funcReturnType);
                     return;
                 }
-                if (isSyntheticClosureEnvClass(ti)) {
+                if (ti.isClosureEnv) {
                     return;
                 }
                 if ((ti.isAnonymous || ti.isLocal) && canon < localOrAnonAssigned.size() && localOrAnonAssigned[canon] == 0u) {
@@ -6353,6 +6512,39 @@ LirModule Lowering::lower(const HirModule& hir) {
         for (size_t ti = 0; ti < totalTypes; ++ti) {
             TypeId tid = static_cast<TypeId>(ti);
             mod.typeMigrationMetas[ti].layoutHash = computeMigLayoutHash(computeMigLayoutHash, tid);
+        }
+
+        // 声明模块与空间内表示（D9、D11）：名义类型的声明模块取其限定名的首段（命名空间首段即模块名），局部与合成类型归本模块；
+        // 表示哈希复用结构布局指纹（字段、偏移、对齐、嵌套值、枚举负载、GC 引用分布），再并入实现的接口集合与种类，普通方法体不参与
+        for (size_t ti = 0; ti < totalTypes; ++ti) {
+            TypeId tid = static_cast<TypeId>(ti);
+            auto& tm = mod.typeMigrationMetas[ti];
+            const TypeInfo& info = mod.types.get(mod.types.canonicalOf(tid));
+            tm.declModule = mod.moduleName;
+            if (tm.migKind == 1u) {
+                std::string key = typeFallbackKey(tid);
+                size_t dot = key.find('.');
+                if (dot != std::string::npos && dot > 0u) {
+                    tm.declModule = key.substr(0, dot);
+                }
+            }
+            // 只登记本模块声明或在本模块实例化的类型：仅被引用的上游非泛型类型由声明方登记；
+            // 按分派需要拆出的泛型实例与共享实例同一运行时身份（引用实参被擦除），其表示由共享实例登记
+            const char* idPrefix = info.kind == TypeKind::Interface ? "interface:" : info.kind == TypeKind::Struct ? "struct:" : info.kind == TypeKind::Enum ? "enum:" : "class:";
+            bool ownIdentity = info.typeHash == TypeTable::computeTypeHash(idPrefix + info.mangleName);
+            bool nominal = (tm.migKind == 1u || tm.migKind == 6u) && mod.types.canonicalOf(tid) == tid && ownIdentity && (tm.declModule == mod.moduleName || !info.genericBaseName.empty()) &&
+                           ((info.kind == TypeKind::Class && !info.isBuiltinArray) || info.kind == TypeKind::Struct || info.kind == TypeKind::Enum || info.kind == TypeKind::Interface);
+            if (nominal) {
+                uint64_t rh = migFnvU64(tm.layoutHash);
+                rh = migFnvU64(static_cast<uint64_t>(info.kind), rh);
+                std::vector<uint64_t> ifaces = info.interfaceTypeHashes;
+                std::sort(ifaces.begin(), ifaces.end());
+                rh = migFnvU64(ifaces.size(), rh);
+                for (uint64_t ih : ifaces) {
+                    rh = migFnvU64(ih, rh);
+                }
+                tm.repHash = (rh == 0ULL) ? 1ULL : rh;
+            }
         }
 
         for (auto& lg : mod.globals) {

@@ -243,7 +243,9 @@ struct HirExpr {
         TypeWitnessConst,
         TypeWitnessDeriveNullable,
         UncheckedRefCast,
-        CallbackAlloc
+        CallbackAlloc,
+        // 成员调用的执行资格守卫（inline 成员展开后保留原调用的检查义务）：object 为接收者，stringValue 为成员显示名
+        ObjGuard
     };
 
     Kind kind = Kind::IntLit;
@@ -354,6 +356,7 @@ struct HirStmt {
     uint32_t varId = 0;
     bool isVal = true;
     bool isLateinit = false;
+    bool isCtorSelf = false;
     TypeId varType = INVALID_TYPE_ID;
     std::string varName;
     std::unique_ptr<HirExpr> value;
@@ -490,6 +493,8 @@ struct HirFunction {
     bool isCtor = false;
     bool isSingletonInit = false;
     bool isClosureEntry = false;
+    // 编译器为无自定义访问器的属性合成的访问器（宿主访问入口或接口桥接）：语义上是直接字段访问
+    bool isFieldAccessor = false;
     bool isFunctionReference = false;
     bool isTestEntry = false;
     bool isPrivate = false;

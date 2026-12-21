@@ -195,7 +195,7 @@ template <class T> void supply(T& node, CallGraph& graph, const Binding* caller)
                 fields = types.get(old).fields;
             uint32_t index = static_cast<uint32_t>(fields.size());
             fields.push_back({"$context", context->type, 0, 0, true, false});
-            auto env = types.reserveClass(name, name, false, false, false, false, true);
+            auto env = types.reserveClosureEnv(name, name);
             types.finalizeClassLayout(env, std::move(fields));
             fn.params.at(0).type = env;
             node.closureEnvType = env;

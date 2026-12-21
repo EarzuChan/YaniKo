@@ -1001,6 +1001,9 @@ private:
     void checkTypePrivateDepLeak(TypeId tid, const SourceLoc& loc, const std::string& file);
     void checkSignatureVisibility(TypeId tid, AstVisibility declVis, bool declPublishedApi, const SourceLoc& loc, const std::string& file);
     void checkNativeTypeVisibility(TypeId tid, const SourceLoc& loc, const std::string& file);
+    void checkNativeFlowAdmission(TypeId tid, bool hostToScript, const SourceLoc& loc, const std::string& file);
+    bool nativeFlowViolation(TypeId tid, bool hostToScript, int depth, std::string& outReason) const;
+    bool isRuntimeProvableTypeArg(TypeId tid) const;
     bool isPublicHostContractNominalType(TypeId tid) const;
     void checkGenericTemplatesForPrivateDepLeaks();
     std::string canonicalTypeSigString(TypeId tid) const;

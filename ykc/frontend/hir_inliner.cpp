@@ -145,6 +145,7 @@ protected:
         out->isCtor = src.isCtor;
         out->isSingletonInit = src.isSingletonInit;
         out->isClosureEntry = src.isClosureEntry;
+        out->isFieldAccessor = src.isFieldAccessor;
         out->isFunctionReference = src.isFunctionReference;
         out->isTestEntry = src.isTestEntry;
         out->isExported = src.isExported;
@@ -237,6 +238,7 @@ protected:
         out->varId = doRemap && (src.kind == HirStmt::Kind::VarDecl || src.kind == HirStmt::Kind::For) ? ctx.mapLocal(src.varId) : src.varId;
         out->isVal = src.isVal;
         out->isLateinit = src.isLateinit;
+        out->isCtorSelf = src.isCtorSelf;
         out->varType = src.varType;
         out->varName = src.varName;
 
@@ -854,6 +856,33 @@ private:
             vd->varName = callee.params[ca.paramIndex].name;
             vd->value = clonePlainExpr(*ca.value);
             blk->stmts.push_back(std::move(vd));
+        }
+
+        // 成员调用的执行资格守卫随展开保留（D9）：与普通调用的成员入口一样，位于接收者与实参求值之后、函数体之前
+        if (callee.isClassMethod && !callee.isCtor && !callee.isSingletonInit && !callee.isFieldAccessor && !callee.params.empty()) {
+            const TypeInfo& rti = m_mod.types.get(m_mod.types.canonicalOf(callee.params[0].type));
+            if ((rti.kind == TypeKind::Class && !rti.isBuiltinArray) || rti.kind == TypeKind::Interface) {
+                auto recv = std::make_unique<HirExpr>();
+                recv->loc = callExpr.loc;
+                recv->type = callee.params[0].type;
+                if (auto it = ctx.paramToLocal.find(0u); it != ctx.paramToLocal.end()) {
+                    recv->kind = HirExpr::Kind::LocalRef;
+                    recv->symbolId = it->second;
+                } else {
+                    recv->kind = HirExpr::Kind::ThisRef;
+                }
+                auto guard = std::make_unique<HirExpr>();
+                guard->kind = HirExpr::Kind::ObjGuard;
+                guard->loc = callExpr.loc;
+                guard->type = m_mod.types.unitType();
+                guard->object = std::move(recv);
+                guard->stringValue = callee.name;
+                auto gs = std::make_unique<HirStmt>();
+                gs->kind = HirStmt::Kind::Expr;
+                gs->loc = callExpr.loc;
+                gs->expr = std::move(guard);
+                blk->stmts.push_back(std::move(gs));
+            }
         }
 
         // 3. 克隆被调函数原始模板体

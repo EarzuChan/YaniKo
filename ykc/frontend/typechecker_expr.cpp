@@ -823,7 +823,11 @@ bool TypeChecker::checkLValue(const AstExpr& expr, HirLValue& out, bool requireW
             out.rootType = tctx.structType;
             return true;
         }
-        if (m_state.inStructCtorOrInit && m_state.ctorSelfLocalId != INVALID_LIR_ID) {
+        // 构造函数（含委托之后的次构造函数体）中的 this 是自身局部变量而不是参数
+        if (!tctx.isParam) {
+            out.rootKind = HirLValue::RootKind::Local;
+            out.rootId = tctx.localId;
+        } else if (m_state.inStructCtorOrInit && m_state.ctorSelfLocalId != INVALID_LIR_ID) {
             out.rootKind = HirLValue::RootKind::Local;
             out.rootId = m_state.ctorSelfLocalId;
         } else {
@@ -4671,7 +4675,7 @@ std::unique_ptr<HirExpr> TypeChecker::checkLambdaExpr(const AstExpr& expr, TypeI
     if (!captures.empty()) {
         std::string envName = "$Env_" + fn->name;
         std::string envMangle = "__Env_" + std::to_string(lamNum);
-        envClsId = m_types.reserveClass(envName, envMangle, false, false, false, false, true);
+        envClsId = m_types.reserveClosureEnv(envName, envMangle);
         std::vector<StructFieldInfo> envFields;
         envFields.reserve(captures.size());
         capInits.reserve(captures.size());
@@ -4807,7 +4811,7 @@ std::unique_ptr<HirExpr> TypeChecker::checkFuncRefExpr(const AstExpr& expr, Type
             std::vector<std::unique_ptr<HirExpr>> capInits;
             if (!lf.captureOrigins.empty()) {
                 uint32_t envNum = m_nextLambdaId++;
-                envClsId = m_types.reserveClass("$Env_fref_" + std::to_string(envNum), "__Env_fref_" + std::to_string(envNum), false, false, false, false, true);
+                envClsId = m_types.reserveClosureEnv("$Env_fref_" + std::to_string(envNum), "__Env_fref_" + std::to_string(envNum));
                 std::vector<StructFieldInfo> envFields;
                 for (size_t ci = 0; ci < lf.captureOrigins.size(); ++ci) {
                     const auto& o = lf.captureOrigins[ci];
@@ -4892,7 +4896,7 @@ std::unique_ptr<HirExpr> TypeChecker::checkFuncRefExpr(const AstExpr& expr, Type
                     return errOut();
                 }
                 uint32_t envNum = m_nextLambdaId++;
-                TypeId envClsId = m_types.reserveClass("$Env_fref_" + std::to_string(envNum), "__Env_fref_" + std::to_string(envNum), false, false, false, false, true);
+                TypeId envClsId = m_types.reserveClosureEnv("$Env_fref_" + std::to_string(envNum), "__Env_fref_" + std::to_string(envNum));
                 m_types.finalizeClassLayout(envClsId, {StructFieldInfo{"__recv", tctx.structType, 0u, 0u, true, false}});
                 m_types.refreshCompositeLayouts();
                 std::vector<std::unique_ptr<HirExpr>> envInits;
@@ -5406,7 +5410,7 @@ std::unique_ptr<HirExpr> TypeChecker::checkFuncRefExpr(const AstExpr& expr, Type
         }
         const auto* ms = matches[0];
         uint32_t envNum = m_nextLambdaId++;
-        TypeId envClsId = m_types.reserveClass("$Env_fref_" + std::to_string(envNum), "__Env_fref_" + std::to_string(envNum), false, false, false, false, true);
+        TypeId envClsId = m_types.reserveClosureEnv("$Env_fref_" + std::to_string(envNum), "__Env_fref_" + std::to_string(envNum));
         m_types.finalizeClassLayout(envClsId, {StructFieldInfo{"__recv", recvType, 0u, 0u, true, false}});
         m_types.refreshCompositeLayouts();
         std::vector<std::unique_ptr<HirExpr>> envInits;
@@ -5481,7 +5485,7 @@ std::unique_ptr<HirExpr> TypeChecker::checkFuncRefExpr(const AstExpr& expr, Type
                 return errOut();
             }
             uint32_t envNum = m_nextLambdaId++;
-            TypeId envClsId = m_types.reserveClass("$Env_fref_" + std::to_string(envNum), "__Env_fref_" + std::to_string(envNum), false, false, false, false, true);
+            TypeId envClsId = m_types.reserveClosureEnv("$Env_fref_" + std::to_string(envNum), "__Env_fref_" + std::to_string(envNum));
             m_types.finalizeClassLayout(envClsId, {StructFieldInfo{"__recv", recvType, 0u, 0u, true, false}});
             m_types.refreshCompositeLayouts();
             std::vector<std::unique_ptr<HirExpr>> envInits;

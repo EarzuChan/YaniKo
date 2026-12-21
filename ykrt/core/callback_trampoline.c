@@ -816,6 +816,7 @@ void ykrt_callback_dispatch(uint32_t slot_id, YkRawCallbackFrame* raw) {
     void* ret_ptr = (sig.ret_kind != (uint8_t)YK_TYPE_UNIT) ? (void*)ret_buf : NULL;
 
     SetLastError(incoming_err);
+    ykrt_closure_check_eligible(space, closure);
     closure->entry(space, closure->env, closure->vm_ctx, args_ptr, ret_ptr);
     DWORD outgoing_err = GetLastError();
 

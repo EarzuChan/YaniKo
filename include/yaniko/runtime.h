@@ -8,8 +8,8 @@
 extern "C" {
 #endif
 
-#define YK_RUNTIME_ABI_VERSION 21u
-#define YK_BYTECODE_MAJOR_VERSION 2u
+#define YK_RUNTIME_ABI_VERSION 22u
+#define YK_BYTECODE_MAJOR_VERSION 3u
 #define YK_YKLIB_FORMAT_VERSION 1u
 
 typedef enum YkStatus {

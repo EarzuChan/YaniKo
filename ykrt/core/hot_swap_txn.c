@@ -6,6 +6,8 @@ void ykrt_hot_swap_txn_begin(YkSpace* space) {
         space->hot_swap_txn_serial = 1u;
     }
     space->hot_swap_txn_id = space->hot_swap_txn_serial;
+    /* 事务期间分配的类对象带出生标记，回滚时据此判定候选期间新建的本批类实例（LANG §10） */
+    ykrt_txn_born_clear_all(space);
 }
 
 void ykrt_hot_swap_txn_end(YkSpace* space, int commit) {

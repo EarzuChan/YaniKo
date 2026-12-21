@@ -233,7 +233,6 @@ struct ModuleRecord {
 
     std::vector<std::pair<std::string, std::string>> pendingSources;
     uint64_t pendingHash = 0;
-    uint64_t lastAttemptedHash = 0;
     bool loadedInSpace = false;
 
     std::shared_ptr<YkCompileResult> activeCompileResult;
@@ -278,7 +277,8 @@ struct PreparedCandidate {
     uint64_t requestSeq = 0;
     uint64_t baseGeneration = 0;
     uint64_t baseSpaceHotSwapGen = 0;
-    std::unordered_map<std::string, uint64_t> compiledSourceHashes;
+    // 读盘失败没有源码快照，只能按请求序号判断是否仍有效
+    std::optional<uint64_t> sourceDigest;
     YkDevStatus status = YK_DEV_STATUS_IDLE;
     bool readyToApply = false;
     std::string message;
@@ -369,6 +369,16 @@ public:
     void setTestHooks(const DevTestHooks* hooks) {
         std::lock_guard<std::mutex> lock(m_mutex);
         m_testHooks = (hooks != nullptr) ? *hooks : DevTestHooks{};
+    }
+
+    // 测试用：等待后台没有进行中或待处理的工作，并报告此时是否满足 D4 收敛不变式
+    bool waitQuiescent(uint32_t timeoutMs, bool* outConverged) {
+        std::unique_lock<std::mutex> lock(m_mutex);
+        bool ok = m_doneCv.wait_for(lock, std::chrono::milliseconds(timeoutMs), [&] { return m_stop || (!m_workRequested && !m_compiling); });
+        if (outConverged != nullptr) {
+            *outConverged = convergedUnlocked();
+        }
+        return ok;
     }
 
     void setEventCallback(YkDevEventFn cb, void* userData) {
@@ -481,7 +491,6 @@ public:
         rec.activeHash = hashSources(rec.activeSources);
         rec.pendingSources = rec.activeSources;
         rec.pendingHash = rec.activeHash;
-        rec.lastAttemptedHash = rec.activeHash;
 
         if (spec->deps != nullptr && spec->dep_count > 0u) {
             for (size_t i = 0; i < spec->dep_count; ++i) {
@@ -647,7 +656,6 @@ public:
             rec.activeVmMod = std::move(unit.vmMod);
             rec.activeSources = unit.sources;
             rec.activeHash = unit.sourcesHash;
-            rec.lastAttemptedHash = unit.sourcesHash;
             rec.activePlan = std::move(unit.plan);
             rec.activeContracts = std::move(unit.contracts);
 
@@ -696,6 +704,7 @@ public:
         it->second.pendingHash = hashSources(it->second.pendingSources);
 
         if (m_loaded) {
+            // 显式保存总要得到结果：即使内容与上次已交付错误的保存相同也重新判定
             m_workRequested = true;
             m_immediateWork = true;
             ++m_requestSeq;
@@ -747,14 +756,9 @@ public:
         std::optional<PreparedCandidate> cand;
         {
             std::lock_guard<std::mutex> lock(m_mutex);
-            if (!m_readyCandidate.has_value()) {
-                return YK_DEV_STATUS_IDLE;
-            }
-            if (!candidateCurrentUnlocked(*m_readyCandidate)) {
-                // 候选已落后于最新请求或活跃代数：不提交、不推进代数；若它仍是最新请求，只是活跃代数已变，则交后台按当前版本重新判定
-                if (m_readyCandidate->requestSeq == m_requestSeq) {
-                    requestRejudgeUnlocked();
-                }
+            if (!m_readyCandidate.has_value() || !candidateCurrentUnlocked(*m_readyCandidate)) {
+                // 没有候选或候选已落后于最新保存或活跃代数：不提交、不推进代数，按统一判定决定是否交后台重判
+                reconcileUnlocked();
                 return YK_DEV_STATUS_IDLE;
             }
             cand = std::move(m_readyCandidate);
@@ -767,6 +771,8 @@ public:
                 std::lock_guard<std::mutex> lock(m_mutex);
                 m_lastError = msg;
                 m_published.populate(YK_DEV_STATUS_RESTART_REQUIRED, m_generation, msg, cand->patches.empty() ? std::string{} : cand->patches.front().moduleName, {}, {});
+                markDeliveredUnlocked(*cand);
+                reconcileUnlocked();
             }
             if (outEvent != nullptr) {
                 *outEvent = &m_published.event;
@@ -782,6 +788,8 @@ public:
                 std::lock_guard<std::mutex> lock(m_mutex);
                 m_lastError = cand->message;
                 m_published.populate(cand->status, m_generation, cand->message, cand->failedModule, {}, std::move(cand->diagnostics));
+                markDeliveredUnlocked(*cand);
+                reconcileUnlocked();
             }
             if (outEvent != nullptr) {
                 *outEvent = &m_published.event;
@@ -812,7 +820,6 @@ public:
                 ++m_generation;
                 newGen = m_generation;
                 m_spaceHotSwapGen = ykrt_space_hot_swap_generation(m_space);
-                bool rejudge = m_readyCandidate.has_value() && m_readyCandidate->baseGeneration != m_generation;
                 m_lastError.clear();
                 updatedNames.reserve(cand->patches.size());
                 for (auto& p : cand->patches) {
@@ -821,18 +828,12 @@ public:
                     rec.activeVmMod = std::move(p.vmMod);
                     rec.activeSources = std::move(p.sources);
                     rec.activeHash = p.sourcesHash;
-                    rec.lastAttemptedHash = p.sourcesHash;
                     rec.activePlan = std::move(p.plan);
                     rec.activeContracts = std::move(p.contracts);
                     updatedNames.push_back(p.moduleName);
                 }
-                // D4：开始执行替换即为提交点；执行期间的保存（含按旧活跃代数编译的候选、因与旧版本相同而判为无变化的保存）在提交后一律按新版本重判，最新保存不丢失
-                for (const auto& [name, rec] : m_modules) {
-                    rejudge = rejudge || (rec.kind == ModuleKind::Bytecode && (rec.pendingHash != rec.activeHash || rec.pendingSources != rec.activeSources));
-                }
-                if (rejudge) {
-                    requestRejudgeUnlocked();
-                }
+                // D4：开始执行替换即为提交点；执行期间的保存（含按旧活跃代数编译的候选、因与旧版本相同而判为无变化的保存）在提交后按新版本统一重判，最新保存不丢失
+                reconcileUnlocked();
                 std::string summary = "hot-replaced ";
                 for (size_t i = 0; i < updatedNames.size(); ++i) {
                     if (i > 0u) {
@@ -859,6 +860,9 @@ public:
             std::lock_guard<std::mutex> lock(m_mutex);
             m_lastError = errMsg;
             m_published.populate(devSt, m_generation, errMsg, failedMod, {}, {});
+            // 回滚后活跃代数不变：本候选的结果已交付，期间到达的新保存按统一判定继续
+            markDeliveredUnlocked(*cand);
+            reconcileUnlocked();
         }
         if (outEvent != nullptr) {
             *outEvent = &m_published.event;
@@ -904,30 +908,68 @@ private:
         return st;
     }
 
-    // 丢弃依据旧活跃代数的候选并立即请求后台按最新源码与当前活跃版本重新判定或重编
-    void requestRejudgeUnlocked() {
-        m_readyCandidate.reset();
-        m_workRequested = true;
-        m_immediateWork = true;
-        m_cv.notify_all();
-    }
-
-    bool candidateCurrentUnlocked(const PreparedCandidate& cand) const {
-        return cand.requestSeq == m_requestSeq && cand.baseGeneration == m_generation;
-    }
-
-    /* 同一活跃代数下，若最新源码与候选实际编译的源码逐模块一致，则候选对新请求依然有效 */
-    bool candidateMatchesSourcesUnlocked(const PreparedCandidate& cand, const std::unordered_map<std::string, std::pair<std::vector<std::pair<std::string, std::string>>, uint64_t>>& latest) const {
-        if (cand.baseGeneration != m_generation || cand.compiledSourceHashes.empty()) {
-            return false;
+    /*
+     * D4 统一状态推进：保存、编译完成、候选发布、提交、回滚与宿主绕开会话的替换之后都经由同一套判定；
+     * 不变式：没有进行中的工作时，最新保存要么已经生效，要么存在对应的候选或已交付的错误
+     */
+    uint64_t pendingDigestUnlocked() const {
+        uint64_t h = 1469598103934665603ULL;
+        for (const auto& name : m_topoOrder) {
+            const auto& rec = m_modules.at(name);
+            if (rec.kind != ModuleKind::Bytecode) {
+                continue;
+            }
+            for (char c : name) {
+                h = (h ^ static_cast<uint8_t>(c)) * 1099511628211ULL;
+            }
+            h = (h ^ rec.pendingHash) * 1099511628211ULL;
         }
-        for (const auto& [name, srcAndHash] : latest) {
-            auto it = cand.compiledSourceHashes.find(name);
-            if (it == cand.compiledSourceHashes.end() || it->second != srcAndHash.second) {
+        return h;
+    }
+
+    bool pendingEqualsActiveUnlocked() const {
+        for (const auto& [name, rec] : m_modules) {
+            (void)name;
+            if (rec.kind == ModuleKind::Bytecode && (rec.pendingHash != rec.activeHash || rec.pendingSources != rec.activeSources)) {
                 return false;
             }
         }
         return true;
+    }
+
+    bool candidateCurrentUnlocked(const PreparedCandidate& cand) const {
+        if (m_diskRescanNeeded) {
+            return !cand.sourceDigest && cand.requestSeq == m_requestSeq;
+        }
+        return cand.baseGeneration == m_generation && cand.sourceDigest == pendingDigestUnlocked() && !pendingEqualsActiveUnlocked();
+    }
+
+    bool convergedUnlocked() const {
+        if (m_readyCandidate.has_value() && candidateCurrentUnlocked(*m_readyCandidate)) {
+            return true;
+        }
+        // 未成功读取最新保存时，旧快照与活跃源码相同也不能证明已经生效
+        if (m_diskRescanNeeded) {
+            return m_deliveredSeq == m_requestSeq;
+        }
+        return pendingEqualsActiveUnlocked() || (m_deliveredGeneration == m_generation && m_deliveredSeq == m_requestSeq);
+    }
+
+    void markDeliveredUnlocked(const PreparedCandidate& cand) {
+        m_deliveredGeneration = m_generation;
+        m_deliveredSeq = cand.requestSeq;
+    }
+
+    // 过期候选丢弃；尚未收敛且后台空闲时请求立即重判（后台正在编译时由其完成后再判）
+    void reconcileUnlocked() {
+        if (m_readyCandidate.has_value() && !candidateCurrentUnlocked(*m_readyCandidate)) {
+            m_readyCandidate.reset();
+        }
+        if (!convergedUnlocked() && !m_compiling && !m_workRequested) {
+            m_workRequested = true;
+            m_immediateWork = true;
+            m_cv.notify_all();
+        }
     }
 
     template <typename Fn> void runTestHook(std::unique_lock<std::mutex>& lock, Fn&& fn) {
@@ -1599,11 +1641,9 @@ private:
 
             uint64_t seq = m_requestSeq;
             bool rescanDisk = m_diskRescanNeeded;
-            bool wasExplicit = m_immediateWork;
             m_workRequested = false;
             m_immediateWork = false;
             m_hasDebounce = false;
-            m_diskRescanNeeded = false;
             m_compiling = true;
 
             struct DiskTask {
@@ -1644,6 +1684,13 @@ private:
                 break;
             }
 
+            if (rescanDisk && seq != m_requestSeq) {
+                // 读盘期间又有保存：新请求已排队，不发布旧快照或旧错误
+                m_completedSeq = seq;
+                m_compiling = false;
+                m_doneCv.notify_all();
+                continue;
+            }
             if (!diskIoErr.empty()) {
                 PreparedCandidate ioCand;
                 ioCand.status = YK_DEV_STATUS_COMPILE_ERROR;
@@ -1660,6 +1707,9 @@ private:
                 continue;
             }
 
+            if (rescanDisk) {
+                m_diskRescanNeeded = false;
+            }
             for (auto& [dname, dsrcs] : diskLoaded) {
                 auto& rec = m_modules.at(dname);
                 if (rec.origin != SourceOrigin::Memory) {
@@ -1668,7 +1718,6 @@ private:
                 }
             }
 
-            bool anyChangedSinceLastAttempt = false;
             std::unordered_set<std::string> dirtySet;
             std::unordered_map<std::string, std::pair<std::vector<std::pair<std::string, std::string>>, uint64_t>> latestSources;
             for (const auto& name : m_topoOrder) {
@@ -1676,41 +1725,25 @@ private:
                 if (rec.kind != ModuleKind::Bytecode) {
                     continue;
                 }
-                if (rec.pendingHash != rec.lastAttemptedHash) {
-                    anyChangedSinceLastAttempt = true;
-                }
                 if (rec.pendingHash != rec.activeHash || rec.pendingSources != rec.activeSources) {
                     dirtySet.insert(name);
                 }
                 latestSources.emplace(name, std::make_pair(rec.pendingSources, rec.pendingHash));
             }
 
-            for (const auto& name : m_topoOrder) {
-                auto& rec = m_modules.at(name);
-                if (rec.kind == ModuleKind::Bytecode) {
-                    rec.lastAttemptedHash = latestSources.at(name).second;
-                }
-            }
-
-            if (dirtySet.empty()) {
-                // 最新源码与活跃版本一致（如 A -> B -> A）：任何尚未提交的旧候选都已过期
+            // 与提交、回滚等事件共用收敛判定：已生效、已有对应候选或结果已交付时无须编译
+            if (m_readyCandidate.has_value() && !candidateCurrentUnlocked(*m_readyCandidate)) {
                 m_readyCandidate.reset();
-            } else if (m_readyCandidate.has_value() && seq == m_requestSeq && candidateMatchesSourcesUnlocked(*m_readyCandidate, latestSources)) {
-                // 连续相同保存：已有候选正是按这组源码与当前活跃代数编译的，续期到最新请求即可
-                m_readyCandidate->requestSeq = seq;
-                m_completedSeq = seq;
-                m_compiling = false;
-                m_doneCv.notify_all();
-                continue;
             }
-            if (dirtySet.empty() || (!wasExplicit && !anyChangedSinceLastAttempt)) {
-                if (m_readyCandidate.has_value() && !candidateMatchesSourcesUnlocked(*m_readyCandidate, latestSources)) {
-                    m_readyCandidate.reset();
+            if (convergedUnlocked()) {
+                bool hasCandidate = m_readyCandidate.has_value();
+                if (hasCandidate) {
+                    m_readyCandidate->requestSeq = seq;
                 }
-                // 无须编译即完成的请求同样经过测试同步点（未发布候选）
+                // 无须编译即完成的请求同样经过测试同步点（续期的候选视为本请求的发布）
                 runTestHook(lock, [&](const DevTestHooks& h) {
                     if (h.afterPublish != nullptr) {
-                        h.afterPublish(h.user, seq, false);
+                        h.afterPublish(h.user, seq, hasCandidate);
                     }
                 });
                 m_completedSeq = seq;
@@ -1723,6 +1756,7 @@ private:
             ActiveGraphSnapshot graphSnap = captureGraphSnapshotUnlocked();
             uint64_t baseGen = m_generation;
             uint64_t baseSpaceGen = m_spaceHotSwapGen;
+            uint64_t baseDigest = pendingDigestUnlocked();
             runTestHook(lock, [&](const DevTestHooks& h) {
                 if (h.beforeCompile != nullptr) {
                     h.beforeCompile(h.user, seq);
@@ -1733,9 +1767,7 @@ private:
             cand.requestSeq = seq;
             cand.baseGeneration = baseGen;
             cand.baseSpaceHotSwapGen = baseSpaceGen;
-            for (const auto& [name, srcAndHash] : latestSources) {
-                cand.compiledSourceHashes.emplace(name, srcAndHash.second);
-            }
+            cand.sourceDigest = baseDigest;
             {
                 DevTestHooks hooks;
                 {
@@ -1748,14 +1780,13 @@ private:
             }
             lock.lock();
 
-            // 发布前核验：期间若有更新请求或活跃代数变化，则丢弃本候选
+            // 发布前核验：期间若有新的保存或活跃代数变化，则丢弃本候选并按统一判定重判，最新保存不丢失
+            m_compiling = false;
             bool published = candidateCurrentUnlocked(cand);
             if (published) {
                 m_readyCandidate = std::move(cand);
-            } else if (cand.requestSeq == m_requestSeq) {
-                // 请求仍是最新但活跃代数已变：按新的活跃版本重新编译，不丢失最新源码
-                m_workRequested = true;
-                m_immediateWork = true;
+            } else {
+                reconcileUnlocked();
             }
             runTestHook(lock, [&](const DevTestHooks& h) {
                 if (h.afterPublish != nullptr) {
@@ -1789,6 +1820,9 @@ private:
     uint64_t m_requestSeq = 0;
     uint64_t m_completedSeq = 0;
     uint64_t m_generation = 0;
+    // 最近一次已交付结果（错误或拒绝）对应的活跃代数与保存请求
+    uint64_t m_deliveredGeneration = 0;
+    std::optional<uint64_t> m_deliveredSeq;
     uint64_t m_spaceHotSwapGen = 0;
     DevTestHooks m_testHooks{};
 
@@ -1821,6 +1855,10 @@ void setDevTestHooks(YkDevSession* session, const DevTestHooks* hooks) {
     if (session != nullptr) {
         session->impl.setTestHooks(hooks);
     }
+}
+
+bool waitDevSessionQuiescent(YkDevSession* session, uint32_t timeoutMs, bool* outConverged) {
+    return session != nullptr && session->impl.waitQuiescent(timeoutMs, outConverged);
 }
 
 } // namespace yk::dev

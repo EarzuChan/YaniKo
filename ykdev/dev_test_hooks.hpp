@@ -16,4 +16,7 @@ struct DevTestHooks {
 
 void setDevTestHooks(YkDevSession* session, const DevTestHooks* hooks);
 
+/* 仅供测试：等待后台没有进行中或待处理的工作；outConverged 报告此时最新保存是否已生效、已有对应候选或结果已交付（D4 不变式） */
+bool waitDevSessionQuiescent(YkDevSession* session, uint32_t timeoutMs, bool* outConverged);
+
 } // namespace yk::dev
