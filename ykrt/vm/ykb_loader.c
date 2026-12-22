@@ -2379,17 +2379,26 @@ YkVmModule* ykvm_load_module(const uint8_t* data, size_t size, char* err_buf, si
         }
     }
 
-    /* 热替换稳定迁移身份与结构布局指纹尾段（.ykb 2.0 强制要求） */
+    /* 热替换稳定迁移身份、匿名捕获/体指纹与结构布局指纹尾段（.ykb 5.0 强制要求） */
     for (uint32_t ti = 0u; ti < mod->type_count; ++ti) {
         YkVmTypeEntry* te = &mod->types[ti];
         if (!read_u8(&r, &te->mig_kind) || te->mig_kind > (uint8_t)YK_YKB_TMIG_LOCAL_NOMINAL || !read_str(&r, &te->mig_primary_key, NULL) || !read_str(&r, &te->mig_fallback_key, NULL) || !read_u64(&r, &te->mig_layout_hash) ||
-            !read_str(&r, &te->decl_module, NULL) || te->decl_module[0] == '\0' || !read_u64(&r, &te->rep_hash)) {
+            !read_str(&r, &te->decl_module, NULL) || te->decl_module[0] == '\0' || !read_u64(&r, &te->rep_hash) || !read_u64(&r, &te->inst_rep_key_hash) || !read_u64(&r, &te->inst_rep_hash) || !read_str(&r, &te->inst_rep_name, NULL) ||
+            !read_u64(&r, &te->mig_self_body_hash) || !read_u64(&r, &te->mig_outer_body_hash)) {
             snprintf(err_buf, err_cap, "invalid bytecode: malformed type migration metadata");
+            ykvm_free_module(mod);
+            return NULL;
+        }
+        if ((te->inst_rep_hash == 0u) != (te->inst_rep_key_hash == 0u) || (te->inst_rep_hash != 0u && te->inst_rep_name[0] == '\0')) {
+            snprintf(err_buf, err_cap, "invalid bytecode: malformed instance representation metadata");
             ykvm_free_module(mod);
             return NULL;
         }
         te->desc.decl_module = te->decl_module;
         if (te->rep_hash != 0u) {
+            ++mod->type_rep_count;
+        }
+        if (te->inst_rep_hash != 0u) {
             ++mod->type_rep_count;
         }
     }
@@ -2407,6 +2416,12 @@ YkVmModule* ykvm_load_module(const uint8_t* data, size_t size, char* err_buf, si
                 mod->type_reps[ri].type_id = rte->desc.type_id;
                 mod->type_reps[ri].rep_hash = rte->rep_hash;
                 mod->type_reps[ri].name = (rte->mig_fallback_key != NULL && rte->mig_fallback_key[0] != '\0') ? rte->mig_fallback_key : rte->mig_primary_key;
+                ++ri;
+            }
+            if (rte->inst_rep_hash != 0u) {
+                mod->type_reps[ri].type_id = rte->inst_rep_key_hash;
+                mod->type_reps[ri].rep_hash = rte->inst_rep_hash;
+                mod->type_reps[ri].name = rte->inst_rep_name;
                 ++ri;
             }
         }
@@ -2432,8 +2447,9 @@ YkVmModule* ykvm_load_module(const uint8_t* data, size_t size, char* err_buf, si
     for (uint32_t fi = 0u; fi < mod->func_count; ++fi) {
         YkVmFunction* fn = &mod->funcs[fi];
         uint8_t kind_byte = 0u;
-        if (!read_u8(&r, &kind_byte) || !read_str(&r, &fn->mig_primary_key, NULL) || !read_str(&r, &fn->mig_fallback_key, NULL) || !read_u64(&r, &fn->mig_call_sig_hash) || !read_u64(&r, &fn->mig_vslot_sig_hash) ||
-            !read_u32(&r, &fn->mig_closure_env_type_idx) || !read_u64(&r, &fn->mig_closure_env_layout_hash)) {
+        if (!read_u8(&r, &kind_byte) || !read_u8(&r, &fn->mig_flags) || (fn->mig_flags & 0xFCu) != 0u || !read_str(&r, &fn->mig_primary_key, NULL) || !read_str(&r, &fn->mig_fallback_key, NULL) || !read_u64(&r, &fn->mig_call_sig_hash) ||
+            !read_u64(&r, &fn->mig_vslot_sig_hash) || !read_u32(&r, &fn->mig_closure_env_type_idx) || !read_u64(&r, &fn->mig_closure_env_layout_hash) || !read_u32(&r, &fn->mig_owner_type_idx) || !read_u64(&r, &fn->mig_self_body_hash) ||
+            !read_u64(&r, &fn->mig_outer_body_hash)) {
             snprintf(err_buf, err_cap, "invalid bytecode: malformed function migration metadata");
             ykvm_free_module(mod);
             return NULL;
@@ -2447,6 +2463,11 @@ YkVmModule* ykvm_load_module(const uint8_t* data, size_t size, char* err_buf, si
         if (fn->mig_closure_env_type_idx != UINT32_MAX &&
             (fn->mig_closure_env_type_idx >= mod->type_count || mod->types[fn->mig_closure_env_type_idx].desc.kind != YK_TYPE_CLASS || mod->types[fn->mig_closure_env_type_idx].desc.heap_size < sizeof(YkObjHeader))) {
             snprintf(err_buf, err_cap, "invalid bytecode: invalid closure env type index");
+            ykvm_free_module(mod);
+            return NULL;
+        }
+        if (fn->mig_owner_type_idx != UINT32_MAX && fn->mig_owner_type_idx >= mod->type_count) {
+            snprintf(err_buf, err_cap, "invalid bytecode: invalid owner type index");
             ykvm_free_module(mod);
             return NULL;
         }
@@ -2542,6 +2563,7 @@ void ykvm_free_module(YkVmModule* mod) {
             free(mod->types[i].mig_primary_key);
             free(mod->types[i].mig_fallback_key);
             free(mod->types[i].decl_module);
+            free(mod->types[i].inst_rep_name);
         }
         free(mod->types);
         free(mod->type_reps);

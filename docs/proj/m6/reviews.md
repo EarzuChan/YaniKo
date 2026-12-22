@@ -399,3 +399,47 @@ VM 和 AOT 文件均得到 `reload=0 read=0 isItem=0 isString=1`。两版都给�
 - 完整宿主 ASan 通过，插桩核心、VM、开发服务和宿主测试，不含编译器库。上述三轮 `rep`、`sig` 均为 0 失败。另跑 V01 的热替换和失败重装探针，常规、GC 压力均复现错误读值。
 - C11 头、x64 与 ARM64 的 AOT freestanding 头、核心与 VM 符号隔离、`xmake format-check`（149 文件）、`git diff --check` 通过。`legacy_m6_b7r` 六份样本与记录的 SHA-256 一致，两份 `.ykb` 仍受 Git 忽略规则影响。
 - 五审小修后未重新交叉构建 ARM64，未跑 ARM64 真机和 N3 性能。未提交，未转入第八批。
+
+## 第六轮复审
+
+**未通过。** 对比 `8386214` 与送审工作树，按 LANG §8、§10 及 B8-12、B8-14 判定。以下探针在 Windows x64 Release 常规及 GC 压力下复现。状态 0 / 1 分别指直接 VM 成功、开发服务已应用。
+
+### W01 · P0 · 全特化实例丢失固定字段的引用实参
+
+`class Split<T>(val v: T, val xs: List<String>)` 外包 `class Carrier(val t: Split<Int>)`。宿主保活含 "abc" 的 Carrier，初始化 panic，强制 GC。仅把 xs 改为 List<Item>，同空间重装后经返回 Item 的函数读取旧 xs[0] 再转 AnyRef。
+
+VM、AOT 文件均为 `reload=0 read=0 isItem=0 isString=1`。应在初始化前拒绝。直接热替换有构造签名检查挡住，不能用它替代失败重装测试。
+
+`typechecker_modules.cpp` 的 `buildGenericDeclLogicalKeys` 在无擦除形参的分支对整个字段递归应用 `maskInnerErased=true`。必须区分从形参代入的共享部分和声明写死的类型，覆盖字段、接口与嵌套值类型。全局关闭实参归一化会破坏合法共享。
+
+### W02 · P0 · 共享泛型的捕获和调用签名丢失参数位置
+
+`Cell<T>(var v:T)`，泛型函数 `make<A:AnyRef,B:AnyRef>(a:A,b:B,c:Cell<B>)` 令 x=a、y=b，返回同时读取 x、y 为 AnyRef 并执行 c.v=y 的 Lambda。持有 make<String,Item>("x", Item(1), cell) 的结果。新版令 x=b，写 c.v=x，捕获顺序不变。
+
+新空间读 cell.v 得 Item（2）。热替换成功（0 / 1），执行旧闭包后经声明返回 Item 的函数读得 String（99）。将 make 改成泛型类方法同样复现。另测仅将函数或方法返回类型从 A 改成 B，仍为 0 / 1。
+
+`lowering.cpp` 的 `formatCaptureIds` 和 `migCallSigHash` 消费已共享的类型，见证槽只能描述实际需要见证的位置。须保留类型检查时的逻辑形参来源，覆盖推断局部量及调用契约，不能仅补物理布局哈希。
+
+### W03 · P0 · 不同捕获来源被配成唯一对应项
+
+`mk(p)` 的两个分支各声明 x=1、x=2，分别返回 { x }、{ 7 }。持有 mk(true)。新版分别返回 { 7 }、{ x + 100 }。直接 VM 与开发服务均成功，旧回调返回 101。应拒绝并保留 1。
+
+`typechecker.cpp` 的 shadowRank 只数外层同名声明，兄弟块同名变量仍同键。另测绑定引用从 a::get 改为 b::get，同时 get 加 100，旧回调返回 101，新建返回 102。`lowering.cpp` 用独立的 BodyAlphaCtx 归一化接收者，首个局部引用总得到相同编号。
+
+须在外层声明内证明捕获来源一致，再判定唯一性。保留仅改 get 方法体、插入无关局部变量的成功对照。不得仅凭分桶后各剩一个候选放行。
+
+### W04 · P1 · 拆分实例依赖首次实例化顺序
+
+沿用 `runSplitGenericInstanceRepMatrix` 的 pick(String) 返回 String、pick(AnyRef) 返回 Item 和推断字段 chosen=pick(v)。先声明 sStr 再 sItem 可读 12，交换这两行后在全新 VM 空间装载即报 `Split$String` 表示冲突（4）。
+
+`buildGenericDeclLogicalKeys` 在按擦除参数共享的缓存里存放与首个具体实例比对后的结果，命中时又单独改写字段为 `#inst-dep`。声明级事实必须独立于实例访问顺序，实例差异单独校验。应验证两种顺序均能冷装载并读 12。
+
+### W05 · 已小修 · 匿名闭包重排遗漏判别信息
+
+同签名同捕获的闭包只在枚举 is、when 变体或具体类型见证上不同，互换后曾误进入新体。补齐 `lowering.cpp` 的变体序号、when 见证及 TypeWitnessConst 目标类型。新增 `hotswap_b_tests.cpp` 三组 VM / 开发服务拒绝、零初始化及恢复对照，矩阵失败断言 42 → 0。
+
+### 六审验证范围
+
+本地 `build/independent6/` 保存重链探针及源码对。W01 用 `value-final.exe all`，W02～W04 用 `matrix-final.exe all` 中的 write、write2、method、generic、sibling2、bound、split。见 normal-value.log、stress-value.log、matrix-final.log、stress-matrix.log。探针未纳入 Git。
+
+Clang 一度内存不足，重试 `xmake build -j 1` 通过。正式 `host_tests --only-hotswap-b` 常规及 GC 压力均 0 失败，`host_tests_asan` 同组通过（不含编译器插桩）。格式检查 150 文件通过，legacy_m6_b8 的 12 份源码与产物哈希符合记录。未重跑 test-all、ARM64 与 N3，未提交。

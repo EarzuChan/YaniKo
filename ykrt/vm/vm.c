@@ -6,60 +6,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-/*
- * 顶层状态按当前执行视图解析：提交后转发链已折叠为一跳，候选视图期间旧版本临时转发到候选版本，因此按链解析到第一个未转发槽位；
- * 转发表本身就是视图：已转发版本中没有目标的槽位表示该状态在当前视图中已被删除，候选期与提交后同样返回 0，不回退到旧存储
- */
-static int vm_resolve_forwarded_global(YkVmLoadedModule* lm, uint32_t gi, YkVmLoadedModule** out_lm, uint32_t* out_gi) {
-    int live = 1;
-    while (lm->forwarded != 0u && lm->global_fwd != NULL && gi < lm->module->global_count) {
-        const YkVmForward* f = &lm->global_fwd[gi];
-        if (f->lm == NULL) {
-            live = 0;
-            break;
-        }
-        lm = f->lm;
-        gi = f->idx;
-    }
-    *out_lm = lm;
-    *out_gi = gi;
-    return live;
-}
-
-static int vm_resolve_forwarded_singleton(YkVmLoadedModule* lm, uint32_t si, YkVmLoadedModule** out_lm, uint32_t* out_si) {
-    int live = 1;
-    while (lm->forwarded != 0u && lm->singleton_fwd != NULL && si < lm->module->singleton_count) {
-        const YkVmForward* f = &lm->singleton_fwd[si];
-        if (f->lm == NULL) {
-            live = 0;
-            break;
-        }
-        lm = f->lm;
-        si = f->idx;
-    }
-    *out_lm = lm;
-    *out_si = si;
-    return live;
-}
-
-static void vm_resolve_forwarded_func(YkVmLoadedModule* lm, uint32_t fi, YkVmLoadedModule** out_lm, uint32_t* out_fi) {
-    while (lm->forwarded != 0u && lm->func_fwd != NULL && fi < lm->module->func_count && lm->func_fwd[fi].lm != NULL) {
-        const YkVmForward* f = &lm->func_fwd[fi];
-        lm = f->lm;
-        fi = f->idx;
-    }
-    *out_lm = lm;
-    *out_fi = fi;
-}
-
-_Noreturn static void vm_panic_global_deleted(YkSpace* space, const YkVmLoadedModule* lm, uint32_t gi) {
-    char msg[256];
-    const char* mod_name = (lm->module != NULL && lm->module->name != NULL) ? lm->module->name : "<module>";
-    const char* gname = (lm->module != NULL && lm->module->global_descs != NULL && gi < lm->module->global_count && lm->module->global_descs[gi].name != NULL) ? lm->module->global_descs[gi].name : "<global>";
-    snprintf(msg, sizeof(msg), "top-level variable '%s' of module '%s' no longer exists after hot-replace", gname, mod_name);
-    yk_panic(space, msg);
-}
-
 _Noreturn static void vm_panic_global_unready(YkSpace* space, const YkVmLoadedModule* lm, uint32_t gi) {
     char msg[256];
     const char* mod_name = (lm != NULL && lm->module != NULL && lm->module->name != NULL) ? lm->module->name : "<module>";
@@ -68,11 +14,6 @@ _Noreturn static void vm_panic_global_unready(YkSpace* space, const YkVmLoadedMo
         yk_panic(space, msg);
     }
     const char* gname = (lm->module != NULL && lm->module->global_descs != NULL && gi < lm->module->global_count && lm->module->global_descs[gi].name != NULL) ? lm->module->global_descs[gi].name : "<global>";
-    if (lm->retired_hot_swap != 0u) {
-        /* D3：旧代码访问新版本中已删除的顶层变量 */
-        snprintf(msg, sizeof(msg), "top-level variable '%s' of module '%s' no longer exists after hot-replace", gname, mod_name);
-        yk_panic(space, msg);
-    }
     uint8_t state = (lm->global_states != NULL && lm->module != NULL && gi < lm->module->global_count) ? lm->global_states[gi] : (uint8_t)YK_GLOBAL_UNINIT;
     if (state == (uint8_t)YK_GLOBAL_INITIALIZING) {
         snprintf(msg, sizeof(msg), "top-level variable '%s' referenced during its own initialization", gname);
@@ -1295,10 +1236,6 @@ static YkVmValue run_vm_loop(YkSpace* space, YkVmSpaceState* st, YkVmExecFrame* 
             uint32_t gi = yk_insn_u32(insn);
             YkVmLoadedModule* eff_lm = lm;
             uint32_t eff_gi = gi;
-            if (lm->forwarded != 0u && !vm_resolve_forwarded_global(lm, gi, &eff_lm, &eff_gi)) {
-                ef->yk_frame.line = lookup_line(fn, pc);
-                vm_panic_global_deleted(space, eff_lm, eff_gi);
-            }
             const YkVmModule* eff_mod = eff_lm->module;
             if (eff_lm->ver.failed != 0u || eff_lm->global_states == NULL || eff_gi >= eff_mod->global_count || eff_lm->global_states[eff_gi] != (uint8_t)YK_GLOBAL_READY) {
                 ef->yk_frame.line = lookup_line(fn, pc);
@@ -1320,10 +1257,6 @@ static YkVmValue run_vm_loop(YkSpace* space, YkVmSpaceState* st, YkVmExecFrame* 
             uint32_t gi = yk_insn_u32(insn);
             YkVmLoadedModule* eff_lm = lm;
             uint32_t eff_gi = gi;
-            if (lm->forwarded != 0u && !vm_resolve_forwarded_global(lm, gi, &eff_lm, &eff_gi)) {
-                ef->yk_frame.line = lookup_line(fn, pc);
-                vm_panic_global_deleted(space, eff_lm, eff_gi);
-            }
             const YkVmModule* eff_mod = eff_lm->module;
             uint8_t is_init_store = (uint8_t)((subop & 0x80u) != 0u);
             uint8_t real_subop = (uint8_t)(subop & 0x7Fu);
@@ -1369,10 +1302,7 @@ static YkVmValue run_vm_loop(YkSpace* space, YkVmSpaceState* st, YkVmExecFrame* 
         }
         case YK_OP_GLOBAL_IS_READY: {
             uint32_t gi = yk_insn_u32(insn);
-            YkVmLoadedModule* eff_lm = lm;
-            uint32_t eff_gi = gi;
-            int live = (lm->forwarded != 0u) ? vm_resolve_forwarded_global(lm, gi, &eff_lm, &eff_gi) : 1;
-            uint8_t rdy = (live && eff_lm->ver.failed == 0u && eff_lm->global_states != NULL && eff_lm->module != NULL && eff_gi < eff_lm->module->global_count && eff_lm->global_states[eff_gi] == (uint8_t)YK_GLOBAL_READY) ? 1u : 0u;
+            uint8_t rdy = (lm->ver.failed == 0u && lm->global_states != NULL && lm->module != NULL && gi < lm->module->global_count && lm->global_states[gi] == (uint8_t)YK_GLOBAL_READY) ? 1u : 0u;
             regs[a].u64 = 0ULL;
             regs[a].b = rdy;
             ++pc;
@@ -2280,18 +2210,11 @@ static YkVmValue run_vm_loop(YkSpace* space, YkVmSpaceState* st, YkVmExecFrame* 
             uint32_t sidx = yk_insn_u32(insn);
             YkVmLoadedModule* target_lm = lm;
             uint32_t target_sidx = sidx;
-            int live = (lm->forwarded != 0u) ? vm_resolve_forwarded_singleton(lm, sidx, &target_lm, &target_sidx) : 1;
             const YkVmModule* target_mod = target_lm->module;
             if (target_lm->ver.failed != 0u || target_sidx >= target_mod->singleton_count) {
                 char msg[256];
                 snprintf(msg, sizeof(msg), "cannot access singleton '%s' of failed module '%s'",
                          (target_sidx < target_mod->singleton_count && target_mod->singletons[target_sidx].name != NULL) ? target_mod->singletons[target_sidx].name : "<object>", target_mod->name != NULL ? target_mod->name : "<module>");
-                yk_panic(space, msg);
-            }
-            if (!live || target_lm->retired_hot_swap != 0u) {
-                char msg[256];
-                snprintf(msg, sizeof(msg), "singleton '%s' of module '%s' no longer exists after hot-replace", target_mod->singletons[target_sidx].name != NULL ? target_mod->singletons[target_sidx].name : "<object>",
-                         target_mod->name != NULL ? target_mod->name : "<module>");
                 yk_panic(space, msg);
             }
             YkSingletonSlot* sslot = &target_lm->singletons[target_sidx];
@@ -2905,9 +2828,6 @@ static YkVmValue run_vm_loop(YkSpace* space, YkVmSpaceState* st, YkVmExecFrame* 
             ef->yk_frame.line = lookup_line(fn, pc);
             YkVmLoadedModule* target_lm = lm;
             uint32_t callee_idx = (uint32_t)c;
-            if (lm->forwarded != 0u) {
-                vm_resolve_forwarded_func(lm, callee_idx, &target_lm, &callee_idx);
-            }
             const YkVmModule* target_mod = target_lm->module;
             const YkVmFunction* callee = &target_mod->funcs[callee_idx];
             if (callee->is_native) {
@@ -3583,16 +3503,6 @@ static void vm_visit_import_versions(const YkVmLoadedModule* lm, YkVersionVisitF
     }
 }
 
-static void vm_visit_forward_versions(const YkVmForward* fwd, uint32_t count, YkVersionVisitFn ver_visitor, void* ctx) {
-    const YkVmLoadedModule* last = NULL;
-    for (uint32_t i = 0u; fwd != NULL && i < count; ++i) {
-        if (fwd[i].lm != NULL && fwd[i].lm != last) {
-            last = fwd[i].lm;
-            ver_visitor(ctx, fwd[i].lm, 0u);
-        }
-    }
-}
-
 /* 根集：活跃模块、热替换期间保活的旧模块快照与活跃执行帧；退役版本不是强根，只在被引用时由 GC 追踪 */
 static void vm_scan_roots(void* vm_state, YkRootVisitFn visitor, YkVersionVisitFn ver_visitor, void* ctx) {
     YkVmSpaceState* st = (YkVmSpaceState*)vm_state;
@@ -3637,7 +3547,7 @@ static void vm_scan_roots(void* vm_state, YkRootVisitFn visitor, YkVersionVisitF
     }
 }
 
-/* 退役版本首次被标记：保留其常量串、导入目标与折叠后的转发目标 */
+/* 退役版本首次被标记：保留其常量串与导入目标 */
 static void vm_trace_retired_version(void* vm_state, void* version, YkRootVisitFn visitor, YkVersionVisitFn ver_visitor, void* ctx) {
     (void)vm_state;
     const YkVmLoadedModule* lm = (const YkVmLoadedModule*)version;
@@ -3646,9 +3556,6 @@ static void vm_trace_retired_version(void* vm_state, void* version, YkRootVisitF
     }
     vm_scan_loaded_module_roots((YkVmLoadedModule*)lm, 1, visitor, ctx);
     vm_visit_import_versions(lm, ver_visitor, ctx);
-    vm_visit_forward_versions(lm->func_fwd, lm->module->func_count, ver_visitor, ctx);
-    vm_visit_forward_versions(lm->global_fwd, lm->module->global_count, ver_visitor, ctx);
-    vm_visit_forward_versions(lm->singleton_fwd, lm->module->singleton_count, ver_visitor, ctx);
 }
 
 #ifdef YK_FAULT_TEST
@@ -3675,9 +3582,6 @@ void ykvm_free_loaded_module(YkVmLoadedModule* lm) {
     free(lm->imports);
     free(lm->singletons);
     free(lm->closure_targets);
-    free(lm->global_fwd);
-    free(lm->singleton_fwd);
-    free(lm->func_fwd);
     free(lm);
 }
 
@@ -4374,15 +4278,12 @@ static void vm_invoke_trampoline(YkSpace* space, void* vm_state, void* vm_ctx, v
     }
 }
 
-/* 动态分派进入 VM 版本：与直接调用一样按当前执行视图解析转发，描述符来自旧版本的对象也进入当前实现（被删除或不兼容时沿用旧实现） */
+/* 动态分派进入 VM 版本：热替换 B 提交后所有兼容对象描述符已迁移到新版本 */
 static void vm_call_vmethod(YkSpace* space, void* vm_state, void* vm_module, uint32_t vm_func_idx, void* args, void* ret) {
     YkVmSpaceState* st = (YkVmSpaceState*)vm_state;
     YkVmLoadedModule* lm = (YkVmLoadedModule*)vm_module;
     if (st == NULL || lm == NULL || lm->module == NULL || vm_func_idx >= lm->module->func_count) {
         yk_panic(space, "missing virtual dispatch target");
-    }
-    if (lm->forwarded != 0u) {
-        vm_resolve_forwarded_func(lm, vm_func_idx, &lm, &vm_func_idx);
     }
     YkStatus s = invoke_vm_entry_ex(space, st, lm, vm_func_idx, 0u, NULL, args, ret, NULL);
     if (s != YK_OK) {

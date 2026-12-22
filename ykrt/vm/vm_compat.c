@@ -12,6 +12,13 @@ static const char* type_name_or(const YkVmTypeEntry* te, const char* fallback) {
     return (te->desc.name != NULL) ? te->desc.name : fallback;
 }
 
+static const char* func_name_or(const YkVmFunction* fn) {
+    if (fn->name != NULL && fn->name[0] != '\0') {
+        return fn->name;
+    }
+    return (fn->mig_primary_key != NULL && fn->mig_primary_key[0] != '\0') ? fn->mig_primary_key : "<function>";
+}
+
 static void set_reason(char* reason, size_t cap, const char* what, const char* name, const char* module) {
     if (reason != NULL && cap > 0u) {
         snprintf(reason, cap, "%s '%s' in module '%s'", what, name, module != NULL ? module : "<module>");
@@ -119,7 +126,6 @@ static const char* eff_fb_key(const char* pk, const char* fk) {
     return (fk != NULL && fk[0] != '\0') ? fk : pk;
 }
 
-/* 先按 primary_key 精确配对，否则仅在新旧两侧 fallback_key 均唯一时配对 */
 typedef struct KeyView {
     const char* (*primary)(const void* base, uint32_t i);
     const char* (*fallback)(const void* base, uint32_t i);
@@ -201,25 +207,11 @@ static int any_kind(const void* ob, uint32_t oi, const void* nb, uint32_t ni) {
     (void)ni;
     return 1;
 }
-static const char* func_pk(const void* base, uint32_t i) {
-    const YkVmModule* m = (const YkVmModule*)base;
-    return ((int32_t)i == m->init_func_index) ? NULL : m->funcs[i].mig_primary_key;
-}
-static const char* func_fk(const void* base, uint32_t i) {
-    const YkVmModule* m = (const YkVmModule*)base;
-    return ((int32_t)i == m->init_func_index) ? NULL : m->funcs[i].mig_fallback_key;
-}
-static int func_same_kind(const void* ob, uint32_t oi, const void* nb, uint32_t ni) {
-    const YkVmModule* nm = (const YkVmModule*)nb;
-    return (int32_t)ni != nm->init_func_index && ((const YkVmModule*)ob)->funcs[oi].mig_closure_kind == nm->funcs[ni].mig_closure_kind;
-}
 
 static const KeyView g_type_keys = {type_pk, type_fk, type_same_kind};
 static const KeyView g_global_keys = {global_pk, global_fk, any_kind};
 static const KeyView g_singleton_keys = {singleton_pk, singleton_fk, any_kind};
-static const KeyView g_func_keys = {func_pk, func_fk, func_same_kind};
 
-/* 两遍配对：先做全部精确 primary_key 配对，再做唯一 fallback_key 配对 */
 static void pair_all(const KeyView* kv, const void* old_base, uint32_t old_count, const void* new_base, uint32_t new_count, uint8_t* old_matched, uint8_t* new_matched, uint32_t* old_to_new, uint32_t* new_to_old, uint8_t* via_fb,
                      int (*skip)(const void* base, uint32_t i)) {
     for (uint32_t oi = 0u; oi < old_count; ++oi) {
@@ -260,8 +252,9 @@ static void pair_all(const KeyView* kv, const void* old_base, uint32_t old_count
     }
 }
 
-static int skip_closure_env(const void* base, uint32_t i) {
-    return ((const YkVmModule*)base)->types[i].mig_kind == (uint8_t)YK_YKB_TMIG_CLOSURE_ENV;
+static int skip_non_unique_types(const void* base, uint32_t i) {
+    uint8_t mk = ((const YkVmModule*)base)->types[i].mig_kind;
+    return mk == (uint8_t)YK_YKB_TMIG_CLOSURE_ENV || mk == (uint8_t)YK_YKB_TMIG_ANON_OBJECT || mk == (uint8_t)YK_YKB_TMIG_LOCAL_NOMINAL;
 }
 
 static int push_td_pair(YkVmCompatPlan* plan, uint32_t o, uint32_t n) {
@@ -277,23 +270,6 @@ static int push_td_pair(YkVmCompatPlan* plan, uint32_t o, uint32_t n) {
     plan->td_pairs[plan->td_pair_count].old_type_idx = o;
     plan->td_pairs[plan->td_pair_count].new_type_idx = n;
     ++plan->td_pair_count;
-    return 1;
-}
-
-static int push_live_check(YkVmCompatPlan* plan, YkVmCompatLiveKind kind, uint32_t o, uint32_t n) {
-    if (plan->live_check_count >= plan->live_check_cap) {
-        uint32_t cap = (plan->live_check_cap == 0u) ? 8u : plan->live_check_cap * 2u;
-        YkVmCompatLiveCheck* grown = (YkVmCompatLiveCheck*)realloc(plan->live_checks, sizeof(YkVmCompatLiveCheck) * cap);
-        if (grown == NULL) {
-            return 0;
-        }
-        plan->live_checks = grown;
-        plan->live_check_cap = cap;
-    }
-    plan->live_checks[plan->live_check_count].kind = (uint8_t)kind;
-    plan->live_checks[plan->live_check_count].old_type_idx = o;
-    plan->live_checks[plan->live_check_count].new_type_idx = n;
-    ++plan->live_check_count;
     return 1;
 }
 
@@ -324,45 +300,163 @@ void ykvm_compat_free_plan(YkVmCompatPlan* plan) {
         return;
     }
     free(plan->closure_func_map);
-    free(plan->func_forward);
-    free(plan->global_forward);
     free(plan->new_global_from_old);
-    free(plan->singleton_forward);
     free(plan->new_singleton_from_old);
     free(plan->td_pairs);
-    free(plan->live_checks);
     memset(plan, 0, sizeof(*plan));
 }
 
-void ykvm_compat_format_live_reason(const YkVmModule* old_mod, const YkVmModule* new_mod, const YkVmCompatLiveCheck* check, char* reason, size_t reason_cap) {
-    const YkVmTypeEntry* ote = &old_mod->types[check->old_type_idx];
-    if (check->kind == (uint8_t)YK_VM_COMPAT_LIVE_DELETED_IFACE) {
-        snprintf(reason, reason_cap, "cannot delete interface '%s' in module '%s' while live implementing objects exist", type_name_or(ote, "<interface>"), new_mod->name);
-    } else if (check->kind == (uint8_t)YK_VM_COMPAT_LIVE_DELETED_TYPE) {
-        snprintf(reason, reason_cap, "cannot delete type '%s' in module '%s' while live instances exist", type_name_or(ote, "<type>"), new_mod->name);
-    } else {
-        snprintf(reason, reason_cap, "incompatible generic dispatch descriptor split on '%s' while live shared instances exist in module '%s'", type_name_or(&new_mod->types[check->new_type_idx], "<class>"), new_mod->name);
+/* 语义桶配对（匿名 Lambda、局部函数、匿名对象、局部类型）：1 对 1 允许改体，同桶多条目要求数量与外层体指纹及有序自身指纹完全一致 */
+static YkVmCompatStatus match_bucket_indices(const uint32_t* old_idxs, uint32_t old_len, const uint32_t* new_idxs, uint32_t new_len, const uint64_t* old_self, const uint64_t* old_outer, const uint64_t* new_self, const uint64_t* new_outer,
+                                             uint32_t* partner, uint8_t* old_matched, uint8_t* new_matched, const char* what, const char* name, const char* mod_name, char* reason, size_t reason_cap) {
+    if (new_len == 0u) {
+        if (reason != NULL && reason_cap > 0u) {
+            snprintf(reason, reason_cap, "cannot match or deleted %s '%s' in module '%s'", what, name, mod_name != NULL ? mod_name : "<module>");
+        }
+        return YK_VM_COMPAT_INCOMPATIBLE;
     }
+    if (old_len == 1u) {
+        if (new_len != 1u) {
+            if (reason != NULL && reason_cap > 0u) {
+                snprintf(reason, reason_cap, "ambiguous %s '%s' in module '%s': new version introduces multiple declarations with identical signature and captures", what, name, mod_name != NULL ? mod_name : "<module>");
+            }
+            return YK_VM_COMPAT_INCOMPATIBLE;
+        }
+        uint32_t oi = old_idxs[0];
+        uint32_t ni = new_idxs[0];
+        partner[oi] = ni;
+        old_matched[oi] = 1u;
+        new_matched[ni] = 1u;
+        return YK_VM_COMPAT_OK;
+    }
+    if (new_len != old_len) {
+        if (reason != NULL && reason_cap > 0u) {
+            snprintf(reason, reason_cap, "ambiguous %s '%s' in module '%s': declaration count changed from %u to %u", what, name, mod_name != NULL ? mod_name : "<module>", (unsigned)old_len, (unsigned)new_len);
+        }
+        return YK_VM_COMPAT_INCOMPATIBLE;
+    }
+    for (uint32_t k = 0u; k < old_len; ++k) {
+        uint32_t oi = old_idxs[k];
+        uint32_t ni = new_idxs[k];
+        if (old_outer[oi] == 0ULL || old_outer[oi] != new_outer[ni] || old_self[oi] == 0ULL || old_self[oi] != new_self[ni]) {
+            if (reason != NULL && reason_cap > 0u) {
+                snprintf(reason, reason_cap, "ambiguous %s '%s' in module '%s': enclosing body or entries changed with multiple identical declarations", what, name, mod_name != NULL ? mod_name : "<module>");
+            }
+            return YK_VM_COMPAT_INCOMPATIBLE;
+        }
+    }
+    for (uint32_t k = 0u; k < old_len; ++k) {
+        uint32_t oi = old_idxs[k];
+        uint32_t ni = new_idxs[k];
+        partner[oi] = ni;
+        old_matched[oi] = 1u;
+        new_matched[ni] = 1u;
+    }
+    return YK_VM_COMPAT_OK;
 }
 
-/* 名义类型、匿名对象、结构/装箱类型配对与布局分派核对；删除与拆分只记录存活条件 */
-static YkVmCompatStatus judge_types(const YkVmModule* old_mod, const YkVmModule* new_mod, YkVmCompatScopeFn in_scope, void* scope_ctx, YkVmCompatPlan* plan, uint8_t* anon_compat, char* reason, size_t reason_cap) {
+static YkVmCompatStatus judge_bucketed_types(const YkVmModule* old_mod, const YkVmModule* new_mod, uint8_t target_kind, uint8_t* old_matched, uint8_t* new_matched, uint32_t* partner, uint8_t* via_fb, char* reason, size_t reason_cap) {
+    uint32_t oc = old_mod->type_count;
+    uint32_t nc = new_mod->type_count;
+    uint32_t* old_idxs = (uint32_t*)malloc(sizeof(uint32_t) * (oc > 0u ? oc : 1u));
+    uint32_t* new_idxs = (uint32_t*)malloc(sizeof(uint32_t) * (nc > 0u ? nc : 1u));
+    uint64_t* old_self = (uint64_t*)calloc(oc > 0u ? oc : 1u, sizeof(uint64_t));
+    uint64_t* old_outer = (uint64_t*)calloc(oc > 0u ? oc : 1u, sizeof(uint64_t));
+    uint64_t* new_self = (uint64_t*)calloc(nc > 0u ? nc : 1u, sizeof(uint64_t));
+    uint64_t* new_outer = (uint64_t*)calloc(nc > 0u ? nc : 1u, sizeof(uint64_t));
+    YkVmCompatStatus st = YK_VM_COMPAT_OK;
+    if (old_idxs == NULL || new_idxs == NULL || old_self == NULL || old_outer == NULL || new_self == NULL || new_outer == NULL) {
+        st = YK_VM_COMPAT_OOM;
+        goto done;
+    }
+    for (uint32_t i = 0u; i < oc; ++i) {
+        old_self[i] = old_mod->types[i].mig_self_body_hash;
+        old_outer[i] = old_mod->types[i].mig_outer_body_hash;
+    }
+    for (uint32_t i = 0u; i < nc; ++i) {
+        new_self[i] = new_mod->types[i].mig_self_body_hash;
+        new_outer[i] = new_mod->types[i].mig_outer_body_hash;
+    }
+    const char* label = (target_kind == (uint8_t)YK_YKB_TMIG_ANON_OBJECT) ? "anonymous object expression" : "local type declaration";
+    for (uint32_t oi = 0u; oi < oc && st == YK_VM_COMPAT_OK; ++oi) {
+        if (old_matched[oi] != 0u || old_mod->types[oi].mig_kind != target_kind) {
+            continue;
+        }
+        const char* pk = old_mod->types[oi].mig_primary_key;
+        if (pk == NULL || pk[0] == '\0') {
+            set_reason(reason, reason_cap, "missing identity metadata for", type_name_or(&old_mod->types[oi], "<type>"), new_mod->name);
+            st = YK_VM_COMPAT_INCOMPATIBLE;
+            break;
+        }
+        uint32_t olen = 0u;
+        for (uint32_t i = 0u; i < oc; ++i) {
+            if (old_matched[i] == 0u && old_mod->types[i].mig_kind == target_kind && old_mod->types[i].mig_primary_key != NULL && strcmp(old_mod->types[i].mig_primary_key, pk) == 0) {
+                old_idxs[olen++] = i;
+            }
+        }
+        uint32_t nlen = 0u;
+        for (uint32_t i = 0u; i < nc; ++i) {
+            if (new_matched[i] == 0u && new_mod->types[i].mig_kind == target_kind && new_mod->types[i].mig_primary_key != NULL && strcmp(new_mod->types[i].mig_primary_key, pk) == 0) {
+                new_idxs[nlen++] = i;
+            }
+        }
+        if (nlen == 0u) {
+            const char* fk = old_mod->types[oi].mig_fallback_key;
+            if (fk != NULL && fk[0] != '\0') {
+                uint32_t f_olen = 0u;
+                for (uint32_t i = 0u; i < oc; ++i) {
+                    if (old_matched[i] == 0u && old_mod->types[i].mig_kind == target_kind && strcmp(eff_fb_key(old_mod->types[i].mig_primary_key, old_mod->types[i].mig_fallback_key), fk) == 0) {
+                        old_idxs[f_olen++] = i;
+                    }
+                }
+                uint32_t f_nlen = 0u;
+                for (uint32_t i = 0u; i < nc; ++i) {
+                    if (new_matched[i] == 0u && new_mod->types[i].mig_kind == target_kind && strcmp(eff_fb_key(new_mod->types[i].mig_primary_key, new_mod->types[i].mig_fallback_key), fk) == 0) {
+                        new_idxs[f_nlen++] = i;
+                    }
+                }
+                if (f_nlen > 0u) {
+                    olen = f_olen;
+                    nlen = f_nlen;
+                    for (uint32_t k = 0u; k < olen; ++k) {
+                        via_fb[old_idxs[k]] = 1u;
+                    }
+                }
+            }
+        }
+        st = match_bucket_indices(old_idxs, olen, new_idxs, nlen, old_self, old_outer, new_self, new_outer, partner, old_matched, new_matched, label, type_name_or(&old_mod->types[oi], "<type>"), new_mod->name, reason, reason_cap);
+    }
+done:
+    free(old_idxs);
+    free(new_idxs);
+    free(old_self);
+    free(old_outer);
+    free(new_self);
+    free(new_outer);
+    return st;
+}
+
+/* 热替换 B：静态严格核对全部既有类型（含局部与匿名声明），删除、不兼容、拆分及身份歧义一律拒绝 */
+static YkVmCompatStatus judge_types(const YkVmModule* old_mod, const YkVmModule* new_mod, YkVmCompatScopeFn in_scope, void* scope_ctx, YkVmCompatPlan* plan, uint32_t* old_type_to_new, char* reason, size_t reason_cap) {
     uint32_t oc = old_mod->type_count;
     uint32_t nc = new_mod->type_count;
     uint8_t* old_matched = (uint8_t*)calloc(oc > 0u ? oc : 1u, 1u);
     uint8_t* new_matched = (uint8_t*)calloc(nc > 0u ? nc : 1u, 1u);
     uint8_t* via_fb = (uint8_t*)calloc(oc > 0u ? oc : 1u, 1u);
-    uint32_t* partner = alloc_unmapped(oc);
     YkVmCompatStatus st = YK_VM_COMPAT_OK;
-    if (old_matched == NULL || new_matched == NULL || via_fb == NULL || partner == NULL) {
+    if (old_matched == NULL || new_matched == NULL || via_fb == NULL) {
         st = YK_VM_COMPAT_OOM;
         goto done;
     }
-    pair_all(&g_type_keys, old_mod, oc, new_mod, nc, old_matched, new_matched, partner, NULL, via_fb, skip_closure_env);
+    pair_all(&g_type_keys, old_mod, oc, new_mod, nc, old_matched, new_matched, old_type_to_new, NULL, via_fb, skip_non_unique_types);
+    st = judge_bucketed_types(old_mod, new_mod, (uint8_t)YK_YKB_TMIG_LOCAL_NOMINAL, old_matched, new_matched, old_type_to_new, via_fb, reason, reason_cap);
+    if (st == YK_VM_COMPAT_OK) {
+        st = judge_bucketed_types(old_mod, new_mod, (uint8_t)YK_YKB_TMIG_ANON_OBJECT, old_matched, new_matched, old_type_to_new, via_fb, reason, reason_cap);
+    }
 
     for (uint32_t oti = 0u; oti < oc && st == YK_VM_COMPAT_OK; ++oti) {
         const YkVmTypeEntry* ote = &old_mod->types[oti];
-        uint32_t nti = partner[oti];
+        uint32_t nti = old_type_to_new[oti];
         uint8_t mk = ote->mig_kind;
         if (mk == (uint8_t)YK_YKB_TMIG_NOMINAL || mk == (uint8_t)YK_YKB_TMIG_LOCAL_NOMINAL) {
             if (nti != UINT32_MAX) {
@@ -387,45 +481,39 @@ static YkVmCompatStatus judge_types(const YkVmModule* old_mod, const YkVmModule*
                 } else if (!push_td_pair(plan, oti, nti)) {
                     st = YK_VM_COMPAT_OOM;
                 }
-            } else if (in_scope == NULL || in_scope(scope_ctx, ote->mig_primary_key, old_mod->name)) {
-                if (ote->desc.kind == YK_TYPE_INTERFACE) {
-                    if (!push_live_check(plan, YK_VM_COMPAT_LIVE_DELETED_IFACE, oti, UINT32_MAX)) {
-                        st = YK_VM_COMPAT_OOM;
-                    }
-                    continue;
-                }
-                if (!push_live_check(plan, YK_VM_COMPAT_LIVE_DELETED_TYPE, oti, UINT32_MAX)) {
-                    st = YK_VM_COMPAT_OOM;
-                    continue;
-                }
-                if (ote->desc.kind == YK_TYPE_CLASS && ote->desc.heap_size > 0u && ote->desc.type_id != 0ULL) {
-                    for (uint32_t cand = 0u; cand < nc; ++cand) {
-                        const YkVmTypeEntry* cnte = &new_mod->types[cand];
-                        if ((cnte->mig_kind == (uint8_t)YK_YKB_TMIG_NOMINAL || cnte->mig_kind == (uint8_t)YK_YKB_TMIG_LOCAL_NOMINAL) && cnte->desc.kind == YK_TYPE_CLASS && cnte->desc.heap_size > 0u &&
-                            cnte->desc.type_id == ote->desc.type_id) {
-                            set_reason(reason, reason_cap, "incompatible generic dispatch descriptor mapping change on", type_name_or(ote, "<class>"), new_mod->name);
-                            st = YK_VM_COMPAT_INCOMPATIBLE;
-                            break;
-                        }
-                    }
-                }
+            } else if (mk == (uint8_t)YK_YKB_TMIG_LOCAL_NOMINAL || in_scope == NULL || in_scope(scope_ctx, ote->mig_primary_key, old_mod->name)) {
+                set_reason(reason, reason_cap, ote->desc.kind == YK_TYPE_INTERFACE ? "cannot delete existing interface" : "cannot delete existing type", type_name_or(ote, "<type>"), new_mod->name);
+                st = YK_VM_COMPAT_INCOMPATIBLE;
             }
         } else if (mk == (uint8_t)YK_YKB_TMIG_ANON_OBJECT) {
-            if (nti != UINT32_MAX && class_dispatch_incompatibility(old_mod, ote, new_mod, &new_mod->types[nti], 1) == NULL) {
-                anon_compat[oti] = 1u;
-                if (ote->desc.heap_size > 0u && !push_td_pair(plan, oti, nti)) {
+            if (nti == UINT32_MAX) {
+                set_reason(reason, reason_cap, "cannot delete existing anonymous object expression", type_name_or(ote, "<object>"), new_mod->name);
+                st = YK_VM_COMPAT_INCOMPATIBLE;
+            } else {
+                const char* why = class_dispatch_incompatibility(old_mod, ote, new_mod, &new_mod->types[nti], 1);
+                if (why != NULL) {
+                    set_reason(reason, reason_cap, why, type_name_or(ote, "<object>"), new_mod->name);
+                    st = YK_VM_COMPAT_INCOMPATIBLE;
+                } else if (ote->desc.heap_size > 0u && !push_td_pair(plan, oti, nti)) {
                     st = YK_VM_COMPAT_OOM;
                 }
             }
         } else if (mk == (uint8_t)YK_YKB_TMIG_STRUCTURAL || mk == (uint8_t)YK_YKB_TMIG_VAR_BOX || mk == (uint8_t)YK_YKB_TMIG_SAM_WRAPPER) {
-            int skip_null_cls_ptr = (ote->desc.kind == YK_TYPE_CLASS && ote->desc.heap_size == 0u);
-            if (nti != UINT32_MAX && !skip_null_cls_ptr && layout_compatible(ote, &new_mod->types[nti]) && !push_td_pair(plan, oti, nti)) {
-                st = YK_VM_COMPAT_OOM;
+            if (nti != UINT32_MAX) {
+                if (!layout_compatible(ote, &new_mod->types[nti])) {
+                    set_reason(reason, reason_cap, "incompatible layout change on type", type_name_or(ote, "<type>"), new_mod->name);
+                    st = YK_VM_COMPAT_INCOMPATIBLE;
+                } else {
+                    int skip_null_cls_ptr = (ote->desc.kind == YK_TYPE_CLASS && ote->desc.heap_size == 0u);
+                    if (!skip_null_cls_ptr && !push_td_pair(plan, oti, nti)) {
+                        st = YK_VM_COMPAT_OOM;
+                    }
+                }
             }
         }
     }
 
-    /* 新增与旧共享泛型实例同 type_id 的拆分特化描述符：旧描述符不得仍有存活实例 */
+    /* 热替换 B：静态拒绝新增与旧名义类共享 type_id 的拆分泛型描述符（不依赖是否仍有存活对象） */
     for (uint32_t nti = 0u; nti < nc && st == YK_VM_COMPAT_OK; ++nti) {
         const YkVmTypeEntry* nte = &new_mod->types[nti];
         if (new_matched[nti] != 0u || nte->mig_kind != (uint8_t)YK_YKB_TMIG_NOMINAL || nte->desc.kind != YK_TYPE_CLASS || nte->desc.heap_size == 0u || nte->desc.type_id == 0ULL) {
@@ -433,8 +521,9 @@ static YkVmCompatStatus judge_types(const YkVmModule* old_mod, const YkVmModule*
         }
         for (uint32_t oti = 0u; oti < oc; ++oti) {
             const YkVmTypeEntry* ote = &old_mod->types[oti];
-            if (ote->mig_kind == (uint8_t)YK_YKB_TMIG_NOMINAL && ote->desc.kind == YK_TYPE_CLASS && ote->desc.heap_size > 0u && ote->desc.type_id == nte->desc.type_id && !push_live_check(plan, YK_VM_COMPAT_LIVE_SPLIT_DESC, oti, nti)) {
-                st = YK_VM_COMPAT_OOM;
+            if (ote->mig_kind == (uint8_t)YK_YKB_TMIG_NOMINAL && ote->desc.kind == YK_TYPE_CLASS && ote->desc.heap_size > 0u && ote->desc.type_id == nte->desc.type_id) {
+                snprintf(reason, reason_cap, "incompatible generic dispatch descriptor split on '%s' in module '%s'", type_name_or(nte, "<class>"), new_mod->name);
+                st = YK_VM_COMPAT_INCOMPATIBLE;
                 break;
             }
         }
@@ -443,80 +532,305 @@ done:
     free(old_matched);
     free(new_matched);
     free(via_fb);
+    return st;
+}
+
+static int func_skip_deletion(const YkVmModule* old_mod, uint32_t ofi, YkVmCompatScopeFn in_scope, void* scope_ctx) {
+    if ((int32_t)ofi == old_mod->init_func_index) {
+        return 1;
+    }
+    const YkVmFunction* ofn = &old_mod->funcs[ofi];
+    if ((ofn->mig_flags & (YK_YKB_FFLAG_IS_IMPORTED | YK_YKB_FFLAG_IS_PRELUDE)) != 0u) {
+        return 1;
+    }
+    if (ofn->mig_owner_type_idx != UINT32_MAX && ofn->mig_owner_type_idx < old_mod->type_count) {
+        const YkVmTypeEntry* ote = &old_mod->types[ofn->mig_owner_type_idx];
+        if (ote->mig_kind == (uint8_t)YK_YKB_TMIG_NOMINAL && in_scope != NULL && !in_scope(scope_ctx, ote->mig_primary_key, old_mod->name)) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static YkVmCompatStatus judge_bucketed_funcs(const YkVmModule* old_mod, const YkVmModule* new_mod, uint8_t target_kind, uint8_t* old_matched, uint8_t* new_matched, uint32_t* partner, YkVmCompatPlan* plan, char* reason, size_t reason_cap) {
+    uint32_t oc = old_mod->func_count;
+    uint32_t nc = new_mod->func_count;
+    uint32_t* old_idxs = (uint32_t*)malloc(sizeof(uint32_t) * (oc > 0u ? oc : 1u));
+    uint32_t* new_idxs = (uint32_t*)malloc(sizeof(uint32_t) * (nc > 0u ? nc : 1u));
+    uint64_t* old_self = (uint64_t*)calloc(oc > 0u ? oc : 1u, sizeof(uint64_t));
+    uint64_t* old_outer = (uint64_t*)calloc(oc > 0u ? oc : 1u, sizeof(uint64_t));
+    uint64_t* new_self = (uint64_t*)calloc(nc > 0u ? nc : 1u, sizeof(uint64_t));
+    uint64_t* new_outer = (uint64_t*)calloc(nc > 0u ? nc : 1u, sizeof(uint64_t));
+    YkVmCompatStatus st = YK_VM_COMPAT_OK;
+    if (old_idxs == NULL || new_idxs == NULL || old_self == NULL || old_outer == NULL || new_self == NULL || new_outer == NULL) {
+        st = YK_VM_COMPAT_OOM;
+        goto done;
+    }
+    for (uint32_t i = 0u; i < oc; ++i) {
+        old_self[i] = old_mod->funcs[i].mig_self_body_hash;
+        old_outer[i] = old_mod->funcs[i].mig_outer_body_hash;
+    }
+    for (uint32_t i = 0u; i < nc; ++i) {
+        new_self[i] = new_mod->funcs[i].mig_self_body_hash;
+        new_outer[i] = new_mod->funcs[i].mig_outer_body_hash;
+    }
+    const char* label = (target_kind == (uint8_t)YK_YKB_FN_LAMBDA) ? "anonymous lambda" : (target_kind == (uint8_t)YK_YKB_FN_LOCAL ? "local function" : "function reference adapter");
+    for (uint32_t oi = 0u; oi < oc && st == YK_VM_COMPAT_OK; ++oi) {
+        if ((int32_t)oi == old_mod->init_func_index || old_matched[oi] != 0u || old_mod->funcs[oi].mig_closure_kind != target_kind) {
+            continue;
+        }
+        const char* pk = old_mod->funcs[oi].mig_primary_key;
+        if (pk == NULL || pk[0] == '\0') {
+            set_reason(reason, reason_cap, "missing identity metadata for", func_name_or(&old_mod->funcs[oi]), new_mod->name);
+            st = YK_VM_COMPAT_INCOMPATIBLE;
+            break;
+        }
+        uint32_t olen = 0u;
+        for (uint32_t i = 0u; i < oc; ++i) {
+            if ((int32_t)i != old_mod->init_func_index && old_matched[i] == 0u && old_mod->funcs[i].mig_closure_kind == target_kind && old_mod->funcs[i].mig_primary_key != NULL && strcmp(old_mod->funcs[i].mig_primary_key, pk) == 0) {
+                old_idxs[olen++] = i;
+            }
+        }
+        uint32_t nlen = 0u;
+        for (uint32_t i = 0u; i < nc; ++i) {
+            if ((int32_t)i != new_mod->init_func_index && new_matched[i] == 0u && new_mod->funcs[i].mig_closure_kind == target_kind && new_mod->funcs[i].mig_primary_key != NULL && strcmp(new_mod->funcs[i].mig_primary_key, pk) == 0) {
+                new_idxs[nlen++] = i;
+            }
+        }
+        if (nlen == 0u) {
+            const char* fk = old_mod->funcs[oi].mig_fallback_key;
+            if (fk != NULL && fk[0] != '\0') {
+                uint32_t f_olen = 0u;
+                for (uint32_t i = 0u; i < oc; ++i) {
+                    if ((int32_t)i != old_mod->init_func_index && old_matched[i] == 0u && old_mod->funcs[i].mig_closure_kind == target_kind &&
+                        strcmp(eff_fb_key(old_mod->funcs[i].mig_primary_key, old_mod->funcs[i].mig_fallback_key), fk) == 0) {
+                        old_idxs[f_olen++] = i;
+                    }
+                }
+                uint32_t f_nlen = 0u;
+                for (uint32_t i = 0u; i < nc; ++i) {
+                    if ((int32_t)i != new_mod->init_func_index && new_matched[i] == 0u && new_mod->funcs[i].mig_closure_kind == target_kind &&
+                        strcmp(eff_fb_key(new_mod->funcs[i].mig_primary_key, new_mod->funcs[i].mig_fallback_key), fk) == 0) {
+                        new_idxs[f_nlen++] = i;
+                    }
+                }
+                if (f_nlen > 0u) {
+                    olen = f_olen;
+                    nlen = f_nlen;
+                }
+            }
+        }
+        st = match_bucket_indices(old_idxs, olen, new_idxs, nlen, old_self, old_outer, new_self, new_outer, partner, old_matched, new_matched, label, func_name_or(&old_mod->funcs[oi]), new_mod->name, reason, reason_cap);
+        for (uint32_t k = 0u; k < olen && st == YK_VM_COMPAT_OK; ++k) {
+            uint32_t ofi = old_idxs[k];
+            uint32_t nfi = partner[ofi];
+            const YkVmFunction* ofn = &old_mod->funcs[ofi];
+            const YkVmFunction* nfn = &new_mod->funcs[nfi];
+            if (ofn->param_count != nfn->param_count || ofn->first_param_mut_ref != nfn->first_param_mut_ref || ofn->mig_call_sig_hash != nfn->mig_call_sig_hash) {
+                set_reason(reason, reason_cap, "incompatible signature or capture contract change on", func_name_or(ofn), new_mod->name);
+                st = YK_VM_COMPAT_INCOMPATIBLE;
+                break;
+            }
+            if (target_kind == (uint8_t)YK_YKB_FN_LAMBDA || target_kind == (uint8_t)YK_YKB_FN_FREF_ADAPTER) {
+                int env_match = ((ofn->mig_closure_env_type_idx == UINT32_MAX) == (nfn->mig_closure_env_type_idx == UINT32_MAX)) && (ofn->mig_closure_env_layout_hash == nfn->mig_closure_env_layout_hash);
+                if (env_match && ofn->mig_closure_env_type_idx != UINT32_MAX) {
+                    env_match = layout_compatible(&old_mod->types[ofn->mig_closure_env_type_idx], &new_mod->types[nfn->mig_closure_env_type_idx]);
+                }
+                int sig_match = (ofn->closure_type_sig != NULL && nfn->closure_type_sig != NULL && strcmp(ofn->closure_type_sig, nfn->closure_type_sig) == 0);
+                if (!env_match || !sig_match) {
+                    set_reason(reason, reason_cap, "incompatible closure signature or capture layout change on", func_name_or(ofn), new_mod->name);
+                    st = YK_VM_COMPAT_INCOMPATIBLE;
+                    break;
+                }
+                plan->closure_func_map[ofi] = nfi;
+                if (ofn->mig_closure_env_type_idx != UINT32_MAX && !push_td_pair(plan, ofn->mig_closure_env_type_idx, nfn->mig_closure_env_type_idx)) {
+                    st = YK_VM_COMPAT_OOM;
+                    break;
+                }
+            }
+        }
+    }
+done:
+    free(old_idxs);
+    free(new_idxs);
+    free(old_self);
+    free(old_outer);
+    free(new_self);
+    free(new_outer);
+    return st;
+}
+
+/* 热替换 B：全部非导入/非 prelude 的既有函数、成员、局部函数、匿名 Lambda 与函数引用必须唯一兼容配对 */
+static YkVmCompatStatus judge_funcs(const YkVmModule* old_mod, const YkVmModule* new_mod, YkVmCompatScopeFn in_scope, void* scope_ctx, const uint32_t* old_type_to_new, YkVmCompatPlan* plan, char* reason, size_t reason_cap) {
+    uint32_t oc = old_mod->func_count;
+    uint32_t nc = new_mod->func_count;
+    uint8_t* old_matched = (uint8_t*)calloc(oc > 0u ? oc : 1u, 1u);
+    uint8_t* new_matched = (uint8_t*)calloc(nc > 0u ? nc : 1u, 1u);
+    uint32_t* partner = alloc_unmapped(oc);
+    YkVmCompatStatus st = YK_VM_COMPAT_OK;
+    if (old_matched == NULL || new_matched == NULL || partner == NULL) {
+        st = YK_VM_COMPAT_OOM;
+        goto done;
+    }
+
+    /* 1a. 先配对归属局部类型与匿名对象的成员函数（严格限定在已唯一配对的宿主类型对内） */
+    for (uint32_t ofi = 0u; ofi < oc && st == YK_VM_COMPAT_OK; ++ofi) {
+        const YkVmFunction* ofn = &old_mod->funcs[ofi];
+        if (func_skip_deletion(old_mod, ofi, in_scope, scope_ctx) || ofn->mig_closure_kind != (uint8_t)YK_YKB_FN_NORMAL) {
+            continue;
+        }
+        if (ofn->mig_owner_type_idx == UINT32_MAX || ofn->mig_owner_type_idx >= old_mod->type_count) {
+            continue;
+        }
+        uint8_t omk = old_mod->types[ofn->mig_owner_type_idx].mig_kind;
+        if (omk != (uint8_t)YK_YKB_TMIG_ANON_OBJECT && omk != (uint8_t)YK_YKB_TMIG_LOCAL_NOMINAL) {
+            continue;
+        }
+        uint32_t new_owner = old_type_to_new[ofn->mig_owner_type_idx];
+        uint32_t found = UINT32_MAX;
+        const char* pk = ofn->mig_primary_key;
+        const char* fk = eff_fb_key(pk, ofn->mig_fallback_key);
+        for (uint32_t nfi = 0u; nfi < nc; ++nfi) {
+            const YkVmFunction* nfn = &new_mod->funcs[nfi];
+            if ((int32_t)nfi == new_mod->init_func_index || new_matched[nfi] != 0u || nfn->mig_closure_kind != (uint8_t)YK_YKB_FN_NORMAL || nfn->mig_owner_type_idx != new_owner) {
+                continue;
+            }
+            if ((pk != NULL && nfn->mig_primary_key != NULL && strcmp(pk, nfn->mig_primary_key) == 0) || (fk != NULL && strcmp(fk, eff_fb_key(nfn->mig_primary_key, nfn->mig_fallback_key)) == 0)) {
+                found = nfi;
+                break;
+            }
+        }
+        if (found == UINT32_MAX) {
+            set_reason(reason, reason_cap, "cannot delete or change signature of member function", func_name_or(ofn), new_mod->name);
+            st = YK_VM_COMPAT_INCOMPATIBLE;
+            break;
+        }
+        partner[ofi] = found;
+        old_matched[ofi] = 1u;
+        new_matched[found] = 1u;
+        const YkVmFunction* nfn = &new_mod->funcs[found];
+        if (ofn->param_count != nfn->param_count || ofn->first_param_mut_ref != nfn->first_param_mut_ref || ofn->mig_call_sig_hash != nfn->mig_call_sig_hash) {
+            set_reason(reason, reason_cap, "incompatible signature or witness contract change on", func_name_or(ofn), new_mod->name);
+            st = YK_VM_COMPAT_INCOMPATIBLE;
+        }
+    }
+
+    /* 1b. 配对普通顶层与名义类型成员函数 */
+    for (uint32_t ofi = 0u; ofi < oc && st == YK_VM_COMPAT_OK; ++ofi) {
+        if (old_matched[ofi] != 0u || func_skip_deletion(old_mod, ofi, in_scope, scope_ctx) || old_mod->funcs[ofi].mig_closure_kind != (uint8_t)YK_YKB_FN_NORMAL) {
+            continue;
+        }
+        const YkVmFunction* ofn = &old_mod->funcs[ofi];
+        const char* pk = ofn->mig_primary_key;
+        if (pk == NULL || pk[0] == '\0') {
+            continue;
+        }
+        for (uint32_t nfi = 0u; nfi < nc; ++nfi) {
+            const YkVmFunction* nfn = &new_mod->funcs[nfi];
+            if ((int32_t)nfi != new_mod->init_func_index && new_matched[nfi] == 0u && nfn->mig_closure_kind == (uint8_t)YK_YKB_FN_NORMAL && (nfn->mig_flags & (YK_YKB_FFLAG_IS_IMPORTED | YK_YKB_FFLAG_IS_PRELUDE)) == 0u &&
+                nfn->mig_primary_key != NULL && strcmp(pk, nfn->mig_primary_key) == 0) {
+                partner[ofi] = nfi;
+                old_matched[ofi] = 1u;
+                new_matched[nfi] = 1u;
+                break;
+            }
+        }
+    }
+    for (uint32_t ofi = 0u; ofi < oc && st == YK_VM_COMPAT_OK; ++ofi) {
+        if (old_matched[ofi] != 0u || func_skip_deletion(old_mod, ofi, in_scope, scope_ctx) || old_mod->funcs[ofi].mig_closure_kind != (uint8_t)YK_YKB_FN_NORMAL) {
+            continue;
+        }
+        const YkVmFunction* ofn = &old_mod->funcs[ofi];
+        const char* fk = ofn->mig_fallback_key;
+        uint32_t found = UINT32_MAX;
+        if (fk != NULL && fk[0] != '\0') {
+            uint32_t old_cnt = 0u;
+            for (uint32_t i = 0u; i < oc; ++i) {
+                if ((i == ofi || old_matched[i] == 0u) && !func_skip_deletion(old_mod, i, in_scope, scope_ctx) && old_mod->funcs[i].mig_closure_kind == (uint8_t)YK_YKB_FN_NORMAL &&
+                    strcmp(eff_fb_key(old_mod->funcs[i].mig_primary_key, old_mod->funcs[i].mig_fallback_key), fk) == 0) {
+                    ++old_cnt;
+                }
+            }
+            uint32_t new_cnt = 0u;
+            if (old_cnt == 1u) {
+                for (uint32_t nfi = 0u; nfi < nc; ++nfi) {
+                    const YkVmFunction* nfn = &new_mod->funcs[nfi];
+                    if ((int32_t)nfi != new_mod->init_func_index && new_matched[nfi] == 0u && nfn->mig_closure_kind == (uint8_t)YK_YKB_FN_NORMAL && (nfn->mig_flags & (YK_YKB_FFLAG_IS_IMPORTED | YK_YKB_FFLAG_IS_PRELUDE)) == 0u &&
+                        strcmp(eff_fb_key(nfn->mig_primary_key, nfn->mig_fallback_key), fk) == 0) {
+                        found = nfi;
+                        ++new_cnt;
+                    }
+                }
+            }
+            if (old_cnt != 1u || new_cnt != 1u) {
+                found = UINT32_MAX;
+            }
+        }
+        if (found == UINT32_MAX) {
+            set_reason(reason, reason_cap, "cannot delete or change signature of existing function", func_name_or(ofn), new_mod->name);
+            st = YK_VM_COMPAT_INCOMPATIBLE;
+            break;
+        }
+        partner[ofi] = found;
+        old_matched[ofi] = 1u;
+        new_matched[found] = 1u;
+    }
+    for (uint32_t ofi = 0u; ofi < oc && st == YK_VM_COMPAT_OK; ++ofi) {
+        if (old_matched[ofi] == 0u || old_mod->funcs[ofi].mig_closure_kind != (uint8_t)YK_YKB_FN_NORMAL) {
+            continue;
+        }
+        const YkVmFunction* ofn = &old_mod->funcs[ofi];
+        const YkVmFunction* nfn = &new_mod->funcs[partner[ofi]];
+        if (ofn->param_count != nfn->param_count || ofn->first_param_mut_ref != nfn->first_param_mut_ref || ofn->mig_call_sig_hash != nfn->mig_call_sig_hash) {
+            set_reason(reason, reason_cap, "incompatible signature or witness contract change on", func_name_or(ofn), new_mod->name);
+            st = YK_VM_COMPAT_INCOMPATIBLE;
+        }
+    }
+
+    /* 2. 配对匿名 Lambda、局部函数与函数引用适配器 */
+    if (st == YK_VM_COMPAT_OK) {
+        st = judge_bucketed_funcs(old_mod, new_mod, (uint8_t)YK_YKB_FN_LAMBDA, old_matched, new_matched, partner, plan, reason, reason_cap);
+    }
+    if (st == YK_VM_COMPAT_OK) {
+        st = judge_bucketed_funcs(old_mod, new_mod, (uint8_t)YK_YKB_FN_LOCAL, old_matched, new_matched, partner, plan, reason, reason_cap);
+    }
+    if (st == YK_VM_COMPAT_OK) {
+        st = judge_bucketed_funcs(old_mod, new_mod, (uint8_t)YK_YKB_FN_FREF_ADAPTER, old_matched, new_matched, partner, plan, reason, reason_cap);
+    }
+done:
+    free(old_matched);
+    free(new_matched);
     free(partner);
     return st;
 }
 
-/* 兼容闭包（签名、捕获布局与调用签名一致）与普通命名函数的迁移映射 */
-static YkVmCompatStatus judge_funcs(const YkVmModule* old_mod, const YkVmModule* new_mod, YkVmCompatPlan* plan, const uint8_t* anon_compat) {
-    for (uint32_t ofi = 0u; ofi < old_mod->func_count; ++ofi) {
-        if ((int32_t)ofi == old_mod->init_func_index) {
-            continue;
-        }
-        const YkVmFunction* ofn = &old_mod->funcs[ofi];
-        int fb = 0;
-        if (ofn->mig_closure_kind == (uint8_t)YK_YKB_FN_LAMBDA || ofn->mig_closure_kind == (uint8_t)YK_YKB_FN_FREF_ADAPTER) {
-            uint32_t nfi = match_entry(&g_func_keys, old_mod, old_mod->func_count, ofi, NULL, new_mod, new_mod->func_count, NULL, &fb);
-            if (nfi == UINT32_MAX) {
-                continue;
-            }
-            const YkVmFunction* nfn = &new_mod->funcs[nfi];
-            int env_match = ((ofn->mig_closure_env_type_idx == UINT32_MAX) == (nfn->mig_closure_env_type_idx == UINT32_MAX)) && (ofn->mig_closure_env_layout_hash == nfn->mig_closure_env_layout_hash);
-            if (env_match && ofn->mig_closure_env_type_idx != UINT32_MAX) {
-                env_match = layout_compatible(&old_mod->types[ofn->mig_closure_env_type_idx], &new_mod->types[nfn->mig_closure_env_type_idx]);
-            }
-            int sig_match = (ofn->closure_type_sig != NULL && nfn->closure_type_sig != NULL && strcmp(ofn->closure_type_sig, nfn->closure_type_sig) == 0);
-            if (env_match && sig_match && ofn->param_count == nfn->param_count && ofn->first_param_mut_ref == nfn->first_param_mut_ref && ofn->mig_call_sig_hash == nfn->mig_call_sig_hash) {
-                plan->closure_func_map[ofi] = nfi;
-                if (ofn->mig_closure_env_type_idx != UINT32_MAX && !push_td_pair(plan, ofn->mig_closure_env_type_idx, nfn->mig_closure_env_type_idx)) {
-                    return YK_VM_COMPAT_OOM;
-                }
-            }
-        } else if (ofn->mig_closure_kind == (uint8_t)YK_YKB_FN_NORMAL) {
-            if (ofn->mig_primary_key != NULL && strncmp(ofn->mig_primary_key, "anon:", 5u) == 0) {
-                int owner_ok = 0;
-                for (uint32_t oti = 0u; oti < old_mod->type_count && !owner_ok; ++oti) {
-                    const YkVmTypeEntry* ote = &old_mod->types[oti];
-                    if (ote->mig_kind == (uint8_t)YK_YKB_TMIG_ANON_OBJECT && anon_compat[oti] != 0u && ote->mig_primary_key != NULL) {
-                        size_t klen = strlen(ote->mig_primary_key);
-                        owner_ok = strncmp(ofn->mig_primary_key, ote->mig_primary_key, klen) == 0 && ofn->mig_primary_key[klen] == ':' && ofn->mig_primary_key[klen + 1u] == ':';
-                    }
-                }
-                if (!owner_ok) {
-                    continue;
-                }
-            }
-            uint32_t nfi = match_entry(&g_func_keys, old_mod, old_mod->func_count, ofi, NULL, new_mod, new_mod->func_count, NULL, &fb);
-            if (nfi != UINT32_MAX && ofn->param_count == new_mod->funcs[nfi].param_count && ofn->first_param_mut_ref == new_mod->funcs[nfi].first_param_mut_ref && ofn->mig_call_sig_hash == new_mod->funcs[nfi].mig_call_sig_hash) {
-                plan->func_forward[ofi] = nfi;
-            }
-        }
-    }
-    return YK_VM_COMPAT_OK;
-}
-
-/* 既有顶层变量（含 @Native val 与 lateinit）配对及种类、类型键与布局一致性 */
+/* 既有顶层变量（含 @Native val 与 lateinit）不得删除，且种类（含 val/var）、类型键与布局必须一致 */
 static YkVmCompatStatus judge_globals(const YkVmModule* old_mod, const YkVmModule* new_mod, YkVmCompatPlan* plan, char* reason, size_t reason_cap) {
     uint8_t* old_matched = (uint8_t*)calloc(old_mod->global_count > 0u ? old_mod->global_count : 1u, 1u);
     uint8_t* new_matched = (uint8_t*)calloc(new_mod->global_count > 0u ? new_mod->global_count : 1u, 1u);
-    if (old_matched == NULL || new_matched == NULL) {
+    uint32_t* old_to_new = alloc_unmapped(old_mod->global_count);
+    if (old_matched == NULL || new_matched == NULL || old_to_new == NULL) {
         free(old_matched);
         free(new_matched);
+        free(old_to_new);
         return YK_VM_COMPAT_OOM;
     }
-    pair_all(&g_global_keys, old_mod, old_mod->global_count, new_mod, new_mod->global_count, old_matched, new_matched, plan->global_forward, plan->new_global_from_old, NULL, NULL);
+    pair_all(&g_global_keys, old_mod, old_mod->global_count, new_mod, new_mod->global_count, old_matched, new_matched, old_to_new, plan->new_global_from_old, NULL, NULL);
     free(old_matched);
     free(new_matched);
+    YkVmCompatStatus st = YK_VM_COMPAT_OK;
     for (uint32_t ogi = 0u; ogi < old_mod->global_count; ++ogi) {
-        uint32_t ngi = plan->global_forward[ogi];
-        if (ngi == UINT32_MAX) {
-            continue;
-        }
+        uint32_t ngi = old_to_new[ogi];
         const YkVmGlobalDesc* og = &old_mod->global_descs[ogi];
+        if (ngi == UINT32_MAX) {
+            set_reason(reason, reason_cap, "cannot delete existing top-level variable", og->name != NULL ? og->name : "<global>", new_mod->name);
+            st = YK_VM_COMPAT_INCOMPATIBLE;
+            break;
+        }
         const YkVmGlobalDesc* ng = &new_mod->global_descs[ngi];
         const YkTypeDesc* otd = &old_mod->types[old_mod->global_type_indices[ogi]].desc;
         const YkTypeDesc* ntd = &new_mod->types[new_mod->global_type_indices[ngi]].desc;
-        int kind_ok = (og->is_native_val == ng->is_native_val) && ((og->mig_flags & YK_YKB_GFLAG_IS_LATEINIT) == (ng->mig_flags & YK_YKB_GFLAG_IS_LATEINIT));
+        int kind_ok = (og->is_native_val == ng->is_native_val) && ((og->mig_flags & (YK_YKB_GFLAG_IS_VAL | YK_YKB_GFLAG_IS_LATEINIT)) == (ng->mig_flags & (YK_YKB_GFLAG_IS_VAL | YK_YKB_GFLAG_IS_LATEINIT)));
         if (kind_ok && og->is_native_val != 0u) {
             kind_ok = (og->native_name != NULL && ng->native_name != NULL && strcmp(og->native_name, ng->native_name) == 0);
         }
@@ -524,10 +838,45 @@ static YkVmCompatStatus judge_globals(const YkVmModule* old_mod, const YkVmModul
                       (is_agg_kind(otd->kind) == is_agg_kind(ntd->kind)) && (otd->size == ntd->size);
         if (!kind_ok || !type_ok) {
             set_reason(reason, reason_cap, "incompatible type or kind change on existing top-level variable", ng->name != NULL ? ng->name : "<global>", new_mod->name);
-            return YK_VM_COMPAT_INCOMPATIBLE;
+            st = YK_VM_COMPAT_INCOMPATIBLE;
+            break;
         }
     }
-    return YK_VM_COMPAT_OK;
+    free(old_to_new);
+    return st;
+}
+
+static YkVmCompatStatus judge_singletons(const YkVmModule* old_mod, const YkVmModule* new_mod, const uint32_t* old_type_to_new, YkVmCompatPlan* plan, char* reason, size_t reason_cap) {
+    uint8_t* old_s = (uint8_t*)calloc(old_mod->singleton_count > 0u ? old_mod->singleton_count : 1u, 1u);
+    uint8_t* new_s = (uint8_t*)calloc(new_mod->singleton_count > 0u ? new_mod->singleton_count : 1u, 1u);
+    uint32_t* old_to_new = alloc_unmapped(old_mod->singleton_count);
+    if (old_s == NULL || new_s == NULL || old_to_new == NULL) {
+        free(old_s);
+        free(new_s);
+        free(old_to_new);
+        return YK_VM_COMPAT_OOM;
+    }
+    pair_all(&g_singleton_keys, old_mod, old_mod->singleton_count, new_mod, new_mod->singleton_count, old_s, new_s, old_to_new, plan->new_singleton_from_old, NULL, NULL);
+    free(old_s);
+    free(new_s);
+    YkVmCompatStatus st = YK_VM_COMPAT_OK;
+    for (uint32_t osi = 0u; osi < old_mod->singleton_count; ++osi) {
+        uint32_t nsi = old_to_new[osi];
+        const YkVmSingleton* os = &old_mod->singletons[osi];
+        if (nsi == UINT32_MAX) {
+            set_reason(reason, reason_cap, "cannot delete existing singleton", os->name != NULL ? os->name : "<object>", new_mod->name);
+            st = YK_VM_COMPAT_INCOMPATIBLE;
+            break;
+        }
+        const YkVmSingleton* ns = &new_mod->singletons[nsi];
+        if (os->type_idx >= old_mod->type_count || old_type_to_new[os->type_idx] != ns->type_idx) {
+            set_reason(reason, reason_cap, "incompatible singleton type identity change on", os->name != NULL ? os->name : "<object>", new_mod->name);
+            st = YK_VM_COMPAT_INCOMPATIBLE;
+            break;
+        }
+    }
+    free(old_to_new);
+    return st;
 }
 
 YkVmCompatStatus ykvm_compat_build_plan(const YkVmModule* old_mod, const YkVmModule* new_mod, YkVmCompatScopeFn in_scope, void* scope_ctx, YkVmCompatPlan* out_plan, char* reason, size_t reason_cap) {
@@ -536,34 +885,26 @@ YkVmCompatStatus ykvm_compat_build_plan(const YkVmModule* old_mod, const YkVmMod
         reason[0] = '\0';
     }
     out_plan->closure_func_map = alloc_unmapped(old_mod->func_count);
-    out_plan->func_forward = alloc_unmapped(old_mod->func_count);
-    out_plan->global_forward = alloc_unmapped(old_mod->global_count);
     out_plan->new_global_from_old = alloc_unmapped(new_mod->global_count);
-    out_plan->singleton_forward = alloc_unmapped(old_mod->singleton_count);
     out_plan->new_singleton_from_old = alloc_unmapped(new_mod->singleton_count);
-    uint8_t* anon_compat = (uint8_t*)calloc(old_mod->type_count > 0u ? old_mod->type_count : 1u, 1u);
-    uint8_t* old_s = (uint8_t*)calloc(old_mod->singleton_count > 0u ? old_mod->singleton_count : 1u, 1u);
-    uint8_t* new_s = (uint8_t*)calloc(new_mod->singleton_count > 0u ? new_mod->singleton_count : 1u, 1u);
+    uint32_t* old_type_to_new = alloc_unmapped(old_mod->type_count);
     YkVmCompatStatus st = YK_VM_COMPAT_OK;
-    if (out_plan->closure_func_map == NULL || out_plan->func_forward == NULL || out_plan->global_forward == NULL || out_plan->new_global_from_old == NULL || out_plan->singleton_forward == NULL || out_plan->new_singleton_from_old == NULL ||
-        anon_compat == NULL || old_s == NULL || new_s == NULL) {
+    if (out_plan->closure_func_map == NULL || out_plan->new_global_from_old == NULL || out_plan->new_singleton_from_old == NULL || old_type_to_new == NULL) {
         st = YK_VM_COMPAT_OOM;
     }
     if (st == YK_VM_COMPAT_OK) {
-        st = judge_types(old_mod, new_mod, in_scope, scope_ctx, out_plan, anon_compat, reason, reason_cap);
+        st = judge_types(old_mod, new_mod, in_scope, scope_ctx, out_plan, old_type_to_new, reason, reason_cap);
     }
     if (st == YK_VM_COMPAT_OK) {
-        st = judge_funcs(old_mod, new_mod, out_plan, anon_compat);
+        st = judge_funcs(old_mod, new_mod, in_scope, scope_ctx, old_type_to_new, out_plan, reason, reason_cap);
     }
     if (st == YK_VM_COMPAT_OK) {
         st = judge_globals(old_mod, new_mod, out_plan, reason, reason_cap);
     }
     if (st == YK_VM_COMPAT_OK) {
-        pair_all(&g_singleton_keys, old_mod, old_mod->singleton_count, new_mod, new_mod->singleton_count, old_s, new_s, out_plan->singleton_forward, out_plan->new_singleton_from_old, NULL, NULL);
+        st = judge_singletons(old_mod, new_mod, old_type_to_new, out_plan, reason, reason_cap);
     }
-    free(anon_compat);
-    free(old_s);
-    free(new_s);
+    free(old_type_to_new);
     if (st == YK_VM_COMPAT_OOM && reason != NULL && reason_cap > 0u) {
         snprintf(reason, reason_cap, "out of memory checking hot-replace compatibility of module '%s'", new_mod->name != NULL ? new_mod->name : "<module>");
     }

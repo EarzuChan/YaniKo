@@ -659,7 +659,7 @@ if not yk_is_cross() then
     local host_test_files = {"tests/host/host_tests.cpp", "tests/host/c11_host_suite.c", "tests/host/batch2_instance_tests.cpp", "tests/host/batch3_hotswap_tests.cpp", "tests/host/batch4_dev_tests.cpp", "tests/host/batch5_thread_bind_tests.cpp",
                              "tests/host/batch7_gate_tests.cpp", "tests/host/batch7_contract_tests.cpp", "tests/host/batch7_txn_tests.cpp", "tests/host/batch7_instance_tests.cpp", "tests/host/batch7_dev_tests.cpp",
                              "tests/host/batch7r_eligibility_tests.cpp", "tests/host/batch7r_ctor_tests.cpp", "tests/host/batch7r_rep_tests.cpp", "tests/host/batch7r_view_tests.cpp", "tests/host/batch7r_sig_tests.cpp",
-                             "tests/host/batch7r_artifact_tests.cpp", "tests/host/batch7r_dev_tests.cpp"}
+                             "tests/host/batch7r_artifact_tests.cpp", "tests/host/batch7r_dev_tests.cpp", "tests/host/hotswap_b_tests.cpp"}
     local function host_tests_on_load(target)
         local arch_tag = is_arch("arm64") and "arm64" or "x64"
         local plat = get_config("plat") or "windows"

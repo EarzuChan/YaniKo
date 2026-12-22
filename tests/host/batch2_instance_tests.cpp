@@ -358,8 +358,9 @@ void runR02FileReleaseAfterGc(const std::filesystem::path& srcYkn, const std::fi
 }
 
 std::string churnVersion(int i) {
+    // 热替换 B：保留既有 res 顶层变量并仅改写函数体与新增字符串常量（删除既有变量另行验证拒绝）
     std::string s = "namespace b2_churn\n\n@Native(\"b2.make_res\")\nfun makeRes(tag: Int): NativeHandle\n\n";
-    s += "val res" + std::to_string(i) + ": NativeHandle = makeRes(" + std::to_string(i) + ")\n\n";
+    s += "val res: NativeHandle = makeRes(0)\n\n";
     s += "public fun label(): String = \"" + std::string(2048, 'a') + std::to_string(i) + "\"\n\n";
     s += "public fun probe(): Int = " + std::to_string(i) + "\n";
     return s;
@@ -427,18 +428,24 @@ void runR07NoReferenceChurn() {
             B2_EXPECT(s.liveRes <= 1, label + " native resources of dropped versions are finalized");
         }
     }
+    // 热替换 B：删除既有顶层变量 res 被静态拒绝
+    {
+        const std::string delSrc = "namespace b2_churn\n\n@Native(\"b2.make_res\")\nfun makeRes(tag: Int): NativeHandle\n\nval res99: NativeHandle = makeRes(99)\n\npublic fun label(): String = \"x\"\n\npublic fun probe(): Int = 99\n";
+        auto delBc = compileVm("b2_churn", delSrc);
+        B2_EXPECT(yk_space_hot_replace_module(sp, delBc.data(), delBc.size()) == YK_ERR_BAD_MODULE, label + " deleting top-level variable rejected");
+    }
     const YkHostFuncSig probeSig{0u, 0u, nullptr, "Int"};
     int32_t p = 0;
     B2_EXPECT(yk_space_call(sp, "b2_churn", "probe", &probeSig, nullptr, &p) == YK_OK && p == 40, label + " latest version active");
     yk_space_destroy(sp);
 }
 
-std::string heldVersion(int i) {
+std::string heldVersion(int i, bool incompatCapture) {
     std::string s = "namespace b2_held\n\n@Native(\"b2.unroot_gc\")\nfun unrootAndGc()\n\n";
     s += "fun helper(): Int = \"xyz\".length * 100\n\n";
-    if (i == 0) {
-        s += "public fun makeClo(): () -> Int {\n    val s = \"" + std::string(2048, 'b') + "\"\n    return { s.length + 1 }\n}\n\n";
-        s += "public fun makeSelf(): () -> Int {\n    val k = 1\n    return {\n        unrootAndGc()\n        helper() + k\n    }\n}\n\n";
+    if (i == 0 || !incompatCapture) {
+        s += "public fun makeClo(): () -> Int {\n    val s = \"" + std::string(2048, 'b') + "\"\n    return { s.length + 1 + " + std::to_string(i) + " }\n}\n\n";
+        s += "public fun makeSelf(): () -> Int {\n    val k = 1\n    return {\n        unrootAndGc()\n        helper() + k + " + std::to_string(i) + "\n    }\n}\n\n";
     } else {
         s += "public fun makeClo(): () -> Int {\n    val s = \"" + std::string(2048, 'b') + "\"\n    val t = 7\n    return { s.length + t }\n}\n\n";
         s += "public fun makeSelf(): () -> Int {\n    val k = 2\n    val j = 3\n    return {\n        unrootAndGc()\n        helper() + k + j\n    }\n}\n\n";
@@ -459,13 +466,13 @@ void nativeUnrootGc(YkSpace* space, void*, void*) {
     yk_gc_collect(space);
 }
 
-// R07：持有 V0 不兼容闭包跨多代执行只保留 V0，解根后归零；闭包自调用途中解根触发 GC 不得释放正在执行的版本
+// R07（热替换 B）：不兼容闭包捕获修改被静态拒绝并保留 V0；兼容改体后存量闭包迁移至最新版本且无退役版本堆积，自解根 GC 仍安全
 void runR07HeldIncompatibleClosure() {
     std::string label = "R07 held closure";
     YkSpace* sp = newSpace(false);
     const YkHostFuncSig unrootSig{0u, 0u, nullptr, "Unit"};
     B2_REQUIRE(yk_space_bind_native(sp, "b2.unroot_gc", nativeUnrootGc, &unrootSig) == YK_OK);
-    auto v0 = compileVm("b2_held", heldVersion(0));
+    auto v0 = compileVm("b2_held", heldVersion(0, false));
     B2_REQUIRE(yk_space_load_module(sp, v0.data(), v0.size(), nullptr, 0u) == YK_OK);
     const YkHostFuncSig makeSig{0u, 0u, nullptr, "Fn()->Int"};
     YkClosure* held = nullptr;
@@ -474,8 +481,16 @@ void runR07HeldIncompatibleClosure() {
     yk_root_add(sp, held);
     B2_REQUIRE(yk_space_call(sp, "b2_held", "makeSelf", &makeSig, nullptr, &self) == YK_OK && self != nullptr);
     yk_root_add(sp, self);
+    // 反例：改变闭包捕获集合必须被热替换 B 静态拒绝
+    {
+        auto badBc = compileVm("b2_held", heldVersion(1, true));
+        B2_EXPECT(yk_space_hot_replace_module(sp, badBc.data(), badBc.size()) == YK_ERR_BAD_MODULE, label + " incompatible capture change rejected");
+        YkStatus cst = YK_OK;
+        B2_EXPECT(callRetryClosure(sp, held, &cst) == 2049 && cst == YK_OK, label + " V0 closure intact after rejection");
+    }
+    // 正例：兼容改体多代替换后存量闭包跟随新版执行，不保留多余退役版本
     for (int i = 1; i <= 6; ++i) {
-        auto bc = compileVm("b2_held", heldVersion(i));
+        auto bc = compileVm("b2_held", heldVersion(i, false));
         YkStatus st = yk_space_hot_replace_module(sp, bc.data(), bc.size());
         if (st != YK_OK) {
             std::cerr << "[batch2]   held hot replace " << i << " failed: " << yk_space_last_error(sp) << "\n";
@@ -486,26 +501,23 @@ void runR07HeldIncompatibleClosure() {
         uint32_t r = 0u;
         uint32_t retiredVm = 0u;
         ykrt_space_debug_version_stats(sp, &a, &r, &retiredVm);
-        if (retiredVm != 1u) {
-            std::cerr << "[batch2]   generation " << i << " retiredVm=" << retiredVm << "\n";
-        }
-        B2_EXPECT(retiredVm == 1u, label + " only V0 is retained while its incompatible closure is held");
+        B2_EXPECT(retiredVm == 0u, label + " compatible closure migration leaves zero retired versions");
         YkStatus cst = YK_OK;
         int32_t v = callRetryClosure(sp, held, &cst);
-        B2_EXPECT(cst == YK_OK && v == 2049, label + " V0 closure keeps executing V0 code");
+        B2_EXPECT(cst == YK_OK && v == 2049 + i, label + " compatible closure runs latest body");
     }
     g_selfClo = self;
     g_unrootCalls = 0;
     YkStatus sst = YK_OK;
     int32_t sv = callRetryClosure(sp, self, &sst);
-    B2_EXPECT(sst == YK_OK && sv == 301 && g_unrootCalls == 1, label + " self-unroot mid execution then GC stays memory safe");
+    B2_EXPECT(sst == YK_OK && sv == 307 && g_unrootCalls == 1, label + " self-unroot mid execution then GC stays memory safe");
     yk_root_remove(sp, held);
     yk_gc_collect(sp);
     uint32_t a = 0u;
     uint32_t r = 0u;
     uint32_t retiredVm = 99u;
     ykrt_space_debug_version_stats(sp, &a, &r, &retiredVm);
-    B2_EXPECT(retiredVm == 0u, label + " V0 reclaimed after last reference released");
+    B2_EXPECT(retiredVm == 0u, label + " zero retired versions after last reference released");
     const YkHostFuncSig genSig{0u, 0u, nullptr, "Int"};
     int32_t g = 0;
     B2_EXPECT(yk_space_call(sp, "b2_held", "gen", &genSig, nullptr, &g) == YK_OK && g == 6, label + " current version active");

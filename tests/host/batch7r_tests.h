@@ -9,5 +9,6 @@ int runBatch7rViewTests();
 int runBatch7rSigTests();
 int runBatch7rArtifactTests();
 int runBatch7rDevTests();
+int runHotSwapBMatrixTests();
 
 #endif

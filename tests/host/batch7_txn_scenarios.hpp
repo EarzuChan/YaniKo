@@ -143,7 +143,7 @@ public fun make(): () -> Int {
 }
 )";
 
-/* S06(b)：退役导入方在候选初始化中变得不可达并被强制收集，随后初始化失败回滚其导入槽 */
+/* S06(b)（热替换 B）：不兼容捕获变化被静态拒绝；同时用仅移除未匹配 STRUCTURAL（Array<Int>）保留退役导入方，验证强制回收与回滚无悬垂 */
 inline void runUnreachableRetiredImporterRollback() {
     std::string label = "S06b retired importer";
     YkSpace* sp = b7::newVmSpace();
@@ -159,21 +159,37 @@ inline void runUnreachableRetiredImporterRollback() {
     B7_REQUIRE(yk_space_call(sp, "b7sb", "make", &mkSig, nullptr, &held) == YK_OK && held != nullptr);
     B7_REQUIRE(yk_root_add(sp, held) == YK_OK);
     auto bv2 = b7::compileVmWithDep("b7sb", kImporterV2, "b7sa", kProviderV1);
-    B7_REQUIRE(yk_space_hot_replace_module(sp, bv2.data(), bv2.size()) == YK_OK);
-    B7_REQUIRE(yk_gc_collect(sp) == YK_OK);
-    B7_EXPECT(retiredVm(sp) == 1u, label + " incompatible closure keeps the retired importer");
-    s.unrootObj = held;
-    YkStatus st = b7::hotReplace(sp, "b7sa", providerFailing());
-    B7_EXPECT(st == YK_ERR_PANIC, label + " candidate init fails after forced collection");
-    B7_EXPECT(s.unrooted == YK_OK && s.collected == YK_OK, label + " host dropped the closure and collected during init");
-    B7_EXPECT(s.retiredAfterGc == 1u, label + " retired importer kept until the transaction ends");
-    B7_EXPECT(yk_gc_collect(sp) == YK_OK && retiredVm(sp) == 0u, label + " retired importer released after the transaction");
-    YkClosure* fresh = nullptr;
-    B7_REQUIRE(yk_space_call(sp, "b7sb", "make", &mkSig, nullptr, &fresh) == YK_OK);
-    int32_t r = 0;
-    const YkHostFuncSig callSig{0u, 0u, nullptr, "Int"};
-    B7_EXPECT(yk_closure_call(sp, fresh, &callSig, nullptr, &r) == YK_OK && r == 31, label + " rolled-back provider still routes to version 1");
+    B7_EXPECT(yk_space_hot_replace_module(sp, bv2.data(), bv2.size()) == YK_ERR_BAD_MODULE, label + " incompatible capture change rejected under hot-swap B");
+    B7_REQUIRE(yk_root_remove(sp, held) == YK_OK);
     B7_REQUIRE(yk_space_destroy(sp) == YK_OK);
+
+    // 保留未匹配 STRUCTURAL 数组描述符的退役导入方，验证候选失败回滚与强制 GC 安全
+    {
+        const char* arrImp1 = "namespace b7sb\nimport b7sa.*\npublic fun makeArr(): AnyRef = arrayOf(ver())\npublic fun read(): Int = ver()\n";
+        const char* arrImp2 = "namespace b7sb\nimport b7sa.*\npublic fun makeArr(): AnyRef = \"replaced\"\npublic fun read(): Int = ver()\n";
+        YkSpace* sp2 = b7::newVmSpace();
+        s = DropState{};
+        s.space = sp2;
+        B7_REQUIRE(yk_space_bind_native(sp2, "b7s.unroot", nativeUnrootAndCollect, &kIntSig) == YK_OK);
+        B7_REQUIRE(b7::loadVm(sp2, "b7sa", kProviderV1) == YK_OK);
+        auto ab1 = b7::compileVmWithDep("b7sb", arrImp1, "b7sa", kProviderV1);
+        B7_REQUIRE(yk_space_load_module(sp2, ab1.data(), ab1.size(), nullptr, 0u) == YK_OK);
+        const YkHostFuncSig anySig{0u, 0u, nullptr, "AnyRef"};
+        void* arrObj = nullptr;
+        B7_REQUIRE(yk_space_call(sp2, "b7sb", "makeArr", &anySig, nullptr, &arrObj) == YK_OK && arrObj != nullptr);
+        B7_REQUIRE(yk_root_add(sp2, arrObj) == YK_OK);
+        auto ab2 = b7::compileVmWithDep("b7sb", arrImp2, "b7sa", kProviderV1);
+        B7_REQUIRE(yk_space_hot_replace_module(sp2, ab2.data(), ab2.size()) == YK_OK);
+        B7_REQUIRE(yk_gc_collect(sp2) == YK_OK);
+        B7_EXPECT(retiredVm(sp2) == 1u, label + " live structural array keeps retired importer");
+        s.unrootObj = arrObj;
+        YkStatus st = b7::hotReplace(sp2, "b7sa", providerFailing());
+        B7_EXPECT(st == YK_ERR_PANIC, label + " candidate init fails after forced collection");
+        B7_EXPECT(s.unrooted == YK_OK && s.collected == YK_OK, label + " host dropped structural root and collected during init");
+        B7_EXPECT(yk_gc_collect(sp2) == YK_OK && retiredVm(sp2) == 0u, label + " retired importer released after collection");
+        B7_EXPECT(b7::callInt(sp2, "b7sb", "read") == 1, label + " rolled-back provider still routes to version 1");
+        B7_REQUIRE(yk_space_destroy(sp2) == YK_OK);
+    }
 }
 
 inline void runRollbackRecordLifetimeScenarios(bool verbose) {
@@ -271,42 +287,49 @@ inline void runRetiredRouting(bool incompatible) {
     YkClosure* legacyC = hostClosure(sp, "viaLegacy");
     B7_EXPECT(callClosure(sp, goneC) == 15 && callClosure(sp, shapeC) == 17 && callClosure(sp, legacyC) == 19, label + " initial closures");
 
+    // 热替换 B：原 D3 删除函数/变量、改变签名与捕获的批次在预检阶段整体拒绝
     auto a2 = b7::compileVm("b7ra", kRouteA2);
     auto b2 = b7::compileVmWithDep("b7rb", routeB2(incompatible), "b7ra", kRouteA2);
     YkBytecodePatch patches[2] = {{a2.data(), a2.size()}, {b2.data(), b2.size()}};
     YkStatus st = yk_space_hot_replace_modules(sp, patches, 2u);
-    B7_EXPECT(st == YK_OK, label + " batch replacement of A and B (" + b7::lastError(sp) + ")");
-    B7_REQUIRE(yk_gc_collect(sp) == YK_OK);
-    B7_EXPECT(b7::callInt(sp, "b7rb", "observed") == 12, label + " initializer saw candidate A through the old closure");
-    B7_EXPECT(b7::callInt(sp, "b7rb", "read") == 12, label + " old closure calls new A after commit");
-    B7_EXPECT(callClosure(sp, helperC) == 12, label + " same-module call follows current version");
-    B7_EXPECT(callClosure(sp, counterC) == 110, label + " top-level state follows current version");
-    B7_EXPECT(b7::callInt(sp, "b7rb", "bump") == 101 && callClosure(sp, counterC) == 111, label + " old closure sees state written by new code");
-    B7_EXPECT(callClosure(sp, goneC) == 15, label + " deleted callee keeps old implementation");
-    B7_EXPECT(callClosure(sp, shapeC) == 17, label + " incompatible callee keeps old implementation");
-    YkStatus legacySt = YK_OK;
-    callClosure(sp, legacyC, &legacySt);
-    B7_EXPECT(legacySt == YK_ERR_PANIC && b7::lastError(sp).find("no longer exists after hot-replace") != std::string::npos, label + " deleted top-level variable panics");
-
-    B7_EXPECT(b7::hotReplace(sp, "b7ra", kRouteA3) == YK_OK, label + " later replacement of A alone");
-    B7_REQUIRE(yk_gc_collect(sp) == YK_OK);
-    B7_EXPECT(b7::callInt(sp, "b7rb", "read") == 13 && b7::callInt(sp, "b7rb", "observed") == 12, label + " retired importer follows A again");
+    B7_EXPECT(st == YK_ERR_BAD_MODULE, label + " incompatible batch rejected statically (" + b7::lastError(sp) + ")");
+    B7_EXPECT(b7::callInt(sp, "b7rb", "read") == 11, label + " old batch remains intact");
+    B7_EXPECT(callClosure(sp, helperC) == 11 && callClosure(sp, counterC) == 110 && callClosure(sp, goneC) == 15 && callClosure(sp, shapeC) == 17 && callClosure(sp, legacyC) == 19, label + " old closures untouched");
     B7_REQUIRE(yk_space_destroy(sp) == YK_OK);
 }
 
-/* S07：批次失败时本批旧版本的导入随候选视图一并恢复 */
+/* S07 正例与回滚：兼容批次中旧闭包与候选视图均路由到新 A/B，单换 A 继续跟随，兼容批次初始化失败整批回滚 */
 inline void runRetiredRoutingRollback() {
-    std::string label = "S07 rollback";
+    std::string label = "S07 compatible batch & rollback";
+    const char* a1 = "namespace b7ra\n\npublic fun ver(): Int = 1\n";
+    const char* a2 = "namespace b7ra\n\npublic fun ver(): Int = 2\n";
+    const char* a3 = "namespace b7ra\n\npublic fun ver(): Int = 3\n";
+    const char* b1 = "namespace b7rb\nimport b7ra.*\nvar counter: Int = 100\nfun helper(): Int = 1\npublic fun make(): () -> Int { val n = 10; return { n + ver() } }\npublic fun viaCounter(): () -> Int { val n = 10; return { n + counter } "
+                     "}\npublic fun bump(): Int { counter = counter + 1; return counter }\nval held = make()\npublic fun read(): Int = held()\n";
+    const char* b2 = "namespace b7rb\nimport b7ra.*\nvar counter: Int = 100\nfun helper(): Int = 2\npublic fun make(): () -> Int { val n = 10; return { n + ver() + 1 } }\npublic fun viaCounter(): () -> Int { val n = 10; return { n + "
+                     "counter } }\npublic fun bump(): Int { counter = counter + 1; return counter }\nval held = make()\npublic fun read(): Int = held()\nval seen = held()\npublic fun observed(): Int = seen\n";
+    const char* bFail = "namespace b7rb\nimport b7ra.*\nvar counter: Int = 100\nfun helper(): Int = 2\npublic fun make(): () -> Int { val n = 10; return { n + ver() + 1 } }\npublic fun viaCounter(): () -> Int { val n = 10; return { n + "
+                        "counter } }\npublic fun bump(): Int { counter = counter + 1; return counter }\nval held = make()\npublic fun read(): Int = held()\nval bad: Int = panic(\"rollback\")\n";
+
     YkSpace* sp = b7::newVmSpace();
-    B7_REQUIRE(b7::loadVm(sp, "b7ra", kRouteA1) == YK_OK);
-    auto b1 = b7::compileVmWithDep("b7rb", kRouteB1, "b7ra", kRouteA1);
-    B7_REQUIRE(yk_space_load_module(sp, b1.data(), b1.size(), nullptr, 0u) == YK_OK);
-    auto a2 = b7::compileVm("b7ra", kRouteA2);
-    std::string failingB = routeB2(true) + "val bad: Int = panic(\"rollback\")\n";
-    auto b2 = b7::compileVmWithDep("b7rb", failingB, "b7ra", kRouteA2);
-    YkBytecodePatch patches[2] = {{a2.data(), a2.size()}, {b2.data(), b2.size()}};
-    B7_EXPECT(yk_space_hot_replace_modules(sp, patches, 2u) == YK_ERR_PANIC, label + " batch fails");
-    B7_EXPECT(b7::callInt(sp, "b7rb", "read") == 11, label + " old importer routes back to A version 1");
+    B7_REQUIRE(b7::loadVm(sp, "b7ra", a1) == YK_OK);
+    auto bcB1 = b7::compileVmWithDep("b7rb", b1, "b7ra", a1);
+    B7_REQUIRE(yk_space_load_module(sp, bcB1.data(), bcB1.size(), nullptr, 0u) == YK_OK);
+    YkClosure* counterC = hostClosure(sp, "viaCounter");
+    B7_EXPECT(b7::callInt(sp, "b7rb", "read") == 11 && callClosure(sp, counterC) == 110, label + " initial");
+
+    auto bcA2 = b7::compileVm("b7ra", a2);
+    auto bcBFail = b7::compileVmWithDep("b7rb", bFail, "b7ra", a2);
+    YkBytecodePatch failPatches[2] = {{bcA2.data(), bcA2.size()}, {bcBFail.data(), bcBFail.size()}};
+    B7_EXPECT(yk_space_hot_replace_modules(sp, failPatches, 2u) == YK_ERR_PANIC, label + " compatible failing batch rolls back");
+    B7_EXPECT(b7::callInt(sp, "b7rb", "read") == 11 && callClosure(sp, counterC) == 110, label + " rollback restores A1/B1");
+
+    auto bcB2 = b7::compileVmWithDep("b7rb", b2, "b7ra", a2);
+    YkBytecodePatch okPatches[2] = {{bcA2.data(), bcA2.size()}, {bcB2.data(), bcB2.size()}};
+    B7_EXPECT(yk_space_hot_replace_modules(sp, okPatches, 2u) == YK_OK, label + " compatible batch applies: " + b7::lastError(sp));
+    B7_EXPECT(b7::callInt(sp, "b7rb", "observed") == 13 && b7::callInt(sp, "b7rb", "read") == 13, label + " candidate and commit view match");
+    B7_EXPECT(b7::callInt(sp, "b7rb", "bump") == 101 && callClosure(sp, counterC) == 111, label + " preserved state updated");
+    B7_EXPECT(b7::hotReplace(sp, "b7ra", a3) == YK_OK && b7::callInt(sp, "b7rb", "read") == 14, label + " subsequent A-only update routes B2 to A3");
     B7_REQUIRE(yk_space_destroy(sp) == YK_OK);
 }
 

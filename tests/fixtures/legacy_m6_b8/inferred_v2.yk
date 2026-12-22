@@ -1,0 +1,11 @@
+namespace hot
+class Item(val id: Int)
+class T<A, B>(val a: A, val b: B) {
+    val x = b
+    fun read(): B = x
+}
+val t = T<String, Item>("x", Item(1))
+fun extract(): Item = t.read()
+public fun get(): AnyRef = extract()
+public fun isString(o: AnyRef): Boolean = o is String
+public fun isItem(o: AnyRef): Boolean = o is Item

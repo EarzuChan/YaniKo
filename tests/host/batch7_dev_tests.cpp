@@ -68,6 +68,7 @@ struct Overlap {
     YkDevSession* dev = nullptr;
     DevSync sync;
     std::vector<std::string> savesDuringInit;
+    uint32_t compilesBeforeCommit = 0;
     bool publishedDuringInit = false;
     bool saveIsNoop = false;
 };
@@ -88,6 +89,8 @@ void nativeBarrier(YkSpace*, void*, void* ret) {
     if (!o->savesDuringInit.empty()) {
         uint64_t lastSeq = 2u + static_cast<uint64_t>(o->savesDuringInit.size()) - 1u;
         o->publishedDuringInit = o->saveIsNoop ? o->sync.waitCompleted(lastSeq) : o->sync.waitPublished(lastSeq);
+        // 此时 B 还在初始化。等 poll 返回后再取基数，后台可能已经开始按新代数重判
+        o->compilesBeforeCommit = o->sync.compileCount();
     }
     o->savesDuringInit.clear();
     int32_t v = 0;
@@ -121,22 +124,21 @@ void closeSession(Overlap& o) {
     g_overlap = nullptr;
 }
 
-// D4：B 已开始执行替换，期间保存的 C 依据旧活跃代数编译；B 提交后自动按新代数重判并应用 C
+// D4：B 已开始执行替换，期间保存的 C 依据旧活跃代数编译；B 提交后自动按新代数重判并应用 C（热更新 B 下保留已有 val added）
 void runSaveDuringCommit() {
     std::string label = "S08 save during commit";
     Overlap o;
     g_overlap = &o;
     openSession(o);
-    o.savesDuringInit = {kPrefix + "public fun read(): Int = 3\n"};
+    o.savesDuringInit = {kPrefix + "public fun read(): Int = 3\nval added = barrier()\n"};
     setSources(o.dev, kPrefix + "public fun read(): Int = 2\nval added = barrier()\n");
     YkDevStatus st = yk_dev_wait_and_poll(o.dev, 60000, nullptr);
     B7_EXPECT(st == YK_DEV_STATUS_APPLIED && b7::callInt(o.space, "b7dv", "read") == 2, label + " B applied");
     B7_EXPECT(o.publishedDuringInit, label + " C compiled and published while B was being applied");
-    uint32_t compilesAfterB = o.sync.compileCount();
     st = yk_dev_wait_and_poll(o.dev, 60000, nullptr);
     B7_EXPECT(st == YK_DEV_STATUS_APPLIED, label + " C applied without another save");
     B7_EXPECT(b7::callInt(o.space, "b7dv", "read") == 3 && yk_dev_generation(o.dev) == 3u, label + " C is active at generation 3");
-    B7_EXPECT(o.sync.compileCount() > compilesAfterB, label + " stale C re-judged against the committed version");
+    B7_EXPECT(o.sync.compileCount() > o.compilesBeforeCommit, label + " stale C re-judged against the committed version");
     B7_EXPECT(yk_dev_poll(o.dev, nullptr) == YK_DEV_STATUS_IDLE, label + " nothing left to apply");
     closeSession(o);
 }
@@ -147,7 +149,7 @@ void runMultipleSavesDuringCommit() {
     Overlap o;
     g_overlap = &o;
     openSession(o);
-    o.savesDuringInit = {kPrefix + "public fun read(): Int = 3\n", kPrefix + "public fun read(): Int = 4\n"};
+    o.savesDuringInit = {kPrefix + "public fun read(): Int = 3\nval added = barrier()\n", kPrefix + "public fun read(): Int = 4\nval added = barrier()\n"};
     setSources(o.dev, kPrefix + "public fun read(): Int = 2\nval added = barrier()\n");
     YkDevStatus st = yk_dev_wait_and_poll(o.dev, 60000, nullptr);
     B7_EXPECT(st == YK_DEV_STATUS_APPLIED && b7::callInt(o.space, "b7dv", "read") == 2, label + " B applied");
@@ -172,7 +174,7 @@ void runSaveDuringRolledBackCommit() {
     closeSession(o);
 }
 
-// D4：B 执行期间把源码改回 A，此时与活跃版本相同、后台判为无变化；B 提交后按新版本重判并恢复 A，无需再次保存（第三轮复审修复前停在 B）
+// D4 + 热更新 B：B 执行期间把源码改回 A（缺少新增 val added），此时与活跃版本相同判为无变化；B 提交后按新版本重判，因删除 added 报告 RESTART_REQUIRED 而不停在静默失配
 void runRevertDuringCommit() {
     std::string label = "S08 revert during commit";
     Overlap o;
@@ -185,7 +187,8 @@ void runRevertDuringCommit() {
     B7_EXPECT(st == YK_DEV_STATUS_APPLIED && b7::callInt(o.space, "b7dv", "read") == 2, label + " B applied");
     B7_EXPECT(o.publishedDuringInit, label + " reverted save completed without a candidate while B was being applied");
     st = yk_dev_wait_and_poll(o.dev, 60000, nullptr);
-    B7_EXPECT(st == YK_DEV_STATUS_APPLIED && b7::callInt(o.space, "b7dv", "read") == 1 && yk_dev_generation(o.dev) == 3u, label + " reverted source applied without another save");
+    B7_EXPECT(st == YK_DEV_STATUS_RESTART_REQUIRED && b7::callInt(o.space, "b7dv", "read") == 2 && yk_dev_generation(o.dev) == 2u, label + " reverted deletion rejected against committed B");
+    B7_EXPECT(o.sync.compileCount() > o.compilesBeforeCommit, label + " reverted no-op save re-judged after B committed");
     B7_EXPECT(yk_dev_poll(o.dev, nullptr) == YK_DEV_STATUS_IDLE, label + " nothing left to apply");
     closeSession(o);
 }

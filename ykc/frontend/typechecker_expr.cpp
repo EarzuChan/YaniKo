@@ -4680,9 +4680,12 @@ std::unique_ptr<HirExpr> TypeChecker::checkLambdaExpr(const AstExpr& expr, TypeI
         envFields.reserve(captures.size());
         capInits.reserve(captures.size());
         for (const auto& cap : captures) {
-            std::string fName = "__cap_" + cap.origin.varName + "_" + std::to_string(cap.fieldIndex);
-            envFields.push_back(StructFieldInfo{std::move(fName), cap.origin.storageType, 0u, 0u, true, false});
-            capInits.push_back(buildCapturedStorageReadExpr(cap.origin, cap.loc));
+            const auto& o = cap.origin;
+            fn->captureIdentities.push_back(HirCaptureIdentity{static_cast<uint8_t>(o.kind == CaptureOrigin::Kind::This ? 2u : (o.storageIsParam && !o.isBoxed ? 1u : 0u)), static_cast<uint8_t>(o.isBoxed ? 1u : 0u), o.shadowRank, o.varName,
+                                                               o.semanticType, o.storageType});
+            std::string fName = "__cap_" + o.varName + "_" + std::to_string(cap.fieldIndex);
+            envFields.push_back(StructFieldInfo{std::move(fName), o.storageType, 0u, 0u, true, false});
+            capInits.push_back(buildCapturedStorageReadExpr(o, cap.loc));
         }
         m_types.finalizeClassLayout(envClsId, std::move(envFields));
         m_types.refreshCompositeLayouts();

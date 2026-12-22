@@ -142,6 +142,16 @@ struct HirCapture {
     uint32_t innerParamIndex = 0;
 };
 
+// 捕获来源语义身份（热替换 B 匿名声明配对与捕获一致性校验）
+struct HirCaptureIdentity {
+    uint8_t sourceKind = 0; // 0=local, 1=param, 2=this
+    uint8_t isBoxed = 0; // 0=val, 1=varbox
+    uint32_t shadowRank = 0;
+    std::string varName;
+    TypeId semanticType = INVALID_TYPE_ID;
+    TypeId storageType = INVALID_TYPE_ID;
+};
+
 // 调用点保留规范化前的实参和已解析参数类型，实例编号仍指向共享实现。
 inline TypeId canonicalArgument(const TypeTable& types, TypeId raw, bool isInline, const std::vector<bool>& runtime, size_t index) {
     return !isInline && !(index < runtime.size() && runtime[index]) && types.isReference(raw) ? types.anyRefType() : raw;
@@ -506,6 +516,7 @@ struct HirFunction {
     uint64_t sigHash = 0;
     TypeId ownerStructType = INVALID_TYPE_ID;
     std::vector<HirCapture> captures;
+    std::vector<HirCaptureIdentity> captureIdentities;
     std::vector<HirAnnotation> annotations;
     std::unique_ptr<HirExpr> body;
     uint32_t localCount = 0;
@@ -612,9 +623,12 @@ struct HirModule {
         std::vector<std::string> superIfaceKeys;
         std::vector<std::vector<std::string>> ifaceSlotParamKeys;
         std::vector<std::string> ifaceSlotRetKeys;
-        bool hasUnannotatedField = false;
+        // 拆分实例存在依赖具体擦除实参的推断字段时置位，须同时登记实例级 rep-inst: 表示契约
+        bool needsInstanceRepKey = false;
+        bool complete = true;
     };
     std::unordered_map<TypeId, GenericDeclLogicalKeys> genericDeclLogicalKeys;
+    std::unordered_map<TypeId, std::vector<HirCaptureIdentity>> typeCaptureIdentities;
     std::unordered_map<TypeId, bool> typeIsPrivate;
 };
 

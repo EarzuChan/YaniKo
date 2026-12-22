@@ -280,10 +280,12 @@ void runFailedCandidate() {
         "public fun viaGet(o: AnyRef): Int = (o as Cell).get()\npublic fun viaTwice(o: AnyRef): Int = (o as Cell).twice()\npublic fun viaV(o: AnyRef): Int = (o as Cell).v\npublic fun heldTwice(): Int = (held as Cell).twice()\n"
         "public fun callFn(f: () -> Int): Int = f()\n";
     const std::string mk1 = "fun mk(): () -> AnyRef {\n    return { Cell(9) }\n}\nval maker = mk()\n";
-    const std::string mk2 = "fun mk(): () -> AnyRef {\n    val n = 9\n    return { Cell(n) }\n}\nval maker = mk()\n";
+    const std::string mkCompat = "fun mk(): () -> AnyRef {\n    return { Cell(4 + 5) }\n}\nval maker = mk()\n";
+    const std::string mkIncompat = "fun mk(): () -> AnyRef {\n    val n = 9\n    return { Cell(n) }\n}\nval maker = mk()\n";
     B7_REQUIRE(b7::loadVm(sp, "b7ec", head + cell + api + mk1) == YK_OK);
+    B7_EXPECT(b7::hotReplace(sp, "b7ec", head + cell + api + mkIncompat) == YK_ERR_BAD_MODULE, label + " incompatible capture change rejected before candidate init");
     g_saved.clear();
-    std::string v2 = head + cell + api + mk2 + "val escaped = save(Cell(4))\nval oldMade = save(maker())\nval f: () -> Int = { 5 }\nval escapedFn = save(f)\nval bad: Int = panic(\"rollback\")\n";
+    std::string v2 = head + cell + api + mkCompat + "val escaped = save(Cell(4))\nval oldMade = save(maker())\nval f: () -> Int = { 5 }\nval escapedFn = save(f)\nval bad: Int = panic(\"rollback\")\n";
     B7_EXPECT(b7::hotReplace(sp, "b7ec", v2) == YK_ERR_PANIC, label + " candidate fails");
     B7_REQUIRE(g_saved.size() == 3u);
     YkStatus st = YK_OK;
@@ -299,7 +301,7 @@ void runFailedCandidate() {
         B7_EXPECT(b7::callInt(sp, "b7ec", "heldTwice") == 2, label + phase + " pre-existing object unaffected");
     };
     check(" after rollback:");
-    B7_EXPECT(b7::hotReplace(sp, "b7ec", head + cell + api + mk2 + "public fun extra(): Int = 1\n") == YK_OK, label + " later replacement succeeds: " + b7::lastError(sp));
+    B7_EXPECT(b7::hotReplace(sp, "b7ec", head + cell + api + mkCompat + "public fun extra(): Int = 1\n") == YK_OK, label + " later replacement succeeds: " + b7::lastError(sp));
     check(" after a later successful replacement:");
     for (void* o : g_saved) {
         B7_REQUIRE(yk_root_remove(sp, o) == YK_OK);
@@ -342,11 +344,19 @@ void runDownstreamSpecialization() {
     B7_REQUIRE(yk_space_destroy(sp) == YK_OK);
 }
 
-/* T03：成功替换后不兼容的旧闭包调用已删除或签名不兼容的成员时沿用旧实现；候选初始化期间与提交后一致 */
+/* T03（热替换 B）：删除或改变成员签名及改变捕获的替换在预检阶段拒绝；捕获兼容时旧闭包在候选期与提交后均进入新实现 */
 void runOldClosureMembers() {
-    auto src = [](const std::string& body, bool v2, bool observe) {
+    auto src = [](const std::string& body, bool compatEdit, bool v2CaptureChange, bool skipHelperCall, bool observe) {
         std::string code = "namespace b7t3\n\nclass Cell(val v: Int) {\n    " + body + "\n}\nfun make(): () -> Int {\n    val c = Cell(7)\n";
-        code += v2 ? "    val n = 10\n    return { c.v + n }\n}\n" : "    return { c.helper() }\n}\n";
+        if (v2CaptureChange) {
+            code += "    val n = 10\n    return { c.v + n }\n}\n";
+        } else if (skipHelperCall) {
+            code += "    return { c.v + 2 }\n}\n";
+        } else if (compatEdit) {
+            code += "    return { c.helper() + 1 }\n}\n";
+        } else {
+            code += "    return { c.helper() }\n}\n";
+        }
         code += "val held = make()\npublic fun read(): Int = held()\n";
         if (observe) {
             code += "val seen = held()\npublic fun observed(): Int = seen\n";
@@ -355,24 +365,35 @@ void runOldClosureMembers() {
     };
     struct Case {
         const char* body;
+        bool captureChange;
+        bool skipHelperCall;
         int32_t expected;
     };
-    const Case cases[] = {{"fun helper(): Int = v + 5", 12}, {"", 9}, {"fun helper(): Long = 100L", 9}};
+    const Case cases[] = {
+        {"fun helper(): Int = v + 5", true, false, 9}, {"", true, false, 9}, {"fun helper(): Long = 100L", true, false, 9}, {"", false, true, 9}, {"fun helper(): Long = 100L", false, true, 9},
+    };
     for (bool observe : {false, true}) {
         for (const Case& c : cases) {
-            std::string label = std::string("T03 [") + (c.body[0] != '\0' ? c.body : "deleted") + (observe ? "] candidate" : "] committed");
+            std::string label = std::string("T03 reject [") + (c.body[0] != '\0' ? c.body : "deleted") + (c.captureChange ? " +cap" : "") + (observe ? "] candidate" : "] committed");
             YkSpace* sp = b7::newVmSpace();
-            B7_REQUIRE(b7::loadVm(sp, "b7t3", src("fun helper(): Int = v + 2", false, false)) == YK_OK);
+            B7_REQUIRE(b7::loadVm(sp, "b7t3", src("fun helper(): Int = v + 2", false, false, false, false)) == YK_OK);
             B7_EXPECT(b7::callInt(sp, "b7t3", "read") == 9, label + " before");
-            YkStatus st = b7::hotReplace(sp, "b7t3", src(c.body, true, observe));
-            B7_EXPECT(st == YK_OK, label + " replacement: " + b7::lastError(sp));
-            B7_REQUIRE(yk_gc_collect(sp) == YK_OK);
-            B7_EXPECT(b7::callInt(sp, "b7t3", "read") == c.expected, label + " old closure after commit: " + b7::lastError(sp));
-            if (observe && st == YK_OK) {
-                B7_EXPECT(b7::callInt(sp, "b7t3", "observed") == c.expected, label + " old closure during candidate init");
-            }
+            YkStatus st = b7::hotReplace(sp, "b7t3", src(c.body, false, c.captureChange, c.skipHelperCall, observe));
+            B7_EXPECT(st == YK_ERR_BAD_MODULE, label + " rejected statically: " + b7::lastError(sp));
+            B7_EXPECT(b7::callInt(sp, "b7t3", "read") == c.expected, label + " old version intact");
             B7_REQUIRE(yk_space_destroy(sp) == YK_OK);
         }
+    }
+    // 正例：保留相同捕获并仅修改兼容成员体与闭包体
+    {
+        std::string label = "T03 compatible closure and member edit";
+        YkSpace* sp = b7::newVmSpace();
+        B7_REQUIRE(b7::loadVm(sp, "b7t3", src("fun helper(): Int = v + 2", false, false, false, false)) == YK_OK);
+        B7_EXPECT(b7::callInt(sp, "b7t3", "read") == 9, label + " before");
+        YkStatus st = b7::hotReplace(sp, "b7t3", src("fun helper(): Int = v + 5", true, false, false, true));
+        B7_EXPECT(st == YK_OK, label + " replacement: " + b7::lastError(sp));
+        B7_EXPECT(b7::callInt(sp, "b7t3", "observed") == 13 && b7::callInt(sp, "b7t3", "read") == 13, label + " candidate and commit both run new impl");
+        B7_REQUIRE(yk_space_destroy(sp) == YK_OK);
     }
 }
 
