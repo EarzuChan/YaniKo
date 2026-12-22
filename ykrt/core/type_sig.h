@@ -87,6 +87,16 @@ static inline const YkSigNode* ykrt_type_sig_child(const YkTypeSig* sig, const Y
 int ykrt_type_sig_node_layout(const YkSpace* space, const YkContractScope* scope, const YkTypeSig* sig, const YkSigNode* node, uint32_t depth, YkSigAbiLayout* out);
 YkStatus ykrt_type_sig_validate_node(YkSpace* space, const YkContractScope* scope, const YkTypeSig* sig, const YkSigNode* node, const void* val_ptr, uint32_t flags, char* err_buf, size_t err_cap, uint32_t depth);
 
+/* 跨界签名准入内部三态：未取得声明（仅装载前登记使用）不等于执行权限，合并遵循 REJECT > PENDING > ALLOW */
+typedef enum YkAdmitResult {
+    YK_ADMIT_ALLOW = 0,
+    YK_ADMIT_PENDING = 1,
+    YK_ADMIT_REJECT = 2
+} YkAdmitResult;
+
+YkStatus ykrt_admit_value_sig_in_scope(YkSpace* space, const char* context_label, const YkContractScope* scope, const char* sig, size_t sig_len, uint32_t flow, int allow_pending);
+YkStatus ykrt_admit_func_sig_in_scope(YkSpace* space, const char* context_label, const YkContractScope* scope, uint32_t param_count, const char* const* param_types, const char* return_type, int host_calls, int allow_pending);
+
 /* 宿主类型绑定：枚举签名中按值嵌入（不经引用、闭包或数组间接）的名义类型 */
 typedef YkStatus (*YkSigValueNominalFn)(void* ctx, const char* qname, size_t qname_len);
 YkStatus ykrt_type_sig_visit_value_nominals(const char* text, size_t len, YkSigValueNominalFn fn, void* ctx);

@@ -53,7 +53,7 @@ $bin = "build/windows/x64/debug/bin"
 & "$bin/yani.exe" test tests/plugins/suite
 ```
 
-第一个示例预期退出码为 54。第二个示例刻意让中间一项失败，VM 和 AOT 均应报告 2/3，进程返回 1。自己的项目中，在[清单](tests/plugins/suite/yaniko.module.yaml)里显式依赖 [test](test/)，再用 `import test.*` 和 `@Test` 标记无参数、非泛型、返回 Unit 的顶层函数。测试共享各自模式的模块状态。发现插件按模块、命名空间及声明名识别框架注解。当前 ABI 版本为：运行时 ABI 22、字节码格式 3.0、编译器 ABI 1、开发热更新 ABI 1、插件 ABI 7、`.yklib` 容器格式 v1；旧插件、旧 `.ykb`（`2.x` 及更早）、旧 `.ykn` 映像（ABI 21 及更早）与包内混装旧产物的 `.yklib` 须用当前工具链重新构建或重新打包。
+第一个示例预期退出码为 54。第二个示例刻意让中间一项失败，VM 和 AOT 均应报告 2/3，进程返回 1。自己的项目中，在[清单](tests/plugins/suite/yaniko.module.yaml)里显式依赖 [test](test/)，再用 `import test.*` 和 `@Test` 标记无参数、非泛型、返回 Unit 的顶层函数。测试共享各自模式的模块状态。发现插件按模块、命名空间及声明名识别框架注解。当前 ABI 版本为：运行时 ABI 23、字节码格式 4.0、编译器 ABI 1、开发热更新 ABI 1、插件 ABI 7、`.yklib` 容器格式 v1；旧插件、旧 `.ykb`（`3.x` 及更早）、旧 `.ykn` 映像（ABI 22 及更早）与包内混装旧产物的 `.yklib` 须用当前工具链重新构建或重新打包。
 
 ## 文档导航
 

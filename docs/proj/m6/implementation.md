@@ -617,3 +617,46 @@ flowchart LR
 - **性能对照（N3）**：经主人同意本轮跳过。基线缺少本轮修复的检查，与之比较意义不大；正确性确认后再单独开展性能工作。
 - **ABI / 格式迁移**：运行时 ABI `21 -> 22`；`.ykb` `2.1 -> 3.0`（拒绝 `2.x`）；`.yklib` 外层格式保持 `1`，内嵌 `.ykb` 可接受的最高次版本同步为 `0`；编译器 ABI `1`、开发热更新 ABI `1`、插件 ABI `7` 未变。宿主、标准库与全部 `.ykn` / `.ykb` / `.yklib` 须用当前工具链重建或重新打包。
 - **未决事项**：S09、R10 与 `.yklib` 格式 `2` 属第八批，未处理；ARM64 未实机运行；N3 本轮跳过；新增的开发服务交错测试未在基线上运行；冻结样本 `retry_v2_0.ykb`、`retry_v2_1.ykb` 被 `.gitignore` 忽略，提交时需 `git add -f`。未经独立复审，不关闭 M6、不封存 `batch8`、不宣称 ABI 冻结、不启动 M7；未提交 Git。
+
+### 第七批契约收敛（U01、U02）与产物升版
+
+以 `3ee44d0` 为代码基线、`0955ef7` 为文档基线，只处理第四轮独立复审检出的 U01（共享表示抹平逻辑类型契约）与 U02（装载前登记与跨界准入不一致），不改动 U03～U05 既有修复，不开第八批，未提交 Git。
+
+- **U01 逻辑类型契约与泛型声明/使用位置区分（D11、D3、B8-12）**：
+  - 根因：`lowering.cpp` 的 `buildTypeKey` 与 `computeMigLayoutHash` 先执行 `canonicalOf(tid)` 再取键/记忆化，使共享泛型视图 `List<String>` / `List<Item>` / `List<AnyRef>` 塌缩为 `std.List$AnyRef`；`isBuiltinArray` 误读 `ti.elemType` 而非 `builtinArrayElemType(tid)`；
+    `tm.repHash` 仅哈希擦除后的 `interfaceTypeHashes`；`typechecker_modules.cpp` 的 `computeTypeLayoutHashImpl` 同样依赖擦除后的 `canonicalTypeSigString`。
+    此外 `lowering.cpp:6055` 将 `isLocal == true` 的 `YkBox`（`varbox`）与 `__Sam_`（`sam`）误覆盖为 `migKind = 6`（`LOCAL_NOMINAL`），导致仅改变 `var` 捕获类型时触发虚假分派描述符冲突。
+  - 方案：`TypeInfo` 新增 `genericDeclMangle`（不再靠 `find('$')` 解析私有文件标签或嵌套名）与 `genericIdentityErased`（覆盖共享与 split 实例）；`TypeTable::logicalTypeKey` 成为统一的逻辑类型键格式化入口（支持 `varbox:` / `sam:` / `anon` / `closure_env` / `local` 回调覆盖且递归传递，保留可空、函数、
+    `InlineArray`、`RawArray`、`Range`、`builtinArrayElemType` 与全部泛型实参）。
+  - 声明与使用位置区分：`HirModule::GenericDeclLogicalKeys` 由 `TypeChecker::buildGenericDeclLogicalKeys` 只读解析泛型声明 AST（含 `typealias` 展开与环守卫，不改写 `m_types`），将被擦除类型参数槽编码为 `#param:<i>`，
+    并将未擦除值类型实参（如 `std.Iterator<Pair<Int, String>>` 中的 `Pair`）内嵌的擦除槽递归归一为 `#erased`，使用位置（非泛型类型字段、顶层变量、闭包环境、调用/虚槽签名）仍保留完整逻辑类型。`split` 泛型实例仅在全部字段有声明键时输出 `repHash`。
+  - 同步：`computeTypeLayoutHashImpl`、`computeMigLayoutHash`（按 `tid` 记忆化与环守卫）与 `tm.repHash` 均消费同一逻辑键与 `GenericDeclLogicalKeys`（`computeMigLayoutHash` 与 `tm.repHash` 同时纳入逻辑实现接口集合）；`fn.sigHash` 物理参数布局哈希改取 `m_types.canonicalOf(p.type)`，
+    避免 `SharedBox<String>` 与 `SharedBox<AnyRef>` 跨模块 `sigHash` 失配。
+  - 修复 `lowering.cpp:6052` 跳过 `varBoxValueTypes` 与 `samWrapperIfaceTypes`，保持 `migKind = 2 / 3`。
+- **U02 三态准入与待核对契约（D1、D10、B8-3、B8-4、B8-7）**：
+  - 根因：`type_sig.c` 的 `sig_admit_node` 无 `YkContractScope` 且仅返回二态；`std.List<Point>` 在 `Point` 模块装载前被误判为擦除类型，而 `mt == NULL` 的直接名义类型被无条件放行；`ARRAY`/`GENERIC` 在 `HOST_TO_SCRIPT` 方向未递归检查值类型实参内部字段（`List<Wrap>`、`Array<Wrap>`）；
+    `space.c` 的 `yk_space_provide_construct` 未在登记时对所有实参签名做流向准入（允许 `null` 的 `List<String>?` 绕过）；`ykrt_find_type_contract_in_space_or_loading` 在 `loading_types == NULL && loading_type_count == 0` 时错误回退旧活跃版本。
+  - 方案：`type_sig.h` 新增内部三态 `YkAdmitResult`（`YK_ADMIT_ALLOW` / `YK_ADMIT_PENDING` / `YK_ADMIT_REJECT`，无新增公开状态码），合并格 `REJECT > PENDING > ALLOW`。仅当 `allow_pending != 0 && scope == NULL` 且所属模块尚未装载时返回 `PENDING`；
+    已知擦除或非法签名立即 `REJECT` 且不被同批 `PENDING` 掩盖。`ARRAY`/`GENERIC` 在 `HOST_TO_SCRIPT` 方向递归检查值类型元素字段（`typechecker_modules.cpp` 的 `nativeFlowViolation` 同步对齐）。`sig_validate_instance` 仅在 `ALLOW_UNLOADED` 且结果为 `PENDING` 时延后核验。
+  - 入口一致：`bind_native_common`、`yk_space_provide_val`、`yk_space_provide_ref` 与 `yk_space_provide_construct`（预检全部 `VALUE`/`REF`/`UTF8_STR` 实参，含 `null`）使用 `scope = NULL, allow_pending = 1`；
+    `ykrt_space_validate_native_val_slot`（覆盖全部三种提供形态及延迟构造全部参数签名）与 `ykrt_space_validate_and_bind_host_contracts` 在有效 `&scope` 下以 `allow_pending = 0` 执行；运行时入口维持严格 `scope = NULL, allow_pending = 0`。修复 `space.c:942` 在 `loading_mod` 匹配时不再回退活跃版本。
+- **常驻回归与基线失败**：
+  - 在修改生产代码前，将 U01 与 U02 正反对照并入 `tests/host/batch7r_rep_tests.cpp`（VM/AOT 文件/AOT 字节/跨模式保活与 GC 失败重装、预检失败不留约束、可空/函数/InlineArray/枚举负载/泛型接口/`PairBox` 参数交换/`ListBox` 具象化/跨模块 `Box<String>`+`Box<Item>` 共存与 `Holder` 改型、
+    直接替换与 `ykdev` 对照类字段/顶层变量/普通捕获/兼容捕获/`varbox` 捕获与 D3）和 `tests/host/batch7r_sig_tests.cpp`（`List<Wrap>`/`Array<Wrap>`/反转回调/`List<Packet>` 编译期准入、延迟构造 `null List<String>?` 三模式、`pending` 不掩盖 `reject`、`Wrap` 延迟拒绝、
+    C11 与 C++20 `List<Point>` 装载前绑定并实际返回传入及错误重绑保原绑定/映射、宿主布局错配与 `class`/缺失类型预检拒绝、`loading_type_count == 0` 移除末个 `public` 类型不借用旧版本、空 `Array<Wrap>` 签名拒绝）。
+  - 在未改实现的 `3ee44d0` 库上确认失败（U01 逻辑重装全放行且 `isString=1`、闭包 `tag=2` 读旧捕获；U02 延迟 `null List<String>?` 执行构造得 `42`、`pending` 未拦非法参数、`List<Point>` 装载前绑定误报擦除）。
+  - 施工后两套增补回归分别还捕获了 `YkBox` 被覆盖为 `migKind=6`、`std.Iterator<Pair<Int, String>>` 嵌套值类型擦除槽冲突，以及 `SharedBox<String>` 跨模块 `sigHash` 失配三处真实问题，均已在源头修复。
+- **ABI 与产物迁移（B8-11）**：
+  - 修改生成端前已从 `3ee44d0` 基线保存真实样本于 `tests/fixtures/legacy_m6_b7r/`（`logical_v1.yk`、`logical_v2.yk`、`logical_v1_v3_0.ykb`、`logical_v2_v3_0.ykb`、`logical_v1_abi22_x64.ykn`、`logical_v2_abi22_x64.ykn` 及 `README.md`；
+    未覆盖 `legacy_m6_v1/` 与 `legacy_m6_b7/`）。`*.ykb` 被 `.gitignore` 忽略，提交时需 `git add -f`。
+  - 因旧 `.ykb 3.0` 与 ABI 22 `.ykn` 内嵌擦除后的 `rep_hash`/迁移元数据且无法证明等价，将运行时 ABI 由 `22` 升至 `23`、`.ykb` 由 `3.0` 升至 `4.0`；编译器 ABI `1`、开发热更新 ABI `1`、插件 ABI `7` 与 `.yklib` 外层格式 `1` 保持不变。
+    `batch7r_artifact_tests.cpp` 新增旧 `3.0` / ABI 22 冷装载（文件/字节）与热替换拒绝断言；`tests/c_header_check.c` 与 `tests/unit/test_m6.cpp` 同步更新版本断言。
+- **最终复验（同一最终源码，Windows x64 Release）**：
+  - `xmake build -r -j 4`：通过，`ykrt_core` 符号隔离检查通过；`llvm-nm` 检查 `ykrt_vm.lib` 对 `ykc`/`ykdev` 未定义引用为 `0`。
+  - `xmake test-all`：常规、`YK_GC_STRESS=1` 与 `host_tests_asan` 三模式全部通过（退出码 `0`）：M5 插件矩阵双模式通过；`yk_tests` 双模式 `unit 119/119`、`cases 62/62`（VM + AOT 文件/字节）；`pure_aot_test` 双模式通过；`host_tests` 常规、
+    `YK_GC_STRESS=1` 与 `host_tests_asan` 三模式下 `batch7r` 七组（`eligibility` / `ctor` / `rep` / `view` / `sig` / `artifact` / `dev`）均为 `0` 失败。注：`host_tests_asan` 仅插桩 `ykrt_core`、`ykrt_vm`、`ykdev` 与 `tests/host`，不含 `ykc.lib`。
+  - 格式与差异：`xmake format-check`（149 文件）通过，`git diff --check` 无输出。
+  - 独立探针复验（原件 `build/review-b7r/` 未改动，副本置于 `build/b7r-recheck/probe.cpp` 重编运行）：`logical vm/aot` 均 `reload=4 read=2`；`rep` 改型全 `4`、原类型 `0`；`hot/dev 0/1` 拒绝且原因一致（`isString=1 tag=0`）；`hot/dev 2` 允许且旧闭包 `tag=1 isString=1`；
+    `deferred vm/aot` 均 `plan=1 load=2`；`contracts` 装载前 `bind=0`、`load=0`、`List<Point>` `status=0 size=1`；`disk`、`sig`、`ctor`、`alias` 保持通过。
+  - ARM64 交叉构建：Release 配置下 `xmake f -p windows -a arm64` 全量构建通过（`ARM64_BUILD_EXIT=0`），已恢复 x64 配置；**ARM64 真机未实跑**。x64 与 `aarch64` freestanding 头文件检查及 `c_header_check` 均通过。
+  - **未验证 / 待办**：ARM64 真机未实跑；N3 性能对照继续跳过；第八批（R10、S09、`.yklib` 格式 `2`）未开始。停在这里等待独立复审，未关闭 M6、未封存 `batch8`、未提交 Git。

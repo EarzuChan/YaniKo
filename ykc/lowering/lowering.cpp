@@ -5935,55 +5935,37 @@ LirModule Lowering::lower(const HirModule& hir) {
             }
         }
 
-        auto buildTypeKey = [&](auto&& self, TypeId tid, bool useFallback) -> std::string {
-            if (!mod.types.isValid(tid)) {
-                return "<invalid>";
-            }
-            TypeId canon = mod.types.canonicalOf(tid);
-            const TypeInfo& ti = mod.types.get(canon);
-            if (auto vbit = hir.varBoxValueTypes.find(canon); vbit != hir.varBoxValueTypes.end()) {
-                return "varbox:" + self(self, vbit->second, useFallback);
-            }
-            if (auto smit = hir.samWrapperIfaceTypes.find(canon); smit != hir.samWrapperIfaceTypes.end()) {
-                return "sam:" + self(self, smit->second, useFallback);
-            }
-            if (canon < mod.typeMigrationMetas.size()) {
-                const auto& tm = mod.typeMigrationMetas[canon];
-                if (useFallback && !tm.fallbackKey.empty()) {
-                    return tm.fallbackKey;
+        struct MigTypeKeyCtx {
+            const LirModule* mod = nullptr;
+            const HirModule* hir = nullptr;
+            static bool overrideKey(void* rawCtx, TypeId id, bool stripPriv, std::string& outKey) {
+                const auto* ctx = static_cast<const MigTypeKeyCtx*>(rawCtx);
+                TypeId canon = ctx->mod->types.canonicalOf(id);
+                if (auto vbit = ctx->hir->varBoxValueTypes.find(canon); vbit != ctx->hir->varBoxValueTypes.end()) {
+                    outKey = "varbox:" + ctx->mod->types.logicalTypeKey(vbit->second, stripPriv, &MigTypeKeyCtx::overrideKey, rawCtx);
+                    return true;
                 }
-                if (!tm.primaryKey.empty()) {
-                    return useFallback ? stripPrivFileTag(tm.primaryKey) : tm.primaryKey;
+                if (auto smit = ctx->hir->samWrapperIfaceTypes.find(canon); smit != ctx->hir->samWrapperIfaceTypes.end()) {
+                    outKey = "sam:" + ctx->mod->types.logicalTypeKey(smit->second, stripPriv, &MigTypeKeyCtx::overrideKey, rawCtx);
+                    return true;
                 }
-            }
-            switch (ti.kind) {
-            case TypeKind::Nullable:
-                return self(self, ti.elemType, useFallback) + "?";
-            case TypeKind::InlineArray:
-                return "InlineArray<" + self(self, ti.elemType, useFallback) + "," + std::to_string(ti.arrayLen) + ">";
-            case TypeKind::Range:
-                return "Range<" + self(self, ti.elemType, useFallback) + ">";
-            case TypeKind::RawArray:
-                return "RawArray<" + self(self, ti.elemType, useFallback) + ">";
-            case TypeKind::Function: {
-                std::string s = ti.isReceiverFunc ? "recv(" : "(";
-                for (size_t i = 0; i < ti.funcParamTypes.size(); ++i) {
-                    if (i > 0) {
-                        s += ",";
+                if (canon == id && canon < ctx->mod->typeMigrationMetas.size()) {
+                    const auto& tm = ctx->mod->typeMigrationMetas[canon];
+                    if (tm.migKind >= 4u && !tm.primaryKey.empty()) {
+                        if (stripPriv && !tm.fallbackKey.empty()) {
+                            outKey = tm.fallbackKey;
+                        } else {
+                            outKey = stripPriv ? TypeTable::stripPrivateFileTag(tm.primaryKey) : tm.primaryKey;
+                        }
+                        return true;
                     }
-                    s += self(self, ti.funcParamTypes[i], useFallback);
                 }
-                s += ")->" + self(self, ti.funcReturnType, useFallback);
-                return s;
-            }
-            default: {
-                std::string raw = ti.mangleName.empty() ? ti.name : ti.mangleName;
-                return useFallback ? stripPrivFileTag(raw) : raw;
-            }
+                return false;
             }
         };
-        auto typePrimaryKey = [&](TypeId tid) { return buildTypeKey(buildTypeKey, tid, false); };
-        auto typeFallbackKey = [&](TypeId tid) { return buildTypeKey(buildTypeKey, tid, true); };
+        MigTypeKeyCtx keyCtx{&mod, &hir};
+        auto typePrimaryKey = [&](TypeId tid) { return mod.types.logicalTypeKey(tid, false, &MigTypeKeyCtx::overrideKey, &keyCtx); };
+        auto typeFallbackKey = [&](TypeId tid) { return mod.types.logicalTypeKey(tid, true, &MigTypeKeyCtx::overrideKey, &keyCtx); };
 
         for (size_t ti = 0; ti < totalTypes; ++ti) {
             TypeId tid = static_cast<TypeId>(ti);
@@ -6067,7 +6049,7 @@ LirModule Lowering::lower(const HirModule& hir) {
                     vself(vself, ti.funcReturnType);
                     return;
                 }
-                if (ti.isClosureEnv) {
+                if (ti.isClosureEnv || hir.varBoxValueTypes.find(canon) != hir.varBoxValueTypes.end() || hir.samWrapperIfaceTypes.find(canon) != hir.samWrapperIfaceTypes.end()) {
                     return;
                 }
                 if ((ti.isAnonymous || ti.isLocal) && canon < localOrAnonAssigned.size() && localOrAnonAssigned[canon] == 0u) {
@@ -6390,31 +6372,48 @@ LirModule Lowering::lower(const HirModule& hir) {
             mod.functions[static_cast<size_t>(mod.initFuncIndex)].migPrimaryKey = mod.moduleName + "::<init>()";
         }
 
-        // 3. 计算独立于合成计数器的结构布局指纹
+        // 3. 计算独立于合成计数器的结构布局与逻辑契约指纹（泛型规范声明按 #param:<i> 编码被擦除槽，使用位置保留完整逻辑类型）
+        auto logicalImplementedIfaces = [&](TypeId tid, const TypeInfo& ti) -> std::vector<std::string> {
+            if (auto gdit = hir.genericDeclLogicalKeys.find(tid); gdit != hir.genericDeclLogicalKeys.end()) {
+                return gdit->second.implementedIfaceKeys;
+            }
+            std::vector<std::string> keys;
+            keys.reserve(ti.implementedInterfaces.size());
+            for (TypeId iid : ti.implementedInterfaces) {
+                keys.push_back(typeFallbackKey(iid));
+            }
+            std::sort(keys.begin(), keys.end());
+            keys.erase(std::unique(keys.begin(), keys.end()), keys.end());
+            return keys;
+        };
         std::vector<uint64_t> layoutMemo(totalTypes, 0ULL);
         std::unordered_set<TypeId> layoutVisiting;
         auto computeMigLayoutHash = [&](auto&& self, TypeId tid) -> uint64_t {
             if (!mod.types.isValid(tid)) {
                 return 0ULL;
             }
-            TypeId canon = mod.types.canonicalOf(tid);
-            if (canon < layoutMemo.size() && layoutMemo[canon] != 0ULL) {
-                return layoutMemo[canon];
+            if (tid < layoutMemo.size() && layoutMemo[tid] != 0ULL) {
+                return layoutMemo[tid];
             }
-            const TypeInfo& ti = mod.types.get(canon);
+            const TypeInfo& ti = mod.types.get(tid);
             if (ti.kind == TypeKind::Interface) {
                 uint64_t ih = 0ULL;
-                if (auto iit = hir.interfaceContractHashes.find(canon); iit != hir.interfaceContractHashes.end()) {
-                    ih = iit->second;
-                } else {
-                    ih = migFnvStr("iface:" + typeFallbackKey(canon));
+                if (mod.types.canonicalOf(tid) == tid) {
+                    if (auto iit = hir.interfaceContractHashes.find(tid); iit != hir.interfaceContractHashes.end()) {
+                        ih = iit->second;
+                    }
+                }
+                if (ih == 0ULL) {
+                    ih = migFnvStr("iface:" + typeFallbackKey(tid));
                 }
                 if (ih == 0ULL) {
                     ih = 1ULL;
                 }
-                layoutMemo[canon] = ih;
+                layoutMemo[tid] = ih;
                 return ih;
             }
+            const auto gdit = hir.genericDeclLogicalKeys.find(tid);
+            const bool hasGdk = (mod.types.canonicalOf(tid) == tid && gdit != hir.genericDeclLogicalKeys.end());
             uint64_t h = migFnvU64(static_cast<uint64_t>(ti.kind));
             h = migFnvU64(ti.size, h);
             h = migFnvU64(ti.align, h);
@@ -6431,7 +6430,7 @@ LirModule Lowering::lower(const HirModule& hir) {
             for (uint32_t hro : ti.heapRefOffsets) {
                 h = migFnvU64(hro, h);
             }
-            if (!layoutVisiting.insert(canon).second) {
+            if (!layoutVisiting.insert(tid).second) {
                 return (h == 0ULL) ? 1ULL : h;
             }
             auto isValueComposite = [&](TypeId ft) -> bool {
@@ -6455,35 +6454,41 @@ LirModule Lowering::lower(const HirModule& hir) {
                     h = migFnvU64(self(self, ti.elemType), h);
                 }
             } else if ((ti.kind == TypeKind::Class && ti.isBuiltinArray) || ti.kind == TypeKind::RawArray) {
+                TypeId elemTid = (ti.kind == TypeKind::Class && ti.isBuiltinArray) ? mod.types.builtinArrayElemType(tid) : ti.elemType;
                 h = migFnvU64(ti.elemStride, h);
-                h = migFnvStr(typeFallbackKey(ti.elemType), h);
-                if (isValueComposite(ti.elemType)) {
-                    h = migFnvU64(self(self, ti.elemType), h);
+                h = migFnvStr(typeFallbackKey(elemTid), h);
+                if (isValueComposite(elemTid)) {
+                    h = migFnvU64(self(self, elemTid), h);
                 }
             }
             h = migFnvU64(ti.subFields.size(), h);
-            for (const auto& sf : ti.subFields) {
+            for (size_t sfi = 0; sfi < ti.subFields.size(); ++sfi) {
+                const auto& sf = ti.subFields[sfi];
+                std::string sfKey = (hasGdk && sfi < gdit->second.subFieldKeys.size()) ? gdit->second.subFieldKeys[sfi] : typeFallbackKey(sf.type);
                 h = migFnvU64(sf.offset, h);
                 h = migFnvU64(sf.count, h);
                 h = migFnvU64(sf.stride, h);
-                h = migFnvStr(typeFallbackKey(sf.type), h);
+                h = migFnvStr(sfKey, h);
                 if (isValueComposite(sf.type)) {
-                    h = migFnvU64(self(self, sf.type), h);
+                    h = migFnvU64(self(self, hasGdk ? mod.types.canonicalOf(sf.type) : sf.type), h);
                 }
             }
             h = migFnvU64(ti.fields.size(), h);
-            for (const auto& f : ti.fields) {
+            for (size_t fi = 0; fi < ti.fields.size(); ++fi) {
+                const auto& f = ti.fields[fi];
+                std::string fKey = (hasGdk && fi < gdit->second.fieldKeys.size()) ? gdit->second.fieldKeys[fi] : typeFallbackKey(f.type);
                 h = migFnvStr(f.name, h);
-                h = migFnvStr(typeFallbackKey(f.type), h);
+                h = migFnvStr(fKey, h);
                 h = migFnvU64(f.offset, h);
                 h = migFnvU64(f.explicitAlign, h);
                 if (isValueComposite(f.type)) {
-                    h = migFnvU64(self(self, f.type), h);
+                    h = migFnvU64(self(self, hasGdk ? mod.types.canonicalOf(f.type) : f.type), h);
                 }
             }
             if (ti.kind == TypeKind::Enum) {
                 h = migFnvU64(ti.enumVariants.size(), h);
-                for (const auto& ev : ti.enumVariants) {
+                for (size_t vi = 0; vi < ti.enumVariants.size(); ++vi) {
+                    const auto& ev = ti.enumVariants[vi];
                     h = migFnvStr(ev.name, h);
                     h = migFnvU64(ev.ordinal, h);
                     h = migFnvU64(ev.size, h);
@@ -6491,21 +6496,30 @@ LirModule Lowering::lower(const HirModule& hir) {
                     for (uint32_t ero : ev.refOffsets) {
                         h = migFnvU64(ero, h);
                     }
-                    for (const auto& ef : ev.fields) {
+                    for (size_t efi = 0; efi < ev.fields.size(); ++efi) {
+                        const auto& ef = ev.fields[efi];
+                        std::string ek = (hasGdk && vi < gdit->second.enumVariantFieldKeys.size() && efi < gdit->second.enumVariantFieldKeys[vi].size()) ? gdit->second.enumVariantFieldKeys[vi][efi] : typeFallbackKey(ef.type);
                         h = migFnvStr(ef.name, h);
-                        h = migFnvStr(typeFallbackKey(ef.type), h);
+                        h = migFnvStr(ek, h);
                         h = migFnvU64(ef.offsetInEnum, h);
                         if (isValueComposite(ef.type)) {
-                            h = migFnvU64(self(self, ef.type), h);
+                            h = migFnvU64(self(self, hasGdk ? mod.types.canonicalOf(ef.type) : ef.type), h);
                         }
                     }
                 }
             }
-            layoutVisiting.erase(canon);
+            if (ti.kind == TypeKind::Class || ti.kind == TypeKind::Struct || ti.kind == TypeKind::Enum) {
+                std::vector<std::string> ifaces = logicalImplementedIfaces(tid, ti);
+                h = migFnvU64(ifaces.size(), h);
+                for (const auto& ik : ifaces) {
+                    h = migFnvStr(ik, h);
+                }
+            }
+            layoutVisiting.erase(tid);
             if (h == 0ULL) {
                 h = 1ULL;
             }
-            layoutMemo[canon] = h;
+            layoutMemo[tid] = h;
             return h;
         };
 
@@ -6515,7 +6529,7 @@ LirModule Lowering::lower(const HirModule& hir) {
         }
 
         // 声明模块与空间内表示（D9、D11）：名义类型的声明模块取其限定名的首段（命名空间首段即模块名），局部与合成类型归本模块；
-        // 表示哈希复用结构布局指纹（字段、偏移、对齐、嵌套值、枚举负载、GC 引用分布），再并入实现的接口集合与种类，普通方法体不参与
+        // 表示哈希复用结构布局指纹（字段、逻辑类型键、偏移、对齐、嵌套值、枚举负载、GC 引用分布），再并入逻辑实现接口集合与种类，普通方法体不参与
         for (size_t ti = 0; ti < totalTypes; ++ti) {
             TypeId tid = static_cast<TypeId>(ti);
             auto& tm = mod.typeMigrationMetas[ti];
@@ -6529,19 +6543,20 @@ LirModule Lowering::lower(const HirModule& hir) {
                 }
             }
             // 只登记本模块声明或在本模块实例化的类型：仅被引用的上游非泛型类型由声明方登记；
-            // 按分派需要拆出的泛型实例与共享实例同一运行时身份（引用实参被擦除），其表示由共享实例登记
+            // 按分派需要拆出的泛型实例仅在全部字段都有声明键时登记（避免未标注推断字段在同一运行时身份下自冲突）
             const char* idPrefix = info.kind == TypeKind::Interface ? "interface:" : info.kind == TypeKind::Struct ? "struct:" : info.kind == TypeKind::Enum ? "enum:" : "class:";
             bool ownIdentity = info.typeHash == TypeTable::computeTypeHash(idPrefix + info.mangleName);
-            bool nominal = (tm.migKind == 1u || tm.migKind == 6u) && mod.types.canonicalOf(tid) == tid && ownIdentity && (tm.declModule == mod.moduleName || !info.genericBaseName.empty()) &&
+            auto gdit = hir.genericDeclLogicalKeys.find(tid);
+            bool splitWithDeclKeys = (!ownIdentity && gdit != hir.genericDeclLogicalKeys.end() && !gdit->second.hasUnannotatedField);
+            bool nominal = (tm.migKind == 1u || tm.migKind == 6u) && mod.types.canonicalOf(tid) == tid && (ownIdentity || splitWithDeclKeys) && (tm.declModule == mod.moduleName || !info.genericBaseName.empty()) &&
                            ((info.kind == TypeKind::Class && !info.isBuiltinArray) || info.kind == TypeKind::Struct || info.kind == TypeKind::Enum || info.kind == TypeKind::Interface);
             if (nominal) {
                 uint64_t rh = migFnvU64(tm.layoutHash);
                 rh = migFnvU64(static_cast<uint64_t>(info.kind), rh);
-                std::vector<uint64_t> ifaces = info.interfaceTypeHashes;
-                std::sort(ifaces.begin(), ifaces.end());
+                std::vector<std::string> ifaces = logicalImplementedIfaces(tid, info);
                 rh = migFnvU64(ifaces.size(), rh);
-                for (uint64_t ih : ifaces) {
-                    rh = migFnvU64(ih, rh);
+                for (const auto& ik : ifaces) {
+                    rh = migFnvStr(ik, rh);
                 }
                 tm.repHash = (rh == 0ULL) ? 1ULL : rh;
             }

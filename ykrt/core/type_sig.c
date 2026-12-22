@@ -339,56 +339,96 @@ static void sig_mangle_put(YkSigMangle* m, const char* s, size_t n) {
     m->buf[m->len] = '\0';
 }
 
-static int sig_mangle_value_arg(const YkSpace* space, const YkContractScope* scope, const YkTypeSig* sig, const YkSigNode* arg, YkSigMangle* m, uint32_t depth) {
-    if (arg == NULL || depth > 16u) {
+static YkAdmitResult admit_combine(YkAdmitResult a, YkAdmitResult b) {
+    return (a >= b) ? a : b;
+}
+
+static int sig_nominal_owner_unloaded(const YkSpace* space, const YkContractScope* scope, const char* qname, size_t qlen) {
+    if (space == NULL || scope != NULL || qname == NULL || qlen == 0u) {
         return 0;
+    }
+    const char* dot = (const char*)memchr(qname, '.', qlen);
+    if (dot == NULL || dot == qname) {
+        return 0;
+    }
+    size_t mod_len = (size_t)(dot - qname);
+    char owner_buf[256];
+    if (mod_len >= sizeof(owner_buf)) {
+        return 0;
+    }
+    memcpy(owner_buf, qname, mod_len);
+    owner_buf[mod_len] = '\0';
+    return !ykrt_space_has_module(space, owner_buf);
+}
+
+static YkAdmitResult sig_mangle_value_arg_status(const YkSpace* space, const YkContractScope* scope, const YkTypeSig* sig, const YkSigNode* arg, YkSigMangle* m, int allow_pending, uint32_t depth) {
+    if (arg == NULL || depth > 16u) {
+        return YK_ADMIT_REJECT;
     }
     const char* t = sig->text + arg->text_off;
     switch ((YkSigKind)arg->kind) {
     case YK_SIGK_PRIM:
         sig_mangle_put(m, t, arg->text_len);
-        return m->ok;
-    case YK_SIGK_NULLABLE:
-        if (!sig_mangle_value_arg(space, scope, sig, ykrt_type_sig_child(sig, arg, 0u), m, depth + 1u)) {
-            return 0;
+        return m->ok ? YK_ADMIT_ALLOW : YK_ADMIT_REJECT;
+    case YK_SIGK_NULLABLE: {
+        YkAdmitResult r = sig_mangle_value_arg_status(space, scope, sig, ykrt_type_sig_child(sig, arg, 0u), m, allow_pending, depth + 1u);
+        if (r == YK_ADMIT_ALLOW) {
+            sig_mangle_put(m, "?", 1u);
+            return m->ok ? YK_ADMIT_ALLOW : YK_ADMIT_REJECT;
         }
-        sig_mangle_put(m, "?", 1u);
-        return m->ok;
+        return r;
+    }
     case YK_SIGK_NOMINAL: {
         const YkTypeContractDesc* mt = sig_find_contract(space, scope, t, arg->text_len);
-        if (mt == NULL || (mt->kind != (uint8_t)YK_HOST_TYPE_STRUCT && mt->kind != (uint8_t)YK_HOST_TYPE_ENUM)) {
-            return 0;
+        if (mt == NULL) {
+            return (allow_pending && sig_nominal_owner_unloaded(space, scope, t, arg->text_len)) ? YK_ADMIT_PENDING : YK_ADMIT_REJECT;
+        }
+        if (mt->kind != (uint8_t)YK_HOST_TYPE_STRUCT && mt->kind != (uint8_t)YK_HOST_TYPE_ENUM) {
+            return YK_ADMIT_REJECT;
         }
         sig_mangle_put(m, t, arg->text_len);
-        return m->ok;
+        return m->ok ? YK_ADMIT_ALLOW : YK_ADMIT_REJECT;
     }
     default:
         /* 引用类型（String、类、接口、函数、数组与泛型集合）在共享实例中被擦除，其余形式没有可核验的运行时身份 */
-        return 0;
+        return YK_ADMIT_REJECT;
     }
 }
 
-static int sig_instance_mangle(const YkSpace* space, const YkContractScope* scope, const YkTypeSig* sig, const YkSigNode* node, YkSigMangle* m) {
+static YkAdmitResult sig_instance_mangle_status(const YkSpace* space, const YkContractScope* scope, const YkTypeSig* sig, const YkSigNode* node, YkSigMangle* m, int allow_pending) {
     m->len = 0u;
     m->ok = 1;
     m->buf[0] = '\0';
     if (node->kind == YK_SIGK_ARRAY) {
         sig_mangle_put(m, "std.Array", 9u);
     } else if (node->kind == YK_SIGK_GENERIC) {
+        if (!(node->name_len > 4u && memcmp(sig->text + node->text_off, "std.", 4u) == 0)) {
+            return YK_ADMIT_REJECT;
+        }
         sig_mangle_put(m, sig->text + node->text_off, node->name_len);
     } else {
-        return 0;
+        return YK_ADMIT_REJECT;
     }
     sig_mangle_put(m, "$", 1u);
+    YkAdmitResult worst = YK_ADMIT_ALLOW;
     for (uint32_t i = 0u; i < node->child_count; ++i) {
         if (i > 0u) {
             sig_mangle_put(m, "_", 1u);
         }
-        if (!sig_mangle_value_arg(space, scope, sig, ykrt_type_sig_child(sig, node, i), m, 0u)) {
-            return 0;
+        YkAdmitResult r = sig_mangle_value_arg_status(space, scope, sig, ykrt_type_sig_child(sig, node, i), m, allow_pending, 0u);
+        if (r == YK_ADMIT_REJECT) {
+            return YK_ADMIT_REJECT;
         }
+        worst = admit_combine(worst, r);
     }
-    return m->ok;
+    if (worst == YK_ADMIT_ALLOW && !m->ok) {
+        return YK_ADMIT_REJECT;
+    }
+    return worst;
+}
+
+static int sig_instance_mangle(const YkSpace* space, const YkContractScope* scope, const YkTypeSig* sig, const YkSigNode* node, YkSigMangle* m) {
+    return sig_instance_mangle_status(space, scope, sig, node, m, 0) == YK_ADMIT_ALLOW;
 }
 
 static uint64_t sig_prefixed_type_hash(const char* prefix, const YkSigMangle* m) {
@@ -702,8 +742,12 @@ static YkStatus sig_validate_instance(YkSpace* space, const YkContractScope* sco
     const char* text = sig->text + node->text_off;
     int tl = (int)node->text_len;
     YkSigMangle m;
-    if (node->kind == YK_SIGK_RAW_ARRAY || !sig_instance_mangle(space, scope, sig, node, &m)) {
+    YkAdmitResult mst = (node->kind == YK_SIGK_RAW_ARRAY) ? YK_ADMIT_REJECT : sig_instance_mangle_status(space, scope, sig, node, &m, (flags & YKRT_SIG_ALLOW_UNLOADED) != 0u);
+    if (mst == YK_ADMIT_REJECT) {
         return sig_fail(err_buf, err_cap, "'%.*s' has a type argument that is erased at run time; such values can only flow from script to host", tl, text);
+    }
+    if (mst == YK_ADMIT_PENDING) {
+        return YK_OK;
     }
     void* obj = sig_load_ref(val_ptr);
     if (obj == NULL || !ykrt_gc_owns_object(space, obj)) {
@@ -925,80 +969,120 @@ static uint32_t sig_flip_flow(uint32_t flow) {
     return (flow == YKRT_FLOW_HOST_TO_SCRIPT) ? YKRT_FLOW_SCRIPT_TO_HOST : YKRT_FLOW_HOST_TO_SCRIPT;
 }
 
-static YkStatus sig_admit_node(const YkSpace* space, const YkTypeSig* sig, const YkSigNode* node, uint32_t flow, char* err_buf, size_t err_cap, uint32_t depth);
+typedef struct SigAdmitPath {
+    const YkTypeContractDesc* type;
+    uint32_t flow;
+    const struct SigAdmitPath* parent;
+} SigAdmitPath;
 
-static YkStatus sig_admit_fields(const YkSpace* space, const YkTypeFieldContractDesc* fields, uint32_t count, uint32_t flow, char* err_buf, size_t err_cap, uint32_t depth) {
+static YkAdmitResult sig_admit_node_in_scope(const YkSpace* space, const YkContractScope* scope, const YkTypeSig* sig, const YkSigNode* node, uint32_t flow, const SigAdmitPath* path, int allow_pending, char* err_buf, size_t err_cap,
+                                             uint32_t depth);
+
+static YkAdmitResult sig_admit_fields_in_scope(const YkSpace* space, const YkContractScope* scope, const YkTypeFieldContractDesc* fields, uint32_t count, uint32_t flow, const SigAdmitPath* path, int allow_pending, char* err_buf,
+                                               size_t err_cap, uint32_t depth) {
+    YkAdmitResult worst = YK_ADMIT_ALLOW;
     for (uint32_t fi = 0u; fields != NULL && fi < count; ++fi) {
         YkTypeSig fs;
         if (fields[fi].type_sig == NULL || !ykrt_type_sig_parse(fields[fi].type_sig, strlen(fields[fi].type_sig), &fs)) {
             continue;
         }
-        YkStatus st = sig_admit_node(space, &fs, &fs.nodes[0], flow, err_buf, err_cap, depth + 1u);
-        if (st != YK_OK) {
-            return st;
+        YkAdmitResult r = sig_admit_node_in_scope(space, scope, &fs, &fs.nodes[0], flow, path, allow_pending, err_buf, err_cap, depth + 1u);
+        if (r == YK_ADMIT_REJECT) {
+            return YK_ADMIT_REJECT;
         }
+        worst = admit_combine(worst, r);
     }
-    return YK_OK;
+    return worst;
 }
 
-static YkStatus sig_admit_node(const YkSpace* space, const YkTypeSig* sig, const YkSigNode* node, uint32_t flow, char* err_buf, size_t err_cap, uint32_t depth) {
+static YkAdmitResult sig_admit_node_in_scope(const YkSpace* space, const YkContractScope* scope, const YkTypeSig* sig, const YkSigNode* node, uint32_t flow, const SigAdmitPath* path, int allow_pending, char* err_buf, size_t err_cap,
+                                             uint32_t depth) {
     if (node == NULL || depth > 32u) {
-        return sig_fail(err_buf, err_cap, "type signature is nested too deeply");
+        (void)sig_fail(err_buf, err_cap, "type signature is nested too deeply");
+        return YK_ADMIT_REJECT;
     }
     const char* text = sig->text + node->text_off;
     int tl = (int)node->text_len;
     switch ((YkSigKind)node->kind) {
     case YK_SIGK_NULLABLE:
     case YK_SIGK_INLINE_ARRAY:
-        return sig_admit_node(space, sig, ykrt_type_sig_child(sig, node, 0u), flow, err_buf, err_cap, depth + 1u);
-    case YK_SIGK_FN:
+        return sig_admit_node_in_scope(space, scope, sig, ykrt_type_sig_child(sig, node, 0u), flow, path, allow_pending, err_buf, err_cap, depth + 1u);
+    case YK_SIGK_FN: {
+        YkAdmitResult worst = YK_ADMIT_ALLOW;
         for (uint32_t i = 0u; i < node->child_count; ++i) {
             uint32_t f = (i + 1u < node->child_count) ? sig_flip_flow(flow) : flow;
-            YkStatus st = sig_admit_node(space, sig, ykrt_type_sig_child(sig, node, i), f, err_buf, err_cap, depth + 1u);
-            if (st != YK_OK) {
-                return st;
+            YkAdmitResult r = sig_admit_node_in_scope(space, scope, sig, ykrt_type_sig_child(sig, node, i), f, path, allow_pending, err_buf, err_cap, depth + 1u);
+            if (r == YK_ADMIT_REJECT) {
+                return YK_ADMIT_REJECT;
             }
+            worst = admit_combine(worst, r);
         }
-        return YK_OK;
+        return worst;
+    }
     case YK_SIGK_ARRAY:
     case YK_SIGK_RAW_ARRAY:
     case YK_SIGK_GENERIC: {
         if (flow != YKRT_FLOW_HOST_TO_SCRIPT) {
-            return YK_OK;
+            return YK_ADMIT_ALLOW;
         }
         YkSigMangle m;
-        if (node->kind == YK_SIGK_RAW_ARRAY || !sig_instance_mangle(space, NULL, sig, node, &m)) {
-            return sig_fail(err_buf, err_cap, "'%.*s' has a type argument that is erased at run time; it can only flow from script to host", tl, text);
+        YkAdmitResult worst = (node->kind == YK_SIGK_RAW_ARRAY) ? YK_ADMIT_REJECT : sig_instance_mangle_status(space, scope, sig, node, &m, allow_pending);
+        if (worst == YK_ADMIT_REJECT) {
+            (void)sig_fail(err_buf, err_cap, "'%.*s' has a type argument that is erased at run time; it can only flow from script to host", tl, text);
+            return YK_ADMIT_REJECT;
         }
-        return YK_OK;
+        /* 按值实参本身还须递归满足流向准入（如 List<Wrap> / Array<Wrap> 中 Wrap 含擦除字段或非公开引用字段） */
+        for (uint32_t i = 0u; i < node->child_count; ++i) {
+            YkAdmitResult r = sig_admit_node_in_scope(space, scope, sig, ykrt_type_sig_child(sig, node, i), flow, path, allow_pending, err_buf, err_cap, depth + 1u);
+            if (r == YK_ADMIT_REJECT) {
+                return YK_ADMIT_REJECT;
+            }
+            worst = admit_combine(worst, r);
+        }
+        return worst;
     }
     case YK_SIGK_NOMINAL: {
-        const YkTypeContractDesc* mt = sig_find_contract(space, NULL, text, node->text_len);
+        const YkTypeContractDesc* mt = sig_find_contract(space, scope, text, node->text_len);
         if (mt == NULL) {
-            return YK_OK;
+            if (allow_pending && sig_nominal_owner_unloaded(space, scope, text, node->text_len)) {
+                return YK_ADMIT_PENDING;
+            }
+            (void)sig_fail(err_buf, err_cap, "unknown or non-public type '%.*s'", tl, text);
+            return YK_ADMIT_REJECT;
         }
+        /* 同一声明沿同一流向回到当前路径时，只结束这一条边，其余字段和变体仍须核对 */
+        for (const SigAdmitPath* p = path; p != NULL; p = p->parent) {
+            if (p->type == mt && p->flow == flow) {
+                return YK_ADMIT_ALLOW;
+            }
+        }
+        const SigAdmitPath here = {mt, flow, path};
         if (mt->kind == (uint8_t)YK_HOST_TYPE_STRUCT) {
             if (flow == YKRT_FLOW_HOST_TO_SCRIPT && (mt->flags & YK_HOST_TYPE_HAS_NON_PUBLIC_FIELDS) != 0u && (mt->flags & YK_HOST_TYPE_HAS_GC_REFS) != 0u) {
-                return sig_fail(err_buf, err_cap, "struct '%.*s' has non-public reference fields whose types cannot be verified from the host side", tl, text);
+                (void)sig_fail(err_buf, err_cap, "struct '%.*s' has non-public reference fields whose types cannot be verified from the host side", tl, text);
+                return YK_ADMIT_REJECT;
             }
-            return sig_admit_fields(space, mt->fields, mt->field_count, flow, err_buf, err_cap, depth);
+            return sig_admit_fields_in_scope(space, scope, mt->fields, mt->field_count, flow, &here, allow_pending, err_buf, err_cap, depth);
         }
         if (mt->kind == (uint8_t)YK_HOST_TYPE_ENUM) {
+            YkAdmitResult worst = YK_ADMIT_ALLOW;
             for (uint32_t vi = 0u; mt->variants != NULL && vi < mt->variant_count; ++vi) {
-                YkStatus st = sig_admit_fields(space, mt->variants[vi].payload_fields, mt->variants[vi].payload_field_count, flow, err_buf, err_cap, depth);
-                if (st != YK_OK) {
-                    return st;
+                YkAdmitResult r = sig_admit_fields_in_scope(space, scope, mt->variants[vi].payload_fields, mt->variants[vi].payload_field_count, flow, &here, allow_pending, err_buf, err_cap, depth);
+                if (r == YK_ADMIT_REJECT) {
+                    return YK_ADMIT_REJECT;
                 }
+                worst = admit_combine(worst, r);
             }
+            return worst;
         }
-        return YK_OK;
+        return YK_ADMIT_ALLOW;
     }
     default:
-        return YK_OK;
+        return YK_ADMIT_ALLOW;
     }
 }
 
-static YkStatus sig_admit_text(YkSpace* space, const char* context_label, const char* text, size_t len, uint32_t flow) {
+static YkStatus sig_admit_text_in_scope(YkSpace* space, const char* context_label, const YkContractScope* scope, const char* text, size_t len, uint32_t flow, int allow_pending) {
     YkTypeSig ts;
     if (text == NULL || !ykrt_type_sig_parse(text, len, &ts)) {
         ykrt_space_format_error(space, "%s: malformed type signature '%.*s'", context_label != NULL ? context_label : "<signature>", (int)(text != NULL ? len : 0u), text != NULL ? text : "");
@@ -1006,24 +1090,33 @@ static YkStatus sig_admit_text(YkSpace* space, const char* context_label, const 
     }
     char err_buf[320];
     err_buf[0] = '\0';
-    YkStatus st = sig_admit_node(space, &ts, &ts.nodes[0], flow, err_buf, sizeof(err_buf), 0u);
-    if (st != YK_OK) {
-        ykrt_space_format_error(space, "%s: %s", context_label != NULL ? context_label : "<signature>", err_buf);
+    YkAdmitResult res = sig_admit_node_in_scope(space, scope, &ts, &ts.nodes[0], flow, NULL, allow_pending, err_buf, sizeof(err_buf), 0u);
+    if (res == YK_ADMIT_ALLOW || (allow_pending && res == YK_ADMIT_PENDING)) {
+        return YK_OK;
     }
-    return st;
+    ykrt_space_format_error(space, "%s: %s", context_label != NULL ? context_label : "<signature>", err_buf);
+    return YK_ERR_INVALID_ARG;
 }
 
-YkStatus ykrt_admit_value_sig(YkSpace* space, const char* context_label, const char* sig, size_t sig_len, uint32_t flow) {
-    return sig_admit_text(space, context_label, sig, sig_len, flow);
+YkStatus ykrt_admit_value_sig_in_scope(YkSpace* space, const char* context_label, const YkContractScope* scope, const char* sig, size_t sig_len, uint32_t flow, int allow_pending) {
+    return sig_admit_text_in_scope(space, context_label, scope, sig, sig_len, flow, allow_pending);
 }
 
-YkStatus ykrt_admit_func_sig(YkSpace* space, const char* context_label, uint32_t param_count, const char* const* param_types, const char* return_type, int host_calls) {
+YkStatus ykrt_admit_func_sig_in_scope(YkSpace* space, const char* context_label, const YkContractScope* scope, uint32_t param_count, const char* const* param_types, const char* return_type, int host_calls, int allow_pending) {
     uint32_t param_flow = host_calls ? YKRT_FLOW_HOST_TO_SCRIPT : YKRT_FLOW_SCRIPT_TO_HOST;
     for (uint32_t pi = 0u; pi < param_count; ++pi) {
-        YkStatus st = sig_admit_text(space, context_label, param_types[pi], strlen(param_types[pi]), param_flow);
+        YkStatus st = sig_admit_text_in_scope(space, context_label, scope, param_types[pi], strlen(param_types[pi]), param_flow, allow_pending);
         if (st != YK_OK) {
             return st;
         }
     }
-    return (return_type != NULL) ? sig_admit_text(space, context_label, return_type, strlen(return_type), sig_flip_flow(param_flow)) : YK_OK;
+    return (return_type != NULL) ? sig_admit_text_in_scope(space, context_label, scope, return_type, strlen(return_type), sig_flip_flow(param_flow), allow_pending) : YK_OK;
+}
+
+YkStatus ykrt_admit_value_sig(YkSpace* space, const char* context_label, const char* sig, size_t sig_len, uint32_t flow) {
+    return ykrt_admit_value_sig_in_scope(space, context_label, NULL, sig, sig_len, flow, 0);
+}
+
+YkStatus ykrt_admit_func_sig(YkSpace* space, const char* context_label, uint32_t param_count, const char* const* param_types, const char* return_type, int host_calls) {
+    return ykrt_admit_func_sig_in_scope(space, context_label, NULL, param_count, param_types, return_type, host_calls, 0);
 }

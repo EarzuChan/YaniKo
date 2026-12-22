@@ -771,8 +771,8 @@ static YkStatus bind_native_common(YkSpace* space, const char* name, YkNativeFn 
             return YK_ERR_INVALID_ARG;
         }
     }
-    /* 原生函数：脚本传入实参（脚本流向宿主），宿主返回结果（宿主流向脚本）；@Native val 绑定只有宿主流向脚本的值 */
-    YkStatus admit_st = ykrt_admit_func_sig(space, name, sig->param_count, sig->param_types, sig->return_type, 0);
+    /* 原生函数：脚本传入实参（脚本流向宿主），宿主返回结果（宿主流向脚本）；装载前允许待取得声明，正式预检再完整核对 */
+    YkStatus admit_st = ykrt_admit_func_sig_in_scope(space, name, NULL, sig->param_count, sig->param_types, sig->return_type, 0, 1);
     if (admit_st != YK_OK) {
         return admit_st;
     }
@@ -939,7 +939,7 @@ const YkTypeContractDesc* ykrt_find_type_contract_in_space_or_loading(const YkSp
         return NULL;
     }
     size_t mod_len = (size_t)(dot - qname);
-    if (loading_mod != NULL && (loading_types != NULL || loading_type_count > 0u) && strlen(loading_mod) == mod_len && memcmp(loading_mod, qname, mod_len) == 0) {
+    if (loading_mod != NULL && strlen(loading_mod) == mod_len && memcmp(loading_mod, qname, mod_len) == 0) {
         if (loading_types == NULL) {
             return NULL;
         }
@@ -1095,7 +1095,7 @@ YkStatus yk_space_provide_val(YkSpace* space, const char* name, const char* type
         ykrt_space_set_error(space, "cannot provide @Native val while space has active call frames");
         return YK_ERR_INVALID_ARG;
     }
-    if (ykrt_admit_value_sig(space, name, type_sig, strlen(type_sig), YKRT_FLOW_HOST_TO_SCRIPT) != YK_OK) {
+    if (ykrt_admit_value_sig_in_scope(space, name, NULL, type_sig, strlen(type_sig), YKRT_FLOW_HOST_TO_SCRIPT, 1) != YK_OK) {
         return YK_ERR_INVALID_ARG;
     }
     YkSigAbiLayout layout;
@@ -1151,7 +1151,7 @@ YkStatus yk_space_provide_ref(YkSpace* space, const char* name, const char* type
         ykrt_space_set_error(space, "cannot provide @Native val reference while space has active call frames");
         return YK_ERR_INVALID_ARG;
     }
-    if (ykrt_admit_value_sig(space, name, type_sig, strlen(type_sig), YKRT_FLOW_HOST_TO_SCRIPT) != YK_OK) {
+    if (ykrt_admit_value_sig_in_scope(space, name, NULL, type_sig, strlen(type_sig), YKRT_FLOW_HOST_TO_SCRIPT, 1) != YK_OK) {
         return YK_ERR_INVALID_ARG;
     }
     if (obj != NULL && !ykrt_gc_owns_object(space, obj)) {
@@ -1197,6 +1197,27 @@ YkStatus yk_space_provide_construct(YkSpace* space, const char* name, const char
     if (strchr(qualified_type_name, '.') == NULL) {
         ykrt_space_format_error(space, "deferred construction target '%s' for @Native val '%s' must be a module-qualified type name", qualified_type_name, name);
         return YK_ERR_INVALID_ARG;
+    }
+    /* 装载前登记即对所有延迟构造实参签名执行流向准入（包括 null），已知非法立即拒绝且不被 pending 实参掩盖 */
+    for (uint32_t ai = 0u; ai < arg_count; ++ai) {
+        const YkHostArg* src = &args[ai];
+        const char* eff_sig = NULL;
+        if (src->kind == YK_ARG_UTF8_STR) {
+            eff_sig = (src->type_sig != NULL && src->type_sig[0] != '\0') ? src->type_sig : "String";
+        } else if (src->kind == YK_ARG_VALUE || src->kind == YK_ARG_REF) {
+            if (src->type_sig == NULL || src->type_sig[0] == '\0') {
+                ykrt_space_format_error(space, "invalid empty type_sig in argument #%u for @Native val '%s'", (unsigned)ai, name);
+                return YK_ERR_INVALID_ARG;
+            }
+            eff_sig = src->type_sig;
+        } else {
+            ykrt_space_format_error(space, "unknown YkHostArgKind %d in argument #%u for @Native val '%s'", (int)src->kind, (unsigned)ai, name);
+            return YK_ERR_INVALID_ARG;
+        }
+        YkStatus admit_st = ykrt_admit_value_sig_in_scope(space, name, NULL, eff_sig, strlen(eff_sig), YKRT_FLOW_HOST_TO_SCRIPT, 1);
+        if (admit_st != YK_OK) {
+            return admit_st;
+        }
     }
 
     YkNativeValProvider fresh;
@@ -1379,7 +1400,11 @@ YkStatus ykrt_space_validate_native_val_slot(YkSpace* space, const char* module_
         return YK_ERR_NOT_FOUND;
     }
 
+    const YkContractScope scope = {module_name, self_type_count, self_types};
     if (vp->kind == YK_PROVIDE_VALUE) {
+        if (ykrt_admit_value_sig_in_scope(space, native_name, &scope, type_sig, strlen(type_sig), YKRT_FLOW_HOST_TO_SCRIPT, 0) != YK_OK) {
+            return YK_ERR_BAD_MODULE;
+        }
         if (strcmp(vp->type_sig, type_sig) != 0) {
             ykrt_space_format_error(space, "@Native val '%s' type mismatch in module '%s': host provided '%s', module requires '%s'", native_name, module_name, vp->type_sig, type_sig);
             return YK_ERR_BAD_MODULE;
@@ -1426,6 +1451,9 @@ YkStatus ykrt_space_validate_native_val_slot(YkSpace* space, const char* module_
     }
 
     if (vp->kind == YK_PROVIDE_REF) {
+        if (ykrt_admit_value_sig_in_scope(space, native_name, &scope, type_sig, strlen(type_sig), YKRT_FLOW_HOST_TO_SCRIPT, 0) != YK_OK) {
+            return YK_ERR_BAD_MODULE;
+        }
         if (is_ref == 0u) {
             ykrt_space_format_error(space, "@Native val '%s' in module '%s' has value type '%s', cannot provide object reference", native_name, module_name, type_sig);
             return YK_ERR_BAD_MODULE;
@@ -1457,6 +1485,9 @@ YkStatus ykrt_space_validate_native_val_slot(YkSpace* space, const char* module_
     }
 
     /* YK_PROVIDE_CONSTRUCT：同模块或已加载模块公开类型延迟构造计划 */
+    if (ykrt_admit_value_sig_in_scope(space, native_name, &scope, type_sig, strlen(type_sig), YKRT_FLOW_HOST_TO_SCRIPT, 0) != YK_OK) {
+        return YK_ERR_BAD_MODULE;
+    }
     if (!ctor_type_matches_slot_sig(vp->ctor_qualified_type, type_sig)) {
         ykrt_space_format_error(space, "deferred construction plan for @Native val '%s' in module '%s' targets '%s', but module requires '%s'", native_name, module_name, vp->ctor_qualified_type, type_sig);
         return YK_ERR_BAD_MODULE;
@@ -1482,6 +1513,9 @@ YkStatus ykrt_space_validate_native_val_slot(YkSpace* space, const char* module_
     for (uint32_t ai = 0u; ai < mc->param_count; ++ai) {
         const YkStoredHostArg* arg = &vp->ctor_args[ai];
         const char* p_sig = mc->param_type_sigs[ai];
+        if (ykrt_admit_value_sig_in_scope(space, native_name, &scope, p_sig, strlen(p_sig), YKRT_FLOW_HOST_TO_SCRIPT, 0) != YK_OK) {
+            return YK_ERR_BAD_MODULE;
+        }
         YkSigAbiLayout p_layout;
         if (!ykrt_resolve_sig_abi_layout(space, module_name, self_type_count, self_types, p_sig, strlen(p_sig), 0u, &p_layout)) {
             ykrt_space_format_error(space, "cannot resolve ABI layout for parameter #%u ('%s') in deferred constructor of '%s'", (unsigned)ai, p_sig, vp->ctor_qualified_type);
@@ -1613,6 +1647,9 @@ YkStatus ykrt_space_validate_and_bind_host_contracts(YkSpace* space, const char*
         }
         if (!ykrt_type_sig_same_cstr(found->return_type, req->ret_type_sig)) {
             ykrt_space_format_error(space, "native '%s' return type mismatch in module '%s': host bound '%s', module requires '%s'", req->name, module_name, found->return_type, req->ret_type_sig);
+            return YK_ERR_BAD_MODULE;
+        }
+        if (ykrt_admit_func_sig_in_scope(space, req->name, &scope, req->param_count, req->param_type_sigs, req->ret_type_sig, 0, 0) != YK_OK) {
             return YK_ERR_BAD_MODULE;
         }
         for (uint32_t pi = 0u; pi < req->param_count; ++pi) {

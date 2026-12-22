@@ -2326,19 +2326,21 @@ TypeId TypeChecker::instantiateGenericType(const std::string& baseName, const st
             m_typeOrder.push_back(canonTid);
         }
 
-        m_types.setGenericMetadata(canonTid, realName, canonRuntime, canonArgs, argIsShared);
+        m_types.setGenericMetadata(canonTid, realName, canonRuntime, canonArgs, argIsShared, manglePrefix, argIsShared);
         if (split && hasValueOrSpecializedArg) {
             auto runtimeArgs = canonArgs;
+            std::vector<bool> identityErased(runtimeArgs.size(), false);
             std::string runtimeName = realName + "<";
             for (size_t j = 0; j < runtimeArgs.size(); ++j) {
                 bool erased = m_types.isReference(rawArgs[j]) && !(j < tmpl.paramNeedsRuntimeType.size() && tmpl.paramNeedsRuntimeType[j]);
+                identityErased[j] = erased;
                 if (erased)
                     runtimeArgs[j] = m_types.anyRefType();
                 if (j)
                     runtimeName += ", ";
                 runtimeName += erased ? "*" : m_types.nameOf(rawArgs[j]);
             }
-            m_types.setGenericMetadata(canonTid, realName, runtimeName + ">", canonArgs, argIsShared);
+            m_types.setGenericMetadata(canonTid, realName, runtimeName + ">", canonArgs, argIsShared, manglePrefix, std::move(identityErased));
             m_types.setDispatchIdentity(canonTid,
                                         TypeTable::computeTypeHash((decl.kind == AstTypeDeclKind::Class  ? "class:"
                                                                     : decl.kind == AstTypeDeclKind::Enum ? "enum:"
@@ -5061,7 +5063,7 @@ TypeId TypeChecker::ensureBoxedClass(TypeId valueType, const SourceLoc& loc) {
     std::string dispName = "Boxed<" + m_types.nameOf(valueType) + ">";
     std::string mangName = "Boxed$" + m_types.get(valueType).mangleName;
     TypeId clsId = m_types.reserveClass(dispName, mangName, false, false, false, false, false);
-    m_types.setGenericMetadata(clsId, "Boxed", dispName, {valueType}, {false});
+    m_types.setGenericMetadata(clsId, "Boxed", dispName, {valueType}, {false}, "Boxed", {false});
 
     StructFieldInfo valField;
     valField.name = "value";

@@ -1,6 +1,7 @@
 #include "common/types.hpp"
 
 #include <algorithm>
+#include <cctype>
 
 namespace yk {
 
@@ -602,7 +603,7 @@ TypeId TypeTable::createSharedGenericView(TypeId canonicalId, const std::string&
     return id;
 }
 
-void TypeTable::setGenericMetadata(TypeId id, std::string genericBaseName, std::string runtimeName, std::vector<TypeId> displayArgs, std::vector<bool> argIsShared) {
+void TypeTable::setGenericMetadata(TypeId id, std::string genericBaseName, std::string runtimeName, std::vector<TypeId> displayArgs, std::vector<bool> argIsShared, std::string declMangle, std::vector<bool> identityErased) {
     if (!isValid(id)) {
         return;
     }
@@ -610,6 +611,88 @@ void TypeTable::setGenericMetadata(TypeId id, std::string genericBaseName, std::
     m_types[id].runtimeName = std::move(runtimeName);
     m_types[id].genericDisplayArgs = std::move(displayArgs);
     m_types[id].genericArgIsShared = std::move(argIsShared);
+    if (!declMangle.empty()) {
+        m_types[id].genericDeclMangle = std::move(declMangle);
+    }
+    if (!identityErased.empty()) {
+        m_types[id].genericIdentityErased = std::move(identityErased);
+    }
+}
+
+std::string TypeTable::stripPrivateFileTag(const std::string& s) {
+    std::string out;
+    out.reserve(s.size());
+    size_t i = 0;
+    while (i < s.size()) {
+        if (i + 2 < s.size() && s[i] == '$' && s[i + 1] == 'f' && std::isdigit(static_cast<unsigned char>(s[i + 2]))) {
+            size_t j = i + 2;
+            while (j < s.size() && std::isdigit(static_cast<unsigned char>(s[j]))) {
+                ++j;
+            }
+            if (j == s.size() || s[j] == '.' || s[j] == '$' || s[j] == '<' || s[j] == '>' || s[j] == ',' || s[j] == '?') {
+                i = j;
+                continue;
+            }
+        }
+        out.push_back(s[i]);
+        ++i;
+    }
+    return out;
+}
+
+std::string TypeTable::logicalTypeKey(TypeId id, bool stripPriv, LogicalTypeOverrideFn overrideFn, void* overrideCtx) const {
+    if (!isValid(id)) {
+        return "<invalid>";
+    }
+    std::string overridden;
+    if (overrideFn != nullptr && overrideFn(overrideCtx, id, stripPriv, overridden)) {
+        return overridden;
+    }
+    const TypeInfo& ti = get(id);
+    switch (ti.kind) {
+    case TypeKind::Nullable:
+        return logicalTypeKey(ti.elemType, stripPriv, overrideFn, overrideCtx) + "?";
+    case TypeKind::InlineArray:
+        return "InlineArray<" + logicalTypeKey(ti.elemType, stripPriv, overrideFn, overrideCtx) + "," + std::to_string(ti.arrayLen) + ">";
+    case TypeKind::Range:
+        return "Range<" + logicalTypeKey(ti.elemType, stripPriv, overrideFn, overrideCtx) + ">";
+    case TypeKind::RawArray:
+        return "RawArray<" + logicalTypeKey(ti.elemType, stripPriv, overrideFn, overrideCtx) + ">";
+    case TypeKind::Function: {
+        std::string s = ti.isReceiverFunc ? "recv(" : "(";
+        for (size_t i = 0; i < ti.funcParamTypes.size(); ++i) {
+            if (i > 0) {
+                s += ",";
+            }
+            s += logicalTypeKey(ti.funcParamTypes[i], stripPriv, overrideFn, overrideCtx);
+        }
+        s += ")->" + logicalTypeKey(ti.funcReturnType, stripPriv, overrideFn, overrideCtx);
+        // 整个函数单独定界，区分函数可空与返回值可空
+        return "(" + s + ")";
+    }
+    default:
+        break;
+    }
+    if (ti.kind == TypeKind::Class && ti.isBuiltinArray) {
+        return "std.Array<" + logicalTypeKey(builtinArrayElemType(id), stripPriv, overrideFn, overrideCtx) + ">";
+    }
+    if (!ti.genericBaseName.empty()) {
+        std::string base = !ti.genericDeclMangle.empty() ? ti.genericDeclMangle : (!ti.mangleName.empty() ? ti.mangleName.substr(0, ti.mangleName.find('$')) : ti.genericBaseName);
+        if (stripPriv) {
+            base = stripPrivateFileTag(base);
+        }
+        std::string s = base + "<";
+        for (size_t i = 0; i < ti.genericDisplayArgs.size(); ++i) {
+            if (i > 0) {
+                s += ",";
+            }
+            s += logicalTypeKey(ti.genericDisplayArgs[i], stripPriv, overrideFn, overrideCtx);
+        }
+        s += ">";
+        return s;
+    }
+    std::string raw = ti.mangleName.empty() ? ti.name : ti.mangleName;
+    return stripPriv ? stripPrivateFileTag(raw) : raw;
 }
 
 TypeId TypeTable::canonicalOf(TypeId id) const {

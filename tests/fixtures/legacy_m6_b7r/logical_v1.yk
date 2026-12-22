@@ -1,0 +1,13 @@
+namespace zz
+
+public class Item(public val n: Int)
+
+public class T(public val xs: List<String>) {
+    public fun first(): AnyRef = xs[0]
+}
+
+@Native("zz.save")
+fun keep(o: AnyRef)
+
+val saved = keep(T(listOf("abc")))
+val stop: Int = panic("no")
