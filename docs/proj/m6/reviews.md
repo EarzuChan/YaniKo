@@ -1,8 +1,8 @@
 # M6 复审记录
 
-> **历史快照：截至 `3ee44d0`。** 保留各轮原判定、被推翻的方案和当时的勾选。文中的“本轮”“未提交”“已完成”只指记录时点，不代表当前验收状态。施工以 [M6 任务书](../m6.md) 为准。
+> **历史快照：截至第五轮复审（`0955ef7` 后的工作树）。** 保留各轮原判定、被推翻的方案和当时的勾选。文中的“本轮”“未提交”“已完成”只指记录时点，不代表当前验收状态。施工以 [M6 任务书](../m6.md) 为准。
 
-按问题查找：[初审 R01～R13](#初审问题及复验) · [二审 S01～S09](#第二轮复审) · [三审 T01～T08](#第三轮复审) · [四审 U01～U05](#第四轮复审)。
+按问题查找：[初审 R01～R13](#初审问题及复验) · [二审 S01～S09](#第二轮复审) · [三审 T01～T08](#第三轮复审) · [四审 U01～U05](#第四轮复审) · [五审 V01～V04](#第五轮复审)。
 按批次查找：[实施记录](./implementation.md) · [第七批复验判定表](#第七批复验判定表) · [原始验收矩阵](./implementation.md#m6-验收矩阵)。
 
 ## 原任务书导读
@@ -328,3 +328,74 @@
   - 结果见末尾「终验与交付（第二至第六批）」。R10 未落地、R12 的 `.yklib` 格式 `2` 未落地，ARM64 未实机运行，sanitizer 未运行。
   - **二审**：第七批、第八批各自在其最终代码上重新执行；上条结果只代表第二至第六批，第二轮复审的独立复验见[第二轮复审](#第二轮复审)。
 - [ ] 提交逐项证据、未决事项和 ABI / 格式迁移说明，交独立复审。测试全绿不等于签收，复审通过前不关闭 M6、不封存 `batch8`、不启动 M7。
+
+## 第五轮复审
+
+**第七批不通过。** 对照 `0955ef7` 与工程交付工作树（ABI 23、`.ykb 4.0`）。四审 U01、U02 原探针通过，新增 V02～V04 已局部修复。V01 仍会让静态返回类型为 `Item` 的函数交出 `String`，违反 [LANG §8、§10](../../LANG.md) 及 [B8-12](../../adr/batch8/12：空间内名义类型的稳定表示.md)。
+
+### V01 泛型声明证据不完整（P0，未修）
+
+**普通共享实例。** 在模块 `hot` 声明 `class Item(val id: Int)`，两版都保留 `val t = T<String, Item>("x", Item(1))`。第一版如下。
+
+```yaniko
+class T<A, B>(val a: A, val b: B) {
+    val x = a
+}
+
+public fun get(): AnyRef = t.b
+```
+
+第二版改为以下声明。用同一模块的 `is String` 与 `is Item` 函数核对宿主取得的结果。
+
+```yaniko
+class T<A, B>(val a: A, val b: B) {
+    val x = b
+    fun read(): B = x
+}
+
+fun extract(): Item = t.read()
+public fun get(): AnyRef = extract()
+```
+
+| 两版字段 | 新空间直接装第二版 | VM 直接替换 | 开发服务 |
+| --- | --- | --- | --- |
+| 推断 `x = a` → `x = b` | `Item` | 错误成功（0），读出 `String` | 错误提交（1），读出 `String` |
+| 标注 `x: A = a` → `x: B = b` | `Item` | 拒绝（4），旧版返回 `Item` | 拒绝（3），旧版返回 `Item` |
+
+不添加方法、只换初始化表达式也会错误允许直接替换。第一版初始化失败、强制 GC 再重装，同样是推断放行（0）、标注拒绝（4）。另测第二版直接经 `Carrier.t.x` 返回 `Item`（`Carrier.t: T<String, Item>`），编译报 `invalid HIR`，上述通过成员读取的版本可编译执行。
+
+**因重载分派拆出的实例。** 定义 `kind(String)` 与 `kind(AnyRef)` 两个返回 `Int` 的重载，让两版都构造 `Split<String>` 并调用 `select()`。
+
+```yaniko
+class Split<T : AnyRef>(val v: T, val xs: List<String>) {
+    val z = 2
+    fun select(): Int = kind(v)
+}
+
+class Carrier(val t: Split<String>)
+```
+
+第一版把 `Carrier(Split<String>("x", listOf("abc")))` 交宿主保活后初始化失败，强制 GC。第二版只改 `xs` 为 `List<Item>` 并相应修改构造实参，定义 `fun extract(c: Carrier): Item = c.t.xs[0]`，把结果作为 `AnyRef` 交宿主判型。
+VM 和 AOT 文件均得到 `reload=0 read=0 isItem=0 isString=1`。两版都给无关字段写上 `z: Int`，VM 重装即拒绝（4）。
+
+**显式字段也可能缺证据。** 令 `typealias A0 = List<String>`，第二版改为 `List<Item>`。对 `class T<X>(val xs: A0)` 和 `class Hold(val a: T<String>)`，VM 失败重装拒绝（4）。依次定义 `A1 = A0` 至 `A33 = A32`，让字段使用 `A33`，相同变更却通过（0）。
+
+**共同原因与复验要求。** `buildGenericDeclLogicalKeys` 从语法重新拼声明，推断字段退回已擦除的字段类型，别名过深返回共同的 `<depth>`。lowering 的 `splitWithDeclKeys` 又使含推断字段的拆分实例丢掉整份表示登记。运行时无法从这些结果还原旧值的使用约束。
+
+- 在类型检查仍能区分参数来源时保留已解析的声明证据，供布局、迁移和空间登记消费。推断、显式标注和等价别名应给出相同结论。缺证据不能视作兼容。
+- 上述三组纳入常驻对照。改型在初始化前拒绝；同类型重试、等价标注、同声明多实例和仅改普通方法体均应成功。保留共享与热替换，无需新增语言裁决。
+- 本机副本在 `build/review5/`，不入库。见 `hotmatrix.cpp` 与 `hotmarker.log`、`carry.cpp` 与 `carry-split.log`、`confirm.cpp` 的 `depth`、`infer`、`split`、`hot` 分支和 `final-*.log`。
+
+### 五审局部修复
+
+- **V02**：`(() -> String)?` 与 `() -> String?` 生成相同的逻辑键。对整个函数定界，普通字段和泛型字段均在预检拒绝改型。
+- **V03**：泛型接口的同名同元数重载复用了首个方法的声明。按解析得到的声明接口和槽号取回方法，第二个重载返回值从 `List<String>` 变为 `List<Item>` 已能拒绝。
+- **V04**：`struct Node(val children: List<Node>)` 的跨界签名递归遇到自身时误报嵌套过深。编译期与运行时按类型和流向识别回边。VM 和 AOT 实传 `List<Node>` 成功，递归边后的 `List<String>` 字段仍因擦除被拒绝。
+- 新增常驻断言位于 `batch7r_rep_tests.cpp` 和 `batch7r_sig_tests.cpp`，修前各 6 项失败，修后均为 0。V01 不在该计数内。
+
+### 五审独立复验
+
+- 小修后的 Windows x64 Release 通过 `xmake build -r -j 4` 与 `xmake test-all`。常规、GC 压力两轮均通过 M5 插件、单元 119/119、双模 62/62（VM 与 AOT 文件、字节）、纯 AOT 及完整宿主（含混跑与 ACG）。
+- 完整宿主 ASan 通过，插桩核心、VM、开发服务和宿主测试，不含编译器库。上述三轮 `rep`、`sig` 均为 0 失败。另跑 V01 的热替换和失败重装探针，常规、GC 压力均复现错误读值。
+- C11 头、x64 与 ARM64 的 AOT freestanding 头、核心与 VM 符号隔离、`xmake format-check`（149 文件）、`git diff --check` 通过。`legacy_m6_b7r` 六份样本与记录的 SHA-256 一致，两份 `.ykb` 仍受 Git 忽略规则影响。
+- 五审小修后未重新交叉构建 ARM64，未跑 ARM64 真机和 N3 性能。未提交，未转入第八批。

@@ -603,6 +603,18 @@ struct HirModule {
     std::unordered_map<TypeId, TypeId> varBoxValueTypes;
     std::unordered_map<TypeId, TypeId> samWrapperIfaceTypes;
     std::unordered_map<TypeId, uint64_t> interfaceContractHashes;
+    // 泛型规范声明的逻辑契约键（按声明位置编码被擦除的参数槽为 #param:<i>，不随具体引用实参漂移）
+    struct GenericDeclLogicalKeys {
+        std::vector<std::string> fieldKeys;
+        std::vector<std::string> subFieldKeys;
+        std::vector<std::vector<std::string>> enumVariantFieldKeys;
+        std::vector<std::string> implementedIfaceKeys;
+        std::vector<std::string> superIfaceKeys;
+        std::vector<std::vector<std::string>> ifaceSlotParamKeys;
+        std::vector<std::string> ifaceSlotRetKeys;
+        bool hasUnannotatedField = false;
+    };
+    std::unordered_map<TypeId, GenericDeclLogicalKeys> genericDeclLogicalKeys;
     std::unordered_map<TypeId, bool> typeIsPrivate;
 };
 

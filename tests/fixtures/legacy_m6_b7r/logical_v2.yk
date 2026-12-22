@@ -1,0 +1,11 @@
+namespace zz
+
+public class Item(public val n: Int)
+
+public class T(public val xs: List<Item>) {
+    public fun first(): AnyRef = xs[0]
+}
+
+public fun observed(o: AnyRef): AnyRef = (o as T).xs[0]
+public fun isItem(o: AnyRef): Boolean = o is Item
+public fun isString(o: AnyRef): Boolean = o is String

@@ -16,7 +16,7 @@ extern "C" {
 #define YK_YKB_MAGIC_3 0x21u
 
 #define YK_YKB_FORMAT_MAJOR YK_BYTECODE_MAJOR_VERSION
-/* 3.0：对象守卫与构造边界指令、类型的声明模块与表示哈希（D9、D11、D12），2.x 不带这些信息因而整体拒绝 */
+/* 4.0：跨版本逻辑类型契约键与布局/表示哈希（U01、D3、D11、B8-12），3.0 及更早产物不带完整逻辑类型证据因而整体拒绝 */
 #define YK_YKB_FORMAT_MINOR 0u
 
 /* 对象守卫种类：成员核验构造与来源状态，字段只核验构造状态 */

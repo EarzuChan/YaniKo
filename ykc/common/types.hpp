@@ -108,8 +108,10 @@ struct TypeInfo {
     uint64_t equalityKey = 0;
     // 泛型实例元数据（B3-5 共享/特化）
     std::string genericBaseName;
+    std::string genericDeclMangle;
     std::vector<TypeId> genericDisplayArgs;
     std::vector<bool> genericArgIsShared;
+    std::vector<bool> genericIdentityErased;
     TypeId canonicalTypeId = INVALID_TYPE_ID;
     uint32_t size = 0;
     uint32_t align = 1;
@@ -247,7 +249,10 @@ public:
     TypeId reserveClass(const std::string& displayName, const std::string& mangleName, bool isData, bool isObject, bool isCompanion, bool isAnonymous, bool isLocal);
     TypeId reserveClosureEnv(const std::string& displayName, const std::string& mangleName);
     TypeId createSharedGenericView(TypeId canonicalId, const std::string& displayName, const std::string& genericBaseName, std::vector<TypeId> displayArgs, std::vector<bool> argIsShared);
-    void setGenericMetadata(TypeId id, std::string genericBaseName, std::string runtimeName, std::vector<TypeId> displayArgs, std::vector<bool> argIsShared);
+    void setGenericMetadata(TypeId id, std::string genericBaseName, std::string runtimeName, std::vector<TypeId> displayArgs, std::vector<bool> argIsShared, std::string declMangle = "", std::vector<bool> identityErased = {});
+    static std::string stripPrivateFileTag(const std::string& s);
+    using LogicalTypeOverrideFn = bool (*)(void* ctx, TypeId id, bool stripPriv, std::string& outKey);
+    std::string logicalTypeKey(TypeId id, bool stripPriv, LogicalTypeOverrideFn overrideFn = nullptr, void* overrideCtx = nullptr) const;
     TypeId canonicalOf(TypeId id) const;
     const std::string& runtimeNameOf(TypeId id) const;
     void finalizeClassLayout(TypeId classId, std::vector<StructFieldInfo> fields);

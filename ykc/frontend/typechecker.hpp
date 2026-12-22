@@ -1002,11 +1002,13 @@ private:
     void checkSignatureVisibility(TypeId tid, AstVisibility declVis, bool declPublishedApi, const SourceLoc& loc, const std::string& file);
     void checkNativeTypeVisibility(TypeId tid, const SourceLoc& loc, const std::string& file);
     void checkNativeFlowAdmission(TypeId tid, bool hostToScript, const SourceLoc& loc, const std::string& file);
-    bool nativeFlowViolation(TypeId tid, bool hostToScript, int depth, std::string& outReason) const;
+    bool nativeFlowViolation(TypeId tid, bool hostToScript, int depth, std::unordered_set<uint64_t>& visited, std::string& outReason) const;
     bool isRuntimeProvableTypeArg(TypeId tid) const;
     bool isPublicHostContractNominalType(TypeId tid) const;
     void checkGenericTemplatesForPrivateDepLeaks();
     std::string canonicalTypeSigString(TypeId tid) const;
+    std::string logicalTypeContractKey(TypeId tid, bool stripPriv) const;
+    HirModule::GenericDeclLogicalKeys buildGenericDeclLogicalKeys(TypeId canon) const;
     std::string computeFuncExportSymbolKey(const FuncSig& sig) const;
     uint64_t computeFuncSigHash(const FuncSig& sig) const;
     uint64_t computeTypeLayoutHash(TypeId tid) const;
