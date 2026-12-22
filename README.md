@@ -4,7 +4,7 @@
 
 YaniKo 是一门目前暂面向 64 位 Windows（`x64` / `ARM64`）的轻量、静态类型、可嵌入编程语言，语法受 Kotlin 启发，源码后缀为 `.yk`（俗称 YaniKode）。
 
-YaniKo 代码运行在宿主创建的运行时空间（`YkSpace`）中：开发期编译为字节码（`.ykb`）解释执行，零外部工具链依赖，支持快速迭代与安全点热替换；发布期转译为 C11 并经外部 Clang + `lld-link`（Windows-MSVC target）编译链接为零系统导入的原生模块映像（`.ykn`），或打包为无源码预编译契约包（`.yklib`），由宿主在运行时从文件或内存字节直接装载。
+YaniKo 代码运行在宿主创建的运行时空间（`YkSpace`）中：开发期编译为字节码（`.ykb`）解释执行，零外部工具链依赖，支持快速迭代与安全点热替换；发布期转译为 C11 并经外部 Clang + `lld-link`（Windows-MSVC target）编译链接为零系统导入的原生模块映像（`.ykn`），由宿主在运行时从文件或内存字节直接装载。`yani pack` 与 `.yklib` 格式 1 目前为实验功能。
 
 ## 核心特点
 
@@ -30,7 +30,7 @@ fun main() {
 - `cli/`：`yani` 命令行工具（`run` / `run --watch` / `build` / `pack` / `test`）与 `yani-host` 最小宿主壳
 - `tests/`：单元测、纯 C11 仅链 `ykrt_core` 宿主测试、纯 C11 与 C++20 双模混跑/热替换/`.yklib` 宿主测试及 `.yk` 双模一致性用例集
 
-**当前状态**　M1 至 M4、M4ex 系列、[M5pre](docs/proj/m5pre.md) 和 [M5 编译器插件系统与测试框架](docs/proj/m5.md) 已完成。[M6 宿主嵌入 SDK、热替换与 `.yklib` 分发](docs/proj/m6.md#m6-整改与复验) 未通过验收，正在整改。各阶段目标见[路线图](docs/proj/ROADMAP.md)。
+**当前状态**　M1 至 M4、M4ex 系列、[M5pre](docs/proj/m5pre.md) 和 [M5 编译器插件系统与测试框架](docs/proj/m5.md) 已完成。[M6 宿主嵌入与兼容热替换](docs/proj/m6.md#m6-整改与复验) 正在整改，尚未通过验收。正式无源码库分发由 [M6ex](docs/proj/m6ex.md) 独立验收。各阶段目标见[路线图](docs/proj/ROADMAP.md)。
 
 ## 构建与测试
 
