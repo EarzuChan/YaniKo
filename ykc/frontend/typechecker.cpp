@@ -11,8 +11,6 @@
 
 namespace yk {
 
-TypeChecker::TypeChecker(std::string moduleName, std::string sourceFile, DiagnosticEngine& diag) : m_moduleName(std::move(moduleName)), m_sourceFile(std::move(sourceFile)), m_currentFile(m_sourceFile), m_diag(diag) {}
-
 void TypeChecker::diagError(const std::string& file, const SourceLoc& loc, std::string msg) {
     m_diag.error(file.empty() ? m_sourceFile : file, loc, std::move(msg));
 }
@@ -93,6 +91,13 @@ TypeChecker::CaptureOrigin TypeChecker::makeLocalCaptureOrigin(const std::string
     origin.kind = CaptureOrigin::Kind::Local;
     origin.originScopeIdx = originScopeIdx;
     origin.varName = name;
+    uint32_t rank = 0u;
+    for (size_t si = 0u; si < originScopeIdx && si < m_state.scopes.size(); ++si) {
+        if (m_state.scopes[si].find(name) != m_state.scopes[si].end()) {
+            ++rank;
+        }
+    }
+    origin.shadowRank = rank;
     origin.isBoxed = lb.isBoxed;
     origin.isLateinit = lb.isLateinit;
     origin.semanticType = lb.type;
@@ -113,6 +118,13 @@ TypeChecker::CaptureOrigin TypeChecker::makeThisCaptureOrigin(const EnclosingThi
     origin.kind = CaptureOrigin::Kind::This;
     origin.originScopeIdx = tctx.scopeIdx;
     origin.varName = "this";
+    uint32_t rank = 0u;
+    for (const auto& e : m_state.enclosingThisStack) {
+        if (e.scopeIdx < tctx.scopeIdx) {
+            ++rank;
+        }
+    }
+    origin.shadowRank = rank;
     origin.storageId = tctx.localId;
     origin.storageIsParam = tctx.isParam;
     origin.storageType = tctx.structType;
@@ -182,6 +194,8 @@ std::unique_ptr<HirExpr> TypeChecker::buildCapturedStorageReadExpr(const Capture
                 lf->outerKeyToCaptureId.emplace(originKey, capParamId);
                 if (lf->hirFunc != nullptr) {
                     lf->hirFunc->captures.push_back(cap);
+                    lf->hirFunc->captureIdentities.push_back(HirCaptureIdentity{static_cast<uint8_t>(origin.kind == CaptureOrigin::Kind::This ? 2u : (origin.storageIsParam && !origin.isBoxed ? 1u : 0u)),
+                                                                                static_cast<uint8_t>(origin.isBoxed ? 1u : 0u), origin.shadowRank, origin.varName, origin.semanticType, origin.storageType});
                     lf->hirFunc->localCount = lf->nextLocalId;
                     lf->hirFunc->params.push_back(HirParam{capParamId, SourceLoc{}, "__cap_" + origin.varName, storageType});
                 }
@@ -6646,6 +6660,15 @@ void TypeChecker::inferOneTypeUntypedProperties(TypeId tid, HirModule& mod) {
             m_state = std::move(saved);
             if (m_types.isValid(inf->type) && inf->type != m_types.nothingType()) {
                 pm.type = inf->type;
+                // 同步已提前创建的共享泛型视图副本上的物理属性类型，避免直接读取时 pm.type 仍为 invalid
+                for (auto& [vtid, vmeta] : m_structs) {
+                    if (vtid != tid && m_types.canonicalOf(vtid) == tid) {
+                        auto vpit = vmeta.props.find(pname);
+                        if (vpit != vmeta.props.end() && !m_types.isValid(vpit->second.type)) {
+                            vpit->second.type = pm.type;
+                        }
+                    }
+                }
                 isTypeVisibleAndDegradeAnon(pm.type, pm.visibility, bf.loc, file);
                 if (pm.hasBackingField) {
                     auto updated = m_types.get(tid).fields;
@@ -10204,6 +10227,7 @@ HirModule TypeChecker::check(const AstModule& userAst) {
 
 void TypeChecker::checkDeclarations(const std::vector<ModuleFileInput>& files, HirModule& mod) {
     m_contractInputs = files;
+    resetDeclKeyTrial();
     m_semantics.reset();
     m_importFunctions.clear();
     m_importGenericFunctions.clear();

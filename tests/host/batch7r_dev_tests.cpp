@@ -17,7 +17,8 @@ namespace {
 enum class SaveKind {
     Valid,
     CompileError,
-    RuntimeError
+    RuntimeError,
+    RestartRequired
 };
 
 struct Version {
@@ -28,7 +29,7 @@ struct Version {
 
 const std::string kDevPrefix = "@Native(\"b7rd.barrier\")\nfun barrier(): Int\n";
 
-Version makeVersion(SaveKind kind, int32_t value, bool barrierHook) {
+Version makeVersion(SaveKind kind, int32_t value, bool barrierHook, const std::vector<int32_t>& keepHooks = {}) {
     Version v;
     v.kind = kind;
     v.value = value;
@@ -37,6 +38,11 @@ Version makeVersion(SaveKind kind, int32_t value, bool barrierHook) {
         return v;
     }
     v.src = kDevPrefix + "public fun read(): Int = " + std::to_string(value) + "\n";
+    for (int32_t h : keepHooks) {
+        if (!barrierHook || h != value) {
+            v.src += "val hook" + std::to_string(h) + " = barrier()\n";
+        }
+    }
     if (barrierHook) {
         v.src += "val hook" + std::to_string(value) + " = barrier()\n";
     }
@@ -160,6 +166,9 @@ void expectLatestOutcome(DevRig& r, const std::string& label) {
     case SaveKind::RuntimeError:
         B7_EXPECT(r.lastStatusSinceSave == YK_DEV_STATUS_RUNTIME_ERROR, label + " runtime error of the latest save delivered");
         break;
+    case SaveKind::RestartRequired:
+        B7_EXPECT(r.lastStatusSinceSave == YK_DEV_STATUS_RESTART_REQUIRED, label + " restart required of the latest incompatible save delivered");
+        break;
     }
 }
 
@@ -232,17 +241,18 @@ void runHostBypass() {
     closeRig(r);
 }
 
-/* 确定性：提交与回滚期间的保存与回退 */
+/* 确定性：提交与回滚期间的保存与回退（热更新 B 下保留已提交 hook，缺失已提交 hook 的回退报 RESTART_REQUIRED） */
 void runCommitInterleavings() {
     struct Case {
         const char* name;
         SaveKind outer;
         std::vector<Version> inInit;
+        int32_t expectedActiveAfterRestart = 0;
     };
     const Case cases[] = {
-        {"valid save during commit", SaveKind::Valid, {makeVersion(SaveKind::Valid, 30, false)}},     {"error save during commit", SaveKind::Valid, {makeVersion(SaveKind::CompileError, 31, false)}},
-        {"revert during commit", SaveKind::Valid, {makeVersion(SaveKind::Valid, 1, false)}},          {"valid save during rollback", SaveKind::RuntimeError, {makeVersion(SaveKind::Valid, 32, false)}},
-        {"revert during rollback", SaveKind::RuntimeError, {makeVersion(SaveKind::Valid, 1, false)}}, {"runtime error save during commit", SaveKind::Valid, {makeVersion(SaveKind::RuntimeError, 33, false)}},
+        {"valid save during commit", SaveKind::Valid, {makeVersion(SaveKind::Valid, 30, false, {20})}, 0},     {"error save during commit", SaveKind::Valid, {makeVersion(SaveKind::CompileError, 31, false)}, 0},
+        {"revert during commit", SaveKind::Valid, {makeVersion(SaveKind::RestartRequired, 1, false, {})}, 20}, {"valid save during rollback", SaveKind::RuntimeError, {makeVersion(SaveKind::Valid, 32, false)}, 0},
+        {"revert during rollback", SaveKind::RuntimeError, {makeVersion(SaveKind::Valid, 1, false)}, 0},       {"runtime error save during commit", SaveKind::Valid, {makeVersion(SaveKind::RuntimeError, 33, false, {20})}, 0},
     };
     for (const Case& c : cases) {
         std::string label = std::string("D4 ") + c.name;
@@ -254,6 +264,9 @@ void runCommitInterleavings() {
         drain(r, label);
         B7_EXPECT(r.latest.src == expectedLatest.src, label + " latest save recorded");
         expectLatestOutcome(r, label);
+        if (expectedLatest.kind == SaveKind::RestartRequired) {
+            B7_EXPECT(activeValue(r) == c.expectedActiveAfterRestart, label + " incompatible revert preserves committed version");
+        }
         closeRig(r);
     }
 }
@@ -265,24 +278,31 @@ void runSeededInterleavings(uint32_t seed) {
     openRig(r);
     std::mt19937 rng(seed);
     int32_t nextValue = 100;
+    std::vector<int32_t> hooks;
     auto randomVersion = [&](bool allowBarrier) {
         uint32_t k = rng() % 10u;
         if (k == 0u) {
             return makeVersion(SaveKind::CompileError, nextValue++, false);
         }
         if (k == 1u) {
-            return makeVersion(SaveKind::RuntimeError, nextValue++, allowBarrier && (rng() % 2u) == 0u);
+            return makeVersion(SaveKind::RuntimeError, nextValue++, allowBarrier && (rng() % 2u) == 0u, hooks);
         }
         if (k == 2u) {
-            return makeVersion(SaveKind::Valid, activeValue(r), false);
+            return makeVersion(SaveKind::Valid, activeValue(r), false, hooks);
         }
-        return makeVersion(SaveKind::Valid, nextValue++, allowBarrier && (rng() % 3u) == 0u);
+        bool useBarrier = allowBarrier && (rng() % 3u) == 0u;
+        int32_t val = nextValue++;
+        Version v = makeVersion(SaveKind::Valid, val, useBarrier, hooks);
+        if (useBarrier) {
+            hooks.push_back(val);
+        }
+        return v;
     };
     for (int step = 0; step < 24; ++step) {
         uint32_t op = rng() % 5u;
         if (op <= 2u) {
             Version v = randomVersion(true);
-            if (v.src.find("barrier()") != std::string::npos) {
+            if (v.src.find("barrier()") != std::string::npos && v.src.find("val hook") != std::string::npos) {
                 uint32_t n = 1u + rng() % 2u;
                 for (uint32_t i = 0; i < n; ++i) {
                     r.savesInInit.push_back(randomVersion(false));
@@ -297,7 +317,7 @@ void runSeededInterleavings(uint32_t seed) {
         }
     }
     r.savesInInit.clear();
-    saveVersion(r, makeVersion(SaveKind::Valid, nextValue++, false));
+    saveVersion(r, makeVersion(SaveKind::Valid, nextValue++, false, hooks));
     drain(r, label + " final");
     expectLatestOutcome(r, label + " final");
     closeRig(r);

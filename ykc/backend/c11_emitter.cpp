@@ -2861,14 +2861,23 @@ C11EmitOutput emitC11(const LirModule& mod) {
     size_t typeRepCount = 0;
     for (size_t ti = 0; ti < mod.typeMigrationMetas.size(); ++ti) {
         const auto& tm = mod.typeMigrationMetas[ti];
-        if (tm.repHash == 0u) {
+        if (tm.repHash == 0u && tm.instRepHash == 0u) {
             continue;
         }
-        if (typeRepCount == 0u) {
-            out << "static const YkTypeRepDesc ykc_type_reps[] = {\n";
+        if (tm.repHash != 0u) {
+            if (typeRepCount == 0u) {
+                out << "static const YkTypeRepDesc ykc_type_reps[] = {\n";
+            }
+            out << "    { 0x" << std::hex << mod.types.get(static_cast<TypeId>(ti)).typeHash << "ULL, 0x" << tm.repHash << std::dec << "ULL, \"" << escapeCString(tm.fallbackKey.empty() ? tm.primaryKey : tm.fallbackKey) << "\" },\n";
+            ++typeRepCount;
         }
-        out << "    { 0x" << std::hex << mod.types.get(static_cast<TypeId>(ti)).typeHash << "ULL, 0x" << tm.repHash << std::dec << "ULL, \"" << escapeCString(tm.fallbackKey.empty() ? tm.primaryKey : tm.fallbackKey) << "\" },\n";
-        ++typeRepCount;
+        if (tm.instRepHash != 0u && tm.instRepKeyHash != 0u) {
+            if (typeRepCount == 0u) {
+                out << "static const YkTypeRepDesc ykc_type_reps[] = {\n";
+            }
+            out << "    { 0x" << std::hex << tm.instRepKeyHash << "ULL, 0x" << tm.instRepHash << std::dec << "ULL, \"" << escapeCString(tm.instRepName) << "\" },\n";
+            ++typeRepCount;
+        }
     }
     if (typeRepCount > 0u) {
         out << "};\n\n";

@@ -97,13 +97,14 @@ void runPanickingOneShotRegistersContract() {
         int32_t r = 0;
         B7_EXPECT(yk_space_call(sp, "b7t", "read", &kIntSig, nullptr, &r) == YK_ERR_PANIC, l + " body panics");
         YkStatus st = b7::hotReplace(sp, "b7t", "public fun read(): Float = 42.0f\n");
-        B7_EXPECT(st == YK_ERR_DENIED && b7::lastError(sp).find("active host function binding") != std::string::npos, l + " return type change rejected after panicking call");
+        B7_EXPECT(st == YK_ERR_BAD_MODULE, l + " return type change rejected statically under hot-swap B");
         int32_t badArgs = 0;
         const char* intT = "Int";
         const YkHostFuncSig withArg{0u, 1u, &intT, "Int"};
         B7_EXPECT(yk_space_call(sp, "b7t", "read", &withArg, &badArgs, &r) != YK_OK, l + " unresolved overload does not register");
         B7_EXPECT(yk_space_unbind_call(sp, "b7t", "read", &kIntSig) == YK_OK, l + " explicit unbind");
-        B7_EXPECT(b7::hotReplace(sp, "b7t", "public fun read(): Float = 42.0f\n") == YK_OK, l + " replacement allowed after unbind");
+        B7_EXPECT(b7::hotReplace(sp, "b7t", "public fun read(): Float = 42.0f\n") == YK_ERR_BAD_MODULE, l + " signature change still rejected after unbind under hot-swap B");
+        B7_EXPECT(b7::hotReplace(sp, "b7t", "public fun read(): Int = 42\n") == YK_OK && b7::callInt(sp, "b7t", "read") == 42, l + " compatible body replacement allowed");
         B7_REQUIRE(yk_space_destroy(sp) == YK_OK);
         (void)aot;
         break;
@@ -122,7 +123,7 @@ void runCommittedAndPreexistingBindings() {
     B7_REQUIRE(b7::hotReplace(sp, "b7t", kFailingWithExtra) == YK_ERR_PANIC);
     int32_t v = -1;
     B7_EXPECT(yk_func_handle_call(sp, before, nullptr, &v) == YK_OK && v == 1, label + " pre-existing handle restored to old target");
-    B7_EXPECT(b7::hotReplace(sp, "b7t", "public fun read(): Float = 1.0f\n") == YK_ERR_DENIED, label + " pre-existing bindings still protect read()");
+    B7_EXPECT(b7::hotReplace(sp, "b7t", "public fun read(): Float = 1.0f\n") == YK_ERR_BAD_MODULE, label + " signature change rejected statically");
     if (g_reentry.handle != nullptr) {
         B7_REQUIRE(yk_func_handle_release(sp, g_reentry.handle) == YK_OK);
     }
@@ -132,7 +133,7 @@ void runCommittedAndPreexistingBindings() {
     B7_EXPECT(g_reentry.handleValue == 44 && g_reentry.implicitValue == 44, label + " bindings acquired in committed candidate");
     v = -1;
     B7_EXPECT(g_reentry.handle != nullptr && yk_func_handle_call(sp, g_reentry.handle, nullptr, &v) == YK_OK && v == 44, label + " committed handle stays valid");
-    B7_EXPECT(b7::hotReplace(sp, "b7t", kBase + "5\npublic fun extra(): Float = 1.0f\n") == YK_ERR_DENIED, label + " committed bindings protect extra()");
+    B7_EXPECT(b7::hotReplace(sp, "b7t", kBase + "5\npublic fun extra(): Float = 1.0f\n") == YK_ERR_BAD_MODULE, label + " signature change on extra rejected statically");
     v = -1;
     B7_EXPECT(yk_func_handle_call(sp, before, nullptr, &v) == YK_OK && v == 4, label + " pre-existing handle follows committed version");
     if (g_reentry.handle != nullptr) {

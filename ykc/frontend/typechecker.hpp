@@ -44,6 +44,7 @@ class TypeChecker {
 
 public:
     TypeChecker(std::string moduleName, std::string sourceFile, DiagnosticEngine& diag);
+    ~TypeChecker();
 
     HirModule check(const AstModule& userAst);
     // 仅在本次检查的输入 AST 仍存活时重算。
@@ -106,6 +107,7 @@ private:
         bool isLateinit = false;
         bool isThisClass = false;
         bool isThisMutating = false;
+        uint32_t shadowRank = 0;
 
         uint64_t key() const {
             return ((kind == Kind::This ? 1ULL : 0ULL) << 63u) | (static_cast<uint64_t>(originScopeIdx) << 32u) | static_cast<uint64_t>(storageId);
@@ -1009,6 +1011,14 @@ private:
     std::string canonicalTypeSigString(TypeId tid) const;
     std::string logicalTypeContractKey(TypeId tid, bool stripPriv) const;
     HirModule::GenericDeclLogicalKeys buildGenericDeclLogicalKeys(TypeId canon) const;
+    struct DeclKeyTrialCtx;
+    mutable std::unique_ptr<DeclKeyTrialCtx> m_declTrial;
+    bool m_declKeyTrial = false;
+    void resetDeclKeyTrial();
+    DeclKeyTrialCtx* ensureDeclKeyTrial() const;
+    TypeId mirrorTypeToTrial(DeclKeyTrialCtx& ctx, TypeId srcTid, std::unordered_map<TypeId, TypeId>& backMap, std::unordered_set<TypeId>& visiting) const;
+    TypeId mirrorTypeFromTrial(const DeclKeyTrialCtx& ctx, TypeId trialTid, const std::unordered_map<TypeId, TypeId>& backMap, std::unordered_set<TypeId>& visiting);
+    void inferGenericViewFieldTypes(const AstTypeDecl& decl, const GenericTypeTemplate& tmpl, const std::vector<TypeId>& rawArgs, TypeId viewTid);
     std::string computeFuncExportSymbolKey(const FuncSig& sig) const;
     uint64_t computeFuncSigHash(const FuncSig& sig) const;
     uint64_t computeTypeLayoutHash(TypeId tid) const;

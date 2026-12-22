@@ -47,6 +47,11 @@ typedef struct YkVmTypeEntry {
     uint64_t mig_layout_hash;
     char* decl_module;
     uint64_t rep_hash;
+    uint64_t inst_rep_key_hash;
+    uint64_t inst_rep_hash;
+    char* inst_rep_name;
+    uint64_t mig_self_body_hash;
+    uint64_t mig_outer_body_hash;
 } YkVmTypeEntry;
 
 typedef struct YkVmSingleton {
@@ -92,12 +97,16 @@ typedef struct YkVmFunction {
     uint64_t* insns;
     YkVmLineEntry* lines;
     uint8_t mig_closure_kind;
+    uint8_t mig_flags;
     char* mig_primary_key;
     char* mig_fallback_key;
     uint64_t mig_call_sig_hash;
     uint64_t mig_vslot_sig_hash;
     uint32_t mig_closure_env_type_idx;
     uint64_t mig_closure_env_layout_hash;
+    uint32_t mig_owner_type_idx;
+    uint64_t mig_self_body_hash;
+    uint64_t mig_outer_body_hash;
 } YkVmFunction;
 
 typedef struct YkVmCallSig {

@@ -1,0 +1,14 @@
+namespace zz
+public class Item(public val n: Int)
+fun kind(x: String): Int = 1
+fun kind(x: AnyRef): Int = 2
+class Split<T : AnyRef>(val v: T, val xs: List<String>) {
+    val z = 2
+    fun select(): Int = kind(v)
+}
+class Carrier(val t: Split<String>)
+val force = Split<String>("x", listOf("a")).select()
+@Native("zz.save")
+fun keep(o: AnyRef)
+val saved = keep(Carrier(Split<String>("x", listOf("abc"))))
+val stop: Int = panic("no")

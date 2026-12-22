@@ -50,12 +50,6 @@ typedef struct YkVmBoundImport {
     uint32_t vm_func_idx;
 } YkVmBoundImport;
 
-/* 热替换转发目标：直接指向最终解析到的版本与槽位，避免旧版本经中间死版本链式挂住 */
-typedef struct YkVmForward {
-    YkVmLoadedModule* lm;
-    uint32_t idx;
-} YkVmForward;
-
 struct YkVmLoadedModule {
     YkVmVersionHeader ver;
     YkVmModule* module;
@@ -70,11 +64,6 @@ struct YkVmLoadedModule {
     YkSingletonSlot* singletons;
     YkVmTrampolineTarget* closure_targets;
     uint8_t initializing;
-    uint8_t retired_hot_swap;
-    uint8_t forwarded;
-    YkVmForward* global_fwd;
-    YkVmForward* singleton_fwd;
-    YkVmForward* func_fwd;
 };
 
 #define YKVM_FRAME_CHUNK_CAP 64u

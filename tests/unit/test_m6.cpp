@@ -43,9 +43,9 @@ namespace {
 
 namespace fs = std::filesystem;
 
-static_assert(YK_RUNTIME_ABI_VERSION == 23u, "Batch 7 logical type contract and admission ABI requires YK_RUNTIME_ABI_VERSION == 23");
-static_assert(YK_BYTECODE_MAJOR_VERSION == 4u, "Batch 7 logical type contract bytecode major version must be 4");
-static_assert(YK_YKB_FORMAT_MAJOR == 4u && YK_YKB_FORMAT_MINOR == 0u, "Batch 7 logical type contracts require .ykb format 4.0");
+static_assert(YK_RUNTIME_ABI_VERSION == 24u, "Batch 8 Hot-swap B and V01 ABI requires YK_RUNTIME_ABI_VERSION == 24");
+static_assert(YK_BYTECODE_MAJOR_VERSION == 5u, "Batch 8 Hot-swap B and V01 bytecode major version must be 5");
+static_assert(YK_YKB_FORMAT_MAJOR == 5u && YK_YKB_FORMAT_MINOR == 0u, "Batch 8 Hot-swap B and V01 require .ykb format 5.0");
 static_assert(sizeof(YkTypeWitness) == 24u, "YkTypeWitness must remain 24 bytes");
 
 YkStatus m6Call0(YkSpace* sp, const char* mod, const char* fn, const char* retSig, void* ret) {
@@ -991,8 +991,8 @@ YK_TEST(m6_2a_legacy_version_and_std_internal_native_rejection) {
         const uint8_t* ptr = yk_compile_output_bytes(res.get(), &sz);
         std::vector<uint8_t> legacyYkb(ptr, ptr + sz);
         YK_ASSERT_TRUE(legacyYkb.size() > 8u);
-        // 校验当前产物头版本号为 4.0（跨版本逻辑类型契约），再篡改为旧 0.17
-        YK_ASSERT_EQ(legacyYkb[4], 4u);
+        // 校验当前产物头版本号为 5.0（热更新 B 静态兼容性与捕获身份契约），再篡改为旧 0.17
+        YK_ASSERT_EQ(legacyYkb[4], 5u);
         YK_ASSERT_EQ(legacyYkb[5], 0u);
         YK_ASSERT_EQ(legacyYkb[6], 0u);
         YK_ASSERT_EQ(legacyYkb[7], 0u);
@@ -2201,13 +2201,18 @@ std::vector<uint8_t> buildM64SyntheticYkb(const M64SyntheticSpec& sp) {
     }
     w.u32(0u); // test_entries
 
-    // 迁移身份元数据段（.ykb 3.0 起每个类型另带声明模块与空间内表示哈希）
+    // 迁移身份元数据段（.ykb 5.0 起另带实例表示三元组、函数迁移标志、属主类型与函数体哈希）
     for (uint32_t ti = 0u; ti < 9u; ++ti) {
         w.u8(0u);
         w.str("");
         w.str("");
         w.u64(0ULL);
         w.str("wire_probe");
+        w.u64(0ULL);
+        w.u64(0ULL);
+        w.u64(0ULL);
+        w.str("");
+        w.u64(0ULL);
         w.u64(0ULL);
     }
     for (uint32_t gi = 0u; gi < gCount; ++gi) {
@@ -2222,11 +2227,15 @@ std::vector<uint8_t> buildM64SyntheticYkb(const M64SyntheticSpec& sp) {
     w.str("");
     for (uint32_t fi = 0u; fi < fCount; ++fi) {
         w.u8(0u);
+        w.u8(0u);
         w.str("");
         w.str("");
         w.u64(0ULL);
         w.u64(0ULL);
         w.u32(UINT32_MAX);
+        w.u64(0ULL);
+        w.u32(UINT32_MAX);
+        w.u64(0ULL);
         w.u64(0ULL);
     }
 
@@ -2306,7 +2315,7 @@ public fun main(): Int {
                      (bytes.size() >= 4u && bytes[0] == 0x0Du && bytes[1] == 0x00u && bytes[2] == 0x07u && bytes[3] == 0x21u) ? YK_ERR_BAD_BYTECODE : YK_ERR_BAD_MODULE);
     };
 
-    // 1. 版本号规则（B8-11 / .ykb 4.0）：错误魔数、历史主版本（0.17、1.3、1.4、2.0、2.1、3.0）、未来主版本（5.0）及高于当前 4.0 的次版本（4.99）均必须在头部即刻拒绝并提示重编
+    // 1. 版本号规则（B8-11 / .ykb 5.0）：错误魔数、历史主版本（0.17、1.3、1.4、2.0、2.1、3.0、4.0）、未来主版本（6.0）及高于当前 5.0 的次版本（5.99）均必须在头部即刻拒绝并提示重编
     {
         auto badMagic = richYkb;
         badMagic[0] = 0xAAu;
@@ -2354,19 +2363,26 @@ public fun main(): Int {
         ver30[7] = 0u;
         expectBadBytecode(ver30, "3.0");
 
-        auto ver50 = richYkb;
-        ver50[4] = 5u;
-        ver50[5] = 0u;
-        ver50[6] = 0u;
-        ver50[7] = 0u;
-        expectBadBytecode(ver50, "5.0");
+        auto ver40 = richYkb;
+        ver40[4] = 4u;
+        ver40[5] = 0u;
+        ver40[6] = 0u;
+        ver40[7] = 0u;
+        expectBadBytecode(ver40, "4.0");
 
-        auto ver499 = richYkb;
-        ver499[4] = 4u;
-        ver499[5] = 0u;
-        ver499[6] = 99u;
-        ver499[7] = 0u;
-        expectBadBytecode(ver499, "4.99");
+        auto ver60 = richYkb;
+        ver60[4] = 6u;
+        ver60[5] = 0u;
+        ver60[6] = 0u;
+        ver60[7] = 0u;
+        expectBadBytecode(ver60, "6.0");
+
+        auto ver599 = richYkb;
+        ver599[4] = 5u;
+        ver599[5] = 0u;
+        ver599[6] = 99u;
+        ver599[7] = 0u;
+        expectBadBytecode(ver599, "5.99");
     }
 
     // 2. 任意每 16 字节边界以及头尾逐字节截断：零崩溃、零泄漏、全部返回 YK_ERR_BAD_BYTECODE
@@ -4302,7 +4318,7 @@ YK_TEST(m6_batch1_r12_legacy_ykb_v1_4_and_ykn_abi16_rejection) {
         YK_ASSERT_TRUE(mod == nullptr);
         std::string err(errBuf);
         YK_ASSERT_CONTAINS(err, "1.4");
-        YK_ASSERT_CONTAINS(err, "4.0");
+        YK_ASSERT_CONTAINS(err, "5.0");
         YK_ASSERT_CONTAINS(err, "rebuild");
     }
 
@@ -4317,13 +4333,13 @@ YK_TEST(m6_batch1_r12_legacy_ykb_v1_4_and_ykn_abi16_rejection) {
         YK_ASSERT_EQ(st, YK_ERR_BAD_BYTECODE);
         std::string err(yk_space_last_error(sp.get()));
         YK_ASSERT_CONTAINS(err, "1.4");
-        YK_ASSERT_CONTAINS(err, "4.0");
+        YK_ASSERT_CONTAINS(err, "5.0");
         YK_ASSERT_CONTAINS(err, "rebuild");
         int32_t dummy = 0;
         YK_ASSERT_EQ(yk_space_call(sp.get(), "legacypkg", "answer", &i32VoidSig, nullptr, &dummy), YK_ERR_NOT_FOUND);
     }
 
-    // 3. 新版 .ykb 2.1 冷装载正常，企图以真实 .ykb 1.4 热替换时在执行前拒绝且存量状态无损，随后合法 .ykb 2.1 热替换成功
+    // 3. 新版 .ykb 5.0 冷装载正常，企图以真实 .ykb 1.4 热替换时在执行前拒绝且存量状态无损，随后合法 .ykb 5.0 热替换成功
     {
         auto compileV2Bytecode = [](const std::string& src) {
             YkCompileOptions opts{};
@@ -4342,7 +4358,7 @@ YK_TEST(m6_batch1_r12_legacy_ykb_v1_4_and_ykn_abi16_rejection) {
             size_t sz = 0;
             const uint8_t* ptr = yk_compile_output_bytes(res.get(), &sz);
             YK_ASSERT_TRUE(ptr != nullptr && sz > 8u);
-            YK_ASSERT_EQ(ptr[4], 4u);
+            YK_ASSERT_EQ(ptr[4], 5u);
             YK_ASSERT_EQ(ptr[6], 0u);
             return std::vector<uint8_t>(ptr, ptr + sz);
         };
@@ -4373,7 +4389,7 @@ YK_TEST(m6_batch1_r12_legacy_ykb_v1_4_and_ykn_abi16_rejection) {
         YK_ASSERT_EQ(yk_space_hot_replace_module(sp.get(), legacyYkbBytes.data(), legacyYkbBytes.size()), YK_ERR_BAD_BYTECODE);
         std::string err(yk_space_last_error(sp.get()));
         YK_ASSERT_CONTAINS(err, "1.4");
-        YK_ASSERT_CONTAINS(err, "4.0");
+        YK_ASSERT_CONTAINS(err, "5.0");
         YK_ASSERT_CONTAINS(err, "rebuild");
 
         // 被拒绝的旧版热替换绝不污染已加载的 .ykb 2.0 实例

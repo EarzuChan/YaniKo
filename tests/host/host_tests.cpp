@@ -4903,8 +4903,7 @@ public fun makeCompatLambda(scale: Int): (Int) -> String {
 }
 
 public fun makeIncompatLambda(base: Int): (Int) -> String {
-    val extraSalt = "salt2"
-    return { x: Int -> "v2:incompat:" + extraSalt + ":" + (base + x).toString() }
+    return { x: Int -> "v2:incompat:" + liveTitle + ":" + (base + x).toString() }
 }
 
 public fun installOpenCallback(): NInt {
@@ -4928,6 +4927,13 @@ public fun testHotSwapInsideActiveCallback(): Int {
 }
 
 public fun testHotSwapInsideNative(): Int = tryReenterHotSwap()
+
+public fun mutateV1State(newTitle: String, memo: String, accent: String, compPrefix: String) {
+    liveTitle = newTitle
+    lateMemo = memo
+    Theme.accent = accent
+    Button.themePrefix = compPrefix
+}
 
 public fun readThemeInstance(): AnyRef = Theme
 public fun readCompanionInstance(): AnyRef = Button
@@ -5006,6 +5012,8 @@ public val BOOM_BOX: TagBox
     }
     auto uiBadDeletedLiveClass = buildUiVariant(
         replaceOnce(replaceOnce(hsUiV2, "public class Ephemeral(public val code: Int)", "// deleted Ephemeral"), "public fun makeEphemeral(c: Int): AnyRef = Ephemeral(c)", "public fun makeEphemeral(c: Int): AnyRef = \"gone\""));
+    auto uiBadIncompatLambda = buildUiVariant(
+        replaceOnce(hsUiV2, "    return { x: Int -> \"v2:incompat:\" + liveTitle + \":\" + (base + x).toString() }", "    val extraSalt = \"salt2\"\n    return { x: Int -> \"v2:incompat:\" + extraSalt + \":\" + (base + x).toString() }"));
     auto uiBadGlobalType = buildUiVariant(replaceOnce(hsUiV2, "public var bootMark: Int = trackBoot()", "public var bootMark: Long = 999L"));
     auto uiBadAotSig =
         buildUiVariant(replaceOnce(hsUiV2, "public fun renderForAot(x: Int): String = \"v2:export:\" + (x * 10 + SEED).toString()", "public fun renderForAot(x: Int, extra: Int): String = \"v2:export:\" + (x + extra).toString()"));
@@ -5286,20 +5294,19 @@ public val BOOM_BOX: TagBox
             CHECK(hostCloCall(sp, compatLam, {"Int"}, "String", &lamIn, &compatOut) == YK_OK);
             CHECK(std::string(yk_string_data(compatOut), yk_string_len(compatOut)) == "v2:compat:cap:912"); // 4*3 + 900
 
-            // 不兼容旧 Lambda（v2 捕获列表改变）保留旧代码与常量池且通过转发读取最新顶层变量 liveTitle，历经多轮强制 GC 不崩溃
+            // 兼容 Lambda 捕获未变，存量闭包直接迁入 v2 新体
             for (int gcRound = 0; gcRound < 3; ++gcRound) {
                 yk_gc_collect(sp);
                 YkString* incOldOut = nullptr;
                 CHECK(hostCloCall(sp, incompatLamV1, {"Int"}, "String", &lamIn, &incOldOut) == YK_OK);
-                CHECK(std::string(yk_string_data(incOldOut), yk_string_len(incOldOut)) == "v1:incompat:edited-title:54");
+                CHECK(std::string(yk_string_data(incOldOut), yk_string_len(incOldOut)) == "v2:incompat:edited-title:54");
             }
-            // 新调用 makeIncompatLambda 生成的新闭包执行 v2
             YkClosure* incompatLamV2 = nullptr;
             CHECK(hostCall(sp, "hs_ui", "makeIncompatLambda", {"Int"}, "Fn(Int)->String", &baseArg, &incompatLamV2) == YK_OK);
             yk_root_add(sp, incompatLamV2);
             YkString* incNewOut = nullptr;
             CHECK(hostCloCall(sp, incompatLamV2, {"Int"}, "String", &lamIn, &incNewOut) == YK_OK);
-            CHECK(std::string(yk_string_data(incNewOut), yk_string_len(incNewOut)) == "v2:incompat:salt2:54");
+            CHECK(std::string(yk_string_data(incNewOut), yk_string_len(incNewOut)) == "v2:incompat:edited-title:54");
             yk_root_remove(sp, incompatLamV2);
         }
 
@@ -5323,17 +5330,18 @@ public val BOOM_BOX: TagBox
         CHECK(yk_space_hot_replace_module(sp, uiBadEnumLayout.data(), uiBadEnumLayout.size()) == YK_ERR_BAD_MODULE);
         CHECK(yk_space_hot_replace_module(sp, uiBadIfaceList.data(), uiBadIfaceList.size()) == YK_ERR_BAD_MODULE);
         CHECK(yk_space_hot_replace_module(sp, uiBadIfaceSig.data(), uiBadIfaceSig.size()) == YK_ERR_BAD_MODULE);
-        CHECK(yk_space_hot_replace_module(sp, uiBadDeletedLiveClass.data(), uiBadDeletedLiveClass.size()) == YK_ERR_DENIED);
+        CHECK(yk_space_hot_replace_module(sp, uiBadDeletedLiveClass.data(), uiBadDeletedLiveClass.size()) == YK_ERR_BAD_MODULE);
+        CHECK(yk_space_hot_replace_module(sp, uiBadIncompatLambda.data(), uiBadIncompatLambda.size()) == YK_ERR_BAD_MODULE);
         CHECK(yk_space_hot_replace_module(sp, uiBadGlobalType.data(), uiBadGlobalType.size()) == YK_ERR_BAD_MODULE);
         CHECK(yk_space_hot_replace_module(sp, uiBadAotSig.data(), uiBadAotSig.size()) == YK_ERR_BAD_MODULE);
         CHECK(yk_space_hot_replace_module(sp, uiBadAotConst.data(), uiBadAotConst.size()) == YK_ERR_BAD_MODULE);
         CHECK(yk_space_hot_replace_module(sp, uiBadAotInline.data(), uiBadAotInline.size()) == YK_ERR_BAD_MODULE);
 
-        // 释放 Ephemeral 强引用并清扫后，删除已无任何存活实例且未被外部引用的 Ephemeral 类即可安全放行！
+        // 热替换 B：即便释放最后一个存活实例并执行 GC，删除既有类型 Ephemeral 仍被静态拒绝
         yk_root_remove(sp, liveEphemeral);
         liveEphemeral = nullptr;
         yk_gc_collect(sp);
-        CHECK(yk_space_hot_replace_module(sp, uiBadDeletedLiveClass.data(), uiBadDeletedLiveClass.size()) == YK_OK);
+        CHECK(yk_space_hot_replace_module(sp, uiBadDeletedLiveClass.data(), uiBadDeletedLiveClass.size()) == YK_ERR_BAD_MODULE);
         CHECK(callStr0("hs_aot", "drawStashedFromAot") == "v2:draw:[Save/42/dark]");
 
         // 释放不兼容旧 Lambda 根并执行 GC 清扫，验证零泄漏零崩溃
@@ -5385,10 +5393,33 @@ public const val PROTO_VER: Int = 2
 public var libTicks: Int = 10
 
 public inline fun wrapTag(s: String): String = "<v2:" + s + ">"
-public fun calcTotal(a: Int, bonus: Int): Int = a * 10 + bonus + libTicks + PROTO_VER
+public fun calcTotal(a: Int): Int = a + libTicks + PROTO_VER
+public fun calcTotalV2(a: Int, bonus: Int): Int = a * 10 + bonus + libTicks + PROTO_VER
 public fun bumpLibTicks(d: Int) { libTicks += d }
 )";
         const std::string mmAppV2 = R"(
+namespace mm_app
+
+import mm_lib.*
+
+public var appRuns: Int = 0
+
+public fun runBatchProbe(x: Int): String {
+    appRuns += 1
+    return wrapTag(calcTotalV2(x, 5).toString()) + "#runs=" + appRuns.toString() + "#ver=" + PROTO_VER.toString()
+}
+)";
+        const std::string mmLibBadSig = R"(
+namespace mm_lib
+
+public const val PROTO_VER: Int = 2
+public var libTicks: Int = 10
+
+public inline fun wrapTag(s: String): String = "<v2:" + s + ">"
+public fun calcTotal(a: Int, bonus: Int): Int = a * 10 + bonus + libTicks + PROTO_VER
+public fun bumpLibTicks(d: Int) { libTicks += d }
+)";
+        const std::string mmAppBadSig = R"(
 namespace mm_app
 
 import mm_lib.*
@@ -5413,10 +5444,18 @@ public fun runBatchProbe(x: Int): String {
         writeM64LfFile(tmpDir / "mm_v2/mm_app/src/App.yk", mmAppV2);
         runM64YaniBuild(tmpDir / "mm_v2/mm_app", false, tmpDir / "mm_out_v2");
 
+        writeM64LfFile(tmpDir / "mm_bad/mm_lib/yaniko.module.yaml", "name: mm_lib\n");
+        writeM64LfFile(tmpDir / "mm_bad/mm_lib/src/Lib.yk", mmLibBadSig);
+        writeM64LfFile(tmpDir / "mm_bad/mm_app/yaniko.module.yaml", "name: mm_app\ndependencies:\n  mm_lib:\n    path: ../mm_lib\n");
+        writeM64LfFile(tmpDir / "mm_bad/mm_app/src/App.yk", mmAppBadSig);
+        runM64YaniBuild(tmpDir / "mm_bad/mm_app", false, tmpDir / "mm_out_bad");
+
         auto mmLib1 = readFileBytes((tmpDir / "mm_out_v1/mm_lib.ykb").string().c_str());
         auto mmApp1 = readFileBytes((tmpDir / "mm_out_v1/mm_app.ykb").string().c_str());
         auto mmLib2 = readFileBytes((tmpDir / "mm_out_v2/mm_lib.ykb").string().c_str());
         auto mmApp2 = readFileBytes((tmpDir / "mm_out_v2/mm_app.ykb").string().c_str());
+        auto mmLibBad = readFileBytes((tmpDir / "mm_out_bad/mm_lib.ykb").string().c_str());
+        auto mmAppBad = readFileBytes((tmpDir / "mm_out_bad/mm_app.ykb").string().c_str());
 
         for (int gcStress : {0, 1}) {
             YkSpace* sp = yk_space_create();
@@ -5437,13 +5476,17 @@ public fun runBatchProbe(x: Int): String {
             CHECK(yk_space_hot_replace_module(sp, mmLib2.data(), mmLib2.size()) == YK_ERR_BAD_MODULE);
             CHECK(yk_space_hot_replace_module(sp, mmApp2.data(), mmApp2.size()) == YK_ERR_BAD_MODULE);
 
-            // 以逆拓扑序 [mm_app, mm_lib] 传入成批热替换，原子成功并保留两模块顶层变量（libTicks=30, appRuns=1）
+            // 热替换 B：即便连同下游一起成批提交，修改既有函数 calcTotal 签名仍须被静态拒绝
+            YkBytecodePatch badBatch[2] = {{mmAppBad.data(), mmAppBad.size()}, {mmLibBad.data(), mmLibBad.size()}};
+            CHECK(yk_space_hot_replace_modules(sp, badBatch, 2u) == YK_ERR_BAD_MODULE);
+
+            // 以逆拓扑序 [mm_app, mm_lib] 传入保留既有签名并新增 calcTotalV2 的成批热替换，原子成功并保留两模块顶层变量（libTicks=30, appRuns=1）
             YkBytecodePatch batch[2] = {{mmApp2.data(), mmApp2.size()}, {mmLib2.data(), mmLib2.size()}};
             CHECK(yk_space_hot_replace_modules(sp, batch, 2u) == YK_OK);
 
             YkString* out2 = nullptr;
             CHECK(hostCall(sp, "mm_app", "runBatchProbe", {"Int"}, "String", &xArg, &out2) == YK_OK);
-            // calcTotal(4, 5) = 4*10 + 5 + 30 + 2 = 77, appRuns = 2
+            // calcTotalV2(4, 5) = 4*10 + 5 + 30 + 2 = 77, appRuns = 2
             CHECK(std::string(yk_string_data(out2), yk_string_len(out2)) == "<v2:77>#runs=2#ver=2");
 
             yk_space_destroy(sp);
@@ -6331,37 +6374,35 @@ private fun normalPrivateFn() {
             CHECK(space.load_module_file(YK_STD_YKB_PATH) == YK_OK);
             CHECK(space.load_module(bcV1) == YK_OK);
 
-            // 失败的解析/调用绝不登记任何隐式保护契约
+            // 失败的解析/调用绝不登记任何隐式保护契约；热替换 B 下删除或改签既有函数一律静态拒绝
             yk::FuncHandle<float()> failedHandle;
             int32_t tmpI32 = 0;
             CHECK(space.try_resolve<float()>("hr_r01", "read", failedHandle) == YK_ERR_INVALID_ARG);
             CHECK(space.try_call<int32_t>("hr_r01", "secret", &tmpI32) == YK_ERR_DENIED);
-            CHECK(yk_space_hot_replace_module(space, bcV2Float.data(), bcV2Float.size()) == YK_OK);
-            CHECK(yk_space_hot_replace_module(space, bcV1.data(), bcV1.size()) == YK_OK);
+            CHECK(yk_space_hot_replace_module(space, bcV2Float.data(), bcV2Float.size()) == YK_ERR_BAD_MODULE);
 
-            // 显式句柄保护：兼容实现替换自动走新版，破坏契约（改返回类型/改可见性/删除/改参数）一律拒绝
+            // 显式句柄保护：兼容实现替换自动走新版，破坏契约（改返回类型/改可见性/删除/改参数）一律静态拒绝
             auto hRead = space.resolve<int32_t()>("hr_r01", "read");
             CHECK(hRead() == 1);
             CHECK(yk_space_hot_replace_module(space, bcV1Body2.data(), bcV1Body2.size()) == YK_OK);
             CHECK(hRead() == 2);
 
-            CHECK(yk_space_hot_replace_module(space, bcV2Float.data(), bcV2Float.size()) == YK_ERR_DENIED);
+            CHECK(yk_space_hot_replace_module(space, bcV2Float.data(), bcV2Float.size()) == YK_ERR_BAD_MODULE);
             CHECK(yk_space_hot_replace_module(space, bcV2Internal.data(), bcV2Internal.size()) == YK_ERR_DENIED);
-            CHECK(yk_space_hot_replace_module(space, bcV2Deleted.data(), bcV2Deleted.size()) == YK_ERR_DENIED);
-            CHECK(yk_space_hot_replace_module(space, bcV2Param.data(), bcV2Param.size()) == YK_ERR_DENIED);
+            CHECK(yk_space_hot_replace_module(space, bcV2Deleted.data(), bcV2Deleted.size()) == YK_ERR_BAD_MODULE);
+            CHECK(yk_space_hot_replace_module(space, bcV2Param.data(), bcV2Param.size()) == YK_ERR_BAD_MODULE);
             CHECK(hRead() == 2);
 
-            // 登记一次性隐式调用绑定后释放显式句柄：隐式绑定仍继续保护 read(): Int
+            // 登记一次性隐式调用绑定后释放显式句柄：仍拒绝改签；显式解绑接口工作正常，热替换 B 下仍拒绝删除/改签
             CHECK(space.call<int32_t>("hr_r01", "read") == 2);
             hRead.reset();
-            CHECK(yk_space_hot_replace_module(space, bcV2Float.data(), bcV2Float.size()) == YK_ERR_DENIED);
+            CHECK(yk_space_hot_replace_module(space, bcV2Float.data(), bcV2Float.size()) == YK_ERR_BAD_MODULE);
             CHECK(space.call<int32_t>("hr_r01", "read") == 2);
-
-            // 显式解除隐式绑定后，read(): Int -> read(): Float 热替换放行并生效
             CHECK(space.unbind_call<int32_t()>("hr_r01", "read") == YK_OK);
             CHECK(space.unbind_call<int32_t()>("hr_r01", "read") == YK_ERR_NOT_FOUND);
-            CHECK(yk_space_hot_replace_module(space, bcV2Float.data(), bcV2Float.size()) == YK_OK);
-            CHECK(space.call<float>("hr_r01", "read") == 3.5f);
+            CHECK(yk_space_hot_replace_module(space, bcV2Float.data(), bcV2Float.size()) == YK_ERR_BAD_MODULE);
+            CHECK(yk_space_hot_replace_module(space, bcV1.data(), bcV1.size()) == YK_OK);
+            CHECK(space.call<int32_t>("hr_r01", "read") == 1);
         }
 
         // 2b. ykdev 会话路径（精确覆盖 Audit.cpp:60-68 反例 + 显式句柄 + 解除绑定）
@@ -6398,24 +6439,24 @@ private fun normalPrivateFn() {
             CHECK(hRead() == 2);
             CHECK(space.call<int32_t>("hr_r01", "read") == 2);
 
-            // 句柄持有期间改为返回 Float：ykdev 返回 RESTART_REQUIRED，代数保持 2，旧入口仍返回 2
+            // 热替换 B：改返回类型在静态兼容预检阶段拒绝（代数保持 2），无论是否解除绑定
             const YkDevEvent* ev = nullptr;
             CHECK(queueAndPoll(v2FloatSrc, &ev) == YK_DEV_STATUS_RESTART_REQUIRED);
             CHECK(yk_dev_generation(dev) == 2u);
-            CHECK(ev != nullptr && std::string(ev->message != nullptr ? ev->message : "").find("active host function binding") != std::string::npos);
+            CHECK(ev != nullptr && std::string(ev->message != nullptr ? ev->message : "").find("cannot delete or change signature") != std::string::npos);
             CHECK(hRead() == 2);
 
-            // 仅释放句柄但未解绑一次性调用：仍返回 RESTART_REQUIRED，代数保持 2，旧入口仍返回 2
             hRead.reset();
             CHECK(queueAndPoll(v2FloatSrc, &ev) == YK_DEV_STATUS_RESTART_REQUIRED);
             CHECK(yk_dev_generation(dev) == 2u);
             CHECK(space.call<int32_t>("hr_r01", "read") == 2);
 
-            // 解绑一次性调用后重提：成功应用（generation 2 -> 3），新 read(): Float 返回 3.5f
             CHECK(space.unbind_call<int32_t()>("hr_r01", "read") == YK_OK);
-            CHECK(queueAndPoll(v2FloatSrc) == YK_DEV_STATUS_APPLIED);
+            CHECK(queueAndPoll(v2FloatSrc) == YK_DEV_STATUS_RESTART_REQUIRED);
+            CHECK(yk_dev_generation(dev) == 2u);
+            CHECK(queueAndPoll(v1Src) == YK_DEV_STATUS_APPLIED);
             CHECK(yk_dev_generation(dev) == 3u);
-            CHECK(space.call<float>("hr_r01", "read") == 3.5f);
+            CHECK(space.call<int32_t>("hr_r01", "read") == 1);
 
             yk_dev_session_destroy(dev);
         }
@@ -6709,12 +6750,18 @@ public fun triggerSpoofedNativeReturn(): Int = nativeSpoofRet()(5)
 public fun makeCompat(k: Int): (Int) -> Int = { x: Int -> x + k }
 public fun makeChanging(): (Int) -> Int = { x: Int -> x * 3 }
 )";
-            const std::string hsCloV2 = R"(namespace r03_hs
+            const std::string hsCloV2Bad = R"(namespace r03_hs
 public fun makeCompat(k: Int): (Int) -> Int = { x: Int -> x + k + 100 }
 public fun makeChanging(): (Float) -> Float = { x: Float -> x * 2.5f }
 )";
+            const std::string hsCloV2Compat = R"(namespace r03_hs
+public fun makeCompat(k: Int): (Int) -> Int = { x: Int -> x + k + 100 }
+public fun makeChanging(): (Int) -> Int = { x: Int -> x * 3 }
+public fun makeFloat(): (Float) -> Float = { x: Float -> x * 2.5f }
+)";
             auto bc1 = compileInlineSourceToBytecode("r03_hs", hsCloV1);
-            auto bc2 = compileInlineSourceToBytecode("r03_hs", hsCloV2);
+            auto bc2Bad = compileInlineSourceToBytecode("r03_hs", hsCloV2Bad);
+            auto bc2Compat = compileInlineSourceToBytecode("r03_hs", hsCloV2Compat);
 
             yk::Space space;
             CHECK(space.load_module_file(YK_STD_YKB_PATH) == YK_OK);
@@ -6730,29 +6777,34 @@ public fun makeChanging(): (Float) -> Float = { x: Float -> x * 2.5f }
             CHECK(hostUnbind(space, "r03_hs", "makeCompat", {"Int"}, "Fn(Int)->Int") == YK_OK);
             CHECK(hostUnbind(space, "r03_hs", "makeChanging", {}, "Fn(Int)->Int") == YK_OK);
 
-            CHECK(yk_space_hot_replace_module(space, bc2.data(), bc2.size()) == YK_OK);
-
-            // 兼容 Lambda 迁移到 v2 实现，保持 Fn(Int)->Int 签名
+            // 热替换 B：即便解除显式绑定，改签 makeChanging() 为 (Float)->Float 仍须在预检阶段拒绝，存量闭包维持 v1 契约与行为
             int32_t xI = 5, outI = 0;
             float xF = 4.0f, outF = 0.0f;
+            CHECK(yk_space_hot_replace_module(space, bc2Bad.data(), bc2Bad.size()) == YK_ERR_BAD_MODULE);
             CHECK(compatV1->type_sig != nullptr && std::string(compatV1->type_sig) == "Fn(Int)->Int");
-            CHECK(hostCloCall(space, compatV1, {"Int"}, "Int", &xI, &outI) == YK_OK && outI == 112);
-            CHECK(hostCloCall(space, compatV1, {"Float"}, "Float", &xF, &outF) == YK_ERR_INVALID_ARG);
-
-            // 不兼容旧 Lambda 未被错误改写为 v2 的 Float->Float，仍严格保留 Fn(Int)->Int 契约与 v1 行为
+            CHECK(hostCloCall(space, compatV1, {"Int"}, "Int", &xI, &outI) == YK_OK && outI == 12);
             CHECK(changingV1->type_sig != nullptr && std::string(changingV1->type_sig) == "Fn(Int)->Int");
             CHECK(hostCloCall(space, changingV1, {"Int"}, "Int", &xI, &outI) == YK_OK && outI == 15);
             CHECK(hostCloCall(space, changingV1, {"Float"}, "Float", &xF, &outF) == YK_ERR_INVALID_ARG);
 
-            // 新版创建的 makeChanging() 闭包携带 Fn(Float)->Float 契约
-            YkClosure* changingV2 = nullptr;
-            CHECK(hostCall0(space, "r03_hs", "makeChanging", "Fn(Float)->Float", &changingV2) == YK_OK && changingV2 != nullptr);
-            yk_root_add(space, changingV2);
-            CHECK(changingV2->type_sig != nullptr && std::string(changingV2->type_sig) == "Fn(Float)->Float");
-            CHECK(hostCloCall(space, changingV2, {"Float"}, "Float", &xF, &outF) == YK_OK && outF == 10.0f);
-            CHECK(hostCloCall(space, changingV2, {"Int"}, "Int", &xI, &outI) == YK_ERR_INVALID_ARG);
+            // 正例：保留 makeChanging 原签名并新增 makeFloat，兼容改体后存量 compatV1 迁入 v2 并保持 Fn(Int)->Int 签名
+            CHECK(yk_space_hot_replace_module(space, bc2Compat.data(), bc2Compat.size()) == YK_OK);
+            CHECK(compatV1->type_sig != nullptr && std::string(compatV1->type_sig) == "Fn(Int)->Int");
+            CHECK(hostCloCall(space, compatV1, {"Int"}, "Int", &xI, &outI) == YK_OK && outI == 112);
+            CHECK(hostCloCall(space, compatV1, {"Float"}, "Float", &xF, &outF) == YK_ERR_INVALID_ARG);
+            CHECK(changingV1->type_sig != nullptr && std::string(changingV1->type_sig) == "Fn(Int)->Int");
+            CHECK(hostCloCall(space, changingV1, {"Int"}, "Int", &xI, &outI) == YK_OK && outI == 15);
+            CHECK(hostCloCall(space, changingV1, {"Float"}, "Float", &xF, &outF) == YK_ERR_INVALID_ARG);
 
-            yk_root_remove(space, changingV2);
+            // 新增 makeFloat() 创建的闭包携带 Fn(Float)->Float 契约
+            YkClosure* floatV2 = nullptr;
+            CHECK(hostCall0(space, "r03_hs", "makeFloat", "Fn(Float)->Float", &floatV2) == YK_OK && floatV2 != nullptr);
+            yk_root_add(space, floatV2);
+            CHECK(floatV2->type_sig != nullptr && std::string(floatV2->type_sig) == "Fn(Float)->Float");
+            CHECK(hostCloCall(space, floatV2, {"Float"}, "Float", &xF, &outF) == YK_OK && outF == 10.0f);
+            CHECK(hostCloCall(space, floatV2, {"Int"}, "Int", &xI, &outI) == YK_ERR_INVALID_ARG);
+
+            yk_root_remove(space, floatV2);
             yk_root_remove(space, changingV1);
             yk_root_remove(space, compatV1);
         }
@@ -7033,6 +7085,9 @@ int main(int argc, char** argv) {
             }
             return failures == 0 ? 0 : 1;
         }
+        if (mode == "--only-hotswap-b") {
+            return runHotSwapBMatrixTests() == 0 ? 0 : 1;
+        }
         if (mode == "--child-acg-win32-cb" && argc >= 3) {
             std::string yknFile = argv[2];
             PROCESS_MITIGATION_DYNAMIC_CODE_POLICY policy{};
@@ -7108,6 +7163,7 @@ int main(int argc, char** argv) {
     CHECK(runBatch7rSigTests() == 0);
     CHECK(runBatch7rArtifactTests() == 0);
     CHECK(runBatch7rDevTests() == 0);
+    CHECK(runHotSwapBMatrixTests() == 0);
 
     // 子进程异常退出与 ACG 策略断言
     SubprocResult conc = runSelfMode(argv[0], "--child-concurrent-space");

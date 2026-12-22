@@ -660,3 +660,47 @@ flowchart LR
     `deferred vm/aot` 均 `plan=1 load=2`；`contracts` 装载前 `bind=0`、`load=0`、`List<Point>` `status=0 size=1`；`disk`、`sig`、`ctor`、`alias` 保持通过。
   - ARM64 交叉构建：Release 配置下 `xmake f -p windows -a arm64` 全量构建通过（`ARM64_BUILD_EXIT=0`），已恢复 x64 配置；**ARM64 真机未实跑**。x64 与 `aarch64` freestanding 头文件检查及 `c_header_check` 均通过。
   - **未验证 / 待办**：ARM64 真机未实跑；N3 性能对照继续跳过；第八批（R10、S09、`.yklib` 格式 `2`）未开始。停在这里等待独立复审，未关闭 M6、未封存 `batch8`、未提交 Git。
+
+### 第八轮整改：V01 泛型声明契约、热替换 B（B8-14）、ABI 24 / `.ykb 5.0` 与 N3 性能复核
+
+以 `8386214`（实现与检查点 `0399ea6` 相同）为基线，只处理新 M6 规格范围内的 V01 修复、热替换 B 迁移、产物升版、测试迁移与 N3 性能复核，未开启 M6ex（R10、S09、`.yklib` 格式 `2`），保留 `.yklib` 格式 `1` 实验路径与历史冻结样本，未提交 Git。
+
+- **V01 根因与修复（任务 A）**：
+  - 共同根因：原 `buildGenericDeclLogicalKeys` 在类型检查后用平行 AST 遍历器拼装声明证据，丢失推断字段类型（A1），并以 `depth > 32` 的 `<depth>` 占位符截断深层别名链（A3）；`lowering.cpp` 的 `splitWithDeclKeys` 对含推断字段的拆分实例直接跳过表示登记（A2）；共享泛型视图 `T<String, Item>` 在 `inferUntypedMemberProperties` 完成前复制了 `INVALID_TYPE_ID`，导致 `Carrier.t.x` 直接读取出现 `invalid HIR`。
+  - 修复方案：在 `ykc/frontend/typechecker_modules.cpp` 以隔离缓存的 `DeclKeyTrialCtx`（`$decl_tp_<i>` 占位类型，含接口约束占位绑定与完整 `instantiateGenericType` + `inferOneTypeUntypedProperties`）取代平行 AST 分析器，去除 `<depth>` / `<invalid>` 等价占位；`inferOneTypeUntypedProperties` 将新推断字段类型回写到已存在的共享视图拷贝（修复 `Carrier.t.x`）；`GenericDeclLogicalKeys` 用 `needsInstanceRepKey` / `complete` 替代 `hasUnannotatedField`，`lowering.cpp` 对全部拆分实例登记表示 evidence 并在字段真实依赖具体实参时附加 `rep-inst:` 实例键（`c11_emitter.cpp`、`ykb_loader.c` 同步输出/校验 `inst_rep_*` 三元组）。
+  - 验证：`batch7r rep`（含五审 A1/A2/A3、`Carrier.t.x`、深层与循环别名、VM/AOT/跨模式、保活与 GC）在常规、`YK_GC_STRESS=1` 与 ASan 三模式下均为 `0` 失败；新增 `hotswap_b_tests.cpp` 验证 `Split<String>` 与 `Split<Item>` 推断字段因重载不同可合法共存且修改其一被拒绝。
+- **热替换 B（B8-14 / LANG §10）与死路径清理（任务 B）**：
+  - `.ykb 5.0` 与语义元数据：`include/yaniko/runtime.h` 升至 `YK_RUNTIME_ABI_VERSION = 24`、`YK_BYTECODE_MAJOR_VERSION = 5`（Compiler/Dev/Plugin ABI 与 `.yklib` 格式 `1` 保持不变）。类型条目新增 `inst_rep_*`、`mig_self_body_hash`、`mig_outer_body_hash`；函数条目新增 `mig_flags`（`IS_IMPORTED` / `IS_PRELUDE`）、`mig_owner_type_idx`、`mig_self_body_hash`、`mig_outer_body_hash`。
+  - 捕获与体哈希：前端 `HirCaptureIdentity` 记录捕获来源（`local`/`param`/`this`）、`shadowRank`、`val`/`varbox` 与逻辑/存储类型；`lowering.cpp` 将 `witnessSlots` 并入 `migCallSigHash` / `migVSlotSigHash`，并以语义捕获桶 + alpha 归一化局部编号（`BodyAlphaCtx`）+ `forBodyHash`（屏蔽 `__Env_N`、`anon$N` 与局部类型编号）计算 `mig_self_body_hash` / `mig_outer_body_hash`。
+  - 静态预检与旧 D3 移除：重写 `ykrt/vm/vm_compat.c`，删除 `LIVE_DELETED_IFACE`/`LIVE_DELETED_TYPE`/`LIVE_SPLIT_DESC`、`live_checks`、`YkVmForward`、`global_fwd`/`singleton_fwd`/`func_fwd`、`retired_imports` 与旧体/删除状态回退路径；所有既有声明（含私有函数、未持有句柄、未初始化单例、局部类型/函数、匿名对象/Lambda、SAM、函数引用）、`val`/`var` 种类、见证槽、接口集合与槽位顺序、捕获来源/遮蔽/方式及同桶歧义（`old_count == 1 && new_count != 1` 或多条目计数/外层哈希/有序自身哈希不一致）均在候选初始化前整批拒绝。直接 VM 与 `ykdev` 共用 `ykvm_compat_build_plan`，保留候选视图、回滚日志、D1/D2/D4/D9～D12、失败来源永久失效与退役版本 GC 回收。
+  - 修复过程捕获的两处真实缺陷：无关函数新增局部变量导致 `LocalRef` 模块全局编号漂移、以及 `finishBodyHash` 在 `typeMigrationMetas[envCanon]` 填表前执行导致 `__Env_N` 编号泄漏进无关函数的 `mig_outer_body_hash` / `mig_self_body_hash`，均已在 `lowering.cpp` 源头修复。
+- **冻结旧产物（B8-11）**：
+  - 改动生成端前，由基线 `8386214` 真实编译并冻结 `tests/fixtures/legacy_m6_b8/`（`inferred_v1/v2` 与 `split_v1/v2` 的源码、`.ykb 4.0` 与 ABI 23 `.ykn` 共 12 文件及 `README.md`）。`*.ykb` 被 `.gitignore` 忽略，提交时需 `git add -f`。旧三个冻结目录 `legacy_m6_v1/`、`legacy_m6_b7/`、`legacy_m6_b7r/` 保持不变。
+- **测试迁移与新增矩阵**：
+  - 迁移并保留输入：`batch2_instance_tests.cpp`、`batch7_txn_tests.cpp`、`batch7_txn_scenarios.hpp`、`batch7_dev_tests.cpp`、`batch7r_eligibility_tests.cpp`、`batch7r_rep_tests.cpp`、`batch7r_view_tests.cpp`、`batch7r_artifact_tests.cpp`、`batch7r_dev_tests.cpp`、`host_tests.cpp`（`hs_ui` 保留 `mutateV1State`、`mm_lib`/`mm_app` 拆分新增正例与批量改签负例、`hr_r01` 与 `r03_hs` 拆分为改签拒绝负例与兼容新增正例；`hr_r01` 的 `bcV2Internal` 恢复校验 `ykrt_host_verify_hot_swap_contracts` 返回 `YK_ERR_DENIED`）、`tests/unit/test_m6.cpp`（`.ykb 5.0` 断言与合成构建器）、`tests/c_header_check.c`。
+  - 新增常驻回归：`tests/host/hotswap_b_tests.cpp`（`host_tests --only-hotswap-b`，覆盖 B2 正例、B3 13 类静态拒绝、B4 9 类匿名/捕获歧义与遮蔽场景、`rep-inst:` 共存与改型拒绝，以及直接 VM 与 `ykdev` 英文原因同源一致、候选零初始化、代数不变与合法编辑恢复）。
+- **验证结果（Windows x64 Release，同一最终源码）**：
+  - 格式与差异：`xmake format-check`（150 文件）通过，`git diff --check` 无输出；`docs/adr/`、`docs/LANG.md`、`docs/proj/m6/reviews.md` 零改动。
+  - 构建：`xmake build -r -j 4` 并发编译 4 个大型前端文件时触发宿主机虚拟内存不足（剩余仅约 1.9 GB），改用 `xmake build -j 2` 完成全量构建并通过 `ykrt_core` 符号隔离检查。
+  - 头文件与符号隔离：严格 C11 `-Wall -Wextra -Werror -Wpedantic -pedantic-errors` 检查 `tests/c_header_check.c` 通过；x64 与 `aarch64` freestanding `-nostdlibinc -fno-builtin -Wall -Wextra -Werror` 检查 `tests/c_aot_image_header_check.c` 通过；`llvm-nm` 检查 `ykrt_core.lib` 零 `ykrt_vm`/`ykc`/`ykdev` 引用、`ykrt_vm.lib` 零 `ykc`/`ykdev` 引用。
+  - 回归矩阵：M5 插件矩阵（常规 + `YK_GC_STRESS=1`）通过；`yk_tests`（常规 + `YK_GC_STRESS=1`）均 `unit 119/119`、`cases 62/62`（注：首次在 `xmake test-all` 内运行 `yk_tests` 时 `binary_utf8_and_comparable.c` 因宿主机虚拟内存仅 ~1.9 GB 在 `clang` `slp-vectorizer` OOM，随后独立重跑两轮全绿）；`pure_aot_test`（常规 + `YK_GC_STRESS=1`）通过；`host_tests`（常规 + `YK_GC_STRESS=1`）全绿，含 `batch2`、`batch3`、`batch4`、`batch5`、`batch7`、`batch7r` 七组与 `hotswap-b` 全 `0` 失败、C11/C++20 双宿主、混跑与 ACG 子进程。
+  - ASan：`host_tests_asan` 构建通过，单进程运行至 `batch7r rep` 处因 Windows 提交上限（`error code 1455`，可用虚拟内存约 `1.75 GB`）中止且此前零报告；随后分进程执行 `batch7r rep/view/sig/artifact/dev` 与 `hotswap-b` 全部退出码 `0`、零 ASan 报告（插桩范围仍为 `ykrt_core`、`ykrt_vm`、`ykdev` 与 `tests/host`，不含 `ykc.lib`）。
+  - ARM64 交叉构建：x64 `yani.exe` 交叉生成 ARM64 `.ykn`（`0xAA64`）；Release ARM64 目标构建 `ykrt_core`、`ykrt_vm`、`ykimage_support`、`ykc`、`ykdev`、`yani`、`yani_host`、`c_header_check`、`c_aot_image_header_check` 全部通过（`yani.exe` / `yani-host.exe` 均为 `0xAA64`），验证后已恢复 x64 Release 配置。**ARM64 真机未验证。**
+- **N3 性能复核（`tests/bench.ps1`，Windows x64 Release，连续两轮各 3 进程中位数，ms）**：
+
+| 指标 | 初版基线 | 第七批前 / 检查点参考 | 本轮 Run 1 | 本轮 Run 2 | 说明 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| VM `math` (100k) | 1.856 | 1.965 | 1.955 | 1.958 | 持平 |
+| VM `call` (100k) | 4.998 | 5.142 | 4.946 | 4.933 | 持平略快 |
+| VM `alloc` (100k) | 8.055 | 8.294 | 9.561 | 9.576 | 较检查点约 +1.27 ms（~12.7 ns/alloc，两轮稳定；本轮未改 `ykrt/core/`） |
+| GC `10000` (80% 活, 50% Wrapper) | 0.0875 | 0.0980 | 0.0868 | 0.0942 | 持平，存活/堆字节不变（`320000` / `426352`） |
+| 编译 `warm-check` | 25.327 | 25.35 | 32.267 | 32.254 | 约 +6.9 ms，主要来自 `warm-contract` 的 `DeclKeyTrialCtx` |
+| 编译 `warm-contract` | 0.446 | — | 8.211 | 8.095 | +7.7 ms，每模块合同定稿实例化隔离占位泛型视图 |
+| 编译 `scale128-warm-check` | 40.693 | 41.02 | 55.642 | 56.460 | +15.4 ms（`scale128-warm-contract` 15.611 / 15.696 ms） |
+| 编译 `warm-lower` | 2.301 | — | 3.031 | 3.094 | +0.76 ms，来自热替换 B alpha 归一化体哈希与捕获键 |
+| 编译 `warm-bytecode` | 0.654 | — | 0.764 | 0.788 | +0.12 ms，来自 `.ykb 5.0` 新增元数据字段 |
+| 峰值工作集 `warm-peak` (MiB) | 27.86 | 29.3–30.6 | 29.26 | 29.58 | 处于检查点范围内 |
+| 外部 Clang / LLD | 230.36 / 45.66 | — | 229.78 / 43.12 | 232.34 / 43.02 | 持平 |
+
+  - 可重复性能差异分析：`warm-contract` 增长来自 `buildGenericDeclLogicalKeys` 为每个泛型声明在隔离 `DeclKeyTrialCtx` 中实例化占位视图并运行属性推断，是修复 V01 引入的确定性编译期开销（后续可通过按声明缓存并跳过无推断字段的 `std` 模板收敛，本轮不作投机性重构）。VM `alloc` 稳定较检查点增加约 `1.27 ms`，但本轮未改动 `ykrt/core/`，需在后续专门性能专项中排查。
+- **未验证与遗留说明**：ARM64 真机未实跑；受宿主机可用虚拟内存（~1.75–1.9 GB）限制，`xmake build -r -j 4`、首轮 `yk_tests` 与单进程 `host_tests_asan` 曾触发 OOM/1455，已通过降低并发或分进程重跑完成全覆盖；`tests/fixtures/legacy_m6_b8/*.ykb` 被 `.gitignore` 忽略，提交时需 `git add -f`。停在当前工作树等待独立复审，未关闭 M6、未封存 `batch8`、未开启 M7 或 M6ex、未提交 Git。

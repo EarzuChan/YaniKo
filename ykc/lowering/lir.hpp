@@ -200,6 +200,12 @@ struct LirTypeMigrationMeta {
     // 声明该类型的模块（下游特化的上游泛型类型记为上游模块）与空间内表示哈希（D11，不参与核对的类型为 0）
     std::string declModule;
     uint64_t repHash = 0;
+    // 当拆分泛型实例含依赖具体擦除实参的推断字段时，附加实例级表示键与哈希以避免兄弟实例误冲突
+    uint64_t instRepKeyHash = 0;
+    uint64_t instRepHash = 0;
+    std::string instRepName;
+    uint64_t migSelfBodyHash = 0;
+    uint64_t migOuterBodyHash = 0;
 };
 
 struct LirFunction {
@@ -239,6 +245,9 @@ struct LirFunction {
     uint64_t migVSlotSigHash = 0;
     TypeId migClosureEnvType = INVALID_TYPE_ID;
     uint64_t migClosureEnvLayoutHash = 0;
+    TypeId migOwnerType = INVALID_TYPE_ID;
+    uint64_t migSelfBodyHash = 0;
+    uint64_t migOuterBodyHash = 0;
 };
 
 struct LirImportFunc {

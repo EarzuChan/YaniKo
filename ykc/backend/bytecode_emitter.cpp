@@ -1515,6 +1515,11 @@ std::vector<uint8_t> emitBytecode(const LirModule& mod, DiagnosticEngine& diag) 
         writeU64(out, meta.layoutHash);
         writeString(out, meta.declModule.empty() ? mod.moduleName : meta.declModule);
         writeU64(out, meta.repHash);
+        writeU64(out, meta.instRepKeyHash);
+        writeU64(out, meta.instRepHash);
+        writeString(out, meta.instRepName);
+        writeU64(out, meta.migSelfBodyHash);
+        writeU64(out, meta.migOuterBodyHash);
     }
 
     for (const auto& g : mod.globals) {
@@ -1547,6 +1552,14 @@ std::vector<uint8_t> emitBytecode(const LirModule& mod, DiagnosticEngine& diag) 
 
     for (const auto& fn : mod.functions) {
         writeU8(out, fn.migClosureKind);
+        uint8_t fflags = 0u;
+        if (fn.isImported) {
+            fflags |= YK_YKB_FFLAG_IS_IMPORTED;
+        }
+        if (fn.isPrelude) {
+            fflags |= YK_YKB_FFLAG_IS_PRELUDE;
+        }
+        writeU8(out, fflags);
         writeString(out, fn.migPrimaryKey);
         writeString(out, fn.migFallbackKey);
         writeU64(out, fn.migCallSigHash);
@@ -1554,6 +1567,10 @@ std::vector<uint8_t> emitBytecode(const LirModule& mod, DiagnosticEngine& diag) 
         uint32_t envTypeIdx = mod.types.isValid(fn.migClosureEnvType) ? static_cast<uint32_t>(mod.types.canonicalOf(fn.migClosureEnvType)) : 0xFFFFFFFFu;
         writeU32(out, envTypeIdx);
         writeU64(out, fn.migClosureEnvLayoutHash);
+        uint32_t ownerTypeIdx = mod.types.isValid(fn.migOwnerType) ? static_cast<uint32_t>(mod.types.canonicalOf(fn.migOwnerType)) : 0xFFFFFFFFu;
+        writeU32(out, ownerTypeIdx);
+        writeU64(out, fn.migSelfBodyHash);
+        writeU64(out, fn.migOuterBodyHash);
     }
 
     return out;

@@ -2208,7 +2208,7 @@ TypeId TypeChecker::instantiateGenericType(const std::string& baseName, const st
     if (decl.kind != AstTypeDeclKind::Interface && std::ranges::any_of(rawArgs, [&](auto t) { return m_types.isReference(t) && t != m_types.anyRefType(); }))
         ensureSharingPlan();
     auto proofKey = m_proof ? std::string{} : instanceKey(&decl, rawArgs);
-    bool split = decl.kind != AstTypeDeclKind::Interface && (m_proof || !m_plan.proven.contains(proofKey));
+    bool split = (m_proof && m_declKeyTrial) || (decl.kind != AstTypeDeclKind::Interface && (m_proof || !m_plan.proven.contains(proofKey)));
     bool anyShared = false;
     bool hasValueOrSpecializedArg = false;
     for (size_t i = 0; i < rawArgs.size(); ++i) {
@@ -2623,6 +2623,20 @@ TypeId TypeChecker::instantiateGenericType(const std::string& baseName, const st
             vmeta.logicalMethodRetTypes[scid] = viewTid;
         }
         m_structs.emplace(viewTid, std::move(vmeta));
+        if (!m_declKeyTrial && !m_proof && m_hirMod != nullptr) {
+            bool hasUnannotated = false;
+            for (const auto& bf : decl.bodyFields) {
+                if (!bf.hasTypeAnnot && bf.initExpr != nullptr) {
+                    hasUnannotated = true;
+                    break;
+                }
+            }
+            if (hasUnannotated) {
+                m_typeParamStack.pop_back();
+                inferGenericViewFieldTypes(decl, tmpl, rawArgs, viewTid);
+                return viewTid;
+            }
+        }
     }
 
     m_typeParamStack.pop_back();

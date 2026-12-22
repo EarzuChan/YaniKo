@@ -12,11 +12,11 @@
 #error "unexpected YK_DEV_ABI_VERSION"
 #endif
 
-#if YK_RUNTIME_ABI_VERSION != 23u
+#if YK_RUNTIME_ABI_VERSION != 24u
 #error "unexpected YK_RUNTIME_ABI_VERSION"
 #endif
 
-#if YK_BYTECODE_MAJOR_VERSION != 4u
+#if YK_BYTECODE_MAJOR_VERSION != 5u
 #error "unexpected YK_BYTECODE_MAJOR_VERSION"
 #endif
 
