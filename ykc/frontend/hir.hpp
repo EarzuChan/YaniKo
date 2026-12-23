@@ -337,6 +337,8 @@ struct HirExpr {
     // 函数/构造/方法调用
     std::shared_ptr<const HirGenericCall> genericCall;
     std::shared_ptr<const HirInlineOrigin> inlineOrigin;
+    // 正式决议后的逻辑实参，返回 Unit 时同样保留
+    std::shared_ptr<const SymTypeSubst> bodySubst;
     std::vector<HirCallArgInit> callArgs;
     bool isMutatingCall = false;
     HirLValue mutatingLValue;
@@ -551,6 +553,10 @@ struct HirFunction {
     std::string logicalClosureTypeSigKey;
     // 共享泛型执行体内部存在仅因当前具体实例成立、无法从声明级约束证明的类型关系
     bool hasUnprovenBodyRelation = false;
+    // 内联前已在本执行体的声明环境内消解全部传递要求，克隆到其他环境时不继承
+    bool bodyRequirementsProven = false;
+    uint32_t bodyProofId = INVALID_LIR_ID;
+    uint64_t bodyRequirementHash = 0;
     std::vector<HirAnnotation> annotations;
     std::unique_ptr<HirExpr> body;
     uint32_t localCount = 0;

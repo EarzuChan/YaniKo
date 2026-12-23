@@ -16,6 +16,7 @@ extern "C" {
 #define YK_YKB_MAGIC_3 0x21u
 
 #define YK_YKB_FORMAT_MAJOR YK_BYTECODE_MAJOR_VERSION
+/* 11.0：共享执行体证据包含传递要求，旧产物无法证明调用边界安全 */
 /* 10.0：新增 YK_YKB_FFLAG_UNPROVEN_BODY，标记共享泛型函数体内部存在未从声明级约束证明的类型关系；9.0 缺失该标志会被误信，故 9.0 及更早产物整体拒绝 */
 #define YK_YKB_FORMAT_MINOR 0u
 

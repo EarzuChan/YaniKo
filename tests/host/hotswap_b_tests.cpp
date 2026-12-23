@@ -1567,6 +1567,85 @@ void runR13SharedGenericBodySafetyMatrix() {
         const std::string iInvalid = replaceAll(iV1, "c.v=b;", "c.v=a;");
         const std::string iRec = replaceAll(replaceAll(iV2, "return 0", "return 5"), "if(o is Item) 2", "if(o is Item) 5");
         checkDirectAndThreeStep("R13 interface", iV1, iV2, iV3, iInvalid, iRec);
+        const std::string relay = "fun <X:AnyRef,Y:AnyRef> relay(x:X,t:Cell<Y>){ t.v=x }\n";
+        auto via = [&](std::string src, std::string call) { return replaceAll(src, "c.v=b;", call + ";") + relay; };
+        const auto p1 = via(iV1, "relay<B,B>(b,c)");
+        const auto p2 = via(iV2, "relay<B,B>(b,c)");
+        const auto p3 = via(iV2, "relay<A,B>(a,c)");
+        checkDirectAndThreeStep("R14 paired", p1, p2, p3, via(iV1, "relay<A,B>(a,c)"), via(iRec, "relay<B,B>(b,c)"));
+        // 定义模块保留同一共享实现，仅使用方重编，旧对象仍能通过接口进入调用方
+        {
+            const std::string lib = "namespace lib\npublic class Cell<T>(public var v:T)\npublic " + relay + "public fun force(){ relay<String,String>(\"x\",Cell<String>(\"y\")) }\n";
+            auto app = [&](const std::string& src) { return replaceAll(replaceAll(replaceAll(src, relay, ""), "class Cell<T>(var v:T)", ""), "namespace zz", "namespace zz\nimport lib.*"); };
+            auto v1 = app(p1), v2 = app(p2), v3 = app(p3);
+            auto provider = b7::compileVm("lib", lib);
+            auto a = b7::compileVmWithDep("zz", v1, "lib", lib);
+            auto b = b7::compileVmWithDep("zz", v2, "lib", lib);
+            auto c = b7::compileVmWithDep("zz", v3, "lib", lib);
+            auto* sp = b7::newVmSpace();
+            B7_REQUIRE(yk_space_load_module(sp, provider.data(), provider.size(), nullptr, 0u) == YK_OK);
+            B7_REQUIRE(yk_space_load_module(sp, a.data(), a.size(), nullptr, 0u) == YK_OK);
+            B7_EXPECT(b7::callInt(sp, "zz", "probe") == 2, "R14 imported relay initial");
+            B7_EXPECT(yk_space_hot_replace_module(sp, b.data(), b.size()) == YK_OK, "R14 imported relay unchanged call: " + b7::lastError(sp));
+            B7_EXPECT(yk_space_hot_replace_module(sp, c.data(), c.size()) == YK_ERR_BAD_MODULE, "R14 imported relay changed call");
+            B7_EXPECT(b7::lastError(sp).find("unproven") != std::string::npos, "R14 imported relay reason: " + b7::lastError(sp));
+            B7_EXPECT(b7::callInt(sp, "zz", "probe") == 2, "R14 imported relay preserved");
+            B7_REQUIRE(yk_space_destroy(sp) == YK_OK);
+            sp = b7::newVmSpace();
+            YkDevSessionOptions opts{};
+            opts.enable_file_watcher = 0;
+            auto* dev = yk_dev_session_create(sp, &opts);
+            B7_REQUIRE(dev != nullptr);
+            YkSourceFile lf{"Lib.yk", lib.data(), lib.size()};
+            YkDevModuleSpec spec{};
+            spec.module_name = "lib";
+            spec.memory_files = &lf;
+            spec.memory_file_count = 1u;
+            B7_REQUIRE(yk_dev_add_bytecode_module(dev, &spec) == YK_OK);
+            YkDevDepSpec dep{"lib", 0};
+            YkSourceFile initial{"zz.yk", v1.data(), v1.size()};
+            spec.module_name = "zz";
+            spec.memory_files = &initial;
+            spec.deps = &dep;
+            spec.dep_count = 1u;
+            B7_REQUIRE(yk_dev_add_bytecode_module(dev, &spec) == YK_OK);
+            B7_REQUIRE(yk_dev_load_modules(dev) == YK_OK);
+            const YkDevEvent* ev = nullptr;
+            auto update = [&](const std::string& src) {
+                YkSourceFile file{"zz.yk", src.data(), src.size()};
+                B7_EXPECT(yk_dev_set_module_sources(dev, "zz", &file, 1u) == YK_OK, "R14 imported relay set sources");
+                return yk_dev_wait_and_poll(dev, 60000u, &ev);
+            };
+            B7_EXPECT(update(v2) == YK_DEV_STATUS_APPLIED, "R14 imported relay dev unchanged");
+            auto gen = yk_dev_generation(dev);
+            B7_REQUIRE(yk_gc_collect(sp) == YK_OK);
+            B7_EXPECT(update(v3) == YK_DEV_STATUS_RESTART_REQUIRED, "R14 imported relay dev rejected");
+            B7_EXPECT(ev && ev->message && std::string(ev->message).find("unproven") != std::string::npos, "R14 imported relay dev reason");
+            B7_EXPECT(yk_dev_generation(dev) == gen && b7::callInt(sp, "zz", "probe") == 2, "R14 imported relay dev preserved");
+            yk_dev_session_destroy(dev);
+            B7_REQUIRE(yk_space_destroy(sp) == YK_OK);
+        }
+        checkDirectAndThreeStep("R14 relay", iV1, iV2, p3, "", iRec);
+        auto observeRun = [&](std::string src) { return replaceAll(replaceAll(src, "held.run();", "val result=held.run();"), "if(o is Item) 2", "if(o is Item) result+2"); };
+        expectAllowParity("R14 paired unchanged requirement", observeRun(p1), observeRun(replaceAll(p2, "return 0", "return 7")), 2, 9);
+        auto inlineRelay = [&](const std::string& src) { return replaceAll(src, relay, "inline " + replaceAll(relay, "t.v=x", "val dest=t; dest.v=x")); };
+        expectAllowParity("R14 inline discharged requirement", inlineRelay(observeRun(p1)), inlineRelay(observeRun(replaceAll(p2, "return 0", "return 7"))), 2, 9);
+        expectRejectParity("R14 inline open requirement", "zz", inlineRelay(p1), inlineRelay(p3), inlineRelay(via(iRec, "relay<B,B>(b,c)")), "unproven", 2, 5);
+        auto nestedRelay = [&](const std::string& src) { return replaceAll(inlineRelay(src), "relay<", "wrap<") + "inline fun <M:AnyRef,N:AnyRef> wrap(x:M,t:Cell<N>){ relay<M,N>(x,t) }\n"; };
+        expectAllowParity("R14 nested inline discharged requirement", nestedRelay(observeRun(p1)), nestedRelay(observeRun(replaceAll(p2, "return 0", "return 7"))), 2, 9);
+        expectRejectParity("R14 nested inline open requirement", "zz", nestedRelay(p1), nestedRelay(p3), nestedRelay(via(iRec, "relay<B,B>(b,c)")), "unproven", 2, 5);
+        const std::string safeHelper = "fun <T:AnyRef> store(x:T,t:Cell<T>){ t.v=x }\n";
+        expectAllowParity("R14 safe new helper", observeRun(iV1), observeRun(replaceAll(iV2, "c.v=b; return 0", "store(b,c); return 7") + safeHelper), 2, 9);
+        const std::string forward = "fun <Y:AnyRef,X:AnyRef> forward(t:Cell<Y>,x:X){ relay(x,t) }\n";
+        auto chain = [&](std::string src, bool bad) { return replaceAll(src, "c.v=b;", bad ? "forward<B,A>(c,a);" : "forward<B,B>(c,b);") + forward + relay; };
+        expectRejectParity("R14 inferred swapped relay", "zz", chain(iV1, false), chain(iV2, true), chain(iRec, false), "unproven", 2, 5);
+        const auto inner = replaceAll(iV2, "c.v=b;", "transfer<A,B>(a,b,c);") + "fun <X:AnyRef,Y:AnyRef> transfer(x:X,y:Y,t:Cell<Y>){ t.v=y }\n";
+        expectRejectParity("R14 unchanged outer", "zz", inner, replaceAll(inner, "t.v=y", "t.v=x"), replaceAll(inner, "if(o is Item) 2", "if(o is Item) 5"), "unproven", 2, 5);
+        auto callback = [&](std::string src, bool bad) { return via(src, bad ? "val f={ relay<A,B>(a,c); 0 }; f()" : "val f={ relay<B,B>(b,c); 0 }; f()"); };
+        // 保持捕获集合与签名不变，防止先被闭包身份判据挡住
+        auto captureBoth = [&](std::string src) { return replaceAll(src, "val f={ ", "val f={ val u:AnyRef=a; val w:AnyRef=b; "); };
+        expectRejectParity("R14 indirect relay", "zz", captureBoth(callback(iV1, false)), captureBoth(callback(iV2, true)), captureBoth(callback(iRec, false)), "unproven", 2, 5);
+        checkDirectAndThreeStep("R14 extra", iV1, iV2, replaceAll(iV2, "c.v=b;", "val f={ c.v=a; 0 }; f();"), "", iRec);
 
         // 正例：冷装 v3 后只改无关函数（Worker.run 未改），应放行
         {

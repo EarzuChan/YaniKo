@@ -188,6 +188,7 @@ protected:
         out->isExported = src.isExported;
         out->isImported = src.isImported;
         out->hasUnprovenBodyRelation = src.hasUnprovenBodyRelation;
+        out->bodyRequirementHash = src.bodyRequirementHash;
         out->ownerNamespace = src.ownerNamespace;
         out->exportSymbolKey = src.exportSymbolKey;
         out->importModule = src.importModule;
@@ -785,8 +786,9 @@ private:
         ctx.hostUnprovenBody = (m_activeHostFn != nullptr) ? &m_activeHostFn->hasUnprovenBodyRelation : nullptr;
         static const HirInlineOrigin NO_ORIGIN;
         ctx.keyOrigin = callExpr.inlineOrigin ? callExpr.inlineOrigin.get() : &NO_ORIGIN;
-        // 被调 inline 函数体内含未证类型关系且本次展开处于开放/未证类型实参环境下时，将该风险传播给当前宿主执行体
-        if (callee.hasUnprovenBodyRelation && m_activeHostFn != nullptr && inlineOriginHasOpenTypeArg(callExpr.inlineOrigin.get())) {
+        // 同模块多层展开沿用宿主收敛后的传递证明，开放实参本身不代表仍有未证条件
+        const bool proven = m_activeHostFn && m_activeHostFn->bodyRequirementsProven && !callee.isImported && callee.bodyRequirementHash != 0 && callee.bodyRequirementHash != UINT64_MAX;
+        if (callee.hasUnprovenBodyRelation && !proven && m_activeHostFn != nullptr && inlineOriginHasOpenTypeArg(callExpr.inlineOrigin.get())) {
             m_activeHostFn->hasUnprovenBodyRelation = true;
         }
 

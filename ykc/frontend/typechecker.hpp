@@ -827,6 +827,15 @@ private:
         std::string label;
     };
 
+    using BodyRelation = std::pair<SymTypeId, SymTypeId>;
+    struct BodyProof {
+        std::vector<SymTypeParamScope> scope;
+        std::vector<BodyRelation> local;
+    };
+    std::vector<BodyProof> m_bodyProofs;
+    void finishBodyProof(HirFunction& fn);
+    void propagateBodyProofs(HirModule& mod);
+
     struct FuncCheckState {
         SmartCastEnv smartCasts;
         uint32_t syntheticLocalNextId = 1000000u;
@@ -840,7 +849,7 @@ private:
         // 函数体内出现过是否生效随实例变化的收窄，此后具体类型即使不含形参也可能只属于部分实例
         bool hasInstanceNarrowing = false;
         // 当前函数/闭包/局部函数/构造器/访问器体内是否存在仅在具体实例下巧合成立、声明级无法证明的类型关系
-        bool currentBodyUnproven = false;
+        std::vector<BodyRelation> bodyRelations;
         TypeId currentStructType = INVALID_TYPE_ID;
         bool inClass = false;
         bool inStructMutating = false;

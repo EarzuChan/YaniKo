@@ -7329,6 +7329,11 @@ LirModule Lowering::lower(const HirModule& hir) {
                 }
                 if (hfn->hasUnprovenBodyRelation) {
                     fn.migUnprovenBody = true;
+                    if (hfn->bodyRequirementHash == UINT64_MAX) {
+                        fn.migSelfBodyHash = 0;
+                    } else if (fn.migSelfBodyHash && hfn->bodyRequirementHash) {
+                        fn.migSelfBodyHash = migFnvU64(hfn->bodyRequirementHash, fn.migSelfBodyHash);
+                    }
                 }
             }
 

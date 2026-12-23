@@ -46,8 +46,8 @@ namespace {
 namespace fs = std::filesystem;
 
 static_assert(YK_RUNTIME_ABI_VERSION == 28u, "R13 keeps YK_RUNTIME_ABI_VERSION == 28 (AOT layout unchanged)");
-static_assert(YK_BYTECODE_MAJOR_VERSION == 10u, "R13 unproven shared generic body update gate requires bytecode major version 10");
-static_assert(YK_YKB_FORMAT_MAJOR == 10u && YK_YKB_FORMAT_MINOR == 0u, "R13 unproven shared generic body update gate requires .ykb format 10.0");
+static_assert(YK_BYTECODE_MAJOR_VERSION == 11u, "R14 transitive shared generic body update gate requires bytecode major version 11");
+static_assert(YK_YKB_FORMAT_MAJOR == 11u && YK_YKB_FORMAT_MINOR == 0u, "R14 transitive shared generic body update gate requires .ykb format 11.0");
 static_assert(sizeof(YkTypeWitness) == 24u, "YkTypeWitness must remain 24 bytes");
 
 YkStatus m6Call0(YkSpace* sp, const char* mod, const char* fn, const char* retSig, void* ret) {
@@ -993,8 +993,8 @@ YK_TEST(m6_2a_legacy_version_and_std_internal_native_rejection) {
         const uint8_t* ptr = yk_compile_output_bytes(res.get(), &sz);
         std::vector<uint8_t> legacyYkb(ptr, ptr + sz);
         YK_ASSERT_TRUE(legacyYkb.size() > 8u);
-        // 校验当前产物头版本号为 10.0（共享泛型体关系未证门控），再篡改为旧 0.17
-        YK_ASSERT_EQ(legacyYkb[4], 10u);
+        // 校验当前产物头版本号为 11.0（共享泛型体关系未证门控），再篡改为旧 0.17
+        YK_ASSERT_EQ(legacyYkb[4], 11u);
         YK_ASSERT_EQ(legacyYkb[5], 0u);
         YK_ASSERT_EQ(legacyYkb[6], 0u);
         YK_ASSERT_EQ(legacyYkb[7], 0u);
@@ -2318,7 +2318,7 @@ public fun main(): Int {
                      (bytes.size() >= 4u && bytes[0] == 0x0Du && bytes[1] == 0x00u && bytes[2] == 0x07u && bytes[3] == 0x21u) ? YK_ERR_BAD_BYTECODE : YK_ERR_BAD_MODULE);
     };
 
-    // 1. 版本号规则（B8-11 / .ykb 9.0）：错误魔数、历史主版本（0.17、1.3、1.4、2.0、2.1、3.0、4.0、5.0、6.0、7.0、8.0）、未来主版本（10.0）及高于当前 9.0 的次版本（9.99）均必须在头部即刻拒绝并提示重编
+    // 1. 版本号规则（B8-11）：错误魔数、历史主版本、未来主版本及更高次版本均在头部拒绝并提示重编
     {
         auto badMagic = richYkb;
         badMagic[0] = 0xAAu;
@@ -2408,19 +2408,19 @@ public fun main(): Int {
         ver90[7] = 0u;
         expectBadBytecode(ver90, "9.0");
 
-        auto ver110 = richYkb;
-        ver110[4] = 11u;
-        ver110[5] = 0u;
-        ver110[6] = 0u;
-        ver110[7] = 0u;
-        expectBadBytecode(ver110, "11.0");
+        auto ver120 = richYkb;
+        ver120[4] = 12u;
+        ver120[5] = 0u;
+        ver120[6] = 0u;
+        ver120[7] = 0u;
+        expectBadBytecode(ver120, "12.0");
 
-        auto ver1099 = richYkb;
-        ver1099[4] = 10u;
-        ver1099[5] = 0u;
-        ver1099[6] = 99u;
-        ver1099[7] = 0u;
-        expectBadBytecode(ver1099, "10.99");
+        auto ver1199 = richYkb;
+        ver1199[4] = 11u;
+        ver1199[5] = 0u;
+        ver1199[6] = 99u;
+        ver1199[7] = 0u;
+        expectBadBytecode(ver1199, "11.99");
     }
 
     // 2. 任意每 16 字节边界以及头尾逐字节截断：零崩溃、零泄漏、全部返回 YK_ERR_BAD_BYTECODE
@@ -4356,7 +4356,7 @@ YK_TEST(m6_batch1_r12_legacy_ykb_v1_4_and_ykn_abi16_rejection) {
         YK_ASSERT_TRUE(mod == nullptr);
         std::string err(errBuf);
         YK_ASSERT_CONTAINS(err, "1.4");
-        YK_ASSERT_CONTAINS(err, "10.0");
+        YK_ASSERT_CONTAINS(err, "11.0");
         YK_ASSERT_CONTAINS(err, "rebuild");
     }
 
@@ -4371,7 +4371,7 @@ YK_TEST(m6_batch1_r12_legacy_ykb_v1_4_and_ykn_abi16_rejection) {
         YK_ASSERT_EQ(st, YK_ERR_BAD_BYTECODE);
         std::string err(yk_space_last_error(sp.get()));
         YK_ASSERT_CONTAINS(err, "1.4");
-        YK_ASSERT_CONTAINS(err, "10.0");
+        YK_ASSERT_CONTAINS(err, "11.0");
         YK_ASSERT_CONTAINS(err, "rebuild");
         int32_t dummy = 0;
         YK_ASSERT_EQ(yk_space_call(sp.get(), "legacypkg", "answer", &i32VoidSig, nullptr, &dummy), YK_ERR_NOT_FOUND);
@@ -4396,7 +4396,7 @@ YK_TEST(m6_batch1_r12_legacy_ykb_v1_4_and_ykn_abi16_rejection) {
             size_t sz = 0;
             const uint8_t* ptr = yk_compile_output_bytes(res.get(), &sz);
             YK_ASSERT_TRUE(ptr != nullptr && sz > 8u);
-            YK_ASSERT_EQ(ptr[4], 10u);
+            YK_ASSERT_EQ(ptr[4], 11u);
             YK_ASSERT_EQ(ptr[6], 0u);
             return std::vector<uint8_t>(ptr, ptr + sz);
         };
@@ -4427,7 +4427,7 @@ YK_TEST(m6_batch1_r12_legacy_ykb_v1_4_and_ykn_abi16_rejection) {
         YK_ASSERT_EQ(yk_space_hot_replace_module(sp.get(), legacyYkbBytes.data(), legacyYkbBytes.size()), YK_ERR_BAD_BYTECODE);
         std::string err(yk_space_last_error(sp.get()));
         YK_ASSERT_CONTAINS(err, "1.4");
-        YK_ASSERT_CONTAINS(err, "10.0");
+        YK_ASSERT_CONTAINS(err, "11.0");
         YK_ASSERT_CONTAINS(err, "rebuild");
 
         // 被拒绝的旧版热替换绝不污染已加载的 .ykb 2.0 实例
@@ -5275,7 +5275,7 @@ YK_TEST(m6_r13_unproven_body_flag_and_compat_plan) {
         YK_ASSERT_TRUE(res != nullptr && yk_compile_succeeded(res.get()) == 1);
         size_t sz = 0;
         const uint8_t* ptr = yk_compile_output_bytes(res.get(), &sz);
-        YK_ASSERT_TRUE(ptr != nullptr && sz > 8u && ptr[4] == 10u && ptr[6] == 0u);
+        YK_ASSERT_TRUE(ptr != nullptr && sz > 8u && ptr[4] == 11u && ptr[6] == 0u);
         char err[256] = {};
         YkVmModule* mod = ykvm_load_module(ptr, sz, err, sizeof(err));
         YK_ASSERT_TRUE(mod != nullptr);
@@ -5338,4 +5338,29 @@ YK_TEST(m6_r13_unproven_body_flag_and_compat_plan) {
     YK_ASSERT_TRUE(hasUnprovenFlag(*i3, ".run"));
     YK_ASSERT_CONTAINS(checkPlan(i1, i3), "unproven shared generic body update");
     YK_ASSERT_EQ(checkPlan(i3, i3u), "compatible");
+
+    // 不依赖首个实例、声明次序与形参名字。最后一条边可回到入口，要求仍须沿整个环反传
+    auto forwarded = [&](int depth, bool cycle, bool safe, bool reverse) {
+        std::string helpers;
+        for (int i = 0; i < depth; ++i) {
+            std::string body = i + 1 == depth ? "t.v=x" : "hop" + std::to_string(i + 1) + "(t,x,n)";
+            if (cycle && i + 1 == depth)
+                body += "; if(n>0) { hop0(t,x,n-1) }";
+            const auto decl = "fun <Y:AnyRef,X:AnyRef> hop" + std::to_string(i) + "(t:Cell<Y>,x:X,n:Int):Unit { " + body + " }\n";
+            helpers = reverse ? decl + helpers : helpers + decl;
+        }
+        std::string src = ifaceV3;
+        src.replace(src.find("c.v = a"), 7, safe ? "hop0(c,b,1)" : "hop0(c,a,1)");
+        return load(src + helpers);
+    };
+    for (bool reverse : {false, true}) {
+        auto good = forwarded(3, true, true, reverse);
+        auto bad = forwarded(3, true, false, reverse);
+        YK_ASSERT_TRUE(hasUnprovenFlag(*good, "hop0"));
+        YK_ASSERT_TRUE(!hasUnprovenFlag(*good, ".run"));
+        YK_ASSERT_TRUE(hasUnprovenFlag(*bad, ".run"));
+        YK_ASSERT_CONTAINS(checkPlan(good, bad), "unproven");
+    }
+    auto deep = forwarded(32, false, false, false);
+    YK_ASSERT_TRUE(hasUnprovenFlag(*deep, ".run"));
 }

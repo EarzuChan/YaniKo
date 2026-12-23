@@ -2160,8 +2160,11 @@ SymTypeId TypeChecker::resolveCallReturnSymType(const SymCallSite& site, HirExpr
         return m_symTypes.instDependent();
     }
     std::vector<SymTypeId> typeArgs;
-    if (m_symTypes.dependsOnTypeParam(rawReturnSym) || (call.symbolId < m_funcSigs.size() && m_funcSigs[call.symbolId].isInline)) {
+    if (hasErasedSymParamInScope() || m_symTypes.dependsOnTypeParam(rawReturnSym) || (call.symbolId < m_funcSigs.size() && m_funcSigs[call.symbolId].isInline)) {
         typeArgs = inferSymTypeArgs(site, argSyms, false);
+        if (hasErasedSymParamInScope()) {
+            call.bodySubst = std::make_shared<SymTypeSubst>(symDeclOf(site.decl), typeArgs);
+        }
         recordInlineOrigin(call, site.recvSym, typeArgs);
     }
     if (m_symTypes.containsInstDependent(rawReturnSym)) {
@@ -2898,7 +2901,7 @@ bool TypeChecker::hasErasedSymParamInScope() const {
 }
 
 void TypeChecker::markCurrentBodyUnproven() {
-    m_state.currentBodyUnproven = true;
+    m_state.bodyRelations.emplace_back(m_symTypes.unknown(), m_symTypes.unknown());
 }
 
 bool TypeChecker::isSymProvablyNullable(SymTypeId sym) const {
@@ -3319,7 +3322,7 @@ void TypeChecker::checkSymAssignRelation(SymTypeId actualSym, SymTypeId expected
         actualSym = independentConcreteSym(actualType);
     }
     if (!isSymSubtype(actualSym, expectedSym)) {
-        markCurrentBodyUnproven();
+        m_state.bodyRelations.emplace_back(actualSym, expectedSym);
     }
 }
 

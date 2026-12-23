@@ -7485,7 +7485,7 @@ void TypeChecker::checkInterfaceDefaults(HirModule& mod) {
                 mod.functions[funcId].body = std::move(bodyHir);
             }
             mod.functions[funcId].localCount = m_state.nextLocalId;
-            mod.functions[funcId].hasUnprovenBodyRelation = m_state.currentBodyUnproven;
+            finishBodyProof(mod.functions[funcId]);
             m_state.enclosingThisStack.pop_back();
             popScope();
             m_currentFile = savedFile;
@@ -7545,7 +7545,7 @@ void TypeChecker::checkInterfaceDefaults(HirModule& mod) {
                         mod.functions[gFuncId].body = std::move(bodyHir);
                     }
                     mod.functions[gFuncId].localCount = m_state.nextLocalId;
-                    mod.functions[gFuncId].hasUnprovenBodyRelation = m_state.currentBodyUnproven;
+                    finishBodyProof(mod.functions[gFuncId]);
                     m_state.enclosingThisStack.pop_back();
                     popScope();
                     m_currentFile = savedFile;
@@ -7597,7 +7597,7 @@ void TypeChecker::checkInterfaceDefaults(HirModule& mod) {
                         mod.functions[sFuncId].body = std::move(bodyHir);
                     }
                     mod.functions[sFuncId].localCount = m_state.nextLocalId;
-                    mod.functions[sFuncId].hasUnprovenBodyRelation = m_state.currentBodyUnproven;
+                    finishBodyProof(mod.functions[sFuncId]);
                     m_state.enclosingThisStack.pop_back();
                     popScope();
                     m_currentFile = savedFile;
@@ -7691,7 +7691,7 @@ void TypeChecker::checkExtensionPropBodies(HirModule& mod) {
             }
 
             mod.functions[funcId].localCount = m_state.nextLocalId;
-            mod.functions[funcId].hasUnprovenBodyRelation = m_state.currentBodyUnproven;
+            finishBodyProof(mod.functions[funcId]);
             m_state.enclosingThisStack.pop_back();
             if (isMember) {
                 m_state.enclosingThisStack.pop_back();
@@ -8766,7 +8766,7 @@ void TypeChecker::checkPropertyAccessors(StructMeta& meta, HirModule& mod) {
             patchCaptureDeclCounts(mod.functions[gFuncId].body.get(), m_state.allDeclCounts);
             patchLocalTypeCaptureDeclCounts(m_state.createdLocalTypes, m_state.allDeclCounts);
             mod.functions[gFuncId].localCount = m_state.nextLocalId;
-            mod.functions[gFuncId].hasUnprovenBodyRelation = m_state.currentBodyUnproven;
+            finishBodyProof(mod.functions[gFuncId]);
 
             m_state.enclosingThisStack.pop_back();
             popScope();
@@ -8867,7 +8867,7 @@ void TypeChecker::checkPropertyAccessors(StructMeta& meta, HirModule& mod) {
             patchCaptureDeclCounts(mod.functions[pm.setterFuncId].body.get(), m_state.allDeclCounts);
             patchLocalTypeCaptureDeclCounts(m_state.createdLocalTypes, m_state.allDeclCounts);
             mod.functions[pm.setterFuncId].localCount = m_state.nextLocalId;
-            mod.functions[pm.setterFuncId].hasUnprovenBodyRelation = m_state.currentBodyUnproven;
+            finishBodyProof(mod.functions[pm.setterFuncId]);
 
             m_state.enclosingThisStack.pop_back();
             popScope();
@@ -10235,7 +10235,7 @@ void TypeChecker::checkTypePrimaryCtor(StructMeta& meta, HirModule& mod) {
     patchCaptureDeclCounts(mod.functions[funcId].body.get(), m_state.allDeclCounts);
     patchLocalTypeCaptureDeclCounts(m_state.createdLocalTypes, m_state.allDeclCounts);
     mod.functions[funcId].localCount = m_state.nextLocalId;
-    mod.functions[funcId].hasUnprovenBodyRelation = m_state.currentBodyUnproven;
+    finishBodyProof(mod.functions[funcId]);
 
     m_state.enclosingThisStack.pop_back();
     popScope();
@@ -10503,7 +10503,7 @@ void TypeChecker::checkTypeSecondaryCtor(StructMeta& meta, size_t secIdx, uint32
     patchCaptureDeclCounts(mod.functions[funcId].body.get(), m_state.allDeclCounts);
     patchLocalTypeCaptureDeclCounts(m_state.createdLocalTypes, m_state.allDeclCounts);
     mod.functions[funcId].localCount = m_state.nextLocalId;
-    mod.functions[funcId].hasUnprovenBodyRelation = m_state.currentBodyUnproven;
+    finishBodyProof(mod.functions[funcId]);
 
     m_state.enclosingThisStack.pop_back();
     popScope();
@@ -10702,7 +10702,7 @@ void TypeChecker::checkSingletonInit(StructMeta& meta, HirModule& mod) {
     patchCaptureDeclCounts(mod.functions[funcId].body.get(), m_state.allDeclCounts);
     patchLocalTypeCaptureDeclCounts(m_state.createdLocalTypes, m_state.allDeclCounts);
     mod.functions[funcId].localCount = m_state.nextLocalId;
-    mod.functions[funcId].hasUnprovenBodyRelation = m_state.currentBodyUnproven;
+    finishBodyProof(mod.functions[funcId]);
 
     m_state.enclosingThisStack.pop_back();
     popScope();
@@ -11102,7 +11102,7 @@ void TypeChecker::checkFunction(uint32_t funcId, HirModule& mod) {
     }
 
     mod.functions[funcId].localCount = m_state.nextLocalId;
-    mod.functions[funcId].hasUnprovenBodyRelation = m_state.currentBodyUnproven;
+    finishBodyProof(mod.functions[funcId]);
     if (m_symTypeActive) {
         fillFuncLogicalKeysFromSym(mod.functions[funcId], m_funcSigs[funcId].paramSymTypes, m_funcSigs[funcId].returnSymType, false);
     }

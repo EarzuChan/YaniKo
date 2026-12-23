@@ -5,6 +5,7 @@
 #include <chrono>
 #include <algorithm>
 #include <map>
+#include <set>
 
 namespace yk {
 void TypeChecker::prepareTemplates(HirModule& mod) {
@@ -579,6 +580,220 @@ void TypeChecker::recordExpansionContracts(HirModule& mod) {
     }
 }
 
+void TypeChecker::finishBodyProof(HirFunction& fn) {
+    fn.hasUnprovenBodyRelation = !m_state.bodyRelations.empty();
+    if (hasErasedSymParamInScope() || fn.hasUnprovenBodyRelation) {
+        fn.bodyProofId = static_cast<uint32_t>(m_bodyProofs.size());
+        m_bodyProofs.push_back({m_symTypeParamStack, std::move(m_state.bodyRelations)});
+    }
+    m_state.bodyRelations.clear();
+}
+
+// 只在正式 HIR 上建反向边。函数编号与逻辑声明身份分开，闭包和局部函数有独立的执行入口
+void TypeChecker::propagateBodyProofs(HirModule& mod) {
+    if (m_bodyProofs.empty())
+        return;
+    struct Edge {
+        HirFunction* caller;
+        const HirExpr* call;
+    };
+    struct Node {
+        std::vector<Edge> users;
+        std::vector<const HirExpr*> bindings;
+        std::set<BodyRelation> requirements;
+        bool overflow = false;
+    };
+    std::unordered_map<HirFunction*, Node> graph;
+    std::vector<std::pair<HirFunction*, BodyRelation>> pending;
+    const BodyRelation opaque{m_symTypes.unknown(), m_symTypes.unknown()};
+    auto add = [&](HirFunction* fn, BodyRelation r) {
+        auto& node = graph[fn];
+        if (node.overflow || !node.requirements.insert(r).second)
+            return;
+        // 循环可不断包装类型。限制每个入口的不同条件数，溢出沿反向边传播，禁止复用
+        size_t remaining = 256;
+        auto fits = [&](auto& self, SymTypeId id) -> bool {
+            if (!m_symTypes.isValid(id))
+                return true;
+            if (remaining == 0)
+                return false;
+            --remaining;
+            const auto& type = m_symTypes.get(id);
+            if (!self(self, type.elem) || !self(self, type.ret))
+                return false;
+            for (auto arg : type.args)
+                if (!self(self, arg))
+                    return false;
+            return true;
+        };
+        if (node.requirements.size() > 64 || !fits(fits, r.first) || !fits(fits, r.second))
+            node.overflow = true;
+        pending.emplace_back(fn, r);
+    };
+    // 构造时还要兑现此后仅由接收者决定的入口前提，覆盖经接口逃逸后才调用的方法
+    std::unordered_map<TypeId, std::vector<HirFunction*>> members;
+    for (auto& fn : mod.functions) {
+        if (fn.bodyProofId < m_bodyProofs.size() && !fn.isCtor && m_types.isValid(fn.ownerStructType) && fn.canonicalArguments.empty())
+            members[m_types.canonicalOf(fn.ownerStructType)].push_back(&fn);
+    }
+    std::unordered_map<uint32_t, HirFunction*> locals;
+    std::vector<std::pair<HirFunction*, uint32_t>> localCalls;
+    auto scan = [&](auto& self, auto& n, HirFunction* host) -> void {
+        using T = std::decay_t<decltype(n)>;
+        if constexpr (std::is_same_v<T, HirFunction>) {
+            if (host)
+                graph[&n].users.push_back({host, nullptr});
+            if (n.bodyProofId < m_bodyProofs.size()) {
+                for (auto r : m_bodyProofs[n.bodyProofId].local)
+                    add(&n, r);
+            } else if (!host) {
+                return;
+            }
+            host = &n;
+        } else if constexpr (std::is_same_v<T, HirStmt>) {
+            if (n.localFunc)
+                locals.emplace(n.localFunc->id, n.localFunc.get());
+        } else if constexpr (std::is_same_v<T, HirExpr>) {
+            using K = HirExpr::Kind;
+            if (host && n.kind == K::LocalFuncCall)
+                localCalls.emplace_back(host, n.symbolId);
+            if (host && (n.kind == K::DataCopyCall || n.kind == K::Call || n.kind == K::MethodCall || n.kind == K::StructConstruct || (n.kind == K::PropGetCall && !n.isVirtualProp)) && n.symbolId < mod.functions.size()) {
+                auto& target = mod.functions[n.symbolId];
+                graph[&target].users.push_back({host, &n});
+                if (n.genericCall || target.isCtor || n.object)
+                    graph[host].bindings.push_back(&n);
+                if (target.isCtor && m_types.isValid(target.ownerStructType)) {
+                    auto it = members.find(m_types.canonicalOf(target.ownerStructType));
+                    if (it != members.end())
+                        for (auto* member : it->second)
+                            graph[member].users.push_back({host, &n});
+                }
+                if (target.isImported && (n.genericCall || target.isCtor))
+                    add(host, opaque);
+            }
+            // 接口槽与闭包调用沿用已绑定接收者或捕获的契约，不在调用时重新指定所属类型形参
+            if (host && n.kind == K::VirtualCall && n.genericCall && !n.genericCall->arguments.empty()) {
+                graph[host].overflow = true;
+                pending.emplace_back(host, opaque);
+            }
+        } else if constexpr (std::is_same_v<T, HirLValue>) {
+            auto link = [&](uint32_t id) {
+                if (host && id < mod.functions.size())
+                    graph[&mod.functions[id]].users.push_back({host, nullptr});
+            };
+            link(n.delegateGetFuncId);
+            link(n.delegateSetFuncId);
+            for (auto& step : n.steps) {
+                link(step.getterFuncId);
+                link(step.setterFuncId);
+            }
+        }
+        hirChildren(n, [&](auto& child) {
+            if constexpr (requires { child.get(); }) {
+                if (child)
+                    self(self, *child, host);
+            } else
+                self(self, child, host);
+        });
+    };
+    for (auto& fn : mod.functions)
+        scan(scan, fn, nullptr);
+    for (auto& global : mod.globals)
+        scan(scan, global, nullptr);
+    // 局部声明按检查器分配的身份关联，先收齐再连接，允许递归
+    for (auto [caller, id] : localCalls) {
+        auto target = locals.find(id);
+        if (target != locals.end())
+            graph[target->second].users.push_back({caller, nullptr});
+        else
+            add(caller, opaque);
+    }
+    for (size_t i = 0; i < pending.size(); ++i) {
+        auto [target, rel] = pending[i];
+        for (auto [caller, call] : graph.at(target).users) {
+            if (graph.at(target).overflow) {
+                if (!graph[caller].overflow) {
+                    graph[caller].overflow = true;
+                    pending.emplace_back(caller, opaque);
+                }
+                continue;
+            }
+            if (caller->bodyProofId >= m_bodyProofs.size() || !call) {
+                add(caller, rel);
+                continue;
+            }
+            SymEnvironment env(*this, m_bodyProofs[caller->bodyProofId].scope, true);
+            auto mapType = [&](SymTypeId sym) {
+                const auto receiver = call->object ? symTypeOf(*call->object) : mod.functions[call->symbolId].isCtor ? call->symType : INVALID_SYM_TYPE_ID;
+                auto subst = makeOwnerSubst(sym, receiver, target->ownerStructType);
+                if (call->symbolId < m_funcSigs.size() && !mod.functions[call->symbolId].isCtor) {
+                    auto decl = symDeclOf(m_funcSigs[call->symbolId].astDecl);
+                    auto args = call->bodySubst ? call->bodySubst->find(decl) : nullptr;
+                    subst.bind(decl, args ? *args : std::vector<SymTypeId>{});
+                }
+                return confineSymType(m_symTypes.substitute(sym, subst));
+            };
+            auto a = mapType(rel.first), b = mapType(rel.second);
+            if (m_symTypes.containsUnproven(a) || m_symTypes.containsUnproven(b))
+                add(caller, opaque);
+            else if (!isSymSubtype(a, b))
+                add(caller, {a, b});
+        }
+    }
+    for (auto& [fn, node] : graph) {
+        if (node.requirements.empty() && !node.overflow) {
+            fn->bodyRequirementsProven = fn->bodyProofId < m_bodyProofs.size();
+            continue;
+        }
+        fn->hasUnprovenBodyRelation = true;
+        if (node.overflow) {
+            fn->bodyRequirementHash = UINT64_MAX;
+            continue;
+        }
+        // 驻留编号只在本次编译有效，跨版本按声明位置编码并排序
+        SymEnvironment env(*this, fn->bodyProofId < m_bodyProofs.size() ? m_bodyProofs[fn->bodyProofId].scope : std::vector<SymTypeParamScope>{}, true);
+        std::set<std::string> keys;
+        for (auto [a, b] : node.requirements)
+            keys.insert(formatSymType(a, true) + "->" + formatSymType(b, true));
+        std::string key;
+        for (auto& k : keys)
+            key += std::to_string(k.size()) + ":" + k;
+        // 未证执行体还须绑定每条调用的逻辑输入，物理指令相同不能代替实参相同
+        bool complete = true;
+        auto appendInput = [&](SymTypeId sym) {
+            sym = confineSymType(sym);
+            if (m_symTypes.containsUnproven(sym)) {
+                complete = false;
+                return;
+            }
+            auto input = formatSymType(sym, true);
+            key += std::to_string(input.size()) + ":" + input;
+        };
+        for (const auto* call : node.bindings) {
+            const auto& target = mod.functions[call->symbolId];
+            key += "|";
+            if (m_types.isValid(target.ownerStructType) && !m_types.get(target.ownerStructType).genericBaseName.empty()) {
+                if (target.isCtor)
+                    appendInput(call->symType);
+                else if (call->object)
+                    appendInput(symTypeOf(*call->object));
+                else
+                    complete = false;
+            }
+            if (call->genericCall && !call->genericCall->arguments.empty()) {
+                const auto decl = symDeclOf(m_funcSigs[call->symbolId].astDecl);
+                const auto* args = call->bodySubst ? call->bodySubst->find(decl) : nullptr;
+                if (!args || args->size() != call->genericCall->arguments.size())
+                    complete = false;
+                else
+                    for (auto arg : *args)
+                        appendInput(arg);
+            }
+        }
+        fn->bodyRequirementHash = complete ? TypeTable::computeTypeHash(key) : UINT64_MAX;
+    }
+}
+
 void TypeChecker::finishHir(HirModule& mod, HirTimings* timings) {
     for (auto& t : mod.templates) {
         if (t.published && !t.dependency)
@@ -589,6 +804,7 @@ void TypeChecker::finishHir(HirModule& mod, HirTimings* timings) {
             }
     }
     resolveInstanceOwners(mod);
+    propagateBodyProofs(mod);
     recordExpansionContracts(mod);
     auto stage = [&](double HirTimings::* field, auto run) {
         if (m_diag.hasErrors())

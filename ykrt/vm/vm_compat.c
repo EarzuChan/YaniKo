@@ -888,6 +888,14 @@ static YkVmCompatStatus judge_funcs(const YkVmModule* old_mod, const YkVmModule*
             st = YK_VM_COMPAT_INCOMPATIBLE;
         }
     }
+    /* 新入口没有可沿用的旧前提，即便由既有闭包或接口间接进入也须独立成立 */
+    for (uint32_t i = 0u; i < nc && st == YK_VM_COMPAT_OK; ++i) {
+        const YkVmFunction* fn = &new_mod->funcs[i];
+        if (!new_matched[i] && (fn->mig_flags & (YK_YKB_FFLAG_IS_IMPORTED | YK_YKB_FFLAG_IS_PRELUDE)) == 0u && (fn->mig_flags & YK_YKB_FFLAG_UNPROVEN_BODY) != 0u) {
+            set_reason(reason, reason_cap, "unproven shared generic body update on", func_name_or(fn), new_mod->name);
+            st = YK_VM_COMPAT_INCOMPATIBLE;
+        }
+    }
 done:
     free(old_matched);
     free(new_matched);

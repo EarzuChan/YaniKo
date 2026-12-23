@@ -2211,9 +2211,8 @@ std::unique_ptr<HirStmt> TypeChecker::checkLocalFuncStmt(const AstFuncDecl& decl
     bool savedInGlobalInit = m_state.inGlobalInit;
     SmartCastEnv savedSmartCasts = std::move(m_state.smartCasts);
     uint32_t savedDeclToken = m_state.declScopeToken;
-    const bool savedBodyUnproven = m_state.currentBodyUnproven;
+    auto savedRelations = std::exchange(m_state.bodyRelations, {});
     m_state.declScopeToken = m_state.nextDeclScopeToken++;
-    m_state.currentBodyUnproven = false;
 
     m_state.loops.clear();
     m_state.deferDepth = 0;
@@ -2285,8 +2284,8 @@ std::unique_ptr<HirStmt> TypeChecker::checkLocalFuncStmt(const AstFuncDecl& decl
     m_state.inGlobalInit = savedInGlobalInit;
     m_state.smartCasts = std::move(savedSmartCasts);
     m_state.declScopeToken = savedDeclToken;
-    hirFn->hasUnprovenBodyRelation = m_state.currentBodyUnproven;
-    m_state.currentBodyUnproven = savedBodyUnproven;
+    finishBodyProof(*hirFn);
+    m_state.bodyRelations = std::move(savedRelations);
 
     if (m_symTypeActive) {
         fillFuncLogicalKeysFromSym(*hirFn, lfPtr->paramSymTypes, lfPtr->returnSymType, false);
@@ -4698,11 +4697,10 @@ std::unique_ptr<HirExpr> TypeChecker::checkLambdaExpr(const AstExpr& expr, TypeI
     bool savedInGlobalInit = m_state.inGlobalInit;
     SmartCastEnv savedSmartCasts = std::move(m_state.smartCasts);
     uint32_t savedDeclToken = m_state.declScopeToken;
-    const bool savedBodyUnproven = m_state.currentBodyUnproven;
+    auto savedRelations = std::exchange(m_state.bodyRelations, {});
     if (!isInlineLambda) {
         m_state.declScopeToken = m_state.nextDeclScopeToken++;
     }
-    m_state.currentBodyUnproven = false;
 
     m_state.loops.clear();
     m_state.deferDepth = 0;
@@ -4911,8 +4909,8 @@ std::unique_ptr<HirExpr> TypeChecker::checkLambdaExpr(const AstExpr& expr, TypeI
     m_state.inGlobalInit = savedInGlobalInit;
     m_state.smartCasts = std::move(savedSmartCasts);
     m_state.declScopeToken = savedDeclToken;
-    fn->hasUnprovenBodyRelation = m_state.currentBodyUnproven;
-    m_state.currentBodyUnproven = savedBodyUnproven;
+    finishBodyProof(*fn);
+    m_state.bodyRelations = std::move(savedRelations);
 
     TypeId envClsId = INVALID_TYPE_ID;
     std::vector<std::unique_ptr<HirExpr>> capInits;

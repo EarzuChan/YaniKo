@@ -1,0 +1,12 @@
+namespace zz
+class Item(val id: Int)
+fun <X:AnyRef,Y:AnyRef> relay(x:X,t:Cell<Y>){ t.v=x }
+interface Job { fun run():Int }
+class Cell<T>(var v:T)
+class Worker<A:AnyRef,B:AnyRef>(val a:A,val b:B,val c:Cell<B>):Job {
+    override fun run():Int { relay<A,B>(a,c); return 0 }
+}
+val cell=Cell<Item>(Item(1))
+val held:Job=Worker<Item,Item>(Item(7),Item(1),cell)
+fun read():Item=cell.v
+public fun probe():Int { held.run(); val o:AnyRef=read(); return if(o is String) 99 else if(o is Item) 2 else 0 }
