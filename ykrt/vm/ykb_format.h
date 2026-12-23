@@ -16,7 +16,7 @@ extern "C" {
 #define YK_YKB_MAGIC_3 0x21u
 
 #define YK_YKB_FORMAT_MAJOR YK_BYTECODE_MAJOR_VERSION
-/* 8.0：泛型推断保留逻辑形参来源、when/表达式统一分支合并、区分 Unknown/InstDependent 并增加未证契约标志（Y01/Y02），7.0 及更早产物整体拒绝 */
+/* 9.0：逻辑契约中的形参按所属声明替换，不再写入脱离原声明的形参键（Z01）；8.0 的此类键与合法键逐字相同且不带未证标志，故 8.0 及更早产物整体拒绝 */
 #define YK_YKB_FORMAT_MINOR 0u
 
 /* 对象守卫种类：成员核验构造与来源状态，字段只核验构造状态 */

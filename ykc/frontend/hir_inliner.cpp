@@ -2,12 +2,46 @@
 #include "frontend/hir_inliner.hpp"
 
 #include <algorithm>
+#include <array>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
 namespace yk {
 namespace {
+
+// 把被调声明的形参键 #tp:O<i> / #tp:F<i>（可带 !、~、?、?~ 后缀）改写为调用点实参的键；内层声明的形参（带 @ 层级）与缺少来源的形参在调用方没有身份，按未证处理
+std::string rebaseLogicalKey(const std::string& key, const HirInlineOrigin& origin) {
+    static constexpr std::string_view PREFIX = "#tp:";
+    std::string out;
+    size_t pos = 0;
+    for (size_t hit = key.find(PREFIX); hit != std::string::npos; hit = key.find(PREFIX, pos)) {
+        out.append(key, pos, hit - pos);
+        const auto& args = key[hit + PREFIX.size()] == 'O' ? origin.ownerArgs : origin.funcArgs;
+        pos = hit + PREFIX.size() + 1u;
+        size_t index = 0;
+        for (; pos < key.size() && key[pos] >= '0' && key[pos] <= '9'; ++pos) {
+            index = index * 10u + static_cast<size_t>(key[pos] - '0');
+        }
+        const bool isInner = pos < key.size() && key[pos] == '@';
+        if (isInner) {
+            pos = key.find_first_not_of("0123456789", pos + 1u);
+            pos = pos == std::string::npos ? key.size() : pos;
+        }
+        if (isInner || index >= args.size()) {
+            out += "#unknown";
+            continue;
+        }
+        const std::string_view rest = std::string_view(key).substr(pos);
+        const auto& arg = args[index];
+        const std::array<std::pair<std::string_view, const std::string*>, 5> forms = {{{"!", &arg.nonNull}, {"~", &arg.nullChecked}, {"?~", &arg.nullableChecked}, {"?", &arg.nullable}, {"", &arg.raw}}};
+        const auto& form = *std::ranges::find_if(forms, [&](const auto& f) { return rest.starts_with(f.first); });
+        out += *form.second;
+        pos += form.first.size();
+    }
+    return out.append(key, pos, std::string::npos);
+}
 
 class HirCloner {
 protected:
@@ -21,6 +55,8 @@ protected:
         bool isInliningLambda = false;
         bool keepThisAsHostThis = false;
         const std::vector<std::unique_ptr<HirExpr>>* lambdaCaptureExprs = nullptr;
+        // 非空表示所克隆的内容出自被内联函数的声明环境；调用方传入的 Lambda 与实参已属于调用方，不得再次改写
+        const HirInlineOrigin* keyOrigin = nullptr;
         std::unordered_map<uint32_t, uint32_t> paramToLocal;
         std::unordered_map<uint32_t, uint32_t> localToLocal;
         std::unordered_map<uint32_t, uint32_t> loopToLoop;
@@ -160,6 +196,16 @@ protected:
         out->logicalParamKeys = src.logicalParamKeys;
         out->logicalReturnKey = src.logicalReturnKey;
         out->logicalClosureTypeSigKey = src.logicalClosureTypeSigKey;
+        if (outerCtx.keyOrigin != nullptr) {
+            auto rebase = [&](std::string& key) { key = rebaseLogicalKey(key, *outerCtx.keyOrigin); };
+            for (auto& cid : out->captureIdentities) {
+                rebase(cid.logicalSemanticTypeKey);
+                rebase(cid.logicalStorageTypeKey);
+            }
+            std::ranges::for_each(out->logicalParamKeys, rebase);
+            rebase(out->logicalReturnKey);
+            rebase(out->logicalClosureTypeSigKey);
+        }
         if (doRemap) {
             for (auto& cap : out->captures) {
                 if (cap.outerIsParam) {
@@ -183,6 +229,7 @@ protected:
             uint32_t dummyLoop = m_nextLoopId;
             uint32_t dummyInl = m_nextInlineBlockId;
             RemapCtx noop{dummyLocal, dummyLoop, dummyInl};
+            noop.keyOrigin = outerCtx.keyOrigin;
             out->body = cloneExprImpl(*src.body, noop, false);
             m_nextLoopId = dummyLoop;
             m_nextInlineBlockId = dummyInl;
@@ -457,6 +504,18 @@ protected:
             out->callArgs.push_back(std::move(nca));
         }
         out->genericCall = src.genericCall;
+        out->inlineOrigin = src.inlineOrigin;
+        if (src.inlineOrigin && ctx.keyOrigin != nullptr) {
+            auto rebased = std::make_shared<HirInlineOrigin>(*src.inlineOrigin);
+            for (auto* args : {&rebased->ownerArgs, &rebased->funcArgs}) {
+                for (auto& arg : *args) {
+                    for (std::string* form : {&arg.raw, &arg.nonNull, &arg.nullChecked, &arg.nullable, &arg.nullableChecked}) {
+                        *form = rebaseLogicalKey(*form, *ctx.keyOrigin);
+                    }
+                }
+            }
+            out->inlineOrigin = std::move(rebased);
+        }
         out->isMutatingCall = src.isMutatingCall;
         out->arrayIdxLocalId = (doRemap && src.kind == HirExpr::Kind::ArrayInitLambda) ? ctx.mapLocal(src.arrayIdxLocalId) : src.arrayIdxLocalId;
 
@@ -714,6 +773,8 @@ private:
 
         RemapCtx ctx{hostNextLocal, m_nextLoopId, m_nextInlineBlockId};
         ctx.targetInlineBlockId = blkId;
+        static const HirInlineOrigin NO_ORIGIN;
+        ctx.keyOrigin = callExpr.inlineOrigin ? callExpr.inlineOrigin.get() : &NO_ORIGIN;
 
         // 1. 绑定接收者（含 mutating inline 值类型原地别名或单次求值 + defer 写回）
         if (callExpr.isMutatingCall && !callee.params.empty()) {

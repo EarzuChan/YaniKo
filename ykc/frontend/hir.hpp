@@ -92,6 +92,7 @@ struct HirLValue {
     bool delegateSetIsMutating = false;
     std::unique_ptr<HirExpr> rootExpr;
     std::vector<HirLValueStep> steps;
+    SymTypeId symType = INVALID_SYM_TYPE_ID; // 所指位置的声明类型，仅在泛型声明内登记
 };
 
 struct HirCallArgInit {
@@ -178,6 +179,20 @@ struct HirGenericCall {
     std::vector<TypeId> arguments;
     std::vector<TypeId> parameters;
     std::vector<HirGenericArgBinding> argBindings;
+};
+
+// inline 调用点上，被调声明的形参在调用方环境中的逻辑键。展开后被调函数体内的闭包属于调用方，其键须据此改写，缺少来源的形参按未证处理
+struct HirInlineOrigin {
+    // 实参 X 在形参各种书写形式下的键
+    struct ArgKey {
+        std::string raw; // #tp:F<i>
+        std::string nonNull; // #tp:F<i>!
+        std::string nullChecked; // #tp:F<i>~
+        std::string nullable; // #tp:F<i>?
+        std::string nullableChecked; // #tp:F<i>?~
+    };
+    std::vector<ArgKey> ownerArgs;
+    std::vector<ArgKey> funcArgs;
 };
 
 struct HirExpr {
@@ -304,6 +319,7 @@ struct HirExpr {
     uint32_t enumVariantIndex = 0;
     int32_t checkEnumVariantOrdinal = -1;
     TypeId castTargetType = INVALID_TYPE_ID;
+    SymTypeId castTargetSym = INVALID_SYM_TYPE_ID;
     int32_t witnessTypeParamIndex = -1;
     bool witnessSiteNullable = false;
     std::unique_ptr<HirExpr> safeAction;
@@ -320,6 +336,7 @@ struct HirExpr {
 
     // 函数/构造/方法调用
     std::shared_ptr<const HirGenericCall> genericCall;
+    std::shared_ptr<const HirInlineOrigin> inlineOrigin;
     std::vector<HirCallArgInit> callArgs;
     bool isMutatingCall = false;
     HirLValue mutatingLValue;

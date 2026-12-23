@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <iterator>
 #include <unordered_set>
 
 namespace yk {
@@ -957,7 +958,9 @@ std::string TypeChecker::logicalTypeContractKey(TypeId tid, bool stripPriv) cons
     return m_types.logicalTypeKey(tid, stripPriv);
 }
 
-TypeChecker::TypeChecker(std::string moduleName, std::string sourceFile, DiagnosticEngine& diag) : m_moduleName(std::move(moduleName)), m_sourceFile(std::move(sourceFile)), m_currentFile(m_sourceFile), m_diag(diag) {}
+TypeChecker::TypeChecker(std::string moduleName, std::string sourceFile, DiagnosticEngine& diag) : m_moduleName(std::move(moduleName)), m_sourceFile(std::move(sourceFile)), m_currentFile(m_sourceFile), m_diag(diag) {
+    m_symTypes.setNullCheckRule([this](const SymTypeNode& node) { return isNullCheckOpaque(node.kind == SymTypeKind::Generic ? findCanonBySymDecl(node.declMangle) : node.concreteType); });
+}
 
 TypeChecker::~TypeChecker() = default;
 
@@ -974,6 +977,90 @@ SymTypeId TypeChecker::concreteSym(TypeId tid) {
         samToIface.emplace(sw.classType, it);
     }
     return m_symTypes.fromTypeId(m_types, tid, varBoxToVal.empty() ? nullptr : &varBoxToVal, samToIface.empty() ? nullptr : &samToIface);
+}
+
+TypeId TypeChecker::lookupTypeParamBinding(const std::string& name) const {
+    for (size_t si = m_typeParamStack.size(); si > 0u; --si) {
+        const auto& bindings = m_typeParamStack[si - 1u].bindings;
+        if (auto it = bindings.find(name); it != bindings.end()) {
+            return it->second;
+        }
+    }
+    return INVALID_TYPE_ID;
+}
+
+SymTypeId TypeChecker::expectedSymOf(TypeId expectedType) {
+    if (!m_symTypeActive || !m_types.isValid(expectedType)) {
+        return INVALID_SYM_TYPE_ID;
+    }
+    return m_symTypes.isValid(m_state.expectedSym) ? m_state.expectedSym : independentConcreteSym(expectedType);
+}
+
+SymTypeId TypeChecker::declaredElemSymType(const AstExpr& expr, TypeId expectedType) {
+    if (!m_symTypeActive) {
+        return INVALID_SYM_TYPE_ID;
+    }
+    if (!expr.callTypeArgs.empty()) {
+        const SymTypeId sym = resolveSymTypeName(expr.callTypeArgs[0], m_currentFile);
+        return m_symTypes.isValid(sym) ? sym : m_symTypes.unknown();
+    }
+    if (!m_types.isValid(expectedType)) {
+        return INVALID_SYM_TYPE_ID;
+    }
+    const TypeInfo& ti = m_types.get(m_types.unwrapNullable(expectedType));
+    if (ti.kind != TypeKind::InlineArray && !(ti.kind == TypeKind::Class && ti.isBuiltinArray)) {
+        return INVALID_SYM_TYPE_ID;
+    }
+    const SymTypeNode& node = m_symTypes.get(m_symTypes.unwrapNullable(expectedSymOf(expectedType)));
+    return node.kind == SymTypeKind::BuiltinArray || node.kind == SymTypeKind::InlineArray ? node.elem : m_symTypes.unknown();
+}
+
+bool TypeChecker::isExactValueType(TypeId type) const {
+    const TypeId core = m_types.unwrapNullable(type);
+    const TypeInfo& ti = m_types.get(core);
+    if (m_types.isReference(core) || m_types.canonicalOf(core) != core) {
+        return false;
+    }
+    if (ti.kind == TypeKind::InlineArray || ti.kind == TypeKind::Range) {
+        return isExactValueType(ti.elemType);
+    }
+    return std::ranges::all_of(ti.genericDisplayArgs, [&](TypeId arg) { return isExactValueType(arg); });
+}
+
+SymTypeId TypeChecker::independentConcreteSym(TypeId tid) {
+    const SymTypeId sym = concreteSym(tid);
+    if (!m_symTypeActive) {
+        return sym;
+    }
+    if (!m_symTypes.isValid(sym) || (m_state.hasInstanceNarrowing && !isExactValueType(tid))) {
+        return m_symTypes.unknown();
+    }
+    // 共享实例把形参绑定为 AnyRef 或其上界，具体类型相等不能说明来源，凡是出现形参绑定的类型都视为未证
+    // 其余引用类绑定（可空引用、含擦除实参的结构体、按实例特化的类）还能派生出成员与分量类型，同样取决于实参，无法逐一排除；完全特化的值类型则没有被擦除的部分
+    auto isOpaqueBinding = [&](const SymTypeParamScope& sc, const std::string& name, TypeId bound) {
+        if (bound == m_types.anyRefType() || isExactValueType(bound)) {
+            return true;
+        }
+        const auto ait = sc.declBoundAsts.find(name);
+        return m_types.get(bound).kind == TypeKind::Interface && ait != sc.declBoundAsts.end() && std::ranges::any_of(ait->second, [&](const AstTypeName* b) { return resolveSymTypeName(*b, sc.declFiles.at(name)) == concreteSym(bound); });
+    };
+    std::unordered_set<std::string> names;
+    for (const auto& sc : m_symTypeParamStack) {
+        if (sc.hidesOuterParams) {
+            return m_symTypes.unknown();
+        }
+        for (const auto& [name, paramSym] : sc.bindings) {
+            const TypeId boundType = names.insert(name).second ? lookupTypeParamBinding(name) : INVALID_TYPE_ID;
+            const SymTypeId bound = concreteSym(boundType);
+            if (m_symTypes.isValid(bound) && bound == paramSym) {
+                continue;
+            }
+            if (!m_symTypes.isValid(bound) || m_symTypes.mentions(sym, bound) || !isOpaqueBinding(sc, name, boundType)) {
+                return m_symTypes.unknown();
+            }
+        }
+    }
+    return sym;
 }
 
 SymTypeId TypeChecker::symTypeWithVarBoxOrSam(TypeId tid, SymTypeId valOrIfaceSym) {
@@ -1017,7 +1104,71 @@ SymTypeId TypeChecker::lookupSymTypeParam(const std::string& name, TypeId* outBo
 }
 
 std::string TypeChecker::formatSymType(SymTypeId id, bool forFuncSig) const {
-    return m_symTypes.format(id, forFuncSig, m_types);
+    return m_symTypes.format(id, forFuncSig, m_types, currentSymDeclScope());
+}
+
+SymDeclId TypeChecker::symDeclOf(const void* decl) const {
+    if (decl == nullptr) {
+        return INVALID_SYM_DECL_ID;
+    }
+    return m_symDeclIds.try_emplace(decl, static_cast<SymDeclId>(m_symDeclIds.size() + 1u)).first->second;
+}
+
+SymDeclId TypeChecker::symDeclOfType(TypeId tid) const {
+    if (!m_types.isValid(tid)) {
+        return INVALID_SYM_DECL_ID;
+    }
+    const TypeId canon = m_types.canonicalOf(tid);
+    if (auto sit = m_structs.find(canon); sit != m_structs.end()) {
+        if (sit->second.astDecl == nullptr) {
+            // 按需合成的 Boxed<T> 没有 AST 声明，以合成表自身作为统一身份
+            return m_types.get(canon).genericBaseName == "Boxed" ? symDeclOf(&m_autoBoxedClasses) : INVALID_SYM_DECL_ID;
+        }
+        return sit->second.astDecl->typeParams.empty() ? INVALID_SYM_DECL_ID : symDeclOf(sit->second.astDecl);
+    }
+    if (auto iit = m_interfaces.find(canon); iit != m_interfaces.end() && iit->second.astDecl != nullptr && !iit->second.astDecl->typeParams.empty()) {
+        return symDeclOf(iit->second.astDecl);
+    }
+    return INVALID_SYM_DECL_ID;
+}
+
+SymDeclScope TypeChecker::currentSymDeclScope() const {
+    SymDeclScope scope;
+    scope.reserve(m_symTypeParamStack.size());
+    for (const auto& sc : m_symTypeParamStack) {
+        if (sc.frame.decl != INVALID_SYM_DECL_ID) {
+            scope.push_back(sc.frame);
+        }
+    }
+    return scope;
+}
+
+std::string TypeChecker::symDeclMangleOf(TypeId tid) const {
+    const TypeInfo& ti = m_types.get(tid);
+    if (ti.kind == TypeKind::Class && ti.isBuiltinArray) {
+        return "std.Array";
+    }
+    if (ti.genericBaseName.empty()) {
+        return {};
+    }
+    return TypeTable::stripPrivateFileTag(!ti.genericDeclMangle.empty() ? ti.genericDeclMangle : (!ti.mangleName.empty() ? ti.mangleName.substr(0, ti.mangleName.find('$')) : ti.genericBaseName));
+}
+
+TypeId TypeChecker::findCanonBySymDecl(const std::string& declMangle) {
+    if (auto it = m_symDeclCanonCache.find(declMangle); it != m_symDeclCanonCache.end()) {
+        return it->second;
+    }
+    for (const auto* order : {&m_typeOrder, &m_ifaceOrder}) {
+        for (TypeId tid : *order) {
+            const TypeId c = m_types.canonicalOf(tid);
+            if (symDeclMangleOf(c) == declMangle) {
+                // 同一声明的各实例共享同一组声明级父接口，首个实例即可代表；注册表只追加，结果稳定
+                m_symDeclCanonCache.emplace(declMangle, c);
+                return c;
+            }
+        }
+    }
+    return INVALID_TYPE_ID;
 }
 
 SymTypeId TypeChecker::resolveSymTypeName(const AstTypeName& tn, const std::string& file) {
@@ -1037,11 +1188,16 @@ SymTypeId TypeChecker::resolveSymTypeNameImpl(const AstTypeName& tn, const std::
         }
         return m_symTypes.internNullable(base);
     };
+    // 别名目标只能引用别名自身的形参；使用处的同名形参不可见，否则既会错配来源，也会写坏按声明缓存的结果
+    auto resolveAliasTarget = [&](const TypeAliasInfo& alias, const std::unordered_map<std::string, SymTypeId>& bindings) {
+        SymEnvironment aliasEnv(*this, {}, m_symTypeActive);
+        return resolveSymTypeNameImpl(alias.decl->targetType, alias.sourceFile, bindings, activeAliases);
+    };
 
     if (!tn.precomputedLogicalSig.empty()) {
         TypeId preTid = resolveLogicalTypeSignature(tn.precomputedLogicalSig, file);
         if (m_types.isValid(preTid)) {
-            return wrapNull(concreteSym(preTid));
+            return wrapNull(independentConcreteSym(preTid));
         }
     }
 
@@ -1131,7 +1287,7 @@ SymTypeId TypeChecker::resolveSymTypeNameImpl(const AstTypeName& tn, const std::
                 }
                 innerAlias.emplace(tai->decl->typeParams[i].name, arg);
             }
-            SymTypeId res = ok ? resolveSymTypeNameImpl(tai->decl->targetType, tai->sourceFile, innerAlias, activeAliases) : INVALID_SYM_TYPE_ID;
+            SymTypeId res = ok ? resolveAliasTarget(*tai, innerAlias) : INVALID_SYM_TYPE_ID;
             activeAliases.erase(tai->decl);
             return wrapNull(res);
         }
@@ -1185,8 +1341,7 @@ SymTypeId TypeChecker::resolveSymTypeNameImpl(const AstTypeName& tn, const std::
         if (!activeAliases.insert(tai->decl).second) {
             return INVALID_SYM_TYPE_ID;
         }
-        std::unordered_map<std::string, SymTypeId> emptyInner;
-        SymTypeId res = resolveSymTypeNameImpl(tai->decl->targetType, tai->sourceFile, emptyInner, activeAliases);
+        SymTypeId res = resolveAliasTarget(*tai, {});
         activeAliases.erase(tai->decl);
         if (m_symTypes.isValid(res)) {
             m_symTypeAliasCache.emplace(tai->decl, res);
@@ -1230,11 +1385,9 @@ SymTypeId TypeChecker::commonBranchSymType(SymTypeId sa, SymTypeId sb, TypeId co
     if (m_symTypes.containsInstDependent(sa) || m_symTypes.containsInstDependent(sb)) {
         return m_symTypes.instDependent();
     }
-    // 同一形参的非空与可空分支（如 A 与 A?）可精确合并为 A?，避免丢失形参来源
-    SymTypeId ua = m_symTypes.unwrapNullable(sa);
-    SymTypeId ub = m_symTypes.unwrapNullable(sb);
-    if (ua == ub && (na.kind == SymTypeKind::Nullable || nb.kind == SymTypeKind::Nullable)) {
-        return m_symTypes.internNullable(ua);
+    // 同一形参的去空、原样与可空分支可精确合并为其中最宽的一个（A? 宽于 A，A 宽于去空的 A），避免丢失形参来源
+    if (m_symTypes.isSameCore(sa, sb)) {
+        return m_symTypes.wider(sa, sb);
     }
     if (m_symTypes.dependsOnTypeParam(sa) || m_symTypes.dependsOnTypeParam(sb)) {
         return m_symTypes.instDependent();
@@ -1334,6 +1487,9 @@ bool TypeChecker::canSymArgOverlapParam(SymTypeId argSym, TypeId expectedParamTy
         }
         return bUnwrap == expUnwrap || m_types.isSubtype(bUnwrap, expUnwrap) || m_types.isSubtype(expUnwrap, bUnwrap);
     }
+    case SymTypeKind::NonNull:
+    case SymTypeKind::NullChecked:
+        return canSymArgOverlapParam(n.elem, expectedParamType);
     case SymTypeKind::Nullable: {
         if (m_types.isNullable(expectedParamType)) {
             return canSymArgOverlapParam(n.elem, m_types.unwrapNullable(expectedParamType));
@@ -1399,26 +1555,33 @@ bool TypeChecker::canSymArgOverlapParam(SymTypeId argSym, TypeId expectedParamTy
     }
 }
 
+static void collectTypeParamNames(const AstTypeName& pattern, const std::unordered_set<std::string>& params, std::unordered_set<std::string>& out) {
+    if (!pattern.isFuncType && !pattern.isReceiverFuncType && pattern.typeArgs.empty() && params.contains(pattern.name)) {
+        out.insert(pattern.name);
+    }
+    for (const auto& arg : pattern.typeArgs) {
+        collectTypeParamNames(arg, params, out);
+    }
+    for (const auto& param : pattern.funcParamTypes) {
+        collectTypeParamNames(param, params, out);
+    }
+    if (pattern.receiverType) {
+        collectTypeParamNames(*pattern.receiverType, params, out);
+    }
+    if (pattern.funcReturnType) {
+        collectTypeParamNames(*pattern.funcReturnType, params, out);
+    }
+}
+
 void TypeChecker::unifySymTypeName(const AstTypeName& pattern, SymTypeId actualSym, const std::string& file, const std::unordered_set<std::string>& paramSet, std::unordered_map<std::string, SymTypeId>& inferred,
-                                   std::unordered_set<const AstTypeAliasDecl*>& activeAliases, std::unordered_set<SymTypeId>& visiting) {
+                                   std::unordered_set<const AstTypeAliasDecl*>& activeAliases) {
+    // 每一步递归都使模式变小，别名展开则由 activeAliases 防环，因此不需要另按实际类型去重
     if (!m_symTypes.isValid(actualSym)) {
         if (!pattern.isFuncType && !pattern.isReceiverFuncType && pattern.typeArgs.empty() && pattern.arrayLenExpr == nullptr && paramSet.contains(pattern.name)) {
             inferred[pattern.name] = m_symTypes.unknown();
         }
         return;
     }
-    // 防止自引用泛型或父接口环路导致无限递归
-    if (!visiting.insert(actualSym).second) {
-        return;
-    }
-    struct VisitGuard {
-        std::unordered_set<SymTypeId>& s;
-        SymTypeId id;
-        ~VisitGuard() {
-            s.erase(id);
-        }
-    } guard{visiting, actualSym};
-
     auto mergeBinding = [&](const std::string& pname, SymTypeId cand) {
         if (!m_symTypes.isValid(cand)) {
             inferred[pname] = m_symTypes.unknown();
@@ -1438,23 +1601,18 @@ void TypeChecker::unifySymTypeName(const AstTypeName& pattern, SymTypeId actualS
 
     const SymTypeNode actualNode = m_symTypes.get(actualSym);
     if (actualNode.kind == SymTypeKind::Sam) {
-        unifySymTypeName(pattern, actualNode.elem, file, paramSet, inferred, activeAliases, visiting);
+        unifySymTypeName(pattern, actualNode.elem, file, paramSet, inferred, activeAliases);
         return;
     }
 
-    if (pattern.isNullable && actualNode.kind == SymTypeKind::Nullable) {
-        AstTypeName innerPat = pattern;
-        innerPat.isNullable = false;
-        unifySymTypeName(innerPat, actualNode.elem, file, paramSet, inferred, activeAliases, visiting);
-        return;
-    }
     if (pattern.isNullable && actualNode.kind == SymTypeKind::Concrete && actualNode.concreteType == m_types.nullableNothingType()) {
         return;
     }
-    if (pattern.isNullable && actualNode.kind != SymTypeKind::Nullable) {
+    if (pattern.isNullable) {
+        // 模式 Z? 中的 Z 只取去空后的部分；实参自身可能绑定可空类型时须保留去空标记
         AstTypeName innerPat = pattern;
         innerPat.isNullable = false;
-        unifySymTypeName(innerPat, actualSym, file, paramSet, inferred, activeAliases, visiting);
+        unifySymTypeName(innerPat, m_symTypes.nonNull(actualSym), file, paramSet, inferred, activeAliases);
         return;
     }
 
@@ -1464,343 +1622,480 @@ void TypeChecker::unifySymTypeName(const AstTypeName& pattern, SymTypeId actualS
         return;
     }
 
-    // 展平 typealias，避免别名包装丢失内层形参位置
+    // 实参给不出对应结构时，模式中的每个形参都失去来源，不得静默忽略
+    auto markAll = [&](SymTypeId mark) {
+        std::unordered_set<std::string> mentioned;
+        collectTypeParamNames(pattern, paramSet, mentioned);
+        for (const auto& pname : mentioned) {
+            mergeBinding(pname, mark);
+        }
+    };
+    // 展平 typealias，避免别名包装丢失内层形参位置；别名目标只认别名自身的形参，不得被同名的被调形参捕获
     if (!pattern.isFuncType && !pattern.isReceiverFuncType && pattern.arrayLenExpr == nullptr) {
-        if (const auto* tai = lookupTypeAliasInfo(pattern.name, file); tai != nullptr && tai->decl != nullptr) {
-            if (tai->decl->typeParams.empty() && pattern.typeArgs.empty()) {
-                if (activeAliases.insert(tai->decl).second) {
-                    unifySymTypeName(tai->decl->targetType, actualSym, tai->sourceFile, paramSet, inferred, activeAliases, visiting);
-                    activeAliases.erase(tai->decl);
-                }
+        if (const auto* tai = lookupTypeAliasInfo(pattern.name, file); tai != nullptr && tai->decl != nullptr && tai->decl->typeParams.size() == pattern.typeArgs.size()) {
+            const auto& aliasParams = tai->decl->typeParams;
+            if (aliasParams.empty()) {
                 return;
             }
-            if (!tai->decl->typeParams.empty() && tai->decl->typeParams.size() == pattern.typeArgs.size()) {
-                if (activeAliases.insert(tai->decl).second) {
-                    std::unordered_map<std::string, AstTypeName> aliasMap;
-                    for (size_t i = 0; i < tai->decl->typeParams.size(); ++i) {
-                        aliasMap.emplace(tai->decl->typeParams[i].name, pattern.typeArgs[i]);
-                    }
-                    auto substAst = [&](auto& self, const AstTypeName& t) -> AstTypeName {
-                        if (!t.isFuncType && !t.isReceiverFuncType && t.typeArgs.empty() && t.arrayLenExpr == nullptr) {
-                            if (auto ait = aliasMap.find(t.name); ait != aliasMap.end()) {
-                                AstTypeName r = ait->second;
-                                r.isNullable = r.isNullable || t.isNullable;
-                                return r;
-                            }
-                        }
-                        AstTypeName r = t;
-                        for (auto& ta : r.typeArgs) {
-                            ta = self(self, ta);
-                        }
-                        for (auto& pt : r.funcParamTypes) {
-                            pt = self(self, pt);
-                        }
-                        if (r.funcReturnType) {
-                            r.funcReturnType = std::make_shared<AstTypeName>(self(self, *r.funcReturnType));
-                        }
-                        return r;
-                    };
-                    AstTypeName expanded = substAst(substAst, tai->decl->targetType);
-                    unifySymTypeName(expanded, actualSym, tai->sourceFile, paramSet, inferred, activeAliases, visiting);
-                    activeAliases.erase(tai->decl);
-                }
+            if (!activeAliases.insert(tai->decl).second) {
+                markAll(m_symTypes.unknown());
                 return;
             }
+            std::unordered_set<std::string> aliasNames;
+            for (const auto& ap : aliasParams) {
+                aliasNames.insert(ap.name);
+            }
+            std::unordered_map<std::string, SymTypeId> aliasArgs;
+            unifySymTypeName(tai->decl->targetType, actualSym, tai->sourceFile, aliasNames, aliasArgs, activeAliases);
+            activeAliases.erase(tai->decl);
+            for (size_t i = 0; i < aliasParams.size(); ++i) {
+                if (auto ait = aliasArgs.find(aliasParams[i].name); ait != aliasArgs.end()) {
+                    unifySymTypeName(pattern.typeArgs[i], ait->second, file, paramSet, inferred, activeAliases);
+                }
+            }
+            return;
         }
     }
 
     if (actualNode.kind == SymTypeKind::Unknown || actualNode.kind == SymTypeKind::InstDependent) {
-        SymTypeId mark = (actualNode.kind == SymTypeKind::Unknown) ? m_symTypes.unknown() : m_symTypes.instDependent();
-        auto markAll = [&](auto& self, const AstTypeName& p) -> void {
-            if (!p.isFuncType && !p.isReceiverFuncType && p.typeArgs.empty() && p.arrayLenExpr == nullptr && paramSet.contains(p.name)) {
-                mergeBinding(p.name, mark);
-                return;
-            }
-            for (const auto& ta : p.typeArgs) {
-                self(self, ta);
-            }
-            for (const auto& pt : p.funcParamTypes) {
-                self(self, pt);
-            }
-            if (p.funcReturnType) {
-                self(self, *p.funcReturnType);
-            }
-        };
-        markAll(markAll, pattern);
+        markAll(actualSym);
+        return;
+    }
+    // Nothing 与 null 对任何结构都不构成约束
+    if (actualNode.kind == SymTypeKind::Concrete && (actualNode.concreteType == m_types.nothingType() || actualNode.concreteType == m_types.nullableNothingType())) {
         return;
     }
 
+    auto unifyElem = [&](SymTypeKind kind) {
+        if (actualNode.kind == kind) {
+            unifySymTypeName(pattern.typeArgs[0], actualNode.elem, file, paramSet, inferred, activeAliases);
+        } else {
+            markAll(m_symTypes.unknown());
+        }
+    };
     if (pattern.isFuncType || pattern.isReceiverFuncType) {
-        if (actualNode.kind == SymTypeKind::Function && actualNode.isReceiverFunc == pattern.isReceiverFuncType && actualNode.args.size() == pattern.funcParamTypes.size()) {
-            for (size_t i = 0; i < pattern.funcParamTypes.size(); ++i) {
-                unifySymTypeName(pattern.funcParamTypes[i], actualNode.args[i], file, paramSet, inferred, activeAliases, visiting);
-            }
-            if (pattern.funcReturnType) {
-                unifySymTypeName(*pattern.funcReturnType, actualNode.ret, file, paramSet, inferred, activeAliases, visiting);
-            }
+        // 接收者函数类型的符号形参首位是接收者
+        std::vector<const AstTypeName*> patParams;
+        if (pattern.isReceiverFuncType && pattern.receiverType) {
+            patParams.push_back(pattern.receiverType.get());
+        }
+        for (const auto& pt : pattern.funcParamTypes) {
+            patParams.push_back(&pt);
+        }
+        if (actualNode.kind != SymTypeKind::Function || actualNode.args.size() != patParams.size()) {
+            markAll(m_symTypes.unknown());
+            return;
+        }
+        for (size_t i = 0; i < patParams.size(); ++i) {
+            unifySymTypeName(*patParams[i], actualNode.args[i], file, paramSet, inferred, activeAliases);
+        }
+        if (pattern.funcReturnType) {
+            unifySymTypeName(*pattern.funcReturnType, actualNode.ret, file, paramSet, inferred, activeAliases);
         }
         return;
     }
-
-    if (pattern.name == "InlineArray" && pattern.typeArgs.size() == 1u) {
-        if (actualNode.kind == SymTypeKind::InlineArray) {
-            unifySymTypeName(pattern.typeArgs[0], actualNode.elem, file, paramSet, inferred, activeAliases, visiting);
-        }
-        return;
-    }
-    if (pattern.name == "RawArray" && pattern.typeArgs.size() == 1u) {
-        if (actualNode.kind == SymTypeKind::RawArray) {
-            unifySymTypeName(pattern.typeArgs[0], actualNode.elem, file, paramSet, inferred, activeAliases, visiting);
-        }
-        return;
-    }
-    if (pattern.name == "Range" && pattern.typeArgs.size() == 1u) {
-        if (actualNode.kind == SymTypeKind::Range) {
-            unifySymTypeName(pattern.typeArgs[0], actualNode.elem, file, paramSet, inferred, activeAliases, visiting);
-        }
-        return;
-    }
-
     if (pattern.typeArgs.empty()) {
         return;
     }
-
-    std::string patBase;
-    if (const GenericTypeTemplate* tmpl = lookupGenericTypeTemplate(pattern.name, file); tmpl != nullptr) {
-        patBase = tmpl->ownerNamespace.empty() ? tmpl->name : (tmpl->ownerNamespace + "." + tmpl->name);
-    } else {
-        patBase = TypeTable::stripPrivateFileTag(pattern.name);
+    if (pattern.typeArgs.size() == 1u && pattern.name == "InlineArray") {
+        unifyElem(SymTypeKind::InlineArray);
+        return;
     }
-    patBase = TypeTable::stripPrivateFileTag(patBase);
-
-    if (actualNode.kind == SymTypeKind::BuiltinArray) {
-        if (patBase == "std.Array" && pattern.typeArgs.size() == 1u) {
-            unifySymTypeName(pattern.typeArgs[0], actualNode.elem, file, paramSet, inferred, activeAliases, visiting);
-        }
+    if (pattern.typeArgs.size() == 1u && pattern.name == "RawArray") {
+        unifyElem(SymTypeKind::RawArray);
+        return;
+    }
+    if (pattern.typeArgs.size() == 1u && pattern.name == "Range") {
+        unifyElem(SymTypeKind::Range);
         return;
     }
 
-    auto findCanonByDeclMangle = [&](const std::string& dm) -> TypeId {
-        for (TypeId tid : m_typeOrder) {
-            TypeId c = m_types.canonicalOf(tid);
-            const TypeInfo& ti = m_types.get(c);
-            std::string cur = !ti.genericDeclMangle.empty() ? ti.genericDeclMangle : (!ti.mangleName.empty() ? ti.mangleName.substr(0, ti.mangleName.find('$')) : ti.genericBaseName);
-            if (TypeTable::stripPrivateFileTag(cur) == dm) {
-                return c;
-            }
-        }
-        for (TypeId iid : m_ifaceOrder) {
-            TypeId c = m_types.canonicalOf(iid);
-            const TypeInfo& ti = m_types.get(c);
-            std::string cur = !ti.genericDeclMangle.empty() ? ti.genericDeclMangle : (!ti.mangleName.empty() ? ti.mangleName.substr(0, ti.mangleName.find('$')) : ti.genericBaseName);
-            if (TypeTable::stripPrivateFileTag(cur) == dm) {
-                return c;
-            }
-        }
-        return INVALID_TYPE_ID;
-    };
-
-    if (actualNode.kind == SymTypeKind::Generic) {
-        if (actualNode.declMangle == patBase && actualNode.args.size() == pattern.typeArgs.size()) {
-            for (size_t i = 0; i < pattern.typeArgs.size(); ++i) {
-                unifySymTypeName(pattern.typeArgs[i], actualNode.args[i], file, paramSet, inferred, activeAliases, visiting);
-            }
-            return;
-        }
-        // 沿着实际泛型的父接口符号列表向上匹配（如 ArrayList<A> 匹配 List<Z>）
-        TypeId canon = findCanonByDeclMangle(actualNode.declMangle);
-        if (m_types.isValid(canon)) {
-            const std::vector<SymTypeId>* supers = nullptr;
-            if (auto sit = m_structs.find(canon); sit != m_structs.end()) {
-                supers = &sit->second.superIfaceSymTypes;
-            } else if (auto iit = m_interfaces.find(canon); iit != m_interfaces.end()) {
-                supers = &iit->second.superIfaceSymTypes;
-            }
-            if (supers != nullptr) {
-                for (SymTypeId supSym : *supers) {
-                    if (!m_symTypes.isValid(supSym)) {
-                        continue;
-                    }
-                    const SymTypeNode sn = m_symTypes.get(supSym);
-                    if (sn.kind == SymTypeKind::Generic && sn.declMangle == patBase && sn.args.size() == pattern.typeArgs.size()) {
-                        SymTypeId substSup = m_symTypes.substitute(supSym, actualNode.args, {});
-                        if (m_symTypes.isValid(substSup)) {
-                            unifySymTypeName(pattern, substSup, file, paramSet, inferred, activeAliases, visiting);
-                        }
-                        return;
-                    }
-                }
-            }
-        }
+    const GenericTypeTemplate* tmpl = lookupGenericTypeTemplate(pattern.name, file);
+    const std::string patBase = TypeTable::stripPrivateFileTag(tmpl == nullptr ? pattern.name : (tmpl->ownerNamespace.empty() ? tmpl->name : (tmpl->ownerNamespace + "." + tmpl->name)));
+    // 沿实际类型的父接口符号列表向上匹配（如 ArrayList<A> 匹配 List<Z>）
+    std::vector<SymTypeId> declArgs;
+    if (!extractSymArgsByDecl(actualSym, patBase, declArgs) || declArgs.size() != pattern.typeArgs.size()) {
+        markAll(m_symTypes.unknown());
         return;
     }
-
-    if (actualNode.kind == SymTypeKind::Concrete && m_types.isValid(actualNode.concreteType)) {
-        const TypeInfo& ti = m_types.get(actualNode.concreteType);
-        for (TypeId iid : ti.implementedInterfaces) {
-            const TypeInfo& iti = m_types.get(iid);
-            std::string ibase = !iti.genericDeclMangle.empty() ? iti.genericDeclMangle : (!iti.mangleName.empty() ? iti.mangleName.substr(0, iti.mangleName.find('$')) : iti.genericBaseName);
-            if (!iti.genericBaseName.empty() && TypeTable::stripPrivateFileTag(ibase) == patBase && iti.genericDisplayArgs.size() == pattern.typeArgs.size()) {
-                SymTypeId ifaceSym = m_symTypes.fromTypeId(m_types, iid);
-                unifySymTypeName(pattern, ifaceSym, file, paramSet, inferred, activeAliases, visiting);
-                return;
-            }
-        }
+    for (size_t i = 0; i < declArgs.size(); ++i) {
+        unifySymTypeName(pattern.typeArgs[i], declArgs[i], file, paramSet, inferred, activeAliases);
     }
 }
 
-bool TypeChecker::tryInferGenericSymArgs(const std::vector<AstTypeParam>& tps, const AstTypeName* receiverAst, SymTypeId actualRecvSym, const std::vector<AstParam>& params, const std::vector<SymTypeId>& argSyms, const AstTypeName* retAst,
-                                         SymTypeId expectedRetSym, const std::vector<SymTypeId>& explicitSymArgs, const std::string& file, std::vector<SymTypeId>& outArgs) {
-    outArgs.assign(tps.size(), INVALID_SYM_TYPE_ID);
-    if (!explicitSymArgs.empty()) {
-        if (explicitSymArgs.size() != tps.size()) {
-            return false;
+std::vector<std::pair<uint32_t, SymTypeId>> TypeChecker::collectArgSyms(const SymCallSite& site, const std::vector<HirCallArgInit>& callArgs) {
+    std::vector<std::pair<uint32_t, SymTypeId>> out;
+    out.reserve(callArgs.size());
+    for (const auto& ca : callArgs) {
+        // 默认实参由声明自身给出，不参与调用方的类型推断
+        if (ca.paramIndex < site.paramOffset || ca.defaultSlot.has_value()) {
+            continue;
         }
-        outArgs = explicitSymArgs;
-        return true;
+        const uint32_t pi = ca.paramIndex - site.paramOffset;
+        if (site.params == nullptr || pi >= site.params->size()) {
+            continue;
+        }
+        SymTypeId as = ca.value ? symTypeOf(*ca.value) : m_symTypes.unknown();
+        if ((*site.params)[pi].isVararg) {
+            // vararg 实参已收集为容器，声明类型写的是元素
+            const SymTypeNode& n = m_symTypes.get(as);
+            as = n.kind == SymTypeKind::BuiltinArray ? n.elem : ((n.kind == SymTypeKind::Generic && n.args.size() == 1u) ? n.args[0] : (m_symTypes.isInstDependent(as) ? as : m_symTypes.unknown()));
+        }
+        out.emplace_back(pi, as);
+    }
+    return out;
+}
+
+std::vector<SymTypeId> TypeChecker::inferSymTypeArgs(const SymCallSite& site, const std::vector<std::pair<uint32_t, SymTypeId>>& argSyms, bool forArguments) {
+    std::vector<SymTypeId> out;
+    if (site.typeParams == nullptr) {
+        return out;
+    }
+    const auto& tps = *site.typeParams;
+    out.reserve(tps.size());
+    if (site.explicitTypeArgs != nullptr && site.explicitTypeArgs->size() == tps.size()) {
+        for (const auto& ta : *site.explicitTypeArgs) {
+            const SymTypeId ts = resolveSymTypeName(ta, m_currentFile);
+            out.push_back(m_symTypes.isValid(ts) ? ts : m_symTypes.unknown());
+        }
+        return out;
     }
     std::unordered_set<std::string> paramSet;
     for (const auto& tp : tps) {
         paramSet.insert(tp.name);
     }
     std::unordered_map<std::string, SymTypeId> inferred;
-    std::unordered_set<const AstTypeAliasDecl*> activeAliases;
-    std::unordered_set<SymTypeId> visiting;
-    if (receiverAst != nullptr && m_symTypes.isValid(actualRecvSym)) {
-        unifySymTypeName(*receiverAst, actualRecvSym, file, paramSet, inferred, activeAliases, visiting);
+    auto unify = [&](const AstTypeName& pattern, SymTypeId actual, std::unordered_map<std::string, SymTypeId>& into) {
+        std::unordered_set<const AstTypeAliasDecl*> activeAliases;
+        unifySymTypeName(pattern, m_symTypes.isValid(actual) ? actual : m_symTypes.unknown(), site.declFile, paramSet, into, activeAliases);
+    };
+    if (site.receiverAst != nullptr) {
+        unify(*site.receiverAst, site.recvSym, inferred);
     }
-    for (size_t i = 0; i < params.size() && i < argSyms.size(); ++i) {
-        if (m_symTypes.isValid(argSyms[i])) {
-            unifySymTypeName(params[i].type, argSyms[i], file, paramSet, inferred, activeAliases, visiting);
-        } else {
-            // 调用实参缺失逻辑来源时，对应位置形参必须标记 Unknown 而非静默忽略
-            unifySymTypeName(params[i].type, m_symTypes.unknown(), file, paramSet, inferred, activeAliases, visiting);
+    for (const auto& [pi, sym] : argSyms) {
+        unify((*site.params)[pi].type, sym, inferred);
+    }
+    if (forArguments) {
+        for (const auto& [pi, sym] : site.lambdaSyms) {
+            unify((*site.params)[pi].type, sym, inferred);
         }
     }
-    if (retAst != nullptr && m_symTypes.isValid(expectedRetSym)) {
-        unifySymTypeName(*retAst, expectedRetSym, file, paramSet, inferred, activeAliases, visiting);
+    std::unordered_map<std::string, SymTypeId> expected;
+    std::unordered_set<std::string> expectedNames;
+    if (site.returnAst != nullptr && m_types.isValid(site.expectedType)) {
+        collectTypeParamNames(*site.returnAst, paramSet, expectedNames);
+        unify(*site.returnAst, site.expectedSym, expected);
     }
     for (size_t i = 0; i < tps.size(); ++i) {
-        auto it = inferred.find(tps[i].name);
-        if (it == inferred.end() || !m_symTypes.isValid(it->second)) {
-            return false;
+        const std::string& name = tps[i].name;
+        auto it = inferred.find(name);
+        SymTypeId sym = it != inferred.end() ? it->second : INVALID_SYM_TYPE_ID;
+        // 检查实参时形参的类型已经计入期望类型，期望可能放宽推断结果，须一并合并
+        if (expectedNames.contains(name) && (forArguments || !m_symTypes.isValid(sym))) {
+            auto eit = expected.find(name);
+            const SymTypeId es = eit != expected.end() ? eit->second : m_symTypes.unknown();
+            sym = m_symTypes.isValid(sym) ? commonBranchSymType(sym, es, INVALID_TYPE_ID) : es;
         }
-        outArgs[i] = it->second;
+        if (!m_symTypes.isValid(sym)) {
+            // 没有实参参与推断时，仅当推断出的具体类型与外层形参无关才可采信；已有实参但来源未证时不得改用具体类型
+            sym = independentConcreteSym(i < site.inferredTypeArgs.size() ? site.inferredTypeArgs[i] : INVALID_TYPE_ID);
+        }
+        out.push_back(sym);
     }
-    return true;
+    return out;
 }
 
-bool TypeChecker::extractOwnerSymArgs(SymTypeId ownerSym, TypeId declaringOwnerCanon, std::vector<SymTypeId>& outArgs) {
-    outArgs.clear();
-    if (!m_symTypes.isValid(ownerSym)) {
-        return false;
-    }
-    const SymTypeNode n = m_symTypes.get(ownerSym);
-    if (n.kind == SymTypeKind::Unknown || n.kind == SymTypeKind::InstDependent) {
-        return false;
-    }
-    if (n.kind == SymTypeKind::Nullable) {
-        return extractOwnerSymArgs(n.elem, declaringOwnerCanon, outArgs);
-    }
-    if (n.kind == SymTypeKind::BuiltinArray || n.kind == SymTypeKind::InlineArray || n.kind == SymTypeKind::Range || n.kind == SymTypeKind::RawArray) {
-        outArgs.push_back(n.elem);
-        return true;
-    }
-    std::string targetBase;
-    if (m_types.isValid(declaringOwnerCanon)) {
-        const TypeInfo& dti = m_types.get(m_types.canonicalOf(declaringOwnerCanon));
-        if (!dti.genericBaseName.empty()) {
-            targetBase = !dti.genericDeclMangle.empty() ? dti.genericDeclMangle : (!dti.mangleName.empty() ? dti.mangleName.substr(0, dti.mangleName.find('$')) : dti.genericBaseName);
-            targetBase = TypeTable::stripPrivateFileTag(targetBase);
+SymTypeSubst TypeChecker::makeCallSubst(const SymCallSite& site, SymTypeId memberSym, std::vector<SymTypeId> typeArgs) {
+    SymTypeSubst subst = makeOwnerSubst(memberSym, site.recvSym, site.ownerCanon);
+    subst.bind(symDeclOf(site.decl), std::move(typeArgs));
+    return subst;
+}
+
+TypeChecker::PrecheckedArgs TypeChecker::precheckInferenceArgs(const std::vector<AstCallArgView>& argViews, bool includeFuncRefs) {
+    PrecheckedArgs out;
+    out.types.assign(argViews.size(), INVALID_TYPE_ID);
+    out.syms.assign(argViews.size(), INVALID_SYM_TYPE_ID);
+    out.hadError.assign(argViews.size(), false);
+    for (size_t i = 0; i < argViews.size(); ++i) {
+        const AstExpr* value = argViews[i].value;
+        if (value == nullptr || value->kind == AstExpr::Kind::Lambda || value->kind == AstExpr::Kind::NullLit || (!includeFuncRefs && value->kind == AstExpr::Kind::FuncRef)) {
+            continue;
+        }
+        const size_t savedErrs = m_diag.items().size();
+        auto hir = checkExpr(*value, INVALID_TYPE_ID, false);
+        if (m_diag.items().size() == savedErrs && m_types.isValid(hir->type)) {
+            out.types[i] = hir->type;
+            if (m_symTypeActive) {
+                out.syms[i] = symTypeOf(*hir);
+            }
+        } else {
+            out.hadError[i] = true;
+            m_diag.truncate(savedErrs);
         }
     }
-    if (n.kind == SymTypeKind::Generic) {
-        if (targetBase.empty() || targetBase == n.declMangle) {
+    return out;
+}
+
+TypeChecker::SymCallSite TypeChecker::makeFuncCallSite(const GenericFuncTemplate& tmpl, const AstExpr& expr, TypeId expectedType, SymTypeId recvSym) {
+    const AstFuncDecl& decl = *tmpl.astDecl;
+    SymCallSite site;
+    site.decl = &decl;
+    site.typeParams = &decl.typeParams;
+    site.params = &decl.params;
+    site.receiverAst = decl.hasReceiver ? &decl.receiverType : nullptr;
+    site.returnAst = decl.hasReturnType ? &decl.returnType : nullptr;
+    site.declFile = tmpl.sourceFile;
+    site.explicitTypeArgs = &expr.callTypeArgs;
+    site.expectedType = expectedType;
+    site.recvSym = recvSym;
+    site.ownerCanon = m_types.canonicalOf(tmpl.ownerStructType);
+    site.paramOffset = decl.hasReceiver || m_types.isValid(tmpl.ownerStructType) ? 1u : 0u;
+    return site;
+}
+
+SymTypeId TypeChecker::trialLambdaSym(SymCallSite site, const std::vector<AstCallArgView>& argViews, const PrecheckedArgs& preArgs, const GenericFuncTemplate& tmpl, const AstTypeName& lambdaType) {
+    if (!m_symTypeActive) {
+        return INVALID_SYM_TYPE_ID;
+    }
+    prepareCallSite(site, argViews, preArgs);
+    std::vector<SymTypeParamScope> scopes;
+    if (m_types.isValid(site.ownerCanon)) {
+        if (const auto it = m_structs.find(site.ownerCanon); it != m_structs.end() && it->second.astDecl != nullptr) {
+            scopes.push_back(makeTypeSymParamScope(*it->second.astDecl, it->second.sourceFile, true));
+        }
+    }
+    scopes.push_back(makeFuncSymParamScope(*tmpl.astDecl, tmpl.sourceFile));
+    SymTypeId sym = INVALID_SYM_TYPE_ID;
+    {
+        const SymEnvironment calleeEnv(*this, std::move(scopes), true);
+        sym = resolveSymTypeName(lambdaType, tmpl.sourceFile);
+    }
+    return m_symTypes.isValid(sym) ? confineSymType(m_symTypes.substitute(sym, makeCallSubst(site, sym, site.expectedTypeArgs))) : m_symTypes.unknown();
+}
+
+void TypeChecker::prepareCallSite(SymCallSite& site, const std::vector<AstCallArgView>& argViews, const PrecheckedArgs& preArgs) {
+    if (!m_symTypeActive || site.typeParams == nullptr) {
+        return;
+    }
+    site.expectedSym = expectedSymOf(site.expectedType);
+    const size_t paramCount = site.params != nullptr ? site.params->size() : 0u;
+    size_t varargIdx = paramCount;
+    for (size_t pi = 0; pi < paramCount; ++pi) {
+        if ((*site.params)[pi].isVararg) {
+            varargIdx = pi;
+            break;
+        }
+    }
+    for (size_t ai = 0; ai < argViews.size(); ++ai) {
+        size_t pi = std::min(ai, varargIdx);
+        if (!argViews[ai].name.empty()) {
+            pi = 0;
+            while (pi < paramCount && (*site.params)[pi].name != argViews[ai].name) {
+                ++pi;
+            }
+        }
+        if (pi >= paramCount || argViews[ai].value == nullptr) {
+            continue;
+        }
+        if (ai < preArgs.syms.size() && m_symTypes.isValid(preArgs.syms[ai])) {
+            // 展开实参的元素类型取决于其迭代协议，此处不作推断
+            site.preArgSyms.emplace_back(static_cast<uint32_t>(pi), argViews[ai].isSpread ? m_symTypes.unknown() : preArgs.syms[ai]);
+        }
+    }
+    site.expectedTypeArgs = inferSymTypeArgs(site, site.preArgSyms, true);
+}
+
+void TypeChecker::bindOwnerTypeParams(TypeId owner, SymTypeId recvSym, std::unordered_map<std::string, SymTypeId>& out) {
+    if (!m_types.isValid(owner)) {
+        return;
+    }
+    const TypeId canon = m_types.canonicalOf(owner);
+    const AstTypeDecl* decl = nullptr;
+    if (auto sit = m_structs.find(canon); sit != m_structs.end()) {
+        decl = sit->second.astDecl;
+    } else if (auto iit = m_interfaces.find(canon); iit != m_interfaces.end()) {
+        decl = iit->second.astDecl;
+    }
+    if (decl == nullptr || decl->typeParams.empty()) {
+        return;
+    }
+    std::vector<SymTypeId> args;
+    extractSymArgsByDecl(recvSym, symDeclMangleOf(canon), args);
+    for (size_t i = 0; i < decl->typeParams.size(); ++i) {
+        out.emplace(decl->typeParams[i].name, i < args.size() ? args[i] : m_symTypes.unknown());
+    }
+}
+
+CallArgSyms TypeChecker::callArgSymsOf(const SymCallSite& site) {
+    CallArgSyms out;
+    if (!m_symTypeActive) {
+        return out;
+    }
+    out.params.reserve(site.paramSyms.size());
+    for (SymTypeId ps : site.paramSyms) {
+        out.params.push_back(m_symTypes.isValid(ps) ? confineSymType(m_symTypes.substitute(ps, makeCallSubst(site, ps, site.expectedTypeArgs))) : m_symTypes.unknown());
+    }
+    if (site.typeParams != nullptr) {
+        for (size_t i = 0; i < site.typeParams->size(); ++i) {
+            out.typeParams.emplace((*site.typeParams)[i].name, i < site.expectedTypeArgs.size() ? site.expectedTypeArgs[i] : m_symTypes.unknown());
+        }
+    }
+    bindOwnerTypeParams(site.ownerCanon, site.recvSym, out.typeParams);
+    return out;
+}
+
+CallArgSyms TypeChecker::callArgSymsOf(const FuncSig& sig, SymTypeId recvSym, const std::vector<TypeId>& paramTypes) {
+    CallArgSyms out;
+    if (!m_symTypeActive) {
+        return out;
+    }
+    const bool hasThis = sig.isStructMethod || sig.isClassMethod;
+    out.params.reserve(paramTypes.size());
+    for (size_t i = 0; i < paramTypes.size(); ++i) {
+        out.params.push_back(hasThis && i == 0u ? recvSym : memberSymType(i < sig.paramSymTypes.size() ? sig.paramSymTypes[i] : INVALID_SYM_TYPE_ID, recvSym, sig.ownerStructType, paramTypes[i]));
+    }
+    bindOwnerTypeParams(sig.ownerStructType, recvSym, out.typeParams);
+    out.openDecl = m_types.isValid(sig.ownerStructType) && (m_types.get(sig.ownerStructType).isLocal || m_types.get(sig.ownerStructType).isAnonymous);
+    return out;
+}
+
+CallArgSyms TypeChecker::slotArgSymsOf(const InterfaceMethodSig& slot, SymTypeId recvSym) {
+    CallArgSyms out;
+    if (!m_symTypeActive) {
+        return out;
+    }
+    const auto& slots = m_interfaces.at(slot.declaringInterface).slotParamSymTypes;
+    const std::vector<SymTypeId> declared = slot.slotIdx < slots.size() ? slots[slot.slotIdx] : std::vector<SymTypeId>{};
+    out.params.push_back(recvSym);
+    for (size_t i = 0; i < slot.paramTypes.size(); ++i) {
+        out.params.push_back(memberSymType(i < declared.size() ? declared[i] : INVALID_SYM_TYPE_ID, recvSym, slot.declaringInterface, slot.paramTypes[i]));
+    }
+    bindOwnerTypeParams(slot.declaringInterface, recvSym, out.typeParams);
+    return out;
+}
+
+bool TypeChecker::hasRivalByArity(const std::vector<const AstFuncDecl*>& candidates, const AstFuncDecl* chosen, size_t argCount) {
+    return std::any_of(candidates.begin(), candidates.end(), [&](const AstFuncDecl* cand) {
+        if (cand == nullptr || cand == chosen) {
+            return false;
+        }
+        const bool hasVararg = std::any_of(cand->params.begin(), cand->params.end(), [](const AstParam& p) { return p.isVararg; });
+        const auto required = static_cast<size_t>(std::count_if(cand->params.begin(), cand->params.end(), [](const AstParam& p) { return !p.isVararg && p.defaultValue == nullptr; }));
+        return argCount >= required && (hasVararg || argCount <= cand->params.size());
+    });
+}
+
+bool TypeChecker::extractSymArgsByDecl(SymTypeId sym, const std::string& declMangle, std::vector<SymTypeId>& outArgs) {
+    outArgs.clear();
+    if (!m_symTypes.isValid(sym) || declMangle.empty()) {
+        return false;
+    }
+    const SymTypeNode n = m_symTypes.get(sym);
+    // 在接收者声明登记的符号父接口中查找目标声明，并把接收者自身的形参替换为实参
+    auto fromSupers = [&](TypeId canon, const std::vector<SymTypeId>& args) -> bool {
+        const std::vector<SymTypeId>* supers = nullptr;
+        if (auto sit = m_structs.find(canon); sit != m_structs.end()) {
+            supers = &sit->second.superIfaceSymTypes;
+        } else if (auto iit = m_interfaces.find(canon); iit != m_interfaces.end()) {
+            supers = &iit->second.superIfaceSymTypes;
+        }
+        if (supers == nullptr) {
+            return false;
+        }
+        for (SymTypeId supSym : *supers) {
+            const SymTypeNode& sn = m_symTypes.get(supSym);
+            if (sn.kind == SymTypeKind::Generic && sn.declMangle == declMangle) {
+                const SymTypeId sub = m_symTypes.substitute(supSym, SymTypeSubst(symDeclOfType(canon), args));
+                if (m_symTypes.get(sub).kind == SymTypeKind::Generic) {
+                    outArgs = m_symTypes.get(sub).args;
+                    return true;
+                }
+            }
+        }
+        return false;
+    };
+    switch (n.kind) {
+    case SymTypeKind::Nullable:
+    case SymTypeKind::NonNull:
+    case SymTypeKind::NullChecked:
+    case SymTypeKind::Sam:
+        return extractSymArgsByDecl(n.elem, declMangle, outArgs);
+    case SymTypeKind::BuiltinArray:
+        if (declMangle == "std.Array") {
+            outArgs = {n.elem};
+            return true;
+        }
+        return fromSupers(findCanonBySymDecl("std.Array"), {n.elem});
+    case SymTypeKind::Generic:
+        if (n.declMangle == declMangle) {
             outArgs = n.args;
             return true;
         }
-        for (TypeId tid : m_typeOrder) {
-            TypeId c = m_types.canonicalOf(tid);
-            const TypeInfo& ti = m_types.get(c);
-            std::string cur = !ti.genericDeclMangle.empty() ? ti.genericDeclMangle : (!ti.mangleName.empty() ? ti.mangleName.substr(0, ti.mangleName.find('$')) : ti.genericBaseName);
-            if (TypeTable::stripPrivateFileTag(cur) == n.declMangle) {
-                if (auto sit = m_structs.find(c); sit != m_structs.end()) {
-                    for (SymTypeId supSym : sit->second.superIfaceSymTypes) {
-                        if (!m_symTypes.isValid(supSym)) {
-                            continue;
-                        }
-                        const SymTypeNode sn = m_symTypes.get(supSym);
-                        if (sn.kind == SymTypeKind::Generic && sn.declMangle == targetBase) {
-                            SymTypeId sub = m_symTypes.substitute(supSym, n.args, {});
-                            if (m_symTypes.isValid(sub) && m_symTypes.get(sub).kind == SymTypeKind::Generic) {
-                                outArgs = m_symTypes.get(sub).args;
-                                return true;
-                            }
-                        }
-                    }
-                }
-                break;
-            }
-        }
-        for (TypeId iid : m_ifaceOrder) {
-            TypeId c = m_types.canonicalOf(iid);
-            const TypeInfo& ti = m_types.get(c);
-            std::string cur = !ti.genericDeclMangle.empty() ? ti.genericDeclMangle : (!ti.mangleName.empty() ? ti.mangleName.substr(0, ti.mangleName.find('$')) : ti.genericBaseName);
-            if (TypeTable::stripPrivateFileTag(cur) == n.declMangle) {
-                if (auto iit = m_interfaces.find(c); iit != m_interfaces.end()) {
-                    for (SymTypeId supSym : iit->second.superIfaceSymTypes) {
-                        if (!m_symTypes.isValid(supSym)) {
-                            continue;
-                        }
-                        const SymTypeNode sn = m_symTypes.get(supSym);
-                        if (sn.kind == SymTypeKind::Generic && sn.declMangle == targetBase) {
-                            SymTypeId sub = m_symTypes.substitute(supSym, n.args, {});
-                            if (m_symTypes.isValid(sub) && m_symTypes.get(sub).kind == SymTypeKind::Generic) {
-                                outArgs = m_symTypes.get(sub).args;
-                                return true;
-                            }
-                        }
-                    }
-                }
-                break;
-            }
-        }
+        return fromSupers(findCanonBySymDecl(n.declMangle), n.args);
+    case SymTypeKind::Concrete:
+        break;
+    default:
         return false;
     }
-    if (n.kind == SymTypeKind::Concrete && m_types.isValid(n.concreteType)) {
-        const TypeInfo& ti = m_types.get(m_types.unwrapNullable(n.concreteType));
-        if (!targetBase.empty()) {
-            std::string cur = !ti.genericDeclMangle.empty() ? ti.genericDeclMangle : (!ti.mangleName.empty() ? ti.mangleName.substr(0, ti.mangleName.find('$')) : ti.genericBaseName);
-            if (ti.genericBaseName.empty() || TypeTable::stripPrivateFileTag(cur) != targetBase) {
-                for (TypeId iid : ti.implementedInterfaces) {
-                    const TypeInfo& iti = m_types.get(iid);
-                    std::string ibase = !iti.genericDeclMangle.empty() ? iti.genericDeclMangle : (!iti.mangleName.empty() ? iti.mangleName.substr(0, iti.mangleName.find('$')) : iti.genericBaseName);
-                    if (!iti.genericBaseName.empty() && TypeTable::stripPrivateFileTag(ibase) == targetBase) {
-                        SymTypeId iSym = m_symTypes.fromTypeId(m_types, iid);
-                        if (m_symTypes.isValid(iSym) && m_symTypes.get(iSym).kind == SymTypeKind::Generic) {
-                            outArgs = m_symTypes.get(iSym).args;
-                            return true;
-                        }
-                    }
-                }
-                return false;
+    if (!m_types.isValid(n.concreteType)) {
+        return false;
+    }
+    // 局部类型的父接口实参可能引用外层形参，必须先取声明时登记的符号类型，再退回已完全具体的接口实例
+    const TypeId tid = m_types.canonicalOf(n.concreteType);
+    if (fromSupers(tid, {})) {
+        return true;
+    }
+    if (m_types.get(tid).isLocal || m_types.get(tid).isAnonymous) {
+        return false;
+    }
+    for (TypeId iid : m_types.get(tid).implementedInterfaces) {
+        if (symDeclMangleOf(iid) == declMangle) {
+            const SymTypeId iSym = m_symTypes.fromTypeId(m_types, iid);
+            if (m_symTypes.get(iSym).kind == SymTypeKind::Generic) {
+                outArgs = m_symTypes.get(iSym).args;
+                return true;
             }
-        }
-        if (!ti.genericDisplayArgs.empty()) {
-            outArgs.reserve(ti.genericDisplayArgs.size());
-            for (TypeId ga : ti.genericDisplayArgs) {
-                outArgs.push_back(m_symTypes.fromTypeId(m_types, ga));
-            }
-            return true;
         }
     }
     return false;
 }
 
-SymTypeId TypeChecker::substituteOwnerSymType(SymTypeId memberSym, SymTypeId ownerSym, TypeId declaringOwnerCanon) {
-    if (!m_symTypes.isValid(memberSym)) {
-        return m_symTypes.unknown();
+SymTypeSubst TypeChecker::makeOwnerSubst(SymTypeId memberSym, SymTypeId recvSym, TypeId declaringOwnerCanon) {
+    SymTypeSubst subst;
+    if (!m_types.isValid(declaringOwnerCanon) || !m_symTypes.dependsOnTypeParam(memberSym)) {
+        return subst;
     }
+    std::vector<SymDeclId> pending;
+    m_symTypes.collectParamDecls(memberSym, pending);
+    // 继承来的默认成员以其声明接口的形参书写，因此父接口与所属类型一样必须由接收者给出实参
+    auto bindFrom = [&](TypeId tid) {
+        const SymDeclId decl = symDeclOfType(tid);
+        auto it = std::find(pending.begin(), pending.end(), decl);
+        if (decl == INVALID_SYM_DECL_ID || it == pending.end()) {
+            return;
+        }
+        pending.erase(it);
+        std::vector<SymTypeId> args;
+        extractSymArgsByDecl(recvSym, symDeclMangleOf(m_types.canonicalOf(tid)), args);
+        subst.bind(decl, std::move(args));
+    };
+    const TypeId canon = m_types.canonicalOf(declaringOwnerCanon);
+    bindFrom(canon);
+    if (!pending.empty()) {
+        const auto iit = m_interfaces.find(canon);
+        const std::vector<TypeId> supers = iit != m_interfaces.end() ? iit->second.allSupers : m_types.get(canon).implementedInterfaces;
+        for (TypeId sup : supers) {
+            bindFrom(sup);
+        }
+    }
+    return subst;
+}
+
+SymTypeId TypeChecker::confineSymType(SymTypeId sym) {
+    return m_symTypes.isValid(sym) && m_symTypes.isClosedOver(sym, currentSymDeclScope()) ? sym : m_symTypes.unknown();
+}
+
+SymTypeId TypeChecker::substituteOwnerSymType(SymTypeId memberSym, SymTypeId ownerSym, TypeId declaringOwnerCanon) {
     if (m_symTypes.containsUnknown(memberSym)) {
         return m_symTypes.unknown();
     }
@@ -1810,79 +2105,466 @@ SymTypeId TypeChecker::substituteOwnerSymType(SymTypeId memberSym, SymTypeId own
     if (!m_symTypes.dependsOnTypeParam(memberSym)) {
         return memberSym;
     }
-    std::vector<SymTypeId> ownerArgs;
-    if (!extractOwnerSymArgs(ownerSym, declaringOwnerCanon, ownerArgs) || ownerArgs.empty()) {
-        if (m_symTypes.isValid(ownerSym) && m_symTypes.isInstDependent(ownerSym)) {
-            return m_symTypes.instDependent();
-        }
-        return m_symTypes.unknown();
-    }
-    return m_symTypes.substitute(memberSym, ownerArgs, {});
+    const SymTypeId res = confineSymType(m_symTypes.substitute(memberSym, makeOwnerSubst(memberSym, ownerSym, declaringOwnerCanon)));
+    return m_symTypes.containsUnknown(res) && m_symTypes.isInstDependent(m_symTypes.unwrapNullable(ownerSym)) ? m_symTypes.instDependent() : res;
 }
 
-SymTypeId TypeChecker::resolveCallReturnSymType(const std::vector<AstTypeParam>& tps, const AstTypeName* receiverAst, SymTypeId actualRecvSym, const std::vector<AstParam>& params, const std::vector<SymTypeId>& argSyms,
-                                                const AstTypeName* retAst, SymTypeId expectedRetSym, const std::vector<AstTypeName>& explicitTypeArgs, const std::vector<TypeId>& inferredConcreteArgs, SymTypeId ownerSym,
-                                                TypeId declaringOwnerCanon, SymTypeId rawReturnSym, bool hasMultipleCands, TypeId concreteFallbackRet, const std::string& tmplFile) {
-    if (hasMultipleCands) {
-        std::vector<SymTypeId> allArgSyms = argSyms;
-        if (m_symTypes.isValid(actualRecvSym)) {
-            allArgSyms.push_back(actualRecvSym);
+void TypeChecker::recordInlineOrigin(HirExpr& call, SymTypeId recvSym, const std::vector<SymTypeId>& typeArgs) {
+    if (call.symbolId >= m_funcSigs.size() || !m_funcSigs[call.symbolId].isInline) {
+        return;
+    }
+    using ArgKey = HirInlineOrigin::ArgKey;
+    auto origin = std::make_shared<HirInlineOrigin>();
+    const TypeId owner = m_types.canonicalOf(m_funcSigs[call.symbolId].ownerStructType);
+    if (m_symTypeActive) {
+        auto keyOf = [&](SymTypeId sym) {
+            const SymTypeId own = confineSymType(sym);
+            const SymTypeId nullable = m_symTypes.internNullable(own);
+            return ArgKey{formatSymType(own, true), formatSymType(m_symTypes.nonNull(own), true), formatSymType(m_symTypes.nullChecked(own), true), formatSymType(nullable, true), formatSymType(m_symTypes.nullChecked(nullable), true)};
+        };
+        std::vector<SymTypeId> ownerArgs;
+        if (m_types.isValid(owner)) {
+            extractSymArgsByDecl(recvSym, symDeclMangleOf(owner), ownerArgs);
         }
-        if (isAnyArgSymParamDependent(allArgSyms)) {
-            return m_symTypes.instDependent();
+        std::ranges::transform(ownerArgs, std::back_inserter(origin->ownerArgs), keyOf);
+        std::ranges::transform(typeArgs, std::back_inserter(origin->funcArgs), keyOf);
+    } else {
+        // 非泛型调用方的实参都是具体类型
+        auto keyOf = [&](TypeId type) {
+            const std::string raw = m_types.logicalTypeKey(type, true);
+            const std::string core = m_types.logicalTypeKey(m_types.unwrapNullable(type), true);
+            const bool isOpaque = isNullCheckOpaque(type);
+            return ArgKey{raw, core, isOpaque ? raw : core, core + "?", isOpaque ? core + "?" : core};
+        };
+        const TypeId recvType = call.object ? m_types.unwrapNullable(call.object->type) : INVALID_TYPE_ID;
+        if (m_types.isValid(owner) && m_types.isValid(recvType) && m_types.canonicalOf(recvType) == owner) {
+            std::ranges::transform(m_types.get(recvType).genericDisplayArgs, std::back_inserter(origin->ownerArgs), keyOf);
+        }
+        if (call.genericCall) {
+            std::ranges::transform(call.genericCall->arguments, std::back_inserter(origin->funcArgs), keyOf);
         }
     }
-    if (!m_symTypes.isValid(rawReturnSym)) {
-        return m_symTypes.unknown();
+    call.inlineOrigin = std::move(origin);
+}
+
+SymTypeId TypeChecker::resolveCallReturnSymType(const SymCallSite& site, HirExpr& call, SymTypeId rawReturnSym, bool hasMultipleCands) {
+    if (!m_symTypeActive) {
+        recordInlineOrigin(call, INVALID_SYM_TYPE_ID, {});
+        return INVALID_SYM_TYPE_ID;
     }
-    if (m_symTypes.containsUnknown(rawReturnSym)) {
-        return m_symTypes.unknown();
+    const auto argSyms = collectArgSyms(site, call.callArgs);
+    auto isOpen = [&](SymTypeId sym) { return m_symTypes.dependsOnTypeParam(sym) || m_symTypes.containsUnproven(sym); };
+    const bool anyOpen = (m_symTypes.isValid(site.recvSym) && isOpen(site.recvSym)) || std::any_of(argSyms.begin(), argSyms.end(), [&](const auto& a) { return isOpen(a.second); });
+    if (hasMultipleCands && anyOpen) {
+        recordInlineOrigin(call, INVALID_SYM_TYPE_ID, {});
+        return m_symTypes.instDependent();
+    }
+    std::vector<SymTypeId> typeArgs;
+    if (m_symTypes.dependsOnTypeParam(rawReturnSym) || (call.symbolId < m_funcSigs.size() && m_funcSigs[call.symbolId].isInline)) {
+        typeArgs = inferSymTypeArgs(site, argSyms, false);
+        recordInlineOrigin(call, site.recvSym, typeArgs);
     }
     if (m_symTypes.containsInstDependent(rawReturnSym)) {
         return m_symTypes.instDependent();
     }
+    if (m_symTypes.containsUnknown(rawReturnSym)) {
+        return m_symTypes.unknown();
+    }
     if (!m_symTypes.dependsOnTypeParam(rawReturnSym)) {
         return rawReturnSym;
     }
-    std::vector<SymTypeId> ownerSymArgs;
-    if (m_symTypes.isValid(declaringOwnerCanon == INVALID_TYPE_ID ? ownerSym : ownerSym)) {
-        (void)extractOwnerSymArgs(ownerSym, declaringOwnerCanon, ownerSymArgs);
+    // 被调侧的所属类型形参由接收者替换，函数形参由显式或推断出的逻辑类型实参替换，两者缺一即未知
+    return confineSymType(m_symTypes.substitute(rawReturnSym, makeCallSubst(site, rawReturnSym, std::move(typeArgs))));
+}
+
+SymTypeId TypeChecker::resolveCtorSymType(const SymCallSite& site, const std::vector<HirCallArgInit>& callArgs, const std::string& declMangle) {
+    if (!m_symTypeActive) {
+        return INVALID_SYM_TYPE_ID;
     }
-    // 只有显式类型实参或正式推断出的逻辑类型实参能证明返回值的形参来源；不得回退到 erased 具体类型
-    std::vector<SymTypeId> funcSymArgs;
-    if (!tps.empty()) {
-        std::vector<SymTypeId> explicitSymArgs;
-        if (!explicitTypeArgs.empty() && explicitTypeArgs.size() == tps.size()) {
-            explicitSymArgs.reserve(explicitTypeArgs.size());
-            bool ok = true;
-            for (const auto& ta : explicitTypeArgs) {
-                SymTypeId ts = resolveSymTypeName(ta, m_currentFile);
-                if (!m_symTypes.isValid(ts)) {
-                    ok = false;
-                    break;
-                }
-                explicitSymArgs.push_back(ts);
-            }
-            if (!ok) {
-                return m_symTypes.unknown();
-            }
-        }
-        if (!tryInferGenericSymArgs(tps, receiverAst, actualRecvSym, params, argSyms, retAst, expectedRetSym, explicitSymArgs, tmplFile, funcSymArgs)) {
-            return isAnyArgSymParamDependent(argSyms) || m_symTypes.dependsOnTypeParam(actualRecvSym) ? m_symTypes.unknown() : concreteSym(concreteFallbackRet);
-        }
+    const SymTypeId sym = m_symTypes.internGeneric(declMangle, inferSymTypeArgs(site, collectArgSyms(site, callArgs), false));
+    return m_symTypes.isValid(sym) ? confineSymType(sym) : m_symTypes.unknown();
+}
+
+SymTypeId TypeChecker::memberSymType(SymTypeId memberSym, SymTypeId recvSym, TypeId declOwner, TypeId resultType) {
+    if (!m_symTypes.isValid(memberSym)) {
+        // 声明不在任何形参环境中时，其具体类型就是声明类型；否则缺少登记即来源不明
+        const bool openDecl = m_types.isValid(declOwner) && (m_types.get(declOwner).isLocal || m_types.get(declOwner).isAnonymous || symDeclOfType(declOwner) != INVALID_SYM_DECL_ID);
+        return openDecl ? m_symTypes.unknown() : concreteSym(resultType);
     }
-    SymTypeId res = m_symTypes.substitute(rawReturnSym, ownerSymArgs, funcSymArgs);
-    if (!m_symTypes.isValid(res)) {
+    if (m_symTypes.containsInstDependent(memberSym) && !m_symTypes.dependsOnTypeParam(recvSym) && !m_symTypes.containsUnproven(recvSym)) {
+        return concreteSym(resultType);
+    }
+    return substituteOwnerSymType(memberSym, recvSym, declOwner);
+}
+
+SymTypeId TypeChecker::slotResultSymType(uint64_t ifaceHash, uint32_t slotIdx, SymTypeId recvSym, TypeId resultType) {
+    const TypeId iface = interfaceByHash(ifaceHash);
+    if (!m_types.isValid(iface)) {
         return m_symTypes.unknown();
     }
-    if (m_symTypes.containsUnknown(res) && !m_symTypes.dependsOnTypeParam(actualRecvSym) && !isAnyArgSymParamDependent(argSyms) && inferredConcreteArgs.size() == tps.size()) {
-        return concreteSym(concreteFallbackRet);
+    const auto& syms = m_interfaces.at(iface).slotRetSymTypes;
+    return memberSymType(slotIdx < syms.size() ? syms[slotIdx] : INVALID_SYM_TYPE_ID, recvSym, iface, resultType);
+}
+
+TypeId TypeChecker::interfaceByHash(uint64_t ifaceHash) {
+    for (; m_ifaceByHashCount < m_ifaceOrder.size(); ++m_ifaceByHashCount) {
+        const TypeId iface = m_ifaceOrder[m_ifaceByHashCount];
+        m_ifaceByHash.emplace(m_types.get(iface).typeHash, iface);
     }
-    return res;
+    auto it = m_ifaceByHash.find(ifaceHash);
+    return it != m_ifaceByHash.end() ? it->second : INVALID_TYPE_ID;
+}
+
+SymTypeId TypeChecker::calleeResultSymType(const HirExpr& call) {
+    if (call.symbolId >= m_funcSigs.size()) {
+        return m_symTypes.unknown();
+    }
+    const FuncSig& sig = m_funcSigs[call.symbolId];
+    const HirExpr* recv = call.object ? call.object.get() : ((sig.isMemberExtension && !call.callArgs.empty()) ? call.callArgs[0].value.get() : nullptr);
+    return funcResultSymType(call.symbolId, recv != nullptr ? symTypeOf(*recv) : INVALID_SYM_TYPE_ID, call.type);
+}
+
+SymTypeId TypeChecker::funcResultSymType(uint32_t funcId, SymTypeId recvSym, TypeId resultType) {
+    if (funcId >= m_funcSigs.size()) {
+        return m_symTypes.unknown();
+    }
+    const FuncSig& sig = m_funcSigs[funcId];
+    if (sig.astDecl != nullptr && !sig.astDecl->typeParams.empty()) {
+        // 泛型函数的类型实参只存在于调用点，此处没有证据
+        return m_symTypes.dependsOnTypeParam(sig.returnSymType) || !m_symTypes.isValid(sig.returnSymType) ? m_symTypes.unknown() : sig.returnSymType;
+    }
+    if (sig.isCtor && symDeclMangleOf(sig.ownerStructType).empty()) {
+        return concreteSym(sig.ownerStructType);
+    }
+    return memberSymType(sig.returnSymType, recvSym, sig.ownerStructType, resultType);
+}
+
+SymTypeId TypeChecker::operatorResultSymType(const OperatorMatch& op, SymTypeId recvSym) {
+    return op.isVirtual ? slotResultSymType(op.ifaceHash, op.slotIdx, recvSym, op.returnType) : funcResultSymType(op.funcId, recvSym, op.returnType);
+}
+
+SymTypeId TypeChecker::operatorParamSymType(const OperatorMatch& op, SymTypeId recvSym, size_t userIndex) {
+    const size_t concreteIndex = op.isVirtual ? userIndex : userIndex + 1u;
+    const TypeId type = concreteIndex < op.paramTypes.size() ? op.paramTypes[concreteIndex] : INVALID_TYPE_ID;
+    if (op.isVirtual) {
+        const TypeId iface = interfaceByHash(op.ifaceHash);
+        if (!m_types.isValid(iface)) {
+            return m_symTypes.unknown();
+        }
+        const auto& slots = m_interfaces.at(iface).slotParamSymTypes;
+        const bool known = op.slotIdx < slots.size() && userIndex < slots[op.slotIdx].size();
+        return memberSymType(known ? slots[op.slotIdx][userIndex] : INVALID_SYM_TYPE_ID, recvSym, iface, type);
+    }
+    if (op.funcId >= m_funcSigs.size()) {
+        return m_symTypes.unknown();
+    }
+    const FuncSig& sig = m_funcSigs[op.funcId];
+    return memberSymType(concreteIndex < sig.paramSymTypes.size() ? sig.paramSymTypes[concreteIndex] : INVALID_SYM_TYPE_ID, recvSym, sig.ownerStructType, type);
+}
+
+SymTypeId TypeChecker::propSymType(const PropMeta& prop, TypeId owner, SymTypeId ownerSym, TypeId resultType) {
+    return memberSymType(prop.symType, ownerSym, owner, resultType);
+}
+
+SymTypeId TypeChecker::variantFieldSymType(TypeId enumType, uint32_t ordinal, size_t field, SymTypeId enumSym, TypeId resultType) {
+    const auto& syms = m_structs[enumType].enumVariantFieldSymTypes;
+    const bool known = ordinal < syms.size() && field < syms[ordinal].size();
+    return memberSymType(known ? syms[ordinal][field] : INVALID_SYM_TYPE_ID, enumSym, enumType, resultType);
+}
+
+CallArgSyms TypeChecker::variantArgSymsOf(TypeId enumType, uint32_t ordinal, SymTypeId enumSym, const std::vector<TypeId>& fieldTypes) {
+    CallArgSyms out;
+    if (m_symTypeActive) {
+        for (size_t i = 0; i < fieldTypes.size(); ++i) {
+            out.params.push_back(variantFieldSymType(enumType, ordinal, i, enumSym, fieldTypes[i]));
+        }
+    }
+    return out;
+}
+
+SymTypeId TypeChecker::funcRefSymType(uint32_t funcId, SymTypeId recvSym, size_t firstParam, const std::vector<TypeId>& userParams, TypeId retType) {
+    if (!m_symTypeActive || funcId >= m_funcSigs.size()) {
+        return INVALID_SYM_TYPE_ID;
+    }
+    const FuncSig& sig = m_funcSigs[funcId];
+    std::vector<SymTypeId> params;
+    for (size_t i = 0; i < userParams.size(); ++i) {
+        const size_t full = firstParam + i;
+        params.push_back(memberSymType(full < sig.paramSymTypes.size() ? sig.paramSymTypes[full] : INVALID_SYM_TYPE_ID, recvSym, sig.ownerStructType, userParams[i]));
+    }
+    return m_symTypes.internFunction(false, params, funcResultSymType(funcId, recvSym, retType));
+}
+
+SymTypeId TypeChecker::slotRefSymType(const InterfaceMethodSig& slot, SymTypeId recvSym, bool openRecv) {
+    if (!m_symTypeActive) {
+        return INVALID_SYM_TYPE_ID;
+    }
+    std::vector<SymTypeId> params = slotArgSymsOf(slot, recvSym).params;
+    if (!openRecv) {
+        params.erase(params.begin());
+    }
+    return m_symTypes.internFunction(false, params, slotResultSymType(m_types.get(slot.declaringInterface).typeHash, slot.slotIdx, recvSym, slot.returnType));
+}
+
+SymTypeId TypeChecker::namedTypeSym(TypeId type) {
+    return m_symTypeActive && symDeclMangleOf(type).empty() ? concreteSym(type) : INVALID_SYM_TYPE_ID;
+}
+
+SymTypeId TypeChecker::extPropSymType(const ExtPropMatch& match, SymTypeId recvSym) {
+    // 成员扩展属性的类型以分派接收者所属声明的形参书写，与扩展接收者无关
+    const SymTypeId ownerSym = match.isMemberExt ? m_state.enclosingThisStack[match.dispatchThisIdx].symType : recvSym;
+    return m_symTypeActive ? funcResultSymType(match.prop->getterFuncId, ownerSym, match.prop->propType) : INVALID_SYM_TYPE_ID;
+}
+
+SymTypeId TypeChecker::enclosingTypeSym(TypeId type) {
+    if (!m_symTypeActive) {
+        return INVALID_SYM_TYPE_ID;
+    }
+    const auto it = m_structs.find(type);
+    const bool isOpen = it != m_structs.end() && it->second.astDecl != nullptr && !it->second.astDecl->typeParams.empty();
+    return isOpen ? confineSymType(makeOwnerSelfSymType(type, *it->second.astDecl)) : concreteSym(type);
+}
+
+SymTypeId TypeChecker::safeReceiverSymType(const HirExpr& recv, bool isResult) {
+    if (!m_symTypeActive) {
+        return INVALID_SYM_TYPE_ID;
+    }
+    const SymTypeId recvSym = m_symTypes.nonNull(symTypeOf(recv));
+    if (!isResult) {
+        return recvSym;
+    }
+    const SymTypeNode& node = m_symTypes.get(recvSym);
+    return node.kind == SymTypeKind::Generic && node.args.size() == 2u ? node.args[0] : m_symTypes.unknown();
+}
+
+SymTypeId TypeChecker::resultErrSymType(const HirExpr& result) {
+    const SymTypeNode& node = m_symTypes.get(m_symTypes.unwrapNullable(symTypeOf(result)));
+    return node.kind == SymTypeKind::Generic && node.args.size() == 2u ? node.args[1] : m_symTypes.unknown();
+}
+
+void TypeChecker::attachFuncRefSym(HirExpr& closure, SymTypeId signatureSym, TypeId expectedType) {
+    if (!m_symTypeActive || closure.closureFunc == nullptr) {
+        return;
+    }
+    const size_t paramCount = closure.closureFunc->params.size() - 1u;
+    auto usable = [&](SymTypeId sym) {
+        const SymTypeNode& node = m_symTypes.get(sym);
+        return node.kind == SymTypeKind::Function && node.args.size() == paramCount && !m_symTypes.containsUnproven(sym);
+    };
+    SymTypeId fnSym = signatureSym;
+    if (!usable(fnSym)) {
+        fnSym = m_types.isValid(unwrapFunExpected(expectedType)) ? m_symTypes.unwrapNullable(expectedSymOf(expectedType)) : INVALID_SYM_TYPE_ID;
+    }
+    if (!usable(fnSym)) {
+        fnSym = independentConcreteSym(closure.type);
+    }
+    const SymTypeNode node = m_symTypes.get(fnSym);
+    const bool isFn = node.kind == SymTypeKind::Function;
+    closure.symType = fnSym;
+    fillClosureLogicalKeysFromSym(*closure.closureFunc, isFn ? node.args : std::vector<SymTypeId>(paramCount, m_symTypes.unknown()), isFn ? node.ret : m_symTypes.unknown(), fnSym);
+}
+
+SymTypeId TypeChecker::elemSymType(SymTypeId containerSym) const {
+    const SymTypeNode& node = m_symTypes.get(m_symTypes.unwrapNullable(containerSym));
+    switch (node.kind) {
+    case SymTypeKind::InlineArray:
+    case SymTypeKind::Range:
+    case SymTypeKind::RawArray:
+    case SymTypeKind::BuiltinArray:
+        return node.elem;
+    case SymTypeKind::InstDependent:
+        return m_symTypes.instDependent();
+    default:
+        return m_symTypes.unknown();
+    }
+}
+
+SymTypeId TypeChecker::bindDestructureComponent(TypeId srcType, SymTypeId srcSym, size_t index, const SourceLoc& loc, HirDestructureBinding& out) {
+    const std::string compName = "component" + std::to_string(index + 1u);
+    const auto& meta = m_structs[srcType];
+    uint32_t matched = INVALID_LIR_ID;
+    if (auto mit = meta.methodOverloads.find(compName); mit != meta.methodOverloads.end()) {
+        for (uint32_t mid : mit->second) {
+            if (m_funcSigs[mid].paramTypes.size() == 1u) {
+                matched = mid;
+                break;
+            }
+        }
+    }
+    if (matched == INVALID_LIR_ID) {
+        diagError(m_currentFile, loc, "type '" + m_types.nameOf(srcType) + "' has no '" + compName + "()' for destructuring");
+        return INVALID_SYM_TYPE_ID;
+    }
+    if (!m_funcChecked[matched] && m_funcSigs[matched].astDecl != nullptr) {
+        checkFunction(matched, *m_hirMod);
+    }
+    out.componentFuncId = matched;
+    out.varType = m_funcSigs[matched].returnType;
+    if (auto lrit = meta.logicalMethodRetTypes.find(matched); lrit != meta.logicalMethodRetTypes.end() && m_types.isValid(lrit->second)) {
+        out.varType = lrit->second;
+    }
+    return m_symTypeActive ? funcResultSymType(matched, srcSym, out.varType) : INVALID_SYM_TYPE_ID;
+}
+
+SymTypeId TypeChecker::forElemSymType(const HirStmt& loop, SymTypeId iterableSym, TypeId elemType) {
+    if (loop.forIsIndexedList) {
+        return funcResultSymType(loop.forListGetFn, iterableSym, elemType);
+    }
+    if (loop.forIsIndexedSlice) {
+        std::vector<SymTypeId> args;
+        extractSymArgsByDecl(iterableSym, symDeclMangleOf(loop.iterable->type), args);
+        return args.size() == 1u ? args[0] : m_symTypes.unknown();
+    }
+    if (loop.forIsIterator) {
+        const SymTypeId iterSym = loop.forIteratorVirtual ? slotResultSymType(loop.forIteratorIfaceHash, loop.forIteratorSlotIdx, iterableSym, loop.forIterObjType) : funcResultSymType(loop.forIteratorFn, iterableSym, loop.forIterObjType);
+        return loop.forNextVirtual ? slotResultSymType(loop.forNextIfaceHash, loop.forNextSlotIdx, iterSym, elemType) : funcResultSymType(loop.forNextFn, iterSym, elemType);
+    }
+    return loop.iterable->type == m_types.stringType() ? concreteSym(elemType) : elemSymType(iterableSym);
+}
+
+bool TypeChecker::isNullCheckOpaque(TypeId type) const {
+    const TypeKind kind = m_types.get(m_types.unwrapNullable(type)).kind;
+    return kind == TypeKind::AnyRef || kind == TypeKind::Interface || kind == TypeKind::Function;
+}
+
+bool TypeChecker::mayBeNullable(TypeId type, SymTypeId sym) {
+    return m_types.isNullable(type) || (m_symTypeActive && m_symTypes.isValid(sym) && m_symTypes.nonNull(sym) != sym);
+}
+
+bool TypeChecker::dependsOnInstance(SymTypeId sym) const {
+    return m_symTypes.dependsOnTypeParam(sym) || m_symTypes.containsUnproven(sym);
+}
+
+bool TypeChecker::symParamImplements(SymTypeId param, TypeId iface) const {
+    for (const auto& sc : m_symTypeParamStack) {
+        for (const auto& [name, sym] : sc.bindings) {
+            if (sym == param) {
+                const auto bit = sc.declBounds.find(name);
+                return bit != sc.declBounds.end() && m_types.isSubtype(bit->second, iface);
+            }
+        }
+    }
+    return false;
+}
+
+// 类型检查按各实例的实参决定收窄是否生效，契约只能采信对所有实例都成立的结论。类皆为 final，因此只有 AnyRef 与接口能够真正收窄
+TypeChecker::SymNarrowing TypeChecker::classifyNarrowing(SymTypeId src, TypeId srcType, SymTypeId target, TypeId targetType) {
+    if (m_symTypes.containsUnproven(src) || m_symTypes.containsUnproven(target)) {
+        return SymNarrowing::PerInstance;
+    }
+    const SymTypeId s = m_symTypes.unwrapNullable(src);
+    const SymTypeId t = m_symTypes.unwrapNullable(target);
+    const SymTypeNode sn = m_symTypes.get(s);
+    const SymTypeKind tk = m_symTypes.get(t).kind;
+    if (s == t) {
+        return SymNarrowing::Always;
+    }
+    if (sn.kind == SymTypeKind::TypeParam || sn.kind == SymTypeKind::NonNull || sn.kind == SymTypeKind::NullChecked) {
+        return SymNarrowing::PerInstance;
+    }
+    const TypeId st = m_types.unwrapNullable(srcType);
+    const TypeId tt = m_types.unwrapNullable(targetType);
+    if (st == m_types.anyRefType()) {
+        return sn.kind == SymTypeKind::Concrete ? SymNarrowing::Always : SymNarrowing::PerInstance;
+    }
+    if (m_types.get(st).kind != TypeKind::Interface) {
+        return SymNarrowing::Never;
+    }
+    const bool isStable = !m_symTypes.dependsOnTypeParam(s);
+    if (tk == SymTypeKind::TypeParam || tk == SymTypeKind::NonNull || tk == SymTypeKind::NullChecked) {
+        return isStable && symParamImplements(m_symTypes.unwrapNonNull(t), st) ? SymNarrowing::Always : SymNarrowing::PerInstance;
+    }
+    if (!m_types.isNullable(srcType) && m_types.get(tt).kind == TypeKind::Interface) {
+        return SymNarrowing::Always;
+    }
+    if (sn.kind != SymTypeKind::Generic || (isStable && !m_symTypes.dependsOnTypeParam(t))) {
+        return m_types.isSubtype(tt, st) ? SymNarrowing::Always : SymNarrowing::Never;
+    }
+    std::vector<SymTypeId> args;
+    return extractSymArgsByDecl(t, sn.declMangle, args) && args == sn.args ? SymNarrowing::Always : SymNarrowing::PerInstance;
+}
+
+SymTypeId TypeChecker::instanceNarrowed() {
+    m_state.hasInstanceNarrowing = true;
+    return m_symTypes.unknown();
+}
+
+SymTypeId TypeChecker::narrowedSymType(SymTypeId src, TypeId srcType, SymTypeId target, TypeId targetType) {
+    if (m_symTypes.isSameCore(src, target)) {
+        return m_symTypes.narrower(src, target);
+    }
+    // 对非空值检查可空目标不改变类型；目标是否可空随实例变化时不能下结论
+    if (m_symTypes.nonNull(src) == src && m_symTypes.nonNull(target) != target) {
+        return m_symTypes.isNullable(target) ? src : instanceNarrowed();
+    }
+    switch (classifyNarrowing(src, srcType, target, targetType)) {
+    case SymNarrowing::Always:
+        return target;
+    case SymNarrowing::Never:
+        // 只有实参恰好相等的实例才会同时去空，此时可空性不能一概而论
+        return m_symTypes.isNullable(src) && (dependsOnInstance(src) || dependsOnInstance(target)) ? instanceNarrowed() : src;
+    default:
+        return instanceNarrowed();
+    }
+}
+
+SymTypeId TypeChecker::stackedFactSym(const SmartCastFact& prior, const SmartCastFact& next, bool isReplaced) {
+    const SymTypeId p = prior.narrowedSym;
+    const SymTypeId n = m_symTypes.isValid(next.narrowedSym) ? next.narrowedSym : m_symTypes.unknown();
+    if (m_symTypes.isSameCore(p, n)) {
+        return m_symTypes.narrower(p, n);
+    }
+    if (m_symTypes.containsUnproven(p) || m_symTypes.containsUnproven(n)) {
+        return instanceNarrowed();
+    }
+    if (!m_symTypes.dependsOnTypeParam(p) && !m_symTypes.dependsOnTypeParam(n)) {
+        return isReplaced ? n : p;
+    }
+    // 前一结论只有严格窄于后一结论时才会保留；后者为 final 类型或前者为 AnyRef 时不可能发生
+    const SymTypeKind nk = m_symTypes.get(n).kind;
+    const bool isFinal = (nk == SymTypeKind::Concrete || nk == SymTypeKind::Generic) && m_types.isValid(next.narrowedType) && next.narrowedType != m_types.anyRefType() && m_types.get(next.narrowedType).kind != TypeKind::Interface;
+    const bool isAnyRef = m_symTypes.get(m_symTypes.unwrapNullable(p)).concreteType == m_types.anyRefType();
+    // 前者为非空 AnyRef 而后者可空时，只有后者恰为 AnyRef? 的实例保留前者
+    return isFinal || (isAnyRef && (m_symTypes.isNullable(p) || m_symTypes.nonNull(n) == n)) ? n : instanceNarrowed();
+}
+
+SymTypeId TypeChecker::assignedSymType(SymTypeId target, SymTypeId value) {
+    if (m_symTypes.isSameCore(target, value)) {
+        return m_symTypes.narrower(target, value);
+    }
+    // 赋值只在变量可空而右值非空时收窄
+    if (m_symTypes.nonNull(target) == target || m_symTypes.isNullable(value)) {
+        return target;
+    }
+    return m_symTypes.isNullable(target) && m_symTypes.nonNull(value) == value ? value : instanceNarrowed();
+}
+
+SymTypeId TypeChecker::checkTargetSymType(const AstTypeName& target, TypeId targetType, bool isVariant) {
+    if (!m_symTypeActive) {
+        return INVALID_SYM_TYPE_ID;
+    }
+    const SymTypeId sym = isVariant ? independentConcreteSym(targetType) : resolveSymTypeName(target, m_currentFile);
+    return m_symTypes.isValid(sym) ? sym : m_symTypes.unknown();
+}
+
+SymTypeId TypeChecker::bindingSymType(const AstTypeName* annot, SymTypeId valueSym) {
+    if (!m_symTypeActive) {
+        return INVALID_SYM_TYPE_ID;
+    }
+    const SymTypeId sym = annot != nullptr ? resolveSymTypeName(*annot, m_currentFile) : valueSym;
+    return m_symTypes.isValid(sym) ? sym : m_symTypes.unknown();
+}
+
+SymTypeId TypeChecker::symTypeOf(const HirExpr& expr) {
+    if (m_symTypes.isValid(expr.symType)) {
+        return expr.symType;
+    }
+    return m_symTypeActive ? deriveFallbackSymType(expr) : concreteSym(expr.type);
 }
 
 SymTypeId TypeChecker::deriveFallbackSymType(const HirExpr& expr) {
-    // 集中保守兜底：仅对语言上固定类型的表达式推导具体类型，其余未知表达式一律标记 Unknown 避免占位相等放行
+    auto symOf = [&](const std::unique_ptr<HirExpr>& child) { return child ? symTypeOf(*child) : m_symTypes.unknown(); };
+    // 节点未登记符号类型时按其语义推导：语言固定类型直接给出，调用取自真实被调声明，其余一律 Unknown，不以占位相等放行
     switch (expr.kind) {
     case HirExpr::Kind::IntLit:
     case HirExpr::Kind::FloatLit:
@@ -1891,7 +2573,6 @@ SymTypeId TypeChecker::deriveFallbackSymType(const HirExpr& expr) {
     case HirExpr::Kind::StringLit:
     case HirExpr::Kind::StringTemplate:
     case HirExpr::Kind::UnitLit:
-    case HirExpr::Kind::NullLit:
     case HirExpr::Kind::TypeCheck:
     case HirExpr::Kind::RefEq:
     case HirExpr::Kind::RefNeq:
@@ -1919,44 +2600,83 @@ SymTypeId TypeChecker::deriveFallbackSymType(const HirExpr& expr) {
     case HirExpr::Kind::TypeWitnessConst:
     case HirExpr::Kind::TypeWitnessDeriveNullable:
         return concreteSym(expr.type);
-    case HirExpr::Kind::NullableWrap:
-        if (expr.operand && m_symTypes.isValid(expr.operand->symType)) {
-            return m_symTypes.internNullable(expr.operand->symType);
+    case HirExpr::Kind::NullLit:
+        // 字面量 null 的类型已按目标提升，但它本身不能证明目标的来源
+        return concreteSym(m_types.nullableNothingType());
+    case HirExpr::Kind::GetSingleton:
+    case HirExpr::Kind::GlobalRef:
+        // 单例与顶层变量不在任何形参环境中，具体类型就是声明类型
+        return concreteSym(expr.type);
+    case HirExpr::Kind::StructConstruct:
+    case HirExpr::Kind::ClassAlloc:
+    case HirExpr::Kind::EnumConstruct:
+        return m_types.isValid(expr.type) && symDeclMangleOf(expr.type).empty() ? concreteSym(expr.type) : independentConcreteSym(expr.type);
+    case HirExpr::Kind::ClosureCreate:
+    case HirExpr::Kind::RawArrayAlloc:
+    case HirExpr::Kind::ArrayInitLambda:
+    case HirExpr::Kind::ArrayInitList:
+        return independentConcreteSym(expr.type);
+    case HirExpr::Kind::Call:
+    case HirExpr::Kind::MethodCall:
+        return calleeResultSymType(expr);
+    case HirExpr::Kind::PropGetCall:
+        return expr.isVirtualProp ? slotResultSymType(expr.vcallIfaceHash, expr.vcallSlotIdx, symOf(expr.object), expr.type) : calleeResultSymType(expr);
+    case HirExpr::Kind::VirtualCall:
+        return slotResultSymType(expr.vcallIfaceHash, expr.vcallSlotIdx, symOf(expr.object), expr.type);
+    case HirExpr::Kind::ClosureCall: {
+        const SymTypeId fs = m_symTypes.unwrapNullable(symOf(expr.object));
+        if (m_symTypes.get(fs).kind == SymTypeKind::Function) {
+            return m_symTypes.get(fs).ret;
         }
-        return m_symTypes.unknown();
+        return m_symTypes.isInstDependent(fs) ? fs : m_symTypes.unknown();
+    }
+    case HirExpr::Kind::Unary:
+        return expr.unaryOp == UnaryOp::Not ? concreteSym(expr.type) : symOf(expr.operand);
+    case HirExpr::Kind::IntInv:
+        return symOf(expr.operand);
+    case HirExpr::Kind::Binary:
+        switch (expr.binaryOp) {
+        case HirBinaryOp::Mul:
+        case HirBinaryOp::Div:
+        case HirBinaryOp::Rem:
+        case HirBinaryOp::Add:
+        case HirBinaryOp::Sub:
+        case HirBinaryOp::BitAnd:
+        case HirBinaryOp::BitOr:
+        case HirBinaryOp::BitXor:
+        case HirBinaryOp::Shl:
+        case HirBinaryOp::Shr:
+        case HirBinaryOp::Ushr:
+        case HirBinaryOp::RangeStep:
+            return symOf(expr.lhs);
+        case HirBinaryOp::RangeTo:
+        case HirBinaryOp::RangeUntil:
+        case HirBinaryOp::RangeDownTo:
+            return m_symTypes.internRange(symOf(expr.lhs));
+        default:
+            return concreteSym(expr.type);
+        }
+    case HirExpr::Kind::NullableWrap:
+        return m_symTypes.internNullable(symOf(expr.operand ? expr.operand : expr.object));
     case HirExpr::Kind::NullableUnwrap:
     case HirExpr::Kind::NullAssert:
-        if (expr.operand && m_symTypes.isValid(expr.operand->symType)) {
-            return m_symTypes.unwrapNullable(expr.operand->symType);
-        }
-        return m_symTypes.unknown();
+        return m_symTypes.nonNull(symOf(expr.operand ? expr.operand : expr.object));
     case HirExpr::Kind::UncheckedRefCast:
     case HirExpr::Kind::SmartCastRef:
     case HirExpr::Kind::LateinitCheck:
     case HirExpr::Kind::ObjGuard:
-        if (expr.operand && m_symTypes.isValid(expr.operand->symType)) {
-            return expr.operand->symType;
-        }
-        if (expr.object && m_symTypes.isValid(expr.object->symType)) {
-            return expr.object->symType;
-        }
-        return m_symTypes.unknown();
+        return symOf(expr.operand ? expr.operand : expr.object);
     case HirExpr::Kind::Block:
-        if (expr.tailExpr && m_symTypes.isValid(expr.tailExpr->symType)) {
-            return expr.tailExpr->symType;
+        if (expr.tailExpr) {
+            return symOf(expr.tailExpr);
         }
-        if (expr.type == m_types.unitType() || expr.type == m_types.nothingType()) {
-            return concreteSym(expr.type);
-        }
-        return m_symTypes.unknown();
-    case HirExpr::Kind::GetSingleton:
-        return concreteSym(expr.type);
+        return expr.type == m_types.unitType() || expr.type == m_types.nothingType() ? concreteSym(expr.type) : m_symTypes.unknown();
     default:
         return m_symTypes.unknown();
     }
 }
 
-TypeId TypeChecker::symTypeToTypeId(SymTypeId sid, const std::vector<TypeId>& ownerRawArgs, const std::vector<TypeId>& funcRawArgs, const SourceLoc& loc, const std::string& file) {
+TypeId TypeChecker::symTypeToTypeId(SymTypeId sid, SymDeclId ownerDecl, const std::vector<TypeId>& ownerRawArgs, const SourceLoc& loc, const std::string& file) {
     if (!m_symTypes.isValid(sid)) {
         return INVALID_TYPE_ID;
     }
@@ -1965,12 +2685,10 @@ TypeId TypeChecker::symTypeToTypeId(SymTypeId sid, const std::vector<TypeId>& ow
     case SymTypeKind::Concrete:
         return node.concreteType;
     case SymTypeKind::TypeParam:
-        if (node.isOwnerParam) {
-            return node.paramIndex < ownerRawArgs.size() ? ownerRawArgs[node.paramIndex] : INVALID_TYPE_ID;
-        }
-        return node.paramIndex < funcRawArgs.size() ? funcRawArgs[node.paramIndex] : INVALID_TYPE_ID;
+        // 只认所属声明自身的形参，其他声明的同编号形参不得按位置取用实参
+        return node.paramDecl == ownerDecl && node.paramIndex < ownerRawArgs.size() ? ownerRawArgs[node.paramIndex] : INVALID_TYPE_ID;
     case SymTypeKind::Nullable: {
-        TypeId e = symTypeToTypeId(node.elem, ownerRawArgs, funcRawArgs, loc, file);
+        TypeId e = symTypeToTypeId(node.elem, ownerDecl, ownerRawArgs, loc, file);
         if (!m_types.isValid(e)) {
             return INVALID_TYPE_ID;
         }
@@ -1979,20 +2697,26 @@ TypeId TypeChecker::symTypeToTypeId(SymTypeId sid, const std::vector<TypeId>& ow
         }
         return m_types.isNullable(e) ? e : m_types.internNullable(e);
     }
+    case SymTypeKind::NonNull:
+        return m_types.unwrapNullable(symTypeToTypeId(node.elem, ownerDecl, ownerRawArgs, loc, file));
+    case SymTypeKind::NullChecked: {
+        const TypeId e = symTypeToTypeId(node.elem, ownerDecl, ownerRawArgs, loc, file);
+        return isNullCheckOpaque(e) ? e : m_types.unwrapNullable(e);
+    }
     case SymTypeKind::InlineArray: {
-        TypeId e = symTypeToTypeId(node.elem, ownerRawArgs, funcRawArgs, loc, file);
+        TypeId e = symTypeToTypeId(node.elem, ownerDecl, ownerRawArgs, loc, file);
         return m_types.isValid(e) ? m_types.internArray(e, node.arrayLen) : INVALID_TYPE_ID;
     }
     case SymTypeKind::Range: {
-        TypeId e = symTypeToTypeId(node.elem, ownerRawArgs, funcRawArgs, loc, file);
+        TypeId e = symTypeToTypeId(node.elem, ownerDecl, ownerRawArgs, loc, file);
         return m_types.isValid(e) ? m_types.internRange(e) : INVALID_TYPE_ID;
     }
     case SymTypeKind::RawArray: {
-        TypeId e = symTypeToTypeId(node.elem, ownerRawArgs, funcRawArgs, loc, file);
+        TypeId e = symTypeToTypeId(node.elem, ownerDecl, ownerRawArgs, loc, file);
         return m_types.isValid(e) ? m_types.internRawArray(e) : INVALID_TYPE_ID;
     }
     case SymTypeKind::BuiltinArray: {
-        TypeId e = symTypeToTypeId(node.elem, ownerRawArgs, funcRawArgs, loc, file);
+        TypeId e = symTypeToTypeId(node.elem, ownerDecl, ownerRawArgs, loc, file);
         if (!m_types.isValid(e)) {
             return INVALID_TYPE_ID;
         }
@@ -2002,20 +2726,20 @@ TypeId TypeChecker::symTypeToTypeId(SymTypeId sid, const std::vector<TypeId>& ow
         std::vector<TypeId> ps;
         ps.reserve(node.args.size());
         for (SymTypeId p : node.args) {
-            TypeId pt = symTypeToTypeId(p, ownerRawArgs, funcRawArgs, loc, file);
+            TypeId pt = symTypeToTypeId(p, ownerDecl, ownerRawArgs, loc, file);
             if (!m_types.isValid(pt)) {
                 return INVALID_TYPE_ID;
             }
             ps.push_back(pt);
         }
-        TypeId rt = symTypeToTypeId(node.ret, ownerRawArgs, funcRawArgs, loc, file);
+        TypeId rt = symTypeToTypeId(node.ret, ownerDecl, ownerRawArgs, loc, file);
         return m_types.isValid(rt) ? m_types.internFunction(ps, rt, node.isReceiverFunc) : INVALID_TYPE_ID;
     }
     case SymTypeKind::Generic: {
         std::vector<TypeId> gs;
         gs.reserve(node.args.size());
         for (SymTypeId a : node.args) {
-            TypeId ga = symTypeToTypeId(a, ownerRawArgs, funcRawArgs, loc, file);
+            TypeId ga = symTypeToTypeId(a, ownerDecl, ownerRawArgs, loc, file);
             if (!m_types.isValid(ga)) {
                 return INVALID_TYPE_ID;
             }
@@ -2074,48 +2798,39 @@ void TypeChecker::fillCaptureIdentityLogicalKeys(HirCaptureIdentity& cid, const 
     }
 }
 
-TypeChecker::SymTypeParamScope TypeChecker::makeTypeSymParamScope(const AstTypeDecl& decl, const std::string& file, bool isOwner) {
+TypeChecker::SymTypeParamScope TypeChecker::makeSymParamScope(const void* decl, const std::vector<AstTypeParam>& typeParams, const std::vector<AstWhereConstraint>& whereConstraints, const std::string& file, bool isOwner) {
     SymTypeParamScope sc;
-    for (size_t i = 0; i < decl.typeParams.size(); ++i) {
-        const auto& tp = decl.typeParams[i];
-        SymTypeId sym = m_symTypes.internTypeParam(isOwner, static_cast<uint32_t>(i));
-        sc.bindings.emplace(tp.name, sym);
-        sc.isOwnerParam.emplace(tp.name, isOwner);
-        sc.declFiles.emplace(tp.name, file);
+    sc.frame = SymDeclFrame{symDeclOf(decl), isOwner};
+    auto isPlainNamed = [](const AstTypeName& t) { return t.typeArgs.empty() && !t.isFuncType && !t.isReceiverFuncType; };
+    for (size_t i = 0; i < typeParams.size(); ++i) {
+        const auto& tp = typeParams[i];
         std::vector<const AstTypeName*> astBounds;
         if (tp.hasUpperBound) {
             astBounds.push_back(&tp.upperBound);
         }
-        for (const auto& wc : decl.whereConstraints) {
+        for (const auto& wc : whereConstraints) {
             if (wc.paramName == tp.name) {
                 astBounds.push_back(&wc.bound);
             }
         }
-        // 解析声明级上界（仅限不含本声明自身类型参数的简单非 AnyValue 上界）
-        bool hasNonTrivial = false;
+        // 登记首个非泛型的命名上界；AnyRef 与接口上界都排除可空实参，AnyValue 与无约束则允许
+        TypeId boundTid = INVALID_TYPE_ID;
+        bool isNonNull = false;
         for (const AstTypeName* btn : astBounds) {
-            if (!(btn->name == "AnyRef" || btn->name == "AnyValue") || !btn->typeArgs.empty() || btn->isFuncType) {
-                hasNonTrivial = true;
-                break;
+            if (isPlainNamed(*btn) && btn->name == "AnyValue") {
+                continue;
+            }
+            const TypeId named = isPlainNamed(*btn) ? lookupNamedType(btn->name, file) : INVALID_TYPE_ID;
+            isNonNull = isNonNull || !btn->typeArgs.empty() || btn->name == "AnyRef" || m_types.isReference(named);
+            if (!m_types.isValid(boundTid) && btn->name != "AnyRef") {
+                boundTid = named;
             }
         }
-        if (hasNonTrivial) {
-            TypeId boundTid = INVALID_TYPE_ID;
-            for (const AstTypeName* btn : astBounds) {
-                if ((btn->name == "AnyRef" || btn->name == "AnyValue") && btn->typeArgs.empty() && !btn->isFuncType) {
-                    continue;
-                }
-                if (btn->typeArgs.empty() && !btn->isFuncType && !btn->isReceiverFuncType) {
-                    TypeId found = lookupNamedType(btn->name, file);
-                    if (m_types.isValid(found)) {
-                        boundTid = found;
-                        break;
-                    }
-                }
-            }
-            if (m_types.isValid(boundTid)) {
-                sc.declBounds.emplace(tp.name, boundTid);
-            }
+        sc.bindings.emplace(tp.name, m_symTypes.internTypeParam(sc.frame.decl, isOwner, static_cast<uint32_t>(i), isNonNull));
+        sc.isOwnerParam.emplace(tp.name, isOwner);
+        sc.declFiles.emplace(tp.name, file);
+        if (m_types.isValid(boundTid)) {
+            sc.declBounds.emplace(tp.name, boundTid);
         }
         if (!astBounds.empty()) {
             sc.declBoundAsts.emplace(tp.name, std::move(astBounds));
@@ -2124,53 +2839,19 @@ TypeChecker::SymTypeParamScope TypeChecker::makeTypeSymParamScope(const AstTypeD
     return sc;
 }
 
+TypeChecker::SymTypeParamScope TypeChecker::makeTypeSymParamScope(const AstTypeDecl& decl, const std::string& file, bool isOwner) {
+    return makeSymParamScope(&decl, decl.typeParams, decl.whereConstraints, file, isOwner);
+}
+
 TypeChecker::SymTypeParamScope TypeChecker::makeFuncSymParamScope(const AstFuncDecl& decl, const std::string& file) {
-    SymTypeParamScope sc;
-    for (size_t i = 0; i < decl.typeParams.size(); ++i) {
-        const auto& tp = decl.typeParams[i];
-        SymTypeId sym = m_symTypes.internTypeParam(false, static_cast<uint32_t>(i));
-        sc.bindings.emplace(tp.name, sym);
-        sc.isOwnerParam.emplace(tp.name, false);
-        sc.declFiles.emplace(tp.name, file);
-        std::vector<const AstTypeName*> astBounds;
-        if (tp.hasUpperBound) {
-            astBounds.push_back(&tp.upperBound);
-        }
-        for (const auto& wc : decl.whereConstraints) {
-            if (wc.paramName == tp.name) {
-                astBounds.push_back(&wc.bound);
-            }
-        }
-        bool hasNonTrivial = false;
-        for (const AstTypeName* btn : astBounds) {
-            if (!(btn->name == "AnyRef" || btn->name == "AnyValue") || !btn->typeArgs.empty() || btn->isFuncType) {
-                hasNonTrivial = true;
-                break;
-            }
-        }
-        if (hasNonTrivial) {
-            TypeId boundTid = INVALID_TYPE_ID;
-            for (const AstTypeName* btn : astBounds) {
-                if ((btn->name == "AnyRef" || btn->name == "AnyValue") && btn->typeArgs.empty() && !btn->isFuncType) {
-                    continue;
-                }
-                if (btn->typeArgs.empty() && !btn->isFuncType && !btn->isReceiverFuncType) {
-                    TypeId found = lookupNamedType(btn->name, file);
-                    if (m_types.isValid(found)) {
-                        boundTid = found;
-                        break;
-                    }
-                }
-            }
-            if (m_types.isValid(boundTid)) {
-                sc.declBounds.emplace(tp.name, boundTid);
-            }
-        }
-        if (!astBounds.empty()) {
-            sc.declBoundAsts.emplace(tp.name, std::move(astBounds));
-        }
+    return makeSymParamScope(&decl, decl.typeParams, decl.whereConstraints, file, false);
+}
+
+TypeChecker::SymEnvironment TypeChecker::enterOwnerSymEnvironment(const AstTypeDecl* decl, const std::string& file) {
+    if (decl == nullptr || decl->typeParams.empty()) {
+        return SymEnvironment(*this, m_symTypeParamStack, m_symTypeActive);
     }
-    return sc;
+    return SymEnvironment(*this, {makeTypeSymParamScope(*decl, file, true)}, true);
 }
 
 SymTypeId TypeChecker::makeOwnerSelfSymType(TypeId canonTid, const AstTypeDecl& decl) {
@@ -2181,13 +2862,12 @@ SymTypeId TypeChecker::makeOwnerSelfSymType(TypeId canonTid, const AstTypeDecl& 
     if (ti.genericBaseName.empty() || decl.typeParams.empty()) {
         return concreteSym(canonTid);
     }
-    std::string base = !ti.genericDeclMangle.empty() ? ti.genericDeclMangle : (!ti.mangleName.empty() ? ti.mangleName.substr(0, ti.mangleName.find('$')) : ti.genericBaseName);
     std::vector<SymTypeId> args;
     args.reserve(decl.typeParams.size());
     for (size_t i = 0; i < decl.typeParams.size(); ++i) {
-        args.push_back(m_symTypes.internTypeParam(true, static_cast<uint32_t>(i)));
+        args.push_back(m_symTypes.internTypeParam(symDeclOf(&decl), true, static_cast<uint32_t>(i)));
     }
-    return m_symTypes.internGeneric(base, args);
+    return m_symTypes.internGeneric(symDeclMangleOf(canonTid), args);
 }
 
 void TypeChecker::populateSymBindingsForView(StructMeta& vmeta, TypeId canonTid, TypeId viewTid, const AstTypeDecl& decl, const std::vector<TypeId>& rawArgs, const std::string& file) {
@@ -2209,7 +2889,7 @@ void TypeChecker::populateSymBindingsForView(StructMeta& vmeta, TypeId canonTid,
         if (vmeta.logicalFieldTypes.contains(pname)) {
             continue;
         }
-        TypeId resolved = symTypeToTypeId(pm.symType, rawArgs, {}, decl.loc, file);
+        TypeId resolved = symTypeToTypeId(pm.symType, symDeclOf(&decl), rawArgs, decl.loc, file);
         if (m_types.isValid(resolved)) {
             vmeta.logicalFieldTypes[pname] = resolved;
         }
@@ -2228,7 +2908,10 @@ HirModule::GenericDeclLogicalKeys TypeChecker::buildGenericDeclLogicalKeys(TypeI
         return out;
     }
     // 统一从正式类型检查保留的 SymType 构造声明级逻辑契约键（无论全特化、共享还是拆分实例均保留 #param:<i>）
-    auto fmtDecl = [&](SymTypeId sid) -> std::string { return m_symTypes.format(sid, false, m_types); };
+    // 声明级契约只能引用本声明自身的形参；其余形参已脱离原声明，与来源未知同样处理
+    const SymDeclScope declScope{SymDeclFrame{symDeclOfType(canon), true}};
+    auto fmtDecl = [&](SymTypeId sid) -> std::string { return m_symTypes.format(sid, false, m_types, declScope); };
+    auto own = [&](SymTypeId sid) -> SymTypeId { return m_symTypes.isValid(sid) && !m_symTypes.isClosedOver(sid, declScope) ? m_symTypes.unknown() : sid; };
     auto formatSubField = [&](const StructFieldInfo& ownerField, SymTypeId ownerSym, uint32_t relOffset, TypeId sfConcrete) -> std::string {
         if (!m_symTypes.isValid(ownerSym)) {
             out.hasUnprovenEvidence = true;
@@ -2260,6 +2943,7 @@ HirModule::GenericDeclLogicalKeys TypeChecker::buildGenericDeclLogicalKeys(TypeI
             TypeId fc = m_types.canonicalOf(ownerField.type);
             auto fsit = m_structs.find(fc);
             if (fsit != m_structs.end()) {
+                const SymDeclId fieldDecl = symDeclOfType(fc);
                 const TypeInfo& fti = m_types.get(fc);
                 for (size_t ffi = 0; ffi < fti.fields.size(); ++ffi) {
                     const auto& ff = fti.fields[ffi];
@@ -2277,19 +2961,23 @@ HirModule::GenericDeclLogicalKeys TypeChecker::buildGenericDeclLogicalKeys(TypeI
                                 switch (cn.kind) {
                                 case SymTypeKind::Concrete:
                                     return m_types.logicalTypeKey(cn.concreteType, true);
-                                case SymTypeKind::TypeParam:
-                                    if (cn.isOwnerParam && cn.paramIndex < node.args.size()) {
-                                        SymTypeId argSym = node.args[cn.paramIndex];
-                                        if (m_symTypes.containsUnknown(argSym)) {
-                                            out.hasUnprovenEvidence = true;
-                                        } else if (m_symTypes.containsInstDependent(argSym)) {
-                                            out.needsInstanceRepKey = true;
-                                        }
-                                        return fmtDecl(argSym);
+                                case SymTypeKind::TypeParam: {
+                                    // 字段类型声明的形参必须由字段的实参替换，缺少实参时不得以同编号形参充当本声明的形参
+                                    const SymTypeId argSym = cn.paramDecl == fieldDecl && cn.paramIndex < node.args.size() ? own(node.args[cn.paramIndex]) : m_symTypes.unknown();
+                                    if (m_symTypes.containsUnknown(argSym)) {
+                                        out.hasUnprovenEvidence = true;
+                                    } else if (m_symTypes.containsInstDependent(argSym)) {
+                                        out.needsInstanceRepKey = true;
                                     }
-                                    return fmtDecl(cur);
+                                    return fmtDecl(argSym);
+                                }
                                 case SymTypeKind::Nullable:
                                     return fmtSub(cn.elem) + "?";
+                                case SymTypeKind::NonNull:
+                                case SymTypeKind::NullChecked:
+                                    // 去空后的字段类型取决于实参自身是否可空，此处只读展开不作推导
+                                    out.hasUnprovenEvidence = true;
+                                    return "#unknown";
                                 case SymTypeKind::InlineArray:
                                     return "InlineArray<" + fmtSub(cn.elem) + "," + std::to_string(cn.arrayLen) + ">";
                                 case SymTypeKind::Range:
@@ -2343,7 +3031,8 @@ HirModule::GenericDeclLogicalKeys TypeChecker::buildGenericDeclLogicalKeys(TypeI
     if (auto sit = m_structs.find(canon); sit != m_structs.end()) {
         const auto& sm = sit->second;
         if (sm.superIfaceSymTypes.size() == ti.implementedInterfaces.size()) {
-            for (SymTypeId sSym : sm.superIfaceSymTypes) {
+            for (SymTypeId rawSym : sm.superIfaceSymTypes) {
+                const SymTypeId sSym = own(rawSym);
                 if (!m_symTypes.isValid(sSym) || m_symTypes.containsUnknown(sSym)) {
                     out.hasUnprovenEvidence = true;
                     out.implementedIfaceKeys.push_back(m_symTypes.isValid(sSym) ? fmtDecl(sSym) : "#unknown");
@@ -2376,6 +3065,7 @@ HirModule::GenericDeclLogicalKeys TypeChecker::buildGenericDeclLogicalKeys(TypeI
                         fSym = pit->second.symType;
                     }
                 }
+                fSym = own(fSym);
                 resolvedFieldSyms[fi] = fSym;
                 if (!m_symTypes.isValid(fSym)) {
                     // 缺失证据保守标记 unproven：合法源码仍可冷装载，热替换与同空间重装须拒绝
@@ -2428,7 +3118,7 @@ HirModule::GenericDeclLogicalKeys TypeChecker::buildGenericDeclLogicalKeys(TypeI
             for (size_t vi = 0; vi < ti.enumVariants.size(); ++vi) {
                 const auto& ev = ti.enumVariants[vi];
                 for (size_t efi = 0; efi < ev.fields.size(); ++efi) {
-                    SymTypeId eSym = (vi < sm.enumVariantFieldSymTypes.size() && efi < sm.enumVariantFieldSymTypes[vi].size()) ? sm.enumVariantFieldSymTypes[vi][efi] : INVALID_SYM_TYPE_ID;
+                    SymTypeId eSym = (vi < sm.enumVariantFieldSymTypes.size() && efi < sm.enumVariantFieldSymTypes[vi].size()) ? own(sm.enumVariantFieldSymTypes[vi][efi]) : INVALID_SYM_TYPE_ID;
                     if (!m_symTypes.isValid(eSym)) {
                         out.hasUnprovenEvidence = true;
                         out.enumVariantFieldKeys[vi].push_back("#invalid:" + ev.fields[efi].name);
@@ -2457,7 +3147,8 @@ HirModule::GenericDeclLogicalKeys TypeChecker::buildGenericDeclLogicalKeys(TypeI
     if (auto iit = m_interfaces.find(canon); iit != m_interfaces.end()) {
         const auto& im = iit->second;
         if (im.superIfaceSymTypes.size() == im.allSupers.size()) {
-            for (SymTypeId sSym : im.superIfaceSymTypes) {
+            for (SymTypeId rawSym : im.superIfaceSymTypes) {
+                const SymTypeId sSym = own(rawSym);
                 if (!m_symTypes.isValid(sSym) || m_symTypes.containsUnproven(sSym)) {
                     out.hasUnprovenEvidence = true;
                     out.implementedIfaceKeys.push_back(m_symTypes.isValid(sSym) ? fmtDecl(sSym) : "#unknown");
@@ -2479,7 +3170,8 @@ HirModule::GenericDeclLogicalKeys TypeChecker::buildGenericDeclLogicalKeys(TypeI
         for (size_t si = 0; si < im.slots.size(); ++si) {
             const auto& sl = im.slots[si];
             if (si < im.slotParamSymTypes.size() && im.slotParamSymTypes[si].size() == sl.paramTypes.size()) {
-                for (SymTypeId pSym : im.slotParamSymTypes[si]) {
+                for (SymTypeId rawSym : im.slotParamSymTypes[si]) {
+                    const SymTypeId pSym = own(rawSym);
                     if (!m_symTypes.isValid(pSym) || m_symTypes.containsUnproven(pSym)) {
                         out.hasUnprovenEvidence = true;
                         out.ifaceSlotParamKeys[si].push_back(m_symTypes.isValid(pSym) ? fmtDecl(pSym) : "#invalid");
@@ -2493,11 +3185,12 @@ HirModule::GenericDeclLogicalKeys TypeChecker::buildGenericDeclLogicalKeys(TypeI
                     out.ifaceSlotParamKeys[si].push_back("#unknown:slotparam:" + std::to_string(pi));
                 }
             }
-            if (si < im.slotRetSymTypes.size() && m_symTypes.isValid(im.slotRetSymTypes[si])) {
-                if (m_symTypes.containsUnproven(im.slotRetSymTypes[si])) {
+            const SymTypeId rSym = si < im.slotRetSymTypes.size() ? own(im.slotRetSymTypes[si]) : INVALID_SYM_TYPE_ID;
+            if (m_symTypes.isValid(rSym)) {
+                if (m_symTypes.containsUnproven(rSym)) {
                     out.hasUnprovenEvidence = true;
                 }
-                out.ifaceSlotRetKeys[si] = fmtDecl(im.slotRetSymTypes[si]);
+                out.ifaceSlotRetKeys[si] = fmtDecl(rSym);
             } else {
                 out.hasUnprovenEvidence = true;
                 out.ifaceSlotRetKeys[si] = "#unknown:slotret";
@@ -3450,7 +4143,7 @@ void TypeChecker::finalizeModuleContractsAndImports(HirModule& mod) {
                 cids.reserve(sit->second.captureOrigins.size());
                 auto dcit = m_typeCaptureDeclCounts.find(canon);
                 for (size_t oi = 0; oi < sit->second.captureOrigins.size(); ++oi) {
-                    auto cid = makeHirCaptureIdentity(sit->second.captureOrigins[oi]);
+                    auto cid = makeHirCaptureIdentity(sit->second.captureOrigins[oi], sit->second.enclosingSymScope);
                     if (dcit != m_typeCaptureDeclCounts.end() && oi < dcit->second.size()) {
                         cid.scopeDeclCount = dcit->second[oi];
                     }
@@ -4324,7 +5017,7 @@ std::unique_ptr<HirExpr> TypeChecker::buildArrayAllocHir(TypeId arrTid, std::uni
     return alloc;
 }
 
-std::unique_ptr<HirExpr> TypeChecker::buildCompactArrayFromElems(TypeId elemType, const std::vector<AstCallArgView>& varargViews, bool returnArrayType, const SourceLoc& callLoc) {
+std::unique_ptr<HirExpr> TypeChecker::buildCompactArrayFromElems(TypeId elemType, const std::vector<AstCallArgView>& varargViews, bool returnArrayType, const SourceLoc& callLoc, SymTypeId declaredElemSym) {
     auto makeErr = [&]() {
         auto err = std::make_unique<HirExpr>();
         err->kind = HirExpr::Kind::UnitLit;
@@ -4400,12 +5093,13 @@ std::unique_ptr<HirExpr> TypeChecker::buildCompactArrayFromElems(TypeId elemType
         return st;
     };
 
+    auto containerSym = [&](SymTypeId es) { return (returnArrayType || !m_types.isValid(listIfaceTid)) ? m_symTypes.internBuiltinArray(es) : m_symTypes.internGeneric("std.List", {es}); };
+
     if (varargViews.empty()) {
         auto alloc = buildArrayAllocHir(arrTid, makeIntLit(0ULL, callLoc), callLoc);
         auto res = coerceExprToType(std::move(alloc), retType, callLoc, nullptr);
         if (m_symTypeActive && res != nullptr) {
-            SymTypeId elemSym = concreteSym(elemType);
-            res->symType = (returnArrayType || !m_types.isValid(listIfaceTid)) ? m_symTypes.internBuiltinArray(elemSym) : m_symTypes.internGeneric("std.List", {elemSym});
+            res->symType = containerSym(m_symTypes.isValid(declaredElemSym) ? declaredElemSym : independentConcreteSym(elemType));
         }
         return res;
     }
@@ -4457,12 +5151,19 @@ std::unique_ptr<HirExpr> TypeChecker::buildCompactArrayFromElems(TypeId elemType
         if (sn.kind == SymTypeKind::Generic && !sn.args.empty()) {
             return sn.args[0];
         }
-        return m_symTypes.containsUnknown(spSym) ? m_symTypes.unknown() : (m_symTypes.containsInstDependent(spSym) ? m_symTypes.instDependent() : concreteSym(elemType));
+        return m_symTypes.containsUnknown(spSym) ? m_symTypes.unknown() : (m_symTypes.containsInstDependent(spSym) ? m_symTypes.instDependent() : independentConcreteSym(elemType));
+    };
+    // 数组字面量的元素类型以声明为准；vararg 容器还要供调用点推断类型实参，保留各实参自身的来源
+    auto resultElemSym = [&]() {
+        if (returnArrayType && m_symTypes.isValid(declaredElemSym)) {
+            return declaredElemSym;
+        }
+        return m_symTypes.isValid(elemSym) ? elemSym : independentConcreteSym(elemType);
     };
 
     for (const auto& av : varargViews) {
         if (!av.isSpread) {
-            auto argHir = checkExpr(*av.value, elemType, false);
+            auto argHir = checkExpr(*av.value, elemType, false, declaredElemSym);
             if (m_types.isValid(elemType) && m_types.isValid(argHir->type) && !m_types.isSubtype(argHir->type, elemType) && argHir->type != m_types.nothingType()) {
                 diagError(m_currentFile, av.loc, "element type mismatch: expected '" + m_types.nameOf(elemType) + "', got '" + m_types.nameOf(argHir->type) + "'");
             }
@@ -4665,8 +5366,7 @@ std::unique_ptr<HirExpr> TypeChecker::buildCompactArrayFromElems(TypeId elemType
         auto tailRef = makeLocalRef(arrLocal, arrTid, callLoc);
         blk->tailExpr = wrapUncheckedRefCastIfNeeded(std::move(tailRef), retType);
         if (m_symTypeActive) {
-            SymTypeId es = m_symTypes.isValid(elemSym) ? elemSym : concreteSym(elemType);
-            SymTypeId cs = (returnArrayType || !m_types.isValid(listIfaceTid)) ? m_symTypes.internBuiltinArray(es) : m_symTypes.internGeneric("std.List", {es});
+            const SymTypeId cs = containerSym(resultElemSym());
             blk->tailExpr->symType = cs;
             blk->symType = cs;
         }
@@ -4775,8 +5475,7 @@ std::unique_ptr<HirExpr> TypeChecker::buildCompactArrayFromElems(TypeId elemType
         auto tailRef = makeLocalRef(arrLocal, arrTid, callLoc);
         blk->tailExpr = wrapUncheckedRefCastIfNeeded(std::move(tailRef), retType);
         if (m_symTypeActive) {
-            SymTypeId es = m_symTypes.isValid(elemSym) ? elemSym : concreteSym(elemType);
-            SymTypeId cs = (returnArrayType || !m_types.isValid(listIfaceTid)) ? m_symTypes.internBuiltinArray(es) : m_symTypes.internGeneric("std.List", {es});
+            const SymTypeId cs = containerSym(resultElemSym());
             blk->tailExpr->symType = cs;
             blk->symType = cs;
         }
@@ -5022,16 +5721,15 @@ std::unique_ptr<HirExpr> TypeChecker::buildCompactArrayFromElems(TypeId elemType
     auto tailRef = makeLocalRef(outArrLocal, arrTid, callLoc);
     blk->tailExpr = wrapUncheckedRefCastIfNeeded(std::move(tailRef), retType);
     if (m_symTypeActive) {
-        SymTypeId es = m_symTypes.isValid(elemSym) ? elemSym : concreteSym(elemType);
-        SymTypeId cs = (returnArrayType || !m_types.isValid(listIfaceTid)) ? m_symTypes.internBuiltinArray(es) : m_symTypes.internGeneric("std.List", {es});
+        const SymTypeId cs = containerSym(resultElemSym());
         blk->tailExpr->symType = cs;
         blk->symType = cs;
     }
     return blk;
 }
 
-std::unique_ptr<HirExpr> TypeChecker::buildVarargListExpr(TypeId elemType, const std::vector<AstCallArgView>& varargViews, const SourceLoc& callLoc) {
-    return buildCompactArrayFromElems(elemType, varargViews, false, callLoc);
+std::unique_ptr<HirExpr> TypeChecker::buildVarargListExpr(TypeId elemType, const std::vector<AstCallArgView>& varargViews, const SourceLoc& callLoc, SymTypeId declaredElemSym) {
+    return buildCompactArrayFromElems(elemType, varargViews, false, callLoc, declaredElemSym);
 }
 
 namespace {
