@@ -651,7 +651,7 @@ YkStatus ykvm_hot_replace_modules(YkSpace* space, void* vm_state, const YkByteco
         batch.items[p].new_mod = mod;
         if (mod->has_hotswap_meta == 0u) {
             char msg[256];
-            snprintf(msg, sizeof(msg), "bytecode patch for module '%s' lacks 8.0 hot-replace migration metadata", mod->name);
+            snprintf(msg, sizeof(msg), "bytecode patch for module '%s' lacks 9.0 hot-replace migration metadata", mod->name);
             ykrt_space_set_error(space, msg);
             vm_hs_free_batch_precommit(space, &batch);
             return YK_ERR_BAD_BYTECODE;

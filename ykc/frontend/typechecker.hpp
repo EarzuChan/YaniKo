@@ -9,6 +9,7 @@
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 namespace yk {
@@ -37,6 +38,13 @@ struct HirTimings {
     double sharedMs = 0;
     double symbolicMs = 0;
     double fingerprintMs = 0;
+};
+
+// 检查实参所需的符号环境，均已换算到调用方环境
+struct CallArgSyms {
+    std::vector<SymTypeId> params; // 下标与具体形参类型一致；缺失时只按具体类型判定
+    std::unordered_map<std::string, SymTypeId> typeParams; // 默认实参按名引用的被调声明形参
+    bool openDecl = false; // 被调声明位于外层形参环境中，默认实参不可见的外层形参仍可能出现在其类型里
 };
 
 class TypeChecker {
@@ -90,6 +98,7 @@ private:
         bool isInlinedFuncParam = false;
         bool isCrossinlineFuncParam = false;
         SymTypeId symType = INVALID_SYM_TYPE_ID;
+        SymTypeId delegateSymType = INVALID_SYM_TYPE_ID;
         std::string scopePath;
         std::string declCountKey;
     };
@@ -201,6 +210,7 @@ private:
 
     struct SmartCastFact {
         TypeId narrowedType = INVALID_TYPE_ID;
+        SymTypeId narrowedSym = INVALID_SYM_TYPE_ID; // 结论的来源；可独立于类型存在，此时本实例的类型未变而来源仍须更新
         bool isNullKnown = false;
         int32_t enumVariantOrdinal = -1;
     };
@@ -260,7 +270,7 @@ private:
     std::unique_ptr<HirExpr> coerceExprToType(std::unique_ptr<HirExpr> expr, TypeId targetType, SourceLoc loc, const char* contextMsg);
     bool resolveTypeOrEnumVariant(const AstTypeName& tn, TypeId subjectType, const std::string& file, TypeId& outType, int32_t& outVariantOrd, bool& outResolvedAsVariant);
     bool isSealedSubtreeCovered(TypeId ifaceId, const std::unordered_map<TypeId, bool>& matchedTypes) const;
-    SmartCastEnv intersectEnvs(const SmartCastEnv& a, const SmartCastEnv& b) const;
+    SmartCastEnv intersectEnvs(const SmartCastEnv& a, const SmartCastEnv& b);
     bool stmtContainsBreakOrContinue(const AstStmt* stmt) const;
     bool exprContainsBreakOrContinue(const AstExpr* expr) const;
     std::unique_ptr<HirExpr> checkMemberAccessOnExpr(const SourceLoc& loc, const std::string& name, std::unique_ptr<HirExpr> objHir);
@@ -302,7 +312,6 @@ private:
         std::vector<SymTypeId> paramSymTypes;
         std::vector<const AstExpr*> paramDefaults;
         std::unordered_map<std::string, TypeId> typeParamBindings;
-        std::unordered_map<std::string, SymTypeId> symTypeParamBindings;
         size_t captureTailCount = 0;
         TypeId returnType = INVALID_TYPE_ID;
         SymTypeId returnSymType = INVALID_SYM_TYPE_ID;
@@ -436,8 +445,10 @@ private:
         std::vector<bool> primaryParamIsField;
         std::vector<HirCapture> captures;
         std::vector<CaptureOrigin> captureOrigins;
+        SymDeclScope enclosingSymScope; // 局部类型声明处的形参环境，捕获来源以它书写
         struct ClassDelegateInfo {
             TypeId ifaceType = INVALID_TYPE_ID;
+            SymTypeId ifaceSym = INVALID_SYM_TYPE_ID;
             const AstExpr* expr = nullptr;
             uint32_t fieldIndex = INVALID_LIR_ID;
             SourceLoc loc;
@@ -452,7 +463,6 @@ private:
         std::unordered_map<uint32_t, std::vector<TypeId>> logicalMethodParamTypes;
         std::unordered_map<uint32_t, std::vector<TypeId>> logicalEnumVariantFieldTypes;
         std::unordered_map<std::string, TypeId> typeParamBindings;
-        std::unordered_map<std::string, SymTypeId> symTypeParamBindings;
         std::vector<SymTypeId> fieldSymTypes;
         std::vector<std::vector<SymTypeId>> enumVariantFieldSymTypes;
         std::vector<SymTypeId> superIfaceSymTypes;
@@ -522,11 +532,74 @@ private:
     GenericTypeArgScope interfaceTypeScope(TypeId id) const;
 
     struct SymTypeParamScope {
+        SymDeclFrame frame;
         std::unordered_map<std::string, SymTypeId> bindings;
         std::unordered_map<std::string, TypeId> declBounds;
         std::unordered_map<std::string, std::string> declFiles;
         std::unordered_map<std::string, std::vector<const AstTypeName*>> declBoundAsts;
         std::unordered_map<std::string, bool> isOwnerParam;
+        bool hidesOuterParams = false; // 外层形参在此不可按名引用，但其绑定仍可能出现在具体类型中
+    };
+
+    // 换入另一声明的形参环境并在离开时恢复：被检查的声明看不到触发者的形参，其类型名也不会被触发者的同名形参捕获
+    class SymEnvironment {
+    public:
+        SymEnvironment(TypeChecker& checker, std::vector<SymTypeParamScope> scopes, bool active)
+            : m_checker(checker), m_scopes(std::exchange(checker.m_symTypeParamStack, std::move(scopes))), m_active(std::exchange(checker.m_symTypeActive, active)) {}
+        ~SymEnvironment() {
+            m_checker.m_symTypeParamStack = std::move(m_scopes);
+            m_checker.m_symTypeActive = m_active;
+        }
+        SymEnvironment(const SymEnvironment&) = delete;
+        SymEnvironment& operator=(const SymEnvironment&) = delete;
+
+    private:
+        TypeChecker& m_checker;
+        std::vector<SymTypeParamScope> m_scopes;
+        bool m_active;
+    };
+
+    // 一次调用的符号证据：被调声明以自身环境书写形参类型，接收者、实参与显式类型实参都属于调用方环境
+    struct SymCallSite {
+        const void* decl = nullptr; // 引入类型参数的被调声明：函数，或构造与枚举变体所属的类型
+        const std::vector<AstTypeParam>* typeParams = nullptr;
+        const std::vector<AstParam>* params = nullptr;
+        const AstTypeName* receiverAst = nullptr;
+        const AstTypeName* returnAst = nullptr;
+        std::string declFile;
+        const std::vector<AstTypeName>* explicitTypeArgs = nullptr;
+        std::vector<TypeId> inferredTypeArgs; // 按具体类型推断的实参，只能补足与外层形参无关的位置
+        std::vector<std::pair<uint32_t, SymTypeId>> preArgSyms; // 推断阶段预检所得的非 Lambda 实参，下标对应 params
+        std::vector<std::pair<uint32_t, SymTypeId>> lambdaSyms; // 推断阶段试检所得的 Lambda 与函数引用实参，下标对应 params
+        TypeId expectedType = INVALID_TYPE_ID; // 参与推断的期望类型及其符号来源
+        SymTypeId expectedSym = INVALID_SYM_TYPE_ID;
+        SymTypeId recvSym = INVALID_SYM_TYPE_ID;
+        TypeId ownerCanon = INVALID_TYPE_ID; // 成员声明所属的规范类型；顶层与扩展函数为无效值
+        std::vector<SymTypeId> paramSyms; // 被调声明环境中的形参类型，下标与具体形参类型一致
+        uint32_t paramOffset = 0u; // params 之前的接收者槽数
+        std::vector<SymTypeId> expectedTypeArgs; // 检查实参时可用的类型实参，由 prepareCallSite 求出
+    };
+
+    // 推断类型实参前对非 Lambda 实参的预检结果，下标与实参一致
+    struct PrecheckedArgs {
+        std::vector<TypeId> types;
+        std::vector<SymTypeId> syms;
+        std::vector<bool> hadError;
+    };
+
+    // 表达式的期望类型在当前环境中的符号来源，只在检查该表达式期间有效
+    class ExpectedSymScope {
+    public:
+        ExpectedSymScope(TypeChecker& checker, SymTypeId sym) : m_checker(checker), m_saved(std::exchange(checker.m_state.expectedSym, sym)) {}
+        ~ExpectedSymScope() {
+            m_checker.m_state.expectedSym = m_saved;
+        }
+        ExpectedSymScope(const ExpectedSymScope&) = delete;
+        ExpectedSymScope& operator=(const ExpectedSymScope&) = delete;
+
+    private:
+        TypeChecker& m_checker;
+        SymTypeId m_saved;
     };
 
     // 声明在自身的类型环境中检查，不继承触发者的实例绑定与实例标记，正式绑定事实因此与首次触发者和检查顺序无关
@@ -550,7 +623,6 @@ private:
     struct PendingGenericTypeBody {
         TypeId typeId = INVALID_TYPE_ID;
         std::unordered_map<std::string, TypeId> typeParamBindings;
-        std::unordered_map<std::string, SymTypeId> symTypeParamBindings;
         std::unordered_map<std::string, TypeId> symDeclBounds;
         std::unordered_map<std::string, std::string> symDeclFiles;
         std::unordered_map<std::string, std::vector<const AstTypeName*>> symDeclBoundAsts;
@@ -559,7 +631,6 @@ private:
     struct PendingGenericFuncBody {
         uint32_t funcId = INVALID_LIR_ID;
         std::unordered_map<std::string, TypeId> typeParamBindings;
-        std::unordered_map<std::string, SymTypeId> symTypeParamBindings;
         std::unordered_map<std::string, TypeId> symDeclBounds;
         std::unordered_map<std::string, std::string> symDeclFiles;
         std::unordered_map<std::string, std::vector<const AstTypeName*>> symDeclBoundAsts;
@@ -624,7 +695,6 @@ private:
         std::vector<TypeId> directImplementors;
         std::vector<TypeId> transitiveSealedImplementors;
         std::vector<TypeId> dslMarkers;
-        std::unordered_map<std::string, SymTypeId> symTypeParamBindings;
         std::unordered_map<std::string, TypeId> symDeclBounds;
         std::unordered_map<std::string, std::string> symDeclFiles;
         std::unordered_map<std::string, std::vector<const AstTypeName*>> symDeclBoundAsts;
@@ -683,11 +753,13 @@ private:
         bool isInlineLambda = false;
         bool isCrossinline = false;
         TypeId outerReturnType = INVALID_TYPE_ID;
+        SymTypeId outerReturnSym = INVALID_SYM_TYPE_ID;
         uint32_t nextLocalId = 1;
         std::vector<ActiveLambdaCapture> captures;
         std::unordered_map<uint64_t, uint32_t> outerKeyToFieldIdx;
         std::vector<HirExpr*> labeledReturnExprs;
         std::vector<TypeId> labeledReturnTypes;
+        std::vector<SymTypeId> returnValueSyms; // 由 return@label 给出的返回值来源，与尾表达式一并合并
         std::vector<HirExpr*> propagateExprs;
     };
 
@@ -760,6 +832,10 @@ private:
         std::vector<std::unordered_map<std::string, TypeId>> localTypeScopes;
         uint32_t nextLocalId = 0;
         TypeId currentReturnType = INVALID_TYPE_ID;
+        SymTypeId currentReturnSym = INVALID_SYM_TYPE_ID;
+        SymTypeId expectedSym = INVALID_SYM_TYPE_ID;
+        // 函数体内出现过是否生效随实例变化的收窄，此后具体类型即使不含形参也可能只属于部分实例
+        bool hasInstanceNarrowing = false;
         TypeId currentStructType = INVALID_TYPE_ID;
         bool inClass = false;
         bool inStructMutating = false;
@@ -814,6 +890,7 @@ private:
     void patchCaptureDeclCounts(HirExpr* root, const std::unordered_map<std::string, uint32_t>& counts);
     void patchLocalTypeCaptureDeclCounts(const std::vector<TypeId>& localTypes, const std::unordered_map<std::string, uint32_t>& counts);
     HirCaptureIdentity makeHirCaptureIdentity(const CaptureOrigin& o) const;
+    HirCaptureIdentity makeHirCaptureIdentity(const CaptureOrigin& o, const SymDeclScope& scope) const;
     void collectExprCaptureOrigins(const HirExpr* expr, std::vector<CaptureOrigin>& outOrigins) const;
 
     void diagError(const std::string& file, const SourceLoc& loc, std::string msg);
@@ -915,7 +992,7 @@ private:
     void checkSingletonInit(StructMeta& meta, HirModule& mod);
     TypeId checkLocalOrAnonType(const AstTypeDecl& decl, bool isAnonymous, TypeId expectedType);
 
-    std::unique_ptr<HirExpr> checkExpr(const AstExpr& expr, TypeId expectedType, bool isStmtPosition);
+    std::unique_ptr<HirExpr> checkExpr(const AstExpr& expr, TypeId expectedType, bool isStmtPosition, SymTypeId expectedSym = INVALID_SYM_TYPE_ID);
     std::unique_ptr<HirExpr> checkExprImpl(const AstExpr& expr, TypeId expectedType, bool isStmtPosition);
 
     struct TemplateFact {
@@ -978,7 +1055,7 @@ private:
     std::unique_ptr<HirExpr> checkArrayOf(const AstExpr& expr, TypeId expectedType);
     std::unique_ptr<HirExpr> checkEmptyArrayCall(const AstExpr& expr, TypeId expectedType);
     std::unique_ptr<HirExpr> buildArrayAllocHir(TypeId arrTid, std::unique_ptr<HirExpr> sizeHir, const SourceLoc& loc);
-    std::unique_ptr<HirExpr> buildCompactArrayFromElems(TypeId elemType, const std::vector<AstCallArgView>& views, bool returnArrayType, const SourceLoc& callLoc);
+    std::unique_ptr<HirExpr> buildCompactArrayFromElems(TypeId elemType, const std::vector<AstCallArgView>& views, bool returnArrayType, const SourceLoc& callLoc, SymTypeId declaredElemSym);
     std::unique_ptr<HirExpr> checkZeroedCall(const AstExpr& expr, TypeId expectedType);
     bool isZeroInitializableType(TypeId tid, const std::string& callerFile, std::string* outReason = nullptr, std::unordered_set<TypeId>* visiting = nullptr) const;
     static bool isPureZeroInitExpr(const HirExpr* expr);
@@ -1017,10 +1094,10 @@ private:
     bool checkLiteralFitsType(const AstExpr& litExpr, TypeId targetType, uint64_t& outBits, std::string& outErr);
     int scoreLiteralSpecificity(const AstExpr& expr, TypeId candidateParamType) const;
     std::vector<HirCallArgInit> checkAndOrderCallArgs(const std::vector<AstCallArgView>& callArgs, const std::vector<TypeId>& paramTypes, const std::vector<std::string>& paramNames, const std::vector<const AstExpr*>& paramDefaults,
-                                                      size_t paramOffset, const std::vector<ExternalParamMode>* externalParamModes = nullptr, const FuncSig* inlineCalleeSig = nullptr);
+                                                      size_t paramOffset, const std::vector<ExternalParamMode>* externalParamModes = nullptr, const FuncSig* inlineCalleeSig = nullptr, const CallArgSyms& argSyms = {});
     std::vector<AstCallArgView> buildCallArgViews(const std::vector<AstCallArg>& callArgs, const AstExpr* trailingLambda, const std::string& implicitLabel) const;
     bool canMatchLambdaOrFuncRef(const AstExpr& argAst, TypeId expectedType, int& outMatchScore) const;
-    std::unique_ptr<HirExpr> checkDefaultExprImpl(const AstExpr& expr, TypeId expectedType, const std::vector<TypeId>& paramTypes, const std::vector<std::string>& paramNames, size_t maxParamIdx);
+    std::unique_ptr<HirExpr> checkDefaultExprImpl(const AstExpr& expr, TypeId expectedType, const std::vector<TypeId>& paramTypes, const std::vector<std::string>& paramNames, size_t maxParamIdx, const std::vector<SymTypeId>& paramSyms);
 
     void collectBoxedVarDeclsForFunc(const AstFuncDecl& astFunc);
     void collectBoxedVarDeclsForExpr(const AstExpr* expr);
@@ -1030,9 +1107,9 @@ private:
     bool extractFunInterfaceMethodSig(TypeId ifaceType, InterfaceMethodSig& outSig) const;
     TypeId unwrapFunExpected(TypeId expectedType) const;
     bool checkTypeCheckAndCastTargetAllowed(TypeId targetType, const SourceLoc& loc, const char* op) const;
-    std::unique_ptr<HirExpr> wrapSamLambdaOrFuncRef(TypeId samIfaceType, const AstExpr& argAst, const SourceLoc& loc, const std::string& implicitLabel);
+    std::unique_ptr<HirExpr> wrapSamLambdaOrFuncRef(TypeId samIfaceType, const AstExpr& argAst, const SourceLoc& loc, const std::string& implicitLabel, SymTypeId samIfaceSym);
     YK_NOINLINE std::unique_ptr<HirExpr> checkLambdaExpr(const AstExpr& expr, TypeId expectedType, const std::string& implicitLabel, bool isInlineLambda = false, bool isCrossinline = false,
-                                                         const std::vector<TypeId>* overrideParamTypes = nullptr, bool overrideIsRecvFn = false);
+                                                         const std::vector<TypeId>* overrideParamTypes = nullptr, bool overrideIsRecvFn = false, SymTypeId overrideSym = INVALID_SYM_TYPE_ID);
     YK_NOINLINE std::unique_ptr<HirExpr> checkFuncRefExpr(const AstExpr& expr, TypeId expectedType);
     std::unique_ptr<HirExpr> checkClosureCall(const AstExpr& expr, std::unique_ptr<HirExpr> calleeHir, const std::vector<AstCallArgView>& args);
 
@@ -1091,6 +1168,19 @@ private:
     SymTypeTable m_symTypes;
     std::vector<SymTypeParamScope> m_symTypeParamStack;
     bool m_symTypeActive = false;
+    mutable std::unordered_map<const void*, SymDeclId> m_symDeclIds;
+    std::unordered_map<std::string, TypeId> m_symDeclCanonCache;
+    std::unordered_map<uint64_t, TypeId> m_ifaceByHash;
+    size_t m_ifaceByHashCount = 0u;
+    // 声明身份以 AST 声明为准，同一声明的所有实例共享同一身份
+    SymDeclId symDeclOf(const void* decl) const;
+    SymDeclId symDeclOfType(TypeId tid) const;
+    SymDeclScope currentSymDeclScope() const;
+    TypeId findCanonBySymDecl(const std::string& declMangle);
+    // 泛型声明的归一化名称；非泛型类型为空
+    std::string symDeclMangleOf(TypeId tid) const;
+    // 取类型在指定泛型声明（自身或其父接口）上的符号实参
+    bool extractSymArgsByDecl(SymTypeId sym, const std::string& declMangle, std::vector<SymTypeId>& outArgs);
     mutable std::unordered_map<const AstTypeAliasDecl*, SymTypeId> m_symTypeAliasCache;
     std::unordered_map<TypeId, std::vector<std::string>> m_typeCaptureDeclCountKeys;
     std::unordered_map<TypeId, std::vector<uint32_t>> m_typeCaptureDeclCounts;
@@ -1100,25 +1190,109 @@ private:
     SymTypeId lookupSymTypeParam(const std::string& name, TypeId* outBound = nullptr, std::string* outFile = nullptr, const std::vector<const AstTypeName*>** outBoundAsts = nullptr) const;
     std::string formatSymType(SymTypeId id, bool forFuncSig) const;
     SymTypeId commonBranchSymType(SymTypeId sa, SymTypeId sb, TypeId concreteCommon);
+    // 值类型且没有任何被擦除的引用实参：该实参的实例必定单独特化
+    bool isExactValueType(TypeId type) const;
+    // 具体类型只有在不含当前任一形参的绑定时才能证明与外层形参无关；否则返回 Unknown，不得充当来源证据
+    SymTypeId independentConcreteSym(TypeId tid);
+    TypeId lookupTypeParamBinding(const std::string& name) const;
+    // 当前表达式期望类型的符号来源；调用者未提供时只采信与形参无关的具体类型
+    SymTypeId expectedSymOf(TypeId expectedType);
+    // 数组构造的元素类型来源：显式类型实参，其次期望的数组类型；都没有时返回无效值，由元素决定
+    SymTypeId declaredElemSymType(const AstExpr& expr, TypeId expectedType);
+    // 节点未登记符号类型时，按其引用的真实声明推导
+    SymTypeId symTypeOf(const HirExpr& expr);
+    SymTypeId memberSymType(SymTypeId memberSym, SymTypeId recvSym, TypeId declOwner, TypeId resultType);
+    SymTypeId calleeResultSymType(const HirExpr& call);
+    SymTypeId funcResultSymType(uint32_t funcId, SymTypeId recvSym, TypeId resultType);
+    SymTypeId operatorResultSymType(const OperatorMatch& op, SymTypeId recvSym);
+    // userIndex 不计接收者
+    SymTypeId operatorParamSymType(const OperatorMatch& op, SymTypeId recvSym, size_t userIndex);
+    SymTypeId propSymType(const PropMeta& prop, TypeId owner, SymTypeId ownerSym, TypeId resultType);
+    SymTypeId variantFieldSymType(TypeId enumType, uint32_t ordinal, size_t field, SymTypeId enumSym, TypeId resultType);
+    // 函数引用自身没有书写类型：优先取被引用声明在当前环境中的签名，其次取期望的函数类型
+    SymTypeId funcRefSymType(uint32_t funcId, SymTypeId recvSym, size_t firstParam, const std::vector<TypeId>& userParams, TypeId retType);
+    SymTypeId slotRefSymType(const InterfaceMethodSig& slot, SymTypeId recvSym, bool openRecv);
+    // 按名书写的非泛型类型；泛型类型的实参不在此处可见，返回 INVALID
+    SymTypeId namedTypeSym(TypeId type);
+    // 类型体内以自身形参书写的所属类型
+    SymTypeId enclosingTypeSym(TypeId type);
+    SymTypeId extPropSymType(const ExtPropMatch& match, SymTypeId recvSym);
+    SymTypeId safeReceiverSymType(const HirExpr& recv, bool isResult);
+    SymTypeId resultErrSymType(const HirExpr& result);
+    void attachFuncRefSym(HirExpr& closure, SymTypeId signatureSym, TypeId expectedType);
+    // 数组、区间等内建容器的元素类型
+    SymTypeId elemSymType(SymTypeId containerSym) const;
+    // 解构按真实 componentN 绑定，来源由被解构值的符号类型给出；找不到时报告诊断并返回无效值
+    SymTypeId bindDestructureComponent(TypeId srcType, SymTypeId srcSym, size_t index, const SourceLoc& loc, HirDestructureBinding& out);
+    SymTypeId bindingSymType(const AstTypeName* annot, SymTypeId valueSym);
+    // 语言不因 == null 收窄的类型：其相等比较经动态分派，不产生智能转换
+    bool isNullCheckOpaque(TypeId type) const;
+    // 该类型在某个实例中可能为空：本实例的具体类型可空，或来源是可以绑定可空类型的形参
+    bool mayBeNullable(TypeId type, SymTypeId sym);
+    bool dependsOnInstance(SymTypeId sym) const;
+    // 形参的声明上界是否保证其实参总是实现该非泛型接口
+    bool symParamImplements(SymTypeId param, TypeId iface) const;
+    enum class SymNarrowing : uint8_t {
+        Always,
+        Never,
+        PerInstance
+    };
+    SymNarrowing classifyNarrowing(SymTypeId src, TypeId srcType, SymTypeId target, TypeId targetType);
+    // 来源为 src 的值通过 target 类型检查后的来源；收窄是否生效随实例变化时为 Unknown
+    SymTypeId narrowedSymType(SymTypeId src, TypeId srcType, SymTypeId target, TypeId targetType);
+    // 同一引用先后得到两个收窄结论时合并后的来源，isReplaced 为本实例中后者是否取代前者
+    SymTypeId stackedFactSym(const SmartCastFact& prior, const SmartCastFact& next, bool isReplaced);
+    // 局部变量赋值后的来源；target 为声明类型，value 为右值
+    SymTypeId assignedSymType(SymTypeId target, SymTypeId value);
+    SymTypeId instanceNarrowed();
+    // is / as 的目标类型；以枚举变体书写时目标不是类型名，来源由被检查的值给出
+    SymTypeId checkTargetSymType(const AstTypeName& target, TypeId targetType, bool isVariant);
+    // for 循环元素类型按实际选定的迭代协议求出
+    SymTypeId forElemSymType(const HirStmt& loop, SymTypeId iterableSym, TypeId elemType);
+    SymTypeId slotResultSymType(uint64_t ifaceHash, uint32_t slotIdx, SymTypeId recvSym, TypeId resultType);
+    TypeId interfaceByHash(uint64_t ifaceHash);
     bool isAnyArgSymParamDependent(const std::vector<SymTypeId>& argSyms) const;
     bool canSymArgOverlapParam(SymTypeId argSym, TypeId expectedParamType) const;
     void unifySymTypeName(const AstTypeName& pattern, SymTypeId actualSym, const std::string& file, const std::unordered_set<std::string>& paramSet, std::unordered_map<std::string, SymTypeId>& inferred,
-                          std::unordered_set<const AstTypeAliasDecl*>& activeAliases, std::unordered_set<SymTypeId>& visiting);
-    bool tryInferGenericSymArgs(const std::vector<AstTypeParam>& tps, const AstTypeName* receiverAst, SymTypeId actualRecvSym, const std::vector<AstParam>& params, const std::vector<SymTypeId>& argSyms, const AstTypeName* retAst,
-                                SymTypeId expectedRetSym, const std::vector<SymTypeId>& explicitSymArgs, const std::string& file, std::vector<SymTypeId>& outArgs);
-    bool extractOwnerSymArgs(SymTypeId ownerSym, TypeId declaringOwnerCanon, std::vector<SymTypeId>& outArgs);
-    SymTypeId substituteOwnerSymType(SymTypeId memberSym, SymTypeId ownerSym, TypeId declaringOwnerCanon = INVALID_TYPE_ID);
-    SymTypeId resolveCallReturnSymType(const std::vector<AstTypeParam>& tps, const AstTypeName* receiverAst, SymTypeId actualRecvSym, const std::vector<AstParam>& params, const std::vector<SymTypeId>& argSyms, const AstTypeName* retAst,
-                                       SymTypeId expectedRetSym, const std::vector<AstTypeName>& explicitTypeArgs, const std::vector<TypeId>& inferredConcreteArgs, SymTypeId ownerSym, TypeId declaringOwnerCanon, SymTypeId rawReturnSym,
-                                       bool hasMultipleCands, TypeId concreteFallbackRet, const std::string& tmplFile);
+                          std::unordered_set<const AstTypeAliasDecl*>& activeAliases);
+    // 逐个求出被调声明的类型参数；未能证明的位置为 Unknown 或 InstDependent
+    // forArguments 表示为检查实参求值，此时期望类型与 Lambda 返回类型都已计入具体推断结果
+    std::vector<SymTypeId> inferSymTypeArgs(const SymCallSite& site, const std::vector<std::pair<uint32_t, SymTypeId>>& argSyms, bool forArguments);
+    std::vector<std::pair<uint32_t, SymTypeId>> collectArgSyms(const SymCallSite& site, const std::vector<HirCallArgInit>& callArgs);
+    SymTypeSubst makeCallSubst(const SymCallSite& site, SymTypeId memberSym, std::vector<SymTypeId> typeArgs);
+    PrecheckedArgs precheckInferenceArgs(const std::vector<AstCallArgView>& argViews, bool includeFuncRefs);
+    SymCallSite makeFuncCallSite(const GenericFuncTemplate& tmpl, const AstExpr& expr, TypeId expectedType, SymTypeId recvSym);
+    void prepareCallSite(SymCallSite& site, const std::vector<AstCallArgView>& argViews, const PrecheckedArgs& preArgs);
+    // 推断阶段试检 Lambda 实参时其函数类型的来源，尚未推断出的位置为 Unknown
+    SymTypeId trialLambdaSym(SymCallSite site, const std::vector<AstCallArgView>& argViews, const PrecheckedArgs& preArgs, const GenericFuncTemplate& tmpl, const AstTypeName& lambdaType);
+    CallArgSyms callArgSymsOf(const SymCallSite& site);
+    CallArgSyms callArgSymsOf(const FuncSig& sig, SymTypeId recvSym, const std::vector<TypeId>& paramTypes);
+    CallArgSyms slotArgSymsOf(const InterfaceMethodSig& slot, SymTypeId recvSym);
+    CallArgSyms variantArgSymsOf(TypeId enumType, uint32_t ordinal, SymTypeId enumSym, const std::vector<TypeId>& fieldTypes);
+    void bindOwnerTypeParams(TypeId owner, SymTypeId recvSym, std::unordered_map<std::string, SymTypeId>& out);
+    // 除选定候选外是否还有元数相容的泛型重载，此时选择结果可能随实例改变
+    static bool hasRivalByArity(const std::vector<const AstFuncDecl*>& candidates, const AstFuncDecl* chosen, size_t argCount);
+    // 接收者的符号类型为成员声明引用到的所属类型及其父接口形参提供实参；提供不出的显式登记为缺失
+    SymTypeSubst makeOwnerSubst(SymTypeId memberSym, SymTypeId recvSym, TypeId declaringOwnerCanon);
+    // 结果跨越声明边界前的最终判据：出现当前环境以外的形参即来源丢失
+    SymTypeId confineSymType(SymTypeId sym);
+    SymTypeId substituteOwnerSymType(SymTypeId memberSym, SymTypeId ownerSym, TypeId declaringOwnerCanon);
+    // 求出调用结果的来源；被调函数为 inline 时一并登记其形参来源，供展开时改写闭包键
+    SymTypeId resolveCallReturnSymType(const SymCallSite& site, HirExpr& call, SymTypeId rawReturnSym, bool hasMultipleCands);
+    // typeArgs 为被调函数自身形参在当前环境中的来源；所属类型的形参由接收者给出
+    void recordInlineOrigin(HirExpr& call, SymTypeId recvSym, const std::vector<SymTypeId>& typeArgs);
+    SymTypeId resolveCtorSymType(const SymCallSite& site, const std::vector<HirCallArgInit>& callArgs, const std::string& declMangle);
     SymTypeId deriveFallbackSymType(const HirExpr& expr);
     SymTypeId symTypeWithVarBoxOrSam(TypeId tid, SymTypeId valOrIfaceSym);
-    TypeId symTypeToTypeId(SymTypeId sid, const std::vector<TypeId>& ownerRawArgs, const std::vector<TypeId>& funcRawArgs, const SourceLoc& loc, const std::string& file);
+    TypeId symTypeToTypeId(SymTypeId sid, SymDeclId ownerDecl, const std::vector<TypeId>& ownerRawArgs, const SourceLoc& loc, const std::string& file);
     void fillFuncLogicalKeysFromSym(HirFunction& hf, const std::vector<SymTypeId>& paramSyms, SymTypeId retSym, bool skipEnv = false);
     void fillClosureLogicalKeysFromSym(HirFunction& hf, const std::vector<SymTypeId>& paramSyms, SymTypeId retSym, SymTypeId closureTypeSym);
     void fillCaptureIdentityLogicalKeys(HirCaptureIdentity& cid, const CaptureOrigin& origin);
+    SymTypeParamScope makeSymParamScope(const void* decl, const std::vector<AstTypeParam>& typeParams, const std::vector<AstWhereConstraint>& whereConstraints, const std::string& file, bool isOwner);
     SymTypeParamScope makeTypeSymParamScope(const AstTypeDecl& decl, const std::string& file, bool isOwner);
     SymTypeParamScope makeFuncSymParamScope(const AstFuncDecl& decl, const std::string& file);
+    // 泛型类型声明自成环境；非泛型声明（含局部类型）沿用当前环境
+    SymEnvironment enterOwnerSymEnvironment(const AstTypeDecl* decl, const std::string& file);
     SymTypeId makeOwnerSelfSymType(TypeId canonTid, const AstTypeDecl& decl);
     void populateSymBindingsForView(StructMeta& vmeta, TypeId canonTid, TypeId viewTid, const AstTypeDecl& decl, const std::vector<TypeId>& rawArgs, const std::string& file);
     std::string computeFuncExportSymbolKey(const FuncSig& sig) const;
@@ -1226,7 +1400,7 @@ private:
     const LogicalProgram* m_logical = nullptr;
     void resolveInstanceOwners(HirModule& mod);
 
-    std::unique_ptr<HirExpr> buildVarargListExpr(TypeId elemType, const std::vector<AstCallArgView>& varargViews, const SourceLoc& callLoc);
+    std::unique_ptr<HirExpr> buildVarargListExpr(TypeId elemType, const std::vector<AstCallArgView>& varargViews, const SourceLoc& callLoc, SymTypeId declaredElemSym);
 
     std::string m_moduleName;
     std::string m_sourceFile;

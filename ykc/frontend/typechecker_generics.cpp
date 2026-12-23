@@ -1690,7 +1690,7 @@ void TypeChecker::analyzeBoundGenericRuntimeDemands(const std::vector<ModuleFile
                 if (const AstExpr* defAst = sig.paramDefaults[pi]) {
                     trial.m_diag.truncate(0);
                     trial.m_collectDemandBindings = true;
-                    auto defHir = trial.checkDefaultExprImpl(*defAst, sig.paramTypes.at(pi), sig.paramTypes, sig.paramNames, pi);
+                    auto defHir = trial.checkDefaultExprImpl(*defAst, sig.paramTypes.at(pi), sig.paramTypes, sig.paramNames, pi, sig.paramSymTypes);
                     trial.m_collectDemandBindings = false;
                     trial.drainPendingGenericInstantiations(scratchMod);
                     if (defHir) {
@@ -2287,9 +2287,6 @@ TypeId TypeChecker::instantiateGenericType(const std::string& baseName, const st
             im.ownerNamespace = tmpl.ownerNamespace;
             im.ownerFileId = tmpl.ownerFileId;
             im.isDep = canonIsExternalShared;
-            for (size_t i = 0; i < decl.typeParams.size(); ++i) {
-                im.symTypeParamBindings[decl.typeParams[i].name] = m_symTypes.internTypeParam(true, static_cast<uint32_t>(i));
-            }
             m_interfaces.emplace(canonTid, std::move(im));
             m_ifaceOrder.push_back(canonTid);
         } else {
@@ -2324,7 +2321,6 @@ TypeId TypeChecker::instantiateGenericType(const std::string& baseName, const st
             meta.isDep = canonIsExternalShared;
             for (size_t i = 0; i < decl.typeParams.size(); ++i) {
                 meta.typeParamBindings[decl.typeParams[i].name] = canonArgs[i];
-                meta.symTypeParamBindings[decl.typeParams[i].name] = m_symTypes.internTypeParam(true, static_cast<uint32_t>(i));
             }
             m_structs.emplace(canonTid, std::move(meta));
             m_typeOrder.push_back(canonTid);
@@ -2582,20 +2578,35 @@ TypeId TypeChecker::instantiateGenericType(const std::string& baseName, const st
                 vmeta.logicalEnumVariantFieldTypes[static_cast<uint32_t>(vi)] = std::move(fts);
             }
         }
+        // 继承来的默认方法以其声明接口的形参书写，须在该接口按本视图展开后的环境中解析，不能借用本类型的同名形参
+        auto inheritedFrom = [&](TypeId declOwner) -> TypeId {
+            const auto owner = m_interfaces.find(declOwner);
+            if (owner == m_interfaces.end()) {
+                return INVALID_TYPE_ID;
+            }
+            const auto& ifaces = m_types.get(viewTid).implementedInterfaces;
+            const auto it = std::ranges::find_if(ifaces, [&](TypeId id) { return m_interfaces.contains(id) && m_interfaces.at(id).astDecl == owner->second.astDecl; });
+            return it != ifaces.end() ? *it : INVALID_TYPE_ID;
+        };
         // 记录成员方法的逻辑参数与返回类型
         for (const auto& kv : vmeta.methodOverloads) {
             for (uint32_t fid : kv.second) {
                 // 值拷贝 FuncSig，防止后续闭包适配器构建或类型转换扩容 m_funcSigs 导致引用悬空
                 FuncSig sig = m_funcSigs[fid];
                 if (sig.astDecl != nullptr) {
+                    const TypeId iface = inheritedFrom(sig.ownerStructType);
+                    const std::string& declFile = m_types.isValid(iface) ? sig.sourceFile : tmpl.sourceFile;
+                    m_typeParamStack.push_back(m_types.isValid(iface) ? interfaceTypeScope(iface) : GenericTypeArgScope{});
                     std::vector<TypeId> lps;
                     lps.push_back(viewTid);
                     for (const auto& p : sig.astDecl->params) {
-                        lps.push_back(resolveTypeName(p.type, tmpl.sourceFile));
+                        lps.push_back(resolveTypeName(p.type, declFile));
                     }
+                    const TypeId logicalRet = sig.astDecl->hasReturnType ? resolveTypeName(sig.astDecl->returnType, declFile) : INVALID_TYPE_ID;
+                    m_typeParamStack.pop_back();
                     vmeta.logicalMethodParamTypes[fid] = std::move(lps);
                     if (sig.astDecl->hasReturnType) {
-                        vmeta.logicalMethodRetTypes[fid] = resolveTypeName(sig.astDecl->returnType, tmpl.sourceFile);
+                        vmeta.logicalMethodRetTypes[fid] = logicalRet;
                     } else if (auto results = m_plan.memberResults.find(proofKey); results != m_plan.memberResults.end() && results->second.contains(sig.astDecl)) {
                         vmeta.logicalMethodRetTypes[fid] = rawArgs.at(results->second.at(sig.astDecl));
                     }
@@ -2703,13 +2714,7 @@ void TypeChecker::drainPendingGenericInstantiations(HirModule& mod) {
             auto sit = m_structs.find(item.typeId);
             if (sit != m_structs.end()) {
                 auto& meta = sit->second;
-                bool pushedSym = false;
-                bool savedSymAct = m_symTypeActive;
-                if (meta.astDecl != nullptr && !meta.astDecl->typeParams.empty()) {
-                    m_symTypeParamStack.push_back(makeTypeSymParamScope(*meta.astDecl, meta.sourceFile, true));
-                    m_symTypeActive = true;
-                    pushedSym = true;
-                }
+                const SymEnvironment symEnv = enterOwnerSymEnvironment(meta.astDecl, meta.sourceFile);
                 std::string savedFile = m_currentFile;
                 m_currentFile = meta.sourceFile;
                 auto savedCollect = m_collectTemplate;
@@ -2733,10 +2738,6 @@ void TypeChecker::drainPendingGenericInstantiations(HirModule& mod) {
                 m_collectDemandBindings = savedCollectDemands;
                 m_collectTemplate = savedCollect;
                 m_currentFile = savedFile;
-                if (pushedSym) {
-                    m_symTypeParamStack.pop_back();
-                    m_symTypeActive = savedSymAct;
-                }
             }
             m_typeParamStack.pop_back();
         }
@@ -3094,20 +3095,7 @@ uint32_t TypeChecker::instantiateGenericFunc(const GenericFuncTemplate& tmpl, si
     uint32_t paramBase = (isMemberMethod || f.hasReceiver) ? 1u : 0u;
     // 在正式实例签名阶段直接记录声明级 SymType（含所有者形参 O:i 与函数形参 F:i），不再按是否擦除跳过
     {
-        struct SymScopeGuard {
-            std::vector<SymTypeParamScope>& stack;
-            bool& active;
-            std::vector<SymTypeParamScope> savedStack;
-            bool savedActive;
-            SymScopeGuard(std::vector<SymTypeParamScope>& s, bool& a) : stack(s), active(a), savedStack(std::move(s)), savedActive(a) {
-                stack.clear();
-                active = false;
-            }
-            ~SymScopeGuard() {
-                stack = std::move(savedStack);
-                active = savedActive;
-            }
-        } symInstScope(m_symTypeParamStack, m_symTypeActive);
+        const SymEnvironment symEnv(*this, {}, false);
         if (isMemberMethod) {
             TypeId oc = m_types.canonicalOf(tmpl.ownerStructType);
             if (auto oit = m_structs.find(oc); oit != m_structs.end() && oit->second.astDecl != nullptr && !oit->second.astDecl->typeParams.empty()) {
@@ -3124,7 +3112,6 @@ uint32_t TypeChecker::instantiateGenericFunc(const GenericFuncTemplate& tmpl, si
         }
         if (!f.typeParams.empty()) {
             SymTypeParamScope fSymScope = makeFuncSymParamScope(f, tmpl.sourceFile);
-            sig.symTypeParamBindings = fSymScope.bindings;
             m_symTypeParamStack.push_back(std::move(fSymScope));
             m_symTypeActive = true;
         }
@@ -3297,20 +3284,8 @@ std::unique_ptr<HirExpr> TypeChecker::tryResolveGenericFuncCall(const AstExpr& e
     }
 
     // 预检非 Lambda 实参以推导类型参数
-    std::vector<TypeId> preArgTypes(argViews.size(), INVALID_TYPE_ID);
-    std::vector<bool> preArgHadErr(argViews.size(), false);
-    for (size_t i = 0; i < argViews.size(); ++i) {
-        if (argViews[i].value && argViews[i].value->kind != AstExpr::Kind::Lambda && argViews[i].value->kind != AstExpr::Kind::FuncRef && argViews[i].value->kind != AstExpr::Kind::NullLit) {
-            size_t savedErrs = m_diag.items().size();
-            auto h = checkExpr(*argViews[i].value, INVALID_TYPE_ID, false);
-            if (m_diag.items().size() == savedErrs && m_types.isValid(h->type)) {
-                preArgTypes[i] = h->type;
-            } else {
-                preArgHadErr[i] = true;
-                m_diag.truncate(savedErrs);
-            }
-        }
-    }
+    const PrecheckedArgs preArgs = precheckInferenceArgs(argViews, false);
+    const std::vector<TypeId>& preArgTypes = preArgs.types;
 
     for (size_t ti = 0; ti < cands.size(); ++ti) {
         const auto& tmpl = *cands[ti];
@@ -3362,6 +3337,7 @@ std::unique_ptr<HirExpr> TypeChecker::tryResolveGenericFuncCall(const AstExpr& e
             }
         }
         std::vector<TypeId> inferred;
+        SymCallSite site = makeFuncCallSite(tmpl, expr, expectedType, INVALID_SYM_TYPE_ID);
         const AstTypeName* retAst = f.hasReturnType ? &f.returnType : nullptr;
         if (!tryInferGenericArgs(f.typeParams, nullptr, INVALID_TYPE_ID, f.params, inferArgTypes, retAst, expectedType, explicitArgs, inferred)) {
             if (explicitArgs.empty() && varargIdx < 0) {
@@ -3422,9 +3398,11 @@ std::unique_ptr<HirExpr> TypeChecker::tryResolveGenericFuncCall(const AstExpr& e
                         m_typeParamStack.pop_back();
                         if (paramsOk) {
                             size_t se = m_diag.items().size();
-                            auto lamHir = checkLambdaExpr(*argViews[ai].value, INVALID_TYPE_ID, argViews[ai].implicitLabel, f.isInline, f.params[pi].isCrossinline, &lamExpParams, isRecvLam);
+                            auto lamHir = checkLambdaExpr(*argViews[ai].value, INVALID_TYPE_ID, argViews[ai].implicitLabel, f.isInline, f.params[pi].isCrossinline, &lamExpParams, isRecvLam,
+                                                          trialLambdaSym(site, argViews, preArgs, tmpl, f.params[pi].type));
                             if (m_diag.items().size() == se && m_types.isValid(lamHir->type)) {
                                 inferArgTypes[pi] = lamHir->type;
+                                site.lambdaSyms.emplace_back(static_cast<uint32_t>(pi), symTypeOf(*lamHir));
                             } else if (cands.size() == 1 && m_diag.items().size() > se) {
                                 // 单候选泛型函数的 Lambda 参数形参已全确定，保留其真实诊断以免被泛化为“无法推导类型参数”
                                 auto err = std::make_unique<HirExpr>();
@@ -3455,6 +3433,7 @@ std::unique_ptr<HirExpr> TypeChecker::tryResolveGenericFuncCall(const AstExpr& e
                                         inferredLamType = m_types.internFunction(fti.funcParamTypes, m_types.unitType(), fti.isReceiverFunc);
                                     }
                                     inferArgTypes[pi] = inferredLamType;
+                                    site.lambdaSyms.emplace_back(static_cast<uint32_t>(pi), symTypeOf(*lamHir));
                                 } else if (cands.size() == 1 && m_diag.items().size() > se && (!argViews[ai].value->lambdaParams.empty() || argViews[ai].value->hasExplicitArrow)) {
                                     auto err = std::make_unique<HirExpr>();
                                     err->loc = expr.loc;
@@ -3469,6 +3448,7 @@ std::unique_ptr<HirExpr> TypeChecker::tryResolveGenericFuncCall(const AstExpr& e
                             auto refHir = checkFuncRefExpr(*argViews[ai].value, INVALID_TYPE_ID);
                             if (m_diag.items().size() == se && m_types.isValid(refHir->type)) {
                                 inferArgTypes[pi] = refHir->type;
+                                site.lambdaSyms.emplace_back(static_cast<uint32_t>(pi), symTypeOf(*refHir));
                             } else {
                                 m_diag.truncate(se);
                             }
@@ -3480,7 +3460,7 @@ std::unique_ptr<HirExpr> TypeChecker::tryResolveGenericFuncCall(const AstExpr& e
                 if (cands.size() == 1) {
                     bool replayedArgErr = false;
                     for (size_t ai = 0; ai < argViews.size(); ++ai) {
-                        if (preArgHadErr[ai] && argViews[ai].value) {
+                        if (preArgs.hadError[ai] && argViews[ai].value) {
                             (void)checkExpr(*argViews[ai].value, INVALID_TYPE_ID, false);
                             replayedArgErr = true;
                         }
@@ -3566,46 +3546,15 @@ std::unique_ptr<HirExpr> TypeChecker::tryResolveGenericFuncCall(const AstExpr& e
         out->symbolId = fid;
         out->genericCall = std::make_shared<HirGenericCall>(HirGenericCall{inferred, logicalParams, std::move(argBindings)});
         out->type = sig.returnType;
-        out->callArgs = checkAndOrderCallArgs(argViews, logicalParams, sig.paramNames, sig.paramDefaults, 0u, nullptr, &callSigCopy);
-        if (m_symTypeActive) {
-            std::vector<SymTypeId> argSyms(f.params.size(), INVALID_SYM_TYPE_ID);
-            for (const auto& ca : out->callArgs) {
-                if (ca.paramIndex < f.params.size() && ca.value) {
-                    SymTypeId s = ca.value->symType;
-                    if (f.params[ca.paramIndex].isVararg && m_symTypes.isValid(s)) {
-                        const auto& sn = m_symTypes.get(s);
-                        if (sn.kind == SymTypeKind::Generic && sn.declMangle == "std.List" && sn.args.size() == 1u) {
-                            s = sn.args[0];
-                        }
-                    }
-                    argSyms[ca.paramIndex] = s;
-                }
-            }
-            bool multiSameArity = false;
-            if (cands.size() > 1u) {
-                for (size_t ci = 0; ci < cands.size(); ++ci) {
-                    if (ci == ti) {
-                        continue;
-                    }
-                    const auto& cf = *cands[ci]->astDecl;
-                    bool hasVararg = false;
-                    size_t req = 0u;
-                    for (const auto& cp : cf.params) {
-                        if (cp.isVararg) {
-                            hasVararg = true;
-                        } else if (cp.defaultValue == nullptr) {
-                            ++req;
-                        }
-                    }
-                    if (argViews.size() >= req && (hasVararg || argViews.size() <= cf.params.size())) {
-                        multiSameArity = true;
-                        break;
-                    }
-                }
-            }
-            out->symType = resolveCallReturnSymType(f.typeParams, nullptr, INVALID_SYM_TYPE_ID, f.params, argSyms, f.hasReturnType ? &f.returnType : nullptr, INVALID_SYM_TYPE_ID, expr.callTypeArgs, inferred, INVALID_SYM_TYPE_ID,
-                                                    INVALID_TYPE_ID, sig.returnSymType, multiSameArity, m_types.isValid(logicalRet) ? logicalRet : out->type, tmpl.sourceFile);
+        site.inferredTypeArgs = inferred;
+        site.paramSyms = sig.paramSymTypes;
+        prepareCallSite(site, argViews, preArgs);
+        out->callArgs = checkAndOrderCallArgs(argViews, logicalParams, sig.paramNames, sig.paramDefaults, 0u, nullptr, &callSigCopy, callArgSymsOf(site));
+        std::vector<const AstFuncDecl*> candDecls;
+        for (const auto* cand : cands) {
+            candDecls.push_back(cand->astDecl);
         }
+        out->symType = resolveCallReturnSymType(site, *out, sig.returnSymType, hasRivalByArity(candDecls, &f, argViews.size()));
         if (usedSharing && m_types.isValid(logicalRet) && logicalRet != out->type) {
             SymTypeId savedSym = out->symType;
             out = wrapUncheckedRefCastIfNeeded(std::move(out), logicalRet);
@@ -3666,19 +3615,11 @@ std::unique_ptr<HirExpr> TypeChecker::tryResolveGenericExtCall(const AstExpr& ex
         explicitArgs.push_back(tid);
     }
 
-    std::vector<TypeId> preArgTypes(argViews.size(), INVALID_TYPE_ID);
-    for (size_t i = 0; i < argViews.size(); ++i) {
-        if (argViews[i].value && argViews[i].value->kind != AstExpr::Kind::Lambda && argViews[i].value->kind != AstExpr::Kind::FuncRef && argViews[i].value->kind != AstExpr::Kind::NullLit) {
-            size_t savedErrs = m_diag.items().size();
-            auto h = checkExpr(*argViews[i].value, INVALID_TYPE_ID, false);
-            if (m_diag.items().size() == savedErrs && m_types.isValid(h->type)) {
-                preArgTypes[i] = h->type;
-            } else {
-                m_diag.truncate(savedErrs);
-            }
-        }
-    }
+    const PrecheckedArgs preArgs = precheckInferenceArgs(argViews, false);
+    const std::vector<TypeId>& preArgTypes = preArgs.types;
 
+    const SymTypeId recvSym = symTypeOf(*recv);
+    std::vector<std::vector<std::pair<uint32_t, SymTypeId>>> lambdaSyms(cands.size());
     size_t bestTi = cands.size();
     int bestPrio = -1;
     int bestScore = -1000000;
@@ -3744,9 +3685,11 @@ std::unique_ptr<HirExpr> TypeChecker::tryResolveGenericExtCall(const AstExpr& ex
                     m_typeParamStack.pop_back();
                     if (paramsOk) {
                         size_t se = m_diag.items().size();
-                        auto lamHir = checkLambdaExpr(*argViews[ai].value, INVALID_TYPE_ID, argViews[ai].implicitLabel, f.isInline, f.params[ai].isCrossinline, &lamExpParams, isRecvLam);
+                        auto lamHir = checkLambdaExpr(*argViews[ai].value, INVALID_TYPE_ID, argViews[ai].implicitLabel, f.isInline, f.params[ai].isCrossinline, &lamExpParams, isRecvLam,
+                                                      trialLambdaSym(makeFuncCallSite(tmpl, expr, expectedType, recvSym), argViews, preArgs, tmpl, f.params[ai].type));
                         if (m_diag.items().size() == se && m_types.isValid(lamHir->type)) {
                             candPreArgs[ai] = lamHir->type;
+                            lambdaSyms[ti].emplace_back(static_cast<uint32_t>(ai), symTypeOf(*lamHir));
                         } else {
                             m_diag.truncate(se);
                         }
@@ -3909,30 +3852,17 @@ std::unique_ptr<HirExpr> TypeChecker::tryResolveGenericExtCall(const AstExpr& ex
     if (m_collectDemandBindings) {
         m_symCallArgBindings[&expr] = extArgBindings;
     }
-    SymTypeId extRecvSym = recv ? recv->symType : INVALID_SYM_TYPE_ID;
     const auto& extDecl = *tmpl.astDecl;
-    bool extMultiSameArity = false;
-    if (cands.size() > 1u) {
-        for (size_t ci = 0; ci < cands.size(); ++ci) {
-            if (ci == chosenTi) {
-                continue;
-            }
-            const auto& cf = *cands[ci].second->astDecl;
-            bool hasVararg = false;
-            size_t req = 0u;
-            for (const auto& cp : cf.params) {
-                if (cp.isVararg) {
-                    hasVararg = true;
-                } else if (cp.defaultValue == nullptr) {
-                    ++req;
-                }
-            }
-            if (argViews.size() >= req && (hasVararg || argViews.size() <= cf.params.size())) {
-                extMultiSameArity = true;
-                break;
-            }
-        }
+    std::vector<const AstFuncDecl*> candDecls;
+    for (const auto& cand : cands) {
+        candDecls.push_back(cand.second->astDecl);
     }
+    const bool hasRival = hasRivalByArity(candDecls, &extDecl, argViews.size());
+    SymCallSite site = makeFuncCallSite(tmpl, expr, expectedType, recvSym);
+    site.inferredTypeArgs = chosenInferred;
+    site.lambdaSyms = std::move(lambdaSyms[chosenTi]);
+    site.paramSyms = sigCopy.paramSymTypes;
+    prepareCallSite(site, argViews, preArgs);
     if (sigCopy.isMutating) {
         auto out = std::make_unique<HirExpr>();
         out->kind = HirExpr::Kind::MethodCall;
@@ -3946,17 +3876,8 @@ std::unique_ptr<HirExpr> TypeChecker::tryResolveGenericExtCall(const AstExpr& ex
         }
         out->object = std::move(recv);
         out->type = sigCopy.returnType;
-        out->callArgs = checkAndOrderCallArgs(argViews, logicalParams, sigCopy.paramNames, sigCopy.paramDefaults, 1u, nullptr, &sigCopy);
-        if (m_symTypeActive) {
-            std::vector<SymTypeId> argSyms(extDecl.params.size(), INVALID_SYM_TYPE_ID);
-            for (const auto& ca : out->callArgs) {
-                if (ca.paramIndex >= 1u && ca.paramIndex - 1u < extDecl.params.size() && ca.value) {
-                    argSyms[ca.paramIndex - 1u] = ca.value->symType;
-                }
-            }
-            out->symType = resolveCallReturnSymType(extDecl.typeParams, extDecl.hasReceiver ? &extDecl.receiverType : nullptr, extRecvSym, extDecl.params, argSyms, extDecl.hasReturnType ? &extDecl.returnType : nullptr, INVALID_SYM_TYPE_ID,
-                                                    expr.callTypeArgs, chosenInferred, INVALID_SYM_TYPE_ID, INVALID_TYPE_ID, sigCopy.returnSymType, extMultiSameArity, m_types.isValid(logicalRet) ? logicalRet : out->type, tmpl.sourceFile);
-        }
+        out->callArgs = checkAndOrderCallArgs(argViews, logicalParams, sigCopy.paramNames, sigCopy.paramDefaults, 1u, nullptr, &sigCopy, callArgSymsOf(site));
+        out->symType = resolveCallReturnSymType(site, *out, sigCopy.returnSymType, hasRival);
         if (usedSharing && m_types.isValid(logicalRet) && logicalRet != out->type) {
             SymTypeId savedSym = out->symType;
             out = wrapUncheckedRefCastIfNeeded(std::move(out), logicalRet);
@@ -3965,7 +3886,7 @@ std::unique_ptr<HirExpr> TypeChecker::tryResolveGenericExtCall(const AstExpr& ex
         }
         return out;
     }
-    auto ordered = checkAndOrderCallArgs(argViews, logicalParams, sigCopy.paramNames, sigCopy.paramDefaults, 1u, nullptr, &sigCopy);
+    auto ordered = checkAndOrderCallArgs(argViews, logicalParams, sigCopy.paramNames, sigCopy.paramDefaults, 1u, nullptr, &sigCopy, callArgSymsOf(site));
     auto out = std::make_unique<HirExpr>();
     out->kind = HirExpr::Kind::Call;
     out->loc = expr.loc;
@@ -3976,16 +3897,7 @@ std::unique_ptr<HirExpr> TypeChecker::tryResolveGenericExtCall(const AstExpr& ex
     for (auto& a : ordered) {
         out->callArgs.push_back(std::move(a));
     }
-    if (m_symTypeActive) {
-        std::vector<SymTypeId> argSyms(extDecl.params.size(), INVALID_SYM_TYPE_ID);
-        for (const auto& ca : out->callArgs) {
-            if (ca.paramIndex >= 1u && ca.paramIndex - 1u < extDecl.params.size() && ca.value) {
-                argSyms[ca.paramIndex - 1u] = ca.value->symType;
-            }
-        }
-        out->symType = resolveCallReturnSymType(extDecl.typeParams, extDecl.hasReceiver ? &extDecl.receiverType : nullptr, extRecvSym, extDecl.params, argSyms, extDecl.hasReturnType ? &extDecl.returnType : nullptr, INVALID_SYM_TYPE_ID,
-                                                expr.callTypeArgs, chosenInferred, INVALID_SYM_TYPE_ID, INVALID_TYPE_ID, sigCopy.returnSymType, extMultiSameArity, m_types.isValid(logicalRet) ? logicalRet : out->type, tmpl.sourceFile);
-    }
+    out->symType = resolveCallReturnSymType(site, *out, sigCopy.returnSymType, hasRival);
     if (usedSharing && m_types.isValid(logicalRet) && logicalRet != out->type) {
         SymTypeId savedSym = out->symType;
         out = wrapUncheckedRefCastIfNeeded(std::move(out), logicalRet);
@@ -4130,19 +4042,11 @@ std::unique_ptr<HirExpr> TypeChecker::tryResolveGenericMethodCall(const AstExpr&
         explicitArgs.push_back(tid);
     }
 
-    std::vector<TypeId> preArgTypes(argViews.size(), INVALID_TYPE_ID);
-    for (size_t i = 0; i < argViews.size(); ++i) {
-        if (argViews[i].value && argViews[i].value->kind != AstExpr::Kind::Lambda && argViews[i].value->kind != AstExpr::Kind::FuncRef && argViews[i].value->kind != AstExpr::Kind::NullLit) {
-            size_t savedErrs = m_diag.items().size();
-            auto h = checkExpr(*argViews[i].value, INVALID_TYPE_ID, false);
-            if (m_diag.items().size() == savedErrs && m_types.isValid(h->type)) {
-                preArgTypes[i] = h->type;
-            } else {
-                m_diag.truncate(savedErrs);
-            }
-        }
-    }
+    const PrecheckedArgs preArgs = precheckInferenceArgs(argViews, false);
+    const std::vector<TypeId>& preArgTypes = preArgs.types;
 
+    const SymTypeId recvSym = symTypeOf(*recv);
+    std::vector<std::vector<std::pair<uint32_t, SymTypeId>>> lambdaSyms(git->second.size());
     size_t bestTi = git->second.size();
     int bestScore = -1000000;
     std::vector<TypeId> bestInferred;
@@ -4214,9 +4118,11 @@ std::unique_ptr<HirExpr> TypeChecker::tryResolveGenericMethodCall(const AstExpr&
                     m_typeParamStack.pop_back();
                     if (paramsOk) {
                         size_t se = m_diag.items().size();
-                        auto lamHir = checkLambdaExpr(*argViews[ai].value, INVALID_TYPE_ID, argViews[ai].implicitLabel, f.isInline, f.params[ai].isCrossinline, &lamExpParams, isRecvLam);
+                        auto lamHir = checkLambdaExpr(*argViews[ai].value, INVALID_TYPE_ID, argViews[ai].implicitLabel, f.isInline, f.params[ai].isCrossinline, &lamExpParams, isRecvLam,
+                                                      trialLambdaSym(makeFuncCallSite(tmpl, expr, expectedType, recvSym), argViews, preArgs, tmpl, f.params[ai].type));
                         if (m_diag.items().size() == se && m_types.isValid(lamHir->type)) {
                             candPreArgs[ai] = lamHir->type;
+                            lambdaSyms[ti].emplace_back(static_cast<uint32_t>(ai), symTypeOf(*lamHir));
                         } else {
                             m_diag.truncate(se);
                         }
@@ -4427,48 +4333,19 @@ std::unique_ptr<HirExpr> TypeChecker::tryResolveGenericMethodCall(const AstExpr&
     }
     out->object = std::move(recv);
     out->type = sigCopy.returnType;
-    out->callArgs = checkAndOrderCallArgs(argViews, logicalParams, sigCopy.paramNames, sigCopy.paramDefaults, 1u, nullptr, &sigCopy);
-    if (m_symTypeActive) {
-        const auto& md = *tmpl.astDecl;
-        SymTypeId mRecvSym = out->object ? out->object->symType : INVALID_SYM_TYPE_ID;
-        std::vector<SymTypeId> argSyms(md.params.size(), INVALID_SYM_TYPE_ID);
-        for (const auto& ca : out->callArgs) {
-            if (ca.paramIndex >= 1u && ca.paramIndex - 1u < md.params.size() && ca.value) {
-                SymTypeId s = ca.value->symType;
-                if (md.params[ca.paramIndex - 1u].isVararg && m_symTypes.isValid(s)) {
-                    const auto& sn = m_symTypes.get(s);
-                    if (sn.kind == SymTypeKind::Generic && sn.declMangle == "std.List" && sn.args.size() == 1u) {
-                        s = sn.args[0];
-                    }
-                }
-                argSyms[ca.paramIndex - 1u] = s;
-            }
-        }
-        bool multiSameArity = false;
-        if (git->second.size() > 1u) {
-            for (size_t ci = 0; ci < git->second.size(); ++ci) {
-                if (ci == chosenTi) {
-                    continue;
-                }
-                const auto& cf = *git->second[ci].astDecl;
-                bool hasVararg = false;
-                size_t req = 0u;
-                for (const auto& cp : cf.params) {
-                    if (cp.isVararg) {
-                        hasVararg = true;
-                    } else if (cp.defaultValue == nullptr) {
-                        ++req;
-                    }
-                }
-                if (argViews.size() >= req && (hasVararg || argViews.size() <= cf.params.size())) {
-                    multiSameArity = true;
-                    break;
-                }
-            }
-        }
-        out->symType = resolveCallReturnSymType(md.typeParams, nullptr, mRecvSym, md.params, argSyms, md.hasReturnType ? &md.returnType : nullptr, INVALID_SYM_TYPE_ID, expr.callTypeArgs, chosenInferred, mRecvSym,
-                                                m_types.canonicalOf(tmpl.ownerStructType), sigCopy.returnSymType, multiSameArity, m_types.isValid(logicalRet) ? logicalRet : out->type, tmpl.sourceFile);
+    const auto& md = *tmpl.astDecl;
+    std::vector<const AstFuncDecl*> candDecls;
+    for (const auto& cand : git->second) {
+        candDecls.push_back(cand.astDecl);
     }
+    SymCallSite site = makeFuncCallSite(tmpl, expr, expectedType, symTypeOf(*out->object));
+    site.inferredTypeArgs = chosenInferred;
+    site.lambdaSyms = std::move(lambdaSyms[chosenTi]);
+    site.paramSyms = sigCopy.paramSymTypes;
+    prepareCallSite(site, argViews, preArgs);
+    const bool hasRival = hasRivalByArity(candDecls, &md, argViews.size());
+    out->callArgs = checkAndOrderCallArgs(argViews, logicalParams, sigCopy.paramNames, sigCopy.paramDefaults, 1u, nullptr, &sigCopy, callArgSymsOf(site));
+    out->symType = resolveCallReturnSymType(site, *out, sigCopy.returnSymType, hasRival);
     if (usedSharing && m_types.isValid(logicalRet) && logicalRet != out->type) {
         SymTypeId savedSym = out->symType;
         out = wrapUncheckedRefCastIfNeeded(std::move(out), logicalRet);
@@ -4676,6 +4553,7 @@ std::unique_ptr<HirExpr> TypeChecker::resolveGenericMethodRefExpr(const AstExpr&
         out->closureFunc = std::move(fn);
         out->closureEnvType = envClsId;
         out->closureCaptureExprs = std::move(envInits);
+        attachFuncRefSym(*out, INVALID_SYM_TYPE_ID, expectedType);
         if (m_types.isValid(expectedType) && m_types.isNullable(expectedType) && out->type != expectedType && m_types.isSubtype(out->type, expectedType)) {
             out = coerceExprToType(std::move(out), expectedType, expr.loc, nullptr);
         }
@@ -5064,31 +4942,21 @@ std::unique_ptr<HirExpr> TypeChecker::tryResolveGenericTypeCtorCall(const AstExp
         explicitArgs.push_back(tid);
     }
 
+    // 也可从 expectedType 推导（如 val h: Holder<String?> = Holder(null)）
+    AstTypeName selfRet;
+    selfRet.name = tmpl->name;
+    for (const auto& tp : decl.typeParams) {
+        AstTypeName argTn;
+        argTn.name = tp.name;
+        selfRet.typeArgs.push_back(std::move(argTn));
+    }
+    PrecheckedArgs preArgs;
     std::vector<TypeId> typeArgs;
     if (!explicitArgs.empty()) {
         typeArgs = explicitArgs;
     } else {
-        std::vector<TypeId> preArgTypes(argViews.size(), INVALID_TYPE_ID);
-        for (size_t i = 0; i < argViews.size(); ++i) {
-            if (argViews[i].value && argViews[i].value->kind != AstExpr::Kind::Lambda && argViews[i].value->kind != AstExpr::Kind::NullLit) {
-                size_t se = m_diag.items().size();
-                auto h = checkExpr(*argViews[i].value, INVALID_TYPE_ID, false);
-                if (m_diag.items().size() == se && m_types.isValid(h->type)) {
-                    preArgTypes[i] = h->type;
-                } else {
-                    m_diag.truncate(se);
-                }
-            }
-        }
-        // 也可从 expectedType 推导（如 val h: Holder<String?> = Holder(null)）
-        AstTypeName selfRet;
-        selfRet.name = tmpl->name;
-        for (const auto& tp : decl.typeParams) {
-            AstTypeName argTn;
-            argTn.name = tp.name;
-            selfRet.typeArgs.push_back(std::move(argTn));
-        }
-        if (!tryInferGenericArgs(decl.typeParams, nullptr, INVALID_TYPE_ID, decl.primaryParams, preArgTypes, &selfRet, expectedType, {}, typeArgs)) {
+        preArgs = precheckInferenceArgs(argViews, true);
+        if (!tryInferGenericArgs(decl.typeParams, nullptr, INVALID_TYPE_ID, decl.primaryParams, preArgs.types, &selfRet, expectedType, {}, typeArgs)) {
             diagError(m_currentFile, expr.loc, "cannot infer type arguments for generic type '" + typeName + "'; specify them explicitly");
             auto err = std::make_unique<HirExpr>();
             err->loc = expr.loc;
@@ -5151,41 +5019,21 @@ std::unique_ptr<HirExpr> TypeChecker::tryResolveGenericTypeCtorCall(const AstExp
     out->type = instTid;
     if (logicalParams != ctorSig.paramTypes)
         out->genericCall = std::make_shared<HirGenericCall>(HirGenericCall{{}, logicalParams});
-    out->callArgs = checkAndOrderCallArgs(argViews, logicalParams, ctorSig.paramNames, ctorSig.paramDefaults, 0u, nullptr, &ctorSig);
-    if (m_symTypeActive) {
-        std::string declMangle = tmpl->ownerNamespace.empty() ? tmpl->name : (tmpl->ownerNamespace + "." + tmpl->name);
-        std::vector<SymTypeId> argSyms;
-        if (!expr.callTypeArgs.empty() && expr.callTypeArgs.size() == decl.typeParams.size()) {
-            argSyms.reserve(expr.callTypeArgs.size());
-            for (const auto& ta : expr.callTypeArgs) {
-                SymTypeId ts = resolveSymTypeName(ta, m_currentFile);
-                argSyms.push_back(m_symTypes.isValid(ts) ? ts : m_symTypes.unknown());
-            }
-        } else if (ctorId == meta.primaryCtorFuncId) {
-            std::vector<SymTypeId> callArgSyms(decl.primaryParams.size(), INVALID_SYM_TYPE_ID);
-            for (const auto& ca : out->callArgs) {
-                if (ca.paramIndex < decl.primaryParams.size() && ca.value) {
-                    callArgSyms[ca.paramIndex] = ca.value->symType;
-                }
-            }
-            if (!tryInferGenericSymArgs(decl.typeParams, nullptr, INVALID_SYM_TYPE_ID, decl.primaryParams, callArgSyms, nullptr, INVALID_SYM_TYPE_ID, {}, tmpl->sourceFile, argSyms)) {
-                argSyms.clear();
-            }
-        }
-        if (argSyms.size() == decl.typeParams.size()) {
-            SymTypeId gSym = m_symTypes.internGeneric(declMangle, argSyms);
-            out->symType = m_symTypes.isValid(gSym) ? gSym : m_symTypes.unknown();
-        } else {
-            bool anyDep = false;
-            for (const auto& ca : out->callArgs) {
-                if (ca.value && (m_symTypes.dependsOnTypeParam(ca.value->symType) || m_symTypes.containsUnproven(ca.value->symType))) {
-                    anyDep = true;
-                    break;
-                }
-            }
-            out->symType = anyDep ? m_symTypes.unknown() : m_symTypes.fromTypeId(m_types, instTid);
-        }
+    SymCallSite site;
+    site.decl = &decl;
+    site.typeParams = &decl.typeParams;
+    if (ctorId == meta.primaryCtorFuncId) {
+        site.params = &decl.primaryParams;
     }
+    site.returnAst = &selfRet;
+    site.declFile = tmpl->sourceFile;
+    site.explicitTypeArgs = &expr.callTypeArgs;
+    site.inferredTypeArgs = typeArgs;
+    site.expectedType = expectedType;
+    site.paramSyms = ctorSig.paramSymTypes;
+    prepareCallSite(site, argViews, preArgs);
+    out->callArgs = checkAndOrderCallArgs(argViews, logicalParams, ctorSig.paramNames, ctorSig.paramDefaults, 0u, nullptr, &ctorSig, callArgSymsOf(site));
+    out->symType = resolveCtorSymType(site, out->callArgs, tmpl->ownerNamespace.empty() ? tmpl->name : (tmpl->ownerNamespace + "." + tmpl->name));
     return out;
 }
 
@@ -5220,30 +5068,21 @@ std::unique_ptr<HirExpr> TypeChecker::tryResolveGenericEnumVariantCall(const Ast
         explicitArgs.push_back(tid);
     }
 
+    // 也可从 expectedType 推导（如 val h: Holder<String?> = Holder(null)）
+    AstTypeName selfRet;
+    selfRet.name = tmpl->name;
+    for (const auto& tp : decl.typeParams) {
+        AstTypeName argTn;
+        argTn.name = tp.name;
+        selfRet.typeArgs.push_back(std::move(argTn));
+    }
+    PrecheckedArgs preArgs;
     std::vector<TypeId> typeArgs;
     if (!explicitArgs.empty()) {
         typeArgs = explicitArgs;
     } else {
-        std::vector<TypeId> preArgTypes(argViews.size(), INVALID_TYPE_ID);
-        for (size_t i = 0; i < argViews.size(); ++i) {
-            if (argViews[i].value && argViews[i].value->kind != AstExpr::Kind::Lambda && argViews[i].value->kind != AstExpr::Kind::NullLit) {
-                size_t se = m_diag.items().size();
-                auto h = checkExpr(*argViews[i].value, INVALID_TYPE_ID, false);
-                if (m_diag.items().size() == se && m_types.isValid(h->type)) {
-                    preArgTypes[i] = h->type;
-                } else {
-                    m_diag.truncate(se);
-                }
-            }
-        }
-        AstTypeName selfRet;
-        selfRet.name = tmpl->name;
-        for (const auto& tp : decl.typeParams) {
-            AstTypeName argTn;
-            argTn.name = tp.name;
-            selfRet.typeArgs.push_back(std::move(argTn));
-        }
-        if (!tryInferGenericArgs(decl.typeParams, nullptr, INVALID_TYPE_ID, targetVar->params, preArgTypes, &selfRet, expectedType, {}, typeArgs)) {
+        preArgs = precheckInferenceArgs(argViews, true);
+        if (!tryInferGenericArgs(decl.typeParams, nullptr, INVALID_TYPE_ID, targetVar->params, preArgs.types, &selfRet, expectedType, {}, typeArgs)) {
             diagError(m_currentFile, expr.loc, "cannot infer type arguments for generic enum variant '" + enumName + "." + varName + "'; specify them explicitly");
             auto err = std::make_unique<HirExpr>();
             err->loc = expr.loc;
@@ -5266,50 +5105,31 @@ std::unique_ptr<HirExpr> TypeChecker::tryResolveGenericEnumVariantCall(const Ast
         logicalFieldTypes = lfit->second;
     }
     std::vector<const AstExpr*> defs(vm.fieldTypes.size(), nullptr);
-    auto ordered = checkAndOrderCallArgs(argViews, logicalFieldTypes, vm.fieldNames, defs, 0u);
+    SymCallSite site;
+    site.decl = &decl;
+    site.typeParams = &decl.typeParams;
+    site.params = &targetVar->params;
+    site.returnAst = &selfRet;
+    site.declFile = tmpl->sourceFile;
+    site.explicitTypeArgs = &expr.callTypeArgs;
+    site.inferredTypeArgs = typeArgs;
+    site.expectedType = expectedType;
+    if (vm.ordinal < meta.enumVariantFieldSymTypes.size()) {
+        site.paramSyms = meta.enumVariantFieldSymTypes[vm.ordinal];
+    }
+    prepareCallSite(site, argViews, preArgs);
+    auto ordered = checkAndOrderCallArgs(argViews, logicalFieldTypes, vm.fieldNames, defs, 0u, nullptr, nullptr, callArgSymsOf(site));
     auto out = std::make_unique<HirExpr>();
     out->kind = HirExpr::Kind::EnumConstruct;
     out->loc = expr.loc;
     out->type = instTid;
     out->enumVariantIndex = vm.ordinal;
+    // 负载实参随后移入变体节点，须先取其符号类型
+    out->symType = resolveCtorSymType(site, ordered, tmpl->ownerNamespace.empty() ? tmpl->name : (tmpl->ownerNamespace + "." + tmpl->name));
     out->enumPayloadArgs.resize(vm.fieldTypes.size());
     for (auto& a : ordered) {
         if (a.paramIndex < out->enumPayloadArgs.size()) {
             out->enumPayloadArgs[a.paramIndex] = coerceExprToType(std::move(a.value), vm.fieldTypes[a.paramIndex], expr.loc, nullptr);
-        }
-    }
-    if (m_symTypeActive) {
-        std::string declMangle = tmpl->ownerNamespace.empty() ? tmpl->name : (tmpl->ownerNamespace + "." + tmpl->name);
-        std::vector<SymTypeId> argSyms;
-        if (!expr.callTypeArgs.empty() && expr.callTypeArgs.size() == decl.typeParams.size()) {
-            argSyms.reserve(expr.callTypeArgs.size());
-            for (const auto& ta : expr.callTypeArgs) {
-                SymTypeId ts = resolveSymTypeName(ta, m_currentFile);
-                argSyms.push_back(m_symTypes.isValid(ts) ? ts : m_symTypes.unknown());
-            }
-        } else {
-            std::vector<SymTypeId> callArgSyms(targetVar->params.size(), INVALID_SYM_TYPE_ID);
-            for (const auto& a : ordered) {
-                if (a.paramIndex < targetVar->params.size() && a.value) {
-                    callArgSyms[a.paramIndex] = a.value->symType;
-                }
-            }
-            if (!tryInferGenericSymArgs(decl.typeParams, nullptr, INVALID_SYM_TYPE_ID, targetVar->params, callArgSyms, nullptr, INVALID_SYM_TYPE_ID, {}, tmpl->sourceFile, argSyms)) {
-                argSyms.clear();
-            }
-        }
-        if (argSyms.size() == decl.typeParams.size()) {
-            SymTypeId gSym = m_symTypes.internGeneric(declMangle, argSyms);
-            out->symType = m_symTypes.isValid(gSym) ? gSym : m_symTypes.unknown();
-        } else {
-            bool anyDep = false;
-            for (const auto& a : ordered) {
-                if (a.value && (m_symTypes.dependsOnTypeParam(a.value->symType) || m_symTypes.containsUnproven(a.value->symType))) {
-                    anyDep = true;
-                    break;
-                }
-            }
-            out->symType = anyDep ? m_symTypes.unknown() : m_symTypes.fromTypeId(m_types, instTid);
         }
     }
     return out;
@@ -5431,7 +5251,7 @@ TypeId TypeChecker::ensureBoxedClass(TypeId valueType, const SourceLoc& loc) {
     pm.hasBackingField = true;
     pm.physicalFieldIndex = 0u;
     pm.type = valueType;
-    pm.symType = m_symTypes.internTypeParam(true, 0u);
+    pm.symType = m_symTypes.internTypeParam(symDeclOf(&m_autoBoxedClasses), true, 0u);
     meta.fieldSymTypes.push_back(pm.symType);
     meta.props["value"] = pm;
     meta.propOrder.push_back("value");

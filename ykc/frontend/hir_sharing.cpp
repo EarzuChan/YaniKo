@@ -195,7 +195,7 @@ void TypeChecker::inspectTemplates(HirModule& mod, TypeChecker& destination) {
                 m_diag.truncate(0);
                 m_dependent = false;
                 m_templateFacts.erase(expr);
-                checkDefaultExprImpl(*expr, sig.paramTypes.at(p), sig.paramTypes, sig.paramNames, p);
+                checkDefaultExprImpl(*expr, sig.paramTypes.at(p), sig.paramTypes, sig.paramNames, p, sig.paramSymTypes);
             }
         m_typeParamStack.pop_back();
     }
@@ -223,7 +223,7 @@ void TypeChecker::inspectTemplates(HirModule& mod, TypeChecker& destination) {
                     m_diag.truncate(0);
                     m_dependent = false;
                     m_templateFacts.erase(expr);
-                    checkDefaultExprImpl(*expr, method.paramTypes.at(p), types, names, p + 1);
+                    checkDefaultExprImpl(*expr, method.paramTypes.at(p), types, names, p + 1, {});
                 }
         }
         m_typeParamStack.pop_back();

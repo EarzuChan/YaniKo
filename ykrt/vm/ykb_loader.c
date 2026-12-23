@@ -2379,7 +2379,7 @@ YkVmModule* ykvm_load_module(const uint8_t* data, size_t size, char* err_buf, si
         }
     }
 
-    /* 热替换稳定迁移身份、匿名捕获/体指纹与结构布局指纹尾段（.ykb 8.0 强制要求） */
+    /* 热替换稳定迁移身份、匿名捕获/体指纹与结构布局指纹尾段（.ykb 9.0 强制要求） */
     for (uint32_t ti = 0u; ti < mod->type_count; ++ti) {
         YkVmTypeEntry* te = &mod->types[ti];
         if (!read_u8(&r, &te->mig_kind) || te->mig_kind > (uint8_t)YK_YKB_TMIG_LOCAL_NOMINAL || !read_u8(&r, &te->mig_flags) || (te->mig_flags & 0xFCu) != 0u || !read_str(&r, &te->mig_primary_key, NULL) ||
