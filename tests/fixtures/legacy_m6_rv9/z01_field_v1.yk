@@ -1,0 +1,16 @@
+namespace zz
+
+class Item(val id: Int)
+
+class Ref<R>(val r: R) {
+    operator fun getValue(): R = r
+}
+
+class Two<T: AnyRef, U: AnyRef>(t: T, u: U) {
+    val f by Ref(t)
+}
+
+val left = Two<String, Item>("x", Item(1))
+val right = Two<Item, String>(Item(2), "y")
+
+public fun probe(): Int = 1
