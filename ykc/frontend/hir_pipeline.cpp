@@ -601,8 +601,12 @@ void TypeChecker::finishHir(HirModule& mod, HirTimings* timings) {
         run();
         timings->*field = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
     };
+    double priorContractMs = timings ? timings->contractMs : 0.0;
     stage(&HirTimings::inlineMs, [&] { inlineHirModule(mod, m_diag); });
     stage(&HirTimings::verifyMs, [&] { verifyHir(mod, m_diag); });
     stage(&HirTimings::contractMs, [&] { finalizeModuleContractsAndImports(mod); });
+    if (timings) {
+        timings->contractMs += priorContractMs;
+    }
 }
 } // namespace yk

@@ -1,0 +1,6 @@
+namespace zz
+class T<A, B>(val a: A, val b: B) {
+    val x: B = b
+}
+val t = T<Int, Int>(1, 2)
+public fun probe(): Int = t.x

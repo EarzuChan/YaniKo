@@ -101,6 +101,11 @@ YkStatus ykrt_type_rep_stage(YkSpace* space, const char* module_name, const YkTy
             known = staged_find(space, r->type_id);
         }
         if (known != NULL) {
+            if (known->rep_hash == YK_TYPE_REP_UNPROVEN || r->rep_hash == YK_TYPE_REP_UNPROVEN) {
+                ykrt_space_format_error(space, "type '%s' in module '%s' has an unproven representation contract and cannot be reloaded into this space; load the module into a new space", r->name != NULL ? r->name : "<type>",
+                                        module_name != NULL ? module_name : "<module>");
+                return YK_ERR_BAD_MODULE;
+            }
             if (known->rep_hash != r->rep_hash) {
                 return rep_reject(space, module_name, r->name);
             }

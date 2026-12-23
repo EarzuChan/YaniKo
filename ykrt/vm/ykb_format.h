@@ -16,7 +16,7 @@ extern "C" {
 #define YK_YKB_MAGIC_3 0x21u
 
 #define YK_YKB_FORMAT_MAJOR YK_BYTECODE_MAJOR_VERSION
-/* 5.0：热替换 B 静态严格兼容、匿名声明捕获身份与体指纹、见证槽调用契约及实例级表示键（B8-14、V01），4.0 及更早产物整体拒绝 */
+/* 8.0：泛型推断保留逻辑形参来源、when/表达式统一分支合并、区分 Unknown/InstDependent 并增加未证契约标志（Y01/Y02），7.0 及更早产物整体拒绝 */
 #define YK_YKB_FORMAT_MINOR 0u
 
 /* 对象守卫种类：成员核验构造与来源状态，字段只核验构造状态 */
@@ -45,9 +45,15 @@ typedef enum YkYkbFuncMigKind {
 #define YK_YKB_GFLAG_IS_LATEINIT (1u << 1)
 #define YK_YKB_GFLAG_IS_NATIVE_VAL (1u << 2)
 #define YK_YKB_GFLAG_IS_PRIVATE (1u << 3)
+#define YK_YKB_GFLAG_UNPROVEN_CONTRACT (1u << 4)
+
+#define YK_YKB_TFLAG_AMBIG_CAPTURE (1u << 0)
+#define YK_YKB_TFLAG_UNPROVEN_CONTRACT (1u << 1)
 
 #define YK_YKB_FFLAG_IS_IMPORTED (1u << 0)
 #define YK_YKB_FFLAG_IS_PRELUDE (1u << 1)
+#define YK_YKB_FFLAG_AMBIG_CAPTURE (1u << 2)
+#define YK_YKB_FFLAG_UNPROVEN_CONTRACT (1u << 3)
 
 typedef enum YkVmExtParamMode {
     YK_EXT_PARAM_VALUE = 0,

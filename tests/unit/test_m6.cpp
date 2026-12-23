@@ -6,9 +6,11 @@
 #include "frontend/lexer.hpp"
 #include "frontend/parser.hpp"
 #include "frontend/plugin_host.hpp"
+#include "frontend/sym_type.hpp"
 #include "frontend/typechecker.hpp"
 #include "lowering/lowering.hpp"
 #include "test_framework.hpp"
+#include "vm/vm_compat.h"
 #include "vm/ykb_internal.h"
 #include "yaniko/aot.h"
 #include "yaniko/bind.hpp"
@@ -43,9 +45,9 @@ namespace {
 
 namespace fs = std::filesystem;
 
-static_assert(YK_RUNTIME_ABI_VERSION == 24u, "Batch 8 Hot-swap B and V01 ABI requires YK_RUNTIME_ABI_VERSION == 24");
-static_assert(YK_BYTECODE_MAJOR_VERSION == 5u, "Batch 8 Hot-swap B and V01 bytecode major version must be 5");
-static_assert(YK_YKB_FORMAT_MAJOR == 5u && YK_YKB_FORMAT_MINOR == 0u, "Batch 8 Hot-swap B and V01 require .ykb format 5.0");
+static_assert(YK_RUNTIME_ABI_VERSION == 27u, "R11 Y01/Y02 inferred SymType & unproven contract ABI requires YK_RUNTIME_ABI_VERSION == 27");
+static_assert(YK_BYTECODE_MAJOR_VERSION == 8u, "R11 Y01/Y02 inferred SymType & unproven contract bytecode major version must be 8");
+static_assert(YK_YKB_FORMAT_MAJOR == 8u && YK_YKB_FORMAT_MINOR == 0u, "R11 Y01/Y02 inferred SymType & unproven contract require .ykb format 8.0");
 static_assert(sizeof(YkTypeWitness) == 24u, "YkTypeWitness must remain 24 bytes");
 
 YkStatus m6Call0(YkSpace* sp, const char* mod, const char* fn, const char* retSig, void* ret) {
@@ -991,8 +993,8 @@ YK_TEST(m6_2a_legacy_version_and_std_internal_native_rejection) {
         const uint8_t* ptr = yk_compile_output_bytes(res.get(), &sz);
         std::vector<uint8_t> legacyYkb(ptr, ptr + sz);
         YK_ASSERT_TRUE(legacyYkb.size() > 8u);
-        // 校验当前产物头版本号为 5.0（热更新 B 静态兼容性与捕获身份契约），再篡改为旧 0.17
-        YK_ASSERT_EQ(legacyYkb[4], 5u);
+        // 校验当前产物头版本号为 8.0（泛型推断来源与未证契约标志），再篡改为旧 0.17
+        YK_ASSERT_EQ(legacyYkb[4], 8u);
         YK_ASSERT_EQ(legacyYkb[5], 0u);
         YK_ASSERT_EQ(legacyYkb[6], 0u);
         YK_ASSERT_EQ(legacyYkb[7], 0u);
@@ -2201,8 +2203,9 @@ std::vector<uint8_t> buildM64SyntheticYkb(const M64SyntheticSpec& sp) {
     }
     w.u32(0u); // test_entries
 
-    // 迁移身份元数据段（.ykb 5.0 起另带实例表示三元组、函数迁移标志、属主类型与函数体哈希）
+    // 迁移身份元数据段（.ykb 7.0 起另带类型迁移标志 mig_flags，含歧义捕获标志）
     for (uint32_t ti = 0u; ti < 9u; ++ti) {
+        w.u8(0u);
         w.u8(0u);
         w.str("");
         w.str("");
@@ -2315,7 +2318,7 @@ public fun main(): Int {
                      (bytes.size() >= 4u && bytes[0] == 0x0Du && bytes[1] == 0x00u && bytes[2] == 0x07u && bytes[3] == 0x21u) ? YK_ERR_BAD_BYTECODE : YK_ERR_BAD_MODULE);
     };
 
-    // 1. 版本号规则（B8-11 / .ykb 5.0）：错误魔数、历史主版本（0.17、1.3、1.4、2.0、2.1、3.0、4.0）、未来主版本（6.0）及高于当前 5.0 的次版本（5.99）均必须在头部即刻拒绝并提示重编
+    // 1. 版本号规则（B8-11 / .ykb 8.0）：错误魔数、历史主版本（0.17、1.3、1.4、2.0、2.1、3.0、4.0、5.0、6.0、7.0）、未来主版本（9.0）及高于当前 8.0 的次版本（8.99）均必须在头部即刻拒绝并提示重编
     {
         auto badMagic = richYkb;
         badMagic[0] = 0xAAu;
@@ -2370,6 +2373,13 @@ public fun main(): Int {
         ver40[7] = 0u;
         expectBadBytecode(ver40, "4.0");
 
+        auto ver50 = richYkb;
+        ver50[4] = 5u;
+        ver50[5] = 0u;
+        ver50[6] = 0u;
+        ver50[7] = 0u;
+        expectBadBytecode(ver50, "5.0");
+
         auto ver60 = richYkb;
         ver60[4] = 6u;
         ver60[5] = 0u;
@@ -2377,12 +2387,26 @@ public fun main(): Int {
         ver60[7] = 0u;
         expectBadBytecode(ver60, "6.0");
 
-        auto ver599 = richYkb;
-        ver599[4] = 5u;
-        ver599[5] = 0u;
-        ver599[6] = 99u;
-        ver599[7] = 0u;
-        expectBadBytecode(ver599, "5.99");
+        auto ver70 = richYkb;
+        ver70[4] = 7u;
+        ver70[5] = 0u;
+        ver70[6] = 0u;
+        ver70[7] = 0u;
+        expectBadBytecode(ver70, "7.0");
+
+        auto ver90 = richYkb;
+        ver90[4] = 9u;
+        ver90[5] = 0u;
+        ver90[6] = 0u;
+        ver90[7] = 0u;
+        expectBadBytecode(ver90, "9.0");
+
+        auto ver899 = richYkb;
+        ver899[4] = 8u;
+        ver899[5] = 0u;
+        ver899[6] = 99u;
+        ver899[7] = 0u;
+        expectBadBytecode(ver899, "8.99");
     }
 
     // 2. 任意每 16 字节边界以及头尾逐字节截断：零崩溃、零泄漏、全部返回 YK_ERR_BAD_BYTECODE
@@ -4318,7 +4342,7 @@ YK_TEST(m6_batch1_r12_legacy_ykb_v1_4_and_ykn_abi16_rejection) {
         YK_ASSERT_TRUE(mod == nullptr);
         std::string err(errBuf);
         YK_ASSERT_CONTAINS(err, "1.4");
-        YK_ASSERT_CONTAINS(err, "5.0");
+        YK_ASSERT_CONTAINS(err, "8.0");
         YK_ASSERT_CONTAINS(err, "rebuild");
     }
 
@@ -4333,13 +4357,13 @@ YK_TEST(m6_batch1_r12_legacy_ykb_v1_4_and_ykn_abi16_rejection) {
         YK_ASSERT_EQ(st, YK_ERR_BAD_BYTECODE);
         std::string err(yk_space_last_error(sp.get()));
         YK_ASSERT_CONTAINS(err, "1.4");
-        YK_ASSERT_CONTAINS(err, "5.0");
+        YK_ASSERT_CONTAINS(err, "8.0");
         YK_ASSERT_CONTAINS(err, "rebuild");
         int32_t dummy = 0;
         YK_ASSERT_EQ(yk_space_call(sp.get(), "legacypkg", "answer", &i32VoidSig, nullptr, &dummy), YK_ERR_NOT_FOUND);
     }
 
-    // 3. 新版 .ykb 5.0 冷装载正常，企图以真实 .ykb 1.4 热替换时在执行前拒绝且存量状态无损，随后合法 .ykb 5.0 热替换成功
+    // 3. 新版 .ykb 8.0 冷装载正常，企图以真实 .ykb 1.4 热替换时在执行前拒绝且存量状态无损，随后合法 .ykb 8.0 热替换成功
     {
         auto compileV2Bytecode = [](const std::string& src) {
             YkCompileOptions opts{};
@@ -4358,7 +4382,7 @@ YK_TEST(m6_batch1_r12_legacy_ykb_v1_4_and_ykn_abi16_rejection) {
             size_t sz = 0;
             const uint8_t* ptr = yk_compile_output_bytes(res.get(), &sz);
             YK_ASSERT_TRUE(ptr != nullptr && sz > 8u);
-            YK_ASSERT_EQ(ptr[4], 5u);
+            YK_ASSERT_EQ(ptr[4], 8u);
             YK_ASSERT_EQ(ptr[6], 0u);
             return std::vector<uint8_t>(ptr, ptr + sz);
         };
@@ -4389,7 +4413,7 @@ YK_TEST(m6_batch1_r12_legacy_ykb_v1_4_and_ykn_abi16_rejection) {
         YK_ASSERT_EQ(yk_space_hot_replace_module(sp.get(), legacyYkbBytes.data(), legacyYkbBytes.size()), YK_ERR_BAD_BYTECODE);
         std::string err(yk_space_last_error(sp.get()));
         YK_ASSERT_CONTAINS(err, "1.4");
-        YK_ASSERT_CONTAINS(err, "5.0");
+        YK_ASSERT_CONTAINS(err, "8.0");
         YK_ASSERT_CONTAINS(err, "rebuild");
 
         // 被拒绝的旧版热替换绝不污染已加载的 .ykb 2.0 实例
@@ -4729,6 +4753,178 @@ YK_TEST(m6_batch6_r12_yklib_format1_and_mixed_archive_rejection) {
             YK_ASSERT_EQ(ykrt_read_image_meta(s.payload.data(), s.payload.size(), &meta), YKRT_IMAGE_META_OK);
             YK_ASSERT_EQ(meta.abi_version, YK_RUNTIME_ABI_VERSION);
             YK_ASSERT_EQ(std::string(meta.module_name), std::string("legacypkg"));
+        }
+    }
+}
+
+YK_TEST(m6_r11_symtype_unknown_and_capture_keys) {
+    // 1. SymTypeTable 须严格区分 Unknown、InstDependent 与已知形参，并递归识别嵌套未知/实例依赖及保留可空性
+    {
+        yk::TypeTable types;
+        yk::SymTypeTable st;
+        yk::SymTypeId tpO0 = st.internTypeParam(true, 0u);
+        yk::SymTypeId tpF0 = st.internTypeParam(false, 0u);
+        yk::SymTypeId unk = st.unknown();
+        yk::SymTypeId dep = st.instDependent();
+        YK_ASSERT_TRUE(st.isUnknown(unk));
+        YK_ASSERT_FALSE(st.isInstDependent(unk));
+        YK_ASSERT_TRUE(st.isInstDependent(dep));
+        YK_ASSERT_FALSE(st.isUnknown(dep));
+        YK_ASSERT_EQ(st.format(unk, true, types), std::string("#unknown"));
+        YK_ASSERT_EQ(st.format(dep, true, types), std::string("#inst-dep"));
+        YK_ASSERT_EQ(st.format(tpO0, false, types), std::string("#param:0"));
+        YK_ASSERT_EQ(st.format(tpF0, false, types), std::string("#fparam:0"));
+
+        // 可空包装不得塌缩 Unknown 或 InstDependent
+        yk::SymTypeId nulUnk = st.internNullable(unk);
+        yk::SymTypeId nulDep = st.internNullable(dep);
+        YK_ASSERT_TRUE(nulUnk != unk);
+        YK_ASSERT_TRUE(nulDep != dep);
+        YK_ASSERT_EQ(st.format(nulUnk, true, types), std::string("#unknown?"));
+        YK_ASSERT_EQ(st.format(nulDep, true, types), std::string("#inst-dep?"));
+
+        // 递归检测覆盖 List / Array / Nullable / Function / VarBox / Sam
+        yk::SymTypeId listUnk = st.internGeneric("std.List", {unk});
+        yk::SymTypeId arrUnk = st.internBuiltinArray(unk);
+        yk::SymTypeId fnArgUnk = st.internFunction(false, {unk}, st.internConcreteLeaf(types.intType()));
+        yk::SymTypeId fnRetUnk = st.internFunction(false, {}, unk);
+        yk::SymTypeId vbUnk = st.internVarBox(unk);
+        yk::SymTypeId samUnk = st.internSam(unk);
+        yk::SymTypeId listDep = st.internGeneric("std.List", {dep});
+        for (yk::SymTypeId id : {listUnk, arrUnk, nulUnk, fnArgUnk, fnRetUnk, vbUnk, samUnk, st.invalid()}) {
+            YK_ASSERT_TRUE(st.containsUnknown(id));
+            YK_ASSERT_TRUE(st.containsUnproven(id));
+        }
+        YK_ASSERT_TRUE(st.containsInstDependent(listDep));
+        YK_ASSERT_FALSE(st.containsUnknown(listDep));
+        YK_ASSERT_TRUE(st.containsUnproven(listDep));
+
+        // 缺失形参绑定须退化为 Unknown（而非 InstDependent 或静默保留）
+        yk::SymTypeId subMissingFunc = st.substitute(st.internGeneric("std.List", {tpF0}), {}, {});
+        YK_ASSERT_TRUE(st.containsUnknown(subMissingFunc));
+        YK_ASSERT_FALSE(st.containsInstDependent(subMissingFunc));
+        // ownerArgs 非空但越界时同样须退化为 Unknown
+        yk::SymTypeId subMissingOwner = st.substitute(st.internTypeParam(true, 1u), {tpO0}, {});
+        YK_ASSERT_TRUE(st.isUnknown(subMissingOwner));
+        // ownerArgs 为空时保留外层形参 O:0 供内层函数调用组合
+        YK_ASSERT_EQ(st.substitute(tpO0, {}, {st.internConcreteLeaf(types.intType())}), tpO0);
+    }
+
+    // 2. 实际 .ykb 产物中 ident(a) 与 when(flag) 推断捕获均须保留 #tp:F0 / #tp:F1 来源键，不得再产出 #inst-dep:#inst-dep
+    auto dumpCaptureKeys = [](const std::string& src) {
+        YkCompileOptions opts{};
+        opts.module_name = "zz";
+        opts.file_path = "zz.yk";
+        opts.source_utf8 = src.data();
+        opts.source_len = src.size();
+        opts.mode = YK_COMPILE_BYTECODE;
+        opts.arch = YK_ARCH_X64;
+        std::unique_ptr<YkCompileResult, decltype(&yk_compile_result_destroy)> res(yk_compile(&opts), yk_compile_result_destroy);
+        YK_ASSERT_TRUE(res != nullptr && yk_compile_succeeded(res.get()) == 1);
+        size_t sz = 0;
+        const uint8_t* ptr = yk_compile_output_bytes(res.get(), &sz);
+        char errBuf[256] = {0};
+        YkVmModule* mod = ykvm_load_module(ptr, sz, errBuf, sizeof(errBuf));
+        YK_ASSERT_TRUE(mod != nullptr);
+        std::string keys;
+        for (uint32_t fi = 0u; fi < mod->func_count; ++fi) {
+            if (mod->funcs[fi].mig_closure_kind == (uint8_t)YK_YKB_FN_LAMBDA && mod->funcs[fi].mig_primary_key != nullptr) {
+                keys += mod->funcs[fi].mig_primary_key;
+                keys += "\n";
+            }
+        }
+        ykvm_free_module(mod);
+        return keys;
+    };
+    const std::string capIdV1 = "namespace zz\nclass Item(val id: Int)\nclass Cell<T>(var v: T)\nfun <Z> ident(z: Z): Z = z\n"
+                                "fun <A: AnyRef, B: AnyRef> make(a: A, b: B, c: Cell<B>): () -> Int { val x = ident(a); val y = b; return { val u: AnyRef = x; val w: AnyRef = y; c.v = y; 0 } }\n"
+                                "val cell = Cell<Item>(Item(1))\nval held = make<String, Item>(\"x\", Item(1), cell)\npublic fun probe(): Int = 0\n";
+    const std::string capIdV2 = "namespace zz\nclass Item(val id: Int)\nclass Cell<T>(var v: T)\nfun <Z> ident(z: Z): Z = z\n"
+                                "fun <A: AnyRef, B: AnyRef> make(a: A, b: B, c: Cell<B>): () -> Int { val x = ident(b); val y = b; return { val u: AnyRef = x; val w: AnyRef = y; c.v = x; 0 } }\n"
+                                "val cell = Cell<Item>(Item(1))\nval held = make<String, Item>(\"x\", Item(1), cell)\npublic fun probe(): Int = 0\n";
+    std::string k1 = dumpCaptureKeys(capIdV1);
+    std::string k2 = dumpCaptureKeys(capIdV2);
+    YK_ASSERT_CONTAINS(k1, "local:x#0@blk#1:val:#tp:F0:#tp:F0");
+    YK_ASSERT_CONTAINS(k2, "local:x#0@blk#1:val:#tp:F1:#tp:F1");
+    YK_ASSERT_TRUE(k1.find("#inst-dep") == std::string::npos && k2.find("#inst-dep") == std::string::npos);
+
+    const std::string whenV1 = "namespace zz\nclass Item(val id: Int)\nclass Cell<T>(var v: T)\n"
+                               "fun <A: AnyRef, B: AnyRef> make(flag: Boolean, a: A, b: B, c: Cell<B>): () -> Int { val x = when (flag) { true -> a; else -> a }; val y = b; return { val u: AnyRef = x; val w: AnyRef = y; c.v = y; 0 } }\n"
+                               "val cell = Cell<Item>(Item(1))\nval held = make<String, Item>(true, \"x\", Item(1), cell)\npublic fun probe(): Int = 0\n";
+    const std::string whenV2 = "namespace zz\nclass Item(val id: Int)\nclass Cell<T>(var v: T)\n"
+                               "fun <A: AnyRef, B: AnyRef> make(flag: Boolean, a: A, b: B, c: Cell<B>): () -> Int { val x = when (flag) { true -> b; else -> b }; val y = b; return { val u: AnyRef = x; val w: AnyRef = y; c.v = x; 0 } }\n"
+                               "val cell = Cell<Item>(Item(1))\nval held = make<String, Item>(true, \"x\", Item(1), cell)\npublic fun probe(): Int = 0\n";
+    std::string wk1 = dumpCaptureKeys(whenV1);
+    std::string wk2 = dumpCaptureKeys(whenV2);
+    YK_ASSERT_CONTAINS(wk1, "local:x#0@blk#1:val:#tp:F0:#tp:F0");
+    YK_ASSERT_CONTAINS(wk2, "local:x#0@blk#1:val:#tp:F1:#tp:F1");
+    YK_ASSERT_TRUE(wk1.find("#inst-dep") == std::string::npos && wk2.find("#inst-dep") == std::string::npos);
+
+    // 3. vm_compat 绝不允许 #inst-dep == #inst-dep、#unknown == #unknown、#invalid == #invalid、嵌套未知或空键互相证明兼容
+    auto compileMod = [](const std::string& src) {
+        YkCompileOptions opts{};
+        opts.module_name = "zz";
+        opts.file_path = "zz.yk";
+        opts.source_utf8 = src.data();
+        opts.source_len = src.size();
+        opts.mode = YK_COMPILE_BYTECODE;
+        opts.arch = YK_ARCH_X64;
+        std::unique_ptr<YkCompileResult, decltype(&yk_compile_result_destroy)> res(yk_compile(&opts), yk_compile_result_destroy);
+        YK_ASSERT_TRUE(res != nullptr && yk_compile_succeeded(res.get()) == 1);
+        size_t sz = 0;
+        const uint8_t* ptr = yk_compile_output_bytes(res.get(), &sz);
+        char errBuf[256] = {0};
+        YkVmModule* m = ykvm_load_module(ptr, sz, errBuf, sizeof(errBuf));
+        YK_ASSERT_TRUE(m != nullptr);
+        return m;
+    };
+    const std::string cleanFn = "namespace zz\npublic fun f(x: Int): Int = x\n";
+    for (const char* marker : {"#inst-dep", "#unknown", "#invalid", "std.List<#unknown>", ""}) {
+        YkVmModule* om = compileMod(cleanFn);
+        YkVmModule* nm = compileMod(cleanFn);
+        char* oldKey = om->funcs[0].mig_primary_key;
+        char* newKey = nm->funcs[0].mig_primary_key;
+        std::string patched = std::string("zz.f|") + marker;
+        om->funcs[0].mig_primary_key = (marker[0] == '\0') ? const_cast<char*>("") : const_cast<char*>(patched.c_str());
+        nm->funcs[0].mig_primary_key = (marker[0] == '\0') ? const_cast<char*>("") : const_cast<char*>(patched.c_str());
+        om->funcs[0].mig_closure_kind = (uint8_t)YK_YKB_FN_LAMBDA;
+        nm->funcs[0].mig_closure_kind = (uint8_t)YK_YKB_FN_LAMBDA;
+        YkVmCompatPlan plan{};
+        char reason[256] = {0};
+        YkVmCompatStatus st = ykvm_compat_build_plan(om, nm, nullptr, nullptr, &plan, reason, sizeof(reason));
+        YK_ASSERT_EQ(st, YK_VM_COMPAT_INCOMPATIBLE);
+        if (marker[0] != '\0') {
+            YK_ASSERT_CONTAINS(std::string(reason), "unproven");
+        } else {
+            YK_ASSERT_CONTAINS(std::string(reason), "missing");
+        }
+        ykvm_compat_free_plan(&plan);
+        om->funcs[0].mig_primary_key = oldKey;
+        nm->funcs[0].mig_primary_key = newKey;
+        ykvm_free_module(om);
+        ykvm_free_module(nm);
+    }
+    // 同样校验顶层变量未知键/空键不得匹配
+    {
+        const std::string cleanGlob = "namespace zz\npublic val g: Int = 1\n";
+        for (const char* marker : {"#inst-dep", "#unknown", "#invalid", "std.List<#unknown>", ""}) {
+            YkVmModule* om = compileMod(cleanGlob);
+            YkVmModule* nm = compileMod(cleanGlob);
+            YK_ASSERT_TRUE(om->global_count == 1u && nm->global_count == 1u);
+            char* oldT = om->global_descs[0].mig_type_key;
+            char* newT = nm->global_descs[0].mig_type_key;
+            om->global_descs[0].mig_type_key = const_cast<char*>(marker);
+            nm->global_descs[0].mig_type_key = const_cast<char*>(marker);
+            YkVmCompatPlan plan{};
+            char reason[256] = {0};
+            YkVmCompatStatus st = ykvm_compat_build_plan(om, nm, nullptr, nullptr, &plan, reason, sizeof(reason));
+            YK_ASSERT_EQ(st, YK_VM_COMPAT_INCOMPATIBLE);
+            YK_ASSERT_CONTAINS(std::string(reason), "unproven");
+            ykvm_compat_free_plan(&plan);
+            om->global_descs[0].mig_type_key = oldT;
+            nm->global_descs[0].mig_type_key = newT;
+            ykvm_free_module(om);
+            ykvm_free_module(nm);
         }
     }
 }

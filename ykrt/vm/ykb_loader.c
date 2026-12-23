@@ -2379,12 +2379,12 @@ YkVmModule* ykvm_load_module(const uint8_t* data, size_t size, char* err_buf, si
         }
     }
 
-    /* 热替换稳定迁移身份、匿名捕获/体指纹与结构布局指纹尾段（.ykb 5.0 强制要求） */
+    /* 热替换稳定迁移身份、匿名捕获/体指纹与结构布局指纹尾段（.ykb 8.0 强制要求） */
     for (uint32_t ti = 0u; ti < mod->type_count; ++ti) {
         YkVmTypeEntry* te = &mod->types[ti];
-        if (!read_u8(&r, &te->mig_kind) || te->mig_kind > (uint8_t)YK_YKB_TMIG_LOCAL_NOMINAL || !read_str(&r, &te->mig_primary_key, NULL) || !read_str(&r, &te->mig_fallback_key, NULL) || !read_u64(&r, &te->mig_layout_hash) ||
-            !read_str(&r, &te->decl_module, NULL) || te->decl_module[0] == '\0' || !read_u64(&r, &te->rep_hash) || !read_u64(&r, &te->inst_rep_key_hash) || !read_u64(&r, &te->inst_rep_hash) || !read_str(&r, &te->inst_rep_name, NULL) ||
-            !read_u64(&r, &te->mig_self_body_hash) || !read_u64(&r, &te->mig_outer_body_hash)) {
+        if (!read_u8(&r, &te->mig_kind) || te->mig_kind > (uint8_t)YK_YKB_TMIG_LOCAL_NOMINAL || !read_u8(&r, &te->mig_flags) || (te->mig_flags & 0xFCu) != 0u || !read_str(&r, &te->mig_primary_key, NULL) ||
+            !read_str(&r, &te->mig_fallback_key, NULL) || !read_u64(&r, &te->mig_layout_hash) || !read_str(&r, &te->decl_module, NULL) || te->decl_module[0] == '\0' || !read_u64(&r, &te->rep_hash) || !read_u64(&r, &te->inst_rep_key_hash) ||
+            !read_u64(&r, &te->inst_rep_hash) || !read_str(&r, &te->inst_rep_name, NULL) || !read_u64(&r, &te->mig_self_body_hash) || !read_u64(&r, &te->mig_outer_body_hash)) {
             snprintf(err_buf, err_cap, "invalid bytecode: malformed type migration metadata");
             ykvm_free_module(mod);
             return NULL;
@@ -2428,7 +2428,7 @@ YkVmModule* ykvm_load_module(const uint8_t* data, size_t size, char* err_buf, si
     }
     for (uint32_t gi = 0u; gi < mod->global_count; ++gi) {
         YkVmGlobalDesc* gd = &mod->global_descs[gi];
-        if (!read_u8(&r, &gd->mig_flags) || (gd->mig_flags & 0xF0u) != 0u || !read_str(&r, &gd->mig_primary_key, NULL) || gd->mig_primary_key[0] == '\0' || !read_str(&r, &gd->mig_fallback_key, NULL) ||
+        if (!read_u8(&r, &gd->mig_flags) || (gd->mig_flags & 0xE0u) != 0u || !read_str(&r, &gd->mig_primary_key, NULL) || gd->mig_primary_key[0] == '\0' || !read_str(&r, &gd->mig_fallback_key, NULL) ||
             !read_str(&r, &gd->mig_type_key, NULL) || gd->mig_type_key[0] == '\0' || !read_u64(&r, &gd->mig_layout_hash)) {
             snprintf(err_buf, err_cap, "invalid bytecode: malformed global migration metadata");
             ykvm_free_module(mod);
@@ -2447,7 +2447,7 @@ YkVmModule* ykvm_load_module(const uint8_t* data, size_t size, char* err_buf, si
     for (uint32_t fi = 0u; fi < mod->func_count; ++fi) {
         YkVmFunction* fn = &mod->funcs[fi];
         uint8_t kind_byte = 0u;
-        if (!read_u8(&r, &kind_byte) || !read_u8(&r, &fn->mig_flags) || (fn->mig_flags & 0xFCu) != 0u || !read_str(&r, &fn->mig_primary_key, NULL) || !read_str(&r, &fn->mig_fallback_key, NULL) || !read_u64(&r, &fn->mig_call_sig_hash) ||
+        if (!read_u8(&r, &kind_byte) || !read_u8(&r, &fn->mig_flags) || (fn->mig_flags & 0xF0u) != 0u || !read_str(&r, &fn->mig_primary_key, NULL) || !read_str(&r, &fn->mig_fallback_key, NULL) || !read_u64(&r, &fn->mig_call_sig_hash) ||
             !read_u64(&r, &fn->mig_vslot_sig_hash) || !read_u32(&r, &fn->mig_closure_env_type_idx) || !read_u64(&r, &fn->mig_closure_env_layout_hash) || !read_u32(&r, &fn->mig_owner_type_idx) || !read_u64(&r, &fn->mig_self_body_hash) ||
             !read_u64(&r, &fn->mig_outer_body_hash)) {
             snprintf(err_buf, err_cap, "invalid bytecode: malformed function migration metadata");

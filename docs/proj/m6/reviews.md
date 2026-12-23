@@ -443,3 +443,74 @@ VM、AOT 文件均为 `reload=0 read=0 isItem=0 isString=1`。应在初始化前
 本地 `build/independent6/` 保存重链探针及源码对。W01 用 `value-final.exe all`，W02～W04 用 `matrix-final.exe all` 中的 write、write2、method、generic、sibling2、bound、split。见 normal-value.log、stress-value.log、matrix-final.log、stress-matrix.log。探针未纳入 Git。
 
 Clang 一度内存不足，重试 `xmake build -j 1` 通过。正式 `host_tests --only-hotswap-b` 常规及 GC 压力均 0 失败，`host_tests_asan` 同组通过（不含编译器插桩）。格式检查 150 文件通过，legacy_m6_b8 的 12 份源码与产物哈希符合记录。未重跑 test-all、ARM64 与 N3，未提交。
+
+## 第七轮复审
+
+**未通过。** 对照 `c314445` 与送审工作树（ABI 25、字节码 6.0）。六审原反例的直接修复有效，以下三个问题仍阻塞验收。Windows x64 Release 常规与 GC 压力均复现。
+
+### X01 · P0 · 重载推断字段未建立实际实例契约
+
+两个版本均声明以下四个重载，签名、函数体和声明顺序不动。
+
+```kotlin
+class Item(val id: Int)
+fun pick(x: String): String = x
+fun pick(x: AnyRef): Item = Item(9)
+fun other(x: String): Item = Item(5)
+fun other(x: AnyRef): Item = Item(9)
+class T<A : AnyRef>(val a: A) { val x = pick(a) }
+val t = T<String>("x")
+```
+
+仅改为 `val x = other(a)`。新空间 t.x 为 Item，直接 VM 返回 0、ykdev 返回 1，旧 t.x 仍为 String。再让新版通过声明返回 Item 的 extract 读取，转 AnyRef 后实测为 String（99），新空间为 Item（2）。增加 T<Item> 实例仍复现。
+
+另用 Carrier 包裹 T<String>，宿主保活，初始化 panic，强制 GC，同空间装载新版。VM 和 AOT 文件均为 `reload=0 read=0 isItem=0 isString=1`。应在初始化前拒绝。两份字节码未见该实例的 rep-inst: 名称。
+
+在独立编译的 `typechecker_modules.cpp` 副本上插桩。占位实例经 `registerTypeMembers` 返回时，顶层函数已注册，x 的类型已知。此时才清表并开启跟踪，第二次推断跳过已知字段，x 无记录。查表把缺项视为不依赖实参，两版都采用占位调用得到的 Item，未收集实际实例字段。
+
+只在实验副本提前开启跟踪并保留首次记录，原例旧版判为依赖、新版判为独立，拒绝发生在 `T<*>` 声明比较。另在两版都加上 `fun other(x: Item): String = "item"`，使两个重载组都可能随实参改变返回类型。送审版仍错读，实验版两边均记录依赖，直接 VM 与 ykdev 均明确因 `rep-inst:zz.T<String>` 不兼容而拒绝。此对照证明时序是本例的直接原因。仅移动开关仍依赖试检对候选集的模拟，不能保证所有实例证据完备。
+
+W04 现有负例同时改变 pick 的返回签名，函数检查也能导致拒绝。须保留签名不变的隔离对照、同类型改体正例及真实失败重装。
+
+### X02 · P0 · 兄弟作用域重排后误接旧回调
+
+mk(p) 顺次执行两个独立的 if，最后返回常量闭包。只交换两个完整 if 的顺序。
+
+```kotlin
+if (p) { val x = 1; return { x + 0 } }
+if (!p) { val x = 2; return { x + 100 } }
+```
+
+保存 t=mk(true)、f=mk(false)。两版冷执行 t()*1000+f() 都是 1102。直接 VM 和开发服务均放行，结果变为 101002。旧 1 进了加 100 的体，旧 2 进了加 0 的体。
+
+同样交换 when(p) 中以参数 a、b 为条件的两臂，各有同名 x，旧回调从 1 变 101。反向对照，在唯一捕获 x 的 if 前插入无关的 if (!p) { val y=2 }，只给原体加 10，却被拒绝。
+
+`ifIdx` 和 when 臂序号进入捕获路径，条件摘要未区分引用的参数。降级后两条路径各自形成只有一个候选的桶，`match_bucket_indices` 直接配对，根本不会进入多候选的指纹比较。应先证明外层作用域与捕获声明的对应，歧义拒绝，不得以逐类补条件摘要代替身份判据。
+
+**collision 允许。** 两个闭包经不同局部函数分别捕获 a、b，互换位置仍能唯一匹配。加强对照 move 同时修改两体，旧回调执行新版 left 得 11，新建回调执行新版 right 得 22。已将 1122 对照纳入 hotswap_b_tests.cpp。
+
+### X03 · P1 · 全特化后的形参位置丢失
+
+`fun <A,B> get(a:A,b:B): A = a` 改成返回 B 并取 b。仅调用 get<Int,Int>(1,2)，直接 VM 和开发服务均放行。改为引用形参、两个实参均 Item 时同类修改被拒绝（4 / 3）。
+
+同样，`class T<A,B>(val a:A,val b:B) { val x:A=a }` 改成 x:B=b，仅实例化 T<Int,Int>，替换成功，旧值 1，新空间 2。旧值保留本身符合状态复用规则，问题在于改了声明形参位置仍放行。
+
+`buildGenericDeclLogicalKeys` 全特化分支取代入后的类型，`populateSharedGenericLogicalContracts` 筛选含擦除参数的候选。LANG §10 要求按形参位置比较，不能随代码共享策略改变。此项未观察到跨类型错读。
+
+### 收敛范围
+
+W01 原固定引用字段失败重装已拒绝，W02 的 write、write2 已拒绝。W03 的 sibling2、bound 已拒绝且 boundok 通过，兄弟作用域仍见 X02。W04 的实例换序可运行，实例契约仍见 X01。W05 枚举、见证歧义对照均拒绝。全特化遗漏的声明位置见 X03。未发现需要另立语义裁决的事项。
+
+建议把整改限制在两处。正式绑定时同时保留声明形参来源和实际实例推断结果，分别核对声明、实例和布局，缺证据显式报告。匿名声明匹配先核对捕获来源，再在对应外层内证明唯一性。两处都保留能合法改体的正例。
+
+实施记录中 warm-contract 约从 8 ms 增至 45 ms，scale128 约从 16 ms 增至 157～168 ms。隔离上下文有缓存，但仍重新登记声明、构造占位实例并重检部分函数体。先消除重复推断职责，再用同口径基准核对时间与峰值。七审未独立重测性能。
+
+### 七审验证范围
+
+保留首轮证据 `build/seven-check/`。接续审阅在 `build/seven-resume/` 重新链接四个探针，常规和 GC 压力各跑一次。test 的 isolated、typedpick、twopick 对应 X01，pick 验证失败重装。iffresh、paramwhen、insert、move 对应 X02，same、valfield、ref 对应 X03。matrix 复核六审热替换对照，value 验证 W01。退出码仅说明探针跑完，判定以各项状态与读值为准。
+
+重建 x64 Release 宿主测试后再链接 recheck，主要反例结果一致。keep 保持实际字段类型，keepfn 保持返回形参位置，两条路径均允许。both 为 X01 两版都依赖实参的对照。`trace0.log`、`trace1.log` 和 `early.log` 是独立插桩结果，未改正式编译器。
+
+合并重复的 collision 用例，使用相同源码在直接 VM 与 ykdev 检查 101 → 1122。`host_tests --only-hotswap-b` 常规与 GC 压力均 0 失败。格式检查 150 份文件通过，六审旧样本 12 份 SHA-256 相符，四份字节码仍受 Git 忽略规则影响。
+
+原 `main-asan.log` 未记录退出状态。用合并重复用例前的 ASan 构建分进程复跑 `--only-main` 和 `--only-hotswap-b`，均退出 0。另用当前测试源码单独编译 W03 入口，链接已插桩的 core、VM 与 ykdev 对象，含新增 ykdev 正例，退出 0。三次均未见 ASan 报告。隔离区设为 16 MiB、线程隔离区 64 KiB，独立 W03 入口另设 `malloc_context_size=4`。不含 `ykc.lib` 插桩，未重跑整套单进程 ASan、全量终验或 ARM64。

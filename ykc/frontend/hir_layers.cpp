@@ -358,6 +358,9 @@ void materializeLayers(const LogicalProgram& program, HirModule& mod, Diagnostic
             contexts.emplace(id, Context{slot, p, type, fn.propagate});
             shiftSlots(out, slot);
             out.params.insert(out.params.begin() + slot, HirParam{slot, out.loc, "$context", type});
+            if (!out.logicalParamKeys.empty() && slot <= out.logicalParamKeys.size()) {
+                out.logicalParamKeys.insert(out.logicalParamKeys.begin() + slot, mod.types.logicalTypeKey(type, true));
+            }
         }
     }
     for (auto& fn : program.functions)

@@ -1,0 +1,14 @@
+namespace zz
+public class Item(public val n: Int)
+fun pick(x: String): String = x
+fun pick(x: AnyRef): Item = Item(9)
+fun other(x: String): Item = Item(5)
+fun other(x: AnyRef): Item = Item(9)
+class T<A : AnyRef>(val a: A) {
+    val x = pick(a)
+}
+class Carrier(val t: T<String>)
+@Native("zz.save")
+fun keep(o: AnyRef)
+val saved = keep(Carrier(T<String>("x")))
+val stop: Int = panic("no")

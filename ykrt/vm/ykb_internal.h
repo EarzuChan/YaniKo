@@ -42,6 +42,7 @@ typedef struct YkVmTypeEntry {
     YkEnumVariantGcDesc* enum_variants;
     YkVmEnumVariantStorage* enum_variant_storage;
     uint8_t mig_kind;
+    uint8_t mig_flags;
     char* mig_primary_key;
     char* mig_fallback_key;
     uint64_t mig_layout_hash;

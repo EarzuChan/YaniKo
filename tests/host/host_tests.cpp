@@ -7147,23 +7147,26 @@ int main(int argc, char** argv) {
     runM65EmbeddedDevHotReloadHostMatrixTests();
     runM66PrecompiledYklibMixedModeAndBindHostTests();
     runBatch1R01AndR03RegressionTests();
-    CHECK(runBatch2R02AndR07RegressionTests(argv[0]) == 0);
-    CHECK(runBatch3R04R05R11RegressionTests() == 0);
-    CHECK(runBatch4R06RegressionTests() == 0);
-    CHECK(runBatch5R08R09R13RegressionTests() == 0);
-    CHECK(runBatch7GateTests() == 0);
-    CHECK(runBatch7ContractTests() == 0);
-    CHECK(runBatch7TxnTests() == 0);
-    CHECK(runBatch7InstanceTests() == 0);
-    CHECK(runBatch7DevTests() == 0);
-    CHECK(runBatch7rEligibilityTests() == 0);
-    CHECK(runBatch7rCtorTests() == 0);
-    CHECK(runBatch7rRepTests() == 0);
-    CHECK(runBatch7rViewTests() == 0);
-    CHECK(runBatch7rSigTests() == 0);
-    CHECK(runBatch7rArtifactTests() == 0);
-    CHECK(runBatch7rDevTests() == 0);
-    CHECK(runHotSwapBMatrixTests() == 0);
+    // 主段单跑保留未分组的宿主测试及末尾子进程断言，供 ASan 内存受限时分组复验
+    if (argc < 2 || std::string(argv[1]) != "--only-main") {
+        CHECK(runBatch2R02AndR07RegressionTests(argv[0]) == 0);
+        CHECK(runBatch3R04R05R11RegressionTests() == 0);
+        CHECK(runBatch4R06RegressionTests() == 0);
+        CHECK(runBatch5R08R09R13RegressionTests() == 0);
+        CHECK(runBatch7GateTests() == 0);
+        CHECK(runBatch7ContractTests() == 0);
+        CHECK(runBatch7TxnTests() == 0);
+        CHECK(runBatch7InstanceTests() == 0);
+        CHECK(runBatch7DevTests() == 0);
+        CHECK(runBatch7rEligibilityTests() == 0);
+        CHECK(runBatch7rCtorTests() == 0);
+        CHECK(runBatch7rRepTests() == 0);
+        CHECK(runBatch7rViewTests() == 0);
+        CHECK(runBatch7rSigTests() == 0);
+        CHECK(runBatch7rArtifactTests() == 0);
+        CHECK(runBatch7rDevTests() == 0);
+        CHECK(runHotSwapBMatrixTests() == 0);
+    }
 
     // 子进程异常退出与 ACG 策略断言
     SubprocResult conc = runSelfMode(argv[0], "--child-concurrent-space");
