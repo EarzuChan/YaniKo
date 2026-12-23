@@ -156,6 +156,10 @@ protected:
         out->sigHash = src.sigHash;
         out->ownerStructType = src.ownerStructType;
         out->captures = src.captures;
+        out->captureIdentities = src.captureIdentities;
+        out->logicalParamKeys = src.logicalParamKeys;
+        out->logicalReturnKey = src.logicalReturnKey;
+        out->logicalClosureTypeSigKey = src.logicalClosureTypeSigKey;
         if (doRemap) {
             for (auto& cap : out->captures) {
                 if (cap.outerIsParam) {

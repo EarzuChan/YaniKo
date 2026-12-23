@@ -818,6 +818,665 @@ void runV01GenericDeclEvidence() {
     }
 }
 
+/* W01：全特化泛型声明内固定写出的引用实参不得被擦除（含字段、嵌套值类型、枚举载荷、接口、函数类型、可空性、别名及跨模式失败重装） */
+void runW01SpecializedFixedRefArgs() {
+    const std::string prefix = "namespace zz\npublic class Item(public val n: Int)\n";
+    const char* anyT = "AnyRef";
+    const YkHostFuncSig saveSig{0u, 1u, &anyT, "Unit"};
+    const YkHostFuncSig tickSig{0u, 0u, nullptr, "Int"};
+    const YkHostFuncSig readSig{0u, 1u, &anyT, "AnyRef"};
+    const YkHostFuncSig testSig{0u, 1u, &anyT, "Boolean"};
+
+    // 1. 六审原反例：class Split<T>(val v: T, val xs: List<String>) + class Carrier(val t: Split<Int>)，覆盖 VM / AOT 文件 / AOT 字节 / 跨模式 × 保活 / 解根 GC
+    const std::string v1Src = prefix + "class Split<T>(val v: T, val xs: List<String>)\n"
+                                       "class Carrier(val t: Split<Int>)\n"
+                                       "@Native(\"zz.save\")\nfun keep(o: AnyRef)\n"
+                                       "@Native(\"zz.tick\")\nfun tick(): Int\n"
+                                       "val started = tick()\n"
+                                       "val saved = keep(Carrier(Split<Int>(1, listOf(\"abc\"))))\n"
+                                       "val stop: Int = panic(\"no\")\n";
+    const std::string v2BadSrc = prefix + "class Split<T>(val v: T, val xs: List<Item>)\n"
+                                          "class Carrier(val t: Split<Int>)\n"
+                                          "@Native(\"zz.tick\")\nfun tick(): Int\n"
+                                          "val started = tick()\n"
+                                          "fun extract(c: Carrier): Item = c.t.xs[0]\n"
+                                          "public fun observed(o: AnyRef): AnyRef = extract(o as Carrier)\n"
+                                          "public fun isItem(o: AnyRef): Boolean = o is Item\n"
+                                          "public fun isString(o: AnyRef): Boolean = o is String\n";
+    const std::string v2SameSrc = prefix + "class Split<T>(val v: T, val xs: List<String>)\n"
+                                           "class Carrier(val t: Split<Int>)\n"
+                                           "@Native(\"zz.tick\")\nfun tick(): Int\n"
+                                           "val started = tick()\n"
+                                           "fun extract(c: Carrier): String = c.t.xs[0]\n"
+                                           "public fun observed(o: AnyRef): AnyRef = extract(o as Carrier)\n"
+                                           "public fun isItem(o: AnyRef): Boolean = o is Item\n"
+                                           "public fun isString(o: AnyRef): Boolean = o is String\n";
+    b7::BuiltModule b1 = b7::buildModuleFiles("b7r_w01_v1", "zz", v1Src);
+    b7::BuiltModule b2Bad = b7::buildModuleFiles("b7r_w01_v2_bad", "zz", v2BadSrc);
+    b7::BuiltModule b2Same = b7::buildModuleFiles("b7r_w01_v2_same", "zz", v2SameSrc);
+
+    enum class Mode {
+        Vm,
+        AotFile,
+        AotBytes,
+        AotFailVmReload,
+        VmFailAotReload
+    };
+    for (Mode m : {Mode::Vm, Mode::AotFile, Mode::AotBytes, Mode::AotFailVmReload, Mode::VmFailAotReload}) {
+        for (bool releaseGc : {false, true}) {
+            std::string label = "W01 specialized fixed ref mode=" + std::to_string(static_cast<int>(m)) + (releaseGc ? " gc" : " kept");
+            bool firstAotFile = (m == Mode::AotFile || m == Mode::AotFailVmReload);
+            bool firstAotBytes = (m == Mode::AotBytes);
+            bool nextAotFile = (m == Mode::AotFile || m == Mode::VmFailAotReload);
+            bool nextAotBytes = (m == Mode::AotBytes);
+            YkSpace* sp = (firstAotFile || firstAotBytes || nextAotFile || nextAotBytes) ? b7::newAotSpace() : b7::newVmSpace();
+            g_ticks = 0;
+            g_saved.clear();
+            B7_REQUIRE(yk_space_bind_native(sp, "zz.save", nativeSave, &saveSig) == YK_OK);
+            B7_REQUIRE(yk_space_bind_native(sp, "zz.tick", nativeTick, &tickSig) == YK_OK);
+            auto loadOne = [&](const b7::BuiltModule& bm, bool useFile, bool useBytes) -> YkStatus {
+                if (useFile) {
+                    return yk_space_load_module_file(sp, bm.ykn.string().c_str(), nullptr, 0u);
+                }
+                if (useBytes) {
+                    return loadBytes(sp, b7::readBytes(bm.ykn));
+                }
+                return loadBytes(sp, b7::readBytes(bm.ykb));
+            };
+            B7_EXPECT(loadOne(b1, firstAotFile, firstAotBytes) == YK_ERR_PANIC && g_ticks == 1 && g_saved.size() == 1u, label + " first init fails");
+            if (releaseGc) {
+                releaseAll(sp);
+            }
+            YkStatus badSt = loadOne(b2Bad, nextAotFile, nextAotBytes);
+            B7_EXPECT(badSt == YK_ERR_BAD_MODULE && g_ticks == 1, label + " List<String>->List<Item> rejected before init (st=" + std::to_string(static_cast<int>(badSt)) + "): " + b7::lastError(sp));
+            B7_EXPECT(b7::lastError(sp).find("Split") != std::string::npos && b7::lastError(sp).find("representation") != std::string::npos, label + " diagnostic names Split: " + b7::lastError(sp));
+            YkStatus okSt = loadOne(b2Same, nextAotFile, nextAotBytes);
+            B7_EXPECT(okSt == YK_OK && g_ticks == 2, label + " same List<String> reloads: " + b7::lastError(sp));
+            if (!releaseGc && g_saved.size() == 1u) {
+                void* val = nullptr;
+                uint8_t isItem = 9u;
+                uint8_t isStr = 9u;
+                B7_EXPECT(yk_space_call(sp, "zz", "observed", &readSig, &g_saved[0], &val) == YK_OK, label + " read old value");
+                B7_EXPECT(yk_space_call(sp, "zz", "isItem", &testSig, &val, &isItem) == YK_OK && isItem == 0u, label + " old element not Item");
+                B7_EXPECT(yk_space_call(sp, "zz", "isString", &testSig, &val, &isStr) == YK_OK && isStr == 1u, label + " old element stays String");
+            }
+            releaseAll(sp);
+            B7_REQUIRE(yk_space_destroy(sp) == YK_OK);
+        }
+    }
+    // 新空间可直接装载 List<Item> 并读出 Item
+    {
+        YkSpace* fresh = b7::newVmSpace();
+        g_ticks = 0;
+        B7_REQUIRE(yk_space_bind_native(fresh, "zz.tick", nativeTick, &tickSig) == YK_OK);
+        const std::string freshSrc = v2BadSrc + "val c = Carrier(Split<Int>(1, listOf(Item(9))))\npublic fun readFresh(): AnyRef = observed(c)\n";
+        B7_EXPECT(loadBytes(fresh, b7::compileVm("zz", freshSrc)) == YK_OK && g_ticks == 1, "W01 fresh space loads List<Item>");
+        const YkHostFuncSig readFreshSig{0u, 0u, nullptr, "AnyRef"};
+        void* val = nullptr;
+        uint8_t isItem = 9u;
+        B7_EXPECT(yk_space_call(fresh, "zz", "readFresh", &readFreshSig, nullptr, &val) == YK_OK && yk_space_call(fresh, "zz", "isItem", &testSig, &val, &isItem) == YK_OK && isItem == 1u, "W01 fresh reads Item");
+        B7_REQUIRE(yk_space_destroy(fresh) == YK_OK);
+    }
+
+    // 2. 全特化泛型各种组合中的固定引用泛型实参（值结构体嵌套、枚举载荷、接口父类型/方法、函数类型、InlineArray、可空、别名）
+    auto expectPairReject = [&](const std::string& label, const std::string& d1, const std::string& d2, const char* expectedName) {
+        YkSpace* sp = b7::newVmSpace();
+        g_ticks = 0;
+        B7_REQUIRE(yk_space_bind_native(sp, "zz.tick", nativeTick, &tickSig) == YK_OK);
+        std::string s1 = prefix + "@Native(\"zz.tick\")\nfun tick(): Int\nval started = tick()\n" + d1 + "\nval boom: Int = panic(\"fail\")\n";
+        std::string s2 = prefix + "@Native(\"zz.tick\")\nfun tick(): Int\nval started = tick()\n" + d2 + "\npublic fun ok(): Int = 1\n";
+        B7_EXPECT(loadBytes(sp, b7::compileVm("zz", s1)) == YK_ERR_PANIC && g_ticks == 1, "W01 " + label + " first init fails");
+        B7_REQUIRE(yk_gc_collect(sp) == YK_OK);
+        YkStatus st = loadBytes(sp, b7::compileVm("zz", s2));
+        B7_EXPECT(st == YK_ERR_BAD_MODULE && g_ticks == 1, "W01 " + label + " rejected before init (st=" + std::to_string(static_cast<int>(st)) + "): " + b7::lastError(sp));
+        std::string err = b7::lastError(sp);
+        B7_EXPECT(err.find("representation") != std::string::npos && (err.find(expectedName) != std::string::npos || err.find("Holder") != std::string::npos), "W01 " + label + " names type: " + err);
+        B7_REQUIRE(yk_space_destroy(sp) == YK_OK);
+    };
+    expectPairReject("specialized value struct fixed Pair<Int, List<String>>", "struct Wrap<T>(val v: T, val p: Pair<Int, List<String>>)\nclass Holder(val w: Wrap<Int>)",
+                     "struct Wrap<T>(val v: T, val p: Pair<Int, List<Item>>)\nclass Holder(val w: Wrap<Int>)", "Wrap");
+    expectPairReject("specialized enum payload fixed List<String>", "enum Payload<T> { Empty, Data(v: T, xs: List<String>) }\nclass Holder(val p: Payload<Int>)",
+                     "enum Payload<T> { Empty, Data(v: T, xs: List<Item>) }\nclass Holder(val p: Payload<Int>)", "Payload");
+    expectPairReject("specialized super interface fixed List<String>", "interface Base { fun tag(): Int }\ninterface IF<T> : Base { fun get(): List<String> }\nclass Holder(val i: IF<Int>)",
+                     "interface Base { fun tag(): Int }\ninterface IF<T> : Base { fun get(): List<Item> }\nclass Holder(val i: IF<Int>)", "IF");
+    expectPairReject("specialized func field fixed (List<String>)->Unit", "class FnHold<T>(val v: T, val f: (List<String>) -> Unit)\nclass Holder(val h: FnHold<Int>)",
+                     "class FnHold<T>(val v: T, val f: (List<Item>) -> Unit)\nclass Holder(val h: FnHold<Int>)", "FnHold");
+    expectPairReject("specialized InlineArray fixed List<String>", "class ArrHold<T>(val v: T, val a: InlineArray<List<String>, 2>)\nclass Holder(val h: ArrHold<Int>)",
+                     "class ArrHold<T>(val v: T, val a: InlineArray<List<Item>, 2>)\nclass Holder(val h: ArrHold<Int>)", "ArrHold");
+    expectPairReject("specialized nullable fixed List<String>?", "class OptHold<T>(val v: T, val xs: List<String>?)\nclass Holder(val h: OptHold<Int>)", "class OptHold<T>(val v: T, val xs: List<Item>?)\nclass Holder(val h: OptHold<Int>)",
+                     "OptHold");
+    expectPairReject("specialized typealias fixed List<String>", "typealias Strs = List<String>\nclass AliasHold<T>(val v: T, val xs: Strs)\nclass Holder(val h: AliasHold<Int>)",
+                     "typealias Strs = List<Item>\nclass AliasHold<T>(val v: T, val xs: Strs)\nclass Holder(val h: AliasHold<Int>)", "AliasHold");
+    expectPairReject("shared generic with nested fixed List<String>", "class Split<T>(val v: T, val xs: List<String>)\nclass Holder(val s: Split<String>)", "class Split<T>(val v: T, val xs: List<Item>)\nclass Holder(val s: Split<String>)",
+                     "Split");
+    expectPairReject("value generic arg containing fixed List<String>", "class Seq<E>(val e: E, val fixed: List<String>)\nclass Holder(val s: Seq<Pair<Int, String>>)",
+                     "class Seq<E>(val e: E, val fixed: List<Item>)\nclass Holder(val s: Seq<Pair<Int, String>>)", "Seq");
+    // 正例：含嵌套引用泛型实参的值泛型参数（Pair<Int, String> / Pair<Int, Item>）仍可在同一泛型声明下合法共存
+    {
+        YkSpace* sp = b7::newVmSpace();
+        g_ticks = 0;
+        B7_REQUIRE(yk_space_bind_native(sp, "zz.tick", nativeTick, &tickSig) == YK_OK);
+        const std::string coexistSrc = prefix + "@Native(\"zz.tick\")\nfun tick(): Int\nval started = tick()\n"
+                                                "class Seq<E>(val e: E, val fixed: List<String>)\n"
+                                                "val s1 = Seq<Pair<Int, String>>(Pair(1, \"a\"), listOf(\"k\"))\n"
+                                                "val s2 = Seq<Pair<Int, Item>>(Pair(2, Item(3)), listOf(\"k\"))\n"
+                                                "public fun ok(): Int = s1.e.first + s2.e.first\n";
+        B7_EXPECT(loadBytes(sp, b7::compileVm("zz", coexistSrc)) == YK_OK && b7::callInt(sp, "zz", "ok") == 3, "W01 Seq<Pair<Int, String>> and Seq<Pair<Int, Item>> coexist: " + b7::lastError(sp));
+        B7_REQUIRE(yk_space_destroy(sp) == YK_OK);
+    }
+    // 正例：全特化 Split<Int> 兼容方法体更新在失败重装后仍允许
+    {
+        YkSpace* sp = b7::newVmSpace();
+        g_ticks = 0;
+        B7_REQUIRE(yk_space_bind_native(sp, "zz.save", nativeSave, &saveSig) == YK_OK);
+        B7_REQUIRE(yk_space_bind_native(sp, "zz.tick", nativeTick, &tickSig) == YK_OK);
+        const std::string okMethod = prefix + "class Split<T>(val v: T, val xs: List<String>) {\n    fun count(): Int = xs.size + 10\n}\n"
+                                              "class Carrier(val t: Split<Int>)\n"
+                                              "@Native(\"zz.tick\")\nfun tick(): Int\nval started = tick()\n"
+                                              "public fun ok(): Int = Carrier(Split<Int>(1, listOf(\"a\"))).t.count()\n";
+        B7_EXPECT(loadBytes(sp, b7::readBytes(b1.ykb)) == YK_ERR_PANIC, "W01 method retry first fail");
+        B7_REQUIRE(yk_gc_collect(sp) == YK_OK);
+        B7_EXPECT(loadBytes(sp, b7::compileVm("zz", okMethod)) == YK_OK && b7::callInt(sp, "zz", "ok") == 11, "W01 method-body change allowed: " + b7::lastError(sp));
+        B7_REQUIRE(yk_space_destroy(sp) == YK_OK);
+    }
+}
+
+/* X01：重载推断字段在正式类型检查阶段保留实例依赖证据（覆盖四重载隔离、extract、双实例换序、七审双依赖、兼容改体及 VM/AOT/跨模式失败重装与 ykdev） */
+void runX01OverloadInferredFieldMatrix() {
+    const std::string baseOverloads = "class Item(val id: Int)\n"
+                                      "fun pick(x: String): String = x\n"
+                                      "fun pick(x: AnyRef): Item = Item(9)\n"
+                                      "fun other(x: String): Item = Item(5)\n"
+                                      "fun other(x: AnyRef): Item = Item(9)\n";
+    const std::string bothOverloads = baseOverloads + "fun other(x: Item): String = \"item\"\n";
+    const char* anyT = "AnyRef";
+    const YkHostFuncSig saveSig{0u, 1u, &anyT, "Unit"};
+    const YkHostFuncSig tickSig{0u, 0u, nullptr, "Int"};
+    const YkHostFuncSig readSig{0u, 1u, &anyT, "AnyRef"};
+    const YkHostFuncSig testSig{0u, 1u, &anyT, "Boolean"};
+
+    // 1. 直接热替换与 ykdev：覆盖原始 isolated、显式 extract、双实例换序、双依赖 both 与兼容正例
+    auto runHotCase = [&](const std::string& label, const std::string& overloads, bool addExtract, bool bothInsts, bool itemFirst, bool compatSameType) {
+        auto makeSrc = [&](bool newer) {
+            std::string body = "namespace zz\n" + overloads + "class T<A: AnyRef>(val a: A) {\n";
+            if (compatSameType) {
+                body += newer ? "    val x = pick(a)\n    fun tag(): Int = 7\n" : "    val x = pick(a)\n    fun tag(): Int = 1\n";
+            } else {
+                body += newer ? "    val x = other(a)\n" : "    val x = pick(a)\n";
+            }
+            body += "}\n";
+            if (bothInsts) {
+                if (itemFirst) {
+                    body += "val ti = T<Item>(Item(1))\nval t = T<String>(\"x\")\n";
+                } else {
+                    body += "val t = T<String>(\"x\")\nval ti = T<Item>(Item(1))\n";
+                }
+            } else {
+                body += "val t = T<String>(\"x\")\n";
+            }
+            if (addExtract && newer) {
+                body += "fun extract(): Item = t.x\n";
+            }
+            body += "@Native(\"zz.tick\")\nfun tick(): Int\n";
+            if (newer && !compatSameType) {
+                body += "val neverRun = tick()\n";
+            }
+            if (compatSameType) {
+                body += "public fun probe(): Int = t.tag()\n";
+            } else {
+                body += "public fun probe(): Int = if ((t.x as AnyRef) is String) 99 else 2\n";
+            }
+            return body;
+        };
+        std::string v1 = makeSrc(false);
+        std::string v2 = makeSrc(true);
+        std::string vmReason;
+        std::string devReason;
+        for (bool viaDev : {false, true}) {
+            YkSpace* sp = b7::newVmSpace();
+            g_ticks = 0;
+            B7_REQUIRE(yk_space_bind_native(sp, "zz.tick", nativeTick, &tickSig) == YK_OK);
+            YkDevSession* dev = nullptr;
+            if (viaDev) {
+                YkDevSessionOptions opts{};
+                opts.enable_file_watcher = 0;
+                dev = yk_dev_session_create(sp, &opts);
+                B7_REQUIRE(dev != nullptr);
+                YkSourceFile sf1{"zz.yk", v1.data(), v1.size()};
+                YkDevModuleSpec spec{};
+                spec.module_name = "zz";
+                spec.memory_files = &sf1;
+                spec.memory_file_count = 1u;
+                B7_REQUIRE(yk_dev_add_bytecode_module(dev, &spec) == YK_OK);
+                B7_REQUIRE(yk_dev_load_modules(dev) == YK_OK);
+                uint64_t g0 = yk_dev_generation(dev);
+                int32_t beforeVal = b7::callInt(sp, "zz", "probe");
+                B7_EXPECT(beforeVal == (compatSameType ? 1 : 99), label + " dev before");
+                g_ticks = 0;
+                YkSourceFile sf2{"zz.yk", v2.data(), v2.size()};
+                B7_REQUIRE(yk_dev_set_module_sources(dev, "zz", &sf2, 1u) == YK_OK);
+                const YkDevEvent* ev = nullptr;
+                YkDevStatus dst = yk_dev_wait_and_poll(dev, 60000u, &ev);
+                devReason = (ev != nullptr && ev->message != nullptr) ? std::string(ev->message) : std::string();
+                if (compatSameType) {
+                    B7_EXPECT(dst == YK_DEV_STATUS_APPLIED && yk_dev_generation(dev) == g0 + 1u, label + " dev compat allowed: " + devReason);
+                    B7_EXPECT(b7::callInt(sp, "zz", "probe") == 7, label + " dev compat updated");
+                } else {
+                    B7_EXPECT(dst == YK_DEV_STATUS_RESTART_REQUIRED && yk_dev_generation(dev) == g0 && g_ticks == 0, label + " dev rejected before init: " + devReason);
+                    B7_EXPECT(devReason.find("T<*>") != std::string::npos || devReason.find("rep-inst:zz.T<String>") != std::string::npos, label + " dev names T<*> or rep-inst:zz.T<String>: " + devReason);
+                    B7_EXPECT(b7::callInt(sp, "zz", "probe") == 99, label + " dev old version intact");
+                }
+                yk_dev_session_destroy(dev);
+            } else {
+                B7_REQUIRE(b7::loadVm(sp, "zz", v1) == YK_OK);
+                int32_t beforeVal = b7::callInt(sp, "zz", "probe");
+                B7_EXPECT(beforeVal == (compatSameType ? 1 : 99), label + " vm before");
+                g_ticks = 0;
+                YkStatus st = b7::hotReplace(sp, "zz", v2);
+                vmReason = b7::lastError(sp);
+                if (compatSameType) {
+                    B7_EXPECT(st == YK_OK, label + " vm compat allowed: " + vmReason);
+                    B7_EXPECT(b7::callInt(sp, "zz", "probe") == 7, label + " vm compat updated");
+                } else {
+                    B7_EXPECT(st == YK_ERR_BAD_MODULE && g_ticks == 0, label + " vm rejected before init: " + vmReason);
+                    B7_EXPECT(vmReason.find("T<*>") != std::string::npos || vmReason.find("rep-inst:zz.T<String>") != std::string::npos, label + " vm names T<*> or rep-inst:zz.T<String>: " + vmReason);
+                    B7_EXPECT(b7::callInt(sp, "zz", "probe") == 99, label + " vm old version intact");
+                }
+            }
+            B7_REQUIRE(yk_space_destroy(sp) == YK_OK);
+        }
+        if (!compatSameType) {
+            B7_EXPECT(!devReason.empty() && vmReason.find(devReason) != std::string::npos, label + " vm/dev parity: vm=[" + vmReason + "] dev=[" + devReason + "]");
+        }
+    };
+    runHotCase("X01 isolated", baseOverloads, false, false, false, false);
+    runHotCase("X01 typedpick extract", baseOverloads, true, false, false, false);
+    runHotCase("X01 twopick str-first", baseOverloads, false, true, false, false);
+    runHotCase("X01 twopick item-first", baseOverloads, false, true, true, false);
+    runHotCase("X01 dual-dep both", bothOverloads, false, false, false, false);
+    runHotCase("X01 compat body change", baseOverloads, false, true, false, true);
+
+    // 2. 失败重装矩阵：VM / AOT 文件 / AOT 字节 / 跨模式 × 保活 / 解根 GC，另含双依赖重装显式校验 rep-inst:zz.T<String>
+    auto makeReloadV1 = [](const std::string& overloads) {
+        return "namespace zz\npublic class Item(public val n: Int)\n" + overloads +
+               "class T<A: AnyRef>(val a: A) {\n    val x = pick(a)\n}\n"
+               "class Carrier(val t: T<String>)\n"
+               "@Native(\"zz.save\")\nfun keep(o: AnyRef)\n"
+               "@Native(\"zz.tick\")\nfun tick(): Int\n"
+               "val started = tick()\n"
+               "val saved = keep(Carrier(T<String>(\"x\")))\n"
+               "val stop: Int = panic(\"no\")\n";
+    };
+    auto makeReloadV2 = [](const std::string& overloads, bool compatSame) {
+        return "namespace zz\npublic class Item(public val n: Int)\n" + overloads + "class T<A: AnyRef>(val a: A) {\n    val x = " + std::string(compatSame ? "pick" : "other") +
+               "(a)\n}\n"
+               "class Carrier(val t: T<String>)\n"
+               "@Native(\"zz.tick\")\nfun tick(): Int\n"
+               "val started = tick()\n" +
+               std::string(compatSame ? "fun extract(c: Carrier): String = c.t.x\n" : "fun extract(c: Carrier): Item = c.t.x\n") +
+               "public fun observed(o: AnyRef): AnyRef = extract(o as Carrier)\n"
+               "public fun isItem(o: AnyRef): Boolean = o is Item\n"
+               "public fun isString(o: AnyRef): Boolean = o is String\n";
+    };
+    const std::string pubBaseOverloads = "fun pick(x: String): String = x\n"
+                                         "fun pick(x: AnyRef): Item = Item(9)\n"
+                                         "fun other(x: String): Item = Item(5)\n"
+                                         "fun other(x: AnyRef): Item = Item(9)\n";
+    const std::string pubBothOverloads = pubBaseOverloads + "fun other(x: Item): String = \"item\"\n";
+    b7::BuiltModule b1 = b7::buildModuleFiles("b7r_x01_v1", "zz", makeReloadV1(pubBaseOverloads));
+    b7::BuiltModule b2Bad = b7::buildModuleFiles("b7r_x01_v2_bad", "zz", makeReloadV2(pubBaseOverloads, false));
+    b7::BuiltModule b2Same = b7::buildModuleFiles("b7r_x01_v2_same", "zz", makeReloadV2(pubBaseOverloads, true));
+    enum class Mode {
+        Vm,
+        AotFile,
+        AotBytes,
+        AotFailVmReload,
+        VmFailAotReload
+    };
+    for (Mode m : {Mode::Vm, Mode::AotFile, Mode::AotBytes, Mode::AotFailVmReload, Mode::VmFailAotReload}) {
+        for (bool releaseGc : {false, true}) {
+            std::string label = "X01 reload mode=" + std::to_string(static_cast<int>(m)) + (releaseGc ? " gc" : " kept");
+            bool firstAotFile = (m == Mode::AotFile || m == Mode::AotFailVmReload);
+            bool firstAotBytes = (m == Mode::AotBytes);
+            bool nextAotFile = (m == Mode::AotFile || m == Mode::VmFailAotReload);
+            bool nextAotBytes = (m == Mode::AotBytes);
+            YkSpace* sp = (firstAotFile || firstAotBytes || nextAotFile || nextAotBytes) ? b7::newAotSpace() : b7::newVmSpace();
+            g_ticks = 0;
+            g_saved.clear();
+            B7_REQUIRE(yk_space_bind_native(sp, "zz.save", nativeSave, &saveSig) == YK_OK);
+            B7_REQUIRE(yk_space_bind_native(sp, "zz.tick", nativeTick, &tickSig) == YK_OK);
+            auto loadOne = [&](const b7::BuiltModule& bm, bool useFile, bool useBytes) -> YkStatus {
+                if (useFile) {
+                    return yk_space_load_module_file(sp, bm.ykn.string().c_str(), nullptr, 0u);
+                }
+                if (useBytes) {
+                    return loadBytes(sp, b7::readBytes(bm.ykn));
+                }
+                return loadBytes(sp, b7::readBytes(bm.ykb));
+            };
+            B7_EXPECT(loadOne(b1, firstAotFile, firstAotBytes) == YK_ERR_PANIC && g_ticks == 1 && g_saved.size() == 1u, label + " first load panics");
+            if (releaseGc) {
+                releaseAll(sp);
+            }
+            YkStatus badSt = loadOne(b2Bad, nextAotFile, nextAotBytes);
+            std::string badErr = b7::lastError(sp);
+            B7_EXPECT(badSt == YK_ERR_BAD_MODULE && g_ticks == 1, label + " incompatible reload rejected before init: " + badErr);
+            B7_EXPECT(badErr.find("rep-inst:zz.T<String>") != std::string::npos || badErr.find("zz.T$String") != std::string::npos, label + " names zz.T$String or rep-inst:zz.T<String>: " + badErr);
+            YkStatus okSt = loadOne(b2Same, nextAotFile, nextAotBytes);
+            B7_EXPECT(okSt == YK_OK && g_ticks == 2, label + " same field type reloads: " + b7::lastError(sp));
+            if (!releaseGc && g_saved.size() == 1u) {
+                void* val = nullptr;
+                uint8_t isItem = 9u;
+                uint8_t isStr = 9u;
+                B7_EXPECT(yk_space_call(sp, "zz", "observed", &readSig, &g_saved[0], &val) == YK_OK, label + " old value readable");
+                B7_EXPECT(yk_space_call(sp, "zz", "isItem", &testSig, &val, &isItem) == YK_OK && isItem == 0u, label + " old value not Item");
+                B7_EXPECT(yk_space_call(sp, "zz", "isString", &testSig, &val, &isStr) == YK_OK && isStr == 1u, label + " old value stays String");
+            }
+            releaseAll(sp);
+            B7_REQUIRE(yk_space_destroy(sp) == YK_OK);
+        }
+    }
+    // 双依赖重装对照：两个重载组返回类型均可能随实参变化，仍精确拒绝 rep-inst:zz.T<String>
+    {
+        YkSpace* sp = b7::newVmSpace();
+        g_ticks = 0;
+        g_saved.clear();
+        B7_REQUIRE(yk_space_bind_native(sp, "zz.save", nativeSave, &saveSig) == YK_OK);
+        B7_REQUIRE(yk_space_bind_native(sp, "zz.tick", nativeTick, &tickSig) == YK_OK);
+        B7_EXPECT(loadBytes(sp, b7::compileVm("zz", makeReloadV1(pubBothOverloads))) == YK_ERR_PANIC && g_ticks == 1, "X01 dual-dep reload first fail");
+        B7_REQUIRE(yk_gc_collect(sp) == YK_OK);
+        YkStatus badSt = loadBytes(sp, b7::compileVm("zz", makeReloadV2(pubBothOverloads, false)));
+        std::string err = b7::lastError(sp);
+        B7_EXPECT(badSt == YK_ERR_BAD_MODULE && g_ticks == 1 && err.find("rep-inst:zz.T<String>") != std::string::npos, "X01 dual-dep reload rejects rep-inst:zz.T<String>: " + err);
+        releaseAll(sp);
+        B7_REQUIRE(yk_space_destroy(sp) == YK_OK);
+    }
+}
+
+/* X03：全特化与共享泛型统一保留声明形参位置（#param:<i> / #tp:O<i> / #tp:F<i>），不因实参同型或全特化而丢失 */
+void runX03SpecializedParamOriginMatrix() {
+    const YkHostFuncSig tickSig{0u, 0u, nullptr, "Int"};
+    auto expectRejectBoth = [&](const std::string& label, const std::string& v1, const std::string& v2, int32_t freshExpected, int32_t oldExpected, const std::string& mustContain) {
+        {
+            YkSpace* sp = b7::newVmSpace();
+            B7_EXPECT(b7::loadVm(sp, "zz", v2) == YK_OK, label + " fresh v2 compiles and loads: " + b7::lastError(sp));
+            B7_EXPECT(b7::callInt(sp, "zz", "probe") == freshExpected, label + " fresh v2 value");
+            B7_REQUIRE(yk_space_destroy(sp) == YK_OK);
+        }
+        std::string v2Guarded = v2 + "\n@Native(\"zz.tick\")\nfun tick(): Int\nval neverRun = tick()\n";
+        std::string vmReason;
+        std::string devReason;
+        for (bool viaDev : {false, true}) {
+            YkSpace* sp = b7::newVmSpace();
+            g_ticks = 0;
+            B7_REQUIRE(yk_space_bind_native(sp, "zz.tick", nativeTick, &tickSig) == YK_OK);
+            if (viaDev) {
+                YkDevSessionOptions opts{};
+                opts.enable_file_watcher = 0;
+                YkDevSession* dev = yk_dev_session_create(sp, &opts);
+                B7_REQUIRE(dev != nullptr);
+                YkSourceFile sf1{"zz.yk", v1.data(), v1.size()};
+                YkDevModuleSpec spec{};
+                spec.module_name = "zz";
+                spec.memory_files = &sf1;
+                spec.memory_file_count = 1u;
+                B7_REQUIRE(yk_dev_add_bytecode_module(dev, &spec) == YK_OK);
+                B7_REQUIRE(yk_dev_load_modules(dev) == YK_OK);
+                uint64_t g0 = yk_dev_generation(dev);
+                B7_EXPECT(b7::callInt(sp, "zz", "probe") == oldExpected, label + " dev before");
+                g_ticks = 0;
+                YkSourceFile sf2{"zz.yk", v2Guarded.data(), v2Guarded.size()};
+                B7_REQUIRE(yk_dev_set_module_sources(dev, "zz", &sf2, 1u) == YK_OK);
+                const YkDevEvent* ev = nullptr;
+                YkDevStatus dst = yk_dev_wait_and_poll(dev, 60000u, &ev);
+                devReason = (ev != nullptr && ev->message != nullptr) ? std::string(ev->message) : std::string();
+                B7_EXPECT(dst == YK_DEV_STATUS_RESTART_REQUIRED && yk_dev_generation(dev) == g0 && g_ticks == 0, label + " dev rejected before init: " + devReason);
+                B7_EXPECT(devReason.find(mustContain) != std::string::npos, label + " dev reason contains '" + mustContain + "': " + devReason);
+                B7_EXPECT(b7::callInt(sp, "zz", "probe") == oldExpected, label + " dev old version intact");
+                yk_dev_session_destroy(dev);
+            } else {
+                B7_REQUIRE(b7::loadVm(sp, "zz", v1) == YK_OK);
+                B7_EXPECT(b7::callInt(sp, "zz", "probe") == oldExpected, label + " vm before");
+                g_ticks = 0;
+                YkStatus st = b7::hotReplace(sp, "zz", v2Guarded);
+                vmReason = b7::lastError(sp);
+                B7_EXPECT(st == YK_ERR_BAD_MODULE && g_ticks == 0, label + " vm rejected before init: " + vmReason);
+                B7_EXPECT(vmReason.find(mustContain) != std::string::npos, label + " vm reason contains '" + mustContain + "': " + vmReason);
+                B7_EXPECT(b7::callInt(sp, "zz", "probe") == oldExpected, label + " vm old version intact");
+            }
+            B7_REQUIRE(yk_space_destroy(sp) == YK_OK);
+        }
+        B7_EXPECT(!devReason.empty() && vmReason.find(devReason) != std::string::npos, label + " vm/dev reason parity");
+    };
+    auto expectAllow = [&](const std::string& label, const std::string& v1, const std::string& v2, int32_t beforeVal, int32_t afterVal) {
+        YkSpace* sp = b7::newVmSpace();
+        B7_REQUIRE(b7::loadVm(sp, "zz", v1) == YK_OK);
+        B7_EXPECT(b7::callInt(sp, "zz", "probe") == beforeVal, label + " before");
+        YkStatus st = b7::hotReplace(sp, "zz", v2);
+        B7_EXPECT(st == YK_OK, label + " allowed: " + b7::lastError(sp));
+        B7_EXPECT(b7::callInt(sp, "zz", "probe") == afterVal, label + " after");
+        B7_REQUIRE(yk_space_destroy(sp) == YK_OK);
+    };
+
+    // 1. get<Int, Int> A -> B
+    expectRejectBoth("X03 get<Int,Int> A->B", "namespace zz\nfun <A, B> get(a: A, b: B): A = a\npublic fun probe(): Int = get<Int, Int>(1, 2)\n",
+                     "namespace zz\nfun <A, B> get(a: A, b: B): B = b\npublic fun probe(): Int = get<Int, Int>(1, 2)\n", 2, 1, "get$Int_Int");
+    // 2. get<Item, Item> A -> B
+    expectRejectBoth("X03 get<Item,Item> A->B", "namespace zz\nclass Item(val id: Int)\nfun <A: AnyRef, B: AnyRef> get(a: A, b: B): A = a\npublic fun probe(): Int = get<Item, Item>(Item(1), Item(2)).id\n",
+                     "namespace zz\nclass Item(val id: Int)\nfun <A: AnyRef, B: AnyRef> get(a: A, b: B): B = b\npublic fun probe(): Int = get<Item, Item>(Item(1), Item(2)).id\n", 2, 1, "get$AnyRef_AnyRef");
+    // 3. T<Int, Int>.x 显式 A -> B
+    expectRejectBoth("X03 T<Int,Int>.x explicit A->B", "namespace zz\nclass T<A, B>(val a: A, val b: B) { val x: A = a }\nval t = T<Int, Int>(1, 2)\npublic fun probe(): Int = t.x\n",
+                     "namespace zz\nclass T<A, B>(val a: A, val b: B) { val x: B = b }\nval t = T<Int, Int>(1, 2)\npublic fun probe(): Int = t.x\n", 2, 1, "T<Int, Int>");
+    // 4. T<Int, Int>.x 推断 val x = a -> val x = b
+    expectRejectBoth("X03 T<Int,Int>.x inferred a->b", "namespace zz\nclass T<A, B>(val a: A, val b: B) { val x = a }\nval t = T<Int, Int>(1, 2)\npublic fun probe(): Int = t.x\n",
+                     "namespace zz\nclass T<A, B>(val a: A, val b: B) { val x = b }\nval t = T<Int, Int>(1, 2)\npublic fun probe(): Int = t.x\n", 2, 1, "T<Int, Int>");
+    // 5. 所有者形参与方法形参同型来源变化（Outer<Int>.pick<Int> A -> B）
+    expectRejectBoth("X03 owner vs method param O0->F0", "namespace zz\nclass Outer<A>(val a: A) { fun <B> pick(b: B): A = a }\nval o = Outer<Int>(1)\npublic fun probe(): Int = o.pick<Int>(2)\n",
+                     "namespace zz\nclass Outer<A>(val a: A) { fun <B> pick(b: B): B = b }\nval o = Outer<Int>(1)\npublic fun probe(): Int = o.pick<Int>(2)\n", 2, 1, "pick$Int");
+    // 6. 固定类型实参 Int 与形参来源 A 的区分
+    expectRejectBoth("X03 param A vs concrete Int", "namespace zz\nclass T<A>(val a: A) { val x: A = a }\nval t = T<Int>(1)\npublic fun probe(): Int = t.x\n",
+                     "namespace zz\nclass T<A>(val a: A) { val x: Int = 2 }\nval t = T<Int>(1)\npublic fun probe(): Int = t.x\n", 2, 1, "T<Int>");
+    // 7. 嵌套泛型字段 List<A> -> List<B> on T<Int, Int>
+    expectRejectBoth("X03 nested List<A>->List<B> on T<Int,Int>", "namespace zz\nclass T<A, B>(val a: List<A>, val b: List<B>) { val xs: List<A> = a }\nval t = T<Int, Int>(listOf(1), listOf(2))\npublic fun probe(): Int = t.xs[0]\n",
+                     "namespace zz\nclass T<A, B>(val a: List<A>, val b: List<B>) { val xs: List<B> = b }\nval t = T<Int, Int>(listOf(1), listOf(2))\npublic fun probe(): Int = t.xs[0]\n", 2, 1, "T<Int, Int>");
+    // 8. 闭包签名参数来源变化（(A) -> Int vs (B) -> Int on T<Int, Int>）
+    expectRejectBoth("X03 closure param A->B on T<Int,Int>", "namespace zz\nclass T<A, B>(val a: A, val b: B) { fun mk(): (A) -> Int = { x: A -> 1 } }\nval t = T<Int, Int>(1, 2)\npublic fun probe(): Int = t.mk()(9)\n",
+                     "namespace zz\nclass T<A, B>(val a: A, val b: B) { fun mk(): (B) -> Int = { x: B -> 2 } }\nval t = T<Int, Int>(1, 2)\npublic fun probe(): Int = t.mk()(9)\n", 2, 1, "mk");
+    // 9. 正例：保持形参位置仅改函数体（get<Int, Int> 与 T<Int, Int>）
+    expectAllow("X03 compat body edit",
+                "namespace zz\nfun <A, B> get(a: A, b: B): A = a\nclass T<A, B>(val a: A, val b: B) { val x: A = a\n fun tag(): Int = 1 }\nval t = T<Int, Int>(10, 20)\npublic fun probe(): Int = get<Int, Int>(1, 2) + t.tag()\n",
+                "namespace zz\nfun <A, B> get(a: A, b: B): A { val tmp = a; return tmp }\nclass T<A, B>(val a: A, val b: B) { val x: A = a\n fun tag(): Int = 5 }\nval t = T<Int, Int>(10, 20)\npublic fun probe(): Int = get<Int, Int>(1, 2) "
+                "+ t.tag() + 10\n",
+                2, 16);
+    // 10. 正例：等价类型别名 Id<A> 与推断/显式等价
+    expectAllow("X03 equivalent typealias & inferred==explicit", "namespace zz\ntypealias Id<X> = X\nclass T<A, B>(val a: A, val b: B) { val x = a\n fun read(): A = x }\nval t = T<Int, Int>(1, 2)\npublic fun probe(): Int = t.read()\n",
+                "namespace zz\ntypealias Id<X> = X\nclass T<A, B>(val a: A, val b: B) { val x: Id<A> = a\n fun read(): Id<A> = x }\nval t = T<Int, Int>(1, 2)\npublic fun probe(): Int = t.read() + 10\n", 1, 11);
+}
+
+/* Y02：推断字段保留声明形参位置（ident、when、Boxed(a).value、嵌套复合类型、引用实参失败重装与等价改体正例） */
+void runY02InferredFieldOriginMatrix() {
+    const char* anyT = "AnyRef";
+    const YkHostFuncSig saveSig{0u, 1u, &anyT, "Unit"};
+    const YkHostFuncSig tickSig{0u, 0u, nullptr, "Int"};
+    const YkHostFuncSig readSig{0u, 1u, &anyT, "AnyRef"};
+    const YkHostFuncSig testSig{0u, 1u, &anyT, "Boolean"};
+
+    auto expectRejectHot = [&](const std::string& label, const std::string& v1, const std::string& v2, int32_t freshExpected, int32_t oldExpected, const std::string& mustContain) {
+        {
+            YkSpace* sp = b7::newVmSpace();
+            B7_EXPECT(b7::loadVm(sp, "zz", v2) == YK_OK, label + " fresh v2 loads: " + b7::lastError(sp));
+            B7_EXPECT(b7::callInt(sp, "zz", "probe") == freshExpected, label + " fresh v2 value");
+            B7_REQUIRE(yk_space_destroy(sp) == YK_OK);
+        }
+        std::string v2Guarded = v2 + "\n@Native(\"zz.tick\")\nfun tick(): Int\nval neverRun = tick()\n";
+        std::string vmReason;
+        std::string devReason;
+        for (bool viaDev : {false, true}) {
+            YkSpace* sp = b7::newVmSpace();
+            g_ticks = 0;
+            B7_REQUIRE(yk_space_bind_native(sp, "zz.tick", nativeTick, &tickSig) == YK_OK);
+            if (viaDev) {
+                YkDevSessionOptions opts{};
+                opts.enable_file_watcher = 0;
+                YkDevSession* dev = yk_dev_session_create(sp, &opts);
+                B7_REQUIRE(dev != nullptr);
+                YkSourceFile sf1{"zz.yk", v1.data(), v1.size()};
+                YkDevModuleSpec spec{};
+                spec.module_name = "zz";
+                spec.memory_files = &sf1;
+                spec.memory_file_count = 1u;
+                B7_REQUIRE(yk_dev_add_bytecode_module(dev, &spec) == YK_OK);
+                B7_REQUIRE(yk_dev_load_modules(dev) == YK_OK);
+                uint64_t g0 = yk_dev_generation(dev);
+                B7_EXPECT(b7::callInt(sp, "zz", "probe") == oldExpected, label + " dev before");
+                g_ticks = 0;
+                YkSourceFile sf2{"zz.yk", v2Guarded.data(), v2Guarded.size()};
+                B7_REQUIRE(yk_dev_set_module_sources(dev, "zz", &sf2, 1u) == YK_OK);
+                const YkDevEvent* ev = nullptr;
+                YkDevStatus dst = yk_dev_wait_and_poll(dev, 60000u, &ev);
+                devReason = (ev != nullptr && ev->message != nullptr) ? std::string(ev->message) : std::string();
+                B7_EXPECT(dst == YK_DEV_STATUS_RESTART_REQUIRED && yk_dev_generation(dev) == g0 && g_ticks == 0, label + " dev rejected: " + devReason);
+                B7_EXPECT(devReason.find(mustContain) != std::string::npos, label + " dev reason contains '" + mustContain + "': " + devReason);
+                B7_EXPECT(b7::callInt(sp, "zz", "probe") == oldExpected, label + " dev old intact");
+                yk_dev_session_destroy(dev);
+            } else {
+                B7_REQUIRE(b7::loadVm(sp, "zz", v1) == YK_OK);
+                B7_EXPECT(b7::callInt(sp, "zz", "probe") == oldExpected, label + " vm before");
+                g_ticks = 0;
+                YkStatus st = b7::hotReplace(sp, "zz", v2Guarded);
+                vmReason = b7::lastError(sp);
+                B7_EXPECT(st == YK_ERR_BAD_MODULE && g_ticks == 0, label + " vm rejected: " + vmReason);
+                B7_EXPECT(vmReason.find(mustContain) != std::string::npos, label + " vm reason contains '" + mustContain + "': " + vmReason);
+                B7_EXPECT(b7::callInt(sp, "zz", "probe") == oldExpected, label + " vm old intact");
+            }
+            B7_REQUIRE(yk_space_destroy(sp) == YK_OK);
+        }
+        B7_EXPECT(!devReason.empty() && vmReason.find(devReason) != std::string::npos, label + " vm/dev reason parity");
+    };
+    auto expectAllowHot = [&](const std::string& label, const std::string& v1, const std::string& v2, int32_t beforeVal, int32_t afterVal) {
+        YkSpace* sp = b7::newVmSpace();
+        B7_REQUIRE(b7::loadVm(sp, "zz", v1) == YK_OK);
+        B7_EXPECT(b7::callInt(sp, "zz", "probe") == beforeVal, label + " before");
+        YkStatus st = b7::hotReplace(sp, "zz", v2);
+        B7_EXPECT(st == YK_OK, label + " allowed: " + b7::lastError(sp));
+        B7_EXPECT(b7::callInt(sp, "zz", "probe") == afterVal, label + " after");
+        B7_REQUIRE(yk_space_destroy(sp) == YK_OK);
+    };
+
+    const std::string identDecl = "fun <Z> ident(z: Z): Z = z\n";
+    // 1. T<Int, Int> 推断泛型调用 ident(a) -> ident(b)
+    expectRejectHot("Y02 T<Int,Int> ident(a)->ident(b)", "namespace zz\n" + identDecl + "class T<A, B>(val a: A, val b: B) { val x = ident(a) }\nval t = T<Int, Int>(1, 2)\npublic fun probe(): Int = t.x\n",
+                    "namespace zz\n" + identDecl + "class T<A, B>(val a: A, val b: B) { val x = ident(b) }\nval t = T<Int, Int>(1, 2)\npublic fun probe(): Int = t.x\n", 2, 1, "T<Int, Int>");
+    // 2. T<Int, Int> 显式泛型调用 ident<A>(a) -> ident<B>(b)
+    expectRejectHot("Y02 T<Int,Int> ident<A>(a)->ident<B>(b)", "namespace zz\n" + identDecl + "class T<A, B>(val a: A, val b: B) { val x = ident<A>(a) }\nval t = T<Int, Int>(1, 2)\npublic fun probe(): Int = t.x\n",
+                    "namespace zz\n" + identDecl + "class T<A, B>(val a: A, val b: B) { val x = ident<B>(b) }\nval t = T<Int, Int>(1, 2)\npublic fun probe(): Int = t.x\n", 2, 1, "T<Int, Int>");
+    // 3. T<Int, Int> when 共同来源 a -> b
+    expectRejectHot("Y02 T<Int,Int> when a->b", "namespace zz\nclass T<A, B>(val a: A, val b: B, val flag: Boolean) { val x = when (flag) { true -> a; else -> a } }\nval t = T<Int, Int>(1, 2, true)\npublic fun probe(): Int = t.x\n",
+                    "namespace zz\nclass T<A, B>(val a: A, val b: B, val flag: Boolean) { val x = when (flag) { true -> b; else -> b } }\nval t = T<Int, Int>(1, 2, true)\npublic fun probe(): Int = t.x\n", 2, 1, "T<Int, Int>");
+    // 4. T<Int, Int> Boxed(a).value -> Boxed(b).value（泛型构造 + 接收者 O0 替换）
+    expectRejectHot("Y02 T<Int,Int> Boxed(a).value->Boxed(b).value", "namespace zz\nclass T<A, B>(val a: A, val b: B) { val x = Boxed(a).value }\nval t = T<Int, Int>(1, 2)\npublic fun probe(): Int = t.x\n",
+                    "namespace zz\nclass T<A, B>(val a: A, val b: B) { val x = Boxed(b).value }\nval t = T<Int, Int>(1, 2)\npublic fun probe(): Int = t.x\n", 2, 1, "T<Int, Int>");
+    // 5. 同型引用实参 T<Item, Item> 形参位置变化
+    expectRejectHot("Y02 T<Item,Item> ident(a)->ident(b)",
+                    "namespace zz\nclass Item(val id: Int)\n" + identDecl + "class T<A: AnyRef, B: AnyRef>(val a: A, val b: B) { val x = ident(a) }\nval t = T<Item, Item>(Item(1), Item(2))\npublic fun probe(): Int = t.x.id\n",
+                    "namespace zz\nclass Item(val id: Int)\n" + identDecl + "class T<A: AnyRef, B: AnyRef>(val a: A, val b: B) { val x = ident(b) }\nval t = T<Item, Item>(Item(1), Item(2))\npublic fun probe(): Int = t.x.id\n", 2, 1,
+                    "T<*, *>");
+    // 6. 嵌套复合类型（List<A> -> List<B>、A? -> B?、函数 (A) -> A -> (B) -> B）
+    expectRejectHot("Y02 nested List<A>->List<B> via wrap", "namespace zz\nfun <Z> wrap(z: Z): List<Z> = listOf(z)\nclass T<A, B>(val a: A, val b: B) { val xs = wrap(a) }\nval t = T<Int, Int>(1, 2)\npublic fun probe(): Int = t.xs[0]\n",
+                    "namespace zz\nfun <Z> wrap(z: Z): List<Z> = listOf(z)\nclass T<A, B>(val a: A, val b: B) { val xs = wrap(b) }\nval t = T<Int, Int>(1, 2)\npublic fun probe(): Int = t.xs[0]\n", 2, 1, "T<Int, Int>");
+    expectRejectHot("Y02 nullable A?->B? via when",
+                    "namespace zz\nclass T<A, B>(val a: A, val b: B, val flag: Boolean) { val x = when (flag) { true -> a; else -> null } }\nval t = T<Int, Int>(1, 2, true)\npublic fun probe(): Int = t.x ?: 0\n",
+                    "namespace zz\nclass T<A, B>(val a: A, val b: B, val flag: Boolean) { val x = when (flag) { true -> b; else -> null } }\nval t = T<Int, Int>(1, 2, true)\npublic fun probe(): Int = t.x ?: 0\n", 2, 1, "T<Int, Int>");
+    expectRejectHot("Y02 func (A)->A -> (B)->B via mkFn", "namespace zz\nfun <Z> mkFn(z: Z): (Z) -> Z = { it }\nclass T<A, B>(val a: A, val b: B) { val f = mkFn(a) }\nval t = T<Int, Int>(1, 2)\npublic fun probe(): Int = t.f(9)\n",
+                    "namespace zz\nfun <Z> mkFn(z: Z): (Z) -> Z = { it }\nclass T<A, B>(val a: A, val b: B) { val f = mkFn(b) }\nval t = T<Int, Int>(1, 2)\npublic fun probe(): Int = t.f(9)\n", 9, 9, "T<Int, Int>");
+    // 7. 实际引用实参不同 T<String, Item> 在 VM / AOT 文件与字节上的同空间失败重装（须拒于 T<*, *> 而非仅靠 rep-inst:）
+    {
+        const std::string reloadV1 = "namespace zz\nclass Item(val id: Int)\n" + identDecl +
+                                     "class T<A: AnyRef, B: AnyRef>(val a: A, val b: B) { val x = ident(a) }\n"
+                                     "class Carrier(val t: T<String, Item>)\n"
+                                     "@Native(\"zz.save\")\nfun save(o: AnyRef)\n"
+                                     "@Native(\"zz.tick\")\nfun tick(): Int\n"
+                                     "val saved = save(Carrier(T<String, Item>(\"abc\", Item(1))))\n"
+                                     "val failInit: Unit = panic(\"boom\")\n"
+                                     "public fun readItem(o: AnyRef): AnyRef = (o as Carrier).t.x\n"
+                                     "public fun isItemVal(o: AnyRef): Boolean = o is Item\n";
+        const std::string reloadV2 = "namespace zz\nclass Item(val id: Int)\n" + identDecl +
+                                     "class T<A: AnyRef, B: AnyRef>(val a: A, val b: B) { val x = ident(b) }\n"
+                                     "class Carrier(val t: T<String, Item>)\n"
+                                     "@Native(\"zz.save\")\nfun save(o: AnyRef)\n"
+                                     "@Native(\"zz.tick\")\nfun tick(): Int\n"
+                                     "val started = tick()\n"
+                                     "public fun readItem(o: AnyRef): AnyRef = (o as Carrier).t.x\n"
+                                     "public fun isItemVal(o: AnyRef): Boolean = o is Item\n";
+        b7::BuiltModule b1 = b7::buildModuleFiles("b7r_y02_v1", "zz", reloadV1);
+        b7::BuiltModule b2 = b7::buildModuleFiles("b7r_y02_v2", "zz", reloadV2);
+        for (int mode = 0; mode < 3; ++mode) {
+            YkSpace* sp = (mode == 0) ? b7::newVmSpace() : b7::newAotSpace();
+            g_saved.clear();
+            g_ticks = 0;
+            B7_REQUIRE(yk_space_bind_native(sp, "zz.save", nativeSave, &saveSig) == YK_OK);
+            B7_REQUIRE(yk_space_bind_native(sp, "zz.tick", nativeTick, &tickSig) == YK_OK);
+            auto loadArtifact = [&](const b7::BuiltModule& b) {
+                if (mode == 0) {
+                    return loadBytes(sp, b7::readBytes(b.ykb));
+                }
+                if (mode == 1) {
+                    return yk_space_load_module_file(sp, b.ykn.string().c_str(), nullptr, 0u);
+                }
+                return loadBytes(sp, b7::readBytes(b.ykn));
+            };
+            B7_EXPECT(loadArtifact(b1) == YK_ERR_PANIC, "Y02 reload v1 panic mode=" + std::to_string(mode));
+            releaseAll(sp);
+            B7_REQUIRE(yk_gc_collect(sp) == YK_OK);
+            g_ticks = 0;
+            YkStatus st = loadArtifact(b2);
+            std::string err = b7::lastError(sp);
+            B7_EXPECT(st == YK_ERR_BAD_MODULE && g_ticks == 0, "Y02 reload v2 rejected before init mode=" + std::to_string(mode) + ": " + err);
+            B7_EXPECT(err.find("T$AnyRef_AnyRef") != std::string::npos || err.find("T<*, *>") != std::string::npos, "Y02 reload v2 rejects on T<*, *> mode=" + std::to_string(mode) + ": " + err);
+            B7_EXPECT(err.find("rep-inst:") == std::string::npos, "Y02 reload v2 does not rely only on rep-inst mode=" + std::to_string(mode) + ": " + err);
+            (void)readSig;
+            (void)testSig;
+            B7_REQUIRE(yk_space_destroy(sp) == YK_OK);
+        }
+        // 同时验证 T<Int, Int> 失败重装（全特化同样按 #param:0 vs #param:1 拒绝）
+        const std::string intReloadV1 = "namespace zz\n" + identDecl +
+                                        "class T<A, B>(val a: A, val b: B) { val x = ident(a) }\n"
+                                        "@Native(\"zz.tick\")\nfun tick(): Int\n"
+                                        "val t = T<Int, Int>(1, 2)\n"
+                                        "val boom: Unit = panic(\"boom\")\n"
+                                        "public fun probe(): Int = t.x\n";
+        const std::string intReloadV2 = "namespace zz\n" + identDecl +
+                                        "class T<A, B>(val a: A, val b: B) { val x = ident(b) }\n"
+                                        "@Native(\"zz.tick\")\nfun tick(): Int\n"
+                                        "val t2 = T<Int, Int>(1, 2)\n"
+                                        "val started = tick()\n"
+                                        "public fun probe(): Int = t2.x\n";
+        b7::BuiltModule ib1 = b7::buildModuleFiles("b7r_y02_iv1", "zz", intReloadV1);
+        b7::BuiltModule ib2 = b7::buildModuleFiles("b7r_y02_iv2", "zz", intReloadV2);
+        for (int mode = 0; mode < 2; ++mode) {
+            YkSpace* sp = (mode == 0) ? b7::newVmSpace() : b7::newAotSpace();
+            g_ticks = 0;
+            B7_REQUIRE(yk_space_bind_native(sp, "zz.tick", nativeTick, &tickSig) == YK_OK);
+            YkStatus st1 = (mode == 0) ? loadBytes(sp, b7::readBytes(ib1.ykb)) : yk_space_load_module_file(sp, ib1.ykn.string().c_str(), nullptr, 0u);
+            B7_EXPECT(st1 == YK_ERR_PANIC, "Y02 int reload v1 panic");
+            B7_REQUIRE(yk_gc_collect(sp) == YK_OK);
+            g_ticks = 0;
+            YkStatus st2 = (mode == 0) ? loadBytes(sp, b7::readBytes(ib2.ykb)) : yk_space_load_module_file(sp, ib2.ykn.string().c_str(), nullptr, 0u);
+            std::string err = b7::lastError(sp);
+            B7_EXPECT(st2 == YK_ERR_BAD_MODULE && g_ticks == 0 && (err.find("T$Int_Int") != std::string::npos || err.find("T<Int, Int>") != std::string::npos), "Y02 int reload v2 rejected mode=" + std::to_string(mode) + ": " + err);
+            B7_REQUIRE(yk_space_destroy(sp) == YK_OK);
+        }
+    }
+    // 8. 正例：显式与推断等价、when 与 if 等价及保持来源改体
+    expectAllowHot(
+        "Y02 inferred==explicit & body edit",
+        "namespace zz\n" + identDecl +
+            "class T<A, B>(val a: A, val b: B, val flag: Boolean) { val x = ident(a)\n val y = when (flag) { true -> b; else -> b }\n fun tag(): Int = 1 }\nval t = T<Int, Int>(10, 20, true)\npublic fun probe(): Int = t.x + t.y + t.tag()\n",
+        "namespace zz\n" + identDecl +
+            "class T<A, B>(val a: A, val b: B, val flag: Boolean) { val x: A = ident<A>(a)\n val y: B = if (flag) b else b\n fun tag(): Int = 5 }\nval t = T<Int, Int>(10, 20, true)\npublic fun probe(): Int = t.x + t.y + t.tag()\n",
+        31, 35);
+}
+
 } // namespace
 
 int runBatch7rRepTests() {
@@ -830,6 +1489,10 @@ int runBatch7rRepTests() {
     runLogicalReloadU01();
     runLogicalHotSwapAndDevU01();
     runV01GenericDeclEvidence();
+    runW01SpecializedFixedRefArgs();
+    runX01OverloadInferredFieldMatrix();
+    runX03SpecializedParamOriginMatrix();
+    runY02InferredFieldOriginMatrix();
     int n = b7::failures() - before;
     std::cerr << "[batch7r] representation failures: " << n << "\n";
     return n;

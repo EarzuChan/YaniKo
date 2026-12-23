@@ -1510,6 +1510,7 @@ std::vector<uint8_t> emitBytecode(const LirModule& mod, DiagnosticEngine& diag) 
             meta = mod.typeMigrationMetas[ti];
         }
         writeU8(out, meta.migKind);
+        writeU8(out, meta.migFlags);
         writeString(out, meta.primaryKey);
         writeString(out, meta.fallbackKey);
         writeU64(out, meta.layoutHash);
@@ -1536,6 +1537,9 @@ std::vector<uint8_t> emitBytecode(const LirModule& mod, DiagnosticEngine& diag) 
         if (g.isPrivate) {
             gflags |= YK_YKB_GFLAG_IS_PRIVATE;
         }
+        if (g.migUnproven) {
+            gflags |= YK_YKB_GFLAG_UNPROVEN_CONTRACT;
+        }
         writeU8(out, gflags);
         writeString(out, g.migPrimaryKey);
         writeString(out, g.migFallbackKey);
@@ -1558,6 +1562,12 @@ std::vector<uint8_t> emitBytecode(const LirModule& mod, DiagnosticEngine& diag) 
         }
         if (fn.isPrelude) {
             fflags |= YK_YKB_FFLAG_IS_PRELUDE;
+        }
+        if (fn.migAmbigCapture) {
+            fflags |= YK_YKB_FFLAG_AMBIG_CAPTURE;
+        }
+        if (fn.migUnproven) {
+            fflags |= YK_YKB_FFLAG_UNPROVEN_CONTRACT;
         }
         writeU8(out, fflags);
         writeString(out, fn.migPrimaryKey);

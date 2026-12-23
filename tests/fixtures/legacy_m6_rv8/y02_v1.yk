@@ -1,0 +1,7 @@
+namespace zz
+class Item(val id: Int)
+fun <Z> ident(z:Z):Z=z
+class T<A,B>(val a:A,val b:B,val flag:Boolean) { val x=ident(a) }
+val t=T<Int,Int>(1,2,true)
+public fun probe():Int=t.x
+

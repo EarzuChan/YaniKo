@@ -3,6 +3,7 @@
 #include "common/diagnostic.hpp"
 #include "common/types.hpp"
 #include "frontend/ast.hpp"
+#include "frontend/sym_type.hpp"
 
 #include <cstdint>
 #include <memory>
@@ -147,9 +148,17 @@ struct HirCaptureIdentity {
     uint8_t sourceKind = 0; // 0=local, 1=param, 2=this
     uint8_t isBoxed = 0; // 0=val, 1=varbox
     uint32_t shadowRank = 0;
+    // 同作用域屏障内共享 (varName, shadowRank, scopePath) 的声明总数，>1 表示仅凭结构路径无法唯一对应
+    uint32_t scopeDeclCount = 1u;
     std::string varName;
+    std::string scopePath;
     TypeId semanticType = INVALID_TYPE_ID;
     TypeId storageType = INVALID_TYPE_ID;
+    // 正式类型检查期间直接保留的逻辑类型键，保留 #tp:O<i> / #tp:F<i> 来源
+    std::string logicalSemanticTypeKey;
+    std::string logicalStorageTypeKey;
+    // 仅用于前端结束作用域前按声明总表回填 scopeDeclCount，不进入产物或指纹
+    std::string transientDeclCountKey;
 };
 
 // 调用点保留规范化前的实参和已解析参数类型，实例编号仍指向共享实现。
@@ -260,6 +269,8 @@ struct HirExpr {
 
     Kind kind = Kind::IntLit;
     TypeId type = INVALID_TYPE_ID;
+    // 仅在前端类型检查期间使用的声明级逻辑类型，保留形参来源与实例依赖标记
+    SymTypeId symType = INVALID_SYM_TYPE_ID;
     SourceLoc loc;
 
     // 字面量负载
@@ -517,6 +528,10 @@ struct HirFunction {
     TypeId ownerStructType = INVALID_TYPE_ID;
     std::vector<HirCapture> captures;
     std::vector<HirCaptureIdentity> captureIdentities;
+    // 共享泛型函数/方法/闭包的逻辑签名键（不含隐藏见证参数；closure 跳过 __env）
+    std::vector<std::string> logicalParamKeys;
+    std::string logicalReturnKey;
+    std::string logicalClosureTypeSigKey;
     std::vector<HirAnnotation> annotations;
     std::unique_ptr<HirExpr> body;
     uint32_t localCount = 0;
@@ -625,9 +640,13 @@ struct HirModule {
         std::vector<std::string> ifaceSlotRetKeys;
         // 拆分实例存在依赖具体擦除实参的推断字段时置位，须同时登记实例级 rep-inst: 表示契约
         bool needsInstanceRepKey = false;
+        // 存在未知或缺失逻辑证据时置位，合法源码仍可冷装载，但热替换与同空间重装须保守拒绝
+        bool hasUnprovenEvidence = false;
         bool complete = true;
     };
     std::unordered_map<TypeId, GenericDeclLogicalKeys> genericDeclLogicalKeys;
+    // 拆分泛型实例及视图的逐字段逻辑类型（供每个实例生成独立的 rep-inst: 表示契约）
+    std::unordered_map<TypeId, std::vector<TypeId>> genericInstLogicalFields;
     std::unordered_map<TypeId, std::vector<HirCaptureIdentity>> typeCaptureIdentities;
     std::unordered_map<TypeId, bool> typeIsPrivate;
 };

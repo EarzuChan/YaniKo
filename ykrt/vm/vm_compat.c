@@ -25,6 +25,19 @@ static void set_reason(char* reason, size_t cap, const char* what, const char* n
     }
 }
 
+/* 含未证/未知/实例依赖占位的键禁止互相证明相等（B8-14） */
+static int key_is_unproven(const char* s) {
+    return s != NULL && (strstr(s, "#inst-dep") != NULL || strstr(s, "#unknown") != NULL || strstr(s, "#invalid") != NULL);
+}
+
+static int type_is_unproven(const YkVmTypeEntry* te) {
+    return (te->mig_flags & YK_YKB_TFLAG_UNPROVEN_CONTRACT) != 0u || key_is_unproven(te->mig_primary_key) || key_is_unproven(te->mig_fallback_key);
+}
+
+static int func_is_unproven(const YkVmFunction* fn) {
+    return (fn->mig_flags & YK_YKB_FFLAG_UNPROVEN_CONTRACT) != 0u || key_is_unproven(fn->mig_primary_key) || key_is_unproven(fn->mig_fallback_key) || key_is_unproven(fn->closure_type_sig);
+}
+
 static int layout_compatible(const YkVmTypeEntry* old_te, const YkVmTypeEntry* new_te) {
     const YkTypeDesc* o = &old_te->desc;
     const YkTypeDesc* n = &new_te->desc;
@@ -306,9 +319,10 @@ void ykvm_compat_free_plan(YkVmCompatPlan* plan) {
     memset(plan, 0, sizeof(*plan));
 }
 
-/* 语义桶配对（匿名 Lambda、局部函数、匿名对象、局部类型）：1 对 1 允许改体，同桶多条目要求数量与外层体指纹及有序自身指纹完全一致 */
-static YkVmCompatStatus match_bucket_indices(const uint32_t* old_idxs, uint32_t old_len, const uint32_t* new_idxs, uint32_t new_len, const uint64_t* old_self, const uint64_t* old_outer, const uint64_t* new_self, const uint64_t* new_outer,
-                                             uint32_t* partner, uint8_t* old_matched, uint8_t* new_matched, const char* what, const char* name, const char* mod_name, char* reason, size_t reason_cap) {
+/* 语义桶配对（匿名 Lambda、局部函数、匿名对象、局部类型）：仅当唯一且未标记歧义捕获时允许改体；歧义或多条目要求数量与外层及自身指纹一致 */
+static YkVmCompatStatus match_bucket_indices(const uint32_t* old_idxs, uint32_t old_len, const uint32_t* new_idxs, uint32_t new_len, const uint64_t* old_self, const uint64_t* old_outer, const uint8_t* old_ambig, const uint64_t* new_self,
+                                             const uint64_t* new_outer, const uint8_t* new_ambig, uint32_t* partner, uint8_t* old_matched, uint8_t* new_matched, const char* what, const char* name, const char* mod_name, char* reason,
+                                             size_t reason_cap) {
     if (new_len == 0u) {
         if (reason != NULL && reason_cap > 0u) {
             snprintf(reason, reason_cap, "cannot match or deleted %s '%s' in module '%s'", what, name, mod_name != NULL ? mod_name : "<module>");
@@ -324,6 +338,14 @@ static YkVmCompatStatus match_bucket_indices(const uint32_t* old_idxs, uint32_t 
         }
         uint32_t oi = old_idxs[0];
         uint32_t ni = new_idxs[0];
+        if ((old_ambig != NULL && old_ambig[oi] != 0u) || (new_ambig != NULL && new_ambig[ni] != 0u)) {
+            if (old_outer[oi] == 0ULL || old_outer[oi] != new_outer[ni] || old_self[oi] == 0ULL || old_self[oi] != new_self[ni]) {
+                if (reason != NULL && reason_cap > 0u) {
+                    snprintf(reason, reason_cap, "ambiguous %s '%s' in module '%s': capture declaration cannot be uniquely matched across versions", what, name, mod_name != NULL ? mod_name : "<module>");
+                }
+                return YK_VM_COMPAT_INCOMPATIBLE;
+            }
+        }
         partner[oi] = ni;
         old_matched[oi] = 1u;
         new_matched[ni] = 1u;
@@ -364,18 +386,22 @@ static YkVmCompatStatus judge_bucketed_types(const YkVmModule* old_mod, const Yk
     uint64_t* old_outer = (uint64_t*)calloc(oc > 0u ? oc : 1u, sizeof(uint64_t));
     uint64_t* new_self = (uint64_t*)calloc(nc > 0u ? nc : 1u, sizeof(uint64_t));
     uint64_t* new_outer = (uint64_t*)calloc(nc > 0u ? nc : 1u, sizeof(uint64_t));
+    uint8_t* old_ambig = (uint8_t*)calloc(oc > 0u ? oc : 1u, 1u);
+    uint8_t* new_ambig = (uint8_t*)calloc(nc > 0u ? nc : 1u, 1u);
     YkVmCompatStatus st = YK_VM_COMPAT_OK;
-    if (old_idxs == NULL || new_idxs == NULL || old_self == NULL || old_outer == NULL || new_self == NULL || new_outer == NULL) {
+    if (old_idxs == NULL || new_idxs == NULL || old_self == NULL || old_outer == NULL || new_self == NULL || new_outer == NULL || old_ambig == NULL || new_ambig == NULL) {
         st = YK_VM_COMPAT_OOM;
         goto done;
     }
     for (uint32_t i = 0u; i < oc; ++i) {
         old_self[i] = old_mod->types[i].mig_self_body_hash;
         old_outer[i] = old_mod->types[i].mig_outer_body_hash;
+        old_ambig[i] = (old_mod->types[i].mig_flags & YK_YKB_TFLAG_AMBIG_CAPTURE) != 0u ? 1u : 0u;
     }
     for (uint32_t i = 0u; i < nc; ++i) {
         new_self[i] = new_mod->types[i].mig_self_body_hash;
         new_outer[i] = new_mod->types[i].mig_outer_body_hash;
+        new_ambig[i] = (new_mod->types[i].mig_flags & YK_YKB_TFLAG_AMBIG_CAPTURE) != 0u ? 1u : 0u;
     }
     const char* label = (target_kind == (uint8_t)YK_YKB_TMIG_ANON_OBJECT) ? "anonymous object expression" : "local type declaration";
     for (uint32_t oi = 0u; oi < oc && st == YK_VM_COMPAT_OK; ++oi) {
@@ -385,6 +411,11 @@ static YkVmCompatStatus judge_bucketed_types(const YkVmModule* old_mod, const Yk
         const char* pk = old_mod->types[oi].mig_primary_key;
         if (pk == NULL || pk[0] == '\0') {
             set_reason(reason, reason_cap, "missing identity metadata for", type_name_or(&old_mod->types[oi], "<type>"), new_mod->name);
+            st = YK_VM_COMPAT_INCOMPATIBLE;
+            break;
+        }
+        if (type_is_unproven(&old_mod->types[oi])) {
+            set_reason(reason, reason_cap, "unproven type or capture contract on", type_name_or(&old_mod->types[oi], "<type>"), new_mod->name);
             st = YK_VM_COMPAT_INCOMPATIBLE;
             break;
         }
@@ -424,7 +455,8 @@ static YkVmCompatStatus judge_bucketed_types(const YkVmModule* old_mod, const Yk
                 }
             }
         }
-        st = match_bucket_indices(old_idxs, olen, new_idxs, nlen, old_self, old_outer, new_self, new_outer, partner, old_matched, new_matched, label, type_name_or(&old_mod->types[oi], "<type>"), new_mod->name, reason, reason_cap);
+        st = match_bucket_indices(old_idxs, olen, new_idxs, nlen, old_self, old_outer, old_ambig, new_self, new_outer, new_ambig, partner, old_matched, new_matched, label, type_name_or(&old_mod->types[oi], "<type>"), new_mod->name, reason,
+                                  reason_cap);
     }
 done:
     free(old_idxs);
@@ -433,6 +465,8 @@ done:
     free(old_outer);
     free(new_self);
     free(new_outer);
+    free(old_ambig);
+    free(new_ambig);
     return st;
 }
 
@@ -461,6 +495,11 @@ static YkVmCompatStatus judge_types(const YkVmModule* old_mod, const YkVmModule*
         if (mk == (uint8_t)YK_YKB_TMIG_NOMINAL || mk == (uint8_t)YK_YKB_TMIG_LOCAL_NOMINAL) {
             if (nti != UINT32_MAX) {
                 const YkVmTypeEntry* nte = &new_mod->types[nti];
+                if (type_is_unproven(ote) || type_is_unproven(nte)) {
+                    set_reason(reason, reason_cap, "unproven type contract on", type_name_or(ote, "<type>"), new_mod->name);
+                    st = YK_VM_COMPAT_INCOMPATIBLE;
+                    break;
+                }
                 int allow_tid_shift = (mk == (uint8_t)YK_YKB_TMIG_LOCAL_NOMINAL || via_fb[oti] != 0u);
                 if (ote->desc.kind == YK_TYPE_INTERFACE) {
                     if (ote->mig_layout_hash != nte->mig_layout_hash || (!allow_tid_shift && ote->desc.type_id != nte->desc.type_id)) {
@@ -490,6 +529,11 @@ static YkVmCompatStatus judge_types(const YkVmModule* old_mod, const YkVmModule*
                 set_reason(reason, reason_cap, "cannot delete existing anonymous object expression", type_name_or(ote, "<object>"), new_mod->name);
                 st = YK_VM_COMPAT_INCOMPATIBLE;
             } else {
+                if (type_is_unproven(ote) || type_is_unproven(&new_mod->types[nti])) {
+                    set_reason(reason, reason_cap, "unproven type or capture contract on", type_name_or(ote, "<object>"), new_mod->name);
+                    st = YK_VM_COMPAT_INCOMPATIBLE;
+                    break;
+                }
                 const char* why = class_dispatch_incompatibility(old_mod, ote, new_mod, &new_mod->types[nti], 1);
                 if (why != NULL) {
                     set_reason(reason, reason_cap, why, type_name_or(ote, "<object>"), new_mod->name);
@@ -561,18 +605,22 @@ static YkVmCompatStatus judge_bucketed_funcs(const YkVmModule* old_mod, const Yk
     uint64_t* old_outer = (uint64_t*)calloc(oc > 0u ? oc : 1u, sizeof(uint64_t));
     uint64_t* new_self = (uint64_t*)calloc(nc > 0u ? nc : 1u, sizeof(uint64_t));
     uint64_t* new_outer = (uint64_t*)calloc(nc > 0u ? nc : 1u, sizeof(uint64_t));
+    uint8_t* old_ambig = (uint8_t*)calloc(oc > 0u ? oc : 1u, 1u);
+    uint8_t* new_ambig = (uint8_t*)calloc(nc > 0u ? nc : 1u, 1u);
     YkVmCompatStatus st = YK_VM_COMPAT_OK;
-    if (old_idxs == NULL || new_idxs == NULL || old_self == NULL || old_outer == NULL || new_self == NULL || new_outer == NULL) {
+    if (old_idxs == NULL || new_idxs == NULL || old_self == NULL || old_outer == NULL || new_self == NULL || new_outer == NULL || old_ambig == NULL || new_ambig == NULL) {
         st = YK_VM_COMPAT_OOM;
         goto done;
     }
     for (uint32_t i = 0u; i < oc; ++i) {
         old_self[i] = old_mod->funcs[i].mig_self_body_hash;
         old_outer[i] = old_mod->funcs[i].mig_outer_body_hash;
+        old_ambig[i] = (old_mod->funcs[i].mig_flags & YK_YKB_FFLAG_AMBIG_CAPTURE) != 0u ? 1u : 0u;
     }
     for (uint32_t i = 0u; i < nc; ++i) {
         new_self[i] = new_mod->funcs[i].mig_self_body_hash;
         new_outer[i] = new_mod->funcs[i].mig_outer_body_hash;
+        new_ambig[i] = (new_mod->funcs[i].mig_flags & YK_YKB_FFLAG_AMBIG_CAPTURE) != 0u ? 1u : 0u;
     }
     const char* label = (target_kind == (uint8_t)YK_YKB_FN_LAMBDA) ? "anonymous lambda" : (target_kind == (uint8_t)YK_YKB_FN_LOCAL ? "local function" : "function reference adapter");
     for (uint32_t oi = 0u; oi < oc && st == YK_VM_COMPAT_OK; ++oi) {
@@ -582,6 +630,11 @@ static YkVmCompatStatus judge_bucketed_funcs(const YkVmModule* old_mod, const Yk
         const char* pk = old_mod->funcs[oi].mig_primary_key;
         if (pk == NULL || pk[0] == '\0') {
             set_reason(reason, reason_cap, "missing identity metadata for", func_name_or(&old_mod->funcs[oi]), new_mod->name);
+            st = YK_VM_COMPAT_INCOMPATIBLE;
+            break;
+        }
+        if (func_is_unproven(&old_mod->funcs[oi])) {
+            set_reason(reason, reason_cap, "unproven signature or capture contract on", func_name_or(&old_mod->funcs[oi]), new_mod->name);
             st = YK_VM_COMPAT_INCOMPATIBLE;
             break;
         }
@@ -620,12 +673,18 @@ static YkVmCompatStatus judge_bucketed_funcs(const YkVmModule* old_mod, const Yk
                 }
             }
         }
-        st = match_bucket_indices(old_idxs, olen, new_idxs, nlen, old_self, old_outer, new_self, new_outer, partner, old_matched, new_matched, label, func_name_or(&old_mod->funcs[oi]), new_mod->name, reason, reason_cap);
+        st = match_bucket_indices(old_idxs, olen, new_idxs, nlen, old_self, old_outer, old_ambig, new_self, new_outer, new_ambig, partner, old_matched, new_matched, label, func_name_or(&old_mod->funcs[oi]), new_mod->name, reason,
+                                  reason_cap);
         for (uint32_t k = 0u; k < olen && st == YK_VM_COMPAT_OK; ++k) {
             uint32_t ofi = old_idxs[k];
             uint32_t nfi = partner[ofi];
             const YkVmFunction* ofn = &old_mod->funcs[ofi];
             const YkVmFunction* nfn = &new_mod->funcs[nfi];
+            if (func_is_unproven(ofn) || func_is_unproven(nfn)) {
+                set_reason(reason, reason_cap, "unproven signature or capture contract on", func_name_or(ofn), new_mod->name);
+                st = YK_VM_COMPAT_INCOMPATIBLE;
+                break;
+            }
             if (ofn->param_count != nfn->param_count || ofn->first_param_mut_ref != nfn->first_param_mut_ref || ofn->mig_call_sig_hash != nfn->mig_call_sig_hash) {
                 set_reason(reason, reason_cap, "incompatible signature or capture contract change on", func_name_or(ofn), new_mod->name);
                 st = YK_VM_COMPAT_INCOMPATIBLE;
@@ -636,7 +695,7 @@ static YkVmCompatStatus judge_bucketed_funcs(const YkVmModule* old_mod, const Yk
                 if (env_match && ofn->mig_closure_env_type_idx != UINT32_MAX) {
                     env_match = layout_compatible(&old_mod->types[ofn->mig_closure_env_type_idx], &new_mod->types[nfn->mig_closure_env_type_idx]);
                 }
-                int sig_match = (ofn->closure_type_sig != NULL && nfn->closure_type_sig != NULL && strcmp(ofn->closure_type_sig, nfn->closure_type_sig) == 0);
+                int sig_match = (ofn->closure_type_sig != NULL && ofn->closure_type_sig[0] != '\0' && nfn->closure_type_sig != NULL && nfn->closure_type_sig[0] != '\0' && strcmp(ofn->closure_type_sig, nfn->closure_type_sig) == 0);
                 if (!env_match || !sig_match) {
                     set_reason(reason, reason_cap, "incompatible closure signature or capture layout change on", func_name_or(ofn), new_mod->name);
                     st = YK_VM_COMPAT_INCOMPATIBLE;
@@ -657,6 +716,8 @@ done:
     free(old_outer);
     free(new_self);
     free(new_outer);
+    free(old_ambig);
+    free(new_ambig);
     return st;
 }
 
@@ -695,7 +756,8 @@ static YkVmCompatStatus judge_funcs(const YkVmModule* old_mod, const YkVmModule*
             if ((int32_t)nfi == new_mod->init_func_index || new_matched[nfi] != 0u || nfn->mig_closure_kind != (uint8_t)YK_YKB_FN_NORMAL || nfn->mig_owner_type_idx != new_owner) {
                 continue;
             }
-            if ((pk != NULL && nfn->mig_primary_key != NULL && strcmp(pk, nfn->mig_primary_key) == 0) || (fk != NULL && strcmp(fk, eff_fb_key(nfn->mig_primary_key, nfn->mig_fallback_key)) == 0)) {
+            if ((pk != NULL && pk[0] != '\0' && nfn->mig_primary_key != NULL && nfn->mig_primary_key[0] != '\0' && strcmp(pk, nfn->mig_primary_key) == 0) ||
+                (fk != NULL && fk[0] != '\0' && eff_fb_key(nfn->mig_primary_key, nfn->mig_fallback_key)[0] != '\0' && strcmp(fk, eff_fb_key(nfn->mig_primary_key, nfn->mig_fallback_key)) == 0)) {
                 found = nfi;
                 break;
             }
@@ -709,7 +771,10 @@ static YkVmCompatStatus judge_funcs(const YkVmModule* old_mod, const YkVmModule*
         old_matched[ofi] = 1u;
         new_matched[found] = 1u;
         const YkVmFunction* nfn = &new_mod->funcs[found];
-        if (ofn->param_count != nfn->param_count || ofn->first_param_mut_ref != nfn->first_param_mut_ref || ofn->mig_call_sig_hash != nfn->mig_call_sig_hash) {
+        if (func_is_unproven(ofn) || func_is_unproven(nfn)) {
+            set_reason(reason, reason_cap, "unproven signature or witness contract on", func_name_or(ofn), new_mod->name);
+            st = YK_VM_COMPAT_INCOMPATIBLE;
+        } else if (ofn->param_count != nfn->param_count || ofn->first_param_mut_ref != nfn->first_param_mut_ref || ofn->mig_call_sig_hash != nfn->mig_call_sig_hash) {
             set_reason(reason, reason_cap, "incompatible signature or witness contract change on", func_name_or(ofn), new_mod->name);
             st = YK_VM_COMPAT_INCOMPATIBLE;
         }
@@ -781,7 +846,10 @@ static YkVmCompatStatus judge_funcs(const YkVmModule* old_mod, const YkVmModule*
         }
         const YkVmFunction* ofn = &old_mod->funcs[ofi];
         const YkVmFunction* nfn = &new_mod->funcs[partner[ofi]];
-        if (ofn->param_count != nfn->param_count || ofn->first_param_mut_ref != nfn->first_param_mut_ref || ofn->mig_call_sig_hash != nfn->mig_call_sig_hash) {
+        if (func_is_unproven(ofn) || func_is_unproven(nfn)) {
+            set_reason(reason, reason_cap, "unproven signature or witness contract on", func_name_or(ofn), new_mod->name);
+            st = YK_VM_COMPAT_INCOMPATIBLE;
+        } else if (ofn->param_count != nfn->param_count || ofn->first_param_mut_ref != nfn->first_param_mut_ref || ofn->mig_call_sig_hash != nfn->mig_call_sig_hash) {
             set_reason(reason, reason_cap, "incompatible signature or witness contract change on", func_name_or(ofn), new_mod->name);
             st = YK_VM_COMPAT_INCOMPATIBLE;
         }
@@ -828,6 +896,12 @@ static YkVmCompatStatus judge_globals(const YkVmModule* old_mod, const YkVmModul
             break;
         }
         const YkVmGlobalDesc* ng = &new_mod->global_descs[ngi];
+        if ((og->mig_flags & YK_YKB_GFLAG_UNPROVEN_CONTRACT) != 0u || (ng->mig_flags & YK_YKB_GFLAG_UNPROVEN_CONTRACT) != 0u || og->mig_type_key == NULL || og->mig_type_key[0] == '\0' || ng->mig_type_key == NULL ||
+            ng->mig_type_key[0] == '\0' || key_is_unproven(og->mig_type_key) || key_is_unproven(ng->mig_type_key)) {
+            set_reason(reason, reason_cap, "unproven type contract on existing top-level variable", ng->name != NULL ? ng->name : "<global>", new_mod->name);
+            st = YK_VM_COMPAT_INCOMPATIBLE;
+            break;
+        }
         const YkTypeDesc* otd = &old_mod->types[old_mod->global_type_indices[ogi]].desc;
         const YkTypeDesc* ntd = &new_mod->types[new_mod->global_type_indices[ngi]].desc;
         int kind_ok = (og->is_native_val == ng->is_native_val) && ((og->mig_flags & (YK_YKB_GFLAG_IS_VAL | YK_YKB_GFLAG_IS_LATEINIT)) == (ng->mig_flags & (YK_YKB_GFLAG_IS_VAL | YK_YKB_GFLAG_IS_LATEINIT)));

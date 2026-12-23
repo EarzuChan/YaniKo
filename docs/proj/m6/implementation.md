@@ -704,3 +704,152 @@ flowchart LR
 
   - 可重复性能差异分析：`warm-contract` 增长来自 `buildGenericDeclLogicalKeys` 为每个泛型声明在隔离 `DeclKeyTrialCtx` 中实例化占位视图并运行属性推断，是修复 V01 引入的确定性编译期开销（后续可通过按声明缓存并跳过无推断字段的 `std` 模板收敛，本轮不作投机性重构）。VM `alloc` 稳定较检查点增加约 `1.27 ms`，但本轮未改动 `ykrt/core/`，需在后续专门性能专项中排查。
 - **未验证与遗留说明**：ARM64 真机未实跑；受宿主机可用虚拟内存（~1.75–1.9 GB）限制，`xmake build -r -j 4`、首轮 `yk_tests` 与单进程 `host_tests_asan` 曾触发 OOM/1455，已通过降低并发或分进程重跑完成全覆盖；`tests/fixtures/legacy_m6_b8/*.ykb` 被 `.gitignore` 忽略，提交时需 `git add -f`。停在当前工作树等待独立复审，未关闭 M6、未封存 `batch8`、未开启 M7 或 M6ex、未提交 Git。
+
+### 第九轮整改：W01～W04 泛型契约与捕获来源重构、W05 复核、ABI 25 / `.ykb 6.0` 与终验
+
+以 `c314445`（六审检查点，含 W05 局部修复）为基线，只处理 W01～W04 与 W05 指纹完整性复核、产物升版、回归与 N3 性能复核；不开启 M6ex（R10、S09、`.yklib` 格式 `2`），不改动 `docs/proj/m6/reviews.md`、`docs/adr/` 与 `docs/LANG.md`，保留既有冻结样本目录与历史探针，停在未提交工作树等待独立复审。
+
+- **W01 / W04 泛型声明级、实例级与使用位置表示契约（任务 A1 / A3）**：
+  - 根因：① `buildGenericDeclLogicalKeys` 在无擦除形参的全特化分支对整个字段递归应用 `maskInnerErased = true`，抹除了声明内固定写出的具体引用泛型实参（如 `Split<T>(val v: T, val xs: List<String>)` 在 `Split<Int>` 下丢失 `String`）；② 缓存键按擦除参数共享，并写入与首个具体实例比较后得到的 `ownIdentity` / `substParams` / `#inst-dep` 结果，导致 `Split<Item>` 与 `Split<String>` 调换实例化顺序后在新空间即产生虚假 `Split$String` 表示冲突。
+  - 修复：`ykc/frontend/typechecker_modules.cpp` 重写 `buildGenericDeclLogicalKeys`：删除 `maskInnerErased = true` 与依赖首例的 `ownIdentity` / `substParams` 缓存回写；无擦除形参且无嵌套擦除时直接保留未掩码的完整类型；存在擦除或嵌套擦除形参时通过隔离 `DeclKeyTrialCtx`（`$decl_tp_<i>` 占位、`#param:<i>` / `#arg:<i>:<path>`）纯由声明本身判定 `#inst-dep:<name>` 与 `needsInstanceRepKey`（在 `commonBranchType`、`matchOverload`、`matchInterfaceMethodOverload`、`checkCallExpr` 与 `tryResolveGeneric*` 上接入 `noteTrialOverloadSensitivity`，且 `checkTypeParamConstraints` 对占位参数豁免拒绝），在无未标注体字段时跳过 `inferOneTypeUntypedProperties`；`computeTypeLayoutHashImpl` 与 `lowering.cpp` 的 `computeMigLayoutHashImpl` 增加 `includeLogicalKey` 与 `layoutPhysMemo` 防止递归回查污染；`TypeChecker` 将已用泛型实例登记到 `m_usedGenericInstTypes` 并填充 `HirModule::genericInstLogicalFields`，`lowering.cpp` 据此为 `canon` 与 `viewTid` 各实例输出独立 `rep-inst:`（沿用 `.ykb` / `.ykn` 既有 `inst_rep_*` 载体）。
+- **W02 共享泛型函数/方法/闭包逻辑签名与捕获来源（任务 A2）**：
+  - 根因：`migCallSigHash` / `migVSlotSigHash` 与 `formatCaptureIds` 消费已共享的物理类型（`AnyRef`），丢失共享泛型声明中的类型参数来源（`#tp:O<i>` / `#tp:F<i>`），致使 `val x = a` → `val x = b`、`c.v = y` → `c.v = x` 与返回类型 `A` → `B` 均被静默放行。
+  - 修复：`HirCaptureIdentity` 增补 `logicalSemanticTypeKey` / `logicalStorageTypeKey`，`HirFunction` 增补 `logicalParamKeys` / `logicalReturnKey` / `logicalClosureTypeSigKey`，`hir_inliner.cpp` 同步克隆；在 `hir_pipeline.cpp` 的 `checkLogicalInput` 中、`prepareTemplates` 之后且在 `materializeTypeWitnesses` / `hir_layers` / `inlineHirModule` 之前调用 `populateSharedGenericLogicalContracts(mod)`（计时归入 `HirTimings::contractMs`），并以 `genericArgIsShared`（而非 `genericIdentityErased`，避免对已特化的 `Split$String.kind()` 误配占位符）匹配共享函数/方法/构造器/访问器/data 成员/`$VarBox`/`$Sam` 与闭包，保留插件 `$context` 槽同步（`hir_layers.cpp`）及 `m_declKeyTrial` 内 `AnyEquals`/`AnyHashCode`/`AnyToString` ↔ `Equals`/`HashCode`/`ToString`、`Call(_allocRefArray)` ↔ `RawArrayAlloc` 与 `matchesExpSig` 逆变占位参数等价规则；`lowering.cpp` 的 `buildHirFuncKeys`、`LocalFunc`、`ClosureCreate`、`migCallSigHash`、`migVSlotSigHash` 与 `formatCaptureIds` 统一消费这些逻辑键。
+- **W03 捕获词法作用域、绑定方法引用来源与 W05 体指纹复核（任务 B）**：
+  - 根因：`LocalBinding` / `CaptureOrigin` / `EnclosingThisCtx` 缺乏词法作用域路径，`shadowRank` 无法区分兄弟分支同名变量（`if`/`else`/`when`）；绑定方法引用（`a::get` → `b::get`）使用独立 `frefAlpha` 重新归一化，接收者总编为相同序号。
+  - 修复：`FuncCheckState` 新增 `lexicalPathStack`、`lexicalCounters` 与 `ScopedLexicalTag`，覆盖局部函数、`while`/`do-while`/`for`/`defer`、普通块、`when` 分支与 `else`、Lambda、局部类型与 `if`/`else` 分支；`makeHirCaptureIdentity` 统一生成带 `scopePath` 的捕获身份，`collectExprCaptureOrigins` 追踪 Lambda 环境、局部类型捕获字段、`VarBox`、`LocalFunc` 捕获参数与 `ThisRef`，并覆盖全部 5 处 `fref` 创建点；`lowering.cpp` 的 `formatCaptureIds` 输出 `@scopePath` 与逻辑类型键，删除独立 `frefAlpha` 并以 `maskFreeRefs` + `boundLocals` + `formatCaptureIds` 生成 `capSuffix`/`frefCapH`。W05 复核保留既有枚举 `is`/`when`/`TypeWitnessConst` 修复，并在 `hashNormalizedExprImpl` 补齐 `CallbackAlloc`、`ObjGuard`、`LateinitCheck`、`GetSingleton`、`EnumFieldAccess`、`SafeCall`/`SafeMemberAccess`、`Return`、alpha `Break`/`Continue` `loopId`、`When`、`ArrayInitLambda`、`TypeWitnessDeriveNullable`、`LocalFuncCall`、`DataCopyCall`、`HirLValueStep`（含虚槽与函数标识）以及 `HirStmt::For`/`Assign`/`IncDec`。
+- **基线失败证据（未改实现 `c314445`）**：
+  - `build/rv6-work/baseline-rep.log`：`[batch7r] representation failures: 46`（W01 全模式失败重装均返回 `st=0` 且 `fresh` 读错）。
+  - `build/rv6-work/baseline-hotswap-b.log`：`[hotswap-b] matrix failures: 135`（W02 `write`/`write2`/`generic`/`method`/`same` 均错误放行；W03 `sibling2`/`sibling`/`when`/`bound` 均错误放行；W04 `Item before String` 与跨模块均报错 `Split$String` 表示冲突）。
+  - 历史六审独立探针 `build/independent6/` 记录：`value-final.exe all` 为 `logical vm/aot reload=0 read=0 isItem=0 isString=1`；`matrix-final.exe all` 中 `write`/`write2`/`method`/`generic`/`sibling2`/`bound`/`same` 均错误成功、`split` 新空间报 `Split$String` 冲突。
+- **冻结旧产物与 ABI / 格式迁移（B8-11）**：
+  - 改动生成端前由 `c314445` 真实编译冻结 `tests/fixtures/legacy_m6_rv6/`（`w01_v1/v2` 与 `w02_v1/v2` 的源码、`.ykb 5.0` 与 ABI 24 `.ykn` 共 12 文件及 `README.md`，记录 SHA-256 与重建命令；注意 `*.ykb` 被 `.gitignore` 忽略）。既有 `legacy_m6_v1/`、`legacy_m6_b7/`、`legacy_m6_b7r/`、`legacy_m6_b8/` 均未改动。
+  - 将 `YK_RUNTIME_ABI_VERSION` 由 `24` 升至 `25`、`YK_BYTECODE_MAJOR_VERSION` 由 `5` 升至 `6`（Compiler ABI `1`、Dev ABI `1`、Plugin ABI `7` 与 `.yklib` 外层格式 `1` 保持不变），同步更新 `ykb_format.h`、`ykb_loader.c`、`vm_hotswap.c`（诊断更新为 `lacks 6.0 hot-replace migration metadata`）、`tests/c_header_check.c`、`tests/unit/test_m6.cpp` 与 `tests/host/batch7r_artifact_tests.cpp`（新增 `expectLegacyRv6Ykb` / `expectLegacyRv6Ykn`）。
+- **验证结果（Windows x64 Release，同一最终源码）**：
+  - 格式与差异：`xmake format-check`（150 文件）通过，`git diff --check` 无输出。
+  - 构建：`xmake build -j 2` 通过（`build/rv6-work/build-x64-final.log`），构建期 `ykrt_core` 符号隔离通过；`llvm-nm` 独立复核 `ykrt_core.lib` 零 `ykrt_vm`/`ykc`/`ykdev` 未定义引用、`ykrt_vm.lib` 零 `ykc`/`ykdev` 未定义引用。
+  - 头文件检查：严格 C11 `-std=c11 -Wall -Wextra -Werror -Wpedantic -pedantic-errors` 检查 `tests/c_header_check.c` 通过；x64 与 `aarch64` freestanding 检查 `tests/c_aot_image_header_check.c` 通过。
+  - 全量常规与 GC 压力（`build/rv6-work/test-all-final.log`）：M5 插件矩阵、`yk_tests`（`unit 119/119`、`cases 62/62`，VM + AOT 文件/字节）、`pure_aot_test` 与 `host_tests`（全部 17 子组含 `batch7r` 七组与 `hotswap-b`、C11/C++20 双宿主、混跑、ACG）在常规与 `YK_GC_STRESS=1` 下全部退出码 `0`、0 失败。
+  - ASan：`host_tests_asan` 通过 `xmake build -j 1 host_tests_asan` 构建。单进程执行 `host_tests_asan.exe`（`build/rv6-work/asan-run.log`）通过 `batch2`～`batch5` 与 `batch7` 五组（0 失败 0 报告）后在 `batch7r eligibility` 处触发 `AddressSanitizer: out of memory`（无内存错误报告）；随后分进程补跑 `batch7r` 全部七组（`eligibility`/`ctor`/`rep`/`view`/`sig`/`artifact`/`dev`）与 `hotswap-b` 全部退出码 `0`、0 失败、0 ASan 报告（插桩范围不含 `ykc.lib`，M3 宿主主测试无独立 `--only-m3` 参数未单独补跑）。
+  - 六审独立探针重编复验（原目录未动，副本位于 `build/rv6-work/probes/`，常规与 `YK_GC_STRESS=1` 一致）：
+    - `value-final`（`inf` 与 `all`/`split`）：VM 与 AOT 均 `reload=4 read=2 isItem=9 isString=9`。
+    - `matrix-final all`：`method`/`generic`/`bound`/`sibling`/`sibling2`/`capture`/`write`/`write2`/`same`/`valuehot`/`local`/`typed`/`field`/`fref`/`globals`/`globalsok`/`inc`/`assign`/`enum`/`witness`/`when` 均按 VM=`4`、DEV=`3` 拒绝且理由同源；`split` 为 `fresh=0 value=12`、`vm=0 value=12`、`dev=1 value=12`；`unused`/`boundok`/`std` 保持允许；`collision` 维持 `fresh=0 value=2`、`vm=0 value=1`、`dev=1 value=1`（因 `v1.f` 与 `v2.g` 均捕获 `a` 且体为 `{ left() }`，按捕获身份 1 对 1 合法匹配并保留旧闭包返回值 `1`）。
+  - ARM64 交叉构建：Release `xmake f -p windows -a arm64 -m release -y` + `xmake build -j 2`（含 `ykrt_core` 符号隔离与 freestanding 头检查）通过；`build/windows/arm64/release/bin/yani.exe`、`yani-host.exe` 与 x64 `yani.exe` 交叉生成的 `build/rv6-work/std_arm64.ykn` 均为 PE `0xAA64`。验证后已恢复 x64 Release 配置。**ARM64 真机未验证。**
+- **N3 性能复核（`tests/bench.ps1`，Windows x64 Release，连续两轮各 3 进程中位数，ms；日志 `build/rv6-work/bench-r1.log` / `bench-r2.log`）**：
+
+| 指标 | 初版基线 | 八轮参考 (`c314445`) | 本轮 Run 1 | 本轮 Run 2 | 说明 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| VM `math` (100k) | 1.856 | 1.955 / 1.958 | 1.966 | 1.959 | 持平 |
+| VM `call` (100k) | 4.998 | 4.946 / 4.933 | 5.042 | 5.027 | 持平 |
+| VM `alloc` (100k) | 8.055 | 9.561 / 9.576 | 9.586 | 9.627 | 与八轮持平（未改 `ykrt/core/`，仍较早期 `8.294` 约 `+1.3 ms`） |
+| GC `10000` (80% 活, 50% Wrapper) | 0.0875 | 0.0868 / 0.0942 | 0.0960 | 0.1054 | 存活/堆字节不变（`320000` / `426352`） |
+| 编译 `warm-check` | 25.327 | 32.267 / 32.254 | 71.113 | 74.320 | 显著回退，主要来自 `warm-contract` |
+| 编译 `warm-contract` | 0.446 | 8.211 / 8.095 | 44.811 | 45.823 | `+37 ms`，来自 `populateSharedGenericLogicalContracts` 对共享泛型执行隔离占位试检 |
+| 编译 `scale128-warm-check` | 40.693 | 55.642 / 56.460 | 197.701 | 211.702 | `+148 ms`，由 `scale128-warm-contract` 主导 |
+| 编译 `scale128-warm-contract` | — | 15.611 / 15.696 | 156.592 | 167.869 | 随 `std` 共享泛型函数/方法试检规模放大（`scale8`/`scale32`/`exports` 同样约 `149–162 ms`） |
+| 编译 `warm-lower` | 2.301 | 3.031 / 3.094 | 3.450 | 3.612 | `+0.45 ms`，来自 `@scopePath`、`fref` 捕获身份与补齐的 W05 指纹遍历 |
+| 编译 `warm-bytecode` | 0.654 | 0.764 / 0.788 | 0.901 | 0.965 | `+0.15 ms`，来自 `.ykb 6.0` 扩展迁移键字符串 |
+| 峰值工作集 `warm-peak` (MiB) | 27.86 | 29.26 / 29.58 | 41.16 | 41.27 | `scale128-warm-peak` 约 `89.0–89.2 MiB`，主要来自隔离试检上下文 |
+| 外部 Clang / LLD | 230.36 / 45.66 | 229.78 / 43.12 | 232.00 / 45.41 | 246.20 / 49.57 | 持平 |
+
+  - 回退根因与后续方向：本轮 `populateSharedGenericLogicalContracts` 在每次编译 `checkLogicalInput` 阶段对模块内（含引入的 `std` 模板）所有共享泛型函数/方法执行隔离 `DeclKeyTrialCtx` 占位检查以获得逻辑参数来源，导致 `contract` 与峰值工作集大幅增长（属可重现的已知编译期开销，但本轮不以删除证明证据换取速度）。后续专项可通过跨编译缓存 `std` 声明契约、与 `buildGenericDeclLogicalKeys` 复用同一试检上下文及按需跳过未导出/未热替换声明收敛。
+- **未验证与遗留说明**：ARM64 真机未实跑；单进程 `host_tests_asan` 因宿主机内存上限 OOM（分进程已覆盖 `batch7r` 全部七组与 `hotswap-b`，不含 `ykc.lib` 与无独立 CLI 开关的 M3 宿主主测试段）；N3 编译期 `contract` 与峰值内存存在明显回退待后续性能专项处理；`tests/fixtures/legacy_m6_rv6/*.ykb` 被 `.gitignore` 忽略，提交时需 `git add -f`。停在未提交工作树等待独立复审，未关闭 M6、未封存 `batch8`、未宣称 ABI 冻结、未启动 M6ex 或 M7。
+
+### 第十轮整改：SymType 统一泛型契约、纯结构捕获身份、ABI 26 / `.ykb 7.0` 与性能恢复
+
+以 `c314445` 之上的第九轮送审工作树（含七审文档与 `hotswap-b` `collision`/`move` 用例）为起点，聚焦七审确认的两个结构性问题（X01 / X03 泛型契约证据来源不统一与 X02 捕获/匿名声明依赖兄弟出现序号），不改 `docs/proj/m6/reviews.md`、`docs/adr/` 与 `docs/LANG.md`，保留全部既有冻结样本目录与 `build/seven-check/`、`build/seven-resume/` 证据，停在未提交工作树等待下一轮独立复审。
+
+- **X01 / X03 统一泛型契约证据（任务 A）**：
+  - 根因：X01 的直接根因是 `DeclKeyTrialCtx` 跟踪开关在 `registerTypeMembers` 首次推断后才开启，结构性根因是逻辑契约与正式类型检查脱节、依赖事后隔离试检猜来源；X03 的根因是 `buildGenericDeclLogicalKeys` 全特化分支跳过声明形参位置保留，且 `populateSharedGenericLogicalContracts` 只为共享实例补写逻辑签名。
+  - 新设计：新增 `ykc/frontend/sym_type.hpp`（驻留 `SymTypeTable`、`SymTypeId`），在正式类型检查阶段直接记录形参来源（`#param:<i>` / `#tp:O<i>` / `#tp:F<i>`）、嵌套固定实参、`VarBox`、`Sam` 与实例依赖节点（`InstDependent` / `#inst-dep`）。`typechecker_modules.cpp` 彻底删除 `DeclKeyTrialCtx`、`populateSharedGenericLogicalContracts` 及占位/镜像/重叠辅助函数（净删千余行）；`hir_pipeline.cpp` 移除事后试检调用。
+  - 正式重载敏感性判定直接使用声明上界重叠检查（`canSymArgOverlapParam`）与泛型候选数，命中依赖时直接标记 `InstDependent`；`buildGenericDeclLogicalKeys` 对全特化、共享与拆分实例统一从 `SymType` 产出声明级契约键，缺失证据保守置 `complete = false` 或 `#inst-dep`（`needsInstanceRepKey = true`）。同步修复 `instantiateGenericFunc` 临时 `DeclarationScope` 误清 `m_typeParamStack` 的崩溃与 `checkLambdaExpr` 的 `curLam.expectedReturnSymType` 弹窗后读取及显式参数 `SymType` 丢失。
+  - 编译期环境收敛：一次编译保留正式检查、`planSharing`（共享资格证明）、`analyzeBoundGenericRuntimeDemands`（见证需求传播）与 `runSharedGenericVerifyProbes`（`ykdev` 重验），不再为恢复逻辑契约额外建立 `DeclKeyTrialCtx` 检查环境。
+- **X02 无序号捕获与匿名声明身份（任务 B）**：
+  - 根因：旧词法路径包含 `ifIdx`、`whenIdx`、`armIdx` 等兄弟出现序号，导致兄弟 `if` / `when` 臂重排被错误拆成两个单候选桶而误配旧回调，且无关前置插入会改变序号导致误拒。
+  - 新设计：移除 `nextLexicalCounter` 与 `FuncCheckState::lexicalCounters`，`ScopedLexicalTag` 全部改为纯结构标签（`if.t`、`if.e`、`w`、`arm`、`else`、`blk`、`wh`、`dw`、`for`、`def`、`lam`、`lfn`、`ltype`）；`declareLocal` 在当前捕获屏障内记录同名同路径声明计数 `scopeDeclCount`（编码为 `#<scopeDeclCount>`）。`.ykb 7.0` 新增 `YK_YKB_TFLAG_AMBIG_CAPTURE`（类型迁移标志 `mig_flags`）与 `YK_YKB_FFLAG_AMBIG_CAPTURE`（函数迁移标志）。`vm_compat.c` 的 `match_bucket_indices` 即使在单候选桶内，只要旧或新条目带歧义标志，也强制要求非零匹配的 `outer` 与 `self` 体哈希，无法证明唯一即整批拒绝。
+  - 修复过程中捕获并消除的真实缺陷：`checkPropertyAccessors`（getter / setter）、`checkTypePrimaryCtor` 与 `checkTypeSecondaryCtor` 四处 `isLocalOwner` 入口漏迁 `saved.lexicalPathStack` / `nextDeclScopeToken` / `allDeclCounts` / `createdLocalTypes`，致使匿名对象或局部类检查后外层作用域路径与声明计数被清空。
+  - `collision` / `move`（`101 -> 1122`）原用例完整保留并通过，无关前置插入（`insert` `1 -> 11`）通过。
+- **冻结旧产物与 ABI / 格式迁移（B8-11）**：
+  - 修改生成端前由第九轮送审工作树真实编译冻结 `tests/fixtures/legacy_m6_rv7/`（`x01_v1/v2` 与 `x03_v1/v2` 的源码、`.ykb 6.0` 与 ABI 25 `.ykn` 共 12 文件及 `README.md`，含 SHA-256；注意 `*.ykb` 被 `.gitignore` 忽略）。既有 `legacy_m6_v1/`、`legacy_m6_b7/`、`legacy_m6_b7r/`、`legacy_m6_b8/`、`legacy_m6_rv6/` 均未改动。
+  - 运行时 ABI `25 -> 26`、`.ykb` `6.0 -> 7.0`（拒绝 `6.x` 及更早）；Compiler ABI `1`、Dev ABI `1`、Plugin ABI `7` 与实验性 `.yklib` 外层格式 `1` 不变。同步更新 `runtime.h`、`ykb_format.h`、`ykb_loader.c`、`bytecode_emitter.cpp`、`vm_hotswap.c`、`tests/c_header_check.c`、`tests/unit/test_m6.cpp`（合成器补 `mig_flags` 字节与 `6.0`/`8.0`/`7.99` 拒绝断言）与 `tests/host/batch7r_artifact_tests.cpp`（新增 `expectLegacyRv7Ykb` / `expectLegacyRv7Ykn`）。
+- **新增正式回归与探针复验**：
+  - `tests/host/batch7r_rep_tests.cpp`：新增 `runX01OverloadInferredFieldMatrix()`（四重载 `isolated`、显式 `extract`、`twopick` 双序、七审双依赖 `both`、兼容改体、VM/AOT 文件与字节/跨模式 × 保活/GC 失败重装、双依赖重装精确校验 `rep-inst:zz.T<String>`、`ykdev` 同源原因与候选零初始化）与 `runX03SpecializedParamOriginMatrix()`（`get<Int,Int>`、`get<Item,Item>`、`T<Int,Int>.x` 显式/推断、`Outer<Int>.pick<Int>` O0→F0、固定 `Int` vs `A`、嵌套 `List<A>`→`List<B>`、闭包参数 `A`→`B`、保持来源改体与等价 `typealias Id<A>` 正例）。
+  - `tests/host/hotswap_b_tests.cpp`：保留 `runW03CaptureAndBoundRefOriginMatrix` 既有 `collision`/`move`（`101 -> 1122`）及 W01～W05，新增 `runX02StructuralCaptureIdentityMatrix()`（兄弟 `if` 重排、参数条件 `when` 臂重排、前置无关 `if` 插入正例 `1 -> 11`、兄弟同名局部 `val` 歧义拒绝、捕获 `var`/`VarBox`、局部函数、匿名对象与绑定方法引用兄弟 `if` 重排拒绝与合法恢复）。
+  - 七审探针副本（置于 `build/r10-work/`，原目录未动）：`r10_matrix`、`r10_pick`、`r10_value` 与 `r10_test` 全部符合预期（`isolated`/`otherpick`/`pick`/`twopick`/`typedpick`/`iffresh`/`ifpair`/`paramwhen`/`whenpair`/`same`/`sameref`/`valfield`/`splitret`/`ref` 均拒绝；`insert`/`move`/`collision`/`param`/`global`/`independent`/`unused`/`boundok`/`std`/`split` 均允许）。
+- **终验结果（Windows x64 Release，同一最终源码）**：
+  - 格式与差异：`xmake format-check`（151 文件）通过，`git diff --check` 无输出。
+  - 构建：`xmake build -r -j 2` 通过（`build ok, spent 162.25s`），严格 C11 头检查与 x64 freestanding 头检查通过；`llvm-nm` 独立复核 `ykrt_core.lib` 零 `ykrt_vm`/`ykc`/`ykdev` 引用、`ykrt_vm.lib` 零 `ykc`/`ykdev` 引用。
+  - 全量常规与 GC 压力：M5 插件矩阵、`yk_tests`（`unit 119/119`、`cases 62/62`，VM + AOT 文件/字节；需传 `build/windows/x64/release/ext_test_dll/yk_ext_test.dll`）、`pure_aot_test` 与 `host_tests`（全部 17 子组含 `batch7r` 七组与 `hotswap-b`）在常规与 `YK_GC_STRESS=1` 下全部退出码 `0`、0 失败。
+  - ASan：`host_tests_asan` 构建通过；在 `ASAN_OPTIONS=quarantine_size_mb=16:thread_local_quarantine_size_kb=64` 下分进程跑通全部 14 组（`--only-main`、`--only-batch2`～`batch7`、`--only-batch7r` 七组、`--only-hotswap-b`），全部 `exit=0`、零 ASan 报告（插桩范围不含 `ykc.lib`）。
+  - ARM64 交叉构建：Release `xmake f -p windows -a arm64 -m release -y` + `xmake build -j 2` 通过（`arm64 build exit=0`，`yani.exe`/`yani-host.exe` 为 `0xAA64`），x64 `yani.exe` 交叉生成的 `build/r10-work/std_arm64_out/std.ykn` 为 `0xAA64`；已恢复 x64 Release 配置。**ARM64 真机未验证。**
+- **性能复核（`tests/bench.ps1`，Windows x64 Release，连续两轮各 3 进程中位数，ms；日志 `build/r10-work/bench-r1.log` / `bench-r2.log`）**：
+
+| 指标 | 八轮参考 (`c314445`) | 九轮送审版 | 本轮 Run 1 | 本轮 Run 2 | 说明 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| VM `math` (100k) | 1.955 / 1.958 | 1.966 / 1.959 | 1.951 | 1.951 | 持平 |
+| VM `call` (100k) | 4.946 / 4.933 | 5.042 / 5.027 | 4.964 | 4.993 | 持平 |
+| VM `alloc` (100k) | 9.561 / 9.576 | 9.586 / 9.627 | 9.606 | 9.637 | 持平 |
+| GC `10000` (80% 活, 50% Wrapper) | 0.0868 / 0.0942 | 0.0960 / 0.1054 | 0.0881 | 0.0909 | 持平，存活/堆不变（`320000` / `426352`） |
+| 编译 `warm-check` | 32.267 / 32.254 | 71.113 / 74.320 | 32.142 | 32.320 | 恢复至八轮基线（较九轮 −55%） |
+| 编译 `warm-contract` | 8.211 / 8.095 | 44.811 / 45.823 | 0.657 | 0.684 | 较九轮快约 66×，较八轮快约 12× |
+| 编译 `scale128-warm-check` | 55.642 / 56.460 | 197.701 / 211.702 | 49.444 | 50.578 | 较九轮 −76%，优于八轮基线 |
+| 编译 `scale128-warm-contract` | 15.611 / 15.696 | 156.592 / 167.869 | 0.509 | 0.517 | 较九轮快约 310×，较八轮快约 30× |
+| 编译 `exports-warm-contract` | — | ~149–162 | 0.750 | 0.770 | 大幅收敛 |
+| 编译 `warm-lower` | 3.031 / 3.094 | 3.450 / 3.612 | 3.158 | 3.227 | 略降 |
+| 编译 `warm-bytecode` | 0.764 / 0.788 | 0.901 / 0.965 | 0.752 | 0.759 | 恢复至八轮基线 |
+| 峰值工作集 `warm-peak` (MiB) | 29.26 / 29.58 | 41.16 / 41.27 | 29.29 | 29.23 | 恢复至八轮基线 |
+| 峰值工作集 `scale128-warm-peak` (MiB) | — | 89.0–89.2 | 29.69 | 29.67 | 较九轮下降约 59 MiB（−67%） |
+| 外部 Clang / LLD | 229.78 / 43.12 | 232.00 / 45.41 | 230.28 / 44.22 | 238.00 / 43.03 | 持平 |
+
+- **未验证与遗留说明**：ARM64 真机未实跑；`host_tests_asan` 不插桩 `ykc.lib`，且未在单进程内一次性跑完全部 14 组（已分进程 14/14 全绿）；`tests/fixtures/legacy_m6_rv6/*.ykb` 与 `legacy_m6_rv7/*.ykb` 被 `.gitignore` 忽略，提交时需 `git add -f`。停在未提交工作树等待下一轮独立架构复审，未关闭 M6、未封存 `batch8`、未宣称 ABI 冻结、未启动 M6ex 或 M7。
+
+### 第十一轮整改：逻辑泛型推断传播、分支合并、Unknown 与 InstDependent 拆分及 ABI 27 / `.ykb 8.0`
+
+以 `c314445` 之上的第十轮送审工作树为起点，根据第八轮独立复审报告的 **Y01（P0）** 与 **Y02（P1）** 完善 `SymType` 传播与消费规则；不恢复 `DeclKeyTrialCtx` / `ensureDeclKeyTrial` / `populateSharedGenericLogicalContracts` 等已删机制，不修改 `docs/proj/m6/reviews.md`、`docs/adr/` 与 `docs/LANG.md`，保留全部既有冻结样本目录与历史复审目录（本轮探针与日志置于 `build/r11-work/`），停在未提交工作树等待下一轮独立复审。
+
+- **Y01 / Y02 共同根因**：
+  1. 泛型推断仅保存具体 `TypeId` 而丢弃调用方逻辑 `SymType` 绑定，且 `tryResolveGenericFuncCall` / `ExtCall` / `MethodCall` / `TypeCtorCall` / `EnumVariantCall` 未统一推导与传递返回/构造 `SymType`，导致 `ident(a)` / `Boxed(a)` 等推断调用退化为 `#inst-dep` 或 `#unknown`。
+  2. `checkWhenExpr`、`checkBlock`、`checkIfExpr`（`Nothing`/`expectedType`）、`checkSafeMemberAccessExpr`、`checkIndexAccessExpr`、`checkNullAssertExpr`、`checkPropagateExpr`、`checkTypeCastExpr`、`Elvis`、`coerceExprToType`、`wrapWithSmartCastIfNeeded`、`wrapUncheckedRefCastIfNeeded` 与 `buildCompactArrayFromElems`（覆盖 `vararg` / `listOf` / `arrayListOf` / `arrayOf`）存在 `SymType` 漏传或未合并路径。
+  3. 成员/方法读取（`checkMemberAccessOnExpr`、`checkIdentExpr`、`checkCallOnMemberExpr`）直接透传声明 `pm.symType` 而未按接收者替换 `O:i`（否则会把 `Boxed<T>.value` 的 `O:0` 误认作外层 `T<A, B>` 的 `A`）。
+  4. `SymTypeKind::InstDependent` 混用了合法实例依赖与证据缺失两种语义，且 `vm_compat.c` 将 `#inst-dep == #inst-dep`、`#unknown == #unknown`、`#invalid == #invalid` 与空键当成相等证据。
+- **核心设计整改**：
+  - **`SymType` 语义拆分与递归安全**（`ykc/frontend/sym_type.hpp`）：新增 `SymTypeKind::Unknown`（`#unknown`），提供 `unknown()`、`isUnknown()`、`containsUnknown()` 与 `containsUnproven()`；阻止 `internNullable` 塌缩 `InstDependent` 或 `Unknown`；`substitute` 在缺少 `funcArgs` 或非空 `ownerArgs` 越界时返回 `m_unknown` 并递归传播；`format` 区分 `#unknown`、`#inst-dep` 与非所有者 `#fparam:<i>`。复核值拷贝驻留路径，避免新增节点使旧容器引用失效。
+  - **正式推断同步推导逻辑实参**（`typechecker.hpp`、`typechecker_modules.cpp`、`typechecker_generics.cpp`）：新增 `unifySymTypeName`（支持 `Sam`、可空匹配、带环保护的 `typealias` 展开、`Function`、各类数组/`Range`、经 `superIfaceSymTypes` 协变上溯如 `ArrayList<A> -> List<Z>`、环保护与 `commonBranchSymType` 合并）、`tryInferGenericSymArgs`、`extractOwnerSymArgs`、`substituteOwnerSymType` 与 `resolveCallReturnSymType`；接通泛型函数、扩展方法（可变/非可变）、方法、构造、枚举变体及 `ensureBoxedClass`（`O:0`），并处理同目多候选与 `vararg` 解包。
+  - **分支与表达式一致传播**（`typechecker_modules.cpp`、`typechecker.cpp`、`typechecker_expr.cpp`）：重写 `commonBranchSymType` 统一处理 `Unknown`、`InstDependent`、同源可空（`A` 与 `A?` 得 `A?`）与具体共同类型；`deriveFallbackSymType` 等兜底路径改返 `unknown()`；`makeHirCaptureIdentity` 对缺失键写 `#unknown`；`FuncCheckState` 新增 `activePropSymType`；补齐 `when`、`if`、`block`、`SafeMemberAccess`、`IndexAccess`、`NullAssert`、`Propagate`、`TypeCast`、`Elvis`、`ClosureCall`、`DataCopyCall`、`LateinitCheck`、`coerceExprToType`、`buildCompactArrayFromElems`（全部 4 条返回路径）及成员访问 `substituteOwnerSymType`。`inferOneTypeUntypedProperties` 仅在 `containsInstDependent && !containsUnknown` 时同步共享视图字段。
+  - **未证契约传播与保守拒绝**（`hir.hpp`、`lir.hpp`、`lowering.cpp`、`bytecode_emitter.cpp`、`type_rep.c`、`vm_compat.c`）：`GenericDeclLogicalKeys` 新增 `hasUnprovenEvidence`，递归涵盖 `superIfaceSymTypes`、`slotParamSymTypes` 与 `slotRetSymTypes`；`lowering.cpp` 增加 `hasUnprovenKey` / `hasUnprovenCapture` / `clampNormalHash`，对未证类型、全局、函数及捕获写 `YK_YKB_*FLAG_UNPROVEN_CONTRACT` 与 `YK_TYPE_REP_UNPROVEN`（`0xFFFFFFFFFFFFFFFFULL`）；`type_rep.c` 拒绝未证表示契约；`vm_compat.c` 新增 `key_is_unproven` / `type_is_unproven` / `func_is_unproven`，在类型、函数（含 1a 空键与空 `closure_type_sig`）与全局判定中一律拒绝未证契约。
+- **冻结旧产物与版本迁移（B8-11）**：
+  - 因旧 `.ykb 7.0` / ABI 26 已将 `#inst-dep` 哈希进 `mig_layout_hash` / `rep_hash` / 签名哈希，运行期无法从旧哈希辨别证据是否缺失，故在修改生成端前由第十轮送审版真实编译冻结 `tests/fixtures/legacy_m6_rv8/`（`y01_v1/v2`、`y02_v1/v2` 源码、`.ykb 7.0` 与 ABI 26 `.ykn` 共 12 文件及 `README.md`，含 SHA-256；`*.ykb` 被 `.gitignore` 忽略）。
+  - 升级 `YK_RUNTIME_ABI_VERSION` `26 -> 27`、`YK_BYTECODE_MAJOR_VERSION` `7 -> 8`（`.ykb 8.0`），新增 `YK_YKB_GFLAG_UNPROVEN_CONTRACT (1u << 4)`、`YK_YKB_TFLAG_UNPROVEN_CONTRACT (1u << 1)`、`YK_YKB_FFLAG_UNPROVEN_CONTRACT (1u << 3)` 并更新 `ykb_loader.c` 掩码（`0xFC` / `0xE0` / `0xF0`）。Compiler ABI `1`、Dev ABI `1`、Plugin ABI `7` 与 `.yklib` 外层格式 `1` 不变。
+- **实际 `.ykb` 捕获键对照**（`build/eight-review/capture-keys.txt` vs `build/r11-work/capture-keys.txt`）：
+  - `capid1.ykb` / `flag1.ykb`：`#inst-dep:#inst-dep` → `#tp:F0:#tp:F0`（与 `capexplicit1.ykb` 一致）。
+  - `capid2.ykb` / `flag2.ykb`：`#inst-dep:#inst-dep` → `#tp:F1:#tp:F1`（与 `capexplicit2.ykb` 一致）。
+- **独立探针与新增正式回归**：
+  - 重编链接第八轮探针至 `build/r11-work/`（原 `build/eight-review/` 未改），常规（`test0.log`）与 `YK_GC_STRESS=1`（`test1.log`）结果一致：`capid` 与 `flag` 从 `vm=0 value=99 / dev=1 value=99` 变为 `vm=4 value=2 / dev=3 value=2`；`idint`、`explicitint`、`whenint`、`branchint`、`boxint` 从 `vm=0 value=1 / dev=1 value=1` 变为 `vm=4 value=1 / dev=3 value=1`（`incompatible class field layout change on 'T<Int, Int>'`）；`idref`/`explicitref`/`whenref`/`branchref` 均在逻辑字段 `T<*, *>` 处拒绝（不再仅靠 `rep-inst:`）；`old`/`pos`/`insert`/`boundok`/`split`/`collision`/`unused`/`std` 正例均通过；`pick`/`value` 双模逻辑重载均返回 `4`；`matrix` 21 项负例均被 VM 与 dev 同源拒绝；`extra_x01.log` 中 `isolated` 拒于 `T<*>`、`both` 拒于 `rep-inst:zz.T<String>`、`insert` 放行。
+  - 新增正式测试：`tests/host/hotswap_b_tests.cpp` 的 `runY01InferredCaptureOriginMatrix()`（14 场景含 `var`/VarBox、两层泛型、子接口协变实参、等价转换与固定来源改体正例及 `ykdev` 恢复）、`tests/host/batch7r_rep_tests.cpp` 的 `runY02InferredFieldOriginMatrix()`（8 场景含 `T<Int, Int>`/`T<Item, Item>`、嵌套 `List<A>`、可空 `A?`、函数 `(A)->A`、VM 与 AOT 文件/字节同空间失败重装）、`tests/host/batch7r_artifact_tests.cpp` 的 `expectLegacyRv8Ykb` / `expectLegacyRv8Ykn`、`tests/unit/test_m6.cpp` 的 `m6_r11_symtype_unknown_and_capture_keys`（测 `SymTypeTable`、实产 `.ykb 8.0` 捕获键及 `ykvm_compat_build_plan` 拒绝 `#inst-dep` / `#unknown` / `#invalid` / `std.List<#unknown>` / `""`）。
+- **终验结果（Windows x64 Release）**：
+  - 全量 `xmake test-all`（常规与 `YK_GC_STRESS=1`）：M5 插件矩阵、`yk_tests`（`unit 120/120`、`cases 62/62`，VM + AOT 文件/字节）、`pure_aot_test`、`host_tests`（全部 14 组含 `batch7r` 七组与 `hotswap-b`）全部退出码 `0`、0 失败。
+  - ASan：完整单进程 `host_tests_asan`（`ASAN_OPTIONS=quarantine_size_mb=16:thread_local_quarantine_size_kb=64`）全部 14 组退出码 `0`、0 失败、零 ASan 报告（插桩不含 `ykc.lib`）。
+  - 头文件与符号隔离：`clang -std=c11 -Wall -Wextra -Wpedantic -Werror`（`c_header_check.c`、`c_aot_header_check.c`）、C++20 SDK 检查、x64/ARM64 freestanding 头检查均通过；`llvm-nm -u` 确认 `ykrt_core` 零 `ykvm`/`ykc`/`ykdev`、`ykrt_vm` 零 `ykc`/`ykdev`、`ykc` 零 `ykvm` 引用。
+  - 格式与 ARM64 交叉构建：对 5 个修改文件执行 `clang-format -i`（仅空白/换行调整，发生在 `test-all` 与基准之后）后，`xmake format-check`（151 文件）与 `git diff --check` 均通过；ARM64 Release 交叉构建（`xmake f -p windows -a arm64 -m release -y` + `xmake build -j 2 yani yani_host yk_std_modules`）通过（`yani.exe`、`yani-host.exe` 均为 `0xAA64`），x64 `yani.exe` 交叉生成 `build/r11-work/std_arm64_out/std.ykn` 为 `0xAA64`（`1284096` 字节），验证后已恢复 x64 Release 配置（`restore_x64=0`）。**ARM64 真机未验证。**
+- **性能复核（`tests/bench.ps1`，Windows x64 Release，连续两轮各 3 进程中位数，ms；日志 `build/r11-work/bench1.txt` / `bench2.txt`）**：
+
+| 指标 | 十轮送审版 (Run 1 / Run 2) | 本轮 Run 1 | 本轮 Run 2 | 说明 |
+| --- | ---: | ---: | ---: | --- |
+| VM `math` (100k) | 1.951 / 1.951 | 1.943 | 1.953 | 持平 |
+| VM `call` (100k) | 4.964 / 4.993 | 4.977 | 5.136 | 基本持平 |
+| VM `alloc` (100k) | 9.606 / 9.637 | 9.832 | 9.722 | 基本持平（+1%～2%） |
+| GC `10000` (80% 活, 50% Wrapper) | 0.0881 / 0.0909 | 0.0854 | 0.0995 | 持平，存活/堆不变（`320000` / `426352`） |
+| 编译 `warm-check` | 32.142 / 32.320 | 33.314 | 33.558 | +3.6%～3.8% |
+| 编译 `warm-contract` | 0.657 / 0.684 | 0.667 | 0.666 | 持平 |
+| 编译 `warm-lower` | 3.158 / 3.227 | 3.243 | 3.281 | +1.7%～2.7% |
+| 编译 `warm-bytecode` | 0.752 / 0.759 | 0.768 | 0.770 | +1.5%～2.1% |
+| 编译 `scale8-warm-check` / `contract` | — | 25.313 / 0.367 | 26.392 / 0.370 | 稳定 |
+| 编译 `scale32-warm-check` / `contract` | — | 29.044 / 0.396 | 29.292 / 0.400 | 稳定 |
+| 编译 `scale128-warm-check` | 49.444 / 50.578 | 50.495 | 51.970 | +2.1%～2.8% |
+| 编译 `scale128-warm-contract` | 0.509 / 0.517 | 0.506 | 0.526 | 持平 |
+| 编译 `exports-warm-check` / `contract` | — / 0.750–0.770 | 33.068 / 0.781 | 33.359 / 0.781 | 持平（`shared=32`, `spec=0`） |
+| 峰值工作集 `warm-peak` (MiB) | 29.29 / 29.23 | 29.34 | 29.39 | 持平 |
+| 峰值工作集 `scale128-warm-peak` (MiB) | 29.69 / 29.67 | 30.37 | 29.80 | 持平 |
+| 外部 Clang / LLD | 230.28–238.00 / 43.03–44.22 | 237.46 / 42.56 | 232.17 / 48.05 | 持平 |
+
+- **未验证与遗留说明**：ARM64 真机未实跑；`host_tests_asan` 不插桩 `ykc.lib`；`tests/fixtures/legacy_m6_rv6/*.ykb`、`legacy_m6_rv7/*.ykb` 与 `legacy_m6_rv8/*.ykb` 被 `.gitignore` 忽略，提交时需 `git add -f`；`clang-format -i`（仅空白/换行调整）在 `xmake test-all` 与 `tests/bench.ps1` 之后执行。停在未提交工作树等待下一轮独立复审，未关闭 M6、未封存 `batch8`、未宣称 ABI 冻结、未启动 M6ex 或 M7。

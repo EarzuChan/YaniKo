@@ -89,6 +89,9 @@ private:
         uint32_t boxSetFuncId = INVALID_LIR_ID;
         bool isInlinedFuncParam = false;
         bool isCrossinlineFuncParam = false;
+        SymTypeId symType = INVALID_SYM_TYPE_ID;
+        std::string scopePath;
+        std::string declCountKey;
     };
 
     struct CaptureOrigin {
@@ -99,10 +102,14 @@ private:
         Kind kind = Kind::Local;
         size_t originScopeIdx = 0;
         std::string varName;
+        std::string scopePath;
+        std::string declCountKey;
         uint32_t storageId = 0;
         bool storageIsParam = false;
         TypeId storageType = INVALID_TYPE_ID;
         TypeId semanticType = INVALID_TYPE_ID;
+        SymTypeId symStorageType = INVALID_SYM_TYPE_ID;
+        SymTypeId symSemanticType = INVALID_SYM_TYPE_ID;
         bool isBoxed = false;
         bool isLateinit = false;
         bool isThisClass = false;
@@ -292,10 +299,14 @@ private:
         TypeId ownerStructType = INVALID_TYPE_ID;
         std::vector<std::string> paramNames;
         std::vector<TypeId> paramTypes;
+        std::vector<SymTypeId> paramSymTypes;
         std::vector<const AstExpr*> paramDefaults;
         std::unordered_map<std::string, TypeId> typeParamBindings;
+        std::unordered_map<std::string, SymTypeId> symTypeParamBindings;
         size_t captureTailCount = 0;
         TypeId returnType = INVALID_TYPE_ID;
+        SymTypeId returnSymType = INVALID_SYM_TYPE_ID;
+        SymTypeId ownerSymType = INVALID_SYM_TYPE_ID;
         bool returnTypeKnown = false;
         bool checking = false;
         SourceLoc loc;
@@ -328,6 +339,7 @@ private:
         bool isLateinit = false;
         uint32_t physicalFieldIndex = INVALID_LIR_ID;
         TypeId type = INVALID_TYPE_ID;
+        SymTypeId symType = INVALID_SYM_TYPE_ID;
         bool hasCustomGetter = false;
         bool hasCustomSetter = false;
         uint32_t getterFuncId = INVALID_LIR_ID;
@@ -440,6 +452,10 @@ private:
         std::unordered_map<uint32_t, std::vector<TypeId>> logicalMethodParamTypes;
         std::unordered_map<uint32_t, std::vector<TypeId>> logicalEnumVariantFieldTypes;
         std::unordered_map<std::string, TypeId> typeParamBindings;
+        std::unordered_map<std::string, SymTypeId> symTypeParamBindings;
+        std::vector<SymTypeId> fieldSymTypes;
+        std::vector<std::vector<SymTypeId>> enumVariantFieldSymTypes;
+        std::vector<SymTypeId> superIfaceSymTypes;
         std::string ownerModule;
         std::string ownerNamespace;
         uint32_t ownerFileId = 0;
@@ -505,6 +521,14 @@ private:
     };
     GenericTypeArgScope interfaceTypeScope(TypeId id) const;
 
+    struct SymTypeParamScope {
+        std::unordered_map<std::string, SymTypeId> bindings;
+        std::unordered_map<std::string, TypeId> declBounds;
+        std::unordered_map<std::string, std::string> declFiles;
+        std::unordered_map<std::string, std::vector<const AstTypeName*>> declBoundAsts;
+        std::unordered_map<std::string, bool> isOwnerParam;
+    };
+
     // 声明在自身的类型环境中检查，不继承触发者的实例绑定与实例标记，正式绑定事实因此与首次触发者和检查顺序无关
     // 局部声明保留外层环境；resetImports 表示声明自身的导入需求不随触发者被抑制
     class DeclarationScope {
@@ -517,6 +541,8 @@ private:
     private:
         TypeChecker& m_checker;
         std::vector<GenericTypeArgScope> m_types;
+        std::vector<SymTypeParamScope> m_symTypes;
+        bool m_symActive;
         bool m_instantiation;
         bool m_suppress;
     };
@@ -524,11 +550,19 @@ private:
     struct PendingGenericTypeBody {
         TypeId typeId = INVALID_TYPE_ID;
         std::unordered_map<std::string, TypeId> typeParamBindings;
+        std::unordered_map<std::string, SymTypeId> symTypeParamBindings;
+        std::unordered_map<std::string, TypeId> symDeclBounds;
+        std::unordered_map<std::string, std::string> symDeclFiles;
+        std::unordered_map<std::string, std::vector<const AstTypeName*>> symDeclBoundAsts;
     };
 
     struct PendingGenericFuncBody {
         uint32_t funcId = INVALID_LIR_ID;
         std::unordered_map<std::string, TypeId> typeParamBindings;
+        std::unordered_map<std::string, SymTypeId> symTypeParamBindings;
+        std::unordered_map<std::string, TypeId> symDeclBounds;
+        std::unordered_map<std::string, std::string> symDeclFiles;
+        std::unordered_map<std::string, std::vector<const AstTypeName*>> symDeclBoundAsts;
     };
 
     struct OperatorMatch {
@@ -590,6 +624,13 @@ private:
         std::vector<TypeId> directImplementors;
         std::vector<TypeId> transitiveSealedImplementors;
         std::vector<TypeId> dslMarkers;
+        std::unordered_map<std::string, SymTypeId> symTypeParamBindings;
+        std::unordered_map<std::string, TypeId> symDeclBounds;
+        std::unordered_map<std::string, std::string> symDeclFiles;
+        std::unordered_map<std::string, std::vector<const AstTypeName*>> symDeclBoundAsts;
+        std::vector<SymTypeId> superIfaceSymTypes;
+        std::vector<std::vector<SymTypeId>> slotParamSymTypes;
+        std::vector<SymTypeId> slotRetSymTypes;
         std::string ownerModule;
         std::string ownerNamespace;
         uint32_t ownerFileId = 0;
@@ -601,8 +642,10 @@ private:
         std::string name;
         std::vector<std::string> paramNames;
         std::vector<TypeId> paramTypes;
+        std::vector<SymTypeId> paramSymTypes;
         std::vector<const AstExpr*> paramDefaults;
         TypeId returnType = INVALID_TYPE_ID;
+        SymTypeId returnSymType = INVALID_SYM_TYPE_ID;
         bool returnTypeKnown = false;
         bool isChecking = false;
         size_t barrierScopeDepth = 0;
@@ -635,6 +678,8 @@ private:
         std::string label;
         bool hasExpectedReturn = false;
         TypeId expectedReturnType = INVALID_TYPE_ID;
+        SymTypeId expectedReturnSymType = INVALID_SYM_TYPE_ID;
+        std::vector<SymTypeId> paramSymTypes;
         bool isInlineLambda = false;
         bool isCrossinline = false;
         TypeId outerReturnType = INVALID_TYPE_ID;
@@ -670,6 +715,9 @@ private:
         std::string funcLabel;
         bool isReceiverLambda = false;
         std::vector<TypeId> dslMarkers;
+        SymTypeId symType = INVALID_SYM_TYPE_ID;
+        std::string scopePath;
+        std::string declCountKey;
     };
 
     struct SamWrapperInfo {
@@ -719,6 +767,7 @@ private:
         bool inAccessor = false;
         uint32_t activePropFieldIdx = INVALID_LIR_ID;
         TypeId activePropType = INVALID_TYPE_ID;
+        SymTypeId activePropSymType = INVALID_SYM_TYPE_ID;
         bool activePropHasBackingField = false;
         uint32_t ctorSelfLocalId = INVALID_LIR_ID;
         bool inGlobalInit = false;
@@ -738,7 +787,34 @@ private:
         std::vector<LoopCtx> loops;
         int deferDepth = 0;
         std::vector<size_t> deferLoopBases;
+        // 纯结构词法路径（不含兄弟出现序号），配合屏障内同名同路径声明计数与 AMBIG_CAPTURE 标志判定跨版本唯一性
+        std::vector<std::string> lexicalPathStack;
+        uint32_t declScopeToken = 0u;
+        uint32_t nextDeclScopeToken = 1u;
+        std::unordered_map<std::string, uint32_t> allDeclCounts;
+        std::vector<TypeId> createdLocalTypes;
     };
+
+    struct ScopedLexicalTag {
+        FuncCheckState& state;
+        bool active = false;
+        ScopedLexicalTag(FuncCheckState& st, std::string tag) : state(st), active(true) {
+            state.lexicalPathStack.push_back(std::move(tag));
+        }
+        ~ScopedLexicalTag() {
+            if (active && !state.lexicalPathStack.empty()) {
+                state.lexicalPathStack.pop_back();
+            }
+        }
+        ScopedLexicalTag(const ScopedLexicalTag&) = delete;
+        ScopedLexicalTag& operator=(const ScopedLexicalTag&) = delete;
+    };
+    std::string currentLexicalPath() const;
+    std::string makeDeclCountKey(const std::string& name, uint32_t shadowRank, const std::string& scopePath) const;
+    void patchCaptureDeclCounts(HirExpr* root, const std::unordered_map<std::string, uint32_t>& counts);
+    void patchLocalTypeCaptureDeclCounts(const std::vector<TypeId>& localTypes, const std::unordered_map<std::string, uint32_t>& counts);
+    HirCaptureIdentity makeHirCaptureIdentity(const CaptureOrigin& o) const;
+    void collectExprCaptureOrigins(const HirExpr* expr, std::vector<CaptureOrigin>& outOrigins) const;
 
     void diagError(const std::string& file, const SourceLoc& loc, std::string msg);
 
@@ -1011,18 +1087,44 @@ private:
     std::string canonicalTypeSigString(TypeId tid) const;
     std::string logicalTypeContractKey(TypeId tid, bool stripPriv) const;
     HirModule::GenericDeclLogicalKeys buildGenericDeclLogicalKeys(TypeId canon) const;
-    struct DeclKeyTrialCtx;
-    mutable std::unique_ptr<DeclKeyTrialCtx> m_declTrial;
-    bool m_declKeyTrial = false;
-    void resetDeclKeyTrial();
-    DeclKeyTrialCtx* ensureDeclKeyTrial() const;
-    TypeId mirrorTypeToTrial(DeclKeyTrialCtx& ctx, TypeId srcTid, std::unordered_map<TypeId, TypeId>& backMap, std::unordered_set<TypeId>& visiting) const;
-    TypeId mirrorTypeFromTrial(const DeclKeyTrialCtx& ctx, TypeId trialTid, const std::unordered_map<TypeId, TypeId>& backMap, std::unordered_set<TypeId>& visiting);
-    void inferGenericViewFieldTypes(const AstTypeDecl& decl, const GenericTypeTemplate& tmpl, const std::vector<TypeId>& rawArgs, TypeId viewTid);
+    // 正式类型检查期间直接维护的声明级逻辑类型表与辅助方法（替代 DeclKeyTrialCtx 试检）
+    SymTypeTable m_symTypes;
+    std::vector<SymTypeParamScope> m_symTypeParamStack;
+    bool m_symTypeActive = false;
+    mutable std::unordered_map<const AstTypeAliasDecl*, SymTypeId> m_symTypeAliasCache;
+    std::unordered_map<TypeId, std::vector<std::string>> m_typeCaptureDeclCountKeys;
+    std::unordered_map<TypeId, std::vector<uint32_t>> m_typeCaptureDeclCounts;
+    SymTypeId concreteSym(TypeId tid);
+    SymTypeId resolveSymTypeName(const AstTypeName& tn, const std::string& file);
+    SymTypeId resolveSymTypeNameImpl(const AstTypeName& tn, const std::string& file, const std::unordered_map<std::string, SymTypeId>& aliasBindings, std::unordered_set<const AstTypeAliasDecl*>& activeAliases);
+    SymTypeId lookupSymTypeParam(const std::string& name, TypeId* outBound = nullptr, std::string* outFile = nullptr, const std::vector<const AstTypeName*>** outBoundAsts = nullptr) const;
+    std::string formatSymType(SymTypeId id, bool forFuncSig) const;
+    SymTypeId commonBranchSymType(SymTypeId sa, SymTypeId sb, TypeId concreteCommon);
+    bool isAnyArgSymParamDependent(const std::vector<SymTypeId>& argSyms) const;
+    bool canSymArgOverlapParam(SymTypeId argSym, TypeId expectedParamType) const;
+    void unifySymTypeName(const AstTypeName& pattern, SymTypeId actualSym, const std::string& file, const std::unordered_set<std::string>& paramSet, std::unordered_map<std::string, SymTypeId>& inferred,
+                          std::unordered_set<const AstTypeAliasDecl*>& activeAliases, std::unordered_set<SymTypeId>& visiting);
+    bool tryInferGenericSymArgs(const std::vector<AstTypeParam>& tps, const AstTypeName* receiverAst, SymTypeId actualRecvSym, const std::vector<AstParam>& params, const std::vector<SymTypeId>& argSyms, const AstTypeName* retAst,
+                                SymTypeId expectedRetSym, const std::vector<SymTypeId>& explicitSymArgs, const std::string& file, std::vector<SymTypeId>& outArgs);
+    bool extractOwnerSymArgs(SymTypeId ownerSym, TypeId declaringOwnerCanon, std::vector<SymTypeId>& outArgs);
+    SymTypeId substituteOwnerSymType(SymTypeId memberSym, SymTypeId ownerSym, TypeId declaringOwnerCanon = INVALID_TYPE_ID);
+    SymTypeId resolveCallReturnSymType(const std::vector<AstTypeParam>& tps, const AstTypeName* receiverAst, SymTypeId actualRecvSym, const std::vector<AstParam>& params, const std::vector<SymTypeId>& argSyms, const AstTypeName* retAst,
+                                       SymTypeId expectedRetSym, const std::vector<AstTypeName>& explicitTypeArgs, const std::vector<TypeId>& inferredConcreteArgs, SymTypeId ownerSym, TypeId declaringOwnerCanon, SymTypeId rawReturnSym,
+                                       bool hasMultipleCands, TypeId concreteFallbackRet, const std::string& tmplFile);
+    SymTypeId deriveFallbackSymType(const HirExpr& expr);
+    SymTypeId symTypeWithVarBoxOrSam(TypeId tid, SymTypeId valOrIfaceSym);
+    TypeId symTypeToTypeId(SymTypeId sid, const std::vector<TypeId>& ownerRawArgs, const std::vector<TypeId>& funcRawArgs, const SourceLoc& loc, const std::string& file);
+    void fillFuncLogicalKeysFromSym(HirFunction& hf, const std::vector<SymTypeId>& paramSyms, SymTypeId retSym, bool skipEnv = false);
+    void fillClosureLogicalKeysFromSym(HirFunction& hf, const std::vector<SymTypeId>& paramSyms, SymTypeId retSym, SymTypeId closureTypeSym);
+    void fillCaptureIdentityLogicalKeys(HirCaptureIdentity& cid, const CaptureOrigin& origin);
+    SymTypeParamScope makeTypeSymParamScope(const AstTypeDecl& decl, const std::string& file, bool isOwner);
+    SymTypeParamScope makeFuncSymParamScope(const AstFuncDecl& decl, const std::string& file);
+    SymTypeId makeOwnerSelfSymType(TypeId canonTid, const AstTypeDecl& decl);
+    void populateSymBindingsForView(StructMeta& vmeta, TypeId canonTid, TypeId viewTid, const AstTypeDecl& decl, const std::vector<TypeId>& rawArgs, const std::string& file);
     std::string computeFuncExportSymbolKey(const FuncSig& sig) const;
     uint64_t computeFuncSigHash(const FuncSig& sig) const;
     uint64_t computeTypeLayoutHash(TypeId tid) const;
-    uint64_t computeTypeLayoutHashImpl(TypeId tid, std::unordered_set<TypeId>& visited) const;
+    uint64_t computeTypeLayoutHashImpl(TypeId tid, std::unordered_set<TypeId>& visited, bool includeLogicalKey = true) const;
     void recordImportedBodyContract(const std::string& depMod, const std::string& bodyKey, uint64_t hash);
     uint64_t overloadFingerprint(const AstFuncDecl& decl) const;
     std::string genericFunctionKey(const std::string& prefix, const AstFuncDecl& decl) const;
@@ -1160,6 +1262,7 @@ private:
     std::unordered_map<std::string, std::vector<GenericFuncTemplate>> m_genericFuncs;
     std::unordered_map<std::string, std::vector<GenericFuncTemplate>> m_genericExtFuncs;
     std::unordered_map<std::string, TypeId> m_genericTypeInstCache;
+    std::unordered_set<TypeId> m_usedGenericInstTypes;
     std::unordered_map<std::string, uint32_t> m_genericFuncInstCache;
     std::vector<GenericTypeArgScope> m_typeParamStack;
     std::vector<PendingGenericTypeBody> m_pendingGenericTypeBodies;

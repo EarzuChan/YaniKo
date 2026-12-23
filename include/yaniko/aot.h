@@ -337,6 +337,9 @@ typedef struct YkHostExportFuncDesc {
     uint64_t sig_hash;
 } YkHostExportFuncDesc;
 
+/* 名义类型表示哈希哨兵：0 表示不参与核对，UINT64_MAX 表示逻辑契约未知/未证（仅允许冷装载，拒绝同空间重装与热替换） */
+#define YK_TYPE_REP_UNPROVEN 0xFFFFFFFFFFFFFFFFULL
+
 /* 模块引入的名义类型表示（D11）：type_id 为名义类型身份，rep_hash 覆盖字段、布局、嵌套值、枚举负载、GC 引用分布与接口约束，name 仅用于诊断 */
 typedef struct YkTypeRepDesc {
     uint64_t type_id;

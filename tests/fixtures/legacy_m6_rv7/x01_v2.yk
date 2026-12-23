@@ -1,0 +1,14 @@
+namespace zz
+public class Item(public val n: Int)
+fun pick(x: String): String = x
+fun pick(x: AnyRef): Item = Item(9)
+fun other(x: String): Item = Item(5)
+fun other(x: AnyRef): Item = Item(9)
+class T<A : AnyRef>(val a: A) {
+    val x = other(a)
+}
+class Carrier(val t: T<String>)
+fun extract(c: Carrier): Item = c.t.x
+public fun observed(o: AnyRef): AnyRef = extract(o as Carrier)
+public fun isItem(o: AnyRef): Boolean = o is Item
+public fun isString(o: AnyRef): Boolean = o is String

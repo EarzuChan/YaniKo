@@ -957,384 +957,1264 @@ std::string TypeChecker::logicalTypeContractKey(TypeId tid, bool stripPriv) cons
     return m_types.logicalTypeKey(tid, stripPriv);
 }
 
-struct TypeChecker::DeclKeyTrialCtx {
-    DiagnosticEngine diag;
-    std::unique_ptr<TypeChecker> tc;
-    HirModule scratch;
-    std::unordered_map<std::string, TypeId> mangleToType;
-    std::unordered_map<const AstTypeDecl*, GenericTypeTemplate> genericTemplateByDecl;
-    std::unordered_map<std::string, HirModule::GenericDeclLogicalKeys> cache;
-    uint32_t nextPlaceholderSeq = 0;
-
-    explicit DeclKeyTrialCtx(const std::string& sourceFile) : diag(sourceFile) {}
-};
-
 TypeChecker::TypeChecker(std::string moduleName, std::string sourceFile, DiagnosticEngine& diag) : m_moduleName(std::move(moduleName)), m_sourceFile(std::move(sourceFile)), m_currentFile(m_sourceFile), m_diag(diag) {}
 
 TypeChecker::~TypeChecker() = default;
 
-void TypeChecker::resetDeclKeyTrial() {
-    m_declTrial.reset();
+SymTypeId TypeChecker::concreteSym(TypeId tid) {
+    if (!m_types.isValid(tid)) {
+        return INVALID_SYM_TYPE_ID;
+    }
+    std::unordered_map<TypeId, TypeId> varBoxToVal;
+    for (const auto& [vt, bt] : m_varBoxClasses) {
+        varBoxToVal.emplace(bt, vt);
+    }
+    std::unordered_map<TypeId, TypeId> samToIface;
+    for (const auto& [it, sw] : m_samWrappers) {
+        samToIface.emplace(sw.classType, it);
+    }
+    return m_symTypes.fromTypeId(m_types, tid, varBoxToVal.empty() ? nullptr : &varBoxToVal, samToIface.empty() ? nullptr : &samToIface);
 }
 
-TypeChecker::DeclKeyTrialCtx* TypeChecker::ensureDeclKeyTrial() const {
-    if (m_declKeyTrial || m_contractInputs.empty()) {
-        return nullptr;
+SymTypeId TypeChecker::symTypeWithVarBoxOrSam(TypeId tid, SymTypeId valOrIfaceSym) {
+    if (!m_symTypes.isValid(valOrIfaceSym)) {
+        return concreteSym(tid);
     }
-    if (m_declTrial != nullptr) {
-        return m_declTrial.get();
-    }
-    auto ctx = std::make_unique<DeclKeyTrialCtx>(m_sourceFile);
-    ctx->tc = std::make_unique<TypeChecker>(m_moduleName, m_sourceFile, ctx->diag);
-    auto& trial = *ctx->tc;
-    trial.m_probingShared = true;
-    trial.m_proof = true;
-    trial.m_templatesOnly = true;
-    trial.m_declKeyTrial = true;
-    trial.m_suppressImportRecording = true;
-    trial.m_logical = m_logical;
-    trial.m_sharedVerifyProbes = m_sharedVerifyProbes;
-    trial.m_symExprCheckBindings = m_symExprCheckBindings;
-    trial.m_symWhenCondBindings = m_symWhenCondBindings;
-    trial.m_symCallArgBindings = m_symCallArgBindings;
-    trial.m_declParamNeedsWitness = m_declParamNeedsWitness;
-    trial.m_declParamForceSpecialize = m_declParamForceSpecialize;
-    trial.m_typeDeclParamNeedsRuntime = m_typeDeclParamNeedsRuntime;
-    trial.checkDeclarations(m_contractInputs, ctx->scratch);
-    trial.m_hirMod = &ctx->scratch;
-    for (TypeId tid : trial.m_typeOrder) {
-        const TypeInfo& ti = trial.m_types.get(tid);
-        if (ti.genericBaseName.empty() && !ti.mangleName.empty()) {
-            ctx->mangleToType.emplace(ti.mangleName, tid);
+    for (const auto& [vt, bt] : m_varBoxClasses) {
+        if (bt == tid) {
+            return m_symTypes.internVarBox(valOrIfaceSym);
         }
     }
-    for (TypeId iid : trial.m_ifaceOrder) {
-        const TypeInfo& ti = trial.m_types.get(iid);
-        if (ti.genericBaseName.empty() && !ti.mangleName.empty()) {
-            ctx->mangleToType.emplace(ti.mangleName, iid);
+    for (const auto& [it, sw] : m_samWrappers) {
+        if (sw.classType == tid) {
+            return m_symTypes.internSam(valOrIfaceSym);
         }
     }
-    for (const auto& [name, list] : trial.m_genericTypes) {
-        (void)name;
-        for (const auto& gt : list) {
-            if (gt.astDecl != nullptr) {
-                ctx->genericTemplateByDecl.emplace(gt.astDecl, gt);
-            }
-        }
-    }
-    m_declTrial = std::move(ctx);
-    return m_declTrial.get();
+    return valOrIfaceSym;
 }
 
-namespace {
-TypeId mirrorBuiltinType(const TypeTable& src, TypeTable& dst, TypeId id) {
-    if (id == src.intType())
-        return dst.intType();
-    if (id == src.longType())
-        return dst.longType();
-    if (id == src.floatType())
-        return dst.floatType();
-    if (id == src.doubleType())
-        return dst.doubleType();
-    if (id == src.booleanType())
-        return dst.booleanType();
-    if (id == src.charType())
-        return dst.charType();
-    if (id == src.byteType())
-        return dst.byteType();
-    if (id == src.shortType())
-        return dst.shortType();
-    if (id == src.ubyteType())
-        return dst.ubyteType();
-    if (id == src.ushortType())
-        return dst.ushortType();
-    if (id == src.uintType())
-        return dst.uintType();
-    if (id == src.ulongType())
-        return dst.ulongType();
-    if (id == src.nintType())
-        return dst.nintType();
-    if (id == src.nuintType())
-        return dst.nuintType();
-    if (id == src.unitType())
-        return dst.unitType();
-    if (id == src.nothingType())
-        return dst.nothingType();
-    if (id == src.nullableNothingType())
-        return dst.nullableNothingType();
-    if (id == src.anyRefType())
-        return dst.anyRefType();
-    if (id == src.stringType())
-        return dst.stringType();
-    if (id == src.nativeHandleType())
-        return dst.nativeHandleType();
-    if (id == src.typeWitnessType())
-        return dst.typeWitnessType();
-    return INVALID_TYPE_ID;
-}
-} // namespace
-
-TypeId TypeChecker::mirrorTypeToTrial(DeclKeyTrialCtx& ctx, TypeId srcTid, std::unordered_map<TypeId, TypeId>& backMap, std::unordered_set<TypeId>& visiting) const {
-    if (!m_types.isValid(srcTid)) {
-        return INVALID_TYPE_ID;
-    }
-    auto& trial = *ctx.tc;
-    if (TypeId bt = mirrorBuiltinType(m_types, trial.m_types, srcTid); trial.m_types.isValid(bt)) {
-        return bt;
-    }
-    const TypeInfo& ti = m_types.get(srcTid);
-    if (ti.kind == TypeKind::Nullable) {
-        TypeId inner = mirrorTypeToTrial(ctx, ti.elemType, backMap, visiting);
-        return trial.m_types.isValid(inner) ? trial.m_types.internNullable(inner) : INVALID_TYPE_ID;
-    }
-    if (ti.kind == TypeKind::InlineArray) {
-        TypeId elem = mirrorTypeToTrial(ctx, ti.elemType, backMap, visiting);
-        return trial.m_types.isValid(elem) ? trial.m_types.internArray(elem, ti.arrayLen) : INVALID_TYPE_ID;
-    }
-    if (ti.kind == TypeKind::Range) {
-        TypeId elem = mirrorTypeToTrial(ctx, ti.elemType, backMap, visiting);
-        return trial.m_types.isValid(elem) ? trial.m_types.internRange(elem) : INVALID_TYPE_ID;
-    }
-    if (ti.kind == TypeKind::RawArray) {
-        TypeId elem = mirrorTypeToTrial(ctx, ti.elemType, backMap, visiting);
-        return trial.m_types.isValid(elem) ? trial.m_types.internRawArray(elem) : INVALID_TYPE_ID;
-    }
-    if (ti.kind == TypeKind::Function) {
-        std::vector<TypeId> ps;
-        ps.reserve(ti.funcParamTypes.size());
-        for (TypeId pt : ti.funcParamTypes) {
-            TypeId mp = mirrorTypeToTrial(ctx, pt, backMap, visiting);
-            if (!trial.m_types.isValid(mp)) {
-                return INVALID_TYPE_ID;
+SymTypeId TypeChecker::lookupSymTypeParam(const std::string& name, TypeId* outBound, std::string* outFile, const std::vector<const AstTypeName*>** outBoundAsts) const {
+    for (size_t si = m_symTypeParamStack.size(); si > 0u; --si) {
+        const auto& sc = m_symTypeParamStack[si - 1u];
+        auto it = sc.bindings.find(name);
+        if (it != sc.bindings.end()) {
+            if (outBound != nullptr) {
+                auto bit = sc.declBounds.find(name);
+                *outBound = (bit != sc.declBounds.end()) ? bit->second : INVALID_TYPE_ID;
             }
-            ps.push_back(mp);
-        }
-        TypeId ret = mirrorTypeToTrial(ctx, ti.funcReturnType, backMap, visiting);
-        if (!trial.m_types.isValid(ret)) {
-            return INVALID_TYPE_ID;
-        }
-        return trial.m_types.internFunction(ps, ret, ti.isReceiverFunc);
-    }
-    if (!visiting.insert(srcTid).second) {
-        return INVALID_TYPE_ID;
-    }
-    TypeId result = INVALID_TYPE_ID;
-    if (!ti.genericBaseName.empty()) {
-        const AstTypeDecl* declPtr = nullptr;
-        if (auto sit = m_structs.find(m_types.canonicalOf(srcTid)); sit != m_structs.end()) {
-            declPtr = sit->second.astDecl;
-        } else if (auto iit = m_interfaces.find(m_types.canonicalOf(srcTid)); iit != m_interfaces.end()) {
-            declPtr = iit->second.astDecl;
-        }
-        if (declPtr != nullptr) {
-            if (auto tit = ctx.genericTemplateByDecl.find(declPtr); tit != ctx.genericTemplateByDecl.end()) {
-                std::vector<TypeId> args;
-                args.reserve(ti.genericDisplayArgs.size());
-                bool ok = true;
-                for (TypeId ga : ti.genericDisplayArgs) {
-                    TypeId ma = mirrorTypeToTrial(ctx, ga, backMap, visiting);
-                    if (!trial.m_types.isValid(ma)) {
-                        ok = false;
-                        break;
-                    }
-                    args.push_back(ma);
-                }
-                if (ok) {
-                    std::string savedFile = trial.m_currentFile;
-                    size_t savedErr = ctx.diag.items().size();
-                    trial.m_currentFile = tit->second.sourceFile;
-                    result = trial.instantiateGenericType(tit->second.name, args, declPtr->loc, tit->second.sourceFile);
-                    ctx.diag.truncate(savedErr);
-                    trial.m_currentFile = savedFile;
-                }
+            if (outFile != nullptr) {
+                auto fit = sc.declFiles.find(name);
+                *outFile = (fit != sc.declFiles.end()) ? fit->second : std::string{};
             }
-        }
-    } else if (auto mit = ctx.mangleToType.find(ti.mangleName); mit != ctx.mangleToType.end()) {
-        result = mit->second;
-    } else if (ti.isLocal || ti.isAnonymous) {
-        // 局部或匿名类型未进入声明试检上下文，使用带接口信息的占位类型并在回映时还原
-        TypeId pid = trial.m_types.reserveClass(ti.name, "$decl_local_" + std::to_string(ctx.nextPlaceholderSeq++), false, false, false, false, false);
-        std::vector<TypeId> ifaces;
-        for (TypeId iid : ti.implementedInterfaces) {
-            TypeId mi = mirrorTypeToTrial(ctx, iid, backMap, visiting);
-            if (trial.m_types.isValid(mi) && trial.m_types.get(mi).kind == TypeKind::Interface) {
-                ifaces.push_back(mi);
+            if (outBoundAsts != nullptr) {
+                auto ait = sc.declBoundAsts.find(name);
+                *outBoundAsts = (ait != sc.declBoundAsts.end()) ? &ait->second : nullptr;
             }
+            return it->second;
         }
-        if (!ifaces.empty()) {
-            trial.m_types.setTypeInterfaces(pid, std::move(ifaces));
-        }
-        backMap.emplace(pid, srcTid);
-        result = pid;
     }
-    visiting.erase(srcTid);
-    return result;
+    return INVALID_SYM_TYPE_ID;
 }
 
-TypeId TypeChecker::mirrorTypeFromTrial(const DeclKeyTrialCtx& ctx, TypeId trialTid, const std::unordered_map<TypeId, TypeId>& backMap, std::unordered_set<TypeId>& visiting) {
-    const auto& trial = *ctx.tc;
-    if (!trial.m_types.isValid(trialTid)) {
-        return INVALID_TYPE_ID;
+std::string TypeChecker::formatSymType(SymTypeId id, bool forFuncSig) const {
+    return m_symTypes.format(id, forFuncSig, m_types);
+}
+
+SymTypeId TypeChecker::resolveSymTypeName(const AstTypeName& tn, const std::string& file) {
+    std::unordered_map<std::string, SymTypeId> emptyAlias;
+    std::unordered_set<const AstTypeAliasDecl*> activeAliases;
+    return resolveSymTypeNameImpl(tn, file, emptyAlias, activeAliases);
+}
+
+SymTypeId TypeChecker::resolveSymTypeNameImpl(const AstTypeName& tn, const std::string& file, const std::unordered_map<std::string, SymTypeId>& aliasBindings, std::unordered_set<const AstTypeAliasDecl*>& activeAliases) {
+    auto wrapNull = [&](SymTypeId base) -> SymTypeId {
+        if (!tn.isNullable || !m_symTypes.isValid(base)) {
+            return base;
+        }
+        const auto& n = m_symTypes.get(base);
+        if (n.kind == SymTypeKind::Concrete && n.concreteType == m_types.nothingType()) {
+            return m_symTypes.internConcreteLeaf(m_types.nullableNothingType());
+        }
+        return m_symTypes.internNullable(base);
+    };
+
+    if (!tn.precomputedLogicalSig.empty()) {
+        TypeId preTid = resolveLogicalTypeSignature(tn.precomputedLogicalSig, file);
+        if (m_types.isValid(preTid)) {
+            return wrapNull(concreteSym(preTid));
+        }
     }
-    if (auto bit = backMap.find(trialTid); bit != backMap.end()) {
-        return bit->second;
-    }
-    if (TypeId bt = mirrorBuiltinType(trial.m_types, m_types, trialTid); m_types.isValid(bt)) {
-        return bt;
-    }
-    const TypeInfo& ti = trial.m_types.get(trialTid);
-    if (ti.kind == TypeKind::Nullable) {
-        TypeId inner = mirrorTypeFromTrial(ctx, ti.elemType, backMap, visiting);
-        return m_types.isValid(inner) ? m_types.internNullable(inner) : INVALID_TYPE_ID;
-    }
-    if (ti.kind == TypeKind::InlineArray) {
-        TypeId elem = mirrorTypeFromTrial(ctx, ti.elemType, backMap, visiting);
-        return m_types.isValid(elem) ? m_types.internArray(elem, ti.arrayLen) : INVALID_TYPE_ID;
-    }
-    if (ti.kind == TypeKind::Range) {
-        TypeId elem = mirrorTypeFromTrial(ctx, ti.elemType, backMap, visiting);
-        return m_types.isValid(elem) ? m_types.internRange(elem) : INVALID_TYPE_ID;
-    }
-    if (ti.kind == TypeKind::RawArray) {
-        TypeId elem = mirrorTypeFromTrial(ctx, ti.elemType, backMap, visiting);
-        return m_types.isValid(elem) ? m_types.internRawArray(elem) : INVALID_TYPE_ID;
-    }
-    if (ti.kind == TypeKind::Function) {
-        std::vector<TypeId> ps;
-        ps.reserve(ti.funcParamTypes.size());
-        for (TypeId pt : ti.funcParamTypes) {
-            TypeId mp = mirrorTypeFromTrial(ctx, pt, backMap, visiting);
-            if (!m_types.isValid(mp)) {
-                return INVALID_TYPE_ID;
+
+    if (tn.isReceiverFuncType) {
+        SymTypeId recv = tn.receiverType ? resolveSymTypeNameImpl(*tn.receiverType, file, aliasBindings, activeAliases) : INVALID_SYM_TYPE_ID;
+        if (!m_symTypes.isValid(recv)) {
+            return INVALID_SYM_TYPE_ID;
+        }
+        std::vector<SymTypeId> ps;
+        ps.reserve(1u + tn.funcParamTypes.size());
+        ps.push_back(recv);
+        for (const auto& ptn : tn.funcParamTypes) {
+            SymTypeId sp = resolveSymTypeNameImpl(ptn, file, aliasBindings, activeAliases);
+            if (!m_symTypes.isValid(sp)) {
+                return INVALID_SYM_TYPE_ID;
             }
-            ps.push_back(mp);
+            ps.push_back(sp);
         }
-        TypeId ret = mirrorTypeFromTrial(ctx, ti.funcReturnType, backMap, visiting);
-        if (!m_types.isValid(ret)) {
-            return INVALID_TYPE_ID;
-        }
-        return m_types.internFunction(ps, ret, ti.isReceiverFunc);
+        SymTypeId ret = tn.funcReturnType ? resolveSymTypeNameImpl(*tn.funcReturnType, file, aliasBindings, activeAliases) : m_symTypes.internConcreteLeaf(m_types.unitType());
+        return wrapNull(m_symTypes.internFunction(true, ps, ret));
     }
-    if (!visiting.insert(trialTid).second) {
-        return INVALID_TYPE_ID;
-    }
-    TypeId result = INVALID_TYPE_ID;
-    if (!ti.genericBaseName.empty()) {
-        const AstTypeDecl* declPtr = nullptr;
-        std::string declFile;
-        if (auto sit = trial.m_structs.find(trial.m_types.canonicalOf(trialTid)); sit != trial.m_structs.end()) {
-            declPtr = sit->second.astDecl;
-            declFile = sit->second.sourceFile;
-        } else if (auto iit = trial.m_interfaces.find(trial.m_types.canonicalOf(trialTid)); iit != trial.m_interfaces.end()) {
-            declPtr = iit->second.astDecl;
-            declFile = iit->second.sourceFile;
+
+    if (tn.isFuncType) {
+        std::vector<SymTypeId> ps;
+        ps.reserve(tn.funcParamTypes.size());
+        for (const auto& ptn : tn.funcParamTypes) {
+            SymTypeId sp = resolveSymTypeNameImpl(ptn, file, aliasBindings, activeAliases);
+            if (!m_symTypes.isValid(sp)) {
+                return INVALID_SYM_TYPE_ID;
+            }
+            ps.push_back(sp);
         }
-        if (declPtr != nullptr) {
-            std::vector<TypeId> args;
-            args.reserve(ti.genericDisplayArgs.size());
+        SymTypeId ret = tn.funcReturnType ? resolveSymTypeNameImpl(*tn.funcReturnType, file, aliasBindings, activeAliases) : m_symTypes.internConcreteLeaf(m_types.unitType());
+        return wrapNull(m_symTypes.internFunction(false, ps, ret));
+    }
+
+    if (tn.name == "InlineArray") {
+        if (tn.typeArgs.size() != 1u || !tn.arrayLenExpr) {
+            return INVALID_SYM_TYPE_ID;
+        }
+        SymTypeId elem = resolveSymTypeNameImpl(tn.typeArgs[0], file, aliasBindings, activeAliases);
+        ConstVal lenVal;
+        if (!m_symTypes.isValid(elem) || !evalConstExpr(*tn.arrayLenExpr, m_types.intType(), lenVal, file) || lenVal.kind != ConstVal::Kind::Int) {
+            return INVALID_SYM_TYPE_ID;
+        }
+        int32_t n = static_cast<int32_t>(static_cast<uint32_t>(lenVal.intBits));
+        return n >= 1 ? wrapNull(m_symTypes.internInlineArray(elem, static_cast<uint32_t>(n))) : INVALID_SYM_TYPE_ID;
+    }
+
+    if (tn.name == "RawArray") {
+        if (tn.typeArgs.size() != 1u || tn.arrayLenExpr != nullptr) {
+            return INVALID_SYM_TYPE_ID;
+        }
+        SymTypeId elem = resolveSymTypeNameImpl(tn.typeArgs[0], file, aliasBindings, activeAliases);
+        return m_symTypes.isValid(elem) ? wrapNull(m_symTypes.internRawArray(elem)) : INVALID_SYM_TYPE_ID;
+    }
+
+    if (tn.name == "AnyValue") {
+        return INVALID_SYM_TYPE_ID;
+    }
+    if (tn.name == "Nothing" && tn.isNullable) {
+        return INVALID_SYM_TYPE_ID;
+    }
+
+    if (tn.typeArgs.empty() && tn.arrayLenExpr == nullptr) {
+        if (auto ait = aliasBindings.find(tn.name); ait != aliasBindings.end()) {
+            return wrapNull(ait->second);
+        }
+        if (SymTypeId tp = lookupSymTypeParam(tn.name); m_symTypes.isValid(tp)) {
+            return wrapNull(tp);
+        }
+    }
+
+    if (!tn.typeArgs.empty()) {
+        // 泛型 typealias：无深度截断递归展开（以活跃声明集合防环），保留外层形参来源
+        if (const auto* tai = lookupTypeAliasInfo(tn.name, file); tai != nullptr && tai->decl != nullptr && !tai->decl->typeParams.empty()) {
+            if (tai->decl->typeParams.size() != tn.typeArgs.size() || !activeAliases.insert(tai->decl).second) {
+                return INVALID_SYM_TYPE_ID;
+            }
+            std::unordered_map<std::string, SymTypeId> innerAlias;
             bool ok = true;
-            for (TypeId ga : ti.genericDisplayArgs) {
-                TypeId ma = mirrorTypeFromTrial(ctx, ga, backMap, visiting);
-                if (!m_types.isValid(ma)) {
+            for (size_t i = 0; i < tn.typeArgs.size(); ++i) {
+                SymTypeId arg = resolveSymTypeNameImpl(tn.typeArgs[i], file, aliasBindings, activeAliases);
+                if (!m_symTypes.isValid(arg)) {
                     ok = false;
                     break;
                 }
-                args.push_back(ma);
+                innerAlias.emplace(tai->decl->typeParams[i].name, arg);
             }
-            if (ok) {
-                std::string savedFile = m_currentFile;
-                m_currentFile = declFile;
-                result = instantiateGenericType(ti.genericBaseName, args, declPtr->loc, declFile);
-                m_currentFile = savedFile;
+            SymTypeId res = ok ? resolveSymTypeNameImpl(tai->decl->targetType, tai->sourceFile, innerAlias, activeAliases) : INVALID_SYM_TYPE_ID;
+            activeAliases.erase(tai->decl);
+            return wrapNull(res);
+        }
+        if (const GenericTypeTemplate* tmpl = lookupGenericTypeTemplate(tn.name, file); tmpl != nullptr) {
+            std::vector<SymTypeId> args;
+            args.reserve(tn.typeArgs.size());
+            for (const auto& ta : tn.typeArgs) {
+                SymTypeId sa = resolveSymTypeNameImpl(ta, file, aliasBindings, activeAliases);
+                if (!m_symTypes.isValid(sa)) {
+                    return INVALID_SYM_TYPE_ID;
+                }
+                args.push_back(sa);
+            }
+            if (tmpl->name == "Array" && tmpl->ownerModule == "std" && args.size() == 1u) {
+                return wrapNull(m_symTypes.internBuiltinArray(args[0]));
+            }
+            std::string declMangle = tmpl->ownerNamespace.empty() ? tmpl->name : (tmpl->ownerNamespace + "." + tmpl->name);
+            return wrapNull(m_symTypes.internGeneric(declMangle, args));
+        }
+        if (tn.name == "Boxed" && tn.typeArgs.size() == 1u) {
+            SymTypeId vt = resolveSymTypeNameImpl(tn.typeArgs[0], file, aliasBindings, activeAliases);
+            return m_symTypes.isValid(vt) ? wrapNull(m_symTypes.internGeneric("Boxed", {vt})) : INVALID_SYM_TYPE_ID;
+        }
+        return INVALID_SYM_TYPE_ID;
+    }
+
+    if (lookupGenericTypeTemplate(tn.name, file) != nullptr) {
+        return INVALID_SYM_TYPE_ID;
+    }
+
+    TypeId builtin = m_types.lookupBuiltin(tn.name);
+    if (builtin == INVALID_TYPE_ID && tn.name.size() > 4u && tn.name.compare(0, 4, "std.") == 0) {
+        builtin = m_types.lookupBuiltin(tn.name.substr(4));
+    }
+    if (builtin == INVALID_TYPE_ID) {
+        const FileScope* curFs = file.empty() ? currentFileScope() : fileScopeByPath(file);
+        if (curFs != nullptr) {
+            auto exIt = curFs->exactImports.find(tn.name);
+            if (exIt != curFs->exactImports.end() && exIt->second.first == "std") {
+                builtin = m_types.lookupBuiltin(exIt->second.second);
             }
         }
-    } else {
-        for (TypeId tid : m_typeOrder) {
-            if (m_types.get(tid).mangleName == ti.mangleName) {
-                result = tid;
-                break;
-            }
+    }
+    if (builtin != INVALID_TYPE_ID) {
+        return wrapNull(m_symTypes.internConcreteLeaf(builtin));
+    }
+    if (const auto* tai = lookupTypeAliasInfo(tn.name, file); tai != nullptr && tai->decl != nullptr && tai->decl->typeParams.empty()) {
+        if (auto cit = m_symTypeAliasCache.find(tai->decl); cit != m_symTypeAliasCache.end()) {
+            return wrapNull(cit->second);
         }
-        if (!m_types.isValid(result)) {
-            for (TypeId iid : m_ifaceOrder) {
-                if (m_types.get(iid).mangleName == ti.mangleName) {
-                    result = iid;
+        if (!activeAliases.insert(tai->decl).second) {
+            return INVALID_SYM_TYPE_ID;
+        }
+        std::unordered_map<std::string, SymTypeId> emptyInner;
+        SymTypeId res = resolveSymTypeNameImpl(tai->decl->targetType, tai->sourceFile, emptyInner, activeAliases);
+        activeAliases.erase(tai->decl);
+        if (m_symTypes.isValid(res)) {
+            m_symTypeAliasCache.emplace(tai->decl, res);
+        }
+        return wrapNull(res);
+    }
+    TypeId found = lookupNamedType(tn.name, file);
+    if (found != INVALID_TYPE_ID) {
+        return wrapNull(concreteSym(found));
+    }
+    return INVALID_SYM_TYPE_ID;
+}
+
+SymTypeId TypeChecker::commonBranchSymType(SymTypeId sa, SymTypeId sb, TypeId concreteCommon) {
+    if (!m_symTypeActive) {
+        return concreteSym(concreteCommon);
+    }
+    if (!m_symTypes.isValid(sa) || !m_symTypes.isValid(sb)) {
+        return m_symTypes.unknown();
+    }
+    if (sa == sb) {
+        return sa;
+    }
+    const auto& na = m_symTypes.get(sa);
+    const auto& nb = m_symTypes.get(sb);
+    if (na.kind == SymTypeKind::Concrete && na.concreteType == m_types.nothingType()) {
+        return sb;
+    }
+    if (nb.kind == SymTypeKind::Concrete && nb.concreteType == m_types.nothingType()) {
+        return sa;
+    }
+    if (na.kind == SymTypeKind::Concrete && na.concreteType == m_types.nullableNothingType()) {
+        return m_symTypes.internNullable(sb);
+    }
+    if (nb.kind == SymTypeKind::Concrete && nb.concreteType == m_types.nullableNothingType()) {
+        return m_symTypes.internNullable(sa);
+    }
+    if (m_symTypes.containsUnknown(sa) || m_symTypes.containsUnknown(sb)) {
+        return m_symTypes.unknown();
+    }
+    if (m_symTypes.containsInstDependent(sa) || m_symTypes.containsInstDependent(sb)) {
+        return m_symTypes.instDependent();
+    }
+    // 同一形参的非空与可空分支（如 A 与 A?）可精确合并为 A?，避免丢失形参来源
+    SymTypeId ua = m_symTypes.unwrapNullable(sa);
+    SymTypeId ub = m_symTypes.unwrapNullable(sb);
+    if (ua == ub && (na.kind == SymTypeKind::Nullable || nb.kind == SymTypeKind::Nullable)) {
+        return m_symTypes.internNullable(ua);
+    }
+    if (m_symTypes.dependsOnTypeParam(sa) || m_symTypes.dependsOnTypeParam(sb)) {
+        return m_symTypes.instDependent();
+    }
+    return m_types.isValid(concreteCommon) ? concreteSym(concreteCommon) : m_symTypes.unknown();
+}
+
+bool TypeChecker::isAnyArgSymParamDependent(const std::vector<SymTypeId>& argSyms) const {
+    for (SymTypeId s : argSyms) {
+        if (m_symTypes.dependsOnTypeParam(s) || m_symTypes.containsUnproven(s)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool TypeChecker::canSymArgOverlapParam(SymTypeId argSym, TypeId expectedParamType) const {
+    if (!m_symTypes.isValid(argSym) || !m_types.isValid(expectedParamType)) {
+        return true;
+    }
+    if (m_symTypes.isInstDependent(argSym) || m_symTypes.isUnknown(argSym)) {
+        return true;
+    }
+    const auto& n = m_symTypes.get(argSym);
+    switch (n.kind) {
+    case SymTypeKind::Concrete:
+        return n.concreteType == expectedParamType || m_types.isSubtype(n.concreteType, expectedParamType);
+    case SymTypeKind::TypeParam: {
+        // 严格依据形参声明上界判断重叠性，绝不使用当前触发实例的具体实参（保证与实例化顺序无关）
+        const std::vector<const AstTypeName*>* boundAsts = nullptr;
+        std::string boundFile;
+        TypeId boundTid = INVALID_TYPE_ID;
+        for (size_t si = m_symTypeParamStack.size(); si > 0u; --si) {
+            const auto& sc = m_symTypeParamStack[si - 1u];
+            for (const auto& [pname, psym] : sc.bindings) {
+                if (psym == argSym) {
+                    if (auto bit = sc.declBounds.find(pname); bit != sc.declBounds.end()) {
+                        boundTid = bit->second;
+                    }
+                    if (auto fit = sc.declFiles.find(pname); fit != sc.declFiles.end()) {
+                        boundFile = fit->second;
+                    }
+                    if (auto ait = sc.declBoundAsts.find(pname); ait != sc.declBoundAsts.end()) {
+                        boundAsts = &ait->second;
+                    }
                     break;
                 }
             }
+            if (boundAsts != nullptr || m_types.isValid(boundTid)) {
+                break;
+            }
         }
+        (void)boundFile;
+        TypeId expUnwrap = m_types.unwrapNullable(expectedParamType);
+        bool hasAnyValue = false;
+        bool hasAnyRef = false;
+        if (boundAsts != nullptr) {
+            for (const AstTypeName* btn : *boundAsts) {
+                if (btn == nullptr) {
+                    continue;
+                }
+                if (btn->name == "AnyValue" && btn->typeArgs.empty() && !btn->isFuncType) {
+                    hasAnyValue = true;
+                } else if (btn->name == "AnyRef" && btn->typeArgs.empty() && !btn->isFuncType) {
+                    hasAnyRef = true;
+                }
+            }
+        }
+        if (hasAnyValue) {
+            const TypeInfo& eti = m_types.get(expUnwrap);
+            if (m_types.isReference(expUnwrap) && eti.kind != TypeKind::Interface) {
+                return false;
+            }
+            return true;
+        }
+        if (hasAnyRef && !m_types.isValid(boundTid)) {
+            return m_types.isReference(expUnwrap);
+        }
+        if (!m_types.isValid(boundTid)) {
+            // 无约束形参可实例化为任意值或引用类型
+            return true;
+        }
+        TypeId bUnwrap = m_types.unwrapNullable(boundTid);
+        if (m_types.isReference(bUnwrap)) {
+            if (!m_types.isReference(expUnwrap)) {
+                return false;
+            }
+            if (bUnwrap == m_types.anyRefType() || expUnwrap == m_types.anyRefType()) {
+                return true;
+            }
+            const TypeInfo& bti = m_types.get(bUnwrap);
+            const TypeInfo& eti = m_types.get(expUnwrap);
+            if (bti.kind == TypeKind::Interface || eti.kind == TypeKind::Interface) {
+                return true;
+            }
+            return bUnwrap == expUnwrap || m_types.isSubtype(bUnwrap, expUnwrap) || m_types.isSubtype(expUnwrap, bUnwrap);
+        }
+        return bUnwrap == expUnwrap || m_types.isSubtype(bUnwrap, expUnwrap) || m_types.isSubtype(expUnwrap, bUnwrap);
     }
-    visiting.erase(trialTid);
-    return result;
+    case SymTypeKind::Nullable: {
+        if (m_types.isNullable(expectedParamType)) {
+            return canSymArgOverlapParam(n.elem, m_types.unwrapNullable(expectedParamType));
+        }
+        return m_types.isReference(expectedParamType) ? canSymArgOverlapParam(n.elem, expectedParamType) : false;
+    }
+    case SymTypeKind::InlineArray: {
+        const TypeInfo& eti = m_types.get(m_types.unwrapNullable(expectedParamType));
+        return eti.kind == TypeKind::InlineArray && eti.arrayLen == n.arrayLen && canSymArgOverlapParam(n.elem, eti.elemType);
+    }
+    case SymTypeKind::Range: {
+        const TypeInfo& eti = m_types.get(m_types.unwrapNullable(expectedParamType));
+        return eti.kind == TypeKind::Range && canSymArgOverlapParam(n.elem, eti.elemType);
+    }
+    case SymTypeKind::RawArray: {
+        const TypeInfo& eti = m_types.get(m_types.unwrapNullable(expectedParamType));
+        return eti.kind == TypeKind::RawArray && canSymArgOverlapParam(n.elem, eti.elemType);
+    }
+    case SymTypeKind::BuiltinArray: {
+        TypeId eu = m_types.unwrapNullable(expectedParamType);
+        const TypeInfo& eti = m_types.get(eu);
+        if (eu == m_types.anyRefType() || eti.kind == TypeKind::Interface) {
+            return true;
+        }
+        return eti.kind == TypeKind::Class && eti.isBuiltinArray && canSymArgOverlapParam(n.elem, m_types.builtinArrayElemType(eu));
+    }
+    case SymTypeKind::Function: {
+        TypeId eu = m_types.unwrapNullable(expectedParamType);
+        const TypeInfo& eti = m_types.get(eu);
+        if (eu == m_types.anyRefType() || eti.kind == TypeKind::Interface) {
+            return true;
+        }
+        if (eti.kind != TypeKind::Function || eti.isReceiverFunc != n.isReceiverFunc || eti.funcParamTypes.size() != n.args.size()) {
+            return false;
+        }
+        for (size_t i = 0; i < n.args.size(); ++i) {
+            if (!canSymArgOverlapParam(n.args[i], eti.funcParamTypes[i])) {
+                return false;
+            }
+        }
+        return canSymArgOverlapParam(n.ret, eti.funcReturnType);
+    }
+    case SymTypeKind::Generic: {
+        TypeId eu = m_types.unwrapNullable(expectedParamType);
+        const TypeInfo& eti = m_types.get(eu);
+        if (eu == m_types.anyRefType() || eti.kind == TypeKind::Interface) {
+            return true;
+        }
+        std::string expBase = !eti.genericDeclMangle.empty() ? eti.genericDeclMangle : (!eti.mangleName.empty() ? eti.mangleName.substr(0, eti.mangleName.find('$')) : eti.genericBaseName);
+        expBase = TypeTable::stripPrivateFileTag(expBase);
+        if (eti.genericBaseName.empty() || expBase != n.declMangle || eti.genericDisplayArgs.size() != n.args.size()) {
+            return false;
+        }
+        for (size_t i = 0; i < n.args.size(); ++i) {
+            if (!canSymArgOverlapParam(n.args[i], eti.genericDisplayArgs[i])) {
+                return false;
+            }
+        }
+        return true;
+    }
+    default:
+        return true;
+    }
 }
 
-void TypeChecker::inferGenericViewFieldTypes(const AstTypeDecl& decl, const GenericTypeTemplate& tmpl, const std::vector<TypeId>& rawArgs, TypeId viewTid) {
-    DeclKeyTrialCtx* ctx = ensureDeclKeyTrial();
-    if (ctx == nullptr) {
+void TypeChecker::unifySymTypeName(const AstTypeName& pattern, SymTypeId actualSym, const std::string& file, const std::unordered_set<std::string>& paramSet, std::unordered_map<std::string, SymTypeId>& inferred,
+                                   std::unordered_set<const AstTypeAliasDecl*>& activeAliases, std::unordered_set<SymTypeId>& visiting) {
+    if (!m_symTypes.isValid(actualSym)) {
+        if (!pattern.isFuncType && !pattern.isReceiverFuncType && pattern.typeArgs.empty() && pattern.arrayLenExpr == nullptr && paramSet.contains(pattern.name)) {
+            inferred[pattern.name] = m_symTypes.unknown();
+        }
         return;
     }
-    auto tit = ctx->genericTemplateByDecl.find(&decl);
-    if (tit == ctx->genericTemplateByDecl.end()) {
+    // 防止自引用泛型或父接口环路导致无限递归
+    if (!visiting.insert(actualSym).second) {
         return;
     }
-    auto& trial = *ctx->tc;
-    std::unordered_map<TypeId, TypeId> backMap;
-    std::unordered_set<TypeId> visiting;
-    std::vector<TypeId> trialArgs;
-    trialArgs.reserve(rawArgs.size());
-    for (TypeId arg : rawArgs) {
-        TypeId ma = mirrorTypeToTrial(*ctx, arg, backMap, visiting);
-        if (!trial.m_types.isValid(ma)) {
+    struct VisitGuard {
+        std::unordered_set<SymTypeId>& s;
+        SymTypeId id;
+        ~VisitGuard() {
+            s.erase(id);
+        }
+    } guard{visiting, actualSym};
+
+    auto mergeBinding = [&](const std::string& pname, SymTypeId cand) {
+        if (!m_symTypes.isValid(cand)) {
+            inferred[pname] = m_symTypes.unknown();
             return;
         }
-        trialArgs.push_back(ma);
-    }
-    trial.m_hirMod = &ctx->scratch;
-    std::string savedFile = trial.m_currentFile;
-    size_t savedErr = ctx->diag.items().size();
-    trial.m_currentFile = tit->second.sourceFile;
-    TypeId trialTid = trial.instantiateGenericType(tit->second.name, trialArgs, decl.loc, tit->second.sourceFile);
-    if (trial.m_types.isValid(trialTid)) {
-        GenericTypeArgScope scope;
-        for (size_t i = 0; i < decl.typeParams.size() && i < trialArgs.size(); ++i) {
-            scope.bindings[decl.typeParams[i].name] = trialArgs[i];
+        auto it = inferred.find(pname);
+        if (it == inferred.end()) {
+            inferred.emplace(pname, cand);
+            return;
         }
-        bool savedInGen = trial.m_inGenericInstantiation;
-        trial.m_typeParamStack.push_back(scope);
-        trial.m_inGenericInstantiation = true;
-        trial.inferOneTypeUntypedProperties(trialTid, ctx->scratch);
-        trial.m_inGenericInstantiation = savedInGen;
-        trial.m_typeParamStack.pop_back();
-    }
-    ctx->diag.truncate(savedErr);
-    trial.m_currentFile = savedFile;
-    auto sit = trial.m_structs.find(trialTid);
-    if (sit == trial.m_structs.end()) {
+        if (it->second == cand) {
+            return;
+        }
+        SymTypeId merged = commonBranchSymType(it->second, cand, INVALID_TYPE_ID);
+        it->second = m_symTypes.isValid(merged) ? merged : m_symTypes.unknown();
+    };
+
+    const SymTypeNode actualNode = m_symTypes.get(actualSym);
+    if (actualNode.kind == SymTypeKind::Sam) {
+        unifySymTypeName(pattern, actualNode.elem, file, paramSet, inferred, activeAliases, visiting);
         return;
     }
-    // 先收集所有回映后的类型，避免 instantiateGenericType 修改 m_structs 造成引用失效
-    std::vector<std::pair<std::string, TypeId>> inferredFields;
-    for (const auto& bf : decl.bodyFields) {
-        if (bf.hasTypeAnnot || bf.initExpr == nullptr) {
-            continue;
-        }
-        auto pit = sit->second.props.find(bf.name);
-        if (pit == sit->second.props.end() || !trial.m_types.isValid(pit->second.type)) {
-            continue;
-        }
-        std::unordered_set<TypeId> backVisiting;
-        TypeId mapped = mirrorTypeFromTrial(*ctx, pit->second.type, backMap, backVisiting);
-        if (m_types.isValid(mapped)) {
-            inferredFields.emplace_back(bf.name, mapped);
+
+    if (pattern.isNullable && actualNode.kind == SymTypeKind::Nullable) {
+        AstTypeName innerPat = pattern;
+        innerPat.isNullable = false;
+        unifySymTypeName(innerPat, actualNode.elem, file, paramSet, inferred, activeAliases, visiting);
+        return;
+    }
+    if (pattern.isNullable && actualNode.kind == SymTypeKind::Concrete && actualNode.concreteType == m_types.nullableNothingType()) {
+        return;
+    }
+    if (pattern.isNullable && actualNode.kind != SymTypeKind::Nullable) {
+        AstTypeName innerPat = pattern;
+        innerPat.isNullable = false;
+        unifySymTypeName(innerPat, actualSym, file, paramSet, inferred, activeAliases, visiting);
+        return;
+    }
+
+    // 形参匹配：直接保留调用方符号类型来源（含形参、嵌套泛型、可空、函数及 Unknown/InstDependent）
+    if (!pattern.isFuncType && !pattern.isReceiverFuncType && pattern.typeArgs.empty() && pattern.arrayLenExpr == nullptr && paramSet.contains(pattern.name)) {
+        mergeBinding(pattern.name, actualSym);
+        return;
+    }
+
+    // 展平 typealias，避免别名包装丢失内层形参位置
+    if (!pattern.isFuncType && !pattern.isReceiverFuncType && pattern.arrayLenExpr == nullptr) {
+        if (const auto* tai = lookupTypeAliasInfo(pattern.name, file); tai != nullptr && tai->decl != nullptr) {
+            if (tai->decl->typeParams.empty() && pattern.typeArgs.empty()) {
+                if (activeAliases.insert(tai->decl).second) {
+                    unifySymTypeName(tai->decl->targetType, actualSym, tai->sourceFile, paramSet, inferred, activeAliases, visiting);
+                    activeAliases.erase(tai->decl);
+                }
+                return;
+            }
+            if (!tai->decl->typeParams.empty() && tai->decl->typeParams.size() == pattern.typeArgs.size()) {
+                if (activeAliases.insert(tai->decl).second) {
+                    std::unordered_map<std::string, AstTypeName> aliasMap;
+                    for (size_t i = 0; i < tai->decl->typeParams.size(); ++i) {
+                        aliasMap.emplace(tai->decl->typeParams[i].name, pattern.typeArgs[i]);
+                    }
+                    auto substAst = [&](auto& self, const AstTypeName& t) -> AstTypeName {
+                        if (!t.isFuncType && !t.isReceiverFuncType && t.typeArgs.empty() && t.arrayLenExpr == nullptr) {
+                            if (auto ait = aliasMap.find(t.name); ait != aliasMap.end()) {
+                                AstTypeName r = ait->second;
+                                r.isNullable = r.isNullable || t.isNullable;
+                                return r;
+                            }
+                        }
+                        AstTypeName r = t;
+                        for (auto& ta : r.typeArgs) {
+                            ta = self(self, ta);
+                        }
+                        for (auto& pt : r.funcParamTypes) {
+                            pt = self(self, pt);
+                        }
+                        if (r.funcReturnType) {
+                            r.funcReturnType = std::make_shared<AstTypeName>(self(self, *r.funcReturnType));
+                        }
+                        return r;
+                    };
+                    AstTypeName expanded = substAst(substAst, tai->decl->targetType);
+                    unifySymTypeName(expanded, actualSym, tai->sourceFile, paramSet, inferred, activeAliases, visiting);
+                    activeAliases.erase(tai->decl);
+                }
+                return;
+            }
         }
     }
-    auto vit = m_structs.find(viewTid);
-    if (vit != m_structs.end()) {
-        for (auto& [fname, ftype] : inferredFields) {
-            vit->second.logicalFieldTypes[fname] = ftype;
+
+    if (actualNode.kind == SymTypeKind::Unknown || actualNode.kind == SymTypeKind::InstDependent) {
+        SymTypeId mark = (actualNode.kind == SymTypeKind::Unknown) ? m_symTypes.unknown() : m_symTypes.instDependent();
+        auto markAll = [&](auto& self, const AstTypeName& p) -> void {
+            if (!p.isFuncType && !p.isReceiverFuncType && p.typeArgs.empty() && p.arrayLenExpr == nullptr && paramSet.contains(p.name)) {
+                mergeBinding(p.name, mark);
+                return;
+            }
+            for (const auto& ta : p.typeArgs) {
+                self(self, ta);
+            }
+            for (const auto& pt : p.funcParamTypes) {
+                self(self, pt);
+            }
+            if (p.funcReturnType) {
+                self(self, *p.funcReturnType);
+            }
+        };
+        markAll(markAll, pattern);
+        return;
+    }
+
+    if (pattern.isFuncType || pattern.isReceiverFuncType) {
+        if (actualNode.kind == SymTypeKind::Function && actualNode.isReceiverFunc == pattern.isReceiverFuncType && actualNode.args.size() == pattern.funcParamTypes.size()) {
+            for (size_t i = 0; i < pattern.funcParamTypes.size(); ++i) {
+                unifySymTypeName(pattern.funcParamTypes[i], actualNode.args[i], file, paramSet, inferred, activeAliases, visiting);
+            }
+            if (pattern.funcReturnType) {
+                unifySymTypeName(*pattern.funcReturnType, actualNode.ret, file, paramSet, inferred, activeAliases, visiting);
+            }
+        }
+        return;
+    }
+
+    if (pattern.name == "InlineArray" && pattern.typeArgs.size() == 1u) {
+        if (actualNode.kind == SymTypeKind::InlineArray) {
+            unifySymTypeName(pattern.typeArgs[0], actualNode.elem, file, paramSet, inferred, activeAliases, visiting);
+        }
+        return;
+    }
+    if (pattern.name == "RawArray" && pattern.typeArgs.size() == 1u) {
+        if (actualNode.kind == SymTypeKind::RawArray) {
+            unifySymTypeName(pattern.typeArgs[0], actualNode.elem, file, paramSet, inferred, activeAliases, visiting);
+        }
+        return;
+    }
+    if (pattern.name == "Range" && pattern.typeArgs.size() == 1u) {
+        if (actualNode.kind == SymTypeKind::Range) {
+            unifySymTypeName(pattern.typeArgs[0], actualNode.elem, file, paramSet, inferred, activeAliases, visiting);
+        }
+        return;
+    }
+
+    if (pattern.typeArgs.empty()) {
+        return;
+    }
+
+    std::string patBase;
+    if (const GenericTypeTemplate* tmpl = lookupGenericTypeTemplate(pattern.name, file); tmpl != nullptr) {
+        patBase = tmpl->ownerNamespace.empty() ? tmpl->name : (tmpl->ownerNamespace + "." + tmpl->name);
+    } else {
+        patBase = TypeTable::stripPrivateFileTag(pattern.name);
+    }
+    patBase = TypeTable::stripPrivateFileTag(patBase);
+
+    if (actualNode.kind == SymTypeKind::BuiltinArray) {
+        if (patBase == "std.Array" && pattern.typeArgs.size() == 1u) {
+            unifySymTypeName(pattern.typeArgs[0], actualNode.elem, file, paramSet, inferred, activeAliases, visiting);
+        }
+        return;
+    }
+
+    auto findCanonByDeclMangle = [&](const std::string& dm) -> TypeId {
+        for (TypeId tid : m_typeOrder) {
+            TypeId c = m_types.canonicalOf(tid);
+            const TypeInfo& ti = m_types.get(c);
+            std::string cur = !ti.genericDeclMangle.empty() ? ti.genericDeclMangle : (!ti.mangleName.empty() ? ti.mangleName.substr(0, ti.mangleName.find('$')) : ti.genericBaseName);
+            if (TypeTable::stripPrivateFileTag(cur) == dm) {
+                return c;
+            }
+        }
+        for (TypeId iid : m_ifaceOrder) {
+            TypeId c = m_types.canonicalOf(iid);
+            const TypeInfo& ti = m_types.get(c);
+            std::string cur = !ti.genericDeclMangle.empty() ? ti.genericDeclMangle : (!ti.mangleName.empty() ? ti.mangleName.substr(0, ti.mangleName.find('$')) : ti.genericBaseName);
+            if (TypeTable::stripPrivateFileTag(cur) == dm) {
+                return c;
+            }
+        }
+        return INVALID_TYPE_ID;
+    };
+
+    if (actualNode.kind == SymTypeKind::Generic) {
+        if (actualNode.declMangle == patBase && actualNode.args.size() == pattern.typeArgs.size()) {
+            for (size_t i = 0; i < pattern.typeArgs.size(); ++i) {
+                unifySymTypeName(pattern.typeArgs[i], actualNode.args[i], file, paramSet, inferred, activeAliases, visiting);
+            }
+            return;
+        }
+        // 沿着实际泛型的父接口符号列表向上匹配（如 ArrayList<A> 匹配 List<Z>）
+        TypeId canon = findCanonByDeclMangle(actualNode.declMangle);
+        if (m_types.isValid(canon)) {
+            const std::vector<SymTypeId>* supers = nullptr;
+            if (auto sit = m_structs.find(canon); sit != m_structs.end()) {
+                supers = &sit->second.superIfaceSymTypes;
+            } else if (auto iit = m_interfaces.find(canon); iit != m_interfaces.end()) {
+                supers = &iit->second.superIfaceSymTypes;
+            }
+            if (supers != nullptr) {
+                for (SymTypeId supSym : *supers) {
+                    if (!m_symTypes.isValid(supSym)) {
+                        continue;
+                    }
+                    const SymTypeNode sn = m_symTypes.get(supSym);
+                    if (sn.kind == SymTypeKind::Generic && sn.declMangle == patBase && sn.args.size() == pattern.typeArgs.size()) {
+                        SymTypeId substSup = m_symTypes.substitute(supSym, actualNode.args, {});
+                        if (m_symTypes.isValid(substSup)) {
+                            unifySymTypeName(pattern, substSup, file, paramSet, inferred, activeAliases, visiting);
+                        }
+                        return;
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    if (actualNode.kind == SymTypeKind::Concrete && m_types.isValid(actualNode.concreteType)) {
+        const TypeInfo& ti = m_types.get(actualNode.concreteType);
+        for (TypeId iid : ti.implementedInterfaces) {
+            const TypeInfo& iti = m_types.get(iid);
+            std::string ibase = !iti.genericDeclMangle.empty() ? iti.genericDeclMangle : (!iti.mangleName.empty() ? iti.mangleName.substr(0, iti.mangleName.find('$')) : iti.genericBaseName);
+            if (!iti.genericBaseName.empty() && TypeTable::stripPrivateFileTag(ibase) == patBase && iti.genericDisplayArgs.size() == pattern.typeArgs.size()) {
+                SymTypeId ifaceSym = m_symTypes.fromTypeId(m_types, iid);
+                unifySymTypeName(pattern, ifaceSym, file, paramSet, inferred, activeAliases, visiting);
+                return;
+            }
         }
     }
-    (void)tmpl;
+}
+
+bool TypeChecker::tryInferGenericSymArgs(const std::vector<AstTypeParam>& tps, const AstTypeName* receiverAst, SymTypeId actualRecvSym, const std::vector<AstParam>& params, const std::vector<SymTypeId>& argSyms, const AstTypeName* retAst,
+                                         SymTypeId expectedRetSym, const std::vector<SymTypeId>& explicitSymArgs, const std::string& file, std::vector<SymTypeId>& outArgs) {
+    outArgs.assign(tps.size(), INVALID_SYM_TYPE_ID);
+    if (!explicitSymArgs.empty()) {
+        if (explicitSymArgs.size() != tps.size()) {
+            return false;
+        }
+        outArgs = explicitSymArgs;
+        return true;
+    }
+    std::unordered_set<std::string> paramSet;
+    for (const auto& tp : tps) {
+        paramSet.insert(tp.name);
+    }
+    std::unordered_map<std::string, SymTypeId> inferred;
+    std::unordered_set<const AstTypeAliasDecl*> activeAliases;
+    std::unordered_set<SymTypeId> visiting;
+    if (receiverAst != nullptr && m_symTypes.isValid(actualRecvSym)) {
+        unifySymTypeName(*receiverAst, actualRecvSym, file, paramSet, inferred, activeAliases, visiting);
+    }
+    for (size_t i = 0; i < params.size() && i < argSyms.size(); ++i) {
+        if (m_symTypes.isValid(argSyms[i])) {
+            unifySymTypeName(params[i].type, argSyms[i], file, paramSet, inferred, activeAliases, visiting);
+        } else {
+            // 调用实参缺失逻辑来源时，对应位置形参必须标记 Unknown 而非静默忽略
+            unifySymTypeName(params[i].type, m_symTypes.unknown(), file, paramSet, inferred, activeAliases, visiting);
+        }
+    }
+    if (retAst != nullptr && m_symTypes.isValid(expectedRetSym)) {
+        unifySymTypeName(*retAst, expectedRetSym, file, paramSet, inferred, activeAliases, visiting);
+    }
+    for (size_t i = 0; i < tps.size(); ++i) {
+        auto it = inferred.find(tps[i].name);
+        if (it == inferred.end() || !m_symTypes.isValid(it->second)) {
+            return false;
+        }
+        outArgs[i] = it->second;
+    }
+    return true;
+}
+
+bool TypeChecker::extractOwnerSymArgs(SymTypeId ownerSym, TypeId declaringOwnerCanon, std::vector<SymTypeId>& outArgs) {
+    outArgs.clear();
+    if (!m_symTypes.isValid(ownerSym)) {
+        return false;
+    }
+    const SymTypeNode n = m_symTypes.get(ownerSym);
+    if (n.kind == SymTypeKind::Unknown || n.kind == SymTypeKind::InstDependent) {
+        return false;
+    }
+    if (n.kind == SymTypeKind::Nullable) {
+        return extractOwnerSymArgs(n.elem, declaringOwnerCanon, outArgs);
+    }
+    if (n.kind == SymTypeKind::BuiltinArray || n.kind == SymTypeKind::InlineArray || n.kind == SymTypeKind::Range || n.kind == SymTypeKind::RawArray) {
+        outArgs.push_back(n.elem);
+        return true;
+    }
+    std::string targetBase;
+    if (m_types.isValid(declaringOwnerCanon)) {
+        const TypeInfo& dti = m_types.get(m_types.canonicalOf(declaringOwnerCanon));
+        if (!dti.genericBaseName.empty()) {
+            targetBase = !dti.genericDeclMangle.empty() ? dti.genericDeclMangle : (!dti.mangleName.empty() ? dti.mangleName.substr(0, dti.mangleName.find('$')) : dti.genericBaseName);
+            targetBase = TypeTable::stripPrivateFileTag(targetBase);
+        }
+    }
+    if (n.kind == SymTypeKind::Generic) {
+        if (targetBase.empty() || targetBase == n.declMangle) {
+            outArgs = n.args;
+            return true;
+        }
+        for (TypeId tid : m_typeOrder) {
+            TypeId c = m_types.canonicalOf(tid);
+            const TypeInfo& ti = m_types.get(c);
+            std::string cur = !ti.genericDeclMangle.empty() ? ti.genericDeclMangle : (!ti.mangleName.empty() ? ti.mangleName.substr(0, ti.mangleName.find('$')) : ti.genericBaseName);
+            if (TypeTable::stripPrivateFileTag(cur) == n.declMangle) {
+                if (auto sit = m_structs.find(c); sit != m_structs.end()) {
+                    for (SymTypeId supSym : sit->second.superIfaceSymTypes) {
+                        if (!m_symTypes.isValid(supSym)) {
+                            continue;
+                        }
+                        const SymTypeNode sn = m_symTypes.get(supSym);
+                        if (sn.kind == SymTypeKind::Generic && sn.declMangle == targetBase) {
+                            SymTypeId sub = m_symTypes.substitute(supSym, n.args, {});
+                            if (m_symTypes.isValid(sub) && m_symTypes.get(sub).kind == SymTypeKind::Generic) {
+                                outArgs = m_symTypes.get(sub).args;
+                                return true;
+                            }
+                        }
+                    }
+                }
+                break;
+            }
+        }
+        for (TypeId iid : m_ifaceOrder) {
+            TypeId c = m_types.canonicalOf(iid);
+            const TypeInfo& ti = m_types.get(c);
+            std::string cur = !ti.genericDeclMangle.empty() ? ti.genericDeclMangle : (!ti.mangleName.empty() ? ti.mangleName.substr(0, ti.mangleName.find('$')) : ti.genericBaseName);
+            if (TypeTable::stripPrivateFileTag(cur) == n.declMangle) {
+                if (auto iit = m_interfaces.find(c); iit != m_interfaces.end()) {
+                    for (SymTypeId supSym : iit->second.superIfaceSymTypes) {
+                        if (!m_symTypes.isValid(supSym)) {
+                            continue;
+                        }
+                        const SymTypeNode sn = m_symTypes.get(supSym);
+                        if (sn.kind == SymTypeKind::Generic && sn.declMangle == targetBase) {
+                            SymTypeId sub = m_symTypes.substitute(supSym, n.args, {});
+                            if (m_symTypes.isValid(sub) && m_symTypes.get(sub).kind == SymTypeKind::Generic) {
+                                outArgs = m_symTypes.get(sub).args;
+                                return true;
+                            }
+                        }
+                    }
+                }
+                break;
+            }
+        }
+        return false;
+    }
+    if (n.kind == SymTypeKind::Concrete && m_types.isValid(n.concreteType)) {
+        const TypeInfo& ti = m_types.get(m_types.unwrapNullable(n.concreteType));
+        if (!targetBase.empty()) {
+            std::string cur = !ti.genericDeclMangle.empty() ? ti.genericDeclMangle : (!ti.mangleName.empty() ? ti.mangleName.substr(0, ti.mangleName.find('$')) : ti.genericBaseName);
+            if (ti.genericBaseName.empty() || TypeTable::stripPrivateFileTag(cur) != targetBase) {
+                for (TypeId iid : ti.implementedInterfaces) {
+                    const TypeInfo& iti = m_types.get(iid);
+                    std::string ibase = !iti.genericDeclMangle.empty() ? iti.genericDeclMangle : (!iti.mangleName.empty() ? iti.mangleName.substr(0, iti.mangleName.find('$')) : iti.genericBaseName);
+                    if (!iti.genericBaseName.empty() && TypeTable::stripPrivateFileTag(ibase) == targetBase) {
+                        SymTypeId iSym = m_symTypes.fromTypeId(m_types, iid);
+                        if (m_symTypes.isValid(iSym) && m_symTypes.get(iSym).kind == SymTypeKind::Generic) {
+                            outArgs = m_symTypes.get(iSym).args;
+                            return true;
+                        }
+                    }
+                }
+                return false;
+            }
+        }
+        if (!ti.genericDisplayArgs.empty()) {
+            outArgs.reserve(ti.genericDisplayArgs.size());
+            for (TypeId ga : ti.genericDisplayArgs) {
+                outArgs.push_back(m_symTypes.fromTypeId(m_types, ga));
+            }
+            return true;
+        }
+    }
+    return false;
+}
+
+SymTypeId TypeChecker::substituteOwnerSymType(SymTypeId memberSym, SymTypeId ownerSym, TypeId declaringOwnerCanon) {
+    if (!m_symTypes.isValid(memberSym)) {
+        return m_symTypes.unknown();
+    }
+    if (m_symTypes.containsUnknown(memberSym)) {
+        return m_symTypes.unknown();
+    }
+    if (m_symTypes.containsInstDependent(memberSym)) {
+        return m_symTypes.instDependent();
+    }
+    if (!m_symTypes.dependsOnTypeParam(memberSym)) {
+        return memberSym;
+    }
+    std::vector<SymTypeId> ownerArgs;
+    if (!extractOwnerSymArgs(ownerSym, declaringOwnerCanon, ownerArgs) || ownerArgs.empty()) {
+        if (m_symTypes.isValid(ownerSym) && m_symTypes.isInstDependent(ownerSym)) {
+            return m_symTypes.instDependent();
+        }
+        return m_symTypes.unknown();
+    }
+    return m_symTypes.substitute(memberSym, ownerArgs, {});
+}
+
+SymTypeId TypeChecker::resolveCallReturnSymType(const std::vector<AstTypeParam>& tps, const AstTypeName* receiverAst, SymTypeId actualRecvSym, const std::vector<AstParam>& params, const std::vector<SymTypeId>& argSyms,
+                                                const AstTypeName* retAst, SymTypeId expectedRetSym, const std::vector<AstTypeName>& explicitTypeArgs, const std::vector<TypeId>& inferredConcreteArgs, SymTypeId ownerSym,
+                                                TypeId declaringOwnerCanon, SymTypeId rawReturnSym, bool hasMultipleCands, TypeId concreteFallbackRet, const std::string& tmplFile) {
+    if (hasMultipleCands) {
+        std::vector<SymTypeId> allArgSyms = argSyms;
+        if (m_symTypes.isValid(actualRecvSym)) {
+            allArgSyms.push_back(actualRecvSym);
+        }
+        if (isAnyArgSymParamDependent(allArgSyms)) {
+            return m_symTypes.instDependent();
+        }
+    }
+    if (!m_symTypes.isValid(rawReturnSym)) {
+        return m_symTypes.unknown();
+    }
+    if (m_symTypes.containsUnknown(rawReturnSym)) {
+        return m_symTypes.unknown();
+    }
+    if (m_symTypes.containsInstDependent(rawReturnSym)) {
+        return m_symTypes.instDependent();
+    }
+    if (!m_symTypes.dependsOnTypeParam(rawReturnSym)) {
+        return rawReturnSym;
+    }
+    std::vector<SymTypeId> ownerSymArgs;
+    if (m_symTypes.isValid(declaringOwnerCanon == INVALID_TYPE_ID ? ownerSym : ownerSym)) {
+        (void)extractOwnerSymArgs(ownerSym, declaringOwnerCanon, ownerSymArgs);
+    }
+    // 只有显式类型实参或正式推断出的逻辑类型实参能证明返回值的形参来源；不得回退到 erased 具体类型
+    std::vector<SymTypeId> funcSymArgs;
+    if (!tps.empty()) {
+        std::vector<SymTypeId> explicitSymArgs;
+        if (!explicitTypeArgs.empty() && explicitTypeArgs.size() == tps.size()) {
+            explicitSymArgs.reserve(explicitTypeArgs.size());
+            bool ok = true;
+            for (const auto& ta : explicitTypeArgs) {
+                SymTypeId ts = resolveSymTypeName(ta, m_currentFile);
+                if (!m_symTypes.isValid(ts)) {
+                    ok = false;
+                    break;
+                }
+                explicitSymArgs.push_back(ts);
+            }
+            if (!ok) {
+                return m_symTypes.unknown();
+            }
+        }
+        if (!tryInferGenericSymArgs(tps, receiverAst, actualRecvSym, params, argSyms, retAst, expectedRetSym, explicitSymArgs, tmplFile, funcSymArgs)) {
+            return isAnyArgSymParamDependent(argSyms) || m_symTypes.dependsOnTypeParam(actualRecvSym) ? m_symTypes.unknown() : concreteSym(concreteFallbackRet);
+        }
+    }
+    SymTypeId res = m_symTypes.substitute(rawReturnSym, ownerSymArgs, funcSymArgs);
+    if (!m_symTypes.isValid(res)) {
+        return m_symTypes.unknown();
+    }
+    if (m_symTypes.containsUnknown(res) && !m_symTypes.dependsOnTypeParam(actualRecvSym) && !isAnyArgSymParamDependent(argSyms) && inferredConcreteArgs.size() == tps.size()) {
+        return concreteSym(concreteFallbackRet);
+    }
+    return res;
+}
+
+SymTypeId TypeChecker::deriveFallbackSymType(const HirExpr& expr) {
+    // 集中保守兜底：仅对语言上固定类型的表达式推导具体类型，其余未知表达式一律标记 Unknown 避免占位相等放行
+    switch (expr.kind) {
+    case HirExpr::Kind::IntLit:
+    case HirExpr::Kind::FloatLit:
+    case HirExpr::Kind::BoolLit:
+    case HirExpr::Kind::CharLit:
+    case HirExpr::Kind::StringLit:
+    case HirExpr::Kind::StringTemplate:
+    case HirExpr::Kind::UnitLit:
+    case HirExpr::Kind::NullLit:
+    case HirExpr::Kind::TypeCheck:
+    case HirExpr::Kind::RefEq:
+    case HirExpr::Kind::RefNeq:
+    case HirExpr::Kind::AnyEquals:
+    case HirExpr::Kind::Equals:
+    case HirExpr::Kind::AnyHashCode:
+    case HirExpr::Kind::HashCode:
+    case HirExpr::Kind::AnyToString:
+    case HirExpr::Kind::ToString:
+    case HirExpr::Kind::StringLen:
+    case HirExpr::Kind::StringTrimIndent:
+    case HirExpr::Kind::CharCode:
+    case HirExpr::Kind::CharFromInt:
+    case HirExpr::Kind::FloatToBits:
+    case HirExpr::Kind::FloatFromBits:
+    case HirExpr::Kind::NumCast:
+    case HirExpr::Kind::EnumName:
+    case HirExpr::Kind::EnumOrdinal:
+    case HirExpr::Kind::RawArrayLen:
+    case HirExpr::Kind::Break:
+    case HirExpr::Kind::Continue:
+    case HirExpr::Kind::Return:
+    case HirExpr::Kind::Panic:
+    case HirExpr::Kind::ZeroInit:
+    case HirExpr::Kind::TypeWitnessConst:
+    case HirExpr::Kind::TypeWitnessDeriveNullable:
+        return concreteSym(expr.type);
+    case HirExpr::Kind::NullableWrap:
+        if (expr.operand && m_symTypes.isValid(expr.operand->symType)) {
+            return m_symTypes.internNullable(expr.operand->symType);
+        }
+        return m_symTypes.unknown();
+    case HirExpr::Kind::NullableUnwrap:
+    case HirExpr::Kind::NullAssert:
+        if (expr.operand && m_symTypes.isValid(expr.operand->symType)) {
+            return m_symTypes.unwrapNullable(expr.operand->symType);
+        }
+        return m_symTypes.unknown();
+    case HirExpr::Kind::UncheckedRefCast:
+    case HirExpr::Kind::SmartCastRef:
+    case HirExpr::Kind::LateinitCheck:
+    case HirExpr::Kind::ObjGuard:
+        if (expr.operand && m_symTypes.isValid(expr.operand->symType)) {
+            return expr.operand->symType;
+        }
+        if (expr.object && m_symTypes.isValid(expr.object->symType)) {
+            return expr.object->symType;
+        }
+        return m_symTypes.unknown();
+    case HirExpr::Kind::Block:
+        if (expr.tailExpr && m_symTypes.isValid(expr.tailExpr->symType)) {
+            return expr.tailExpr->symType;
+        }
+        if (expr.type == m_types.unitType() || expr.type == m_types.nothingType()) {
+            return concreteSym(expr.type);
+        }
+        return m_symTypes.unknown();
+    case HirExpr::Kind::GetSingleton:
+        return concreteSym(expr.type);
+    default:
+        return m_symTypes.unknown();
+    }
+}
+
+TypeId TypeChecker::symTypeToTypeId(SymTypeId sid, const std::vector<TypeId>& ownerRawArgs, const std::vector<TypeId>& funcRawArgs, const SourceLoc& loc, const std::string& file) {
+    if (!m_symTypes.isValid(sid)) {
+        return INVALID_TYPE_ID;
+    }
+    const SymTypeNode node = m_symTypes.get(sid);
+    switch (node.kind) {
+    case SymTypeKind::Concrete:
+        return node.concreteType;
+    case SymTypeKind::TypeParam:
+        if (node.isOwnerParam) {
+            return node.paramIndex < ownerRawArgs.size() ? ownerRawArgs[node.paramIndex] : INVALID_TYPE_ID;
+        }
+        return node.paramIndex < funcRawArgs.size() ? funcRawArgs[node.paramIndex] : INVALID_TYPE_ID;
+    case SymTypeKind::Nullable: {
+        TypeId e = symTypeToTypeId(node.elem, ownerRawArgs, funcRawArgs, loc, file);
+        if (!m_types.isValid(e)) {
+            return INVALID_TYPE_ID;
+        }
+        if (e == m_types.nothingType()) {
+            return m_types.nullableNothingType();
+        }
+        return m_types.isNullable(e) ? e : m_types.internNullable(e);
+    }
+    case SymTypeKind::InlineArray: {
+        TypeId e = symTypeToTypeId(node.elem, ownerRawArgs, funcRawArgs, loc, file);
+        return m_types.isValid(e) ? m_types.internArray(e, node.arrayLen) : INVALID_TYPE_ID;
+    }
+    case SymTypeKind::Range: {
+        TypeId e = symTypeToTypeId(node.elem, ownerRawArgs, funcRawArgs, loc, file);
+        return m_types.isValid(e) ? m_types.internRange(e) : INVALID_TYPE_ID;
+    }
+    case SymTypeKind::RawArray: {
+        TypeId e = symTypeToTypeId(node.elem, ownerRawArgs, funcRawArgs, loc, file);
+        return m_types.isValid(e) ? m_types.internRawArray(e) : INVALID_TYPE_ID;
+    }
+    case SymTypeKind::BuiltinArray: {
+        TypeId e = symTypeToTypeId(node.elem, ownerRawArgs, funcRawArgs, loc, file);
+        if (!m_types.isValid(e)) {
+            return INVALID_TYPE_ID;
+        }
+        return instantiateGenericType("std.Array", {e}, loc, file);
+    }
+    case SymTypeKind::Function: {
+        std::vector<TypeId> ps;
+        ps.reserve(node.args.size());
+        for (SymTypeId p : node.args) {
+            TypeId pt = symTypeToTypeId(p, ownerRawArgs, funcRawArgs, loc, file);
+            if (!m_types.isValid(pt)) {
+                return INVALID_TYPE_ID;
+            }
+            ps.push_back(pt);
+        }
+        TypeId rt = symTypeToTypeId(node.ret, ownerRawArgs, funcRawArgs, loc, file);
+        return m_types.isValid(rt) ? m_types.internFunction(ps, rt, node.isReceiverFunc) : INVALID_TYPE_ID;
+    }
+    case SymTypeKind::Generic: {
+        std::vector<TypeId> gs;
+        gs.reserve(node.args.size());
+        for (SymTypeId a : node.args) {
+            TypeId ga = symTypeToTypeId(a, ownerRawArgs, funcRawArgs, loc, file);
+            if (!m_types.isValid(ga)) {
+                return INVALID_TYPE_ID;
+            }
+            gs.push_back(ga);
+        }
+        std::string savedFile = m_currentFile;
+        m_currentFile = file;
+        TypeId res = instantiateGenericType(node.declMangle, gs, loc, file);
+        m_currentFile = savedFile;
+        return res;
+    }
+    default:
+        return INVALID_TYPE_ID;
+    }
+}
+
+void TypeChecker::fillFuncLogicalKeysFromSym(HirFunction& hf, const std::vector<SymTypeId>& paramSyms, SymTypeId retSym, bool skipEnv) {
+    if (paramSyms.empty() && !m_symTypes.isValid(retSym)) {
+        return;
+    }
+    size_t startIdx = skipEnv ? 1u : 0u;
+    size_t expectedCount = hf.params.size() >= startIdx ? (hf.params.size() - startIdx) : 0u;
+    if (paramSyms.size() == expectedCount) {
+        std::vector<std::string> pks;
+        pks.reserve(paramSyms.size());
+        bool ok = true;
+        for (SymTypeId ps : paramSyms) {
+            if (!m_symTypes.isValid(ps)) {
+                ok = false;
+                break;
+            }
+            pks.push_back(formatSymType(ps, true));
+        }
+        if (ok) {
+            hf.logicalParamKeys = std::move(pks);
+        }
+    }
+    if (m_symTypes.isValid(retSym)) {
+        hf.logicalReturnKey = formatSymType(retSym, true);
+    }
+}
+
+void TypeChecker::fillClosureLogicalKeysFromSym(HirFunction& hf, const std::vector<SymTypeId>& paramSyms, SymTypeId retSym, SymTypeId closureTypeSym) {
+    fillFuncLogicalKeysFromSym(hf, paramSyms, retSym, true);
+    if (m_symTypes.isValid(closureTypeSym)) {
+        hf.logicalClosureTypeSigKey = formatSymType(closureTypeSym, true);
+    }
+}
+
+void TypeChecker::fillCaptureIdentityLogicalKeys(HirCaptureIdentity& cid, const CaptureOrigin& origin) {
+    if (m_symTypes.isValid(origin.symSemanticType)) {
+        cid.logicalSemanticTypeKey = formatSymType(origin.symSemanticType, true);
+    }
+    if (m_symTypes.isValid(origin.symStorageType)) {
+        cid.logicalStorageTypeKey = formatSymType(origin.symStorageType, true);
+    }
+}
+
+TypeChecker::SymTypeParamScope TypeChecker::makeTypeSymParamScope(const AstTypeDecl& decl, const std::string& file, bool isOwner) {
+    SymTypeParamScope sc;
+    for (size_t i = 0; i < decl.typeParams.size(); ++i) {
+        const auto& tp = decl.typeParams[i];
+        SymTypeId sym = m_symTypes.internTypeParam(isOwner, static_cast<uint32_t>(i));
+        sc.bindings.emplace(tp.name, sym);
+        sc.isOwnerParam.emplace(tp.name, isOwner);
+        sc.declFiles.emplace(tp.name, file);
+        std::vector<const AstTypeName*> astBounds;
+        if (tp.hasUpperBound) {
+            astBounds.push_back(&tp.upperBound);
+        }
+        for (const auto& wc : decl.whereConstraints) {
+            if (wc.paramName == tp.name) {
+                astBounds.push_back(&wc.bound);
+            }
+        }
+        // 解析声明级上界（仅限不含本声明自身类型参数的简单非 AnyValue 上界）
+        bool hasNonTrivial = false;
+        for (const AstTypeName* btn : astBounds) {
+            if (!(btn->name == "AnyRef" || btn->name == "AnyValue") || !btn->typeArgs.empty() || btn->isFuncType) {
+                hasNonTrivial = true;
+                break;
+            }
+        }
+        if (hasNonTrivial) {
+            TypeId boundTid = INVALID_TYPE_ID;
+            for (const AstTypeName* btn : astBounds) {
+                if ((btn->name == "AnyRef" || btn->name == "AnyValue") && btn->typeArgs.empty() && !btn->isFuncType) {
+                    continue;
+                }
+                if (btn->typeArgs.empty() && !btn->isFuncType && !btn->isReceiverFuncType) {
+                    TypeId found = lookupNamedType(btn->name, file);
+                    if (m_types.isValid(found)) {
+                        boundTid = found;
+                        break;
+                    }
+                }
+            }
+            if (m_types.isValid(boundTid)) {
+                sc.declBounds.emplace(tp.name, boundTid);
+            }
+        }
+        if (!astBounds.empty()) {
+            sc.declBoundAsts.emplace(tp.name, std::move(astBounds));
+        }
+    }
+    return sc;
+}
+
+TypeChecker::SymTypeParamScope TypeChecker::makeFuncSymParamScope(const AstFuncDecl& decl, const std::string& file) {
+    SymTypeParamScope sc;
+    for (size_t i = 0; i < decl.typeParams.size(); ++i) {
+        const auto& tp = decl.typeParams[i];
+        SymTypeId sym = m_symTypes.internTypeParam(false, static_cast<uint32_t>(i));
+        sc.bindings.emplace(tp.name, sym);
+        sc.isOwnerParam.emplace(tp.name, false);
+        sc.declFiles.emplace(tp.name, file);
+        std::vector<const AstTypeName*> astBounds;
+        if (tp.hasUpperBound) {
+            astBounds.push_back(&tp.upperBound);
+        }
+        for (const auto& wc : decl.whereConstraints) {
+            if (wc.paramName == tp.name) {
+                astBounds.push_back(&wc.bound);
+            }
+        }
+        bool hasNonTrivial = false;
+        for (const AstTypeName* btn : astBounds) {
+            if (!(btn->name == "AnyRef" || btn->name == "AnyValue") || !btn->typeArgs.empty() || btn->isFuncType) {
+                hasNonTrivial = true;
+                break;
+            }
+        }
+        if (hasNonTrivial) {
+            TypeId boundTid = INVALID_TYPE_ID;
+            for (const AstTypeName* btn : astBounds) {
+                if ((btn->name == "AnyRef" || btn->name == "AnyValue") && btn->typeArgs.empty() && !btn->isFuncType) {
+                    continue;
+                }
+                if (btn->typeArgs.empty() && !btn->isFuncType && !btn->isReceiverFuncType) {
+                    TypeId found = lookupNamedType(btn->name, file);
+                    if (m_types.isValid(found)) {
+                        boundTid = found;
+                        break;
+                    }
+                }
+            }
+            if (m_types.isValid(boundTid)) {
+                sc.declBounds.emplace(tp.name, boundTid);
+            }
+        }
+        if (!astBounds.empty()) {
+            sc.declBoundAsts.emplace(tp.name, std::move(astBounds));
+        }
+    }
+    return sc;
+}
+
+SymTypeId TypeChecker::makeOwnerSelfSymType(TypeId canonTid, const AstTypeDecl& decl) {
+    if (!m_types.isValid(canonTid)) {
+        return INVALID_SYM_TYPE_ID;
+    }
+    const TypeInfo& ti = m_types.get(canonTid);
+    if (ti.genericBaseName.empty() || decl.typeParams.empty()) {
+        return concreteSym(canonTid);
+    }
+    std::string base = !ti.genericDeclMangle.empty() ? ti.genericDeclMangle : (!ti.mangleName.empty() ? ti.mangleName.substr(0, ti.mangleName.find('$')) : ti.genericBaseName);
+    std::vector<SymTypeId> args;
+    args.reserve(decl.typeParams.size());
+    for (size_t i = 0; i < decl.typeParams.size(); ++i) {
+        args.push_back(m_symTypes.internTypeParam(true, static_cast<uint32_t>(i)));
+    }
+    return m_symTypes.internGeneric(base, args);
+}
+
+void TypeChecker::populateSymBindingsForView(StructMeta& vmeta, TypeId canonTid, TypeId viewTid, const AstTypeDecl& decl, const std::vector<TypeId>& rawArgs, const std::string& file) {
+    (void)viewTid;
+    auto cit = m_structs.find(canonTid);
+    if (cit == m_structs.end()) {
+        return;
+    }
+    const auto& cmeta = cit->second;
+    std::vector<SymTypeId> viewOwnerSyms;
+    viewOwnerSyms.reserve(rawArgs.size());
+    for (TypeId ra : rawArgs) {
+        viewOwnerSyms.push_back(concreteSym(ra));
+    }
+    for (const auto& [pname, pm] : cmeta.props) {
+        if (!m_symTypes.isValid(pm.symType) || m_symTypes.containsUnproven(pm.symType)) {
+            continue;
+        }
+        if (vmeta.logicalFieldTypes.contains(pname)) {
+            continue;
+        }
+        TypeId resolved = symTypeToTypeId(pm.symType, rawArgs, {}, decl.loc, file);
+        if (m_types.isValid(resolved)) {
+            vmeta.logicalFieldTypes[pname] = resolved;
+        }
+    }
+    (void)viewOwnerSyms;
 }
 
 HirModule::GenericDeclLogicalKeys TypeChecker::buildGenericDeclLogicalKeys(TypeId canon) const {
@@ -1347,505 +2227,290 @@ HirModule::GenericDeclLogicalKeys TypeChecker::buildGenericDeclLogicalKeys(TypeI
     if (ti.genericBaseName.empty()) {
         return out;
     }
-    const AstTypeDecl* declPtr = nullptr;
-    if (auto sit = m_structs.find(canon); sit != m_structs.end()) {
-        declPtr = sit->second.astDecl;
-    } else if (auto iit = m_interfaces.find(canon); iit != m_interfaces.end()) {
-        declPtr = iit->second.astDecl;
-    }
-    if (declPtr == nullptr) {
-        out.complete = false;
-        return out;
-    }
-    const AstTypeDecl& decl = *declPtr;
-    const auto& erased = !ti.genericIdentityErased.empty() ? ti.genericIdentityErased : ti.genericArgIsShared;
-    bool anyErased = false;
-    for (size_t i = 0; i < erased.size(); ++i) {
-        if (erased[i]) {
-            anyErased = true;
-            break;
+    // 统一从正式类型检查保留的 SymType 构造声明级逻辑契约键（无论全特化、共享还是拆分实例均保留 #param:<i>）
+    auto fmtDecl = [&](SymTypeId sid) -> std::string { return m_symTypes.format(sid, false, m_types); };
+    auto formatSubField = [&](const StructFieldInfo& ownerField, SymTypeId ownerSym, uint32_t relOffset, TypeId sfConcrete) -> std::string {
+        if (!m_symTypes.isValid(ownerSym)) {
+            out.hasUnprovenEvidence = true;
+            return "#unknown";
         }
-    }
-
-    // 泛型实例中非擦除实参自身可能内嵌被擦除的引用实参，声明身份须将其内部擦除槽归一为 #erased
-    auto formatConcreteType = [&](auto&& self, const TypeTable& tt, TypeId tid, bool maskInnerErased, std::unordered_set<TypeId>& visiting) -> std::string {
-        if (!tt.isValid(tid)) {
-            out.complete = false;
-            return "#invalid:" + std::to_string(tid);
+        if (m_symTypes.containsUnknown(ownerSym)) {
+            out.hasUnprovenEvidence = true;
+            return fmtDecl(ownerSym);
         }
-        const TypeInfo& tinfo = tt.get(tid);
-        switch (tinfo.kind) {
-        case TypeKind::Nullable:
-            return self(self, tt, tinfo.elemType, maskInnerErased, visiting) + "?";
-        case TypeKind::InlineArray:
-            return "InlineArray<" + self(self, tt, tinfo.elemType, maskInnerErased, visiting) + "," + std::to_string(tinfo.arrayLen) + ">";
-        case TypeKind::Range:
-            return "Range<" + self(self, tt, tinfo.elemType, maskInnerErased, visiting) + ">";
-        case TypeKind::RawArray:
-            return "RawArray<" + self(self, tt, tinfo.elemType, maskInnerErased, visiting) + ">";
-        case TypeKind::Function: {
-            std::string s = tinfo.isReceiverFunc ? "recv(" : "(";
-            for (size_t i = 0; i < tinfo.funcParamTypes.size(); ++i) {
-                if (i > 0) {
-                    s += ",";
-                }
-                s += self(self, tt, tinfo.funcParamTypes[i], maskInnerErased, visiting);
+        if (m_symTypes.containsInstDependent(ownerSym)) {
+            out.needsInstanceRepKey = true;
+            return fmtDecl(ownerSym);
+        }
+        const auto& node = m_symTypes.get(ownerSym);
+        if (!m_symTypes.dependsOnTypeParam(ownerSym)) {
+            return m_types.logicalTypeKey(sfConcrete, true);
+        }
+        if (node.kind == SymTypeKind::InlineArray) {
+            return fmtDecl(node.elem);
+        }
+        if (node.kind == SymTypeKind::Nullable && m_types.isValid(ownerField.type)) {
+            const TypeInfo& oti = m_types.get(ownerField.type);
+            if (oti.isNullableValue && relOffset == oti.nullableHasOffset) {
+                return m_types.logicalTypeKey(m_types.booleanType(), true);
             }
-            s += ")->" + self(self, tt, tinfo.funcReturnType, maskInnerErased, visiting);
-            return "(" + s + ")";
+            return fmtDecl(node.elem);
         }
-        default:
-            break;
-        }
-        if (tinfo.kind == TypeKind::Class && tinfo.isBuiltinArray) {
-            return "std.Array<" + self(self, tt, tt.builtinArrayElemType(tid), maskInnerErased, visiting) + ">";
-        }
-        if (!tinfo.genericBaseName.empty()) {
-            if (!visiting.insert(tid).second) {
-                return "#cycle:" + std::to_string(tid);
-            }
-            std::string base = !tinfo.genericDeclMangle.empty() ? tinfo.genericDeclMangle : (!tinfo.mangleName.empty() ? tinfo.mangleName.substr(0, tinfo.mangleName.find('$')) : tinfo.genericBaseName);
-            base = TypeTable::stripPrivateFileTag(base);
-            const auto& argErased = !tinfo.genericIdentityErased.empty() ? tinfo.genericIdentityErased : tinfo.genericArgIsShared;
-            std::string s = base + "<";
-            for (size_t i = 0; i < tinfo.genericDisplayArgs.size(); ++i) {
-                if (i > 0) {
-                    s += ",";
-                }
-                if (maskInnerErased && i < argErased.size() && argErased[i]) {
-                    s += "#erased";
-                } else {
-                    s += self(self, tt, tinfo.genericDisplayArgs[i], maskInnerErased, visiting);
-                }
-            }
-            s += ">";
-            visiting.erase(tid);
-            return s;
-        }
-        std::string raw = tinfo.mangleName.empty() ? tinfo.name : tinfo.mangleName;
-        return TypeTable::stripPrivateFileTag(raw);
-    };
-
-    // 无任何被擦除槽位的全特化泛型实例：直接从已解析的 canon TypeId 提取，无需隔离试检
-    if (!anyErased) {
-        std::unordered_set<TypeId> vis;
-        for (TypeId iid : ti.implementedInterfaces) {
-            vis.clear();
-            out.implementedIfaceKeys.push_back(formatConcreteType(formatConcreteType, m_types, iid, true, vis));
-        }
-        std::sort(out.implementedIfaceKeys.begin(), out.implementedIfaceKeys.end());
-        out.implementedIfaceKeys.erase(std::unique(out.implementedIfaceKeys.begin(), out.implementedIfaceKeys.end()), out.implementedIfaceKeys.end());
-        for (const auto& sf : ti.subFields) {
-            vis.clear();
-            out.subFieldKeys.push_back(formatConcreteType(formatConcreteType, m_types, sf.type, true, vis));
-        }
-        if (ti.kind == TypeKind::Class || ti.kind == TypeKind::Struct) {
-            for (const auto& f : ti.fields) {
-                vis.clear();
-                out.fieldKeys.push_back(formatConcreteType(formatConcreteType, m_types, f.type, true, vis));
-            }
-        } else if (ti.kind == TypeKind::Enum) {
-            out.enumVariantFieldKeys.resize(ti.enumVariants.size());
-            for (size_t vi = 0; vi < ti.enumVariants.size(); ++vi) {
-                for (const auto& ef : ti.enumVariants[vi].fields) {
-                    vis.clear();
-                    out.enumVariantFieldKeys[vi].push_back(formatConcreteType(formatConcreteType, m_types, ef.type, true, vis));
-                }
-            }
-        } else if (ti.kind == TypeKind::Interface) {
-            out.superIfaceKeys = out.implementedIfaceKeys;
-            if (auto iit = m_interfaces.find(canon); iit != m_interfaces.end()) {
-                const auto& im = iit->second;
-                out.ifaceSlotParamKeys.resize(im.slots.size());
-                out.ifaceSlotRetKeys.resize(im.slots.size());
-                for (size_t si = 0; si < im.slots.size(); ++si) {
-                    for (TypeId pt : im.slots[si].paramTypes) {
-                        vis.clear();
-                        out.ifaceSlotParamKeys[si].push_back(formatConcreteType(formatConcreteType, m_types, pt, true, vis));
-                    }
-                    vis.clear();
-                    out.ifaceSlotRetKeys[si] = formatConcreteType(formatConcreteType, m_types, im.slots[si].returnType, true, vis);
-                }
-            }
-        }
-        return out;
-    }
-
-    // 含被擦除槽位：复用隔离试检 TypeChecker，为被擦除参数绑定占位类型 $decl_tp_<i>，由原类型检查器完成别名展开与推断
-    DeclKeyTrialCtx* ctx = ensureDeclKeyTrial();
-    if (ctx == nullptr) {
-        out.complete = false;
-        return out;
-    }
-    auto tit = ctx->genericTemplateByDecl.find(declPtr);
-    if (tit == ctx->genericTemplateByDecl.end()) {
-        out.complete = false;
-        return out;
-    }
-    auto& trial = *ctx->tc;
-    std::string cacheKey = std::to_string(reinterpret_cast<uintptr_t>(declPtr)) + "|";
-    for (size_t i = 0; i < decl.typeParams.size(); ++i) {
-        bool isErased = (i < erased.size() && erased[i]);
-        if (i > 0) {
-            cacheKey += ",";
-        }
-        if (isErased) {
-            cacheKey += "#p" + std::to_string(i);
-        } else if (i < ti.genericDisplayArgs.size()) {
-            std::unordered_set<TypeId> vis;
-            cacheKey += formatConcreteType(formatConcreteType, m_types, ti.genericDisplayArgs[i], true, vis);
-        }
-    }
-    if (auto cit = ctx->cache.find(cacheKey); cit != ctx->cache.end()) {
-        out = cit->second;
-        // 拆分实例还需与具体 canon 实例核对推断字段是否依赖具体擦除实参
-        if (ti.kind == TypeKind::Class || ti.kind == TypeKind::Struct) {
-            const char* idPrefix = ti.kind == TypeKind::Struct ? "struct:" : "class:";
-            bool ownIdentity = ti.typeHash == TypeTable::computeTypeHash(idPrefix + ti.mangleName);
-            if (!ownIdentity) {
-                std::vector<std::string> concreteArgKeys;
-                concreteArgKeys.reserve(ti.genericDisplayArgs.size());
-                for (TypeId ga : ti.genericDisplayArgs) {
-                    concreteArgKeys.push_back(logicalTypeContractKey(ga, true));
-                }
-                auto substParams = [&](const std::string& s) {
-                    std::string r;
-                    r.reserve(s.size());
-                    for (size_t pos = 0; pos < s.size();) {
-                        if (s.compare(pos, 7, "#param:") == 0) {
-                            size_t end = pos + 7;
-                            size_t idx = 0;
-                            while (end < s.size() && std::isdigit(static_cast<unsigned char>(s[end]))) {
-                                idx = idx * 10u + static_cast<size_t>(s[end] - '0');
-                                ++end;
-                            }
-                            if (end > pos + 7 && idx < concreteArgKeys.size()) {
-                                r += concreteArgKeys[idx];
-                                pos = end;
-                                continue;
-                            }
+        if (node.kind == SymTypeKind::Generic && m_types.isValid(ownerField.type)) {
+            TypeId fc = m_types.canonicalOf(ownerField.type);
+            auto fsit = m_structs.find(fc);
+            if (fsit != m_structs.end()) {
+                const TypeInfo& fti = m_types.get(fc);
+                for (size_t ffi = 0; ffi < fti.fields.size(); ++ffi) {
+                    const auto& ff = fti.fields[ffi];
+                    uint32_t nextOff = (ffi + 1u < fti.fields.size()) ? fti.fields[ffi + 1u].offset : fti.size;
+                    if (relOffset >= ff.offset && relOffset < nextOff) {
+                        SymTypeId fSym = (ffi < fsit->second.fieldSymTypes.size()) ? fsit->second.fieldSymTypes[ffi] : INVALID_SYM_TYPE_ID;
+                        if (m_symTypes.isValid(fSym)) {
+                            // 仅做只读替身展开，不修改表（buildGenericDeclLogicalKeys 为 const）
+                            std::function<std::string(SymTypeId)> fmtSub = [&](SymTypeId cur) -> std::string {
+                                if (!m_symTypes.isValid(cur)) {
+                                    out.complete = false;
+                                    return "#invalid";
+                                }
+                                const auto& cn = m_symTypes.get(cur);
+                                switch (cn.kind) {
+                                case SymTypeKind::Concrete:
+                                    return m_types.logicalTypeKey(cn.concreteType, true);
+                                case SymTypeKind::TypeParam:
+                                    if (cn.isOwnerParam && cn.paramIndex < node.args.size()) {
+                                        SymTypeId argSym = node.args[cn.paramIndex];
+                                        if (m_symTypes.containsUnknown(argSym)) {
+                                            out.hasUnprovenEvidence = true;
+                                        } else if (m_symTypes.containsInstDependent(argSym)) {
+                                            out.needsInstanceRepKey = true;
+                                        }
+                                        return fmtDecl(argSym);
+                                    }
+                                    return fmtDecl(cur);
+                                case SymTypeKind::Nullable:
+                                    return fmtSub(cn.elem) + "?";
+                                case SymTypeKind::InlineArray:
+                                    return "InlineArray<" + fmtSub(cn.elem) + "," + std::to_string(cn.arrayLen) + ">";
+                                case SymTypeKind::Range:
+                                    return "Range<" + fmtSub(cn.elem) + ">";
+                                case SymTypeKind::RawArray:
+                                    return "RawArray<" + fmtSub(cn.elem) + ">";
+                                case SymTypeKind::BuiltinArray:
+                                    return "std.Array<" + fmtSub(cn.elem) + ">";
+                                case SymTypeKind::Generic: {
+                                    std::string s = cn.declMangle + "<";
+                                    for (size_t gi = 0; gi < cn.args.size(); ++gi) {
+                                        if (gi > 0) {
+                                            s += ",";
+                                        }
+                                        s += fmtSub(cn.args[gi]);
+                                    }
+                                    s += ">";
+                                    return s;
+                                }
+                                case SymTypeKind::Function: {
+                                    std::string s = cn.isReceiverFunc ? "recv(" : "(";
+                                    for (size_t pi = 0; pi < cn.args.size(); ++pi) {
+                                        if (pi > 0) {
+                                            s += ",";
+                                        }
+                                        s += fmtSub(cn.args[pi]);
+                                    }
+                                    s += ")->" + fmtSub(cn.ret);
+                                    return "(" + s + ")";
+                                }
+                                case SymTypeKind::InstDependent:
+                                    out.needsInstanceRepKey = true;
+                                    return "#inst-dep";
+                                case SymTypeKind::Unknown:
+                                    out.hasUnprovenEvidence = true;
+                                    return "#unknown";
+                                default:
+                                    return fmtDecl(cur);
+                                }
+                            };
+                            return fmtSub(fSym);
                         }
-                        r.push_back(s[pos++]);
-                    }
-                    return r;
-                };
-                for (size_t fi = 0; fi < ti.fields.size() && fi < out.fieldKeys.size(); ++fi) {
-                    if (out.fieldKeys[fi].rfind("#inst-dep:", 0) == 0) {
-                        out.needsInstanceRepKey = true;
-                        continue;
-                    }
-                    std::string concreteFieldKey = logicalTypeContractKey(ti.fields[fi].type, true);
-                    if (substParams(out.fieldKeys[fi]) != concreteFieldKey) {
-                        out.fieldKeys[fi] = "#inst-dep:" + ti.fields[fi].name;
-                        out.needsInstanceRepKey = true;
-                    }
-                }
-            }
-        }
-        return out;
-    }
-
-    std::unordered_map<TypeId, size_t> placeholderIndex;
-    std::unordered_map<TypeId, TypeId> backMap;
-    std::vector<TypeId> trialArgs;
-    trialArgs.reserve(decl.typeParams.size());
-    GenericTypeArgScope tempScope;
-    std::vector<size_t> boundedPlaceholderSlots;
-
-    auto isTrivialBound = [](const AstTypeName& tn) { return (tn.name == "AnyRef" || tn.name == "AnyValue") && tn.typeArgs.empty() && !tn.isFuncType; };
-    auto hasNonTrivialBound = [&](const AstTypeParam& tp) {
-        if (tp.hasUpperBound && !isTrivialBound(tp.upperBound)) {
-            return true;
-        }
-        for (const auto& wc : decl.whereConstraints) {
-            if (wc.paramName == tp.name && !isTrivialBound(wc.bound)) {
-                return true;
-            }
-        }
-        return false;
-    };
-
-    for (size_t i = 0; i < decl.typeParams.size(); ++i) {
-        const auto& tp = decl.typeParams[i];
-        bool isErased = (i < erased.size() && erased[i]);
-        if (isErased) {
-            std::string pMangle = "$decl_tp_" + std::to_string(ctx->nextPlaceholderSeq++);
-            TypeId pid = INVALID_TYPE_ID;
-            if (hasNonTrivialBound(tp)) {
-                pid = trial.m_types.reserveInterface(tp.name, pMangle, false, false, false);
-                InterfaceMeta pim;
-                pim.typeId = pid;
-                pim.ownerModule = tit->second.ownerModule;
-                pim.ownerNamespace = tit->second.ownerNamespace;
-                pim.sourceFile = tit->second.sourceFile;
-                trial.m_interfaces.emplace(pid, std::move(pim));
-                boundedPlaceholderSlots.push_back(i);
-            } else {
-                pid = trial.m_types.reserveClass(tp.name, pMangle, false, false, false, false, false);
-            }
-            trial.m_parameters.emplace(pid, tp.name);
-            placeholderIndex.emplace(pid, i);
-            tempScope.bindings[tp.name] = pid;
-            trialArgs.push_back(pid);
-        } else if (i < ti.genericDisplayArgs.size()) {
-            std::unordered_set<TypeId> vis;
-            TypeId ma = mirrorTypeToTrial(*ctx, ti.genericDisplayArgs[i], backMap, vis);
-            if (!trial.m_types.isValid(ma)) {
-                out.complete = false;
-                return out;
-            }
-            tempScope.bindings[tp.name] = ma;
-            trialArgs.push_back(ma);
-        }
-    }
-
-    trial.m_hirMod = &ctx->scratch;
-    std::string savedFile = trial.m_currentFile;
-    trial.m_currentFile = tit->second.sourceFile;
-    size_t savedDiag = ctx->diag.items().size();
-
-    if (!boundedPlaceholderSlots.empty()) {
-        trial.m_typeParamStack.push_back(tempScope);
-        for (size_t slot : boundedPlaceholderSlots) {
-            TypeId pid = trialArgs[slot];
-            const auto& tp = decl.typeParams[slot];
-            size_t savedBoundErr = ctx->diag.items().size();
-            TypeId boundTid = trial.resolveSharedRefTypeParamBinding(tp.name, decl.typeParams, decl.whereConstraints, tit->second.sourceFile);
-            ctx->diag.truncate(savedBoundErr);
-            if (trial.m_types.isValid(boundTid) && trial.m_types.get(boundTid).kind == TypeKind::Interface) {
-                auto bit = trial.m_interfaces.find(boundTid);
-                if (bit != trial.m_interfaces.end()) {
-                    InterfaceMeta pim = bit->second;
-                    pim.typeId = pid;
-                    auto addUniq = [](std::vector<TypeId>& vec, TypeId id) {
-                        if (std::find(vec.begin(), vec.end(), id) == vec.end()) {
-                            vec.push_back(id);
-                        }
-                    };
-                    if (!trial.m_types.get(boundTid).isIntersectionBound) {
-                        addUniq(pim.directSupers, boundTid);
-                        addUniq(pim.allSupers, boundTid);
-                    }
-                    trial.m_types.setTypeInterfaces(pid, pim.allSupers);
-                    trial.m_interfaces[pid] = std::move(pim);
-                }
-            }
-        }
-        trial.m_typeParamStack.pop_back();
-    }
-
-    TypeId trialTid = trial.instantiateGenericType(tit->second.name, trialArgs, decl.loc, tit->second.sourceFile);
-    bool inferOk = trial.m_types.isValid(trialTid);
-    if (inferOk && decl.kind != AstTypeDeclKind::Interface) {
-        size_t beforeInferErr = ctx->diag.items().size();
-        bool savedInGen = trial.m_inGenericInstantiation;
-        trial.m_typeParamStack.push_back(tempScope);
-        trial.m_inGenericInstantiation = true;
-        trial.inferOneTypeUntypedProperties(trialTid, ctx->scratch);
-        trial.m_inGenericInstantiation = savedInGen;
-        trial.m_typeParamStack.pop_back();
-        if (ctx->diag.items().size() != beforeInferErr) {
-            inferOk = false;
-        }
-    }
-    ctx->diag.truncate(savedDiag);
-    trial.m_currentFile = savedFile;
-
-    if (!trial.m_types.isValid(trialTid)) {
-        out.complete = false;
-        return out;
-    }
-
-    std::function<std::string(TypeId, std::unordered_set<TypeId>&, bool&)> formatTrialType;
-    formatTrialType = [&](TypeId tid, std::unordered_set<TypeId>& visiting, bool& valid) -> std::string {
-        if (!trial.m_types.isValid(tid)) {
-            valid = false;
-            return "#invalid:" + std::to_string(tid);
-        }
-        if (auto pit = placeholderIndex.find(tid); pit != placeholderIndex.end()) {
-            return "#param:" + std::to_string(pit->second);
-        }
-        const TypeInfo& tinfo = trial.m_types.get(tid);
-        switch (tinfo.kind) {
-        case TypeKind::Nullable:
-            return formatTrialType(tinfo.elemType, visiting, valid) + "?";
-        case TypeKind::InlineArray:
-            return "InlineArray<" + formatTrialType(tinfo.elemType, visiting, valid) + "," + std::to_string(tinfo.arrayLen) + ">";
-        case TypeKind::Range:
-            return "Range<" + formatTrialType(tinfo.elemType, visiting, valid) + ">";
-        case TypeKind::RawArray:
-            return "RawArray<" + formatTrialType(tinfo.elemType, visiting, valid) + ">";
-        case TypeKind::Function: {
-            std::string s = tinfo.isReceiverFunc ? "recv(" : "(";
-            for (size_t i = 0; i < tinfo.funcParamTypes.size(); ++i) {
-                if (i > 0) {
-                    s += ",";
-                }
-                s += formatTrialType(tinfo.funcParamTypes[i], visiting, valid);
-            }
-            s += ")->" + formatTrialType(tinfo.funcReturnType, visiting, valid);
-            return "(" + s + ")";
-        }
-        default:
-            break;
-        }
-        if (tinfo.kind == TypeKind::Class && tinfo.isBuiltinArray) {
-            return "std.Array<" + formatTrialType(trial.m_types.builtinArrayElemType(tid), visiting, valid) + ">";
-        }
-        if (!tinfo.genericBaseName.empty()) {
-            if (!visiting.insert(tid).second) {
-                return "#cycle:" + std::to_string(tid);
-            }
-            std::string base = !tinfo.genericDeclMangle.empty() ? tinfo.genericDeclMangle : (!tinfo.mangleName.empty() ? tinfo.mangleName.substr(0, tinfo.mangleName.find('$')) : tinfo.genericBaseName);
-            base = TypeTable::stripPrivateFileTag(base);
-            std::string s = base + "<";
-            for (size_t i = 0; i < tinfo.genericDisplayArgs.size(); ++i) {
-                if (i > 0) {
-                    s += ",";
-                }
-                s += formatTrialType(tinfo.genericDisplayArgs[i], visiting, valid);
-            }
-            s += ">";
-            visiting.erase(tid);
-            return s;
-        }
-        std::string raw = tinfo.mangleName.empty() ? tinfo.name : tinfo.mangleName;
-        return TypeTable::stripPrivateFileTag(raw);
-    };
-
-    const TypeInfo& trialTi = trial.m_types.get(trialTid);
-    std::unordered_set<TypeId> vis;
-    bool dummyValid = true;
-    for (TypeId iid : trialTi.implementedInterfaces) {
-        vis.clear();
-        dummyValid = true;
-        std::string ik = formatTrialType(iid, vis, dummyValid);
-        if (!dummyValid) {
-            out.complete = false;
-        }
-        out.implementedIfaceKeys.push_back(std::move(ik));
-    }
-    std::sort(out.implementedIfaceKeys.begin(), out.implementedIfaceKeys.end());
-    out.implementedIfaceKeys.erase(std::unique(out.implementedIfaceKeys.begin(), out.implementedIfaceKeys.end()), out.implementedIfaceKeys.end());
-
-    out.subFieldKeys.reserve(trialTi.subFields.size());
-    for (const auto& sf : trialTi.subFields) {
-        vis.clear();
-        bool v = true;
-        out.subFieldKeys.push_back(formatTrialType(sf.type, vis, v));
-        if (!v) {
-            out.complete = false;
-        }
-    }
-
-    if (ti.kind == TypeKind::Class || ti.kind == TypeKind::Struct) {
-        const char* idPrefix = ti.kind == TypeKind::Struct ? "struct:" : "class:";
-        bool ownIdentity = ti.typeHash == TypeTable::computeTypeHash(idPrefix + ti.mangleName);
-        std::vector<std::string> concreteArgKeys;
-        concreteArgKeys.reserve(ti.genericDisplayArgs.size());
-        for (TypeId ga : ti.genericDisplayArgs) {
-            concreteArgKeys.push_back(logicalTypeContractKey(ga, true));
-        }
-        auto substParams = [&](const std::string& s) {
-            std::string r;
-            r.reserve(s.size());
-            for (size_t pos = 0; pos < s.size();) {
-                if (s.compare(pos, 7, "#param:") == 0) {
-                    size_t end = pos + 7;
-                    size_t idx = 0;
-                    while (end < s.size() && std::isdigit(static_cast<unsigned char>(s[end]))) {
-                        idx = idx * 10u + static_cast<size_t>(s[end] - '0');
-                        ++end;
-                    }
-                    if (end > pos + 7 && idx < concreteArgKeys.size()) {
-                        r += concreteArgKeys[idx];
-                        pos = end;
-                        continue;
-                    }
-                }
-                r.push_back(s[pos++]);
-            }
-            return r;
-        };
-        out.fieldKeys.reserve(ti.fields.size());
-        for (size_t fi = 0; fi < ti.fields.size(); ++fi) {
-            const auto& f = ti.fields[fi];
-            const StructFieldInfo* tfPtr = (fi < trialTi.fields.size() && trialTi.fields[fi].name == f.name) ? &trialTi.fields[fi] : nullptr;
-            if (tfPtr == nullptr) {
-                for (const auto& cand : trialTi.fields) {
-                    if (cand.name == f.name) {
-                        tfPtr = &cand;
                         break;
                     }
                 }
             }
-            bool v = (tfPtr != nullptr);
-            vis.clear();
-            std::string tk = (tfPtr != nullptr) ? formatTrialType(tfPtr->type, vis, v) : std::string{};
-            if (!v) {
-                // 占位试检无法确定而具体实例类型合法（如重载依赖具体实参），标记为实例级表示依赖
-                if (!ownIdentity && m_types.isValid(f.type)) {
-                    out.fieldKeys.push_back("#inst-dep:" + f.name);
-                    out.needsInstanceRepKey = true;
+        }
+        return fmtDecl(ownerSym);
+    };
+
+    if (auto sit = m_structs.find(canon); sit != m_structs.end()) {
+        const auto& sm = sit->second;
+        if (sm.superIfaceSymTypes.size() == ti.implementedInterfaces.size()) {
+            for (SymTypeId sSym : sm.superIfaceSymTypes) {
+                if (!m_symTypes.isValid(sSym) || m_symTypes.containsUnknown(sSym)) {
+                    out.hasUnprovenEvidence = true;
+                    out.implementedIfaceKeys.push_back(m_symTypes.isValid(sSym) ? fmtDecl(sSym) : "#unknown");
+                } else if (m_symTypes.containsInstDependent(sSym)) {
+                    out.hasUnprovenEvidence = true;
+                    out.implementedIfaceKeys.push_back(fmtDecl(sSym));
                 } else {
-                    out.complete = false;
-                    out.fieldKeys.push_back("#invalid:" + f.name);
-                }
-                continue;
-            }
-            if (!ownIdentity && m_types.isValid(f.type)) {
-                std::string concreteFieldKey = logicalTypeContractKey(f.type, true);
-                if (substParams(tk) != concreteFieldKey) {
-                    out.fieldKeys.push_back("#inst-dep:" + f.name);
-                    out.needsInstanceRepKey = true;
-                    continue;
+                    out.implementedIfaceKeys.push_back(fmtDecl(sSym));
                 }
             }
-            out.fieldKeys.push_back(std::move(tk));
-        }
-    } else if (ti.kind == TypeKind::Enum) {
-        out.enumVariantFieldKeys.resize(trialTi.enumVariants.size());
-        for (size_t vi = 0; vi < trialTi.enumVariants.size(); ++vi) {
-            for (const auto& ef : trialTi.enumVariants[vi].fields) {
-                vis.clear();
-                bool v = true;
-                out.enumVariantFieldKeys[vi].push_back(formatTrialType(ef.type, vis, v));
-                if (!v) {
-                    out.complete = false;
-                }
+        } else {
+            out.hasUnprovenEvidence = true;
+            for (size_t ii = 0; ii < ti.implementedInterfaces.size(); ++ii) {
+                out.implementedIfaceKeys.push_back("#unknown:iface:" + std::to_string(ii));
             }
         }
-    } else if (ti.kind == TypeKind::Interface) {
-        out.superIfaceKeys = out.implementedIfaceKeys;
-        if (auto iit = trial.m_interfaces.find(trialTid); iit != trial.m_interfaces.end()) {
-            const auto& im = iit->second;
-            out.ifaceSlotParamKeys.resize(im.slots.size());
-            out.ifaceSlotRetKeys.resize(im.slots.size());
-            for (size_t si = 0; si < im.slots.size(); ++si) {
-                for (TypeId pt : im.slots[si].paramTypes) {
-                    vis.clear();
-                    bool v = true;
-                    out.ifaceSlotParamKeys[si].push_back(formatTrialType(pt, vis, v));
-                    if (!v) {
-                        out.complete = false;
+        std::sort(out.implementedIfaceKeys.begin(), out.implementedIfaceKeys.end());
+        out.implementedIfaceKeys.erase(std::unique(out.implementedIfaceKeys.begin(), out.implementedIfaceKeys.end()), out.implementedIfaceKeys.end());
+
+        std::unordered_set<uint32_t> instDepFieldOffsets;
+        std::unordered_set<uint32_t> unknownFieldOffsets;
+        if (ti.kind == TypeKind::Class || ti.kind == TypeKind::Struct) {
+            out.fieldKeys.reserve(ti.fields.size());
+            std::vector<SymTypeId> resolvedFieldSyms(ti.fields.size(), INVALID_SYM_TYPE_ID);
+            for (size_t fi = 0; fi < ti.fields.size(); ++fi) {
+                const auto& f = ti.fields[fi];
+                SymTypeId fSym = (fi < sm.fieldSymTypes.size()) ? sm.fieldSymTypes[fi] : INVALID_SYM_TYPE_ID;
+                if (!m_symTypes.isValid(fSym)) {
+                    if (auto pit = sm.props.find(f.name); pit != sm.props.end()) {
+                        fSym = pit->second.symType;
                     }
                 }
-                vis.clear();
-                bool v = true;
-                out.ifaceSlotRetKeys[si] = formatTrialType(im.slots[si].returnType, vis, v);
-                if (!v) {
-                    out.complete = false;
+                resolvedFieldSyms[fi] = fSym;
+                if (!m_symTypes.isValid(fSym)) {
+                    // 缺失证据保守标记 unproven：合法源码仍可冷装载，热替换与同空间重装须拒绝
+                    out.hasUnprovenEvidence = true;
+                    out.fieldKeys.push_back("#invalid:" + f.name);
+                    unknownFieldOffsets.insert(f.offset);
+                    continue;
+                }
+                if (m_symTypes.containsUnknown(fSym)) {
+                    out.hasUnprovenEvidence = true;
+                    out.fieldKeys.push_back("#unknown:" + f.name);
+                    unknownFieldOffsets.insert(f.offset);
+                    continue;
+                }
+                if (m_symTypes.containsInstDependent(fSym)) {
+                    out.fieldKeys.push_back("#inst-dep:" + f.name);
+                    out.needsInstanceRepKey = true;
+                    instDepFieldOffsets.insert(f.offset);
+                    continue;
+                }
+                out.fieldKeys.push_back(fmtDecl(fSym));
+            }
+            out.subFieldKeys.reserve(ti.subFields.size());
+            for (size_t sfi = 0; sfi < ti.subFields.size(); ++sfi) {
+                const auto& sf = ti.subFields[sfi];
+                size_t ownerIdx = ti.fields.size();
+                for (size_t fi = 0; fi < ti.fields.size(); ++fi) {
+                    uint32_t nextOff = (fi + 1u < ti.fields.size()) ? ti.fields[fi + 1u].offset : ti.size;
+                    if (sf.offset >= ti.fields[fi].offset && sf.offset < nextOff) {
+                        ownerIdx = fi;
+                        break;
+                    }
+                }
+                if (ownerIdx < ti.fields.size() && unknownFieldOffsets.contains(ti.fields[ownerIdx].offset)) {
+                    out.subFieldKeys.push_back("#unknown:" + std::to_string(sfi));
+                    continue;
+                }
+                if (ownerIdx < ti.fields.size() && instDepFieldOffsets.contains(ti.fields[ownerIdx].offset)) {
+                    out.subFieldKeys.push_back("#inst-dep:" + std::to_string(sfi));
+                    continue;
+                }
+                if (ownerIdx < ti.fields.size()) {
+                    out.subFieldKeys.push_back(formatSubField(ti.fields[ownerIdx], resolvedFieldSyms[ownerIdx], sf.offset - ti.fields[ownerIdx].offset, sf.type));
+                } else {
+                    out.subFieldKeys.push_back(m_types.logicalTypeKey(sf.type, true));
                 }
             }
+        } else if (ti.kind == TypeKind::Enum) {
+            out.enumVariantFieldKeys.resize(ti.enumVariants.size());
+            for (size_t vi = 0; vi < ti.enumVariants.size(); ++vi) {
+                const auto& ev = ti.enumVariants[vi];
+                for (size_t efi = 0; efi < ev.fields.size(); ++efi) {
+                    SymTypeId eSym = (vi < sm.enumVariantFieldSymTypes.size() && efi < sm.enumVariantFieldSymTypes[vi].size()) ? sm.enumVariantFieldSymTypes[vi][efi] : INVALID_SYM_TYPE_ID;
+                    if (!m_symTypes.isValid(eSym)) {
+                        out.hasUnprovenEvidence = true;
+                        out.enumVariantFieldKeys[vi].push_back("#invalid:" + ev.fields[efi].name);
+                        continue;
+                    }
+                    if (m_symTypes.containsUnknown(eSym)) {
+                        out.hasUnprovenEvidence = true;
+                        out.enumVariantFieldKeys[vi].push_back("#unknown:" + ev.fields[efi].name);
+                        continue;
+                    }
+                    if (m_symTypes.containsInstDependent(eSym)) {
+                        out.enumVariantFieldKeys[vi].push_back("#inst-dep:" + ev.fields[efi].name);
+                        out.needsInstanceRepKey = true;
+                        continue;
+                    }
+                    out.enumVariantFieldKeys[vi].push_back(fmtDecl(eSym));
+                }
+            }
+            for (size_t sfi = 0; sfi < ti.subFields.size(); ++sfi) {
+                out.subFieldKeys.push_back(out.hasUnprovenEvidence ? ("#unknown:" + std::to_string(sfi)) : (out.needsInstanceRepKey ? ("#inst-dep:" + std::to_string(sfi)) : m_types.logicalTypeKey(ti.subFields[sfi].type, true)));
+            }
         }
+        return out;
     }
-    if (inferOk || out.needsInstanceRepKey) {
-        ctx->cache.emplace(cacheKey, out);
+
+    if (auto iit = m_interfaces.find(canon); iit != m_interfaces.end()) {
+        const auto& im = iit->second;
+        if (im.superIfaceSymTypes.size() == im.allSupers.size()) {
+            for (SymTypeId sSym : im.superIfaceSymTypes) {
+                if (!m_symTypes.isValid(sSym) || m_symTypes.containsUnproven(sSym)) {
+                    out.hasUnprovenEvidence = true;
+                    out.implementedIfaceKeys.push_back(m_symTypes.isValid(sSym) ? fmtDecl(sSym) : "#unknown");
+                } else {
+                    out.implementedIfaceKeys.push_back(fmtDecl(sSym));
+                }
+            }
+        } else {
+            out.hasUnprovenEvidence = true;
+            for (size_t ii = 0; ii < im.allSupers.size(); ++ii) {
+                out.implementedIfaceKeys.push_back("#unknown:iface:" + std::to_string(ii));
+            }
+        }
+        std::sort(out.implementedIfaceKeys.begin(), out.implementedIfaceKeys.end());
+        out.implementedIfaceKeys.erase(std::unique(out.implementedIfaceKeys.begin(), out.implementedIfaceKeys.end()), out.implementedIfaceKeys.end());
+        out.superIfaceKeys = out.implementedIfaceKeys;
+        out.ifaceSlotParamKeys.resize(im.slots.size());
+        out.ifaceSlotRetKeys.resize(im.slots.size());
+        for (size_t si = 0; si < im.slots.size(); ++si) {
+            const auto& sl = im.slots[si];
+            if (si < im.slotParamSymTypes.size() && im.slotParamSymTypes[si].size() == sl.paramTypes.size()) {
+                for (SymTypeId pSym : im.slotParamSymTypes[si]) {
+                    if (!m_symTypes.isValid(pSym) || m_symTypes.containsUnproven(pSym)) {
+                        out.hasUnprovenEvidence = true;
+                        out.ifaceSlotParamKeys[si].push_back(m_symTypes.isValid(pSym) ? fmtDecl(pSym) : "#invalid");
+                    } else {
+                        out.ifaceSlotParamKeys[si].push_back(fmtDecl(pSym));
+                    }
+                }
+            } else {
+                out.hasUnprovenEvidence = true;
+                for (size_t pi = 0; pi < sl.paramTypes.size(); ++pi) {
+                    out.ifaceSlotParamKeys[si].push_back("#unknown:slotparam:" + std::to_string(pi));
+                }
+            }
+            if (si < im.slotRetSymTypes.size() && m_symTypes.isValid(im.slotRetSymTypes[si])) {
+                if (m_symTypes.containsUnproven(im.slotRetSymTypes[si])) {
+                    out.hasUnprovenEvidence = true;
+                }
+                out.ifaceSlotRetKeys[si] = fmtDecl(im.slotRetSymTypes[si]);
+            } else {
+                out.hasUnprovenEvidence = true;
+                out.ifaceSlotRetKeys[si] = "#unknown:slotret";
+            }
+        }
+        return out;
     }
+
+    out.complete = false;
     return out;
 }
 
-uint64_t TypeChecker::computeTypeLayoutHashImpl(TypeId tid, std::unordered_set<TypeId>& visited) const {
+uint64_t TypeChecker::computeTypeLayoutHashImpl(TypeId tid, std::unordered_set<TypeId>& visited, bool includeLogicalKey) const {
     if (!m_types.isValid(tid)) {
         return 0;
     }
@@ -1855,9 +2520,6 @@ uint64_t TypeChecker::computeTypeLayoutHashImpl(TypeId tid, std::unordered_set<T
     const bool hasGdk = (canon == tid && !ti.genericBaseName.empty());
     if (hasGdk) {
         gdk = buildGenericDeclLogicalKeys(canon);
-    }
-    if (m_declKeyTrial) {
-        return 0;
     }
     uint64_t h = fnv1a64Str("layout:" + ti.mangleName);
     h = fnv1a64U64(static_cast<uint64_t>(ti.kind), h);
@@ -1889,45 +2551,53 @@ uint64_t TypeChecker::computeTypeLayoutHashImpl(TypeId tid, std::unordered_set<T
     if (ti.kind == TypeKind::InlineArray) {
         h = fnv1a64U64(ti.arrayLen, h);
         h = fnv1a64U64(ti.elemStride, h);
-        h = fnv1a64Str(logicalTypeContractKey(ti.elemType, true), h);
+        if (includeLogicalKey) {
+            h = fnv1a64Str(logicalTypeContractKey(ti.elemType, true), h);
+        }
         if (isValueComposite(ti.elemType)) {
-            h = fnv1a64U64(computeTypeLayoutHashImpl(ti.elemType, visited), h);
+            h = fnv1a64U64(computeTypeLayoutHashImpl(ti.elemType, visited, includeLogicalKey), h);
         }
     } else if (ti.kind == TypeKind::Nullable && ti.isNullableValue) {
         h = fnv1a64U64(ti.nullableHasOffset, h);
-        h = fnv1a64Str(logicalTypeContractKey(ti.elemType, true), h);
+        if (includeLogicalKey) {
+            h = fnv1a64Str(logicalTypeContractKey(ti.elemType, true), h);
+        }
         if (isValueComposite(ti.elemType)) {
-            h = fnv1a64U64(computeTypeLayoutHashImpl(ti.elemType, visited), h);
+            h = fnv1a64U64(computeTypeLayoutHashImpl(ti.elemType, visited, includeLogicalKey), h);
         }
     } else if (ti.kind == TypeKind::Class && ti.isBuiltinArray) {
         TypeId arrElem = m_types.builtinArrayElemType(tid);
         h = fnv1a64U64(ti.elemStride, h);
-        h = fnv1a64Str(logicalTypeContractKey(arrElem, true), h);
+        if (includeLogicalKey) {
+            h = fnv1a64Str(logicalTypeContractKey(arrElem, true), h);
+        }
         if (isValueComposite(arrElem)) {
-            h = fnv1a64U64(computeTypeLayoutHashImpl(arrElem, visited), h);
+            h = fnv1a64U64(computeTypeLayoutHashImpl(arrElem, visited, includeLogicalKey), h);
         }
     }
     h = fnv1a64U64(ti.subFields.size(), h);
     for (size_t sfi = 0; sfi < ti.subFields.size(); ++sfi) {
         const auto& sf = ti.subFields[sfi];
-        std::string sfKey = (hasGdk && sfi < gdk.subFieldKeys.size()) ? gdk.subFieldKeys[sfi] : logicalTypeContractKey(sf.type, true);
+        std::string sfKey = (hasGdk && sfi < gdk.subFieldKeys.size()) ? gdk.subFieldKeys[sfi] : (includeLogicalKey ? logicalTypeContractKey(sf.type, true) : std::string{});
         h = fnv1a64U64(sf.offset, h);
         h = fnv1a64U64(sf.count, h);
         h = fnv1a64U64(sf.stride, h);
-        h = fnv1a64Str(sfKey, h);
+        if (hasGdk || includeLogicalKey) {
+            h = fnv1a64Str(sfKey, h);
+        }
         if (isValueComposite(sf.type)) {
-            h = fnv1a64U64(computeTypeLayoutHashImpl(hasGdk ? m_types.canonicalOf(sf.type) : sf.type, visited), h);
+            h = fnv1a64U64(computeTypeLayoutHashImpl(hasGdk ? m_types.canonicalOf(sf.type) : sf.type, visited, hasGdk ? false : includeLogicalKey), h);
         }
     }
     h = fnv1a64U64(ti.fields.size(), h);
     for (size_t fi = 0; fi < ti.fields.size(); ++fi) {
         const auto& f = ti.fields[fi];
-        std::string fKey = (hasGdk && fi < gdk.fieldKeys.size()) ? gdk.fieldKeys[fi] : logicalTypeContractKey(f.type, true);
+        std::string fKey = (hasGdk && fi < gdk.fieldKeys.size()) ? gdk.fieldKeys[fi] : (includeLogicalKey ? logicalTypeContractKey(f.type, true) : std::string{});
         h = fnv1a64Str(f.name + ":" + fKey, h);
         h = fnv1a64U64(f.offset, h);
         h = fnv1a64U64(f.explicitAlign, h);
         if (isValueComposite(f.type)) {
-            h = fnv1a64U64(computeTypeLayoutHashImpl(hasGdk ? m_types.canonicalOf(f.type) : f.type, visited), h);
+            h = fnv1a64U64(computeTypeLayoutHashImpl(hasGdk ? m_types.canonicalOf(f.type) : f.type, visited, hasGdk ? false : includeLogicalKey), h);
         }
     }
     if (ti.kind == TypeKind::Interface) {
@@ -1975,11 +2645,12 @@ uint64_t TypeChecker::computeTypeLayoutHashImpl(TypeId tid, std::unordered_set<T
             }
             for (size_t efi = 0; efi < ev.fields.size(); ++efi) {
                 const auto& ef = ev.fields[efi];
-                std::string ek = (hasGdk && vi < gdk.enumVariantFieldKeys.size() && efi < gdk.enumVariantFieldKeys[vi].size()) ? gdk.enumVariantFieldKeys[vi][efi] : logicalTypeContractKey(ef.type, true);
+                std::string ek =
+                    (hasGdk && vi < gdk.enumVariantFieldKeys.size() && efi < gdk.enumVariantFieldKeys[vi].size()) ? gdk.enumVariantFieldKeys[vi][efi] : (includeLogicalKey ? logicalTypeContractKey(ef.type, true) : std::string{});
                 h = fnv1a64Str(ef.name + ":" + ek, h);
                 h = fnv1a64U64(ef.offsetInEnum, h);
                 if (isValueComposite(ef.type)) {
-                    h = fnv1a64U64(computeTypeLayoutHashImpl(hasGdk ? m_types.canonicalOf(ef.type) : ef.type, visited), h);
+                    h = fnv1a64U64(computeTypeLayoutHashImpl(hasGdk ? m_types.canonicalOf(ef.type) : ef.type, visited, hasGdk ? false : includeLogicalKey), h);
                 }
             }
         }
@@ -2740,6 +3411,7 @@ void TypeChecker::finalizeModuleContractsAndImports(HirModule& mod) {
     mod.samWrapperIfaceTypes.clear();
     mod.interfaceContractHashes.clear();
     mod.genericDeclLogicalKeys.clear();
+    mod.genericInstLogicalFields.clear();
     mod.typeCaptureIdentities.clear();
     mod.typeIsPrivate.clear();
     for (const auto& [valTid, boxTid] : m_varBoxClasses) {
@@ -2776,13 +3448,45 @@ void TypeChecker::finalizeModuleContractsAndImports(HirModule& mod) {
             if (!sit->second.captureOrigins.empty()) {
                 std::vector<HirCaptureIdentity> cids;
                 cids.reserve(sit->second.captureOrigins.size());
-                for (const auto& o : sit->second.captureOrigins) {
-                    cids.push_back(HirCaptureIdentity{static_cast<uint8_t>(o.kind == CaptureOrigin::Kind::This ? 2u : (o.storageIsParam && !o.isBoxed ? 1u : 0u)), static_cast<uint8_t>(o.isBoxed ? 1u : 0u), o.shadowRank, o.varName,
-                                                      o.semanticType, o.storageType});
+                auto dcit = m_typeCaptureDeclCounts.find(canon);
+                for (size_t oi = 0; oi < sit->second.captureOrigins.size(); ++oi) {
+                    auto cid = makeHirCaptureIdentity(sit->second.captureOrigins[oi]);
+                    if (dcit != m_typeCaptureDeclCounts.end() && oi < dcit->second.size()) {
+                        cid.scopeDeclCount = dcit->second[oi];
+                    }
+                    cids.push_back(std::move(cid));
                 }
                 mod.typeCaptureIdentities[canon] = std::move(cids);
             }
         }
+    }
+    // 收集所有实际实例化过的拆分泛型实例及视图的逐字段逻辑类型，用于为每个实例生成独立的 rep-inst: 契约
+    for (TypeId instTid : m_usedGenericInstTypes) {
+        if (!m_types.isValid(instTid)) {
+            continue;
+        }
+        TypeId canon = m_types.canonicalOf(instTid);
+        auto gdit = mod.genericDeclLogicalKeys.find(canon);
+        if (gdit == mod.genericDeclLogicalKeys.end() || !gdit->second.needsInstanceRepKey) {
+            continue;
+        }
+        const TypeInfo& cti = m_types.get(canon);
+        if (cti.kind != TypeKind::Class && cti.kind != TypeKind::Struct) {
+            continue;
+        }
+        auto sit = m_structs.find(instTid);
+        std::vector<TypeId> ftypes;
+        ftypes.reserve(cti.fields.size());
+        for (const auto& f : cti.fields) {
+            TypeId ft = f.type;
+            if (sit != m_structs.end()) {
+                if (auto lft = sit->second.logicalFieldTypes.find(f.name); lft != sit->second.logicalFieldTypes.end() && m_types.isValid(lft->second)) {
+                    ft = lft->second;
+                }
+            }
+            ftypes.push_back(ft);
+        }
+        mod.genericInstLogicalFields.emplace(instTid, std::move(ftypes));
     }
     for (size_t fi = 0; fi < m_funcSigs.size() && fi < mod.functions.size(); ++fi) {
         mod.functions[fi].isPrivate = (m_funcSigs[fi].visibility == AstVisibility::Private);
@@ -3698,7 +4402,12 @@ std::unique_ptr<HirExpr> TypeChecker::buildCompactArrayFromElems(TypeId elemType
 
     if (varargViews.empty()) {
         auto alloc = buildArrayAllocHir(arrTid, makeIntLit(0ULL, callLoc), callLoc);
-        return coerceExprToType(std::move(alloc), retType, callLoc, nullptr);
+        auto res = coerceExprToType(std::move(alloc), retType, callLoc, nullptr);
+        if (m_symTypeActive && res != nullptr) {
+            SymTypeId elemSym = concreteSym(elemType);
+            res->symType = (returnArrayType || !m_types.isValid(listIfaceTid)) ? m_symTypes.internBuiltinArray(elemSym) : m_symTypes.internGeneric("std.List", {elemSym});
+        }
+        return res;
     }
 
     struct PackedItem {
@@ -3724,6 +4433,32 @@ std::unique_ptr<HirExpr> TypeChecker::buildCompactArrayFromElems(TypeId elemType
     bool hasSizedSpread = false;
     bool hasDynamicIterable = false;
     uint64_t staticTotal = 0ULL;
+    SymTypeId elemSym = INVALID_SYM_TYPE_ID;
+    auto mergeElemSym = [&](SymTypeId cand) {
+        if (!m_symTypeActive) {
+            return;
+        }
+        SymTypeId norm = m_symTypes.isValid(cand) ? cand : m_symTypes.unknown();
+        if (!m_symTypes.isValid(elemSym)) {
+            elemSym = norm;
+        } else {
+            elemSym = commonBranchSymType(elemSym, norm, elemType);
+        }
+    };
+    auto extractSpreadElemSym = [&](SymTypeId spSym) -> SymTypeId {
+        if (!m_symTypes.isValid(spSym)) {
+            return m_symTypes.unknown();
+        }
+        SymTypeId u = m_symTypes.unwrapNullable(spSym);
+        const auto& sn = m_symTypes.get(u);
+        if (sn.kind == SymTypeKind::InlineArray || sn.kind == SymTypeKind::Range || sn.kind == SymTypeKind::RawArray || sn.kind == SymTypeKind::BuiltinArray) {
+            return sn.elem;
+        }
+        if (sn.kind == SymTypeKind::Generic && !sn.args.empty()) {
+            return sn.args[0];
+        }
+        return m_symTypes.containsUnknown(spSym) ? m_symTypes.unknown() : (m_symTypes.containsInstDependent(spSym) ? m_symTypes.instDependent() : concreteSym(elemType));
+    };
 
     for (const auto& av : varargViews) {
         if (!av.isSpread) {
@@ -3731,6 +4466,7 @@ std::unique_ptr<HirExpr> TypeChecker::buildCompactArrayFromElems(TypeId elemType
             if (m_types.isValid(elemType) && m_types.isValid(argHir->type) && !m_types.isSubtype(argHir->type, elemType) && argHir->type != m_types.nothingType()) {
                 diagError(m_currentFile, av.loc, "element type mismatch: expected '" + m_types.nameOf(elemType) + "', got '" + m_types.nameOf(argHir->type) + "'");
             }
+            mergeElemSym(argHir ? argHir->symType : INVALID_SYM_TYPE_ID);
             PackedItem it;
             it.kind = PackedItem::Kind::Single;
             it.loc = av.loc;
@@ -3740,6 +4476,7 @@ std::unique_ptr<HirExpr> TypeChecker::buildCompactArrayFromElems(TypeId elemType
             continue;
         }
         auto spreadHir = checkExpr(*av.value, INVALID_TYPE_ID, false);
+        mergeElemSym(extractSpreadElemSym(spreadHir ? spreadHir->symType : INVALID_SYM_TYPE_ID));
         TypeId spType = spreadHir->type;
         if (!m_types.isValid(spType)) {
             continue;
@@ -3927,6 +4664,12 @@ std::unique_ptr<HirExpr> TypeChecker::buildCompactArrayFromElems(TypeId elemType
         }
         auto tailRef = makeLocalRef(arrLocal, arrTid, callLoc);
         blk->tailExpr = wrapUncheckedRefCastIfNeeded(std::move(tailRef), retType);
+        if (m_symTypeActive) {
+            SymTypeId es = m_symTypes.isValid(elemSym) ? elemSym : concreteSym(elemType);
+            SymTypeId cs = (returnArrayType || !m_types.isValid(listIfaceTid)) ? m_symTypes.internBuiltinArray(es) : m_symTypes.internGeneric("std.List", {es});
+            blk->tailExpr->symType = cs;
+            blk->symType = cs;
+        }
         return blk;
     }
 
@@ -4031,6 +4774,12 @@ std::unique_ptr<HirExpr> TypeChecker::buildCompactArrayFromElems(TypeId elemType
         }
         auto tailRef = makeLocalRef(arrLocal, arrTid, callLoc);
         blk->tailExpr = wrapUncheckedRefCastIfNeeded(std::move(tailRef), retType);
+        if (m_symTypeActive) {
+            SymTypeId es = m_symTypes.isValid(elemSym) ? elemSym : concreteSym(elemType);
+            SymTypeId cs = (returnArrayType || !m_types.isValid(listIfaceTid)) ? m_symTypes.internBuiltinArray(es) : m_symTypes.internGeneric("std.List", {es});
+            blk->tailExpr->symType = cs;
+            blk->symType = cs;
+        }
         return blk;
     }
 
@@ -4272,6 +5021,12 @@ std::unique_ptr<HirExpr> TypeChecker::buildCompactArrayFromElems(TypeId elemType
 
     auto tailRef = makeLocalRef(outArrLocal, arrTid, callLoc);
     blk->tailExpr = wrapUncheckedRefCastIfNeeded(std::move(tailRef), retType);
+    if (m_symTypeActive) {
+        SymTypeId es = m_symTypes.isValid(elemSym) ? elemSym : concreteSym(elemType);
+        SymTypeId cs = (returnArrayType || !m_types.isValid(listIfaceTid)) ? m_symTypes.internBuiltinArray(es) : m_symTypes.internGeneric("std.List", {es});
+        blk->tailExpr->symType = cs;
+        blk->symType = cs;
+    }
     return blk;
 }
 

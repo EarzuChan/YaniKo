@@ -17,7 +17,7 @@
  *   同时验证候选初始化零执行、ykdev 代数不变、直接 VM 与 ykdev 英文原因一致、后续合法编辑可恢复
  * - 匿名声明与捕获（B4）：前置插入同签名同捕获 Lambda、重排碰撞对、删除 Lambda、同类型同大小捕获来源改变、
  *   shadowRank 遮蔽改变、val/varbox 捕获改变、嵌套 Lambda、SAM Lambda 与对象表达式
- * - 分派拆分实例表示（rep-inst:）：同一泛型声明因重载导致推断字段类型不同的多实例合法共存，修改其一仍被拒绝
+ * - 分派拆分实例：不同推断字段类型的实例可以共存，负例同时改变重载签名，不能单独验证实例字段契约
  */
 
 namespace {
@@ -461,27 +461,228 @@ void runAnonymousAndCaptureMatrix() {
     }
 }
 
-/* rep-inst: 同一泛型声明因重载导致推断字段类型不同的拆分实例在同空间共存，篡改其中某个实例的推断字段类型仍被拒绝 */
-void runSplitGenericInstanceRepMatrix() {
-    std::string label = "V01 rep-inst split coexistence";
-    const std::string v1 = R"(namespace hsb_ri
+/* W02：共享泛型函数、泛型类方法及闭包捕获保留逻辑类型参数来源（<A, B> 区分，覆盖推断/显式/varbox/嵌套/返回类型/同实参实例化） */
+void runW02SharedGenericParamOriginMatrix() {
+    auto expectRejectWithFresh = [](const std::string& label, const std::string& mod, const std::string& v1, const std::string& badV2, const std::string& recV3, int32_t expectedFresh, int32_t expectedBefore, int32_t expectedRec,
+                                    const std::string& mustContain) {
+        // 先验证新空间直接装载 v2 的真实观察值（排除编译错误或无关检查导致拒绝）
+        {
+            YkSpace* sp = b7::newVmSpace();
+            B7_EXPECT(b7::loadVm(sp, mod, badV2) == YK_OK, label + " fresh v2 loads: " + b7::lastError(sp));
+            B7_EXPECT(b7::callInt(sp, mod.c_str(), "probe") == expectedFresh, label + " fresh v2 value");
+            B7_REQUIRE(yk_space_destroy(sp) == YK_OK);
+        }
+        expectRejectParity(label, mod, v1, badV2, recV3, mustContain, expectedBefore, expectedRec);
+    };
 
-class Item(val id: Int)
+    // 1. 六审原反例 write：泛型函数推断局部 x = a -> x = b 并写入 Cell<B>
+    {
+        const std::string head = "namespace hsb_w2w\nclass Item(val id: Int)\nclass Cell<T>(var v: T)\n";
+        const std::string tail = "val cell = Cell<Item>(Item(1))\nval held = make<String, Item>(\"x\", Item(1), cell)\nfun read(): Item = cell.v\npublic fun probe(): Int { held(); val o: AnyRef = read(); return if (o is String) 99 else if "
+                                 "(o is Item) 2 else 0 }\n";
+        const std::string v1 = head + "fun <A: AnyRef, B: AnyRef> make(a: A, b: B, c: Cell<B>): () -> Int { val x = a; val y = b; return { val u: AnyRef = x; val w: AnyRef = y; c.v = y; 0 } }\n" + tail;
+        const std::string v2 = head + "fun <A: AnyRef, B: AnyRef> make(a: A, b: B, c: Cell<B>): () -> Int { val x = b; val y = b; return { val u: AnyRef = x; val w: AnyRef = y; c.v = x; 0 } }\n" + tail;
+        const std::string v3 = head + "fun <A: AnyRef, B: AnyRef> make(a: A, b: B, c: Cell<B>): () -> Int { val x = a; val y = b; return { val u: AnyRef = x; val w: AnyRef = y; c.v = y; 0 } }\n" +
+                               "val cell = Cell<Item>(Item(1))\nval held = make<String, Item>(\"x\", Item(1), cell)\nfun read(): Item = cell.v\npublic fun probe(): Int { held(); val o: AnyRef = read(); return if (o is Item) 3 else 0 }\n";
+        expectRejectWithFresh("W02 write generic func capture", "hsb_w2w", v1, v2, v3, 2, 2, 3, "lambda");
+    }
 
-fun pick(x: String): String = x
-fun pick(x: AnyRef): Item = Item(9)
+    // 2. 六审原反例 write2：泛型类方法推断局部 x = a -> x = b 并写入 Cell<B>
+    {
+        const std::string head = "namespace hsb_w2w2\nclass Item(val id: Int)\nclass Cell<T>(var v: T)\n";
+        const std::string tail = "val cell = Cell<Item>(Item(1))\nval held = T<String, Item>(\"x\", Item(1), cell).make()\nfun read(): Item = cell.v\npublic fun probe(): Int { held(); val o: AnyRef = read(); return if (o is String) 99 "
+                                 "else if (o is Item) 2 else 0 }\n";
+        const std::string v1 = head + "class T<A: AnyRef, B: AnyRef>(val a: A, val b: B, val c: Cell<B>) { fun make(): () -> Int { val x = a; val y = b; return { val u: AnyRef = x; val w: AnyRef = y; c.v = y; 0 } } }\n" + tail;
+        const std::string v2 = head + "class T<A: AnyRef, B: AnyRef>(val a: A, val b: B, val c: Cell<B>) { fun make(): () -> Int { val x = b; val y = b; return { val u: AnyRef = x; val w: AnyRef = y; c.v = x; 0 } } }\n" + tail;
+        const std::string v3 =
+            head + "class T<A: AnyRef, B: AnyRef>(val a: A, val b: B, val c: Cell<B>) { fun make(): () -> Int { val x = a; val y = b; return { val u: AnyRef = x; val w: AnyRef = y; c.v = y; 0 } } }\n" +
+            "val cell = Cell<Item>(Item(1))\nval held = T<String, Item>(\"x\", Item(1), cell).make()\nfun read(): Item = cell.v\npublic fun probe(): Int { held(); val o: AnyRef = read(); return if (o is Item) 3 else 0 }\n";
+        expectRejectWithFresh("W02 write2 generic method capture", "hsb_w2w2", v1, v2, v3, 2, 2, 3, "lambda");
+    }
 
-class Split<T : AnyRef>(val v: T) {
-    val chosen = pick(v)
-    fun kind(): Int = if (chosen is String) 1 else 2
+    // 3. 六审原反例 generic：共享泛型函数返回类型从 A 改为 B
+    {
+        const std::string head = "namespace hsb_w2g\nclass Item(val id: Int)\n";
+        const std::string v1 = head + "fun <A: AnyRef, B: AnyRef> get(a: A, b: B): A = a\npublic fun probe(): Int = if ((get<String, Item>(\"x\", Item(1)) as AnyRef) is Item) 2 else 1\n";
+        const std::string v2 = head + "fun <A: AnyRef, B: AnyRef> get(a: A, b: B): B = b\npublic fun probe(): Int = if ((get<String, Item>(\"x\", Item(1)) as AnyRef) is Item) 2 else 1\n";
+        const std::string v3 = head + "fun <A: AnyRef, B: AnyRef> get(a: A, b: B): A = a\npublic fun probe(): Int = if ((get<String, Item>(\"x\", Item(1)) as AnyRef) is Item) 2 else 3\n";
+        expectRejectWithFresh("W02 generic return A->B", "hsb_w2g", v1, v2, v3, 2, 1, 3, "signature");
+    }
+
+    // 4. 六审原反例 method：泛型类方法返回类型从 A 改为 B
+    {
+        const std::string head = "namespace hsb_w2m\nclass Item(val id: Int)\n";
+        const std::string v1 = head + "class T<A, B>(val a: A, val b: B) { fun read(): A = a }\nval t = T<String, Item>(\"x\", Item(1))\npublic fun probe(): Int = if ((t.read() as AnyRef) is Item) 2 else 1\n";
+        const std::string v2 = head + "class T<A, B>(val a: A, val b: B) { fun read(): B = b }\nval t = T<String, Item>(\"x\", Item(1))\npublic fun probe(): Int = if ((t.read() as AnyRef) is Item) 2 else 1\n";
+        const std::string v3 = head + "class T<A, B>(val a: A, val b: B) { fun read(): A = a }\nval t = T<String, Item>(\"x\", Item(1))\npublic fun probe(): Int = if ((t.read() as AnyRef) is Item) 2 else 3\n";
+        expectRejectWithFresh("W02 method return A->B", "hsb_w2m", v1, v2, v3, 2, 1, 3, "signature");
+    }
+
+    // 5. 同实参 <String, String> 下的逻辑参数位置变化（same）与泛型类拥有泛型方法返回 A->B
+    {
+        const std::string head = "namespace hsb_w2s\n";
+        const std::string v1 = head + "fun <A: AnyRef, B: AnyRef> make(a: A, b: B): () -> AnyRef { val x = a; return { x } }\nval held = make<String, String>(\"x\", \"y\")\npublic fun probe(): Int = if (held() == \"y\") 2 else 1\n";
+        const std::string v2 = head + "fun <A: AnyRef, B: AnyRef> make(a: A, b: B): () -> AnyRef { val x = b; return { x } }\nval held = make<String, String>(\"x\", \"y\")\npublic fun probe(): Int = if (held() == \"y\") 2 else 1\n";
+        const std::string v3 = head + "fun <A: AnyRef, B: AnyRef> make(a: A, b: B): () -> AnyRef { val x = a; return { x } }\nval held = make<String, String>(\"x\", \"y\")\npublic fun probe(): Int = if (held() == \"x\") 3 else 1\n";
+        expectRejectWithFresh("W02 same concrete args A->B", "hsb_w2s", v1, v2, v3, 2, 1, 3, "lambda");
+    }
+    {
+        const std::string head = "namespace hsb_w2om\nclass Item(val id: Int)\n";
+        const std::string v1 = head + "class Outer<A: AnyRef>(val a: A) { fun <B: AnyRef> pick(b: B): A = a }\nval o = Outer<String>(\"x\")\npublic fun probe(): Int = if ((o.pick<Item>(Item(1)) as AnyRef) is Item) 2 else 1\n";
+        const std::string v2 = head + "class Outer<A: AnyRef>(val a: A) { fun <B: AnyRef> pick(b: B): B = b }\nval o = Outer<String>(\"x\")\npublic fun probe(): Int = if ((o.pick<Item>(Item(1)) as AnyRef) is Item) 2 else 1\n";
+        const std::string v3 = head + "class Outer<A: AnyRef>(val a: A) { fun <B: AnyRef> pick(b: B): A = a }\nval o = Outer<String>(\"x\")\npublic fun probe(): Int = if ((o.pick<Item>(Item(1)) as AnyRef) is Item) 2 else 3\n";
+        expectRejectWithFresh("W02 owner/method param A->B", "hsb_w2om", v1, v2, v3, 2, 1, 3, "signature");
+    }
+    // 6. 正例：共享泛型方法体兼容更新且不改变签名与捕获逻辑类型（含多实例共存）
+    {
+        const std::string v1 = "namespace hsb_w2ok\nclass Item(val id: Int)\nclass T<A: AnyRef, B: AnyRef>(val a: A, val b: B) { fun read(): A = a\n fun tag(): Int = 1 }\n"
+                               "val t1 = T<String, Item>(\"x\", Item(1))\nval t2 = T<Item, String>(Item(2), \"y\")\n"
+                               "fun <A: AnyRef, B: AnyRef> get(a: A, b: B): A = a\n"
+                               "public fun probe(): Int = t1.tag() + t2.tag() + (if ((get<String, Item>(\"s\", Item(3)) as AnyRef) is String) 10 else 0)\n";
+        const std::string v2 = "namespace hsb_w2ok\nclass Item(val id: Int)\nclass T<A: AnyRef, B: AnyRef>(val a: A, val b: B) { fun read(): A = a\n fun tag(): Int = 5 }\n"
+                               "val t1 = T<String, Item>(\"x\", Item(1))\nval t2 = T<Item, String>(Item(2), \"y\")\n"
+                               "fun <A: AnyRef, B: AnyRef> get(a: A, b: B): A { val tmp = a; return tmp }\n"
+                               "public fun probe(): Int = t1.tag() + t2.tag() + (if ((get<String, Item>(\"s\", Item(3)) as AnyRef) is String) 20 else 0)\n";
+        YkSpace* sp = b7::newVmSpace();
+        B7_REQUIRE(b7::loadVm(sp, "hsb_w2ok", v1) == YK_OK);
+        B7_EXPECT(b7::callInt(sp, "hsb_w2ok", "probe") == 12, "W02 positive before");
+        B7_EXPECT(b7::hotReplace(sp, "hsb_w2ok", v2) == YK_OK, "W02 positive body edit allowed: " + b7::lastError(sp));
+        B7_EXPECT(b7::callInt(sp, "hsb_w2ok", "probe") == 30, "W02 positive after");
+        B7_REQUIRE(yk_space_destroy(sp) == YK_OK);
+    }
 }
 
-val sStr = Split<String>("ok")
-val sItem = Split<Item>(Item(1))
+/* W03：兄弟作用域同名变量与绑定方法引用接收者来源区分 */
+void runW03CaptureAndBoundRefOriginMatrix() {
+    // 1. sibling2：两个 if/else 分支均声明同名 x，交换哪支捕获 x
+    {
+        const std::string v1 = "namespace hsb_w3s2\nfun mk(p: Boolean): () -> Int { if (p) { val x = 1; return { x } } else { val x = 2; return { 7 } } }\nval held = mk(true)\npublic fun probe(): Int = held()\n";
+        const std::string v2 = "namespace hsb_w3s2\nfun mk(p: Boolean): () -> Int { if (p) { val x = 1; return { 7 } } else { val x = 2; return { x + 100 } } }\nval held = mk(true)\npublic fun probe(): Int = held()\n";
+        const std::string v3 = "namespace hsb_w3s2\nfun mk(p: Boolean): () -> Int { if (p) { val x = 1; return { x + 10 } } else { val x = 2; return { 7 } } }\nval held = mk(true)\npublic fun probe(): Int = held()\n";
+        {
+            YkSpace* sp = b7::newVmSpace();
+            B7_REQUIRE(b7::loadVm(sp, "hsb_w3s2", v2) == YK_OK);
+            B7_EXPECT(b7::callInt(sp, "hsb_w3s2", "probe") == 7, "W03 sibling2 fresh v2 value");
+            B7_REQUIRE(yk_space_destroy(sp) == YK_OK);
+        }
+        expectRejectParity("W03 sibling2 if/else same name", "hsb_w3s2", v1, v2, v3, "lambda", 1, 11);
+    }
 
-public fun probe(): Int = sStr.kind() * 10 + sItem.kind()
+    // 2. sibling：兄弟作用域 Lambda 与函数引用互换
+    {
+        const std::string v1 = "namespace hsb_w3s1\nfun other(): Int = 7\nfun mk(p: Boolean): () -> Int { if (p) { val x = 1; return { x } } else { val x = 2; return ::other } }\nval held = mk(true)\npublic fun probe(): Int = held()\n";
+        const std::string v2 =
+            "namespace hsb_w3s1\nfun other(): Int = 7\nfun mk(p: Boolean): () -> Int { if (p) { val x = 1; return ::other } else { val x = 2; return { x + 100 } } }\nval held = mk(true)\npublic fun probe(): Int = held()\n";
+        const std::string v3 =
+            "namespace hsb_w3s1\nfun other(): Int = 7\nfun mk(p: Boolean): () -> Int { if (p) { val x = 1; return { x + 20 } } else { val x = 2; return ::other } }\nval held = mk(true)\npublic fun probe(): Int = held()\n";
+        expectRejectParity("W03 sibling lambda vs fref", "hsb_w3s1", v1, v2, v3, "lambda", 1, 21);
+    }
+
+    // 3. when 兄弟分支同名变量捕获来源变更
+    {
+        const std::string v1 = "namespace hsb_w3w\nfun mk(k: Int): () -> Int { return when (k) { 1 -> { val x = 1; { x } }\n else -> { val x = 2; { 7 } } } }\nval held = mk(1)\npublic fun probe(): Int = held()\n";
+        const std::string v2 = "namespace hsb_w3w\nfun mk(k: Int): () -> Int { return when (k) { 1 -> { val x = 1; { 7 } }\n else -> { val x = 2; { x + 100 } } } }\nval held = mk(1)\npublic fun probe(): Int = held()\n";
+        const std::string v3 = "namespace hsb_w3w\nfun mk(k: Int): () -> Int { return when (k) { 1 -> { val x = 1; { x + 30 } }\n else -> { val x = 2; { 7 } } } }\nval held = mk(1)\npublic fun probe(): Int = held()\n";
+        expectRejectParity("W03 when sibling branches", "hsb_w3w", v1, v2, v3, "lambda", 1, 31);
+    }
+
+    // 4. bound / boundok：绑定方法引用 a::get -> b::get 拒绝；保持 a::get 仅改 get 方法体允许
+    {
+        const std::string v1 = "namespace hsb_w3b\nclass C(val n: Int) { fun get(): Int = n }\nfun mk(): () -> Int { val a = C(1); val b = C(2); return a::get }\nval held = mk()\npublic fun probe(): Int = held()\n";
+        const std::string v2Bad = "namespace hsb_w3b\nclass C(val n: Int) { fun get(): Int = n + 100 }\nfun mk(): () -> Int { val a = C(1); val b = C(2); return b::get }\nval held = mk()\npublic fun probe(): Int = held()\n";
+        const std::string v2Ok = "namespace hsb_w3b\nclass C(val n: Int) { fun get(): Int = n + 100 }\nfun mk(): () -> Int { val a = C(1); val b = C(2); return a::get }\nval held = mk()\npublic fun probe(): Int = held()\n";
+        {
+            YkSpace* sp = b7::newVmSpace();
+            B7_REQUIRE(b7::loadVm(sp, "hsb_w3b", v2Bad) == YK_OK);
+            B7_EXPECT(b7::callInt(sp, "hsb_w3b", "probe") == 102, "W03 bound fresh v2 value");
+            B7_REQUIRE(yk_space_destroy(sp) == YK_OK);
+        }
+        expectRejectParity("W03 bound method ref a->b", "hsb_w3b", v1, v2Bad, v2Ok, "function reference adapter", 1, 101);
+    }
+
+    // 5. 嵌套 Lambda 内的绑定方法引用 a::get -> b::get
+    {
+        const std::string v1 =
+            "namespace hsb_w3bn\nclass C(val n: Int) { fun get(): Int = n }\nfun mk(): () -> Int { val a = C(1); val b = C(2); val f: () -> Int = { val r = a::get; r() }; return f }\nval held = mk()\npublic fun probe(): Int = held()\n";
+        const std::string v2Bad = "namespace hsb_w3bn\nclass C(val n: Int) { fun get(): Int = n + 100 }\nfun mk(): () -> Int { val a = C(1); val b = C(2); val f: () -> Int = { val r = b::get; r() }; return f }\nval held = mk()\npublic fun "
+                                  "probe(): Int = held()\n";
+        const std::string v2Ok = "namespace hsb_w3bn\nclass C(val n: Int) { fun get(): Int = n + 100 }\nfun mk(): () -> Int { val a = C(1); val b = C(2); val f: () -> Int = { val r = a::get; r() }; return f }\nval held = mk()\npublic fun "
+                                 "probe(): Int = held()\n";
+        expectRejectParity("W03 nested bound method ref a->b", "hsb_w3bn", v1, v2Bad, v2Ok, "lambda", 1, 101);
+    }
+
+    // 6. 正例：插入无关局部变量不影响绑定方法引用 a::get 的匹配，也不影响同分支 { x } 改体
+    {
+        const std::string v1 = "namespace hsb_w3ok\nclass C(val n: Int) { fun get(): Int = n }\nfun mk(): () -> Int { val a = C(1); return a::get }\nval held = mk()\npublic fun probe(): Int = held()\n";
+        const std::string v2 = "namespace hsb_w3ok\nclass C(val n: Int) { fun get(): Int = n + 50 }\nfun mk(): () -> Int { val unused = 999; val a = C(1); return a::get }\nval held = mk()\npublic fun probe(): Int = held()\n";
+        YkSpace* sp = b7::newVmSpace();
+        B7_REQUIRE(b7::loadVm(sp, "hsb_w3ok", v1) == YK_OK);
+        B7_EXPECT(b7::callInt(sp, "hsb_w3ok", "probe") == 1, "W03 positive before");
+        B7_EXPECT(b7::hotReplace(sp, "hsb_w3ok", v2) == YK_OK, "W03 positive unrelated local allowed: " + b7::lastError(sp));
+        B7_EXPECT(b7::callInt(sp, "hsb_w3ok", "probe") == 51, "W03 positive after");
+        B7_REQUIRE(yk_space_destroy(sp) == YK_OK);
+    }
+
+    // 同签名闭包经局部函数分别捕获 a、b，调换位置后仍能凭来源唯一对应
+    {
+        const std::string head = R"(namespace hsb_move
+fun mk(): () -> Int {
+    val a = 1
+    val b = 2
+    fun left(): Int = a
+    fun right(): Int = b
 )";
-    const std::string v2Bad = R"(namespace hsb_ri
+        const std::string tail = R"(    return f
+}
+val held = mk()
+public fun probe(): Int = held() * 100 + mk()()
+)";
+        const auto v1 = head + "    val f: () -> Int = { left() }\n    val g: () -> Int = { right() }\n" + tail;
+        const auto v2 = head + "    val f: () -> Int = { right() + 20 }\n    val g: () -> Int = { left() + 10 }\n" + tail;
+        YkSpace* sp = b7::newVmSpace();
+        B7_REQUIRE(b7::loadVm(sp, "hsb_move", v1) == YK_OK);
+        B7_EXPECT(b7::callInt(sp, "hsb_move", "probe") == 101, "distinct captures before replacement");
+        B7_REQUIRE(b7::hotReplace(sp, "hsb_move", v2) == YK_OK);
+        B7_EXPECT(b7::callInt(sp, "hsb_move", "probe") == 1122, "old closure uses updated left body, new closure uses right body");
+        B7_REQUIRE(yk_space_destroy(sp) == YK_OK);
+
+        sp = b7::newVmSpace();
+        YkDevSession* dev = yk_dev_session_create(sp, nullptr);
+        B7_REQUIRE(dev != nullptr);
+        YkSourceFile before{"Main.yk", v1.data(), v1.size()};
+        YkSourceFile after{"Main.yk", v2.data(), v2.size()};
+        YkDevModuleSpec spec{};
+        spec.module_name = "hsb_move";
+        spec.memory_files = &before;
+        spec.memory_file_count = 1u;
+        B7_REQUIRE(yk_dev_add_bytecode_module(dev, &spec) == YK_OK);
+        B7_REQUIRE(yk_dev_load_modules(dev) == YK_OK);
+        B7_EXPECT(b7::callInt(sp, "hsb_move", "probe") == 101, "dev distinct captures before replacement");
+        B7_REQUIRE(yk_dev_set_module_sources(dev, "hsb_move", &after, 1u) == YK_OK);
+        B7_REQUIRE(yk_dev_wait_and_poll(dev, 60000u, nullptr) == YK_DEV_STATUS_APPLIED);
+        B7_EXPECT(b7::callInt(sp, "hsb_move", "probe") == 1122, "dev held follows a, fresh follows b");
+        yk_dev_session_destroy(dev);
+        B7_REQUIRE(yk_space_destroy(sp) == YK_OK);
+    }
+}
+
+/* 同一泛型声明因重载导致推断字段类型不同的拆分实例在同空间共存，且与实例化顺序无关（W04） */
+void runSplitGenericInstanceRepMatrix() {
+    auto makeV1 = [](bool itemFirst) {
+        std::string decls = itemFirst ? "val sItem = Split<Item>(Item(1))\nval sStr = Split<String>(\"ok\")\n" : "val sStr = Split<String>(\"ok\")\nval sItem = Split<Item>(Item(1))\n";
+        return "namespace hsb_ri\n\nclass Item(val id: Int)\n\n"
+               "fun pick(x: String): String = x\n"
+               "fun pick(x: AnyRef): Item = Item(9)\n\n"
+               "class Split<T : AnyRef>(val v: T) {\n"
+               "    val chosen = pick(v)\n"
+               "    fun kind(): Int = if (chosen is String) 1 else 2\n"
+               "}\n\n" +
+               decls + "\npublic fun probe(): Int = sStr.kind() * 10 + sItem.kind()\n";
+    };
+    for (bool itemFirst : {false, true}) {
+        std::string label = itemFirst ? "W04 rep-inst (Item before String)" : "V01 rep-inst (String before Item)";
+        const std::string v1 = makeV1(itemFirst);
+        const std::string v2BadStr = R"(namespace hsb_ri
 
 class Item(val id: Int)
 
@@ -498,7 +699,24 @@ val sItem = Split<Item>(Item(1))
 
 public fun probe(): Int = sStr.kind() * 10 + sItem.kind()
 )";
-    const std::string v2Recover = R"(namespace hsb_ri
+        const std::string v2BadItem = R"(namespace hsb_ri
+
+class Item(val id: Int)
+
+fun pick(x: String): String = x
+fun pick(x: AnyRef): String = "changed"
+
+class Split<T : AnyRef>(val v: T) {
+    val chosen = pick(v)
+    fun kind(): Int = if (chosen is String) 1 else 2
+}
+
+val sStr = Split<String>("ok")
+val sItem = Split<Item>(Item(1))
+
+public fun probe(): Int = sStr.kind() * 10 + sItem.kind()
+)";
+        const std::string v2Recover = R"(namespace hsb_ri
 
 class Item(val id: Int)
 
@@ -515,16 +733,493 @@ val sItem = Split<Item>(Item(1))
 
 public fun probe(): Int = sStr.kind() * 10 + sItem.kind()
 )";
-    YkSpace* sp = b7::newVmSpace();
-    B7_REQUIRE(b7::loadVm(sp, "hsb_ri", v1) == YK_OK);
-    B7_EXPECT(b7::callInt(sp, "hsb_ri", "probe") == 12, label + " Split<String> and Split<Item> coexist");
-    YkStatus badSt = b7::hotReplace(sp, "hsb_ri", v2Bad);
-    B7_EXPECT(badSt == YK_ERR_BAD_MODULE, label + " incompatible inferred field on Split<String> rejected: " + b7::lastError(sp));
-    B7_EXPECT(b7::callInt(sp, "hsb_ri", "probe") == 12, label + " old instances intact");
-    YkStatus recSt = b7::hotReplace(sp, "hsb_ri", v2Recover);
-    B7_EXPECT(recSt == YK_OK, label + " compatible body edit allowed: " + b7::lastError(sp));
-    B7_EXPECT(b7::callInt(sp, "hsb_ri", "probe") == 34, label + " updated bodies active");
-    B7_REQUIRE(yk_space_destroy(sp) == YK_OK);
+        YkSpace* sp = b7::newVmSpace();
+        B7_EXPECT(b7::loadVm(sp, "hsb_ri", v1) == YK_OK, label + " fresh load succeeds: " + b7::lastError(sp));
+        B7_EXPECT(b7::callInt(sp, "hsb_ri", "probe") == 12, label + " Split<String> and Split<Item> coexist");
+        YkStatus badStrSt = b7::hotReplace(sp, "hsb_ri", v2BadStr);
+        B7_EXPECT(badStrSt == YK_ERR_BAD_MODULE, label + " incompatible inferred field on Split<String> rejected: " + b7::lastError(sp));
+        YkStatus badItemSt = b7::hotReplace(sp, "hsb_ri", v2BadItem);
+        B7_EXPECT(badItemSt == YK_ERR_BAD_MODULE, label + " incompatible inferred field on Split<Item> rejected: " + b7::lastError(sp));
+        B7_EXPECT(b7::callInt(sp, "hsb_ri", "probe") == 12, label + " old instances intact");
+        YkStatus recSt = b7::hotReplace(sp, "hsb_ri", v2Recover);
+        B7_EXPECT(recSt == YK_OK, label + " compatible body edit allowed: " + b7::lastError(sp));
+        B7_EXPECT(b7::callInt(sp, "hsb_ri", "probe") == 34, label + " updated bodies active");
+        B7_REQUIRE(yk_space_destroy(sp) == YK_OK);
+    }
+    // 跨模块不同实例化顺序也不得产生虚假冲突
+    {
+        const std::string depSrc = R"(namespace w04dep
+
+public class Item(public val id: Int)
+
+public fun pick(x: String): String = x
+public fun pick(x: AnyRef): Item = Item(9)
+
+public class Split<T : AnyRef>(public val v: T) {
+    public val chosen = pick(v)
+    public fun kind(): Int = if (chosen is String) 1 else 2
+}
+)";
+        const std::string appItem = "namespace w04a\nimport w04dep.*\nval si = Split<Item>(Item(1))\npublic fun probe(): Int = si.kind()\n";
+        const std::string appStr = "namespace w04b\nimport w04dep.*\nval ss = Split<String>(\"ok\")\npublic fun probe(): Int = ss.kind()\n";
+        for (bool itemFirst : {false, true}) {
+            YkSpace* sp = b7::newVmSpace();
+            B7_REQUIRE(b7::loadVm(sp, "w04dep", depSrc) == YK_OK);
+            if (itemFirst) {
+                auto modA = b7::compileVmWithDep("w04a", appItem, "w04dep", depSrc);
+                auto modB = b7::compileVmWithDep("w04b", appStr, "w04dep", depSrc);
+                B7_EXPECT(yk_space_load_module(sp, modA.data(), modA.size(), nullptr, 0u) == YK_OK, "W04 cross-mod item-first a: " + b7::lastError(sp));
+                B7_EXPECT(yk_space_load_module(sp, modB.data(), modB.size(), nullptr, 0u) == YK_OK, "W04 cross-mod item-first b: " + b7::lastError(sp));
+            } else {
+                auto modB = b7::compileVmWithDep("w04b", appStr, "w04dep", depSrc);
+                auto modA = b7::compileVmWithDep("w04a", appItem, "w04dep", depSrc);
+                B7_EXPECT(yk_space_load_module(sp, modB.data(), modB.size(), nullptr, 0u) == YK_OK, "W04 cross-mod str-first b: " + b7::lastError(sp));
+                B7_EXPECT(yk_space_load_module(sp, modA.data(), modA.size(), nullptr, 0u) == YK_OK, "W04 cross-mod str-first a: " + b7::lastError(sp));
+            }
+            B7_EXPECT(b7::callInt(sp, "w04a", "probe") == 2 && b7::callInt(sp, "w04b", "probe") == 1, "W04 cross-mod values match");
+            B7_REQUIRE(yk_space_destroy(sp) == YK_OK);
+        }
+    }
+}
+
+/* X02：兄弟作用域去除出现序号后依赖结构路径、声明计数与歧义保守拒绝（同时允许无关兄弟插入并覆盖 var/VarBox、局部函数、对象表达式与绑定方法引用） */
+void runX02StructuralCaptureIdentityMatrix() {
+    // 1. 两个完整兄弟 if 重排（iffresh）：拒绝且保留旧回调 t()/f() 返回 1102
+    {
+        const std::string v1 = "namespace hsb_x2if\n"
+                               "fun mk(p: Boolean): () -> Int {\n"
+                               "    if (p) {\n        val x = 1\n        return { x + 0 }\n    }\n"
+                               "    if (!p) {\n        val x = 2\n        return { x + 100 }\n    }\n"
+                               "    return { 7 }\n"
+                               "}\n"
+                               "val t = mk(true)\nval f = mk(false)\n"
+                               "public fun probe(): Int = t() * 1000 + f()\n";
+        const std::string v2Bad = "namespace hsb_x2if\n"
+                                  "fun mk(p: Boolean): () -> Int {\n"
+                                  "    if (!p) {\n        val x = 2\n        return { x + 100 }\n    }\n"
+                                  "    if (p) {\n        val x = 1\n        return { x + 0 }\n    }\n"
+                                  "    return { 7 }\n"
+                                  "}\n"
+                                  "val t = mk(true)\nval f = mk(false)\n"
+                                  "public fun probe(): Int = t() * 1000 + f()\n";
+        const std::string v3Rec = "namespace hsb_x2if\n"
+                                  "fun mk(p: Boolean): () -> Int {\n"
+                                  "    if (p) {\n        val x = 1\n        return { x + 0 }\n    }\n"
+                                  "    if (!p) {\n        val x = 2\n        return { x + 100 }\n    }\n"
+                                  "    return { 7 }\n"
+                                  "}\n"
+                                  "val t = mk(true)\nval f = mk(false)\n"
+                                  "public fun probe(): Int = t() * 1000 + f() + 10000\n";
+        expectRejectParity("X02 sibling if reorder", "hsb_x2if", v1, v2Bad, v3Rec, "ambiguous", 1102, 11102);
+    }
+
+    // 2. 参数条件 when 臂重排（paramwhen）：拒绝且保留旧回调返回 1
+    {
+        const std::string v1 = "namespace hsb_x2wh\n"
+                               "fun mk(a: Boolean, b: Boolean): () -> Int {\n"
+                               "    when {\n"
+                               "        a -> {\n            val x = 1\n            return { x + 0 }\n        }\n"
+                               "        b -> {\n            val x = 2\n            return { x + 100 }\n"
+                               "        }\n"
+                               "    }\n"
+                               "    return { 7 }\n"
+                               "}\n"
+                               "val held = mk(true, false)\n"
+                               "public fun probe(): Int = held()\n";
+        const std::string v2Bad = "namespace hsb_x2wh\n"
+                                  "fun mk(a: Boolean, b: Boolean): () -> Int {\n"
+                                  "    when {\n"
+                                  "        b -> {\n            val x = 2\n            return { x + 100 }\n        }\n"
+                                  "        a -> {\n            val x = 1\n            return { x + 0 }\n        }\n"
+                                  "    }\n"
+                                  "    return { 7 }\n"
+                                  "}\n"
+                                  "val held = mk(true, false)\n"
+                                  "public fun probe(): Int = held()\n";
+        const std::string v3Rec = "namespace hsb_x2wh\n"
+                                  "fun mk(a: Boolean, b: Boolean): () -> Int {\n"
+                                  "    when {\n"
+                                  "        a -> {\n            val x = 1\n            return { x + 0 }\n        }\n"
+                                  "        b -> {\n            val x = 2\n            return { x + 100 }\n        }\n"
+                                  "    }\n"
+                                  "    return { 7 }\n"
+                                  "}\n"
+                                  "val held = mk(true, false)\n"
+                                  "public fun probe(): Int = held() + 20\n";
+        expectRejectParity("X02 param when arms reorder", "hsb_x2wh", v1, v2Bad, v3Rec, "ambiguous", 1, 21);
+    }
+
+    // 3. 正例：唯一捕获之前插入无关 if（含 vm 与 ykdev，并验证旧回调与新回调均进入新体返回 11）
+    {
+        const std::string v1 = "namespace hsb_x2ins\n"
+                               "fun mk(p: Boolean): () -> Int {\n"
+                               "    if (p) {\n        val x = 1\n        return { x + 0 }\n    }\n"
+                               "    return { 7 }\n"
+                               "}\n"
+                               "val held = mk(true)\n"
+                               "public fun probe(): Int = held() * 100 + mk(true)()\n";
+        const std::string v2 = "namespace hsb_x2ins\n"
+                               "fun mk(p: Boolean): () -> Int {\n"
+                               "    if (!p) {\n        val y = 2\n    }\n"
+                               "    if (p) {\n        val x = 1\n        return { x + 10 }\n    }\n"
+                               "    return { 7 }\n"
+                               "}\n"
+                               "val held = mk(true)\n"
+                               "public fun probe(): Int = held() * 100 + mk(true)()\n";
+        for (bool viaDev : {false, true}) {
+            YkSpace* sp = b7::newVmSpace();
+            YkDevSession* dev = nullptr;
+            if (viaDev) {
+                dev = yk_dev_session_create(sp, nullptr);
+                B7_REQUIRE(dev != nullptr);
+                YkSourceFile sf1{"Main.yk", v1.data(), v1.size()};
+                YkDevModuleSpec spec{};
+                spec.module_name = "hsb_x2ins";
+                spec.memory_files = &sf1;
+                spec.memory_file_count = 1u;
+                B7_REQUIRE(yk_dev_add_bytecode_module(dev, &spec) == YK_OK);
+                B7_REQUIRE(yk_dev_load_modules(dev) == YK_OK);
+            } else {
+                B7_REQUIRE(b7::loadVm(sp, "hsb_x2ins", v1) == YK_OK);
+            }
+            B7_EXPECT(b7::callInt(sp, "hsb_x2ins", "probe") == 101, "X02 insert before");
+            if (viaDev) {
+                YkSourceFile sf2{"Main.yk", v2.data(), v2.size()};
+                B7_REQUIRE(yk_dev_set_module_sources(dev, "hsb_x2ins", &sf2, 1u) == YK_OK);
+                B7_EXPECT(yk_dev_wait_and_poll(dev, 60000u, nullptr) == YK_DEV_STATUS_APPLIED, "X02 insert dev applied");
+                yk_dev_session_destroy(dev);
+            } else {
+                B7_EXPECT(b7::hotReplace(sp, "hsb_x2ins", v2) == YK_OK, "X02 insert vm applied: " + b7::lastError(sp));
+            }
+            B7_EXPECT(b7::callInt(sp, "hsb_x2ins", "probe") == 1111, "X02 insert both old and fresh closures return 11");
+            B7_REQUIRE(yk_space_destroy(sp) == YK_OK);
+        }
+    }
+
+    // 4. 兄弟同名局部 val 插入引发声明计数歧义（scopeDeclCount 从 1 变为 2）-> 保守拒绝
+    {
+        const std::string v1 = "namespace hsb_x2dup\n"
+                               "fun mk(p: Boolean): () -> Int {\n"
+                               "    if (p) {\n        val x = 1\n        return { x + 0 }\n    }\n"
+                               "    return { 7 }\n"
+                               "}\n"
+                               "val held = mk(true)\npublic fun probe(): Int = held()\n";
+        const std::string v2Bad = "namespace hsb_x2dup\n"
+                                  "fun mk(p: Boolean): () -> Int {\n"
+                                  "    if (!p) {\n        val x = 2\n    }\n"
+                                  "    if (p) {\n        val x = 1\n        return { x + 10 }\n    }\n"
+                                  "    return { 7 }\n"
+                                  "}\n"
+                                  "val held = mk(true)\npublic fun probe(): Int = held()\n";
+        const std::string v3Rec = "namespace hsb_x2dup\n"
+                                  "fun mk(p: Boolean): () -> Int {\n"
+                                  "    if (p) {\n        val x = 1\n        return { x + 10 }\n    }\n"
+                                  "    return { 7 }\n"
+                                  "}\n"
+                                  "val held = mk(true)\npublic fun probe(): Int = held()\n";
+        expectRejectParity("X02 duplicate sibling local val becomes ambiguous", "hsb_x2dup", v1, v2Bad, v3Rec, "cannot match or deleted", 1, 11);
+    }
+
+    // 5. 捕获 var / VarBox 的兄弟 if 重排：拒绝且旧回调保持返回 1；前置无关 if 插入允许
+    {
+        const std::string v1 = "namespace hsb_x2vb\n"
+                               "fun mk(p: Boolean): () -> Int {\n"
+                               "    if (p) {\n        var x = 1\n        val r: () -> Int = { x }\n        x = 2\n        return r\n    }\n"
+                               "    if (!p) {\n        var x = 100\n        val r: () -> Int = { x }\n        x = 102\n        return r\n    }\n"
+                               "    return { 7 }\n"
+                               "}\n"
+                               "val held = mk(true)\npublic fun probe(): Int = held()\n";
+        const std::string v2Bad = "namespace hsb_x2vb\n"
+                                  "fun mk(p: Boolean): () -> Int {\n"
+                                  "    if (!p) {\n        var x = 100\n        val r: () -> Int = { x }\n        x = 102\n        return r\n    }\n"
+                                  "    if (p) {\n        var x = 1\n        val r: () -> Int = { x }\n        x = 2\n        return r\n    }\n"
+                                  "    return { 7 }\n"
+                                  "}\n"
+                                  "val held = mk(true)\npublic fun probe(): Int = held()\n";
+        const std::string v3Rec = "namespace hsb_x2vb\n"
+                                  "fun mk(p: Boolean): () -> Int {\n"
+                                  "    if (p) {\n        var x = 1\n        val r: () -> Int = { x }\n        x = 2\n        return r\n    }\n"
+                                  "    if (!p) {\n        var x = 100\n        val r: () -> Int = { x }\n        x = 102\n        return r\n    }\n"
+                                  "    return { 7 }\n"
+                                  "}\n"
+                                  "val held = mk(true)\npublic fun probe(): Int = held() + 10\n";
+        expectRejectParity("X02 sibling if varbox reorder", "hsb_x2vb", v1, v2Bad, v3Rec, "ambiguous", 2, 12);
+    }
+
+    // 6. 局部函数、对象表达式与绑定方法引用在兄弟 if 重排下的保守拒绝
+    {
+        const std::string v1Lf = "namespace hsb_x2lf\n"
+                                 "fun mk(p: Boolean): () -> Int {\n"
+                                 "    if (p) {\n        val x = 1\n        fun f(): Int = x\n        return ::f\n    }\n"
+                                 "    if (!p) {\n        val x = 2\n        fun f(): Int = x + 100\n        return ::f\n    }\n"
+                                 "    return { 7 }\n"
+                                 "}\n"
+                                 "val held = mk(true)\npublic fun probe(): Int = held()\n";
+        const std::string v2Lf = "namespace hsb_x2lf\n"
+                                 "fun mk(p: Boolean): () -> Int {\n"
+                                 "    if (!p) {\n        val x = 2\n        fun f(): Int = x + 100\n        return ::f\n    }\n"
+                                 "    if (p) {\n        val x = 1\n        fun f(): Int = x\n        return ::f\n    }\n"
+                                 "    return { 7 }\n"
+                                 "}\n"
+                                 "val held = mk(true)\npublic fun probe(): Int = held()\n";
+        const std::string v3Lf = "namespace hsb_x2lf\n"
+                                 "fun mk(p: Boolean): () -> Int {\n"
+                                 "    if (p) {\n        val x = 1\n        fun f(): Int = x\n        return ::f\n    }\n"
+                                 "    if (!p) {\n        val x = 2\n        fun f(): Int = x + 100\n        return ::f\n    }\n"
+                                 "    return { 7 }\n"
+                                 "}\n"
+                                 "val held = mk(true)\npublic fun probe(): Int = held() + 10\n";
+        expectRejectParity("X02 sibling if local fn reorder", "hsb_x2lf", v1Lf, v2Lf, v3Lf, "ambiguous", 1, 11);
+
+        const std::string v1Obj = "namespace hsb_x2obj\ninterface G { fun v(): Int }\n"
+                                  "fun mk(p: Boolean): G {\n"
+                                  "    if (p) {\n        val x = 1\n        return object : G { override fun v(): Int = x }\n    }\n"
+                                  "    if (!p) {\n        val x = 2\n        return object : G { override fun v(): Int = x + 100 }\n    }\n"
+                                  "    return object : G { override fun v(): Int = 7 }\n"
+                                  "}\n"
+                                  "val held = mk(true)\npublic fun probe(): Int = held.v()\n";
+        const std::string v2Obj = "namespace hsb_x2obj\ninterface G { fun v(): Int }\n"
+                                  "fun mk(p: Boolean): G {\n"
+                                  "    if (!p) {\n        val x = 2\n        return object : G { override fun v(): Int = x + 100 }\n    }\n"
+                                  "    if (p) {\n        val x = 1\n        return object : G { override fun v(): Int = x }\n    }\n"
+                                  "    return object : G { override fun v(): Int = 7 }\n"
+                                  "}\n"
+                                  "val held = mk(true)\npublic fun probe(): Int = held.v()\n";
+        const std::string v3Obj = "namespace hsb_x2obj\ninterface G { fun v(): Int }\n"
+                                  "fun mk(p: Boolean): G {\n"
+                                  "    if (p) {\n        val x = 1\n        return object : G { override fun v(): Int = x }\n    }\n"
+                                  "    if (!p) {\n        val x = 2\n        return object : G { override fun v(): Int = x + 100 }\n    }\n"
+                                  "    return object : G { override fun v(): Int = 7 }\n"
+                                  "}\n"
+                                  "val held = mk(true)\npublic fun probe(): Int = held.v() + 10\n";
+        expectRejectParity("X02 sibling if anon object reorder", "hsb_x2obj", v1Obj, v2Obj, v3Obj, "ambiguous", 1, 11);
+
+        const std::string v1Bref = "namespace hsb_x2br\nclass C(val n: Int) { fun get(): Int = n }\n"
+                                   "fun mk(p: Boolean): () -> Int {\n"
+                                   "    if (p) {\n        val c = C(1)\n        return c::get\n    }\n"
+                                   "    if (!p) {\n        val c = C(102)\n        return c::get\n    }\n"
+                                   "    return { 7 }\n"
+                                   "}\n"
+                                   "val held = mk(true)\npublic fun probe(): Int = held()\n";
+        const std::string v2Bref = "namespace hsb_x2br\nclass C(val n: Int) { fun get(): Int = n }\n"
+                                   "fun mk(p: Boolean): () -> Int {\n"
+                                   "    if (!p) {\n        val c = C(102)\n        return c::get\n    }\n"
+                                   "    if (p) {\n        val c = C(1)\n        return c::get\n    }\n"
+                                   "    return { 7 }\n"
+                                   "}\n"
+                                   "val held = mk(true)\npublic fun probe(): Int = held()\n";
+        const std::string v3Bref = "namespace hsb_x2br\nclass C(val n: Int) { fun get(): Int = n }\n"
+                                   "fun mk(p: Boolean): () -> Int {\n"
+                                   "    if (p) {\n        val c = C(1)\n        return c::get\n    }\n"
+                                   "    if (!p) {\n        val c = C(102)\n        return c::get\n    }\n"
+                                   "    return { 7 }\n"
+                                   "}\n"
+                                   "val held = mk(true)\npublic fun probe(): Int = held() + 10\n";
+        expectRejectParity("X02 sibling if bound method ref reorder", "hsb_x2br", v1Bref, v2Bref, v3Bref, "ambiguous", 1, 11);
+    }
+}
+
+/* Y01：推断捕获类型来源与未知契约不能相等（直接 VM 与 ykdev 双路径验证、零 Cell<Item> 污染、零初始化、代数不变与恢复） */
+void runY01InferredCaptureOriginMatrix() {
+    auto makeCapSrc = [&](const std::string& extraDecls, const std::string& makeParams, const std::string& xDecl, const std::string& callArgs, const std::string& lamBody) {
+        return "namespace zz\n"
+               "class Item(val id: Int)\n"
+               "class Cell<T>(var v: T)\n" +
+               extraDecls + "fun <A: AnyRef, B: AnyRef> make(" + makeParams + "): () -> Int {\n" + xDecl + "    val y = b\n    return { " + lamBody + " }\n}\n" +
+               "val cell = Cell<Item>(Item(1))\n"
+               "val held = make<String, Item>(" +
+               callArgs + ")\n" +
+               "fun read(): Item = cell.v\n"
+               "public fun probe(): Int {\n"
+               "    held()\n"
+               "    val o: AnyRef = read()\n"
+               "    return if (o is String) 99 else if (o is Item) 2 else 0\n"
+               "}\n";
+    };
+    const std::string identDecl = "fun <Z> ident(z: Z): Z = z\n";
+    const std::string twoLayerDecl = "fun <U> innerWrap(u: U): List<U> = listOf(u)\nfun <V> outerUnwrap(vs: List<V>): V = vs[0]\n";
+    const std::string genMethodDecl = "class IdBox { fun <Z> id(z: Z): Z = z }\nval idBox = IdBox()\n";
+    const std::string genExtDecl = "fun <Z> Z.extId(): Z = this\n";
+    const std::string genClassMethodDecl = "class Box<U>(val u: U) { fun <R> pickU(r: R): U = u }\n";
+    const std::string genSubIfaceDecl = "fun <Z> firstOf(xs: List<Z>): Z = xs[0]\n";
+
+    auto expectCapReject = [&](const std::string& label, const std::string& v1, const std::string& v2Bad, const std::string& v3Rec, const std::string& mustContain, int32_t expectedBefore = 2, int32_t expectedRec = 2) {
+        // 给恢复版追加独立辅助函数以确保与已加载 v1 源码字节不同，从而让 ykdev 真实执行热替换恢复
+        expectRejectParity(label, "zz", v1, v2Bad, v3Rec + "\nfun okRecovered(): Int = 1\n", mustContain, expectedBefore, expectedRec);
+    };
+    auto expectCapAllow = [&](const std::string& label, const std::string& v1, const std::string& v2, int32_t beforeVal, int32_t afterVal) {
+        for (bool viaDev : {false, true}) {
+            YkSpace* sp = b7::newVmSpace();
+            if (viaDev) {
+                YkDevSessionOptions opts{};
+                opts.enable_file_watcher = 0;
+                YkDevSession* dev = yk_dev_session_create(sp, &opts);
+                B7_REQUIRE(dev != nullptr);
+                YkSourceFile sf1{"zz.yk", v1.data(), v1.size()};
+                YkDevModuleSpec spec{};
+                spec.module_name = "zz";
+                spec.memory_files = &sf1;
+                spec.memory_file_count = 1u;
+                B7_REQUIRE(yk_dev_add_bytecode_module(dev, &spec) == YK_OK);
+                B7_REQUIRE(yk_dev_load_modules(dev) == YK_OK);
+                uint64_t g0 = yk_dev_generation(dev);
+                B7_EXPECT(b7::callInt(sp, "zz", "probe") == beforeVal, label + " dev before");
+                YkSourceFile sf2{"zz.yk", v2.data(), v2.size()};
+                B7_REQUIRE(yk_dev_set_module_sources(dev, "zz", &sf2, 1u) == YK_OK);
+                const YkDevEvent* ev = nullptr;
+                YkDevStatus dst = yk_dev_wait_and_poll(dev, 60000u, &ev);
+                B7_EXPECT(dst == YK_DEV_STATUS_APPLIED && yk_dev_generation(dev) == g0 + 1u, label + " dev allowed");
+                B7_EXPECT(b7::callInt(sp, "zz", "probe") == afterVal, label + " dev after");
+                yk_dev_session_destroy(dev);
+            } else {
+                B7_REQUIRE(b7::loadVm(sp, "zz", v1) == YK_OK);
+                B7_EXPECT(b7::callInt(sp, "zz", "probe") == beforeVal, label + " vm before");
+                B7_EXPECT(b7::hotReplace(sp, "zz", v2) == YK_OK, label + " vm allowed: " + b7::lastError(sp));
+                B7_EXPECT(b7::callInt(sp, "zz", "probe") == afterVal, label + " vm after");
+            }
+            B7_REQUIRE(yk_space_destroy(sp) == YK_OK);
+        }
+    };
+
+    const std::string pBase = "a: A, b: B, c: Cell<B>";
+    const std::string pFlag = "flag: Boolean, a: A, b: B, c: Cell<B>";
+    const std::string aBase = "\"x\", Item(1), cell";
+    const std::string aFlag = "true, \"x\", Item(1), cell";
+    const std::string lamY = "val u: AnyRef = x; val w: AnyRef = y; c.v = y; 0";
+    const std::string lamX = "val u: AnyRef = x; val w: AnyRef = y; c.v = x; 0";
+
+    // 1. 直接捕获 a -> b
+    expectCapReject("Y01 direct a->b", makeCapSrc("", pBase, "    val x = a\n", aBase, lamY), makeCapSrc("", pBase, "    val x = b\n", aBase, lamX),
+                    makeCapSrc("", pBase, "    val x = a\n", aBase, "val u: AnyRef = x; val w: AnyRef = y; c.v = y; 0"), "cannot match");
+    // 2. 泛型实参推断 ident(a) -> ident(b)
+    expectCapReject("Y01 ident(a)->ident(b)", makeCapSrc(identDecl, pBase, "    val x = ident(a)\n", aBase, lamY), makeCapSrc(identDecl, pBase, "    val x = ident(b)\n", aBase, lamX),
+                    makeCapSrc(identDecl, pBase, "    val x = ident(a)\n", aBase, lamY), "cannot match");
+    // 3. 显式泛型实参 ident<A>(a) -> ident<B>(b)
+    expectCapReject("Y01 ident<A>(a)->ident<B>(b)", makeCapSrc(identDecl, pBase, "    val x = ident<A>(a)\n", aBase, lamY), makeCapSrc(identDecl, pBase, "    val x = ident<B>(b)\n", aBase, lamX),
+                    makeCapSrc(identDecl, pBase, "    val x = ident<A>(a)\n", aBase, lamY), "cannot match");
+    // 4. 显式局部标注 val x: A -> val x: B
+    expectCapReject("Y01 explicit x:A->x:B", makeCapSrc("", pBase, "    val x: A = a\n", aBase, lamY), makeCapSrc("", pBase, "    val x: B = b\n", aBase, lamX), makeCapSrc("", pBase, "    val x: A = a\n", aBase, lamY), "cannot match");
+    // 5. if 两臂共同来源 A -> B
+    expectCapReject("Y01 if common a->b", makeCapSrc("", pFlag, "    val x = if (flag) a else a\n", aFlag, lamY), makeCapSrc("", pFlag, "    val x = if (flag) b else b\n", aFlag, lamX),
+                    makeCapSrc("", pFlag, "    val x = if (flag) a else a\n", aFlag, lamY), "cannot match");
+    // 6. when 两臂共同来源 A -> B（真实 Boolean 参数 flag）
+    expectCapReject("Y01 when common a->b", makeCapSrc("", pFlag, "    val x = when (flag) { true -> a; else -> a }\n", aFlag, lamY), makeCapSrc("", pFlag, "    val x = when (flag) { true -> b; else -> b }\n", aFlag, lamX),
+                    makeCapSrc("", pFlag, "    val x = when (flag) { true -> a; else -> a }\n", aFlag, lamY), "cannot match");
+    // 7. 两层泛型调用 outerUnwrap(innerWrap(a)) -> outerUnwrap(innerWrap(b))
+    expectCapReject("Y01 two-layer generic call", makeCapSrc(twoLayerDecl, pBase, "    val x = outerUnwrap(innerWrap(a))\n", aBase, lamY), makeCapSrc(twoLayerDecl, pBase, "    val x = outerUnwrap(innerWrap(b))\n", aBase, lamX),
+                    makeCapSrc(twoLayerDecl, pBase, "    val x = outerUnwrap(innerWrap(a))\n", aBase, lamY), "cannot match");
+    // 8. 泛型成员方法与泛型扩展方法及 Box<A>.pickU(b) -> Box<B>.pickU(a)
+    expectCapReject("Y01 generic method id(a)->id(b)", makeCapSrc(genMethodDecl, pBase, "    val x = idBox.id(a)\n", aBase, lamY), makeCapSrc(genMethodDecl, pBase, "    val x = idBox.id(b)\n", aBase, lamX),
+                    makeCapSrc(genMethodDecl, pBase, "    val x = idBox.id(a)\n", aBase, lamY), "cannot match");
+    expectCapReject("Y01 generic ext extId a->b", makeCapSrc(genExtDecl, pBase, "    val x = a.extId()\n", aBase, lamY), makeCapSrc(genExtDecl, pBase, "    val x = b.extId()\n", aBase, lamX),
+                    makeCapSrc(genExtDecl, pBase, "    val x = a.extId()\n", aBase, lamY), "cannot match");
+    expectCapReject("Y01 generic ctor+field Cell(a).v->Cell(b).v", makeCapSrc("", pBase, "    val x = Cell(a).v\n", aBase, lamY), makeCapSrc("", pBase, "    val x = Cell(b).v\n", aBase, lamX),
+                    makeCapSrc("", pBase, "    val x = Cell(a).v\n", aBase, lamY), "cannot match");
+    expectCapReject("Y01 owner+method Box(a).pickU(b)->Box(b).pickU(a)", makeCapSrc(genClassMethodDecl, pBase, "    val x = Box(a).pickU(b)\n", aBase, lamY),
+                    makeCapSrc(genClassMethodDecl, pBase, "    val x = Box(b).pickU(a)\n", aBase, lamX), makeCapSrc(genClassMethodDecl, pBase, "    val x = Box(a).pickU(b)\n", aBase, lamY), "cannot match");
+    expectCapReject("Y01 sub-iface ArrayList<A> to List<Z>", makeCapSrc(genSubIfaceDecl, pBase, "    val x = firstOf(arrayListOf(a))\n", aBase, lamY), makeCapSrc(genSubIfaceDecl, pBase, "    val x = firstOf(arrayListOf(b))\n", aBase, lamX),
+                    makeCapSrc(genSubIfaceDecl, pBase, "    val x = firstOf(arrayListOf(a))\n", aBase, lamY), "cannot match");
+    // 9. var / VarBox 推断来源变化
+    expectCapReject("Y01 varbox ident(a)->ident(b)", makeCapSrc(identDecl, pBase, "    var x = ident(a)\n", aBase, "val u: AnyRef = x; val w: AnyRef = y; x = a; c.v = y; 0"),
+                    makeCapSrc(identDecl, pBase, "    var x = ident(b)\n", aBase, "val u: AnyRef = x; val w: AnyRef = y; x = b; c.v = x; 0"),
+                    makeCapSrc(identDecl, pBase, "    var x = ident(a)\n", aBase, "val u: AnyRef = x; val w: AnyRef = y; x = a; c.v = y; 0"), "cannot match");
+    // 10. 表达式体无显式返回类型的泛型恒等函数
+    const std::string identExprDecl = "fun <Z> identE(z: Z) = z\n";
+    expectCapReject("Y01 expr-body identE(a)->identE(b)", makeCapSrc(identExprDecl, pBase, "    val x = identE(a)\n", aBase, lamY), makeCapSrc(identExprDecl, pBase, "    val x = identE(b)\n", aBase, lamX),
+                    makeCapSrc(identExprDecl, pBase, "    val x = identE(a)\n", aBase, lamY), "cannot match");
+    // 11. 不同来源但最终具体实参均为 Item（按声明位置判定）
+    {
+        const std::string sameConcreteV1 = "namespace zz\nclass Item(val id: Int)\nclass Cell<T>(var v: T)\n" + identDecl +
+                                           "fun <A: AnyRef, B: AnyRef> make(a: A, b: B, c: Cell<B>): () -> Int { val x = ident(a); val y = b; return { val u: AnyRef = x; val w: AnyRef = y; c.v = y; 0 } }\n"
+                                           "val cell = Cell<Item>(Item(1))\nval held = make<Item, Item>(Item(9), Item(1), cell)\n"
+                                           "public fun probe(): Int { held(); return cell.v.id }\n";
+        const std::string sameConcreteV2 = "namespace zz\nclass Item(val id: Int)\nclass Cell<T>(var v: T)\n" + identDecl +
+                                           "fun <A: AnyRef, B: AnyRef> make(a: A, b: B, c: Cell<B>): () -> Int { val x = ident(b); val y = b; return { val u: AnyRef = x; val w: AnyRef = y; c.v = x; 0 } }\n"
+                                           "val cell = Cell<Item>(Item(1))\nval held = make<Item, Item>(Item(9), Item(1), cell)\n"
+                                           "public fun probe(): Int { held(); return cell.v.id }\n";
+        expectCapReject("Y01 same concrete Item A->B", sameConcreteV1, sameConcreteV2, sameConcreteV1, "cannot match", 1, 1);
+    }
+    // 12. 未知 / 无实例证据的实例依赖捕获：不得因 #inst-dep == #inst-dep 放行（即使同源重替也须保守拒绝）
+    {
+        const std::string ovDecl = "fun pick(x: String): String = x\nfun pick(x: AnyRef): Item = Item(9)\nfun other(x: String): Item = Item(5)\nfun other(x: AnyRef): Item = Item(9)\nfun other(x: Item): String = \"s\"\n";
+        const std::string unkV1 = makeCapSrc(ovDecl, pBase, "    val x = pick(a)\n", aBase, "val u: AnyRef = x; val w: AnyRef = y; c.v = y; 0");
+        const std::string unkV2 = makeCapSrc(ovDecl, pBase, "    val x = other(a)\n", aBase, "val u: AnyRef = x; val w: AnyRef = y; c.v = y; 0");
+        for (int pairIdx = 0; pairIdx < 2; ++pairIdx) {
+            const std::string& candBody = (pairIdx == 0) ? unkV2 : unkV1;
+            const std::string label = (pairIdx == 0) ? "Y01 unproven inst-dep pick->other" : "Y01 unproven inst-dep pick->pick";
+            const std::string cand = candBody + "\n@Native(\"zz.tick_init\")\nfun tickInit(): Int\nval shouldNeverRun = tickInit()\n";
+            std::string vmReason;
+            std::string devReason;
+            for (bool viaDev : {false, true}) {
+                YkSpace* sp = b7::newVmSpace();
+                bindTickInit(sp, "zz");
+                if (viaDev) {
+                    YkDevSessionOptions opts{};
+                    opts.enable_file_watcher = 0;
+                    YkDevSession* dev = yk_dev_session_create(sp, &opts);
+                    B7_REQUIRE(dev != nullptr);
+                    YkSourceFile sf1{"Main.yk", unkV1.data(), unkV1.size()};
+                    YkDevModuleSpec spec{};
+                    spec.module_name = "zz";
+                    spec.memory_files = &sf1;
+                    spec.memory_file_count = 1u;
+                    B7_REQUIRE(yk_dev_add_bytecode_module(dev, &spec) == YK_OK);
+                    B7_REQUIRE(yk_dev_load_modules(dev) == YK_OK);
+                    uint64_t g0 = yk_dev_generation(dev);
+                    B7_EXPECT(b7::callInt(sp, "zz", "probe") == 2, label + " dev before");
+                    g_initHits = 0;
+                    YkSourceFile sf2{"Main.yk", cand.data(), cand.size()};
+                    B7_REQUIRE(yk_dev_set_module_sources(dev, "zz", &sf2, 1u) == YK_OK);
+                    const YkDevEvent* ev = nullptr;
+                    YkDevStatus dst = yk_dev_wait_and_poll(dev, 60000u, &ev);
+                    devReason = (ev != nullptr && ev->message != nullptr) ? std::string(ev->message) : std::string();
+                    B7_EXPECT(dst == YK_DEV_STATUS_RESTART_REQUIRED && yk_dev_generation(dev) == g0 && g_initHits == 0, label + " dev rejected: " + devReason);
+                    B7_EXPECT(devReason.find("unproven") != std::string::npos, label + " dev reason contains 'unproven': " + devReason);
+                    B7_EXPECT(b7::callInt(sp, "zz", "probe") == 2, label + " dev old intact");
+                    yk_dev_session_destroy(dev);
+                } else {
+                    B7_REQUIRE(b7::loadVm(sp, "zz", unkV1) == YK_OK);
+                    B7_EXPECT(b7::callInt(sp, "zz", "probe") == 2, label + " vm before");
+                    g_initHits = 0;
+                    YkStatus st = b7::hotReplace(sp, "zz", cand);
+                    vmReason = b7::lastError(sp);
+                    B7_EXPECT(st == YK_ERR_BAD_MODULE && g_initHits == 0, label + " vm rejected: " + vmReason);
+                    B7_EXPECT(vmReason.find("unproven") != std::string::npos, label + " vm reason contains 'unproven': " + vmReason);
+                    B7_EXPECT(b7::callInt(sp, "zz", "probe") == 2, label + " vm old intact");
+                }
+                B7_REQUIRE(yk_space_destroy(sp) == YK_OK);
+            }
+            B7_EXPECT(!devReason.empty() && vmReason.find(devReason) != std::string::npos, label + " vm/dev reason parity");
+        }
+    }
+    // 13. 正例：固定来源仅改闭包实现，及等价显式/推断转换
+    {
+        const std::string posV1 = "namespace zz\nclass Item(val id: Int)\nclass Cell<T>(var v: T)\n" + identDecl +
+                                  "fun <A: AnyRef, B: AnyRef> make(a: A, b: B, c: Cell<B>): () -> Int { val x = ident(b); val y = b; return { val u: AnyRef = x; val w: AnyRef = y; c.v = y; 1 } }\n"
+                                  "val cell = Cell<Item>(Item(1))\nval held = make<String, Item>(\"x\", Item(1), cell)\n"
+                                  "fun read(): Item = cell.v\n"
+                                  "public fun probe(): Int { val r = held(); val o: AnyRef = read(); return if (o is String) 99 else if (o is Item) r else 0 }\n";
+        const std::string posV2 = "namespace zz\nclass Item(val id: Int)\nclass Cell<T>(var v: T)\n" + identDecl +
+                                  "fun <A: AnyRef, B: AnyRef> make(a: A, b: B, c: Cell<B>): () -> Int { val x: B = ident<B>(b); val y = b; return { val u: AnyRef = x; val w: AnyRef = y; c.v = x; 5 } }\n"
+                                  "val cell = Cell<Item>(Item(1))\nval held = make<String, Item>(\"x\", Item(1), cell)\n"
+                                  "fun read(): Item = cell.v\n"
+                                  "public fun probe(): Int { val r = held(); val o: AnyRef = read(); return if (o is String) 99 else if (o is Item) r else 0 }\n";
+        expectCapAllow("Y01 fixed source & inferred==explicit", posV1, posV2, 1, 5);
+    }
+    // 14. 正例：when 推断与 if 显式等价
+    {
+        const std::string eqV1 = "namespace zz\nclass Item(val id: Int)\nclass Cell<T>(var v: T)\n"
+                                 "fun <A: AnyRef, B: AnyRef> make(flag: Boolean, a: A, b: B, c: Cell<B>): () -> Int { val x = when (flag) { true -> b; else -> b }; val y = b; return { val u: AnyRef = x; val w: AnyRef = y; c.v = y; 3 } }\n"
+                                 "val cell = Cell<Item>(Item(1))\nval held = make<String, Item>(true, \"x\", Item(1), cell)\n"
+                                 "fun read(): Item = cell.v\n"
+                                 "public fun probe(): Int { val r = held(); val o: AnyRef = read(); return if (o is String) 99 else if (o is Item) r else 0 }\n";
+        const std::string eqV2 = "namespace zz\nclass Item(val id: Int)\nclass Cell<T>(var v: T)\n"
+                                 "fun <A: AnyRef, B: AnyRef> make(flag: Boolean, a: A, b: B, c: Cell<B>): () -> Int { val x: B = if (flag) b else b; val y = b; return { val u: AnyRef = x; val w: AnyRef = y; c.v = x; 7 } }\n"
+                                 "val cell = Cell<Item>(Item(1))\nval held = make<String, Item>(true, \"x\", Item(1), cell)\n"
+                                 "fun read(): Item = cell.v\n"
+                                 "public fun probe(): Int { val r = held(); val o: AnyRef = read(); return if (o is String) 99 else if (o is Item) r else 0 }\n";
+        expectCapAllow("Y01 when inferred == if explicit", eqV1, eqV2, 3, 7);
+    }
 }
 
 } // namespace
@@ -534,7 +1229,11 @@ int runHotSwapBMatrixTests() {
     runPositiveMatrix();
     runNegativeMatrix();
     runAnonymousAndCaptureMatrix();
+    runW02SharedGenericParamOriginMatrix();
+    runW03CaptureAndBoundRefOriginMatrix();
     runSplitGenericInstanceRepMatrix();
+    runX02StructuralCaptureIdentityMatrix();
+    runY01InferredCaptureOriginMatrix();
     int n = b7::failures() - before;
     std::cerr << "[hotswap-b] matrix failures: " << n << "\n";
     return n;

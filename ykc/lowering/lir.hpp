@@ -185,6 +185,7 @@ struct LirGlobal {
     bool isLateinit = false;
     bool isNative = false;
     bool isPrivate = false;
+    bool migUnproven = false;
     std::string nativeName;
     std::string migPrimaryKey;
     std::string migFallbackKey;
@@ -194,6 +195,7 @@ struct LirGlobal {
 
 struct LirTypeMigrationMeta {
     uint8_t migKind = 0;
+    uint8_t migFlags = 0;
     std::string primaryKey;
     std::string fallbackKey;
     uint64_t layoutHash = 0;
@@ -239,6 +241,8 @@ struct LirFunction {
     uint32_t importIndex = INVALID_LIR_ID;
     uint32_t declLine = 1;
     uint8_t migClosureKind = 0;
+    bool migAmbigCapture = false;
+    bool migUnproven = false;
     std::string migPrimaryKey;
     std::string migFallbackKey;
     uint64_t migCallSigHash = 0;
