@@ -1020,6 +1020,41 @@ void runX02StructuralCaptureIdentityMatrix() {
 }
 
 /* Y01：推断捕获类型来源与未知契约不能相等（直接 VM 与 ykdev 双路径验证、零 Cell<Item> 污染、零初始化、代数不变与恢复） */
+// 正例：VM 与 ykdev 均放行，且更新前后分别取到期望值
+void expectAllowParity(const std::string& label, const std::string& v1, const std::string& v2, int32_t beforeVal, int32_t afterVal) {
+    for (bool viaDev : {false, true}) {
+        YkSpace* sp = b7::newVmSpace();
+        if (viaDev) {
+            YkDevSessionOptions opts{};
+            opts.enable_file_watcher = 0;
+            YkDevSession* dev = yk_dev_session_create(sp, &opts);
+            B7_REQUIRE(dev != nullptr);
+            YkSourceFile sf1{"zz.yk", v1.data(), v1.size()};
+            YkDevModuleSpec spec{};
+            spec.module_name = "zz";
+            spec.memory_files = &sf1;
+            spec.memory_file_count = 1u;
+            B7_REQUIRE(yk_dev_add_bytecode_module(dev, &spec) == YK_OK);
+            B7_REQUIRE(yk_dev_load_modules(dev) == YK_OK);
+            uint64_t g0 = yk_dev_generation(dev);
+            B7_EXPECT(b7::callInt(sp, "zz", "probe") == beforeVal, label + " dev before");
+            YkSourceFile sf2{"zz.yk", v2.data(), v2.size()};
+            B7_REQUIRE(yk_dev_set_module_sources(dev, "zz", &sf2, 1u) == YK_OK);
+            const YkDevEvent* ev = nullptr;
+            YkDevStatus dst = yk_dev_wait_and_poll(dev, 60000u, &ev);
+            B7_EXPECT(dst == YK_DEV_STATUS_APPLIED && yk_dev_generation(dev) == g0 + 1u, label + " dev allowed");
+            B7_EXPECT(b7::callInt(sp, "zz", "probe") == afterVal, label + " dev after");
+            yk_dev_session_destroy(dev);
+        } else {
+            B7_REQUIRE(b7::loadVm(sp, "zz", v1) == YK_OK);
+            B7_EXPECT(b7::callInt(sp, "zz", "probe") == beforeVal, label + " vm before");
+            B7_EXPECT(b7::hotReplace(sp, "zz", v2) == YK_OK, label + " vm allowed: " + b7::lastError(sp));
+            B7_EXPECT(b7::callInt(sp, "zz", "probe") == afterVal, label + " vm after");
+        }
+        B7_REQUIRE(yk_space_destroy(sp) == YK_OK);
+    }
+}
+
 void runY01InferredCaptureOriginMatrix() {
     auto makeCapSrc = [&](const std::string& extraDecls, const std::string& makeParams, const std::string& xDecl, const std::string& callArgs, const std::string& lamBody) {
         return "namespace zz\n"
@@ -1047,39 +1082,7 @@ void runY01InferredCaptureOriginMatrix() {
         // 给恢复版追加独立辅助函数以确保与已加载 v1 源码字节不同，从而让 ykdev 真实执行热替换恢复
         expectRejectParity(label, "zz", v1, v2Bad, v3Rec + "\nfun okRecovered(): Int = 1\n", mustContain, expectedBefore, expectedRec);
     };
-    auto expectCapAllow = [&](const std::string& label, const std::string& v1, const std::string& v2, int32_t beforeVal, int32_t afterVal) {
-        for (bool viaDev : {false, true}) {
-            YkSpace* sp = b7::newVmSpace();
-            if (viaDev) {
-                YkDevSessionOptions opts{};
-                opts.enable_file_watcher = 0;
-                YkDevSession* dev = yk_dev_session_create(sp, &opts);
-                B7_REQUIRE(dev != nullptr);
-                YkSourceFile sf1{"zz.yk", v1.data(), v1.size()};
-                YkDevModuleSpec spec{};
-                spec.module_name = "zz";
-                spec.memory_files = &sf1;
-                spec.memory_file_count = 1u;
-                B7_REQUIRE(yk_dev_add_bytecode_module(dev, &spec) == YK_OK);
-                B7_REQUIRE(yk_dev_load_modules(dev) == YK_OK);
-                uint64_t g0 = yk_dev_generation(dev);
-                B7_EXPECT(b7::callInt(sp, "zz", "probe") == beforeVal, label + " dev before");
-                YkSourceFile sf2{"zz.yk", v2.data(), v2.size()};
-                B7_REQUIRE(yk_dev_set_module_sources(dev, "zz", &sf2, 1u) == YK_OK);
-                const YkDevEvent* ev = nullptr;
-                YkDevStatus dst = yk_dev_wait_and_poll(dev, 60000u, &ev);
-                B7_EXPECT(dst == YK_DEV_STATUS_APPLIED && yk_dev_generation(dev) == g0 + 1u, label + " dev allowed");
-                B7_EXPECT(b7::callInt(sp, "zz", "probe") == afterVal, label + " dev after");
-                yk_dev_session_destroy(dev);
-            } else {
-                B7_REQUIRE(b7::loadVm(sp, "zz", v1) == YK_OK);
-                B7_EXPECT(b7::callInt(sp, "zz", "probe") == beforeVal, label + " vm before");
-                B7_EXPECT(b7::hotReplace(sp, "zz", v2) == YK_OK, label + " vm allowed: " + b7::lastError(sp));
-                B7_EXPECT(b7::callInt(sp, "zz", "probe") == afterVal, label + " vm after");
-            }
-            B7_REQUIRE(yk_space_destroy(sp) == YK_OK);
-        }
-    };
+    const auto expectCapAllow = expectAllowParity;
 
     const std::string pBase = "a: A, b: B, c: Cell<B>";
     const std::string pFlag = "flag: Boolean, a: A, b: B, c: Cell<B>";
@@ -1222,6 +1225,159 @@ void runY01InferredCaptureOriginMatrix() {
     }
 }
 
+std::string replaceAll(std::string text, const std::string& from, const std::string& to) {
+    for (size_t pos = 0; (pos = text.find(from, pos)) != std::string::npos; pos += to.size()) {
+        text.replace(pos, from.size(), to);
+    }
+    return text;
+}
+
+// 第十二轮 Z01：接收者经 when 主体、for 循环变量或解构绑定后调用所属泛型类的方法，返回值须取得接收者实参的来源，
+// 被调声明的 O0/F0 不得留在调用方闭包的捕获契约中
+void runZ01ReceiverOriginMatrix() {
+    const std::string decls = "namespace zz\n"
+                              "class Item(val id: Int)\n"
+                              "class Hold<V>(val value: V) {\n"
+                              "    fun <Z> get(z: Z): V = value\n"
+                              "    fun plain(z: Int): V = value\n"
+                              "    fun <Z> all(z: Z): List<V> = listOf(value)\n"
+                              "    fun <Z> pair(z: Z): Both<V, Z> = Both(value, z)\n"
+                              "    fun <Z> echo(z: Z): Z = z\n"
+                              "}\n"
+                              "class Cell<T>(var v: T)\n"
+                              "data class Duo<Z>(val one: Z, val two: Int)\n"
+                              "data class Both<K, L>(val k: K, val l: L)\n"
+                              "fun <Z: AnyRef> Z?.orElse(q: Z): Z = this ?: q\n"
+                              "class Keep {\n"
+                              "    fun text(): String = Hold(\"k\").get(1)\n"
+                              "    fun item(): Item = Hold(Item(2)).get(1)\n"
+                              "}\n";
+    const std::string probe = "fun read(): Item = cell.v\n"
+                              "public fun probe(): Int {\n"
+                              "    val r = held()\n"
+                              "    val o: AnyRef = read()\n"
+                              "    return if (o is String) 99 else if (o is Item) r else 0\n"
+                              "}\n";
+    const std::string topMake = "fun <A: AnyRef, B: AnyRef> make(a: A, b: B, c: Cell<B>): () -> Int {\n";
+    const std::string topHeld = "}\nval cell = Cell<Item>(Item(1))\nval held = make<String, Item>(\"x\", Item(1), cell)\n";
+    // 调用方自身也有 0 号所有者形参：旧闭包来自 a，新来源为真正的 #tp:O0
+    const std::string ownerMake = "class Own<P: AnyRef, Q: AnyRef>(val b: P, val a: Q) {\nfun make(c: Cell<P>): () -> Int {\n";
+    const std::string ownerHeld = "}\n}\nval cell = Cell<Item>(Item(1))\nval held = Own<Item, String>(Item(1), \"x\").make(cell)\n";
+    // $S 为接收者的来源实参，$T 为其类型形参（仅顶层 make 使用），$L 为捕获 x 的闭包
+    auto source = [&](const std::string& make, const std::string& held, const std::string& bind, const std::string& origin, const std::string& stored, int ret) {
+        const std::string lambda = "val y = b\nreturn { val u: AnyRef = x; val w: AnyRef = y; c.v = " + stored + "; " + std::to_string(ret) + " }\n";
+        return decls + make + replaceAll(replaceAll(replaceAll(bind, "$L", lambda), "$S", origin), "$T", origin == "a" ? "A" : "B") + held + probe;
+    };
+    struct BindCase {
+        const char* label;
+        const char* bind;
+        const char* stored = "x";
+        bool ownerCaller = false;
+    };
+    const std::vector<BindCase> cases = {
+        {"val generic method", "val h = Hold($S)\nval x = h.get(1)\n$L"},
+        {"when subject", "when (val h = Hold($S)) { else -> {\nval x = h.get(1)\n$L} }\n"},
+        {"for element", "for (h in listOf(Hold($S))) {\nval x = h.get(1)\n$L}\nreturn { 7 }\n"},
+        {"destructuring", "val (h, _) = Duo(Hold($S), 7)\nval x = h.get(1)\n$L"},
+        {"for destructuring", "for ((h, _) in listOf(Duo(Hold($S), 7))) {\nval x = h.get(1)\n$L}\nreturn { 7 }\n"},
+        {"when non-generic method", "when (val h = Hold($S)) { else -> {\nval x = h.plain(1)\n$L} }\n"},
+        {"for non-generic method", "for (h in listOf(Hold($S))) {\nval x = h.plain(1)\n$L}\nreturn { 7 }\n"},
+        {"nested owner result", "when (val h = Hold($S)) { else -> {\nval x = h.all(1)\n$L} }\n", "x[0]"},
+        {"owner and method params", "for (h in listOf(Hold($S))) {\nval x = h.pair(b)\n$L}\nreturn { 7 }\n", "x.k"},
+        {"nested receiver", "val (h, _) = Duo(Hold(Hold($S)), 7)\nval x = h.get(1).get(2)\n$L"},
+        {"type test", "val r: AnyRef = $S\nval ka = r is A\nval kb = r is B\nval x = if (r is $T) r else panic(\"n\")\n$L"},
+        {"when type test", "val r: AnyRef = $S\nval ka = r is A\nval kb = r is B\nwhen (val e = r) { is $T -> {\nval x = e\n$L}\nelse -> return { 7 } }\n"},
+        {"nullable receiver", "val x = $S.orElse($S)\n$L"},
+        {"caller owner when", "when (val h = Hold($S)) { else -> {\nval x = h.get(1)\n$L} }\n", "x", true},
+        {"caller owner for", "for (h in listOf(Hold($S))) {\nval x = h.get(1)\n$L}\nreturn { 7 }\n", "x", true},
+        {"caller owner destructuring", "val (h, _) = Duo(Hold($S), 7)\nval x = h.get(1)\n$L", "x", true},
+    };
+    for (const auto& bc : cases) {
+        const std::string label = std::string("Z01 ") + bc.label;
+        const std::string& make = bc.ownerCaller ? ownerMake : topMake;
+        const std::string& held = bc.ownerCaller ? ownerHeld : topHeld;
+        // 负例：来源由 a 改为 b 且新闭包把 x 写入 Cell<Item>，旧闭包环境中的 x 实为 String
+        expectRejectParity(label + " origin change", "zz", source(make, held, bc.bind, "a", "y", 1), source(make, held, bc.bind, "b", bc.stored, 2), source(make, held, bc.bind, "a", "y", 3), "cannot match or deleted anonymous lambda", 1,
+                           3);
+        // 正例：来源不变仅改闭包体
+        expectAllowParity(label + " same origin", source(make, held, bc.bind, "b", "y", 1), source(make, held, bc.bind, "b", bc.stored, 2), 1, 2);
+    }
+
+    auto top = [&](const std::string& bind, const std::string& stored, int ret) { return source(topMake, topHeld, bind, "b", stored, ret); };
+    // 只使用方法自身形参的返回值与接收者来源无关，更换接收者不得误拒
+    expectAllowParity("Z01 method-only param ignores receiver", top("when (val h = Hold(a)) { else -> {\nval x = h.echo(b)\n$L} }\n", "y", 1), top("when (val h = Hold(b)) { else -> {\nval x = h.echo(b)\n$L} }\n", "x", 2), 1, 2);
+    // 显式与推断实参、标注与未标注主体等价
+    expectAllowParity("Z01 inferred equals explicit", top("when (val h = Hold(b)) { else -> {\nval x = h.get(1)\n$L} }\n", "y", 1), top("when (val h = Hold<B>(b)) { else -> {\nval x: B = h.get<Int>(1)\n$L} }\n", "x", 2), 1, 2);
+    // 部分替换：方法形参换成调用方形参后仍与所属形参一同保留
+    expectAllowParity("Z01 partial substitution", top("for (h in listOf(Hold(1))) {\nval x = h.pair(b)\n$L}\nreturn { 7 }\n", "y", 1), top("for (h in listOf(Hold(1))) {\nval x = h.pair<B>(b)\n$L}\nreturn { 7 }\n", "x.l", 2), 1, 2);
+    // inline 函数体内的闭包展开后属于调用方，捕获键须写成调用方的来源
+    {
+        auto inlined = [&](const std::string& origin, const std::string& stored, int ret) {
+            const std::string snap = "inline fun <Z: AnyRef, W: AnyRef> snap(x: Z, y: W, c: Cell<W>): () -> Int = { val u: AnyRef = x; val w: AnyRef = y; c.v = " + stored + "; " + std::to_string(ret) + " }\n";
+            return decls + snap + topMake + "return snap(" + origin + ", b, c)\n" + topHeld + probe;
+        };
+        auto inlinedSame = [&](const std::string& stored, int ret) { return replaceAll(inlined("b", stored, ret), "<Z: AnyRef, W: AnyRef> snap(x: Z,", "<W: AnyRef> snap(x: W,"); };
+        expectRejectParity("Z01 inline closure origin change", "zz", inlined("a", "y", 1), replaceAll(inlined("b", "y", 2), "c.v = y", "c.v = y; val z: AnyRef = x"), inlined("a", "y", 3), "cannot match or deleted anonymous lambda", 1, 3);
+        expectAllowParity("Z01 inline closure same origin", inlinedSame("y", 1), inlinedSame("x", 2), 1, 2);
+    }
+    // 形参可绑定可空类型时，去空前后的捕获不是同一契约，旧闭包中的 null 不得进入按非空编译的新体
+    {
+        auto nullable = [&](const std::string& value, int ret) {
+            return "namespace zz\nclass Item(val id: Int)\nfun <A> make(a: A, d: A): () -> Int {\nval k = d!!\nval x = " + value + "\nreturn { val u = x; " + std::to_string(ret) +
+                   " }\n}\nval held = make<Item?>(null, Item(1))\npublic fun probe(): Int = held()\n";
+        };
+        expectRejectParity("Z01 null check origin", "zz", nullable("a", 1), nullable("if (a != null) a else panic(\"n\")", 2), nullable("a", 3), "cannot match or deleted anonymous lambda", 1, 3);
+        expectAllowParity("Z01 null kept", nullable("a", 1), nullable("a", 2), 1, 2);
+    }
+    // 两版的 x 在共享实例中类型相同，在实际实例中不同；旧容器里的值不符合新体对元素类型的假定
+    {
+        struct StoredCase {
+            const char* label;
+            const char* params;
+            const char* common;
+            const char* oldBind;
+            const char* newBind;
+            const char* held;
+            bool isProven = true;
+        };
+        const std::string types =
+            "namespace zz\nclass Item(val id: Int)\nclass Cell<T>(var v: T)\ninterface P\nclass PP : P\nclass P2 : P\nfun <Z> same(z: Z): Z = z\nfun <Z: AnyRef> Z?.sure(): Z = this!!\nfun <Z> put(c: Cell<Z>, v: Z) { c.v = v }\n";
+        const std::vector<StoredCase> stored = {
+            // 对非空值检查可空目标不收窄，旧容器实为 Cell<AnyRef>
+            {"nullable test target", "<A: AnyRef, B: AnyRef> make(a: A, b: B, r: AnyRef, c: Cell<B>)", "val k = r is B?", "if (r !is B?) panic(\"n\")\nval x = Cell(r)\nx.v = a", "val x = Cell(b)",
+             "make<String, Item>(\"s\", Item(2), Item(3), Cell<Item>(Item(1)))"},
+            // 收窄只在部分实例生效，经泛型调用后不得重新变成具体类型
+            {"unproven argument", "<A: AnyRef> make(a: A, p: P, c: Cell<A>)", "val k = p is A", "val x = Cell(if (a is P) same(p) else panic(\"n\"))", "val x = Cell(if (a is P) same(a) else panic(\"n\"))",
+             "make<PP>(PP(), P2(), Cell<PP>(PP()))", false},
+            // 与 null 比较不收窄 AnyRef?，旧容器仍可存入 null
+            {"null comparison", "<A> make(a: A, b: A, c: Cell<AnyRef>)", "if (a == null) panic(\"n\")\nval y = a.sure()", "val x = Cell(a)\nput(x, b)", "val x = Cell(y)\nput(x, y)", "make<AnyRef?>(\"s\", null, Cell<AnyRef>(\"t\"))"},
+        };
+        for (const StoredCase& sc : stored) {
+            auto build = [&](const char* bind, const char* store, int ret) {
+                return types + "fun " + sc.params + ": () -> Int {\n" + sc.common + "\n" + bind + "\nreturn { val u: AnyRef = x; val w: AnyRef = c; " + store + std::to_string(ret) + " }\n}\nval held = " + sc.held +
+                       "\npublic fun probe(): Int = held()\n";
+            };
+            const std::string label = std::string("Z01 stored ") + sc.label;
+            expectRejectParity(label, "zz", build(sc.oldBind, "", 1), build(sc.newBind, "c.v = x.v; ", 2), build(sc.oldBind, "", 3), "cannot match or deleted anonymous lambda", 1, 3);
+            if (sc.isProven) {
+                expectAllowParity(label + " same origin", build(sc.newBind, "", 1), build(sc.newBind, "c.v = x.v; ", 2), 1, 2);
+            }
+        }
+    }
+    // 接收者实参来源无法证明：来源相同也不得以两侧同为未知放行
+    {
+        const std::string pick = "fun pick(x: String): String = x\nfun pick(x: AnyRef): Item = Item(9)\n";
+        auto unproven = [&](int ret) { return source(topMake, topHeld, "when (val h = Hold(pick(a))) { else -> {\nval x = h.get(1)\n$L} }\n", "a", "y", ret) + pick; };
+        YkSpace* sp = b7::newVmSpace();
+        B7_REQUIRE(b7::loadVm(sp, "zz", unproven(1)) == YK_OK);
+        B7_EXPECT(b7::callInt(sp, "zz", "probe") == 1, "Z01 unproven receiver cold load");
+        B7_EXPECT(b7::hotReplace(sp, "zz", unproven(2)) == YK_ERR_BAD_MODULE, "Z01 unproven receiver rejected");
+        B7_EXPECT(b7::lastError(sp).find("unproven") != std::string::npos, "Z01 unproven receiver reason: " + b7::lastError(sp));
+        B7_EXPECT(b7::callInt(sp, "zz", "probe") == 1, "Z01 unproven receiver old intact");
+        B7_REQUIRE(yk_space_destroy(sp) == YK_OK);
+    }
+}
+
 } // namespace
 
 int runHotSwapBMatrixTests() {
@@ -1234,6 +1390,7 @@ int runHotSwapBMatrixTests() {
     runSplitGenericInstanceRepMatrix();
     runX02StructuralCaptureIdentityMatrix();
     runY01InferredCaptureOriginMatrix();
+    runZ01ReceiverOriginMatrix();
     int n = b7::failures() - before;
     std::cerr << "[hotswap-b] matrix failures: " << n << "\n";
     return n;
