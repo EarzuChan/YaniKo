@@ -1,0 +1,35 @@
+namespace zz
+
+class Item(val id: Int)
+
+class Hold<V>(val value: V) {
+    fun <Z> get(z: Z): V = value
+}
+
+class Cell<T>(var v: T)
+
+class Own<P: AnyRef, Q: AnyRef>(val p: P, val q: Q) {
+    fun make(c: Cell<P>): () -> Int {
+        val first = Hold(p).get(1)
+        val second = Hold(q).get(1)
+        val x = when (val h = Hold(q)) { else -> h.get(1) }
+        val y = p
+        return {
+            val u: AnyRef = x
+            val w: AnyRef = y
+            c.v = y
+            0
+        }
+    }
+}
+
+val cell = Cell<Item>(Item(1))
+val held = Own<Item, String>(Item(1), "x").make(cell)
+
+fun read(): Item = cell.v
+
+public fun probe(): Int {
+    held()
+    val o: AnyRef = read()
+    return if (o is String) 99 else if (o is Item) 2 else 0
+}
