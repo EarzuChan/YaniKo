@@ -243,6 +243,7 @@ struct LirFunction {
     uint8_t migClosureKind = 0;
     bool migAmbigCapture = false;
     bool migUnproven = false;
+    bool migUnprovenBody = false;
     std::string migPrimaryKey;
     std::string migFallbackKey;
     uint64_t migCallSigHash = 0;

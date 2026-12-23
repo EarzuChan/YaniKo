@@ -1455,6 +1455,14 @@ bool TypeChecker::checkLValue(const AstExpr& expr, HirLValue& out, bool requireW
             out.rootType = baseType;
         }
         if (m_symTypeActive) {
+            const OperatorMatch& idxOp = setM.found ? setM : getM;
+            for (size_t ii = 0; ii < idxHirs.size(); ++ii) {
+                if (idxHirs[ii]) {
+                    const size_t ci = idxOp.isVirtual ? ii : (ii + 1u);
+                    const TypeId expIdxT = ci < idxOp.paramTypes.size() ? idxOp.paramTypes[ci] : INVALID_TYPE_ID;
+                    checkExprSymRelation(*idxHirs[ii], operatorParamSymType(idxOp, out.symType, ii), expIdxT);
+                }
+            }
             out.symType = setM.found ? operatorParamSymType(setM, out.symType, idxTypes.size()) : operatorResultSymType(getM, out.symType);
         }
         HirLValueStep st;
@@ -2014,6 +2022,11 @@ std::vector<HirCallArgInit> TypeChecker::checkAndOrderCallArgs(const std::vector
             TypeId lvType = lv.steps.empty() ? lv.rootType : lv.steps.back().resultType;
             if (m_types.isValid(expected) && m_types.isValid(lvType) && lvType != expected) {
                 diagError(m_currentFile, ca.loc, "argument type mismatch for @MutablePointer parameter '" + paramNames[paramOffset + targetPi] + "': expected '" + m_types.nameOf(expected) + "', got '" + m_types.nameOf(lvType) + "'");
+            } else if (m_types.isValid(expected) && m_types.isValid(lvType) && hasErasedSymParamInScope()) {
+                const SymTypeId expSym = m_symTypes.isValid(expectedSym) ? expectedSym : independentConcreteSym(expected);
+                if (!symTypesEqual(lv.symType, expSym)) {
+                    markCurrentBodyUnproven();
+                }
             }
             HirCallArgInit init;
             init.paramIndex = static_cast<uint32_t>(paramOffset + targetPi);
@@ -2053,6 +2066,8 @@ std::vector<HirCallArgInit> TypeChecker::checkAndOrderCallArgs(const std::vector
         }
         if (m_types.isValid(expected) && m_types.isValid(valHir->type) && !m_types.isSubtype(valHir->type, expected)) {
             diagError(m_currentFile, ca.loc, "argument type mismatch: expected '" + m_types.nameOf(expected) + "', got '" + m_types.nameOf(valHir->type) + "'");
+        } else if (m_types.isValid(expected)) {
+            checkExprSymRelation(*valHir, expectedSym, expected);
         }
         valHir = coerceExprToType(std::move(valHir), expected, ca.loc, nullptr);
         result.push_back(HirCallArgInit{static_cast<uint32_t>(paramOffset + targetPi), std::move(valHir)});
@@ -2105,6 +2120,8 @@ std::vector<HirCallArgInit> TypeChecker::checkAndOrderCallArgs(const std::vector
             m_currentFile = callerFile;
             if (m_types.isValid(expected) && m_types.isValid(defHir->type) && !m_types.isSubtype(defHir->type, expected)) {
                 diagError(m_currentFile, paramDefaults[paramOffset + pi]->loc, "default argument type mismatch: expected '" + m_types.nameOf(expected) + "', got '" + m_types.nameOf(defHir->type) + "'");
+            } else if (m_types.isValid(expected)) {
+                checkExprSymRelation(*defHir, expectedSymAt(paramOffset + pi), expected);
             }
             defHir = coerceExprToType(std::move(defHir), expected, paramDefaults[paramOffset + pi]->loc, nullptr);
             auto slot = static_cast<uint32_t>(paramOffset + pi);
@@ -2194,7 +2211,9 @@ std::unique_ptr<HirStmt> TypeChecker::checkLocalFuncStmt(const AstFuncDecl& decl
     bool savedInGlobalInit = m_state.inGlobalInit;
     SmartCastEnv savedSmartCasts = std::move(m_state.smartCasts);
     uint32_t savedDeclToken = m_state.declScopeToken;
+    const bool savedBodyUnproven = m_state.currentBodyUnproven;
     m_state.declScopeToken = m_state.nextDeclScopeToken++;
+    m_state.currentBodyUnproven = false;
 
     m_state.loops.clear();
     m_state.deferDepth = 0;
@@ -2234,6 +2253,8 @@ std::unique_ptr<HirStmt> TypeChecker::checkLocalFuncStmt(const AstFuncDecl& decl
         } else if (m_types.isValid(bodyHir->type) && m_types.isValid(lfPtr->returnType) && lfPtr->returnType != m_types.unitType()) {
             if (!m_types.isSubtype(bodyHir->type, lfPtr->returnType) && bodyHir->type != m_types.nothingType()) {
                 diagError(m_currentFile, decl.body->loc, "return type mismatch: expected '" + m_types.nameOf(lfPtr->returnType) + "', got '" + m_types.nameOf(bodyHir->type) + "'");
+            } else {
+                checkExprSymRelation(*bodyHir, lfPtr->returnSymType, lfPtr->returnType);
             }
             bodyHir = coerceExprToType(std::move(bodyHir), lfPtr->returnType, decl.body->loc, nullptr);
         }
@@ -2264,6 +2285,8 @@ std::unique_ptr<HirStmt> TypeChecker::checkLocalFuncStmt(const AstFuncDecl& decl
     m_state.inGlobalInit = savedInGlobalInit;
     m_state.smartCasts = std::move(savedSmartCasts);
     m_state.declScopeToken = savedDeclToken;
+    hirFn->hasUnprovenBodyRelation = m_state.currentBodyUnproven;
+    m_state.currentBodyUnproven = savedBodyUnproven;
 
     if (m_symTypeActive) {
         fillFuncLogicalKeysFromSym(*hirFn, lfPtr->paramSymTypes, lfPtr->returnSymType, false);
@@ -2561,6 +2584,8 @@ std::unique_ptr<HirStmt> TypeChecker::checkVarDeclStmt(const AstStmt& stmt) {
             }
         } else if (m_types.isValid(initHir->type) && !m_types.isSubtype(initHir->type, annotType)) {
             diagError(m_currentFile, stmt.initExpr->loc, "type mismatch: expected '" + m_types.nameOf(annotType) + "', got '" + m_types.nameOf(initHir->type) + "'");
+        } else {
+            checkExprSymRelation(*initHir, annotSymType, annotType);
         }
         initHir = coerceExprToType(std::move(initHir), finalType, stmt.initExpr->loc, nullptr);
         out->value = std::move(initHir);
@@ -2692,6 +2717,8 @@ std::unique_ptr<HirStmt> TypeChecker::checkDestructureDeclStmt(const AstStmt& st
 
         if (m_types.isValid(annot) && m_types.isValid(hb.varType) && !m_types.isSubtype(hb.varType, annot)) {
             diagError(m_currentFile, item.loc, "destructuring type mismatch: expected '" + m_types.nameOf(annot) + "', got '" + m_types.nameOf(hb.varType) + "'");
+        } else if (m_types.isValid(annot) && m_types.isValid(hb.varType) && item.hasTypeAnnot) {
+            checkSymAssignRelation(compSym, m_symTypeActive ? resolveSymTypeName(item.typeAnnot, m_currentFile) : INVALID_SYM_TYPE_ID, hb.varType, annot);
         }
         if (!item.isWildcard) {
             LocalBinding lb;
@@ -2804,9 +2831,18 @@ std::unique_ptr<HirStmt> TypeChecker::checkAssignStmt(const AstStmt& stmt) {
                 if (em.prop->isVal || em.prop->setterFuncId == INVALID_LIR_ID) {
                     diagError(m_currentFile, stmt.loc, "'val' extension property '" + stmt.target->name + "' cannot be reassigned");
                 } else {
-                    auto rhsHir = checkExpr(*stmt.value, em.prop->propType, false, extPropSymType(em, INVALID_SYM_TYPE_ID));
+                    const SymTypeId extPropSym = extPropSymType(em, INVALID_SYM_TYPE_ID);
+                    auto rhsHir = checkExpr(*stmt.value, em.prop->propType, false, extPropSym);
                     if (m_types.isValid(em.prop->propType) && m_types.isValid(rhsHir->type) && !m_types.isSubtype(rhsHir->type, em.prop->propType) && rhsHir->type != m_types.nothingType()) {
                         diagError(m_currentFile, stmt.value->loc, "type mismatch in assignment: expected '" + m_types.nameOf(em.prop->propType) + "', got '" + m_types.nameOf(rhsHir->type) + "'");
+                    } else if (m_types.isValid(em.prop->propType)) {
+                        checkExprSymRelation(*rhsHir, extPropSym, em.prop->propType);
+                    }
+                    if (em.prop->setterFuncId < m_funcSigs.size()) {
+                        const CallArgSyms setSyms = callArgSymsOf(m_funcSigs[em.prop->setterFuncId], m_state.enclosingThisStack[em.dispatchThisIdx].symType, m_funcSigs[em.prop->setterFuncId].paramTypes);
+                        if (setSyms.params.size() > 1u) {
+                            checkExprSymRelation(*objHir, setSyms.params[1], em.prop->receiverType);
+                        }
                     }
                     auto call = std::make_unique<HirExpr>();
                     call->kind = HirExpr::Kind::Call;
@@ -2849,6 +2885,8 @@ std::unique_ptr<HirStmt> TypeChecker::checkAssignStmt(const AstStmt& stmt) {
             if (opM.found) {
                 if (m_types.isValid(opM.returnType) && !m_types.isSubtype(opM.returnType, targetType)) {
                     diagError(m_currentFile, stmt.loc, "operator '" + opName + "' return type '" + m_types.nameOf(opM.returnType) + "' is not assignable to '" + m_types.nameOf(targetType) + "'");
+                } else if (m_types.isValid(opM.returnType)) {
+                    checkSymAssignRelation(operatorResultSymType(opM, out->lvalue.symType), out->lvalue.symType, opM.returnType, targetType);
                 }
                 out->operatorFuncId = opM.funcId;
                 out->operatorIsVirtual = opM.isVirtual;
@@ -2856,6 +2894,7 @@ std::unique_ptr<HirStmt> TypeChecker::checkAssignStmt(const AstStmt& stmt) {
                 out->operatorSlotIdx = opM.slotIdx;
                 size_t rhsParamIdx = opM.isVirtual ? 0u : 1u;
                 if (rhsParamIdx < opM.paramTypes.size()) {
+                    checkExprSymRelation(*rhsHir, operatorParamSymType(opM, out->lvalue.symType, 0u), opM.paramTypes[rhsParamIdx]);
                     rhsHir = coerceExprToType(std::move(rhsHir), opM.paramTypes[rhsParamIdx], stmt.value->loc, nullptr);
                 }
             } else {
@@ -2867,6 +2906,8 @@ std::unique_ptr<HirStmt> TypeChecker::checkAssignStmt(const AstStmt& stmt) {
     } else {
         if (m_types.isValid(targetType) && m_types.isValid(rhsHir->type) && !m_types.isSubtype(rhsHir->type, targetType)) {
             diagError(m_currentFile, stmt.value->loc, "type mismatch: expected '" + m_types.nameOf(targetType) + "', got '" + m_types.nameOf(rhsHir->type) + "'");
+        } else if (m_types.isValid(targetType)) {
+            checkExprSymRelation(*rhsHir, out->lvalue.symType, targetType);
         }
     }
     TypeId rawRhsType = rhsHir->type;
@@ -2920,6 +2961,8 @@ std::unique_ptr<HirStmt> TypeChecker::checkIncDecStmt(const AstStmt& stmt) {
         if (opM.found) {
             if (m_types.isValid(opM.returnType) && !m_types.isSubtype(opM.returnType, targetType)) {
                 diagError(m_currentFile, stmt.loc, "'operator fun " + opName + "' must return '" + m_types.nameOf(targetType) + "', got '" + m_types.nameOf(opM.returnType) + "'");
+            } else if (m_types.isValid(opM.returnType)) {
+                checkSymAssignRelation(operatorResultSymType(opM, out->lvalue.symType), out->lvalue.symType, opM.returnType, targetType);
             }
             out->operatorFuncId = opM.funcId;
             out->operatorIsVirtual = opM.isVirtual;
@@ -3888,6 +3931,8 @@ std::unique_ptr<HirExpr> TypeChecker::checkInlineArrayCtor(const AstExpr& expr, 
     out->arrayInitBody = checkExpr(*tl.lambdaBody, elemType, false, elemSym);
     if (m_types.isValid(out->arrayInitBody->type) && !m_types.isSubtype(out->arrayInitBody->type, elemType) && out->arrayInitBody->type != m_types.nothingType()) {
         diagError(m_currentFile, tl.loc, "InlineArray initializer type mismatch: expected '" + m_types.nameOf(elemType) + "', got '" + m_types.nameOf(out->arrayInitBody->type) + "'");
+    } else {
+        checkExprSymRelation(*out->arrayInitBody, elemSym, elemType);
     }
     out->arrayInitBody = coerceExprToType(std::move(out->arrayInitBody), elemType, tl.loc, nullptr);
     popScope();
@@ -3944,6 +3989,8 @@ std::unique_ptr<HirExpr> TypeChecker::checkInlineArrayOf(const AstExpr& expr, Ty
             }
         } else if (m_types.isValid(elemType) && m_types.isValid(elemHir->type) && !m_types.isSubtype(elemHir->type, elemType)) {
             diagError(m_currentFile, expr.callArgs[i].loc, "element type mismatch in 'inlineArrayOf': expected '" + m_types.nameOf(elemType) + "', got '" + m_types.nameOf(elemHir->type) + "'");
+        } else if (explicitElemType && m_types.isValid(elemType)) {
+            checkExprSymRelation(*elemHir, elemSym, elemType);
         }
         if (m_symTypeActive && !explicitElemType && elemHir->type != m_types.nothingType()) {
             elemSym = m_types.isValid(prevElemType) ? commonBranchSymType(elemSym, symTypeOf(*elemHir), elemType) : symTypeOf(*elemHir);
@@ -4134,6 +4181,8 @@ std::unique_ptr<HirExpr> TypeChecker::checkArrayCtor(const AstExpr& expr, TypeId
         }
         if (m_types.isValid(lamBody->type) && !m_types.isSubtype(lamBody->type, elemType) && lamBody->type != m_types.nothingType()) {
             diagError(m_currentFile, initAst.loc, "Array initializer type mismatch: expected '" + m_types.nameOf(elemType) + "', got '" + m_types.nameOf(lamBody->type) + "'");
+        } else if (m_symTypes.isValid(elemSym)) {
+            checkExprSymRelation(*lamBody, elemSym, elemType);
         }
         lamBody = coerceExprToType(std::move(lamBody), elemType, initAst.loc, nullptr);
 
@@ -4231,6 +4280,9 @@ std::unique_ptr<HirExpr> TypeChecker::checkArrayCtor(const AstExpr& expr, TypeId
         }
     } else if (!m_types.isSubtype(retElem, elemType)) {
         diagError(m_currentFile, argViews[1].loc, "Array initializer return type mismatch: expected '" + m_types.nameOf(elemType) + "', got '" + m_types.nameOf(retElem) + "'");
+    } else if (m_symTypes.isValid(elemSym)) {
+        const SymTypeNode fnNode = m_symTypes.get(symTypeOf(*fnHir));
+        checkSymAssignRelation(fnNode.kind == SymTypeKind::Function ? fnNode.ret : m_symTypes.unknown(), elemSym, retElem, elemType);
     }
     if (!m_types.isValid(elemType) || elemType == m_types.nothingType() || elemType == m_types.nullableNothingType()) {
         diagError(m_currentFile, expr.loc, "invalid Array element type");
@@ -4646,9 +4698,11 @@ std::unique_ptr<HirExpr> TypeChecker::checkLambdaExpr(const AstExpr& expr, TypeI
     bool savedInGlobalInit = m_state.inGlobalInit;
     SmartCastEnv savedSmartCasts = std::move(m_state.smartCasts);
     uint32_t savedDeclToken = m_state.declScopeToken;
+    const bool savedBodyUnproven = m_state.currentBodyUnproven;
     if (!isInlineLambda) {
         m_state.declScopeToken = m_state.nextDeclScopeToken++;
     }
+    m_state.currentBodyUnproven = false;
 
     m_state.loops.clear();
     m_state.deferDepth = 0;
@@ -4760,6 +4814,8 @@ std::unique_ptr<HirExpr> TypeChecker::checkLambdaExpr(const AstExpr& expr, TypeI
         if (!isUnitExpected && !exprAlwaysDiverges(*bodyHir)) {
             if (m_types.isValid(bodyHir->type) && m_types.isValid(finalRet) && !m_types.isSubtype(bodyHir->type, finalRet)) {
                 diagError(m_currentFile, expr.lambdaBody->loc, "lambda return type mismatch: expected '" + m_types.nameOf(finalRet) + "', got '" + m_types.nameOf(bodyHir->type) + "'");
+            } else if (m_types.isValid(finalRet)) {
+                checkExprSymRelation(*bodyHir, finalRetSym, finalRet);
             }
             bodyHir = coerceExprToType(std::move(bodyHir), finalRet, expr.lambdaBody->loc, nullptr);
         }
@@ -4855,6 +4911,8 @@ std::unique_ptr<HirExpr> TypeChecker::checkLambdaExpr(const AstExpr& expr, TypeI
     m_state.inGlobalInit = savedInGlobalInit;
     m_state.smartCasts = std::move(savedSmartCasts);
     m_state.declScopeToken = savedDeclToken;
+    fn->hasUnprovenBodyRelation = m_state.currentBodyUnproven;
+    m_state.currentBodyUnproven = savedBodyUnproven;
 
     TypeId envClsId = INVALID_TYPE_ID;
     std::vector<std::unique_ptr<HirExpr>> capInits;
@@ -5828,6 +5886,8 @@ std::unique_ptr<HirExpr> TypeChecker::checkClosureCall(const AstExpr& expr, std:
         }
         if (m_types.isValid(expectedP) && m_types.isValid(valHir->type) && !m_types.isSubtype(valHir->type, expectedP)) {
             diagError(m_currentFile, args[i].loc, "argument type mismatch: expected '" + m_types.nameOf(expectedP) + "', got '" + m_types.nameOf(valHir->type) + "'");
+        } else if (m_types.isValid(expectedP)) {
+            checkExprSymRelation(*valHir, fnKnown ? fnNode.args[i] : m_symTypes.unknown(), expectedP);
         }
         valHir = coerceExprToType(std::move(valHir), expectedP, args[i].loc, nullptr);
         out->callArgs.push_back(HirCallArgInit{static_cast<uint32_t>(i), std::move(valHir)});
@@ -7562,6 +7622,11 @@ std::unique_ptr<HirExpr> TypeChecker::checkCallOnMemberExpr(const AstExpr& expr,
             if (em.isMemberExt && sig.visibility == AstVisibility::Private && !isSameOrNestedTypeAccess(sig.ownerStructType)) {
                 diagError(m_currentFile, expr.loc, "cannot call private member extension function '" + mName + "'");
             }
+            const CallArgSyms extSyms = callArgSymsOf(sig, dispatchSym, sig.paramTypes);
+            const size_t extRecvIdx = em.isMemberExt ? 1u : 0u;
+            if (extRecvIdx < extSyms.params.size() && extRecvIdx < sig.paramTypes.size()) {
+                checkExprSymRelation(*recv, extSyms.params[extRecvIdx], sig.paramTypes[extRecvIdx]);
+            }
             if (!em.isMemberExt && sig.isMutating) {
                 auto out = std::make_unique<HirExpr>();
                 out->kind = HirExpr::Kind::MethodCall;
@@ -7580,11 +7645,11 @@ std::unique_ptr<HirExpr> TypeChecker::checkCallOnMemberExpr(const AstExpr& expr,
                 }
                 out->object = std::move(recv);
                 out->type = sig.returnType;
-                out->callArgs = checkAndOrderCallArgs(argViews, sig.paramTypes, sig.paramNames, sig.paramDefaults, 1u, nullptr, &sig, callArgSymsOf(sig, dispatchSym, sig.paramTypes));
+                out->callArgs = checkAndOrderCallArgs(argViews, sig.paramTypes, sig.paramNames, sig.paramDefaults, 1u, nullptr, &sig, extSyms);
                 return out;
             }
             size_t prefixN = em.isMemberExt ? 2u : 1u;
-            auto ordered = checkAndOrderCallArgs(argViews, sig.paramTypes, sig.paramNames, sig.paramDefaults, prefixN, nullptr, &sig, callArgSymsOf(sig, dispatchSym, sig.paramTypes));
+            auto ordered = checkAndOrderCallArgs(argViews, sig.paramTypes, sig.paramNames, sig.paramDefaults, prefixN, nullptr, &sig, extSyms);
 
             auto out = std::make_unique<HirExpr>();
             out->kind = HirExpr::Kind::Call;
@@ -7667,7 +7732,10 @@ std::unique_ptr<HirExpr> TypeChecker::checkCallOnMemberExpr(const AstExpr& expr,
                 const SymTypeNode fnNode = m_symTypes.get(m_symTypeActive ? m_symTypes.unwrapNullable(symTypeOf(*fnVal)) : INVALID_SYM_TYPE_ID);
                 CallArgSyms userSyms;
                 if (fnNode.kind == SymTypeKind::Function && fnNode.args.size() == userPT.size() + 1u) {
+                    checkExprSymRelation(*recv, fnNode.args[0], fi.funcParamTypes[0]);
                     userSyms.params.assign(fnNode.args.begin() + 1, fnNode.args.end());
+                } else {
+                    checkExprSymRelation(*recv, m_symTypes.unknown(), fi.funcParamTypes[0]);
                 }
                 auto ordered = checkAndOrderCallArgs(argViews, userPT, userPN, userPD, 0u, nullptr, nullptr, userSyms);
                 auto out = std::make_unique<HirExpr>();
@@ -9576,6 +9644,8 @@ std::unique_ptr<HirExpr> TypeChecker::checkReturnExpr(const AstExpr& expr) {
                         diagError(m_currentFile, expr.loc, "cannot return a value from a 'Unit' lambda");
                     } else if (m_types.isValid(out->returnValue->type) && !m_types.isSubtype(out->returnValue->type, curLam.expectedReturnType)) {
                         diagError(m_currentFile, expr.returnValue->loc, "return type mismatch: expected '" + m_types.nameOf(curLam.expectedReturnType) + "', got '" + m_types.nameOf(out->returnValue->type) + "'");
+                    } else {
+                        checkExprSymRelation(*out->returnValue, curLam.expectedReturnSymType, curLam.expectedReturnType);
                     }
                     out->returnValue = coerceExprToType(std::move(out->returnValue), curLam.expectedReturnType, expr.returnValue->loc, nullptr);
                 }
@@ -9636,6 +9706,8 @@ std::unique_ptr<HirExpr> TypeChecker::checkReturnExpr(const AstExpr& expr) {
                     diagError(m_currentFile, expr.loc, "cannot return a value from a 'Unit' function");
                 } else if (m_types.isValid(out->returnValue->type) && !m_types.isSubtype(out->returnValue->type, targetRetType)) {
                     diagError(m_currentFile, expr.returnValue->loc, "return type mismatch: expected '" + m_types.nameOf(targetRetType) + "', got '" + m_types.nameOf(out->returnValue->type) + "'");
+                } else {
+                    checkExprSymRelation(*out->returnValue, targetRetSym, targetRetType);
                 }
                 out->returnValue = coerceExprToType(std::move(out->returnValue), targetRetType, expr.returnValue->loc, nullptr);
             }
@@ -9655,6 +9727,8 @@ std::unique_ptr<HirExpr> TypeChecker::checkReturnExpr(const AstExpr& expr) {
                 diagError(m_currentFile, expr.loc, "cannot return a value from a 'Unit' function");
             } else if (m_types.isValid(out->returnValue->type) && !m_types.isSubtype(out->returnValue->type, m_state.currentReturnType)) {
                 diagError(m_currentFile, expr.returnValue->loc, "return type mismatch: expected '" + m_types.nameOf(m_state.currentReturnType) + "', got '" + m_types.nameOf(out->returnValue->type) + "'");
+            } else {
+                checkExprSymRelation(*out->returnValue, m_state.currentReturnSym, m_state.currentReturnType);
             }
             out->returnValue = coerceExprToType(std::move(out->returnValue), m_state.currentReturnType, expr.returnValue->loc, nullptr);
         }

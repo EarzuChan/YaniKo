@@ -38,6 +38,17 @@ static int func_is_unproven(const YkVmFunction* fn) {
     return (fn->mig_flags & YK_YKB_FFLAG_UNPROVEN_CONTRACT) != 0u || key_is_unproven(fn->mig_primary_key) || key_is_unproven(fn->mig_fallback_key) || key_is_unproven(fn->closure_type_sig);
 }
 
+/* 共享泛型执行体内部依赖具体实例才成立的类型关系时，无法证明对仍可进入它的旧实例安全；仅在旧版已带同标记且函数体未变时放行无关更新 */
+static int func_body_update_unproven(const YkVmFunction* ofn, const YkVmFunction* nfn) {
+    if ((nfn->mig_flags & YK_YKB_FFLAG_UNPROVEN_BODY) == 0u) {
+        return 0;
+    }
+    if ((ofn->mig_flags & YK_YKB_FFLAG_UNPROVEN_BODY) == 0u) {
+        return 1;
+    }
+    return ofn->mig_self_body_hash == 0ULL || ofn->mig_self_body_hash != nfn->mig_self_body_hash;
+}
+
 static int layout_compatible(const YkVmTypeEntry* old_te, const YkVmTypeEntry* new_te) {
     const YkTypeDesc* o = &old_te->desc;
     const YkTypeDesc* n = &new_te->desc;
@@ -864,6 +875,18 @@ static YkVmCompatStatus judge_funcs(const YkVmModule* old_mod, const YkVmModule*
     }
     if (st == YK_VM_COMPAT_OK) {
         st = judge_bucketed_funcs(old_mod, new_mod, (uint8_t)YK_YKB_FN_FREF_ADAPTER, old_matched, new_matched, partner, plan, reason, reason_cap);
+    }
+    /* 3. 在签名、捕获与结构契约全部配对通过后，统一复核所有配对执行体的共享泛型体更新安全性 */
+    for (uint32_t ofi = 0u; ofi < oc && st == YK_VM_COMPAT_OK; ++ofi) {
+        if (old_matched[ofi] == 0u || partner[ofi] == UINT32_MAX) {
+            continue;
+        }
+        const YkVmFunction* ofn = &old_mod->funcs[ofi];
+        const YkVmFunction* nfn = &new_mod->funcs[partner[ofi]];
+        if (func_body_update_unproven(ofn, nfn)) {
+            set_reason(reason, reason_cap, "unproven shared generic body update on", func_name_or(ofn), new_mod->name);
+            st = YK_VM_COMPAT_INCOMPATIBLE;
+        }
     }
 done:
     free(old_matched);

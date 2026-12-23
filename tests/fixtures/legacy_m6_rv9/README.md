@@ -18,6 +18,12 @@
 | `z01_owner_v2_v8_0.ykb` | `.ykb 8.0` | `f0abbed` | `z01_owner_v2.yk` 字节码 |
 | `z01_field_v1_v8_0.ykb` | `.ykb 8.0` | `f0abbed` | `z01_field_v1.yk` 字节码 |
 | `z01_field_v2_v8_0.ykb` | `.ykb 8.0` | `f0abbed` | `z01_field_v2.yk` 字节码 |
+| `z01_when_v1_abi27_x64.ykn` | ABI 27 (`x64`) | `f0abbed` | `z01_when_v1.yk` 原生模块 |
+| `z01_when_v2_abi27_x64.ykn` | ABI 27 (`x64`) | `f0abbed` | `z01_when_v2.yk` 原生模块 |
+| `z01_owner_v1_abi27_x64.ykn` | ABI 27 (`x64`) | `f0abbed` | `z01_owner_v1.yk` 原生模块 |
+| `z01_owner_v2_abi27_x64.ykn` | ABI 27 (`x64`) | `f0abbed` | `z01_owner_v2.yk` 原生模块 |
+| `z01_field_v1_abi27_x64.ykn` | ABI 27 (`x64`) | `f0abbed` | `z01_field_v1.yk` 原生模块 |
+| `z01_field_v2_abi27_x64.ykn` | ABI 27 (`x64`) | `f0abbed` | `z01_field_v2.yk` 原生模块 |
 
 SHA-256：
 
@@ -34,6 +40,12 @@ B3935FF196227681F0EDCF1E8B55D48DF8BE0B6C7E8A546297FB20B9D1CBF255  z01_owner_v2.y
 669A3F47267AAC804AE594C4F2FFBE88AE475BA43E597A57D117EE5A9A118480  z01_when_v1.yk
 5C436DA003FB01A6E794D367B887AA65B16C5BD5AA9F6F72CA8408575D2C70C0  z01_when_v2_v8_0.ykb
 41EA09F05E39A32F83344BA3CB3DBA90183D5D8FEB5B556F0574FDC81EA330E0  z01_when_v2.yk
+96E26C5E92CD5BD1F5054711E26E951DD6388D99CFCBB6B7697998AEDC7BC1D6  z01_when_v1_abi27_x64.ykn
+6D1C436E8A8BBD24CA67A64289C63E847BD15AF72A6B532B7DC7416F981E5B4C  z01_when_v2_abi27_x64.ykn
+E6B8B01132B85CDA43579110555E4F239DE1A4C540FA83ACD291AC02761FC0AD  z01_owner_v1_abi27_x64.ykn
+9D9654211E6DF2645ECB39B6B1349BE2FE1906F7D059F3E633F12027DAAC8342  z01_owner_v2_abi27_x64.ykn
+9DED57ED596BCDA696E693786BB6B764EC910469C134CDA52F48F91F932D892A  z01_field_v1_abi27_x64.ykn
+A81E7C2DBE751A9B8955CD997E22F23F020A3A48CB1A2F0AD4EBF141F97F750F  z01_field_v2_abi27_x64.ykn
 ```
 
 ## 生成环境
@@ -42,7 +54,7 @@ B3935FF196227681F0EDCF1E8B55D48DF8BE0B6C7E8A546297FB20B9D1CBF255  z01_owner_v2.y
 
 该构建对源码只有两处等价处理，均未进入仓库：内嵌标准库源码头由脚本生成；`coerceExprToType(std::move(he.body), …, he.body->loc, …)` 改为先取出位置再调用。后者依赖实参求值顺序，在 MSVC 下可用，Clang 从左到右求值时会先移走 `he.body` 再解引用空指针。
 
-**ABI 27 `.ykn` 样本尚未冻结**：原生映像须在 Windows 上以 `f0abbed` 的 `yani.exe` 生成，不能由当前工作树代替。
+ABI 27 x64 `.ykn` 样本由 `f0abbed` 的 Windows x64 Release `yani.exe` 实地编译产出并经 SHA-256 核对后冻结入仓，已在 `tests/host/batch7r_artifact_tests.cpp` 中完成文件与内存双路径拒绝回归。
 
 ## 重建步骤
 

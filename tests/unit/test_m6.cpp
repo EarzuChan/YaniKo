@@ -45,9 +45,9 @@ namespace {
 
 namespace fs = std::filesystem;
 
-static_assert(YK_RUNTIME_ABI_VERSION == 28u, "R12 Z01 declaration-scoped symbolic substitution requires YK_RUNTIME_ABI_VERSION == 28");
-static_assert(YK_BYTECODE_MAJOR_VERSION == 9u, "R12 Z01 declaration-scoped symbolic substitution requires bytecode major version 9");
-static_assert(YK_YKB_FORMAT_MAJOR == 9u && YK_YKB_FORMAT_MINOR == 0u, "R12 Z01 declaration-scoped symbolic substitution requires .ykb format 9.0");
+static_assert(YK_RUNTIME_ABI_VERSION == 28u, "R13 keeps YK_RUNTIME_ABI_VERSION == 28 (AOT layout unchanged)");
+static_assert(YK_BYTECODE_MAJOR_VERSION == 10u, "R13 unproven shared generic body update gate requires bytecode major version 10");
+static_assert(YK_YKB_FORMAT_MAJOR == 10u && YK_YKB_FORMAT_MINOR == 0u, "R13 unproven shared generic body update gate requires .ykb format 10.0");
 static_assert(sizeof(YkTypeWitness) == 24u, "YkTypeWitness must remain 24 bytes");
 
 YkStatus m6Call0(YkSpace* sp, const char* mod, const char* fn, const char* retSig, void* ret) {
@@ -993,8 +993,8 @@ YK_TEST(m6_2a_legacy_version_and_std_internal_native_rejection) {
         const uint8_t* ptr = yk_compile_output_bytes(res.get(), &sz);
         std::vector<uint8_t> legacyYkb(ptr, ptr + sz);
         YK_ASSERT_TRUE(legacyYkb.size() > 8u);
-        // 校验当前产物头版本号为 9.0（形参按所属声明替换），再篡改为旧 0.17
-        YK_ASSERT_EQ(legacyYkb[4], 9u);
+        // 校验当前产物头版本号为 10.0（共享泛型体关系未证门控），再篡改为旧 0.17
+        YK_ASSERT_EQ(legacyYkb[4], 10u);
         YK_ASSERT_EQ(legacyYkb[5], 0u);
         YK_ASSERT_EQ(legacyYkb[6], 0u);
         YK_ASSERT_EQ(legacyYkb[7], 0u);
@@ -2401,19 +2401,26 @@ public fun main(): Int {
         ver80[7] = 0u;
         expectBadBytecode(ver80, "8.0");
 
-        auto ver100 = richYkb;
-        ver100[4] = 10u;
-        ver100[5] = 0u;
-        ver100[6] = 0u;
-        ver100[7] = 0u;
-        expectBadBytecode(ver100, "10.0");
+        auto ver90 = richYkb;
+        ver90[4] = 9u;
+        ver90[5] = 0u;
+        ver90[6] = 0u;
+        ver90[7] = 0u;
+        expectBadBytecode(ver90, "9.0");
 
-        auto ver999 = richYkb;
-        ver999[4] = 9u;
-        ver999[5] = 0u;
-        ver999[6] = 99u;
-        ver999[7] = 0u;
-        expectBadBytecode(ver999, "9.99");
+        auto ver110 = richYkb;
+        ver110[4] = 11u;
+        ver110[5] = 0u;
+        ver110[6] = 0u;
+        ver110[7] = 0u;
+        expectBadBytecode(ver110, "11.0");
+
+        auto ver1099 = richYkb;
+        ver1099[4] = 10u;
+        ver1099[5] = 0u;
+        ver1099[6] = 99u;
+        ver1099[7] = 0u;
+        expectBadBytecode(ver1099, "10.99");
     }
 
     // 2. 任意每 16 字节边界以及头尾逐字节截断：零崩溃、零泄漏、全部返回 YK_ERR_BAD_BYTECODE
@@ -3045,7 +3052,7 @@ public fun <T> valSpec(x: T): T = x
 
 public fun helper(x: AnyRef): String = "any"
 
-public fun <T> filterMatch(candidate: AnyRef, fallback: T): String {
+public fun <T: AnyRef> filterMatch(candidate: AnyRef, fallback: T): String {
     if (candidate is T) {
         return "hit1:" + helper(fallback)
     }
@@ -3109,7 +3116,7 @@ public fun probeAotMatch(matchSelf: Boolean): String {
                         "public class Panel(public val title: String) {\n    public companion {\n        public const val VER: Int = " + verVal + "\n    }\n}\n\n" + "public inline fun unusedInline(x: Int): Int = x + 999\n" +
                         "public inline fun appInline(s: String): String = \"[" + appInlPfx + ":\" + s + \"]\"\n" + "public inline fun aotInline(x: Int): Int = x * 2\n\n" + "public fun withDefault(a: Int, b: Int = " + defB +
                         "): Int = a + b\n\n" + "public fun <T> valSpec(x: T): T = x\n\n" + "public fun helper(x: AnyRef): String = \"any\"\n" + extraOverload + "\n" +
-                        "public fun <T> filterMatch(candidate: AnyRef, fallback: T): String {\n"
+                        "public fun <T: AnyRef> filterMatch(candidate: AnyRef, fallback: T): String {\n"
                         "    if (candidate is T) {\n        return \"" +
                         matchPfx + "_hit:\" + helper(fallback)\n    }\n    return \"" + matchPfx + "_miss:\" + helper(fallback)\n}\n\n" + "public fun <A, B> checkPair(x: AnyRef): Boolean = " + pairExpr + "\n";
         return s;
@@ -4349,7 +4356,7 @@ YK_TEST(m6_batch1_r12_legacy_ykb_v1_4_and_ykn_abi16_rejection) {
         YK_ASSERT_TRUE(mod == nullptr);
         std::string err(errBuf);
         YK_ASSERT_CONTAINS(err, "1.4");
-        YK_ASSERT_CONTAINS(err, "9.0");
+        YK_ASSERT_CONTAINS(err, "10.0");
         YK_ASSERT_CONTAINS(err, "rebuild");
     }
 
@@ -4364,7 +4371,7 @@ YK_TEST(m6_batch1_r12_legacy_ykb_v1_4_and_ykn_abi16_rejection) {
         YK_ASSERT_EQ(st, YK_ERR_BAD_BYTECODE);
         std::string err(yk_space_last_error(sp.get()));
         YK_ASSERT_CONTAINS(err, "1.4");
-        YK_ASSERT_CONTAINS(err, "9.0");
+        YK_ASSERT_CONTAINS(err, "10.0");
         YK_ASSERT_CONTAINS(err, "rebuild");
         int32_t dummy = 0;
         YK_ASSERT_EQ(yk_space_call(sp.get(), "legacypkg", "answer", &i32VoidSig, nullptr, &dummy), YK_ERR_NOT_FOUND);
@@ -4389,7 +4396,7 @@ YK_TEST(m6_batch1_r12_legacy_ykb_v1_4_and_ykn_abi16_rejection) {
             size_t sz = 0;
             const uint8_t* ptr = yk_compile_output_bytes(res.get(), &sz);
             YK_ASSERT_TRUE(ptr != nullptr && sz > 8u);
-            YK_ASSERT_EQ(ptr[4], 9u);
+            YK_ASSERT_EQ(ptr[4], 10u);
             YK_ASSERT_EQ(ptr[6], 0u);
             return std::vector<uint8_t>(ptr, ptr + sz);
         };
@@ -4420,7 +4427,7 @@ YK_TEST(m6_batch1_r12_legacy_ykb_v1_4_and_ykn_abi16_rejection) {
         YK_ASSERT_EQ(yk_space_hot_replace_module(sp.get(), legacyYkbBytes.data(), legacyYkbBytes.size()), YK_ERR_BAD_BYTECODE);
         std::string err(yk_space_last_error(sp.get()));
         YK_ASSERT_CONTAINS(err, "1.4");
-        YK_ASSERT_CONTAINS(err, "9.0");
+        YK_ASSERT_CONTAINS(err, "10.0");
         YK_ASSERT_CONTAINS(err, "rebuild");
 
         // 被拒绝的旧版热替换绝不污染已加载的 .ykb 2.0 实例
@@ -5248,4 +5255,87 @@ YK_TEST(m6_r12_receiver_origin_in_artifacts) {
     const std::string dflt = "interface Sink<T> { fun put(t: T): Int = 1 }\nclass Pair2<T, K>(val t: T, val k: K) : Sink<K>\nval p = Pair2<String, Item>(\"x\", Item(1))\n";
     YK_ASSERT_EQ(yk_compile_succeeded(compile(decls + dflt + "public fun probe(): Int = p.put(Item(3))\n").get()), 1);
     YK_ASSERT_EQ(yk_compile_succeeded(compile(decls + dflt + "public fun probe(): Int = p.put(\"x\")\n").get()), 0);
+}
+
+YK_TEST(m6_r13_unproven_body_flag_and_compat_plan) {
+    using ModulePtr = std::unique_ptr<YkVmModule, decltype(&ykvm_free_module)>;
+    auto load = [](const std::string& src) -> ModulePtr {
+        YkCompileOptions opts{};
+        opts.module_name = "demo";
+        opts.file_path = "Demo.yk";
+        opts.source_utf8 = src.data();
+        opts.source_len = src.size();
+        opts.mode = YK_COMPILE_BYTECODE;
+#if defined(_M_ARM64) || defined(__aarch64__)
+        opts.arch = YK_ARCH_ARM64;
+#else
+        opts.arch = YK_ARCH_X64;
+#endif
+        std::unique_ptr<YkCompileResult, decltype(&yk_compile_result_destroy)> res(yk_compile(&opts), yk_compile_result_destroy);
+        YK_ASSERT_TRUE(res != nullptr && yk_compile_succeeded(res.get()) == 1);
+        size_t sz = 0;
+        const uint8_t* ptr = yk_compile_output_bytes(res.get(), &sz);
+        YK_ASSERT_TRUE(ptr != nullptr && sz > 8u && ptr[4] == 10u && ptr[6] == 0u);
+        char err[256] = {};
+        YkVmModule* mod = ykvm_load_module(ptr, sz, err, sizeof(err));
+        YK_ASSERT_TRUE(mod != nullptr);
+        return ModulePtr(mod, ykvm_free_module);
+    };
+    auto checkPlan = [](const ModulePtr& oldMod, const ModulePtr& newMod) -> std::string {
+        YkVmCompatPlan plan{};
+        char err[512] = {};
+        const YkVmCompatStatus st = ykvm_compat_build_plan(oldMod.get(), newMod.get(), nullptr, nullptr, &plan, err, sizeof(err));
+        ykvm_compat_free_plan(&plan);
+        return st == YK_VM_COMPAT_OK ? "compatible" : std::string(err);
+    };
+    auto hasUnprovenFlag = [](const YkVmModule& mod, const char* substr) -> bool {
+        for (uint32_t i = 0u; i < mod.func_count; ++i) {
+            const YkVmFunction& fn = mod.funcs[i];
+            if (fn.name != nullptr && std::strstr(fn.name, substr) != nullptr) {
+                if ((fn.mig_flags & YK_YKB_FFLAG_UNPROVEN_BODY) != 0u) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    };
+
+    const std::string closV1 = "namespace demo\nclass Item(val id: Int)\nclass Cell<T>(var v: T)\n"
+                               "fun <A: AnyRef, B: AnyRef> make(a: A, b: B, c: Cell<B>): () -> Unit = { val u: AnyRef = a; val w: AnyRef = b; c.v = b }\n"
+                               "val cell = Cell<Item>(Item(1))\nval held = make<String, Item>(\"x\", Item(1), cell)\npublic fun tag(): Int = 1\n";
+    const std::string closV3 = "namespace demo\nclass Item(val id: Int)\nclass Cell<T>(var v: T)\n"
+                               "fun <A: AnyRef, B: AnyRef> make(a: A, b: B, c: Cell<B>): () -> Unit = { val u: AnyRef = a; val w: AnyRef = b; c.v = a }\n"
+                               "val cell = Cell<Item>(Item(1))\nval held = make<Item, Item>(Item(7), Item(1), cell)\npublic fun tag(): Int = 1\n";
+    const std::string closV3Unrelated = "namespace demo\nclass Item(val id: Int)\nclass Cell<T>(var v: T)\n"
+                                        "fun <A: AnyRef, B: AnyRef> make(a: A, b: B, c: Cell<B>): () -> Unit = { val u: AnyRef = a; val w: AnyRef = b; c.v = a }\n"
+                                        "val cell = Cell<Item>(Item(1))\nval held = make<Item, Item>(Item(7), Item(1), cell)\npublic fun tag(): Int = 2\n";
+    const std::string closV3Fixed = "namespace demo\nclass Item(val id: Int)\nclass Cell<T>(var v: T)\n"
+                                    "fun <A: AnyRef, B: AnyRef> make(a: A, b: B, c: Cell<B>): () -> Unit = { val u: AnyRef = a; val w: AnyRef = b; c.v = b }\n"
+                                    "val cell = Cell<Item>(Item(1))\nval held = make<Item, Item>(Item(7), Item(1), cell)\npublic fun tag(): Int = 3\n";
+    const ModulePtr c1 = load(closV1);
+    const ModulePtr c3 = load(closV3);
+    const ModulePtr c3u = load(closV3Unrelated);
+    const ModulePtr c3f = load(closV3Fixed);
+    YK_ASSERT_TRUE(!hasUnprovenFlag(*c1, "__lambda_"));
+    YK_ASSERT_TRUE(hasUnprovenFlag(*c3, "__lambda_"));
+    YK_ASSERT_CONTAINS(checkPlan(c1, c3), "unproven shared generic body update");
+    YK_ASSERT_EQ(checkPlan(c3, c3u), "compatible");
+    YK_ASSERT_EQ(checkPlan(c3, c3f), "compatible");
+
+    const std::string ifaceV1 = "namespace demo\ninterface Job { fun run() }\nclass Item(val id: Int)\nclass Cell<T>(var v: T)\n"
+                                "class Worker<A: AnyRef, B: AnyRef>(val a: A, val b: B, val c: Cell<B>) : Job { override fun run() { val u: AnyRef = a; val w: AnyRef = b; c.v = b } }\n"
+                                "val cell = Cell<Item>(Item(1))\nval held: Job = Worker<String, Item>(\"x\", Item(1), cell)\npublic fun tag(): Int = 1\n";
+    const std::string ifaceV3 = "namespace demo\ninterface Job { fun run() }\nclass Item(val id: Int)\nclass Cell<T>(var v: T)\n"
+                                "class Worker<A: AnyRef, B: AnyRef>(val a: A, val b: B, val c: Cell<B>) : Job { override fun run() { val u: AnyRef = a; val w: AnyRef = b; c.v = a } }\n"
+                                "val cell = Cell<Item>(Item(1))\nval held: Job = Worker<Item, Item>(Item(7), Item(1), cell)\npublic fun tag(): Int = 1\n";
+    const std::string ifaceV3Unrelated = "namespace demo\ninterface Job { fun run() }\nclass Item(val id: Int)\nclass Cell<T>(var v: T)\n"
+                                         "class Worker<A: AnyRef, B: AnyRef>(val a: A, val b: B, val c: Cell<B>) : Job { override fun run() { val u: AnyRef = a; val w: AnyRef = b; c.v = a } }\n"
+                                         "val cell = Cell<Item>(Item(1))\nval held: Job = Worker<Item, Item>(Item(7), Item(1), cell)\npublic fun tag(): Int = 2\n";
+    const ModulePtr i1 = load(ifaceV1);
+    const ModulePtr i3 = load(ifaceV3);
+    const ModulePtr i3u = load(ifaceV3Unrelated);
+    YK_ASSERT_TRUE(!hasUnprovenFlag(*i1, ".run"));
+    YK_ASSERT_TRUE(hasUnprovenFlag(*i3, ".run"));
+    YK_ASSERT_CONTAINS(checkPlan(i1, i3), "unproven shared generic body update");
+    YK_ASSERT_EQ(checkPlan(i3, i3u), "compatible");
 }

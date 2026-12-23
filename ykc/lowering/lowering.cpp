@@ -6114,6 +6114,7 @@ LirModule Lowering::lower(const HirModule& hir) {
             std::unordered_map<uint32_t, uint32_t> loops;
             // 非空时表示正在归一化绑定引用接收者表达式，自由局部引用按出现次序记为独立槽，具体身份由 captureIdentities 提供
             bool maskFreeRefs = false;
+            bool skipNestedBodies = false;
             std::unordered_set<uint32_t> boundLocals;
             std::unordered_map<uint32_t, uint32_t> freeLocals;
             uint32_t mapLocal(uint32_t id) {
@@ -6307,7 +6308,9 @@ LirModule Lowering::lower(const HirModule& hir) {
                     h = migFnvStr(cf.logicalClosureTypeSigKey, h);
                 }
                 h = migFnvStr(formatCaptureIds(cf.captureIdentities, true, true), h);
-                h = self(self, cf.body.get(), h, alpha);
+                if (!alpha.skipNestedBodies) {
+                    h = self(self, cf.body.get(), h, alpha);
+                }
             }
             auto hashLV = [&](const HirLValue& lv, uint64_t lh) -> uint64_t {
                 lh = migFnvU64(static_cast<uint64_t>(lv.rootKind), lh);
@@ -6461,7 +6464,9 @@ LirModule Lowering::lower(const HirModule& hir) {
                     h = migFnvStr(st->localFunc->name, h);
                     h = migFnvU64(alpha.mapLocalFunc(st->localFunc->id), h);
                     h = migFnvStr(formatCaptureIds(st->localFunc->captureIdentities, true, true), h);
-                    h = self(self, st->localFunc->body.get(), h, alpha);
+                    if (!alpha.skipNestedBodies) {
+                        h = self(self, st->localFunc->body.get(), h, alpha);
+                    }
                     continue;
                 }
                 h = self(self, st->value.get(), h, alpha);
@@ -6477,6 +6482,13 @@ LirModule Lowering::lower(const HirModule& hir) {
         };
         auto finishBodyHash = [&](const HirExpr* expr) -> uint64_t {
             BodyAlphaCtx alpha;
+            uint64_t h = hashNormalizedExprImpl(hashNormalizedExprImpl, expr, 14695981039346656037ULL, alpha);
+            return (h == 0ULL) ? 1ULL : h;
+        };
+        // 仅对当前执行体自身（不含嵌套闭包与局部函数体，各自拥有独立条目与标志）求哈希，用于判断普通/成员函数自身是否被改写
+        auto finishOwnBodyHash = [&](const HirExpr* expr) -> uint64_t {
+            BodyAlphaCtx alpha;
+            alpha.skipNestedBodies = true;
             uint64_t h = hashNormalizedExprImpl(hashNormalizedExprImpl, expr, 14695981039346656037ULL, alpha);
             return (h == 0ULL) ? 1ULL : h;
         };
@@ -6567,13 +6579,14 @@ LirModule Lowering::lower(const HirModule& hir) {
                         }
                         auto [mpk, mfk] = buildHirFuncKeys(mhf);
                         uint64_t mBodyH = finishBodyHash(mhf.body.get());
+                        uint64_t mOwnBodyH = finishOwnBodyHash(mhf.body.get());
                         uint32_t mlirId = m_hirFuncToLirId[mfi];
                         if (mlirId < mod.functions.size()) {
                             mod.functions[mlirId].migClosureKind = 0u;
                             mod.functions[mlirId].migPrimaryKey = mpk;
                             mod.functions[mlirId].migFallbackKey = mfk;
                             mod.functions[mlirId].migOwnerType = canon;
-                            mod.functions[mlirId].migSelfBodyHash = mBodyH;
+                            mod.functions[mlirId].migSelfBodyHash = mOwnBodyH;
                             mod.functions[mlirId].migOuterBodyHash = tm.migSelfBodyHash;
                         }
                         if (mhf.body != nullptr && !mhf.isImported && !mhf.isNative && !mhf.isExternal) {
@@ -6859,13 +6872,14 @@ LirModule Lowering::lower(const HirModule& hir) {
             }
             auto [pk, fk] = buildHirFuncKeys(hf);
             uint64_t fBodyH = finishBodyHash(hf.body.get());
+            uint64_t fOwnBodyH = finishOwnBodyHash(hf.body.get());
             uint32_t lirId = m_hirFuncToLirId[fi];
             if (lirId < mod.functions.size()) {
                 mod.functions[lirId].migClosureKind = 0u;
                 mod.functions[lirId].migPrimaryKey = pk;
                 mod.functions[lirId].migFallbackKey = fk;
                 mod.functions[lirId].migOwnerType = mod.types.isValid(hf.ownerStructType) ? mod.types.canonicalOf(hf.ownerStructType) : INVALID_TYPE_ID;
-                mod.functions[lirId].migSelfBodyHash = fBodyH;
+                mod.functions[lirId].migSelfBodyHash = fOwnBodyH;
             }
             if (hf.body != nullptr && !hf.isImported && !hf.isNative && !hf.isExternal) {
                 MigScopeCtx fscope{pk, fk, fBodyH};
@@ -7312,6 +7326,9 @@ LirModule Lowering::lower(const HirModule& hir) {
                 }
                 if (hasUnprovenKey(hfn->logicalReturnKey) || hasUnprovenKey(hfn->logicalClosureTypeSigKey) || hasUnprovenCapture(hfn->captureIdentities)) {
                     fn.migUnproven = true;
+                }
+                if (hfn->hasUnprovenBodyRelation) {
+                    fn.migUnprovenBody = true;
                 }
             }
 

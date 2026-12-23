@@ -2359,7 +2359,7 @@ TypeId TypeChecker::instantiateGenericType(const std::string& baseName, const st
             scope.bindings[decl.typeParams[i].name] = canonArgs[i];
         }
         m_typeParamStack.push_back(scope);
-        SymTypeParamScope canonSymScope = makeTypeSymParamScope(decl, tmpl.sourceFile, true);
+        SymTypeParamScope canonSymScope = makeTypeSymParamScope(decl, tmpl.sourceFile, true, canonTid);
         m_symTypeParamStack.push_back(canonSymScope);
         m_symTypeActive = !canonSymScope.bindings.empty();
         // 若共享引用类型参数带有接口约束（如 T : Comparable<T> 或 where 多接口约束），在规范类型体内将 T 绑定到对应接口/交集接口，使其字段、运算符与方法天然支持接口分派
@@ -2714,7 +2714,7 @@ void TypeChecker::drainPendingGenericInstantiations(HirModule& mod) {
             auto sit = m_structs.find(item.typeId);
             if (sit != m_structs.end()) {
                 auto& meta = sit->second;
-                const SymEnvironment symEnv = enterOwnerSymEnvironment(meta.astDecl, meta.sourceFile);
+                const SymEnvironment symEnv = enterOwnerSymEnvironment(meta.astDecl, meta.sourceFile, meta.typeId);
                 std::string savedFile = m_currentFile;
                 m_currentFile = meta.sourceFile;
                 auto savedCollect = m_collectTemplate;
@@ -3863,6 +3863,10 @@ std::unique_ptr<HirExpr> TypeChecker::tryResolveGenericExtCall(const AstExpr& ex
     site.lambdaSyms = std::move(lambdaSyms[chosenTi]);
     site.paramSyms = sigCopy.paramSymTypes;
     prepareCallSite(site, argViews, preArgs);
+    const CallArgSyms extArgSyms = callArgSymsOf(site);
+    if (!extArgSyms.params.empty()) {
+        checkExprSymRelation(*recv, extArgSyms.params[0], logicalParams[0]);
+    }
     if (sigCopy.isMutating) {
         auto out = std::make_unique<HirExpr>();
         out->kind = HirExpr::Kind::MethodCall;
@@ -3876,7 +3880,7 @@ std::unique_ptr<HirExpr> TypeChecker::tryResolveGenericExtCall(const AstExpr& ex
         }
         out->object = std::move(recv);
         out->type = sigCopy.returnType;
-        out->callArgs = checkAndOrderCallArgs(argViews, logicalParams, sigCopy.paramNames, sigCopy.paramDefaults, 1u, nullptr, &sigCopy, callArgSymsOf(site));
+        out->callArgs = checkAndOrderCallArgs(argViews, logicalParams, sigCopy.paramNames, sigCopy.paramDefaults, 1u, nullptr, &sigCopy, extArgSyms);
         out->symType = resolveCallReturnSymType(site, *out, sigCopy.returnSymType, hasRival);
         if (usedSharing && m_types.isValid(logicalRet) && logicalRet != out->type) {
             SymTypeId savedSym = out->symType;
@@ -3886,7 +3890,7 @@ std::unique_ptr<HirExpr> TypeChecker::tryResolveGenericExtCall(const AstExpr& ex
         }
         return out;
     }
-    auto ordered = checkAndOrderCallArgs(argViews, logicalParams, sigCopy.paramNames, sigCopy.paramDefaults, 1u, nullptr, &sigCopy, callArgSymsOf(site));
+    auto ordered = checkAndOrderCallArgs(argViews, logicalParams, sigCopy.paramNames, sigCopy.paramDefaults, 1u, nullptr, &sigCopy, extArgSyms);
     auto out = std::make_unique<HirExpr>();
     out->kind = HirExpr::Kind::Call;
     out->loc = expr.loc;

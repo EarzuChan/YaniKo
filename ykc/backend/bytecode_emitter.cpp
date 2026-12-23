@@ -1569,6 +1569,9 @@ std::vector<uint8_t> emitBytecode(const LirModule& mod, DiagnosticEngine& diag) 
         if (fn.migUnproven) {
             fflags |= YK_YKB_FFLAG_UNPROVEN_CONTRACT;
         }
+        if (fn.migUnprovenBody) {
+            fflags |= YK_YKB_FFLAG_UNPROVEN_BODY;
+        }
         writeU8(out, fflags);
         writeString(out, fn.migPrimaryKey);
         writeString(out, fn.migFallbackKey);

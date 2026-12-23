@@ -1,0 +1,10 @@
+namespace zz
+class Item(val id: Int)
+class Cell<T>(var v:T)
+fun <A:AnyRef,B:AnyRef> make(a:A,b:B,c:Cell<B>):()->Int {
+    return { val u:AnyRef=a; val w:AnyRef=b; c.v=b; 0 }
+}
+val cell=Cell<Item>(Item(1))
+val held=make<String,Item>("x",Item(1),cell)
+fun read():Item=cell.v
+public fun probe():Int { held(); val o:AnyRef=read(); return if(o is String) 99 else if(o is Item) 2 else 0 }

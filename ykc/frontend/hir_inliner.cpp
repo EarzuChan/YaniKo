@@ -54,6 +54,7 @@ protected:
         uint32_t targetInlineBlockId = INVALID_LIR_ID;
         bool isInliningLambda = false;
         bool keepThisAsHostThis = false;
+        bool* hostUnprovenBody = nullptr;
         const std::vector<std::unique_ptr<HirExpr>>* lambdaCaptureExprs = nullptr;
         // 非空表示所克隆的内容出自被内联函数的声明环境；调用方传入的 Lambda 与实参已属于调用方，不得再次改写
         const HirInlineOrigin* keyOrigin = nullptr;
@@ -186,6 +187,7 @@ protected:
         out->isTestEntry = src.isTestEntry;
         out->isExported = src.isExported;
         out->isImported = src.isImported;
+        out->hasUnprovenBodyRelation = src.hasUnprovenBodyRelation;
         out->ownerNamespace = src.ownerNamespace;
         out->exportSymbolKey = src.exportSymbolKey;
         out->importModule = src.importModule;
@@ -349,7 +351,11 @@ protected:
         RemapCtx lamCtx{outerCtx.nextLocalId, outerCtx.nextLoopId, outerCtx.nextInlineBlockId};
         lamCtx.targetInlineBlockId = blkId;
         lamCtx.isInliningLambda = true;
+        lamCtx.hostUnprovenBody = outerCtx.hostUnprovenBody;
         lamCtx.lambdaCaptureExprs = &closureCreate.closureCaptureExprs;
+        if (lamFn.hasUnprovenBodyRelation && outerCtx.hostUnprovenBody != nullptr) {
+            *outerCtx.hostUnprovenBody = true;
+        }
 
         // 绑定 Lambda 实参（lamFn.params[0] 是 __env，用户参数从索引 1 开始）
         for (size_t ai = 0; ai < callArgs.size(); ++ai) {
@@ -596,7 +602,9 @@ public:
                 continue;
             }
             uint32_t nextLocal = std::max(fn.localCount, static_cast<uint32_t>(fn.params.size()));
+            m_activeHostFn = &fn;
             expandExprInPlace(fn.body, nextLocal, 0);
+            m_activeHostFn = nullptr;
             fn.localCount = nextLocal;
         }
         for (auto& g : m_mod.globals) {
@@ -604,6 +612,7 @@ public:
                 continue;
             }
             uint32_t nextLocal = 0;
+            m_activeHostFn = nullptr;
             expandExprInPlace(g.initExpr, nextLocal, 0);
         }
     }
@@ -773,8 +782,13 @@ private:
 
         RemapCtx ctx{hostNextLocal, m_nextLoopId, m_nextInlineBlockId};
         ctx.targetInlineBlockId = blkId;
+        ctx.hostUnprovenBody = (m_activeHostFn != nullptr) ? &m_activeHostFn->hasUnprovenBodyRelation : nullptr;
         static const HirInlineOrigin NO_ORIGIN;
         ctx.keyOrigin = callExpr.inlineOrigin ? callExpr.inlineOrigin.get() : &NO_ORIGIN;
+        // 被调 inline 函数体内含未证类型关系且本次展开处于开放/未证类型实参环境下时，将该风险传播给当前宿主执行体
+        if (callee.hasUnprovenBodyRelation && m_activeHostFn != nullptr && inlineOriginHasOpenTypeArg(callExpr.inlineOrigin.get())) {
+            m_activeHostFn->hasUnprovenBodyRelation = true;
+        }
 
         // 1. 绑定接收者（含 mutating inline 值类型原地别名或单次求值 + defer 写回）
         if (callExpr.isMutatingCall && !callee.params.empty()) {
@@ -968,10 +982,31 @@ private:
                     expandExprInPlace(child, next, depth);
                 else if constexpr (std::is_same_v<T, std::unique_ptr<HirStmt>>)
                     expandChildren(*child, next, depth);
-                else
+                else {
+                    HirFunction* savedHost = m_activeHostFn;
+                    m_activeHostFn = child.get();
                     expandExprInPlace(child->body, child->localCount, depth);
+                    m_activeHostFn = savedHost;
+                }
             }
         });
+    }
+    static bool inlineOriginHasOpenTypeArg(const HirInlineOrigin* origin) {
+        if (origin == nullptr) {
+            return true;
+        }
+        auto hasOpen = [](const std::string& key) { return key.find("#tp:") != std::string::npos || key.find("#unknown") != std::string::npos || key.find("#inst-dep") != std::string::npos || key.find("#invalid") != std::string::npos; };
+        for (const auto& arg : origin->ownerArgs) {
+            if (hasOpen(arg.raw)) {
+                return true;
+            }
+        }
+        for (const auto& arg : origin->funcArgs) {
+            if (hasOpen(arg.raw)) {
+                return true;
+            }
+        }
+        return false;
     }
     void expandExprInPlace(std::unique_ptr<HirExpr>& expr, uint32_t& hostNextLocal, int depth) {
         if (!expr || m_diag.hasErrors())
@@ -990,6 +1025,7 @@ private:
 
     HirModule& m_mod;
     DiagnosticEngine& m_diag;
+    HirFunction* m_activeHostFn = nullptr;
 };
 
 } // namespace

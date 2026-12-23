@@ -16,7 +16,7 @@ extern "C" {
 #define YK_YKB_MAGIC_3 0x21u
 
 #define YK_YKB_FORMAT_MAJOR YK_BYTECODE_MAJOR_VERSION
-/* 9.0：逻辑契约中的形参按所属声明替换，不再写入脱离原声明的形参键（Z01）；8.0 的此类键与合法键逐字相同且不带未证标志，故 8.0 及更早产物整体拒绝 */
+/* 10.0：新增 YK_YKB_FFLAG_UNPROVEN_BODY，标记共享泛型函数体内部存在未从声明级约束证明的类型关系；9.0 缺失该标志会被误信，故 9.0 及更早产物整体拒绝 */
 #define YK_YKB_FORMAT_MINOR 0u
 
 /* 对象守卫种类：成员核验构造与来源状态，字段只核验构造状态 */
@@ -54,6 +54,7 @@ typedef enum YkYkbFuncMigKind {
 #define YK_YKB_FFLAG_IS_PRELUDE (1u << 1)
 #define YK_YKB_FFLAG_AMBIG_CAPTURE (1u << 2)
 #define YK_YKB_FFLAG_UNPROVEN_CONTRACT (1u << 3)
+#define YK_YKB_FFLAG_UNPROVEN_BODY (1u << 4)
 
 typedef enum YkVmExtParamMode {
     YK_EXT_PARAM_VALUE = 0,

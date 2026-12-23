@@ -2447,7 +2447,7 @@ YkVmModule* ykvm_load_module(const uint8_t* data, size_t size, char* err_buf, si
     for (uint32_t fi = 0u; fi < mod->func_count; ++fi) {
         YkVmFunction* fn = &mod->funcs[fi];
         uint8_t kind_byte = 0u;
-        if (!read_u8(&r, &kind_byte) || !read_u8(&r, &fn->mig_flags) || (fn->mig_flags & 0xF0u) != 0u || !read_str(&r, &fn->mig_primary_key, NULL) || !read_str(&r, &fn->mig_fallback_key, NULL) || !read_u64(&r, &fn->mig_call_sig_hash) ||
+        if (!read_u8(&r, &kind_byte) || !read_u8(&r, &fn->mig_flags) || (fn->mig_flags & 0xE0u) != 0u || !read_str(&r, &fn->mig_primary_key, NULL) || !read_str(&r, &fn->mig_fallback_key, NULL) || !read_u64(&r, &fn->mig_call_sig_hash) ||
             !read_u64(&r, &fn->mig_vslot_sig_hash) || !read_u32(&r, &fn->mig_closure_env_type_idx) || !read_u64(&r, &fn->mig_closure_env_layout_hash) || !read_u32(&r, &fn->mig_owner_type_idx) || !read_u64(&r, &fn->mig_self_body_hash) ||
             !read_u64(&r, &fn->mig_outer_body_hash)) {
             snprintf(err_buf, err_cap, "invalid bytecode: malformed function migration metadata");

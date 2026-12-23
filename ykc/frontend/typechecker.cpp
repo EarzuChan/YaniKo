@@ -7415,7 +7415,7 @@ void TypeChecker::checkInterfaceDefaults(HirModule& mod) {
             continue;
         }
         const std::string& file = im.sourceFile;
-        const SymEnvironment symEnv = enterOwnerSymEnvironment(im.astDecl, file);
+        const SymEnvironment symEnv = enterOwnerSymEnvironment(im.astDecl, file, iid);
         const bool savedInGen = m_inGenericInstantiation;
         m_typeParamStack.push_back(interfaceTypeScope(iid));
         m_inGenericInstantiation = savedInGen || !m_typeParamStack.back().bindings.empty();
@@ -7472,6 +7472,8 @@ void TypeChecker::checkInterfaceDefaults(HirModule& mod) {
                 auto bodyHir = checkExpr(*m.body, m_state.currentReturnType, false, m_state.currentReturnSym);
                 if (m_types.isValid(m_state.currentReturnType) && m_types.isValid(bodyHir->type) && !m_types.isSubtype(bodyHir->type, m_state.currentReturnType) && bodyHir->type != m_types.nothingType()) {
                     diagError(file, m.body->loc, "return type mismatch in interface default method '" + m.name + "'");
+                } else if (m_types.isValid(m_state.currentReturnType) && m_state.currentReturnType != m_types.unitType()) {
+                    checkExprSymRelation(*bodyHir, m_state.currentReturnSym, m_state.currentReturnType);
                 }
                 bodyHir = coerceExprToType(std::move(bodyHir), m_state.currentReturnType, m.body->loc, nullptr);
                 mod.functions[funcId].body = std::move(bodyHir);
@@ -7483,6 +7485,7 @@ void TypeChecker::checkInterfaceDefaults(HirModule& mod) {
                 mod.functions[funcId].body = std::move(bodyHir);
             }
             mod.functions[funcId].localCount = m_state.nextLocalId;
+            mod.functions[funcId].hasUnprovenBodyRelation = m_state.currentBodyUnproven;
             m_state.enclosingThisStack.pop_back();
             popScope();
             m_currentFile = savedFile;
@@ -7530,6 +7533,8 @@ void TypeChecker::checkInterfaceDefaults(HirModule& mod) {
                         auto bodyHir = checkExpr(*bf.getter.body, pm.type, false, pm.symType);
                         if (m_types.isValid(pm.type) && m_types.isValid(bodyHir->type) && !m_types.isSubtype(bodyHir->type, pm.type) && bodyHir->type != m_types.nothingType()) {
                             diagError(file, bf.getter.body->loc, "getter return type mismatch in interface property '" + pm.name + "'");
+                        } else if (m_types.isValid(pm.type)) {
+                            checkExprSymRelation(*bodyHir, pm.symType, pm.type);
                         }
                         mod.functions[gFuncId].body = coerceExprToType(std::move(bodyHir), pm.type, bf.getter.body->loc, nullptr);
                     } else {
@@ -7540,6 +7545,7 @@ void TypeChecker::checkInterfaceDefaults(HirModule& mod) {
                         mod.functions[gFuncId].body = std::move(bodyHir);
                     }
                     mod.functions[gFuncId].localCount = m_state.nextLocalId;
+                    mod.functions[gFuncId].hasUnprovenBodyRelation = m_state.currentBodyUnproven;
                     m_state.enclosingThisStack.pop_back();
                     popScope();
                     m_currentFile = savedFile;
@@ -7591,6 +7597,7 @@ void TypeChecker::checkInterfaceDefaults(HirModule& mod) {
                         mod.functions[sFuncId].body = std::move(bodyHir);
                     }
                     mod.functions[sFuncId].localCount = m_state.nextLocalId;
+                    mod.functions[sFuncId].hasUnprovenBodyRelation = m_state.currentBodyUnproven;
                     m_state.enclosingThisStack.pop_back();
                     popScope();
                     m_currentFile = savedFile;
@@ -7671,6 +7678,8 @@ void TypeChecker::checkExtensionPropBodies(HirModule& mod) {
                 auto bodyHir = checkExpr(*acc.body, expected, false, m_state.currentReturnSym);
                 if (isGetter && m_types.isValid(ep.propType) && m_types.isValid(bodyHir->type) && !m_types.isSubtype(bodyHir->type, ep.propType) && bodyHir->type != m_types.nothingType()) {
                     diagError(file, acc.body->loc, "getter return type mismatch in extension property '" + ep.name + "'");
+                } else if (isGetter && m_types.isValid(ep.propType)) {
+                    checkExprSymRelation(*bodyHir, m_state.currentReturnSym, ep.propType);
                 }
                 mod.functions[funcId].body = isGetter ? coerceExprToType(std::move(bodyHir), ep.propType, acc.body->loc, nullptr) : std::move(bodyHir);
             } else {
@@ -7682,6 +7691,7 @@ void TypeChecker::checkExtensionPropBodies(HirModule& mod) {
             }
 
             mod.functions[funcId].localCount = m_state.nextLocalId;
+            mod.functions[funcId].hasUnprovenBodyRelation = m_state.currentBodyUnproven;
             m_state.enclosingThisStack.pop_back();
             if (isMember) {
                 m_state.enclosingThisStack.pop_back();
@@ -7727,7 +7737,7 @@ void TypeChecker::checkExtensionPropBodies(HirModule& mod) {
             continue;
         }
         bool isClass = (m_types.get(tid).kind == TypeKind::Class);
-        const SymEnvironment symEnv = enterOwnerSymEnvironment(meta.astDecl, meta.sourceFile);
+        const SymEnvironment symEnv = enterOwnerSymEnvironment(meta.astDecl, meta.sourceFile, tid);
         m_typeParamStack.push_back(GenericTypeArgScope{meta.typeParamBindings});
         for (const auto& [name, list] : meta.memberExtProps) {
             (void)name;
@@ -8736,6 +8746,8 @@ void TypeChecker::checkPropertyAccessors(StructMeta& meta, HirModule& mod) {
                     }
                 } else if (m_types.isValid(bodyHir->type) && !m_types.isSubtype(bodyHir->type, m_funcSigs[gFuncId].returnType) && bodyHir->type != m_types.nothingType()) {
                     diagError(file, bf.getter.body->loc, "getter return type mismatch: expected '" + m_types.nameOf(m_funcSigs[gFuncId].returnType) + "', got '" + m_types.nameOf(bodyHir->type) + "'");
+                } else {
+                    checkExprSymRelation(*bodyHir, m_state.currentReturnSym, m_funcSigs[gFuncId].returnType);
                 }
                 bodyHir = coerceExprToType(std::move(bodyHir), m_funcSigs[gFuncId].returnType, bf.getter.body->loc, nullptr);
                 mod.functions[gFuncId].returnType = m_funcSigs[gFuncId].returnType;
@@ -8754,6 +8766,7 @@ void TypeChecker::checkPropertyAccessors(StructMeta& meta, HirModule& mod) {
             patchCaptureDeclCounts(mod.functions[gFuncId].body.get(), m_state.allDeclCounts);
             patchLocalTypeCaptureDeclCounts(m_state.createdLocalTypes, m_state.allDeclCounts);
             mod.functions[gFuncId].localCount = m_state.nextLocalId;
+            mod.functions[gFuncId].hasUnprovenBodyRelation = m_state.currentBodyUnproven;
 
             m_state.enclosingThisStack.pop_back();
             popScope();
@@ -8854,6 +8867,7 @@ void TypeChecker::checkPropertyAccessors(StructMeta& meta, HirModule& mod) {
             patchCaptureDeclCounts(mod.functions[pm.setterFuncId].body.get(), m_state.allDeclCounts);
             patchLocalTypeCaptureDeclCounts(m_state.createdLocalTypes, m_state.allDeclCounts);
             mod.functions[pm.setterFuncId].localCount = m_state.nextLocalId;
+            mod.functions[pm.setterFuncId].hasUnprovenBodyRelation = m_state.currentBodyUnproven;
 
             m_state.enclosingThisStack.pop_back();
             popScope();
@@ -10065,9 +10079,11 @@ void TypeChecker::checkTypePrimaryCtor(StructMeta& meta, HirModule& mod) {
         for (const auto& cdi : meta.classDelegates) {
             assignState.def.insert(cdi.fieldIndex);
             assignState.maybe.insert(cdi.fieldIndex);
-            auto delVal = checkExpr(*cdi.expr, cdi.ifaceType, false);
+            auto delVal = checkExpr(*cdi.expr, cdi.ifaceType, false, cdi.ifaceSym);
             if (m_types.isValid(delVal->type) && !m_types.isSubtype(delVal->type, cdi.ifaceType) && delVal->type != m_types.nothingType()) {
                 diagError(file, cdi.loc, "delegate expression type '" + m_types.nameOf(delVal->type) + "' does not implement interface '" + m_types.nameOf(cdi.ifaceType) + "'");
+            } else {
+                checkExprSymRelation(*delVal, cdi.ifaceSym, cdi.ifaceType);
             }
             delVal = coerceExprToType(std::move(delVal), cdi.ifaceType, cdi.loc, nullptr);
             auto assign = std::make_unique<HirStmt>();
@@ -10124,9 +10140,12 @@ void TypeChecker::checkTypePrimaryCtor(StructMeta& meta, HirModule& mod) {
             assignState.def.insert(fidx);
             assignState.maybe.insert(fidx);
             TypeId fType = m_types.get(meta.typeId).fields[fidx].type;
-            auto initVal = checkExpr(*bf.initExpr, fType, false, m_symTypeActive && pit != meta.props.end() ? pit->second.symType : INVALID_SYM_TYPE_ID);
+            const SymTypeId fieldSym = m_symTypeActive && pit != meta.props.end() ? pit->second.symType : INVALID_SYM_TYPE_ID;
+            auto initVal = checkExpr(*bf.initExpr, fType, false, fieldSym);
             if (m_types.isValid(fType) && m_types.isValid(initVal->type) && !m_types.isSubtype(initVal->type, fType) && initVal->type != m_types.nothingType()) {
                 diagError(file, bf.initExpr->loc, "type mismatch in field '" + bf.name + "': expected '" + m_types.nameOf(fType) + "', got '" + m_types.nameOf(initVal->type) + "'");
+            } else if (m_types.isValid(fType)) {
+                checkExprSymRelation(*initVal, fieldSym, fType);
             }
             initVal = coerceExprToType(std::move(initVal), fType, bf.initExpr->loc, nullptr);
             auto assign = std::make_unique<HirStmt>();
@@ -10216,6 +10235,7 @@ void TypeChecker::checkTypePrimaryCtor(StructMeta& meta, HirModule& mod) {
     patchCaptureDeclCounts(mod.functions[funcId].body.get(), m_state.allDeclCounts);
     patchLocalTypeCaptureDeclCounts(m_state.createdLocalTypes, m_state.allDeclCounts);
     mod.functions[funcId].localCount = m_state.nextLocalId;
+    mod.functions[funcId].hasUnprovenBodyRelation = m_state.currentBodyUnproven;
 
     m_state.enclosingThisStack.pop_back();
     popScope();
@@ -10483,6 +10503,7 @@ void TypeChecker::checkTypeSecondaryCtor(StructMeta& meta, size_t secIdx, uint32
     patchCaptureDeclCounts(mod.functions[funcId].body.get(), m_state.allDeclCounts);
     patchLocalTypeCaptureDeclCounts(m_state.createdLocalTypes, m_state.allDeclCounts);
     mod.functions[funcId].localCount = m_state.nextLocalId;
+    mod.functions[funcId].hasUnprovenBodyRelation = m_state.currentBodyUnproven;
 
     m_state.enclosingThisStack.pop_back();
     popScope();
@@ -10561,9 +10582,11 @@ void TypeChecker::checkSingletonInit(StructMeta& meta, HirModule& mod) {
         for (const auto& cdi : meta.classDelegates) {
             assignState.def.insert(cdi.fieldIndex);
             assignState.maybe.insert(cdi.fieldIndex);
-            auto delVal = checkExpr(*cdi.expr, cdi.ifaceType, false);
+            auto delVal = checkExpr(*cdi.expr, cdi.ifaceType, false, cdi.ifaceSym);
             if (m_types.isValid(delVal->type) && !m_types.isSubtype(delVal->type, cdi.ifaceType) && delVal->type != m_types.nothingType()) {
                 diagError(file, cdi.loc, "delegate expression type '" + m_types.nameOf(delVal->type) + "' does not implement interface '" + m_types.nameOf(cdi.ifaceType) + "'");
+            } else {
+                checkExprSymRelation(*delVal, cdi.ifaceSym, cdi.ifaceType);
             }
             delVal = coerceExprToType(std::move(delVal), cdi.ifaceType, cdi.loc, nullptr);
             auto assign = std::make_unique<HirStmt>();
@@ -10619,9 +10642,12 @@ void TypeChecker::checkSingletonInit(StructMeta& meta, HirModule& mod) {
             assignState.def.insert(fidx);
             assignState.maybe.insert(fidx);
             TypeId fType = sInfo.fields[fidx].type;
-            auto initVal = checkExpr(*bf.initExpr, fType, false, m_symTypeActive && pit != meta.props.end() ? pit->second.symType : INVALID_SYM_TYPE_ID);
+            const SymTypeId fieldSym = m_symTypeActive && pit != meta.props.end() ? pit->second.symType : INVALID_SYM_TYPE_ID;
+            auto initVal = checkExpr(*bf.initExpr, fType, false, fieldSym);
             if (m_types.isValid(fType) && m_types.isValid(initVal->type) && !m_types.isSubtype(initVal->type, fType) && initVal->type != m_types.nothingType()) {
                 diagError(file, bf.initExpr->loc, "type mismatch in field '" + bf.name + "': expected '" + m_types.nameOf(fType) + "', got '" + m_types.nameOf(initVal->type) + "'");
+            } else if (m_types.isValid(fType)) {
+                checkExprSymRelation(*initVal, fieldSym, fType);
             }
             initVal = coerceExprToType(std::move(initVal), fType, bf.initExpr->loc, nullptr);
             auto assign = std::make_unique<HirStmt>();
@@ -10676,6 +10702,7 @@ void TypeChecker::checkSingletonInit(StructMeta& meta, HirModule& mod) {
     patchCaptureDeclCounts(mod.functions[funcId].body.get(), m_state.allDeclCounts);
     patchLocalTypeCaptureDeclCounts(m_state.createdLocalTypes, m_state.allDeclCounts);
     mod.functions[funcId].localCount = m_state.nextLocalId;
+    mod.functions[funcId].hasUnprovenBodyRelation = m_state.currentBodyUnproven;
 
     m_state.enclosingThisStack.pop_back();
     popScope();
@@ -10845,15 +10872,15 @@ void TypeChecker::checkFunction(uint32_t funcId, HirModule& mod) {
     if (m_types.isValid(ownerStructType)) {
         TypeId oc = m_types.canonicalOf(ownerStructType);
         if (auto oit = m_structs.find(oc); oit != m_structs.end() && oit->second.astDecl != nullptr && !oit->second.astDecl->typeParams.empty()) {
-            m_symTypeParamStack.push_back(makeTypeSymParamScope(*oit->second.astDecl, oit->second.sourceFile, true));
+            m_symTypeParamStack.push_back(makeTypeSymParamScope(*oit->second.astDecl, oit->second.sourceFile, true, oc));
             m_symTypeActive = true;
         } else if (auto iit = m_interfaces.find(oc); iit != m_interfaces.end() && iit->second.astDecl != nullptr && !iit->second.astDecl->typeParams.empty()) {
-            m_symTypeParamStack.push_back(makeTypeSymParamScope(*iit->second.astDecl, iit->second.sourceFile, true));
+            m_symTypeParamStack.push_back(makeTypeSymParamScope(*iit->second.astDecl, iit->second.sourceFile, true, oc));
             m_symTypeActive = true;
         }
     }
     if (!astFunc.typeParams.empty()) {
-        m_symTypeParamStack.push_back(makeFuncSymParamScope(astFunc, file));
+        m_symTypeParamStack.push_back(makeFuncSymParamScope(astFunc, file, &mod.functions[funcId]));
         m_symTypeActive = true;
     }
     if (m_symTypeActive && m_funcSigs[funcId].paramSymTypes.empty() && !m_funcSigs[funcId].paramTypes.empty()) {
@@ -11055,6 +11082,8 @@ void TypeChecker::checkFunction(uint32_t funcId, HirModule& mod) {
             TypeId curRet = m_funcSigs[funcId].returnType;
             if (!m_types.isSubtype(bodyHir->type, curRet) && bodyHir->type != m_types.nothingType()) {
                 diagError(file, astFunc.body->loc, "return type mismatch: expected '" + m_types.nameOf(curRet) + "', got '" + m_types.nameOf(bodyHir->type) + "'");
+            } else {
+                checkExprSymRelation(*bodyHir, m_funcSigs[funcId].returnSymType, curRet);
             }
             bodyHir = coerceExprToType(std::move(bodyHir), curRet, astFunc.body->loc, nullptr);
         }
@@ -11073,6 +11102,7 @@ void TypeChecker::checkFunction(uint32_t funcId, HirModule& mod) {
     }
 
     mod.functions[funcId].localCount = m_state.nextLocalId;
+    mod.functions[funcId].hasUnprovenBodyRelation = m_state.currentBodyUnproven;
     if (m_symTypeActive) {
         fillFuncLogicalKeysFromSym(mod.functions[funcId], m_funcSigs[funcId].paramSymTypes, m_funcSigs[funcId].returnSymType, false);
     }

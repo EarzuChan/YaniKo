@@ -1378,6 +1378,470 @@ void runZ01ReceiverOriginMatrix() {
     }
 }
 
+// 第十三轮 P0：共享泛型函数体更新须对仍可进入该共享体的旧实例安全（涵盖直接路径 v1->v3、三版 GC 路径 v1->v2->GC->v3、
+// 闭包与接口双入口、间接流向、嵌套/内联/局部入口、无关安全改体、实例换序与跨模块共享调用）
+void runR13SharedGenericBodySafetyMatrix() {
+    auto compileFailMsg = [](const std::string& mod, const std::string& src) -> std::string {
+        std::string filePath = mod + ".yk";
+        YkCompileOptions opts{};
+        opts.module_name = mod.c_str();
+        opts.file_path = filePath.c_str();
+        opts.source_utf8 = src.data();
+        opts.source_len = src.size();
+        opts.mode = YK_COMPILE_BYTECODE;
+        opts.arch = YK_ARCH_X64;
+        YkCompileResult* res = yk_compile(&opts);
+        B7_REQUIRE(res != nullptr);
+        std::string msg;
+        if (!yk_compile_succeeded(res)) {
+            for (size_t i = 0; i < yk_compile_diag_count(res); ++i) {
+                const YkDiagnostic* d = yk_compile_diag_at(res, i);
+                if (d != nullptr && d->message != nullptr) {
+                    if (!msg.empty()) {
+                        msg += "\n";
+                    }
+                    msg += d->message;
+                }
+            }
+        }
+        yk_compile_result_destroy(res);
+        return msg;
+    };
+
+    auto withTickDecl = [](const std::string& mod, const std::string& src, bool appendSentinelInit) -> std::string {
+        const std::string tickDecl = "@Native(\"" + mod + ".tick_init\")\nfun tickInit(): Int\n";
+        std::string out = src;
+        size_t nl = out.find('\n');
+        if (out.rfind("namespace ", 0) == 0 && nl != std::string::npos) {
+            out = out.substr(0, nl + 1) + "\n" + tickDecl + "\n" + out.substr(nl + 1);
+        } else {
+            out = tickDecl + "\n" + out;
+        }
+        if (appendSentinelInit) {
+            out += "\nval shouldNeverRun = tickInit()\n";
+        }
+        return out;
+    };
+
+    // 验证两版直接路径（v1->v3）与三版 GC 路径（v1->v2->GC->v3）在直接 VM 与 ykdev 下均拒绝、零初始化、旧值与代数不变，且拒绝后仍可继续安全更新
+    auto checkDirectAndThreeStep = [&](const std::string& label, const std::string& v1, const std::string& v2, const std::string& v3, const std::string& invalidSrc, const std::string& recoverV4) {
+        // 0. 冷装 v3 必须成功并读到 2；invalid 必须静态编译报错 expected Item, got String
+        {
+            YkSpace* sp = b7::newVmSpace();
+            B7_REQUIRE(b7::loadVm(sp, "zz", v3) == YK_OK);
+            B7_EXPECT(b7::callInt(sp, "zz", "probe") == 2, label + " cold v3 probe == 2");
+            B7_REQUIRE(yk_space_destroy(sp) == YK_OK);
+        }
+        if (!invalidSrc.empty()) {
+            const std::string err = compileFailMsg("zz", invalidSrc);
+            B7_EXPECT(err.find("Item") != std::string::npos && err.find("String") != std::string::npos, label + " invalid compile error mentions Item/String: " + err);
+        }
+
+        const std::string f1 = withTickDecl("zz", v1, false);
+        const std::string f2 = withTickDecl("zz", v2, false);
+        const std::string f3 = withTickDecl("zz", v3, true);
+        const std::string f4 = withTickDecl("zz", recoverV4, false);
+
+        // 1. 直接路径 v1 -> v3（VM 与 ykdev）
+        expectRejectParity(label + " direct v1->v3", "zz", v1, v3, recoverV4, "unproven", 2, 5);
+
+        // 2. 三版路径 v1 -> v2 -> GC -> v3（VM 与 ykdev）
+        std::string vmReason;
+        std::string devReason;
+        for (bool viaDev : {false, true}) {
+            YkSpace* sp = b7::newVmSpace();
+            bindTickInit(sp, "zz");
+            if (!viaDev) {
+                B7_REQUIRE(b7::loadVm(sp, "zz", f1) == YK_OK);
+                B7_EXPECT(b7::callInt(sp, "zz", "probe") == 2, label + " three vm v1 == 2");
+                B7_EXPECT(b7::hotReplace(sp, "zz", f2) == YK_OK, label + " three vm v1->v2 allowed: " + b7::lastError(sp));
+                B7_EXPECT(b7::callInt(sp, "zz", "probe") == 2, label + " three vm v2 == 2");
+                B7_REQUIRE(yk_gc_collect(sp) == YK_OK);
+                g_initHits = 0;
+                YkStatus st = b7::hotReplace(sp, "zz", f3);
+                vmReason = b7::lastError(sp);
+                B7_EXPECT(st == YK_ERR_BAD_MODULE, label + " three vm v2->v3 rejected: " + vmReason);
+                B7_EXPECT(g_initHits == 0, label + " three vm v3 candidate init never ran");
+                B7_EXPECT(vmReason.find("unproven") != std::string::npos, label + " three vm reason contains unproven: " + vmReason);
+                B7_EXPECT(b7::callInt(sp, "zz", "probe") == 2, label + " three vm old still 2");
+                B7_EXPECT(b7::hotReplace(sp, "zz", f4) == YK_OK, label + " three vm recovery ok: " + b7::lastError(sp));
+                B7_EXPECT(b7::callInt(sp, "zz", "probe") == 5, label + " three vm recovered == 5");
+            } else {
+                YkDevSessionOptions opts{};
+                opts.enable_file_watcher = 0;
+                YkDevSession* dev = yk_dev_session_create(sp, &opts);
+                B7_REQUIRE(dev != nullptr);
+                YkSourceFile sf1{"Main.yk", f1.data(), f1.size()};
+                YkDevModuleSpec spec{};
+                spec.module_name = "zz";
+                spec.memory_files = &sf1;
+                spec.memory_file_count = 1u;
+                B7_REQUIRE(yk_dev_add_bytecode_module(dev, &spec) == YK_OK);
+                B7_REQUIRE(yk_dev_load_modules(dev) == YK_OK);
+                B7_EXPECT(b7::callInt(sp, "zz", "probe") == 2, label + " three dev v1 == 2");
+                uint64_t g1 = yk_dev_generation(dev);
+
+                YkSourceFile sf2{"Main.yk", f2.data(), f2.size()};
+                B7_REQUIRE(yk_dev_set_module_sources(dev, "zz", &sf2, 1u) == YK_OK);
+                const YkDevEvent* ev = nullptr;
+                YkDevStatus st2 = yk_dev_wait_and_poll(dev, 60000u, &ev);
+                B7_EXPECT(st2 == YK_DEV_STATUS_APPLIED && yk_dev_generation(dev) == g1 + 1u, label + " three dev v1->v2 applied");
+                B7_EXPECT(b7::callInt(sp, "zz", "probe") == 2, label + " three dev v2 == 2");
+                uint64_t g2 = yk_dev_generation(dev);
+
+                B7_REQUIRE(yk_gc_collect(sp) == YK_OK);
+                g_initHits = 0;
+                YkSourceFile sf3{"Main.yk", f3.data(), f3.size()};
+                B7_REQUIRE(yk_dev_set_module_sources(dev, "zz", &sf3, 1u) == YK_OK);
+                YkDevStatus st3 = yk_dev_wait_and_poll(dev, 60000u, &ev);
+                devReason = (ev != nullptr && ev->message != nullptr) ? std::string(ev->message) : std::string();
+                B7_EXPECT(st3 == YK_DEV_STATUS_RESTART_REQUIRED, label + " three dev v2->v3 rejected: " + devReason);
+                B7_EXPECT(yk_dev_generation(dev) == g2, label + " three dev generation unchanged");
+                B7_EXPECT(g_initHits == 0, label + " three dev v3 candidate init never ran");
+                B7_EXPECT(devReason.find("unproven") != std::string::npos, label + " three dev reason contains unproven: " + devReason);
+                B7_EXPECT(b7::callInt(sp, "zz", "probe") == 2, label + " three dev old still 2");
+
+                YkSourceFile sf4{"Main.yk", f4.data(), f4.size()};
+                B7_REQUIRE(yk_dev_set_module_sources(dev, "zz", &sf4, 1u) == YK_OK);
+                YkDevStatus st4 = yk_dev_wait_and_poll(dev, 60000u, &ev);
+                B7_EXPECT(st4 == YK_DEV_STATUS_APPLIED && yk_dev_generation(dev) == g2 + 1u, label + " three dev recovery applied");
+                B7_EXPECT(b7::callInt(sp, "zz", "probe") == 5, label + " three dev recovered == 5");
+                yk_dev_session_destroy(dev);
+            }
+            B7_REQUIRE(yk_space_destroy(sp) == YK_OK);
+        }
+        B7_EXPECT(!devReason.empty() && vmReason.find(devReason) != std::string::npos, label + " three vm/dev reason parity");
+    };
+
+    // 1. 独立反例 A：closure 入口（无额外签名变化，完整对应 handoff/closure v1/v2/v3/invalid）
+    {
+        const std::string cV1 = "namespace zz\n"
+                                "class Item(val id: Int)\n"
+                                "class Cell<T>(var v:T)\n"
+                                "fun <A:AnyRef,B:AnyRef> make(a:A,b:B,c:Cell<B>):()->Int {\n"
+                                "    return { val u:AnyRef=a; val w:AnyRef=b; c.v=b; 0 }\n"
+                                "}\n"
+                                "val cell=Cell<Item>(Item(1))\n"
+                                "val held=make<String,Item>(\"x\",Item(1),cell)\n"
+                                "fun read():Item=cell.v\n"
+                                "public fun probe():Int { held(); val o:AnyRef=read(); return if(o is String) 99 else if(o is Item) 2 else 0 }\n";
+        const std::string cV2 = replaceAll(cV1, "make<String,Item>(\"x\",Item(1),cell)", "make<Item,Item>(Item(7),Item(1),cell)");
+        const std::string cV3 = replaceAll(cV2, "c.v=b;", "c.v=a;");
+        const std::string cInvalid = replaceAll(cV1, "c.v=b;", "c.v=a;");
+        const std::string cRec = replaceAll(replaceAll(cV2, "c.v=b; 0", "c.v=b; 5"), "if(o is Item) 2", "if(o is Item) 5");
+        checkDirectAndThreeStep("R13 closure", cV1, cV2, cV3, cInvalid, cRec);
+
+        // 精度对照：冷装 v2 后更新到 v3 同样保守拒绝
+        expectRejectParity("R13 closure cold v2->v3", "zz", cV2, cV3, cRec, "unproven", 2, 5);
+
+        // 正例：冷装 v3 后只改同模块无关函数（make 与闭包体未改），应放行
+        const std::string cUnrel1 = cV3 + "public fun tag(): Int = 10\n";
+        const std::string cUnrel2 = cV3 + "public fun tag(): Int = 20\n";
+        {
+            const std::string u1 = replaceAll(cUnrel1, "public fun probe():Int", "fun probeInner():Int") + "public fun probe(): Int = probeInner() + tag()\n";
+            const std::string u2 = replaceAll(cUnrel2, "public fun probe():Int", "fun probeInner():Int") + "public fun probe(): Int = probeInner() + tag()\n";
+            expectAllowParity("R13 closure cold v3 unrelated edit", u1, u2, 12, 22);
+        }
+
+        // 正例：普通共享泛型安全改体，确认旧闭包确实执行新逻辑
+        const std::string cSafeV1 = replaceAll(cV1, "held(); val o:AnyRef=read(); return if(o is String) 99 else if(o is Item) 2 else 0", "val r=held(); val o:AnyRef=read(); return if(o is String) 99 else if(o is Item) r else 0");
+        const std::string cSafeV2 = replaceAll(cSafeV1, "c.v=b; 0", "c.v=b; 7");
+        expectAllowParity("R13 closure safe body update runs new logic", cSafeV1, cSafeV2, 0, 7);
+    }
+
+    // 2. 独立反例 B：interface 入口（无 Lambda，完整对应 handoff/interface v1/v2/v3/invalid）
+    {
+        const std::string iV1 = "namespace zz\n"
+                                "class Item(val id: Int)\n"
+                                "interface Job { fun run():Int }\n"
+                                "class Cell<T>(var v:T)\n"
+                                "class Worker<A:AnyRef,B:AnyRef>(val a:A,val b:B,val c:Cell<B>):Job {\n"
+                                "    override fun run():Int { c.v=b; return 0 }\n"
+                                "}\n"
+                                "val cell=Cell<Item>(Item(1))\n"
+                                "val held:Job=Worker<String,Item>(\"x\",Item(1),cell)\n"
+                                "fun read():Item=cell.v\n"
+                                "public fun probe():Int { held.run(); val o:AnyRef=read(); return if(o is String) 99 else if(o is Item) 2 else 0 }\n";
+        const std::string iV2 = replaceAll(iV1, "Worker<String,Item>(\"x\",Item(1),cell)", "Worker<Item,Item>(Item(7),Item(1),cell)");
+        const std::string iV3 = replaceAll(iV2, "c.v=b;", "c.v=a;");
+        const std::string iInvalid = replaceAll(iV1, "c.v=b;", "c.v=a;");
+        const std::string iRec = replaceAll(replaceAll(iV2, "return 0", "return 5"), "if(o is Item) 2", "if(o is Item) 5");
+        checkDirectAndThreeStep("R13 interface", iV1, iV2, iV3, iInvalid, iRec);
+
+        // 正例：冷装 v3 后只改无关函数（Worker.run 未改），应放行
+        {
+            const std::string u1 = replaceAll(iV3, "public fun probe():Int", "fun probeInner():Int") + "public fun tag(): Int = 10\npublic fun probe(): Int = probeInner() + tag()\n";
+            const std::string u2 = replaceAll(iV3, "public fun probe():Int", "fun probeInner():Int") + "public fun tag(): Int = 20\npublic fun probe(): Int = probeInner() + tag()\n";
+            expectAllowParity("R13 interface cold v3 unrelated edit", u1, u2, 12, 22);
+        }
+
+        // 正例：普通共享泛型类安全改体，确认旧接口对象执行新逻辑
+        const std::string iSafeV1 = replaceAll(iV1, "held.run(); val o:AnyRef=read(); return if(o is String) 99 else if(o is Item) 2 else 0", "val r=held.run(); val o:AnyRef=read(); return if(o is String) 99 else if(o is Item) r else 0");
+        const std::string iSafeV2 = replaceAll(iSafeV1, "return 0", "return 9");
+        expectAllowParity("R13 interface safe body update runs new logic", iSafeV1, iSafeV2, 0, 9);
+    }
+
+    // 3. 代表性间接流向与结构边界（返回流向、泛型辅助调用、泛型接口调用、闭包传参、局部函数、inline 展开、相同/子接口上界、具体上界逆流、容器不变性、可空性、实例换序）
+    {
+        // 3a. 返回流向：fun <A: AnyRef, B: AnyRef> pick(a: A, b: B): B = b -> = a（经旧闭包间接调）
+        const std::string retV1 = "namespace zz\nclass Item(val id: Int)\nclass Cell<T>(var v: T)\n"
+                                  "fun <A: AnyRef, B: AnyRef> retB(a: A, b: B): B = b\n"
+                                  "fun <A: AnyRef, B: AnyRef> make(a: A, b: B, c: Cell<B>): () -> Int = { val u: AnyRef = a; val w: AnyRef = b; c.v = retB<A, B>(a, b); 2 }\n"
+                                  "val cell = Cell<Item>(Item(1))\nval held = make<String, Item>(\"x\", Item(1), cell)\n"
+                                  "fun read(): Item = cell.v\n"
+                                  "public fun probe(): Int { val r = held(); val o: AnyRef = read(); return if (o is String) 99 else if (o is Item) r else 0 }\n";
+        const std::string retV2 = replaceAll(retV1, "make<String, Item>(\"x\", Item(1), cell)", "make<Item, Item>(Item(7), Item(1), cell)");
+        const std::string retV3 = replaceAll(retV2, "fun <A: AnyRef, B: AnyRef> retB(a: A, b: B): B = b", "fun <A: AnyRef, B: AnyRef> retB(a: A, b: B): B = a");
+        const std::string retRec = replaceAll(retV2, "c.v = retB<A, B>(a, b); 2", "c.v = retB<A, B>(a, b); 5");
+        expectRejectParity("R13 return flow", "zz", retV1, retV3, retRec, "unproven", 2, 5);
+
+        // 3b. 泛型函数传参流向（隐式推断 put(c, a) 与显式 put<B>(c, a)）
+        const std::string argV1 = "namespace zz\nclass Item(val id: Int)\nclass Cell<T>(var v: T)\n"
+                                  "fun <T: AnyRef> put(c: Cell<T>, v: T) { c.v = v }\n"
+                                  "fun <A: AnyRef, B: AnyRef> make(a: A, b: B, c: Cell<B>): () -> Int = { val u: AnyRef = a; val w: AnyRef = b; put(c, b); 2 }\n"
+                                  "val cell = Cell<Item>(Item(1))\nval held = make<String, Item>(\"x\", Item(1), cell)\n"
+                                  "fun read(): Item = cell.v\n"
+                                  "public fun probe(): Int { val r = held(); val o: AnyRef = read(); return if (o is String) 99 else if (o is Item) r else 0 }\n";
+        const std::string argV2 = replaceAll(argV1, "make<String, Item>(\"x\", Item(1), cell)", "make<Item, Item>(Item(7), Item(1), cell)");
+        const std::string argV3Inf = replaceAll(argV2, "put(c, b);", "put(c, a);");
+        const std::string argV3Exp = replaceAll(argV2, "put(c, b);", "put<B>(c, a);");
+        const std::string argRec = replaceAll(argV2, "put(c, b); 2", "put(c, b); 5");
+        expectRejectParity("R13 generic call inferred arg flow", "zz", argV1, argV3Inf, argRec, "unproven", 2, 5);
+        expectRejectParity("R13 generic call explicit arg flow", "zz", argV1, argV3Exp, argRec, "unproven", 2, 5);
+
+        // 3c. 泛型接口调用流向：Sink<B>.put(a)
+        const std::string ifaceCallV1 = "namespace zz\nclass Item(val id: Int)\ninterface Sink<T> { fun put(x: T) }\n"
+                                        "class CellSink<T>(var v: T) : Sink<T> { override fun put(x: T) { v = x } }\n"
+                                        "fun <A: AnyRef, B: AnyRef> make(a: A, b: B, s: Sink<B>): () -> Int = { val u: AnyRef = a; val w: AnyRef = b; s.put(b); 2 }\n"
+                                        "val sink = CellSink<Item>(Item(1))\nval held = make<String, Item>(\"x\", Item(1), sink)\n"
+                                        "fun read(): Item = sink.v\n"
+                                        "public fun probe(): Int { val r = held(); val o: AnyRef = read(); return if (o is String) 99 else if (o is Item) r else 0 }\n";
+        const std::string ifaceCallV2 = replaceAll(ifaceCallV1, "make<String, Item>(\"x\", Item(1), sink)", "make<Item, Item>(Item(7), Item(1), sink)");
+        const std::string ifaceCallV3 = replaceAll(ifaceCallV2, "s.put(b);", "s.put(a);");
+        const std::string ifaceCallRec = replaceAll(ifaceCallV2, "s.put(b); 2", "s.put(b); 5");
+        expectRejectParity("R13 generic interface call arg flow", "zz", ifaceCallV1, ifaceCallV3, ifaceCallRec, "unproven", 2, 5);
+
+        // 3d. 局部函数、匿名对象方法与内联展开（inline fun pickY、run { c.v = a }、local fun、object : Job）
+        const std::string inlV1 = "namespace zz\ninterface Job { fun run(): Int }\nclass Item(val id: Int)\nclass Cell<T>(var v: T)\n"
+                                  "inline fun <X: AnyRef, Y: AnyRef> pickY(x: X, y: Y): Y = y\n"
+                                  "class Worker<A: AnyRef, B: AnyRef>(val a: A, val b: B, val c: Cell<B>) : Job { override fun run(): Int { val u: AnyRef = a; val w: AnyRef = b; c.v = pickY(a, b); return 2 } }\n"
+                                  "val cell = Cell<Item>(Item(1))\nval held: Job = Worker<String, Item>(\"x\", Item(1), cell)\n"
+                                  "fun read(): Item = cell.v\n"
+                                  "public fun probe(): Int { val r = held.run(); val o: AnyRef = read(); return if (o is String) 99 else if (o is Item) r else 0 }\n";
+        const std::string inlV2 = replaceAll(inlV1, "Worker<String, Item>(\"x\", Item(1), cell)", "Worker<Item, Item>(Item(7), Item(1), cell)");
+        const std::string inlV3 = replaceAll(inlV2, "pickY(x: X, y: Y): Y = y", "pickY(x: X, y: Y): Y = x");
+        const std::string inlRec = replaceAll(inlV2, "c.v = pickY(a, b); return 2", "c.v = pickY(a, b); return 5");
+        expectRejectParity("R13 inline helper body flow", "zz", inlV1, inlV3, inlRec, "unproven", 2, 5);
+
+        const std::string runV1 = "namespace zz\ninterface Job { fun exec(): Int }\nclass Item(val id: Int)\nclass Cell<T>(var v: T)\n"
+                                  "class Worker<A: AnyRef, B: AnyRef>(val a: A, val b: B, val c: Cell<B>) : Job { override fun exec(): Int { val u: AnyRef = a; val w: AnyRef = b; run { c.v = b }; return 2 } }\n"
+                                  "val cell = Cell<Item>(Item(1))\nval held: Job = Worker<String, Item>(\"x\", Item(1), cell)\n"
+                                  "fun read(): Item = cell.v\n"
+                                  "public fun probe(): Int { val r = held.exec(); val o: AnyRef = read(); return if (o is String) 99 else if (o is Item) r else 0 }\n";
+        const std::string runV2 = replaceAll(runV1, "Worker<String, Item>(\"x\", Item(1), cell)", "Worker<Item, Item>(Item(7), Item(1), cell)");
+        const std::string runV3 = replaceAll(runV2, "c.v = b", "c.v = a");
+        const std::string runRec = replaceAll(runV2, "run { c.v = b }; return 2", "run { c.v = b }; return 5");
+        expectRejectParity("R13 inlined lambda body flow", "zz", runV1, runV3, runRec, "unproven", 2, 5);
+
+        const std::string lfnV1 = "namespace zz\ninterface Job { fun run(): Int }\nclass Item(val id: Int)\nclass Cell<T>(var v: T)\n"
+                                  "class Worker<A: AnyRef, B: AnyRef>(val a: A, val b: B, val c: Cell<B>) : Job { override fun run(): Int { fun step() { val u: AnyRef = a; val w: AnyRef = b; c.v = b }; step(); return 2 } }\n"
+                                  "val cell = Cell<Item>(Item(1))\nval held: Job = Worker<String, Item>(\"x\", Item(1), cell)\n"
+                                  "fun read(): Item = cell.v\n"
+                                  "public fun probe(): Int { val r = held.run(); val o: AnyRef = read(); return if (o is String) 99 else if (o is Item) r else 0 }\n";
+        const std::string lfnV2 = replaceAll(lfnV1, "Worker<String, Item>(\"x\", Item(1), cell)", "Worker<Item, Item>(Item(7), Item(1), cell)");
+        const std::string lfnV3 = replaceAll(lfnV2, "c.v = b", "c.v = a");
+        const std::string lfnRec = replaceAll(lfnV2, "step(); return 2", "step(); return 5");
+        expectRejectParity("R13 local func body flow", "zz", lfnV1, lfnV3, lfnRec, "unproven", 2, 5);
+
+        const std::string anonV1 = "namespace zz\ninterface Job { fun run(): Int }\nclass Item(val id: Int)\nclass Cell<T>(var v: T)\n"
+                                   "fun <A: AnyRef, B: AnyRef> make(a: A, b: B, c: Cell<B>): Job = object : Job { override fun run(): Int { val u: AnyRef = a; val w: AnyRef = b; c.v = b; return 2 } }\n"
+                                   "val cell = Cell<Item>(Item(1))\nval held: Job = make<String, Item>(\"x\", Item(1), cell)\n"
+                                   "fun read(): Item = cell.v\n"
+                                   "public fun probe(): Int { val r = held.run(); val o: AnyRef = read(); return if (o is String) 99 else if (o is Item) r else 0 }\n";
+        const std::string anonV2 = replaceAll(anonV1, "make<String, Item>(\"x\", Item(1), cell)", "make<Item, Item>(Item(7), Item(1), cell)");
+        const std::string anonV3 = replaceAll(anonV2, "c.v = b;", "c.v = a;");
+        const std::string anonRec = replaceAll(anonV1, "public fun probe(): Int { val r = held.run();", "public fun probe(): Int { val r = held.run() + 3;");
+        expectRejectParity("R13 anon object method body flow", "zz", anonV1, anonV3, anonRec, "cannot match or deleted anonymous object", 2, 5);
+
+        // 3e. 相同/子接口上界：A : Sub, B : Base（合法上界流向 val x: Base = a 允许；c.v = a 拒绝）
+        const std::string bndV1 = "namespace zz\ninterface Base { fun tag(): Int }\ninterface Sub : Base\n"
+                                  "class ImplA : Sub { override fun tag(): Int = 1 }\n"
+                                  "class ImplB : Base { override fun tag(): Int = 2 }\n"
+                                  "class Cell<T>(var v: T)\n"
+                                  "fun <A: Sub, B: Base> make(a: A, b: B, c: Cell<B>): () -> Int = { val u: Base = a; val w: Base = b; c.v = b; u.tag() + w.tag() }\n"
+                                  "val cell = Cell<ImplB>(ImplB())\nval held = make<ImplA, ImplB>(ImplA(), ImplB(), cell)\n"
+                                  "fun read(): ImplB = cell.v\n"
+                                  "public fun probe(): Int { val r = held(); val o: AnyRef = read(); return if (o is ImplA) 99 else if (o is ImplB) r else 0 }\n";
+        const std::string bndPosV2 = replaceAll(bndV1, "u.tag() + w.tag()", "u.tag() + w.tag() + 1");
+        expectAllowParity("R13 legal upper bound flow A:Sub -> Base", bndV1, bndPosV2, 3, 4);
+
+        const std::string bndBadV3 = replaceAll(replaceAll(bndV1, "make<ImplA, ImplB>(ImplA(), ImplB(), cell)", "make<ImplA, ImplA>(ImplA(), ImplA(), Cell<ImplA>(ImplA()))"), "c.v = b;", "c.v = a;");
+        const std::string bndRec = replaceAll(bndV1, "u.tag() + w.tag()", "5");
+        expectRejectParity("R13 sub/base bound A->B rejected", "zz", bndV1, bndBadV3, bndRec, "cannot delete", 3, 5);
+
+        // 3f. 具体上界逆流（AnyRef -> A）与容器不变性（Cell<A> -> Cell<AnyRef>）
+        const std::string revV1 = "namespace zz\nclass Item(val id: Int)\nclass Cell<T>(var v: T)\n"
+                                  "fun <A: AnyRef> make(a: A, raw: AnyRef, c: Cell<A>): () -> Int = { val u: AnyRef = a; val w: AnyRef = raw; c.v = a; 2 }\n"
+                                  "val cell = Cell<Item>(Item(1))\nval held = make<Item>(Item(1), \"boom\", cell)\n"
+                                  "fun read(): Item = cell.v\n"
+                                  "public fun probe(): Int { val r = held(); val o: AnyRef = read(); return if (o is String) 99 else if (o is Item) r else 0 }\n";
+        const std::string revV3 = replaceAll(replaceAll(revV1, "make<Item>(Item(1), \"boom\", cell)", "make<AnyRef>(Item(1), \"boom\", Cell<AnyRef>(Item(1)))"), "c.v = a;", "c.v = raw;");
+        const std::string revRec = replaceAll(revV1, "c.v = a; 2", "c.v = a; 5");
+        expectRejectParity("R13 AnyRef -> A reverse flow", "zz", revV1, revV3, revRec, "unproven", 2, 5);
+
+        const std::string invV1 = "namespace zz\nclass Item(val id: Int)\nclass Cell<T>(var v: T)\n"
+                                  "fun poison(x: Cell<AnyRef>) { x.v = \"boom\" }\n"
+                                  "fun <A: AnyRef> make(a: A, c: Cell<A>): () -> Int = { val u: AnyRef = a; c.v = a; 2 }\n"
+                                  "val cell = Cell<Item>(Item(1))\nval held = make<Item>(Item(1), cell)\n"
+                                  "fun read(): Item = cell.v\n"
+                                  "public fun probe(): Int { val r = held(); val o: AnyRef = read(); return if (o is String) 99 else if (o is Item) r else 0 }\n";
+        const std::string invV3 = replaceAll(replaceAll(invV1, "make<Item>(Item(1), cell)", "make<AnyRef>(Item(1), Cell<AnyRef>(Item(1)))"), "c.v = a;", "poison(c);");
+        const std::string invRec = replaceAll(invV1, "c.v = a; 2", "c.v = a; 5");
+        expectRejectParity("R13 Cell<A> -> Cell<AnyRef> invariance", "zz", invV1, invV3, invRec, "unproven", 2, 5);
+
+        // 3g. 实例顺序不变性（<Item, Item> 与 <Other, Other> 互换实例化顺序，结论不变）
+        const std::string ordV1 = "namespace zz\nclass Item(val id: Int)\nclass Other(val id: Int)\nclass Cell<T>(var v: T)\n"
+                                  "fun <A: AnyRef, B: AnyRef> make(a: A, b: B, c: Cell<B>): () -> Int = { val u: AnyRef = a; val w: AnyRef = b; c.v = b; 2 }\n"
+                                  "val cell = Cell<Item>(Item(1))\nval held = make<String, Item>(\"x\", Item(1), cell)\n"
+                                  "fun read(): Item = cell.v\n"
+                                  "public fun probe(): Int { val r = held(); val o: AnyRef = read(); return if (o is String) 99 else if (o is Item) r else 0 }\n";
+        const std::string ordV3A = "namespace zz\nclass Item(val id: Int)\nclass Other(val id: Int)\nclass Cell<T>(var v: T)\n"
+                                   "fun <A: AnyRef, B: AnyRef> make(a: A, b: B, c: Cell<B>): () -> Int = { val u: AnyRef = a; val w: AnyRef = b; c.v = a; 2 }\n"
+                                   "val cell = Cell<Item>(Item(1))\nval held = make<Item, Item>(Item(7), Item(1), cell)\nval h2 = make<Other, Other>(Other(1), Other(2), Cell<Other>(Other(3)))\n"
+                                   "fun read(): Item = cell.v\n"
+                                   "public fun probe(): Int { val r = held(); val o: AnyRef = read(); return if (o is String) 99 else if (o is Item) r else 0 }\n";
+        const std::string ordV3B = "namespace zz\nclass Item(val id: Int)\nclass Other(val id: Int)\nclass Cell<T>(var v: T)\n"
+                                   "fun <A: AnyRef, B: AnyRef> make(a: A, b: B, c: Cell<B>): () -> Int = { val u: AnyRef = a; val w: AnyRef = b; c.v = a; 2 }\n"
+                                   "val cell = Cell<Item>(Item(1))\nval h2 = make<Other, Other>(Other(1), Other(2), Cell<Other>(Other(3)))\nval held = make<Item, Item>(Item(7), Item(1), cell)\n"
+                                   "fun read(): Item = cell.v\n"
+                                   "public fun probe(): Int { val r = held(); val o: AnyRef = read(); return if (o is String) 99 else if (o is Item) r else 0 }\n";
+        const std::string ordRec = replaceAll(ordV1, "c.v = b; 2", "c.v = b; 5");
+        expectRejectParity("R13 inst order A", "zz", ordV1, ordV3A, ordRec, "unproven", 2, 5);
+        expectRejectParity("R13 inst order B", "zz", ordV1, ordV3B, ordRec, "unproven", 2, 5);
+
+        // 3h. 闭包参数流向（fn: (B) -> Unit，传 a）与无约束形参可空性（null -> Cell<A>.v）
+        const std::string fnV1 = "namespace zz\nclass Item(val id: Int)\nclass Cell<T>(var v: T)\n"
+                                 "fun <A: AnyRef, B: AnyRef> make(a: A, b: B, fn: (B) -> Unit): () -> Int = { val u: AnyRef = a; val w: AnyRef = b; fn(b); 2 }\n"
+                                 "val cell = Cell<Item>(Item(1))\nval held = make<String, Item>(\"x\", Item(1), { it -> cell.v = it })\n"
+                                 "fun read(): Item = cell.v\n"
+                                 "public fun probe(): Int { val r = held(); val o: AnyRef = read(); return if (o is String) 99 else if (o is Item) r else 0 }\n";
+        const std::string fnV3 = replaceAll(replaceAll(fnV1, "make<String, Item>(\"x\", Item(1),", "make<Item, Item>(Item(7), Item(1),"), "fn(b);", "fn(a);");
+        const std::string fnRec = replaceAll(fnV1, "fn(b); 2", "fn(b); 5");
+        expectRejectParity("R13 closure call arg flow", "zz", fnV1, fnV3, fnRec, "unproven", 2, 5);
+
+        const std::string nullV1 = "namespace zz\nclass Item(val id: Int)\nclass Cell<T>(var v: T)\n"
+                                   "fun <A> make(a: A, c: Cell<A>): () -> Int = { val u = a; c.v = a; 2 }\n"
+                                   "val cell = Cell<Item>(Item(1))\nval held = make<Item>(Item(1), cell)\n"
+                                   "public fun probe(): Int { val r = held(); val o: AnyRef = cell.v; return if (o is Item) r else 0 }\n";
+        const std::string nullV3 = replaceAll(replaceAll(nullV1, "make<Item>(Item(1), cell)", "make<Item?>(Item(1), Cell<Item?>(Item(1)))"), "c.v = a;", "c.v = null;");
+        const std::string nullRec = replaceAll(nullV1, "c.v = a; 2", "c.v = a; 5");
+        expectRejectParity("R13 null into unconstrained erased T", "zz", nullV1, nullV3, nullRec, "cannot delete", 2, 5);
+
+        const std::string nnV1 = "namespace zz\nclass Item(val id: Int)\n"
+                                 "fun takeNonNull(x: AnyRef): Int = 2\n"
+                                 "fun <A> make(a: A): () -> Int = { val u = a; 2 }\n"
+                                 "val held = make<Item?>(null)\n"
+                                 "public fun probe(): Int = held()\n";
+        const std::string nnV3 = replaceAll(replaceAll(nnV1, "make<Item?>(null)", "make<Item>(Item(1))"), "val u = a; 2", "val u = a; takeNonNull(a)");
+        const std::string nnRec = replaceAll(nnV1, "val u = a; 2", "val u = a; 5");
+        expectRejectParity("R13 unconstrained T into non-null AnyRef", "zz", nnV1, nnV3, nnRec, "unproven", 2, 5);
+    }
+
+    // 4. 跨模块共享调用依赖（B8-2）：lib 导出共享泛型 make，app 经 v1 -> v2 -> GC -> v3 保留旧 String,Item 闭包，lib 改不安全体时直接 VM 与 ykdev 均拒绝，安全改体放行
+    {
+        const std::string libV1 = "namespace lib\n"
+                                  "public class Cell<T>(public var v: T)\n"
+                                  "public fun <A: AnyRef, B: AnyRef> make(a: A, b: B, c: Cell<B>): () -> Int = { val u: AnyRef = a; val w: AnyRef = b; c.v = b; 2 }\n";
+        const std::string libSafeV2 = replaceAll(libV1, "c.v = b; 2", "c.v = b; 5");
+        const std::string libBadV3 = "namespace lib\n"
+                                     "public class Cell<T>(public var v: T)\n"
+                                     "class LocalItem(val id: Int)\n"
+                                     "public fun <A: AnyRef, B: AnyRef> make(a: A, b: B, c: Cell<B>): () -> Int = { val u: AnyRef = a; val w: AnyRef = b; c.v = a; 2 }\n"
+                                     "val localProbe = make<LocalItem, LocalItem>(LocalItem(1), LocalItem(2), Cell<LocalItem>(LocalItem(3)))\n";
+        const std::string appV1 = "namespace app\nimport lib.*\n"
+                                  "class Item(val id: Int)\n"
+                                  "val cell = Cell<Item>(Item(1))\n"
+                                  "val held = make<String, Item>(\"x\", Item(1), cell)\n"
+                                  "fun read(): Item = cell.v\n"
+                                  "public fun probe(): Int { val r = held(); val o: AnyRef = read(); return if (o is String) 99 else if (o is Item) r else 0 }\n";
+        const std::string appV2 = replaceAll(appV1, "make<String, Item>(\"x\", Item(1), cell)", "make<Item, Item>(Item(7), Item(1), cell)");
+
+        // 4a. ykdev 路径：先允许 lib 安全改体（2 -> 5），再更新 app 到 <Item, Item> + GC，最后尝试把 lib 改为不安全体（必须拒绝，旧 held 仍得 5）
+        {
+            YkSpace* sp = b7::newVmSpace();
+            YkDevSessionOptions opts{};
+            opts.enable_file_watcher = 0;
+            YkDevSession* dev = yk_dev_session_create(sp, &opts);
+            B7_REQUIRE(dev != nullptr);
+
+            YkSourceFile libSf1{"Lib.yk", libV1.data(), libV1.size()};
+            YkDevModuleSpec libSpec{};
+            libSpec.module_name = "lib";
+            libSpec.memory_files = &libSf1;
+            libSpec.memory_file_count = 1u;
+            B7_REQUIRE(yk_dev_add_bytecode_module(dev, &libSpec) == YK_OK);
+
+            YkDevDepSpec dep{"lib", 0};
+            YkSourceFile appSf1{"App.yk", appV1.data(), appV1.size()};
+            YkDevModuleSpec appSpec{};
+            appSpec.module_name = "app";
+            appSpec.deps = &dep;
+            appSpec.dep_count = 1u;
+            appSpec.memory_files = &appSf1;
+            appSpec.memory_file_count = 1u;
+            B7_REQUIRE(yk_dev_add_bytecode_module(dev, &appSpec) == YK_OK);
+            B7_REQUIRE(yk_dev_load_modules(dev) == YK_OK);
+            B7_EXPECT(b7::callInt(sp, "app", "probe") == 2, "R13 xmod dev v1 == 2");
+
+            // 安全改体：lib 2 -> 5，app 不需重编，旧闭包执行新逻辑
+            YkSourceFile libSf2{"Lib.yk", libSafeV2.data(), libSafeV2.size()};
+            B7_REQUIRE(yk_dev_set_module_sources(dev, "lib", &libSf2, 1u) == YK_OK);
+            const YkDevEvent* ev = nullptr;
+            B7_EXPECT(yk_dev_wait_and_poll(dev, 60000u, &ev) == YK_DEV_STATUS_APPLIED, "R13 xmod dev safe lib update");
+            B7_EXPECT(b7::callInt(sp, "app", "probe") == 5, "R13 xmod dev safe lib update == 5");
+
+            // app 切到 <Item, Item> 并 GC
+            YkSourceFile appSf2{"App.yk", appV2.data(), appV2.size()};
+            B7_REQUIRE(yk_dev_set_module_sources(dev, "app", &appSf2, 1u) == YK_OK);
+            B7_EXPECT(yk_dev_wait_and_poll(dev, 60000u, &ev) == YK_DEV_STATUS_APPLIED, "R13 xmod dev app v2 applied");
+            B7_EXPECT(b7::callInt(sp, "app", "probe") == 5, "R13 xmod dev app v2 == 5");
+            B7_REQUIRE(yk_gc_collect(sp) == YK_OK);
+            uint64_t genBeforeBad = yk_dev_generation(dev);
+
+            // lib 改为不安全体（仅含 <LocalItem, LocalItem> 与 app v2 的 <Item, Item> 均碰巧合法）-> 必须拒绝
+            YkSourceFile libSf3{"Lib.yk", libBadV3.data(), libBadV3.size()};
+            B7_REQUIRE(yk_dev_set_module_sources(dev, "lib", &libSf3, 1u) == YK_OK);
+            YkDevStatus badSt = yk_dev_wait_and_poll(dev, 60000u, &ev);
+            std::string badMsg = (ev != nullptr && ev->message != nullptr) ? std::string(ev->message) : std::string();
+            B7_EXPECT(badSt == YK_DEV_STATUS_RESTART_REQUIRED, "R13 xmod dev bad lib rejected: " + badMsg);
+            B7_EXPECT(yk_dev_generation(dev) == genBeforeBad, "R13 xmod dev generation unchanged");
+            B7_EXPECT(b7::callInt(sp, "app", "probe") == 5, "R13 xmod dev old held intact == 5");
+
+            yk_dev_session_destroy(dev);
+            B7_REQUIRE(yk_space_destroy(sp) == YK_OK);
+        }
+
+        // 4b. 直接 VM 路径：同批把 libBadV3 与 appV2 一起热替换进旧 (libV1, appV1) 空间 -> 必须拒绝
+        {
+            YkSpace* sp = b7::newVmSpace();
+            auto libBc1 = b7::compileVm("lib", libV1);
+            auto appBc1 = b7::compileVmWithDep("app", appV1, "lib", libV1);
+            B7_REQUIRE(yk_space_load_module(sp, libBc1.data(), libBc1.size(), nullptr, 0u) == YK_OK);
+            B7_REQUIRE(yk_space_load_module(sp, appBc1.data(), appBc1.size(), nullptr, 0u) == YK_OK);
+            B7_EXPECT(b7::callInt(sp, "app", "probe") == 2, "R13 xmod vm v1 == 2");
+
+            auto libBc3 = b7::compileVm("lib", libBadV3);
+            auto appBc2 = b7::compileVmWithDep("app", appV2, "lib", libBadV3);
+            YkBytecodePatch patches[2] = {{libBc3.data(), libBc3.size()}, {appBc2.data(), appBc2.size()}};
+            YkStatus st = yk_space_hot_replace_modules(sp, patches, 2u);
+            B7_EXPECT(st == YK_ERR_BAD_MODULE, "R13 xmod vm bad batch rejected: " + b7::lastError(sp));
+            B7_EXPECT(b7::lastError(sp).find("unproven") != std::string::npos, "R13 xmod vm reason contains unproven: " + b7::lastError(sp));
+            B7_EXPECT(b7::callInt(sp, "app", "probe") == 2, "R13 xmod vm old held intact == 2");
+            B7_REQUIRE(yk_space_destroy(sp) == YK_OK);
+        }
+    }
+}
+
 } // namespace
 
 int runHotSwapBMatrixTests() {
@@ -1391,6 +1855,7 @@ int runHotSwapBMatrixTests() {
     runX02StructuralCaptureIdentityMatrix();
     runY01InferredCaptureOriginMatrix();
     runZ01ReceiverOriginMatrix();
+    runR13SharedGenericBodySafetyMatrix();
     int n = b7::failures() - before;
     std::cerr << "[hotswap-b] matrix failures: " << n << "\n";
     return n;

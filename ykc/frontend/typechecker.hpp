@@ -538,6 +538,9 @@ private:
         std::unordered_map<std::string, std::string> declFiles;
         std::unordered_map<std::string, std::vector<const AstTypeName*>> declBoundAsts;
         std::unordered_map<std::string, bool> isOwnerParam;
+        // 标记该形参在当前检查的物理实例中是否被擦除共享，以及未擦除特化时的固定具体类型
+        std::unordered_map<std::string, bool> isErasedParam;
+        std::unordered_map<std::string, TypeId> concreteBindings;
         bool hidesOuterParams = false; // 外层形参在此不可按名引用，但其绑定仍可能出现在具体类型中
     };
 
@@ -836,6 +839,8 @@ private:
         SymTypeId expectedSym = INVALID_SYM_TYPE_ID;
         // 函数体内出现过是否生效随实例变化的收窄，此后具体类型即使不含形参也可能只属于部分实例
         bool hasInstanceNarrowing = false;
+        // 当前函数/闭包/局部函数/构造器/访问器体内是否存在仅在具体实例下巧合成立、声明级无法证明的类型关系
+        bool currentBodyUnproven = false;
         TypeId currentStructType = INVALID_TYPE_ID;
         bool inClass = false;
         bool inStructMutating = false;
@@ -1288,11 +1293,22 @@ private:
     void fillFuncLogicalKeysFromSym(HirFunction& hf, const std::vector<SymTypeId>& paramSyms, SymTypeId retSym, bool skipEnv = false);
     void fillClosureLogicalKeysFromSym(HirFunction& hf, const std::vector<SymTypeId>& paramSyms, SymTypeId retSym, SymTypeId closureTypeSym);
     void fillCaptureIdentityLogicalKeys(HirCaptureIdentity& cid, const CaptureOrigin& origin);
-    SymTypeParamScope makeSymParamScope(const void* decl, const std::vector<AstTypeParam>& typeParams, const std::vector<AstWhereConstraint>& whereConstraints, const std::string& file, bool isOwner);
-    SymTypeParamScope makeTypeSymParamScope(const AstTypeDecl& decl, const std::string& file, bool isOwner);
-    SymTypeParamScope makeFuncSymParamScope(const AstFuncDecl& decl, const std::string& file);
+    SymTypeParamScope makeSymParamScope(const void* decl, const std::vector<AstTypeParam>& typeParams, const std::vector<AstWhereConstraint>& whereConstraints, const std::string& file, bool isOwner,
+                                        const std::vector<bool>* isErased = nullptr, const std::vector<TypeId>* concreteArgs = nullptr);
+    SymTypeParamScope makeTypeSymParamScope(const AstTypeDecl& decl, const std::string& file, bool isOwner, TypeId ownerCanon = INVALID_TYPE_ID);
+    SymTypeParamScope makeFuncSymParamScope(const AstFuncDecl& decl, const std::string& file, const HirFunction* hirFn = nullptr);
     // 泛型类型声明自成环境；非泛型声明（含局部类型）沿用当前环境
-    SymEnvironment enterOwnerSymEnvironment(const AstTypeDecl* decl, const std::string& file);
+    SymEnvironment enterOwnerSymEnvironment(const AstTypeDecl* decl, const std::string& file, TypeId ownerCanon = INVALID_TYPE_ID);
+    // 声明级共享泛型体类型关系判定：在存在擦除形参的环境中检测仅靠具体实例巧合通过的流转
+    bool hasErasedSymParamInScope() const;
+    void markCurrentBodyUnproven();
+    bool isSymProvablyNullable(SymTypeId sym) const;
+    SymTypeId unfoldNonErasedSymParam(SymTypeId sym);
+    bool symTypesEqual(SymTypeId a, SymTypeId b);
+    bool isSymSubtype(SymTypeId actual, SymTypeId expected);
+    bool isSymSubtypeImpl(SymTypeId actual, SymTypeId expected, std::unordered_set<SymTypeId>& visiting);
+    void checkSymAssignRelation(SymTypeId actualSym, SymTypeId expectedSym, TypeId actualType = INVALID_TYPE_ID, TypeId expectedType = INVALID_TYPE_ID);
+    void checkExprSymRelation(const HirExpr& expr, SymTypeId expectedSym, TypeId expectedType = INVALID_TYPE_ID);
     SymTypeId makeOwnerSelfSymType(TypeId canonTid, const AstTypeDecl& decl);
     void populateSymBindingsForView(StructMeta& vmeta, TypeId canonTid, TypeId viewTid, const AstTypeDecl& decl, const std::vector<TypeId>& rawArgs, const std::string& file);
     std::string computeFuncExportSymbolKey(const FuncSig& sig) const;

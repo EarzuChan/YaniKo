@@ -5572,7 +5572,7 @@ public fun <T> specIdentity(v: T): T = v
 
 public fun widgetHelper(x: AnyRef): String = "generic"
 
-public fun <T> filterMatch(candidate: AnyRef, sample: T): String {
+public fun <T: AnyRef> filterMatch(candidate: AnyRef, sample: T): String {
     if (candidate is T) {
         return "v1_hit:" + widgetHelper(sample)
     }

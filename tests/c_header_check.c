@@ -16,7 +16,7 @@
 #error "unexpected YK_RUNTIME_ABI_VERSION"
 #endif
 
-#if YK_BYTECODE_MAJOR_VERSION != 9u
+#if YK_BYTECODE_MAJOR_VERSION != 10u
 #error "unexpected YK_BYTECODE_MAJOR_VERSION"
 #endif
 

@@ -549,6 +549,8 @@ struct HirFunction {
     std::vector<std::string> logicalParamKeys;
     std::string logicalReturnKey;
     std::string logicalClosureTypeSigKey;
+    // 共享泛型执行体内部存在仅因当前具体实例成立、无法从声明级约束证明的类型关系
+    bool hasUnprovenBodyRelation = false;
     std::vector<HirAnnotation> annotations;
     std::unique_ptr<HirExpr> body;
     uint32_t localCount = 0;

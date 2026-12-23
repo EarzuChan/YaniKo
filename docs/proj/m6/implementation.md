@@ -937,3 +937,82 @@ flowchart LR
   - 泛型类型的共享视图上，成员经空检查后同样不作智能转换（`t: Hold<Item?>`，`if (t.value != null) t.value` 仍为 `Item?`）。
   - `run { Cell(r).also { q -> q.v = r } }` 可以编译，但装载器以 `field_set register out of range` 拒绝。
 - **Windows 待验收**：x64 Release 全量重建；`yk_tests`、M5 插件矩阵、`pure_aot_test` 与 `host_tests` 全部 14 组（常规与 `YK_GC_STRESS=1`）；VM 与 `ykdev` 的实际热替换及 AOT 文件 / 字节 / 混跑；ABI 27 `.ykn` 样本的冻结与拒绝用例；`host_tests_asan`；`tests/bench.ps1` 同机对照；ARM64 Release 交叉构建。未关闭 M6、未封存 `batch8`、未冻结 ABI、未启动 M6ex 或 M7。
+
+### 第十三轮整改：共享泛型函数体热替换安全、`.ykb 10.0` 与第十二轮 Windows 收尾
+
+以本地 Windows 主工作树 `19eb779`（Runtime ABI 28、`.ykb 9.0`）为基线，采用第十二轮方案一保守方向修复共享泛型函数体热替换 P0 漏洞，并补齐第十二轮全部 Windows 收尾验收。保持 `docs/LANG.md`、`docs/adr/` 与 `docs/proj/m6/reviews.md` 未改动，保留 `build/pr1-review/` 与全部既有冻结样本目录，停在未提交工作树等待独立复审。
+
+- **问题根因与证明丢失位置**：
+  - 复现路径（闭包入口与无 Lambda 的接口方法入口均存在）：v1 顶层 `held` 存放 `make<String, Item>` 返回的闭包或按 `Job` 接口持有的 `Worker<String, Item>` 实例，内部持有 `a: A`、`b: B`、`c: Cell<B>`，旧体执行 `c.v = b`；v2 将源码初始化改为 `<Item, Item>`；v3 再将共享执行体改为 `c.v = a`。v1→v3 直接替换或 v1→v2→强制 GC→v3 三步替换后，共享函数 `make$AnyRef_AnyRef`（及其嵌套闭包）与 `Worker$AnyRef_AnyRef.exec` 的物理类型、调用签名、字段/表示契约与捕获身份在相邻两版间完全一致，热替换被放行；存量 `held` 随后将 `String` 写入 `Cell<Item>`，声明返回 `Item` 的 `read()` 实际读出 `String`（`probe()` 返回 `99` 而非 `2`）。
+  - 证明丢失分层：
+    1. **前端类型检查**：泛型函数/类按新版出现的具体实例化组合检查（v3 仅有 `<Item, Item>`），在具体实例上 `A = Item` 与 `B = Item` 碰巧相同，因此 `c.v = a` 通过具体类型检查，但未校验“该赋值/传参/返回在**所有**可共享同一物理代码体的逻辑实例下是否按声明成立”。
+    2. **共享规划与降级**：`hir_sharing.cpp` 仅对比当前模块内出现的具体实例，不感知历史上曾存活于宿主空间、而在新版源码中已被删去调用点的旧逻辑实例；产物中也没有表达“当前共享执行体依赖具体实例巧合”的证据位。
+    3. **VM 兼容判定与 `ykdev`**：`vm_compat.c` 校验了结构、签名、表示契约、捕获来源与体哈希，但在旧版与新版共享体签名/捕获均一致时默认放行体更新；`ykdev` 的 `runSharedGenericVerifyProbes` 只重验跨模块导入记录的共享调用，无法覆盖同模块内已删除实例化点但仍有存量闭包或接口对象存活的路径。
+- **核心设计（证据产生与消费）**：
+  - **正式类型检查期的声明级 `SymType` 关系检查**（`ykc/frontend/typechecker.hpp`、`typechecker_modules.cpp`、`typechecker.cpp`、`typechecker_generics.cpp`、`typechecker_expr.cpp`）：
+    - `SymTypeParamScope` 记录每个声明形参是否被当前实例擦除共享（`isErasedParam`）及其具体绑定（`concreteBindings`）；`FuncCheckState` 新增 `currentBodyUnproven`，并在进入/离开嵌套闭包（`checkLambdaExpr`）与局部函数（`checkLocalFuncStmt`）时独立保存/恢复，确保标记精准落在**实际执行不安全关系的函数/闭包条目**（而非只标外层工厂而漏掉旧闭包或方法入口）。
+    - 当任意外层或当前作用域存在被擦除共享形参（`hasErasedSymParamInScope()`）时，在赋值、复合赋值、自增自减、变量与解构声明、调用实参/默认实参/`@MutablePointer`、闭包调用、接收者与扩展调用、数组/内联数组初始化、成员与委托字段初始化、各类 `return`（普通、带标签、非局部返回）与下标操作符处统一调用 `checkSymAssignRelation` / `checkExprSymRelation`。
+    - 判定引擎 `isSymSubtype(src, dst)` 与 `symTypesEqual(a, b)` 严格依据声明与上界证明：允许同一声明形参（`A -> A`）、合法声明上界（`A: Base -> Base`）、已知空安全去空关系（`A! -> A`、`A -> A?`）、协变/接口继承链上溯（如 `ArrayList<A> -> List<A>`）与声明级非擦除形参展开（值类型特化形参）；**拒绝**仅因具体实参碰巧相等或上界相同成立的关系（`A -> B`、`Cell<A> -> Cell<B>`、`AnyRef -> A`、未证 `#unknown`/`#inst-dep` 来源，以及无上界 `<T>` 赋给非空 `AnyRef`——因 `canonicalArgument(Item?)` 同样映射到 `AnyRef`，旧实例 `<Item?>` 的 `null` 可进入共享体）。
+    - 同期修正两处与声明精度相关的前端细节：`inferSymTypeArgs` 反向从父接口期望类型（如 `List<A>` 匹配 `ArrayList<T>`）推导时不再以 `Unknown` 覆盖已推出的已知形参绑定；`buildCompactArrayFromElems` 仅在显式元素声明或精确值类型时下传 `expectedType`，避免无声明元素数组用 `Unknown` 污染内层构造器来源。
+  - **内联传播与函数级独立标志**（`ykc/frontend/hir.hpp`、`hir_inliner.cpp`、`lir.hpp`、`lowering.cpp`、`bytecode_emitter.cpp`）：
+    - `HirFunction` 新增 `hasUnprovenBodyRelation`，`HirInliner` 跟踪 `m_activeHostFn`（含嵌套 `closureFunc` / `localFunc`），将展开的 Lambda 的未证体标记无条件传播到宿主，并在展开泛型内联函数且 `inlineOrigin` 含开放/未证键（`#tp:`、`#unknown`、`#inst-dep`、`#invalid`）时同步传播。
+    - 降级与发射将其映射为独立字节码函数迁移标志 `YK_YKB_FFLAG_UNPROVEN_BODY (1u << 4)`（刻意与 `YK_YKB_FFLAG_UNPROVEN_CONTRACT` 分离，避免把“函数体更新无法证明安全”误当成“类型或表示契约无效”而破坏冷装载、无关更新与 B8-2 下游重验）。
+    - `lowering.cpp` 新增 `finishOwnBodyHash`（`BodyAlphaCtx::skipNestedBodies = true`）供普通/成员函数计算 `migSelfBodyHash`（不含嵌套闭包/局部函数体；嵌套条目有各自独立标志与体哈希，`migOuterBodyHash` 仍保留完整外层体哈希）。这使得只修改内层已证闭包体而不改动外层未证函数体的合法编辑（如 `Z01 stored null comparison` 恢复）不再被误判为外层函数改体。
+  - **VM 与 `ykdev` 共用消费**（`ykrt/vm/ykb_format.h`、`ykb_loader.c`、`vm_compat.c`）：
+    - `ykb_loader.c` 更新函数 `mig_flags` 保留位掩码为 `0xE0u`。
+    - `vm_compat.c` 在 `judge_funcs` 末尾（所有结构、签名与捕获检查之后，确保既定诊断优先级不变）统一检查 `func_body_update_unproven(ofn, nfn)`：当新版函数带 `YK_YKB_FFLAG_UNPROVEN_BODY`，且旧版未带该标志或 `ofn->mig_self_body_hash != nfn->mig_self_body_hash` 时，返回 `YK_VM_COMPAT_INCOMPATIBLE`（诊断 `"unproven shared generic body update on '<name>'"`），由直接 VM 热替换与 `ykdev` 同源在候选物化、构造与初始化前整批拒绝。
+- **拒绝与放行边界**：
+  - **放行**：
+    1. 合法冷编译与冷装载（即使函数带 `UNPROVEN_BODY`，如 v3 冷装 `probe() == 2`）；
+    2. 不改动带 `UNPROVEN_BODY` 函数自身体的无关安全编辑（`ofn` 与 `nfn` 均带标记且 `mig_self_body_hash` 相等）；
+    3. 声明可证明安全的共享泛型改体（同形参 `A -> A`、合法上界 `Sub -> Base`、普通返回/算术/成员更新，存量闭包与接口对象直接执行新体）；
+    4. `v1 -> v2`（仅删除 `<String, Item>` 调用点、保持安全体 `c.v = b`）允许并读到 `2`；
+    5. 既有 Z01 三组、`collision`（`101 -> 1122`）、`Y01`、`X01`～`X03` 全部正例均无削弱（仅将两处基线测试辅助函数 `tests/unit/test_m6.cpp:3048,3112` 与 `tests/host/host_tests.cpp:5575` 中把无上界 `<T>` 传入非空 `AnyRef` 的 `filterMatch<T>` 显式修正为 `<T: AnyRef>`，以符合可空引用擦除共享的真实空安全边界）。
+  - **拒绝**：
+    1. 任何在共享泛型函数、类/接口方法、嵌套闭包、局部函数、内联辅助或内联 Lambda 中引入或修改依赖具体实例巧合的关系（`A -> B`、返回 `A` 作为 `B`、实参 `A` 传给 `B`、泛型实参 `Cell<A>` 传给 `Cell<B>`、反向 `AnyRef -> A`、无上界 `T -> AnyRef` 等），无论 `v1 -> v3` 直接更新还是 `v1 -> v2 -> GC -> v3` 经中间版本过渡，直接 VM 与 `ykdev` 均整批拒绝；
+    2. 声明本就触发特化的形态（如接口上界特化 `<A: Sub, B: Base>`、局部匿名对象 `object : Job`、`null` 赋给 `Cell<A>`）继续由既有 `hir_sharing` 特化与静态删除检查拒绝，不弱化原有防线。
+- **版本决定与旧产物冻结（B8-11）**：
+  - `.ykb 9.0` 产物不包含 `YK_YKB_FFLAG_UNPROVEN_BODY`，且 `mig_self_body_hash` 含义不同；若允许旧 `.ykb 9.0` 进入新 VM，热替换时缺失标志位会被误信为已证体更新。因此按 B8-11 将 `YK_BYTECODE_MAJOR_VERSION` 由 `9` 升至 `10`（`.ykb 10.0`），冷装载与热替换在 8 字节头部阶段拒绝 `.ykb 9.0` 及更早版本。
+  - AOT 原生模块（`.ykn`）不参与热替换，本轮未改动对象内存布局、运行时函数表或 `.ykmeta` 结构，故 **`YK_RUNTIME_ABI_VERSION` 维持 `28`**（不机械联升无关 ABI；Compiler ABI `1`、Dev ABI `1`、Plugin ABI `7`、`.yklib` 格式 `1` 均不变）。
+  - 改动生成端前由未改动 `19eb779` 的 Windows x64 Release `yani.exe` 实地编译并冻结 [`tests/fixtures/legacy_m6_rv10/`](../../../tests/fixtures/legacy_m6_rv10/README.md)（4 份源码 + 4 份 `.ykb 9.0` 及 SHA-256）；同期完成第十二轮 Windows 收尾，将 `f0abbed` 真实编译的 6 份 ABI 27 x64 `.ykn` 样本（经 SHA-256 核对）补入 [`tests/fixtures/legacy_m6_rv9/`](../../../tests/fixtures/legacy_m6_rv9/README.md)，并在 `tests/host/batch7r_artifact_tests.cpp` 补齐全部文件+内存双路径冷装载与热替换拒绝回归。
+- **修前失败与修后通过实测（Windows x64 Release，日志位于 `build/r13-work/`）**：
+  - **修前复现**（`19eb779` 基线 + 正式 `hotswap-b` 矩阵，`build/r13-work/before-fix-hotswap-b.log`）：`closure` 与 `interface` 的 `v1 -> v3` 及 `v1 -> v2 -> GC -> v3` 在直接 VM 与 `ykdev` 下均误放行并读出 `probe() == 99`（反例触发类型污染）。
+  - **修后正式回归**：
+    - `tests/host/hotswap_b_tests.cpp` 新增 `runR13SharedGenericBodySafetyMatrix()`：覆盖 `closure` 与 `interface` 两组入口 × (`v1 -> v3` 直接 + `v1 -> v2 -> 强制 GC -> v3` 三步 + 拒绝后合法恢复 + `v3` 冷装 `probe() == 2` + `v3` 无关安全编辑放行 + 声明安全改体旧对象执行新版 + `invalid` 独立编译报 `expected Item, got String`) × (直接 VM 与 `ykdev` 同源英文原因、旧值、代数与候选零初始化副作用) × (常规与 `YK_GC_STRESS=1`)；另覆盖返回流向、泛型参数/接口方法、内联辅助与内联 Lambda、局部函数、匿名对象、上界 `Sub -> Base` 正例、`AnyRef` 反向拒绝、`Cell` 不变性、实例化顺序无关、闭包调用、可空 `null` 与无上界 `T -> AnyRef`、以及 B8-2 跨模块共享泛型依赖。修后 `host_tests --only-hotswap-b` 为 `[hotswap-b] matrix failures: 0`。
+    - `tests/host/batch7r_artifact_tests.cpp`：新增 6 份 ABI 27 `.ykn`（文件+内存）与 4 份 `.ykb 9.0`（冷装文件/内存 + 热替换）拒绝测试，`[batch7r] artifact failures: 0`。
+    - `tests/unit/test_m6.cpp`：新增 `m6_r13_unproven_body_flag_and_compat_plan`（验证真实 `.ykb 10.0` 标志位与 `ykvm_compat_build_plan` 判定），并更新版本断言为 `10.0`（含 `9.0` 历史拒绝、`11.0` 未来拒绝、`10.99` 次版本拒绝）。
+  - **全量回归与静态检查（同一最终源码，Windows x64 Release）**：
+    - `xmake build -j 4`（含构建期 `ykrt_core` 符号隔离检查）：退出码 `0`。
+    - `xmake test-all` 常规与 `YK_GC_STRESS=1`（`build/r13-work/test-all-normal.log`）：M5 插件矩阵、`yk_tests`（`unit 123/123`、`cases 62/62`，VM + AOT 文件/字节）、`pure_aot_test`、`host_tests`（全部 14 组含 `batch7r` 七组与 `hotswap-b`）双模式全部退出码 `0`、0 失败。
+    - ASan（`host_tests_asan`，插桩覆盖 `ykrt_core`、`ykrt_vm`、`ykdev` 与 `tests/host`，**不含 `ykc.lib`**）：单进程一次性执行通过至 `[batch7r] dev failures: 0` 后在 `hotswap-b` 处触发 Windows ASan 内部提交上限（`TwoLevelMap` / `StackStore`，`error code: 1455`，此前零错误报告）；在 `ASAN_OPTIONS=quarantine_size_mb=8:thread_local_quarantine_size_kb=32:malloc_context_size=1` 下分进程运行全部 8 个分组（`--only-main`、`--only-batch2`～`--only-batch5`、`--only-batch7`、`--only-batch7r`、`--only-hotswap-b`），全部退出码 `0`、0 失败、零 ASan 报告（日志 `build/r13-work/asan-*.log`）。
+    - 严格头文件与符号隔离（`build/r13-work/headers-and-symbols.log`）：C11 严格 `-std=c11 -Wall -Wextra -Wpedantic -Werror` 检查 `c_header_check.c` 与 `c_aot_header_check.c` 均为 `exit=0`；C++20 SDK 头检查全包含 `include/yaniko/*` 为 `exit=0`；x64 与 `aarch64` freestanding 头检查均为 `exit=0`；`llvm-nm -u` 确认 `ykrt_core.lib` 零 `ykrt_vm`/`ykc`/`ykdev` 引用、`ykrt_vm.lib` 零 `ykc`/`ykdev` 引用、`ykc.lib` 零 `ykvm` 引用。
+    - ARM64 Release 交叉构建（`build/r13-work/arm64-build.log`）：`xmake f -p windows -a arm64 -m release -y` + `xmake build -j 4 yani yani_host ykimage_support` 通过，`build/windows/arm64/release/bin/yani.exe`（`5675520` 字节）、`yani-host.exe`（`305152` 字节）及 x64 `yani.exe` 交叉生成的 `build/r13-work/std_arm64_out/std.ykn`（`1284096` 字节）PE 机器字段均为 `0xAA64`；`std.ykb` 头部确认为 `v10.0`；验证后已恢复 x64 Release 配置（`RESTORE_X64=0`）。**ARM64 真机未实跑。**
+    - 格式与差异：`xmake format-check`（151 文件）通过、`git diff --check` 无输出。
+- **同机性能对照（`tests/bench.ps1`，Windows x64 Release，3 进程中位数，ms；基线 `19eb779` 日志 `build/r13-work/bench-base.log`，改后两轮 `bench-after-1.log` / `bench-after-2.log`）**：
+
+| 指标 | 基线 `19eb779` | 改后 Run 1 | 改后 Run 2 | 说明 |
+| --- | ---: | ---: | ---: | --- |
+| VM `math` (100k) | 1.9556 | 1.9420 | 1.9143 | 持平 |
+| VM `call` (100k) | 4.9379 | 4.9230 | 4.9836 | 持平 |
+| VM `alloc` (100k) | 9.6590 | 9.3661 | 9.4949 | 持平 |
+| GC `10000` (80% 活, 50% Wrapper) | 0.0904 | 0.0807 | 0.0834 | 持平，存活/堆字节不变（`320000` / `426352`） |
+| 编译 `warm-check` | 34.2391 | 33.9566 | 33.8376 | 持平（声明级 `SymType` 关系核验无显著开销） |
+| 编译 `warm-contract` | 0.6706 | 0.6627 | 0.6700 | 持平 |
+| 编译 `warm-lower` | 3.1791 | 3.9703 | 4.0238 | `+0.82 ms`，来自普通/成员函数拆分 `finishOwnBodyHash` 计算 `mig_self_body_hash` |
+| 编译 `warm-bytecode` | 0.7439 | 0.7292 | 0.7526 | 持平 |
+| 编译 `scale128-warm-check` / `contract` | 50.7812 / 0.5173 | 50.0286 / 0.5122 | 50.5474 / 0.5124 | 持平（`scale128-warm-lower`: `2.4501 -> 3.0841 / 3.0890`） |
+| 编译 `exports-warm-check` / `contract` | 34.0338 / 0.7977 | 33.4315 / 0.8062 | 33.5000 / 0.7723 | 持平（`exports-warm-lower`: `1.4968 -> 1.8485 / 1.8525`） |
+| 峰值工作集 `warm-peak` (MiB) | 29.29 | 29.21 | 29.27 | 持平 |
+| 峰值工作集 `scale128-warm-peak` (MiB) | 30.25 | 30.28 | 30.27 | 持平 |
+| 外部 Clang / LLD | 230.31 / 43.11 | 231.28 / 47.21 | 225.60 / 41.91 | 持平 |
+
+- **残余风险、未验证项与被忽略样本路径**：
+  - **保守能力边界（非漏洞）**：方案一对所有无法仅凭声明证明的共享泛型体关系一律保守标为 `YK_YKB_FFLAG_UNPROVEN_BODY`，因此即使某次更新中空间内碰巧不存在冲突的旧逻辑实例，只要改动该未证函数体仍会拒绝热替换（冷装与未改该体的无关更新仍放行）；若某次更新需要支持带未证关系的共享体热替换，需改为方案二（跨版本实例集追踪），当前暂不引入。
+  - **基线既有未改问题**：第十二轮记录的与本 P0 无关的基线缺陷（如部分 `inline fun` 直接对参数字段写入引发 `field_set register out of range`、Clang 求值顺序、委托到泛型接口等）本轮遵循边界未扩展修改。
+  - **未验证项**：ARM64 真机未实跑（仅完成 Release ARM64 交叉构建与 PE `0xAA64` 核验）；`host_tests_asan` 不插桩 `ykc.lib`，且受 Windows ASan 提交上限影响需在 `malloc_context_size=1` 下按 8 组分进程跑通。
+  - **被 `.gitignore` 忽略的新冻结样本路径（提交时须 `git add -f`）**：
+    - `tests/fixtures/legacy_m6_rv10/closure_v1_v9_0.ykb`
+    - `tests/fixtures/legacy_m6_rv10/closure_v3_v9_0.ykb`
+    - `tests/fixtures/legacy_m6_rv10/interface_v1_v9_0.ykb`
+    - `tests/fixtures/legacy_m6_rv10/interface_v3_v9_0.ykb`
+  - 停在未提交工作树等待独立复审，未提交/推送 Git，未关闭 M6、未封存 `batch8`、未冻结 ABI、未启动 M6ex 或 M7。
