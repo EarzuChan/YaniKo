@@ -1475,6 +1475,26 @@ void runY02InferredFieldOriginMatrix() {
         "namespace zz\n" + identDecl +
             "class T<A, B>(val a: A, val b: B, val flag: Boolean) { val x: A = ident<A>(a)\n val y: B = if (flag) b else b\n fun tag(): Int = 5 }\nval t = T<Int, Int>(10, 20, true)\npublic fun probe(): Int = t.x + t.y + t.tag()\n",
         31, 35);
+    // 9. 第十二轮 Z01：字段来源须穿过 when 主体接收者的泛型方法、属性委托与继承的接口属性，且不受被调声明同编号形参影响
+    const std::string z01Decls = "namespace zz\n"
+                                 "class Hold<V>(val value: V) { fun <Z> get(z: Z): V = value }\n"
+                                 "class Ref<R>(val r: R) { operator fun getValue(): R = r }\n"
+                                 "interface Src<E> { fun one(): E\n val own: E }\n"
+                                 "class Sub<J, K>(val j: J, val k: K) : Src<K> { override fun one(): K = k\n override val own: K get() = k }\n";
+    auto z01Field = [&](const std::string& field, int tag) {
+        return z01Decls + "class T<A, B>(val a: A, val b: B) { " + field + "\n fun tag(): Int = " + std::to_string(tag) + " }\nval t = T<Int, Int>(1, 2)\npublic fun probe(): Int = t.x + t.tag()\n";
+    };
+    const std::vector<std::pair<std::string, std::string>> z01Fields = {
+        {"val x = when (val h = Hold(a)) { else -> h.get(1) }", "val x = when (val h = Hold(b)) { else -> h.get(1) }"},
+        {"val x by Ref(a)", "val x by Ref(b)"},
+        {"val x = Sub(b, a).own", "val x = Sub(a, b).own"},
+        {"val x = Sub(b, a).one()", "val x = Sub(a, b).one()"},
+    };
+    for (const auto& [fromA, fromB] : z01Fields) {
+        expectRejectHot("Z01 field " + fromA, z01Field(fromA, 10), z01Field(fromB, 10), 12, 11, "T<Int, Int>");
+        expectAllowHot("Z01 field body edit " + fromA, z01Field(fromA, 10), z01Field(fromA, 20), 11, 21);
+    }
+    expectAllowHot("Z01 delegated field inferred==explicit", z01Field("val x by Ref(a)", 10), z01Field("val x: A by Ref<A>(a)", 20), 11, 21);
 }
 
 } // namespace
