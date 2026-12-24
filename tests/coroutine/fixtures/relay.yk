@@ -1,0 +1,23 @@
+// 中间层：只转调闭包，用来在调用链中插入另一种执行模式的帧
+namespace coro_relay
+
+import coro_prims.*
+
+public fun relay(depth: Int, action: () -> Int): Int {
+    val label = "relay-" + depth.toString()
+    val result = if (depth <= 0) action() else relay(depth - 1, action) + 1
+    if (label != "relay-" + depth.toString()) {
+        panic("relay local changed across suspension")
+    }
+    return result
+}
+
+public fun relayGuarded(name: String, action: () -> Int): Int {
+    return guarded({ trace("close relay " + name) }) { action() }
+}
+
+public interface Step {
+    public fun run(value: Int): Int
+}
+
+public fun runStep(step: Step, value: Int): Int = step.run(value)

@@ -1,0 +1,64 @@
+// 性能对照用的脚本；只由基准程序加载
+namespace coro_bench
+
+import coro_prims.*
+
+fun step(value: Int): Int = value * 31 + 7
+
+// 不涉及协程的普通同步计算，用来观察执行状态拆分对既有路径的影响
+public fun syncCalls(rounds: Int): Int {
+    var acc = 1
+    var i = 0
+    while (i < rounds) {
+        acc = step(acc) xor i
+        i += 1
+    }
+    return acc
+}
+
+public fun syncAllocations(rounds: Int): Int {
+    var total = 0
+    var i = 0
+    while (i < rounds) {
+        total += i.toString().length
+        i += 1
+    }
+    return total
+}
+
+public fun staticDefer(rounds: Int): Int {
+    var closed = 0
+    var i = 0
+    while (i < rounds) {
+        defer { closed += 1 }
+        i += 1
+    }
+    return closed
+}
+
+public fun registeredCleanup(rounds: Int): Int {
+    var closed = 0
+    var i = 0
+    while (i < rounds) {
+        guarded({ closed += 1 }) { i += 1 }
+    }
+    return closed
+}
+
+fun yieldAtDepth(depth: Int, rounds: Int): Int {
+    if (depth > 0) {
+        return yieldAtDepth(depth - 1, rounds) + 1
+    }
+    var i = 0
+    while (i < rounds) {
+        yieldNow()
+        i += 1
+    }
+    return i
+}
+
+public fun yielding(depth: Int, rounds: Int): () -> Unit = {
+    if (yieldAtDepth(depth, rounds) != depth + rounds) {
+        panic("wrong yield count")
+    }
+}

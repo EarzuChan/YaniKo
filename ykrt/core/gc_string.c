@@ -524,10 +524,10 @@ int ykrt_gc_owns_object(const YkSpace* space, const void* ptr) {
     return 0;
 }
 
-static void gc_mark_all_roots(YkSpace* space) {
-    /* 1. 遍历 AOT 与 VM 共用的统一帧链 Shadow Stack（无条件指针槽 + 条件值类型根槽） */
-    const YkFrame* frame = space->top_frame;
-    while (frame != NULL) {
+/* 一条执行自身持有的根：帧链、活跃原生回调、未完成构造、作用域清理登记与协程入口引用 */
+static void gc_mark_exec_roots(YkSpace* space, const YkExecState* exec) {
+    /* AOT 与 VM 共用的统一帧链 Shadow Stack（无条件指针槽 + 条件值类型根槽） */
+    for (const YkFrame* frame = exec->top_frame; frame != NULL; frame = frame->prev) {
         if (frame->inst_id != 0u) {
             gc_mark_aot_instance(space, frame->inst_id);
         }
@@ -539,17 +539,27 @@ static void gc_mark_all_roots(YkSpace* space) {
                 ykrt_gc_scan_value(frame->typed_roots[i].ptr, frame->typed_roots[i].desc, gc_root_visitor, space);
             }
         }
-        frame = frame->prev;
     }
+    /* 活跃执行中的原生回调仅在 active_calls > 0 期间临时保活句柄与闭包，平时零全局强根 */
+    for (const YkActiveCallbackCall* ac = exec->active_callbacks; ac != NULL; ac = ac->prev) {
+        gc_mark_object(space, ac->handle);
+        gc_mark_object(space, ac->closure);
+    }
+    for (uint32_t i = 0u; i < exec->ctor_len; ++i) {
+        gc_mark_object(space, exec->ctor_stack[i]);
+    }
+    for (uint32_t i = 0u; i < exec->cleanup_len; ++i) {
+        gc_mark_object(space, exec->cleanups[i].ref);
+    }
+    gc_mark_object(space, exec->entry_ref);
+}
 
-    /* 1b. 遍历活跃执行中的原生回调栈节点（仅在 active_calls > 0 期间临时保活句柄与闭包，平时零全局强根） */
-    {
-        const YkActiveCallbackCall* ac = space->active_callbacks;
-        while (ac != NULL) {
-            gc_mark_object(space, ac->handle);
-            gc_mark_object(space, ac->closure);
-            ac = ac->prev;
-        }
+static void gc_mark_all_roots(YkSpace* space) {
+    /* 1. 当前执行与全部停放执行的根；停放执行的 VM 寄存器、聚合帧与执行版本一并遍历 */
+    gc_mark_exec_roots(space, &space->exec);
+    for (const YkParkedExec* parked = space->parked_execs; parked != NULL; parked = parked->next) {
+        gc_mark_exec_roots(space, &parked->core);
+        ykrt_scan_vm_exec_roots(&parked->vm, gc_root_visitor, gc_version_visitor, space);
     }
 
     /* 2. 遍历活跃 AOT 实例的全局引用偏移、条件全局子字段与 object 单例槽（失败实例的状态已清零，仅按可达性保留） */
@@ -578,9 +588,6 @@ static void gc_mark_all_roots(YkSpace* space) {
             }
         }
     }
-
-    /* 未完成构造调用中的对象（D12 构造栈） */
-    ykrt_ctor_visit_roots(space, gc_root_visitor, space);
 
     /* 3. 遍历宿主显式根表、复合值托管根槽与空间级 @Native val 提供项中的 GC 对象引用 */
     for (uint32_t i = 0u; i < space->explicit_root_count; ++i) {

@@ -41,44 +41,31 @@ void yk_ctor_enter(YkSpace* space, void* obj) {
     if (space == NULL || obj == NULL) {
         return;
     }
-    if (space->ctor_len >= space->ctor_cap) {
-        uint32_t new_cap = (space->ctor_cap == 0u) ? 16u : space->ctor_cap * 2u;
-        YkObjHeader** grown = (YkObjHeader**)realloc(space->ctor_stack, sizeof(YkObjHeader*) * (size_t)new_cap);
-        if (grown == NULL || new_cap <= space->ctor_cap) {
+    if (space->exec.ctor_len >= space->exec.ctor_cap) {
+        uint32_t new_cap = (space->exec.ctor_cap == 0u) ? 16u : space->exec.ctor_cap * 2u;
+        YkObjHeader** grown = (YkObjHeader**)realloc(space->exec.ctor_stack, sizeof(YkObjHeader*) * (size_t)new_cap);
+        if (grown == NULL || new_cap <= space->exec.ctor_cap) {
             yk_panic(space, "out of memory recording a constructor call");
         }
-        space->ctor_stack = grown;
-        space->ctor_cap = new_cap;
+        space->exec.ctor_stack = grown;
+        space->exec.ctor_cap = new_cap;
     }
-    space->ctor_stack[space->ctor_len++] = (YkObjHeader*)obj;
+    space->exec.ctor_stack[space->exec.ctor_len++] = (YkObjHeader*)obj;
 }
 
 void yk_ctor_leave(YkSpace* space) {
-    if (space != NULL && space->ctor_len > 0u) {
-        --space->ctor_len;
+    if (space != NULL && space->exec.ctor_len > 0u) {
+        --space->exec.ctor_len;
     }
 }
 
 void ykrt_ctor_unwind_to(YkSpace* space, uint32_t watermark) {
-    while (space->ctor_len > watermark) {
-        YkObjHeader* hdr = space->ctor_stack[--space->ctor_len];
+    while (space->exec.ctor_len > watermark) {
+        YkObjHeader* hdr = space->exec.ctor_stack[--space->exec.ctor_len];
         if (hdr != NULL) {
             hdr->desc_and_mark |= YK_OBJ_FLAG_CTOR_FAILED;
         }
     }
-}
-
-void ykrt_ctor_visit_roots(YkSpace* space, YkRootVisitFn visitor, void* ctx) {
-    for (uint32_t i = 0u; i < space->ctor_len; ++i) {
-        visitor(ctx, space->ctor_stack[i]);
-    }
-}
-
-void ykrt_eligibility_destroy_space(YkSpace* space) {
-    free(space->ctor_stack);
-    space->ctor_stack = NULL;
-    space->ctor_len = 0u;
-    space->ctor_cap = 0u;
 }
 
 /* ---- 来源失败 ---- */

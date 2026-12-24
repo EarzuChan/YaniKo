@@ -83,6 +83,7 @@ target("ykrt_core")
         "ykrt/core/host_types.c",
         "ykrt/core/hot_swap_txn.c",
         "ykrt/core/exec_eligibility.c",
+        "ykrt/core/exec_state.c",
         "ykrt/core/type_rep.c",
         "ykrt/core/pe_loader.c",
         "ykrt/core/gc_string.c",
@@ -843,3 +844,6 @@ task("test-all")
         cprint("${color.success}All test suites passed in normal, YK_GC_STRESS=1 and AddressSanitizer modes!")
     end)
 task_end()
+
+-- 协程底座的 Linux 验证目标（见 tests/coroutine/README.md），只在 linux 平台配置下定义
+includes("tests/coroutine/linux/xmake.lua")

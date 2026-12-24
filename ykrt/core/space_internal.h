@@ -1,6 +1,7 @@
 #ifndef YKRT_CORE_SPACE_INTERNAL_H
 #define YKRT_CORE_SPACE_INTERNAL_H
 
+#include "core/exec_state.h"
 #include "core/vm_bridge.h"
 
 #include <setjmp.h>
@@ -79,6 +80,8 @@ typedef struct YkUnwindEntry {
     uint32_t native_depth_watermark;
     uint32_t singleton_init_watermark;
     uint32_t ctor_watermark;
+    uint32_t cleanup_watermark;
+    uint32_t cleanup_running_watermark;
     void* vm_frame_watermark;
     void* temp_alloc;
 } YkUnwindEntry;
@@ -207,14 +210,12 @@ struct YkValueRoot {
 
 struct YkSpace {
     char last_error[512];
-    YkFrame* top_frame;
+    /* 当前执行的独有状态；其余暂停中的执行挂在 parked_execs */
+    YkExecState exec;
+    YkParkedExec* parked_execs;
     volatile long owner_thread_id;
     volatile long pinned_thread_id;
-    uint32_t enter_depth;
-    uint32_t native_depth;
     uint32_t vm_max_frames;
-    uintptr_t stack_low_limit;
-    uintptr_t stack_high_limit;
     void* vm_state;
 
     /* AOT 装载实例表（按实例号索引，0 号保留，实例物理释放后实例号才可复用）与活跃实例列表 */
@@ -224,8 +225,6 @@ struct YkSpace {
     YkAotModuleInstance** aot_active;
     uint32_t aot_active_count;
     uint32_t aot_active_cap;
-    YkUnwindEntry* unwind_top;
-    YkActiveCallbackCall* active_callbacks;
 
     /* 空间级宿主上下文槽 */
     YkHostContextSlot* host_contexts;
@@ -291,14 +290,6 @@ struct YkSpace {
     uint32_t synth_array_desc_count;
     uint32_t synth_array_desc_cap;
 
-    /* 单例初始化状态栈（panic 回卷时标记为永久失败）、热替换临时视图与空间确定性身份哈希状态 */
-    YkSingletonSlot** singleton_init_stack;
-    uint32_t singleton_init_len;
-    uint32_t singleton_init_cap;
-    /* 未完成的构造调用（D12）：回卷越过登记时对象标记为构造失败；栈中对象同时是 GC 根 */
-    YkObjHeader** ctor_stack;
-    uint32_t ctor_len;
-    uint32_t ctor_cap;
     /* 空间内名义类型的表示契约（D11）：按 TypeId 开放寻址的已确定表，以及本次装载或热替换暂存的新表示 */
     struct YkTypeRepEntry* type_reps;
     uint32_t type_rep_count;
@@ -306,6 +297,7 @@ struct YkSpace {
     struct YkTypeRepEntry* type_reps_staged;
     uint32_t type_rep_staged_count;
     uint32_t type_rep_staged_cap;
+    /* 空间确定性身份哈希状态与热替换临时视图 */
     uint64_t identity_rng_state;
     const YkHotSwapOverlayOps* hot_swap_overlay;
     const YkHeapMigrationUndo* hot_swap_undo;
@@ -346,8 +338,6 @@ static inline void ykrt_obj_set_mark(YkObjHeader* hdr, uint8_t mark) {
 #define YKRT_OBJ_ID_HASH_MASK 0x7FFFFFFFu
 
 void ykrt_ctor_unwind_to(YkSpace* space, uint32_t watermark);
-void ykrt_ctor_visit_roots(YkSpace* space, YkRootVisitFn visitor, void* ctx);
-void ykrt_eligibility_destroy_space(YkSpace* space);
 void ykrt_txn_born_note_alloc(YkSpace* space, YkObjHeader* hdr, const YkTypeDesc* td);
 void ykrt_txn_born_clear_all(YkSpace* space);
 void ykrt_type_rep_destroy_space(YkSpace* space);
@@ -390,6 +380,9 @@ void ykrt_callback_close(YkSpace* space, YkCallbackHandle* handle);
 void ykrt_callback_sweep_orphan(YkSpace* space, YkCallbackHandle* handle);
 void ykrt_callback_destroy_space(YkSpace* space);
 void ykrt_scan_vm_roots(YkSpace* space, YkRootVisitFn visitor, YkVersionVisitFn ver_visitor, void* ctx);
+void ykrt_swap_vm_exec(YkSpace* space, YkVmExecSlot* slot);
+void ykrt_scan_vm_exec_roots(const YkVmExecSlot* slot, YkRootVisitFn visitor, YkVersionVisitFn ver_visitor, void* ctx);
+void ykrt_dispose_vm_exec(YkVmExecSlot* slot);
 void ykrt_trace_retired_vm_version(YkSpace* space, void* version, YkRootVisitFn visitor, YkVersionVisitFn ver_visitor, void* ctx);
 void ykrt_release_unmarked_vm_versions(YkSpace* space, uint32_t epoch);
 void ykrt_vm_closure_trampoline(YkSpace* space, void* env, void* vm_ctx, const void* args, void* ret);

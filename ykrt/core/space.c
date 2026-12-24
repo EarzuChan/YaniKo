@@ -53,6 +53,24 @@ void ykrt_scan_vm_roots(YkSpace* space, YkRootVisitFn visitor, YkVersionVisitFn 
     }
 }
 
+void ykrt_swap_vm_exec(YkSpace* space, YkVmExecSlot* slot) {
+    if (g_vm_registered && g_vm_hooks.swap_exec != NULL && space->vm_state != NULL) {
+        g_vm_hooks.swap_exec(space->vm_state, slot);
+    }
+}
+
+void ykrt_scan_vm_exec_roots(const YkVmExecSlot* slot, YkRootVisitFn visitor, YkVersionVisitFn ver_visitor, void* ctx) {
+    if (g_vm_registered && g_vm_hooks.scan_exec_roots != NULL) {
+        g_vm_hooks.scan_exec_roots(slot, visitor, ver_visitor, ctx);
+    }
+}
+
+void ykrt_dispose_vm_exec(YkVmExecSlot* slot) {
+    if (g_vm_registered && g_vm_hooks.dispose_exec != NULL) {
+        g_vm_hooks.dispose_exec(slot);
+    }
+}
+
 void ykrt_trace_retired_vm_version(YkSpace* space, void* version, YkRootVisitFn visitor, YkVersionVisitFn ver_visitor, void* ctx) {
     if (space != NULL && g_vm_registered && g_vm_hooks.trace_retired_version != NULL && space->vm_state != NULL) {
         g_vm_hooks.trace_retired_version(space->vm_state, version, visitor, ver_visitor, ctx);
@@ -72,8 +90,12 @@ void ykrt_call_vm_vmethod(YkSpace* space, void* vm_module, uint32_t vm_func_idx,
     g_vm_hooks.call_vm_vmethod(space, space->vm_state, vm_module, vm_func_idx, args, ret);
 }
 
+int ykrt_space_in_coroutine(const YkSpace* space) {
+    return (space != NULL && space->exec.coroutine != NULL) ? 1 : 0;
+}
+
 int ykrt_space_has_active_frames(const YkSpace* space) {
-    return (space != NULL && space->top_frame != NULL) ? 1 : 0;
+    return (space != NULL && (space->exec.top_frame != NULL || space->exec.coroutine != NULL)) ? 1 : 0;
 }
 
 static void* get_vm_watermark(YkSpace* space) {
@@ -135,10 +157,10 @@ void ykrt_call_bound_native(YkSpace* space, const YkBoundNative* bn, void* args,
         yk_call_native(space, bn->fn, args, ret);
         return;
     }
-    ++space->native_depth;
+    ++space->exec.native_depth;
     bn->binding->fn(space, bn->binding->user_data, args, ret);
-    if (space->native_depth > 0u) {
-        --space->native_depth;
+    if (space->exec.native_depth > 0u) {
+        --space->exec.native_depth;
     }
 }
 
@@ -190,8 +212,12 @@ YkStatus yk_space_destroy(YkSpace* space) {
         return YK_ERR_INVALID_ARG;
     }
     YKRT_GATE_OR_RETURN(space);
-    if (space->enter_depth != 0u || space->unwind_top != NULL) {
+    if (space->exec.enter_depth != 0u || space->exec.unwind_top != NULL) {
         ykrt_space_set_error(space, "cannot destroy a space while it is executing");
+        return YK_ERR_DENIED;
+    }
+    if (space->parked_execs != NULL) {
+        ykrt_space_set_error(space, "cannot destroy a space with unfinished coroutines");
         return YK_ERR_DENIED;
     }
     /* 先销毁 GC 堆（此时全部活跃与退役 VM/AOT 类型描述符仍然有效），再释放 VM 模块，最后释放 AOT 活跃槽、退役槽并归还 .ykn 映像引用 */
@@ -201,12 +227,8 @@ YkStatus yk_space_destroy(YkSpace* space) {
         space->vm_state = NULL;
     }
     ykrt_aot_instances_destroy_all(space);
-    free(space->singleton_init_stack);
-    ykrt_eligibility_destroy_space(space);
+    ykrt_exec_free_storage(&space->exec);
     ykrt_type_rep_destroy_space(space);
-    space->singleton_init_stack = NULL;
-    space->singleton_init_len = 0u;
-    space->singleton_init_cap = 0u;
     if (space->natives != NULL) {
         for (uint32_t i = 0; i < space->native_count; ++i) {
             free_native_entry_contents(&space->natives[i]);
@@ -388,24 +410,24 @@ void ykrt_space_enter(YkSpace* space) {
     if (space->in_finalizer || space->in_host_cleanup) {
         yk_panic(space, "space re-entry is forbidden inside a finalizer");
     }
-    if (space->enter_depth == 0u) {
+    if (space->exec.enter_depth == 0u) {
         ULONG_PTR low_limit = 0;
         ULONG_PTR high_limit = 0;
         GetCurrentThreadStackLimits(&low_limit, &high_limit);
-        space->stack_low_limit = (uintptr_t)low_limit;
-        space->stack_high_limit = (uintptr_t)high_limit;
+        space->exec.stack_low_limit = (uintptr_t)low_limit;
+        space->exec.stack_high_limit = (uintptr_t)high_limit;
     }
-    ++space->enter_depth;
+    ++space->exec.enter_depth;
 }
 
 void ykrt_space_leave(YkSpace* space) {
-    if (space == NULL || space->enter_depth == 0) {
+    if (space == NULL || space->exec.enter_depth == 0) {
         return;
     }
-    --space->enter_depth;
-    if (space->enter_depth == 0) {
-        space->stack_low_limit = 0u;
-        space->stack_high_limit = 0u;
+    --space->exec.enter_depth;
+    if (space->exec.enter_depth == 0) {
+        space->exec.stack_low_limit = 0u;
+        space->exec.stack_high_limit = 0u;
         InterlockedExchange(&space->owner_thread_id, 0L);
     }
 }
@@ -2440,13 +2462,15 @@ YkStatus yk_space_register_std_natives(YkSpace* space) {
 
 static void unwind_init_entry(YkSpace* space, YkUnwindEntry* entry) {
     memset(entry, 0, sizeof(*entry));
-    entry->prev = space->unwind_top;
-    entry->frame_watermark = space->top_frame;
-    entry->active_cb_watermark = space->active_callbacks;
-    entry->enter_depth = space->enter_depth;
-    entry->native_depth_watermark = space->native_depth;
-    entry->singleton_init_watermark = space->singleton_init_len;
-    entry->ctor_watermark = space->ctor_len;
+    entry->prev = space->exec.unwind_top;
+    entry->frame_watermark = space->exec.top_frame;
+    entry->active_cb_watermark = space->exec.active_callbacks;
+    entry->enter_depth = space->exec.enter_depth;
+    entry->native_depth_watermark = space->exec.native_depth;
+    entry->singleton_init_watermark = space->exec.singleton_init_len;
+    entry->ctor_watermark = space->exec.ctor_len;
+    entry->cleanup_watermark = space->exec.cleanup_len;
+    entry->cleanup_running_watermark = space->exec.cleanup_running;
     entry->vm_frame_watermark = get_vm_watermark(space);
 }
 
@@ -2455,20 +2479,25 @@ static void unwind_restore_entry(YkSpace* space, YkUnwindEntry* entry) {
         free(entry->temp_alloc);
         entry->temp_alloc = NULL;
     }
-    while (space->singleton_init_len > entry->singleton_init_watermark) {
-        YkSingletonSlot* s = space->singleton_init_stack[--space->singleton_init_len];
+    while (space->exec.singleton_init_len > entry->singleton_init_watermark) {
+        YkSingletonSlot* s = space->exec.singleton_init_stack[--space->exec.singleton_init_len];
         s->instance = NULL;
         s->state = YK_SINGLETON_FAILED;
     }
     /* D12：回卷越过的未完成构造调用，其对象永久标记为构造失败 */
     ykrt_ctor_unwind_to(space, entry->ctor_watermark);
-    space->top_frame = entry->frame_watermark;
-    space->active_callbacks = entry->active_cb_watermark;
+    /* panic 不执行作用域清理，只丢弃越过的登记 */
+    if (space->exec.cleanup_len > entry->cleanup_watermark) {
+        space->exec.cleanup_len = entry->cleanup_watermark;
+    }
+    space->exec.cleanup_running = entry->cleanup_running_watermark;
+    space->exec.top_frame = entry->frame_watermark;
+    space->exec.active_callbacks = entry->active_cb_watermark;
     restore_vm_watermark(space, entry->vm_frame_watermark);
-    while (space->enter_depth > entry->enter_depth) {
+    while (space->exec.enter_depth > entry->enter_depth) {
         ykrt_space_leave(space);
     }
-    space->unwind_top = entry->prev;
+    space->exec.unwind_top = entry->prev;
 }
 
 static const YkExportFuncDesc* find_aot_export_by_key(const YkModuleDesc* desc, const char* symbol_key) {
@@ -2708,8 +2737,8 @@ YkStatus ykrt_space_materialize_native_val(YkSpace* space, const char* module_na
             layouts = (YkSigAbiLayout*)((uint8_t*)unified + need_packed);
             roots = (void**)((uint8_t*)layouts + ((size_t)mc->param_count * sizeof(YkSigAbiLayout)));
         }
-        if (space->unwind_top != NULL) {
-            space->unwind_top->temp_alloc = unified;
+        if (space->exec.unwind_top != NULL) {
+            space->exec.unwind_top->temp_alloc = unified;
         } else {
             heap_combo = unified;
         }
@@ -2756,9 +2785,9 @@ YkStatus ykrt_space_materialize_native_val(YkSpace* space, const char* module_na
 
     yk_frame_pop(space, &stage2_frame);
     if (total_heap > 0u) {
-        if (space->unwind_top != NULL) {
-            free(space->unwind_top->temp_alloc);
-            space->unwind_top->temp_alloc = NULL;
+        if (space->exec.unwind_top != NULL) {
+            free(space->exec.unwind_top->temp_alloc);
+            space->exec.unwind_top->temp_alloc = NULL;
         } else {
             free(heap_combo);
         }
@@ -2977,7 +3006,7 @@ static YkStatus space_bind_loaded_image(YkSpace* space, YkLoadedImage* image, ch
     if (has_native_vals || desc->init_fn != NULL) {
         YkUnwindEntry entry;
         unwind_init_entry(space, &entry);
-        space->unwind_top = &entry;
+        space->exec.unwind_top = &entry;
         ykrt_space_enter(space);
 
         if (setjmp(entry.buf) != 0) {
@@ -2996,7 +3025,7 @@ static YkStatus space_bind_loaded_image(YkSpace* space, YkLoadedImage* image, ch
             YkStatus mst = ykrt_space_materialize_native_val(space, module_name, gs->native_name, gs->type_sig, gs->size, gs->is_ref, gs->allows_null, gs->ref_type_id, (uint8_t*)inst->globals + gs->byte_offset);
             if (mst != YK_OK) {
                 ykrt_space_leave(space);
-                space->unwind_top = entry.prev;
+                space->exec.unwind_top = entry.prev;
                 ykrt_aot_instance_fail(space, inst);
                 return mst;
             }
@@ -3009,7 +3038,7 @@ static YkStatus space_bind_loaded_image(YkSpace* space, YkLoadedImage* image, ch
         }
 
         ykrt_space_leave(space);
-        space->unwind_top = entry.prev;
+        space->exec.unwind_top = entry.prev;
     }
     ykrt_space_upgrade_array_descs(space);
     return YK_OK;
@@ -3031,7 +3060,7 @@ static YkStatus space_load_bytecode_internal(YkSpace* space, const uint8_t* data
 
     YkUnwindEntry entry;
     unwind_init_entry(space, &entry);
-    space->unwind_top = &entry;
+    space->exec.unwind_top = &entry;
     ykrt_space_enter(space);
 
     if (setjmp(entry.buf) != 0) {
@@ -3042,7 +3071,7 @@ static YkStatus space_load_bytecode_internal(YkSpace* space, const uint8_t* data
     YkStatus st = g_vm_hooks.load_bytecode(space, &space->vm_state, data, size, out_module_name, out_name_cap);
 
     ykrt_space_leave(space);
-    space->unwind_top = entry.prev;
+    space->exec.unwind_top = entry.prev;
     return st;
 }
 
@@ -3308,7 +3337,7 @@ YkStatus yk_space_call_main(YkSpace* space, const char* module_name, int32_t* ou
 
         YkUnwindEntry entry;
         unwind_init_entry(space, &entry);
-        space->unwind_top = &entry;
+        space->exec.unwind_top = &entry;
         ykrt_space_enter(space);
 
         if (setjmp(entry.buf) != 0) {
@@ -3323,7 +3352,7 @@ YkStatus yk_space_call_main(YkSpace* space, const char* module_name, int32_t* ou
         }
 
         ykrt_space_leave(space);
-        space->unwind_top = entry.prev;
+        space->exec.unwind_top = entry.prev;
 
         if (out_exit_code != NULL) {
             *out_exit_code = exit_code;
@@ -3334,7 +3363,7 @@ YkStatus yk_space_call_main(YkSpace* space, const char* module_name, int32_t* ou
     if (g_vm_registered && g_vm_hooks.call_main != NULL && space->vm_state != NULL) {
         YkUnwindEntry entry;
         unwind_init_entry(space, &entry);
-        space->unwind_top = &entry;
+        space->exec.unwind_top = &entry;
         ykrt_space_enter(space);
 
         if (setjmp(entry.buf) != 0) {
@@ -3345,7 +3374,7 @@ YkStatus yk_space_call_main(YkSpace* space, const char* module_name, int32_t* ou
         YkStatus st = g_vm_hooks.call_main(space, space->vm_state, module_name, &exit_code);
 
         ykrt_space_leave(space);
-        space->unwind_top = entry.prev;
+        space->exec.unwind_top = entry.prev;
 
         if (st == YK_OK && out_exit_code != NULL) {
             *out_exit_code = exit_code;
@@ -3375,7 +3404,7 @@ void yk_closure_invoke(YkSpace* space, YkClosure* closure, const void* args, voi
 YkStatus ykrt_run_protected_aot_fn(YkSpace* space, YkAotFuncFn fn, uint32_t inst_id, void* args, void* ret) {
     YkUnwindEntry entry;
     unwind_init_entry(space, &entry);
-    space->unwind_top = &entry;
+    space->exec.unwind_top = &entry;
     ykrt_space_enter(space);
 
     if (setjmp(entry.buf) != 0) {
@@ -3386,7 +3415,7 @@ YkStatus ykrt_run_protected_aot_fn(YkSpace* space, YkAotFuncFn fn, uint32_t inst
     fn(space, inst_id, args, ret);
 
     ykrt_space_leave(space);
-    space->unwind_top = entry.prev;
+    space->exec.unwind_top = entry.prev;
     return YK_OK;
 }
 
@@ -3398,7 +3427,7 @@ YkStatus ykrt_run_protected_vm_test_entry(YkSpace* space, const char* module_nam
 
     YkUnwindEntry entry;
     unwind_init_entry(space, &entry);
-    space->unwind_top = &entry;
+    space->exec.unwind_top = &entry;
     ykrt_space_enter(space);
 
     if (setjmp(entry.buf) != 0) {
@@ -3409,14 +3438,14 @@ YkStatus ykrt_run_protected_vm_test_entry(YkSpace* space, const char* module_nam
     YkStatus st = g_vm_hooks.call_test_entry(space, space->vm_state, module_name, entry_symbol);
 
     ykrt_space_leave(space);
-    space->unwind_top = entry.prev;
+    space->exec.unwind_top = entry.prev;
     return st;
 }
 
 YkStatus ykrt_run_protected_closure_entry(YkSpace* space, YkClosure* closure, void* args, void* ret) {
     YkUnwindEntry entry;
     unwind_init_entry(space, &entry);
-    space->unwind_top = &entry;
+    space->exec.unwind_top = &entry;
     ykrt_space_enter(space);
 
     if (setjmp(entry.buf) != 0) {
@@ -3428,7 +3457,7 @@ YkStatus ykrt_run_protected_closure_entry(YkSpace* space, YkClosure* closure, vo
     closure->entry(space, closure->env, closure->vm_ctx, args, ret);
 
     ykrt_space_leave(space);
-    space->unwind_top = entry.prev;
+    space->exec.unwind_top = entry.prev;
     return YK_OK;
 }
 
@@ -3455,7 +3484,7 @@ YkStatus ykrt_run_protected_export_call(YkSpace* space, int is_aot, const YkModu
     YkUnwindEntry entry;
     unwind_init_entry(space, &entry);
     entry.temp_alloc = heap_args_to_free;
-    space->unwind_top = &entry;
+    space->exec.unwind_top = &entry;
     ykrt_space_enter(space);
 
     if (setjmp(entry.buf) != 0) {
@@ -3466,7 +3495,7 @@ YkStatus ykrt_run_protected_export_call(YkSpace* space, int is_aot, const YkModu
     YkStatus st = invoke_loaded_export_in_entered_space(space, is_aot, aot_desc, vm_mod_name, symbol_key, args, ret);
 
     ykrt_space_leave(space);
-    space->unwind_top = entry.prev;
+    space->exec.unwind_top = entry.prev;
     if (entry.temp_alloc != NULL) {
         free(entry.temp_alloc);
         entry.temp_alloc = NULL;
@@ -3916,17 +3945,17 @@ void ykrt_singleton_push_init(YkSpace* space, YkSingletonSlot* slot) {
     if (space == NULL || slot == NULL) {
         return;
     }
-    if (space->singleton_init_len >= space->singleton_init_cap) {
-        uint32_t new_cap = (space->singleton_init_cap == 0u) ? 16u : (space->singleton_init_cap * 2u);
-        YkSingletonSlot** grown = (YkSingletonSlot**)realloc(space->singleton_init_stack, sizeof(YkSingletonSlot*) * new_cap);
+    if (space->exec.singleton_init_len >= space->exec.singleton_init_cap) {
+        uint32_t new_cap = (space->exec.singleton_init_cap == 0u) ? 16u : (space->exec.singleton_init_cap * 2u);
+        YkSingletonSlot** grown = (YkSingletonSlot**)realloc(space->exec.singleton_init_stack, sizeof(YkSingletonSlot*) * new_cap);
         if (grown == NULL) {
             yk_panic(space, "out of memory tracking singleton initialization");
         }
-        space->singleton_init_stack = grown;
-        space->singleton_init_cap = new_cap;
+        space->exec.singleton_init_stack = grown;
+        space->exec.singleton_init_cap = new_cap;
     }
     slot->state = YK_SINGLETON_INITIALIZING;
-    space->singleton_init_stack[space->singleton_init_len++] = slot;
+    space->exec.singleton_init_stack[space->exec.singleton_init_len++] = slot;
 }
 
 void ykrt_singleton_finish_init(YkSpace* space, YkSingletonSlot* slot, void* instance) {
@@ -3935,15 +3964,15 @@ void ykrt_singleton_finish_init(YkSpace* space, YkSingletonSlot* slot, void* ins
     }
     slot->instance = instance;
     slot->state = YK_SINGLETON_READY;
-    if (space->singleton_init_len > 0u && space->singleton_init_stack[space->singleton_init_len - 1u] == slot) {
-        --space->singleton_init_len;
+    if (space->exec.singleton_init_len > 0u && space->exec.singleton_init_stack[space->exec.singleton_init_len - 1u] == slot) {
+        --space->exec.singleton_init_len;
     } else {
-        for (uint32_t i = space->singleton_init_len; i > 0u; --i) {
-            if (space->singleton_init_stack[i - 1u] == slot) {
-                for (uint32_t j = i - 1u; j + 1u < space->singleton_init_len; ++j) {
-                    space->singleton_init_stack[j] = space->singleton_init_stack[j + 1u];
+        for (uint32_t i = space->exec.singleton_init_len; i > 0u; --i) {
+            if (space->exec.singleton_init_stack[i - 1u] == slot) {
+                for (uint32_t j = i - 1u; j + 1u < space->exec.singleton_init_len; ++j) {
+                    space->exec.singleton_init_stack[j] = space->exec.singleton_init_stack[j + 1u];
                 }
-                --space->singleton_init_len;
+                --space->exec.singleton_init_len;
                 break;
             }
         }
@@ -3994,11 +4023,11 @@ void yk_call_native(YkSpace* space, YkNativeFn fn, void* args, void* ret) {
     }
     int is_std_leaf = is_std_internal_native(fn);
     if (!is_std_leaf) {
-        ++space->native_depth;
+        ++space->exec.native_depth;
     }
     fn(space, args, ret);
-    if (!is_std_leaf && space->native_depth > 0u) {
-        --space->native_depth;
+    if (!is_std_leaf && space->exec.native_depth > 0u) {
+        --space->exec.native_depth;
     }
 }
 
@@ -4208,13 +4237,13 @@ YkStatus ykrt_space_verify_body_contract(YkSpace* space, const char* importer_na
 
 void yk_external_enter(YkSpace* space) {
     if (space != NULL) {
-        ++space->native_depth;
+        ++space->exec.native_depth;
     }
 }
 
 void yk_external_leave(YkSpace* space) {
-    if (space != NULL && space->native_depth > 0u) {
-        --space->native_depth;
+    if (space != NULL && space->exec.native_depth > 0u) {
+        --space->exec.native_depth;
     }
 }
 
@@ -4288,23 +4317,23 @@ void yk_frame_push(YkSpace* space, YkFrame* frame) {
     volatile uint8_t stack_probe = 0;
     uintptr_t sp = (uintptr_t)(&stack_probe);
     (void)stack_probe;
-    if (space->stack_low_limit != 0u && space->stack_high_limit > space->stack_low_limit) {
-        uintptr_t avail = space->stack_high_limit - space->stack_low_limit;
+    if (space->exec.stack_low_limit != 0u && space->exec.stack_high_limit > space->exec.stack_low_limit) {
+        uintptr_t avail = space->exec.stack_high_limit - space->exec.stack_low_limit;
         uintptr_t margin = (avail > (YKRT_STACK_SAFETY_MARGIN * 2u)) ? YKRT_STACK_SAFETY_MARGIN : (avail / 4u);
-        uintptr_t safe_floor = space->stack_low_limit + margin;
+        uintptr_t safe_floor = space->exec.stack_low_limit + margin;
         if (sp <= safe_floor) {
             yk_panic(space, "stack overflow");
         }
     }
-    frame->prev = space->top_frame;
-    space->top_frame = frame;
+    frame->prev = space->exec.top_frame;
+    space->exec.top_frame = frame;
 }
 
 void yk_frame_pop(YkSpace* space, YkFrame* frame) {
     if (space == NULL || frame == NULL) {
         return;
     }
-    space->top_frame = frame->prev;
+    space->exec.top_frame = frame->prev;
 }
 
 void yk_check_stack_margin(YkSpace* space, size_t needed_bytes) {
@@ -4314,10 +4343,10 @@ void yk_check_stack_margin(YkSpace* space, size_t needed_bytes) {
     volatile uint8_t stack_probe = 0;
     uintptr_t sp = (uintptr_t)(&stack_probe);
     (void)stack_probe;
-    if (space->stack_low_limit != 0u && space->stack_high_limit > space->stack_low_limit) {
-        uintptr_t avail = space->stack_high_limit - space->stack_low_limit;
+    if (space->exec.stack_low_limit != 0u && space->exec.stack_high_limit > space->exec.stack_low_limit) {
+        uintptr_t avail = space->exec.stack_high_limit - space->exec.stack_low_limit;
         uintptr_t margin = (avail > (YKRT_STACK_SAFETY_MARGIN * 2u)) ? YKRT_STACK_SAFETY_MARGIN : (avail / 4u);
-        uintptr_t safe_floor = space->stack_low_limit + margin;
+        uintptr_t safe_floor = space->exec.stack_low_limit + margin;
         if (sp <= safe_floor || (sp - safe_floor) <= needed_bytes) {
             yk_panic(space, "stack overflow");
         }
@@ -4355,7 +4384,7 @@ _Noreturn void yk_panic(YkSpace* space, const char* message) {
         YkStackFrameInfo stack_buf[64];
         YkStackFrameInfo* frames = stack_buf;
         uint32_t frame_count = 0;
-        const YkFrame* cur = space->top_frame;
+        const YkFrame* cur = space->exec.top_frame;
         while (cur != NULL) {
             ++frame_count;
             cur = cur->prev;
@@ -4368,7 +4397,7 @@ _Noreturn void yk_panic(YkSpace* space, const char* message) {
                 hook_cap = 64u;
             }
         }
-        cur = space->top_frame;
+        cur = space->exec.top_frame;
         uint32_t idx = 0;
         uint32_t printed = 0;
         uint32_t bottom_start = (frame_count > 72u) ? (frame_count - 8u) : frame_count;
@@ -4397,8 +4426,8 @@ _Noreturn void yk_panic(YkSpace* space, const char* message) {
         if (frames != stack_buf) {
             free(frames);
         }
-        if (space->unwind_top != NULL && space->native_depth == space->unwind_top->native_depth_watermark) {
-            longjmp(space->unwind_top->buf, 1);
+        if (space->exec.unwind_top != NULL && space->exec.native_depth == space->exec.unwind_top->native_depth_watermark) {
+            longjmp(space->exec.unwind_top->buf, 1);
         }
     } else {
         fflush(stderr);
@@ -5607,7 +5636,7 @@ YkStatus yk_space_copy_value(YkSpace* src_space, YkSpace* dst_space, const char*
     YkUnwindEntry entry;
     unwind_init_entry(dst_space, &entry);
     entry.temp_alloc = heap_combo;
-    dst_space->unwind_top = &entry;
+    dst_space->exec.unwind_top = &entry;
     ykrt_space_enter(dst_space);
 
     if (setjmp(entry.buf) != 0) {
@@ -5620,15 +5649,15 @@ YkStatus yk_space_copy_value(YkSpace* src_space, YkSpace* dst_space, const char*
     copy_frame.fn = &g_yk_copy_value_frame_info;
     copy_frame.nroots = (uint32_t)needed_roots;
     copy_frame.roots = (needed_roots > 0u) ? root_slots : NULL;
-    copy_frame.prev = dst_space->top_frame;
-    dst_space->top_frame = &copy_frame;
+    copy_frame.prev = dst_space->exec.top_frame;
+    dst_space->exec.top_frame = &copy_frame;
 
     YkCrossCopyExecCtx exec_ctx = {src_space, dst_space, root_slots, needed_roots, 0u};
     YkStatus cst = execute_cross_space_copy_text(&exec_ctx, type_sig, src_val, staging);
 
-    dst_space->top_frame = copy_frame.prev;
+    dst_space->exec.top_frame = copy_frame.prev;
     ykrt_space_leave(dst_space);
-    dst_space->unwind_top = entry.prev;
+    dst_space->exec.unwind_top = entry.prev;
 
     if (cst == YK_OK) {
         memcpy(dst_val, staging, stage_bytes);
@@ -5650,10 +5679,10 @@ static void ykrt_host_closure_entry(YkSpace* space, void* env_ptr, void* vm_ctx,
     YkFrame frame = {NULL, &info, 1, 1u, &env_ptr, 0u, 0u, NULL};
     yk_frame_push(space, &frame);
     const void* const* caps = (env->captured_ref_count > 0u) ? (const void* const*)env->captured_refs : NULL;
-    ++space->native_depth;
+    ++space->exec.native_depth;
     env->fn(space, env->user_data, caps, env->captured_ref_count, (void*)args, ret);
-    if (space->native_depth > 0u) {
-        --space->native_depth;
+    if (space->exec.native_depth > 0u) {
+        --space->exec.native_depth;
     }
     const char* ret_sig = NULL;
     size_t ret_len = 0u;
@@ -5759,8 +5788,8 @@ YkStatus yk_closure_from_host(YkSpace* space, const YkHostFuncSig* sig, YkHostCl
     tmp_frame.fn = &g_yk_host_closure_alloc_frame_info;
     tmp_frame.nroots = root_count;
     tmp_frame.roots = root_slots;
-    tmp_frame.prev = space->top_frame;
-    space->top_frame = &tmp_frame;
+    tmp_frame.prev = space->exec.top_frame;
+    space->exec.top_frame = &tmp_frame;
 
     size_t extra_refs = (captured_ref_count > 1u) ? (size_t)(captured_ref_count - 1u) : 0u;
     size_t env_bytes = sizeof(YkHostClosureEnv) + (extra_refs * sizeof(void*));
@@ -5777,7 +5806,7 @@ YkStatus yk_closure_from_host(YkSpace* space, const YkHostFuncSig* sig, YkHostCl
 
     YkClosure* closure = yk_closure_new(space, ykrt_host_closure_entry, env, sig->param_count, env->owned_type_sig);
 
-    space->top_frame = tmp_frame.prev;
+    space->exec.top_frame = tmp_frame.prev;
     free(heap_roots);
     *out_closure = closure;
     return YK_OK;
@@ -6095,13 +6124,13 @@ void ykrt_space_rebind_aot_vm_imports(YkSpace* space) {
     }
 }
 
-YkStatus ykrt_space_run_protected_hot_swap_init(YkSpace* space, YkStatus (*init_cb)(YkSpace* space, void* ctx), void* ctx) {
-    if (space == NULL || init_cb == NULL) {
+YkStatus ykrt_space_run_protected(YkSpace* space, YkStatus (*fn)(YkSpace* space, void* ctx), void* ctx) {
+    if (space == NULL || fn == NULL) {
         return YK_ERR_INVALID_ARG;
     }
     YkUnwindEntry entry;
     unwind_init_entry(space, &entry);
-    space->unwind_top = &entry;
+    space->exec.unwind_top = &entry;
     ykrt_space_enter(space);
 
     if (setjmp(entry.buf) != 0) {
@@ -6109,10 +6138,10 @@ YkStatus ykrt_space_run_protected_hot_swap_init(YkSpace* space, YkStatus (*init_
         return YK_ERR_PANIC;
     }
 
-    YkStatus st = init_cb(space, ctx);
+    YkStatus st = fn(space, ctx);
 
     ykrt_space_leave(space);
-    space->unwind_top = entry.prev;
+    space->exec.unwind_top = entry.prev;
     if (entry.temp_alloc != NULL) {
         free(entry.temp_alloc);
         entry.temp_alloc = NULL;
@@ -6147,7 +6176,7 @@ YkStatus ykrt_space_hot_replace_modules_proven(YkSpace* space, const YkBytecodeP
         }
     }
 
-    if (space->enter_depth != 0u || space->native_depth != 0u || ykrt_space_has_active_frames(space) || space->active_callbacks != NULL || space->unwind_top != NULL) {
+    if (space->exec.enter_depth != 0u || space->exec.native_depth != 0u || ykrt_space_has_active_frames(space) || space->exec.active_callbacks != NULL || space->exec.unwind_top != NULL) {
         ykrt_space_set_error(space, "hot-replace requires a quiescent safe point with no active frames or callbacks");
         return YK_ERR_DENIED;
     }
