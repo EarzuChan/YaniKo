@@ -1,4 +1,4 @@
-// M4ex2 Phase 3: @External zero-copy Array<T>(?), Slice<T>(?), MutableSlice<T>(?)
+// @External zero-copy Array<T>(?), Slice<T>(?), MutableSlice<T>(?)
 
 @Align(64)
 struct WideNode(var a: Int, var b: Int)

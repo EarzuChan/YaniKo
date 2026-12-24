@@ -1,0 +1,15 @@
+class Cell<T>(var v: T)
+class Item(val n: Int)
+
+inline fun <T> assign(dst: Cell<T>, value: T) {
+    dst.v = value
+}
+
+fun main() {
+    val first = Item(1)
+    val second = Item(7)
+    val cell = run { Cell(first).also { q -> q.v = second } }
+    println(cell.v.n)
+    assign(cell, first)
+    println(cell.v.n)
+}

@@ -1,5 +1,6 @@
 #include "common/manifest.hpp"
 #include "test_framework.hpp"
+#include "temp_dir.hpp"
 #include "yaniko/bind.hpp"
 #include "yaniko/compiler.h"
 #include "yaniko/runtime.h"
@@ -99,11 +100,9 @@ std::vector<uint8_t> compileModToBytecode(const std::string& modName, const std:
 
 } // namespace
 
-YK_TEST(m4_yani_yaml_strict_1_2_parsing_and_validation) {
-    fs::path tmpRoot = fs::temp_directory_path() / ("yk_yaml_test_" + std::to_string(GetCurrentProcessId()));
-    std::error_code ec;
-    fs::remove_all(tmpRoot, ec);
-    fs::create_directories(tmpRoot, ec);
+YK_TEST(yani_yaml_strict_1_2_parsing_and_validation) {
+    yk::test::TempDirGuard temp("manifest");
+    const auto& tmpRoot = temp.dir;
 
     // 1. 合法清单（简写依赖 + api: true 内联与块映射 + external_dirs）
     {
@@ -189,11 +188,9 @@ external_dirs:
         YK_ASSERT_FALSE(yk::loadModuleGraph(fakeStd.string(), YK_DEFAULT_STD_DIR, g, err));
         YK_ASSERT_CONTAINS(err, "reserved");
     }
-
-    fs::remove_all(tmpRoot, ec);
 }
 
-YK_TEST(m4_private_dep_isolation_and_two_tier_std) {
+YK_TEST(private_dep_isolation_and_two_tier_std) {
     const std::string privSrc = R"(
 public class Secret(public val code: Int)
 public class PrivGen<T>(public val item: T)
@@ -283,7 +280,7 @@ public fun secretVal(): Int = 99
     }
 }
 
-YK_TEST(m4_contract_fingerprints_and_missing_dep_rejection) {
+YK_TEST(contract_fingerprints_and_missing_dep_rejection) {
     const std::string baseV1 = R"(
 public struct Metrics(public val count: Int)
 public fun compute(x: Int): Int = x * 2
@@ -380,10 +377,9 @@ public inline fun fastAdd(x: Int): Int = x + 99
     }
 }
 
-YK_TEST(m4_diamond_multimodule_four_way_ykn_ykb_interop) {
-    fs::path tmpRoot = fs::temp_directory_path() / ("yk_diamond_" + std::to_string(GetCurrentProcessId()));
-    std::error_code ec;
-    fs::remove_all(tmpRoot, ec);
+YK_TEST(diamond_multimodule_four_way_ykn_ykb_interop) {
+    yk::test::TempDirGuard temp("diamond");
+    const auto& tmpRoot = temp.dir;
 
     // 构造菱形工程：base <- left (api: true) & right (private) <- app
     writeTextFile(tmpRoot / "base" / "yaniko.module.yaml", "name: base\nversion: 1.0.0\n");
@@ -508,14 +504,11 @@ fun main(): Int = runDiamond()
     YK_ASSERT_EQ(runCombo(false, false, false, true, true), expected);
     // 4. .ykb 依赖 .ykn（app.ykb -> left.ykn/right.ykb -> base.ykn -> std.ykn）
     YK_ASSERT_EQ(runCombo(true, true, true, false, false), expected);
-
-    fs::remove_all(tmpRoot, ec);
 }
 
-YK_TEST(m4_multimodule_align_spread_churn_and_transitive_priv_isolation) {
-    fs::path tmpRoot = fs::temp_directory_path() / ("yk_m4_edges_" + std::to_string(GetCurrentProcessId()));
-    std::error_code ec;
-    fs::remove_all(tmpRoot, ec);
+YK_TEST(multimodule_align_spread_churn_and_transitive_priv_isolation) {
+    yk::test::TempDirGuard temp("edges");
+    const auto& tmpRoot = temp.dir;
 
     fs::path yaniExe = fs::path(YK_DEFAULT_BIN_DIR) / "yani.exe";
 
@@ -629,8 +622,6 @@ fun main(): Int {
     YK_ASSERT_EQ(runPair(true, true), 176);
     YK_ASSERT_EQ(runPair(true, false), 176);
     YK_ASSERT_EQ(runPair(false, true), 176);
-
-    fs::remove_all(tmpRoot, ec);
 }
 
 namespace {
@@ -650,9 +641,8 @@ void testCrossNativeAdd(YkSpace* sp, void* args, void* ret) {
 } // namespace
 
 YK_TEST(bugfix_cross_module_const_external_mutptr_and_dep_layout) {
-    fs::path tmpRoot = fs::temp_directory_path() / ("yk_bugfix_mm_" + std::to_string(GetCurrentProcessId()));
-    std::error_code ec;
-    fs::remove_all(tmpRoot, ec);
+    yk::test::TempDirGuard temp("dependencies");
+    const auto& tmpRoot = temp.dir;
     fs::path yaniExe = fs::path(YK_DEFAULT_BIN_DIR) / "yani.exe";
     fs::path extDllDir = fs::path(YK_DEFAULT_BIN_DIR).parent_path() / "ext_test_dll";
     yk_vm_install();
@@ -965,11 +955,9 @@ public class WinBox(public val id: Int) {
             yk_space_destroy(sp);
         }
     }
-
-    fs::remove_all(tmpRoot, ec);
 }
 
-YK_TEST(m4ex2_phase1_multimodule_zeroed_checks) {
+YK_TEST(multimodule_zeroed_checks) {
     std::string libDepSrc = R"(
 namespace z_lib
 
@@ -993,10 +981,9 @@ internal struct InternalOnly(public val a: Int)
     checkWithLib("import z_lib.*\nfun main() { val arr = InlineArray<HiddenFieldPub, 2>() }\n", false, "not visible at call site");
 }
 
-YK_TEST(m4ex2_phase2_multimodule_array_and_list) {
-    fs::path tmpRoot = fs::temp_directory_path() / "yk_m4ex2_p2_mm_9900";
-    std::error_code ec;
-    fs::remove_all(tmpRoot, ec);
+YK_TEST(multimodule_array_and_list) {
+    yk::test::TempDirGuard temp("array");
+    const auto& tmpRoot = temp.dir;
 
     fs::path yaniExe = fs::path(YK_DEFAULT_BIN_DIR) / "yani.exe";
     YK_ASSERT_TRUE(fs::exists(yaniExe));
@@ -1080,11 +1067,9 @@ fun main(): Int {
     YK_ASSERT_EQ(runPair(false, true), 11111);
 }
 
-YK_TEST(m4ex2_phase3_multimodule_slice_and_sort) {
-    fs::path tmpRoot = fs::temp_directory_path() / "yk_m4ex2_p3_mm_9901";
-    std::error_code ec;
-    fs::remove_all(tmpRoot, ec);
-    fs::create_directories(tmpRoot, ec);
+YK_TEST(multimodule_slice_and_sort) {
+    yk::test::TempDirGuard temp("slice");
+    const auto& tmpRoot = temp.dir;
     fs::path yaniExe = fs::path(YK_DEFAULT_BIN_DIR) / "yani.exe";
     fs::path extDllDir = fs::path(YK_DEFAULT_BIN_DIR).parent_path() / "ext_test_dll";
 

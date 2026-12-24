@@ -1,4 +1,4 @@
-// M4ex2 Phase 2: indexed for loop lowering on Array<T> and ArrayList<T>
+// indexed for loop lowering on Array<T> and ArrayList<T>
 
 data struct Pair2(val a: Int, val b: String)
 

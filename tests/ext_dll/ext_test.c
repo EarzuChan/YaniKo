@@ -250,7 +250,7 @@ YK_EXT_EXPORT uint64_t yk_ext_ptr_addr(const void* p) {
     return (uint64_t)(uintptr_t)p;
 }
 
-/* M4ex2 三期：Array / Slice / MutableSlice 零拷贝缓冲与高对齐结构体跨步测试 */
+/* Array / Slice / MutableSlice 零拷贝缓冲与高对齐结构体跨步测试 */
 YK_EXT_EXPORT int32_t yk_ext_sum_i32_ptr_opt(const int32_t* arr, int32_t count) {
     if (arr == NULL) {
         return -777;
@@ -300,7 +300,7 @@ YK_EXT_EXPORT int32_t yk_ext_bump_aligned64(uint8_t* buf, int32_t count, int32_t
     return sum;
 }
 
-/* M4ex3：结构体字段内嵌裸指针（双 NUL 宽多串、UTF-8、切片、64B 对齐纯值、可写输出缓冲）与边界指针解码测试 */
+/* 结构体字段内嵌裸指针（双 NUL 宽多串、UTF-8、切片、64B 对齐纯值、可写输出缓冲）与边界指针解码测试 */
 typedef struct YkExtFfiAlignedSub {
     int64_t id;
     int32_t flags;
@@ -402,7 +402,7 @@ YK_EXT_EXPORT uint32_t yk_ext_get_last_error_val(void) {
     return GetLastError();
 }
 
-/* M6.3：双模原生函数指针回调互操作测试驱动 */
+/* 双模原生函数指针回调互操作测试驱动 */
 typedef uint8_t (*YkExtEnumCb)(int32_t idx, const char* c_name, const uint16_t* w_tag, intptr_t ctx);
 typedef intptr_t (*YkExtWndProcCb)(intptr_t hwnd, uint32_t msg, uintptr_t wparam, intptr_t lparam);
 typedef int32_t (*YkExtReenterCb)(int32_t depth, int32_t seed);

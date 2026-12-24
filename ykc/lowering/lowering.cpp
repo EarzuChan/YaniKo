@@ -4991,7 +4991,8 @@ uint32_t Lowering::lowerLocalFuncCallExpr(const HirExpr& expr) {
     size_t userParamCount = totalParamCount - m_localFuncCaptures[expr.symbolId].size();
     std::vector<uint32_t> argLocals(totalParamCount, INVALID_LIR_ID);
     const std::vector<uint32_t>* savedCallSlots = m_curCallParamSlots;
-    const auto& targetFn = (liftedId >= m_numBaseLirFuncs) ? m_liftedFuncs[liftedId - m_numBaseLirFuncs] : m_mod->functions[liftedId];
+    // 递归降级实参时可能追加闭包并使原函数引用失效
+    auto targetFn = [&]() -> const LirFunction& { return (liftedId >= m_numBaseLirFuncs) ? m_liftedFuncs[liftedId - m_numBaseLirFuncs] : m_mod->functions[liftedId]; };
     for (const auto& ca : expr.callArgs) {
         m_curCallParamSlots = ca.defaultSlot ? &argLocals : savedCallSlots;
         uint32_t v = lowerExpr(*ca.value);
@@ -4999,7 +5000,7 @@ uint32_t Lowering::lowerLocalFuncCallExpr(const HirExpr& expr) {
             m_curCallParamSlots = savedCallSlots;
             return INVALID_LIR_ID;
         }
-        TypeId pt = (ca.paramIndex < targetFn.paramTypes.size()) ? targetFn.paramTypes[ca.paramIndex] : ca.value->type;
+        TypeId pt = (ca.paramIndex < targetFn().paramTypes.size()) ? targetFn().paramTypes[ca.paramIndex] : ca.value->type;
         argLocals[ca.paramIndex] = ensureUnitLocal(v, pt, expr.loc);
     }
     m_curCallParamSlots = savedCallSlots;
@@ -5009,7 +5010,7 @@ uint32_t Lowering::lowerLocalFuncCallExpr(const HirExpr& expr) {
             if (!isCurrentOpen()) {
                 return INVALID_LIR_ID;
             }
-            TypeId pt = ((userParamCount + ci) < targetFn.paramTypes.size()) ? targetFn.paramTypes[userParamCount + ci] : expr.closureCaptureExprs[ci]->type;
+            TypeId pt = ((userParamCount + ci) < targetFn().paramTypes.size()) ? targetFn().paramTypes[userParamCount + ci] : expr.closureCaptureExprs[ci]->type;
             argLocals[userParamCount + ci] = ensureUnitLocal(v, pt, expr.loc);
         }
     } else {

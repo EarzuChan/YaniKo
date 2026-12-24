@@ -1,4 +1,4 @@
-// M4ex2 Phase 2: first-class Array<T>, emptyArray, arrayOf, vararg/listOf/emptyList, and @Align structs
+// first-class Array<T>, emptyArray, arrayOf, vararg/listOf/emptyList, and @Align structs
 
 struct InnerPair(var x: Int, var y: Int)
 

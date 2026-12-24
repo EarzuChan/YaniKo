@@ -3772,7 +3772,8 @@ std::unique_ptr<HirExpr> TypeChecker::checkWhenExpr(const AstExpr& expr, TypeId 
         for (size_t ei = 0; ei < out->whenEntries.size(); ++ei) {
             auto& he = out->whenEntries[ei];
             if (he.body && !exprAlwaysDiverges(*he.body)) {
-                he.body = coerceExprToType(std::move(he.body), out->type, he.body->loc, nullptr);
+                const auto bodyLoc = he.body->loc;
+                he.body = coerceExprToType(std::move(he.body), out->type, bodyLoc, nullptr);
             }
         }
     }

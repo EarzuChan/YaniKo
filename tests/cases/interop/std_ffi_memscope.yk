@@ -1,4 +1,4 @@
-// M4ex3：std.ffi memScope / pin / pinValue / 字符串解码 / 字节搬运与结构体内嵌裸指针双模验证
+// std.ffi memScope / pin / pinValue / 字符串解码 / 字节搬运与结构体内嵌裸指针双模验证
 
 import std.ffi.*
 

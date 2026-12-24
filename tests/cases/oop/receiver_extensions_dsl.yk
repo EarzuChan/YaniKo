@@ -1,4 +1,4 @@
-// M4 一期综合测试：带接收者函数类型、顶层/成员扩展函数与属性、annotation class、@DslMarker 与 this@Label
+// 带接收者函数类型、顶层/成员扩展函数与属性、annotation class、@DslMarker 与 this@Label
 
 enum Level {
     LOW,

@@ -160,7 +160,15 @@ int main(int argc, char** argv) {
             extDllPath = argv[++i];
         } else if (arg == "--aot") {
             runAot = true;
+        } else {
+            std::cerr << "Invalid test argument: " << arg << "\n";
+            return 2;
         }
+    }
+
+    if (yaniExe.empty() != casesDir.empty() || (runAot && (casesDir.empty() || yaniHostExe.empty()))) {
+        std::cerr << "Incomplete case runner arguments\n";
+        return 2;
     }
 
     int unitPassed = 0;
@@ -199,5 +207,9 @@ int main(int argc, char** argv) {
     }
     std::cout << "\n";
 
+    if (unitPassed + unitFailed == 0 || (!casesDir.empty() && caseStats.total == 0)) {
+        std::cerr << "No matching tests found\n";
+        return 2;
+    }
     return (unitFailed == 0 && caseStats.failed == 0 && smokeOk) ? 0 : 1;
 }

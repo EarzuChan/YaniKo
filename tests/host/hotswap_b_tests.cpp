@@ -1,5 +1,5 @@
-#include "batch7_common.hpp"
-#include "batch7r_tests.h"
+#include "host_support.hpp"
+#include "host_groups.h"
 
 #include "yaniko/dev.h"
 
@@ -33,7 +33,7 @@ void nativeTickInit(YkSpace*, void*, void* ret) {
 void bindTickInit(YkSpace* sp, const char* mod) {
     const YkHostFuncSig sig{0u, 0u, nullptr, "Int"};
     std::string sym = std::string(mod) + ".tick_init";
-    B7_REQUIRE(yk_space_bind_native(sp, sym.c_str(), nativeTickInit, &sig) == YK_OK);
+    HOST_REQUIRE(yk_space_bind_native(sp, sym.c_str(), nativeTickInit, &sig) == YK_OK);
 }
 
 /* 在直接 VM 与 ykdev 两条路径上断言同一不兼容修改被静态拒绝且英文原因一致、候选零初始化、代数不变、后续合法编辑可恢复 */
@@ -55,78 +55,78 @@ void expectRejectParity(const std::string& label, const std::string& mod, const 
 
     // 1. 直接 VM 路径
     {
-        YkSpace* sp = b7::newVmSpace();
+        YkSpace* sp = hosttest::newVmSpace();
         bindTickInit(sp, mod.c_str());
         if (bindAddedVal) {
             int32_t val = 77;
-            B7_REQUIRE(yk_space_provide_val(sp, (mod + ".added_val").c_str(), "Int", &val, sizeof(val)) == YK_OK);
+            HOST_REQUIRE(yk_space_provide_val(sp, (mod + ".added_val").c_str(), "Int", &val, sizeof(val)) == YK_OK);
         }
-        B7_REQUIRE(b7::loadVm(sp, mod, fullV1) == YK_OK);
-        B7_EXPECT(b7::callInt(sp, mod.c_str(), "probe") == expectedBefore, label + " vm before");
+        HOST_REQUIRE(hosttest::loadVm(sp, mod, fullV1) == YK_OK);
+        HOST_EXPECT(hosttest::callInt(sp, mod.c_str(), "probe") == expectedBefore, label + " vm before");
         if (gcBefore) {
-            B7_REQUIRE(yk_gc_collect(sp) == YK_OK);
+            HOST_REQUIRE(yk_gc_collect(sp) == YK_OK);
         }
         g_initHits = 0;
-        YkStatus st = b7::hotReplace(sp, mod, badWithInit);
-        vmReason = b7::lastError(sp);
-        B7_EXPECT(st == YK_ERR_BAD_MODULE, label + " vm rejected: " + vmReason);
-        B7_EXPECT(g_initHits == 0, label + " vm candidate init never ran");
-        B7_EXPECT(vmReason.find(mustContain) != std::string::npos, label + " vm reason contains '" + mustContain + "': " + vmReason);
-        B7_EXPECT(b7::callInt(sp, mod.c_str(), "probe") == expectedBefore, label + " vm old version intact");
-        YkStatus rst = b7::hotReplace(sp, mod, recWithInit);
-        B7_EXPECT(rst == YK_OK, label + " vm recovery: " + b7::lastError(sp));
-        B7_EXPECT(b7::callInt(sp, mod.c_str(), "probe") == expectedRecovered, label + " vm recovered value");
-        B7_REQUIRE(yk_space_destroy(sp) == YK_OK);
+        YkStatus st = hosttest::hotReplace(sp, mod, badWithInit);
+        vmReason = hosttest::lastError(sp);
+        HOST_EXPECT(st == YK_ERR_BAD_MODULE, label + " vm rejected: " + vmReason);
+        HOST_EXPECT(g_initHits == 0, label + " vm candidate init never ran");
+        HOST_EXPECT(vmReason.find(mustContain) != std::string::npos, label + " vm reason contains '" + mustContain + "': " + vmReason);
+        HOST_EXPECT(hosttest::callInt(sp, mod.c_str(), "probe") == expectedBefore, label + " vm old version intact");
+        YkStatus rst = hosttest::hotReplace(sp, mod, recWithInit);
+        HOST_EXPECT(rst == YK_OK, label + " vm recovery: " + hosttest::lastError(sp));
+        HOST_EXPECT(hosttest::callInt(sp, mod.c_str(), "probe") == expectedRecovered, label + " vm recovered value");
+        HOST_REQUIRE(yk_space_destroy(sp) == YK_OK);
     }
 
     // 2. ykdev 会话路径
     {
-        YkSpace* sp = b7::newVmSpace();
+        YkSpace* sp = hosttest::newVmSpace();
         bindTickInit(sp, mod.c_str());
         if (bindAddedVal) {
             int32_t val = 77;
-            B7_REQUIRE(yk_space_provide_val(sp, (mod + ".added_val").c_str(), "Int", &val, sizeof(val)) == YK_OK);
+            HOST_REQUIRE(yk_space_provide_val(sp, (mod + ".added_val").c_str(), "Int", &val, sizeof(val)) == YK_OK);
         }
         YkDevSessionOptions opts{};
         opts.enable_file_watcher = 0;
         YkDevSession* dev = yk_dev_session_create(sp, &opts);
-        B7_REQUIRE(dev != nullptr);
+        HOST_REQUIRE(dev != nullptr);
         YkSourceFile sf1{"Main.yk", fullV1.data(), fullV1.size()};
         YkDevModuleSpec spec{};
         spec.module_name = mod.c_str();
         spec.memory_files = &sf1;
         spec.memory_file_count = 1u;
-        B7_REQUIRE(yk_dev_add_bytecode_module(dev, &spec) == YK_OK);
-        B7_REQUIRE(yk_dev_load_modules(dev) == YK_OK);
+        HOST_REQUIRE(yk_dev_add_bytecode_module(dev, &spec) == YK_OK);
+        HOST_REQUIRE(yk_dev_load_modules(dev) == YK_OK);
         uint64_t g0 = yk_dev_generation(dev);
-        B7_EXPECT(b7::callInt(sp, mod.c_str(), "probe") == expectedBefore, label + " dev before");
+        HOST_EXPECT(hosttest::callInt(sp, mod.c_str(), "probe") == expectedBefore, label + " dev before");
         if (gcBefore) {
-            B7_REQUIRE(yk_gc_collect(sp) == YK_OK);
+            HOST_REQUIRE(yk_gc_collect(sp) == YK_OK);
         }
         g_initHits = 0;
         YkSourceFile sfBad{"Main.yk", badWithInit.data(), badWithInit.size()};
-        B7_REQUIRE(yk_dev_set_module_sources(dev, mod.c_str(), &sfBad, 1u) == YK_OK);
+        HOST_REQUIRE(yk_dev_set_module_sources(dev, mod.c_str(), &sfBad, 1u) == YK_OK);
         const YkDevEvent* ev = nullptr;
         YkDevStatus dst = yk_dev_wait_and_poll(dev, 60000u, &ev);
         devReason = (ev != nullptr && ev->message != nullptr) ? std::string(ev->message) : std::string();
-        B7_EXPECT(dst == YK_DEV_STATUS_RESTART_REQUIRED, label + " dev rejected: " + devReason);
-        B7_EXPECT(yk_dev_generation(dev) == g0, label + " dev generation unchanged");
-        B7_EXPECT(g_initHits == 0, label + " dev candidate init never ran");
-        B7_EXPECT(devReason.find(mustContain) != std::string::npos, label + " dev reason contains '" + mustContain + "': " + devReason);
-        B7_EXPECT(b7::callInt(sp, mod.c_str(), "probe") == expectedBefore, label + " dev old version intact");
+        HOST_EXPECT(dst == YK_DEV_STATUS_RESTART_REQUIRED, label + " dev rejected: " + devReason);
+        HOST_EXPECT(yk_dev_generation(dev) == g0, label + " dev generation unchanged");
+        HOST_EXPECT(g_initHits == 0, label + " dev candidate init never ran");
+        HOST_EXPECT(devReason.find(mustContain) != std::string::npos, label + " dev reason contains '" + mustContain + "': " + devReason);
+        HOST_EXPECT(hosttest::callInt(sp, mod.c_str(), "probe") == expectedBefore, label + " dev old version intact");
 
         YkSourceFile sfRec{"Main.yk", recWithInit.data(), recWithInit.size()};
-        B7_REQUIRE(yk_dev_set_module_sources(dev, mod.c_str(), &sfRec, 1u) == YK_OK);
+        HOST_REQUIRE(yk_dev_set_module_sources(dev, mod.c_str(), &sfRec, 1u) == YK_OK);
         YkDevStatus rst = yk_dev_wait_and_poll(dev, 60000u, &ev);
-        B7_EXPECT(rst == YK_DEV_STATUS_APPLIED, label + " dev recovery: " + ((ev != nullptr && ev->message != nullptr) ? std::string(ev->message) : std::string()));
-        B7_EXPECT(yk_dev_generation(dev) == g0 + 1u, label + " dev generation incremented");
-        B7_EXPECT(b7::callInt(sp, mod.c_str(), "probe") == expectedRecovered, label + " dev recovered value");
+        HOST_EXPECT(rst == YK_DEV_STATUS_APPLIED, label + " dev recovery: " + ((ev != nullptr && ev->message != nullptr) ? std::string(ev->message) : std::string()));
+        HOST_EXPECT(yk_dev_generation(dev) == g0 + 1u, label + " dev generation incremented");
+        HOST_EXPECT(hosttest::callInt(sp, mod.c_str(), "probe") == expectedRecovered, label + " dev recovered value");
         yk_dev_session_destroy(dev);
-        B7_REQUIRE(yk_space_destroy(sp) == YK_OK);
+        HOST_REQUIRE(yk_space_destroy(sp) == YK_OK);
     }
 
     // 直接 VM 报错在共享理由外仅多出模块前缀，验证两者核心英文原因严格同源一致
-    B7_EXPECT(!devReason.empty() && vmReason.find(devReason) != std::string::npos, label + " vm/dev reason parity: vm='" + vmReason + "' dev='" + devReason + "'");
+    HOST_EXPECT(!devReason.empty() && vmReason.find(devReason) != std::string::npos, label + " vm/dev reason parity: vm='" + vmReason + "' dev='" + devReason + "'");
 }
 
 void runPositiveMatrix() {
@@ -219,24 +219,24 @@ public fun readAdded(): Int = addedVal
 
     // 同时验证直接 VM 与 ykdev
     auto runOne = [&](bool viaDev) {
-        YkSpace* sp = b7::newVmSpace();
+        YkSpace* sp = hosttest::newVmSpace();
         int32_t seed = 7;
-        B7_REQUIRE(yk_space_provide_val(sp, "hsb_pos.extra_seed", "Int", &seed, sizeof(seed)) == YK_OK);
+        HOST_REQUIRE(yk_space_provide_val(sp, "hsb_pos.extra_seed", "Int", &seed, sizeof(seed)) == YK_OK);
         YkDevSession* dev = nullptr;
         if (viaDev) {
             YkDevSessionOptions opts{};
             opts.enable_file_watcher = 0;
             dev = yk_dev_session_create(sp, &opts);
-            B7_REQUIRE(dev != nullptr);
+            HOST_REQUIRE(dev != nullptr);
             YkSourceFile sf{"Main.yk", v1.data(), v1.size()};
             YkDevModuleSpec spec{};
             spec.module_name = "hsb_pos";
             spec.memory_files = &sf;
             spec.memory_file_count = 1u;
-            B7_REQUIRE(yk_dev_add_bytecode_module(dev, &spec) == YK_OK);
-            B7_REQUIRE(yk_dev_load_modules(dev) == YK_OK);
+            HOST_REQUIRE(yk_dev_add_bytecode_module(dev, &spec) == YK_OK);
+            HOST_REQUIRE(yk_dev_load_modules(dev) == YK_OK);
         } else {
-            B7_REQUIRE(b7::loadVm(sp, "hsb_pos", v1) == YK_OK);
+            HOST_REQUIRE(hosttest::loadVm(sp, "hsb_pos", v1) == YK_OK);
         }
 
         // 修改运行态 state: 10 -> 42
@@ -244,30 +244,30 @@ public fun readAdded(): Int = addedVal
         const YkHostFuncSig bumpSig{0u, 1u, &intT, "Int"};
         int32_t d = 32;
         int32_t s = 0;
-        B7_REQUIRE(yk_space_call(sp, "hsb_pos", "bumpState", &bumpSig, &d, &s) == YK_OK);
-        B7_EXPECT(s == 42, label + " state bumped");
+        HOST_REQUIRE(yk_space_call(sp, "hsb_pos", "bumpState", &bumpSig, &d, &s) == YK_OK);
+        HOST_EXPECT(s == 42, label + " state bumped");
         // v1: helper(4+1)=10, held()=6, state=42, makePair()=(4+5)=9 => 67
-        B7_EXPECT(b7::callInt(sp, "hsb_pos", "probe") == 67, label + " v1 probe");
+        HOST_EXPECT(hosttest::callInt(sp, "hsb_pos", "probe") == 67, label + " v1 probe");
 
         if (viaDev) {
             YkSourceFile sf2{"Main.yk", v2.data(), v2.size()};
-            B7_REQUIRE(yk_dev_set_module_sources(dev, "hsb_pos", &sf2, 1u) == YK_OK);
+            HOST_REQUIRE(yk_dev_set_module_sources(dev, "hsb_pos", &sf2, 1u) == YK_OK);
             const YkDevEvent* ev = nullptr;
             YkDevStatus dst = yk_dev_wait_and_poll(dev, 60000u, &ev);
-            B7_EXPECT(dst == YK_DEV_STATUS_APPLIED, label + " dev apply: " + ((ev != nullptr && ev->message != nullptr) ? std::string(ev->message) : std::string()));
-            B7_EXPECT(yk_dev_generation(dev) == 2u, label + " dev gen 2");
+            HOST_EXPECT(dst == YK_DEV_STATUS_APPLIED, label + " dev apply: " + ((ev != nullptr && ev->message != nullptr) ? std::string(ev->message) : std::string()));
+            HOST_EXPECT(yk_dev_generation(dev) == 2u, label + " dev gen 2");
         } else {
-            YkStatus st = b7::hotReplace(sp, "hsb_pos", v2);
-            B7_EXPECT(st == YK_OK, label + " vm apply: " + b7::lastError(sp));
+            YkStatus st = hosttest::hotReplace(sp, "hsb_pos", v2);
+            HOST_EXPECT(st == YK_OK, label + " vm apply: " + hosttest::lastError(sp));
         }
 
         // v2: helper(4+10)=42, held()=25, state=42(保留!), makePair()=9, newHelper(0)=1, nonVirtualExtra()=11 => 130
-        B7_EXPECT(b7::callInt(sp, "hsb_pos", "probe") == 130, label + (viaDev ? " dev" : " vm") + " v2 probe keeps state and enters new bodies");
-        B7_EXPECT(b7::callInt(sp, "hsb_pos", "readAdded") == 113, label + (viaDev ? " dev" : " vm") + " added singleton/native/type initialized");
+        HOST_EXPECT(hosttest::callInt(sp, "hsb_pos", "probe") == 130, label + (viaDev ? " dev" : " vm") + " v2 probe keeps state and enters new bodies");
+        HOST_EXPECT(hosttest::callInt(sp, "hsb_pos", "readAdded") == 113, label + (viaDev ? " dev" : " vm") + " added singleton/native/type initialized");
         if (dev != nullptr) {
             yk_dev_session_destroy(dev);
         }
-        B7_REQUIRE(yk_space_destroy(sp) == YK_OK);
+        HOST_REQUIRE(yk_space_destroy(sp) == YK_OK);
     };
     runOne(false);
     runOne(true);
@@ -405,12 +405,12 @@ void runAnonymousAndCaptureMatrix() {
         std::string label = "B4 nested lambda";
         const std::string v1 = "namespace hsb_nl\nfun mk(): () -> Int { val a = 2; val b = 3; return { val g: () -> Int = { a + 1 }; g() + 10 } }\nval h = mk()\npublic fun probe(): Int = h()\n";
         const std::string v2Ok = "namespace hsb_nl\nfun mk(): () -> Int { val a = 2; val b = 3; return { val g: () -> Int = { a + 5 }; g() + 20 } }\nval h = mk()\npublic fun probe(): Int = h()\n";
-        YkSpace* sp = b7::newVmSpace();
-        B7_REQUIRE(b7::loadVm(sp, "hsb_nl", v1) == YK_OK);
-        B7_EXPECT(b7::callInt(sp, "hsb_nl", "probe") == 13, label + " before");
-        B7_EXPECT(b7::hotReplace(sp, "hsb_nl", v2Ok) == YK_OK, label + " unique body edit ok: " + b7::lastError(sp));
-        B7_EXPECT(b7::callInt(sp, "hsb_nl", "probe") == 27, label + " after");
-        B7_REQUIRE(yk_space_destroy(sp) == YK_OK);
+        YkSpace* sp = hosttest::newVmSpace();
+        HOST_REQUIRE(hosttest::loadVm(sp, "hsb_nl", v1) == YK_OK);
+        HOST_EXPECT(hosttest::callInt(sp, "hsb_nl", "probe") == 13, label + " before");
+        HOST_EXPECT(hosttest::hotReplace(sp, "hsb_nl", v2Ok) == YK_OK, label + " unique body edit ok: " + hosttest::lastError(sp));
+        HOST_EXPECT(hosttest::callInt(sp, "hsb_nl", "probe") == 27, label + " after");
+        HOST_REQUIRE(yk_space_destroy(sp) == YK_OK);
 
         expectRejectParity("B4 nested capture change", "hsb_nc", "namespace hsb_nc\nfun mk(): () -> Int { val a = 2; val b = 3; return { val g: () -> Int = { a + 1 }; g() } }\nval h = mk()\npublic fun probe(): Int = h()\n",
                            "namespace hsb_nc\nfun mk(): () -> Int { val a = 2; val b = 3; return { val g: () -> Int = { b + 1 }; g() } }\nval h = mk()\npublic fun probe(): Int = h()\n",
@@ -423,12 +423,12 @@ void runAnonymousAndCaptureMatrix() {
         const std::string v1 = "namespace hsb_sam\nfun interface Adder { fun add(x: Int): Int }\nfun use(a: Adder, v: Int): Int = a.add(v)\nfun mk(): Int { val c = 5; return use({ x: Int -> x + c }, 2) }\npublic fun probe(): Int = mk()\n";
         const std::string v2Ok =
             "namespace hsb_sam\nfun interface Adder { fun add(x: Int): Int }\nfun use(a: Adder, v: Int): Int = a.add(v)\nfun mk(): Int { val c = 5; return use({ x: Int -> x * 2 + c }, 2) }\npublic fun probe(): Int = mk()\n";
-        YkSpace* sp = b7::newVmSpace();
-        B7_REQUIRE(b7::loadVm(sp, "hsb_sam", v1) == YK_OK);
-        B7_EXPECT(b7::callInt(sp, "hsb_sam", "probe") == 7, label + " before");
-        B7_EXPECT(b7::hotReplace(sp, "hsb_sam", v2Ok) == YK_OK, label + " unique edit ok: " + b7::lastError(sp));
-        B7_EXPECT(b7::callInt(sp, "hsb_sam", "probe") == 9, label + " after");
-        B7_REQUIRE(yk_space_destroy(sp) == YK_OK);
+        YkSpace* sp = hosttest::newVmSpace();
+        HOST_REQUIRE(hosttest::loadVm(sp, "hsb_sam", v1) == YK_OK);
+        HOST_EXPECT(hosttest::callInt(sp, "hsb_sam", "probe") == 7, label + " before");
+        HOST_EXPECT(hosttest::hotReplace(sp, "hsb_sam", v2Ok) == YK_OK, label + " unique edit ok: " + hosttest::lastError(sp));
+        HOST_EXPECT(hosttest::callInt(sp, "hsb_sam", "probe") == 9, label + " after");
+        HOST_REQUIRE(yk_space_destroy(sp) == YK_OK);
 
         expectRejectParity("B4 sam insert before", "hsb_si",
                            "namespace hsb_si\nfun interface Adder { fun add(x: Int): Int }\nfun use(a: Adder, v: Int): Int = a.add(v)\nfun mk(): Int { val c = 5; return use({ x: Int -> x + c }, 2) }\npublic fun probe(): Int = mk()\n",
@@ -443,12 +443,12 @@ void runAnonymousAndCaptureMatrix() {
         std::string label = "B4 object expression";
         const std::string v1 = "namespace hsb_obj\ninterface G { fun v(): Int }\nfun mk(): G { val c = 3; return object : G { override fun v(): Int = c + 1 } }\nval h = mk()\npublic fun probe(): Int = h.v()\n";
         const std::string v2Ok = "namespace hsb_obj\ninterface G { fun v(): Int }\nfun mk(): G { val c = 3; return object : G { override fun v(): Int = c + 10 } }\nval h = mk()\npublic fun probe(): Int = h.v()\n";
-        YkSpace* sp = b7::newVmSpace();
-        B7_REQUIRE(b7::loadVm(sp, "hsb_obj", v1) == YK_OK);
-        B7_EXPECT(b7::callInt(sp, "hsb_obj", "probe") == 4, label + " before");
-        B7_EXPECT(b7::hotReplace(sp, "hsb_obj", v2Ok) == YK_OK, label + " unique edit ok: " + b7::lastError(sp));
-        B7_EXPECT(b7::callInt(sp, "hsb_obj", "probe") == 13, label + " after");
-        B7_REQUIRE(yk_space_destroy(sp) == YK_OK);
+        YkSpace* sp = hosttest::newVmSpace();
+        HOST_REQUIRE(hosttest::loadVm(sp, "hsb_obj", v1) == YK_OK);
+        HOST_EXPECT(hosttest::callInt(sp, "hsb_obj", "probe") == 4, label + " before");
+        HOST_EXPECT(hosttest::hotReplace(sp, "hsb_obj", v2Ok) == YK_OK, label + " unique edit ok: " + hosttest::lastError(sp));
+        HOST_EXPECT(hosttest::callInt(sp, "hsb_obj", "probe") == 13, label + " after");
+        HOST_REQUIRE(yk_space_destroy(sp) == YK_OK);
 
         expectRejectParity("B4 reorder object exprs", "hsb_or",
                            "namespace hsb_or\ninterface G { fun v(): Int }\nfun mk(): Int { val c = 1; val a = object : G { override fun v(): Int = c + 1 }; val b = object : G { override fun v(): Int = c + 2 }; return a.v() * 10 + b.v() "
@@ -462,15 +462,15 @@ void runAnonymousAndCaptureMatrix() {
 }
 
 /* W02：共享泛型函数、泛型类方法及闭包捕获保留逻辑类型参数来源（<A, B> 区分，覆盖推断/显式/varbox/嵌套/返回类型/同实参实例化） */
-void runW02SharedGenericParamOriginMatrix() {
+void runSharedGenericParamOriginMatrix() {
     auto expectRejectWithFresh = [](const std::string& label, const std::string& mod, const std::string& v1, const std::string& badV2, const std::string& recV3, int32_t expectedFresh, int32_t expectedBefore, int32_t expectedRec,
                                     const std::string& mustContain) {
         // 先验证新空间直接装载 v2 的真实观察值（排除编译错误或无关检查导致拒绝）
         {
-            YkSpace* sp = b7::newVmSpace();
-            B7_EXPECT(b7::loadVm(sp, mod, badV2) == YK_OK, label + " fresh v2 loads: " + b7::lastError(sp));
-            B7_EXPECT(b7::callInt(sp, mod.c_str(), "probe") == expectedFresh, label + " fresh v2 value");
-            B7_REQUIRE(yk_space_destroy(sp) == YK_OK);
+            YkSpace* sp = hosttest::newVmSpace();
+            HOST_EXPECT(hosttest::loadVm(sp, mod, badV2) == YK_OK, label + " fresh v2 loads: " + hosttest::lastError(sp));
+            HOST_EXPECT(hosttest::callInt(sp, mod.c_str(), "probe") == expectedFresh, label + " fresh v2 value");
+            HOST_REQUIRE(yk_space_destroy(sp) == YK_OK);
         }
         expectRejectParity(label, mod, v1, badV2, recV3, mustContain, expectedBefore, expectedRec);
     };
@@ -543,27 +543,27 @@ void runW02SharedGenericParamOriginMatrix() {
                                "val t1 = T<String, Item>(\"x\", Item(1))\nval t2 = T<Item, String>(Item(2), \"y\")\n"
                                "fun <A: AnyRef, B: AnyRef> get(a: A, b: B): A { val tmp = a; return tmp }\n"
                                "public fun probe(): Int = t1.tag() + t2.tag() + (if ((get<String, Item>(\"s\", Item(3)) as AnyRef) is String) 20 else 0)\n";
-        YkSpace* sp = b7::newVmSpace();
-        B7_REQUIRE(b7::loadVm(sp, "hsb_w2ok", v1) == YK_OK);
-        B7_EXPECT(b7::callInt(sp, "hsb_w2ok", "probe") == 12, "W02 positive before");
-        B7_EXPECT(b7::hotReplace(sp, "hsb_w2ok", v2) == YK_OK, "W02 positive body edit allowed: " + b7::lastError(sp));
-        B7_EXPECT(b7::callInt(sp, "hsb_w2ok", "probe") == 30, "W02 positive after");
-        B7_REQUIRE(yk_space_destroy(sp) == YK_OK);
+        YkSpace* sp = hosttest::newVmSpace();
+        HOST_REQUIRE(hosttest::loadVm(sp, "hsb_w2ok", v1) == YK_OK);
+        HOST_EXPECT(hosttest::callInt(sp, "hsb_w2ok", "probe") == 12, "W02 positive before");
+        HOST_EXPECT(hosttest::hotReplace(sp, "hsb_w2ok", v2) == YK_OK, "W02 positive body edit allowed: " + hosttest::lastError(sp));
+        HOST_EXPECT(hosttest::callInt(sp, "hsb_w2ok", "probe") == 30, "W02 positive after");
+        HOST_REQUIRE(yk_space_destroy(sp) == YK_OK);
     }
 }
 
 /* W03：兄弟作用域同名变量与绑定方法引用接收者来源区分 */
-void runW03CaptureAndBoundRefOriginMatrix() {
+void runCaptureAndBoundRefOriginMatrix() {
     // 1. sibling2：两个 if/else 分支均声明同名 x，交换哪支捕获 x
     {
         const std::string v1 = "namespace hsb_w3s2\nfun mk(p: Boolean): () -> Int { if (p) { val x = 1; return { x } } else { val x = 2; return { 7 } } }\nval held = mk(true)\npublic fun probe(): Int = held()\n";
         const std::string v2 = "namespace hsb_w3s2\nfun mk(p: Boolean): () -> Int { if (p) { val x = 1; return { 7 } } else { val x = 2; return { x + 100 } } }\nval held = mk(true)\npublic fun probe(): Int = held()\n";
         const std::string v3 = "namespace hsb_w3s2\nfun mk(p: Boolean): () -> Int { if (p) { val x = 1; return { x + 10 } } else { val x = 2; return { 7 } } }\nval held = mk(true)\npublic fun probe(): Int = held()\n";
         {
-            YkSpace* sp = b7::newVmSpace();
-            B7_REQUIRE(b7::loadVm(sp, "hsb_w3s2", v2) == YK_OK);
-            B7_EXPECT(b7::callInt(sp, "hsb_w3s2", "probe") == 7, "W03 sibling2 fresh v2 value");
-            B7_REQUIRE(yk_space_destroy(sp) == YK_OK);
+            YkSpace* sp = hosttest::newVmSpace();
+            HOST_REQUIRE(hosttest::loadVm(sp, "hsb_w3s2", v2) == YK_OK);
+            HOST_EXPECT(hosttest::callInt(sp, "hsb_w3s2", "probe") == 7, "W03 sibling2 fresh v2 value");
+            HOST_REQUIRE(yk_space_destroy(sp) == YK_OK);
         }
         expectRejectParity("W03 sibling2 if/else same name", "hsb_w3s2", v1, v2, v3, "lambda", 1, 11);
     }
@@ -592,10 +592,10 @@ void runW03CaptureAndBoundRefOriginMatrix() {
         const std::string v2Bad = "namespace hsb_w3b\nclass C(val n: Int) { fun get(): Int = n + 100 }\nfun mk(): () -> Int { val a = C(1); val b = C(2); return b::get }\nval held = mk()\npublic fun probe(): Int = held()\n";
         const std::string v2Ok = "namespace hsb_w3b\nclass C(val n: Int) { fun get(): Int = n + 100 }\nfun mk(): () -> Int { val a = C(1); val b = C(2); return a::get }\nval held = mk()\npublic fun probe(): Int = held()\n";
         {
-            YkSpace* sp = b7::newVmSpace();
-            B7_REQUIRE(b7::loadVm(sp, "hsb_w3b", v2Bad) == YK_OK);
-            B7_EXPECT(b7::callInt(sp, "hsb_w3b", "probe") == 102, "W03 bound fresh v2 value");
-            B7_REQUIRE(yk_space_destroy(sp) == YK_OK);
+            YkSpace* sp = hosttest::newVmSpace();
+            HOST_REQUIRE(hosttest::loadVm(sp, "hsb_w3b", v2Bad) == YK_OK);
+            HOST_EXPECT(hosttest::callInt(sp, "hsb_w3b", "probe") == 102, "W03 bound fresh v2 value");
+            HOST_REQUIRE(yk_space_destroy(sp) == YK_OK);
         }
         expectRejectParity("W03 bound method ref a->b", "hsb_w3b", v1, v2Bad, v2Ok, "function reference adapter", 1, 101);
     }
@@ -615,12 +615,12 @@ void runW03CaptureAndBoundRefOriginMatrix() {
     {
         const std::string v1 = "namespace hsb_w3ok\nclass C(val n: Int) { fun get(): Int = n }\nfun mk(): () -> Int { val a = C(1); return a::get }\nval held = mk()\npublic fun probe(): Int = held()\n";
         const std::string v2 = "namespace hsb_w3ok\nclass C(val n: Int) { fun get(): Int = n + 50 }\nfun mk(): () -> Int { val unused = 999; val a = C(1); return a::get }\nval held = mk()\npublic fun probe(): Int = held()\n";
-        YkSpace* sp = b7::newVmSpace();
-        B7_REQUIRE(b7::loadVm(sp, "hsb_w3ok", v1) == YK_OK);
-        B7_EXPECT(b7::callInt(sp, "hsb_w3ok", "probe") == 1, "W03 positive before");
-        B7_EXPECT(b7::hotReplace(sp, "hsb_w3ok", v2) == YK_OK, "W03 positive unrelated local allowed: " + b7::lastError(sp));
-        B7_EXPECT(b7::callInt(sp, "hsb_w3ok", "probe") == 51, "W03 positive after");
-        B7_REQUIRE(yk_space_destroy(sp) == YK_OK);
+        YkSpace* sp = hosttest::newVmSpace();
+        HOST_REQUIRE(hosttest::loadVm(sp, "hsb_w3ok", v1) == YK_OK);
+        HOST_EXPECT(hosttest::callInt(sp, "hsb_w3ok", "probe") == 1, "W03 positive before");
+        HOST_EXPECT(hosttest::hotReplace(sp, "hsb_w3ok", v2) == YK_OK, "W03 positive unrelated local allowed: " + hosttest::lastError(sp));
+        HOST_EXPECT(hosttest::callInt(sp, "hsb_w3ok", "probe") == 51, "W03 positive after");
+        HOST_REQUIRE(yk_space_destroy(sp) == YK_OK);
     }
 
     // 同签名闭包经局部函数分别捕获 a、b，调换位置后仍能凭来源唯一对应
@@ -639,30 +639,30 @@ public fun probe(): Int = held() * 100 + mk()()
 )";
         const auto v1 = head + "    val f: () -> Int = { left() }\n    val g: () -> Int = { right() }\n" + tail;
         const auto v2 = head + "    val f: () -> Int = { right() + 20 }\n    val g: () -> Int = { left() + 10 }\n" + tail;
-        YkSpace* sp = b7::newVmSpace();
-        B7_REQUIRE(b7::loadVm(sp, "hsb_move", v1) == YK_OK);
-        B7_EXPECT(b7::callInt(sp, "hsb_move", "probe") == 101, "distinct captures before replacement");
-        B7_REQUIRE(b7::hotReplace(sp, "hsb_move", v2) == YK_OK);
-        B7_EXPECT(b7::callInt(sp, "hsb_move", "probe") == 1122, "old closure uses updated left body, new closure uses right body");
-        B7_REQUIRE(yk_space_destroy(sp) == YK_OK);
+        YkSpace* sp = hosttest::newVmSpace();
+        HOST_REQUIRE(hosttest::loadVm(sp, "hsb_move", v1) == YK_OK);
+        HOST_EXPECT(hosttest::callInt(sp, "hsb_move", "probe") == 101, "distinct captures before replacement");
+        HOST_REQUIRE(hosttest::hotReplace(sp, "hsb_move", v2) == YK_OK);
+        HOST_EXPECT(hosttest::callInt(sp, "hsb_move", "probe") == 1122, "old closure uses updated left body, new closure uses right body");
+        HOST_REQUIRE(yk_space_destroy(sp) == YK_OK);
 
-        sp = b7::newVmSpace();
+        sp = hosttest::newVmSpace();
         YkDevSession* dev = yk_dev_session_create(sp, nullptr);
-        B7_REQUIRE(dev != nullptr);
+        HOST_REQUIRE(dev != nullptr);
         YkSourceFile before{"Main.yk", v1.data(), v1.size()};
         YkSourceFile after{"Main.yk", v2.data(), v2.size()};
         YkDevModuleSpec spec{};
         spec.module_name = "hsb_move";
         spec.memory_files = &before;
         spec.memory_file_count = 1u;
-        B7_REQUIRE(yk_dev_add_bytecode_module(dev, &spec) == YK_OK);
-        B7_REQUIRE(yk_dev_load_modules(dev) == YK_OK);
-        B7_EXPECT(b7::callInt(sp, "hsb_move", "probe") == 101, "dev distinct captures before replacement");
-        B7_REQUIRE(yk_dev_set_module_sources(dev, "hsb_move", &after, 1u) == YK_OK);
-        B7_REQUIRE(yk_dev_wait_and_poll(dev, 60000u, nullptr) == YK_DEV_STATUS_APPLIED);
-        B7_EXPECT(b7::callInt(sp, "hsb_move", "probe") == 1122, "dev held follows a, fresh follows b");
+        HOST_REQUIRE(yk_dev_add_bytecode_module(dev, &spec) == YK_OK);
+        HOST_REQUIRE(yk_dev_load_modules(dev) == YK_OK);
+        HOST_EXPECT(hosttest::callInt(sp, "hsb_move", "probe") == 101, "dev distinct captures before replacement");
+        HOST_REQUIRE(yk_dev_set_module_sources(dev, "hsb_move", &after, 1u) == YK_OK);
+        HOST_REQUIRE(yk_dev_wait_and_poll(dev, 60000u, nullptr) == YK_DEV_STATUS_APPLIED);
+        HOST_EXPECT(hosttest::callInt(sp, "hsb_move", "probe") == 1122, "dev held follows a, fresh follows b");
         yk_dev_session_destroy(dev);
-        B7_REQUIRE(yk_space_destroy(sp) == YK_OK);
+        HOST_REQUIRE(yk_space_destroy(sp) == YK_OK);
     }
 }
 
@@ -733,18 +733,18 @@ val sItem = Split<Item>(Item(1))
 
 public fun probe(): Int = sStr.kind() * 10 + sItem.kind()
 )";
-        YkSpace* sp = b7::newVmSpace();
-        B7_EXPECT(b7::loadVm(sp, "hsb_ri", v1) == YK_OK, label + " fresh load succeeds: " + b7::lastError(sp));
-        B7_EXPECT(b7::callInt(sp, "hsb_ri", "probe") == 12, label + " Split<String> and Split<Item> coexist");
-        YkStatus badStrSt = b7::hotReplace(sp, "hsb_ri", v2BadStr);
-        B7_EXPECT(badStrSt == YK_ERR_BAD_MODULE, label + " incompatible inferred field on Split<String> rejected: " + b7::lastError(sp));
-        YkStatus badItemSt = b7::hotReplace(sp, "hsb_ri", v2BadItem);
-        B7_EXPECT(badItemSt == YK_ERR_BAD_MODULE, label + " incompatible inferred field on Split<Item> rejected: " + b7::lastError(sp));
-        B7_EXPECT(b7::callInt(sp, "hsb_ri", "probe") == 12, label + " old instances intact");
-        YkStatus recSt = b7::hotReplace(sp, "hsb_ri", v2Recover);
-        B7_EXPECT(recSt == YK_OK, label + " compatible body edit allowed: " + b7::lastError(sp));
-        B7_EXPECT(b7::callInt(sp, "hsb_ri", "probe") == 34, label + " updated bodies active");
-        B7_REQUIRE(yk_space_destroy(sp) == YK_OK);
+        YkSpace* sp = hosttest::newVmSpace();
+        HOST_EXPECT(hosttest::loadVm(sp, "hsb_ri", v1) == YK_OK, label + " fresh load succeeds: " + hosttest::lastError(sp));
+        HOST_EXPECT(hosttest::callInt(sp, "hsb_ri", "probe") == 12, label + " Split<String> and Split<Item> coexist");
+        YkStatus badStrSt = hosttest::hotReplace(sp, "hsb_ri", v2BadStr);
+        HOST_EXPECT(badStrSt == YK_ERR_BAD_MODULE, label + " incompatible inferred field on Split<String> rejected: " + hosttest::lastError(sp));
+        YkStatus badItemSt = hosttest::hotReplace(sp, "hsb_ri", v2BadItem);
+        HOST_EXPECT(badItemSt == YK_ERR_BAD_MODULE, label + " incompatible inferred field on Split<Item> rejected: " + hosttest::lastError(sp));
+        HOST_EXPECT(hosttest::callInt(sp, "hsb_ri", "probe") == 12, label + " old instances intact");
+        YkStatus recSt = hosttest::hotReplace(sp, "hsb_ri", v2Recover);
+        HOST_EXPECT(recSt == YK_OK, label + " compatible body edit allowed: " + hosttest::lastError(sp));
+        HOST_EXPECT(hosttest::callInt(sp, "hsb_ri", "probe") == 34, label + " updated bodies active");
+        HOST_REQUIRE(yk_space_destroy(sp) == YK_OK);
     }
     // 跨模块不同实例化顺序也不得产生虚假冲突
     {
@@ -763,27 +763,27 @@ public class Split<T : AnyRef>(public val v: T) {
         const std::string appItem = "namespace w04a\nimport w04dep.*\nval si = Split<Item>(Item(1))\npublic fun probe(): Int = si.kind()\n";
         const std::string appStr = "namespace w04b\nimport w04dep.*\nval ss = Split<String>(\"ok\")\npublic fun probe(): Int = ss.kind()\n";
         for (bool itemFirst : {false, true}) {
-            YkSpace* sp = b7::newVmSpace();
-            B7_REQUIRE(b7::loadVm(sp, "w04dep", depSrc) == YK_OK);
+            YkSpace* sp = hosttest::newVmSpace();
+            HOST_REQUIRE(hosttest::loadVm(sp, "w04dep", depSrc) == YK_OK);
             if (itemFirst) {
-                auto modA = b7::compileVmWithDep("w04a", appItem, "w04dep", depSrc);
-                auto modB = b7::compileVmWithDep("w04b", appStr, "w04dep", depSrc);
-                B7_EXPECT(yk_space_load_module(sp, modA.data(), modA.size(), nullptr, 0u) == YK_OK, "W04 cross-mod item-first a: " + b7::lastError(sp));
-                B7_EXPECT(yk_space_load_module(sp, modB.data(), modB.size(), nullptr, 0u) == YK_OK, "W04 cross-mod item-first b: " + b7::lastError(sp));
+                auto modA = hosttest::compileVmWithDep("w04a", appItem, "w04dep", depSrc);
+                auto modB = hosttest::compileVmWithDep("w04b", appStr, "w04dep", depSrc);
+                HOST_EXPECT(yk_space_load_module(sp, modA.data(), modA.size(), nullptr, 0u) == YK_OK, "W04 cross-mod item-first a: " + hosttest::lastError(sp));
+                HOST_EXPECT(yk_space_load_module(sp, modB.data(), modB.size(), nullptr, 0u) == YK_OK, "W04 cross-mod item-first b: " + hosttest::lastError(sp));
             } else {
-                auto modB = b7::compileVmWithDep("w04b", appStr, "w04dep", depSrc);
-                auto modA = b7::compileVmWithDep("w04a", appItem, "w04dep", depSrc);
-                B7_EXPECT(yk_space_load_module(sp, modB.data(), modB.size(), nullptr, 0u) == YK_OK, "W04 cross-mod str-first b: " + b7::lastError(sp));
-                B7_EXPECT(yk_space_load_module(sp, modA.data(), modA.size(), nullptr, 0u) == YK_OK, "W04 cross-mod str-first a: " + b7::lastError(sp));
+                auto modB = hosttest::compileVmWithDep("w04b", appStr, "w04dep", depSrc);
+                auto modA = hosttest::compileVmWithDep("w04a", appItem, "w04dep", depSrc);
+                HOST_EXPECT(yk_space_load_module(sp, modB.data(), modB.size(), nullptr, 0u) == YK_OK, "W04 cross-mod str-first b: " + hosttest::lastError(sp));
+                HOST_EXPECT(yk_space_load_module(sp, modA.data(), modA.size(), nullptr, 0u) == YK_OK, "W04 cross-mod str-first a: " + hosttest::lastError(sp));
             }
-            B7_EXPECT(b7::callInt(sp, "w04a", "probe") == 2 && b7::callInt(sp, "w04b", "probe") == 1, "W04 cross-mod values match");
-            B7_REQUIRE(yk_space_destroy(sp) == YK_OK);
+            HOST_EXPECT(hosttest::callInt(sp, "w04a", "probe") == 2 && hosttest::callInt(sp, "w04b", "probe") == 1, "W04 cross-mod values match");
+            HOST_REQUIRE(yk_space_destroy(sp) == YK_OK);
         }
     }
 }
 
 /* X02：兄弟作用域去除出现序号后依赖结构路径、声明计数与歧义保守拒绝（同时允许无关兄弟插入并覆盖 var/VarBox、局部函数、对象表达式与绑定方法引用） */
-void runX02StructuralCaptureIdentityMatrix() {
+void runStructuralCaptureIdentityMatrix() {
     // 1. 两个完整兄弟 if 重排（iffresh）：拒绝且保留旧回调 t()/f() 返回 1102
     {
         const std::string v1 = "namespace hsb_x2if\n"
@@ -867,32 +867,32 @@ void runX02StructuralCaptureIdentityMatrix() {
                                "val held = mk(true)\n"
                                "public fun probe(): Int = held() * 100 + mk(true)()\n";
         for (bool viaDev : {false, true}) {
-            YkSpace* sp = b7::newVmSpace();
+            YkSpace* sp = hosttest::newVmSpace();
             YkDevSession* dev = nullptr;
             if (viaDev) {
                 dev = yk_dev_session_create(sp, nullptr);
-                B7_REQUIRE(dev != nullptr);
+                HOST_REQUIRE(dev != nullptr);
                 YkSourceFile sf1{"Main.yk", v1.data(), v1.size()};
                 YkDevModuleSpec spec{};
                 spec.module_name = "hsb_x2ins";
                 spec.memory_files = &sf1;
                 spec.memory_file_count = 1u;
-                B7_REQUIRE(yk_dev_add_bytecode_module(dev, &spec) == YK_OK);
-                B7_REQUIRE(yk_dev_load_modules(dev) == YK_OK);
+                HOST_REQUIRE(yk_dev_add_bytecode_module(dev, &spec) == YK_OK);
+                HOST_REQUIRE(yk_dev_load_modules(dev) == YK_OK);
             } else {
-                B7_REQUIRE(b7::loadVm(sp, "hsb_x2ins", v1) == YK_OK);
+                HOST_REQUIRE(hosttest::loadVm(sp, "hsb_x2ins", v1) == YK_OK);
             }
-            B7_EXPECT(b7::callInt(sp, "hsb_x2ins", "probe") == 101, "X02 insert before");
+            HOST_EXPECT(hosttest::callInt(sp, "hsb_x2ins", "probe") == 101, "X02 insert before");
             if (viaDev) {
                 YkSourceFile sf2{"Main.yk", v2.data(), v2.size()};
-                B7_REQUIRE(yk_dev_set_module_sources(dev, "hsb_x2ins", &sf2, 1u) == YK_OK);
-                B7_EXPECT(yk_dev_wait_and_poll(dev, 60000u, nullptr) == YK_DEV_STATUS_APPLIED, "X02 insert dev applied");
+                HOST_REQUIRE(yk_dev_set_module_sources(dev, "hsb_x2ins", &sf2, 1u) == YK_OK);
+                HOST_EXPECT(yk_dev_wait_and_poll(dev, 60000u, nullptr) == YK_DEV_STATUS_APPLIED, "X02 insert dev applied");
                 yk_dev_session_destroy(dev);
             } else {
-                B7_EXPECT(b7::hotReplace(sp, "hsb_x2ins", v2) == YK_OK, "X02 insert vm applied: " + b7::lastError(sp));
+                HOST_EXPECT(hosttest::hotReplace(sp, "hsb_x2ins", v2) == YK_OK, "X02 insert vm applied: " + hosttest::lastError(sp));
             }
-            B7_EXPECT(b7::callInt(sp, "hsb_x2ins", "probe") == 1111, "X02 insert both old and fresh closures return 11");
-            B7_REQUIRE(yk_space_destroy(sp) == YK_OK);
+            HOST_EXPECT(hosttest::callInt(sp, "hsb_x2ins", "probe") == 1111, "X02 insert both old and fresh closures return 11");
+            HOST_REQUIRE(yk_space_destroy(sp) == YK_OK);
         }
     }
 
@@ -1023,39 +1023,39 @@ void runX02StructuralCaptureIdentityMatrix() {
 // 正例：VM 与 ykdev 均放行，且更新前后分别取到期望值
 void expectAllowParity(const std::string& label, const std::string& v1, const std::string& v2, int32_t beforeVal, int32_t afterVal) {
     for (bool viaDev : {false, true}) {
-        YkSpace* sp = b7::newVmSpace();
+        YkSpace* sp = hosttest::newVmSpace();
         if (viaDev) {
             YkDevSessionOptions opts{};
             opts.enable_file_watcher = 0;
             YkDevSession* dev = yk_dev_session_create(sp, &opts);
-            B7_REQUIRE(dev != nullptr);
+            HOST_REQUIRE(dev != nullptr);
             YkSourceFile sf1{"zz.yk", v1.data(), v1.size()};
             YkDevModuleSpec spec{};
             spec.module_name = "zz";
             spec.memory_files = &sf1;
             spec.memory_file_count = 1u;
-            B7_REQUIRE(yk_dev_add_bytecode_module(dev, &spec) == YK_OK);
-            B7_REQUIRE(yk_dev_load_modules(dev) == YK_OK);
+            HOST_REQUIRE(yk_dev_add_bytecode_module(dev, &spec) == YK_OK);
+            HOST_REQUIRE(yk_dev_load_modules(dev) == YK_OK);
             uint64_t g0 = yk_dev_generation(dev);
-            B7_EXPECT(b7::callInt(sp, "zz", "probe") == beforeVal, label + " dev before");
+            HOST_EXPECT(hosttest::callInt(sp, "zz", "probe") == beforeVal, label + " dev before");
             YkSourceFile sf2{"zz.yk", v2.data(), v2.size()};
-            B7_REQUIRE(yk_dev_set_module_sources(dev, "zz", &sf2, 1u) == YK_OK);
+            HOST_REQUIRE(yk_dev_set_module_sources(dev, "zz", &sf2, 1u) == YK_OK);
             const YkDevEvent* ev = nullptr;
             YkDevStatus dst = yk_dev_wait_and_poll(dev, 60000u, &ev);
-            B7_EXPECT(dst == YK_DEV_STATUS_APPLIED && yk_dev_generation(dev) == g0 + 1u, label + " dev allowed");
-            B7_EXPECT(b7::callInt(sp, "zz", "probe") == afterVal, label + " dev after");
+            HOST_EXPECT(dst == YK_DEV_STATUS_APPLIED && yk_dev_generation(dev) == g0 + 1u, label + " dev allowed");
+            HOST_EXPECT(hosttest::callInt(sp, "zz", "probe") == afterVal, label + " dev after");
             yk_dev_session_destroy(dev);
         } else {
-            B7_REQUIRE(b7::loadVm(sp, "zz", v1) == YK_OK);
-            B7_EXPECT(b7::callInt(sp, "zz", "probe") == beforeVal, label + " vm before");
-            B7_EXPECT(b7::hotReplace(sp, "zz", v2) == YK_OK, label + " vm allowed: " + b7::lastError(sp));
-            B7_EXPECT(b7::callInt(sp, "zz", "probe") == afterVal, label + " vm after");
+            HOST_REQUIRE(hosttest::loadVm(sp, "zz", v1) == YK_OK);
+            HOST_EXPECT(hosttest::callInt(sp, "zz", "probe") == beforeVal, label + " vm before");
+            HOST_EXPECT(hosttest::hotReplace(sp, "zz", v2) == YK_OK, label + " vm allowed: " + hosttest::lastError(sp));
+            HOST_EXPECT(hosttest::callInt(sp, "zz", "probe") == afterVal, label + " vm after");
         }
-        B7_REQUIRE(yk_space_destroy(sp) == YK_OK);
+        HOST_REQUIRE(yk_space_destroy(sp) == YK_OK);
     }
 }
 
-void runY01InferredCaptureOriginMatrix() {
+void runInferredCaptureOriginMatrix() {
     auto makeCapSrc = [&](const std::string& extraDecls, const std::string& makeParams, const std::string& xDecl, const std::string& callArgs, const std::string& lamBody) {
         return "namespace zz\n"
                "class Item(val id: Int)\n"
@@ -1154,45 +1154,45 @@ void runY01InferredCaptureOriginMatrix() {
             std::string vmReason;
             std::string devReason;
             for (bool viaDev : {false, true}) {
-                YkSpace* sp = b7::newVmSpace();
+                YkSpace* sp = hosttest::newVmSpace();
                 bindTickInit(sp, "zz");
                 if (viaDev) {
                     YkDevSessionOptions opts{};
                     opts.enable_file_watcher = 0;
                     YkDevSession* dev = yk_dev_session_create(sp, &opts);
-                    B7_REQUIRE(dev != nullptr);
+                    HOST_REQUIRE(dev != nullptr);
                     YkSourceFile sf1{"Main.yk", unkV1.data(), unkV1.size()};
                     YkDevModuleSpec spec{};
                     spec.module_name = "zz";
                     spec.memory_files = &sf1;
                     spec.memory_file_count = 1u;
-                    B7_REQUIRE(yk_dev_add_bytecode_module(dev, &spec) == YK_OK);
-                    B7_REQUIRE(yk_dev_load_modules(dev) == YK_OK);
+                    HOST_REQUIRE(yk_dev_add_bytecode_module(dev, &spec) == YK_OK);
+                    HOST_REQUIRE(yk_dev_load_modules(dev) == YK_OK);
                     uint64_t g0 = yk_dev_generation(dev);
-                    B7_EXPECT(b7::callInt(sp, "zz", "probe") == 2, label + " dev before");
+                    HOST_EXPECT(hosttest::callInt(sp, "zz", "probe") == 2, label + " dev before");
                     g_initHits = 0;
                     YkSourceFile sf2{"Main.yk", cand.data(), cand.size()};
-                    B7_REQUIRE(yk_dev_set_module_sources(dev, "zz", &sf2, 1u) == YK_OK);
+                    HOST_REQUIRE(yk_dev_set_module_sources(dev, "zz", &sf2, 1u) == YK_OK);
                     const YkDevEvent* ev = nullptr;
                     YkDevStatus dst = yk_dev_wait_and_poll(dev, 60000u, &ev);
                     devReason = (ev != nullptr && ev->message != nullptr) ? std::string(ev->message) : std::string();
-                    B7_EXPECT(dst == YK_DEV_STATUS_RESTART_REQUIRED && yk_dev_generation(dev) == g0 && g_initHits == 0, label + " dev rejected: " + devReason);
-                    B7_EXPECT(devReason.find("unproven") != std::string::npos, label + " dev reason contains 'unproven': " + devReason);
-                    B7_EXPECT(b7::callInt(sp, "zz", "probe") == 2, label + " dev old intact");
+                    HOST_EXPECT(dst == YK_DEV_STATUS_RESTART_REQUIRED && yk_dev_generation(dev) == g0 && g_initHits == 0, label + " dev rejected: " + devReason);
+                    HOST_EXPECT(devReason.find("unproven") != std::string::npos, label + " dev reason contains 'unproven': " + devReason);
+                    HOST_EXPECT(hosttest::callInt(sp, "zz", "probe") == 2, label + " dev old intact");
                     yk_dev_session_destroy(dev);
                 } else {
-                    B7_REQUIRE(b7::loadVm(sp, "zz", unkV1) == YK_OK);
-                    B7_EXPECT(b7::callInt(sp, "zz", "probe") == 2, label + " vm before");
+                    HOST_REQUIRE(hosttest::loadVm(sp, "zz", unkV1) == YK_OK);
+                    HOST_EXPECT(hosttest::callInt(sp, "zz", "probe") == 2, label + " vm before");
                     g_initHits = 0;
-                    YkStatus st = b7::hotReplace(sp, "zz", cand);
-                    vmReason = b7::lastError(sp);
-                    B7_EXPECT(st == YK_ERR_BAD_MODULE && g_initHits == 0, label + " vm rejected: " + vmReason);
-                    B7_EXPECT(vmReason.find("unproven") != std::string::npos, label + " vm reason contains 'unproven': " + vmReason);
-                    B7_EXPECT(b7::callInt(sp, "zz", "probe") == 2, label + " vm old intact");
+                    YkStatus st = hosttest::hotReplace(sp, "zz", cand);
+                    vmReason = hosttest::lastError(sp);
+                    HOST_EXPECT(st == YK_ERR_BAD_MODULE && g_initHits == 0, label + " vm rejected: " + vmReason);
+                    HOST_EXPECT(vmReason.find("unproven") != std::string::npos, label + " vm reason contains 'unproven': " + vmReason);
+                    HOST_EXPECT(hosttest::callInt(sp, "zz", "probe") == 2, label + " vm old intact");
                 }
-                B7_REQUIRE(yk_space_destroy(sp) == YK_OK);
+                HOST_REQUIRE(yk_space_destroy(sp) == YK_OK);
             }
-            B7_EXPECT(!devReason.empty() && vmReason.find(devReason) != std::string::npos, label + " vm/dev reason parity");
+            HOST_EXPECT(!devReason.empty() && vmReason.find(devReason) != std::string::npos, label + " vm/dev reason parity");
         }
     }
     // 13. 正例：固定来源仅改闭包实现，及等价显式/推断转换
@@ -1232,9 +1232,9 @@ std::string replaceAll(std::string text, const std::string& from, const std::str
     return text;
 }
 
-// 第十二轮 Z01：接收者经 when 主体、for 循环变量或解构绑定后调用所属泛型类的方法，返回值须取得接收者实参的来源，
+// Z01：接收者经 when 主体、for 循环变量或解构绑定后调用所属泛型类的方法，返回值须取得接收者实参的来源，
 // 被调声明的 O0/F0 不得留在调用方闭包的捕获契约中
-void runZ01ReceiverOriginMatrix() {
+void runReceiverOriginMatrix() {
     const std::string decls = "namespace zz\n"
                               "class Item(val id: Int)\n"
                               "class Hold<V>(val value: V) {\n"
@@ -1368,19 +1368,19 @@ void runZ01ReceiverOriginMatrix() {
     {
         const std::string pick = "fun pick(x: String): String = x\nfun pick(x: AnyRef): Item = Item(9)\n";
         auto unproven = [&](int ret) { return source(topMake, topHeld, "when (val h = Hold(pick(a))) { else -> {\nval x = h.get(1)\n$L} }\n", "a", "y", ret) + pick; };
-        YkSpace* sp = b7::newVmSpace();
-        B7_REQUIRE(b7::loadVm(sp, "zz", unproven(1)) == YK_OK);
-        B7_EXPECT(b7::callInt(sp, "zz", "probe") == 1, "Z01 unproven receiver cold load");
-        B7_EXPECT(b7::hotReplace(sp, "zz", unproven(2)) == YK_ERR_BAD_MODULE, "Z01 unproven receiver rejected");
-        B7_EXPECT(b7::lastError(sp).find("unproven") != std::string::npos, "Z01 unproven receiver reason: " + b7::lastError(sp));
-        B7_EXPECT(b7::callInt(sp, "zz", "probe") == 1, "Z01 unproven receiver old intact");
-        B7_REQUIRE(yk_space_destroy(sp) == YK_OK);
+        YkSpace* sp = hosttest::newVmSpace();
+        HOST_REQUIRE(hosttest::loadVm(sp, "zz", unproven(1)) == YK_OK);
+        HOST_EXPECT(hosttest::callInt(sp, "zz", "probe") == 1, "Z01 unproven receiver cold load");
+        HOST_EXPECT(hosttest::hotReplace(sp, "zz", unproven(2)) == YK_ERR_BAD_MODULE, "Z01 unproven receiver rejected");
+        HOST_EXPECT(hosttest::lastError(sp).find("unproven") != std::string::npos, "Z01 unproven receiver reason: " + hosttest::lastError(sp));
+        HOST_EXPECT(hosttest::callInt(sp, "zz", "probe") == 1, "Z01 unproven receiver old intact");
+        HOST_REQUIRE(yk_space_destroy(sp) == YK_OK);
     }
 }
 
-// 第十三轮 P0：共享泛型函数体更新须对仍可进入该共享体的旧实例安全（涵盖直接路径 v1->v3、三版 GC 路径 v1->v2->GC->v3、
+// P0：共享泛型函数体更新须对仍可进入该共享体的旧实例安全（涵盖直接路径 v1->v3、三版 GC 路径 v1->v2->GC->v3、
 // 闭包与接口双入口、间接流向、嵌套/内联/局部入口、无关安全改体、实例换序与跨模块共享调用）
-void runR13SharedGenericBodySafetyMatrix() {
+void runSharedGenericBodySafetyMatrix() {
     auto compileFailMsg = [](const std::string& mod, const std::string& src) -> std::string {
         std::string filePath = mod + ".yk";
         YkCompileOptions opts{};
@@ -1391,7 +1391,7 @@ void runR13SharedGenericBodySafetyMatrix() {
         opts.mode = YK_COMPILE_BYTECODE;
         opts.arch = YK_ARCH_X64;
         YkCompileResult* res = yk_compile(&opts);
-        B7_REQUIRE(res != nullptr);
+        HOST_REQUIRE(res != nullptr);
         std::string msg;
         if (!yk_compile_succeeded(res)) {
             for (size_t i = 0; i < yk_compile_diag_count(res); ++i) {
@@ -1427,14 +1427,14 @@ void runR13SharedGenericBodySafetyMatrix() {
     auto checkDirectAndThreeStep = [&](const std::string& label, const std::string& v1, const std::string& v2, const std::string& v3, const std::string& invalidSrc, const std::string& recoverV4) {
         // 0. 冷装 v3 必须成功并读到 2；invalid 必须静态编译报错 expected Item, got String
         {
-            YkSpace* sp = b7::newVmSpace();
-            B7_REQUIRE(b7::loadVm(sp, "zz", v3) == YK_OK);
-            B7_EXPECT(b7::callInt(sp, "zz", "probe") == 2, label + " cold v3 probe == 2");
-            B7_REQUIRE(yk_space_destroy(sp) == YK_OK);
+            YkSpace* sp = hosttest::newVmSpace();
+            HOST_REQUIRE(hosttest::loadVm(sp, "zz", v3) == YK_OK);
+            HOST_EXPECT(hosttest::callInt(sp, "zz", "probe") == 2, label + " cold v3 probe == 2");
+            HOST_REQUIRE(yk_space_destroy(sp) == YK_OK);
         }
         if (!invalidSrc.empty()) {
             const std::string err = compileFailMsg("zz", invalidSrc);
-            B7_EXPECT(err.find("Item") != std::string::npos && err.find("String") != std::string::npos, label + " invalid compile error mentions Item/String: " + err);
+            HOST_EXPECT(err.find("Item") != std::string::npos && err.find("String") != std::string::npos, label + " invalid compile error mentions Item/String: " + err);
         }
 
         const std::string f1 = withTickDecl("zz", v1, false);
@@ -1449,68 +1449,68 @@ void runR13SharedGenericBodySafetyMatrix() {
         std::string vmReason;
         std::string devReason;
         for (bool viaDev : {false, true}) {
-            YkSpace* sp = b7::newVmSpace();
+            YkSpace* sp = hosttest::newVmSpace();
             bindTickInit(sp, "zz");
             if (!viaDev) {
-                B7_REQUIRE(b7::loadVm(sp, "zz", f1) == YK_OK);
-                B7_EXPECT(b7::callInt(sp, "zz", "probe") == 2, label + " three vm v1 == 2");
-                B7_EXPECT(b7::hotReplace(sp, "zz", f2) == YK_OK, label + " three vm v1->v2 allowed: " + b7::lastError(sp));
-                B7_EXPECT(b7::callInt(sp, "zz", "probe") == 2, label + " three vm v2 == 2");
-                B7_REQUIRE(yk_gc_collect(sp) == YK_OK);
+                HOST_REQUIRE(hosttest::loadVm(sp, "zz", f1) == YK_OK);
+                HOST_EXPECT(hosttest::callInt(sp, "zz", "probe") == 2, label + " three vm v1 == 2");
+                HOST_EXPECT(hosttest::hotReplace(sp, "zz", f2) == YK_OK, label + " three vm v1->v2 allowed: " + hosttest::lastError(sp));
+                HOST_EXPECT(hosttest::callInt(sp, "zz", "probe") == 2, label + " three vm v2 == 2");
+                HOST_REQUIRE(yk_gc_collect(sp) == YK_OK);
                 g_initHits = 0;
-                YkStatus st = b7::hotReplace(sp, "zz", f3);
-                vmReason = b7::lastError(sp);
-                B7_EXPECT(st == YK_ERR_BAD_MODULE, label + " three vm v2->v3 rejected: " + vmReason);
-                B7_EXPECT(g_initHits == 0, label + " three vm v3 candidate init never ran");
-                B7_EXPECT(vmReason.find("unproven") != std::string::npos, label + " three vm reason contains unproven: " + vmReason);
-                B7_EXPECT(b7::callInt(sp, "zz", "probe") == 2, label + " three vm old still 2");
-                B7_EXPECT(b7::hotReplace(sp, "zz", f4) == YK_OK, label + " three vm recovery ok: " + b7::lastError(sp));
-                B7_EXPECT(b7::callInt(sp, "zz", "probe") == 5, label + " three vm recovered == 5");
+                YkStatus st = hosttest::hotReplace(sp, "zz", f3);
+                vmReason = hosttest::lastError(sp);
+                HOST_EXPECT(st == YK_ERR_BAD_MODULE, label + " three vm v2->v3 rejected: " + vmReason);
+                HOST_EXPECT(g_initHits == 0, label + " three vm v3 candidate init never ran");
+                HOST_EXPECT(vmReason.find("unproven") != std::string::npos, label + " three vm reason contains unproven: " + vmReason);
+                HOST_EXPECT(hosttest::callInt(sp, "zz", "probe") == 2, label + " three vm old still 2");
+                HOST_EXPECT(hosttest::hotReplace(sp, "zz", f4) == YK_OK, label + " three vm recovery ok: " + hosttest::lastError(sp));
+                HOST_EXPECT(hosttest::callInt(sp, "zz", "probe") == 5, label + " three vm recovered == 5");
             } else {
                 YkDevSessionOptions opts{};
                 opts.enable_file_watcher = 0;
                 YkDevSession* dev = yk_dev_session_create(sp, &opts);
-                B7_REQUIRE(dev != nullptr);
+                HOST_REQUIRE(dev != nullptr);
                 YkSourceFile sf1{"Main.yk", f1.data(), f1.size()};
                 YkDevModuleSpec spec{};
                 spec.module_name = "zz";
                 spec.memory_files = &sf1;
                 spec.memory_file_count = 1u;
-                B7_REQUIRE(yk_dev_add_bytecode_module(dev, &spec) == YK_OK);
-                B7_REQUIRE(yk_dev_load_modules(dev) == YK_OK);
-                B7_EXPECT(b7::callInt(sp, "zz", "probe") == 2, label + " three dev v1 == 2");
+                HOST_REQUIRE(yk_dev_add_bytecode_module(dev, &spec) == YK_OK);
+                HOST_REQUIRE(yk_dev_load_modules(dev) == YK_OK);
+                HOST_EXPECT(hosttest::callInt(sp, "zz", "probe") == 2, label + " three dev v1 == 2");
                 uint64_t g1 = yk_dev_generation(dev);
 
                 YkSourceFile sf2{"Main.yk", f2.data(), f2.size()};
-                B7_REQUIRE(yk_dev_set_module_sources(dev, "zz", &sf2, 1u) == YK_OK);
+                HOST_REQUIRE(yk_dev_set_module_sources(dev, "zz", &sf2, 1u) == YK_OK);
                 const YkDevEvent* ev = nullptr;
                 YkDevStatus st2 = yk_dev_wait_and_poll(dev, 60000u, &ev);
-                B7_EXPECT(st2 == YK_DEV_STATUS_APPLIED && yk_dev_generation(dev) == g1 + 1u, label + " three dev v1->v2 applied");
-                B7_EXPECT(b7::callInt(sp, "zz", "probe") == 2, label + " three dev v2 == 2");
+                HOST_EXPECT(st2 == YK_DEV_STATUS_APPLIED && yk_dev_generation(dev) == g1 + 1u, label + " three dev v1->v2 applied");
+                HOST_EXPECT(hosttest::callInt(sp, "zz", "probe") == 2, label + " three dev v2 == 2");
                 uint64_t g2 = yk_dev_generation(dev);
 
-                B7_REQUIRE(yk_gc_collect(sp) == YK_OK);
+                HOST_REQUIRE(yk_gc_collect(sp) == YK_OK);
                 g_initHits = 0;
                 YkSourceFile sf3{"Main.yk", f3.data(), f3.size()};
-                B7_REQUIRE(yk_dev_set_module_sources(dev, "zz", &sf3, 1u) == YK_OK);
+                HOST_REQUIRE(yk_dev_set_module_sources(dev, "zz", &sf3, 1u) == YK_OK);
                 YkDevStatus st3 = yk_dev_wait_and_poll(dev, 60000u, &ev);
                 devReason = (ev != nullptr && ev->message != nullptr) ? std::string(ev->message) : std::string();
-                B7_EXPECT(st3 == YK_DEV_STATUS_RESTART_REQUIRED, label + " three dev v2->v3 rejected: " + devReason);
-                B7_EXPECT(yk_dev_generation(dev) == g2, label + " three dev generation unchanged");
-                B7_EXPECT(g_initHits == 0, label + " three dev v3 candidate init never ran");
-                B7_EXPECT(devReason.find("unproven") != std::string::npos, label + " three dev reason contains unproven: " + devReason);
-                B7_EXPECT(b7::callInt(sp, "zz", "probe") == 2, label + " three dev old still 2");
+                HOST_EXPECT(st3 == YK_DEV_STATUS_RESTART_REQUIRED, label + " three dev v2->v3 rejected: " + devReason);
+                HOST_EXPECT(yk_dev_generation(dev) == g2, label + " three dev generation unchanged");
+                HOST_EXPECT(g_initHits == 0, label + " three dev v3 candidate init never ran");
+                HOST_EXPECT(devReason.find("unproven") != std::string::npos, label + " three dev reason contains unproven: " + devReason);
+                HOST_EXPECT(hosttest::callInt(sp, "zz", "probe") == 2, label + " three dev old still 2");
 
                 YkSourceFile sf4{"Main.yk", f4.data(), f4.size()};
-                B7_REQUIRE(yk_dev_set_module_sources(dev, "zz", &sf4, 1u) == YK_OK);
+                HOST_REQUIRE(yk_dev_set_module_sources(dev, "zz", &sf4, 1u) == YK_OK);
                 YkDevStatus st4 = yk_dev_wait_and_poll(dev, 60000u, &ev);
-                B7_EXPECT(st4 == YK_DEV_STATUS_APPLIED && yk_dev_generation(dev) == g2 + 1u, label + " three dev recovery applied");
-                B7_EXPECT(b7::callInt(sp, "zz", "probe") == 5, label + " three dev recovered == 5");
+                HOST_EXPECT(st4 == YK_DEV_STATUS_APPLIED && yk_dev_generation(dev) == g2 + 1u, label + " three dev recovery applied");
+                HOST_EXPECT(hosttest::callInt(sp, "zz", "probe") == 5, label + " three dev recovered == 5");
                 yk_dev_session_destroy(dev);
             }
-            B7_REQUIRE(yk_space_destroy(sp) == YK_OK);
+            HOST_REQUIRE(yk_space_destroy(sp) == YK_OK);
         }
-        B7_EXPECT(!devReason.empty() && vmReason.find(devReason) != std::string::npos, label + " three vm/dev reason parity");
+        HOST_EXPECT(!devReason.empty() && vmReason.find(devReason) != std::string::npos, label + " three vm/dev reason parity");
     };
 
     // 1. 独立反例 A：closure 入口（无额外签名变化，完整对应 handoff/closure v1/v2/v3/invalid）
@@ -1529,10 +1529,10 @@ void runR13SharedGenericBodySafetyMatrix() {
         const std::string cV3 = replaceAll(cV2, "c.v=b;", "c.v=a;");
         const std::string cInvalid = replaceAll(cV1, "c.v=b;", "c.v=a;");
         const std::string cRec = replaceAll(replaceAll(cV2, "c.v=b; 0", "c.v=b; 5"), "if(o is Item) 2", "if(o is Item) 5");
-        checkDirectAndThreeStep("R13 closure", cV1, cV2, cV3, cInvalid, cRec);
+        checkDirectAndThreeStep("shared body closure", cV1, cV2, cV3, cInvalid, cRec);
 
         // 精度对照：冷装 v2 后更新到 v3 同样保守拒绝
-        expectRejectParity("R13 closure cold v2->v3", "zz", cV2, cV3, cRec, "unproven", 2, 5);
+        expectRejectParity("shared body closure cold v2->v3", "zz", cV2, cV3, cRec, "unproven", 2, 5);
 
         // 正例：冷装 v3 后只改同模块无关函数（make 与闭包体未改），应放行
         const std::string cUnrel1 = cV3 + "public fun tag(): Int = 10\n";
@@ -1540,13 +1540,13 @@ void runR13SharedGenericBodySafetyMatrix() {
         {
             const std::string u1 = replaceAll(cUnrel1, "public fun probe():Int", "fun probeInner():Int") + "public fun probe(): Int = probeInner() + tag()\n";
             const std::string u2 = replaceAll(cUnrel2, "public fun probe():Int", "fun probeInner():Int") + "public fun probe(): Int = probeInner() + tag()\n";
-            expectAllowParity("R13 closure cold v3 unrelated edit", u1, u2, 12, 22);
+            expectAllowParity("shared body closure cold v3 unrelated edit", u1, u2, 12, 22);
         }
 
         // 正例：普通共享泛型安全改体，确认旧闭包确实执行新逻辑
         const std::string cSafeV1 = replaceAll(cV1, "held(); val o:AnyRef=read(); return if(o is String) 99 else if(o is Item) 2 else 0", "val r=held(); val o:AnyRef=read(); return if(o is String) 99 else if(o is Item) r else 0");
         const std::string cSafeV2 = replaceAll(cSafeV1, "c.v=b; 0", "c.v=b; 7");
-        expectAllowParity("R13 closure safe body update runs new logic", cSafeV1, cSafeV2, 0, 7);
+        expectAllowParity("shared body closure safe body update runs new logic", cSafeV1, cSafeV2, 0, 7);
     }
 
     // 2. 独立反例 B：interface 入口（无 Lambda，完整对应 handoff/interface v1/v2/v3/invalid）
@@ -1566,98 +1566,98 @@ void runR13SharedGenericBodySafetyMatrix() {
         const std::string iV3 = replaceAll(iV2, "c.v=b;", "c.v=a;");
         const std::string iInvalid = replaceAll(iV1, "c.v=b;", "c.v=a;");
         const std::string iRec = replaceAll(replaceAll(iV2, "return 0", "return 5"), "if(o is Item) 2", "if(o is Item) 5");
-        checkDirectAndThreeStep("R13 interface", iV1, iV2, iV3, iInvalid, iRec);
+        checkDirectAndThreeStep("shared body interface", iV1, iV2, iV3, iInvalid, iRec);
         const std::string relay = "fun <X:AnyRef,Y:AnyRef> relay(x:X,t:Cell<Y>){ t.v=x }\n";
         auto via = [&](std::string src, std::string call) { return replaceAll(src, "c.v=b;", call + ";") + relay; };
         const auto p1 = via(iV1, "relay<B,B>(b,c)");
         const auto p2 = via(iV2, "relay<B,B>(b,c)");
         const auto p3 = via(iV2, "relay<A,B>(a,c)");
-        checkDirectAndThreeStep("R14 paired", p1, p2, p3, via(iV1, "relay<A,B>(a,c)"), via(iRec, "relay<B,B>(b,c)"));
+        checkDirectAndThreeStep("transitive paired", p1, p2, p3, via(iV1, "relay<A,B>(a,c)"), via(iRec, "relay<B,B>(b,c)"));
         // 定义模块保留同一共享实现，仅使用方重编，旧对象仍能通过接口进入调用方
         {
             const std::string lib = "namespace lib\npublic class Cell<T>(public var v:T)\npublic " + relay + "public fun force(){ relay<String,String>(\"x\",Cell<String>(\"y\")) }\n";
             auto app = [&](const std::string& src) { return replaceAll(replaceAll(replaceAll(src, relay, ""), "class Cell<T>(var v:T)", ""), "namespace zz", "namespace zz\nimport lib.*"); };
             auto v1 = app(p1), v2 = app(p2), v3 = app(p3);
-            auto provider = b7::compileVm("lib", lib);
-            auto a = b7::compileVmWithDep("zz", v1, "lib", lib);
-            auto b = b7::compileVmWithDep("zz", v2, "lib", lib);
-            auto c = b7::compileVmWithDep("zz", v3, "lib", lib);
-            auto* sp = b7::newVmSpace();
-            B7_REQUIRE(yk_space_load_module(sp, provider.data(), provider.size(), nullptr, 0u) == YK_OK);
-            B7_REQUIRE(yk_space_load_module(sp, a.data(), a.size(), nullptr, 0u) == YK_OK);
-            B7_EXPECT(b7::callInt(sp, "zz", "probe") == 2, "R14 imported relay initial");
-            B7_EXPECT(yk_space_hot_replace_module(sp, b.data(), b.size()) == YK_OK, "R14 imported relay unchanged call: " + b7::lastError(sp));
-            B7_EXPECT(yk_space_hot_replace_module(sp, c.data(), c.size()) == YK_ERR_BAD_MODULE, "R14 imported relay changed call");
-            B7_EXPECT(b7::lastError(sp).find("unproven") != std::string::npos, "R14 imported relay reason: " + b7::lastError(sp));
-            B7_EXPECT(b7::callInt(sp, "zz", "probe") == 2, "R14 imported relay preserved");
-            B7_REQUIRE(yk_space_destroy(sp) == YK_OK);
-            sp = b7::newVmSpace();
+            auto provider = hosttest::compileVm("lib", lib);
+            auto a = hosttest::compileVmWithDep("zz", v1, "lib", lib);
+            auto b = hosttest::compileVmWithDep("zz", v2, "lib", lib);
+            auto c = hosttest::compileVmWithDep("zz", v3, "lib", lib);
+            auto* sp = hosttest::newVmSpace();
+            HOST_REQUIRE(yk_space_load_module(sp, provider.data(), provider.size(), nullptr, 0u) == YK_OK);
+            HOST_REQUIRE(yk_space_load_module(sp, a.data(), a.size(), nullptr, 0u) == YK_OK);
+            HOST_EXPECT(hosttest::callInt(sp, "zz", "probe") == 2, "transitive imported relay initial");
+            HOST_EXPECT(yk_space_hot_replace_module(sp, b.data(), b.size()) == YK_OK, "transitive imported relay unchanged call: " + hosttest::lastError(sp));
+            HOST_EXPECT(yk_space_hot_replace_module(sp, c.data(), c.size()) == YK_ERR_BAD_MODULE, "transitive imported relay changed call");
+            HOST_EXPECT(hosttest::lastError(sp).find("unproven") != std::string::npos, "transitive imported relay reason: " + hosttest::lastError(sp));
+            HOST_EXPECT(hosttest::callInt(sp, "zz", "probe") == 2, "transitive imported relay preserved");
+            HOST_REQUIRE(yk_space_destroy(sp) == YK_OK);
+            sp = hosttest::newVmSpace();
             YkDevSessionOptions opts{};
             opts.enable_file_watcher = 0;
             auto* dev = yk_dev_session_create(sp, &opts);
-            B7_REQUIRE(dev != nullptr);
+            HOST_REQUIRE(dev != nullptr);
             YkSourceFile lf{"Lib.yk", lib.data(), lib.size()};
             YkDevModuleSpec spec{};
             spec.module_name = "lib";
             spec.memory_files = &lf;
             spec.memory_file_count = 1u;
-            B7_REQUIRE(yk_dev_add_bytecode_module(dev, &spec) == YK_OK);
+            HOST_REQUIRE(yk_dev_add_bytecode_module(dev, &spec) == YK_OK);
             YkDevDepSpec dep{"lib", 0};
             YkSourceFile initial{"zz.yk", v1.data(), v1.size()};
             spec.module_name = "zz";
             spec.memory_files = &initial;
             spec.deps = &dep;
             spec.dep_count = 1u;
-            B7_REQUIRE(yk_dev_add_bytecode_module(dev, &spec) == YK_OK);
-            B7_REQUIRE(yk_dev_load_modules(dev) == YK_OK);
+            HOST_REQUIRE(yk_dev_add_bytecode_module(dev, &spec) == YK_OK);
+            HOST_REQUIRE(yk_dev_load_modules(dev) == YK_OK);
             const YkDevEvent* ev = nullptr;
             auto update = [&](const std::string& src) {
                 YkSourceFile file{"zz.yk", src.data(), src.size()};
-                B7_EXPECT(yk_dev_set_module_sources(dev, "zz", &file, 1u) == YK_OK, "R14 imported relay set sources");
+                HOST_EXPECT(yk_dev_set_module_sources(dev, "zz", &file, 1u) == YK_OK, "transitive imported relay set sources");
                 return yk_dev_wait_and_poll(dev, 60000u, &ev);
             };
-            B7_EXPECT(update(v2) == YK_DEV_STATUS_APPLIED, "R14 imported relay dev unchanged");
+            HOST_EXPECT(update(v2) == YK_DEV_STATUS_APPLIED, "transitive imported relay dev unchanged");
             auto gen = yk_dev_generation(dev);
-            B7_REQUIRE(yk_gc_collect(sp) == YK_OK);
-            B7_EXPECT(update(v3) == YK_DEV_STATUS_RESTART_REQUIRED, "R14 imported relay dev rejected");
-            B7_EXPECT(ev && ev->message && std::string(ev->message).find("unproven") != std::string::npos, "R14 imported relay dev reason");
-            B7_EXPECT(yk_dev_generation(dev) == gen && b7::callInt(sp, "zz", "probe") == 2, "R14 imported relay dev preserved");
+            HOST_REQUIRE(yk_gc_collect(sp) == YK_OK);
+            HOST_EXPECT(update(v3) == YK_DEV_STATUS_RESTART_REQUIRED, "transitive imported relay dev rejected");
+            HOST_EXPECT(ev && ev->message && std::string(ev->message).find("unproven") != std::string::npos, "transitive imported relay dev reason");
+            HOST_EXPECT(yk_dev_generation(dev) == gen && hosttest::callInt(sp, "zz", "probe") == 2, "transitive imported relay dev preserved");
             yk_dev_session_destroy(dev);
-            B7_REQUIRE(yk_space_destroy(sp) == YK_OK);
+            HOST_REQUIRE(yk_space_destroy(sp) == YK_OK);
         }
-        checkDirectAndThreeStep("R14 relay", iV1, iV2, p3, "", iRec);
+        checkDirectAndThreeStep("transitive relay", iV1, iV2, p3, "", iRec);
         auto observeRun = [&](std::string src) { return replaceAll(replaceAll(src, "held.run();", "val result=held.run();"), "if(o is Item) 2", "if(o is Item) result+2"); };
-        expectAllowParity("R14 paired unchanged requirement", observeRun(p1), observeRun(replaceAll(p2, "return 0", "return 7")), 2, 9);
+        expectAllowParity("transitive paired unchanged requirement", observeRun(p1), observeRun(replaceAll(p2, "return 0", "return 7")), 2, 9);
         auto inlineRelay = [&](const std::string& src) { return replaceAll(src, relay, "inline " + replaceAll(relay, "t.v=x", "val dest=t; dest.v=x")); };
-        expectAllowParity("R14 inline discharged requirement", inlineRelay(observeRun(p1)), inlineRelay(observeRun(replaceAll(p2, "return 0", "return 7"))), 2, 9);
-        expectRejectParity("R14 inline open requirement", "zz", inlineRelay(p1), inlineRelay(p3), inlineRelay(via(iRec, "relay<B,B>(b,c)")), "unproven", 2, 5);
+        expectAllowParity("transitive inline discharged requirement", inlineRelay(observeRun(p1)), inlineRelay(observeRun(replaceAll(p2, "return 0", "return 7"))), 2, 9);
+        expectRejectParity("transitive inline open requirement", "zz", inlineRelay(p1), inlineRelay(p3), inlineRelay(via(iRec, "relay<B,B>(b,c)")), "unproven", 2, 5);
         auto nestedRelay = [&](const std::string& src) { return replaceAll(inlineRelay(src), "relay<", "wrap<") + "inline fun <M:AnyRef,N:AnyRef> wrap(x:M,t:Cell<N>){ relay<M,N>(x,t) }\n"; };
-        expectAllowParity("R14 nested inline discharged requirement", nestedRelay(observeRun(p1)), nestedRelay(observeRun(replaceAll(p2, "return 0", "return 7"))), 2, 9);
-        expectRejectParity("R14 nested inline open requirement", "zz", nestedRelay(p1), nestedRelay(p3), nestedRelay(via(iRec, "relay<B,B>(b,c)")), "unproven", 2, 5);
+        expectAllowParity("transitive nested inline discharged requirement", nestedRelay(observeRun(p1)), nestedRelay(observeRun(replaceAll(p2, "return 0", "return 7"))), 2, 9);
+        expectRejectParity("transitive nested inline open requirement", "zz", nestedRelay(p1), nestedRelay(p3), nestedRelay(via(iRec, "relay<B,B>(b,c)")), "unproven", 2, 5);
         const std::string safeHelper = "fun <T:AnyRef> store(x:T,t:Cell<T>){ t.v=x }\n";
-        expectAllowParity("R14 safe new helper", observeRun(iV1), observeRun(replaceAll(iV2, "c.v=b; return 0", "store(b,c); return 7") + safeHelper), 2, 9);
+        expectAllowParity("transitive safe new helper", observeRun(iV1), observeRun(replaceAll(iV2, "c.v=b; return 0", "store(b,c); return 7") + safeHelper), 2, 9);
         const std::string forward = "fun <Y:AnyRef,X:AnyRef> forward(t:Cell<Y>,x:X){ relay(x,t) }\n";
         auto chain = [&](std::string src, bool bad) { return replaceAll(src, "c.v=b;", bad ? "forward<B,A>(c,a);" : "forward<B,B>(c,b);") + forward + relay; };
-        expectRejectParity("R14 inferred swapped relay", "zz", chain(iV1, false), chain(iV2, true), chain(iRec, false), "unproven", 2, 5);
+        expectRejectParity("transitive inferred swapped relay", "zz", chain(iV1, false), chain(iV2, true), chain(iRec, false), "unproven", 2, 5);
         const auto inner = replaceAll(iV2, "c.v=b;", "transfer<A,B>(a,b,c);") + "fun <X:AnyRef,Y:AnyRef> transfer(x:X,y:Y,t:Cell<Y>){ t.v=y }\n";
-        expectRejectParity("R14 unchanged outer", "zz", inner, replaceAll(inner, "t.v=y", "t.v=x"), replaceAll(inner, "if(o is Item) 2", "if(o is Item) 5"), "unproven", 2, 5);
+        expectRejectParity("transitive unchanged outer", "zz", inner, replaceAll(inner, "t.v=y", "t.v=x"), replaceAll(inner, "if(o is Item) 2", "if(o is Item) 5"), "unproven", 2, 5);
         auto callback = [&](std::string src, bool bad) { return via(src, bad ? "val f={ relay<A,B>(a,c); 0 }; f()" : "val f={ relay<B,B>(b,c); 0 }; f()"); };
         // 保持捕获集合与签名不变，防止先被闭包身份判据挡住
         auto captureBoth = [&](std::string src) { return replaceAll(src, "val f={ ", "val f={ val u:AnyRef=a; val w:AnyRef=b; "); };
-        expectRejectParity("R14 indirect relay", "zz", captureBoth(callback(iV1, false)), captureBoth(callback(iV2, true)), captureBoth(callback(iRec, false)), "unproven", 2, 5);
-        checkDirectAndThreeStep("R14 extra", iV1, iV2, replaceAll(iV2, "c.v=b;", "val f={ c.v=a; 0 }; f();"), "", iRec);
+        expectRejectParity("transitive indirect relay", "zz", captureBoth(callback(iV1, false)), captureBoth(callback(iV2, true)), captureBoth(callback(iRec, false)), "unproven", 2, 5);
+        checkDirectAndThreeStep("transitive extra", iV1, iV2, replaceAll(iV2, "c.v=b;", "val f={ c.v=a; 0 }; f();"), "", iRec);
 
         // 正例：冷装 v3 后只改无关函数（Worker.run 未改），应放行
         {
             const std::string u1 = replaceAll(iV3, "public fun probe():Int", "fun probeInner():Int") + "public fun tag(): Int = 10\npublic fun probe(): Int = probeInner() + tag()\n";
             const std::string u2 = replaceAll(iV3, "public fun probe():Int", "fun probeInner():Int") + "public fun tag(): Int = 20\npublic fun probe(): Int = probeInner() + tag()\n";
-            expectAllowParity("R13 interface cold v3 unrelated edit", u1, u2, 12, 22);
+            expectAllowParity("shared body interface cold v3 unrelated edit", u1, u2, 12, 22);
         }
 
         // 正例：普通共享泛型类安全改体，确认旧接口对象执行新逻辑
         const std::string iSafeV1 = replaceAll(iV1, "held.run(); val o:AnyRef=read(); return if(o is String) 99 else if(o is Item) 2 else 0", "val r=held.run(); val o:AnyRef=read(); return if(o is String) 99 else if(o is Item) r else 0");
         const std::string iSafeV2 = replaceAll(iSafeV1, "return 0", "return 9");
-        expectAllowParity("R13 interface safe body update runs new logic", iSafeV1, iSafeV2, 0, 9);
+        expectAllowParity("shared body interface safe body update runs new logic", iSafeV1, iSafeV2, 0, 9);
     }
 
     // 3. 代表性间接流向与结构边界（返回流向、泛型辅助调用、泛型接口调用、闭包传参、局部函数、inline 展开、相同/子接口上界、具体上界逆流、容器不变性、可空性、实例换序）
@@ -1672,7 +1672,7 @@ void runR13SharedGenericBodySafetyMatrix() {
         const std::string retV2 = replaceAll(retV1, "make<String, Item>(\"x\", Item(1), cell)", "make<Item, Item>(Item(7), Item(1), cell)");
         const std::string retV3 = replaceAll(retV2, "fun <A: AnyRef, B: AnyRef> retB(a: A, b: B): B = b", "fun <A: AnyRef, B: AnyRef> retB(a: A, b: B): B = a");
         const std::string retRec = replaceAll(retV2, "c.v = retB<A, B>(a, b); 2", "c.v = retB<A, B>(a, b); 5");
-        expectRejectParity("R13 return flow", "zz", retV1, retV3, retRec, "unproven", 2, 5);
+        expectRejectParity("shared body return flow", "zz", retV1, retV3, retRec, "unproven", 2, 5);
 
         // 3b. 泛型函数传参流向（隐式推断 put(c, a) 与显式 put<B>(c, a)）
         const std::string argV1 = "namespace zz\nclass Item(val id: Int)\nclass Cell<T>(var v: T)\n"
@@ -1685,8 +1685,8 @@ void runR13SharedGenericBodySafetyMatrix() {
         const std::string argV3Inf = replaceAll(argV2, "put(c, b);", "put(c, a);");
         const std::string argV3Exp = replaceAll(argV2, "put(c, b);", "put<B>(c, a);");
         const std::string argRec = replaceAll(argV2, "put(c, b); 2", "put(c, b); 5");
-        expectRejectParity("R13 generic call inferred arg flow", "zz", argV1, argV3Inf, argRec, "unproven", 2, 5);
-        expectRejectParity("R13 generic call explicit arg flow", "zz", argV1, argV3Exp, argRec, "unproven", 2, 5);
+        expectRejectParity("shared body generic call inferred arg flow", "zz", argV1, argV3Inf, argRec, "unproven", 2, 5);
+        expectRejectParity("shared body generic call explicit arg flow", "zz", argV1, argV3Exp, argRec, "unproven", 2, 5);
 
         // 3c. 泛型接口调用流向：Sink<B>.put(a)
         const std::string ifaceCallV1 = "namespace zz\nclass Item(val id: Int)\ninterface Sink<T> { fun put(x: T) }\n"
@@ -1698,7 +1698,7 @@ void runR13SharedGenericBodySafetyMatrix() {
         const std::string ifaceCallV2 = replaceAll(ifaceCallV1, "make<String, Item>(\"x\", Item(1), sink)", "make<Item, Item>(Item(7), Item(1), sink)");
         const std::string ifaceCallV3 = replaceAll(ifaceCallV2, "s.put(b);", "s.put(a);");
         const std::string ifaceCallRec = replaceAll(ifaceCallV2, "s.put(b); 2", "s.put(b); 5");
-        expectRejectParity("R13 generic interface call arg flow", "zz", ifaceCallV1, ifaceCallV3, ifaceCallRec, "unproven", 2, 5);
+        expectRejectParity("shared body generic interface call arg flow", "zz", ifaceCallV1, ifaceCallV3, ifaceCallRec, "unproven", 2, 5);
 
         // 3d. 局部函数、匿名对象方法与内联展开（inline fun pickY、run { c.v = a }、local fun、object : Job）
         const std::string inlV1 = "namespace zz\ninterface Job { fun run(): Int }\nclass Item(val id: Int)\nclass Cell<T>(var v: T)\n"
@@ -1710,7 +1710,7 @@ void runR13SharedGenericBodySafetyMatrix() {
         const std::string inlV2 = replaceAll(inlV1, "Worker<String, Item>(\"x\", Item(1), cell)", "Worker<Item, Item>(Item(7), Item(1), cell)");
         const std::string inlV3 = replaceAll(inlV2, "pickY(x: X, y: Y): Y = y", "pickY(x: X, y: Y): Y = x");
         const std::string inlRec = replaceAll(inlV2, "c.v = pickY(a, b); return 2", "c.v = pickY(a, b); return 5");
-        expectRejectParity("R13 inline helper body flow", "zz", inlV1, inlV3, inlRec, "unproven", 2, 5);
+        expectRejectParity("shared body inline helper body flow", "zz", inlV1, inlV3, inlRec, "unproven", 2, 5);
 
         const std::string runV1 = "namespace zz\ninterface Job { fun exec(): Int }\nclass Item(val id: Int)\nclass Cell<T>(var v: T)\n"
                                   "class Worker<A: AnyRef, B: AnyRef>(val a: A, val b: B, val c: Cell<B>) : Job { override fun exec(): Int { val u: AnyRef = a; val w: AnyRef = b; run { c.v = b }; return 2 } }\n"
@@ -1720,7 +1720,7 @@ void runR13SharedGenericBodySafetyMatrix() {
         const std::string runV2 = replaceAll(runV1, "Worker<String, Item>(\"x\", Item(1), cell)", "Worker<Item, Item>(Item(7), Item(1), cell)");
         const std::string runV3 = replaceAll(runV2, "c.v = b", "c.v = a");
         const std::string runRec = replaceAll(runV2, "run { c.v = b }; return 2", "run { c.v = b }; return 5");
-        expectRejectParity("R13 inlined lambda body flow", "zz", runV1, runV3, runRec, "unproven", 2, 5);
+        expectRejectParity("shared body inlined lambda body flow", "zz", runV1, runV3, runRec, "unproven", 2, 5);
 
         const std::string lfnV1 = "namespace zz\ninterface Job { fun run(): Int }\nclass Item(val id: Int)\nclass Cell<T>(var v: T)\n"
                                   "class Worker<A: AnyRef, B: AnyRef>(val a: A, val b: B, val c: Cell<B>) : Job { override fun run(): Int { fun step() { val u: AnyRef = a; val w: AnyRef = b; c.v = b }; step(); return 2 } }\n"
@@ -1730,7 +1730,7 @@ void runR13SharedGenericBodySafetyMatrix() {
         const std::string lfnV2 = replaceAll(lfnV1, "Worker<String, Item>(\"x\", Item(1), cell)", "Worker<Item, Item>(Item(7), Item(1), cell)");
         const std::string lfnV3 = replaceAll(lfnV2, "c.v = b", "c.v = a");
         const std::string lfnRec = replaceAll(lfnV2, "step(); return 2", "step(); return 5");
-        expectRejectParity("R13 local func body flow", "zz", lfnV1, lfnV3, lfnRec, "unproven", 2, 5);
+        expectRejectParity("shared body local func body flow", "zz", lfnV1, lfnV3, lfnRec, "unproven", 2, 5);
 
         const std::string anonV1 = "namespace zz\ninterface Job { fun run(): Int }\nclass Item(val id: Int)\nclass Cell<T>(var v: T)\n"
                                    "fun <A: AnyRef, B: AnyRef> make(a: A, b: B, c: Cell<B>): Job = object : Job { override fun run(): Int { val u: AnyRef = a; val w: AnyRef = b; c.v = b; return 2 } }\n"
@@ -1740,7 +1740,7 @@ void runR13SharedGenericBodySafetyMatrix() {
         const std::string anonV2 = replaceAll(anonV1, "make<String, Item>(\"x\", Item(1), cell)", "make<Item, Item>(Item(7), Item(1), cell)");
         const std::string anonV3 = replaceAll(anonV2, "c.v = b;", "c.v = a;");
         const std::string anonRec = replaceAll(anonV1, "public fun probe(): Int { val r = held.run();", "public fun probe(): Int { val r = held.run() + 3;");
-        expectRejectParity("R13 anon object method body flow", "zz", anonV1, anonV3, anonRec, "cannot match or deleted anonymous object", 2, 5);
+        expectRejectParity("shared body anon object method body flow", "zz", anonV1, anonV3, anonRec, "cannot match or deleted anonymous object", 2, 5);
 
         // 3e. 相同/子接口上界：A : Sub, B : Base（合法上界流向 val x: Base = a 允许；c.v = a 拒绝）
         const std::string bndV1 = "namespace zz\ninterface Base { fun tag(): Int }\ninterface Sub : Base\n"
@@ -1752,11 +1752,11 @@ void runR13SharedGenericBodySafetyMatrix() {
                                   "fun read(): ImplB = cell.v\n"
                                   "public fun probe(): Int { val r = held(); val o: AnyRef = read(); return if (o is ImplA) 99 else if (o is ImplB) r else 0 }\n";
         const std::string bndPosV2 = replaceAll(bndV1, "u.tag() + w.tag()", "u.tag() + w.tag() + 1");
-        expectAllowParity("R13 legal upper bound flow A:Sub -> Base", bndV1, bndPosV2, 3, 4);
+        expectAllowParity("shared body legal upper bound flow A:Sub -> Base", bndV1, bndPosV2, 3, 4);
 
         const std::string bndBadV3 = replaceAll(replaceAll(bndV1, "make<ImplA, ImplB>(ImplA(), ImplB(), cell)", "make<ImplA, ImplA>(ImplA(), ImplA(), Cell<ImplA>(ImplA()))"), "c.v = b;", "c.v = a;");
         const std::string bndRec = replaceAll(bndV1, "u.tag() + w.tag()", "5");
-        expectRejectParity("R13 sub/base bound A->B rejected", "zz", bndV1, bndBadV3, bndRec, "cannot delete", 3, 5);
+        expectRejectParity("shared body sub/base bound A->B rejected", "zz", bndV1, bndBadV3, bndRec, "cannot delete", 3, 5);
 
         // 3f. 具体上界逆流（AnyRef -> A）与容器不变性（Cell<A> -> Cell<AnyRef>）
         const std::string revV1 = "namespace zz\nclass Item(val id: Int)\nclass Cell<T>(var v: T)\n"
@@ -1766,7 +1766,7 @@ void runR13SharedGenericBodySafetyMatrix() {
                                   "public fun probe(): Int { val r = held(); val o: AnyRef = read(); return if (o is String) 99 else if (o is Item) r else 0 }\n";
         const std::string revV3 = replaceAll(replaceAll(revV1, "make<Item>(Item(1), \"boom\", cell)", "make<AnyRef>(Item(1), \"boom\", Cell<AnyRef>(Item(1)))"), "c.v = a;", "c.v = raw;");
         const std::string revRec = replaceAll(revV1, "c.v = a; 2", "c.v = a; 5");
-        expectRejectParity("R13 AnyRef -> A reverse flow", "zz", revV1, revV3, revRec, "unproven", 2, 5);
+        expectRejectParity("shared body AnyRef -> A reverse flow", "zz", revV1, revV3, revRec, "unproven", 2, 5);
 
         const std::string invV1 = "namespace zz\nclass Item(val id: Int)\nclass Cell<T>(var v: T)\n"
                                   "fun poison(x: Cell<AnyRef>) { x.v = \"boom\" }\n"
@@ -1776,7 +1776,7 @@ void runR13SharedGenericBodySafetyMatrix() {
                                   "public fun probe(): Int { val r = held(); val o: AnyRef = read(); return if (o is String) 99 else if (o is Item) r else 0 }\n";
         const std::string invV3 = replaceAll(replaceAll(invV1, "make<Item>(Item(1), cell)", "make<AnyRef>(Item(1), Cell<AnyRef>(Item(1)))"), "c.v = a;", "poison(c);");
         const std::string invRec = replaceAll(invV1, "c.v = a; 2", "c.v = a; 5");
-        expectRejectParity("R13 Cell<A> -> Cell<AnyRef> invariance", "zz", invV1, invV3, invRec, "unproven", 2, 5);
+        expectRejectParity("shared body Cell<A> -> Cell<AnyRef> invariance", "zz", invV1, invV3, invRec, "unproven", 2, 5);
 
         // 3g. 实例顺序不变性（<Item, Item> 与 <Other, Other> 互换实例化顺序，结论不变）
         const std::string ordV1 = "namespace zz\nclass Item(val id: Int)\nclass Other(val id: Int)\nclass Cell<T>(var v: T)\n"
@@ -1795,8 +1795,8 @@ void runR13SharedGenericBodySafetyMatrix() {
                                    "fun read(): Item = cell.v\n"
                                    "public fun probe(): Int { val r = held(); val o: AnyRef = read(); return if (o is String) 99 else if (o is Item) r else 0 }\n";
         const std::string ordRec = replaceAll(ordV1, "c.v = b; 2", "c.v = b; 5");
-        expectRejectParity("R13 inst order A", "zz", ordV1, ordV3A, ordRec, "unproven", 2, 5);
-        expectRejectParity("R13 inst order B", "zz", ordV1, ordV3B, ordRec, "unproven", 2, 5);
+        expectRejectParity("shared body inst order A", "zz", ordV1, ordV3A, ordRec, "unproven", 2, 5);
+        expectRejectParity("shared body inst order B", "zz", ordV1, ordV3B, ordRec, "unproven", 2, 5);
 
         // 3h. 闭包参数流向（fn: (B) -> Unit，传 a）与无约束形参可空性（null -> Cell<A>.v）
         const std::string fnV1 = "namespace zz\nclass Item(val id: Int)\nclass Cell<T>(var v: T)\n"
@@ -1806,7 +1806,7 @@ void runR13SharedGenericBodySafetyMatrix() {
                                  "public fun probe(): Int { val r = held(); val o: AnyRef = read(); return if (o is String) 99 else if (o is Item) r else 0 }\n";
         const std::string fnV3 = replaceAll(replaceAll(fnV1, "make<String, Item>(\"x\", Item(1),", "make<Item, Item>(Item(7), Item(1),"), "fn(b);", "fn(a);");
         const std::string fnRec = replaceAll(fnV1, "fn(b); 2", "fn(b); 5");
-        expectRejectParity("R13 closure call arg flow", "zz", fnV1, fnV3, fnRec, "unproven", 2, 5);
+        expectRejectParity("shared body closure call arg flow", "zz", fnV1, fnV3, fnRec, "unproven", 2, 5);
 
         const std::string nullV1 = "namespace zz\nclass Item(val id: Int)\nclass Cell<T>(var v: T)\n"
                                    "fun <A> make(a: A, c: Cell<A>): () -> Int = { val u = a; c.v = a; 2 }\n"
@@ -1814,7 +1814,7 @@ void runR13SharedGenericBodySafetyMatrix() {
                                    "public fun probe(): Int { val r = held(); val o: AnyRef = cell.v; return if (o is Item) r else 0 }\n";
         const std::string nullV3 = replaceAll(replaceAll(nullV1, "make<Item>(Item(1), cell)", "make<Item?>(Item(1), Cell<Item?>(Item(1)))"), "c.v = a;", "c.v = null;");
         const std::string nullRec = replaceAll(nullV1, "c.v = a; 2", "c.v = a; 5");
-        expectRejectParity("R13 null into unconstrained erased T", "zz", nullV1, nullV3, nullRec, "cannot delete", 2, 5);
+        expectRejectParity("shared body null into unconstrained erased T", "zz", nullV1, nullV3, nullRec, "cannot delete", 2, 5);
 
         const std::string nnV1 = "namespace zz\nclass Item(val id: Int)\n"
                                  "fun takeNonNull(x: AnyRef): Int = 2\n"
@@ -1823,7 +1823,7 @@ void runR13SharedGenericBodySafetyMatrix() {
                                  "public fun probe(): Int = held()\n";
         const std::string nnV3 = replaceAll(replaceAll(nnV1, "make<Item?>(null)", "make<Item>(Item(1))"), "val u = a; 2", "val u = a; takeNonNull(a)");
         const std::string nnRec = replaceAll(nnV1, "val u = a; 2", "val u = a; 5");
-        expectRejectParity("R13 unconstrained T into non-null AnyRef", "zz", nnV1, nnV3, nnRec, "unproven", 2, 5);
+        expectRejectParity("shared body unconstrained T into non-null AnyRef", "zz", nnV1, nnV3, nnRec, "unproven", 2, 5);
     }
 
     // 4. 跨模块共享调用依赖（B8-2）：lib 导出共享泛型 make，app 经 v1 -> v2 -> GC -> v3 保留旧 String,Item 闭包，lib 改不安全体时直接 VM 与 ykdev 均拒绝，安全改体放行
@@ -1847,18 +1847,18 @@ void runR13SharedGenericBodySafetyMatrix() {
 
         // 4a. ykdev 路径：先允许 lib 安全改体（2 -> 5），再更新 app 到 <Item, Item> + GC，最后尝试把 lib 改为不安全体（必须拒绝，旧 held 仍得 5）
         {
-            YkSpace* sp = b7::newVmSpace();
+            YkSpace* sp = hosttest::newVmSpace();
             YkDevSessionOptions opts{};
             opts.enable_file_watcher = 0;
             YkDevSession* dev = yk_dev_session_create(sp, &opts);
-            B7_REQUIRE(dev != nullptr);
+            HOST_REQUIRE(dev != nullptr);
 
             YkSourceFile libSf1{"Lib.yk", libV1.data(), libV1.size()};
             YkDevModuleSpec libSpec{};
             libSpec.module_name = "lib";
             libSpec.memory_files = &libSf1;
             libSpec.memory_file_count = 1u;
-            B7_REQUIRE(yk_dev_add_bytecode_module(dev, &libSpec) == YK_OK);
+            HOST_REQUIRE(yk_dev_add_bytecode_module(dev, &libSpec) == YK_OK);
 
             YkDevDepSpec dep{"lib", 0};
             YkSourceFile appSf1{"App.yk", appV1.data(), appV1.size()};
@@ -1868,55 +1868,55 @@ void runR13SharedGenericBodySafetyMatrix() {
             appSpec.dep_count = 1u;
             appSpec.memory_files = &appSf1;
             appSpec.memory_file_count = 1u;
-            B7_REQUIRE(yk_dev_add_bytecode_module(dev, &appSpec) == YK_OK);
-            B7_REQUIRE(yk_dev_load_modules(dev) == YK_OK);
-            B7_EXPECT(b7::callInt(sp, "app", "probe") == 2, "R13 xmod dev v1 == 2");
+            HOST_REQUIRE(yk_dev_add_bytecode_module(dev, &appSpec) == YK_OK);
+            HOST_REQUIRE(yk_dev_load_modules(dev) == YK_OK);
+            HOST_EXPECT(hosttest::callInt(sp, "app", "probe") == 2, "shared body xmod dev v1 == 2");
 
             // 安全改体：lib 2 -> 5，app 不需重编，旧闭包执行新逻辑
             YkSourceFile libSf2{"Lib.yk", libSafeV2.data(), libSafeV2.size()};
-            B7_REQUIRE(yk_dev_set_module_sources(dev, "lib", &libSf2, 1u) == YK_OK);
+            HOST_REQUIRE(yk_dev_set_module_sources(dev, "lib", &libSf2, 1u) == YK_OK);
             const YkDevEvent* ev = nullptr;
-            B7_EXPECT(yk_dev_wait_and_poll(dev, 60000u, &ev) == YK_DEV_STATUS_APPLIED, "R13 xmod dev safe lib update");
-            B7_EXPECT(b7::callInt(sp, "app", "probe") == 5, "R13 xmod dev safe lib update == 5");
+            HOST_EXPECT(yk_dev_wait_and_poll(dev, 60000u, &ev) == YK_DEV_STATUS_APPLIED, "shared body xmod dev safe lib update");
+            HOST_EXPECT(hosttest::callInt(sp, "app", "probe") == 5, "shared body xmod dev safe lib update == 5");
 
             // app 切到 <Item, Item> 并 GC
             YkSourceFile appSf2{"App.yk", appV2.data(), appV2.size()};
-            B7_REQUIRE(yk_dev_set_module_sources(dev, "app", &appSf2, 1u) == YK_OK);
-            B7_EXPECT(yk_dev_wait_and_poll(dev, 60000u, &ev) == YK_DEV_STATUS_APPLIED, "R13 xmod dev app v2 applied");
-            B7_EXPECT(b7::callInt(sp, "app", "probe") == 5, "R13 xmod dev app v2 == 5");
-            B7_REQUIRE(yk_gc_collect(sp) == YK_OK);
+            HOST_REQUIRE(yk_dev_set_module_sources(dev, "app", &appSf2, 1u) == YK_OK);
+            HOST_EXPECT(yk_dev_wait_and_poll(dev, 60000u, &ev) == YK_DEV_STATUS_APPLIED, "shared body xmod dev app v2 applied");
+            HOST_EXPECT(hosttest::callInt(sp, "app", "probe") == 5, "shared body xmod dev app v2 == 5");
+            HOST_REQUIRE(yk_gc_collect(sp) == YK_OK);
             uint64_t genBeforeBad = yk_dev_generation(dev);
 
             // lib 改为不安全体（仅含 <LocalItem, LocalItem> 与 app v2 的 <Item, Item> 均碰巧合法）-> 必须拒绝
             YkSourceFile libSf3{"Lib.yk", libBadV3.data(), libBadV3.size()};
-            B7_REQUIRE(yk_dev_set_module_sources(dev, "lib", &libSf3, 1u) == YK_OK);
+            HOST_REQUIRE(yk_dev_set_module_sources(dev, "lib", &libSf3, 1u) == YK_OK);
             YkDevStatus badSt = yk_dev_wait_and_poll(dev, 60000u, &ev);
             std::string badMsg = (ev != nullptr && ev->message != nullptr) ? std::string(ev->message) : std::string();
-            B7_EXPECT(badSt == YK_DEV_STATUS_RESTART_REQUIRED, "R13 xmod dev bad lib rejected: " + badMsg);
-            B7_EXPECT(yk_dev_generation(dev) == genBeforeBad, "R13 xmod dev generation unchanged");
-            B7_EXPECT(b7::callInt(sp, "app", "probe") == 5, "R13 xmod dev old held intact == 5");
+            HOST_EXPECT(badSt == YK_DEV_STATUS_RESTART_REQUIRED, "shared body xmod dev bad lib rejected: " + badMsg);
+            HOST_EXPECT(yk_dev_generation(dev) == genBeforeBad, "shared body xmod dev generation unchanged");
+            HOST_EXPECT(hosttest::callInt(sp, "app", "probe") == 5, "shared body xmod dev old held intact == 5");
 
             yk_dev_session_destroy(dev);
-            B7_REQUIRE(yk_space_destroy(sp) == YK_OK);
+            HOST_REQUIRE(yk_space_destroy(sp) == YK_OK);
         }
 
         // 4b. 直接 VM 路径：同批把 libBadV3 与 appV2 一起热替换进旧 (libV1, appV1) 空间 -> 必须拒绝
         {
-            YkSpace* sp = b7::newVmSpace();
-            auto libBc1 = b7::compileVm("lib", libV1);
-            auto appBc1 = b7::compileVmWithDep("app", appV1, "lib", libV1);
-            B7_REQUIRE(yk_space_load_module(sp, libBc1.data(), libBc1.size(), nullptr, 0u) == YK_OK);
-            B7_REQUIRE(yk_space_load_module(sp, appBc1.data(), appBc1.size(), nullptr, 0u) == YK_OK);
-            B7_EXPECT(b7::callInt(sp, "app", "probe") == 2, "R13 xmod vm v1 == 2");
+            YkSpace* sp = hosttest::newVmSpace();
+            auto libBc1 = hosttest::compileVm("lib", libV1);
+            auto appBc1 = hosttest::compileVmWithDep("app", appV1, "lib", libV1);
+            HOST_REQUIRE(yk_space_load_module(sp, libBc1.data(), libBc1.size(), nullptr, 0u) == YK_OK);
+            HOST_REQUIRE(yk_space_load_module(sp, appBc1.data(), appBc1.size(), nullptr, 0u) == YK_OK);
+            HOST_EXPECT(hosttest::callInt(sp, "app", "probe") == 2, "shared body xmod vm v1 == 2");
 
-            auto libBc3 = b7::compileVm("lib", libBadV3);
-            auto appBc2 = b7::compileVmWithDep("app", appV2, "lib", libBadV3);
+            auto libBc3 = hosttest::compileVm("lib", libBadV3);
+            auto appBc2 = hosttest::compileVmWithDep("app", appV2, "lib", libBadV3);
             YkBytecodePatch patches[2] = {{libBc3.data(), libBc3.size()}, {appBc2.data(), appBc2.size()}};
             YkStatus st = yk_space_hot_replace_modules(sp, patches, 2u);
-            B7_EXPECT(st == YK_ERR_BAD_MODULE, "R13 xmod vm bad batch rejected: " + b7::lastError(sp));
-            B7_EXPECT(b7::lastError(sp).find("unproven") != std::string::npos, "R13 xmod vm reason contains unproven: " + b7::lastError(sp));
-            B7_EXPECT(b7::callInt(sp, "app", "probe") == 2, "R13 xmod vm old held intact == 2");
-            B7_REQUIRE(yk_space_destroy(sp) == YK_OK);
+            HOST_EXPECT(st == YK_ERR_BAD_MODULE, "shared body xmod vm bad batch rejected: " + hosttest::lastError(sp));
+            HOST_EXPECT(hosttest::lastError(sp).find("unproven") != std::string::npos, "shared body xmod vm reason contains unproven: " + hosttest::lastError(sp));
+            HOST_EXPECT(hosttest::callInt(sp, "app", "probe") == 2, "shared body xmod vm old held intact == 2");
+            HOST_REQUIRE(yk_space_destroy(sp) == YK_OK);
         }
     }
 }
@@ -1924,18 +1924,18 @@ void runR13SharedGenericBodySafetyMatrix() {
 } // namespace
 
 int runHotSwapBMatrixTests() {
-    int before = b7::failures();
+    int before = hosttest::failures();
     runPositiveMatrix();
     runNegativeMatrix();
     runAnonymousAndCaptureMatrix();
-    runW02SharedGenericParamOriginMatrix();
-    runW03CaptureAndBoundRefOriginMatrix();
+    runSharedGenericParamOriginMatrix();
+    runCaptureAndBoundRefOriginMatrix();
     runSplitGenericInstanceRepMatrix();
-    runX02StructuralCaptureIdentityMatrix();
-    runY01InferredCaptureOriginMatrix();
-    runZ01ReceiverOriginMatrix();
-    runR13SharedGenericBodySafetyMatrix();
-    int n = b7::failures() - before;
+    runStructuralCaptureIdentityMatrix();
+    runInferredCaptureOriginMatrix();
+    runReceiverOriginMatrix();
+    runSharedGenericBodySafetyMatrix();
+    int n = hosttest::failures() - before;
     std::cerr << "[hotswap-b] matrix failures: " << n << "\n";
     return n;
 }

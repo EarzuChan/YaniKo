@@ -34,8 +34,9 @@ Testing/
 
 # YaniKo 编译临时缓存与本机配置
 *.ykb
-!tests/fixtures/legacy_m6_rv13/zz.ykb
 *.yklib
+!tests/fixtures/**/*.ykb
+!tests/fixtures/**/*.yklib
 .yani_cache/
 .xmake/
 yaniko.local.yaml

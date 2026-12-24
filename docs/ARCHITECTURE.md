@@ -17,14 +17,14 @@ YaniKo（源文件后缀 `.yk`，命令行工具 `yani`）是一门面向 Window
 | `ykrt/core/` | 运行时核心（C11）：空间与线程门禁、宿主契约、模块装载与实例、GC 与动态分派、原生资源与回调、`panic` 回卷与 `panic_hook`。纯 AOT 宿主只需要它。见[运行时边界](#运行时边界) | `runtime.h`、`bind.h`（C11 声明式绑定宏）、`aot.h`（供生成 C11/VM 使用）、`bind.hpp`（C++20 绑定 DSL） |
 | `ykrt/vm/` | 字节码层（C11）：`.ykb` 加载与完备节边界/无环值类型/逐指令结构校验（`ykb_loader.c`）、非移动块帧栈非递归寄存器解释器、执行版本管理、VM 根与版本可达性扫描回调、闭包进入蹦床、`@External` 解释器固定形状调用桩（`vm.c`、`vm_internal.h`）、与 `ykdev` 共用且不接触空间的热替换 B 静态兼容判定器（`vm_compat.c`），以及安全点多模块热替换的一致候选执行视图与可逆路由事务（`vm_hotswap.c`）。通过 `yk_vm_install` 向 core 注册，不链接时 core 照常工作 | `runtime.h`（同一头文件，`yk_vm_install` 可选） |
 | `ykc/` | 编译器（C++20）：基础类型布局与 `yaniko.module.yaml` 清单解析（`common/`）、多文件词法/语法/Typed HIR 检查、内联展开、双宇宙泛型实例化（值类型特化、引用类型共享与按需 `TypeWitness`，见 [B3-5](./adr/batch3/5：泛型值类型特化与引用类型共享.md)、[B8-1](./adr/batch8/1：引用泛型函数按需类型见证与共享规则.md)）、细粒度跨模块契约指纹与宿主契约表（`frontend/`）、共用 CFG LIR 降级（`lowering/`）、符号编码 + `.ykb` + C11 生成（`backend/`）、无源码 `.yklib` 归档序列化与消费（`yklib_archive.cpp`）；Typed HIR 插件宿主 | `compiler.h`、`plugin.h` |
-| `ykdev/` | 开发期热更新编排（C++20）：可选的 Win32 目录监视、后台线程调用 `ykc` 增量重编译、精确兼容性判定（静态部分调用 `ykrt/vm/vm_compat.c`，另有共享泛型重验与嵌入依赖联动重编）、候选的请求序号 / 基础代数 / 空间热替换代数身份核验、诊断通知，以及宿主安全点 `yk_dev_poll` 提交替换（`dev_session.cpp`）；仅测试链接的同步钩子见 `dev_test_hooks.hpp` | `dev.h` |
+| `ykdev/` | 开发期热更新编排（C++20）：可选的 Win32 目录监视、后台线程调用 `ykc` 增量重编译、精确兼容性判定（静态部分调用 `ykrt/vm/vm_compat.c`，另有共享泛型重验与嵌入依赖联动重编）、候选的请求序号 / 基础代数 / 空间热替换代数身份核验、诊断通知，以及宿主安全点 `yk_dev_poll` 提交替换（`dev_session.cpp`）；内部测试同步钩子（未纳入公开 SDK）见 `dev_test_hooks.hpp` | `dev.h` |
 | `std/` | 标准库模块 `std`（`.yk` 源码）：M1~M3 为内置合并的过渡 `std/prelude/Prelude.yk`；M4 起为独立一等模块（随 SDK 产出 `std.ykb` 与 `std_<arch>.ykn`，根 `namespace std` 自动导入、`std.<领域>` 显式导入，见 [B5-2](./adr/batch5/2：std独立模块、两层命名空间与Boxed改名.md)） | — |
 | `cli/` | `yani.exe`（`main.cpp` + `discovery.cpp` + `local_config.cpp` + `llvm_toolchain.cpp`，含 `ykdev` + `ykc` + `ykrt_vm` + `ykrt_core`；`run` / `run --watch` / `build` / `pack` / `test`、`yaniko.local.yaml` 读取、四级 Clang/LLD 探测与零 CRT `.ykn` 链接）与 `yani-host.exe`（`host_main.c` 最小 `.ykb` / `.ykn` / `.yklib` 宿主壳，经公开 `runtime.h` 装载运行） | — |
-| `tests/` | 单元测试（`unit/`）、双模一致性 `.yk` 用例（`cases/`、`runner/`，覆盖 `.ykb` 与文件/字节 `.ykn`）、独立输出目录原生测试 DLL（`ext_dll/`）、纯 AOT 仅链 `ykrt_core` 测试（`pure_aot/`）、纯 C11 头文件检查（`c_header_check.c`、`c_aot_header_check.c`、`c_aot_image_header_check.c`）与纯 C11 / C++20 双宿主多空间、双向契约校验、`@Native val`、`NativeHandle`、`@External` 与 `NativeCallback`、AOT↔VM 混跑、热替换、`.yklib` 无源码消费及 PE/ACG 测试（`host/`） | — |
+| [测试与验证](../tests/README.md) | 编译器、插件、双后端、纯 AOT、嵌入宿主与开发服务。历史产物按格式和 ABI 存放在 `tests/fixtures/` | — |
 
 所有对外头文件位于 `include/yaniko/`（含纯 C11 接口 `runtime.h`、`bind.h`、`aot.h`、`compiler.h`、`plugin.h`、`dev.h` 及叠加在 `runtime.h` 之上的 C++20 仅头文件模板 `bind.hpp`）。
 
-构建目标（`xmake.lua`，默认 `clang-cl` 工具链并自动导出 `compile_commands.json`）：`ykrt_core`、`ykrt_vm`、`ykimage_support`、`ykc`、`ykdev`、`yani`、`yani_host`、`yk_std_modules`、`c_header_check`、`c_aot_image_header_check`、`yk_ext_test`、`yk_ext_iso_a`、`yk_ext_iso_b`、`yk_plugin_*`、`yk_bench`、`yk_tests`、`pure_aot_test`、`host_tests`，以及自定义任务 `format-check`、`test-all`。
+构建目标见 [xmake.lua](../xmake.lua)，默认使用 clang-cl 并导出 compile_commands.json。
 
 ## 当前编译与运行路径
 
@@ -58,7 +58,7 @@ flowchart LR
 
 类型引用由正式类型检查器绑定。嵌套声明按所有者路径登记，外层泛型无须实例化。可复用体保留类型操作的目标、表达式结果和逻辑实参，按声明所在模块、命名空间、所有者及递归实参编码。模板占位符按所属声明中的位置区分。隔离检查只向本次构建传递与类型表无关的绑定结果，插件改写后随整模块检查重建。调用 ABI 和布局继续使用物理类型签名。
 
-未注册插件时跳过插件宿主。[有序 Pass](../ykc/frontend/hir_logical.cpp) 按源码声明访问模板。依赖类型实参的结果保留候选和待定状态，具体实例重新决议。改动后保守重建整个检查上下文。M5pre 的按源码区间替换仅用于旧回归。展开前的模板快照单独校验，普通遍历只沿当前函数体的所有权边，符号引用另查。[函数体指纹](../ykc/frontend/hir_fingerprint.cpp) 使用展开前的符号化表达式和声明级改写，排除位置、实例号与句柄。源码 Token 摘要另存。
+未注册插件时跳过插件宿主。[有序 Pass](../ykc/frontend/hir_logical.cpp) 按源码声明访问模板。依赖类型实参的结果保留候选和待定状态，具体实例重新决议。改动后保守重建整个检查上下文。展开前的模板快照单独校验，普通遍历只沿当前函数体的所有权边，符号引用另查。[函数体指纹](../ykc/frontend/hir_fingerprint.cpp) 使用展开前的符号化表达式和声明级改写，排除位置、实例号与句柄。源码 Token 摘要另存。
 
 公开的非内联泛型函数由定义方隔离试检全共享实例。合法的共享实例由定义方导出，试检失败不改变未使用模板的诊断时机。引用类型参数仅在绑定后调用图实际需要运行期类型判定（`is` / `as` / `as?`）时按需追加内部 `TypeWitness` 隐藏参数以维持共享（签名契约编码逻辑类型参数槽与派生规则，见 [B8-1](./adr/batch8/1：引用泛型函数按需类型见证与共享规则.md)）；值类型实参、重载绑定分歧或复合见证需求由使用方特化生成。
 
@@ -164,7 +164,7 @@ flowchart TD
 - **实验性预编译契约包（`.yklib`）**：当前格式 1 带魔数 `"YKLIB\x01\x07\x21"`、版本信息与载荷校验和。编译器从公开契约、剥离后的声明与模板 AST、预计算语义信息和插件变换计划恢复输入，仍需类型检查。它可以不读取上游源码，但仍依赖上游 AST。
   运行时可提取 `.ykb` 或目标架构的 `.ykn`。现有检查覆盖字节码版本和模块名，以及映像的 `.ykmeta` ABI、模块名和机器类型。即使这些信息都相同，也不能证明清单、模板与所有切片来自同一次构建（见 [B8-11](./adr/batch8/11：强契约产物的版本迁移.md)）。
 
-`.ykb` 文件头带魔数 `0D 00 07 21` 与主/次格式版本号（当前 `11.0`，运行时 ABI 为 `28`）。版本检查拒绝不同主版本及更高次版本，冷装载与热替换都在读取版本相关内容前拒绝 `1.x`、`2.x`、`3.x`、`4.x`、`5.x`、`6.x`、`7.x`、`8.x`、`9.x` 与 `10.x`（见 [B8-11](./adr/batch8/11：强契约产物的版本迁移.md)）。`.ykb 8.0` 在 `.ykb 7.0`（`mig_flags` 与 `AMBIG_CAPTURE`、纯结构作用域路径及 `#<scopeDeclCount>`）基础上，为全局、类型与函数迁移标志新增 `YK_YKB_GFLAG_UNPROVEN_CONTRACT` / `YK_YKB_TFLAG_UNPROVEN_CONTRACT` / `YK_YKB_FFLAG_UNPROVEN_CONTRACT`，并配合正式推断的逻辑形参传播及 `Unknown` / `InstDependent` 区分，在头部拒绝缺乏 Y01/Y02 修复证据的旧产物。`.ykb 9.0` 的布局与 `8.0` 相同，契约键中的形参改由所属声明解析，因为 `8.0` 可能把被调声明的形参写成调用方的合法形参，运行期无法识别。`.ykb 10.0` 新增函数迁移标志 `YK_YKB_FFLAG_UNPROVEN_BODY (1u << 4)` 并将普通/成员函数的 `mig_self_body_hash` 收窄为不含嵌套闭包的自身体哈希，拒绝缺少共享泛型体安全证据的 `.ykb 9.0` 产物；因 AOT 原生模块不参与热替换且对象布局与运行时 ABI 未变，运行时 ABI 保持 `28`。`.ykb 11.0` 沿用 10.0 布局，提升主版本以拒绝缺少跨函数传递证据的旧字节码。运行时 ABI 仍为 `28`。`ykrt-vm` 检查节边界、值类型图是否有环、操作码与寄存器窗口，这不是安全沙箱。
+`.ykb` 文件头带魔数 `0D 00 07 21` 与主/次格式版本号（当前 `11.0`，运行时 ABI 为 `28`）。版本检查拒绝不同主版本及更高次版本，冷装载与热替换都在读取版本相关内容前拒绝 `1.x`、`2.x`、`3.x`、`4.x`、`5.x`、`6.x`、`7.x`、`8.x`、`9.x` 与 `10.x`（见 [B8-11](./adr/batch8/11：强契约产物的版本迁移.md)）。版本迁移与真实旧产物见[测试指南](../tests/README.md#旧产物)。`ykrt-vm` 检查节边界、值类型图是否有环、操作码与寄存器窗口，这不是安全沙箱。
 
 `.ykn` 使用标准 PE 头，带 `.ykmeta` 映像元数据节（运行时 ABI 与模块名，无需执行映像即可核对），`YkModuleDesc` 以魔数 `0x0D000721` 开头。映像只读共享，每次装载创建独立实例。装载时先核对 `.ykmeta`，再校验描述符魔数、运行时 ABI、宿主契约与导入指纹，不匹配则在初始化前拒绝（见 [B3-4](./adr/batch3/4：原生模块映像与空间导入表.md)、[B4-1](./adr/batch4/1：空间外部能力、描述符魔数与模块装载模型.md)、[B8-3](./adr/batch8/3：宿主类型绑定、构造契约与C-C++双层SDK.md)）。
 

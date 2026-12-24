@@ -1,9 +1,4 @@
-#include "batch2_instance_tests.h"
-#include "batch3_hotswap_tests.h"
-#include "batch4_dev_tests.h"
-#include "batch5_thread_bind_tests.h"
-#include "batch7_tests.h"
-#include "batch7r_tests.h"
+#include "host_groups.h"
 #include "c11_host_suite.h"
 #include "yaniko/aot.h"
 #include "yaniko/bind.hpp"
@@ -486,7 +481,7 @@ void runSpaceTests(LoadMode mode, const std::vector<uint8_t>& ykn, const std::ve
 static YkSpace* g_badFinalizerSpace = nullptr;
 static int g_badFinalizerRejected = 0;
 
-// Finalizer 内的分配、显式根与 GC 等重入统一被门禁拒绝（第七批 S05），不改为静默成功
+// Finalizer 内的分配、显式根与 GC 等重入统一被门禁拒绝（S05），不改为静默成功
 void badAllocFinalizer(void* /*nativePtr*/) {
     if (g_badFinalizerSpace != nullptr) {
         bool rejected = yk_string_from_cstr(g_badFinalizerSpace, "forbidden") == nullptr;
@@ -552,7 +547,7 @@ void runGcHostTests(LoadMode mode, const std::vector<uint8_t>& ykn, const std::v
     yk_space_destroy(sp);
 }
 
-void runOopPhase2HostTests(LoadMode mode, const std::vector<uint8_t>& ykn, const std::vector<uint8_t>& bc) {
+void runOopHostTests(LoadMode mode, const std::vector<uint8_t>& ykn, const std::vector<uint8_t>& bc) {
     auto loadInto = [&](YkSpace* sp) {
         registerAllTestNatives(sp);
         CHECK(loadHostMod(sp, mode, ykn, bc) == YK_OK);
@@ -600,7 +595,7 @@ void runOopPhase2HostTests(LoadMode mode, const std::vector<uint8_t>& ykn, const
     yk_space_destroy(spB);
 }
 
-void runPhase3HostTests(LoadMode mode, const std::vector<uint8_t>& ykn, const std::vector<uint8_t>& bc) {
+void runNullableHostTests(LoadMode mode, const std::vector<uint8_t>& ykn, const std::vector<uint8_t>& bc) {
     YkSpace* sp = yk_space_create();
     registerAllTestNatives(sp);
     CHECK(loadHostMod(sp, mode, ykn, bc) == YK_OK);
@@ -928,7 +923,7 @@ void runMixedAotVmTest(LoadMode aotMode, const std::vector<uint8_t>& hostYkn, co
     yk_space_destroy(sp);
 }
 
-void runPhase4HostTests(const std::vector<uint8_t>& hostYkn, const std::vector<uint8_t>& initPanicYkn, const std::vector<uint8_t>& hostBc, const std::vector<uint8_t>& peerBc) {
+void runClosureHostTests(const std::vector<uint8_t>& hostYkn, const std::vector<uint8_t>& initPanicYkn, const std::vector<uint8_t>& hostBc, const std::vector<uint8_t>& peerBc) {
     const LoadMode allModes[3] = {LoadMode::AotFile, LoadMode::AotBytes, LoadMode::VmBytes};
 
     // 1. 验证三路径下 @Native 回调内 yk_closure_call 及不跨 C++ 帧的 panic 捕获
@@ -1170,7 +1165,7 @@ std::filesystem::path buildInlineSourceToYkn(const std::filesystem::path& tmpDir
 }
 
 void runExternalPermissionAndAlignHostTests() {
-    std::filesystem::path tmpDir = std::filesystem::temp_directory_path() / ("yk_host_m3_p2_" + std::to_string(GetCurrentProcessId()));
+    std::filesystem::path tmpDir = std::filesystem::temp_directory_path() / ("yk_host_external_" + std::to_string(GetCurrentProcessId()));
     std::error_code ec;
     std::filesystem::remove_all(tmpDir, ec);
     std::filesystem::create_directories(tmpDir, ec);
@@ -1385,8 +1380,8 @@ int32_t cppHoldSpaceForConcurrencyTest(YkSpace* /*space*/, int32_t a, int32_t b)
     return a + b;
 }
 
-void runM4ex3FfiHostTests() {
-    std::filesystem::path tmpDir = std::filesystem::temp_directory_path() / ("yk_host_m4ex3_" + std::to_string(GetCurrentProcessId()));
+void runFfiHostTests() {
+    std::filesystem::path tmpDir = std::filesystem::temp_directory_path() / ("yk_host_ffi_" + std::to_string(GetCurrentProcessId()));
     std::error_code ec;
     std::filesystem::remove_all(tmpDir, ec);
     std::filesystem::create_directories(tmpDir, ec);
@@ -1472,12 +1467,12 @@ public fun testSuccessInterop(): Int {
 }
 )";
 
-    auto disabledBc = compileInlineSourceToBytecode("host_m4ex3_disabled_mod", disabledSrc);
-    std::filesystem::path disabledYknPath = buildInlineSourceToYkn(tmpDir, "host_m4ex3_disabled_mod", disabledSrc);
+    auto disabledBc = compileInlineSourceToBytecode("host_ffi_disabled_mod", disabledSrc);
+    std::filesystem::path disabledYknPath = buildInlineSourceToYkn(tmpDir, "host_ffi_disabled_mod", disabledSrc);
     auto disabledYknBytes = readFileBytes(disabledYknPath.string().c_str());
 
-    auto bc = compileInlineSourceToBytecode("host_m4ex3_mod", ffiSrc);
-    std::filesystem::path yknPath = buildInlineSourceToYkn(tmpDir, "host_m4ex3_mod", ffiSrc);
+    auto bc = compileInlineSourceToBytecode("host_ffi_mod", ffiSrc);
+    std::filesystem::path yknPath = buildInlineSourceToYkn(tmpDir, "host_ffi_mod", ffiSrc);
     auto yknBytes = readFileBytes(yknPath.string().c_str());
 
     const LoadMode allModes[3] = {LoadMode::VmBytes, LoadMode::AotFile, LoadMode::AotBytes};
@@ -1497,7 +1492,7 @@ public fun testSuccessInterop(): Int {
             }
             for (const char* fn : {"testDisabledMemScope", "testDisabledReadWStr", "testDisabledReadCStr", "testDisabledReadBytes", "testDisabledWriteBytes"}) {
                 int32_t out = 0;
-                CHECK(hostCall0(sp, "host_m4ex3_disabled_mod", fn, "Int", &out) == YK_ERR_PANIC);
+                CHECK(hostCall0(sp, "host_ffi_disabled_mod", fn, "Int", &out) == YK_ERR_PANIC);
                 CHECK(std::string(yk_space_last_error(sp)).find("external interop is disabled in this space") != std::string::npos);
             }
             yk_space_destroy(sp);
@@ -1520,12 +1515,12 @@ public fun testSuccessInterop(): Int {
             }
 
             int32_t okRc = 0;
-            CHECK(hostCall0(sp, "host_m4ex3_mod", "testSuccessInterop", "Int", &okRc) == YK_OK);
+            CHECK(hostCall0(sp, "host_ffi_mod", "testSuccessInterop", "Int", &okRc) == YK_OK);
             // 1*1000 + 3*10 + (79+75) + 30 + 100 + 4 + 2 = 1320
             CHECK(okRc == 1320);
 
             int32_t closedOut = 0;
-            CHECK(hostCall0(sp, "host_m4ex3_mod", "testClosedEscape", "Int", &closedOut) == YK_ERR_PANIC);
+            CHECK(hostCall0(sp, "host_ffi_mod", "testClosedEscape", "Int", &closedOut) == YK_ERR_PANIC);
             CHECK(std::string(yk_space_last_error(sp)).find("MemScope has already been closed") != std::string::npos);
 
             yk_gc_collect(sp);
@@ -1534,12 +1529,12 @@ public fun testSuccessInterop(): Int {
 
             for (int i = 0; i < 16; ++i) {
                 int32_t out = 0;
-                CHECK(hostCall0(sp, "host_m4ex3_mod", "testPanicInScope", "Int", &out) == YK_ERR_PANIC);
+                CHECK(hostCall0(sp, "host_ffi_mod", "testPanicInScope", "Int", &out) == YK_ERR_PANIC);
                 CHECK(std::string(yk_space_last_error(sp)).find("host-ffi-boom") != std::string::npos);
             }
 
             okRc = 0;
-            CHECK(hostCall0(sp, "host_m4ex3_mod", "testSuccessInterop", "Int", &okRc) == YK_OK);
+            CHECK(hostCall0(sp, "host_ffi_mod", "testSuccessInterop", "Int", &okRc) == YK_OK);
             CHECK(okRc == 1320);
 
             yk_gc_collect(sp);
@@ -1553,22 +1548,22 @@ public fun testSuccessInterop(): Int {
     std::filesystem::remove_all(tmpDir, ec);
 }
 
-static int32_t g_m62aBootCount = 0;
+static int32_t g_contractBootCount = 0;
 
-struct M62aVec2 {
-    [[maybe_unused]] static constexpr const char* yk_type_name = "m6_contract_mod.Vec2";
+struct ContractVec2 {
+    [[maybe_unused]] static constexpr const char* yk_type_name = "contract_mod.Vec2";
     int32_t x;
     int32_t y;
 };
 
-struct M62aOuterBox {
-    [[maybe_unused]] static constexpr const char* yk_type_name = "m6_contract_mod.OuterBox";
-    M62aVec2 origin;
+struct ContractOuterBox {
+    [[maybe_unused]] static constexpr const char* yk_type_name = "contract_mod.OuterBox";
+    ContractVec2 origin;
     yk::ValueNullable<int32_t> tag;
 };
 
-struct M62aShape {
-    [[maybe_unused]] static constexpr const char* yk_type_name = "m6_contract_mod.Shape";
+struct ContractShape {
+    [[maybe_unused]] static constexpr const char* yk_type_name = "contract_mod.Shape";
     int32_t tag;
     int32_t pad;
     union {
@@ -1579,48 +1574,48 @@ struct M62aShape {
     } payload;
 };
 
-int32_t m62aNotifyBoot() {
-    ++g_m62aBootCount;
+int32_t contractNotifyBoot() {
+    ++g_contractBootCount;
     return 100;
 }
 
-M62aVec2 m62aTransform(M62aOuterBox box, M62aShape s, std::optional<std::string_view> note) {
+ContractVec2 contractTransform(ContractOuterBox box, ContractShape s, std::optional<std::string_view> note) {
     int32_t extra = (box.tag.has != 0u ? box.tag.value : 0) + (note.has_value() ? static_cast<int32_t>(note->size()) : -1);
     int32_t shapeVal = (s.tag == 1) ? (s.payload.rect.w + static_cast<int32_t>(s.payload.rect.h)) : 0;
-    return M62aVec2{box.origin.x + extra, box.origin.y + shapeVal};
+    return ContractVec2{box.origin.x + extra, box.origin.y + shapeVal};
 }
 
-void bindValidM62aContracts(YkSpace* sp) {
-    CHECK(yk::StructBinder<M62aVec2>(sp, "m6_contract_mod.Vec2").field("x", &M62aVec2::x, offsetof(M62aVec2, x)).field("y", &M62aVec2::y, offsetof(M62aVec2, y)).bind() == YK_OK);
-    CHECK(yk::StructBinder<M62aOuterBox>(sp, "m6_contract_mod.OuterBox").field("origin", &M62aOuterBox::origin, offsetof(M62aOuterBox, origin)).field("tag", &M62aOuterBox::tag, offsetof(M62aOuterBox, tag)).bind() == YK_OK);
+void bindValidContractContracts(YkSpace* sp) {
+    CHECK(yk::StructBinder<ContractVec2>(sp, "contract_mod.Vec2").field("x", &ContractVec2::x, offsetof(ContractVec2, x)).field("y", &ContractVec2::y, offsetof(ContractVec2, y)).bind() == YK_OK);
+    CHECK(yk::StructBinder<ContractOuterBox>(sp, "contract_mod.OuterBox").field("origin", &ContractOuterBox::origin, offsetof(ContractOuterBox, origin)).field("tag", &ContractOuterBox::tag, offsetof(ContractOuterBox, tag)).bind() == YK_OK);
 
     // Shape 变体：0 = Dot（无载荷），1 = Rect(w: Int, h: Long)（按声明序 w 在偏移 8，h 在偏移 16，总大小 24，对齐 8）
     YkHostFieldSpec rectFields[2] = {
-        {"w", "Int", static_cast<uint32_t>(offsetof(M62aShape, payload.rect.w)), sizeof(int32_t), alignof(int32_t)},
-        {"h", "Long", static_cast<uint32_t>(offsetof(M62aShape, payload.rect.h)), sizeof(int64_t), alignof(int64_t)},
+        {"w", "Int", static_cast<uint32_t>(offsetof(ContractShape, payload.rect.w)), sizeof(int32_t), alignof(int32_t)},
+        {"h", "Long", static_cast<uint32_t>(offsetof(ContractShape, payload.rect.h)), sizeof(int64_t), alignof(int64_t)},
     };
     YkHostEnumVariantSpec shapeVars[2] = {
         {"Dot", 0u, 0u, nullptr},
         {"Rect", 1u, 2u, rectFields},
     };
     YkHostTypeSpec shapeSpec{};
-    shapeSpec.qualified_name = "m6_contract_mod.Shape";
+    shapeSpec.qualified_name = "contract_mod.Shape";
     shapeSpec.kind = YK_HOST_TYPE_ENUM;
     shapeSpec.flags = YK_HOST_BIND_RAW_LAYOUT;
-    shapeSpec.size = sizeof(M62aShape);
-    shapeSpec.align = alignof(M62aShape);
+    shapeSpec.size = sizeof(ContractShape);
+    shapeSpec.align = alignof(ContractShape);
     shapeSpec.variant_count = 2u;
     shapeSpec.variants = shapeVars;
     CHECK(yk_space_bind_type(sp, &shapeSpec) == YK_OK);
 
-    CHECK((yk::ClassBinder(sp, "m6_contract_mod.Widget").ctor<int32_t, std::string_view>().prop_ro<int32_t>("id").prop_rw<std::string_view>("title").prop_ro<int32_t>("locked").method<int32_t, int32_t>("scale").bind() == YK_OK));
+    CHECK((yk::ClassBinder(sp, "contract_mod.Widget").ctor<int32_t, std::string_view>().prop_ro<int32_t>("id").prop_rw<std::string_view>("title").prop_ro<int32_t>("locked").method<int32_t, int32_t>("scale").bind() == YK_OK));
 
-    CHECK(yk::bind_native<&m62aNotifyBoot>(sp, "m6.boot") == YK_OK);
-    CHECK(yk::bind_native<&m62aTransform>(sp, "m6.transform") == YK_OK);
+    CHECK(yk::bind_native<&contractNotifyBoot>(sp, "bindings.boot") == YK_OK);
+    CHECK(yk::bind_native<&contractTransform>(sp, "bindings.transform") == YK_OK);
 }
 
-void runM62aHostContractValidationTests() {
-    std::filesystem::path tmpDir = std::filesystem::temp_directory_path() / ("yk_host_m62a_" + std::to_string(GetCurrentProcessId()));
+void runHostContractValidationTests() {
+    std::filesystem::path tmpDir = std::filesystem::temp_directory_path() / ("yk_host_contract_" + std::to_string(GetCurrentProcessId()));
     std::error_code ec;
     std::filesystem::remove_all(tmpDir, ec);
     std::filesystem::create_directories(tmpDir, ec);
@@ -1661,10 +1656,10 @@ public class Widget(public val id: Int, public var title: String) {
     public fun scale(factor: Int): Int = id * factor
 }
 
-@Native("m6.boot")
+@Native("bindings.boot")
 private fun notifyBoot(): Int
 
-@Native("m6.transform")
+@Native("bindings.transform")
 fun nativeTransform(box: OuterBox, s: Shape, note: String?): Vec2
 
 val bootSentinel: Int = notifyBoot()
@@ -1676,8 +1671,8 @@ public fun runPositiveCheck(): Int {
 }
 )";
 
-    auto bc = compileInlineSourceToBytecode("m6_contract_mod", src);
-    std::filesystem::path yknPath = buildInlineSourceToYkn(tmpDir, "m6_contract_mod", src);
+    auto bc = compileInlineSourceToBytecode("contract_mod", src);
+    std::filesystem::path yknPath = buildInlineSourceToYkn(tmpDir, "contract_mod", src);
     auto yknBytes = readFileBytes(yknPath.string().c_str());
 
     const LoadMode allModes[3] = {LoadMode::VmBytes, LoadMode::AotFile, LoadMode::AotBytes};
@@ -1694,22 +1689,22 @@ public fun runPositiveCheck(): Int {
     for (LoadMode mode : allModes) {
         // 1. 正向全量匹配（含嵌套可空值结构体、载荷 enum、class 契约、private @Native 函数）
         {
-            g_m62aBootCount = 0;
+            g_contractBootCount = 0;
             YkSpace* sp = yk_space_create();
             CHECK(yk_space_register_std_natives(sp) == YK_OK);
             CHECK(yk_space_load_module_file(sp, mode == LoadMode::VmBytes ? YK_STD_YKB_PATH : YK_STD_YKN_PATH, nullptr, 0u) == YK_OK);
-            bindValidM62aContracts(sp);
+            bindValidContractContracts(sp);
             CHECK(loadForMode(sp, mode) == YK_OK);
-            CHECK(g_m62aBootCount == 1);
+            CHECK(g_contractBootCount == 1);
             int32_t res = 0;
-            CHECK(hostCall0(sp, "m6_contract_mod", "runPositiveCheck", "Int", &res) == YK_OK);
+            CHECK(hostCall0(sp, "contract_mod", "runPositiveCheck", "Int", &res) == YK_OK);
             // v1 = Vec2(10 + 5 + 4 = 19, 20 + 7 = 27), v2 = Vec2(1 + 0 - 1 = 0, 2 + 0 = 2), bootSentinel = 100 => 19000 + 270 + 0 + 2 + 100 = 19372
             CHECK(res == 19372);
             yk_space_destroy(sp);
         }
 
         auto expectRejectedBeforeInit = [&](auto&& mutateBindings, YkStatus expectedSt, const char* expectedMsgSubstr) {
-            g_m62aBootCount = 0;
+            g_contractBootCount = 0;
             YkSpace* sp = yk_space_create();
             CHECK(yk_space_register_std_natives(sp) == YK_OK);
             CHECK(yk_space_load_module_file(sp, mode == LoadMode::VmBytes ? YK_STD_YKB_PATH : YK_STD_YKN_PATH, nullptr, 0u) == YK_OK);
@@ -1720,46 +1715,46 @@ public fun runPositiveCheck(): Int {
             }
             CHECK(st == expectedSt);
             // 核心铁律：Stage 1 契约失配必须在 init_fn 运行前拒绝，且空间内不残留半装载模块
-            CHECK(g_m62aBootCount == 0);
+            CHECK(g_contractBootCount == 0);
             std::string err = yk_space_last_error(sp);
             if (err.find(expectedMsgSubstr) == std::string::npos) {
                 std::cerr << "expected error substring '" << expectedMsgSubstr << "', got '" << err << "'\n";
             }
             CHECK(err.find(expectedMsgSubstr) != std::string::npos);
             int32_t dummy = 0;
-            CHECK(hostCall0(sp, "m6_contract_mod", "runPositiveCheck", "Int", &dummy) == YK_ERR_NOT_FOUND);
+            CHECK(hostCall0(sp, "contract_mod", "runPositiveCheck", "Int", &dummy) == YK_ERR_NOT_FOUND);
             yk_space_destroy(sp);
         };
 
         // 2. @Native 缺失、参数个数、参数类型、可空性（String vs String?）、返回类型失配
-        expectRejectedBeforeInit([](YkSpace* sp) { CHECK(yk::bind_native<&m62aNotifyBoot>(sp, "m6.boot") == YK_OK); }, YK_ERR_NOT_FOUND, "m6.transform");
+        expectRejectedBeforeInit([](YkSpace* sp) { CHECK(yk::bind_native<&contractNotifyBoot>(sp, "bindings.boot") == YK_OK); }, YK_ERR_NOT_FOUND, "bindings.transform");
 
         expectRejectedBeforeInit(
             [](YkSpace* sp) {
-                bindValidM62aContracts(sp);
-                CHECK(yk::bind_raw_native(sp, "m6.transform", yk_bind<&m62aTransform>(), {"m6_contract_mod.OuterBox", "m6_contract_mod.Shape"}, "m6_contract_mod.Vec2") == YK_OK);
+                bindValidContractContracts(sp);
+                CHECK(yk::bind_raw_native(sp, "bindings.transform", yk_bind<&contractTransform>(), {"contract_mod.OuterBox", "contract_mod.Shape"}, "contract_mod.Vec2") == YK_OK);
             },
             YK_ERR_BAD_MODULE, "parameter count mismatch");
 
         expectRejectedBeforeInit(
             [](YkSpace* sp) {
-                bindValidM62aContracts(sp);
-                CHECK(yk::bind_raw_native(sp, "m6.transform", yk_bind<&m62aTransform>(), {"m6_contract_mod.OuterBox", "Int", "String?"}, "m6_contract_mod.Vec2") == YK_OK);
+                bindValidContractContracts(sp);
+                CHECK(yk::bind_raw_native(sp, "bindings.transform", yk_bind<&contractTransform>(), {"contract_mod.OuterBox", "Int", "String?"}, "contract_mod.Vec2") == YK_OK);
             },
             YK_ERR_BAD_MODULE, "parameter #1 type mismatch");
 
         expectRejectedBeforeInit(
             [](YkSpace* sp) {
-                bindValidM62aContracts(sp);
+                bindValidContractContracts(sp);
                 // 非空 "String" 与可空 "String?" 失配
-                CHECK(yk::bind_raw_native(sp, "m6.transform", yk_bind<&m62aTransform>(), {"m6_contract_mod.OuterBox", "m6_contract_mod.Shape", "String"}, "m6_contract_mod.Vec2") == YK_OK);
+                CHECK(yk::bind_raw_native(sp, "bindings.transform", yk_bind<&contractTransform>(), {"contract_mod.OuterBox", "contract_mod.Shape", "String"}, "contract_mod.Vec2") == YK_OK);
             },
             YK_ERR_BAD_MODULE, "parameter #2 type mismatch");
 
         expectRejectedBeforeInit(
             [](YkSpace* sp) {
-                bindValidM62aContracts(sp);
-                CHECK(yk::bind_raw_native(sp, "m6.transform", yk_bind<&m62aTransform>(), {"m6_contract_mod.OuterBox", "m6_contract_mod.Shape", "String?"}, "m6_contract_mod.Vec2?") == YK_OK);
+                bindValidContractContracts(sp);
+                CHECK(yk::bind_raw_native(sp, "bindings.transform", yk_bind<&contractTransform>(), {"contract_mod.OuterBox", "contract_mod.Shape", "String?"}, "contract_mod.Vec2?") == YK_OK);
             },
             YK_ERR_BAD_MODULE, "return type mismatch");
 
@@ -1767,110 +1762,113 @@ public fun runPositiveCheck(): Int {
         expectRejectedBeforeInit(
             [](YkSpace* sp) {
                 // 只注册了 @Native 名字字符串，未注册 Vec2 / OuterBox / Shape 布局契约
-                CHECK(yk::bind_native<&m62aNotifyBoot>(sp, "m6.boot") == YK_OK);
-                CHECK(yk::bind_native<&m62aTransform>(sp, "m6.transform") == YK_OK);
+                CHECK(yk::bind_native<&contractNotifyBoot>(sp, "bindings.boot") == YK_OK);
+                CHECK(yk::bind_native<&contractTransform>(sp, "bindings.transform") == YK_OK);
             },
             YK_ERR_BAD_MODULE, "YkHostTypeSpec");
 
         expectRejectedBeforeInit(
             [](YkSpace* sp) {
                 // 注册了 OuterBox 但漏注册嵌套字段类型 Vec2
-                CHECK(yk::StructBinder<M62aOuterBox>(sp, "m6_contract_mod.OuterBox").field("origin", &M62aOuterBox::origin, offsetof(M62aOuterBox, origin)).field("tag", &M62aOuterBox::tag, offsetof(M62aOuterBox, tag)).bind() == YK_OK);
-                CHECK(yk::bind_native<&m62aNotifyBoot>(sp, "m6.boot") == YK_OK);
-                CHECK(yk::bind_native<&m62aTransform>(sp, "m6.transform") == YK_OK);
+                CHECK(yk::StructBinder<ContractOuterBox>(sp, "contract_mod.OuterBox")
+                          .field("origin", &ContractOuterBox::origin, offsetof(ContractOuterBox, origin))
+                          .field("tag", &ContractOuterBox::tag, offsetof(ContractOuterBox, tag))
+                          .bind() == YK_OK);
+                CHECK(yk::bind_native<&contractNotifyBoot>(sp, "bindings.boot") == YK_OK);
+                CHECK(yk::bind_native<&contractTransform>(sp, "bindings.transform") == YK_OK);
             },
-            YK_ERR_BAD_MODULE, "m6_contract_mod.Vec2");
+            YK_ERR_BAD_MODULE, "contract_mod.Vec2");
 
         // 4. 宿主 struct 绑定失配：错误类型名、internal 类型、种类失配、sizeof/alignof、字段名、字段顺序、字段偏移、字段类型（Int vs Int?）、嵌套结构体失配
         expectRejectedBeforeInit(
             [](YkSpace* sp) {
-                bindValidM62aContracts(sp);
+                bindValidContractContracts(sp);
                 YkHostFieldSpec f = {"x", "Int", 0u, 4u, 4u};
-                YkHostTypeSpec bad = {"m6_contract_mod.NoSuchStruct", YK_HOST_TYPE_STRUCT, 0u, 4u, 4u, 1u, &f, 0u, nullptr, 0u, nullptr, 0u, nullptr, 0u, nullptr};
+                YkHostTypeSpec bad = {"contract_mod.NoSuchStruct", YK_HOST_TYPE_STRUCT, 0u, 4u, 4u, 1u, &f, 0u, nullptr, 0u, nullptr, 0u, nullptr, 0u, nullptr};
                 CHECK(yk_space_bind_type(sp, &bad) == YK_OK);
             },
             YK_ERR_BAD_MODULE, "not found as a public");
 
         expectRejectedBeforeInit(
             [](YkSpace* sp) {
-                bindValidM62aContracts(sp);
+                bindValidContractContracts(sp);
                 YkHostFieldSpec f = {"x", "Int", 0u, 4u, 4u};
-                YkHostTypeSpec bad = {"m6_contract_mod.InternalVec", YK_HOST_TYPE_STRUCT, 0u, 4u, 4u, 1u, &f, 0u, nullptr, 0u, nullptr, 0u, nullptr, 0u, nullptr};
+                YkHostTypeSpec bad = {"contract_mod.InternalVec", YK_HOST_TYPE_STRUCT, 0u, 4u, 4u, 1u, &f, 0u, nullptr, 0u, nullptr, 0u, nullptr, 0u, nullptr};
                 CHECK(yk_space_bind_type(sp, &bad) == YK_OK);
             },
             YK_ERR_BAD_MODULE, "not found as a public");
 
         expectRejectedBeforeInit(
             [](YkSpace* sp) {
-                bindValidM62aContracts(sp);
+                bindValidContractContracts(sp);
                 YkHostFieldSpec f = {"id", "Int", 0u, 4u, 4u};
-                YkHostTypeSpec bad = {"m6_contract_mod.Widget", YK_HOST_TYPE_STRUCT, 0u, 4u, 4u, 1u, &f, 0u, nullptr, 0u, nullptr, 0u, nullptr, 0u, nullptr};
+                YkHostTypeSpec bad = {"contract_mod.Widget", YK_HOST_TYPE_STRUCT, 0u, 4u, 4u, 1u, &f, 0u, nullptr, 0u, nullptr, 0u, nullptr, 0u, nullptr};
                 CHECK(yk_space_bind_type(sp, &bad) == YK_OK);
             },
             YK_ERR_BAD_MODULE, "kind mismatch");
 
         expectRejectedBeforeInit(
             [](YkSpace* sp) {
-                bindValidM62aContracts(sp);
+                bindValidContractContracts(sp);
                 YkHostFieldSpec fs[2] = {{"x", "Int", 0u, 4u, 4u}, {"y", "Int", 4u, 4u, 4u}};
-                YkHostTypeSpec badSize = {"m6_contract_mod.Vec2", YK_HOST_TYPE_STRUCT, 0u, 16u, 4u, 2u, fs, 0u, nullptr, 0u, nullptr, 0u, nullptr, 0u, nullptr};
+                YkHostTypeSpec badSize = {"contract_mod.Vec2", YK_HOST_TYPE_STRUCT, 0u, 16u, 4u, 2u, fs, 0u, nullptr, 0u, nullptr, 0u, nullptr, 0u, nullptr};
                 CHECK(yk_space_bind_type(sp, &badSize) == YK_OK);
             },
             YK_ERR_BAD_MODULE, "layout mismatch");
 
         expectRejectedBeforeInit(
             [](YkSpace* sp) {
-                bindValidM62aContracts(sp);
+                bindValidContractContracts(sp);
                 YkHostFieldSpec fs[2] = {{"x", "Int", 0u, 4u, 4u}, {"y", "Int", 4u, 4u, 4u}};
-                YkHostTypeSpec badAlign = {"m6_contract_mod.Vec2", YK_HOST_TYPE_STRUCT, 0u, 8u, 16u, 2u, fs, 0u, nullptr, 0u, nullptr, 0u, nullptr, 0u, nullptr};
+                YkHostTypeSpec badAlign = {"contract_mod.Vec2", YK_HOST_TYPE_STRUCT, 0u, 8u, 16u, 2u, fs, 0u, nullptr, 0u, nullptr, 0u, nullptr, 0u, nullptr};
                 CHECK(yk_space_bind_type(sp, &badAlign) == YK_OK);
             },
             YK_ERR_BAD_MODULE, "layout mismatch");
 
         expectRejectedBeforeInit(
             [](YkSpace* sp) {
-                bindValidM62aContracts(sp);
+                bindValidContractContracts(sp);
                 YkHostFieldSpec fs[2] = {{"x", "Int", 0u, 4u, 4u}, {"z", "Int", 4u, 4u, 4u}};
-                YkHostTypeSpec badName = {"m6_contract_mod.Vec2", YK_HOST_TYPE_STRUCT, 0u, 8u, 4u, 2u, fs, 0u, nullptr, 0u, nullptr, 0u, nullptr, 0u, nullptr};
+                YkHostTypeSpec badName = {"contract_mod.Vec2", YK_HOST_TYPE_STRUCT, 0u, 8u, 4u, 2u, fs, 0u, nullptr, 0u, nullptr, 0u, nullptr, 0u, nullptr};
                 CHECK(yk_space_bind_type(sp, &badName) == YK_OK);
             },
             YK_ERR_BAD_MODULE, "name mismatch");
 
         expectRejectedBeforeInit(
             [](YkSpace* sp) {
-                bindValidM62aContracts(sp);
+                bindValidContractContracts(sp);
                 // 字段顺序颠倒（y 在前、x 在后）
                 YkHostFieldSpec fs[2] = {{"y", "Int", 0u, 4u, 4u}, {"x", "Int", 4u, 4u, 4u}};
-                YkHostTypeSpec badOrder = {"m6_contract_mod.Vec2", YK_HOST_TYPE_STRUCT, 0u, 8u, 4u, 2u, fs, 0u, nullptr, 0u, nullptr, 0u, nullptr, 0u, nullptr};
+                YkHostTypeSpec badOrder = {"contract_mod.Vec2", YK_HOST_TYPE_STRUCT, 0u, 8u, 4u, 2u, fs, 0u, nullptr, 0u, nullptr, 0u, nullptr, 0u, nullptr};
                 CHECK(yk_space_bind_type(sp, &badOrder) == YK_OK);
             },
             YK_ERR_BAD_MODULE, "name mismatch");
 
         expectRejectedBeforeInit(
             [](YkSpace* sp) {
-                bindValidM62aContracts(sp);
+                bindValidContractContracts(sp);
                 YkHostFieldSpec fs[2] = {{"x", "Int", 0u, 4u, 4u}, {"y", "Int", 2u, 4u, 4u}};
-                YkHostTypeSpec badOff = {"m6_contract_mod.Vec2", YK_HOST_TYPE_STRUCT, 0u, 8u, 4u, 2u, fs, 0u, nullptr, 0u, nullptr, 0u, nullptr, 0u, nullptr};
+                YkHostTypeSpec badOff = {"contract_mod.Vec2", YK_HOST_TYPE_STRUCT, 0u, 8u, 4u, 2u, fs, 0u, nullptr, 0u, nullptr, 0u, nullptr, 0u, nullptr};
                 CHECK(yk_space_bind_type(sp, &badOff) == YK_OK);
             },
             YK_ERR_BAD_MODULE, "field 'y' layout mismatch");
 
         expectRejectedBeforeInit(
             [](YkSpace* sp) {
-                bindValidM62aContracts(sp);
+                bindValidContractContracts(sp);
                 // OuterBox.tag 为 Int?，宿主误绑为非空 Int
-                YkHostFieldSpec fs[2] = {{"origin", "m6_contract_mod.Vec2", 0u, 8u, 4u}, {"tag", "Int", 8u, 8u, 4u}};
-                YkHostTypeSpec badFieldTy = {"m6_contract_mod.OuterBox", YK_HOST_TYPE_STRUCT, 0u, 16u, 4u, 2u, fs, 0u, nullptr, 0u, nullptr, 0u, nullptr, 0u, nullptr};
+                YkHostFieldSpec fs[2] = {{"origin", "contract_mod.Vec2", 0u, 8u, 4u}, {"tag", "Int", 8u, 8u, 4u}};
+                YkHostTypeSpec badFieldTy = {"contract_mod.OuterBox", YK_HOST_TYPE_STRUCT, 0u, 16u, 4u, 2u, fs, 0u, nullptr, 0u, nullptr, 0u, nullptr, 0u, nullptr};
                 CHECK(yk_space_bind_type(sp, &badFieldTy) == YK_OK);
             },
             YK_ERR_BAD_MODULE, "field 'tag' type mismatch");
 
         expectRejectedBeforeInit(
             [](YkSpace* sp) {
-                bindValidM62aContracts(sp);
+                bindValidContractContracts(sp);
                 // OuterBox 外层匹配，但嵌套 Vec2 内部类型篡改为 Float
                 YkHostFieldSpec fs[2] = {{"x", "Float", 0u, 4u, 4u}, {"y", "Int", 4u, 4u, 4u}};
-                YkHostTypeSpec badInner = {"m6_contract_mod.Vec2", YK_HOST_TYPE_STRUCT, 0u, 8u, 4u, 2u, fs, 0u, nullptr, 0u, nullptr, 0u, nullptr, 0u, nullptr};
+                YkHostTypeSpec badInner = {"contract_mod.Vec2", YK_HOST_TYPE_STRUCT, 0u, 8u, 4u, 2u, fs, 0u, nullptr, 0u, nullptr, 0u, nullptr, 0u, nullptr};
                 CHECK(yk_space_bind_type(sp, &badInner) == YK_OK);
             },
             YK_ERR_BAD_MODULE, "field 'x' type mismatch");
@@ -1883,37 +1881,37 @@ public fun runPositiveCheck(): Int {
         };
         expectRejectedBeforeInit(
             [&](YkSpace* sp) {
-                bindValidM62aContracts(sp);
-                bindDummy1FieldStruct(sp, "m6_contract_mod.InitGuardVec");
+                bindValidContractContracts(sp);
+                bindDummy1FieldStruct(sp, "contract_mod.InitGuardVec");
             },
             YK_ERR_BAD_MODULE, "init block");
 
         expectRejectedBeforeInit(
             [&](YkSpace* sp) {
-                bindValidM62aContracts(sp);
-                bindDummy1FieldStruct(sp, "m6_contract_mod.DefaultVec");
+                bindValidContractContracts(sp);
+                bindDummy1FieldStruct(sp, "contract_mod.DefaultVec");
             },
             YK_ERR_BAD_MODULE, "default");
 
         expectRejectedBeforeInit(
             [&](YkSpace* sp) {
-                bindValidM62aContracts(sp);
-                bindDummy1FieldStruct(sp, "m6_contract_mod.SecretFieldVec");
+                bindValidContractContracts(sp);
+                bindDummy1FieldStruct(sp, "contract_mod.SecretFieldVec");
             },
             YK_ERR_BAD_MODULE, "non-public fields");
 
         expectRejectedBeforeInit(
             [&](YkSpace* sp) {
-                bindValidM62aContracts(sp);
-                bindDummy1FieldStruct(sp, "m6_contract_mod.PrivCtorVec");
+                bindValidContractContracts(sp);
+                bindDummy1FieldStruct(sp, "contract_mod.PrivCtorVec");
             },
             YK_ERR_BAD_MODULE, "constructor");
 
         expectRejectedBeforeInit(
             [](YkSpace* sp) {
-                bindValidM62aContracts(sp);
+                bindValidContractContracts(sp);
                 YkHostFieldSpec f = {"label", "String", 0u, 8u, 8u};
-                YkHostTypeSpec s = {"m6_contract_mod.GcRefVec", YK_HOST_TYPE_STRUCT, 0u, 8u, 8u, 1u, &f, 0u, nullptr, 0u, nullptr, 0u, nullptr, 0u, nullptr};
+                YkHostTypeSpec s = {"contract_mod.GcRefVec", YK_HOST_TYPE_STRUCT, 0u, 8u, 8u, 1u, &f, 0u, nullptr, 0u, nullptr, 0u, nullptr, 0u, nullptr};
                 CHECK(yk_space_bind_type(sp, &s) == YK_OK);
             },
             YK_ERR_BAD_MODULE, "GC reference");
@@ -1921,49 +1919,49 @@ public fun runPositiveCheck(): Int {
         // 6. 宿主 enum 绑定失配（变体数量、变体名、ordinal、载荷字段偏移与类型）
         expectRejectedBeforeInit(
             [](YkSpace* sp) {
-                bindValidM62aContracts(sp);
+                bindValidContractContracts(sp);
                 YkHostEnumVariantSpec v = {"Dot", 0u, 0u, nullptr};
-                YkHostTypeSpec bad = {"m6_contract_mod.Shape", YK_HOST_TYPE_ENUM, 0u, sizeof(M62aShape), alignof(M62aShape), 0u, nullptr, 1u, &v, 0u, nullptr, 0u, nullptr, 0u, nullptr};
+                YkHostTypeSpec bad = {"contract_mod.Shape", YK_HOST_TYPE_ENUM, 0u, sizeof(ContractShape), alignof(ContractShape), 0u, nullptr, 1u, &v, 0u, nullptr, 0u, nullptr, 0u, nullptr};
                 CHECK(yk_space_bind_type(sp, &bad) == YK_OK);
             },
             YK_ERR_BAD_MODULE, "variant count mismatch");
 
         expectRejectedBeforeInit(
             [](YkSpace* sp) {
-                bindValidM62aContracts(sp);
+                bindValidContractContracts(sp);
                 YkHostFieldSpec rf[2] = {{"w", "Int", 8u, 4u, 4u}, {"h", "Long", 16u, 8u, 8u}};
                 YkHostEnumVariantSpec vs[2] = {{"Point", 0u, 0u, nullptr}, {"Rect", 1u, 2u, rf}};
-                YkHostTypeSpec bad = {"m6_contract_mod.Shape", YK_HOST_TYPE_ENUM, 0u, sizeof(M62aShape), alignof(M62aShape), 0u, nullptr, 2u, vs, 0u, nullptr, 0u, nullptr, 0u, nullptr};
+                YkHostTypeSpec bad = {"contract_mod.Shape", YK_HOST_TYPE_ENUM, 0u, sizeof(ContractShape), alignof(ContractShape), 0u, nullptr, 2u, vs, 0u, nullptr, 0u, nullptr, 0u, nullptr};
                 CHECK(yk_space_bind_type(sp, &bad) == YK_OK);
             },
             YK_ERR_BAD_MODULE, "variant #0 name mismatch");
 
         expectRejectedBeforeInit(
             [](YkSpace* sp) {
-                bindValidM62aContracts(sp);
+                bindValidContractContracts(sp);
                 YkHostFieldSpec rf[2] = {{"w", "Int", 8u, 4u, 4u}, {"h", "Long", 16u, 8u, 8u}};
                 YkHostEnumVariantSpec vs[2] = {{"Dot", 0u, 0u, nullptr}, {"Rect", 5u, 2u, rf}};
-                YkHostTypeSpec bad = {"m6_contract_mod.Shape", YK_HOST_TYPE_ENUM, 0u, sizeof(M62aShape), alignof(M62aShape), 0u, nullptr, 2u, vs, 0u, nullptr, 0u, nullptr, 0u, nullptr};
+                YkHostTypeSpec bad = {"contract_mod.Shape", YK_HOST_TYPE_ENUM, 0u, sizeof(ContractShape), alignof(ContractShape), 0u, nullptr, 2u, vs, 0u, nullptr, 0u, nullptr, 0u, nullptr};
                 CHECK(yk_space_bind_type(sp, &bad) == YK_OK);
             },
             YK_ERR_BAD_MODULE, "ordinal mismatch");
 
         expectRejectedBeforeInit(
             [](YkSpace* sp) {
-                bindValidM62aContracts(sp);
+                bindValidContractContracts(sp);
                 YkHostFieldSpec rf[2] = {{"w", "Int", 12u, 4u, 4u}, {"h", "Long", 16u, 8u, 8u}};
                 YkHostEnumVariantSpec vs[2] = {{"Dot", 0u, 0u, nullptr}, {"Rect", 1u, 2u, rf}};
-                YkHostTypeSpec bad = {"m6_contract_mod.Shape", YK_HOST_TYPE_ENUM, 0u, sizeof(M62aShape), alignof(M62aShape), 0u, nullptr, 2u, vs, 0u, nullptr, 0u, nullptr, 0u, nullptr};
+                YkHostTypeSpec bad = {"contract_mod.Shape", YK_HOST_TYPE_ENUM, 0u, sizeof(ContractShape), alignof(ContractShape), 0u, nullptr, 2u, vs, 0u, nullptr, 0u, nullptr, 0u, nullptr};
                 CHECK(yk_space_bind_type(sp, &bad) == YK_OK);
             },
             YK_ERR_BAD_MODULE, "payload field 'w' layout mismatch");
 
         expectRejectedBeforeInit(
             [](YkSpace* sp) {
-                bindValidM62aContracts(sp);
+                bindValidContractContracts(sp);
                 YkHostFieldSpec rf[2] = {{"w", "Int", 8u, 4u, 4u}, {"h", "Double", 16u, 8u, 8u}};
                 YkHostEnumVariantSpec vs[2] = {{"Dot", 0u, 0u, nullptr}, {"Rect", 1u, 2u, rf}};
-                YkHostTypeSpec bad = {"m6_contract_mod.Shape", YK_HOST_TYPE_ENUM, 0u, sizeof(M62aShape), alignof(M62aShape), 0u, nullptr, 2u, vs, 0u, nullptr, 0u, nullptr, 0u, nullptr};
+                YkHostTypeSpec bad = {"contract_mod.Shape", YK_HOST_TYPE_ENUM, 0u, sizeof(ContractShape), alignof(ContractShape), 0u, nullptr, 2u, vs, 0u, nullptr, 0u, nullptr, 0u, nullptr};
                 CHECK(yk_space_bind_type(sp, &bad) == YK_OK);
             },
             YK_ERR_BAD_MODULE, "payload field 'h' type mismatch");
@@ -1971,46 +1969,46 @@ public fun runPositiveCheck(): Int {
         // 7. 宿主 class 绑定失配（private 构造器、错误构造器参数类型、private 属性、只读 val 或 private set 绑为可写 var、错误方法签名）
         expectRejectedBeforeInit(
             [](YkSpace* sp) {
-                bindValidM62aContracts(sp);
+                bindValidContractContracts(sp);
                 // Widget 的 1 参数构造器是 private，不得允许宿主绑定
-                CHECK(yk::ClassBinder(sp, "m6_contract_mod.Widget").ctor<int32_t>().bind() == YK_OK);
+                CHECK(yk::ClassBinder(sp, "contract_mod.Widget").ctor<int32_t>().bind() == YK_OK);
             },
             YK_ERR_BAD_MODULE, "does not match any public constructor");
 
         expectRejectedBeforeInit(
             [](YkSpace* sp) {
-                bindValidM62aContracts(sp);
-                CHECK((yk::ClassBinder(sp, "m6_contract_mod.Widget").ctor<int32_t, int32_t>().bind() == YK_OK));
+                bindValidContractContracts(sp);
+                CHECK((yk::ClassBinder(sp, "contract_mod.Widget").ctor<int32_t, int32_t>().bind() == YK_OK));
             },
             YK_ERR_BAD_MODULE, "does not match any public constructor");
 
         expectRejectedBeforeInit(
             [](YkSpace* sp) {
-                bindValidM62aContracts(sp);
-                CHECK(yk::ClassBinder(sp, "m6_contract_mod.Widget").prop_ro<int32_t>("secret").bind() == YK_OK);
+                bindValidContractContracts(sp);
+                CHECK(yk::ClassBinder(sp, "contract_mod.Widget").prop_ro<int32_t>("secret").bind() == YK_OK);
             },
             YK_ERR_BAD_MODULE, "not found as a public property");
 
         expectRejectedBeforeInit(
             [](YkSpace* sp) {
-                bindValidM62aContracts(sp);
+                bindValidContractContracts(sp);
                 // id 为 public val，绑定为可写 prop_rw 必须拒载
-                CHECK(yk::ClassBinder(sp, "m6_contract_mod.Widget").prop_rw<int32_t>("id").bind() == YK_OK);
+                CHECK(yk::ClassBinder(sp, "contract_mod.Widget").prop_rw<int32_t>("id").bind() == YK_OK);
             },
             YK_ERR_BAD_MODULE, "read-only");
 
         expectRejectedBeforeInit(
             [](YkSpace* sp) {
-                bindValidM62aContracts(sp);
+                bindValidContractContracts(sp);
                 // locked 为 public var + private set，绑定为可写 prop_rw 同样必须拒载
-                CHECK(yk::ClassBinder(sp, "m6_contract_mod.Widget").prop_rw<int32_t>("locked").bind() == YK_OK);
+                CHECK(yk::ClassBinder(sp, "contract_mod.Widget").prop_rw<int32_t>("locked").bind() == YK_OK);
             },
             YK_ERR_BAD_MODULE, "read-only");
 
         expectRejectedBeforeInit(
             [](YkSpace* sp) {
-                bindValidM62aContracts(sp);
-                CHECK((yk::ClassBinder(sp, "m6_contract_mod.Widget").method<int32_t, std::string_view>("scale").bind() == YK_OK));
+                bindValidContractContracts(sp);
+                CHECK((yk::ClassBinder(sp, "contract_mod.Widget").method<int32_t, std::string_view>("scale").bind() == YK_OK));
             },
             YK_ERR_BAD_MODULE, "does not match any public method");
     }
@@ -2018,29 +2016,29 @@ public fun runPositiveCheck(): Int {
     std::filesystem::remove_all(tmpDir, ec);
 }
 
-struct M62bPodSeed {
-    [[maybe_unused]] static constexpr const char* yk_type_name = "m62b_mod.PodSeed";
+struct StagePodSeed {
+    [[maybe_unused]] static constexpr const char* yk_type_name = "stage_mod.PodSeed";
     int32_t a;
     int32_t b;
 };
 
-struct M62bRichAccountTag {
-    [[maybe_unused]] static constexpr const char* yk_type_name = "m62b_mod.RichAccount";
+struct StageRichAccountTag {
+    [[maybe_unused]] static constexpr const char* yk_type_name = "stage_mod.RichAccount";
 };
 
-struct M62bDescribableTag {
-    [[maybe_unused]] static constexpr const char* yk_type_name = "m62b_mod.Describable";
+struct StageDescribableTag {
+    [[maybe_unused]] static constexpr const char* yk_type_name = "stage_mod.Describable";
 };
 
-struct M62bUnrelatedTag {
-    [[maybe_unused]] static constexpr const char* yk_type_name = "m62b_mod.UnrelatedThing";
+struct StageUnrelatedTag {
+    [[maybe_unused]] static constexpr const char* yk_type_name = "stage_mod.UnrelatedThing";
 };
 
-struct M62bSeedBoxTag {
+struct StageSeedBoxTag {
     [[maybe_unused]] static constexpr const char* yk_type_name = "mod_reg.SeedBox";
 };
 
-void runYaniBuildCommand(const std::string& cmd) {
+void runCommandExpectZero(const std::string& cmd) {
     STARTUPINFOA si{};
     si.cb = sizeof(si);
     PROCESS_INFORMATION pi{};
@@ -2063,14 +2061,14 @@ void writeUtf8File(const std::filesystem::path& path, const std::string& content
     CHECK(ofs.good());
 }
 
-void runM62bHostConstructNativeValAndRollbackTests() {
-    std::filesystem::path tmpDir = std::filesystem::temp_directory_path() / ("yk_host_m62b_" + std::to_string(GetCurrentProcessId()));
+void runHostConstructNativeValAndRollbackTests() {
+    std::filesystem::path tmpDir = std::filesystem::temp_directory_path() / ("yk_host_stage_" + std::to_string(GetCurrentProcessId()));
     std::error_code ec;
     std::filesystem::remove_all(tmpDir, ec);
     std::filesystem::create_directories(tmpDir, ec);
 
     // 1. 合法实例构造、公开属性读写、公开方法调用（含 mutating struct 回写）与同模块 @Native val 延迟构造计划
-    const std::string m62bSrc = R"(
+    const std::string stageSrc = R"(
 public struct PodSeed(public var a: Int, public var b: Int)
 
 public interface Describable {
@@ -2165,13 +2163,13 @@ public struct SafeRange(public var lo: Int, public var hi: Int, private var edit
     }
 }
 
-@Native("m62b.seed")
+@Native("stage.seed")
 public val SEED: PodSeed
 
-@Native("m62b.boot_acc")
+@Native("stage.boot_acc")
 public val BOOT_ACC: RichAccount
 
-@Native("m62b.opt_acc")
+@Native("stage.opt_acc")
 public val OPT_ACC: RichAccount?
 
 val bootDigest: String = BOOT_ACC.owner + ":" + (BOOT_ACC.balance + SEED.a + SEED.b).toString() + ":" + BOOT_ACC.describe()
@@ -2184,19 +2182,19 @@ public fun isSameAsOpt(candidate: RichAccount?): Boolean = (candidate === OPT_AC
 public fun describeViaInterface(d: Describable): String = d.describe()
 )";
 
-    auto m62bBc = compileInlineSourceToBytecode("m62b_mod", m62bSrc);
-    std::filesystem::path m62bYknPath = buildInlineSourceToYkn(tmpDir / "m62b_single", "m62b_mod", m62bSrc);
-    auto m62bYknBytes = readFileBytes(m62bYknPath.string().c_str());
+    auto stageBc = compileInlineSourceToBytecode("stage_mod", stageSrc);
+    std::filesystem::path stageYknPath = buildInlineSourceToYkn(tmpDir / "stage_single", "stage_mod", stageSrc);
+    auto stageYknBytes = readFileBytes(stageYknPath.string().c_str());
 
     const LoadMode allModes[3] = {LoadMode::VmBytes, LoadMode::AotFile, LoadMode::AotBytes};
-    auto loadM62bForMode = [&](YkSpace* s, LoadMode mode) -> YkStatus {
+    auto loadStageForMode = [&](YkSpace* s, LoadMode mode) -> YkStatus {
         if (mode == LoadMode::VmBytes) {
-            return yk_space_load_module(s, m62bBc.data(), m62bBc.size(), nullptr, 0u);
+            return yk_space_load_module(s, stageBc.data(), stageBc.size(), nullptr, 0u);
         }
         if (mode == LoadMode::AotFile) {
-            return yk_space_load_module_file(s, m62bYknPath.string().c_str(), nullptr, 0u);
+            return yk_space_load_module_file(s, stageYknPath.string().c_str(), nullptr, 0u);
         }
-        return yk_space_load_module(s, m62bYknBytes.data(), m62bYknBytes.size(), nullptr, 0u);
+        return yk_space_load_module(s, stageYknBytes.data(), stageYknBytes.size(), nullptr, 0u);
     };
 
     for (LoadMode mode : allModes) {
@@ -2209,52 +2207,52 @@ public fun describeViaInterface(d: Describable): String = d.describe()
         CHECK(yk_space_load_module_file(spOther, mode == LoadMode::VmBytes ? YK_STD_YKB_PATH : YK_STD_YKN_PATH, nullptr, 0u) == YK_OK);
 
         auto bindPodSeed = [](YkSpace* target) {
-            CHECK(yk::StructBinder<M62bPodSeed>(target, "m62b_mod.PodSeed").field("a", &M62bPodSeed::a, offsetof(M62bPodSeed, a)).field("b", &M62bPodSeed::b, offsetof(M62bPodSeed, b)).bind() == YK_OK);
+            CHECK(yk::StructBinder<StagePodSeed>(target, "stage_mod.PodSeed").field("a", &StagePodSeed::a, offsetof(StagePodSeed, a)).field("b", &StagePodSeed::b, offsetof(StagePodSeed, b)).bind() == YK_OK);
         };
         bindPodSeed(sp);
         bindPodSeed(spOther);
 
-        CHECK(yk::provide_val(sp, "m62b.seed", M62bPodSeed{10, 25}) == YK_OK);
-        CHECK(yk::provide_construct_args(sp, "m62b.boot_acc", "m62b_mod.RichAccount", "BootMain", 400) == YK_OK);
-        CHECK(yk_space_provide_ref(sp, "m62b.opt_acc", "m62b_mod.RichAccount?", nullptr) == YK_OK);
+        CHECK(yk::provide_val(sp, "stage.seed", StagePodSeed{10, 25}) == YK_OK);
+        CHECK(yk::provide_construct_args(sp, "stage.boot_acc", "stage_mod.RichAccount", "BootMain", 400) == YK_OK);
+        CHECK(yk_space_provide_ref(sp, "stage.opt_acc", "stage_mod.RichAccount?", nullptr) == YK_OK);
 
-        CHECK(yk::provide_val(spOther, "m62b.seed", M62bPodSeed{1, 2}) == YK_OK);
-        CHECK(yk::provide_construct_args(spOther, "m62b.boot_acc", "m62b_mod.RichAccount", "BootAlt") == YK_OK);
-        CHECK(yk_space_provide_ref(spOther, "m62b.opt_acc", "m62b_mod.RichAccount?", nullptr) == YK_OK);
+        CHECK(yk::provide_val(spOther, "stage.seed", StagePodSeed{1, 2}) == YK_OK);
+        CHECK(yk::provide_construct_args(spOther, "stage.boot_acc", "stage_mod.RichAccount", "BootAlt") == YK_OK);
+        CHECK(yk_space_provide_ref(spOther, "stage.opt_acc", "stage_mod.RichAccount?", nullptr) == YK_OK);
 
-        CHECK(loadM62bForMode(sp, mode) == YK_OK);
-        CHECK(loadM62bForMode(spOther, mode) == YK_OK);
+        CHECK(loadStageForMode(sp, mode) == YK_OK);
+        CHECK(loadStageForMode(spOther, mode) == YK_OK);
 
         // 核对 Stage ② 同模块延迟构造 + Stage ③ 普通顶层 val 读取及多空间隔离
         YkString* digest1 = nullptr;
         YkString* digest2 = nullptr;
-        CHECK(hostCall0(sp, "m62b_mod", "getBootDigest", "String", &digest1) == YK_OK);
-        CHECK(hostCall0(spOther, "m62b_mod", "getBootDigest", "String", &digest2) == YK_OK);
+        CHECK(hostCall0(sp, "stage_mod", "getBootDigest", "String", &digest1) == YK_OK);
+        CHECK(hostCall0(spOther, "stage_mod", "getBootDigest", "String", &digest2) == YK_OK);
         // BootMain: initBal=400, init block +5 => 405, + 10 + 25 = 440, describe = "pair:BootMain"
         CHECK(std::string(yk_string_data(digest1), yk_string_len(digest1)) == "BootMain:440:pair:BootMain");
         // BootAlt: secondary ctor(ownerOnly) -> initBal=200 + 5 = 205, + 1 + 2 = 208, describe = "pair:BootAlt"
         CHECK(std::string(yk_string_data(digest2), yk_string_len(digest2)) == "BootAlt:208:pair:BootAlt");
 
         void* bootObj = nullptr;
-        CHECK(hostCall0(sp, "m62b_mod", "getBootAcc", "m62b_mod.RichAccount", &bootObj) == YK_OK);
+        CHECK(hostCall0(sp, "stage_mod", "getBootAcc", "stage_mod.RichAccount", &bootObj) == YK_OK);
         CHECK(bootObj != nullptr);
         yk_root_add(sp, bootObj);
         uint8_t sameBoot = 0u;
-        CHECK(hostCall(sp, "m62b_mod", "isSameAsBoot", {"m62b_mod.RichAccount"}, "Boolean", &bootObj, &sameBoot) == YK_OK);
+        CHECK(hostCall(sp, "stage_mod", "isSameAsBoot", {"stage_mod.RichAccount"}, "Boolean", &bootObj, &sameBoot) == YK_OK);
         CHECK(sameBoot == 1u);
 
         void* optNull = reinterpret_cast<void*>(0x1);
-        CHECK(hostCall0(sp, "m62b_mod", "getOptAcc", "m62b_mod.RichAccount?", &optNull) == YK_OK);
+        CHECK(hostCall0(sp, "stage_mod", "getOptAcc", "stage_mod.RichAccount?", &optNull) == YK_OK);
         CHECK(optNull == nullptr);
 
         // 跨空间引用注入必须被立即拒绝
-        CHECK(yk_space_provide_ref(spOther, "m62b.foreign_probe", "m62b_mod.RichAccount", bootObj) == YK_ERR_INVALID_ARG);
-        YkHostArg foreignArg = yk_host_arg_ref("m62b_mod.RichAccount", bootObj);
-        CHECK(yk_space_provide_construct(spOther, "m62b.foreign_ctor", "m62b_mod.RichAccount", 1u, &foreignArg) == YK_ERR_INVALID_ARG);
+        CHECK(yk_space_provide_ref(spOther, "stage.foreign_probe", "stage_mod.RichAccount", bootObj) == YK_ERR_INVALID_ARG);
+        YkHostArg foreignArg = yk_host_arg_ref("stage_mod.RichAccount", bootObj);
+        CHECK(yk_space_provide_construct(spOther, "stage.foreign_ctor", "stage_mod.RichAccount", 1u, &foreignArg) == YK_ERR_INVALID_ARG);
 
         // 宿主合法构造 public class（覆盖主构造、两个次构造、字段默认值、init 块、类 by 委托、属性 by 委托与接口虚分派）
-        yk::Ref<M62bRichAccountTag> acc1{};
-        CHECK(yk::construct(sp, "m62b_mod.RichAccount", acc1, "Alice") == YK_OK);
+        yk::Ref<StageRichAccountTag> acc1{};
+        CHECK(yk::construct(sp, "stage_mod.RichAccount", acc1, "Alice") == YK_OK);
         CHECK(acc1.ptr != nullptr);
         yk_root_add(sp, acc1.ptr);
 
@@ -2263,11 +2261,11 @@ public fun describeViaInterface(d: Describable): String = d.describe()
         int32_t txVal = 0;
         int32_t bonusVal = 0;
         std::string lockedVal;
-        CHECK(yk::get_prop(sp, "m62b_mod.RichAccount", acc1.ptr, "owner", ownerVal) == YK_OK);
-        CHECK(yk::get_prop(sp, "m62b_mod.RichAccount", acc1.ptr, "balance", balVal) == YK_OK);
-        CHECK(yk::get_prop(sp, "m62b_mod.RichAccount", acc1.ptr, "txCount", txVal) == YK_OK);
-        CHECK(yk::get_prop(sp, "m62b_mod.RichAccount", acc1.ptr, "bonus", bonusVal) == YK_OK);
-        CHECK(yk::get_prop(sp, "m62b_mod.RichAccount", acc1.ptr, "lockedNote", lockedVal) == YK_OK);
+        CHECK(yk::get_prop(sp, "stage_mod.RichAccount", acc1.ptr, "owner", ownerVal) == YK_OK);
+        CHECK(yk::get_prop(sp, "stage_mod.RichAccount", acc1.ptr, "balance", balVal) == YK_OK);
+        CHECK(yk::get_prop(sp, "stage_mod.RichAccount", acc1.ptr, "txCount", txVal) == YK_OK);
+        CHECK(yk::get_prop(sp, "stage_mod.RichAccount", acc1.ptr, "bonus", bonusVal) == YK_OK);
+        CHECK(yk::get_prop(sp, "stage_mod.RichAccount", acc1.ptr, "lockedNote", lockedVal) == YK_OK);
         CHECK(ownerVal == "Alice");
         CHECK(balVal == 205); // 200 + init(+5)
         CHECK(txVal == 12); // 默认 1 + init(+1) + 双参次构造(+10)
@@ -2276,112 +2274,112 @@ public fun describeViaInterface(d: Describable): String = d.describe()
 
         // 主构造器（传入宿主构造的 SimpleDesc 作为接口参数）与接口分派校验
         void* customDesc = nullptr;
-        CHECK(yk::construct_into(sp, "m62b_mod.SimpleDesc", &customDesc, "custom-desc") == YK_OK);
+        CHECK(yk::construct_into(sp, "stage_mod.SimpleDesc", &customDesc, "custom-desc") == YK_OK);
         yk_root_add(sp, customDesc);
-        yk::Ref<M62bRichAccountTag> accPrimary{};
-        CHECK(yk::construct(sp, "m62b_mod.RichAccount", accPrimary, "Bob", 50, yk::Ref<M62bDescribableTag>{customDesc}) == YK_OK);
+        yk::Ref<StageRichAccountTag> accPrimary{};
+        CHECK(yk::construct(sp, "stage_mod.RichAccount", accPrimary, "Bob", 50, yk::Ref<StageDescribableTag>{customDesc}) == YK_OK);
         yk_root_add(sp, accPrimary.ptr);
 
         std::string descOut;
-        CHECK(yk::call_method<std::string>(sp, "m62b_mod.RichAccount", accPrimary.ptr, "describe", &descOut) == YK_OK);
+        CHECK(yk::call_method<std::string>(sp, "stage_mod.RichAccount", accPrimary.ptr, "describe", &descOut) == YK_OK);
         CHECK(descOut == "custom-desc");
         YkString* viaIfaceStr = nullptr;
-        CHECK(hostCall(sp, "m62b_mod", "describeViaInterface", {"m62b_mod.Describable"}, "String", &accPrimary.ptr, &viaIfaceStr) == YK_OK);
+        CHECK(hostCall(sp, "stage_mod", "describeViaInterface", {"stage_mod.Describable"}, "String", &accPrimary.ptr, &viaIfaceStr) == YK_OK);
         CHECK(std::string(yk_string_data(viaIfaceStr), yk_string_len(viaIfaceStr)) == "custom-desc");
 
         // 构造器内 init panic 必须安全返回 YK_ERR_PANIC 且不污染空间
-        yk::Ref<M62bRichAccountTag> badAcc{};
-        CHECK(yk::construct(sp, "m62b_mod.RichAccount", badAcc, "Bad", -10) == YK_ERR_PANIC);
+        yk::Ref<StageRichAccountTag> badAcc{};
+        CHECK(yk::construct(sp, "stage_mod.RichAccount", badAcc, "Bad", -10) == YK_ERR_PANIC);
         CHECK(std::string(yk_space_last_error(sp)).find("negative initial balance") != std::string::npos);
 
         // 存储属性、by 委托属性、自定义计算属性与 lateinit var 读写
-        CHECK(yk::set_prop(sp, "m62b_mod.RichAccount", acc1.ptr, "bonus", 7) == YK_OK);
-        CHECK(yk::get_prop(sp, "m62b_mod.RichAccount", acc1.ptr, "bonus", bonusVal) == YK_OK);
+        CHECK(yk::set_prop(sp, "stage_mod.RichAccount", acc1.ptr, "bonus", 7) == YK_OK);
+        CHECK(yk::get_prop(sp, "stage_mod.RichAccount", acc1.ptr, "bonus", bonusVal) == YK_OK);
         CHECK(bonusVal == 70);
 
         int32_t centsVal = 0;
-        CHECK(yk::get_prop(sp, "m62b_mod.RichAccount", acc1.ptr, "cents", centsVal) == YK_OK);
+        CHECK(yk::get_prop(sp, "stage_mod.RichAccount", acc1.ptr, "cents", centsVal) == YK_OK);
         CHECK(centsVal == 20500);
-        CHECK(yk::set_prop(sp, "m62b_mod.RichAccount", acc1.ptr, "cents", 35000) == YK_OK);
-        CHECK(yk::get_prop(sp, "m62b_mod.RichAccount", acc1.ptr, "balance", balVal) == YK_OK);
+        CHECK(yk::set_prop(sp, "stage_mod.RichAccount", acc1.ptr, "cents", 35000) == YK_OK);
+        CHECK(yk::get_prop(sp, "stage_mod.RichAccount", acc1.ptr, "balance", balVal) == YK_OK);
         CHECK(balVal == 350);
-        CHECK(yk::set_prop(sp, "m62b_mod.RichAccount", acc1.ptr, "cents", -100) == YK_ERR_PANIC);
+        CHECK(yk::set_prop(sp, "stage_mod.RichAccount", acc1.ptr, "cents", -100) == YK_ERR_PANIC);
         CHECK(std::string(yk_space_last_error(sp)).find("negative cents") != std::string::npos);
 
         // lateinit var 未初始化前读取返回 YK_ERR_PANIC，写入后正常读取
         std::string memoVal;
-        CHECK(yk::get_prop(sp, "m62b_mod.RichAccount", acc1.ptr, "memo", memoVal) == YK_ERR_PANIC);
+        CHECK(yk::get_prop(sp, "stage_mod.RichAccount", acc1.ptr, "memo", memoVal) == YK_ERR_PANIC);
         CHECK(std::string(yk_space_last_error(sp)).find("lateinit property 'memo'") != std::string::npos);
-        CHECK(yk::set_prop(sp, "m62b_mod.RichAccount", acc1.ptr, "memo", "vip-memo") == YK_OK);
-        CHECK(yk::get_prop(sp, "m62b_mod.RichAccount", acc1.ptr, "memo", memoVal) == YK_OK);
+        CHECK(yk::set_prop(sp, "stage_mod.RichAccount", acc1.ptr, "memo", "vip-memo") == YK_OK);
+        CHECK(yk::get_prop(sp, "stage_mod.RichAccount", acc1.ptr, "memo", memoVal) == YK_OK);
         CHECK(memoVal == "vip-memo");
 
         // val 与 private set 只读保护必须返回 YK_ERR_DENIED
-        CHECK(yk::set_prop(sp, "m62b_mod.RichAccount", acc1.ptr, "owner", "Hacker") == YK_ERR_DENIED);
+        CHECK(yk::set_prop(sp, "stage_mod.RichAccount", acc1.ptr, "owner", "Hacker") == YK_ERR_DENIED);
         CHECK(std::string(yk_space_last_error(sp)).find("read-only") != std::string::npos);
-        CHECK(yk::set_prop(sp, "m62b_mod.RichAccount", acc1.ptr, "lockedNote", "Bypass") == YK_ERR_DENIED);
+        CHECK(yk::set_prop(sp, "stage_mod.RichAccount", acc1.ptr, "lockedNote", "Bypass") == YK_ERR_DENIED);
         CHECK(std::string(yk_space_last_error(sp)).find("read-only") != std::string::npos);
 
         // 错误对象类型（yk_is_instance 失败）、空指针、跨空间对象指针必须全部返回 YK_ERR_INVALID_ARG
-        yk::Ref<M62bUnrelatedTag> unrelated{};
-        CHECK(yk::construct(sp, "m62b_mod.UnrelatedThing", unrelated, 99) == YK_OK);
+        yk::Ref<StageUnrelatedTag> unrelated{};
+        CHECK(yk::construct(sp, "stage_mod.UnrelatedThing", unrelated, 99) == YK_OK);
         yk_root_add(sp, unrelated.ptr);
-        CHECK(yk::get_prop(sp, "m62b_mod.RichAccount", unrelated.ptr, "balance", balVal) == YK_ERR_INVALID_ARG);
-        CHECK(yk::set_prop(sp, "m62b_mod.RichAccount", unrelated.ptr, "balance", 10) == YK_ERR_INVALID_ARG);
+        CHECK(yk::get_prop(sp, "stage_mod.RichAccount", unrelated.ptr, "balance", balVal) == YK_ERR_INVALID_ARG);
+        CHECK(yk::set_prop(sp, "stage_mod.RichAccount", unrelated.ptr, "balance", 10) == YK_ERR_INVALID_ARG);
         int32_t dummyRet = 0;
-        CHECK(yk::call_method<int32_t>(sp, "m62b_mod.RichAccount", unrelated.ptr, "deposit", &dummyRet, 5) == YK_ERR_INVALID_ARG);
-        CHECK(yk::get_prop(sp, "m62b_mod.RichAccount", nullptr, "balance", balVal) == YK_ERR_INVALID_ARG);
+        CHECK(yk::call_method<int32_t>(sp, "stage_mod.RichAccount", unrelated.ptr, "deposit", &dummyRet, 5) == YK_ERR_INVALID_ARG);
+        CHECK(yk::get_prop(sp, "stage_mod.RichAccount", nullptr, "balance", balVal) == YK_ERR_INVALID_ARG);
 
         void* otherBootObj = nullptr;
-        CHECK(hostCall0(spOther, "m62b_mod", "getBootAcc", "m62b_mod.RichAccount", &otherBootObj) == YK_OK);
+        CHECK(hostCall0(spOther, "stage_mod", "getBootAcc", "stage_mod.RichAccount", &otherBootObj) == YK_OK);
         yk_root_add(spOther, otherBootObj);
-        CHECK(yk::get_prop(sp, "m62b_mod.RichAccount", otherBootObj, "balance", balVal) == YK_ERR_INVALID_ARG);
+        CHECK(yk::get_prop(sp, "stage_mod.RichAccount", otherBootObj, "balance", balVal) == YK_ERR_INVALID_ARG);
         yk_root_remove(spOther, otherBootObj);
 
         // 重载公开方法调用与方法内 panic 回卷
         int32_t newBal = 0;
-        CHECK(yk::call_method<int32_t>(sp, "m62b_mod.RichAccount", acc1.ptr, "deposit", &newBal, 40) == YK_OK);
+        CHECK(yk::call_method<int32_t>(sp, "stage_mod.RichAccount", acc1.ptr, "deposit", &newBal, 40) == YK_OK);
         CHECK(newBal == 390);
         std::string taggedDeposit;
-        CHECK(yk::call_method<std::string>(sp, "m62b_mod.RichAccount", acc1.ptr, "deposit", &taggedDeposit, 10, "bonus-credit") == YK_OK);
+        CHECK(yk::call_method<std::string>(sp, "stage_mod.RichAccount", acc1.ptr, "deposit", &taggedDeposit, 10, "bonus-credit") == YK_OK);
         CHECK(taggedDeposit == "Alice:400:bonus-credit");
-        CHECK(yk::get_prop(sp, "m62b_mod.RichAccount", acc1.ptr, "lockedNote", lockedVal) == YK_OK);
+        CHECK(yk::get_prop(sp, "stage_mod.RichAccount", acc1.ptr, "lockedNote", lockedVal) == YK_OK);
         CHECK(lockedVal == "bonus-credit");
-        CHECK(yk::call_method<int32_t>(sp, "m62b_mod.RichAccount", acc1.ptr, "deposit", &newBal, -5) == YK_ERR_PANIC);
+        CHECK(yk::call_method<int32_t>(sp, "stage_mod.RichAccount", acc1.ptr, "deposit", &newBal, -5) == YK_ERR_PANIC);
         CHECK(std::string(yk_space_last_error(sp)).find("negative deposit") != std::string::npos);
 
         // 非 POD public struct 宿主合法构造（主/次构造）、存储与计算属性读写、mutating fun 原地回写
         alignas(16) uint8_t rangeBuf[64] = {0};
-        CHECK(yk::construct_into(sp, "m62b_mod.SafeRange", rangeBuf, 10) == YK_OK); // 次构造器 SafeRange(10) -> lo=10, hi=20, edits=1
+        CHECK(yk::construct_into(sp, "stage_mod.SafeRange", rangeBuf, 10) == YK_OK); // 次构造器 SafeRange(10) -> lo=10, hi=20, edits=1
         int32_t loVal = 0;
         int32_t hiVal = 0;
         int32_t spanVal = 0;
         int32_t editsVal = 0;
-        CHECK(yk::get_prop(sp, "m62b_mod.SafeRange", rangeBuf, "lo", loVal) == YK_OK);
-        CHECK(yk::get_prop(sp, "m62b_mod.SafeRange", rangeBuf, "hi", hiVal) == YK_OK);
-        CHECK(yk::get_prop(sp, "m62b_mod.SafeRange", rangeBuf, "span", spanVal) == YK_OK);
-        CHECK(yk::get_prop(sp, "m62b_mod.SafeRange", rangeBuf, "editCount", editsVal) == YK_OK);
+        CHECK(yk::get_prop(sp, "stage_mod.SafeRange", rangeBuf, "lo", loVal) == YK_OK);
+        CHECK(yk::get_prop(sp, "stage_mod.SafeRange", rangeBuf, "hi", hiVal) == YK_OK);
+        CHECK(yk::get_prop(sp, "stage_mod.SafeRange", rangeBuf, "span", spanVal) == YK_OK);
+        CHECK(yk::get_prop(sp, "stage_mod.SafeRange", rangeBuf, "editCount", editsVal) == YK_OK);
         CHECK(loVal == 10 && hiVal == 20 && spanVal == 10 && editsVal == 1);
 
         // struct 存储属性 set_prop 必须原地修改 rangeBuf，同时保留私有字段 edits 不被破坏
-        CHECK(yk::set_prop(sp, "m62b_mod.SafeRange", rangeBuf, "hi", 35) == YK_OK);
-        CHECK(yk::get_prop(sp, "m62b_mod.SafeRange", rangeBuf, "span", spanVal) == YK_OK);
-        CHECK(yk::get_prop(sp, "m62b_mod.SafeRange", rangeBuf, "editCount", editsVal) == YK_OK);
+        CHECK(yk::set_prop(sp, "stage_mod.SafeRange", rangeBuf, "hi", 35) == YK_OK);
+        CHECK(yk::get_prop(sp, "stage_mod.SafeRange", rangeBuf, "span", spanVal) == YK_OK);
+        CHECK(yk::get_prop(sp, "stage_mod.SafeRange", rangeBuf, "editCount", editsVal) == YK_OK);
         CHECK(spanVal == 25 && editsVal == 1);
-        CHECK(yk::set_prop(sp, "m62b_mod.SafeRange", rangeBuf, "span", 99) == YK_ERR_DENIED);
+        CHECK(yk::set_prop(sp, "stage_mod.SafeRange", rangeBuf, "span", 99) == YK_ERR_DENIED);
 
         // struct mutating fun 必须将更新后的 lo / hi / edits 回写进宿主 rangeBuf
         int32_t expandedSpan = 0;
-        CHECK(yk::call_method<int32_t>(sp, "m62b_mod.SafeRange", rangeBuf, "expand", &expandedSpan, 5) == YK_OK);
+        CHECK(yk::call_method<int32_t>(sp, "stage_mod.SafeRange", rangeBuf, "expand", &expandedSpan, 5) == YK_OK);
         CHECK(expandedSpan == 35); // lo=5, hi=40
-        CHECK(yk::get_prop(sp, "m62b_mod.SafeRange", rangeBuf, "lo", loVal) == YK_OK);
-        CHECK(yk::get_prop(sp, "m62b_mod.SafeRange", rangeBuf, "hi", hiVal) == YK_OK);
-        CHECK(yk::get_prop(sp, "m62b_mod.SafeRange", rangeBuf, "editCount", editsVal) == YK_OK);
+        CHECK(yk::get_prop(sp, "stage_mod.SafeRange", rangeBuf, "lo", loVal) == YK_OK);
+        CHECK(yk::get_prop(sp, "stage_mod.SafeRange", rangeBuf, "hi", hiVal) == YK_OK);
+        CHECK(yk::get_prop(sp, "stage_mod.SafeRange", rangeBuf, "editCount", editsVal) == YK_OK);
         CHECK(loVal == 5 && hiVal == 40 && editsVal == 2);
 
         // struct 构造器 init panic 保护
         alignas(16) uint8_t badRangeBuf[64] = {0};
-        CHECK(yk::construct_into(sp, "m62b_mod.SafeRange", badRangeBuf, 50, 10, 0) == YK_ERR_PANIC);
+        CHECK(yk::construct_into(sp, "stage_mod.SafeRange", badRangeBuf, 50, 10, 0) == YK_ERR_PANIC);
         CHECK(std::string(yk_space_last_error(sp)).find("lo > hi") != std::string::npos);
 
         // 测试 yk_space_provide_ref 直接注入既有对象引用并保持 === 指针同一性（在新空间中加载同模块验证）
@@ -2390,19 +2388,19 @@ public fun describeViaInterface(d: Describable): String = d.describe()
             CHECK(yk_space_register_std_natives(spRef) == YK_OK);
             CHECK(yk_space_load_module_file(spRef, mode == LoadMode::VmBytes ? YK_STD_YKB_PATH : YK_STD_YKN_PATH, nullptr, 0u) == YK_OK);
             bindPodSeed(spRef);
-            CHECK(yk::provide_val(spRef, "m62b.seed", M62bPodSeed{3, 4}) == YK_OK);
-            CHECK(yk::provide_construct_args(spRef, "m62b.boot_acc", "m62b_mod.RichAccount", "RefHost", 100) == YK_OK);
-            CHECK(yk::provide_construct_args(spRef, "m62b.opt_acc", "m62b_mod.RichAccount", "OptInjected", 80) == YK_OK);
+            CHECK(yk::provide_val(spRef, "stage.seed", StagePodSeed{3, 4}) == YK_OK);
+            CHECK(yk::provide_construct_args(spRef, "stage.boot_acc", "stage_mod.RichAccount", "RefHost", 100) == YK_OK);
+            CHECK(yk::provide_construct_args(spRef, "stage.opt_acc", "stage_mod.RichAccount", "OptInjected", 80) == YK_OK);
             // 装载前主动执行多轮 GC，验证 provider 表内根扫描与内存稳定
             yk_gc_collect(spRef);
             yk_gc_collect(spRef);
-            CHECK(loadM62bForMode(spRef, mode) == YK_OK);
+            CHECK(loadStageForMode(spRef, mode) == YK_OK);
             void* optGot = nullptr;
-            CHECK(hostCall0(spRef, "m62b_mod", "getOptAcc", "m62b_mod.RichAccount?", &optGot) == YK_OK);
+            CHECK(hostCall0(spRef, "stage_mod", "getOptAcc", "stage_mod.RichAccount?", &optGot) == YK_OK);
             CHECK(optGot != nullptr);
             yk_root_add(spRef, optGot);
             std::string optOwner;
-            CHECK(yk::get_prop(spRef, "m62b_mod.RichAccount", optGot, "owner", optOwner) == YK_OK);
+            CHECK(yk::get_prop(spRef, "stage_mod.RichAccount", optGot, "owner", optOwner) == YK_OK);
             CHECK(optOwner == "OptInjected");
             yk_root_remove(spRef, optGot);
             yk_space_destroy(spRef);
@@ -2533,8 +2531,8 @@ public fun healthyEntry(x: Int): Int = x + modCounter + NATIVE_FACTOR + LocalSin
 
     std::filesystem::path rbOutYkb = rbDir / "out_ykb";
     std::filesystem::path rbOutYkn = rbDir / "out_ykn";
-    runYaniBuildCommand("\"" + std::string(YK_YANI_EXE_PATH) + "\" build --bytecode \"" + (rbDir / "mod_fail").string() + "\" --out \"" + rbOutYkb.string() + "\"");
-    runYaniBuildCommand("\"" + std::string(YK_YANI_EXE_PATH) + "\" build --aot \"" + (rbDir / "mod_fail").string() + "\" --out \"" + rbOutYkn.string() + "\"");
+    runCommandExpectZero("\"" + std::string(YK_YANI_EXE_PATH) + "\" build --bytecode \"" + (rbDir / "mod_fail").string() + "\" --out \"" + rbOutYkb.string() + "\"");
+    runCommandExpectZero("\"" + std::string(YK_YANI_EXE_PATH) + "\" build --aot \"" + (rbDir / "mod_fail").string() + "\" --out \"" + rbOutYkn.string() + "\"");
 
     auto regYkb = readFileBytes((rbOutYkb / "mod_reg.ykb").string().c_str());
     auto failYkb = readFileBytes((rbOutYkb / "mod_fail.ykb").string().c_str());
@@ -2574,7 +2572,7 @@ public fun healthyEntry(x: Int): Int = x + modCounter + NATIVE_FACTOR + LocalSin
         CHECK(seedObj != nullptr);
         CHECK(yk_space_provide_ref(sp, "rb.seed_box", "mod_reg.SeedBox", seedObj) == YK_OK);
         CHECK(yk::provide_val(sp, "rb.factor", 55) == YK_OK);
-        CHECK(yk::provide_construct_args(sp, "rb.stage2_esc", "mod_fail.Stage2Escaper", yk::Ref<M62bSeedBoxTag>{seedObj}, cb.panicInStage2) == YK_OK);
+        CHECK(yk::provide_construct_args(sp, "rb.stage2_esc", "mod_fail.Stage2Escaper", yk::Ref<StageSeedBoxTag>{seedObj}, cb.panicInStage2) == YK_OK);
         CHECK(yk::provide_val(sp, "rb.should_panic", !cb.panicInStage2) == YK_OK);
         yk_gc_collect(sp);
         yk_gc_collect(sp);
@@ -2648,7 +2646,7 @@ public fun healthyEntry(x: Int): Int = x + modCounter + NATIVE_FACTOR + LocalSin
 
         // 修复注入条件后在同一空间重新装载 mod_fail：新实例必须成功装载并正常工作，且旧逃逸对象依旧绑定退役失败态
         CHECK(yk::provide_val(sp, "rb.factor", 88) == YK_OK);
-        CHECK(yk::provide_construct_args(sp, "rb.stage2_esc", "mod_fail.Stage2Escaper", yk::Ref<M62bSeedBoxTag>{seedObj}, false) == YK_OK);
+        CHECK(yk::provide_construct_args(sp, "rb.stage2_esc", "mod_fail.Stage2Escaper", yk::Ref<StageSeedBoxTag>{seedObj}, false) == YK_OK);
         CHECK(yk::provide_val(sp, "rb.should_panic", false) == YK_OK);
         CHECK(loadFailAttempt(2) == YK_OK);
 
@@ -2690,34 +2688,34 @@ public fun healthyEntry(x: Int): Int = x + modCounter + NATIVE_FACTOR + LocalSin
     std::filesystem::remove_all(tmpDir, ec);
 }
 
-struct M62cPodVec2 {
-    static constexpr const char* yk_type_name = "m62c_mod.PodVec2";
+struct ResourcePodVec2 {
+    static constexpr const char* yk_type_name = "resource_mod.PodVec2";
     float x = 0.0f;
     float y = 0.0f;
 };
 
-struct M62cTexNative {
+struct ResourceTexNative {
     int32_t width = 0;
     int32_t height = 0;
     int* releaseCounter = nullptr;
 };
 
-struct M62cFontNative {
+struct ResourceFontNative {
     int32_t ptSize = 0;
 };
 
-struct M62cTrackNative {
+struct ResourceTrackNative {
     int32_t marker = 0;
     int* destroyCounter = nullptr;
 };
 
-static int* g_m62cTexReleasesPtr = nullptr;
-static int* g_m62cTrackDestroysPtr = nullptr;
+static int* g_resourceTexReleasesPtr = nullptr;
+static int* g_resourceTrackDestroysPtr = nullptr;
 
-YkNativeHandle* m62cNativeOpenTex(YkSpace* sp, int32_t w, int32_t h) {
-    auto* tex = new M62cTexNative{w, h, g_m62cTexReleasesPtr};
+YkNativeHandle* resourceNativeOpenTex(YkSpace* sp, int32_t w, int32_t h) {
+    auto* tex = new ResourceTexNative{w, h, g_resourceTexReleasesPtr};
     YkFinalizerFn fin = +[](void* ptr) noexcept {
-        auto* t = static_cast<M62cTexNative*>(ptr);
+        auto* t = static_cast<ResourceTexNative*>(ptr);
         if (t != nullptr) {
             if (t->releaseCounter != nullptr) {
                 ++(*t->releaseCounter);
@@ -2728,13 +2726,13 @@ YkNativeHandle* m62cNativeOpenTex(YkSpace* sp, int32_t w, int32_t h) {
     return yk::make_native_handle(sp, tex, fin);
 }
 
-int32_t m62cNativeTexArea(YkSpace* sp, YkNativeHandle* h) {
-    auto* tex = yk::get_native_handle<M62cTexNative>(sp, h);
+int32_t resourceNativeTexArea(YkSpace* sp, YkNativeHandle* h) {
+    auto* tex = yk::get_native_handle<ResourceTexNative>(sp, h);
     return (tex != nullptr) ? (tex->width * tex->height) : -1;
 }
 
-bool m62cNativeCloseTex(YkSpace* sp, YkNativeHandle* h) {
-    auto* tex = yk::take_native_handle<M62cTexNative>(sp, h);
+bool resourceNativeCloseTex(YkSpace* sp, YkNativeHandle* h) {
+    auto* tex = yk::take_native_handle<ResourceTexNative>(sp, h);
     if (tex == nullptr) {
         return false;
     }
@@ -2745,10 +2743,10 @@ bool m62cNativeCloseTex(YkSpace* sp, YkNativeHandle* h) {
     return true;
 }
 
-YkNativeHandle* m62cNativeAllocTracker(YkSpace* sp, int32_t marker) {
-    auto* tr = new M62cTrackNative{marker, g_m62cTrackDestroysPtr};
+YkNativeHandle* resourceNativeAllocTracker(YkSpace* sp, int32_t marker) {
+    auto* tr = new ResourceTrackNative{marker, g_resourceTrackDestroysPtr};
     YkFinalizerFn fin = +[](void* ptr) noexcept {
-        auto* p = static_cast<M62cTrackNative*>(ptr);
+        auto* p = static_cast<ResourceTrackNative*>(ptr);
         if (p != nullptr) {
             if (p->destroyCounter != nullptr) {
                 ++(*p->destroyCounter);
@@ -2759,33 +2757,33 @@ YkNativeHandle* m62cNativeAllocTracker(YkSpace* sp, int32_t marker) {
     return yk::make_native_handle(sp, tr, fin);
 }
 
-int32_t m62cNativeReadTracker(YkSpace* sp, YkNativeHandle* h) {
-    auto* tr = yk::get_native_handle<M62cTrackNative>(sp, h);
+int32_t resourceNativeReadTracker(YkSpace* sp, YkNativeHandle* h) {
+    auto* tr = yk::get_native_handle<ResourceTrackNative>(sp, h);
     return (tr != nullptr) ? tr->marker : -1;
 }
 
-void runM62cNativeHandleArrayRootCopyClosureTests() {
-    std::filesystem::path tmpDir = std::filesystem::temp_directory_path() / ("yk_m62c_host_" + std::to_string(GetCurrentProcessId()));
+void runNativeHandleArrayRootCopyClosureTests() {
+    std::filesystem::path tmpDir = std::filesystem::temp_directory_path() / ("yk_resource_host_" + std::to_string(GetCurrentProcessId()));
     std::error_code ec;
     std::filesystem::remove_all(tmpDir, ec);
     std::filesystem::create_directories(tmpDir);
 
-    const std::string m62cSrc = R"(
-namespace m62c_mod
+    const std::string resourceSrc = R"(
+namespace resource_mod
 
-@Native("m62c.tex_open")
+@Native("resource.tex_open")
 fun nativeTexOpen(w: Int, h: Int): NativeHandle
 
-@Native("m62c.tex_area")
+@Native("resource.tex_area")
 fun nativeTexArea(h: NativeHandle): Int
 
-@Native("m62c.tex_close")
+@Native("resource.tex_close")
 fun nativeTexClose(h: NativeHandle): Boolean
 
-@Native("m62c.track_alloc")
+@Native("resource.track_alloc")
 fun nativeTrackAlloc(marker: Int): NativeHandle
 
-@Native("m62c.track_read")
+@Native("resource.track_read")
 fun nativeTrackRead(h: NativeHandle): Int
 
 public class Texture : AutoCloseable {
@@ -2980,30 +2978,30 @@ public fun dispatchWindowEvent(w: HostWindow, ev: Int): Int {
 public fun addSimple(a: Int, b: Int): Int = a + b
 )";
 
-    auto m62cBc = compileInlineSourceToBytecode("m62c_mod", m62cSrc);
-    std::filesystem::path m62cYknPath = buildInlineSourceToYkn(tmpDir / "m62c_single", "m62c_mod", m62cSrc);
-    auto m62cYknBytes = readFileBytes(m62cYknPath.string().c_str());
+    auto resourceBc = compileInlineSourceToBytecode("resource_mod", resourceSrc);
+    std::filesystem::path resourceYknPath = buildInlineSourceToYkn(tmpDir / "resource_single", "resource_mod", resourceSrc);
+    auto resourceYknBytes = readFileBytes(resourceYknPath.string().c_str());
 
-    auto setupM62cSpace = [&](LoadMode mode, int* texRelCounter, int* trackDestroyCounter) -> YkSpace* {
-        g_m62cTexReleasesPtr = texRelCounter;
-        g_m62cTrackDestroysPtr = trackDestroyCounter;
+    auto setupResourceSpace = [&](LoadMode mode, int* texRelCounter, int* trackDestroyCounter) -> YkSpace* {
+        g_resourceTexReleasesPtr = texRelCounter;
+        g_resourceTrackDestroysPtr = trackDestroyCounter;
         YkSpace* sp = yk_space_create();
         CHECK(sp != nullptr);
         CHECK(yk_space_get_external_enabled(sp) == 0);
         CHECK(yk_space_register_std_natives(sp) == YK_OK);
-        CHECK(yk::StructBinder<M62cPodVec2>(sp, "m62c_mod.PodVec2").field("x", &M62cPodVec2::x, offsetof(M62cPodVec2, x)).field("y", &M62cPodVec2::y, offsetof(M62cPodVec2, y)).bind() == YK_OK);
-        CHECK(yk::bind_native<&m62cNativeOpenTex>(sp, "m62c.tex_open") == YK_OK);
-        CHECK(yk::bind_native<&m62cNativeTexArea>(sp, "m62c.tex_area") == YK_OK);
-        CHECK(yk::bind_native<&m62cNativeCloseTex>(sp, "m62c.tex_close") == YK_OK);
-        CHECK(yk::bind_native<&m62cNativeAllocTracker>(sp, "m62c.track_alloc") == YK_OK);
-        CHECK(yk::bind_native<&m62cNativeReadTracker>(sp, "m62c.track_read") == YK_OK);
+        CHECK(yk::StructBinder<ResourcePodVec2>(sp, "resource_mod.PodVec2").field("x", &ResourcePodVec2::x, offsetof(ResourcePodVec2, x)).field("y", &ResourcePodVec2::y, offsetof(ResourcePodVec2, y)).bind() == YK_OK);
+        CHECK(yk::bind_native<&resourceNativeOpenTex>(sp, "resource.tex_open") == YK_OK);
+        CHECK(yk::bind_native<&resourceNativeTexArea>(sp, "resource.tex_area") == YK_OK);
+        CHECK(yk::bind_native<&resourceNativeCloseTex>(sp, "resource.tex_close") == YK_OK);
+        CHECK(yk::bind_native<&resourceNativeAllocTracker>(sp, "resource.track_alloc") == YK_OK);
+        CHECK(yk::bind_native<&resourceNativeReadTracker>(sp, "resource.track_read") == YK_OK);
         CHECK(yk_space_load_module_file(sp, mode == LoadMode::VmBytes ? YK_STD_YKB_PATH : YK_STD_YKN_PATH, nullptr, 0u) == YK_OK);
         if (mode == LoadMode::VmBytes) {
-            CHECK(yk_space_load_module(sp, m62cBc.data(), m62cBc.size(), nullptr, 0u) == YK_OK);
+            CHECK(yk_space_load_module(sp, resourceBc.data(), resourceBc.size(), nullptr, 0u) == YK_OK);
         } else if (mode == LoadMode::AotFile) {
-            CHECK(yk_space_load_module_file(sp, m62cYknPath.string().c_str(), nullptr, 0u) == YK_OK);
+            CHECK(yk_space_load_module_file(sp, resourceYknPath.string().c_str(), nullptr, 0u) == YK_OK);
         } else {
-            CHECK(yk_space_load_module(sp, m62cYknBytes.data(), m62cYknBytes.size(), nullptr, 0u) == YK_OK);
+            CHECK(yk_space_load_module(sp, resourceYknBytes.data(), resourceYknBytes.size(), nullptr, 0u) == YK_OK);
         }
         return sp;
     };
@@ -3012,7 +3010,7 @@ public fun addSimple(a: Int, b: Int): Int = a + b
     for (LoadMode mode : allModes) {
         int texReleases = 0;
         int trackDestroys = 0;
-        YkSpace* sp = setupM62cSpace(mode, &texReleases, &trackDestroys);
+        YkSpace* sp = setupResourceSpace(mode, &texReleases, &trackDestroys);
 
         // 1. NativeHandle + AutoCloseable 唯一释放权（external_enabled == 0）
         struct {
@@ -3020,7 +3018,7 @@ public fun addSimple(a: Int, b: Int): Int = a + b
             int32_t h;
         } wh1 = {4, 5};
         int32_t useOut = 0;
-        CHECK(hostCall(sp, "m62c_mod", "useAndCloseTexture", {"Int", "Int"}, "Int", &wh1, &useOut) == YK_OK);
+        CHECK(hostCall(sp, "resource_mod", "useAndCloseTexture", {"Int", "Int"}, "Int", &wh1, &useOut) == YK_OK);
         CHECK(useOut == ((20 + 1) * 10 + 7));
         CHECK(texReleases == 1);
         yk_gc_collect(sp);
@@ -3032,7 +3030,7 @@ public fun addSimple(a: Int, b: Int): Int = a + b
             int32_t h;
         } wh2 = {3, 6};
         int32_t dropArea = 0;
-        CHECK(hostCall(sp, "m62c_mod", "dropUnclosedTexture", {"Int", "Int"}, "Int", &wh2, &dropArea) == YK_OK);
+        CHECK(hostCall(sp, "resource_mod", "dropUnclosedTexture", {"Int", "Int"}, "Int", &wh2, &dropArea) == YK_OK);
         CHECK(dropArea == 18);
         yk_gc_collect(sp);
         CHECK(texReleases == 2);
@@ -3043,35 +3041,35 @@ public fun addSimple(a: Int, b: Int): Int = a + b
             int32_t h;
         } wh3 = {7, 8};
         int32_t globalArea = 0;
-        CHECK(hostCall(sp, "m62c_mod", "installGlobalTexture", {"Int", "Int"}, "Int", &wh3, &globalArea) == YK_OK);
+        CHECK(hostCall(sp, "resource_mod", "installGlobalTexture", {"Int", "Int"}, "Int", &wh3, &globalArea) == YK_OK);
         CHECK(globalArea == 56);
         yk_gc_collect(sp);
         CHECK(texReleases == 2);
 
         // 错误 type_tag 拦截（防止 Font 与 Texture 混用）及 AnyRef 完整多态语义
-        M62cFontNative font1{14};
-        M62cFontNative font2{18};
+        ResourceFontNative font1{14};
+        ResourceFontNative font2{18};
         YkNativeHandle* fh1 = yk::make_native_handle(sp, &font1, nullptr);
         yk::Rooted<YkNativeHandle*> rootedFh1(sp, fh1);
         YkNativeHandle* fh2 = yk::make_native_handle(sp, &font2, nullptr);
         yk::Rooted<YkNativeHandle*> rootedFh2(sp, fh2);
         CHECK(yk_native_handle_new(sp, 0ULL, &font1, nullptr) == nullptr);
         {
-            M62cTexNative* wrongTag = nullptr;
-            CHECK(yk::get_native_handle<M62cTexNative>(sp, fh1, wrongTag) == YK_ERR_INVALID_ARG && wrongTag == nullptr);
-            CHECK(yk::take_native_handle<M62cTexNative>(sp, fh1, wrongTag) == YK_ERR_INVALID_ARG && wrongTag == nullptr);
+            ResourceTexNative* wrongTag = nullptr;
+            CHECK(yk::get_native_handle<ResourceTexNative>(sp, fh1, wrongTag) == YK_ERR_INVALID_ARG && wrongTag == nullptr);
+            CHECK(yk::take_native_handle<ResourceTexNative>(sp, fh1, wrongTag) == YK_ERR_INVALID_ARG && wrongTag == nullptr);
         }
-        CHECK(yk::get_native_handle<M62cFontNative>(sp, fh1) == &font1);
+        CHECK(yk::get_native_handle<ResourceFontNative>(sp, fh1) == &font1);
         struct {
             YkNativeHandle* h1;
             YkNativeHandle* h2;
         } nhPair = {fh1, fh2};
         uint8_t nhOk = 0u;
-        CHECK(hostCall(sp, "m62c_mod", "checkNativeHandleAnyRefOps", {"NativeHandle", "NativeHandle"}, "Boolean", &nhPair, &nhOk) == YK_OK);
+        CHECK(hostCall(sp, "resource_mod", "checkNativeHandleAnyRefOps", {"NativeHandle", "NativeHandle"}, "Boolean", &nhPair, &nhOk) == YK_OK);
         CHECK(nhOk == 1u);
-        CHECK(yk::take_native_handle<M62cFontNative>(sp, fh1) == &font1);
-        CHECK(yk::get_native_handle<M62cFontNative>(sp, fh1) == nullptr);
-        CHECK(yk::take_native_handle<M62cFontNative>(sp, fh1) == nullptr);
+        CHECK(yk::take_native_handle<ResourceFontNative>(sp, fh1) == &font1);
+        CHECK(yk::get_native_handle<ResourceFontNative>(sp, fh1) == nullptr);
+        CHECK(yk::take_native_handle<ResourceFontNative>(sp, fh1) == nullptr);
         rootedFh1.reset();
         rootedFh2.reset();
 
@@ -3082,14 +3080,14 @@ public fun addSimple(a: Int, b: Int): Int = a + b
         CHECK(yk_byte_array_new(sp, nullptr, -1) == nullptr);
         yk::Rooted<YkArray*> rootedBytes(sp, byteArr);
         int32_t byteRes = 0;
-        CHECK(hostCall(sp, "m62c_mod", "inspectByteArray", {"Array<UByte>"}, "Int", &byteArr, &byteRes) == YK_OK);
+        CHECK(hostCall(sp, "resource_mod", "inspectByteArray", {"Array<UByte>"}, "Int", &byteArr, &byteRes) == YK_OK);
         CHECK(byteRes == 5015);
         auto roBytes = yk::array_span_ro<uint8_t>(sp, byteArr);
         CHECK(roBytes.size() == 5u && roBytes[1] == 9u);
         auto mutBytes = yk::array_span_mut<uint8_t>(sp, byteArr);
         CHECK(mutBytes.size() == 5u);
         mutBytes[4] = 100u;
-        CHECK(hostCall(sp, "m62c_mod", "inspectByteArray", {"Array<UByte>"}, "Int", &byteArr, &byteRes) == YK_OK);
+        CHECK(hostCall(sp, "resource_mod", "inspectByteArray", {"Array<UByte>"}, "Int", &byteArr, &byteRes) == YK_OK);
         CHECK(byteRes == (5000 + 1 + 9 + 3 + 4 + 100));
         CHECK(yk_array_data_ro(sp, byteArr, "Float", nullptr) == nullptr);
         rootedBytes.reset();
@@ -3099,23 +3097,23 @@ public fun addSimple(a: Int, b: Int): Int = a + b
         CHECK(yk::make_value_array<float>(sp, initFloats, floatArr) == YK_OK);
         yk::Rooted<yk::ArrayRef<float>> rootedFloats(sp, floatArr);
         float floatSum = 0.0f;
-        CHECK(hostCall(sp, "m62c_mod", "inspectFloatArray", {"Array<Float>"}, "Float", &floatArr.ptr, &floatSum) == YK_OK);
+        CHECK(hostCall(sp, "resource_mod", "inspectFloatArray", {"Array<Float>"}, "Float", &floatArr.ptr, &floatSum) == YK_OK);
         CHECK(floatSum == 7.0f);
         auto roFloats = yk::array_span_ro<float>(sp, floatArr.ptr);
         CHECK(roFloats.size() == 3u && roFloats[0] == 12.0f);
         rootedFloats.reset();
 
-        const M62cPodVec2 initVecs[2] = {{1.0f, 2.0f}, {3.0f, 4.0f}};
-        yk::ArrayRef<M62cPodVec2> vecArr{};
-        CHECK(yk::make_value_array<M62cPodVec2>(sp, initVecs, vecArr) == YK_OK);
-        yk::Rooted<yk::ArrayRef<M62cPodVec2>> rootedVecs(sp, vecArr);
+        const ResourcePodVec2 initVecs[2] = {{1.0f, 2.0f}, {3.0f, 4.0f}};
+        yk::ArrayRef<ResourcePodVec2> vecArr{};
+        CHECK(yk::make_value_array<ResourcePodVec2>(sp, initVecs, vecArr) == YK_OK);
+        yk::Rooted<yk::ArrayRef<ResourcePodVec2>> rootedVecs(sp, vecArr);
         float vecSum = 0.0f;
-        CHECK(hostCall(sp, "m62c_mod", "inspectPodVecArray", {"Array<m62c_mod.PodVec2>"}, "Float", &vecArr.ptr, &vecSum) == YK_OK);
+        CHECK(hostCall(sp, "resource_mod", "inspectPodVecArray", {"Array<resource_mod.PodVec2>"}, "Float", &vecArr.ptr, &vecSum) == YK_OK);
         CHECK(vecSum == 10.0f);
-        auto mutVecs = yk::array_span_mut<M62cPodVec2>(sp, vecArr.ptr);
+        auto mutVecs = yk::array_span_mut<ResourcePodVec2>(sp, vecArr.ptr);
         CHECK(mutVecs.size() == 2u && mutVecs[1].x == 6.0f && mutVecs[1].y == 12.0f);
         mutVecs[0].x = 50.0f;
-        CHECK(hostCall(sp, "m62c_mod", "inspectPodVecArray", {"Array<m62c_mod.PodVec2>"}, "Float", &vecArr.ptr, &vecSum) == YK_OK);
+        CHECK(hostCall(sp, "resource_mod", "inspectPodVecArray", {"Array<resource_mod.PodVec2>"}, "Float", &vecArr.ptr, &vecSum) == YK_OK);
         CHECK(vecSum == (50.0f + 2.0f + 6.0f + 12.0f));
         rootedVecs.reset();
 
@@ -3124,10 +3122,10 @@ public fun addSimple(a: Int, b: Int): Int = a + b
         CHECK(yk_array_new_values(sp, "String", 2, nullptr, &badArr) == YK_ERR_DENIED);
         CHECK(yk_array_new_values(sp, "AnyRef", 2, nullptr, &badArr) == YK_ERR_DENIED);
         CHECK(yk_array_new_values(sp, "NativeHandle", 2, nullptr, &badArr) == YK_ERR_DENIED);
-        CHECK(yk_array_new_values(sp, "m62c_mod.TrackedObj", 2, nullptr, &badArr) == YK_ERR_DENIED);
-        CHECK(yk_array_new_values(sp, "m62c_mod.RefComposite", 2, nullptr, &badArr) == YK_ERR_DENIED);
+        CHECK(yk_array_new_values(sp, "resource_mod.TrackedObj", 2, nullptr, &badArr) == YK_ERR_DENIED);
+        CHECK(yk_array_new_values(sp, "resource_mod.RefComposite", 2, nullptr, &badArr) == YK_ERR_DENIED);
         YkArray* strArrFromYk = nullptr;
-        CHECK(hostCall0(sp, "m62c_mod", "makeStringArray", "Array<String>", &strArrFromYk) == YK_OK);
+        CHECK(hostCall0(sp, "resource_mod", "makeStringArray", "Array<String>", &strArrFromYk) == YK_OK);
         CHECK(strArrFromYk != nullptr && yk_array_len(strArrFromYk) == 2);
         yk::Rooted<YkArray*> rootedStrArr(sp, strArrFromYk);
         CHECK(yk_array_data_ro(sp, strArrFromYk, "String", nullptr) == nullptr);
@@ -3148,11 +3146,11 @@ public fun addSimple(a: Int, b: Int): Int = a + b
                 int32_t marker;
                 int32_t score;
             } makeRcArgs = {sTitle, 111, 42};
-            CHECK(hostCall(sp, "m62c_mod", "makeRefComposite", {"String", "Int", "Int"}, "m62c_mod.RefComposite", &makeRcArgs, rcBuf) == YK_OK);
+            CHECK(hostCall(sp, "resource_mod", "makeRefComposite", {"String", "Int", "Int"}, "resource_mod.RefComposite", &makeRcArgs, rcBuf) == YK_OK);
             rTitle.reset();
         }
         YkValueRoot* rcRoot = nullptr;
-        CHECK(yk_value_root_create(sp, "m62c_mod.RefComposite", rcBuf, &rcRoot) == YK_OK);
+        CHECK(yk_value_root_create(sp, "resource_mod.RefComposite", rcBuf, &rcRoot) == YK_OK);
         std::memset(rcBuf, 0, sizeof(rcBuf));
 
         {
@@ -3162,11 +3160,11 @@ public fun addSimple(a: Int, b: Int): Int = a + b
                 YkString* label;
                 int32_t marker;
             } makeEvArgs = {sEv, 222};
-            CHECK(hostCall(sp, "m62c_mod", "makeCompositeEvent", {"String", "Int"}, "m62c_mod.CompositeEvent", &makeEvArgs, evBuf) == YK_OK);
+            CHECK(hostCall(sp, "resource_mod", "makeCompositeEvent", {"String", "Int"}, "resource_mod.CompositeEvent", &makeEvArgs, evBuf) == YK_OK);
             rEv.reset();
         }
         YkValueRoot* evRoot = nullptr;
-        CHECK(yk_value_root_create(sp, "m62c_mod.CompositeEvent", evBuf, &evRoot) == YK_OK);
+        CHECK(yk_value_root_create(sp, "resource_mod.CompositeEvent", evBuf, &evRoot) == YK_OK);
         std::memset(evBuf, 0, sizeof(evBuf));
 
         yk_space_set_gc_stress(sp, 1);
@@ -3178,11 +3176,11 @@ public fun addSimple(a: Int, b: Int): Int = a + b
         CHECK(trackDestroys == beforeTrack);
 
         YkString* rcReadOut = nullptr;
-        CHECK(hostCall(sp, "m62c_mod", "readRefComposite", {"m62c_mod.RefComposite"}, "String", const_cast<void*>(yk_value_root_get(rcRoot)), &rcReadOut) == YK_OK);
+        CHECK(hostCall(sp, "resource_mod", "readRefComposite", {"resource_mod.RefComposite"}, "String", const_cast<void*>(yk_value_root_get(rcRoot)), &rcReadOut) == YK_OK);
         CHECK(std::string(yk_string_data(rcReadOut), yk_string_len(rcReadOut)) == "RootStruct:RootStruct_obj:111:42");
 
         YkString* evReadOut = nullptr;
-        CHECK(hostCall(sp, "m62c_mod", "readCompositeEvent", {"m62c_mod.CompositeEvent"}, "String", const_cast<void*>(yk_value_root_get(evRoot)), &evReadOut) == YK_OK);
+        CHECK(hostCall(sp, "resource_mod", "readCompositeEvent", {"resource_mod.CompositeEvent"}, "String", const_cast<void*>(yk_value_root_get(evRoot)), &evReadOut) == YK_OK);
         CHECK(std::string(yk_string_data(evReadOut), yk_string_len(evReadOut)) == "RootEnum:RootEnum_ev:222");
 
         // 使用 yk_value_root_set 覆写新复合值后，旧复合值内部对象在下轮 GC 中立即释放，新对象继续保活
@@ -3195,13 +3193,13 @@ public fun addSimple(a: Int, b: Int): Int = a + b
                 int32_t marker;
                 int32_t score;
             } makeRcArgs2 = {sTitle2, 333, 99};
-            CHECK(hostCall(sp, "m62c_mod", "makeRefComposite", {"String", "Int", "Int"}, "m62c_mod.RefComposite", &makeRcArgs2, rcBuf2) == YK_OK);
+            CHECK(hostCall(sp, "resource_mod", "makeRefComposite", {"String", "Int", "Int"}, "resource_mod.RefComposite", &makeRcArgs2, rcBuf2) == YK_OK);
             rTitle2.reset();
             CHECK(yk_value_root_set(rcRoot, rcBuf2) == YK_OK);
         }
         yk_gc_collect(sp);
         CHECK(trackDestroys == beforeTrack + 1);
-        CHECK(hostCall(sp, "m62c_mod", "readRefComposite", {"m62c_mod.RefComposite"}, "String", const_cast<void*>(yk_value_root_get(rcRoot)), &rcReadOut) == YK_OK);
+        CHECK(hostCall(sp, "resource_mod", "readRefComposite", {"resource_mod.RefComposite"}, "String", const_cast<void*>(yk_value_root_get(rcRoot)), &rcReadOut) == YK_OK);
         CHECK(std::string(yk_string_data(rcReadOut), yk_string_len(rcReadOut)) == "UpdatedStruct:UpdatedStruct_obj:333:99");
 
         yk_value_root_destroy(rcRoot);
@@ -3216,8 +3214,8 @@ public fun addSimple(a: Int, b: Int): Int = a + b
             int trackA = 0;
             int texRelB = 0;
             int trackB = 0;
-            YkSpace* spA = setupM62cSpace(mode, &texRelA, &trackA);
-            YkSpace* spB = setupM62cSpace(mode, &texRelB, &trackB);
+            YkSpace* spA = setupResourceSpace(mode, &texRelA, &trackA);
+            YkSpace* spB = setupResourceSpace(mode, &texRelB, &trackB);
             yk_space_set_gc_stress(spB, 1);
 
             alignas(16) uint8_t pktA[256] = {};
@@ -3232,24 +3230,24 @@ public fun addSimple(a: Int, b: Int): Int = a + b
                 float w0;
                 float w1;
             } pktArgs = {hdrA, 12, 34, 1.5f, 2.25f};
-            CHECK(hostCall(spA, "m62c_mod", "makeCopyPacket", {"String", "Int", "Int", "Float", "Float"}, "m62c_mod.CopyPacket", &pktArgs, pktA) == YK_OK);
+            CHECK(hostCall(spA, "resource_mod", "makeCopyPacket", {"String", "Int", "Int", "Float", "Float"}, "resource_mod.CopyPacket", &pktArgs, pktA) == YK_OK);
             YkValueRoot* pktRootA = nullptr;
-            CHECK(yk_value_root_create(spA, "m62c_mod.CopyPacket", pktA, &pktRootA) == YK_OK);
+            CHECK(yk_value_root_create(spA, "resource_mod.CopyPacket", pktA, &pktRootA) == YK_OK);
             rHdrA.reset();
 
-            CHECK(yk_space_copy_value(spA, spB, "m62c_mod.CopyPacket", yk_value_root_get(pktRootA), pktB) == YK_OK);
+            CHECK(yk_space_copy_value(spA, spB, "resource_mod.CopyPacket", yk_value_root_get(pktRootA), pktB) == YK_OK);
             YkValueRoot* pktRootB = nullptr;
-            CHECK(yk_value_root_create(spB, "m62c_mod.CopyPacket", pktB, &pktRootB) == YK_OK);
+            CHECK(yk_value_root_create(spB, "resource_mod.CopyPacket", pktB, &pktRootB) == YK_OK);
 
             // 验证 class / YkClosure / NativeHandle / AnyRef / 含 class 字段的 struct 与 enum 被确定性拒绝
             void* nullPtr = nullptr;
             void* outPtr = nullptr;
-            CHECK(yk_space_copy_value(spA, spB, "m62c_mod.Texture?", &nullPtr, &outPtr) == YK_ERR_DENIED);
+            CHECK(yk_space_copy_value(spA, spB, "resource_mod.Texture?", &nullPtr, &outPtr) == YK_ERR_DENIED);
             CHECK(yk_space_copy_value(spA, spB, "(Fn(Int)->Int)?", &nullPtr, &outPtr) == YK_ERR_DENIED);
             CHECK(yk_space_copy_value(spA, spB, "NativeHandle?", &nullPtr, &outPtr) == YK_ERR_DENIED);
             CHECK(yk_space_copy_value(spA, spB, "AnyRef?", &nullPtr, &outPtr) == YK_ERR_DENIED);
-            CHECK(yk_space_copy_value(spA, spB, "m62c_mod.RefComposite", pktA, pktB) == YK_ERR_DENIED);
-            CHECK(yk_space_copy_value(spA, spB, "m62c_mod.CompositeEvent", pktA, pktB) == YK_ERR_DENIED);
+            CHECK(yk_space_copy_value(spA, spB, "resource_mod.RefComposite", pktA, pktB) == YK_ERR_DENIED);
+            CHECK(yk_space_copy_value(spA, spB, "resource_mod.CompositeEvent", pktA, pktB) == YK_ERR_DENIED);
 
             // 彻底销毁 spA 后，在 spB 开启 GC stress 连续回收并验证深拷贝副本完全独立有效
             yk_value_root_destroy(pktRootA);
@@ -3260,13 +3258,13 @@ public fun addSimple(a: Int, b: Int): Int = a + b
                 yk_gc_collect(spB);
             }
             YkString* verifyOut = nullptr;
-            CHECK(hostCall(spB, "m62c_mod", "verifyCopyPacket", {"m62c_mod.CopyPacket"}, "String", const_cast<void*>(yk_value_root_get(pktRootB)), &verifyOut) == YK_OK);
+            CHECK(hostCall(spB, "resource_mod", "verifyCopyPacket", {"resource_mod.CopyPacket"}, "String", const_cast<void*>(yk_value_root_get(pktRootB)), &verifyOut) == YK_OK);
             CHECK(std::string(yk_string_data(verifyOut), yk_string_len(verifyOut)) == "CrossPacket|CrossPacket_nested|77|46|37");
 
             yk_value_root_destroy(pktRootB);
             yk_space_destroy(spB);
-            g_m62cTexReleasesPtr = &texReleases;
-            g_m62cTrackDestroysPtr = &trackDestroys;
+            g_resourceTexReleasesPtr = &texReleases;
+            g_resourceTrackDestroysPtr = &trackDestroys;
         }
 
         // 5. yk_space_pin_current_thread：空闲时阻止工作线程进入与解绑，主线程解绑后恢复跨线程迁移
@@ -3286,7 +3284,7 @@ public fun addSimple(a: Int, b: Int): Int = a + b
                     int32_t b;
                 } args = {10, 20};
                 int32_t sum = 0;
-                workerCallSt = hostCall(sp, "m62c_mod", "addSimple", {"Int", "Int"}, "Int", &args, &sum);
+                workerCallSt = hostCall(sp, "resource_mod", "addSimple", {"Int", "Int"}, "Int", &args, &sum);
                 workerErr = yk_space_last_error(sp);
                 workerUnpinSt = yk_space_unpin_thread(sp);
             });
@@ -3307,7 +3305,7 @@ public fun addSimple(a: Int, b: Int): Int = a + b
                     int32_t a;
                     int32_t b;
                 } args = {19, 23};
-                migratedSt = hostCall(sp, "m62c_mod", "addSimple", {"Int", "Int"}, "Int", &args, &migratedSum);
+                migratedSt = hostCall(sp, "resource_mod", "addSimple", {"Int", "Int"}, "Int", &args, &migratedSum);
             });
             migratedWorker.join();
             CHECK(migratedSt == YK_OK && migratedSum == 42);
@@ -3341,14 +3339,14 @@ public fun addSimple(a: Int, b: Int): Int = a + b
                       statefulClo) == YK_OK);
             yk::Rooted<yk::Fn<int32_t(int32_t)>> rootedClo(sp, statefulClo);
             int32_t regCount = 0;
-            CHECK(hostCall(sp, "m62c_mod", "registerHostCallback", {"Fn(Int)->Int"}, "Int", &statefulClo.closure, &regCount) == YK_OK);
+            CHECK(hostCall(sp, "resource_mod", "registerHostCallback", {"Fn(Int)->Int"}, "Int", &statefulClo.closure, &regCount) == YK_OK);
             CHECK(regCount == 1);
 
             int32_t arg5 = 5;
             int32_t cbSum1 = 0;
             int32_t cbSum2 = 0;
-            CHECK(hostCall(sp, "m62c_mod", "runAllHostCallbacks", {"Int"}, "Int", &arg5, &cbSum1) == YK_OK);
-            CHECK(hostCall(sp, "m62c_mod", "runAllHostCallbacks", {"Int"}, "Int", &arg5, &cbSum2) == YK_OK);
+            CHECK(hostCall(sp, "resource_mod", "runAllHostCallbacks", {"Int"}, "Int", &arg5, &cbSum1) == YK_OK);
+            CHECK(hostCall(sp, "resource_mod", "runAllHostCallbacks", {"Int"}, "Int", &arg5, &cbSum2) == YK_OK);
             CHECK(cbSum1 == 51 && cbSum2 == 52);
 
             int32_t directIn = 7;
@@ -3357,7 +3355,7 @@ public fun addSimple(a: Int, b: Int): Int = a + b
             CHECK(directOut == 73);
 
             rootedClo.reset();
-            CHECK(hostCall0(sp, "m62c_mod", "clearHostCallbacks", "Unit", nullptr) == YK_OK);
+            CHECK(hostCall0(sp, "resource_mod", "clearHostCallbacks", "Unit", nullptr) == YK_OK);
             yk_gc_collect(sp);
             CHECK(stateDestroyed == 1);
 
@@ -3383,7 +3381,7 @@ public fun addSimple(a: Int, b: Int): Int = a + b
                 int32_t marker;
             } winArgs = {900, 777};
             void* winObj = nullptr;
-            CHECK(hostCall(sp, "m62c_mod", "createHostWindow", {"Int", "Int"}, "m62c_mod.HostWindow", &winArgs, &winObj) == YK_OK);
+            CHECK(hostCall(sp, "resource_mod", "createHostWindow", {"Int", "Int"}, "resource_mod.HostWindow", &winArgs, &winObj) == YK_OK);
             CHECK(winObj != nullptr);
             yk::Rooted<void*> tempWinRoot(sp, winObj);
 
@@ -3394,12 +3392,12 @@ public fun addSimple(a: Int, b: Int): Int = a + b
                           (void)guard;
                           int32_t winId = 0;
                           if (capCount == 1u && caps != nullptr && caps[0] != nullptr) {
-                              (void)yk::get_prop(innerSp, "m62c_mod.HostWindow", caps[0], "id", winId);
+                              (void)yk::get_prop(innerSp, "resource_mod.HostWindow", caps[0], "id", winId);
                           }
                           return winId + ev;
                       },
                       {winObj}, cycleClo) == YK_OK);
-            CHECK(yk::set_prop(sp, "m62c_mod.HostWindow", winObj, "onEvent", yk::NullableFn<int32_t(int32_t)>{cycleClo.closure}) == YK_OK);
+            CHECK(yk::set_prop(sp, "resource_mod.HostWindow", winObj, "onEvent", yk::NullableFn<int32_t(int32_t)>{cycleClo.closure}) == YK_OK);
             cycleClo.closure = nullptr;
 
             // 外部根仍持有 winObj 时，多轮 GC 不可误回收任一方
@@ -3412,7 +3410,7 @@ public fun addSimple(a: Int, b: Int): Int = a + b
                 int32_t ev;
             } dispArgs = {winObj, 23};
             int32_t dispRes = 0;
-            CHECK(hostCall(sp, "m62c_mod", "dispatchWindowEvent", {"m62c_mod.HostWindow", "Int"}, "Int", &dispArgs, &dispRes) == YK_OK);
+            CHECK(hostCall(sp, "resource_mod", "dispatchWindowEvent", {"resource_mod.HostWindow", "Int"}, "Int", &dispArgs, &dispRes) == YK_OK);
             CHECK(dispRes == 923);
 
             // 释放唯一外部强根后，HostWindow <-> hostClosure 环必须被标记-清除 GC 整环回收
@@ -3452,23 +3450,23 @@ public fun addSimple(a: Int, b: Int): Int = a + b
     std::filesystem::remove_all(tmpDir, ec);
 }
 
-// M6.2d: 零侵入既有宿主 C++ 类型（不含 yk_type_name，不写 YK_DECLARE_HOST_TYPE 宏）
-struct M62dEngineVec2 {
+// : 零侵入既有宿主 C++ 类型（不含 yk_type_name，不写 YK_DECLARE_HOST_TYPE 宏）
+struct SdkEngineVec2 {
     float x = 0.0f;
     float y = 0.0f;
 };
 
-struct M62dEngineMargin {
+struct SdkEngineMargin {
     int32_t horiz = 0;
     int32_t vert = 0;
 };
 
-enum class M62dEngineTheme : int32_t {
+enum class SdkEngineTheme : int32_t {
     Light = 0,
     Dark = 1
 };
 
-struct M62dEngineShape {
+struct SdkEngineShape {
     int32_t tag = 0;
     union {
         struct {
@@ -3478,77 +3476,77 @@ struct M62dEngineShape {
     } payload{};
 };
 
-using M62dMarginContract = yk::Struct<"m62d_ui.Margin", M62dEngineMargin, yk::Member<"horiz", &M62dEngineMargin::horiz>, yk::Member<"vert", &M62dEngineMargin::vert>>;
+using SdkMarginContract = yk::Struct<"sdk_ui.Margin", SdkEngineMargin, yk::Member<"horiz", &SdkEngineMargin::horiz>, yk::Member<"vert", &SdkEngineMargin::vert>>;
 
-using M62dThemeContract = yk::Enum<"m62d_ui.Theme", M62dEngineTheme, yk::EnumValue<"Light", M62dEngineTheme::Light>, yk::EnumValue<"Dark", M62dEngineTheme::Dark>>;
+using SdkThemeContract = yk::Enum<"sdk_ui.Theme", SdkEngineTheme, yk::EnumValue<"Light", SdkEngineTheme::Light>, yk::EnumValue<"Dark", SdkEngineTheme::Dark>>;
 
-using M62dWindowInfo = yk::Class<"m62d_ui.WindowInfo", yk::Constructor<std::string, M62dEngineVec2>, yk::Property<"title", std::string, false>, yk::Property<"size", M62dEngineVec2, true>,
-                                 yk::Property<"onResize", yk::NullableFn<float(M62dEngineVec2)>, true>, yk::Method<"area", float()>, yk::Method<"scale", M62dEngineVec2(float)>>;
+using SdkWindowInfo = yk::Class<"sdk_ui.WindowInfo", yk::Constructor<std::string, SdkEngineVec2>, yk::Property<"title", std::string, false>, yk::Property<"size", SdkEngineVec2, true>,
+                                yk::Property<"onResize", yk::NullableFn<float(SdkEngineVec2)>, true>, yk::Method<"area", float()>, yk::Method<"scale", SdkEngineVec2(float)>>;
 
-struct M62dSnapshotBuf {
+struct SdkSnapshotBuf {
     YkString* label = nullptr;
     void* win = nullptr;
-    M62dEngineVec2 extent{};
+    SdkEngineVec2 extent{};
 };
 
 } // namespace
 
-YK_DECLARE_HOST_STRUCT(M62dSnapshotBuf, "m62d_ui.WinSnapshot");
+YK_DECLARE_HOST_STRUCT(SdkSnapshotBuf, "sdk_ui.WinSnapshot");
 
 namespace {
 
-struct M62dD3DTexture {
+struct SdkD3DTexture {
     int32_t mipLevels = 0;
     int* destroyCount = nullptr;
-    ~M62dD3DTexture() {
+    ~SdkD3DTexture() {
         if (destroyCount != nullptr) {
             ++(*destroyCount);
         }
     }
 };
 
-struct M62dD3DShader {
+struct SdkD3DShader {
     int32_t stage = 0;
 };
 
-static int g_m62dInitCount = 0;
-static int* g_m62dTexDestroyPtr = nullptr;
+static int g_sdkInitCount = 0;
+static int* g_sdkTexDestroyPtr = nullptr;
 
-int32_t m62dOnInit() {
-    ++g_m62dInitCount;
-    return g_m62dInitCount;
+int32_t sdkOnInit() {
+    ++g_sdkInitCount;
+    return g_sdkInitCount;
 }
 
-M62dEngineVec2 m62dSnapEngineVec(M62dEngineVec2 v) {
-    return M62dEngineVec2{static_cast<float>(static_cast<int32_t>(v.x)), static_cast<float>(static_cast<int32_t>(v.y))};
+SdkEngineVec2 sdkSnapEngineVec(SdkEngineVec2 v) {
+    return SdkEngineVec2{static_cast<float>(static_cast<int32_t>(v.x)), static_cast<float>(static_cast<int32_t>(v.y))};
 }
 
-M62dEngineVec2 m62dFlipEngineVec(M62dEngineVec2 v) {
-    return M62dEngineVec2{v.y, v.x};
+SdkEngineVec2 sdkFlipEngineVec(SdkEngineVec2 v) {
+    return SdkEngineVec2{v.y, v.x};
 }
 
-// 借用 yk::Ref<M62dWindowInfo> 且不声明 YkSpace* 形参，直接调用强类型 get_prop / set_prop / call
-std::string m62dInspectAndBumpWin(yk::Ref<M62dWindowInfo> win, M62dEngineMargin pad, M62dEngineTheme theme) {
+// 借用 yk::Ref<SdkWindowInfo> 且不声明 YkSpace* 形参，直接调用强类型 get_prop / set_prop / call
+std::string sdkInspectAndBumpWin(yk::Ref<SdkWindowInfo> win, SdkEngineMargin pad, SdkEngineTheme theme) {
     std::string title = win.get_prop<std::string>("title");
-    M62dEngineVec2 sz = win.get_prop<"size">();
+    SdkEngineVec2 sz = win.get_prop<"size">();
     float beforeArea = win.call<"area">();
-    M62dEngineVec2 next{sz.x + static_cast<float>(pad.horiz), sz.y + static_cast<float>(pad.vert)};
+    SdkEngineVec2 next{sz.x + static_cast<float>(pad.horiz), sz.y + static_cast<float>(pad.vert)};
     CHECK(win.set_prop<"size">(next) == YK_OK);
     float afterArea = win.call<float>("area");
     return title + ":" + std::to_string(static_cast<int>(beforeArea)) + ":" + std::to_string(static_cast<int>(afterArea)) + ":" + std::to_string(static_cast<int>(theme));
 }
 
-YkNativeHandle* m62dOpenTex(YkSpace* sp, int32_t mips) {
-    return yk::make_owned_native_handle(sp, new M62dD3DTexture{mips, g_m62dTexDestroyPtr});
+YkNativeHandle* sdkOpenTex(YkSpace* sp, int32_t mips) {
+    return yk::make_owned_native_handle(sp, new SdkD3DTexture{mips, g_sdkTexDestroyPtr});
 }
 
-int32_t m62dReadTexMips(YkSpace* sp, YkNativeHandle* h) {
-    auto* t = yk::get_native_handle<M62dD3DTexture>(sp, h);
+int32_t sdkReadTexMips(YkSpace* sp, YkNativeHandle* h) {
+    auto* t = yk::get_native_handle<SdkD3DTexture>(sp, h);
     return (t != nullptr) ? t->mipLevels : -1;
 }
 
-bool m62dCloseTex(YkSpace* sp, YkNativeHandle* h) {
-    auto* t = yk::take_native_handle<M62dD3DTexture>(sp, h);
+bool sdkCloseTex(YkSpace* sp, YkNativeHandle* h) {
+    auto* t = yk::take_native_handle<SdkD3DTexture>(sp, h);
     if (t == nullptr) {
         return false;
     }
@@ -3556,24 +3554,29 @@ bool m62dCloseTex(YkSpace* sp, YkNativeHandle* h) {
     return true;
 }
 
-void runM62dCpp20SdkAndDualHostTests() {
-    std::filesystem::path tmpDir = std::filesystem::temp_directory_path() / ("yk_m62d_dual_" + std::to_string(GetCurrentProcessId()));
+void runCpp20SdkAndDualHostTests() {
+    std::filesystem::path tmpDir = std::filesystem::temp_directory_path() / ("yk_sdk_dual_" + std::to_string(GetCurrentProcessId()));
     std::error_code ec;
     std::filesystem::remove_all(tmpDir, ec);
     std::filesystem::create_directories(tmpDir, ec);
 
     // 第一部分：编译纯 C11 双宿主测试模块并调用纯 C11 编译单元 c11_host_suite.c（覆盖 VM / AOT 文件 / AOT 字节 / 双模混跑）
     {
+        auto readFixture = [](const char* name) {
+            auto bytes = readFileBytes((std::filesystem::path(YK_HOST_MOD_PATH).parent_path() / name).string().c_str());
+            CHECK(!bytes.empty());
+            return std::string(bytes.begin(), bytes.end());
+        };
         std::filesystem::path c11Proj = tmpDir / "c11_proj";
         writeUtf8File(c11Proj / "c11_dual_mod/yaniko.module.yaml", "name: c11_dual_mod\n");
-        writeUtf8File(c11Proj / "c11_dual_mod/src/C11DualMod.yk", c11_host_suite_yk_source());
+        writeUtf8File(c11Proj / "c11_dual_mod/src/C11DualMod.yk", readFixture("c11_dual_mod.yk"));
         writeUtf8File(c11Proj / "c11_peer_mod/yaniko.module.yaml", "name: c11_peer_mod\ndependencies:\n  c11_dual_mod:\n    path: ../c11_dual_mod\n    api: true\n");
-        writeUtf8File(c11Proj / "c11_peer_mod/src/C11PeerMod.yk", c11_host_suite_peer_yk_source());
+        writeUtf8File(c11Proj / "c11_peer_mod/src/C11PeerMod.yk", readFixture("c11_peer_mod.yk"));
 
         std::filesystem::path c11OutYkb = c11Proj / "out_ykb";
         std::filesystem::path c11OutYkn = c11Proj / "out_ykn";
-        runYaniBuildCommand("\"" + std::string(YK_YANI_EXE_PATH) + "\" build --bytecode \"" + (c11Proj / "c11_peer_mod").string() + "\" --out \"" + c11OutYkb.string() + "\"");
-        runYaniBuildCommand("\"" + std::string(YK_YANI_EXE_PATH) + "\" build --aot \"" + (c11Proj / "c11_peer_mod").string() + "\" --out \"" + c11OutYkn.string() + "\"");
+        runCommandExpectZero("\"" + std::string(YK_YANI_EXE_PATH) + "\" build --bytecode \"" + (c11Proj / "c11_peer_mod").string() + "\" --out \"" + c11OutYkb.string() + "\"");
+        runCommandExpectZero("\"" + std::string(YK_YANI_EXE_PATH) + "\" build --aot \"" + (c11Proj / "c11_peer_mod").string() + "\" --out \"" + c11OutYkn.string() + "\"");
 
         auto modYkb = readFileBytes((c11OutYkb / "c11_dual_mod.ykb").string().c_str());
         auto peerYkb = readFileBytes((c11OutYkb / "c11_peer_mod.ykb").string().c_str());
@@ -3586,7 +3589,7 @@ void runM62dCpp20SdkAndDualHostTests() {
 
     // 第二部分：C++20 bind.hpp 强类型 DSL 端到端验收（覆盖 VM / AOT 文件 / AOT 字节 / 双模混跑）
     const std::string uiSrc = R"(
-namespace m62d_ui
+namespace sdk_ui
 
 public struct Vec2(public var x: Float, public var y: Float)
 
@@ -3615,37 +3618,37 @@ public class WindowInfo(public val title: String, public var size: Vec2) {
 
 public struct WinSnapshot(public val label: String, public val win: WindowInfo, public val extent: Vec2)
 
-@Native("m62d.on_init")
+@Native("sdk.on_init")
 fun nativeOnInit(): Int
 
-@Native("m62d.snap_vec")
+@Native("sdk.snap_vec")
 fun nativeSnapVec(v: Vec2): Vec2
 
-@Native("m62d.flip_vec")
+@Native("sdk.flip_vec")
 fun nativeFlipVec(v: Vec2): Vec2
 
-@Native("m62d.inspect_win")
+@Native("sdk.inspect_win")
 fun nativeInspectWin(w: WindowInfo, pad: Margin, theme: Theme): String
 
-@Native("m62d.shape_metric")
+@Native("sdk.shape_metric")
 fun nativeShapeMetric(s: Shape): Long
 
-@Native("m62d.tex_open")
+@Native("sdk.tex_open")
 fun nativeTexOpen(mips: Int): NativeHandle
 
-@Native("m62d.tex_mips")
+@Native("sdk.tex_mips")
 fun nativeTexMips(h: NativeHandle): Int
 
-@Native("m62d.tex_close")
+@Native("sdk.tex_close")
 fun nativeTexClose(h: NativeHandle): Boolean
 
-@Native("m62d.default_vec")
+@Native("sdk.default_vec")
 public val DEFAULT_VEC: Vec2
 
-@Native("m62d.main_window")
+@Native("sdk.main_window")
 public val MAIN_WINDOW: WindowInfo
 
-@Native("m62d.popup_window")
+@Native("sdk.popup_window")
 public val POPUP_WINDOW: WindowInfo?
 
 val bootSeq: Int = nativeOnInit()
@@ -3710,9 +3713,9 @@ public fun notifyWindowResize(w: WindowInfo, dx: Float, dy: Float): Float {
 )";
 
     const std::string uiPeerSrc = R"(
-namespace m62d_peer
+namespace sdk_peer
 
-import m62d_ui.*
+import sdk_ui.*
 
 public fun peerCombineWindows(extra: WindowInfo): Int {
     return (MAIN_WINDOW.area() + extra.area() + DEFAULT_VEC.y).toInt()
@@ -3720,47 +3723,47 @@ public fun peerCombineWindows(extra: WindowInfo): Int {
 )";
 
     std::filesystem::path cppProj = tmpDir / "cpp_proj";
-    writeUtf8File(cppProj / "m62d_ui/yaniko.module.yaml", "name: m62d_ui\n");
-    writeUtf8File(cppProj / "m62d_ui/src/Ui.yk", uiSrc);
-    writeUtf8File(cppProj / "m62d_peer/yaniko.module.yaml", "name: m62d_peer\ndependencies:\n  m62d_ui:\n    path: ../m62d_ui\n    api: true\n");
-    writeUtf8File(cppProj / "m62d_peer/src/Peer.yk", uiPeerSrc);
+    writeUtf8File(cppProj / "sdk_ui/yaniko.module.yaml", "name: sdk_ui\n");
+    writeUtf8File(cppProj / "sdk_ui/src/Ui.yk", uiSrc);
+    writeUtf8File(cppProj / "sdk_peer/yaniko.module.yaml", "name: sdk_peer\ndependencies:\n  sdk_ui:\n    path: ../sdk_ui\n    api: true\n");
+    writeUtf8File(cppProj / "sdk_peer/src/Peer.yk", uiPeerSrc);
 
     std::filesystem::path cppOutYkb = cppProj / "out_ykb";
     std::filesystem::path cppOutYkn = cppProj / "out_ykn";
-    runYaniBuildCommand("\"" + std::string(YK_YANI_EXE_PATH) + "\" build --bytecode \"" + (cppProj / "m62d_peer").string() + "\" --out \"" + cppOutYkb.string() + "\"");
-    runYaniBuildCommand("\"" + std::string(YK_YANI_EXE_PATH) + "\" build --aot \"" + (cppProj / "m62d_peer").string() + "\" --out \"" + cppOutYkn.string() + "\"");
+    runCommandExpectZero("\"" + std::string(YK_YANI_EXE_PATH) + "\" build --bytecode \"" + (cppProj / "sdk_peer").string() + "\" --out \"" + cppOutYkb.string() + "\"");
+    runCommandExpectZero("\"" + std::string(YK_YANI_EXE_PATH) + "\" build --aot \"" + (cppProj / "sdk_peer").string() + "\" --out \"" + cppOutYkn.string() + "\"");
 
-    auto uiYkb = readFileBytes((cppOutYkb / "m62d_ui.ykb").string().c_str());
-    auto peerYkb = readFileBytes((cppOutYkb / "m62d_peer.ykb").string().c_str());
-    std::string uiYknPath = (cppOutYkn / "m62d_ui.ykn").string();
+    auto uiYkb = readFileBytes((cppOutYkb / "sdk_ui.ykb").string().c_str());
+    auto peerYkb = readFileBytes((cppOutYkb / "sdk_peer.ykb").string().c_str());
+    std::string uiYknPath = (cppOutYkn / "sdk_ui.ykn").string();
     auto uiYkn = readFileBytes(uiYknPath.c_str());
-    auto peerYkn = readFileBytes((cppOutYkn / "m62d_peer.ykn").string().c_str());
+    auto peerYkn = readFileBytes((cppOutYkn / "sdk_peer.ykn").string().c_str());
 
-    auto vec2Desc = yk::structure<M62dEngineVec2>("m62d_ui.Vec2").field("x", &M62dEngineVec2::x).field("y", &M62dEngineVec2::y);
-    auto shapeDesc = yk::enumeration<M62dEngineShape>("m62d_ui.Shape")
+    auto vec2Desc = yk::structure<SdkEngineVec2>("sdk_ui.Vec2").field("x", &SdkEngineVec2::x).field("y", &SdkEngineVec2::y);
+    auto shapeDesc = yk::enumeration<SdkEngineShape>("sdk_ui.Shape")
                          .variant("Dot", 0u)
-                         .payload_variant("Box", 1u, {yk::EnumPayloadField::make<int32_t>("w", offsetof(M62dEngineShape, payload.box.w)), yk::EnumPayloadField::make<int64_t>("h", offsetof(M62dEngineShape, payload.box.h))});
+                         .payload_variant("Box", 1u, {yk::EnumPayloadField::make<int32_t>("w", offsetof(SdkEngineShape, payload.box.w)), yk::EnumPayloadField::make<int64_t>("h", offsetof(SdkEngineShape, payload.box.h))});
 
     auto configureUiSpace = [&](yk::SpaceRef sp) {
         CHECK(sp.bind_type(vec2Desc) == YK_OK);
-        CHECK(sp.bind_type<M62dMarginContract>() == YK_OK);
-        CHECK(sp.bind_type<M62dThemeContract>() == YK_OK);
+        CHECK(sp.bind_type<SdkMarginContract>() == YK_OK);
+        CHECK(sp.bind_type<SdkThemeContract>() == YK_OK);
         CHECK(sp.bind_type(shapeDesc) == YK_OK);
-        CHECK(sp.bind_type<M62dWindowInfo>() == YK_OK);
+        CHECK(sp.bind_type<SdkWindowInfo>() == YK_OK);
 
-        CHECK(sp.bind<&m62dOnInit>("m62d.on_init") == YK_OK);
+        CHECK(sp.bind<&sdkOnInit>("sdk.on_init") == YK_OK);
         // 两个同签名 C++ 函数指针同时经运行期 space.bind(name, &fn) 绑定，验证静态分派槽互不覆盖
-        CHECK(sp.bind("m62d.snap_vec", &m62dSnapEngineVec) == YK_OK);
-        CHECK(sp.bind("m62d.flip_vec", &m62dFlipEngineVec) == YK_OK);
-        CHECK(sp.bind<&m62dInspectAndBumpWin>("m62d.inspect_win") == YK_OK);
-        CHECK(sp.bind("m62d.shape_metric", [](M62dEngineShape s) -> int64_t { return (s.tag == 1) ? (static_cast<int64_t>(s.payload.box.w) * s.payload.box.h) : 5LL; }) == YK_OK);
-        CHECK(sp.bind<&m62dOpenTex>("m62d.tex_open") == YK_OK);
-        CHECK(sp.bind("m62d.tex_mips", &m62dReadTexMips) == YK_OK);
-        CHECK(sp.bind("m62d.tex_close", &m62dCloseTex) == YK_OK);
+        CHECK(sp.bind("sdk.snap_vec", &sdkSnapEngineVec) == YK_OK);
+        CHECK(sp.bind("sdk.flip_vec", &sdkFlipEngineVec) == YK_OK);
+        CHECK(sp.bind<&sdkInspectAndBumpWin>("sdk.inspect_win") == YK_OK);
+        CHECK(sp.bind("sdk.shape_metric", [](SdkEngineShape s) -> int64_t { return (s.tag == 1) ? (static_cast<int64_t>(s.payload.box.w) * s.payload.box.h) : 5LL; }) == YK_OK);
+        CHECK(sp.bind<&sdkOpenTex>("sdk.tex_open") == YK_OK);
+        CHECK(sp.bind("sdk.tex_mips", &sdkReadTexMips) == YK_OK);
+        CHECK(sp.bind("sdk.tex_close", &sdkCloseTex) == YK_OK);
 
-        CHECK(sp.provide("m62d.default_vec", M62dEngineVec2{16.0f, 9.0f}) == YK_OK);
-        CHECK(sp.provide("m62d.main_window", M62dWindowInfo::construct("MainViewport", M62dEngineVec2{100.0f, 50.0f})) == YK_OK);
-        CHECK(sp.provide_null<M62dWindowInfo>("m62d.popup_window") == YK_OK);
+        CHECK(sp.provide("sdk.default_vec", SdkEngineVec2{16.0f, 9.0f}) == YK_OK);
+        CHECK(sp.provide("sdk.main_window", SdkWindowInfo::construct("MainViewport", SdkEngineVec2{100.0f, 50.0f})) == YK_OK);
+        CHECK(sp.provide_null<SdkWindowInfo>("sdk.popup_window") == YK_OK);
     };
 
     auto loadUiForMode = [&](yk::SpaceRef sp, LoadMode mode) -> YkStatus {
@@ -3776,82 +3779,82 @@ public fun peerCombineWindows(extra: WindowInfo): Int {
     const LoadMode allModes[3] = {LoadMode::VmBytes, LoadMode::AotFile, LoadMode::AotBytes};
     for (LoadMode mode : allModes) {
         int texDestroys = 0;
-        g_m62dTexDestroyPtr = &texDestroys;
+        g_sdkTexDestroyPtr = &texDestroys;
 
         yk::Space space;
         CHECK(!space.external_enabled());
         CHECK(space.load_module_file(mode == LoadMode::VmBytes ? YK_STD_YKB_PATH : YK_STD_YKN_PATH) == YK_OK);
         configureUiSpace(space);
 
-        int prevInits = g_m62dInitCount;
+        int prevInits = g_sdkInitCount;
         CHECK(loadUiForMode(space, mode) == YK_OK);
-        CHECK(g_m62dInitCount == prevInits + 1);
+        CHECK(g_sdkInitCount == prevInits + 1);
 
         // 1. 验证 WindowInfo::construct 延迟构造计划与 @Native val 物化
-        CHECK(space.call<std::string>("m62d_ui", "getBootBanner") == "MainViewport:5025:nopop");
-        yk::Rooted<M62dWindowInfo> mainWin = space.call<yk::Rooted<M62dWindowInfo>>("m62d_ui", "getMainWindow");
+        CHECK(space.call<std::string>("sdk_ui", "getBootBanner") == "MainViewport:5025:nopop");
+        yk::Rooted<SdkWindowInfo> mainWin = space.call<yk::Rooted<SdkWindowInfo>>("sdk_ui", "getMainWindow");
         CHECK(static_cast<bool>(mainWin));
         CHECK(mainWin.get_prop<"title">() == "MainViewport");
         CHECK(mainWin.call<"area">() == 5000.0f);
 
         // 2. 验证 space.make<WindowInfo>、强类型属性读写、只读拦截、方法调用与无 YkSpace* 借用 Ref<WindowInfo> 回调
-        auto subWin = space.make<M62dWindowInfo>("Inspector", M62dEngineVec2{10.0f, 20.0f});
+        auto subWin = space.make<SdkWindowInfo>("Inspector", SdkEngineVec2{10.0f, 20.0f});
         CHECK(subWin.get_prop<std::string>("title") == "Inspector");
-        M62dEngineVec2 initSz = subWin.get_prop<M62dEngineVec2>("size");
+        SdkEngineVec2 initSz = subWin.get_prop<SdkEngineVec2>("size");
         CHECK(initSz.x == 10.0f && initSz.y == 20.0f);
         CHECK(subWin.set_prop("title", "ReadOnly") == YK_ERR_DENIED);
-        CHECK(subWin.set_prop("size", M62dEngineVec2{15.0f, 30.0f}) == YK_OK);
+        CHECK(subWin.set_prop("size", SdkEngineVec2{15.0f, 30.0f}) == YK_OK);
         CHECK(subWin.call<float>("area") == 450.0f);
 
-        yk::Ref<M62dWindowInfo> borrowedRef = subWin;
+        yk::Ref<SdkWindowInfo> borrowedRef = subWin;
         CHECK(borrowedRef.call<float>("area") == 450.0f);
 
         // exerciseHostTypesAndNatives: snap(12.9,7.8)->(12,7), flip->(7,12), inspect(15x30 -> +5,+10 => 20x40=800, theme=1), metric=7*12+5=89
-        std::string nativeSummary = space.call<std::string>("m62d_ui", "exerciseHostTypesAndNatives", subWin);
+        std::string nativeSummary = space.call<std::string>("sdk_ui", "exerciseHostTypesAndNatives", subWin);
         CHECK(nativeSummary == "Inspector:450:800:1|89");
-        M62dEngineVec2 scaledSz = subWin.call<"scale">(0.5f);
+        SdkEngineVec2 scaledSz = subWin.call<"scale">(0.5f);
         CHECK(scaledSz.x == 10.0f && scaledSz.y == 20.0f);
 
         // 3. 验证自动类型标签 NativeHandle 唯一释放权与跨 C++ 类型误取防护
-        CHECK(space.call<int32_t>("m62d_ui", "useGpuTexOnce", 8) == 809);
+        CHECK(space.call<int32_t>("sdk_ui", "useGpuTexOnce", 8) == 809);
         CHECK(texDestroys == 1);
         space.collect_gc();
         CHECK(texDestroys == 1);
 
-        M62dD3DShader localShader{3};
-        auto shaderHandle = space.native_handle<M62dD3DShader>(&localShader);
+        SdkD3DShader localShader{3};
+        auto shaderHandle = space.native_handle<SdkD3DShader>(&localShader);
         {
-            M62dD3DTexture* wrongTag = nullptr;
-            CHECK(yk::get_native_handle<M62dD3DTexture>(space, shaderHandle, wrongTag) == YK_ERR_INVALID_ARG && wrongTag == nullptr);
-            CHECK(yk::take_native_handle<M62dD3DTexture>(space, shaderHandle, wrongTag) == YK_ERR_INVALID_ARG && wrongTag == nullptr);
+            SdkD3DTexture* wrongTag = nullptr;
+            CHECK(yk::get_native_handle<SdkD3DTexture>(space, shaderHandle, wrongTag) == YK_ERR_INVALID_ARG && wrongTag == nullptr);
+            CHECK(yk::take_native_handle<SdkD3DTexture>(space, shaderHandle, wrongTag) == YK_ERR_INVALID_ARG && wrongTag == nullptr);
         }
-        CHECK(yk::take_native_handle<M62dD3DShader>(space, shaderHandle) == &localShader);
+        CHECK(yk::take_native_handle<SdkD3DShader>(space, shaderHandle) == &localShader);
         shaderHandle.reset();
 
-        // 4. 验证 Array<M62dEngineVec2> 创建与零拷贝 std::span 读写
-        const M62dEngineVec2 rawVecs[2] = {{1.0f, 2.0f}, {3.0f, 4.0f}};
-        auto vecArr = space.array<M62dEngineVec2>(rawVecs);
-        CHECK(space.call<float>("m62d_ui", "sumAndShiftVecs", vecArr) == 10.0f);
-        auto mutSpan = space.array_span_mut<M62dEngineVec2>(vecArr);
+        // 4. 验证 Array<SdkEngineVec2> 创建与零拷贝 std::span 读写
+        const SdkEngineVec2 rawVecs[2] = {{1.0f, 2.0f}, {3.0f, 4.0f}};
+        auto vecArr = space.array<SdkEngineVec2>(rawVecs);
+        CHECK(space.call<float>("sdk_ui", "sumAndShiftVecs", vecArr) == 10.0f);
+        auto mutSpan = space.array_span_mut<SdkEngineVec2>(vecArr);
         CHECK(mutSpan.size() == 2u && mutSpan[1].x == 13.0f && mutSpan[1].y == 24.0f);
-        mutSpan[0] = M62dEngineVec2{50.0f, 60.0f};
-        auto roSpan = space.array_span_ro<M62dEngineVec2>(vecArr);
+        mutSpan[0] = SdkEngineVec2{50.0f, 60.0f};
+        auto roSpan = space.array_span_ro<SdkEngineVec2>(vecArr);
         CHECK(roSpan[0].x == 50.0f && roSpan[0].y == 60.0f);
-        CHECK(space.call<float>("m62d_ui", "sumAndShiftVecs", vecArr) == (50.0f + 60.0f + 13.0f + 24.0f));
+        CHECK(space.call<float>("sdk_ui", "sumAndShiftVecs", vecArr) == (50.0f + 60.0f + 13.0f + 24.0f));
         vecArr.reset();
 
         // 5. 验证 yk::ValueRoot 保活含嵌套 GC 引用复合值
-        M62dSnapshotBuf snapRaw = space.call<M62dSnapshotBuf>("m62d_ui", "makeSnapshot", "SnapA", subWin);
-        auto snapRoot = space.value_root<M62dSnapshotBuf>(snapRaw);
-        snapRaw = M62dSnapshotBuf{};
+        SdkSnapshotBuf snapRaw = space.call<SdkSnapshotBuf>("sdk_ui", "makeSnapshot", "SnapA", subWin);
+        auto snapRoot = space.value_root<SdkSnapshotBuf>(snapRaw);
+        snapRaw = SdkSnapshotBuf{};
         bool prevStress = space.gc_stress();
         space.set_gc_stress(true);
         for (int r = 0; r < 4; ++r) {
-            (void)yk_string_from_cstr(space, "m62d_cpp_stress");
+            (void)yk_string_from_cstr(space, "sdk_cpp_stress");
             space.collect_gc();
         }
         space.set_gc_stress(prevStress);
-        CHECK(space.call<std::string>("m62d_ui", "describeSnapshot", *snapRoot) == "SnapA:Inspector:210");
+        CHECK(space.call<std::string>("sdk_ui", "describeSnapshot", *snapRoot) == "SnapA:Inspector:210");
         snapRoot.reset();
 
         // 5b. 验证 space.copy_value_to 跨空间纯值拷贝
@@ -3860,8 +3863,8 @@ public fun peerCombineWindows(extra: WindowInfo): Int {
             CHECK(dstSpace.load_module_file(mode == LoadMode::VmBytes ? YK_STD_YKB_PATH : YK_STD_YKN_PATH) == YK_OK);
             configureUiSpace(dstSpace);
             CHECK(loadUiForMode(dstSpace, mode) == YK_OK);
-            M62dEngineVec2 srcVec{42.5f, 88.25f};
-            M62dEngineVec2 dstVec{};
+            SdkEngineVec2 srcVec{42.5f, 88.25f};
+            SdkEngineVec2 dstVec{};
             CHECK(space.copy_value_to(dstSpace, srcVec, dstVec) == YK_OK);
             CHECK(dstVec.x == 42.5f && dstVec.y == 88.25f);
         }
@@ -3882,25 +3885,25 @@ public fun peerCombineWindows(extra: WindowInfo): Int {
             }
         };
 
-        auto resizeClo = space.closure<float(M62dEngineVec2)>(
-            [calls = 0, g = GuardCounter(&cycDestroyed)](YkSpace* innerSp, const void* const* caps, uint32_t capCount, M62dEngineVec2 next) mutable -> float {
+        auto resizeClo = space.closure<float(SdkEngineVec2)>(
+            [calls = 0, g = GuardCounter(&cycDestroyed)](YkSpace* innerSp, const void* const* caps, uint32_t capCount, SdkEngineVec2 next) mutable -> float {
                 (void)g;
                 calls += 1;
                 float curArea = 0.0f;
                 if (capCount == 1u && caps != nullptr && caps[0] != nullptr) {
-                    curArea = yk::Ref<M62dWindowInfo>(const_cast<void*>(caps[0]), innerSp).call<"area">();
+                    curArea = yk::Ref<SdkWindowInfo>(const_cast<void*>(caps[0]), innerSp).call<"area">();
                 }
                 return curArea + next.x + next.y + static_cast<float>(calls * 100);
             },
             subWin);
 
         // 直接从 C++ 调用宿主闭包：area(10*20=200) + 2 + 3 + 100 = 305
-        CHECK(resizeClo(M62dEngineVec2{2.0f, 3.0f}) == 305.0f);
-        CHECK(subWin.set_prop<"onResize">(yk::NullableFn<float(M62dEngineVec2)>(resizeClo.get())) == YK_OK);
+        CHECK(resizeClo(SdkEngineVec2{2.0f, 3.0f}) == 305.0f);
+        CHECK(subWin.set_prop<"onResize">(yk::NullableFn<float(SdkEngineVec2)>(resizeClo.get())) == YK_OK);
         resizeClo.reset();
 
         // 经 .yk 触发双向引用环回调：size=(10+5)x(20+10)=15x30 => area=450 + 15 + 30 + 200 = 695
-        CHECK(space.call<float>("m62d_ui", "notifyWindowResize", subWin, 5.0f, 10.0f) == 695.0f);
+        CHECK(space.call<float>("sdk_ui", "notifyWindowResize", subWin, 5.0f, 10.0f) == 695.0f);
 
         // 释放外部强根后，WindowInfo <-> HostClosure 引用环必须被 GC 100% 回收且延迟执行 C++ 捕获析构
         subWin.reset();
@@ -3909,7 +3912,7 @@ public fun peerCombineWindows(extra: WindowInfo): Int {
         CHECK(cycDestroyed == 1);
 
         int rootedCapDestroyed = 0;
-        auto ephemClo = space.closure<float(float)>([heldWin = space.make<M62dWindowInfo>("HeldInLambda", M62dEngineVec2{4.0f, 5.0f}), g = GuardCounter(&rootedCapDestroyed)](float k) -> float {
+        auto ephemClo = space.closure<float(float)>([heldWin = space.make<SdkWindowInfo>("HeldInLambda", SdkEngineVec2{4.0f, 5.0f}), g = GuardCounter(&rootedCapDestroyed)](float k) -> float {
             (void)g;
             return heldWin.call<"area">() * k;
         });
@@ -3923,11 +3926,11 @@ public fun peerCombineWindows(extra: WindowInfo): Int {
             yk::Space badSpace;
             CHECK(badSpace.load_module_file(mode == LoadMode::VmBytes ? YK_STD_YKB_PATH : YK_STD_YKN_PATH) == YK_OK);
             configureUiSpace(badSpace);
-            using BadWindowContract = yk::Class<"m62d_ui.WindowInfo", yk::Property<"title", std::string, true>>;
+            using BadWindowContract = yk::Class<"sdk_ui.WindowInfo", yk::Property<"title", std::string, true>>;
             CHECK(badSpace.bind_type<BadWindowContract>() == YK_OK);
-            int beforeBad = g_m62dInitCount;
+            int beforeBad = g_sdkInitCount;
             CHECK(loadUiForMode(badSpace, mode) == YK_ERR_BAD_MODULE);
-            CHECK(g_m62dInitCount == beforeBad);
+            CHECK(g_sdkInitCount == beforeBad);
             CHECK(badSpace.last_error().find("read-only") != std::string_view::npos);
         }
     }
@@ -3944,17 +3947,17 @@ public fun peerCombineWindows(extra: WindowInfo): Int {
             CHECK(mixedSpace.load_module(uiYkb) == YK_OK);
             CHECK(mixedSpace.load_module(peerYkn) == YK_OK);
         }
-        auto extraWin = mixedSpace.make<M62dWindowInfo>("PeerExtra", M62dEngineVec2{6.0f, 8.0f});
+        auto extraWin = mixedSpace.make<SdkWindowInfo>("PeerExtra", SdkEngineVec2{6.0f, 8.0f});
         // MAIN_WINDOW(5000) + extraWin(48) + DEFAULT_VEC.y(9) = 5057
-        CHECK(mixedSpace.call<int32_t>("m62d_peer", "peerCombineWindows", extraWin) == 5057);
+        CHECK(mixedSpace.call<int32_t>("sdk_peer", "peerCombineWindows", extraWin) == 5057);
     }
 
-    g_m62dTexDestroyPtr = nullptr;
+    g_sdkTexDestroyPtr = nullptr;
     std::filesystem::remove_all(tmpDir, ec);
 }
 
-static const char* const kM63HostCallbackSrc = R"(
-namespace m63_cb_mod
+static const char* const kCallbackHostCallbackSrc = R"(
+namespace callback_cb_mod
 
 import std.ffi.*
 
@@ -4016,10 +4019,10 @@ fun defWindowProcW(hWnd: NInt, msg: UInt, wParam: NUInt, lParam: NInt): NInt
 @External("user32.dll", name = "DestroyWindow")
 fun destroyWindow(hWnd: NInt): Int
 
-@Native("m63.host_gc")
+@Native("callback.host_gc")
 fun hostForceGc()
 
-@Native("m63.call_c_i32")
+@Native("callback.call_c_i32")
 fun hostCallCI32(fnAddr: NInt, arg: Int): Int
 
 class CycleComponent(val id: Int) {
@@ -4212,7 +4215,7 @@ public fun runRealWin32CallbackSuite(salt: Int): Int {
 
     var customHits = 0
     var msgOut: NInt = 0L.toNInt()
-    val clsName = "YkM63Host_${getCurrentProcessId()}_${getCurrentThreadId()}_$salt"
+    val clsName = "YkCallbackHost_${getCurrentProcessId()}_${getCurrentThreadId()}_$salt"
     val hInst = getModuleHandleW(null)
     nativeCallback { hwnd: NInt, msg: UInt, wParam: NUInt, lParam: NInt ->
         if (msg == 0x8007u) {
@@ -4294,23 +4297,23 @@ public fun closeBoundaryCallback() {
 }
 )";
 
-void m63HostForceGc(YkSpace* space) {
+void callbackHostForceGc(YkSpace* space) {
     yk_gc_collect(space);
 }
 
-int32_t m63HostCallCI32(yk::NInt fnAddr, int32_t arg) {
+int32_t callbackHostCallCI32(yk::NInt fnAddr, int32_t arg) {
     using RawFn = int32_t (*)(int32_t);
     return reinterpret_cast<RawFn>(fnAddr.value)(arg);
 }
 
-void bindM63HostNatives(YkSpace* sp) {
+void bindCallbackHostNatives(YkSpace* sp) {
     CHECK(yk_space_register_std_natives(sp) == YK_OK);
-    CHECK(yk::bind_native<&m63HostForceGc>(sp, "m63.host_gc") == YK_OK);
-    CHECK(yk::bind_native<&m63HostCallCI32>(sp, "m63.call_c_i32") == YK_OK);
+    CHECK(yk::bind_native<&callbackHostForceGc>(sp, "callback.host_gc") == YK_OK);
+    CHECK(yk::bind_native<&callbackHostCallCI32>(sp, "callback.call_c_i32") == YK_OK);
 }
 
-void m63ChildPanicHook(YkSpace* /*space*/, const char* message, const YkStackFrameInfo* frames, uint32_t frameCount, void* /*userData*/) {
-    std::fprintf(stderr, "[M63_HOOK:%s:frames=%u", message != nullptr ? message : "", frameCount);
+void callbackChildPanicHook(YkSpace* /*space*/, const char* message, const YkStackFrameInfo* frames, uint32_t frameCount, void* /*userData*/) {
+    std::fprintf(stderr, "[CALLBACK_HOOK:%s:frames=%u", message != nullptr ? message : "", frameCount);
     for (uint32_t i = 0; i < frameCount; ++i) {
         if (frames[i].func_name != nullptr) {
             std::fprintf(stderr, ":%s", frames[i].func_name);
@@ -4320,78 +4323,78 @@ void m63ChildPanicHook(YkSpace* /*space*/, const char* message, const YkStackFra
     std::fflush(stderr);
 }
 
-void runM63NativeCallbackLifecycleAndBoundaryTests(const char* selfExePath) {
-    std::filesystem::path tmpDir = std::filesystem::temp_directory_path() / ("yk_m63_cb_host_" + std::to_string(GetCurrentProcessId()));
+void runNativeCallbackLifecycleAndBoundaryTests(const char* selfExePath) {
+    std::filesystem::path tmpDir = std::filesystem::temp_directory_path() / ("yk_callback_cb_host_" + std::to_string(GetCurrentProcessId()));
     std::error_code ec;
     std::filesystem::remove_all(tmpDir, ec);
     std::filesystem::create_directories(tmpDir, ec);
 
-    auto m63Bc = compileInlineSourceToBytecode("m63_cb_mod", kM63HostCallbackSrc);
-    std::filesystem::path m63YknPath = buildInlineSourceToYkn(tmpDir / "m63_aot", "m63_cb_mod", kM63HostCallbackSrc);
-    auto m63YknBytes = readFileBytes(m63YknPath.string().c_str());
+    auto callbackBc = compileInlineSourceToBytecode("callback_cb_mod", kCallbackHostCallbackSrc);
+    std::filesystem::path callbackYknPath = buildInlineSourceToYkn(tmpDir / "callback_aot", "callback_cb_mod", kCallbackHostCallbackSrc);
+    auto callbackYknBytes = readFileBytes(callbackYknPath.string().c_str());
 
     const LoadMode allModes[3] = {LoadMode::VmBytes, LoadMode::AotFile, LoadMode::AotBytes};
-    auto loadM63ForMode = [&](YkSpace* s, LoadMode mode) -> YkStatus {
+    auto loadCallbackForMode = [&](YkSpace* s, LoadMode mode) -> YkStatus {
         if (mode == LoadMode::VmBytes) {
-            return yk_space_load_module(s, m63Bc.data(), m63Bc.size(), nullptr, 0u);
+            return yk_space_load_module(s, callbackBc.data(), callbackBc.size(), nullptr, 0u);
         }
         if (mode == LoadMode::AotFile) {
-            return yk_space_load_module_file(s, m63YknPath.string().c_str(), nullptr, 0u);
+            return yk_space_load_module_file(s, callbackYknPath.string().c_str(), nullptr, 0u);
         }
-        return yk_space_load_module(s, m63YknBytes.data(), m63YknBytes.size(), nullptr, 0u);
+        return yk_space_load_module(s, callbackYknBytes.data(), callbackYknBytes.size(), nullptr, 0u);
     };
 
     for (LoadMode mode : allModes) {
         YkSpace* sp = yk_space_create();
         CHECK(sp != nullptr);
         yk_space_set_external_enabled(sp, 1);
-        bindM63HostNatives(sp);
+        bindCallbackHostNatives(sp);
         CHECK(yk_space_load_module_file(sp, mode == LoadMode::VmBytes ? YK_STD_YKB_PATH : YK_STD_YKN_PATH, nullptr, 0u) == YK_OK);
-        CHECK(loadM63ForMode(sp, mode) == YK_OK);
+        CHECK(loadCallbackForMode(sp, mode) == YK_OK);
 
         // 0. 512 槽上限、耗尽 panic、幂等 close()、已关闭 cb.address panic 与 yk_space_destroy 孤儿槽兜底回收
         int32_t filled = 0;
-        CHECK(hostCall0(sp, "m63_cb_mod", "fillAll512Slots", "Int", &filled) == YK_OK);
+        CHECK(hostCall0(sp, "callback_cb_mod", "fillAll512Slots", "Int", &filled) == YK_OK);
         CHECK(filled == 512);
 
         int32_t extraOut = 0;
-        CHECK(hostCall0(sp, "m63_cb_mod", "panicOn513thSlot", "Int", &extraOut) == YK_ERR_PANIC);
+        CHECK(hostCall0(sp, "callback_cb_mod", "panicOn513thSlot", "Int", &extraOut) == YK_ERR_PANIC);
         CHECK(std::string(yk_space_last_error(sp)).find("native callback trampoline pool exhausted") != std::string::npos);
 
         int32_t released = 0;
-        CHECK(hostCall0(sp, "m63_cb_mod", "releaseHeldPool", "Int", &released) == YK_OK);
+        CHECK(hostCall0(sp, "callback_cb_mod", "releaseHeldPool", "Int", &released) == YK_OK);
         CHECK(released == 512);
 
         intptr_t badClosedAddr = 0;
-        CHECK(hostCall0(sp, "m63_cb_mod", "panicReadingClosedAddress", "NInt", &badClosedAddr) == YK_ERR_PANIC);
+        CHECK(hostCall0(sp, "callback_cb_mod", "panicReadingClosedAddress", "NInt", &badClosedAddr) == YK_ERR_PANIC);
         CHECK(std::string(yk_space_last_error(sp)).find("NativeCallback has already been closed") != std::string::npos);
 
         {
             YkSpace* eph = yk_space_create();
             yk_space_set_external_enabled(eph, 1);
-            bindM63HostNatives(eph);
+            bindCallbackHostNatives(eph);
             CHECK(yk_space_load_module_file(eph, mode == LoadMode::VmBytes ? YK_STD_YKB_PATH : YK_STD_YKN_PATH, nullptr, 0u) == YK_OK);
-            CHECK(loadM63ForMode(eph, mode) == YK_OK);
+            CHECK(loadCallbackForMode(eph, mode) == YK_OK);
             int32_t stashCnt = 200;
             int32_t stashed = 0;
-            CHECK(hostCall(eph, "m63_cb_mod", "stashOrphansWithoutClose", {"Int"}, "Int", &stashCnt, &stashed) == YK_OK);
+            CHECK(hostCall(eph, "callback_cb_mod", "stashOrphansWithoutClose", {"Int"}, "Int", &stashCnt, &stashed) == YK_OK);
             CHECK(stashed == 200);
             yk_space_destroy(eph);
         }
         int32_t availAfterDestroy = 0;
-        CHECK(hostCall0(sp, "m63_cb_mod", "allocateAndCloseAll512", "Int", &availAfterDestroy) == YK_OK);
+        CHECK(hostCall0(sp, "callback_cb_mod", "allocateAndCloseAll512", "Int", &availAfterDestroy) == YK_OK);
         CHECK(availAfterDestroy == 512);
 
         // 场景 ①：可恢复 panic 跳过 use 导致回调遗忘 close() -> yk_gc_collect 100% 回收孤儿槽（累计泄漏 800 > 512 个）
         for (int round = 0; round < 20; ++round) {
             int32_t leakBatch = 40;
             int32_t dummy = 0;
-            CHECK(hostCall(sp, "m63_cb_mod", "leakCallbacksThenPanic", {"Int"}, "Int", &leakBatch, &dummy) == YK_ERR_PANIC);
+            CHECK(hostCall(sp, "callback_cb_mod", "leakCallbacksThenPanic", {"Int"}, "Int", &leakBatch, &dummy) == YK_ERR_PANIC);
             CHECK(std::string(yk_space_last_error(sp)).find("skip-use-orphan-boom") != std::string::npos);
             yk_gc_collect(sp);
         }
         int32_t availAfterOrphans = 0;
-        CHECK(hostCall0(sp, "m63_cb_mod", "allocateAndCloseAll512", "Int", &availAfterOrphans) == YK_OK);
+        CHECK(hostCall0(sp, "callback_cb_mod", "allocateAndCloseAll512", "Int", &availAfterOrphans) == YK_OK);
         CHECK(availAfterOrphans == 512);
 
         // 场景 ②：Component <-> 闭包 <-> NativeCallback 自引用环无外部引用后经 yk_gc_collect 整环与槽位 100% 回收（累计 800 环 > 512 槽）
@@ -4401,7 +4404,7 @@ void runM63NativeCallbackLifecycleAndBoundaryTests(const char* selfExePath) {
         for (int round = 0; round < 20; ++round) {
             int32_t batch = 40;
             int32_t cycSum = 0;
-            CHECK(hostCall(sp, "m63_cb_mod", "createAndDropComponentCycles", {"Int"}, "Int", &batch, &cycSum) == YK_OK);
+            CHECK(hostCall(sp, "callback_cb_mod", "createAndDropComponentCycles", {"Int"}, "Int", &batch, &cycSum) == YK_OK);
             // sum_{i=0..39} ((i + 10) + 5 + 1) = sum_{i=0..39}(i + 16) = 40*16 + 39*40/2 = 640 + 780 = 1420
             CHECK(cycSum == 1420);
             yk_gc_collect(sp);
@@ -4410,7 +4413,7 @@ void runM63NativeCallbackLifecycleAndBoundaryTests(const char* selfExePath) {
         yk_gc_stats(sp, &statsAfterCycles);
         CHECK(statsAfterCycles.live_objects == statsBeforeCycles.live_objects);
         int32_t availAfterCycles = 0;
-        CHECK(hostCall0(sp, "m63_cb_mod", "allocateAndCloseAll512", "Int", &availAfterCycles) == YK_OK);
+        CHECK(hostCall0(sp, "callback_cb_mod", "allocateAndCloseAll512", "Int", &availAfterCycles) == YK_OK);
         CHECK(availAfterCycles == 512);
 
         // 场景 ③：脚本强持有的长寿命回调在 YK_GC_STRESS=1 与 120+ 次顶层 C 直调 + GC 周期下绝不被误收
@@ -4418,11 +4421,11 @@ void runM63NativeCallbackLifecycleAndBoundaryTests(const char* selfExePath) {
         yk_space_set_gc_stress(sp, 1);
         int32_t seed = 50;
         intptr_t longAddr = 0;
-        CHECK(hostCall(sp, "m63_cb_mod", "startLongLivedCallback", {"Int"}, "NInt", &seed, &longAddr) == YK_OK);
+        CHECK(hostCall(sp, "callback_cb_mod", "startLongLivedCallback", {"Int"}, "NInt", &seed, &longAddr) == YK_OK);
         CHECK(longAddr != 0);
         auto rawLongCb = reinterpret_cast<int32_t (*)(int32_t)>(longAddr);
         for (int i = 1; i <= 120; ++i) {
-            (void)yk_string_from_cstr(sp, "m63_gc_pressure_alloc");
+            (void)yk_string_from_cstr(sp, "callback_gc_pressure_alloc");
             if ((i % 10) == 0) {
                 yk_gc_collect(sp);
             }
@@ -4432,29 +4435,29 @@ void runM63NativeCallbackLifecycleAndBoundaryTests(const char* selfExePath) {
             CHECK(got == 51 + 2 * i);
         }
         uint8_t stoppedOk = 0;
-        CHECK(hostCall0(sp, "m63_cb_mod", "stopLongLivedCallback", "Boolean", &stoppedOk) == YK_OK);
+        CHECK(hostCall0(sp, "callback_cb_mod", "stopLongLivedCallback", "Boolean", &stoppedOk) == YK_OK);
         CHECK(stoppedOk == 1u);
         yk_space_set_gc_stress(sp, prevStress);
 
         // 场景 ④：回调执行体内触发 yk_gc_collect、自调 cb.close() + 紧接新建 nativeCallback（零槽位抢占）+ 3 层嵌套重入
         int32_t selfCloseRes = 0;
-        CHECK(hostCall0(sp, "m63_cb_mod", "runSelfCloseAndGcDuringCallback", "Int", &selfCloseRes) == YK_OK);
+        CHECK(hostCall0(sp, "callback_cb_mod", "runSelfCloseAndGcDuringCallback", "Int", &selfCloseRes) == YK_OK);
         // capturedNums[1](200) + innerRes(4*10+7=47) + x(3) = 250
         CHECK(selfCloseRes == 250);
         int32_t availAfterSelfClose = 0;
-        CHECK(hostCall0(sp, "m63_cb_mod", "allocateAndCloseAll512", "Int", &availAfterSelfClose) == YK_OK);
+        CHECK(hostCall0(sp, "callback_cb_mod", "allocateAndCloseAll512", "Int", &availAfterSelfClose) == YK_OK);
         CHECK(availAfterSelfClose == 512);
 
         int32_t depthArg = 3;
         int32_t nestedGcRes = 0;
-        CHECK(hostCall(sp, "m63_cb_mod", "runNestedReenterWithGc", {"Int"}, "Int", &depthArg, &nestedGcRes) == YK_OK);
+        CHECK(hostCall(sp, "callback_cb_mod", "runNestedReenterWithGc", {"Int"}, "Int", &depthArg, &nestedGcRes) == YK_OK);
         // 300 + 200 + 100 + 11 = 611
         CHECK(nestedGcRes == 611);
 
         // 真实 Win32 EnumWindows + HWND_MESSAGE WndProc 双模宿主验证
         int32_t winSalt = static_cast<int32_t>(mode) + 1;
         int32_t winRes = 0;
-        CHECK(hostCall(sp, "m63_cb_mod", "runRealWin32CallbackSuite", {"Int"}, "Int", &winSalt, &winRes) == YK_OK);
+        CHECK(hostCall(sp, "callback_cb_mod", "runRealWin32CallbackSuite", {"Int"}, "Int", &winSalt, &winRes) == YK_OK);
         CHECK(winRes == 1508);
 
         yk_space_destroy(sp);
@@ -4468,17 +4471,17 @@ void runM63NativeCallbackLifecycleAndBoundaryTests(const char* selfExePath) {
                 YkSpace* wsp = yk_space_create();
                 CHECK(wsp != nullptr);
                 yk_space_set_external_enabled(wsp, 1);
-                bindM63HostNatives(wsp);
+                bindCallbackHostNatives(wsp);
                 LoadMode m = (tid % 2 == 0) ? LoadMode::AotBytes : LoadMode::VmBytes;
                 CHECK(yk_space_load_module_file(wsp, m == LoadMode::VmBytes ? YK_STD_YKB_PATH : YK_STD_YKN_PATH, nullptr, 0u) == YK_OK);
-                CHECK(loadM63ForMode(wsp, m) == YK_OK);
+                CHECK(loadCallbackForMode(wsp, m) == YK_OK);
                 for (int r = 0; r < 6; ++r) {
                     int32_t cnt = 80;
                     int32_t got = 0;
-                    CHECK(hostCall(wsp, "m63_cb_mod", "stashOrphansWithoutClose", {"Int"}, "Int", &cnt, &got) == YK_OK);
+                    CHECK(hostCall(wsp, "callback_cb_mod", "stashOrphansWithoutClose", {"Int"}, "Int", &cnt, &got) == YK_OK);
                     CHECK(got == 80);
                     int32_t rel = 0;
-                    CHECK(hostCall0(wsp, "m63_cb_mod", "releaseHeldPool", "Int", &rel) == YK_OK);
+                    CHECK(hostCall0(wsp, "callback_cb_mod", "releaseHeldPool", "Int", &rel) == YK_OK);
                     CHECK(rel == 80);
                 }
                 yk_space_destroy(wsp);
@@ -4491,13 +4494,13 @@ void runM63NativeCallbackLifecycleAndBoundaryTests(const char* selfExePath) {
 
     // 场景 ⑤：子进程验证非注册系统线程回调确定性拦截与已关闭槽位确定性拦截
     for (const char* subMode : {"aot-file", "aot-bytes", "vm"}) {
-        std::string cmd = std::string("--child-cb-wrong-thread ") + subMode + " \"" + m63YknPath.string() + "\"";
+        std::string cmd = std::string("--child-cb-wrong-thread ") + subMode + " \"" + callbackYknPath.string() + "\"";
         SubprocResult r = runSelfMode(selfExePath, cmd);
         CHECK(r.exitCode != 0);
         CHECK(r.stderrText.find("native callback invoked on non-registered thread") != std::string::npos);
     }
     {
-        std::string cmd = std::string("--child-cb-use-after-close \"") + m63YknPath.string() + "\"";
+        std::string cmd = std::string("--child-cb-use-after-close \"") + callbackYknPath.string() + "\"";
         SubprocResult r = runSelfMode(selfExePath, cmd);
         CHECK(r.exitCode != 0);
         CHECK(r.stderrText.find("inactive") != std::string::npos);
@@ -4505,17 +4508,17 @@ void runM63NativeCallbackLifecycleAndBoundaryTests(const char* selfExePath) {
 
     // 场景 ⑥：子进程验证同一宿主空间内 yk_closure_call 继续返回 YK_ERR_PANIC，而裸原生回调内未捕获 panic 打印源码栈、触发 panic_hook 并终止进程
     for (const char* subMode : {"aot-file", "aot-bytes", "vm"}) {
-        std::string cmd = std::string("--child-cb-panic ") + subMode + " \"" + m63YknPath.string() + "\"";
+        std::string cmd = std::string("--child-cb-panic ") + subMode + " \"" + callbackYknPath.string() + "\"";
         SubprocResult r = runSelfMode(selfExePath, cmd);
         CHECK(r.exitCode != 0);
-        CHECK(r.stderrText.find("[M63_HOOK:bare-cb-boom:99:frames=") != std::string::npos);
+        CHECK(r.stderrText.find("[CALLBACK_HOOK:bare-cb-boom:99:frames=") != std::string::npos);
         CHECK(r.stderrText.find("innerBoomFrame") != std::string::npos);
         CHECK(r.stderrText.find("bare-cb-boom:99") != std::string::npos);
     }
 
     // ACG（ProhibitDynamicCode = 1）子进程下文件装载 .ykn 并驱动真实 Win32 EnumWindows + HWND_MESSAGE WndProc 回调
     {
-        std::string cmd = std::string("--child-acg-win32-cb \"") + m63YknPath.string() + "\"";
+        std::string cmd = std::string("--child-acg-win32-cb \"") + callbackYknPath.string() + "\"";
         SubprocResult acgCb = runSelfMode(selfExePath, cmd);
         if (acgCb.exitCode != 0) {
             std::cerr << "ACG Win32 callback child failed (rc=" << acgCb.exitCode << "): " << acgCb.stderrText << "\n";
@@ -4526,58 +4529,58 @@ void runM63NativeCallbackLifecycleAndBoundaryTests(const char* selfExePath) {
     std::filesystem::remove_all(tmpDir, ec);
 }
 
-/* ---- M6.4：安全点原子热替换、存量对象分派迁移、闭包/NativeCallback 迁移与拒绝矩阵测试 ---- */
+/* ---- 安全点原子热替换、存量对象分派迁移、闭包/NativeCallback 迁移与拒绝矩阵测试 ---- */
 
-static int32_t g_m64BootSideEffects = 0;
-static int32_t g_m64BrokenSingletonTries = 0;
-static std::string g_m64OrderLog;
-static YkSpace* g_m64ActiveSpace = nullptr;
-static const std::vector<uint8_t>* g_m64ReentryPatch = nullptr;
-static YkStatus g_m64ReentryStatus = YK_OK;
+static int32_t g_swapBootSideEffects = 0;
+static int32_t g_swapBrokenSingletonTries = 0;
+static std::string g_swapOrderLog;
+static YkSpace* g_swapActiveSpace = nullptr;
+static const std::vector<uint8_t>* g_swapReentryPatch = nullptr;
+static YkStatus g_swapReentryStatus = YK_OK;
 
-int32_t m64TrackBoot() {
-    ++g_m64BootSideEffects;
-    if (!g_m64OrderLog.empty()) {
-        g_m64OrderLog += ",";
+int32_t swapTrackBoot() {
+    ++g_swapBootSideEffects;
+    if (!g_swapOrderLog.empty()) {
+        g_swapOrderLog += ",";
     }
-    g_m64OrderLog += "boot1";
-    return 100 + g_m64BootSideEffects;
+    g_swapOrderLog += "boot1";
+    return 100 + g_swapBootSideEffects;
 }
 
-int32_t m64TrackBrokenSingleton() {
-    ++g_m64BrokenSingletonTries;
-    return g_m64BrokenSingletonTries;
+int32_t swapTrackBrokenSingleton() {
+    ++g_swapBrokenSingletonTries;
+    return g_swapBrokenSingletonTries;
 }
 
-void m64NotifyStage2Ctor(std::string_view tag) {
-    if (!g_m64OrderLog.empty()) {
-        g_m64OrderLog += ",";
+void swapNotifyStage2Ctor(std::string_view tag) {
+    if (!g_swapOrderLog.empty()) {
+        g_swapOrderLog += ",";
     }
-    g_m64OrderLog += "stage2:" + std::string(tag);
+    g_swapOrderLog += "stage2:" + std::string(tag);
 }
 
-std::string m64TrackStage3(std::string_view fromStage2) {
-    if (!g_m64OrderLog.empty()) {
-        g_m64OrderLog += ",";
+std::string swapTrackStage3(std::string_view fromStage2) {
+    if (!g_swapOrderLog.empty()) {
+        g_swapOrderLog += ",";
     }
-    g_m64OrderLog += "stage3:" + std::string(fromStage2);
+    g_swapOrderLog += "stage3:" + std::string(fromStage2);
     return "s3[" + std::string(fromStage2) + "]";
 }
 
-int32_t m64AttemptHotSwapInsideNative() {
-    if (g_m64ActiveSpace != nullptr && g_m64ReentryPatch != nullptr) {
-        g_m64ReentryStatus = yk_space_hot_replace_module(g_m64ActiveSpace, g_m64ReentryPatch->data(), g_m64ReentryPatch->size());
-        return static_cast<int32_t>(g_m64ReentryStatus);
+int32_t swapAttemptHotSwapInsideNative() {
+    if (g_swapActiveSpace != nullptr && g_swapReentryPatch != nullptr) {
+        g_swapReentryStatus = yk_space_hot_replace_module(g_swapActiveSpace, g_swapReentryPatch->data(), g_swapReentryPatch->size());
+        return static_cast<int32_t>(g_swapReentryStatus);
     }
     return -1;
 }
 
-int32_t m64DriveCallbackWithReentryProbe(yk::NInt cbAddr, int32_t a, int32_t b) {
+int32_t swapDriveCallbackWithReentryProbe(yk::NInt cbAddr, int32_t a, int32_t b) {
     auto fn = reinterpret_cast<int32_t (*)(int32_t, int32_t)>(cbAddr.value);
     return fn(a, b);
 }
 
-static void writeM64LfFile(const std::filesystem::path& p, const std::string& content) {
+static void writeSwapLfFile(const std::filesystem::path& p, const std::string& content) {
     std::error_code ec;
     std::filesystem::create_directories(p.parent_path(), ec);
     std::ofstream ofs(p, std::ios::binary | std::ios::trunc);
@@ -4585,7 +4588,7 @@ static void writeM64LfFile(const std::filesystem::path& p, const std::string& co
     ofs.write(content.data(), static_cast<std::streamsize>(content.size()));
 }
 
-static void runM64YaniBuild(const std::filesystem::path& modDir, bool aot, const std::filesystem::path& outDir) {
+static void runYaniBuild(const std::filesystem::path& modDir, bool aot, const std::filesystem::path& outDir) {
     std::error_code ec;
     std::filesystem::create_directories(outDir, ec);
     std::string cmd = "\"" + std::string(YK_YANI_EXE_PATH) + "\" build " + (aot ? "--aot \"" : "--bytecode \"") + modDir.string() + "\" --out \"" + outDir.string() + "\"";
@@ -4603,8 +4606,8 @@ static void runM64YaniBuild(const std::filesystem::path& modDir, bool aot, const
     CHECK(exitCode == 0);
 }
 
-void runM64SafePointHotSwapAndLiveObjectMigrationTests() {
-    std::filesystem::path tmpDir = std::filesystem::temp_directory_path() / ("yk_host_m64_" + std::to_string(GetCurrentProcessId()));
+void runSafePointHotSwapAndLiveObjectMigrationTests() {
+    std::filesystem::path tmpDir = std::filesystem::temp_directory_path() / ("yk_host_swap_" + std::to_string(GetCurrentProcessId()));
     std::error_code ec;
     std::filesystem::remove_all(tmpDir, ec);
     std::filesystem::create_directories(tmpDir, ec);
@@ -4615,22 +4618,22 @@ namespace hs_ui
 
 import std.ffi.*
 
-@Native("m64.track_boot")
+@Native("swap.track_boot")
 fun trackBoot(): Int
 
-@Native("m64.track_broken")
+@Native("swap.track_broken")
 fun trackBroken(): Int
 
-@Native("m64.notify_stage2")
+@Native("swap.notify_stage2")
 fun notifyStage2(tag: String)
 
-@Native("m64.track_stage3")
+@Native("swap.track_stage3")
 fun trackStage3(tag: String): String
 
-@Native("m64.try_reenter_hotswap")
+@Native("swap.try_reenter_hotswap")
 fun tryReenterHotSwap(): Int
 
-@Native("m64.drive_cb")
+@Native("swap.drive_cb")
 fun driveCb(addr: NInt, a: Int, b: Int): Int
 
 public const val EXPORTED_CONST: Int = 7
@@ -4686,7 +4689,7 @@ fun initBroken(): Int {
     panic("broken-singleton-v1:" + n.toString())
 }
 
-@Native("m64.seed")
+@Native("swap.seed")
 public val SEED: Int
 
 public var bootMark: Int = trackBoot()
@@ -4789,22 +4792,22 @@ namespace hs_ui
 
 import std.ffi.*
 
-@Native("m64.track_boot")
+@Native("swap.track_boot")
 fun trackBoot(): Int
 
-@Native("m64.track_broken")
+@Native("swap.track_broken")
 fun trackBroken(): Int
 
-@Native("m64.notify_stage2")
+@Native("swap.notify_stage2")
 fun notifyStage2(tag: String)
 
-@Native("m64.track_stage3")
+@Native("swap.track_stage3")
 fun trackStage3(tag: String): String
 
-@Native("m64.try_reenter_hotswap")
+@Native("swap.try_reenter_hotswap")
 fun tryReenterHotSwap(): Int
 
-@Native("m64.drive_cb")
+@Native("swap.drive_cb")
 fun driveCb(addr: NInt, a: Int, b: Int): Int
 
 public const val EXPORTED_CONST: Int = 7
@@ -4864,12 +4867,12 @@ fun initBroken(): Int {
     panic("broken-singleton-v2:" + n.toString())
 }
 
-@Native("m64.prefix_box")
+@Native("swap.prefix_box")
 public val PREFIX_BOX: TagBox
 
 public val insertedStage3: String = trackStage3(PREFIX_BOX.tag)
 
-@Native("m64.seed")
+@Native("swap.seed")
 public val SEED: Int
 
 public var bootMark: Int = trackBoot()
@@ -4963,17 +4966,17 @@ public val badNewGlobal: Int = boomDuringHotSwapInit()
 
     // v3Stage2Panic：新增一个 @Native val，其延迟构造器触发 panic，验证阶段 ② 回滚
     std::string hsUiV3Stage2Panic = hsUiV2 + R"(
-@Native("m64.boom_box")
+@Native("swap.boom_box")
 public val BOOM_BOX: TagBox
 )";
 
-    writeM64LfFile(tmpDir / "proj_v1/hs_ui/yaniko.module.yaml", "name: hs_ui\n");
-    writeM64LfFile(tmpDir / "proj_v1/hs_ui/src/Ui.yk", hsUiV1);
-    writeM64LfFile(tmpDir / "proj_v1/hs_aot/yaniko.module.yaml", "name: hs_aot\ndependencies:\n  hs_ui:\n    path: ../hs_ui\n    api: true\n");
-    writeM64LfFile(tmpDir / "proj_v1/hs_aot/src/AotCaller.yk", hsAotCallerSrc);
+    writeSwapLfFile(tmpDir / "proj_v1/hs_ui/yaniko.module.yaml", "name: hs_ui\n");
+    writeSwapLfFile(tmpDir / "proj_v1/hs_ui/src/Ui.yk", hsUiV1);
+    writeSwapLfFile(tmpDir / "proj_v1/hs_aot/yaniko.module.yaml", "name: hs_aot\ndependencies:\n  hs_ui:\n    path: ../hs_ui\n    api: true\n");
+    writeSwapLfFile(tmpDir / "proj_v1/hs_aot/src/AotCaller.yk", hsAotCallerSrc);
 
-    runM64YaniBuild(tmpDir / "proj_v1/hs_aot", true, tmpDir / "out_aot");
-    runM64YaniBuild(tmpDir / "proj_v1/hs_aot", false, tmpDir / "out_aot_ykb");
+    runYaniBuild(tmpDir / "proj_v1/hs_aot", true, tmpDir / "out_aot");
+    runYaniBuild(tmpDir / "proj_v1/hs_aot", false, tmpDir / "out_aot_ykb");
 
     auto uiV1Bytes = readFileBytes((tmpDir / "out_aot_ykb/hs_ui.ykb").string().c_str());
     auto aotCallerYknPath = tmpDir / "out_aot/hs_aot.ykn";
@@ -5022,31 +5025,31 @@ public val BOOM_BOX: TagBox
 
     // 在常规 GC 与 YK_GC_STRESS=1 双重压力下跑通完整热替换与存量对象/闭包/NativeCallback/AOT 混跑迁移矩阵
     for (int gcStress : {0, 1}) {
-        g_m64BootSideEffects = 0;
-        g_m64BrokenSingletonTries = 0;
-        g_m64OrderLog.clear();
+        g_swapBootSideEffects = 0;
+        g_swapBrokenSingletonTries = 0;
+        g_swapOrderLog.clear();
 
         YkSpace* sp = yk_space_create();
         yk_space_set_gc_stress(sp, gcStress);
         yk_space_set_external_enabled(sp, 1);
         CHECK(yk_space_register_std_natives(sp) == YK_OK);
-        CHECK(yk::bind_native<&m64TrackBoot>(sp, "m64.track_boot") == YK_OK);
-        CHECK(yk::bind_native<&m64TrackBrokenSingleton>(sp, "m64.track_broken") == YK_OK);
-        CHECK(yk::bind_native<&m64NotifyStage2Ctor>(sp, "m64.notify_stage2") == YK_OK);
-        CHECK(yk::bind_native<&m64TrackStage3>(sp, "m64.track_stage3") == YK_OK);
-        CHECK(yk::bind_native<&m64AttemptHotSwapInsideNative>(sp, "m64.try_reenter_hotswap") == YK_OK);
-        CHECK(yk::bind_native<&m64DriveCallbackWithReentryProbe>(sp, "m64.drive_cb") == YK_OK);
+        CHECK(yk::bind_native<&swapTrackBoot>(sp, "swap.track_boot") == YK_OK);
+        CHECK(yk::bind_native<&swapTrackBrokenSingleton>(sp, "swap.track_broken") == YK_OK);
+        CHECK(yk::bind_native<&swapNotifyStage2Ctor>(sp, "swap.notify_stage2") == YK_OK);
+        CHECK(yk::bind_native<&swapTrackStage3>(sp, "swap.track_stage3") == YK_OK);
+        CHECK(yk::bind_native<&swapAttemptHotSwapInsideNative>(sp, "swap.try_reenter_hotswap") == YK_OK);
+        CHECK(yk::bind_native<&swapDriveCallbackWithReentryProbe>(sp, "swap.drive_cb") == YK_OK);
 
-        CHECK(yk::provide_val(sp, "m64.seed", int32_t{5}) == YK_OK);
-        CHECK(yk::provide_construct_args(sp, "m64.prefix_box", "hs_ui.TagBox", "cfgV2") == YK_OK);
-        CHECK(yk::provide_construct_args(sp, "m64.boom_box", "hs_ui.TagBox", "BOOM_STAGE2") == YK_OK);
+        CHECK(yk::provide_val(sp, "swap.seed", int32_t{5}) == YK_OK);
+        CHECK(yk::provide_construct_args(sp, "swap.prefix_box", "hs_ui.TagBox", "cfgV2") == YK_OK);
+        CHECK(yk::provide_construct_args(sp, "swap.boom_box", "hs_ui.TagBox", "BOOM_STAGE2") == YK_OK);
 
         CHECK(yk_space_load_module_file(sp, YK_STD_YKN_PATH, nullptr, 0u) == YK_OK);
         CHECK(yk_space_load_module(sp, uiV1Bytes.data(), uiV1Bytes.size(), nullptr, 0u) == YK_OK);
         CHECK(yk_space_load_module_file(sp, aotCallerYknPath.string().c_str(), nullptr, 0u) == YK_OK);
 
-        CHECK(g_m64BootSideEffects == 1);
-        CHECK(g_m64OrderLog == "boot1");
+        CHECK(g_swapBootSideEffects == 1);
+        CHECK(g_swapOrderLog == "boot1");
 
         // 1. 热替换前创建存量堆对象（Button x3、兼容匿名对象、Ephemeral）、单例、闭包与打开的 NativeCallback
         auto makeBtn = [&](const char* lbl, int32_t clicks) -> void* {
@@ -5126,7 +5129,7 @@ public val BOOM_BOX: TagBox
 
         int32_t dummyBroken = 0;
         CHECK(hostCall0(sp, "hs_ui", "touchBrokenSingleton", "Int", &dummyBroken) == YK_ERR_PANIC);
-        CHECK(g_m64BrokenSingletonTries == 1);
+        CHECK(g_swapBrokenSingletonTries == 1);
 
         // 创建顶层函数引用闭包、绑定方法闭包、兼容 Lambda、不兼容 Lambda 及打开的 NativeCallback
         YkClosure* topClo = nullptr;
@@ -5182,8 +5185,8 @@ public val BOOM_BOX: TagBox
         }
 
         // 2. 非安全点拒绝测试：在 @Native 调用栈内、在活跃 NativeCallback 内、在非固定线程上调用热替换均返回 YK_ERR_DENIED
-        g_m64ActiveSpace = sp;
-        g_m64ReentryPatch = &uiV2Bytes;
+        g_swapActiveSpace = sp;
+        g_swapReentryPatch = &uiV2Bytes;
         {
             int32_t stFromNative = 0;
             CHECK(hostCall0(sp, "hs_ui", "testHotSwapInsideNative", "Int", &stFromNative) == YK_OK);
@@ -5192,8 +5195,8 @@ public val BOOM_BOX: TagBox
             CHECK(hostCall0(sp, "hs_ui", "testHotSwapInsideActiveCallback", "Int", &stFromCb) == YK_OK);
             CHECK(stFromCb == static_cast<int32_t>(YK_ERR_DENIED));
         }
-        g_m64ActiveSpace = nullptr;
-        g_m64ReentryPatch = nullptr;
+        g_swapActiveSpace = nullptr;
+        g_swapReentryPatch = nullptr;
 
         CHECK(yk_space_pin_current_thread(sp) == YK_OK);
         {
@@ -5218,8 +5221,8 @@ public val BOOM_BOX: TagBox
         CHECK(yk_space_hot_replace_module(sp, uiV2Bytes.data(), uiV2Bytes.size()) == YK_OK);
 
         // 3a. 核验新增 @Native val 与新增普通顶层变量严格按 阶段 ② -> 阶段 ③ 顺序执行，且既有顶层变量与 @Native val 绝不重跑初始化器
-        CHECK(g_m64BootSideEffects == 1);
-        CHECK(g_m64OrderLog == "boot1,stage2:cfgV2,stage3:cfgV2");
+        CHECK(g_swapBootSideEffects == 1);
+        CHECK(g_swapOrderLog == "boot1,stage2:cfgV2,stage3:cfgV2");
         CHECK(callStr0("hs_ui", "readInsertedStage3") == "s3[cfgV2]");
         CHECK(callStr0("hs_ui", "readStateDigest") == "5|101|edited-title|ready-memo|theme2:crimson|comp2:dark");
 
@@ -5233,7 +5236,7 @@ public val BOOM_BOX: TagBox
             CHECK(compPtrV2 == compPtrV1);
 
             CHECK(hostCall0(sp, "hs_ui", "touchBrokenSingleton", "Int", &dummyBroken) == YK_ERR_PANIC);
-            CHECK(g_m64BrokenSingletonTries == 1); // 绝不重跑失败单例初值！
+            CHECK(g_swapBrokenSingletonTries == 1); // 绝不重跑失败单例初值！
 
             CHECK(callStr0("hs_ui", "readAddedSingleton") == "fresh-v2:edited-title");
         }
@@ -5432,23 +5435,23 @@ public fun runBatchProbe(x: Int): String {
 }
 )";
 
-        writeM64LfFile(tmpDir / "mm_v1/mm_lib/yaniko.module.yaml", "name: mm_lib\n");
-        writeM64LfFile(tmpDir / "mm_v1/mm_lib/src/Lib.yk", mmLibV1);
-        writeM64LfFile(tmpDir / "mm_v1/mm_app/yaniko.module.yaml", "name: mm_app\ndependencies:\n  mm_lib:\n    path: ../mm_lib\n");
-        writeM64LfFile(tmpDir / "mm_v1/mm_app/src/App.yk", mmAppV1);
-        runM64YaniBuild(tmpDir / "mm_v1/mm_app", false, tmpDir / "mm_out_v1");
+        writeSwapLfFile(tmpDir / "mm_v1/mm_lib/yaniko.module.yaml", "name: mm_lib\n");
+        writeSwapLfFile(tmpDir / "mm_v1/mm_lib/src/Lib.yk", mmLibV1);
+        writeSwapLfFile(tmpDir / "mm_v1/mm_app/yaniko.module.yaml", "name: mm_app\ndependencies:\n  mm_lib:\n    path: ../mm_lib\n");
+        writeSwapLfFile(tmpDir / "mm_v1/mm_app/src/App.yk", mmAppV1);
+        runYaniBuild(tmpDir / "mm_v1/mm_app", false, tmpDir / "mm_out_v1");
 
-        writeM64LfFile(tmpDir / "mm_v2/mm_lib/yaniko.module.yaml", "name: mm_lib\n");
-        writeM64LfFile(tmpDir / "mm_v2/mm_lib/src/Lib.yk", mmLibV2);
-        writeM64LfFile(tmpDir / "mm_v2/mm_app/yaniko.module.yaml", "name: mm_app\ndependencies:\n  mm_lib:\n    path: ../mm_lib\n");
-        writeM64LfFile(tmpDir / "mm_v2/mm_app/src/App.yk", mmAppV2);
-        runM64YaniBuild(tmpDir / "mm_v2/mm_app", false, tmpDir / "mm_out_v2");
+        writeSwapLfFile(tmpDir / "mm_v2/mm_lib/yaniko.module.yaml", "name: mm_lib\n");
+        writeSwapLfFile(tmpDir / "mm_v2/mm_lib/src/Lib.yk", mmLibV2);
+        writeSwapLfFile(tmpDir / "mm_v2/mm_app/yaniko.module.yaml", "name: mm_app\ndependencies:\n  mm_lib:\n    path: ../mm_lib\n");
+        writeSwapLfFile(tmpDir / "mm_v2/mm_app/src/App.yk", mmAppV2);
+        runYaniBuild(tmpDir / "mm_v2/mm_app", false, tmpDir / "mm_out_v2");
 
-        writeM64LfFile(tmpDir / "mm_bad/mm_lib/yaniko.module.yaml", "name: mm_lib\n");
-        writeM64LfFile(tmpDir / "mm_bad/mm_lib/src/Lib.yk", mmLibBadSig);
-        writeM64LfFile(tmpDir / "mm_bad/mm_app/yaniko.module.yaml", "name: mm_app\ndependencies:\n  mm_lib:\n    path: ../mm_lib\n");
-        writeM64LfFile(tmpDir / "mm_bad/mm_app/src/App.yk", mmAppBadSig);
-        runM64YaniBuild(tmpDir / "mm_bad/mm_app", false, tmpDir / "mm_out_bad");
+        writeSwapLfFile(tmpDir / "mm_bad/mm_lib/yaniko.module.yaml", "name: mm_lib\n");
+        writeSwapLfFile(tmpDir / "mm_bad/mm_lib/src/Lib.yk", mmLibBadSig);
+        writeSwapLfFile(tmpDir / "mm_bad/mm_app/yaniko.module.yaml", "name: mm_app\ndependencies:\n  mm_lib:\n    path: ../mm_lib\n");
+        writeSwapLfFile(tmpDir / "mm_bad/mm_app/src/App.yk", mmAppBadSig);
+        runYaniBuild(tmpDir / "mm_bad/mm_app", false, tmpDir / "mm_out_bad");
 
         auto mmLib1 = readFileBytes((tmpDir / "mm_out_v1/mm_lib.ykb").string().c_str());
         auto mmApp1 = readFileBytes((tmpDir / "mm_out_v1/mm_app.ykb").string().c_str());
@@ -5496,13 +5499,13 @@ public fun runBatchProbe(x: Int): String {
     std::filesystem::remove_all(tmpDir, ec);
 }
 
-int32_t m65HostBonus(int32_t x) {
+int32_t devHostBonus(int32_t x) {
     return x + 10;
 }
 
-void runM65EmbeddedDevHotReloadHostMatrixTests() {
+void runEmbeddedDevHotReloadHostMatrixTests() {
     std::error_code ec;
-    std::filesystem::path tmpDir = std::filesystem::temp_directory_path(ec) / ("yk_m65_host_" + std::to_string(GetCurrentProcessId()) + "_" + std::to_string(GetTickCount64()));
+    std::filesystem::path tmpDir = std::filesystem::temp_directory_path(ec) / ("yk_dev_host_" + std::to_string(GetCurrentProcessId()) + "_" + std::to_string(GetTickCount64()));
     std::filesystem::remove_all(tmpDir, ec);
     std::filesystem::create_directories(tmpDir, ec);
 
@@ -5511,10 +5514,10 @@ namespace dev_lib
 
 import std.ffi.*
 
-@Native("m65.seed")
+@Native("dev.seed")
 public val hostSeed: Int
 
-@Native("m65.bonus")
+@Native("dev.bonus")
 public fun hostBonus(x: Int): Int
 
 public const val UNUSED_TAG: Int = 1
@@ -5624,11 +5627,11 @@ public fun inspectFromAot(other: AnyRef, matchSelf: Boolean): String {
 )";
 
     // 先构建 dev_aot.ykn 产物
-    writeM64LfFile(tmpDir / "build_aot/dev_lib/yaniko.module.yaml", "name: dev_lib\n");
-    writeM64LfFile(tmpDir / "build_aot/dev_lib/src/Lib.yk", devLibV1);
-    writeM64LfFile(tmpDir / "build_aot/dev_aot/yaniko.module.yaml", "name: dev_aot\ndependencies:\n  dev_lib:\n    path: ../dev_lib\n    api: true\n");
-    writeM64LfFile(tmpDir / "build_aot/dev_aot/src/Aot.yk", devAotSrc);
-    runM64YaniBuild(tmpDir / "build_aot/dev_aot", true, tmpDir / "aot_out");
+    writeSwapLfFile(tmpDir / "build_aot/dev_lib/yaniko.module.yaml", "name: dev_lib\n");
+    writeSwapLfFile(tmpDir / "build_aot/dev_lib/src/Lib.yk", devLibV1);
+    writeSwapLfFile(tmpDir / "build_aot/dev_aot/yaniko.module.yaml", "name: dev_aot\ndependencies:\n  dev_lib:\n    path: ../dev_lib\n    api: true\n");
+    writeSwapLfFile(tmpDir / "build_aot/dev_aot/src/Aot.yk", devAotSrc);
+    runYaniBuild(tmpDir / "build_aot/dev_aot", true, tmpDir / "aot_out");
     std::filesystem::path devAotYkn = tmpDir / "aot_out/dev_aot.ykn";
 
     auto replaceOnce = [](std::string s, const std::string& from, const std::string& to) {
@@ -5642,17 +5645,17 @@ public fun inspectFromAot(other: AnyRef, matchSelf: Boolean): String {
         std::filesystem::path wsDir = tmpDir / ("ws_" + std::to_string(gcStress));
         std::filesystem::path libYkFile = wsDir / "dev_lib/src/Lib.yk";
         std::filesystem::path appYkFile = wsDir / "dev_app/src/App.yk";
-        writeM64LfFile(wsDir / "dev_lib/yaniko.module.yaml", "name: dev_lib\n");
-        writeM64LfFile(libYkFile, devLibV1);
-        writeM64LfFile(wsDir / "dev_app/yaniko.module.yaml", "name: dev_app\ndependencies:\n  dev_lib:\n    path: ../dev_lib\n    api: true\n");
-        writeM64LfFile(appYkFile, devAppV1);
+        writeSwapLfFile(wsDir / "dev_lib/yaniko.module.yaml", "name: dev_lib\n");
+        writeSwapLfFile(libYkFile, devLibV1);
+        writeSwapLfFile(wsDir / "dev_app/yaniko.module.yaml", "name: dev_app\ndependencies:\n  dev_lib:\n    path: ../dev_lib\n    api: true\n");
+        writeSwapLfFile(appYkFile, devAppV1);
 
         YkSpace* sp = yk_space_create();
         yk_space_set_gc_stress(sp, gcStress);
         yk_space_set_external_enabled(sp, 1);
         CHECK(yk_space_register_std_natives(sp) == YK_OK);
-        CHECK(yk::provide_val(sp, "m65.seed", int32_t{25}) == YK_OK);
-        CHECK(yk::bind_native<&m65HostBonus>(sp, "m65.bonus") == YK_OK);
+        CHECK(yk::provide_val(sp, "dev.seed", int32_t{25}) == YK_OK);
+        CHECK(yk::bind_native<&devHostBonus>(sp, "dev.bonus") == YK_OK);
         CHECK(yk_space_load_module_file(sp, YK_STD_YKB_PATH, nullptr, 0u) == YK_OK);
 
         YkDevSessionOptions devOpts{};
@@ -5778,7 +5781,7 @@ public fun inspectFromAot(other: AnyRef, matchSelf: Boolean): String {
         devLibV2 = replaceOnce(devLibV2, "public fun equals(other: Button): Boolean = label == other.label && clicks == other.clicks", "public fun equals(other: Button): Boolean = label == other.label");
         devLibV2 = replaceOnce(devLibV2, "public fun cbCalc(a: Int, b: Int): Int = a + b + hostSeed", "public fun cbCalc(a: Int, b: Int): Int = a * 10 + b + hostSeed + libCounter");
 
-        writeM64LfFile(libYkFile, devLibV2);
+        writeSwapLfFile(libYkFile, devLibV2);
         CHECK(yk_dev_notify_file_changed(dev, libFileUtf8.c_str()) == YK_OK);
         CHECK(yk_dev_wait_and_poll(dev, 60000u, &ev) == YK_DEV_STATUS_APPLIED);
         CHECK(ev != nullptr && ev->updated_module_count == 1u && std::string(ev->updated_modules[0]) == "dev_lib");
@@ -5793,7 +5796,7 @@ public fun inspectFromAot(other: AnyRef, matchSelf: Boolean): String {
 
         // 2. 兼容修改共享泛型 filterMatch 函数体：重验 MyWidget 通过并签发 YkProvenBodyTransition，AOT 下游立即执行 v2_hit
         std::string devLibSharedV2 = replaceOnce(replaceOnce(devLibV2, "v1_hit:", "v2_hit:"), "v1_miss:", "v2_miss:");
-        writeM64LfFile(libYkFile, devLibSharedV2);
+        writeSwapLfFile(libYkFile, devLibSharedV2);
         CHECK(yk_dev_notify_file_changed(dev, libFileUtf8.c_str()) == YK_OK);
         CHECK(yk_dev_wait_and_poll(dev, 60000u, &ev) == YK_DEV_STATUS_APPLIED);
         CHECK(callAot(btnDiffClicks, true) == "v2:btn:[Play/7/dark]|v2:str:<Play>|eq=true|v2_hit:generic|lim=50");
@@ -5802,7 +5805,7 @@ public fun inspectFromAot(other: AnyRef, matchSelf: Boolean): String {
         // 3. 新增重载 widgetHelper(d: Drawable) 破坏 dev_aot 中 MyWidget 的 B7-8 共享许可：拒绝（RESTART_REQUIRED）且现态无损
         std::string devLibBreakShare =
             replaceOnce(devLibSharedV2, "public fun widgetHelper(x: AnyRef): String = \"generic\"", "public fun widgetHelper(x: AnyRef): String = \"generic\"\npublic fun widgetHelper(d: Drawable): String = d.draw()");
-        writeM64LfFile(libYkFile, devLibBreakShare);
+        writeSwapLfFile(libYkFile, devLibBreakShare);
         CHECK(yk_dev_notify_file_changed(dev, libFileUtf8.c_str()) == YK_OK);
         CHECK(yk_dev_wait_and_poll(dev, 60000u, &ev) == YK_DEV_STATUS_RESTART_REQUIRED);
         CHECK(callAot(btnDiffClicks, true) == "v2:btn:[Play/7/dark]|v2:str:<Play>|eq=true|v2_hit:generic|lim=50");
@@ -5815,7 +5818,7 @@ public fun inspectFromAot(other: AnyRef, matchSelf: Boolean): String {
         devLibBatchApp = replaceOnce(devLibBatchApp, "public inline fun fmtBadge(s: String): String = \"[v1:\" + s + \"]\"", "public inline fun fmtBadge(s: String): String = \"<v2:\" + s + \">\"");
         devLibBatchApp = replaceOnce(devLibBatchApp, "public fun calcWithDefault(x: Int, step: Int = 10): Int = x + step", "public fun calcWithDefault(x: Int, step: Int = 30): Int = x + step");
         devLibBatchApp = replaceOnce(devLibBatchApp, "public fun <T> specIdentity(v: T): T = v", "public fun <T> specIdentity(v: T): T {\n    val keep = v\n    return keep\n}");
-        writeM64LfFile(libYkFile, devLibBatchApp);
+        writeSwapLfFile(libYkFile, devLibBatchApp);
         CHECK(yk_dev_notify_file_changed(dev, libFileUtf8.c_str()) == YK_OK);
         {
             YkDevStatus batchSt = yk_dev_wait_and_poll(dev, 60000u, &ev);
@@ -5830,29 +5833,29 @@ public fun inspectFromAot(other: AnyRef, matchSelf: Boolean): String {
 
         // 5. 修改被 AOT 下游内嵌的 AOT_LIMIT、类字段布局、接口签名以及语法错误：均安全报告 RESTART_REQUIRED / COMPILE_ERROR 且之后合法编辑可恢复
         std::string badAotLimit = replaceOnce(devLibBatchApp, "public const val AOT_LIMIT: Int = 50", "public const val AOT_LIMIT: Int = 500");
-        writeM64LfFile(libYkFile, badAotLimit);
+        writeSwapLfFile(libYkFile, badAotLimit);
         CHECK(yk_dev_notify_file_changed(dev, libFileUtf8.c_str()) == YK_OK);
         CHECK(yk_dev_wait_and_poll(dev, 60000u, &ev) == YK_DEV_STATUS_RESTART_REQUIRED);
 
         std::string badClassLayout =
             replaceOnce(devLibBatchApp, "public class Button(public val label: String, public var clicks: Int) : Drawable {", "public class Button(public val label: String, public var clicks: Int, public var extra: Int = 0) : Drawable {");
-        writeM64LfFile(libYkFile, badClassLayout);
+        writeSwapLfFile(libYkFile, badClassLayout);
         CHECK(yk_dev_notify_file_changed(dev, libFileUtf8.c_str()) == YK_OK);
         CHECK(yk_dev_wait_and_poll(dev, 60000u, &ev) == YK_DEV_STATUS_RESTART_REQUIRED);
 
         std::string badIfaceSlot = replaceOnce(devLibBatchApp, "public interface Drawable {\n    public fun draw(): String\n}", "public interface Drawable {\n    public fun draw(): String\n    public fun extraSlot(): Int = 0\n}");
-        writeM64LfFile(libYkFile, badIfaceSlot);
+        writeSwapLfFile(libYkFile, badIfaceSlot);
         CHECK(yk_dev_notify_file_changed(dev, libFileUtf8.c_str()) == YK_OK);
         CHECK(yk_dev_wait_and_poll(dev, 60000u, &ev) == YK_DEV_STATUS_RESTART_REQUIRED);
 
-        writeM64LfFile(libYkFile, "namespace dev_lib\npublic fun broken(: Int {\n");
+        writeSwapLfFile(libYkFile, "namespace dev_lib\npublic fun broken(: Int {\n");
         CHECK(yk_dev_notify_file_changed(dev, libFileUtf8.c_str()) == YK_OK);
         CHECK(yk_dev_wait_and_poll(dev, 60000u, &ev) == YK_DEV_STATUS_COMPILE_ERROR);
         CHECK(ev != nullptr && ev->diagnostic_count >= 1u);
         CHECK(callApp() == "<v2:298>|v2:btn:[Play/7/dark]|runs=4");
 
         std::string devLibV3Recover = replaceOnce(devLibBatchApp, "v2:btn:[", "v3:recovered:[");
-        writeM64LfFile(libYkFile, devLibV3Recover);
+        writeSwapLfFile(libYkFile, devLibV3Recover);
         CHECK(yk_dev_notify_file_changed(dev, libFileUtf8.c_str()) == YK_OK);
         CHECK(yk_dev_wait_and_poll(dev, 60000u, &ev) == YK_DEV_STATUS_APPLIED);
         CHECK(callApp() == "<v2:298>|v3:recovered:[Play/7/dark]|runs=5");
@@ -5870,22 +5873,22 @@ public fun inspectFromAot(other: AnyRef, matchSelf: Boolean): String {
     std::filesystem::remove_all(tmpDir, ec);
 }
 
-struct M66Vec2i {
+struct ArchiveVec2i {
     int32_t x;
     int32_t y;
 };
 
-using M66HostVec2Contract = yk::Struct<"host_pkg.Vec2i", M66Vec2i, yk::Member<"x", &M66Vec2i::x>, yk::Member<"y", &M66Vec2i::y>>;
+using ArchiveHostVec2Contract = yk::Struct<"host_pkg.Vec2i", ArchiveVec2i, yk::Member<"x", &ArchiveVec2i::x>, yk::Member<"y", &ArchiveVec2i::y>>;
 
-using M66HostWalletContract = yk::Class<"host_pkg.Wallet", yk::Constructor<std::string, int32_t>, yk::Constructor<std::string>, yk::Property<"owner", std::string, false>, yk::Property<"coins", int32_t, true>,
-                                        yk::Method<"credit", int32_t(int32_t)>, yk::Method<"summary", std::string()>>;
+using ArchiveHostWalletContract = yk::Class<"host_pkg.Wallet", yk::Constructor<std::string, int32_t>, yk::Constructor<std::string>, yk::Property<"owner", std::string, false>, yk::Property<"coins", int32_t, true>,
+                                            yk::Method<"credit", int32_t(int32_t)>, yk::Method<"summary", std::string()>>;
 
-int32_t m66HostBonusSeed(M66Vec2i v) {
+int32_t archiveHostBonusSeed(ArchiveVec2i v) {
     return v.x * 10 + v.y;
 }
 
-void runM66PrecompiledYklibMixedModeAndBindHostTests() {
-    std::filesystem::path tmpDir = std::filesystem::temp_directory_path() / ("yk_host_m66_" + std::to_string(GetCurrentProcessId()));
+void runPrecompiledYklibMixedModeAndBindHostTests() {
+    std::filesystem::path tmpDir = std::filesystem::temp_directory_path() / ("yk_host_archive_" + std::to_string(GetCurrentProcessId()));
     std::error_code ec;
     std::filesystem::remove_all(tmpDir, ec);
     std::filesystem::create_directories(tmpDir, ec);
@@ -5939,7 +5942,7 @@ public fun <T> pickMatching(items: List<AnyRef?>): ArrayList<T> {
 
     writeUtf8File(pkgSrcDir / "yaniko.module.yaml", "name: host_pkg\nversion: 1.0.0\n");
     writeUtf8File(pkgSrcDir / "src/HostPkg.yk", hostPkgSrc);
-    runYaniBuildCommand("\"" + std::string(YK_YANI_EXE_PATH) + "\" pack \"" + pkgSrcDir.string() + "\" --out \"" + pkgYklibPath.string() + "\"");
+    runCommandExpectZero("\"" + std::string(YK_YANI_EXE_PATH) + "\" pack \"" + pkgSrcDir.string() + "\" --out \"" + pkgYklibPath.string() + "\"");
     CHECK(std::filesystem::exists(pkgYklibPath));
 
     // 物理彻底移除上游 host_pkg 源码目录！
@@ -5973,8 +5976,8 @@ public fun inspectFromConsumer(injected: Wallet, vx: Int, vy: Int): String {
 
     std::filesystem::path outBcDir = tmpDir / "out_bc";
     std::filesystem::path outAotDir = tmpDir / "out_aot";
-    runYaniBuildCommand("\"" + std::string(YK_YANI_EXE_PATH) + "\" build --bytecode \"" + consumerDir.string() + "\" --out \"" + outBcDir.string() + "\"");
-    runYaniBuildCommand("\"" + std::string(YK_YANI_EXE_PATH) + "\" build --aot \"" + consumerDir.string() + "\" --out \"" + outAotDir.string() + "\"");
+    runCommandExpectZero("\"" + std::string(YK_YANI_EXE_PATH) + "\" build --bytecode \"" + consumerDir.string() + "\" --out \"" + outBcDir.string() + "\"");
+    runCommandExpectZero("\"" + std::string(YK_YANI_EXE_PATH) + "\" build --aot \"" + consumerDir.string() + "\" --out \"" + outAotDir.string() + "\"");
 
     auto pkgYklibBytes = readFileBytes(pkgYklibPath.string().c_str());
     auto consumerYkbBytes = readFileBytes((outBcDir / "host_consumer.ykb").string().c_str());
@@ -5996,12 +5999,12 @@ public fun inspectFromConsumer(injected: Wallet, vx: Int, vy: Int): String {
     CHECK(extAot != nullptr && extAotLen > 0u);
 
     // 四象限混跑与同模矩阵（AOT .yklib + VM app.ykb、VM .yklib + AOT app.ykn、纯 AOT、纯 VM），常规 + GC 压力双轮运行
-    struct M66MixCase {
+    struct ArchiveMixCase {
         bool pkgAot;
         bool pkgFromFile;
         bool consumerAot;
     };
-    const M66MixCase mixCases[] = {
+    const ArchiveMixCase mixCases[] = {
         {true, false, false}, // 内存 AOT .yklib + VM .ykb 混跑
         {false, true, true}, // 文件 VM .yklib + AOT .ykn 混跑
         {true, true, true}, // 文件 AOT .yklib + AOT .ykn
@@ -6015,9 +6018,9 @@ public fun inspectFromConsumer(injected: Wallet, vx: Int, vy: Int): String {
             CHECK(space.load_module_file(mc.pkgAot ? YK_STD_YKN_PATH : YK_STD_YKB_PATH) == YK_OK);
 
             // 使用 C++20 bind.hpp 绑定无源码 host_pkg.yklib 中的 public struct Vec2i、public class Wallet 与 @Native fun
-            CHECK(space.bind_type<M66HostVec2Contract>() == YK_OK);
-            CHECK(space.bind_type<M66HostWalletContract>() == YK_OK);
-            CHECK(space.bind<&m66HostBonusSeed>("hpkg.bonus_seed") == YK_OK);
+            CHECK(space.bind_type<ArchiveHostVec2Contract>() == YK_OK);
+            CHECK(space.bind_type<ArchiveHostWalletContract>() == YK_OK);
+            CHECK(space.bind<&archiveHostBonusSeed>("hpkg.bonus_seed") == YK_OK);
 
             char loadedPkgName[64] = {0};
             if (mc.pkgFromFile) {
@@ -6034,7 +6037,7 @@ public fun inspectFromConsumer(injected: Wallet, vx: Int, vy: Int): String {
             }
 
             // 宿主经 bind.hpp 直接构造 host_pkg.Wallet、读写属性、调用方法，再传入下游模块执行跨模 TypeWitness 泛型与 inline 调用
-            auto wallet = space.make<M66HostWalletContract>(std::string("Linus"));
+            auto wallet = space.make<ArchiveHostWalletContract>(std::string("Linus"));
             CHECK(wallet.get_prop<"owner">() == "Linus");
             CHECK(wallet.get_prop<"coins">() == 50);
             CHECK(wallet.set_prop<"coins">(100) == YK_OK);
@@ -6057,34 +6060,34 @@ public fun inspectFromConsumer(injected: Wallet, vx: Int, vy: Int): String {
     std::filesystem::remove_all(tmpDir, ec);
 }
 
-int32_t g_b1ForbiddenHits = 0;
-int32_t g_b1TraceBodyHits = 0;
-int32_t g_b1TestEntryHits = 0;
-YkClosure* g_b1SpoofedNativeRetClosure = nullptr;
+int32_t g_overloadForbiddenHits = 0;
+int32_t g_overloadTraceBodyHits = 0;
+int32_t g_overloadTestEntryHits = 0;
+YkClosure* g_overloadSpoofedNativeRetClosure = nullptr;
 
-int32_t b1TrackForbidden() {
-    ++g_b1ForbiddenHits;
-    return g_b1ForbiddenHits;
+int32_t overloadTrackForbidden() {
+    ++g_overloadForbiddenHits;
+    return g_overloadForbiddenHits;
 }
 
-int32_t b1TrackTraceBody() {
-    ++g_b1TraceBodyHits;
+int32_t overloadTrackTraceBody() {
+    ++g_overloadTraceBodyHits;
     return 1;
 }
 
-void b1TrackTestHit(int32_t delta) {
-    g_b1TestEntryHits += delta;
+void overloadTrackTestHit(int32_t delta) {
+    g_overloadTestEntryHits += delta;
 }
 
-void b1RawNativeReturnSpoofedClosure(YkSpace* space, void* args, void* ret) {
+void overloadRawNativeReturnSpoofedClosure(YkSpace* space, void* args, void* ret) {
     (void)space;
     (void)args;
     if (ret != nullptr) {
-        std::memcpy(ret, &g_b1SpoofedNativeRetClosure, sizeof(YkClosure*));
+        std::memcpy(ret, &g_overloadSpoofedNativeRetClosure, sizeof(YkClosure*));
     }
 }
 
-int b1MiniTestDiscoverPass(const YkPluginApi* api, YkPluginContext c, void* data) noexcept {
+int overloadMiniTestDiscoverPass(const YkPluginApi* api, YkPluginContext c, void* data) noexcept {
     (void)data;
     size_t total = api->count(c, 0);
     for (size_t i = 0; i < total; ++i) {
@@ -6104,27 +6107,16 @@ int b1MiniTestDiscoverPass(const YkPluginApi* api, YkPluginContext c, void* data
     return 1;
 }
 
-void runBatch1YaniCmdExpectZero(const std::string& args) {
+void runYaniExpectZero(const std::string& args) {
     std::string cmd = "\"" + std::string(YK_YANI_EXE_PATH) + "\" " + args;
-    STARTUPINFOA si{};
-    si.cb = sizeof(si);
-    PROCESS_INFORMATION pi{};
-    std::string mutableCmd = cmd;
-    BOOL ok = CreateProcessA(nullptr, mutableCmd.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi);
-    CHECK(ok != 0);
-    WaitForSingleObject(pi.hProcess, INFINITE);
-    DWORD exitCode = 1;
-    GetExitCodeProcess(pi.hProcess, &exitCode);
-    CloseHandle(pi.hThread);
-    CloseHandle(pi.hProcess);
-    CHECK(exitCode == 0);
+    runCommandExpectZero(cmd);
 }
 
-struct B1BoxTag : yk::Class<"r03_mod.Box", yk::Constructor<int32_t>, yk::Property<"v", int32_t, false>> {};
+struct OverloadBoxTag : yk::Class<"r03_mod.Box", yk::Constructor<int32_t>, yk::Property<"v", int32_t, false>> {};
 
-void runBatch1R01AndR03RegressionTests() {
+void runOverloadAndBindingTests() {
     std::error_code ec;
-    std::filesystem::path tmpDir = std::filesystem::temp_directory_path(ec) / ("yk_batch1_r01_r03_" + std::to_string(GetCurrentProcessId()) + "_" + std::to_string(GetTickCount64()));
+    std::filesystem::path tmpDir = std::filesystem::temp_directory_path(ec) / ("yk_overload_" + std::to_string(GetCurrentProcessId()) + "_" + std::to_string(GetTickCount64()));
     std::filesystem::remove_all(tmpDir, ec);
     std::filesystem::create_directories(tmpDir, ec);
 
@@ -6143,10 +6135,10 @@ public fun context(): Int = 7
 public fun enter(v: Int) {}
 public fun leave(v: Int) {}
 
-@Native("b1.forbidden_hit")
+@Native("overload.forbidden_hit")
 fun trackForbidden(): Int
 
-@Native("b1.trace_body")
+@Native("overload.trace_body")
 fun trackTraceBody(): Int
 
 public fun select(v: Int): Int = 1
@@ -6180,13 +6172,13 @@ public fun subPick(v: Float): Int = 20
 
         std::filesystem::path r01ModDir = tmpDir / "r01_mod";
         std::filesystem::path r01OutDir = tmpDir / "r01_out";
-        writeM64LfFile(r01ModDir / "yaniko.module.yaml", "name: r01_mod\n");
-        writeM64LfFile(r01ModDir / "src/Root.yk", r01RootSrc);
-        writeM64LfFile(r01ModDir / "src/Sub.yk", r01SubSrc);
+        writeSwapLfFile(r01ModDir / "yaniko.module.yaml", "name: r01_mod\n");
+        writeSwapLfFile(r01ModDir / "src/Root.yk", r01RootSrc);
+        writeSwapLfFile(r01ModDir / "src/Sub.yk", r01SubSrc);
 
         std::string pluginArg = "\"--plugin=" + ctxPluginDll.string() + "\"";
-        runBatch1YaniCmdExpectZero("build --bytecode " + pluginArg + " \"" + r01ModDir.string() + "\" --out \"" + r01OutDir.string() + "\"");
-        runBatch1YaniCmdExpectZero("build --aot " + pluginArg + " \"" + r01ModDir.string() + "\" --out \"" + r01OutDir.string() + "\"");
+        runYaniExpectZero("build --bytecode " + pluginArg + " \"" + r01ModDir.string() + "\" --out \"" + r01OutDir.string() + "\"");
+        runYaniExpectZero("build --aot " + pluginArg + " \"" + r01ModDir.string() + "\" --out \"" + r01OutDir.string() + "\"");
 
         std::filesystem::path r01YkbPath = r01OutDir / "r01_mod.ykb";
         std::filesystem::path r01YknPath = r01OutDir / "r01_mod.ykn";
@@ -6196,8 +6188,8 @@ public fun subPick(v: Float): Int = 20
         const LoadMode allModes[3] = {LoadMode::VmBytes, LoadMode::AotFile, LoadMode::AotBytes};
         for (LoadMode mode : allModes) {
             yk::Space space;
-            CHECK(space.bind<&b1TrackForbidden>("b1.forbidden_hit") == YK_OK);
-            CHECK(space.bind<&b1TrackTraceBody>("b1.trace_body") == YK_OK);
+            CHECK(space.bind<&overloadTrackForbidden>("overload.forbidden_hit") == YK_OK);
+            CHECK(space.bind<&overloadTrackTraceBody>("overload.trace_body") == YK_OK);
             CHECK(space.load_module_file(mode == LoadMode::VmBytes ? YK_STD_YKB_PATH : YK_STD_YKN_PATH) == YK_OK);
             if (mode == LoadMode::VmBytes) {
                 CHECK(space.load_module(r01YkbBytes) == YK_OK);
@@ -6237,8 +6229,8 @@ public fun subPick(v: Float): Int = 20
             }
 
             // 拒绝 private / internal / @PublishedApi internal / 返回类型错配 / 参数重载错配 / 隐藏 $context（断言函数体零执行）
-            g_b1ForbiddenHits = 0;
-            g_b1TraceBodyHits = 0;
+            g_overloadForbiddenHits = 0;
+            g_overloadTraceBodyHits = 0;
             yk::FuncHandle<int32_t(int32_t)> badI32Handle;
             yk::FuncHandle<float(int32_t)> badRetHandle;
             float badFloatOut = 0.0f;
@@ -6254,16 +6246,16 @@ public fun subPick(v: Float): Int = 20
             CHECK(space.try_resolve<float(int32_t)>("r01_mod", "retMismatchProbe", badRetHandle) == YK_ERR_INVALID_ARG);
             CHECK(space.try_call<int32_t>("r01_mod", "select", &tmpOut, 42.0) == YK_ERR_INVALID_ARG);
             CHECK(space.try_call<int32_t>("r01_mod", "nonExistentExport", &tmpOut) == YK_ERR_NOT_FOUND);
-            CHECK(g_b1ForbiddenHits == 0);
+            CHECK(g_overloadForbiddenHits == 0);
 
             // 编译器插件前置隐藏 $context：既拒绝按逻辑签名裸调，也无法通过显式多传一个 Int 伪造 $context
             CHECK(space.try_call<int32_t>("r01_mod", "tracedWithCtx", &tmpOut, int32_t{5}) == YK_ERR_DENIED);
             CHECK(space.last_error().find("hidden context") != std::string_view::npos);
             CHECK(space.try_resolve<int32_t(int32_t)>("r01_mod", "tracedWithCtx", badI32Handle) == YK_ERR_DENIED);
             CHECK(space.try_call<int32_t>("r01_mod", "tracedWithCtx", &tmpOut, int32_t{7}, int32_t{5}) == YK_ERR_INVALID_ARG);
-            CHECK(g_b1TraceBodyHits == 0);
+            CHECK(g_overloadTraceBodyHits == 0);
             CHECK(space.call<int32_t>("r01_mod", "callTracedInsideScript", int32_t{5}) == 6);
-            CHECK(g_b1TraceBodyHits == 1);
+            CHECK(g_overloadTraceBodyHits == 1);
 
             // 专用 main 入口：默认 internal fun main(): Int = 77 可经 yk_space_call_main 执行，但拒绝经 yk_space_call / yk_space_resolve_func 调用
             int32_t mainExit = 0;
@@ -6277,7 +6269,7 @@ public fun subPick(v: Float): Int = 20
         {
             const std::string unitModSrc = R"(namespace r01_unit_mod
 
-@Native("b1.test_hit")
+@Native("overload.test_hit")
 fun trackTestHit(delta: Int)
 
 internal fun internalUnitCase() {
@@ -6292,7 +6284,7 @@ private fun normalPrivateFn() {
     trackTestHit(999)
 }
 )";
-            YkPluginPass pass{YK_PLUGIN_ABI_VERSION, "test", "discover", &b1MiniTestDiscoverPass, nullptr};
+            YkPluginPass pass{YK_PLUGIN_ABI_VERSION, "test", "discover", &overloadMiniTestDiscoverPass, nullptr};
             YkSourceFile uf{"UnitMod.yk", unitModSrc.data(), unitModSrc.size()};
             YkCompileModuleOptions uopts{};
             uopts.module_name = "r01_unit_mod";
@@ -6312,27 +6304,27 @@ private fun normalPrivateFn() {
             yk_compile_result_destroy(ures);
 
             yk::Space space;
-            CHECK(space.bind<&b1TrackTestHit>("b1.test_hit") == YK_OK);
+            CHECK(space.bind<&overloadTrackTestHit>("overload.test_hit") == YK_OK);
             CHECK(space.load_module_file(YK_STD_YKB_PATH) == YK_OK);
             CHECK(space.load_module(ubc) == YK_OK);
 
-            g_b1TestEntryHits = 0;
+            g_overloadTestEntryHits = 0;
             CHECK(space.call_test_entry("r01_unit_mod", "ykTestEntry0") == YK_OK);
-            CHECK(g_b1TestEntryHits == 10);
+            CHECK(g_overloadTestEntryHits == 10);
             CHECK(space.try_call<void>("r01_unit_mod", "ykTestEntry0", nullptr) == YK_ERR_NOT_FOUND);
             CHECK(space.try_call<void>("r01_unit_mod", "internalUnitCase", nullptr) == YK_ERR_DENIED);
             CHECK(space.call_test_entry("r01_unit_mod", "normalPublicFn") == YK_ERR_NOT_FOUND);
             CHECK(space.call_test_entry("r01_unit_mod", "normalPrivateFn") == YK_ERR_NOT_FOUND);
             CHECK(space.call_test_entry("r01_unit_mod", "internalUnitCase") == YK_ERR_NOT_FOUND);
-            CHECK(g_b1TestEntryHits == 10);
+            CHECK(g_overloadTestEntryHits == 10);
         }
 
         // CLI 端到端验证 `yani test`（VM 与 --aot）通过 yk_space_call_test_entry 运行默认 internal 与 public @Test 用例
         {
             std::filesystem::path cliTestWs = tmpDir / "cli_test_ws";
-            writeM64LfFile(cliTestWs / "test/yaniko.module.yaml", "name: test\n");
-            writeM64LfFile(cliTestWs / "test/src/Test.yk", "namespace test\npublic annotation class Test\n");
-            writeM64LfFile(cliTestWs / "app_tests/yaniko.module.yaml", "name: app_tests\ndependencies:\n  test:\n    path: ../test\n");
+            writeSwapLfFile(cliTestWs / "test/yaniko.module.yaml", "name: test\n");
+            writeSwapLfFile(cliTestWs / "test/src/Test.yk", "namespace test\npublic annotation class Test\n");
+            writeSwapLfFile(cliTestWs / "app_tests/yaniko.module.yaml", "name: app_tests\ndependencies:\n  test:\n    path: ../test\n");
             const std::string cliTestCasesSrc = "namespace app_tests\n"
                                                 "import test.Test\n"
                                                 "var ranCount: Int = 0\n"
@@ -6344,9 +6336,9 @@ private fun normalPrivateFn() {
                                                 "public fun casePublic() {\n"
                                                 "    if (ranCount < 1) { panic(\"order\") }\n"
                                                 "}\n";
-            writeM64LfFile(cliTestWs / "app_tests/src/Cases.yk", cliTestCasesSrc);
-            runBatch1YaniCmdExpectZero("test \"" + (cliTestWs / "app_tests").string() + "\"");
-            runBatch1YaniCmdExpectZero("test --aot \"" + (cliTestWs / "app_tests").string() + "\"");
+            writeSwapLfFile(cliTestWs / "app_tests/src/Cases.yk", cliTestCasesSrc);
+            runYaniExpectZero("test \"" + (cliTestWs / "app_tests").string() + "\"");
+            runYaniExpectZero("test --aot \"" + (cliTestWs / "app_tests").string() + "\"");
         }
     }
 
@@ -6471,7 +6463,7 @@ private fun normalPrivateFn() {
 @Native("audit.cb")
 public val CB: (Int) -> Int
 
-@Native("b1.spoof_ret")
+@Native("overload.spoof_ret")
 fun nativeSpoofRet(): (Int) -> Int
 
 public class Box(public val v: Int)
@@ -6509,10 +6501,10 @@ public fun triggerSpoofedNativeReturn(): Int = nativeSpoofRet()(5)
 
         std::filesystem::path r03ModDir = tmpDir / "r03_mod";
         std::filesystem::path r03OutDir = tmpDir / "r03_out";
-        writeM64LfFile(r03ModDir / "yaniko.module.yaml", "name: r03_mod\n");
-        writeM64LfFile(r03ModDir / "src/Main.yk", r03Src);
-        runM64YaniBuild(r03ModDir, false, r03OutDir);
-        runM64YaniBuild(r03ModDir, true, r03OutDir);
+        writeSwapLfFile(r03ModDir / "yaniko.module.yaml", "name: r03_mod\n");
+        writeSwapLfFile(r03ModDir / "src/Main.yk", r03Src);
+        runYaniBuild(r03ModDir, false, r03OutDir);
+        runYaniBuild(r03ModDir, true, r03OutDir);
 
         std::filesystem::path r03YkbPath = r03OutDir / "r03_mod.ykb";
         std::filesystem::path r03YknPath = r03OutDir / "r03_mod.ykn";
@@ -6535,8 +6527,8 @@ public fun triggerSpoofedNativeReturn(): Int = nativeSpoofRet()(5)
             // 3b. 同签名 Int -> Int 注入成功，全面核验泛型特化闭包、嵌套函数类型、可空闭包、struct/enum/InlineArray/class 边界与原生返回核验
             yk::Space space;
             CHECK(space.load_module_file(mode == LoadMode::VmBytes ? YK_STD_YKB_PATH : YK_STD_YKN_PATH) == YK_OK);
-            CHECK(space.bind_type<B1BoxTag>() == YK_OK);
-            CHECK(space.bind_raw("b1.spoof_ret", &b1RawNativeReturnSpoofedClosure, {}, "Fn(Int)->Int") == YK_OK);
+            CHECK(space.bind_type<OverloadBoxTag>() == YK_OK);
+            CHECK(space.bind_raw("overload.spoof_ret", &overloadRawNativeReturnSpoofedClosure, {}, "Fn(Int)->Int") == YK_OK);
 
             auto goodClo = space.closure<int32_t(int32_t)>([](int32_t x) { return x + 5; });
             auto floatClo = space.closure<float(float)>([](float x) { return x * 3.0f; });
@@ -6578,7 +6570,7 @@ public fun triggerSpoofedNativeReturn(): Int = nativeSpoofRet()(5)
             CHECK(hostCloCall(space, idFloat, {"Float"}, "Float", &fArg, &fOut) == YK_OK && fOut == 4.5f);
             CHECK(hostCloCall(space, idFloat, {"Int"}, "Int", &iArg, &iOut) == YK_ERR_INVALID_ARG);
 
-            auto boxObj = space.make<B1BoxTag>(int32_t{88});
+            auto boxObj = space.make<OverloadBoxTag>(int32_t{88});
             void* rawBoxIn = boxObj.raw();
             void* rawBoxOut = nullptr;
             CHECK(hostCloCall(space, idBox, {"r03_mod.Box"}, "r03_mod.Box", &rawBoxIn, &rawBoxOut) == YK_OK && rawBoxOut == rawBoxIn);
@@ -6726,16 +6718,16 @@ public fun triggerSpoofedNativeReturn(): Int = nativeSpoofRet()(5)
 
             // @Native fun 返回边界：裸 C 回调向 ret 写入错签名闭包或跨空间闭包时确定性触发 YK_ERR_PANIC
             {
-                g_b1SpoofedNativeRetClosure = floatClo.get().closure;
+                g_overloadSpoofedNativeRetClosure = floatClo.get().closure;
                 int32_t badRetOut = 0;
                 CHECK(space.try_call<int32_t>("r03_mod", "triggerSpoofedNativeReturn", &badRetOut) == YK_ERR_PANIC);
                 CHECK(space.last_error().find("closure signature mismatch") != std::string_view::npos);
 
                 yk::Space foreignSpace;
                 auto foreignGoodClo = foreignSpace.closure<int32_t(int32_t)>([](int32_t x) { return x; });
-                g_b1SpoofedNativeRetClosure = foreignGoodClo.get().closure;
+                g_overloadSpoofedNativeRetClosure = foreignGoodClo.get().closure;
                 CHECK(space.try_call<int32_t>("r03_mod", "triggerSpoofedNativeReturn", &badRetOut) == YK_ERR_PANIC);
-                g_b1SpoofedNativeRetClosure = nullptr;
+                g_overloadSpoofedNativeRetClosure = nullptr;
             }
 
             yk_root_remove(space, predBox);
@@ -6945,7 +6937,7 @@ int main(int argc, char** argv) {
             std::string yknFile = argv[3];
             YkSpace* sp = yk_space_create();
             yk_space_set_external_enabled(sp, 1);
-            bindM63HostNatives(sp);
+            bindCallbackHostNatives(sp);
             CHECK(yk_space_load_module_file(sp, subMode == "vm" ? YK_STD_YKB_PATH : YK_STD_YKN_PATH, nullptr, 0u) == YK_OK);
             if (subMode == "aot-file") {
                 CHECK(yk_space_load_module_file(sp, yknFile.c_str(), nullptr, 0u) == YK_OK);
@@ -6953,12 +6945,12 @@ int main(int argc, char** argv) {
                 auto bytes = readFileBytes(yknFile.c_str());
                 CHECK(yk_space_load_module(sp, bytes.data(), bytes.size(), nullptr, 0u) == YK_OK);
             } else {
-                auto bc = compileInlineSourceToBytecode("m63_cb_mod", kM63HostCallbackSrc);
+                auto bc = compileInlineSourceToBytecode("callback_cb_mod", kCallbackHostCallbackSrc);
                 CHECK(yk_space_load_module(sp, bc.data(), bc.size(), nullptr, 0u) == YK_OK);
             }
             uint8_t doPanic = 0u;
             intptr_t cbAddr = 0;
-            CHECK(hostCall(sp, "m63_cb_mod", "makeBoundaryCallback", {"Boolean"}, "NInt", &doPanic, &cbAddr) == YK_OK);
+            CHECK(hostCall(sp, "callback_cb_mod", "makeBoundaryCallback", {"Boolean"}, "NInt", &doPanic, &cbAddr) == YK_OK);
             CHECK(cbAddr != 0);
             std::thread foreign([cbAddr]() {
                 auto rawFn = reinterpret_cast<int32_t (*)(int32_t)>(cbAddr);
@@ -6972,14 +6964,14 @@ int main(int argc, char** argv) {
             std::string yknFile = argv[2];
             YkSpace* sp = yk_space_create();
             yk_space_set_external_enabled(sp, 1);
-            bindM63HostNatives(sp);
+            bindCallbackHostNatives(sp);
             CHECK(yk_space_load_module_file(sp, YK_STD_YKN_PATH, nullptr, 0u) == YK_OK);
             CHECK(yk_space_load_module_file(sp, yknFile.c_str(), nullptr, 0u) == YK_OK);
             uint8_t doPanic = 0u;
             intptr_t cbAddr = 0;
-            CHECK(hostCall(sp, "m63_cb_mod", "makeBoundaryCallback", {"Boolean"}, "NInt", &doPanic, &cbAddr) == YK_OK);
+            CHECK(hostCall(sp, "callback_cb_mod", "makeBoundaryCallback", {"Boolean"}, "NInt", &doPanic, &cbAddr) == YK_OK);
             CHECK(cbAddr != 0);
-            CHECK(hostCall0(sp, "m63_cb_mod", "closeBoundaryCallback", "Unit", nullptr) == YK_OK);
+            CHECK(hostCall0(sp, "callback_cb_mod", "closeBoundaryCallback", "Unit", nullptr) == YK_OK);
             auto rawFn = reinterpret_cast<int32_t (*)(int32_t)>(cbAddr);
             (void)rawFn(7);
             yk_space_destroy(sp);
@@ -6990,7 +6982,7 @@ int main(int argc, char** argv) {
             std::string yknFile = argv[3];
             YkSpace* sp = yk_space_create();
             yk_space_set_external_enabled(sp, 1);
-            bindM63HostNatives(sp);
+            bindCallbackHostNatives(sp);
             CHECK(yk_space_load_module_file(sp, subMode == "vm" ? YK_STD_YKB_PATH : YK_STD_YKN_PATH, nullptr, 0u) == YK_OK);
             if (subMode == "aot-file") {
                 CHECK(yk_space_load_module_file(sp, yknFile.c_str(), nullptr, 0u) == YK_OK);
@@ -6998,13 +6990,13 @@ int main(int argc, char** argv) {
                 auto bytes = readFileBytes(yknFile.c_str());
                 CHECK(yk_space_load_module(sp, bytes.data(), bytes.size(), nullptr, 0u) == YK_OK);
             } else {
-                auto bc = compileInlineSourceToBytecode("m63_cb_mod", kM63HostCallbackSrc);
+                auto bc = compileInlineSourceToBytecode("callback_cb_mod", kCallbackHostCallbackSrc);
                 CHECK(yk_space_load_module(sp, bc.data(), bc.size(), nullptr, 0u) == YK_OK);
             }
 
             // 同一宿主空间内，yk_closure_call 建立恢复锚点，panic 必须继续返回 YK_ERR_PANIC
             YkClosure* clo = nullptr;
-            CHECK(hostCall0(sp, "m63_cb_mod", "getPanickingClosure", "Fn(Int)->Int", &clo) == YK_OK);
+            CHECK(hostCall0(sp, "callback_cb_mod", "getPanickingClosure", "Fn(Int)->Int", &clo) == YK_OK);
             CHECK(clo != nullptr);
             yk_root_add(sp, clo);
             int32_t cloArg = 42;
@@ -7014,79 +7006,18 @@ int main(int argc, char** argv) {
             yk_root_remove(sp, clo);
 
             // 随后安装 panic_hook 并经裸 C 函数指针触发原生回调未捕获 panic：必须打印源码栈、触发 panic_hook 并终止进程
-            yk_space_set_panic_hook(sp, &m63ChildPanicHook, nullptr);
+            yk_space_set_panic_hook(sp, &callbackChildPanicHook, nullptr);
             uint8_t doPanic = 1u;
             intptr_t cbAddr = 0;
-            CHECK(hostCall(sp, "m63_cb_mod", "makeBoundaryCallback", {"Boolean"}, "NInt", &doPanic, &cbAddr) == YK_OK);
+            CHECK(hostCall(sp, "callback_cb_mod", "makeBoundaryCallback", {"Boolean"}, "NInt", &doPanic, &cbAddr) == YK_OK);
             CHECK(cbAddr != 0);
             auto rawFn = reinterpret_cast<int32_t (*)(int32_t)>(cbAddr);
             (void)rawFn(99);
             yk_space_destroy(sp);
             return 0;
         }
-        if (mode == "--child-b2-acg" && argc >= 3) {
-            return runBatch2AcgChild(argv[2]);
-        }
-        if (mode == "--only-batch2") {
-            return runBatch2R02AndR07RegressionTests(argv[0]) == 0 ? 0 : 1;
-        }
-        if (mode == "--only-batch3") {
-            return runBatch3R04R05R11RegressionTests() == 0 ? 0 : 1;
-        }
-        if (mode == "--only-batch4") {
-            return runBatch4R06RegressionTests() == 0 ? 0 : 1;
-        }
-        if (mode == "--only-batch5") {
-            return runBatch5R08R09R13RegressionTests() == 0 ? 0 : 1;
-        }
-        if (mode == "--only-batch7") {
-            std::string group = (argc >= 3) ? argv[2] : std::string("all");
-            int failures = 0;
-            if (group == "all" || group == "gate") {
-                failures += runBatch7GateTests();
-            }
-            if (group == "all" || group == "contract") {
-                failures += runBatch7ContractTests();
-            }
-            if (group == "all" || group == "txn") {
-                failures += runBatch7TxnTests();
-            }
-            if (group == "all" || group == "instance") {
-                failures += runBatch7InstanceTests();
-            }
-            if (group == "all" || group == "dev") {
-                failures += runBatch7DevTests();
-            }
-            return failures == 0 ? 0 : 1;
-        }
-        if (mode == "--only-batch7r") {
-            std::string group = (argc >= 3) ? argv[2] : std::string("all");
-            int failures = 0;
-            if (group == "all" || group == "eligibility") {
-                failures += runBatch7rEligibilityTests();
-            }
-            if (group == "all" || group == "ctor") {
-                failures += runBatch7rCtorTests();
-            }
-            if (group == "all" || group == "rep") {
-                failures += runBatch7rRepTests();
-            }
-            if (group == "all" || group == "view") {
-                failures += runBatch7rViewTests();
-            }
-            if (group == "all" || group == "sig") {
-                failures += runBatch7rSigTests();
-            }
-            if (group == "all" || group == "artifact") {
-                failures += runBatch7rArtifactTests();
-            }
-            if (group == "all" || group == "dev") {
-                failures += runBatch7rDevTests();
-            }
-            return failures == 0 ? 0 : 1;
-        }
-        if (mode == "--only-hotswap-b") {
-            return runHotSwapBMatrixTests() == 0 ? 0 : 1;
+        if (mode == "--child-load-acg" && argc >= 3) {
+            return runLoadAcgChild(argv[2]);
         }
         if (mode == "--child-acg-win32-cb" && argc >= 3) {
             std::string yknFile = argv[2];
@@ -7099,20 +7030,20 @@ int main(int argc, char** argv) {
             }
             YkSpace* sp = yk_space_create();
             yk_space_set_external_enabled(sp, 1);
-            bindM63HostNatives(sp);
+            bindCallbackHostNatives(sp);
             if (yk_space_load_module_file(sp, YK_STD_YKN_PATH, nullptr, 0u) != YK_OK) {
                 std::cerr << "ACG std.ykn load failed: " << yk_space_last_error(sp) << "\n";
                 yk_space_destroy(sp);
                 return 3;
             }
             if (yk_space_load_module_file(sp, yknFile.c_str(), nullptr, 0u) != YK_OK) {
-                std::cerr << "ACG m63_cb_mod.ykn load failed: " << yk_space_last_error(sp) << "\n";
+                std::cerr << "ACG callback_cb_mod.ykn load failed: " << yk_space_last_error(sp) << "\n";
                 yk_space_destroy(sp);
                 return 4;
             }
             int32_t salt = 999;
             int32_t winRes = 0;
-            if (hostCall(sp, "m63_cb_mod", "runRealWin32CallbackSuite", {"Int"}, "Int", &salt, &winRes) != YK_OK || winRes != 1508) {
+            if (hostCall(sp, "callback_cb_mod", "runRealWin32CallbackSuite", {"Int"}, "Int", &salt, &winRes) != YK_OK || winRes != 1508) {
                 std::cerr << "ACG real Win32 callback suite failed: winRes=" << winRes << " err=" << yk_space_last_error(sp) << "\n";
                 yk_space_destroy(sp);
                 return 5;
@@ -7120,6 +7051,47 @@ int main(int argc, char** argv) {
             yk_space_destroy(sp);
             return 0;
         }
+    }
+
+    // 全量和按组运行共用注册表，主段包括末尾的子进程断言
+    struct Group {
+        const char* name;
+        int (*run)(const char*);
+    };
+    const Group groups[] = {
+        {"load-instances", runLoadInstancesTests},
+        {"hotswap-routing", [](const char*) { return runHotswapRoutingTests(); }},
+        {"dev-candidates", [](const char*) { return runDevCandidatesTests(); }},
+        {"thread-binding", [](const char*) { return runThreadBindingTests(); }},
+        {"space-access", [](const char*) { return runSpaceAccessTests(); }},
+        {"binding-contracts", [](const char*) { return runBindingContractsTests(); }},
+        {"transactions", [](const char*) { return runTransactionsTests(); }},
+        {"retirement", [](const char*) { return runRetirementTests(); }},
+        {"dev-saves", [](const char*) { return runDevSavesTests(); }},
+        {"execution-eligibility", [](const char*) { return runExecutionEligibilityTests(); }},
+        {"construction", [](const char*) { return runConstructionTests(); }},
+        {"representation", [](const char*) { return runRepresentationTests(); }},
+        {"candidate-view", [](const char*) { return runCandidateViewTests(); }},
+        {"signatures", [](const char*) { return runSignaturesTests(); }},
+        {"artifacts", [](const char*) { return runArtifactsTests(); }},
+        {"dev-recovery", [](const char*) { return runDevRecoveryTests(); }},
+        {"hotswap-b", [](const char*) { return runHotSwapBMatrixTests(); }},
+    };
+    if (argc == 2 && std::string(argv[1]) == "--list") {
+        std::cout << "main\n";
+        for (const auto& group : groups)
+            std::cout << group.name << "\n";
+        return 0;
+    }
+    if (argc > 1 && !((argc == 2 && std::string(argv[1]) == "--only-main") || (argc == 3 && std::string(argv[1]) == "--only" && std::string(argv[2]) == "main"))) {
+        if (argc == 3 && std::string(argv[1]) == "--only") {
+            for (const auto& group : groups) {
+                if (std::string(argv[2]) == group.name)
+                    return group.run(argv[0]) == 0 ? 0 : 1;
+            }
+        }
+        std::cerr << "Unknown host test selection. Use --list, --only-main or --only <group>.\n";
+        return 2;
     }
 
     auto hostYkn = readFileBytes(YK_HOST_MOD_YKN_PATH);
@@ -7131,41 +7103,27 @@ int main(int argc, char** argv) {
     for (LoadMode mode : allModes) {
         runSpaceTests(mode, hostYkn, bc);
         runGcHostTests(mode, hostYkn, bc);
-        runOopPhase2HostTests(mode, hostYkn, bc);
-        runPhase3HostTests(mode, hostYkn, bc);
+        runOopHostTests(mode, hostYkn, bc);
+        runNullableHostTests(mode, hostYkn, bc);
     }
-    runPhase4HostTests(hostYkn, initPanicYkn, bc, peerBc);
+    runClosureHostTests(hostYkn, initPanicYkn, bc, peerBc);
     runImageLoaderAndSecurityTests(hostYkn, bc, peerBc);
     runExternalPermissionAndAlignHostTests();
-    runM4ex3FfiHostTests();
-    runM62aHostContractValidationTests();
-    runM62bHostConstructNativeValAndRollbackTests();
-    runM62cNativeHandleArrayRootCopyClosureTests();
-    runM62dCpp20SdkAndDualHostTests();
-    runM63NativeCallbackLifecycleAndBoundaryTests(argv[0]);
-    runM64SafePointHotSwapAndLiveObjectMigrationTests();
-    runM65EmbeddedDevHotReloadHostMatrixTests();
-    runM66PrecompiledYklibMixedModeAndBindHostTests();
-    runBatch1R01AndR03RegressionTests();
-    // 主段单跑保留未分组的宿主测试及末尾子进程断言，供 ASan 内存受限时分组复验
-    if (argc < 2 || std::string(argv[1]) != "--only-main") {
-        CHECK(runBatch2R02AndR07RegressionTests(argv[0]) == 0);
-        CHECK(runBatch3R04R05R11RegressionTests() == 0);
-        CHECK(runBatch4R06RegressionTests() == 0);
-        CHECK(runBatch5R08R09R13RegressionTests() == 0);
-        CHECK(runBatch7GateTests() == 0);
-        CHECK(runBatch7ContractTests() == 0);
-        CHECK(runBatch7TxnTests() == 0);
-        CHECK(runBatch7InstanceTests() == 0);
-        CHECK(runBatch7DevTests() == 0);
-        CHECK(runBatch7rEligibilityTests() == 0);
-        CHECK(runBatch7rCtorTests() == 0);
-        CHECK(runBatch7rRepTests() == 0);
-        CHECK(runBatch7rViewTests() == 0);
-        CHECK(runBatch7rSigTests() == 0);
-        CHECK(runBatch7rArtifactTests() == 0);
-        CHECK(runBatch7rDevTests() == 0);
-        CHECK(runHotSwapBMatrixTests() == 0);
+    runFfiHostTests();
+    runHostContractValidationTests();
+    runHostConstructNativeValAndRollbackTests();
+    runNativeHandleArrayRootCopyClosureTests();
+    runCpp20SdkAndDualHostTests();
+    runNativeCallbackLifecycleAndBoundaryTests(argv[0]);
+    runSafePointHotSwapAndLiveObjectMigrationTests();
+    runEmbeddedDevHotReloadHostMatrixTests();
+    runPrecompiledYklibMixedModeAndBindHostTests();
+    runOverloadAndBindingTests();
+    if (argc == 1) {
+        for (const auto& group : groups) {
+            std::cout << "Running host group: " << group.name << std::endl;
+            CHECK(group.run(argv[0]) == 0);
+        }
     }
 
     // 子进程异常退出与 ACG 策略断言
@@ -7199,6 +7157,6 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    std::cout << "All M3 host tests passed (AOT file + AOT bytes + VM + ACG + @External + @Align)!\n";
+    std::cout << "Host main passed (AOT file + AOT bytes + VM + ACG + @External + @Align)!\n";
     return 0;
 }

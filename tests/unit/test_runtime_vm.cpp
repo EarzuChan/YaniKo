@@ -568,7 +568,7 @@ int32_t vmNativeCallClosure(YkSpace* space, yk::Fn<int32_t(int32_t)> cb, int32_t
 
 } // namespace
 
-YK_TEST(runtime_phase4_yk_closure_call_inside_native_unwind) {
+YK_TEST(runtime_yk_closure_call_inside_native_unwind) {
     const std::string src = R"(
 @Native("vm_host.call_cb")
 fun callCb(cb: (Int) -> Int, x: Int): Int
@@ -750,7 +750,7 @@ std::string bindConstRefs(YkSpace* /*space*/, const std::string_view& sv, const 
 
 } // namespace
 
-YK_TEST(runtime_m2_duplicate_module_init_panic_args_align_and_bind) {
+YK_TEST(runtime_duplicate_module_init_panic_args_align_and_bind) {
     yk_vm_install();
 
     // 1. 同空间同名 .ykb 拒绝覆盖（不触发 UAF）+ args==NULL 参数检查
@@ -994,14 +994,14 @@ fun mk(): Int {
 }
 
 namespace {
-int32_t g_m4ex2FinCount = 0;
-void m4ex2TestFinalizer(void* ptr) {
+int32_t g_arrayFinCount = 0;
+void arrayTestFinalizer(void* ptr) {
     (void)ptr;
-    g_m4ex2FinCount++;
+    g_arrayFinCount++;
 }
 } // namespace
 
-YK_TEST(m4ex2_phase1_raw_array_clear_and_gc_reclaim) {
+YK_TEST(raw_array_clear_and_gc_reclaim) {
     yk_vm_install();
 
     // 1. rawArrayClear 越界与负参数 panic 测试（VM + core 共用校验）
@@ -1046,7 +1046,7 @@ public fun goodZero(): Int {
 
     // 2. 验证 ArrayList.removeAt/clear、HashSet.remove/clear、HashMap.remove/clear 通过 rawArrayClear 立即释放槽位引用供 GC 回收
     {
-        g_m4ex2FinCount = 0;
+        g_arrayFinCount = 0;
         // 用 NativeWrapper 包装对象 + collections 测试 GC 回收
         auto bc = compileTestYkb("col_gc", R"(
 @Native("test.allocTracked")
@@ -1081,7 +1081,7 @@ public fun exercise(): Int {
         yk_space_set_gc_stress(sp, 1);
         auto makeTracked = [](YkSpace* space, void* args, void* ret) {
             (void)args;
-            void* obj = yk_native_wrapper_new(space, nullptr, m4ex2TestFinalizer);
+            void* obj = yk_native_wrapper_new(space, nullptr, arrayTestFinalizer);
             memcpy(ret, &obj, sizeof(obj));
         };
         YK_ASSERT_EQ(yk::bind_raw_native(sp, "test.allocTracked", makeTracked, {"Int"}, "AnyRef"), YK_OK);
@@ -1091,7 +1091,7 @@ public fun exercise(): Int {
         YK_ASSERT_EQ(rtCall0(sp, "col_gc", "exercise", "Int", &res), YK_OK);
         YK_ASSERT_EQ(res, 0);
         yk_gc_collect(sp);
-        YK_ASSERT_EQ(g_m4ex2FinCount, 8);
+        YK_ASSERT_EQ(g_arrayFinCount, 8);
         yk_space_destroy(sp);
     }
 
@@ -1141,7 +1141,7 @@ public fun badRead(): Int {
     }
 }
 
-YK_TEST(m4ex2_phase2_array_runtime_bounds_and_gc) {
+YK_TEST(array_runtime_bounds_and_gc) {
     yk_vm_install();
 
     // 1. Array 负长度、越界读写、fill / copyInto 越界 panic 校验
@@ -1215,7 +1215,7 @@ public fun gcChurn(): Int {
     }
 }
 
-YK_TEST(m4ex2_phase3_runtime_bounds_utf8_and_gc) {
+YK_TEST(slice_runtime_bounds_utf8_and_gc) {
     const std::string src = R"(
 public fun badSliceRange(): Int = arrayOf(1, 2, 3).asSlice(2, 2).size
 public fun badSliceGet(): Int = arrayOf(1, 2, 3).asSlice(1, 2)[2]
@@ -1314,7 +1314,7 @@ public fun gcChurnPhase3(): Int {
     }
 }
 
-YK_TEST(m4ex3_std_ffi_runtime_security_and_gc) {
+YK_TEST(std_ffi_runtime_security_and_gc) {
     const std::string src = R"(
 import std.ffi.*
 
@@ -1426,7 +1426,7 @@ public fun okMemScopeRoundTrip(): Int {
     }
 }
 )";
-    std::vector<uint8_t> bc = compileTestYkb("m4ex3_rt", src);
+    std::vector<uint8_t> bc = compileTestYkb("ffi_rt", src);
 
     // 1. external_enabled == 0 时，所有 std.ffi 原语入口均必须 panic
     {
@@ -1442,7 +1442,7 @@ public fun okMemScopeRoundTrip(): Int {
         };
         for (const char* fn : disabledFns) {
             int32_t out = 0;
-            YK_ASSERT_EQ(rtCall0(sp, "m4ex3_rt", fn, "Int", &out), YK_ERR_PANIC);
+            YK_ASSERT_EQ(rtCall0(sp, "ffi_rt", fn, "Int", &out), YK_ERR_PANIC);
             YK_ASSERT_CONTAINS(yk_space_last_error(sp), "external interop is disabled in this space");
         }
         yk_space_destroy(sp);
@@ -1464,23 +1464,23 @@ public fun okMemScopeRoundTrip(): Int {
                     int32_t op;
                 } args = {mode, op};
                 int32_t out = 0;
-                YK_ASSERT_EQ(rtCall(sp, "m4ex3_rt", "callClosedOp", {"Int", "Int"}, "Int", &args, &out), YK_ERR_PANIC);
+                YK_ASSERT_EQ(rtCall(sp, "ffi_rt", "callClosedOp", {"Int", "Int"}, "Int", &args, &out), YK_ERR_PANIC);
                 YK_ASSERT_CONTAINS(yk_space_last_error(sp), "MemScope has already been closed");
             }
         }
 
         for (const char* badFn : {"badNegCStrN", "badNullCStrN", "badNegWStrN", "badNullWStrN"}) {
             YkString* dummyStr = nullptr;
-            YK_ASSERT_EQ(rtCall0(sp, "m4ex3_rt", badFn, "String", &dummyStr), YK_ERR_PANIC);
+            YK_ASSERT_EQ(rtCall0(sp, "ffi_rt", badFn, "String", &dummyStr), YK_ERR_PANIC);
         }
         for (const char* badFn : {"badNegBytes", "badNullReadBytes", "badNullWriteBytes"}) {
             int32_t dummyInt = 0;
-            YK_ASSERT_EQ(rtCall0(sp, "m4ex3_rt", badFn, "Int", &dummyInt), YK_ERR_PANIC);
+            YK_ASSERT_EQ(rtCall0(sp, "ffi_rt", badFn, "Int", &dummyInt), YK_ERR_PANIC);
         }
 
         // 先预热一次正常调用，再记录 GC 基线并压测 memScope 内 panic 回卷回收
         int32_t okOut = 0;
-        YK_ASSERT_EQ(rtCall0(sp, "m4ex3_rt", "okMemScopeRoundTrip", "Int", &okOut), YK_OK);
+        YK_ASSERT_EQ(rtCall0(sp, "ffi_rt", "okMemScopeRoundTrip", "Int", &okOut), YK_OK);
         YK_ASSERT_EQ(okOut, 88);
 
         yk_gc_collect(sp);
@@ -1489,12 +1489,12 @@ public fun okMemScopeRoundTrip(): Int {
 
         for (int i = 0; i < 25; ++i) {
             int32_t out = 0;
-            YK_ASSERT_EQ(rtCall0(sp, "m4ex3_rt", "panicInsideMemScope", "Int", &out), YK_ERR_PANIC);
+            YK_ASSERT_EQ(rtCall0(sp, "ffi_rt", "panicInsideMemScope", "Int", &out), YK_ERR_PANIC);
             YK_ASSERT_CONTAINS(yk_space_last_error(sp), "memscope-boom");
         }
 
         okOut = 0;
-        YK_ASSERT_EQ(rtCall0(sp, "m4ex3_rt", "okMemScopeRoundTrip", "Int", &okOut), YK_OK);
+        YK_ASSERT_EQ(rtCall0(sp, "ffi_rt", "okMemScopeRoundTrip", "Int", &okOut), YK_OK);
         YK_ASSERT_EQ(okOut, 88);
 
         yk_gc_collect(sp);

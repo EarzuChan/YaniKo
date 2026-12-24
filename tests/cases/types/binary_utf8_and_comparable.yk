@@ -1,4 +1,4 @@
-// M4ex2 Phase 3: Array<UByte> UTF-8 & endian binary I/O, Float/Double rawBits, Comparable & sort
+// Array<UByte> UTF-8 & endian binary I/O, Float/Double rawBits, Comparable & sort
 
 class BoxNum(val v: Int) : Comparable<BoxNum> {
     public override operator fun compareTo(other: BoxNum): Int = this.v.compareTo(other.v)

@@ -1,6 +1,0 @@
-#ifndef YK_TESTS_HOST_BATCH3_HOTSWAP_TESTS_H
-#define YK_TESTS_HOST_BATCH3_HOTSWAP_TESTS_H
-
-int runBatch3R04R05R11RegressionTests();
-
-#endif

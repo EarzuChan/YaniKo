@@ -256,7 +256,7 @@ static int verify_pure_c11_host_ops(YkSpace* space) {
         return 0;
     }
 
-    /* M6.2c 纯 C11 验证（仅链接 ykrt_core，external_enabled == 0）：NativeHandle 唯一释放权与标签核验 */
+    /* 纯 C11 验证（仅链接 ykrt_core，external_enabled == 0）：NativeHandle 唯一释放权与标签核验 */
     if (yk_space_get_external_enabled(space) != 0) {
         return 0;
     }
@@ -294,7 +294,7 @@ static int verify_pure_c11_host_ops(YkSpace* space) {
         return 0;
     }
 
-    /* M6.2c 纯 C11 验证：纯值 Array<UByte> 与 Array<PureVec> 零拷贝读写 + 非纯值类型拒绝 */
+    /* 纯 C11 验证：纯值 Array<UByte> 与 Array<PureVec> 零拷贝读写 + 非纯值类型拒绝 */
     const uint8_t raw_bytes[4] = {10u, 20u, 30u, 40u};
     YkArray* byte_arr = yk_byte_array_new(space, raw_bytes, 4);
     if (byte_arr == NULL || yk_array_len(byte_arr) != 4) {
@@ -390,7 +390,7 @@ static int verify_pure_c11_host_ops(YkSpace* space) {
         return 0;
     }
 
-    /* M6.2c 纯 C11 验证：yk_closure_from_host 有状态调用 + 双向引用环零显式根全回收 */
+    /* 纯 C11 验证：yk_closure_from_host 有状态调用 + 双向引用环零显式根全回收 */
     int host_cleanups = 0;
     PureHostClosureState* st1 = (PureHostClosureState*)calloc(1u, sizeof(PureHostClosureState));
     st1->acc = 0;
@@ -469,7 +469,7 @@ static int verify_pure_c11_host_ops(YkSpace* space) {
         return 0;
     }
 
-    /* M6.2c 纯 C11 验证：线程固定自省与解绑 */
+    /* 纯 C11 验证：线程固定自省与解绑 */
     if (yk_space_get_pinned_thread_id(space) != 0u || yk_space_pin_current_thread(space) != YK_OK || yk_space_get_pinned_thread_id(space) != (uint32_t)GetCurrentThreadId() || yk_space_unpin_thread(space) != YK_OK ||
         yk_space_get_pinned_thread_id(space) != 0u) {
         return 0;
@@ -603,7 +603,7 @@ static int verify_two_spaces_isolation(int use_memory_bytes, const char* ykn_pat
         return 0;
     }
 
-    /* M6.2c 纯 C11 跨空间纯值拷贝与类引用拒绝验证 */
+    /* 纯 C11 跨空间纯值拷贝与类引用拒绝验证 */
     {
         PureVec v_src = {42, 99};
         PureVec v_dst = {0, 0};

@@ -549,8 +549,13 @@ target("yk_tests")
     add_files(
         "tests/main.cpp",
         "tests/unit/test_frontend.cpp",
-        "tests/unit/test_m5.cpp",
-        "tests/unit/test_m6.cpp",
+        "tests/unit/test_plugins.cpp",
+        "tests/unit/test_generics.cpp",
+        "tests/unit/test_native_contracts.cpp",
+        "tests/unit/test_bytecode.cpp",
+        "tests/unit/test_dev_service.cpp",
+        "tests/unit/test_archives.cpp",
+        "tests/unit/test_logical_types.cpp",
         "tests/unit/test_lowering.cpp",
         "tests/unit/test_runtime_vm.cpp",
         "tests/unit/test_aot.cpp",
@@ -563,8 +568,8 @@ target("yk_tests")
     for _, name in ipairs({"context", "guard", "invalid"}) do
         add_files("tests/plugins/" .. name .. ".c", {defines = {"yk_plugin_pass=yk_memory_" .. name}})
     end
-    -- 测试专用副本使用独立符号，避免给发布库增加故障开关。
-    add_files("ykrt/vm/vm.c", "ykrt/vm/vm_hotswap.c", "ykc/compiler_api.cpp", "tests/unit/test_m5pre.cpp", {defines = {
+    -- 测试专用副本使用独立符号，避免给发布库增加故障开关
+    add_files("ykrt/vm/vm.c", "ykrt/vm/vm_hotswap.c", "ykc/compiler_api.cpp", "tests/unit/test_compiler_faults.cpp", "tests/unit/test_hir.cpp", {defines = {
         "YK_FAULT_TEST", "yk_vm_install=yk_test_vm_install", "compileWithStdToLirDump=testCompileWithStdToLirDump", "yk_compile_with_plugins=yk_test_compile_with_plugins", "yk_compile_linked=yk_test_compile_linked",
         "yk_compile=yk_test_compile", "yk_compile_module=yk_test_compile_module", "yk_compile_succeeded=yk_test_compile_succeeded",
         "yk_compile_diag_at=yk_test_compile_diag_at", "yk_compile_diag_count=yk_test_compile_diag_count", "yk_compile_output_bytes=yk_test_compile_output_bytes",
@@ -656,10 +661,10 @@ if not yk_is_cross() then
         end)
     target_end()
 
-    local host_test_files = {"tests/host/host_tests.cpp", "tests/host/c11_host_suite.c", "tests/host/batch2_instance_tests.cpp", "tests/host/batch3_hotswap_tests.cpp", "tests/host/batch4_dev_tests.cpp", "tests/host/batch5_thread_bind_tests.cpp",
-                             "tests/host/batch7_gate_tests.cpp", "tests/host/batch7_contract_tests.cpp", "tests/host/batch7_txn_tests.cpp", "tests/host/batch7_instance_tests.cpp", "tests/host/batch7_dev_tests.cpp",
-                             "tests/host/batch7r_eligibility_tests.cpp", "tests/host/batch7r_ctor_tests.cpp", "tests/host/batch7r_rep_tests.cpp", "tests/host/batch7r_view_tests.cpp", "tests/host/batch7r_sig_tests.cpp",
-                             "tests/host/batch7r_artifact_tests.cpp", "tests/host/batch7r_dev_tests.cpp", "tests/host/hotswap_b_tests.cpp"}
+    local host_test_files = {"tests/host/host_tests.cpp", "tests/host/c11_host_suite.c", "tests/host/load_instances_tests.cpp", "tests/host/hotswap_routing_tests.cpp", "tests/host/dev_candidates_tests.cpp", "tests/host/thread_binding_tests.cpp",
+                             "tests/host/space_access_tests.cpp", "tests/host/binding_contracts_tests.cpp", "tests/host/transactions_tests.cpp", "tests/host/retirement_tests.cpp", "tests/host/dev_saves_tests.cpp",
+                             "tests/host/execution_eligibility_tests.cpp", "tests/host/construction_tests.cpp", "tests/host/representation_tests.cpp", "tests/host/candidate_view_tests.cpp", "tests/host/signatures_tests.cpp",
+                             "tests/host/artifacts_tests.cpp", "tests/host/dev_recovery_tests.cpp", "tests/host/hotswap_b_tests.cpp"}
     local function host_tests_on_load(target)
         local arch_tag = is_arch("arm64") and "arm64" or "x64"
         local plat = get_config("plat") or "windows"
@@ -723,39 +728,10 @@ if not yk_is_cross() then
 end
 
 
--- S06 回滚记录生命周期的确定性复现：运行时核心与 VM 以 AddressSanitizer 编译（不在默认构建中，手动 xmake build host_asan_txn）
-target("host_asan_txn")
-    set_kind("binary")
-    set_default(false)
-    add_rules("yk.common")
-    set_targetdir(yk_bin_dir())
-    add_deps("ykc")
-    add_deps("yk_std_modules", { inherit = false })
-    set_policy("build.sanitizer.address", true)
-    add_files("ykrt/core/*.c|image_support.c", "ykrt/vm/*.c", "tests/host/asan_txn_main.cpp")
-    add_includedirs("include", "ykrt", "tests/host")
-    add_syslinks("user32", "bcrypt", "psapi", "shell32")
-    -- 与未插桩的 ykc.lib 混链：关闭 MSVC STL 容器注解，避免 /failifmismatch
-    add_defines("_DISABLE_STRING_ANNOTATION=1", "_DISABLE_VECTOR_ANNOTATION=1", "_DISABLE_OPTIONAL_ANNOTATION=1", "_DISABLE_STL_ANNOTATION=1")
-    -- 只检查堆与栈：混链时字符串字面量的 COMDAT 合并会让全局变量红区误报
-    add_cxflags("-mllvm -asan-globals=0", { force = true })
-    on_load(function(target)
-        local arch_tag = is_arch("arm64") and "arm64" or "x64"
-        local plat = get_config("plat") or "windows"
-        local mode = get_config("mode") or "debug"
-        local bin_dir = path.join(os.projectdir(), "build", plat, arch_tag, mode, "bin")
-        local function norm(p) return (path.translate(p):gsub("\\", "/")) end
-        target:add("defines",
-            'YK_STD_YKB_PATH="' .. norm(path.join(bin_dir, "std.ykb")) .. '"',
-            'YK_STD_YKN_PATH="' .. norm(path.join(bin_dir, "std_" .. arch_tag .. ".ykn")) .. '"',
-            'YK_YANI_EXE_PATH="' .. norm(path.join(bin_dir, "yani.exe")) .. '"'
-        )
-    end)
-target_end()
-
 -- 自定义任务：clang-format 检查（原 cmake/CheckFormat.cmake）
 task("format-check")
     set_menu {
+        options = {},
         usage = "xmake format-check",
         description = "Check C/C++ code formatting with clang-format",
     }
@@ -814,6 +790,7 @@ task_end()
 -- 自定义任务：一键运行常规模式与 YK_GC_STRESS=1 压力模式全套测试
 task("test-all")
     set_menu {
+        options = {},
         usage = "xmake test-all",
         description = "Run yk_tests, pure_aot_test, and host_tests in normal and YK_GC_STRESS=1 modes, then host_tests under AddressSanitizer",
     }
@@ -837,10 +814,10 @@ task("test-all")
             "--aot",
         }
 
-        local plugin_args = {"-NoProfile", "-ExecutionPolicy", "Bypass", "-File", path.join(os.projectdir(), "tests", "m5.ps1"), "-Bin", path.directory(yani:targetfile())}
+        local plugin_args = {"-NoProfile", "-ExecutionPolicy", "Bypass", "-File", path.join(os.projectdir(), "tests", "plugins.ps1"), "-Bin", path.directory(yani:targetfile())}
         local suites = {
-            { name = "M5 plugins", exe = "powershell.exe", args = plugin_args, stress = false },
-            { name = "M5 plugins (YK_GC_STRESS=1)", exe = "powershell.exe", args = plugin_args, stress = true },
+            { name = "plugins", exe = "powershell.exe", args = plugin_args, stress = false },
+            { name = "plugins (YK_GC_STRESS=1)", exe = "powershell.exe", args = plugin_args, stress = true },
             { name = "yk_tests", exe = yk_tests:targetfile(), args = yk_args, stress = false },
             { name = "yk_tests (YK_GC_STRESS=1)", exe = yk_tests:targetfile(), args = yk_args, stress = true },
             { name = "pure_aot_test", exe = pure_aot:targetfile(), args = {}, stress = false },
@@ -851,7 +828,7 @@ task("test-all")
 
         for _, s in ipairs(suites) do
             cprint("${color.cyan}==> Running %s ...", s.name)
-            local envs = s.stress and { YK_GC_STRESS = "1" } or nil
+            local envs = { YK_GC_STRESS = s.stress and "1" or "0" }
             os.execv(s.exe, s.args, { envs = envs })
             cprint("${color.success}==> Passed %s", s.name)
         end
@@ -859,7 +836,7 @@ task("test-all")
         -- 完整 host_tests 在 AddressSanitizer 下常驻执行（非默认构建目标，按需构建）
         local host_asan = project.target("host_tests_asan")
         cprint("${color.cyan}==> Building host_tests (AddressSanitizer) ...")
-        os.execv("xmake", {"build", "host_tests_asan"})
+        os.execv("xmake", {"build", "-P", os.projectdir(), "host_tests_asan"})
         cprint("${color.cyan}==> Running host_tests (AddressSanitizer) ...")
         os.execv(host_asan:targetfile(), {})
         cprint("${color.success}==> Passed host_tests (AddressSanitizer)")

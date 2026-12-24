@@ -1,0 +1,211 @@
+namespace c11_dual_mod
+
+public struct CVec2(public var x: Float, public var y: Float)
+
+public struct CRect(public var min_pt: CVec2, public var max_pt: CVec2, public var layer: Int?)
+
+public struct CGuardedCounter(public var count: Int, private var edits: Int = 0) {
+    init {
+        if (count < 0) {
+            panic("negative counter")
+        }
+    }
+    public val editCount: Int
+        get() = edits
+    public mutating fun add(delta: Int): Int {
+        count += delta
+        edits += 1
+        return count
+    }
+}
+
+public enum CBlendMode {
+    Opaque,
+    Alpha,
+    Additive
+}
+
+public enum CCommand {
+    Nop,
+    DrawRect(w: Int, h: Long)
+}
+
+public class CWindow(public val title: String, public var size: CVec2) {
+    public var revision: Int = 1
+        private set
+    public var onTick: ((Int) -> Int)? = null
+    public var scaledWidth: Int
+        get() = (size.x * 10.0f).toInt()
+        set(v) {
+            size = CVec2(v.toFloat() / 10.0f, size.y)
+            revision += 1
+        }
+    init {
+        revision += 1
+    }
+    public fun area(): Float = size.x * size.y
+    public fun resize(next: CVec2, note: String): String {
+        size = next
+        revision += 1
+        return title + ":" + note + ":" + revision.toString()
+    }
+}
+
+@Native("c11.on_init")
+fun nativeOnInit(): Int
+
+@Native("c11.expand_rect")
+fun nativeExpandRect(r: CRect, pad: Float, blend: CBlendMode): CRect
+
+@Native("c11.eval_cmd")
+fun nativeEvalCmd(cmd: CCommand): Long
+
+@Native("c11.res_open")
+fun nativeResOpen(code: Int): NativeHandle
+
+@Native("c11.res_read")
+fun nativeResRead(h: NativeHandle): Int
+
+@Native("c11.res_close")
+fun nativeResClose(h: NativeHandle): Boolean
+
+@Native("c11.forbidden_hit")
+fun nativeForbiddenHit(): Int
+
+@Native("c11.bad_ret_clo")
+fun nativeBadRetClo(): (Int) -> Int
+
+@Native("c11.init_cb")
+public val INIT_CB: (Int) -> Int
+
+@Native("c11.default_vec")
+public val DEFAULT_VEC: CVec2
+
+@Native("c11.app_name")
+public val APP_NAME: String
+
+@Native("c11.main_win")
+public val MAIN_WIN: CWindow
+
+val initMarker: Int = nativeOnInit()
+val bootSummary: String = APP_NAME + "|" + MAIN_WIN.title + "|" + ((MAIN_WIN.area() + DEFAULT_VEC.x + DEFAULT_VEC.y).toInt()).toString()
+
+public class CResource : AutoCloseable {
+    private val _h: NativeHandle
+    internal constructor(h: NativeHandle) {
+        _h = h
+    }
+    public fun read(): Int = nativeResRead(_h)
+    public override fun close() {
+        nativeResClose(_h)
+    }
+}
+
+public struct CCompositeHolder(public val label: String, public val win: CWindow)
+
+public enum CCompositeEvent {
+    Idle,
+    Focused(tag: String, win: CWindow)
+}
+
+public struct CCopyBundle(public val name: String, public val bytes: Array<UByte>, public val extent: CVec2)
+
+public fun getBootSummary(): String = bootSummary
+public fun getMainWindow(): CWindow = MAIN_WIN
+public fun isMainWindow(w: CWindow): Boolean = (w === MAIN_WIN)
+
+public fun testRectAndEnumRoundtrip(pad: Float): Long {
+    val r0 = CRect(CVec2(1.0f, 2.0f), CVec2(5.0f, 6.0f), 10)
+    val r1 = nativeExpandRect(r0, pad, CBlendMode.Alpha)
+    val w = (r1.max_pt.x - r1.min_pt.x).toInt()
+    val h = ((r1.max_pt.y - r1.min_pt.y).toInt() + (r1.layer ?: 0)).toLong()
+    return nativeEvalCmd(CCommand.DrawRect(w, h)) + nativeEvalCmd(CCommand.Nop)
+}
+
+public fun useResourceOnce(code: Int): Int {
+    val r = CResource(nativeResOpen(code))
+    val v = r.use { it.read() * 10 }
+    val after = r.read()
+    r.close()
+    return v + (if (after == -1) 3 else 0)
+}
+
+public fun leakUnclosedResource(code: Int): Int {
+    val r = CResource(nativeResOpen(code))
+    return r.read()
+}
+
+public fun processBytes(arr: Array<UByte>): Int {
+    val xs: List<UByte> = arr
+    var acc = xs.size * 100
+    for (b in xs) {
+        acc += b.toInt()
+    }
+    if (arr.size > 0) {
+        arr[0] = (arr[0].toInt() + 9).toUByte()
+    }
+    return acc
+}
+
+public fun processVecArray(arr: Array<CVec2>): Float {
+    var sum = 0.0f
+    for (v in arr) {
+        sum += v.x + v.y
+    }
+    if (arr.size > 1) {
+        arr[1] = CVec2(arr[1].x + 5.0f, arr[1].y + 7.0f)
+    }
+    return sum
+}
+
+public fun makeCompositeHolder(label: String, w: Float, h: Float): CCompositeHolder {
+    return CCompositeHolder(label, CWindow(label + "_w", CVec2(w, h)))
+}
+
+public fun readCompositeHolder(h: CCompositeHolder): String {
+    return h.label + ":" + h.win.title + ":" + (h.win.area().toInt()).toString()
+}
+
+public fun makeCompositeEvent(tag: String, w: Float, h: Float): CCompositeEvent {
+    return CCompositeEvent.Focused(tag, CWindow(tag + "_ev", CVec2(w, h)))
+}
+
+public fun readCompositeEvent(ev: CCompositeEvent): String {
+    return when (ev) {
+        is CCompositeEvent.Idle -> "idle"
+        is CCompositeEvent.Focused -> ev.tag + ":" + ev.win.title + ":" + (ev.win.area().toInt()).toString()
+    }
+}
+
+public fun makeCopyBundle(name: String, b0: Int, b1: Int, vx: Float, vy: Float): CCopyBundle {
+    val arr = Array<UByte>(2) { i -> if (i == 0) b0.toUByte() else b1.toUByte() }
+    return CCopyBundle(name, arr, CVec2(vx, vy))
+}
+
+public fun inspectCopyBundle(b: CCopyBundle): String {
+    val sum = b.bytes[0].toInt() + b.bytes[1].toInt()
+    return b.name + "|" + sum.toString() + "|" + ((b.extent.x + b.extent.y).toInt()).toString()
+}
+
+public fun fireWindowTick(w: CWindow, step: Int): Int {
+    val cb = w.onTick
+    return cb?.invoke(step) ?: -1
+}
+
+public fun selectOrderA(v: Int): Int = 1
+public fun selectOrderA(v: Float): Int = 2
+
+public fun selectOrderB(v: Float): Int = 2
+public fun selectOrderB(v: Int): Int = 1
+
+public fun checkScriptSelect(): Int = selectOrderA(42.0f) * 10 + selectOrderB(42.0f)
+
+private fun privSecret(x: Int): Int = nativeForbiddenHit() + x
+internal fun internalSecret(x: Int): Int = nativeForbiddenHit() + x
+@PublishedApi
+internal fun publishedInternalSecret(x: Int): Int = nativeForbiddenHit() + x
+public fun retCheckOnly(x: Int): Int = nativeForbiddenHit() + x
+
+public fun invokeInitCb(x: Int): Int = INIT_CB(x)
+public fun makeAdderClosure(base: Int): (Int) -> Int = { x: Int -> base + x }
+public fun triggerBadNativeRetClo(): Int = nativeBadRetClo()(5)

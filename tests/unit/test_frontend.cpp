@@ -305,7 +305,7 @@ fun makePt(s: String): InternalPt
     YK_ASSERT_TRUE(dLocal.hasErrors());
 }
 
-YK_TEST(typechecker_m2_oop_interfaces_equality_and_captures) {
+YK_TEST(typechecker_oop_interfaces_equality_and_captures) {
     // 1. class 不能继承另一个 class，struct 不能实现 sealed/fun 接口或赋给接口
     yk::DiagnosticEngine dInh("inh.yk");
     compileToHir("class A\nclass B : A", dInh);
@@ -396,7 +396,7 @@ fun main() {
     YK_ASSERT_TRUE(dCap.items().size() >= 2);
 }
 
-YK_TEST(typechecker_phase3_null_safety_sealed_enum_and_lateinit) {
+YK_TEST(typechecker_null_safety_sealed_enum_and_lateinit) {
     // 1. ? 后缀误用报错；T?? 折叠为 T?；非空允许 ?. ?: !! 且允许 Unit? / Nothing?
     yk::DiagnosticEngine dNullBad("null_bad.yk");
     compileToHir(R"(
@@ -527,7 +527,7 @@ fun testLoopInvalidate(): Int {
     YK_ASSERT_TRUE(dSmartBad.items().size() >= 2);
 }
 
-YK_TEST(typechecker_phase4_lambdas_sam_and_funcrefs) {
+YK_TEST(typechecker_lambdas_sam_and_funcrefs) {
     // 1. 合法语法与语义：文档参数名、无参/it/显式参数/解构参数、尾随 lambda、return@label、作用域内 ?、SAM、函数引用、struct 非 mutating this 值副本捕获
     yk::DiagnosticEngine dOk("p4_ok.yk");
     compileToHir(R"(
@@ -605,7 +605,7 @@ fun test(x: AnyRef): Boolean {
     YK_ASSERT_TRUE(dFnCheck.hasErrors());
     YK_ASSERT_TRUE(dFnCheck.items().size() >= 3);
 
-    // 3. 函数变量禁止转 SAM、::Foo / ::Ok 禁止、::mutatingFun 禁止、具名参数调用函数类型禁止、可空函数禁止直接调用、struct mutating 禁止捕获 this（M4 一期起接收者函数类型已支持）
+    // 3. 函数变量禁止转 SAM、::Foo / ::Ok 禁止、::mutatingFun 禁止、具名参数调用函数类型禁止、可空函数禁止直接调用、struct mutating 禁止捕获 this（接收者函数类型已支持）
     yk::DiagnosticEngine dErrs("p4_errs.yk");
     compileToHir(R"(
 fun interface Sam { fun call(x: Int): Int }
@@ -682,7 +682,7 @@ fun boom(): String {
     YK_ASSERT_TRUE(dDeferSmart.hasErrors());
 
     // 6. 无显式期望类型的非内联 lambda 支持 ? 传播（含顶层初始化器内），且 Unit / @Align / Function 成员合法
-    yk::DiagnosticEngine dM2Audit("m2_audit_ok.yk");
+    yk::DiagnosticEngine closureDiagnostics("closures_ok.yk");
     auto hirOk = compileToHir(R"(
 @Align(64)
 struct AlignedCell(val n: Int)
@@ -706,8 +706,8 @@ fun testAll(): Int {
     return (f(10) ?: 0) + (g(20) ?: 0) + (topLamProp(30) ?: 0) + topAligned.n
 }
 )",
-                              dM2Audit);
-    YK_ASSERT_FALSE(dM2Audit.hasErrors());
+                              closureDiagnostics);
+    YK_ASSERT_FALSE(closureDiagnostics.hasErrors());
     YK_ASSERT_EQ(hirOk.globals[0].explicitAlign, 64u);
 
     // 7. 字节码发射器参数数量超过 255 时报明确诊断而非静默截断
@@ -758,9 +758,9 @@ struct HasComp {
     YK_ASSERT_EQ(dBadAlign.items().size(), static_cast<size_t>(5));
 }
 
-YK_TEST(m3_external_align_and_main_frontend_checks) {
+YK_TEST(external_align_and_main_frontend_checks) {
     auto expectFailWith = [](const std::string& src, const std::string& expectedSub) {
-        yk::DiagnosticEngine diag("m3_neg.yk");
+        yk::DiagnosticEngine diag("external_neg.yk");
         compileToHir(src, diag);
         YK_ASSERT_TRUE(diag.hasErrors());
         bool found = false;
@@ -775,7 +775,7 @@ YK_TEST(m3_external_align_and_main_frontend_checks) {
 
     // 1. 合法 @External 声明与调用（含省略 name、指定 name、@Pointer 可空、@MutablePointer 左值、@WideString/@CString、16B struct）
     {
-        yk::DiagnosticEngine diag("m3_ok.yk");
+        yk::DiagnosticEngine diag("external_ok.yk");
         auto hir = compileToHir(R"(
 namespace test
 struct S16(var a: Long, var b: Long)
@@ -909,9 +909,9 @@ namespace test)",
                    "must appear at the top of the file");
 }
 
-YK_TEST(m4_phase1_frontend_checks) {
+YK_TEST(delegation_and_annotations_frontend_checks) {
     auto expectFailWith = [](const std::string& src, const std::string& expectedSub) {
-        yk::DiagnosticEngine diag("m4_p1_neg.yk");
+        yk::DiagnosticEngine diag("delegation_neg.yk");
         compileToHir(src, diag);
         YK_ASSERT_TRUE(diag.hasErrors());
         bool found = false;
@@ -1019,7 +1019,7 @@ fun main() {
 
     // 8. 验证 annotation class 元数据保留到 Typed HIR
     {
-        yk::DiagnosticEngine diag("m4_p1_ann.yk");
+        yk::DiagnosticEngine diag("delegation_ann.yk");
         auto hir = compileToHir(R"(
 annotation class Info(val tag: String, val code: Int = 7)
 
@@ -1095,9 +1095,9 @@ fun main() {
                    "@DslMarker");
 }
 
-YK_TEST(m4_phase2_frontend_checks) {
+YK_TEST(inline_frontend_checks) {
     auto expectFailWith = [](const std::string& src, const std::string& needle) {
-        yk::DiagnosticEngine diag("m4_p2_neg.yk");
+        yk::DiagnosticEngine diag("inline_neg.yk");
         auto hir = compileToHir(src, diag);
 
         YK_ASSERT_TRUE(diag.hasErrors());
@@ -1456,14 +1456,14 @@ public class BoxB {
     }
 }
 
-YK_TEST(m4ex2_phase1_zeroed_and_inline_array_checks) {
+YK_TEST(zeroed_and_inline_array_checks) {
     auto expectOk = [](const std::string& src) {
-        yk::DiagnosticEngine diag("m4ex2_p1_ok.yk");
+        yk::DiagnosticEngine diag("zeroed_ok.yk");
         (void)compileToHir(src, diag);
         YK_ASSERT_FALSE(diag.hasErrors());
     };
     auto expectFailWith = [](const std::string& src, const std::string& expectedSub) {
-        yk::DiagnosticEngine diag("m4ex2_p1_neg.yk");
+        yk::DiagnosticEngine diag("zeroed_neg.yk");
         (void)compileToHir(src, diag);
         YK_ASSERT_TRUE(diag.hasErrors());
         bool found = false;
@@ -1590,7 +1590,7 @@ fun main() { val s: m.a.Secret = zeroed() }
     }
 }
 
-YK_TEST(m4ex2_phase2_array_frontend_checks) {
+YK_TEST(array_frontend_checks) {
     auto expectOk = [&](const std::string& src) {
         YkCompileOptions opts{};
         opts.module_name = "m";
@@ -1682,13 +1682,13 @@ fun main() {
     expectFailWith("fun main() { val a = Array<Int>(-1, \"bad\") }", "Array initializer");
 }
 
-YK_TEST(m4ex2_phase3_frontend_checks) {
+YK_TEST(slice_frontend_checks) {
     // 校验 runtime C 侧硬编码的 Comparable<AnyRef> 接口哈希与编译器 TypeTable 一致
     YK_ASSERT_EQ(yk::TypeTable::computeTypeHash("interface:std.Comparable$AnyRef"), 0x3FDEBAA1CABDD136ULL);
 
     auto expectOk = [&](const std::string& src) {
         YkCompileOptions opts{};
-        opts.module_name = "m3p";
+        opts.module_name = "slice_valid";
         opts.file_path = "t3p.yk";
         opts.source_utf8 = src.data();
         opts.source_len = src.size();
@@ -1709,7 +1709,7 @@ YK_TEST(m4ex2_phase3_frontend_checks) {
     };
     auto expectFailWith = [&](const std::string& src, const std::string& substr) {
         YkCompileOptions opts{};
-        opts.module_name = "m3n";
+        opts.module_name = "slice_invalid";
         opts.file_path = "t3n.yk";
         opts.source_utf8 = src.data();
         opts.source_len = src.size();
@@ -1794,7 +1794,7 @@ fun main() {
     expectFailWith("fun main() { val ok = (arrayOf(1) < arrayOf(2)) }", "operator fun compareTo");
 }
 
-YK_TEST(m4ex3_std_ffi_frontend_checks) {
+YK_TEST(std_ffi_frontend_checks) {
     auto compileSrcWithStd = [](const std::string& src) -> YkCompileResult* {
         YkCompileOptions opts{};
         opts.module_name = "m";
@@ -1813,7 +1813,7 @@ YK_TEST(m4ex3_std_ffi_frontend_checks) {
             for (size_t i = 0; i < yk_compile_diag_count(res); ++i) {
                 const YkDiagnostic* d = yk_compile_diag_at(res, i);
                 if (d != nullptr && d->message != nullptr) {
-                    std::fprintf(stderr, "unexpected m4ex3 diag: %s\n", d->message);
+                    std::fprintf(stderr, "unexpected ffi diag: %s\n", d->message);
                 }
             }
         }

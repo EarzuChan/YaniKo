@@ -898,14 +898,14 @@ flowchart LR
 | 同上，`h.all(1): List<V>` | `std.List<#tp:O0>` → 相同（放行） | `std.List<#tp:F0>` → `std.List<#tp:F1>`（拒绝） |
 | `class Own<P, Q>` 内 `Hold(q)` → `Hold(p)` | `#tp:O0` → `#tp:O0`（放行） | `#tp:O1` → `#tp:O0`（拒绝） |
 
-- **升版依据（B8-11）**：运行期不能识别旧键的错误来源。`z01_owner` 的旧产物里，实际来自 `Q` 的 `x` 写成 `#tp:O0`，与新编译器为 `P` 写出的正确键逐字相同，也没有未证标志；真实旧编译器的 v1 配新编译器的 v2，共用判据给出放行。字段键同源，已哈希进 `mig_layout_hash` 与 AOT 共用的 `rep_hash`。故 `YK_RUNTIME_ABI_VERSION` `27 -> 28`，`.ykb` 主版本 `8 -> 9`；编译器 / 开发服务 / 插件 ABI 与 `.yklib` 格式不变。改动生成端前由 `f0abbed` 的真实编译器冻结 [`legacy_m6_rv9/`](../../../tests/fixtures/legacy_m6_rv9/README.md)（6 份源码与 6 份 `.ykb 8.0`）。**ABI 27 `.ykn` 样本须在 Windows 以 `f0abbed` 生成，尚未冻结。**
+- **升版依据（B8-11）**：运行期不能识别旧键的错误来源。`z01_owner` 的旧产物里，实际来自 `Q` 的 `x` 写成 `#tp:O0`，与新编译器为 `P` 写出的正确键逐字相同，也没有未证标志；真实旧编译器的 v1 配新编译器的 v2，共用判据给出放行。字段键同源，已哈希进 `mig_layout_hash` 与 AOT 共用的 `rep_hash`。故 `YK_RUNTIME_ABI_VERSION` `27 -> 28`，`.ykb` 主版本 `8 -> 9`；编译器 / 开发服务 / 插件 ABI 与 `.yklib` 格式不变。改动生成端前由 `f0abbed` 的真实编译器冻结 [`legacy_m6_rv9/`](../../../tests/fixtures/ykb8_abi27_origins/README.md)（6 份源码与 6 份 `.ykb 8.0`）。**ABI 27 `.ykn` 样本须在 Windows 以 `f0abbed` 生成，尚未冻结。**
 - **正式回归**：
   - `tests/host/hotswap_b_tests.cpp` 的 `runZ01ReceiverOriginMatrix()`：16 种绑定形态各一负例一正例，另有 inline 闭包、去空、容器元素类型随实例变化、仅方法形参、推断与显式等价、部分替换与未证接收者。负例经直接 VM 与 `ykdev` 双路检查拒绝理由、候选未初始化、旧闭包与代数不变，以及随后的合法修改可恢复。
   - `tests/host/batch7r_rep_tests.cpp`：字段来源经 `when` 接收者、属性委托、继承接口属性与接口方法的正负例。
   - `tests/host/batch7r_artifact_tests.cpp`：6 份真实 `.ykb 8.0` 的冷装载与热替换拒绝。
   - `tests/unit/test_m6.cpp`：`m6_r12_declaration_scoped_substitution` 覆盖上表全部替换、去空与 null 比较情形；`m6_r12_receiver_origin_in_artifacts` 对 24 种绑定形态核对真实 `.ykb` 的捕获键与共用判据，另有 15 项单侧键（含应当未证的情形），并含两项真实类型错误与一项“登记来源不改变类型”的编译回归。
 - **Linux 实际验证**（aarch64，Clang 20.1.8；真实 `ykc` 全部源码，真实 `vm_compat.c`、`ykb_loader.c`、`yklib_loader.c`）：
-  - `ykc` 以 `-Wall -Wextra` 编译零警告。临时构建只做了 [`legacy_m6_rv9`](../../../tests/fixtures/legacy_m6_rv9/README.md) 说明中的两处等价处理，未进入仓库。
+  - `ykc` 以 `-Wall -Wextra` 编译零警告。临时构建只做了 [`legacy_m6_rv9`](../../../tests/fixtures/ykb8_abi27_origins/README.md) 说明中的两处等价处理，未进入仓库。
   - `test_m6.cpp` 的 3 个平台无关用例（`m6_r11_symtype_unknown_and_capture_keys` 与两个 `m6_r12_*`）0 失败。只含 Z01 绑定形态的同一份产物级用例在基线上失败，得到的正是 `#tp:O0:#tp:O0`。
   - 432 组源码对检查真实字节码的静态判据。修复基线误放行 53 组，恢复基线误拒的合法更新 58 组。仍误放行 1 组，即下文须裁决的实例集问题。另有 1 组预期为拒绝而实际放行，核对后是用例预期写错（两版捕获的变量声明类型都是 `AnyRef`）。比基线多拒绝 1 组（同一引用按两个形参检查），另有 9 组合法修改与基线一样被其他规则拒绝。20 组新旧编译器都无法编译，没有结论。
   - 差分模糊测试：把泛型函数的捕获键代入实参，与手工特化的同一函数对照，最终源码上共 11400 个捕获，其中 765 个未证，其余 10635 个均与特化版本一致。此前一轮曾有 1 处不一致：共享视图上的成员经 `!== null` 检查后不作智能转换（见下文基线问题），手工特化版会，判定为对照方法的误报。随机片段的新旧诊断对照 5547 次，无差异。
@@ -974,7 +974,7 @@ flowchart LR
 - **版本决定与旧产物冻结（B8-11）**：
   - `.ykb 9.0` 产物不包含 `YK_YKB_FFLAG_UNPROVEN_BODY`，且 `mig_self_body_hash` 含义不同；若允许旧 `.ykb 9.0` 进入新 VM，热替换时缺失标志位会被误信为已证体更新。因此按 B8-11 将 `YK_BYTECODE_MAJOR_VERSION` 由 `9` 升至 `10`（`.ykb 10.0`），冷装载与热替换在 8 字节头部阶段拒绝 `.ykb 9.0` 及更早版本。
   - AOT 原生模块（`.ykn`）不参与热替换，本轮未改动对象内存布局、运行时函数表或 `.ykmeta` 结构，故 **`YK_RUNTIME_ABI_VERSION` 维持 `28`**（不机械联升无关 ABI；Compiler ABI `1`、Dev ABI `1`、Plugin ABI `7`、`.yklib` 格式 `1` 均不变）。
-  - 改动生成端前由未改动 `19eb779` 的 Windows x64 Release `yani.exe` 实地编译并冻结 [`tests/fixtures/legacy_m6_rv10/`](../../../tests/fixtures/legacy_m6_rv10/README.md)（4 份源码 + 4 份 `.ykb 9.0` 及 SHA-256）；同期完成第十二轮 Windows 收尾，将 `f0abbed` 真实编译的 6 份 ABI 27 x64 `.ykn` 样本（经 SHA-256 核对）补入 [`tests/fixtures/legacy_m6_rv9/`](../../../tests/fixtures/legacy_m6_rv9/README.md)，并在 `tests/host/batch7r_artifact_tests.cpp` 补齐全部文件+内存双路径冷装载与热替换拒绝回归。
+  - 改动生成端前由未改动 `19eb779` 的 Windows x64 Release `yani.exe` 实地编译并冻结 [`tests/fixtures/legacy_m6_rv10/`](../../../tests/fixtures/ykb9_shared_body/README.md)（4 份源码 + 4 份 `.ykb 9.0` 及 SHA-256）；同期完成第十二轮 Windows 收尾，将 `f0abbed` 真实编译的 6 份 ABI 27 x64 `.ykn` 样本（经 SHA-256 核对）补入 [`tests/fixtures/legacy_m6_rv9/`](../../../tests/fixtures/ykb8_abi27_origins/README.md)，并在 `tests/host/batch7r_artifact_tests.cpp` 补齐全部文件+内存双路径冷装载与热替换拒绝回归。
 - **修前失败与修后通过实测（Windows x64 Release，日志位于 `build/r13-work/`）**：
   - **修前复现**（`19eb779` 基线 + 正式 `hotswap-b` 矩阵，`build/r13-work/before-fix-hotswap-b.log`）：`closure` 与 `interface` 的 `v1 -> v3` 及 `v1 -> v2 -> GC -> v3` 在直接 VM 与 `ykdev` 下均误放行并读出 `probe() == 99`（反例触发类型污染）。
   - **修后正式回归**：
@@ -1019,7 +1019,7 @@ flowchart LR
 
 ### 第十四轮整改：共享函数跨边界的类型要求与 `.ykb 11.0`
 
-- 施工起点为 `34d5e32`。先在宿主矩阵加入 paired、relay、extra，原实现常规运行 84 条断言失败。VM 与 ykdev 错误放行且执行了候选初始化。工作树快照、失败日志与前后性能采样放在 `build/r14-work/`。旧版真实产物与摘要见[样本目录](../../../tests/fixtures/legacy_m6_rv13/README.md)。
+- 施工起点为 `34d5e32`。先在宿主矩阵加入 paired、relay、extra，原实现常规运行 84 条断言失败。VM 与 ykdev 错误放行且执行了候选初始化。工作树快照、失败日志与前后性能采样放在 `build/r14-work/`。旧版真实产物与摘要见[样本目录](../../../tests/fixtures/ykb10_forwarding/README.md)。
 - **不变量**。共享入口必须对历史实例成立。新入口须独立可证。既有入口若仍带条件，只能保留原有执行体、调用输入及条件，或更新到完全可证的实现。不能用当前源码中的实例集合证明安全。连续成功更新逐次保留或消解前提，不能在消解之后重新增加前提。VM 与 ykdev 在候选执行前共用这一判据。
 - **paired**。正式赋值检查留下 `relay.X <: relay.Y`。把两者同时换成 `Worker.B` 后，声明级子类型判据证明 `B <: B`，因此可以改 `run` 的返回值。换为 `A, B` 则留下 `A <: B`，两个独立的 `AnyRef` 上界不能证明它。即使中间版只构造 `Worker<Item, Item>`，旧 `Worker<String, Item>` 仍可达，故拒绝。转发时重复同一代换，已知上界、可空性和不变位置沿用正式判据。按声明身份同时替换，不以类型参数名字或物理参数相等推断。
 - **收敛**。内联前以实际 HIR 建反向边，局部条件入队，按驻留类型对去重。先用后定义和环均先收齐边再求最小闭包。每个入口至多 64 对，每对最多 256 个展开类型节点。超限沿反向边传播不可复用状态，不能用截断的条件准入。固定预算下，队列传递次数为 O(64 × (入口数 + 边数))，单次另计符号代换、上界检查和作用域恢复成本。边数包含构造到相应接收者方法的关联。
@@ -1037,3 +1037,17 @@ flowchart LR
 另以编译器 CLI 冷编译 8、32、64 层转发链，每项三次中位数分别为 58、62、74 ms，末端回到首函数组成环后为 56、62、77 ms。包含进程启动与文件读写，未单独计时传播阶段。
 
 上述全量终验和性能数据来自送审版。[第十四轮整改复审](./reviews.md#第十四轮整改复审)已通过，内联修正及修后复验范围见该记录。M6 待整体收尾验收。
+
+### 收尾同版终验
+
+基于 `f4369e8`，含第十四轮复审的单层与多层内联修正。旧分组与路径保留在历史记录中，当前入口见[测试指南](../../../tests/README.md)。原事务 ASan 小程序的两项回滚场景由 `transactions` 组直接执行。保留故障注入专用编译配置，插件诊断仍核对声明位置。旧产物十组共 100 个文件逐份核对，所有原始字节及已有摘要一致。
+
+- Windows x64 Release 干净副本运行 `xmake test-all -P .` 返回 0。常规和 GC 压力各通过插件 1,216 次检查、单测 123/123、双后端 63/63（含文件和内存）、纯 AOT 和完整宿主。主段及 17 组还在单进程 ASan 下通过。插桩覆盖宿主测试、core、VM 与开发服务，编译器静态库未插桩。沿用第十四轮的 ASan 内存选项。
+- 严格 C11、C++20 全部公开头、双架构 freestanding、符号依赖与格式检查通过。编译器使用 core 的包校验入口，不依赖 VM 或开发服务。ARM64 Release 交叉构建的两个 CLI 与标准库映像均为 AA64，未上真机。已恢复 x64 Release。
+- 与基线同机交错采样，每版两轮，取各轮三进程中位数的均值。常规 warm-check 35.15 → 35.19 ms，scale128 为 51.17 → 51.76 ms，后者共享证明 32.56 → 33.04 ms。两组峰值变化不超过 0.2%，VM 调用约 +1.1%，分配约 −0.1%，万对象 GC（80/50）约 −1%。64 层转发和成环样本各三次冷编译中位数为 67.57 → 68.28、67.41 → 68.71 ms，含启动与文件读写。
+
+**第十二轮遗留项**。共享泛型跨函数更新的阻塞问题按第十四轮复审结论处理。另修正 `when` 分支实参求值顺序与局部函数实参降级期间容器扩容导致的引用失效，新增[双后端用例](../../../tests/cases/functions/local_lambda_when.yk)。该例覆盖相关路径，不保证在所有旧工具链上触发故障。
+
+基线与收尾送审版均复现内联 `Cell(r).also { q -> q.v = r }` 嵌套在 `run` 时 VM 装载拒绝，以及泛型接口委托漏认实现、默认方法返回值推断成 `AnyRef` 导致编译失败。其余委托属性、命名实参与智能转换问题沿用第十二轮记录，未逐项重验。共同构建身份、符号化模板和统一实例化仍属 [M6ex](../m6ex.md)。
+
+上述终验数据对应复审小修前的送审版。[独立收尾复审](./reviews.md#独立收尾复审)修正了内联形参写入，并确认默认方法的参数检查也受影响，可在冷运行中读出错误类型。M6 暂缓签收。

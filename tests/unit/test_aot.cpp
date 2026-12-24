@@ -275,7 +275,7 @@ fun main(): Int = callI(Foo(10))
     assertNoReservedLeadingUnderscoreIdentifiers(cSource);
 }
 
-YK_TEST(c11_emitter_typed_roots_and_phase3_descriptors) {
+YK_TEST(c11_emitter_typed_roots_and_descriptors) {
     const std::string src = R"(
 class Box(val n: Int)
 enum Node {
@@ -300,7 +300,7 @@ fun main(): Int = test(Box(3))
     assertNoReservedLeadingUnderscoreIdentifiers(cSource);
 }
 
-YK_TEST(aot_phase4_closure_emission_and_no_ykrt_data_symbols) {
+YK_TEST(aot_closure_emission_and_no_ykrt_data_symbols) {
     const std::string src = R"(
 fun interface Handler {
     fun handle(x: Int): Int
@@ -330,7 +330,7 @@ fun main(): Int = useAll(Handler { it + 5 }, 3)
     assertNoReservedLeadingUnderscoreIdentifiers(cSource);
 }
 
-YK_TEST(aot_m2_unit_values_align_and_nullable_cast) {
+YK_TEST(aot_unit_values_align_and_nullable_cast) {
     const std::string src = R"(
 interface Base
 class Derived : Base
@@ -352,7 +352,7 @@ fun main(): Int {
     return s.length
 }
 )";
-    std::string cSource = compileSourceToC11(src, "m2_fixes", "m2_fixes.yk");
+    std::string cSource = compileSourceToC11(src, "closures", "closures.yk");
     YK_ASSERT_CONTAINS(cSource, "_Alignas(64)");
     YK_ASSERT_CONTAINS(cSource, "\"Derived?\"");
     YK_ASSERT_CONTAINS(cSource, "if (ykc_args == NULL) { yk_panic(ykc_sp, \"missing arguments\"); }");

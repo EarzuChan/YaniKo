@@ -117,7 +117,9 @@ protected:
         out.delegateSetIsMutating = src.delegateSetIsMutating;
         if (doRemap) {
             if (out.rootKind == HirLValue::RootKind::Local || out.rootKind == HirLValue::RootKind::DelegatedLocal) {
-                out.rootId = ctx.mapLocal(out.rootId);
+                // 形参作为字段写入的根时也使用 Local，须复用绑定实参时分配的槽
+                auto param = ctx.paramToLocal.find(out.rootId);
+                out.rootId = param != ctx.paramToLocal.end() ? param->second : ctx.mapLocal(out.rootId);
             } else if (out.rootKind == HirLValue::RootKind::This) {
                 auto pit = ctx.paramToLocal.find(0u);
                 if (pit != ctx.paramToLocal.end()) {

@@ -1,4 +1,4 @@
-// M4ex2 Phase 3: Slice<T>, MutableSlice<T>, *slice spread, for lowering, ArrayList/HashSet/HashMap upgrades
+// Slice<T>, MutableSlice<T>, *slice spread, for lowering, ArrayList/HashSet/HashMap upgrades
 
 struct Point2(var x: Int, var y: Int) {
     mutating fun scale(k: Int) {

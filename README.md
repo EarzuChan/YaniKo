@@ -1,7 +1,5 @@
 # YaniKo
 
-> 注：本文件为占位的草稿版本，之后会细写。
-
 YaniKo 是一门目前暂面向 64 位 Windows（`x64` / `ARM64`）的轻量、静态类型、可嵌入编程语言，语法受 Kotlin 启发，源码后缀为 `.yk`（俗称 YaniKode）。
 
 YaniKo 代码运行在宿主创建的运行时空间（`YkSpace`）中：开发期编译为字节码（`.ykb`）解释执行，零外部工具链依赖，支持快速迭代与安全点热替换；发布期转译为 C11 并经外部 Clang + `lld-link`（Windows-MSVC target）编译链接为零系统导入的原生模块映像（`.ykn`），由宿主在运行时从文件或内存字节直接装载。`yani pack` 与 `.yklib` 格式 1 目前为实验功能。
@@ -30,25 +28,27 @@ fun main() {
 - `cli/`：`yani` 命令行工具（`run` / `run --watch` / `build` / `pack` / `test`）与 `yani-host` 最小宿主壳
 - `tests/`：单元测、纯 C11 仅链 `ykrt_core` 宿主测试、纯 C11 与 C++20 双模混跑/热替换/`.yklib` 宿主测试及 `.yk` 双模一致性用例集
 
-**当前状态**　M1 至 M4、M4ex 系列、[M5pre](docs/proj/m5pre.md) 和 [M5 编译器插件系统与测试框架](docs/proj/m5.md) 已完成。[M6 宿主嵌入与兼容热替换](docs/proj/m6.md#m6-整改与复验) 正在整改，尚未通过验收。正式无源码库分发由 [M6ex](docs/proj/m6ex.md) 独立验收。各阶段目标见[路线图](docs/proj/ROADMAP.md)。
+[宿主嵌入与兼容热替换](docs/proj/m6.md)待独立收尾复审。正式无源码分发由 [M6ex](docs/proj/m6ex.md) 单独验收。
 
 ## 构建与测试
 
 仓库使用 `xmake` + `clang-cl` / LLVM 构建：
 
 ```powershell
-xmake f -m debug -a x64
+xmake f -m release -a x64
 xmake
 xmake test-all
 xmake format-check
 ```
+
+完整验证包括常规、GC 压力和宿主 AddressSanitizer。按域运行、性能采样与历史产物来源见[测试指南](tests/README.md)。
 
 ## 插件与测试
 
 `run`、`build` 和 `test` 支持重复指定 `--plugin=<path.dll>`，从左到右执行。DLL 以原生代码在编译进程内运行，只加载你信任的插件。接口与示例见 [plugin.h](include/yaniko/plugin.h)、[上下文插件](tests/plugins/context.c) 和 [短路插件](tests/plugins/guard.c)。
 
 ```powershell
-$bin = "build/windows/x64/debug/bin"
+$bin = "build/windows/x64/release/bin"
 & "$bin/yani.exe" run "--plugin=$bin/yk_plugin_context.dll" "--plugin=$bin/yk_plugin_guard.dll" tests/plugins/order.yk
 & "$bin/yani.exe" test tests/plugins/suite
 ```

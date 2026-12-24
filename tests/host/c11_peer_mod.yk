@@ -1,0 +1,7 @@
+namespace c11_peer_mod
+
+import c11_dual_mod.*
+
+public fun peerMeasureMainAndCustom(extra: CWindow): Int {
+    return (MAIN_WIN.area() + extra.area() + DEFAULT_VEC.x).toInt()
+}

@@ -1,4 +1,4 @@
-// M6.3：std.ffi nativeCallback / tryNativeCallback 双模 C ABI 蹦床、小结构体按值与真实 Win32 WndProc 用例
+// std.ffi nativeCallback / tryNativeCallback 双模 C ABI 蹦床、小结构体按值与真实 Win32 WndProc 用例
 
 import std.ffi.*
 
@@ -289,7 +289,7 @@ fun main() {
     var totalWndMsgs = 0
     var msgReply: NInt = 0L.toNInt()
     var hwndCreated = false
-    val clsName = "YkM63Msg_${getCurrentProcessId()}_${getCurrentThreadId()}"
+    val clsName = "YkCallbackMsg_${getCurrentProcessId()}_${getCurrentThreadId()}"
     val hInst = getModuleHandleW(null)
     nativeCallback { hwnd: NInt, msg: UInt, wParam: NUInt, lParam: NInt ->
         totalWndMsgs += 1

@@ -92,7 +92,7 @@ fun work(n: Int): Int {
     YK_ASSERT_CONTAINS(dump, "work$mul$");
 }
 
-YK_TEST(lowering_phase3_nullable_cast_enum_and_lateinit) {
+YK_TEST(lowering_nullable_cast_enum_and_lateinit) {
     const std::string dump = lowerToDump(R"(
 enum Res {
     None,
@@ -121,7 +121,7 @@ fun checkOps(a: AnyRef, n: Int?, r: Res): Int {
     YK_ASSERT_CONTAINS(dump, "panic.lateinit");
 }
 
-YK_TEST(lowering_phase4_closures_and_boxing) {
+YK_TEST(lowering_closures_and_boxing) {
     const std::string dump = lowerToDump(R"(
 fun interface Mapper {
     fun apply(x: Int): Int
@@ -146,7 +146,7 @@ fun main(): Int {
     YK_ASSERT_CONTAINS(dump, "class.field.set");
 }
 
-YK_TEST(lowering_m2_function_equality_nullable_cast_and_unit) {
+YK_TEST(lowering_function_equality_nullable_cast_and_unit) {
     const std::string dump = lowerToDump(R"(
 interface Animal
 class Cat : Animal
@@ -273,7 +273,7 @@ fun main(): Int {
     YK_ASSERT_TRUE(ifC11Ok);
 }
 
-YK_TEST(m4ex2_heap_offset_and_zero_folding_lowering) {
+YK_TEST(heap_offset_and_zero_folding_lowering) {
     const std::string src = R"(
 struct Cell(var x: Int, var y: Long)
 class GridHolder {
@@ -323,7 +323,7 @@ fun negZero(): InlineArray<Double, 4> = InlineArray<Double, 4> { -0.0 }
     YK_ASSERT_CONTAINS(negBody, "arrinit_cond");
 }
 
-YK_TEST(m4ex2_phase2_array_and_loop_lowering) {
+YK_TEST(array_and_loop_lowering) {
     // 1. Array<Int>(n) { 0 } 零值 Lambda 折叠为直接 RawArrayNew，无循环块
     {
         const std::string dump = lowerToDumpWithStd(R"(
@@ -406,7 +406,7 @@ fun editHeapArr(a: Array<Outer>, i: Int) {
     }
 }
 
-YK_TEST(m4ex2_phase3_slice_and_bits_lowering) {
+YK_TEST(slice_and_bits_lowering) {
     const std::string dump = lowerToDumpWithStd(R"(
 fun packVar(vararg xs: Int): Int = xs.size
 
