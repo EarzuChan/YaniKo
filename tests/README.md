@@ -54,4 +54,4 @@ foreach ($group in $groups) {
 
 ## 旧产物
 
-[fixtures/](fixtures/) 按字节码主版本、适用的运行时 ABI 和场景归档。每组 README 保留来源、生成说明和原有摘要。历史样本及其配套源码保持原始字节。首代包与错配切片见 [归档测试](unit/test_archives.cpp)，其余版本的文件、内存装载和热替换拒绝见[宿主产物测试](host/artifacts_tests.cpp)。迁移依据见 [B8-11](../docs/adr/batch8/11：强契约产物的版本迁移.md)。
+[fixtures/](fixtures/) 按字节码主版本、适用的运行时 ABI 和场景归档。每组 README 保留来源、生成说明和原有摘要。旧提交号见[历史提交对照](../docs/proj/m6.md#历史提交对照)。历史样本及其配套源码保持原始字节。首代包与错配切片见 [归档测试](unit/test_archives.cpp)，其余版本的文件、内存装载和热替换拒绝见[宿主产物测试](host/artifacts_tests.cpp)。迁移依据见 [B8-11](../docs/adr/batch8/11：强契约产物的版本迁移.md)。

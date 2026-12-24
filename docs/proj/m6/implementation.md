@@ -1076,4 +1076,4 @@ scale128 的共享证明为 34.347 → 33.851 ms，均为 1 个共享实例、0 
 
 Windows x64 Release 干净重建后，`xmake test-all -P .` 退出 0。常规及 `YK_GC_STRESS=1` 各通过插件 1,216 次检查、单测 125/125、双后端 65/65（文件及内存）、纯 AOT 和完整宿主。宿主主段与 17 组也在单进程 ASan 下通过，沿用第十四轮内存选项，插桩覆盖宿主、core、VM 与开发服务，不含 ykc.lib。三次宿主运行均通过旧产物拒绝和共享泛型热替换矩阵。
 
-严格 C11、C++20 公开头、双架构 freestanding、静态库符号隔离、`xmake format-check` 和 `git diff --check` 通过。ARM64 Release 交叉构建的两个 CLI 和标准库映像均核对为 AA64，未上真机。已恢复 x64 Release。[独立收尾复验](./reviews.md#接口整改与独立收尾复验)通过，待主人签收。
+严格 C11、C++20 公开头、双架构 freestanding、静态库符号隔离、`xmake format-check` 和 `git diff --check` 通过。ARM64 Release 交叉构建的两个 CLI 和标准库映像均核对为 AA64，未上真机。已恢复 x64 Release。[独立收尾复验](./reviews.md#接口整改与独立收尾复验)通过，见[签收记录](../m6.md#签收)。

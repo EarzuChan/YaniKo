@@ -28,7 +28,7 @@ fun main() {
 - `cli/`：`yani` 命令行工具（`run` / `run --watch` / `build` / `pack` / `test`）与 `yani-host` 最小宿主壳
 - `tests/`：单元测、纯 C11 仅链 `ykrt_core` 宿主测试、纯 C11 与 C++20 双模混跑/热替换/`.yklib` 宿主测试及 `.yk` 双模一致性用例集
 
-[宿主嵌入与兼容热替换](docs/proj/m6.md)已通过独立收尾复审，待签收。正式无源码分发由 [M6ex](docs/proj/m6ex.md) 单独验收。
+[宿主嵌入与兼容热替换](docs/proj/m6.md)已完成并签收。正式无源码分发由 [M6ex](docs/proj/m6ex.md) 单独验收。
 
 ## 构建与测试
 
