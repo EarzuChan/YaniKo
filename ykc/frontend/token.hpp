@@ -63,9 +63,6 @@ enum class TokenKind : uint16_t {
     KwAbstract,
     KwReified,
     KwSuspend,
-    KwYield,
-    KwAsync,
-    KwAwait,
     KwProtected,
     KwNew,
     KwUnsafe,
@@ -150,9 +147,6 @@ inline bool isReservedKeyword(TokenKind kind) {
     case TokenKind::KwAbstract:
     case TokenKind::KwReified:
     case TokenKind::KwSuspend:
-    case TokenKind::KwYield:
-    case TokenKind::KwAsync:
-    case TokenKind::KwAwait:
     case TokenKind::KwProtected:
     case TokenKind::KwNew:
     case TokenKind::KwUnsafe:

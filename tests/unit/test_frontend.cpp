@@ -31,6 +31,19 @@ size_t countUserFunctions(const yk::HirModule& hir) {
 
 } // namespace
 
+YK_TEST(lexer_coroutine_names_are_identifiers_except_suspend) {
+    yk::DiagnosticEngine diag("test.yk");
+    yk::Lexer lexer("yield async await suspend", diag);
+    const auto tokens = lexer.tokenize();
+    YK_ASSERT_FALSE(diag.hasErrors());
+    YK_ASSERT_TRUE(tokens.size() >= 4);
+    for (size_t i = 0; i < 3; ++i) {
+        YK_ASSERT_TRUE(tokens[i].kind == yk::TokenKind::Identifier);
+    }
+    YK_ASSERT_TRUE(yk::isReservedKeyword(tokens[3].kind));
+    YK_ASSERT_TRUE(tokens[3].kind == yk::TokenKind::KwSuspend);
+}
+
 YK_TEST(lexer_nested_comments_and_continuation) {
     const std::string src = R"(
 /* outer /* inner */ still comment */

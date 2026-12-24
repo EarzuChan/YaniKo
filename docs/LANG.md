@@ -52,7 +52,9 @@
 | --- | --- |
 | 硬关键字（不可作标识符） | `fun` `val` `var` `const` `struct` `class` `enum` `interface` `object` `companion` `typealias` `namespace` `import` `if` `else` `when` `for` `in` `while` `break` `continue` `return` `defer` `is` `as` `null` `true` `false` `this` |
 | 软关键字（仅特定位置有意义） | `public` `internal` `private` `override` `data` `sealed` `mutating` `operator` `infix` `inline` `noinline` `crossinline` `vararg` `lateinit` `constructor` `annotation` `by` `get` `set` `init` `field` `it` `where` |
-| 保留（暂不使用，不可作标识符） | `try` `catch` `throw` `finally` `super` `open` `abstract` `reified` `suspend` `yield` `async` `await` `protected` `new` `unsafe` |
+| 保留（暂不使用，不可作标识符） | `try` `catch` `throw` `finally` `super` `open` `abstract` `reified` `suspend` `protected` `new` `unsafe` |
+
+`yield`、`async` 和 `await` 是普通标识符，允许用户声明、导入与遮蔽。调用按现有规则解析，名称本身没有挂起语义。
 
 ## 3. 类型
 
@@ -409,7 +411,7 @@ enum Result<T, E> {
   2. 回卷到最近一次由宿主通过 `runtime.h` 发起的调用入口，这次调用返回 `YK_ERR_PANIC`。
   3. 回卷路径上只要有外部原生帧（`@Native` / `@External` 调用、原生回调），就改为直接终止进程。
 - **栈溢出**：调用深度耗尽运行时限制或宿主线程栈安全余量时触发 `panic("stack overflow")`。最大可递归深度由运行模式、实现与宿主线程栈大小决定，语言层不作保证。
-- 回卷时**不执行** `defer`。
+- `panic` 回卷时**不执行** `defer`。
 - 语言层不能捕获 `panic`。
 
 ### 7.3 `defer` 与 `use`
@@ -428,6 +430,17 @@ fun draw() {
 - **`do-while`**：循环体的作用域延续到 `while (cond)` 求值完毕（与 Kotlin 一致，循环体内的 `val` 在条件中可见），因此循环体内的 `defer` 在每轮条件求值**之后**执行；`continue` 同样先求值条件再执行 `defer`。
 - `defer` 块内不能使用 `return`、`break`、`continue` 或后缀 `?` 跳出块外。
 - YaniKo 没有析构函数。确定性释放靠 `defer`；标准库在其上提供 Kotlin 的 `inline fun <T : AutoCloseable, R> T.use(block: (T) -> R): R`，因为是泛型约束加内联，struct 也能用且不装箱。
+
+### 7.4 协程与挂起（M7 目标语义，尚未开放）
+
+本节约束后续协程能力。当前仅按 §2.2 开放三个普通标识符，尚无协程专用语法或标准库入口。
+
+- 普通函数、方法与 Lambda 可以在协程中间接挂起。无需 `suspend` 标注，函数类型不区分是否可能挂起。只有主动让出或等待时才会挂起，普通调用本身不引入调度点。
+- 挂起保留调用链与局部变量，恢复后从原挂起点继续，不重新求值已执行的表达式。挂起不退出作用域，不触发 `defer`。同一空间中的其他任务可在此期间修改共享状态。
+- 协程只在创建它的线程恢复。异步操作可由其他线程完成，完成通知本身不进入脚本。取消采用协作方式，不抢占正在执行的普通代码。
+- 非协程上下文、对象构造、单例与模块初始化、尚未返回的宿主原生调用及原生回调、清理与回卷期间禁止挂起。限制沿动态调用链生效，间接调用也不得绕过。`canSuspend()` 查询当前位置是否允许挂起。违规尝试在交出执行权前触发 `panic`，原生边界仍适用 §7.2。
+- 任务在取消点观察到取消请求后自动结束，不再执行取消点之后的业务代码。从内到外退出活动作用域，按登记的逆序各执行一次仍待执行的 `defer`，包括 `use` 的关闭操作。清理期间不得挂起，重复取消不重复清理。清理本身触发 `panic` 时适用 §7.2。
+- 挂起不赋予旧调用栈迁移到新函数体的能力。热替换仍须满足 §10。设计依据见 [B9-1](./adr/batch9/1：有栈协程与挂起边界.md)与 [B9-3](./adr/batch9/3：挂起执行与热替换.md)。
 
 ## 8. 空间、模块、命名空间与可见性
 
@@ -495,7 +508,9 @@ fun draw() {
 
 ## 10. 热替换规则
 
-热替换允许改变行为、增加独立声明，同时保留已有状态和调用契约（[B8-14](./adr/batch8/14：热替换只接受可证明兼容的更新.md)）。只有以字节码加载的模块可以被替换。宿主仅在空间调用栈上没有 YaniKo 帧的安全点执行替换。AOT 模块可经导入调用新版，不能被热替换。
+热替换允许改变行为、增加独立声明，同时保留已有状态和调用契约（[B8-14](./adr/batch8/14：热替换只接受可证明兼容的更新.md)）。只有以字节码加载的模块可以被替换。宿主仅在空间当前活动调用栈上没有 YaniKo 帧的安全点执行替换。AOT 模块可经导入调用新版，不能被热替换。
+
+M7 引入挂起栈后，若本批触及任一挂起调用链所需的执行版本或依赖，或无法证明无关，则在物化、构造和初始化前整批拒绝。能证明无关的更新仍按本节处理。挂起帧不迁移，拒绝后仍可在原位置恢复。
 
 ### 10.1 整批预检
 

@@ -1,0 +1,12 @@
+class Value(val n: Int) {
+    fun await(): Int = n
+}
+
+fun yield(): Int = 40
+
+fun async(block: () -> Int): Value = Value(block())
+
+fun main() {
+    val result = async { yield() + 2 }
+    println(result.await())
+}
