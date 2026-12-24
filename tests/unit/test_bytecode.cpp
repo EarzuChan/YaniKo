@@ -161,19 +161,19 @@ public fun main(): Int {
         ver90[7] = 0u;
         expectBadBytecode(ver90, "9.0");
 
-        auto ver120 = richYkb;
-        ver120[4] = 12u;
-        ver120[5] = 0u;
-        ver120[6] = 0u;
-        ver120[7] = 0u;
-        expectBadBytecode(ver120, "12.0");
+        auto ver130 = richYkb;
+        ver130[4] = 13u;
+        ver130[5] = 0u;
+        ver130[6] = 0u;
+        ver130[7] = 0u;
+        expectBadBytecode(ver130, "13.0");
 
-        auto ver1199 = richYkb;
-        ver1199[4] = 11u;
-        ver1199[5] = 0u;
-        ver1199[6] = 99u;
-        ver1199[7] = 0u;
-        expectBadBytecode(ver1199, "11.99");
+        auto ver1299 = richYkb;
+        ver1299[4] = 12u;
+        ver1299[5] = 0u;
+        ver1299[6] = 99u;
+        ver1299[7] = 0u;
+        expectBadBytecode(ver1299, "12.99");
     }
 
     // 2. 任意每 16 字节边界以及头尾逐字节截断：零崩溃、零泄漏、全部返回 YK_ERR_BAD_BYTECODE

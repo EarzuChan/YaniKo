@@ -4434,14 +4434,18 @@ void TypeChecker::resolveSupertypesAndCheckInterfaces(HirModule& mod) {
     (void)mod;
     for (size_t idx = 0; idx < m_ifaceOrder.size(); ++idx) {
         TypeId iid = m_ifaceOrder[idx];
-        if (m_interfaces[iid].resolved || m_interfaces[iid].supersResolved) {
+        if (m_interfaces[iid].resolved || m_interfaces[iid].supersResolved || m_interfaces[iid].resolving) {
             continue;
         }
         const AstTypeDecl* astDecl = m_interfaces[iid].astDecl;
         std::string srcFile = m_interfaces[iid].sourceFile;
         std::vector<TypeId> resolvedSupers;
         std::vector<SymTypeId> resolvedSuperSyms;
-        const SymEnvironment symEnv = enterOwnerSymEnvironment(astDecl, srcFile);
+        // 解析嵌套实参会重新进入本阶段，不可借用触发实例化的类型形参
+        m_interfaces[iid].resolving = true;
+        DeclarationScope scope(*this, m_types.get(iid).isLocal, !astDecl->typeParams.empty(), false);
+        m_typeParamStack.push_back(interfaceTypeScope(iid));
+        const SymEnvironment symEnv = enterOwnerSymEnvironment(astDecl, srcFile, iid);
         for (const auto& supTn : astDecl->superInterfaces) {
             TypeId supId = resolveTypeName(supTn, srcFile);
             if (!m_types.isValid(supId)) {
@@ -4455,6 +4459,7 @@ void TypeChecker::resolveSupertypesAndCheckInterfaces(HirModule& mod) {
             resolvedSuperSyms.push_back(m_symTypeActive ? resolveSymTypeName(supTn, srcFile) : concreteSym(supId));
         }
         auto& im2 = m_interfaces[iid];
+        im2.resolving = false;
         im2.supersResolved = true;
         im2.superIfaceSymTypes = std::move(resolvedSuperSyms);
         for (TypeId supId : resolvedSupers) {
@@ -4536,7 +4541,9 @@ void TypeChecker::resolveSupertypesAndCheckInterfaces(HirModule& mod) {
         }
         im.resolving = true;
         const auto& ast = *im.astDecl;
-        const SymEnvironment symEnv = enterOwnerSymEnvironment(&ast, im.sourceFile);
+        DeclarationScope scope(*this, m_types.get(iid).isLocal, !ast.typeParams.empty(), false);
+        m_typeParamStack.push_back(interfaceTypeScope(iid));
+        const SymEnvironment symEnv = enterOwnerSymEnvironment(&ast, im.sourceFile, iid);
         std::vector<SymTypeId> allSuperSyms;
         auto addSuperSym = [&](SymTypeId s) {
             if (!m_symTypes.isValid(s)) {
@@ -4685,6 +4692,9 @@ void TypeChecker::resolveSupertypesAndCheckInterfaces(HirModule& mod) {
                 im.slotRetSymTypes.push_back(ptSym);
             }
             pm.slotIdxGet = static_cast<uint32_t>(getIdx);
+            im.slots[getIdx].declaringInterface = iid;
+            im.slots[getIdx].declarationSlot = pm.slotIdxGet;
+            im.slotRetSymTypes[getIdx] = ptSym;
             if (f.getter.present && (f.getter.body != nullptr || (im.isDep && f.getter.hasStrippedBody))) {
                 FuncSig gsig;
                 gsig.name = m_types.get(iid).mangleName + ".<get-" + f.name + ">$default";
@@ -4726,6 +4736,9 @@ void TypeChecker::resolveSupertypesAndCheckInterfaces(HirModule& mod) {
                     im.slotRetSymTypes.push_back(concreteSym(m_types.unitType()));
                 }
                 pm.slotIdxSet = static_cast<uint32_t>(setIdx);
+                im.slots[setIdx].declaringInterface = iid;
+                im.slots[setIdx].declarationSlot = pm.slotIdxSet;
+                im.slotParamSymTypes[setIdx] = {ptSym};
                 if (f.setter.present && (f.setter.body != nullptr || (im.isDep && f.setter.hasStrippedBody))) {
                     std::string pName = f.setter.paramName.empty() ? "value" : f.setter.paramName;
                     FuncSig ssig;
@@ -4792,6 +4805,10 @@ void TypeChecker::resolveSupertypesAndCheckInterfaces(HirModule& mod) {
                 im.slotRetSymTypes.push_back(msRetSym);
             }
             ms.slotIdx = static_cast<uint32_t>(mIdx);
+            im.slots[mIdx].declaringInterface = iid;
+            im.slots[mIdx].declarationSlot = ms.slotIdx;
+            im.slotParamSymTypes[mIdx] = msParamSyms;
+            im.slotRetSymTypes[mIdx] = msRetSym;
             if (m.body != nullptr || (im.isDep && m.hasStrippedDefaultBody)) {
                 FuncSig dsig;
                 dsig.name = m_types.get(iid).mangleName + "." + m.name + "$default";
@@ -4888,7 +4905,9 @@ void TypeChecker::resolveSupertypesAndCheckInterfaces(HirModule& mod) {
             }
             ifaceSyms.push_back(s);
         };
-        const SymEnvironment symEnv = enterOwnerSymEnvironment(meta.astDecl, meta.sourceFile);
+        DeclarationScope scope(*this, m_types.get(tid).isLocal || m_types.get(tid).isAnonymous, !meta.typeParamBindings.empty(), false);
+        m_typeParamStack.push_back(GenericTypeArgScope{meta.typeParamBindings});
+        const SymEnvironment symEnv = enterOwnerSymEnvironment(meta.astDecl, meta.sourceFile, tid);
         for (size_t si = 0; si < meta.astDecl->superInterfaces.size(); ++si) {
             const auto& supTn = meta.astDecl->superInterfaces[si];
             const AstExpr* delExpr = (si < meta.astDecl->superDelegates.size()) ? meta.astDecl->superDelegates[si].get() : nullptr;
@@ -4901,6 +4920,8 @@ void TypeChecker::resolveSupertypesAndCheckInterfaces(HirModule& mod) {
                 diagError(meta.sourceFile, supTn.loc, "classes and structs cannot inherit from '" + m_types.nameOf(supId) + "'; only interfaces are supported");
                 continue;
             }
+            if (std::ranges::find(meta.directInterfaces, supId) == meta.directInterfaces.end())
+                meta.directInterfaces.push_back(supId);
             SymTypeId supSym = m_symTypeActive ? resolveSymTypeName(supTn, meta.sourceFile) : concreteSym(supId);
             addUniqueSym(supSym);
             const auto& supIm = m_interfaces[supId];
@@ -5610,7 +5631,8 @@ void TypeChecker::registerTypeMembers(TypeId tid, HirModule& mod) {
                     break;
                 }
             }
-            if (m.visibility == AstVisibility::Private || (m.visibility == AstVisibility::Internal && !mPubApi)) {
+            // 不可见的覆写仍占用接口槽，不能让消费方误选默认体；访问权限由使用点检查
+            if (!m.isOverride && (m.visibility == AstVisibility::Private || (m.visibility == AstVisibility::Internal && !mPubApi))) {
                 continue;
             }
         }
@@ -7409,7 +7431,8 @@ void TypeChecker::checkInterfaceDefaults(HirModule& mod) {
         ctx.symType = self.symType;
         m_state.enclosingThisStack.push_back(std::move(ctx));
     };
-    for (TypeId iid : m_ifaceOrder) {
+    for (size_t index = 0; index < m_ifaceOrder.size(); ++index) {
+        const TypeId iid = m_ifaceOrder[index];
         auto& im = m_interfaces[iid];
         if (im.isDep) {
             continue;
@@ -8089,6 +8112,7 @@ void TypeChecker::validateTypeInterfaceOverrides(StructMeta& meta, HirModule& mo
     bool isClass = (tInfo.kind == TypeKind::Class);
     const std::string& file = meta.sourceFile;
     const AstTypeDecl& stAst = *meta.astDecl;
+    const SymEnvironment symEnv = enterOwnerSymEnvironment(meta.astDecl, file, tid);
 
     auto addSynthBridge = [&](const std::string& name, std::vector<HirParam> params, TypeId retType, std::unique_ptr<HirExpr> body, uint32_t localCount) -> uint32_t {
         uint32_t id = static_cast<uint32_t>(m_funcSigs.size());
@@ -8112,7 +8136,8 @@ void TypeChecker::validateTypeInterfaceOverrides(StructMeta& meta, HirModule& mo
             sig.paramDefaults.push_back(nullptr);
         }
         m_funcSigs.push_back(std::move(sig));
-        m_funcChecked.push_back(true);
+        m_funcChecked.resize(id + 1u, false);
+        m_funcChecked[id] = true;
 
         HirFunction hf;
         hf.id = id;
@@ -8125,7 +8150,8 @@ void TypeChecker::validateTypeInterfaceOverrides(StructMeta& meta, HirModule& mo
         hf.isStructMethod = !isClass;
         hf.isClassMethod = isClass;
         hf.ownerStructType = tid;
-        hf.body = std::move(body);
+        if (!meta.isDep)
+            hf.body = std::move(body);
         hf.localCount = localCount;
         mod.functions.push_back(std::move(hf));
         return id;
@@ -8166,7 +8192,9 @@ void TypeChecker::validateTypeInterfaceOverrides(StructMeta& meta, HirModule& mo
         TypeId returnType = INVALID_TYPE_ID;
         TypeId firstIface = INVALID_TYPE_ID;
         std::vector<uint32_t> defaultFuncIds;
-        std::vector<size_t> delegateIndices; // 覆盖该槽位的 classDelegates 下标
+        StructMeta::MemberOrigin origin{};
+        std::vector<size_t> delegateIndices;
+        uint32_t delegateSlot = INVALID_LIR_ID;
         uint32_t resolvedFuncId = INVALID_LIR_ID;
     };
     std::vector<AggregatedSlot> aggSlots;
@@ -8189,48 +8217,9 @@ void TypeChecker::validateTypeInterfaceOverrides(StructMeta& meta, HirModule& mo
         }
         vec.push_back(v);
     };
-    auto addUniqueSz = [](std::vector<size_t>& vec, size_t v) {
-        for (size_t e : vec) {
-            if (e == v) {
-                return;
-            }
-        }
-        vec.push_back(v);
-    };
-    auto ifaceImplements = [&](TypeId subIface, TypeId targetIface) -> bool {
-        if (subIface == targetIface) {
-            return true;
-        }
-        auto it = m_interfaces.find(subIface);
-        if (it == m_interfaces.end()) {
-            return false;
-        }
-        for (TypeId sup : it->second.allSupers) {
-            if (sup == targetIface) {
-                return true;
-            }
-        }
-        return false;
-    };
 
     // 仅收集该类直接声明的接口（含传递父接口去重）：先按直接接口汇总，避免父接口被子接口覆写的默认方法重复计入冲突
-    std::vector<TypeId> directIfaces;
-    for (const auto& supTn : stAst.superInterfaces) {
-        TypeId supId = resolveTypeName(supTn, file);
-        if (m_types.isValid(supId) && m_types.get(supId).kind == TypeKind::Interface) {
-            bool seen = false;
-            for (TypeId existing : directIfaces) {
-                if (existing == supId) {
-                    seen = true;
-                    break;
-                }
-            }
-            if (!seen) {
-                directIfaces.push_back(supId);
-            }
-        }
-    }
-    for (TypeId diid : directIfaces) {
+    for (TypeId diid : meta.directInterfaces) {
         const auto& im = m_interfaces[diid];
         for (const auto& sl : im.slots) {
             int32_t aidx = findAggSlot(sl.kind, sl.name, sl.paramTypes);
@@ -8241,17 +8230,23 @@ void TypeChecker::validateTypeInterfaceOverrides(StructMeta& meta, HirModule& mo
                 as.paramTypes = sl.paramTypes;
                 as.returnType = sl.returnType;
                 as.firstIface = diid;
+                as.origin = {sl.declaringInterface, sl.declarationSlot};
                 aggSlots.push_back(std::move(as));
                 aidx = static_cast<int32_t>(aggSlots.size()) - 1;
             }
             auto& target = aggSlots[static_cast<size_t>(aidx)];
+            if (target.returnType != sl.returnType) {
+                diagError(file, stAst.loc, "incompatible inherited return types for '" + sl.name + "'");
+            }
             for (uint32_t dfid : sl.inheritedDefaults) {
                 addUniqueU32(target.defaultFuncIds, dfid);
             }
             // 检查哪些 classDelegates 覆盖了此直接接口的此槽位
             for (size_t cdi = 0; cdi < meta.classDelegates.size(); ++cdi) {
-                if (ifaceImplements(meta.classDelegates[cdi].ifaceType, sl.declaringInterface)) {
-                    addUniqueSz(target.delegateIndices, cdi);
+                if (meta.classDelegates[cdi].ifaceType == diid) {
+                    target.delegateIndices.push_back(cdi);
+                    target.delegateSlot = sl.slotIdx;
+                    target.origin = {sl.declaringInterface, sl.declarationSlot};
                 }
             }
         }
@@ -8280,34 +8275,17 @@ void TypeChecker::validateTypeInterfaceOverrides(StructMeta& meta, HirModule& mo
                     continue;
                 }
                 const auto& cdi = meta.classDelegates[as.delegateIndices[0]];
-                const auto& dim = m_interfaces[cdi.ifaceType];
-                uint32_t delSlotIdx = 0;
-                for (size_t si = 0; si < dim.slots.size(); ++si) {
-                    if (dim.slots[si].kind == InterfaceSlotSpec::Kind::Method && dim.slots[si].name == as.name && dim.slots[si].paramTypes == as.paramTypes) {
-                        delSlotIdx = static_cast<uint32_t>(si);
-                        break;
-                    }
-                }
-                const InterfaceMethodSig* origMs = nullptr;
-                auto findOrigMs = [&](TypeId iid) {
-                    for (const auto& ms : m_interfaces[iid].abstractMethods) {
-                        if (ms.name == as.name && ms.paramTypes == as.paramTypes) {
-                            origMs = &ms;
-                            return;
-                        }
-                    }
-                };
-                findOrigMs(cdi.ifaceType);
-                for (TypeId sup : dim.allSupers) {
-                    if (origMs != nullptr) {
-                        break;
-                    }
-                    findOrigMs(sup);
+                const uint32_t delSlotIdx = as.delegateSlot;
+                const auto& methods = m_interfaces.at(as.origin.iface).abstractMethods;
+                const auto method = std::ranges::find(methods, as.origin.slot, &InterfaceMethodSig::slotIdx);
+                if (method == methods.end()) {
+                    diagError(file, stAst.loc, "missing delegated declaration for '" + as.name + "'");
+                    continue;
                 }
                 std::vector<HirParam> fparams;
                 fparams.push_back(HirParam{0u, cdi.loc, "this", tid});
                 for (size_t pi = 0; pi < as.paramTypes.size(); ++pi) {
-                    std::string pname = (origMs != nullptr && pi < origMs->paramNames.size() && !origMs->paramNames[pi].empty()) ? origMs->paramNames[pi] : ("p" + std::to_string(pi));
+                    std::string pname = method->paramNames[pi];
                     fparams.push_back(HirParam{static_cast<uint32_t>(pi + 1u), cdi.loc, std::move(pname), as.paramTypes[pi]});
                 }
                 auto thisRef = std::make_unique<HirExpr>();
@@ -8355,16 +8333,18 @@ void TypeChecker::validateTypeInterfaceOverrides(StructMeta& meta, HirModule& mo
                 }
                 blk->stmts.push_back(std::move(st));
                 uint32_t fwdId = addSynthBridge("<delegate_" + as.name + ">", std::move(fparams), as.returnType, std::move(blk), static_cast<uint32_t>(1u + as.paramTypes.size()));
-                if (origMs != nullptr) {
-                    for (size_t pi = 0; pi < origMs->paramDefaults.size() && (pi + 1u) < m_funcSigs[fwdId].paramDefaults.size(); ++pi) {
-                        m_funcSigs[fwdId].paramDefaults[pi + 1u] = origMs->paramDefaults[pi];
-                    }
-                }
+                m_funcSigs[fwdId].visibility = method->astDecl->visibility;
+                m_funcSigs[fwdId].isOperator = method->isOperator;
+                m_funcSigs[fwdId].isInfix = method->isInfix;
+                for (size_t pi = 0; pi < method->paramDefaults.size(); ++pi)
+                    m_funcSigs[fwdId].paramDefaults[pi + 1u] = method->paramDefaults[pi];
                 as.resolvedFuncId = fwdId;
+                meta.inheritedMembers.emplace(fwdId, as.origin);
                 inheritedMethodsToRegister.push_back({as.name, fwdId});
             } else if (as.defaultFuncIds.size() == 1) {
                 as.resolvedFuncId = as.defaultFuncIds[0];
                 if (isClass) {
+                    meta.inheritedMembers.emplace(as.resolvedFuncId, as.origin);
                     inheritedMethodsToRegister.push_back({as.name, as.resolvedFuncId});
                 }
             } else if (as.defaultFuncIds.size() > 1) {
@@ -8406,7 +8386,7 @@ void TypeChecker::validateTypeInterfaceOverrides(StructMeta& meta, HirModule& mo
                 diagError(file, pm.loc, "interface 'var' property '" + ipname + "' cannot be overridden by 'val'");
             }
             propIsOverriding[ipname] = true;
-            if (isClass) {
+            if (isClass && !meta.isDep) {
                 if (pm.getterFuncId == INVALID_LIR_ID && pm.hasBackingField) {
                     auto thisRef = std::make_unique<HirExpr>();
                     thisRef->kind = HirExpr::Kind::ParamRef;
@@ -8479,15 +8459,11 @@ void TypeChecker::validateTypeInterfaceOverrides(StructMeta& meta, HirModule& mo
                 continue;
             }
             const auto& cdi = meta.classDelegates[as.delegateIndices[0]];
-            const auto& dim = m_interfaces[cdi.ifaceType];
-            uint32_t delGetSlot = 0;
-            uint32_t delSetSlot = 0;
-            for (size_t si = 0; si < dim.slots.size(); ++si) {
-                if (dim.slots[si].kind == InterfaceSlotSpec::Kind::PropGet && dim.slots[si].name == ipname) {
-                    delGetSlot = static_cast<uint32_t>(si);
-                } else if (dim.slots[si].kind == InterfaceSlotSpec::Kind::PropSet && dim.slots[si].name == ipname) {
-                    delSetSlot = static_cast<uint32_t>(si);
-                }
+            const uint32_t delGetSlot = as.delegateSlot;
+            const uint32_t delSetSlot = needSetter ? aggSlots[static_cast<size_t>(setAi)].delegateSlot : INVALID_LIR_ID;
+            if (needSetter && (delSetSlot == INVALID_LIR_ID || aggSlots[static_cast<size_t>(setAi)].delegateIndices != as.delegateIndices)) {
+                diagError(file, stAst.loc, "missing delegated setter for '" + ipname + "'");
+                continue;
             }
             {
                 auto thisRef = std::make_unique<HirExpr>();
@@ -8581,11 +8557,15 @@ void TypeChecker::validateTypeInterfaceOverrides(StructMeta& meta, HirModule& mo
             aggSlots[static_cast<size_t>(setAi)].resolvedFuncId = resSetFn;
         }
         if (isClass && resGetFn != INVALID_LIR_ID) {
-            inheritedPropsToRegister.push_back({ipname, as.firstIface, as.returnType, !needSetter, resGetFn, resSetFn});
+            inheritedPropsToRegister.push_back({ipname, as.origin.iface, as.returnType, !needSetter, resGetFn, resSetFn});
+            meta.inheritedMembers.emplace(resGetFn, as.origin);
+            if (needSetter && resSetFn != INVALID_LIR_ID)
+                meta.inheritedMembers.emplace(resSetFn, aggSlots[static_cast<size_t>(setAi)].origin);
         }
     }
 
-    if (isClass) {
+    // 依赖类型仅导入成员契约，分派表由其所属模块生成
+    if (isClass && !meta.isDep) {
         for (TypeId iid : tInfo.implementedInterfaces) {
             const auto& im = m_interfaces[iid];
             ITableInfo iti;
@@ -8630,7 +8610,6 @@ void TypeChecker::validateTypeInterfaceOverrides(StructMeta& meta, HirModule& mo
             overloads.push_back(fid);
         }
     }
-    const SymEnvironment symEnv = enterOwnerSymEnvironment(meta.astDecl, file);
     for (const auto& [pname, iface, ptype, pIsVal, gfn, sfn] : inheritedPropsToRegister) {
         if (meta.props.find(pname) == meta.props.end()) {
             PropMeta pm;
@@ -8652,8 +8631,36 @@ void TypeChecker::validateTypeInterfaceOverrides(StructMeta& meta, HirModule& mo
             meta.propOrder.push_back(pname);
         }
     }
+    // 同一聚合槽可由一个接口声明、另一个接口提供默认体，按选定的实现回到实际声明
+    for (auto& [id, origin] : meta.inheritedMembers) {
+        const auto owner = m_funcSigs[id].ownerStructType;
+        if (owner == tid)
+            continue;
+        const auto& slots = m_interfaces.at(owner).slots;
+        const auto source = std::ranges::find(slots, id, &InterfaceSlotSpec::defaultFuncId);
+        if (source == slots.end()) {
+            diagError(file, stAst.loc, "missing interface default declaration");
+            continue;
+        }
+        origin = {owner, source->declarationSlot};
+    }
+    projectInheritedMembers(meta);
+    // 转发函数属于实现类，声明接口的符号形参须先换到实现类的环境中
+    for (const auto& [id, origin] : meta.inheritedMembers) {
+        auto& sig = m_funcSigs[id];
+        if (sig.ownerStructType != tid || !m_symTypeActive)
+            continue;
+        const auto& iface = m_interfaces.at(origin.iface);
+        const auto self = enclosingTypeSym(tid);
+        sig.ownerSymType = self;
+        sig.paramSymTypes = {self};
+        for (auto param : iface.slotParamSymTypes.at(origin.slot))
+            sig.paramSymTypes.push_back(substituteOwnerSymType(param, self, origin.iface));
+        sig.returnSymType = substituteOwnerSymType(iface.slotRetSymTypes.at(origin.slot), self, origin.iface);
+        fillFuncLogicalKeysFromSym(mod.functions[id], sig.paramSymTypes, sig.returnSymType, false);
+    }
 
-    if (isClass) {
+    if (isClass && !meta.isDep) {
         m_types.setTypeITable(tid, std::move(itable));
     }
 }
@@ -10864,6 +10871,8 @@ void TypeChecker::checkFunction(uint32_t funcId, HirModule& mod) {
     std::unordered_map<std::string, TypeId> mergedBindings;
     if (auto oit = m_structs.find(ownerStructType); m_types.isValid(ownerStructType) && oit != m_structs.end())
         mergedBindings = oit->second.typeParamBindings;
+    else if (m_interfaces.contains(ownerStructType))
+        mergedBindings = interfaceTypeScope(ownerStructType).bindings;
     for (const auto& [name, type] : m_funcSigs[funcId].typeParamBindings)
         mergedBindings[name] = type;
     DeclarationScope declaration(*this, isLocalOwner, !mergedBindings.empty(), !isLocalOwner);
@@ -11383,55 +11392,8 @@ void TypeChecker::checkDeclarations(const std::vector<ModuleFileInput>& files, H
     size_t baseTypeCount = m_typeOrder.size();
     for (size_t ti = 0; ti < baseTypeCount; ++ti) {
         auto& meta = m_structs[m_typeOrder[ti]];
-        if (!meta.isDep && meta.typeParamBindings.empty()) {
-            validateTypeInterfaceOverrides(meta, mod);
-        } else if (meta.isDep) {
-            // 为导入的依赖类型同步从父接口继承的默认方法与计算属性，供具体类型实例直接调用
-            for (TypeId iid : m_types.get(meta.typeId).implementedInterfaces) {
-                const auto& iim = m_interfaces[iid];
-                for (const auto& sl : iim.slots) {
-                    if (!sl.hasDefault || sl.defaultFuncId == INVALID_LIR_ID) {
-                        continue;
-                    }
-                    if (sl.kind == InterfaceSlotSpec::Kind::Method) {
-                        auto& ovs = meta.methodOverloads[sl.name];
-                        bool exists = false;
-                        for (uint32_t efid : ovs) {
-                            if (m_funcSigs[efid].paramTypes.size() == 1u + sl.paramTypes.size()) {
-                                exists = true;
-                                break;
-                            }
-                        }
-                        if (!exists) {
-                            ovs.push_back(sl.defaultFuncId);
-                        }
-                    } else if (sl.kind == InterfaceSlotSpec::Kind::PropGet && meta.props.find(sl.name) == meta.props.end()) {
-                        uint32_t setFn = INVALID_LIR_ID;
-                        for (const auto& sl2 : iim.slots) {
-                            if (sl2.kind == InterfaceSlotSpec::Kind::PropSet && sl2.name == sl.name && sl2.hasDefault) {
-                                setFn = sl2.defaultFuncId;
-                                break;
-                            }
-                        }
-                        PropMeta pm;
-                        pm.name = sl.name;
-                        pm.loc = meta.astDecl->loc;
-                        pm.visibility = AstVisibility::Public;
-                        pm.setterVisibility = AstVisibility::Public;
-                        pm.isVal = (setFn == INVALID_LIR_ID);
-                        pm.hasBackingField = false;
-                        pm.type = sl.returnType;
-                        pm.hasCustomGetter = true;
-                        pm.hasCustomSetter = !pm.isVal;
-                        pm.getterFuncId = sl.defaultFuncId;
-                        pm.setterFuncId = setFn;
-                        meta.props.emplace(sl.name, std::move(pm));
-                        meta.propOrder.push_back(sl.name);
-                    }
-                }
-            }
-        }
         if (meta.typeParamBindings.empty()) {
+            validateTypeInterfaceOverrides(meta, mod);
             synthesizeTypeSpecialMembers(meta, mod);
         }
     }

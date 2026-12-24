@@ -1,0 +1,67 @@
+class Item(val n: Int)
+
+interface Cell<E> {
+    var value: E
+    fun get(): E
+    fun echo(): E {
+        val result: E = get()
+        return result
+    }
+    fun accept(x: E) { value = x }
+}
+
+class Direct(override var value: Item) : Cell<Item> {
+    override fun get(): Item = value
+}
+
+interface Reverse<X, Y> : Cell<Y>
+
+class Generic<E : AnyRef, T : AnyRef>(override var value: T) : Reverse<E, T> {
+    override fun get(): T = value
+}
+
+class Wrapper(inner: Cell<Item>) : Cell<Item> by inner
+class Forward<T : AnyRef>(inner: Reverse<String, T>) : Reverse<String, T> by inner
+
+class Box<T>(val item: T)
+
+interface Select<A> {
+    fun pick(x: A): A = x
+    fun pick(x: Int): Int = x
+    fun maybe(x: A?): A? = x
+}
+
+interface Nested<T> : Select<Box<T>>
+class Reader : Nested<Item>
+class Text : Select<String>
+
+fun main() {
+    val d = Direct(Item(1))
+    val i: Cell<Item> = d
+    println(d.echo().n)
+    val write: (Item) -> Unit = d::accept
+    write(Item(2))
+    println(i.echo().n)
+    val unbound: (Direct, Item) -> Unit = Direct::accept
+    unbound(d, Item(3))
+    val read = d::echo
+    println(read().n)
+    val w = Wrapper(i)
+    w.value = Item(4)
+    println(w.get().n)
+    val g = Generic<String, Item>(Item(5))
+    println(g.echo().n)
+    val put = g::accept
+    put(Item(6))
+    val f = Forward<Item>(g)
+    println(f.value.n)
+    f.accept(Item(7))
+    println(g.get().n)
+    val reader = Reader()
+    val select: (Box<Item>) -> Box<Item> = reader::pick
+    println(select(Box(Item(8))).item.n)
+    println(reader.pick(9))
+    val nullable = reader::maybe
+    println(nullable(null) == null)
+    println(Text().pick("ok"))
+}

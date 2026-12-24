@@ -504,7 +504,7 @@ YK_TEST(unproven_body_flag_and_compat_plan) {
         YK_ASSERT_TRUE(res != nullptr && yk_compile_succeeded(res.get()) == 1);
         size_t sz = 0;
         const uint8_t* ptr = yk_compile_output_bytes(res.get(), &sz);
-        YK_ASSERT_TRUE(ptr != nullptr && sz > 8u && ptr[4] == 11u && ptr[6] == 0u);
+        YK_ASSERT_TRUE(ptr != nullptr && sz > 8u && ptr[4] == 12u && ptr[6] == 0u);
         char err[256] = {};
         YkVmModule* mod = ykvm_load_module(ptr, sz, err, sizeof(err));
         YK_ASSERT_TRUE(mod != nullptr);

@@ -618,3 +618,92 @@ fun main(): Int {
         YK_ASSERT_CONTAINS(std::string(lastErr), "USED_COMP");
     }
 }
+
+YK_TEST(interface_member_argument_contracts) {
+    const std::string source = R"(
+class Item
+interface Sink<T> {
+    fun store(x: T)
+    fun accept(x: T) { store(x) }
+}
+class D : Sink<Item> {
+    override fun store(x: Item) {}
+}
+class Explicit : Sink<Item> {
+    override fun store(x: Item) {}
+    override fun accept(x: Item) {}
+}
+interface Reverse<A, B> : Sink<B>
+class PairSink<T : AnyRef, U : AnyRef> : Reverse<U, T> {
+    override fun store(x: T) {}
+    fun own(x: T) {}
+}
+class Wrapper(s: Sink<Item>) : Sink<Item> by s
+)";
+    const std::string main = R"(
+fun main() {
+    val d = D()
+    val i: Sink<Item> = d
+    val p = PairSink<Item, String>()
+)";
+    auto reject = [&](const std::string& body, const std::string& reason, bool declaration = false) {
+        DiagnosticEngine diag("Main.yk");
+        checkWithStd("consumer", "Main.yk", {{"consumer", "Main.yk", false, true, source + (declaration ? body : main + body + "\n}")}}, diag);
+        if (!diag.hasErrors() || diag.items().front().message.find(reason) == std::string::npos) {
+            throw test::TestFailure(body + (diag.hasErrors() ? diag.items().front().message : " accepted"));
+        }
+    };
+    for (auto body : {"d.accept(\"x\")", "val f = d::accept; f(\"x\")", "val f = D::accept; f(d, \"x\")", "i.accept(\"x\")", "val f = i::accept; f(\"x\")", "Explicit().accept(\"x\")", "p.accept(\"x\")", "val f = p::accept; f(\"x\")",
+                      "val f = p::own; f(\"x\")", "Wrapper(d).accept(\"x\")"}) {
+        reject(body, "argument type mismatch: expected 'Item', got 'String'");
+    }
+    reject("val f: (String) -> Unit = d::accept", "no matching overload");
+    reject("class Bad : Sink<Item> { override fun store(x: String) {} }", "does not implement interface method 'store'", true);
+    reject("class Wrong(s: Sink<String>) : Sink<Item> by s", "delegate expression type 'Sink<String>' does not implement interface 'Sink<Item>'", true);
+    reject("interface Left : Sink<Item>\ninterface Right : Sink<Item>\nclass Both(l: Left, r: Right) : Left by l, Right by r", "multiple delegated interfaces provide it", true);
+    reject("class Inside : Sink<Item> { override fun store(x: Item) {}\nfun call() { accept(\"x\") } }", "argument type mismatch: expected 'Item', got 'String'", true);
+}
+
+YK_TEST(interface_member_source_dependencies) {
+    const std::string api = R"(
+namespace model
+public class Item(public val n: Int)
+public interface Source<E> {
+    public fun get(): E
+    public fun echo(x: E): E = x
+    public fun echo(x: Int): Int = x
+}
+public class Local : Source<Item> {
+    public override fun get(): Item = Item(8)
+}
+public class Hidden : Source<Item> {
+    override fun get(): Item = Item(1)
+    override fun echo(x: Item): Item = Item(2)
+}
+public class Proxy(inner: Source<Item>) : Source<Item> by inner
+)";
+    auto check = [&](const std::string& body, const std::string& error) {
+        DiagnosticEngine diag("Consumer.yk");
+        checkWithStd("consumer", "Consumer.yk", {{"model", "Model.yk", true, true, api}, {"consumer", "Consumer.yk", false, true, "namespace consumer\nimport model.*\nfun main() { " + body + " }"}}, diag);
+        YK_ASSERT_TRUE(diag.hasErrors());
+        YK_ASSERT_CONTAINS(diag.items().front().message, error);
+    };
+    TempDirGuard tmp("interface_members");
+    writeLfFile(tmp.dir / "model/yaniko.module.yaml", "name: model\n");
+    writeLfFile(tmp.dir / "model/src/Model.yk", api);
+    writeLfFile(tmp.dir / "consumer/yaniko.module.yaml", "name: consumer\ndependencies:\n  model: ../model\n");
+    writeLfFile(tmp.dir / "consumer/src/Main.yk", R"(
+import model.*
+fun main(): Int {
+    val f: (Item) -> Item = Local()::echo
+    return f(Proxy(Local()).get()).n + Local().echo(9)
+}
+)");
+    for (auto mode : {L"", L"--aot "}) {
+        auto result = runCmdCapture(L"\"" + (fs::path(YK_DEFAULT_BIN_DIR) / "yani.exe").wstring() + L"\" run " + mode + L"\"" + (tmp.dir / "consumer").wstring() + L"\"");
+        YK_ASSERT_EQ(result.exitCode, 17);
+    }
+    check("Hidden().echo(Item(3))", "cannot access internal method 'echo'");
+    check("Local().echo(\"bad\")", "argument type mismatch");
+    check("val f: (String) -> Item = Proxy(Local())::echo", "no matching overload");
+}

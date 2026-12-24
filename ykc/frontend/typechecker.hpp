@@ -459,12 +459,19 @@ private:
         std::unordered_map<std::string, std::vector<ExtensionPropMeta>> memberExtProps;
         // 泛型共享视图：记录逻辑字段类型与逻辑方法返回类型，物理实现指向 canonicalTypeId
         std::unordered_map<std::string, TypeId> logicalFieldTypes;
+        // 执行目标仅在给定接收者视图内唯一，保留声明接口与该声明中的槽
+        struct MemberOrigin {
+            TypeId iface;
+            uint32_t slot;
+        };
+        std::unordered_map<uint32_t, MemberOrigin> inheritedMembers;
         std::unordered_map<uint32_t, TypeId> logicalMethodRetTypes;
         std::unordered_map<uint32_t, std::vector<TypeId>> logicalMethodParamTypes;
         std::unordered_map<uint32_t, std::vector<TypeId>> logicalEnumVariantFieldTypes;
         std::unordered_map<std::string, TypeId> typeParamBindings;
         std::vector<SymTypeId> fieldSymTypes;
         std::vector<std::vector<SymTypeId>> enumVariantFieldSymTypes;
+        std::vector<TypeId> directInterfaces;
         std::vector<SymTypeId> superIfaceSymTypes;
         std::string ownerModule;
         std::string ownerNamespace;
@@ -669,6 +676,7 @@ private:
         bool hasDefault = false;
         uint32_t defaultFuncId = INVALID_LIR_ID;
         std::vector<uint32_t> inheritedDefaults;
+        uint32_t declarationSlot = INVALID_LIR_ID;
     };
 
     struct InterfaceMeta {
@@ -993,6 +1001,8 @@ private:
     void checkExtensionPropBodies(HirModule& mod);
     ExtPropMatch lookupExtensionProp(TypeId recvType, const std::string& propName, const SourceLoc& loc);
     ExtFuncMatch resolveExtensionCall(TypeId recvType, const std::string& fnName, const std::vector<AstCallArgView>& args, const SourceLoc& loc);
+    void projectInheritedMembers(StructMeta& meta);
+    FuncSig logicalMethod(const StructMeta& meta, uint32_t id) const;
     void validateTypeInterfaceOverrides(StructMeta& meta, HirModule& mod);
     void resolveOneTypeDelegatedProperties(TypeId tid, bool preserveOuterState, HirModule& mod);
     void resolveDelegatedMemberProperties(HirModule& mod);

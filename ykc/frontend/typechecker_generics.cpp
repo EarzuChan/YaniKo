@@ -17,6 +17,44 @@ TypeChecker::GenericTypeArgScope TypeChecker::interfaceTypeScope(TypeId id) cons
     return scope;
 }
 
+TypeChecker::FuncSig TypeChecker::logicalMethod(const StructMeta& meta, uint32_t id) const {
+    FuncSig sig = m_funcSigs[id];
+    if (auto it = meta.logicalMethodParamTypes.find(id); it != meta.logicalMethodParamTypes.end())
+        sig.paramTypes = it->second;
+    if (auto it = meta.logicalMethodRetTypes.find(id); it != meta.logicalMethodRetTypes.end())
+        sig.returnType = it->second;
+    return sig;
+}
+
+void TypeChecker::projectInheritedMembers(StructMeta& meta) {
+    const auto& interfaces = m_types.get(meta.typeId).implementedInterfaces;
+    for (auto& [id, origin] : meta.inheritedMembers) {
+        const auto* decl = m_interfaces.at(origin.iface).astDecl;
+        TypeId view = INVALID_TYPE_ID;
+        for (TypeId candidate : interfaces) {
+            if (m_interfaces.at(candidate).astDecl != decl)
+                continue;
+            if (m_types.isValid(view) && view != candidate) {
+                diagError(meta.sourceFile, meta.astDecl->loc, "ambiguous inherited interface signature");
+                return;
+            }
+            view = candidate;
+        }
+        if (!m_types.isValid(view) || origin.slot >= m_interfaces.at(view).slots.size()) {
+            diagError(meta.sourceFile, meta.astDecl->loc, "missing inherited interface signature");
+            continue;
+        }
+        origin.iface = view;
+        const auto& slot = m_interfaces.at(view).slots[origin.slot];
+        auto& params = meta.logicalMethodParamTypes[id];
+        params = {meta.typeId};
+        params.insert(params.end(), slot.paramTypes.begin(), slot.paramTypes.end());
+        meta.logicalMethodRetTypes[id] = slot.returnType;
+        if (slot.kind == InterfaceSlotSpec::Kind::PropGet)
+            meta.logicalFieldTypes[slot.name] = slot.returnType;
+    }
+}
+
 namespace {
 
 bool isBareZeroedCallAst(const AstExpr* expr) {
@@ -2380,55 +2418,9 @@ TypeId TypeChecker::instantiateGenericType(const std::string& baseName, const st
                 registerTypeMembers(canonTid, *m_hirMod);
                 synthesizeTypeSpecialMembers(m_structs[canonTid], *m_hirMod);
                 resolveOneTypeDelegatedProperties(canonTid, true, *m_hirMod);
-                if (!canonIsExternalShared) {
-                    validateTypeInterfaceOverrides(m_structs[canonTid], *m_hirMod);
+                validateTypeInterfaceOverrides(m_structs[canonTid], *m_hirMod);
+                if (!canonIsExternalShared)
                     m_pendingGenericTypeBodies.push_back(PendingGenericTypeBody{canonTid, scope.bindings});
-                } else {
-                    auto& cmeta = m_structs[canonTid];
-                    for (TypeId iid : m_types.get(canonTid).implementedInterfaces) {
-                        const auto& iim = m_interfaces[iid];
-                        for (const auto& sl : iim.slots) {
-                            if (!sl.hasDefault || sl.defaultFuncId == INVALID_LIR_ID) {
-                                continue;
-                            }
-                            if (sl.kind == InterfaceSlotSpec::Kind::Method) {
-                                auto& ovs = cmeta.methodOverloads[sl.name];
-                                bool exists = false;
-                                for (uint32_t efid : ovs) {
-                                    if (m_funcSigs[efid].paramTypes.size() == 1u + sl.paramTypes.size()) {
-                                        exists = true;
-                                        break;
-                                    }
-                                }
-                                if (!exists) {
-                                    ovs.push_back(sl.defaultFuncId);
-                                }
-                            } else if (sl.kind == InterfaceSlotSpec::Kind::PropGet && cmeta.props.find(sl.name) == cmeta.props.end()) {
-                                uint32_t setFn = INVALID_LIR_ID;
-                                for (const auto& sl2 : iim.slots) {
-                                    if (sl2.kind == InterfaceSlotSpec::Kind::PropSet && sl2.name == sl.name && sl2.hasDefault) {
-                                        setFn = sl2.defaultFuncId;
-                                        break;
-                                    }
-                                }
-                                PropMeta pm;
-                                pm.name = sl.name;
-                                pm.loc = decl.loc;
-                                pm.visibility = AstVisibility::Public;
-                                pm.setterVisibility = AstVisibility::Public;
-                                pm.isVal = (setFn == INVALID_LIR_ID);
-                                pm.hasBackingField = false;
-                                pm.type = sl.returnType;
-                                pm.hasCustomGetter = true;
-                                pm.hasCustomSetter = !pm.isVal;
-                                pm.getterFuncId = sl.defaultFuncId;
-                                pm.setterFuncId = setFn;
-                                cmeta.props.emplace(sl.name, std::move(pm));
-                                cmeta.propOrder.push_back(sl.name);
-                            }
-                        }
-                    }
-                }
             }
         }
         m_symTypeParamStack.pop_back();
@@ -2442,6 +2434,9 @@ TypeId TypeChecker::instantiateGenericType(const std::string& baseName, const st
         m_usedGenericInstTypes.insert(canonTid);
         return canonTid;
     }
+    // 构建规范实例会递归解析其他类型的父接口，期间可能已登记同一逻辑视图
+    if (auto existing = m_genericTypeInstCache.find(displayKey); existing != m_genericTypeInstCache.end())
+        return existing->second;
 
     // 2. 存在被共享的引用类型实参：创建逻辑视图类型（共享 canonTid 的物理布局、YkTypeDesc、TypeId 和方法代码）
     std::string viewDisplay = formatDisplayName(rawArgs);
@@ -2481,6 +2476,7 @@ TypeId TypeChecker::instantiateGenericType(const std::string& baseName, const st
                 if (pit != vim.abstractProps.end()) {
                     TypeId lpt = resolveTypeName(bf.typeAnnot, tmpl.sourceFile);
                     pit->second.type = lpt;
+                    pit->second.declaringInterface = viewTid;
                     if (pit->second.slotIdxGet < vim.slots.size()) {
                         vim.slots[pit->second.slotIdxGet].returnType = lpt;
                     }
@@ -2507,24 +2503,22 @@ TypeId TypeChecker::instantiateGenericType(const std::string& baseName, const st
                 vim.slots[ms.slotIdx].returnType = ms.returnType;
             }
         }
-        for (size_t si = 0; si < vim.slots.size(); ++si) {
-            auto& sl = vim.slots[si];
-            if (m_types.canonicalOf(sl.declaringInterface) == canonTid) {
+        for (auto& sl : vim.slots) {
+            const auto* owner = m_interfaces.at(sl.declaringInterface).astDecl;
+            if (owner == &decl) {
+                sl.declaringInterface = viewTid;
                 continue;
             }
-            for (TypeId supViewId : vim.allSupers) {
-                if (m_types.canonicalOf(supViewId) == m_types.canonicalOf(sl.declaringInterface)) {
-                    const auto& supIm = m_interfaces[supViewId];
-                    for (const auto& supSl : supIm.slots) {
-                        if (supSl.kind == sl.kind && supSl.name == sl.name && m_types.canonicalOf(supSl.declaringInterface) == m_types.canonicalOf(sl.declaringInterface) && supSl.paramTypes.size() == sl.paramTypes.size()) {
-                            sl.paramTypes = supSl.paramTypes;
-                            sl.returnType = supSl.returnType;
-                            break;
-                        }
-                    }
-                    break;
-                }
+            // 父槽在子接口中可重新编号，按原声明及其声明槽投影，不能按重载名和参数个数猜测
+            const auto parent = std::ranges::find_if(vim.allSupers, [&](TypeId id) { return m_interfaces.at(id).astDecl == owner; });
+            if (parent == vim.allSupers.end() || sl.declarationSlot >= m_interfaces.at(*parent).slots.size()) {
+                diagError(tmpl.sourceFile, decl.loc, "missing inherited interface slot for '" + sl.name + "'");
+                continue;
             }
+            const auto& source = m_interfaces.at(*parent).slots[sl.declarationSlot];
+            sl.declaringInterface = *parent;
+            sl.paramTypes = source.paramTypes;
+            sl.returnType = source.returnType;
         }
         m_types.setTypeInterfaces(viewTid, std::move(implIfaces));
         m_interfaces.emplace(viewTid, std::move(vim));
@@ -2578,32 +2572,20 @@ TypeId TypeChecker::instantiateGenericType(const std::string& baseName, const st
                 vmeta.logicalEnumVariantFieldTypes[static_cast<uint32_t>(vi)] = std::move(fts);
             }
         }
-        // 继承来的默认方法以其声明接口的形参书写，须在该接口按本视图展开后的环境中解析，不能借用本类型的同名形参
-        auto inheritedFrom = [&](TypeId declOwner) -> TypeId {
-            const auto owner = m_interfaces.find(declOwner);
-            if (owner == m_interfaces.end()) {
-                return INVALID_TYPE_ID;
-            }
-            const auto& ifaces = m_types.get(viewTid).implementedInterfaces;
-            const auto it = std::ranges::find_if(ifaces, [&](TypeId id) { return m_interfaces.contains(id) && m_interfaces.at(id).astDecl == owner->second.astDecl; });
-            return it != ifaces.end() ? *it : INVALID_TYPE_ID;
-        };
+        projectInheritedMembers(vmeta);
         // 记录成员方法的逻辑参数与返回类型
         for (const auto& kv : vmeta.methodOverloads) {
             for (uint32_t fid : kv.second) {
                 // 值拷贝 FuncSig，防止后续闭包适配器构建或类型转换扩容 m_funcSigs 导致引用悬空
                 FuncSig sig = m_funcSigs[fid];
-                if (sig.astDecl != nullptr) {
-                    const TypeId iface = inheritedFrom(sig.ownerStructType);
-                    const std::string& declFile = m_types.isValid(iface) ? sig.sourceFile : tmpl.sourceFile;
-                    m_typeParamStack.push_back(m_types.isValid(iface) ? interfaceTypeScope(iface) : GenericTypeArgScope{});
+                if (sig.astDecl != nullptr && !vmeta.inheritedMembers.contains(fid)) {
+                    const std::string& declFile = tmpl.sourceFile;
                     std::vector<TypeId> lps;
                     lps.push_back(viewTid);
                     for (const auto& p : sig.astDecl->params) {
                         lps.push_back(resolveTypeName(p.type, declFile));
                     }
                     const TypeId logicalRet = sig.astDecl->hasReturnType ? resolveTypeName(sig.astDecl->returnType, declFile) : INVALID_TYPE_ID;
-                    m_typeParamStack.pop_back();
                     vmeta.logicalMethodParamTypes[fid] = std::move(lps);
                     if (sig.astDecl->hasReturnType) {
                         vmeta.logicalMethodRetTypes[fid] = logicalRet;

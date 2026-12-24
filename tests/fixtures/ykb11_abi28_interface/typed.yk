@@ -1,0 +1,16 @@
+interface Sink<T> {
+    fun store(x:T)
+    fun accept(x:T) { store(x) }
+}
+class Item(val n:Int)
+class D : Sink<Item> {
+    var v:Item = Item(1)
+    override fun store(x:Item){ v=x }
+}
+fun main(){
+    val d=D()
+    d.accept("x")
+    val typed:Item=d.v
+    val result:AnyRef=typed
+    println(result is String)
+}

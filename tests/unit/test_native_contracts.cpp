@@ -171,8 +171,8 @@ YK_TEST(legacy_version_and_std_internal_native_rejection) {
         const uint8_t* ptr = yk_compile_output_bytes(res.get(), &sz);
         std::vector<uint8_t> legacyYkb(ptr, ptr + sz);
         YK_ASSERT_TRUE(legacyYkb.size() > 8u);
-        // 校验当前产物头版本号为 11.0（共享泛型体关系未证门控），再篡改为旧 0.17
-        YK_ASSERT_EQ(legacyYkb[4], 11u);
+        // 校验当前产物头版本号为 12.0（泛型接口成员契约），再篡改为旧 0.17
+        YK_ASSERT_EQ(legacyYkb[4], 12u);
         YK_ASSERT_EQ(legacyYkb[5], 0u);
         YK_ASSERT_EQ(legacyYkb[6], 0u);
         YK_ASSERT_EQ(legacyYkb[7], 0u);

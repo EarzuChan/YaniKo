@@ -48,9 +48,9 @@ namespace {
 
 namespace fs = std::filesystem;
 
-static_assert(YK_RUNTIME_ABI_VERSION == 28u, "YK_RUNTIME_ABI_VERSION == 28 (AOT layout unchanged)");
-static_assert(YK_BYTECODE_MAJOR_VERSION == 11u, "Transitive shared generic body update gate requires bytecode major version 11");
-static_assert(YK_YKB_FORMAT_MAJOR == 11u && YK_YKB_FORMAT_MINOR == 0u, "Transitive shared generic body update gate requires .ykb format 11.0");
+static_assert(YK_RUNTIME_ABI_VERSION == 29u, "YK_RUNTIME_ABI_VERSION == 29 (interface member contracts)");
+static_assert(YK_BYTECODE_MAJOR_VERSION == 12u, "Interface member contract validation requires bytecode major version 12");
+static_assert(YK_YKB_FORMAT_MAJOR == 12u && YK_YKB_FORMAT_MINOR == 0u, "Interface member contract validation requires .ykb format 12.0");
 static_assert(sizeof(YkTypeWitness) == 24u, "YkTypeWitness must remain 24 bytes");
 
 inline YkStatus callExport0(YkSpace* sp, const char* mod, const char* fn, const char* retSig, void* ret) {

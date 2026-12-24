@@ -1952,8 +1952,17 @@ std::vector<HirCallArgInit> TypeChecker::checkAndOrderCallArgs(const std::vector
     if (hasDefaults && inlineCalleeSig)
         defaultScope.bindings = inlineCalleeSig->typeParamBindings;
     if (hasDefaults && paramOffset && !inParamTypes.empty()) {
-        if (auto owner = m_structs.find(inParamTypes.front()); owner != m_structs.end())
-            defaultScope.bindings.insert(owner->second.typeParamBindings.begin(), owner->second.typeParamBindings.end());
+        if (auto owner = m_structs.find(inParamTypes.front()); owner != m_structs.end()) {
+            const auto& origins = owner->second.inheritedMembers;
+            if (inlineCalleeSig && origins.contains(inlineCalleeSig->id)) {
+                const auto iface = origins.at(inlineCalleeSig->id).iface;
+                defaultScope = interfaceTypeScope(iface);
+                calleeFile = m_interfaces.at(iface).sourceFile;
+                defaultOwner = m_interfaces.at(iface).ownerModule;
+            } else {
+                defaultScope.bindings.insert(owner->second.typeParamBindings.begin(), owner->second.typeParamBindings.end());
+            }
+        }
         if (!inlineCalleeSig)
             if (auto iface = m_interfaces.find(inParamTypes.front()); iface != m_interfaces.end()) {
                 calleeFile = iface->second.sourceFile;
@@ -5151,7 +5160,7 @@ std::unique_ptr<HirExpr> TypeChecker::checkFuncRefExpr(const AstExpr& expr, Type
                     if (!m_funcChecked[mid] && m_funcSigs[mid].astDecl != nullptr) {
                         checkFunction(mid, *m_hirMod);
                     }
-                    const auto& sig = m_funcSigs[mid];
+                    const auto sig = logicalMethod(meta, mid);
                     std::vector<TypeId> up(sig.paramTypes.begin() + 1, sig.paramTypes.end());
                     if (matchesExpSig(up, sig.returnType)) {
                         matches.push_back(mid);
@@ -5165,7 +5174,7 @@ std::unique_ptr<HirExpr> TypeChecker::checkFuncRefExpr(const AstExpr& expr, Type
                     diagError(m_currentFile, expr.loc, "overload resolution ambiguity for method reference '::" + name + "'");
                     return errOut();
                 }
-                const auto& sig = m_funcSigs[matches[0]];
+                const auto sig = logicalMethod(meta, matches[0]);
                 checkMemberOrCtorVisibility(meta, sig, "method '" + name + "' on type '" + tctx.typeLabel + "'", expr.loc);
                 if (sig.isMutating) {
                     diagError(m_currentFile, expr.loc, "cannot create function reference to 'mutating fun " + name + "'");
@@ -5199,7 +5208,7 @@ std::unique_ptr<HirExpr> TypeChecker::checkFuncRefExpr(const AstExpr& expr, Type
                         call->kind = HirExpr::Kind::MethodCall;
                         call->loc = expr.loc;
                         call->symbolId = sig.id;
-                        call->type = sig.returnType;
+                        call->type = m_funcSigs[sig.id].returnType;
                         call->object = std::move(recvGet);
                         for (size_t pi = 0; pi < up.size(); ++pi) {
                             auto pRef = std::make_unique<HirExpr>();
@@ -5209,7 +5218,7 @@ std::unique_ptr<HirExpr> TypeChecker::checkFuncRefExpr(const AstExpr& expr, Type
                             pRef->type = up[pi];
                             call->callArgs.push_back(HirCallArgInit{static_cast<uint32_t>(1u + pi), std::move(pRef)});
                         }
-                        return call;
+                        return wrapUncheckedRefCastIfNeeded(std::move(call), sig.returnType);
                     },
                     std::move(capIds));
             }
@@ -5589,7 +5598,7 @@ std::unique_ptr<HirExpr> TypeChecker::checkFuncRefExpr(const AstExpr& expr, Type
             if (!m_funcChecked[mid] && m_funcSigs[mid].astDecl != nullptr) {
                 checkFunction(mid, *m_hirMod);
             }
-            const auto& sig = m_funcSigs[mid];
+            const auto sig = logicalMethod(meta, mid);
             std::vector<TypeId> up;
             if (!isSingle) {
                 up.push_back(qualTypeId);
@@ -5607,7 +5616,7 @@ std::unique_ptr<HirExpr> TypeChecker::checkFuncRefExpr(const AstExpr& expr, Type
             diagError(m_currentFile, expr.loc, "overload resolution ambiguity for '" + qualPath + "::" + mName + "'");
             return errOut();
         }
-        const auto& sig = m_funcSigs[matches[0]];
+        const auto sig = logicalMethod(meta, matches[0]);
         checkMemberOrCtorVisibility(meta, sig, "method '" + mName + "' on type '" + qualPath + "'", expr.loc);
         if (sig.isMutating) {
             diagError(m_currentFile, expr.loc, "cannot create function reference to 'mutating fun " + mName + "'");
@@ -5649,7 +5658,7 @@ std::unique_ptr<HirExpr> TypeChecker::checkFuncRefExpr(const AstExpr& expr, Type
             call->kind = HirExpr::Kind::MethodCall;
             call->loc = expr.loc;
             call->symbolId = sig.id;
-            call->type = sig.returnType;
+            call->type = m_funcSigs[sig.id].returnType;
             call->object = std::move(recvExpr);
             size_t argBaseParamIdx = isSingle ? 1u : 2u;
             for (size_t pi = 1; pi < sig.paramTypes.size(); ++pi) {
@@ -5660,7 +5669,7 @@ std::unique_ptr<HirExpr> TypeChecker::checkFuncRefExpr(const AstExpr& expr, Type
                 pRef->type = sig.paramTypes[pi];
                 call->callArgs.push_back(HirCallArgInit{static_cast<uint32_t>(pi), std::move(pRef)});
             }
-            return call;
+            return wrapUncheckedRefCastIfNeeded(std::move(call), sig.returnType);
         });
     }
 
@@ -5769,7 +5778,7 @@ std::unique_ptr<HirExpr> TypeChecker::checkFuncRefExpr(const AstExpr& expr, Type
                 if (!m_funcChecked[mid] && m_funcSigs[mid].astDecl != nullptr) {
                     checkFunction(mid, *m_hirMod);
                 }
-                const auto& sig = m_funcSigs[mid];
+                const auto sig = logicalMethod(meta, mid);
                 std::vector<TypeId> up(sig.paramTypes.begin() + 1, sig.paramTypes.end());
                 if (matchesExpSig(up, sig.returnType)) {
                     matches.push_back(mid);
@@ -5783,7 +5792,7 @@ std::unique_ptr<HirExpr> TypeChecker::checkFuncRefExpr(const AstExpr& expr, Type
                 diagError(m_currentFile, expr.loc, "overload resolution ambiguity for '" + mName + "'");
                 return errOut();
             }
-            const auto& sig = m_funcSigs[matches[0]];
+            const auto sig = logicalMethod(meta, matches[0]);
             checkMemberOrCtorVisibility(meta, sig, "method '" + mName + "' on type '" + m_types.nameOf(recvType) + "'", expr.loc);
             if (sig.isMutating) {
                 diagError(m_currentFile, expr.loc, "cannot create function reference to 'mutating fun " + mName + "'");
@@ -5822,7 +5831,7 @@ std::unique_ptr<HirExpr> TypeChecker::checkFuncRefExpr(const AstExpr& expr, Type
                     call->kind = HirExpr::Kind::MethodCall;
                     call->loc = expr.loc;
                     call->symbolId = sig.id;
-                    call->type = sig.returnType;
+                    call->type = m_funcSigs[sig.id].returnType;
                     call->object = std::move(recvGet);
                     for (size_t pi = 0; pi < up.size(); ++pi) {
                         auto pRef = std::make_unique<HirExpr>();
@@ -5832,7 +5841,7 @@ std::unique_ptr<HirExpr> TypeChecker::checkFuncRefExpr(const AstExpr& expr, Type
                         pRef->type = up[pi];
                         call->callArgs.push_back(HirCallArgInit{static_cast<uint32_t>(1u + pi), std::move(pRef)});
                     }
-                    return call;
+                    return wrapUncheckedRefCastIfNeeded(std::move(call), sig.returnType);
                 },
                 std::move(capIds));
         }
@@ -6327,7 +6336,7 @@ std::unique_ptr<HirExpr> TypeChecker::checkCallExpr(const AstExpr& expr, TypeId 
                     }
                     uint32_t matchedId = INVALID_LIR_ID;
                     std::vector<uint32_t> evalMap;
-                    if (matchOverload(mit->second, argViews, nullptr, matchedId, evalMap, expr.loc, name) == 0) {
+                    if (matchOverload(mit->second, argViews, nullptr, matchedId, evalMap, expr.loc, name, &meta) == 0) {
                         bool isMutMethod = m_funcSigs[matchedId].isMutating;
                         bool crossed = hasCrossedBarrierForScope(tctx.scopeIdx);
                         if (!tctx.isClass && (tctx.isMutating || tctx.isCtorOrInit) && crossed) {
@@ -6339,14 +6348,14 @@ std::unique_ptr<HirExpr> TypeChecker::checkCallExpr(const AstExpr& expr, TypeId 
                         if (!m_funcChecked[matchedId] && m_funcSigs[matchedId].astDecl != nullptr) {
                             checkFunction(matchedId, *m_hirMod);
                         }
-                        const auto& checkedSig = m_funcSigs[matchedId];
+                        const auto checkedSig = logicalMethod(meta, matchedId);
                         checkMemberOrCtorVisibility(meta, checkedSig, "method '" + name + "' on type '" + m_types.nameOf(tctx.structType) + "'", expr.loc);
                         auto out = std::make_unique<HirExpr>();
                         out->kind = HirExpr::Kind::MethodCall;
                         out->loc = expr.loc;
                         out->symbolId = matchedId;
                         out->isMutatingCall = checkedSig.isMutating;
-                        out->type = checkedSig.returnType;
+                        out->type = m_funcSigs[matchedId].returnType;
                         out->object = buildThisRefExpr(tctx, expr.loc);
                         if (checkedSig.isMutating) {
                             out->mutatingLValue.rootKind = (!tctx.isParam) ? HirLValue::RootKind::Local : HirLValue::RootKind::This;
@@ -6354,7 +6363,7 @@ std::unique_ptr<HirExpr> TypeChecker::checkCallExpr(const AstExpr& expr, TypeId 
                             out->mutatingLValue.rootType = tctx.structType;
                         }
                         out->callArgs = checkAndOrderCallArgs(argViews, checkedSig.paramTypes, checkedSig.paramNames, checkedSig.paramDefaults, 1u, nullptr, &checkedSig, callArgSymsOf(checkedSig, tctx.symType, checkedSig.paramTypes));
-                        return out;
+                        return wrapUncheckedRefCastIfNeeded(std::move(out), checkedSig.returnType);
                     }
                     auto err = std::make_unique<HirExpr>();
                     err->loc = expr.loc;
@@ -6446,18 +6455,18 @@ std::unique_ptr<HirExpr> TypeChecker::checkCallExpr(const AstExpr& expr, TypeId 
                     if (cmit != cmeta.methodOverloads.end()) {
                         uint32_t matchedId = INVALID_LIR_ID;
                         std::vector<uint32_t> evalMap;
-                        if (matchOverload(cmit->second, argViews, nullptr, matchedId, evalMap, expr.loc, name) == 0) {
+                        if (matchOverload(cmit->second, argViews, nullptr, matchedId, evalMap, expr.loc, name, &cmeta) == 0) {
                             const auto& sig = m_funcSigs[matchedId];
                             if (!m_funcChecked[matchedId] && sig.astDecl != nullptr) {
                                 checkFunction(matchedId, *m_hirMod);
                             }
-                            const auto& checkedSig = m_funcSigs[matchedId];
+                            const auto checkedSig = logicalMethod(cmeta, matchedId);
                             checkPublicInlineAccess(checkedSig.visibility, checkedSig.isPublishedApi, checkedSig.name, expr.loc);
                             auto out = std::make_unique<HirExpr>();
                             out->kind = HirExpr::Kind::MethodCall;
                             out->loc = expr.loc;
                             out->symbolId = matchedId;
-                            out->type = checkedSig.returnType;
+                            out->type = m_funcSigs[matchedId].returnType;
                             auto sing = std::make_unique<HirExpr>();
                             sing->kind = HirExpr::Kind::GetSingleton;
                             sing->loc = expr.loc;
@@ -6466,7 +6475,7 @@ std::unique_ptr<HirExpr> TypeChecker::checkCallExpr(const AstExpr& expr, TypeId 
                             out->object = std::move(sing);
                             out->callArgs =
                                 checkAndOrderCallArgs(argViews, checkedSig.paramTypes, checkedSig.paramNames, checkedSig.paramDefaults, 1u, nullptr, &checkedSig, callArgSymsOf(checkedSig, INVALID_SYM_TYPE_ID, checkedSig.paramTypes));
-                            return out;
+                            return wrapUncheckedRefCastIfNeeded(std::move(out), checkedSig.returnType);
                         }
                     }
                 }
@@ -7493,7 +7502,7 @@ std::unique_ptr<HirExpr> TypeChecker::checkCallOnMemberExpr(const AstExpr& expr,
                 checkFunction(matchedId, *m_hirMod);
             }
             // 实参检查可能登记新函数使签名表扩容，此处须持有拷贝
-            const FuncSig sig = m_funcSigs[matchedId];
+            const FuncSig sig = logicalMethod(meta, matchedId);
             checkMemberOrCtorVisibility(meta, sig, "method '" + mName + "' on type '" + m_types.nameOf(recvType) + "'", expr.loc);
             auto out = std::make_unique<HirExpr>();
             out->kind = HirExpr::Kind::MethodCall;
@@ -7514,15 +7523,9 @@ std::unique_ptr<HirExpr> TypeChecker::checkCallOnMemberExpr(const AstExpr& expr,
             }
             const SymTypeId recvSym = m_symTypeActive ? symTypeOf(*recv) : INVALID_SYM_TYPE_ID;
             out->object = std::move(recv);
-            out->type = sig.returnType;
-            std::vector<TypeId> logicalParams = sig.paramTypes;
-            if (auto lpit = meta.logicalMethodParamTypes.find(matchedId); lpit != meta.logicalMethodParamTypes.end()) {
-                logicalParams = lpit->second;
-            }
-            out->callArgs = checkAndOrderCallArgs(argViews, logicalParams, sig.paramNames, sig.paramDefaults, 1u, nullptr, &sig, callArgSymsOf(sig, recvSym, logicalParams));
-            if (auto lrit = meta.logicalMethodRetTypes.find(matchedId); lrit != meta.logicalMethodRetTypes.end() && m_types.isValid(lrit->second) && lrit->second != out->type) {
-                out = wrapUncheckedRefCastIfNeeded(std::move(out), lrit->second);
-            }
+            out->type = m_funcSigs[matchedId].returnType;
+            out->callArgs = checkAndOrderCallArgs(argViews, sig.paramTypes, sig.paramNames, sig.paramDefaults, 1u, nullptr, &sig, callArgSymsOf(sig, recvSym, sig.paramTypes));
+            out = wrapUncheckedRefCastIfNeeded(std::move(out), sig.returnType);
             if (m_symTypeActive) {
                 out->symType = funcResultSymType(matchedId, recvSym, out->type);
             }
