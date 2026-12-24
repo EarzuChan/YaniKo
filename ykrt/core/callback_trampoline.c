@@ -277,11 +277,11 @@ void* yk_callback_alloc(YkSpace* space, YkClosure* closure, const YkCallbackSigD
     alloc_frame.fn = &g_yk_callback_alloc_frame_info;
     alloc_frame.nroots = 1u;
     alloc_frame.roots = roots;
-    alloc_frame.prev = space->top_frame;
-    space->top_frame = &alloc_frame;
+    alloc_frame.prev = space->exec.top_frame;
+    space->exec.top_frame = &alloc_frame;
 
     YkCallbackHandle* handle = (YkCallbackHandle*)yk_alloc(space, &g_yk_callback_handle_type_desc, sizeof(YkCallbackHandle));
-    space->top_frame = alloc_frame.prev;
+    space->exec.top_frame = alloc_frame.prev;
 
     handle->closure = (YkClosure*)roots[0];
     handle->slot_id = -1;
@@ -804,13 +804,13 @@ void ykrt_callback_dispatch(uint32_t slot_id, YkRawCallbackFrame* raw) {
 
     /* 进入所属空间并抬高 native_depth（不压入 setjmp 回卷点，使未捕获 panic 打印源码栈并调 panic_hook 后直接 abort） */
     ykrt_space_enter(space);
-    ++space->native_depth;
+    ++space->exec.native_depth;
 
     YkActiveCallbackCall active_node;
-    active_node.prev = space->active_callbacks;
+    active_node.prev = space->exec.active_callbacks;
     active_node.handle = handle;
     active_node.closure = closure;
-    space->active_callbacks = &active_node;
+    space->exec.active_callbacks = &active_node;
 
     const void* args_ptr = (sig.param_count > 0u) ? (const void*)args_buf : NULL;
     void* ret_ptr = (sig.ret_kind != (uint8_t)YK_TYPE_UNIT) ? (void*)ret_buf : NULL;
@@ -820,9 +820,9 @@ void ykrt_callback_dispatch(uint32_t slot_id, YkRawCallbackFrame* raw) {
     closure->entry(space, closure->env, closure->vm_ctx, args_ptr, ret_ptr);
     DWORD outgoing_err = GetLastError();
 
-    space->active_callbacks = active_node.prev;
-    if (space->native_depth > 0u) {
-        --space->native_depth;
+    space->exec.active_callbacks = active_node.prev;
+    if (space->exec.native_depth > 0u) {
+        --space->exec.native_depth;
     }
     ykrt_space_leave(space);
 

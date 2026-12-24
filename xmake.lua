@@ -83,6 +83,7 @@ target("ykrt_core")
         "ykrt/core/host_types.c",
         "ykrt/core/hot_swap_txn.c",
         "ykrt/core/exec_eligibility.c",
+        "ykrt/core/exec_state.c",
         "ykrt/core/type_rep.c",
         "ykrt/core/pe_loader.c",
         "ykrt/core/gc_string.c",

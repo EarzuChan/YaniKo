@@ -58,6 +58,12 @@ typedef void* (*YkClosureMigrateFn)(void* ctx, void* old_vm_ctx, const char** ou
 typedef struct YkHeapMigrationUndo YkHeapMigrationUndo;
 typedef struct YkAotVmImportSnapshot YkAotVmImportSnapshot;
 
+/* 一条执行在 VM 中独有的状态：布局由 VM 定义，core 只负责随执行保管；全零表示该执行尚未进入过 VM */
+#define YKRT_VM_EXEC_SLOT_WORDS 12u
+typedef struct YkVmExecSlot {
+    uintptr_t words[YKRT_VM_EXEC_SLOT_WORDS];
+} YkVmExecSlot;
+
 typedef struct YkVmHooks {
     void (*destroy_space)(void* vm_state);
     YkStatus (*load_bytecode)(YkSpace* space, void** vm_state_slot, const uint8_t* data, size_t size, char* out_module_name, size_t out_name_cap);
@@ -66,6 +72,10 @@ typedef struct YkVmHooks {
     YkStatus (*call_test_entry)(YkSpace* space, void* vm_state, const char* module_name, const char* entry_symbol);
     int (*find_host_export_funcs)(void* vm_state, const char* module_name, const YkHostExportFuncDesc** out_funcs, uint32_t* out_count);
     void (*scan_vm_roots)(void* vm_state, YkRootVisitFn visitor, YkVersionVisitFn ver_visitor, void* ctx);
+    /* 与空间当前执行互换、扫描或释放一份停放的 VM 执行状态 */
+    void (*swap_exec)(void* vm_state, YkVmExecSlot* slot);
+    void (*scan_exec_roots)(const YkVmExecSlot* slot, YkRootVisitFn visitor, YkVersionVisitFn ver_visitor, void* ctx);
+    void (*dispose_exec)(YkVmExecSlot* slot);
     void (*trace_retired_version)(void* vm_state, void* version, YkRootVisitFn visitor, YkVersionVisitFn ver_visitor, void* ctx);
     void (*release_unmarked_versions)(void* vm_state, uint32_t epoch);
     void* (*get_frame_watermark)(void* vm_state);
@@ -119,7 +129,12 @@ YkStatus ykrt_host_verify_hot_swap_contracts(YkSpace* space, const YkHotSwapOver
 void ykrt_gc_scan_value(const void* base, const YkTypeDesc* td, YkRootVisitFn visitor, void* ctx);
 void ykrt_space_set_error(YkSpace* space, const char* message);
 void ykrt_space_format_error(YkSpace* space, const char* fmt, ...);
+/* 当前执行是否占用空间：存在活动帧，或正处于某条协程之中 */
 int ykrt_space_has_active_frames(const YkSpace* space);
+int ykrt_space_in_coroutine(const YkSpace* space);
+/* 逐条访问停放的执行：VM 状态，以及尚未执行的作用域清理所引用的闭包；访问器返回非 0 时停止并原样返回 */
+typedef int (*YkParkedExecVisitFn)(void* ctx, const YkVmExecSlot* vm, const YkClosure* cleanup_closure);
+int ykrt_space_visit_parked_execs(const YkSpace* space, YkParkedExecVisitFn visit, void* ctx);
 int ykrt_space_has_aot_module(const YkSpace* space, const char* module_name);
 int ykrt_space_has_module(const YkSpace* space, const char* module_name);
 YkStatus ykrt_space_resolve_import_func(YkSpace* space, const char* importer_name, const char* target_module, const char* symbol_key, uint64_t expected_sig_hash, int for_bytecode, int* out_is_aot, YkAotFuncFn* out_aot_frame_entry,
@@ -157,7 +172,8 @@ YkStatus ykrt_space_begin_candidate_migrations(YkSpace* space, const YkDescMigra
 void ykrt_space_end_candidate_migrations(YkSpace* space, YkHeapMigrationUndo* undo, int rollback);
 YkStatus ykrt_space_begin_candidate_aot_vm_imports(YkSpace* space, YkAotVmImportSnapshot** out_snap);
 void ykrt_space_end_candidate_aot_vm_imports(YkSpace* space, YkAotVmImportSnapshot* snap, int rollback);
-YkStatus ykrt_space_run_protected_hot_swap_init(YkSpace* space, YkStatus (*init_cb)(YkSpace* space, void* ctx), void* ctx);
+/* 在受保护入口中运行宿主侧例程：其中的 panic 回卷至此并返回 YK_ERR_PANIC */
+YkStatus ykrt_space_run_protected(YkSpace* space, YkStatus (*fn)(YkSpace* space, void* ctx), void* ctx);
 /* 核心侧热替换事务记录：进入候选视图前开启，提交或回滚后结束（见 core/hot_swap_txn.h） */
 void ykrt_hot_swap_txn_begin(YkSpace* space);
 void ykrt_hot_swap_txn_end(YkSpace* space, int commit);

@@ -619,9 +619,49 @@ static void vm_txn_commit(YkSpace* space, YkVmHotSwapBatchCtx* batch, YkHotSwapT
     }
 }
 
+/*
+ * 挂起执行的依赖核对：停放的执行会带着原指令位置、寄存器布局与返回地址继续，不能迁移到新函数体；
+ * 调用链上任一 VM 帧或尚未执行的作用域清理属于本批模块即整批拒绝；内联体的消费方由静态契约联动进入同一批次，
+ * 因此按帧所属模块核对已覆盖内嵌依赖。AOT 帧所属模块本就不可热替换
+ */
+static int vm_hs_batch_touches(const YkVmHotSwapBatchCtx* batch, const char* module_name) {
+    for (size_t p = 0u; module_name != NULL && p < batch->count; ++p) {
+        if (strcmp(batch->items[p].new_mod->name, module_name) == 0) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int vm_hs_reject_parked_exec(void* ctx, const YkVmExecSlot* slot, const YkClosure* cleanup_closure) {
+    const YkVmHotSwapBatchCtx* batch = (const YkVmHotSwapBatchCtx*)ctx;
+    if (cleanup_closure != NULL) {
+        if (cleanup_closure->origin != YK_CLOSURE_ORIGIN_VM || cleanup_closure->vm_ctx == NULL) {
+            return 0;
+        }
+        const YkVmLoadedModule* lm = (const YkVmLoadedModule*)((const YkVmClosureCtxHeader*)cleanup_closure->vm_ctx)->version;
+        if (lm != NULL && vm_hs_batch_touches(batch, lm->module->name)) {
+            ykrt_space_format_error(batch->space, "cannot hot-replace module '%s': a suspended coroutine still has a pending cleanup from it", lm->module->name);
+            return 1;
+        }
+        return 0;
+    }
+    YkVmExecState exec;
+    memcpy(&exec, slot, sizeof(exec));
+    for (const YkVmExecFrame* ef = exec.exec_frame_top; ef != NULL; ef = ef->prev) {
+        if (vm_hs_batch_touches(batch, ef->module->name)) {
+            const YkFuncInfo* fi = ef->yk_frame.fn;
+            ykrt_space_format_error(batch->space, "cannot hot-replace module '%s': a suspended coroutine is still executing '%s' (%s:%d)", ef->module->name, (fi != NULL && fi->name != NULL) ? fi->name : "<unknown>",
+                                    (fi != NULL && fi->file != NULL) ? fi->file : "<unknown>", ef->yk_frame.line);
+            return 1;
+        }
+    }
+    return 0;
+}
+
 YkStatus ykvm_hot_replace_modules(YkSpace* space, void* vm_state, const YkBytecodePatch* patches, size_t patch_count, const YkProvenBodyTransition* transitions, size_t transition_count) {
     YkVmSpaceState* st = (YkVmSpaceState*)vm_state;
-    if (st != NULL && (st->frame_depth > 0u || st->exec_frame_top != NULL || st->pending_old_count > 0u)) {
+    if (st != NULL && (st->exec.frame_depth > 0u || st->exec.exec_frame_top != NULL || st->pending_old_count > 0u)) {
         ykrt_space_set_error(space, "hot-replace requires a quiescent VM state with zero active frames");
         return YK_ERR_DENIED;
     }
@@ -700,6 +740,12 @@ YkStatus ykvm_hot_replace_modules(YkSpace* space, void* vm_state, const YkByteco
         batch.items[p].old_lm = old_lm;
         batch.items[p].slot_idx = found_slot;
         batch.exec_order[p] = (uint32_t)p;
+    }
+
+    /* 空间级最终判据：事务期间禁止恢复协程，因此预检之后才挂起的执行也在此处被覆盖 */
+    if (ykrt_space_visit_parked_execs(space, vm_hs_reject_parked_exec, &batch) != 0) {
+        vm_hs_free_batch_precommit(space, &batch);
+        return YK_ERR_DENIED;
     }
 
     /* 按空间既有模块拓扑装载槽位升序排列初始化顺序，使批次对传入数组次序无关 */
@@ -942,7 +988,7 @@ YkStatus ykvm_hot_replace_modules(YkSpace* space, void* vm_state, const YkByteco
         return view_st;
     }
     ykrt_type_rep_commit_staged(space);
-    YkStatus stage_st = ykrt_space_run_protected_hot_swap_init(space, vm_hot_swap_run_init_stages_cb, &batch);
+    YkStatus stage_st = ykrt_space_run_protected(space, vm_hot_swap_run_init_stages_cb, &batch);
     if (stage_st != YK_OK) {
         vm_txn_rollback(space, &batch, &txn);
         free(saved_old_lms);

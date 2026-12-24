@@ -93,15 +93,8 @@ typedef struct YkVmFrameChunk {
     YkVmExecFrame frames[YKVM_FRAME_CHUNK_CAP];
 } YkVmFrameChunk;
 
-typedef struct YkVmSpaceState {
-    YkVmLoadedModule** modules;
-    uint32_t module_count;
-    uint32_t module_cap;
-    YkVmLoadedModule** retired_modules;
-    uint32_t retired_count;
-    uint32_t retired_cap;
-    YkVmLoadedModule** pending_old_modules;
-    uint32_t pending_old_count;
+/* 一条执行在 VM 中独有的状态，随协程切换整体换入换出；模块、退役版本与热替换批次由空间共享 */
+typedef struct YkVmExecState {
     YkVmValue* reg_stack;
     size_t reg_cap;
     size_t reg_top;
@@ -114,6 +107,18 @@ typedef struct YkVmSpaceState {
     uint32_t frame_chunk_cap;
     uint32_t frame_depth;
     YkVmExecFrame* exec_frame_top;
+} YkVmExecState;
+
+typedef struct YkVmSpaceState {
+    YkVmLoadedModule** modules;
+    uint32_t module_count;
+    uint32_t module_cap;
+    YkVmLoadedModule** retired_modules;
+    uint32_t retired_count;
+    uint32_t retired_cap;
+    YkVmLoadedModule** pending_old_modules;
+    uint32_t pending_old_count;
+    YkVmExecState exec;
 } YkVmSpaceState;
 
 static inline size_t align_up_sz(size_t v, size_t a) {
