@@ -1,0 +1,39 @@
+// 协程原型的脚本侧入口：由测试宿主绑定，不是标准库 API
+namespace coro_prims
+
+@Native("coro.yield")
+public fun yieldNow()
+
+@Native("coro.can_suspend")
+public fun canSuspend(): Boolean
+
+@Native("coro.await")
+public fun awaitInt(token: Int): Int
+
+@Native("coro.cleanup_push")
+public fun pushCleanup(action: () -> Unit)
+
+@Native("coro.cleanup_pop")
+public fun popCleanup()
+
+@Native("coro.trace")
+public fun trace(text: String)
+
+@Native("coro.resource")
+public fun openResource(id: Int): NativeHandle
+
+// 宿主原生函数：在自己的 C 帧中回调闭包，构成不可挂起的边界
+@Native("coro.call_through_host")
+public fun callThroughHost(action: () -> Unit)
+
+// 登记式清理：正常退出由 defer 弹出并执行，取消由运行时按登记逆序执行，两条路径各执行一次
+public inline fun <R> guarded(noinline cleanup: () -> Unit, block: () -> R): R {
+    pushCleanup(cleanup)
+    defer { popCleanup() }
+    return block()
+}
+
+public inline fun <T : AutoCloseable, R> T.useGuarded(block: (T) -> R): R {
+    val self = this
+    return guarded({ self.close() }) { block(self) }
+}

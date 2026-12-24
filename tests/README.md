@@ -48,6 +48,10 @@ foreach ($group in $groups) {
 }
 ```
 
+## 协程原型
+
+M7.0 的协程底座暂在 Linux AArch64 单独验证，不属于上述入口。目标、命令与替身范围见[协程底座验证](coroutine/README.md)。
+
 ## 性能采样
 
 在未设置 `YK_GC_STRESS` 的 x64 Release 环境运行 `xmake build yk_bench`，再执行 [./tests/bench.ps1](bench.ps1)。比较同机同配置的三进程中位数。编译阶段以毫秒计，峰值工作集以字节计。

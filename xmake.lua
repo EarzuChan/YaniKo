@@ -844,3 +844,6 @@ task("test-all")
         cprint("${color.success}All test suites passed in normal, YK_GC_STRESS=1 and AddressSanitizer modes!")
     end)
 task_end()
+
+-- 协程底座的 Linux 验证目标（见 tests/coroutine/README.md），只在 linux 平台配置下定义
+includes("tests/coroutine/linux/xmake.lua")

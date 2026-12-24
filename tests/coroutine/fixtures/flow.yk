@@ -1,0 +1,260 @@
+// 协程验证场景：每个 public 函数返回一个协程入口闭包，结果经 trace 汇报
+namespace coro_flow
+
+import coro_prims.*
+import coro_relay.*
+
+struct Sample(val id: Int, val weight: Double, val tag: String)
+
+class Node(val value: Int, val next: Node?)
+
+fun chainSum(head: Node?): Int {
+    var total = 0
+    var cur = head
+    while (cur != null) {
+        total += cur.value
+        cur = cur.next
+    }
+    return total
+}
+
+fun descend(depth: Int, seed: Int): Int {
+    val sample = Sample(seed + depth, depth.toDouble() * 0.5, "d" + depth.toString())
+    val node = Node(depth, Node(seed, null))
+    val below = if (depth == 0) {
+        yieldNow()
+        yieldNow()
+        0
+    } else {
+        descend(depth - 1, seed)
+    }
+    yieldNow()
+    if (sample.id != seed + depth || sample.weight != depth.toDouble() * 0.5 || sample.tag != "d" + depth.toString() || chainSum(node) != depth + seed) {
+        panic("frame locals changed across suspension at depth " + depth.toString())
+    }
+    return below + sample.id
+}
+
+public fun deepCalls(name: String, depth: Int, seed: Int): () -> Unit = {
+    val total = descend(depth, seed)
+    trace(name + "=" + total.toString())
+}
+
+// 调用链在本模块、relay 模块与闭包之间往返，挂起点位于最深处
+public fun mixedChain(name: String, depth: Int): () -> Unit = {
+    val marker = Sample(depth, 2.5, name)
+    val total = relay(depth) {
+        val inner = relay(depth) {
+            yieldNow()
+            10
+        }
+        yieldNow()
+        inner + 100
+    }
+    if (marker.tag != name || marker.weight != 2.5) {
+        panic("mixed chain local changed")
+    }
+    trace(name + "=" + total.toString())
+}
+
+class Adder(val base: Int) : Step {
+    public override fun run(value: Int): Int {
+        yieldNow()
+        return base + value
+    }
+}
+
+public fun virtualStep(name: String): () -> Unit = {
+    val total = runStep(Adder(40), 2)
+    trace(name + "=" + total.toString())
+}
+
+class Holder(val handle: NativeHandle, val text: String)
+
+// 对象只被挂起帧的局部变量引用
+public fun frameOnlyObject(id: Int, token: Int): () -> Unit = {
+    val holder = Holder(openResource(id), "payload-" + id.toString())
+    val items = arrayOf(Holder(openResource(id + 1), "a"), Holder(openResource(id + 2), "b"))
+    awaitInt(token)
+    trace(holder.text + ":" + items[0].text + items[1].text)
+}
+
+public fun panicAfterResume(name: String): () -> Unit = {
+    guarded({ trace("unexpected cleanup of " + name) }) {
+        yieldNow()
+        panic(name + " failed")
+    }
+}
+
+public fun nestedCleanup(name: String): () -> Unit = {
+    guarded({ trace("outer " + name) }) {
+        relayGuarded(name) {
+            guarded({ trace("inner " + name) }) {
+                yieldNow()
+                trace("resumed " + name)
+                0
+            }
+        }
+    }
+    trace("done " + name)
+}
+
+public fun loopCleanup(name: String, rounds: Int): () -> Unit = {
+    for (i in 0..<rounds) {
+        if (i == 1) {
+            guarded({ trace("skip " + i.toString()) }) { 0 }
+            continue
+        }
+        guarded({ trace("round " + i.toString()) }) {
+            yieldNow()
+        }
+    }
+    trace("done " + name)
+}
+
+fun firstMatch(values: List<Int>, wanted: Int): Int {
+    guarded({ trace("leave firstMatch") }) {
+        for (v in values) {
+            guarded({ trace("leave " + v.toString()) }) {
+                yieldNow()
+                if (v == wanted) {
+                    return v * 100
+                }
+            }
+        }
+    }
+    return -1
+}
+
+public fun nonLocalReturn(wanted: Int): () -> Unit = {
+    val found = firstMatch(listOf(1, 2, 3), wanted)
+    trace("found " + found.toString())
+}
+
+class Door(val name: String) : AutoCloseable {
+    var closed = 0
+    public override fun close() {
+        closed += 1
+        trace("close " + name + " x" + closed.toString())
+    }
+}
+
+struct Ticket(val id: Int) : AutoCloseable {
+    public override fun close() {
+        trace("close ticket " + id.toString())
+    }
+}
+
+public fun useResources(name: String): () -> Unit = {
+    Door(name).useGuarded { door ->
+        Ticket(7).useGuarded { ticket ->
+            yieldNow()
+            trace("using " + door.name + " " + ticket.id.toString())
+        }
+    }
+}
+
+public fun cleanupReadsLatestState(): () -> Unit = {
+    var stage = 0
+    guarded({ trace("stage " + stage.toString()) }) {
+        stage = 1
+        yieldNow()
+        stage = 2
+        yieldNow()
+        stage = 3
+    }
+}
+
+public fun panicInCleanup(): () -> Unit = {
+    guarded({ trace("outer cleanup") }) {
+        guarded({
+            trace("inner cleanup")
+            panic("cleanup failed")
+        }) {
+            yieldNow()
+        }
+    }
+}
+
+public fun suspendInCleanup(): () -> Unit = {
+    guarded({
+        trace("cleanup canSuspend=" + canSuspend().toString())
+        yieldNow()
+        trace("unreachable")
+    }) {
+        yieldNow()
+    }
+}
+
+// 语言现有的 defer：编译器只在正常退出边上展开，没有登记
+public fun plainDefer(): () -> Unit = {
+    defer { trace("plain defer") }
+    yieldNow()
+    trace("body end")
+}
+
+class Building(val id: Int) {
+    val allowed: Boolean = canSuspend()
+
+    init {
+        trace("ctor canSuspend=" + allowed.toString())
+        yieldNow()
+    }
+}
+
+object Lazy {
+    val allowed: Boolean = canSuspend()
+}
+
+public fun suspendInConstructor(): () -> Unit = {
+    trace("before canSuspend=" + canSuspend().toString())
+    val b = Building(1)
+    trace("unreachable " + b.id.toString())
+}
+
+public fun querySingletonInit(): () -> Unit = {
+    trace("singleton canSuspend=" + Lazy.allowed.toString())
+    trace("after canSuspend=" + canSuspend().toString())
+}
+
+public fun queryThroughHost(): () -> Unit = {
+    callThroughHost {
+        trace("host canSuspend=" + canSuspend().toString())
+    }
+    trace("after canSuspend=" + canSuspend().toString())
+}
+
+public fun suspendThroughHost(): () -> Unit = {
+    callThroughHost { yieldNow() }
+}
+
+fun recurseForever(n: Int): Int {
+    val pad = Sample(n, 1.0, "x")
+    return recurseForever(n + 1) + pad.id
+}
+
+public fun overflow(): () -> Unit = {
+    yieldNow()
+    trace(recurseForever(0).toString())
+}
+
+public fun awaitValue(name: String, token: Int): () -> Unit = {
+    guarded({ trace("leave " + name) }) {
+        val value = awaitInt(token)
+        trace(name + " got " + value.toString())
+    }
+}
+
+public fun spin(rounds: Int): () -> Unit = {
+    var i = 0
+    while (i < rounds) {
+        yieldNow()
+        i += 1
+    }
+}
+
+public fun probeOutside(): Boolean = canSuspend()
+
+public fun yieldOutside() {
+    yieldNow()
+}
