@@ -13,7 +13,7 @@
 | **保留** | `fun` / `val` / `var`；`class`、`data class`、`interface`（含默认方法）、`sealed interface`、`fun interface`、`object` 与对象表达式 `object : I { }`；主构造、次构造 `constructor`、`init`、`lateinit`；类委托与属性委托 `by`；扩展函数/属性；带接收器的函数类型、尾随 Lambda、`it`；`inline` / `noinline` / `crossinline` 与内联 Lambda 的非局部返回；标签 `break@` / `continue@` / `return@`；具名/默认参数、`vararg` 与展开 `*`、`infix fun`；`if` / `when` 表达式、`when (val x = ...)`；`is` / `as` / `as?` 与智能转换（含局部 `var`）；`?.` / `?:` / `!!`；解构声明；区间 `..` / `..<` / `until` / `downTo` / `step`；位运算中缀函数 `and` / `or` / `xor` / `inv()` / `shl` / `shr` / `ushr`；`++` / `--`；字符串模板与原始字符串；`operator fun`、`const val`、`typealias`、`annotation class`、`@DslMarker`、`@PublishedApi`、`this@Label`；基础类型名（`Int`、`Long`、`Double`、`Boolean`、`String`、`Unit`、`Nothing`……）与字面量规则；`Array<T>` / `arrayOf`、`listOf` / `mutableListOf` / `mapOf` 等集合 API 与 `use { }`；无父类型的匿名对象 `object { ... }`；局部类型声明 |
 | **改动** | `Char` 是 4 字节 Unicode 标量值（Kotlin 为 UTF-16 码元）；窄整数运算各自封闭（`Byte + Byte -> Byte`，Kotlin 升格为 `Int`）；`String` 内部为 UTF-8 且不支持 `s[i]`；标识符只允许 ASCII（Kotlin 允许 Unicode）；`enum` 不带 `class` 且支持带负载变体；伴生写 `companion { }`；用 `namespace` 代替 `package`；默认可见性是 `internal`；`++` / `--` 只能作语句；嵌套可空合并；`?.` / `?:` / `!!` 同样作用于 `Result`；`Any` 改为 `AnyRef` 且只包含引用类型（值类型需显式 `Boxed(x)`），`T : AnyRef` 表示“引用类型”而非 Kotlin `T : Any` 的“非空”；`Array<T>` 对值类型同样零装箱连续平铺且实现只读 `List<T>`，`Array` / `ArrayList` / `HashSet` / `HashMap` 的 `==` 统一按元素内容判等（对象身份用 `===`）；struct 与 `enum` 默认逐字段相等；自定义 `equals` 的参数为本类型而非 `Any?`，且不写 `override`；闭包（含函数引用）一律按引用身份判等，`::foo == ::foo` 为 `false`；`sealed` 只能修饰接口；泛型不擦除值类型实参（`a is Boxed<Int>` 可判定），`x is T` 直接可用，不需要 `reified` |
 | **新增** | 值类型 `struct` / `data struct`、`mutating fun`、内联定长数组 `InlineArray<T, N>`、零拷贝切片 `Slice<T>` / `MutableSlice<T>`、零值初始化 `zeroed<T>()`、指针宽度整数 `NInt` / `NUInt`、后缀错误传播 `expr?`、`defer`、`AnyValue` 约束、`Boxed` 与 `toAny()`、内置属性 `@Native` / `@External` / `@Pointer` / `@MutablePointer` / `@WideString` / `@CString` / `@Align` |
-| **删除** | 类继承（`open` / `abstract` / `super` / `protected`）、`sealed class`、`try` / `catch` / `throw` / `finally`、`reified`、型变 `in` / `out` / 星投影、协程 `suspend`、反射（`::class`、`KProperty`、`::x.isInitialized`）、`inner` 类、`IntArray` / `ByteArray` 等专用原生数组类（`Array<T>` 已零装箱平铺，直接写 `Array<Int>` / `Array<UByte>`）、反引号标识符 |
+| **删除** | 类继承（`open` / `abstract` / `super` / `protected`）、`sealed class`、`try` / `catch` / `throw` / `finally`、`reified`、型变 `in` / `out` / 星投影、反射（`::class`、`KProperty`、`::x.isInitialized`）、`inner` 类、`IntArray` 等专用数组类、反引号标识符 |
 
 ## 2. 词法
 
@@ -53,6 +53,8 @@
 | 硬关键字（不可作标识符） | `fun` `val` `var` `const` `struct` `class` `enum` `interface` `object` `companion` `typealias` `namespace` `import` `if` `else` `when` `for` `in` `while` `break` `continue` `return` `defer` `is` `as` `null` `true` `false` `this` |
 | 软关键字（仅特定位置有意义） | `public` `internal` `private` `override` `data` `sealed` `mutating` `operator` `infix` `inline` `noinline` `crossinline` `vararg` `lateinit` `constructor` `annotation` `by` `get` `set` `init` `field` `it` `where` |
 | 保留（暂不使用，不可作标识符） | `try` `catch` `throw` `finally` `super` `open` `abstract` `reified` `suspend` `protected` `new` `unsafe` |
+
+`suspend` 当前保留，M7 目标语义中用于修饰函数声明与函数类型，不能作标识符。详见 [§7.4](#74-协程与挂起m7-目标语义尚未开放)。
 
 `yield`、`async` 和 `await` 是普通标识符，允许用户声明、导入与遮蔽。调用按现有规则解析，名称本身没有挂起语义。
 
@@ -433,14 +435,35 @@ fun draw() {
 
 ### 7.4 协程与挂起（M7 目标语义，尚未开放）
 
-本节约束后续协程能力。当前仅按 §2.2 开放三个普通标识符，尚无协程专用语法或标准库入口。
+本节规定 M7 的目标行为。当前发行能力仍以普通函数为限。以下示例展示目标语法。
 
-- 普通函数、方法与 Lambda 可以在协程中间接挂起。无需 `suspend` 标注，函数类型不区分是否可能挂起。只有主动让出或等待时才会挂起，普通调用本身不引入调度点。
-- 挂起保留调用链与局部变量，恢复后从原挂起点继续，不重新求值已执行的表达式。挂起不退出作用域，不触发 `defer`。同一空间中的其他任务可在此期间修改共享状态。
-- 协程只在创建它的线程恢复。异步操作可由其他线程完成，完成通知本身不进入脚本。取消采用协作方式，不抢占正在执行的普通代码。
-- 非协程上下文、对象构造、单例与模块初始化、尚未返回的宿主原生调用及原生回调、清理与回卷期间禁止挂起。限制沿动态调用链生效，间接调用也不得绕过。`canSuspend()` 查询当前位置是否允许挂起。违规尝试在交出执行权前触发 `panic`，原生边界仍适用 §7.2。
-- 任务在取消点观察到取消请求后自动结束，不再执行取消点之后的业务代码。从内到外退出活动作用域，按登记的逆序各执行一次仍待执行的 `defer`，包括 `use` 的关闭操作。清理期间不得挂起，重复取消不重复清理。清理本身触发 `panic` 时适用 §7.2。
-- 挂起不赋予旧调用栈迁移到新函数体的能力。热替换仍须满足 §10。设计依据见 [B9-1](./adr/batch9/1：有栈协程与挂起边界.md)与 [B9-3](./adr/batch9/3：挂起执行与热替换.md)。
+```yaniko
+fun readCached(): Int = 42
+
+suspend fun load(): Int = readCached()
+
+suspend fun runTask(block: suspend () -> Int): Int = block()
+
+suspend fun example(): Int {
+    val task: suspend () -> Int = ::load
+    return runTask(task) + runTask { readCached() }
+}
+```
+
+**函数类型与调用**
+
+- `suspend fun` 声明可能挂起的函数。`suspend (Int) -> String` 表示可能挂起的函数类型。调用的结果仍是声明的返回类型，不自动产生任务句柄。即使实现从未等待，声明的挂起能力仍然有效。
+- 普通函数值与挂起函数值严格区分，不双向隐式转换。挂起函数可以直接调用普通函数。传递已有普通函数值时须用 Lambda 显式包装，例如期望 `suspend () -> Int` 时可写 `{ readCached() }`，不能直接传 `::readCached`。
+- Lambda 可从期望的挂起函数类型获得挂起上下文。创建或传递挂起函数值本身不会挂起。调用挂起函数或挂起函数值必须处在挂起上下文。普通函数和普通闭包不能仅因外层调用者可挂起就获得此能力。
+- 在挂起上下文中，作为普通 `inline` 函数实参且直接展开到该上下文的 Lambda 可以挂起，包括 `use { ... }` 的业务体。此例外不改变参数类型，不适用于 `noinline`、`crossinline`、逃逸或转交普通闭包的代码。不能证明直接展开时拒绝。非局部返回仍按 §6。
+- 构造、单例与模块初始化、`defer` 及 `use` 的关闭操作、原生回调等同步边界不能直接挂起，内联不得绕过。上述非法调用均为编译错误。宿主异步操作须先返回，再由调度者恢复脚本。
+
+**等待与退出**
+
+- 真正等待才交还执行权。恢复后从挂起点继续，已经完成的求值与副作用不重复。挂起不退出作用域，不执行 `defer`。同一空间中的其他任务可在此期间修改共享状态。
+- 协程只在创建线程恢复。完成通知本身不进入脚本。取消采用协作方式，不抢占正在执行的普通代码。恢复消费结果之前若同时观察到取消和完成，取消优先。
+- 任务在取消点观察到取消后结束，不执行后续业务代码。由内向外退出活动作用域，按登记逆序各执行一次仍待执行的 `defer`，包括 `use` 的关闭。保留内联可变接收者写回，使外层清理看到写回结果。重复取消不重复清理。清理本身触发 `panic` 时适用 §7.2。
+- 挂起状态与热替换的关系见 §10。
 
 ## 8. 空间、模块、命名空间与可见性
 
@@ -510,7 +533,7 @@ fun draw() {
 
 热替换允许改变行为、增加独立声明，同时保留已有状态和调用契约（[B8-14](./adr/batch8/14：热替换只接受可证明兼容的更新.md)）。只有以字节码加载的模块可以被替换。宿主仅在空间当前活动调用栈上没有 YaniKo 帧的安全点执行替换。AOT 模块可经导入调用新版，不能被热替换。
 
-M7 引入挂起栈后，若本批触及任一挂起调用链所需的执行版本或依赖，或无法证明无关，则在物化、构造和初始化前整批拒绝。能证明无关的更新仍按本节处理。挂起帧不迁移，拒绝后仍可在原位置恢复。
+M7 引入无栈协程后，若本批触及任一挂起调用链所需的执行版本或依赖，或无法证明无关，则在物化、构造和初始化前整批拒绝。能证明无关的更新仍按本节处理。恢复状态不迁移，拒绝后仍可在原位置恢复。
 
 ### 10.1 整批预检
 
