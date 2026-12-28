@@ -2729,6 +2729,7 @@ AstTypeName cloneTypeName(const AstTypeName& src) {
     dst.precomputedLogicalSig = src.precomputedLogicalSig;
     dst.isNullable = src.isNullable;
     dst.isFuncType = src.isFuncType;
+    dst.isSuspend = src.isSuspend;
     dst.isReceiverFuncType = src.isReceiverFuncType;
     dst.typeArgs.reserve(src.typeArgs.size());
     for (const auto& ta : src.typeArgs) {
@@ -3006,6 +3007,7 @@ AstFuncDecl cloneFuncDecl(const AstFuncDecl& src, bool keepBody) {
     dst.isOperator = src.isOperator;
     dst.isInfix = src.isInfix;
     dst.isInline = src.isInline;
+    dst.isSuspend = src.isSuspend;
     dst.isPrelude = src.isPrelude;
     dst.annotations = cloneAnnotations(src.annotations);
     for (const auto& tp : src.typeParams) {
@@ -5219,6 +5221,11 @@ void compileModuleExCore(const YkCompileModuleExOptions& options, YkCompileResul
 
     Lowering lowering;
     auto lir = lowering.lower(hir);
+    if (outPackArtifacts && lir.usesSuspend) {
+        diag.error("<yklib>", {}, "experimental suspend contracts cannot be packaged in .yklib v1; use source dependencies");
+        res->succeeded = 0;
+        return;
+    }
 
     // 对所有加载的 .yklib 执行段 1 契约与段 2 反序列化 Typed-HIR 的逐项防篡改交叉校验
     for (const auto& pkg : loadedYklibs) {

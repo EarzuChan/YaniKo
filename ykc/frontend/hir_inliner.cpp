@@ -53,7 +53,6 @@ protected:
         uint32_t& nextInlineBlockId;
         uint32_t targetInlineBlockId = INVALID_LIR_ID;
         bool isInliningLambda = false;
-        bool keepThisAsHostThis = false;
         bool* hostUnprovenBody = nullptr;
         const std::vector<std::unique_ptr<HirExpr>>* lambdaCaptureExprs = nullptr;
         // 非空表示所克隆的内容出自被内联函数的声明环境；调用方传入的 Lambda 与实参已属于调用方，不得再次改写
@@ -167,6 +166,8 @@ protected:
         out->witnessSlots = src.witnessSlots;
         out->isExprBody = src.isExprBody;
         out->isInline = src.isInline;
+        out->isSuspend = src.isSuspend;
+        out->coroIntrinsic = src.coroIntrinsic;
         out->isPublishedApi = src.isPublishedApi;
         out->paramIsNoinline = src.paramIsNoinline;
         out->paramIsCrossinline = src.paramIsCrossinline;
@@ -408,13 +409,6 @@ protected:
             if (lit != ctx.inlinedLambdaArgs.end() && lit->second != nullptr) {
                 return clonePlainExpr(*lit->second);
             }
-            if (src.symbolId == 0u && ctx.keepThisAsHostThis) {
-                auto tr = std::make_unique<HirExpr>();
-                tr->kind = HirExpr::Kind::ThisRef;
-                tr->loc = src.loc;
-                tr->type = src.type;
-                return tr;
-            }
             auto pit = ctx.paramToLocal.find(src.symbolId);
             if (pit != ctx.paramToLocal.end()) {
                 auto lr = std::make_unique<HirExpr>();
@@ -426,13 +420,6 @@ protected:
             }
         }
         if (doRemap && src.kind == HirExpr::Kind::ThisRef) {
-            if (ctx.keepThisAsHostThis) {
-                auto tr = std::make_unique<HirExpr>();
-                tr->kind = HirExpr::Kind::ThisRef;
-                tr->loc = src.loc;
-                tr->type = src.type;
-                return tr;
-            }
             auto pit = ctx.paramToLocal.find(0u);
             if (pit != ctx.paramToLocal.end()) {
                 auto lr = std::make_unique<HirExpr>();
@@ -490,7 +477,6 @@ protected:
 
         out->isNegatedCheck = src.isNegatedCheck;
         out->isSafeCast = src.isSafeCast;
-        out->safeIsMutatingCall = src.safeIsMutatingCall;
         out->safeTempLocalId = (doRemap && (src.kind == HirExpr::Kind::SafeCall || src.kind == HirExpr::Kind::SafeMemberAccess)) ? ctx.mapLocal(src.safeTempLocalId) : src.safeTempLocalId;
         out->enumVariantIndex = src.enumVariantIndex;
         out->checkEnumVariantOrdinal = src.checkEnumVariantOrdinal;
@@ -514,6 +500,7 @@ protected:
         }
         out->genericCall = src.genericCall;
         out->inlineOrigin = src.inlineOrigin;
+        out->embeddedModules = src.embeddedModules;
         if (src.inlineOrigin && ctx.keyOrigin != nullptr) {
             auto rebased = std::make_shared<HirInlineOrigin>(*src.inlineOrigin);
             for (auto* args : {&rebased->ownerArgs, &rebased->funcArgs}) {
@@ -526,6 +513,7 @@ protected:
             out->inlineOrigin = std::move(rebased);
         }
         out->isMutatingCall = src.isMutatingCall;
+        out->inlineReceiverLocal = doRemap && src.inlineReceiverLocal != INVALID_LIR_ID ? ctx.mapLocal(src.inlineReceiverLocal) : src.inlineReceiverLocal;
         out->arrayIdxLocalId = (doRemap && src.kind == HirExpr::Kind::ArrayInitLambda) ? ctx.mapLocal(src.arrayIdxLocalId) : src.arrayIdxLocalId;
 
         out->arrayElems.resize(src.arrayElems.size());
@@ -625,6 +613,70 @@ private:
         return (e.kind == HirExpr::Kind::Call || e.kind == HirExpr::Kind::MethodCall) && e.symbolId < m_mod.functions.size() && m_mod.functions[e.symbolId].isInline;
     }
 
+    // 按内联调用图的逆拓扑顺序标出会从清理体调用的函数参数
+    // 只传播参数的实际调用与转发，实参本身仍在进入被调函数前求值
+    struct InlineRegion {
+        const HirExpr* closure = nullptr;
+        const InlineRegion* outer = nullptr;
+        bool cleanup = false;
+    };
+
+    uint32_t sourceParameter(const HirExpr& value, const InlineRegion& region) const {
+        using E = HirExpr::Kind;
+        if (!region.closure)
+            return value.kind == E::ParamRef ? value.symbolId : INVALID_LIR_ID;
+        if (value.kind == E::ClassFieldAccess && value.object && value.object->kind == E::ParamRef && value.object->symbolId == 0u && value.fieldIndex < region.closure->closureCaptureExprs.size()) {
+            if (const auto& capture = region.closure->closureCaptureExprs[value.fieldIndex])
+                return sourceParameter(*capture, *region.outer);
+        }
+        return INVALID_LIR_ID;
+    }
+
+    template <class N> void checkRegions(const HirFunction& host, const N& node, InlineRegion region) {
+        auto restrictArgument = [&](const HirExpr& arg) {
+            uint32_t p = sourceParameter(arg, region);
+            if (host.isInline && p < host.params.size())
+                m_cleanupParams[host.id].insert(p);
+        };
+        if constexpr (std::is_same_v<N, HirStmt>) {
+            if (node.kind == HirStmt::Kind::Defer)
+                region.cleanup = true;
+        } else if constexpr (std::is_same_v<N, HirExpr>) {
+            if (region.cleanup && m_mod.suspends(node, m_mod.types))
+                m_diag.error(host.sourceFile, node.loc, "suspend call is not allowed inside 'defer' (inlined lambda)");
+            if (region.cleanup && node.kind == HirExpr::Kind::ClosureCall && node.object)
+                restrictArgument(*node.object);
+            if (isInlineCall(node)) {
+                for (const auto& arg : node.callArgs) {
+                    if (!arg.value)
+                        continue;
+                    auto it = m_cleanupParams.find(node.symbolId);
+                    if (region.cleanup || (it != m_cleanupParams.end() && it->second.contains(arg.paramIndex))) {
+                        restrictArgument(*arg.value);
+                        if (arg.value->closureFunc)
+                            m_cleanupLambdas.insert(arg.value.get());
+                    }
+                }
+            }
+            if (node.closureFunc && node.closureFunc->body && !node.closureFunc->isSuspend)
+                checkRegions(host, *node.closureFunc->body, InlineRegion{&node, &region, region.cleanup || m_cleanupLambdas.contains(&node)});
+        }
+        hirChildren(node, [&](const auto& child) {
+            if constexpr (requires { child.get(); }) {
+                if constexpr (std::is_same_v<std::remove_reference_t<decltype(*child)>, HirFunction>) {
+                    if (child && child->body && (!child->isClosureEntry || child->isSuspend))
+                        checkRegions(*child, *child->body, {});
+                } else if (child)
+                    checkRegions(host, *child, region);
+            } else {
+                checkRegions(host, child, region);
+            }
+        });
+    }
+
+    std::unordered_map<uint32_t, std::unordered_set<uint32_t>> m_cleanupParams;
+    std::unordered_set<const HirExpr*> m_cleanupLambdas;
+
     bool checkNoInlineRecursion() {
         size_t n = m_mod.functions.size();
         std::vector<std::vector<uint32_t>> adj(n);
@@ -653,124 +705,20 @@ private:
                 }
             }
             color[u] = 2;
+            const auto& fn = m_mod.functions[u];
+            if (ok && m_mod.usesSuspend && fn.body)
+                checkRegions(fn, *fn.body, {});
         };
         for (size_t i = 0; i < n; ++i) {
             if (m_mod.functions[i].isInline && color[i] == 0) {
                 dfs(dfs, static_cast<uint32_t>(i));
             }
         }
-        return ok;
-    }
-
-    // 原样克隆（不做重映射，用于把闭包捕获表达式安全插入多个位置）
-    std::unique_ptr<HirExpr> buildLValueReadExpr(const HirLValue& lv) {
-        std::unique_ptr<HirExpr> cur;
-        switch (lv.rootKind) {
-        case HirLValue::RootKind::Local: {
-            cur = std::make_unique<HirExpr>();
-            cur->kind = HirExpr::Kind::LocalRef;
-            cur->loc = lv.loc;
-            cur->symbolId = lv.rootId;
-            cur->type = lv.rootType;
-            break;
-        }
-        case HirLValue::RootKind::This: {
-            cur = std::make_unique<HirExpr>();
-            cur->kind = HirExpr::Kind::ThisRef;
-            cur->loc = lv.loc;
-            cur->type = lv.rootType;
-            break;
-        }
-        case HirLValue::RootKind::Global: {
-            cur = std::make_unique<HirExpr>();
-            cur->kind = HirExpr::Kind::GlobalRef;
-            cur->loc = lv.loc;
-            cur->symbolId = lv.rootId;
-            cur->type = lv.rootType;
-            break;
-        }
-        case HirLValue::RootKind::DelegatedGlobal: {
-            cur = std::make_unique<HirExpr>();
-            cur->kind = HirExpr::Kind::Call;
-            cur->loc = lv.loc;
-            cur->symbolId = lv.delegateGetFuncId;
-            cur->type = lv.rootType;
-            break;
-        }
-        case HirLValue::RootKind::DelegatedLocal: {
-            cur = std::make_unique<HirExpr>();
-            cur->kind = HirExpr::Kind::Call;
-            cur->loc = lv.loc;
-            cur->symbolId = lv.delegateGetFuncId;
-            cur->type = lv.rootType;
-            std::unique_ptr<HirExpr> delObj;
-            if (lv.rootExpr) {
-                delObj = clonePlainExpr(*lv.rootExpr);
-            } else {
-                delObj = std::make_unique<HirExpr>();
-                delObj->kind = HirExpr::Kind::LocalRef;
-                delObj->loc = lv.loc;
-                delObj->symbolId = lv.rootId;
-                delObj->type = (lv.delegateGetFuncId < m_mod.functions.size() && !m_mod.functions[lv.delegateGetFuncId].params.empty()) ? m_mod.functions[lv.delegateGetFuncId].params[0].type : lv.rootType;
-            }
-            cur->callArgs.push_back(HirCallArgInit{0u, std::move(delObj)});
-            break;
-        }
-        case HirLValue::RootKind::Expr:
-            cur = lv.rootExpr ? clonePlainExpr(*lv.rootExpr) : nullptr;
-            break;
-        }
-        for (const auto& st : lv.steps) {
-            if (!cur) {
-                break;
-            }
-            auto next = std::make_unique<HirExpr>();
-            next->loc = st.loc;
-            next->type = st.resultType;
-            switch (st.kind) {
-            case HirLValueStep::Kind::Field:
-                next->kind = HirExpr::Kind::FieldAccess;
-                next->object = std::move(cur);
-                next->fieldIndex = st.fieldIndex;
-                break;
-            case HirLValueStep::Kind::ClassField:
-                next->kind = HirExpr::Kind::ClassFieldAccess;
-                next->object = std::move(cur);
-                next->fieldIndex = st.fieldIndex;
-                break;
-            case HirLValueStep::Kind::PropAccessor:
-                next->kind = HirExpr::Kind::PropGetCall;
-                next->object = std::move(cur);
-                next->isVirtualProp = st.isVirtual;
-                next->vcallIfaceHash = st.vcallIfaceHash;
-                next->vcallSlotIdx = st.getterSlotIdx;
-                next->symbolId = st.getterFuncId;
-                break;
-            case HirLValueStep::Kind::Index:
-                next->kind = HirExpr::Kind::IndexAccess;
-                next->object = std::move(cur);
-                next->indexExpr = st.indexExpr ? clonePlainExpr(*st.indexExpr) : nullptr;
-                break;
-            case HirLValueStep::Kind::RawArrayIndex:
-                next->kind = HirExpr::Kind::RawArrayGet;
-                next->object = std::move(cur);
-                next->indexExpr = st.indexExpr ? clonePlainExpr(*st.indexExpr) : nullptr;
-                break;
-            case HirLValueStep::Kind::OperatorIndex:
-                next->kind = st.isVirtual ? HirExpr::Kind::VirtualCall : HirExpr::Kind::MethodCall;
-                next->object = std::move(cur);
-                next->vcallIfaceHash = st.vcallIfaceHash;
-                next->vcallSlotIdx = st.getterSlotIdx;
-                next->symbolId = st.getterFuncId;
-                for (size_t i = 0; i < st.indexArgs.size(); ++i) {
-                    uint32_t pIdx = static_cast<uint32_t>((st.isVirtual ? 0u : 1u) + i);
-                    next->callArgs.push_back(HirCallArgInit{pIdx, clonePlainExpr(*st.indexArgs[i])});
-                }
-                break;
-            }
-            cur = std::move(next);
-        }
-        return cur;
+        if (ok && m_mod.usesSuspend && !m_cleanupParams.empty())
+            for (const auto& fn : m_mod.functions)
+                if (!fn.isInline && fn.body)
+                    checkRegions(fn, *fn.body, {});
+        return ok && !m_diag.hasErrors();
     }
 
     std::unique_ptr<HirExpr> inlineFunctionCall(HirExpr& callExpr, uint32_t& hostNextLocal) {
@@ -782,6 +730,8 @@ private:
         blk->loc = callExpr.loc;
         blk->type = callExpr.type;
         blk->symbolId = blkId;
+        if (m_mod.usesSuspend && !callee.declarationModule.empty() && callee.declarationModule != m_mod.moduleName)
+            blk->embeddedModules.push_back(callee.declarationModule);
 
         RemapCtx ctx{hostNextLocal, m_nextLoopId, m_nextInlineBlockId};
         ctx.targetInlineBlockId = blkId;
@@ -794,97 +744,12 @@ private:
             m_activeHostFn->hasUnprovenBodyRelation = true;
         }
 
-        // 1. 绑定接收者（含 mutating inline 值类型原地别名或单次求值 + defer 写回）
+        // 保留完整左值。内联与普通调用由同一处降级求值，不能为清理再造一次取值或下标访问
         if (callExpr.isMutatingCall && !callee.params.empty()) {
-            const auto& mlv = callExpr.mutatingLValue;
-            bool isNullableValLeaf = m_mod.types.isNullableValue(mlv.steps.empty() ? mlv.rootType : mlv.steps.back().resultType);
-            if (mlv.steps.empty() && mlv.rootKind == HirLValue::RootKind::Local && !isNullableValLeaf) {
-                ctx.paramToLocal[0u] = mlv.rootId;
-            } else if (mlv.steps.empty() && mlv.rootKind == HirLValue::RootKind::This && !isNullableValLeaf) {
-                ctx.keepThisAsHostThis = true;
-            } else {
-                // 单次固定左值中的根表达式与下标表达式，再用 defer 保证任意返回路径都写回修改后的副本
-                uint32_t dummyLo = 0;
-                uint32_t dummyInl = 0;
-                RemapCtx nop{hostNextLocal, dummyLo, dummyInl};
-                HirLValue pinnedLv = cloneLValue(mlv, nop, false);
-                auto pinExprToLocal = [&](std::unique_ptr<HirExpr>& e) {
-                    if (!e) {
-                        return;
-                    }
-                    TypeId et = e->type;
-                    uint32_t tmpId = hostNextLocal++;
-                    auto vd = std::make_unique<HirStmt>();
-                    vd->kind = HirStmt::Kind::VarDecl;
-                    vd->loc = e->loc;
-                    vd->varId = tmpId;
-                    vd->isVal = true;
-                    vd->varType = et;
-                    vd->varName = "$inl_pin";
-                    vd->value = std::move(e);
-                    blk->stmts.push_back(std::move(vd));
-                    auto ref = std::make_unique<HirExpr>();
-                    ref->kind = HirExpr::Kind::LocalRef;
-                    ref->loc = callExpr.loc;
-                    ref->symbolId = tmpId;
-                    ref->type = et;
-                    e = std::move(ref);
-                };
-                hirChildren(pinnedLv, pinExprToLocal);
-                TypeId recvType = callee.params[0].type;
-                uint32_t recvLocal = hostNextLocal++;
-                ctx.paramToLocal[0u] = recvLocal;
-                auto initRead = buildLValueReadExpr(pinnedLv);
-                if (isNullableValLeaf && initRead) {
-                    auto unwr = std::make_unique<HirExpr>();
-                    unwr->kind = HirExpr::Kind::NullableUnwrap;
-                    unwr->loc = callExpr.loc;
-                    unwr->type = recvType;
-                    unwr->object = std::move(initRead);
-                    initRead = std::move(unwr);
-                }
-                auto vd = std::make_unique<HirStmt>();
-                vd->kind = HirStmt::Kind::VarDecl;
-                vd->loc = callExpr.loc;
-                vd->varId = recvLocal;
-                vd->isVal = false;
-                vd->varType = recvType;
-                vd->varName = callee.params[0].name;
-                vd->value = std::move(initRead);
-                blk->stmts.push_back(std::move(vd));
-
-                TypeId leafType = pinnedLv.steps.empty() ? pinnedLv.rootType : pinnedLv.steps.back().resultType;
-                std::unique_ptr<HirExpr> wbVal = std::make_unique<HirExpr>();
-                wbVal->kind = HirExpr::Kind::LocalRef;
-                wbVal->loc = callExpr.loc;
-                wbVal->symbolId = recvLocal;
-                wbVal->type = recvType;
-                if (isNullableValLeaf) {
-                    auto wr = std::make_unique<HirExpr>();
-                    wr->kind = HirExpr::Kind::NullableWrap;
-                    wr->loc = callExpr.loc;
-                    wr->type = leafType;
-                    wr->object = std::move(wbVal);
-                    wbVal = std::move(wr);
-                }
-                auto wbAssign = std::make_unique<HirStmt>();
-                wbAssign->kind = HirStmt::Kind::Assign;
-                wbAssign->loc = callExpr.loc;
-                wbAssign->assignOp = AssignOp::Assign;
-                wbAssign->varType = leafType;
-                wbAssign->lvalue = std::move(pinnedLv);
-                wbAssign->value = std::move(wbVal);
-                auto deferBlk = std::make_unique<HirExpr>();
-                deferBlk->kind = HirExpr::Kind::Block;
-                deferBlk->loc = callExpr.loc;
-                deferBlk->type = m_mod.types.unitType();
-                deferBlk->stmts.push_back(std::move(wbAssign));
-                auto deferStmt = std::make_unique<HirStmt>();
-                deferStmt->kind = HirStmt::Kind::Defer;
-                deferStmt->loc = callExpr.loc;
-                deferStmt->body = std::move(deferBlk);
-                blk->stmts.push_back(std::move(deferStmt));
-            }
+            blk->isMutatingCall = true;
+            blk->mutatingLValue = std::move(callExpr.mutatingLValue);
+            blk->inlineReceiverLocal = hostNextLocal++;
+            ctx.paramToLocal[0u] = blk->inlineReceiverLocal;
         } else if (callExpr.kind == HirExpr::Kind::MethodCall && callExpr.object && !callee.params.empty()) {
             uint32_t recvLocal = hostNextLocal++;
             ctx.paramToLocal[0u] = recvLocal;
@@ -912,8 +777,6 @@ private:
                     if (auto it = ctx.paramToLocal.find(ref.symbolId); it != ctx.paramToLocal.end()) {
                         ref.kind = HirExpr::Kind::LocalRef;
                         ref.symbolId = it->second;
-                    } else if (ref.symbolId == 0u && ctx.keepThisAsHostThis) {
-                        ref.kind = HirExpr::Kind::ThisRef;
                     } else if (auto arg = ctx.inlinedLambdaArgs.find(ref.symbolId); arg != ctx.inlinedLambdaArgs.end()) {
                         ref = std::move(*clonePlainExpr(*arg->second));
                     } else {

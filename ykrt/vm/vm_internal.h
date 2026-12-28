@@ -127,10 +127,6 @@ static inline int is_agg_kind(YkTypeKind k) {
     return k == YK_TYPE_STRUCT || k == YK_TYPE_ARRAY || k == YK_TYPE_RANGE || k == YK_TYPE_ENUM || k == YK_TYPE_NULLABLE_VALUE;
 }
 
-static inline int is_ref_kind(YkTypeKind k) {
-    return k == YK_TYPE_STRING || k == YK_TYPE_CLASS || k == YK_TYPE_INTERFACE || k == YK_TYPE_ANYREF || k == YK_TYPE_NATIVE_WRAPPER || k == YK_TYPE_CLOSURE || k == YK_TYPE_RAW_ARRAY || k == YK_TYPE_CALLBACK_HANDLE;
-}
-
 static inline uint64_t vm_expected_ref_type_id(const YkTypeDesc* td) {
     if (td == NULL) {
         return 0ULL;

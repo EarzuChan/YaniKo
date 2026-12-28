@@ -1,0 +1,101 @@
+namespace coro_ui
+
+import coro_io.*
+
+enum Tagged {
+    Empty,
+    Full(data: Parcel)
+}
+
+public suspend fun aggregate(n: Int): Parcel {
+    val first = Parcel("first-" + n, n)
+    val next: Parcel? = loadParcel(first)
+    val tagged = Tagged.Full(Parcel("tag-" + n, n))
+    __yk_proto_yield()
+    val label = when (tagged) {
+        is Tagged.Full -> tagged.data.text
+        Tagged.Empty -> "bad"
+    }
+    return Parcel(first.text + "/" + next!!.text + "/" + label, next!!.n)
+}
+
+public suspend fun missing(): String? {
+    __yk_proto_yield()
+    return null
+}
+
+suspend fun <T : AnyRef> typed(x: AnyRef): T {
+    __yk_proto_yield()
+    return x as T
+}
+
+class Text(val text: String)
+
+public suspend fun witness(n: Int): Int = typed<Text>(Text("item-" + n)).text.length
+
+fun interface Step {
+    suspend fun invoke(x: Int): Int
+}
+
+suspend fun plusOne(x: Int): Int {
+    __yk_proto_yield()
+    return x + 1
+}
+
+class Handler(val offset: Int) {
+    suspend fun move(x: Int): Int = plusOne(x + offset)
+}
+
+public suspend fun callbacks(n: Int): Int {
+    suspend fun local(x: Int): Int = plusOne(x) + n
+    val action = makeAction(2)
+    val ref: suspend (Int) -> Int = ::plusOne
+    val bound: suspend (Int) -> Int = Handler(3)::move
+    val sam = Step { x -> local(x) }
+    __yk_proto_yield()
+    val a = action(1)
+    val b = action(2)
+    val c = runAction(ref, 3)
+    val d = bound(4)
+    val e = sam.invoke(5)
+    return a + b + c + d + e
+}
+
+public suspend fun unitValue() {
+    __yk_proto_yield()
+}
+
+public suspend fun zeroValue(): Int = 0
+
+public suspend fun callbackValue(): suspend (Int) -> Int {
+    __yk_proto_yield()
+    return ::plusOne
+}
+
+suspend fun stopAfterYield(): Nothing {
+    __yk_proto_yield()
+    panic("stop after yield")
+}
+
+public suspend fun neverReturns(): Int {
+    clear()
+    defer { log(9) }
+    return stopAfterYield()
+}
+
+suspend fun <T> keepValue(x: T): T {
+    __yk_proto_yield()
+    return x
+}
+
+public suspend fun nestedCallback(n: Int): Int {
+    val action = makeAction(n)
+    val factory: ActionFactory = {
+        __yk_proto_yield()
+        action
+    }
+    val slot = keepValue(storeFactory(factory))
+    val saved = resolveAction(slot)
+    __yk_proto_yield()
+    return saved?.invoke(2) ?: 0
+}

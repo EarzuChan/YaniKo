@@ -1,3 +1,4 @@
+#include "core/coro.h"
 #include "core/image_meta.h"
 #include "core/space_internal.h"
 
@@ -26,6 +27,7 @@ struct YkLoadedImage {
     uint8_t sha256[32];
     size_t raw_size;
     const YkModuleDesc* desc;
+    const YkImageWitnessTable* witnesses;
 };
 
 static const uint8_t g_ykrt_runtime_token = 1u;
@@ -162,12 +164,16 @@ static float rt_fmodf_shim(float x, float y) {
     return fmodf(x, y);
 }
 
-static void fill_runtime_api(YkRuntimeApi* api) {
-    memset(api, 0, sizeof(*api));
-    api->abi_version = YK_RUNTIME_ABI_VERSION;
-    api->table_size = (uint32_t)sizeof(YkRuntimeApi);
-    api->reserved0 = 0u;
-    api->reserved = 0u;
+static void fill_runtime_api(YkCoroRuntimeApi* table, uint32_t version, YkLoadedImage* img) {
+    memset(table, 0, sizeof(*table));
+    YkRuntimeApi* api = &table->services.base;
+    api->abi_version = version;
+    api->table_size = version == YK_CORO_ABI_VERSION ? (uint32_t)sizeof(*table) : (uint32_t)sizeof(table->services);
+    api->reserved0 = YK_IMAGE_SERVICES_TAG;
+    table->services.intern_type_name = ykrt_intern_type_name;
+    table->services.witnesses_out = &img->witnesses;
+    if (version == YK_CORO_ABI_VERSION)
+        ykrt_coro_init_api(&table->coro);
     api->runtime_token = &g_ykrt_runtime_token;
 
     api->rt_memcpy = rt_memcpy_shim;
@@ -765,11 +771,15 @@ static int check_mapped_image_meta(YkSpace* space, const uint8_t* mapped_base, Y
     const IMAGE_DOS_HEADER* dos = (const IMAGE_DOS_HEADER*)mapped_base;
     const IMAGE_NT_HEADERS64* nt = (const IMAGE_NT_HEADERS64*)(mapped_base + (size_t)dos->e_lfanew);
     YkrtImageMetaStatus ms = ykrt_read_image_meta_ex(mapped_base, (size_t)nt->OptionalHeader.SizeOfImage, 1, out_meta);
-    if (ms == YKRT_IMAGE_META_OK && out_meta->abi_version == YK_RUNTIME_ABI_VERSION) {
+    if (ms == YKRT_IMAGE_META_OK && (out_meta->abi_version == YK_RUNTIME_ABI_VERSION || out_meta->abi_version == YK_CORO_ABI_VERSION)) {
         return 1;
     }
     uint32_t legacy_abi = 0u;
     if (ms == YKRT_IMAGE_META_OK) {
+        if ((out_meta->abi_version >> 16) == (YK_CORO_ABI_VERSION >> 16)) {
+            ykrt_space_format_error(space, "unsupported experimental image ABI 0x%08x (expected 0x%08x); rebuild the .ykn module with a matching toolchain", (unsigned)out_meta->abi_version, (unsigned)YK_CORO_ABI_VERSION);
+            return 0;
+        }
         legacy_abi = out_meta->abi_version;
     } else if (!probe_mismatched_abi_in_mapped_image(mapped_base, &legacy_abi)) {
         ykrt_space_set_error(space, "invalid module image: missing or corrupted .ykmeta image metadata; rebuild the .ykn module with a matching toolchain");
@@ -793,8 +803,8 @@ static int validate_module_desc(YkSpace* space, const uint8_t* mapped_base, cons
         ykrt_space_format_error(space, "invalid module descriptor magic 0x%08x", (unsigned)desc->magic);
         return 0;
     }
-    if (desc->abi_version != YK_RUNTIME_ABI_VERSION) {
-        ykrt_space_format_error(space, "module ABI version %u does not match runtime ABI version %u; rebuild the .ykn module with a matching toolchain", (unsigned)desc->abi_version, (unsigned)YK_RUNTIME_ABI_VERSION);
+    if (desc->abi_version != meta->abi_version) {
+        ykrt_space_format_error(space, "module descriptor ABI version %u does not match .ykmeta ABI version %u; rebuild the .ykn module with a matching toolchain", (unsigned)desc->abi_version, (unsigned)meta->abi_version);
         return 0;
     }
     if (desc->name == NULL || desc->name[0] == '\0') {
@@ -804,6 +814,20 @@ static int validate_module_desc(YkSpace* space, const uint8_t* mapped_base, cons
     if (strcmp(desc->name, meta->module_name) != 0) {
         ykrt_space_format_error(space, "invalid module image: .ykmeta names module '%s' but the descriptor names '%s'", meta->module_name, desc->name);
         return 0;
+    }
+    if (desc->abi_version == YK_CORO_ABI_VERSION) {
+        const YkCoroModuleDesc* ext = (const YkCoroModuleDesc*)desc;
+        if (ext->entry_count && !ext->entries) {
+            ykrt_space_set_error(space, "invalid experimental coroutine entry table");
+            return 0;
+        }
+        for (uint32_t i = 0; i < ext->entry_count; ++i) {
+            const YkCoroEntry* entry = &ext->entries[i];
+            if (!entry->name || !entry->name[0] || !entry->start) {
+                ykrt_space_set_error(space, "invalid experimental coroutine entry");
+                return 0;
+            }
+        }
     }
     if (desc->native_count > 0u && desc->natives == NULL) {
         ykrt_space_set_error(space, "invalid module descriptor: missing native requirement table");
@@ -841,6 +865,44 @@ static int validate_module_desc(YkSpace* space, const uint8_t* mapped_base, cons
             }
         }
     }
+    return 1;
+}
+
+/* 文件与内存映像共享握手、版本检查和隐藏见证字段校验 */
+static int bind_image(YkSpace* space, YkLoadedImage* img, const uint8_t* base, YkGetModuleDescFn get_desc) {
+    YkrtImageMetaView meta;
+    if (!check_mapped_image_meta(space, base, &meta))
+        return 0;
+
+    YkCoroRuntimeApi api;
+    fill_runtime_api(&api, meta.abi_version, img);
+    YkRuntimeApi* prefix = &api.services.base;
+    const YkModuleDesc* desc = get_desc(prefix);
+    if (!desc && meta.abi_version == YK_RUNTIME_ABI_VERSION) {
+        /* 原版映像在绑定前要求精确的短表大小。仅为普通 ABI 29 再提供一次短表 */
+        prefix->table_size = (uint32_t)sizeof(*prefix);
+        prefix->reserved0 = 0;
+        img->witnesses = NULL;
+        desc = get_desc(prefix);
+    }
+    if (!validate_module_desc(space, base, desc, &meta))
+        return 0;
+    const YkImageWitnessTable* table = img->witnesses;
+    if ((!table && meta.abi_version == YK_CORO_ABI_VERSION) || (table && table->count && !table->fields)) {
+        ykrt_space_set_error(space, "invalid module descriptor: missing witness field table");
+        return 0;
+    }
+    if (table) {
+        for (uint32_t i = 0; i < table->count; ++i) {
+            const YkImageWitnessField* field = &table->fields[i];
+            const YkTypeDesc* td = desc->type_descs && field->type_index < desc->type_desc_count ? desc->type_descs[field->type_index] : NULL;
+            if (!td || td->kind != YK_TYPE_CLASS || td->module_td_index != field->type_index || field->offset < sizeof(YkObjHeader) || (uint64_t)field->offset + sizeof(YkTypeWitness) > td->heap_size) {
+                ykrt_space_set_error(space, "invalid module descriptor: invalid witness field");
+                return 0;
+            }
+        }
+    }
+    img->desc = desc;
     return 1;
 }
 
@@ -1017,17 +1079,7 @@ YkStatus ykrt_image_acquire_from_memory(YkSpace* space, const uint8_t* data, siz
         return YK_ERR_OOM;
     }
 
-    YkrtImageMetaView meta;
-    if (!check_mapped_image_meta(space, base, &meta)) {
-        ReleaseSRWLockExclusive(&g_image_lock);
-        destroy_image_backing(img);
-        return YK_ERR_BAD_MODULE;
-    }
-    YkRuntimeApi api;
-    fill_runtime_api(&api);
-    YkGetModuleDescFn get_desc = (YkGetModuleDescFn)(uintptr_t)(base + entry_rva);
-    const YkModuleDesc* desc = get_desc(&api);
-    if (!validate_module_desc(space, base, desc, &meta)) {
+    if (!bind_image(space, img, base, (YkGetModuleDescFn)(uintptr_t)(base + entry_rva))) {
         ReleaseSRWLockExclusive(&g_image_lock);
         destroy_image_backing(img);
         return YK_ERR_BAD_MODULE;
@@ -1036,7 +1088,6 @@ YkStatus ykrt_image_acquire_from_memory(YkSpace* space, const uint8_t* data, siz
     img->slot_id = slot_id;
     img->ref_count = 1u;
     img->active = 1;
-    img->desc = desc;
     g_images[slot_id] = img;
     ReleaseSRWLockExclusive(&g_image_lock);
 
@@ -1209,18 +1260,7 @@ YkStatus ykrt_image_acquire_from_file(YkSpace* space, const wchar_t* full_path, 
         return YK_ERR_OOM;
     }
 
-    YkrtImageMetaView meta;
-    if (!check_mapped_image_meta(space, (const uint8_t*)hmod, &meta)) {
-        ReleaseSRWLockExclusive(&g_image_lock);
-        free(img);
-        FreeLibrary(hmod);
-        return YK_ERR_BAD_MODULE;
-    }
-    YkRuntimeApi api;
-    fill_runtime_api(&api);
-    YkGetModuleDescFn get_desc = (YkGetModuleDescFn)(uintptr_t)proc;
-    const YkModuleDesc* desc = get_desc(&api);
-    if (!validate_module_desc(space, (const uint8_t*)hmod, desc, &meta)) {
+    if (!bind_image(space, img, (const uint8_t*)hmod, (YkGetModuleDescFn)(uintptr_t)proc)) {
         ReleaseSRWLockExclusive(&g_image_lock);
         free(img);
         FreeLibrary(hmod);
@@ -1232,7 +1272,6 @@ YkStatus ykrt_image_acquire_from_file(YkSpace* space, const wchar_t* full_path, 
     img->active = 1;
     img->is_file = 1;
     img->hmodule = hmod;
-    img->desc = desc;
     g_images[slot_id] = img;
     ReleaseSRWLockExclusive(&g_image_lock);
 
@@ -1261,6 +1300,10 @@ void ykrt_image_release(YkLoadedImage* image) {
     if (to_destroy != NULL) {
         destroy_image_backing(to_destroy);
     }
+}
+
+const YkImageWitnessTable* ykrt_image_witnesses(const YkLoadedImage* image) {
+    return image ? image->witnesses : NULL;
 }
 
 const YkModuleDesc* ykrt_image_desc(const YkLoadedImage* image) {

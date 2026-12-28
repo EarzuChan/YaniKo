@@ -23,11 +23,6 @@ private:
         size_t deferScopeIndex = 0;
     };
 
-    struct DeferScope {
-        uint32_t loopId = INVALID_LIR_ID;
-        std::vector<const HirExpr*> activeDefers;
-    };
-
     struct InlineBlockTarget {
         uint32_t blockId = 0;
         uint32_t resultLocal = INVALID_LIR_ID;
@@ -37,37 +32,50 @@ private:
         bool reachedExit = false;
     };
 
+    enum class LValueAccess {
+        ReadModify,
+        Store,
+        Zero
+    };
+
+    // 编译期固定的左值位置，运行期仅以普通 LIR 局部值保留对象、索引和偏移
     struct ResolvedLValue {
-        HirLValue::RootKind rootKind = HirLValue::RootKind::Local;
-        uint32_t rootId = 0;
-        TypeId rootType = INVALID_TYPE_ID;
-        bool rootIsMutatingThis = false;
-        uint32_t rootExprLocal = INVALID_LIR_ID;
-        uint32_t delegateGetFuncId = INVALID_LIR_ID;
-        uint32_t delegateSetFuncId = INVALID_LIR_ID;
-        bool delegateSetIsMutating = false;
-        struct Step {
-            HirLValueStep::Kind kind = HirLValueStep::Kind::Field;
-            SourceLoc loc;
-            uint32_t fieldIndex = 0;
-            uint32_t getterFuncId = INVALID_LIR_ID;
-            uint32_t setterFuncId = INVALID_LIR_ID;
-            bool isVirtual = false;
-            uint64_t vcallIfaceHash = 0;
-            uint32_t getterSlotIdx = 0;
-            uint32_t setterSlotIdx = 0;
-            uint32_t indexLocal = INVALID_LIR_ID;
-            std::vector<uint32_t> indexArgLocals;
-            TypeId containerType = INVALID_TYPE_ID;
-            TypeId resultType = INVALID_TYPE_ID;
-            TypeId setterResultType = INVALID_TYPE_ID;
+        const HirLValue* path = nullptr;
+        uint32_t rootId = INVALID_LIR_ID;
+        struct Projection {
+            uint32_t container = INVALID_LIR_ID;
+            uint32_t index = INVALID_LIR_ID;
+            std::vector<uint32_t> arguments;
         };
-        std::vector<Step> steps;
-        bool hasHeapSpan = false;
-        size_t heapAnchorStep = 0;
-        size_t heapLeafStep = 0;
-        uint32_t heapObjLocal = INVALID_LIR_ID;
-        uint32_t heapOffLocal = INVALID_LIR_ID;
+        std::vector<Projection> projections;
+        uint32_t leaf = INVALID_LIR_ID;
+        size_t heapLeaf = SIZE_MAX;
+        uint32_t heapObject = INVALID_LIR_ID;
+        uint32_t heapOffset = INVALID_LIR_ID;
+    };
+
+    struct ReceiverBinding {
+        enum class Storage {
+            Direct,
+            Copy,
+            Nullable,
+            ResultOk
+        };
+        const ResolvedLValue& target;
+        uint32_t local;
+        Storage storage;
+    };
+
+    // 只在降级期间持有展开体的接收者绑定，退出语句和取消边共用同一个登记表
+    struct ActiveDefer {
+        const HirExpr* body;
+        const ReceiverBinding* inlineWriteback = nullptr;
+        uint32_t cancelBlock = INVALID_LIR_ID;
+    };
+
+    struct DeferScope {
+        uint32_t loopId = INVALID_LIR_ID;
+        std::vector<ActiveDefer> activeDefers;
     };
 
     struct ActiveLocalFuncEntry {
@@ -90,10 +98,13 @@ private:
     void runDefersDownTo(size_t targetScopeInclusive);
     void runSingleScopeDefers(size_t scopeIndex);
 
-    ResolvedLValue resolveLValueOnce(const HirLValue& lv);
-    void computeHeapSpanAddr(ResolvedLValue& rlv, std::vector<uint32_t>& outChainLocals, const SourceLoc& loc);
-    uint32_t readLValueChain(ResolvedLValue& rlv, std::vector<uint32_t>& outChainLocals, const SourceLoc& loc);
-    void writeLValueChain(const ResolvedLValue& rlv, const std::vector<uint32_t>& chainLocals, uint32_t newLeafLocal, const SourceLoc& loc);
+    void runCleanup(const ActiveDefer& cleanup);
+    uint32_t snapshotLocal(uint32_t local, const SourceLoc& loc);
+    ResolvedLValue resolveLValueOnce(const HirLValue& lv, LValueAccess access = LValueAccess::ReadModify);
+    uint32_t readProjection(const HirLValueStep& step, TypeId type, const ResolvedLValue::Projection& projection, uint32_t value = INVALID_LIR_ID);
+    void writeLValueChain(const ResolvedLValue& target, uint32_t leaf, const SourceLoc& loc);
+    void writeReceiver(const ReceiverBinding& receiver, const SourceLoc& loc);
+    YK_NOINLINE uint32_t lowerMutatingCall(const HirExpr& expr, const ResolvedLValue* prepared = nullptr, uint32_t okValue = INVALID_LIR_ID);
     uint32_t tryLowerHeapOffsetRead(const HirExpr& expr);
 
     void lowerStmt(const HirStmt& stmt);
@@ -119,6 +130,7 @@ private:
     YK_NOINLINE uint32_t lowerLiteralExpr(const HirExpr& expr);
     YK_NOINLINE uint32_t lowerStringTemplateExpr(const HirExpr& expr);
     YK_NOINLINE uint32_t lowerNullableWrapExpr(const HirExpr& expr);
+    uint32_t refineLocal(uint32_t src, TypeId type, const SourceLoc& loc);
     YK_NOINLINE uint32_t lowerNullableUnwrapExpr(const HirExpr& expr);
     YK_NOINLINE uint32_t lowerElvisExpr(const HirExpr& expr);
     YK_NOINLINE uint32_t lowerPropagateExpr(const HirExpr& expr);
@@ -136,14 +148,14 @@ private:
     YK_NOINLINE uint32_t lowerBinaryExpr(const HirExpr& expr);
     YK_NOINLINE uint32_t lowerCallOrConstructExpr(const HirExpr& expr);
     YK_NOINLINE uint32_t lowerVirtualCallExpr(const HirExpr& expr);
-    YK_NOINLINE uint32_t lowerMethodCallExpr(const HirExpr& expr);
+    YK_NOINLINE uint32_t lowerMethodCallExpr(const HirExpr& expr, uint32_t receiver = INVALID_LIR_ID);
     YK_NOINLINE uint32_t lowerDataCopyCallExpr(const HirExpr& expr);
     YK_NOINLINE uint32_t lowerLocalFuncCallExpr(const HirExpr& expr);
     YK_NOINLINE uint32_t lowerClosureCreateExpr(const HirExpr& expr);
     YK_NOINLINE uint32_t lowerClosureCallExpr(const HirExpr& expr);
     YK_NOINLINE uint32_t lowerArrayInitLambdaExpr(const HirExpr& expr);
     YK_NOINLINE uint32_t lowerArrayInitListExpr(const HirExpr& expr);
-    YK_NOINLINE uint32_t lowerInlineBlockExpr(const HirExpr& expr);
+    YK_NOINLINE uint32_t lowerInlineBlockExpr(const HirExpr& expr, const ReceiverBinding* receiver = nullptr);
     YK_NOINLINE uint32_t lowerInlineReturnExpr(const HirExpr& expr);
     YK_NOINLINE uint32_t lowerReturnExpr(const HirExpr& expr);
     YK_NOINLINE uint32_t lowerBreakOrContinueExpr(const HirExpr& expr);
@@ -157,8 +169,9 @@ private:
     YK_NOINLINE uint32_t lowerTypeCheckValue(uint32_t srcLocal, TypeId srcType, TypeId targetType, int32_t enumVarOrd, bool isNegated, const SourceLoc& loc, const HirExpr* witnessExpr = nullptr, bool witnessSiteNullable = false);
     YK_NOINLINE uint32_t lowerIsNullCheck(uint32_t srcLocal, TypeId srcType, const SourceLoc& loc);
     YK_NOINLINE uint32_t lowerSafeMemberOrCall(const HirExpr& expr);
-    YK_NOINLINE uint32_t lowerCallArgsAndEmit(uint32_t targetHirFuncId, const std::vector<HirCallArgInit>& callArgs, const std::vector<TypeId>& paramTypes, bool hasMutatingThis, uint32_t mutatingRecvLocal, TypeId retType,
-                                              const SourceLoc& loc);
+    YK_NOINLINE uint32_t lowerCallArgsAndEmit(const HirExpr& expr, const std::vector<TypeId>& paramTypes, bool hasMutatingThis, uint32_t mutatingRecvLocal);
+    void emitCall(LirInst inst, const HirExpr& expr);
+    uint32_t cancelPath(const SourceLoc& loc);
 
     const HirModule* m_hir = nullptr;
     const HirFunction* m_curHirFunc = nullptr;
@@ -171,6 +184,7 @@ private:
     uint32_t m_numBaseLirFuncs = 0;
     std::vector<LoopTargets> m_loopStack;
     std::vector<DeferScope> m_deferStack;
+    uint32_t m_cancelExit = INVALID_LIR_ID;
     std::vector<InlineBlockTarget> m_inlineBlockStack;
 
     // 局部函数与闭包提升映射

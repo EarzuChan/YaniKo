@@ -70,6 +70,8 @@ typedef struct YkNativeEntry {
     char* return_type;
 } YkNativeEntry;
 
+typedef struct YkCallBuffer YkCallBuffer;
+
 typedef struct YkUnwindEntry {
     jmp_buf buf;
     struct YkUnwindEntry* prev;
@@ -80,7 +82,8 @@ typedef struct YkUnwindEntry {
     uint32_t singleton_init_watermark;
     uint32_t ctor_watermark;
     void* vm_frame_watermark;
-    void* temp_alloc;
+    YkCallBuffer* buffer_watermark;
+    void* entry_allocation;
 } YkUnwindEntry;
 
 #define YKRT_GC_NUM_SIZE_CLASSES 23u
@@ -208,8 +211,11 @@ struct YkValueRoot {
 struct YkSpace {
     char last_error[512];
     YkFrame* top_frame;
-    volatile long owner_thread_id;
-    volatile long pinned_thread_id;
+    volatile int64_t thread_state;
+    struct YkCoroScheduler* scheduler;
+    struct YkInternedName** type_names;
+    size_t type_name_capacity;
+    size_t type_name_count;
     uint32_t enter_depth;
     uint32_t native_depth;
     uint32_t vm_max_frames;
@@ -225,6 +231,7 @@ struct YkSpace {
     uint32_t aot_active_count;
     uint32_t aot_active_cap;
     YkUnwindEntry* unwind_top;
+    YkCallBuffer* call_buffers;
     YkActiveCallbackCall* active_callbacks;
 
     /* 空间级宿主上下文槽 */
@@ -358,6 +365,11 @@ void ykrt_space_leave(YkSpace* space);
 YkStatus ykrt_space_check_thread_access(YkSpace* space);
 /* 当前线程是否允许改写空间状态（含 last_error），供参数错误诊断前判断 */
 int ykrt_space_thread_owns(const YkSpace* space);
+uint32_t ykrt_space_bound_thread(const YkSpace* space);
+int ykrt_space_bind_tasks(YkSpace* space, int enable);
+const YkVmHooks* ykrt_vm_hooks(void);
+void ykrt_gc_scan_object(const YkObjHeader* hdr, YkRootVisitFn visitor, YkVersionVisitFn version, void* ctx);
+void ykrt_free_type_names(YkSpace* space);
 /* 仅核对线程归属（固定线程不符返回拒绝，其他线程正在执行时终止进程），不涉及 Finalizer 状态 */
 YkStatus ykrt_space_check_thread_affinity(YkSpace* space);
 /* 释放类入口（解除显式根、销毁复合值根、释放调用句柄）的门禁：宿主 cleanup 中允许，Finalizer 中拒绝 */
@@ -398,6 +410,7 @@ void ykrt_call_vm_vmethod(YkSpace* space, void* vm_module, uint32_t vm_func_idx,
 YkStatus ykrt_image_acquire_from_memory(YkSpace* space, const uint8_t* data, size_t size, YkLoadedImage** out_image);
 YkStatus ykrt_image_acquire_from_file(YkSpace* space, const wchar_t* full_path, YkLoadedImage** out_image);
 void ykrt_image_release(YkLoadedImage* image);
+const YkImageWitnessTable* ykrt_image_witnesses(const YkLoadedImage* image);
 const YkModuleDesc* ykrt_image_desc(const YkLoadedImage* image);
 YkStatus ykrt_yklib_select_runtime_payload(const uint8_t* yklib_data, size_t yklib_size, int prefer_aot, int allow_fallback, int vm_available, const uint8_t** out_payload, size_t* out_payload_size, char* err_buf, size_t err_cap);
 

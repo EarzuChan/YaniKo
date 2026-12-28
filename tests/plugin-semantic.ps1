@@ -57,10 +57,22 @@ Write-PluginSource 'checks/src/S.yk' "import test.*`n@Test fun okay() {}"
 Invoke-PluginCase 'framework import' 0 @('test',"$w/checks") "$bin/yani.exe" '(?s)VM 1/1 passed.*AOT 1/1 passed'
 Write-PluginSource 'checks/src/S.yk' "import test.Test as MyTest`n@MyTest fun okay() {}"
 Invoke-PluginCase 'framework alias' 0 @('test',"$w/checks") "$bin/yani.exe" '(?s)VM 1/1 passed.*AOT 1/1 passed'
+Write-PluginSource 'checks/src/S.yk' "import test.Test as MyTest`n@MyTest suspend fun blocked() {}"
+Invoke-PluginCase 'suspend test alias' 101 @('test',"$w/checks") "$bin/yani.exe" 'a test function cannot suspend'
+Write-PluginSource 'checks/src/S.yk' "annotation class Test`n@Test suspend fun ordinary() {}"
+Invoke-PluginCase 'unrelated annotation on suspend declaration' 0 @('test',"$w/checks") "$bin/yani.exe" '(?s)VM 0/0 passed.*AOT 0/0 passed'
 Write-PluginSource 'checks/src/S.yk' '@Test fun okay() {}'
 Invoke-PluginCase 'missing import' 101 @('test',"$w/checks") "$bin/yani.exe" 'unknown annotation'
 Write-PluginSource 'checks/src/S.yk' "annotation class Test`n@Test fun ordinary() {}"
 Invoke-PluginCase 'unrelated local annotation with dependency' 0 @('test',"$w/checks") "$bin/yani.exe" '(?s)VM 0/0 passed.*AOT 0/0 passed'
+$trace = [IO.File]::ReadAllText("$Root/tests/coroutine/coro_trace.yk")
+$context = "--plugin=$bin/yk_plugin_context.dll"
+Write-PluginSource 'provider.yk' ($trace.Replace('fun context()', 'suspend fun context()'))
+Invoke-PluginCase 'hidden provider cannot suspend' 101 @('build','--bytecode',$context,"$w/provider.yk",'--out',$w) "$bin/yani.exe" 'context provider cannot suspend'
+Write-PluginSource 'exit.yk' ($trace.Replace('fun leave(', 'suspend fun leave('))
+Invoke-PluginCase 'woven exit cannot suspend' 101 @('build','--bytecode',$context,"$w/exit.yk",'--out',$w) "$bin/yani.exe" "inside 'defer'"
+Write-PluginSource 'ordinary.yk' ([IO.File]::ReadAllText("$Root/tests/plugins/recursive.yk").Replace('fun enter(', 'suspend fun enter('))
+Invoke-PluginCase 'woven entry cannot grant suspension' 101 @('build','--bytecode',$context,"$w/ordinary.yk",'--out',$w) "$bin/yani.exe" 'cannot call suspend function'
 Write-PluginSource 'infer.yk' @'
 class A
 fun <T : AnyRef> same(x: T) = x

@@ -1,0 +1,15 @@
+namespace sync_calls
+
+fun step(x: Int): Int = x * 31 + 7
+
+public fun calls(n: Int): Int {
+    var x = 1
+    var i = 0
+    while (i < n) {
+        x = step(x) xor i
+        i++
+    }
+    return x
+}
+
+fun main(): Int = calls(1) - 38

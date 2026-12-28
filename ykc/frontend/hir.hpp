@@ -92,6 +92,15 @@ struct HirLValue {
     bool delegateSetIsMutating = false;
     std::unique_ptr<HirExpr> rootExpr;
     std::vector<HirLValueStep> steps;
+
+    TypeId typeAt(size_t depth) const {
+        return depth == 0 ? rootType : steps.at(depth - 1).resultType;
+    }
+
+    TypeId leafType() const {
+        return typeAt(steps.size());
+    }
+
     SymTypeId symType = INVALID_SYM_TYPE_ID; // 所指位置的声明类型，仅在泛型声明内登记
 };
 
@@ -314,7 +323,6 @@ struct HirExpr {
     // 三期：可空、类型检查/转换、lateinit 与 enum 载荷
     bool isNegatedCheck = false;
     bool isSafeCast = false;
-    bool safeIsMutatingCall = false;
     uint32_t safeTempLocalId = 0;
     uint32_t enumVariantIndex = 0;
     int32_t checkEnumVariantOrdinal = -1;
@@ -337,11 +345,15 @@ struct HirExpr {
     // 函数/构造/方法调用
     std::shared_ptr<const HirGenericCall> genericCall;
     std::shared_ptr<const HirInlineOrigin> inlineOrigin;
+    // 展开和折叠删除原调用后仍保留来源，供挂起点沿控制流核对执行依赖
+    std::vector<std::string> embeddedModules;
     // 正式决议后的逻辑实参，返回 Unit 时同样保留
     std::shared_ptr<const SymTypeSubst> bodySubst;
     std::vector<HirCallArgInit> callArgs;
     bool isMutatingCall = false;
     HirLValue mutatingLValue;
+    // InlineBlock 在实参求值前绑定接收者，进入展开体时才登记需要的写回
+    uint32_t inlineReceiverLocal = INVALID_LIR_ID;
 
     // InlineArray 初始化
     uint32_t arrayIdxLocalId = 0;
@@ -516,11 +528,17 @@ struct HirFunction {
     std::unique_ptr<HirExpr> unexpandedBody;
     bool isExprBody = false;
     bool isInline = false;
+    bool isSuspend = false;
     bool isPublishedApi = false;
     std::vector<bool> paramIsNoinline;
     std::vector<bool> paramIsCrossinline;
     bool isPrelude = false;
     bool isBuiltin = false;
+    enum class CoroIntrinsic : uint8_t {
+        None,
+        Yield,
+        Wait
+    } coroIntrinsic = CoroIntrinsic::None;
     bool isNative = false;
     std::string nativeName;
     bool isExternal = false;
@@ -560,6 +578,11 @@ struct HirFunction {
     std::vector<HirAnnotation> annotations;
     std::unique_ptr<HirExpr> body;
     uint32_t localCount = 0;
+
+    // 跨挂起借用调用者的可变地址没有独立调用约定。仅允许在调用者内展开并按左值规则写回
+    bool hasStandaloneEntry() const {
+        return !isBuiltin && !(isMutating && isSuspend);
+    }
 };
 
 struct HirSingleton {
@@ -628,15 +651,49 @@ struct HirTemplate {
     std::vector<bool> paramNeedsWitness;
 };
 
+// 局部声明与虚槽只有编号，调用时与定义时共享这份契约。内联复制函数体不分配新的声明身份
+struct HirCallContract {
+    bool isSuspend = false;
+};
+
 struct HirModule {
+    bool usesSuspend = false;
     std::string moduleName;
     std::string sourceFile;
     TypeTable types;
-    std::unordered_map<uint64_t, size_t> interfaceSlotCounts;
+    std::unordered_map<uint64_t, std::vector<HirCallContract>> interfaceSlots;
+    std::vector<HirCallContract> localContracts;
+
+    const HirCallContract* dispatchSlot(uint64_t hash, uint32_t slot) const {
+        auto it = interfaceSlots.find(hash);
+        return it != interfaceSlots.end() && slot < it->second.size() ? &it->second[slot] : nullptr;
+    }
+
+    // 由已绑定的声明、接口槽或函数类型判定，调用节点不另存可漂移的能力位
+    bool suspends(const HirExpr& call, const TypeTable& table) const {
+        using E = HirExpr::Kind;
+        switch (call.kind) {
+        case E::Call:
+        case E::MethodCall:
+            return call.symbolId < functions.size() && functions[call.symbolId].isSuspend;
+        case E::LocalFuncCall:
+            return call.symbolId < localContracts.size() && localContracts[call.symbolId].isSuspend;
+        case E::ClosureCall:
+            return call.object && table.isValid(call.object->type) && table.get(call.object->type).isSuspend;
+        case E::VirtualCall: {
+            const auto* slot = dispatchSlot(call.vcallIfaceHash, call.vcallSlotIdx);
+            return slot && slot->isSuspend;
+        }
+        default:
+            return false;
+        }
+    }
     std::vector<HirTemplate> templates;
     std::vector<HirGlobalVar> globals;
     std::vector<HirFunction> functions;
     std::vector<HirSingleton> singletons;
+    // 局部类型的成员在模块函数表中独立存放，保留声明处的局部函数可见域
+    std::unordered_map<TypeId, std::vector<uint32_t>> localTypeFunctions;
     std::unordered_map<TypeId, std::vector<HirCapture>> localTypeCaptures;
     std::unordered_map<TypeId, std::vector<HirAnnotation>> typeAnnotations;
     std::vector<std::string> requiredDepModules;

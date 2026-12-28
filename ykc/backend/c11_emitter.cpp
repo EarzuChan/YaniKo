@@ -1,5 +1,6 @@
 #include "backend/c11_emitter.hpp"
 #include "backend/mangler.hpp"
+#include "yaniko/detail/coroutine.h"
 
 #include <cstdio>
 #include <cstring>
@@ -316,6 +317,114 @@ std::string cParamTypeDecl(const TypeTable& types, const LirFunction& fn, size_t
     return pt;
 }
 
+std::string cAbiReturn(const TypeTable& types, const LirFunction& fn) {
+    return fn.isSuspend ? "void" : cReturnTypeName(types, fn.returnType);
+}
+
+void emitParamList(std::ostream& out, const TypeTable& types, const LirFunction& fn, const char* prefix = "ykc_l") {
+    out << "(YkSpace* ykc_sp, uint32_t yk_inst";
+    if (fn.isSuspend)
+        out << ", void* ykc_out";
+    for (size_t pi = 0; pi < fn.paramTypes.size(); ++pi)
+        out << ", " << cParamTypeDecl(types, fn, pi) << " " << prefix << pi;
+    out << ")";
+}
+
+std::string valueTdRef(const TypeTable& types, TypeId tid) {
+    return types.isReference(tid) ? "&ykc_td_ref_slot" : "&ykc_td_" + std::to_string(types.canonicalOf(tid));
+}
+
+std::string coroValue(const TypeTable& types, TypeId id) {
+    if (!types.isValid(id) || id == types.unitType() || id == types.nothingType())
+        return "{ 0u, 1u, NULL }";
+    return "{ " + std::to_string(types.sizeOf(id)) + "u, " + std::to_string(types.alignOf(id)) + "u, " + (types.hasReferences(id) ? valueTdRef(types, id) : "NULL") + " }";
+}
+
+const char* const coroParams = "(YkSpace* ykc_sp, uint32_t yk_inst, uint32_t ykc_state, const void* ykc_data, YkCoroSignal ykc_mode, void* ykc_out)";
+
+void emitCoroFrames(std::ostream& out, const TypeTable& types, const LirFunction& fn) {
+    out << "static void ykc_resume_" << fn.id << coroParams << ";\n";
+    for (const auto& state : fn.coroStates) {
+        const auto& bb = fn.blocks.at(state.block);
+        const auto& call = bb.insts.back();
+        const std::string suffix = std::to_string(fn.id) + "_" + std::to_string(bb.term.coroState);
+        if (!state.slots.empty()) {
+            out << "static const YkCoroSlot ykc_slots_" << suffix << "[] = {\n";
+            for (const auto& slot : state.slots) {
+                TypeId tid = fn.locals[slot.local].type;
+                out << "    { " << slot.local << "u, " << slot.offset << "u, " << coroValue(types, tid) << ", " << (tid == types.typeWitnessType() ? "1u" : "0u") << " },\n";
+            }
+            out << "};\n";
+        }
+        if (!state.dependencies.empty()) {
+            out << "static const char* const ykc_deps_" << suffix << "[] = {\n";
+            for (const auto& name : state.dependencies)
+                out << "    \"" << escapeCString(name) << "\",\n";
+            out << "};\n";
+        }
+        TypeId result = call.dst == INVALID_LIR_ID ? types.unitType() : fn.locals[call.dst].type;
+        out << "static const YkCoroFrameDesc ykc_desc_" << suffix << " = {\n"
+            << "    " << fn.id << "u, " << bb.term.coroState << "u, " << state.payloadSize << "u, " << state.payloadAlign << "u, " << state.slots.size() << "u, " << (state.slots.empty() ? "NULL" : "ykc_slots_" + suffix) << ",\n"
+            << "    " << state.resultOffset << "u, " << coroValue(types, result) << ", " << coroValue(types, fn.returnType) << ", " << state.dependencies.size() << "u, " << (state.dependencies.empty() ? "NULL" : "ykc_deps_" + suffix)
+            << ", ykc_resume_" << fn.id << "\n};\n";
+    }
+}
+
+// 初始入口仅在本次调用中借用参数地址。状态机先复制为独立局部，跨入口只按描述符读写值
+void emitCoroEntry(std::ostream& out, const TypeTable& types, const LirFunction& fn, const std::string& sym) {
+    emitCoroFrames(out, types, fn);
+    out << "static inline void " << sym;
+    emitParamList(out, types, fn);
+    out << " {\n";
+    if (!fn.paramTypes.empty()) {
+        out << "    const void* ykc_params[] = { ";
+        for (size_t pi = 0; pi < fn.paramTypes.size(); ++pi)
+            out << (isCByPtrParam(types, fn, pi) ? "ykc_l" : "&ykc_l") << pi << ", ";
+        out << "};\n";
+    }
+    out << "    ykc_resume_" << fn.id << "(ykc_sp, yk_inst, 0u, " << (fn.paramTypes.empty() ? "NULL" : "ykc_params") << ", YK_CORO_RETURNED, ykc_out);\n}\n\n";
+}
+
+void restoreCoroLocals(std::ostream& out, const LirFunction& fn) {
+    out << "    (void)ykc_data;\n    switch (ykc_state) {\n    case 0u:\n";
+    for (size_t pi = 0; pi < fn.paramTypes.size(); ++pi)
+        out << "        memcpy(&ykc_l" << pi << ", ((const void* const*)ykc_data)[" << pi << "], sizeof(ykc_l" << pi << "));\n";
+    out << "        break;\n";
+    for (const auto& state : fn.coroStates) {
+        const auto& bb = fn.blocks.at(state.block);
+        out << "    case " << bb.term.coroState << "u:\n";
+        auto restore = [&](uint32_t local, uint32_t offset) { out << "        memcpy(&ykc_l" << local << ", (const uint8_t*)ykc_data + " << offset << "u, sizeof(ykc_l" << local << "));\n"; };
+        for (const auto& slot : state.slots)
+            restore(slot.local, slot.offset);
+        if (bb.insts.back().dst != INVALID_LIR_ID) {
+            out << "        if (ykc_mode != YK_CORO_CANCELLING)\n    ";
+            restore(bb.insts.back().dst, state.resultOffset);
+        }
+        out << "        break;\n";
+    }
+    out << "    default: yk_panic(ykc_sp, \"invalid coroutine state\");\n    }\n";
+}
+
+void emitCoroDispatch(std::ostream& out, const LirFunction& fn) {
+    out << "    switch (ykc_state) {\n";
+    for (const auto& state : fn.coroStates) {
+        const auto& term = fn.blocks.at(state.block).term;
+        out << "    case " << term.coroState << "u: if (ykc_mode == YK_CORO_CANCELLING) goto ykc_bb_" << term.targetFalse << "; else goto ykc_bb_" << term.targetTrue << ";\n";
+    }
+    out << "    default: break;\n    }\n";
+}
+
+void emitCoroCheckpoint(std::ostream& out, const LirFunction& fn, const LirTerm& term) {
+    const auto& state = fn.coroStates.at(term.coroState - 1u);
+    out << "    { void* ykc_payload;\n"
+        << "      YkCoroSignal ykc_action = ykc_coro.checkpoint(ykc_sp, yk_inst, &ykc_desc_" << fn.id << "_" << term.coroState << ", &ykc_payload);\n"
+        << "      if (ykc_action == YK_CORO_CANCELLING) goto ykc_bb_" << term.targetFalse << ";\n"
+        << "      if (ykc_action == YK_CORO_SUSPENDED) {\n";
+    for (const auto& slot : state.slots)
+        out << "        memcpy((uint8_t*)ykc_payload + " << slot.offset << "u, &ykc_l" << slot.local << ", sizeof(ykc_l" << slot.local << "));\n";
+    out << "        yk_frame_pop(ykc_sp, &ykc_frame);\n        return;\n      }\n    }\n    goto ykc_bb_" << term.targetTrue << ";\n";
+}
+
 } // namespace
 
 C11EmitOutput emitC11(const LirModule& mod) {
@@ -392,6 +501,15 @@ C11EmitOutput emitC11(const LirModule& mod) {
     out << "#include <stddef.h>\n";
     out << "#include <stdint.h>\n";
     out << "#include \"yaniko/aot.h\"\n\n";
+    const char* abi = mod.usesSuspend ? "YK_CORO_ABI_VERSION" : "YK_RUNTIME_ABI_VERSION";
+    if (mod.usesSuspend) {
+        // 导出键与检查点来自生成 C 时的编译器，替换头文件不能给旧契约重新标版
+        out << "#include \"yaniko/detail/coroutine.h\"\n";
+        out << "#if " << abi << " != 0x" << std::hex << YK_CORO_ABI_VERSION << std::dec << "u\n";
+        out << "#error Coroutine image ABI mismatch. Regenerate C with a matching compiler.\n#endif\n\n";
+    } else {
+        out << "#include \"yaniko/detail/image_services.h\"\n\n";
+    }
 
     // 位模式转浮点辅助（零误差保留 -0.0 / NaN / Inf / DBL_TRUE_MIN 并避开 MSVC 常量警告）
     out << "static inline float ykrt_c_bits_to_f32(uint32_t bits) {\n";
@@ -610,11 +728,9 @@ C11EmitOutput emitC11(const LirModule& mod) {
         if (fn.isImported) {
             continue;
         }
-        out << "static inline " << cReturnTypeName(mod.types, fn.returnType) << " " << funcSymbols[fi] << "(YkSpace* ykc_sp, uint32_t yk_inst";
-        for (size_t pi = 0; pi < fn.paramTypes.size(); ++pi) {
-            out << ", " << cParamTypeDecl(mod.types, fn, pi) << " ykc_l" << pi;
-        }
-        out << ");\n";
+        out << "static inline " << cAbiReturn(mod.types, fn) << " " << funcSymbols[fi];
+        emitParamList(out, mod.types, fn);
+        out << ";\n";
         if (fn.isClosureEntry) {
             out << "static void ykc_clo_" << fi << "(YkSpace* ykc_sp, void* ykc_env, void* ykc_vm_ctx, const void* ykc_args, void* ykc_ret);\n";
         }
@@ -714,6 +830,8 @@ C11EmitOutput emitC11(const LirModule& mod) {
         }
     }
     for (const auto& fn : mod.functions) {
+        if (fn.isCoroEntry)
+            markValueTdRec(markValueTdRec, fn.returnType);
         for (const auto& loc : fn.locals) {
             if (!mod.types.hasReferences(loc.type)) {
                 continue;
@@ -721,7 +839,7 @@ C11EmitOutput emitC11(const LirModule& mod) {
             const TypeInfo& lti = mod.types.get(loc.type);
             bool directRef = (mod.types.isReference(loc.type) && !loc.isMutatingThis);
             bool plainStruct = (!lti.hasConditionalRefs && lti.subFields.empty() && !lti.refOffsets.empty());
-            if (!directRef && !plainStruct) {
+            if (!directRef && (!plainStruct || !fn.coroStates.empty())) {
                 markValueTdRec(markValueTdRec, loc.type);
             }
         }
@@ -740,23 +858,24 @@ C11EmitOutput emitC11(const LirModule& mod) {
 
     // 模块类型描述符表：每个静态描述符记录自身序号，运行时据此为每个装载实例克隆副本
     std::vector<std::string> tdTableSyms;
+    std::vector<std::pair<size_t, uint32_t>> witnessFields;
     // 描述符尾部：模块内序号、实例号占位与声明模块（失败来源按声明归属判定）
     auto tdIndexTail = [&](const std::string& sym, TypeId declTid = INVALID_TYPE_ID) -> std::string {
         tdTableSyms.push_back(sym);
         std::string decl = "NULL";
         if (declTid != INVALID_TYPE_ID && declTid < mod.typeMigrationMetas.size()) {
+            const auto& info = mod.types.get(declTid);
+            if (info.kind == TypeKind::Class)
+                for (const auto& field : info.fields)
+                    if (field.type == mod.types.typeWitnessType())
+                        witnessFields.emplace_back(tdTableSyms.size() - 1, field.offset);
             const std::string& dm = mod.typeMigrationMetas[declTid].declModule;
             decl = "\"" + escapeCString(dm.empty() ? mod.moduleName : dm) + "\"";
         }
         return ", " + std::to_string(tdTableSyms.size() - 1u) + "u, 0u, " + decl;
     };
 
-    auto tdRefExpr = [&](TypeId tid) -> std::string {
-        if (mod.types.isReference(tid)) {
-            return "&ykc_td_ref_slot";
-        }
-        return "&ykc_td_" + std::to_string(mod.types.canonicalOf(tid));
-    };
+    auto tdRefExpr = [&](TypeId tid) { return valueTdRef(mod.types, tid); };
 
     out << "static const YkTypeDesc ykc_td_ref_slot = { 0ULL, \"AnyRef\", YK_TYPE_ANYREF, (uint32_t)sizeof(void*), (uint32_t)_Alignof(void*), 0u, NULL, 0u, 0u, 0u, NULL, NULL, 0u, NULL, NULL, 0u, NULL, 0u, 0u, 0u, NULL, 0u, NULL, 0ULL"
         << tdIndexTail("ykc_td_ref_slot") << " };\n\n";
@@ -1005,17 +1124,13 @@ C11EmitOutput emitC11(const LirModule& mod) {
         const auto& imp = mod.imports[ii];
         const auto& ifn = mod.functions[imp.funcId];
         bool isVoidRet = (mod.types.get(ifn.returnType).kind == TypeKind::Unit || mod.types.get(ifn.returnType).kind == TypeKind::Nothing || mod.types.get(ifn.returnType).kind == TypeKind::Invalid);
-        std::string retCType = cReturnTypeName(mod.types, ifn.returnType);
-        out << "typedef " << retCType << " (*YkcImpFn_" << ii << ")(YkSpace* ykc_sp, uint32_t yk_inst";
-        for (size_t pi = 0; pi < ifn.paramTypes.size(); ++pi) {
-            out << ", " << cParamTypeDecl(mod.types, ifn, pi) << " ykc_p" << pi;
-        }
-        out << ");\n";
-        out << "static " << retCType << " ykc_imp_thunk_" << ii << "(YkSpace* ykc_sp, uint32_t yk_inst";
-        for (size_t pi = 0; pi < ifn.paramTypes.size(); ++pi) {
-            out << ", " << cParamTypeDecl(mod.types, ifn, pi) << " ykc_p" << pi;
-        }
-        out << ") {\n";
+        std::string retCType = cAbiReturn(mod.types, ifn);
+        out << "typedef " << retCType << " (*YkcImpFn_" << ii << ")";
+        emitParamList(out, mod.types, ifn, "ykc_p");
+        out << ";\n";
+        out << "static " << retCType << " ykc_imp_thunk_" << ii;
+        emitParamList(out, mod.types, ifn, "ykc_p");
+        out << " {\n";
         if (!ifn.paramTypes.empty()) {
             out << "    typedef struct {\n";
             for (size_t pi = 0; pi < ifn.paramTypes.size(); ++pi) {
@@ -1041,7 +1156,9 @@ C11EmitOutput emitC11(const LirModule& mod) {
             }
             out << " };\n";
         }
-        if (isVoidRet) {
+        if (ifn.isSuspend) {
+            out << "    yk_space_call_import_vm(ykc_sp, yk_inst, " << ii << "u, " << (!ifn.paramTypes.empty() ? "&ykc_ia" : "NULL") << ", ykc_out);\n";
+        } else if (isVoidRet) {
             out << "    yk_space_call_import_vm(ykc_sp, yk_inst, " << ii << "u, " << (!ifn.paramTypes.empty() ? "&ykc_ia" : "NULL") << ", NULL);\n";
         } else {
             out << "    " << cTypeName(mod.types, ifn.returnType) << " ykc_ir = {0};\n";
@@ -1050,6 +1167,24 @@ C11EmitOutput emitC11(const LirModule& mod) {
         }
         out << "}\n\n";
     }
+
+    // 导出、虚表与闭包都从参数帧转向同一物理入口。挂起函数只在正常返回时写入结果
+    auto emitBridgeCall = [&](const LirFunction& target) {
+        if (target.isSuspend) {
+            out << "    " << funcSymbols[target.id] << "(ykc_sp, yk_inst, ykc_ret";
+        } else if (cReturnTypeName(mod.types, target.returnType) == "void") {
+            out << "    (void)ykc_ret;\n";
+            out << "    " << funcSymbols[target.id] << "(ykc_sp, yk_inst";
+        } else {
+            out << "    " << cTypeName(mod.types, target.returnType) << " ykc_r = " << funcSymbols[target.id] << "(ykc_sp, yk_inst";
+        }
+    };
+    auto finishBridgeCall = [&](const LirFunction& target) {
+        out << ");\n";
+        if (!target.isSuspend && cReturnTypeName(mod.types, target.returnType) != "void")
+            out << "    if (ykc_ret != NULL) { memcpy(ykc_ret, &ykc_r, sizeof(ykc_r)); }\n";
+        out << "}\n\n";
+    };
 
     // 生成每个函数体
     for (size_t fi = 0; fi < mod.functions.size(); ++fi) {
@@ -1065,13 +1200,7 @@ C11EmitOutput emitC11(const LirModule& mod) {
 
         out << "static const YkFuncInfo " << fiSym << " = { \"" << escapeCString(fn.name) << "\", \"" << escapedFile << "\" };\n\n";
 
-        auto emitParamSig = [&](std::ostream& os) {
-            os << "(YkSpace* ykc_sp, uint32_t yk_inst";
-            for (size_t pi = 0; pi < fn.paramTypes.size(); ++pi) {
-                os << ", " << cParamTypeDecl(mod.types, fn, pi) << " ykc_l" << pi;
-            }
-            os << ")";
-        };
+        auto emitParamSig = [&](std::ostream& os) { emitParamList(os, mod.types, fn); };
 
         if (fn.isNative) {
             out << "static inline " << cReturnTypeName(mod.types, fn.returnType) << " " << sym;
@@ -1223,7 +1352,10 @@ C11EmitOutput emitC11(const LirModule& mod) {
         std::vector<TypedRootLocal> typedRootLocals;
         uint32_t totalRootSlots = 0;
         size_t estimatedFrameBytes = 0;
+        const bool hasStates = !fn.coroStates.empty();
         auto isPtrLocal = [&](uint32_t id) -> bool {
+            if (hasStates)
+                return false;
             if (id < fn.locals.size() && fn.locals[id].isMutatingThis) {
                 return true;
             }
@@ -1254,34 +1386,49 @@ C11EmitOutput emitC11(const LirModule& mod) {
         bool isLargeFrame = (estimatedFrameBytes > largeFrameThresholdBytes);
         bool isVoidRet = (mod.types.get(fn.returnType).kind == TypeKind::Unit || mod.types.get(fn.returnType).kind == TypeKind::Nothing || mod.types.get(fn.returnType).kind == TypeKind::Invalid);
 
+        if (hasStates)
+            emitCoroEntry(out, mod.types, fn, sym);
+        const std::string entrySym = hasStates ? "ykc_resume_" + std::to_string(fi) : sym;
+        const std::string entryReturn = cAbiReturn(mod.types, fn);
+        auto emitEntrySig = [&]() {
+            if (hasStates)
+                out << coroParams;
+            else
+                emitParamSig(out);
+        };
         if (isLargeFrame) {
             std::string implSym = "ykc_impl_" + sym;
-            out << "YKRT_NOINLINE static " << cReturnTypeName(mod.types, fn.returnType) << " " << implSym;
-            emitParamSig(out);
+            out << "YKRT_NOINLINE static " << entryReturn << " " << implSym;
+            emitEntrySig();
             out << ";\n\n";
-            out << "static inline " << cReturnTypeName(mod.types, fn.returnType) << " " << sym;
-            emitParamSig(out);
+            out << (hasStates ? "static " : "static inline ") << entryReturn << " " << entrySym;
+            emitEntrySig();
             out << " {\n";
             out << "    YkFrame ykc_shell_frame = { NULL, &" << fiSym << ", " << static_cast<int32_t>(fn.declLine > 0 ? fn.declLine : 1u) << ", 0u, NULL, 0u, yk_inst, NULL };\n";
             out << "    yk_frame_push(ykc_sp, &ykc_shell_frame);\n";
             out << "    yk_check_stack_margin(ykc_sp, " << (estimatedFrameBytes + 4096u) << "u);\n";
             out << "    yk_frame_pop(ykc_sp, &ykc_shell_frame);\n";
-            out << "    " << (isVoidRet ? "" : "return ") << implSym << "(ykc_sp, yk_inst";
-            for (size_t pi = 0; pi < fn.paramTypes.size(); ++pi) {
-                out << ", ykc_l" << pi;
+            out << "    " << (isVoidRet || fn.isSuspend ? "" : "return ") << implSym << "(ykc_sp, yk_inst";
+            if (hasStates) {
+                out << ", ykc_state, ykc_data, ykc_mode, ykc_out";
+            } else {
+                if (fn.isSuspend)
+                    out << ", ykc_out";
+                for (size_t pi = 0; pi < fn.paramTypes.size(); ++pi)
+                    out << ", ykc_l" << pi;
             }
             out << ");\n}\n\n";
-            out << "YKRT_NOINLINE static " << cReturnTypeName(mod.types, fn.returnType) << " " << implSym;
-            emitParamSig(out);
-            out << " {\n";
+            out << "YKRT_NOINLINE static " << entryReturn << " " << implSym;
         } else {
-            out << "static inline " << cReturnTypeName(mod.types, fn.returnType) << " " << sym;
-            emitParamSig(out);
-            out << " {\n";
+            out << (hasStates ? "static " : "static inline ") << entryReturn << " " << entrySym;
         }
-
-        for (size_t pi = 0; pi < fn.paramTypes.size(); ++pi) {
-            out << "    (void)ykc_l" << pi << ";\n";
+        emitEntrySig();
+        out << " {\n";
+        if (fn.isSuspend)
+            out << "    (void)ykc_out;\n";
+        if (!hasStates) {
+            for (size_t pi = 0; pi < fn.paramTypes.size(); ++pi)
+                out << "    (void)ykc_l" << pi << ";\n";
         }
 
         auto localPtrExpr = [&](uint32_t id) -> std::string {
@@ -1292,7 +1439,7 @@ C11EmitOutput emitC11(const LirModule& mod) {
         };
 
         // 声明非参数局部变量（必须在登记 typed_roots 之前声明，以便在帧入链前取址）
-        for (size_t li = fn.paramTypes.size(); li < fn.locals.size(); ++li) {
+        for (size_t li = hasStates ? 0 : fn.paramTypes.size(); li < fn.locals.size(); ++li) {
             const auto& loc = fn.locals[li];
             if (!isValueStorageType(mod.types, loc.type)) {
                 continue;
@@ -1307,6 +1454,8 @@ C11EmitOutput emitC11(const LirModule& mod) {
             out << "    (void)ykc_l" << loc.id << ";\n";
         }
 
+        if (hasStates)
+            restoreCoroLocals(out, fn);
         if (totalRootSlots > 0) {
             out << "    void* ykc_roots[" << totalRootSlots << "] = { NULL };\n";
         }
@@ -1365,6 +1514,8 @@ C11EmitOutput emitC11(const LirModule& mod) {
         // 成员入口先判执行资格再触及任何模块状态：入口守卫提到取模块全局区之前
         bool entryGuardHoisted = !fn.blocks.empty() && !fn.blocks[0].insts.empty() && fn.blocks[0].insts[0].op == LirOp::ObjGuard && fn.blocks[0].insts[0].lhs < fn.paramTypes.size();
         if (entryGuardHoisted) {
+            if (hasStates)
+                out << "    if (ykc_state == 0u)\n";
             emitObjGuardC(fn.blocks[0].insts[0], "ykc_l" + std::to_string(fn.blocks[0].insts[0].lhs), fn.declLine > 0 ? fn.declLine : 1u);
         }
         if (usesGlobals && !mod.globals.empty()) {
@@ -1375,11 +1526,13 @@ C11EmitOutput emitC11(const LirModule& mod) {
             emitSyncRoots();
         }
 
+        if (hasStates)
+            emitCoroDispatch(out, fn);
         std::vector<bool> blockReferenced(fn.blocks.size(), false);
         for (const auto& bb : fn.blocks) {
             if (bb.term.kind == LirTerm::Kind::Jump && bb.term.targetTrue < blockReferenced.size()) {
                 blockReferenced[bb.term.targetTrue] = true;
-            } else if (bb.term.kind == LirTerm::Kind::Branch) {
+            } else if (bb.term.kind == LirTerm::Kind::Branch || bb.term.kind == LirTerm::Kind::Suspend) {
                 if (bb.term.targetTrue < blockReferenced.size()) {
                     blockReferenced[bb.term.targetTrue] = true;
                 }
@@ -1409,6 +1562,12 @@ C11EmitOutput emitC11(const LirModule& mod) {
                 emitLineDirective(out, inst.loc.line, lineFile);
                 uint32_t useLine = (inst.loc.line > 0 ? inst.loc.line : (fn.declLine > 0 ? fn.declLine : 1u));
                 switch (inst.op) {
+                case LirOp::CoroYield:
+                    out << "    ykc_frame.line = " << useLine << ";\n    ykc_coro.yield_now(ykc_sp);\n";
+                    break;
+                case LirOp::CoroWait:
+                    out << "    ykc_frame.line = " << useLine << ";\n    ykc_coro.wait_token(ykc_sp, " << localValExpr(inst.lhs) << ");\n";
+                    break;
                 case LirOp::ConstInt:
                     out << "    ykc_l" << inst.dst << " = " << emitCIntLiteral(mod.types, inst.type, inst.immU64) << ";\n";
                     break;
@@ -1964,74 +2123,36 @@ C11EmitOutput emitC11(const LirModule& mod) {
                 case LirOp::RangeIsEmpty:
                     out << "    ykc_l" << inst.dst << " = ykc_l" << inst.lhs << ".is_empty;\n";
                     break;
-                case LirOp::Call: {
-                    if (totalRootSlots > 0) {
-                        emitSyncRoots();
-                    }
-                    out << "    ykc_frame.line = " << static_cast<int32_t>(useLine) << ";\n";
-                    out << "    ";
-                    const auto& calleeFn = mod.functions[inst.targetId];
-                    if (inst.dst != INVALID_LIR_ID) {
-                        out << "ykc_l" << inst.dst << " = ";
-                        TypeId dstT = fn.locals[inst.dst].type;
-                        if (mod.types.isReference(dstT) && mod.types.isReference(calleeFn.returnType) && cTypeName(mod.types, dstT) != cTypeName(mod.types, calleeFn.returnType)) {
-                            out << "(" << cTypeName(mod.types, dstT) << ")";
-                        }
-                    }
-                    out << funcSymbols[inst.targetId] << "(ykc_sp, yk_inst";
-                    for (size_t ai = 0; ai < inst.args.size(); ++ai) {
-                        TypeId argT = fn.locals[inst.args[ai]].type;
-                        if (isCByPtrParam(mod.types, calleeFn, ai)) {
-                            out << ", ";
-                            if (ai < calleeFn.paramTypes.size() && cTypeName(mod.types, argT) != cTypeName(mod.types, calleeFn.paramTypes[ai])) {
-                                out << "(" << cParamTypeDecl(mod.types, calleeFn, ai) << ")";
-                            }
-                            out << localPtrExpr(inst.args[ai]);
-                        } else {
-                            out << ", ";
-                            if (ai < calleeFn.paramTypes.size() && mod.types.isReference(argT) && mod.types.isReference(calleeFn.paramTypes[ai]) && cTypeName(mod.types, argT) != cTypeName(mod.types, calleeFn.paramTypes[ai])) {
-                                out << "(" << cTypeName(mod.types, calleeFn.paramTypes[ai]) << ")";
-                            }
-                            out << localValExpr(inst.args[ai]);
-                        }
-                    }
-                    out << ");\n";
-                    break;
-                }
+                case LirOp::Call:
                 case LirOp::CallImport: {
-                    if (totalRootSlots > 0) {
-                        emitSyncRoots();
-                    }
+                    emitSyncRoots();
                     out << "    ykc_frame.line = " << static_cast<int32_t>(useLine) << ";\n";
-                    out << "    { const YkAotImportSlot* ykc_is = yk_space_import_get(ykc_sp, yk_inst, " << inst.targetId << "u);\n";
+                    bool imported = inst.op == LirOp::CallImport;
+                    if (imported)
+                        out << "    { const YkAotImportSlot* ykc_is = yk_space_import_get(ykc_sp, yk_inst, " << inst.targetId << "u);\n";
                     out << "    ";
-                    const auto& imp = mod.imports[inst.targetId];
-                    const auto& calleeFn = mod.functions[imp.funcId];
-                    if (inst.dst != INVALID_LIR_ID) {
+                    const auto& calleeFn = mod.functions[imported ? mod.imports[inst.targetId].funcId : inst.targetId];
+                    if (!calleeFn.isSuspend && inst.dst != INVALID_LIR_ID) {
                         out << "ykc_l" << inst.dst << " = ";
                         TypeId dstT = fn.locals[inst.dst].type;
-                        if (mod.types.isReference(dstT) && mod.types.isReference(calleeFn.returnType) && cTypeName(mod.types, dstT) != cTypeName(mod.types, calleeFn.returnType)) {
+                        if (mod.types.isReference(dstT) && mod.types.isReference(calleeFn.returnType) && cTypeName(mod.types, dstT) != cTypeName(mod.types, calleeFn.returnType))
                             out << "(" << cTypeName(mod.types, dstT) << ")";
-                        }
                     }
-                    out << "((YkcImpFn_" << inst.targetId << ")(uintptr_t)ykc_is->fn)(ykc_sp, ykc_is->call_inst_id";
+                    if (imported)
+                        out << "((YkcImpFn_" << inst.targetId << ")(uintptr_t)ykc_is->fn)(ykc_sp, ykc_is->call_inst_id";
+                    else
+                        out << funcSymbols[inst.targetId] << "(ykc_sp, yk_inst";
+                    if (calleeFn.isSuspend)
+                        out << ", " << (inst.dst == INVALID_LIR_ID ? "NULL" : localPtrExpr(inst.dst));
                     for (size_t ai = 0; ai < inst.args.size(); ++ai) {
                         TypeId argT = fn.locals[inst.args[ai]].type;
-                        if (isCByPtrParam(mod.types, calleeFn, ai)) {
-                            out << ", ";
-                            if (ai < calleeFn.paramTypes.size() && cTypeName(mod.types, argT) != cTypeName(mod.types, calleeFn.paramTypes[ai])) {
-                                out << "(" << cParamTypeDecl(mod.types, calleeFn, ai) << ")";
-                            }
-                            out << localPtrExpr(inst.args[ai]);
-                        } else {
-                            out << ", ";
-                            if (ai < calleeFn.paramTypes.size() && mod.types.isReference(argT) && mod.types.isReference(calleeFn.paramTypes[ai]) && cTypeName(mod.types, argT) != cTypeName(mod.types, calleeFn.paramTypes[ai])) {
-                                out << "(" << cTypeName(mod.types, calleeFn.paramTypes[ai]) << ")";
-                            }
-                            out << localValExpr(inst.args[ai]);
-                        }
+                        bool byPtr = isCByPtrParam(mod.types, calleeFn, ai);
+                        out << ", ";
+                        if (ai < calleeFn.paramTypes.size() && (byPtr || (mod.types.isReference(argT) && mod.types.isReference(calleeFn.paramTypes[ai]))) && cTypeName(mod.types, argT) != cTypeName(mod.types, calleeFn.paramTypes[ai]))
+                            out << "(" << cParamTypeDecl(mod.types, calleeFn, ai) << ")";
+                        out << (byPtr ? localPtrExpr(inst.args[ai]) : localValExpr(inst.args[ai]));
                     }
-                    out << "); }\n";
+                    out << (imported ? "); }\n" : ");\n");
                     break;
                 }
                 case LirOp::IsInstance: {
@@ -2059,7 +2180,8 @@ C11EmitOutput emitC11(const LirModule& mod) {
                 }
                 case LirOp::MakeWitness: {
                     uint64_t tidHash = mod.types.get(inst.type).typeHash;
-                    out << "    ykc_l" << inst.dst << " = yk_make_type_witness(0x" << std::hex << tidHash << std::dec << "ULL, \"" << escapeCString(inst.immStr) << "\", " << (inst.immBool ? "1u" : "0u") << ");\n";
+                    out << "    ykc_l" << inst.dst << " = yk_make_type_witness(0x" << std::hex << tidHash << std::dec << "ULL, ykc_intern_type_name(ykc_sp, \"" << escapeCString(inst.immStr) << "\"), " << (inst.immBool ? "1u" : "0u")
+                        << ");\n";
                     break;
                 }
                 case LirOp::DeriveWitnessNullable:
@@ -2196,7 +2318,20 @@ C11EmitOutput emitC11(const LirModule& mod) {
             case LirTerm::Kind::Branch:
                 out << "    if (" << localValExpr(bb.term.valueLocal) << " != 0u) { goto ykc_bb_" << bb.term.targetTrue << "; } else { goto ykc_bb_" << bb.term.targetFalse << "; }\n";
                 break;
+            case LirTerm::Kind::Suspend:
+                emitSyncRoots();
+                emitCoroCheckpoint(out, fn, bb.term);
+                break;
+            case LirTerm::Kind::Cancel:
+                out << "    yk_frame_pop(ykc_sp, &ykc_frame);\n    return;\n";
+                break;
             case LirTerm::Kind::Return:
+                if (fn.isSuspend) {
+                    if (bb.term.hasReturnValue && !isVoidRet)
+                        out << "    if (ykc_out) memcpy(ykc_out, " << localPtrExpr(bb.term.valueLocal) << ", " << mod.types.sizeOf(fn.returnType) << "u);\n";
+                    out << "    yk_frame_pop(ykc_sp, &ykc_frame);\n    return;\n";
+                    break;
+                }
                 out << "    yk_frame_pop(ykc_sp, &ykc_frame);\n";
                 if (bb.term.hasReturnValue && !isVoidRet) {
                     out << "    return " << localValExpr(bb.term.valueLocal) << ";\n";
@@ -2212,7 +2347,7 @@ C11EmitOutput emitC11(const LirModule& mod) {
                 break;
             case LirTerm::Kind::Unreachable:
                 out << "    yk_frame_pop(ykc_sp, &ykc_frame);\n";
-                if (!isVoidRet) {
+                if (!isVoidRet && !fn.isSuspend) {
                     if (mod.types.isAggregate(fn.returnType)) {
                         out << "    { " << cTypeName(mod.types, fn.returnType) << " ykc_z = {0}; return ykc_z; }\n";
                     } else {
@@ -2227,7 +2362,6 @@ C11EmitOutput emitC11(const LirModule& mod) {
 
         out << "}\n\n";
         if (fn.isClosureEntry) {
-            bool cloVoidRet = (mod.types.get(fn.returnType).kind == TypeKind::Unit || mod.types.get(fn.returnType).kind == TypeKind::Nothing || mod.types.get(fn.returnType).kind == TypeKind::Invalid);
             out << "static void ykc_clo_" << fi << "(YkSpace* ykc_sp, void* ykc_env, void* ykc_vm_ctx, const void* ykc_args, void* ykc_ret) {\n";
             out << "    uint32_t yk_inst = (uint32_t)(uintptr_t)ykc_vm_ctx;\n";
             if (fn.paramTypes.size() <= 1u) {
@@ -2243,12 +2377,8 @@ C11EmitOutput emitC11(const LirModule& mod) {
                 out << "    memcpy(&ykc_wa, ykc_args, " << argFrameReadSize("YkcCloEntryArgs_" + std::to_string(fi), fn.paramTypes.size() - 2u) << ");\n";
             }
             std::string envType = fn.paramTypes.empty() ? "void*" : cTypeName(mod.types, fn.paramTypes[0]);
-            if (cloVoidRet) {
-                out << "    (void)ykc_ret;\n";
-                out << "    " << sym << "(ykc_sp, yk_inst, (" << envType << ")ykc_env";
-            } else {
-                out << "    " << cTypeName(mod.types, fn.returnType) << " ykc_r = " << sym << "(ykc_sp, yk_inst, (" << envType << ")ykc_env";
-            }
+            emitBridgeCall(fn);
+            out << ", (" << envType << ")ykc_env";
             for (size_t pi = 1; pi < fn.paramTypes.size(); ++pi) {
                 if (isCByPtrParam(mod.types, fn, pi)) {
                     out << ", &ykc_wa.p_" << (pi - 1);
@@ -2256,11 +2386,7 @@ C11EmitOutput emitC11(const LirModule& mod) {
                     out << ", ykc_wa.p_" << (pi - 1);
                 }
             }
-            out << ");\n";
-            if (!cloVoidRet) {
-                out << "    if (ykc_ret != NULL) { memcpy(ykc_ret, &ykc_r, sizeof(ykc_r)); }\n";
-            }
-            out << "}\n\n";
+            finishBridgeCall(fn);
         }
     }
 
@@ -2282,6 +2408,7 @@ C11EmitOutput emitC11(const LirModule& mod) {
         std::string nativeSym;
     };
     std::vector<ExportEntry> exports;
+    std::vector<std::pair<uint32_t, std::string>> coroEntries;
     for (size_t fi = 0; fi < mod.functions.size(); ++fi) {
         const auto& fn = mod.functions[fi];
         if (fn.isInit || fn.isImported || fn.isClosureEntry || !fn.isExported) {
@@ -2309,12 +2436,7 @@ C11EmitOutput emitC11(const LirModule& mod) {
             out << "    YkcExpArgs_" << fi << " ykc_wa;\n";
             out << "    memcpy(&ykc_wa, ykc_args, " << argFrameReadSize("YkcExpArgs_" + std::to_string(fi), fn.paramTypes.size() - 1u) << ");\n";
         }
-        if (isVoidRet) {
-            out << "    (void)ykc_ret;\n";
-            out << "    " << funcSymbols[fi] << "(ykc_sp, yk_inst";
-        } else {
-            out << "    " << cTypeName(mod.types, fn.returnType) << " ykc_r = " << funcSymbols[fi] << "(ykc_sp, yk_inst";
-        }
+        emitBridgeCall(fn);
         for (size_t pi = 0; pi < fn.paramTypes.size(); ++pi) {
             bool isPtrSlot = (pi == 0 && fn.firstParamIsMutatingRef) || (fn.isExternal && pi < fn.externalParamModes.size() && fn.externalParamModes[pi] == ExternalParamMode::MutPtr);
             if (isCByPtrParam(mod.types, fn, pi) && !isPtrSlot) {
@@ -2323,11 +2445,7 @@ C11EmitOutput emitC11(const LirModule& mod) {
                 out << ", ykc_wa.p_" << pi;
             }
         }
-        out << ");\n";
-        if (!isVoidRet) {
-            out << "    if (ykc_ret != NULL) { memcpy(ykc_ret, &ykc_r, sizeof(ykc_r)); }\n";
-        }
-        out << "}\n\n";
+        finishBridgeCall(fn);
 
         std::string rk = "YK_VAL_SCALAR";
         if (isVoidRet) {
@@ -2342,6 +2460,8 @@ C11EmitOutput emitC11(const LirModule& mod) {
             rk = "YK_VAL_AGG";
         }
         std::string symKey = fn.exportSymbolKey.empty() ? fn.name : fn.exportSymbolKey;
+        if (fn.isCoroEntry)
+            coroEntries.emplace_back(fn.id, wrapSym);
         exports.push_back(ExportEntry{fn.name, std::move(wrapSym), rk, fn.paramTypes.size(), std::move(symKey), fn.sigHash, funcSymbols[fi]});
     }
 
@@ -2429,7 +2549,6 @@ C11EmitOutput emitC11(const LirModule& mod) {
     // 输出虚表包装函数体与单例初始化包装函数体
     for (uint32_t targetFi : vwrapFuncOrder) {
         const auto& vfn = mod.functions[targetFi];
-        bool vVoid = (mod.types.get(vfn.returnType).kind == TypeKind::Unit || mod.types.get(vfn.returnType).kind == TypeKind::Nothing || mod.types.get(vfn.returnType).kind == TypeKind::Invalid);
         out << "static void ykc_vwrap_fn_" << targetFi << "(YkSpace* ykc_sp, uint32_t yk_inst, void* ykc_args, void* ykc_ret) {\n";
         if (vfn.paramTypes.empty()) {
             out << "    (void)ykc_args;\n";
@@ -2443,12 +2562,7 @@ C11EmitOutput emitC11(const LirModule& mod) {
             out << "    YkcVwArgs_" << targetFi << " ykc_wa;\n";
             out << "    memcpy(&ykc_wa, ykc_args, " << argFrameReadSize("YkcVwArgs_" + std::to_string(targetFi), vfn.paramTypes.size() - 1u) << ");\n";
         }
-        if (vVoid) {
-            out << "    (void)ykc_ret;\n";
-            out << "    " << funcSymbols[targetFi] << "(ykc_sp, yk_inst";
-        } else {
-            out << "    " << cTypeName(mod.types, vfn.returnType) << " ykc_r = " << funcSymbols[targetFi] << "(ykc_sp, yk_inst";
-        }
+        emitBridgeCall(vfn);
         for (size_t pi = 0; pi < vfn.paramTypes.size(); ++pi) {
             if (isCByPtrParam(mod.types, vfn, pi)) {
                 out << ", &ykc_wa.p_" << pi;
@@ -2456,11 +2570,7 @@ C11EmitOutput emitC11(const LirModule& mod) {
                 out << ", ykc_wa.p_" << pi;
             }
         }
-        out << ");\n";
-        if (!vVoid) {
-            out << "    if (ykc_ret != NULL) { memcpy(ykc_ret, &ykc_r, sizeof(ykc_r)); }\n";
-        }
-        out << "}\n\n";
+        finishBridgeCall(vfn);
     }
 
     for (size_t si = 0; si < mod.singletons.size(); ++si) {
@@ -2883,9 +2993,18 @@ C11EmitOutput emitC11(const LirModule& mod) {
         out << "};\n\n";
     }
 
-    out << "const YkModuleDesc " << result.moduleSymbol << " = {\n";
+    if (!coroEntries.empty()) {
+        out << "static const YkCoroEntry ykc_entries[] = {\n";
+        for (const auto& [id, wrap] : coroEntries) {
+            const auto& fn = mod.functions[id];
+            out << "    { \"" << escapeCString(fn.name) << "\", " << id << "u, " << fn.coroArgsSize << "u, " << coroValue(mod.types, fn.returnType) << ", " << wrap << " },\n";
+        }
+        out << "};\n\n";
+    }
+
+    out << (mod.usesSuspend ? "const YkCoroModuleDesc " : "const YkModuleDesc ") << result.moduleSymbol << (mod.usesSuspend ? " = { {\n" : " = {\n");
     out << "    YK_MODULE_MAGIC,\n";
-    out << "    YK_RUNTIME_ABI_VERSION,\n";
+    out << "    " << abi << ",\n";
     out << "    \"" << escapeCString(mod.moduleName) << "\",\n";
     out << "    " << (!mod.globals.empty() ? ("sizeof(" + globalStructTag + ")") : "0u") << ",\n";
     out << "    " << (!mod.globals.empty() ? ("_Alignof(" + globalStructTag + ")") : "0u") << ",\n";
@@ -2930,16 +3049,25 @@ C11EmitOutput emitC11(const LirModule& mod) {
     out << "    ykc_type_descs,\n";
     out << "    " << typeRepCount << "u,\n";
     out << "    " << (typeRepCount > 0u ? "ykc_type_reps" : "NULL") << "\n";
+    if (mod.usesSuspend)
+        out << "}, " << coroEntries.size() << "u, " << (coroEntries.empty() ? "NULL" : "ykc_entries") << "\n";
     out << "};\n\n";
-    out << "const YkModuleDesc* const ykc_image_module_desc = &" << result.moduleSymbol << ";\n";
+    if (!witnessFields.empty()) {
+        out << "static const YkImageWitnessField ykc_captures[] = {\n";
+        for (auto [idx, offset] : witnessFields)
+            out << "    { " << idx << "u, " << offset << "u },\n";
+        out << "};\n";
+    }
+    out << "static const YkImageWitnessTable ykc_witness_table = { " << witnessFields.size() << "u, " << (witnessFields.empty() ? "NULL" : "ykc_captures") << " };\n";
+    out << "const YkImageWitnessTable* const ykc_image_witnesses = &ykc_witness_table;\n";
+    out << "const YkModuleDesc* const ykc_image_module_desc = &" << result.moduleSymbol << (mod.usesSuspend ? ".base" : "") << ";\n";
     // 映像元数据节 .ykmeta：装载、校验与打包时无需执行映像即可核对运行时 ABI 与模块名（布局见 ykrt/core/image_meta.h）
     if (!mod.moduleName.empty() && mod.moduleName.size() <= 235u) {
         out << "\n#if defined(YK_AOT_IMAGE)\n";
         // 以 clang 节编译指示放入 .ykmeta，避免生成保留的下划线前缀标识符；链接时由 /INCLUDE:ykc_image_meta 保留
         out << "#pragma clang section rodata=\".ykmeta\"\n";
         out << "const unsigned char ykc_image_meta[256] = {\n    'Y', 'K', 'N', 'M', 'E', 'T', 'A', '1', 1u, 0u, 0u, 0u,\n";
-        out << "    (unsigned char)(YK_RUNTIME_ABI_VERSION & 0xFFu), (unsigned char)((YK_RUNTIME_ABI_VERSION >> 8) & 0xFFu), (unsigned char)((YK_RUNTIME_ABI_VERSION >> 16) & 0xFFu), (unsigned char)((YK_RUNTIME_ABI_VERSION >> 24) & "
-               "0xFFu),\n";
+        out << "    (unsigned char)(" << abi << " & 0xFFu), (unsigned char)((" << abi << " >> 8) & 0xFFu), (unsigned char)((" << abi << " >> 16) & 0xFFu), (unsigned char)((" << abi << " >> 24) & 0xFFu),\n";
         const size_t n = mod.moduleName.size();
         out << "    " << (n & 0xFFu) << "u, " << ((n >> 8u) & 0xFFu) << "u, 0u, 0u,\n   ";
         for (unsigned char c : mod.moduleName) {

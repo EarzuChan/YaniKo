@@ -1,0 +1,28 @@
+namespace coro_io
+
+var history = 0
+
+public fun record(event: Int) {
+    history = history * 10 + event
+}
+
+public fun events(): Int = history
+
+class Lease : AutoCloseable {
+    public override fun close() {
+        record(5)
+    }
+}
+
+public suspend fun fetch(ticket: ULong): Int {
+    record(2)
+    defer { record(6) }
+    return Lease().use { _ ->
+        defer { record(4) }
+        val value = __yk_proto_wait_token(ticket)
+        record(3)
+        value.toInt()
+    }
+}
+
+public suspend fun identity(value: Int): Int = value

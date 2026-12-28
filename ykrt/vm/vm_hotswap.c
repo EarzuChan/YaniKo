@@ -1,3 +1,4 @@
+#include "core/coro.h"
 #include "vm/vm_compat.h"
 #include "vm/vm_internal.h"
 
@@ -68,6 +69,20 @@ static int vm_hs_overlay_has_patched_module(void* ctx_ptr, const char* module_na
         }
     }
     return 0;
+}
+
+/* 隐式见证可能来自其他模块实例化的类型，按声明模块而非常量字符串的归属检查 */
+static const char* vm_hs_patched_witness(void* ctx, uint64_t type_id) {
+    const YkVmHotSwapBatchCtx* batch = (const YkVmHotSwapBatchCtx*)ctx;
+    for (uint32_t i = 0; i < batch->st->module_count; ++i) {
+        const YkVmModule* mod = batch->st->modules[i]->module;
+        for (uint32_t t = 0; t < mod->type_count; ++t) {
+            const YkVmTypeEntry* type = &mod->types[t];
+            if (type->desc.type_id == type_id && (type->mig_kind == YK_YKB_TMIG_NOMINAL || type->mig_kind == YK_YKB_TMIG_LOCAL_NOMINAL) && vm_hs_overlay_has_patched_module(ctx, type->decl_module))
+                return type->decl_module;
+        }
+    }
+    return NULL;
 }
 
 static int vm_hs_overlay_find_export_func(void* ctx_ptr, const char* module_name, const char* symbol_key, uint64_t* out_sig_hash, void** out_vm_module, uint32_t* out_vm_func_idx) {
@@ -727,6 +742,7 @@ YkStatus ykvm_hot_replace_modules(YkSpace* space, void* vm_state, const YkByteco
     YkHotSwapOverlayOps overlay;
     overlay.ctx = &batch;
     overlay.has_patched_module = vm_hs_overlay_has_patched_module;
+    overlay.patched_witness = vm_hs_patched_witness;
     overlay.find_export_func = vm_hs_overlay_find_export_func;
     overlay.find_type_contract = vm_hs_overlay_find_type_contract;
     overlay.find_body_contract = vm_hs_overlay_find_body_contract;
@@ -759,7 +775,7 @@ YkStatus ykvm_hot_replace_modules(YkSpace* space, void* vm_state, const YkByteco
         for (uint32_t gi = 0u; gi < mod->global_count; ++gi) {
             if (mod->global_descs != NULL && mod->global_descs[gi].is_native_val != 0u) {
                 const YkTypeDesc* gtd = &mod->types[mod->global_type_indices[gi]].desc;
-                uint8_t g_is_ref = (uint8_t)(is_ref_kind(gtd->kind) ? 1u : 0u);
+                uint8_t g_is_ref = (uint8_t)(ykrt_is_ref_kind(gtd->kind) ? 1u : 0u);
                 uint32_t g_size = g_is_ref ? (uint32_t)sizeof(void*) : (gtd->size > 0u ? gtd->size : 1u);
                 uint64_t g_ref_tid = g_is_ref ? vm_expected_ref_type_id(gtd) : 0ULL;
                 YkStatus vst = ykrt_space_validate_native_val_slot(space, mod->name, mod->global_descs[gi].native_name, mod->global_descs[gi].type_sig, g_size, g_is_ref, mod->global_descs[gi].allows_null, g_ref_tid, mod->host_type_count,
@@ -879,6 +895,14 @@ YkStatus ykvm_hot_replace_modules(YkSpace* space, void* vm_state, const YkByteco
         }
     }
 
+    /* B9-3：静态契约核验完毕，在任何物化、构造或初始化之前核对当前空间的暂停执行 */
+    YkStatus suspended = ykrt_coro_check_updates(space, &overlay);
+    if (suspended != YK_OK) {
+        ykrt_type_rep_discard_staged(space);
+        vm_hs_free_batch_precommit(space, &batch);
+        return suspended;
+    }
+
     YkVmLoadedModule** saved_old_lms = (YkVmLoadedModule**)calloc(patch_count, sizeof(YkVmLoadedModule*));
     if (saved_old_lms == NULL) {
         ykrt_type_rep_discard_staged(space);
@@ -942,7 +966,7 @@ YkStatus ykvm_hot_replace_modules(YkSpace* space, void* vm_state, const YkByteco
         return view_st;
     }
     ykrt_type_rep_commit_staged(space);
-    YkStatus stage_st = ykrt_space_run_protected_hot_swap_init(space, vm_hot_swap_run_init_stages_cb, &batch);
+    YkStatus stage_st = ykrt_space_run_protected(space, vm_hot_swap_run_init_stages_cb, &batch);
     if (stage_st != YK_OK) {
         vm_txn_rollback(space, &batch, &txn);
         free(saved_old_lms);

@@ -65,14 +65,14 @@ void Parser::synchronizeTopLevel() {
         if (check(TokenKind::Newline) || check(TokenKind::Semicolon)) {
             skipSeparators();
             if (check(TokenKind::KwFun) || check(TokenKind::KwVal) || check(TokenKind::KwVar) || check(TokenKind::KwConst) || check(TokenKind::KwStruct) || check(TokenKind::KwClass) || check(TokenKind::KwEnum) ||
-                check(TokenKind::KwInterface) || check(TokenKind::KwObject) || checkSoftKeyword("data") || checkSoftKeyword("sealed") || checkSoftKeyword("lateinit") || checkSoftKeyword("public") || checkSoftKeyword("internal") ||
-                checkSoftKeyword("private") || check(TokenKind::At)) {
+                check(TokenKind::KwInterface) || check(TokenKind::KwObject) || check(TokenKind::KwSuspend) || checkSoftKeyword("data") || checkSoftKeyword("sealed") || checkSoftKeyword("lateinit") || checkSoftKeyword("public") ||
+                checkSoftKeyword("internal") || checkSoftKeyword("private") || check(TokenKind::At)) {
                 return;
             }
             continue;
         }
         if (check(TokenKind::KwFun) || check(TokenKind::KwVal) || check(TokenKind::KwVar) || check(TokenKind::KwConst) || check(TokenKind::KwStruct) || check(TokenKind::KwClass) || check(TokenKind::KwEnum) ||
-            check(TokenKind::KwInterface) || check(TokenKind::KwObject)) {
+            check(TokenKind::KwInterface) || check(TokenKind::KwObject) || check(TokenKind::KwSuspend)) {
             return;
         }
         advance();
@@ -118,6 +118,13 @@ std::string Parser::parseIdentifierName(const char* context) {
 AstTypeName Parser::parseTypeName() {
     AstTypeName tn;
     tn.loc = peek().loc;
+    bool isSuspendPrefix = false;
+    if (match(TokenKind::KwSuspend)) {
+        isSuspendPrefix = true;
+        m_usesSuspend = true;
+        while (match(TokenKind::Newline)) {
+        }
+    }
     if (match(TokenKind::LParen)) {
         std::vector<AstTypeName> params;
         bool sawDocParamName = false;
@@ -144,9 +151,13 @@ AstTypeName Parser::parseTypeName() {
             while (match(TokenKind::Newline)) {
             }
             tn.isFuncType = true;
+            tn.isSuspend = isSuspendPrefix;
             tn.funcParamTypes = std::move(params);
             tn.funcReturnType = std::make_shared<AstTypeName>(parseTypeName());
         } else if (!sawDocParamName && params.size() == 1 && params[0].isFuncType) {
+            if (isSuspendPrefix) {
+                m_diag.error(tn.loc, "'suspend' cannot wrap a parenthesized function type");
+            }
             tn = std::move(params[0]);
         } else {
             m_diag.error(peek().loc, "expected '->' in function type");
@@ -219,6 +230,7 @@ AstTypeName Parser::parseTypeName() {
         AstTypeName fnTn;
         fnTn.loc = recv.loc;
         fnTn.isFuncType = true;
+        fnTn.isSuspend = isSuspendPrefix;
         fnTn.isReceiverFuncType = true;
         fnTn.receiverType = std::make_shared<AstTypeName>(std::move(recv));
         fnTn.funcParamTypes = std::move(params);
@@ -230,6 +242,9 @@ AstTypeName Parser::parseTypeName() {
             m_diag.error(peek().loc, "expected '->' in receiver function type");
         }
         return fnTn;
+    }
+    if (isSuspendPrefix) {
+        m_diag.error(tn.loc, "'suspend' can only modify a function type");
     }
     return tn;
 }
@@ -302,6 +317,12 @@ Parser::DeclModifiers Parser::parseDeclModifiers() {
             advance();
             mods.isInline = true;
             progressed = true;
+        } else if (match(TokenKind::KwSuspend)) {
+            if (mods.isSuspend)
+                m_diag.error(previous().loc, "duplicate 'suspend' modifier");
+            mods.isSuspend = true;
+            m_usesSuspend = true;
+            progressed = true;
         } else if (checkSoftKeyword("lateinit")) {
             advance();
             mods.isLateinit = true;
@@ -354,7 +375,8 @@ bool Parser::looksLikeLocalDecl() const {
             }
             continue;
         }
-        if (t.kind == TokenKind::Identifier && (t.text == "public" || t.text == "internal" || t.text == "private" || t.text == "data" || t.text == "sealed" || t.text == "operator" || t.text == "inline" || t.text == "lateinit")) {
+        if (t.kind == TokenKind::KwSuspend ||
+            (t.kind == TokenKind::Identifier && (t.text == "public" || t.text == "internal" || t.text == "private" || t.text == "data" || t.text == "sealed" || t.text == "operator" || t.text == "inline" || t.text == "lateinit"))) {
             ++i;
             continue;
         }
@@ -464,6 +486,7 @@ AstModule Parser::parseModule() {
         parseTopLevelDecl(mod);
         skipSeparators();
     }
+    mod.usesSuspend = m_usesSuspend;
     return mod;
 }
 
@@ -540,7 +563,7 @@ AstTypeAliasDecl Parser::parseTypeAliasDecl(DeclModifiers mods) {
     decl.loc = previous().loc;
     decl.visibility = mods.visibility;
     decl.annotations = std::move(mods.annotations);
-    if (mods.isConst || mods.isData || mods.isSealed || mods.isOverride || mods.isMutating || mods.isOperator || mods.isInfix || mods.isInline || mods.isLateinit || mods.isAnnotation) {
+    if (mods.isConst || mods.isData || mods.isSealed || mods.isOverride || mods.isMutating || mods.isOperator || mods.isInfix || mods.isInline || mods.isSuspend || mods.isLateinit || mods.isAnnotation) {
         m_diag.error(decl.loc, "invalid modifier on 'typealias' declaration");
     }
     decl.name = parseIdentifierName("typealias name");
@@ -718,7 +741,7 @@ AstGlobalVarDecl Parser::parseGlobalVarDecl(bool isVal, DeclModifiers mods) {
     if (decl.isLateinit && decl.isConst) {
         m_diag.error(decl.loc, "'lateinit' cannot be combined with 'const'");
     }
-    if (mods.isData || mods.isMutating || mods.isOperator || mods.isInfix || mods.isInline) {
+    if (mods.isData || mods.isMutating || mods.isOperator || mods.isInfix || mods.isInline || mods.isSuspend) {
         m_diag.error(decl.loc, "invalid modifier on variable declaration");
     }
 
@@ -792,6 +815,7 @@ AstFuncDecl Parser::parseFuncDecl(DeclModifiers mods, bool expectTrailingSep, bo
     fn.isOperator = mods.isOperator;
     fn.isInfix = mods.isInfix;
     fn.isInline = mods.isInline;
+    fn.isSuspend = mods.isSuspend;
     fn.annotations = std::move(mods.annotations);
     if (mods.isConst || mods.isData || mods.isSealed) {
         m_diag.error(fn.loc, "invalid modifier on function declaration");
@@ -1065,6 +1089,9 @@ void Parser::parseEnumBody(AstTypeDecl& td) {
                 if (fld.isConst) {
                     m_diag.error(fld.loc, "'const' is only allowed on top-level, 'object', or 'companion' 'val' declarations");
                 }
+                if (memMods.isSuspend) {
+                    m_diag.error(fld.loc, "'suspend' is only allowed on functions");
+                }
                 if (tryParseDeclReceiver(false, fld.receiverType, fld.name)) {
                     fld.hasReceiver = true;
                 } else {
@@ -1145,7 +1172,7 @@ void Parser::parseTypeBody(AstTypeDecl& td) {
             if (isIface) {
                 m_diag.error(previous().loc, "'init' block is not allowed in interface");
             }
-            if (memMods.hasExplicitVis || memMods.isConst || memMods.isData || memMods.isMutating || memMods.isOperator || memMods.isInfix || memMods.isOverride || memMods.isSealed) {
+            if (memMods.hasExplicitVis || memMods.isConst || memMods.isData || memMods.isMutating || memMods.isOperator || memMods.isInfix || memMods.isOverride || memMods.isSealed || memMods.isSuspend) {
                 m_diag.error(previous().loc, "invalid modifier on 'init' block");
             }
             auto initBody = parseBlockExpr();
@@ -1162,6 +1189,9 @@ void Parser::parseTypeBody(AstTypeDecl& td) {
             ctor.loc = cLoc;
             ctor.visibility = memMods.visibility;
             ctor.annotations = std::move(memMods.annotations);
+            if (memMods.isSuspend) {
+                m_diag.error(cLoc, "'suspend' is not allowed on constructors");
+            }
             expect(TokenKind::LParen, "expected '(' after 'constructor'");
             if (!check(TokenKind::RParen)) {
                 while (!isAtEnd()) {
@@ -1216,6 +1246,9 @@ void Parser::parseTypeBody(AstTypeDecl& td) {
             fld.isOverride = memMods.isOverride;
             fld.isLateinit = memMods.isLateinit;
             fld.annotations = std::move(memMods.annotations);
+            if (memMods.isSuspend) {
+                m_diag.error(fld.loc, "'suspend' is only allowed on functions");
+            }
             if (fld.isConst) {
                 if (!isValField) {
                     m_diag.error(fld.loc, "'const' can only modify 'val'");
@@ -1289,7 +1322,7 @@ AstTypeDecl Parser::parseTypeDecl(AstTypeDeclKind kind, DeclModifiers mods, bool
     td.isAnonymous = isAnonymous;
     td.annotations = std::move(mods.annotations);
 
-    if (mods.isConst || mods.isMutating || mods.isOperator || mods.isInfix || mods.isInline || mods.isOverride) {
+    if (mods.isConst || mods.isMutating || mods.isOperator || mods.isInfix || mods.isInline || mods.isOverride || mods.isSuspend) {
         m_diag.error(td.loc, "invalid modifier on type declaration");
     }
     if (mods.isAnnotation && kind != AstTypeDeclKind::Class) {
@@ -1330,6 +1363,9 @@ AstTypeDecl Parser::parseTypeDecl(AstTypeDeclKind kind, DeclModifiers mods, bool
                 param.isOverride = pMods.isOverride;
                 param.visibility = pMods.visibility;
                 param.loc = peek().loc;
+                if (pMods.isSuspend) {
+                    m_diag.error(param.loc, "'suspend' is not allowed on constructor parameters");
+                }
                 if (match(TokenKind::KwVal)) {
                     param.hasValVar = true;
                     param.isVal = true;
@@ -1462,6 +1498,12 @@ bool Parser::looksLikeLambdaParamHeader() const {
     auto skipSimpleType = [&](size_t& idx) -> bool {
         while (tokAt(idx).kind == TokenKind::Newline) {
             ++idx;
+        }
+        if (tokAt(idx).kind == TokenKind::KwSuspend) {
+            ++idx;
+            while (tokAt(idx).kind == TokenKind::Newline) {
+                ++idx;
+            }
         }
         if (tokAt(idx).kind == TokenKind::LParen) {
             int depth = 0;
@@ -1698,6 +1740,9 @@ std::unique_ptr<AstStmt> Parser::parseStmt() {
             stmt->annotations = std::move(mods.annotations);
             if (mods.isLateinit && stmt->kind == AstStmt::Kind::VarDecl && isValVar) {
                 m_diag.error(stmt->loc, "'lateinit' can only modify 'var'");
+            }
+            if (mods.isSuspend) {
+                m_diag.error(stmt->loc, "'suspend' is only allowed on functions");
             }
             return stmt;
         }

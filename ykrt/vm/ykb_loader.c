@@ -1,4 +1,5 @@
 #include "vm/ykb_internal.h"
+#include "core/coro.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -223,6 +224,57 @@ static int reg_is_agg_with_min_size(const YkVmFunction* fn, const YkVmModule* mo
     return cap >= min_size;
 }
 
+/* 直调、导入、虚调用和闭包调用共用同一个边界检查。只有引用可以在具体类型与擦除槽之间转换 */
+static int validate_call_boundary(const YkVmFunction* fn, const YkVmModule* mod, uint32_t pc, int suspends, uint32_t ret_type) {
+    int has_checkpoint = ykvm_is_call_checkpoint(fn, pc + 1u);
+    if (!suspends)
+        return !has_checkpoint;
+    if (!has_checkpoint || ret_type >= mod->type_count)
+        return 0;
+    uint32_t id = yk_insn_u32(fn->insns[pc + 1u]);
+    if (!id || id > fn->coro->state_count)
+        return 0;
+    uint32_t dst = fn->coro->states[id - 1u].result_local;
+    const YkTypeDesc* value = &mod->types[ret_type].desc;
+    if (dst == UINT32_MAX)
+        return value->kind == YK_TYPE_UNIT;
+    if (yk_insn_a(fn->insns[pc]) != dst)
+        return 0;
+    const YkTypeDesc* slot = &mod->types[fn->local_type_indices[dst]].desc;
+    if (slot->size != value->size || slot->align != value->align)
+        return 0;
+    if (ykrt_is_ref_kind(value->kind))
+        return ykrt_is_ref_kind(slot->kind);
+    return slot->kind == value->kind && slot->type_id == value->type_id;
+}
+
+static int validate_checkpoint(const YkVmFunction* fn, const YkVmModule* mod, uint32_t pc) {
+    uint64_t inst = fn->insns[pc];
+    uint32_t state = yk_insn_u32(inst);
+    if (!fn->coro || !state || state > fn->coro->state_count)
+        return 0;
+    YkVmCoroState* s = &fn->coro->states[state - 1u];
+    if (s->checkpoint_pc != UINT32_MAX || s->resume_pc == pc || s->cancel_pc == pc)
+        return 0;
+    s->checkpoint_pc = pc;
+    uint32_t dst = s->result_local;
+    uint16_t token = yk_insn_a(inst);
+    switch (yk_insn_subop(inst)) {
+    case YK_CHECK_YIELD:
+        return dst == UINT32_MAX;
+    case YK_CHECK_WAIT:
+        return token < fn->reg_count && mod->types[fn->local_type_indices[token]].desc.kind == YK_TYPE_U64 && dst != UINT32_MAX && mod->types[fn->local_type_indices[dst]].desc.kind == YK_TYPE_I64;
+    case YK_CHECK_CALL: {
+        if (!pc)
+            return 0;
+        uint8_t op = yk_insn_op(fn->insns[pc - 1u]);
+        return op == YK_OP_CALL || op == YK_OP_CALL_IMPORT || op == YK_OP_VCALL || op == YK_OP_CALL_CLOSURE;
+    }
+    default:
+        return 0;
+    }
+}
+
 static int validate_function(const YkVmFunction* fn, const YkVmModule* mod, char* err, size_t err_cap) {
     if (fn->is_native && fn->is_external) {
         snprintf(err, err_cap, "invalid bytecode: function '%s' cannot be both native and external", fn->name);
@@ -281,6 +333,18 @@ static int validate_function(const YkVmFunction* fn, const YkVmModule* mod, char
         uint32_t u32 = yk_insn_u32(insn);
 
         switch (op) {
+        case YK_OP_CORO_CHECK:
+            if (!validate_checkpoint(fn, mod, pc)) {
+                snprintf(err, err_cap, "invalid bytecode: malformed suspension point in '%s'", fn->name);
+                return 0;
+            }
+            break;
+        case YK_OP_CORO_CANCEL:
+            if (!fn->coro || !fn->coro->state_count) {
+                snprintf(err, err_cap, "invalid bytecode: cancellation outside coroutine in '%s'", fn->name);
+                return 0;
+            }
+            break;
         case YK_OP_NOP:
         case YK_OP_RET_VOID:
         case YK_OP_PANIC_NULL_ASSERT:
@@ -684,6 +748,10 @@ static int validate_function(const YkVmFunction* fn, const YkVmModule* mod, char
                 snprintf(err, err_cap, "invalid bytecode: vcall signature arity mismatch");
                 return 0;
             }
+            if (!validate_call_boundary(fn, mod, pc, mod->call_sigs[c].is_suspend, mod->call_sigs[c].ret_type_idx)) {
+                snprintf(err, err_cap, "invalid bytecode: incompatible vcall suspension point in '%s'", fn->name);
+                return 0;
+            }
             break;
         }
         case YK_OP_JMP:
@@ -703,6 +771,10 @@ static int validate_function(const YkVmFunction* fn, const YkVmModule* mod, char
                 snprintf(err, err_cap, "invalid bytecode: call target function out of range");
                 return 0;
             }
+            if (!validate_call_boundary(fn, mod, pc, mod->funcs[c].coro != NULL, mod->funcs[c].ret_type_idx)) {
+                snprintf(err, err_cap, "invalid bytecode: incompatible suspension point in '%s'", fn->name);
+                return 0;
+            }
             uint16_t callee_params = mod->funcs[c].param_count;
             if (a >= fn->reg_count || (uint32_t)b + (uint32_t)callee_params > fn->reg_count) {
                 snprintf(err, err_cap, "invalid bytecode: call register window out of range");
@@ -716,7 +788,9 @@ static int validate_function(const YkVmFunction* fn, const YkVmModule* mod, char
                 return 0;
             }
             const char* csig = mod->funcs[c].closure_type_sig;
-            if (csig == NULL || strncmp(csig, "Fn(", 3u) != 0) {
+            const char* prefix = mod->funcs[c].coro ? "SuspendFn(" : "Fn(";
+            size_t prefix_len = strlen(prefix);
+            if (csig == NULL || strncmp(csig, prefix, prefix_len) != 0) {
                 snprintf(err, err_cap, "invalid bytecode: closure_new target function lacks valid closure_type_sig");
                 return 0;
             }
@@ -725,8 +799,8 @@ static int validate_function(const YkVmFunction* fn, const YkVmModule* mod, char
                 int pdepth = 1;
                 int adepth = 0;
                 size_t close_idx = SIZE_MAX;
-                int bad = (clen < 7u);
-                for (size_t si = 3u; !bad && si < clen; ++si) {
+                int bad = (clen < prefix_len + 4u);
+                for (size_t si = prefix_len; !bad && si < clen; ++si) {
                     char ch = csig[si];
                     if (ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n') {
                         bad = 1;
@@ -838,6 +912,10 @@ static int validate_function(const YkVmFunction* fn, const YkVmModule* mod, char
                 snprintf(err, err_cap, "invalid bytecode: call_closure signature arity mismatch");
                 return 0;
             }
+            if (!validate_call_boundary(fn, mod, pc, mod->call_sigs[c].is_suspend, mod->call_sigs[c].ret_type_idx)) {
+                snprintf(err, err_cap, "invalid bytecode: incompatible call_closure suspension point in '%s'", fn->name);
+                return 0;
+            }
             break;
         }
         case YK_OP_CALL_IMPORT: {
@@ -849,6 +927,11 @@ static int validate_function(const YkVmFunction* fn, const YkVmModule* mod, char
             uint32_t sig_idx = mod->import_funcs[c].call_sig_idx;
             if (sig_idx >= mod->call_sig_count || mod->call_sigs[sig_idx].param_count != argc) {
                 snprintf(err, err_cap, "invalid bytecode: call_import signature arity mismatch");
+                return 0;
+            }
+            const YkVmCallSig* sig = &mod->call_sigs[sig_idx];
+            if ((sig->is_suspend && (mod->import_funcs[c].first_param_mut_ref || mod->import_funcs[c].mut_ptr_mask)) || !validate_call_boundary(fn, mod, pc, sig->is_suspend, sig->ret_type_idx)) {
+                snprintf(err, err_cap, "invalid bytecode: incompatible call_import suspension point in '%s'", fn->name);
                 return 0;
             }
             break;
@@ -867,7 +950,20 @@ static int validate_function(const YkVmFunction* fn, const YkVmModule* mod, char
             return 0;
         }
     }
+    if (fn->coro) {
+        for (uint32_t i = 0; i < fn->coro->state_count; ++i) {
+            if (fn->coro->states[i].checkpoint_pc == UINT32_MAX) {
+                snprintf(err, err_cap, "invalid bytecode: unreferenced coroutine state in '%s'", fn->name);
+                return 0;
+            }
+        }
+    }
     return 1;
+}
+
+static void inherit_gc_refs(YkVmTypeEntry* parent, const YkVmTypeEntry* child) {
+    if (parent->desc.kind != YK_TYPE_ARRAY || parent->desc.array_len)
+        parent->has_gc_refs |= child->has_gc_refs;
 }
 
 static int validate_type_graph_acyclic(const YkVmModule* mod, char* err, size_t err_cap) {
@@ -897,10 +993,12 @@ static int validate_type_graph_acyclic(const YkVmModule* mod, char* err, size_t 
 
         while (sp > 0u) {
             YkTypeWalkFrame* top = &stack[sp - 1u];
-            const YkVmTypeEntry* te = &mod->types[top->tidx];
+            YkVmTypeEntry* te = &mod->types[top->tidx];
             uint32_t next_child = UINT32_MAX;
 
             if (top->stage == 0u) {
+                /* 合并直接引用与值类型子图。按栈后序回填，合法的深层值不受递归深度截断 */
+                te->has_gc_refs = ykrt_is_ref_kind(te->desc.kind) || te->desc.kind == YK_TYPE_HOST_CLOSURE_ENV || te->desc.ref_offset_count;
                 top->stage = 1u;
                 if ((te->desc.kind == YK_TYPE_ARRAY || te->desc.kind == YK_TYPE_NULLABLE_VALUE) && te->desc.elem_desc != NULL) {
                     next_child = te->elem_type_idx;
@@ -918,6 +1016,8 @@ static int validate_type_graph_acyclic(const YkVmModule* mod, char* err, size_t 
                 if (te->desc.kind == YK_TYPE_ENUM && te->desc.enum_variants != NULL) {
                     while (top->ev_idx < te->desc.enum_variant_count) {
                         uint32_t vi = top->ev_idx;
+                        if (te->enum_variants[vi].ref_offset_count)
+                            te->has_gc_refs = 1u;
                         if (top->sub_idx < te->enum_variants[vi].sub_field_count) {
                             next_child = te->enum_variant_storage[vi].sub_field_type_indices[top->sub_idx++];
                             break;
@@ -936,6 +1036,8 @@ static int validate_type_graph_acyclic(const YkVmModule* mod, char* err, size_t 
             if (next_child == UINT32_MAX) {
                 state[top->tidx] = 2u;
                 --sp;
+                if (sp)
+                    inherit_gc_refs(&mod->types[stack[sp - 1u].tidx], te);
                 continue;
             }
             if (next_child >= mod->type_count) {
@@ -950,7 +1052,9 @@ static int validate_type_graph_acyclic(const YkVmModule* mod, char* err, size_t 
                 snprintf(err, err_cap, "invalid bytecode: cyclic value type metadata");
                 return 0;
             }
-            if (state[next_child] == 0u) {
+            if (state[next_child] == 2u) {
+                inherit_gc_refs(te, &mod->types[next_child]);
+            } else {
                 if (sp >= cap) {
                     size_t new_cap = cap * 2u;
                     YkTypeWalkFrame* grown = (YkTypeWalkFrame*)realloc(stack, sizeof(YkTypeWalkFrame) * new_cap);
@@ -974,58 +1078,122 @@ static int validate_type_graph_acyclic(const YkVmModule* mod, char* err, size_t 
     return 1;
 }
 
-static int vm_type_desc_has_gc_refs(const YkTypeDesc* td, uint32_t depth) {
-    if (td == NULL || depth > 64u) {
-        return 0;
+static YkCoroValue coro_value(const YkVmTypeEntry* type) {
+    const YkTypeDesc* td = &type->desc;
+    if (td->kind == YK_TYPE_UNIT)
+        return (YkCoroValue){0u, 1u, NULL};
+    return (YkCoroValue){td->size, td->align, type->has_gc_refs ? td : NULL};
+}
+
+static void free_coro(YkVmCoroFunction* coro) {
+    if (!coro)
+        return;
+    if (coro->states) {
+        for (uint32_t i = 0; i < coro->state_count; ++i) {
+            YkCoroFrameDesc* d = &coro->states[i].desc;
+            free((void*)d->slots);
+            if (d->dependencies) {
+                for (uint32_t j = 0; j < d->dependency_count; ++j)
+                    free((void*)d->dependencies[j]);
+                free((void*)d->dependencies);
+            }
+        }
+        free(coro->states);
     }
-    switch (td->kind) {
-    case YK_TYPE_STRING:
-    case YK_TYPE_NATIVE_WRAPPER:
-    case YK_TYPE_ANYREF:
-    case YK_TYPE_INTERFACE:
-    case YK_TYPE_CLASS:
-    case YK_TYPE_CLOSURE:
-    case YK_TYPE_RAW_ARRAY:
-    case YK_TYPE_HOST_CLOSURE_ENV:
-        return 1;
-    case YK_TYPE_STRUCT:
-        if (td->ref_offset_count > 0u) {
-            return 1;
-        }
-        for (uint32_t i = 0u; i < td->sub_field_count; ++i) {
-            if (td->sub_fields != NULL && vm_type_desc_has_gc_refs(td->sub_fields[i].desc, depth + 1u)) {
-                return 1;
-            }
-        }
+    free(coro);
+}
+
+static int read_coro_state(YkByteReader* r, const YkVmModule* mod, uint32_t fi, uint32_t index) {
+    const YkVmFunction* fn = &mod->funcs[fi];
+    YkVmCoroState* s = &fn->coro->states[index];
+    s->checkpoint_pc = UINT32_MAX;
+    YkCoroFrameDesc* d = &s->desc;
+    d->function_id = fi;
+    d->state = index + 1u;
+    d->return_value = coro_value(&mod->types[fn->ret_type_idx]);
+    if (!read_u32(r, &s->resume_pc) || !read_u32(r, &s->cancel_pc) || !read_u32(r, &s->result_local) || s->resume_pc >= fn->insn_count || s->cancel_pc >= fn->insn_count || s->resume_pc == s->cancel_pc || !read_u32(r, &d->payload_size) ||
+        !read_u32(r, &d->payload_align) || !read_u32(r, &d->result_offset) || !read_u32(r, &d->slot_count) || d->slot_count > fn->reg_count || d->slot_count > (r->size - r->pos) / 8u)
         return 0;
-    case YK_TYPE_ENUM:
-        for (uint32_t vi = 0u; vi < td->enum_variant_count; ++vi) {
-            if (td->enum_variants == NULL) {
-                break;
-            }
-            if (td->enum_variants[vi].ref_offset_count > 0u) {
-                return 1;
-            }
-            for (uint32_t si = 0u; si < td->enum_variants[vi].sub_field_count; ++si) {
-                if (td->enum_variants[vi].sub_fields != NULL && vm_type_desc_has_gc_refs(td->enum_variants[vi].sub_fields[si].desc, depth + 1u)) {
-                    return 1;
-                }
-            }
+    if (s->result_local == UINT32_MAX)
+        d->result = (YkCoroValue){0u, 1u, NULL};
+    else if (s->result_local < fn->reg_count)
+        d->result = coro_value(&mod->types[fn->local_type_indices[s->result_local]]);
+    else
+        return 0;
+
+    if (d->slot_count) {
+        YkCoroSlot* slots = (YkCoroSlot*)calloc(d->slot_count, sizeof(*slots));
+        if (!slots)
+            return 0;
+        d->slots = slots;
+        for (uint32_t i = 0; i < d->slot_count; ++i) {
+            YkCoroSlot* slot = &slots[i];
+            if (!read_u32(r, &slot->local) || !read_u32(r, &slot->offset) || slot->local >= fn->reg_count || slot->local == s->result_local || (i && slot->local <= slots[i - 1u].local))
+                return 0;
+            uint32_t tid = fn->local_type_indices[slot->local];
+            slot->value = coro_value(&mod->types[tid]);
+            slot->is_witness = ykvm_is_type_witness(&mod->types[tid].desc);
+            if (!slot->value.size)
+                return 0;
         }
-        return 0;
-    case YK_TYPE_ARRAY:
-        if (td->array_len > 0u && td->elem_desc != NULL) {
-            return vm_type_desc_has_gc_refs(td->elem_desc, depth + 1u);
-        }
-        return 0;
-    case YK_TYPE_NULLABLE_VALUE:
-        if (td->elem_desc != NULL) {
-            return vm_type_desc_has_gc_refs(td->elem_desc, depth + 1u);
-        }
-        return 0;
-    default:
-        return 0;
     }
+    if (!read_u32(r, &d->dependency_count) || d->dependency_count > (r->size - r->pos) / 5u)
+        return 0;
+    if (d->dependency_count) {
+        const char** names = (const char**)calloc(d->dependency_count, sizeof(*names));
+        if (!names)
+            return 0;
+        d->dependencies = names;
+        for (uint32_t i = 0; i < d->dependency_count; ++i)
+            if (!read_cstr_opt(r, &names[i], 0) || !names[i][0])
+                return 0;
+    }
+    return ykrt_coro_valid_frame(d);
+}
+
+static int read_coro_section(YkByteReader* r, YkVmModule* mod) {
+    for (uint32_t i = 0; i < mod->func_count; ++i) {
+        uint8_t kind;
+        if (!read_u8(r, &kind) || kind > YK_CORO_FN_ENTRY)
+            return 0;
+        if (kind == YK_CORO_FN_ORDINARY)
+            continue;
+        YkVmFunction* fn = &mod->funcs[i];
+        if (fn->is_native || fn->is_external || fn->first_param_mut_ref || (fn->mig_flags & YK_YKB_FFLAG_IS_IMPORTED) || fn->ret_type_idx >= mod->type_count || fn->param_count > fn->reg_count || !fn->insn_count ||
+            i == (uint32_t)mod->init_func_index || i == (uint32_t)mod->main_func_index)
+            return 0;
+        YkVmCoroFunction* coro = (YkVmCoroFunction*)calloc(1, sizeof(*coro));
+        if (!coro)
+            return 0;
+        fn->coro = coro;
+        if (kind == YK_CORO_FN_ENTRY) {
+            size_t size = 0, max_align = 1;
+            for (uint32_t j = 0; j < fn->param_count; ++j) {
+                const YkTypeDesc* td = &mod->types[fn->local_type_indices[j]].desc;
+                if (!is_pow2_align(td->align, YK_CORO_MAX_ALIGN))
+                    return 0;
+                if (max_align < td->align)
+                    max_align = td->align;
+                size = align_up_sz(size, td->align) + (td->size ? td->size : 1u);
+            }
+            if (!read_u32(r, &coro->entry.args_size) || coro->entry.args_size != align_up_sz(size, max_align))
+                return 0;
+            coro->entry.name = fn->name;
+            coro->entry.function_id = i;
+            coro->entry.result = coro_value(&mod->types[fn->ret_type_idx]);
+        }
+        if (!read_u32(r, &coro->state_count) || coro->state_count > fn->insn_count || coro->state_count > (r->size - r->pos) / 32u)
+            return 0;
+        if (coro->state_count) {
+            coro->states = (YkVmCoroState*)calloc(coro->state_count, sizeof(*coro->states));
+            if (!coro->states)
+                return 0;
+            for (uint32_t j = 0; j < coro->state_count; ++j)
+                if (!read_coro_state(r, mod, i, j))
+                    return 0;
+        }
+    }
+    return 1;
 }
 
 YkVmModule* ykvm_load_module(const uint8_t* data, size_t size, char* err_buf, size_t err_cap) {
@@ -1046,12 +1214,17 @@ YkVmModule* ykvm_load_module(const uint8_t* data, size_t size, char* err_buf, si
         snprintf(err_buf, err_cap, "invalid bytecode: truncated version header");
         return NULL;
     }
-    if (major != YK_YKB_FORMAT_MAJOR) {
+    int experimental = major == YK_CORO_YKB_MAJOR && minor == YK_CORO_YKB_MINOR;
+    if (!experimental && major == YK_CORO_YKB_MAJOR) {
+        snprintf(err_buf, err_cap, "unsupported experimental bytecode revision %u (expected %u); rebuild the .ykb module with a matching toolchain", (unsigned)minor, (unsigned)YK_CORO_YKB_MINOR);
+        return NULL;
+    }
+    if (!experimental && major != YK_YKB_FORMAT_MAJOR) {
         snprintf(err_buf, err_cap, "unsupported bytecode format version %u.%u (runtime expects %u.%u); rebuild the .ykb module with a matching toolchain", (unsigned)major, (unsigned)minor, (unsigned)YK_YKB_FORMAT_MAJOR,
                  (unsigned)YK_YKB_FORMAT_MINOR);
         return NULL;
     }
-    if (minor > YK_YKB_FORMAT_MINOR) {
+    if (!experimental && minor > YK_YKB_FORMAT_MINOR) {
         snprintf(err_buf, err_cap, "unsupported newer bytecode minor version %u.%u (max supported %u.%u); rebuild with a matching toolchain", (unsigned)major, (unsigned)minor, (unsigned)YK_YKB_FORMAT_MAJOR, (unsigned)YK_YKB_FORMAT_MINOR);
         return NULL;
     }
@@ -1893,7 +2066,8 @@ YkVmModule* ykvm_load_module(const uint8_t* data, size_t size, char* err_buf, si
         }
         for (uint32_t ci = 0; ci < mod->call_sig_count; ++ci) {
             YkVmCallSig* sig = &mod->call_sigs[ci];
-            if (!read_u32(&r, &sig->ret_type_idx) || sig->ret_type_idx >= mod->type_count || !read_u16(&r, &sig->param_count) || sig->param_count > 255u || (size_t)sig->param_count > (r.size - r.pos) / 4u) {
+            if (!read_u32(&r, &sig->ret_type_idx) || sig->ret_type_idx >= mod->type_count || (experimental && (!read_u8(&r, &sig->is_suspend) || sig->is_suspend > 1u)) || !read_u16(&r, &sig->param_count) || sig->param_count > 255u ||
+                (size_t)sig->param_count > (r.size - r.pos) / 4u) {
                 snprintf(err_buf, err_cap, "invalid bytecode: bad call signature entry");
                 ykvm_free_module(mod);
                 return NULL;
@@ -2474,12 +2648,6 @@ YkVmModule* ykvm_load_module(const uint8_t* data, size_t size, char* err_buf, si
     }
     mod->has_hotswap_meta = 1u;
 
-    if (r.pos != r.size) {
-        snprintf(err_buf, err_cap, "invalid bytecode: trailing bytes at end of module");
-        ykvm_free_module(mod);
-        return NULL;
-    }
-
     for (uint32_t ti = 0; ti < mod->type_count; ++ti) {
         const YkVmTypeEntry* te = &mod->types[ti];
         if (te->has_base_vtable != 0u) {
@@ -2510,11 +2678,21 @@ YkVmModule* ykvm_load_module(const uint8_t* data, size_t size, char* err_buf, si
     /* 与 AOT c11_emitter 保持同构：纯值元素的 YK_TYPE_RAW_ARRAY 置 elem_desc = NULL，避免无谓 GC 元素扫描并兼容跨模 raw_array_copy */
     for (uint32_t ti = 0u; ti < mod->type_count; ++ti) {
         YkVmTypeEntry* te = &mod->types[ti];
-        if (te->desc.kind == YK_TYPE_RAW_ARRAY && te->desc.elem_desc != NULL && !vm_type_desc_has_gc_refs(te->desc.elem_desc, 0u)) {
+        if (te->desc.kind == YK_TYPE_RAW_ARRAY && te->desc.elem_desc != NULL && !mod->types[te->elem_type_idx].has_gc_refs) {
             te->desc.elem_desc = NULL;
         }
     }
 
+    if (experimental && !read_coro_section(&r, mod)) {
+        snprintf(err_buf, err_cap, "invalid bytecode: bad experimental coroutine section");
+        ykvm_free_module(mod);
+        return NULL;
+    }
+    if (r.pos != r.size) {
+        snprintf(err_buf, err_cap, "invalid bytecode: trailing bytes at end of module");
+        ykvm_free_module(mod);
+        return NULL;
+    }
     for (uint32_t i = 0; i < mod->func_count; ++i) {
         if (!validate_function(&mod->funcs[i], mod, err_buf, err_cap)) {
             ykvm_free_module(mod);
@@ -2618,6 +2796,7 @@ void ykvm_free_module(YkVmModule* mod) {
     free(mod->global_agg_offsets);
     if (mod->funcs != NULL) {
         for (uint32_t i = 0; i < mod->func_count; ++i) {
+            free_coro(mod->funcs[i].coro);
             free(mod->funcs[i].name);
             free(mod->funcs[i].closure_type_sig);
             free(mod->funcs[i].external_param_modes);

@@ -1,0 +1,17 @@
+namespace coro_ui
+
+import coro_io.*
+
+var display = -1
+
+public fun shown(): Int = display
+
+public suspend fun displayResult(ticket: ULong): Int {
+    record(1)
+    defer { record(8) }
+    display = fetch(ticket)
+    record(7)
+    return display
+}
+
+public suspend fun instant(value: Int): Int = identity(value)

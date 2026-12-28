@@ -68,7 +68,7 @@ struct Session {
     void expression(YkHandle parent, const SymbolicExpr& e) {
         using K = AstExpr::Kind;
         auto kind = e.kind == K::Call ? YK_NODE_CALL : e.kind == K::IntLit ? YK_NODE_INTEGER : e.kind == K::TypeCheck ? YK_NODE_TYPE_TEST : YK_NODE_EXPRESSION;
-        auto h = add(parent, kind, e.name, typeName(e.type.spelling), get(parent).file, e.loc);
+        auto h = add(parent, kind, e.name, logicalTypeSpelling(e.type.spelling), get(parent).file, e.loc);
         auto& node = get(h);
         node.info.resolution = static_cast<YkResolution>(e.type.resolution);
         node.info.bits = e.integer;
@@ -84,7 +84,7 @@ struct Session {
                 add(h, YK_NODE_TYPE_ARGUMENT, {}, mod.types.nameOf(id), node.file, e.loc);
         } else {
             auto argument = [&](auto& self, YkHandle parentHandle, const AstTypeName& arg) -> void {
-                auto child = add(parentHandle, YK_NODE_TYPE_ARGUMENT, {}, typeName(arg), node.file, arg.loc);
+                auto child = add(parentHandle, YK_NODE_TYPE_ARGUMENT, {}, logicalTypeSpelling(arg), node.file, arg.loc);
                 if (node.info.owner && get(node.info.owner).function != INVALID_LIR_ID)
                     get(child).info.resolution = resolution(program.functions.at(get(node.info.owner).function), arg);
                 for (auto& nested : arg.typeArgs)
@@ -102,34 +102,19 @@ struct Session {
         for (auto& c : decl.whereConstraints)
             add(h, YK_NODE_CONSTRAINT, c.paramName, c.bound.name, get(h).file, c.loc);
     }
-    static std::string typeName(const AstTypeName& type) {
-        std::string result = type.name;
-        if (type.isFuncType) {
-            result = type.receiverType ? typeName(*type.receiverType) + ".(" : "(";
-            for (size_t i = 0; i < type.funcParamTypes.size(); ++i)
-                result += (i ? "," : "") + typeName(type.funcParamTypes[i]);
-            result += ")->" + (type.funcReturnType ? typeName(*type.funcReturnType) : "Unit");
-        } else if (!type.typeArgs.empty()) {
-            result += "<";
-            for (size_t i = 0; i < type.typeArgs.size(); ++i)
-                result += (i ? "," : "") + typeName(type.typeArgs[i]);
-            result += ">";
-        }
-        return result + (type.isNullable ? "?" : "");
-    }
     static YkResolution resolution(const LogicalFunction& f, const AstTypeName& t) {
         return static_cast<YkResolution>(declaredResolution(f, t));
     }
     std::string resultType(const LogicalFunction& f) const {
         auto& d = *f.declaration;
         if (d.hasReturnType)
-            return typeName(d.returnType);
+            return logicalTypeSpelling(d.returnType);
         if (!d.strippedInferredReturnTypeName.empty())
             return d.strippedInferredReturnTypeName;
         if (!d.isExprBody)
             return "Unit";
         if (f.body && f.body->type.resolution == Resolution::Known)
-            return f.body->type.spelling.name;
+            return logicalTypeSpelling(f.body->type.spelling);
         return {};
     }
     YkHandle builtNode(YkHandle parent, const BuiltExpr& e) {
@@ -180,6 +165,7 @@ struct Session {
             n.info.is_inline = d.isInline;
             n.info.has_receiver = f.owner || d.hasReceiver;
             n.info.has_body = f.body.has_value();
+            n.info.bits = d.isSuspend ? YK_CORO_FUNCTION_SUSPEND : 0u;
             if (d.hasReturnType)
                 n.info.resolution = resolution(f, d.returnType);
             else if (d.isExprBody)
@@ -212,7 +198,7 @@ struct Session {
             annotations(h, fn.annotations);
             size_t p = 0;
             for (auto& param : fn.declaration->params) {
-                auto ph = add(h, YK_NODE_PARAMETER, param.name, typeName(param.type), fn.file, param.loc);
+                auto ph = add(h, YK_NODE_PARAMETER, param.name, logicalTypeSpelling(param.type), fn.file, param.loc);
                 get(ph).info.resolution = resolution(fn, param.type);
                 if (p < fn.parameterAnnotations.size())
                     annotations(ph, fn.parameterAnnotations[p]);
@@ -278,7 +264,7 @@ struct Session {
             break;
         case YK_BUILD_PARAMETER: {
             auto& p = fn.declaration->params.at(static_cast<size_t>(index));
-            e.type = typeName(p.type);
+            e.type = logicalTypeSpelling(p.type);
             break;
         }
         case YK_BUILD_HIDDEN:
@@ -291,11 +277,13 @@ struct Session {
             auto& f = program.functions.at(e.target);
             auto& d = *f.declaration;
             checkAccess(fn, f);
+            if (d.isSuspend && !fn.declaration->isSuspend)
+                throw std::runtime_error("cannot call suspend function from non-suspend function");
             if (f.owner || d.hasReceiver || !d.typeParams.empty() || d.params.size() != count || (f.dependency && d.visibility != AstVisibility::Public) || (fn.file != f.file && d.visibility == AstVisibility::Private))
                 throw std::runtime_error("expected a visible top-level call with matching arity");
             for (size_t i = 0; i < count; ++i) {
                 auto& t = d.params[i].type;
-                auto expected = typeName(t);
+                auto expected = logicalTypeSpelling(t);
                 if (expected != e.operands[i].type)
                     throw std::runtime_error("expected " + expected + ", got " + e.operands[i].type);
             }
@@ -373,6 +361,8 @@ struct Session {
         if ((src.dependency && src.declaration->visibility != AstVisibility::Public) || (src.file != f.file && src.declaration->visibility == AstVisibility::Private) ||
             (f.declaration->visibility == AstVisibility::Public && src.declaration->visibility != AstVisibility::Public))
             throw std::runtime_error("context provider is not visible to callers");
+        if (src.declaration->isSuspend)
+            throw std::runtime_error("context provider cannot suspend");
         if (id == p || f.provider != INVALID_LIR_ID || src.provider != INVALID_LIR_ID || src.owner || src.declaration->hasReceiver || !src.declaration->params.empty() || !src.declaration->typeParams.empty() || type.empty() ||
             type == "Unit" || type == "Nothing")
             throw std::runtime_error("expected a unique zero-argument context provider");

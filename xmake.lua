@@ -76,6 +76,9 @@ target("ykrt_core")
     set_targetdir(yk_lib_dir())
     add_files(
         "ykrt/core/space.c",
+        "ykrt/core/coro.c",
+        "ykrt/core/coro_update.c",
+        "ykrt/core/completion.c",
         "ykrt/core/module_instance.c",
         "ykrt/core/hot_swap_support.c",
         "ykrt/core/host_call.c",
@@ -178,6 +181,8 @@ target("ykimage_support")
         local dep_files = {
             src_c,
             path.join(inc_dir, "yaniko", "aot.h"),
+            path.join(inc_dir, "yaniko", "detail", "image_services.h"),
+            path.join(inc_dir, "yaniko", "detail", "coroutine.h"),
             path.join(inc_dir, "yaniko", "runtime.h"),
         }
         depend.on_changed(function()
@@ -281,10 +286,7 @@ target("yk_std_sources")
     end)
 target_end()
 
-target("ykc")
-    set_kind("static")
-    add_rules("yk.common")
-    set_targetdir(yk_lib_dir())
+local function yk_compiler_sources()
     add_files(
         "ykc/common/manifest.cpp",
         "ykc/common/types.cpp",
@@ -303,6 +305,7 @@ target("ykc")
         "ykc/frontend/hir_fingerprint.cpp",
         "ykc/frontend/plugin_host.cpp",
         "ykc/lowering/lowering.cpp",
+        "ykc/lowering/coroutine.cpp",
         "ykc/backend/bytecode_emitter.cpp",
         "ykc/backend/mangler.cpp",
         "ykc/backend/c11_emitter.cpp",
@@ -310,6 +313,13 @@ target("ykc")
         "ykc/yklib_archive.cpp"
     )
     add_deps("yk_std_sources")
+end
+
+target("ykc")
+    set_kind("static")
+    add_rules("yk.common")
+    set_targetdir(yk_lib_dir())
+    yk_compiler_sources()
     add_includedirs("include", { public = true })
     add_includedirs("ykc", "ykrt", yk_gen_dir())
 target_end()
@@ -394,6 +404,8 @@ target("c_aot_image_header_check")
         local dep_files = {
             src_c,
             path.join(inc_dir, "yaniko", "aot.h"),
+            path.join(inc_dir, "yaniko", "detail", "image_services.h"),
+            path.join(inc_dir, "yaniko", "detail", "coroutine.h"),
             path.join(inc_dir, "yaniko", "runtime.h"),
         }
         depend.on_changed(function()
@@ -517,6 +529,30 @@ target("yk_bench")
     add_syslinks("psapi")
 target_end()
 
+-- 产物兼容性验证使用与产品相同的字节码读取器
+target("artifact_compat")
+    set_kind("binary")
+    set_default(false)
+    add_rules("yk.common")
+    set_targetdir(yk_bin_dir())
+    add_deps("ykrt_vm", "ykrt_core")
+    add_files("tests/coroutine/compat.cpp")
+    add_includedirs("include", "ykrt")
+target_end()
+
+-- 协程基准测试宿主，脚本与产物由 tests/coroutine/bench.ps1 在临时目录生成
+target("coroutine_bench")
+    set_kind("binary")
+    set_default(false)
+    add_rules("yk.common")
+    set_targetdir(yk_bin_dir())
+    add_deps("ykrt_vm", "ykrt_core")
+    add_deps("yani", "yani_host", "yk_std_modules", { inherit = false })
+    add_files("tests/coroutine/bench/bench.cpp")
+    add_includedirs("include", "ykrt")
+    add_syslinks("psapi")
+target_end()
+
 -- 测试套件与双模运行器
 for offset, name in ipairs({"probe", "mismatch"}) do
     target("yk_plugin_" .. name)
@@ -539,42 +575,15 @@ for _, name in ipairs({"context", "guard", "invalid"}) do
     target_end()
 end
 
-target("yk_tests")
-    set_kind("binary")
-    add_rules("yk.common")
-    set_targetdir(yk_bin_dir())
-    add_deps("ykdev", "ykc", "ykrt_vm", "ykrt_core", "c_header_check", "yk_plugin_probe", "yk_plugin_mismatch", "yk_plugin_context", "yk_plugin_guard", "yk_plugin_invalid")
-    add_deps("c_aot_image_header_check", "yk_ext_test", "yk_std_modules", "yani", "yani_host", { inherit = false })
-    add_deps("yk_std_sources", { inherit = false })
+local function yk_frontend_suite()
     add_files(
         "tests/main.cpp",
         "tests/unit/test_frontend.cpp",
-        "tests/unit/test_plugins.cpp",
+        "tests/unit/test_suspend_frontend.cpp",
+        "tests/unit/test_coroutine_lowering.cpp",
         "tests/unit/test_generics.cpp",
-        "tests/unit/test_native_contracts.cpp",
-        "tests/unit/test_bytecode.cpp",
-        "tests/unit/test_dev_service.cpp",
-        "tests/unit/test_archives.cpp",
-        "tests/unit/test_logical_types.cpp",
-        "tests/unit/test_lowering.cpp",
-        "tests/unit/test_runtime_vm.cpp",
-        "tests/unit/test_aot.cpp",
-        "tests/unit/test_multimodule.cpp",
-        "tests/unit/test_toolchain.cpp",
-        "tests/runner/case_runner.cpp",
-        "cli/local_config.cpp",
-        "cli/llvm_toolchain.cpp"
+        "tests/runner/case_runner.cpp"
     )
-    for _, name in ipairs({"context", "guard", "invalid"}) do
-        add_files("tests/plugins/" .. name .. ".c", {defines = {"yk_plugin_pass=yk_memory_" .. name}})
-    end
-    -- 测试专用副本使用独立符号，避免给发布库增加故障开关
-    add_files("ykrt/vm/vm.c", "ykrt/vm/vm_hotswap.c", "ykc/compiler_api.cpp", "tests/unit/test_compiler_faults.cpp", "tests/unit/test_hir.cpp", {defines = {
-        "YK_FAULT_TEST", "yk_vm_install=yk_test_vm_install", "compileWithStdToLirDump=testCompileWithStdToLirDump", "yk_compile_with_plugins=yk_test_compile_with_plugins", "yk_compile_linked=yk_test_compile_linked",
-        "yk_compile=yk_test_compile", "yk_compile_module=yk_test_compile_module", "yk_compile_succeeded=yk_test_compile_succeeded",
-        "yk_compile_diag_at=yk_test_compile_diag_at", "yk_compile_diag_count=yk_test_compile_diag_count", "yk_compile_output_bytes=yk_test_compile_output_bytes",
-        "yk_compile_module_symbol=yk_test_compile_module_symbol", "yk_compile_result_destroy=yk_test_compile_result_destroy"
-    }})
     add_includedirs("include", "ykc", "ykrt", "cli", "tests", yk_gen_dir())
     add_syslinks("shell32")
     on_load(function(target)
@@ -590,6 +599,41 @@ target("yk_tests")
             'YK_STD_YKN_PATH="' .. norm(path.join(bin_dir, "std_" .. arch_tag .. ".ykn")) .. '"'
         )
     end)
+end
+
+target("yk_tests")
+    set_kind("binary")
+    add_rules("yk.common")
+    set_targetdir(yk_bin_dir())
+    add_deps("ykdev", "ykc", "ykrt_vm", "ykrt_core", "c_header_check", "yk_plugin_probe", "yk_plugin_mismatch", "yk_plugin_context", "yk_plugin_guard", "yk_plugin_invalid")
+    add_deps("c_aot_image_header_check", "yk_ext_test", "yk_std_modules", "yani", "yani_host", { inherit = false })
+    add_deps("yk_std_sources", { inherit = false })
+    yk_frontend_suite()
+    add_files(
+        "tests/unit/test_plugins.cpp",
+        "tests/unit/test_native_contracts.cpp",
+        "tests/unit/test_bytecode.cpp",
+        "tests/unit/test_dev_service.cpp",
+        "tests/unit/test_archives.cpp",
+        "tests/unit/test_logical_types.cpp",
+        "tests/unit/test_lowering.cpp",
+        "tests/unit/test_runtime_vm.cpp",
+        "tests/unit/test_aot.cpp",
+        "tests/unit/test_multimodule.cpp",
+        "tests/unit/test_toolchain.cpp",
+        "cli/local_config.cpp",
+        "cli/llvm_toolchain.cpp"
+    )
+    for _, name in ipairs({"context", "guard", "invalid"}) do
+        add_files("tests/plugins/" .. name .. ".c", {defines = {"yk_plugin_pass=yk_memory_" .. name}})
+    end
+    -- 测试专用副本使用独立符号，避免给发布库增加故障开关
+    add_files("ykrt/vm/vm.c", "ykrt/vm/vm_hotswap.c", "ykc/compiler_api.cpp", "tests/unit/test_compiler_faults.cpp", "tests/unit/test_hir.cpp", {defines = {
+        "YK_FAULT_TEST", "yk_vm_install=yk_test_vm_install", "compileWithStdToLirDump=testCompileWithStdToLirDump", "yk_compile_with_plugins=yk_test_compile_with_plugins", "yk_compile_linked=yk_test_compile_linked",
+        "yk_compile=yk_test_compile", "yk_compile_module=yk_test_compile_module", "yk_compile_succeeded=yk_test_compile_succeeded",
+        "yk_compile_diag_at=yk_test_compile_diag_at", "yk_compile_diag_count=yk_test_compile_diag_count", "yk_compile_output_bytes=yk_test_compile_output_bytes",
+        "yk_compile_module_symbol=yk_test_compile_module_symbol", "yk_compile_result_destroy=yk_test_compile_result_destroy"
+    }})
 target_end()
 
 if not yk_is_cross() then
@@ -615,14 +659,46 @@ if not yk_is_cross() then
         end)
     target_end()
 
+    -- 混跑与纯 core 进程共用这对真实模块，每个后端只生成一份
+    target("coroutine_test_images")
+        set_kind("phony")
+        add_deps("yani", "ykimage_support", "yk_plugin_context")
+        on_build(function(target)
+            import("core.project.depend")
+            local arch_tag = is_arch("arm64") and "arm64" or "x64"
+            local root = path.join(os.projectdir(), "build", get_config("plat") or "windows", arch_tag, get_config("mode") or "debug")
+            local dst = path.join(root, "generated", "coroutine")
+            local src = path.join(os.projectdir(), "tests", "coroutine")
+            local yani = target:dep("yani"):targetfile()
+            local trace = path.join(src, "coro_trace.yk")
+            local plugin = target:dep("yk_plugin_context"):targetfile()
+            local inputs = { yani, trace, plugin, path.join(root, "lib", "ykimage_support_" .. arch_tag .. ".obj") }
+            local missing = not os.isfile(path.join(dst, "coro_trace.ykb")) or not os.isfile(path.join(dst, "coro_trace.ykn"))
+            for _, name in ipairs({ "coro_io", "coro_ui" }) do
+                table.insert(inputs, path.join(src, name, "yaniko.module.yaml"))
+                for _, file in ipairs(os.files(path.join(src, name, "src", "**.yk"))) do
+                    table.insert(inputs, file)
+                end
+                missing = missing or not os.isfile(path.join(dst, name .. ".ykb")) or not os.isfile(path.join(dst, name .. ".ykn"))
+            end
+            depend.on_changed(function()
+                os.mkdir(dst)
+                for _, backend in ipairs({ "--bytecode", "--aot" }) do
+                    os.vrunv(yani, { "build", path.join(src, "coro_ui"), backend, "--target", arch_tag, "--out", dst })
+                    os.vrunv(yani, { "build", trace, backend, "--plugin=" .. plugin, "--target", arch_tag, "--out", dst })
+                end
+            end, { changed = missing, files = inputs, values = { arch_tag, dst }, dependfile = path.join(dst, "workflow.d") })
+        end)
+    target_end()
+
     target("pure_aot_test")
         set_kind("binary")
         add_rules("yk.common")
         set_targetdir(yk_bin_dir())
         add_deps("ykrt_core")
-        add_deps("pure_aot_mod_image", "yk_std_modules", { inherit = false })
-        add_files("tests/pure_aot/pure_aot_host.c")
-        add_includedirs("include")
+        add_deps("pure_aot_mod_image", "yk_std_modules", "coroutine_test_images", { inherit = false })
+        add_files("tests/pure_aot/pure_aot_host.c", "tests/coroutine/workflow.c")
+        add_includedirs("include", "ykrt")
         on_load(function(target)
             local arch_tag = is_arch("arm64") and "arm64" or "x64"
             local plat = get_config("plat") or "windows"
@@ -630,6 +706,8 @@ if not yk_is_cross() then
             local root = path.join(os.projectdir(), "build", plat, arch_tag, mode)
             local function norm(p) return (path.translate(p):gsub("\\", "/")) end
             target:add("defines",
+                'YK_CORO_DIR="' .. norm(path.join(root, "generated", "coroutine")) .. '"',
+                'YK_STD_YKB_PATH="' .. norm(path.join(root, "bin", "std.ykb")) .. '"',
                 'YK_PURE_AOT_YKN_PATH="' .. norm(path.join(root, "generated", "pure_aot_mod.ykn")) .. '"',
                 'YK_STD_YKN_PATH="' .. norm(path.join(root, "bin", "std_" .. arch_tag .. ".ykn")) .. '"'
             )
@@ -661,10 +739,15 @@ if not yk_is_cross() then
         end)
     target_end()
 
-    local host_test_files = {"tests/host/host_tests.cpp", "tests/host/c11_host_suite.c", "tests/host/load_instances_tests.cpp", "tests/host/hotswap_routing_tests.cpp", "tests/host/dev_candidates_tests.cpp", "tests/host/thread_binding_tests.cpp",
-                             "tests/host/space_access_tests.cpp", "tests/host/binding_contracts_tests.cpp", "tests/host/transactions_tests.cpp", "tests/host/retirement_tests.cpp", "tests/host/dev_saves_tests.cpp",
-                             "tests/host/execution_eligibility_tests.cpp", "tests/host/construction_tests.cpp", "tests/host/representation_tests.cpp", "tests/host/candidate_view_tests.cpp", "tests/host/signatures_tests.cpp",
-                             "tests/host/artifacts_tests.cpp", "tests/host/dev_recovery_tests.cpp", "tests/host/hotswap_b_tests.cpp"}
+    local host_test_files = {
+        "tests/host/host_tests.cpp", "tests/coroutine/workflow.c", "tests/host/c11_host_suite.c", "tests/host/load_instances_tests.cpp",
+        "tests/host/hotswap_routing_tests.cpp", "tests/host/dev_candidates_tests.cpp", "tests/host/thread_binding_tests.cpp", "tests/host/space_access_tests.cpp",
+        "tests/host/binding_contracts_tests.cpp", "tests/host/transactions_tests.cpp", "tests/host/retirement_tests.cpp", "tests/host/dev_saves_tests.cpp",
+        "tests/host/execution_eligibility_tests.cpp", "tests/host/construction_tests.cpp", "tests/host/representation_tests.cpp", "tests/host/candidate_view_tests.cpp",
+        "tests/host/signatures_tests.cpp", "tests/host/artifacts_tests.cpp", "tests/host/dev_recovery_tests.cpp", "tests/host/coroutine_completion_tests.cpp",
+        "tests/host/coroutine_witness_tests.cpp", "tests/host/coroutine_execution_tests.cpp", "tests/host/coroutine_lifecycle_tests.cpp", "tests/host/coroutine_hotswap_tests.cpp",
+        "tests/host/hotswap_b_tests.cpp"
+    }
     local function host_tests_on_load(target)
         local arch_tag = is_arch("arm64") and "arm64" or "x64"
         local plat = get_config("plat") or "windows"
@@ -674,6 +757,7 @@ if not yk_is_cross() then
         local bin_dir = path.join(root, "bin")
         local function norm(p) return (path.translate(p):gsub("\\", "/")) end
         target:add("defines",
+            'YK_CORO_DIR="' .. norm(path.join(gen_dir, "coroutine")) .. '"',
             'YK_HOST_MOD_PATH="' .. norm(path.join(os.projectdir(), "tests", "host", "host_mod.yk")) .. '"',
             'YK_HOST_MOD_YKN_PATH="' .. norm(path.join(gen_dir, "host_mod.ykn")) .. '"',
             'YK_HOST_INIT_PANIC_YKN_PATH="' .. norm(path.join(gen_dir, "host_init_panic.ykn")) .. '"',
@@ -691,30 +775,14 @@ if not yk_is_cross() then
         add_rules("yk.common")
         set_targetdir(yk_bin_dir())
         add_deps("ykdev", "ykc", "ykrt_vm", "ykrt_core")
-        add_deps("host_mod_images", "yk_std_modules", "yani", "yk_plugin_context", "yk_ext_test", "yk_ext_iso_a", "yk_ext_iso_b", { inherit = false })
+        add_deps("host_mod_images", "coroutine_test_images", "yk_std_modules", "yani", "yk_plugin_context", "yk_ext_test", "yk_ext_iso_a", "yk_ext_iso_b", { inherit = false })
         add_files(table.unpack(host_test_files))
-        add_includedirs("include", "tests/host", "ykdev")
+        add_includedirs("include", "tests/host", "ykdev", "ykrt")
         on_load(host_tests_on_load)
     target_end()
 
-    -- 完整 host_tests 的 AddressSanitizer 版本：运行时核心、VM 与开发服务插桩，编译器库未插桩混链（xmake test-all 常驻执行）
-    target("host_tests_asan")
-        set_kind("binary")
-        set_default(false)
-        add_rules("yk.common")
-        set_targetdir(yk_bin_dir())
-        add_deps("ykc")
-        add_deps("host_mod_images", "yk_std_modules", "yani", "yk_plugin_context", "yk_ext_test", "yk_ext_iso_a", "yk_ext_iso_b", { inherit = false })
+    local function yk_asan_host()
         set_policy("build.sanitizer.address", true)
-        add_files(table.unpack(host_test_files))
-        add_files("ykrt/core/*.c|image_support.c", "ykrt/vm/*.c", "ykdev/dev_session.cpp")
-        add_includedirs("include", "tests/host", "ykdev", "ykc", "ykrt")
-        add_syslinks("user32", "bcrypt", "psapi", "shell32")
-        -- 与未插桩的 ykc.lib 混链：关闭 MSVC STL 容器注解，避免 /failifmismatch
-        add_defines("_DISABLE_STRING_ANNOTATION=1", "_DISABLE_VECTOR_ANNOTATION=1", "_DISABLE_OPTIONAL_ANNOTATION=1", "_DISABLE_STL_ANNOTATION=1")
-        -- 只检查堆与栈：混链时字符串字面量的 COMDAT 合并会让全局变量红区误报
-        add_cxflags("-mllvm -asan-globals=0", { force = true })
-        on_load(host_tests_on_load)
         -- 把工具链自带的 ASan 动态运行时放到可执行文件旁，使测试不依赖 PATH
         after_build(function(target)
             local cc = target:tool("cc")
@@ -724,6 +792,46 @@ if not yk_is_cross() then
                 os.cp(dlls[1], target:targetdir())
             end
         end)
+    end
+
+    -- 编译器本体插桩，直接复用正式源清单和前端单测。运行时与 CLI 使用普通版
+    target("ykc_tests_asan")
+        set_kind("binary")
+        set_default(false)
+        add_rules("yk.common")
+        set_targetdir(yk_bin_dir())
+        add_deps("ykrt_vm", "ykrt_core")
+        add_deps("yk_std_modules", "yani", "yani_host", { inherit = false })
+        yk_compiler_sources()
+        yk_frontend_suite()
+        yk_asan_host()
+        -- 窄字串与宽字串带红区后可能被折叠到同一地址，关闭 ICF 保留全局对象检查
+        local tc = get_config("toolchain") or "clang-cl"
+        local linker = (tc == "llvm" or tc == "clang") and "-Wl," or ""
+        add_ldflags(linker .. "/OPT:NOICF", linker .. "/STACK:16777216", { force = true })
+    target_end()
+
+    -- 完整 host_tests 的 AddressSanitizer 版本：运行时核心、VM 与开发服务插桩，编译器库未插桩混链（xmake test-all 常驻执行）
+    target("host_tests_asan")
+        set_kind("binary")
+        set_default(false)
+        add_rules("yk.common")
+        set_targetdir(yk_bin_dir())
+        add_deps("ykc")
+        add_deps("host_mod_images", "coroutine_test_images", "yk_std_modules", "yani", "yk_plugin_context", "yk_ext_test", "yk_ext_iso_a", "yk_ext_iso_b", { inherit = false })
+        yk_asan_host()
+        add_files(table.unpack(host_test_files))
+        add_files("ykrt/core/*.c|image_support.c|coro.c|completion.c", "ykrt/vm/*.c", "ykdev/dev_session.cpp")
+        -- 故障注入只作用于本测试目标的两个分配点所在单元
+        add_files("ykrt/core/coro.c", "ykrt/core/completion.c", {forceincludes = {"coroutine_allocation.h"}})
+        add_defines("YK_CORO_TEST_ALLOCATIONS")
+        add_includedirs("include", "tests/host", "ykdev", "ykc", "ykrt")
+        add_syslinks("user32", "bcrypt", "psapi", "shell32")
+        -- 与未插桩的 ykc.lib 混链：关闭 MSVC STL 容器注解，避免 /failifmismatch
+        add_defines("_DISABLE_STRING_ANNOTATION=1", "_DISABLE_VECTOR_ANNOTATION=1", "_DISABLE_OPTIONAL_ANNOTATION=1", "_DISABLE_STL_ANNOTATION=1")
+        -- 只检查堆与栈：混链时字符串字面量的 COMDAT 合并会让全局变量红区误报
+        add_cxflags("-mllvm -asan-globals=0", { force = true })
+        on_load(host_tests_on_load)
     target_end()
 end
 
@@ -836,9 +944,26 @@ task("test-all")
         -- 完整 host_tests 在 AddressSanitizer 下常驻执行（非默认构建目标，按需构建）
         local host_asan = project.target("host_tests_asan")
         cprint("${color.cyan}==> Building host_tests (AddressSanitizer) ...")
-        os.execv("xmake", {"build", "-P", os.projectdir(), "host_tests_asan"})
+        local by_group = os.getenv("YK_ASAN_GROUPS") == "1"
+        local build_args = {"build", "-P", os.projectdir()}
+        if by_group then
+            table.insert(build_args, "-j")
+            table.insert(build_args, "1")
+        end
+        table.insert(build_args, "host_tests_asan")
+        os.execv("xmake", build_args)
         cprint("${color.cyan}==> Running host_tests (AddressSanitizer) ...")
-        os.execv(host_asan:targetfile(), {})
+        if by_group then
+            -- 低提交内存主机使用宿主测试自身的注册表，每组独立进程，无额外用例清单
+            local groups = os.iorunv(host_asan:targetfile(), {"--list"})
+            assert(groups and groups:find("%S"), "Cannot list host groups")
+            for group in groups:gmatch("%S+") do
+                cprint("${color.cyan}==> ASan host group: %s", group)
+                os.execv(host_asan:targetfile(), {"--only", group})
+            end
+        else
+            os.execv(host_asan:targetfile(), {})
+        end
         cprint("${color.success}==> Passed host_tests (AddressSanitizer)")
         cprint("${color.success}All test suites passed in normal, YK_GC_STRESS=1 and AddressSanitizer modes!")
     end)

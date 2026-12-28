@@ -123,7 +123,9 @@ enum class LirOp : uint8_t {
     ObjGuard,
     // 构造边界：lhs 为正在构造的对象
     CtorEnter,
-    CtorLeave
+    CtorLeave,
+    CoroYield,
+    CoroWait
 };
 
 struct LirInst {
@@ -145,12 +147,39 @@ struct LirInst {
     std::vector<uint32_t> args;
 };
 
+// 只按实际指令访问区分整写与读改写。用于跨语句求值、寄存器改号和活跃分析
+enum class LocalAccess {
+    Write,
+    Read,
+    Update
+};
+
+// 先列纯定义，便于逆向数据流计算时先杀死旧值、再登记输入
+template <class Inst, class Visitor> void visitLirLocals(Inst& inst, Visitor&& visit) {
+    auto field = [&](auto& local, LocalAccess access) {
+        if (local != INVALID_LIR_ID)
+            visit(local, access);
+    };
+    bool partial = inst.op == LirOp::HeapOffIndex || (inst.op == LirOp::HeapOffField && inst.immSubKind != 1u) || (inst.op == LirOp::EnumSetTag && !inst.immBool);
+    field(inst.dst, partial ? LocalAccess::Update : LocalAccess::Write);
+    if (inst.op == LirOp::StrDecodeNext)
+        field(inst.targetId, LocalAccess::Write);
+    bool updateBase = inst.op == LirOp::FieldSet || inst.op == LirOp::ArraySet || inst.op == LirOp::EnumFieldSet;
+    field(inst.lhs, updateBase ? LocalAccess::Update : LocalAccess::Read);
+    field(inst.rhs, inst.op == LirOp::StrDecodeNext ? LocalAccess::Update : LocalAccess::Read);
+    for (size_t i = 0; i < inst.args.size(); ++i)
+        field(inst.args[i], i == 0 && inst.firstArgMutatingRef ? LocalAccess::Update : LocalAccess::Read);
+}
+
 struct LirTerm {
     enum class Kind : uint8_t {
         Jump,
         Branch,
         Return,
-        Unreachable
+        Unreachable,
+        // 块尾调用的同步返回与恢复共用 targetTrue，取消沿 targetFalse 退出
+        Suspend,
+        Cancel
     };
 
     Kind kind = Kind::Unreachable;
@@ -159,6 +188,7 @@ struct LirTerm {
     uint32_t targetFalse = INVALID_LIR_ID;
     uint32_t valueLocal = INVALID_LIR_ID;
     bool hasReturnValue = false;
+    uint32_t coroState = 0;
 };
 
 struct LirBlock {
@@ -166,6 +196,7 @@ struct LirBlock {
     std::string label;
     std::vector<LirInst> insts;
     LirTerm term;
+    std::vector<std::string> embeddedModules;
 };
 
 struct LirLocal {
@@ -174,6 +205,8 @@ struct LirLocal {
     std::string name;
     bool isParam = false;
     bool isMutatingThis = false;
+    bool mutableBinding = false;
+    uint32_t snapshotOf = INVALID_LIR_ID;
 };
 
 struct LirGlobal {
@@ -210,6 +243,21 @@ struct LirTypeMigrationMeta {
     uint64_t migOuterBodyHash = 0;
 };
 
+struct LirCoroSlot {
+    uint32_t local;
+    uint32_t offset;
+};
+
+// 状态号自 1 起，调用位置、结果局部与两条边只记录在所属基本块
+struct LirCoroState {
+    uint32_t block;
+    uint32_t payloadSize = 0;
+    uint32_t payloadAlign = 1;
+    uint32_t resultOffset = 0;
+    std::vector<LirCoroSlot> slots;
+    std::vector<std::string> dependencies;
+};
+
 struct LirFunction {
     uint32_t id = 0;
     std::string name;
@@ -219,6 +267,10 @@ struct LirFunction {
     bool firstParamIsMutatingRef = false;
     std::vector<LirLocal> locals;
     std::vector<LirBlock> blocks;
+    bool isSuspend = false;
+    bool isCoroEntry = false;
+    uint32_t coroArgsSize = 0;
+    std::vector<LirCoroState> coroStates;
     bool isInit = false;
     bool isPrelude = false;
     bool isNative = false;
@@ -236,7 +288,7 @@ struct LirFunction {
     std::string ownerNamespace;
     std::string exportSymbolKey;
     std::string closureTypeSig;
-    std::string importModule;
+    std::string declarationModule;
     uint64_t sigHash = 0;
     uint32_t importIndex = INVALID_LIR_ID;
     uint32_t declLine = 1;
@@ -279,6 +331,7 @@ struct LirSingleton {
 };
 
 struct LirModule {
+    bool usesSuspend = false;
     std::string moduleName;
     std::string sourceFile;
     TypeTable types;
@@ -300,6 +353,7 @@ struct LirModule {
     int32_t mainFuncIndex = -1;
 };
 
+void finalizeCoroutineStates(LirModule& mod);
 std::string dumpLir(const LirModule& mod);
 
 } // namespace yk

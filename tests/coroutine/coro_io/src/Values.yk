@@ -1,0 +1,30 @@
+namespace coro_io
+
+@Align(64)
+public struct Parcel(public val text: String, public val n: Int)
+
+public suspend fun loadParcel(input: Parcel): Parcel {
+    __yk_proto_yield()
+    return Parcel("loaded-" + input.n, input.n + 1)
+}
+
+public fun makeAction(seed: Int): suspend (Int) -> Int {
+    var n = seed
+    return { x ->
+        n += x
+        __yk_proto_yield()
+        n += 1
+        n
+    }
+}
+
+public suspend fun runAction(action: suspend (Int) -> Int, x: Int): Int = action(x)
+
+public typealias ActionValue = suspend (Int) -> Int
+public typealias ActionFactory = suspend () -> ActionValue?
+
+public class CallableSlot<T>(public val value: T)
+
+public fun storeFactory(value: ActionFactory): CallableSlot<ActionFactory> = CallableSlot<ActionFactory>(value)
+
+public suspend fun resolveAction(slot: CallableSlot<ActionFactory>): ActionValue? = slot.value()

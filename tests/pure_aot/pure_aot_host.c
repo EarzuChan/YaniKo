@@ -1,3 +1,4 @@
+#include "../coroutine/workflow.h"
 #include "yaniko/bind.h"
 #include "yaniko/runtime.h"
 
@@ -784,5 +785,5 @@ int main(void) {
 
     free(std_bytes);
     free(ykn_bytes);
-    return 0;
+    return run_coroutine_workflow(0, 0);
 }

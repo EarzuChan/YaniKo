@@ -21,6 +21,11 @@ struct Fingerprint {
         for (unsigned char c : s)
             hash = (hash ^ c) * 1099511628211ULL;
     }
+    std::unordered_map<std::string, std::string> parameterNames;
+    void typeName(const std::string& name) {
+        auto it = parameterNames.find(name);
+        text(it == parameterNames.end() ? name : it->second);
+    }
     void type(const AstTypeName& t) {
         if (auto it = types.find(&t); it != types.end()) {
             number(Resolution::Known);
@@ -30,9 +35,11 @@ struct Fingerprint {
         // 缺省标注、未实例化的待诊断引用和插件构造的符号类型没有具体 TypeId。
         // 与已绑定类型分域，后续得到绑定时不能和原有占位摘要等价。
         number(Resolution::PendingDiagnostic);
-        text(t.name);
+        typeName(t.name);
         number(t.isNullable);
         number(t.isFuncType);
+        if (t.isSuspend)
+            text("suspend");
         number(t.isReceiverFuncType);
         number(t.typeArgs.size());
         for (auto& arg : t.typeArgs)
@@ -180,12 +187,12 @@ struct Fingerprint {
     template <class T> void constraints(const T& d) {
         number(d.typeParams.size());
         for (auto& p : d.typeParams) {
-            text(p.name);
+            typeName(p.name);
             type(p.upperBound);
         }
         number(d.whereConstraints.size());
         for (auto& w : d.whereConstraints) {
-            text(w.paramName);
+            typeName(w.paramName);
             type(w.bound);
         }
     }
@@ -194,6 +201,8 @@ struct Fingerprint {
         text(d.name);
         constraints(d);
         number(d.isInline);
+        if (d.isSuspend)
+            text("suspend");
         number(d.isMutating);
         // 仅编码定义时区分表达式体与块体。调用目标的身份不依赖实现写法。
         if (includeDefinition)
@@ -271,8 +280,12 @@ struct Fingerprint {
 };
 } // namespace
 
-uint64_t TypeChecker::overloadFingerprint(const AstFuncDecl& decl) const {
-    Fingerprint fp(m_typeFacts);
+uint64_t TypeChecker::overloadFingerprint(const AstFuncDecl& decl, bool normalizeParams) const {
+    static const std::unordered_map<const AstTypeName*, std::string> unbound;
+    Fingerprint fp(normalizeParams ? unbound : m_typeFacts);
+    if (normalizeParams)
+        for (size_t i = 0; i < decl.typeParams.size(); ++i)
+            fp.parameterNames.emplace(decl.typeParams[i].name, "#tp:" + std::to_string(i));
     fp.text(decl.name);
     fp.constraints(decl);
     fp.type(decl.receiverType);

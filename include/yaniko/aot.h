@@ -607,6 +607,7 @@ void* memcpy(void* dst, const void* src, size_t n);
 void* memset(void* dst, int ch, size_t n);
 
 extern YkRuntimeApi ykc_rt;
+const char* ykc_intern_type_name(YkSpace* space, const char* name);
 
 #define fmod (ykc_rt.rt_fmod)
 #define fmodf (ykc_rt.rt_fmodf)

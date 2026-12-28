@@ -2,10 +2,16 @@
 #define YKRT_VM_YKB_INTERNAL_H
 
 #include "vm/ykb_format.h"
+#include "yaniko/detail/type_id.h"
 
 #ifdef __cplusplus
 extern "C" {
 #endif
+
+/* 正式 12.0 与实验字节码共用物理字段表。由类型身份识别见证，不再维护另一份索引或散列常数 */
+static inline int ykvm_is_type_witness(const YkTypeDesc* td) {
+    return td->kind == YK_TYPE_STRUCT && td->size == sizeof(YkTypeWitness) && td->type_id == yk_type_id_of(YK_TYPE_WITNESS_NAME, sizeof(YK_TYPE_WITNESS_NAME) - 1u);
+}
 
 typedef struct YkVmLineEntry {
     uint32_t pc;
@@ -34,6 +40,7 @@ typedef struct YkVmTypeEntry {
     uint64_t* interface_ids;
     YkVMethodEntry base_vtable[YK_BASE_VTABLE_COUNT];
     uint8_t has_base_vtable;
+    uint8_t has_gc_refs;
     uint32_t itable_count;
     YkITableEntry* itable;
     YkVMethodEntry** itable_methods;
@@ -75,6 +82,20 @@ typedef struct YkVmExternalImport {
     char* symbol_name;
 } YkVmExternalImport;
 
+typedef struct YkVmCoroState {
+    YkCoroFrameDesc desc;
+    uint32_t checkpoint_pc;
+    uint32_t resume_pc;
+    uint32_t cancel_pc;
+    uint32_t result_local;
+} YkVmCoroState;
+
+typedef struct YkVmCoroFunction {
+    YkCoroEntry entry;
+    uint32_t state_count;
+    YkVmCoroState* states;
+} YkVmCoroFunction;
+
 typedef struct YkVmFunction {
     char* name;
     char* closure_type_sig;
@@ -108,11 +129,17 @@ typedef struct YkVmFunction {
     uint32_t mig_owner_type_idx;
     uint64_t mig_self_body_hash;
     uint64_t mig_outer_body_hash;
+    YkVmCoroFunction* coro;
 } YkVmFunction;
+
+static inline int ykvm_is_call_checkpoint(const YkVmFunction* fn, uint32_t pc) {
+    return fn->coro && pc < fn->insn_count && yk_insn_op(fn->insns[pc]) == YK_OP_CORO_CHECK && yk_insn_subop(fn->insns[pc]) == YK_CHECK_CALL;
+}
 
 typedef struct YkVmCallSig {
     uint32_t ret_type_idx;
     uint16_t param_count;
+    uint8_t is_suspend;
     uint32_t* param_type_indices;
 } YkVmCallSig;
 

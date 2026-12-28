@@ -27,6 +27,8 @@ int discover(const YkPluginApi* api, YkPluginContext c, void* data) noexcept {
             }
             if (!test)
                 continue;
+            if (info.bits & YK_CORO_FUNCTION_SUSPEND)
+                return api->error(c, f, "a test function cannot suspend");
             if (!valid)
                 return api->error(c, f, "expected a top-level, non-generic test with no arguments returning Unit");
             auto symbol = "ykTestEntry" + std::to_string(registry.size());

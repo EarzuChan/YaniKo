@@ -87,6 +87,7 @@ struct LogicalFunction {
     bool privateDependency = false;
     std::vector<std::pair<uint64_t, uint32_t>> slots;
 };
+std::string logicalTypeSpelling(const AstTypeName& type);
 Resolution declaredResolution(const LogicalFunction& fn, const AstTypeName& type);
 struct LogicalEdit {
     enum class Kind {

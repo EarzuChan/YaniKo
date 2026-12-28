@@ -161,6 +161,7 @@ struct TypeInfo {
 
     // Function 类型元数据
     bool isReceiverFunc = false;
+    bool isSuspend = false;
     std::vector<TypeId> funcParamTypes;
     TypeId funcReturnType = INVALID_TYPE_ID;
 };
@@ -241,7 +242,7 @@ public:
     TypeId internRawArray(TypeId elemType);
     TypeId internRange(TypeId elemType);
     TypeId internNullable(TypeId elemType);
-    TypeId internFunction(const std::vector<TypeId>& paramTypes, TypeId returnType, bool isReceiverFunc = false);
+    TypeId internFunction(const std::vector<TypeId>& paramTypes, TypeId returnType, bool isReceiverFunc = false, bool isSuspend = false);
     TypeId reserveStruct(const std::string& name, bool isData, uint32_t explicitAlign, const std::string& mangleName = "");
     void finalizeStructLayout(TypeId structId, std::vector<StructFieldInfo> fields);
     TypeId reserveEnum(const std::string& displayName, const std::string& mangleName, bool isPayload, bool isLocal);
@@ -287,6 +288,11 @@ public:
     bool isNullableValue(TypeId id) const;
     TypeId unwrapNullable(TypeId id) const;
     bool hasReferences(TypeId id) const;
+    enum class TypeTraversal {
+        Signature,
+        Value
+    };
+    bool containsSuspendValue(TypeId root, TypeTraversal traversal = TypeTraversal::Value) const;
     bool hasConditionalReferences(TypeId id) const;
     bool isSubtype(TypeId sub, TypeId sup) const;
     uint32_t intBitWidth(TypeId id) const;

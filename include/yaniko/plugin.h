@@ -35,6 +35,9 @@ typedef enum YkResolution {
     YK_TYPE_DEPENDENT,
     YK_TYPE_PENDING_DIAGNOSTIC
 } YkResolution;
+// 协程实验声明只在 YK_NODE_FUNCTION 的 bits 中投影挂起修饰，普通函数该位为零
+#define YK_CORO_FUNCTION_SUSPEND 1u
+
 // 目标绑定和结果类型独立：确定的声明仍可返回依赖类型。
 typedef enum YkBinding {
     YK_BINDING_NONE,

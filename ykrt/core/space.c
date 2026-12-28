@@ -1,3 +1,4 @@
+#include "core/coro.h"
 #include "core/host_call.h"
 #include "core/host_types.h"
 #include "core/hot_swap_txn.h"
@@ -5,6 +6,7 @@
 #include "core/module_instance.h"
 #include "core/space_internal.h"
 #include "core/yklib_format.h"
+#include "yaniko/detail/type_id.h"
 
 #include <limits.h>
 #include <stdarg.h>
@@ -18,6 +20,10 @@
 
 static YkVmHooks g_vm_hooks = {0};
 static int g_vm_registered = 0;
+
+const YkVmHooks* ykrt_vm_hooks(void) {
+    return &g_vm_hooks;
+}
 
 void ykrt_register_vm(const YkVmHooks* hooks) {
     if (hooks != NULL) {
@@ -185,6 +191,132 @@ static void free_val_provider_contents(YkNativeValProvider* vp) {
     memset(vp, 0, sizeof(*vp));
 }
 
+/* 一个原子字同时保存线程号及其持有理由，首次执行、显式固定与任务登记不会相互抢绑 */
+#define YKRT_THREAD_ENTERED (1LL << 32)
+#define YKRT_THREAD_PINNED (1LL << 33)
+#define YKRT_THREAD_TASKS (1LL << 34)
+#define YKRT_THREAD_DESTROY (1LL << 35)
+
+static LONG64 thread_state(const YkSpace* space) {
+    return InterlockedCompareExchange64((volatile LONG64*)&space->thread_state, 0, 0);
+}
+
+static int change_binding(YkSpace* space, LONG64 flag, int enable) {
+    const DWORD tid = GetCurrentThreadId();
+    LONG64 state = thread_state(space);
+    for (;;) {
+        if (state && (DWORD)state != tid)
+            return 0;
+        LONG64 next = enable ? (state | flag | (LONG64)tid) : (state & ~flag);
+        if ((next >> 32) == 0)
+            next = 0;
+        if (next == state)
+            return 1;
+        LONG64 observed = InterlockedCompareExchange64(&space->thread_state, next, state);
+        if (observed == state)
+            return 1;
+        state = observed;
+    }
+}
+
+uint32_t ykrt_space_bound_thread(const YkSpace* space) {
+    return space ? (uint32_t)thread_state(space) : 0u;
+}
+
+int ykrt_space_thread_owns(const YkSpace* space) {
+    const uint32_t bound = ykrt_space_bound_thread(space);
+    return space && (!bound || bound == GetCurrentThreadId());
+}
+
+YkStatus ykrt_space_check_thread_affinity(YkSpace* space) {
+    if (!space)
+        return YK_ERR_INVALID_ARG;
+    LONG64 state = thread_state(space);
+    if (state && (DWORD)state != GetCurrentThreadId()) {
+        if (state & (YKRT_THREAD_PINNED | YKRT_THREAD_TASKS | YKRT_THREAD_DESTROY))
+            return YK_ERR_DENIED;
+        yk_panic(NULL, "space cannot be entered concurrently by multiple threads");
+    }
+    return YK_OK;
+}
+
+YkStatus ykrt_space_check_thread_access(YkSpace* space) {
+    YkStatus st = ykrt_space_check_thread_affinity(space);
+    if (st != YK_OK)
+        return st;
+    if (space->in_finalizer || space->in_host_cleanup) {
+        ykrt_space_set_error(space, "space re-entry is forbidden inside a finalizer or host cleanup callback");
+        return YK_ERR_DENIED;
+    }
+    return YK_OK;
+}
+
+YkStatus ykrt_space_check_release_access(YkSpace* space) {
+    YkStatus st = ykrt_space_check_thread_affinity(space);
+    if (st != YK_OK)
+        return st;
+    if (space->in_finalizer) {
+        ykrt_space_set_error(space, "space re-entry is forbidden inside a finalizer");
+        return YK_ERR_DENIED;
+    }
+    return YK_OK;
+}
+
+static YkStatus set_explicit_pin(YkSpace* space, int enable) {
+    if (!space)
+        return YK_ERR_INVALID_ARG;
+    if (!ykrt_space_thread_owns(space) || space->in_finalizer || space->in_host_cleanup)
+        return YK_ERR_DENIED;
+    return change_binding(space, YKRT_THREAD_PINNED, enable) ? YK_OK : YK_ERR_DENIED;
+}
+
+YkStatus yk_space_pin_current_thread(YkSpace* space) {
+    return set_explicit_pin(space, 1);
+}
+
+YkStatus yk_space_unpin_thread(YkSpace* space) {
+    return set_explicit_pin(space, 0);
+}
+
+uint32_t yk_space_get_pinned_thread_id(const YkSpace* space) {
+    LONG64 state = space ? thread_state(space) : 0;
+    return (state & YKRT_THREAD_PINNED) ? (uint32_t)state : 0u;
+}
+
+int ykrt_space_bind_tasks(YkSpace* space, int enable) {
+    return change_binding(space, YKRT_THREAD_TASKS, enable);
+}
+
+void ykrt_space_enter(YkSpace* space) {
+    if (space == NULL)
+        yk_panic(NULL, "cannot enter NULL space");
+    if (!change_binding(space, YKRT_THREAD_ENTERED, 1)) {
+        if (thread_state(space) & (YKRT_THREAD_PINNED | YKRT_THREAD_TASKS))
+            yk_panic(NULL, "space cannot be entered from a non-pinned thread");
+        yk_panic(NULL, "space cannot be entered concurrently by multiple threads");
+    }
+    if (space->in_finalizer || space->in_host_cleanup)
+        yk_panic(space, "space re-entry is forbidden inside a finalizer");
+    if (space->enter_depth == 0u) {
+        ULONG_PTR low_limit = 0;
+        ULONG_PTR high_limit = 0;
+        GetCurrentThreadStackLimits(&low_limit, &high_limit);
+        space->stack_low_limit = (uintptr_t)low_limit;
+        space->stack_high_limit = (uintptr_t)high_limit;
+    }
+    ++space->enter_depth;
+}
+
+void ykrt_space_leave(YkSpace* space) {
+    if (space == NULL || space->enter_depth == 0)
+        return;
+    if (--space->enter_depth == 0) {
+        space->stack_low_limit = 0u;
+        space->stack_high_limit = 0u;
+        change_binding(space, YKRT_THREAD_ENTERED, 0);
+    }
+}
+
 YkStatus yk_space_destroy(YkSpace* space) {
     if (space == NULL) {
         return YK_ERR_INVALID_ARG;
@@ -193,6 +325,13 @@ YkStatus yk_space_destroy(YkSpace* space) {
     if (space->enter_depth != 0u || space->unwind_top != NULL) {
         ykrt_space_set_error(space, "cannot destroy a space while it is executing");
         return YK_ERR_DENIED;
+    }
+    if (!change_binding(space, YKRT_THREAD_DESTROY, 1))
+        return YK_ERR_DENIED;
+    YkStatus close_status = ykrt_coro_close_space(space);
+    if (close_status != YK_OK) {
+        change_binding(space, YKRT_THREAD_DESTROY, 0);
+        return close_status;
     }
     /* 先销毁 GC 堆（此时全部活跃与退役 VM/AOT 类型描述符仍然有效），再释放 VM 模块，最后释放 AOT 活跃槽、退役槽并归还 .ykn 映像引用 */
     ykrt_gc_destroy_space(space);
@@ -267,147 +406,9 @@ YkStatus yk_space_destroy(YkSpace* space) {
     ykrt_host_destroy_space_bindings(space);
     ykrt_gc_destroy_roots(space);
     free(space->host_contexts);
+    ykrt_free_type_names(space);
     free(space);
     return YK_OK;
-}
-
-YkStatus ykrt_space_check_thread_access(YkSpace* space) {
-    if (space == NULL) {
-        return YK_ERR_INVALID_ARG;
-    }
-    long tid = (long)GetCurrentThreadId();
-    long pinned = InterlockedCompareExchange(&space->pinned_thread_id, 0L, 0L);
-    long owner = InterlockedCompareExchange(&space->owner_thread_id, 0L, 0L);
-    if (pinned != 0L && pinned != tid) {
-        return YK_ERR_DENIED;
-    }
-    if (owner != 0L && owner != tid) {
-        yk_panic(NULL, "space cannot be entered concurrently by multiple threads");
-    }
-    if (space->in_finalizer || space->in_host_cleanup) {
-        ykrt_space_set_error(space, "space re-entry is forbidden inside a finalizer or host cleanup callback");
-        return YK_ERR_DENIED;
-    }
-    return YK_OK;
-}
-
-YkStatus ykrt_space_check_release_access(YkSpace* space) {
-    YkStatus st = ykrt_space_check_thread_affinity(space);
-    if (st != YK_OK) {
-        return st;
-    }
-    if (space->in_finalizer) {
-        ykrt_space_set_error(space, "space re-entry is forbidden inside a finalizer");
-        return YK_ERR_DENIED;
-    }
-    return YK_OK;
-}
-
-YkStatus ykrt_space_check_thread_affinity(YkSpace* space) {
-    if (space == NULL) {
-        return YK_ERR_INVALID_ARG;
-    }
-    long tid = (long)GetCurrentThreadId();
-    long pinned = InterlockedCompareExchange(&space->pinned_thread_id, 0L, 0L);
-    if (pinned != 0L && pinned != tid) {
-        return YK_ERR_DENIED;
-    }
-    long owner = InterlockedCompareExchange(&space->owner_thread_id, 0L, 0L);
-    if (owner != 0L && owner != tid) {
-        yk_panic(NULL, "space cannot be entered concurrently by multiple threads");
-    }
-    return YK_OK;
-}
-
-int ykrt_space_thread_owns(const YkSpace* space) {
-    if (space == NULL) {
-        return 0;
-    }
-    long tid = (long)GetCurrentThreadId();
-    long pinned = InterlockedCompareExchange((volatile long*)&space->pinned_thread_id, 0L, 0L);
-    long owner = InterlockedCompareExchange((volatile long*)&space->owner_thread_id, 0L, 0L);
-    return (pinned == 0L || pinned == tid) && (owner == 0L || owner == tid);
-}
-
-YkStatus yk_space_pin_current_thread(YkSpace* space) {
-    if (space == NULL) {
-        return YK_ERR_INVALID_ARG;
-    }
-    long tid = (long)GetCurrentThreadId();
-    long owner = InterlockedCompareExchange(&space->owner_thread_id, 0L, 0L);
-    if (owner != 0L && owner != tid) {
-        return YK_ERR_DENIED;
-    }
-    long prev_pin = InterlockedCompareExchange(&space->pinned_thread_id, tid, 0L);
-    if (prev_pin != 0L && prev_pin != tid) {
-        return YK_ERR_DENIED;
-    }
-    return YK_OK;
-}
-
-YkStatus yk_space_unpin_thread(YkSpace* space) {
-    if (space == NULL) {
-        return YK_ERR_INVALID_ARG;
-    }
-    long tid = (long)GetCurrentThreadId();
-    long owner = InterlockedCompareExchange(&space->owner_thread_id, 0L, 0L);
-    if (owner != 0L && owner != tid) {
-        return YK_ERR_DENIED;
-    }
-    long prev_pin = InterlockedCompareExchange(&space->pinned_thread_id, 0L, 0L);
-    if (prev_pin == 0L) {
-        return YK_OK;
-    }
-    if (prev_pin != tid) {
-        return YK_ERR_DENIED;
-    }
-    InterlockedCompareExchange(&space->pinned_thread_id, 0L, tid);
-    return YK_OK;
-}
-
-uint32_t yk_space_get_pinned_thread_id(const YkSpace* space) {
-    if (space == NULL) {
-        return 0u;
-    }
-    return (uint32_t)InterlockedCompareExchange((volatile long*)&space->pinned_thread_id, 0L, 0L);
-}
-
-void ykrt_space_enter(YkSpace* space) {
-    if (space == NULL) {
-        yk_panic(NULL, "cannot enter NULL space");
-    }
-    long tid = (long)GetCurrentThreadId();
-    long pinned = InterlockedCompareExchange(&space->pinned_thread_id, 0L, 0L);
-    if (pinned != 0L && pinned != tid) {
-        yk_panic(NULL, "space cannot be entered from a non-pinned thread");
-    }
-    long prev = InterlockedCompareExchange(&space->owner_thread_id, tid, 0L);
-    if (prev != 0L && prev != tid) {
-        yk_panic(NULL, "space cannot be entered concurrently by multiple threads");
-    }
-    if (space->in_finalizer || space->in_host_cleanup) {
-        yk_panic(space, "space re-entry is forbidden inside a finalizer");
-    }
-    if (space->enter_depth == 0u) {
-        ULONG_PTR low_limit = 0;
-        ULONG_PTR high_limit = 0;
-        GetCurrentThreadStackLimits(&low_limit, &high_limit);
-        space->stack_low_limit = (uintptr_t)low_limit;
-        space->stack_high_limit = (uintptr_t)high_limit;
-    }
-    ++space->enter_depth;
-}
-
-void ykrt_space_leave(YkSpace* space) {
-    if (space == NULL || space->enter_depth == 0) {
-        return;
-    }
-    --space->enter_depth;
-    if (space->enter_depth == 0) {
-        space->stack_low_limit = 0u;
-        space->stack_high_limit = 0u;
-        InterlockedExchange(&space->owner_thread_id, 0L);
-    }
 }
 
 YkStatus yk_space_set_external_enabled(YkSpace* space, int enabled) {
@@ -1004,19 +1005,10 @@ static const YkNativeValProvider* find_val_provider(const YkSpace* space, const 
     return NULL;
 }
 
-static uint64_t fnv1a64_bytes(const char* data, size_t len, uint64_t seed) {
-    uint64_t h = seed;
-    for (size_t i = 0u; i < len; ++i) {
-        h ^= (uint64_t)(unsigned char)data[i];
-        h *= 1099511628211ULL;
-    }
-    return h;
-}
-
 uint64_t ykrt_compute_array_class_type_id(const char* elem_sig, size_t elem_len) {
-    const char* prefix = "class:std.Array$";
-    uint64_t h = fnv1a64_bytes(prefix, 16u, 14695981039346656037ULL);
-    h = fnv1a64_bytes(elem_sig, elem_len, h);
+    static const char prefix[] = "class:std.Array$";
+    uint64_t h = yk_type_id_of(prefix, sizeof(prefix) - 1u);
+    h = yk_type_id_append(h, elem_sig, elem_len);
     return (h == 0ULL) ? 1ULL : h;
 }
 
@@ -2438,6 +2430,39 @@ YkStatus yk_space_register_std_natives(YkSpace* space) {
     return ykrt_space_register_internal_native(space, "yk.ffi.cb_close", std_native_ffi_cb_close);
 }
 
+/* 同一保护入口中可以有多层跨后端调用，每层还可能同时持有实参和返回缓冲区
+ * 链接只放在堆块内，longjmp 后不再访问已经失效的 C 局部变量 */
+struct YkCallBuffer {
+    YkCallBuffer** link;
+    YkCallBuffer* next;
+};
+
+_Static_assert(sizeof(YkCallBuffer) % 16 == 0, "call buffers must preserve Win64 malloc alignment");
+
+void* ykrt_call_buffer_alloc(YkSpace* space, size_t bytes) {
+    if (bytes > SIZE_MAX - sizeof(YkCallBuffer))
+        return NULL;
+    YkCallBuffer* buf = (YkCallBuffer*)malloc(sizeof(*buf) + bytes);
+    if (!buf)
+        return NULL;
+    buf->link = &space->call_buffers;
+    buf->next = space->call_buffers;
+    if (buf->next)
+        buf->next->link = &buf->next;
+    space->call_buffers = buf;
+    return buf + 1;
+}
+
+void ykrt_call_buffer_free(void* buffer) {
+    if (!buffer)
+        return;
+    YkCallBuffer* buf = (YkCallBuffer*)buffer - 1;
+    *buf->link = buf->next;
+    if (buf->next)
+        buf->next->link = buf->link;
+    free(buf);
+}
+
 static void unwind_init_entry(YkSpace* space, YkUnwindEntry* entry) {
     memset(entry, 0, sizeof(*entry));
     entry->prev = space->unwind_top;
@@ -2448,13 +2473,13 @@ static void unwind_init_entry(YkSpace* space, YkUnwindEntry* entry) {
     entry->singleton_init_watermark = space->singleton_init_len;
     entry->ctor_watermark = space->ctor_len;
     entry->vm_frame_watermark = get_vm_watermark(space);
+    entry->buffer_watermark = space->call_buffers;
 }
 
 static void unwind_restore_entry(YkSpace* space, YkUnwindEntry* entry) {
-    if (entry->temp_alloc != NULL) {
-        free(entry->temp_alloc);
-        entry->temp_alloc = NULL;
-    }
+    while (space->call_buffers != entry->buffer_watermark)
+        ykrt_call_buffer_free(space->call_buffers + 1);
+    free(entry->entry_allocation);
     while (space->singleton_init_len > entry->singleton_init_watermark) {
         YkSingletonSlot* s = space->singleton_init_stack[--space->singleton_init_len];
         s->instance = NULL;
@@ -2694,11 +2719,12 @@ YkStatus ykrt_space_materialize_native_val(YkSpace* space, const char* module_na
         size_t need_packed = packed_size > sizeof(stack_packed) ? align_up_abi(packed_size, 16u) : 0u;
         size_t need_meta = (mc->param_count > 16u) ? ((size_t)mc->param_count * (sizeof(YkSigAbiLayout) + sizeof(void*))) : 0u;
         total_heap = need_packed + need_meta;
-        void* unified = calloc(1u, total_heap);
+        void* unified = ykrt_call_buffer_alloc(space, total_heap);
         if (unified == NULL) {
             free(heap_combo);
             return YK_ERR_OOM;
         }
+        memset(unified, 0, total_heap);
         if (need_packed > 0u) {
             packed = (uint8_t*)unified;
         }
@@ -2708,11 +2734,7 @@ YkStatus ykrt_space_materialize_native_val(YkSpace* space, const char* module_na
             layouts = (YkSigAbiLayout*)((uint8_t*)unified + need_packed);
             roots = (void**)((uint8_t*)layouts + ((size_t)mc->param_count * sizeof(YkSigAbiLayout)));
         }
-        if (space->unwind_top != NULL) {
-            space->unwind_top->temp_alloc = unified;
-        } else {
-            heap_combo = unified;
-        }
+        heap_combo = unified;
     }
     if (packed == stack_packed && packed_size > 0u) {
         memset(stack_packed, 0, packed_size);
@@ -2755,14 +2777,7 @@ YkStatus ykrt_space_materialize_native_val(YkSpace* space, const char* module_na
     }
 
     yk_frame_pop(space, &stage2_frame);
-    if (total_heap > 0u) {
-        if (space->unwind_top != NULL) {
-            free(space->unwind_top->temp_alloc);
-            space->unwind_top->temp_alloc = NULL;
-        } else {
-            free(heap_combo);
-        }
-    }
+    ykrt_call_buffer_free(heap_combo);
     return call_st;
 }
 
@@ -3454,7 +3469,7 @@ static YkStatus validate_host_receiver(YkSpace* space, const YkTypeContractDesc*
 YkStatus ykrt_run_protected_export_call(YkSpace* space, int is_aot, const YkModuleDesc* aot_desc, const char* vm_mod_name, const char* symbol_key, void* args, void* ret, void* heap_args_to_free) {
     YkUnwindEntry entry;
     unwind_init_entry(space, &entry);
-    entry.temp_alloc = heap_args_to_free;
+    entry.entry_allocation = heap_args_to_free;
     space->unwind_top = &entry;
     ykrt_space_enter(space);
 
@@ -3464,13 +3479,10 @@ YkStatus ykrt_run_protected_export_call(YkSpace* space, int is_aot, const YkModu
     }
 
     YkStatus st = invoke_loaded_export_in_entered_space(space, is_aot, aot_desc, vm_mod_name, symbol_key, args, ret);
+    free(entry.entry_allocation);
 
     ykrt_space_leave(space);
     space->unwind_top = entry.prev;
-    if (entry.temp_alloc != NULL) {
-        free(entry.temp_alloc);
-        entry.temp_alloc = NULL;
-    }
     return st;
 }
 
@@ -5606,7 +5618,7 @@ YkStatus yk_space_copy_value(YkSpace* src_space, YkSpace* dst_space, const char*
 
     YkUnwindEntry entry;
     unwind_init_entry(dst_space, &entry);
-    entry.temp_alloc = heap_combo;
+    entry.entry_allocation = heap_combo;
     dst_space->unwind_top = &entry;
     ykrt_space_enter(dst_space);
 
@@ -6095,7 +6107,7 @@ void ykrt_space_rebind_aot_vm_imports(YkSpace* space) {
     }
 }
 
-YkStatus ykrt_space_run_protected_hot_swap_init(YkSpace* space, YkStatus (*init_cb)(YkSpace* space, void* ctx), void* ctx) {
+YkStatus ykrt_space_run_protected(YkSpace* space, YkStatus (*init_cb)(YkSpace* space, void* ctx), void* ctx) {
     if (space == NULL || init_cb == NULL) {
         return YK_ERR_INVALID_ARG;
     }
@@ -6113,10 +6125,6 @@ YkStatus ykrt_space_run_protected_hot_swap_init(YkSpace* space, YkStatus (*init_
 
     ykrt_space_leave(space);
     space->unwind_top = entry.prev;
-    if (entry.temp_alloc != NULL) {
-        free(entry.temp_alloc);
-        entry.temp_alloc = NULL;
-    }
     return st;
 }
 

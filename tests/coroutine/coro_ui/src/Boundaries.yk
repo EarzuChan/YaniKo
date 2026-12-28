@@ -1,0 +1,102 @@
+namespace coro_ui
+
+class Tracked(val n: Int) : AutoCloseable {
+    public override fun close() {
+        log(n)
+    }
+}
+
+fun selected(): Int {
+    log(1)
+    return 0
+}
+
+public suspend fun earlyReturn(): Int {
+    clear()
+    val boxes = arrayOf(Counter(1))
+    defer { log(boxes[0].n) }
+    boxes[selected()].around {
+        Tracked(7).use { resource ->
+            defer { log(6) }
+            val n = stage(2)
+            if (n == 2) return resource.n + n
+            log(8)
+        }
+        log(9)
+    }
+    return 0
+}
+
+interface GenericOp<T> {
+    suspend fun compute(x: T): T
+}
+
+interface ExtendedOp<T> : GenericOp<T> {
+    fun count(): Int
+}
+
+class StringOp : ExtendedOp<String> {
+    public override suspend fun compute(x: String): String {
+        __yk_proto_yield()
+        return x + "!"
+    }
+    public override fun count(): Int = 7
+}
+
+suspend fun <T> viaInterface(op: ExtendedOp<T>, x: T): T = op.compute(x)
+
+public suspend fun indirectChain(): Int {
+    val op: ExtendedOp<String> = StringOp()
+    suspend fun local(s: String): String = viaInterface(op, s)
+    val ref: suspend (String) -> String = ::local
+    val optional: (suspend (String) -> String)? = ref
+    val text = optional?.invoke("yes") ?: ""
+    return op.count() + text.length
+}
+
+inline mutating suspend fun Counter.pauseAdjust(): Int {
+    n += 1
+    defer { n += 2 }
+    __yk_proto_yield()
+    n += 3
+    return n
+}
+
+public suspend fun adjust(): Int {
+    clear()
+    val boxes = arrayOf(Counter(1))
+    defer { log(boxes[0].n) }
+    val beforeCleanup = boxes[selected()].pauseAdjust()
+    log(beforeCleanup)
+    return boxes[0].n
+}
+
+fun digits(a: Int, b: Int): Int = a * 10 + b
+
+public fun orderedSync(): Int {
+    var x = 1
+    return digits(x, if (x == 1) {
+        x = 3
+        1
+    } else 0)
+}
+
+fun lengths(a: String, b: String): Int = digits(a.length, b.length)
+
+public suspend fun ordered(): Int {
+    clear()
+    var x = 1
+    defer { log(x) }
+    val n = digits(x, if (x == 1) {
+        x = 3
+        __yk_proto_yield()
+        1
+    } else 0)
+    var text = "old-" + n
+    val lens = lengths(text, if (x == 3) {
+        text = "a"
+        __yk_proto_yield()
+        text
+    } else "")
+    return n * 100 + lens
+}

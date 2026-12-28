@@ -1,0 +1,18 @@
+namespace coro_ui
+
+public suspend fun waitOnly(ticket: ULong): Long = __yk_proto_wait_token(ticket)
+
+public suspend fun twoWaits(first: ULong, second: ULong): Long {
+    val a = waitOnly(first)
+    val b = waitOnly(second)
+    return a * 10L + b
+}
+
+@Align(4096)
+struct Page(val text: String)
+
+public suspend fun wideParent(ticket: ULong): Int {
+    val p = Page("held")
+    val n = waitOnly(ticket)
+    return p.text.length + n.toInt()
+}

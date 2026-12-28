@@ -33,9 +33,9 @@ struct Verifier {
     std::vector<uint32_t> localFunctions;
     std::vector<TypeId> localTypes;
     bool exposed = false;
+    int deferDepth = 0;
     void dispatch(uint64_t hash, uint32_t slot, SourceLoc loc) {
-        auto it = mod.interfaceSlotCounts.find(hash);
-        if (!hash || it == mod.interfaceSlotCounts.end() || slot >= it->second)
+        if (!hash || !mod.dispatchSlot(hash, slot))
             error(loc, "invalid virtual dispatch");
     }
     void error(SourceLoc loc, const std::string& msg) {
@@ -65,6 +65,9 @@ struct Verifier {
     void check(const HirFunction& f, bool snapshot = false) {
         auto outer = fn;
         fn = &f;
+        const size_t localBase = localFunctions.size();
+        if (auto it = mod.localTypeFunctions.find(f.ownerStructType); it != mod.localTypeFunctions.end())
+            localFunctions.insert(localFunctions.end(), it->second.begin(), it->second.end());
         if (f.templateId != INVALID_LIR_ID && (f.templateId >= mod.templates.size() || mod.templates[f.templateId].revision != f.instanceRevision))
             error(f.loc, "stale generic instance");
         if (!types.isValid(f.returnType))
@@ -79,6 +82,8 @@ struct Verifier {
         loops.clear();
         auto outerTypes = std::move(localTypes);
         localTypes.assign(f.localCount, INVALID_TYPE_ID);
+        int savedDeferDepth = deferDepth;
+        deferDepth = 0;
         const auto& body = snapshot ? f.unexpandedBody : f.body;
         if (body)
             checkBodyResult(f, *body);
@@ -86,8 +91,10 @@ struct Verifier {
             check(*body);
         else
             children(f);
+        deferDepth = savedDeferDepth;
         localTypes = std::move(outerTypes);
         loops = std::move(saved);
+        localFunctions.resize(localBase);
         fn = outer;
     }
     void check(const HirLValue& lv) {
@@ -114,6 +121,8 @@ struct Verifier {
             loops.push_back(s.loopId);
         if ((loop && !s.body) || (s.kind == S::LocalFunc && !s.localFunc) || (s.kind == S::Assign && !s.value))
             error(s.loc, "missing statement operand");
+        if (s.localFunc && (s.localFunc->id >= mod.localContracts.size() || mod.localContracts[s.localFunc->id].isSuspend != s.localFunc->isSuspend))
+            error(s.loc, "inconsistent local function calling contract");
         if (loop && s.kind != S::For && (!s.cond || s.cond->type != types.booleanType()))
             error(s.loc, "invalid loop condition");
         if (s.kind == S::For && !s.iterable)
@@ -129,7 +138,11 @@ struct Verifier {
         for (auto& binding : s.destructureItems)
             if (!binding.isWildcard)
                 declareLocal(binding.varId, binding.varType);
+        if (s.kind == S::Defer)
+            ++deferDepth;
         children(s);
+        if (s.kind == S::Defer)
+            --deferDepth;
         if (loop)
             loops.pop_back();
     }
@@ -201,14 +214,27 @@ struct Verifier {
             error(e.loc, "invalid expression type");
             return;
         }
+        if (mod.suspends(e, types)) {
+            if (deferDepth > 0)
+                error(e.loc, "suspend call is not allowed inside 'defer'");
+            if (expanded && (!fn || !fn->isSuspend))
+                error(e.loc, "suspend call is not allowed inside non-suspend function");
+        }
         const auto saved = localFunctions.size();
         if (e.propagateInlineTargetId != INVALID_LIR_ID && std::find(blocks.begin(), blocks.end(), e.propagateInlineTargetId) == blocks.end())
             error(e.loc, "unknown propagation target");
         switch (e.kind) {
         case E::Block:
         case E::InlineBlock:
-            if (e.kind == E::InlineBlock)
+            if (e.kind == E::InlineBlock) {
                 blocks.push_back(e.symbolId);
+                if (e.isMutatingCall) {
+                    if (e.inlineReceiverLocal == INVALID_LIR_ID || (fn && e.inlineReceiverLocal >= localTypes.size()))
+                        error(e.loc, "missing inline receiver binding");
+                } else if (e.inlineReceiverLocal != INVALID_LIR_ID) {
+                    error(e.loc, "unexpected inline receiver binding");
+                }
+            }
             for (auto& stmt : e.stmts) {
                 if (!stmt)
                     error(e.loc, "missing statement");
@@ -252,6 +278,8 @@ struct Verifier {
             dispatch(e.vcallIfaceHash, e.vcallSlotIdx, e.loc);
             break;
         case E::ClosureCreate:
+            if (e.closureFunc && types.get(e.type).kind == TypeKind::Function && types.get(e.type).isSuspend != e.closureFunc->isSuspend)
+                error(e.loc, "inconsistent closure calling contract");
             if (!e.closureFunc || (e.closureEnvType == INVALID_TYPE_ID ? !e.closureCaptureExprs.empty() : !types.isValid(e.closureEnvType) || types.get(e.closureEnvType).fields.size() != e.closureCaptureExprs.size()))
                 error(e.loc, "invalid closure captures");
             else if (types.isValid(e.closureEnvType)) {
@@ -343,10 +371,20 @@ bool verifyHir(const HirModule& mod, DiagnosticEngine& diag, HirChanges changes,
         }
         return !diag.hasErrors();
     }
+    // 只核验前端所选格式，变换不得向普通模块悄悄加入实验契约
+    if (!mod.usesSuspend) {
+        auto hasSuspend = [](const auto& slots) { return std::ranges::any_of(slots, &HirCallContract::isSuspend); };
+        if (hasSuspend(mod.localContracts) || std::ranges::any_of(mod.interfaceSlots, [&](const auto& entry) { return hasSuspend(entry.second); }))
+            v.error({}, "suspend call contract in ordinary module");
+    }
     for (auto& f : mod.functions) {
+        if (!mod.usesSuspend && f.isSuspend)
+            v.error(f.loc, "suspend declaration in ordinary module");
         if (f.id != &f - mod.functions.data())
             v.error(f.loc, "function id mismatch");
 
+        if (!f.isBuiltin && !f.hasStandaloneEntry() && (!f.isInline || f.isExported || f.isImported || f.isClosureEntry))
+            v.error(f.loc, "a template requiring inline expansion cannot be called independently");
         if (f.isImported && (f.importModule.empty() || f.importModule == mod.moduleName))
             v.error(f.loc, "invalid import owner");
         if (f.body)
@@ -372,13 +410,23 @@ bool verifyHir(const HirModule& mod, DiagnosticEngine& diag, HirChanges changes,
                 v.error({}, "invalid local type capture");
     }
     for (auto& t : mod.types.allTypes()) {
+        if (!mod.usesSuspend && t.isSuspend)
+            v.error({}, "suspend function type in ordinary module");
         for (auto id : t.genericDisplayArgs)
             if (!mod.types.isValid(id))
                 v.error({}, "invalid generic argument");
-        for (auto& table : t.itable)
-            for (auto id : table.methodFuncIds)
-                if (id != INVALID_LIR_ID && id >= mod.functions.size())
+        for (auto& table : t.itable) {
+            for (uint32_t slot = 0; slot < table.methodFuncIds.size(); ++slot) {
+                auto id = table.methodFuncIds[slot];
+                if (id == INVALID_LIR_ID)
+                    continue;
+                const auto* contract = mod.dispatchSlot(table.ifaceTypeHash, slot);
+                if (!contract || id >= mod.functions.size() || !mod.functions[id].hasStandaloneEntry())
                     v.error({}, "invalid dispatch target");
+                else if (contract->isSuspend != mod.functions[id].isSuspend)
+                    v.error(mod.functions[id].loc, "inconsistent interface calling contract");
+            }
+        }
     }
     return !diag.hasErrors();
 }

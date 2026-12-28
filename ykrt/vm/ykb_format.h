@@ -2,6 +2,7 @@
 #define YKRT_VM_YKB_FORMAT_H
 
 #include "yaniko/aot.h"
+#include "yaniko/detail/coroutine.h"
 
 #include <stdint.h>
 
@@ -201,8 +202,24 @@ typedef enum YkOpcode {
     YK_OP_OBJ_GUARD,
     /* a = 正在构造的对象寄存器 */
     YK_OP_CTOR_ENTER,
-    YK_OP_CTOR_LEAVE
+    YK_OP_CTOR_LEAVE,
+
+    /* 仅实验版本可解码，imm32 为非零状态号，等待时 a 为凭据寄存器 */
+    YK_OP_CORO_CHECK = 0xE0,
+    YK_OP_CORO_CANCEL
 } YkOpcode;
+
+typedef enum YkCoroCheckKind {
+    YK_CHECK_CALL,
+    YK_CHECK_YIELD,
+    YK_CHECK_WAIT
+} YkCoroCheckKind;
+
+typedef enum YkCoroFunctionKind {
+    YK_CORO_FN_ORDINARY,
+    YK_CORO_FN_SUSPEND,
+    YK_CORO_FN_ENTRY
+} YkCoroFunctionKind;
 
 static inline uint64_t yk_encode_insn_abc(uint8_t op, uint8_t subop, uint16_t a, uint16_t b, uint16_t c) {
     return (uint64_t)op | ((uint64_t)subop << 8u) | ((uint64_t)a << 16u) | ((uint64_t)b << 32u) | ((uint64_t)c << 48u);

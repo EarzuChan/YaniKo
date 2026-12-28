@@ -2746,7 +2746,7 @@ void TypeChecker::unifyTypeName(const AstTypeName& pattern, TypeId concrete, con
     if (pattern.isFuncType) {
         TypeId base = m_types.unwrapNullable(concrete);
         const TypeInfo& ci = m_types.get(base);
-        if (ci.kind != TypeKind::Function) {
+        if (ci.kind != TypeKind::Function || ci.isSuspend != pattern.isSuspend) {
             return;
         }
         size_t offset = 0;
@@ -3023,6 +3023,7 @@ uint32_t TypeChecker::instantiateGenericFunc(const GenericFuncTemplate& tmpl, si
     sig.isOperator = f.isOperator;
     sig.isInfix = f.isInfix;
     sig.isInline = f.isInline;
+    sig.isSuspend = f.isSuspend;
     sig.isPublishedApi = tmpl.isPublishedApi;
     sig.loc = f.loc;
     sig.astDecl = &f;
@@ -3038,6 +3039,7 @@ uint32_t TypeChecker::instantiateGenericFunc(const GenericFuncTemplate& tmpl, si
     hf.ownerNamespace = tmpl.ownerNamespace;
     hf.name = sig.name;
     hf.isInline = f.isInline;
+    hf.isSuspend = f.isSuspend;
     hf.isPublishedApi = sig.isPublishedApi;
     hf.isExprBody = f.isExprBody;
 
@@ -3380,8 +3382,8 @@ std::unique_ptr<HirExpr> TypeChecker::tryResolveGenericFuncCall(const AstExpr& e
                         m_typeParamStack.pop_back();
                         if (paramsOk) {
                             size_t se = m_diag.items().size();
-                            auto lamHir = checkLambdaExpr(*argViews[ai].value, INVALID_TYPE_ID, argViews[ai].implicitLabel, f.isInline, f.params[pi].isCrossinline, &lamExpParams, isRecvLam,
-                                                          trialLambdaSym(site, argViews, preArgs, tmpl, f.params[pi].type));
+                            auto lamHir = checkLambdaExpr(*argViews[ai].value, INVALID_TYPE_ID, argViews[ai].implicitLabel, f.isInline && !f.params[pi].isNoinline, f.params[pi].isCrossinline, &lamExpParams, isRecvLam,
+                                                          trialLambdaSym(site, argViews, preArgs, tmpl, f.params[pi].type), f.params[pi].type.isSuspend);
                             if (m_diag.items().size() == se && m_types.isValid(lamHir->type)) {
                                 inferArgTypes[pi] = lamHir->type;
                                 site.lambdaSyms.emplace_back(static_cast<uint32_t>(pi), symTypeOf(*lamHir));
@@ -3412,7 +3414,7 @@ std::unique_ptr<HirExpr> TypeChecker::tryResolveGenericFuncCall(const AstExpr& e
                                     TypeId inferredLamType = lamHir->type;
                                     if (isStdFfiNativeCallbackFunc(tmpl) && m_types.get(inferredLamType).kind == TypeKind::Function && m_types.get(inferredLamType).funcReturnType == m_types.nothingType()) {
                                         const auto& fti = m_types.get(inferredLamType);
-                                        inferredLamType = m_types.internFunction(fti.funcParamTypes, m_types.unitType(), fti.isReceiverFunc);
+                                        inferredLamType = m_types.internFunction(fti.funcParamTypes, m_types.unitType(), fti.isReceiverFunc, fti.isSuspend);
                                     }
                                     inferArgTypes[pi] = inferredLamType;
                                     site.lambdaSyms.emplace_back(static_cast<uint32_t>(pi), symTypeOf(*lamHir));
@@ -3667,8 +3669,8 @@ std::unique_ptr<HirExpr> TypeChecker::tryResolveGenericExtCall(const AstExpr& ex
                     m_typeParamStack.pop_back();
                     if (paramsOk) {
                         size_t se = m_diag.items().size();
-                        auto lamHir = checkLambdaExpr(*argViews[ai].value, INVALID_TYPE_ID, argViews[ai].implicitLabel, f.isInline, f.params[ai].isCrossinline, &lamExpParams, isRecvLam,
-                                                      trialLambdaSym(makeFuncCallSite(tmpl, expr, expectedType, recvSym), argViews, preArgs, tmpl, f.params[ai].type));
+                        auto lamHir = checkLambdaExpr(*argViews[ai].value, INVALID_TYPE_ID, argViews[ai].implicitLabel, f.isInline && !f.params[ai].isNoinline, f.params[ai].isCrossinline, &lamExpParams, isRecvLam,
+                                                      trialLambdaSym(makeFuncCallSite(tmpl, expr, expectedType, recvSym), argViews, preArgs, tmpl, f.params[ai].type), f.params[ai].type.isSuspend);
                         if (m_diag.items().size() == se && m_types.isValid(lamHir->type)) {
                             candPreArgs[ai] = lamHir->type;
                             lambdaSyms[ti].emplace_back(static_cast<uint32_t>(ai), symTypeOf(*lamHir));
@@ -3936,6 +3938,10 @@ bool TypeChecker::checkNativeCallbackFuncType(TypeId fnTid, const std::string& a
         diagError(file, loc, apiName + " requires a non-nullable function type, got '" + m_types.nameOf(fnTid) + "'");
         return false;
     }
+    if (fti.isSuspend) {
+        diagError(file, loc, apiName + " does not support 'suspend' function types, got '" + m_types.nameOf(fnTid) + "'");
+        return false;
+    }
     if (fti.isReceiverFunc) {
         diagError(file, loc, apiName + " does not support function types with receiver, got '" + m_types.nameOf(fnTid) + "'");
         return false;
@@ -4104,8 +4110,8 @@ std::unique_ptr<HirExpr> TypeChecker::tryResolveGenericMethodCall(const AstExpr&
                     m_typeParamStack.pop_back();
                     if (paramsOk) {
                         size_t se = m_diag.items().size();
-                        auto lamHir = checkLambdaExpr(*argViews[ai].value, INVALID_TYPE_ID, argViews[ai].implicitLabel, f.isInline, f.params[ai].isCrossinline, &lamExpParams, isRecvLam,
-                                                      trialLambdaSym(makeFuncCallSite(tmpl, expr, expectedType, recvSym), argViews, preArgs, tmpl, f.params[ai].type));
+                        auto lamHir = checkLambdaExpr(*argViews[ai].value, INVALID_TYPE_ID, argViews[ai].implicitLabel, f.isInline && !f.params[ai].isNoinline, f.params[ai].isCrossinline, &lamExpParams, isRecvLam,
+                                                      trialLambdaSym(makeFuncCallSite(tmpl, expr, expectedType, recvSym), argViews, preArgs, tmpl, f.params[ai].type), f.params[ai].type.isSuspend);
                         if (m_diag.items().size() == se && m_types.isValid(lamHir->type)) {
                             candPreArgs[ai] = lamHir->type;
                             lambdaSyms[ti].emplace_back(static_cast<uint32_t>(ai), symTypeOf(*lamHir));
@@ -4461,6 +4467,9 @@ std::unique_ptr<HirExpr> TypeChecker::resolveGenericMethodRefExpr(const AstExpr&
                 continue;
             }
         }
+        if (hasFnExp && f.isSuspend != m_types.get(unwrapFunExpected(expectedType)).isSuspend) {
+            continue;
+        }
         matches.push_back(MatchCand{ti, score, std::move(inferred)});
     }
     if (matches.empty()) {
@@ -4514,15 +4523,13 @@ std::unique_ptr<HirExpr> TypeChecker::resolveGenericMethodRefExpr(const AstExpr&
 
     auto makeFnAdapter = [&](const std::vector<TypeId>& userParams, const std::vector<std::string>& userParamNames, TypeId retType, TypeId envClsId, std::vector<std::unique_ptr<HirExpr>> envInits,
                              auto&& buildCallNode) -> std::unique_ptr<HirExpr> {
-        auto fn = std::make_unique<HirFunction>();
-        fn->id = 0u;
-        fn->loc = expr.loc;
-        fn->sourceFile = m_currentFile;
+        auto fn = makeNestedFunction(0u, expr.loc);
         uint32_t lamNum = m_nextLambdaId++;
         fn->name = "__fref_" + std::to_string(lamNum);
         fn->isFunctionReference = true;
         fn->isExprBody = true;
         fn->isClosureEntry = true;
+        fn->isSuspend = sig.isSuspend;
         fn->returnType = retType;
         fn->localCount = static_cast<uint32_t>(1u + userParams.size());
         fn->params.push_back(HirParam{0u, expr.loc, "__env", m_types.isValid(envClsId) ? envClsId : m_types.anyRefType()});
@@ -4535,7 +4542,7 @@ std::unique_ptr<HirExpr> TypeChecker::resolveGenericMethodRefExpr(const AstExpr&
         auto out = std::make_unique<HirExpr>();
         out->kind = HirExpr::Kind::ClosureCreate;
         out->loc = expr.loc;
-        out->type = m_types.internFunction(userParams, retType);
+        out->type = m_types.internFunction(userParams, retType, false, sig.isSuspend);
         out->closureFunc = std::move(fn);
         out->closureEnvType = envClsId;
         out->closureCaptureExprs = std::move(envInits);
@@ -4794,6 +4801,9 @@ std::unique_ptr<HirExpr> TypeChecker::resolveGenericTopLevelFuncRefExpr(const As
                 continue;
             }
         }
+        if (hasFnExp && f.isSuspend != m_types.get(unwrapFunExpected(expectedType)).isSuspend) {
+            continue;
+        }
         matches.push_back(MatchCand{ti, score, std::move(inferred)});
     }
     if (matches.empty()) {
@@ -4845,15 +4855,13 @@ std::unique_ptr<HirExpr> TypeChecker::resolveGenericTopLevelFuncRefExpr(const As
     }
 
     TypeId retT = m_types.isValid(logicalRet) ? logicalRet : sig.returnType;
-    auto fn = std::make_unique<HirFunction>();
-    fn->id = 0u;
-    fn->loc = expr.loc;
-    fn->sourceFile = m_currentFile;
+    auto fn = makeNestedFunction(0u, expr.loc);
     uint32_t lamNum = m_nextLambdaId++;
     fn->name = "__fref_" + std::to_string(lamNum);
     fn->isFunctionReference = true;
     fn->isExprBody = true;
     fn->isClosureEntry = true;
+    fn->isSuspend = sig.isSuspend;
     fn->returnType = retT;
     fn->localCount = static_cast<uint32_t>(1u + expParams.size());
     fn->params.push_back(HirParam{0u, expr.loc, "__env", m_types.anyRefType()});
@@ -4888,7 +4896,7 @@ std::unique_ptr<HirExpr> TypeChecker::resolveGenericTopLevelFuncRefExpr(const As
     auto out = std::make_unique<HirExpr>();
     out->kind = HirExpr::Kind::ClosureCreate;
     out->loc = expr.loc;
-    out->type = m_types.internFunction(expParams, retT);
+    out->type = m_types.internFunction(expParams, retT, false, sig.isSuspend);
     out->closureFunc = std::move(fn);
     out->closureEnvType = INVALID_TYPE_ID;
     if (m_types.isValid(expectedType) && m_types.isNullable(expectedType) && out->type != expectedType && m_types.isSubtype(out->type, expectedType)) {

@@ -1,0 +1,35 @@
+namespace coro_tasks
+
+suspend fun step(x: Int): Int = x * 31 + 7
+
+public suspend fun calls(n: Int): Int {
+    var x = 1
+    var i = 0
+    while (i < n) {
+        x = step(x) xor i
+        i++
+    }
+    return x
+}
+
+public suspend fun yielding(depth: Int, rounds: Int): Int {
+    if (depth > 0) return 1 + yielding(depth - 1, rounds)
+    var count = 0
+    while (count < rounds) {
+        __yk_proto_yield()
+        count++
+    }
+    return count
+}
+
+var released = 0
+
+public fun cleanups(): Int = released
+
+public suspend fun waiting(token: ULong, depth: Int): Int {
+    if (depth > 0) return 1 + waiting(token, depth - 1)
+    defer { released += 1 }
+    return __yk_proto_wait_token(token).toInt()
+}
+
+fun main(): Int = cleanups()

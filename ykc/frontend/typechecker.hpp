@@ -5,6 +5,7 @@
 #include "frontend/hir.hpp"
 #include "frontend/hir_logical.hpp"
 
+#include <deque>
 #include <functional>
 #include <string>
 #include <unordered_map>
@@ -85,6 +86,7 @@ private:
         TypeId type = INVALID_TYPE_ID;
         bool isLocalFuncCapture = false;
         bool isBoxed = false;
+        bool readOnlyCapture = false;
         uint32_t boxLocalId = INVALID_LIR_ID;
         TypeId boxClassType = INVALID_TYPE_ID;
         bool isDelegated = false;
@@ -146,6 +148,7 @@ private:
         bool boolVal = false;
         uint32_t charVal = 0;
         std::string strVal;
+        std::vector<std::string> embeddedModules;
     };
 
     struct GlobalInfo {
@@ -295,6 +298,7 @@ private:
         bool isOperator = false;
         bool isInfix = false;
         bool isInline = false;
+        bool isSuspend = false;
         bool isPublishedApi = false;
         std::vector<bool> paramIsNoinline;
         std::vector<bool> paramIsCrossinline;
@@ -459,6 +463,17 @@ private:
         std::unordered_map<std::string, std::vector<ExtensionPropMeta>> memberExtProps;
         // 泛型共享视图：记录逻辑字段类型与逻辑方法返回类型，物理实现指向 canonicalTypeId
         std::unordered_map<std::string, TypeId> logicalFieldTypes;
+
+        // 属性读取、写入和调用均按接收者视图判型，不能用共享存储的 AnyRef 推断调用能力
+        TypeId logicalFieldType(const std::string& name, TypeId storage) const {
+            auto it = logicalFieldTypes.find(name);
+            return it == logicalFieldTypes.end() || it->second == INVALID_TYPE_ID ? storage : it->second;
+        }
+        TypeId propertyType(const std::string& name) const {
+            auto it = props.find(name);
+            return it == props.end() ? INVALID_TYPE_ID : logicalFieldType(name, it->second.type);
+        }
+
         // 执行目标仅在给定接收者视图内唯一，保留声明接口与该声明中的槽
         struct MemberOrigin {
             TypeId iface;
@@ -492,6 +507,7 @@ private:
         bool isOverride = false;
         bool isOperator = false;
         bool isInfix = false;
+        bool isSuspend = false;
         bool hasDefault = false;
         uint32_t defaultFuncId = INVALID_LIR_ID;
         const AstFuncDecl* astDecl = nullptr;
@@ -673,6 +689,7 @@ private:
         std::vector<TypeId> paramTypes;
         TypeId returnType = INVALID_TYPE_ID;
         uint32_t slotIdx = 0;
+        bool isSuspend = false;
         bool hasDefault = false;
         uint32_t defaultFuncId = INVALID_LIR_ID;
         std::vector<uint32_t> inheritedDefaults;
@@ -869,6 +886,8 @@ private:
         bool activePropHasBackingField = false;
         uint32_t ctorSelfLocalId = INVALID_LIR_ID;
         bool inGlobalInit = false;
+        bool inSuspend = false;
+        bool inDeferBoundary = false;
         bool inPublicInline = false;
         bool forbidPrivateDeps = false;
         std::string privateDepContext;
@@ -881,7 +900,8 @@ private:
         std::vector<ActiveLambdaCtx> activeLambdas;
         std::vector<CaptureBarrier> captureBarriers;
         std::vector<EnclosingThisCtx> enclosingThisStack;
-        std::unordered_set<const void*> boxedVarDecls;
+        // 键为需要共享存储的声明，值表示是否存在跨作用域写入
+        std::unordered_map<const void*, bool> boxedVarDecls;
         std::vector<LoopCtx> loops;
         int deferDepth = 0;
         std::vector<size_t> deferLoopBases;
@@ -916,13 +936,24 @@ private:
     void collectExprCaptureOrigins(const HirExpr* expr, std::vector<CaptureOrigin>& outOrigins) const;
 
     void diagError(const std::string& file, const SourceLoc& loc, std::string msg);
+    void checkSuspendCallAllowed(const SourceLoc& loc, const std::string& calleeDesc);
+    void invalidateMutableCapturedSmartCastsOnSuspend();
+    uint32_t getOrCreateBuiltinCoroFunc(const std::string& name);
+    void validateSuspendFuncDecl(const AstFuncDecl& decl, const std::string& file, bool isMemberOrLocal);
 
     // 只以源节点关联本轮检查。跨检查器仅传递已展开、与类型表无关的逻辑身份。
     std::unordered_map<const AstTypeName*, std::string> m_typeFacts;
     std::unordered_map<TypeId, std::string> m_parameterKeys;
-    std::string typeSignature(TypeId tid, bool logical) const;
+    // 连接键和归档契约保留已有普通格式。编译器内部重验使用可无歧义还原的完整类型
+    enum class SignatureUse {
+        Link,
+        SuspendLink,
+        Contract,
+        Identity
+    };
+    std::string typeSignature(TypeId tid, SignatureUse use, TypeId root = INVALID_TYPE_ID) const;
     std::string logicalSignature(TypeId tid) const {
-        return typeSignature(tid, true);
+        return typeSignature(tid, SignatureUse::Contract);
     }
     TypeId resolveTypeImpl(const AstTypeName& tn, const std::string& file);
     TypeId resolveTypeName(const AstTypeName& tn, const std::string& file);
@@ -1133,7 +1164,7 @@ private:
     bool checkTypeCheckAndCastTargetAllowed(TypeId targetType, const SourceLoc& loc, const char* op) const;
     std::unique_ptr<HirExpr> wrapSamLambdaOrFuncRef(TypeId samIfaceType, const AstExpr& argAst, const SourceLoc& loc, const std::string& implicitLabel, SymTypeId samIfaceSym);
     YK_NOINLINE std::unique_ptr<HirExpr> checkLambdaExpr(const AstExpr& expr, TypeId expectedType, const std::string& implicitLabel, bool isInlineLambda = false, bool isCrossinline = false,
-                                                         const std::vector<TypeId>* overrideParamTypes = nullptr, bool overrideIsRecvFn = false, SymTypeId overrideSym = INVALID_SYM_TYPE_ID);
+                                                         const std::vector<TypeId>* overrideParamTypes = nullptr, bool overrideIsRecvFn = false, SymTypeId overrideSym = INVALID_SYM_TYPE_ID, bool overrideIsSuspend = false);
     YK_NOINLINE std::unique_ptr<HirExpr> checkFuncRefExpr(const AstExpr& expr, TypeId expectedType);
     std::unique_ptr<HirExpr> checkClosureCall(const AstExpr& expr, std::unique_ptr<HirExpr> calleeHir, const std::vector<AstCallArgView>& args);
 
@@ -1157,9 +1188,10 @@ private:
     bool applyPrecomputedConst(const AstPrecomputedConst& pc, TypeId annotType, ConstVal& out);
     bool ensureGlobalConstEvaluated(GlobalInfo& gi);
     bool ensurePropConstEvaluated(StructMeta& meta, PropMeta& pm);
-    std::unique_ptr<HirExpr> makeConstValExpr(const ConstVal& cv, const SourceLoc& loc) const;
+    std::unique_ptr<HirFunction> makeNestedFunction(uint32_t id, const SourceLoc& loc) const;
+    std::unique_ptr<HirExpr> makeConstValExpr(const ConstVal& cv, const SourceLoc& loc, const std::string& owner, const std::string& contractKey);
     uint64_t computeConstValHash(const ConstVal& cv) const;
-    void recordDepConstContract(const std::string& ownerModule, const std::string& contractKey, const ConstVal& cv, const std::string& useFile);
+    void recordDepConstContract(const std::string& ownerModule, const std::string& contractKey, const ConstVal& cv, const std::string& useFile, std::vector<std::string>& origins);
     bool lookupBoundaryConstant(const std::string& typeName, const std::string& memberName, ConstVal& outVal) const;
     uint32_t nextLoopId();
 
@@ -1185,6 +1217,7 @@ private:
     bool isRuntimeProvableTypeArg(TypeId tid) const;
     bool isPublicHostContractNominalType(TypeId tid) const;
     void checkGenericTemplatesForPrivateDepLeaks();
+    SignatureUse linkSignatureUse(const FuncSig& sig) const;
     std::string canonicalTypeSigString(TypeId tid) const;
     std::string logicalTypeContractKey(TypeId tid, bool stripPriv) const;
     HirModule::GenericDeclLogicalKeys buildGenericDeclLogicalKeys(TypeId canon) const;
@@ -1335,7 +1368,8 @@ private:
     uint64_t computeTypeLayoutHash(TypeId tid) const;
     uint64_t computeTypeLayoutHashImpl(TypeId tid, std::unordered_set<TypeId>& visited, bool includeLogicalKey = true) const;
     void recordImportedBodyContract(const std::string& depMod, const std::string& bodyKey, uint64_t hash);
-    uint64_t overloadFingerprint(const AstFuncDecl& decl) const;
+    uint64_t overloadFingerprint(const AstFuncDecl& decl, bool normalizeParams = false) const;
+    void registerGenericOverload(std::vector<GenericFuncTemplate>& overloads, GenericFuncTemplate entry);
     std::string genericFunctionKey(const std::string& prefix, const AstFuncDecl& decl) const;
     std::unordered_map<const AstFuncDecl*, std::unordered_set<std::string>> m_importGenericFunctions;
     void recordImportedTypeContract(TypeId tid);
@@ -1372,7 +1406,7 @@ private:
     void compareInstances(HirModule& scratch, SharingPlan& plan);
     bool m_probingShared = false;
     std::vector<SharedGenericVerifyProbe> m_sharedVerifyProbes;
-    TypeId resolveLogicalTypeSignature(const std::string& sig, const std::string& preferFile = "");
+    TypeId resolveLogicalTypeSignature(const std::string& sig, const std::string& preferFile = "", SignatureUse use = SignatureUse::Contract);
     void runSharedGenericVerifyProbes(HirModule& mod);
     HirTimings* m_timings = nullptr;
     void checkDeclarations(const std::vector<ModuleFileInput>& files, HirModule& mod);
@@ -1488,7 +1522,8 @@ private:
     std::unordered_map<std::string, GlobalInfo> m_globals;
     std::unordered_set<const AstStructFieldDecl*> m_constFieldEvalStack;
     std::unordered_map<std::string, std::vector<uint32_t>> m_funcOverloads;
-    std::vector<FuncSig> m_funcSigs;
+    // 解析递归实参可能注册 SAM、泛型实例和内建，已绑定签名的引用在追加时保持稳定
+    std::deque<FuncSig> m_funcSigs;
     std::vector<bool> m_funcChecked;
 
     std::unordered_map<std::string, TypeId> m_typeByName;
@@ -1501,7 +1536,7 @@ private:
     std::vector<std::unique_ptr<LocalFuncInfo>> m_localFuncs;
     std::unordered_map<TypeId, TypeId> m_varBoxClasses;
     std::unordered_map<TypeId, SamWrapperInfo> m_samWrappers;
-    uint32_t m_nextLocalFuncId = 0;
+    std::unordered_map<std::string, uint32_t> m_builtinCoroFuncs;
     uint32_t m_nextLambdaId = 1;
     uint32_t m_nextBoxClassId = 1;
     uint32_t m_nextSamClassId = 1;

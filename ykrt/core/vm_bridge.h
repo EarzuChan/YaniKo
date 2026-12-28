@@ -2,7 +2,7 @@
 #define YKRT_CORE_VM_BRIDGE_H
 
 #include "core/dev_bridge.h"
-#include "yaniko/aot.h"
+#include "yaniko/detail/coroutine.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -42,6 +42,7 @@ typedef struct YkVmClosureCtxHeader {
 typedef struct YkHotSwapOverlayOps {
     void* ctx;
     int (*has_patched_module)(void* ctx, const char* module_name);
+    const char* (*patched_witness)(void* ctx, uint64_t type_id);
     int (*find_export_func)(void* ctx, const char* module_name, const char* symbol_key, uint64_t* out_sig_hash, void** out_vm_module, uint32_t* out_vm_func_idx);
     int (*find_type_contract)(void* ctx, const char* module_name, const char* type_key, uint64_t* out_hash);
     int (*find_body_contract)(void* ctx, const char* module_name, const char* body_key, int* out_has_old, uint64_t* out_old_hash, uint64_t* out_new_hash);
@@ -81,12 +82,21 @@ typedef struct YkVmHooks {
     YkStatus (*call_export_by_key)(YkSpace* space, void* vm_state, const char* module_name, const char* symbol_key, void* args, void* ret);
     YkStatus (*hot_replace_modules)(YkSpace* space, void* vm_state, const YkBytecodePatch* patches, size_t patch_count, const YkProvenBodyTransition* transitions, size_t transition_count);
     uint32_t (*retired_version_count)(void* vm_state);
+    void (*coro_visit_witnesses)(const YkTypeDesc* td, const YkObjHeader* object, void (*visit)(void* ctx, const void* slot), void* ctx);
+    int (*coro_module_deps)(void* vm_state, const char* module, uint32_t* count, const char* const** names);
+    YkStatus (*coro_find_entry)(void* vm_state, const char* module, const char* name, YkCoroEntry* entry, YkVmVersionHeader** owner);
+    YkStatus (*coro_start)(YkSpace* space, void* vm_state, YkVmVersionHeader* owner, uint32_t fn, void* args, void* ret);
+    YkStatus (*coro_resume)(YkSpace* space, void* vm_state, YkVmVersionHeader* owner, const YkCoroFrameDesc* desc, const void* payload, YkCoroSignal mode, void* ret);
 } YkVmHooks;
 
 /* 对象头低位：bit 0 为 GC 标记，bit 1 / bit 2 为对象状态位（见 aot.h），改写描述符或标记时须保留其余位 */
 #define YKRT_GC_MARK_MASK ((uintptr_t)0x1u)
 #define YKRT_OBJ_FLAG_MASK (YK_OBJ_FLAG_CTOR_FAILED | YK_OBJ_FLAG_SOURCE_FAILED)
 #define YKRT_GC_DESC_MASK YK_OBJ_DESC_MASK
+
+static inline int ykrt_is_ref_kind(YkTypeKind k) {
+    return k == YK_TYPE_STRING || k == YK_TYPE_CLASS || k == YK_TYPE_INTERFACE || k == YK_TYPE_ANYREF || k == YK_TYPE_NATIVE_WRAPPER || k == YK_TYPE_CLOSURE || k == YK_TYPE_RAW_ARRAY || k == YK_TYPE_CALLBACK_HANDLE;
+}
 
 static inline const YkTypeDesc* ykrt_obj_type_desc(const YkObjHeader* hdr) {
     return (hdr != NULL) ? (const YkTypeDesc*)(hdr->desc_and_mark & YKRT_GC_DESC_MASK) : NULL;
@@ -97,6 +107,11 @@ static inline void ykrt_obj_set_desc(YkObjHeader* hdr, const YkTypeDesc* td) {
 }
 
 void ykrt_register_vm(const YkVmHooks* hooks);
+const char* ykrt_intern_type_name(YkSpace* space, const char* name);
+void ykrt_coro_yield(YkSpace* space);
+void ykrt_coro_wait(YkSpace* space, uint64_t token);
+YkCoroSignal ykrt_coro_checkpoint(YkSpace* space, YkVmVersionHeader* owner, const YkCoroFrameDesc* desc, void** payload);
+YkCoroSignal ykrt_coro_signal(const YkSpace* space);
 
 /*
  * 执行资格与构造边界（D9、D12，core/exec_eligibility.c）：
@@ -157,7 +172,10 @@ YkStatus ykrt_space_begin_candidate_migrations(YkSpace* space, const YkDescMigra
 void ykrt_space_end_candidate_migrations(YkSpace* space, YkHeapMigrationUndo* undo, int rollback);
 YkStatus ykrt_space_begin_candidate_aot_vm_imports(YkSpace* space, YkAotVmImportSnapshot** out_snap);
 void ykrt_space_end_candidate_aot_vm_imports(YkSpace* space, YkAotVmImportSnapshot* snap, int rollback);
-YkStatus ykrt_space_run_protected_hot_swap_init(YkSpace* space, YkStatus (*init_cb)(YkSpace* space, void* ctx), void* ctx);
+YkStatus ykrt_space_run_protected(YkSpace* space, YkStatus (*init_cb)(YkSpace* space, void* ctx), void* ctx);
+/* 调用桥的临时缓冲区，正常离开时显式释放，panic 时回卷到当前入口的水位 */
+void* ykrt_call_buffer_alloc(YkSpace* space, size_t bytes);
+void ykrt_call_buffer_free(void* buffer);
 /* 核心侧热替换事务记录：进入候选视图前开启，提交或回滚后结束（见 core/hot_swap_txn.h） */
 void ykrt_hot_swap_txn_begin(YkSpace* space);
 void ykrt_hot_swap_txn_end(YkSpace* space, int commit);

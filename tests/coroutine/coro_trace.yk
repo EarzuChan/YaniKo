@@ -1,0 +1,33 @@
+annotation class Trace
+
+var events = 0
+
+fun context(): Int {
+    events = events * 10 + 1
+    return 2
+}
+
+fun enter(value: Int) {
+    events = events * 10 + value
+}
+
+fun leave(value: Int) {
+    events = events * 10 + value + 4
+}
+
+@Trace
+suspend fun work(x: Int): Int {
+    defer { events = events * 10 + 5 }
+    events = events * 10 + 3
+    __yk_proto_yield()
+    events = events * 10 + 4
+    return x + 1
+}
+
+public fun log(): Int = events
+
+public suspend fun entry(): Int {
+    events = 0
+    val f: suspend (Int) -> Int = ::work
+    return f(8)
+}

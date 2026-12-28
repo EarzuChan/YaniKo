@@ -13,6 +13,26 @@ SymbolicType known(std::string name) {
 }
 
 } // namespace
+
+// 插件查询与符号改写共用拼写，实例化后仍以绑定的类型和调用目标复核
+std::string logicalTypeSpelling(const AstTypeName& type) {
+    std::string result = type.name;
+    if (type.isFuncType) {
+        std::string inner = type.isSuspend ? "suspend " : "";
+        inner += type.receiverType ? logicalTypeSpelling(*type.receiverType) + ".(" : "(";
+        for (size_t i = 0; i < type.funcParamTypes.size(); ++i)
+            inner += (i ? "," : "") + logicalTypeSpelling(type.funcParamTypes[i]);
+        inner += ")->" + (type.funcReturnType ? logicalTypeSpelling(*type.funcReturnType) : "Unit");
+        return type.isNullable ? "(" + inner + ")?" : inner;
+    } else if (!type.typeArgs.empty()) {
+        result += "<";
+        for (size_t i = 0; i < type.typeArgs.size(); ++i)
+            result += (i ? "," : "") + logicalTypeSpelling(type.typeArgs[i]);
+        result += ">";
+    }
+    return result + (type.isNullable ? "?" : "");
+}
+
 Resolution declaredResolution(const LogicalFunction& fn, const AstTypeName& name) {
     auto matches = [&](const AstTypeParam& p) { return p.name == name.name; };
     bool parameter = std::ranges::any_of(fn.declaration->typeParams, matches) || (fn.owner && std::ranges::any_of(fn.owner->typeParams, matches));
@@ -318,7 +338,7 @@ bool LogicalBuilder::redirectArgument(uint32_t id, uint32_t argument, uint32_t p
     auto& param = decl.params[parameter];
     auto& operand = fn.body->operands[argument];
     auto replacement = declared(fn, param.type);
-    if (replacement.resolution != operand.type.resolution || replacement.spelling.name != operand.type.spelling.name || replacement.spelling.isNullable != operand.type.spelling.isNullable ||
+    if (replacement.resolution != operand.type.resolution || logicalTypeSpelling(replacement.spelling) != logicalTypeSpelling(operand.type.spelling) ||
         (replacement.resolution != Resolution::Parameter && replacement.resolution != Resolution::Known)) {
         m_diag.error(fn.file, operand.loc, "incompatible symbolic argument in '" + decl.name + "'");
         return false;

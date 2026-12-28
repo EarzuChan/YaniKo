@@ -84,7 +84,7 @@ std::string encodeType(TypeId id, const TypeTable& types) {
     case TypeKind::NullableNothing:
         return "q";
     case TypeKind::Function: {
-        std::string s = "F" + std::to_string(ti.funcParamTypes.size()) + "_";
+        std::string s = std::string(ti.isSuspend ? "FS" : "F") + std::to_string(ti.funcParamTypes.size()) + "_";
         for (TypeId pt : ti.funcParamTypes) {
             s += encodeType(pt, types);
         }

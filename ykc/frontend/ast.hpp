@@ -86,6 +86,7 @@ struct AstTypeName {
     std::shared_ptr<AstExpr> arrayLenExpr;
     bool isNullable = false;
     bool isFuncType = false;
+    bool isSuspend = false;
     bool isReceiverFuncType = false;
     std::shared_ptr<AstTypeName> receiverType;
     std::vector<AstTypeName> funcParamTypes;
@@ -348,6 +349,7 @@ struct AstFuncDecl {
     bool isOperator = false;
     bool isInfix = false;
     bool isInline = false;
+    bool isSuspend = false;
     bool isPrelude = false;
     bool isTestEntry = false;
     std::vector<AstAnnotation> annotations;
@@ -512,6 +514,7 @@ struct AstImportDecl {
 };
 
 struct AstModule {
+    bool usesSuspend = false;
     bool hasNamespace = false;
     SourceLoc namespaceLoc;
     std::string namespaceName;

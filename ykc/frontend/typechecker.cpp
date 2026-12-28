@@ -790,6 +790,119 @@ bool TypeChecker::extractFunInterfaceMethodSig(TypeId ifaceType, InterfaceMethod
     return false;
 }
 
+void TypeChecker::invalidateMutableCapturedSmartCastsOnSuspend() {
+    for (size_t si = m_state.scopes.size(); si > 0u; --si) {
+        for (const auto& [vname, lb] : m_state.scopes[si - 1u]) {
+            (void)vname;
+            if (!lb.isVal && lb.isBoxed && !lb.readOnlyCapture) {
+                m_state.smartCasts.invalidateRoot(SmartCastKey::RootKind::Local, lb.id);
+                if (lb.boxLocalId != INVALID_LIR_ID) {
+                    m_state.smartCasts.invalidateRoot(SmartCastKey::RootKind::Local, lb.boxLocalId);
+                }
+            }
+        }
+    }
+}
+
+void TypeChecker::checkSuspendCallAllowed(const SourceLoc& loc, const std::string& calleeDesc) {
+    if (m_state.deferDepth > 0 || m_state.inDeferBoundary) {
+        diagError(m_currentFile, loc, "suspend call '" + calleeDesc + "' is not allowed inside 'defer'");
+    } else if (!m_state.inSuspend) {
+        diagError(m_currentFile, loc, "suspend call '" + calleeDesc + "' is only allowed from a suspend function or suspend lambda");
+    }
+    invalidateMutableCapturedSmartCastsOnSuspend();
+}
+
+uint32_t TypeChecker::getOrCreateBuiltinCoroFunc(const std::string& name) {
+    if (name != "__yk_proto_yield" && name != "__yk_proto_wait_token")
+        return INVALID_LIR_ID;
+    auto it = m_builtinCoroFuncs.find(name);
+    if (it != m_builtinCoroFuncs.end()) {
+        return it->second;
+    }
+    if (m_hirMod == nullptr) {
+        return INVALID_LIR_ID;
+    }
+    uint32_t fid = static_cast<uint32_t>(m_hirMod->functions.size());
+    FuncSig sig;
+    sig.id = fid;
+    sig.name = name;
+    sig.sourceFile = "<builtin>";
+    sig.visibility = AstVisibility::Internal;
+    sig.isBuiltin = true;
+    sig.isSuspend = true;
+    sig.returnTypeKnown = true;
+
+    HirFunction hf;
+    hf.id = fid;
+    hf.sourceFile = "<builtin>";
+    hf.name = name;
+    hf.isBuiltin = true;
+    hf.isSuspend = true;
+
+    if (name == "__yk_proto_yield") {
+        hf.coroIntrinsic = HirFunction::CoroIntrinsic::Yield;
+        sig.returnType = m_types.unitType();
+        hf.returnType = m_types.unitType();
+    } else {
+        hf.coroIntrinsic = HirFunction::CoroIntrinsic::Wait;
+        TypeId ulongT = m_types.ulongType();
+        TypeId longT = m_types.longType();
+        sig.paramNames = {"tokenId"};
+        sig.paramTypes = {ulongT};
+        sig.paramDefaults = {nullptr};
+        sig.returnType = longT;
+        hf.params.push_back(HirParam{0u, SourceLoc{}, "tokenId", ulongT});
+        hf.returnType = longT;
+    }
+
+    m_hirMod->functions.push_back(std::move(hf));
+    m_funcSigs.push_back(std::move(sig));
+    if (m_funcChecked.size() <= fid) {
+        m_funcChecked.resize(fid + 1u, true);
+    }
+    m_builtinCoroFuncs.emplace(name, fid);
+    return fid;
+}
+
+void TypeChecker::registerGenericOverload(std::vector<GenericFuncTemplate>& overloads, GenericFuncTemplate entry) {
+    const auto& decl = *entry.astDecl;
+    for (const auto& prev : overloads) {
+        if (prev.ownerNamespace != entry.ownerNamespace || (prev.ownerFileId != entry.ownerFileId && prev.astDecl->visibility == AstVisibility::Private && decl.visibility == AstVisibility::Private))
+            continue;
+        if (overloadFingerprint(*prev.astDecl, true) == overloadFingerprint(decl, true)) {
+            diagError(entry.sourceFile, decl.loc, "conflicting overloads for generic function '" + decl.name + "'");
+            break;
+        }
+    }
+    overloads.push_back(std::move(entry));
+}
+
+void TypeChecker::validateSuspendFuncDecl(const AstFuncDecl& decl, const std::string& file, bool isMemberOrLocal) {
+    if (!decl.isSuspend) {
+        return;
+    }
+    for (const auto& ann : decl.annotations) {
+        if (ann.name == "Native") {
+            diagError(file, ann.loc, "@Native function '" + decl.name + "' cannot be marked 'suspend'");
+        } else if (ann.name == "External") {
+            diagError(file, ann.loc, "@External function '" + decl.name + "' cannot be marked 'suspend'");
+        }
+    }
+    if (decl.isTestEntry) {
+        diagError(file, decl.loc, "generated entry '" + decl.name + "' cannot be marked 'suspend'");
+    }
+    if (!isMemberOrLocal && !decl.hasReceiver && decl.name == "main") {
+        diagError(file, decl.loc, "entry point 'main' cannot be marked 'suspend'");
+    }
+    if (decl.isMutating && !decl.isInline) {
+        diagError(file, decl.loc, "non-inline 'mutating' function '" + decl.name + "' cannot be marked 'suspend'");
+    }
+    if (decl.isOperator && decl.name != "invoke") {
+        diagError(file, decl.loc, "'suspend' operator function is only allowed for 'invoke', got '" + decl.name + "'");
+    }
+}
+
 TypeId TypeChecker::getOrCreateVarBoxClass(TypeId valueType) {
     auto it = m_varBoxClasses.find(valueType);
     if (it != m_varBoxClasses.end()) {
@@ -814,7 +927,7 @@ const TypeChecker::SamWrapperInfo* TypeChecker::getOrCreateSamWrapper(TypeId ifa
     if (!extractFunInterfaceMethodSig(ifaceType, samSig) || m_hirMod == nullptr) {
         return nullptr;
     }
-    TypeId fnType = m_types.internFunction(samSig.paramTypes, samSig.returnType);
+    TypeId fnType = m_types.internFunction(samSig.paramTypes, samSig.returnType, false, samSig.isSuspend);
     std::string mangle = "__Sam_" + std::to_string(m_nextSamClassId++) + "_" + m_types.get(ifaceType).mangleName;
     TypeId clsId = m_types.reserveClass("<lambda>", mangle, false, false, false, false, true);
     std::vector<StructFieldInfo> fields;
@@ -837,6 +950,7 @@ const TypeChecker::SamWrapperInfo* TypeChecker::getOrCreateSamWrapper(TypeId ifa
         sig.visibility = AstVisibility::Internal;
         sig.isClassMethod = hf.isClassMethod;
         sig.isCtor = hf.isCtor;
+        sig.isSuspend = hf.isSuspend;
         sig.ownerStructType = hf.ownerStructType;
         sig.returnType = hf.returnType;
         sig.returnTypeKnown = true;
@@ -926,6 +1040,7 @@ const TypeChecker::SamWrapperInfo* TypeChecker::getOrCreateSamWrapper(TypeId ifa
     mFn.name = mangle + "." + samSig.name;
     mFn.isClassMethod = true;
     mFn.isExprBody = true;
+    mFn.isSuspend = samSig.isSuspend;
     mFn.ownerStructType = clsId;
     mFn.returnType = samSig.returnType;
     mFn.localCount = 1u + static_cast<uint32_t>(samSig.paramTypes.size());
@@ -994,7 +1109,7 @@ struct PreScanVar {
 struct PreScanContext {
     std::vector<std::unordered_map<std::string, PreScanVar>> scopes;
     int barrierDepth = 0;
-    std::unordered_set<const void*>& boxedDecls;
+    std::unordered_map<const void*, bool>& boxedDecls;
 
     void pushScope() {
         scopes.emplace_back();
@@ -1009,12 +1124,12 @@ struct PreScanContext {
             scopes.back()[name] = PreScanVar{ptr, isVar, barrierDepth};
         }
     }
-    void markIfCaptured(const std::string& name) {
+    void markIfCaptured(const std::string& name, bool write = false) {
         for (size_t i = scopes.size(); i > 0; --i) {
             auto it = scopes[i - 1].find(name);
             if (it != scopes[i - 1].end()) {
                 if (it->second.isVar && barrierDepth > it->second.barrierDepth && it->second.declPtr != nullptr) {
-                    boxedDecls.insert(it->second.declPtr);
+                    boxedDecls[it->second.declPtr] |= write;
                 }
                 return;
             }
@@ -1046,7 +1161,10 @@ void preScanStmt(const AstStmt* stmt, PreScanContext& ctx) {
         break;
     case AstStmt::Kind::Assign:
     case AstStmt::Kind::IncDec:
-        preScanExpr(stmt->target.get(), ctx);
+        if (stmt->target && stmt->target->kind == AstExpr::Kind::Ident)
+            ctx.markIfCaptured(stmt->target->name, true);
+        else
+            preScanExpr(stmt->target.get(), ctx);
         preScanExpr(stmt->value.get(), ctx);
         break;
     case AstStmt::Kind::While:
@@ -1564,8 +1682,20 @@ bool TypeChecker::ensurePropConstEvaluated(StructMeta& meta, PropMeta& pm) {
     return true;
 }
 
-std::unique_ptr<HirExpr> TypeChecker::makeConstValExpr(const ConstVal& cv, const SourceLoc& loc) const {
+std::unique_ptr<HirFunction> TypeChecker::makeNestedFunction(uint32_t id, const SourceLoc& loc) const {
+    auto fn = std::make_unique<HirFunction>();
+    fn->id = id;
+    fn->loc = loc;
+    fn->sourceFile = m_currentFile;
+    if (const auto* scope = currentFileScope())
+        fn->declarationModule = scope->moduleName;
+    return fn;
+}
+
+std::unique_ptr<HirExpr> TypeChecker::makeConstValExpr(const ConstVal& cv, const SourceLoc& loc, const std::string& owner, const std::string& contractKey) {
     auto out = std::make_unique<HirExpr>();
+    out->embeddedModules = cv.embeddedModules;
+    recordDepConstContract(owner, contractKey, cv, m_currentFile, out->embeddedModules);
     out->loc = loc;
     out->type = cv.type;
     switch (cv.kind) {
@@ -1805,10 +1935,7 @@ bool TypeChecker::isZeroInitializableType(TypeId tid, const std::string& callerF
             if (!checkVis(pm.visibility, pm.isPublishedApi || meta.isPublishedApi, true)) {
                 return fail("stored field '" + pm.name + "' of struct '" + m_types.nameOf(tid) + "' is not visible at call site");
             }
-            TypeId ft = pm.type;
-            if (auto lfit = meta.logicalFieldTypes.find(pm.name); lfit != meta.logicalFieldTypes.end()) {
-                ft = lfit->second;
-            }
+            TypeId ft = meta.logicalFieldType(pm.name, pm.type);
             if (!isZeroInitializableType(ft, useFile, outReason, guard)) {
                 return false;
             }
@@ -1920,10 +2047,9 @@ bool TypeChecker::evalConstExpr(const AstExpr& expr, TypeId expectedType, ConstV
                 auto& tmeta = tsit->second;
                 auto pit = tmeta.props.find(expr.name);
                 if (pit != tmeta.props.end() && pit->second.isConst && ensurePropConstEvaluated(tmeta, pit->second)) {
-                    if (tmeta.isDep) {
-                        recordDepConstContract(tmeta.ownerModule, pit->second.constContractKey, pit->second.constVal, file);
-                    }
                     out = pit->second.constVal;
+                    if (tmeta.isDep)
+                        recordDepConstContract(tmeta.ownerModule, pit->second.constContractKey, out, file, out.embeddedModules);
                     return true;
                 }
                 if (pit == tmeta.props.end() && tmeta.astDecl != nullptr && (tmeta.astDecl->kind == AstTypeDeclKind::Object || tmeta.astDecl->kind == AstTypeDeclKind::Companion)) {
@@ -1944,7 +2070,7 @@ bool TypeChecker::evalConstExpr(const AstExpr& expr, TypeId expectedType, ConstV
                         if (ok && (!m_types.isValid(annotT) || cv.type == annotT)) {
                             if (tmeta.isDep) {
                                 std::string ckey = "const:" + m_types.get(targetTid).mangleName + "." + bf.name;
-                                recordDepConstContract(tmeta.ownerModule, ckey, cv, file);
+                                recordDepConstContract(tmeta.ownerModule, ckey, cv, file, cv.embeddedModules);
                             }
                             out = std::move(cv);
                             return true;
@@ -1974,10 +2100,9 @@ bool TypeChecker::evalConstExpr(const AstExpr& expr, TypeId expectedType, ConstV
         // 2. 按文件作用域解析可见的顶层 const val（尊重命名空间、import、as 别名与可见性）
         if (GlobalInfo* gb = lookupGlobalInFileMut(expr.name, file)) {
             if (gb->isConst && ensureGlobalConstEvaluated(*gb)) {
-                if (gb->isDep) {
-                    recordDepConstContract(gb->ownerModule, gb->constContractKey, gb->constVal, file);
-                }
                 out = gb->constVal;
+                if (gb->isDep)
+                    recordDepConstContract(gb->ownerModule, gb->constContractKey, out, file, out.embeddedModules);
                 return true;
             }
         }
@@ -2042,10 +2167,9 @@ bool TypeChecker::evalConstExpr(const AstExpr& expr, TypeId expectedType, ConstV
                         auto pit = tmeta.props.find(expr.name);
                         if (pit != tmeta.props.end() && pit->second.isConst) {
                             if (isFieldVisible(pit->second.visibility, pit->second.isPublishedApi) && ensurePropConstEvaluated(tmeta, pit->second)) {
-                                if (tmeta.isDep) {
-                                    recordDepConstContract(tmeta.ownerModule, pit->second.constContractKey, pit->second.constVal, file);
-                                }
                                 out = pit->second.constVal;
+                                if (tmeta.isDep)
+                                    recordDepConstContract(tmeta.ownerModule, pit->second.constContractKey, out, file, out.embeddedModules);
                                 return true;
                             }
                         } else if (tmeta.astDecl != nullptr) {
@@ -2076,7 +2200,7 @@ bool TypeChecker::evalConstExpr(const AstExpr& expr, TypeId expectedType, ConstV
                                 if (ok && (!m_types.isValid(annotT) || cv.type == annotT)) {
                                     if (tmeta.isDep) {
                                         std::string ckey = "const:" + m_types.get(targetObjTid).mangleName + "." + bf.name;
-                                        recordDepConstContract(tmeta.ownerModule, ckey, cv, file);
+                                        recordDepConstContract(tmeta.ownerModule, ckey, cv, file, cv.embeddedModules);
                                     }
                                     out = std::move(cv);
                                     return true;
@@ -2129,6 +2253,10 @@ bool TypeChecker::evalConstExpr(const AstExpr& expr, TypeId expectedType, ConstV
         if (!evalConstExpr(*expr.lhs, expectedType, lv, file) || !evalConstExpr(*expr.rhs, lv.type, rv, file)) {
             return false;
         }
+        out.embeddedModules = std::move(lv.embeddedModules);
+        for (auto& origin : rv.embeddedModules)
+            if (std::ranges::find(out.embeddedModules, origin) == out.embeddedModules.end())
+                out.embeddedModules.push_back(std::move(origin));
         if (lv.kind == ConstVal::Kind::String && rv.kind == ConstVal::Kind::String && expr.binaryOp == BinaryOp::Add) {
             out.kind = ConstVal::Kind::String;
             out.type = m_types.stringType();
@@ -2881,7 +3009,7 @@ TypeChecker::OperatorMatch TypeChecker::lookupInfixMethod(TypeId recvType, const
     // 查找外围接收者的成员扩展 infix fun（由内向外）
     for (size_t idx = m_state.enclosingThisStack.size(); idx > 0; --idx) {
         size_t ti = idx - 1;
-        const auto& tctx = m_state.enclosingThisStack[ti];
+        const EnclosingThisCtx tctx = m_state.enclosingThisStack[ti];
         if (!m_types.isValid(tctx.structType) || m_types.isNullable(tctx.structType)) {
             continue;
         }
@@ -3032,7 +3160,7 @@ TypeId TypeChecker::resolveTypeImpl(const AstTypeName& tn, const std::string& fi
         if (!m_types.isValid(retType)) {
             return m_types.invalidType();
         }
-        return wrapNullableIfNeeded(m_types.internFunction(pTypes, retType, true));
+        return wrapNullableIfNeeded(m_types.internFunction(pTypes, retType, true, tn.isSuspend));
     }
 
     if (tn.isFuncType) {
@@ -3049,7 +3177,7 @@ TypeId TypeChecker::resolveTypeImpl(const AstTypeName& tn, const std::string& fi
         if (!m_types.isValid(retType)) {
             return m_types.invalidType();
         }
-        return wrapNullableIfNeeded(m_types.internFunction(pTypes, retType));
+        return wrapNullableIfNeeded(m_types.internFunction(pTypes, retType, false, tn.isSuspend));
     }
 
     if (tn.name == "InlineArray") {
@@ -4618,6 +4746,8 @@ void TypeChecker::resolveSupertypesAndCheckInterfaces(HirModule& mod) {
                     im.slotRetSymTypes.push_back(rSym);
                 } else {
                     auto& dstSlot = im.slots[static_cast<size_t>(exIdx)];
+                    if (dstSlot.isSuspend != s.isSuspend)
+                        diagError(im.sourceFile, ast.loc, "incompatible inherited suspend contracts for '" + s.name + "'");
                     for (uint32_t dfid : s.inheritedDefaults) {
                         addUniqueFnId(dstSlot.inheritedDefaults, dfid);
                     }
@@ -4778,6 +4908,7 @@ void TypeChecker::resolveSupertypesAndCheckInterfaces(HirModule& mod) {
         for (const auto& m : ast.methods) {
             rejectAlignAnnotation(m.annotations, im.sourceFile);
             rejectInteropAnnotations(m.annotations, im.sourceFile);
+            validateSuspendFuncDecl(m, im.sourceFile, true);
             InterfaceMethodSig ms;
             ms.name = m.name;
             ms.loc = m.loc;
@@ -4785,6 +4916,7 @@ void TypeChecker::resolveSupertypesAndCheckInterfaces(HirModule& mod) {
             ms.isOverride = m.isOverride;
             ms.isOperator = m.isOperator;
             ms.isInfix = m.isInfix;
+            ms.isSuspend = m.isSuspend;
             ms.astDecl = &m;
             std::vector<SymTypeId> msParamSyms;
             for (const auto& p : m.params) {
@@ -4798,15 +4930,28 @@ void TypeChecker::resolveSupertypesAndCheckInterfaces(HirModule& mod) {
             ms.returnType = m.hasReturnType ? resolveTypeName(m.returnType, im.sourceFile) : (!m.strippedInferredReturnSig.empty() ? resolveLogicalTypeSignature(m.strippedInferredReturnSig, im.sourceFile) : m_types.unitType());
             SymTypeId msRetSym = (m.hasReturnType && m_symTypeActive) ? resolveSymTypeName(m.returnType, im.sourceFile) : independentConcreteSym(ms.returnType);
             int32_t mIdx = findSlotIn(im.slots, InterfaceSlotSpec::Kind::Method, m.name, ms.paramTypes);
+            if (mIdx >= 0 && im.slots[static_cast<size_t>(mIdx)].isSuspend != m.isSuspend) {
+                diagError(im.sourceFile, m.loc,
+                          std::string(m.isSuspend ? "suspend method '" : "non-suspend method '") + m.name + "' conflicts with inherited " + (im.slots[static_cast<size_t>(mIdx)].isSuspend ? "suspend" : "non-suspend") + " interface slot");
+            }
             if (mIdx < 0) {
                 mIdx = static_cast<int32_t>(im.slots.size());
-                im.slots.push_back(InterfaceSlotSpec{InterfaceSlotSpec::Kind::Method, m.name, iid, ms.paramTypes, ms.returnType, static_cast<uint32_t>(mIdx)});
+                InterfaceSlotSpec spec;
+                spec.kind = InterfaceSlotSpec::Kind::Method;
+                spec.name = m.name;
+                spec.declaringInterface = iid;
+                spec.paramTypes = ms.paramTypes;
+                spec.returnType = ms.returnType;
+                spec.slotIdx = static_cast<uint32_t>(mIdx);
+                spec.isSuspend = m.isSuspend;
+                im.slots.push_back(std::move(spec));
                 im.slotParamSymTypes.push_back(msParamSyms);
                 im.slotRetSymTypes.push_back(msRetSym);
             }
             ms.slotIdx = static_cast<uint32_t>(mIdx);
             im.slots[mIdx].declaringInterface = iid;
             im.slots[mIdx].declarationSlot = ms.slotIdx;
+            im.slots[mIdx].isSuspend = m.isSuspend;
             im.slotParamSymTypes[mIdx] = msParamSyms;
             im.slotRetSymTypes[mIdx] = msRetSym;
             if (m.body != nullptr || (im.isDep && m.hasStrippedDefaultBody)) {
@@ -4816,6 +4961,7 @@ void TypeChecker::resolveSupertypesAndCheckInterfaces(HirModule& mod) {
                 dsig.visibility = m.visibility;
                 dsig.isOperator = m.isOperator;
                 dsig.isInfix = m.isInfix;
+                dsig.isSuspend = m.isSuspend;
                 dsig.isClassMethod = true;
                 dsig.ownerStructType = iid;
                 dsig.loc = m.loc;
@@ -4828,6 +4974,7 @@ void TypeChecker::resolveSupertypesAndCheckInterfaces(HirModule& mod) {
                 dhf.sourceFile = im.sourceFile;
                 dhf.name = dsig.name;
                 dhf.isExprBody = m.isExprBody;
+                dhf.isSuspend = m.isSuspend;
                 dhf.isClassMethod = true;
                 dhf.ownerStructType = iid;
                 dhf.params.push_back(HirParam{0u, m.loc, "this", iid});
@@ -4869,6 +5016,11 @@ void TypeChecker::resolveSupertypesAndCheckInterfaces(HirModule& mod) {
                 diagError(im.sourceFile, ast.loc, "'fun interface' '" + m_types.nameOf(iid) + "' must have exactly one abstract method and no abstract properties");
             }
         }
+        // 逻辑视图共享同一运行时接口身份。每个声明在槽位确定后一次性投影给 HIR
+        auto& contracts = mod.interfaceSlots[m_types.get(iid).typeHash];
+        contracts.resize(im.slots.size());
+        for (const auto& slot : im.slots)
+            contracts.at(slot.slotIdx).isSuspend = slot.isSuspend;
         im.resolving = false;
         im.resolved = true;
     }
@@ -5638,6 +5790,7 @@ void TypeChecker::registerTypeMembers(TypeId tid, HirModule& mod) {
         }
         rejectAlignAnnotation(m.annotations, file);
         rejectInteropAnnotations(m.annotations, file);
+        validateSuspendFuncDecl(m, file, true);
         for (size_t pi = 0; pi < m.params.size(); ++pi) {
             rejectInteropAnnotations(m.params[pi].annotations, file);
         }
@@ -5673,7 +5826,7 @@ void TypeChecker::registerTypeMembers(TypeId tid, HirModule& mod) {
             if (auto pwIt = m_declParamNeedsWitness.find(&m); pwIt != m_declParamNeedsWitness.end()) {
                 gft.paramNeedsWitness = pwIt->second;
             }
-            meta.genericMethods[m.name].push_back(std::move(gft));
+            registerGenericOverload(meta.genericMethods[m.name], std::move(gft));
             continue;
         }
         if (m.hasReceiver) {
@@ -5690,6 +5843,7 @@ void TypeChecker::registerTypeMembers(TypeId tid, HirModule& mod) {
             msig.isOperator = m.isOperator;
             msig.isInfix = m.isInfix;
             msig.isInline = m.isInline;
+            msig.isSuspend = m.isSuspend;
             msig.isPublishedApi = hasPublishedApiAnnotation(m.annotations, m.visibility, file);
             msig.isStructMethod = !isClass;
             msig.isClassMethod = isClass;
@@ -5714,6 +5868,7 @@ void TypeChecker::registerTypeMembers(TypeId tid, HirModule& mod) {
             mhf.sourceFile = file;
             mhf.name = msig.name;
             mhf.isInline = m.isInline;
+            mhf.isSuspend = m.isSuspend;
             mhf.isPublishedApi = msig.isPublishedApi;
             mhf.paramIsNoinline = {false, false};
             mhf.paramIsCrossinline = {false, false};
@@ -5776,7 +5931,11 @@ void TypeChecker::registerTypeMembers(TypeId tid, HirModule& mod) {
             if (m_funcChecked.size() <= mid) {
                 m_funcChecked.resize(mid + 1, false);
             }
-            meta.memberExtFuncs[m.name].push_back(mid);
+            auto& overloads = meta.memberExtFuncs[m.name];
+            for (auto prev : overloads)
+                if (m_funcSigs[prev].paramTypes == m_funcSigs[mid].paramTypes)
+                    diagError(file, m.loc, "conflicting overloads for member extension '" + m.name + "'");
+            overloads.push_back(mid);
             continue;
         }
         if ((isClass || isEnum) && m.isMutating) {
@@ -5798,6 +5957,7 @@ void TypeChecker::registerTypeMembers(TypeId tid, HirModule& mod) {
         msig.isOperator = m.isOperator;
         msig.isInfix = m.isInfix;
         msig.isInline = m.isInline;
+        msig.isSuspend = m.isSuspend;
         msig.isPublishedApi = hasPublishedApiAnnotation(m.annotations, m.visibility, file);
         msig.isStructMethod = !isClass;
         msig.isClassMethod = isClass;
@@ -5823,6 +5983,7 @@ void TypeChecker::registerTypeMembers(TypeId tid, HirModule& mod) {
         mhf.sourceFile = file;
         mhf.name = msig.name;
         mhf.isInline = m.isInline;
+        mhf.isSuspend = m.isSuspend;
         mhf.isPublishedApi = msig.isPublishedApi;
         mhf.paramIsNoinline.push_back(false);
         mhf.paramIsCrossinline.push_back(false);
@@ -5918,6 +6079,8 @@ void TypeChecker::registerTypeMembers(TypeId tid, HirModule& mod) {
         } else if (m.name == "toString" && m.params.empty()) {
             meta.toStringFuncId = mid;
         }
+        if (m.isSuspend && (meta.equalsFuncId == mid || meta.hashCodeFuncId == mid || meta.toStringFuncId == mid))
+            diagError(file, m.loc, "object protocol method '" + m.name + "' cannot be marked 'suspend'");
     }
 }
 
@@ -6424,6 +6587,7 @@ void TypeChecker::collectAndCheckTypes(HirModule& mod) {
         const std::string fOwnerNs = (ffs != nullptr) ? ffs->namespaceName : m_moduleName;
         const uint32_t fOwnerFid = (ffs != nullptr) ? ffs->fileId : 0u;
         const bool fIsDep = (ffs != nullptr && ffs->isDep);
+        validateSuspendFuncDecl(f, file, false);
         if (!f.typeParams.empty()) {
             for (const auto& ann : f.annotations) {
                 if (ann.name == "Native") {
@@ -6442,11 +6606,7 @@ void TypeChecker::collectAndCheckTypes(HirModule& mod) {
             gft.ownerNamespace = fOwnerNs;
             gft.ownerFileId = fOwnerFid;
             gft.isDep = fIsDep;
-            if (f.hasReceiver) {
-                m_genericExtFuncs[f.name].push_back(std::move(gft));
-            } else {
-                m_genericFuncs[f.name].push_back(std::move(gft));
-            }
+            registerGenericOverload((f.hasReceiver ? m_genericExtFuncs : m_genericFuncs)[f.name], std::move(gft));
             continue;
         }
         FuncSig sig;
@@ -6458,6 +6618,7 @@ void TypeChecker::collectAndCheckTypes(HirModule& mod) {
         sig.isOperator = f.isOperator;
         sig.isInfix = f.isInfix;
         sig.isInline = f.isInline;
+        sig.isSuspend = f.isSuspend;
         sig.isPublishedApi = hasPublishedApiAnnotation(f.annotations, f.visibility, file);
         sig.loc = f.loc;
         sig.astDecl = &f;
@@ -6472,6 +6633,7 @@ void TypeChecker::collectAndCheckTypes(HirModule& mod) {
         hf.ownerNamespace = fOwnerNs;
         hf.name = f.name;
         hf.isInline = f.isInline;
+        hf.isSuspend = f.isSuspend;
         hf.isPublishedApi = sig.isPublishedApi;
         hf.isPrelude = f.isPrelude;
         hf.isTestEntry = f.isTestEntry;
@@ -7468,6 +7630,7 @@ void TypeChecker::checkInterfaceDefaults(HirModule& mod) {
             m_state.currentStructType = iid;
             m_state.inClass = true;
             m_state.inStructMutating = false;
+            m_state.inSuspend = m.isSuspend;
             m_state.currentReturnType = m_funcSigs[funcId].returnType;
             m_state.currentReturnSym = m_funcSigs[funcId].returnSymType;
             const std::vector<SymTypeId> paramSyms = m_funcSigs[funcId].paramSymTypes;
@@ -7780,7 +7943,7 @@ TypeChecker::ExtPropMatch TypeChecker::lookupExtensionProp(TypeId recvType, cons
     // 1. 先查当前 enclosingThisStack 中的成员扩展属性（由内向外）
     for (size_t idx = m_state.enclosingThisStack.size(); idx > 0; --idx) {
         size_t ti = idx - 1;
-        const auto& tctx = m_state.enclosingThisStack[ti];
+        const EnclosingThisCtx tctx = m_state.enclosingThisStack[ti];
         if (!m_types.isValid(tctx.structType) || m_types.isNullable(tctx.structType)) {
             continue;
         }
@@ -8030,7 +8193,7 @@ TypeChecker::ExtFuncMatch TypeChecker::resolveExtensionCall(TypeId recvType, con
                 checkFunction(chosen, *m_hirMod);
             }
             if (isMemberExt && isReceiverBlockedByDslMarker(dispatchIdx)) {
-                const auto& tctx = m_state.enclosingThisStack[dispatchIdx];
+                const EnclosingThisCtx tctx = m_state.enclosingThisStack[dispatchIdx];
                 diagError(m_currentFile, loc, "implicit access to member extension function '" + fnName + "' on outer receiver '" + tctx.typeLabel + "' is forbidden by @DslMarker; use 'this@" + tctx.typeLabel + "' explicitly");
             }
             res.found = true;
@@ -8053,7 +8216,7 @@ TypeChecker::ExtFuncMatch TypeChecker::resolveExtensionCall(TypeId recvType, con
     // 1. 成员扩展函数（由内向外）
     for (size_t idx = m_state.enclosingThisStack.size(); idx > 0; --idx) {
         size_t ti = idx - 1;
-        const auto& tctx = m_state.enclosingThisStack[ti];
+        const EnclosingThisCtx tctx = m_state.enclosingThisStack[ti];
         if (!m_types.isValid(tctx.structType) || m_types.isNullable(tctx.structType)) {
             continue;
         }
@@ -8191,6 +8354,7 @@ void TypeChecker::validateTypeInterfaceOverrides(StructMeta& meta, HirModule& mo
         std::vector<TypeId> paramTypes;
         TypeId returnType = INVALID_TYPE_ID;
         TypeId firstIface = INVALID_TYPE_ID;
+        bool isSuspend = false;
         std::vector<uint32_t> defaultFuncIds;
         StructMeta::MemberOrigin origin{};
         std::vector<size_t> delegateIndices;
@@ -8230,11 +8394,14 @@ void TypeChecker::validateTypeInterfaceOverrides(StructMeta& meta, HirModule& mo
                 as.paramTypes = sl.paramTypes;
                 as.returnType = sl.returnType;
                 as.firstIface = diid;
+                as.isSuspend = sl.isSuspend;
                 as.origin = {sl.declaringInterface, sl.declarationSlot};
                 aggSlots.push_back(std::move(as));
                 aidx = static_cast<int32_t>(aggSlots.size()) - 1;
             }
             auto& target = aggSlots[static_cast<size_t>(aidx)];
+            if (target.isSuspend != sl.isSuspend)
+                diagError(file, stAst.loc, "incompatible inherited suspend contracts for '" + sl.name + "'");
             if (target.returnType != sl.returnType) {
                 diagError(file, stAst.loc, "incompatible inherited return types for '" + sl.name + "'");
             }
@@ -8263,6 +8430,11 @@ void TypeChecker::validateTypeInterfaceOverrides(StructMeta& meta, HirModule& mo
                 const auto& msig = m_funcSigs[foundMid];
                 if (!msig.isOverride) {
                     diagError(file, msig.loc, "method '" + as.name + "' implementing interface '" + m_types.nameOf(as.firstIface) + "' must be marked 'override'");
+                }
+                if (msig.isSuspend != as.isSuspend) {
+                    diagError(file, msig.loc,
+                              std::string(as.isSuspend ? "non-suspend method '" : "suspend method '") + as.name + "' cannot override " + (as.isSuspend ? "suspend" : "non-suspend") + " method from interface '" +
+                                  m_types.nameOf(as.firstIface) + "'");
                 }
                 if (msig.returnType != as.returnType && m_types.isValid(msig.returnType) && m_types.isValid(as.returnType)) {
                     diagError(file, msig.loc, "return type of overriding method '" + as.name + "' does not match interface '" + m_types.nameOf(as.firstIface) + "'");
@@ -8336,6 +8508,8 @@ void TypeChecker::validateTypeInterfaceOverrides(StructMeta& meta, HirModule& mo
                 m_funcSigs[fwdId].visibility = method->astDecl->visibility;
                 m_funcSigs[fwdId].isOperator = method->isOperator;
                 m_funcSigs[fwdId].isInfix = method->isInfix;
+                m_funcSigs[fwdId].isSuspend = method->isSuspend;
+                mod.functions[fwdId].isSuspend = method->isSuspend;
                 for (size_t pi = 0; pi < method->paramDefaults.size(); ++pi)
                     m_funcSigs[fwdId].paramDefaults[pi + 1u] = method->paramDefaults[pi];
                 as.resolvedFuncId = fwdId;
@@ -10736,6 +10910,11 @@ TypeId TypeChecker::checkLocalOrAnonType(const AstTypeDecl& decl, bool isAnonymo
 
     TypeId tid = m_typeOrder[prevTypeCount];
     m_state.createdLocalTypes.push_back(tid);
+    for (const auto& scope : m_state.localFuncScopes)
+        for (const auto& [name, ids] : scope) {
+            auto& visible = m_hirMod->localTypeFunctions[tid];
+            visible.insert(visible.end(), ids.begin(), ids.end());
+        }
     m_structs[tid].enclosingSymScope = currentSymDeclScope();
 
     // 先推入捕获屏障再注册与推断成员（确保无类型注解的属性初值也能捕获外层 val/参数）
@@ -10930,6 +11109,7 @@ void TypeChecker::checkFunction(uint32_t funcId, HirModule& mod) {
         fillFuncLogicalKeysFromSym(mod.functions[funcId], fsig.paramSymTypes, fsig.returnSymType, false);
     }
     m_state = FuncCheckState{};
+    m_state.inSuspend = m_funcSigs[funcId].isSuspend;
     m_state.inPublicInline = (m_funcSigs[funcId].isInline && m_funcSigs[funcId].visibility == AstVisibility::Public);
     const bool isFromCurrentMod = m_funcSigs[funcId].ownerModule.empty() || m_funcSigs[funcId].ownerModule == m_moduleName;
     if (!m_funcSigs[funcId].isDep && isFromCurrentMod && (m_state.inPublicInline || m_funcSigs[funcId].isPublishedApi)) {
@@ -11205,9 +11385,9 @@ void TypeChecker::checkDeclarations(const std::vector<ModuleFileInput>& files, H
     m_ifaceOrder.clear();
     m_ownedAnonDecls.clear();
     m_localFuncs.clear();
+    m_builtinCoroFuncs.clear();
     m_varBoxClasses.clear();
     m_samWrappers.clear();
-    m_nextLocalFuncId = 0;
     m_nextLambdaId = 1;
     m_nextBoxClassId = 1;
     m_nextSamClassId = 1;

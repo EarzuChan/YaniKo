@@ -1,3 +1,4 @@
+#include "core/coro.h"
 #include "core/module_instance.h"
 #include "core/hot_swap_txn.h"
 #include "core/space_internal.h"
@@ -348,22 +349,14 @@ void ykrt_gc_scan_value(const void* base, const YkTypeDesc* td, YkRootVisitFn vi
     if (base == NULL || td == NULL || visitor == NULL) {
         return;
     }
-    switch (td->kind) {
-    case YK_TYPE_STRING:
-    case YK_TYPE_ANYREF:
-    case YK_TYPE_NATIVE_WRAPPER:
-    case YK_TYPE_INTERFACE:
-    case YK_TYPE_CLASS:
-    case YK_TYPE_CLOSURE:
-    case YK_TYPE_RAW_ARRAY:
-    case YK_TYPE_CALLBACK_HANDLE: {
+    if (ykrt_is_ref_kind(td->kind)) {
         void* obj = NULL;
         memcpy(&obj, base, sizeof(void*));
-        if (obj != NULL) {
+        if (obj)
             visitor(ctx, obj);
-        }
-        break;
+        return;
     }
+    switch (td->kind) {
     case YK_TYPE_NULLABLE_VALUE: {
         uint8_t has = *((const uint8_t*)base + td->nullable_has_offset);
         if (has != 0u && td->elem_desc != NULL) {
@@ -420,28 +413,28 @@ void ykrt_gc_scan_value(const void* base, const YkTypeDesc* td, YkRootVisitFn vi
     }
 }
 
-static void gc_mark_children(YkSpace* space, const YkObjHeader* hdr) {
+void ykrt_gc_scan_object(const YkObjHeader* hdr, YkRootVisitFn visitor, YkVersionVisitFn version, void* ctx) {
     const YkTypeDesc* td = ykrt_obj_type_desc(hdr);
     if (td == NULL) {
         return;
     }
     if (td->aot_inst_id != 0u) {
-        gc_mark_aot_instance(space, td->aot_inst_id);
+        version(ctx, NULL, td->aot_inst_id);
     } else if (td->vm_module != NULL) {
-        gc_mark_vm_version(space, td->vm_module);
+        version(ctx, td->vm_module, 0u);
     }
     if (td->kind == YK_TYPE_CLOSURE) {
         const YkClosure* c = (const YkClosure*)hdr;
         if (c->origin == YK_CLOSURE_ORIGIN_AOT) {
-            gc_mark_aot_instance(space, c->aot_inst_id);
+            version(ctx, NULL, c->aot_inst_id);
         } else if (c->origin == YK_CLOSURE_ORIGIN_VM && c->vm_ctx != NULL) {
-            gc_mark_vm_version(space, ((const YkVmClosureCtxHeader*)c->vm_ctx)->version);
+            version(ctx, ((const YkVmClosureCtxHeader*)c->vm_ctx)->version, 0u);
         }
     }
     if (td->kind == YK_TYPE_HOST_CLOSURE_ENV) {
         const YkHostClosureEnv* env = (const YkHostClosureEnv*)hdr;
         for (uint32_t idx = 0u; idx < env->captured_ref_count; ++idx) {
-            gc_mark_object(space, env->captured_refs[idx]);
+            visitor(ctx, env->captured_refs[idx]);
         }
         return;
     }
@@ -450,7 +443,7 @@ static void gc_mark_children(YkSpace* space, const YkObjHeader* hdr) {
         if (arr->length > 0u && td->elem_desc != NULL && td->elem_stride > 0u) {
             const uint8_t* data = (const uint8_t*)arr + arr->data_offset;
             for (uint32_t idx = 0u; idx < arr->length; ++idx) {
-                ykrt_gc_scan_value(data + ((size_t)idx * (size_t)td->elem_stride), td->elem_desc, gc_root_visitor, space);
+                ykrt_gc_scan_value(data + ((size_t)idx * (size_t)td->elem_stride), td->elem_desc, visitor, ctx);
             }
         }
         return;
@@ -459,11 +452,11 @@ static void gc_mark_children(YkSpace* space, const YkObjHeader* hdr) {
         for (uint32_t ri = 0u; ri < td->ref_offset_count; ++ri) {
             void* child = NULL;
             memcpy(&child, (const uint8_t*)hdr + td->ref_offsets[ri], sizeof(void*));
-            gc_mark_object(space, child);
+            visitor(ctx, child);
         }
     }
     if (td->sub_field_count > 0u && td->sub_fields != NULL) {
-        gc_scan_sub_fields((const uint8_t*)hdr, td->sub_field_count, td->sub_fields, gc_root_visitor, space);
+        gc_scan_sub_fields((const uint8_t*)hdr, td->sub_field_count, td->sub_fields, visitor, ctx);
     }
 }
 
@@ -471,7 +464,7 @@ static void gc_drain_mark_stack(YkSpace* space) {
     for (;;) {
         while (space->gc_mark_top > 0u) {
             const YkObjHeader* hdr = space->gc_mark_stack[--space->gc_mark_top];
-            gc_mark_children(space, hdr);
+            ykrt_gc_scan_object(hdr, gc_root_visitor, gc_version_visitor, space);
         }
         if (space->gc_version_top == 0u) {
             break;
@@ -634,6 +627,7 @@ static void gc_mark_all_roots(YkSpace* space) {
     }
 
     /* 4. 回调 VM 扫描常量串表、VM 全局变量与活跃寄存器/聚合帧根 */
+    ykrt_coro_scan_roots(space, gc_root_visitor, gc_version_visitor, space);
     ykrt_scan_vm_roots(space, gc_root_visitor, gc_version_visitor, space);
 }
 

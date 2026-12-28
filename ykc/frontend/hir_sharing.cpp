@@ -7,10 +7,10 @@ namespace yk {
 std::string TypeChecker::instanceKey(const void* decl, const std::vector<TypeId>& args, TypeId owner) const {
     std::string key = std::to_string(reinterpret_cast<uintptr_t>(decl));
     if (m_types.isValid(owner))
-        key += ":" + logicalSignature(owner);
+        key += ":" + typeSignature(owner, SignatureUse::Identity);
     key += "/";
     for (auto t : args)
-        key += ":" + logicalSignature(t);
+        key += ":" + typeSignature(t, SignatureUse::Identity);
     return key;
 }
 
@@ -65,9 +65,13 @@ AstTypeName TypeChecker::symbolicArgument(TypeId type) const {
     if (auto p = m_parameters.find(base); p != m_parameters.end())
         result.name = p->second;
     else if (info.kind == TypeKind::Function) {
-        result.isFuncType = true;
-        for (auto arg : info.funcParamTypes)
-            result.funcParamTypes.push_back(symbolicArgument(arg));
+        result.isSuspend = info.isSuspend;
+        result.isReceiverFuncType = info.isReceiverFunc;
+        result.isFuncType = !info.isReceiverFunc;
+        if (info.isReceiverFunc)
+            result.receiverType = std::make_shared<AstTypeName>(symbolicArgument(info.funcParamTypes.front()));
+        for (size_t i = info.isReceiverFunc ? 1 : 0; i < info.funcParamTypes.size(); ++i)
+            result.funcParamTypes.push_back(symbolicArgument(info.funcParamTypes[i]));
         result.funcReturnType = std::make_shared<AstTypeName>(symbolicArgument(info.funcReturnType));
     } else {
         result.name = info.genericBaseName.empty() ? m_types.nameOf(base) : info.genericBaseName;
@@ -416,7 +420,7 @@ void TypeChecker::compareInstances(HirModule& mod, SharingPlan& plan) {
                 auto op = e.kind;
                 if (op == K::MethodCall && e.object && m_types.isReference(e.object->type) && e.callArgs.empty() && e.symbolId < m_funcSigs.size()) {
                     auto& method = m_funcSigs[e.symbolId];
-                    if (method.isClassMethod && !method.isExtension && !method.isMutating && method.astDecl) {
+                    if (method.isClassMethod && !method.isExtension && !method.isMutating && !method.isSuspend && method.astDecl) {
                         if (method.astDecl->name == "hashCode" && e.type == m_types.intType())
                             op = K::AnyHashCode;
                         if (method.astDecl->name == "toString" && e.type == m_types.stringType())
@@ -428,7 +432,7 @@ void TypeChecker::compareInstances(HirModule& mod, SharingPlan& plan) {
                     if (receiver && m_types.isReference(receiver->type))
                         op = op == K::Equals ? K::AnyEquals : K::AnyHashCode;
                 }
-                v.push_back(static_cast<uint64_t>(op));
+                v.push_back(static_cast<uint64_t>(op) | (mod.suspends(e, m_types) ? (uint64_t{1} << 63) : 0));
                 if (m_types.isValid(e.type) && !m_types.isReference(e.type))
                     v.push_back(m_types.get(e.type).typeHash);
                 if (e.kind == K::StructConstruct || e.kind == K::Call || op == K::MethodCall || (e.kind == K::PropGetCall && !e.isVirtualProp)) {

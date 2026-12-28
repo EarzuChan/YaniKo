@@ -1,0 +1,26 @@
+namespace coro_ui
+
+import coro_io.*
+
+class UiTarget
+
+public fun setupCheck(): Int {
+    remember<UiTarget>("other")
+    return 13
+}
+
+public suspend fun later(): Int {
+    val run = makeAction(2)
+    __yk_proto_yield()
+    return run(4)
+}
+
+public suspend fun cleanupOnly() {
+    defer { record(5) }
+    __yk_proto_yield()
+}
+
+public suspend fun independent(): Int {
+    __yk_proto_yield()
+    return 13
+}

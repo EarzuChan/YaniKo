@@ -1,7 +1,10 @@
 #include "common/types.hpp"
+#include "yaniko/aot.h"
+#include "yaniko/detail/type_id.h"
 
 #include <algorithm>
 #include <cctype>
+#include <unordered_set>
 
 namespace yk {
 
@@ -17,12 +20,7 @@ uint32_t alignUpU32(uint32_t v, uint32_t a) {
 } // namespace
 
 uint64_t TypeTable::computeTypeHash(const std::string& canonicalName) {
-    uint64_t h = 14695981039346656037ULL;
-    for (unsigned char ch : canonicalName) {
-        h ^= static_cast<uint64_t>(ch);
-        h *= 1099511628211ULL;
-    }
-    return h;
+    return yk_type_id_of(canonicalName.data(), canonicalName.size());
 }
 
 TypeTable::TypeTable() {
@@ -72,20 +70,7 @@ TypeTable::TypeTable() {
     m_types[m_anyRef].refOffsets.push_back(0u);
     m_nativeHandle = addBuiltin(TypeKind::NativeHandle, "NativeHandle", 8u, 8u, true);
     m_types[m_nativeHandle].refOffsets.push_back(0u);
-    {
-        TypeId twId = static_cast<TypeId>(m_types.size());
-        TypeInfo tw;
-        tw.id = twId;
-        tw.kind = TypeKind::TypeWitness;
-        tw.name = "$TypeWitness";
-        tw.mangleName = "$TypeWitness";
-        tw.typeHash = computeTypeHash("$TypeWitness");
-        tw.size = 24u;
-        tw.align = 8u;
-        tw.hasRefs = false;
-        m_types.push_back(std::move(tw));
-        m_typeWitness = twId;
-    }
+    m_typeWitness = addBuiltin(TypeKind::TypeWitness, YK_TYPE_WITNESS_NAME, sizeof(YkTypeWitness), alignof(YkTypeWitness), false);
 }
 
 TypeId TypeTable::addBuiltin(TypeKind kind, std::string name, uint32_t size, uint32_t align, bool hasRefs) {
@@ -230,6 +215,40 @@ TypeId TypeTable::internRange(TypeId elemType) {
     return id;
 }
 
+// 签名只展开类型实参，传值边界还要核对值类型字段。类的属性与方法各自按导出契约检查
+bool TypeTable::containsSuspendValue(TypeId root, TypeTraversal traversal) const {
+    std::unordered_set<TypeId> visited;
+    auto walk = [&](auto& self, TypeId id) -> bool {
+        if (!isValid(id))
+            return false;
+        const auto& t = get(id);
+        if (t.isSuspend)
+            return true;
+        const bool container = t.kind == TypeKind::Nullable || t.kind == TypeKind::InlineArray || t.kind == TypeKind::RawArray || t.isBuiltinArray;
+        const bool fields = traversal == TypeTraversal::Value && (t.kind == TypeKind::Struct || !t.enumVariants.empty());
+        if (!container && !fields && t.kind != TypeKind::Function && t.genericDisplayArgs.empty())
+            return false;
+        if (!visited.insert(id).second)
+            return false;
+        auto child = [&](TypeId type) { return self(self, type); };
+        if (std::ranges::any_of(t.genericDisplayArgs, child))
+            return true;
+        if (t.kind == TypeKind::Function)
+            return child(t.funcReturnType) || std::ranges::any_of(t.funcParamTypes, child);
+        if (container)
+            return child(t.elemType);
+        if (!fields)
+            return false;
+        if (t.kind == TypeKind::Struct)
+            return std::ranges::any_of(t.fields, child, &StructFieldInfo::type);
+        for (const auto& variant : t.enumVariants)
+            if (std::ranges::any_of(variant.fields, child, &EnumVariantFieldInfo::type))
+                return true;
+        return false;
+    };
+    return walk(walk, root);
+}
+
 TypeId TypeTable::internNullable(TypeId elemType) {
     if (elemType == INVALID_TYPE_ID) {
         return INVALID_TYPE_ID;
@@ -255,7 +274,9 @@ TypeId TypeTable::internNullable(TypeId elemType) {
     TypeInfo ti;
     ti.id = id;
     ti.kind = TypeKind::Nullable;
-    ti.name = innerAfter.name + "?";
+    bool grouped = innerAfter.kind == TypeKind::Function && containsSuspendValue(elemType, TypeTraversal::Signature);
+    auto nullable = [&](const std::string& inner) { return grouped ? "(" + inner + ")?" : inner + "?"; };
+    ti.name = nullable(innerAfter.name);
     ti.mangleName = innerAfter.mangleName + "?";
     ti.typeHash = innerAfter.typeHash;
     ti.elemType = elemType;
@@ -290,7 +311,7 @@ TypeId TypeTable::internNullable(TypeId elemType) {
     return id;
 }
 
-TypeId TypeTable::internFunction(const std::vector<TypeId>& paramTypes, TypeId returnType, bool isReceiverFunc) {
+TypeId TypeTable::internFunction(const std::vector<TypeId>& paramTypes, TypeId returnType, bool isReceiverFunc, bool isSuspend) {
     if (!isValid(returnType)) {
         return INVALID_TYPE_ID;
     }
@@ -299,7 +320,7 @@ TypeId TypeTable::internFunction(const std::vector<TypeId>& paramTypes, TypeId r
             return INVALID_TYPE_ID;
         }
     }
-    std::string key = isReceiverFunc ? "R(" : "(";
+    std::string key = std::string(isSuspend ? "S" : "") + (isReceiverFunc ? "R(" : "(");
     for (size_t i = 0; i < paramTypes.size(); ++i) {
         if (i > 0) {
             key += ",";
@@ -317,37 +338,7 @@ TypeId TypeTable::internFunction(const std::vector<TypeId>& paramTypes, TypeId r
     ti.id = id;
     ti.kind = TypeKind::Function;
     ti.isReceiverFunc = isReceiverFunc && !paramTypes.empty();
-    if (ti.isReceiverFunc) {
-        ti.name = get(paramTypes[0]).name + ".(";
-        ti.mangleName = "FR" + std::to_string(paramTypes.size()) + "_";
-        for (size_t i = 0; i < paramTypes.size(); ++i) {
-            if (i > 0) {
-                ti.mangleName += "_";
-            }
-            if (i > 1) {
-                ti.name += ", ";
-            }
-            if (i >= 1) {
-                ti.name += get(paramTypes[i]).name;
-            }
-            ti.mangleName += get(paramTypes[i]).mangleName;
-        }
-        ti.name += ") -> " + get(returnType).name;
-    } else {
-        ti.name = "(";
-        ti.mangleName = "F" + std::to_string(paramTypes.size()) + "_";
-        for (size_t i = 0; i < paramTypes.size(); ++i) {
-            if (i > 0) {
-                ti.name += ", ";
-                ti.mangleName += "_";
-            }
-            ti.name += get(paramTypes[i]).name;
-            ti.mangleName += get(paramTypes[i]).mangleName;
-        }
-        ti.name += ") -> " + get(returnType).name;
-    }
-    ti.mangleName += "_R_" + get(returnType).mangleName;
-    ti.typeHash = computeTypeHash("fn:" + ti.name);
+    ti.isSuspend = isSuspend;
     ti.size = 8u;
     ti.align = 8u;
     ti.hasRefs = true;
@@ -355,6 +346,37 @@ TypeId TypeTable::internFunction(const std::vector<TypeId>& paramTypes, TypeId r
     ti.funcParamTypes = paramTypes;
     ti.funcReturnType = returnType;
     m_types.push_back(std::move(ti));
+
+    auto& fn = m_types[id];
+    const bool experimental = containsSuspendValue(id, TypeTraversal::Signature);
+    auto display = [&](TypeId type) {
+        const auto& info = get(type);
+        if (experimental && info.kind == TypeKind::Nullable && get(info.elemType).kind == TypeKind::Function)
+            return "(" + get(info.elemType).name + ")?";
+        return info.name;
+    };
+    if (isSuspend)
+        fn.name = "suspend ";
+    if (fn.isReceiverFunc)
+        fn.name += display(fn.funcParamTypes[0]) + ".";
+    fn.name += "(";
+    const size_t first = fn.isReceiverFunc ? 1 : 0;
+    for (size_t i = first; i < fn.funcParamTypes.size(); ++i)
+        fn.name += (i == first ? "" : ", ") + display(fn.funcParamTypes[i]);
+    fn.name += ") -> " + display(returnType);
+
+    if (experimental) {
+        // 嵌套函数的可空层次不能由显示名或末尾问号推断。复用完整逻辑类型键作为实验实例的物理标识
+        fn.mangleName = "F" + logicalTypeKey(id, false);
+        fn.typeHash = computeTypeHash("fn:" + fn.mangleName);
+    } else {
+        // ABI 29 的普通函数维持既有编码
+        fn.mangleName = std::string(fn.isReceiverFunc ? "FR" : "F") + std::to_string(fn.funcParamTypes.size()) + "_";
+        for (size_t i = 0; i < fn.funcParamTypes.size(); ++i)
+            fn.mangleName += (i ? "_" : "") + get(fn.funcParamTypes[i]).mangleName;
+        fn.mangleName += "_R_" + get(returnType).mangleName;
+        fn.typeHash = computeTypeHash("fn:" + fn.name);
+    }
     m_funcCache.emplace(std::move(key), id);
     return id;
 }
@@ -659,7 +681,7 @@ std::string TypeTable::logicalTypeKey(TypeId id, bool stripPriv, LogicalTypeOver
     case TypeKind::RawArray:
         return "RawArray<" + logicalTypeKey(ti.elemType, stripPriv, overrideFn, overrideCtx) + ">";
     case TypeKind::Function: {
-        std::string s = ti.isReceiverFunc ? "recv(" : "(";
+        std::string s = std::string(ti.isSuspend ? "suspend " : "") + (ti.isReceiverFunc ? "recv(" : "(");
         for (size_t i = 0; i < ti.funcParamTypes.size(); ++i) {
             if (i > 0) {
                 s += ",";
@@ -1089,9 +1111,9 @@ bool TypeTable::isSubtype(TypeId sub, TypeId sup) const {
             }
         }
     }
-    // Scope.(P1...) -> R 与 (Scope, P1...) -> R 在类型系统与 ABI 上互相兼容
+    // Scope.(P1...) -> R 与 (Scope, P1...) -> R 在类型系统与 ABI 上互相兼容，但 suspend 与非 suspend 严格不互通
     if (subInfo.kind == TypeKind::Function && supInfo.kind == TypeKind::Function) {
-        if (subInfo.funcReturnType == supInfo.funcReturnType && subInfo.funcParamTypes == supInfo.funcParamTypes) {
+        if (subInfo.isSuspend == supInfo.isSuspend && subInfo.funcReturnType == supInfo.funcReturnType && subInfo.funcParamTypes == supInfo.funcParamTypes) {
             return true;
         }
     }
@@ -1179,7 +1201,7 @@ std::string TypeTable::hostTypeSigOf(TypeId id) const {
     case TypeKind::Range:
         return "Range<" + hostTypeSigOf(ti.elemType) + ">";
     case TypeKind::Function: {
-        std::string s = "Fn(";
+        std::string s = ti.isSuspend ? "SuspendFn(" : "Fn(";
         for (size_t i = 0; i < ti.funcParamTypes.size(); ++i) {
             if (i > 0) {
                 s += ",";

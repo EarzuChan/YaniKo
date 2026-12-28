@@ -1,5 +1,6 @@
 #include "core/type_sig.h"
 #include "core/host_call.h"
+#include "yaniko/detail/type_id.h"
 
 #include <stdarg.h>
 #include <stdio.h>
@@ -432,16 +433,7 @@ static int sig_instance_mangle(const YkSpace* space, const YkContractScope* scop
 }
 
 static uint64_t sig_prefixed_type_hash(const char* prefix, const YkSigMangle* m) {
-    uint64_t h = 14695981039346656037ULL;
-    for (const char* p = prefix; *p != '\0'; ++p) {
-        h ^= (uint8_t)*p;
-        h *= 1099511628211ULL;
-    }
-    for (size_t i = 0u; i < m->len; ++i) {
-        h ^= (uint8_t)m->buf[i];
-        h *= 1099511628211ULL;
-    }
-    return h;
+    return yk_type_id_append(yk_type_id_of(prefix, strlen(prefix)), m->buf, m->len);
 }
 
 /* 值类型元素数组的运行时类型标识（引用元素数组返回 0：元素类型被擦除） */

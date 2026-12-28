@@ -1,4 +1,5 @@
 #include "host_groups.h"
+#include "../coroutine/workflow.h"
 #include "c11_host_suite.h"
 #include "yaniko/aot.h"
 #include "yaniko/bind.hpp"
@@ -7075,6 +7076,12 @@ int main(int argc, char** argv) {
         {"signatures", [](const char*) { return runSignaturesTests(); }},
         {"artifacts", [](const char*) { return runArtifactsTests(); }},
         {"dev-recovery", [](const char*) { return runDevRecoveryTests(); }},
+        {"coroutine-workflow", [](const char*) { return run_coroutine_workflow(1, 1) + run_coroutine_workflow(1, 0) + run_coroutine_workflow(0, 1) + run_coroutine_workflow(0, 0); }},
+        {"coroutine-completion", [](const char*) { return runCoroutineCompletionTests(); }},
+        {"coroutine-witness", [](const char*) { return runCoroutineWitnessTests(); }},
+        {"coroutine-execution", [](const char*) { return runCoroutineExecutionTests(); }},
+        {"coroutine-lifecycle", [](const char*) { return runCoroutineLifecycleTests(); }},
+        {"coroutine-hotswap", [](const char*) { return runCoroutineHotSwapTests(); }},
         {"hotswap-b", [](const char*) { return runHotSwapBMatrixTests(); }},
     };
     if (argc == 2 && std::string(argv[1]) == "--list") {

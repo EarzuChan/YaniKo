@@ -47,6 +47,7 @@ struct SymTypeNode {
     // 形参的上界排除了可空实参，去空后就是自身
     bool isNonNullParam = false;
     bool isReceiverFunc = false;
+    bool isSuspendFunc = false;
     SymDeclId paramDecl = INVALID_SYM_DECL_ID;
     uint32_t paramIndex = 0u;
     uint32_t arrayLen = 0u;
@@ -315,11 +316,11 @@ public:
         return addNode(std::move(key), std::move(n));
     }
 
-    SymTypeId internFunction(bool isReceiver, const std::vector<SymTypeId>& params, SymTypeId ret) {
+    SymTypeId internFunction(bool isReceiver, const std::vector<SymTypeId>& params, SymTypeId ret, bool isSuspend = false) {
         if (!isValid(ret)) {
             return INVALID_SYM_TYPE_ID;
         }
-        std::string key = isReceiver ? "FR:" : "FN:";
+        std::string key = std::string(isSuspend ? "S" : "") + (isReceiver ? "FR:" : "FN:");
         for (SymTypeId p : params) {
             if (!isValid(p)) {
                 return INVALID_SYM_TYPE_ID;
@@ -333,6 +334,7 @@ public:
         SymTypeNode n;
         n.kind = SymTypeKind::Function;
         n.isReceiverFunc = isReceiver;
+        n.isSuspendFunc = isSuspend;
         n.args = params;
         n.ret = ret;
         return addNode(std::move(key), std::move(n));
@@ -606,7 +608,7 @@ public:
             return orUnknown(internSam(substitute(n.elem, subst)));
         case SymTypeKind::Function: {
             const std::vector<SymTypeId> ps = substituteAll(n.args, subst);
-            return orUnknown(internFunction(n.isReceiverFunc, ps, substitute(n.ret, subst)));
+            return orUnknown(internFunction(n.isReceiverFunc, ps, substitute(n.ret, subst), n.isSuspendFunc));
         }
         case SymTypeKind::Generic:
             return orUnknown(internGeneric(n.declMangle, substituteAll(n.args, subst)));
@@ -647,7 +649,7 @@ public:
         case SymTypeKind::BuiltinArray:
             return "std.Array<" + format(n.elem, forFuncSig, types, scope) + ">";
         case SymTypeKind::Function: {
-            std::string s = n.isReceiverFunc ? "recv(" : "(";
+            std::string s = std::string(n.isSuspendFunc ? "suspend " : "") + (n.isReceiverFunc ? "recv(" : "(");
             for (size_t i = 0; i < n.args.size(); ++i) {
                 if (i > 0) {
                     s += ",";
@@ -764,7 +766,7 @@ private:
             for (TypeId p : ti.funcParamTypes) {
                 ps.push_back(fromTypeIdImpl(types, p, varBoxToVal, samToIface, visiting));
             }
-            return internFunction(ti.isReceiverFunc, ps, fromTypeIdImpl(types, ti.funcReturnType, varBoxToVal, samToIface, visiting));
+            return internFunction(ti.isReceiverFunc, ps, fromTypeIdImpl(types, ti.funcReturnType, varBoxToVal, samToIface, visiting), ti.isSuspend);
         }
         default:
             break;

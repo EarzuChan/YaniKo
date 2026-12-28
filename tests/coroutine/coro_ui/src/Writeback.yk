@@ -1,0 +1,86 @@
+namespace coro_ui
+
+class Holder(var items: Array<Counter>) {
+    val active: Array<Counter>
+        get() {
+            log(1)
+            return items
+        }
+}
+
+val holder = Holder(arrayOf(Counter(1)))
+
+public fun replaceTarget(): Int {
+    holder.items = arrayOf(Counter(9))
+    return holder.items[0].n
+}
+
+public fun localTarget(): Int {
+    val original = arrayOf(Counter(1))
+    var current = original
+    current[0].around { current = arrayOf(Counter(9)) }
+    return digits(original[0].n, current[0].n)
+}
+
+public suspend fun heldTarget(): Int {
+    clear()
+    holder.items = arrayOf(Counter(1))
+    val original = holder.items
+    defer { log(original[0].n); log(holder.items[0].n) }
+    holder.active[stage(2) - 2].around { stage(4) }
+    return digits(original[0].n, holder.items[0].n)
+}
+
+class Slot(var item: Counter?) {
+    operator fun get(i: Int): Counter? {
+        log(1 + i)
+        return item
+    }
+
+    operator fun set(i: Int, value: Counter?) {
+        log(6 + i)
+        item = value
+    }
+}
+
+inline mutating fun Counter.shift(delta: Int, work: () -> Unit) {
+    n += delta
+    defer { n += 1 }
+    work()
+    n += 3
+}
+
+public suspend fun optionalTarget(present: Boolean): Int {
+    clear()
+    val slot = Slot(if (present) Counter(1) else null)
+    defer { log(slot.item?.n ?: 0) }
+    slot[0]?.shift(stage(2)) { stage(4) }
+    return slot.item?.n ?: 0
+}
+
+public suspend fun resultTarget(): Int {
+    clear()
+    var result: Result<Counter, String> = Ok(Counter(1))
+    defer { log(result!!.n) }
+    result?.around { stage(4) }
+    return result!!.n
+}
+
+struct PairState(var value: Counter?, var other: Int)
+struct WholeState(var entry: PairState)
+var container = WholeState(PairState(Counter(1), 0))
+
+public fun updateSibling(): Int {
+    container.entry.other = 9
+    return container.entry.other
+}
+
+fun fields(): Int = digits(container.entry.value!!.n, container.entry.other)
+
+public suspend fun heldField(): Int {
+    clear()
+    container = WholeState(PairState(Counter(1), 0))
+    defer { log(fields()) }
+    container.entry.value?.around { __yk_proto_yield() }
+    return fields()
+}

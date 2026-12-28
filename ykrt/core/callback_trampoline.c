@@ -764,10 +764,8 @@ void ykrt_callback_dispatch(uint32_t slot_id, YkRawCallbackFrame* raw) {
         ReleaseSRWLockExclusive(&g_cb_pool_lock);
         cb_fatal_abort("native callback invoked on non-registered thread", expected_tid, cur_tid, 1);
     }
-    long pinned = InterlockedCompareExchange(&slot->space->pinned_thread_id, 0L, 0L);
-    long owner = InterlockedCompareExchange(&slot->space->owner_thread_id, 0L, 0L);
-    if ((pinned != 0L && (uint32_t)pinned != cur_tid) || (owner != 0L && (uint32_t)owner != cur_tid)) {
-        uint32_t expected_tid = (pinned != 0L) ? (uint32_t)pinned : (uint32_t)owner;
+    uint32_t expected_tid = ykrt_space_bound_thread(slot->space);
+    if (expected_tid != 0u && expected_tid != cur_tid) {
         ReleaseSRWLockExclusive(&g_cb_pool_lock);
         cb_fatal_abort("native callback invoked on non-registered thread", expected_tid, cur_tid, 1);
     }

@@ -2,6 +2,10 @@
 #include <stddef.h>
 #include <stdint.h>
 #include "yaniko/aot.h"
+#include "yaniko/detail/coroutine.h"
+
+_Static_assert(offsetof(YkCoroRuntimeApi, services) == 0 && offsetof(YkImageServices, base) == 0, "runtime prefix");
+_Static_assert(offsetof(YkCoroModuleDesc, base) == 0, "module prefix");
 
 /* 验证 aot.h 在 YK_AOT_IMAGE 映像编译模式下可在纯 C11 严格模式下无警告编译 */
 int yk_c_aot_image_header_smoke(YkSpace* sp, double a, double b) {

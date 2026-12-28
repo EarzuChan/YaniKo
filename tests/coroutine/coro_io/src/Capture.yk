@@ -1,0 +1,13 @@
+namespace coro_io
+
+var checkSaved: () -> Int = { 0 }
+
+public fun <T : AnyRef> remember(x: AnyRef) {
+    checkSaved = { if (x is T) 1 else 2 }
+}
+
+public suspend fun resumeSaved(): Int {
+    val check = checkSaved
+    __yk_proto_yield()
+    return check()
+}

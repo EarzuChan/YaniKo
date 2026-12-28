@@ -1,0 +1,5 @@
+name: coro_ui
+dependencies:
+    coro_io:
+        path: ../coro_io
+        api: true

@@ -1,0 +1,117 @@
+namespace coro_ui
+
+var resultCode = 0
+
+public fun outcome(): Int = resultCode
+
+public fun clear() {
+    resultCode = 0
+}
+
+fun log(event: Int) {
+    resultCode = resultCode * 10 + event
+}
+
+suspend fun stage(code: Int): Int {
+    log(code)
+    __yk_proto_yield()
+    log(code + 1)
+    return code
+}
+
+fun sum(a: Int, b: Int, c: Int): Int = a + b + c
+
+public suspend fun sequence(): Int {
+    var total = 0
+    val entered = 1
+    while (total < 2) {
+        total += stage(entered)
+    }
+    return sum(total, stage(3), if (total == 2) stage(5) else stage(7))
+}
+
+public suspend fun deep(n: Int): Int {
+    resultCode = n
+    defer {
+        if (resultCode != n) panic("out-of-order cleanup")
+        resultCode += 1
+    }
+    __yk_proto_yield()
+    if (n == 0) return 0
+    return 1 + deep(n - 1)
+}
+
+public suspend fun many(n: Int): Int {
+    var i = 0
+    while (i < n) {
+        __yk_proto_yield()
+        i++
+    }
+    return i
+}
+
+suspend fun condition(): Boolean {
+    __yk_proto_yield()
+    return false
+}
+
+public suspend fun exitLoop() {
+    resultCode = 0
+    defer { log(1) }
+    do {
+        defer { log(2) }
+        if (resultCode == 0) {
+            defer { log(3) }
+            continue
+        }
+        defer { log(4) }
+    } while (condition())
+}
+
+public suspend fun registration(first: Boolean) {
+    resultCode = 0
+    defer { log(1) }
+    if (first) __yk_proto_yield()
+    val v = arrayOf("abc")
+    defer { log(v[0].length) }
+    __yk_proto_yield()
+    log(9)
+}
+
+struct Counter(var n: Int) {
+    inline mutating fun around(body: () -> Unit) {
+        n += 1
+        defer { n += 2 }
+        body()
+        n += 3
+    }
+}
+
+public suspend fun writeBack(): Int {
+    resultCode = 0
+    val boxes = arrayOf(Counter(1))
+    defer { log(boxes[0].n) }
+    boxes[0].around {
+        defer { log(8) }
+        __yk_proto_yield()
+        log(9)
+    }
+    return boxes[0].n
+}
+
+suspend fun cleanupLeaf(failInCleanup: Boolean) {
+    defer { log(2) }
+    defer {
+        log(3)
+        if (failInCleanup) panic("cleanup failed")
+    }
+    defer { log(4) }
+    __yk_proto_yield()
+    panic("body failed")
+}
+
+public suspend fun cleanupPanic(failInCleanup: Boolean) {
+    resultCode = 0
+    defer { log(1) }
+    cleanupLeaf(failInCleanup)
+}

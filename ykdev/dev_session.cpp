@@ -854,7 +854,8 @@ public:
 
         const char* spErr = yk_space_last_error(m_space);
         std::string errMsg = (spErr != nullptr && spErr[0] != '\0') ? spErr : "hot-replace rejected by runtime space";
-        YkDevStatus devSt = (hst == YK_ERR_PANIC) ? YK_DEV_STATUS_RUNTIME_ERROR : YK_DEV_STATUS_RESTART_REQUIRED;
+        // 安全点暂时不可用（含暂停执行依赖）时保留活跃快照，同一份源码可再次保存并重试
+        YkDevStatus devSt = (hst == YK_ERR_PANIC || hst == YK_ERR_DENIED) ? YK_DEV_STATUS_RUNTIME_ERROR : YK_DEV_STATUS_RESTART_REQUIRED;
         std::string failedMod = cand->patches.empty() ? std::string{} : cand->patches.front().moduleName;
         {
             std::lock_guard<std::mutex> lock(m_mutex);

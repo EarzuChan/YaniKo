@@ -16,6 +16,7 @@ public:
     AstModule parseModule();
 
 private:
+    bool m_usesSuspend = false;
     struct DeclModifiers {
         AstVisibility visibility = AstVisibility::Internal;
         bool hasExplicitVis = false;
@@ -27,6 +28,7 @@ private:
         bool isOperator = false;
         bool isInfix = false;
         bool isInline = false;
+        bool isSuspend = false;
         bool isLateinit = false;
         bool isAnnotation = false;
         std::vector<AstAnnotation> annotations;

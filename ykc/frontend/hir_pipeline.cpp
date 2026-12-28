@@ -183,6 +183,8 @@ HirModule TypeChecker::checkFiles(const std::vector<ModuleFileInput>& files, con
 }
 
 void TypeChecker::checkLogicalInput(const std::vector<ModuleFileInput>& files, HirModule& mod) {
+    // 产物也保留依赖的声明和迁移契约，不能只看当前模块或等到出现调用才选择格式
+    mod.usesSuspend = std::ranges::any_of(files, [](const auto& f) { return f.ast && f.ast->usesSuspend; });
     checkDeclarations(files, mod);
     if (!m_diag.hasErrors() && !m_planned) {
         // 不涉及共享时，只有插件视图和实际复用的泛型体需要符号检查。
@@ -205,12 +207,6 @@ void TypeChecker::checkLogicalInput(const std::vector<ModuleFileInput>& files, H
     mod.types = m_types;
     if (m_diag.hasErrors())
         return;
-    for (auto& [id, iface] : m_interfaces) {
-        if (mod.types.isValid(id)) {
-            auto& slots = mod.interfaceSlotCounts[mod.types.get(id).typeHash];
-            slots = std::max(slots, iface.slots.size());
-        }
-    }
     prepareTemplates(mod);
     if (!m_diag.hasErrors())
         materializeTypeWitnesses(mod);
@@ -321,7 +317,7 @@ void TypeChecker::recordExpansionContracts(HirModule& mod) {
         std::vector<std::string> out;
         out.reserve(args.size());
         for (TypeId t : args) {
-            out.push_back(logicalSignature(t));
+            out.push_back(typeSignature(t, SignatureUse::Identity));
         }
         return out;
     };
