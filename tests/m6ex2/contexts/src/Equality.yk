@@ -1,0 +1,58 @@
+namespace contexts
+
+class Store<A : AnyRef, B : AnyRef>(var item: A) {
+    fun write(value: A) {
+        item = value
+    }
+
+    fun equals(other: Store<A, B>): Boolean {
+        write(other.item)
+        return true
+    }
+
+    fun hashCode(): Int = 0
+}
+
+class Checked<T : AnyRef> {
+    fun matches(probe: AnyRef): Boolean = probe is T
+
+    fun equals(other: Checked<T>): Boolean = matches("x")
+
+    fun hashCode(): Int = 0
+}
+
+class Hashed<T> {
+    fun equals(other: Hashed<T>): Boolean = true
+
+    fun hashCode(): Int = if (fresh<T>() is PairRef<String, Item>) 1 else 0
+}
+
+class Independent<T> {
+    fun test(value: AnyRef): Boolean = value is T
+
+    fun equals(other: Independent<T>): Boolean = true
+
+    fun hashCode(): Int = 1
+}
+
+fun verifyEquality(): Int {
+    val store = Store<String, Item>("x")
+    val a: AnyRef = store
+    val b: AnyRef = Store<Item, String>(Item())
+    val c: AnyRef = Store<String, String>("ok")
+    if (a == b || b == a || store.item != "x") return 41
+    if (a != c || store.item != "ok") return 42
+    val d: AnyRef = Checked<String>()
+    val e: AnyRef = Checked<Item>()
+    if (d == e || e == d) return 43
+    val f: AnyRef = Hashed<String>()
+    val g: AnyRef = Hashed<Item>()
+    if (f == g || g == f) return 44
+    val h: AnyRef = Independent<Item>()
+    val i: AnyRef = Independent<String>()
+    if (h != i || i != h) return 45
+    val left: AnyRef = arrayOf<String>("x")
+    val right: AnyRef = arrayOf<AnyRef>("x")
+    if (left != right || right != left) return 46
+    return 0
+}

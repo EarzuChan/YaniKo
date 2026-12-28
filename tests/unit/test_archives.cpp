@@ -911,7 +911,7 @@ YK_TEST(legacy_ykb_v1_4_and_ykn_abi16_rejection) {
         YK_ASSERT_TRUE(mod == nullptr);
         std::string err(errBuf);
         YK_ASSERT_CONTAINS(err, "1.4");
-        YK_ASSERT_CONTAINS(err, "12.0");
+        YK_ASSERT_CONTAINS(err, "13.0");
         YK_ASSERT_CONTAINS(err, "rebuild");
     }
 
@@ -926,7 +926,7 @@ YK_TEST(legacy_ykb_v1_4_and_ykn_abi16_rejection) {
         YK_ASSERT_EQ(st, YK_ERR_BAD_BYTECODE);
         std::string err(yk_space_last_error(sp.get()));
         YK_ASSERT_CONTAINS(err, "1.4");
-        YK_ASSERT_CONTAINS(err, "12.0");
+        YK_ASSERT_CONTAINS(err, "13.0");
         YK_ASSERT_CONTAINS(err, "rebuild");
         int32_t dummy = 0;
         YK_ASSERT_EQ(yk_space_call(sp.get(), "legacypkg", "answer", &i32VoidSig, nullptr, &dummy), YK_ERR_NOT_FOUND);
@@ -951,7 +951,7 @@ YK_TEST(legacy_ykb_v1_4_and_ykn_abi16_rejection) {
             size_t sz = 0;
             const uint8_t* ptr = yk_compile_output_bytes(res.get(), &sz);
             YK_ASSERT_TRUE(ptr != nullptr && sz > 8u);
-            YK_ASSERT_EQ(ptr[4], 12u);
+            YK_ASSERT_EQ(ptr[4], 13u);
             YK_ASSERT_EQ(ptr[6], 0u);
             return std::vector<uint8_t>(ptr, ptr + sz);
         };
@@ -982,7 +982,7 @@ YK_TEST(legacy_ykb_v1_4_and_ykn_abi16_rejection) {
         YK_ASSERT_EQ(yk_space_hot_replace_module(sp.get(), legacyYkbBytes.data(), legacyYkbBytes.size()), YK_ERR_BAD_BYTECODE);
         std::string err(yk_space_last_error(sp.get()));
         YK_ASSERT_CONTAINS(err, "1.4");
-        YK_ASSERT_CONTAINS(err, "12.0");
+        YK_ASSERT_CONTAINS(err, "13.0");
         YK_ASSERT_CONTAINS(err, "rebuild");
 
         // 被拒绝的旧版热替换绝不污染已加载的 .ykb 2.0 实例
@@ -1288,6 +1288,9 @@ YK_TEST(yklib_format1_and_mixed_archive_rejection) {
     }
 
     // 3. 当前外层头混装真实旧产物与其他模块产物
+    const fs::path erased = legacyDir.parent_path() / "ykb12_abi29_context";
+    expectYklibRejectedEverywhere("erased .ykb 12.0", replaceSection(good, YK_YKLIB_SEC_BYTECODE, YK_YKLIB_ARCH_ANY, readBinVec(erased / "empty.ykb")), "embedded .ykb format version 12.0", false, true);
+    expectYklibRejectedEverywhere("erased ABI 29", replaceSection(good, YK_YKLIB_SEC_AOT_IMAGE, YK_YKLIB_ARCH_X64, readBinVec(erased / "empty.ykn")), "runtime ABI version 29", true, false);
     expectYklibRejectedEverywhere("current header + legacy .ykb 1.4", replaceSection(good, YK_YKLIB_SEC_BYTECODE, YK_YKLIB_ARCH_ANY, legacyYkb), "embedded .ykb format version 1.4", false, true);
     expectYklibRejectedEverywhere("current header + legacy ABI 16 x64 .ykn", replaceSection(good, YK_YKLIB_SEC_AOT_IMAGE, YK_YKLIB_ARCH_X64, legacyX64), "embedded x64 .ykn in .yklib archive has no valid .ykmeta", true, false);
     expectYklibRejectedEverywhere("current header + legacy ABI 16 arm64 .ykn", replaceSection(good, YK_YKLIB_SEC_AOT_IMAGE, YK_YKLIB_ARCH_ARM64, legacyArm64), "embedded arm64 .ykn in .yklib archive has no valid .ykmeta", true, false);

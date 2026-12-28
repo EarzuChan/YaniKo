@@ -70,7 +70,7 @@ TypeTable::TypeTable() {
     m_types[m_anyRef].refOffsets.push_back(0u);
     m_nativeHandle = addBuiltin(TypeKind::NativeHandle, "NativeHandle", 8u, 8u, true);
     m_types[m_nativeHandle].refOffsets.push_back(0u);
-    m_typeWitness = addBuiltin(TypeKind::TypeWitness, YK_TYPE_WITNESS_NAME, sizeof(YkTypeWitness), alignof(YkTypeWitness), false);
+    m_typeWitness = addBuiltin(TypeKind::TypeWitness, YK_TYPE_CONTEXT_NAME, sizeof(YkTypeContext), alignof(YkTypeContext), false);
 }
 
 TypeId TypeTable::addBuiltin(TypeKind kind, std::string name, uint32_t size, uint32_t align, bool hasRefs) {
@@ -274,7 +274,7 @@ TypeId TypeTable::internNullable(TypeId elemType) {
     TypeInfo ti;
     ti.id = id;
     ti.kind = TypeKind::Nullable;
-    bool grouped = innerAfter.kind == TypeKind::Function && containsSuspendValue(elemType, TypeTraversal::Signature);
+    const bool grouped = innerAfter.kind == TypeKind::Function;
     auto nullable = [&](const std::string& inner) { return grouped ? "(" + inner + ")?" : inner + "?"; };
     ti.name = nullable(innerAfter.name);
     ti.mangleName = innerAfter.mangleName + "?";
@@ -348,35 +348,19 @@ TypeId TypeTable::internFunction(const std::vector<TypeId>& paramTypes, TypeId r
     m_types.push_back(std::move(ti));
 
     auto& fn = m_types[id];
-    const bool experimental = containsSuspendValue(id, TypeTraversal::Signature);
-    auto display = [&](TypeId type) {
-        const auto& info = get(type);
-        if (experimental && info.kind == TypeKind::Nullable && get(info.elemType).kind == TypeKind::Function)
-            return "(" + get(info.elemType).name + ")?";
-        return info.name;
-    };
     if (isSuspend)
         fn.name = "suspend ";
     if (fn.isReceiverFunc)
-        fn.name += display(fn.funcParamTypes[0]) + ".";
+        fn.name += get(fn.funcParamTypes[0]).name + ".";
     fn.name += "(";
     const size_t first = fn.isReceiverFunc ? 1 : 0;
     for (size_t i = first; i < fn.funcParamTypes.size(); ++i)
-        fn.name += (i == first ? "" : ", ") + display(fn.funcParamTypes[i]);
-    fn.name += ") -> " + display(returnType);
+        fn.name += (i == first ? "" : ", ") + get(fn.funcParamTypes[i]).name;
+    fn.name += ") -> " + get(returnType).name;
 
-    if (experimental) {
-        // 嵌套函数的可空层次不能由显示名或末尾问号推断。复用完整逻辑类型键作为实验实例的物理标识
-        fn.mangleName = "F" + logicalTypeKey(id, false);
-        fn.typeHash = computeTypeHash("fn:" + fn.mangleName);
-    } else {
-        // ABI 29 的普通函数维持既有编码
-        fn.mangleName = std::string(fn.isReceiverFunc ? "FR" : "F") + std::to_string(fn.funcParamTypes.size()) + "_";
-        for (size_t i = 0; i < fn.funcParamTypes.size(); ++i)
-            fn.mangleName += (i ? "_" : "") + get(fn.funcParamTypes[i]).mangleName;
-        fn.mangleName += "_R_" + get(returnType).mangleName;
-        fn.typeHash = computeTypeHash("fn:" + fn.name);
-    }
+    // 函数的可空层次和接收者必须进入身份，诊断名不参与匹配
+    fn.mangleName = "F" + logicalTypeKey(id, false);
+    fn.typeHash = computeTypeHash("fn:" + fn.mangleName);
     m_funcCache.emplace(std::move(key), id);
     return id;
 }
@@ -1142,6 +1126,15 @@ uint32_t TypeTable::intBitWidth(TypeId id) const {
 }
 
 std::string TypeTable::hostTypeSigOf(TypeId id) const {
+    return encodeType(id, false, {});
+}
+
+std::string TypeTable::contextSigOf(TypeId id, const std::function<std::string(TypeId)>& child) const {
+    return encodeType(id, true, child);
+}
+
+std::string TypeTable::encodeType(TypeId id, bool internal, const std::function<std::string(TypeId)>& overrideChild) const {
+    auto child = [&](TypeId t) { return overrideChild ? overrideChild(t) : encodeType(t, internal, {}); };
     if (!isValid(id)) {
         return "<invalid>";
     }
@@ -1188,49 +1181,50 @@ std::string TypeTable::hostTypeSigOf(TypeId id) const {
     case TypeKind::NativeHandle:
         return "NativeHandle";
     case TypeKind::Nullable: {
-        std::string inner = hostTypeSigOf(ti.elemType);
+        std::string inner = child(ti.elemType);
         if (isValid(ti.elemType) && get(ti.elemType).kind == TypeKind::Function) {
             return "(" + inner + ")?";
         }
         return inner + "?";
     }
     case TypeKind::InlineArray:
-        return "InlineArray<" + hostTypeSigOf(ti.elemType) + "," + std::to_string(ti.arrayLen) + ">";
+        return "InlineArray<" + child(ti.elemType) + "," + std::to_string(ti.arrayLen) + ">";
     case TypeKind::RawArray:
-        return "RawArray<" + hostTypeSigOf(ti.elemType) + ">";
+        return "RawArray<" + child(ti.elemType) + ">";
     case TypeKind::Range:
-        return "Range<" + hostTypeSigOf(ti.elemType) + ">";
+        return "Range<" + child(ti.elemType) + ">";
     case TypeKind::Function: {
-        std::string s = ti.isSuspend ? "SuspendFn(" : "Fn(";
+        std::string s = ti.isReceiverFunc ? (ti.isSuspend ? "SuspendReceiverFn(" : "ReceiverFn(") : (ti.isSuspend ? "SuspendFn(" : "Fn(");
         for (size_t i = 0; i < ti.funcParamTypes.size(); ++i) {
             if (i > 0) {
                 s += ",";
             }
-            s += hostTypeSigOf(ti.funcParamTypes[i]);
+            s += child(ti.funcParamTypes[i]);
         }
-        s += ")->" + hostTypeSigOf(ti.funcReturnType);
+        s += ")->" + child(ti.funcReturnType);
         return s;
     }
     default:
         break;
     }
     if (ti.kind == TypeKind::Class && ti.isBuiltinArray) {
-        return "Array<" + hostTypeSigOf(builtinArrayElemType(id)) + ">";
+        return "Array<" + child(builtinArrayElemType(id)) + ">";
     }
+    const std::string prefix = internal && !ti.declarationModule.empty() ? ti.declarationModule + "::" : "";
     if (!ti.genericBaseName.empty()) {
         std::string base = ti.mangleName.empty() ? ti.genericBaseName : ti.mangleName.substr(0, ti.mangleName.find('$'));
-        std::string s = base + "<";
+        std::string s = prefix + (internal && !ti.genericDeclMangle.empty() ? ti.genericDeclMangle : base) + "<";
         for (size_t i = 0; i < ti.genericDisplayArgs.size(); ++i) {
             if (i > 0) {
                 s += ",";
             }
-            s += hostTypeSigOf(ti.genericDisplayArgs[i]);
+            s += child(ti.genericDisplayArgs[i]);
         }
         s += ">";
         return s;
     }
     if (!ti.mangleName.empty()) {
-        return ti.mangleName.substr(0, ti.mangleName.find("$f"));
+        return internal ? prefix + ti.mangleName : ti.mangleName.substr(0, ti.mangleName.find("$f"));
     }
     return ti.name;
 }

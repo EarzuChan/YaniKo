@@ -153,38 +153,33 @@ static void add_object(void* ctx, void* obj) {
         check->objects[check->count++] = (const YkObjHeader*)obj;
 }
 
-static void check_witness(void* ctx, const void* slot) {
+static void check_context_module(void* ctx, const char* module, uint64_t type_id) {
     YkUpdateCheck* check = (YkUpdateCheck*)ctx;
-    YkTypeWitness witness;
-    memcpy(&witness, slot, sizeof(witness));
-#ifdef YK_M6EX2
-    const char* affected = check->overlay->patched_witness(check->overlay->ctx, ykrt_context_type_id(witness));
-#else
-    const char* affected = check->overlay->patched_witness(check->overlay->ctx, witness.target_type_id);
-#endif
+    if (module) {
+        unmodified(check, module);
+        return;
+    }
+    if (!type_id) {
+        reject(check, NULL);
+        return;
+    }
+    const char* affected = check->overlay->patched_witness(check->overlay->ctx, type_id);
     if (affected)
         reject(check, affected);
 }
 
-/* 见证不是 GC 引用，隐藏捕获可在外部泛型调用结束后单独留在闭包环境中 */
-static void check_witness_fields(YkUpdateCheck* check, const YkTypeDesc* td, const YkObjHeader* obj) {
-    if (td->vm_module) {
-        ykrt_vm_hooks()->coro_visit_witnesses(td, obj, check_witness, check);
-    } else if (td->aot_inst_id) {
-        const YkAotModuleInstance* inst = ykrt_aot_instance_at(check->space, td->aot_inst_id);
-        const YkImageWitnessTable* table = inst ? ykrt_image_witnesses(inst->image) : NULL;
-        if (!table) {
-            /* 旧映像缺少字段证明，不能假定它没有隐藏见证 */
-            reject(check, NULL);
-            return;
-        }
-        for (uint32_t i = 0; i < table->count; ++i) {
-            const YkImageWitnessField* field = table->fields + i;
-            if (field->type_index != td->module_td_index)
-                continue;
-            check_witness(check, (const uint8_t*)obj + field->offset);
-        }
-    }
+static void check_context_slot(void* ctx, const void* slot) {
+    YkTypeContext witness;
+    memcpy(&witness, slot, sizeof(witness));
+    ykrt_visit_context(witness, check_context_module, ctx);
+}
+
+/* 上下文不参与 GC。闭包可在外部调用结束后继续持有它，两个后端共用描述符中的槽位置 */
+static void check_context_fields(YkUpdateCheck* check, const YkTypeDesc* td, const YkObjHeader* obj) {
+    const uint32_t* offsets = td->context_offsets;
+    if (offsets)
+        for (uint32_t i = 1; i <= *offsets; ++i)
+            check_context_slot(check, (const uint8_t*)obj + offsets[i]);
 }
 
 static void check_chain(YkUpdateCheck* check, YkCoroFrame* frame) {
@@ -198,7 +193,7 @@ static void check_chain(YkUpdateCheck* check, YkCoroFrame* frame) {
         for (uint32_t i = 0; i < desc->slot_count; ++i) {
             const YkCoroSlot* slot = &desc->slots[i];
             if (slot->is_witness)
-                check_witness(check, (uint8_t*)ykrt_coro_payload(frame) + slot->offset);
+                check_context_slot(check, (uint8_t*)ykrt_coro_payload(frame) + slot->offset);
         }
         ykrt_coro_scan_frame(frame, add_object, check);
     }
@@ -230,7 +225,8 @@ YkStatus ykrt_coro_check_updates(YkSpace* space, const YkHotSwapOverlayOps* over
                 unmodified(&check, td->decl_module);
         }
         if (td->kind == YK_TYPE_CLASS)
-            check_witness_fields(&check, td, obj);
+            check_context_fields(&check, td, obj);
+        ykrt_visit_object_context(obj, check_context_module, &check);
         ykrt_gc_scan_object(obj, add_object, dispatch ? captured_version : captured_layout, &check);
     }
     check_imports(&check);

@@ -1,5 +1,5 @@
 #include "frontend/hir_logical.hpp"
-#include "frontend/hir_visit.hpp"
+#include "frontend/hir_slots.hpp"
 #include <map>
 #include <stdexcept>
 
@@ -53,53 +53,6 @@ Expr makeExpr(E kind, TypeId type, SourceLoc loc) {
 
 uint32_t receiverCount(const LogicalFunction& f) {
     return f.owner || f.declaration->hasReceiver ? 1u : 0u;
-}
-
-// 接收器有单独的传参约定，隐藏参数置于首个显式实参之前。
-void shiftSlots(HirFunction& fn, uint32_t first) {
-    auto shift = [&](uint32_t& slot) {
-        if (slot != INVALID_LIR_ID && slot >= first)
-            ++slot;
-    };
-    for (auto& p : fn.params)
-        shift(p.id);
-    for (auto& ws : fn.witnessSlots)
-        shift(ws.physicalParamIndex);
-    ++fn.localCount;
-    for (auto* flags : {&fn.paramIsNoinline, &fn.paramIsCrossinline}) {
-        flags->resize(fn.params.size());
-        flags->insert(flags->begin() + first, false);
-    }
-    if (!fn.body)
-        return;
-    transformHir(
-        *fn.body, [](auto&) {},
-        [&]<class T>(T& node) {
-            if constexpr (std::is_same_v<T, HirFunction>) {
-                for (auto& cap : node.captures)
-                    shift(cap.outerVarId);
-                return false;
-            } else if constexpr (std::is_same_v<T, HirExpr>) {
-                if (node.kind == E::LocalRef || node.kind == E::ParamRef)
-                    shift(node.symbolId);
-                if (node.kind == E::SafeCall || node.kind == E::SafeMemberAccess)
-                    shift(node.safeTempLocalId);
-                if (node.kind == E::ArrayInitLambda)
-                    shift(node.arrayIdxLocalId);
-                if (node.hasWhenSubjectVal)
-                    shift(node.whenSubjectLocalId);
-            } else if constexpr (std::is_same_v<T, HirStmt>) {
-                if (node.kind == S::VarDecl || node.kind == S::For)
-                    shift(node.varId);
-                for (auto& item : node.destructureItems)
-                    if (!item.isWildcard)
-                        shift(item.varId);
-            } else if constexpr (std::is_same_v<T, HirLValue>) {
-                if (node.rootKind == HirLValue::RootKind::Local || node.rootKind == HirLValue::RootKind::DelegatedLocal)
-                    shift(node.rootId);
-            }
-            return true;
-        });
 }
 
 struct Context {
@@ -356,7 +309,7 @@ void materializeLayers(const LogicalProgram& program, HirModule& mod, Diagnostic
                 return;
             }
             contexts.emplace(id, Context{slot, p, type, fn.propagate});
-            shiftSlots(out, slot);
+            shiftFunctionLocalSlots(out, slot);
             out.params.insert(out.params.begin() + slot, HirParam{slot, out.loc, "$context", type});
             if (!out.logicalParamKeys.empty() && slot <= out.logicalParamKeys.size()) {
                 out.logicalParamKeys.insert(out.logicalParamKeys.begin() + slot, mod.types.logicalTypeKey(type, true));

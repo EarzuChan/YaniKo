@@ -11,73 +11,6 @@
  * 不引用映像、描述符或对象，因此不延长任何执行版本的寿命
  */
 
-#ifndef YK_M6EX2
-/* 见证可以随共享泛型的闭包或续体逃逸到其他模块。诊断名按字节驻留，表扩容也不移动字符串 */
-typedef struct YkInternedName {
-    struct YkInternedName* next;
-    uint64_t hash;
-    char text[];
-} YkInternedName;
-
-const char* ykrt_intern_type_name(YkSpace* space, const char* name) {
-    if (!name)
-        return NULL;
-    size_t length = strlen(name);
-    uint64_t hash = yk_type_id_of(name, length);
-    if (space->type_name_capacity) {
-        for (YkInternedName* p = space->type_names[hash & (space->type_name_capacity - 1)]; p; p = p->next)
-            if (p->hash == hash && !strcmp(p->text, name))
-                return p->text;
-    }
-    if (space->type_name_count >= space->type_name_capacity) {
-        size_t cap = space->type_name_capacity ? space->type_name_capacity * 2 : 32;
-        YkInternedName** table = (YkInternedName**)calloc(cap, sizeof(*table));
-        if (!table)
-            yk_panic(space, "out of memory interning type name");
-        for (size_t i = 0; i < space->type_name_capacity; ++i) {
-            YkInternedName* p = space->type_names[i];
-            while (p) {
-                YkInternedName* next = p->next;
-                size_t slot = p->hash & (cap - 1);
-                p->next = table[slot];
-                table[slot] = p;
-                p = next;
-            }
-        }
-        free(space->type_names);
-        space->type_names = table;
-        space->type_name_capacity = cap;
-    }
-
-    size_t slot = hash & (space->type_name_capacity - 1);
-    YkInternedName* p = (YkInternedName*)malloc(sizeof(*p) + length + 1);
-    if (!p)
-        yk_panic(space, "out of memory copying type name");
-    p->next = space->type_names[slot];
-    p->hash = hash;
-    memcpy(p->text, name, length + 1);
-    space->type_names[slot] = p;
-    ++space->type_name_count;
-    return p->text;
-}
-
-const void* ykrt_concrete_identity(const void* obj) {
-    return ykrt_obj_type_desc((const YkObjHeader*)obj);
-}
-
-void ykrt_free_type_names(YkSpace* space) {
-    for (size_t i = 0; i < space->type_name_capacity; ++i) {
-        YkInternedName* p = space->type_names[i];
-        while (p) {
-            YkInternedName* next = p->next;
-            free(p);
-            p = next;
-        }
-    }
-    free(space->type_names);
-}
-#endif
-
 typedef struct YkTypeRepEntry {
     uint64_t type_id;
     uint64_t rep_hash;
@@ -92,16 +25,7 @@ YkConcreteStats ykrt_concrete_stats(const YkSpace* space) {
         if (space->type_reps[i].name)
             stats.rep_name_bytes += strlen(space->type_reps[i].name) + 1u;
     }
-#ifdef YK_M6EX2
     ykrt_concrete_measure(space, &stats);
-#else
-    stats.intern_count = space->type_name_count;
-    stats.intern_bytes = space->type_name_capacity * sizeof(*space->type_names);
-    for (size_t i = 0u; i < space->type_name_capacity; ++i) {
-        for (const YkInternedName* p = space->type_names[i]; p; p = p->next)
-            stats.intern_bytes += sizeof(*p) + strlen(p->text) + 1u;
-    }
-#endif
     return stats;
 }
 
@@ -251,9 +175,7 @@ void ykrt_type_rep_commit_staged(YkSpace* space) {
 }
 
 void ykrt_type_rep_destroy_space(YkSpace* space) {
-#ifdef YK_M6EX2
     ykrt_concrete_destroy(space);
-#endif
     ykrt_type_rep_discard_staged(space);
     free(space->type_reps_staged);
     space->type_reps_staged = NULL;

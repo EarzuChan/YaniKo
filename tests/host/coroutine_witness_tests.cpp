@@ -53,11 +53,13 @@ int runCoroutineWitnessTests() {
     YkSpace* space = yk_space_create();
     HOST_REQUIRE(space);
     std::string source = "Original";
-    auto* kept = ykrt_intern_type_name(space, source.c_str());
+    auto kept = yk_type_context(space, 0, source.c_str(), 0);
     source[0] = 'X';
     for (int i = 0; i < 500; ++i)
-        ykrt_intern_type_name(space, ("Generated" + std::to_string(i)).c_str());
-    HOST_EXPECT(!strcmp(kept, "Original") && kept == ykrt_intern_type_name(space, "Original"), "interned storage survives table growth");
+        yk_type_context(space, 0, ("Generated" + std::to_string(i)).c_str(), 0);
+    char display[64];
+    ykrt_context_display(kept, 0, display, sizeof(display));
+    HOST_EXPECT(!strcmp(display, "Original") && kept.node == yk_type_context(space, 0, "Original", 0).node, "concrete identity survives table growth");
     HOST_REQUIRE(yk_space_destroy(space) == YK_OK);
     checkRetiredWitness();
     return hosttest::failures() - before;

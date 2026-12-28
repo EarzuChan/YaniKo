@@ -1,0 +1,34 @@
+namespace contexts
+
+interface Probe<T : AnyRef> {
+    fun accepts(value: AnyRef): Boolean = value is T
+
+    fun freshTag(): AnyRef = Tag<T>()
+
+    val nullableTag: AnyRef
+        get() = Tag<T?>()
+
+    fun later(): () -> AnyRef = { Tag<T>() }
+}
+
+class ProbeSecond<A : AnyRef, B : AnyRef> : Probe<B>
+
+class ProbeText : Probe<String>
+
+fun <T : AnyRef> probe(): AnyRef = ProbeSecond<Item, T>()
+
+fun verifyInterfaceDefaults(): Int {
+    val a = probe<String>()
+    val b = probe<Item>()
+    if (a !is Probe<String> || b !is Probe<Item>) return 1
+    val text = a as Probe<String>
+    val item = b as Probe<Item>
+    if (!text.accepts("ok") || text.accepts(Item())) return 2
+    if (!item.accepts(Item()) || item.accepts("ok")) return 3
+    if (text.freshTag() !is Tag<String> || item.freshTag() !is Tag<Item>) return 4
+    if (text.nullableTag !is Tag<String?> || item.nullableTag !is Tag<Item?>) return 5
+    if (text.later()() !is Tag<String>) return 6
+    val fixed: Probe<String> = ProbeText()
+    if (fixed.accepts(Item()) || fixed.freshTag() !is Tag<String>) return 7
+    return 0
+}

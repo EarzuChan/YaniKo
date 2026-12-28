@@ -2,6 +2,7 @@
 #define YKRT_CORE_TYPE_SIG_H
 
 #include "core/space_internal.h"
+#include "yaniko/detail/type_id.h"
 
 #include <string.h>
 
@@ -14,8 +15,9 @@ extern "C" {
  * ABI 布局、值核验、闭包签名与宿主类型绑定都在同一棵树上工作，不再各自切字符串
  */
 
-#define YKRT_SIG_MAX_NODES 64u
 #define YKRT_SIG_NONE 0xFFFFu
+#define YKRT_SIG_RECEIVER 1u
+#define YKRT_SIG_SUSPEND 2u
 
 typedef enum YkSigKind {
     YK_SIGK_UNIT = 1,
@@ -39,7 +41,7 @@ typedef struct YkSigNode {
     uint8_t kind;
     uint8_t prim_size;
     uint8_t prim_align;
-    uint8_t reserved;
+    uint8_t flags;
     uint16_t text_off;
     uint16_t text_len;
     uint16_t name_len;
@@ -53,7 +55,7 @@ typedef struct YkTypeSig {
     const char* text;
     uint32_t len;
     uint32_t node_count;
-    YkSigNode nodes[YKRT_SIG_MAX_NODES];
+    YkSigNode nodes[YK_TYPE_MAX_NODES];
 } YkTypeSig;
 
 /* 解析期装载中的模块契约（宿主类型尚未进入空间时用于名义类型查找） */
@@ -69,6 +71,8 @@ typedef struct YkContractScope {
 
 /* 解析成功返回 1；签名须为唯一规范形式（无空白，可空函数写作 (Fn(...)->R)?） */
 int ykrt_type_sig_parse(const char* text, size_t len, YkTypeSig* out);
+/* 内部结构编码另允许模块限定、局部及私有声明名，不接受为宿主签名 */
+int ykrt_type_sig_parse_internal(const char* text, size_t len, YkTypeSig* out);
 int ykrt_type_sig_well_formed(const char* text, size_t len);
 /* 规范形式唯一，因此结构相同等价于两段文本都合法且逐字节相同 */
 int ykrt_type_sig_same(const char* a, size_t a_len, const char* b, size_t b_len);
@@ -86,6 +90,7 @@ static inline const YkSigNode* ykrt_type_sig_child(const YkTypeSig* sig, const Y
 
 int ykrt_type_sig_node_layout(const YkSpace* space, const YkContractScope* scope, const YkTypeSig* sig, const YkSigNode* node, uint32_t depth, YkSigAbiLayout* out);
 YkStatus ykrt_type_sig_validate_node(YkSpace* space, const YkContractScope* scope, const YkTypeSig* sig, const YkSigNode* node, const void* val_ptr, uint32_t flags, char* err_buf, size_t err_cap, uint32_t depth);
+YkStatus ykrt_validate_host_node(YkSpace* space, const char* label, const YkTypeSig* sig, const YkSigNode* node, const void* value);
 
 /* 跨界签名准入内部三态：未取得声明（仅装载前登记使用）不等于执行权限，合并遵循 REJECT > PENDING > ALLOW */
 typedef enum YkAdmitResult {
@@ -95,11 +100,12 @@ typedef enum YkAdmitResult {
 } YkAdmitResult;
 
 YkStatus ykrt_admit_value_sig_in_scope(YkSpace* space, const char* context_label, const YkContractScope* scope, const char* sig, size_t sig_len, uint32_t flow, int allow_pending);
+YkStatus ykrt_parse_host_sig(YkSpace* space, const char* context_label, const YkContractScope* scope, const char* text, uint32_t flow, YkTypeSig* out);
 YkStatus ykrt_admit_func_sig_in_scope(YkSpace* space, const char* context_label, const YkContractScope* scope, uint32_t param_count, const char* const* param_types, const char* return_type, int host_calls, int allow_pending);
 
 /* 宿主类型绑定：枚举签名中按值嵌入（不经引用、闭包或数组间接）的名义类型 */
 typedef YkStatus (*YkSigValueNominalFn)(void* ctx, const char* qname, size_t qname_len);
-YkStatus ykrt_type_sig_visit_value_nominals(const char* text, size_t len, YkSigValueNominalFn fn, void* ctx);
+YkStatus ykrt_type_sig_visit_value_nominals(const YkTypeSig* sig, const YkSigNode* node, YkSigValueNominalFn fn, void* ctx);
 
 #ifdef __cplusplus
 }

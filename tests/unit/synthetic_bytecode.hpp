@@ -422,6 +422,7 @@ inline std::vector<uint8_t> buildSwapSyntheticYkb(const SwapSyntheticSpec& sp) {
         w.str("");
         w.u64(0ULL);
         w.str("wire_probe");
+        w.str(""); // 无泛型接口投影
         w.u64(0ULL);
         w.u64(0ULL);
         w.u64(0ULL);

@@ -84,7 +84,7 @@ void ykrt_eligibility_destroy_space(YkSpace* space) {
 /* ---- 来源失败 ---- */
 
 void ykrt_mark_failed_source_objects(YkSpace* space, YkFailedDescPredFn pred, void* ctx) {
-    for (YkObjHeader* cur = space->gc_objects; cur != NULL; cur = cur->gc_next) {
+    for (YkObjHeader* cur = space->gc_objects; cur != NULL; cur = ykrt_gc_next(cur)) {
         const YkTypeDesc* td = ykrt_obj_type_desc(cur);
         if (td != NULL && td->kind == YK_TYPE_CLASS && pred(ctx, td)) {
             cur->desc_and_mark |= YK_OBJ_FLAG_SOURCE_FAILED;
@@ -103,7 +103,7 @@ void ykrt_txn_born_note_alloc(YkSpace* space, YkObjHeader* hdr, const YkTypeDesc
 }
 
 void ykrt_txn_born_clear_all(YkSpace* space) {
-    for (YkObjHeader* cur = space->gc_objects; cur != NULL; cur = cur->gc_next) {
+    for (YkObjHeader* cur = space->gc_objects; cur != NULL; cur = ykrt_gc_next(cur)) {
         const YkTypeDesc* td = ykrt_obj_type_desc(cur);
         if (td != NULL && td->kind == YK_TYPE_CLASS) {
             *obj_id_word(cur) &= ~YKRT_OBJ_ID_TXN_BORN;
@@ -112,7 +112,7 @@ void ykrt_txn_born_clear_all(YkSpace* space) {
 }
 
 void ykrt_mark_txn_born_failed(YkSpace* space, const char* const* module_names, size_t module_count) {
-    for (YkObjHeader* cur = space->gc_objects; cur != NULL; cur = cur->gc_next) {
+    for (YkObjHeader* cur = space->gc_objects; cur != NULL; cur = ykrt_gc_next(cur)) {
         const YkTypeDesc* td = ykrt_obj_type_desc(cur);
         if (td == NULL || td->kind != YK_TYPE_CLASS || (*obj_id_word(cur) & YKRT_OBJ_ID_TXN_BORN) == 0u || td->decl_module == NULL) {
             continue;

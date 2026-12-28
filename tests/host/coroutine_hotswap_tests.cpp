@@ -140,6 +140,9 @@ void checkLinkContracts() {
             HOST_REQUIRE(yk_space_destroy(space) == YK_OK);
         }
     };
+    check("public fun maybe(g: (() -> Int)?): Int = 33\n", "public fun maybe(g: () -> Int?): Int = 44\n", "return maybe(null)");
+    check("public fun take(g: Holder<() -> Int?>?): Int = 33\n", "public fun take(g: Holder<(() -> Int)?>?): Int = 44\n", "return take(null)");
+    check("public fun take(g: Holder<String.() -> Int>?): Int = 33\n", "public fun take(g: Holder<(String) -> Int>?): Int = 44\n", "return take(null)");
     check("public suspend fun maybe(g: (() -> Int)?): Int = 33\n", "public suspend fun maybe(g: () -> Int?): Int = 44\n", "return maybe(null)");
     check("public fun maybe(f: suspend () -> Int, g: (() -> Int)?): Int = 33\n", "public fun maybe(f: suspend () -> Int, g: () -> Int?): Int = 44\n", "return maybe({ 7 }, null)");
     check("public fun take(g: Holder<suspend () -> Int>?): Int = 33\n", "public fun take(g: Holder<() -> Int>?): Int = 44\n", "return take(null)");

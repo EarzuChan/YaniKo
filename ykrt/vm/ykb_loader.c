@@ -1,5 +1,7 @@
 #include "vm/ykb_internal.h"
 #include "core/coro.h"
+#include "core/concrete.h"
+#include "core/type_sig.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -228,11 +230,7 @@ static int valid_context_slot(const YkVmFunction* fn, const YkVmModule* mod, uin
     if (reg >= fn->reg_count || fn->local_type_indices[reg] >= mod->type_count)
         return 0;
     const YkTypeDesc* td = &mod->types[fn->local_type_indices[reg]].desc;
-#ifdef YK_M6EX2
     return ykvm_is_type_witness(td);
-#else
-    return td->size >= sizeof(YkTypeWitness);
-#endif
 }
 
 /* 直调、导入、虚调用和闭包调用共用同一个边界检查。只有引用可以在具体类型与擦除槽之间转换 */
@@ -429,14 +427,12 @@ static int validate_function(const YkVmFunction* fn, const YkVmModule* mod, char
                 return 0;
             }
             break;
-#ifdef YK_M6EX2
         case YK_OP_CLASS_ALLOC_CONTEXT:
             if (subop != 0u || a >= fn->reg_count || b >= mod->type_count || mod->types[b].desc.kind != YK_TYPE_CLASS || mod->types[b].desc.heap_size < sizeof(YkObjHeader) || !valid_context_slot(fn, mod, c)) {
                 snprintf(err, err_cap, "invalid bytecode: invalid class allocation context");
                 return 0;
             }
             break;
-#endif
         case YK_OP_CLASS_ALLOC:
             if (a >= fn->reg_count || u32 >= mod->type_count || mod->types[u32].desc.kind != YK_TYPE_CLASS || mod->types[u32].desc.heap_size < sizeof(YkObjHeader)) {
                 snprintf(err, err_cap, "invalid bytecode: class_alloc register or type out of range");
@@ -586,8 +582,36 @@ static int validate_function(const YkVmFunction* fn, const YkVmModule* mod, char
                 return 0;
             }
             break;
+        case YK_OP_BIND_ARRAY_CONTEXT:
+            if (!pc || yk_insn_op(fn->insns[pc - 1]) != YK_OP_RAW_ARRAY_NEW || yk_insn_a(fn->insns[pc - 1]) != a || !valid_context_slot(fn, mod, b) || c || subop) {
+                snprintf(err, err_cap, "invalid bytecode: array context must follow allocation");
+                return 0;
+            }
+            break;
+        case YK_OP_OWNER_CONTEXT:
+        case YK_OP_PROJECT_CONTEXT:
+            if (!valid_context_slot(fn, mod, a) || b >= fn->reg_count ||
+                (op == YK_OP_PROJECT_CONTEXT ? c != 0 || !valid_context_slot(fn, mod, b) : c >= mod->type_count || !ykrt_is_ref_kind(mod->types[fn->local_type_indices[b]].desc.kind))) {
+                snprintf(err, err_cap, "invalid bytecode: invalid context projection");
+                return 0;
+            }
+            break;
+        case YK_OP_COMPOSE_CONTEXT: {
+            if (!valid_context_slot(fn, mod, a) || b >= mod->type_count || c >= mod->const_count || mod->consts[c].kind != 1u || subop > YK_TYPE_MAX_NODES || mod->consts[c].str_len <= 2u * subop ||
+                !ykrt_validate_context_expr(mod->consts[c].str_val + 2u * subop, mod->consts[c].str_len - 2u * subop, subop)) {
+                snprintf(err, err_cap, "invalid bytecode: invalid type composition");
+                return 0;
+            }
+            for (uint32_t i = 0; i < subop; ++i) {
+                if (!valid_context_slot(fn, mod, ykvm_context_arg(mod->consts[c].str_val, i))) {
+                    snprintf(err, err_cap, "invalid bytecode: invalid composition argument");
+                    return 0;
+                }
+            }
+            break;
+        }
         case YK_OP_MAKE_WITNESS:
-            if (b >= mod->type_count || c >= mod->const_count || mod->consts[c].kind != 1u || !valid_context_slot(fn, mod, a)) {
+            if (subop > 1u || b >= mod->type_count || c >= mod->const_count || mod->consts[c].kind != 1u || !valid_context_slot(fn, mod, a) || !ykrt_validate_context_expr(mod->consts[c].str_val, mod->consts[c].str_len, 0u)) {
                 snprintf(err, err_cap, "invalid bytecode: make_witness operand out of range");
                 return 0;
             }
@@ -805,56 +829,14 @@ static int validate_function(const YkVmFunction* fn, const YkVmModule* mod, char
                 snprintf(err, err_cap, "invalid bytecode: closure_new operand out of range");
                 return 0;
             }
-            const char* csig = mod->funcs[c].closure_type_sig;
-            const char* prefix = mod->funcs[c].coro ? "SuspendFn(" : "Fn(";
-            size_t prefix_len = strlen(prefix);
-            if (csig == NULL || strncmp(csig, prefix, prefix_len) != 0) {
+            /* 提升函数的首个参数是环境指针，签名则多一个返回节点，故二者计数相同 */
+            const YkVmFunction* target = &mod->funcs[c];
+            const char* csig = target->closure_type_sig;
+            YkTypeSig ts;
+            if (!csig || !ykrt_type_sig_parse_internal(csig, strlen(csig), &ts) || ts.nodes[0].kind != YK_SIGK_FN || ts.nodes[0].child_count != target->param_count ||
+                ((ts.nodes[0].flags & YKRT_SIG_SUSPEND) != 0u) != (target->coro != NULL)) {
                 snprintf(err, err_cap, "invalid bytecode: closure_new target function lacks valid closure_type_sig");
                 return 0;
-            }
-            {
-                size_t clen = strlen(csig);
-                int pdepth = 1;
-                int adepth = 0;
-                size_t close_idx = SIZE_MAX;
-                int bad = (clen < prefix_len + 4u);
-                for (size_t si = prefix_len; !bad && si < clen; ++si) {
-                    char ch = csig[si];
-                    if (ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n') {
-                        bad = 1;
-                        break;
-                    }
-                    if (ch == '(') {
-                        ++pdepth;
-                    } else if (ch == ')') {
-                        --pdepth;
-                        if (pdepth == 0) {
-                            if (adepth != 0) {
-                                bad = 1;
-                            }
-                            close_idx = si;
-                            break;
-                        }
-                    } else if (ch == '<') {
-                        ++adepth;
-                    } else if (ch == '>' && !(si > 0u && csig[si - 1u] == '-')) {
-                        --adepth;
-                        if (adepth < 0) {
-                            bad = 1;
-                        }
-                    }
-                }
-                if (bad || close_idx == SIZE_MAX || close_idx + 3u >= clen || csig[close_idx + 1u] != '-' || csig[close_idx + 2u] != '>') {
-                    snprintf(err, err_cap, "invalid bytecode: closure_new target function has malformed closure_type_sig");
-                    return 0;
-                }
-                for (size_t ri = close_idx + 3u; ri < clen; ++ri) {
-                    char ch = csig[ri];
-                    if (ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n') {
-                        snprintf(err, err_cap, "invalid bytecode: closure_new target function has malformed closure_type_sig");
-                        return 0;
-                    }
-                }
             }
             break;
         }
@@ -1357,12 +1339,13 @@ YkVmModule* ykvm_load_module(const uint8_t* data, size_t size, char* err_buf, si
         te->desc.kind = (YkTypeKind)kind;
         te->desc.ref_offset_count = ro_count;
         te->desc.interface_count = iface_count;
-        if (has_base_vt > 3u || ((has_base_vt & 2u) && !read_u64(&r, &te->desc.equality_key))) {
+        if ((has_base_vt & ~YK_YKB_TYPE_FLAGS) != 0u || ((has_base_vt & YK_YKB_TYPE_EQUALITY_KEY) && !read_u64(&r, &te->desc.equality_key)) ||
+            ((has_base_vt & YK_YKB_TYPE_EQUALITY_MASK) && (te->desc.kind != YK_TYPE_CLASS || !read_u64(&r, &te->desc.equality_param_mask) || !te->desc.equality_param_mask))) {
             snprintf(err_buf, err_cap, "invalid bytecode: malformed equality descriptor");
             ykvm_free_module(mod);
             return NULL;
         }
-        has_base_vt &= 1u;
+        has_base_vt &= YK_YKB_TYPE_BASE_VTABLE;
         te->has_base_vtable = has_base_vt;
         te->itable_count = itable_count;
         te->desc.itable_count = itable_count;
@@ -1631,18 +1614,34 @@ YkVmModule* ykvm_load_module(const uint8_t* data, size_t size, char* err_buf, si
             ykvm_free_module(mod);
             return NULL;
         }
+        uint32_t context_count = 0;
         for (uint32_t fi = 0; fi < te->field_count; ++fi) {
             if (te->fields[fi].type_idx >= mod->type_count) {
                 snprintf(err_buf, err_cap, "invalid bytecode: struct field type_idx out of range");
                 ykvm_free_module(mod);
                 return NULL;
             }
-            uint64_t fsz = (uint64_t)mod->types[te->fields[fi].type_idx].desc.size;
+            const YkTypeDesc* field = &mod->types[te->fields[fi].type_idx].desc;
+            if (te->desc.kind == YK_TYPE_CLASS && ykvm_is_type_witness(field))
+                ++context_count;
+            uint64_t fsz = field->size;
             if ((uint64_t)te->fields[fi].offset < min_field_off || (uint64_t)te->fields[fi].offset + fsz > container_sz) {
                 snprintf(err_buf, err_cap, "invalid bytecode: field offset/size exceeds type layout");
                 ykvm_free_module(mod);
                 return NULL;
             }
+        }
+        if (context_count) {
+            uint32_t* offsets = (uint32_t*)calloc(context_count + 1u, sizeof(uint32_t));
+            if (!offsets) {
+                snprintf(err_buf, err_cap, "out of memory recording context fields");
+                ykvm_free_module(mod);
+                return NULL;
+            }
+            for (uint32_t fi = 0; fi < te->field_count; ++fi)
+                if (ykvm_is_type_witness(&mod->types[te->fields[fi].type_idx].desc))
+                    offsets[++offsets[0]] = te->fields[fi].offset;
+            te->desc.context_offsets = offsets;
         }
         for (uint32_t ri = 0u; ri < te->desc.ref_offset_count; ++ri) {
             uint64_t ro = (uint64_t)te->ref_offsets[ri];
@@ -2575,8 +2574,9 @@ YkVmModule* ykvm_load_module(const uint8_t* data, size_t size, char* err_buf, si
     for (uint32_t ti = 0u; ti < mod->type_count; ++ti) {
         YkVmTypeEntry* te = &mod->types[ti];
         if (!read_u8(&r, &te->mig_kind) || te->mig_kind > (uint8_t)YK_YKB_TMIG_LOCAL_NOMINAL || !read_u8(&r, &te->mig_flags) || (te->mig_flags & 0xFCu) != 0u || !read_str(&r, &te->mig_primary_key, NULL) ||
-            !read_str(&r, &te->mig_fallback_key, NULL) || !read_u64(&r, &te->mig_layout_hash) || !read_str(&r, &te->decl_module, NULL) || te->decl_module[0] == '\0' || !read_u64(&r, &te->rep_hash) || !read_u64(&r, &te->inst_rep_key_hash) ||
-            !read_u64(&r, &te->inst_rep_hash) || !read_str(&r, &te->inst_rep_name, NULL) || !read_u64(&r, &te->mig_self_body_hash) || !read_u64(&r, &te->mig_outer_body_hash)) {
+            !read_str(&r, &te->mig_fallback_key, NULL) || !read_u64(&r, &te->mig_layout_hash) || !read_str(&r, &te->decl_module, NULL) || te->decl_module[0] == '\0' || !read_cstr_opt(&r, &te->desc.projection_sig, 1) ||
+            !ykrt_validate_projection(&te->desc) || !read_u64(&r, &te->rep_hash) || !read_u64(&r, &te->inst_rep_key_hash) || !read_u64(&r, &te->inst_rep_hash) || !read_str(&r, &te->inst_rep_name, NULL) ||
+            !read_u64(&r, &te->mig_self_body_hash) || !read_u64(&r, &te->mig_outer_body_hash)) {
             snprintf(err_buf, err_cap, "invalid bytecode: malformed type migration metadata");
             ykvm_free_module(mod);
             return NULL;
@@ -2736,6 +2736,7 @@ void ykvm_free_module(YkVmModule* mod) {
         for (uint32_t i = 0; i < mod->type_count; ++i) {
             free(mod->types[i].owned_name);
             free(mod->types[i].fields);
+            free((void*)mod->types[i].desc.context_offsets);
             free(mod->types[i].ref_offsets);
             free(mod->types[i].interface_ids);
             if (mod->types[i].itable_methods != NULL) {
@@ -2759,6 +2760,7 @@ void ykvm_free_module(YkVmModule* mod) {
             free(mod->types[i].mig_primary_key);
             free(mod->types[i].mig_fallback_key);
             free(mod->types[i].decl_module);
+            free((void*)mod->types[i].desc.projection_sig);
             free(mod->types[i].inst_rep_name);
         }
         free(mod->types);

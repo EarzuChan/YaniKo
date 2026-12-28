@@ -2,22 +2,16 @@
 #define YANIKO_DETAIL_CORO_H
 
 /* 协程私有实验映像。仅供配套编译器、运行时与生成的独立 C11 映像使用 */
-#include "yaniko/detail/image_services.h"
+#include "yaniko/aot.h"
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
 /* 私有修订必须精确匹配，不能按正式字节码的小版本兼容规则读取 */
-#ifdef YK_M6EX2
-#define YK_CORO_ABI_VERSION 0x4D580004u
-#define YK_CORO_YKB_MAJOR 0x4D58u
-#define YK_CORO_YKB_MINOR 4u
-#else
-#define YK_CORO_ABI_VERSION 0x4D370003u
+#define YK_CORO_ABI_VERSION 0x4D370005u
 #define YK_CORO_YKB_MAJOR 0x4D37u
-#define YK_CORO_YKB_MINOR 3u
-#endif
+#define YK_CORO_YKB_MINOR 5u
 #define YK_CORO_MAX_ALIGN 4096u
 
 typedef enum YkCoroSignal {
@@ -80,9 +74,9 @@ typedef struct YkCoroApi {
     YkCoroSignal (*checkpoint)(YkSpace* space, uint32_t inst_id, const YkCoroFrameDesc* desc, void** payload);
 } YkCoroApi;
 
-/* 协程服务只用于实验版本，不允许回退到 ABI 29 的长表或短表 */
+/* 协程服务只用于实验版本，以普通运行时服务表为前缀 */
 typedef struct YkCoroRuntimeApi {
-    YkImageServices services;
+    YkRuntimeApi base;
     YkCoroApi coro;
 } YkCoroRuntimeApi;
 

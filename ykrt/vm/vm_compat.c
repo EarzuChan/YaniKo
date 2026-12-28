@@ -99,6 +99,8 @@ static const char* class_dispatch_incompatibility(const YkVmModule* old_mod, con
     if (!layout_compatible(old_te, new_te)) {
         return "incompatible class field layout change on";
     }
+    if (old_te->desc.equality_param_mask != new_te->desc.equality_param_mask)
+        return "incompatible equality parameter dependencies on";
     if (!allow_synthetic_tid_shift) {
         if (old_te->desc.type_id != new_te->desc.type_id) {
             return "incompatible class runtime type identity change on";

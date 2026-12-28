@@ -108,7 +108,7 @@ void checkImageContract() {
     auto getDesc = reinterpret_cast<YkGetModuleDescFn>(GetProcAddress(image, "yk_get_module_desc"));
     HOST_REQUIRE(getDesc);
     YkCoroRuntimeApi api{};
-    auto& base = api.services.base;
+    auto& base = api.base;
     base.abi_version = YK_CORO_ABI_VERSION;
     base.table_size = sizeof(base);
     base.rt_memcpy = std::memcpy;
@@ -117,12 +117,14 @@ void checkImageContract() {
     HOST_REQUIRE(!getDesc(&base));
     base.table_size = sizeof(api);
     HOST_REQUIRE(!getDesc(&base));
-    base.reserved0 = YK_IMAGE_SERVICES_TAG;
+    base.type_context = yk_type_context;
+    base.compose_context = yk_compose_context;
+    base.owner_context = yk_owner_context;
+    base.project_context = yk_project_context;
+    base.bind_context = yk_bind_context;
+    base.aot_alloc_context = yk_aot_alloc_context;
+    base.nullable_context = yk_nullable_context;
     HOST_REQUIRE(!getDesc(&base));
-    const YkImageWitnessTable* fields = nullptr;
-    api.services.witnesses_out = &fields;
-    api.services.intern_type_name = [](YkSpace*, const char* name) { return name; };
-    HOST_REQUIRE(!getDesc(&base) && !fields);
     HOST_REQUIRE(FreeLibrary(image));
 
     auto* space = newAotSpace();

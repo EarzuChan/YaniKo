@@ -14,6 +14,7 @@ int runDevSavesTests();
 int runExecutionEligibilityTests();
 int runConstructionTests();
 int runRepresentationTests();
+int runConcreteTests();
 int runCandidateViewTests();
 int runSignaturesTests();
 int runArtifactsTests();

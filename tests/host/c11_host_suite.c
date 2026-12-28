@@ -60,6 +60,47 @@ static int g_c11_forbidden_hits = 0;
         }                                                                                                                                                                                                                                      \
     } while (0)
 
+/* 真实 C11 调用方先向脚本回传空数组，再核对构造参数和属性写入 */
+int run_c11_concrete_types(YkSpace* space, void* names, void* numbers, void* empty_names, void* empty_numbers) {
+    int32_t result = -1;
+    const char* param = "Array<String>";
+    const YkHostFuncSig sig = {0u, 1u, &param, "Int"};
+    YkFuncHandle* h = NULL;
+    C11_CHECK(yk_space_resolve_func(space, "host_s", "refs", &sig, &h) == YK_OK);
+    C11_CHECK(yk_func_handle_call(space, h, &empty_names, &result) == YK_OK && result == 7);
+    result = -1;
+    C11_CHECK(yk_func_handle_call(space, h, &empty_numbers, &result) == YK_ERR_INVALID_ARG && result == -1);
+    C11_CHECK(yk_func_handle_release(space, h) == YK_OK);
+    C11_CHECK(yk_array_data_mut(space, (YkArray*)empty_names, "String", NULL) == NULL);
+    C11_CHECK(yk_array_data_mut(space, (YkArray*)empty_names, "Int", NULL) == NULL);
+
+    YkSpace* foreign = yk_space_create();
+    C11_CHECK(foreign != NULL);
+    C11_CHECK(yk_space_provide_ref(foreign, "foreign.names", param, empty_names) == YK_ERR_INVALID_ARG);
+    C11_CHECK(yk_space_destroy(foreign) == YK_OK);
+
+    const YkHostFuncSig getter = {0u, 0u, NULL, "Fn(Array<String>)->Unit"};
+    const YkHostFuncSig apply = {0u, 1u, &param, "Unit"};
+    YkClosure* callback = NULL;
+    C11_CHECK(yk_space_call(space, "host_s", "getCb", &getter, NULL, &callback) == YK_OK);
+    C11_CHECK(yk_root_add(space, callback) == YK_OK);
+    C11_CHECK(yk_closure_call(space, callback, &apply, &empty_names, NULL) == YK_OK);
+    C11_CHECK(yk_closure_call(space, callback, &apply, &empty_numbers, NULL) == YK_ERR_INVALID_ARG);
+    C11_CHECK(yk_root_remove(space, callback) == YK_OK);
+
+    param = "std.List<String>";
+    void* holder = NULL;
+    C11_CHECK(yk_space_construct(space, "host_s.Holder", 1u, &param, &numbers, &holder) == YK_ERR_INVALID_ARG);
+    C11_CHECK(yk_space_construct(space, "host_s.Holder", 1u, &param, &names, &holder) == YK_OK && holder != NULL);
+    C11_CHECK(yk_root_add(space, holder) == YK_OK);
+    C11_CHECK(yk_space_set_prop(space, "host_s.Holder", holder, "names", param, &numbers) == YK_ERR_INVALID_ARG);
+    C11_CHECK(yk_gc_collect(space) == YK_OK);
+    void* got = NULL;
+    C11_CHECK(yk_space_get_prop(space, "host_s.Holder", holder, "names", param, &got) == YK_OK && got == names);
+    C11_CHECK(yk_root_remove(space, holder) == YK_OK);
+    return 1;
+}
+
 static uint64_t c11_res_tag(void) {
     return yk_bind_native_tag("C11DualResource");
 }

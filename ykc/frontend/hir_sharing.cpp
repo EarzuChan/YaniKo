@@ -7,10 +7,10 @@ namespace yk {
 std::string TypeChecker::instanceKey(const void* decl, const std::vector<TypeId>& args, TypeId owner) const {
     std::string key = std::to_string(reinterpret_cast<uintptr_t>(decl));
     if (m_types.isValid(owner))
-        key += ":" + typeSignature(owner, SignatureUse::Identity);
+        key += ":" + logicalSignature(owner);
     key += "/";
     for (auto t : args)
-        key += ":" + typeSignature(t, SignatureUse::Identity);
+        key += ":" + logicalSignature(t);
     return key;
 }
 
@@ -147,6 +147,7 @@ void TypeChecker::inspectTemplates(HirModule& mod, TypeChecker& destination) {
         owners.insert(decl);
     for (auto& [key, decl] : destination.m_importTypes)
         owners.insert(decl);
+    std::vector<TypeId> equalityOwners;
     for (auto& [name, list] : m_genericTypes)
         for (auto t : list) {
             auto& d = *t.astDecl;
@@ -167,7 +168,22 @@ void TypeChecker::inspectTemplates(HirModule& mod, TypeChecker& destination) {
             }
             m_collectTemplate = false;
             m_inspectingOwner = INVALID_TYPE_ID;
+            // 使用方不生成导入方法体。复用本次隔离检查的规范实例，用定义方同一入口计算相等依赖
+            if (t.isDep && d.kind == AstTypeDeclKind::Class && canPreMaterializeSharedGeneric(t) && std::ranges::any_of(d.methods, [](const auto& method) { return method.name == "equals" || method.name == "hashCode"; })) {
+                m_diag.truncate(0);
+                std::vector<TypeId> args;
+                for (const auto& tp : d.typeParams)
+                    args.push_back(resolveSharedRefTypeParamBinding(tp.name, d.typeParams, d.whereConstraints, t.sourceFile));
+                m_preMaterializingSharedType = true;
+                const auto canon = instantiateGenericType(t.name, args, d.loc, t.sourceFile);
+                m_preMaterializingSharedType = false;
+                drainPendingGenericInstantiations(mod);
+                if (m_structs.contains(canon))
+                    equalityOwners.push_back(canon);
+            }
         }
+    for (auto [id, mask] : equalityParamMasks(mod, equalityOwners))
+        destination.m_plan.sharedEqualityMasks[m_structs.at(id).astDecl] = mask;
     // 默认值在隔离上下文单独绑定，未调用时不产生正式诊断或实例。
     m_inspecting = nullptr;
     m_collectTemplate = true;
@@ -374,6 +390,22 @@ void TypeChecker::compareInstances(HirModule& mod, SharingPlan& plan) {
             return out;
         }
         auto& v = out.ops;
+        // 绑定判定目标由其声明位置决定，实参与共享视图的静态 TypeId 可以不同
+        auto recordContext = [&](SymTypeId sym, TypeId type) {
+            if (!m_types.isReference(type) || !m_symTypes.dependsOnTypeParam(sym) || m_symTypes.containsUnproven(sym))
+                return false;
+            const auto& fn = m_funcSigs.at(id);
+            SymDeclScope scope;
+            if (m_types.isValid(fn.ownerStructType))
+                scope.push_back({symDeclOfType(fn.ownerStructType), true});
+            if (fn.astDecl)
+                scope.push_back({symDeclOf(fn.astDecl), false});
+            if (!m_symTypes.isClosedOver(sym, scope))
+                return false;
+            v.push_back(0x43545854ULL);
+            v.push_back(TypeTable::computeTypeHash(m_symTypes.format(sym, true, m_types, scope)));
+            return true;
+        };
         auto reference = [&](uint32_t fid) {
             if (fid == INVALID_LIR_ID)
                 return;
@@ -405,6 +437,9 @@ void TypeChecker::compareInstances(HirModule& mod, SharingPlan& plan) {
         walkHir(*mod.functions[id].body, [&](const auto& e) {
             using K = HirExpr::Kind;
             if constexpr (std::is_same_v<std::decay_t<decltype(e)>, HirExpr>) {
+                // 与 null 比较时，AnyRef、接口和函数可能保留可空性。该差异会改变后续推断出的实参
+                if (m_types.isValid(e.type) && m_symTypes.isNullChecked(e.symType))
+                    v.push_back(0x4e554c4cULL + (m_types.isNullable(e.type) ? 1ULL : 0ULL));
                 // 引用的动态字符串转换对 String 是恒等操作。
                 if (e.kind == K::AnyToString || (e.kind == K::ToString && e.operand && m_types.isReference(e.operand->type)))
                     return true;
@@ -449,6 +484,9 @@ void TypeChecker::compareInstances(HirModule& mod, SharingPlan& plan) {
                                     v.push_back(e.genericCall->argBindings[r].derivedNullable ? 1ULL : 0ULL);
                                 } else if (r < e.genericCall->arguments.size()) {
                                     TypeId argT = e.genericCall->arguments[r];
+                                    const auto* args = e.bodySubst ? e.bodySubst->find(symDeclOf(calleeDecl)) : nullptr;
+                                    if (args && r < args->size() && recordContext(args->at(r), argT))
+                                        continue;
                                     TypeId baseT = m_types.unwrapNullable(argT);
                                     v.push_back(0x57434E43ULL);
                                     v.push_back(m_types.get(baseT).typeHash);
@@ -473,7 +511,8 @@ void TypeChecker::compareInstances(HirModule& mod, SharingPlan& plan) {
                         v.push_back(e.isSafeCast ? 1ULL : 0ULL);
                         v.push_back(e.isNegatedCheck ? 1ULL : 0ULL);
                     } else {
-                        v.push_back(m_types.get(e.castTargetType).typeHash);
+                        if (!recordContext(e.castTargetSym, e.castTargetType))
+                            v.push_back(m_types.get(e.castTargetType).typeHash);
                         v.push_back(e.isSafeCast ? 1ULL : 0ULL);
                         v.push_back(e.isNegatedCheck ? 1ULL : 0ULL);
                     }
@@ -491,7 +530,8 @@ void TypeChecker::compareInstances(HirModule& mod, SharingPlan& plan) {
                                     v.push_back(static_cast<uint64_t>(wc.witnessTypeParamIndex));
                                     v.push_back(wc.witnessSiteNullable ? 1ULL : 0ULL);
                                 } else {
-                                    v.push_back(m_types.get(wc.targetType).typeHash);
+                                    if (!recordContext(wc.targetSym, wc.targetType))
+                                        v.push_back(m_types.get(wc.targetType).typeHash);
                                     v.push_back(static_cast<uint64_t>(static_cast<uint32_t>(wc.enumVariantOrdinal)));
                                 }
                             }

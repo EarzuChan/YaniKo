@@ -2411,15 +2411,20 @@ bool crossCheckEmbeddedYkb(const uint8_t* ykbData, size_t ykbSize, const YklibMa
             outErr = "corrupted embedded .ykb type entry";
             return false;
         }
-        if ((flags & 2u) != 0u && !r.skip(8u)) {
+        if ((flags & YK_YKB_TYPE_EQUALITY_KEY) != 0u && !r.skip(8u)) {
             outErr = "corrupted embedded .ykb equality key";
+            return false;
+        }
+        uint64_t equalityParamMask = 0;
+        if ((flags & ~YK_YKB_TYPE_FLAGS) != 0u || ((flags & YK_YKB_TYPE_EQUALITY_MASK) != 0u && (rkind != YK_TYPE_CLASS || !r.readU64(equalityParamMask) || !equalityParamMask))) {
+            outErr = "corrupted embedded .ykb equality parameter mask";
             return false;
         }
         if (!r.skip(static_cast<size_t>(fCount) * 8u) || !r.skip(static_cast<size_t>(refCount) * 4u) || !r.skip(static_cast<size_t>(ifaceCount) * 8u)) {
             outErr = "corrupted embedded .ykb type fields";
             return false;
         }
-        if ((flags & 1u) != 0u && !r.skip(12u)) {
+        if ((flags & YK_YKB_TYPE_BASE_VTABLE) != 0u && !r.skip(12u)) {
             outErr = "corrupted embedded .ykb base vtable";
             return false;
         }

@@ -944,17 +944,8 @@ private:
     // 只以源节点关联本轮检查。跨检查器仅传递已展开、与类型表无关的逻辑身份。
     std::unordered_map<const AstTypeName*, std::string> m_typeFacts;
     std::unordered_map<TypeId, std::string> m_parameterKeys;
-    // 连接键和归档契约保留已有普通格式。编译器内部重验使用可无歧义还原的完整类型
-    enum class SignatureUse {
-        Link,
-        SuspendLink,
-        Contract,
-        Identity
-    };
-    std::string typeSignature(TypeId tid, SignatureUse use, TypeId root = INVALID_TYPE_ID) const;
-    std::string logicalSignature(TypeId tid) const {
-        return typeSignature(tid, SignatureUse::Contract);
-    }
+    // 链接与归档分别使用闭合类型和符号化声明
+    std::string logicalSignature(TypeId tid) const;
     TypeId resolveTypeImpl(const AstTypeName& tn, const std::string& file);
     TypeId resolveTypeName(const AstTypeName& tn, const std::string& file);
     TypeId lookupNamedType(const std::string& name, const std::string& file = "") const;
@@ -989,6 +980,9 @@ private:
     void analyzeGenericRuntimeTypeUsage();
     void analyzeBoundGenericRuntimeDemands(const std::vector<ModuleFileInput>& files);
     void materializeTypeWitnesses(HirModule& mod);
+    bool isContextAllocator(uint32_t fid) const;
+    SymTypeId contextArgumentSym(const HirExpr& node, uint32_t index) const;
+    std::unordered_map<TypeId, uint64_t> equalityParamMasks(const HirModule& mod, const std::vector<TypeId>& owners) const;
     HirGenericArgBinding classifySymbolicType(TypeId tid) const;
     HirGenericArgBinding classifyCurrentFuncTypeName(const AstTypeName& tn) const;
     std::vector<HirGenericArgBinding> buildCallArgBindings(const AstExpr& expr, const std::vector<TypeId>& resolvedArgs, const std::vector<AstTypeName>& explicitTypeArgs) const;
@@ -1010,7 +1004,6 @@ private:
                                                          TypeId expRet, bool hasFnExp, TypeId expectedType);
     std::unique_ptr<HirExpr> tryResolveGenericTypeCtorCall(const AstExpr& expr, const std::string& typeName, const std::vector<AstCallArgView>& argViews, TypeId expectedType);
     std::unique_ptr<HirExpr> tryResolveGenericEnumVariantCall(const AstExpr& expr, const std::string& enumName, const std::string& varName, const std::vector<AstCallArgView>& argViews, TypeId expectedType);
-    bool canInferSharedGenericTargetFromStatic(TypeId lhsType, TypeId targetType) const;
     bool extractResultTypes(TypeId tid, TypeId& outOkType, TypeId& outErrType) const;
     TypeId ensureBoxedClass(TypeId valueType, const SourceLoc& loc);
     std::unique_ptr<HirExpr> wrapUncheckedRefCastIfNeeded(std::unique_ptr<HirExpr> expr, TypeId targetType);
@@ -1109,7 +1102,7 @@ private:
     std::unique_ptr<HirExpr> checkArrayCtor(const AstExpr& expr, TypeId expectedType);
     std::unique_ptr<HirExpr> checkArrayOf(const AstExpr& expr, TypeId expectedType);
     std::unique_ptr<HirExpr> checkEmptyArrayCall(const AstExpr& expr, TypeId expectedType);
-    std::unique_ptr<HirExpr> buildArrayAllocHir(TypeId arrTid, std::unique_ptr<HirExpr> sizeHir, const SourceLoc& loc);
+    std::unique_ptr<HirExpr> buildArrayAllocHir(TypeId arrTid, std::unique_ptr<HirExpr> sizeHir, const SourceLoc& loc, SymTypeId elemSym);
     std::unique_ptr<HirExpr> buildCompactArrayFromElems(TypeId elemType, const std::vector<AstCallArgView>& views, bool returnArrayType, const SourceLoc& callLoc, SymTypeId declaredElemSym);
     std::unique_ptr<HirExpr> checkZeroedCall(const AstExpr& expr, TypeId expectedType);
     bool isZeroInitializableType(TypeId tid, const std::string& callerFile, std::string* outReason = nullptr, std::unordered_set<TypeId>* visiting = nullptr) const;
@@ -1211,13 +1204,9 @@ private:
     void checkPrivateDepLeak(const std::string& targetOwnerModule, const std::string& symbolName, const SourceLoc& loc, const std::string& file);
     void checkTypePrivateDepLeak(TypeId tid, const SourceLoc& loc, const std::string& file);
     void checkSignatureVisibility(TypeId tid, AstVisibility declVis, bool declPublishedApi, const SourceLoc& loc, const std::string& file);
-    void checkNativeTypeVisibility(TypeId tid, const SourceLoc& loc, const std::string& file);
-    void checkNativeFlowAdmission(TypeId tid, bool hostToScript, const SourceLoc& loc, const std::string& file);
-    bool nativeFlowViolation(TypeId tid, bool hostToScript, int depth, std::unordered_set<uint64_t>& visited, std::string& outReason) const;
-    bool isRuntimeProvableTypeArg(TypeId tid) const;
+    void checkNativeSignature(TypeId tid, const SourceLoc& loc, const std::string& file, int depth = 0);
     bool isPublicHostContractNominalType(TypeId tid) const;
     void checkGenericTemplatesForPrivateDepLeaks();
-    SignatureUse linkSignatureUse(const FuncSig& sig) const;
     std::string canonicalTypeSigString(TypeId tid) const;
     std::string logicalTypeContractKey(TypeId tid, bool stripPriv) const;
     HirModule::GenericDeclLogicalKeys buildGenericDeclLogicalKeys(TypeId canon) const;
@@ -1380,6 +1369,7 @@ private:
     struct SharingPlan {
         std::unordered_set<std::string> proven;
         std::unordered_map<std::string, uint64_t> equality;
+        std::unordered_map<const AstTypeDecl*, uint64_t> sharedEqualityMasks;
         std::unordered_map<std::string, std::unordered_map<const AstFuncDecl*, size_t>> memberResults;
         std::unordered_set<const AstTypeDecl*> invalidShared;
         std::unordered_map<std::string, size_t> inferredParameter;
@@ -1406,7 +1396,7 @@ private:
     void compareInstances(HirModule& scratch, SharingPlan& plan);
     bool m_probingShared = false;
     std::vector<SharedGenericVerifyProbe> m_sharedVerifyProbes;
-    TypeId resolveLogicalTypeSignature(const std::string& sig, const std::string& preferFile = "", SignatureUse use = SignatureUse::Contract);
+    TypeId resolveLogicalTypeSignature(const std::string& sig, const std::string& preferFile = "");
     void runSharedGenericVerifyProbes(HirModule& mod);
     HirTimings* m_timings = nullptr;
     void checkDeclarations(const std::vector<ModuleFileInput>& files, HirModule& mod);
@@ -1510,6 +1500,8 @@ private:
     std::vector<GenericTypeArgScope> m_typeParamStack;
     std::vector<PendingGenericTypeBody> m_pendingGenericTypeBodies;
     std::vector<PendingGenericFuncBody> m_pendingGenericFuncBodies;
+    size_t m_genericExpansionError = 0;
+    bool checkGenericExpansion(const std::vector<TypeId>& args, size_t rootBytes, const SourceLoc& loc, const std::string& file);
     bool m_inGenericInstantiation = false;
     bool m_suppressImportRecording = false;
     bool m_topLevelFuncsRegistered = false;

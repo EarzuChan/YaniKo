@@ -7,21 +7,9 @@
 /* 零 CRT 原生模块映像（.ykn）支持对象：供所有 .ykn 链接使用，严禁导入任何系统函数 */
 
 extern const YkModuleDesc* const ykc_image_module_desc;
-/* 旧版生成 C 仍可与新支持对象重链，缺少的字段证据必须与一张已知为空的表区分 */
-extern const YkImageWitnessTable* const ykc_image_witnesses;
-const YkImageWitnessTable* const ykc_legacy_witnesses = NULL;
-#pragma comment(linker, "/alternatename:ykc_image_witnesses=ykc_legacy_witnesses")
 
 YkRuntimeApi ykc_rt = {0};
 YkCoroApi ykc_coro = {0};
-#ifndef YK_M6EX2
-static const char* (*g_intern_type_name)(YkSpace*, const char*) = NULL;
-
-const char* ykc_intern_type_name(YkSpace* space, const char* name) {
-    /* 老的 ABI 29 宿主没有驻留服务，其不可替换的映像仍按原规则使用常量名 */
-    return g_intern_type_name ? g_intern_type_name(space, name) : name;
-}
-#endif
 static volatile long ykc_rt_state = 0;
 
 /* Windows-MSVC 目标在使用浮点指令时要求存在 _fltused 符号 */
@@ -123,24 +111,13 @@ const YkModuleDesc* yk_get_module_desc(const YkRuntimeApi* api) {
     if (api->abi_version != ykc_image_module_desc->abi_version || (!experimental && api->abi_version != YK_RUNTIME_ABI_VERSION)) {
         return ykc_image_module_desc;
     }
-    const YkImageServices* services = NULL;
-    const YkCoroApi* coro = NULL;
-    if (experimental || api->table_size != sizeof(YkRuntimeApi)) {
-        if (api->table_size != (experimental ? sizeof(YkCoroRuntimeApi) : sizeof(YkImageServices)) || api->reserved0 != YK_IMAGE_SERVICES_TAG)
-            return NULL;
-        services = (const YkImageServices*)api;
-#ifndef YK_M6EX2
-        if (!services->intern_type_name)
-            return NULL;
-#endif
-        if (experimental) {
-            coro = &((const YkCoroRuntimeApi*)api)->coro;
-            if (!coro->yield_now || !coro->wait_token || !coro->checkpoint || !ykc_image_witnesses || !services->witnesses_out)
-                return NULL;
-        }
-    } else if (api->reserved0 == YK_IMAGE_SERVICES_TAG) {
+    if (api->table_size != (experimental ? sizeof(YkCoroRuntimeApi) : sizeof(YkRuntimeApi)))
         return NULL;
-    }
+    if (!api->type_context || !api->compose_context || !api->owner_context || !api->project_context || !api->bind_context || !api->aot_alloc_context || !api->nullable_context)
+        return NULL;
+    const YkCoroApi* coro = experimental ? &((const YkCoroRuntimeApi*)api)->coro : NULL;
+    if (coro && (!coro->yield_now || !coro->wait_token || !coro->checkpoint))
+        return NULL;
     if (!api->rt_memcpy || !api->rt_memset || !api->runtime_token)
         return NULL;
 
@@ -148,10 +125,6 @@ const YkModuleDesc* yk_get_module_desc(const YkRuntimeApi* api) {
         long prev = state_cmpxchg(&ykc_rt_state, 1, 0);
         if (prev == 0) {
             api->rt_memcpy(&ykc_rt, api, sizeof(YkRuntimeApi));
-#ifndef YK_M6EX2
-            if (services)
-                g_intern_type_name = services->intern_type_name;
-#endif
             if (coro)
                 api->rt_memcpy(&ykc_coro, coro, sizeof(ykc_coro));
             state_store(&ykc_rt_state, 2);
@@ -166,7 +139,5 @@ const YkModuleDesc* yk_get_module_desc(const YkRuntimeApi* api) {
             break;
         }
     }
-    if (services && services->witnesses_out)
-        *services->witnesses_out = ykc_image_witnesses;
     return ykc_image_module_desc;
 }

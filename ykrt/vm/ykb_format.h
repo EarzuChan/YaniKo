@@ -17,8 +17,7 @@ extern "C" {
 #define YK_YKB_MAGIC_3 0x21u
 
 #define YK_YKB_FORMAT_MAJOR YK_BYTECODE_MAJOR_VERSION
-/* 12.0：旧产物可能按擦除签名调用泛型接口默认成员 */
-/* 10.0：新增 YK_YKB_FFLAG_UNPROVEN_BODY，标记共享泛型函数体内部存在未从声明级约束证明的类型关系；9.0 缺失该标志会被误信，故 9.0 及更早产物整体拒绝 */
+/* 13.0 引入具体类型上下文、声明投影与完整调用契约 */
 #define YK_YKB_FORMAT_MINOR 0u
 
 /* 对象守卫种类：成员核验构造与来源状态，字段只核验构造状态 */
@@ -48,6 +47,12 @@ typedef enum YkYkbFuncMigKind {
 #define YK_YKB_GFLAG_IS_NATIVE_VAL (1u << 2)
 #define YK_YKB_GFLAG_IS_PRIVATE (1u << 3)
 #define YK_YKB_GFLAG_UNPROVEN_CONTRACT (1u << 4)
+
+/* 类型表中的可选字段，依次写入两个 64 位相等性字段，基表在字段与接口列表之后 */
+#define YK_YKB_TYPE_BASE_VTABLE (1u << 0)
+#define YK_YKB_TYPE_EQUALITY_KEY (1u << 1)
+#define YK_YKB_TYPE_EQUALITY_MASK (1u << 2)
+#define YK_YKB_TYPE_FLAGS (YK_YKB_TYPE_BASE_VTABLE | YK_YKB_TYPE_EQUALITY_KEY | YK_YKB_TYPE_EQUALITY_MASK)
 
 #define YK_YKB_TFLAG_AMBIG_CAPTURE (1u << 0)
 #define YK_YKB_TFLAG_UNPROVEN_CONTRACT (1u << 1)
@@ -203,9 +208,11 @@ typedef enum YkOpcode {
     /* a = 正在构造的对象寄存器 */
     YK_OP_CTOR_ENTER,
     YK_OP_CTOR_LEAVE,
-#ifdef YK_M6EX2
     YK_OP_CLASS_ALLOC_CONTEXT,
-#endif
+    YK_OP_BIND_ARRAY_CONTEXT,
+    YK_OP_PROJECT_CONTEXT,
+    YK_OP_OWNER_CONTEXT,
+    YK_OP_COMPOSE_CONTEXT,
 
     /* 仅实验版本可解码，imm32 为非零状态号，等待时 a 为凭据寄存器 */
     YK_OP_CORO_CHECK = 0xE0,

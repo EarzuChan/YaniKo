@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -106,9 +107,12 @@ struct TypeInfo {
     std::string mangleName;
     uint64_t typeHash = 0;
     uint64_t equalityKey = 0;
+    uint64_t equalityParamMask = 0;
     // 泛型实例元数据（B3-5 共享/特化）
     std::string genericBaseName;
     std::string genericDeclMangle;
+    std::string declarationModule;
+    std::string projectionSig;
     std::vector<TypeId> genericDisplayArgs;
     std::vector<bool> genericArgIsShared;
     std::vector<bool> genericIdentityErased;
@@ -267,6 +271,9 @@ public:
     void refreshCompositeLayouts();
 
     const TypeInfo& get(TypeId id) const;
+    void setEqualityParamMask(TypeId id, uint64_t mask) {
+        m_types.at(id).equalityParamMask = mask;
+    }
     void setDispatchIdentity(TypeId id, uint64_t runtimeId, uint64_t equalityKey) {
         m_types.at(id).typeHash = runtimeId;
         m_types.at(id).equalityKey = equalityKey;
@@ -297,6 +304,13 @@ public:
     bool isSubtype(TypeId sub, TypeId sup) const;
     uint32_t intBitWidth(TypeId id) const;
     std::string hostTypeSigOf(TypeId id) const;
+    std::string contextSigOf(TypeId id, const std::function<std::string(TypeId)>& child = {}) const;
+    void setDeclarationModule(TypeId id, const std::string& module) {
+        m_types.at(id).declarationModule = module;
+    }
+    void setProjectionSig(TypeId id, const std::string& sig) {
+        m_types.at(id).projectionSig = sig;
+    }
 
     const std::vector<TypeInfo>& allTypes() const {
         return m_types;
@@ -307,6 +321,7 @@ public:
 private:
     TypeId addBuiltin(TypeKind kind, std::string name, uint32_t size, uint32_t align, bool hasRefs);
 
+    std::string encodeType(TypeId id, bool internal, const std::function<std::string(TypeId)>& child) const;
     std::vector<TypeInfo> m_types;
     std::unordered_map<std::string, TypeId> m_builtinsByName;
     std::unordered_map<uint64_t, TypeId> m_arrayCache;

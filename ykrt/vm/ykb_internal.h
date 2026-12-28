@@ -8,9 +8,14 @@
 extern "C" {
 #endif
 
-/* 正式 12.0 与实验字节码共用物理字段表。由类型身份识别见证，不再维护另一份索引或散列常数 */
+static inline uint16_t ykvm_context_arg(const char* recipe, uint32_t index) {
+    const unsigned char* p = (const unsigned char*)recipe + index * 2u;
+    return (uint16_t)(p[0] | ((uint16_t)p[1] << 8));
+}
+
+/* 正式与实验字节码共用物理字段表，按类型身份识别上下文槽 */
 static inline int ykvm_is_type_witness(const YkTypeDesc* td) {
-    return td->kind == YK_TYPE_STRUCT && td->size == sizeof(YkTypeWitness) && td->type_id == yk_type_id_of(YK_TYPE_WITNESS_NAME, sizeof(YK_TYPE_WITNESS_NAME) - 1u);
+    return td->kind == YK_TYPE_STRUCT && td->size == sizeof(YkTypeContext) && td->type_id == yk_type_id_of(YK_TYPE_CONTEXT_NAME, sizeof(YK_TYPE_CONTEXT_NAME) - 1u);
 }
 
 typedef struct YkVmLineEntry {

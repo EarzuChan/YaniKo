@@ -1,4 +1,5 @@
 #include "core/host_call.h"
+#include "core/host_types.h"
 #include "core/hot_swap_txn.h"
 #include "core/module_instance.h"
 #include "core/type_sig.h"
@@ -7,8 +8,21 @@
 #include <stdlib.h>
 #include <string.h>
 
+typedef struct YkBoundParam {
+    size_t offset;
+    uint32_t node_count;
+    YkSigNode* nodes;
+} YkBoundParam;
+
+typedef enum YkBindingFailure {
+    YKRT_BINDING_VALID,
+    YKRT_BINDING_FAILED_LOAD,
+    YKRT_BINDING_FAILED_REPLACE
+} YkBindingFailure;
+
 struct YkFuncHandle {
-    YkSpace* owner_space;
+    char* short_name;
+    uint8_t is_root_ns;
     int is_aot;
     const YkModuleDesc* aot_desc;
     char* module_name;
@@ -17,13 +31,16 @@ struct YkFuncHandle {
     uint64_t sig_hash;
     uint32_t param_count;
     char** param_type_sigs;
-    uint8_t* param_is_pod_prim;
-    size_t* param_offsets;
+    YkBoundParam* params;
     char* ret_type_sig;
     uint8_t is_void_ret;
-    /* 候选初始化期间取得的句柄记录事务号；事务回滚后永久失效，不再随同名函数重新生效 */
-    uint8_t failed;
+    /* 初始化失败后句柄永久失效，不再随同名函数重新生效 */
+    YkBindingFailure failure;
     uint64_t txn_id;
+};
+
+struct YkImplicitCallBinding {
+    YkFuncHandle call;
 };
 
 static size_t align_up_sz(size_t v, size_t a) {
@@ -89,32 +106,24 @@ static int dup_str_array(const char* const* src, uint32_t count, char*** out_dst
     return 1;
 }
 
-static void free_func_handle_node(YkFuncHandle* h) {
-    if (h == NULL) {
-        return;
-    }
+static void free_call_binding(YkFuncHandle* h) {
     free(h->module_name);
     free(h->qualified_name);
+    free(h->short_name);
     free(h->export_symbol_key);
     free_str_array(h->param_type_sigs, h->param_count);
-    free(h->param_is_pod_prim);
-    free(h->param_offsets);
+    if (h->params) {
+        for (uint32_t i = 0u; i < h->param_count; ++i)
+            free(h->params[i].nodes);
+        free(h->params);
+    }
     free(h->ret_type_sig);
     memset(h, 0, sizeof(*h));
-    free(h);
 }
 
-static void free_implicit_binding_contents(YkImplicitCallBinding* b) {
-    if (b == NULL) {
-        return;
-    }
-    free(b->module_name);
-    free(b->qualified_name);
-    free(b->short_name);
-    free_str_array(b->param_type_sigs, b->param_count);
-    free(b->ret_type_sig);
-    free(b->export_symbol_key);
-    memset(b, 0, sizeof(*b));
+static void free_func_handle_node(YkFuncHandle* h) {
+    free_call_binding(h);
+    free(h);
 }
 
 void ykrt_host_destroy_space_bindings(YkSpace* space) {
@@ -133,72 +142,13 @@ void ykrt_host_destroy_space_bindings(YkSpace* space) {
 
     if (space->implicit_call_bindings != NULL) {
         for (uint32_t i = 0u; i < space->implicit_call_binding_count; ++i) {
-            free_implicit_binding_contents(&space->implicit_call_bindings[i]);
+            free_call_binding(&space->implicit_call_bindings[i].call);
         }
         free(space->implicit_call_bindings);
         space->implicit_call_bindings = NULL;
     }
     space->implicit_call_binding_count = 0u;
     space->implicit_call_binding_cap = 0u;
-}
-
-static int format_fn_sig_into(const YkHostFuncSig* sig, char* stack_buf, size_t stack_cap, char** out_str, char** out_heap) {
-    *out_str = NULL;
-    *out_heap = NULL;
-    if (sig == NULL || sig->is_val != 0u || sig->return_type == NULL || sig->return_type[0] == '\0' || sig->param_count > 65535u || (sig->param_count > 0u && sig->param_types == NULL)) {
-        return 0;
-    }
-    size_t total = 3u + 3u + strlen(sig->return_type); /* "Fn(" + ")->" + ret */
-    for (uint32_t i = 0u; i < sig->param_count; ++i) {
-        if (sig->param_types[i] == NULL || sig->param_types[i][0] == '\0') {
-            return 0;
-        }
-        if (i > 0u) {
-            total += 1u;
-        }
-        total += strlen(sig->param_types[i]);
-    }
-    char* buf = stack_buf;
-    if (stack_buf == NULL || total + 1u > stack_cap) {
-        buf = (char*)malloc(total + 1u);
-        if (buf == NULL) {
-            return 0;
-        }
-        *out_heap = buf;
-    }
-    size_t w = 0u;
-    memcpy(buf + w, "Fn(", 3u);
-    w += 3u;
-    for (uint32_t i = 0u; i < sig->param_count; ++i) {
-        if (i > 0u) {
-            buf[w++] = ',';
-        }
-        size_t plen = strlen(sig->param_types[i]);
-        memcpy(buf + w, sig->param_types[i], plen);
-        w += plen;
-    }
-    memcpy(buf + w, ")->", 3u);
-    w += 3u;
-    size_t rlen = strlen(sig->return_type);
-    memcpy(buf + w, sig->return_type, rlen);
-    w += rlen;
-    buf[w] = '\0';
-    if (!ykrt_is_valid_fn_type_sig(buf, w, NULL, NULL)) {
-        free(*out_heap);
-        *out_heap = NULL;
-        return 0;
-    }
-    *out_str = buf;
-    return 1;
-}
-
-char* ykrt_format_canonical_fn_sig(const YkHostFuncSig* sig) {
-    char* str = NULL;
-    char* heap = NULL;
-    if (!format_fn_sig_into(sig, NULL, 0u, &str, &heap)) {
-        return NULL;
-    }
-    return heap;
 }
 
 static int host_func_name_matches(const char* module_name, const char* query_name, const char* entry_qualified, const char* entry_short, uint8_t entry_is_root_ns) {
@@ -251,17 +201,8 @@ static YkStatus validate_host_func_sig_input(YkSpace* space, const char* func_na
             ykrt_space_format_error(space, "empty parameter #%u type signature for function '%s'", (unsigned)pi, func_name != NULL ? func_name : "<func>");
             return YK_ERR_INVALID_ARG;
         }
-        if (!ykrt_type_sig_well_formed(sig->param_types[pi], strlen(sig->param_types[pi]))) {
-            ykrt_space_format_error(space, "malformed parameter #%u type signature '%s' for function '%s'", (unsigned)pi, sig->param_types[pi], func_name != NULL ? func_name : "<func>");
-            return YK_ERR_INVALID_ARG;
-        }
     }
-    if (!ykrt_type_sig_well_formed(sig->return_type, strlen(sig->return_type))) {
-        ykrt_space_format_error(space, "malformed return type signature '%s' for function '%s'", sig->return_type, func_name != NULL ? func_name : "<func>");
-        return YK_ERR_INVALID_ARG;
-    }
-    /* 宿主调用脚本：实参宿主流向脚本，返回值脚本流向宿主；不允许的签名在解析时拒绝，函数体不会执行 */
-    return ykrt_admit_func_sig(space, func_name != NULL ? func_name : "<func>", sig->param_count, sig->param_types, sig->return_type, 1);
+    return YK_OK;
 }
 
 static YkStatus resolve_host_export_contract(YkSpace* space, const char* module_name, const char* func_name, const YkHostFuncSig* sig, int* out_is_aot, const YkModuleDesc** out_aot_desc, const YkHostExportFuncDesc** out_entry,
@@ -341,12 +282,6 @@ static YkStatus resolve_host_export_contract(YkSpace* space, const char* module_
         return YK_ERR_INVALID_ARG;
     }
 
-    YkSigAbiLayout ret_layout;
-    if (!ykrt_resolve_sig_abi_layout(space, NULL, 0u, NULL, sig->return_type, strlen(sig->return_type), 0u, &ret_layout)) {
-        ykrt_space_format_error(space, "cannot resolve ABI layout for return type '%s' of function '%s'", sig->return_type, matched->qualified_name);
-        return YK_ERR_INVALID_ARG;
-    }
-
     if (out_is_aot != NULL) {
         *out_is_aot = is_aot;
     }
@@ -362,11 +297,64 @@ static YkStatus resolve_host_export_contract(YkSpace* space, const char* module_
     return YK_OK;
 }
 
-static YkStatus register_implicit_call_binding(YkSpace* space, const char* module_name, const YkHostExportFuncDesc* entry) {
+/* 句柄保存自己的签名，装载映像退役不会影响节点的文本区间。基础标量只记录槽位 */
+static YkStatus prepare_call_binding(YkSpace* space, const char* module_name, int is_aot, const YkModuleDesc* aot_desc, const YkHostExportFuncDesc* matched, uint8_t is_void_ret, YkFuncHandle* h) {
+    h->txn_id = ykrt_hot_swap_txn_id(space);
+    h->is_aot = is_aot;
+    h->aot_desc = aot_desc;
+    h->module_name = dup_str(module_name);
+    h->qualified_name = dup_str(matched->qualified_name);
+    h->short_name = dup_str(matched->short_name);
+    h->is_root_ns = matched->is_root_ns;
+    h->export_symbol_key = dup_str(matched->export_symbol_key);
+    h->sig_hash = matched->sig_hash;
+    h->param_count = matched->param_count;
+    h->ret_type_sig = dup_str(matched->ret_type_sig);
+    h->is_void_ret = is_void_ret;
+    if (h->param_count)
+        h->params = (YkBoundParam*)calloc(h->param_count, sizeof(YkBoundParam));
+    if (!h->module_name || !h->qualified_name || !h->short_name || !h->export_symbol_key || !h->ret_type_sig || (h->param_count && !h->params) || !dup_str_array(matched->param_type_sigs, matched->param_count, &h->param_type_sigs))
+        goto oom;
+
+    size_t off = 0u;
+    for (uint32_t i = 0u; i <= h->param_count; ++i) {
+        int result = i == h->param_count;
+        const char* text = result ? h->ret_type_sig : h->param_type_sigs[i];
+        YkTypeSig ts;
+        YkStatus st = ykrt_parse_host_sig(space, h->qualified_name, NULL, text, result ? YKRT_FLOW_SCRIPT_TO_HOST : YKRT_FLOW_HOST_TO_SCRIPT, &ts);
+        if (st != YK_OK)
+            return st;
+        YkSigAbiLayout layout;
+        if (!ykrt_type_sig_node_layout(space, NULL, &ts, &ts.nodes[0], 0u, &layout)) {
+            ykrt_space_format_error(space, "cannot resolve ABI layout for '%s' of function '%s'", text, h->qualified_name);
+            return YK_ERR_INVALID_ARG;
+        }
+        if (result)
+            break;
+        YkBoundParam* param = &h->params[i];
+        param->offset = align_up_sz(off, layout.align);
+        off = param->offset + (layout.size ? layout.size : 1u);
+        if (ts.nodes[0].kind != YK_SIGK_PRIM) {
+            param->node_count = ts.node_count;
+            size_t bytes = ts.node_count * sizeof(YkSigNode);
+            param->nodes = (YkSigNode*)malloc(bytes);
+            if (!param->nodes)
+                goto oom;
+            memcpy(param->nodes, ts.nodes, bytes);
+        }
+    }
+    return YK_OK;
+oom:
+    ykrt_space_set_error(space, "out of memory preparing host call contract");
+    return YK_ERR_OOM;
+}
+
+static YkStatus register_implicit_call_binding(YkSpace* space, const char* module_name, int is_aot, const YkModuleDesc* aot_desc, const YkHostExportFuncDesc* entry, uint8_t is_void_ret, const YkFuncHandle** out) {
     for (uint32_t i = 0u; i < space->implicit_call_binding_count; ++i) {
-        const YkImplicitCallBinding* b = &space->implicit_call_bindings[i];
+        const YkFuncHandle* b = &space->implicit_call_bindings[i].call;
         if (strcmp(b->module_name, module_name) == 0 && strcmp(b->qualified_name, entry->qualified_name) == 0 && b->param_count == entry->param_count &&
             host_param_list_matches(entry->param_count, (const char* const*)b->param_type_sigs, entry->param_type_sigs) && strcmp(b->ret_type_sig, entry->ret_type_sig) == 0) {
+            *out = b;
             return YK_OK;
         }
     }
@@ -380,24 +368,16 @@ static YkStatus register_implicit_call_binding(YkSpace* space, const char* modul
         space->implicit_call_bindings = grown;
         space->implicit_call_binding_cap = new_cap;
     }
-    YkImplicitCallBinding fresh;
-    memset(&fresh, 0, sizeof(fresh));
-    fresh.module_name = dup_str(module_name);
-    fresh.qualified_name = dup_str(entry->qualified_name);
-    fresh.short_name = dup_str(entry->short_name);
-    fresh.is_root_ns = entry->is_root_ns;
-    fresh.param_count = entry->param_count;
-    fresh.ret_type_sig = dup_str(entry->ret_type_sig);
-    fresh.export_symbol_key = dup_str(entry->export_symbol_key);
-    fresh.sig_hash = entry->sig_hash;
-    fresh.txn_id = ykrt_hot_swap_txn_id(space);
-    if (fresh.module_name == NULL || fresh.qualified_name == NULL || fresh.short_name == NULL || fresh.ret_type_sig == NULL || fresh.export_symbol_key == NULL ||
-        !dup_str_array(entry->param_type_sigs, entry->param_count, &fresh.param_type_sigs)) {
-        free_implicit_binding_contents(&fresh);
-        ykrt_space_set_error(space, "out of memory copying implicit host call contract");
-        return YK_ERR_OOM;
+
+    YkFuncHandle fresh = {0};
+    YkStatus st = prepare_call_binding(space, module_name, is_aot, aot_desc, entry, is_void_ret, &fresh);
+    if (st != YK_OK) {
+        free_call_binding(&fresh);
+        return st;
     }
-    space->implicit_call_bindings[space->implicit_call_binding_count++] = fresh;
+    YkFuncHandle* b = &space->implicit_call_bindings[space->implicit_call_binding_count++].call;
+    *b = fresh;
+    *out = b;
     return YK_OK;
 }
 
@@ -428,47 +408,10 @@ YkStatus yk_space_resolve_func(YkSpace* space, const char* module_name, const ch
         ykrt_space_set_error(space, "out of memory allocating YkFuncHandle");
         return YK_ERR_OOM;
     }
-    h->owner_space = space;
-    h->txn_id = ykrt_hot_swap_txn_id(space);
-    h->is_aot = is_aot;
-    h->aot_desc = aot_desc;
-    h->module_name = dup_str(module_name);
-    h->qualified_name = dup_str(matched->qualified_name);
-    h->export_symbol_key = dup_str(matched->export_symbol_key);
-    h->sig_hash = matched->sig_hash;
-    h->param_count = matched->param_count;
-    h->ret_type_sig = dup_str(matched->ret_type_sig);
-    h->is_void_ret = is_void_ret;
-    if (h->module_name == NULL || h->qualified_name == NULL || h->export_symbol_key == NULL || h->ret_type_sig == NULL || !dup_str_array(matched->param_type_sigs, matched->param_count, &h->param_type_sigs)) {
+    YkStatus st = prepare_call_binding(space, module_name, is_aot, aot_desc, matched, is_void_ret, h);
+    if (st != YK_OK) {
         free_func_handle_node(h);
-        ykrt_space_set_error(space, "out of memory initializing YkFuncHandle");
-        return YK_ERR_OOM;
-    }
-    if (h->param_count > 0u) {
-        h->param_is_pod_prim = (uint8_t*)calloc(h->param_count, sizeof(uint8_t));
-        h->param_offsets = (size_t*)calloc(h->param_count, sizeof(size_t));
-        if (h->param_is_pod_prim == NULL || h->param_offsets == NULL) {
-            free_func_handle_node(h);
-            ykrt_space_set_error(space, "out of memory allocating YkFuncHandle parameter layout table");
-            return YK_ERR_OOM;
-        }
-        size_t off = 0u;
-        for (uint32_t pi = 0u; pi < h->param_count; ++pi) {
-            const char* psig = h->param_type_sigs[pi];
-            size_t plen = strlen(psig);
-            YkSigAbiLayout layout;
-            if (!ykrt_resolve_sig_abi_layout(space, NULL, 0u, NULL, psig, plen, 0u, &layout)) {
-                free_func_handle_node(h);
-                ykrt_space_format_error(space, "cannot resolve ABI layout for parameter #%u ('%s') of '%s'", (unsigned)pi, psig, matched->qualified_name);
-                return YK_ERR_INVALID_ARG;
-            }
-            uint32_t al = layout.align > 0u ? layout.align : 1u;
-            uint32_t sz = layout.size > 0u ? layout.size : 1u;
-            off = align_up_sz(off, (size_t)al);
-            h->param_offsets[pi] = off;
-            h->param_is_pod_prim[pi] = (uint8_t)(ykrt_is_builtin_pure_value_prim_sig(psig, plen, NULL, NULL) ? 1u : 0u);
-            off += (size_t)sz;
-        }
+        return st;
     }
 
     if (space->func_handle_count >= space->func_handle_cap) {
@@ -525,6 +468,31 @@ YkStatus yk_func_handle_release(YkSpace* space, YkFuncHandle* handle) {
     return YK_OK;
 }
 
+static YkStatus invoke_binding(YkSpace* space, const YkFuncHandle* handle, void* args, void* ret) {
+    if (handle->param_count > 0u && args == NULL) {
+        ykrt_space_format_error(space, "missing argument buffer for function '%s'", handle->qualified_name);
+        return YK_ERR_INVALID_ARG;
+    }
+    if (handle->is_void_ret == 0u && ret == NULL) {
+        ykrt_space_format_error(space, "return buffer cannot be null for non-Unit function '%s' returning '%s'", handle->qualified_name, handle->ret_type_sig);
+        return YK_ERR_INVALID_ARG;
+    }
+    for (uint32_t i = 0u; i < handle->param_count; ++i) {
+        const YkBoundParam* param = &handle->params[i];
+        if (!param->nodes)
+            continue;
+        YkTypeSig ts;
+        ts.text = handle->param_type_sigs[i];
+        ts.node_count = param->node_count;
+        ts.len = param->nodes[0].text_len;
+        memcpy(ts.nodes, param->nodes, ts.node_count * sizeof(YkSigNode));
+        YkStatus st = ykrt_validate_host_node(space, handle->qualified_name, &ts, &ts.nodes[0], (const uint8_t*)args + param->offset);
+        if (st != YK_OK)
+            return st;
+    }
+    return ykrt_run_protected_export_call(space, handle->is_aot, handle->aot_desc, handle->module_name, handle->export_symbol_key, handle->param_count > 0u ? args : NULL, ret, NULL);
+}
+
 YkStatus yk_func_handle_call(YkSpace* space, YkFuncHandle* handle, void* args, void* ret) {
     if (space == NULL) {
         return YK_ERR_INVALID_ARG;
@@ -538,29 +506,12 @@ YkStatus yk_func_handle_call(YkSpace* space, YkFuncHandle* handle, void* args, v
         ykrt_space_set_error(space, "YkFuncHandle does not belong to this space or has already been released");
         return YK_ERR_INVALID_ARG;
     }
-    if (handle->failed != 0u) {
-        ykrt_space_format_error(space, "function handle for '%s' was acquired during a failed hot-replace and is permanently invalid", handle->qualified_name);
+    if (handle->failure != YKRT_BINDING_VALID) {
+        const char* reason = handle->failure == YKRT_BINDING_FAILED_LOAD ? "module initialization" : "hot-replace";
+        ykrt_space_format_error(space, "function handle for '%s' was acquired during a failed %s and is permanently invalid", handle->qualified_name, reason);
         return YK_ERR_DENIED;
     }
-    if (handle->param_count > 0u && args == NULL) {
-        ykrt_space_format_error(space, "missing argument buffer for function '%s'", handle->qualified_name);
-        return YK_ERR_INVALID_ARG;
-    }
-    if (handle->is_void_ret == 0u && ret == NULL) {
-        ykrt_space_format_error(space, "return buffer cannot be null for non-Unit function '%s' returning '%s'", handle->qualified_name, handle->ret_type_sig);
-        return YK_ERR_INVALID_ARG;
-    }
-    for (uint32_t pi = 0u; pi < handle->param_count; ++pi) {
-        if (handle->param_is_pod_prim[pi] != 0u) {
-            continue;
-        }
-        const char* psig = handle->param_type_sigs[pi];
-        YkStatus vst = ykrt_validate_host_arg_or_error(space, handle->qualified_name, psig, strlen(psig), (const uint8_t*)args + handle->param_offsets[pi]);
-        if (vst != YK_OK) {
-            return vst;
-        }
-    }
-    return ykrt_run_protected_export_call(space, handle->is_aot, handle->aot_desc, handle->module_name, handle->export_symbol_key, handle->param_count > 0u ? args : NULL, ret, NULL);
+    return invoke_binding(space, handle, args, ret);
 }
 
 YkStatus yk_space_call(YkSpace* space, const char* module_name, const char* func_name, const YkHostFuncSig* sig, void* args, void* ret) {
@@ -581,39 +532,9 @@ YkStatus yk_space_call(YkSpace* space, const char* module_name, const char* func
         return rst;
     }
     /* B8-7：解析成功即按空间去重登记隐式引用，与参数核验结果及函数体是否正常返回无关 */
-    YkStatus bst = register_implicit_call_binding(space, module_name, matched);
-    if (bst != YK_OK) {
-        return bst;
-    }
-    if (matched->param_count > 0u && args == NULL) {
-        ykrt_space_format_error(space, "missing argument buffer for function '%s'", matched->qualified_name);
-        return YK_ERR_INVALID_ARG;
-    }
-    if (is_void_ret == 0u && ret == NULL) {
-        ykrt_space_format_error(space, "return buffer cannot be null for non-Unit function '%s' returning '%s'", matched->qualified_name, matched->ret_type_sig);
-        return YK_ERR_INVALID_ARG;
-    }
-
-    size_t off = 0u;
-    for (uint32_t pi = 0u; pi < matched->param_count; ++pi) {
-        const char* psig = matched->param_type_sigs[pi];
-        size_t plen = strlen(psig);
-        YkSigAbiLayout layout;
-        if (!ykrt_resolve_sig_abi_layout(space, NULL, 0u, NULL, psig, plen, 0u, &layout)) {
-            ykrt_space_format_error(space, "cannot resolve ABI layout for parameter #%u ('%s') of '%s'", (unsigned)pi, psig, matched->qualified_name);
-            return YK_ERR_INVALID_ARG;
-        }
-        uint32_t al = layout.align > 0u ? layout.align : 1u;
-        uint32_t sz = layout.size > 0u ? layout.size : 1u;
-        off = align_up_sz(off, (size_t)al);
-        YkStatus vst = ykrt_validate_host_arg_or_error(space, matched->qualified_name, psig, plen, (const uint8_t*)args + off);
-        if (vst != YK_OK) {
-            return vst;
-        }
-        off += (size_t)sz;
-    }
-
-    return ykrt_run_protected_export_call(space, is_aot, aot_desc, module_name, matched->export_symbol_key, matched->param_count > 0u ? args : NULL, ret, NULL);
+    const YkFuncHandle* bound = NULL;
+    YkStatus bst = register_implicit_call_binding(space, module_name, is_aot, aot_desc, matched, is_void_ret, &bound);
+    return bst == YK_OK ? invoke_binding(space, bound, args, ret) : bst;
 }
 
 YkStatus yk_space_unbind_call(YkSpace* space, const char* module_name, const char* func_name, const YkHostFuncSig* sig) {
@@ -629,8 +550,10 @@ YkStatus yk_space_unbind_call(YkSpace* space, const char* module_name, const cha
     if (sst != YK_OK) {
         return sst;
     }
+    if (ykrt_admit_func_sig(space, func_name, sig->param_count, sig->param_types, sig->return_type, 1) != YK_OK)
+        return YK_ERR_INVALID_ARG;
     for (uint32_t i = 0u; i < space->implicit_call_binding_count; ++i) {
-        YkImplicitCallBinding* b = &space->implicit_call_bindings[i];
+        YkFuncHandle* b = &space->implicit_call_bindings[i].call;
         if (strcmp(b->module_name, module_name) != 0) {
             continue;
         }
@@ -638,7 +561,7 @@ YkStatus yk_space_unbind_call(YkSpace* space, const char* module_name, const cha
             continue;
         }
         if (b->param_count == sig->param_count && host_param_list_matches(sig->param_count, (const char* const*)b->param_type_sigs, sig->param_types) && strcmp(b->ret_type_sig, sig->return_type) == 0) {
-            free_implicit_binding_contents(b);
+            free_call_binding(b);
             space->implicit_call_bindings[i] = space->implicit_call_bindings[space->implicit_call_binding_count - 1u];
             --space->implicit_call_binding_count;
             return YK_OK;
@@ -671,6 +594,89 @@ YkStatus yk_space_call_test_entry(YkSpace* space, const char* module_name, const
     return ykrt_run_protected_vm_test_entry(space, module_name, entry_symbol);
 }
 
+/* 创建和调用都只解析整个闭包一次，逐段比对防止参数中混入逗号或括号 */
+static YkStatus check_closure_contract(YkSpace* space, const YkHostFuncSig* sig, const char* text, int creating, const void* args, void* ret) {
+    YkTypeSig ts;
+    if (ykrt_parse_host_sig(space, "closure signature mismatch", NULL, text, creating ? YKRT_FLOW_HOST_TO_SCRIPT : YKRT_FLOW_SCRIPT_TO_HOST, &ts) != YK_OK)
+        return YK_ERR_INVALID_ARG;
+    const YkSigNode* fn = &ts.nodes[0];
+    if (fn->kind != YK_SIGK_FN || fn->flags || fn->child_count != sig->param_count + 1u) {
+        ykrt_space_format_error(space, "closure signature mismatch: closure has '%s'", text);
+        return YK_ERR_INVALID_ARG;
+    }
+    for (uint32_t i = 0; i < fn->child_count; ++i) {
+        const YkSigNode* node = ykrt_type_sig_child(&ts, fn, i);
+        const char* expected = i < sig->param_count ? sig->param_types[i] : sig->return_type;
+        if (strlen(expected) != node->text_len || memcmp(ts.text + node->text_off, expected, node->text_len) != 0) {
+            ykrt_space_format_error(space, "closure signature mismatch: caller expected '%s', closure has '%.*s'", expected, (int)node->text_len, ts.text + node->text_off);
+            return YK_ERR_INVALID_ARG;
+        }
+    }
+    if (!creating && sig->param_count && !args) {
+        ykrt_space_set_error(space, "missing arguments for closure call");
+        return YK_ERR_INVALID_ARG;
+    }
+    size_t off = 0u;
+    for (uint32_t i = 0; i < fn->child_count; ++i) {
+        const YkSigNode* node = ykrt_type_sig_child(&ts, fn, i);
+        YkSigAbiLayout layout;
+        if (!ykrt_type_sig_node_layout(space, NULL, &ts, node, 0u, &layout)) {
+            ykrt_space_format_error(space, "cannot resolve ABI layout for closure type '%.*s'", (int)node->text_len, ts.text + node->text_off);
+            return YK_ERR_INVALID_ARG;
+        }
+        if (creating) {
+            YkStatus st = ykrt_host_types_check_value_node(space, NULL, "host closure", "<closure>", &ts, node);
+            if (st != YK_OK)
+                return st;
+        } else if (i == sig->param_count) {
+            if (node->kind != YK_SIGK_UNIT && node->kind != YK_SIGK_NOTHING && !ret) {
+                ykrt_space_format_error(space, "return buffer cannot be null for non-Unit closure returning '%s'", sig->return_type);
+                return YK_ERR_INVALID_ARG;
+            }
+        } else {
+            off = align_up_sz(off, layout.align);
+            YkStatus st = ykrt_validate_host_node(space, "<closure>", &ts, node, (const uint8_t*)args + off);
+            if (st != YK_OK)
+                return st;
+            off += layout.size ? layout.size : 1u;
+        }
+    }
+    return YK_OK;
+}
+
+YkStatus ykrt_prepare_host_closure_sig(YkSpace* space, const YkHostFuncSig* sig, char** out) {
+    if (validate_host_func_sig_input(space, "<closure>", sig) != YK_OK)
+        return YK_ERR_INVALID_ARG;
+    size_t return_len = strlen(sig->return_type);
+    size_t total = 6u + return_len;
+    for (uint32_t i = 0u; total <= 4096u && i < sig->param_count; ++i)
+        total += strlen(sig->param_types[i]) + (i ? 1u : 0u);
+    if (total > 4096u) {
+        ykrt_space_set_error(space, "host closure signature is too long");
+        return YK_ERR_INVALID_ARG;
+    }
+    char* buf = (char*)malloc(total + 1u);
+    if (!buf)
+        return YK_ERR_OOM;
+    size_t w = 3u;
+    memcpy(buf, "Fn(", 3u);
+    for (uint32_t i = 0u; i < sig->param_count; ++i) {
+        if (i)
+            buf[w++] = ',';
+        size_t len = strlen(sig->param_types[i]);
+        memcpy(buf + w, sig->param_types[i], len);
+        w += len;
+    }
+    memcpy(buf + w, ")->", 3u);
+    memcpy(buf + w + 3u, sig->return_type, return_len + 1u);
+    YkStatus st = check_closure_contract(space, sig, buf, 1, NULL, NULL);
+    if (st != YK_OK)
+        free(buf);
+    else
+        *out = buf;
+    return st;
+}
+
 YkStatus yk_closure_call(YkSpace* space, YkClosure* closure, const YkHostFuncSig* sig, void* args, void* ret) {
     if (space == NULL) {
         return YK_ERR_INVALID_ARG;
@@ -689,56 +695,15 @@ YkStatus yk_closure_call(YkSpace* space, YkClosure* closure, const YkHostFuncSig
         return YK_ERR_INVALID_ARG;
     }
 
-    char stack_fn_sig[256];
-    char* fn_sig = NULL;
-    char* heap_fn_sig = NULL;
-    if (!format_fn_sig_into(sig, stack_fn_sig, sizeof(stack_fn_sig), &fn_sig, &heap_fn_sig)) {
-        ykrt_space_set_error(space, "invalid YkHostFuncSig for yk_closure_call");
+    if (validate_host_func_sig_input(space, "<closure>", sig) != YK_OK)
+        return YK_ERR_INVALID_ARG;
+    if (closure->param_count != sig->param_count) {
+        ykrt_space_set_error(space, "closure signature mismatch: parameter count differs");
         return YK_ERR_INVALID_ARG;
     }
-    if (closure->param_count != sig->param_count || !ykrt_type_sig_same(closure->type_sig, strlen(closure->type_sig), fn_sig, strlen(fn_sig))) {
-        ykrt_space_format_error(space, "closure signature mismatch: caller expected '%s', closure has '%s'", fn_sig, closure->type_sig);
-        free(heap_fn_sig);
-        return YK_ERR_INVALID_ARG;
-    }
-    free(heap_fn_sig);
-    if (ykrt_admit_func_sig(space, "yk_closure_call", sig->param_count, sig->param_types, sig->return_type, 1) != YK_OK) {
-        return YK_ERR_INVALID_ARG;
-    }
-
-    if (sig->param_count > 0u && args == NULL) {
-        ykrt_space_set_error(space, "missing arguments for closure call");
-        return YK_ERR_INVALID_ARG;
-    }
-    YkSigAbiLayout ret_layout;
-    if (!ykrt_resolve_sig_abi_layout(space, NULL, 0u, NULL, sig->return_type, strlen(sig->return_type), 0u, &ret_layout)) {
-        ykrt_space_format_error(space, "cannot resolve ABI layout for closure return type '%s'", sig->return_type);
-        return YK_ERR_INVALID_ARG;
-    }
-    if (strcmp(sig->return_type, "Unit") != 0 && strcmp(sig->return_type, "Nothing") != 0 && ret == NULL) {
-        ykrt_space_format_error(space, "return buffer cannot be null for non-Unit closure returning '%s'", sig->return_type);
-        return YK_ERR_INVALID_ARG;
-    }
-
-    size_t off = 0u;
-    for (uint32_t pi = 0u; pi < sig->param_count; ++pi) {
-        const char* psig = sig->param_types[pi];
-        size_t plen = strlen(psig);
-        YkSigAbiLayout layout;
-        if (!ykrt_resolve_sig_abi_layout(space, NULL, 0u, NULL, psig, plen, 0u, &layout)) {
-            ykrt_space_format_error(space, "cannot resolve ABI layout for closure parameter #%u ('%s')", (unsigned)pi, psig);
-            return YK_ERR_INVALID_ARG;
-        }
-        uint32_t al = layout.align > 0u ? layout.align : 1u;
-        uint32_t sz = layout.size > 0u ? layout.size : 1u;
-        off = align_up_sz(off, (size_t)al);
-        YkStatus vst = ykrt_validate_host_arg_or_error(space, "<closure>", psig, plen, (const uint8_t*)args + off);
-        if (vst != YK_OK) {
-            return vst;
-        }
-        off += (size_t)sz;
-    }
-
+    YkStatus st = check_closure_contract(space, sig, closure->type_sig, 0, args, ret);
+    if (st != YK_OK)
+        return st;
     return ykrt_run_protected_closure_entry(space, closure, sig->param_count > 0u ? args : NULL, ret);
 }
 
@@ -796,7 +761,7 @@ YkStatus ykrt_host_verify_hot_swap_contracts(YkSpace* space, const YkHotSwapOver
     }
     for (uint32_t i = 0u; i < space->func_handle_count; ++i) {
         const YkFuncHandle* h = space->func_handles[i];
-        if (h->failed != 0u) {
+        if (h->failure != YKRT_BINDING_VALID) {
             continue;
         }
         YkStatus st = verify_one_protected_contract(space, overlay, h->module_name, h->qualified_name, h->param_count, (const char* const*)h->param_type_sigs, h->ret_type_sig, h->export_symbol_key, h->sig_hash);
@@ -805,7 +770,7 @@ YkStatus ykrt_host_verify_hot_swap_contracts(YkSpace* space, const YkHotSwapOver
         }
     }
     for (uint32_t i = 0u; i < space->implicit_call_binding_count; ++i) {
-        const YkImplicitCallBinding* b = &space->implicit_call_bindings[i];
+        const YkFuncHandle* b = &space->implicit_call_bindings[i].call;
         YkStatus st = verify_one_protected_contract(space, overlay, b->module_name, b->qualified_name, b->param_count, (const char* const*)b->param_type_sigs, b->ret_type_sig, b->export_symbol_key, b->sig_hash);
         if (st != YK_OK) {
             return st;
@@ -814,34 +779,42 @@ YkStatus ykrt_host_verify_hot_swap_contracts(YkSpace* space, const YkHotSwapOver
     return YK_OK;
 }
 
-void ykrt_host_bindings_end_txn(YkSpace* space, uint64_t txn_id, int commit) {
-    if (space == NULL || txn_id == 0u) {
-        return;
-    }
+/* 首次装载失败只撤销当前模块的绑定，热替换按事务号撤销整批候选期间新增的绑定 */
+static void finish_bindings(YkSpace* space, const char* failed_module, uint64_t txn_id, int commit) {
     for (uint32_t i = 0u; i < space->func_handle_count; ++i) {
         YkFuncHandle* h = space->func_handles[i];
-        if (h->txn_id != txn_id) {
+        if (h->failure != YKRT_BINDING_VALID || (failed_module ? strcmp(h->module_name, failed_module) != 0 : h->txn_id != txn_id)) {
             continue;
         }
         h->txn_id = 0u;
         if (!commit) {
-            h->failed = 1u;
+            h->failure = failed_module ? YKRT_BINDING_FAILED_LOAD : YKRT_BINDING_FAILED_REPLACE;
+            h->aot_desc = NULL;
         }
     }
     uint32_t w = 0u;
     for (uint32_t i = 0u; i < space->implicit_call_binding_count; ++i) {
-        YkImplicitCallBinding* b = &space->implicit_call_bindings[i];
-        if (b->txn_id == txn_id) {
+        YkFuncHandle* b = &space->implicit_call_bindings[i].call;
+        if (failed_module ? strcmp(b->module_name, failed_module) == 0 : b->txn_id == txn_id) {
             b->txn_id = 0u;
             if (!commit) {
-                free_implicit_binding_contents(b);
+                free_call_binding(b);
                 continue;
             }
         }
         if (w != i) {
-            space->implicit_call_bindings[w] = *b;
+            space->implicit_call_bindings[w].call = *b;
         }
         ++w;
     }
     space->implicit_call_binding_count = w;
+}
+
+void ykrt_host_bindings_end_txn(YkSpace* space, uint64_t txn_id, int commit) {
+    if (space && txn_id)
+        finish_bindings(space, NULL, txn_id, commit);
+}
+
+void ykrt_host_bindings_fail_load(YkSpace* space, const char* module_name) {
+    finish_bindings(space, module_name, 0u, 0);
 }

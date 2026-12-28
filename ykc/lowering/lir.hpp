@@ -87,6 +87,8 @@ enum class LirOp : uint8_t {
     IsInstance,
     CastRef,
     MakeWitness,
+    ComposeContext,
+    OwnerContext,
     DeriveWitnessNullable,
     IsInstanceWitness,
     CastRefWitness,

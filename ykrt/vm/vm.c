@@ -2208,17 +2208,15 @@ static YkCoroSignal run_vm_loop(YkSpace* space, YkVmSpaceState* st, YkVmExecFram
             ++pc;
             break;
         }
-#ifdef YK_M6EX2
         case YK_OP_CLASS_ALLOC_CONTEXT: {
             ef->yk_frame.line = lookup_line(fn, pc);
             const YkTypeDesc* td = &mod->types[b].desc;
-            YkTypeWitness arg;
+            YkTypeContext arg;
             memcpy(&arg, st->agg_stack + regs[c].u64, sizeof(arg));
             regs[a].ptr = ykrt_alloc_context(space, td, td->heap_size, arg);
             ++pc;
             break;
         }
-#endif
         case YK_OP_CLASS_ALLOC: {
             ef->yk_frame.line = lookup_line(fn, pc);
             uint32_t tidx = yk_insn_u32(insn);
@@ -2442,7 +2440,7 @@ static YkCoroSignal run_vm_loop(YkSpace* space, YkVmSpaceState* st, YkVmExecFram
             }
             const YkTypeDesc* ta = ykrt_obj_type_desc((const YkObjHeader*)oa);
             const YkTypeDesc* tb = ykrt_obj_type_desc((const YkObjHeader*)ob);
-            if (ta == NULL || tb == NULL || ta->type_id != tb->type_id || ta->equality_key != tb->equality_key) {
+            if (!ykrt_equality_compatible(ta, tb, oa, ob)) {
                 regs[a].u64 = 0;
                 regs[a].b = 0u;
                 ++pc;
@@ -3095,31 +3093,53 @@ static YkCoroSignal run_vm_loop(YkSpace* space, YkVmSpaceState* st, YkVmExecFram
             ++pc;
             break;
         }
+        case YK_OP_BIND_ARRAY_CONTEXT: {
+            YkTypeContext instance;
+            memcpy(&instance, st->agg_stack + regs[b].u64, sizeof(instance));
+            yk_bind_context(space, regs[a].ptr, instance);
+            ++pc;
+            break;
+        }
+        case YK_OP_OWNER_CONTEXT:
+        case YK_OP_PROJECT_CONTEXT: {
+            YkTypeContext w;
+            if (op == YK_OP_PROJECT_CONTEXT) {
+                memcpy(&w, st->agg_stack + regs[b].u64, sizeof(w));
+                w = yk_project_context(space, w, subop);
+            } else {
+                w = yk_owner_context(space, regs[b].ptr, mod->types[c].desc.type_id, subop);
+            }
+            memcpy(st->agg_stack + regs[a].u64, &w, sizeof(w));
+            ++pc;
+            break;
+        }
+        case YK_OP_COMPOSE_CONTEXT: {
+            const char* recipe = mod->consts[c].str_val;
+            YkTypeContext args[YK_TYPE_MAX_NODES];
+            for (uint32_t i = 0; i < subop; ++i)
+                memcpy(&args[i], st->agg_stack + regs[ykvm_context_arg(recipe, i)].u64, sizeof(args[i]));
+            YkTypeContext w = yk_compose_context(space, mod->types[b].desc.type_id, recipe + 2u * subop, args, subop);
+            memcpy(st->agg_stack + regs[a].u64, &w, sizeof(w));
+            ++pc;
+            break;
+        }
         case YK_OP_MAKE_WITNESS: {
-#ifdef YK_M6EX2
-            YkTypeWitness w = yk_type_context(space, mod->types[b].desc.type_id, mod->consts[c].str_val, subop != 0u);
-#else
-            YkTypeWitness w = yk_make_type_witness(mod->types[b].desc.type_id, ykrt_intern_type_name(space, mod->consts[c].str_val), (uint8_t)(subop != 0u ? 1u : 0u));
-#endif
+            YkTypeContext w = yk_type_context(space, mod->types[b].desc.type_id, mod->consts[c].str_val, subop != 0u);
             memcpy(st->agg_stack + regs[a].u64, &w, sizeof(w));
             ++pc;
             break;
         }
         case YK_OP_DERIVE_WITNESS_NULLABLE: {
-            YkTypeWitness w;
+            YkTypeContext w;
             memcpy(&w, st->agg_stack + regs[b].u64, sizeof(w));
-#ifdef YK_M6EX2
             w = yk_nullable_context(space, w);
-#else
-            w = yk_derive_nullable_witness(w);
-#endif
             memcpy(st->agg_stack + regs[a].u64, &w, sizeof(w));
             ++pc;
             break;
         }
         case YK_OP_IS_INSTANCE_WITNESS: {
             void* obj = regs[b].ptr;
-            YkTypeWitness w;
+            YkTypeContext w;
             memcpy(&w, st->agg_stack + regs[c].u64, sizeof(w));
             regs[a].u64 = 0;
             regs[a].b = (uint8_t)(yk_is_instance_witness(obj, w, (uint8_t)(subop != 0u ? 1u : 0u)) != 0);
@@ -3129,7 +3149,7 @@ static YkCoroSignal run_vm_loop(YkSpace* space, YkVmSpaceState* st, YkVmExecFram
         case YK_OP_CAST_REF_WITNESS: {
             ef->yk_frame.line = lookup_line(fn, pc);
             void* obj = regs[b].ptr;
-            YkTypeWitness w;
+            YkTypeContext w;
             memcpy(&w, st->agg_stack + regs[c].u64, sizeof(w));
             if (subop == 2u) {
                 regs[a].ptr = yk_try_cast_witness(obj, w);
@@ -3736,6 +3756,7 @@ static void vm_rollback_initializing_modules(YkSpace* space, YkVmSpaceState* st)
         }
         --st->module_count;
         st->modules[st->module_count] = NULL;
+        ykrt_host_bindings_fail_load(space, lm->module->name);
         /* 初始化途中可能已逃逸本模块对象或闭包，转入退役列表按可达性回收 */
         ykvm_retire_loaded_module(st, lm);
         ykrt_mark_failed_source_objects(space, vm_failed_version_owns_desc, lm);
@@ -4456,17 +4477,6 @@ static int vm_find_host_export_funcs(void* vm_state, const char* module_name, co
     return 0;
 }
 
-static void vm_coro_visit_witnesses(const YkTypeDesc* td, const YkObjHeader* object, void (*visit)(void* ctx, const void* slot), void* ctx) {
-    const YkVmModule* module = ((const YkVmLoadedModule*)td->vm_module)->module;
-    const YkVmTypeEntry* type = (const YkVmTypeEntry*)td;
-    for (uint32_t i = 0; i < type->field_count; ++i) {
-        const YkVmStructField* field = &type->fields[i];
-        const YkTypeDesc* value = &module->types[field->type_idx].desc;
-        if (ykvm_is_type_witness(value))
-            visit(ctx, (const uint8_t*)object + field->offset);
-    }
-}
-
 static int vm_coro_module_deps(void* vm_state, const char* module_name, uint32_t* count, const char* const** names) {
     const YkVmSpaceState* st = (const YkVmSpaceState*)vm_state;
     if (!st || !module_name)
@@ -4698,7 +4708,6 @@ static uint32_t vm_retired_version_count(void* vm_state) {
 
 void yk_vm_install(void) {
     YkVmHooks hooks = {0};
-    hooks.coro_visit_witnesses = vm_coro_visit_witnesses;
     hooks.coro_module_deps = vm_coro_module_deps;
     hooks.coro_find_entry = vm_coro_find_entry;
     hooks.coro_start = vm_coro_start;

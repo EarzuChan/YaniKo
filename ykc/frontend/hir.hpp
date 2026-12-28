@@ -125,6 +125,7 @@ struct HirWhenCondition {
     SourceLoc loc;
     std::unique_ptr<HirExpr> expr;
     TypeId targetType = INVALID_TYPE_ID;
+    SymTypeId targetSym = INVALID_SYM_TYPE_ID;
     int32_t enumVariantOrdinal = -1;
     int32_t witnessTypeParamIndex = -1;
     bool witnessSiteNullable = false;
@@ -180,6 +181,7 @@ struct HirGenericArgBinding {
     int32_t callerTypeParamIndex = -1;
     bool derivedNullable = false;
     bool isCompound = false;
+    bool requiresSpecialization = false;
     uint64_t mentionedCallerParamMask = 0;
     uint64_t mentionedOwnerParamMask = 0;
 };
@@ -188,6 +190,8 @@ struct HirGenericCall {
     std::vector<TypeId> arguments;
     std::vector<TypeId> parameters;
     std::vector<HirGenericArgBinding> argBindings;
+    // 经标准库分配共享数组时保留调用方的完整数组类型
+    TypeId arrayType = INVALID_TYPE_ID;
 };
 
 // inline 调用点上，被调声明的形参在调用方环境中的逻辑键。展开后被调函数体内的闭包属于调用方，其键须据此改写，缺少来源的形参按未证处理

@@ -48,10 +48,10 @@ namespace {
 
 namespace fs = std::filesystem;
 
-static_assert(YK_RUNTIME_ABI_VERSION == 29u, "YK_RUNTIME_ABI_VERSION == 29 (interface member contracts)");
-static_assert(YK_BYTECODE_MAJOR_VERSION == 12u, "Interface member contract validation requires bytecode major version 12");
-static_assert(YK_YKB_FORMAT_MAJOR == 12u && YK_YKB_FORMAT_MINOR == 0u, "Interface member contract validation requires .ykb format 12.0");
-static_assert(sizeof(YkTypeWitness) == 24u, "YkTypeWitness must remain 24 bytes");
+static_assert(YK_RUNTIME_ABI_VERSION == 30u, "YK_RUNTIME_ABI_VERSION == 30 (concrete type contracts)");
+static_assert(YK_BYTECODE_MAJOR_VERSION == 13u, "Concrete contexts require bytecode major version 13");
+static_assert(YK_YKB_FORMAT_MAJOR == 13u && YK_YKB_FORMAT_MINOR == 0u, "Concrete contexts require .ykb format 13.0");
+static_assert(sizeof(YkTypeContext) == sizeof(void*), "YkTypeContext must occupy one pointer");
 
 inline YkStatus callExport0(YkSpace* sp, const char* mod, const char* fn, const char* retSig, void* ret) {
     const YkHostFuncSig sig{0u, 0u, nullptr, retSig};

@@ -1,5 +1,6 @@
 #include "backend/bytecode_emitter.hpp"
 #include "vm/ykb_format.h"
+#include "yaniko/detail/type_id.h"
 
 #include <algorithm>
 #include <cstring>
@@ -680,7 +681,6 @@ std::vector<uint8_t> emitBytecode(const LirModule& mod, DiagnosticEngine& diag) 
                     emitWithLine(yk_encode_insn_abc(YK_OP_FIELD_SET, toSubType(mod.types, inst.srcType), static_cast<uint16_t>(inst.lhs), static_cast<uint16_t>(inst.rhs), static_cast<uint16_t>(inst.targetId)), line);
                     break;
                 case LirOp::ClassAlloc:
-#ifdef YK_M6EX2
                     if (inst.lhs != INVALID_LIR_ID) {
                         const TypeId type = mod.types.canonicalOf(inst.type);
                         if (!checkU16Val(type, "bytecode allocation type index", inst.loc))
@@ -688,7 +688,6 @@ std::vector<uint8_t> emitBytecode(const LirModule& mod, DiagnosticEngine& diag) 
                         emitWithLine(yk_encode_insn_abc(YK_OP_CLASS_ALLOC_CONTEXT, 0u, static_cast<uint16_t>(inst.dst), static_cast<uint16_t>(type), static_cast<uint16_t>(inst.lhs)), line);
                         break;
                     }
-#endif
                     emitWithLine(yk_encode_insn_aimm(YK_OP_CLASS_ALLOC, 0u, static_cast<uint16_t>(inst.dst), mod.types.canonicalOf(inst.type)), line);
                     break;
                 case LirOp::ClassFieldGet:
@@ -785,6 +784,8 @@ std::vector<uint8_t> emitBytecode(const LirModule& mod, DiagnosticEngine& diag) 
                         return {};
                     }
                     emitWithLine(yk_encode_insn_abc(YK_OP_RAW_ARRAY_NEW, 0u, static_cast<uint16_t>(inst.dst), static_cast<uint16_t>(inst.lhs), static_cast<uint16_t>(mod.types.canonicalOf(inst.type))), line);
+                    if (inst.rhs != INVALID_LIR_ID)
+                        emitWithLine(yk_encode_insn_abc(YK_OP_BIND_ARRAY_CONTEXT, 0u, static_cast<uint16_t>(inst.dst), static_cast<uint16_t>(inst.rhs), 0u), line);
                     break;
                 case LirOp::RawArrayLen:
                     emitWithLine(yk_encode_insn_abc(YK_OP_RAW_ARRAY_LEN, 0u, static_cast<uint16_t>(inst.dst), static_cast<uint16_t>(inst.lhs), 0u), line);
@@ -964,6 +965,37 @@ std::vector<uint8_t> emitBytecode(const LirModule& mod, DiagnosticEngine& diag) 
                 case LirOp::CastRef:
                     emitWithLine(yk_encode_insn_abc(YK_OP_CAST_REF, inst.immSubKind, static_cast<uint16_t>(inst.dst), static_cast<uint16_t>(inst.lhs), static_cast<uint16_t>(inst.type)), line);
                     break;
+                case LirOp::OwnerContext: {
+                    const auto owner = inst.immBool ? 0u : mod.types.canonicalOf(inst.type);
+                    if (!checkU16Val(owner, "bytecode context owner", inst.loc) || inst.immU64 > 255u) {
+                        diag.error(fnFile, inst.loc, "type parameter index exceeds bytecode limit");
+                        return {};
+                    }
+                    emitWithLine(
+                        yk_encode_insn_abc(inst.immBool ? YK_OP_PROJECT_CONTEXT : YK_OP_OWNER_CONTEXT, static_cast<uint8_t>(inst.immU64), static_cast<uint16_t>(inst.dst), static_cast<uint16_t>(inst.lhs), static_cast<uint16_t>(owner)),
+                        line);
+                    break;
+                }
+                case LirOp::ComposeContext: {
+                    // 常量前缀是有序的 16 位局部槽号，后续为组合表达式，装载时逐项核验
+                    std::string recipe;
+                    for (auto arg : inst.args) {
+                        if (!checkRegId(arg, inst.loc))
+                            return {};
+                        recipe.push_back(static_cast<char>(arg & 255u));
+                        recipe.push_back(static_cast<char>(arg >> 8u));
+                    }
+                    const auto cidx = internStr(recipe + inst.immStr);
+                    const auto type = mod.types.canonicalOf(mod.types.unwrapNullable(inst.type));
+                    if (!checkU16Val(type, "bytecode context type", inst.loc) || !checkU16Val(cidx, "bytecode context constant", inst.loc))
+                        return {};
+                    if (inst.args.size() > YK_TYPE_MAX_NODES) {
+                        diag.error(fnFile, inst.loc, "type composition exceeds 64 arguments");
+                        return {};
+                    }
+                    emitWithLine(yk_encode_insn_abc(YK_OP_COMPOSE_CONTEXT, static_cast<uint8_t>(inst.args.size()), static_cast<uint16_t>(inst.dst), static_cast<uint16_t>(type), static_cast<uint16_t>(cidx)), line);
+                    break;
+                }
                 case LirOp::MakeWitness: {
                     uint32_t cidx = internStr(inst.immStr);
                     if (!checkU16Val(inst.type, "bytecode witness type index", inst.loc) || !checkU16Val(cidx, "bytecode witness name constant index", inst.loc)) {
@@ -1187,7 +1219,7 @@ std::vector<uint8_t> emitBytecode(const LirModule& mod, DiagnosticEngine& diag) 
         writeU32(out, static_cast<uint32_t>(ti.fields.size()));
         writeU32(out, static_cast<uint32_t>(refVec.size()));
         writeU32(out, static_cast<uint32_t>(ti.interfaceTypeHashes.size()));
-        writeU8(out, (ti.hasBaseVTable ? 1u : 0u) | (ti.equalityKey ? 2u : 0u));
+        writeU8(out, (ti.hasBaseVTable ? YK_YKB_TYPE_BASE_VTABLE : 0u) | (ti.equalityKey ? YK_YKB_TYPE_EQUALITY_KEY : 0u) | (ti.equalityParamMask ? YK_YKB_TYPE_EQUALITY_MASK : 0u));
         writeU32(out, static_cast<uint32_t>(ti.itable.size()));
         writeU32(out, ti.nullableHasOffset);
         writeU32(out, ti.elemStride);
@@ -1195,6 +1227,8 @@ std::vector<uint8_t> emitBytecode(const LirModule& mod, DiagnosticEngine& diag) 
         writeU32(out, evCount);
         if (ti.equalityKey)
             writeU64(out, ti.equalityKey);
+        if (ti.equalityParamMask)
+            writeU64(out, ti.equalityParamMask);
         for (const auto& f : ti.fields) {
             writeU32(out, f.offset);
             writeU32(out, mod.types.isValid(f.type) ? f.type : 0u);
@@ -1545,6 +1579,7 @@ std::vector<uint8_t> emitBytecode(const LirModule& mod, DiagnosticEngine& diag) 
         writeString(out, meta.fallbackKey);
         writeU64(out, meta.layoutHash);
         writeString(out, meta.declModule.empty() ? mod.moduleName : meta.declModule);
+        writeString(out, mod.types.get(mod.types.canonicalOf(static_cast<TypeId>(ti))).projectionSig);
         writeU64(out, meta.repHash);
         writeU64(out, meta.instRepKeyHash);
         writeU64(out, meta.instRepHash);

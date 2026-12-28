@@ -317,7 +317,7 @@ void TypeChecker::recordExpansionContracts(HirModule& mod) {
         std::vector<std::string> out;
         out.reserve(args.size());
         for (TypeId t : args) {
-            out.push_back(typeSignature(t, SignatureUse::Identity));
+            out.push_back(logicalSignature(t));
         }
         return out;
     };

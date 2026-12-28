@@ -232,6 +232,10 @@ const char* opName(LirOp op) {
         return "is.instance";
     case LirOp::CastRef:
         return "cast.ref";
+    case LirOp::ComposeContext:
+        return "context.compose";
+    case LirOp::OwnerContext:
+        return "context.owner";
     case LirOp::MakeWitness:
         return "witness.make";
     case LirOp::DeriveWitnessNullable:
@@ -3752,10 +3756,8 @@ uint32_t Lowering::lowerMemberAccessExpr(const HirExpr& expr) {
     case HirExpr::Kind::ClassAlloc: {
         uint32_t dst = newTemp(expr.type, "");
         LirInst al{LirOp::ClassAlloc, expr.loc, expr.type, INVALID_TYPE_ID, dst};
-#ifdef YK_M6EX2
         if (expr.operand)
             al.lhs = lowerExpr(*expr.operand);
-#endif
         emit(std::move(al));
         return dst;
     }
@@ -3793,7 +3795,8 @@ uint32_t Lowering::lowerMemberAccessExpr(const HirExpr& expr) {
             return INVALID_LIR_ID;
         }
         uint32_t dst = newTemp(expr.type, "");
-        emit(LirInst{LirOp::RawArrayNew, expr.loc, expr.type, INVALID_TYPE_ID, dst, lenLocal});
+        uint32_t context = expr.rhs ? lowerExpr(*expr.rhs) : INVALID_LIR_ID;
+        emit(LirInst{LirOp::RawArrayNew, expr.loc, expr.type, INVALID_TYPE_ID, dst, lenLocal, context});
         return dst;
     }
     case HirExpr::Kind::RawArrayLen: {
@@ -4972,12 +4975,20 @@ uint32_t Lowering::lowerExpr(const HirExpr& expr) {
         bool allowsNull = m_hir->types.isNullable(expr.castTargetType);
         uint32_t dst = newTemp(m_hir->types.typeWitnessType(), "");
         LirInst mw{LirOp::MakeWitness, expr.loc, m_hir->types.canonicalOf(targetBase), INVALID_TYPE_ID, dst};
-#ifdef YK_M6EX2
-        mw.immStr = m_hir->types.hostTypeSigOf(targetBase);
-#else
-        mw.immStr = m_hir->types.nameOf(targetBase);
-#endif
-        mw.immBool = allowsNull;
+        if (expr.operand) {
+            mw.op = LirOp::OwnerContext;
+            mw.immU64 = expr.fieldIndex;
+            mw.immBool = expr.operand->type == m_hir->types.typeWitnessType();
+            mw.lhs = lowerExpr(*expr.operand);
+        } else if (!expr.callArgs.empty()) {
+            mw.op = LirOp::ComposeContext;
+            mw.immStr = expr.stringValue;
+            for (const auto& arg : expr.callArgs)
+                mw.args.push_back(lowerExpr(*arg.value));
+        } else {
+            mw.immStr = m_hir->types.contextSigOf(targetBase);
+            mw.immBool = allowsNull;
+        }
         emit(std::move(mw));
         return dst;
     }
@@ -5912,6 +5923,8 @@ LirModule Lowering::lower(const HirModule& hir) {
                 break;
             case HirExpr::Kind::TypeWitnessConst:
                 h = migFnvStr(bodyTypeKey(expr->castTargetType), h);
+                h = migFnvStr(expr->stringValue, h);
+                h = migFnvU64(expr->fieldIndex, h);
                 break;
             case HirExpr::Kind::TypeWitnessDeriveNullable:
                 h = migFnvU64(static_cast<uint64_t>(expr->witnessTypeParamIndex + 1), h);
@@ -6711,14 +6724,14 @@ LirModule Lowering::lower(const HirModule& hir) {
             mod.typeMigrationMetas[ti].layoutHash = computeMigLayoutHash(computeMigLayoutHash, tid);
         }
 
-        // 声明模块与空间内表示（D9、D11）：名义类型的声明模块取其限定名的首段（命名空间首段即模块名），局部与合成类型归本模块；
+        // 声明模块与空间内表示（D9、D11）：优先使用解析后的声明来源，缺失时沿用限定名回退
         // 表示哈希复用结构布局指纹（字段、逻辑类型键、偏移、对齐、嵌套值、枚举负载、GC 引用分布），再并入逻辑实现接口集合与种类，普通方法体不参与
         for (size_t ti = 0; ti < totalTypes; ++ti) {
             TypeId tid = static_cast<TypeId>(ti);
             auto& tm = mod.typeMigrationMetas[ti];
             const TypeInfo& info = mod.types.get(mod.types.canonicalOf(tid));
-            tm.declModule = mod.moduleName;
-            if (tm.migKind == 1u) {
+            tm.declModule = info.declarationModule.empty() ? mod.moduleName : info.declarationModule;
+            if (info.declarationModule.empty() && tm.migKind == 1u) {
                 std::string key = typeFallbackKey(tid);
                 size_t dot = key.find('.');
                 if (dot != std::string::npos && dot > 0u) {
@@ -6745,6 +6758,10 @@ LirModule Lowering::lower(const HirModule& hir) {
                     for (const auto& ik : ifaces) {
                         rh = migFnvStr(ik, rh);
                     }
+                    if (!info.projectionSig.empty())
+                        rh = migFnvStr(info.projectionSig, rh);
+                    if (info.equalityParamMask)
+                        rh = migFnvU64(info.equalityParamMask, rh);
                     tm.repHash = clampNormalHash(rh);
                 }
             } else if (gdit != hir.genericDeclLogicalKeys.end() && (gdit->second.hasUnprovenEvidence || !gdit->second.complete)) {

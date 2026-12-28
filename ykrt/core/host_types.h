@@ -14,6 +14,7 @@ const YkHostTypeSpec* ykrt_find_registered_host_type_spec(const YkSpace* space, 
 YkStatus ykrt_host_types_validate_module(YkSpace* space, const YkContractScope* scope);
 /* 签名中按值嵌入的公开 struct / enum 须已登记原始布局且与模块契约一致 */
 YkStatus ykrt_host_types_check_value_sig(YkSpace* space, const YkContractScope* scope, const char* context_kind, const char* context_name, const char* sig, size_t sig_len);
+YkStatus ykrt_host_types_check_value_node(YkSpace* space, const YkContractScope* scope, const char* kind, const char* name, const YkTypeSig* sig, const YkSigNode* node);
 void ykrt_host_types_destroy_space(YkSpace* space);
 
 #ifdef __cplusplus

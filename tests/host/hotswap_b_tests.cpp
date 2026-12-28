@@ -1056,6 +1056,8 @@ void expectAllowParity(const std::string& label, const std::string& v1, const st
 }
 
 void runInferredCaptureOriginMatrix() {
+    // 固定两版构造所需的 A、B 槽，让反例实际走到捕获来源检查
+    const std::string bothContexts = "    val keepA = Cell(a)\n    val keepB = Cell(b)\n";
     auto makeCapSrc = [&](const std::string& extraDecls, const std::string& makeParams, const std::string& xDecl, const std::string& callArgs, const std::string& lamBody) {
         return "namespace zz\n"
                "class Item(val id: Int)\n"
@@ -1109,19 +1111,21 @@ void runInferredCaptureOriginMatrix() {
     expectCapReject("Y01 when common a->b", makeCapSrc("", pFlag, "    val x = when (flag) { true -> a; else -> a }\n", aFlag, lamY), makeCapSrc("", pFlag, "    val x = when (flag) { true -> b; else -> b }\n", aFlag, lamX),
                     makeCapSrc("", pFlag, "    val x = when (flag) { true -> a; else -> a }\n", aFlag, lamY), "cannot match");
     // 7. 两层泛型调用 outerUnwrap(innerWrap(a)) -> outerUnwrap(innerWrap(b))
-    expectCapReject("Y01 two-layer generic call", makeCapSrc(twoLayerDecl, pBase, "    val x = outerUnwrap(innerWrap(a))\n", aBase, lamY), makeCapSrc(twoLayerDecl, pBase, "    val x = outerUnwrap(innerWrap(b))\n", aBase, lamX),
-                    makeCapSrc(twoLayerDecl, pBase, "    val x = outerUnwrap(innerWrap(a))\n", aBase, lamY), "cannot match");
+    expectCapReject("Y01 two-layer generic call", makeCapSrc(twoLayerDecl, pBase, bothContexts + "    val x = outerUnwrap(innerWrap(a))\n", aBase, lamY),
+                    makeCapSrc(twoLayerDecl, pBase, bothContexts + "    val x = outerUnwrap(innerWrap(b))\n", aBase, lamX), makeCapSrc(twoLayerDecl, pBase, bothContexts + "    val x = outerUnwrap(innerWrap(a))\n", aBase, lamY),
+                    "cannot match");
     // 8. 泛型成员方法与泛型扩展方法及 Box<A>.pickU(b) -> Box<B>.pickU(a)
     expectCapReject("Y01 generic method id(a)->id(b)", makeCapSrc(genMethodDecl, pBase, "    val x = idBox.id(a)\n", aBase, lamY), makeCapSrc(genMethodDecl, pBase, "    val x = idBox.id(b)\n", aBase, lamX),
                     makeCapSrc(genMethodDecl, pBase, "    val x = idBox.id(a)\n", aBase, lamY), "cannot match");
     expectCapReject("Y01 generic ext extId a->b", makeCapSrc(genExtDecl, pBase, "    val x = a.extId()\n", aBase, lamY), makeCapSrc(genExtDecl, pBase, "    val x = b.extId()\n", aBase, lamX),
                     makeCapSrc(genExtDecl, pBase, "    val x = a.extId()\n", aBase, lamY), "cannot match");
-    expectCapReject("Y01 generic ctor+field Cell(a).v->Cell(b).v", makeCapSrc("", pBase, "    val x = Cell(a).v\n", aBase, lamY), makeCapSrc("", pBase, "    val x = Cell(b).v\n", aBase, lamX),
-                    makeCapSrc("", pBase, "    val x = Cell(a).v\n", aBase, lamY), "cannot match");
-    expectCapReject("Y01 owner+method Box(a).pickU(b)->Box(b).pickU(a)", makeCapSrc(genClassMethodDecl, pBase, "    val x = Box(a).pickU(b)\n", aBase, lamY),
-                    makeCapSrc(genClassMethodDecl, pBase, "    val x = Box(b).pickU(a)\n", aBase, lamX), makeCapSrc(genClassMethodDecl, pBase, "    val x = Box(a).pickU(b)\n", aBase, lamY), "cannot match");
-    expectCapReject("Y01 sub-iface ArrayList<A> to List<Z>", makeCapSrc(genSubIfaceDecl, pBase, "    val x = firstOf(arrayListOf(a))\n", aBase, lamY), makeCapSrc(genSubIfaceDecl, pBase, "    val x = firstOf(arrayListOf(b))\n", aBase, lamX),
-                    makeCapSrc(genSubIfaceDecl, pBase, "    val x = firstOf(arrayListOf(a))\n", aBase, lamY), "cannot match");
+    expectCapReject("Y01 generic ctor+field Cell(a).v->Cell(b).v", makeCapSrc("", pBase, bothContexts + "    val x = Cell(a).v\n", aBase, lamY), makeCapSrc("", pBase, bothContexts + "    val x = Cell(b).v\n", aBase, lamX),
+                    makeCapSrc("", pBase, bothContexts + "    val x = Cell(a).v\n", aBase, lamY), "cannot match");
+    expectCapReject("Y01 owner+method Box(a).pickU(b)->Box(b).pickU(a)", makeCapSrc(genClassMethodDecl, pBase, bothContexts + "    val x = Box(a).pickU(b)\n", aBase, lamY),
+                    makeCapSrc(genClassMethodDecl, pBase, bothContexts + "    val x = Box(b).pickU(a)\n", aBase, lamX), makeCapSrc(genClassMethodDecl, pBase, bothContexts + "    val x = Box(a).pickU(b)\n", aBase, lamY), "cannot match");
+    expectCapReject("Y01 sub-iface ArrayList<A> to List<Z>", makeCapSrc(genSubIfaceDecl, pBase, bothContexts + "    val x = firstOf(arrayListOf(a))\n", aBase, lamY),
+                    makeCapSrc(genSubIfaceDecl, pBase, bothContexts + "    val x = firstOf(arrayListOf(b))\n", aBase, lamX), makeCapSrc(genSubIfaceDecl, pBase, bothContexts + "    val x = firstOf(arrayListOf(a))\n", aBase, lamY),
+                    "cannot match");
     // 9. var / VarBox 推断来源变化
     expectCapReject("Y01 varbox ident(a)->ident(b)", makeCapSrc(identDecl, pBase, "    var x = ident(a)\n", aBase, "val u: AnyRef = x; val w: AnyRef = y; x = a; c.v = y; 0"),
                     makeCapSrc(identDecl, pBase, "    var x = ident(b)\n", aBase, "val u: AnyRef = x; val w: AnyRef = y; x = b; c.v = x; 0"),
@@ -1258,7 +1262,8 @@ void runReceiverOriginMatrix() {
                               "    val o: AnyRef = read()\n"
                               "    return if (o is String) 99 else if (o is Item) r else 0\n"
                               "}\n";
-    const std::string topMake = "fun <A: AnyRef, B: AnyRef> make(a: A, b: B, c: Cell<B>): () -> Int {\n";
+    const std::string bareMake = "fun <A: AnyRef, B: AnyRef> make(a: A, b: B, c: Cell<B>): () -> Int {\n";
+    const std::string topMake = bareMake + "val keepA = Cell(a)\nval keepB = Cell(b)\n";
     const std::string topHeld = "}\nval cell = Cell<Item>(Item(1))\nval held = make<String, Item>(\"x\", Item(1), cell)\n";
     // 调用方自身也有 0 号所有者形参：旧闭包来自 a，新来源为真正的 #tp:O0
     const std::string ownerMake = "class Own<P: AnyRef, Q: AnyRef>(val b: P, val a: Q) {\nfun make(c: Cell<P>): () -> Int {\n";
@@ -1304,7 +1309,10 @@ void runReceiverOriginMatrix() {
     }
 
     auto top = [&](const std::string& bind, const std::string& stored, int ret) { return source(topMake, topHeld, bind, "b", stored, ret); };
-    // 只使用方法自身形参的返回值与接收者来源无关，更换接收者不得误拒
+    // 不固定槽时，只构造 Hold<A> 改为只构造 Hold<B> 会改变隐藏槽的逻辑绑定，须在匹配闭包前拒绝
+    auto changedSlot = [&](const std::string& origin, int ret) { return source(bareMake, topHeld, "val h = Hold($S)\nval x = h.echo(b)\n$L", origin, "y", ret); };
+    expectRejectParity("Z01 changed construction context", "zz", changedSlot("a", 1), changedSlot("b", 2), changedSlot("a", 3), "incompatible signature or witness contract", 1, 3);
+    // 固定 A、B 两个槽后，只使用方法自身形参的返回值与接收者来源无关，更换接收者不得误拒
     expectAllowParity("Z01 method-only param ignores receiver", top("when (val h = Hold(a)) { else -> {\nval x = h.echo(b)\n$L} }\n", "y", 1), top("when (val h = Hold(b)) { else -> {\nval x = h.echo(b)\n$L} }\n", "x", 2), 1, 2);
     // 显式与推断实参、标注与未标注主体等价
     expectAllowParity("Z01 inferred equals explicit", top("when (val h = Hold(b)) { else -> {\nval x = h.get(1)\n$L} }\n", "y", 1), top("when (val h = Hold<B>(b)) { else -> {\nval x: B = h.get<Int>(1)\n$L} }\n", "x", 2), 1, 2);

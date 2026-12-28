@@ -4451,6 +4451,7 @@ void TypeChecker::reserveAllTypes(const AstTypeDecl& decl, const std::string& fi
         im.hasHiddenSealedSubtype = decl.hasHiddenSealedSubtype;
         im.isFunInterface = decl.isFunInterface;
         im.outerTypeId = outerTypeId;
+        m_types.setDeclarationModule(tid, ownerMod);
         im.ownerModule = ownerMod;
         im.ownerNamespace = ownerNs;
         im.ownerFileId = ownerFid;
@@ -4494,6 +4495,7 @@ void TypeChecker::reserveAllTypes(const AstTypeDecl& decl, const std::string& fi
         meta.isEnum = isEnum;
         meta.isNoParentAnonymous = (decl.isAnonymous && decl.superInterfaces.empty());
         meta.outerTypeId = outerTypeId;
+        m_types.setDeclarationModule(tid, ownerMod);
         meta.ownerModule = ownerMod;
         meta.ownerNamespace = ownerNs;
         meta.ownerFileId = ownerFid;
@@ -6360,8 +6362,7 @@ void TypeChecker::collectAndCheckTypes(HirModule& mod) {
                 if (!isAllowedNativeValueType(info.type)) {
                     diagError(file, g.loc, "unsupported type '" + m_types.nameOf(info.type) + "' in @Native val");
                 } else if (!(info.ownerModule == "std" && info.nativeName.rfind("yk.", 0) == 0)) {
-                    checkNativeTypeVisibility(info.type, g.loc, file);
-                    checkNativeFlowAdmission(info.type, true, g.loc, file);
+                    checkNativeSignature(info.type, g.loc, file);
                 }
                 for (const auto& [prevKey, prevGi] : m_globals) {
                     (void)prevKey;
@@ -6933,11 +6934,9 @@ void TypeChecker::collectAndCheckTypes(HirModule& mod) {
         }
         if (sig.isNative && !fIsDep && !(fOwnerMod == "std" && sig.nativeName.rfind("yk.", 0) == 0)) {
             for (size_t pi = 0; pi < hf.params.size(); ++pi) {
-                checkNativeTypeVisibility(hf.params[pi].type, hf.params[pi].loc, file);
-                checkNativeFlowAdmission(hf.params[pi].type, false, hf.params[pi].loc, file);
+                checkNativeSignature(hf.params[pi].type, hf.params[pi].loc, file);
             }
-            checkNativeTypeVisibility(sig.returnType, f.loc, file);
-            checkNativeFlowAdmission(sig.returnType, true, f.loc, file);
+            checkNativeSignature(sig.returnType, f.loc, file);
             for (const auto& prev : m_funcSigs) {
                 if (!prev.isDep && prev.isNative && prev.ownerModule == sig.ownerModule && prev.nativeName == sig.nativeName) {
                     bool sameSig = (prev.paramTypes.size() == sig.paramTypes.size()) && (m_types.hostTypeSigOf(prev.returnType) == m_types.hostTypeSigOf(sig.returnType));

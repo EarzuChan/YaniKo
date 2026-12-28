@@ -87,9 +87,9 @@ void report(YkSpace* space, const char* phase, int objects, int types, double gc
     uint32_t active, retiredAot, retiredVm;
     ykrt_space_debug_version_stats(space, &active, &retiredAot, &retiredVm);
     std::printf("%s objects=%d types=%d live=%zu liveBytes=%zu gcUs=%.2f nodes=%zu nodeBytes=%zu nameBytes=%zu bindings=%zu bindingBytes=%zu tableBytes=%zu totalConcrete=%zu "
-                "reps=%zu repTable=%zu repNames=%zu interned=%zu internBytes=%zu retiredVm=%u retiredAot=%u\n",
+                "reps=%zu repTable=%zu repNames=%zu retiredVm=%u retiredAot=%u\n",
                 phase, objects, types, g.live_objects, g.live_bytes, gcNs / 1000, s.node_count, s.node_bytes, s.name_bytes, s.binding_count, s.binding_bytes, s.table_bytes, concreteBytes(s), s.rep_count, s.rep_table_bytes, s.rep_name_bytes,
-                s.intern_count, s.intern_bytes, retiredVm, retiredAot);
+                retiredVm, retiredAot);
 }
 
 // 同一产物分批扩大实际使用的实参集合，各批先清空宿主根，计时只含稳定存活集上的完整收集
@@ -104,9 +104,7 @@ size_t growth(YkSpace* space, YkFuncHandle* make, int objects, int types) {
         const void* id = identity(roots[i]);
         CHECK(id);
         if (i < types) {
-#ifdef YK_M6EX2
             CHECK(std::find(ids.begin(), ids.end(), id) == ids.end());
-#endif
             ids[index] = id;
         }
         CHECK(id == ids[index]);
@@ -115,9 +113,8 @@ size_t growth(YkSpace* space, YkFuncHandle* make, int objects, int types) {
     report(space, "growth", objects, types, gcNs);
     // 解除根后绑定会被清扫，须在列表仍存活时比较元数据开销
     const auto live = ykrt_concrete_stats(space);
-#ifdef YK_M6EX2
-    CHECK(live.binding_count == static_cast<size_t>(types));
-#endif
+    // 列表和其私有的 Array<T> 分别保留具体身份，同型对象共用绑定
+    CHECK(live.binding_count == 2u * static_cast<size_t>(types));
     for (void* root : roots)
         CHECK(yk_root_remove(space, root) == YK_OK);
     CHECK(yk_gc_collect(space) == YK_OK);
@@ -134,7 +131,6 @@ void roundTrip(YkSpace* space, Samples lists) {
     const char* listSig = "std.List<String>";
     const YkHostFuncSig sig{0, 1, &listSig, "Int"};
     int32_t size = -1;
-#ifdef YK_M6EX2
     CHECK(yk_space_call(space, "check", "sizeOf", &sig, &lists[0], &size) == YK_OK && size == 0);
     CHECK(yk_space_call(space, "check", "sizeOf", &sig, &lists[1], &size) == YK_ERR_INVALID_ARG);
     auto* mask = bind(space, "check", "mask", {"AnyRef"}, "Int");
@@ -155,9 +151,6 @@ void roundTrip(YkSpace* space, Samples lists) {
     }
     for (auto* handle : {mask, classify, through})
         CHECK(yk_func_handle_release(space, handle) == YK_OK);
-#else
-    CHECK(yk_space_call(space, "check", "sizeOf", &sig, &lists[0], &size) != YK_OK && std::strstr(yk_space_last_error(space), "erased"));
-#endif
 }
 
 // 跨空间提供同一具体类型的空列表，保证拒绝原因不能仅靠实参不同解释
@@ -173,7 +166,6 @@ void rejectInputs(YkSpace* space, const std::string& dir, bool makerVm, void* lo
     CHECK(yk_root_add(space, foreign) == YK_ERR_INVALID_ARG);
     void* text = yk_string_from_cstr(space, "not a list");
     CHECK(text && yk_root_add(space, text) == YK_OK);
-#ifdef YK_M6EX2
     auto* take = bind(space, "check", "take0", {"std.List<String>"}, "Int");
     CHECK(callInt(space, take, &local) == 0);
     // 与样本完全相同的物理描述符，但刻意不经过带实参的分配入口
@@ -186,7 +178,6 @@ void rejectInputs(YkSpace* space, const std::string& dir, bool makerVm, void* lo
     }
     CHECK(yk_root_remove(space, unbound) == YK_OK);
     CHECK(yk_func_handle_release(space, take) == YK_OK);
-#endif
     CHECK(yk_root_remove(space, text) == YK_OK);
     CHECK(yk_root_remove(other, foreign) == YK_OK);
     CHECK(yk_func_handle_release(other, make) == YK_OK);
@@ -205,10 +196,14 @@ void calls(YkSpace* space, YkFuncHandle* make, const Samples& lists) {
                           allocations;
     CHECK(yk_gc_collect(space) == YK_OK);
     auto* plain = bind(space, "check", "plain", {"Int"}, "Int");
+    YkGcStats before{}, after{};
+    yk_gc_stats(space, &before);
+    const auto metadata = concreteBytes(ykrt_concrete_stats(space));
     const double plainNs = medianNs([&] { CHECK(callInt(space, plain, &n) == n); }) / n;
+    yk_gc_stats(space, &after);
+    CHECK(before.total_alloc_bytes == after.total_alloc_bytes && concreteBytes(ykrt_concrete_stats(space)) == metadata);
     CHECK(yk_func_handle_release(space, plain) == YK_OK);
-    std::printf("calls allocations=%d iterations=%d makeNs=%.2f plainNs=%.2f", allocations, n, makeNs, plainNs);
-#ifdef YK_M6EX2
+    std::printf("calls allocations=%d iterations=%d makeNs=%.2f plainNs=%.2f plainGcBytes=%zu", allocations, n, makeNs, plainNs, after.total_alloc_bytes - before.total_alloc_bytes);
     struct Args {
         void* m_obj;
         int32_t m_count;
@@ -217,34 +212,29 @@ void calls(YkSpace* space, YkFuncHandle* make, const Samples& lists) {
     const double loopNs = medianNs([&] { CHECK(callInt(space, loop, &args) == n); }) / n;
     CHECK(yk_func_handle_release(space, loop) == YK_OK);
     std::printf(" classifyNs=%.2f", loopNs);
-#else
-    (void)lists;
-#endif
     std::puts("");
 }
 
 #ifndef YK_M6EX2_AOT_ONLY
-void inspectVm(YkSpace* space) {
+void inspectVm(YkSpace* space, bool makerVm, bool checkVm) {
     auto* vm = static_cast<YkVmSpaceState*>(space->vm_state);
-    uint32_t bodies = 0;
+    uint32_t bodies = 0, steps = 0;
     for (uint32_t i = 0; i < vm->module_count; ++i) {
         const auto* module = vm->modules[i]->module;
-        if (std::strcmp(module->name, "maker") != 0)
-            continue;
         for (uint32_t j = 0; j < module->func_count; ++j) {
             const auto& fn = module->funcs[j];
-            if (fn.insn_count && std::strstr(fn.name, "fresh")) {
-                ++bodies;
-#ifdef YK_M6EX2
+            if (fn.insn_count && !std::strcmp(module->name, "check") && !std::strcmp(fn.name, "step")) {
+                ++steps;
                 CHECK(fn.param_count == 1);
-#else
-                CHECK(fn.param_count == 0);
-#endif
+            }
+            if (fn.insn_count && !std::strcmp(module->name, "maker") && std::strstr(fn.name, "fresh")) {
+                ++bodies;
+                CHECK(fn.param_count == 1);
                 std::printf("factory name=%s params=%u instructions=%u\n", fn.name, unsigned(fn.param_count), fn.insn_count);
             }
         }
     }
-    CHECK(bodies == 1);
+    CHECK(bodies == unsigned(makerVm) && steps == unsigned(checkVm));
 }
 
 std::vector<uint8_t> readBytes(const std::string& path) {
@@ -255,10 +245,8 @@ std::vector<uint8_t> readBytes(const std::string& path) {
 void replace(YkSpace* space, const std::string& dir, YkFuncHandle* make, const Samples& lists, int count) {
     auto* revision = bind(space, "maker", "revision", {}, "Int");
     CHECK(callInt(space, revision) == 1);
-#ifdef YK_M6EX2
     std::array<const void*, 5> oldIds;
     std::transform(lists.begin(), lists.end(), oldIds.begin(), identity);
-#endif
     const auto* owner = static_cast<const YkVmLoadedModule*>(physical(lists[0])->vm_module);
     CHECK(owner);
     const std::string layoutOwner = owner->module->name;
@@ -280,16 +268,14 @@ void replace(YkSpace* space, const std::string& dir, YkFuncHandle* make, const S
         CHECK(callInt(space, revision) == (i % 2 ? 1 : 2));
         CHECK(ykrt_space_hot_swap_generation(space) == version + i + 1);
         roundTrip(space, lists);
-#ifdef YK_M6EX2
         for (int j = 0; j < 5; ++j)
             CHECK(identity(lists[j]) == oldIds[j] && identity(makeList(space, make, j)) == oldIds[j]);
-#endif
     }
     CHECK(yk_gc_collect(space) == YK_OK);
     report(space, "after", 5, 5);
     const auto after = ykrt_concrete_stats(space);
-    CHECK(before.node_count == after.node_count && before.intern_count == after.intern_count && before.rep_count == after.rep_count);
-    CHECK(concreteBytes(before) == concreteBytes(after) && before.intern_bytes == after.intern_bytes && before.rep_name_bytes == after.rep_name_bytes && before.rep_table_bytes == after.rep_table_bytes);
+    CHECK(before.node_count == after.node_count && before.rep_count == after.rep_count);
+    CHECK(concreteBytes(before) == concreteBytes(after) && before.rep_name_bytes == after.rep_name_bytes && before.rep_table_bytes == after.rep_table_bytes);
     CHECK(yk_space_hot_replace_module(space, bad.data(), bad.size()) == YK_ERR_BAD_MODULE);
     const std::string reason = yk_space_last_error(space);
     CHECK(reason.find("layout") != std::string::npos || reason.find("representation") != std::string::npos);
@@ -297,14 +283,15 @@ void replace(YkSpace* space, const std::string& dir, YkFuncHandle* make, const S
     CHECK(ykrt_concrete_stats(space).node_count == after.node_count);
     roundTrip(space, lists);
     std::printf("hot replacements=%d averageUs=%.2f rejected=%s\n", count, totalNs / 1000 / count, reason.c_str());
-    // 标准库含未证共享体，复载相同字节也不能放宽预检
+    // 相同标准库也实际换代，核对物理布局归属、活对象身份和回收
     const auto stdBytes = readBytes(dir + "/std.ykb");
+    const auto oldLayout = reinterpret_cast<uintptr_t>(physical(lists[0]));
+    CHECK(!stdBytes.empty() && yk_space_hot_replace_module(space, stdBytes.data(), stdBytes.size()) == YK_OK);
+    CHECK(ykrt_space_hot_swap_generation(space) == version + count + 1);
     const auto* current = physical(lists[0]);
-    CHECK(!stdBytes.empty() && yk_space_hot_replace_module(space, stdBytes.data(), stdBytes.size()) == YK_ERR_BAD_MODULE);
-    CHECK(std::strstr(yk_space_last_error(space), "unproven shared generic body update"));
-    std::printf("stdRejected reason=%s\n", yk_space_last_error(space));
-    CHECK(ykrt_space_hot_swap_generation(space) == version + count && current == physical(lists[0]));
-#ifdef YK_M6EX2
+    CHECK((reinterpret_cast<uintptr_t>(current) != oldLayout) == (layoutOwner == "std"));
+    CHECK(yk_gc_collect(space) == YK_OK);
+    roundTrip(space, lists);
     // 独立检查迁移日志的提交及回滚分支，副本只在本函数内生效，退出前换回真实布局
     YkTypeDesc copy = *current;
     for (int stage = 0; stage < 3; ++stage) {
@@ -318,14 +305,11 @@ void replace(YkSpace* space, const std::string& dir, YkFuncHandle* make, const S
         ykrt_space_end_candidate_migrations(space, undo, rollback);
         CHECK(physical(lists[0]) == (rollback ? pair.old_td : pair.new_td));
     }
-#endif
     CHECK(yk_gc_collect(space) == YK_OK);
     for (int i = 0; i < 5; ++i) {
         void* fresh = makeList(space, make, i);
         CHECK(physical(lists[i]) == physical(fresh));
-#ifdef YK_M6EX2
         CHECK(identity(lists[i]) == oldIds[i] && identity(fresh) == oldIds[i]);
-#endif
     }
     roundTrip(space, lists);
     CHECK(yk_gc_collect(space) == YK_OK);
@@ -345,8 +329,8 @@ void run(const std::string& dir, bool makerVm, bool checkVm, int objects, int ty
     const double checkUs = load(space, dir, "check", checkVm);
     std::printf("load stdUs=%.2f makerUs=%.2f checkUs=%.2f\n", stdUs, makerUs, checkUs);
 #ifndef YK_M6EX2_AOT_ONLY
-    if (makerVm)
-        inspectVm(space);
+    if (makerVm || checkVm)
+        inspectVm(space, makerVm, checkVm);
 #else
     (void)replacements;
 #endif
@@ -366,14 +350,10 @@ void run(const std::string& dir, bool makerVm, bool checkVm, int objects, int ty
     }
     const auto* td = physical(lists[0]);
     std::printf("layout header=%zu desc=%zu list=%u align=%u gcOffsets=%u itables=%u context=%zu space=%zu undo=%zu\n", sizeof(YkObjHeader), sizeof(YkTypeDesc), td->heap_size, td->heap_align, td->ref_offset_count, td->itable_count,
-                sizeof(YkTypeWitness), sizeof(YkSpace), sizeof(YkHeapUndoEntry));
+                sizeof(YkTypeContext), sizeof(YkSpace), sizeof(YkHeapUndoEntry));
     roundTrip(space, lists);
     const auto tested = ykrt_concrete_stats(space);
-#ifdef YK_M6EX2
-    CHECK(tested.node_count > 0 && tested.binding_count == initial.binding_count + lists.size());
-#else
-    CHECK(tested.intern_count > 0);
-#endif
+    CHECK(tested.node_count > 0 && tested.binding_count == initial.binding_count + 2u * lists.size());
     rejectInputs(space, dir, makerVm, lists[0]);
     calls(space, make, lists);
     CHECK(yk_gc_collect(space) == YK_OK);

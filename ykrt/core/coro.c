@@ -32,7 +32,7 @@ int ykrt_coro_valid_frame(const YkCoroFrameDesc* desc) {
     uint32_t end = 0;
     for (uint32_t i = 0; i < desc->slot_count; ++i) {
         const YkCoroSlot* slot = desc->slots + i;
-        if (slot->offset < end || !fits(desc, slot->value, slot->offset) || (slot->is_witness && slot->value.size != sizeof(YkTypeWitness)))
+        if (slot->offset < end || !fits(desc, slot->value, slot->offset) || (slot->is_witness && slot->value.size != sizeof(YkTypeContext)))
             return 0;
         end = slot->offset + slot->value.size;
     }

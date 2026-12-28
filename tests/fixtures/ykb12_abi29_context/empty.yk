@@ -1,0 +1,5 @@
+namespace empty
+
+public fun make(): AnyRef = ArrayList<String>()
+
+public fun probe(): Int = 42

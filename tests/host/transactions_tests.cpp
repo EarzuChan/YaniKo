@@ -48,6 +48,40 @@ YkSpace* reentrySpace() {
 
 const std::string kFailingWithExtra = kBase + "2\npublic fun extra(): Int = 42\nval staged = reenter()\nval bad: Int = panic(\"rollback\")\n";
 
+// 首次装载失败时也可能已有宿主绑定。回收失败版本后改用另一后端重装同名模块
+void runFailedLoadBindings() {
+    const auto bad = hosttest::buildModuleFiles("binding_fail", "host_t", "namespace host_t\n" + kFailingWithExtra);
+    const auto good = hosttest::buildModuleFiles("binding_retry", "host_t", "namespace host_t\npublic fun extra(): Int = 73\n");
+    for (bool aot : {false, true}) {
+        const std::string label = aot ? "AOT failed load" : "VM failed load";
+        YkSpace* sp = hosttest::newVmSpace();
+        HOST_REQUIRE(yk_space_bind_native(sp, "host_t.reenter", nativeReenter, &kIntSig) == YK_OK);
+        HOST_REQUIRE(hosttest::loadVm(sp, "untouched", "public fun extra(): Int = 9\n") == YK_OK);
+        HOST_REQUIRE(hosttest::callInt(sp, "untouched", "extra") == 9);
+        YkFuncHandle* before = nullptr;
+        HOST_REQUIRE(yk_space_resolve_func(sp, "untouched", "extra", &kIntSig, &before) == YK_OK);
+        g_reentry = ReentryProbe{};
+        HOST_REQUIRE(yk_space_load_module_file(sp, (aot ? bad.ykn : bad.ykb).string().c_str(), nullptr, 0u) == YK_ERR_PANIC);
+        HOST_REQUIRE(g_reentry.implicitSt == YK_OK && g_reentry.implicitValue == 42);
+        HOST_REQUIRE(g_reentry.resolveSt == YK_OK && g_reentry.handle && g_reentry.handleValue == 42);
+        HOST_REQUIRE(yk_gc_collect(sp) == YK_OK);
+        uint32_t active, retiredAot, retiredVm;
+        ykrt_space_debug_version_stats(sp, &active, &retiredAot, &retiredVm);
+        HOST_EXPECT(retiredAot == 0 && retiredVm == 0, label + " released the failed version");
+        int32_t value = -1;
+        HOST_EXPECT(yk_func_handle_call(sp, g_reentry.handle, nullptr, &value) == YK_ERR_DENIED && value == -1, label + " invalidated the explicit handle");
+        HOST_EXPECT(yk_space_unbind_call(sp, "host_t", "extra", &kIntSig) == YK_ERR_NOT_FOUND, label + " removed the implicit binding");
+        HOST_EXPECT(yk_func_handle_call(sp, before, nullptr, &value) == YK_OK && value == 9, label + " kept unrelated handle");
+        HOST_EXPECT(yk_space_unbind_call(sp, "untouched", "extra", &kIntSig) == YK_OK, label + " kept unrelated implicit binding");
+        HOST_REQUIRE(yk_space_load_module_file(sp, (aot ? good.ykb : good.ykn).string().c_str(), nullptr, 0u) == YK_OK);
+        HOST_EXPECT(hosttest::callInt(sp, "host_t", "extra") == 73, label + " new call targets the other backend");
+        HOST_EXPECT(yk_func_handle_call(sp, g_reentry.handle, nullptr, &value) == YK_ERR_DENIED, label + " old handle cannot revive");
+        HOST_REQUIRE(yk_func_handle_release(sp, g_reentry.handle) == YK_OK);
+        HOST_REQUIRE(yk_func_handle_release(sp, before) == YK_OK);
+        HOST_REQUIRE(yk_space_destroy(sp) == YK_OK);
+    }
+}
+
 // S04(a)：候选初始化中取得的隐式引用与显式句柄在回滚后不再阻塞后续替换
 void runFailedCandidateBindingsDoNotBlock() {
     std::string label = "S04a";
@@ -147,6 +181,7 @@ void runCommittedAndPreexistingBindings() {
 
 int runTransactionsTests() {
     int before = hosttest::failures();
+    runFailedLoadBindings();
     runFailedCandidateBindingsDoNotBlock();
     runFailedCandidateHandleStaysInvalid();
     runPanickingOneShotRegistersContract();

@@ -131,7 +131,8 @@ typedef struct YkHostClosureEnv {
     YkHostCleanupFn cleanup;
     char* owned_type_sig;
     uint32_t captured_ref_count;
-    uint32_t pad;
+    uint16_t ret_offset;
+    uint16_t ret_len;
     void* captured_refs[1];
 } YkHostClosureEnv;
 
@@ -187,9 +188,7 @@ typedef struct YkHeapUndoEntry {
     const YkTypeDesc* old_desc;
     void* old_vm_ctx;
     const char* old_type_sig;
-#ifdef YK_M6EX2
     YkConcreteBinding* old_binding;
-#endif
 } YkHeapUndoEntry;
 
 struct YkHeapMigrationUndo {
@@ -216,15 +215,9 @@ struct YkSpace {
     YkFrame* top_frame;
     volatile int64_t thread_state;
     struct YkCoroScheduler* scheduler;
-#ifdef YK_M6EX2
     YkConcreteNode** concrete_nodes;
     size_t concrete_capacity;
     size_t concrete_count;
-#else
-    struct YkInternedName** type_names;
-    size_t type_name_capacity;
-    size_t type_name_count;
-#endif
     uint32_t enter_depth;
     uint32_t native_depth;
     uint32_t vm_max_frames;
@@ -378,9 +371,6 @@ uint32_t ykrt_space_bound_thread(const YkSpace* space);
 int ykrt_space_bind_tasks(YkSpace* space, int enable);
 const YkVmHooks* ykrt_vm_hooks(void);
 void ykrt_gc_scan_object(const YkObjHeader* hdr, YkRootVisitFn visitor, YkVersionVisitFn version, void* ctx);
-#ifndef YK_M6EX2
-void ykrt_free_type_names(YkSpace* space);
-#endif
 /* 仅核对线程归属（固定线程不符返回拒绝，其他线程正在执行时终止进程），不涉及 Finalizer 状态 */
 YkStatus ykrt_space_check_thread_affinity(YkSpace* space);
 /* 释放类入口（解除显式根、销毁复合值根、释放调用句柄）的门禁：宿主 cleanup 中允许，Finalizer 中拒绝 */
@@ -421,7 +411,6 @@ void ykrt_call_vm_vmethod(YkSpace* space, void* vm_module, uint32_t vm_func_idx,
 YkStatus ykrt_image_acquire_from_memory(YkSpace* space, const uint8_t* data, size_t size, YkLoadedImage** out_image);
 YkStatus ykrt_image_acquire_from_file(YkSpace* space, const wchar_t* full_path, YkLoadedImage** out_image);
 void ykrt_image_release(YkLoadedImage* image);
-const YkImageWitnessTable* ykrt_image_witnesses(const YkLoadedImage* image);
 const YkModuleDesc* ykrt_image_desc(const YkLoadedImage* image);
 YkStatus ykrt_yklib_select_runtime_payload(const uint8_t* yklib_data, size_t yklib_size, int prefer_aot, int allow_fallback, int vm_available, const uint8_t** out_payload, size_t* out_payload_size, char* err_buf, size_t err_cap);
 

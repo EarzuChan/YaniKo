@@ -133,14 +133,22 @@ fun main(): Int {
                                    "hopForwardNullable", "hopCastNullable"}) {
             YK_ASSERT_EQ(countLocalBodiesForTemplate(modApp, fnName, true), 0u);
         }
-        // SpecClassBox<T> 的类级类型参数保持特化（B8-1 第 5 点）
+        // 成员从接收者读取实参，定义方共享，使用方无需再特化
         size_t specBoxChecks = 0;
         for (const auto& fn : modApp.functions) {
             if (fn.name.find("SpecClassBox$") != std::string::npos && fn.name.find(".checkClassParam") != std::string::npos && fn.body != nullptr) {
                 ++specBoxChecks;
             }
         }
-        YK_ASSERT_EQ(specBoxChecks, 2u);
+        YK_ASSERT_EQ(specBoxChecks, 0u);
+        size_t ownerChecks = 0;
+        for (const auto& fn : modA.functions) {
+            if (fn.name.find("SpecClassBox$") != std::string::npos && fn.name.find(".checkClassParam") != std::string::npos && fn.body) {
+                ++ownerChecks;
+                YK_ASSERT_TRUE(fn.witnessSlots.empty());
+            }
+        }
+        YK_ASSERT_EQ(ownerChecks, 1u);
     }
 
     // 2. 构建 .ykb 与 .ykn 并在 yani-host 中验证跨模块混合运行及失败转换诊断（绝不产生 String??）
@@ -312,7 +320,7 @@ fun main(): Int {
     // checkAndPick：Alpha 与 Beta 共享 1 份带见证实现，String 因重载绑定差异回退特化为无见证实现（共 2 份实例）
     size_t capShared = 0;
     size_t capSpecString = 0;
-    // forwardCompound：复合类型实参 ArrayList<T> 保守标记 T 为强制特化（Alpha 与 String 各 1 份特化，或共享视图规范化后按 paramForceSpecialize 特化）
+    // 复合判定目标 ArrayList<T> 使用一个 T 上下文即可共享
     size_t compoundInsts = 0;
     for (const auto& t : mod.templates) {
         if (t.typeDeclaration || t.dependency) {
@@ -331,16 +339,16 @@ fun main(): Int {
                 }
             }
         } else if (t.name == "forwardCompound") {
-            YK_ASSERT_TRUE(!t.paramNeedsRuntimeType.empty() && t.paramNeedsRuntimeType[0]);
+            YK_ASSERT_TRUE(!t.paramNeedsRuntimeType.empty() && !t.paramNeedsRuntimeType[0]);
             compoundInsts = t.instances.size();
             for (uint32_t fid : t.instances) {
-                YK_ASSERT_TRUE(mod.functions[fid].witnessSlots.empty());
+                YK_ASSERT_EQ(mod.functions[fid].witnessSlots.size(), 1u);
             }
         }
     }
     YK_ASSERT_EQ(capShared, 1u);
     YK_ASSERT_EQ(capSpecString, 1u);
-    YK_ASSERT_EQ(compoundInsts, 2u);
+    YK_ASSERT_EQ(compoundInsts, 1u);
 
     Lowering lowering;
     auto bytes = emitBytecode(lowering.lower(mod), diag);
@@ -355,7 +363,7 @@ fun main(): Int {
     // a = 11, b = 10, s = 41, l1.size = 2, l2.size = 1 => 65
     YK_ASSERT_EQ(ret, 65);
 
-    // 静态检查依旧严格生效：函数类型禁止 is/as、擦除泛型禁止从 AnyRef 反推、不相容 final 类转换禁止
+    // 函数目标及不相容 final 类转换仍禁止，完整泛型可从 AnyRef 核验
     {
         DiagnosticEngine d1("Err1.yk");
         checkWithStd("e1", "Err1.yk", {{"e1", "Err1.yk", false, true, "fun <T> m(x: AnyRef?): Boolean = x is T\nfun main(): Int = if (m<(Int) -> Int>(null)) 1 else 0"}}, d1);
@@ -365,8 +373,7 @@ fun main(): Int {
     {
         DiagnosticEngine d2("Err2.yk");
         checkWithStd("e2", "Err2.yk", {{"e2", "Err2.yk", false, true, "fun <T> m(x: AnyRef): Boolean = x is T\nfun main(): Int = if (m<ArrayList<String>>(\"a\")) 1 else 0"}}, d2);
-        YK_ASSERT_TRUE(d2.hasErrors());
-        YK_ASSERT_CONTAINS(d2.items().front().message, "erased generic type");
+        YK_ASSERT_FALSE(d2.hasErrors());
     }
     {
         DiagnosticEngine d3("Err3.yk");
@@ -391,7 +398,7 @@ class Marker
 fun main(): Int = if (pickWitness<String, Marker>("abc")) 17 else 3
 )";
 
-    // 1. 验证 <A, B> 从 x is A 改为 x is B 后，尽管物理参数列表同为 (AnyRef?, $TypeWitness)，sigHash 必须改变
+    // 1. 验证 <A, B> 从 x is A 改为 x is B 后，尽管物理参数列表同为 (AnyRef?, $TypeContext)，sigHash 必须改变
     DiagnosticEngine d1("Lib1.yk");
     auto mod1 = checkWithStd("liba", "Lib1.yk", {{"liba", "Lib1.yk", false, true, libV1}}, d1);
     YK_ASSERT_FALSE(d1.hasErrors());
@@ -662,6 +669,93 @@ fun main() {
     reject("class Wrong(s: Sink<String>) : Sink<Item> by s", "delegate expression type 'Sink<String>' does not implement interface 'Sink<Item>'", true);
     reject("interface Left : Sink<Item>\ninterface Right : Sink<Item>\nclass Both(l: Left, r: Right) : Left by l, Right by r", "multiple delegated interfaces provide it", true);
     reject("class Inside : Sink<Item> { override fun store(x: Item) {}\nfun call() { accept(\"x\") } }", "argument type mismatch: expected 'Item', got 'String'", true);
+}
+
+YK_TEST(shared_equality_masks_survive_imports) {
+    TempDirGuard tmp("shared_equality");
+    const auto yani = L"\"" + (fs::path(YK_DEFAULT_BIN_DIR) / "yani.exe").wstring() + L"\" ";
+    const auto lib = tmp.dir / "store";
+    const auto app = tmp.dir / "consumer";
+    writeLfFile(lib / "yaniko.module.yaml", "name: store\n");
+    writeLfFile(lib / "src/Store.yk", R"(
+namespace store
+
+public class Store<T : AnyRef>(public var item: T) {
+    public fun equals(other: Store<T>): Boolean {
+        item = other.item
+        return true
+    }
+
+    public fun hashCode(): Int = 0
+}
+
+public class Sink<T : AnyRef>(public val item: T, public val send: (T) -> Unit) {
+    public fun equals(other: Sink<T>): Boolean {
+        send(other.item)
+        return true
+    }
+
+    public fun hashCode(): Int = 0
+}
+)");
+    writeLfFile(app / "src/Main.yk", R"(
+namespace consumer
+
+import store.*
+
+class Item
+
+fun main(): Int {
+    val store = Store<String>("x")
+    val a: AnyRef = store
+    val b: AnyRef = Store<Item>(Item())
+    if (a == b || b == a || store.item != "x") return 1
+    var text: String = "ok"
+    val c: AnyRef = Sink<String>("x") { s -> text = s }
+    val d: AnyRef = Sink<Item>(Item()) { x -> }
+    if (c == d || d == c || text != "ok") return 2
+    val e: AnyRef = Sink<String>("sent") { s -> }
+    if (c != e || text != "sent") return 3
+    return 0
+}
+)");
+    auto run = [&](const std::wstring& cmd) {
+        auto result = runCmdCapture(yani + cmd);
+        if (result.exitCode != 0)
+            throw test::TestFailure("shared equality import failed: " + std::to_string(result.exitCode) + " " + result.err);
+    };
+    for (bool packed : {false, true}) {
+        if (packed)
+            run(L"pack \"" + lib.wstring() + L"\" --out \"" + (tmp.dir / "store.yklib").wstring() + L"\"");
+        writeLfFile(app / "yaniko.module.yaml", std::string("name: consumer\ndependencies:\n  store: ../store") + (packed ? ".yklib\n" : "\n"));
+        for (auto mode : {L"--bytecode", L"--aot"})
+            run(std::wstring(L"run ") + mode + L" \"" + app.wstring() + L"\"");
+    }
+}
+
+YK_TEST(concrete_type_expansion_limits) {
+    // 声明递归不展开字段。分支递归构造新实参和函数转发增长都须及时给出资源诊断
+    auto check = [](const std::string& source, bool grows) {
+        DiagnosticEngine diag("Main.yk");
+        checkWithStd("consumer", "Main.yk", {{"consumer", "Main.yk", false, true, source}}, diag);
+        if (grows) {
+            YK_ASSERT_TRUE(diag.hasErrors());
+            YK_ASSERT_CONTAINS(diag.items().front().message, "generic instantiation exceeds concrete type limits");
+        } else {
+            YK_ASSERT_FALSE(diag.hasErrors());
+        }
+    };
+    check("class Chain<T>(val next: Chain<T>?)\nfun main() { Chain<String>(null) }", false);
+    check(R"(
+class Wrapper<T>
+class Growth<T> {
+    fun left(): AnyRef = Growth<Wrapper<T>>()
+    fun right(): AnyRef = Growth<Wrapper<T?>>()
+}
+fun main() { Growth<String>() }
+)",
+          true);
+    check("class Wrapper<T>\nfun <T> wider(): AnyRef = wider<Wrapper<T>>()\nfun main() { wider<String>() }", true);
 }
 
 YK_TEST(interface_member_source_dependencies) {

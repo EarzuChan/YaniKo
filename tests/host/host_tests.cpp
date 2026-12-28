@@ -7072,6 +7072,7 @@ int main(int argc, char** argv) {
         {"execution-eligibility", [](const char*) { return runExecutionEligibilityTests(); }},
         {"construction", [](const char*) { return runConstructionTests(); }},
         {"representation", [](const char*) { return runRepresentationTests(); }},
+        {"concrete", [](const char*) { return runConcreteTests(); }},
         {"candidate-view", [](const char*) { return runCandidateViewTests(); }},
         {"signatures", [](const char*) { return runSignaturesTests(); }},
         {"artifacts", [](const char*) { return runArtifactsTests(); }},

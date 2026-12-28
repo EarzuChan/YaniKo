@@ -161,19 +161,19 @@ public fun main(): Int {
         ver90[7] = 0u;
         expectBadBytecode(ver90, "9.0");
 
-        auto ver130 = richYkb;
-        ver130[4] = 13u;
-        ver130[5] = 0u;
-        ver130[6] = 0u;
-        ver130[7] = 0u;
-        expectBadBytecode(ver130, "13.0");
+        auto ver140 = richYkb;
+        ver140[4] = 14u;
+        ver140[5] = 0u;
+        ver140[6] = 0u;
+        ver140[7] = 0u;
+        expectBadBytecode(ver140, "14.0");
 
-        auto ver1299 = richYkb;
-        ver1299[4] = 12u;
-        ver1299[5] = 0u;
-        ver1299[6] = 99u;
-        ver1299[7] = 0u;
-        expectBadBytecode(ver1299, "12.99");
+        auto ver1399 = richYkb;
+        ver1399[4] = 13u;
+        ver1399[5] = 0u;
+        ver1399[6] = 99u;
+        ver1399[7] = 0u;
+        expectBadBytecode(ver1399, "13.99");
     }
 
     // 2. 任意每 16 字节边界以及头尾逐字节截断：零崩溃、零泄漏、全部返回 YK_ERR_BAD_BYTECODE
@@ -335,7 +335,13 @@ public fun main(): Int {
 
     // 未知操作码 0xFF 与越界操作码
     expectInsnsRejected({yk_encode_insn_abc(0xFFu, 0u, 0u, 0u, 0u), yk_encode_insn_abc(YK_OP_RET, 0u, 0u, 0u, 0u)}, "unknown opcode");
-    expectInsnsRejected({yk_encode_insn_abc(static_cast<uint8_t>(YK_OP_CTOR_LEAVE + 1u), 0u, 0u, 0u, 0u), yk_encode_insn_abc(YK_OP_RET, 0u, 0u, 0u, 0u)}, "unknown opcode");
+    expectInsnsRejected({yk_encode_insn_abc(static_cast<uint8_t>(YK_OP_COMPOSE_CONTEXT + 1u), 0u, 0u, 0u, 0u), yk_encode_insn_abc(YK_OP_RET, 0u, 0u, 0u, 0u)}, "unknown opcode");
+    // 缺失上下文、非上下文局部槽和孤立的数组绑定均不能通过装载
+    expectInsnsRejected({yk_encode_insn_abc(YK_OP_CLASS_ALLOC_CONTEXT, 0u, 0u, 4u, 0u)}, "invalid class allocation context");
+    expectInsnsRejected({yk_encode_insn_abc(YK_OP_BIND_ARRAY_CONTEXT, 0u, 0u, 1u, 0u)}, "array context must follow allocation");
+    expectInsnsRejected({yk_encode_insn_abc(YK_OP_PROJECT_CONTEXT, 0u, 0u, 1u, 0u)}, "invalid context projection");
+    expectInsnsRejected({yk_encode_insn_abc(YK_OP_OWNER_CONTEXT, 0u, 0u, 1u, 4u)}, "invalid context projection");
+    expectInsnsRejected({yk_encode_insn_abc(YK_OP_COMPOSE_CONTEXT, 65u, 0u, 4u, 0u)}, "invalid type composition");
 
     // 对象守卫与构造边界指令（.ykb 3.0）：寄存器须为引用 / 类对象，守卫种类与诊断标签常量须合法
     expectInsnsRejected({yk_encode_insn_aimm(YK_OP_OBJ_GUARD, YK_OBJ_GUARD_MEMBER, 0u, YK_OBJ_GUARD_NO_LABEL), yk_encode_insn_abc(YK_OP_RET, 0u, 0u, 0u, 0u)}, "obj_guard");
@@ -386,23 +392,29 @@ public fun main(): Int {
     expectInsnsRejected({yk_encode_insn_abc(YK_OP_FIELD_GET, YK_STY_STR, 2u, 3u, 5u), yk_encode_insn_abc(YK_OP_RET, 0u, 0u, 0u, 0u)}, "field index");
     expectInsnsRejected({yk_encode_insn_abc(YK_OP_CLASS_FIELD_GET, YK_STY_STR, 2u, 4u, 5u), yk_encode_insn_abc(YK_OP_RET, 0u, 0u, 0u, 0u)}, "field index");
 
-    // YK_OP_CLOSURE_NEW 目标函数缺少合法 closure_type_sig（空串或非 Fn(...)->R）必须拒绝，合法签名则放行
+    // 目标需有环境槽且签名结构与参数数量、挂起能力一致。接收者占首个用户参数
     {
         SwapSyntheticSpec sEmpty;
         sEmpty.fnInsns = {yk_encode_insn_abc(YK_OP_CLOSURE_NEW, 0u, 5u, 0u, 1u), yk_encode_insn_aimm(YK_OP_CONST_POOL, 0u, 0u, 0u), yk_encode_insn_abc(YK_OP_RET, 0u, 0u, 0u, 0u)};
         expectSpecRejected(sEmpty, "closure_type_sig");
 
-        SwapSyntheticSpec sBadSig = sEmpty;
-        sBadSig.fn1ClosureSig = "Int->Int";
-        expectSpecRejected(sBadSig, "closure_type_sig");
-
-        SwapSyntheticSpec sGoodSig = sEmpty;
-        sGoodSig.fn1ClosureSig = "Fn()->wire_probe.C";
-        auto goodBytes = buildSwapSyntheticYkb(sGoodSig);
-        char errBuf[256] = {0};
-        YkVmModule* goodMod = ykvm_load_module(goodBytes.data(), goodBytes.size(), errBuf, sizeof(errBuf));
-        YK_ASSERT_TRUE(goodMod != nullptr);
-        ykvm_free_module(goodMod);
+        SwapSyntheticSpec s = sEmpty;
+        s.fn1ClosureSig = "Fn()->wire_probe.C";
+        expectSpecRejected(s, "closure_type_sig");
+        s.fn1ParamCount = 1u;
+        for (const char* bad : {"Int->Int", "Fn()->Fn(,)->Int", "ReceiverFn()->wire_probe.C", "Fn(Int)->wire_probe.C", "SuspendFn()->wire_probe.C"}) {
+            s.fn1ClosureSig = bad;
+            expectSpecRejected(s, "closure_type_sig");
+        }
+        for (bool receiver : {false, true}) {
+            s.fn1ClosureSig = receiver ? "ReceiverFn(Int)->wire_probe.C" : "Fn()->wire_probe.C";
+            s.fn1ParamCount = receiver ? 2u : 1u;
+            auto goodBytes = buildSwapSyntheticYkb(s);
+            char errBuf[256] = {0};
+            YkVmModule* goodMod = ykvm_load_module(goodBytes.data(), goodBytes.size(), errBuf, sizeof(errBuf));
+            YK_ASSERT_TRUE(goodMod != nullptr);
+            ykvm_free_module(goodMod);
+        }
     }
 }
 

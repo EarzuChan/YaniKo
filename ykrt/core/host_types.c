@@ -170,6 +170,11 @@ YkStatus yk_space_bind_type(YkSpace* space, const YkHostTypeSpec* spec) {
         ykrt_space_format_error(space, "host type qualified_name '%s' must include module prefix ('<module>.<Type>')", spec->qualified_name);
         return YK_ERR_INVALID_ARG;
     }
+    /* 声明元数仅供签名准入使用，不是可直接注册构造或方法的具体类型 */
+    if (strpbrk(spec->qualified_name, "</") != NULL) {
+        ykrt_space_format_error(space, "host type binding requires a non-generic qualified name, got '%s'", spec->qualified_name);
+        return YK_ERR_INVALID_ARG;
+    }
     if (spec->kind < YK_HOST_TYPE_STRUCT || spec->kind > YK_HOST_TYPE_INTERFACE) {
         ykrt_space_format_error(space, "invalid host type kind %d for '%s'", (int)spec->kind, spec->qualified_name);
         return YK_ERR_INVALID_ARG;
@@ -424,7 +429,16 @@ static YkStatus check_value_types_in_sig(YkSpace* space, const YkContractScope* 
         return YK_OK;
     }
     YkValueNominalCheck ctx = {space, scope, context_kind, context_name, depth};
-    return ykrt_type_sig_visit_value_nominals(sig, sig_len, check_value_nominal, &ctx);
+    YkTypeSig ts;
+    if (!ykrt_type_sig_parse(sig, sig_len, &ts))
+        return YK_OK;
+    return ykrt_type_sig_visit_value_nominals(&ts, &ts.nodes[0], check_value_nominal, &ctx);
+}
+
+YkStatus ykrt_host_types_check_value_node(YkSpace* space, const YkContractScope* scope, const char* kind, const char* name, const YkTypeSig* sig, const YkSigNode* node) {
+    const YkContractScope empty = {NULL, 0u, NULL};
+    YkValueNominalCheck ctx = {space, scope ? scope : &empty, kind, name, 0u};
+    return ykrt_type_sig_visit_value_nominals(sig, node, check_value_nominal, &ctx);
 }
 
 YkStatus ykrt_host_types_check_value_sig(YkSpace* space, const YkContractScope* scope, const char* context_kind, const char* context_name, const char* sig, size_t sig_len) {

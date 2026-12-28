@@ -457,106 +457,36 @@ bool TypeChecker::isPublicHostContractNominalType(TypeId tid) const {
     return true;
 }
 
-// 运行时可由宿主一侧证明的类型实参：内置标量、非泛型 struct / enum 及其可空形式；引用类型实参在共享实例中被擦除
-bool TypeChecker::isRuntimeProvableTypeArg(TypeId tid) const {
-    if (!m_types.isValid(tid)) {
-        return false;
-    }
-    const TypeInfo& ti = m_types.get(tid);
-    if (ti.kind >= TypeKind::Boolean && ti.kind <= TypeKind::Char) {
-        return true;
-    }
-    if (ti.kind == TypeKind::Nullable) {
-        return ti.isNullableValue && isRuntimeProvableTypeArg(ti.elemType);
-    }
-    return (ti.kind == TypeKind::Struct || ti.kind == TypeKind::Enum) && ti.genericBaseName.empty();
-}
-
-// D10 流向判定（LANG §9）：可空包装、按值字段与返回值保持流向，函数参数反转流向；宿主流向脚本的泛型实例不得含擦除的类型实参
-bool TypeChecker::nativeFlowViolation(TypeId tid, bool hostToScript, int depth, std::unordered_set<uint64_t>& visited, std::string& outReason) const {
-    if (!m_types.isValid(tid)) {
-        return false;
-    }
-    // 值类型可通过容器或函数递归引用自身，反向流动时仍须重新检查
-    if (!visited.insert((static_cast<uint64_t>(tid) << 1) | static_cast<uint64_t>(hostToScript)).second) {
-        return false;
-    }
-    if (depth > 32) {
-        outReason = "type signature is nested too deeply";
-        return true;
-    }
-    const TypeInfo& ti = m_types.get(tid);
-    if (ti.kind == TypeKind::Nullable || ti.kind == TypeKind::InlineArray) {
-        return nativeFlowViolation(ti.elemType, hostToScript, depth + 1, visited, outReason);
-    }
-    if (ti.kind == TypeKind::Function) {
-        for (TypeId p : ti.funcParamTypes) {
-            if (nativeFlowViolation(p, !hostToScript, depth + 1, visited, outReason)) {
-                return true;
-            }
-        }
-        return nativeFlowViolation(ti.funcReturnType, hostToScript, depth + 1, visited, outReason);
-    }
-    if (!ti.genericBaseName.empty()) {
-        if (!hostToScript) {
-            return false;
-        }
-        for (TypeId a : ti.genericDisplayArgs) {
-            if (!isRuntimeProvableTypeArg(a)) {
-                outReason = "'" + m_types.nameOf(tid) + "' would flow from host to script, but its type argument '" + m_types.nameOf(a) + "' is erased at run time; such values can only flow from script to host";
-                return true;
-            }
-            if (nativeFlowViolation(a, true, depth + 1, visited, outReason)) {
-                return true;
-            }
-        }
-        return false;
-    }
-    // 枚举和结构体都按值传递，准入与本次传入的变体无关
-    if (ti.kind == TypeKind::Struct || ti.kind == TypeKind::Enum) {
-        for (const auto& f : ti.fields) {
-            if (nativeFlowViolation(f.type, hostToScript, depth + 1, visited, outReason)) {
-                return true;
-            }
-        }
-    }
-    return false;
-}
-
-void TypeChecker::checkNativeFlowAdmission(TypeId tid, bool hostToScript, const SourceLoc& loc, const std::string& file) {
-    if (m_types.containsSuspendValue(tid)) {
+// 编译时检查声明可见性、嵌套深度和挂起能力，宿主绑定时再按字段及回调流向检查实际契约
+void TypeChecker::checkNativeSignature(TypeId tid, const SourceLoc& loc, const std::string& file, int depth) {
+    if (!m_types.isValid(tid))
+        return;
+    if (depth == 0 && m_types.containsSuspendValue(tid)) {
         diagError(file, loc, "@Native declaration: suspend function types cannot cross the native boundary");
         return;
     }
-    std::string reason;
-    std::unordered_set<uint64_t> visited;
-    if (nativeFlowViolation(tid, hostToScript, 0, visited, reason)) {
-        diagError(file, loc, "@Native declaration: " + reason);
-    }
-}
-
-void TypeChecker::checkNativeTypeVisibility(TypeId tid, const SourceLoc& loc, const std::string& file) {
-    if (!m_types.isValid(tid)) {
+    if (depth > 32) {
+        diagError(file, loc, "@Native declaration: type signature is nested too deeply");
         return;
     }
     const TypeInfo& ti = m_types.get(tid);
     if (ti.kind == TypeKind::Nullable || ti.kind == TypeKind::InlineArray || ti.kind == TypeKind::Range || ti.kind == TypeKind::RawArray) {
-        checkNativeTypeVisibility(ti.elemType, loc, file);
+        checkNativeSignature(ti.elemType, loc, file, depth + 1);
         return;
     }
     if (ti.kind == TypeKind::Function) {
         for (TypeId pt : ti.funcParamTypes) {
-            checkNativeTypeVisibility(pt, loc, file);
+            checkNativeSignature(pt, loc, file, depth + 1);
         }
-        checkNativeTypeVisibility(ti.funcReturnType, loc, file);
+        checkNativeSignature(ti.funcReturnType, loc, file, depth + 1);
         return;
     }
     if (ti.kind == TypeKind::Class && ti.isBuiltinArray) {
-        checkNativeTypeVisibility(m_types.builtinArrayElemType(tid), loc, file);
+        checkNativeSignature(m_types.builtinArrayElemType(tid), loc, file, depth + 1);
         return;
     }
     for (TypeId ga : ti.genericDisplayArgs) {
-        checkNativeTypeVisibility(ga, loc, file);
+        checkNativeSignature(ga, loc, file, depth + 1);
     }
 
     TypeId canon = m_types.canonicalOf(tid);
@@ -864,92 +794,33 @@ void TypeChecker::checkGenericTemplatesForPrivateDepLeaks() {
     }
 }
 
-// 整份调用契约共用一种编码。即使某个形参自身是普通函数，也不能把它的可空性并入返回值
-TypeChecker::SignatureUse TypeChecker::linkSignatureUse(const FuncSig& sig) const {
-    return containsSuspendCall(m_types, sig, TypeTable::TypeTraversal::Signature) ? SignatureUse::SuspendLink : SignatureUse::Link;
-}
-
+// 普通函数和挂起函数都用完整逻辑类型，物理参数与布局另行核验
 std::string TypeChecker::canonicalTypeSigString(TypeId tid) const {
-    const bool experimental = m_types.containsSuspendValue(tid, TypeTable::TypeTraversal::Signature);
-    return typeSignature(tid, experimental ? SignatureUse::SuspendLink : SignatureUse::Link);
+    return m_types.contextSigOf(tid);
 }
 
-std::string TypeChecker::typeSignature(TypeId tid, SignatureUse use, TypeId root) const {
-    // 挂起契约与热替换共用完整的逻辑类型键，不能经 canonicalOf 把容器内的函数实参擦除为 AnyRef
-    if (use == SignatureUse::SuspendLink)
-        return logicalTypeContractKey(tid, false);
-    if (root == INVALID_TYPE_ID)
-        root = tid;
-    const bool logical = use == SignatureUse::Contract || use == SignatureUse::Identity;
-    auto child = [&](TypeId t) { return typeSignature(t, use, root); };
-    if (!m_types.isValid(tid)) {
+// 声明与归档需保留开放参数的来源，闭合子树沿用运行期类型编码
+std::string TypeChecker::logicalSignature(TypeId tid) const {
+    if (!m_types.isValid(tid))
         return "<invalid>";
-    }
-    TypeId canon = logical ? tid : m_types.canonicalOf(tid);
-    const TypeInfo& ti = m_types.get(canon);
-    if (logical) {
-        if (auto p = m_parameterKeys.find(tid); p != m_parameterKeys.end())
-            return p->second;
-        if (ti.isLocal || ti.isAnonymous)
-            return "local:" + ti.name;
-        std::string module;
-        auto canonical = m_types.canonicalOf(tid);
-        if (auto i = m_structs.find(canonical); i != m_structs.end())
-            module = i->second.ownerModule;
-        else if (auto j = m_interfaces.find(canonical); j != m_interfaces.end())
-            module = j->second.ownerModule;
-        auto qualified = module.empty() ? "" : module + "::";
-        if (!ti.genericBaseName.empty()) {
-            std::string key = qualified + ti.mangleName.substr(0, ti.mangleName.find('$')) + "<";
-            for (auto arg : ti.genericDisplayArgs)
-                key += child(arg) + ",";
-            return key + ">";
-        }
-        if (!module.empty())
-            return qualified + ti.mangleName.substr(0, ti.mangleName.find("$f"));
-    }
-    switch (ti.kind) {
-    case TypeKind::Nullable: {
-        std::string inner = child(ti.elemType);
-        const TypeInfo& eti = m_types.get(ti.elemType);
-        if (eti.kind == TypeKind::Function && (use == SignatureUse::Identity || (use == SignatureUse::Contract && m_types.containsSuspendValue(root, TypeTable::TypeTraversal::Signature)))) {
-            return "(" + inner + ")?";
-        }
-        return inner + "?";
-    }
-    case TypeKind::InlineArray:
-        return "InlineArray<" + child(ti.elemType) + "," + std::to_string(ti.arrayLen) + ">";
-    case TypeKind::Range:
-        return "Range<" + child(ti.elemType) + ">";
-    case TypeKind::RawArray:
-        return "RawArray<" + child(ti.elemType) + ">";
-    case TypeKind::Function: {
-        std::string s = std::string(ti.isSuspend ? "suspend " : "") + (logical && ti.isReceiverFunc ? "receiver(" : "(");
-        for (size_t i = 0; i < ti.funcParamTypes.size(); ++i) {
-            if (i > 0) {
-                s += ",";
-            }
-            s += child(ti.funcParamTypes[i]);
-        }
-        s += ")->" + child(ti.funcReturnType);
-        return s;
-    }
-    default:
-        return ti.mangleName.empty() ? ti.name : ti.mangleName;
-    }
+    if (auto p = m_parameterKeys.find(tid); p != m_parameterKeys.end())
+        return p->second;
+    const auto& ti = m_types.get(tid);
+    if (ti.isLocal || ti.isAnonymous)
+        return "local:" + ti.name;
+    return m_types.contextSigOf(tid, [&](TypeId t) { return logicalSignature(t); });
 }
 
 std::string TypeChecker::computeFuncExportSymbolKey(const FuncSig& sig) const {
     if (!sig.exportSymbolKey.empty()) {
         return sig.exportSymbolKey;
     }
-    const auto use = linkSignatureUse(sig);
     std::string ns = sig.ownerNamespace.empty() ? (sig.ownerModule.empty() ? m_moduleName : sig.ownerModule) : sig.ownerNamespace;
     std::string key;
     if (m_types.isValid(sig.ownerStructType)) {
-        key = typeSignature(sig.ownerStructType, use) + "::" + sig.name;
+        key = canonicalTypeSigString(sig.ownerStructType) + "::" + sig.name;
     } else if (sig.isExtension && m_types.isValid(sig.receiverType)) {
-        key = ns + "::ext." + typeSignature(sig.receiverType, use) + "." + sig.name;
+        key = ns + "::ext." + canonicalTypeSigString(sig.receiverType) + "." + sig.name;
     } else {
         key = ns + "::" + sig.name;
     }
@@ -964,23 +835,22 @@ std::string TypeChecker::computeFuncExportSymbolKey(const FuncSig& sig) const {
         if (i == 0 && sig.isMutating) {
             key += "mut&";
         }
-        key += typeSignature(sig.paramTypes[i], use);
+        key += canonicalTypeSigString(sig.paramTypes[i]);
     }
-    key += ")->" + typeSignature(sig.returnType, use);
+    key += ")->" + canonicalTypeSigString(sig.returnType);
     return key;
 }
 
 uint64_t TypeChecker::computeFuncSigHash(const FuncSig& sig) const {
-    const auto use = linkSignatureUse(sig);
     std::string desc = computeFuncExportSymbolKey(sig);
     desc += "|mut=" + std::to_string(sig.isMutating ? 1 : 0);
     if (sig.isSuspend)
         desc += "|susp=1";
     desc += "|nat=" + std::to_string(sig.isNative ? 1 : 0);
     desc += "|ext=" + std::to_string(sig.isExternal ? 1 : 0);
-    desc += "|ret=" + typeSignature(sig.returnType, use);
+    desc += "|ret=" + canonicalTypeSigString(sig.returnType);
     for (size_t i = 0; i < sig.paramTypes.size(); ++i) {
-        desc += "|p=" + typeSignature(sig.paramTypes[i], use);
+        desc += "|p=" + canonicalTypeSigString(sig.paramTypes[i]);
         if (sig.isExternal && i < sig.externalParamModes.size()) {
             desc += ":em=" + std::to_string(static_cast<unsigned>(sig.externalParamModes[i]));
         }
@@ -2189,18 +2059,17 @@ SymTypeId TypeChecker::resolveCallReturnSymType(const SymCallSite& site, HirExpr
     const auto argSyms = collectArgSyms(site, call.callArgs);
     auto isOpen = [&](SymTypeId sym) { return m_symTypes.dependsOnTypeParam(sym) || m_symTypes.containsUnproven(sym); };
     const bool anyOpen = (m_symTypes.isValid(site.recvSym) && isOpen(site.recvSym)) || std::any_of(argSyms.begin(), argSyms.end(), [&](const auto& a) { return isOpen(a.second); });
+    // 相等性依赖必须覆盖未共享的实例，同一个形参也可能从已特化的方法转发给共享体
+    std::vector<SymTypeId> typeArgs;
+    if (site.typeParams && !site.typeParams->empty()) {
+        typeArgs = inferSymTypeArgs(site, argSyms, false);
+        call.bodySubst = std::make_shared<SymTypeSubst>(symDeclOf(site.decl), typeArgs);
+    }
     if (hasMultipleCands && anyOpen) {
         recordInlineOrigin(call, INVALID_SYM_TYPE_ID, {});
         return m_symTypes.instDependent();
     }
-    std::vector<SymTypeId> typeArgs;
-    if (hasErasedSymParamInScope() || m_symTypes.dependsOnTypeParam(rawReturnSym) || (call.symbolId < m_funcSigs.size() && m_funcSigs[call.symbolId].isInline)) {
-        typeArgs = inferSymTypeArgs(site, argSyms, false);
-        if (hasErasedSymParamInScope()) {
-            call.bodySubst = std::make_shared<SymTypeSubst>(symDeclOf(site.decl), typeArgs);
-        }
-        recordInlineOrigin(call, site.recvSym, typeArgs);
-    }
+    recordInlineOrigin(call, site.recvSym, typeArgs);
     if (m_symTypes.containsInstDependent(rawReturnSym)) {
         return m_symTypes.instDependent();
     }
@@ -5463,6 +5332,41 @@ void TypeChecker::finalizeModuleContractsAndImports(HirModule& mod) {
         mod.hostTypeContracts.push_back(std::move(hc));
     }
 
+    // 声明键与接口投影沿用同一元数写法。宿主可见性要求沿命名路径向上逐层成立
+    auto publicParents = [&](const GenericTypeTemplate& gt) {
+        auto paths = m_typePaths.find(gt.sourceFile);
+        for (size_t end = gt.name.find('.'); end != std::string::npos; end = gt.name.find('.', end + 1)) {
+            if (paths == m_typePaths.end())
+                return false;
+            auto outer = paths->second.find(gt.name.substr(0, end));
+            if (outer == paths->second.end() || outer->second->visibility != AstVisibility::Public)
+                return false;
+        }
+        return true;
+    };
+    const size_t firstGeneric = mod.hostTypeContracts.size();
+    for (const auto& [name, declarations] : m_genericTypes) {
+        if (m_moduleName == "std" && name == "Array")
+            continue; // 内建 Array 使用专用结构节点
+        for (const auto& gt : declarations) {
+            if (gt.isDep || gt.astDecl == nullptr || gt.astDecl->visibility != AstVisibility::Public || (!gt.ownerModule.empty() && gt.ownerModule != m_moduleName) || !publicParents(gt))
+                continue;
+            const auto kind = gt.astDecl->kind;
+            if (kind != AstTypeDeclKind::Class && kind != AstTypeDeclKind::Interface)
+                continue;
+            HostTypeContract hc;
+            hc.qualifiedName = (gt.ownerNamespace.empty() ? m_moduleName : gt.ownerNamespace) + "." + gt.name + "/" + std::to_string(gt.astDecl->typeParams.size());
+            if (!seenHostTypes.insert(hc.qualifiedName).second)
+                continue;
+            hc.kind = kind == AstTypeDeclKind::Class ? HostContractTypeKind::Class : HostContractTypeKind::Interface;
+            hc.size = sizeof(void*);
+            hc.align = alignof(void*);
+            hc.flags = HOST_TYPE_FLAG_HAS_GC_REFS;
+            mod.hostTypeContracts.push_back(std::move(hc));
+        }
+    }
+    std::sort(mod.hostTypeContracts.begin() + firstGeneric, mod.hostTypeContracts.end(), [](const HostTypeContract& a, const HostTypeContract& b) { return a.qualifiedName < b.qualifiedName; });
+
     // 8. 收集本模块所有 @Native 函数的强类型签名契约（与后端 native 索引表顺序一致）
     std::unordered_set<std::string> seenNativeNames;
     for (size_t fi = 0; fi < mod.functions.size(); ++fi) {
@@ -5542,7 +5446,8 @@ void TypeChecker::finalizeModuleContractsAndImports(HirModule& mod) {
     }
 }
 
-std::unique_ptr<HirExpr> TypeChecker::buildArrayAllocHir(TypeId arrTid, std::unique_ptr<HirExpr> sizeHir, const SourceLoc& loc) {
+std::unique_ptr<HirExpr> TypeChecker::buildArrayAllocHir(TypeId arrTid, std::unique_ptr<HirExpr> sizeHir, const SourceLoc& loc, SymTypeId elemSym) {
+    const auto arraySym = m_symTypes.isValid(elemSym) ? m_symTypes.internBuiltinArray(elemSym) : INVALID_SYM_TYPE_ID;
     TypeId canonArr = m_types.canonicalOf(arrTid);
     auto sit = m_structs.find(canonArr);
     if (sit != m_structs.end() && sit->second.isDep && sit->second.ownerModule == "std" && m_moduleName != "std") {
@@ -5562,6 +5467,8 @@ std::unique_ptr<HirExpr> TypeChecker::buildArrayAllocHir(TypeId arrTid, std::uni
             call->kind = HirExpr::Kind::Call;
             call->loc = loc;
             call->symbolId = allocFnId;
+            call->castTargetSym = arraySym;
+            call->genericCall = std::make_shared<HirGenericCall>(HirGenericCall{{}, m_funcSigs[allocFnId].paramTypes, {}, arrTid});
             call->type = m_funcSigs[allocFnId].returnType;
             call->callArgs.push_back(HirCallArgInit{0u, std::move(sizeHir)});
             return wrapUncheckedRefCastIfNeeded(std::move(call), arrTid);
@@ -5571,6 +5478,7 @@ std::unique_ptr<HirExpr> TypeChecker::buildArrayAllocHir(TypeId arrTid, std::uni
     alloc->kind = HirExpr::Kind::RawArrayAlloc;
     alloc->loc = loc;
     alloc->type = arrTid;
+    alloc->castTargetSym = arraySym;
     alloc->operand = std::move(sizeHir);
     return alloc;
 }
@@ -5654,7 +5562,7 @@ std::unique_ptr<HirExpr> TypeChecker::buildCompactArrayFromElems(TypeId elemType
     auto containerSym = [&](SymTypeId es) { return (returnArrayType || !m_types.isValid(listIfaceTid)) ? m_symTypes.internBuiltinArray(es) : m_symTypes.internGeneric("std.List", {es}); };
 
     if (varargViews.empty()) {
-        auto alloc = buildArrayAllocHir(arrTid, makeIntLit(0ULL, callLoc), callLoc);
+        auto alloc = buildArrayAllocHir(arrTid, makeIntLit(0ULL, callLoc), callLoc, declaredElemSym);
         auto res = coerceExprToType(std::move(alloc), retType, callLoc, nullptr);
         if (m_symTypeActive && res != nullptr) {
             res->symType = containerSym(m_symTypes.isValid(declaredElemSym) ? declaredElemSym : independentConcreteSym(elemType));
@@ -5884,7 +5792,7 @@ std::unique_ptr<HirExpr> TypeChecker::buildCompactArrayFromElems(TypeId elemType
     if (!hasDynamicIterable && !hasSizedSpread) {
         // 静态定长快路径：仅 1 次紧凑 Array<T> 分配，零扩容、零迭代器开销
         uint32_t arrLocal = allocLocalId();
-        blk->stmts.push_back(makeVarDecl(arrLocal, "__vararg_arr", arrTid, true, buildArrayAllocHir(arrTid, makeIntLit(staticTotal, callLoc), callLoc), callLoc));
+        blk->stmts.push_back(makeVarDecl(arrLocal, "__vararg_arr", arrTid, true, buildArrayAllocHir(arrTid, makeIntLit(staticTotal, callLoc), callLoc, resultElemSym()), callLoc));
         uint64_t constOff = 0ULL;
         for (auto& it : items) {
             if (it.kind == PackedItem::Kind::Single) {
@@ -5974,7 +5882,7 @@ std::unique_ptr<HirExpr> TypeChecker::buildCompactArrayFromElems(TypeId elemType
             }
         }
         uint32_t arrLocal = allocLocalId();
-        blk->stmts.push_back(makeVarDecl(arrLocal, "__vararg_arr", arrTid, true, buildArrayAllocHir(arrTid, makeLocalRef(totalLocal, m_types.intType(), callLoc), callLoc), callLoc));
+        blk->stmts.push_back(makeVarDecl(arrLocal, "__vararg_arr", arrTid, true, buildArrayAllocHir(arrTid, makeLocalRef(totalLocal, m_types.intType(), callLoc), callLoc, resultElemSym()), callLoc));
         uint32_t posLocal = allocLocalId();
         blk->stmts.push_back(makeVarDecl(posLocal, "__vararg_pos", m_types.intType(), false, makeIntLit(0ULL, callLoc), callLoc));
 
@@ -6239,7 +6147,7 @@ std::unique_ptr<HirExpr> TypeChecker::buildCompactArrayFromElems(TypeId elemType
     blk->stmts.push_back(makeVarDecl(finalLenLocal, "__va_len", m_types.intType(), true, std::move(sizeCall), callLoc));
 
     uint32_t outArrLocal = allocLocalId();
-    blk->stmts.push_back(makeVarDecl(outArrLocal, "__vararg_arr", arrTid, true, buildArrayAllocHir(arrTid, makeLocalRef(finalLenLocal, m_types.intType(), callLoc), callLoc), callLoc));
+    blk->stmts.push_back(makeVarDecl(outArrLocal, "__vararg_arr", arrTid, true, buildArrayAllocHir(arrTid, makeLocalRef(finalLenLocal, m_types.intType(), callLoc), callLoc, resultElemSym()), callLoc));
 
     uint32_t cIdxLocal = allocLocalId();
     blk->stmts.push_back(makeVarDecl(cIdxLocal, "__va_ci", m_types.intType(), false, makeIntLit(0ULL, callLoc), callLoc));
@@ -6346,7 +6254,7 @@ bool splitTopLevelLogicalArgs(std::string_view inner, std::vector<std::string>& 
 
 } // namespace
 
-TypeId TypeChecker::resolveLogicalTypeSignature(const std::string& sig, const std::string& preferFile, SignatureUse use) {
+TypeId TypeChecker::resolveLogicalTypeSignature(const std::string& sig, const std::string& preferFile) {
     if (sig.empty() || sig == "<invalid>" || sig.starts_with("local:") || sig.starts_with("#")) {
         return INVALID_TYPE_ID;
     }
@@ -6354,27 +6262,27 @@ TypeId TypeChecker::resolveLogicalTypeSignature(const std::string& sig, const st
         if (!m_types.isValid(tid)) {
             return INVALID_TYPE_ID;
         }
-        return (typeSignature(tid, use) == sig) ? tid : INVALID_TYPE_ID;
+        return (logicalSignature(tid) == sig) ? tid : INVALID_TYPE_ID;
     };
 
-    auto child = [&](const std::string& part) { return resolveLogicalTypeSignature(part, preferFile, use); };
+    auto child = [&](const std::string& part) { return resolveLogicalTypeSignature(part, preferFile); };
     auto nullable = [&](TypeId base) {
         if (!m_types.isValid(base))
             return INVALID_TYPE_ID;
         return verifyRoundTrip(m_types.internNullable(base));
     };
 
-    // v1 保持原有解码。重验先确定最外层的括号边界，再判断问号属于函数还是返回值
-    const bool function = sig.starts_with("(") || sig.starts_with("receiver(") || sig.starts_with("suspend (") || sig.starts_with("suspend receiver(");
-    if (sig.back() == '?' && (!function || use == SignatureUse::Contract))
+    // 先确定最外层的括号边界，再判断问号属于函数还是返回值
+    const bool isSuspend = sig.starts_with("SuspendFn(") || sig.starts_with("SuspendReceiverFn(");
+    const bool isRecv = sig.starts_with("ReceiverFn(") || sig.starts_with("SuspendReceiverFn(");
+    const bool function = isSuspend || isRecv || sig.starts_with("Fn(");
+    if (sig.back() == '?' && !function) {
+        if (sig.starts_with("(") && sig.ends_with(")?"))
+            return nullable(child(sig.substr(1u, sig.size() - 3u)));
         return nullable(child(sig.substr(0, sig.size() - 1)));
+    }
     if (function) {
-        bool isSuspend = sig.starts_with("suspend ");
-        if (isSuspend && use == SignatureUse::Contract)
-            return INVALID_TYPE_ID;
-        size_t suspOff = isSuspend ? 8u : 0u;
-        bool isRecv = sig.compare(suspOff, 9u, "receiver(") == 0;
-        size_t openPos = suspOff + (isRecv ? 8u : 0u);
+        size_t openPos = sig.find('(');
         int parenDepth = 0;
         int angleDepth = 0;
         size_t closePos = std::string::npos;
@@ -6394,8 +6302,6 @@ TypeId TypeChecker::resolveLogicalTypeSignature(const std::string& sig, const st
                 --angleDepth;
             }
         }
-        if (openPos == 0 && closePos != std::string::npos && closePos + 2u == sig.size() && sig.back() == '?')
-            return nullable(child(sig.substr(1u, closePos - 1u)));
         if (closePos == std::string::npos || closePos + 3u > sig.size() || sig.compare(closePos + 1u, 2u, "->") != 0) {
             return INVALID_TYPE_ID;
         }
@@ -6535,7 +6441,7 @@ TypeId TypeChecker::resolveLogicalTypeSignature(const std::string& sig, const st
             if (!ti.genericBaseName.empty() || ti.isLocal || ti.isAnonymous || ownerMod != modName) {
                 return;
             }
-            std::string stripped = ti.mangleName.substr(0, ti.mangleName.find("$f"));
+            std::string stripped = ti.mangleName;
             if (stripped == rest) {
                 if (!m_types.isValid(matchedTid) || matchedTid != canon) {
                     matchedTid = canon;
@@ -6639,7 +6545,7 @@ void TypeChecker::runSharedGenericVerifyProbes(HirModule& mod) {
         rawArgs.reserve(probe.logicalTypeArgs.size());
         bool argsOk = true;
         for (const auto& argSig : probe.logicalTypeArgs) {
-            TypeId tid = resolveLogicalTypeSignature(argSig, {}, SignatureUse::Identity);
+            TypeId tid = resolveLogicalTypeSignature(argSig);
             if (!m_types.isValid(tid)) {
                 diagError(m_sourceFile, probeLoc, "cannot resolve logical type argument '" + argSig + "' for shared generic '" + probe.templateKey + "'");
                 argsOk = false;

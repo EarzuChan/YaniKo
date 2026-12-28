@@ -196,6 +196,7 @@ static int failed_instance_owns_desc(void* ctx, const YkTypeDesc* td) {
 }
 
 void ykrt_aot_instance_fail(YkSpace* space, YkAotModuleInstance* inst) {
+    ykrt_host_bindings_fail_load(space, inst->module_name);
     for (uint32_t i = 0u; i < space->aot_active_count; ++i) {
         if (space->aot_active[i] == inst) {
             memmove(&space->aot_active[i], &space->aot_active[i + 1u], sizeof(YkAotModuleInstance*) * (size_t)(space->aot_active_count - i - 1u));

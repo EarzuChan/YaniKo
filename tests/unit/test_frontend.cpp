@@ -1204,18 +1204,17 @@ class Bad : Comp<Int>, Comp<String> {
 )",
                    "multiple times with different type arguments");
 
-    // 7. B3-5：带引用实参的擦除泛型目标在无法从静态类型推出时，is / as 必须报错
-    expectFailWith(R"(
+    // 从 AnyRef 判定完整泛型目标无需先有静态实参
+    {
+        yk::DiagnosticEngine diag("identity.yk");
+        compileToHir(R"(
 class BoxRef<T>(val v: T)
-fun test(a: AnyRef): Boolean = a is BoxRef<String>
+fun matches(a: AnyRef): Boolean = a is BoxRef<String>
+fun convert(a: AnyRef): BoxRef<String> = a as BoxRef<String>
 )",
-                   "erased generic type");
-
-    expectFailWith(R"(
-class BoxRef<T>(val v: T)
-fun test(a: AnyRef): BoxRef<String> = a as BoxRef<String>
-)",
-                   "erased generic type");
+                     diag);
+        YK_ASSERT_FALSE(diag.hasErrors());
+    }
 
     // 8. Result<T, E> 后缀 ? 错误类型 E 不一致时必须报错
     expectFailWith(R"(
@@ -1685,7 +1684,7 @@ fun main() {
     val chk2 = (iList is Array<Int>)
 }
 )");
-    expectFailWith("fun main() { val a: AnyRef = arrayOf(\"x\"); val bad = a is Array<String> }", "erased generic");
+    expectOk("fun main() { val a: AnyRef = arrayOf(\"x\"); val matched = a is Array<String> }");
     expectFailWith("fun main() { val r = ::Array }", "function reference");
     expectFailWith("fun main() { val r = ::arrayOf }", "function reference");
     expectFailWith("fun main() { val r = ::emptyArray }", "function reference");

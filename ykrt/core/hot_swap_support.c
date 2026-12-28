@@ -36,7 +36,7 @@ int ykrt_space_has_live_instances_of_desc(const YkSpace* space, const YkTypeDesc
     if (space == NULL || td == NULL) {
         return 0;
     }
-    for (const YkObjHeader* cur = space->gc_objects; cur != NULL; cur = cur->gc_next) {
+    for (const YkObjHeader* cur = space->gc_objects; cur != NULL; cur = ykrt_gc_next(cur)) {
         const YkTypeDesc* cur_td = ykrt_obj_type_desc(cur);
         if (cur_td != NULL && type_desc_tree_mentions(cur_td, td, 0u)) {
             return 1;
@@ -54,7 +54,7 @@ int ykrt_space_has_live_implementor_of_iface(const YkSpace* space, uint64_t ifac
     if (space == NULL || iface_id == 0ULL) {
         return 0;
     }
-    for (const YkObjHeader* cur = space->gc_objects; cur != NULL; cur = cur->gc_next) {
+    for (const YkObjHeader* cur = space->gc_objects; cur != NULL; cur = ykrt_gc_next(cur)) {
         const YkTypeDesc* cur_td = ykrt_obj_type_desc(cur);
         for (uint32_t i = 0u; cur_td != NULL && cur_td->interface_ids != NULL && i < cur_td->interface_count; ++i) {
             if (cur_td->interface_ids[i] == iface_id) {
@@ -74,148 +74,142 @@ static const YkTypeDesc* lookup_migrated_desc(const YkDescMigrationPair* td_pair
     return NULL;
 }
 
-static void set_obj_desc(YkObjHeader* obj, const YkTypeDesc* td) {
-    ykrt_obj_set_desc(obj, td);
+/* 日志先保留所有候选入口，全部就绪后逐项交换为旧入口。撤销时再交换一次，不分配内存 */
+static void exchange_entry(YkHeapUndoEntry* e) {
+    if (e->obj) {
+        if (e->old_binding) {
+            YkConcreteBinding* current = ykrt_obj_binding(e->obj);
+            ykrt_obj_set_binding(e->obj, e->old_binding);
+            e->old_binding = current;
+            e->old_desc = current->layout;
+        } else if (e->old_desc) {
+            const YkTypeDesc* current = ykrt_obj_type_desc(e->obj);
+            ykrt_obj_set_desc(e->obj, e->old_desc);
+            e->old_desc = current;
+        }
+        if (e->old_vm_ctx) {
+            YkClosure* clo = (YkClosure*)e->obj;
+            void* vm_ctx = clo->vm_ctx;
+            const char* type_sig = clo->type_sig;
+            clo->vm_ctx = e->old_vm_ctx;
+            clo->type_sig = e->old_type_sig;
+            e->old_vm_ctx = vm_ctx;
+            e->old_type_sig = type_sig;
+        }
+    } else {
+        const YkTypeDesc** field = e->value_root ? &e->value_root->gc_desc : &e->owned_desc->elem_desc;
+        const YkTypeDesc* current = *field;
+        *field = e->old_desc;
+        e->old_desc = current;
+    }
 }
 
-/* 第一遍只统计，第二遍才改写。原型为每种布局预留新绑定，失败时撤销已改写的前缀 */
-static size_t migrate_pass(YkSpace* space, const YkDescMigrationPair* td_pairs, size_t td_pair_count, YkClosureMigrateFn clo_fn, void* clo_ctx, YkHeapUndoEntry* log) {
-    size_t n = 0u;
-    for (YkObjHeader* cur = space->gc_objects; cur != NULL; cur = cur->gc_next) {
+static YkStatus prepare_pass(YkSpace* space, const YkDescMigrationPair* td_pairs, size_t td_pair_count, YkClosureMigrateFn clo_fn, void* clo_ctx, YkHeapMigrationUndo* undo) {
+    YkHeapUndoEntry* log = undo->entries;
+    undo->count = 0;
+    for (YkObjHeader* cur = space->gc_objects; cur != NULL; cur = ykrt_gc_next(cur)) {
         const YkTypeDesc* cur_td = ykrt_obj_type_desc(cur);
-        if (cur_td == NULL) {
+        if (!cur_td)
             continue;
-        }
         const YkTypeDesc* new_td = lookup_migrated_desc(td_pairs, td_pair_count, cur_td);
         void* new_vm_ctx = NULL;
         const char* new_type_sig = NULL;
-        if (clo_fn != NULL && cur_td->kind == YK_TYPE_CLOSURE) {
+        if (clo_fn && cur_td->kind == YK_TYPE_CLOSURE) {
             YkClosure* clo = (YkClosure*)cur;
-            if (clo->origin == YK_CLOSURE_ORIGIN_VM && clo->vm_ctx != NULL) {
+            if (clo->origin == YK_CLOSURE_ORIGIN_VM && clo->vm_ctx)
                 new_vm_ctx = clo_fn(clo_ctx, clo->vm_ctx, &new_type_sig);
-            }
+            if (new_vm_ctx && !new_type_sig)
+                new_type_sig = clo->type_sig;
         }
-        if (new_td == NULL && new_vm_ctx == NULL) {
+        if (!new_td && !new_vm_ctx)
             continue;
-        }
-        if (log != NULL) {
-            YkHeapUndoEntry* e = &log[n];
+        if (log) {
+            YkHeapUndoEntry* e = &log[undo->count];
             e->obj = cur;
-            e->value_root = NULL;
-            e->owned_desc = NULL;
-            e->old_desc = cur_td;
-            e->old_vm_ctx = NULL;
-            e->old_type_sig = NULL;
-            if (new_td != NULL) {
-#ifdef YK_M6EX2
-                e->old_binding = ykrt_obj_binding(cur);
-                if (e->old_binding) {
-                    YkConcreteBinding* candidate = ykrt_acquire_binding(e->old_binding->type, new_td);
-                    if (!candidate)
-                        return n;
-                    /* 老绑定的引用交给日志，回滚不能把候选期间新生对象切到老描述符 */
-                    ykrt_obj_set_binding(cur, candidate);
-                } else
-#endif
-                    set_obj_desc(cur, new_td);
-            }
-            if (new_vm_ctx != NULL) {
-                YkClosure* clo = (YkClosure*)cur;
-                e->old_vm_ctx = clo->vm_ctx;
-                e->old_type_sig = clo->type_sig;
-                clo->vm_ctx = new_vm_ctx;
-                if (new_type_sig != NULL) {
-                    clo->type_sig = new_type_sig;
+            e->old_desc = new_td;
+            e->old_vm_ctx = new_vm_ctx;
+            e->old_type_sig = new_type_sig;
+            YkConcreteBinding* current = ykrt_obj_binding(cur);
+            if (new_td) {
+                /* 普通类的固定接口投影也可能只更改逻辑实参，物理布局不变 */
+                const char* before = cur_td->projection_sig ? cur_td->projection_sig : "";
+                const char* after = new_td->projection_sig ? new_td->projection_sig : "";
+                if (strcmp(before, after) != 0 ||
+                    (*before && (cur_td->interface_count != new_td->interface_count || (cur_td->interface_count && memcmp(cur_td->interface_ids, new_td->interface_ids, sizeof(*cur_td->interface_ids) * cur_td->interface_count) != 0)))) {
+                    ykrt_space_set_error(space, "incompatible concrete interface projection");
+                    return YK_ERR_BAD_MODULE;
                 }
             }
+            if (new_td && current) {
+                YkStatus status = ykrt_acquire_binding(space, current->type, new_td, &e->old_binding);
+                if (status != YK_OK)
+                    return status;
+            }
         }
-        ++n;
+        ++undo->count;
     }
-    for (YkValueRoot* vr = space->value_roots; vr != NULL; vr = vr->next) {
-        const YkTypeDesc* new_gc = (vr->gc_desc != NULL) ? lookup_migrated_desc(td_pairs, td_pair_count, vr->gc_desc) : NULL;
-        if (new_gc != NULL) {
-            if (log != NULL) {
-                log[n] = (YkHeapUndoEntry){NULL, vr, NULL, vr->gc_desc, NULL, NULL};
-                vr->gc_desc = new_gc;
+    for (YkValueRoot* vr = space->value_roots; vr; vr = vr->next) {
+        const YkTypeDesc* new_gc = lookup_migrated_desc(td_pairs, td_pair_count, vr->gc_desc);
+        if (new_gc) {
+            if (log) {
+                log[undo->count].value_root = vr;
+                log[undo->count].old_desc = new_gc;
             }
-            ++n;
+            ++undo->count;
         }
-        for (uint32_t oi = 0u; vr->owned_descs != NULL && oi < vr->owned_desc_count; ++oi) {
-            const YkTypeDesc* new_elem = (vr->owned_descs[oi].elem_desc != NULL) ? lookup_migrated_desc(td_pairs, td_pair_count, vr->owned_descs[oi].elem_desc) : NULL;
-            if (new_elem != NULL) {
-                if (log != NULL) {
-                    log[n] = (YkHeapUndoEntry){NULL, NULL, &vr->owned_descs[oi], vr->owned_descs[oi].elem_desc, NULL, NULL};
-                    vr->owned_descs[oi].elem_desc = new_elem;
+        for (uint32_t oi = 0u; vr->owned_descs && oi < vr->owned_desc_count; ++oi) {
+            const YkTypeDesc* new_elem = lookup_migrated_desc(td_pairs, td_pair_count, vr->owned_descs[oi].elem_desc);
+            if (new_elem) {
+                if (log) {
+                    log[undo->count].owned_desc = &vr->owned_descs[oi];
+                    log[undo->count].old_desc = new_elem;
                 }
-                ++n;
+                ++undo->count;
             }
         }
     }
-    return n;
+    return YK_OK;
 }
 
 YkStatus ykrt_space_begin_candidate_migrations(YkSpace* space, const YkDescMigrationPair* td_pairs, size_t td_pair_count, YkClosureMigrateFn clo_fn, void* clo_ctx, YkHeapMigrationUndo** out_undo) {
     *out_undo = NULL;
-    YkHeapMigrationUndo* undo = (YkHeapMigrationUndo*)calloc(1u, sizeof(YkHeapMigrationUndo));
-    size_t count = migrate_pass(space, td_pairs, td_pair_count, clo_fn, clo_ctx, NULL);
-    YkHeapUndoEntry* log = (count > 0u) ? (YkHeapUndoEntry*)calloc(count, sizeof(YkHeapUndoEntry)) : NULL;
-    if (undo == NULL || (count > 0u && log == NULL)) {
+    YkHeapMigrationUndo* undo = (YkHeapMigrationUndo*)calloc(1u, sizeof(*undo));
+    if (undo) {
+        prepare_pass(space, td_pairs, td_pair_count, clo_fn, clo_ctx, undo);
+        if (undo->count)
+            undo->entries = (YkHeapUndoEntry*)calloc(undo->count, sizeof(*undo->entries));
+    }
+    if (!undo || (undo->count && !undo->entries)) {
         free(undo);
-        free(log);
         ykrt_space_set_error(space, "out of memory reserving hot-replace rollback log");
         return YK_ERR_OOM;
     }
-    undo->entries = log;
-    undo->count = migrate_pass(space, td_pairs, td_pair_count, clo_fn, clo_ctx, log);
-#ifdef YK_M6EX2
-    if (undo->count != count) {
-        ykrt_space_end_candidate_migrations(space, undo, 1);
-        ykrt_space_set_error(space, "out of memory migrating concrete type bindings");
-        return YK_ERR_OOM;
+    if (undo->count) {
+        YkStatus status = prepare_pass(space, td_pairs, td_pair_count, clo_fn, clo_ctx, undo);
+        if (status != YK_OK) {
+            ykrt_space_end_candidate_migrations(space, undo, 0);
+            return status;
+        }
+        for (size_t i = 0; i < undo->count; ++i)
+            exchange_entry(&undo->entries[i]);
     }
-#endif
     space->hot_swap_undo = undo;
     *out_undo = undo;
     return YK_OK;
 }
 
-/* 失败：存量对象、兼容闭包与复合值根回到旧描述符和旧闭包目标；候选期间新建的对象不在日志中，继续归失败候选所有 */
+/* 日志只含存量对象。候选期间新建的对象即使失败也继续归候选所有 */
 void ykrt_space_end_candidate_migrations(YkSpace* space, YkHeapMigrationUndo* undo, int rollback) {
-    if (undo == NULL) {
+    if (!undo)
         return;
+    for (size_t i = undo->count; i > 0; --i) {
+        YkHeapUndoEntry* e = &undo->entries[i - 1u];
+        if (rollback)
+            exchange_entry(e);
+        ykrt_release_binding(e->old_binding);
     }
-    if (rollback) {
-        for (size_t i = undo->count; i > 0u; --i) {
-            const YkHeapUndoEntry* e = &undo->entries[i - 1u];
-            if (e->obj != NULL) {
-#ifdef YK_M6EX2
-                if (e->old_binding) {
-                    ykrt_release_binding(ykrt_obj_binding(e->obj));
-                    ykrt_obj_set_binding(e->obj, e->old_binding);
-                    continue;
-                }
-#endif
-                set_obj_desc(e->obj, e->old_desc);
-                if (e->old_vm_ctx != NULL) {
-                    ((YkClosure*)e->obj)->vm_ctx = e->old_vm_ctx;
-                    ((YkClosure*)e->obj)->type_sig = e->old_type_sig;
-                }
-            } else if (e->value_root != NULL) {
-                e->value_root->gc_desc = e->old_desc;
-            } else if (e->owned_desc != NULL) {
-                e->owned_desc->elem_desc = e->old_desc;
-            }
-        }
-    }
-#ifdef YK_M6EX2
-    if (!rollback) {
-        for (size_t i = 0u; i < undo->count; ++i)
-            ykrt_release_binding(undo->entries[i].old_binding);
-    }
-#endif
-    if (space != NULL && space->hot_swap_undo == undo) {
+    if (space && space->hot_swap_undo == undo)
         space->hot_swap_undo = NULL;
-    }
     free(undo->entries);
     free(undo);
 }

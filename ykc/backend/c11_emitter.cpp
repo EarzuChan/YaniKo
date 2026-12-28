@@ -123,7 +123,7 @@ std::string cTypeName(const TypeTable& types, TypeId id) {
     case TypeKind::RawArray:
         return "YkRawArray*";
     case TypeKind::TypeWitness:
-        return "YkTypeWitness";
+        return "YkTypeContext";
     case TypeKind::Struct:
     case TypeKind::InlineArray:
     case TypeKind::Range:
@@ -489,9 +489,6 @@ C11EmitOutput emitC11(const LirModule& mod) {
     }
 
     std::ostringstream out;
-#ifdef YK_M6EX2
-    out << "#ifndef YK_M6EX2\n#define YK_M6EX2 1\n#endif\n";
-#endif
     out << "#ifdef _MSC_VER\n";
     out << "#pragma warning(disable : 4324 4505 4702)\n";
     out << "#endif\n";
@@ -511,7 +508,7 @@ C11EmitOutput emitC11(const LirModule& mod) {
         out << "#if " << abi << " != 0x" << std::hex << YK_CORO_ABI_VERSION << std::dec << "u\n";
         out << "#error Coroutine image ABI mismatch. Regenerate C with a matching compiler.\n#endif\n\n";
     } else {
-        out << "#include \"yaniko/detail/image_services.h\"\n\n";
+        out << "#if YK_RUNTIME_ABI_VERSION != " << YK_RUNTIME_ABI_VERSION << "u\n#error Runtime image ABI mismatch. Regenerate C with a matching compiler.\n#endif\n\n";
     }
 
     // 位模式转浮点辅助（零误差保留 -0.0 / NaN / Inf / DBL_TRUE_MIN 并避开 MSVC 常量警告）
@@ -731,11 +728,9 @@ C11EmitOutput emitC11(const LirModule& mod) {
         if (fn.isImported) {
             continue;
         }
-#ifdef YK_M6EX2
         // 对仅有类型上下文的共享工厂保留调用边界，避免优化器在每个实参处展开整段分配逻辑
         if (fn.paramTypes.size() == 1 && fn.paramTypes.front() == mod.types.typeWitnessType())
             out << "YKRT_NOINLINE ";
-#endif
         out << "static inline " << cAbiReturn(mod.types, fn) << " " << funcSymbols[fi];
         emitParamList(out, mod.types, fn);
         out << ";\n";
@@ -866,21 +861,30 @@ C11EmitOutput emitC11(const LirModule& mod) {
 
     // 模块类型描述符表：每个静态描述符记录自身序号，运行时据此为每个装载实例克隆副本
     std::vector<std::string> tdTableSyms;
-    std::vector<std::pair<size_t, uint32_t>> witnessFields;
     // 描述符尾部：模块内序号、实例号占位与声明模块（失败来源按声明归属判定）
     auto tdIndexTail = [&](const std::string& sym, TypeId declTid = INVALID_TYPE_ID) -> std::string {
         tdTableSyms.push_back(sym);
         std::string decl = "NULL";
         if (declTid != INVALID_TYPE_ID && declTid < mod.typeMigrationMetas.size()) {
-            const auto& info = mod.types.get(declTid);
-            if (info.kind == TypeKind::Class)
-                for (const auto& field : info.fields)
-                    if (field.type == mod.types.typeWitnessType())
-                        witnessFields.emplace_back(tdTableSyms.size() - 1, field.offset);
             const std::string& dm = mod.typeMigrationMetas[declTid].declModule;
             decl = "\"" + escapeCString(dm.empty() ? mod.moduleName : dm) + "\"";
         }
-        return ", " + std::to_string(tdTableSyms.size() - 1u) + "u, 0u, " + decl;
+        std::string projection = "NULL";
+        if (mod.types.isValid(declTid) && !mod.types.get(mod.types.canonicalOf(declTid)).projectionSig.empty())
+            projection = "\"" + escapeCString(mod.types.get(mod.types.canonicalOf(declTid)).projectionSig) + "\"";
+        std::string offsets = "NULL";
+        if (mod.types.isValid(declTid) && mod.types.get(declTid).kind == TypeKind::Class) {
+            std::string values;
+            size_t count = 0;
+            for (const auto& field : mod.types.get(declTid).fields)
+                if (field.type == mod.types.typeWitnessType()) {
+                    values += ", " + std::to_string(field.offset) + "u";
+                    ++count;
+                }
+            if (count)
+                offsets = "(const uint32_t[]){ " + std::to_string(count) + "u" + values + " }";
+        }
+        return ", " + std::to_string(tdTableSyms.size() - 1u) + "u, 0u, " + decl + ", " + projection + ", " + offsets + ", " + std::to_string(mod.types.isValid(declTid) ? mod.types.get(declTid).equalityParamMask : 0u) + "ULL";
     };
 
     auto tdRefExpr = [&](TypeId tid) { return valueTdRef(mod.types, tid); };
@@ -980,7 +984,7 @@ C11EmitOutput emitC11(const LirModule& mod) {
         out << "static const YkTypeDesc ykc_raw_arr_td_" << tid << " = { "
             << "0x" << std::hex << ti.typeHash << std::dec << "ULL, "
             << "\"" << escapeCString(ti.name) << "\", YK_TYPE_RAW_ARRAY, 8u, 8u, 0u, NULL, 24u, " << ti.heapAlign << "u, 0u, NULL, NULL, 0u, NULL, NULL, 0u, NULL, 0u, " << ti.elemStride << "u, 0u, " << elemTdExpr << ", 0u, NULL, 0ULL"
-            << tdIndexTail("ykc_raw_arr_td_" + std::to_string(tid)) << " };\n";
+            << tdIndexTail("ykc_raw_arr_td_" + std::to_string(tid), tid) << " };\n";
     }
     out << "\n";
 
@@ -1112,7 +1116,7 @@ C11EmitOutput emitC11(const LirModule& mod) {
                 << "24u, " << ti.heapAlign << "u, " << ti.interfaceTypeHashes.size() << "u, " << (!ti.interfaceTypeHashes.empty() ? ("ykc_cls_ifaces_" + std::to_string(tid)) : "NULL") << ", "
                 << (ti.hasBaseVTable ? ("ykc_cls_bvt_" + std::to_string(tid)) : "NULL") << ", " << ti.itable.size() << "u, " << (!ti.itable.empty() ? ("ykc_cls_itable_" + std::to_string(tid)) : "NULL") << ", "
                 << "NULL, 0u, NULL, "
-                << "0u, " << ti.elemStride << "u, 0u, " << elemTdExpr << ", 0u, NULL, " << ti.equalityKey << "ULL" << tdIndexTail("ykc_td_" + std::to_string(tid)) << " };\n\n";
+                << "0u, " << ti.elemStride << "u, 0u, " << elemTdExpr << ", 0u, NULL, " << ti.equalityKey << "ULL" << tdIndexTail("ykc_td_" + std::to_string(tid), tid) << " };\n\n";
         } else {
             out << "static const YkTypeDesc ykc_td_" << tid << " = { "
                 << "0x" << std::hex << ti.typeHash << std::dec << "ULL, "
@@ -1908,12 +1912,10 @@ C11EmitOutput emitC11(const LirModule& mod) {
                     TypeId canonTid = mod.types.canonicalOf(inst.type);
                     std::string ctag = cClassTag(mod.types, canonTid);
                     out << "    ykc_frame.line = " << static_cast<int32_t>(useLine) << ";\n";
-#ifdef YK_M6EX2
                     if (inst.lhs != INVALID_LIR_ID) {
                         out << "    ykc_l" << inst.dst << " = (" << ctag << "*)yk_aot_alloc_context(ykc_sp, yk_inst, &ykc_td_" << canonTid << ", sizeof(" << ctag << "), " << localValExpr(inst.lhs) << ");\n";
                         break;
                     }
-#endif
                     out << "    ykc_l" << inst.dst << " = (" << ctag << "*)yk_aot_alloc(ykc_sp, yk_inst, &ykc_td_" << canonTid << ", sizeof(" << ctag << "));\n";
                     break;
                 }
@@ -2013,6 +2015,8 @@ C11EmitOutput emitC11(const LirModule& mod) {
                     const char* tdPrefix = mod.types.get(canonArr).isBuiltinArray ? "&ykc_td_" : "&ykc_raw_arr_td_";
                     out << "    ykc_frame.line = " << static_cast<int32_t>(useLine) << ";\n";
                     out << "    ykc_l" << inst.dst << " = yk_aot_raw_array_new(ykc_sp, yk_inst, " << tdPrefix << canonArr << ", " << localValExpr(inst.lhs) << ");\n";
+                    if (inst.rhs != INVALID_LIR_ID)
+                        out << "    yk_bind_context(ykc_sp, ykc_l" << inst.dst << ", " << localValExpr(inst.rhs) << ");\n";
                     break;
                 }
                 case LirOp::RawArrayLen:
@@ -2192,22 +2196,33 @@ C11EmitOutput emitC11(const LirModule& mod) {
                     }
                     break;
                 }
+                case LirOp::OwnerContext:
+                    out << "    ykc_l" << inst.dst << " = " << (inst.immBool ? "yk_project_context" : "yk_owner_context") << "(ykc_sp, " << localValExpr(inst.lhs) << ", ";
+                    if (!inst.immBool)
+                        out << "0x" << std::hex << mod.types.get(mod.types.canonicalOf(inst.type)).typeHash << std::dec << "ULL, ";
+                    out << inst.immU64 << "u);\n";
+                    break;
+                case LirOp::ComposeContext: {
+                    const auto hash = mod.types.get(mod.types.canonicalOf(mod.types.unwrapNullable(inst.type))).typeHash;
+                    out << "    ykc_l" << inst.dst << " = yk_compose_context(ykc_sp, 0x" << std::hex << hash << std::dec << "ULL, \"" << escapeCString(inst.immStr) << "\", ";
+                    if (inst.args.empty()) {
+                        out << "NULL";
+                    } else {
+                        out << "(const YkTypeContext[]){";
+                        for (auto arg : inst.args)
+                            out << localValExpr(arg) << ", ";
+                        out << "}";
+                    }
+                    out << ", " << inst.args.size() << "u);\n";
+                    break;
+                }
                 case LirOp::MakeWitness: {
                     uint64_t tidHash = mod.types.get(inst.type).typeHash;
-#ifdef YK_M6EX2
                     out << "    ykc_l" << inst.dst << " = yk_type_context(ykc_sp, 0x" << std::hex << tidHash << std::dec << "ULL, \"" << escapeCString(inst.immStr) << "\", " << (inst.immBool ? "1u" : "0u") << ");\n";
-#else
-                    out << "    ykc_l" << inst.dst << " = yk_make_type_witness(0x" << std::hex << tidHash << std::dec << "ULL, ykc_intern_type_name(ykc_sp, \"" << escapeCString(inst.immStr) << "\"), " << (inst.immBool ? "1u" : "0u")
-                        << ");\n";
-#endif
                     break;
                 }
                 case LirOp::DeriveWitnessNullable:
-#ifdef YK_M6EX2
                     out << "    ykc_l" << inst.dst << " = yk_nullable_context(ykc_sp, " << localValExpr(inst.lhs) << ");\n";
-#else
-                    out << "    ykc_l" << inst.dst << " = yk_derive_nullable_witness(" << localValExpr(inst.lhs) << ");\n";
-#endif
                     break;
                 case LirOp::IsInstanceWitness:
                     out << "    ykc_l" << inst.dst << " = (uint8_t)(yk_is_instance_witness((const void*)" << localValExpr(inst.lhs) << ", " << localValExpr(inst.rhs) << ", " << (inst.immBool ? "1u" : "0u") << ") != 0);\n";
@@ -2279,11 +2294,15 @@ C11EmitOutput emitC11(const LirModule& mod) {
                     }
                     out << "    ykc_frame.line = " << static_cast<int32_t>(useLine) << ";\n";
                     std::string envExpr = (inst.lhs != INVALID_LIR_ID) ? ("(void*)" + localValExpr(inst.lhs)) : "NULL";
-                    size_t cloParamCount = (!mod.functions[inst.targetId].paramTypes.empty()) ? (mod.functions[inst.targetId].paramTypes.size() - 1u) : 0u;
-                    std::string cloSig = mod.functions[inst.targetId].closureTypeSig;
-                    if (cloSig.empty()) {
-                        cloSig = mod.types.hostTypeSigOf(mod.types.unwrapNullable(inst.type));
+                    const auto& target = mod.functions[inst.targetId];
+                    const auto& signature = mod.types.get(mod.types.unwrapNullable(inst.type));
+                    // 闭包签名由提升函数提供，接收者计入首个用户参数，环境指针占另一个物理槽
+                    if (!target.isClosureEntry || target.closureTypeSig.empty() || signature.kind != TypeKind::Function || signature.funcParamTypes.size() + 1u != target.paramTypes.size() || signature.isSuspend != target.isSuspend) {
+                        out << "#error Invalid closure entry contract. Regenerate C with a matching compiler.\n";
+                        break;
                     }
+                    size_t cloParamCount = signature.funcParamTypes.size();
+                    const auto& cloSig = target.closureTypeSig;
                     out << "    ykc_l" << inst.dst << " = yk_aot_closure_new(ykc_sp, yk_inst, ykc_clo_" << inst.targetId << ", " << envExpr << ", " << cloParamCount << "u, \"" << escapeCString(cloSig) << "\");\n";
                     break;
                 }
@@ -3074,14 +3093,6 @@ C11EmitOutput emitC11(const LirModule& mod) {
     if (mod.usesSuspend)
         out << "}, " << coroEntries.size() << "u, " << (coroEntries.empty() ? "NULL" : "ykc_entries") << "\n";
     out << "};\n\n";
-    if (!witnessFields.empty()) {
-        out << "static const YkImageWitnessField ykc_captures[] = {\n";
-        for (auto [idx, offset] : witnessFields)
-            out << "    { " << idx << "u, " << offset << "u },\n";
-        out << "};\n";
-    }
-    out << "static const YkImageWitnessTable ykc_witness_table = { " << witnessFields.size() << "u, " << (witnessFields.empty() ? "NULL" : "ykc_captures") << " };\n";
-    out << "const YkImageWitnessTable* const ykc_image_witnesses = &ykc_witness_table;\n";
     out << "const YkModuleDesc* const ykc_image_module_desc = &" << result.moduleSymbol << (mod.usesSuspend ? ".base" : "") << ";\n";
     // 映像元数据节 .ykmeta：装载、校验与打包时无需执行映像即可核对运行时 ABI 与模块名（布局见 ykrt/core/image_meta.h）
     if (!mod.moduleName.empty() && mod.moduleName.size() <= 235u) {

@@ -599,6 +599,15 @@ YK_TEST(suspend_types_mangler_and_yklib_v1_isolation) {
     YK_ASSERT_EQ(tt.nameOf(tt.internNullable(suspFn)), std::string("(suspend (Int) -> Int)?"));
 
     const auto maybeInt = tt.internNullable(i32);
+    const auto optionalFn = tt.internNullable(plainFn);
+    const auto optionalResult = tt.internFunction({i32}, maybeInt);
+    YK_ASSERT_EQ(tt.nameOf(optionalFn), std::string("((Int) -> Int)?"));
+    YK_ASSERT_EQ(tt.nameOf(optionalResult), std::string("(Int) -> Int?"));
+    const auto consumeOptionalFn = tt.internFunction({optionalFn}, i32);
+    const auto consumeOptionalResult = tt.internFunction({optionalResult}, i32);
+    YK_ASSERT_TRUE(tt.get(consumeOptionalFn).typeHash != tt.get(consumeOptionalResult).typeHash);
+    YK_ASSERT_TRUE(tt.get(consumeOptionalFn).mangleName != tt.get(consumeOptionalResult).mangleName);
+    YK_ASSERT_TRUE(tt.contextSigOf(consumeOptionalFn) != tt.contextSigOf(consumeOptionalResult));
     const auto nullableResult = tt.internFunction({i32}, maybeInt, false, true);
     YK_ASSERT_TRUE(tt.get(tt.internNullable(suspFn)).mangleName != tt.get(nullableResult).mangleName);
     const auto nested = tt.internFunction({}, suspFn);

@@ -30,7 +30,7 @@ $bin = "build/windows/x64/release/bin"
 
 | 领域 | 组名 |
 | --- | --- |
-| 嵌入与空间 | main、load-instances、thread-binding、space-access、binding-contracts、signatures |
+| 嵌入与空间 | main、load-instances、thread-binding、space-access、binding-contracts、signatures、concrete |
 | 装载与生命周期 | artifacts、construction、representation、execution-eligibility、retirement |
 | 热替换与回滚 | hotswap-b、hotswap-routing、transactions、candidate-view |
 | 开发服务 | dev-candidates、dev-saves、dev-recovery |
@@ -58,7 +58,7 @@ foreach ($group in $groups) {
 | [coroutine-execution](host/coroutine_execution_tests.cpp) | 实参、清理、可变接收者、插件、对齐、GC、长调用链 |
 | [coroutine-lifecycle](host/coroutine_lifecycle_tests.cpp) | 分配失败、亲和性、运行中取消、带任务关闭 |
 | [coroutine-completion](host/coroutine_completion_tests.cpp) | 先完成、重复、迟到、并发投递与凭据归还 |
-| [coroutine-witness](host/coroutine_witness_tests.cpp) | 类型名称在原模块退役后的有效性 |
+| [coroutine-witness](host/coroutine_witness_tests.cpp) | 类型上下文与嵌套实参在原模块退役后的有效性 |
 | [coroutine-hotswap](host/coroutine_hotswap_tests.cpp) | VM 和开发服务最终安全点、依赖解除及重试 |
 
 ```powershell
@@ -118,6 +118,16 @@ Get-ChildItem "$out/*.ykn" | ForEach-Object {
 }
 ```
 
+## 运行期具体类型
+
+`xmake test-all` 在常规和 GC 压力模式下分别运行 [contexts](m6ex2/contexts/src/Contexts.yk) 的 VM 和 AOT 用例。宿主组 `concrete` 检查身份、投影、失败重试、回滚和合成数组升级。`signatures` 包括 C11、C++20 双向传值和错参反例。冻结的 [12.0 与 ABI 29](fixtures/ykb12_abi29_context/README.md) 样本用于拒绝旧产物。
+
+[同机采样](m6ex2/Run.ps1) 默认从签收点 `5266e64` 导出基线，在独立目录串行构建。保留同一配置的工具时可传 `-BaselineProject` 和 `-SkipBuild`。日志在 `build/m6ex2-final`，不要同时运行其他构建、测试或性能采样。
+
+```powershell
+& ./tests/m6ex2/Run.ps1 -Rounds 3
+```
+
 ## 性能采样
 
 在未设置 `YK_GC_STRESS` 的 x64 Release 环境运行 `xmake build yk_bench`，再执行 [./tests/bench.ps1](bench.ps1)。比较同机同配置的三进程中位数。编译阶段以毫秒计，峰值工作集以字节计。
@@ -131,11 +141,15 @@ xmake build -j 1 coroutine_bench yk_bench
 
 ## 产物兼容性
 
-[兼容性检查](coroutine/compat.ps1)验证普通产物交叉装载、双向热替换、无源码下游重编、旧 C 重链和实验格式隔离。另对可空回调和嵌套泛型中的挂起契约检查四种 VM / AOT 配对。
+[兼容性检查](coroutine/compat.ps1)验证同版重建与热替换、跨版双向拒绝、包内旧产物及下游重编诊断、生成 C 的版本断言和实验格式隔离。用四种 VM / AOT 配对检查普通和挂起回调的可空位置、接收者及嵌套实参。
 
-在独立工作树构建基线版本（如 `f351274`）的 x64 Release 工具链，保留该工作树的头文件、标准库产物和映像支持对象。在当前工作树运行以下命令，`$old` 指向基线构建的 bin 目录。
+在独立工作树构建基线版本（`5266e64`，默认关闭原型）的 x64 Release 工具链，保留该工作树的头文件、标准库产物和映像支持对象。在当前工作树运行以下命令，`$old` 指向基线构建的 bin 目录。
 
 ```powershell
 xmake build -j 1 artifact_compat yani yani_host yk_std_modules
 & ./tests/coroutine/compat.ps1 -BaselineBin $old
 ```
+
+### 旧产物
+
+[历史样本](fixtures/)按字节码版本分目录保存，生成说明见各目录的 README。宿主组 `artifacts` 检查冷装载与热替换，[归档测试](unit/test_archives.cpp)检查包内旧产物。复跑时保留原始字节，避免用当前工具链覆盖样本。

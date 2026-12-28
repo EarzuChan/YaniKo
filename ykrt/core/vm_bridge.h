@@ -2,9 +2,7 @@
 #define YKRT_CORE_VM_BRIDGE_H
 
 #include "core/dev_bridge.h"
-#ifdef YK_M6EX2
 #include "core/concrete.h"
-#endif
 #include "yaniko/detail/coroutine.h"
 
 #ifdef __cplusplus
@@ -85,7 +83,6 @@ typedef struct YkVmHooks {
     YkStatus (*call_export_by_key)(YkSpace* space, void* vm_state, const char* module_name, const char* symbol_key, void* args, void* ret);
     YkStatus (*hot_replace_modules)(YkSpace* space, void* vm_state, const YkBytecodePatch* patches, size_t patch_count, const YkProvenBodyTransition* transitions, size_t transition_count);
     uint32_t (*retired_version_count)(void* vm_state);
-    void (*coro_visit_witnesses)(const YkTypeDesc* td, const YkObjHeader* object, void (*visit)(void* ctx, const void* slot), void* ctx);
     int (*coro_module_deps)(void* vm_state, const char* module, uint32_t* count, const char* const** names);
     YkStatus (*coro_find_entry)(void* vm_state, const char* module, const char* name, YkCoroEntry* entry, YkVmVersionHeader** owner);
     YkStatus (*coro_start)(YkSpace* space, void* vm_state, YkVmVersionHeader* owner, uint32_t fn, void* args, void* ret);
@@ -102,22 +99,18 @@ static inline int ykrt_is_ref_kind(YkTypeKind k) {
 }
 
 static inline const YkTypeDesc* ykrt_obj_type_desc(const YkObjHeader* hdr) {
-#ifdef YK_M6EX2
     const YkConcreteBinding* binding = ykrt_obj_binding(hdr);
     if (binding)
         return binding->layout;
-#endif
     return (hdr != NULL) ? (const YkTypeDesc*)(hdr->desc_and_mark & YKRT_GC_DESC_MASK) : NULL;
 }
 
 static inline void ykrt_obj_set_desc(YkObjHeader* hdr, const YkTypeDesc* td) {
+    hdr->gc_link &= ~YKRT_CONCRETE_BIT;
     hdr->desc_and_mark = ((uintptr_t)td & YKRT_GC_DESC_MASK) | (hdr->desc_and_mark & ~YKRT_GC_DESC_MASK);
 }
 
 void ykrt_register_vm(const YkVmHooks* hooks);
-#ifndef YK_M6EX2
-const char* ykrt_intern_type_name(YkSpace* space, const char* name);
-#endif
 void ykrt_coro_yield(YkSpace* space);
 void ykrt_coro_wait(YkSpace* space, uint64_t token);
 YkCoroSignal ykrt_coro_checkpoint(YkSpace* space, YkVmVersionHeader* owner, const YkCoroFrameDesc* desc, void** payload);
@@ -141,6 +134,7 @@ void ykrt_type_rep_discard_staged(YkSpace* space);
 YkClosure* ykrt_vm_closure_new(YkSpace* space, void* env, void* vm_ctx, uint32_t param_count, const char* type_sig);
 YkStatus ykrt_check_native_return(YkSpace* space, const char* module_name, const char* func_label, const char* ret_sig, size_t ret_sig_len, const void* ret_ptr, char* err_buf, size_t err_cap);
 YkStatus ykrt_host_verify_hot_swap_contracts(YkSpace* space, const YkHotSwapOverlayOps* overlay);
+void ykrt_host_bindings_fail_load(YkSpace* space, const char* module_name);
 void ykrt_gc_scan_value(const void* base, const YkTypeDesc* td, YkRootVisitFn visitor, void* ctx);
 void ykrt_space_set_error(YkSpace* space, const char* message);
 void ykrt_space_format_error(YkSpace* space, const char* fmt, ...);

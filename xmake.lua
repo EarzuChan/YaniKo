@@ -7,15 +7,6 @@ add_rules("plugin.compile_commands.autoupdate", { outputdir = "." })
 set_languages("c11", "cxx20")
 set_encodings("utf-8")
 
--- 仅在独立副本中构建 M6ex2.0 样本，避免覆盖正式产物
-option("m6ex2")
-    set_default(false)
-    set_showmenu(true)
-    set_description("Build the private M6ex2.0 runtime type experiment")
-option_end()
-if has_config("m6ex2") then
-    add_defines("YK_M6EX2=1")
-end
 if not has_config("toolchain") then
     set_toolchains("clang-cl", { llvm = true })
 end
@@ -192,11 +183,9 @@ target("ykimage_support")
         local dep_files = {
             src_c,
             path.join(inc_dir, "yaniko", "aot.h"),
-            path.join(inc_dir, "yaniko", "detail", "image_services.h"),
             path.join(inc_dir, "yaniko", "detail", "coroutine.h"),
             path.join(inc_dir, "yaniko", "runtime.h"),
         }
-        local prototype = has_config("m6ex2")
         depend.on_changed(function()
             local clang = nil
             local env_dir = os.getenv("YANI_LLVM_DIR")
@@ -225,7 +214,6 @@ target("ykimage_support")
             os.vrunv(clang, {
                 "--target=" .. triple,
                 "-std=c11",
-                prototype and "-DYK_M6EX2=1" or "-UYK_M6EX2",
                 "-ffreestanding",
                 "-nostdlibinc",
                 "-O2",
@@ -242,7 +230,7 @@ target("ykimage_support")
                 out_obj,
             })
             os.cp(out_obj, default_obj)
-        end, { files = dep_files, values = { triple, out_obj, prototype }, dependfile = out_obj .. ".d" })
+        end, { files = dep_files, values = { triple, out_obj }, dependfile = out_obj .. ".d" })
     end)
 target_end()
 
@@ -417,7 +405,6 @@ target("c_aot_image_header_check")
         local dep_files = {
             src_c,
             path.join(inc_dir, "yaniko", "aot.h"),
-            path.join(inc_dir, "yaniko", "detail", "image_services.h"),
             path.join(inc_dir, "yaniko", "detail", "coroutine.h"),
             path.join(inc_dir, "yaniko", "runtime.h"),
         }
@@ -774,7 +761,7 @@ if not yk_is_cross() then
         "tests/host/hotswap_routing_tests.cpp", "tests/host/dev_candidates_tests.cpp", "tests/host/thread_binding_tests.cpp", "tests/host/space_access_tests.cpp",
         "tests/host/binding_contracts_tests.cpp", "tests/host/transactions_tests.cpp", "tests/host/retirement_tests.cpp", "tests/host/dev_saves_tests.cpp",
         "tests/host/execution_eligibility_tests.cpp", "tests/host/construction_tests.cpp", "tests/host/representation_tests.cpp", "tests/host/candidate_view_tests.cpp",
-        "tests/host/signatures_tests.cpp", "tests/host/artifacts_tests.cpp", "tests/host/dev_recovery_tests.cpp", "tests/host/coroutine_completion_tests.cpp",
+        "tests/host/concrete_tests.cpp", "tests/host/signatures_tests.cpp", "tests/host/artifacts_tests.cpp", "tests/host/dev_recovery_tests.cpp", "tests/host/coroutine_completion_tests.cpp",
         "tests/host/coroutine_witness_tests.cpp", "tests/host/coroutine_execution_tests.cpp", "tests/host/coroutine_lifecycle_tests.cpp", "tests/host/coroutine_hotswap_tests.cpp",
         "tests/host/hotswap_b_tests.cpp"
     }
@@ -953,7 +940,12 @@ task("test-all")
         }
 
         local plugin_args = {"-NoProfile", "-ExecutionPolicy", "Bypass", "-File", path.join(os.projectdir(), "tests", "plugins.ps1"), "-Bin", path.directory(yani:targetfile())}
+        local contexts = path.join(os.projectdir(), "tests", "m6ex2", "contexts")
         local suites = {
+            { name = "generic contexts (VM)", exe = yani:targetfile(), args = {"run", contexts}, stress = false },
+            { name = "generic contexts (AOT)", exe = yani:targetfile(), args = {"run", contexts, "--aot"}, stress = false },
+            { name = "generic contexts (VM, YK_GC_STRESS=1)", exe = yani:targetfile(), args = {"run", contexts}, stress = true },
+            { name = "generic contexts (AOT, YK_GC_STRESS=1)", exe = yani:targetfile(), args = {"run", contexts, "--aot"}, stress = true },
             { name = "plugins", exe = "powershell.exe", args = plugin_args, stress = false },
             { name = "plugins (YK_GC_STRESS=1)", exe = "powershell.exe", args = plugin_args, stress = true },
             { name = "yk_tests", exe = yk_tests:targetfile(), args = yk_args, stress = false },

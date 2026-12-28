@@ -120,10 +120,14 @@ struct YkTypeDesc {
     uint32_t aot_inst_id;
     /* 声明该类型的模块：下游特化的上游泛型类型记为上游模块，失败来源按声明归属判定（D9） */
     const char* decl_module;
+    const char* projection_sig;
+    /* 闭包等对象中的类型上下文槽，首项为数量，随后为各槽相对对象头的偏移。无槽时为 NULL */
+    const uint32_t* context_offsets;
+    uint64_t equality_param_mask;
 };
 
 /*
- * GC 堆对象头（16 字节）：desc_and_mark 的 bit 0 为 GC 标记，bit 1 与 bit 2 为对象状态位，其余位为 8 字节对齐的 YkTypeDesc*
+ * GC 堆对象头（16 字节）：desc_and_mark 的 bit 0 为 GC 标记，bit 1 与 bit 2 为对象状态位，其余位为 8 字节对齐的布局或具体类型绑定入口
  * 状态位：构造失败（D12，panic 回卷越过未完成的构造调用）与来源失败（D9，所属装载或热替换候选失败）
  */
 #define YK_OBJ_FLAG_CTOR_FAILED ((uintptr_t)2u)
@@ -132,7 +136,7 @@ struct YkTypeDesc {
 
 typedef struct YkObjHeader {
     uintptr_t desc_and_mark;
-    struct YkObjHeader* gc_next;
+    uintptr_t gc_link; /* 低位记录描述符入口是否为具体类型绑定 */
 } YkObjHeader;
 
 /* 不可变字符串对象（UTF-8 合法序列 + 末尾额外 '\0'） */
@@ -296,6 +300,7 @@ typedef struct YkTypeMethodContractDesc {
 } YkTypeMethodContractDesc;
 
 typedef struct YkTypeContractDesc {
+    /* 普通类型使用完整限定名；公开泛型 class/interface 的声明键为“限定名/元数”，仅用于签名准入，不提供开放成员或构造入口 */
     const char* qualified_name;
     uint8_t kind;
     uint32_t flags;
@@ -449,29 +454,10 @@ struct YkArray {
 typedef YkArray YkRawArray;
 
 /* 内部按需类型见证（编译器与运行时内部 ABI，不暴露反射接口，零 GC 引用） */
-#ifdef YK_M6EX2
-/* 实验版沿用聚合槽的 C 类型名，唯一载荷为本空间的类型节点 */
-typedef struct YkTypeWitness {
+
+typedef struct YkTypeContext {
     struct YkConcreteNode* node;
-} YkTypeWitness;
-#else
-typedef struct YkTypeWitness {
-    uint64_t target_type_id;
-    const char* base_type_name;
-    uint8_t allows_null;
-    uint8_t reserved[7];
-} YkTypeWitness;
-
-static inline YkTypeWitness yk_make_type_witness(uint64_t target_type_id, const char* base_type_name, uint8_t allows_null) {
-    YkTypeWitness w = {target_type_id, base_type_name, (uint8_t)(allows_null != 0u ? 1u : 0u), {0u, 0u, 0u, 0u, 0u, 0u, 0u}};
-    return w;
-}
-
-static inline YkTypeWitness yk_derive_nullable_witness(YkTypeWitness witness) {
-    witness.allows_null = 1u;
-    return witness;
-}
-#endif
+} YkTypeContext;
 
 /* std.ffi 原生回调静态签名描述符（编译器在具体函数类型明确处静态生成，零运行期反射） */
 #define YK_CALLBACK_MAX_PARAMS 24u
@@ -521,11 +507,13 @@ typedef struct YkRuntimeApi {
     void (*panic)(YkSpace* space, const char* message);
 
     void* (*aot_alloc)(YkSpace* space, uint32_t inst_id, const YkTypeDesc* type_desc, size_t size);
-#ifdef YK_M6EX2
-    void* (*aot_alloc_context)(YkSpace* space, uint32_t inst_id, const YkTypeDesc* type_desc, size_t size, YkTypeWitness arg);
-    YkTypeWitness (*type_context)(YkSpace* space, uint64_t target_type_id, const char* base_type_name, uint8_t allows_null);
-    YkTypeWitness (*nullable_context)(YkSpace* space, YkTypeWitness context);
-#endif
+    void* (*aot_alloc_context)(YkSpace* space, uint32_t inst_id, const YkTypeDesc* type_desc, size_t size, YkTypeContext arg);
+    YkTypeContext (*type_context)(YkSpace* space, uint64_t target_type_id, const char* base_type_name, uint8_t allows_null);
+    YkTypeContext (*compose_context)(YkSpace* space, uint64_t target_type_id, const char* template_sig, const YkTypeContext* args, uint32_t count);
+    YkTypeContext (*owner_context)(YkSpace* space, const void* obj, uint64_t owner_type_id, uint32_t index);
+    YkTypeContext (*project_context)(YkSpace* space, YkTypeContext parent, uint32_t index);
+    void (*bind_context)(YkSpace* space, void* obj, YkTypeContext instance);
+    YkTypeContext (*nullable_context)(YkSpace* space, YkTypeContext context);
     YkRawArray* (*aot_raw_array_new)(YkSpace* space, uint32_t inst_id, const YkTypeDesc* type_desc, int32_t length);
     int32_t (*raw_array_len)(const YkRawArray* arr);
     void* (*raw_array_data)(YkRawArray* arr);
@@ -573,9 +561,9 @@ typedef struct YkRuntimeApi {
     int32_t (*is_instance)(const void* obj, uint64_t target_type_id);
     void* (*check_cast)(YkSpace* space, void* obj, uint64_t target_type_id, const char* target_type_name);
     void* (*check_cast_nullable)(YkSpace* space, void* obj, uint64_t target_type_id, const char* target_type_name);
-    int32_t (*is_instance_witness)(const void* obj, YkTypeWitness witness, uint8_t site_nullable);
-    void* (*check_cast_witness)(YkSpace* space, void* obj, YkTypeWitness witness, uint8_t site_nullable);
-    void* (*try_cast_witness)(const void* obj, YkTypeWitness witness);
+    int32_t (*is_instance_witness)(const void* obj, YkTypeContext witness, uint8_t site_nullable);
+    void* (*check_cast_witness)(YkSpace* space, void* obj, YkTypeContext witness, uint8_t site_nullable);
+    void* (*try_cast_witness)(const void* obj, YkTypeContext witness);
     const YkVMethodEntry* (*itable_lookup)(const YkObjHeader* obj, uint64_t iface_id, uint32_t slot_idx);
     void (*vcall)(YkSpace* space, void* obj, uint64_t iface_id, uint32_t slot_idx, void* args, void* ret);
     YkString* (*any_to_string)(YkSpace* space, void* obj);
@@ -619,9 +607,6 @@ void* memcpy(void* dst, const void* src, size_t n);
 void* memset(void* dst, int ch, size_t n);
 
 extern YkRuntimeApi ykc_rt;
-#ifndef YK_M6EX2
-const char* ykc_intern_type_name(YkSpace* space, const char* name);
-#endif
 
 #define fmod (ykc_rt.rt_fmod)
 #define fmodf (ykc_rt.rt_fmodf)
@@ -632,11 +617,13 @@ const char* ykc_intern_type_name(YkSpace* space, const char* name);
 #define yk_string_len (ykc_rt.string_len)
 
 #define yk_aot_alloc (ykc_rt.aot_alloc)
-#ifdef YK_M6EX2
 #define yk_aot_alloc_context (ykc_rt.aot_alloc_context)
 #define yk_type_context (ykc_rt.type_context)
+#define yk_compose_context (ykc_rt.compose_context)
+#define yk_owner_context (ykc_rt.owner_context)
+#define yk_project_context (ykc_rt.project_context)
+#define yk_bind_context (ykc_rt.bind_context)
 #define yk_nullable_context (ykc_rt.nullable_context)
-#endif
 #define yk_aot_raw_array_new (ykc_rt.aot_raw_array_new)
 #define yk_raw_array_len (ykc_rt.raw_array_len)
 #define yk_raw_array_data (ykc_rt.raw_array_data)
@@ -762,11 +749,13 @@ static inline YK_AOT_NORETURN void ykc_rt_panic_lateinit(YkSpace* space, const c
 void* yk_alloc(YkSpace* space, const YkTypeDesc* type_desc, size_t size);
 YkRawArray* yk_raw_array_new(YkSpace* space, const YkTypeDesc* type_desc, int32_t length);
 void* yk_aot_alloc(YkSpace* space, uint32_t inst_id, const YkTypeDesc* type_desc, size_t size);
-#ifdef YK_M6EX2
-void* yk_aot_alloc_context(YkSpace* space, uint32_t inst_id, const YkTypeDesc* type_desc, size_t size, YkTypeWitness arg);
-YkTypeWitness yk_type_context(YkSpace* space, uint64_t target_type_id, const char* base_type_name, uint8_t allows_null);
-YkTypeWitness yk_nullable_context(YkSpace* space, YkTypeWitness context);
-#endif
+void* yk_aot_alloc_context(YkSpace* space, uint32_t inst_id, const YkTypeDesc* type_desc, size_t size, YkTypeContext arg);
+YkTypeContext yk_type_context(YkSpace* space, uint64_t target_type_id, const char* base_type_name, uint8_t allows_null);
+YkTypeContext yk_compose_context(YkSpace* space, uint64_t target_type_id, const char* template_sig, const YkTypeContext* args, uint32_t count);
+YkTypeContext yk_owner_context(YkSpace* space, const void* obj, uint64_t owner_type_id, uint32_t index);
+YkTypeContext yk_project_context(YkSpace* space, YkTypeContext parent, uint32_t index);
+void yk_bind_context(YkSpace* space, void* obj, YkTypeContext instance);
+YkTypeContext yk_nullable_context(YkSpace* space, YkTypeContext context);
 YkRawArray* yk_aot_raw_array_new(YkSpace* space, uint32_t inst_id, const YkTypeDesc* type_desc, int32_t length);
 int32_t yk_raw_array_len(const YkRawArray* arr);
 void* yk_raw_array_data(YkRawArray* arr);
@@ -820,9 +809,9 @@ YkString* yk_default_to_string(YkSpace* space, void* obj);
 int32_t yk_is_instance(const void* obj, uint64_t target_type_id);
 void* yk_check_cast(YkSpace* space, void* obj, uint64_t target_type_id, const char* target_type_name);
 void* yk_check_cast_nullable(YkSpace* space, void* obj, uint64_t target_type_id, const char* target_type_name);
-int32_t yk_is_instance_witness(const void* obj, YkTypeWitness witness, uint8_t site_nullable);
-void* yk_check_cast_witness(YkSpace* space, void* obj, YkTypeWitness witness, uint8_t site_nullable);
-void* yk_try_cast_witness(const void* obj, YkTypeWitness witness);
+int32_t yk_is_instance_witness(const void* obj, YkTypeContext witness, uint8_t site_nullable);
+void* yk_check_cast_witness(YkSpace* space, void* obj, YkTypeContext witness, uint8_t site_nullable);
+void* yk_try_cast_witness(const void* obj, YkTypeContext witness);
 const YkVMethodEntry* yk_itable_lookup(const YkObjHeader* obj, uint64_t iface_id, uint32_t slot_idx);
 void yk_vcall(YkSpace* space, void* obj, uint64_t iface_id, uint32_t slot_idx, void* args, void* ret);
 YkString* yk_any_to_string(YkSpace* space, void* obj);

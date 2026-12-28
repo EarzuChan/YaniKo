@@ -300,9 +300,6 @@ bool compileImageSupportObj(const LlvmToolchain& tc, const fs::path& supportCFil
 
     std::wstring cmd = L"\"" + tc.clangExe.wstring() + L"\" --target=" + targetTripleForArch(tc.arch) + L" -std=c11 -ffreestanding -nostdlibinc -O2 -fno-builtin -fno-stack-protector -funwind-tables -Wall -Wextra -Werror -I\"" +
                        includeDir.wstring() + L"\" -c \"" + supportCFile.wstring() + L"\" -o \"" + tmpObj.wstring() + L"\"";
-#ifdef YK_M6EX2
-    cmd += L" -DYK_M6EX2=1";
-#endif
     ExecResult res = spawnCaptured(cmd, false);
     if (!res.launched || res.exitCode != 0) {
         fs::remove(tmpObj, ec);

@@ -4,8 +4,13 @@
 #include <stddef.h>
 #include <stdint.h>
 
-/* 名义类型与编译器内部值均按规范名的原始字节计算身份，支持前缀与主体分段输入 */
-#define YK_TYPE_WITNESS_NAME "$TypeWitness"
+/* 统计实参树，根的深度为零。不展开名义声明的字段 */
+#define YK_TYPE_MAX_NODES 64u
+#define YK_TYPE_MAX_DEPTH 32u
+#define YK_TYPE_MAX_BYTES 4096u
+
+/* 规范名的哈希用于查找和分派，具体类型还须核对声明与各层实参 */
+#define YK_TYPE_CONTEXT_NAME "$TypeContext"
 #define YK_TYPE_ID_SEED 14695981039346656037ULL
 
 static inline uint64_t yk_type_id_append(uint64_t hash, const char* text, size_t size) {

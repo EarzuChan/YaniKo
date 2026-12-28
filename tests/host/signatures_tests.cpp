@@ -1,12 +1,10 @@
 #include "host_support.hpp"
 #include "host_groups.h"
+#include "c11_host_suite.h"
 
 #include "yaniko/bind.hpp"
 
-/*
- * D10 / T05：先按流向递归判定签名准入（任一逻辑实参被擦除的实例只允许脚本流向宿主，函数参数反转流向），再严格核验实际值；
- * 空容器、内容碰巧匹配与原样回传都不构成类型证明；拒绝入参时目标函数体不执行；@Native 声明中静态违反流向的位置在编译期拒绝
- */
+/* B10-3 保留流向、可见性和实际值检查，所有泛型的实参证据来自对象。空数组与原样回传使用相同判据 */
 
 namespace {
 
@@ -24,6 +22,21 @@ fun nlist(): List<Int>
 
 @Native("host_s.narr")
 fun narr(): Array<Int>
+
+public class Duo<A, B>(public val a: A, public val b: B)
+internal class Hidden {
+    public class Child<A>(public val a: A)
+}
+public fun duo(): Duo<String, String?> = Duo<String, String?>("a", null)
+public fun reversed(): Duo<String?, String> = Duo<String?, String>(null, "b")
+public fun acceptDuo(v: Duo<String, String?>): Int = v.a.length
+public fun nullableArray(): Array<String?> = emptyArray<String?>()
+public fun nested(): Array<List<String?>> = emptyArray<List<String?>>()
+public fun nestedOther(): Array<List<String>> = emptyArray<List<String>>()
+public fun acceptNested(a: Array<List<String?>>): Int = a.size
+public fun receiverFn(a: String.() -> Int): Int = "abc".a()
+public fun unboundFn(): (String) -> Int = { s -> s.length }
+public fun boundFn(): String.() -> Int = { this.length }
 
 public fun refs(a: Array<String>): Int {
     hit()
@@ -103,6 +116,10 @@ void nativeRet(YkSpace*, void*, void* ret) {
     std::memcpy(ret, &g_nativeRet, sizeof(void*));
 }
 
+void returnArray(YkSpace*, void* userData, const void* const*, uint32_t, void*, void* ret) {
+    std::memcpy(ret, userData, sizeof(void*));
+}
+
 void* callRef(YkSpace* sp, const char* fn, const char* retType) {
     const YkHostFuncSig sig{0u, 0u, nullptr, retType};
     void* r = nullptr;
@@ -157,39 +174,41 @@ void runNativeDeclAdmission() {
         bool ok;
     };
     const Decl decls[] = {
-        {"@Native(\"host_sn.f\")\nfun f(): List<String>\n", false},
-        {"@Native(\"host_sn.f\")\nfun f(): Map<Int, String>\n", false},
+        {"@Native(\"host_sn.f\")\nfun f(): List<String>\n", true},
+        {"@Native(\"host_sn.f\")\nfun f(): Map<Int, String>\n", true},
         {"@Native(\"host_sn.f\")\nfun f(): List<Int>\n", true},
         {"@Native(\"host_sn.g\")\nfun g(a: List<String>)\n", true},
-        {"@Native(\"host_sn.h\")\nfun h(cb: (Array<String>) -> Unit)\n", false},
+        {"@Native(\"host_sn.h\")\nfun h(cb: (Array<String>) -> Unit)\n", true},
         {"@Native(\"host_sn.k\")\nfun k(cb: () -> Array<String>)\n", true},
         {"@Native(\"host_sn.m\")\nfun m(cb: ((List<String>) -> Unit) -> Unit)\n", true},
-        {"@Native(\"host_sn.q\")\nfun q(cb: (() -> List<String>) -> Unit)\n", false},
-        {"@Native(\"host_sn.v\")\nval V: List<String>\n", false},
-        {"@Native(\"host_sn.v\")\nval V: Array<String>?\n", false},
+        {"@Native(\"host_sn.q\")\nfun q(cb: (() -> List<String>) -> Unit)\n", true},
+        {"@Native(\"host_sn.v\")\nval V: List<String>\n", true},
+        {"@Native(\"host_sn.v\")\nval V: Array<String>?\n", true},
         {"@Native(\"host_sn.w\")\nval W: (Array<String>) -> Unit\n", true},
-        {"@Native(\"host_sn.w\")\nval W: () -> Array<String>\n", false},
+        {"@Native(\"host_sn.w\")\nval W: () -> Array<String>\n", true},
         {"@Native(\"host_sn.i\")\nval I: Array<Int>\n", true},
-        {"public enum Packet { None, Some(xs: List<String>) }\n@Native(\"host_sn.f\")\nfun f(): Packet\n", false},
+        {"public enum Packet { None, Some(xs: List<String>) }\n@Native(\"host_sn.f\")\nfun f(): Packet\n", true},
         {"public enum Packet { None, Some(xs: List<String>) }\n@Native(\"host_sn.f\")\nfun f(p: Packet)\n", true},
-        {"public struct Packet(public val xs: InlineArray<List<String>,2>)\n@Native(\"host_sn.f\")\nfun f(): Packet\n", false},
+        {"public struct Packet(public val xs: InlineArray<List<String>,2>)\n@Native(\"host_sn.f\")\nfun f(): Packet\n", true},
         {"public enum Packet { None, Some(xs: List<Int>) }\n@Native(\"host_sn.f\")\nfun f(): Packet\n", true},
-        {"public struct Wrap(public val xs: List<String>)\n@Native(\"host_sn.f\")\nfun f(): List<Wrap>\n", false},
-        {"public struct Wrap(public val xs: List<String>)\n@Native(\"host_sn.f\")\nfun f(): Array<Wrap>\n", false},
+        {"public struct Wrap(public val xs: List<String>)\n@Native(\"host_sn.f\")\nfun f(): List<Wrap>\n", true},
+        {"public struct Wrap(public val xs: List<String>)\n@Native(\"host_sn.f\")\nfun f(): Array<Wrap>\n", true},
         {"public struct Wrap(public val xs: List<String>)\n@Native(\"host_sn.f\")\nfun f(ws: Array<Wrap>)\n", true},
         {"public struct Wrap(public val cb: (List<String>) -> Unit)\n@Native(\"host_sn.f\")\nfun f(): List<Wrap>\n", true},
-        {"public struct Wrap(public val cb: () -> List<String>)\n@Native(\"host_sn.f\")\nfun f(): List<Wrap>\n", false},
+        {"public struct Wrap(public val cb: () -> List<String>)\n@Native(\"host_sn.f\")\nfun f(): List<Wrap>\n", true},
         {"public struct Point(public val x: Int)\n@Native(\"host_sn.f\")\nfun f(): List<Point>\n", true},
         {"public struct Node(public val children: List<Node>)\n@Native(\"host_sn.f\")\nfun f(): List<Node>\n", true},
-        {"public struct Node(public val children: List<Node>, public val xs: List<String>)\n@Native(\"host_sn.f\")\nfun f(): List<Node>\n", false},
-        {"public enum Packet { None, Some(xs: List<String>) }\n@Native(\"host_sn.f\")\nfun f(): List<Packet>\n", false},
+        {"public struct Node(public val children: List<Node>, public val xs: List<String>)\n@Native(\"host_sn.f\")\nfun f(): List<Node>\n", true},
+        {"public enum Packet { None, Some(xs: List<String>) }\n@Native(\"host_sn.f\")\nfun f(): List<Packet>\n", true},
+        {"internal class Secret\n@Native(\"host_sn.f\")\nfun f(): List<Secret>\n", false},
+        {"internal class Secret\n@Native(\"host_sn.f\")\nfun f(cb: (Array<Secret>) -> Unit)\n", false},
     };
     for (const Decl& d : decls) {
         std::string diag;
         bool ok = compiles(std::string("namespace host_sn\n\n") + d.text, &diag);
         HOST_EXPECT(ok == d.ok, std::string("D10 @Native admission: ") + d.text + (ok ? " compiled" : (" rejected: " + diag)));
         if (!d.ok && !ok) {
-            HOST_EXPECT(diag.find("erased") != std::string::npos, std::string("D10 @Native diagnostic explains erasure: ") + diag);
+            HOST_EXPECT(diag.find("non-public") != std::string::npos, std::string("D10 @Native diagnostic names non-public type: ") + diag);
         }
     }
     HOST_EXPECT(compiles("namespace host_sn\n\nfun local(): List<String> = listOf(\"a\")\npublic fun use(a: List<String>): Int = a.size\npublic fun mk(): Map<Int, String> = mapOf(1 to \"x\")\n", nullptr),
@@ -226,22 +245,56 @@ void runSigMode(const char* modeName, bool aot, const hosttest::BuiltModule& bm)
     void* nodes = callRef(sp, "nodes", "std.List<host_s.Node>");
     HOST_EXPECT(call1(sp, "childCount", "std.List<host_s.Node>", nodes, &r) == YK_OK && r == 0, label + " recursive value argument can round-trip");
     HOST_REQUIRE(yk_root_remove(sp, nodes) == YK_OK);
-    HOST_EXPECT(resolve(sp, "takeBadNodes", 1u, "std.List<host_s.BadNode>", "Int") != YK_OK && hosttest::lastError(sp).find("erased") != std::string::npos, label + " check fields after a recursive edge");
-    HOST_EXPECT(resolve(sp, "refs", 1u, "Array<String>", "Int") != YK_OK, label + " host->script Array<String> rejected at resolution");
-    for (void* v : {emptyRefs, someRefs, emptyInts}) {
-        HOST_EXPECT(call1(sp, "refs", "Array<String>", v, &r) != YK_OK, label + " Array<String> parameter rejected for any value (empty, matching, original)");
-    }
-    HOST_EXPECT(resolve(sp, "fnarr", 1u, "Array<Fn(Int)->Int>", "Int") != YK_OK, label + " Array of functions rejected at resolution");
-    HOST_EXPECT(call1(sp, "fnarr", "Array<Fn(Int)->Int>", emptyInts, &r) != YK_OK, label + " Array of functions rejected for an empty value array");
-    HOST_EXPECT(resolve(sp, "takeMap", 1u, "std.Map<Int,String>", "Int") != YK_OK, label + " Map<Int, String> rejected at resolution");
-    HOST_EXPECT(call1(sp, "takeMap", "std.Map<Int,String>", mapIS, &r) != YK_OK, label + " script-provided Map passed back is not a proof");
-    HOST_EXPECT(resolve(sp, "optList", 1u, "std.List<String>?", "Int") != YK_OK, label + " nullable wrapper keeps the flow");
-    HOST_EXPECT(resolve(sp, "cbRet", 1u, "Fn()->Array<String>", "Int") != YK_OK, label + " host callback returning Array<String> rejected");
-    HOST_EXPECT(resolve(sp, "getCb", 0u, nullptr, "Fn(Array<String>)->Unit") != YK_OK, label + " script callback taking Array<String> from the host rejected");
-    HOST_EXPECT(resolve(sp, "takeWrap", 1u, "host_s.Wrap", "Int") != YK_OK, label + " by-value field keeps the flow");
+    HOST_EXPECT(resolve(sp, "takeBadNodes", 1u, "std.List<host_s.BadNode>", "Int") == YK_OK, label + " recursive value with a public generic field");
+    HOST_EXPECT(resolve(sp, "refs", 1u, "Array<String>", "Int") == YK_OK, label + " Array<String> accepted at resolution");
+    HOST_EXPECT(resolve(sp, "fnarr", 1u, "Array<Fn(Int)->Int>", "Int") == YK_OK, label + " array of functions");
+    HOST_EXPECT(resolve(sp, "takeMap", 1u, "std.Map<Int,String>", "Int") == YK_OK, label + " Map<Int, String> accepted");
+    HOST_EXPECT(resolve(sp, "optList", 1u, "std.List<String>?", "Int") == YK_OK, label + " nullable wrapper keeps the flow");
+    HOST_EXPECT(resolve(sp, "cbRet", 1u, "Fn()->Array<String>", "Int") == YK_OK, label + " callback returning an array");
+    HOST_EXPECT(resolve(sp, "getCb", 0u, nullptr, "Fn(Array<String>)->Unit") == YK_OK, label + " callback taking an array");
+    HOST_EXPECT(resolve(sp, "takeWrap", 1u, "host_s.Wrap", "Int") == YK_OK, label + " by-value field with a generic reference");
+
+    void* nullable = callRef(sp, "nullableArray", "Array<String?>");
+    void* nested = callRef(sp, "nested", "Array<std.List<String?>>");
+    void* other = callRef(sp, "nestedOther", "Array<std.List<String>>");
+    void* duo = callRef(sp, "duo", "host_s.Duo<String,String?>");
+    void* reversed = callRef(sp, "reversed", "host_s.Duo<String?,String>");
+    void* recv = callRef(sp, "boundFn", "ReceiverFn(String)->Int");
+    void* plain = callRef(sp, "unboundFn", "Fn(String)->Int");
+    HOST_EXPECT(yk_space_provide_ref(sp, "host_s.nested", "host_s.Hidden.Child<String>?", nullptr) == YK_ERR_INVALID_ARG, label + " generic class in a non-public outer class");
+    HOST_EXPECT(yk_space_provide_ref(sp, "host_s.unknown", "host_s.Missing<String>?", nullptr) == YK_ERR_INVALID_ARG, label + " no declaration for nullable generic");
+    HOST_EXPECT(yk_space_provide_ref(sp, "host_s.open", "host_s.Duo/2", duo) == YK_ERR_INVALID_ARG, label + " open generic key is not a value signature");
+    HOST_EXPECT(yk_space_provide_ref(sp, "host_s.private", "host_s::host_s.Duo<String,String?>", duo) == YK_ERR_INVALID_ARG, label + " internal spelling stays private");
+    HOST_EXPECT(yk_space_provide_ref(sp, "injected.names", "Array<String>", nullable) == YK_ERR_INVALID_ARG, label + " @Native val rejects wrong empty array");
+    HOST_REQUIRE(yk_space_provide_ref(sp, "injected.names", "Array<String>", emptyRefs) == YK_OK);
+    HOST_REQUIRE(hosttest::loadVm(sp, "injected", "namespace injected\n@Native(\"injected.names\") val names: Array<String>\npublic fun size(): Int = names.size\n") == YK_OK);
+    HOST_EXPECT(hosttest::callInt(sp, "injected", "size") == 0, label + " @Native val accepts the original array");
+    HOST_EXPECT(call1(sp, "refs", "Array<String>", nullable, &r) == YK_ERR_INVALID_ARG, label + " wrong element nullability");
+    HOST_EXPECT(call1(sp, "refs", "Array<String>", emptyInts, &r) == YK_ERR_INVALID_ARG, label + " wrong element kind");
+    HOST_EXPECT(call1(sp, "takeMap", "std.Map<Int,String>", texts, &r) == YK_ERR_INVALID_ARG, label + " wrong container kind");
+    HOST_EXPECT(call1(sp, "fnarr", "Array<Fn(Int)->Int>", emptyInts, &r) == YK_ERR_INVALID_ARG, label + " wrong function array");
+    HOST_EXPECT(call1(sp, "takeWrap", "host_s.Wrap", ints, &r) == YK_ERR_INVALID_ARG, label + " wrong argument in embedded value");
+    HOST_EXPECT(call1(sp, "touchWrap", "host_s.OptionalWrap", ints, &r) == YK_ERR_INVALID_ARG, label + " wrong nullable embedded value");
+    HOST_EXPECT(hosttest::callInt(sp, "host_s", "count") == 0, label + " invalid arguments never entered the script");
+    HOST_EXPECT(call1(sp, "acceptNested", "Array<std.List<String?>>", nested, &r) == YK_OK && r == 0, label + " nested empty array");
+    HOST_EXPECT(call1(sp, "acceptNested", "Array<std.List<String?>>", other, &r) == YK_ERR_INVALID_ARG, label + " wrong nested nullability");
+    HOST_EXPECT(call1(sp, "acceptDuo", "host_s.Duo<String,String?>", duo, &r) == YK_OK && r == 1, label + " user class with two arguments");
+    HOST_EXPECT(call1(sp, "acceptDuo", "host_s.Duo<String,String?>", reversed, &r) == YK_ERR_INVALID_ARG, label + " reversed type arguments");
+    HOST_EXPECT(call1(sp, "receiverFn", "ReceiverFn(String)->Int", recv, &r) == YK_OK && r == 3, label + " receiver function");
+    HOST_EXPECT(call1(sp, "receiverFn", "ReceiverFn(String)->Int", plain, &r) == YK_ERR_INVALID_ARG, label + " ordinary function has no receiver");
+    HOST_EXPECT(call1(sp, "takeMap", "std.Map<Int,String>", mapIS, &r) == YK_OK, label + " round-trip map");
+    HOST_EXPECT(call1(sp, "optList", "std.List<String>?", nullptr, &r) == YK_OK, label + " nullable list accepts null");
     void* nullField = nullptr;
-    HOST_EXPECT(call1(sp, "touchWrap", "host_s.OptionalWrap", nullptr, &r) != YK_OK, label + " null field does not change parameter admission");
-    HOST_EXPECT(yk_space_call_method(sp, "host_s.OptionalWrap", &nullField, "touch", 0u, nullptr, "Int", nullptr, &r) != YK_OK, label + " null field does not change value receiver admission");
+    HOST_EXPECT(call1(sp, "touchWrap", "host_s.OptionalWrap", nullptr, &r) == YK_OK, label + " null field accepted");
+    HOST_EXPECT(yk_space_call_method(sp, "host_s.OptionalWrap", &nullField, "touch", 0u, nullptr, "Int", nullptr, &r) == YK_OK, label + " nullable field in value receiver");
+    HOST_REQUIRE(run_c11_concrete_types(sp, texts, ints, emptyRefs, emptyInts));
+    {
+        using Strings = yk::ArrayRef<std::string>;
+        yk::FuncHandle<int32_t(Strings)> take;
+        HOST_REQUIRE(yk::resolve_func(sp, "host_s", "refs", take) == YK_OK);
+        HOST_EXPECT(take.try_call(&r, Strings(static_cast<YkArray*>(someRefs))) == YK_OK && r == 7, label + " C++ typed handle");
+        HOST_EXPECT(take.try_call(&r, Strings(static_cast<YkArray*>(nullable))) == YK_ERR_INVALID_ARG, label + " C++ wrapper cannot change array identity");
+    }
 
     HOST_EXPECT(call1(sp, "list", "std.List<Int>", ints, &r) == YK_OK && r == 3, label + " List<Int> accepted");
     HOST_EXPECT(call1(sp, "list", "std.List<Int>", str, &r) != YK_OK, label + " String is not a List<Int>");
@@ -261,9 +314,15 @@ void runSigMode(const char* modeName, bool aot, const hosttest::BuiltModule& bm)
             HOST_EXPECT(call1(sp, "cbParam", "Fn(Array<String>)->Unit", cb, &r) == YK_OK && r == 1 && hostCalls == 1, label + " script passes Array<String> to the host callback");
             HOST_REQUIRE(yk_root_remove(sp, cb) == YK_OK);
         }
-        const YkHostFuncSig badSig{0u, 0u, nullptr, "Array<String>"};
-        YkClosure* bad = nullptr;
-        HOST_EXPECT(yk_closure_from_host(sp, &badSig, hostCb, &hostCalls, nullptr, 0u, nullptr, &bad) != YK_OK && bad == nullptr, label + " host closure returning Array<String> rejected");
+        const YkHostFuncSig producerSig{0u, 0u, nullptr, "Array<String>"};
+        YkClosure* make = nullptr;
+        void* supplied = emptyRefs;
+        HOST_REQUIRE(yk_closure_from_host(sp, &producerSig, returnArray, &supplied, nullptr, 0u, nullptr, &make) == YK_OK);
+        HOST_REQUIRE(yk_root_add(sp, make) == YK_OK);
+        HOST_EXPECT(call1(sp, "cbRet", "Fn()->Array<String>", make, &r) == YK_OK && r == 0, label + " host callback returning Array<String>");
+        supplied = nullable;
+        HOST_EXPECT(call1(sp, "cbRet", "Fn()->Array<String>", make, &r) == YK_ERR_PANIC, label + " host callback returning Array<String?> is rejected");
+        HOST_REQUIRE(yk_root_remove(sp, make) == YK_OK);
     }
     {
         const YkHostFuncSig sig{0u, 0u, nullptr, "Fn()->Array<String>"};
@@ -278,14 +337,16 @@ void runSigMode(const char* modeName, bool aot, const hosttest::BuiltModule& bm)
     {
         const YkHostFuncSig wrapSig{0u, 0u, nullptr, "host_s.Wrap"};
         void* w = nullptr;
-        HOST_EXPECT(yk_space_call(sp, "host_s", "makeWrap", &wrapSig, nullptr, &w) == YK_OK, label + " struct with an erased field returned to the host");
+        HOST_REQUIRE(yk_space_call(sp, "host_s", "makeWrap", &wrapSig, nullptr, &w) == YK_OK);
+        HOST_EXPECT(call1(sp, "takeWrap", "host_s.Wrap", w, &r) == YK_OK && r == 1, label + " embedded generic reference round-trip");
     }
     void* got = nullptr;
     HOST_EXPECT(yk_space_get_prop(sp, "host_s.Holder", holder, "names", "std.List<String>", &got) == YK_OK && got != nullptr, label + " property read flows script -> host");
-    HOST_EXPECT(yk_space_set_prop(sp, "host_s.Holder", holder, "names", "std.List<String>", &texts) != YK_OK, label + " property write flows host -> script");
+    HOST_EXPECT(yk_space_set_prop(sp, "host_s.Holder", holder, "names", "std.List<String>", &texts) == YK_OK, label + " property write");
     const char* lsT = "std.List<String>";
-    HOST_EXPECT(yk_space_call_method(sp, "host_s.Holder", holder, "setNames", 1u, &lsT, "Unit", &texts, nullptr) != YK_OK, label + " method parameter flows host -> script");
-    HOST_EXPECT(yk_space_call_method(sp, "host_s.Holder", holder, "size", 0u, nullptr, "Int", nullptr, &r) == YK_OK && r == 1, label + " receiver of the right type");
+    HOST_EXPECT(yk_space_call_method(sp, "host_s.Holder", holder, "setNames", 1u, &lsT, "Unit", &texts, nullptr) == YK_OK, label + " method accepts matching list");
+    HOST_EXPECT(yk_space_call_method(sp, "host_s.Holder", holder, "setNames", 1u, &lsT, "Unit", &ints, nullptr) == YK_ERR_INVALID_ARG, label + " method rejects wrong list");
+    HOST_EXPECT(yk_space_call_method(sp, "host_s.Holder", holder, "size", 0u, nullptr, "Int", nullptr, &r) == YK_OK && r == 2, label + " failed method did not overwrite list");
     HOST_EXPECT(yk_space_call_method(sp, "host_s.Holder", str, "size", 0u, nullptr, "Int", nullptr, &r) != YK_OK, label + " receiver of the wrong type");
 
     g_nativeRet = ints;
@@ -300,7 +361,7 @@ void runSigMode(const char* modeName, bool aot, const hosttest::BuiltModule& bm)
     g_nativeRet = emptyInts;
     HOST_EXPECT(hosttest::callInt(sp, "host_s", "useNarr") == 0, label + " @Native return empty Array<Int> accepted");
 
-    HOST_EXPECT(hosttest::callInt(sp, "host_s", "count") == 3, label + " rejected arguments never ran a function body (count " + std::to_string(hosttest::callInt(sp, "host_s", "count")) + ")");
+    HOST_EXPECT(hosttest::callInt(sp, "host_s", "count") == 12, label + " function body count after successful calls and two callback invocations");
     HOST_REQUIRE(yk_space_destroy(sp) == YK_OK);
 }
 
@@ -326,7 +387,7 @@ void u02GetPoints(YkSpace*, void*, void* ret) {
 
 /* U02 / D1 / D10：装载前登记与正式准入共用同一判据（三态：允许 / 拒绝 / 待取得声明），已知非法立即拒绝且不被 pending 掩盖 */
 void runDeferredAndPreloadContracts() {
-    // 1. 延迟构造参数为 List<String>? 且传 null：VM、AOT 文件与字节均须拒绝且不得执行构造或初始化
+    // 1. 延迟构造参数为 List<String>? 且传 null：VM、AOT 文件与字节均须接受并只构造一次
     {
         const std::string defSrc = R"(namespace deferred
 @Native("deferred.tick")
@@ -350,10 +411,9 @@ public fun observed(): Int = H.touched
             const char* t = "std.List<String>?";
             YkHostArg arg{YK_ARG_REF, t, nullptr, 0u};
             YkStatus planSt = yk_space_provide_construct(sp, "deferred.h", "deferred.Holder", 1u, &arg);
-            HOST_EXPECT(planSt == YK_ERR_INVALID_ARG, label + " deferred plan rejected immediately (st=" + std::to_string(static_cast<int>(planSt)) + ")");
-            HOST_EXPECT(hosttest::lastError(sp).find("erased") != std::string::npos, label + " diagnostic explains erasure: " + hosttest::lastError(sp));
+            HOST_EXPECT(planSt == YK_OK && g_u02Ticks == 0, label + " valid plan remains deferred");
             YkStatus loadSt = fromFile ? yk_space_load_module_file(sp, (isAot ? bm.ykn : bm.ykb).string().c_str(), nullptr, 0u) : yk_space_load_module(sp, hosttest::readBytes(bm.ykn).data(), hosttest::readBytes(bm.ykn).size(), nullptr, 0u);
-            HOST_EXPECT(loadSt != YK_OK && g_u02Ticks == 0, label + " constructor did not execute");
+            HOST_EXPECT(loadSt == YK_OK && g_u02Ticks == 1 && hosttest::callInt(sp, "deferred", "observed") == 1, label + " constructor ran once: " + hosttest::lastError(sp));
             HOST_REQUIRE(yk_space_destroy(sp) == YK_OK);
         }
     }
@@ -363,30 +423,30 @@ public fun observed(): Int = H.touched
         YkSpace* sp = hosttest::newVmSpace();
         const YkHostArg args[2] = {
             {YK_ARG_VALUE, "u02p.Point", &g_u02Ticks, sizeof(int32_t)},
-            {YK_ARG_REF, "std.List<String>?", nullptr, 0u},
+            {YK_ARG_REF, "std.List<String,Int>?", nullptr, 0u},
         };
         YkStatus st = yk_space_provide_construct(sp, "u02p.h", "u02p.Holder", 2u, args);
-        HOST_EXPECT(st == YK_ERR_INVALID_ARG && hosttest::lastError(sp).find("erased") != std::string::npos, "U02 pending arg must not mask illegal deferred ctor arg: " + hosttest::lastError(sp));
+        HOST_EXPECT(st == YK_ERR_INVALID_ARG && hosttest::lastError(sp).find("generic type") != std::string::npos, "U02 pending arg must not mask illegal deferred ctor arg: " + hosttest::lastError(sp));
 
-        const char* mixedParams[2] = {"u02p.Point", "Fn(std.List<String>)->Unit"};
+        const char* mixedParams[2] = {"u02p.Point", "Fn(std.List<String,Int>)->Unit"};
         const YkHostFuncSig badMixedSig{0u, 2u, mixedParams, "Unit"};
         st = yk_space_bind_native(sp, "u02p.badMixed", u02Tick, &badMixedSig);
-        HOST_EXPECT(st == YK_ERR_INVALID_ARG && hosttest::lastError(sp).find("erased") != std::string::npos, "U02 pending param must not mask illegal native param: " + hosttest::lastError(sp));
+        HOST_EXPECT(st == YK_ERR_INVALID_ARG && hosttest::lastError(sp).find("generic type") != std::string::npos, "U02 pending param must not mask illegal native param: " + hosttest::lastError(sp));
 
         const char* okParam = "u02p.Point";
-        const YkHostFuncSig badRetSig{0u, 1u, &okParam, "std.List<String>"};
+        const YkHostFuncSig badRetSig{0u, 1u, &okParam, "std.List<String,Int>"};
         st = yk_space_bind_native(sp, "u02p.badRet", u02Tick, &badRetSig);
-        HOST_EXPECT(st == YK_ERR_INVALID_ARG && hosttest::lastError(sp).find("erased") != std::string::npos, "U02 pending param must not mask illegal native return: " + hosttest::lastError(sp));
+        HOST_EXPECT(st == YK_ERR_INVALID_ARG && hosttest::lastError(sp).find("generic type") != std::string::npos, "U02 pending param must not mask illegal native return: " + hosttest::lastError(sp));
 
-        HOST_EXPECT(yk_space_provide_ref(sp, "u02p.badRef", "std.List<String>?", nullptr) == YK_ERR_INVALID_ARG, "U02 provide_ref rejects null List<String>?");
+        HOST_EXPECT(yk_space_provide_ref(sp, "u02p.badRef", "std.List<String,Int>?", nullptr) == YK_ERR_INVALID_ARG, "U02 provide_ref rejects wrong arity even for null");
         void* nullRef = nullptr;
-        HOST_EXPECT(yk_space_provide_val(sp, "u02p.badVal", "std.List<String>?", &nullRef, sizeof(nullRef)) == YK_ERR_INVALID_ARG, "U02 provide_val rejects null List<String>?");
+        HOST_EXPECT(yk_space_provide_val(sp, "u02p.badVal", "std.List<String,Int>?", &nullRef, sizeof(nullRef)) == YK_ERR_INVALID_ARG, "U02 provide_val rejects wrong arity even for null");
         HOST_REQUIRE(yk_space_destroy(sp) == YK_OK);
     }
 
-    // 3. 装载前登记含本模块 struct 的延迟构造（包含非法 Wrap 延迟拒绝、合法 Point 正例）
+    // 3. 引用可往返，含引用的结构体仍不允许绑定为原始布局
     {
-        const std::string badWrapSrc = R"(namespace u02w
+        const std::string wrapSource = R"(namespace u02w
 @Native("u02w.tick")
 fun tick(): Int
 public struct Wrap(public val xs: List<String>?)
@@ -397,7 +457,7 @@ public class Holder(public val w: Wrap) {
 val H: Holder
 public fun observed(): Int = H.touched
 )";
-        hosttest::BuiltModule bm = hosttest::buildModuleFiles("fixture_u02_wrap", "u02w", badWrapSrc);
+        hosttest::BuiltModule bm = hosttest::buildModuleFiles("fixture_u02_wrap", "u02w", wrapSource);
         for (bool isAot : {false, true}) {
             YkSpace* sp = isAot ? hosttest::newAotSpace() : hosttest::newVmSpace();
             g_u02Ticks = 0;
@@ -406,11 +466,11 @@ public fun observed(): Int = H.touched
             YkHostFieldSpec wf{"xs", "std.List<String>?", 0u, static_cast<uint32_t>(sizeof(void*)), static_cast<uint32_t>(alignof(void*))};
             YkHostTypeSpec ws{"u02w.Wrap", YK_HOST_TYPE_STRUCT, YK_HOST_BIND_RAW_LAYOUT, static_cast<uint32_t>(sizeof(void*)), static_cast<uint32_t>(alignof(void*)), 1u, &wf};
             HOST_REQUIRE(yk_space_bind_type(sp, &ws) == YK_OK);
-            void* nullPtr = nullptr;
-            YkHostArg arg{YK_ARG_VALUE, "u02w.Wrap", &nullPtr, sizeof(nullPtr)};
+            void* field = nullptr;
+            YkHostArg arg{YK_ARG_VALUE, "u02w.Wrap", &field, sizeof(field)};
             HOST_EXPECT(yk_space_provide_construct(sp, "u02w.h", "u02w.Holder", 1u, &arg) == YK_OK, "U02 unloaded struct arg deferred to preflight");
             YkStatus st = yk_space_load_module_file(sp, (isAot ? bm.ykn : bm.ykb).string().c_str(), nullptr, 0u);
-            HOST_EXPECT(st == YK_ERR_BAD_MODULE && g_u02Ticks == 0, std::string("U02 ") + (isAot ? "aot" : "vm") + " deferred ctor with Wrap(List<String>?) rejected before init: " + hosttest::lastError(sp));
+            HOST_EXPECT(st == YK_ERR_BAD_MODULE && g_u02Ticks == 0 && hosttest::lastError(sp).find("GC reference") != std::string::npos, "U02 deferred ctor rejects raw GC layout before init: " + hosttest::lastError(sp));
             HOST_REQUIRE(yk_space_destroy(sp) == YK_OK);
         }
     }
@@ -582,7 +642,7 @@ val ready = tick()
         HOST_REQUIRE(yk_space_destroy(sp) == YK_OK);
     }
 
-    // 7. 空 Array<Wrap> 与 List<Wrap>（Wrap 含擦除字段）仍须在签名阶段拒绝
+    // 7. 空数组元素为包含具体列表的值类型
     {
         const std::string wrapSrc = R"(namespace u02aw
 var calls: Int = 0
@@ -603,8 +663,8 @@ public fun takeWraps(a: Array<Wrap>): Int {
         const char* awT = "Array<u02aw.Wrap>";
         const YkHostFuncSig takeSig{0u, 1u, &awT, "Int"};
         int32_t out = -1;
-        HOST_EXPECT(yk_space_call(sp, "u02aw", "takeWraps", &takeSig, &emptyArr, &out) == YK_ERR_INVALID_ARG, "U02 empty Array<Wrap> rejected by signature flow");
-        HOST_EXPECT(hosttest::callInt(sp, "u02aw", "count") == 0, "U02 rejected Array<Wrap> never ran body");
+        HOST_EXPECT(yk_space_call(sp, "u02aw", "takeWraps", &takeSig, &emptyArr, &out) == YK_OK && out == 0, "U02 empty Array<Wrap> accepted");
+        HOST_EXPECT(hosttest::callInt(sp, "u02aw", "count") == 1, "U02 accepted Array<Wrap> ran body");
         HOST_REQUIRE(yk_root_remove(sp, emptyArr) == YK_OK);
         HOST_REQUIRE(yk_space_destroy(sp) == YK_OK);
     }

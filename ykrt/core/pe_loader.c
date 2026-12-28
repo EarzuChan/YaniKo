@@ -1,4 +1,5 @@
 #include "core/coro.h"
+#include "core/concrete.h"
 #include "core/image_meta.h"
 #include "core/space_internal.h"
 
@@ -27,7 +28,6 @@ struct YkLoadedImage {
     uint8_t sha256[32];
     size_t raw_size;
     const YkModuleDesc* desc;
-    const YkImageWitnessTable* witnesses;
 };
 
 static const uint8_t g_ykrt_runtime_token = 1u;
@@ -164,16 +164,11 @@ static float rt_fmodf_shim(float x, float y) {
     return fmodf(x, y);
 }
 
-static void fill_runtime_api(YkCoroRuntimeApi* table, uint32_t version, YkLoadedImage* img) {
+static void fill_runtime_api(YkCoroRuntimeApi* table, uint32_t version) {
     memset(table, 0, sizeof(*table));
-    YkRuntimeApi* api = &table->services.base;
+    YkRuntimeApi* api = &table->base;
     api->abi_version = version;
-    api->table_size = version == YK_CORO_ABI_VERSION ? (uint32_t)sizeof(*table) : (uint32_t)sizeof(table->services);
-    api->reserved0 = YK_IMAGE_SERVICES_TAG;
-#ifndef YK_M6EX2
-    table->services.intern_type_name = ykrt_intern_type_name;
-#endif
-    table->services.witnesses_out = &img->witnesses;
+    api->table_size = version == YK_CORO_ABI_VERSION ? (uint32_t)sizeof(*table) : (uint32_t)sizeof(table->base);
     if (version == YK_CORO_ABI_VERSION)
         ykrt_coro_init_api(&table->coro);
     api->runtime_token = &g_ykrt_runtime_token;
@@ -190,11 +185,13 @@ static void fill_runtime_api(YkCoroRuntimeApi* table, uint32_t version, YkLoaded
     api->panic = yk_panic;
 
     api->aot_alloc = yk_aot_alloc;
-#ifdef YK_M6EX2
     api->aot_alloc_context = yk_aot_alloc_context;
     api->type_context = yk_type_context;
+    api->compose_context = yk_compose_context;
+    api->owner_context = yk_owner_context;
+    api->project_context = yk_project_context;
+    api->bind_context = yk_bind_context;
     api->nullable_context = yk_nullable_context;
-#endif
     api->aot_raw_array_new = yk_aot_raw_array_new;
     api->raw_array_len = yk_raw_array_len;
     api->raw_array_data = yk_raw_array_data;
@@ -882,29 +879,27 @@ static int bind_image(YkSpace* space, YkLoadedImage* img, const uint8_t* base, Y
         return 0;
 
     YkCoroRuntimeApi api;
-    fill_runtime_api(&api, meta.abi_version, img);
-    YkRuntimeApi* prefix = &api.services.base;
+    fill_runtime_api(&api, meta.abi_version);
+    YkRuntimeApi* prefix = &api.base;
     const YkModuleDesc* desc = get_desc(prefix);
-    if (!desc && meta.abi_version == YK_RUNTIME_ABI_VERSION) {
-        /* 原版映像在绑定前要求精确的短表大小。仅为普通 ABI 29 再提供一次短表 */
-        prefix->table_size = (uint32_t)sizeof(*prefix);
-        prefix->reserved0 = 0;
-        img->witnesses = NULL;
-        desc = get_desc(prefix);
-    }
     if (!validate_module_desc(space, base, desc, &meta))
         return 0;
-    const YkImageWitnessTable* table = img->witnesses;
-    if ((!table && meta.abi_version == YK_CORO_ABI_VERSION) || (table && table->count && !table->fields)) {
-        ykrt_space_set_error(space, "invalid module descriptor: missing witness field table");
-        return 0;
-    }
-    if (table) {
-        for (uint32_t i = 0; i < table->count; ++i) {
-            const YkImageWitnessField* field = &table->fields[i];
-            const YkTypeDesc* td = desc->type_descs && field->type_index < desc->type_desc_count ? desc->type_descs[field->type_index] : NULL;
-            if (!td || td->kind != YK_TYPE_CLASS || td->module_td_index != field->type_index || field->offset < sizeof(YkObjHeader) || (uint64_t)field->offset + sizeof(YkTypeWitness) > td->heap_size) {
-                ykrt_space_set_error(space, "invalid module descriptor: invalid witness field");
+    for (uint32_t i = 0; i < desc->type_desc_count; ++i) {
+        if (!desc->type_descs || !desc->type_descs[i] || !ykrt_validate_projection(desc->type_descs[i])) {
+            ykrt_space_set_error(space, "invalid module descriptor: invalid type projection");
+            return 0;
+        }
+        const YkTypeDesc* td = desc->type_descs[i];
+        const uint32_t* offsets = td->context_offsets;
+        if (!offsets)
+            continue;
+        if (td->kind != YK_TYPE_CLASS || td->module_td_index != i || *offsets > td->heap_size / sizeof(YkTypeContext)) {
+            ykrt_space_set_error(space, "invalid module descriptor: invalid context field count");
+            return 0;
+        }
+        for (uint32_t j = 1; j <= *offsets; ++j) {
+            if (offsets[j] < sizeof(YkObjHeader) || (uint64_t)offsets[j] + sizeof(YkTypeContext) > td->heap_size) {
+                ykrt_space_set_error(space, "invalid module descriptor: invalid context field");
                 return 0;
             }
         }
@@ -1307,10 +1302,6 @@ void ykrt_image_release(YkLoadedImage* image) {
     if (to_destroy != NULL) {
         destroy_image_backing(to_destroy);
     }
-}
-
-const YkImageWitnessTable* ykrt_image_witnesses(const YkLoadedImage* image) {
-    return image ? image->witnesses : NULL;
 }
 
 const YkModuleDesc* ykrt_image_desc(const YkLoadedImage* image) {

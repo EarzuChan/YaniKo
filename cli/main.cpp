@@ -263,7 +263,10 @@ bool resolveImageSupportObj(const SdkPaths& sdk, const yk::cli::LlvmToolchain& l
     std::string cachedName = "ykimage_support_" + std::string(arch == yk::cli::TargetArch::Arm64 ? "arm64" : "x64") + "_abi" + std::to_string(YK_RUNTIME_ABI_VERSION) + "_exp" + std::to_string(YK_CORO_ABI_VERSION) + ".obj";
     std::filesystem::path cachedObj = sdk.cacheDir / cachedName;
     std::vector<std::filesystem::path> deps = {
-        sdk.imageSupportSrc, sdk.includeDir / "yaniko" / "aot.h", sdk.includeDir / "yaniko" / "runtime.h", sdk.includeDir / "yaniko" / "detail" / "image_services.h", sdk.includeDir / "yaniko" / "detail" / "coroutine.h",
+        sdk.imageSupportSrc,
+        sdk.includeDir / "yaniko" / "aot.h",
+        sdk.includeDir / "yaniko" / "runtime.h",
+        sdk.includeDir / "yaniko" / "detail" / "coroutine.h",
     };
     if (isFileNewerOrMissing(cachedObj, deps)) {
         if (!yk::cli::compileImageSupportObj(llvmTc, sdk.imageSupportSrc, cachedObj, sdk.includeDir, err)) {

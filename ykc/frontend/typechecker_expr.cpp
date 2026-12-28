@@ -3584,6 +3584,7 @@ std::unique_ptr<HirExpr> TypeChecker::checkWhenExpr(const AstExpr& expr, TypeId 
                             } else {
                                 wb = classifyCurrentFuncTypeName(ac.typeAnnot);
                             }
+                            hc.targetSym = checkTargetSymType(ac.typeAnnot, targetT, false);
                             if (wb.callerTypeParamIndex >= 0) {
                                 hc.witnessTypeParamIndex = wb.callerTypeParamIndex;
                                 hc.witnessSiteNullable = wb.derivedNullable;
@@ -4193,7 +4194,7 @@ std::unique_ptr<HirExpr> TypeChecker::checkArrayCtor(const AstExpr& expr, TypeId
         if (!m_types.isValid(arrTid)) {
             return errOut();
         }
-        return withArraySym(buildArrayAllocHir(arrTid, std::move(sizeHir), expr.loc));
+        return withArraySym(buildArrayAllocHir(arrTid, std::move(sizeHir), expr.loc, elemSym));
     }
 
     if (!argViews[1].name.empty() && argViews[1].name != "init") {
@@ -4281,7 +4282,7 @@ std::unique_ptr<HirExpr> TypeChecker::checkArrayCtor(const AstExpr& expr, TypeId
             return errOut();
         }
         if (isPureZeroInitExpr(lamBody.get()) && isZeroInitializableType(elemType, m_currentFile)) {
-            return withArraySym(buildArrayAllocHir(arrTid, std::move(sizeHir), expr.loc));
+            return withArraySym(buildArrayAllocHir(arrTid, std::move(sizeHir), expr.loc, elemSym));
         }
 
         auto blk = std::make_unique<HirExpr>();
@@ -4292,7 +4293,7 @@ std::unique_ptr<HirExpr> TypeChecker::checkArrayCtor(const AstExpr& expr, TypeId
         uint32_t nLocal = allocLocalId();
         blk->stmts.push_back(makeVarDecl(nLocal, "__arr_n", m_types.intType(), true, std::move(sizeHir), expr.loc));
         uint32_t arrLocal = allocLocalId();
-        blk->stmts.push_back(makeVarDecl(arrLocal, "__arr", arrTid, true, buildArrayAllocHir(arrTid, makeLocalRef(nLocal, m_types.intType(), expr.loc), expr.loc), expr.loc));
+        blk->stmts.push_back(makeVarDecl(arrLocal, "__arr", arrTid, true, buildArrayAllocHir(arrTid, makeLocalRef(nLocal, m_types.intType(), expr.loc), expr.loc, elemSym), expr.loc));
         uint32_t idxLocal = allocLocalId();
         blk->stmts.push_back(makeVarDecl(idxLocal, "__arr_i", m_types.intType(), false, makeIntLit(0ULL, expr.loc), expr.loc));
 
@@ -4391,7 +4392,7 @@ std::unique_ptr<HirExpr> TypeChecker::checkArrayCtor(const AstExpr& expr, TypeId
     uint32_t nLocal = allocLocalId();
     blk->stmts.push_back(makeVarDecl(nLocal, "__arr_n", m_types.intType(), true, std::move(sizeHir), expr.loc));
     uint32_t arrLocal = allocLocalId();
-    blk->stmts.push_back(makeVarDecl(arrLocal, "__arr", arrTid, true, buildArrayAllocHir(arrTid, makeLocalRef(nLocal, m_types.intType(), expr.loc), expr.loc), expr.loc));
+    blk->stmts.push_back(makeVarDecl(arrLocal, "__arr", arrTid, true, buildArrayAllocHir(arrTid, makeLocalRef(nLocal, m_types.intType(), expr.loc), expr.loc, elemSym), expr.loc));
     uint32_t fnLocal = allocLocalId();
     blk->stmts.push_back(makeVarDecl(fnLocal, "__arr_fn", fnType, true, std::move(fnHir), argViews[1].loc));
     uint32_t idxLocal = allocLocalId();
@@ -6046,6 +6047,9 @@ std::unique_ptr<HirExpr> TypeChecker::checkCallExpr(const AstExpr& expr, TypeId 
                 diagError(m_currentFile, expr.callArgs[0].loc, "'rawArrayAlloc' length must have type 'Int', got '" + m_types.nameOf(out->operand->type) + "'");
             }
             out->type = m_types.internRawArray(elemType);
+            const auto elemSym = declaredElemSymType(expr, expectedType);
+            if (m_symTypes.isValid(elemSym))
+                out->castTargetSym = m_symTypes.internRawArray(elemSym);
             return out;
         }
         if (name == "rawArrayCopy") {
@@ -6158,7 +6162,7 @@ std::unique_ptr<HirExpr> TypeChecker::checkCallExpr(const AstExpr& expr, TypeId 
                 out->type = m_types.invalidType();
                 return out;
             }
-            return buildArrayAllocHir(arrTid, std::move(out->operand), expr.loc);
+            return buildArrayAllocHir(arrTid, std::move(out->operand), expr.loc, declaredElemSymType(expr, expectedType));
         }
         if (name == "rawAsRawArray") {
             const FileScope* rawFs = fileScopeByPath(m_currentFile);
@@ -9014,9 +9018,7 @@ std::unique_ptr<HirExpr> TypeChecker::checkTypeCheckExpr(const AstExpr& expr) {
             }
         }
         checkTypeCheckAndCastTargetAllowed(targetT, expr.loc, expr.isNegatedCheck ? "!is" : "is");
-        if (varOrd < 0 && !canInferSharedGenericTargetFromStatic(lhs->type, targetT)) {
-            diagError(m_currentFile, expr.loc, "cannot check for instance of erased generic type '" + m_types.nameOf(targetT) + "'; type arguments cannot be inferred from static type '" + m_types.nameOf(lhs->type) + "'");
-        } else if (!checkStaticTypeRelation(lhs->type, targetT, varOrd)) {
+        if (!checkStaticTypeRelation(lhs->type, targetT, varOrd)) {
             if (m_inGenericInstantiation) {
                 bool keepForRefWitness = varOrd < 0 && wb.callerTypeParamIndex >= 0 && (m_types.isReference(lhs->type) || lhs->type == m_types.nullableNothingType()) && m_types.isReference(targetT);
                 if (!keepForRefWitness) {
@@ -9070,8 +9072,6 @@ std::unique_ptr<HirExpr> TypeChecker::checkTypeCastExpr(const AstExpr& expr) {
         if (asVariant) {
             diagError(m_currentFile, expr.loc, "enum variant '" + expr.targetType.name + "' is not a standalone type and cannot be used with 'as'/'as?'; use 'is' or 'when' instead");
             targetT = INVALID_TYPE_ID;
-        } else if (!canInferSharedGenericTargetFromStatic(lhs->type, targetT)) {
-            diagError(m_currentFile, expr.loc, "cannot cast to erased generic type '" + m_types.nameOf(targetT) + "'; type arguments cannot be inferred from static type '" + m_types.nameOf(lhs->type) + "'");
         } else if (!checkStaticTypeRelation(lhs->type, targetT, -1)) {
             diagError(m_currentFile, expr.loc, "impossible cast from '" + m_types.nameOf(lhs->type) + "' to '" + m_types.nameOf(targetT) + "'");
         }
@@ -9095,6 +9095,7 @@ std::unique_ptr<HirExpr> TypeChecker::checkTypeCastExpr(const AstExpr& expr) {
     }
     if (m_symTypeActive && m_types.isValid(out->type) && !asVariant) {
         SymTypeId tSym = resolveSymTypeName(expr.targetType, m_currentFile);
+        out->castTargetSym = tSym;
         if (m_symTypes.isValid(tSym)) {
             out->symType = expr.isSafeCast ? m_symTypes.internNullable(tSym) : tSym;
         } else {

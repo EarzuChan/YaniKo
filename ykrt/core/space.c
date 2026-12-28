@@ -5,6 +5,7 @@
 #include "core/type_sig.h"
 #include "core/module_instance.h"
 #include "core/space_internal.h"
+#include "core/concrete.h"
 #include "core/yklib_format.h"
 #include "yaniko/detail/type_id.h"
 
@@ -406,9 +407,6 @@ YkStatus yk_space_destroy(YkSpace* space) {
     ykrt_host_destroy_space_bindings(space);
     ykrt_gc_destroy_roots(space);
     free(space->host_contexts);
-#ifndef YK_M6EX2
-    ykrt_free_type_names(space);
-#endif
     free(space);
     return YK_OK;
 }
@@ -1633,28 +1631,26 @@ YkStatus ykrt_space_validate_and_bind_host_contracts(YkSpace* space, const char*
             return YK_ERR_BAD_MODULE;
         }
         for (uint32_t pi = 0u; pi < req->param_count; ++pi) {
-            if (req->param_type_sigs[pi] == NULL || !ykrt_type_sig_same_cstr(found->param_types[pi], req->param_type_sigs[pi])) {
+            if (req->param_type_sigs[pi] == NULL || strcmp(found->param_types[pi], req->param_type_sigs[pi]) != 0) {
                 ykrt_space_format_error(space, "native '%s' parameter #%u type mismatch in module '%s': host bound '%s', module requires '%s'", req->name, (unsigned)pi, module_name, found->param_types[pi],
                                         req->param_type_sigs[pi] != NULL ? req->param_type_sigs[pi] : "<null>");
                 return YK_ERR_BAD_MODULE;
             }
         }
-        if (!ykrt_type_sig_same_cstr(found->return_type, req->ret_type_sig)) {
+        if (strcmp(found->return_type, req->ret_type_sig) != 0) {
             ykrt_space_format_error(space, "native '%s' return type mismatch in module '%s': host bound '%s', module requires '%s'", req->name, module_name, found->return_type, req->ret_type_sig);
             return YK_ERR_BAD_MODULE;
         }
-        if (ykrt_admit_func_sig_in_scope(space, req->name, &scope, req->param_count, req->param_type_sigs, req->ret_type_sig, 0, 0) != YK_OK) {
-            return YK_ERR_BAD_MODULE;
-        }
-        for (uint32_t pi = 0u; pi < req->param_count; ++pi) {
-            YkStatus vst = ykrt_host_types_check_value_sig(space, &scope, "@Native", req->name, req->param_type_sigs[pi], strlen(req->param_type_sigs[pi]));
-            if (vst != YK_OK) {
+        /* 文本逐段匹配后各解析一次，同一棵树用于按流向准入和按值布局核对 */
+        for (uint32_t pi = 0u; pi <= req->param_count; ++pi) {
+            int result = pi == req->param_count;
+            const char* text = result ? req->ret_type_sig : req->param_type_sigs[pi];
+            YkTypeSig ts;
+            if (ykrt_parse_host_sig(space, req->name, &scope, text, result ? YKRT_FLOW_HOST_TO_SCRIPT : YKRT_FLOW_SCRIPT_TO_HOST, &ts) != YK_OK)
+                return YK_ERR_BAD_MODULE;
+            YkStatus vst = ykrt_host_types_check_value_node(space, &scope, "@Native", req->name, &ts, &ts.nodes[0]);
+            if (vst != YK_OK)
                 return vst;
-            }
-        }
-        YkStatus rvst = ykrt_host_types_check_value_sig(space, &scope, "@Native", req->name, req->ret_type_sig, strlen(req->ret_type_sig));
-        if (rvst != YK_OK) {
-            return rvst;
         }
         if (out_bound_natives != NULL) {
             out_bound_natives[ni].fn = found->fn;
@@ -3449,6 +3445,20 @@ YkStatus ykrt_run_protected_closure_entry(YkSpace* space, YkClosure* closure, vo
     return YK_OK;
 }
 
+/* 成员调用没有持久句柄，单次解析的同一棵树用于准入、计算槽位和检查实际值 */
+static YkStatus check_member_arg(YkSpace* space, const char* label, const char* text, const void* args, size_t* src_off, YkSigAbiLayout* layout) {
+    YkTypeSig ts;
+    if (ykrt_parse_host_sig(space, label, NULL, text, YKRT_FLOW_HOST_TO_SCRIPT, &ts) != YK_OK)
+        return YK_ERR_INVALID_ARG;
+    if (!ykrt_type_sig_node_layout(space, NULL, &ts, &ts.nodes[0], 0u, layout)) {
+        ykrt_space_format_error(space, "cannot resolve ABI layout for '%s' in '%s'", text, label);
+        return YK_ERR_INVALID_ARG;
+    }
+    size_t off = align_up_abi(*src_off, layout->align ? layout->align : 1u);
+    *src_off = off + (layout->size ? layout->size : 1u);
+    return ykrt_validate_host_node(space, label, &ts, &ts.nodes[0], (const uint8_t*)args + off);
+}
+
 /* 宿主成员入口的接收者与参数、字段一样经结构化签名核验：对象须属于本空间且为该类型实例，值类型接收者逐字段核对（含闭包签名） */
 static YkStatus validate_host_receiver(YkSpace* space, const YkTypeContractDesc* contract, const void* instance_or_value) {
     if (instance_or_value == NULL) {
@@ -3462,10 +3472,9 @@ static YkStatus validate_host_receiver(YkSpace* space, const YkTypeContractDesc*
     const void* slot = (contract->kind == (uint8_t)YK_HOST_TYPE_CLASS) ? (const void*)&instance_or_value : instance_or_value;
     char label[300];
     snprintf(label, sizeof(label), "receiver of '%s'", contract->qualified_name);
-    if (ykrt_admit_value_sig(space, label, contract->qualified_name, strlen(contract->qualified_name), YKRT_FLOW_HOST_TO_SCRIPT) != YK_OK) {
-        return YK_ERR_INVALID_ARG;
-    }
-    return ykrt_validate_host_arg_or_error(space, label, contract->qualified_name, strlen(contract->qualified_name), slot);
+    size_t off = 0u;
+    YkSigAbiLayout layout;
+    return check_member_arg(space, label, contract->qualified_name, slot, &off, &layout);
 }
 
 YkStatus ykrt_run_protected_export_call(YkSpace* space, int is_aot, const YkModuleDesc* aot_desc, const char* vm_mod_name, const char* symbol_key, void* args, void* ret, void* heap_args_to_free) {
@@ -3546,25 +3555,12 @@ YkStatus yk_space_construct(YkSpace* space, const char* qualified_type_name, uin
         ykrt_space_format_error(space, "cannot invoke constructor of '%s' directly from host because it requires a compiler plugin hidden context parameter", qualified_type_name);
         return YK_ERR_INVALID_ARG;
     }
-    if (ykrt_admit_func_sig(space, qualified_type_name, param_count, param_types, NULL, 1) != YK_OK) {
-        return YK_ERR_INVALID_ARG;
-    }
-
     size_t src_off = 0u;
     for (uint32_t pi = 0u; pi < param_count; ++pi) {
         YkSigAbiLayout layout;
-        if (!ykrt_resolve_sig_abi_layout(space, NULL, 0u, NULL, param_types[pi], strlen(param_types[pi]), 0u, &layout)) {
-            ykrt_space_format_error(space, "cannot resolve ABI layout for parameter #%u ('%s') of '%s'", (unsigned)pi, param_types[pi], qualified_type_name);
-            return YK_ERR_INVALID_ARG;
-        }
-        uint32_t al = layout.align > 0u ? layout.align : 1u;
-        uint32_t sz = layout.size > 0u ? layout.size : 1u;
-        src_off = align_up_abi(src_off, (size_t)al);
-        YkStatus vst = ykrt_validate_host_arg_or_error(space, qualified_type_name, param_types[pi], strlen(param_types[pi]), (const uint8_t*)args + src_off);
-        if (vst != YK_OK) {
-            return vst;
-        }
-        src_off += (size_t)sz;
+        YkStatus st = check_member_arg(space, qualified_type_name, param_types[pi], args, &src_off, &layout);
+        if (st != YK_OK)
+            return st;
     }
 
     return ykrt_run_protected_export_call(space, is_aot, aot_desc, vm_mod_name, matched->export_symbol_key, param_count > 0u ? args : NULL, out_result, NULL);
@@ -3680,19 +3676,11 @@ YkStatus yk_space_set_prop(YkSpace* space, const char* qualified_type_name, void
         ykrt_space_format_error(space, "cannot write property '%s.%s' directly from host because its setter requires a compiler plugin hidden context parameter", qualified_type_name, prop_name);
         return YK_ERR_INVALID_ARG;
     }
-    if (ykrt_admit_value_sig(space, prop_name, prop->type_sig, strlen(prop->type_sig), YKRT_FLOW_HOST_TO_SCRIPT) != YK_OK) {
-        return YK_ERR_INVALID_ARG;
-    }
-
+    size_t src_off = 0u;
     YkSigAbiLayout val_layout;
-    if (!ykrt_resolve_sig_abi_layout(space, NULL, 0u, NULL, prop->type_sig, strlen(prop->type_sig), 0u, &val_layout)) {
-        ykrt_space_format_error(space, "cannot resolve ABI layout for property '%s.%s' ('%s')", qualified_type_name, prop_name, prop->type_sig);
-        return YK_ERR_INVALID_ARG;
-    }
-    YkStatus vst = ykrt_validate_host_arg_or_error(space, qualified_type_name, prop->type_sig, strlen(prop->type_sig), in_val);
-    if (vst != YK_OK) {
+    YkStatus vst = check_member_arg(space, prop_name, prop->type_sig, in_val, &src_off, &val_layout);
+    if (vst != YK_OK)
         return vst;
-    }
 
     /* class setter 与 struct mutating setter 的首参在导出帧中均为 void* 指针（对象指针或 struct 存储地址） */
     uint32_t val_al = val_layout.align > 0u ? val_layout.align : 1u;
@@ -3796,7 +3784,7 @@ YkStatus yk_space_call_method(YkSpace* space, const char* qualified_type_name, v
         return YK_ERR_INVALID_ARG;
     }
 
-    if (ykrt_admit_func_sig(space, method_name, param_count, param_types, expected_ret_type, 1) != YK_OK) {
+    if (ykrt_admit_value_sig(space, method_name, expected_ret_type, strlen(expected_ret_type), YKRT_FLOW_SCRIPT_TO_HOST) != YK_OK) {
         return YK_ERR_INVALID_ARG;
     }
     int recv_is_ptr = (contract->kind == (uint8_t)YK_HOST_TYPE_CLASS || matched->is_mutating != 0u);
@@ -3813,25 +3801,13 @@ YkStatus yk_space_call_method(YkSpace* space, const char* qualified_type_name, v
         }
     }
     for (uint32_t pi = 0u; pi < param_count; ++pi) {
-        if (!ykrt_resolve_sig_abi_layout(space, NULL, 0u, NULL, param_types[pi], strlen(param_types[pi]), 0u, &layouts[pi])) {
-            if (layouts != stack_layouts) {
+        YkStatus st = check_member_arg(space, method_name, param_types[pi], args, &src_off, &layouts[pi]);
+        if (st != YK_OK) {
+            if (layouts != stack_layouts)
                 free(layouts);
-            }
-            ykrt_space_format_error(space, "cannot resolve ABI layout for parameter #%u ('%s') of '%s.%s'", (unsigned)pi, param_types[pi], qualified_type_name, method_name);
-            return YK_ERR_INVALID_ARG;
+            return st;
         }
-        uint32_t al = layouts[pi].align > 0u ? layouts[pi].align : 1u;
-        uint32_t sz = layouts[pi].size > 0u ? layouts[pi].size : 1u;
-        src_off = align_up_abi(src_off, (size_t)al);
-        YkStatus vst = ykrt_validate_host_arg_or_error(space, method_name, param_types[pi], strlen(param_types[pi]), (const uint8_t*)args + src_off);
-        if (vst != YK_OK) {
-            if (layouts != stack_layouts) {
-                free(layouts);
-            }
-            return vst;
-        }
-        src_off += (size_t)sz;
-        dst_off = align_up_abi(dst_off, (size_t)al) + (size_t)sz;
+        dst_off = align_up_abi(dst_off, layouts[pi].align ? layouts[pi].align : 1u) + (layouts[pi].size ? layouts[pi].size : 1u);
     }
 
     _Alignas(16) uint8_t stack_buf[512];
@@ -4534,6 +4510,7 @@ static const YkTypeDesc* get_or_create_pure_value_array_desc(YkSpace* space, con
     entry->desc.type_id = ykrt_compute_array_class_type_id(elem_sig, elem_len);
     entry->desc.name = entry->runtime_name;
     entry->desc.kind = YK_TYPE_RAW_ARRAY;
+    entry->desc.projection_sig = "Array/1;";
     entry->desc.size = (uint32_t)sizeof(void*);
     entry->desc.align = (uint32_t)_Alignof(void*);
     entry->desc.heap_size = (uint32_t)sizeof(YkRawArray);
@@ -4548,6 +4525,9 @@ void ykrt_space_upgrade_array_descs(YkSpace* space) {
     if (space == NULL || space->synth_array_desc_count == 0u || space->gc_objects == NULL) {
         return;
     }
+    /* 一个合成描述符只对应一种纯值数组。每种先取得一个候选绑定，整批就绪后才改对象头
+     * 合成描述符由空间持有，预备失败仍可继续使用，在后续装载时重试 */
+    YkConcreteBinding** pending = NULL;
     for (uint32_t si = 0u; si < space->synth_array_desc_count; ++si) {
         const YkSynthArrayDescEntry* entry = space->synth_array_descs[si];
         if (entry == NULL || entry->elem_type_sig == NULL) {
@@ -4557,34 +4537,66 @@ void ykrt_space_upgrade_array_descs(YkSpace* space) {
         if (full_td == NULL) {
             continue;
         }
-        YkObjHeader* cur = space->gc_objects;
-        while (cur != NULL) {
-            const YkTypeDesc* cur_td = ykrt_obj_type_desc(cur);
-            if (cur_td == &entry->desc) {
-                ykrt_obj_set_desc(cur, full_td);
+        for (YkObjHeader* cur = space->gc_objects; cur; cur = ykrt_gc_next(cur)) {
+            YkConcreteBinding* old = ykrt_obj_binding(cur);
+            if (!old || old->layout != &entry->desc)
+                continue;
+            if (!pending) {
+                pending = (YkConcreteBinding**)calloc(space->synth_array_desc_count, sizeof(*pending));
+                if (!pending) {
+                    ykrt_space_set_error(space, "out of memory preparing array descriptor upgrade");
+                    return;
+                }
             }
-            cur = cur->gc_next;
+            if (full_td->elem_stride != entry->desc.elem_stride) {
+                ykrt_space_set_error(space, "incompatible array element stride");
+                goto cleanup;
+            }
+            if (ykrt_acquire_binding(space, old->type, full_td, &pending[si]) != YK_OK)
+                goto cleanup;
+            break;
         }
     }
+    if (!pending)
+        return;
+    for (uint32_t si = 0u; si < space->synth_array_desc_count; ++si) {
+        YkConcreteBinding* next = pending[si];
+        if (!next)
+            continue;
+        for (YkObjHeader* cur = space->gc_objects; cur; cur = ykrt_gc_next(cur)) {
+            YkConcreteBinding* old = ykrt_obj_binding(cur);
+            if (old && old->layout == &space->synth_array_descs[si]->desc) {
+                ++next->refs;
+                ykrt_obj_set_binding(cur, next);
+                ykrt_release_binding(old);
+            }
+        }
+    }
+cleanup:
+    for (uint32_t si = 0u; si < space->synth_array_desc_count; ++si)
+        ykrt_release_binding(pending[si]);
+    free(pending);
 }
 
-static YkStatus validate_pure_value_array_elem(YkSpace* space, const char* elem_sig, size_t elem_len, int require_host_bound, uint32_t* out_size, uint32_t* out_align, const YkTypeContractDesc** out_contract) {
+static YkStatus validate_pure_value_array_elem(YkSpace* space, const YkTypeSig* sig, const YkSigNode* elem, int require_host_bound, uint32_t* out_size, uint32_t* out_align, const YkTypeContractDesc** out_contract) {
     if (out_contract != NULL) {
         *out_contract = NULL;
     }
-    if (elem_sig == NULL || elem_len == 0u || elem_len >= 512u) {
+    size_t elem_len = elem->text_len;
+    if (elem_len >= 512u) {
         ykrt_space_set_error(space, "invalid empty or oversized element type signature");
         return YK_ERR_INVALID_ARG;
     }
-    if (ykrt_is_builtin_pure_value_prim_sig(elem_sig, elem_len, out_size, out_align)) {
+    if (elem->kind == YK_SIGK_PRIM) {
+        *out_size = elem->prim_size;
+        *out_align = elem->prim_align;
         return YK_OK;
     }
     char qbuf[512];
-    memcpy(qbuf, elem_sig, elem_len);
+    memcpy(qbuf, sig->text + elem->text_off, elem_len);
     qbuf[elem_len] = '\0';
 
-    if (strcmp(qbuf, "String") == 0 || strcmp(qbuf, "AnyRef") == 0 || strcmp(qbuf, "NativeHandle") == 0 || strcmp(qbuf, "Unit") == 0 || strcmp(qbuf, "Nothing") == 0 || qbuf[elem_len - 1u] == '?' || strncmp(qbuf, "Fn(", 3u) == 0 ||
-        strncmp(qbuf, "Array<", 6u) == 0 || strncmp(qbuf, "RawArray<", 9u) == 0 || strncmp(qbuf, "InlineArray<", 12u) == 0 || strncmp(qbuf, "Range<", 6u) == 0 || strchr(qbuf, '<') != NULL || strchr(qbuf, '.') == NULL) {
+    if (elem->kind != YK_SIGK_NOMINAL) {
         ykrt_space_format_error(space, "element type '%s' is not a direct-memory-compatible pure value type for host Array<T> access", qbuf);
         return YK_ERR_DENIED;
     }
@@ -4617,26 +4629,28 @@ static YkStatus validate_pure_value_array_elem(YkSpace* space, const char* elem_
     return YK_OK;
 }
 
+/* 直接访问入口只传入元素名，先还原完整签名，准入、分配与判定共用其节点 */
+typedef struct YkHostArraySig {
+    YkTypeSig tree;
+    char text[512u + sizeof("Array<>")];
+} YkHostArraySig;
+
+static YkStatus parse_host_array(YkSpace* space, const char* elem, YkHostArraySig* sig, uint32_t* size, uint32_t* align) {
+    if (strlen(elem) >= 512u) {
+        ykrt_space_set_error(space, "oversized element type signature");
+        return YK_ERR_INVALID_ARG;
+    }
+    int len = snprintf(sig->text, sizeof(sig->text), "Array<%s>", elem);
+    if (len < 0 || !ykrt_type_sig_parse(sig->text, (size_t)len, &sig->tree) || sig->tree.nodes[0].kind != YK_SIGK_ARRAY) {
+        ykrt_space_format_error(space, "invalid array element type '%s'", elem);
+        return YK_ERR_DENIED;
+    }
+    return validate_pure_value_array_elem(space, &sig->tree, ykrt_type_sig_child(&sig->tree, &sig->tree.nodes[0], 0u), 1, size, align, NULL);
+}
+
 YkArray* yk_byte_array_new(YkSpace* space, const uint8_t* initial_data, int32_t length) {
-    if (space == NULL) {
-        return NULL;
-    }
-    if (ykrt_space_check_thread_access(space) != YK_OK) {
-        return NULL;
-    }
-    if (length < 0) {
-        ykrt_space_set_error(space, "negative byte array length");
-        return NULL;
-    }
-    const YkTypeDesc* td = get_or_create_pure_value_array_desc(space, "UByte", 5u, 1u, 1u);
-    if (td == NULL) {
-        return NULL;
-    }
-    YkRawArray* raw = yk_raw_array_new(space, td, length);
-    if (length > 0 && initial_data != NULL) {
-        memcpy((uint8_t*)raw + raw->data_offset, initial_data, (size_t)(uint32_t)length);
-    }
-    return (YkArray*)raw;
+    YkArray* arr = NULL;
+    return yk_array_new_values(space, "UByte", length, initial_data, &arr) == YK_OK ? arr : NULL;
 }
 
 YkStatus yk_array_new_values(YkSpace* space, const char* elem_type_sig, int32_t length, const void* initial_data, YkArray** out_array) {
@@ -4655,18 +4669,21 @@ YkStatus yk_array_new_values(YkSpace* space, const char* elem_type_sig, int32_t 
         ykrt_space_set_error(space, "negative array length");
         return YK_ERR_INVALID_ARG;
     }
-    size_t sig_len = strlen(elem_type_sig);
+    YkHostArraySig sig;
     uint32_t elem_size = 0u;
     uint32_t elem_align = 0u;
-    YkStatus vst = validate_pure_value_array_elem(space, elem_type_sig, sig_len, 1, &elem_size, &elem_align, NULL);
+    YkStatus vst = parse_host_array(space, elem_type_sig, &sig, &elem_size, &elem_align);
     if (vst != YK_OK) {
         return vst;
     }
-    const YkTypeDesc* td = get_or_create_pure_value_array_desc(space, elem_type_sig, sig_len, elem_size, elem_align);
+    const YkTypeDesc* td = get_or_create_pure_value_array_desc(space, elem_type_sig, strlen(elem_type_sig), elem_size, elem_align);
     if (td == NULL) {
         return YK_ERR_OOM;
     }
     YkRawArray* raw = yk_raw_array_new(space, td, length);
+    vst = ykrt_bind_host_array(space, raw, &sig.tree, &sig.tree.nodes[0]);
+    if (vst != YK_OK)
+        return vst;
     if (length > 0 && initial_data != NULL && td->elem_stride > 0u) {
         memcpy((uint8_t*)raw + raw->data_offset, initial_data, (size_t)(uint32_t)length * (size_t)td->elem_stride);
     }
@@ -4738,16 +4755,15 @@ static void* access_pure_value_array_data(YkSpace* space, YkArray* arr, const ch
         ykrt_space_set_error(space, "array object does not belong to this space");
         return NULL;
     }
-    size_t sig_len = strlen(expected_elem_type_sig);
+    YkHostArraySig sig;
     uint32_t elem_size = 0u;
     uint32_t elem_align = 0u;
-    if (validate_pure_value_array_elem(space, expected_elem_type_sig, sig_len, 1, &elem_size, &elem_align, NULL) != YK_OK) {
+    if (parse_host_array(space, expected_elem_type_sig, &sig, &elem_size, &elem_align) != YK_OK) {
         return NULL;
     }
     const YkTypeDesc* td = ykrt_obj_type_desc(&arr->header);
-    uint64_t expected_tid = ykrt_compute_array_class_type_id(expected_elem_type_sig, sig_len);
     uint32_t expected_stride = (uint32_t)align_up_abi((size_t)elem_size, (size_t)(elem_align > 0u ? elem_align : 1u));
-    if (td == NULL || td->kind != YK_TYPE_RAW_ARRAY || type_desc_has_gc_refs(td->elem_desc, 0u) || td->type_id != expected_tid || td->elem_stride != expected_stride) {
+    if (td == NULL || td->kind != YK_TYPE_RAW_ARRAY || type_desc_has_gc_refs(td->elem_desc, 0u) || !ykrt_is_concrete_node(space, arr, &sig.tree, &sig.tree.nodes[0]) || td->elem_stride != expected_stride) {
         ykrt_space_format_error(space, "array element type mismatch: object is '%s', expected 'Array<%s>'", (td != NULL && td->name != NULL) ? td->name : "Object", expected_elem_type_sig);
         return NULL;
     }
@@ -4989,8 +5005,9 @@ YkStatus yk_value_root_create(YkSpace* space, const char* type_sig, const void* 
         return YK_ERR_INVALID_ARG;
     }
     size_t sig_len = strlen(type_sig);
+    YkTypeSig ts;
     YkSigAbiLayout layout;
-    if (!ykrt_resolve_sig_abi_layout(space, NULL, 0u, NULL, type_sig, sig_len, 0u, &layout)) {
+    if (!ykrt_type_sig_parse(type_sig, sig_len, &ts) || !ykrt_type_sig_node_layout(space, NULL, &ts, &ts.nodes[0], 0u, &layout)) {
         ykrt_space_format_error(space, "value root type '%s' is not loaded or recognized in space", type_sig);
         return YK_ERR_NOT_FOUND;
     }
@@ -5001,8 +5018,7 @@ YkStatus yk_value_root_create(YkSpace* space, const char* type_sig, const void* 
 
     uint32_t wrapper_count = 0u;
     int has_refs = 0;
-    YkTypeSig ts;
-    if (!ykrt_type_sig_parse(type_sig, sig_len, &ts) || !count_value_gc_wrapper_descs(space, &ts, &ts.nodes[0], 0u, &wrapper_count, &has_refs)) {
+    if (!count_value_gc_wrapper_descs(space, &ts, &ts.nodes[0], 0u, &wrapper_count, &has_refs)) {
         ykrt_space_format_error(space, "failed resolving GC metadata for value type '%s'", type_sig);
         return YK_ERR_INVALID_ARG;
     }
@@ -5027,7 +5043,7 @@ YkStatus yk_value_root_create(YkSpace* space, const char* type_sig, const void* 
         return YK_ERR_INVALID_ARG;
     }
     if (has_refs) {
-        YkStatus deep_st = ykrt_validate_host_arg_or_error(space, "yk_value_root_create", type_sig, sig_len, initial_value);
+        YkStatus deep_st = ykrt_validate_host_node(space, "yk_value_root_create", &ts, &ts.nodes[0], initial_value);
         if (deep_st != YK_OK) {
             free(pool);
             return deep_st;
@@ -5093,7 +5109,10 @@ YkStatus yk_value_root_set(YkValueRoot* root, const void* new_value) {
         return YK_ERR_INVALID_ARG;
     }
     if (root->gc_desc != NULL && root->type_sig != NULL) {
-        YkStatus deep_st = ykrt_validate_host_arg_or_error(space, "yk_value_root_set", root->type_sig, strlen(root->type_sig), new_value);
+        YkTypeSig ts;
+        if (!ykrt_type_sig_parse(root->type_sig, strlen(root->type_sig), &ts))
+            return YK_ERR_INVALID_ARG;
+        YkStatus deep_st = ykrt_validate_host_node(space, "yk_value_root_set", &ts, &ts.nodes[0], new_value);
         if (deep_st != YK_OK) {
             return deep_st;
         }
@@ -5243,20 +5262,18 @@ static YkStatus prevalidate_cross_space_copy(YkSpace* src_space, YkSpace* dst_sp
     }
     case YK_SIGK_ARRAY: {
         const YkSigNode* elem = ykrt_type_sig_child(ts, node, 0u);
-        const char* elem_sig = ts->text + elem->text_off;
-        size_t elem_len = elem->text_len;
         uint32_t src_esz = 0u;
         uint32_t src_eal = 0u;
         uint32_t dst_esz = 0u;
         uint32_t dst_eal = 0u;
         const YkTypeContractDesc* src_ec = NULL;
         const YkTypeContractDesc* dst_ec = NULL;
-        YkStatus sv = validate_pure_value_array_elem(src_space, elem_sig, elem_len, 0, &src_esz, &src_eal, &src_ec);
+        YkStatus sv = validate_pure_value_array_elem(src_space, ts, elem, 0, &src_esz, &src_eal, &src_ec);
         if (sv != YK_OK) {
             ykrt_space_set_error(dst_space, src_space->last_error);
             return sv;
         }
-        YkStatus dv = validate_pure_value_array_elem(dst_space, elem_sig, elem_len, 0, &dst_esz, &dst_eal, &dst_ec);
+        YkStatus dv = validate_pure_value_array_elem(dst_space, ts, elem, 0, &dst_esz, &dst_eal, &dst_ec);
         if (dv != YK_OK) {
             ykrt_space_set_error(src_space, dst_space->last_error);
             return dv;
@@ -5272,10 +5289,9 @@ static YkStatus prevalidate_cross_space_copy(YkSpace* src_space, YkSpace* dst_sp
                 set_dual_space_error(src_space, dst_space, "null pointer passed for non-nullable Array<T> in yk_space_copy_value");
                 return YK_ERR_INVALID_ARG;
             }
-            const YkTypeDesc* td = ykrt_obj_type_desc(&arr->header);
-            uint64_t exp_tid = ykrt_compute_array_class_type_id(elem_sig, elem_len);
+            const YkTypeDesc* td = ykrt_gc_owns_object(src_space, arr) ? ykrt_obj_type_desc(&arr->header) : NULL;
             uint32_t exp_stride = (uint32_t)align_up_abi((size_t)src_esz, (size_t)(src_eal > 0u ? src_eal : 1u));
-            if (!ykrt_gc_owns_object(src_space, arr) || td == NULL || td->kind != YK_TYPE_RAW_ARRAY || type_desc_has_gc_refs(td->elem_desc, 0u) || td->type_id != exp_tid || td->elem_stride != exp_stride) {
+            if (td == NULL || td->kind != YK_TYPE_RAW_ARRAY || type_desc_has_gc_refs(td->elem_desc, 0u) || !ykrt_is_concrete_node(src_space, arr, ts, node) || td->elem_stride != exp_stride) {
                 set_dual_space_error(src_space, dst_space, "source Array<T> object does not belong to src_space or does not match signature");
                 return YK_ERR_INVALID_ARG;
             }
@@ -5473,7 +5489,7 @@ static YkStatus execute_cross_space_copy(YkCrossCopyExecCtx* ctx, const YkTypeSi
         const char* elem_sig = ts->text + elem->text_off;
         uint32_t esz = 0u;
         uint32_t eal = 0u;
-        YkStatus vst = validate_pure_value_array_elem(ctx->dst_space, elem_sig, elem->text_len, 0, &esz, &eal, NULL);
+        YkStatus vst = validate_pure_value_array_elem(ctx->dst_space, ts, elem, 0, &esz, &eal, NULL);
         if (vst != YK_OK) {
             return vst;
         }
@@ -5484,6 +5500,9 @@ static YkStatus execute_cross_space_copy(YkCrossCopyExecCtx* ctx, const YkTypeSi
         const YkArray* src_arr = NULL;
         memcpy(&src_arr, src_val, sizeof(void*));
         YkRawArray* dst_arr = yk_raw_array_new(ctx->dst_space, dst_td, (int32_t)src_arr->length);
+        vst = ykrt_bind_host_array(ctx->dst_space, dst_arr, ts, node);
+        if (vst != YK_OK)
+            return vst;
         if (ctx->root_used < ctx->root_cap) {
             ctx->root_slots[ctx->root_used++] = dst_arr;
         }
@@ -5669,14 +5688,10 @@ static void ykrt_host_closure_entry(YkSpace* space, void* env_ptr, void* vm_ctx,
     if (space->native_depth > 0u) {
         --space->native_depth;
     }
-    const char* ret_sig = NULL;
-    size_t ret_len = 0u;
-    if (env->owned_type_sig != NULL && ykrt_is_valid_fn_type_sig(env->owned_type_sig, strlen(env->owned_type_sig), &ret_sig, &ret_len)) {
-        char err_buf[512];
-        if (ykrt_check_native_return(space, NULL, "<host_closure>", ret_sig, ret_len, ret, err_buf, sizeof(err_buf)) != YK_OK) {
-            yk_frame_pop(space, &frame);
-            yk_panic(space, err_buf);
-        }
+    char err_buf[512];
+    if (ykrt_check_native_return(space, NULL, "<host_closure>", env->owned_type_sig + env->ret_offset, env->ret_len, ret, err_buf, sizeof(err_buf)) != YK_OK) {
+        yk_frame_pop(space, &frame);
+        yk_panic(space, err_buf);
     }
     yk_frame_pop(space, &frame);
 }
@@ -5693,42 +5708,6 @@ YkStatus yk_closure_from_host(YkSpace* space, const YkHostFuncSig* sig, YkHostCl
         ykrt_space_set_error(space, "invalid arguments for yk_closure_from_host");
         return YK_ERR_INVALID_ARG;
     }
-    if (sig->is_val != 0u || sig->return_type == NULL || sig->return_type[0] == '\0' || sig->param_count > 65535u || (sig->param_count > 0u && sig->param_types == NULL)) {
-        ykrt_space_set_error(space, "invalid YkHostFuncSig for yk_closure_from_host");
-        return YK_ERR_INVALID_ARG;
-    }
-    for (uint32_t pi = 0u; pi < sig->param_count; ++pi) {
-        if (sig->param_types[pi] == NULL || sig->param_types[pi][0] == '\0') {
-            ykrt_space_format_error(space, "empty parameter #%u type signature in yk_closure_from_host", (unsigned)pi);
-            return YK_ERR_INVALID_ARG;
-        }
-    }
-    /* 宿主闭包由脚本调用：参数脚本流向宿主，返回值宿主流向脚本 */
-    if (ykrt_admit_func_sig(space, "yk_closure_from_host", sig->param_count, sig->param_types, sig->return_type, 0) != YK_OK) {
-        return YK_ERR_INVALID_ARG;
-    }
-    for (uint32_t pi = 0u; pi < sig->param_count; ++pi) {
-        YkSigAbiLayout playout;
-        if (!ykrt_resolve_sig_abi_layout(space, NULL, 0u, NULL, sig->param_types[pi], strlen(sig->param_types[pi]), 0u, &playout)) {
-            ykrt_space_format_error(space, "cannot resolve parameter #%u type '%s' in yk_closure_from_host", (unsigned)pi, sig->param_types[pi]);
-            return YK_ERR_INVALID_ARG;
-        }
-        YkStatus pvst = ykrt_host_types_check_value_sig(space, NULL, "host closure", "<closure>", sig->param_types[pi], strlen(sig->param_types[pi]));
-        if (pvst != YK_OK) {
-            return pvst;
-        }
-    }
-    {
-        YkSigAbiLayout rlayout;
-        if (!ykrt_resolve_sig_abi_layout(space, NULL, 0u, NULL, sig->return_type, strlen(sig->return_type), 0u, &rlayout)) {
-            ykrt_space_format_error(space, "cannot resolve return type '%s' in yk_closure_from_host", sig->return_type);
-            return YK_ERR_INVALID_ARG;
-        }
-        YkStatus rvst = ykrt_host_types_check_value_sig(space, NULL, "host closure", "<closure>", sig->return_type, strlen(sig->return_type));
-        if (rvst != YK_OK) {
-            return rvst;
-        }
-    }
     if (captured_ref_count > 65535u || (captured_ref_count > 0u && captured_refs == NULL)) {
         ykrt_space_set_error(space, "invalid captured_refs array in yk_closure_from_host");
         return YK_ERR_INVALID_ARG;
@@ -5743,11 +5722,10 @@ YkStatus yk_closure_from_host(YkSpace* space, const YkHostFuncSig* sig, YkHostCl
         ykrt_space_set_error(space, "out of memory reserving host closure cleanup slot");
         return YK_ERR_OOM;
     }
-    char* owned_sig = ykrt_format_canonical_fn_sig(sig);
-    if (owned_sig == NULL) {
-        ykrt_space_set_error(space, "invalid YkHostFuncSig for yk_closure_from_host");
-        return YK_ERR_INVALID_ARG;
-    }
+    char* owned_sig = NULL;
+    YkStatus st = ykrt_prepare_host_closure_sig(space, sig, &owned_sig);
+    if (st != YK_OK)
+        return st;
 
     uint32_t root_count = captured_ref_count + 1u;
     void* stack_roots[17];
@@ -5784,6 +5762,9 @@ YkStatus yk_closure_from_host(YkSpace* space, const YkHostFuncSig* sig, YkHostCl
     env->user_data = user_data;
     env->cleanup = cleanup;
     env->owned_type_sig = owned_sig;
+    /* 创建时已验证完整签名，结果固定为最后一段，调用时只需核验返回值 */
+    env->ret_len = (uint16_t)strlen(sig->return_type);
+    env->ret_offset = (uint16_t)(strlen(owned_sig) - env->ret_len);
     env->captured_ref_count = captured_ref_count;
     for (uint32_t ci = 0u; ci < captured_ref_count; ++ci) {
         env->captured_refs[ci] = root_slots[ci];
