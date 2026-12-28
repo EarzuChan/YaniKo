@@ -157,7 +157,11 @@ static void check_witness(void* ctx, const void* slot) {
     YkUpdateCheck* check = (YkUpdateCheck*)ctx;
     YkTypeWitness witness;
     memcpy(&witness, slot, sizeof(witness));
+#ifdef YK_M6EX2
+    const char* affected = check->overlay->patched_witness(check->overlay->ctx, ykrt_context_type_id(witness));
+#else
     const char* affected = check->overlay->patched_witness(check->overlay->ctx, witness.target_type_id);
+#endif
     if (affected)
         reject(check, affected);
 }

@@ -680,6 +680,15 @@ std::vector<uint8_t> emitBytecode(const LirModule& mod, DiagnosticEngine& diag) 
                     emitWithLine(yk_encode_insn_abc(YK_OP_FIELD_SET, toSubType(mod.types, inst.srcType), static_cast<uint16_t>(inst.lhs), static_cast<uint16_t>(inst.rhs), static_cast<uint16_t>(inst.targetId)), line);
                     break;
                 case LirOp::ClassAlloc:
+#ifdef YK_M6EX2
+                    if (inst.lhs != INVALID_LIR_ID) {
+                        const TypeId type = mod.types.canonicalOf(inst.type);
+                        if (!checkU16Val(type, "bytecode allocation type index", inst.loc))
+                            return {};
+                        emitWithLine(yk_encode_insn_abc(YK_OP_CLASS_ALLOC_CONTEXT, 0u, static_cast<uint16_t>(inst.dst), static_cast<uint16_t>(type), static_cast<uint16_t>(inst.lhs)), line);
+                        break;
+                    }
+#endif
                     emitWithLine(yk_encode_insn_aimm(YK_OP_CLASS_ALLOC, 0u, static_cast<uint16_t>(inst.dst), mod.types.canonicalOf(inst.type)), line);
                     break;
                 case LirOp::ClassFieldGet:

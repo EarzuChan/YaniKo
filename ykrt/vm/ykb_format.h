@@ -203,6 +203,9 @@ typedef enum YkOpcode {
     /* a = 正在构造的对象寄存器 */
     YK_OP_CTOR_ENTER,
     YK_OP_CTOR_LEAVE,
+#ifdef YK_M6EX2
+    YK_OP_CLASS_ALLOC_CONTEXT,
+#endif
 
     /* 仅实验版本可解码，imm32 为非零状态号，等待时 a 为凭据寄存器 */
     YK_OP_CORO_CHECK = 0xE0,

@@ -6,6 +6,16 @@ add_rules("plugin.compile_commands.autoupdate", { outputdir = "." })
 
 set_languages("c11", "cxx20")
 set_encodings("utf-8")
+
+-- 仅在独立副本中构建 M6ex2.0 样本，避免覆盖正式产物
+option("m6ex2")
+    set_default(false)
+    set_showmenu(true)
+    set_description("Build the private M6ex2.0 runtime type experiment")
+option_end()
+if has_config("m6ex2") then
+    add_defines("YK_M6EX2=1")
+end
 if not has_config("toolchain") then
     set_toolchains("clang-cl", { llvm = true })
 end
@@ -87,6 +97,7 @@ target("ykrt_core")
         "ykrt/core/hot_swap_txn.c",
         "ykrt/core/exec_eligibility.c",
         "ykrt/core/type_rep.c",
+        "ykrt/core/concrete.c",
         "ykrt/core/pe_loader.c",
         "ykrt/core/gc_string.c",
         "ykrt/core/format.c",
@@ -185,6 +196,7 @@ target("ykimage_support")
             path.join(inc_dir, "yaniko", "detail", "coroutine.h"),
             path.join(inc_dir, "yaniko", "runtime.h"),
         }
+        local prototype = has_config("m6ex2")
         depend.on_changed(function()
             local clang = nil
             local env_dir = os.getenv("YANI_LLVM_DIR")
@@ -213,6 +225,7 @@ target("ykimage_support")
             os.vrunv(clang, {
                 "--target=" .. triple,
                 "-std=c11",
+                prototype and "-DYK_M6EX2=1" or "-UYK_M6EX2",
                 "-ffreestanding",
                 "-nostdlibinc",
                 "-O2",
@@ -229,7 +242,7 @@ target("ykimage_support")
                 out_obj,
             })
             os.cp(out_obj, default_obj)
-        end, { files = dep_files, values = { triple, out_obj }, dependfile = out_obj .. ".d" })
+        end, { files = dep_files, values = { triple, out_obj, prototype }, dependfile = out_obj .. ".d" })
     end)
 target_end()
 
@@ -514,6 +527,23 @@ target("yk_std_modules")
         end, { files = dep_files, values = { arch_tag, out_ykb, out_ykn }, dependfile = out_ykn .. ".d" })
     end)
 target_end()
+
+for _, core_only in ipairs({false, true}) do
+    target(core_only and "m6ex2_core" or "m6ex2_driver")
+        set_kind("binary")
+        set_default(false)
+        add_rules("yk.common")
+        set_targetdir(yk_bin_dir())
+        add_files("tests/m6ex2/driver.cpp")
+        add_includedirs("include", "ykrt")
+        if core_only then
+            add_defines("YK_M6EX2_AOT_ONLY")
+        else
+            add_deps("ykrt_vm")
+        end
+        add_deps("ykrt_core")
+    target_end()
+end
 
 -- 性能基准由 tests/bench.ps1 单独运行
 target("yk_bench")

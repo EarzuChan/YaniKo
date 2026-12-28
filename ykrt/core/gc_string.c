@@ -769,6 +769,9 @@ static void gc_sweep_slab_list(YkSpace* space, uint32_t cls, YkGcSlabBlock* list
                 if (dead_td != NULL && dead_td->kind == YK_TYPE_CALLBACK_HANDLE) {
                     ykrt_callback_sweep_orphan(space, (YkCallbackHandle*)hdr);
                 }
+#ifdef YK_M6EX2
+                ykrt_release_binding(ykrt_obj_binding(hdr));
+#endif
                 memset(slot_ptr, 0, blk->slot_size);
                 YkGcFreeSlot* fs = (YkGcFreeSlot*)slot_ptr;
                 fs->zero_tag = 0u;
@@ -836,6 +839,9 @@ static void gc_sweep(YkSpace* space) {
             if (dead_td != NULL && dead_td->kind == YK_TYPE_CALLBACK_HANDLE) {
                 ykrt_callback_sweep_orphan(space, (YkCallbackHandle*)hdr);
             }
+#ifdef YK_M6EX2
+            ykrt_release_binding(ykrt_obj_binding(hdr));
+#endif
             freed_bytes += lb->payload_size;
             *link = lb->next;
             free(lb);
@@ -1374,23 +1380,32 @@ void* yk_check_cast_nullable(YkSpace* space, void* obj, uint64_t target_type_id,
 }
 
 int32_t yk_is_instance_witness(const void* obj, YkTypeWitness witness, uint8_t site_nullable) {
-    uint8_t allow_null = (uint8_t)((witness.allows_null != 0u || site_nullable != 0u) ? 1u : 0u);
-    if (obj == NULL) {
-        return allow_null != 0u ? 1 : 0;
-    }
+#ifdef YK_M6EX2
+    if (obj == NULL)
+        return site_nullable || ykrt_context_nullable(witness);
+    return ykrt_matches_context(obj, witness);
+#else
+    if (obj == NULL)
+        return site_nullable || witness.allows_null;
     return yk_is_instance(obj, witness.target_type_id);
+#endif
 }
 
 void* yk_check_cast_witness(YkSpace* space, void* obj, YkTypeWitness witness, uint8_t site_nullable) {
+#ifdef YK_M6EX2
+    int allow_null = site_nullable || ykrt_context_nullable(witness);
+    const char* base_name = ykrt_context_base_name(witness);
+#else
     uint8_t allow_null = (uint8_t)((witness.allows_null != 0u || site_nullable != 0u) ? 1u : 0u);
     const char* base_name = (witness.base_type_name != NULL) ? witness.base_type_name : "<type>";
+#endif
     if (obj == NULL) {
         if (allow_null != 0u) {
             return NULL;
         }
         yk_panic_cast(space, "null", base_name);
     }
-    if (!yk_is_instance(obj, witness.target_type_id)) {
+    if (!yk_is_instance_witness(obj, witness, site_nullable)) {
         const YkTypeDesc* td = ykrt_obj_type_desc((const YkObjHeader*)obj);
         const char* actual = (td != NULL && td->name != NULL) ? td->name : "Object";
         if (allow_null != 0u) {
@@ -1407,7 +1422,7 @@ void* yk_try_cast_witness(const void* obj, YkTypeWitness witness) {
     if (obj == NULL) {
         return NULL;
     }
-    return yk_is_instance(obj, witness.target_type_id) != 0 ? (void*)obj : NULL;
+    return yk_is_instance_witness(obj, witness, 0u) != 0 ? (void*)obj : NULL;
 }
 
 const YkVMethodEntry* yk_itable_lookup(const YkObjHeader* obj, uint64_t iface_id, uint32_t slot_idx) {
@@ -2010,6 +2025,12 @@ static const YkTypeDesc* aot_instance_desc(YkSpace* space, uint32_t inst_id, con
 void* yk_aot_alloc(YkSpace* space, uint32_t inst_id, const YkTypeDesc* type_desc, size_t size) {
     return yk_alloc(space, aot_instance_desc(space, inst_id, type_desc), size);
 }
+
+#ifdef YK_M6EX2
+void* yk_aot_alloc_context(YkSpace* space, uint32_t inst_id, const YkTypeDesc* type_desc, size_t size, YkTypeWitness arg) {
+    return ykrt_alloc_context(space, aot_instance_desc(space, inst_id, type_desc), size, arg);
+}
+#endif
 
 YkRawArray* yk_aot_raw_array_new(YkSpace* space, uint32_t inst_id, const YkTypeDesc* type_desc, int32_t length) {
     return yk_raw_array_new(space, aot_instance_desc(space, inst_id, type_desc), length);

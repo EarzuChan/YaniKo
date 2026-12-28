@@ -28,7 +28,7 @@ fun main() {
 - `cli/`：`yani` 命令行工具（`run` / `run --watch` / `build` / `pack` / `test`）与 `yani-host` 最小宿主壳
 - `tests/`：单元测、纯 C11 仅链 `ykrt_core` 宿主测试、纯 C11 与 C++20 双模混跑/热替换/`.yklib` 宿主测试及 `.yk` 双模一致性用例集
 
-[M6 宿主嵌入与兼容热替换](docs/proj/m6.md)已签收。[M7 无栈协程与结构化任务](docs/proj/m7.md)已签收 M7.0-B 原型。接下来先做 [M6ex2 运行期具体类型与泛型共享重构](docs/proj/m6ex2.md)，再恢复 M7.1。`suspend` 仅供实验，调度接口与协程库尚未正式开放。正式无源码分发由 [M6ex](docs/proj/m6ex.md) 单独验收。
+[M6 宿主嵌入与兼容热替换](docs/proj/m6.md)已签收。[M7 无栈协程与结构化任务](docs/proj/m7.md)已签收 M7.0-B 原型。[M6ex2 运行期具体类型与泛型共享重构](docs/proj/m6ex2.md)已签收 M6ex2.0 原型，下一步是 M6ex2.1 正式迁移与整体验收，完成后再恢复 M7.1。`suspend` 仅供实验，调度接口与协程库尚未正式开放。正式无源码分发由 [M6ex](docs/proj/m6ex.md) 单独验收。
 
 ## 构建与测试
 

@@ -1,0 +1,80 @@
+namespace check
+
+import maker.*
+
+// 类和接口各占五位，分别检测误放与误拒
+public fun mask(x: AnyRef): Int {
+    var bits = 0
+    if (x is ArrayList<String>) {
+        bits += 1
+    }
+    if (x is ArrayList<Item>) {
+        bits += 2
+    }
+    if (x is ArrayList<Item?>) {
+        bits += 4
+    }
+    if (x is ArrayList<ArrayList<Item>>) {
+        bits += 8
+    }
+    if (x is ArrayList<ArrayList<Item?>>) {
+        bits += 16
+    }
+    if (x is List<String>) {
+        bits += 32
+    }
+    if (x is List<Item>) {
+        bits += 64
+    }
+    if (x is List<Item?>) {
+        bits += 128
+    }
+    if (x is List<ArrayList<Item>>) {
+        bits += 256
+    }
+    if (x is List<ArrayList<Item?>>) {
+        bits += 512
+    }
+    return bits
+}
+
+public fun classify(x: AnyRef): Int {
+    if ((x as? ArrayList<String>) != null) {
+        return 0 + (x as List<String>).size
+    }
+    if ((x as? ArrayList<Item>) != null) {
+        return 1 + (x as List<Item>).size
+    }
+    if ((x as? ArrayList<Item?>) != null) {
+        return 2 + (x as List<Item?>).size
+    }
+    if ((x as? ArrayList<ArrayList<Item>>) != null) {
+        return 3 + (x as List<ArrayList<Item>>).size
+    }
+    if ((x as? ArrayList<ArrayList<Item?>>) != null) {
+        return 4 + (x as List<ArrayList<Item?>>).size
+    }
+    return -1
+}
+
+public fun through(i: Int): Int = classify(make(i))
+
+public fun take0(x: List<String>): Int = x.size
+
+public fun take1(x: List<Item>): Int = x.size
+
+public fun take2(x: List<Item?>): Int = x.size
+
+public fun take3(x: List<ArrayList<Item>>): Int = x.size
+
+public fun take4(x: List<ArrayList<Item?>>): Int = x.size
+
+public fun loop(x: AnyRef, n: Int): Int {
+    var i = 0
+    var sum = 0
+    while (i < n) {
+        sum += classify(x)
+        i++
+    }
+    return sum
+}

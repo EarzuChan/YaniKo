@@ -3752,6 +3752,10 @@ uint32_t Lowering::lowerMemberAccessExpr(const HirExpr& expr) {
     case HirExpr::Kind::ClassAlloc: {
         uint32_t dst = newTemp(expr.type, "");
         LirInst al{LirOp::ClassAlloc, expr.loc, expr.type, INVALID_TYPE_ID, dst};
+#ifdef YK_M6EX2
+        if (expr.operand)
+            al.lhs = lowerExpr(*expr.operand);
+#endif
         emit(std::move(al));
         return dst;
     }
@@ -4968,7 +4972,11 @@ uint32_t Lowering::lowerExpr(const HirExpr& expr) {
         bool allowsNull = m_hir->types.isNullable(expr.castTargetType);
         uint32_t dst = newTemp(m_hir->types.typeWitnessType(), "");
         LirInst mw{LirOp::MakeWitness, expr.loc, m_hir->types.canonicalOf(targetBase), INVALID_TYPE_ID, dst};
+#ifdef YK_M6EX2
+        mw.immStr = m_hir->types.hostTypeSigOf(targetBase);
+#else
         mw.immStr = m_hir->types.nameOf(targetBase);
+#endif
         mw.immBool = allowsNull;
         emit(std::move(mw));
         return dst;

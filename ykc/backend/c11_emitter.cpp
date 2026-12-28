@@ -489,6 +489,9 @@ C11EmitOutput emitC11(const LirModule& mod) {
     }
 
     std::ostringstream out;
+#ifdef YK_M6EX2
+    out << "#ifndef YK_M6EX2\n#define YK_M6EX2 1\n#endif\n";
+#endif
     out << "#ifdef _MSC_VER\n";
     out << "#pragma warning(disable : 4324 4505 4702)\n";
     out << "#endif\n";
@@ -728,6 +731,11 @@ C11EmitOutput emitC11(const LirModule& mod) {
         if (fn.isImported) {
             continue;
         }
+#ifdef YK_M6EX2
+        // 对仅有类型上下文的共享工厂保留调用边界，避免优化器在每个实参处展开整段分配逻辑
+        if (fn.paramTypes.size() == 1 && fn.paramTypes.front() == mod.types.typeWitnessType())
+            out << "YKRT_NOINLINE ";
+#endif
         out << "static inline " << cAbiReturn(mod.types, fn) << " " << funcSymbols[fi];
         emitParamList(out, mod.types, fn);
         out << ";\n";
@@ -1900,6 +1908,12 @@ C11EmitOutput emitC11(const LirModule& mod) {
                     TypeId canonTid = mod.types.canonicalOf(inst.type);
                     std::string ctag = cClassTag(mod.types, canonTid);
                     out << "    ykc_frame.line = " << static_cast<int32_t>(useLine) << ";\n";
+#ifdef YK_M6EX2
+                    if (inst.lhs != INVALID_LIR_ID) {
+                        out << "    ykc_l" << inst.dst << " = (" << ctag << "*)yk_aot_alloc_context(ykc_sp, yk_inst, &ykc_td_" << canonTid << ", sizeof(" << ctag << "), " << localValExpr(inst.lhs) << ");\n";
+                        break;
+                    }
+#endif
                     out << "    ykc_l" << inst.dst << " = (" << ctag << "*)yk_aot_alloc(ykc_sp, yk_inst, &ykc_td_" << canonTid << ", sizeof(" << ctag << "));\n";
                     break;
                 }
@@ -2180,12 +2194,20 @@ C11EmitOutput emitC11(const LirModule& mod) {
                 }
                 case LirOp::MakeWitness: {
                     uint64_t tidHash = mod.types.get(inst.type).typeHash;
+#ifdef YK_M6EX2
+                    out << "    ykc_l" << inst.dst << " = yk_type_context(ykc_sp, 0x" << std::hex << tidHash << std::dec << "ULL, \"" << escapeCString(inst.immStr) << "\", " << (inst.immBool ? "1u" : "0u") << ");\n";
+#else
                     out << "    ykc_l" << inst.dst << " = yk_make_type_witness(0x" << std::hex << tidHash << std::dec << "ULL, ykc_intern_type_name(ykc_sp, \"" << escapeCString(inst.immStr) << "\"), " << (inst.immBool ? "1u" : "0u")
                         << ");\n";
+#endif
                     break;
                 }
                 case LirOp::DeriveWitnessNullable:
+#ifdef YK_M6EX2
+                    out << "    ykc_l" << inst.dst << " = yk_nullable_context(ykc_sp, " << localValExpr(inst.lhs) << ");\n";
+#else
                     out << "    ykc_l" << inst.dst << " = yk_derive_nullable_witness(" << localValExpr(inst.lhs) << ");\n";
+#endif
                     break;
                 case LirOp::IsInstanceWitness:
                     out << "    ykc_l" << inst.dst << " = (uint8_t)(yk_is_instance_witness((const void*)" << localValExpr(inst.lhs) << ", " << localValExpr(inst.rhs) << ", " << (inst.immBool ? "1u" : "0u") << ") != 0);\n";

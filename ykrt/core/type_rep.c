@@ -1,4 +1,5 @@
 #include "core/space_internal.h"
+#include "core/concrete.h"
 #include "yaniko/detail/type_id.h"
 
 #include <stdlib.h>
@@ -10,6 +11,7 @@
  * 不引用映像、描述符或对象，因此不延长任何执行版本的寿命
  */
 
+#ifndef YK_M6EX2
 /* 见证可以随共享泛型的闭包或续体逃逸到其他模块。诊断名按字节驻留，表扩容也不移动字符串 */
 typedef struct YkInternedName {
     struct YkInternedName* next;
@@ -59,6 +61,10 @@ const char* ykrt_intern_type_name(YkSpace* space, const char* name) {
     return p->text;
 }
 
+const void* ykrt_concrete_identity(const void* obj) {
+    return ykrt_obj_type_desc((const YkObjHeader*)obj);
+}
+
 void ykrt_free_type_names(YkSpace* space) {
     for (size_t i = 0; i < space->type_name_capacity; ++i) {
         YkInternedName* p = space->type_names[i];
@@ -70,12 +76,34 @@ void ykrt_free_type_names(YkSpace* space) {
     }
     free(space->type_names);
 }
+#endif
 
 typedef struct YkTypeRepEntry {
     uint64_t type_id;
     uint64_t rep_hash;
     char* name;
 } YkTypeRepEntry;
+
+YkConcreteStats ykrt_concrete_stats(const YkSpace* space) {
+    YkConcreteStats stats = {0};
+    stats.rep_count = space->type_rep_count;
+    stats.rep_table_bytes = sizeof(YkTypeRepEntry) * ((size_t)space->type_rep_cap + space->type_rep_staged_cap);
+    for (size_t i = 0u; i < space->type_rep_cap; ++i) {
+        if (space->type_reps[i].name)
+            stats.rep_name_bytes += strlen(space->type_reps[i].name) + 1u;
+    }
+#ifdef YK_M6EX2
+    ykrt_concrete_measure(space, &stats);
+#else
+    stats.intern_count = space->type_name_count;
+    stats.intern_bytes = space->type_name_capacity * sizeof(*space->type_names);
+    for (size_t i = 0u; i < space->type_name_capacity; ++i) {
+        for (const YkInternedName* p = space->type_names[i]; p; p = p->next)
+            stats.intern_bytes += sizeof(*p) + strlen(p->text) + 1u;
+    }
+#endif
+    return stats;
+}
 
 static char* rep_dup(const char* s) {
     const char* src = (s != NULL) ? s : "<type>";
@@ -223,6 +251,9 @@ void ykrt_type_rep_commit_staged(YkSpace* space) {
 }
 
 void ykrt_type_rep_destroy_space(YkSpace* space) {
+#ifdef YK_M6EX2
+    ykrt_concrete_destroy(space);
+#endif
     ykrt_type_rep_discard_staged(space);
     free(space->type_reps_staged);
     space->type_reps_staged = NULL;

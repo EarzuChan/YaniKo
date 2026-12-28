@@ -1,0 +1,5 @@
+name: check
+dependencies:
+    maker:
+        path: ../maker
+        api: true

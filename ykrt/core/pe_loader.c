@@ -170,7 +170,9 @@ static void fill_runtime_api(YkCoroRuntimeApi* table, uint32_t version, YkLoaded
     api->abi_version = version;
     api->table_size = version == YK_CORO_ABI_VERSION ? (uint32_t)sizeof(*table) : (uint32_t)sizeof(table->services);
     api->reserved0 = YK_IMAGE_SERVICES_TAG;
+#ifndef YK_M6EX2
     table->services.intern_type_name = ykrt_intern_type_name;
+#endif
     table->services.witnesses_out = &img->witnesses;
     if (version == YK_CORO_ABI_VERSION)
         ykrt_coro_init_api(&table->coro);
@@ -188,6 +190,11 @@ static void fill_runtime_api(YkCoroRuntimeApi* table, uint32_t version, YkLoaded
     api->panic = yk_panic;
 
     api->aot_alloc = yk_aot_alloc;
+#ifdef YK_M6EX2
+    api->aot_alloc_context = yk_aot_alloc_context;
+    api->type_context = yk_type_context;
+    api->nullable_context = yk_nullable_context;
+#endif
     api->aot_raw_array_new = yk_aot_raw_array_new;
     api->raw_array_len = yk_raw_array_len;
     api->raw_array_data = yk_raw_array_data;

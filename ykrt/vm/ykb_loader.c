@@ -224,6 +224,17 @@ static int reg_is_agg_with_min_size(const YkVmFunction* fn, const YkVmModule* mo
     return cap >= min_size;
 }
 
+static int valid_context_slot(const YkVmFunction* fn, const YkVmModule* mod, uint16_t reg) {
+    if (reg >= fn->reg_count || fn->local_type_indices[reg] >= mod->type_count)
+        return 0;
+    const YkTypeDesc* td = &mod->types[fn->local_type_indices[reg]].desc;
+#ifdef YK_M6EX2
+    return ykvm_is_type_witness(td);
+#else
+    return td->size >= sizeof(YkTypeWitness);
+#endif
+}
+
 /* 直调、导入、虚调用和闭包调用共用同一个边界检查。只有引用可以在具体类型与擦除槽之间转换 */
 static int validate_call_boundary(const YkVmFunction* fn, const YkVmModule* mod, uint32_t pc, int suspends, uint32_t ret_type) {
     int has_checkpoint = ykvm_is_call_checkpoint(fn, pc + 1u);
@@ -418,6 +429,14 @@ static int validate_function(const YkVmFunction* fn, const YkVmModule* mod, char
                 return 0;
             }
             break;
+#ifdef YK_M6EX2
+        case YK_OP_CLASS_ALLOC_CONTEXT:
+            if (subop != 0u || a >= fn->reg_count || b >= mod->type_count || mod->types[b].desc.kind != YK_TYPE_CLASS || mod->types[b].desc.heap_size < sizeof(YkObjHeader) || !valid_context_slot(fn, mod, c)) {
+                snprintf(err, err_cap, "invalid bytecode: invalid class allocation context");
+                return 0;
+            }
+            break;
+#endif
         case YK_OP_CLASS_ALLOC:
             if (a >= fn->reg_count || u32 >= mod->type_count || mod->types[u32].desc.kind != YK_TYPE_CLASS || mod->types[u32].desc.heap_size < sizeof(YkObjHeader)) {
                 snprintf(err, err_cap, "invalid bytecode: class_alloc register or type out of range");
@@ -568,21 +587,20 @@ static int validate_function(const YkVmFunction* fn, const YkVmModule* mod, char
             }
             break;
         case YK_OP_MAKE_WITNESS:
-            if (a >= fn->reg_count || b >= mod->type_count || c >= mod->const_count || mod->consts[c].kind != 1u || fn->local_type_indices[a] >= mod->type_count || mod->types[fn->local_type_indices[a]].desc.size < sizeof(YkTypeWitness)) {
+            if (b >= mod->type_count || c >= mod->const_count || mod->consts[c].kind != 1u || !valid_context_slot(fn, mod, a)) {
                 snprintf(err, err_cap, "invalid bytecode: make_witness operand out of range");
                 return 0;
             }
             break;
         case YK_OP_DERIVE_WITNESS_NULLABLE:
-            if (a >= fn->reg_count || b >= fn->reg_count || fn->local_type_indices[a] >= mod->type_count || fn->local_type_indices[b] >= mod->type_count || mod->types[fn->local_type_indices[a]].desc.size < sizeof(YkTypeWitness) ||
-                mod->types[fn->local_type_indices[b]].desc.size < sizeof(YkTypeWitness)) {
+            if (!valid_context_slot(fn, mod, a) || !valid_context_slot(fn, mod, b)) {
                 snprintf(err, err_cap, "invalid bytecode: derive_witness_nullable register out of range");
                 return 0;
             }
             break;
         case YK_OP_IS_INSTANCE_WITNESS:
         case YK_OP_CAST_REF_WITNESS:
-            if (a >= fn->reg_count || b >= fn->reg_count || c >= fn->reg_count || fn->local_type_indices[c] >= mod->type_count || mod->types[fn->local_type_indices[c]].desc.size < sizeof(YkTypeWitness)) {
+            if (a >= fn->reg_count || b >= fn->reg_count || !valid_context_slot(fn, mod, c)) {
                 snprintf(err, err_cap, "invalid bytecode: witness is/cast register out of range");
                 return 0;
             }

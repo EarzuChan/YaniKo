@@ -9,9 +9,15 @@ extern "C" {
 #endif
 
 /* 私有修订必须精确匹配，不能按正式字节码的小版本兼容规则读取 */
+#ifdef YK_M6EX2
+#define YK_CORO_ABI_VERSION 0x4D580004u
+#define YK_CORO_YKB_MAJOR 0x4D58u
+#define YK_CORO_YKB_MINOR 4u
+#else
 #define YK_CORO_ABI_VERSION 0x4D370003u
 #define YK_CORO_YKB_MAJOR 0x4D37u
 #define YK_CORO_YKB_MINOR 3u
+#endif
 #define YK_CORO_MAX_ALIGN 4096u
 
 typedef enum YkCoroSignal {

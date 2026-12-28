@@ -1,0 +1,72 @@
+namespace maker
+
+public class Item(public val n: Int)
+
+public class Tag5
+public class Tag6
+public class Tag7
+public class Tag8
+public class Tag9
+public class Tag10
+public class Tag11
+public class Tag12
+public class Tag13
+public class Tag14
+public class Tag15
+public class Tag16
+public class Tag17
+public class Tag18
+public class Tag19
+public class Tag20
+public class Tag21
+public class Tag22
+public class Tag23
+public class Tag24
+public class Tag25
+public class Tag26
+public class Tag27
+public class Tag28
+public class Tag29
+public class Tag30
+public class Tag31
+
+// 工厂没有可以用来猜测 T 的值
+fun <T> fresh(): ArrayList<T> = ArrayList<T>()
+
+public fun make(i: Int): AnyRef = when (i) {
+    0 -> fresh<String>()
+    1 -> fresh<Item>()
+    2 -> fresh<Item?>()
+    3 -> fresh<ArrayList<Item>>()
+    4 -> fresh<ArrayList<Item?>>()
+    5 -> fresh<Tag5>()
+    6 -> fresh<Tag6>()
+    7 -> fresh<Tag7>()
+    8 -> fresh<Tag8>()
+    9 -> fresh<Tag9>()
+    10 -> fresh<Tag10>()
+    11 -> fresh<Tag11>()
+    12 -> fresh<Tag12>()
+    13 -> fresh<Tag13>()
+    14 -> fresh<Tag14>()
+    15 -> fresh<Tag15>()
+    16 -> fresh<Tag16>()
+    17 -> fresh<Tag17>()
+    18 -> fresh<Tag18>()
+    19 -> fresh<Tag19>()
+    20 -> fresh<Tag20>()
+    21 -> fresh<Tag21>()
+    22 -> fresh<Tag22>()
+    23 -> fresh<Tag23>()
+    24 -> fresh<Tag24>()
+    25 -> fresh<Tag25>()
+    26 -> fresh<Tag26>()
+    27 -> fresh<Tag27>()
+    28 -> fresh<Tag28>()
+    29 -> fresh<Tag29>()
+    30 -> fresh<Tag30>()
+    31 -> fresh<Tag31>()
+    else -> panic("unknown type index")
+}
+
+public fun revision(): Int = 1

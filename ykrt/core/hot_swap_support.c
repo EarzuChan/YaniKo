@@ -78,7 +78,7 @@ static void set_obj_desc(YkObjHeader* obj, const YkTypeDesc* td) {
     ykrt_obj_set_desc(obj, td);
 }
 
-/* 第一遍只统计，第二遍才改写，使撤销日志一次分配且改写阶段零失败点 */
+/* 第一遍只统计，第二遍才改写。原型为每种布局预留新绑定，失败时撤销已改写的前缀 */
 static size_t migrate_pass(YkSpace* space, const YkDescMigrationPair* td_pairs, size_t td_pair_count, YkClosureMigrateFn clo_fn, void* clo_ctx, YkHeapUndoEntry* log) {
     size_t n = 0u;
     for (YkObjHeader* cur = space->gc_objects; cur != NULL; cur = cur->gc_next) {
@@ -107,7 +107,17 @@ static size_t migrate_pass(YkSpace* space, const YkDescMigrationPair* td_pairs, 
             e->old_vm_ctx = NULL;
             e->old_type_sig = NULL;
             if (new_td != NULL) {
-                set_obj_desc(cur, new_td);
+#ifdef YK_M6EX2
+                e->old_binding = ykrt_obj_binding(cur);
+                if (e->old_binding) {
+                    YkConcreteBinding* candidate = ykrt_acquire_binding(e->old_binding->type, new_td);
+                    if (!candidate)
+                        return n;
+                    /* 老绑定的引用交给日志，回滚不能把候选期间新生对象切到老描述符 */
+                    ykrt_obj_set_binding(cur, candidate);
+                } else
+#endif
+                    set_obj_desc(cur, new_td);
             }
             if (new_vm_ctx != NULL) {
                 YkClosure* clo = (YkClosure*)cur;
@@ -157,6 +167,13 @@ YkStatus ykrt_space_begin_candidate_migrations(YkSpace* space, const YkDescMigra
     }
     undo->entries = log;
     undo->count = migrate_pass(space, td_pairs, td_pair_count, clo_fn, clo_ctx, log);
+#ifdef YK_M6EX2
+    if (undo->count != count) {
+        ykrt_space_end_candidate_migrations(space, undo, 1);
+        ykrt_space_set_error(space, "out of memory migrating concrete type bindings");
+        return YK_ERR_OOM;
+    }
+#endif
     space->hot_swap_undo = undo;
     *out_undo = undo;
     return YK_OK;
@@ -171,6 +188,13 @@ void ykrt_space_end_candidate_migrations(YkSpace* space, YkHeapMigrationUndo* un
         for (size_t i = undo->count; i > 0u; --i) {
             const YkHeapUndoEntry* e = &undo->entries[i - 1u];
             if (e->obj != NULL) {
+#ifdef YK_M6EX2
+                if (e->old_binding) {
+                    ykrt_release_binding(ykrt_obj_binding(e->obj));
+                    ykrt_obj_set_binding(e->obj, e->old_binding);
+                    continue;
+                }
+#endif
                 set_obj_desc(e->obj, e->old_desc);
                 if (e->old_vm_ctx != NULL) {
                     ((YkClosure*)e->obj)->vm_ctx = e->old_vm_ctx;
@@ -183,6 +207,12 @@ void ykrt_space_end_candidate_migrations(YkSpace* space, YkHeapMigrationUndo* un
             }
         }
     }
+#ifdef YK_M6EX2
+    if (!rollback) {
+        for (size_t i = 0u; i < undo->count; ++i)
+            ykrt_release_binding(undo->entries[i].old_binding);
+    }
+#endif
     if (space != NULL && space->hot_swap_undo == undo) {
         space->hot_swap_undo = NULL;
     }

@@ -406,7 +406,9 @@ YkStatus yk_space_destroy(YkSpace* space) {
     ykrt_host_destroy_space_bindings(space);
     ykrt_gc_destroy_roots(space);
     free(space->host_contexts);
+#ifndef YK_M6EX2
     ykrt_free_type_names(space);
+#endif
     free(space);
     return YK_OK;
 }

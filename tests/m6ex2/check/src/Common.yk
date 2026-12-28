@@ -1,0 +1,25 @@
+namespace check
+
+import maker.*
+
+public fun sizeOf(x: List<String>): Int = x.size
+
+// 对照旧见证原有的目标判定和可空派生职责
+fun <T> matches(x: AnyRef?): Boolean = x is T
+
+fun <T> nullable(x: AnyRef?): Boolean = matches<T?>(x)
+
+public fun witness(): Int {
+    val item = Item(7)
+    return if (matches<Item>(item) && !matches<String>(item) && !matches<Item>(null) && nullable<Item>(null)) 1 else 0
+}
+
+fun step(n: Int): Int = n + 1
+
+public fun plain(n: Int): Int {
+    var i = 0
+    while (i < n) {
+        i = step(i)
+    }
+    return i
+}

@@ -18,7 +18,9 @@ typedef struct YkImageWitnessTable {
 #define YK_IMAGE_SERVICES_TAG 0x594B4E53u
 typedef struct YkImageServices {
     YkRuntimeApi base;
+#ifndef YK_M6EX2
     const char* (*intern_type_name)(YkSpace* space, const char* name);
+#endif
     /* 仅本次握手有效，未提供证据的旧映像留空 */
     const YkImageWitnessTable** witnesses_out;
 } YkImageServices;

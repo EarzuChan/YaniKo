@@ -8,8 +8,14 @@
 extern "C" {
 #endif
 
+#ifdef YK_M6EX2
+/* 私有实验标记，禁止与正式工具链混装 */
+#define YK_RUNTIME_ABI_VERSION 0x4D360002u
+#define YK_BYTECODE_MAJOR_VERSION 0x4D59u
+#else
 #define YK_RUNTIME_ABI_VERSION 29u
 #define YK_BYTECODE_MAJOR_VERSION 12u
+#endif
 #define YK_YKLIB_FORMAT_VERSION 1u
 
 typedef enum YkStatus {

@@ -1,5 +1,8 @@
 #include "core/type_sig.h"
 #include "core/host_call.h"
+#ifdef YK_M6EX2
+#include "core/concrete.h"
+#endif
 #include "yaniko/detail/type_id.h"
 
 #include <stdarg.h>
@@ -726,13 +729,35 @@ static YkStatus sig_validate_nominal(YkSpace* space, const YkContractScope* scop
     return YK_OK;
 }
 
-/*
- * 数组与标准库泛型实例按运行时身份精确核验：值类型实参的实例身份可以由宿主一侧证明；引用类型实参在运行时被擦除，
- * 容器当前内容不是类型证据，因此无论容器是否为空、元素是否碰巧匹配、对象是否原样回传，宿主流向脚本时一律拒绝
- */
+#ifdef YK_M6EX2
+/* 只将能在本次实验中从对象取得完整证据的引用列表送入新判据，保留值特化与缺声明处理 */
+static int sig_uses_context(const YkSpace* space, const YkContractScope* scope, const YkTypeSig* sig, const YkSigNode* node) {
+    const char* name = sig->text + node->text_off;
+    if (node->kind != YK_SIGK_GENERIC || node->child_count != 1u || !(sig_name_is(name, node->name_len, "std.List") || sig_name_is(name, node->name_len, "std.ArrayList")))
+        return 0;
+    const YkSigNode* arg = ykrt_type_sig_child(sig, node, 0u);
+    if (arg->kind == YK_SIGK_NULLABLE)
+        arg = ykrt_type_sig_child(sig, arg, 0u);
+    if (arg->kind == YK_SIGK_NOMINAL) {
+        const YkTypeContractDesc* mt = sig_find_contract(space, scope, sig->text + arg->text_off, arg->text_len);
+        return mt && (mt->kind == YK_HOST_TYPE_CLASS || mt->kind == YK_HOST_TYPE_INTERFACE);
+    }
+    return arg->kind == YK_SIGK_STRING || arg->kind == YK_SIGK_ANYREF || sig_uses_context(space, scope, sig, arg);
+}
+#endif
+
+/* 容器当前内容不是实参证据，未切换的擦除实例仍拒绝回传 */
 static YkStatus sig_validate_instance(YkSpace* space, const YkContractScope* scope, const YkTypeSig* sig, const YkSigNode* node, const void* val_ptr, uint32_t flags, char* err_buf, size_t err_cap, uint32_t depth) {
     const char* text = sig->text + node->text_off;
     int tl = (int)node->text_len;
+#ifdef YK_M6EX2
+    if (sig_uses_context(space, scope, sig, node)) {
+        void* obj = sig_load_ref(val_ptr);
+        if (!obj || !ykrt_gc_owns_object(space, obj) || !ykrt_is_concrete_node(space, obj, sig, node))
+            return sig_fail(err_buf, err_cap, "object is not an instance of '%.*s' in this space", tl, text);
+        return YK_OK;
+    }
+#endif
     YkSigMangle m;
     YkAdmitResult mst = (node->kind == YK_SIGK_RAW_ARRAY) ? YK_ADMIT_REJECT : sig_instance_mangle_status(space, scope, sig, node, &m, (flags & YKRT_SIG_ALLOW_UNLOADED) != 0u);
     if (mst == YK_ADMIT_REJECT) {
@@ -1017,6 +1042,10 @@ static YkAdmitResult sig_admit_node_in_scope(const YkSpace* space, const YkContr
         if (flow != YKRT_FLOW_HOST_TO_SCRIPT) {
             return YK_ADMIT_ALLOW;
         }
+#ifdef YK_M6EX2
+        if (sig_uses_context(space, scope, sig, node))
+            return sig_admit_node_in_scope(space, scope, sig, ykrt_type_sig_child(sig, node, 0u), flow, path, allow_pending, err_buf, err_cap, depth + 1u);
+#endif
         YkSigMangle m;
         YkAdmitResult worst = (node->kind == YK_SIGK_RAW_ARRAY) ? YK_ADMIT_REJECT : sig_instance_mangle_status(space, scope, sig, node, &m, allow_pending);
         if (worst == YK_ADMIT_REJECT) {

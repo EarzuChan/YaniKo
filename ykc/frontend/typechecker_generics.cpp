@@ -7,6 +7,37 @@
 #include <unordered_set>
 
 namespace yk {
+#ifdef YK_M6EX2
+// 仅试验标准库的一元引用列表；值特化和其他泛型仍走原有契约
+static bool usesListContext(const TypeTable& types, TypeId id, bool includeInterface = false) {
+    if (!types.isValid(id))
+        return false;
+    const auto& info = types.get(types.unwrapNullable(id));
+    return (info.genericDeclMangle == "std.ArrayList" || (includeInterface && info.genericDeclMangle == "std.List")) && info.genericDisplayArgs.size() == 1 && types.isReference(info.genericDisplayArgs.front());
+}
+
+// 共享构造器接收占位形参，放宽判定则只限原型能完整解析的闭合目标
+static bool isConcreteListTarget(const TypeTable& types, TypeId id) {
+    if (!usesListContext(types, id, true))
+        return false;
+    const TypeId base = types.unwrapNullable(id);
+    TypeId current = base;
+    unsigned nodes = 1;
+    for (unsigned depth = 0; depth < 32u; ++depth) {
+        const TypeId arg = types.get(current).genericDisplayArgs.front();
+        nodes += types.isNullable(arg) ? 2u : 1u;
+        current = types.unwrapNullable(arg);
+        if (usesListContext(types, current, true))
+            continue;
+        const auto& info = types.get(current);
+        bool nominal = (info.kind == TypeKind::Class || info.kind == TypeKind::Interface) && info.genericBaseName.empty() && !info.isLocal && !info.isAnonymous && !info.isBuiltinArray && !info.isIntersectionBound &&
+                       info.mangleName.find('.') != std::string::npos && info.mangleName.find('$') == std::string::npos;
+        return (nominal || info.kind == TypeKind::String || info.kind == TypeKind::AnyRef) && nodes <= 64u && types.hostTypeSigOf(base).size() <= 4096;
+    }
+    return false;
+}
+#endif
+
 TypeChecker::GenericTypeArgScope TypeChecker::interfaceTypeScope(TypeId id) const {
     GenericTypeArgScope scope;
     if (auto* decl = m_interfaces.at(id).astDecl) {
@@ -1234,6 +1265,11 @@ void TypeChecker::analyzeBoundGenericRuntimeDemands(const std::vector<ModuleFile
         if (e == nullptr) {
             return false;
         }
+#ifdef YK_M6EX2
+        // 这里只筛选候选，是否需要槽位由绑定后的构造调用决定
+        if (e->kind == AstExpr::Kind::Call)
+            return true;
+#endif
         if (e->kind == AstExpr::Kind::TypeCheck || e->kind == AstExpr::Kind::TypeCast || e->kind == AstExpr::Kind::Lambda || e->kind == AstExpr::Kind::FuncRef) {
             return true;
         }
@@ -1611,6 +1647,18 @@ void TypeChecker::analyzeBoundGenericRuntimeDemands(const std::vector<ModuleFile
                     }
                 }
                 if ((node.kind == HirExpr::Kind::Call || node.kind == HirExpr::Kind::MethodCall) && node.genericCall && node.symbolId < trial.m_funcSigs.size()) {
+#ifdef YK_M6EX2
+                    if (trial.m_funcSigs[node.symbolId].isCtor && usesListContext(trial.m_types, node.type)) {
+                        const auto binding = trial.classifySymbolicType(trial.m_types.get(node.type).genericDisplayArgs.front());
+                        recordMasksToOwner(binding.mentionedOwnerParamMask, curOwnerDecl);
+                        if (insideLocalClass || binding.isCompound) {
+                            recordMasksToFuncForce(binding.mentionedCallerParamMask, curFuncDecl);
+                        } else if (curFuncDecl && binding.callerTypeParamIndex >= 0) {
+                            ensureFuncVectors(curFuncDecl);
+                            funcNeedsWitness[curFuncDecl].at(static_cast<size_t>(binding.callerTypeParamIndex)) = true;
+                        }
+                    }
+#endif
                     const AstFuncDecl* calleeDecl = trial.m_funcSigs[node.symbolId].astDecl;
                     if (calleeDecl != nullptr && !calleeDecl->typeParams.empty()) {
                         ensureFuncVectors(calleeDecl);
@@ -5013,6 +5061,15 @@ std::unique_ptr<HirExpr> TypeChecker::tryResolveGenericTypeCtorCall(const AstExp
     out->type = instTid;
     if (logicalParams != ctorSig.paramTypes)
         out->genericCall = std::make_shared<HirGenericCall>(HirGenericCall{{}, logicalParams});
+#ifdef YK_M6EX2
+    if (usesListContext(m_types, instTid)) {
+        // 构造器本身无函数形参，实参来自所有者视图
+        auto bindings = buildCallArgBindings(expr, typeArgs, expr.callTypeArgs);
+        if (m_collectDemandBindings)
+            m_symCallArgBindings[&expr] = bindings;
+        out->genericCall = std::make_shared<HirGenericCall>(HirGenericCall{{}, logicalParams, std::move(bindings)});
+    }
+#endif
     SymCallSite site;
     site.decl = &decl;
     site.typeParams = &decl.typeParams;
@@ -5130,6 +5187,10 @@ std::unique_ptr<HirExpr> TypeChecker::tryResolveGenericEnumVariantCall(const Ast
 }
 
 bool TypeChecker::canInferSharedGenericTargetFromStatic(TypeId lhsType, TypeId targetType) const {
+#ifdef YK_M6EX2
+    if (isConcreteListTarget(m_types, targetType))
+        return true;
+#endif
     if (!m_types.isValid(targetType)) {
         return true;
     }
@@ -5536,9 +5597,23 @@ void TypeChecker::materializeTypeWitnesses(HirModule& mod) {
 
     std::vector<std::vector<HirWitnessSlot>> perFnWitnessSlots(mod.functions.size());
     bool anyWitnessFunctions = false;
+#ifdef YK_M6EX2
+    // 只有判定而没有构造的模块同样需要产生具体目标
+    anyWitnessFunctions = std::ranges::any_of(mod.types.allTypes(), [&](const TypeInfo& ti) { return usesListContext(mod.types, ti.id, true); });
+#endif
     for (size_t fid = 0; fid < mod.functions.size() && fid < m_funcSigs.size(); ++fid) {
         auto& fn = mod.functions[fid];
         const auto& sig = m_funcSigs[fid];
+#ifdef YK_M6EX2
+        if (sig.isCtor && usesListContext(mod.types, sig.ownerStructType)) {
+            uint32_t slot = static_cast<uint32_t>(fn.params.size());
+            shiftFunctionLocalSlots(fn, slot);
+            fn.params.push_back(HirParam{slot, fn.loc, "$owner_0", witnessType});
+            fn.witnessSlots.push_back(HirWitnessSlot{slot, 0u, 0u});
+            perFnWitnessSlots[fid] = fn.witnessSlots;
+            continue;
+        }
+#endif
         if (sig.isBuiltin || sig.isPrelude || sig.astDecl == nullptr || sig.astDecl->typeParams.empty()) {
             continue;
         }
@@ -5661,6 +5736,18 @@ void TypeChecker::materializeTypeWitnesses(HirModule& mod) {
         return needed;
     };
 
+#ifdef YK_M6EX2
+    auto staticListTarget = [&](TypeId target, SourceLoc loc) -> std::unique_ptr<HirExpr> {
+        if (!isConcreteListTarget(mod.types, target))
+            return nullptr;
+        auto e = std::make_unique<HirExpr>();
+        e->kind = HirExpr::Kind::TypeWitnessConst;
+        e->loc = loc;
+        e->type = witnessType;
+        e->castTargetType = target;
+        return e;
+    };
+#endif
     auto rewriteNode = [&](auto& self, auto& node, const WitnessEnv& curEnv, uint32_t closureDepth) -> void {
         using NodeT = std::decay_t<decltype(node)>;
         if constexpr (std::is_same_v<NodeT, HirExpr>) {
@@ -5777,16 +5864,28 @@ void TypeChecker::materializeTypeWitnesses(HirModule& mod) {
         });
 
         if constexpr (std::is_same_v<NodeT, HirExpr>) {
+#ifdef YK_M6EX2
+            if (node.kind == HirExpr::Kind::ClassAlloc && usesListContext(mod.types, node.type))
+                node.operand = makeWitnessRead(curEnv.at(0u), node.loc);
+#endif
             if (node.kind == HirExpr::Kind::TypeCheck || node.kind == HirExpr::Kind::TypeCast) {
                 if (node.witnessTypeParamIndex >= 0 && curEnv.contains(static_cast<uint32_t>(node.witnessTypeParamIndex))) {
                     node.rhs = makeWitnessRead(curEnv.at(static_cast<uint32_t>(node.witnessTypeParamIndex)), node.loc);
                 }
+#ifdef YK_M6EX2
+                if (!node.rhs)
+                    node.rhs = staticListTarget(node.castTargetType, node.loc);
+#endif
             } else if (node.kind == HirExpr::Kind::When) {
                 for (auto& we : node.whenEntries) {
                     for (auto& wc : we.conditions) {
                         if ((wc.kind == HirWhenCondition::Kind::IsType || wc.kind == HirWhenCondition::Kind::NotIsType) && wc.witnessTypeParamIndex >= 0 && curEnv.contains(static_cast<uint32_t>(wc.witnessTypeParamIndex))) {
                             wc.expr = makeWitnessRead(curEnv.at(static_cast<uint32_t>(wc.witnessTypeParamIndex)), wc.loc);
                         }
+#ifdef YK_M6EX2
+                        if (!wc.expr && (wc.kind == HirWhenCondition::Kind::IsType || wc.kind == HirWhenCondition::Kind::NotIsType))
+                            wc.expr = staticListTarget(wc.targetType, wc.loc);
+#endif
                     }
                 }
             } else if (node.kind == HirExpr::Kind::LocalFuncCall) {
@@ -5824,6 +5923,10 @@ void TypeChecker::materializeTypeWitnesses(HirModule& mod) {
                         TypeId targetTid = INVALID_TYPE_ID;
                         if (node.genericCall && r < node.genericCall->arguments.size() && mod.types.isValid(node.genericCall->arguments[r])) {
                             targetTid = node.genericCall->arguments[r];
+#ifdef YK_M6EX2
+                        } else if (callee.isCtor && usesListContext(mod.types, node.type)) {
+                            targetTid = mod.types.get(node.type).genericDisplayArgs.at(r);
+#endif
                         } else if (r < callee.canonicalArguments.size()) {
                             targetTid = callee.canonicalArguments[r];
                         } else {

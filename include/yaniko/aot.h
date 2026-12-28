@@ -449,6 +449,12 @@ struct YkArray {
 typedef YkArray YkRawArray;
 
 /* 内部按需类型见证（编译器与运行时内部 ABI，不暴露反射接口，零 GC 引用） */
+#ifdef YK_M6EX2
+/* 实验版沿用聚合槽的 C 类型名，唯一载荷为本空间的类型节点 */
+typedef struct YkTypeWitness {
+    struct YkConcreteNode* node;
+} YkTypeWitness;
+#else
 typedef struct YkTypeWitness {
     uint64_t target_type_id;
     const char* base_type_name;
@@ -465,6 +471,7 @@ static inline YkTypeWitness yk_derive_nullable_witness(YkTypeWitness witness) {
     witness.allows_null = 1u;
     return witness;
 }
+#endif
 
 /* std.ffi 原生回调静态签名描述符（编译器在具体函数类型明确处静态生成，零运行期反射） */
 #define YK_CALLBACK_MAX_PARAMS 24u
@@ -514,6 +521,11 @@ typedef struct YkRuntimeApi {
     void (*panic)(YkSpace* space, const char* message);
 
     void* (*aot_alloc)(YkSpace* space, uint32_t inst_id, const YkTypeDesc* type_desc, size_t size);
+#ifdef YK_M6EX2
+    void* (*aot_alloc_context)(YkSpace* space, uint32_t inst_id, const YkTypeDesc* type_desc, size_t size, YkTypeWitness arg);
+    YkTypeWitness (*type_context)(YkSpace* space, uint64_t target_type_id, const char* base_type_name, uint8_t allows_null);
+    YkTypeWitness (*nullable_context)(YkSpace* space, YkTypeWitness context);
+#endif
     YkRawArray* (*aot_raw_array_new)(YkSpace* space, uint32_t inst_id, const YkTypeDesc* type_desc, int32_t length);
     int32_t (*raw_array_len)(const YkRawArray* arr);
     void* (*raw_array_data)(YkRawArray* arr);
@@ -607,7 +619,9 @@ void* memcpy(void* dst, const void* src, size_t n);
 void* memset(void* dst, int ch, size_t n);
 
 extern YkRuntimeApi ykc_rt;
+#ifndef YK_M6EX2
 const char* ykc_intern_type_name(YkSpace* space, const char* name);
+#endif
 
 #define fmod (ykc_rt.rt_fmod)
 #define fmodf (ykc_rt.rt_fmodf)
@@ -618,6 +632,11 @@ const char* ykc_intern_type_name(YkSpace* space, const char* name);
 #define yk_string_len (ykc_rt.string_len)
 
 #define yk_aot_alloc (ykc_rt.aot_alloc)
+#ifdef YK_M6EX2
+#define yk_aot_alloc_context (ykc_rt.aot_alloc_context)
+#define yk_type_context (ykc_rt.type_context)
+#define yk_nullable_context (ykc_rt.nullable_context)
+#endif
 #define yk_aot_raw_array_new (ykc_rt.aot_raw_array_new)
 #define yk_raw_array_len (ykc_rt.raw_array_len)
 #define yk_raw_array_data (ykc_rt.raw_array_data)
@@ -743,6 +762,11 @@ static inline YK_AOT_NORETURN void ykc_rt_panic_lateinit(YkSpace* space, const c
 void* yk_alloc(YkSpace* space, const YkTypeDesc* type_desc, size_t size);
 YkRawArray* yk_raw_array_new(YkSpace* space, const YkTypeDesc* type_desc, int32_t length);
 void* yk_aot_alloc(YkSpace* space, uint32_t inst_id, const YkTypeDesc* type_desc, size_t size);
+#ifdef YK_M6EX2
+void* yk_aot_alloc_context(YkSpace* space, uint32_t inst_id, const YkTypeDesc* type_desc, size_t size, YkTypeWitness arg);
+YkTypeWitness yk_type_context(YkSpace* space, uint64_t target_type_id, const char* base_type_name, uint8_t allows_null);
+YkTypeWitness yk_nullable_context(YkSpace* space, YkTypeWitness context);
+#endif
 YkRawArray* yk_aot_raw_array_new(YkSpace* space, uint32_t inst_id, const YkTypeDesc* type_desc, int32_t length);
 int32_t yk_raw_array_len(const YkRawArray* arr);
 void* yk_raw_array_data(YkRawArray* arr);

@@ -2208,6 +2208,17 @@ static YkCoroSignal run_vm_loop(YkSpace* space, YkVmSpaceState* st, YkVmExecFram
             ++pc;
             break;
         }
+#ifdef YK_M6EX2
+        case YK_OP_CLASS_ALLOC_CONTEXT: {
+            ef->yk_frame.line = lookup_line(fn, pc);
+            const YkTypeDesc* td = &mod->types[b].desc;
+            YkTypeWitness arg;
+            memcpy(&arg, st->agg_stack + regs[c].u64, sizeof(arg));
+            regs[a].ptr = ykrt_alloc_context(space, td, td->heap_size, arg);
+            ++pc;
+            break;
+        }
+#endif
         case YK_OP_CLASS_ALLOC: {
             ef->yk_frame.line = lookup_line(fn, pc);
             uint32_t tidx = yk_insn_u32(insn);
@@ -3085,7 +3096,11 @@ static YkCoroSignal run_vm_loop(YkSpace* space, YkVmSpaceState* st, YkVmExecFram
             break;
         }
         case YK_OP_MAKE_WITNESS: {
+#ifdef YK_M6EX2
+            YkTypeWitness w = yk_type_context(space, mod->types[b].desc.type_id, mod->consts[c].str_val, subop != 0u);
+#else
             YkTypeWitness w = yk_make_type_witness(mod->types[b].desc.type_id, ykrt_intern_type_name(space, mod->consts[c].str_val), (uint8_t)(subop != 0u ? 1u : 0u));
+#endif
             memcpy(st->agg_stack + regs[a].u64, &w, sizeof(w));
             ++pc;
             break;
@@ -3093,7 +3108,11 @@ static YkCoroSignal run_vm_loop(YkSpace* space, YkVmSpaceState* st, YkVmExecFram
         case YK_OP_DERIVE_WITNESS_NULLABLE: {
             YkTypeWitness w;
             memcpy(&w, st->agg_stack + regs[b].u64, sizeof(w));
+#ifdef YK_M6EX2
+            w = yk_nullable_context(space, w);
+#else
             w = yk_derive_nullable_witness(w);
+#endif
             memcpy(st->agg_stack + regs[a].u64, &w, sizeof(w));
             ++pc;
             break;

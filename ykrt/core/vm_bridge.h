@@ -2,6 +2,9 @@
 #define YKRT_CORE_VM_BRIDGE_H
 
 #include "core/dev_bridge.h"
+#ifdef YK_M6EX2
+#include "core/concrete.h"
+#endif
 #include "yaniko/detail/coroutine.h"
 
 #ifdef __cplusplus
@@ -99,6 +102,11 @@ static inline int ykrt_is_ref_kind(YkTypeKind k) {
 }
 
 static inline const YkTypeDesc* ykrt_obj_type_desc(const YkObjHeader* hdr) {
+#ifdef YK_M6EX2
+    const YkConcreteBinding* binding = ykrt_obj_binding(hdr);
+    if (binding)
+        return binding->layout;
+#endif
     return (hdr != NULL) ? (const YkTypeDesc*)(hdr->desc_and_mark & YKRT_GC_DESC_MASK) : NULL;
 }
 
@@ -107,7 +115,9 @@ static inline void ykrt_obj_set_desc(YkObjHeader* hdr, const YkTypeDesc* td) {
 }
 
 void ykrt_register_vm(const YkVmHooks* hooks);
+#ifndef YK_M6EX2
 const char* ykrt_intern_type_name(YkSpace* space, const char* name);
+#endif
 void ykrt_coro_yield(YkSpace* space);
 void ykrt_coro_wait(YkSpace* space, uint64_t token);
 YkCoroSignal ykrt_coro_checkpoint(YkSpace* space, YkVmVersionHeader* owner, const YkCoroFrameDesc* desc, void** payload);

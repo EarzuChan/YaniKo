@@ -14,12 +14,14 @@ const YkImageWitnessTable* const ykc_legacy_witnesses = NULL;
 
 YkRuntimeApi ykc_rt = {0};
 YkCoroApi ykc_coro = {0};
+#ifndef YK_M6EX2
 static const char* (*g_intern_type_name)(YkSpace*, const char*) = NULL;
 
 const char* ykc_intern_type_name(YkSpace* space, const char* name) {
     /* 老的 ABI 29 宿主没有驻留服务，其不可替换的映像仍按原规则使用常量名 */
     return g_intern_type_name ? g_intern_type_name(space, name) : name;
 }
+#endif
 static volatile long ykc_rt_state = 0;
 
 /* Windows-MSVC 目标在使用浮点指令时要求存在 _fltused 符号 */
@@ -127,8 +129,10 @@ const YkModuleDesc* yk_get_module_desc(const YkRuntimeApi* api) {
         if (api->table_size != (experimental ? sizeof(YkCoroRuntimeApi) : sizeof(YkImageServices)) || api->reserved0 != YK_IMAGE_SERVICES_TAG)
             return NULL;
         services = (const YkImageServices*)api;
+#ifndef YK_M6EX2
         if (!services->intern_type_name)
             return NULL;
+#endif
         if (experimental) {
             coro = &((const YkCoroRuntimeApi*)api)->coro;
             if (!coro->yield_now || !coro->wait_token || !coro->checkpoint || !ykc_image_witnesses || !services->witnesses_out)
@@ -144,8 +148,10 @@ const YkModuleDesc* yk_get_module_desc(const YkRuntimeApi* api) {
         long prev = state_cmpxchg(&ykc_rt_state, 1, 0);
         if (prev == 0) {
             api->rt_memcpy(&ykc_rt, api, sizeof(YkRuntimeApi));
+#ifndef YK_M6EX2
             if (services)
                 g_intern_type_name = services->intern_type_name;
+#endif
             if (coro)
                 api->rt_memcpy(&ykc_coro, coro, sizeof(ykc_coro));
             state_store(&ykc_rt_state, 2);
