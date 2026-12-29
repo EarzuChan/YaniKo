@@ -11,7 +11,7 @@ public suspend fun aggregate(n: Int): Parcel {
     val first = Parcel("first-" + n, n)
     val next: Parcel? = loadParcel(first)
     val tagged = Tagged.Full(Parcel("tag-" + n, n))
-    __yk_proto_yield()
+    pauseNow()
     val label = when (tagged) {
         is Tagged.Full -> tagged.data.text
         Tagged.Empty -> "bad"
@@ -20,12 +20,12 @@ public suspend fun aggregate(n: Int): Parcel {
 }
 
 public suspend fun missing(): String? {
-    __yk_proto_yield()
+    pauseNow()
     return null
 }
 
 suspend fun <T : AnyRef> typed(x: AnyRef): T {
-    __yk_proto_yield()
+    pauseNow()
     return x as T
 }
 
@@ -33,12 +33,17 @@ class Text(val text: String)
 
 public suspend fun witness(n: Int): Int = typed<Text>(Text("item-" + n)).text.length
 
-fun interface Step {
+interface StepContract {
     suspend fun invoke(x: Int): Int
+    suspend fun offset(x: Int): Int = invoke(x + 100)
+}
+
+fun interface Step : StepContract {
+    override suspend fun offset(x: Int): Int = invoke(x + 1)
 }
 
 suspend fun plusOne(x: Int): Int {
-    __yk_proto_yield()
+    pauseNow()
     return x + 1
 }
 
@@ -52,28 +57,30 @@ public suspend fun callbacks(n: Int): Int {
     val ref: suspend (Int) -> Int = ::plusOne
     val bound: suspend (Int) -> Int = Handler(3)::move
     val sam = Step { x -> local(x) }
-    __yk_proto_yield()
+    val parent: StepContract = sam
+    val apply: suspend (Int) -> Int = parent::offset
+    pauseNow()
     val a = action(1)
     val b = action(2)
     val c = runAction(ref, 3)
     val d = bound(4)
-    val e = sam.invoke(5)
+    val e = apply(4)
     return a + b + c + d + e
 }
 
 public suspend fun unitValue() {
-    __yk_proto_yield()
+    pauseNow()
 }
 
 public suspend fun zeroValue(): Int = 0
 
 public suspend fun callbackValue(): suspend (Int) -> Int {
-    __yk_proto_yield()
+    pauseNow()
     return ::plusOne
 }
 
 suspend fun stopAfterYield(): Nothing {
-    __yk_proto_yield()
+    pauseNow()
     panic("stop after yield")
 }
 
@@ -84,18 +91,112 @@ public suspend fun neverReturns(): Int {
 }
 
 suspend fun <T> keepValue(x: T): T {
-    __yk_proto_yield()
+    pauseNow()
     return x
 }
 
 public suspend fun nestedCallback(n: Int): Int {
     val action = makeAction(n)
     val factory: ActionFactory = {
-        __yk_proto_yield()
+        pauseNow()
         action
     }
     val slot = keepValue(storeFactory(factory))
     val saved = resolveAction(slot)
-    __yk_proto_yield()
+    pauseNow()
     return saved?.invoke(2) ?: 0
+}
+
+class DeferredCell<T>(val value: T) {
+    suspend fun read(): T {
+        log(1)
+        pauseNow()
+        return value
+    }
+}
+
+typealias DeferredInt = DeferredCell<Int>
+typealias FactorySlot = CallableSlot<ActionFactory>
+
+private fun boxedSeed(): DeferredInt = DeferredInt(7)
+
+public suspend fun genericAliasCase(): Int {
+    clear()
+    defer { log(9) }
+    val read: suspend (DeferredInt) -> Int = DeferredInt::read
+    val n = read(boxedSeed())
+    val slot = FactorySlot {
+        log(3)
+        pauseNow()
+        ::plusOne
+    }
+    val layers = CallableLayers(CallableSlot(slot))
+    log(2)
+    val factory = layers.read()
+    val next = factory()
+    log(4)
+    return next?.invoke(n) ?: 0
+}
+
+public suspend fun genericArray(): Int {
+    val slots = readSlots("ok")
+    pauseNow()
+    return slots[0].value.length
+}
+
+public suspend fun extensionOperator(): Int {
+    val shift = Shift(39)
+    return shift(plusOne(2))
+}
+
+interface LocalOffset : AsyncOffset {
+    public override suspend fun invoke(n: Int): Int
+}
+
+class OffsetImpl : LocalOffset {
+    public override suspend fun invoke(n: Int): Int = plusOne(n)
+}
+
+class OffsetAdapter(op: AsyncOffset) : AsyncOffset by op
+
+public suspend fun inheritedCalls(): Int {
+    val impl = OffsetImpl()
+    val adapter = OffsetAdapter(impl)
+    return impl(9) + adapter(13) + callOffset(adapter, 17)
+}
+
+class LocalReader : ParcelReader
+
+public suspend fun importedDefaults(n: Int): Parcel {
+    val reader: ParcelReader = LocalReader()
+    val text = "v-" + n
+    val score = reader.score(Parcel(text, n))
+    return reader.receive(Parcel(text, score))
+}
+
+class DefaultBatch : TextBatch
+class BatchProxy(op: TextBatch) : TextBatch by op
+
+public suspend fun packedCalls(): Int {
+    suspend fun score(vararg texts: String): Int {
+        pauseNow()
+        return texts.size + texts[1].length * 10
+    }
+
+    val local = score("seed", "n-" + plusOne(1))
+    val batch = DefaultBatch()
+    val proxy = BatchProxy(batch)
+    return local + batch("ok") + proxy("go") + callBatch(proxy)
+}
+
+public suspend fun packedReferences(): Int {
+    suspend fun weight(vararg values: String): Int {
+        pauseNow()
+        return values.size * 20
+    }
+
+    val batch: TextBatch = BatchProxy(DefaultBatch())
+    val first: suspend (List<String>) -> Int = ::weight
+    val second: suspend (List<String>) -> Int = batch::invoke
+    return first(listOf("x", "y")) + second(listOf("z"))
 }

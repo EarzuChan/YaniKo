@@ -4,7 +4,7 @@ namespace coro_io
 public struct Parcel(public val text: String, public val n: Int)
 
 public suspend fun loadParcel(input: Parcel): Parcel {
-    __yk_proto_yield()
+    pauseNow()
     return Parcel("loaded-" + input.n, input.n + 1)
 }
 
@@ -12,7 +12,7 @@ public fun makeAction(seed: Int): suspend (Int) -> Int {
     var n = seed
     return { x ->
         n += x
-        __yk_proto_yield()
+        pauseNow()
         n += 1
         n
     }
@@ -25,6 +25,51 @@ public typealias ActionFactory = suspend () -> ActionValue?
 
 public class CallableSlot<T>(public val value: T)
 
+public class CallableLayers<T>(public val outer: CallableSlot<CallableSlot<T>>) {
+    public suspend fun read(): T {
+        pauseNow()
+        return outer.value.value
+    }
+}
+
 public fun storeFactory(value: ActionFactory): CallableSlot<ActionFactory> = CallableSlot<ActionFactory>(value)
 
 public suspend fun resolveAction(slot: CallableSlot<ActionFactory>): ActionValue? = slot.value()
+
+public suspend fun readSlots(prefix: String): InlineArray<CallableSlot<String>, 1> {
+    pauseNow()
+    return inlineArrayOf(CallableSlot(prefix + "-slot"))
+}
+
+public class Shift(public val offset: Int)
+
+public suspend operator fun Shift.invoke(n: Int): Int {
+    pauseNow()
+    return offset + n
+}
+
+public interface AsyncOffset {
+    public suspend operator fun invoke(n: Int): Int
+}
+
+public suspend fun callOffset(op: AsyncOffset, n: Int): Int = op(n)
+
+public interface ParcelReader {
+    public fun score(value: Parcel): Int = value.n + value.text.length
+
+    public suspend fun receive(value: Parcel): Parcel {
+        pauseNow()
+        val n = score(value)
+        pauseNow()
+        return Parcel("received-" + value.text, n)
+    }
+}
+
+public interface TextBatch {
+    public suspend operator fun invoke(vararg texts: String): Int {
+        pauseNow()
+        return texts[0].length + texts.size
+    }
+}
+
+public suspend fun callBatch(op: TextBatch): Int = op(*arrayOf("ab", "x"))

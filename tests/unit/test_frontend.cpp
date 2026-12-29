@@ -1,8 +1,10 @@
 #include "common/diagnostic.hpp"
 #include "common/types.hpp"
+#include "frontend/hir_verify.hpp"
 #include "frontend/lexer.hpp"
 #include "frontend/parser.hpp"
 #include "frontend/typechecker.hpp"
+#include "module_support.hpp"
 #include "test_framework.hpp"
 #include "yaniko/compiler.h"
 
@@ -1130,6 +1132,40 @@ YK_TEST(inline_frontend_checks) {
         }
     };
 
+    // 公开内联体经隐式调用依赖的声明同样必须对下游可见
+    expectFailWith(R"(
+public class Table {
+    internal operator fun set(i: Int, value: Int) {}
+}
+public inline suspend fun update(t: Table, read: suspend () -> Int) { t[0] = read() }
+)",
+                   "public inline function cannot access non-public");
+    expectFailWith(R"(
+public class Table {
+    internal operator fun get(i: Int): Int = i
+}
+public inline suspend fun update(t: Table, read: suspend () -> Int): Int = t[read()]
+)",
+                   "public inline function cannot access non-public");
+    expectFailWith(R"(
+public class Table {
+    internal fun hashCode(): Int = 2
+}
+public inline suspend fun update(t: Table, read: suspend () -> Int): Int = inlineArrayOf(t).hashCode() + read()
+)",
+                   "public inline function cannot access non-public");
+    expectFailWith(R"(
+public class Table {
+    internal operator fun component1(): Int = 1
+    public operator fun component2(): Int = 2
+}
+public inline suspend fun update(t: Table, read: suspend () -> Int): Int {
+    val (a, b) = t
+    return a + b + read()
+}
+)",
+                   "public inline function cannot access non-public");
+
     // 1. 直接与间接 inline 递归必须报错
     expectFailWith(R"(
 inline fun rec(n: Int): Int = if (n <= 0) 0 else rec(n - 1)
@@ -1143,6 +1179,46 @@ inline fun b(n: Int): Int = a(n)
 fun main() { a(2) }
 )",
                    "recursive");
+
+    // 隐式下标写入、复合赋值及数组的元素协议同样能构成递归
+    expectFailWith(R"(
+class Table {
+    inline operator fun set(i: Int, value: Int) { this[i] = value }
+}
+suspend fun update(t: Table, read: suspend () -> Int) { t[0] = read() }
+)",
+                   "recursive");
+    expectFailWith(R"(
+struct Count(val n: Int) {
+    inline operator fun plus(delta: Int): Count = add(delta)
+    inline fun add(delta: Int): Count {
+        var tmp = this
+        tmp += delta
+        return tmp
+    }
+}
+)",
+                   "recursive");
+    expectFailWith(R"(
+class Key {
+    inline fun hashCode(): Int = inlineArrayOf(this).hashCode()
+}
+)",
+                   "recursive");
+
+    // 修改返回对象的字段只调用 getter，不能把未执行的 setter 当作递归边
+    {
+        yk::DiagnosticEngine diag("inline_writeback.yk");
+        compileToHir(R"(
+class Item(var n: Int)
+class Table(val item: Item) {
+    operator fun get(i: Int): Item = item
+    inline operator fun set(i: Int, value: Item) { this[i].n = value.n }
+}
+)",
+                     diag);
+        YK_ASSERT_FALSE(diag.hasErrors());
+    }
 
     // 2. public inline 函数体不能访问未标 @PublishedApi 的 internal 函数
     expectFailWith(R"(
@@ -1804,6 +1880,89 @@ fun main() {
     expectFailWith("@External(\"foo.dll\") fun old4(@CStr s: String?): Int", "unknown annotation");
     expectFailWith("class NotComp(val x: Int)\nfun <T : Comparable<T>> checkC(x: T) {}\nfun main() { checkC(NotComp(1)) }", "does not satisfy constraint");
     expectFailWith("fun main() { val ok = (arrayOf(1) < arrayOf(2)) }", "operator fun compareTo");
+}
+
+YK_TEST(interface_vararg_dispatch_and_references) {
+    const std::string src = R"(
+typealias Item = Int
+interface Count { operator fun invoke(vararg xs: Item): Int }
+interface Left : Count
+interface Right : Count { override fun invoke(vararg xs: Int): Int }
+interface Both : Left, Right
+class Counter : Both { override fun invoke(vararg xs: Int): Int = xs.size }
+class Delegate(source: Count) : Count by source
+interface Combine {
+    fun combine(seed: Int = 1, vararg xs: Int, finish: (Int) -> Int): Int = finish(seed + xs.size)
+    fun count(): Int = combine(1, 2, 3) { it }
+}
+class Inherited : Combine
+fun run(c: Both, v: Combine): Int {
+    val closed: (List<Int>) -> Int = c::invoke
+    val unbound: (Count, List<Int>) -> Int = Count::invoke
+    val items = arrayOf(1, 2)
+    val a = c() + c(1, *items) + Counter()(3, 4) + Delegate(c)(5)
+    val b = v.combine(1, *items) { it } + Inherited().combine(2, 3) { it }
+    return a + b + closed(items) + unbound(c, items)
+}
+
+interface BucketStep<T> { suspend operator fun invoke(vararg xs: T): Int }
+fun interface BucketJob<T> : BucketStep<T>
+class Adapter<T>(job: BucketJob<T>) : BucketJob<T> by job
+class Worker {
+    suspend fun <T> count(vararg xs: T): Int = xs.size
+}
+suspend fun <T> total(vararg xs: T): Int = xs.size
+suspend fun consume(xs: List<String>): Int = xs.size
+suspend fun work(worker: Worker): Int {
+    val job: BucketJob<String> = ::consume
+    val other: BucketJob<String> = { xs -> consume(xs) }
+    val closed: suspend (List<String>) -> Int = job::invoke
+    val unbound: suspend (BucketStep<String>, List<String>) -> Int = BucketStep<String>::invoke
+    val generic: suspend (List<String>) -> Int = ::total
+    val member: suspend (List<String>) -> Int = worker::count
+    val items = listOf("a", "b")
+    val a = job("s", *items) + other() + Adapter<String>(job)("x", "y")
+    return a + closed(items) + unbound(job, items) + generic(items) + member(items)
+}
+)";
+    yk::DiagnosticEngine diag("Vararg.yk");
+    auto mod = checkWithStd("test", "Vararg.yk", {{"test", "Vararg.yk", false, true, src}}, diag);
+    if (!diag.hasErrors())
+        yk::verifyHir(mod, diag, yk::HirChanges{}, true);
+    if (diag.hasErrors())
+        throw yk::test::TestFailure(diag.items().front().message);
+    size_t checked = 0;
+    for (const auto& [id, keys] : mod.genericDeclLogicalKeys) {
+        const auto& name = mod.types.get(id).genericBaseName;
+        if (name != "BucketStep" && name != "BucketJob")
+            continue;
+        YK_ASSERT_FALSE(keys.hasUnprovenEvidence);
+        YK_ASSERT_EQ(keys.ifaceSlotParamKeys.size(), 1u);
+        YK_ASSERT_EQ(keys.ifaceSlotParamKeys.front().size(), 1u);
+        YK_ASSERT_EQ(keys.ifaceSlotParamKeys.front().front(), std::string("std.List<#param:0>"));
+        ++checked;
+    }
+    YK_ASSERT_TRUE(checked >= 2u);
+}
+
+YK_TEST(interface_vararg_contract_diagnostics) {
+    auto reject = [](const std::string& src, const std::string& message) {
+        yk::DiagnosticEngine diag("Vararg.yk");
+        checkWithStd("test", "Vararg.yk", {{"test", "Vararg.yk", false, true, src}}, diag);
+        if (!diag.hasErrors() || !std::ranges::any_of(diag.items(), [&](const auto& item) { return item.message.find(message) != std::string::npos; }))
+            throw yk::test::TestFailure("expected '" + message + "' for " + src + (diag.items().empty() ? "" : " but got " + diag.items().front().message));
+    };
+    reject("interface A { fun f(vararg xs: Int): Int }\nclass B : A { override fun f(xs: List<Int>): Int = xs.size }", "must preserve the vararg");
+    reject("interface A { suspend fun f(xs: List<Int>): Int }\nclass B : A { override suspend fun f(vararg xs: Int): Int = xs.size }", "must preserve the vararg");
+    reject("interface A<T> { fun f(vararg xs: T): Int }\ninterface B : A<String> { override fun f(xs: List<String>): Int }", "must preserve the vararg");
+    reject("interface A { fun f(vararg xs: Int): Int }\ninterface B : A { override fun f(vararg xs: String): Int }", "vararg position and element type");
+    const std::string bases = "interface A { fun f(vararg xs: Int): Int }\ninterface B { fun f(xs: List<Int>): Int = xs.size }\n";
+    reject(bases + "interface C : A, B", "incompatible inherited vararg");
+    reject(bases + "class C : A, B", "incompatible inherited vararg");
+    reject("interface A { fun f(vararg a: Int, vararg b: Int) }", "at most one 'vararg'");
+    reject("interface A { suspend fun f(vararg xs: Int = 1) }", "'vararg' parameter cannot have a default value");
+    reject("interface A { fun f(vararg xs: Int, y: Int) }", "immediately precede a trailing function");
+    reject("interface A { infix fun f(vararg xs: Int) }", "'infix' function cannot have a 'vararg'");
 }
 
 YK_TEST(std_ffi_frontend_checks) {

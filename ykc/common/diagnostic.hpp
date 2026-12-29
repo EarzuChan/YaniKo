@@ -23,11 +23,17 @@ struct SourceLoc {
     uint32_t length = 0;
 };
 
+enum class DiagnosticKind : uint8_t {
+    General,
+    SuspendBoundary
+};
+
 struct Diagnostic {
     std::string file;
     uint32_t line = 1;
     uint32_t column = 1;
     bool isError = true;
+    DiagnosticKind kind = DiagnosticKind::General;
     std::string message;
 };
 
@@ -36,17 +42,16 @@ public:
     explicit DiagnosticEngine(std::string filePath) : m_filePath(std::move(filePath)) {}
 
     void error(const SourceLoc& loc, std::string message) {
-        m_items.push_back(Diagnostic{m_filePath, loc.line, loc.column, true, std::move(message)});
-        m_hasErrors = true;
+        error(m_filePath, loc, std::move(message));
     }
 
-    void error(const std::string& file, const SourceLoc& loc, std::string message) {
-        m_items.push_back(Diagnostic{file, loc.line, loc.column, true, std::move(message)});
+    void error(const std::string& file, const SourceLoc& loc, std::string message, DiagnosticKind kind = DiagnosticKind::General) {
+        m_items.push_back(Diagnostic{file, loc.line, loc.column, true, kind, std::move(message)});
         m_hasErrors = true;
     }
 
     void warning(const SourceLoc& loc, std::string message) {
-        m_items.push_back(Diagnostic{m_filePath, loc.line, loc.column, false, std::move(message)});
+        m_items.push_back(Diagnostic{m_filePath, loc.line, loc.column, false, DiagnosticKind::General, std::move(message)});
     }
 
     bool hasErrors() const {

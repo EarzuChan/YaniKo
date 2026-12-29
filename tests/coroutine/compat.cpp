@@ -93,7 +93,7 @@ void compare(const YkVmModule& a, const YkVmModule& b, const std::filesystem::pa
     for (uint32_t i = 0; i < a.host_func_count; ++i) {
         const auto& x = a.host_funcs[i];
         const auto& y = b.host_funcs[i];
-        require(same(x.qualified_name, y.qualified_name) && same(x.export_symbol_key, y.export_symbol_key) && x.sig_hash == y.sig_hash, "host contract changed");
+        require(!x.is_suspend && !y.is_suspend && same(x.qualified_name, y.qualified_name) && same(x.export_symbol_key, y.export_symbol_key) && x.sig_hash == y.sig_hash, "host contract changed");
     }
     for (uint32_t i = 0; i < a.type_count; ++i) {
         const auto& x = a.types[i];

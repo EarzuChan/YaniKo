@@ -4,12 +4,15 @@
 /*
  * T02 / B8-11：.ykb 2.x/3.0/4.0/5.0/6.0/7.0/8.0/9.0/10.0 与 ABI 21/22/23/24/25/26/27 映像缺少执行资格、构造状态、完整逻辑泛型契约、无序号捕获身份、未证契约标记、声明级形参归属或共享泛型体局部及传递关系证明，不能证明等价，因而按不兼容处理：
  * .ykb 11.0 与 ABI 28 映像还可能包含按擦除类型放行的接口调用
- * 冷装载（文件与字节）与热替换都在读取版本相关内容或执行初始化前拒绝；当前生成端产出 .ykb 13.0 与 ABI 30
+ * .ykb 13.0 与 ABI 30 缺少统一的挂起契约；同期原型另有独立格式。旧产物冷装载和热替换均须在初始化前拒绝
  */
 
 namespace {
 
 const auto fixtures = std::filesystem::path(YK_HOST_MOD_PATH).parent_path().parent_path() / "fixtures";
+
+const std::string currentBytecode = std::to_string(YK_BYTECODE_MAJOR_VERSION) + ".0";
+const std::string currentAbi = std::to_string(YK_RUNTIME_ABI_VERSION);
 
 void bindRetryNatives(YkSpace* sp) {
     const char* anyT = "AnyRef";
@@ -31,7 +34,7 @@ void expectLegacyYkb(const char* file, const char* version) {
         YkStatus st = fromFile ? yk_space_load_module_file(sp, p.string().c_str(), nullptr, 0u) : yk_space_load_module(sp, bytes.data(), bytes.size(), nullptr, 0u);
         std::string err = hosttest::lastError(sp);
         HOST_EXPECT(st == YK_ERR_BAD_BYTECODE, label + (fromFile ? " file" : " bytes") + " cold load rejected");
-        HOST_EXPECT(err.find(version) != std::string::npos && err.find("13.0") != std::string::npos && err.find("rebuild") != std::string::npos, label + " diagnostic: " + err);
+        HOST_EXPECT(err.find(version) != std::string::npos && err.find(currentBytecode) != std::string::npos && err.find("rebuild") != std::string::npos, label + " diagnostic: " + err);
         YkStatus callSt = YK_OK;
         hosttest::callInt(sp, "retry", "fresh", &callSt);
         HOST_EXPECT(callSt == YK_ERR_NOT_FOUND, label + " module not loaded");
@@ -63,7 +66,7 @@ void expectLegacyYkn() {
         YkStatus st = fromFile ? yk_space_load_module_file(sp, p.string().c_str(), nullptr, 0u) : yk_space_load_module(sp, bytes.data(), bytes.size(), nullptr, 0u);
         std::string err = hosttest::lastError(sp);
         HOST_EXPECT(st == YK_ERR_BAD_MODULE, label + (fromFile ? " file" : " bytes") + " rejected before initialization");
-        HOST_EXPECT(err.find("21") != std::string::npos && err.find("30") != std::string::npos, label + " diagnostic: " + err);
+        HOST_EXPECT(err.find("21") != std::string::npos && err.find(currentAbi) != std::string::npos, label + " diagnostic: " + err);
         YkStatus callSt = YK_OK;
         hosttest::callInt(sp, "retry", "fresh", &callSt);
         HOST_EXPECT(callSt == YK_ERR_NOT_FOUND, label + " module not loaded");
@@ -100,7 +103,7 @@ void expectLegacyV3Ykb(const char* file) {
         YkStatus st = fromFile ? yk_space_load_module_file(sp, p.string().c_str(), nullptr, 0u) : yk_space_load_module(sp, bytes.data(), bytes.size(), nullptr, 0u);
         std::string err = hosttest::lastError(sp);
         HOST_EXPECT(st == YK_ERR_BAD_BYTECODE, label + (fromFile ? " file" : " bytes") + " cold load rejected");
-        HOST_EXPECT(err.find("3.0") != std::string::npos && err.find("13.0") != std::string::npos && err.find("rebuild") != std::string::npos, label + " diagnostic: " + err);
+        HOST_EXPECT(err.find("3.0") != std::string::npos && err.find(currentBytecode) != std::string::npos && err.find("rebuild") != std::string::npos, label + " diagnostic: " + err);
         YkStatus callSt = YK_OK;
         hosttest::callInt(sp, "zz", "isItem", &callSt);
         HOST_EXPECT(callSt == YK_ERR_NOT_FOUND, label + " module not loaded");
@@ -116,7 +119,7 @@ void expectLegacyV3Ykb(const char* file) {
         YkStatus st = yk_space_hot_replace_module(sp, bytes.data(), bytes.size());
         std::string err = hosttest::lastError(sp);
         HOST_EXPECT(st == YK_ERR_BAD_BYTECODE, label + " hot replace rejected");
-        HOST_EXPECT(err.find("3.0") != std::string::npos && err.find("13.0") != std::string::npos && err.find("rebuild") != std::string::npos, label + " hot replace diagnostic: " + err);
+        HOST_EXPECT(err.find("3.0") != std::string::npos && err.find(currentBytecode) != std::string::npos && err.find("rebuild") != std::string::npos, label + " hot replace diagnostic: " + err);
         HOST_REQUIRE(yk_space_destroy(sp) == YK_OK);
     }
 }
@@ -133,7 +136,7 @@ void expectLegacyV3Ykn(const char* file) {
         YkStatus st = fromFile ? yk_space_load_module_file(sp, p.string().c_str(), nullptr, 0u) : yk_space_load_module(sp, bytes.data(), bytes.size(), nullptr, 0u);
         std::string err = hosttest::lastError(sp);
         HOST_EXPECT(st == YK_ERR_BAD_MODULE, label + (fromFile ? " file" : " bytes") + " rejected before initialization");
-        HOST_EXPECT(err.find("22") != std::string::npos && err.find("30") != std::string::npos, label + " diagnostic: " + err);
+        HOST_EXPECT(err.find("22") != std::string::npos && err.find(currentAbi) != std::string::npos, label + " diagnostic: " + err);
         HOST_REQUIRE(yk_space_destroy(sp) == YK_OK);
     }
 }
@@ -149,7 +152,7 @@ void expectLegacyV4Ykb(const char* file, const char* modName) {
         YkStatus st = fromFile ? yk_space_load_module_file(sp, p.string().c_str(), nullptr, 0u) : yk_space_load_module(sp, bytes.data(), bytes.size(), nullptr, 0u);
         std::string err = hosttest::lastError(sp);
         HOST_EXPECT(st == YK_ERR_BAD_BYTECODE, label + (fromFile ? " file" : " bytes") + " cold load rejected");
-        HOST_EXPECT(err.find("4.0") != std::string::npos && err.find("13.0") != std::string::npos && err.find("rebuild") != std::string::npos, label + " diagnostic: " + err);
+        HOST_EXPECT(err.find("4.0") != std::string::npos && err.find(currentBytecode) != std::string::npos && err.find("rebuild") != std::string::npos, label + " diagnostic: " + err);
         YkStatus callSt = YK_OK;
         hosttest::callInt(sp, modName, "isItem", &callSt);
         HOST_EXPECT(callSt == YK_ERR_NOT_FOUND, label + " module not loaded");
@@ -162,24 +165,24 @@ void expectLegacyV4Ykb(const char* file, const char* modName) {
         YkStatus st = yk_space_hot_replace_module(sp, bytes.data(), bytes.size());
         std::string err = hosttest::lastError(sp);
         HOST_EXPECT(st == YK_ERR_BAD_BYTECODE, label + " hot replace rejected");
-        HOST_EXPECT(err.find("4.0") != std::string::npos && err.find("13.0") != std::string::npos && err.find("rebuild") != std::string::npos, label + " hot replace diagnostic: " + err);
+        HOST_EXPECT(err.find("4.0") != std::string::npos && err.find(currentBytecode) != std::string::npos && err.find("rebuild") != std::string::npos, label + " hot replace diagnostic: " + err);
         HOST_REQUIRE(yk_space_destroy(sp) == YK_OK);
     }
 }
 
-void expectLegacyBytecode(const std::filesystem::path& dir, uint8_t major, const char* file, const char* modName, int sentinel = 13) {
-    std::string label = std::string("Bytecode ") + std::to_string(major) + ".0 " + file;
-    const std::string version = std::to_string(major) + ".0";
+void expectLegacyBytecode(const std::filesystem::path& dir, uint16_t major, const char* file, const char* modName, int sentinel = 13, uint16_t minor = 0) {
+    const std::string version = std::to_string(major) + "." + std::to_string(minor);
+    const std::string label = "Bytecode " + version + " " + file;
     std::filesystem::path p = dir / file;
     HOST_REQUIRE(std::filesystem::exists(p));
     std::vector<uint8_t> bytes = hosttest::readBytes(p);
-    HOST_REQUIRE(bytes.size() > 8u && bytes[0] == 0x0Du && bytes[3] == 0x21u && bytes[4] == major && bytes[5] == 0u);
+    HOST_REQUIRE(bytes.size() > 8u && bytes[0] == 0x0Du && bytes[3] == 0x21u && (bytes[4] | (bytes[5] << 8u)) == major && (bytes[6] | (bytes[7] << 8u)) == minor);
     for (bool fromFile : {true, false}) {
         YkSpace* sp = hosttest::newVmSpace();
         YkStatus st = fromFile ? yk_space_load_module_file(sp, p.string().c_str(), nullptr, 0u) : yk_space_load_module(sp, bytes.data(), bytes.size(), nullptr, 0u);
         std::string err = hosttest::lastError(sp);
         HOST_EXPECT(st == YK_ERR_BAD_BYTECODE, label + (fromFile ? " file" : " bytes") + " cold load rejected");
-        HOST_EXPECT(err.find(version) != std::string::npos && err.find("13.0") != std::string::npos && err.find("rebuild") != std::string::npos, label + " diagnostic: " + err);
+        HOST_EXPECT(err.find(version) != std::string::npos && err.find(currentBytecode) != std::string::npos && err.find("rebuild") != std::string::npos, label + " diagnostic: " + err);
         YkStatus callSt = YK_OK;
         hosttest::callInt(sp, modName, "probe", &callSt);
         HOST_EXPECT(callSt == YK_ERR_NOT_FOUND, label + " module not loaded");
@@ -192,13 +195,13 @@ void expectLegacyBytecode(const std::filesystem::path& dir, uint8_t major, const
         YkStatus st = yk_space_hot_replace_module(sp, bytes.data(), bytes.size());
         std::string err = hosttest::lastError(sp);
         HOST_EXPECT(st == YK_ERR_BAD_BYTECODE, label + " hot replace rejected");
-        HOST_EXPECT(err.find(version) != std::string::npos && err.find("13.0") != std::string::npos && err.find("rebuild") != std::string::npos, label + " hot replace diagnostic: " + err);
+        HOST_EXPECT(err.find(version) != std::string::npos && err.find(currentBytecode) != std::string::npos && err.find("rebuild") != std::string::npos, label + " hot replace diagnostic: " + err);
         HOST_EXPECT(hosttest::callInt(sp, modName, "probe") == sentinel, label + " active version untouched");
         HOST_REQUIRE(yk_space_destroy(sp) == YK_OK);
     }
 }
 
-void expectLegacyImage(const std::filesystem::path& dir, const char* abi, const char* file) {
+void expectLegacyImage(const std::filesystem::path& dir, const std::string& abi, const char* file) {
     std::string label = std::string("B8-11 ") + file;
     std::filesystem::path p = dir / file;
     HOST_REQUIRE(std::filesystem::exists(p));
@@ -208,7 +211,7 @@ void expectLegacyImage(const std::filesystem::path& dir, const char* abi, const 
         YkStatus st = fromFile ? yk_space_load_module_file(sp, p.string().c_str(), nullptr, 0u) : yk_space_load_module(sp, bytes.data(), bytes.size(), nullptr, 0u);
         std::string err = hosttest::lastError(sp);
         HOST_EXPECT(st == YK_ERR_BAD_MODULE, label + (fromFile ? " file" : " bytes") + " rejected before initialization");
-        HOST_EXPECT(err.find(abi) != std::string::npos && err.find("30") != std::string::npos, label + " diagnostic: " + err);
+        HOST_EXPECT(err.find(abi) != std::string::npos && err.find(currentAbi) != std::string::npos && err.find("rebuild") != std::string::npos, label + " diagnostic: " + err);
         HOST_REQUIRE(yk_space_destroy(sp) == YK_OK);
     }
 }
@@ -217,9 +220,14 @@ void expectLegacyImage(const std::filesystem::path& dir, const char* abi, const 
 
 int runArtifactsTests() {
     int before = hosttest::failures();
+    const auto legacy = fixtures / "ykb13_abi30_suspend";
+    expectLegacyBytecode(legacy, 13u, "plain.ykb", "plain");
+    expectLegacyBytecode(legacy, 0x4D37u, "paused.ykb", "paused", 13, 5u);
     expectLegacyBytecode(fixtures / "ykb12_abi29_context", 12u, "empty.ykb", "empty");
     expectLegacyBytecode(fixtures / "ykb11_abi28_interface", 11u, "typed.ykb", "typed");
 #if !defined(_M_ARM64) && !defined(__aarch64__)
+    expectLegacyImage(legacy, "30", "plain.ykn");
+    expectLegacyImage(legacy, std::to_string(0x4D370005u), "paused.ykn");
     expectLegacyImage(fixtures / "ykb12_abi29_context", "29", "empty.ykn");
     expectLegacyImage(fixtures / "ykb11_abi28_interface", "28", "typed.ykn");
 #endif
@@ -275,7 +283,7 @@ int runArtifactsTests() {
     }
 #endif
     std::vector<uint8_t> cur = hosttest::compileVm("host_art", "namespace host_art\n\npublic fun one(): Int = 1\n");
-    HOST_EXPECT(cur.size() > 8u && cur[4] == 13u && cur[5] == 0u && cur[6] == 0u && cur[7] == 0u, "B8-11 current generator writes .ykb 13.0");
+    HOST_EXPECT(cur.size() > 8u && cur[4] == YK_BYTECODE_MAJOR_VERSION && cur[5] == 0u && cur[6] == 0u && cur[7] == 0u, "B8-11 current generator writes .ykb " + currentBytecode);
     int n = hosttest::failures() - before;
     std::cerr << "[host] artifact failures: " << n << "\n";
     return n;

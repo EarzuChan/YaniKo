@@ -2,6 +2,11 @@
 #include "frontend/hir_visit.hpp"
 
 namespace yk {
+// 用户参数前依次是分派接收器和扩展接收器。默认值契约与插件插槽都按这两个逻辑槽计数
+inline uint32_t receiverSlotCount(const AstFuncDecl& decl, bool member) {
+    return static_cast<uint32_t>(member) + static_cast<uint32_t>(decl.hasReceiver);
+}
+
 // 插件隐藏参数与泛型上下文共用槽改号。嵌套函数的局部编号独立，只更新指向外层的捕获
 inline void shiftFunctionLocalSlots(HirFunction& fn, uint32_t first) {
     using E = HirExpr::Kind;

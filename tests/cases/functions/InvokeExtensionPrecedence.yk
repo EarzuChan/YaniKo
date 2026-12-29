@@ -1,0 +1,77 @@
+class Worker
+
+operator fun Worker.invoke(): Int = 2
+operator fun Worker.invoke(n: Int): Int = n + 1
+operator fun Worker.invoke(text: String): Int = 4
+
+fun f(): Int = 42
+fun direct(f: Worker): Int = f()
+fun explicit(f: Worker): Int = f.invoke()
+fun fallback(f: Worker): Int = f(6)
+
+class Holder(val f: Worker) {
+    fun direct(): Int = f()
+    fun fallback(): Int = f("ok")
+}
+
+class Screen {
+    fun f(n: Int = 3): Int = n + 10
+    fun direct(f: Worker): Int = f()
+    fun fallback(f: Worker): Int = f("ok")
+}
+
+val global = Worker()
+fun global(): Int = 5
+
+fun <T : AnyRef> generic(x: T): Int = 6
+fun byType(generic: Worker): Int = generic("x") * 10 + generic(9)
+
+fun local(f: Worker): Int {
+    fun f(n: String): Int = 8
+    return f("x") * 10 + f(2)
+}
+
+interface Task {
+    val pick: Worker
+}
+
+class Pane(override val pick: Worker) : Task {
+    fun pick(s: String): Int = 6
+    fun implicit(): Int = pick(8)
+}
+
+fun Pane.pick(): Int = 9
+fun Task.pick(): Int = 10
+
+class Block {
+    companion {
+        fun op(s: String): Int = 20
+        fun <T : AnyRef> action(x: T): Int = 30
+    }
+    fun run(op: Worker, action: Worker): Int = op("a") + op(1) + action("b") + action(2)
+}
+
+object Button
+operator fun Button.invoke(n: Int): Int = n
+fun Button(): Int = 17
+
+class Apply
+operator fun <T, R> Apply.invoke(vararg items: T, finish: (T) -> R): R = finish(items[0])
+
+fun main() {
+    val worker = Worker()
+    val screen = Screen()
+    val holder = Holder(worker)
+    println("${direct(worker)},${explicit(worker)},${fallback(worker)}")
+    println("${holder.direct()},${holder.fallback()},${global()},${global(7)}")
+    println("${screen.direct(worker)},${screen.fallback(worker)},${local(worker)},${byType(worker)}")
+    val pane = Pane(worker)
+    val task: Task = pane
+    val picked = pane.pick("a")
+    println("${pane.pick()},${task.pick()},${pane.pick(4)},$picked,${pane.implicit()}")
+    println("${Block().run(worker, worker)},${Button()},${Button(8)}")
+    val apply = Apply()
+    val one = apply(1, 2, 3) { it + 10 }
+    val two = apply.invoke(*arrayOf(4, 5), { it * 2 })
+    println("$one,$two")
+}

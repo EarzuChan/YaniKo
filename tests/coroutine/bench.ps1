@@ -10,7 +10,7 @@ $bench = Join-Path $bin 'coroutine_bench.exe'
 $source = Join-Path $PSScriptRoot 'bench'
 $workParent = Join-Path $root 'build/windows/x64/release'
 $work = Join-Path $workParent ('coroutine-measure-' + [guid]::NewGuid().ToString('N'))
-if ($env:YK_GC_STRESS -eq '1') { throw 'Unset YK_GC_STRESS before taking samples' }
+if (Test-Path Env:YK_GC_STRESS) { throw 'Unset YK_GC_STRESS before taking samples' }
 if (!(Test-Path -LiteralPath $bench)) { throw 'Build coroutine_bench first' }
 $values = @{}
 
@@ -26,12 +26,13 @@ function New-CoroutineCallChain([int] $Mode) {
     [IO.File]::WriteAllText("$project/yaniko.module.yaml", "name: call_chain`n", $encoding)
     $modifier = if ($Mode) { 'suspend ' } else { '' }
     $body = [Text.StringBuilder]::new("namespace call_chain`n`n")
+    if ($Mode -eq 2) { [void] $body.Append('@Native("steps.pause") internal suspend fun pauseNow()' + "`n`n") }
     [void] $body.Append("public ")
     for ($i = 0; $i -lt 50; ++$i) {
         [void] $body.Append("${modifier}fun call$i(x: Int): Int = x + call$($i + 1)(x + 1)`n`n")
     }
     [void] $body.Append("${modifier}fun call50(x: Int): Int {`n")
-    if ($Mode -eq 2) { [void] $body.Append("    __yk_proto_yield()`n") }
+    if ($Mode -eq 2) { [void] $body.Append("    pauseNow()`n") }
     [void] $body.Append("    return x`n}`n")
     [IO.File]::WriteAllText("$project/src/Chain.yk", $body.ToString(), $encoding)
     return $parent

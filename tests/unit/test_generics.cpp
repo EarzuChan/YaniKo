@@ -383,6 +383,45 @@ fun main(): Int {
     }
 }
 
+YK_TEST(nested_generic_exports_share_constructor_contract_after_specialization) {
+    const std::string lib = R"(
+namespace library
+public class Cell<T>(public val value: T)
+public class View<T>(public val layer: Cell<Cell<T>>) {
+    public suspend fun get(): T = layer.value.value
+}
+)";
+    // 使用方还需保留依赖 String 成员的特化，不能强制生成 TextSize<AnyRef>
+    const std::string app = R"(
+import library.*
+public class TextSize<T>(public val value: T) {
+    public fun length(): Int = value.length
+}
+public suspend fun run(): Int {
+    val fn: suspend (Int) -> Int = { x -> x + 1 }
+    val view = View(Cell(Cell(fn)))
+    val read = view.get()
+    return read(TextSize("ok").length())
+}
+)";
+    DiagnosticEngine dl("Library.yk");
+    auto provider = checkWithStd("library", "Library.yk", {{"library", "Library.yk", false, true, lib}}, dl);
+    YK_ASSERT_FALSE(dl.hasErrors());
+    DiagnosticEngine da("App.yk");
+    auto consumer = checkWithStd("app", "App.yk", {{"library", "Library.yk", true, true, lib}, {"app", "App.yk", false, true, app}}, da);
+    YK_ASSERT_FALSE(da.hasErrors());
+    auto ctorHash = [](const HirModule& mod, bool imported) {
+        for (const auto& fn : mod.functions) {
+            if (fn.isCtor && (imported ? fn.isImported : fn.isExported) && mod.types.get(fn.ownerStructType).genericBaseName == "View")
+                return fn.sigHash;
+        }
+        return uint64_t{0};
+    };
+    const auto contract = ctorHash(provider, false);
+    YK_ASSERT_TRUE(contract != 0);
+    YK_ASSERT_EQ(ctorHash(consumer, true), contract);
+}
+
 YK_TEST(witness_slot_sighash_contract_rejection) {
     const std::string libV1 = R"(
 namespace liba

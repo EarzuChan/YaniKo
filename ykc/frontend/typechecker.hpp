@@ -46,6 +46,9 @@ struct CallArgSyms {
     std::vector<SymTypeId> params; // 下标与具体形参类型一致；缺失时只按具体类型判定
     std::unordered_map<std::string, SymTypeId> typeParams; // 默认实参按名引用的被调声明形参
     bool openDecl = false; // 被调声明位于外层形参环境中，默认实参不可见的外层形参仍可能出现在其类型里
+    bool suspendDefaults = false; // 无独立 FuncSig 的接口槽和局部声明为默认实参提供挂起上下文
+    int32_t varargParamIndex = -1; // 与 params 一致，包含接收者
+    TypeId varargElemType = INVALID_TYPE_ID;
 };
 
 class TypeChecker {
@@ -254,8 +257,7 @@ private:
     struct ConditionFacts {
         SmartCastEnv whenTrue;
         SmartCastEnv whenFalse;
-        bool guaranteedTrue = false;
-        bool guaranteedFalse = false;
+        bool computed = false;
     };
 
     bool checkNoValueCycles(TypeId startId, SourceLoc errLoc, std::vector<TypeId>& stack);
@@ -267,17 +269,25 @@ private:
     ConditionFacts extractConditionFacts(const HirExpr* cond, const SmartCastEnv& baseEnv);
     void applyFactToEnv(SmartCastEnv& env, const SmartCastKey& key, const SmartCastFact& fact);
     std::unique_ptr<HirExpr> wrapWithSmartCastIfNeeded(std::unique_ptr<HirExpr> expr, const SmartCastEnv& env, int32_t* outVariantOrdinal = nullptr);
-    void collectAssignedLocalsInStmt(const AstStmt* stmt, std::vector<uint32_t>& outLocals) const;
-    void collectAssignedLocalsInExpr(const AstExpr* expr, std::vector<uint32_t>& outLocals) const;
+    void invalidateLoopWrites(const AstStmt& loop, bool conditionOnly = false);
+    void invalidateDeferWrites(SmartCastEnv& env, size_t first) const;
     bool tryBuildSmartCastKey(const HirExpr* expr, SmartCastKey& outKey, bool& outIsMutableRoot) const;
     std::unique_ptr<HirExpr> coerceExprToType(std::unique_ptr<HirExpr> expr, TypeId targetType, SourceLoc loc, const char* contextMsg);
     bool resolveTypeOrEnumVariant(const AstTypeName& tn, TypeId subjectType, const std::string& file, TypeId& outType, int32_t& outVariantOrd, bool& outResolvedAsVariant);
     bool isSealedSubtreeCovered(TypeId ifaceId, const std::unordered_map<TypeId, bool>& matchedTypes) const;
     SmartCastEnv intersectEnvs(const SmartCastEnv& a, const SmartCastEnv& b);
-    bool stmtContainsBreakOrContinue(const AstStmt* stmt) const;
-    bool exprContainsBreakOrContinue(const AstExpr* expr) const;
     std::unique_ptr<HirExpr> checkMemberAccessOnExpr(const SourceLoc& loc, const std::string& name, std::unique_ptr<HirExpr> objHir);
-    std::unique_ptr<HirExpr> checkCallOnMemberExpr(const AstExpr& expr, std::unique_ptr<HirExpr> recv, const std::string& mName, const AstExpr* rawRecvAst, TypeId expectedType);
+    enum class InvokeSource {
+        None,
+        Direct,
+        Extension
+    };
+    InvokeSource invokeSource(TypeId type) const;
+    bool hasInvokeCandidate(TypeId type) const {
+        return invokeSource(type) != InvokeSource::None;
+    }
+    void checkInvokeOperator(const AstExpr& call, const AstExpr* receiver, const std::string& method, bool isOperator);
+    std::unique_ptr<HirExpr> checkCallOnMemberExpr(const AstExpr& expr, std::unique_ptr<HirExpr> recv, const std::string& mName, const AstExpr* rawRecvAst, TypeId expectedType, bool hasFallback = false);
 
     struct FuncSig {
         uint32_t id = 0;
@@ -478,8 +488,17 @@ private:
         struct MemberOrigin {
             TypeId iface;
             uint32_t slot;
+            bool isOperator = false;
         };
         std::unordered_map<uint32_t, MemberOrigin> inheritedMembers;
+
+        // 同一个默认方法可供多种接收者复用。合并其他接口带来的资格只属于当前接收者
+        bool isOperatorMethod(uint32_t id, const FuncSig& sig) const {
+            if (sig.isOperator || inheritedMembers.empty())
+                return sig.isOperator;
+            auto it = inheritedMembers.find(id);
+            return it != inheritedMembers.end() && it->second.isOperator;
+        }
         std::unordered_map<uint32_t, TypeId> logicalMethodRetTypes;
         std::unordered_map<uint32_t, std::vector<TypeId>> logicalMethodParamTypes;
         std::unordered_map<uint32_t, std::vector<TypeId>> logicalEnumVariantFieldTypes;
@@ -502,6 +521,8 @@ private:
         std::vector<std::string> paramNames;
         std::vector<TypeId> paramTypes;
         std::vector<const AstExpr*> paramDefaults;
+        int32_t varargParamIndex = -1; // 接口签名不含 this
+        TypeId varargElemType = INVALID_TYPE_ID;
         TypeId returnType = INVALID_TYPE_ID;
         uint32_t slotIdx = 0;
         bool isOverride = false;
@@ -511,6 +532,17 @@ private:
         bool hasDefault = false;
         uint32_t defaultFuncId = INVALID_LIR_ID;
         const AstFuncDecl* astDecl = nullptr;
+
+        void applyVararg(auto& sig) const {
+            if (varargParamIndex >= 0) {
+                sig.varargParamIndex = varargParamIndex + 1;
+                sig.varargElemType = varargElemType;
+            }
+        }
+
+        bool matchesVararg(const auto& sig, int32_t prefix = 0) const {
+            return varargParamIndex < 0 ? sig.varargParamIndex < 0 : sig.varargParamIndex == varargParamIndex + prefix && sig.varargElemType == varargElemType;
+        }
     };
 
     struct AnnotationClassMeta {
@@ -547,6 +579,13 @@ private:
         std::string ownerNamespace;
         uint32_t ownerFileId = 0;
         bool isDep = false;
+
+        std::string declMangle() const {
+            std::string result = ownerNamespace.empty() ? name : ownerNamespace + "." + name;
+            if (astDecl->visibility == AstVisibility::Private)
+                result += "$f" + std::to_string(ownerFileId);
+            return result;
+        }
     };
 
     struct GenericTypeArgScope {
@@ -606,11 +645,25 @@ private:
         std::vector<SymTypeId> expectedTypeArgs; // 检查实参时可用的类型实参，由 prepareCallSite 求出
     };
 
-    // 推断类型实参前对非 Lambda 实参的预检结果，下标与实参一致
+    // 试配只检查限定引用的接收者，候选签名确定后再构造函数值
+    struct ReferenceReceiver {
+        TypeId type = INVALID_TYPE_ID;
+        bool unbound = false;
+    };
+    enum class ArgumentCheck {
+        Overload,
+        OverloadWithFallback,
+        Inference,
+        InferenceWithReferences
+    };
     struct PrecheckedArgs {
         std::vector<TypeId> types;
         std::vector<SymTypeId> syms;
         std::vector<bool> hadError;
+        std::vector<ReferenceReceiver> receivers;
+        ReferenceReceiver receiver(size_t i) const {
+            return receivers.empty() ? ReferenceReceiver{} : receivers[i];
+        }
     };
 
     // 表达式的期望类型在当前环境中的符号来源，只在检查该表达式期间有效
@@ -690,6 +743,7 @@ private:
         TypeId returnType = INVALID_TYPE_ID;
         uint32_t slotIdx = 0;
         bool isSuspend = false;
+        bool isOperator = false;
         bool hasDefault = false;
         uint32_t defaultFuncId = INVALID_LIR_ID;
         std::vector<uint32_t> inheritedDefaults;
@@ -735,6 +789,7 @@ private:
         bool isDep = false;
     };
 
+    struct LocalDefaultScope;
     struct LocalFuncInfo {
         uint32_t id = 0;
         std::string name;
@@ -742,6 +797,8 @@ private:
         std::vector<TypeId> paramTypes;
         std::vector<SymTypeId> paramSymTypes;
         std::vector<const AstExpr*> paramDefaults;
+        int32_t varargParamIndex = -1;
+        TypeId varargElemType = INVALID_TYPE_ID;
         TypeId returnType = INVALID_TYPE_ID;
         SymTypeId returnSymType = INVALID_SYM_TYPE_ID;
         bool returnTypeKnown = false;
@@ -752,6 +809,7 @@ private:
         std::vector<CaptureOrigin> captureOrigins;
         std::unordered_map<uint64_t, uint32_t> outerKeyToCaptureId;
         HirFunction* hirFunc = nullptr;
+        std::unique_ptr<LocalDefaultScope> defaultScope;
     };
 
     struct ActiveLocalFuncCtx {
@@ -834,6 +892,25 @@ private:
         bool isSpread = false;
         const AstExpr* value = nullptr;
         std::string implicitLabel;
+        bool trailingLambda = false;
+
+        size_t position(size_t index, size_t count) const {
+            return trailingLambda && count ? count - 1u : index;
+        }
+        template <class NameAt> size_t parameter(size_t index, bool last, size_t count, size_t vararg, NameAt nameAt) const {
+            if (!name.empty()) {
+                for (size_t i = 0; i < count; ++i)
+                    if (nameAt(i) == name)
+                        return i;
+                return count;
+            }
+            if (trailingLambda || vararg >= count)
+                return position(index, count);
+            // vararg 后唯一的函数形参也可由括号内最后一个 Lambda 或函数引用提供
+            if (last && vararg + 2u == count && !isSpread && value && (value->kind == AstExpr::Kind::Lambda || value->kind == AstExpr::Kind::FuncRef))
+                return count - 1u;
+            return std::min(index, vararg);
+        }
     };
 
     struct FileScope {
@@ -850,6 +927,11 @@ private:
     struct LoopCtx {
         uint32_t loopId = 0;
         std::string label;
+        bool checkingDoBody = false;
+        bool hasBreak = false;
+        uint32_t firstSkippedLocal = INVALID_LIR_ID;
+        SmartCastEnv continueFacts{};
+        size_t nestedDeferBase = 0;
     };
 
     using BodyRelation = std::pair<SymTypeId, SymTypeId>;
@@ -905,12 +987,24 @@ private:
         std::vector<LoopCtx> loops;
         int deferDepth = 0;
         std::vector<size_t> deferLoopBases;
+        // 记录已登记但尚未退出的清理可能改写的根，按块截断
+        std::vector<std::pair<SmartCastKey::RootKind, uint32_t>> deferWrites;
         // 纯结构词法路径（不含兄弟出现序号），配合屏障内同名同路径声明计数与 AMBIG_CAPTURE 标志判定跨版本唯一性
         std::vector<std::string> lexicalPathStack;
         uint32_t declScopeToken = 0u;
         uint32_t nextDeclScopeToken = 1u;
         std::unordered_map<std::string, uint32_t> allDeclCounts;
         std::vector<TypeId> createdLocalTypes;
+    };
+
+    // 仅带默认值的局部函数保留声明时可见的名称与类型，调用时仍从实际捕获链取值
+    struct LocalDefaultScope {
+        decltype(FuncCheckState::scopes) scopes;
+        decltype(FuncCheckState::localFuncScopes) functions;
+        decltype(FuncCheckState::localTypeScopes) types;
+        decltype(FuncCheckState::enclosingThisStack) receivers;
+        std::vector<GenericTypeArgScope> arguments;
+        std::vector<SymTypeParamScope> symbols;
     };
 
     struct ScopedLexicalTag {
@@ -936,9 +1030,8 @@ private:
     void collectExprCaptureOrigins(const HirExpr* expr, std::vector<CaptureOrigin>& outOrigins) const;
 
     void diagError(const std::string& file, const SourceLoc& loc, std::string msg);
-    void checkSuspendCallAllowed(const SourceLoc& loc, const std::string& calleeDesc);
+    void checkSuspendCallAllowed(const AstExpr& expr, const HirExpr& call);
     void invalidateMutableCapturedSmartCastsOnSuspend();
-    uint32_t getOrCreateBuiltinCoroFunc(const std::string& name);
     void validateSuspendFuncDecl(const AstFuncDecl& decl, const std::string& file, bool isMemberOrLocal);
 
     // 只以源节点关联本轮检查。跨检查器仅传递已展开、与类型表无关的逻辑身份。
@@ -996,10 +1089,15 @@ private:
     bool tryInferGenericArgs(const std::vector<AstTypeParam>& tps, const AstTypeName* receiverAst, TypeId actualRecvType, const std::vector<AstParam>& params, const std::vector<TypeId>& argTypes, const AstTypeName* retAst,
                              TypeId expectedRetType, const std::vector<TypeId>& explicitArgs, std::vector<TypeId>& outArgs);
     uint32_t instantiateGenericFunc(const GenericFuncTemplate& tmpl, size_t tmplId, const std::vector<TypeId>& rawArgs, const SourceLoc& loc, bool& outUsedSharing, TypeId& outLogicalRetType, std::vector<TypeId>& outLogicalParamTypes);
-    std::unique_ptr<HirExpr> tryResolveGenericFuncCall(const AstExpr& expr, const std::string& name, const std::vector<AstCallArgView>& argViews, TypeId expectedType);
-    std::unique_ptr<HirExpr> tryResolveGenericExtCall(const AstExpr& expr, std::unique_ptr<HirExpr>& recv, const std::string& mName, const std::vector<AstCallArgView>& argViews, const AstExpr* rawRecvAst, TypeId expectedType);
+    std::vector<const GenericFuncTemplate*> visibleGenericFunctions(const std::string& name) const;
+    std::unique_ptr<HirExpr> tryResolveGenericFuncCall(const AstExpr& expr, const std::string& name, const std::vector<const GenericFuncTemplate*>& cands, const std::vector<AstCallArgView>& argViews, TypeId expectedType,
+                                                       bool hasFallback = false);
+    SymTypeId implicitReceiverSym(const EnclosingThisCtx& context);
+    void bindImplicitMutatingReceiver(HirLValue& dst, const EnclosingThisCtx& context, const std::string& name, const SourceLoc& loc);
+    std::unique_ptr<HirExpr> tryResolveGenericExtCall(const AstExpr& expr, std::unique_ptr<HirExpr>& recv, const std::string& mName, const std::vector<AstCallArgView>& argViews, const AstExpr* rawRecvAst, TypeId expectedType,
+                                                      const EnclosingThisCtx* implicitThis = nullptr, bool hasFallback = false);
     std::unique_ptr<HirExpr> tryResolveGenericMethodCall(const AstExpr& expr, TypeId recvType, std::unique_ptr<HirExpr>& recv, const std::string& mName, const std::vector<AstCallArgView>& argViews, const AstExpr* rawRecvAst,
-                                                         TypeId expectedType, const EnclosingThisCtx* implicitThisCtx = nullptr);
+                                                         TypeId expectedType, const EnclosingThisCtx* implicitThisCtx = nullptr, bool hasFallback = false);
     std::unique_ptr<HirExpr> resolveGenericMethodRefExpr(const AstExpr& expr, TypeId recvType, std::unique_ptr<HirExpr>* recvHirPtr, const StructMeta& meta, const std::string& mName, bool isUnbound, const std::vector<TypeId>& expParams,
                                                          TypeId expRet, bool hasFnExp, TypeId expectedType);
     std::unique_ptr<HirExpr> tryResolveGenericTypeCtorCall(const AstExpr& expr, const std::string& typeName, const std::vector<AstCallArgView>& argViews, TypeId expectedType);
@@ -1018,13 +1116,14 @@ private:
     };
     struct ExtFuncMatch {
         bool found = false;
+        bool hasGeneric = false;
         bool isMemberExt = false;
         size_t dispatchThisIdx = 0;
         uint32_t funcId = INVALID_LIR_ID;
     };
     void checkExtensionPropBodies(HirModule& mod);
     ExtPropMatch lookupExtensionProp(TypeId recvType, const std::string& propName, const SourceLoc& loc);
-    ExtFuncMatch resolveExtensionCall(TypeId recvType, const std::string& fnName, const std::vector<AstCallArgView>& args, const SourceLoc& loc);
+    ExtFuncMatch resolveExtensionCall(TypeId recvType, const std::string& fnName, const std::vector<AstCallArgView>& args, const AstExpr& call);
     void projectInheritedMembers(StructMeta& meta);
     FuncSig logicalMethod(const StructMeta& meta, uint32_t id) const;
     void validateTypeInterfaceOverrides(StructMeta& meta, HirModule& mod);
@@ -1040,8 +1139,8 @@ private:
     void checkSingletonInit(StructMeta& meta, HirModule& mod);
     TypeId checkLocalOrAnonType(const AstTypeDecl& decl, bool isAnonymous, TypeId expectedType);
 
-    std::unique_ptr<HirExpr> checkExpr(const AstExpr& expr, TypeId expectedType, bool isStmtPosition, SymTypeId expectedSym = INVALID_SYM_TYPE_ID);
-    std::unique_ptr<HirExpr> checkExprImpl(const AstExpr& expr, TypeId expectedType, bool isStmtPosition);
+    std::unique_ptr<HirExpr> checkExpr(const AstExpr& expr, TypeId expectedType, bool isStmtPosition, SymTypeId expectedSym = INVALID_SYM_TYPE_ID, ConditionFacts* condition = nullptr);
+    std::unique_ptr<HirExpr> checkExprImpl(const AstExpr& expr, TypeId expectedType, bool isStmtPosition, ConditionFacts* condition);
 
     struct TemplateFact {
         SymbolicType type;
@@ -1084,12 +1183,12 @@ private:
     YK_NOINLINE std::unique_ptr<HirExpr> checkMemberAccessExpr(const AstExpr& expr);
     YK_NOINLINE std::unique_ptr<HirExpr> checkSafeMemberAccessExpr(const AstExpr& expr);
     YK_NOINLINE std::unique_ptr<HirExpr> checkIndexAccessExpr(const AstExpr& expr);
-    YK_NOINLINE std::unique_ptr<HirExpr> checkUnaryExpr(const AstExpr& expr, TypeId expectedType);
+    YK_NOINLINE std::unique_ptr<HirExpr> checkUnaryExpr(const AstExpr& expr, TypeId expectedType, ConditionFacts* condition);
     YK_NOINLINE std::unique_ptr<HirExpr> checkNullAssertExpr(const AstExpr& expr);
     YK_NOINLINE std::unique_ptr<HirExpr> checkPropagateExpr(const AstExpr& expr);
     YK_NOINLINE std::unique_ptr<HirExpr> checkTypeCheckExpr(const AstExpr& expr);
     YK_NOINLINE std::unique_ptr<HirExpr> checkTypeCastExpr(const AstExpr& expr);
-    YK_NOINLINE std::unique_ptr<HirExpr> checkBinaryExpr(const AstExpr& expr, TypeId expectedType);
+    YK_NOINLINE std::unique_ptr<HirExpr> checkBinaryExpr(const AstExpr& expr, TypeId expectedType, ConditionFacts* condition);
     YK_NOINLINE std::unique_ptr<HirExpr> checkLambdaOrFuncRefSamExpr(const AstExpr& expr, TypeId expectedType);
     YK_NOINLINE std::unique_ptr<HirExpr> checkIfExpr(const AstExpr& expr, TypeId expectedType, bool isStmtPosition);
     YK_NOINLINE std::unique_ptr<HirExpr> checkReturnExpr(const AstExpr& expr);
@@ -1108,6 +1207,8 @@ private:
     bool isZeroInitializableType(TypeId tid, const std::string& callerFile, std::string* outReason = nullptr, std::unordered_set<TypeId>* visiting = nullptr) const;
     static bool isPureZeroInitExpr(const HirExpr* expr);
     static bool astTypeUsesUnwrappedTypeParam(const AstTypeName& tn, const std::unordered_set<std::string>& tparams, std::string& outParam);
+    void checkBlockStatements(const AstExpr& block, HirExpr& out, const AstExpr* doCondition = nullptr);
+    YK_NOINLINE void checkDeferSuffix(const AstExpr& block, HirExpr& out, const AstExpr* doCondition, size_t first);
     std::unique_ptr<HirStmt> checkStmt(const AstStmt& stmt);
     YK_NOINLINE std::unique_ptr<HirStmt> checkVarDeclStmt(const AstStmt& stmt);
     YK_NOINLINE std::unique_ptr<HirStmt> checkDestructureDeclStmt(const AstStmt& stmt);
@@ -1136,16 +1237,54 @@ private:
     void analyzeHirFieldAssignments(const HirExpr& expr, uint32_t selfLocalId, TypeId ownerType, const std::string& file, FieldAssignState& state, bool inLoop = false);
     bool isWhenHirExhaustive(const HirExpr& expr) const;
 
-    int matchOverload(const std::vector<uint32_t>& candidates, const std::vector<AstCallArgView>& callArgs, const std::vector<TypeId>* precheckedArgTypes, uint32_t& outMatchedId, std::vector<uint32_t>& outEvalOrderParamIdx,
-                      const SourceLoc& callLoc, const std::string& funcDisplayName, const StructMeta* ownerMeta = nullptr);
-    const InterfaceMethodSig* matchInterfaceMethodOverload(const std::vector<const InterfaceMethodSig*>& candidates, const std::vector<AstCallArgView>& callArgs, const SourceLoc& callLoc, const std::string& funcDisplayName);
+    enum class OverloadMatch {
+        Selected,
+        NotApplicable,
+        Rejected
+    };
+    template <class Candidate>
+    OverloadMatch matchOverloadImpl(const std::vector<Candidate>& candidates, const std::vector<AstCallArgView>& callArgs, Candidate& matched, const SourceLoc& callLoc, const std::string& funcDisplayName, const StructMeta* ownerMeta,
+                                    bool hasFallback, const std::unordered_map<uint32_t, int>* extensionPriorities);
+    OverloadMatch matchOverload(const std::vector<uint32_t>& candidates, const std::vector<AstCallArgView>& callArgs, uint32_t& outMatchedId, const SourceLoc& callLoc, const std::string& funcDisplayName,
+                                const StructMeta* ownerMeta = nullptr, bool hasFallback = false, const std::unordered_map<uint32_t, int>* extensionPriorities = nullptr);
+    OverloadMatch matchOrdinaryMethod(const AstExpr& expr, const StructMeta& meta, const std::string& name, const std::vector<AstCallArgView>& args, uint32_t& matchedId, bool hasFallback = false);
+    template <class Signature>
+    const Signature* matchSimpleOverload(const std::vector<const Signature*>& candidates, const std::vector<AstCallArgView>& callArgs, const SourceLoc& callLoc, const std::string& funcDisplayName, bool* notApplicable = nullptr);
+    int scoreArgument(const AstExpr& arg, TypeId expected, const PrecheckedArgs& prechecked, size_t index);
+    static TypeId spreadElementType(const TypeTable& types, TypeId container);
+    static size_t genericParameter(const std::vector<AstCallArgView>& args, size_t i, const std::vector<AstParam>& params, size_t vararg);
+    std::vector<TypeId> inferenceInputs(const std::vector<AstCallArgView>& args, const std::vector<AstParam>& params, const std::vector<TypeId>& types, size_t vararg);
+    bool probeGenericParameters(const GenericFuncTemplate& tmpl, const std::vector<TypeId>& inferred, bool checkConstraints, std::vector<TypeId>& params, TypeId* receiver = nullptr, TypeId* result = nullptr);
+    bool trialLambdaParameters(const AstTypeName& type, const std::string& file, const std::unordered_map<std::string, TypeId>& partial, const AstExpr* probe, std::vector<TypeId>& params);
+    std::optional<int> scoreGenericArguments(const std::vector<AstCallArgView>& args, const std::vector<AstParam>& params, const std::vector<TypeId>& types, const PrecheckedArgs& prechecked, size_t vararg, bool hasFallback);
+    TypeId bindVararg(const AstFuncDecl& decl, size_t index, const std::string& file, TypeId element, size_t prefix, int32_t& varargIndex, TypeId& varargType, SymTypeId* elementSym = nullptr);
+    TypeId varargListType(TypeId element, const SourceLoc& loc, const std::string& file);
+    void projectVararg(FuncSig& sig, const std::vector<TypeId>& params) const;
+    const InterfaceMethodSig* slotMethod(const InterfaceSlotSpec& slot) const;
+    const InterfaceMethodSig* interfaceDefaultMethod(const FuncSig& sig) const;
+    const PropMeta* interfaceProperty(TypeId type, const std::string& name) const;
+    std::unique_ptr<HirExpr> checkPropertyCall(const AstExpr& expr, std::unique_ptr<HirExpr> recv, const std::string& name, TypeId expectedType);
+    void collectInterfaceMethods(TypeId type, const std::string& name, std::vector<const InterfaceMethodSig*>& candidates) const;
     bool checkLiteralFitsType(const AstExpr& litExpr, TypeId targetType, uint64_t& outBits, std::string& outErr);
     int scoreLiteralSpecificity(const AstExpr& expr, TypeId candidateParamType) const;
     std::vector<HirCallArgInit> checkAndOrderCallArgs(const std::vector<AstCallArgView>& callArgs, const std::vector<TypeId>& paramTypes, const std::vector<std::string>& paramNames, const std::vector<const AstExpr*>& paramDefaults,
-                                                      size_t paramOffset, const std::vector<ExternalParamMode>* externalParamModes = nullptr, const FuncSig* inlineCalleeSig = nullptr, const CallArgSyms& argSyms = {});
+                                                      size_t paramOffset, const std::vector<ExternalParamMode>* externalParamModes = nullptr, const FuncSig* inlineCalleeSig = nullptr, const CallArgSyms& argSyms = {},
+                                                      const LocalDefaultScope* lexical = nullptr);
     std::vector<AstCallArgView> buildCallArgViews(const std::vector<AstCallArg>& callArgs, const AstExpr* trailingLambda, const std::string& implicitLabel) const;
-    bool canMatchLambdaOrFuncRef(const AstExpr& argAst, TypeId expectedType, int& outMatchScore) const;
-    std::unique_ptr<HirExpr> checkDefaultExprImpl(const AstExpr& expr, TypeId expectedType, const std::vector<TypeId>& paramTypes, const std::vector<std::string>& paramNames, size_t maxParamIdx, const std::vector<SymTypeId>& paramSyms);
+    TypeId namedReferenceReceiver(const AstExpr& expr, std::string& path, const GenericTypeTemplate*& generic);
+    TypeId inferReferenceOwner(const AstExpr& expr, const std::string& name, const GenericTypeTemplate& tmpl, const std::vector<TypeId>& params, TypeId result);
+    std::optional<int> probeGenericReference(const GenericFuncTemplate& tmpl, const StructMeta* owner, const std::vector<TypeId>& params, TypeId result, bool suspend, std::vector<TypeId>& inferred, bool checkConstraints = true);
+    bool canMatchLambdaOrFuncRef(const AstExpr& argAst, TypeId expectedType, int& outMatchScore, ReferenceReceiver receiver);
+    enum class InlineArgMode : uint8_t {
+        Ordinary,
+        Direct,
+        Crossinline
+    };
+    std::vector<InlineArgMode> inlineArgModes(const FuncSig* sig) const;
+    std::unique_ptr<HirExpr> checkArgumentValue(const AstExpr& expr, TypeId expectedType, SymTypeId expectedSym, const std::string& label, InlineArgMode mode);
+    std::unique_ptr<HirExpr> checkDefaultExprImpl(const AstExpr& expr, TypeId expectedType, const std::vector<TypeId>& paramTypes, const std::vector<std::string>& paramNames, size_t maxParamIdx, const std::vector<SymTypeId>& paramSyms,
+                                                  bool canSuspend, const std::vector<InlineArgMode>& modes = {}, const LocalDefaultScope* lexical = nullptr);
+    std::vector<const AstExpr*> m_activeDefaults;
 
     void collectBoxedVarDeclsForFunc(const AstFuncDecl& astFunc);
     void collectBoxedVarDeclsForExpr(const AstExpr* expr);
@@ -1161,6 +1300,7 @@ private:
     YK_NOINLINE std::unique_ptr<HirExpr> checkFuncRefExpr(const AstExpr& expr, TypeId expectedType);
     std::unique_ptr<HirExpr> checkClosureCall(const AstExpr& expr, std::unique_ptr<HirExpr> calleeHir, const std::vector<AstCallArgView>& args);
 
+    uint32_t& localIdCounter();
     uint32_t allocLocalId();
     void pushScope();
     void popScope();
@@ -1306,7 +1446,7 @@ private:
     std::vector<SymTypeId> inferSymTypeArgs(const SymCallSite& site, const std::vector<std::pair<uint32_t, SymTypeId>>& argSyms, bool forArguments);
     std::vector<std::pair<uint32_t, SymTypeId>> collectArgSyms(const SymCallSite& site, const std::vector<HirCallArgInit>& callArgs);
     SymTypeSubst makeCallSubst(const SymCallSite& site, SymTypeId memberSym, std::vector<SymTypeId> typeArgs);
-    PrecheckedArgs precheckInferenceArgs(const std::vector<AstCallArgView>& argViews, bool includeFuncRefs);
+    PrecheckedArgs precheckArgs(const std::vector<AstCallArgView>& argViews, ArgumentCheck mode, std::span<const TypeId> expected = {});
     SymCallSite makeFuncCallSite(const GenericFuncTemplate& tmpl, const AstExpr& expr, TypeId expectedType, SymTypeId recvSym);
     void prepareCallSite(SymCallSite& site, const std::vector<AstCallArgView>& argViews, const PrecheckedArgs& preArgs);
     // 推断阶段试检 Lambda 实参时其函数类型的来源，尚未推断出的位置为 Unknown
@@ -1354,13 +1494,15 @@ private:
     void populateSymBindingsForView(StructMeta& vmeta, TypeId canonTid, TypeId viewTid, const AstTypeDecl& decl, const std::vector<TypeId>& rawArgs, const std::string& file);
     std::string computeFuncExportSymbolKey(const FuncSig& sig) const;
     uint64_t computeFuncSigHash(const FuncSig& sig) const;
-    uint64_t computeTypeLayoutHash(TypeId tid) const;
-    uint64_t computeTypeLayoutHashImpl(TypeId tid, std::unordered_set<TypeId>& visited, bool includeLogicalKey = true) const;
+    uint64_t computeTypeLayoutHash(const HirModule& mod, TypeId tid) const;
+    uint64_t computeTypeLayoutHashImpl(const HirModule& mod, TypeId tid, std::unordered_set<TypeId>& visited, bool includeLogicalKey = true) const;
     void recordImportedBodyContract(const std::string& depMod, const std::string& bodyKey, uint64_t hash);
     uint64_t overloadFingerprint(const AstFuncDecl& decl, bool normalizeParams = false) const;
     void registerGenericOverload(std::vector<GenericFuncTemplate>& overloads, GenericFuncTemplate entry);
     std::string genericFunctionKey(const std::string& prefix, const AstFuncDecl& decl) const;
-    std::unordered_map<const AstFuncDecl*, std::unordered_set<std::string>> m_importGenericFunctions;
+    std::string genericFunctionOwner(TypeId owner) const;
+    std::string genericMethodKey(const GenericTypeTemplate& type, const AstFuncDecl& method);
+    std::unordered_set<const AstFuncDecl*> m_importGenericFunctions;
     void recordImportedTypeContract(TypeId tid);
     void collectUsedImportedTypes(const HirModule& mod);
     void materializeSharedGenericExports(HirModule& mod);
@@ -1392,7 +1534,7 @@ private:
     std::vector<FunctionRequest> m_functionRequests;
     std::vector<TypeRequest> m_typeRequests;
     std::string instanceKey(const void* decl, const std::vector<TypeId>& args, TypeId owner = INVALID_TYPE_ID) const;
-    void planSharing(const std::vector<ModuleFileInput>& files, bool compare = true);
+    void planSharing(const std::vector<ModuleFileInput>& files, bool usesSuspend, bool compare = true);
     void compareInstances(HirModule& scratch, SharingPlan& plan);
     bool m_probingShared = false;
     std::vector<SharedGenericVerifyProbe> m_sharedVerifyProbes;
@@ -1412,6 +1554,14 @@ private:
     void encodeDefaults(const AstExpr& expr, const std::function<void(uint64_t)>& append);
     // 依赖默认值的隔离绑定需求在检查期收集；导入契约只按最终展开的代码登记
     std::unordered_set<const AstExpr*> m_defaultUses;
+    // 在隔离检查中只转交与实例无关的默认值挂起越界，实际依赖仍由调用点登记
+    std::optional<DiagnosticEngine> m_defaultDiagnostics;
+    std::vector<Diagnostic> m_declarationErrors;
+    void reportDefaultBoundary(size_t start);
+    static bool hasDefault(const AstFuncDecl& decl);
+    static bool needsFunctionInspection(const AstFuncDecl& decl);
+    static bool needsMemberInspection(const AstTypeDecl& decl);
+    bool hasLocalDefault() const;
     std::unordered_map<std::string, const AstExpr*> m_importDefaults;
     std::string defaultContractKey(const FuncSig& sig, size_t slot);
     std::string interfaceDefaultKey(TypeId iface, const InterfaceMethodSig& method, size_t slot) const;
@@ -1428,7 +1578,7 @@ private:
     };
     std::vector<PendingSharedGenericCall> m_pendingSharedGenericCalls;
     void prepareCallee(uint32_t id);
-    void prepareLogicalDependencies(HirModule& mod);
+    void prepareDeferredCallees(HirModule& mod);
     void recordExpansionContracts(HirModule& mod);
     uint64_t defaultFingerprint(const AstExpr& expr);
     uint64_t calleeFingerprint(const LogicalProgram& program, const LogicalFunction& fn);
@@ -1517,6 +1667,8 @@ private:
     // 解析递归实参可能注册 SAM、泛型实例和内建，已绑定签名的引用在追加时保持稳定
     std::deque<FuncSig> m_funcSigs;
     std::vector<bool> m_funcChecked;
+    // 延迟推断返回类型会提交整个函数体，不能随实参试探一起回滚诊断
+    size_t m_checkedFunctionErrors = 0;
 
     std::unordered_map<std::string, TypeId> m_typeByName;
     std::unordered_map<TypeId, StructMeta> m_structs;
@@ -1528,7 +1680,8 @@ private:
     std::vector<std::unique_ptr<LocalFuncInfo>> m_localFuncs;
     std::unordered_map<TypeId, TypeId> m_varBoxClasses;
     std::unordered_map<TypeId, SamWrapperInfo> m_samWrappers;
-    std::unordered_map<std::string, uint32_t> m_builtinCoroFuncs;
+    // 生成的 SAM 和委托桥承接接口槽的隐藏参数，但不是声明体的实例
+    std::unordered_map<uint32_t, const AstFuncDecl*> m_dispatchBridges;
     uint32_t m_nextLambdaId = 1;
     uint32_t m_nextBoxClassId = 1;
     uint32_t m_nextSamClassId = 1;

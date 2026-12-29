@@ -12,11 +12,11 @@
 #error "unexpected YK_DEV_ABI_VERSION"
 #endif
 
-#if YK_RUNTIME_ABI_VERSION != 30u
+#if YK_RUNTIME_ABI_VERSION != 31u
 #error "unexpected YK_RUNTIME_ABI_VERSION"
 #endif
 
-#if YK_BYTECODE_MAJOR_VERSION != 13u
+#if YK_BYTECODE_MAJOR_VERSION != 14u
 #error "unexpected YK_BYTECODE_MAJOR_VERSION"
 #endif
 
@@ -154,6 +154,7 @@ int yk_c_header_smoke(void) {
     const void* (*fn_arr_ro)(YkSpace*, const YkArray*, const char*, size_t*) = yk_array_data_ro;
     void* (*fn_arr_mut)(YkSpace*, YkArray*, const char*, size_t*) = yk_array_data_mut;
     YkStatus (*fn_vroot_create)(YkSpace*, const char*, const void*, YkValueRoot**) = yk_value_root_create;
+    YkStatus (*fn_arg_root)(YkSpace*, const char*, const void*, size_t, YkValueRoot**) = yk_call_arg_root_create;
     const void* (*fn_vroot_get)(const YkValueRoot*) = yk_value_root_get;
     YkStatus (*fn_vroot_set)(YkValueRoot*, const void*) = yk_value_root_set;
     YkStatus (*fn_vroot_destroy)(YkValueRoot*) = yk_value_root_destroy;
@@ -167,6 +168,7 @@ int yk_c_header_smoke(void) {
     YkStatus (*fn_gc_stress)(YkSpace*, int) = yk_space_set_gc_stress;
     YkStatus (*fn_bind_ex)(YkSpace*, const char*, YkNativeExFn, void*, YkHostCleanupFn, const YkHostFuncSig*) = yk_space_bind_native_ex;
     YkStatus (*fn_set_ctx)(YkSpace*, const void*, void*, YkHostCleanupFn) = yk_space_set_host_context;
+    YkStatus (*fn_try_get_ctx)(const YkSpace*, const void*, void**) = yk_space_try_get_host_context;
     void* (*fn_get_ctx)(const YkSpace*, const void*) = yk_space_get_host_context;
     YkStatus (*fn_copy_val)(YkSpace*, YkSpace*, const char*, const void*, void*) = yk_space_copy_value;
     YkStatus (*fn_host_clo)(YkSpace*, const YkHostFuncSig*, YkHostClosureFn, void*, YkHostCleanupFn, uint32_t, void* const*, YkClosure**) = yk_closure_from_host;
@@ -207,6 +209,7 @@ int yk_c_header_smoke(void) {
     (void)fn_gc_stress;
     (void)fn_bind_ex;
     (void)fn_set_ctx;
+    (void)fn_try_get_ctx;
     (void)fn_get_ctx;
     (void)opts;
     (void)frame_info;
@@ -248,6 +251,7 @@ int yk_c_header_smoke(void) {
     (void)fn_arr_ro;
     (void)fn_arr_mut;
     (void)fn_vroot_create;
+    (void)fn_arg_root;
     (void)fn_vroot_get;
     (void)fn_vroot_set;
     (void)fn_vroot_destroy;

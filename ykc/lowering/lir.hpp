@@ -5,7 +5,9 @@
 
 #include <cstdint>
 #include <limits>
+#include <map>
 #include <string>
+#include <tuple>
 #include <vector>
 
 namespace yk {
@@ -125,9 +127,7 @@ enum class LirOp : uint8_t {
     ObjGuard,
     // 构造边界：lhs 为正在构造的对象
     CtorEnter,
-    CtorLeave,
-    CoroYield,
-    CoroWait
+    CtorLeave
 };
 
 struct LirInst {
@@ -250,6 +250,23 @@ struct LirCoroSlot {
     uint32_t offset;
 };
 
+struct LirCoroRead {
+    uint32_t index;
+    enum class Kind : uint8_t {
+        Global = 0,
+        Singleton = 1,
+        Import = 2,
+        Module = 3, // requiredDepModules 下标
+        Dispatch = 4 // 仅通过不可变全局接收者调用指定虚槽
+    } kind;
+    uint64_t ifaceId = 0;
+    uint16_t method = 0;
+
+    bool operator<(const LirCoroRead& rhs) const {
+        return std::tie(kind, index, ifaceId, method) < std::tie(rhs.kind, rhs.index, rhs.ifaceId, rhs.method);
+    }
+};
+
 // 状态号自 1 起，调用位置、结果局部与两条边只记录在所属基本块
 struct LirCoroState {
     uint32_t block;
@@ -258,6 +275,7 @@ struct LirCoroState {
     uint32_t resultOffset = 0;
     std::vector<LirCoroSlot> slots;
     std::vector<std::string> dependencies;
+    std::vector<LirCoroRead> reads;
 };
 
 struct LirFunction {
@@ -270,18 +288,17 @@ struct LirFunction {
     std::vector<LirLocal> locals;
     std::vector<LirBlock> blocks;
     bool isSuspend = false;
-    bool isCoroEntry = false;
-    uint32_t coroArgsSize = 0;
     std::vector<LirCoroState> coroStates;
     bool isInit = false;
     bool isPrelude = false;
     bool isNative = false;
-    std::string nativeName;
+    uint32_t nativeIndex = INVALID_LIR_ID; // 本模块 nativeRequirements 的下标，导入项不占本地槽
     bool isExternal = false;
     std::string externalDll;
     std::string externalSymbol;
     std::vector<ExternalParamMode> externalParamModes;
     bool isStructMethod = false;
+    bool keepsReceiverLocal = false;
     bool isCtor = false;
     bool isClosureEntry = false;
     bool isTestEntry = false;
@@ -333,12 +350,13 @@ struct LirSingleton {
 };
 
 struct LirModule {
-    bool usesSuspend = false;
     std::string moduleName;
     std::string sourceFile;
     TypeTable types;
     std::vector<LirGlobal> globals;
     std::vector<LirFunction> functions;
+    // 其他模块的恢复或清理路径可能经导入、闭包和动态分派进入本模块的普通函数
+    std::map<uint32_t, std::vector<LirCoroRead>> coroReads;
     std::vector<LirSingleton> singletons;
     std::vector<LirImportFunc> imports;
     std::vector<std::string> requiredDepModules;

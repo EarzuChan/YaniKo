@@ -24,6 +24,8 @@ $bin = "build/windows/x64/release/bin"
 
 单测按名称子串筛选。插件入口覆盖加载顺序、诊断、测试发现及混跑，再分别验证传播、语义、绑定与跨模块依赖。部分夹具刻意失败，应以脚本校验的返回值和诊断为准。
 
+Windows PowerShell 5.1 按本机代码页读取无 BOM 的脚本。在双字节代码页上，UTF-8 中文行注释末尾的字节可能与换行一起解码，导致下一行测试也落进注释。需要在 PowerShell 脚本里加中文说明时，参照[跨模块依赖测试](plugin-dependencies.ps1)使用 `<# ... #>` 块注释。
+
 ## 宿主分组
 
 `host_tests` 不带参数时运行主段和全部分组。主段含 C11 / C++20、原生回调、混跑及异常退出子进程。其余组名对应 [host/](host/) 下将连字符换成下划线的 `*_tests.cpp`。
@@ -50,20 +52,24 @@ foreach ($group in $groups) {
 
 ## 协程与挂起
 
-[前端](unit/test_suspend_frontend.cpp)和[共用降级](unit/test_coroutine_lowering.cpp)检查源码、改写后的 HIR、跨挂起布局及字节码反例。[贯穿脚本](coroutine/coro_ui/src/Ui.yk)由同一份 [C11 宿主](coroutine/workflow.c)在纯 AOT 和混跑测试中驱动。纯 AOT 目标只链接 core，四种组合由宿主组覆盖。
+[前端](unit/test_suspend_frontend.cpp)和[共用降级](unit/test_coroutine_lowering.cpp)检查源码、改写后的 HIR、跨挂起布局及字节码反例。[贯穿脚本](coroutine/coro_ui/src/Ui.yk)由 [C11](coroutine/workflow.c) 和 [C++20](coroutine/workflow.cpp) 两份宿主分别驱动。两者仅使用公开 SDK，均覆盖纯 VM、纯 AOT 和两种混跑方向。`pure_aot_test` 和 `coroutine_cpp_aot` 只链接 core。
 
 | 组 | 核验重点 |
 | --- | --- |
 | [coroutine-workflow](coroutine/workflow.c) | 原线程交还宿主，工作线程投递，新入口恢复或取消 |
-| [coroutine-execution](host/coroutine_execution_tests.cpp) | 实参、清理、可变接收者、插件、对齐、GC、长调用链 |
+| [coroutine-ffi](host/coroutine_ffi_tests.cpp) | 真实 DLL 跨挂起实参求值、数组元素写回、切片别名、临时字符串与取消 |
+| [coroutine-execution](host/coroutine_execution_tests.cpp) | 实参、清理、可变接收者、跨模块接口默认体、插件、对齐、GC、长调用链和恢复后的源码栈 |
 | [coroutine-lifecycle](host/coroutine_lifecycle_tests.cpp) | 分配失败、亲和性、运行中取消、带任务关闭 |
 | [coroutine-completion](host/coroutine_completion_tests.cpp) | 先完成、重复、迟到、并发投递与凭据归还 |
+| [coroutine-scheduler](host/coroutine_scheduler_tests.cpp) | 可控时钟、等时顺序、异步结果与泛型实参、挂起闭包、[标量取值](coroutine/coro_scalars.yk)、实参保活与签名误用 |
 | [coroutine-witness](host/coroutine_witness_tests.cpp) | 类型上下文与嵌套实参在原模块退役后的有效性 |
-| [coroutine-hotswap](host/coroutine_hotswap_tests.cpp) | VM 和开发服务最终安全点、依赖解除及重试 |
+| [coroutine-hotswap](host/coroutine_hotswap_tests.cpp) | VM 和开发服务最终安全点、闭包、分派槽、外部工厂、单例状态、依赖解除及重试 |
 
 ```powershell
 $bin = "build/windows/x64/release/bin"
-xmake build -j 1 yk_tests host_tests pure_aot_test
+xmake build -j 1 yk_tests host_tests pure_aot_test coroutine_cpp_host coroutine_cpp_aot
+& "$bin/coroutine_cpp_host.exe"
+& "$bin/coroutine_cpp_aot.exe"
 & "$bin/yk_tests.exe" --only suspend
 & "$bin/yk_tests.exe" --only local_class_enclosing_this_growth_safety
 & "$bin/pure_aot_test.exe"
@@ -80,7 +86,7 @@ foreach ($group in $groups) {
 
 ```powershell
 $bin = "build/windows/x64/release/bin"
-$env:ASAN_OPTIONS = 'quarantine_size_mb=32:malloc_context_size=5'
+$env:ASAN_OPTIONS = 'quarantine_size_mb=8:malloc_context_size=1'
 $env:YK_ASAN_GROUPS = '1'
 xmake build -j 1
 xmake test-all
@@ -88,13 +94,15 @@ xmake build -j 1 ykc_tests_asan
 & "$bin/ykc_tests_asan.exe"
 ```
 
-`host_tests_asan` 检查堆与栈，混链时关闭全局红区。该目标仅在编译 `coro.c` 和 `completion.c` 时替换分配入口。执行 `--only coroutine-completion` 逐次模拟创建和扩容时的分配失败，检查所有权、重试与回收计数。
+`coroutine_cpp_host_asan` 对 C++20 独立宿主、core 和 VM 一同插桩，在常规与强制 GC 下各验证四种模块组合。纯 AOT 宿主的链接隔离由 `coroutine_cpp_aot` 单独检查。
+
+`host_tests_asan` 检查堆与栈，混链时关闭全局红区。该目标仅在编译 `coro.c`、`timer.c` 和 `completion.c` 时替换分配入口。执行 `--only coroutine-completion` 和 `--only coroutine-scheduler` 逐次模拟凭据登记、任务创建与定时堆扩容时的分配失败，检查所有权、重试与回收计数。
 
 `ykc_tests_asan` 独立插桩编译器及前端、泛型和协程单测，启用全局检查，链接常规运行时。CLI 子进程与独立生成的原生映像都不计入插桩覆盖。要对协程组叠加压力，可设 `$env:YK_GC_STRESS = '1'` 后把上面循环中的程序换为 `host_tests_asan.exe`。
 
 ### ARM64 交叉验证
 
-准备 VS 的 ARM64 库及已构建的 x64 Release 工具。在独立步骤切换构建配置，完成后恢复 x64。不要与同工作树的测试并行。构建会检查 core 的未定义符号。再由 x64 工具生成 ARM64 实验映像，核对机器类型、空导入表和唯一导出 `yk_get_module_desc`。交叉构建不覆盖 ARM64 执行。
+准备 VS 的 ARM64 库及已构建的 x64 Release 工具。在独立步骤切换构建配置，完成后恢复 x64。不要与同工作树的测试并行。构建会检查 core 的未定义符号。再由 x64 工具生成 ARM64 协程映像，核对机器类型、空导入表和唯一导出 `yk_get_module_desc`。交叉构建不覆盖 ARM64 执行。
 
 ```powershell
 try {
@@ -111,7 +119,10 @@ $bin = "build/windows/x64/release/bin"
 $out = "build/windows/arm64/release/generated/coroutine"
 New-Item -ItemType Directory -Force -Path $out | Out-Null
 & "$bin/yani.exe" build tests/coroutine/coro_ui --aot --target arm64 --out $out
-& "$bin/yani.exe" build tests/coroutine/coro_trace.yk --aot --target arm64 "--plugin=./$bin/yk_plugin_context.dll" --out $out
+& "$bin/yani.exe" build tests/coroutine/coro_host.yk --aot --target arm64 --out $out
+& "$bin/yani.exe" build tests/coroutine/coro_scalars.yk --aot --target arm64 --out $out
+& "$bin/yani.exe" build tests/coroutine/coro_ffi.yk --aot --target arm64 --out $out
+& "$bin/yani.exe" build tests/coroutine/coro_trace.yk --aot --target arm64 "--plugin=./$bin/yk_plugin_guard.dll" "--plugin=./$bin/yk_plugin_context.dll" --out $out
 & "$bin/yani.exe" build std --aot --target arm64 --out "$out/std_arm64.ykn"
 Get-ChildItem "$out/*.ykn" | ForEach-Object {
     & llvm-readobj --file-headers --coff-imports --coff-exports $_.FullName
@@ -141,9 +152,9 @@ xmake build -j 1 coroutine_bench yk_bench
 
 ## 产物兼容性
 
-[兼容性检查](coroutine/compat.ps1)验证同版重建与热替换、跨版双向拒绝、包内旧产物及下游重编诊断、生成 C 的版本断言和实验格式隔离。用四种 VM / AOT 配对检查普通和挂起回调的可空位置、接收者及嵌套实参。
+[兼容性检查](coroutine/compat.ps1)验证同版重建与热替换、跨版双向拒绝、包内旧产物及下游重编诊断、生成 C 的版本断言、支持对象误配与[旧普通及挂起产物](fixtures/ykb13_abi30_suspend/README.md)的重建提示。用四种 VM / AOT 配对检查普通和挂起回调的可空位置、接收者及嵌套实参，并验证变长参数不能改成普通列表形参。
 
-在独立工作树构建基线版本（`5266e64`，默认关闭原型）的 x64 Release 工具链，保留该工作树的头文件、标准库产物和映像支持对象。在当前工作树运行以下命令，`$old` 指向基线构建的 bin 目录。
+在独立工作树构建基线版本（`be2c3c9`，字节码 13.0 与运行时 ABI 30）的 x64 Release 工具链，保留该工作树的头文件、标准库产物和映像支持对象。在当前工作树运行以下命令，`$old` 指向基线构建的 bin 目录。
 
 ```powershell
 xmake build -j 1 artifact_compat yani yani_host yk_std_modules

@@ -80,6 +80,7 @@ target("ykrt_core")
         "ykrt/core/coro.c",
         "ykrt/core/coro_update.c",
         "ykrt/core/completion.c",
+        "ykrt/core/timer.c",
         "ykrt/core/module_instance.c",
         "ykrt/core/hot_swap_support.c",
         "ykrt/core/host_call.c",
@@ -183,7 +184,6 @@ target("ykimage_support")
         local dep_files = {
             src_c,
             path.join(inc_dir, "yaniko", "aot.h"),
-            path.join(inc_dir, "yaniko", "detail", "coroutine.h"),
             path.join(inc_dir, "yaniko", "runtime.h"),
         }
         depend.on_changed(function()
@@ -405,7 +405,6 @@ target("c_aot_image_header_check")
         local dep_files = {
             src_c,
             path.join(inc_dir, "yaniko", "aot.h"),
-            path.join(inc_dir, "yaniko", "detail", "coroutine.h"),
             path.join(inc_dir, "yaniko", "runtime.h"),
         }
         depend.on_changed(function()
@@ -601,6 +600,8 @@ local function yk_frontend_suite()
         "tests/unit/test_generics.cpp",
         "tests/runner/case_runner.cpp"
     )
+    -- 跨模块接口默认体的降级测试在两个前端目标中都重放上下文插件
+    add_files("tests/plugins/context.c", {defines = {"yk_plugin_pass=yk_memory_context"}})
     add_includedirs("include", "ykc", "ykrt", "cli", "tests", yk_gen_dir())
     add_syslinks("shell32")
     on_load(function(target)
@@ -641,7 +642,7 @@ target("yk_tests")
         "cli/local_config.cpp",
         "cli/llvm_toolchain.cpp"
     )
-    for _, name in ipairs({"context", "guard", "invalid"}) do
+    for _, name in ipairs({"guard", "invalid"}) do
         add_files("tests/plugins/" .. name .. ".c", {defines = {"yk_plugin_pass=yk_memory_" .. name}})
     end
     -- 测试专用副本使用独立符号，避免给发布库增加故障开关
@@ -679,7 +680,7 @@ if not yk_is_cross() then
     -- 混跑与纯 core 进程共用这对真实模块，每个后端只生成一份
     target("coroutine_test_images")
         set_kind("phony")
-        add_deps("yani", "ykimage_support", "yk_plugin_context")
+        add_deps("yani", "ykimage_support", "yk_plugin_guard", "yk_plugin_context")
         on_build(function(target)
             import("core.project.depend")
             local arch_tag = is_arch("arm64") and "arm64" or "x64"
@@ -687,26 +688,89 @@ if not yk_is_cross() then
             local dst = path.join(root, "generated", "coroutine")
             local src = path.join(os.projectdir(), "tests", "coroutine")
             local yani = target:dep("yani"):targetfile()
-            local trace = path.join(src, "coro_trace.yk")
-            local plugin = target:dep("yk_plugin_context"):targetfile()
-            local inputs = { yani, trace, plugin, path.join(root, "lib", "ykimage_support_" .. arch_tag .. ".obj") }
-            local missing = not os.isfile(path.join(dst, "coro_trace.ykb")) or not os.isfile(path.join(dst, "coro_trace.ykn"))
+            local guard = target:dep("yk_plugin_guard"):targetfile()
+            local context = target:dep("yk_plugin_context"):targetfile()
+            local inputs = { yani, guard, context, path.join(root, "lib", "ykimage_support_" .. arch_tag .. ".obj") }
+            local missing = false
+            local scripts = { "coro_host", "coro_scalars", "coro_ffi", "coro_trace" }
+            local function expect_images(name)
+                missing = missing or not os.isfile(path.join(dst, name .. ".ykb")) or not os.isfile(path.join(dst, name .. ".ykn"))
+            end
+            for _, name in ipairs(scripts) do
+                table.insert(inputs, path.join(src, name .. ".yk"))
+                expect_images(name)
+            end
             for _, name in ipairs({ "coro_io", "coro_ui" }) do
                 table.insert(inputs, path.join(src, name, "yaniko.module.yaml"))
                 for _, file in ipairs(os.files(path.join(src, name, "src", "**.yk"))) do
                     table.insert(inputs, file)
                 end
-                missing = missing or not os.isfile(path.join(dst, name .. ".ykb")) or not os.isfile(path.join(dst, name .. ".ykn"))
+                expect_images(name)
             end
             depend.on_changed(function()
                 os.mkdir(dst)
                 for _, backend in ipairs({ "--bytecode", "--aot" }) do
                     os.vrunv(yani, { "build", path.join(src, "coro_ui"), backend, "--target", arch_tag, "--out", dst })
-                    os.vrunv(yani, { "build", trace, backend, "--plugin=" .. plugin, "--target", arch_tag, "--out", dst })
+                    for _, name in ipairs(scripts) do
+                        local args = { "build", path.join(src, name .. ".yk"), backend, "--target", arch_tag, "--out", dst }
+                        if name == "coro_trace" then
+                            table.insert(args, "--plugin=" .. guard)
+                            table.insert(args, "--plugin=" .. context)
+                        end
+                        os.vrunv(yani, args)
+                    end
                 end
             end, { changed = missing, files = inputs, values = { arch_tag, dst }, dependfile = path.join(dst, "workflow.d") })
         end)
     target_end()
+
+    local function yk_asan_host()
+        set_policy("build.sanitizer.address", true)
+        -- 把工具链自带的 ASan 动态运行时放到可执行文件旁，使测试不依赖 PATH
+        after_build(function(target)
+            local cc = target:tool("cc")
+            local arch = is_arch("arm64") and "aarch64" or "x86_64"
+            local dlls = os.files(path.join(path.directory(cc), "..", "lib", "clang", "*", "lib", "windows", "clang_rt.asan_dynamic-" .. arch .. ".dll"))
+            if #dlls > 0 then
+                os.cp(dlls[1], target:targetdir())
+            end
+        end)
+    end
+
+    -- 独立 C++20 宿主，纯 AOT 目标在链接阶段即检查 core 是否自足
+    for _, test_name in ipairs({ "coroutine_cpp_host", "coroutine_cpp_aot", "coroutine_cpp_host_asan" }) do
+        target(test_name)
+            set_kind("binary")
+            add_rules("yk.common")
+            set_targetdir(yk_bin_dir())
+            set_exceptions("cxx")
+            if test_name == "coroutine_cpp_host_asan" then
+                set_default(false)
+                yk_asan_host()
+                add_files("ykrt/core/*.c|image_support.c", "ykrt/vm/*.c")
+                add_includedirs("ykrt")
+                add_syslinks("user32", "bcrypt", "psapi", "shell32")
+            elseif test_name == "coroutine_cpp_host" then
+                add_deps("ykrt_vm", "ykrt_core")
+            else
+                add_defines("YK_CORO_PURE_AOT")
+                add_deps("ykrt_core")
+            end
+            add_deps("yk_std_modules", "coroutine_test_images", { inherit = false })
+            add_files("tests/coroutine/workflow.cpp")
+            add_includedirs("include")
+            on_load(function(target)
+                local arch_tag = is_arch("arm64") and "arm64" or "x64"
+                local root = path.join(os.projectdir(), "build", get_config("plat") or "windows", arch_tag, get_config("mode") or "debug")
+                local function norm(p) return (path.translate(p):gsub("\\", "/")) end
+                target:add("defines",
+                    'YK_CORO_DIR="' .. norm(path.join(root, "generated", "coroutine")) .. '"',
+                    'YK_STD_YKB_PATH="' .. norm(path.join(root, "bin", "std.ykb")) .. '"',
+                    'YK_STD_YKN_PATH="' .. norm(path.join(root, "bin", "std_" .. arch_tag .. ".ykn")) .. '"'
+                )
+            end)
+        target_end()
+    end
 
     target("pure_aot_test")
         set_kind("binary")
@@ -762,7 +826,8 @@ if not yk_is_cross() then
         "tests/host/binding_contracts_tests.cpp", "tests/host/transactions_tests.cpp", "tests/host/retirement_tests.cpp", "tests/host/dev_saves_tests.cpp",
         "tests/host/execution_eligibility_tests.cpp", "tests/host/construction_tests.cpp", "tests/host/representation_tests.cpp", "tests/host/candidate_view_tests.cpp",
         "tests/host/concrete_tests.cpp", "tests/host/signatures_tests.cpp", "tests/host/artifacts_tests.cpp", "tests/host/dev_recovery_tests.cpp", "tests/host/coroutine_completion_tests.cpp",
-        "tests/host/coroutine_witness_tests.cpp", "tests/host/coroutine_execution_tests.cpp", "tests/host/coroutine_lifecycle_tests.cpp", "tests/host/coroutine_hotswap_tests.cpp",
+        "tests/host/coroutine_scheduler_tests.cpp", "tests/host/coroutine_witness_tests.cpp", "tests/host/coroutine_execution_tests.cpp", "tests/host/coroutine_ffi_tests.cpp",
+        "tests/host/coroutine_lifecycle_tests.cpp", "tests/host/coroutine_hotswap_tests.cpp",
         "tests/host/hotswap_b_tests.cpp"
     }
     local function host_tests_on_load(target)
@@ -798,19 +863,6 @@ if not yk_is_cross() then
         on_load(host_tests_on_load)
     target_end()
 
-    local function yk_asan_host()
-        set_policy("build.sanitizer.address", true)
-        -- 把工具链自带的 ASan 动态运行时放到可执行文件旁，使测试不依赖 PATH
-        after_build(function(target)
-            local cc = target:tool("cc")
-            local arch = is_arch("arm64") and "aarch64" or "x86_64"
-            local dlls = os.files(path.join(path.directory(cc), "..", "lib", "clang", "*", "lib", "windows", "clang_rt.asan_dynamic-" .. arch .. ".dll"))
-            if #dlls > 0 then
-                os.cp(dlls[1], target:targetdir())
-            end
-        end)
-    end
-
     -- 编译器本体插桩，直接复用正式源清单和前端单测。运行时与 CLI 使用普通版
     target("ykc_tests_asan")
         set_kind("binary")
@@ -838,9 +890,9 @@ if not yk_is_cross() then
         add_deps("host_mod_images", "coroutine_test_images", "yk_std_modules", "yani", "yk_plugin_context", "yk_ext_test", "yk_ext_iso_a", "yk_ext_iso_b", { inherit = false })
         yk_asan_host()
         add_files(table.unpack(host_test_files))
-        add_files("ykrt/core/*.c|image_support.c|coro.c|completion.c", "ykrt/vm/*.c", "ykdev/dev_session.cpp")
-        -- 故障注入只作用于本测试目标的两个分配点所在单元
-        add_files("ykrt/core/coro.c", "ykrt/core/completion.c", {forceincludes = {"coroutine_allocation.h"}})
+        add_files("ykrt/core/*.c|image_support.c|coro.c|completion.c|timer.c", "ykrt/vm/*.c", "ykdev/dev_session.cpp")
+        -- 故障注入只作用于本测试目标的任务、凭据与定时器
+        add_files("ykrt/core/coro.c", "ykrt/core/completion.c", "ykrt/core/timer.c", {forceincludes = {"coroutine_allocation.h"}})
         add_defines("YK_CORO_TEST_ALLOCATIONS")
         add_includedirs("include", "tests/host", "ykdev", "ykc", "ykrt")
         add_syslinks("user32", "bcrypt", "psapi", "shell32")
@@ -956,6 +1008,11 @@ task("test-all")
             { name = "host_tests (YK_GC_STRESS=1)", exe = host_tests:targetfile(), args = {}, stress = true },
         }
 
+        for _, name in ipairs({ "coroutine_cpp_host", "coroutine_cpp_aot" }) do
+            local exe = project.target(name):targetfile()
+            table.insert(suites, { name = name, exe = exe, args = {}, stress = false })
+            table.insert(suites, { name = name .. " (YK_GC_STRESS=1)", exe = exe, args = {}, stress = true })
+        end
         for _, s in ipairs(suites) do
             cprint("${color.cyan}==> Running %s ...", s.name)
             local envs = { YK_GC_STRESS = s.stress and "1" or "0" }
@@ -973,7 +1030,13 @@ task("test-all")
             table.insert(build_args, "1")
         end
         table.insert(build_args, "host_tests_asan")
+        table.insert(build_args, "coroutine_cpp_host_asan")
         os.execv("xmake", build_args)
+        local cpp_asan = project.target("coroutine_cpp_host_asan")
+        for _, stress in ipairs({ "0", "1" }) do
+            os.execv(cpp_asan:targetfile(), {}, {envs = {YK_GC_STRESS = stress}})
+            cprint("${color.success}==> Passed C++ coroutine host (AddressSanitizer, YK_GC_STRESS=%s)", stress)
+        end
         cprint("${color.cyan}==> Running host_tests (AddressSanitizer) ...")
         if by_group then
             -- 低提交内存主机使用宿主测试自身的注册表，每组独立进程，无额外用例清单

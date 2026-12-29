@@ -121,39 +121,49 @@ void ykrt_run_host_cleanup(YkSpace* space, YkHostCleanupFn cleanup, void* user_d
 }
 
 /* 带载荷绑定的最后一份引用释放时，在宿主清理上下文中调用 cleanup（不得重入空间） */
-static void native_binding_release(YkNativeBinding* b) {
+void ykrt_native_binding_release(YkNativeBinding* b) {
     if (b == NULL || b->refs == 0u || --b->refs != 0u) {
         return;
     }
     ykrt_run_host_cleanup(b->space, b->cleanup, b->user_data);
+    free(b->suspend_result);
     free(b);
 }
 
 void ykrt_release_bound_natives(YkBoundNative* natives, uint32_t count) {
     for (uint32_t i = 0u; natives != NULL && i < count; ++i) {
-        native_binding_release(natives[i].binding);
+        ykrt_native_binding_release(natives[i].binding);
         natives[i].binding = NULL;
         natives[i].fn = NULL;
     }
 }
 
-void ykrt_call_bound_native(YkSpace* space, const YkBoundNative* bn, void* args, void* ret) {
+void ykrt_call_bound_native(YkSpace* space, const YkBoundNative* bn, const char* module_name, const YkNativeReqDesc* req, void* args, void* ret) {
     if (bn->binding == NULL) {
         yk_call_native(space, bn->fn, args, ret);
-        return;
-    }
-    ++space->native_depth;
-    bn->binding->fn(space, bn->binding->user_data, args, ret);
-    if (space->native_depth > 0u) {
+    } else if (bn->binding->suspend_fn != NULL) {
+        ykrt_coro_native(space, bn->binding, args, ret, req->suspend_result_gc);
+        if (ykrt_coro_signal(space) != YK_CORO_RETURNED) {
+            /* 选择等待或取消时不接收同步结果，禁止将未核验的引用带回脚本根 */
+            if (ret && req->suspend_result_gc)
+                memset(ret, 0, req->suspend_result_gc->size);
+            return;
+        }
+    } else {
+        ++space->native_depth;
+        bn->binding->fn(space, bn->binding->user_data, args, ret);
         --space->native_depth;
     }
+    char error[512];
+    if (ykrt_check_native_return(space, module_name, req->name, req->ret_type_sig, strlen(req->ret_type_sig), ret, error, sizeof(error)) != YK_OK)
+        yk_panic(space, error);
 }
 
 static void free_native_entry_contents(YkNativeEntry* entry) {
     if (entry == NULL) {
         return;
     }
-    native_binding_release(entry->binding);
+    ykrt_native_binding_release(entry->binding);
     free(entry->name);
     if (entry->param_types != NULL) {
         for (uint32_t i = 0u; i < entry->param_count; ++i) {
@@ -198,8 +208,11 @@ static void free_val_provider_contents(YkNativeValProvider* vp) {
 #define YKRT_THREAD_TASKS (1LL << 34)
 #define YKRT_THREAD_DESTROY (1LL << 35)
 
+/* x64 与 ARM64 的绑定字自然对齐。只读门禁用获取读，修改绑定仍由下方的原子比较交换完成 */
+_Static_assert(offsetof(YkSpace, thread_state) % 8 == 0, "thread state must be naturally aligned");
+
 static LONG64 thread_state(const YkSpace* space) {
-    return InterlockedCompareExchange64((volatile LONG64*)&space->thread_state, 0, 0);
+    return ReadAcquire64(&space->thread_state);
 }
 
 static int change_binding(YkSpace* space, LONG64 flag, int enable) {
@@ -404,6 +417,7 @@ YkStatus yk_space_destroy(YkSpace* space) {
         ykrt_run_host_cleanup(space, space->host_contexts[i - 1u].cleanup, space->host_contexts[i - 1u].context);
     }
     /* 宿主 cleanup 全部结束后才释放调用句柄、显式根与复合值根：cleanup 中仍可释放先前持有的资源 */
+    ykrt_coro_destroy_space(space);
     ykrt_host_destroy_space_bindings(space);
     ykrt_gc_destroy_roots(space);
     free(space->host_contexts);
@@ -640,6 +654,9 @@ const char* yk_space_last_error(const YkSpace* space) {
     if (space == NULL) {
         return "";
     }
+    /* SDK 可能在实参打包或签名解析时提前失败，错误线程不能借用所属线程仍可改写的缓冲 */
+    if (!ykrt_space_thread_owns(space))
+        return "YaniKo host operation denied";
     return space->last_error;
 }
 
@@ -845,7 +862,7 @@ YkStatus yk_space_bind_native(YkSpace* space, const char* name, YkNativeFn fn, c
     return bind_native_common(space, name, fn, NULL, sig);
 }
 
-YkStatus yk_space_bind_native_ex(YkSpace* space, const char* name, YkNativeExFn fn, void* user_data, YkHostCleanupFn cleanup, const YkHostFuncSig* sig) {
+static YkStatus bind_native_payload(YkSpace* space, const char* name, YkNativeExFn fn, YkSuspendFn suspend_fn, void* user_data, YkHostCleanupFn cleanup, const YkHostFuncSig* sig) {
     YkStatus st = (space != NULL) ? ykrt_space_check_thread_access(space) : YK_ERR_INVALID_ARG;
     if (st != YK_OK) {
         /* 门禁拒绝：不触碰空间状态，载荷直接交还宿主 */
@@ -854,8 +871,8 @@ YkStatus yk_space_bind_native_ex(YkSpace* space, const char* name, YkNativeExFn 
         }
         return st;
     }
-    if (name == NULL || name[0] == '\0' || fn == NULL || sig == NULL) {
-        ykrt_space_set_error(space, "yk_space_bind_native_ex requires a name, a function and a signature");
+    if (name == NULL || name[0] == '\0' || (!fn && !suspend_fn) || !sig || (suspend_fn && (sig->is_val || !sig->return_type))) {
+        ykrt_space_set_error(space, "native binding requires a name, a function and a signature");
         st = YK_ERR_INVALID_ARG;
     }
     YkNativeBinding* binding = NULL;
@@ -867,18 +884,31 @@ YkStatus yk_space_bind_native_ex(YkSpace* space, const char* name, YkNativeExFn 
         } else {
             binding->space = space;
             binding->fn = fn;
+            binding->suspend_fn = suspend_fn;
+            if (suspend_fn)
+                binding->suspend_result = dup_cstr(sig->return_type);
             binding->user_data = user_data;
             binding->cleanup = cleanup;
             binding->refs = 1u;
-            st = bind_native_common(space, name, NULL, binding, sig);
+            st = suspend_fn && !binding->suspend_result ? YK_ERR_OOM : bind_native_common(space, name, NULL, binding, sig);
         }
     }
     if (st != YK_OK) {
         /* 注册失败：载荷从未被空间引用，立即在宿主清理上下文中交还 */
-        free(binding);
-        ykrt_run_host_cleanup(space, cleanup, user_data);
+        if (binding)
+            ykrt_native_binding_release(binding);
+        else
+            ykrt_run_host_cleanup(space, cleanup, user_data);
     }
     return st;
+}
+
+YkStatus yk_space_bind_native_ex(YkSpace* space, const char* name, YkNativeExFn fn, void* user_data, YkHostCleanupFn cleanup, const YkHostFuncSig* sig) {
+    return bind_native_payload(space, name, fn, NULL, user_data, cleanup, sig);
+}
+
+YkStatus yk_space_bind_suspend(YkSpace* space, const char* name, YkSuspendFn fn, void* user_data, YkHostCleanupFn cleanup, const YkHostFuncSig* sig) {
+    return bind_native_payload(space, name, NULL, fn, user_data, cleanup, sig);
 }
 
 YkStatus yk_space_set_host_context(YkSpace* space, const void* key, void* context, YkHostCleanupFn cleanup) {
@@ -919,16 +949,25 @@ YkStatus yk_space_set_host_context(YkSpace* space, const void* key, void* contex
     return YK_OK;
 }
 
-void* yk_space_get_host_context(const YkSpace* space, const void* key) {
-    if (space == NULL || ykrt_space_check_thread_access((YkSpace*)space) != YK_OK) {
-        return NULL;
-    }
+YkStatus yk_space_try_get_host_context(const YkSpace* space, const void* key, void** out_context) {
+    YkStatus status = ykrt_space_check_thread_access((YkSpace*)space);
+    if (status != YK_OK)
+        return status;
+    if (!key || !out_context)
+        return YK_ERR_INVALID_ARG;
     for (uint32_t i = 0u; i < space->host_context_count; ++i) {
         if (space->host_contexts[i].key == key) {
-            return space->host_contexts[i].context;
+            *out_context = space->host_contexts[i].context;
+            return YK_OK;
         }
     }
-    return NULL;
+    return YK_ERR_NOT_FOUND;
+}
+
+void* yk_space_get_host_context(const YkSpace* space, const void* key) {
+    void* context = NULL;
+    yk_space_try_get_host_context(space, key, &context);
+    return context;
 }
 
 const YkTypeContractDesc* ykrt_find_type_contract_in_space_or_loading(const YkSpace* space, const char* loading_mod, uint32_t loading_type_count, const YkTypeContractDesc* loading_types, const char* qname, size_t qlen) {
@@ -1010,36 +1049,6 @@ uint64_t ykrt_compute_array_class_type_id(const char* elem_sig, size_t elem_len)
     uint64_t h = yk_type_id_of(prefix, sizeof(prefix) - 1u);
     h = yk_type_id_append(h, elem_sig, elem_len);
     return (h == 0ULL) ? 1ULL : h;
-}
-
-int ykrt_is_builtin_pure_value_prim_sig(const char* sig, size_t sig_len, uint32_t* out_size, uint32_t* out_align) {
-    uint32_t sz = 0u;
-    uint32_t al = 0u;
-    if ((sig_len == 7u && memcmp(sig, "Boolean", 7u) == 0) || (sig_len == 4u && memcmp(sig, "Byte", 4u) == 0) || (sig_len == 5u && memcmp(sig, "UByte", 5u) == 0)) {
-        sz = 1u;
-        al = 1u;
-    } else if ((sig_len == 5u && memcmp(sig, "Short", 5u) == 0) || (sig_len == 6u && memcmp(sig, "UShort", 6u) == 0)) {
-        sz = 2u;
-        al = 2u;
-    } else if ((sig_len == 3u && memcmp(sig, "Int", 3u) == 0) || (sig_len == 4u && memcmp(sig, "UInt", 4u) == 0) || (sig_len == 5u && memcmp(sig, "Float", 5u) == 0) || (sig_len == 4u && memcmp(sig, "Char", 4u) == 0)) {
-        sz = 4u;
-        al = 4u;
-    } else if ((sig_len == 4u && memcmp(sig, "Long", 4u) == 0) || (sig_len == 5u && memcmp(sig, "ULong", 5u) == 0) || (sig_len == 6u && memcmp(sig, "Double", 6u) == 0)) {
-        sz = 8u;
-        al = 8u;
-    } else if ((sig_len == 4u && memcmp(sig, "NInt", 4u) == 0) || (sig_len == 5u && memcmp(sig, "NUInt", 5u) == 0)) {
-        sz = (uint32_t)sizeof(size_t);
-        al = (uint32_t)_Alignof(size_t);
-    } else {
-        return 0;
-    }
-    if (out_size != NULL) {
-        *out_size = sz;
-    }
-    if (out_align != NULL) {
-        *out_align = al;
-    }
-    return 1;
 }
 
 static size_t align_up_abi(size_t v, size_t a) {
@@ -1578,7 +1587,8 @@ YkStatus ykrt_space_validate_and_bind_host_contracts(YkSpace* space, const char*
     const int is_std_mod = (strcmp(module_name, "std") == 0);
     for (uint32_t ni = 0u; ni < native_req_count; ++ni) {
         const YkNativeReqDesc* req = &native_reqs[ni];
-        if (req->name == NULL || req->name[0] == '\0' || req->ret_type_sig == NULL || req->ret_type_sig[0] == '\0' || (req->param_count > 0u && req->param_type_sigs == NULL)) {
+        if ((unsigned)req->is_suspend + req->is_val > 1u || (req->is_val && req->param_count) || req->name == NULL || req->name[0] == '\0' || req->ret_type_sig == NULL || req->ret_type_sig[0] == '\0' ||
+            (req->param_count > 0u && req->param_type_sigs == NULL)) {
             ykrt_space_format_error(space, "invalid module '%s': malformed native requirement entry #%u", module_name, (unsigned)ni);
             return YK_ERR_BAD_MODULE;
         }
@@ -1610,6 +1620,10 @@ YkStatus ykrt_space_validate_and_bind_host_contracts(YkSpace* space, const char*
         if (found == NULL) {
             ykrt_space_format_error(space, "missing native function '%s'", req->name);
             return YK_ERR_NOT_FOUND;
+        }
+        if (req->is_suspend != (found->binding && found->binding->suspend_fn)) {
+            ykrt_space_format_error(space, "native '%s' suspension mismatch in module '%s'", req->name, module_name);
+            return YK_ERR_BAD_MODULE;
         }
         if (found->is_internal_std != 0u) {
             if (!is_std_mod) {
@@ -2605,7 +2619,7 @@ static int find_loaded_type_contract(const YkSpace* space, const char* qualified
     return 0;
 }
 
-static YkStatus invoke_loaded_export_in_entered_space(YkSpace* space, int is_aot, const YkModuleDesc* aot_desc, const char* vm_mod_name, const char* symbol_key, void* args, void* ret) {
+YkStatus ykrt_invoke_export(YkSpace* space, int is_aot, const YkModuleDesc* aot_desc, const char* vm_mod_name, const char* symbol_key, void* args, void* ret) {
     if (is_aot) {
         const YkExportFuncDesc* fn = find_aot_export_by_key(aot_desc, symbol_key);
         const YkAotModuleInstance* inst = ykrt_aot_instance_find_active_by_desc(space, aot_desc);
@@ -2765,13 +2779,13 @@ YkStatus ykrt_space_materialize_native_val(YkSpace* space, const char* module_na
     YkStatus call_st;
     if (is_ref == 0u && allows_null != 0u && strcmp(vp->ctor_qualified_type, type_sig) != 0) {
         memset(out_storage, 0, expected_size);
-        call_st = invoke_loaded_export_in_entered_space(space, is_aot, aot_desc, vm_mod_name, mc->export_symbol_key, mc->param_count > 0u ? packed : NULL, out_storage);
+        call_st = ykrt_invoke_export(space, is_aot, aot_desc, vm_mod_name, mc->export_symbol_key, mc->param_count > 0u ? packed : NULL, out_storage);
         uint32_t val_sz = mt->size > 0u ? mt->size : 1u;
         if (call_st == YK_OK && val_sz < expected_size) {
             ((uint8_t*)out_storage)[val_sz] = 1u;
         }
     } else {
-        call_st = invoke_loaded_export_in_entered_space(space, is_aot, aot_desc, vm_mod_name, mc->export_symbol_key, mc->param_count > 0u ? packed : NULL, out_storage);
+        call_st = ykrt_invoke_export(space, is_aot, aot_desc, vm_mod_name, mc->export_symbol_key, mc->param_count > 0u ? packed : NULL, out_storage);
     }
 
     yk_frame_pop(space, &stage2_frame);
@@ -3489,7 +3503,7 @@ YkStatus ykrt_run_protected_export_call(YkSpace* space, int is_aot, const YkModu
         return YK_ERR_PANIC;
     }
 
-    YkStatus st = invoke_loaded_export_in_entered_space(space, is_aot, aot_desc, vm_mod_name, symbol_key, args, ret);
+    YkStatus st = ykrt_invoke_export(space, is_aot, aot_desc, vm_mod_name, symbol_key, args, ret);
     free(entry.entry_allocation);
 
     ykrt_space_leave(space);
@@ -3998,17 +4012,7 @@ void yk_space_call_native(YkSpace* space, uint32_t inst_id, uint32_t native_idx,
     if (inst->natives == NULL || native_idx >= desc->native_count) {
         yk_panic(space, "invalid native function dispatch");
     }
-    const YkBoundNative* bn = &inst->natives[native_idx];
-    ykrt_call_bound_native(space, bn, args, ret);
-    if ((bn->binding != NULL || !is_std_internal_native(bn->fn)) && desc->natives != NULL) {
-        const YkNativeReqDesc* req = &desc->natives[native_idx];
-        if (req->ret_type_sig != NULL) {
-            char err_buf[512];
-            if (ykrt_check_native_return(space, desc->name, req->name, req->ret_type_sig, strlen(req->ret_type_sig), ret, err_buf, sizeof(err_buf)) != YK_OK) {
-                yk_panic(space, err_buf);
-            }
-        }
-    }
+    ykrt_call_bound_native(space, &inst->natives[native_idx], desc->name, &desc->natives[native_idx], args, ret);
 }
 
 void* yk_space_external_get(YkSpace* space, uint32_t inst_id, uint32_t external_idx) {
@@ -4344,12 +4348,12 @@ _Noreturn void yk_panic(YkSpace* space, const char* message) {
         ykrt_space_set_error(space, msg);
         YkStackFrameInfo stack_buf[64];
         YkStackFrameInfo* frames = stack_buf;
+        const YkCoroFrame* suspended = ykrt_coro_trace(space);
         uint32_t frame_count = 0;
-        const YkFrame* cur = space->top_frame;
-        while (cur != NULL) {
+        for (const YkFrame* live = space->top_frame; live; live = live->prev)
             ++frame_count;
-            cur = cur->prev;
-        }
+        for (const YkCoroFrame* saved = suspended; saved; saved = saved->parent)
+            ++frame_count;
         uint32_t hook_cap = (frame_count > 1024u) ? 1024u : frame_count;
         if (hook_cap > 64u) {
             frames = (YkStackFrameInfo*)malloc(sizeof(YkStackFrameInfo) * hook_cap);
@@ -4358,27 +4362,32 @@ _Noreturn void yk_panic(YkSpace* space, const char* message) {
                 hook_cap = 64u;
             }
         }
-        cur = space->top_frame;
+        const YkFrame* cur = space->top_frame;
         uint32_t idx = 0;
         uint32_t printed = 0;
         uint32_t bottom_start = (frame_count > 72u) ? (frame_count - 8u) : frame_count;
-        while (cur != NULL) {
-            const char* fn_name = (cur->fn != NULL && cur->fn->name != NULL) ? cur->fn->name : "<unknown>";
-            const char* file_name = (cur->fn != NULL && cur->fn->file != NULL) ? cur->fn->file : "<unknown>";
+        while (cur || suspended) {
+            const YkFuncInfo* fn = cur ? cur->fn : suspended->desc->fn;
+            int32_t line = cur ? cur->line : suspended->desc->line;
+            const char* fn_name = (fn && fn->name) ? fn->name : "<unknown>";
+            const char* file_name = (fn && fn->file) ? fn->file : "<unknown>";
             if (frame_count <= 72u || printed < 64u || printed >= bottom_start) {
                 if (frame_count > 72u && printed == bottom_start) {
                     fprintf(stderr, "  ... (%u more frames)\n", frame_count - 72u);
                 }
-                fprintf(stderr, "  at %s (%s:%d)\n", fn_name, file_name, cur->line);
+                fprintf(stderr, "  at %s (%s:%d)\n", fn_name, file_name, line);
             }
             if (idx < hook_cap) {
                 frames[idx].func_name = fn_name;
                 frames[idx].file = file_name;
-                frames[idx].line = cur->line;
+                frames[idx].line = line;
                 ++idx;
             }
             ++printed;
-            cur = cur->prev;
+            if (cur)
+                cur = cur->prev;
+            else
+                suspended = suspended->parent;
         }
         fflush(stderr);
         if (space->panic_hook != NULL) {
@@ -4805,6 +4814,7 @@ static int count_value_gc_wrapper_descs(const YkSpace* space, const YkTypeSig* t
         }
         return 1;
     }
+    case YK_SIGK_UNIT:
     case YK_SIGK_PRIM:
     case YK_SIGK_RANGE:
         return 1;
@@ -4854,7 +4864,7 @@ static const YkTypeDesc* build_value_gc_desc_rec(const YkSpace* space, const YkT
         wrap->kind = YK_TYPE_NULLABLE_VALUE;
         wrap->size = layout.size;
         wrap->align = layout.align;
-        wrap->nullable_has_offset = inner_layout.size > 0u ? inner_layout.size : 1u;
+        wrap->nullable_has_offset = ykrt_nullable_has_offset(inner, inner_layout.size);
         wrap->elem_desc = inner_td;
         return wrap;
     }
@@ -4992,26 +5002,29 @@ void ykrt_value_root_free_node(YkValueRoot* root) {
     free(root);
 }
 
-YkStatus yk_value_root_create(YkSpace* space, const char* type_sig, const void* initial_value, YkValueRoot** out_root) {
-    if (out_root != NULL) {
-        *out_root = NULL;
-    }
-    if (space == NULL) {
-        return YK_ERR_INVALID_ARG;
-    }
-    YKRT_GATE_OR_RETURN(space);
-    if (type_sig == NULL || type_sig[0] == '\0' || initial_value == NULL || out_root == NULL) {
-        ykrt_space_set_error(space, "invalid arguments for yk_value_root_create");
-        return YK_ERR_INVALID_ARG;
-    }
-    size_t sig_len = strlen(type_sig);
+/* arg_size 只用于临时实参根，普通值根与执行前登记的任务结果槽共用原有描述符构造路径 */
+static YkStatus create_value_root(YkSpace* space, const char* type_sig, const void* initial_value, size_t arg_size, YkValueRoot** out_root) {
     YkTypeSig ts;
     YkSigAbiLayout layout;
-    if (!ykrt_type_sig_parse(type_sig, sig_len, &ts) || !ykrt_type_sig_node_layout(space, NULL, &ts, &ts.nodes[0], 0u, &layout)) {
+    if (arg_size != 0u) {
+        YkStatus st = ykrt_parse_host_sig(space, "yk_call_arg_root_create", NULL, type_sig, YKRT_FLOW_HOST_TO_SCRIPT, &ts);
+        if (st != YK_OK)
+            return st;
+    } else if (!ykrt_type_sig_parse(type_sig, strlen(type_sig), &ts)) {
+        ykrt_space_format_error(space, "value root type '%s' is not recognized", type_sig);
+        return YK_ERR_NOT_FOUND;
+    }
+    if (!ykrt_type_sig_node_layout(space, NULL, &ts, &ts.nodes[0], 0u, &layout)) {
         ykrt_space_format_error(space, "value root type '%s' is not loaded or recognized in space", type_sig);
         return YK_ERR_NOT_FOUND;
     }
-    if (layout.is_ref != 0u || layout.size == 0u) {
+    if (arg_size != 0u) {
+        size_t expected = layout.size ? layout.size : 1u;
+        if (arg_size != expected) {
+            ykrt_space_format_error(space, "argument '%s' requires %zu bytes, got %zu", type_sig, expected, arg_size);
+            return YK_ERR_INVALID_ARG;
+        }
+    } else if (layout.is_ref != 0u || layout.size == 0u) {
         ykrt_space_format_error(space, "yk_value_root_create requires a non-Unit value type, got '%s' (use yk_root_add for reference types)", type_sig);
         return YK_ERR_INVALID_ARG;
     }
@@ -5022,6 +5035,9 @@ YkStatus yk_value_root_create(YkSpace* space, const char* type_sig, const void* 
         ykrt_space_format_error(space, "failed resolving GC metadata for value type '%s'", type_sig);
         return YK_ERR_INVALID_ARG;
     }
+
+    if (arg_size != 0u && !has_refs)
+        return ykrt_validate_host_node(space, "yk_call_arg_root_create", &ts, &ts.nodes[0], initial_value);
 
     YkTypeDesc* pool = NULL;
     uint32_t used_wrappers = 0u;
@@ -5038,12 +5054,12 @@ YkStatus yk_value_root_create(YkSpace* space, const char* type_sig, const void* 
         ykrt_space_format_error(space, "missing value GC descriptor for '%s'", type_sig);
         return YK_ERR_INVALID_ARG;
     }
-    if (!validate_value_root_payload(space, initial_value, gc_desc)) {
+    if (initial_value && !validate_value_root_payload(space, initial_value, gc_desc)) {
         free(pool);
         return YK_ERR_INVALID_ARG;
     }
-    if (has_refs) {
-        YkStatus deep_st = ykrt_validate_host_node(space, "yk_value_root_create", &ts, &ts.nodes[0], initial_value);
+    if (initial_value && has_refs) {
+        YkStatus deep_st = ykrt_validate_host_node(space, arg_size ? "yk_call_arg_root_create" : "yk_value_root_create", &ts, &ts.nodes[0], initial_value);
         if (deep_st != YK_OK) {
             free(pool);
             return deep_st;
@@ -5077,7 +5093,8 @@ YkStatus yk_value_root_create(YkSpace* space, const char* type_sig, const void* 
     root->gc_desc = gc_desc;
     root->owned_descs = pool;
     root->owned_desc_count = used_wrappers;
-    memcpy(root->data, initial_value, val_sz);
+    if (initial_value)
+        memcpy(root->data, initial_value, val_sz);
 
     root->next = space->value_roots;
     if (space->value_roots != NULL) {
@@ -5086,6 +5103,37 @@ YkStatus yk_value_root_create(YkSpace* space, const char* type_sig, const void* 
     space->value_roots = root;
     *out_root = root;
     return YK_OK;
+}
+
+/* 任务结果在执行前登记零初始化槽，写入前不存在可验证的宿主值 */
+YkStatus ykrt_value_root_new(YkSpace* space, const char* type_sig, const void* initial_value, YkValueRoot** out_root) {
+    return create_value_root(space, type_sig, initial_value, 0u, out_root);
+}
+
+YkStatus yk_value_root_create(YkSpace* space, const char* type_sig, const void* initial_value, YkValueRoot** out_root) {
+    if (out_root != NULL)
+        *out_root = NULL;
+    if (space == NULL)
+        return YK_ERR_INVALID_ARG;
+    YKRT_GATE_OR_RETURN(space);
+    if (type_sig == NULL || type_sig[0] == '\0' || initial_value == NULL || out_root == NULL) {
+        ykrt_space_set_error(space, "invalid arguments for yk_value_root_create");
+        return YK_ERR_INVALID_ARG;
+    }
+    return create_value_root(space, type_sig, initial_value, 0u, out_root);
+}
+
+YkStatus yk_call_arg_root_create(YkSpace* space, const char* type_sig, const void* value, size_t size, YkValueRoot** out_root) {
+    if (out_root != NULL)
+        *out_root = NULL;
+    if (space == NULL)
+        return YK_ERR_INVALID_ARG;
+    YKRT_GATE_OR_RETURN(space);
+    if (type_sig == NULL || type_sig[0] == '\0' || value == NULL || size == 0u || out_root == NULL) {
+        ykrt_space_set_error(space, "invalid arguments for yk_call_arg_root_create");
+        return YK_ERR_INVALID_ARG;
+    }
+    return create_value_root(space, type_sig, value, size, out_root);
 }
 
 const void* yk_value_root_get(const YkValueRoot* root) {
@@ -5249,13 +5297,13 @@ static YkStatus prevalidate_cross_space_copy(YkSpace* src_space, YkSpace* dst_sp
         uint32_t ial = 0u;
         uint8_t has = 0u;
         if (src_val != NULL) {
-            has = *((const uint8_t*)src_val + (src_inner.size > 0u ? src_inner.size : 1u));
+            has = *((const uint8_t*)src_val + ykrt_nullable_has_offset(inner, src_inner.size));
         }
         YkStatus inner_st = prevalidate_cross_space_copy(src_space, dst_space, ts, inner, (src_val != NULL && has != 0u) ? src_val : NULL, depth + 1u, io_needed_roots, &isz, &ial);
         if (inner_st != YK_OK) {
             return inner_st;
         }
-        uint32_t eff_sz = isz > 0u ? isz : 1u;
+        uint32_t eff_sz = ykrt_nullable_has_offset(inner, isz);
         uint32_t eff_al = ial > 0u ? ial : 1u;
         set_copy_layout(out_size, out_align, (uint32_t)align_up_abi((size_t)eff_sz + 1u, (size_t)eff_al), eff_al);
         return YK_OK;
@@ -5472,7 +5520,7 @@ static YkStatus execute_cross_space_copy(YkCrossCopyExecCtx* ctx, const YkTypeSi
             }
             return execute_cross_space_copy(ctx, ts, inner, src_val, dst_val);
         }
-        uint32_t isz = inner_layout.size > 0u ? inner_layout.size : 1u;
+        uint32_t isz = ykrt_nullable_has_offset(inner, inner_layout.size);
         uint32_t ial = inner_layout.align > 0u ? inner_layout.align : 1u;
         memset(dst_val, 0, align_up_abi((size_t)isz + 1u, (size_t)ial));
         if (*((const uint8_t*)src_val + isz) != 0u) {

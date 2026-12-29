@@ -43,6 +43,15 @@ Resolution declaredResolution(const LogicalFunction& fn, const AstTypeName& name
         return Resolution::Dependent;
     return Resolution::Known;
 }
+
+// 插件在实参打包后操作参数，vararg T 与函数体中同名引用均为 List<T>
+SymbolicType logicalParameterType(const LogicalFunction& fn, const AstParam& param) {
+    auto resolution = declaredResolution(fn, param.type);
+    if (!param.isVararg)
+        return {resolution, param.type};
+    return {resolution == Resolution::Known ? Resolution::Known : Resolution::Dependent, AstTypeName{param.type.loc, "List", {param.type}}};
+}
+
 namespace {
 SymbolicType declared(const LogicalFunction& fn, const AstTypeName& name) {
     return {declaredResolution(fn, name), name};
@@ -291,10 +300,11 @@ bool LogicalBuilder::replace(uint32_t id, LogicalEdit edit, const std::string& r
             return reject("unknown parameter");
         auto& param = decl.params[edit.parameter];
         auto& target = decl.typeParams[edit.typeParameter];
-        if (param.type.name != target.name && !(param.type.name == "AnyRef" && target.hasUpperBound && target.upperBound.name == "AnyRef"))
+        auto type = logicalParameterType(fn, param);
+        if (type.spelling.name != target.name && !(type.spelling.name == "AnyRef" && target.hasUpperBound && target.upperBound.name == "AnyRef"))
             return reject("incompatible type check");
         body.kind = AstExpr::Kind::TypeCheck;
-        body.operands.push_back({param.loc, AstExpr::Kind::Ident, declared(fn, param.type), param.name});
+        body.operands.push_back({param.loc, AstExpr::Kind::Ident, std::move(type), param.name});
         body.typeArgs.push_back(known(target.name).spelling);
     } else {
         body.integer = static_cast<uint32_t>(edit.value);
@@ -337,7 +347,7 @@ bool LogicalBuilder::redirectArgument(uint32_t id, uint32_t argument, uint32_t p
     }
     auto& param = decl.params[parameter];
     auto& operand = fn.body->operands[argument];
-    auto replacement = declared(fn, param.type);
+    auto replacement = logicalParameterType(fn, param);
     if (replacement.resolution != operand.type.resolution || logicalTypeSpelling(replacement.spelling) != logicalTypeSpelling(operand.type.spelling) ||
         (replacement.resolution != Resolution::Parameter && replacement.resolution != Resolution::Known)) {
         m_diag.error(fn.file, operand.loc, "incompatible symbolic argument in '" + decl.name + "'");
@@ -394,15 +404,22 @@ HirModule TypeChecker::checkPasses(const std::vector<ModuleFileInput>& files, st
         for (auto& f : program.functions) {
             f.instances.clear();
             f.slots.clear();
+            f.bridges.clear();
             declarations.emplace(f.declaration, &f);
         }
         for (auto& [id, iface] : checker->m_interfaces) {
-            for (auto& method : iface.abstractMethods) {
-                auto it = declarations.find(method.astDecl);
+            for (auto& slot : iface.slots) {
+                if (slot.kind != InterfaceSlotSpec::Kind::Method)
+                    continue;
+                const auto* method = checker->slotMethod(slot);
+                auto it = declarations.find(method ? method->astDecl : nullptr);
                 if (it != declarations.end())
-                    it->second->slots.emplace_back(mod.types.get(id).typeHash, method.slotIdx);
+                    it->second->slots.emplace_back(mod.types.get(id).typeHash, slot.slotIdx);
             }
         }
+        for (auto& [id, decl] : checker->m_dispatchBridges)
+            if (auto it = declarations.find(decl); it != declarations.end())
+                it->second->bridges.push_back(id);
         for (auto& f : mod.functions) {
             auto it = declarations.find(checker->m_funcSigs.at(f.id).astDecl);
             if (it != declarations.end())

@@ -1,5 +1,6 @@
 #include "workflow.h"
-#include "core/coro.h"
+#include "steps.h"
+#include "yaniko/bind.h"
 
 #include <stdio.h>
 #include <windows.h>
@@ -8,13 +9,13 @@
     do {                                                                                                                                                                                                                                       \
         if (!(expr)) {                                                                                                                                                                                                                         \
             fprintf(stderr, "[coroutine] %s:%d %s failed (%s)\n", __FILE__, __LINE__, #expr, yk_space_last_error(space));                                                                                                                      \
-            return 1;                                                                                                                                                                                                                          \
+            goto cleanup;                                                                                                                                                                                                                      \
         }                                                                                                                                                                                                                                      \
     } while (0)
 
 typedef struct YkTestDelivery {
+    int64_t value;
     YkAsyncToken* token;
-    HANDLE ready;
     DWORD producer;
     DWORD released_by;
     int releases;
@@ -30,9 +31,8 @@ static void dispose_result(void* data) {
 static DWORD WINAPI deliver(LPVOID ctx) {
     YkTestDelivery* delivery = (YkTestDelivery*)ctx;
     delivery->producer = GetCurrentThreadId();
-    if (WaitForSingleObject(delivery->ready, 10000) != WAIT_OBJECT_0)
-        return 1;
-    delivery->post = ykrt_coro_post(delivery->token, 42, dispose_result, delivery);
+    delivery->value = 42;
+    delivery->post = yk_async_post(delivery->token, delivery, dispose_result);
     return 0;
 }
 
@@ -43,69 +43,96 @@ static int32_t read_int(YkSpace* space, const char* module, const char* name) {
 }
 
 static int run_once(int ui_vm, int io_vm, int cancel) {
+    int failed = 1;
+    YkTask* task = NULL;
+    YkFuncHandle* handle = NULL;
+    YkTestDelivery delivery = {0};
     YkSpace* space = yk_space_create();
     CHECK(space);
     CHECK(yk_space_register_std_natives(space) == YK_OK);
+    CHECK(bind_test_steps(space) == YK_OK);
     CHECK(yk_space_load_module_file(space, io_vm ? YK_STD_YKB_PATH : YK_STD_YKN_PATH, NULL, 0u) == YK_OK);
     CHECK(yk_space_load_module_file(space, io_vm ? YK_CORO_DIR "/coro_io.ykb" : YK_CORO_DIR "/coro_io.ykn", NULL, 0u) == YK_OK);
     CHECK(yk_space_load_module_file(space, ui_vm ? YK_CORO_DIR "/coro_ui.ykb" : YK_CORO_DIR "/coro_ui.ykn", NULL, 0u) == YK_OK);
 
-    YkCoroTask* task = NULL;
-    YkCoroStats stats;
+    YkTaskStats stats;
     YkTaskState state;
     int32_t zero = 0, result = -1;
-    CHECK(ykrt_coro_start(space, "coro_ui", "instant", &zero, sizeof(zero), &task) == YK_OK);
-    CHECK(ykrt_coro_result(space, task, &result, sizeof(result)) == YK_OK && result == 0);
-    CHECK(ykrt_coro_stats(space, &stats) == YK_OK && stats.frames_allocated == 0 && stats.active == 0);
-    CHECK(ykrt_coro_release(space, task) == YK_OK);
+    CHECK(YK_START_TASK(space, "coro_ui", "instant", YK_SIG_INT, zero, &task, YK_SIG_INT) == YK_OK);
+    CHECK(yk_task_result(space, task, &result, sizeof(result)) == YK_OK && result == 0);
+    CHECK(yk_space_task_stats(space, &stats) == YK_OK && stats.frames_allocated == 0 && stats.active == 0);
+    CHECK(yk_task_release(space, task) == YK_OK);
+    task = NULL;
 
     DWORD owner = GetCurrentThreadId();
-    YkTestDelivery delivery = {0};
-    delivery.ready = CreateEventW(NULL, TRUE, FALSE, NULL);
-    CHECK(delivery.ready);
-    CHECK(ykrt_coro_token_create(space, NULL, NULL, &delivery.token) == YK_OK);
-    uint64_t ticket = ykrt_coro_token_id(delivery.token);
-    HANDLE worker = CreateThread(NULL, 0, deliver, &delivery, 0, NULL);
-    CHECK(worker);
+    CHECK(yk_async_create(space, NULL, NULL, &delivery.token) == YK_OK);
+    uint64_t ticket = yk_async_id(delivery.token);
 
     /* 线程 B 第一次入口已经完全返回，等待期间可独立运行其他脚本与 GC */
-    CHECK(ykrt_coro_start(space, "coro_ui", "displayResult", &ticket, sizeof(ticket), &task) == YK_OK);
-    CHECK(ykrt_coro_task_state(space, task, &state) == YK_OK && state == YK_TASK_WAITING);
-    CHECK(ykrt_coro_stats(space, &stats) == YK_OK && stats.frames_allocated == 2 && stats.active == 1);
-    CHECK(ykrt_coro_step(space, task) == YK_ERR_NOT_FOUND);
+    void* event = NULL;
+    CHECK(yk_space_completion_event(space, &event) == YK_OK && WaitForSingleObject(event, 0) == WAIT_TIMEOUT);
+    CHECK(yk_space_resolve_suspend(space, "coro_ui", "displayResult", YK_FUNC_SIG(YK_SIG_INT, YK_SIG_ULONG), &handle) == YK_OK);
+    CHECK(yk_func_handle_start(space, handle, &ticket, sizeof(ticket), &task) == YK_OK);
+    CHECK(yk_func_handle_release(space, handle) == YK_OK);
+    handle = NULL;
+    CHECK(yk_task_state(space, task, &state) == YK_OK && state == YK_TASK_WAITING);
+    CHECK(yk_space_task_stats(space, &stats) == YK_OK && stats.frames_allocated == 2 && stats.active == 1);
+    CHECK(yk_task_step(space, task) == YK_ERR_NOT_FOUND);
     CHECK(read_int(space, "coro_io", "events") == 12 && read_int(space, "coro_ui", "shown") == -1);
     CHECK(yk_gc_collect(space) == YK_OK);
 
-    /* 测试夹具仅在此处同步生产者。工作线程没有空间或任务指针，投递本身不进入脚本 */
-    CHECK(SetEvent(delivery.ready));
-    CHECK(WaitForSingleObject(worker, 10000) == WAIT_OBJECT_0);
-    CHECK(CloseHandle(worker) && CloseHandle(delivery.ready));
+    /* 工作线程只借用独立数据。即使通知超时，也要在检查结果或离开当前栈帧前等它退出 */
+    HANDLE worker = CreateThread(NULL, 0, deliver, &delivery, 0, NULL);
+    CHECK(worker);
+    DWORD notified = WaitForSingleObject(event, 10000);
+    DWORD joined = WaitForSingleObject(worker, INFINITE);
+    BOOL closed = CloseHandle(worker);
+    CHECK(joined == WAIT_OBJECT_0 && closed && notified == WAIT_OBJECT_0);
     CHECK(delivery.producer != owner && delivery.post == YK_OK && delivery.releases == 0);
-    CHECK(ykrt_coro_task_state(space, task, &state) == YK_OK && state == YK_TASK_WAITING);
+    CHECK(yk_task_state(space, task, &state) == YK_OK && state == YK_TASK_WAITING);
     CHECK(read_int(space, "coro_io", "events") == 12 && read_int(space, "coro_ui", "shown") == -1);
-    CHECK(ykrt_coro_post(delivery.token, 99, NULL, NULL) == YK_ERR_DENIED);
+    CHECK(yk_async_post(delivery.token, NULL, NULL) == YK_ERR_DENIED);
 
     uint32_t steps;
-    CHECK(ykrt_coro_pump(space, 0, &steps) == YK_OK && steps == 0);
-    CHECK(ykrt_coro_task_state(space, task, &state) == YK_OK && state == YK_TASK_READY);
+    CHECK(yk_space_pump(space, 0, &steps) == YK_OK && steps == 0);
+    CHECK(WaitForSingleObject(event, 0) == WAIT_TIMEOUT);
+    CHECK(yk_task_state(space, task, &state) == YK_OK && state == YK_TASK_READY);
     if (cancel)
-        CHECK(ykrt_coro_cancel(space, task) == YK_OK);
+        CHECK(yk_task_cancel(space, task) == YK_OK);
     CHECK(yk_gc_collect(space) == YK_OK);
-    CHECK(ykrt_coro_pump(space, 1, &steps) == YK_OK && steps == 1);
+    CHECK(yk_space_pump(space, 1, &steps) == YK_OK && steps == 1);
     CHECK(delivery.releases == 1 && delivery.released_by == owner);
-    CHECK(ykrt_coro_task_state(space, task, &state) == YK_OK && state == (cancel ? YK_TASK_CANCELLED : YK_TASK_DONE));
-    CHECK(ykrt_coro_stats(space, &stats) == YK_OK && stats.resumes == 2 && !stats.active && !stats.tickets);
+    CHECK(yk_task_state(space, task, &state) == YK_OK && state == (cancel ? YK_TASK_CANCELLED : YK_TASK_DONE));
+    CHECK(yk_space_task_stats(space, &stats) == YK_OK && stats.resumes == 2 && !stats.active && !stats.tickets);
     CHECK(read_int(space, "coro_io", "events") == (cancel ? 124568 : 12345678));
     CHECK(read_int(space, "coro_ui", "shown") == (cancel ? -1 : 42));
-    CHECK(ykrt_coro_result(space, task, &result, sizeof(result)) == (cancel ? YK_ERR_DENIED : YK_OK));
+    CHECK(yk_task_result(space, task, &result, sizeof(result)) == (cancel ? YK_ERR_DENIED : YK_OK));
     CHECK(result == (cancel ? 0 : 42));
-    CHECK(ykrt_coro_release(space, task) == YK_OK);
+    CHECK(yk_task_release(space, task) == YK_OK);
+    task = NULL;
     CHECK(yk_gc_collect(space) == YK_OK);
-    CHECK(yk_space_destroy(space) == YK_OK);
-    if (ykrt_coro_post(delivery.token, 17, NULL, NULL) != YK_ERR_DENIED)
-        return 1;
-    ykrt_coro_token_release(delivery.token);
-    return 0;
+    failed = 0;
+
+cleanup:
+    /* 首次执行即 panic 也可能已有句柄。关闭会取消余下任务并归还尚未消费的投递 */
+    if (handle && yk_func_handle_release(space, handle) != YK_OK)
+        failed = 1;
+    if (task && yk_task_release(space, task) != YK_OK)
+        failed = 1;
+    if (space) {
+        YkStatus status = yk_space_destroy(space);
+        if (status != YK_OK) {
+            fprintf(stderr, "[coroutine] space destroy failed (%s)\n", yk_space_last_error(space));
+            failed = 1;
+            if (status == YK_ERR_PANIC)
+                status = yk_space_destroy(space);
+        }
+        if (status == YK_OK && delivery.token && yk_async_post(delivery.token, NULL, NULL) != YK_ERR_DENIED)
+            failed = 1;
+    }
+    if (delivery.token)
+        yk_async_release(delivery.token);
+    return failed;
 }
 
 int run_coroutine_workflow(int ui_vm, int io_vm) {

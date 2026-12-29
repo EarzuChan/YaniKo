@@ -208,7 +208,7 @@ fun main(): Int {
     YK_ASSERT_CONTAINS(cSource, "uint32_t yk_inst");
     YK_ASSERT_CONTAINS(cSource, "ykc_type_descs");
     YK_ASSERT_CONTAINS(cSource, "YK_MODULE_MAGIC");
-    YK_ASSERT_CONTAINS(cSource, "ykc_image_module_desc");
+    YK_ASSERT_CONTAINS(cSource, "YK_AOT_IMAGE_DESC(YK_RUNTIME_ABI_VERSION)");
     YK_ASSERT_CONTAINS(cSource, "ykc_exports");
     YK_ASSERT_CONTAINS(cSource, "ykc_host_funcs");
     assertNoReservedLeadingUnderscoreIdentifiers(cSource);

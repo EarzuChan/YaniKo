@@ -1,6 +1,6 @@
 #include "backend/c11_emitter.hpp"
 #include "backend/mangler.hpp"
-#include "yaniko/detail/coroutine.h"
+#include "yaniko/aot.h"
 
 #include <cstdio>
 #include <cstring>
@@ -342,7 +342,36 @@ std::string coroValue(const TypeTable& types, TypeId id) {
 
 const char* const coroParams = "(YkSpace* ykc_sp, uint32_t yk_inst, uint32_t ykc_state, const void* ykc_data, YkCoroSignal ykc_mode, void* ykc_out)";
 
-void emitCoroFrames(std::ostream& out, const TypeTable& types, const LirFunction& fn) {
+void emitCoroReads(std::ostream& out, const LirModule& mod, const std::string& suffix, const std::vector<LirCoroRead>& reads) {
+    if (reads.empty())
+        return;
+    out << "static const YkCoroRead ykc_reads_" << suffix << "[] = {\n";
+    for (const auto& read : reads) {
+        out << "    { " << read.index << "u, ";
+        switch (read.kind) {
+        case LirCoroRead::Kind::Global:
+            out << "YK_CORO_READ_GLOBAL, 0, { " << valueTdRef(mod.types, mod.globals.at(read.index).type) << " }";
+            break;
+        case LirCoroRead::Kind::Singleton:
+            out << "YK_CORO_READ_SINGLETON, 0, { &ykc_td_ref_slot }";
+            break;
+        case LirCoroRead::Kind::Import:
+            out << "YK_CORO_READ_IMPORT, 0, { NULL }";
+            break;
+        case LirCoroRead::Kind::Module:
+            out << "YK_CORO_READ_MODULE, 0, { NULL }";
+            break;
+        case LirCoroRead::Kind::Dispatch:
+            out << "YK_CORO_READ_DISPATCH, " << read.method << "u, { .iface_id = " << read.ifaceId << "ull }";
+            break;
+        }
+        out << " },\n";
+    }
+    out << "};\n";
+}
+
+void emitCoroFrames(std::ostream& out, const LirModule& mod, const LirFunction& fn, const std::string& sym) {
+    const auto& types = mod.types;
     out << "static void ykc_resume_" << fn.id << coroParams << ";\n";
     for (const auto& state : fn.coroStates) {
         const auto& bb = fn.blocks.at(state.block);
@@ -362,17 +391,21 @@ void emitCoroFrames(std::ostream& out, const TypeTable& types, const LirFunction
                 out << "    \"" << escapeCString(name) << "\",\n";
             out << "};\n";
         }
+        emitCoroReads(out, mod, suffix, state.reads);
         TypeId result = call.dst == INVALID_LIR_ID ? types.unitType() : fn.locals[call.dst].type;
+        uint32_t line = call.loc.line ? call.loc.line : std::max(1u, fn.declLine);
         out << "static const YkCoroFrameDesc ykc_desc_" << suffix << " = {\n"
-            << "    " << fn.id << "u, " << bb.term.coroState << "u, " << state.payloadSize << "u, " << state.payloadAlign << "u, " << state.slots.size() << "u, " << (state.slots.empty() ? "NULL" : "ykc_slots_" + suffix) << ",\n"
-            << "    " << state.resultOffset << "u, " << coroValue(types, result) << ", " << coroValue(types, fn.returnType) << ", " << state.dependencies.size() << "u, " << (state.dependencies.empty() ? "NULL" : "ykc_deps_" + suffix)
-            << ", ykc_resume_" << fn.id << "\n};\n";
+            << "    " << fn.id << "u, " << bb.term.coroState << "u, " << state.payloadSize << "u, " << state.payloadAlign << "u, " << state.slots.size() << "u, " << static_cast<int32_t>(line) << ", "
+            << (state.slots.empty() ? "NULL" : "ykc_slots_" + suffix) << ",\n"
+            << "    " << state.resultOffset << "u, " << coroValue(types, result) << ", " << coroValue(types, fn.returnType) << ", " << state.dependencies.size() << "u, " << state.reads.size() << "u, "
+            << (state.dependencies.empty() ? "NULL" : "ykc_deps_" + suffix) << ", " << (state.reads.empty() ? "NULL" : "ykc_reads_" + suffix) << ", ykc_resume_" << fn.id << ", &ykc_fi_" << sym << "\n};\n";
     }
 }
 
 // 初始入口仅在本次调用中借用参数地址。状态机先复制为独立局部，跨入口只按描述符读写值
-void emitCoroEntry(std::ostream& out, const TypeTable& types, const LirFunction& fn, const std::string& sym) {
-    emitCoroFrames(out, types, fn);
+void emitCoroEntry(std::ostream& out, const LirModule& mod, const LirFunction& fn, const std::string& sym) {
+    const auto& types = mod.types;
+    emitCoroFrames(out, mod, fn, sym);
     out << "static inline void " << sym;
     emitParamList(out, types, fn);
     out << " {\n";
@@ -417,7 +450,7 @@ void emitCoroDispatch(std::ostream& out, const LirFunction& fn) {
 void emitCoroCheckpoint(std::ostream& out, const LirFunction& fn, const LirTerm& term) {
     const auto& state = fn.coroStates.at(term.coroState - 1u);
     out << "    { void* ykc_payload;\n"
-        << "      YkCoroSignal ykc_action = ykc_coro.checkpoint(ykc_sp, yk_inst, &ykc_desc_" << fn.id << "_" << term.coroState << ", &ykc_payload);\n"
+        << "      YkCoroSignal ykc_action = ykc_rt.coro_checkpoint(ykc_sp, yk_inst, &ykc_desc_" << fn.id << "_" << term.coroState << ", &ykc_payload);\n"
         << "      if (ykc_action == YK_CORO_CANCELLING) goto ykc_bb_" << term.targetFalse << ";\n"
         << "      if (ykc_action == YK_CORO_SUSPENDED) {\n";
     for (const auto& slot : state.slots)
@@ -433,12 +466,7 @@ C11EmitOutput emitC11(const LirModule& mod) {
 
     std::vector<std::string> funcSymbols;
     funcSymbols.reserve(mod.functions.size());
-    std::vector<HostNativeReq> nativeReqs = mod.nativeRequirements;
-    std::unordered_map<std::string, uint32_t> nativeMap;
-    for (size_t ni = 0; ni < nativeReqs.size(); ++ni) {
-        nativeMap.emplace(nativeReqs[ni].name, static_cast<uint32_t>(ni));
-    }
-    std::vector<uint32_t> funcNativeIndices(mod.functions.size(), INVALID_LIR_ID);
+    const auto& nativeReqs = mod.nativeRequirements;
     struct ExternalImportEntry {
         std::string dll;
         std::string symbol;
@@ -456,24 +484,6 @@ C11EmitOutput emitC11(const LirModule& mod) {
             seenFuncSymbols.insert(sym);
         }
         funcSymbols.push_back(std::move(sym));
-        if (fn.isNative && !fn.isImported) {
-            auto it = nativeMap.find(fn.nativeName);
-            if (it != nativeMap.end()) {
-                funcNativeIndices[fi] = it->second;
-            } else {
-                uint32_t nidx = static_cast<uint32_t>(nativeReqs.size());
-                HostNativeReq fallbackReq;
-                fallbackReq.name = fn.nativeName;
-                fallbackReq.isVal = false;
-                for (TypeId pt : fn.paramTypes) {
-                    fallbackReq.paramTypeSigs.push_back(mod.types.hostTypeSigOf(pt));
-                }
-                fallbackReq.retTypeSig = mod.types.hostTypeSigOf(fn.returnType);
-                nativeReqs.push_back(std::move(fallbackReq));
-                nativeMap.emplace(fn.nativeName, nidx);
-                funcNativeIndices[fi] = nidx;
-            }
-        }
         if (fn.isExternal && !fn.isImported) {
             std::string key = fn.externalDll + '\0' + fn.externalSymbol;
             auto it = externalMap.find(key);
@@ -501,15 +511,8 @@ C11EmitOutput emitC11(const LirModule& mod) {
     out << "#include <stddef.h>\n";
     out << "#include <stdint.h>\n";
     out << "#include \"yaniko/aot.h\"\n\n";
-    const char* abi = mod.usesSuspend ? "YK_CORO_ABI_VERSION" : "YK_RUNTIME_ABI_VERSION";
-    if (mod.usesSuspend) {
-        // 导出键与检查点来自生成 C 时的编译器，替换头文件不能给旧契约重新标版
-        out << "#include \"yaniko/detail/coroutine.h\"\n";
-        out << "#if " << abi << " != 0x" << std::hex << YK_CORO_ABI_VERSION << std::dec << "u\n";
-        out << "#error Coroutine image ABI mismatch. Regenerate C with a matching compiler.\n#endif\n\n";
-    } else {
-        out << "#if YK_RUNTIME_ABI_VERSION != " << YK_RUNTIME_ABI_VERSION << "u\n#error Runtime image ABI mismatch. Regenerate C with a matching compiler.\n#endif\n\n";
-    }
+    // 导出键与检查点来自生成 C 时的编译器，替换头文件不能给旧契约重新标版
+    out << "#if YK_RUNTIME_ABI_VERSION != " << YK_RUNTIME_ABI_VERSION << "u\n#error Runtime image ABI mismatch. Regenerate C with a matching compiler.\n#endif\n\n";
 
     // 位模式转浮点辅助（零误差保留 -0.0 / NaN / Inf / DBL_TRUE_MIN 并避开 MSVC 常量警告）
     out << "static inline float ykrt_c_bits_to_f32(uint32_t bits) {\n";
@@ -832,8 +835,13 @@ C11EmitOutput emitC11(const LirModule& mod) {
             markValueTdRec(markValueTdRec, g.type);
         }
     }
+    std::vector<TypeId> nativeResultRoots(nativeReqs.size(), INVALID_TYPE_ID);
     for (const auto& fn : mod.functions) {
-        if (fn.isCoroEntry)
+        if (fn.isNative && fn.isSuspend && !fn.isImported && mod.types.hasReferences(fn.returnType)) {
+            nativeResultRoots.at(fn.nativeIndex) = fn.returnType;
+            markValueTdRec(markValueTdRec, fn.returnType);
+        }
+        if (!fn.coroStates.empty())
             markValueTdRec(markValueTdRec, fn.returnType);
         for (const auto& loc : fn.locals) {
             if (!mod.types.hasReferences(loc.type)) {
@@ -1058,40 +1066,27 @@ C11EmitOutput emitC11(const LirModule& mod) {
             }
             out << " };\n";
         }
-        if (ti.hasBaseVTable) {
-            out << "static const YkVMethodEntry ykc_cls_bvt_" << tid << "[YK_BASE_VTABLE_COUNT] = {\n";
-            for (uint32_t bi = 0; bi < 3u; ++bi) {
-                uint32_t fid = ti.baseVTable[bi];
-                if (fid != INVALID_LIR_ID && fid < mod.functions.size()) {
-                    out << "    { ykc_vwrap_fn_" << fid << ", UINT32_MAX, 0u }";
-                } else {
+        auto emitMethods = [&](const auto& methods) {
+            for (size_t i = 0; i < std::size(methods); ++i) {
+                const uint32_t fid = methods[i];
+                if (fid != INVALID_LIR_ID && fid < mod.functions.size())
+                    out << "    { ykc_vwrap_fn_" << fid << ", UINT32_MAX, " << (mod.functions[fid].keepsReceiverLocal ? 1 : 0) << "u }";
+                else
                     out << "    { NULL, UINT32_MAX, 0u }";
-                }
-                if (bi + 1u < 3u) {
-                    out << ",";
-                }
-                out << "\n";
+                out << (i + 1 < std::size(methods) ? ",\n" : "\n");
             }
             out << "};\n";
+        };
+        if (ti.hasBaseVTable) {
+            out << "static const YkVMethodEntry ykc_cls_bvt_" << tid << "[YK_BASE_VTABLE_COUNT] = {\n";
+            emitMethods(ti.baseVTable);
         }
         if (!ti.itable.empty()) {
             for (size_t ii = 0; ii < ti.itable.size(); ++ii) {
                 const auto& iti = ti.itable[ii];
                 if (!iti.methodFuncIds.empty()) {
                     out << "static const YkVMethodEntry ykc_cls_itm_" << tid << "_" << ii << "[] = {\n";
-                    for (size_t mi = 0; mi < iti.methodFuncIds.size(); ++mi) {
-                        uint32_t fid = iti.methodFuncIds[mi];
-                        if (fid != INVALID_LIR_ID && fid < mod.functions.size()) {
-                            out << "    { ykc_vwrap_fn_" << fid << ", UINT32_MAX, 0u }";
-                        } else {
-                            out << "    { NULL, UINT32_MAX, 0u }";
-                        }
-                        if (mi + 1 < iti.methodFuncIds.size()) {
-                            out << ",";
-                        }
-                        out << "\n";
-                    }
-                    out << "};\n";
+                    emitMethods(iti.methodFuncIds);
                 }
             }
             out << "static const YkITableEntry ykc_cls_itable_" << tid << "[] = {\n";
@@ -1215,7 +1210,7 @@ C11EmitOutput emitC11(const LirModule& mod) {
         auto emitParamSig = [&](std::ostream& os) { emitParamList(os, mod.types, fn); };
 
         if (fn.isNative) {
-            out << "static inline " << cReturnTypeName(mod.types, fn.returnType) << " " << sym;
+            out << "static inline " << cAbiReturn(mod.types, fn) << " " << sym;
             emitParamSig(out);
             out << " {\n";
             bool isVoidRet = (mod.types.get(fn.returnType).kind == TypeKind::Unit || mod.types.get(fn.returnType).kind == TypeKind::Nothing || mod.types.get(fn.returnType).kind == TypeKind::Invalid);
@@ -1238,19 +1233,25 @@ C11EmitOutput emitC11(const LirModule& mod) {
                 }
                 out << " };\n";
             }
-            if (!isVoidRet) {
+            // 带引用的结果在核验前不能直接写入调用者的类型根
+            if (fn.isSuspend && !mod.types.hasReferences(fn.returnType)) {
+                out << "    yk_space_call_native(ykc_sp, yk_inst, " << fn.nativeIndex << "u, " << (!fn.paramTypes.empty() ? "&ykc_nargs" : "NULL") << ", ykc_out);\n";
+            } else if (!isVoidRet) {
                 out << "    " << cTypeName(mod.types, fn.returnType) << " ykc_nret = {0};\n";
-                out << "    yk_space_call_native(ykc_sp, yk_inst, " << funcNativeIndices[fi] << "u, " << (!fn.paramTypes.empty() ? "&ykc_nargs" : "NULL") << ", &ykc_nret);\n";
-                out << "    return ykc_nret;\n";
+                out << "    yk_space_call_native(ykc_sp, yk_inst, " << fn.nativeIndex << "u, " << (!fn.paramTypes.empty() ? "&ykc_nargs" : "NULL") << ", &ykc_nret);\n";
+                if (fn.isSuspend)
+                    out << "    if (ykc_out) memcpy(ykc_out, &ykc_nret, " << mod.types.sizeOf(fn.returnType) << "u);\n";
+                else
+                    out << "    return ykc_nret;\n";
             } else {
-                out << "    yk_space_call_native(ykc_sp, yk_inst, " << funcNativeIndices[fi] << "u, " << (!fn.paramTypes.empty() ? "&ykc_nargs" : "NULL") << ", NULL);\n";
+                out << "    yk_space_call_native(ykc_sp, yk_inst, " << fn.nativeIndex << "u, " << (!fn.paramTypes.empty() ? "&ykc_nargs" : "NULL") << ", NULL);\n";
             }
             out << "}\n\n";
             continue;
         }
 
         if (fn.isExternal) {
-            out << "static inline " << cReturnTypeName(mod.types, fn.returnType) << " " << sym;
+            out << "static inline " << cAbiReturn(mod.types, fn) << " " << sym;
             emitParamSig(out);
             out << " {\n";
             bool isVoidRet = (mod.types.get(fn.returnType).kind == TypeKind::Unit || mod.types.get(fn.returnType).kind == TypeKind::Nothing || mod.types.get(fn.returnType).kind == TypeKind::Invalid);
@@ -1399,7 +1400,7 @@ C11EmitOutput emitC11(const LirModule& mod) {
         bool isVoidRet = (mod.types.get(fn.returnType).kind == TypeKind::Unit || mod.types.get(fn.returnType).kind == TypeKind::Nothing || mod.types.get(fn.returnType).kind == TypeKind::Invalid);
 
         if (hasStates)
-            emitCoroEntry(out, mod.types, fn, sym);
+            emitCoroEntry(out, mod, fn, sym);
         const std::string entrySym = hasStates ? "ykc_resume_" + std::to_string(fi) : sym;
         const std::string entryReturn = cAbiReturn(mod.types, fn);
         auto emitEntrySig = [&]() {
@@ -1574,12 +1575,6 @@ C11EmitOutput emitC11(const LirModule& mod) {
                 emitLineDirective(out, inst.loc.line, lineFile);
                 uint32_t useLine = (inst.loc.line > 0 ? inst.loc.line : (fn.declLine > 0 ? fn.declLine : 1u));
                 switch (inst.op) {
-                case LirOp::CoroYield:
-                    out << "    ykc_frame.line = " << useLine << ";\n    ykc_coro.yield_now(ykc_sp);\n";
-                    break;
-                case LirOp::CoroWait:
-                    out << "    ykc_frame.line = " << useLine << ";\n    ykc_coro.wait_token(ykc_sp, " << localValExpr(inst.lhs) << ");\n";
-                    break;
                 case LirOp::ConstInt:
                     out << "    ykc_l" << inst.dst << " = " << emitCIntLiteral(mod.types, inst.type, inst.immU64) << ";\n";
                     break;
@@ -2447,15 +2442,16 @@ C11EmitOutput emitC11(const LirModule& mod) {
         std::string symbolKey;
         uint64_t sigHash = 0;
         std::string nativeSym;
+        bool isSuspend;
     };
     std::vector<ExportEntry> exports;
-    std::vector<std::pair<uint32_t, std::string>> coroEntries;
+    auto exportWrapper = [](const LirFunction& fn) { return "ykc_wrap_" + std::to_string(fn.id) + "_" + sanitizeIdent(fn.name); };
     for (size_t fi = 0; fi < mod.functions.size(); ++fi) {
         const auto& fn = mod.functions[fi];
         if (fn.isInit || fn.isImported || fn.isClosureEntry || !fn.isExported) {
             continue;
         }
-        std::string wrapSym = "ykc_wrap_" + std::to_string(fi) + "_" + sanitizeIdent(fn.name);
+        std::string wrapSym = exportWrapper(fn);
         bool isVoidRet = (mod.types.get(fn.returnType).kind == TypeKind::Unit || mod.types.get(fn.returnType).kind == TypeKind::Nothing || mod.types.get(fn.returnType).kind == TypeKind::Invalid);
         bool isIntRet = (mod.types.get(fn.returnType).kind == TypeKind::I32);
 
@@ -2501,16 +2497,14 @@ C11EmitOutput emitC11(const LirModule& mod) {
             rk = "YK_VAL_AGG";
         }
         std::string symKey = fn.exportSymbolKey.empty() ? fn.name : fn.exportSymbolKey;
-        if (fn.isCoroEntry)
-            coroEntries.emplace_back(fn.id, wrapSym);
-        exports.push_back(ExportEntry{fn.name, std::move(wrapSym), rk, fn.paramTypes.size(), std::move(symKey), fn.sigHash, funcSymbols[fi]});
+        exports.push_back(ExportEntry{fn.name, std::move(wrapSym), rk, fn.paramTypes.size(), std::move(symKey), fn.sigHash, funcSymbols[fi], fn.isSuspend});
     }
 
     if (!exports.empty()) {
         out << "static const YkExportFuncDesc ykc_exports[] = {\n";
         for (size_t ei = 0; ei < exports.size(); ++ei) {
-            out << "    { \"" << escapeCString(exports[ei].ykName) << "\", " << exports[ei].wrapSym << ", " << exports[ei].retKind << ", " << exports[ei].paramCount << "u, \"" << escapeCString(exports[ei].symbolKey) << "\", 0x" << std::hex
-                << exports[ei].sigHash << std::dec << "ULL, (void*)(uintptr_t)" << exports[ei].nativeSym << " }";
+            out << "    { \"" << escapeCString(exports[ei].ykName) << "\", " << exports[ei].wrapSym << ", " << exports[ei].retKind << ", " << (exports[ei].isSuspend ? "1u" : "0u") << ", " << exports[ei].paramCount << "u, \""
+                << escapeCString(exports[ei].symbolKey) << "\", 0x" << std::hex << exports[ei].sigHash << std::dec << "ULL, (void*)(uintptr_t)" << exports[ei].nativeSym << " }";
             if (ei + 1 < exports.size()) {
                 out << ",";
             }
@@ -2534,13 +2528,13 @@ C11EmitOutput emitC11(const LirModule& mod) {
         }
         out << "static const YkNativeReqDesc ykc_native_reqs[] = {\n";
         for (size_t ni = 0; ni < nativeReqs.size(); ++ni) {
-            out << "    { \"" << escapeCString(nativeReqs[ni].name) << "\", " << (nativeReqs[ni].isVal ? "1u" : "0u") << ", " << nativeReqs[ni].paramTypeSigs.size() << "u, ";
+            out << "    { \"" << escapeCString(nativeReqs[ni].name) << "\", " << (nativeReqs[ni].isVal ? "1u" : "0u") << ", " << (nativeReqs[ni].isSuspend ? "1u" : "0u") << ", " << nativeReqs[ni].paramTypeSigs.size() << "u, ";
             if (!nativeReqs[ni].paramTypeSigs.empty()) {
                 out << "ykc_native_req_params_" << ni;
             } else {
                 out << "NULL";
             }
-            out << ", \"" << escapeCString(nativeReqs[ni].retTypeSig) << "\" }";
+            out << ", \"" << escapeCString(nativeReqs[ni].retTypeSig) << "\", " << (nativeResultRoots[ni] == INVALID_TYPE_ID ? "NULL" : valueTdRef(mod.types, nativeResultRoots[ni])) << " }";
             if (ni + 1 < nativeReqs.size()) {
                 out << ",";
             }
@@ -2957,7 +2951,8 @@ C11EmitOutput emitC11(const LirModule& mod) {
         for (size_t hi = 0; hi < mod.hostExportFuncs.size(); ++hi) {
             const auto& hf = mod.hostExportFuncs[hi];
             out << "    { \"" << escapeCString(hf.qualifiedName) << "\", \"" << escapeCString(hf.shortName) << "\", " << (hf.isRootNs ? "1u" : "0u") << ", " << static_cast<unsigned>(hf.visibility) << "u, "
-                << (hf.hasHiddenContext ? "1u" : "0u") << ", " << hf.paramTypeSigs.size() << "u, " << (!hf.paramTypeSigs.empty() ? ("ykc_hfp_" + std::to_string(hi)) : "NULL") << ", \"" << escapeCString(hf.retTypeSig) << "\", ";
+                << (hf.hasHiddenContext ? "1u" : "0u") << ", " << (hf.isSuspend ? "1u" : "0u") << ", " << hf.paramTypeSigs.size() << "u, " << (!hf.paramTypeSigs.empty() ? ("ykc_hfp_" + std::to_string(hi)) : "NULL") << ", \""
+                << escapeCString(hf.retTypeSig) << "\", ";
             if (hf.exportSymbolKey.empty()) {
                 out << "NULL";
             } else {
@@ -3034,18 +3029,37 @@ C11EmitOutput emitC11(const LirModule& mod) {
         out << "};\n\n";
     }
 
-    if (!coroEntries.empty()) {
-        out << "static const YkCoroEntry ykc_entries[] = {\n";
-        for (const auto& [id, wrap] : coroEntries) {
-            const auto& fn = mod.functions[id];
-            out << "    { \"" << escapeCString(fn.name) << "\", " << id << "u, " << fn.coroArgsSize << "u, " << coroValue(mod.types, fn.returnType) << ", " << wrap << " },\n";
+    // 通过既有入口地址查找。导出与虚分派包装可共用同一函数的读取表
+    size_t readEntries = 0;
+    if (!mod.coroReads.empty()) {
+        for (const auto& [id, reads] : mod.coroReads)
+            emitCoroReads(out, mod, "fn_" + std::to_string(id), reads);
+        out << "static const YkCoroEntryReads ykc_read_entries[] = {\n";
+        for (const auto& [id, reads] : mod.coroReads) {
+            auto entry = [&](const std::string& symbol) {
+                out << "    { (uintptr_t)" << symbol << ", " << reads.size() << "u, ykc_reads_fn_" << id << " },\n";
+                ++readEntries;
+            };
+            const auto& fn = mod.functions.at(id);
+            if (fn.isClosureEntry)
+                entry("ykc_clo_" + std::to_string(id));
+            else if (fn.isExported && !fn.isInit && !fn.isImported)
+                entry(exportWrapper(fn));
+            if (vwrapFuncSeen.contains(id))
+                entry("ykc_vwrap_fn_" + std::to_string(id));
+        }
+        for (size_t i = 0; i < mod.singletons.size(); ++i) {
+            auto id = mod.singletons[i].initFuncId;
+            if (auto it = mod.coroReads.find(id); it != mod.coroReads.end()) {
+                out << "    { (uintptr_t)ykc_sinit_" << i << ", " << it->second.size() << "u, ykc_reads_fn_" << id << " },\n";
+                ++readEntries;
+            }
         }
         out << "};\n\n";
     }
-
-    out << (mod.usesSuspend ? "const YkCoroModuleDesc " : "const YkModuleDesc ") << result.moduleSymbol << (mod.usesSuspend ? " = { {\n" : " = {\n");
+    out << "const YkModuleDesc " << result.moduleSymbol << " = {\n";
     out << "    YK_MODULE_MAGIC,\n";
-    out << "    " << abi << ",\n";
+    out << "    YK_RUNTIME_ABI_VERSION,\n";
     out << "    \"" << escapeCString(mod.moduleName) << "\",\n";
     out << "    " << (!mod.globals.empty() ? ("sizeof(" + globalStructTag + ")") : "0u") << ",\n";
     out << "    " << (!mod.globals.empty() ? ("_Alignof(" + globalStructTag + ")") : "0u") << ",\n";
@@ -3089,18 +3103,19 @@ C11EmitOutput emitC11(const LirModule& mod) {
     out << "    " << tdTableSyms.size() << "u,\n";
     out << "    ykc_type_descs,\n";
     out << "    " << typeRepCount << "u,\n";
-    out << "    " << (typeRepCount > 0u ? "ykc_type_reps" : "NULL") << "\n";
-    if (mod.usesSuspend)
-        out << "}, " << coroEntries.size() << "u, " << (coroEntries.empty() ? "NULL" : "ykc_entries") << "\n";
+    out << "    " << (typeRepCount > 0u ? "ykc_type_reps" : "NULL") << ",\n";
+    out << "    " << readEntries << "u, " << (readEntries ? "ykc_read_entries" : "NULL") << "\n";
     out << "};\n\n";
-    out << "const YkModuleDesc* const ykc_image_module_desc = &" << result.moduleSymbol << (mod.usesSuspend ? ".base" : "") << ";\n";
+    out << "const YkModuleDesc* const YK_AOT_IMAGE_DESC(YK_RUNTIME_ABI_VERSION) = &" << result.moduleSymbol << ";\n";
     // 映像元数据节 .ykmeta：装载、校验与打包时无需执行映像即可核对运行时 ABI 与模块名（布局见 ykrt/core/image_meta.h）
     if (!mod.moduleName.empty() && mod.moduleName.size() <= 235u) {
         out << "\n#if defined(YK_AOT_IMAGE)\n";
         // 以 clang 节编译指示放入 .ykmeta，避免生成保留的下划线前缀标识符；链接时由 /INCLUDE:ykc_image_meta 保留
         out << "#pragma clang section rodata=\".ykmeta\"\n";
         out << "const unsigned char ykc_image_meta[256] = {\n    'Y', 'K', 'N', 'M', 'E', 'T', 'A', '1', 1u, 0u, 0u, 0u,\n";
-        out << "    (unsigned char)(" << abi << " & 0xFFu), (unsigned char)((" << abi << " >> 8) & 0xFFu), (unsigned char)((" << abi << " >> 16) & 0xFFu), (unsigned char)((" << abi << " >> 24) & 0xFFu),\n";
+        for (unsigned shift = 0; shift < 32u; shift += 8u)
+            out << " " << ((YK_RUNTIME_ABI_VERSION >> shift) & 0xFFu) << "u,";
+        out << "\n";
         const size_t n = mod.moduleName.size();
         out << "    " << (n & 0xFFu) << "u, " << ((n >> 8u) & 0xFFu) << "u, 0u, 0u,\n   ";
         for (unsigned char c : mod.moduleName) {

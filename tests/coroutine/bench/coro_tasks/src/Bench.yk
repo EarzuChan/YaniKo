@@ -16,7 +16,7 @@ public suspend fun yielding(depth: Int, rounds: Int): Int {
     if (depth > 0) return 1 + yielding(depth - 1, rounds)
     var count = 0
     while (count < rounds) {
-        __yk_proto_yield()
+        pauseNow()
         count++
     }
     return count
@@ -29,7 +29,7 @@ public fun cleanups(): Int = released
 public suspend fun waiting(token: ULong, depth: Int): Int {
     if (depth > 0) return 1 + waiting(token, depth - 1)
     defer { released += 1 }
-    return __yk_proto_wait_token(token).toInt()
+    return waitValue(token).toInt()
 }
 
 fun main(): Int = cleanups()

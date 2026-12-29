@@ -30,7 +30,7 @@ fun main() {
 
 [M6 宿主嵌入与兼容热替换](docs/proj/m6.md)、[M7.0-B 无栈协程原型](docs/proj/m7.md)和 [M6ex2 运行期具体类型与泛型共享重构](docs/proj/m6ex2.md)均已签收。
 
-接下来分两期完成[协程正式接入](docs/proj/m7.md#正式接入计划)。M7.1 开放挂起语法与宿主接口，M7.2 交付结构化并发与协程标准库。目前 `suspend` 仅供实验，调度接口与协程库尚未正式开放。正式无源码分发由 [M6ex](docs/proj/m6ex.md) 单独验收。
+[M7.1](docs/proj/m7.md#正式接入计划) 开放 [`suspend` 声明与函数类型](docs/LANG.md#74-协程与挂起)。宿主可用 [C11](tests/coroutine/workflow.c) 或 [C++20](tests/coroutine/workflow.cpp) 启动任务、接收异步结果，在原线程恢复或取消。结构化并发与协程标准库留给 M7.2。正式无源码分发由 [M6ex](docs/proj/m6ex.md) 单独验收。
 
 ## 构建与测试
 
@@ -55,7 +55,7 @@ $bin = "build/windows/x64/release/bin"
 & "$bin/yani.exe" test tests/plugins/suite
 ```
 
-第一个示例预期退出码为 54。第二个示例刻意让中间一项失败，VM 和 AOT 均应报告 2/3，进程返回 1。自己的项目中，在[清单](tests/plugins/suite/yaniko.module.yaml)里显式依赖 [test](test/)，再用 `import test.*` 和 `@Test` 标记无参数、非泛型、返回 Unit 的顶层函数。测试共享各自模式的模块状态。发现插件按模块、命名空间及声明名识别框架注解。当前 ABI 版本为：运行时 ABI 30、字节码格式 13.0、编译器 ABI 1、开发热更新 ABI 1、插件 ABI 7、`.yklib` 容器格式 v1；旧插件、旧 `.ykb`（`12.x` 及更早）、旧 `.ykn` 映像（ABI 29 及更早）与包内混装旧产物的 `.yklib` 须用当前工具链重新构建或重新打包。
+第一个示例预期退出码为 54。第二个示例刻意让中间一项失败，VM 和 AOT 均应报告 2/3，进程返回 1。自己的项目中，在[清单](tests/plugins/suite/yaniko.module.yaml)里显式依赖 [test](test/)，再用 `import test.*` 和 `@Test` 标记无参数、非泛型、返回 Unit 的顶层函数。测试共享各自模式的模块状态。发现插件按模块、命名空间及声明名识别框架注解。当前运行时 ABI 为 31，字节码格式为 14.0。编译器 ABI 1、开发热更新 ABI 1、插件 ABI 7 和 `.yklib` 容器格式 v1 保持不变。旧 `.ykb`、旧 `.ykn`、协程实验产物与包含旧契约的 `.yklib` 均须从源码重新构建或打包。
 
 ## 文档导航
 

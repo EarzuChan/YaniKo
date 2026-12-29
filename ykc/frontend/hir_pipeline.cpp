@@ -8,6 +8,79 @@
 #include <set>
 
 namespace yk {
+bool isResultEnumType(const TypeTable& types, TypeId tid, TypeId& outOkType, TypeId& outErrType) {
+    if (!types.isValid(tid) || types.isNullable(tid)) {
+        return false;
+    }
+    const TypeInfo& ti = types.get(tid);
+    if (ti.kind != TypeKind::Enum || ti.genericBaseName != "Result" || ti.genericDisplayArgs.size() != 2) {
+        return false;
+    }
+    if (ti.enumVariants.size() < 2 || ti.enumVariants[0].name != "Ok" || ti.enumVariants[1].name != "Err") {
+        return false;
+    }
+    outOkType = ti.genericDisplayArgs[0];
+    outErrType = ti.genericDisplayArgs[1];
+    return types.isValid(outOkType) && types.isValid(outErrType);
+}
+
+uint32_t HirModule::protocolTarget(TypeId type, HirObjectProtocol protocol) const {
+    return types.isValid(type) ? protocolEntry(types.canonicalOf(type), protocol) : INVALID_LIR_ID;
+}
+
+// 仅识别降级时会隐式调用的具体方法。可空与内嵌数组沿用同一叶类型，实际执行到该调用时才求隐藏参数
+uint32_t HirModule::protocolTarget(const HirExpr& site, const TypeTable& table) const {
+    using E = HirExpr::Kind;
+    using P = HirObjectProtocol;
+    P protocol = P::Equals;
+    TypeId type = INVALID_TYPE_ID;
+    switch (site.kind) {
+    case E::Equals:
+        if (site.lhs && site.rhs && site.rhs->type != table.nullableNothingType())
+            type = site.lhs->type;
+        break;
+    case E::When:
+        if (site.hasWhenSubject && site.whenSubject) {
+            for (const auto& entry : site.whenEntries) {
+                for (const auto& cond : entry.conditions) {
+                    using C = HirWhenCondition::Kind;
+                    if (cond.kind == C::Expr || ((cond.kind == C::InRange || cond.kind == C::NotInRange) && cond.expr && table.isValid(cond.expr->type) && table.get(cond.expr->type).kind == TypeKind::InlineArray))
+                        type = site.whenSubject->type;
+                }
+            }
+        }
+        break;
+    case E::Binary:
+        if ((site.binaryOp == HirBinaryOp::RangeIn || site.binaryOp == HirBinaryOp::RangeNotIn) && site.lhs && site.rhs && table.isValid(site.rhs->type) && table.get(site.rhs->type).kind == TypeKind::InlineArray)
+            type = site.lhs->type;
+        break;
+    case E::HashCode:
+    case E::ToString:
+        if (site.operand)
+            type = site.operand->type;
+        protocol = site.kind == E::HashCode ? P::HashCode : P::ToString;
+        break;
+    case E::NullAssert: {
+        auto* value = site.operand ? site.operand.get() : site.object.get();
+        TypeId ok;
+        if (!value || !isResultEnumType(table, value->type, ok, type))
+            return INVALID_LIR_ID;
+        protocol = P::ToString;
+        break;
+    }
+    default:
+        return INVALID_LIR_ID;
+    }
+    while (table.isValid(type)) {
+        const auto& info = table.get(type);
+        if (info.kind == TypeKind::Nullable || info.kind == TypeKind::InlineArray)
+            type = info.elemType;
+        else
+            return protocolEntry(table.canonicalOf(type), protocol);
+    }
+    return INVALID_LIR_ID;
+}
+
 void TypeChecker::prepareTemplates(HirModule& mod) {
     std::unordered_map<const AstFuncDecl*, uint32_t> ids;
     auto makeFuncTemplateKey = [&](const AstFuncDecl& decl, const std::string& ownerMod, const std::string& ownerNs, TypeId ownerStructType) -> std::string {
@@ -15,10 +88,7 @@ void TypeChecker::prepareTemplates(HirModule& mod) {
             return {};
         }
         std::string ns = ownerNs.empty() ? (ownerMod.empty() ? m_moduleName : ownerMod) : ownerNs;
-        std::string prefix;
-        if (m_types.isValid(ownerStructType)) {
-            prefix = m_types.get(m_types.canonicalOf(ownerStructType)).mangleName + ".";
-        }
+        const auto prefix = genericFunctionOwner(ownerStructType);
         return genericFunctionKey("gfunc:" + ns + "::" + prefix + decl.name, decl);
     };
     auto add = [&](const AstFuncDecl& decl, const std::string& file, bool dep, bool published, const std::string& ownerMod, const std::string& ownerNs, TypeId ownerStructType) {
@@ -56,6 +126,9 @@ void TypeChecker::prepareTemplates(HirModule& mod) {
     // 源码 AST 仅在检查期间借用，返回的模块持有自己的模板元数据
     for (auto& fn : mod.functions) {
         const auto& sig = m_funcSigs[fn.id];
+        // 在插入插件上下文前把打包约定附到参数，桥接和默认实现也保留这项迁移契约
+        if (sig.varargParamIndex >= 0)
+            fn.params.at(static_cast<size_t>(sig.varargParamIndex)).kind = HirParam::Kind::Vararg;
         if (!sig.astDecl)
             continue;
         bool genericOwner = m_types.isValid(sig.ownerStructType) && !m_types.get(sig.ownerStructType).genericBaseName.empty();
@@ -183,11 +256,11 @@ HirModule TypeChecker::checkFiles(const std::vector<ModuleFileInput>& files, con
 }
 
 void TypeChecker::checkLogicalInput(const std::vector<ModuleFileInput>& files, HirModule& mod) {
-    // 产物也保留依赖的声明和迁移契约，不能只看当前模块或等到出现调用才选择格式
+    // 依赖也可以带入挂起声明和函数类型，在检查展开来源与内联清理边界前合并各输入的标记
     mod.usesSuspend = std::ranges::any_of(files, [](const auto& f) { return f.ast && f.ast->usesSuspend; });
     checkDeclarations(files, mod);
     if (!m_diag.hasErrors() && !m_planned) {
-        // 不涉及共享时，只有插件视图和实际复用的泛型体需要符号检查。
+        // 不涉及共享时，按插件、模板契约和挂起能力检查需求进入符号检查
         auto exported = [](auto& map) {
             for (auto& [name, list] : map)
                 for (auto& t : list)
@@ -195,12 +268,20 @@ void TypeChecker::checkLogicalInput(const std::vector<ModuleFileInput>& files, H
                         return true;
             return false;
         };
-        auto defaults = std::ranges::any_of(m_funcSigs, [](auto& s) { return !s.isDep && (s.visibility == AstVisibility::Public || s.isPublishedApi) && std::ranges::any_of(s.paramDefaults, [](auto e) { return e != nullptr; }); });
+        const bool exportedDefaults =
+            std::ranges::any_of(m_funcSigs, [](const auto& s) { return !s.isDep && (s.visibility == AstVisibility::Public || s.isPublishedApi) && std::ranges::any_of(s.paramDefaults, [](auto e) { return e != nullptr; }); });
+        const bool defaults = exportedDefaults || (mod.usesSuspend && (hasLocalDefault() || std::ranges::any_of(files, [](const auto& f) {
+                                                                           return !f.isDep && f.ast && (std::ranges::any_of(f.ast->functions, needsFunctionInspection) || std::ranges::any_of(f.ast->structs, needsMemberInspection));
+                                                                       })));
         bool methods = std::ranges::any_of(m_structs, [&](auto& entry) { return !entry.second.isDep && exported(entry.second.genericMethods); });
         if (defaults || methods || !m_defaultUses.empty() || m_observing || m_logical || exported(m_genericTypes) || !m_importTypes.empty() || exported(m_genericFuncs) || exported(m_genericExtFuncs) || !m_importGenericFunctions.empty()) {
             m_planned = true;
-            planSharing(files, false);
+            planSharing(files, mod.usesSuspend, false);
         }
+    }
+    for (auto& error : m_declarationErrors) {
+        if (std::ranges::none_of(m_diag.items(), [&](const Diagnostic& d) { return d.kind == error.kind && d.file == error.file && d.line == error.line && d.column == error.column; }))
+            m_diag.error(error.file, {error.line, error.column}, std::move(error.message), error.kind);
     }
     if (!m_diag.hasErrors())
         synthesizeModuleAccessors(mod);
@@ -217,32 +298,50 @@ void TypeChecker::prepareCallee(uint32_t id) {
         checkFunction(id, *m_hirMod);
 }
 
-// 插件构造的调用和隐藏参数的提供调用在检查之后物化。按逻辑变换逐个补齐被调声明，与源码调用的准备结果相同
-// 提供函数按被调方登记，传播时可能不实际调用，只多检查一个无参函数体；契约仍按物化后的代码登记
-void TypeChecker::prepareLogicalDependencies(HirModule& mod) {
+// 隐式协议与插件生成的调用不总有源码 Call。只检查实际选中的导入内联体和提供函数，依赖按物化后的代码登记
+void TypeChecker::prepareDeferredCallees(HirModule& mod) {
+    if (!m_logical && std::ranges::none_of(m_funcSigs, [](const auto& sig) { return sig.isDep && sig.isInline && (sig.isStructMethod || sig.isClassMethod || sig.isOperator); }))
+        return;
     std::unordered_map<const AstFuncDecl*, const LogicalFunction*> logical;
-    for (auto& f : m_logical->functions)
-        logical.emplace(f.declaration, &f);
     std::unordered_map<const AstFuncDecl*, uint32_t> entries;
-    for (uint32_t id = 0; id < m_funcSigs.size(); ++id)
-        if (m_funcSigs[id].astDecl)
-            entries.try_emplace(m_funcSigs[id].astDecl, id);
+    std::map<std::pair<uint64_t, uint32_t>, uint32_t> slots;
+    if (m_logical) {
+        for (auto& f : m_logical->functions)
+            logical.emplace(f.declaration, &f);
+        for (uint32_t id = 0; id < m_funcSigs.size(); ++id)
+            if (m_funcSigs[id].astDecl)
+                entries.try_emplace(m_funcSigs[id].astDecl, id);
+        for (auto& [id, iface] : m_interfaces)
+            for (auto& slot : iface.slots) {
+                if (slot.kind != InterfaceSlotSpec::Kind::Method)
+                    continue;
+                const auto* method = slotMethod(slot);
+                if (auto it = logical.find(method ? method->astDecl : nullptr); it != logical.end() && it->second->provider != INVALID_LIR_ID)
+                    slots.emplace(std::pair{m_types.get(id).typeHash, slot.slotIdx}, it->second->provider);
+            }
+    }
     auto entry = [&](uint32_t index) {
+        if (!m_logical)
+            return INVALID_LIR_ID;
         auto it = entries.find(m_logical->functions.at(index).declaration);
         return it == entries.end() ? INVALID_LIR_ID : it->second;
     };
-    std::map<std::pair<uint64_t, uint32_t>, uint32_t> slots;
-    for (auto& [id, iface] : m_interfaces)
-        for (auto& method : iface.abstractMethods)
-            if (auto it = logical.find(method.astDecl); it != logical.end() && it->second->provider != INVALID_LIR_ID)
-                slots.emplace(std::pair{m_types.get(id).typeHash, method.slotIdx}, it->second->provider);
     std::vector<uint32_t> callees;
+    auto schedule = [&](uint32_t id) {
+        if (id < m_funcChecked.size() && !m_funcChecked[id] && m_funcSigs[id].astDecl)
+            callees.push_back(id);
+    };
     auto use = [&](uint32_t id) {
-        callees.push_back(id);
         if (id >= m_funcSigs.size())
             return;
-        if (auto it = logical.find(m_funcSigs[id].astDecl); it != logical.end() && it->second->provider != INVALID_LIR_ID)
-            callees.push_back(entry(it->second->provider));
+        schedule(id);
+        if (!m_logical)
+            return;
+        auto* decl = m_funcSigs[id].astDecl;
+        if (auto bridge = m_dispatchBridges.find(id); bridge != m_dispatchBridges.end())
+            decl = bridge->second;
+        if (auto it = logical.find(decl); it != logical.end() && it->second->provider != INVALID_LIR_ID)
+            schedule(entry(it->second->provider));
     };
     auto built = [&](auto& self, const BuiltExpr& e) -> void {
         if (e.op == YK_BUILD_CALL)
@@ -250,14 +349,27 @@ void TypeChecker::prepareLogicalDependencies(HirModule& mod) {
         for (auto& operand : e.operands)
             self(self, operand);
     };
+    auto dispatch = [&](uint64_t hash, uint32_t slot) {
+        if (auto it = slots.find({hash, slot}); it != slots.end())
+            use(entry(it->second));
+    };
     auto collect = [&](const auto& root) {
         walkHir(root, [&]<class N>(const N& n) {
             if constexpr (std::is_same_v<N, HirExpr>) {
-                if (n.kind == HirExpr::Kind::Call || n.kind == HirExpr::Kind::MethodCall)
+                using K = HirExpr::Kind;
+                if (n.kind == K::VirtualCall || (n.kind == K::PropGetCall && n.isVirtualProp))
+                    dispatch(n.vcallIfaceHash, n.vcallSlotIdx);
+                else if (n.kind == K::Call || n.kind == K::MethodCall || n.kind == K::PropGetCall)
                     use(n.symbolId);
-                else if (n.kind == HirExpr::Kind::VirtualCall)
-                    if (auto it = slots.find({n.vcallIfaceHash, n.vcallSlotIdx}); it != slots.end())
-                        use(entry(it->second));
+                else
+                    use(mod.protocolTarget(n, m_types));
+            } else if constexpr (std::is_base_of_v<HirImplicitCaller, N>) {
+                visitImplicitCalls(n, mod, m_types, [&](const HirImplicitSite& call) {
+                    if (call.ifaceHash)
+                        dispatch(call.ifaceHash, call.slot);
+                    else
+                        use(call.funcId);
+                });
             }
             return true;
         });
@@ -266,15 +378,13 @@ void TypeChecker::prepareLogicalDependencies(HirModule& mod) {
         if (g.initExpr)
             collect(*g.initExpr);
     std::vector<char> visited;
-    for (bool progress = true; progress;) {
-        progress = false;
+    for (;;) {
+        visited.resize(mod.functions.size());
         for (uint32_t id = 0; id < mod.functions.size(); ++id) {
             bool checked = id < m_funcChecked.size() && m_funcChecked[id];
-            if ((id < visited.size() && visited[id]) || (!checked && !mod.functions[id].body))
+            if (visited[id] || (!checked && !mod.functions[id].body))
                 continue;
-            visited.resize(mod.functions.size());
             visited[id] = 1;
-            progress = true;
             if (auto it = id < m_funcSigs.size() ? logical.find(m_funcSigs[id].astDecl) : logical.end(); it != logical.end())
                 for (auto& layer : it->second->layers) {
                     built(built, layer.value);
@@ -283,10 +393,13 @@ void TypeChecker::prepareLogicalDependencies(HirModule& mod) {
                 }
             if (mod.functions[id].body)
                 collect(*mod.functions[id].body);
-            for (auto callee : std::exchange(callees, {}))
-                prepareCallee(callee);
-            drainPendingGenericInstantiations(mod);
         }
+        if (callees.empty())
+            break;
+        for (auto callee : callees)
+            prepareCallee(callee);
+        callees.clear();
+        drainPendingGenericInstantiations(mod);
     }
 }
 
@@ -334,7 +447,7 @@ void TypeChecker::recordExpansionContracts(HirModule& mod) {
                     return {};
                 }
             }
-            return genericFunctionKey("gfunc:" + ns + "::" + m_types.get(canonOwner).mangleName + "." + sig.astDecl->name, *sig.astDecl);
+            return genericFunctionKey("gfunc:" + ns + "::" + genericFunctionOwner(canonOwner) + sig.astDecl->name, *sig.astDecl);
         }
         return genericFunctionKey("gfunc:" + ns + "::" + sig.astDecl->name, *sig.astDecl);
     };
@@ -425,25 +538,101 @@ void TypeChecker::recordExpansionContracts(HirModule& mod) {
         else
             m_importDefaults[module + "|" + key] = value;
     };
-    auto dispatched = [&](const HirExpr& n) {
-        auto id = interfaces.find(n.vcallIfaceHash);
-        if (id == interfaces.end())
+    auto recordInterfaceDefault = [&](const HirExpr& site, const InterfaceMethodSig& method, size_t slot) {
+        const auto& iface = m_interfaces.at(method.declaringInterface);
+        if (iface.ownerModule.empty() || iface.ownerModule == m_moduleName)
             return;
-        auto& iface = m_interfaces.at(id->second);
-        auto method = std::ranges::find_if(iface.abstractMethods, [&](auto& m) { return m.slotIdx == n.vcallSlotIdx && m.declaringInterface == id->second; });
-        if (iface.ownerModule.empty() || iface.ownerModule == m_moduleName || method == iface.abstractMethods.end())
+        // 接口方法的默认值表不含接收器，声明槽号从 1 开始
+        if (slot == 0 || slot > method.paramDefaults.size() || !method.paramDefaults[slot - 1]) {
+            m_diag.error(iface.sourceFile, site.loc, "internal error: invalid default argument slot for '" + method.name + "'");
             return;
-        for (auto& arg : n.callArgs) {
-            if (!arg.defaultSlot)
-                continue;
-            // 接口方法的默认值表不含接收器，声明槽号从 1 开始
-            auto slot = *arg.defaultSlot;
-            if (slot == 0 || slot > method->paramDefaults.size() || !method->paramDefaults[slot - 1]) {
-                m_diag.error(iface.sourceFile, n.loc, "internal error: invalid default argument slot for '" + method->name + "'");
-                continue;
-            }
-            registerDefault(iface.ownerModule, interfaceDefaultKey(id->second, *method, slot), method->paramDefaults[slot - 1], iface.sourceFile, n.loc, method->name);
         }
+        registerDefault(iface.ownerModule, interfaceDefaultKey(method.declaringInterface, method, slot), method.paramDefaults[slot - 1], iface.sourceFile, site.loc, method.name);
+    };
+    auto dispatched = [&](const HirExpr& n) {
+        if (std::ranges::none_of(n.callArgs, [](const auto& arg) { return arg.defaultSlot.has_value(); }))
+            return;
+        const InterfaceMethodSig* method = nullptr;
+        if (auto id = interfaces.find(n.vcallIfaceHash); id != interfaces.end()) {
+            const auto& slots = m_interfaces.at(id->second).slots;
+            if (n.vcallSlotIdx < slots.size())
+                method = slotMethod(slots[n.vcallSlotIdx]);
+        }
+        if (!method) {
+            m_diag.error(m_sourceFile, n.loc, "internal error: missing declaration for a dispatched default argument");
+            return;
+        }
+        for (const auto& arg : n.callArgs)
+            if (arg.defaultSlot)
+                recordInterfaceDefault(n, *method, *arg.defaultSlot);
+    };
+    // 隐式调用和显式调用共用同一目标及展开依赖。只有显式实参表可携带默认值与调用点泛型实参
+    auto recordTarget = [&](uint32_t id, const HirExpr* site = nullptr) {
+        if (id >= mod.functions.size() || id >= m_funcSigs.size())
+            return;
+        auto& callee = mod.functions[id];
+        auto& sig = m_funcSigs[id];
+        const bool imported = !sig.ownerModule.empty() && sig.ownerModule != m_moduleName;
+        // 本地委托桥也可能直接嵌入外部接口的默认实参
+        if (site && (imported || (sig.isClassMethod && !sig.astDecl))) {
+            for (const auto& arg : site->callArgs) {
+                if (!arg.defaultSlot)
+                    continue;
+                auto slot = *arg.defaultSlot;
+                if (const auto* method = interfaceDefaultMethod(sig)) {
+                    recordInterfaceDefault(*site, *method, slot);
+                } else if (slot >= sig.paramDefaults.size() || !sig.paramDefaults[slot]) {
+                    m_diag.error(callee.sourceFile, site->loc, "internal error: invalid default argument slot for '" + callee.name + "'");
+                } else if (imported) {
+                    registerDefault(sig.ownerModule, defaultContractKey(sig, slot), sig.paramDefaults[slot], callee.sourceFile, site->loc, callee.name);
+                }
+            }
+        }
+        if (imported) {
+            if (sig.isInline) {
+                if (sig.astDecl && sig.astDecl->typeParams.empty() && (!m_types.isValid(sig.ownerStructType) || m_types.get(sig.ownerStructType).genericBaseName.empty())) {
+                    deferBody(sig.ownerModule, "inline:" + computeFuncExportSymbolKey(sig), *sig.astDecl);
+                } else if (sig.astDecl && !sig.astDecl->typeParams.empty()) {
+                    std::string gkey = computeGenericFuncContractKey(sig);
+                    if (!gkey.empty()) {
+                        deferBody(sig.ownerModule, gkey, *sig.astDecl);
+                    } else if (m_types.isValid(sig.ownerStructType)) {
+                        TypeId canonOwner = m_types.canonicalOf(sig.ownerStructType);
+                        if (auto sit = m_structs.find(canonOwner); sit != m_structs.end() && sit->second.astDecl != nullptr) {
+                            auto tkey = genericTypeContractKey(*sit->second.astDecl);
+                            if (!tkey.empty()) {
+                                mod.embeddedBodyDeps.push_back(HirEmbeddedBodyDep{HirEmbeddedBodyDep::Kind::InlineFunc, sig.ownerModule, std::move(tkey), bodyFingerprint(*sit->second.astDecl)});
+                            }
+                        }
+                    }
+                } else if (m_types.isValid(sig.ownerStructType) && !m_types.get(sig.ownerStructType).genericBaseName.empty()) {
+                    TypeId canonOwner = m_types.canonicalOf(sig.ownerStructType);
+                    if (auto sit = m_structs.find(canonOwner); sit != m_structs.end() && sit->second.astDecl != nullptr) {
+                        auto tkey = genericTypeContractKey(*sit->second.astDecl);
+                        if (!tkey.empty()) {
+                            mod.embeddedBodyDeps.push_back(HirEmbeddedBodyDep{HirEmbeddedBodyDep::Kind::InlineFunc, sig.ownerModule, std::move(tkey), bodyFingerprint(*sit->second.astDecl)});
+                        }
+                    }
+                }
+            } else if (sig.astDecl && !sig.astDecl->typeParams.empty()) {
+                std::string gkey = computeGenericFuncContractKey(sig);
+                if (!gkey.empty()) {
+                    std::vector<TypeId> rawArgs = (site && site->genericCall && !site->genericCall->arguments.empty()) ? site->genericCall->arguments : callee.canonicalArguments;
+                    // 泛型类上同一个方法可有多个逻辑接收者，共享判定必须逐一复核。扩展函数仍只记录函数类型实参
+                    if (m_types.isValid(sig.ownerStructType) && !m_types.get(sig.ownerStructType).genericBaseName.empty()) {
+                        TypeId owner = site && site->genericCall && !site->genericCall->parameters.empty() ? site->genericCall->parameters.front() : sig.ownerStructType;
+                        rawArgs.insert(rawArgs.begin(), owner);
+                    }
+                    auto largs = formatLogicalArgs(rawArgs);
+                    if (callee.isImported) {
+                        m_pendingSharedGenericCalls.push_back(PendingSharedGenericCall{id, INVALID_TYPE_ID, sig.ownerModule, std::move(gkey), std::move(largs), sig.astDecl, nullptr});
+                    } else if (callee.body != nullptr) {
+                        mod.specializedGenericDeps.push_back(HirSpecializedGenericDep{sig.ownerModule, std::move(gkey), std::move(largs), bodyFingerprint(*sig.astDecl), false});
+                    }
+                }
+            }
+        }
+        enqueueFn(id);
     };
     auto visitExprTree = [&](const HirExpr& root) {
         walkHir(root, [&]<class N>(const N& n) {
@@ -461,63 +650,13 @@ void TypeChecker::recordExpansionContracts(HirModule& mod) {
                         markType(ga);
                     }
                 }
-                if (n.kind == HirExpr::Kind::VirtualCall)
+                using K = HirExpr::Kind;
+                if (n.kind == K::VirtualCall)
                     dispatched(n);
-                bool call = n.kind == HirExpr::Kind::Call || n.kind == HirExpr::Kind::MethodCall || n.kind == HirExpr::Kind::StructConstruct;
-                if (!call || n.symbolId >= mod.functions.size() || n.symbolId >= m_funcSigs.size())
-                    return true;
-                auto& callee = mod.functions[n.symbolId];
-                auto& sig = m_funcSigs[n.symbolId];
-                if (!sig.ownerModule.empty() && sig.ownerModule != m_moduleName) {
-                    for (auto& arg : n.callArgs) {
-                        if (!arg.defaultSlot)
-                            continue;
-                        auto slot = *arg.defaultSlot;
-                        if (slot >= sig.paramDefaults.size() || !sig.paramDefaults[slot]) {
-                            m_diag.error(callee.sourceFile, n.loc, "internal error: invalid default argument slot for '" + callee.name + "'");
-                            continue;
-                        }
-                        registerDefault(sig.ownerModule, defaultContractKey(sig, slot), sig.paramDefaults[slot], callee.sourceFile, n.loc, callee.name);
-                    }
-                    if (sig.isInline) {
-                        if (sig.astDecl && sig.astDecl->typeParams.empty() && (!m_types.isValid(sig.ownerStructType) || m_types.get(sig.ownerStructType).genericBaseName.empty())) {
-                            deferBody(sig.ownerModule, "inline:" + computeFuncExportSymbolKey(sig), *sig.astDecl);
-                        } else if (sig.astDecl && !sig.astDecl->typeParams.empty()) {
-                            std::string gkey = computeGenericFuncContractKey(sig);
-                            if (!gkey.empty()) {
-                                deferBody(sig.ownerModule, gkey, *sig.astDecl);
-                            } else if (m_types.isValid(sig.ownerStructType)) {
-                                TypeId canonOwner = m_types.canonicalOf(sig.ownerStructType);
-                                if (auto sit = m_structs.find(canonOwner); sit != m_structs.end() && sit->second.astDecl != nullptr) {
-                                    auto tkey = genericTypeContractKey(*sit->second.astDecl);
-                                    if (!tkey.empty()) {
-                                        mod.embeddedBodyDeps.push_back(HirEmbeddedBodyDep{HirEmbeddedBodyDep::Kind::InlineFunc, sig.ownerModule, std::move(tkey), bodyFingerprint(*sit->second.astDecl)});
-                                    }
-                                }
-                            }
-                        } else if (m_types.isValid(sig.ownerStructType) && !m_types.get(sig.ownerStructType).genericBaseName.empty()) {
-                            TypeId canonOwner = m_types.canonicalOf(sig.ownerStructType);
-                            if (auto sit = m_structs.find(canonOwner); sit != m_structs.end() && sit->second.astDecl != nullptr) {
-                                auto tkey = genericTypeContractKey(*sit->second.astDecl);
-                                if (!tkey.empty()) {
-                                    mod.embeddedBodyDeps.push_back(HirEmbeddedBodyDep{HirEmbeddedBodyDep::Kind::InlineFunc, sig.ownerModule, std::move(tkey), bodyFingerprint(*sit->second.astDecl)});
-                                }
-                            }
-                        }
-                    } else if (sig.astDecl && !sig.astDecl->typeParams.empty()) {
-                        std::string gkey = computeGenericFuncContractKey(sig);
-                        if (!gkey.empty()) {
-                            std::vector<TypeId> rawArgs = (n.genericCall && !n.genericCall->arguments.empty()) ? n.genericCall->arguments : callee.canonicalArguments;
-                            auto largs = formatLogicalArgs(rawArgs);
-                            if (callee.isImported) {
-                                m_pendingSharedGenericCalls.push_back(PendingSharedGenericCall{n.symbolId, INVALID_TYPE_ID, sig.ownerModule, std::move(gkey), std::move(largs), sig.astDecl, nullptr});
-                            } else if (callee.body != nullptr) {
-                                mod.specializedGenericDeps.push_back(HirSpecializedGenericDep{sig.ownerModule, std::move(gkey), std::move(largs), bodyFingerprint(*sig.astDecl), false});
-                            }
-                        }
-                    }
-                }
-                enqueueFn(n.symbolId);
+                else if (n.kind == K::Call || n.kind == K::MethodCall || n.kind == K::StructConstruct || n.kind == K::DataCopyCall || (n.kind == K::PropGetCall && !n.isVirtualProp))
+                    recordTarget(n.symbolId, &n);
+                else if (auto id = mod.protocolTarget(n, m_types); id != INVALID_LIR_ID)
+                    recordTarget(id);
             } else if constexpr (std::is_same_v<N, HirStmt>) {
                 markType(n.varType);
                 markType(n.forElemType);
@@ -536,6 +675,11 @@ void TypeChecker::recordExpansionContracts(HirModule& mod) {
                     markType(p.type);
                 }
             }
+            if constexpr (std::is_base_of_v<HirImplicitCaller, N>)
+                visitImplicitCalls(n, mod, m_types, [&](const HirImplicitSite& call) {
+                    if (!call.ifaceHash)
+                        recordTarget(call.funcId);
+                });
             return true;
         });
     };
@@ -672,17 +816,12 @@ void TypeChecker::propagateBodyProofs(HirModule& mod) {
                 graph[host].overflow = true;
                 pending.emplace_back(host, opaque);
             }
-        } else if constexpr (std::is_same_v<T, HirLValue>) {
-            auto link = [&](uint32_t id) {
-                if (host && id < mod.functions.size())
-                    graph[&mod.functions[id]].users.push_back({host, nullptr});
-            };
-            link(n.delegateGetFuncId);
-            link(n.delegateSetFuncId);
-            for (auto& step : n.steps) {
-                link(step.getterFuncId);
-                link(step.setterFuncId);
-            }
+        }
+        if constexpr (std::is_base_of_v<HirImplicitCaller, T>) {
+            visitImplicitCalls(n, mod, m_types, [&](const HirImplicitSite& call) {
+                if (host && !call.ifaceHash && call.funcId < mod.functions.size())
+                    graph[&mod.functions[call.funcId]].users.push_back({host, nullptr});
+            });
         }
         hirChildren(n, [&](auto& child) {
             if constexpr (requires { child.get(); }) {

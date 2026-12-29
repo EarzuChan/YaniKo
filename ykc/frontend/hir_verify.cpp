@@ -33,10 +33,22 @@ struct Verifier {
     std::vector<uint32_t> localFunctions;
     std::vector<TypeId> localTypes;
     bool exposed = false;
-    int deferDepth = 0;
-    void dispatch(uint64_t hash, uint32_t slot, SourceLoc loc) {
-        if (!hash || !mod.dispatchSlot(hash, slot))
-            error(loc, "invalid virtual dispatch");
+    struct DeferScope {
+        size_t firstBlock;
+        size_t firstLoop;
+    };
+    const DeferScope* cleanup = nullptr;
+    void dispatch(const HirExpr& e) {
+        const auto* slot = mod.dispatchSlot(e.vcallIfaceHash, e.vcallSlotIdx);
+        if (!e.vcallIfaceHash || !slot) {
+            error(e.loc, "invalid virtual dispatch");
+            return;
+        }
+        if (slot->contextType != INVALID_TYPE_ID) {
+            const auto* context = e.callArgs.empty() ? nullptr : e.callArgs.front().value.get();
+            if (!context || e.callArgs.front().paramIndex != 0 || !compatible(context->type, slot->contextType) || e.callArgs.size() + 1 != slot->argumentCount())
+                error(e.loc, "invalid virtual context argument");
+        }
     }
     void error(SourceLoc loc, const std::string& msg) {
         diag.error(fn && !fn->sourceFile.empty() ? fn->sourceFile : mod.sourceFile, loc, "invalid HIR in '" + (fn ? fn->name : mod.moduleName) + "': " + msg);
@@ -82,8 +94,8 @@ struct Verifier {
         loops.clear();
         auto outerTypes = std::move(localTypes);
         localTypes.assign(f.localCount, INVALID_TYPE_ID);
-        int savedDeferDepth = deferDepth;
-        deferDepth = 0;
+        const auto* savedCleanup = cleanup;
+        cleanup = nullptr;
         const auto& body = snapshot ? f.unexpandedBody : f.body;
         if (body)
             checkBodyResult(f, *body);
@@ -91,13 +103,54 @@ struct Verifier {
             check(*body);
         else
             children(f);
-        deferDepth = savedDeferDepth;
+        cleanup = savedCleanup;
         localTypes = std::move(outerTypes);
         loops = std::move(saved);
         localFunctions.resize(localBase);
         fn = outer;
     }
+    // 协议调用不会经过普通 call()，在进入降级前用相同的物理参数表核对供给
+    void implicitTarget(SourceLoc loc, uint32_t id, size_t arity, const HirExpr* context, uint32_t slot, uint32_t receiverCount = 1) {
+        if (id >= mod.functions.size()) {
+            error(loc, "unknown implicit call target");
+            return;
+        }
+        const auto& callee = mod.functions[id];
+        if (callee.isSuspend || callee.params.size() != arity + (context ? 1 : 0))
+            error(loc, "invalid implicit calling contract for " + callee.name);
+        else if (context && (slot != receiverCount || slot >= callee.params.size() || !compatible(context->type, callee.params[slot].type)))
+            error(loc, "invalid implicit context argument for " + callee.name);
+    }
+    template <class N> void implicitCalls(const N& node) {
+        if (!mod.hasPluginContexts && !node.implicitArgs)
+            return;
+        size_t matched = 0;
+        visitImplicitCalls(node, mod, types, [&](const HirImplicitSite& call) {
+            const auto* arg = node.implicitArg(call.kind, call.index);
+            if (arg)
+                ++matched;
+            if (arg && !arg->value) {
+                error(call.loc, "missing implicit context value");
+                return;
+            }
+            if (!call.ifaceHash) {
+                bool topLevel = false;
+                if constexpr (std::is_same_v<N, HirLValue>)
+                    topLevel = node.rootKind == HirLValue::RootKind::DelegatedGlobal && (call.kind == HirImplicitCall::DelegateGet || call.kind == HirImplicitCall::DelegateSet);
+                implicitTarget(call.loc, call.funcId, call.arity, arg ? arg->value.get() : nullptr, arg ? arg->slot : 0, topLevel ? 0 : 1);
+                return;
+            }
+            const auto* slot = mod.dispatchSlot(call.ifaceHash, call.slot);
+            if (!slot || slot->isSuspend || slot->sourceArity != call.arity || slot->argumentCount() != call.arity + (arg ? 1 : 0))
+                error(call.loc, "invalid implicit virtual calling contract");
+            else if (arg && (arg->slot != 1 || !compatible(arg->value->type, slot->contextType)))
+                error(call.loc, "invalid implicit virtual context argument");
+        });
+        if (node.implicitArgs && node.implicitArgs->size() != matched)
+            error(node.loc, "unexpected implicit context argument");
+    }
     void check(const HirLValue& lv) {
+        implicitCalls(lv);
         if (!types.isValid(lv.rootType))
             error(lv.loc, "invalid lvalue type");
         if (fn && lv.rootKind == HirLValue::RootKind::Local && lv.rootId >= fn->localCount)
@@ -116,6 +169,7 @@ struct Verifier {
         children(lv);
     }
     void check(const HirStmt& s) {
+        implicitCalls(s);
         bool loop = s.kind == S::For || s.kind == S::While || s.kind == S::DoWhile;
         if (loop)
             loops.push_back(s.loopId);
@@ -138,11 +192,14 @@ struct Verifier {
         for (auto& binding : s.destructureItems)
             if (!binding.isWildcard)
                 declareLocal(binding.varId, binding.varType);
-        if (s.kind == S::Defer)
-            ++deferDepth;
-        children(s);
-        if (s.kind == S::Defer)
-            --deferDepth;
+        if (s.kind == S::Defer) {
+            const auto* outer = cleanup;
+            const DeferScope current{blocks.size(), loops.size()};
+            cleanup = &current;
+            children(s);
+            cleanup = outer;
+        } else
+            children(s);
         if (loop)
             loops.pop_back();
     }
@@ -214,11 +271,31 @@ struct Verifier {
             error(e.loc, "invalid expression type");
             return;
         }
+        if (mod.hasPluginContexts) {
+            if (auto id = mod.protocolTarget(e); id != INVALID_LIR_ID) {
+                size_t arity = e.kind == E::Equals || e.kind == E::When || e.kind == E::Binary ? 2 : 1;
+                if (e.callArgs.size() > 1 || (!e.callArgs.empty() && !e.callArgs.front().value))
+                    error(e.loc, "invalid object protocol arguments");
+                else
+                    implicitTarget(e.loc, id, arity, e.callArgs.empty() ? nullptr : e.callArgs.front().value.get(), e.callArgs.empty() ? 0 : e.callArgs.front().paramIndex);
+            }
+        }
         if (mod.suspends(e, types)) {
-            if (deferDepth > 0)
+            if (cleanup)
                 error(e.loc, "suspend call is not allowed inside 'defer'");
             if (expanded && (!fn || !fn->isSuspend))
                 error(e.loc, "suspend call is not allowed inside non-suspend function");
+        }
+        // 清理体可能通过多层内联取得非局部退出。只允许跳到本层 defer 内部的循环或内联块
+        if (expanded && cleanup) {
+            auto escapes = [](const auto& stack, size_t first, uint32_t target) { return std::find(stack.begin() + static_cast<ptrdiff_t>(first), stack.end(), target) == stack.end(); };
+            if (e.kind == E::Return || (e.kind == E::InlineReturn && escapes(blocks, cleanup->firstBlock, e.symbolId)) || (e.kind == E::Propagate && escapes(blocks, cleanup->firstBlock, e.propagateInlineTargetId)) ||
+                ((e.kind == E::Break || e.kind == E::Continue) && escapes(loops, cleanup->firstLoop, e.symbolId))) {
+                // 模板本身与调用方都可含同一个非法跳转，按源位置只报告一次
+                const auto& file = fn && !fn->sourceFile.empty() ? fn->sourceFile : mod.sourceFile;
+                if (std::ranges::none_of(diag.items(), [&](const Diagnostic& d) { return d.isError && d.file == file && d.line == e.loc.line && d.column == e.loc.column; }))
+                    diag.error(file, e.loc, "cannot jump out of 'defer' through an inlined lambda");
+            }
         }
         const auto saved = localFunctions.size();
         if (e.propagateInlineTargetId != INVALID_LIR_ID && std::find(blocks.begin(), blocks.end(), e.propagateInlineTargetId) == blocks.end())
@@ -275,7 +352,7 @@ struct Verifier {
         case E::VirtualCall:
             if (!e.object)
                 error(e.loc, "missing virtual receiver");
-            dispatch(e.vcallIfaceHash, e.vcallSlotIdx, e.loc);
+            dispatch(e);
             break;
         case E::ClosureCreate:
             if (e.closureFunc && types.get(e.type).kind == TypeKind::Function && types.get(e.type).isSuspend != e.closureFunc->isSuspend)
@@ -347,7 +424,7 @@ struct Verifier {
                 error(e.loc, "invalid nullable type witness derivation");
             break;
         case E::CallbackAlloc:
-            if (!e.operand || !types.isValid(e.castTargetType) || types.get(e.castTargetType).kind != TypeKind::Function)
+            if (!e.operand || !compatible(e.operand->type, e.castTargetType) || types.get(e.castTargetType).kind != TypeKind::Function || types.get(e.castTargetType).isSuspend || types.get(e.castTargetType).isReceiverFunc)
                 error(e.loc, "invalid native callback allocation");
             break;
         default:
@@ -371,7 +448,7 @@ bool verifyHir(const HirModule& mod, DiagnosticEngine& diag, HirChanges changes,
         }
         return !diag.hasErrors();
     }
-    // 只核验前端所选格式，变换不得向普通模块悄悄加入实验契约
+    // 省略挂起依赖与内联清理分析的模块不能由变换暗中引入挂起契约
     if (!mod.usesSuspend) {
         auto hasSuspend = [](const auto& slots) { return std::ranges::any_of(slots, &HirCallContract::isSuspend); };
         if (hasSuspend(mod.localContracts) || std::ranges::any_of(mod.interfaceSlots, [&](const auto& entry) { return hasSuspend(entry.second); }))
@@ -423,7 +500,7 @@ bool verifyHir(const HirModule& mod, DiagnosticEngine& diag, HirChanges changes,
                 const auto* contract = mod.dispatchSlot(table.ifaceTypeHash, slot);
                 if (!contract || id >= mod.functions.size() || !mod.functions[id].hasStandaloneEntry())
                     v.error({}, "invalid dispatch target");
-                else if (contract->isSuspend != mod.functions[id].isSuspend)
+                else if (contract->isSuspend != mod.functions[id].isSuspend || (contract->contextType != INVALID_TYPE_ID && contract->argumentCount() != mod.functions[id].params.size()))
                     v.error(mod.functions[id].loc, "inconsistent interface calling contract");
             }
         }

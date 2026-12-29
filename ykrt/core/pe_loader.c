@@ -164,13 +164,11 @@ static float rt_fmodf_shim(float x, float y) {
     return fmodf(x, y);
 }
 
-static void fill_runtime_api(YkCoroRuntimeApi* table, uint32_t version) {
-    memset(table, 0, sizeof(*table));
-    YkRuntimeApi* api = &table->base;
-    api->abi_version = version;
-    api->table_size = version == YK_CORO_ABI_VERSION ? (uint32_t)sizeof(*table) : (uint32_t)sizeof(table->base);
-    if (version == YK_CORO_ABI_VERSION)
-        ykrt_coro_init_api(&table->coro);
+static void fill_runtime_api(YkRuntimeApi* api) {
+    memset(api, 0, sizeof(*api));
+    api->abi_version = YK_RUNTIME_ABI_VERSION;
+    api->table_size = (uint32_t)sizeof(*api);
+    api->coro_checkpoint = ykrt_coro_aot_checkpoint;
     api->runtime_token = &g_ykrt_runtime_token;
 
     api->rt_memcpy = rt_memcpy_shim;
@@ -775,15 +773,11 @@ static int check_mapped_image_meta(YkSpace* space, const uint8_t* mapped_base, Y
     const IMAGE_DOS_HEADER* dos = (const IMAGE_DOS_HEADER*)mapped_base;
     const IMAGE_NT_HEADERS64* nt = (const IMAGE_NT_HEADERS64*)(mapped_base + (size_t)dos->e_lfanew);
     YkrtImageMetaStatus ms = ykrt_read_image_meta_ex(mapped_base, (size_t)nt->OptionalHeader.SizeOfImage, 1, out_meta);
-    if (ms == YKRT_IMAGE_META_OK && (out_meta->abi_version == YK_RUNTIME_ABI_VERSION || out_meta->abi_version == YK_CORO_ABI_VERSION)) {
+    if (ms == YKRT_IMAGE_META_OK && out_meta->abi_version == YK_RUNTIME_ABI_VERSION) {
         return 1;
     }
     uint32_t legacy_abi = 0u;
     if (ms == YKRT_IMAGE_META_OK) {
-        if ((out_meta->abi_version >> 16) == (YK_CORO_ABI_VERSION >> 16)) {
-            ykrt_space_format_error(space, "unsupported experimental image ABI 0x%08x (expected 0x%08x); rebuild the .ykn module with a matching toolchain", (unsigned)out_meta->abi_version, (unsigned)YK_CORO_ABI_VERSION);
-            return 0;
-        }
         legacy_abi = out_meta->abi_version;
     } else if (!probe_mismatched_abi_in_mapped_image(mapped_base, &legacy_abi)) {
         ykrt_space_set_error(space, "invalid module image: missing or corrupted .ykmeta image metadata; rebuild the .ykn module with a matching toolchain");
@@ -819,20 +813,6 @@ static int validate_module_desc(YkSpace* space, const uint8_t* mapped_base, cons
         ykrt_space_format_error(space, "invalid module image: .ykmeta names module '%s' but the descriptor names '%s'", meta->module_name, desc->name);
         return 0;
     }
-    if (desc->abi_version == YK_CORO_ABI_VERSION) {
-        const YkCoroModuleDesc* ext = (const YkCoroModuleDesc*)desc;
-        if (ext->entry_count && !ext->entries) {
-            ykrt_space_set_error(space, "invalid experimental coroutine entry table");
-            return 0;
-        }
-        for (uint32_t i = 0; i < ext->entry_count; ++i) {
-            const YkCoroEntry* entry = &ext->entries[i];
-            if (!entry->name || !entry->name[0] || !entry->start) {
-                ykrt_space_set_error(space, "invalid experimental coroutine entry");
-                return 0;
-            }
-        }
-    }
     if (desc->native_count > 0u && desc->natives == NULL) {
         ykrt_space_set_error(space, "invalid module descriptor: missing native requirement table");
         return 0;
@@ -845,13 +825,56 @@ static int validate_module_desc(YkSpace* space, const uint8_t* mapped_base, cons
         ykrt_space_set_error(space, "invalid module descriptor: missing global slot table");
         return 0;
     }
+    if (desc->coro_entry_count && !desc->coro_entries) {
+        ykrt_space_set_error(space, "invalid module descriptor: missing coroutine entry dependencies");
+        return 0;
+    }
+    for (uint32_t i = 0; i < desc->coro_entry_count; ++i) {
+        const YkCoroEntryReads* entry = desc->coro_entries + i;
+        if (!entry->entry || !entry->reads || !entry->count) {
+            ykrt_space_set_error(space, "invalid module descriptor: empty coroutine entry dependency");
+            return 0;
+        }
+        for (uint32_t j = 0; j < entry->count; ++j) {
+            const YkCoroRead* read = entry->reads + j;
+            if (j && !ykrt_coro_read_before(read - 1, read)) {
+                ykrt_space_set_error(space, "invalid module descriptor: unordered coroutine read slots");
+                return 0;
+            }
+            if (ykrt_coro_aot_global(desc, read) || (read->kind == YK_CORO_READ_SINGLETON && read->gc_type && read->index < desc->singleton_count) ||
+                (read->kind == YK_CORO_READ_IMPORT && !read->gc_type && read->index < desc->import_func_count) || (read->kind == YK_CORO_READ_MODULE && !read->gc_type && read->index < desc->dep_count))
+                continue;
+            ykrt_space_set_error(space, "invalid module descriptor: invalid coroutine read slot");
+            return 0;
+        }
+    }
     if (desc->value_array_desc_count > 0u && desc->value_array_descs == NULL) {
         ykrt_space_set_error(space, "invalid module descriptor: missing value array descriptor table");
         return 0;
     }
-    if (desc->host_func_count > 0u && desc->host_funcs == NULL) {
-        ykrt_space_set_error(space, "invalid module descriptor: missing host export function table");
+    if ((desc->host_func_count > 0u && desc->host_funcs == NULL) || (desc->func_count > 0u && desc->funcs == NULL)) {
+        ykrt_space_set_error(space, "invalid module descriptor: missing export function table");
         return 0;
+    }
+    /* 宿主条目还须与实际入口的挂起能力相同，不能只依赖两份签名哈希 */
+    uint32_t ei = 0u;
+    for (uint32_t hi = 0u; hi < desc->host_func_count; ++hi) {
+        const YkHostExportFuncDesc* hf = &desc->host_funcs[hi];
+        if (hf->visibility > 2u || hf->has_hidden_context > 1u || hf->is_suspend > 1u || (hf->visibility == 0u && !hf->has_hidden_context) != (hf->export_symbol_key != NULL)) {
+            ykrt_space_set_error(space, "invalid module descriptor: inconsistent host export function flags");
+            return 0;
+        }
+        if (hf->export_symbol_key == NULL) {
+            continue;
+        }
+        while (ei < desc->func_count && desc->funcs[ei].symbol_key && strcmp(desc->funcs[ei].symbol_key, hf->export_symbol_key) != 0) {
+            ++ei;
+        }
+        if (ei == desc->func_count || !desc->funcs[ei].symbol_key || !hf->export_symbol_key[0] || desc->funcs[ei].sig_hash != hf->sig_hash || desc->funcs[ei].param_count != hf->param_count || desc->funcs[ei].is_suspend != hf->is_suspend) {
+            ykrt_space_set_error(space, "invalid module descriptor: inconsistent host export function contract");
+            return 0;
+        }
+        ++ei;
     }
     if (desc->test_entry_count > 0u && desc->test_entries == NULL) {
         ykrt_space_set_error(space, "invalid module descriptor: missing unit test entry table");
@@ -878,10 +901,9 @@ static int bind_image(YkSpace* space, YkLoadedImage* img, const uint8_t* base, Y
     if (!check_mapped_image_meta(space, base, &meta))
         return 0;
 
-    YkCoroRuntimeApi api;
-    fill_runtime_api(&api, meta.abi_version);
-    YkRuntimeApi* prefix = &api.base;
-    const YkModuleDesc* desc = get_desc(prefix);
+    YkRuntimeApi api;
+    fill_runtime_api(&api);
+    const YkModuleDesc* desc = get_desc(&api);
     if (!validate_module_desc(space, base, desc, &meta))
         return 0;
     for (uint32_t i = 0; i < desc->type_desc_count; ++i) {

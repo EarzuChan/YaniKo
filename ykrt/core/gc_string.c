@@ -257,6 +257,13 @@ static void gc_root_visitor(void* ctx, void* obj) {
     gc_mark_object((YkSpace*)ctx, obj);
 }
 
+/* 原生回调尚未返回，不能在返回值契约核验之前把任意地址当成本空间的对象 */
+static void gc_native_root_visitor(void* ctx, void* obj) {
+    YkSpace* space = (YkSpace*)ctx;
+    if (ykrt_gc_owns_object(space, obj))
+        gc_mark_object(space, obj);
+}
+
 static void gc_push_version_work(YkSpace* space, void* vm_version, uint32_t aot_inst_id) {
     if (space->gc_version_top >= space->gc_version_cap) {
         size_t new_cap = (space->gc_version_cap == 0u) ? 16u : (space->gc_version_cap * 2u);
@@ -617,7 +624,7 @@ static void gc_mark_all_roots(YkSpace* space) {
     }
 
     /* 4. 回调 VM 扫描常量串表、VM 全局变量与活跃寄存器/聚合帧根 */
-    ykrt_coro_scan_roots(space, gc_root_visitor, gc_version_visitor, space);
+    ykrt_coro_scan_roots(space, gc_root_visitor, gc_native_root_visitor, gc_version_visitor, space);
     ykrt_scan_vm_roots(space, gc_root_visitor, gc_version_visitor, space);
 }
 
@@ -1914,18 +1921,8 @@ YkString* yk_string_trim_indent(YkSpace* space, const YkString* str) {
     return out;
 }
 
-static int is_valid_unicode_scalar(int64_t code) {
-    if (code < 0 || code > 0x10FFFFLL) {
-        return 0;
-    }
-    if (code >= 0xD800LL && code <= 0xDFFFLL) {
-        return 0;
-    }
-    return 1;
-}
-
 uint32_t yk_char_from_i32(YkSpace* space, int32_t code) {
-    if (!is_valid_unicode_scalar((int64_t)code)) {
+    if (!ykrt_valid_unicode_scalar((int64_t)code)) {
         yk_panic(space, "Char code out of valid Unicode scalar range");
     }
     return (uint32_t)code;
@@ -1933,7 +1930,7 @@ uint32_t yk_char_from_i32(YkSpace* space, int32_t code) {
 
 uint32_t yk_char_add_i32(YkSpace* space, uint32_t ch, int32_t delta) {
     int64_t res = (int64_t)ch + (int64_t)delta;
-    if (!is_valid_unicode_scalar(res)) {
+    if (!ykrt_valid_unicode_scalar(res)) {
         yk_panic(space, "Char arithmetic out of valid Unicode scalar range");
     }
     return (uint32_t)res;
@@ -1941,7 +1938,7 @@ uint32_t yk_char_add_i32(YkSpace* space, uint32_t ch, int32_t delta) {
 
 uint32_t yk_char_sub_i32(YkSpace* space, uint32_t ch, int32_t delta) {
     int64_t res = (int64_t)ch - (int64_t)delta;
-    if (!is_valid_unicode_scalar(res)) {
+    if (!ykrt_valid_unicode_scalar(res)) {
         yk_panic(space, "Char arithmetic out of valid Unicode scalar range");
     }
     return (uint32_t)res;

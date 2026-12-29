@@ -198,8 +198,9 @@ struct Session {
             annotations(h, fn.annotations);
             size_t p = 0;
             for (auto& param : fn.declaration->params) {
-                auto ph = add(h, YK_NODE_PARAMETER, param.name, logicalTypeSpelling(param.type), fn.file, param.loc);
-                get(ph).info.resolution = resolution(fn, param.type);
+                auto type = logicalParameterType(fn, param);
+                auto ph = add(h, YK_NODE_PARAMETER, param.name, logicalTypeSpelling(type.spelling), fn.file, param.loc);
+                get(ph).info.resolution = static_cast<YkResolution>(type.resolution);
                 if (p < fn.parameterAnnotations.size())
                     annotations(ph, fn.parameterAnnotations[p]);
                 ++p;
@@ -264,7 +265,7 @@ struct Session {
             break;
         case YK_BUILD_PARAMETER: {
             auto& p = fn.declaration->params.at(static_cast<size_t>(index));
-            e.type = logicalTypeSpelling(p.type);
+            e.type = logicalTypeSpelling(logicalParameterType(fn, p).spelling);
             break;
         }
         case YK_BUILD_HIDDEN:
@@ -282,8 +283,7 @@ struct Session {
             if (f.owner || d.hasReceiver || !d.typeParams.empty() || d.params.size() != count || (f.dependency && d.visibility != AstVisibility::Public) || (fn.file != f.file && d.visibility == AstVisibility::Private))
                 throw std::runtime_error("expected a visible top-level call with matching arity");
             for (size_t i = 0; i < count; ++i) {
-                auto& t = d.params[i].type;
-                auto expected = logicalTypeSpelling(t);
+                auto expected = logicalTypeSpelling(logicalParameterType(f, d.params[i]).spelling);
                 if (expected != e.operands[i].type)
                     throw std::runtime_error("expected " + expected + ", got " + e.operands[i].type);
             }
@@ -321,7 +321,10 @@ struct Session {
             if (edit.condition->type != "Boolean")
                 throw std::runtime_error("expected Boolean condition");
         }
-        builder.install(id, std::move(edit));
+        if (!builder.install(id, std::move(edit))) {
+            failed = true;
+            return 0;
+        }
         auto& children = get(h).children;
         invalidate(children.back());
         children.pop_back();
@@ -508,7 +511,8 @@ HirModule runPlugins(TypeChecker& checker, const std::vector<ModuleFileInput>& f
                                 rebind(rebind, *layer.condition);
                             if (diag.hasErrors())
                                 return;
-                            builder.install(id, std::move(layer));
+                            if (!builder.install(id, std::move(layer)))
+                                return;
                         }
                 }
             }

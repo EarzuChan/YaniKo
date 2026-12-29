@@ -61,7 +61,104 @@ public class C : I<A> {
     public override fun f(x: A, y: A): Int = if (x == y) 17 else 3
 }
 '@
+$traceHooks = @'
+public annotation class Trace
+public fun context(): Int = 1
+public fun enter(n: Int) {}
+public fun leave(n: Int) {}
+'@
+$traceLib = $traceHooks + [char]10 + 'public class Stamp(public var item: Int) {'
+$dispatchLib = $traceHooks + [char]10 + @'
+public interface Step {
+    @Trace public suspend operator fun invoke(vararg xs: Int): Int
+}
+public interface Derived : Step
+class Real : Derived {
+    @Trace public override suspend fun invoke(vararg xs: Int): Int = xs.size
+}
+public fun make(): Derived = Real()
+'@
+$dispatchApp = @'
+public suspend fun evaluate(): Int = make()(1, 2, 3)
+fun main(): Int = 17
+'@
+$genericInvokeLib = $traceLib.Replace('Stamp(public var item: Int)', 'Stamp<T : AnyRef>(public var item: T)') + @'
+
+    @Trace public inline suspend operator fun invoke(read: suspend () -> Int): Int = read() + 17
+    @Trace public inline suspend fun <U : AnyRef> through(x: U): U = x
+    @Trace public inline operator fun get(i: Int): Int = 39 + i
+}
+'@
+$genericInvokeApp = @'
+public suspend fun evaluate(read: suspend () -> Int): Int {
+    val stamp = Stamp("ok")
+    val text = stamp.through("tag")
+    return if (text == "tag") stamp(read) else -1
+}
+fun main(): Int = Stamp("ok")[3]
+'@
+$indexLib = $traceLib + @'
+
+    @Trace public inline operator fun get(i: Int): Int = item + i
+    @Trace public inline operator fun set(i: Int, v: Int) { item = i + v + 17 }
+}
+'@
+$indexApp = @'
+public suspend fun store(read: suspend () -> Int): Int {
+    val stamp = Stamp(0)
+    stamp[0] = read()
+    return stamp.item
+}
+fun main(): Int = 17
+'@
+$referenceLib = @'
+public class Ref(public var n: Int)
+'@ + [char]10 + $traceLib.Replace('item: Int', 'item: Ref') + @'
+
+    @Trace public operator fun get(i: Int): Ref = item
+    @Trace public inline operator fun set(i: Int, value: Ref) { item = Ref(value.n + i + 17) }
+}
+'@
+$referenceApp = @'
+suspend fun store(stamp: Stamp, read: suspend () -> Int) {
+    stamp[0].n = read()
+}
+fun main(): Int {
+    val stamp = Stamp(Ref(0))
+    stamp[0].n = 42
+    return stamp.item.n
+}
+'@
+$componentLib = $traceLib + @'
+
+    @Trace public inline operator fun component1(): Int = item + 17
+    public operator fun component2(): Int = item
+}
+'@
+$componentApp = @'
+fun main(): Int {
+    val (a, b) = Stamp(0)
+    return a + b
+}
+'@
+$hashLib = $traceLib + @'
+
+    @Trace public inline fun hashCode(): Int = item + 17
+}
+'@
+$hashApp = 'inlineArrayOf(Stamp(0)).hashCode() - 31'
 $cases = [ordered]@{
+    <# 调用方只看到派生接口，没有具体实现的导入槽。混装应在调用前拒绝，main 不触发错配分派 #>
+    hiddenDispatch = New-DepCase ($dispatchLib.Replace('@Trace ', '')) $dispatchApp 100 @('yk_plugin_context') $dispatchLib 17 17
+    <# 只经挂起函数的下标写回引用内联 setter，未读取的 getter 变更应允许混搭 #>
+    genericInlineInvoke = New-DepCase $genericInvokeLib $genericInvokeApp 100 @('yk_plugin_context') $null 42 42
+    implicitSet = New-DepCase $indexLib $indexApp 100 @('yk_plugin_context') $null 17 17
+    unusedGet = New-DepCase $indexLib $indexApp 17 @('yk_plugin_context') ($indexLib.Replace('item + i', 'item + i + 1')) 17 17
+    <# 写入的是 getter 取得的引用对象，修改没有写回的外层 setter 也应允许 #>
+    unusedSet = New-DepCase $referenceLib $referenceApp 42 @('yk_plugin_context') $null 42 42
+    implicitComponent = New-DepCase $componentLib $componentApp 100 @('yk_plugin_context')
+    implicitHash = New-DepCase $hashLib $hashApp 100 @('yk_plugin_context')
+    plainHash = New-DepCase $hashLib $hashApp 100
     typedInterfaceDefault = New-DepCase $typedLib $typedApp 28
     inferredInterfaceDefault = New-DepCase ($typedLib.Replace('identity<T>(x)', 'identity(x)')) $typedApp 28
     sharedInterfaceDefault = New-DepCase $refLib ($typedApp.Replace('I<Int>', 'I<A>').Replace('i.f(0)', 'i.f(A())')) 28
@@ -139,7 +236,10 @@ foreach ($k in $cases.Keys) {
         $value = if ($name -eq 'a') { $c.a } else { $c.b }
         foreach ($format in 'ykb', 'ykn') {
             $argsBuild = @('build')
-            foreach ($p in $c.plugins) { $argsBuild += "--plugin=$w/$p.dll" }
+            foreach ($p in $c.plugins) {
+                $pluginDir = if ($variants.Contains($p)) { $w } else { $bin }
+                $argsBuild += "--plugin=$pluginDir/$p.dll"
+            }
             if ($format -eq 'ykb') { $argsBuild += '--bytecode' }
             Invoke-PluginCase "$k build $name $format" 0 ($argsBuild + @("$w/app", '--out', "$w/$k-$name"))
             Invoke-PluginCase "$k matched $name $format" $value @("$bin/std.ykb", "$w/$k-$name/liba.$format", "$w/$k-$name/app.$format") "$bin/yani-host.exe"

@@ -1,4 +1,5 @@
 #include "core/space_internal.h"
+#include "core/type_sig.h"
 
 #include <stddef.h>
 #include <stdio.h>
@@ -268,6 +269,12 @@ void* yk_callback_alloc(YkSpace* space, YkClosure* closure, const YkCallbackSigD
     }
     if (sig == NULL || sig->param_count > YK_CALLBACK_MAX_PARAMS || (sig->param_count > 0u && sig->params == NULL)) {
         yk_panic(space, "invalid callback signature descriptor");
+    }
+    /* 跳板只有同步调用约定，物理参数布局不能证明实际闭包没有挂起能力或接收者 */
+    YkTypeSig type;
+    if (closure->param_count != sig->param_count || !closure->type_sig || !ykrt_type_sig_parse_internal(closure->type_sig, strlen(closure->type_sig), &type) || type.nodes[0].kind != YK_SIGK_FN || type.nodes[0].flags ||
+        type.nodes[0].child_count != sig->param_count + 1u) {
+        yk_panic(space, "nativeCallback requires a matching non-suspend function without a receiver");
     }
 
     /* 先在未持池锁状态下分配 GC 句柄并保护 closure 根，防止 YK_GC_STRESS=1 触发清扫重入池锁 */

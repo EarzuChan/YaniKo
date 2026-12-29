@@ -7,7 +7,7 @@ suspend fun requestDuringCall(request: () -> Unit, ticket: ULong) {
     request()
     record(1)
     if (ticket == 0uL) {
-        __yk_proto_yield()
+        pauseNow()
     } else {
         fetch(ticket)
     }
@@ -15,7 +15,7 @@ suspend fun requestDuringCall(request: () -> Unit, ticket: ULong) {
 }
 
 public suspend fun cancelPoint(request: () -> Unit, ticket: ULong) {
-    __yk_proto_yield()
+    pauseNow()
     defer { record(events() % 10 - 1) }
     requestDuringCall(request, ticket)
     record(9)

@@ -5,14 +5,21 @@
 #include <stdlib.h>
 #include <string.h>
 
+typedef struct YkReadWork {
+    const YkVmVersionHeader* vm;
+    uint32_t inst_id;
+    uint32_t count;
+    const YkCoroRead* reads;
+} YkReadWork;
+
 /* B9-3 的空间安全点。只从实际挂起的状态出发，不把任务结果、宿主根或其他堆对象当作执行依赖 */
 typedef struct YkUpdateCheck {
     YkSpace* space;
     const YkHotSwapOverlayOps* overlay;
     YkStatus status;
-    const char** modules;
-    size_t module_count;
-    size_t module_cap;
+    YkReadWork* work;
+    size_t work_count;
+    size_t work_cap;
     /* 字段引用可以有环。独立工作表，不触碰 GC 标志位，也不沿引用递归占用原生栈 */
     const YkObjHeader** objects;
     const YkObjHeader** seen;
@@ -54,67 +61,9 @@ static int unmodified(YkUpdateCheck* check, const char* name) {
     return 1;
 }
 
-/* 帧本身按状态检查。转入外部模块后仅有 M6 模块级证据，沿实际导入契约继续闭包 */
-static void dependency(YkUpdateCheck* check, const char* name) {
-    if (!unmodified(check, name))
-        return;
-    for (size_t i = 0; i < check->module_count; ++i)
-        if (strcmp(name, check->modules[i]) == 0)
-            return;
-    if (check->module_count == check->module_cap) {
-        size_t cap = check->module_cap ? 2 * check->module_cap : 16u;
-        const char** names = (const char**)realloc(check->modules, cap * sizeof(*names));
-        if (!names) {
-            out_of_memory(check);
-            return;
-        }
-        check->module_cap = cap;
-        check->modules = names;
-    }
-    check->modules[check->module_count++] = name;
-}
-
-static void check_imports(YkUpdateCheck* check) {
-    const YkVmHooks* hooks = ykrt_vm_hooks();
-    for (size_t i = 0; i < check->module_count && check->status == YK_OK; ++i) {
-        const char* name = check->modules[i];
-        const YkAotModuleInstance* inst = ykrt_aot_instance_find_active(check->space, name);
-        uint32_t count;
-        const char* const* names;
-        if (inst) {
-            count = inst->desc->dep_count;
-            names = inst->desc->dep_names;
-        } else if (!hooks || !hooks->coro_module_deps || !hooks->coro_module_deps(check->space->vm_state, name, &count, &names)) {
-            reject(check, NULL);
-            return;
-        }
-        for (uint32_t j = 0; j < count; ++j)
-            dependency(check, names[j]);
-    }
-}
-
-/* 纯数据的描述符归属只约束该模块。闭包与有动态分派入口的对象可能转入其他执行体 */
-static int can_dispatch(const YkTypeDesc* td) {
-    if (td->kind == YK_TYPE_CLOSURE || td->itable_count)
-        return 1;
-    if (td->base_vtable) {
-        for (uint32_t i = 0; i < YK_BASE_VTABLE_COUNT; ++i) {
-            const YkVMethodEntry* entry = td->base_vtable + i;
-            if (entry->aot_fn || entry->vm_func_idx != UINT32_MAX)
-                return 1;
-        }
-    }
-    return 0;
-}
-
 static void captured_layout(void* ctx, void* version, uint32_t inst_id) {
     YkUpdateCheck* check = (YkUpdateCheck*)ctx;
     unmodified(check, owner_name(check, (const YkVmVersionHeader*)version, inst_id));
-}
-
-static void captured_version(void* ctx, void* version, uint32_t inst_id) {
-    YkUpdateCheck* check = (YkUpdateCheck*)ctx;
-    dependency(check, owner_name(check, (const YkVmVersionHeader*)version, inst_id));
 }
 
 static int insert_object(YkUpdateCheck* check, const YkObjHeader* object) {
@@ -182,6 +131,189 @@ static void check_context_fields(YkUpdateCheck* check, const YkTypeDesc* td, con
             check_context_slot(check, (const uint8_t*)obj + offsets[i]);
 }
 
+/* 模块状态可以反过来指向同一入口。每个实例中的同一读取表只处理一次 */
+static void schedule_reads(YkUpdateCheck* check, const YkVmVersionHeader* vm, uint32_t inst_id, const YkCoroRead* reads, uint32_t count) {
+    if (!count || check->status != YK_OK)
+        return;
+    for (size_t i = 0; i < check->work_count; ++i) {
+        const YkReadWork* item = &check->work[i];
+        if (item->reads == reads && item->vm == vm && item->inst_id == inst_id && item->count == count)
+            return;
+    }
+    if (check->work_count == check->work_cap) {
+        size_t cap = check->work_cap ? check->work_cap * 2u : 16u;
+        YkReadWork* work = (YkReadWork*)realloc(check->work, cap * sizeof(*work));
+        if (!work) {
+            out_of_memory(check);
+            return;
+        }
+        check->work = work;
+        check->work_cap = cap;
+    }
+    check->work[check->work_count++] = (YkReadWork){vm, inst_id, count, reads};
+}
+
+static void check_entry(YkUpdateCheck* check, const YkVmVersionHeader* vm, uint32_t inst_id, uintptr_t key) {
+    if (vm) {
+        const YkVmHooks* hooks = ykrt_vm_hooks();
+        if (!hooks || !hooks->coro_entry_reads) {
+            reject(check, NULL);
+            return;
+        }
+        const YkCoroEntryReads* entry = hooks->coro_entry_reads(vm, (uint32_t)key);
+        if (entry)
+            schedule_reads(check, vm, 0, entry->reads, entry->count);
+        return;
+    }
+    const YkAotModuleInstance* inst = ykrt_aot_instance_at(check->space, inst_id);
+    if (!inst) {
+        reject(check, NULL);
+        return;
+    }
+    /* 链接器可能合并内容相同的包装函数，保留相同地址对应的全部证据 */
+    for (uint32_t i = 0; i < inst->desc->coro_entry_count; ++i) {
+        const YkCoroEntryReads* entry = inst->desc->coro_entries + i;
+        if (entry->entry == key)
+            schedule_reads(check, NULL, inst_id, entry->reads, entry->count);
+    }
+}
+
+static void check_methods(YkUpdateCheck* check, const YkTypeDesc* td, const YkVMethodEntry* methods, uint32_t count) {
+    for (uint32_t i = 0; i < count; ++i) {
+        if (methods[i].aot_fn && td->aot_inst_id)
+            check_entry(check, NULL, td->aot_inst_id, (uintptr_t)methods[i].aot_fn);
+        else if (methods[i].vm_func_idx != UINT32_MAX && td->vm_module)
+            check_entry(check, (const YkVmVersionHeader*)td->vm_module, 0, methods[i].vm_func_idx);
+    }
+}
+
+static void check_dispatch(YkUpdateCheck* check, const YkTypeDesc* td, const YkObjHeader* obj) {
+    if (td->kind == YK_TYPE_CLOSURE) {
+        const YkClosure* closure = (const YkClosure*)obj;
+        if (closure->origin == YK_CLOSURE_ORIGIN_VM && closure->vm_ctx) {
+            const YkVmClosureCtxHeader* target = (const YkVmClosureCtxHeader*)closure->vm_ctx;
+            check_entry(check, target->version, 0, target->func_idx);
+        } else if (closure->origin == YK_CLOSURE_ORIGIN_AOT) {
+            check_entry(check, NULL, closure->aot_inst_id, (uintptr_t)closure->entry);
+        }
+    }
+    // 字符串、闭包等内建类型的对象协议由 core 直接实现，不访问脚本模块状态
+    if (!td->aot_inst_id && !td->vm_module)
+        return;
+    if (td->base_vtable)
+        check_methods(check, td, td->base_vtable, YK_BASE_VTABLE_COUNT);
+    for (uint32_t i = 0; i < td->itable_count; ++i)
+        check_methods(check, td, td->itable[i].methods, td->itable[i].method_count);
+}
+
+static void check_object(YkUpdateCheck* check, const YkObjHeader* obj, const YkCoroRead* receiver) {
+    if (!obj)
+        return;
+    const YkTypeDesc* td = ykrt_obj_type_desc(obj);
+    if (!td) {
+        reject(check, NULL);
+        return;
+    }
+    if (td->decl_module && !unmodified(check, td->decl_module))
+        return;
+    const YkVMethodEntry* method = NULL;
+    if (receiver && receiver->iface_id) {
+        method = yk_itable_lookup(obj, receiver->iface_id, receiver->method);
+        if (!method) {
+            reject(check, NULL);
+            return;
+        }
+    } else if (receiver && td->base_vtable && receiver->method < YK_BASE_VTABLE_COUNT) {
+        method = td->base_vtable + receiver->method;
+        if (!method->aot_fn && method->vm_func_idx == UINT32_MAX)
+            method = NULL;
+    }
+    // 只有实现不向外传递 this，才能排除外部模块再次分派到同一对象的其他方法
+    if (!receiver || (method && method->keeps_receiver_local != 1u))
+        check_dispatch(check, td, obj);
+    else if (method)
+        check_methods(check, td, method, 1);
+    if (td->kind == YK_TYPE_CLASS)
+        check_context_fields(check, td, obj);
+    ykrt_visit_object_context(obj, check_context_module, check);
+    ykrt_gc_scan_object(obj, add_object, captured_layout, check);
+}
+
+static int aot_read(const YkAotModuleInstance* inst, const YkCoroRead* read, YkCoroReadTarget* target) {
+    if (!inst)
+        return 0;
+    if (read->kind == YK_CORO_READ_MODULE) {
+        if (read->index >= inst->desc->dep_count || !inst->desc->dep_names)
+            return 0;
+        target->imported.module_name = inst->desc->dep_names[read->index];
+    } else if (read->kind == YK_CORO_READ_IMPORT) {
+        if (read->index >= inst->desc->import_func_count || !inst->desc->import_funcs)
+            return 0;
+        target->imported = inst->desc->import_funcs[read->index];
+    } else if (read->kind == YK_CORO_READ_SINGLETON) {
+        if (read->index >= inst->desc->singleton_count || !inst->singletons || !inst->desc->singletons)
+            return 0;
+        target->singleton = inst->singletons + read->index;
+        target->init = (uintptr_t)inst->desc->singletons[read->index].init_fn;
+    } else {
+        const YkGlobalSlotDesc* global = ykrt_coro_aot_global(inst->desc, read);
+        if (!global || !inst->globals)
+            return 0;
+        target->slot = (const uint8_t*)inst->globals + global->byte_offset;
+    }
+    return 1;
+}
+
+/* 全局变量和单例可在暂停期间变化。只从恢复或清理的读取表出发，按安全点当下的值继续追踪 */
+static void check_reads(YkUpdateCheck* check, YkReadWork work) {
+    const YkVmHooks* hooks = ykrt_vm_hooks();
+    const YkAotModuleInstance* inst = work.vm ? NULL : ykrt_aot_instance_at(check->space, work.inst_id);
+    for (uint32_t i = 0; i < work.count && check->status == YK_OK; ++i) {
+        const YkCoroRead* read = work.reads + i;
+        YkCoroReadTarget target = {0};
+        if (!(work.vm ? hooks && hooks->coro_read && hooks->coro_read(work.vm, read, &target) : aot_read(inst, read, &target))) {
+            reject(check, NULL);
+            return;
+        }
+        if (target.singleton) {
+            // 已完成的初始化不会再次执行，未初始化时只追踪入口，避免提前产生副作用
+            if (target.singleton->state == YK_SINGLETON_UNINIT)
+                check_entry(check, work.vm, work.inst_id, target.init);
+            else
+                add_object(check, target.singleton->instance);
+            continue;
+        }
+        if (target.slot) {
+            if (read->kind == YK_CORO_READ_DISPATCH) {
+                const YkObjHeader* receiver;
+                memcpy(&receiver, target.slot, sizeof(receiver));
+                check_object(check, receiver, read);
+            } else {
+                ykrt_gc_scan_value(target.slot, read->gc_type, add_object, check);
+            }
+            continue;
+        }
+        const YkImportFuncDesc imported = target.imported;
+        if (!unmodified(check, imported.module_name))
+            return;
+        if (read->kind == YK_CORO_READ_MODULE)
+            continue;
+        int is_aot;
+        YkAotFuncFn frame_entry;
+        uint32_t inst_id, func_idx;
+        void* vm;
+        const char* name = owner_name(check, work.vm, work.inst_id);
+        if (ykrt_space_resolve_import_func(check->space, name, imported.module_name, imported.symbol_key, imported.sig_hash, 1, &is_aot, &frame_entry, NULL, &inst_id, &vm, &func_idx) != YK_OK) {
+            reject(check, NULL);
+            return;
+        }
+        if (is_aot)
+            check_entry(check, NULL, inst_id, (uintptr_t)frame_entry);
+        else
+            check_entry(check, (const YkVmVersionHeader*)vm, 0, func_idx);
+    }
+}
+
 static void check_chain(YkUpdateCheck* check, YkCoroFrame* frame) {
     for (; frame && check->status == YK_OK; frame = frame->parent) {
         const char* owner = owner_name(check, frame->vm_version, frame->inst_id);
@@ -189,12 +321,13 @@ static void check_chain(YkUpdateCheck* check, YkCoroFrame* frame) {
             return;
         const YkCoroFrameDesc* desc = frame->desc;
         for (uint32_t i = 0; i < desc->dependency_count; ++i)
-            dependency(check, desc->dependencies[i]);
+            unmodified(check, desc->dependencies[i]);
         for (uint32_t i = 0; i < desc->slot_count; ++i) {
             const YkCoroSlot* slot = &desc->slots[i];
             if (slot->is_witness)
                 check_context_slot(check, (uint8_t*)ykrt_coro_payload(frame) + slot->offset);
         }
+        schedule_reads(check, frame->vm_version, frame->inst_id, desc->reads, desc->read_count);
         ykrt_coro_scan_frame(frame, add_object, check);
     }
 }
@@ -206,31 +339,19 @@ YkStatus ykrt_coro_check_updates(YkSpace* space, const YkHotSwapOverlayOps* over
     check.space = space;
     check.overlay = overlay;
     check.status = YK_OK;
-    for (YkCoroTask* task = space->scheduler->tasks; task && check.status == YK_OK; task = task->next) {
+    for (YkTask* task = space->scheduler->tasks; task && check.status == YK_OK; task = task->next) {
         check_chain(&check, task->top);
         check_chain(&check, task->pending);
     }
-    for (size_t i = 0; i < check.count && check.status == YK_OK; ++i) {
-        const YkObjHeader* obj = check.objects[i];
-        const YkTypeDesc* td = ykrt_obj_type_desc(obj);
-        if (!td) {
-            reject(&check, NULL);
-            break;
+    size_t next_read = 0, next_object = 0;
+    while (check.status == YK_OK && (next_read < check.work_count || next_object < check.count)) {
+        if (next_read < check.work_count) {
+            check_reads(&check, check.work[next_read++]);
+            continue;
         }
-        int dispatch = can_dispatch(td);
-        if (td->decl_module) {
-            if (dispatch)
-                dependency(&check, td->decl_module);
-            else
-                unmodified(&check, td->decl_module);
-        }
-        if (td->kind == YK_TYPE_CLASS)
-            check_context_fields(&check, td, obj);
-        ykrt_visit_object_context(obj, check_context_module, &check);
-        ykrt_gc_scan_object(obj, add_object, dispatch ? captured_version : captured_layout, &check);
+        check_object(&check, check.objects[next_object++], NULL);
     }
-    check_imports(&check);
-    free(check.modules);
+    free(check.work);
     free(check.objects);
     return check.status;
 }

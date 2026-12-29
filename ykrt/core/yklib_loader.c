@@ -256,8 +256,13 @@ static YkStatus parse_and_validate_yklib(const uint8_t* data, size_t size, YkYkl
             manifest_sec = data + (size_t)off;
             manifest_sec_size = (size_t)sz;
         } else if (kind == YK_YKLIB_SEC_TYPED_HIR) {
-            if (seen_hir || arch != YK_YKLIB_ARCH_ANY || sz == 0u) {
+            if (seen_hir || arch != YK_YKLIB_ARCH_ANY || sz < 4u) {
                 format_err_buf(err_buf, err_cap, "malformed Typed-HIR section in .yklib archive");
+                return YK_ERR_BAD_MODULE;
+            }
+            uint32_t hir_ver = read_le_u32(data + (size_t)off);
+            if (hir_ver != YK_YKLIB_TYPED_HIR_SEC_VERSION) {
+                format_err_buf(err_buf, err_cap, "unsupported .yklib Typed-HIR section version %u (expected %u); repack the module with a matching toolchain", (unsigned)hir_ver, (unsigned)YK_YKLIB_TYPED_HIR_SEC_VERSION);
                 return YK_ERR_BAD_MODULE;
             }
             seen_hir = 1;
@@ -324,7 +329,7 @@ static YkStatus parse_and_validate_yklib(const uint8_t* data, size_t size, YkYkl
     out_view->module_name[name_len] = '\0';
 
     uint32_t ver_len = read_le_u32(manifest_sec + 4u + name_len);
-    if ((size_t)8u + (size_t)name_len + (size_t)ver_len > manifest_sec_size) {
+    if ((size_t)12u + (size_t)name_len + (size_t)ver_len > manifest_sec_size) {
         format_err_buf(err_buf, err_cap, "truncated module version in .yklib manifest section");
         return YK_ERR_BAD_MODULE;
     }
@@ -333,6 +338,11 @@ static YkStatus parse_and_validate_yklib(const uint8_t* data, size_t size, YkYkl
             format_err_buf(err_buf, err_cap, "embedded NUL byte in .yklib module version");
             return YK_ERR_BAD_MODULE;
         }
+    }
+    uint32_t manifest_ver = read_le_u32(manifest_sec + 8u + name_len + ver_len);
+    if (manifest_ver != YK_YKLIB_MANIFEST_SEC_VERSION) {
+        format_err_buf(err_buf, err_cap, "unsupported .yklib manifest contract section version %u (expected %u); repack the module with a matching toolchain", (unsigned)manifest_ver, (unsigned)YK_YKLIB_MANIFEST_SEC_VERSION);
+        return YK_ERR_BAD_MODULE;
     }
     return validate_embedded_artifacts(out_view, bc_major, bc_minor, err_buf, err_cap);
 }

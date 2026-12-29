@@ -263,29 +263,6 @@ std::vector<uint8_t> emitBytecode(const LirModule& mod, DiagnosticEngine& diag) 
         std::vector<uint32_t> coroBlockPcs;
     };
 
-    std::vector<HostNativeReq> nativeReqs = mod.nativeRequirements;
-    std::unordered_map<std::string, uint32_t> nativeMap;
-    for (size_t ni = 0; ni < nativeReqs.size(); ++ni) {
-        nativeMap.emplace(nativeReqs[ni].name, static_cast<uint32_t>(ni));
-    }
-    auto internNative = [&](const LirFunction& lfn) -> uint32_t {
-        auto it = nativeMap.find(lfn.nativeName);
-        if (it != nativeMap.end()) {
-            return it->second;
-        }
-        uint32_t idx = static_cast<uint32_t>(nativeReqs.size());
-        HostNativeReq fallbackReq;
-        fallbackReq.name = lfn.nativeName;
-        fallbackReq.isVal = false;
-        for (TypeId pt : lfn.paramTypes) {
-            fallbackReq.paramTypeSigs.push_back(mod.types.hostTypeSigOf(pt));
-        }
-        fallbackReq.retTypeSig = mod.types.hostTypeSigOf(lfn.returnType);
-        nativeReqs.push_back(std::move(fallbackReq));
-        nativeMap.emplace(lfn.nativeName, idx);
-        return idx;
-    };
-
     struct ExternalImportEntry {
         std::string dll;
         std::string symbol;
@@ -327,6 +304,13 @@ std::vector<uint8_t> emitBytecode(const LirModule& mod, DiagnosticEngine& diag) 
     };
     std::vector<CallSigEntry> callSigs;
     std::unordered_map<std::string, uint32_t> callSigMap;
+    // 寄存器、调用帧和续体只依赖复合值的物理表示，与 C11 的 GC 描述符一致
+    // 具体泛型实参仍保留在调用契约和类型上下文中
+    auto slotType = [&](TypeId type) -> uint32_t {
+        if (!mod.types.isValid(type))
+            return 0u;
+        return mod.types.isAggregate(type) ? mod.types.canonicalOf(type) : type;
+    };
     auto internCallSig = [&](uint32_t retTypeIdx, const std::vector<uint32_t>& paramTypes, bool isSuspend) -> uint32_t {
         std::string key = std::to_string(retTypeIdx) + (isSuspend ? "S(" : "(");
         for (size_t i = 0; i < paramTypes.size(); ++i) {
@@ -371,10 +355,10 @@ std::vector<uint8_t> emitBytecode(const LirModule& mod, DiagnosticEngine& diag) 
         ef.name = fn.name;
         ef.closureTypeSig = fn.closureTypeSig;
         ef.fileIndex = internFile(fn.sourceFile);
-        ef.retTypeIdx = mod.types.isValid(fn.returnType) ? fn.returnType : 0u;
+        ef.retTypeIdx = slotType(fn.returnType);
         ef.firstParamMutRef = fn.firstParamIsMutatingRef ? 1u : 0u;
         ef.isNative = (fn.isNative && !fn.isImported) ? 1u : 0u;
-        ef.nativeIndex = (fn.isNative && !fn.isImported) ? internNative(fn) : 0u;
+        ef.nativeIndex = ef.isNative ? fn.nativeIndex : 0u;
         ef.isExternal = (fn.isExternal && !fn.isImported) ? 1u : 0u;
         ef.externalIndex = (fn.isExternal && !fn.isImported) ? internExternal(fn.externalDll, fn.externalSymbol) : 0u;
         if (fn.isExternal && !fn.isImported) {
@@ -392,7 +376,7 @@ std::vector<uint8_t> emitBytecode(const LirModule& mod, DiagnosticEngine& diag) 
         if (fn.isNative || fn.isExternal || fn.isImported) {
             ef.regCount = ef.paramCount;
             for (TypeId pt : fn.paramTypes) {
-                ef.localTypeIndices.push_back(mod.types.isValid(pt) ? pt : 0u);
+                ef.localTypeIndices.push_back(slotType(pt));
             }
             emittedFuncs.push_back(std::move(ef));
             continue;
@@ -428,7 +412,7 @@ std::vector<uint8_t> emitBytecode(const LirModule& mod, DiagnosticEngine& diag) 
 
         ef.localTypeIndices.reserve(regCount);
         for (const auto& l : fn.locals) {
-            ef.localTypeIndices.push_back(mod.types.isValid(l.type) ? l.type : 0u);
+            ef.localTypeIndices.push_back(slotType(l.type));
         }
         while (ef.localTypeIndices.size() < regCount) {
             ef.localTypeIndices.push_back(0u);
@@ -464,10 +448,6 @@ std::vector<uint8_t> emitBytecode(const LirModule& mod, DiagnosticEngine& diag) 
                     return {};
                 }
                 switch (inst.op) {
-                case LirOp::CoroYield:
-                case LirOp::CoroWait:
-                    // 原语与块尾检查点融合为一条指令
-                    break;
                 case LirOp::ConstInt:
                     if (sub == YK_STY_I64 || sub == YK_STY_U64) {
                         uint32_t cidx = internU64(inst.immU64);
@@ -739,7 +719,7 @@ std::vector<uint8_t> emitBytecode(const LirModule& mod, DiagnosticEngine& diag) 
                         uint16_t dstReg = static_cast<uint16_t>(argWindowBase + ai);
                         uint16_t srcReg = static_cast<uint16_t>(inst.args[ai]);
                         TypeId pt = fn.locals[srcReg].type;
-                        argTypes.push_back(mod.types.isValid(pt) ? pt : 0u);
+                        argTypes.push_back(slotType(pt));
                         if (mod.types.isAggregate(pt)) {
                             emitWithLine(yk_encode_insn_abc(YK_OP_MOV_PTR, 0u, dstReg, srcReg, 0u), line);
                         } else {
@@ -752,7 +732,7 @@ std::vector<uint8_t> emitBytecode(const LirModule& mod, DiagnosticEngine& diag) 
                     emitWithLine(yk_encode_insn_aimm(YK_OP_CONST_POOL, 0u, ifaceReg, cidx), line);
                     emitWithLine(yk_encode_insn_aimm(YK_OP_CONST_IMM32, 0u, slotReg, inst.targetId), line);
                     TypeId retTypeId = (inst.dst != INVALID_LIR_ID && mod.types.isValid(inst.type)) ? inst.type : mod.types.unitType();
-                    uint32_t sigIdx = internCallSig(mod.types.isValid(retTypeId) ? retTypeId : 0u, argTypes, suspends);
+                    uint32_t sigIdx = internCallSig(slotType(retTypeId), argTypes, suspends);
                     if (!checkU16Val(sigIdx, "bytecode call signature index", inst.loc)) {
                         return {};
                     }
@@ -1087,7 +1067,7 @@ std::vector<uint8_t> emitBytecode(const LirModule& mod, DiagnosticEngine& diag) 
                         uint16_t dstReg = static_cast<uint16_t>(argWindowBase + 1u + ai);
                         uint16_t srcReg = static_cast<uint16_t>(inst.args[ai]);
                         TypeId pt = fn.locals[srcReg].type;
-                        argTypes.push_back(mod.types.isValid(pt) ? pt : 0u);
+                        argTypes.push_back(slotType(pt));
                         if (mod.types.isAggregate(pt)) {
                             emitWithLine(yk_encode_insn_abc(YK_OP_MOV_PTR, 0u, dstReg, srcReg, 0u), line);
                         } else {
@@ -1095,7 +1075,7 @@ std::vector<uint8_t> emitBytecode(const LirModule& mod, DiagnosticEngine& diag) 
                         }
                     }
                     TypeId retTypeId = (inst.dst != INVALID_LIR_ID && mod.types.isValid(inst.type)) ? inst.type : mod.types.unitType();
-                    uint32_t sigIdx = internCallSig(mod.types.isValid(retTypeId) ? retTypeId : 0u, argTypes, suspends);
+                    uint32_t sigIdx = internCallSig(slotType(retTypeId), argTypes, suspends);
                     if (!checkU16Val(sigIdx, "bytecode call signature index", inst.loc)) {
                         return {};
                     }
@@ -1119,10 +1099,7 @@ std::vector<uint8_t> emitBytecode(const LirModule& mod, DiagnosticEngine& diag) 
             uint32_t tline = bb.term.loc.line;
             switch (bb.term.kind) {
             case LirTerm::Kind::Suspend: {
-                const auto& call = bb.insts.back();
-                auto kind = call.op == LirOp::CoroWait ? YK_CHECK_WAIT : call.op == LirOp::CoroYield ? YK_CHECK_YIELD : YK_CHECK_CALL;
-                auto token = static_cast<uint16_t>(kind == YK_CHECK_WAIT ? call.lhs : 0u);
-                emitWithLine(yk_encode_insn_aimm(YK_OP_CORO_CHECK, kind, token, bb.term.coroState), tline);
+                emitWithLine(yk_encode_insn_aimm(YK_OP_CORO_CHECK, 0u, 0u, bb.term.coroState), tline);
                 break;
             }
             case LirTerm::Kind::Cancel:
@@ -1192,8 +1169,8 @@ std::vector<uint8_t> emitBytecode(const LirModule& mod, DiagnosticEngine& diag) 
     writeU8(out, YK_YKB_MAGIC_1);
     writeU8(out, YK_YKB_MAGIC_2);
     writeU8(out, YK_YKB_MAGIC_3);
-    writeU16(out, mod.usesSuspend ? YK_CORO_YKB_MAJOR : YK_YKB_FORMAT_MAJOR);
-    writeU16(out, mod.usesSuspend ? YK_CORO_YKB_MINOR : YK_YKB_FORMAT_MINOR);
+    writeU16(out, YK_YKB_FORMAT_MAJOR);
+    writeU16(out, YK_YKB_FORMAT_MINOR);
 
     writeString(out, mod.moduleName);
 
@@ -1283,10 +1260,11 @@ std::vector<uint8_t> emitBytecode(const LirModule& mod, DiagnosticEngine& diag) 
         }
     }
 
-    writeU32(out, static_cast<uint32_t>(nativeReqs.size()));
-    for (const auto& nr : nativeReqs) {
+    writeU32(out, static_cast<uint32_t>(mod.nativeRequirements.size()));
+    for (const auto& nr : mod.nativeRequirements) {
         writeString(out, nr.name);
         writeU8(out, nr.isVal ? 1u : 0u);
+        writeU8(out, nr.isSuspend ? 1u : 0u);
         writeU32(out, static_cast<uint32_t>(nr.paramTypeSigs.size()));
         for (const auto& ps : nr.paramTypeSigs) {
             writeString(out, ps);
@@ -1356,11 +1334,11 @@ std::vector<uint8_t> emitBytecode(const LirModule& mod, DiagnosticEngine& diag) 
     std::vector<uint32_t> importCallSigIndices(mod.imports.size(), 0u);
     for (size_t ii = 0; ii < mod.imports.size(); ++ii) {
         const auto& impFn = mod.functions[mod.imports[ii].funcId];
-        uint32_t retIdx = mod.types.isValid(impFn.returnType) ? impFn.returnType : 0u;
+        uint32_t retIdx = slotType(impFn.returnType);
         std::vector<uint32_t> pTypes;
         pTypes.reserve(impFn.paramTypes.size());
         for (TypeId pt : impFn.paramTypes) {
-            pTypes.push_back(mod.types.isValid(pt) ? pt : 0u);
+            pTypes.push_back(slotType(pt));
         }
         importCallSigIndices[ii] = internCallSig(retIdx, pTypes, impFn.isSuspend);
     }
@@ -1368,9 +1346,13 @@ std::vector<uint8_t> emitBytecode(const LirModule& mod, DiagnosticEngine& diag) 
     writeU32(out, static_cast<uint32_t>(callSigs.size()));
     for (const auto& sig : callSigs) {
         writeU32(out, sig.retTypeIdx);
-        if (mod.usesSuspend)
-            writeU8(out, sig.isSuspend ? 1u : 0u);
-        writeU16(out, static_cast<uint16_t>(sig.paramTypeIndices.size()));
+        // 参数数与指令中的单字节实参数量一致
+        if (sig.paramTypeIndices.size() > UINT8_MAX) {
+            diag.error(mod.sourceFile, {}, "bytecode call signature exceeds 255 parameters");
+            return {};
+        }
+        writeU8(out, static_cast<uint8_t>(sig.paramTypeIndices.size()));
+        writeU8(out, sig.isSuspend ? 1u : 0u);
         for (uint32_t pty : sig.paramTypeIndices) {
             writeU32(out, pty);
         }
@@ -1541,6 +1523,7 @@ std::vector<uint8_t> emitBytecode(const LirModule& mod, DiagnosticEngine& diag) 
         writeU8(out, hf.isRootNs ? 1u : 0u);
         writeU8(out, hf.visibility);
         writeU8(out, hf.hasHiddenContext ? 1u : 0u);
+        writeU8(out, hf.isSuspend ? 1u : 0u);
         writeU32(out, static_cast<uint32_t>(hf.paramTypeSigs.size()));
         for (const auto& ps : hf.paramTypeSigs) {
             writeString(out, ps);
@@ -1619,6 +1602,17 @@ std::vector<uint8_t> emitBytecode(const LirModule& mod, DiagnosticEngine& diag) 
         writeString(out, s.migFallbackKey);
     }
 
+    auto writeReads = [&](const std::vector<LirCoroRead>& reads) {
+        writeU32(out, static_cast<uint32_t>(reads.size()));
+        for (const auto& read : reads) {
+            writeU8(out, static_cast<uint8_t>(read.kind));
+            writeU32(out, read.index);
+            if (read.kind == LirCoroRead::Kind::Dispatch) {
+                writeU64(out, read.ifaceId);
+                writeU16(out, read.method);
+            }
+        }
+    };
     for (const auto& fn : mod.functions) {
         writeU8(out, fn.migClosureKind);
         uint8_t fflags = 0u;
@@ -1637,6 +1631,11 @@ std::vector<uint8_t> emitBytecode(const LirModule& mod, DiagnosticEngine& diag) 
         if (fn.migUnprovenBody) {
             fflags |= YK_YKB_FFLAG_UNPROVEN_BODY;
         }
+        if (fn.isSuspend && !fn.isImported) {
+            fflags |= YK_YKB_FFLAG_IS_SUSPEND;
+        }
+        if (fn.keepsReceiverLocal)
+            fflags |= YK_YKB_FFLAG_KEEPS_RECEIVER_LOCAL;
         writeU8(out, fflags);
         writeString(out, fn.migPrimaryKey);
         writeString(out, fn.migFallbackKey);
@@ -1649,18 +1648,8 @@ std::vector<uint8_t> emitBytecode(const LirModule& mod, DiagnosticEngine& diag) 
         writeU32(out, ownerTypeIdx);
         writeU64(out, fn.migSelfBodyHash);
         writeU64(out, fn.migOuterBodyHash);
-    }
-
-    if (mod.usesSuspend) {
-        // 从已验证的 LIR 只做块号到 PC 的翻译。值描述符取自对应函数寄存器的物理类型
-        for (const auto& fn : mod.functions) {
-            if (!fn.isSuspend || fn.isImported) {
-                writeU8(out, YK_CORO_FN_ORDINARY);
-                continue;
-            }
-            writeU8(out, fn.isCoroEntry ? YK_CORO_FN_ENTRY : YK_CORO_FN_SUSPEND);
-            if (fn.isCoroEntry)
-                writeU32(out, fn.coroArgsSize);
+        // 仅本地挂起函数有状态表。块号翻译为 PC，值布局取自对应寄存器的物理类型
+        if (fflags & YK_YKB_FFLAG_IS_SUSPEND) {
             writeU32(out, static_cast<uint32_t>(fn.coroStates.size()));
             const auto& pcs = emittedFuncs.at(fn.id).coroBlockPcs;
             for (const auto& state : fn.coroStates) {
@@ -1679,8 +1668,14 @@ std::vector<uint8_t> emitBytecode(const LirModule& mod, DiagnosticEngine& diag) 
                 writeU32(out, static_cast<uint32_t>(state.dependencies.size()));
                 for (const auto& name : state.dependencies)
                     writeString(out, name);
+                writeReads(state.reads);
             }
         }
+    }
+    writeU32(out, static_cast<uint32_t>(mod.coroReads.size()));
+    for (const auto& [id, reads] : mod.coroReads) {
+        writeU32(out, id);
+        writeReads(reads);
     }
 
     return out;

@@ -29,6 +29,17 @@ class Wrapper(inner: Left) : Left by inner {
     fun superTag(): String = tag()
 }
 
+// 直接重写与委托转发都继承接口的运算符资格
+interface Offset {
+    operator fun invoke(n: Int): Int
+}
+
+class AddOffset(val step: Int) : Offset {
+    override fun invoke(n: Int): Int = n + step
+}
+
+class ForwardOffset(inner: Offset) : Offset by inner
+
 // 引用型属性委托
 class IntBoxDelegate(var v: Int) {
     operator fun getValue(): Int = v
@@ -90,6 +101,12 @@ fun main() {
     println(w.label)
     println(wb.tag())
     println(wl.ping())
+
+    val add = AddOffset(3)
+    val op: Offset = add
+    val forward = ForwardOffset(op)
+    val routed: Offset = forward
+    println("${add(1)},${op(2)},${forward(3)},${routed(4)}")
 
     // 顶层属性委托 + 值类型取出修改写回
     println(topReadOnly)

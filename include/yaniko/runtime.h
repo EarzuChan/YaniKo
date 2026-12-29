@@ -8,8 +8,8 @@
 extern "C" {
 #endif
 
-#define YK_RUNTIME_ABI_VERSION 30u
-#define YK_BYTECODE_MAJOR_VERSION 13u
+#define YK_RUNTIME_ABI_VERSION 31u
+#define YK_BYTECODE_MAJOR_VERSION 14u
 #define YK_YKLIB_FORMAT_VERSION 1u
 
 typedef enum YkStatus {
@@ -39,6 +39,9 @@ typedef struct YkNativeHandle YkNativeHandle;
 typedef struct YkArray YkArray;
 typedef struct YkValueRoot YkValueRoot;
 typedef struct YkFuncHandle YkFuncHandle;
+typedef struct YkTask YkTask;
+typedef struct YkAsyncToken YkAsyncToken;
+typedef struct YkSuspendCall YkSuspendCall;
 
 /* panic 钩子收到的源码级栈帧条目 */
 typedef struct YkStackFrameInfo {
@@ -56,16 +59,19 @@ typedef void (*YkNativeExFn)(YkSpace* space, void* user_data, void* args, void* 
 
 /* 空间生命周期与配置 */
 /*
- * 空间线程门禁：空间被固定到其他线程时，修改配置、绑定、提供项、外部能力与搜索目录、GC 根、复合值根、触发 GC、
+ * 空间线程门禁：因显式固定、未结束任务或关闭操作而归属其他线程时，修改配置、绑定、提供项、外部能力与搜索目录、GC 根、复合值根、触发 GC、
  * 分配对象、借用或夺取对象、装载、替换、调用或销毁空间的入口一律返回 YK_ERR_DENIED，且不改写 last_error 与任何空间状态；
  * 返回指针的分配或借用入口返回 NULL，yk_gc_step 返回 -1。门禁先于参数检查，传入非法参数被拒绝时同样不改写 last_error；
- * 其他线程正在该空间内执行时进入会终止进程。同线程重入、解除固定后的空闲迁移与 NativeCallback 注册线程约束不变；
+ * 无上述绑定时，并发进入正在执行的空间可能终止进程。同线程重入、解除全部绑定后的空闲迁移与 NativeCallback 注册线程约束不变；
  * 对象级入口（显式根、NativeHandle、复合值根）只接受属于该空间的对象，其他空间的对象返回 YK_ERR_INVALID_ARG；
  * Finalizer 与宿主 cleanup 回调（宿主上下文、带载荷原生绑定与宿主闭包的清理）期间拒绝重入，修改类入口返回 YK_ERR_DENIED；
- * 宿主 cleanup 中只允许 yk_root_remove、yk_value_root_destroy 与 yk_func_handle_release 释放先前持有的资源，Finalizer 中这些释放入口同样被拒绝
+ * 宿主 cleanup 中只允许 yk_root_remove、yk_value_root_destroy、yk_task_release 与 yk_func_handle_release 释放先前持有的资源，Finalizer 中这些释放入口同样被拒绝
  */
 YkSpace* yk_space_create(void);
+/* 所属线程在空闲入口关闭，取消并清理全部任务。清理 panic 不妨碍其他任务退出，但会返回错误
+ * 此时空间仍归调用方，未被等待接管的登记仍有效。处理错误后重试关闭，不重放已退出的清理 */
 YkStatus yk_space_destroy(YkSpace* space);
+/* 当前线程无权进入时返回固定文案，不借用所属线程的错误缓冲 */
 const char* yk_space_last_error(const YkSpace* space);
 YkStatus yk_space_set_panic_hook(YkSpace* space, YkPanicHookFn hook, void* user_data);
 
@@ -209,6 +215,8 @@ YkStatus yk_space_bind_native(YkSpace* space, const char* name, YkNativeFn fn, c
 YkStatus yk_space_bind_native_ex(YkSpace* space, const char* name, YkNativeExFn fn, void* user_data, YkHostCleanupFn cleanup, const YkHostFuncSig* sig);
 /* 空间级宿主上下文槽：按宿主自选键挂接上下文，替换或空间销毁时调用 cleanup；键通常取宿主内某静态对象地址 */
 YkStatus yk_space_set_host_context(YkSpace* space, const void* key, void* context, YkHostCleanupFn cleanup);
+/* 可区分已登记的 NULL、未登记的键（YK_ERR_NOT_FOUND）与门禁拒绝。仅成功时写入 out_context */
+YkStatus yk_space_try_get_host_context(const YkSpace* space, const void* key, void** out_context);
 void* yk_space_get_host_context(const YkSpace* space, const void* key);
 YkStatus yk_space_provide_val(YkSpace* space, const char* name, const char* type_sig, const void* value_ptr, size_t value_size);
 YkStatus yk_space_provide_ref(YkSpace* space, const char* name, const char* type_sig, void* obj);
@@ -246,7 +254,79 @@ YkStatus yk_func_handle_release(YkSpace* space, YkFuncHandle* handle);
 YkStatus yk_func_handle_call(YkSpace* space, YkFuncHandle* handle, void* args, void* ret);
 YkStatus yk_space_call(YkSpace* space, const char* module_name, const char* func_name, const YkHostFuncSig* sig, void* args, void* ret);
 YkStatus yk_space_unbind_call(YkSpace* space, const char* module_name, const char* func_name, const YkHostFuncSig* sig);
+/* 直接调用闭包时，若有接收者则作为首个实参。传递闭包值时仍须区分有无接收者 */
 YkStatus yk_closure_call(YkSpace* space, YkClosure* closure, const YkHostFuncSig* sig, void* args, void* ret);
+
+/* 无栈任务在启动线程串行驱动，未结束的任务独立于显式固定持有线程亲和性 */
+typedef enum YkTaskState {
+    YK_TASK_RUNNING = 1,
+    YK_TASK_READY,
+    YK_TASK_WAITING,
+    YK_TASK_CANCEL_PENDING,
+    YK_TASK_DONE,
+    YK_TASK_CANCELLED,
+    YK_TASK_PANICKED
+} YkTaskState;
+
+typedef struct YkTaskStats {
+    uint64_t frames_allocated;
+    uint64_t frame_bytes;
+    uint64_t resumes;
+    uint32_t active;
+    uint32_t tickets;
+} YkTaskStats;
+
+/* 显式解析的函数句柄用 yk_func_handle_release 释放。yk_space_start_task 和 yk_space_call 按名解析成功即在空间内去重登记隐式绑定
+ * 后续实参校验失败、脚本 panic 或任务句柄释放都不解除绑定。已提交的绑定保护调用契约直至 yk_space_unbind_call 或空间销毁成功
+ * 启动执行到首次让出或终态，参数仅在本次调用内借用。args_size 为自然对齐参数帧的字节数，允许省略末尾填充
+ * 启动后即使脚本 panic 也须释放返回的非空句柄。闭包签名中的接收者作为第一个参数 */
+YkStatus yk_space_resolve_suspend(YkSpace* space, const char* module_name, const char* func_name, const YkHostFuncSig* sig, YkFuncHandle** out_handle);
+YkStatus yk_space_start_task(YkSpace* space, const char* module_name, const char* func_name, const YkHostFuncSig* sig, void* args, size_t args_size, YkTask** out_task);
+YkStatus yk_func_handle_start(YkSpace* space, YkFuncHandle* handle, void* args, size_t args_size, YkTask** out_task);
+YkStatus yk_closure_start(YkSpace* space, YkClosure* closure, const YkHostFuncSig* sig, void* args, size_t args_size, YkTask** out_task);
+/* step 只驱动指定任务，未就绪返回 YK_ERR_NOT_FOUND。pump 按就绪顺序驱动至多 budget 步，零步仅接收完成与到期通知 */
+YkStatus yk_task_step(YkSpace* space, YkTask* task);
+YkStatus yk_space_pump(YkSpace* space, uint32_t budget, uint32_t* out_steps);
+YkStatus yk_task_cancel(YkSpace* space, YkTask* task);
+YkStatus yk_task_state(YkSpace* space, const YkTask* task, YkTaskState* out_state);
+/* 仅完成时复制结果，缓冲区须符合启动签名，按精确大小检查，Unit 传 NULL、0。结果内引用由任务保活到释放，之后继续使用须另持根 */
+YkStatus yk_task_result(YkSpace* space, const YkTask* task, void* out, size_t size);
+/* 释放句柄不取消任务，释放后不得再使用句柄。未结束的任务由空间继续管理，结束后自动回收。成功销毁空间后所有任务句柄失效 */
+YkStatus yk_task_release(YkSpace* space, YkTask* task);
+YkStatus yk_space_task_stats(YkSpace* space, YkTaskStats* out_stats);
+
+/* 时钟返回单调毫秒数，默认 GetTickCount64。无活动任务时可更换，传 NULL 恢复默认。宿主保活 user_data，回调不得重入空间 */
+typedef uint64_t (*YkClockFn)(void* user_data);
+YkStatus yk_space_set_clock(YkSpace* space, YkClockFn clock, void* user_data);
+/* 事件循环可把借用的 Win32 完成事件加入等待集合，禁止关闭或重置它。工作线程投递会唤醒，原线程随后调用 pump
+ * 下次等待毫秒数在有就绪工作时为 0，无定时器时为 UINT32_MAX。使用自定义时钟时由宿主负责推进 */
+YkStatus yk_space_completion_event(YkSpace* space, void** out_event);
+YkStatus yk_space_next_timeout(YkSpace* space, uint32_t* out_ms);
+
+/* @Native suspend fun 的原生回调必须同步退出，call、args 和 ret 仅在回调内有效。直接写入 ret 并返回 YK_OK 表示同步完成
+ * 也可返回下列一种挂起操作的结果。让出与定时只适用于 Unit，零毫秒让出一次。回调失败在离开原生帧后触发 panic
+ * 绑定的 user_data 沿用 yk_space_bind_native_ex 的所有权规则。已接管的等待也持有原绑定，重绑不会替换其转换契约
+ * 转换回调在原线程把独立数据写入声明的返回槽
+ * 同步与异步回调返回 Unit 时 ret 均为 NULL。其他返回槽在回调期间保活已写入的有效引用，触发 GC 前须完成相应字段及存在标志的写入 */
+typedef YkStatus (*YkSuspendFn)(YkSpace* space, void* user_data, YkSuspendCall* call, void* args, void* ret);
+typedef YkStatus (*YkAsyncConvertFn)(YkSpace* space, void* resource, void* payload, void* ret);
+YkStatus yk_space_bind_suspend(YkSpace* space, const char* name, YkSuspendFn fn, void* user_data, YkHostCleanupFn cleanup, const YkHostFuncSig* sig);
+YkStatus yk_suspend_yield(YkSuspendCall* call);
+YkStatus yk_suspend_delay(YkSuspendCall* call, uint64_t milliseconds);
+/* 编号只标识登记，不携带类型。宿主须核对脚本传入的编号属于本次操作，并确保 convert 与登记资源和投递载荷的类型匹配
+ * 仅返回 Unit 时可省略 convert。成功后即使原生回调失败，资源也由空间归还 */
+YkStatus yk_suspend_await(YkSuspendCall* call, uint64_t token_id, YkAsyncConvertFn convert);
+
+/* 创建成功才转移登记资源，返回生产端的一份凭据引用。等待接管前可由空间线程撤销，接管后由空间在消费或退出时归还
+ * 只有凭据的 id、retain、release、post 可跨线程及晚于空间销毁，调用方须持有引用。编号不会复用，不能代替引用
+ * post 只入队，只有 YK_OK 转移 payload，重复或迟到时由生产者自行处理。所有已接管的清理均在空间线程执行，仅允许前述宿主清理释放操作
+ * 工作线程不得持有或访问空间、任务、GC 对象或任何脚本入口 */
+YkStatus yk_async_create(YkSpace* space, void* resource, YkHostCleanupFn release, YkAsyncToken** out_token);
+uint64_t yk_async_id(const YkAsyncToken* token);
+void yk_async_retain(YkAsyncToken* token);
+void yk_async_release(YkAsyncToken* token);
+YkStatus yk_async_abandon(YkSpace* space, uint64_t token_id);
+YkStatus yk_async_post(YkAsyncToken* token, void* payload, YkHostCleanupFn release);
 
 /* 合法宿主实例构造、公开属性读写与公开方法调用 */
 YkStatus yk_space_construct(YkSpace* space, const char* qualified_type_name, uint32_t param_count, const char* const* param_types, void* args, void* out_result);
@@ -297,6 +377,8 @@ void* yk_array_data_mut(YkSpace* space, YkArray* arr, const char* expected_elem_
 
 /* 含嵌套 GC 引用复合值精确托管根保活与空间间值深拷贝 */
 YkStatus yk_value_root_create(YkSpace* space, const char* type_sig, const void* initial_value, YkValueRoot** out_root);
+/* 调用前按实参 ABI 大小核验并保活借用引用，纯值成功时返回空根；非空根用 yk_value_root_destroy 释放 */
+YkStatus yk_call_arg_root_create(YkSpace* space, const char* type_sig, const void* value, size_t size, YkValueRoot** out_root);
 const void* yk_value_root_get(const YkValueRoot* root);
 YkStatus yk_value_root_set(YkValueRoot* root, const void* new_value);
 YkStatus yk_value_root_destroy(YkValueRoot* root);

@@ -54,9 +54,13 @@ typedef struct YkNativeValProvider {
 struct YkNativeBinding {
     YkSpace* space;
     YkNativeExFn fn;
+    YkSuspendFn suspend_fn;
+    char* suspend_result;
     void* user_data;
     YkHostCleanupFn cleanup;
     uint32_t refs;
+    uint32_t suspend_size;
+    uint32_t suspend_align;
 };
 
 typedef struct YkNativeEntry {
@@ -392,6 +396,9 @@ void ykrt_gc_destroy_space(YkSpace* space);
 void ykrt_gc_destroy_roots(YkSpace* space);
 int ykrt_gc_reserve_host_cleanup(YkSpace* space);
 void ykrt_value_root_free_node(YkValueRoot* root);
+YkStatus ykrt_value_root_new(YkSpace* space, const char* type_sig, const void* initial_value, YkValueRoot** out_root);
+void ykrt_native_binding_release(YkNativeBinding* binding);
+YkStatus ykrt_invoke_export(YkSpace* space, int is_aot, const YkModuleDesc* aot_desc, const char* vm_mod_name, const char* symbol_key, void* args, void* ret);
 extern const YkVMethodEntry g_yk_default_base_vtable[YK_BASE_VTABLE_COUNT];
 extern const YkTypeDesc g_yk_anyref_slot_type_desc;
 extern const YkTypeDesc g_yk_host_closure_env_type_desc;
@@ -415,7 +422,9 @@ const YkModuleDesc* ykrt_image_desc(const YkLoadedImage* image);
 YkStatus ykrt_yklib_select_runtime_payload(const uint8_t* yklib_data, size_t yklib_size, int prefer_aot, int allow_fallback, int vm_available, const uint8_t** out_payload, size_t* out_payload_size, char* err_buf, size_t err_cap);
 
 uint64_t ykrt_compute_array_class_type_id(const char* elem_sig, size_t elem_len);
-int ykrt_is_builtin_pure_value_prim_sig(const char* sig, size_t sig_len, uint32_t* out_size, uint32_t* out_align);
+static inline int ykrt_valid_unicode_scalar(int64_t code) {
+    return code >= 0 && code <= 0x10FFFF && (code < 0xD800 || code > 0xDFFF);
+}
 int ykrt_resolve_sig_abi_layout(const YkSpace* space, const char* loading_mod, uint32_t loading_type_count, const YkTypeContractDesc* loading_types, const char* sig, size_t sig_len, uint32_t depth, YkSigAbiLayout* out);
 const YkTypeContractDesc* ykrt_find_type_contract_in_space_or_loading(const YkSpace* space, const char* loading_mod, uint32_t loading_type_count, const YkTypeContractDesc* loading_types, const char* qname, size_t qname_len);
 const YkModuleDesc* ykrt_find_loaded_aot_module(const YkSpace* space, const char* module_name);

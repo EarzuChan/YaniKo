@@ -38,6 +38,15 @@ static int func_is_unproven(const YkVmFunction* fn) {
     return (fn->mig_flags & YK_YKB_FFLAG_UNPROVEN_CONTRACT) != 0u || key_is_unproven(fn->mig_primary_key) || key_is_unproven(fn->mig_fallback_key) || key_is_unproven(fn->closure_type_sig);
 }
 
+static int same_call_contract(const YkVmModule* old_mod, const YkVmFunction* lhs, const YkVmModule* new_mod, const YkVmFunction* rhs) {
+    /* 绑定名称属于宿主契约，新增独立声明可以改变原生需求表中的顺序 */
+    if (lhs->is_native != rhs->is_native)
+        return 0;
+    if (lhs->is_native && strcmp(old_mod->natives[lhs->native_index].name, new_mod->natives[rhs->native_index].name) != 0)
+        return 0;
+    return lhs->param_count == rhs->param_count && lhs->first_param_mut_ref == rhs->first_param_mut_ref && (lhs->coro != NULL) == (rhs->coro != NULL) && lhs->mig_call_sig_hash == rhs->mig_call_sig_hash;
+}
+
 /* 共享泛型执行体内部依赖具体实例才成立的类型关系时，无法证明对仍可进入它的旧实例安全；仅在旧版已带同标记且函数体未变时放行无关更新 */
 static int func_body_update_unproven(const YkVmFunction* ofn, const YkVmFunction* nfn) {
     if ((nfn->mig_flags & YK_YKB_FFLAG_UNPROVEN_BODY) == 0u) {
@@ -698,7 +707,7 @@ static YkVmCompatStatus judge_bucketed_funcs(const YkVmModule* old_mod, const Yk
                 st = YK_VM_COMPAT_INCOMPATIBLE;
                 break;
             }
-            if (ofn->param_count != nfn->param_count || ofn->first_param_mut_ref != nfn->first_param_mut_ref || ofn->mig_call_sig_hash != nfn->mig_call_sig_hash) {
+            if (!same_call_contract(old_mod, ofn, new_mod, nfn)) {
                 set_reason(reason, reason_cap, "incompatible signature or capture contract change on", func_name_or(ofn), new_mod->name);
                 st = YK_VM_COMPAT_INCOMPATIBLE;
                 break;
@@ -787,7 +796,7 @@ static YkVmCompatStatus judge_funcs(const YkVmModule* old_mod, const YkVmModule*
         if (func_is_unproven(ofn) || func_is_unproven(nfn)) {
             set_reason(reason, reason_cap, "unproven signature or witness contract on", func_name_or(ofn), new_mod->name);
             st = YK_VM_COMPAT_INCOMPATIBLE;
-        } else if (ofn->param_count != nfn->param_count || ofn->first_param_mut_ref != nfn->first_param_mut_ref || ofn->mig_call_sig_hash != nfn->mig_call_sig_hash) {
+        } else if (!same_call_contract(old_mod, ofn, new_mod, nfn)) {
             set_reason(reason, reason_cap, "incompatible signature or witness contract change on", func_name_or(ofn), new_mod->name);
             st = YK_VM_COMPAT_INCOMPATIBLE;
         }
@@ -862,7 +871,7 @@ static YkVmCompatStatus judge_funcs(const YkVmModule* old_mod, const YkVmModule*
         if (func_is_unproven(ofn) || func_is_unproven(nfn)) {
             set_reason(reason, reason_cap, "unproven signature or witness contract on", func_name_or(ofn), new_mod->name);
             st = YK_VM_COMPAT_INCOMPATIBLE;
-        } else if (ofn->param_count != nfn->param_count || ofn->first_param_mut_ref != nfn->first_param_mut_ref || ofn->mig_call_sig_hash != nfn->mig_call_sig_hash) {
+        } else if (!same_call_contract(old_mod, ofn, new_mod, nfn)) {
             set_reason(reason, reason_cap, "incompatible signature or witness contract change on", func_name_or(ofn), new_mod->name);
             st = YK_VM_COMPAT_INCOMPATIBLE;
         }

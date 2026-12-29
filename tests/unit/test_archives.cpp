@@ -911,7 +911,7 @@ YK_TEST(legacy_ykb_v1_4_and_ykn_abi16_rejection) {
         YK_ASSERT_TRUE(mod == nullptr);
         std::string err(errBuf);
         YK_ASSERT_CONTAINS(err, "1.4");
-        YK_ASSERT_CONTAINS(err, "13.0");
+        YK_ASSERT_CONTAINS(err, std::to_string(YK_YKB_FORMAT_MAJOR) + ".0");
         YK_ASSERT_CONTAINS(err, "rebuild");
     }
 
@@ -926,13 +926,13 @@ YK_TEST(legacy_ykb_v1_4_and_ykn_abi16_rejection) {
         YK_ASSERT_EQ(st, YK_ERR_BAD_BYTECODE);
         std::string err(yk_space_last_error(sp.get()));
         YK_ASSERT_CONTAINS(err, "1.4");
-        YK_ASSERT_CONTAINS(err, "13.0");
+        YK_ASSERT_CONTAINS(err, std::to_string(YK_YKB_FORMAT_MAJOR) + ".0");
         YK_ASSERT_CONTAINS(err, "rebuild");
         int32_t dummy = 0;
         YK_ASSERT_EQ(yk_space_call(sp.get(), "legacypkg", "answer", &i32VoidSig, nullptr, &dummy), YK_ERR_NOT_FOUND);
     }
 
-    // 3. 新版 .ykb 9.0 冷装载正常，企图以真实 .ykb 1.4 热替换时在执行前拒绝且存量状态无损，随后合法 .ykb 9.0 热替换成功
+    // 3. 先冷装当前版本，以真实 .ykb 1.4 热替换时应拒绝且存量状态无损，随后合法热替换成功
     {
         auto compileV2Bytecode = [](const std::string& src) {
             YkCompileOptions opts{};
@@ -951,7 +951,7 @@ YK_TEST(legacy_ykb_v1_4_and_ykn_abi16_rejection) {
             size_t sz = 0;
             const uint8_t* ptr = yk_compile_output_bytes(res.get(), &sz);
             YK_ASSERT_TRUE(ptr != nullptr && sz > 8u);
-            YK_ASSERT_EQ(ptr[4], 13u);
+            YK_ASSERT_EQ(ptr[4], YK_YKB_FORMAT_MAJOR);
             YK_ASSERT_EQ(ptr[6], 0u);
             return std::vector<uint8_t>(ptr, ptr + sz);
         };
@@ -982,16 +982,16 @@ YK_TEST(legacy_ykb_v1_4_and_ykn_abi16_rejection) {
         YK_ASSERT_EQ(yk_space_hot_replace_module(sp.get(), legacyYkbBytes.data(), legacyYkbBytes.size()), YK_ERR_BAD_BYTECODE);
         std::string err(yk_space_last_error(sp.get()));
         YK_ASSERT_CONTAINS(err, "1.4");
-        YK_ASSERT_CONTAINS(err, "13.0");
+        YK_ASSERT_CONTAINS(err, std::to_string(YK_YKB_FORMAT_MAJOR) + ".0");
         YK_ASSERT_CONTAINS(err, "rebuild");
 
-        // 被拒绝的旧版热替换绝不污染已加载的 .ykb 2.0 实例
+        // 被拒绝的旧版热替换绝不污染已加载的当前实例
         YK_ASSERT_EQ(yk_space_call(sp.get(), "legacypkg", "answer", &i32VoidSig, nullptr, &ans), YK_OK);
         YK_ASSERT_EQ(ans, 42);
         YK_ASSERT_EQ(yk_space_call(sp.get(), "legacypkg", "readSideEffects", &i32VoidSig, nullptr, &se), YK_OK);
         YK_ASSERT_EQ(se, 100);
 
-        // 随后热替换为合法 .ykb 2.0 新版成功，顶层变量状态保留
+        // 随后热替换为合法新版成功，顶层变量状态保留
         YK_ASSERT_EQ(yk_space_hot_replace_module(sp.get(), v2ModB.data(), v2ModB.size()), YK_OK);
         YK_ASSERT_EQ(yk_space_call(sp.get(), "legacypkg", "answer", &i32VoidSig, nullptr, &ans), YK_OK);
         YK_ASSERT_EQ(ans, 84);
@@ -1181,10 +1181,9 @@ std::vector<uint8_t> replaceSection(const std::vector<uint8_t>& original, uint32
     return rebuildYklib(original, secs);
 }
 
-std::string compileAgainstYklib(const std::vector<uint8_t>& pkg, bool& outOk) {
-    const std::string app = "import legacypkg.answer\n\nfun main(): Int = answer()\n";
+std::string compileAgainstYklib(const std::vector<uint8_t>& pkg, bool& outOk, const char* depName = "legacypkg", const std::string& app = "import legacypkg.answer\n\nfun main(): Int = answer()\n") {
     YkSourceFile sf{"App.yk", app.data(), app.size()};
-    YkPrecompiledDep pdep{"legacypkg", 0, pkg.data(), pkg.size()};
+    YkPrecompiledDep pdep{depName, 0, pkg.data(), pkg.size()};
     YkCompileModuleExOptions opts{};
     opts.module_name = "archive_app";
     opts.files = &sf;
@@ -1204,11 +1203,11 @@ std::string compileAgainstYklib(const std::vector<uint8_t>& pkg, bool& outOk) {
 }
 
 // 全部运行时与编译期入口都必须在执行前拒绝，并给出包含 expected 的英文诊断
-void expectYklibRejectedEverywhere(const std::string& label, const std::vector<uint8_t>& pkg, const std::string& expected, bool affectsAot, bool affectsBytecode) {
+void expectYklibRejectedEverywhere(const std::string& label, const std::vector<uint8_t>& pkg, const std::string& expected, bool affectsAot, bool affectsBytecode, bool requireRepack = false) {
     char name[128] = {0};
     char err[512] = {0};
     auto check = [&](bool rejected, const std::string& what, const std::string& msg) {
-        if (!rejected || msg.find(expected) == std::string::npos) {
+        if (!rejected || msg.find(expected) == std::string::npos || (requireRepack && msg.find("repack") == std::string::npos)) {
             throw test::TestFailure(label + ": " + what + " not rejected with '" + expected + "', got: " + msg);
         }
     };
@@ -1318,6 +1317,36 @@ YK_TEST(yklib_format1_and_mixed_archive_rejection) {
     YK_ASSERT_FALSE(yk::assembleYklibArchive(manifest, hir, nullptr, legacyImages, assembled, asmErr));
     YK_ASSERT_CONTAINS(asmErr, ".ykmeta");
 
+    // 旧普通版本、独立原型及 v1 容器下的旧节均保留真实字节，分别验证打包、运行时与编译器
+    const auto prior = legacyDir.parent_path() / "ykb13_abi30_suspend";
+    const auto previousArchive = readBinVec(prior / "plain.yklib");
+    expectYklibRejectedEverywhere("ABI 30 package", previousArchive, "archive has 30, expected " + std::to_string(YK_RUNTIME_ABI_VERSION), true, true, true);
+    for (const auto& part : splitYklibSections(previousArchive)) {
+        if (part.kind != YK_YKLIB_SEC_MANIFEST_CONTRACT && part.kind != YK_YKLIB_SEC_TYPED_HIR)
+            continue;
+        const bool isManifest = part.kind == YK_YKLIB_SEC_MANIFEST_CONTRACT;
+        const auto* expected = isManifest ? "manifest contract section version 1" : "Typed-HIR section version 1";
+        expectYklibRejectedEverywhere(expected, replaceSection(good, part.kind, part.arch, part.payload), expected, true, true, true);
+        YK_ASSERT_FALSE(yk::assembleYklibArchive(isManifest ? part.payload : manifest, isManifest ? hir : part.payload, nullptr, {}, assembled, asmErr));
+        YK_ASSERT_CONTAINS(asmErr, expected);
+        YK_ASSERT_CONTAINS(asmErr, "repack");
+    }
+    auto rejectArtifacts = [&](const std::string& base, const std::string& version, uint32_t abi) {
+        const auto bc = readBinVec(prior / (base + ".ykb"));
+        const auto image = readBinVec(prior / (base + ".ykn"));
+        expectYklibRejectedEverywhere(base, replaceSection(good, YK_YKLIB_SEC_BYTECODE, YK_YKLIB_ARCH_ANY, bc), "embedded .ykb format version " + version, true, true, true);
+        expectYklibRejectedEverywhere(base, replaceSection(good, YK_YKLIB_SEC_AOT_IMAGE, YK_YKLIB_ARCH_X64, image), "runtime ABI version " + std::to_string(abi), true, true, true);
+        YK_ASSERT_FALSE(yk::assembleYklibArchive(manifest, hir, &bc, {}, assembled, asmErr));
+        YK_ASSERT_CONTAINS(asmErr, version);
+        YK_ASSERT_CONTAINS(asmErr, "repack");
+        std::vector<yk::YklibAotImageInput> inputs{{YK_ARCH_X64, image}};
+        YK_ASSERT_FALSE(yk::assembleYklibArchive(manifest, hir, nullptr, inputs, assembled, asmErr));
+        YK_ASSERT_CONTAINS(asmErr, std::to_string(abi));
+        YK_ASSERT_CONTAINS(asmErr, "repack");
+    };
+    rejectArtifacts("plain", "13.0", 30u);
+    rejectArtifacts("paused", std::to_string(0x4D37u) + ".5", 0x4D370005u);
+
     // 5. 当前版 .ykn 自带 .ykmeta，文件与内存装载核对其 ABI 与模块名
     for (const auto& s : secs) {
         if (s.kind == YK_YKLIB_SEC_AOT_IMAGE) {
@@ -1325,6 +1354,233 @@ YK_TEST(yklib_format1_and_mixed_archive_rejection) {
             YK_ASSERT_EQ(ykrt_read_image_meta(s.payload.data(), s.payload.size(), &meta), YKRT_IMAGE_META_OK);
             YK_ASSERT_EQ(meta.abi_version, YK_RUNTIME_ABI_VERSION);
             YK_ASSERT_EQ(std::string(meta.module_name), std::string("legacypkg"));
+        }
+    }
+}
+
+YK_TEST(yklib_suspend_extension_default_slots) {
+    TempDirGuard tmp("archive_suspend_default_slots");
+    const auto lib = tmp.dir / "extlib";
+    const auto consumer = tmp.dir / "consumer";
+    const auto exe = fs::path(YK_DEFAULT_BIN_DIR) / "yani.exe";
+    writeLfFile(lib / "yaniko.module.yaml", "name: extlib\nversion: 1.0.0\n");
+    writeLfFile(lib / "src/Lib.yk", R"(namespace extlib
+
+public suspend fun <T> T.choose(fallback: T = this): T = fallback
+public suspend fun <T> applyDefault(action: suspend (T) -> Int, x: T, callback: suspend (T) -> Int = action): Int = callback(x)
+
+public class Holder<T>(val t: T) {
+    public suspend fun Int.plusD(x: Int = 42): Int = x
+    public suspend fun member(n: Int = 3): Int = n
+    public suspend fun run(): Int = 1.plusD() + member()
+}
+)");
+    auto packed = runCmdCapture(L"\"" + exe.wstring() + L"\" pack --bytecode-only \"" + lib.wstring() + L"\" --out \"" + (tmp.dir / "extlib.yklib").wstring() + L"\"");
+    if (packed.exitCode != 0)
+        throw test::TestFailure(packed.err + packed.out);
+    fs::remove_all(lib);
+
+    // 同时消费无接收器、单接收器和双接收器的默认值，包内指纹和调用点逻辑槽必须逐项一致
+    writeLfFile(consumer / "yaniko.module.yaml", "name: consumer\nversion: 1.0.0\ndependencies:\n    extlib: ../extlib.yklib\n");
+    writeLfFile(consumer / "src/Main.yk", R"(import extlib.*
+
+private suspend fun read(x: Int): Int = x
+public suspend fun entry(): Int {
+    val h = Holder<Int>(1)
+    return applyDefault<Int>(::read, h.run()) + 3.choose<Int>() + h.member()
+}
+)");
+    auto built = runCmdCapture(L"\"" + exe.wstring() + L"\" build \"" + consumer.wstring() + L"\" --bytecode --out \"" + (tmp.dir / "out").wstring() + L"\"");
+    if (built.exitCode != 0)
+        throw test::TestFailure(built.err + built.out);
+}
+
+YK_TEST(yklib_suspend_inferred_property_signatures) {
+    TempDirGuard tmp("archive_inferred_suspend");
+    const auto lib = tmp.dir / "lib";
+    const auto consumer = tmp.dir / "consumer";
+    const auto exe = fs::path(YK_DEFAULT_BIN_DIR) / "yani.exe";
+    writeLfFile(lib / "yaniko.module.yaml", "name: marker\nversion: 1.0.0\n");
+    writeLfFile(lib / "src/Lib.yk", R"(namespace marker
+
+private suspend fun ask(): Int = 3
+private fun getCallback(): suspend () -> Int = ::ask
+public val callback = ::ask
+public val factory = ::getCallback
+)");
+    auto packed = runCmdCapture(L"\"" + exe.wstring() + L"\" pack --bytecode-only \"" + lib.wstring() + L"\" --out \"" + (tmp.dir / "marker.yklib").wstring() + L"\"");
+    if (packed.exitCode != 0)
+        throw test::TestFailure(packed.err + packed.out);
+    fs::remove_all(lib);
+
+    // 两个私有声明均被裁剪，消费方只能通过推导属性的逻辑签名恢复直接和嵌套的挂起函数类型
+    writeLfFile(consumer / "yaniko.module.yaml", "name: consumer\nversion: 1.0.0\ndependencies:\n    marker: ../marker.yklib\n");
+    writeLfFile(consumer / "src/Main.yk", "import marker.*\npublic fun use() {\n    val direct = callback\n    val create = factory\n    val nested = create()\n    val nestedDirect = factory()\n}\n");
+    auto build = [&] { return runCmdCapture(L"\"" + exe.wstring() + L"\" build \"" + consumer.wstring() + L"\" --bytecode --out \"" + (tmp.dir / "out").wstring() + L"\""); };
+    auto ok = build();
+    if (ok.exitCode != 0)
+        throw test::TestFailure(ok.err + ok.out);
+    writeLfFile(consumer / "src/Main.yk", "import marker.*\npublic fun broken(): Int {\n    val create = factory\n    return create()()\n}\n");
+    auto bad = build();
+    YK_ASSERT_TRUE(bad.exitCode != 0);
+    YK_ASSERT_CONTAINS(bad.err + bad.out, "suspend");
+}
+
+YK_TEST(yklib_suspend_contract_and_sourceless_execution) {
+    yk_vm_install();
+    TempDirGuard tmp("archive_suspend");
+    const auto lib = tmp.dir / "lib";
+    const auto consumer = tmp.dir / "consumer";
+    const auto exe = fs::path(YK_DEFAULT_BIN_DIR) / "yani.exe";
+    writeLfFile(lib / "yaniko.module.yaml", "name: susplib\nversion: 1.0.0\ntargets: [x64, arm64]\n");
+    std::string libSource = R"(namespace susplib
+
+@Native("archive.pause")
+@PublishedApi
+internal suspend fun pauseOnce()
+
+@Native("archive.pause")
+private suspend fun aliasOnce()
+
+public suspend fun ask(): Int {
+    aliasOnce()
+    return 40
+}
+
+public suspend fun combine(action: suspend () -> Int): Int = action() + 1
+public inline suspend fun forward(value: Int): Int {
+    val p: suspend () -> Unit = ::pauseOnce
+    p()
+    return value + 1
+}
+
+public suspend fun <T> identity(value: T): T = value
+
+public interface Score {
+    public suspend operator fun invoke(n: Int = ask(), vararg labels: String): Int = n + labels.size
+}
+
+public class Relay<T : AnyRef>(public val tag: T) {
+    public inline suspend operator fun invoke(read: suspend () -> Int): Int = read()
+    public inline suspend fun <U : AnyRef> through(x: U): U = x
+}
+)";
+    writeLfFile(lib / "src/Lib.yk", libSource);
+    auto pack = [&](const fs::path& dir, const std::wstring& name, bool bytecodeOnly = false) {
+        const auto out = tmp.dir / (name + L".yklib");
+        const auto args = bytecodeOnly ? L" --bytecode-only" : L"";
+        auto result = runCmdCapture(L"\"" + exe.wstring() + L"\" pack \"" + dir.wstring() + L"\"" + args + L" --out \"" + out.wstring() + L"\"");
+        if (result.exitCode != 0)
+            throw test::TestFailure("pack suspend archive failed: " + result.err + result.out);
+        return readBinVec(out);
+    };
+    const auto provider = pack(lib, L"susplib");
+
+    // 仅移除泛型所有者上内联方法的挂起能力。即使消费方未调用该方法，混装的模板也必须拒绝
+    const auto through = libSource.find("suspend fun <U : AnyRef> through");
+    YK_ASSERT_TRUE(through != std::string::npos);
+    libSource.erase(through, sizeof("suspend ") - 1u);
+    writeLfFile(lib / "src/Lib.yk", libSource);
+    const auto ordinary = splitYklibSections(pack(lib, L"ordinary", true));
+    const auto typed = std::ranges::find(ordinary, YK_YKLIB_SEC_TYPED_HIR, &YklibSection::kind);
+    YK_ASSERT_TRUE(typed != ordinary.end());
+    const auto mixed = replaceSection(provider, typed->kind, typed->arch, typed->payload);
+    const std::string unused = "fun main(): Int = 42\n";
+    bool ok = false;
+    const auto validDiag = compileAgainstYklib(provider, ok, "susplib", unused);
+    if (!ok)
+        throw test::TestFailure("valid unused suspend template rejected: " + validDiag);
+    const auto mismatch = compileAgainstYklib(mixed, ok, "susplib", unused);
+    YK_ASSERT_FALSE(ok);
+    YK_ASSERT_CONTAINS(mismatch, "body contract fingerprint mismatch");
+    fs::remove_all(lib);
+    yk::YklibLoadedPackage loaded;
+    std::string err;
+    if (!yk::validateAndLoadYklib(provider.data(), provider.size(), "susplib", loaded, err))
+        throw test::TestFailure(err);
+    YK_ASSERT_EQ(getLeU32At(provider, 8u), 1u);
+    YK_ASSERT_TRUE(loaded.hasBytecode && loaded.aotImages.size() == 2u);
+    YK_ASSERT_TRUE(loaded.manifest.nativeRequirements.size() == 1u && loaded.manifest.nativeRequirements[0].isSuspend);
+    YK_ASSERT_TRUE(std::ranges::any_of(loaded.files, [](const auto& f) { return f.ast.usesSuspend; }));
+
+    // 只翻转清单中原生能力并重算封装校验和，仍须识别与嵌入代码的冲突
+    auto sections = splitYklibSections(provider);
+    const auto manifestSection = std::ranges::find(sections, YK_YKLIB_SEC_MANIFEST_CONTRACT, &YklibSection::kind);
+    YK_ASSERT_TRUE(manifestSection != sections.end());
+    auto& manifest = manifestSection->payload;
+    const std::string nativeName = "archive.pause";
+    auto it = std::search(manifest.begin(), manifest.end(), nativeName.begin(), nativeName.end());
+    YK_ASSERT_TRUE(it != manifest.end() && static_cast<size_t>(manifest.end() - it) > nativeName.size() + 1u);
+    auto& suspendBit = it[nativeName.size() + 1u];
+    YK_ASSERT_EQ(suspendBit, 1u);
+    suspendBit = 0u;
+    auto altered = rebuildYklib(provider, sections);
+    yk::YklibLoadedPackage rejected;
+    YK_ASSERT_FALSE(yk::validateAndLoadYklib(altered.data(), altered.size(), "susplib", rejected, err));
+    YK_ASSERT_CONTAINS(err, "native requirement mismatch");
+
+    writeLfFile(consumer / "yaniko.module.yaml", "name: consumer\nversion: 1.0.0\ntargets: [x64, arm64]\ndependencies:\n    susplib: ../susplib.yklib\n");
+    writeLfFile(consumer / "src/Main.yk", R"(import susplib.*
+private class Direct : Score
+private class Wrapped(next: Score) : Score by next
+
+public suspend fun packed(): Int {
+    val direct = Direct()
+    val delegated = Wrapped(direct)
+    val a = direct()
+    val b = delegated()
+    return if (a == b) delegated(a, "one", "two") else -1
+}
+
+public suspend fun read(): Int {
+    val relay = Relay("x")
+    if (relay.through("abc") != "abc") return -1
+    return relay { identity(forward(combine { ask() })) }
+}
+)");
+    const auto app = pack(consumer, L"consumer");
+    yk::YklibManifestContract appManifest;
+    YK_ASSERT_TRUE(yk::inspectYklibManifest(app.data(), app.size(), appManifest, err));
+    YK_ASSERT_TRUE(appManifest.nativeRequirements.empty());
+    // 消费方无挂起关键字，函数引用的能力全部来自无源码依赖
+    writeLfFile(consumer / "src/Main.yk", "import susplib.*\nprivate fun factory() = ::ask\npublic fun consume() { val f = factory() }\n");
+    auto implicit = runCmdCapture(L"\"" + exe.wstring() + L"\" build \"" + consumer.wstring() + L"\" --bytecode --out \"" + (tmp.dir / "factory").wstring() + L"\"");
+    if (implicit.exitCode != 0)
+        throw test::TestFailure("compile imported suspend function reference failed: " + implicit.err + implicit.out);
+    writeLfFile(consumer / "src/Main.yk", "import susplib.ask\npublic fun broken(): Int = ask()\n");
+    auto bad = runCmdCapture(L"\"" + exe.wstring() + L"\" build \"" + consumer.wstring() + L"\" --bytecode --out \"" + (tmp.dir / "bad").wstring() + L"\"");
+    YK_ASSERT_TRUE(bad.exitCode != 0);
+    YK_ASSERT_CONTAINS(bad.err + bad.out, "suspend");
+
+    // 双包无源码、双后端混合：挂起穿过泛型、内联、跨模块调用和闭包，再由宿主恢复
+    for (int libAot : {0, 1}) {
+        for (int appAot : {0, 1}) {
+            std::unique_ptr<YkSpace, decltype(&yk_space_destroy)> space(yk_space_create(), yk_space_destroy);
+            auto* sp = space.get();
+            YK_ASSERT_EQ(yk_space_register_std_natives(sp), YK_OK);
+            YK_ASSERT_EQ(yk_space_load_module_file(sp, appAot ? YK_STD_YKN_PATH : YK_STD_YKB_PATH, nullptr, 0u), YK_OK);
+            const YkHostFuncSig pauseSig{0u, 0u, nullptr, "Unit"};
+            auto yield = [](YkSpace*, void*, YkSuspendCall* call, void*, void*) { return yk_suspend_yield(call); };
+            YK_ASSERT_EQ(yk_space_bind_suspend(sp, "archive.pause", yield, nullptr, nullptr, &pauseSig), YK_OK);
+            YK_ASSERT_EQ(yk_space_load_yklib(sp, provider.data(), provider.size(), libAot, nullptr, 0u), YK_OK);
+            YK_ASSERT_EQ(yk_space_load_yklib(sp, app.data(), app.size(), appAot, nullptr, 0u), YK_OK);
+            const YkHostFuncSig intSig{0u, 0u, nullptr, "Int"};
+            // read 先后经私有别名和跨模块内联的 @PublishedApi 调用，packed 两次在调用点求值接口默认实参
+            for (const auto* entry : {"read", "packed"}) {
+                YkTask* task = nullptr;
+                YK_ASSERT_EQ(yk_space_start_task(sp, "consumer", entry, &intSig, nullptr, 0u, &task), YK_OK);
+                for (int i = 0; i < 2; ++i) {
+                    YkTaskState state{};
+                    YK_ASSERT_EQ(yk_task_state(sp, task, &state), YK_OK);
+                    YK_ASSERT_EQ(state, YK_TASK_READY);
+                    YK_ASSERT_EQ(yk_gc_collect(sp), YK_OK);
+                    YK_ASSERT_EQ(yk_task_step(sp, task), YK_OK);
+                }
+                int32_t value = 0;
+                YK_ASSERT_EQ(yk_task_result(sp, task, &value, sizeof(value)), YK_OK);
+                YK_ASSERT_EQ(value, 42);
+                YK_ASSERT_EQ(yk_task_release(sp, task), YK_OK);
+            }
         }
     }
 }

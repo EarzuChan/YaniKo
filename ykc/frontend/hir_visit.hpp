@@ -5,10 +5,70 @@
 namespace yk {
 std::unique_ptr<HirExpr> cloneHir(const HirExpr& src);
 
+// 与普通 Call / VirtualCall 共用绑定结果，枚举时不改动求值顺序和左值的读写位置
+struct HirImplicitSite {
+    HirImplicitCall kind;
+    size_t index;
+    SourceLoc loc;
+    uint32_t funcId;
+    size_t arity;
+    uint64_t ifaceHash;
+    uint32_t slot;
+};
+
+template <class N, class F> void visitImplicitCalls(const N& node, const HirModule& mod, const TypeTable& types, F&& visit) {
+    using K = HirImplicitCall;
+    auto add = [&](K kind, size_t index, SourceLoc loc, uint32_t id, size_t arity, uint64_t hash = 0, uint32_t slot = 0) {
+        if (id != INVALID_LIR_ID || (hash && slot != INVALID_LIR_ID))
+            visit(HirImplicitSite{kind, index, loc, id, arity, hash, slot});
+    };
+    if constexpr (std::is_same_v<N, HirStmt>) {
+        add(K::Operator, 0, node.loc, node.operatorFuncId, node.kind == HirStmt::Kind::IncDec ? 1u : 2u, node.operatorIfaceHash, node.operatorSlotIdx);
+        add(K::ListSize, 0, node.loc, node.forListSizeGetterFn, 1);
+        add(K::ListGet, 0, node.loc, node.forListGetFn, 2);
+        add(K::Iterator, 0, node.loc, node.forIteratorFn, 1, node.forIteratorIfaceHash, node.forIteratorSlotIdx);
+        add(K::HasNext, 0, node.loc, node.forHasNextFn, 1, node.forHasNextIfaceHash, node.forHasNextSlotIdx);
+        add(K::Next, 0, node.loc, node.forNextFn, 1, node.forNextIfaceHash, node.forNextSlotIdx);
+        for (size_t i = 0; i < node.destructureItems.size(); ++i) {
+            const auto& part = node.destructureItems[i];
+            if (!part.isWildcard)
+                add(K::Component, i, part.loc, part.componentFuncId, 1);
+        }
+    } else {
+        static_assert(std::is_same_v<N, HirLValue>);
+        auto receiver = node.rootKind == HirLValue::RootKind::DelegatedLocal ? 1u : 0u;
+        if (!node.storeOnly || !node.steps.empty())
+            add(K::DelegateGet, 0, node.loc, node.delegateGetFuncId, receiver);
+        size_t stop = 0;
+        if (node.steps.size() > 1 || node.delegateSetFuncId != INVALID_LIR_ID) {
+            for (size_t i = node.steps.size(); i > 0; --i) {
+                if (mod.stopsWriteback(node, i - 1, types)) {
+                    stop = i;
+                    break;
+                }
+            }
+        }
+        if (!stop)
+            add(K::DelegateSet, 0, node.loc, node.delegateSetFuncId, receiver + 1u);
+        for (size_t i = 0; i < node.steps.size(); ++i) {
+            const auto& step = node.steps[i];
+            if (!node.storeOnly || i + 1 != node.steps.size())
+                add(K::Get, i, step.loc, step.getterFuncId, 1 + step.indexArgs.size(), step.getterIfaceHash, step.getterSlotIdx);
+            if (i + 1 >= stop)
+                add(K::Set, i, step.loc, step.setterFuncId, 2 + step.indexArgs.size(), step.vcallIfaceHash, step.setterSlotIdx);
+        }
+    }
+}
+
 // 只枚举所有权边。克隆时额外传入已按原形状分配的目标，成对访问槽位。
 // 这是结构顺序；有求值语义的操作由调用方指定访问策略。
 template <bool skipNestedDefaults = false, class N, class F, class... D> void hirChildren(N& n, F&& visit, D&... dst) {
     using T = std::remove_const_t<N>;
+    if constexpr (std::is_base_of_v<HirImplicitCaller, T>) {
+        if (n.implicitArgs)
+            for (size_t i = 0; i < n.implicitArgs->size(); ++i)
+                visit((*n.implicitArgs)[i].value, (*dst.implicitArgs)[i].value...);
+    }
     if constexpr (std::is_same_v<T, HirExpr>) {
         visit(n.object, dst.object...);
         visit(n.indexExpr, dst.indexExpr...);

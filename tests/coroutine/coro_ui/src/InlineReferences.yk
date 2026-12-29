@@ -1,0 +1,50 @@
+namespace coro_ui
+
+private suspend fun visitStep(index: Int): Int {
+    log(index)
+    pauseNow()
+    return index
+}
+
+private class BoundStep(val index: Int) {
+    suspend fun read(): Int {
+        visitStep(4)
+        return index
+    }
+}
+
+private suspend fun selectStep(index: Int): BoundStep = BoundStep(visitStep(index))
+
+private inline suspend fun readTwice(read: suspend () -> Int, unused: suspend () -> Int, later: Int): Int =
+    read() * 100 + later * 10 + read()
+
+public suspend fun boundReferences(): Int {
+    clear()
+    defer { log(9) }
+    return readTwice(selectStep(1)::read, selectStep(2)::read, visitStep(3))
+}
+
+private inline suspend fun useDefault(block: () -> Int, next: () -> Int = { block() }, value: Int = next()): Int = value
+
+private class CapturedStep(var index: Int)
+
+private suspend fun useCapture(x: Int, step: CapturedStep, value: Int = if (x > 0) {
+    suspend fun nested(): Int = visitStep(x)
+    step.index = nested()
+    step.index
+} else 0): Int = value
+
+public suspend fun forwardedDefaults(): Int {
+    clear()
+    val kept = 7
+    defer { log(kept) }
+    val first = useDefault({ visitStep(1) })
+    val second = useCapture(first + 1, CapturedStep(0))
+    suspend fun selected(): Int = second
+    suspend fun combined(x: Int = selected(), y: Int = kept * 100 + first * 10 + x): Int = y
+    if (first > 0) {
+        val first = 9
+        return combined()
+    }
+    return 0
+}

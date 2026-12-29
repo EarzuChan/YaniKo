@@ -16,6 +16,7 @@ extern "C" {
 #define ykvm_retire_loaded_module ykvm_fault_retire_loaded_module
 #define ykvm_invoke_entry ykvm_fault_invoke_entry
 #define ykvm_materialize_native_global ykvm_fault_materialize_native_global
+#define ykvm_bind_natives ykvm_fault_bind_natives
 #define ykvm_hot_replace_modules ykvm_fault_hot_replace_modules
 #endif
 
@@ -41,6 +42,10 @@ typedef struct YkVmTrampolineTarget {
     uint32_t func_idx;
     uint8_t prepend_env;
 } YkVmTrampolineTarget;
+
+#ifndef __cplusplus
+_Static_assert(offsetof(YkVmTrampolineTarget, func_idx) == offsetof(YkVmClosureCtxHeader, func_idx), "VM closure target must match its shared header");
+#endif
 
 typedef struct YkVmBoundImport {
     uint8_t is_aot;
@@ -149,6 +154,7 @@ static inline uint64_t vm_expected_ref_type_id(const YkTypeDesc* td) {
 void ykvm_free_loaded_module(YkVmLoadedModule* lm);
 void ykvm_retire_loaded_module(YkVmSpaceState* st, YkVmLoadedModule* lm);
 YkStatus ykvm_invoke_entry(YkSpace* space, YkVmSpaceState* st, YkVmLoadedModule* lm, uint32_t fn_idx, void* args, void* ret, int32_t* out_int_ret);
+YkStatus ykvm_bind_natives(YkSpace* space, const YkVmModule* mod, YkBoundNative** out_natives);
 /* 物化单个 @Native val 槽并维护就绪状态（首次装载与热替换新增项共用） */
 YkStatus ykvm_materialize_native_global(YkSpace* space, YkVmLoadedModule* lm, uint32_t gi);
 YkStatus ykvm_hot_replace_modules(YkSpace* space, void* vm_state, const YkBytecodePatch* patches, size_t patch_count, const YkProvenBodyTransition* transitions, size_t transition_count);

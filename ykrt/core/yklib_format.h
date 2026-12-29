@@ -27,9 +27,13 @@ extern "C" {
 
 /* 与 compiler.h / plugin.h / ykb_format.h 编译期静态核对一致的期望 ABI 常量 */
 #define YK_YKLIB_EXPECTED_COMPILER_ABI 1u
-/* 内嵌 .ykb 可接受的最高次版本（随 .ykb 3.0 同步，.yklib 容器格式不变） */
+/* 内嵌 .ykb 可接受的最高次版本 */
 #define YK_YKLIB_EXPECTED_YKB_MINOR 0u
 #define YK_YKLIB_EXPECTED_PLUGIN_ABI 7u
+
+/* 容器仍为 v1，清单与模板各自版本化，避免在当前包头下混入丢失挂起能力的旧节 */
+#define YK_YKLIB_MANIFEST_SEC_VERSION 2u
+#define YK_YKLIB_TYPED_HIR_SEC_VERSION 2u
 
 /* .yklib 节类型与架构标记 */
 #define YK_YKLIB_SEC_MANIFEST_CONTRACT 1u

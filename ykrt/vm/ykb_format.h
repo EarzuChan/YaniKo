@@ -2,7 +2,6 @@
 #define YKRT_VM_YKB_FORMAT_H
 
 #include "yaniko/aot.h"
-#include "yaniko/detail/coroutine.h"
 
 #include <stdint.h>
 
@@ -17,7 +16,7 @@ extern "C" {
 #define YK_YKB_MAGIC_3 0x21u
 
 #define YK_YKB_FORMAT_MAJOR YK_BYTECODE_MAJOR_VERSION
-/* 13.0 引入具体类型上下文、声明投影与完整调用契约 */
+/* 14.0 将挂起能力、原生调用和恢复点纳入统一契约 */
 #define YK_YKB_FORMAT_MINOR 0u
 
 /* 对象守卫种类：成员核验构造与来源状态，字段只核验构造状态 */
@@ -62,6 +61,9 @@ typedef enum YkYkbFuncMigKind {
 #define YK_YKB_FFLAG_AMBIG_CAPTURE (1u << 2)
 #define YK_YKB_FFLAG_UNPROVEN_CONTRACT (1u << 3)
 #define YK_YKB_FFLAG_UNPROVEN_BODY (1u << 4)
+#define YK_YKB_FFLAG_IS_SUSPEND (1u << 5)
+#define YK_YKB_FFLAG_KEEPS_RECEIVER_LOCAL (1u << 6)
+#define YK_YKB_FFLAGS (YK_YKB_FFLAG_IS_IMPORTED | YK_YKB_FFLAG_IS_PRELUDE | YK_YKB_FFLAG_AMBIG_CAPTURE | YK_YKB_FFLAG_UNPROVEN_CONTRACT | YK_YKB_FFLAG_UNPROVEN_BODY | YK_YKB_FFLAG_IS_SUSPEND | YK_YKB_FFLAG_KEEPS_RECEIVER_LOCAL)
 
 typedef enum YkVmExtParamMode {
     YK_EXT_PARAM_VALUE = 0,
@@ -214,22 +216,10 @@ typedef enum YkOpcode {
     YK_OP_OWNER_CONTEXT,
     YK_OP_COMPOSE_CONTEXT,
 
-    /* 仅实验版本可解码，imm32 为非零状态号，等待时 a 为凭据寄存器 */
+    /* 挂起调用后紧跟检查点，imm32 为非零状态号 */
     YK_OP_CORO_CHECK = 0xE0,
     YK_OP_CORO_CANCEL
 } YkOpcode;
-
-typedef enum YkCoroCheckKind {
-    YK_CHECK_CALL,
-    YK_CHECK_YIELD,
-    YK_CHECK_WAIT
-} YkCoroCheckKind;
-
-typedef enum YkCoroFunctionKind {
-    YK_CORO_FN_ORDINARY,
-    YK_CORO_FN_SUSPEND,
-    YK_CORO_FN_ENTRY
-} YkCoroFunctionKind;
 
 static inline uint64_t yk_encode_insn_abc(uint8_t op, uint8_t subop, uint16_t a, uint16_t b, uint16_t c) {
     return (uint64_t)op | ((uint64_t)subop << 8u) | ((uint64_t)a << 16u) | ((uint64_t)b << 32u) | ((uint64_t)c << 48u);

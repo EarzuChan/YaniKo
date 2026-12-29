@@ -8,7 +8,7 @@ yk::HirModule compileSingleWithStd(const std::string& src, yk::DiagnosticEngine&
     return checkWithStd("app", "app.yk", {{"app", "app.yk", false, true, src}}, diag);
 }
 
-void assertCompileFails(const std::string& src, const std::string& expectedSubstr, const char* caseLabel) {
+void assertCompileFails(const std::string& src, const std::string& expectedSubstr, const std::string& caseLabel) {
     yk::DiagnosticEngine diag("neg.yk");
     (void)compileSingleWithStd(src, diag);
     if (!diag.hasErrors()) {
@@ -74,6 +74,12 @@ fun runNested(): Int {
 YK_TEST(suspend_parser_and_declaration_contracts) {
     // 正向：顶层 / 扩展 / 成员 / override / 局部 fun / 匿名 object 方法 / inline mutating / operator invoke / 函数类型语法
     assertCompileOkAndVerified(R"(
+@Native("actions.pause")
+suspend fun pause()
+
+@Native("actions.read")
+suspend fun readToken(id: ULong): Long
+
 interface AsyncRunner {
     suspend fun step(v: Int): Int
 }
@@ -84,7 +90,7 @@ fun interface SuspendSam {
 
 class Worker : AsyncRunner {
     public override suspend fun step(v: Int): Int {
-        __yk_proto_yield()
+        pause()
         return v + 1
     }
 
@@ -93,14 +99,14 @@ class Worker : AsyncRunner {
 
 struct Counter(var value: Int) {
     inline mutating suspend fun bump(d: Int): Int {
-        __yk_proto_yield()
+        pause()
         value = value + d
         return value
     }
 }
 
 suspend fun Int.asyncDouble(): Int {
-    val tok = __yk_proto_wait_token(7uL)
+    val tok = readToken(7uL)
     return this * 2 + tok.toInt()
 }
 
@@ -110,7 +116,7 @@ suspend fun testLocalAndAnon(
     fn3: (suspend () -> Int)?
 ): Int {
     suspend fun localStep(x: Int): Int {
-        __yk_proto_yield()
+        pause()
         return x + 10
     }
     val obj = object : AsyncRunner {
@@ -133,15 +139,17 @@ suspend fun testLocalAndAnon(
     assertCompileFails("fun bad(x: suspend Int) {}", "only modify a function type", "suspend_non_func_type");
     assertCompileFails("fun bad(x: suspend (() -> Int)) {}", "cannot wrap a parenthesized function type", "suspend_wrap_paren_fn");
 
-    // 反向：禁止声明在 ctor / init / 属性 / @Native / @External / @Test / main / 非 inline mutating / 非 invoke operator / typealias
+    // 反向：同步边界、不能独立挂起的可变接收者和不允许的声明组合
     assertCompileFails("class C { suspend constructor() {} }", "not allowed on constructors", "suspend_ctor");
     assertCompileFails("class C { suspend init {} }", "invalid modifier on 'init' block", "suspend_init");
     assertCompileFails("suspend val x: Int = 1", "invalid modifier on variable declaration", "suspend_global_val");
     assertCompileFails("class C { suspend var x: Int = 1 }", "only allowed on functions", "suspend_member_var");
     assertCompileFails("fun f() { suspend val x = 1 }", "only allowed on functions", "suspend_local_val");
     assertCompileFails("suspend typealias Fn = () -> Unit", "invalid modifier on 'typealias'", "suspend_typealias");
-    assertCompileFails("@Native(\"foo\")\nsuspend fun foo()", "cannot be marked 'suspend'", "suspend_native");
+    assertCompileFails("@Native(\"foo\")\ninline suspend fun foo()", "cannot be 'inline'", "suspend_native_inline");
     assertCompileFails("@External(\"kernel32.dll\")\nsuspend fun foo()", "cannot be marked 'suspend'", "suspend_external");
+    assertCompileFails("@External(\"test.dll\")\nfun bad(vararg xs: Int): Int\nsuspend fun call(): Int = bad(1, 2)", "@External functions cannot have a 'vararg' parameter", "suspend_caller_external_vararg");
+    assertCompileFails("@External(\"test.dll\")\nfun bad(@Pointer vararg xs: Int)", "@External functions cannot have a 'vararg' parameter", "external_pointer_vararg");
     assertCompileOkAndVerified("annotation class Test\n@Test\nsuspend fun t() {}", "user_annotation_identity");
     assertCompileFails("suspend fun main() {}", "cannot be marked 'suspend'", "suspend_main");
     assertCompileFails("struct S(var x: Int) { mutating suspend fun f() {} }", "non-inline 'mutating' function", "suspend_mutating_non_inline");
@@ -161,13 +169,15 @@ fun interface AsyncAction {
 
 inline fun <T> inlineRun(block: () -> T): T = block()
 
+suspend fun pause() {}
+
 suspend fun leaf(x: Int): Int {
-    __yk_proto_yield()
+    pause()
     return x + 1
 }
 
 suspend fun <T> genericSuspend(x: T): T {
-    __yk_proto_yield()
+    pause()
     return x
 }
 
@@ -209,8 +219,8 @@ suspend fun caller(optFn: (suspend () -> Int)?): Int {
     assertCompileFails("suspend fun s() {}\nclass C { init { s() } }", "only allowed from a suspend function", "call_from_init");
     assertCompileFails("suspend fun s(): Int = 1\nclass C(val x: Int = s())\nfun make() = C()", "only allowed from a suspend function", "call_from_ctor_default");
     assertCompileFails("suspend fun s(): Int = 1\nclass C { val p: Int get() = s() }", "only allowed from a suspend function", "call_from_getter");
-    assertCompileFails("fun f() { __yk_proto_yield() }", "only allowed from a suspend function", "builtin_yield_non_suspend");
-    assertCompileFails("fun f() { val x = __yk_proto_wait_token(1uL) }", "only allowed from a suspend function", "builtin_wait_non_suspend");
+    assertCompileFails("@Native(\"actions.pause\")\nsuspend fun pause()\nfun f() { pause() }", "only allowed from a suspend function", "native_suspend_from_sync");
+    assertCompileFails("@Native(\"actions.pause\")\nsuspend fun pause()\nfun f() { val x: () -> Unit = ::pause }", "no matching overload", "native_suspend_as_sync_reference");
 
     // 反向：defer 与 defer + inline lambda 禁止挂起调用
     assertCompileFails("suspend fun s() {}\nsuspend fun f() { defer { s() } }", "not allowed inside 'defer'", "call_in_defer");
@@ -237,6 +247,7 @@ YK_TEST(suspend_plugin_declaration_and_nested_signatures) {
     const std::string source = R"(
 fun plain(f: () -> Int): Int = f()
 suspend fun inspect(first: () -> Int, next: suspend (Int) -> Int, f: (suspend () -> Int)?, g: () -> suspend () -> Int): Int = next(first())
+suspend fun <T> receiver(f: suspend String.(T) -> T): suspend String.(T) -> T = f
 )";
     auto inspect = [](const YkPluginApi* api, YkPluginContext pass, void*) -> int {
         unsigned checked = 0;
@@ -247,23 +258,35 @@ suspend fun inspect(first: () -> Int, next: suspend (Int) -> Int, f: (suspend ()
                 return 0;
             if (info.kind != YK_NODE_FUNCTION || info.is_dependency)
                 continue;
-            bool suspends = std::string_view(info.name) == "inspect";
-            if (!!(info.bits & YK_CORO_FUNCTION_SUSPEND) != suspends || std::string_view(info.type_name) != "Int")
+            const std::string_view name(info.name);
+            const bool receiver = name == "receiver";
+            const bool suspends = name != "plain";
+            const std::string_view result = receiver ? "suspend String.(T)->T" : "Int";
+            if (!!(info.bits & YK_CORO_FUNCTION_SUSPEND) != suspends || std::string_view(info.type_name) != result)
                 return api->error(pass, fn, "inconsistent declaration");
             const char* expected[] = {"()->Int", "suspend (Int)->Int", "(suspend ()->Int)?", "()->suspend ()->Int"};
             size_t param = 0;
+            bool body = false;
             for (size_t j = 0; j < info.child_count; ++j) {
                 YkNodeInfo item{};
                 if (!api->inspect(pass, api->child(pass, fn, j), &item))
                     return 0;
-                if (item.kind == YK_NODE_PARAMETER && (param >= std::size(expected) || std::string_view(item.type_name) != expected[param++]))
-                    return api->error(pass, fn, "inconsistent function parameter");
+                if (item.kind == YK_NODE_PARAMETER) {
+                    if (param >= std::size(expected) || std::string_view(item.type_name) != (receiver ? result : expected[param]))
+                        return api->error(pass, fn, "inconsistent function parameter");
+                    ++param;
+                }
+                if (receiver && item.kind == YK_NODE_EXPRESSION) {
+                    if (std::string_view(item.type_name) != result || item.resolution != YK_TYPE_DEPENDENT)
+                        return api->error(pass, fn, "inconsistent receiver function expression");
+                    body = true;
+                }
             }
-            if (param != (suspends ? 4u : 1u))
+            if (param != (name == "inspect" ? 4u : 1u) || (receiver && !body))
                 return 0;
             ++checked;
         }
-        return checked == 2;
+        return checked == 3;
     };
     YkPluginPass pass{YK_PLUGIN_ABI_VERSION, "contract", "inspect", inspect, nullptr};
     YkSourceFile file{"Inspect.yk", source.data(), source.size()};
@@ -272,6 +295,90 @@ suspend fun inspect(first: () -> Int, next: suspend (Int) -> Int, f: (suspend ()
     YK_ASSERT_TRUE(result);
     if (!yk_compile_succeeded(result.get()))
         throw test::TestFailure(yk_compile_diag_at(result.get(), 0)->message);
+}
+
+YK_TEST(suspend_plugin_vararg_parameter_projection) {
+    const std::string source = R"(
+suspend fun echo(vararg xs: Int): List<Int> = xs
+suspend fun relay(xs: List<Int>): List<Int> = xs
+suspend fun route(first: List<Int>, vararg xs: Int): List<Int> = relay(first)
+suspend fun <T> collect(vararg xs: T): List<T> = xs
+)";
+    auto rewrite = [](const YkPluginApi* api, YkPluginContext pass, void*) -> int {
+        YkHandle echo = 0, relay = 0, route = 0;
+        unsigned checked = 0;
+        for (size_t i = 0; i < api->count(pass, 0); ++i) {
+            auto fn = api->child(pass, 0, i);
+            YkNodeInfo info{};
+            if (!api->inspect(pass, fn, &info))
+                return 0;
+            if (info.kind != YK_NODE_FUNCTION || info.is_dependency)
+                continue;
+            const std::string_view name(info.name);
+            if (name == "echo")
+                echo = fn;
+            else if (name == "relay")
+                relay = fn;
+            else if (name == "route")
+                route = fn;
+            const bool generic = name == "collect";
+            for (size_t j = 0; j < info.child_count; ++j) {
+                YkNodeInfo item{};
+                if (!api->inspect(pass, api->child(pass, fn, j), &item))
+                    return 0;
+                if (item.kind != YK_NODE_PARAMETER || std::string_view(item.name) != "xs")
+                    continue;
+                if (std::string_view(item.type_name) != (generic ? "List<T>" : "List<Int>") || item.resolution != (generic ? YK_TYPE_DEPENDENT : YK_TYPE_KNOWN))
+                    return api->error(pass, fn, "inconsistent packed parameter type");
+                ++checked;
+            }
+        }
+        if (!echo || !relay || !route || checked != 4)
+            return 0;
+        // 函数体读取列表，构造的调用直接传入列表，参数重定向也须保留同一个类型
+        auto packed = api->make(pass, echo, YK_BUILD_PARAMETER, 0, 0, nullptr, 0);
+        auto values = api->make(pass, relay, YK_BUILD_PARAMETER, 0, 0, nullptr, 0);
+        auto call = api->make(pass, relay, YK_BUILD_CALL, 0, echo, &values, 1);
+        return packed && call && api->install(pass, echo, YK_BODY_REPLACE, packed, 0) && api->install(pass, relay, YK_BODY_REPLACE, call, 0) && api->redirect_argument(pass, route, 0, 1);
+    };
+    YkPluginPass pass{YK_PLUGIN_ABI_VERSION, "contract", "vararg", rewrite, nullptr};
+    YkSourceFile file{"Packed.yk", source.data(), source.size()};
+    YkCompileModuleOptions options{"packed", &file, 1, nullptr, 0, YK_COMPILE_BYTECODE, YK_ARCH_X64};
+    std::unique_ptr<YkCompileResult, decltype(&yk_compile_result_destroy)> result(yk_compile_with_plugins(&options, &pass, 1), yk_compile_result_destroy);
+    YK_ASSERT_TRUE(result);
+    if (!yk_compile_succeeded(result.get()))
+        throw test::TestFailure(yk_compile_diag_at(result.get(), 0)->message);
+}
+
+YK_TEST(suspend_hir_rejects_native_callback_contract_changes) {
+    yk::HirModule mod;
+    mod.usesSuspend = true;
+    auto i = mod.types.intType();
+    auto normal = mod.types.internFunction({i}, i);
+    auto suspend = mod.types.internFunction({i}, i, false, true);
+    auto receiver = mod.types.internFunction({i}, i, true);
+    auto& fn = mod.functions.emplace_back();
+    fn.name = "wrap";
+    fn.returnType = mod.types.anyRefType();
+    fn.isExprBody = true;
+    fn.params.emplace_back();
+    fn.body = std::make_unique<yk::HirExpr>();
+    fn.body->kind = yk::HirExpr::Kind::CallbackAlloc;
+    fn.body->type = fn.returnType;
+    fn.body->operand = std::make_unique<yk::HirExpr>();
+    fn.body->operand->kind = yk::HirExpr::Kind::ParamRef;
+    fn.body->operand->symbolId = 0;
+    auto verify = [&](yk::TypeId actual, yk::TypeId declared) {
+        fn.params[0].type = actual;
+        fn.body->operand->type = actual;
+        fn.body->castTargetType = declared;
+        yk::DiagnosticEngine diag("callback.yk");
+        return yk::verifyHir(mod, diag);
+    };
+    YK_ASSERT_TRUE(verify(normal, normal));
+    YK_ASSERT_FALSE(verify(suspend, suspend));
+    YK_ASSERT_FALSE(verify(suspend, normal));
+    YK_ASSERT_FALSE(verify(receiver, receiver));
 }
 
 YK_TEST(suspend_hir_rejects_inconsistent_bindings) {
@@ -338,33 +445,124 @@ suspend fun run(): Int = forwarded { consume(wrap(::plain)) }
     assertCompileFails("fun bad(f: (suspend () -> Int)?): Int = f?.invoke() ?: 1", "only allowed from a suspend", "safe_call_boundary");
     assertCompileFails("interface I { suspend fun run() }\nfun bad(i: I) { i.run() }", "only allowed from a suspend", "interface_boundary");
     assertCompileFails("interface I { suspend fun run() }\ninterface J { fun run() }\ninterface Bad : I, J", "incompatible inherited suspend", "multiple_inheritance");
-    assertCompileFails("inline fun late(b: () -> Unit) { defer { b() } }\nsuspend fun bad() { late { __yk_proto_yield() } }", "inside 'defer'", "deferred_invocation");
+    assertCompileFails("inline fun late(b: () -> Unit) { defer { b() } }\nsuspend fun pause() {}\nsuspend fun bad() { late { pause() } }", "inside 'defer'", "deferred_invocation");
+    assertCompileFails("inline fun late(b: () -> Unit) { defer { b() } }\ninline suspend fun pause() {}\nval bad: suspend () -> Unit = { late { pause() } }", "inside 'defer'", "global_suspend_lambda_with_deferred_invocation");
     assertCompileFails(R"(inline fun late(b: () -> Unit) { defer { b() } }
 inline fun relay(b: () -> Unit) { late(b) }
 inline suspend fun empty() {}
 suspend fun bad() { relay { empty() } })",
                        "inside 'defer'", "transitive_inline_leaf_erased");
     assertCompileFails("fun bad(f: (suspend () -> Int)?): Int = f()", "nullable function", "unchecked_nullable");
-    assertCompileFails("inline fun escape(b: () -> Unit): () -> Unit = { b() }\nsuspend fun bad() { escape { __yk_proto_yield() } }", "cannot capture inline", "escape");
-    assertCompileFails("@Native(\"f\")\nfun f(x: suspend () -> Int)", "suspend function types", "native_suspend_parameter");
-    assertCompileFails("@Native(\"f\")\nfun f(): (() -> (suspend () -> Int)?)", "suspend function types", "native_nested_suspend_result");
+    assertCompileFails("inline fun escape(b: () -> Unit): () -> Unit = { b() }\nsuspend fun pause() {}\nsuspend fun bad() { escape { pause() } }", "cannot capture inline", "escape");
     assertCompileFails("class Bad { suspend fun hashCode(): Int = 0 }", "object protocol", "base_contract");
     assertCompileFails("suspend suspend fun bad() {}", "duplicate 'suspend'", "duplicate_modifier");
+}
+
+YK_TEST(suspend_native_declarations_share_only_identical_contracts) {
+    yk::DiagnosticEngine diag("native.yk");
+    auto mod = compileSingleWithStd(R"(
+@Native("io.read") private suspend fun read(index: Int): String?
+@Native("io.read") internal suspend fun alias(n: Int): String?
+fun interface Reader { suspend fun readAt(index: Int): String? }
+suspend fun use(n: Int): String? {
+    val direct: suspend (Int) -> String? = ::read
+    val reader = Reader(::alias)
+    return direct(n) ?: reader.readAt(n)
+}
+)",
+                                    diag);
+    if (diag.hasErrors())
+        throw yk::test::TestFailure(diag.items().front().message);
+    YK_ASSERT_EQ(mod.nativeRequirements.size(), 1u);
+    const auto& req = mod.nativeRequirements.front();
+    YK_ASSERT_TRUE(req.name == "io.read" && req.isSuspend && !req.isVal);
+    YK_ASSERT_TRUE(req.paramTypeSigs == std::vector<std::string>{"Int"} && req.retTypeSig == "String?");
+    const std::string first = "@Native(\"io.read\") suspend fun read(n: Int): String?\n";
+    const std::string second = "@Native(\"io.read\") fun readNow(n: Int): String?\n";
+    assertCompileFails(first + second, "conflicting @Native", "native_sync_after_suspend");
+    assertCompileFails(second + first, "conflicting @Native", "native_suspend_after_sync");
+    assertCompileFails(first + "@Native(\"io.read\") suspend fun other(n: Long): String?", "conflicting @Native", "native_suspend_argument");
+    assertCompileFails(first + "@Native(\"io.read\") suspend fun other(n: Int): String", "conflicting @Native", "native_suspend_return");
+    assertCompileFails(first + "@Native(\"io.read\") val initial: String?", "conflicting @Native", "native_suspend_value");
+    assertCompileFails("@Native(\"io.get\") suspend fun get(): Int\n@Native(\"io.get\") val initial: Int", "conflicting @Native", "native_suspend_value_same_signature");
+    assertCompileFails("@Native(\"io.cb\") suspend fun a(f: () -> Int)\n@Native(\"io.cb\") suspend fun b(f: suspend () -> Int)", "conflicting @Native", "native_suspend_callback_type");
+}
+
+YK_TEST(suspend_dependency_provides_native_reference_without_local_keyword) {
+    const std::string lib = R"(
+namespace lib
+@PublishedApi
+@Native("io.read")
+internal suspend fun read(n: Int): String?
+public inline fun action(): suspend (Int) -> String? = ::read
+public suspend fun load(n: Int): String? = read(n)
+public val factory: () -> suspend (Int) -> String? = ::action
+)";
+    // 消费方源码不出现挂起关键字，调用能力完全来自依赖与内联体
+    const std::string src = R"(
+import lib.*
+private fun direct() = ::load
+private fun viaInline() = action()
+private fun viaGlobal() = factory()
+)";
+    yk::DiagnosticEngine diag("App.yk");
+    auto mod = checkWithStd("app", "App.yk", {{"lib", "Lib.yk", true, true, lib}, {"app", "App.yk", false, true, src}}, diag);
+    if (diag.hasErrors())
+        throw yk::test::TestFailure(diag.items().front().message);
+    YK_ASSERT_TRUE(mod.usesSuspend && mod.nativeRequirements.empty());
+    size_t matched = 0;
+    for (const auto& f : mod.hostExportFuncs) {
+        if (f.shortName == "direct" || f.shortName == "viaInline" || f.shortName == "viaGlobal") {
+            YK_ASSERT_TRUE(!f.isSuspend && f.paramTypeSigs.empty() && f.retTypeSig == "SuspendFn(Int)->String?");
+            ++matched;
+        }
+    }
+    YK_ASSERT_EQ(matched, 3u);
 }
 
 YK_TEST(suspend_reference_overload_selection) {
     assertCompileOkAndVerified(R"(
 fun choose(f: () -> Int): Int = 1
 fun choose(f: suspend () -> Int): String = "suspend"
+fun chooseOpen(f: (Actions) -> Int): Int = 1
+fun chooseOpen(f: suspend (Actions) -> Int): String = "suspend"
+fun map(f: (Int) -> Int): Int = 1
+fun map(f: suspend (Int) -> Int): String = "suspend"
 fun plain(): Int = 0
 suspend fun paused(): Int = 1
 
-class Actions {
+interface Job {
+    suspend fun load(): Int
+}
+
+class Actions : Job {
     fun read(): Int = 0
-    suspend fun load(): Int = 1
+    override suspend fun load(): Int = 1
+    suspend fun <T> echo(v: T): T = v
+    fun select(): String = choose(this::load)
+}
+
+class Source(val job: Job)
+class Fetch<T>(val value: T) {
+    suspend fun run(): T = value
+}
+fun select(f: (Fetch<Int>) -> Int): Int = 1
+fun select(f: suspend (Fetch<Int>) -> Int): String = "suspend"
+fun selectFetch(): String = select(Fetch<Int>::run)
+fun optional(job: Job?): String = if (job !== null) choose(job::load) else ""
+fun optionalAction(actions: Actions?): String = if (actions != null) choose(actions::load) else ""
+fun nested(s: Source): String = choose(s.job::load)
+fun create(): String = choose(Actions()::load)
+fun createGeneric(): String = map(Actions()::echo)
+
+fun localOverload(): String {
+    fun select(f: () -> Int): Int = 1
+    fun select(f: suspend () -> Int): String = "suspend"
+    return select(::paused)
 }
 
 fun verify(actions: Actions): Int {
+    val job: Job = actions
     fun local(): Int = 0
     suspend fun asyncLocal(): Int = 1
     val a: Int = choose(::plain)
@@ -373,10 +571,55 @@ fun verify(actions: Actions): Int {
     val d: String = choose(::asyncLocal)
     val e: Int = choose(actions::read)
     val f: String = choose(actions::load)
-    return a + b.length + c + d.length + e + f.length
+    val g: Int = chooseOpen(Actions::read)
+    val h: String = chooseOpen(Actions::load)
+    val i: String = choose(job::load)
+    val j: String = map(actions::echo)
+    return a + b.length + c + d.length + e + f.length + g + h.length + i.length + j.length
 }
 )",
                                "reference_overload_selection");
+    const std::string mixed = R"(
+class Delivery {
+    operator fun invoke(x: Int): Int = x
+    suspend operator fun <T : AnyRef> invoke(x: T): T = x
+    fun capture(): suspend (String) -> String = ::invoke
+}
+)";
+    assertCompileOkAndVerified(mixed + R"(
+fun select(f: (String) -> String): Int = 1
+fun select(f: suspend (String) -> String): String = "suspend"
+fun select(f: (Delivery, String) -> String): Int = 2
+fun select(f: suspend (Delivery, String) -> String): String = "unbound"
+fun chooseBound(d: Delivery): String = select(d::invoke)
+fun chooseUnbound(): String = select(Delivery::invoke)
+fun ordinary(d: Delivery): (Int) -> Int = d::invoke
+suspend fun run(d: Delivery, s: String): String {
+    val recv: suspend Delivery.(String) -> String = Delivery::invoke
+    val bound: suspend (String) -> String = d::invoke
+    return d.recv(bound(d.capture()(s)))
+}
+)",
+                               "generic_reference_after_nonmatching_method");
+    assertCompileFails(mixed + "fun bad(d: Delivery): (String) -> String = d::invoke", "no matching overload", "generic_reference_wrong_mode");
+    assertCompileFails(mixed + "fun bad(): suspend String.(String) -> String = Delivery::invoke", "no matching overload", "generic_reference_wrong_receiver");
+    assertCompileFails(R"(
+class Actions {
+    fun read(x: Int): Int = x
+    private suspend fun <T> read(x: T): T = x
+}
+fun bad(a: Actions): suspend (String) -> String = a::read
+)",
+                       "cannot access private method", "private_generic_method_reference");
+    assertCompileFails(R"(
+class Actions {
+    fun read(x: Int): Int = x
+    suspend fun <T : AnyRef> read(x: T, y: String): T = x
+    suspend fun <T : AnyRef> read(x: String, y: T): T = y
+}
+fun bad(a: Actions): suspend (String, String) -> String = a::read
+)",
+                       "ambiguity", "ambiguous_generic_method_reference");
     assertCompileFails(R"(
 fun choose(f: () -> Int): Int = 1
 fun choose(f: suspend () -> Int): Int = 2
@@ -385,8 +628,417 @@ fun test(): Int = choose { 0 }
                        "ambiguity", "lambda_still_ambiguous");
 }
 
+YK_TEST(suspend_interface_slots_sam_and_delegation) {
+    assertCompileOkAndVerified(R"(
+interface Job<T> {
+    suspend fun read(value: T): T
+    suspend fun next(value: T): T = read(value)
+}
+
+fun interface Task<T> : Job<T> {
+    override suspend fun next(value: T): T = read(value)
+    fun ready(): Boolean = true
+}
+
+class Adapter<T>(task: Task<T>) : Task<T> by task
+
+suspend fun pause(value: String): String = value
+
+suspend fun test(value: String): String {
+    val action: Task<String> = ::pause
+    val bound: suspend (String) -> String = action::next
+    val unbound: suspend (Task<String>, String) -> String = Task<String>::next
+    val delegated: Task<String> = Adapter<String>(action)
+    val other: Task<String> = { x -> delegated.next(x) }
+    return if (other.ready()) other.read(bound(unbound(action, value))) else ""
+}
+)",
+                               "inherited_abstract_slot");
+    assertCompileFails(R"(
+fun interface Job {
+    fun ready(): Int = 1
+    suspend fun step(): Int
+}
+fun plain(): Int = 0
+fun bad(): Job = Job(::plain)
+)",
+                       "no matching overload", "sam_does_not_pick_first_default");
+    assertCompileFails("interface Parent { suspend fun read(): Int }\ninterface Child : Parent { override suspend fun read(): Int = 1 }\nfun bad(job: Child): Int = job.read()", "only allowed from a suspend", "overridden_slot_boundary");
+}
+
+YK_TEST(suspend_inline_cleanup_keeps_exit_targets_local) {
+    const std::string prefix = "inline fun late(block: () -> Unit) { defer { block() } }\n";
+    assertCompileFails(prefix + "suspend fun run(): Int { late { return 1 }; return 2 }", "cannot jump out of 'defer'", "inline_cleanup_nonlocal_return");
+    assertCompileFails(prefix + "inline fun forward(block: () -> Unit) { late { block() } }\nfun run(): Int { forward { return 1 }; return 2 }", "cannot jump out of 'defer'", "sync_forwarded_nonlocal_return");
+    yk::DiagnosticEngine diag("inline_cleanup_outer_inline_target.yk");
+    compileSingleWithStd(prefix + "inline fun helper(): Int { late { return 1 }; return 2 }\nsuspend fun run(): Int = helper()", diag);
+    YK_ASSERT_EQ(diag.items().size(), 1u);
+    YK_ASSERT_CONTAINS(diag.items().front().message, "cannot jump out of 'defer'");
+    assertCompileFails(prefix + "suspend fun run(x: Int?): Int? { late { val y = x? }; return 2 }", "cannot jump out of 'defer'", "inline_cleanup_nonlocal_propagation");
+    assertCompileOkAndVerified(prefix + R"(
+inline fun maybe(x: Int?): Int? = x?
+suspend fun run(): Int {
+    late {
+        fun inner(): Int { return 2 }
+        var i = 0
+        while (i < 3) {
+            i++
+            if (i == 1) continue
+            break
+        }
+        maybe(null)
+        inner()
+        return@late
+    }
+    return 7
+}
+)",
+                               "inline_cleanup_local_targets");
+}
+
+YK_TEST(suspend_default_argument_context) {
+    assertCompileOkAndVerified(R"(
+@Native("actions.next")
+suspend fun next(n: Int): Int
+
+suspend fun <T> identity(value: T): T = value
+suspend fun <T> first(value: T, fallback: T = identity(value)): T = fallback
+inline suspend fun nested(x: Int, y: Int = first(next(x))): Int = y
+interface Reader {
+    suspend fun load(x: Int, y: Int = nested(x)): Int
+}
+class Service(val initial: Int) {
+    suspend fun load(x: Int = next(initial)): Int = x
+}
+suspend fun run(reader: Reader, service: Service): Int {
+    suspend fun local(x: Int, y: Int = if (x > 0) {
+        var v = x
+        val step: suspend () -> Unit = { v = next(v) }
+        step()
+        v
+    } else 0): Int = y
+    val action: suspend (Int) -> Int = { x -> local(x) }
+    return action(reader.load(service.load()))
+}
+)",
+                               "defaults_follow_declaration");
+    assertCompileFails("suspend fun next(): Int = 1\nfun sync(x: Int = next()): Int = x\nsuspend fun bad(): Int = sync()", "only allowed from a suspend", "ordinary_default_from_suspend");
+    assertCompileFails("suspend fun next(): Int = 1\nclass Item(val x: Int = next())\nsuspend fun bad(): Int = Item().x", "only allowed from a suspend", "constructor_default_from_suspend");
+    assertCompileFails("suspend fun next(): Int = 1\nsuspend fun load(x: Int = next()): Int = x\nfun bad(): Int = load()", "only allowed from a suspend", "suspend_default_from_sync");
+    assertCompileFails("suspend fun next(): Int = 1\nsuspend fun load(x: Int = next()): Int = x\nsuspend fun bad() { defer { load() } }", "inside 'defer'", "suspend_default_in_cleanup");
+}
+
+YK_TEST(suspend_declarations_checked_before_use) {
+    assertCompileFails("struct Data<T>(var n: T) { mutating suspend fun touch() {} }", "non-inline 'mutating'", "generic_mutating_suspend");
+    assertCompileFails("class Data<T>(val n: T) { suspend operator fun plus(v: T): T = n }", "only allowed for 'invoke'", "generic_operator_suspend");
+    assertCompileFails("interface Data<T> { suspend operator fun plus(v: T): T }", "only allowed for 'invoke'", "generic_interface_operator_suspend");
+    assertCompileFails("class Data<T>(val n: T) { suspend fun toString(): String = \"x\" }", "object protocol", "unused_generic_to_string");
+    assertCompileFails("struct Data<T>(val n: T) { suspend fun hashCode(): Int = 0 }", "object protocol", "unused_generic_hash_code");
+    assertCompileFails("interface Data<T> { suspend fun toString(): String }", "object protocol", "unused_interface_to_string");
+    assertCompileFails("interface Eq<T> { suspend fun equals(other: Eq<T>): Boolean }", "object protocol", "unused_interface_equals");
+    assertCompileFails("class Data<T>(val n: T) { suspend fun equals(other: Data<T>): Boolean = true }", "object protocol", "unused_generic_equals");
+    assertCompileFails("typealias Alias<T> = Data<T>\nclass Data<T>(val n: T) { suspend fun equals(other: Alias<T>): Boolean = true }", "object protocol", "unused_generic_alias_equals");
+    assertCompileOkAndVerified("class Data<T>(val n: T) { suspend fun toString(n: Int): String = \"x\"\nsuspend fun equals(other: T): Boolean = true }", "object_protocol_name_overloads");
+
+    const std::string source = "suspend fun next(): Int = 1\n";
+    auto rejectsDefault = [&](const std::string& decl, const std::string& name) { assertCompileFails(source + decl, "only allowed from a suspend", name); };
+    rejectsDefault("fun plain(n: Int = next()): Int = n", "unused_default");
+    rejectsDefault("fun plain(n: Int = next()): Int = n\nfun use(): Int = plain(5)", "explicit_argument_only");
+    rejectsDefault("fun plain(cb: suspend () -> Int, n: Int = cb()): Int = n", "indirect_default");
+    rejectsDefault("interface Reader { fun plain(n: Int = next()): Int }", "unused_interface_default");
+    rejectsDefault("class Data(val x: Int = next())", "unused_constructor_default");
+    rejectsDefault("fun <T> plain(x: T, n: Int = next()): Int = n", "independent_generic_default");
+    rejectsDefault("interface Reader<T> { fun plain(n: Int = next()): Int }", "generic_interface_default");
+    rejectsDefault("suspend fun <T> tick(value: T): T = value\nfun <T> plain(x: T, y: T = tick(x)): T = y", "generic_result_default");
+    rejectsDefault("fun <T> plain(cb: suspend () -> T, y: T = cb()): T = y", "generic_callback_default");
+    rejectsDefault("fun <T> plain(x: T, y: T = if (next() > 0) x else x): T = y", "generic_branch_default");
+    rejectsDefault("fun caller() { fun local(n: Int = next()): Int = n }", "unused_local_default");
+    rejectsDefault("fun <T> caller(x: T) { fun local(n: Int = next()): Int = n\nlocal(3) }\nfun run() { caller(1) }", "generic_local_explicit_argument");
+    rejectsDefault("class Data<T>(val x: T) { fun caller() { fun local(n: Int = next()): Int = n } }", "generic_member_unused_local_default");
+    rejectsDefault("fun <T> pick(x: T, n: Int = next()): Int = n\nfun run() { println(pick(\"x\", 3)) }", "declaration_error_survives_overload_probe");
+    assertCompileOkAndVerified(source + "fun plain(cb: suspend () -> Int = ::next): Int = 1", "storing_is_not_invoking");
+    assertCompileOkAndVerified(R"(
+fun choose(value: String): Int = 0
+suspend fun choose(value: AnyRef): Int = 1
+fun <T : AnyRef> pick(value: T, n: Int = choose(value)): Int = n
+fun <T : AnyRef> outer(value: T): Int {
+    fun local(n: Int = choose(value)): Int = n
+    return local()
+}
+fun call(): Int = pick("sync") + outer("sync")
+)",
+                               "generic_default_resolves_at_instantiation");
+    assertCompileOkAndVerified("private fun value(x: Int = 1, y: Int = x + 1): Int = y\nfun result(): Int = value()", "ordinary_defaults_without_suspend");
+
+    yk::DiagnosticEngine diag("App.yk");
+    checkWithStd("app", "App.yk", {{"lib", "Lib.yk", true, true, "namespace lib\npublic suspend fun next(): Int = 1"}, {"app", "App.yk", false, true, "import lib.next\nfun plain(n: Int = next()): Int = n"}}, diag);
+    YK_ASSERT_TRUE(std::ranges::any_of(diag.items(), [](const auto& error) { return error.kind == yk::DiagnosticKind::SuspendBoundary && error.file == "App.yk"; }));
+}
+
+YK_TEST(suspend_dependency_default_uses_declaring_context) {
+    const std::string lib = R"(
+namespace lib
+public suspend fun next(x: Int): Int = x + 1
+public suspend fun load(x: Int, fallback: Int = next(x)): Int = fallback
+)";
+    const std::string src = R"(
+import lib.load
+fun next(x: Int): String = "unrelated"
+suspend fun use(): Int = load(3)
+)";
+    yk::DiagnosticEngine diag("App.yk");
+    auto mod = checkWithStd("app", "App.yk", {{"lib", "Lib.yk", true, true, lib}, {"app", "App.yk", false, true, src}}, diag);
+    if (diag.hasErrors())
+        throw yk::test::TestFailure(diag.items().front().message);
+    YK_ASSERT_TRUE(mod.usesSuspend);
+}
+
+YK_TEST(suspend_default_inline_forwarding) {
+    const std::string source = "inline suspend fun pause(): Int = 1\n";
+    assertCompileFails(source + "inline fun call(block: () -> Int, n: Int = block()): Int = n\nsuspend fun run(): Int = call({ pause() })", "default argument of a non-suspend function", "ordinary_default_calls_inline_argument");
+    assertCompileFails(source + "inline fun use(block: () -> Int): Int = block()\ninline fun call(block: () -> Int, n: Int = use(block)): Int = n\nsuspend fun run(): Int = call({ pause() })", "default argument of a non-suspend function",
+                       "ordinary_default_forwards_to_inline_call");
+    assertCompileOkAndVerified(source + "inline fun call(block: () -> Int, n: Int = block()): Int = block() + n\nsuspend fun run(): Int = call({ pause() }, 2)", "ordinary_default_not_used");
+    assertCompileOkAndVerified(source + "inline fun call(block: () -> Int, next: () -> Int = block): Int = next()\nsuspend fun run(): Int = call({ pause() })", "ordinary_default_forwards_without_invoking");
+    assertCompileFails(source + "inline fun visit(block: () -> Int): Int { fun local(x: Int = block()): Int = x\nreturn local() }\nsuspend fun run(): Int = visit { pause() }", "default argument of a non-suspend function",
+                       "ordinary_local_default_invokes_outer_inline_parameter");
+    assertCompileOkAndVerified(source + "inline suspend fun visit(block: () -> Int): Int { suspend fun local(x: Int = block()): Int = x\nreturn local() }\nsuspend fun run(): Int = visit { pause() }",
+                               "suspend_local_default_invokes_outer_inline_parameter");
+    assertCompileFails(source + "inline fun call(block: () -> Int, n: Int = if (true) { defer { block() }; 1 } else 0): Int = n\nsuspend fun run(): Int = call({ pause() })", "inside 'defer'", "cleanup_inside_default");
+    for (const std::string form : {"block", "{ block() }"}) {
+        assertCompileFails(source + "inline fun call(block: () -> Int, next: () -> Int = " + form + ") { defer { next() } }\nsuspend fun run() { call({ pause() }) }", "inside 'defer'", "default_cleanup_" + form);
+        assertCompileFails(source + "inline fun store(block: () -> Int, noinline next: () -> Int = " + form + "): () -> Int = next\nsuspend fun run(): Int = store({ pause() })()", "inline parameter", "default_escape_" + form);
+        assertCompileFails(source + "inline fun call(block: () -> Int, crossinline next: () -> Int = " + form + "): Int = next()\nsuspend fun run(): Int = call({ pause() })", "inline parameter", "default_crossinline_" + form);
+    }
+    assertCompileFails("inline fun store(block: () -> Int, noinline next: () -> Int = block): () -> Int = next\nfun run(): Int { val f = store({ return 1 }); return f() }", "inline parameter", "default_nonlocal_escape");
+    assertCompileOkAndVerified(R"(
+suspend fun tick(n: Int): Int = n + 1
+inline suspend fun call(block: () -> Int, n: Int = block()): Int = n
+inline fun forward(block: () -> Int, next: () -> Int = { block() }): Int = next()
+suspend fun run(): Int = call({ tick(1) }) + forward({ tick(2) })
+)",
+                               "default_inline_direct_and_forwarded");
+}
+
+YK_TEST(suspend_default_local_function_captures_argument) {
+    assertCompileOkAndVerified(R"(
+suspend fun tick(n: Int): Int = n + 1
+suspend fun call(x: Int, extra: Int = if (x > 0) {
+    suspend fun local(): Int = tick(x)
+    local()
+} else 0): Int = extra
+class Service(val n: Int) {
+    inline suspend fun invoke(x: Int = if (n > 0) {
+        suspend fun local(): Int = tick(this.n)
+        local()
+    } else 0): Int = x
+}
+suspend fun run(): Int {
+    val kept = 7
+    return call(5) * 10 + kept + Service(2).invoke()
+}
+)",
+                               "direct_and_inline_default_local_capture");
+}
+
+YK_TEST(suspend_local_defaults_keep_declaration_scope) {
+    assertCompileOkAndVerified(R"(
+suspend fun run(seed: Int): Int {
+    val n = seed
+    suspend fun aux(): Int = seed
+    suspend fun local(x: Int = aux(), y: Int = x + seed + n): Int = y
+    if (seed > 0) {
+        val n = "shadow"
+        suspend fun aux(): String = n
+        return local()
+    }
+    val call: suspend () -> Int = { local(2) }
+    return call()
+}
+
+class Holder<T>(val seed: T) {
+    suspend fun run(): T {
+        suspend fun choose(x: T = this.seed, block: suspend () -> T = { x }): T = block()
+        return choose()
+    }
+}
+)",
+                               "local_default_declaration_scope");
+    assertCompileOkAndVerified(R"(
+suspend fun outer(p: Int, n: Int = if (p > 0) {
+    suspend fun child(x: Int = p + 1): Int = x
+    child()
+} else 0): Int = n
+suspend fun run(seed: Int): Int {
+    suspend fun local(p: Int, n: Int = if (p > 0) {
+        suspend fun child(x: Int = p + seed): Int = x
+        child()
+    } else 0): Int = n
+    return outer(seed + 1) + local(2)
+}
+)",
+                               "nested_default_captures_enclosing_argument");
+    assertCompileFails("suspend fun run(seed: Int): Int { suspend fun aux(): Int = seed\nfun local(x: Int = aux()): Int = x\nreturn 0 }", "only allowed from a suspend", "unused_local_default_calls_local_suspend");
+    assertCompileFails("suspend fun run(): Int { suspend fun local(n: Int = later): Int = n\nval later = 1\nreturn local() }", "unresolved identifier 'later'", "later_variable_not_in_default_scope");
+}
+
+YK_TEST(suspend_default_argument_write_roots) {
+    yk::DiagnosticEngine diag("write_roots.yk");
+    auto mod = compileSingleWithStd(R"(
+suspend fun tick(): Int = 4
+class Cell(var n: Int) {
+    suspend fun implicit(x: Int = if (true) { n = tick(); n } else 0): Int = x
+    suspend fun explicit(x: Int = if (true) { this.n = tick(); this.n } else 0): Int = x
+}
+suspend fun assign(cell: Cell, x: Int = if (true) { cell.n = tick(); cell.n } else 0): Int = x
+suspend fun run(): Int = assign(Cell(1)) + Cell(2).implicit() + Cell(3).explicit()
+)",
+                                    diag);
+    if (diag.hasErrors())
+        throw yk::test::TestFailure(diag.items().front().message);
+    int roots = 0;
+    for (const auto& f : mod.functions) {
+        if (f.name != "run" || !f.body)
+            continue;
+        yk::walkHir(*f.body, [&]<class N>(const N& node) {
+            if constexpr (std::is_same_v<N, yk::HirLValue>) {
+                YK_ASSERT_TRUE(node.rootExpr && node.rootExpr->kind == yk::HirExpr::Kind::CallArgParamRef && node.rootExpr->symbolId == 0);
+                ++roots;
+            }
+            return true;
+        });
+    }
+    YK_ASSERT_TRUE(roots == 3);
+}
+
+YK_TEST(suspend_default_argument_smart_cast_identity) {
+    const std::string prefix = "suspend fun tick(): Int = 1\nsuspend fun call(p: String?, y: Int = if (p != null) { ";
+    const std::string suffix = " } else 0): Int = y\nsuspend fun run(): Int = call(\"ok\")";
+    assertCompileOkAndVerified(prefix + "var n = 2; n = tick(); p.length" + suffix, "default_local_assignment_preserves_parameter_fact");
+    assertCompileFails(prefix + "val n: String? = null; tick(); n.length" + suffix, "on type 'String?'", "default_parameter_fact_cannot_narrow_local");
+    assertCompileFails("fun call(p: String?, y: Int = if (p != null) { val n: String? = null; n.length } else 0): Int = y\nfun run(): Int = call(\"ok\")", "on type 'String?'", "ordinary_default_binding_identity");
+}
+
+YK_TEST(suspend_default_argument_locals_belong_to_caller) {
+    yk::DiagnosticEngine diag("defaults.yk");
+    auto mod = compileSingleWithStd(R"(
+suspend fun stage(value: Int): Int = value + 1
+suspend fun target(n: Int, delta: Int = if (n > 0) {
+    val temporary = stage(n)
+    temporary
+} else 0): Int = n + delta
+
+suspend fun run(): Int {
+    val kept = 7
+    val result = target(stage(1))
+    return kept * 10 + result
+}
+)",
+                                    diag);
+    if (diag.hasErrors())
+        throw yk::test::TestFailure(diag.items().front().message);
+    uint32_t kept = yk::INVALID_LIR_ID, temporary = yk::INVALID_LIR_ID;
+    for (const auto& f : mod.functions) {
+        if (f.name != "run" || !f.body)
+            continue;
+        yk::walkHir(*f.body, [&]<class N>(const N& node) {
+            if constexpr (std::is_same_v<N, yk::HirStmt>) {
+                if (node.varName == "kept")
+                    kept = node.varId;
+                else if (node.varName == "temporary")
+                    temporary = node.varId;
+            }
+            return true;
+        });
+        YK_ASSERT_TRUE(kept < f.localCount && temporary < f.localCount);
+    }
+    YK_ASSERT_TRUE(kept != temporary);
+}
+
+YK_TEST(suspend_trailing_lambda_skips_default_arguments) {
+    assertCompileOkAndVerified(R"(
+suspend fun next(n: Int): Int = n + 1
+inline suspend fun <T> select(n: Int = next(1), action: (Int) -> T): T = action(n)
+inline suspend fun <T> Int.select(n: Int = next(this), action: (Int) -> T): T = action(n)
+class Worker {
+    inline suspend fun <T> run(n: Int = next(2), action: (Int) -> T): T = action(n)
+}
+interface Job {
+    suspend fun run(n: Int = next(3), action: suspend (Int) -> Int): Int
+}
+fun ordinary(n: Int = 4, action: (Int) -> Int): Int = action(n)
+fun sync(): Int = ordinary { it + 1 } + ordinary(n = 7) { it - 1 }
+suspend fun use(worker: Worker, job: Job): Int {
+    suspend fun local(n: Int = next(4), action: suspend (Int) -> Int): Int = action(n)
+    val a = select { next(it) }
+    val b = a.select { next(it) }
+    val c = worker.run { next(it) }
+    val d = job.run { next(it) }
+    val e = local { next(it) }
+    return a + b + c + d + e
+}
+)",
+                               "trailing_lambda_default_slots");
+    assertCompileFails("fun execute(n: Int = 1, action: () -> Int): Int = action()\nfun bad(): Int = execute({ 1 })", "no overload", "positional_lambda_does_not_skip_defaults");
+    assertCompileFails("fun run(n: Int = 1, action: () -> Int): Int = action()\nfun bad(): Int = run(action = { 1 }) { 2 }", "no overload", "trailing_lambda_duplicate_argument");
+}
+
+YK_TEST(suspend_condition_smart_cast_after_assignment) {
+    const std::string prefix = R"(
+suspend fun tick(): Boolean = true
+suspend fun run(seed: String?): Int {
+    var text: String? = seed
+)";
+    const std::string suffix = "\n    return 0\n}";
+    auto reject = [&](const std::string& body, const char* label) { assertCompileFails(prefix + body + suffix, "String?", label); };
+    reject("if (text != null && if (tick()) { text = null; true } else true) return text.length", "rhs_writes_checked_root");
+    reject("if (text != if (tick()) { text = null; null } else null) return text.length", "null_comparison_uses_left_snapshot");
+    assertCompileOkAndVerified(prefix + "if ((if (tick()) { text = null; null } else null) != text) return text.length" + suffix, "null_comparison_reads_right_after_assignment");
+    assertCompileOkAndVerified(prefix + "if (text != if (tick()) null else null) return text.length" + suffix, "null_comparison_keeps_stable_left");
+    reject("val read = { text?.length }\nif (text != null && if (tick()) { text = null; true } else true) return text.length", "rhs_writes_read_only_capture");
+    reject("if (!(text == null || if (tick()) { text = null; false } else false)) return text.length", "negated_or_invalidates_root");
+    reject("if (text == null) return 0\nval ok = tick() && if (true) { text = null; true } else false\nreturn text.length", "discarded_short_circuit_result");
+    reject("while (text != null && if (tick()) { text = null; true } else false) { return text.length }", "while_condition_writes_root");
+    reject("if (text != null) when { if (tick()) { text = null; true } else false -> return text.length\nelse -> return 0 }", "when_matching_condition");
+    reject("if (text != null) when { if (tick()) { text = null; false } else true -> return 0\nelse -> return text.length }", "when_next_condition");
+    reject("if (text != null) when (true) { if (tick()) { text = null; true } else false -> return text.length\nelse -> return 0 }", "when_subject_condition");
+    reject("if (text != null) when (true) { false, if (tick()) { text = null; true } else false -> return text.length\nelse -> return 0 }", "when_multiple_conditions");
+    reject("if (text == null) return 0\nwhen { if (tick()) { text = null; false } else true -> text = \"x\" }\nreturn text.length", "when_no_match");
+    reject("when (text) { if (tick()) { text = null; \"test\" } else \"x\" -> return 1\nnull -> return 0\nelse -> return text.length }", "when_subject_takes_snapshot");
+    assertCompileOkAndVerified(prefix + "when (val old = text) { if (tick()) { text = null; \"test\" } else \"x\" -> return 1\nnull -> return 0\nelse -> return old.length }\n}", "when_saved_subject_is_stable");
+    assertCompileOkAndVerified(prefix + R"(
+    var other = seed
+    if (text != null && tick() && if (tick()) { other = null; true } else false) return text.length
+    if (!(text == null || tick())) return text.length
+    when {
+        text != null && tick() -> return text.length
+        else -> return 0
+    }
+}
+)",
+                               "stable_short_circuit_paths");
+    assertCompileFails("fun run(seed: String?): Int { var text = seed; if (text != null && if (true) { text = null; true } else false) return text.length; return 0 }", "String?", "sync_short_circuit_assignment");
+}
+
+YK_TEST(suspend_skipped_condition_paths) {
+    const std::string prefix = R"(
+class Item { fun consume(n: Int): Int = n }
+suspend fun tick(): Boolean = true
+suspend fun run(seed: String?, item: Item?, value: Int?, flag: Boolean): Int {
+    var text = seed
+)";
+    const std::string setText = R"(if (tick()) { text = "x"; 1 } else { text = "y"; 2 })";
+    assertCompileFails(prefix + "val n = value ?: " + setText + "\nreturn text.length + n\n}", "String?", "skipped_elvis_rhs_assignment");
+    assertCompileFails(prefix + "item?.consume(" + setText + ")\nreturn text.length\n}", "String?", "skipped_safe_call_argument");
+    const std::string earlyExit = "if (tick()) { text = null; return 1 } else return 2";
+    assertCompileOkAndVerified(prefix + "if (text == null) return 0\nval n = value ?: " + earlyExit + "\nreturn text.length + n\n}", "diverging_elvis_rhs");
+    assertCompileOkAndVerified(prefix + "if (text == null) return 0\nval n = flag && " + earlyExit + "\nreturn text.length\n}", "diverging_boolean_rhs");
+}
+
 YK_TEST(suspend_read_only_capture_smart_cast) {
     assertCompileOkAndVerified(R"(
+suspend fun pause() {}
+
 suspend fun read(init: String?): Int {
     var value: String? = init
     val reader = { value?.length ?: 0 }
@@ -396,7 +1048,7 @@ suspend fun read(init: String?): Int {
     }
     if (value != null) {
         val size = value.length
-        __yk_proto_yield()
+        pause()
         shadow()
         return size + value.length + reader()
     }
@@ -434,8 +1086,9 @@ fun shared(init: String?): Int {
 YK_TEST(suspend_smart_cast_and_hir_inliner_verify) {
     // 正向：不可变 val（即使被闭包捕获）与未被捕获的可变 var 在跨挂起点后保持智能转换
     assertCompileOkAndVerified(R"(
+suspend fun pause() {}
 suspend fun step(): Int {
-    __yk_proto_yield()
+    pause()
     return 1
 }
 
@@ -454,7 +1107,7 @@ suspend fun keepSmartCasts(v: String?): Int {
 
     // 反向：被闭包捕获的可变 var 跨越挂起点不保持智能转换
     assertCompileFails(R"(
-suspend fun step() { __yk_proto_yield() }
+suspend fun step() {}
 suspend fun badCapturedVar(init: String?): Int {
     var capVar: String? = init
     val mutator = { capVar = null }
@@ -477,10 +1130,11 @@ struct Box(var n: Int) {
     }
 }
 
+suspend fun pause() {}
 suspend fun runBox(): Int {
     val b = arrayOf(Box(10))
     b[0].add(5)
-    __yk_proto_yield()
+    pause()
     return b[0].n
 }
 )",
@@ -584,7 +1238,7 @@ suspend fun runBox(): Int {
     }
 }
 
-YK_TEST(suspend_types_mangler_and_yklib_v1_isolation) {
+YK_TEST(suspend_types_mangler_and_identity) {
     // 1. TypeTable / Mangler / SymTypeTable 基础不变量
     yk::TypeTable tt;
     yk::TypeId i32 = tt.intType();
@@ -632,26 +1286,9 @@ YK_TEST(suspend_types_mangler_and_yklib_v1_isolation) {
     YK_ASSERT_TRUE(sPlain != sSusp);
     YK_ASSERT_EQ(st.format(sSusp, true, tt, {}), tt.logicalTypeKey(suspFn, true));
     YK_ASSERT_TRUE(st.format(sPlain, true, tt, {}) != st.format(sSusp, true, tt, {}));
-
-    // v1 不能保存挂起契约，禁止连同实验切片混装
-    TempDirGuard tmp("coroutine_yklib");
-    fs::path dir = tmp.dir / "lib";
-    writeLfFile(dir / "yaniko.module.yaml", "name: susplib\nversion: 1.0.0\ntargets: [x64]\n");
-    writeLfFile(dir / "src/Lib.yk", "namespace susplib\npublic fun ready(): Int = 1\npublic suspend fun step(x: Int): Int = x + 1\n");
-    const auto consumer = tmp.dir / "consumer";
-    writeLfFile(consumer / "yaniko.module.yaml", "name: consumer\nversion: 1.0.0\ntargets: [x64]\ndependencies:\n    susplib: ../lib\n");
-    writeLfFile(consumer / "src/Main.yk", "import susplib.ready\npublic fun read(): Int = ready()\n");
-    const auto exe = fs::path(YK_DEFAULT_BIN_DIR) / "yani.exe";
-    for (const auto& project : {dir, consumer}) {
-        const auto out = tmp.dir / (project.filename().wstring() + L".yklib");
-        auto result = runCmdCapture(L"\"" + exe.wstring() + L"\" pack \"" + project.wstring() + L"\" --out \"" + out.wstring() + L"\"");
-        YK_ASSERT_TRUE(result.exitCode != 0);
-        YK_ASSERT_CONTAINS(result.err + result.out, "experimental suspend contracts");
-        YK_ASSERT_FALSE(fs::exists(out));
-    }
 }
 
-YK_TEST(suspend_nested_values_stay_off_ordinary_host_exports) {
+YK_TEST(suspend_nested_values_keep_exact_host_contracts) {
     yk::DiagnosticEngine diag("host.yk");
     auto mod = compileSingleWithStd(R"(
 public struct Packet(public val action: suspend () -> Int)
@@ -661,31 +1298,40 @@ public class Service {
 }
 public fun make(): Packet = Packet { 1 }
 public fun nested(f: () -> suspend () -> Int): Int = 7
+public suspend fun run(f: suspend () -> Int): Int = f()
+@Native("test.nested") fun forward(f: () -> suspend () -> Int): suspend () -> Int
 public fun ready(): Int = 1
 )",
                                     diag);
     if (diag.hasErrors())
         throw yk::test::TestFailure(diag.items().front().message);
-    bool ready = false, member = false;
+    bool packet = false, make = false, nested = false, factory = false, run = false;
     for (const auto& f : mod.hostExportFuncs) {
-        YK_ASSERT_TRUE(f.shortName != "make" && f.shortName != "nested");
-        ready |= f.shortName == "ready";
+        make |= f.shortName == "make" && !f.isSuspend && f.retTypeSig.ends_with("Packet");
+        nested |= f.shortName == "nested" && !f.isSuspend && f.paramTypeSigs == std::vector<std::string>{"Fn()->SuspendFn()->Int"};
+        run |= f.shortName == "run" && f.isSuspend && f.paramTypeSigs == std::vector<std::string>{"SuspendFn()->Int"};
     }
     for (const auto& type : mod.hostTypeContracts) {
-        YK_ASSERT_TRUE(!type.qualifiedName.ends_with("Packet"));
-        for (const auto& m : type.methods) {
-            YK_ASSERT_TRUE(m.name != "factory");
-            member |= m.name == "ready";
-        }
+        if (type.qualifiedName.ends_with("Packet"))
+            packet = type.fields.size() == 1 && type.fields.front().typeSig == "SuspendFn()->Int";
+        for (const auto& m : type.methods)
+            factory |= m.name == "factory" && m.retTypeSig == "SuspendFn()->Int";
     }
-    YK_ASSERT_TRUE(ready && member);
-    assertCompileFails(R"(@Native("test.nested")
-fun bad(f: () -> suspend () -> Int))",
-                       "cannot cross the native boundary", "native_nested_suspend");
+    YK_ASSERT_TRUE(packet && make && nested && factory && run);
+    YK_ASSERT_EQ(mod.nativeRequirements.size(), 1u);
+    const auto& req = mod.nativeRequirements.front();
+    YK_ASSERT_TRUE(!req.isSuspend && req.paramTypeSigs == std::vector<std::string>{"Fn()->SuspendFn()->Int"} && req.retTypeSig == "SuspendFn()->Int");
 }
 
 YK_TEST(suspend_shared_generic_recheck_preserves_function_boundaries) {
-    const std::string lib = "namespace lib\npublic fun <T> echo(x: T): T = x\n";
+    const std::string lib = R"(namespace lib
+public fun <T> echo(x: T): T = x
+public suspend fun <T> echoLater(x: T): T = x
+public fun label(x: AnyRef): Int = 0
+public class Handler<T : AnyRef>(public val id: T) {
+    public suspend fun <U : AnyRef> deliver(x: U): Int = label(id)
+}
+)";
     YkSourceFile source{"Lib.yk", lib.data(), lib.size()};
     YkCompileModuleOptions provider{"lib", &source, 1u, nullptr, 0u, YK_COMPILE_BYTECODE, YK_ARCH_X64};
     auto compile = [](const YkCompileModuleOptions& options) {
@@ -696,7 +1342,18 @@ YK_TEST(suspend_shared_generic_recheck_preserves_function_boundaries) {
         return result;
     };
     auto dep = compile(provider);
-    YkDepModule module{"lib", 1, &source, 1u};
+    // 私有依赖内的泛型方法可以调用定义模块自己的函数
+    YkDepModule module{"lib", 0, &source, 1u};
+    auto rejectLeak = [&](const std::string& body) {
+        const auto leaking = "import lib.*\n" + body;
+        YkSourceFile client{"Client.yk", leaking.data(), leaking.size()};
+        const YkCompileModuleOptions opts{"app", &client, 1u, &module, 1u, YK_COMPILE_BYTECODE, YK_ARCH_X64};
+        std::unique_ptr<YkCompileResult, decltype(&yk_compile_result_destroy)> result(yk_compile_module(&opts), yk_compile_result_destroy);
+        YK_ASSERT_TRUE(result && !yk_compile_succeeded(result.get()) && yk_compile_diag_count(result.get()) > 0u);
+        YK_ASSERT_CONTAINS(std::string(yk_compile_diag_at(result.get(), 0u)->message), "private dependency module 'lib'");
+    };
+    rejectLeak("public class Client<T : AnyRef>(public val item: T) { public suspend fun <U : AnyRef> run(x: U, n: Int = label(item)): Int = n }");
+    rejectLeak("public class Client<T : AnyRef>(public val item: Handler<T>)");
     // 普通和挂起函数都可嵌套。各个问号的归属必须在依赖去重和重验中一致
     const std::vector<std::string> types = {"() -> Int?",
                                             "(() -> Int)?",
@@ -710,7 +1367,10 @@ YK_TEST(suspend_shared_generic_recheck_preserves_function_boundaries) {
                                             "suspend (Int) -> () -> Int?",
                                             "suspend String.(Int) -> Int?",
                                             "(suspend String.(Int) -> Int)?"};
-    std::string app = "import lib.echo\n";
+    std::string app = R"(import lib.*
+suspend fun next(h: Handler<String>, s: String): Int = h.deliver(echoLater(s))
+suspend fun nextAny(h: Handler<AnyRef>, s: String): Int = h.deliver(s)
+)";
     for (size_t i = 0; i < types.size(); ++i) {
         const auto index = std::to_string(i);
         const auto alias = "Fn" + index;
@@ -720,20 +1380,46 @@ YK_TEST(suspend_shared_generic_recheck_preserves_function_boundaries) {
     YkSourceFile consumer{"App.yk", app.data(), app.size()};
     auto result = compile({"app", &consumer, 1u, &module, 1u, YK_COMPILE_BYTECODE, YK_ARCH_X64});
     const auto& probes = compileResultPlan(*result).sharedGenericCallDeps;
-    YK_ASSERT_EQ(probes.size(), types.size());
-    const std::vector<SharedVerifyDepInput> deps{{"lib", true, {{"Lib.yk", lib}}, dep.get()}};
+    auto countProbes = [&](const std::string& prefix) { return static_cast<size_t>(std::ranges::count_if(probes, [&](const auto& probe) { return probe.templateKey.starts_with(prefix); })); };
+    YK_ASSERT_EQ(countProbes("gfunc:lib::echo#"), types.size());
+    YK_ASSERT_EQ(countProbes("gfunc:lib::echoLater#"), 1u);
+    const std::string methodKey = "gfunc:lib::lib.Handler.deliver#";
+    YK_ASSERT_EQ(countProbes(methodKey), 2u);
+    auto delivery = [&](const std::string& receiver) {
+        auto it = std::ranges::find_if(probes, [&](const auto& probe) { return probe.templateKey.starts_with(methodKey) && probe.logicalTypeArgs == std::vector<std::string>{receiver, "String"}; });
+        YK_ASSERT_TRUE(it != probes.end());
+        return *it;
+    };
+    const auto concrete = delivery("lib::lib.Handler<String>");
+    const auto erased = delivery("lib::lib.Handler<AnyRef>");
+    YK_ASSERT_EQ(concrete.exportSymbolKey, erased.exportSymbolKey);
+    const std::vector<SharedVerifyDepInput> deps{{"lib", false, {{"Lib.yk", lib}}, dep.get()}};
     std::string reason;
     if (!verifySharedGenericDeps("app", {{"App.yk", app}}, deps, probes, reason))
         throw yk::test::TestFailure(reason);
+    auto changed = concrete;
+    changed.sigHash ^= 1u;
+    YK_ASSERT_FALSE(verifySharedGenericDeps("app", {{"App.yk", app}}, deps, {changed}, reason));
+
+    // 仅 String 接收者改选新重载，AnyRef 仍能共享。两者物理签名相同也不能合并重验
+    const auto edited = lib + "public fun label(x: String): Int = 1\n";
+    YkSourceFile editedSource{"Lib.yk", edited.data(), edited.size()};
+    auto replacement = compile({"lib", &editedSource, 1u, nullptr, 0u, YK_COMPILE_BYTECODE, YK_ARCH_X64});
+    const std::vector<SharedVerifyDepInput> editedDeps{{"lib", false, {{"Lib.yk", edited}}, replacement.get()}};
+    if (!verifySharedGenericDeps("app", {{"App.yk", app}}, editedDeps, {erased}, reason))
+        throw yk::test::TestFailure(reason);
+    YK_ASSERT_FALSE(verifySharedGenericDeps("app", {{"App.yk", app}}, editedDeps, {concrete}, reason));
+    YK_ASSERT_FALSE(verifySharedGenericDeps("app", {{"App.yk", app}}, editedDeps, probes, reason));
 }
 
 YK_TEST(suspend_generic_property_call_uses_view_type) {
     const std::string holder = "class Holder<T>(var value: T)\n";
     assertCompileOkAndVerified(holder + R"(
 fun plain(h: Holder<() -> Int>): Int = h.value()
+suspend fun pause() {}
 suspend fun run(h: Holder<suspend () -> Int>): Int {
     h.value = {
-        __yk_proto_yield()
+        pause()
         4
     }
     return h.value()
@@ -743,4 +1429,694 @@ suspend fun optional(h: Holder<(suspend () -> Int)?>): Int = h.value?.invoke() ?
                                "callable_property");
     assertCompileFails(holder + "fun bad(h: Holder<suspend () -> Int>): Int = h.value()", "only allowed from a suspend", "suspend_generic_property");
     assertCompileFails(holder + "suspend fun bad(h: Holder<(suspend () -> Int)?>): Int = h.value()", "nullable function property", "nullable_generic_property");
+}
+
+YK_TEST(suspend_do_condition_continue_paths) {
+    const std::string prefix = "suspend fun test(n: Int): Boolean = false\nsuspend fun run(b: Boolean, x: String?) { do { ";
+    assertCompileFails(prefix + "if (b) continue; val n = 1 } while (test(n)) }", "skipped by 'continue'", "skipped_local");
+    assertCompileFails(prefix + "val n = if (b) continue else 1 } while (test(n)) }", "skipped by 'continue'", "skipped_in_initializer");
+    assertCompileFails(prefix + "if (b) continue; val n = 1 } while (test(({ -> n })())) }", "skipped by 'continue'", "skipped_capture");
+    assertCompileFails(prefix + "if (b) continue; if (x == null) break } while (test(x.length)) }", "on type 'String?'", "skipped_narrowing");
+    assertCompileOkAndVerified(prefix + "val n = 1; if (b) continue; val unused = 2 } while (test(n)) }", "initialized_before_continue");
+    assertCompileOkAndVerified(prefix + "if (x == null) break; if (b) continue } while (test(x.length)) }", "narrowed_before_continue");
+}
+
+YK_TEST(suspend_mixed_overload_priority) {
+    const std::string calls = R"(
+fun pick(x: Int): Int = x
+suspend fun <T : AnyRef> pick(x: T): T = x
+fun prefer(x: AnyRef): Int = 1
+suspend fun <T : AnyRef> prefer(x: T): T = x
+class Task {
+    operator fun invoke(): Int = 0
+    suspend operator fun <T : AnyRef> invoke(x: T): T = x
+    suspend fun run(s: String): String = invoke(s)
+}
+class Worker {
+    suspend fun run(s: String): String = work(s)
+    suspend fun call(s: String): String = preferExt<String>(s)
+}
+fun Worker.preferExt(x: AnyRef): Int = 1
+suspend fun <T : AnyRef> Worker.preferExt(x: T): T = x
+fun Worker.work(x: Int): Int = x
+suspend fun <T : AnyRef> Worker.work(x: T): T = x
+class Factory {
+    companion {
+        fun create(x: Int): Int = x
+        suspend fun <T : AnyRef> create(x: T): T = x
+    }
+    suspend fun build(s: String): String = create(s)
+}
+)";
+    assertCompileOkAndVerified(calls + R"(
+fun sync(t: Task, s: String): Int = t() + pick(1) + prefer(s)
+suspend fun test(t: Task, w: Worker, s: String): String = t(w.work(t.invoke(pick(s))))
+suspend fun explicitly(w: Worker, s: String): String = w.preferExt<String>(prefer<String>(s))
+fun <T> make(): T = panic("unused")
+fun factory(): Int = pick(make())
+)",
+                               "fallback_by_shape_type_and_receiver");
+    assertCompileOkAndVerified(R"(
+fun route(x: String): Int = 42
+fun create(x: String): Int = 42
+fun fallback(x: Int): Int = x
+class Worker {
+    companion {
+        suspend fun <T> create(x: T): T = x
+    }
+    fun first(s: String): Int = route(s) + create(s)
+    suspend fun second(s: String): String = fallback(s)
+}
+suspend fun <T> Worker.route(x: T): T = x
+suspend fun <T> Worker.fallback(x: T): T = x
+)",
+                               "implicit_generic_candidates_preserve_top_level_calls");
+    assertCompileOkAndVerified(R"(
+fun choose(vararg x: Int): Int = 1
+suspend fun <T> choose(vararg x: T): Int = 42
+fun feed(x: (Int) -> Int): Int = 1
+suspend fun <T> feed(x: suspend (String) -> T): T = x("s")
+suspend fun pause(): Int = 42
+fun first(): Int = choose(*arrayOf(1, 2)) + feed { n: Int -> n }
+suspend fun second(): Int = choose(*arrayOf("s")) + feed { s: String -> pause() }
+)",
+                               "typed_lambda_and_spread_applicability");
+    assertCompileFails(calls + R"(
+fun early(): Int = pick(late())
+class Hidden {
+    private fun hidden(): Int = 42
+}
+fun late() = Hidden().hidden()
+)",
+                       "cannot access private method", "precheck_keeps_late_body_visibility");
+    assertCompileFails(calls + R"(
+fun early(): Int = pick(late())
+suspend fun step(): Int = 42
+fun late() = step()
+)",
+                       "only allowed from a suspend", "precheck_keeps_late_body_suspend_boundary");
+    assertCompileFails(calls + "fun bad(t: Task, s: String): String = t(s)", "only allowed from a suspend", "generic_operator_suspends");
+    assertCompileFails(calls + "suspend fun bad(s: String): String = prefer(s)", "return type mismatch", "expected_result_does_not_reselect");
+    assertCompileFails(R"(
+suspend fun pick(x: String): String = x
+fun <T : AnyRef> pick(x: T): T = x
+fun bad(s: String): String = pick(s)
+)",
+                       "only allowed from a suspend", "caller_does_not_reselect");
+    assertCompileFails(R"(
+class Task {
+    private fun pick(x: String): String = x
+    suspend fun <T : AnyRef> pick(x: T): T = x
+}
+suspend fun bad(t: Task, s: String): String = t.pick(s)
+)",
+                       "cannot access private method", "visibility_does_not_reselect");
+    assertCompileFails(R"(
+class Task {
+    fun invoke(x: String): String = x
+    suspend operator fun <T : AnyRef> invoke(x: T): T = x
+}
+suspend fun bad(t: Task, s: String): String = t(s)
+)",
+                       "requires 'operator fun invoke'", "operator_does_not_reselect");
+    assertCompileFails(R"(
+interface Left
+interface Right
+class Both : Left, Right
+fun pick(x: Left): Int = 1
+fun pick(x: Right): Int = 2
+suspend fun <T : AnyRef> pick(x: T): Int = 3
+suspend fun bad(): Int = pick(Both())
+)",
+                       "ambiguity", "ambiguous_ordinary_overloads_do_not_fall_back");
+    assertCompileFails(R"(
+fun pick(action: () -> Int): Int = action()
+suspend fun <T> pick(action: suspend () -> T): T = action()
+suspend fun pause(): Int = 1
+suspend fun bad(): Int = pick { pause() }
+)",
+                       "only allowed from a suspend", "ordinary_lambda_body_does_not_reselect");
+}
+
+YK_TEST(suspend_mixed_overload_argument_expectations) {
+    // 后备声明故意标为挂起，普通调用若误选后备便会越过挂起边界
+    assertCompileOkAndVerified(R"(
+fun pick(x: Long): Int = 42
+suspend fun <T> pick(x: T): Int = 1
+fun arrayPick(xs: Array<Long>): Int = 42
+suspend fun <T> arrayPick(xs: T): Int = 1
+fun pack(vararg xs: Long): Int = 42
+suspend fun <T> pack(vararg xs: T): Int = 1
+class Task {
+    operator fun invoke(n: Int = 1, x: Long): Int = n
+    suspend operator fun <T> invoke(n: Int = 1, x: T): Int = n
+}
+inline fun feed(action: () -> Int): Int = action()
+suspend fun <T> feed(action: T): Int = 1
+inline fun forward(action: () -> Int): Int = feed(action)
+fun direct(): Int = pick(if (true) 1 else 2) + arrayPick(arrayOf(1))
+fun named(t: Task): Int = t(x = -1) + t.invoke(x = if (true) 1 else 2, n = 3)
+fun variable(x: Int): Int = pack(1, when (x) {
+    0 -> 2
+    else -> 3
+})
+suspend fun fallback(): Int = arrayPick(arrayOf("a")) + pack(*arrayOf(1, 2))
+)",
+                               "ordinary_argument_expectations_before_generic_fallback");
+    assertCompileOkAndVerified(R"(
+fun pick(x: Long): Int = 42
+fun pick(x: String): Int = 2
+suspend fun <T> pick(x: T): Int = 1
+fun run(): Int = pick(if (true) 1 else 2)
+fun keep(x: Int): Int = 42
+suspend fun keep(x: Long): Int = 2
+suspend fun <T> keep(x: T): Int = 1
+fun exact(): Int = keep(if (true) 1 else 2)
+)",
+                               "existing_ordinary_ranking_precedes_contextual_retry");
+    assertCompileFails(R"(
+fun pick(x: Array<Long>): Int = 42
+suspend fun <T> pick(x: T): Int = 1
+fun run(): Int = pick(arrayOf("a"))
+)",
+                       "only allowed from a suspend", "array_element_mismatch_reaches_generic_fallback");
+}
+
+YK_TEST(suspend_mixed_overload_generic_reference_signatures) {
+    const std::string declarations = R"(
+fun <T> echo(x: T): T = x
+fun <T> text(x: T): String = "text"
+fun <T> tagged(prefix: String, x: T): T = x
+fun <T : AnyRef> bounded(x: T): T = x
+class Tag<B> {
+    fun <T> tagged(prefix: B, x: T): T = x
+}
+fun byArity(s: String, fn: () -> String): Int = 1
+suspend fun <T> byArity(s: T, fn: (T) -> T): Int = 42
+fun byResult(s: String, fn: (String) -> Int): Int = 1
+suspend fun <T> byResult(s: T, fn: (T) -> String): Int = 42
+fun byBound(s: String, fn: (Int) -> Int): Int = 1
+suspend fun <T> byBound(s: T, fn: (T) -> T): Int = 42
+fun byParam(s: String, fn: (Int, String) -> String): Int = 1
+suspend fun <T> byParam(s: T, fn: (String, T) -> T): Int = 42
+fun byReceiver(s: String, fn: (Tag<String>, Int, String) -> String): Int = 1
+suspend fun <T> byReceiver(s: T, fn: (Tag<String>, String, T) -> T): Int = 42
+)";
+    assertCompileOkAndVerified(declarations + R"(
+fun ordinary(tag: Tag<Int>): Int = byParam("a", tag::tagged)
+suspend fun select(tag: Tag<String>): Int {
+    val a = byArity("a", ::echo)
+    val b = byResult("b", ::text)
+    val c = byParam("c", ::tagged)
+    val d = byParam("d", tag::tagged)
+    val e = byReceiver("e", Tag<String>::tagged)
+    val f = byBound("f", ::bounded)
+    return a + b + c + d + e + f
+}
+)",
+                               "generic_reference_checks_arity_parameters_return_and_owner");
+    assertCompileFails(declarations + "fun bad(): Int = byArity(\"a\", ::echo)", "only allowed from a suspend", "generic_reference_arity_requires_suspend");
+}
+
+YK_TEST(suspend_mixed_overload_constructor_references) {
+    const std::string declarations = R"(
+class Envelope(val text: String)
+class Item<T>(val value: T)
+enum Packet { Data(text: String), Empty }
+enum Choice<T> { Some(value: T), None }
+fun build(s: String, fn: () -> Envelope): Int = 1
+suspend fun <T> build(s: T, fn: (T) -> Envelope): Int = 42
+fun wrap(s: String, fn: (String) -> Int): Int = 1
+suspend fun <T> wrap(s: T, fn: (T) -> Item<T>): Int = 42
+fun pack(s: String, fn: (Int) -> Packet): Int = 1
+suspend fun <T> pack(s: T, fn: (T) -> Packet): Int = 42
+fun choose(s: String, fn: (Int) -> Choice<String>): Int = 1
+suspend fun <T> choose(s: T, fn: (T) -> Choice<T>): Int = 42
+)";
+    assertCompileOkAndVerified(declarations + R"(
+suspend fun run(): Int {
+    val a = build("a", ::Envelope)
+    val b = pack("b", Packet::Data)
+    val c = pack("c", ::Data)
+    val d = choose("d", Choice<String>::Some)
+    val e = choose("e", Choice::Some)
+    val f = wrap("f", ::Item)
+    return a + b + c + d + e + f
+}
+)",
+                               "constructor_reference_arity_and_variant_payload");
+    assertCompileFails(declarations + "fun bad(): Int = build(\"a\", ::Envelope)", "only allowed from a suspend", "constructor_mismatch_reaches_generic_fallback");
+}
+
+YK_TEST(suspend_mixed_overload_dependency_fingerprints) {
+    const std::string lib = R"(
+namespace lib
+public typealias Label = String
+public fun choose(tag: Int, x: AnyRef): Int = 42
+public suspend fun <T : AnyRef> choose(tag: Label, x: T): Int = 12
+public inline fun <T : AnyRef> top(x: T): Int = choose(1, x)
+
+public class Service {
+    public suspend fun read(tag: Int, x: AnyRef): Int = 41
+    public fun <T : AnyRef> read(tag: Label, x: T): Int = 11
+}
+public inline suspend fun <T : AnyRef> member(s: Service, x: T): Int = s.read(1, x)
+
+public class Left<T>(val x: T)
+public class Right<T>(val x: T)
+public inline fun <T> Left<T>.route(): Int = 40
+public inline suspend fun <T> Right<T>.route(): Int = 10
+public inline fun <T> extension(x: Left<T>): Int = x.route()
+)";
+    const std::string app = R"(
+import lib.*
+fun direct(): Int = top("a") + extension(Left("b"))
+suspend fun access(): Int = member(Service(), "c")
+)";
+    // 单独编译定义方。消费方是否另行调用同名候选，不应改变已用模板的契约
+    yk::DiagnosticEngine libDiag("Lib.yk");
+    const auto published = checkWithStd("lib", "Lib.yk", {{"lib", "Lib.yk", false, true, lib}}, libDiag);
+    if (libDiag.hasErrors())
+        throw yk::test::TestFailure(libDiag.items().front().message);
+    auto check = [&](const std::string& extra) {
+        yk::DiagnosticEngine diag("App.yk");
+        const auto consumer = checkWithStd("app", "App.yk", {{"lib", "Lib.yk", true, true, lib}, {"app", "App.yk", false, true, app + extra}}, diag);
+        if (diag.hasErrors())
+            throw yk::test::TestFailure(diag.items().front().message);
+        for (const auto& entry : consumer.importedBodyContracts) {
+            if (entry.moduleName != "lib")
+                continue;
+            const auto found = std::ranges::find(published.exportedBodyContracts, entry.key, &yk::HirContractEntry::key);
+            if (found == published.exportedBodyContracts.end() || found->hash != entry.hash)
+                throw yk::test::TestFailure("dependency body fingerprint mismatch for " + entry.key);
+        }
+        for (auto prefix : {"gfunc:lib::top#", "gfunc:lib::member#", "gfunc:lib::extension#"})
+            YK_ASSERT_TRUE(std::ranges::any_of(consumer.importedBodyContracts, [&](const auto& entry) { return entry.moduleName == "lib" && entry.key.starts_with(prefix); }));
+    };
+    check("");
+    check(R"(
+suspend fun more(): Int = choose("a", "b") + Service().read("c", "d") + Right("e").route()
+)");
+}
+
+YK_TEST(suspend_plugin_preserves_mixed_overload_candidates) {
+    const std::string source = R"(
+fun pick(x: Int): Int = x
+suspend fun <T> pick(x: T): Int = 2
+class Task {
+    operator fun invoke(n: Int): Int = n
+    suspend operator fun <T> invoke(x: T): Int = 2
+}
+suspend fun <T> route(x: T): Int = pick(x)
+suspend fun <T> apply(t: Task, x: T): Int = t(x)
+suspend fun run(t: Task): Int = route(1) + route("s") + apply(t, 1) + apply(t, "s")
+)";
+    auto inspect = [](const YkPluginApi* api, YkPluginContext pass, void*) -> int {
+        unsigned checked = 0;
+        for (size_t i = 0; i < api->count(pass, 0); ++i) {
+            auto fn = api->child(pass, 0, i);
+            YkNodeInfo info{};
+            if (!api->inspect(pass, fn, &info))
+                return 0;
+            if (info.kind != YK_NODE_FUNCTION || info.is_dependency || (std::string_view(info.name) != "route" && std::string_view(info.name) != "apply"))
+                continue;
+            for (size_t j = 0; j < info.child_count; ++j) {
+                auto node = api->child(pass, fn, j);
+                YkNodeInfo call{};
+                if (!api->inspect(pass, node, &call))
+                    return 0;
+                if (call.kind != YK_NODE_CALL)
+                    continue;
+                if (call.binding != YK_BINDING_DEPENDENT || call.candidate_count != 2)
+                    return api->error(pass, node, "expected a dependent call with both candidates");
+                unsigned suspended = 0;
+                for (size_t k = 0; k < call.candidate_count; ++k) {
+                    YkNodeInfo target{};
+                    if (!api->inspect(pass, api->candidate(pass, node, k), &target))
+                        return 0;
+                    if (target.bits & YK_CORO_FUNCTION_SUSPEND)
+                        ++suspended;
+                }
+                if (suspended != 1)
+                    return api->error(pass, node, "expected one ordinary and one suspend candidate");
+                ++checked;
+            }
+        }
+        return checked == 2;
+    };
+    YkPluginPass pass{YK_PLUGIN_ABI_VERSION, "contract", "mixed", inspect, nullptr};
+    YkSourceFile file{"Dispatch.yk", source.data(), source.size()};
+    YkCompileModuleOptions options{"dispatch", &file, 1, nullptr, 0, YK_COMPILE_BYTECODE, YK_ARCH_X64};
+    std::unique_ptr<YkCompileResult, decltype(&yk_compile_result_destroy)> result(yk_compile_with_plugins(&options, &pass, 1), yk_compile_result_destroy);
+    YK_ASSERT_TRUE(result);
+    if (!yk_compile_succeeded(result.get()))
+        throw test::TestFailure(yk_compile_diag_at(result.get(), 0)->message);
+}
+
+YK_TEST(suspend_operator_invoke_resolution) {
+    assertCompileOkAndVerified(R"(
+class Worker(val delta: Int)
+suspend operator fun Worker.invoke(n: Int = 2): Int = delta + n
+val task = Worker(1)
+object Entry {
+    suspend operator fun invoke(): Int = task()
+}
+class Generic<T>(val value: T)
+suspend operator fun <T> Generic<T>.invoke(): T = value
+class Method {
+    suspend operator fun <T> invoke(x: T): T = x
+}
+interface Action {
+    suspend operator fun invoke(n: Int = 1): Int
+}
+class Explicit {
+    suspend fun invoke(): Int = 1
+}
+interface Source {
+    val worker: Worker
+    val callback: suspend (Int) -> Int
+}
+interface Derived : Source {
+    suspend fun perform(): Int = worker(3) + callback(1)
+}
+class Input
+val Input.worker: Worker get() = Worker(1)
+suspend fun Input.perform(): Int = worker(3)
+suspend fun read(input: Input): Int = input.worker(2)
+class Holder(val worker: Worker) {
+    suspend fun run(): Int = worker(1)
+}
+class Batch
+class Runner {
+    suspend operator fun Batch.invoke(n: Int): Int = n
+    suspend fun run(job: Batch): Int = job(3)
+}
+suspend fun properties(source: Source, holder: Holder?, worker: Worker?): Int {
+    val safe = holder?.worker(3) ?: 0
+    return safe + source.worker(2) + if (worker == null) 0 else worker(4)
+}
+suspend fun run(local: Worker, a: Action, m: Method, e: Explicit): Int {
+    val item = Generic(2)
+    return local() + Worker(2)(n = 2) + task() + Entry() + item() + a() + m(2) + e.invoke()
+}
+)",
+                               "suspend_operator_kinds");
+    assertCompileOkAndVerified("class Task\nsuspend operator fun <T> Task.invoke(n: T): T = n\nfun f(): Int = 1\nfun run(f: Int): Int = f()", "unrelated_extension_keeps_function");
+    assertCompileFails("class Job { val invoke: suspend (Int) -> Int = { it } }\nsuspend fun run(): Int = Job()(1)", "unresolved method 'invoke'", "property_named_invoke_is_not_operator");
+    assertCompileFails("class Job { suspend fun invoke(): Int = 1 }\nsuspend fun run(job: Job): Int = job()", "requires 'operator fun invoke'", "named_invoke_is_not_operator");
+    assertCompileFails("interface Job { suspend fun invoke(): Int }\nsuspend fun run(job: Job): Int = job()", "requires 'operator fun invoke'", "interface_invoke_is_not_operator");
+    assertCompileFails("class Job\nsuspend operator fun Job.invoke(): Int = 1\nfun run(job: Job): Int = job()", "only allowed from a suspend", "suspend_extension_operator_boundary");
+}
+
+YK_TEST(suspend_extension_invoke_follows_named_functions) {
+    assertCompileOkAndVerified(R"(
+class Worker
+suspend operator fun Worker.invoke(n: Int = 2): Int = n
+fun f(): Int = 42
+fun direct(f: Worker): Int = f()
+fun local(f: Worker): Int {
+    fun f(value: Long): Int = 42
+    return f(if (true) 1 else 2)
+}
+suspend fun forced(f: Worker): Int = f.invoke()
+suspend fun omitted(f: Worker): Int = f(7)
+)",
+                               "named_function_precedes_suspending_extension");
+    assertCompileOkAndVerified(R"(
+suspend operator fun <T : AnyRef> T.invoke(): Int = 2
+fun f(): Int = 42
+fun run(f: Int): Int = f()
+fun <T : AnyRef> via(value: T): Int = 42
+fun pick(via: String): Int = via("matched")
+)",
+                               "named_function_precedes_generic_extension");
+    assertCompileFails(R"(
+class Worker
+operator fun Worker.invoke(): Int = 2
+suspend fun f(): Int = 42
+fun run(f: Worker): Int = f()
+)",
+                       "only allowed from a suspend", "selected_suspending_function_cannot_fall_back");
+    assertCompileFails(R"(
+class Worker
+operator fun Worker.invoke(): Int = 2
+fun f(x: Int = 1): Int = x
+fun f(x: String = "s"): Int = x.length
+fun run(f: Worker): Int = f()
+)",
+                       "ambiguity", "ambiguous_named_functions_cannot_fall_back");
+    assertCompileFails(R"(
+class Worker
+suspend operator fun Worker.invoke(): Int = 2
+fun f(x: String): Int = x.length
+fun run(f: Worker): Int = f()
+)",
+                       "only allowed from a suspend", "extension_fallback_checks_suspension");
+}
+
+YK_TEST(suspend_local_vararg_calls_and_references) {
+    assertCompileOkAndVerified(R"(
+fun ordinary(seed: Int): Int {
+    fun count(vararg items: Int): Int = seed + items.size
+    val ref: (List<Int>) -> Int = ::count
+    return count() + count(1, 2, 3) + count(*arrayOf(4, 5)) + ref(listOf(6))
+}
+suspend fun bump(n: Int): Int = n + 1
+suspend fun run(seed: Int): Int {
+    suspend fun count(vararg items: Int): Int = bump(seed + items.size)
+    suspend fun collect(base: Int = bump(1), vararg items: Int, finish: suspend (Int) -> Int): Int = finish(base + items.size)
+    val ref: suspend (List<Int>) -> Int = ::count
+    val a = count() + count(1, bump(2), *listOf(3)) + ref(listOf(4))
+    val b = collect(items = *arrayOf(1, 2)) { bump(it) }
+    return a + b + collect(1, 2, 3, { bump(it) })
+}
+suspend fun <T : AnyRef> use(value: T): T {
+    suspend fun first(vararg items: T): T = items[0]
+    val ref: suspend (List<T>) -> T = ::first
+    return ref(listOf(first(value, value)))
+}
+suspend fun check(): String = use("s")
+)",
+                               "local_vararg_list_signature");
+    assertCompileFails("fun bad(): Int { suspend fun count(vararg items: Int): Int = items.size\nreturn count(1, 2) }", "only allowed from a suspend", "local_vararg_suspend_boundary");
+    assertCompileFails("suspend fun bad(): Int { suspend fun count(vararg items: Int): Int = items.size\nreturn count(*arrayOf(\"s\")) }", "element type mismatch", "local_vararg_wrong_spread");
+    assertCompileFails("fun bad(): (Int) -> Int { fun count(vararg items: Int): Int = items.size\nreturn ::count }", "no matching overload for local function reference", "local_vararg_reference_requires_list");
+    assertCompileFails("fun bad() { fun f(vararg a: Int, vararg b: Int) {} }", "at most one 'vararg'", "local_vararg_repeated");
+    assertCompileFails("fun bad() { fun f(vararg a: Int = 1) {} }", "'vararg' parameter cannot have a default", "local_vararg_default");
+    assertCompileFails("fun bad() { fun f(vararg a: Int, n: Int) {} }", "'vararg' parameter must be the last parameter", "local_vararg_position");
+}
+
+YK_TEST(suspend_local_vararg_overload_priority) {
+    const std::string head = R"(
+class Worker
+operator fun Worker.invoke(vararg values: Int): Int = values.size
+fun run(worker: Worker): Int {
+    fun count(vararg values: Int): Int = values.size
+    suspend fun count(vararg values: String): Int = values.size
+    suspend fun worker(vararg values: String): Int = values.size
+)";
+    assertCompileOkAndVerified(head + R"(
+    return count(1, 2) + count(*listOf(3)) + worker(4, 5) + worker(*arrayOf(6))
+}
+)",
+                               "local_vararg_overload_and_extension_fallback");
+    assertCompileFails(head + "return count(*listOf(\"s\")) }", "only allowed from a suspend", "local_vararg_spread_selects_suspending_overload");
+    assertCompileFails(head + "return worker(\"s\") }", "only allowed from a suspend", "local_vararg_suspending_match_precedes_extension");
+    assertCompileFails(head + "return count() }", "ambiguity", "local_vararg_empty_ambiguity");
+}
+
+YK_TEST(suspend_generic_vararg_invoke) {
+    const std::string declarations = R"(
+class Pack {
+    suspend operator fun <T> invoke(vararg items: T): Int = items.size
+}
+class Apply
+suspend operator fun <T, R> Apply.invoke(vararg items: T, finish: suspend (T) -> R): R = finish(items[0])
+suspend fun bump(n: Int): Int = n + 1
+)";
+    assertCompileOkAndVerified(declarations + R"(
+suspend fun run(pack: Pack, apply: Apply): Int {
+    val a = pack(1, 2, 3) + pack.invoke("a", "b") + pack.invoke<Int>()
+    val b = pack(*arrayOf(1, 2)) + pack.invoke(*listOf("s"))
+    val c = apply(1, 2, 3) { bump(it) }
+    val d = apply.invoke(*arrayOf(4, 5), { bump(it) })
+    return a + b + c + d
+}
+)",
+                               "generic_member_and_extension_vararg_invoke");
+    assertCompileFails(declarations + "fun bad(pack: Pack): Int = pack(1, 2, 3)", "only allowed from a suspend", "generic_vararg_member_still_suspends");
+    assertCompileFails(declarations + "fun bad(apply: Apply): Int = apply(1, 2) { bump(it) }", "only allowed from a suspend", "generic_vararg_extension_still_suspends");
+
+    const std::string fallback = R"(
+class Ticket
+suspend operator fun Ticket.invoke(vararg items: Int): Int = items.size
+fun <T : AnyRef> ticket(vararg items: T): Int = items.size
+)";
+    assertCompileOkAndVerified(fallback + R"(
+fun named(ticket: Ticket): Int = ticket("a", "b") + ticket(*arrayOf("s"))
+suspend fun extension(ticket: Ticket): Int = ticket(1, 2) + ticket(*arrayOf(3, 4))
+)",
+                               "vararg_named_generic_then_extension");
+    assertCompileFails(fallback + "fun bad(ticket: Ticket): Int = ticket(*arrayOf(1, 2))", "only allowed from a suspend", "vararg_bound_mismatch_uses_extension");
+    assertCompileOkAndVerified(R"(
+class Worker
+operator fun Worker.invoke(vararg items: Int, block: (String) -> Int): Int = block("ok")
+suspend fun <R> worker(vararg items: Int, block: (Int) -> R): Int = items.size
+fun run(worker: Worker): Int = worker(1, 2) { s: String -> s.length }
+)",
+                               "vararg_trailing_lambda_signature_before_inference");
+}
+
+YK_TEST(ordinary_member_and_extension_vararg_invoke) {
+    assertCompileOkAndVerified(R"(
+class Pack {
+    operator fun invoke(vararg items: Int): Int = items.size
+}
+class Apply
+operator fun Apply.invoke(vararg items: Int, finish: (Int) -> Int): Int = finish(items[0])
+class Worker
+class Scope {
+    operator fun Worker.invoke(vararg items: Int): Int = items.size
+    fun scoped(worker: Worker): Int = worker() + worker(1, 2, 3) + worker.invoke(*arrayOf(4, 5))
+}
+fun run(pack: Pack, apply: Apply): Int {
+    val a = pack() + pack(1, 2, 3) + pack.invoke(*arrayOf(1, 2))
+    return a + apply(1, 2, 3) { it + 1 } + apply.invoke(*listOf(4, 5), { it })
+}
+)",
+                               "ordinary_member_and_extension_vararg_invoke");
+    assertCompileFails(R"(
+class Worker
+operator fun Worker.invoke(n: Int = 1): Int = n
+operator fun Worker.invoke(s: String = "ok"): Int = s.length
+fun run(worker: Worker): Int = worker()
+)",
+                       "ambiguous call to extension function 'invoke'", "ambiguous_extension_defaults");
+}
+
+YK_TEST(suspend_operator_inheritance) {
+    assertCompileOkAndVerified(R"(
+interface Call<T> { suspend operator fun invoke(item: T): T }
+interface Middle<T> : Call<T> { override suspend fun invoke(item: T): T }
+class Leaf : Middle<String> { override suspend fun invoke(item: String): String = item }
+class Adapter(value: Call<String>) : Call<String> by value
+interface Default : Call<String> { override suspend fun invoke(item: String): String = item }
+class Derived : Default
+interface Plain { suspend fun invoke(item: String): String = item }
+interface Joint : Plain, Call<String>
+class Both : Plain, Call<String>
+interface Add { operator fun plus(n: Int): Int }
+class Sum : Add { override fun plus(n: Int): Int = n }
+fun total(): Int = Sum() + 3
+suspend fun run(mid: Middle<String>, both: Joint): String {
+    val x = Leaf()
+    return x("a") + mid("b") + Adapter(x)("c") + Derived()("d") + both("e") + Both()("f")
+}
+)",
+                               "inherited_operator_across_dispatch");
+    assertCompileFails(R"(
+interface Plain { suspend fun invoke(n: Int): Int = n }
+interface Op { suspend operator fun invoke(n: Int): Int }
+class Both : Plain, Op
+class Other : Plain
+suspend fun bad(x: Other): Int = x(1)
+)",
+                       "requires 'operator fun invoke'", "shared_default_does_not_grant_operator");
+    assertCompileFails(R"(
+interface Op { suspend operator fun invoke(n: Int): Int }
+class Worker : Op {
+    override suspend fun invoke(n: Int): Int = n
+    suspend fun invoke(s: String): Int = s.length
+}
+suspend fun bad(x: Worker): Int = x("plain")
+)",
+                       "requires 'operator fun invoke'", "operator_on_matching_overload_only");
+    assertCompileFails(R"(
+interface Op { suspend operator fun invoke(n: Int): Int }
+class Worker : Op { override suspend fun invoke(n: Int): Int = n }
+fun bad(): Int = Worker()(1)
+)",
+                       "only allowed from a suspend", "inherited_operator_still_suspends");
+}
+
+YK_TEST(suspend_loop_writes_follow_lexical_binding) {
+    const std::string head = R"(
+suspend fun tick(): Boolean = true
+suspend fun run(seed: String?): Int {
+    var text = seed
+    val read = { text?.length }
+    if (text == null) return 0
+)";
+    auto reject = [&](const std::string& body, const char* label) { assertCompileFails(head + body + "\n}", "on type 'String?'", label); };
+    reject("while (tick()) { val n = text.length; text = null }\nreturn read() ?: 0", "captured_var_loop_reentry");
+    reject("while (tick()) { text = null; break }\nreturn text.length", "captured_var_loop_exit");
+    reject("for (n in 0..3) { if (tick()) text = null }\nreturn text.length", "captured_var_for_exit");
+    reject("do { text = null } while (tick())\nreturn text.length", "captured_var_do_exit");
+    reject("do { if (text == null) break } while (if (text.length == 2) { text = null; continue } else tick())\nreturn 1", "do_condition_reentry");
+    assertCompileOkAndVerified(head + "while (tick()) { var text: String? = null; text = null }\nreturn text.length\n}", "captured_var_shadow");
+    assertCompileOkAndVerified(head + "do { var text: String? = null } while (if (tick()) { text = null; true } else false)\nreturn text.length\n}", "do_condition_shadow");
+}
+
+YK_TEST(suspend_defer_smart_cast_lifetime) {
+    const std::string prefix = R"(
+var seen = 0
+suspend fun tick(): Boolean = false
+suspend fun run(seed: String?, flag: Boolean): Int {
+    var text = seed
+)";
+    const std::string narrowed = "if (text == null) return 0\n";
+    auto reject = [&](const std::string& body, const char* label) { assertCompileFails(prefix + body + "\n}", "on type 'String?'", label); };
+    auto accept = [&](const std::string& body, const char* label) { assertCompileOkAndVerified(prefix + body + "\n}", label); };
+
+    // 登记不执行清理，返回值先于清理求值。后登记的清理先执行
+    assertCompileFails("fun run(seed: String?): Int { var text = seed; defer { text = \"yes\" }; return text.length }", "on type 'String?'", "sync_defer_cannot_narrow_return");
+    reject("defer { text = \"yes\" }; tick(); return text.length", "defer_cannot_narrow_return");
+    accept(narrowed + "defer { text = null }; defer { seen = text.length }; tick(); return text.length", "defer_narrowing_before_write");
+    reject(narrowed + "defer { seen = text.length }; defer { text = null }; tick(); return 1", "later_defer_writes_first");
+    reject(narrowed + "defer { seen = text.length }; return if (tick()) { text = null; 1 } else 0", "return_value_writes_before_defer");
+    reject(narrowed + "if (flag) { defer { text = null }; text = \"ok\" }; tick(); return text.length", "defer_invalidates_at_exit");
+
+    // 只读捕获仍用共享存储。不同作用域的同名变量、闭包内同号的局部量不会覆盖外部绑定
+    const std::string reader = "val read = { text?.length ?: 0 }\n" + narrowed + "defer { seen = text.length }\n";
+    reject(reader + "text = null; tick(); return read()", "defer_observes_box_write");
+    accept(reader + "defer { var text: String? = null; text = null }; tick(); return read()", "defer_shadow_keeps_box");
+    reject("val clear = { text = null }\n" + narrowed + "defer { seen = text.length }; tick(); clear(); return 1", "defer_writable_capture");
+    reject("val clear = { text = null }\n" + narrowed + "defer { seen = text.length }; tick(); return 1", "defer_writable_capture_only_suspends");
+    reject(narrowed + "defer { val clear = { text = null }; clear(); seen = text.length }; tick(); return 1", "writer_inside_defer");
+    accept(narrowed + "defer { val read = { text?.length ?: 0 }; seen = text.length + read() }; tick(); return 1", "reader_inside_defer");
+    accept(narrowed + "if (flag) { defer { seen = text.length }; var text: String? = null; text = null }; tick(); return text.length", "declaration_after_defer_shadows");
+    reject(narrowed + "if (flag) { defer { seen = text.length }; var text = seed; if (text == null) return 0; defer { seen = text.length }; text = null }; tick(); return 1", "defer_writes_shadow_after_second_registration");
+    accept(narrowed + "if (flag) { defer { seen = text.length }; var text = seed; text = null; if (text == null) return 0; defer { seen = text.length } }; tick(); return 1", "defer_shadow_written_before_second_registration");
+    assertCompileOkAndVerified(R"(
+fun run(seed: String?): Int {
+    var text = seed
+    if (text == null) return 0
+    if (true) {
+        defer {
+            val write = { var n = 1; n = 0 }
+            write()
+        }
+    }
+    return text.length
+}
+)",
+                               "defer_closure_local_independent");
+
+    // do 的条件在本层清理之前、内层清理之后求值，标签跳转同理
+    reject("do { if (text == null) break; defer { seen = text.length } } while (if (tick()) { text = null; true } else false); return 1", "do_condition_writes_before_defer");
+    accept("do { if (text == null) break; defer { text = null }; if (flag) continue } while (tick() && text.length > 0); return 1", "do_defer_after_condition");
+    reject("do { if (text == null) break; if (flag) { defer { text = null }; text = \"ok\"; continue } } while (tick() && text.length > 0); return 1", "inner_defer_before_do_condition");
+    reject(R"(
+    outer@ do {
+        if (text == null) break
+        do {
+            defer { text = null }
+            text = "ok"
+            continue@outer
+        } while (tick())
+        if (text == null) break
+    } while (tick() && text.length > 0)
+    return 1
+)",
+           "labeled_continue_defer_before_condition");
 }

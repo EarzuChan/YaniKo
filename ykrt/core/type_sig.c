@@ -53,9 +53,33 @@ static int sig_is_ident_char(char c) {
     return sig_is_ident_start(c) || (c >= '0' && c <= '9');
 }
 
-static int sig_name_is(const char* s, uint32_t len, const char* lit) {
+static int sig_name_is(const char* s, size_t len, const char* lit) {
     size_t n = strlen(lit);
     return len == n && memcmp(s, lit, n) == 0;
+}
+
+typedef struct YkSigPrimitive {
+    uint8_t size;
+    uint8_t align;
+    uint8_t flags;
+} YkSigPrimitive;
+
+static YkSigPrimitive sig_primitive(const char* text, size_t len) {
+    if (sig_name_is(text, len, "Boolean"))
+        return (YkSigPrimitive){1u, 1u, YKRT_SIG_BOOLEAN};
+    if (sig_name_is(text, len, "Char"))
+        return (YkSigPrimitive){4u, 4u, YKRT_SIG_CHAR};
+    if (sig_name_is(text, len, "Byte") || sig_name_is(text, len, "UByte"))
+        return (YkSigPrimitive){1u, 1u, 0u};
+    if (sig_name_is(text, len, "Short") || sig_name_is(text, len, "UShort"))
+        return (YkSigPrimitive){2u, 2u, 0u};
+    if (sig_name_is(text, len, "Int") || sig_name_is(text, len, "UInt") || sig_name_is(text, len, "Float"))
+        return (YkSigPrimitive){4u, 4u, 0u};
+    if (sig_name_is(text, len, "Long") || sig_name_is(text, len, "ULong") || sig_name_is(text, len, "Double"))
+        return (YkSigPrimitive){8u, 8u, 0u};
+    if (sig_name_is(text, len, "NInt") || sig_name_is(text, len, "NUInt"))
+        return (YkSigPrimitive){sizeof(size_t), _Alignof(size_t), 0u};
+    return (YkSigPrimitive){0};
 }
 
 static uint32_t sig_parse_type(YkSigParser* p, uint32_t depth);
@@ -71,10 +95,10 @@ static uint32_t sig_wrap_nullable(YkSigParser* p, uint32_t inner, uint32_t start
     return nn;
 }
 
-/* 模块契约保留挂起位，宿主 API 仍限同步函数。接收者占首个物理参数 */
+/* 模块与宿主契约共用接收者位和挂起位，接收者占首个物理参数 */
 static uint32_t sig_fn_prefix(const YkSigParser* p, uint8_t* flags) {
     static const char* const names[] = {"Fn(", "ReceiverFn(", "SuspendFn(", "SuspendReceiverFn("};
-    for (unsigned i = 0u; i < (p->internal ? 4u : 2u); ++i) {
+    for (unsigned i = 0u; i < sizeof(names) / sizeof(names[0]); ++i) {
         size_t len = strlen(names[i]);
         if (len <= p->len - p->pos && !memcmp(p->s + p->pos, names[i], len)) {
             *flags = (uint8_t)i;
@@ -209,9 +233,8 @@ static uint32_t sig_parse_named(YkSigParser* p, uint32_t start, uint32_t depth) 
         }
     } else {
         YkSigKind kind = YK_SIGK_NOMINAL;
-        uint32_t sz = 0u;
-        uint32_t al = 0u;
-        if (ykrt_is_builtin_pure_value_prim_sig(name, name_len, &sz, &al)) {
+        YkSigPrimitive prim = sig_primitive(name, name_len);
+        if (prim.size) {
             kind = YK_SIGK_PRIM;
         } else if (sig_name_is(name, name_len, "Unit")) {
             kind = YK_SIGK_UNIT;
@@ -231,8 +254,9 @@ static uint32_t sig_parse_named(YkSigParser* p, uint32_t start, uint32_t depth) 
             return YKRT_SIG_NONE;
         }
         p->out->nodes[node].name_len = (uint16_t)name_len;
-        p->out->nodes[node].prim_size = (uint8_t)sz;
-        p->out->nodes[node].prim_align = (uint8_t)al;
+        p->out->nodes[node].prim_size = prim.size;
+        p->out->nodes[node].prim_align = prim.align;
+        p->out->nodes[node].flags = prim.flags;
     }
     p->out->nodes[node].text_len = (uint16_t)(p->pos - start);
     if (p->pos < p->len && p->s[p->pos] == '?') {
@@ -415,7 +439,7 @@ int ykrt_type_sig_node_layout(const YkSpace* space, const YkContractScope* scope
             out->allows_null = 1u;
             return 1;
         }
-        uint32_t isz = il.size > 0u ? il.size : 1u;
+        uint32_t isz = ykrt_nullable_has_offset(inner, il.size);
         uint32_t ial = il.align > 0u ? il.align : 1u;
         out->size = (uint32_t)sig_align_up((size_t)isz + 1u, (size_t)ial);
         out->align = ial;
@@ -518,10 +542,28 @@ static void* sig_load_ref(const void* val_ptr) {
     return obj;
 }
 
+static YkStatus sig_validate_primitive(uint8_t flags, const void* value, char* err_buf, size_t err_cap) {
+    if (!value)
+        return sig_fail(err_buf, err_cap, "missing primitive value buffer");
+    if (flags == YKRT_SIG_BOOLEAN && *(const uint8_t*)value > 1u)
+        return sig_fail(err_buf, err_cap, "Boolean must be 0 or 1");
+    if (flags == YKRT_SIG_CHAR) {
+        uint32_t code;
+        memcpy(&code, value, sizeof(code));
+        if (!ykrt_valid_unicode_scalar(code))
+            return sig_fail(err_buf, err_cap, "Char must be a Unicode scalar value");
+    }
+    return YK_OK;
+}
+
 /* 契约中记录的成员签名单独解析后继续按同一规则核验 */
 static YkStatus sig_validate_text(YkSpace* space, const YkContractScope* scope, const char* text, const void* val_ptr, uint32_t flags, char* err_buf, size_t err_cap, uint32_t depth) {
+    size_t len = text ? strlen(text) : 0u;
+    YkSigPrimitive prim = sig_primitive(text, len);
+    if (prim.size)
+        return sig_validate_primitive(prim.flags, val_ptr, err_buf, err_cap);
     YkTypeSig ts;
-    if (text == NULL || !ykrt_type_sig_parse(text, strlen(text), &ts)) {
+    if (text == NULL || !ykrt_type_sig_parse(text, len, &ts)) {
         return sig_fail(err_buf, err_cap, "malformed member type signature '%s'", text != NULL ? text : "<null>");
     }
     return ykrt_type_sig_validate_node(space, scope, &ts, &ts.nodes[0], val_ptr, flags, err_buf, err_cap, depth);
@@ -586,9 +628,7 @@ static YkStatus sig_validate_nominal(YkSpace* space, const YkContractScope* scop
     }
     uint32_t sub_flags = flags & ~YKRT_SIG_REF_SLOT_ONLY;
     if (mt->kind == (uint8_t)YK_HOST_TYPE_STRUCT) {
-        if ((mt->flags & YK_HOST_TYPE_POD_VALUE) != 0u) {
-            return YK_OK;
-        }
+        /* POD 只保证可复制，公开字段仍可能含受限标量、可空标记或枚举标签 */
         YkStatus gst = sig_validate_gc_owned(space, mt, val_ptr, "struct", err_buf, err_cap);
         if (gst != YK_OK) {
             return gst;
@@ -618,7 +658,7 @@ static YkStatus sig_validate_nominal(YkSpace* space, const YkContractScope* scop
         if (tag >= mt->variant_count) {
             return sig_fail(err_buf, err_cap, "enum '%.*s' tag %u is out of range (variant_count=%u)", tl, text, (unsigned)tag, (unsigned)mt->variant_count);
         }
-        if ((mt->flags & YK_HOST_TYPE_POD_VALUE) != 0u || mt->variants == NULL) {
+        if (mt->variants == NULL) {
             return YK_OK;
         }
         YkStatus gst = sig_validate_gc_owned(space, mt, val_ptr, "enum", err_buf, err_cap);
@@ -649,7 +689,7 @@ static YkStatus sig_validate_nominal(YkSpace* space, const YkContractScope* scop
     return YK_OK;
 }
 
-/* 先验证空间与实参身份。容器内容只用于核对内嵌值的引用安全，空容器也不能跳过身份检查 */
+/* 先核对空间与实参身份，再按布局检查引用归属与标量取值，空容器也不能跳过身份检查 */
 static YkStatus sig_validate_instance(YkSpace* space, const YkContractScope* scope, const YkTypeSig* sig, const YkSigNode* node, const void* val_ptr, uint32_t flags, char* err_buf, size_t err_cap, uint32_t depth) {
     const char* text = sig->text + node->text_off;
     int tl = (int)node->text_len;
@@ -661,10 +701,10 @@ static YkStatus sig_validate_instance(YkSpace* space, const YkContractScope* sco
     const YkTypeDesc* td = ykrt_obj_type_desc((const YkObjHeader*)obj);
     if (!td || td->kind != YK_TYPE_RAW_ARRAY)
         return sig_fail(err_buf, err_cap, "object is not an array of type '%.*s'", tl, text);
-    /* 类型已由数组身份证明；含引用的值元素再逐个核对引用归属，保证内存安全 */
+    /* 类型已由数组身份证明，数值原语无需逐个核对 */
     const YkSigNode* elem = ykrt_type_sig_child(sig, node, 0u);
     const YkRawArray* arr = (const YkRawArray*)obj;
-    if (arr->length == 0u || elem->kind == YK_SIGK_PRIM) {
+    if (arr->length == 0u || ykrt_sig_accepts_all_bits(elem)) {
         return YK_OK;
     }
     YkSigAbiLayout el;
@@ -710,7 +750,7 @@ YkStatus ykrt_type_sig_validate_node(YkSpace* space, const YkContractScope* scop
         if (ref_only) {
             return sig_fail(err_buf, err_cap, "primitive value type '%.*s' cannot be provided as an object reference", tl, text);
         }
-        return (val_ptr != NULL) ? YK_OK : YK_ERR_INVALID_ARG;
+        return sig_validate_primitive(node->flags, val_ptr, err_buf, err_cap);
     default:
         break;
     }
@@ -739,7 +779,9 @@ YkStatus ykrt_type_sig_validate_node(YkSpace* space, const YkContractScope* scop
         if (ref_only) {
             return sig_fail(err_buf, err_cap, "nullable value type '%.*s' cannot be provided as an object reference", tl, text);
         }
-        uint8_t has = *((const uint8_t*)val_ptr + (il.size > 0u ? il.size : 1u));
+        uint8_t has = *((const uint8_t*)val_ptr + ykrt_nullable_has_offset(inner, il.size));
+        if (has > 1u)
+            return sig_fail(err_buf, err_cap, "presence flag of '%.*s' must be 0 or 1", tl, text);
         return (has == 0u) ? YK_OK : ykrt_type_sig_validate_node(space, scope, sig, inner, val_ptr, flags, err_buf, err_cap, depth + 1u);
     }
     case YK_SIGK_FN:
@@ -774,7 +816,7 @@ YkStatus ykrt_type_sig_validate_node(YkSpace* space, const YkContractScope* scop
             return sig_fail(err_buf, err_cap, "value type '%.*s' cannot be provided as an object reference", tl, text);
         }
         const YkSigNode* elem = ykrt_type_sig_child(sig, node, 0u);
-        if (elem->kind == YK_SIGK_PRIM) {
+        if (ykrt_sig_accepts_all_bits(elem)) {
             return YK_OK;
         }
         YkSigAbiLayout el;
@@ -790,8 +832,19 @@ YkStatus ykrt_type_sig_validate_node(YkSpace* space, const YkContractScope* scop
         }
         return YK_OK;
     }
-    case YK_SIGK_RANGE:
-        return ref_only ? YK_ERR_INVALID_ARG : YK_OK;
+    case YK_SIGK_RANGE: {
+        const YkSigNode* elem = ykrt_type_sig_child(sig, node, 0u);
+        if (ref_only || elem->kind != YK_SIGK_PRIM)
+            return sig_fail(err_buf, err_cap, "invalid range type '%.*s'", tl, text);
+        const uint8_t* data = (const uint8_t*)val_ptr;
+        size_t bool_offset = sig_align_up(2u * elem->prim_size, 8u) + 8u;
+        if (data[bool_offset] > 1u || data[bool_offset + 1u] > 1u)
+            return sig_fail(err_buf, err_cap, "range flags must be 0 or 1");
+        if (ykrt_sig_accepts_all_bits(elem))
+            return YK_OK;
+        YkStatus first = sig_validate_primitive(elem->flags, data, err_buf, err_cap);
+        return first == YK_OK ? sig_validate_primitive(elem->flags, data + elem->prim_size, err_buf, err_cap) : first;
+    }
     case YK_SIGK_NOMINAL:
         return sig_validate_nominal(space, scope, sig, node, val_ptr, flags, err_buf, err_cap, depth);
     default:
@@ -823,12 +876,18 @@ YkStatus ykrt_check_native_return(YkSpace* space, const char* module_name, const
     if (ret_sig == NULL || ret_sig_len == 0u || (module_name != NULL && strcmp(module_name, "std") == 0)) {
         return YK_OK;
     }
-    if ((ret_sig_len == 4u && memcmp(ret_sig, "Unit", 4u) == 0) || (ret_sig_len == 7u && memcmp(ret_sig, "Nothing", 7u) == 0) || ykrt_is_builtin_pure_value_prim_sig(ret_sig, ret_sig_len, NULL, NULL)) {
+    if (ret_sig_len == 7u && memcmp(ret_sig, "Nothing", 7u) == 0) {
+        if (err_buf && err_cap)
+            snprintf(err_buf, err_cap, "invalid return value from '%s': a function returning Nothing cannot return normally", func_label ? func_label : "<native>");
+        return YK_ERR_INVALID_ARG;
+    }
+    YkSigPrimitive prim = sig_primitive(ret_sig, ret_sig_len);
+    if (sig_name_is(ret_sig, ret_sig_len, "Unit") || (prim.size && !prim.flags)) {
         return YK_OK;
     }
     char detail[256];
     detail[0] = '\0';
-    YkStatus st = ykrt_validate_value_against_sig(space, NULL, 0u, NULL, ret_sig, ret_sig_len, ret_ptr, 0, 0, detail, sizeof(detail), 0u);
+    YkStatus st = prim.size ? sig_validate_primitive(prim.flags, ret_ptr, detail, sizeof(detail)) : ykrt_validate_value_against_sig(space, NULL, 0u, NULL, ret_sig, ret_sig_len, ret_ptr, 0, 0, detail, sizeof(detail), 0u);
     if (st != YK_OK && err_buf != NULL && err_cap > 0u) {
         snprintf(err_buf, err_cap, "invalid return value from '%s': %s", (func_label != NULL) ? func_label : "<native>", detail[0] != '\0' ? detail : "signature mismatch");
     }

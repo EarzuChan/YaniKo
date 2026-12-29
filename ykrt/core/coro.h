@@ -1,60 +1,78 @@
 #ifndef YKRT_CORE_CORO_H
 #define YKRT_CORE_CORO_H
 
-#include "core/vm_bridge.h"
+#include "core/space_internal.h"
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-/* 协程内部调度接口。任务借用到 release 或成功销毁空间，只有完成凭据允许传给工作线程 */
-typedef struct YkCoroTask YkCoroTask;
-typedef struct YkAsyncToken YkAsyncToken;
+/* 宿主契约已核验。入口、参数和签名只借用到首次驱动返回 */
+typedef struct YkTaskTarget {
+    const YkModuleDesc* aot_desc;
+    const char* module_name;
+    const char* symbol_key;
+    YkClosure* closure;
+    void* args;
+    const char* return_type;
+    YkSigAbiLayout layout;
+    int aggregate;
+} YkTaskTarget;
 
-typedef enum YkTaskState {
-    YK_TASK_RUNNING = 1,
-    YK_TASK_READY,
-    YK_TASK_WAITING,
-    YK_TASK_CANCEL_PENDING,
-    YK_TASK_DONE,
-    YK_TASK_CANCELLED,
-    YK_TASK_PANICKED
-} YkTaskState;
+/* 源码位置只借用该帧持有的模块版本，不保留活动栈帧和根槽地址 */
+typedef struct YkCoroFrame {
+    YkObjHeader header;
+    struct YkCoroFrame* parent;
+    const YkCoroFrameDesc* desc;
+    YkVmVersionHeader* vm_version;
+    uint32_t inst_id;
+    uint32_t payload_offset;
+} YkCoroFrame;
 
-typedef struct YkCoroStats {
-    uint64_t frames_allocated;
-    uint64_t frame_bytes;
-    uint64_t resumes;
-    uint32_t active;
-    uint32_t tickets;
-} YkCoroStats;
-
-/* 仅创建成功时转移登记资源的所有权。调用方持有一份凭据引用，使用完毕后释放
- * 等待接管前可由所属线程 abandon，接管后由所属线程在消费、取消、登记帧失败或关闭时归还资源 */
-YkStatus ykrt_coro_token_create(YkSpace* space, YkHostCleanupFn release, void* resource, YkAsyncToken** out_token);
-uint64_t ykrt_coro_token_id(const YkAsyncToken* token);
-void ykrt_coro_token_retain(YkAsyncToken* token);
-void ykrt_coro_token_release(YkAsyncToken* token);
-YkStatus ykrt_coro_token_abandon(YkSpace* space, uint64_t id);
-/* 仅 YK_OK 转移结果所有权。其他返回值由生产者负责释放新结果 */
-YkStatus ykrt_coro_post(YkAsyncToken* token, int64_t value, YkHostCleanupFn release, void* payload);
-
-YkStatus ykrt_coro_start(YkSpace* space, const char* module, const char* name, void* args, uint32_t args_size, YkCoroTask** out_task);
-YkStatus ykrt_coro_step(YkSpace* space, YkCoroTask* task);
-YkStatus ykrt_coro_pump(YkSpace* space, uint32_t budget, uint32_t* out_steps);
-YkStatus ykrt_coro_cancel(YkSpace* space, YkCoroTask* task);
-YkStatus ykrt_coro_task_state(YkSpace* space, const YkCoroTask* task, YkTaskState* out);
-YkStatus ykrt_coro_result(YkSpace* space, const YkCoroTask* task, void* out, uint32_t size);
-YkStatus ykrt_coro_release(YkSpace* space, YkCoroTask* task);
-YkStatus ykrt_coro_stats(YkSpace* space, YkCoroStats* out);
+const YkCoroFrame* ykrt_coro_trace(const YkSpace* space);
+YkStatus ykrt_coro_begin(YkSpace* space, YkTask** out_task);
+YkStatus ykrt_coro_launch(YkSpace* space, const YkTaskTarget* target, YkTask** out_task);
+YkStatus ykrt_coro_finish(YkSpace* space, YkStatus status);
+void ykrt_coro_native(YkSpace* space, YkNativeBinding* binding, void* args, void* ret, const YkTypeDesc* gc_type);
 /* 单帧内存上限，零恢复默认值。超限与分配失败走同一受保护退出 */
 YkStatus ykrt_coro_set_frame_limit(YkSpace* space, size_t bytes);
+
+/* 稀疏读取表按种类、槽和虚方法严格排序 */
+static inline int ykrt_coro_read_before(const YkCoroRead* a, const YkCoroRead* b) {
+    if (a->kind != b->kind)
+        return a->kind < b->kind;
+    if (a->index != b->index)
+        return a->index < b->index;
+    if (a->kind != YK_CORO_READ_DISPATCH)
+        return 0;
+    if (a->iface_id != b->iface_id)
+        return a->iface_id < b->iface_id;
+    return a->method < b->method;
+}
+
+/* 入口表在装载时检查，恢复点的读取表在安全点检查。含一个引用的结构体与引用本身可以等宽 */
+static inline const YkGlobalSlotDesc* ykrt_coro_aot_global(const YkModuleDesc* desc, const YkCoroRead* read) {
+    if ((read->kind != YK_CORO_READ_GLOBAL && read->kind != YK_CORO_READ_DISPATCH) || !desc->global_slots || read->index >= desc->global_slot_count)
+        return NULL;
+    const YkGlobalSlotDesc* slot = desc->global_slots + read->index;
+    if (slot->byte_offset > desc->globals_size || slot->size > desc->globals_size - slot->byte_offset || (slot->is_ref && slot->size != sizeof(void*)))
+        return NULL;
+    if (read->kind == YK_CORO_READ_DISPATCH)
+        return slot->is_ref && (read->iface_id || read->method < YK_BASE_VTABLE_COUNT) ? slot : NULL;
+    const YkTypeDesc* td = read->gc_type;
+    if (!td || td->size != slot->size || ykrt_is_ref_kind(td->kind) != slot->is_ref)
+        return NULL;
+    if (!slot->is_ref && td->kind != YK_TYPE_STRUCT && td->kind != YK_TYPE_ARRAY && td->kind != YK_TYPE_NULLABLE_VALUE && td->kind != YK_TYPE_ENUM)
+        return NULL;
+    return slot;
+}
 
 /* 核心与装载器内部使用 */
 YkStatus ykrt_coro_check_updates(YkSpace* space, const YkHotSwapOverlayOps* overlay);
 YkStatus ykrt_coro_close_space(YkSpace* space);
-void ykrt_coro_scan_roots(YkSpace* space, YkRootVisitFn visit, YkVersionVisitFn version, void* ctx);
-void ykrt_coro_init_api(YkCoroApi* api);
+void ykrt_coro_destroy_space(YkSpace* space);
+void ykrt_coro_scan_roots(YkSpace* space, YkRootVisitFn visit, YkRootVisitFn visit_native, YkVersionVisitFn version, void* ctx);
+YkCoroSignal ykrt_coro_aot_checkpoint(YkSpace* space, uint32_t inst_id, const YkCoroFrameDesc* desc, void** payload);
 int ykrt_coro_valid_frame(const YkCoroFrameDesc* desc);
 
 #ifdef __cplusplus

@@ -280,6 +280,28 @@ public fun secretVal(): Int = 99
     }
 }
 
+YK_TEST(default_argument_contract_without_generics_or_suspend) {
+    const std::string helpers = "public fun seed(): Int = 41\npublic fun other(): Int = 41\n";
+    const std::string original = helpers + "public fun add(x: Int = seed()): Int = x + 1\n";
+    const std::string changed = helpers + "public fun add(x: Int = other()): Int = x + 1\n";
+    const std::string caller = "import base.add\npublic fun read(): Int = add()\n";
+    auto client = compileModToBytecode("client", {{"Client.yk", caller}}, {{"base", true, {{"Base.yk", original}}}}, true);
+    yk_vm_install();
+    // 纯同步模块中未在本地使用的公开默认值仍须完成绑定，改用同值的另一个函数也应使旧调用方失配
+    for (bool replace : {false, true}) {
+        auto base = compileModToBytecode("base", {{"Base.yk", replace ? changed : original}}, {}, true);
+        yk::Space space;
+        YK_ASSERT_EQ(yk_space_load_module_file(space.raw(), YK_STD_YKB_PATH, nullptr, 0u), YK_OK);
+        YK_ASSERT_EQ(yk_space_load_module(space.raw(), base.data(), base.size(), nullptr, 0u), YK_OK);
+        auto status = yk_space_load_module(space.raw(), client.data(), client.size(), nullptr, 0u);
+        YK_ASSERT_EQ(status, replace ? YK_ERR_BAD_BYTECODE : YK_OK);
+        if (replace)
+            YK_ASSERT_CONTAINS(yk_space_last_error(space.raw()), "body fingerprint mismatch");
+        else
+            YK_ASSERT_EQ(space.call<int32_t>("client", "read"), 42);
+    }
+}
+
 YK_TEST(contract_fingerprints_and_missing_dep_rejection) {
     const std::string baseV1 = R"(
 public struct Metrics(public val count: Int)

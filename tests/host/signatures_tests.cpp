@@ -282,6 +282,19 @@ void runSigMode(const char* modeName, bool aot, const hosttest::BuiltModule& bm)
     HOST_EXPECT(call1(sp, "acceptDuo", "host_s.Duo<String,String?>", reversed, &r) == YK_ERR_INVALID_ARG, label + " reversed type arguments");
     HOST_EXPECT(call1(sp, "receiverFn", "ReceiverFn(String)->Int", recv, &r) == YK_OK && r == 3, label + " receiver function");
     HOST_EXPECT(call1(sp, "receiverFn", "ReceiverFn(String)->Int", plain, &r) == YK_ERR_INVALID_ARG, label + " ordinary function has no receiver");
+    {
+        const char* receiverType = "String";
+        const YkHostFuncSig sig{0u, 1u, &receiverType, "Int"};
+        auto* closure = static_cast<YkClosure*>(recv);
+        HOST_EXPECT(yk_closure_call(sp, closure, &sig, &str, &r) == YK_OK && r == 10, label + " synchronous closure receives the first argument as its receiver");
+        HOST_EXPECT(yk_closure_call(sp, closure, &sig, &emptyRefs, &r) == YK_ERR_INVALID_ARG, label + " receiver value must match the signature");
+        YkTask* task = nullptr;
+        HOST_EXPECT(yk_closure_start(sp, closure, &sig, &str, sizeof(str), &task) == YK_ERR_INVALID_ARG && !task, label + " synchronous receiver cannot start a task");
+        using Receiver = yk::ReceiverFn<int32_t(std::string)>;
+        auto bound = yk::SpaceRef(sp).call<yk::Rooted<Receiver>>("host_s", "boundFn");
+        HOST_EXPECT(bound("test") == 4, label + " C++ rooted receiver function");
+        HOST_EXPECT(yk::HostTypeTrait<yk::NullableReceiverFn<int32_t(std::string)>>::sig() == "(ReceiverFn(String)->Int)?", label + " C++ nullable receiver signature");
+    }
     HOST_EXPECT(call1(sp, "takeMap", "std.Map<Int,String>", mapIS, &r) == YK_OK, label + " round-trip map");
     HOST_EXPECT(call1(sp, "optList", "std.List<String>?", nullptr, &r) == YK_OK, label + " nullable list accepts null");
     void* nullField = nullptr;

@@ -98,82 +98,21 @@ public fun main(): Int {
         ver14[7] = 0u;
         expectBadBytecode(ver14, "1.4");
 
-        auto ver20 = richYkb;
-        ver20[4] = 2u;
-        ver20[5] = 0u;
-        ver20[6] = 0u;
-        ver20[7] = 0u;
-        expectBadBytecode(ver20, "2.0");
-
         auto ver21 = richYkb;
         ver21[4] = 2u;
-        ver21[5] = 0u;
         ver21[6] = 1u;
-        ver21[7] = 0u;
         expectBadBytecode(ver21, "2.1");
 
-        auto ver30 = richYkb;
-        ver30[4] = 3u;
-        ver30[5] = 0u;
-        ver30[6] = 0u;
-        ver30[7] = 0u;
-        expectBadBytecode(ver30, "3.0");
-
-        auto ver40 = richYkb;
-        ver40[4] = 4u;
-        ver40[5] = 0u;
-        ver40[6] = 0u;
-        ver40[7] = 0u;
-        expectBadBytecode(ver40, "4.0");
-
-        auto ver50 = richYkb;
-        ver50[4] = 5u;
-        ver50[5] = 0u;
-        ver50[6] = 0u;
-        ver50[7] = 0u;
-        expectBadBytecode(ver50, "5.0");
-
-        auto ver60 = richYkb;
-        ver60[4] = 6u;
-        ver60[5] = 0u;
-        ver60[6] = 0u;
-        ver60[7] = 0u;
-        expectBadBytecode(ver60, "6.0");
-
-        auto ver70 = richYkb;
-        ver70[4] = 7u;
-        ver70[5] = 0u;
-        ver70[6] = 0u;
-        ver70[7] = 0u;
-        expectBadBytecode(ver70, "7.0");
-
-        auto ver80 = richYkb;
-        ver80[4] = 8u;
-        ver80[5] = 0u;
-        ver80[6] = 0u;
-        ver80[7] = 0u;
-        expectBadBytecode(ver80, "8.0");
-
-        auto ver90 = richYkb;
-        ver90[4] = 9u;
-        ver90[5] = 0u;
-        ver90[6] = 0u;
-        ver90[7] = 0u;
-        expectBadBytecode(ver90, "9.0");
-
-        auto ver140 = richYkb;
-        ver140[4] = 14u;
-        ver140[5] = 0u;
-        ver140[6] = 0u;
-        ver140[7] = 0u;
-        expectBadBytecode(ver140, "14.0");
-
-        auto ver1399 = richYkb;
-        ver1399[4] = 13u;
-        ver1399[5] = 0u;
-        ver1399[6] = 99u;
-        ver1399[7] = 0u;
-        expectBadBytecode(ver1399, "13.99");
+        for (unsigned major = 2; major <= YK_BYTECODE_MAJOR_VERSION + 1u; ++major) {
+            if (major == YK_BYTECODE_MAJOR_VERSION)
+                continue;
+            auto badMajor = richYkb;
+            badMajor[4] = static_cast<uint8_t>(major);
+            expectBadBytecode(badMajor, (std::to_string(major) + ".0").c_str());
+        }
+        auto badMinor = richYkb;
+        badMinor[6] = 99u;
+        expectBadBytecode(badMinor, (std::to_string(YK_BYTECODE_MAJOR_VERSION) + ".99").c_str());
     }
 
     // 2. 任意每 16 字节边界以及头尾逐字节截断：零崩溃、零泄漏、全部返回 YK_ERR_BAD_BYTECODE
@@ -317,6 +256,11 @@ public fun main(): Int {
     {
         SwapSyntheticSpec s;
         s.callSigParamTypeIdx = 99u;
+        expectSpecRejected(s, "call signature");
+    }
+    {
+        SwapSyntheticSpec s;
+        s.callSigSuspend = 2u;
         expectSpecRejected(s, "call signature");
     }
     {

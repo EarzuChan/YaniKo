@@ -67,12 +67,63 @@ Write-PluginSource 'checks/src/S.yk' "annotation class Test`n@Test fun ordinary(
 Invoke-PluginCase 'unrelated local annotation with dependency' 0 @('test',"$w/checks") "$bin/yani.exe" '(?s)VM 0/0 passed.*AOT 0/0 passed'
 $trace = [IO.File]::ReadAllText("$Root/tests/coroutine/coro_trace.yk")
 $context = "--plugin=$bin/yk_plugin_context.dll"
+foreach ($mode in '--bytecode', '--aot') {
+    Invoke-PluginCase "implicit operators and writeback $mode" 42 @('run', $mode, $context, "$Root/tests/plugins/implicit_calls.yk")
+    Invoke-PluginCase "concrete and erased object protocols $mode" 42 @('run', $mode, $context, "$Root/tests/plugins/object_protocol.yk")
+}
+Write-PluginSource 'suspend-component.yk' @"
+class Parts {
+    suspend fun component1(): Int = 1
+    operator fun component2(): Int = 2
+}
+suspend fun read(): Int {
+    val (a, b) = Parts()
+    return a + b
+}
+"@
+Invoke-PluginCase 'destructuring cannot suspend' 101 @('build', '--bytecode', "$w/suspend-component.yk", '--out', $w) "$bin/yani.exe" "cannot use suspend function 'component1' for destructuring"
+Write-PluginSource 'native-suspend.yk' ($trace.Replace('@Native("steps.pause")', "@Trace`n@Native(`"steps.pause`")"))
+Invoke-PluginCase 'hidden parameter cannot alter suspend native ABI' 101 @('build','--bytecode',$context,"$w/native-suspend.yk",'--out',$w) "$bin/yani.exe" 'cannot change native'
+$suspendingHook = $trace.Replace('fun enter(', 'suspend fun enter(')
+Write-PluginSource 'operator-suspend-hook.yk' $suspendingHook
+Invoke-PluginCase 'synchronous operator cannot acquire a suspend entry hook' 101 @('build','--bytecode',$context,"$w/operator-suspend-hook.yk",'--out',$w) "$bin/yani.exe" 'cannot call suspend function'
+Write-PluginSource 'entry-suspend.yk' ($suspendingHook -replace '@Trace (?=(?:override )?operator fun)', '')
+Invoke-PluginCase 'suspend entry hook in suspend declaration' 0 @('build','--bytecode',$context,"$w/entry-suspend.yk",'--out',$w) "$bin/yani.exe"
 Write-PluginSource 'provider.yk' ($trace.Replace('fun context()', 'suspend fun context()'))
 Invoke-PluginCase 'hidden provider cannot suspend' 101 @('build','--bytecode',$context,"$w/provider.yk",'--out',$w) "$bin/yani.exe" 'context provider cannot suspend'
 Write-PluginSource 'exit.yk' ($trace.Replace('fun leave(', 'suspend fun leave('))
 Invoke-PluginCase 'woven exit cannot suspend' 101 @('build','--bytecode',$context,"$w/exit.yk",'--out',$w) "$bin/yani.exe" "inside 'defer'"
+Write-PluginSource 'unused-exit.yk' @'
+annotation class Trace
+fun context(): Int = 1
+fun enter(x: Int) {}
+suspend fun leave(x: Int) {}
+@Trace suspend fun <T> never(x: T): T = x
+'@
+Invoke-PluginCase 'unused suspend template still checks exit' 101 @('build','--bytecode',$context,"$w/unused-exit.yk",'--out',$w) "$bin/yani.exe" "inside 'defer'"
+Write-PluginSource 'mismatch.yk' ($trace.Replace('@Trace suspend fun apply', 'suspend fun apply'))
+Invoke-PluginCase 'explicit suspend override must match context' 101 @('build','--bytecode',$context,"$w/mismatch.yk",'--out',$w) "$bin/yani.exe" 'inconsistent interface dispatch context'
 Write-PluginSource 'ordinary.yk' ([IO.File]::ReadAllText("$Root/tests/plugins/recursive.yk").Replace('fun enter(', 'suspend fun enter('))
 Invoke-PluginCase 'woven entry cannot grant suspension' 101 @('build','--bytecode',$context,"$w/ordinary.yk",'--out',$w) "$bin/yani.exe" 'cannot call suspend function'
+Write-PluginSource 'member-extension.yk' @'
+annotation class Shortcut
+annotation class Trace
+var count = 0
+fun context(): Int = 2
+fun enter(value: Int) { count = value }
+fun leave(value: Int) { count += 10 }
+class Receiver {
+    @Shortcut @Trace
+    fun Int.pick(x: Int, y: Int): Int = 0
+    fun go(): Int = 1.pick(2, 2)
+}
+fun main(): Int = Receiver().go() + count
+'@
+$guard = "--plugin=$bin/yk_plugin_guard.dll"
+foreach ($mode in '--bytecode', '--aot') {
+    Invoke-PluginCase "member extension source parameters $mode" 42 @('run', $mode, $guard, "$w/member-extension.yk")
+    Invoke-PluginCase "member extension hidden context $mode" 54 @('run', $mode, $guard, $context, "$w/member-extension.yk")
+}
 Write-PluginSource 'infer.yk' @'
 class A
 fun <T : AnyRef> same(x: T) = x

@@ -1,0 +1,70 @@
+annotation class Trace
+
+var providers = 0
+var entered = 0
+var exited = 0
+
+fun clear() {
+    providers = 0
+    entered = 0
+    exited = 0
+}
+
+fun context(): Int {
+    providers++
+    return providers
+}
+
+fun enter(n: Int) { entered++ }
+fun leave(n: Int) { exited++ }
+
+fun counts(expected: Int, total: Int): Boolean = providers == expected && entered == total && exited == total
+
+class Key(val id: Int) {
+    @Trace fun equals(other: Key): Boolean = id == other.id
+    @Trace fun hashCode(): Int = id
+    @Trace fun toString(): String = "k-" + id
+}
+
+struct KeyPair(val first: Key, val second: Key)
+
+fun show(x: Key?): String = "$x"
+
+@Trace
+fun compare(a: Key, b: Key): () -> Boolean = { a == b }
+
+@Trace
+fun <T : AnyRef> render(x: T): String = "$x"
+
+fun main(): Int {
+    val a = Key(3)
+    val b = Key(3)
+    if (a != b || a.hashCode() != 3 || "$a" != "k-3" || !counts(3, 3)) return 1
+    clear()
+    val x: AnyRef = a
+    val y: AnyRef = b
+    if (x != y || x.hashCode() != 3 || "$x" != "k-3" || !counts(3, 3)) return 2
+    clear()
+    if (show(null) != "null" || show(a) != "k-3" || !counts(1, 1)) return 3
+    clear()
+    val items = inlineArrayOf(Key(1), Key(3))
+    if (a !in items || "$items" != "[k-1, k-3]" || items.hashCode() != 995 || !counts(6, 6)) return 4
+    clear()
+    val selected = when (a) {
+        Key(1) -> 0
+        in items -> 1
+        else -> 2
+    }
+    if (selected != 1 || !counts(3, 3)) return 5
+    clear()
+    val pair = KeyPair(a, b)
+    if (pair != KeyPair(b, a) || !counts(2, 2)) return 6
+    clear()
+    val invoke = compare(a, b)
+    if (!invoke() || !counts(1, 2)) return 7
+    clear()
+    if (render(a) != "k-3" || !counts(1, 2)) return 8
+    clear()
+    if (render(x) != "k-3" || !counts(2, 2)) return 9
+    return 42
+}

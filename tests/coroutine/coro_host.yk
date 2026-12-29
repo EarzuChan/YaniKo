@@ -1,0 +1,91 @@
+@Native("host.timer")
+internal suspend fun waitFor(ms: ULong)
+
+@Native("host.text")
+internal suspend fun readText(id: ULong): String
+
+@Native("host.stop")
+internal suspend fun stop(id: ULong): Nothing
+
+@Native("host.echo")
+internal fun echo(f: suspend (Int) -> Int): suspend (Int) -> Int
+
+public class Box<T>(public val value: T)
+
+@Native("host.box")
+internal suspend fun readBox(id: ULong): Box<String>
+
+@Native("host.actions")
+internal suspend fun readActions(id: ULong): Array<suspend (Int) -> Int>
+
+var closed = 0
+var last = 0
+
+public fun cleanups(): Int = closed
+public fun observed(): Int = last
+
+public suspend fun after(code: Int, ms: ULong): Int {
+    defer { closed += 1 }
+    waitFor(ms)
+    last = code
+    return code
+}
+
+public suspend fun text(id: ULong): String {
+    defer { closed += 1 }
+    val result = readText(id)
+    last = result.length
+    return result
+}
+
+public fun reader(): suspend (ULong) -> String = ::readText
+public fun valid(): AnyRef = Box("good")
+public fun invalid(): AnyRef = Box(123)
+
+public suspend fun stopNow(id: ULong): Int = stop(id)
+
+public suspend fun unpack(id: ULong): String = readBox(id).value
+
+private suspend fun next(n: Int): Int = n + 1
+public fun validActions(): AnyRef = arrayOf<suspend (Int) -> Int>(::next)
+public fun invalidActions(): AnyRef = arrayOf<(Int) -> Int>(regular())
+public suspend fun callFirst(id: ULong): Int = readActions(id)[0](41)
+
+public fun deferred(): suspend (Int) -> Int = { n ->
+    waitFor(1uL)
+    n + 1
+}
+
+public fun regular(): (Int) -> Int = { n -> n - 1 }
+
+public suspend fun apply(f: suspend (Int) -> Int, n: Int): Int = echo(f)(n)
+public suspend fun receiver(): suspend String.(Int) -> Int = { n ->
+    waitFor(0uL)
+    length + n
+}
+
+@Native("host.maybe")
+internal suspend fun readMaybe(id: ULong): Unit?
+
+public suspend fun maybe(id: ULong): Unit? = readMaybe(id)
+
+public suspend fun passMaybe(value: Unit?): Unit? {
+    waitFor(0uL)
+    return value
+}
+
+public suspend fun measureNow(ready: Unit?, suffix: String): Int {
+    if (ready == null) return -1
+    val first = readActions(0uL)[0]
+    val text = readText(0uL)
+    return first(text.length + suffix.length)
+}
+
+@Native("host.labels")
+internal suspend fun readLabels(id: ULong): InlineArray<String, 1>?
+
+public suspend fun labelCount(id: ULong): Int {
+    val labels = readLabels(id) ?: return 0
+    waitFor(0uL)
+    return labels[0].length
+}

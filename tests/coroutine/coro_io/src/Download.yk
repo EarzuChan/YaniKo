@@ -19,7 +19,7 @@ public suspend fun fetch(ticket: ULong): Int {
     defer { record(6) }
     return Lease().use { _ ->
         defer { record(4) }
-        val value = __yk_proto_wait_token(ticket)
+        val value = waitValue(ticket)
         record(3)
         value.toInt()
     }

@@ -1,0 +1,7 @@
+namespace coro_tasks
+
+@Native("steps.pause")
+internal suspend fun pauseNow()
+
+@Native("steps.wait")
+internal suspend fun waitValue(ticket: ULong): Long

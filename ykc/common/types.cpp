@@ -215,40 +215,6 @@ TypeId TypeTable::internRange(TypeId elemType) {
     return id;
 }
 
-// 签名只展开类型实参，传值边界还要核对值类型字段。类的属性与方法各自按导出契约检查
-bool TypeTable::containsSuspendValue(TypeId root, TypeTraversal traversal) const {
-    std::unordered_set<TypeId> visited;
-    auto walk = [&](auto& self, TypeId id) -> bool {
-        if (!isValid(id))
-            return false;
-        const auto& t = get(id);
-        if (t.isSuspend)
-            return true;
-        const bool container = t.kind == TypeKind::Nullable || t.kind == TypeKind::InlineArray || t.kind == TypeKind::RawArray || t.isBuiltinArray;
-        const bool fields = traversal == TypeTraversal::Value && (t.kind == TypeKind::Struct || !t.enumVariants.empty());
-        if (!container && !fields && t.kind != TypeKind::Function && t.genericDisplayArgs.empty())
-            return false;
-        if (!visited.insert(id).second)
-            return false;
-        auto child = [&](TypeId type) { return self(self, type); };
-        if (std::ranges::any_of(t.genericDisplayArgs, child))
-            return true;
-        if (t.kind == TypeKind::Function)
-            return child(t.funcReturnType) || std::ranges::any_of(t.funcParamTypes, child);
-        if (container)
-            return child(t.elemType);
-        if (!fields)
-            return false;
-        if (t.kind == TypeKind::Struct)
-            return std::ranges::any_of(t.fields, child, &StructFieldInfo::type);
-        for (const auto& variant : t.enumVariants)
-            if (std::ranges::any_of(variant.fields, child, &EnumVariantFieldInfo::type))
-                return true;
-        return false;
-    };
-    return walk(walk, root);
-}
-
 TypeId TypeTable::internNullable(TypeId elemType) {
     if (elemType == INVALID_TYPE_ID) {
         return INVALID_TYPE_ID;

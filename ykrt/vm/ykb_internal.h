@@ -13,7 +13,7 @@ static inline uint16_t ykvm_context_arg(const char* recipe, uint32_t index) {
     return (uint16_t)(p[0] | ((uint16_t)p[1] << 8));
 }
 
-/* 正式与实验字节码共用物理字段表，按类型身份识别上下文槽 */
+/* 按类型身份识别暂停帧和闭包字段中的上下文槽 */
 static inline int ykvm_is_type_witness(const YkTypeDesc* td) {
     return td->kind == YK_TYPE_STRUCT && td->size == sizeof(YkTypeContext) && td->type_id == yk_type_id_of(YK_TYPE_CONTEXT_NAME, sizeof(YK_TYPE_CONTEXT_NAME) - 1u);
 }
@@ -96,7 +96,6 @@ typedef struct YkVmCoroState {
 } YkVmCoroState;
 
 typedef struct YkVmCoroFunction {
-    YkCoroEntry entry;
     uint32_t state_count;
     YkVmCoroState* states;
 } YkVmCoroFunction;
@@ -137,13 +136,30 @@ typedef struct YkVmFunction {
     YkVmCoroFunction* coro;
 } YkVmFunction;
 
+static inline int32_t lookup_line(const YkVmFunction* fn, uint32_t pc) {
+    if (fn->line_count == 0 || fn->lines == NULL) {
+        return 1;
+    }
+    uint32_t lo = 0;
+    uint32_t hi = fn->line_count;
+    while (lo + 1u < hi) {
+        uint32_t mid = lo + (hi - lo) / 2u;
+        if (fn->lines[mid].pc <= pc) {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    return (int32_t)fn->lines[lo].line;
+}
+
 static inline int ykvm_is_call_checkpoint(const YkVmFunction* fn, uint32_t pc) {
-    return fn->coro && pc < fn->insn_count && yk_insn_op(fn->insns[pc]) == YK_OP_CORO_CHECK && yk_insn_subop(fn->insns[pc]) == YK_CHECK_CALL;
+    return fn->coro && pc < fn->insn_count && yk_insn_op(fn->insns[pc]) == YK_OP_CORO_CHECK;
 }
 
 typedef struct YkVmCallSig {
     uint32_t ret_type_idx;
-    uint16_t param_count;
+    uint8_t param_count;
     uint8_t is_suspend;
     uint32_t* param_type_indices;
 } YkVmCallSig;
@@ -211,6 +227,8 @@ typedef struct YkVmModule {
     size_t global_agg_align;
     uint32_t func_count;
     YkVmFunction* funcs;
+    uint32_t coro_entry_count;
+    YkCoroEntryReads* coro_entries;
     uint32_t singleton_count;
     YkVmSingleton* singletons;
     uint32_t call_sig_count;

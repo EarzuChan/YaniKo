@@ -5,6 +5,7 @@
 #include <cstring>
 #include <sstream>
 #include <stdexcept>
+#include <string_view>
 #include <unordered_set>
 
 namespace yk {
@@ -308,10 +309,6 @@ const char* opName(LirOp op) {
         return "ctor.enter";
     case LirOp::CtorLeave:
         return "ctor.leave";
-    case LirOp::CoroYield:
-        return "coro.yield";
-    case LirOp::CoroWait:
-        return "coro.wait";
     }
     return "?";
 }
@@ -498,10 +495,14 @@ void Lowering::terminateUnreachable(const SourceLoc& loc) {
 }
 
 void Lowering::runCleanup(const ActiveDefer& cleanup) {
+    // 在内层默认实参求值中退出时，外层 defer 仍从自己的调用点读取前序参数
+    auto savedCallSlots = m_curCallParamSlots;
+    m_curCallParamSlots = cleanup.callParamSlots;
     if (cleanup.inlineWriteback)
         writeReceiver(*cleanup.inlineWriteback, cleanup.body->loc);
     else
         lowerExpr(*cleanup.body);
+    m_curCallParamSlots = savedCallSlots;
 }
 
 void Lowering::runSingleScopeDefers(size_t scopeIndex) {
@@ -530,32 +531,47 @@ void Lowering::runDefersDownTo(size_t targetScopeInclusive) {
 }
 
 uint32_t Lowering::snapshotLocal(uint32_t local, const SourceLoc& loc) {
-    if (local >= m_fn->locals.size() || !m_fn->locals[local].mutableBinding)
+    if (local >= m_fn->locals.size())
+        return local;
+    const bool borrowed = m_fn->locals[local].isMutatingThis;
+    if (!borrowed && !m_fn->locals[local].mutableBinding)
         return local;
     const TypeId storage = m_fn->locals[local].type;
     const uint32_t value = newTemp(storage, "_read");
-    m_fn->locals[value].snapshotOf = local;
+    // 外部借入的接收者可能有其他别名，不能仅凭当前块内的写操作合并取值
+    if (!borrowed)
+        m_fn->locals[value].snapshotOf = local;
     emitCopy(value, local, storage, loc);
     return value;
 }
 
-uint32_t Lowering::readProjection(const HirLValueStep& s, TypeId type, const ResolvedLValue::Projection& p, uint32_t value) {
+void Lowering::addImplicitArg(LirInst& call, uint32_t slot, const HirExpr& arg) {
+    const uint32_t value = lowerExpr(arg);
+    if (slot > call.args.size() || value == INVALID_LIR_ID)
+        throw std::logic_error("invalid implicit call argument in " + m_fn->name);
+    call.args.insert(call.args.begin() + slot, value);
+}
+
+uint32_t Lowering::readProjection(const HirLValue& lv, size_t index, const ResolvedLValue::Projection& p, uint32_t value) {
     using Step = HirLValueStep::Kind;
+    const auto& s = lv.steps[index];
+    const TypeId type = lv.typeAt(index);
     if (value == INVALID_LIR_ID)
         value = newTemp(s.resultType, "");
-    if (s.kind == Step::OperatorIndex || (s.kind == Step::PropAccessor && (s.isVirtual || s.getterFuncId != INVALID_LIR_ID))) {
+    if (s.kind == Step::OperatorIndex || (s.kind == Step::PropAccessor && (s.getterIfaceHash || s.getterFuncId != INVALID_LIR_ID))) {
         bool returnsValue = s.resultType != m_hir->types.unitType() && s.resultType != m_hir->types.nothingType();
-        LirInst get{s.isVirtual ? LirOp::VCall : LirOp::Call, s.loc, s.resultType, INVALID_TYPE_ID, returnsValue ? value : INVALID_LIR_ID};
-        if (s.isVirtual) {
+        LirInst get{s.getterIfaceHash ? LirOp::VCall : LirOp::Call, s.loc, s.resultType, INVALID_TYPE_ID, returnsValue ? value : INVALID_LIR_ID};
+        if (s.getterIfaceHash) {
             get.srcType = type;
             get.lhs = p.container;
-            get.immU64 = s.vcallIfaceHash;
+            get.immU64 = s.getterIfaceHash;
             get.targetId = s.getterSlotIdx;
         } else {
             get.targetId = m_hirFuncToLirId.at(s.getterFuncId);
         }
         get.args.push_back(p.container);
         get.args.insert(get.args.end(), p.arguments.begin(), p.arguments.end());
+        addImplicitArg(get, lv.implicitArg(HirImplicitCall::Get, index));
         emit(std::move(get));
         if (s.resultType == m_hir->types.unitType())
             emit(LirInst{LirOp::ZeroInit, s.loc, s.resultType, INVALID_TYPE_ID, value});
@@ -602,12 +618,10 @@ Lowering::ResolvedLValue Lowering::resolveLValueOnce(const HirLValue& lv, LValue
         get.targetId = m_hirFuncToLirId.at(lv.delegateGetFuncId);
         if (lv.rootKind == Root::DelegatedLocal)
             get.args.push_back(out.rootId);
+        addImplicitArg(get, lv.implicitArg(HirImplicitCall::DelegateGet));
         emit(std::move(get));
         if (lv.rootType == m_hir->types.unitType())
             emit(LirInst{LirOp::ZeroInit, lv.loc, lv.rootType, INVALID_TYPE_ID, current});
-    } else if (count && lv.rootKind == Root::Local && m_hir->types.isReference(lv.rootType)) {
-        // 引用指向的对象要在第一个下标之前固定。值类型局部与 this 保留原存储身份
-        current = snapshotLocal(current, lv.loc);
     }
 
     // 预判最后一个堆锚点后的连续值字段，逐步累积字节偏移，避免整体搬运大内嵌值
@@ -630,9 +644,14 @@ Lowering::ResolvedLValue Lowering::resolveLValueOnce(const HirLValue& lv, LValue
     out.projections.resize(count);
     for (size_t i = 0; i < count; ++i) {
         auto& p = out.projections[i];
-        p.container = current;
         const auto& s = lv.steps[i];
         const TypeId type = lv.typeAt(i);
+        // 引用对象或非 mutating setter（如切片）终止外层写回，须在下标和右侧表达式之前选定容器
+        if (m_hir->stopsWriteback(lv, i, m_hir->types)) {
+            out.writebackStop = i + 1;
+            current = snapshotLocal(current, s.loc);
+        }
+        p.container = current;
         if (s.indexExpr) {
             p.index = lowerExpr(*s.indexExpr);
             if (!isCurrentOpen())
@@ -654,7 +673,7 @@ Lowering::ResolvedLValue Lowering::resolveLValueOnce(const HirLValue& lv, LValue
         const bool need = i + 1 < count || readLeaf;
         if (i < anchor || i > out.heapLeaf) {
             if (need)
-                current = readProjection(s, type, p);
+                current = readProjection(lv, i, p);
             continue;
         }
         if (i == anchor) {
@@ -689,15 +708,7 @@ void Lowering::writeLValueChain(const ResolvedLValue& target, uint32_t value, co
     using Root = HirLValue::RootKind;
     const auto& lv = *target.path;
     const size_t count = lv.steps.size();
-    // 引用对象和非 mutating setter 是写回终点。它们之前的整条路径都不应再执行
-    size_t stop = 0;
-    for (size_t depth = count; depth > 0; --depth) {
-        const auto& step = lv.steps[depth - 1];
-        if (m_hir->types.isReference(lv.typeAt(depth - 1)) || (!step.isVirtual && step.setterFuncId != INVALID_LIR_ID && !m_hir->functions.at(step.setterFuncId).isMutating)) {
-            stop = depth;
-            break;
-        }
-    }
+    const size_t stop = target.writebackStop;
 
     // 对原地可写的值路径，用当前容器合入叶子，保留实参、方法体或另一次宿主入口改过的兄弟字段
     // 只读原始存储，不重跑 getter、委托、下标或任何用户表达式
@@ -718,7 +729,7 @@ void Lowering::writeLValueChain(const ResolvedLValue& target, uint32_t value, co
             if (start < count)
                 emit(LirInst{LirOp::HeapOffGet, loc, lv.typeAt(start), INVALID_TYPE_ID, target.projections[start].container, target.heapObject, target.heapOffset});
         } else if (step.kind == Step::ClassField || step.kind == Step::RawArrayIndex) {
-            readProjection(step, lv.typeAt(index), target.projections[index], target.projections[stop].container);
+            readProjection(lv, index, target.projections[index], target.projections[stop].container);
         } else {
             start = count;
         }
@@ -727,7 +738,7 @@ void Lowering::writeLValueChain(const ResolvedLValue& target, uint32_t value, co
         const auto& step = lv.steps[i];
         if (step.kind != Step::Field && step.kind != Step::Index)
             break;
-        readProjection(step, lv.typeAt(i), target.projections[i], target.projections[i + 1].container);
+        readProjection(lv, i, target.projections[i], target.projections[i + 1].container);
     }
 
     for (size_t depth = count; depth > 0; --depth) {
@@ -756,6 +767,8 @@ void Lowering::writeLValueChain(const ResolvedLValue& target, uint32_t value, co
             set.args.push_back(p.container);
             set.args.insert(set.args.end(), p.arguments.begin(), p.arguments.end());
             set.args.push_back(ensureUnitLocal(value, argumentType, s.loc));
+            // 下标和接收者已选定，只有实际写回时（含取消清理）才需要 setter 的隐藏参数
+            addImplicitArg(set, lv.implicitArg(HirImplicitCall::Set, i));
             emit(std::move(set));
         } else if (s.kind == Step::Index || s.kind == Step::RawArrayIndex) {
             LirInst set{s.kind == Step::Index ? LirOp::ArraySet : LirOp::RawArraySet, s.loc, type, s.resultType, INVALID_LIR_ID, p.container, p.index};
@@ -783,14 +796,16 @@ void Lowering::writeLValueChain(const ResolvedLValue& target, uint32_t value, co
             set.args.push_back(target.rootId);
         }
         set.args.push_back(ensureUnitLocal(value, lv.rootType, loc));
+        addImplicitArg(set, lv.implicitArg(HirImplicitCall::DelegateSet));
         emit(std::move(set));
-    } else if (lv.rootKind == Root::Local && lv.steps.empty()) {
+    } else if ((lv.rootKind == Root::Local || lv.rootKind == Root::This) && lv.steps.empty()) {
         emitCopy(target.rootId, value, lv.rootType, loc);
     }
 }
 
-void Lowering::lowerDestructure(bool isVal, const std::vector<HirDestructureBinding>& items, uint32_t srcLocal, const SourceLoc& loc) {
-    for (const auto& item : items) {
+void Lowering::lowerDestructure(const HirStmt& stmt, uint32_t srcLocal) {
+    for (size_t i = 0; i < stmt.destructureItems.size(); ++i) {
+        const auto& item = stmt.destructureItems[i];
         if (!isCurrentOpen()) {
             return;
         }
@@ -806,16 +821,17 @@ void Lowering::lowerDestructure(bool isVal, const std::vector<HirDestructureBind
         call.dst = compDst;
         call.targetId = m_hirFuncToLirId[item.componentFuncId];
         call.args.push_back(srcLocal);
+        addImplicitArg(call, stmt.implicitArg(HirImplicitCall::Component, i));
         emit(std::move(call));
 
         if (!item.isWildcard) {
             uint32_t varLirId = newTemp(item.varType, item.varName);
-            m_fn->locals[varLirId].mutableBinding = !isVal;
+            m_fn->locals[varLirId].mutableBinding = stmt.kind != HirStmt::Kind::For && !stmt.isVal;
             if (item.varId >= m_hirLocalMap.size()) {
                 m_hirLocalMap.resize(item.varId + 1, INVALID_LIR_ID);
             }
             m_hirLocalMap[item.varId] = varLirId;
-            emitCopy(varLirId, compDst, item.varType, loc);
+            emitCopy(varLirId, compDst, item.varType, stmt.loc);
         }
     }
 }
@@ -980,7 +996,29 @@ void Lowering::lowerDestructureDeclStmt(const HirStmt& stmt) {
     if (!isCurrentOpen() || srcVal == INVALID_LIR_ID) {
         return;
     }
-    lowerDestructure(stmt.isVal, stmt.destructureItems, srcVal, stmt.loc);
+    lowerDestructure(stmt, srcVal);
+}
+
+void Lowering::lowerOperatorCall(const HirStmt& stmt, uint32_t lhs, uint32_t dst) {
+    LirInst call{stmt.operatorIsVirtual ? LirOp::VCall : LirOp::Call, stmt.loc, stmt.varType, INVALID_TYPE_ID, dst};
+    if (stmt.operatorIsVirtual) {
+        call.srcType = stmt.varType;
+        call.lhs = lhs;
+        call.immU64 = stmt.operatorIfaceHash;
+        call.targetId = stmt.operatorSlotIdx;
+    } else {
+        call.targetId = m_hirFuncToLirId[stmt.operatorFuncId];
+    }
+    // 与显式方法调用相同，在接收者之后、可能挂起的右操作数之前提供上下文
+    call.args.push_back(lhs);
+    addImplicitArg(call, stmt.implicitArg(HirImplicitCall::Operator));
+    if (stmt.kind == HirStmt::Kind::Assign) {
+        const uint32_t rhs = lowerExpr(*stmt.value);
+        if (!isCurrentOpen())
+            return;
+        call.args.push_back(ensureUnitLocal(rhs, stmt.value->type, stmt.loc));
+    }
+    emit(std::move(call));
 }
 
 void Lowering::lowerAssignStmt(const HirStmt& stmt) {
@@ -1005,34 +1043,15 @@ void Lowering::lowerAssignStmt(const HirStmt& stmt) {
         uint32_t leafVal = rlv.leaf;
         emitCopy(lhsCopy, leafVal, stmt.varType, stmt.loc);
 
-        uint32_t rhsVal = lowerExpr(*stmt.value);
-        if (!isCurrentOpen() || rhsVal == INVALID_LIR_ID) {
-            return;
-        }
-
-        uint32_t resVal = newTemp(stmt.varType, "");
-        if (stmt.operatorIsVirtual) {
-            LirInst vc;
-            vc.op = LirOp::VCall;
-            vc.loc = stmt.loc;
-            vc.type = stmt.varType;
-            vc.srcType = stmt.varType;
-            vc.dst = resVal;
-            vc.lhs = lhsCopy;
-            vc.immU64 = stmt.operatorIfaceHash;
-            vc.targetId = stmt.operatorSlotIdx;
-            vc.args = {lhsCopy, rhsVal};
-            emit(std::move(vc));
-        } else if (stmt.operatorFuncId != INVALID_LIR_ID) {
-            LirInst call;
-            call.op = LirOp::Call;
-            call.loc = stmt.loc;
-            call.type = stmt.varType;
-            call.dst = resVal;
-            call.targetId = m_hirFuncToLirId[stmt.operatorFuncId];
-            call.args = {lhsCopy, rhsVal};
-            emit(std::move(call));
+        uint32_t resVal;
+        if (stmt.operatorIsVirtual || stmt.operatorFuncId != INVALID_LIR_ID) {
+            resVal = newTemp(stmt.varType, "");
+            lowerOperatorCall(stmt, lhsCopy, resVal);
         } else {
+            uint32_t rhsVal = lowerExpr(*stmt.value);
+            if (!isCurrentOpen() || rhsVal == INVALID_LIR_ID)
+                return;
+            resVal = newTemp(stmt.varType, "");
             LirInst arith;
             arith.loc = stmt.loc;
             arith.type = stmt.varType;
@@ -1073,27 +1092,8 @@ void Lowering::lowerIncDecStmt(const HirStmt& stmt) {
     uint32_t curVal = rlv.leaf;
     uint32_t resVal = newTemp(stmt.varType, "");
 
-    if (stmt.operatorIsVirtual) {
-        LirInst vc;
-        vc.op = LirOp::VCall;
-        vc.loc = stmt.loc;
-        vc.type = stmt.varType;
-        vc.srcType = stmt.varType;
-        vc.dst = resVal;
-        vc.lhs = curVal;
-        vc.immU64 = stmt.operatorIfaceHash;
-        vc.targetId = stmt.operatorSlotIdx;
-        vc.args = {curVal};
-        emit(std::move(vc));
-    } else if (stmt.operatorFuncId != INVALID_LIR_ID) {
-        LirInst call;
-        call.op = LirOp::Call;
-        call.loc = stmt.loc;
-        call.type = stmt.varType;
-        call.dst = resVal;
-        call.targetId = m_hirFuncToLirId[stmt.operatorFuncId];
-        call.args = {curVal};
-        emit(std::move(call));
+    if (stmt.operatorIsVirtual || stmt.operatorFuncId != INVALID_LIR_ID) {
+        lowerOperatorCall(stmt, curVal, resVal);
     } else if (stmt.varType == m_hir->types.charType()) {
         uint32_t one = newTemp(m_hir->types.intType(), "");
         LirInst c1;
@@ -1155,7 +1155,7 @@ void Lowering::lowerWhileStmt(const HirStmt& stmt) {
         terminateBranch(condVal, bodyBB, exitBB, stmt.cond->loc);
     }
 
-    m_loopStack.push_back(LoopTargets{stmt.loopId, condBB, exitBB, false, nullptr, INVALID_LIR_ID, m_deferStack.size()});
+    m_loopStack.push_back(LoopTargets{stmt.loopId, condBB, exitBB, false, m_deferStack.size()});
     switchToBlock(bodyBB);
     lowerBlock(*stmt.body, stmt.loopId);
     if (isCurrentOpen()) {
@@ -1166,14 +1166,25 @@ void Lowering::lowerWhileStmt(const HirStmt& stmt) {
     switchToBlock(exitBB);
 }
 
+void Lowering::jumpToDoWhileCondition(const LoopTargets& loop, const SourceLoc& loc) {
+    // 循环体内的登记点只增不减，已登记相同前缀的 continue 共用条件入口
+    auto& entries = *loop.doWhileEntries;
+    size_t count = m_deferStack[loop.deferScopeIndex].activeDefers.size();
+    if (entries.empty() || entries.back().deferCount != count)
+        entries.push_back({count, entries.empty() ? loop.continueBlock : newBlock("do_cond")});
+    terminateJump(entries.back().block, loc);
+}
+
 void Lowering::lowerDoWhileStmt(const HirStmt& stmt) {
     uint32_t bodyBB = newBlock("do_body");
+    uint32_t condBB = newBlock("do_cond");
     uint32_t exitBB = newBlock("do_exit");
 
     terminateJump(bodyBB, stmt.loc);
     size_t deferIdx = m_deferStack.size();
     m_deferStack.push_back(DeferScope{stmt.loopId, {}});
-    m_loopStack.push_back(LoopTargets{stmt.loopId, INVALID_LIR_ID, exitBB, true, stmt.cond.get(), bodyBB, deferIdx});
+    std::vector<DoWhileEntry> entries;
+    m_loopStack.push_back(LoopTargets{stmt.loopId, condBB, exitBB, false, deferIdx, &entries});
 
     switchToBlock(bodyBB);
     for (const auto& s : stmt.body->stmts) {
@@ -1185,13 +1196,30 @@ void Lowering::lowerDoWhileStmt(const HirStmt& stmt) {
     if (isCurrentOpen() && stmt.body->tailExpr) {
         lowerExpr(*stmt.body->tailExpr);
     }
-    if (isCurrentOpen()) {
+    // 回到循环体作用域后才降级条件。条件内的 continue 只重试当前入口，不重复循环体
+    auto lowerCondition = [&](uint32_t entry) {
+        m_loopStack.back().continueBlock = entry;
+        m_loopStack.back().inDoWhileCondition = true;
+        switchToBlock(entry);
         uint32_t condVal = lowerExpr(*stmt.cond);
         if (isCurrentOpen() && condVal != INVALID_LIR_ID) {
             runSingleScopeDefers(deferIdx);
             if (isCurrentOpen()) {
                 terminateBranch(condVal, bodyBB, exitBB, stmt.cond->loc);
             }
+        }
+    };
+    if (entries.empty()) {
+        if (isCurrentOpen()) {
+            terminateJump(condBB, stmt.cond->loc);
+            lowerCondition(condBB);
+        }
+    } else {
+        if (isCurrentOpen())
+            jumpToDoWhileCondition(m_loopStack.back(), stmt.cond->loc);
+        for (auto it = entries.rbegin(); it != entries.rend(); ++it) {
+            m_deferStack[deferIdx].activeDefers.resize(it->deferCount);
+            lowerCondition(it->block);
         }
     }
 
@@ -1243,10 +1271,10 @@ void Lowering::lowerForRangeStmt(const HirStmt& stmt, uint32_t iterVal, TypeId i
         m_hirLocalMap[stmt.varId] = varLirId;
         emitCopy(varLirId, cur, elemType, stmt.loc);
     } else {
-        lowerDestructure(true, stmt.destructureItems, cur, stmt.loc);
+        lowerDestructure(stmt, cur);
     }
 
-    m_loopStack.push_back(LoopTargets{stmt.loopId, stepBB, exitBB, false, nullptr, INVALID_LIR_ID, m_deferStack.size()});
+    m_loopStack.push_back(LoopTargets{stmt.loopId, stepBB, exitBB, false, m_deferStack.size()});
     lowerBlock(*stmt.body, stmt.loopId);
     if (isCurrentOpen()) {
         terminateJump(stepBB, stmt.loc);
@@ -1376,10 +1404,10 @@ void Lowering::lowerForArrayStmt(const HirStmt& stmt, uint32_t iterVal, TypeId i
         m_hirLocalMap[stmt.varId] = varLirId;
         emitCopy(varLirId, elemVal, elemType, stmt.loc);
     } else {
-        lowerDestructure(true, stmt.destructureItems, elemVal, stmt.loc);
+        lowerDestructure(stmt, elemVal);
     }
 
-    m_loopStack.push_back(LoopTargets{stmt.loopId, stepBB, exitBB, false, nullptr, INVALID_LIR_ID, m_deferStack.size()});
+    m_loopStack.push_back(LoopTargets{stmt.loopId, stepBB, exitBB, false, m_deferStack.size()});
     lowerBlock(*stmt.body, stmt.loopId);
     if (isCurrentOpen()) {
         terminateJump(stepBB, stmt.loc);
@@ -1436,10 +1464,10 @@ void Lowering::emitRawArrayRangeForLoop(const HirStmt& stmt, uint32_t arrVal, Ty
         m_hirLocalMap[stmt.varId] = varLirId;
         emitCopy(varLirId, elemVal, elemType, stmt.loc);
     } else {
-        lowerDestructure(true, stmt.destructureItems, elemVal, stmt.loc);
+        lowerDestructure(stmt, elemVal);
     }
 
-    m_loopStack.push_back(LoopTargets{stmt.loopId, stepBB, exitBB, false, nullptr, INVALID_LIR_ID, m_deferStack.size()});
+    m_loopStack.push_back(LoopTargets{stmt.loopId, stepBB, exitBB, false, m_deferStack.size()});
     lowerBlock(*stmt.body, stmt.loopId);
     if (isCurrentOpen()) {
         terminateJump(stepBB, stmt.loc);
@@ -1540,6 +1568,7 @@ void Lowering::lowerForArrayListStmt(const HirStmt& stmt, uint32_t iterVal, Type
     LirInst sc{LirOp::Call, stmt.loc, m_hir->types.intType(), INVALID_TYPE_ID, len};
     sc.targetId = sizeFnLir;
     sc.args = {iterVal};
+    addImplicitArg(sc, stmt.implicitArg(HirImplicitCall::ListSize));
     emit(std::move(sc));
     uint32_t cond = newTemp(m_hir->types.booleanType(), "");
     emit(LirInst{LirOp::Lt, stmt.loc, m_hir->types.intType(), INVALID_TYPE_ID, cond, idx, len});
@@ -1551,6 +1580,7 @@ void Lowering::lowerForArrayListStmt(const HirStmt& stmt, uint32_t iterVal, Type
     LirInst gc{LirOp::Call, stmt.loc, physElemType, INVALID_TYPE_ID, rawElem};
     gc.targetId = getFnLir;
     gc.args = {iterVal, idx};
+    addImplicitArg(gc, stmt.implicitArg(HirImplicitCall::ListGet));
     emit(std::move(gc));
     if (!hasElem && elemType == m_hir->types.unitType()) {
         rawElem = newTemp(elemType, "");
@@ -1571,10 +1601,10 @@ void Lowering::lowerForArrayListStmt(const HirStmt& stmt, uint32_t iterVal, Type
         m_hirLocalMap[stmt.varId] = varLirId;
         emitCopy(varLirId, elemVal, elemType, stmt.loc);
     } else {
-        lowerDestructure(true, stmt.destructureItems, elemVal, stmt.loc);
+        lowerDestructure(stmt, elemVal);
     }
 
-    m_loopStack.push_back(LoopTargets{stmt.loopId, stepBB, exitBB, false, nullptr, INVALID_LIR_ID, m_deferStack.size()});
+    m_loopStack.push_back(LoopTargets{stmt.loopId, stepBB, exitBB, false, m_deferStack.size()});
     lowerBlock(*stmt.body, stmt.loopId);
     if (isCurrentOpen()) {
         terminateJump(stepBB, stmt.loc);
@@ -1627,7 +1657,7 @@ void Lowering::lowerForStringStmt(const HirStmt& stmt, uint32_t iterVal) {
     m_hirLocalMap[stmt.varId] = varLirId;
     emitCopy(varLirId, chOut, m_hir->types.charType(), stmt.loc);
 
-    m_loopStack.push_back(LoopTargets{stmt.loopId, condBB, exitBB, false, nullptr, INVALID_LIR_ID, m_deferStack.size()});
+    m_loopStack.push_back(LoopTargets{stmt.loopId, condBB, exitBB, false, m_deferStack.size()});
     lowerBlock(*stmt.body, stmt.loopId);
     if (isCurrentOpen()) {
         terminateJump(condBB, stmt.loc);
@@ -1651,6 +1681,7 @@ void Lowering::lowerForIteratorStmt(const HirStmt& stmt, uint32_t iterVal, TypeI
         vc.immU64 = stmt.forIteratorIfaceHash;
         vc.targetId = stmt.forIteratorSlotIdx;
         vc.args = {iterVal};
+        addImplicitArg(vc, stmt.implicitArg(HirImplicitCall::Iterator));
         emit(std::move(vc));
     } else {
         LirInst call;
@@ -1660,6 +1691,7 @@ void Lowering::lowerForIteratorStmt(const HirStmt& stmt, uint32_t iterVal, TypeI
         call.dst = itObj;
         call.targetId = m_hirFuncToLirId[stmt.forIteratorFn];
         call.args = {iterVal};
+        addImplicitArg(call, stmt.implicitArg(HirImplicitCall::Iterator));
         emit(std::move(call));
     }
 
@@ -1681,6 +1713,7 @@ void Lowering::lowerForIteratorStmt(const HirStmt& stmt, uint32_t iterVal, TypeI
         vc.immU64 = stmt.forHasNextIfaceHash;
         vc.targetId = stmt.forHasNextSlotIdx;
         vc.args = {itObj};
+        addImplicitArg(vc, stmt.implicitArg(HirImplicitCall::HasNext));
         emit(std::move(vc));
     } else {
         LirInst call;
@@ -1690,6 +1723,7 @@ void Lowering::lowerForIteratorStmt(const HirStmt& stmt, uint32_t iterVal, TypeI
         call.dst = hasNext;
         call.targetId = m_hirFuncToLirId[stmt.forHasNextFn];
         call.args = {itObj};
+        addImplicitArg(call, stmt.implicitArg(HirImplicitCall::HasNext));
         emit(std::move(call));
     }
     terminateBranch(hasNext, bodyBB, exitBB, stmt.loc);
@@ -1708,6 +1742,7 @@ void Lowering::lowerForIteratorStmt(const HirStmt& stmt, uint32_t iterVal, TypeI
         vc.immU64 = stmt.forNextIfaceHash;
         vc.targetId = stmt.forNextSlotIdx;
         vc.args = {itObj};
+        addImplicitArg(vc, stmt.implicitArg(HirImplicitCall::Next));
         emit(std::move(vc));
     } else {
         LirInst call;
@@ -1718,6 +1753,7 @@ void Lowering::lowerForIteratorStmt(const HirStmt& stmt, uint32_t iterVal, TypeI
         call.targetId = m_hirFuncToLirId[stmt.forNextFn];
         call.firstArgMutatingRef = stmt.forNextIsMutating;
         call.args = {itObj};
+        addImplicitArg(call, stmt.implicitArg(HirImplicitCall::Next));
         emit(std::move(call));
     }
     if (!hasElemVal && stmt.forElemType == m_hir->types.unitType()) {
@@ -1733,10 +1769,10 @@ void Lowering::lowerForIteratorStmt(const HirStmt& stmt, uint32_t iterVal, TypeI
         m_hirLocalMap[stmt.varId] = varLirId;
         emitCopy(varLirId, elemVal, stmt.varType, stmt.loc);
     } else {
-        lowerDestructure(true, stmt.destructureItems, elemVal, stmt.loc);
+        lowerDestructure(stmt, elemVal);
     }
 
-    m_loopStack.push_back(LoopTargets{stmt.loopId, condBB, exitBB, false, nullptr, INVALID_LIR_ID, m_deferStack.size()});
+    m_loopStack.push_back(LoopTargets{stmt.loopId, condBB, exitBB, false, m_deferStack.size()});
     lowerBlock(*stmt.body, stmt.loopId);
     if (isCurrentOpen()) {
         terminateJump(condBB, stmt.loc);
@@ -1799,7 +1835,7 @@ void Lowering::lowerStmt(const HirStmt& stmt) {
         break;
     case HirStmt::Kind::Defer:
         if (!m_deferStack.empty() && stmt.body) {
-            m_deferStack.back().activeDefers.push_back(ActiveDefer{stmt.body.get()});
+            m_deferStack.back().activeDefers.push_back(ActiveDefer{stmt.body.get(), m_curCallParamSlots});
         }
         break;
     case HirStmt::Kind::LocalFunc:
@@ -1967,7 +2003,7 @@ uint32_t Lowering::lowerWhen(const HirExpr& expr) {
                     break;
                 }
                 if (expr.hasWhenSubject) {
-                    condVal = lowerEquals(subjLocal, cExprVal, subjType, c.loc);
+                    condVal = lowerEquals(expr, subjLocal, cExprVal, subjType, c.loc);
                 } else {
                     condVal = cExprVal;
                 }
@@ -2005,7 +2041,7 @@ uint32_t Lowering::lowerWhen(const HirExpr& expr) {
                     uint32_t el = newTemp(subjType, "");
                     LirInst ag{LirOp::ArrayGet, c.loc, subjType, contType, el, rangeVal, idx};
                     emit(std::move(ag));
-                    uint32_t eqEl = lowerEquals(subjLocal, el, subjType, c.loc);
+                    uint32_t eqEl = lowerEquals(expr, subjLocal, el, subjType, c.loc);
                     uint32_t hitBB = newBlock("when_in_hit");
                     uint32_t stepBB = newBlock("when_in_step");
                     terminateBranch(eqEl, hitBB, stepBB, c.loc);
@@ -2097,7 +2133,25 @@ uint32_t Lowering::lowerBlock(const HirExpr& expr, uint32_t loopIdForScope) {
     return res;
 }
 
-uint32_t Lowering::lowerEquals(uint32_t lhsLocal, uint32_t rhsLocal, TypeId type, const SourceLoc& loc) {
+bool Lowering::emitObjectProtocol(const HirExpr& site, const SourceLoc& loc, HirObjectProtocol protocol, TypeId type, uint32_t dst, uint32_t receiver, uint32_t other) {
+    const uint32_t target = m_hir->protocolTarget(type, protocol);
+    if (target == INVALID_LIR_ID)
+        return false;
+
+    // 可空值和内联数组先走各自的分支，只在真正分派到元素方法时取得隐藏参数
+    LirInst call{LirOp::Call, loc, m_hir->functions.at(target).returnType, INVALID_TYPE_ID, dst};
+    call.targetId = m_hirFuncToLirId.at(target);
+    call.args.reserve(1u + (other != INVALID_LIR_ID) + site.callArgs.size());
+    call.args.push_back(receiver);
+    if (other != INVALID_LIR_ID)
+        call.args.push_back(other);
+    for (const auto& arg : site.callArgs)
+        addImplicitArg(call, arg.paramIndex, *arg.value);
+    emit(std::move(call));
+    return true;
+}
+
+uint32_t Lowering::lowerEquals(const HirExpr& site, uint32_t lhsLocal, uint32_t rhsLocal, TypeId type, const SourceLoc& loc) {
     uint32_t dst = newTemp(m_hir->types.booleanType(), "");
     TypeKind tk = m_hir->types.get(type).kind;
     if (tk == TypeKind::NullableNothing) {
@@ -2148,7 +2202,7 @@ uint32_t Lowering::lowerEquals(uint32_t lhsLocal, uint32_t rhsLocal, TypeId type
                 uint32_t v2 = newTemp(elemType, "");
                 emit(LirInst{LirOp::NullableGetVal, loc, elemType, type, v1, lhsLocal});
                 emit(LirInst{LirOp::NullableGetVal, loc, elemType, type, v2, rhsLocal});
-                uint32_t eqV = lowerEquals(v1, v2, elemType, loc);
+                uint32_t eqV = lowerEquals(site, v1, v2, elemType, loc);
                 if (isCurrentOpen()) {
                     emitCopy(dst, eqV, m_hir->types.booleanType(), loc);
                 }
@@ -2204,7 +2258,7 @@ uint32_t Lowering::lowerEquals(uint32_t lhsLocal, uint32_t rhsLocal, TypeId type
         terminateJump(mergeBB, loc);
 
         switchToBlock(nonNullBB);
-        uint32_t eqInner = lowerEquals(lhsLocal, rhsLocal, elemType, loc);
+        uint32_t eqInner = lowerEquals(site, lhsLocal, rhsLocal, elemType, loc);
         if (isCurrentOpen()) {
             emitCopy(dst, eqInner, m_hir->types.booleanType(), loc);
             terminateJump(mergeBB, loc);
@@ -2232,21 +2286,8 @@ uint32_t Lowering::lowerEquals(uint32_t lhsLocal, uint32_t rhsLocal, TypeId type
         return dst;
     }
     if (tk == TypeKind::Struct || tk == TypeKind::Class || tk == TypeKind::Enum) {
-        TypeId canonType = m_hir->types.canonicalOf(type);
-        std::string eqName = m_hir->types.get(canonType).mangleName + ".equals";
-        for (const auto& hf : m_hir->functions) {
-            if ((hf.isStructMethod || hf.isClassMethod) && hf.ownerStructType == canonType && hf.name == eqName && hf.params.size() == 2) {
-                LirInst call;
-                call.op = LirOp::Call;
-                call.loc = loc;
-                call.type = m_hir->types.booleanType();
-                call.dst = dst;
-                call.targetId = m_hirFuncToLirId[hf.id];
-                call.args = {lhsLocal, rhsLocal};
-                emit(std::move(call));
-                return dst;
-            }
-        }
+        if (emitObjectProtocol(site, loc, HirObjectProtocol::Equals, type, dst, lhsLocal, rhsLocal))
+            return dst;
         if (tk == TypeKind::Class) {
             emit(LirInst{LirOp::RefEq, loc, m_hir->types.booleanType(), type, dst, lhsLocal, rhsLocal});
             return dst;
@@ -2284,7 +2325,7 @@ uint32_t Lowering::lowerEquals(uint32_t lhsLocal, uint32_t rhsLocal, TypeId type
         uint32_t e2 = newTemp(elemType, "");
         emit(LirInst{LirOp::ArrayGet, loc, elemType, type, e1, lhsLocal, idx});
         emit(LirInst{LirOp::ArrayGet, loc, elemType, type, e2, rhsLocal, idx});
-        uint32_t eqEl = lowerEquals(e1, e2, elemType, loc);
+        uint32_t eqEl = lowerEquals(site, e1, e2, elemType, loc);
         terminateBranch(eqEl, stepBB, neqBB, loc);
 
         switchToBlock(neqBB);
@@ -2312,7 +2353,7 @@ uint32_t Lowering::lowerEquals(uint32_t lhsLocal, uint32_t rhsLocal, TypeId type
     return dst;
 }
 
-uint32_t Lowering::lowerHashCode(uint32_t valLocal, TypeId type, const SourceLoc& loc) {
+uint32_t Lowering::lowerHashCode(const HirExpr& site, uint32_t valLocal, TypeId type, const SourceLoc& loc) {
     uint32_t dst = newTemp(m_hir->types.intType(), "");
     TypeKind tk = m_hir->types.get(type).kind;
     if (tk == TypeKind::NullableNothing) {
@@ -2345,7 +2386,7 @@ uint32_t Lowering::lowerHashCode(uint32_t valLocal, TypeId type, const SourceLoc
                 inner = newTemp(elemType, "");
                 emit(LirInst{LirOp::NullableGetVal, loc, elemType, type, inner, valLocal});
             }
-            uint32_t ih = lowerHashCode(inner, elemType, loc);
+            uint32_t ih = lowerHashCode(site, inner, elemType, loc);
             if (isCurrentOpen()) {
                 emitCopy(dst, ih, m_hir->types.intType(), loc);
             }
@@ -2369,21 +2410,8 @@ uint32_t Lowering::lowerHashCode(uint32_t valLocal, TypeId type, const SourceLoc
         return dst;
     }
     if (tk == TypeKind::Struct || tk == TypeKind::Class || tk == TypeKind::Enum) {
-        TypeId canonType = m_hir->types.canonicalOf(type);
-        std::string hName = m_hir->types.get(canonType).mangleName + ".hashCode";
-        for (const auto& hf : m_hir->functions) {
-            if ((hf.isStructMethod || hf.isClassMethod) && hf.ownerStructType == canonType && hf.name == hName && hf.params.size() == 1) {
-                LirInst call;
-                call.op = LirOp::Call;
-                call.loc = loc;
-                call.type = m_hir->types.intType();
-                call.dst = dst;
-                call.targetId = m_hirFuncToLirId[hf.id];
-                call.args = {valLocal};
-                emit(std::move(call));
-                return dst;
-            }
-        }
+        if (emitObjectProtocol(site, loc, HirObjectProtocol::HashCode, type, dst, valLocal))
+            return dst;
         if (tk == TypeKind::Class) {
             emit(LirInst{LirOp::ObjIdentityHash, loc, m_hir->types.intType(), type, dst, valLocal});
             return dst;
@@ -2417,7 +2445,7 @@ uint32_t Lowering::lowerHashCode(uint32_t valLocal, TypeId type, const SourceLoc
         switchToBlock(bodyBB);
         uint32_t el = newTemp(elemType, "");
         emit(LirInst{LirOp::ArrayGet, loc, elemType, type, el, valLocal, idx});
-        uint32_t elHash = lowerHashCode(el, elemType, loc);
+        uint32_t elHash = lowerHashCode(site, el, elemType, loc);
         uint32_t c31 = newTemp(m_hir->types.intType(), "");
         LirInst i31{LirOp::ConstInt, loc, m_hir->types.intType(), INVALID_TYPE_ID, c31};
         i31.immU64 = 31ULL;
@@ -2445,7 +2473,7 @@ uint32_t Lowering::lowerHashCode(uint32_t valLocal, TypeId type, const SourceLoc
     return dst;
 }
 
-uint32_t Lowering::lowerToString(uint32_t valLocal, TypeId type, const SourceLoc& loc) {
+uint32_t Lowering::lowerToString(const HirExpr& site, uint32_t valLocal, TypeId type, const SourceLoc& loc) {
     TypeKind tk = m_hir->types.get(type).kind;
     if (tk == TypeKind::String) {
         return valLocal;
@@ -2484,7 +2512,7 @@ uint32_t Lowering::lowerToString(uint32_t valLocal, TypeId type, const SourceLoc
             inner = newTemp(elemType, "");
             emit(LirInst{LirOp::NullableGetVal, loc, elemType, type, inner, valLocal});
         }
-        uint32_t istr = lowerToString(inner, elemType, loc);
+        uint32_t istr = lowerToString(site, inner, elemType, loc);
         if (isCurrentOpen()) {
             emitCopy(dst, istr, m_hir->types.stringType(), loc);
             terminateJump(mergeBB, loc);
@@ -2501,21 +2529,8 @@ uint32_t Lowering::lowerToString(uint32_t valLocal, TypeId type, const SourceLoc
         return dst;
     }
     if (tk == TypeKind::Struct || tk == TypeKind::Class || tk == TypeKind::Enum) {
-        TypeId canonType = m_hir->types.canonicalOf(type);
-        std::string tsName = m_hir->types.get(canonType).mangleName + ".toString";
-        for (const auto& hf : m_hir->functions) {
-            if ((hf.isStructMethod || hf.isClassMethod) && hf.ownerStructType == canonType && hf.name == tsName && hf.params.size() == 1) {
-                LirInst call;
-                call.op = LirOp::Call;
-                call.loc = loc;
-                call.type = m_hir->types.stringType();
-                call.dst = dst;
-                call.targetId = m_hirFuncToLirId[hf.id];
-                call.args = {valLocal};
-                emit(std::move(call));
-                return dst;
-            }
-        }
+        if (emitObjectProtocol(site, loc, HirObjectProtocol::ToString, type, dst, valLocal))
+            return dst;
         if (tk == TypeKind::Class) {
             emit(LirInst{LirOp::DefaultToString, loc, m_hir->types.stringType(), type, dst, valLocal});
             return dst;
@@ -2570,7 +2585,7 @@ uint32_t Lowering::lowerToString(uint32_t valLocal, TypeId type, const SourceLoc
         switchToBlock(elemBB);
         uint32_t el = newTemp(elemType, "");
         emit(LirInst{LirOp::ArrayGet, loc, elemType, type, el, valLocal, idx});
-        uint32_t elStr = lowerToString(el, elemType, loc);
+        uint32_t elStr = lowerToString(site, el, elemType, loc);
         uint32_t joined = newTemp(m_hir->types.stringType(), "");
         emit(LirInst{LirOp::StrConcat, loc, m_hir->types.stringType(), INVALID_TYPE_ID, joined, dst, elStr});
         emitCopy(dst, joined, m_hir->types.stringType(), loc);
@@ -2737,22 +2752,6 @@ uint32_t Lowering::lowerTypeCheckValue(uint32_t srcLocal, TypeId srcType, TypeId
     cb.immBool = !isNegated;
     emit(std::move(cb));
     return res;
-}
-
-static bool isResultEnumType(const TypeTable& types, TypeId tid, TypeId& outOkType, TypeId& outErrType) {
-    if (!types.isValid(tid) || types.isNullable(tid)) {
-        return false;
-    }
-    const TypeInfo& ti = types.get(tid);
-    if (ti.kind != TypeKind::Enum || ti.genericBaseName != "Result" || ti.genericDisplayArgs.size() != 2) {
-        return false;
-    }
-    if (ti.enumVariants.size() < 2 || ti.enumVariants[0].name != "Ok" || ti.enumVariants[1].name != "Err") {
-        return false;
-    }
-    outOkType = ti.genericDisplayArgs[0];
-    outErrType = ti.genericDisplayArgs[1];
-    return types.isValid(outOkType) && types.isValid(outErrType);
 }
 
 uint32_t Lowering::lowerSafeMemberOrCall(const HirExpr& expr) {
@@ -3055,7 +3054,7 @@ uint32_t Lowering::lowerNullableUnwrapExpr(const HirExpr& expr) {
             emit(std::move(eg));
             uint32_t errVal = newTemp(resErrT, "");
             emitCopy(errVal, rawErr, resErrT, expr.loc);
-            uint32_t eToStr = lowerToString(errVal, resErrT, expr.loc);
+            uint32_t eToStr = lowerToString(expr, errVal, resErrT, expr.loc);
             errStr = newTemp(m_hir->types.stringType(), "_rmsg");
             emit(LirInst{LirOp::StrConcat, expr.loc, m_hir->types.stringType(), INVALID_TYPE_ID, errStr, prefix, eToStr});
         }
@@ -3595,28 +3594,10 @@ uint32_t Lowering::lowerLocalOrThisRefExpr(const HirExpr& expr) {
     switch (expr.kind) {
     case HirExpr::Kind::ParamRef:
     case HirExpr::Kind::LocalRef:
-        if (expr.symbolId < m_hirLocalMap.size()) {
-            uint32_t lid = m_hirLocalMap[expr.symbolId];
-            lid = snapshotLocal(lid, expr.loc);
-            if (lid < m_fn->locals.size() && m_fn->locals[lid].isMutatingThis) {
-                uint32_t valTmp = newTemp(expr.type, "");
-                emitCopy(valTmp, lid, expr.type, expr.loc);
-                return valTmp;
-            }
-            return lid;
-        }
-        return INVALID_LIR_ID;
-    case HirExpr::Kind::ThisRef:
-        if (!m_hirLocalMap.empty()) {
-            uint32_t lid = m_hirLocalMap[0];
-            if (lid < m_fn->locals.size() && m_fn->locals[lid].isMutatingThis) {
-                uint32_t valTmp = newTemp(expr.type, "");
-                emitCopy(valTmp, lid, expr.type, expr.loc);
-                return valTmp;
-            }
-            return lid;
-        }
-        return INVALID_LIR_ID;
+    case HirExpr::Kind::ThisRef: {
+        uint32_t id = expr.kind == HirExpr::Kind::ThisRef ? 0u : expr.symbolId;
+        return id < m_hirLocalMap.size() ? snapshotLocal(m_hirLocalMap[id], expr.loc) : INVALID_LIR_ID;
+    }
     case HirExpr::Kind::CallArgParamRef:
         if (m_curCallParamSlots != nullptr && expr.symbolId < m_curCallParamSlots->size()) {
             return (*m_curCallParamSlots)[expr.symbolId];
@@ -3957,13 +3938,13 @@ uint32_t Lowering::lowerUnaryOrBuiltinExpr(const HirExpr& expr) {
         if (expr.operand->type == m_hir->types.unitType()) {
             uint32_t dummy = INVALID_LIR_ID;
             lowerExpr(*expr.operand);
-            return lowerToString(dummy, m_hir->types.unitType(), expr.loc);
+            return lowerToString(expr, dummy, m_hir->types.unitType(), expr.loc);
         }
         uint32_t val = lowerExpr(*expr.operand);
         if (!isCurrentOpen() || val == INVALID_LIR_ID) {
             return INVALID_LIR_ID;
         }
-        return lowerToString(val, expr.operand->type, expr.loc);
+        return lowerToString(expr, val, expr.operand->type, expr.loc);
     }
     case HirExpr::Kind::HashCode: {
         if (expr.operand->type == m_hir->types.unitType()) {
@@ -3977,7 +3958,7 @@ uint32_t Lowering::lowerUnaryOrBuiltinExpr(const HirExpr& expr) {
         if (!isCurrentOpen() || val == INVALID_LIR_ID) {
             return INVALID_LIR_ID;
         }
-        return lowerHashCode(val, expr.operand->type, expr.loc);
+        return lowerHashCode(expr, val, expr.operand->type, expr.loc);
     }
     case HirExpr::Kind::AnyToString: {
         uint32_t val = lowerExpr(*expr.operand);
@@ -4037,7 +4018,7 @@ uint32_t Lowering::lowerEqualityExpr(const HirExpr& expr) {
         if (rt == m_hir->types.nullableNothingType()) {
             return lowerIsNullCheck(l, lt, expr.loc);
         }
-        return lowerEquals(l, r, lt, expr.loc);
+        return lowerEquals(expr, l, r, lt, expr.loc);
     }
     case HirExpr::Kind::AnyEquals: {
         uint32_t l = lowerExpr(*expr.lhs);
@@ -4117,7 +4098,7 @@ uint32_t Lowering::lowerRangeInExpr(const HirExpr& expr, uint32_t l, uint32_t r)
         switchToBlock(bodyBB);
         uint32_t el = newTemp(elemType, "");
         emit(LirInst{LirOp::ArrayGet, expr.loc, elemType, contType, el, r, idx});
-        uint32_t eqEl = lowerEquals(l, el, elemType, expr.loc);
+        uint32_t eqEl = lowerEquals(expr, l, el, elemType, expr.loc);
         terminateBranch(eqEl, hitBB, stepBB, expr.loc);
         switchToBlock(hitBB);
         LirInst tb{LirOp::ConstBool, expr.loc, m_hir->types.booleanType(), INVALID_TYPE_ID, inRes};
@@ -4421,14 +4402,16 @@ void Lowering::writeReceiver(const ReceiverBinding& receiver, const SourceLoc& l
 uint32_t Lowering::lowerMutatingCall(const HirExpr& expr, const ResolvedLValue* prepared, uint32_t okValue) {
     using Storage = ReceiverBinding::Storage;
     const auto& lv = expr.mutatingLValue;
+    const uint32_t originBlock = prepared ? INVALID_LIR_ID : m_curBlock;
     ResolvedLValue target;
     if (!prepared) {
         target = resolveLValueOnce(lv);
         if (!isCurrentOpen())
             return INVALID_LIR_ID;
         prepared = &target;
-    } else if (!expr.embeddedModules.empty()) {
-        // 安全调用只在非空分支进入展开体
+    }
+    if (originBlock != m_curBlock && !expr.embeddedModules.empty()) {
+        // 安全调用的非空分支或左值求值中挂起后，展开体在新块才开始执行
         auto& origins = m_fn->blocks[m_curBlock].embeddedModules;
         origins.insert(origins.end(), expr.embeddedModules.begin(), expr.embeddedModules.end());
     }
@@ -4742,7 +4725,7 @@ uint32_t Lowering::lowerInlineBlockExpr(const HirExpr& expr, const ReceiverBindi
     if (isCurrentOpen()) {
         // 所有实参均已求值。实参阶段取消或非局部返回时尚未进入方法，不应触发 setter
         if (receiver && receiver->storage != ReceiverBinding::Storage::Direct)
-            m_deferStack[deferIdx].activeDefers.push_back(ActiveDefer{&expr, receiver});
+            m_deferStack[deferIdx].activeDefers.push_back(ActiveDefer{&expr, m_curCallParamSlots, receiver});
         uint32_t tailVal = INVALID_LIR_ID;
         if (expr.tailExpr) {
             tailVal = lowerExpr(*expr.tailExpr);
@@ -4843,26 +4826,11 @@ uint32_t Lowering::lowerBreakOrContinueExpr(const HirExpr& expr) {
     for (size_t i = m_loopStack.size(); i > 0; --i) {
         const auto lt = m_loopStack[i - 1];
         if (lt.loopId == expr.symbolId) {
-            if (lt.isDoWhile) {
-                runDefersDownTo(lt.deferScopeIndex + 1u);
-                if (isCurrentOpen() && lt.doWhileCond != nullptr) {
-                    // continue 已清完内层，条件若挂起只沿尚在作用域内的登记点退出
-                    auto saved = m_deferStack;
-                    m_deferStack.resize(lt.deferScopeIndex + 1u);
-                    uint32_t condVal = lowerExpr(*lt.doWhileCond);
-                    for (size_t s = lt.deferScopeIndex + 1u; s < saved.size(); ++s)
-                        m_deferStack.push_back(std::move(saved[s]));
-                    if (isCurrentOpen() && condVal != INVALID_LIR_ID) {
-                        runSingleScopeDefers(lt.deferScopeIndex);
-                        if (isCurrentOpen()) {
-                            terminateBranch(condVal, lt.doWhileBodyBB, lt.breakBlock, expr.loc);
-                        }
-                    }
-                }
-            } else {
-                runDefersDownTo(lt.deferScopeIndex);
+            runDefersDownTo(lt.deferScopeIndex + (lt.doWhileEntries ? 1u : 0u));
+            if (isCurrentOpen() && lt.doWhileEntries && !lt.inDoWhileCondition)
+                jumpToDoWhileCondition(lt, expr.loc);
+            else
                 terminateJump(lt.continueBlock, expr.loc);
-            }
             break;
         }
     }
@@ -4974,7 +4942,8 @@ uint32_t Lowering::lowerExpr(const HirExpr& expr) {
         TypeId targetBase = m_hir->types.unwrapNullable(expr.castTargetType);
         bool allowsNull = m_hir->types.isNullable(expr.castTargetType);
         uint32_t dst = newTemp(m_hir->types.typeWitnessType(), "");
-        LirInst mw{LirOp::MakeWitness, expr.loc, m_hir->types.canonicalOf(targetBase), INVALID_TYPE_ID, dst};
+        // 后端以共享布局生成见证，恢复路径仍依赖源类型中未擦除的嵌套实参
+        LirInst mw{LirOp::MakeWitness, expr.loc, m_hir->types.canonicalOf(targetBase), targetBase, dst};
         if (expr.operand) {
             mw.op = LirOp::OwnerContext;
             mw.immU64 = expr.fieldIndex;
@@ -5084,21 +5053,6 @@ uint32_t Lowering::cancelPath(const SourceLoc& loc) {
 }
 
 void Lowering::emitCall(LirInst inst, const HirExpr& expr) {
-    if (expr.kind == HirExpr::Kind::Call) {
-        using Intrinsic = HirFunction::CoroIntrinsic;
-        switch (m_hir->functions[expr.symbolId].coroIntrinsic) {
-        case Intrinsic::Yield:
-            inst.op = LirOp::CoroYield;
-            break;
-        case Intrinsic::Wait:
-            inst.op = LirOp::CoroWait;
-            inst.lhs = inst.args.at(0);
-            inst.args.clear();
-            break;
-        case Intrinsic::None:
-            break;
-        }
-    }
     emit(std::move(inst));
     if (!isCurrentOpen() || !m_hir->suspends(expr, m_hir->types))
         return;
@@ -5194,7 +5148,6 @@ LirModule Lowering::lower(const HirModule& hir) {
     m_hir = &hir;
     LirModule mod;
     mod.moduleName = hir.moduleName;
-    mod.usesSuspend = hir.usesSuspend;
     mod.sourceFile = hir.sourceFile;
     mod.types = hir.types;
     m_mod = &mod;
@@ -5246,29 +5199,12 @@ LirModule Lowering::lower(const HirModule& hir) {
         uint32_t initLirId = (s.initFuncId < m_hirFuncToLirId.size()) ? m_hirFuncToLirId[s.initFuncId] : INVALID_LIR_ID;
         mod.singletons.push_back(LirSingleton{s.id, s.type, s.name, initLirId});
     }
-    for (uint32_t tid = 0; tid < static_cast<uint32_t>(hir.types.allTypes().size()); ++tid) {
-        const TypeInfo& ti = hir.types.get(tid);
-        if (ti.hasBaseVTable) {
-            auto mapFn = [&](uint32_t hfid) -> uint32_t { return (hfid < m_hirFuncToLirId.size()) ? m_hirFuncToLirId[hfid] : INVALID_LIR_ID; };
-            mod.types.setTypeBaseVTable(tid, mapFn(ti.baseVTable[0]), mapFn(ti.baseVTable[1]), mapFn(ti.baseVTable[2]));
-        }
-        if (!ti.itable.empty()) {
-            std::vector<ITableInfo> mapped;
-            mapped.reserve(ti.itable.size());
-            for (const auto& iti : ti.itable) {
-                ITableInfo outIti;
-                outIti.ifaceTypeHash = iti.ifaceTypeHash;
-                outIti.methodFuncIds.reserve(iti.methodFuncIds.size());
-                for (uint32_t fid : iti.methodFuncIds) {
-                    uint32_t lirId = (fid < m_hirFuncToLirId.size()) ? m_hirFuncToLirId[fid] : INVALID_LIR_ID;
-                    outIti.methodFuncIds.push_back(lirId);
-                }
-                mapped.push_back(std::move(outIti));
-            }
-            mod.types.setTypeITable(tid, std::move(mapped));
-        }
+    // 按前端已核验的登记顺序定位原生绑定，别名共用同一下标。导入函数由声明模块绑定
+    mod.nativeRequirements = hir.nativeRequirements;
+    std::unordered_map<std::string_view, uint32_t> nativeIndices;
+    for (size_t i = 0; i < mod.nativeRequirements.size(); ++i) {
+        nativeIndices.emplace(mod.nativeRequirements[i].name, static_cast<uint32_t>(i));
     }
-
     for (size_t fi = 0; fi < hir.functions.size(); ++fi) {
         const auto& hf = hir.functions[fi];
         if (m_hirFuncToLirId[fi] == INVALID_LIR_ID) {
@@ -5281,17 +5217,21 @@ LirModule Lowering::lower(const HirModule& hir) {
         lf.returnType = hf.returnType;
         lf.isPrelude = hf.isPrelude;
         lf.isNative = hf.isNative;
-        lf.nativeName = hf.nativeName;
+        if (hf.isNative && !hf.isImported) {
+            auto it = nativeIndices.find(hf.nativeName);
+            if (it == nativeIndices.end() || mod.nativeRequirements[it->second].isVal || mod.nativeRequirements[it->second].isSuspend != hf.isSuspend)
+                throw std::logic_error("missing or incompatible native contract for '" + hf.nativeName + "'");
+            lf.nativeIndex = it->second;
+        }
         lf.isExternal = hf.isExternal;
         lf.externalDll = hf.externalDll;
         lf.externalSymbol = hf.externalSymbol;
         lf.externalParamModes = hf.externalParamModes;
         lf.isStructMethod = hf.isStructMethod || hf.isClassMethod;
-        lf.isCtor = (hf.name.find(".<") != std::string::npos);
+        lf.isCtor = hf.isCtor;
         lf.isClosureEntry = hf.isClosureEntry;
         lf.isTestEntry = hf.isTestEntry;
         lf.isSuspend = hf.isSuspend;
-        lf.isCoroEntry = hf.isSuspend && hf.isExported && !hf.isPrivate && !hf.isImported && !lf.isStructMethod && !hf.isClosureEntry && hf.templateId == INVALID_LIR_ID;
         lf.isExported = hf.isExported;
         lf.isImported = hf.isImported;
         lf.ownerNamespace = hf.ownerNamespace;
@@ -5475,21 +5415,22 @@ LirModule Lowering::lower(const HirModule& hir) {
     }
     mod.hostTypeContracts = hir.hostTypeContracts;
     mod.valueArrayDescs = hir.valueArrayDescs;
-    mod.nativeRequirements = hir.nativeRequirements;
     mod.hostExportFuncs = hir.hostExportFuncs;
 
-    // 按实际调用到的跨模块函数按需登记导入表，并将 LirOp::Call 统一改写为 LirOp::CallImport
+    // 直接调用与虚表转发共用同一个导入槽
+    auto importSlot = [&](LirFunction& target) {
+        if (target.importIndex == INVALID_LIR_ID) {
+            target.importIndex = static_cast<uint32_t>(mod.imports.size());
+            mod.imports.push_back(LirImportFunc{target.importIndex, target.id, target.declarationModule, target.exportSymbolKey, target.sigHash});
+        }
+        return target.importIndex;
+    };
     for (auto& fn : mod.functions) {
         for (auto& bb : fn.blocks) {
             for (auto& inst : bb.insts) {
                 if (inst.op == LirOp::Call && inst.targetId < mod.functions.size() && mod.functions[inst.targetId].isImported) {
-                    auto& targetFn = mod.functions[inst.targetId];
-                    if (targetFn.importIndex == INVALID_LIR_ID) {
-                        targetFn.importIndex = static_cast<uint32_t>(mod.imports.size());
-                        mod.imports.push_back(LirImportFunc{targetFn.importIndex, targetFn.id, targetFn.declarationModule, targetFn.exportSymbolKey, targetFn.sigHash});
-                    }
                     inst.op = LirOp::CallImport;
-                    inst.targetId = targetFn.importIndex;
+                    inst.targetId = importSlot(mod.functions[inst.targetId]);
                 }
             }
         }
@@ -5950,7 +5891,21 @@ LirModule Lowering::lower(const HirModule& hir) {
                     h = self(self, cf.body.get(), h, alpha);
                 }
             }
+            auto hashImplicit = [&](const HirImplicitCaller& caller, uint64_t value) {
+                if (caller.implicitArgs) {
+                    value = migFnvStr("$implicit", value);
+                    value = migFnvU64(caller.implicitArgs->size(), value);
+                    for (const auto& arg : *caller.implicitArgs) {
+                        value = migFnvU64(static_cast<uint64_t>(arg.kind), value);
+                        value = migFnvU64(arg.index, value);
+                        value = migFnvU64(arg.slot, value);
+                        value = self(self, arg.value.get(), value, alpha);
+                    }
+                }
+                return value;
+            };
             auto hashLV = [&](const HirLValue& lv, uint64_t lh) -> uint64_t {
+                lh = hashImplicit(lv, lh);
                 lh = migFnvU64(static_cast<uint64_t>(lv.rootKind), lh);
                 if (lv.rootKind == HirLValue::RootKind::Global && lv.rootId < mod.globals.size()) {
                     lh = migFnvStr(mod.globals[lv.rootId].migPrimaryKey, lh);
@@ -5967,6 +5922,8 @@ LirModule Lowering::lower(const HirModule& hir) {
                     lh = migFnvU64(step.fieldIndex, lh);
                     lh = migFnvU64(step.isVirtual ? 1ULL : 0ULL, lh);
                     lh = migFnvU64(step.vcallIfaceHash, lh);
+                    if (step.getterIfaceHash)
+                        lh = migFnvU64(step.getterIfaceHash, lh);
                     lh = migFnvU64(step.getterSlotIdx, lh);
                     lh = migFnvU64(step.setterSlotIdx, lh);
                     if (step.getterFuncId != INVALID_LIR_ID) {
@@ -5994,6 +5951,11 @@ LirModule Lowering::lower(const HirModule& hir) {
             h = self(self, expr->rhs.get(), h, alpha);
             if (expr->isMutatingCall) {
                 h = hashLV(expr->mutatingLValue, h);
+            }
+            // 普通对象协议沿用原有指纹，织入隐藏参数时同时保留所绑定的方法身份
+            if (hir.hasPluginContexts && !expr->callArgs.empty()) {
+                if (const auto target = hir.protocolTarget(*expr); target != INVALID_LIR_ID)
+                    h = hashCalleeId(target, h);
             }
             h = migFnvU64(expr->callArgs.size(), h);
             for (const auto& ca : expr->callArgs) {
@@ -6032,6 +5994,7 @@ LirModule Lowering::lower(const HirModule& hir) {
                     continue;
                 }
                 h = migFnvU64(static_cast<uint64_t>(st->kind) + 100ULL, h);
+                h = hashImplicit(*st, h);
                 h = migFnvStr(bodyTypeKey(st->varType), h);
                 if (st->kind == HirStmt::Kind::Assign) {
                     h = migFnvU64(static_cast<uint64_t>(st->assignOp), h);
@@ -6235,7 +6198,13 @@ LirModule Lowering::lower(const HirModule& hir) {
                 }
             };
 
+            auto scanImplicit = [&](const HirImplicitCaller& caller) {
+                if (caller.implicitArgs)
+                    for (const auto& arg : *caller.implicitArgs)
+                        self(self, arg.value.get(), scope);
+            };
             auto scanLV = [&](const HirLValue& lv) {
+                scanImplicit(lv);
                 visitType(visitType, lv.rootType);
                 self(self, lv.rootExpr.get(), scope);
                 for (const auto& step : lv.steps) {
@@ -6251,6 +6220,7 @@ LirModule Lowering::lower(const HirModule& hir) {
                 if (st == nullptr) {
                     return;
                 }
+                scanImplicit(*st);
                 visitType(visitType, st->varType);
                 visitType(visitType, st->forElemType);
                 visitType(visitType, st->forIterObjType);
@@ -6899,18 +6869,26 @@ LirModule Lowering::lower(const HirModule& hir) {
             if (auto hfit = lirToHirFn.find(static_cast<uint32_t>(li)); hfit != lirToHirFn.end()) {
                 hfn = hfit->second;
             }
+            // 直接调用和接口分派都区分普通形参、变长参数与插件上下文，布局一致并不代表调用约定一致
+            auto hashParam = [&](size_t pi, size_t logicalIdx, uint64_t hash) {
+                if (hfn && pi < hfn->params.size()) {
+                    const auto kind = hfn->params[pi].kind;
+                    if (kind == HirParam::Kind::Vararg)
+                        hash = migFnvStr("vararg", hash);
+                    else if (kind == HirParam::Kind::Context)
+                        hash = migFnvStr("context", hash);
+                }
+                if (hfn && logicalIdx < hfn->logicalParamKeys.size())
+                    hash = migFnvStr(hfn->logicalParamKeys[logicalIdx], hash);
+                else
+                    hash = migFnvStr(typeFallbackKey(fn.paramTypes[pi]), hash);
+                return migFnvU64(computeMigLayoutHash(computeMigLayoutHash, fn.paramTypes[pi]), hash);
+            };
             size_t sigStart = (fn.isClosureEntry && !fn.paramTypes.empty()) ? 1u : 0u;
             uint64_t ch = migFnvU64(fn.firstParamIsMutatingRef ? 1ULL : 0ULL);
             ch = migFnvU64(static_cast<uint64_t>(fn.paramTypes.size() - sigStart), ch);
-            for (size_t pi = sigStart; pi < fn.paramTypes.size(); ++pi) {
-                size_t logicalIdx = pi - sigStart;
-                if (hfn != nullptr && logicalIdx < hfn->logicalParamKeys.size()) {
-                    ch = migFnvStr(hfn->logicalParamKeys[logicalIdx], ch);
-                } else {
-                    ch = migFnvStr(typeFallbackKey(fn.paramTypes[pi]), ch);
-                }
-                ch = migFnvU64(computeMigLayoutHash(computeMigLayoutHash, fn.paramTypes[pi]), ch);
-            }
+            for (size_t pi = sigStart; pi < fn.paramTypes.size(); ++pi)
+                ch = hashParam(pi, pi - sigStart, ch);
             if (hfn != nullptr && !hfn->logicalReturnKey.empty()) {
                 ch = migFnvStr(hfn->logicalReturnKey, ch);
             } else {
@@ -6935,14 +6913,8 @@ LirModule Lowering::lower(const HirModule& hir) {
             fn.migCallSigHash = clampNormalHash(ch);
 
             uint64_t vh = migFnvU64(fn.paramTypes.size() > 0u ? static_cast<uint64_t>(fn.paramTypes.size() - 1u) : 0ULL);
-            for (size_t pi = 1u; pi < fn.paramTypes.size(); ++pi) {
-                if (hfn != nullptr && pi < hfn->logicalParamKeys.size()) {
-                    vh = migFnvStr(hfn->logicalParamKeys[pi], vh);
-                } else {
-                    vh = migFnvStr(typeFallbackKey(fn.paramTypes[pi]), vh);
-                }
-                vh = migFnvU64(computeMigLayoutHash(computeMigLayoutHash, fn.paramTypes[pi]), vh);
-            }
+            for (size_t pi = 1u; pi < fn.paramTypes.size(); ++pi)
+                vh = hashParam(pi, pi, vh);
             if (hfn != nullptr && !hfn->logicalReturnKey.empty()) {
                 vh = migFnvStr(hfn->logicalReturnKey, vh);
             } else {
@@ -6991,6 +6963,68 @@ LirModule Lowering::lower(const HirModule& hir) {
         }
     }
 
+    // 虚表必须指向本模块可执行入口。继承的外部默认实现按导入目标共享转发体，
+    // 复用已确定的物理参数、迁移签名和普通调用的挂起路径，不在两个后端另造跨模块分派
+    std::unordered_map<uint32_t, uint32_t> bridges;
+    auto mapDispatch = [&](uint32_t hfid) -> uint32_t {
+        const auto id = hfid < m_hirFuncToLirId.size() ? m_hirFuncToLirId[hfid] : INVALID_LIR_ID;
+        if (id == INVALID_LIR_ID || !mod.functions.at(id).isImported)
+            return id;
+        auto [it, inserted] = bridges.try_emplace(id, static_cast<uint32_t>(mod.functions.size()));
+        if (!inserted)
+            return it->second;
+        auto& target = mod.functions[id];
+        const auto index = importSlot(target);
+        auto bridge = target;
+        bridge.id = it->second;
+        bridge.name += "$dispatch";
+        bridge.isImported = false;
+        bridge.isExported = false;
+        bridge.importIndex = INVALID_LIR_ID;
+        bridge.exportSymbolKey.clear();
+        bridge.migPrimaryKey = "dispatch:" + bridge.migPrimaryKey;
+        if (!bridge.migFallbackKey.empty())
+            bridge.migFallbackKey = "dispatch:" + bridge.migFallbackKey;
+
+        m_fn = &bridge;
+        m_deferStack.clear();
+        m_cancelExit = INVALID_LIR_ID;
+        m_ctorTracked = false;
+        switchToBlock(newBlock("entry"));
+        HirExpr source;
+        source.kind = HirExpr::Kind::MethodCall;
+        source.symbolId = hfid;
+        source.loc = hir.functions.at(hfid).loc;
+        const bool hasValue = bridge.returnType != hir.types.unitType() && bridge.returnType != hir.types.nothingType();
+        const auto dst = hasValue ? newTemp(bridge.returnType, "result") : INVALID_LIR_ID;
+        LirInst call{LirOp::CallImport, source.loc, bridge.returnType, INVALID_TYPE_ID, dst};
+        call.targetId = index;
+        for (uint32_t i = 0; i < bridge.paramTypes.size(); ++i)
+            call.args.push_back(i);
+        emitCall(std::move(call), source);
+        if (bridge.returnType == hir.types.nothingType())
+            terminateUnreachable(source.loc);
+        else
+            terminateReturn(hasValue, dst, source.loc);
+        m_fn = nullptr;
+        mod.functions.push_back(std::move(bridge));
+        return it->second;
+    };
+    for (const auto& info : hir.types.allTypes()) {
+        if (info.hasBaseVTable) {
+            const auto toString = mapDispatch(info.baseVTable[0]);
+            const auto hashCode = mapDispatch(info.baseVTable[1]);
+            const auto equals = mapDispatch(info.baseVTable[2]);
+            mod.types.setTypeBaseVTable(info.id, toString, hashCode, equals);
+        }
+        if (!info.itable.empty()) {
+            auto mapped = info.itable;
+            for (auto& table : mapped)
+                for (auto& id : table.methodFuncIds)
+                    id = mapDispatch(id);
+            mod.types.setTypeITable(info.id, std::move(mapped));
+        }
+    }
     finalizeCoroutineStates(mod);
     m_curHirFunc = nullptr;
     m_fn = nullptr;
@@ -7097,11 +7131,6 @@ std::string dumpLir(const LirModule& mod) {
                     break;
                 case LirOp::ArraySet:
                     out << " %" << inst.lhs << "[%" << inst.rhs << "], %" << (inst.args.empty() ? 0 : inst.args[0]);
-                    break;
-                case LirOp::CoroYield:
-                    break;
-                case LirOp::CoroWait:
-                    out << " %" << inst.lhs;
                     break;
                 case LirOp::Call:
                     out << " fn#" << inst.targetId << "(";

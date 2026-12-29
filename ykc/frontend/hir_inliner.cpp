@@ -108,6 +108,7 @@ protected:
     HirLValue cloneLValue(const HirLValue& src, RemapCtx& ctx, bool doRemap) {
         HirLValue out;
         out.rootKind = src.rootKind;
+        out.storeOnly = src.storeOnly;
         out.loc = src.loc;
         out.rootId = src.rootId;
         out.rootType = src.rootType;
@@ -138,6 +139,7 @@ protected:
             ns.setterFuncId = s.setterFuncId;
             ns.isVirtual = s.isVirtual;
             ns.vcallIfaceHash = s.vcallIfaceHash;
+            ns.getterIfaceHash = s.getterIfaceHash;
             ns.getterSlotIdx = s.getterSlotIdx;
             ns.setterSlotIdx = s.setterSlotIdx;
             ns.resultType = s.resultType;
@@ -167,7 +169,6 @@ protected:
         out->isExprBody = src.isExprBody;
         out->isInline = src.isInline;
         out->isSuspend = src.isSuspend;
-        out->coroIntrinsic = src.coroIntrinsic;
         out->isPublishedApi = src.isPublishedApi;
         out->paramIsNoinline = src.paramIsNoinline;
         out->paramIsCrossinline = src.paramIsCrossinline;
@@ -271,6 +272,13 @@ protected:
     }
 
     template <class N> void cloneChildren(const N& src, N& out, RemapCtx& ctx, bool remap) {
+        if constexpr (std::is_base_of_v<HirImplicitCaller, N>) {
+            if (src.implicitArgs) {
+                out.implicitArgs = std::make_unique<std::vector<HirImplicitArg>>();
+                for (auto& arg : *src.implicitArgs)
+                    out.implicitArgs->push_back({arg.kind, arg.index, arg.slot, nullptr});
+            }
+        }
         hirChildren(
             src,
             [&]<class T>(const T& from, T& to) {
@@ -343,7 +351,7 @@ protected:
     }
 
     // 展开内联 Lambda 调用：将 lambdaExpr（ClosureCreate）原地展开为一个 InlineBlock
-    std::unique_ptr<HirExpr> inlineLambdaCall(const HirExpr& closureCreate, const std::vector<HirCallArgInit>& callArgs, TypeId callResultType, const SourceLoc& callLoc, RemapCtx& outerCtx) {
+    std::unique_ptr<HirExpr> inlineLambdaCall(const HirExpr& closureCreate, const std::vector<HirCallArgInit>& callArgs, TypeId callResultType, const SourceLoc& callLoc, RemapCtx& outerCtx, bool remapArgs = true) {
         const HirFunction& lamFn = *closureCreate.closureFunc;
         uint32_t blkId = outerCtx.nextInlineBlockId++;
         auto blk = std::make_unique<HirExpr>();
@@ -377,7 +385,7 @@ protected:
             vd->isVal = true;
             vd->varType = pt;
             vd->varName = lamFn.params[lamParamId].name;
-            vd->value = cloneExprImpl(*callArgs[ai].value, outerCtx, true);
+            vd->value = cloneExprImpl(*callArgs[ai].value, outerCtx, remapArgs);
             blk->stmts.push_back(std::move(vd));
         }
 
@@ -621,23 +629,25 @@ private:
         bool cleanup = false;
     };
 
-    uint32_t sourceParameter(const HirExpr& value, const InlineRegion& region) const {
+    void restrictArgument(const HirFunction& host, const HirExpr& value, const InlineRegion& region) {
         using E = HirExpr::Kind;
-        if (!region.closure)
-            return value.kind == E::ParamRef ? value.symbolId : INVALID_LIR_ID;
-        if (value.kind == E::ClassFieldAccess && value.object && value.object->kind == E::ParamRef && value.object->symbolId == 0u && value.fieldIndex < region.closure->closureCaptureExprs.size()) {
+        if (value.kind == E::CallArgParamRef) {
+            if (auto origin = m_defaultSources.find(&value); origin != m_defaultSources.end())
+                restrictArgument(host, *origin->second, region);
+        } else if (value.closureFunc && value.closureFunc->body && !value.closureFunc->isSuspend) {
+            // 默认实参可转交已经检查过的前序实参，按清理限制重新检查一次其实际执行体
+            if (m_cleanupLambdas.insert(&value).second)
+                checkRegions(host, *value.closureFunc->body, InlineRegion{&value, &region, true});
+        } else if (!region.closure) {
+            if (host.isInline && value.kind == E::ParamRef && value.symbolId < host.params.size())
+                m_cleanupParams[host.id].insert(value.symbolId);
+        } else if (value.kind == E::ClassFieldAccess && value.object && value.object->kind == E::ParamRef && value.object->symbolId == 0u && value.fieldIndex < region.closure->closureCaptureExprs.size()) {
             if (const auto& capture = region.closure->closureCaptureExprs[value.fieldIndex])
-                return sourceParameter(*capture, *region.outer);
+                restrictArgument(host, *capture, *region.outer);
         }
-        return INVALID_LIR_ID;
     }
 
     template <class N> void checkRegions(const HirFunction& host, const N& node, InlineRegion region) {
-        auto restrictArgument = [&](const HirExpr& arg) {
-            uint32_t p = sourceParameter(arg, region);
-            if (host.isInline && p < host.params.size())
-                m_cleanupParams[host.id].insert(p);
-        };
         if constexpr (std::is_same_v<N, HirStmt>) {
             if (node.kind == HirStmt::Kind::Defer)
                 region.cleanup = true;
@@ -645,21 +655,30 @@ private:
             if (region.cleanup && m_mod.suspends(node, m_mod.types))
                 m_diag.error(host.sourceFile, node.loc, "suspend call is not allowed inside 'defer' (inlined lambda)");
             if (region.cleanup && node.kind == HirExpr::Kind::ClosureCall && node.object)
-                restrictArgument(*node.object);
+                restrictArgument(host, *node.object, region);
             if (isInlineCall(node)) {
                 for (const auto& arg : node.callArgs) {
                     if (!arg.value)
                         continue;
-                    auto it = m_cleanupParams.find(node.symbolId);
-                    if (region.cleanup || (it != m_cleanupParams.end() && it->second.contains(arg.paramIndex))) {
-                        restrictArgument(*arg.value);
-                        if (arg.value->closureFunc)
-                            m_cleanupLambdas.insert(arg.value.get());
+                    if (arg.defaultSlot) {
+                        rewriteDefaultRefs(*arg.value, [&](const HirExpr& ref) {
+                            if (ref.kind != HirExpr::Kind::CallArgParamRef)
+                                return;
+                            for (const auto& source : node.callArgs) {
+                                if (&source == &arg)
+                                    break;
+                                if (source.paramIndex == ref.symbolId && source.value)
+                                    m_defaultSources[&ref] = source.value.get();
+                            }
+                        });
                     }
+                    auto it = m_cleanupParams.find(node.symbolId);
+                    if (region.cleanup || (it != m_cleanupParams.end() && it->second.contains(arg.paramIndex)))
+                        restrictArgument(host, *arg.value, region);
                 }
             }
-            if (node.closureFunc && node.closureFunc->body && !node.closureFunc->isSuspend)
-                checkRegions(host, *node.closureFunc->body, InlineRegion{&node, &region, region.cleanup || m_cleanupLambdas.contains(&node)});
+            if (node.closureFunc && node.closureFunc->body && !node.closureFunc->isSuspend && !m_cleanupLambdas.contains(&node))
+                checkRegions(host, *node.closureFunc->body, InlineRegion{&node, &region, region.cleanup});
         }
         hirChildren(node, [&](const auto& child) {
             if constexpr (requires { child.get(); }) {
@@ -676,16 +695,30 @@ private:
 
     std::unordered_map<uint32_t, std::unordered_set<uint32_t>> m_cleanupParams;
     std::unordered_set<const HirExpr*> m_cleanupLambdas;
+    std::unordered_map<const HirExpr*, const HirExpr*> m_defaultSources;
 
     bool checkNoInlineRecursion() {
         size_t n = m_mod.functions.size();
         std::vector<std::vector<uint32_t>> adj(n);
         for (size_t i = 0; i < n; ++i) {
             if (m_mod.functions[i].isInline && m_mod.functions[i].body) {
+                auto link = [&](uint32_t id) {
+                    if (id < n && m_mod.functions[id].isInline)
+                        adj[i].push_back(id);
+                };
                 walkHir(*m_mod.functions[i].body, [&]<class N>(const N& node) {
+                    // 隐式调用也会依赖内联体，虚分派没有可静态确定的实现
                     if constexpr (std::is_same_v<N, HirExpr>) {
-                        if (isInlineCall(node))
-                            adj[i].push_back(node.symbolId);
+                        using E = HirExpr::Kind;
+                        if (node.kind == E::Call || node.kind == E::MethodCall || (node.kind == E::PropGetCall && !node.isVirtualProp))
+                            link(node.symbolId);
+                        else
+                            link(m_mod.protocolTarget(node));
+                    } else if constexpr (std::is_base_of_v<HirImplicitCaller, N>) {
+                        visitImplicitCalls(node, m_mod, m_mod.types, [&](const HirImplicitSite& call) {
+                            if (!call.ifaceHash)
+                                link(call.funcId);
+                        });
                     }
                     return true;
                 });
@@ -714,14 +747,26 @@ private:
                 dfs(dfs, static_cast<uint32_t>(i));
             }
         }
-        if (ok && m_mod.usesSuspend && !m_cleanupParams.empty())
+        // 默认实参在调用点求值，其内部可自行登记 defer，不能仅凭被调函数体是否使用清理参数剪枝
+        if (ok && m_mod.usesSuspend) {
             for (const auto& fn : m_mod.functions)
                 if (!fn.isInline && fn.body)
                     checkRegions(fn, *fn.body, {});
+            // 顶层初值可以创建挂起闭包，展开前同样要检查其中转交给清理的直接内联实参
+            for (const auto& global : m_mod.globals)
+                walkHir(global, [&]<class N>(const N& node) {
+                    if constexpr (std::is_same_v<N, HirFunction>) {
+                        if (node.body)
+                            checkRegions(node, *node.body, {});
+                        return false;
+                    }
+                    return true;
+                });
+        }
         return ok && !m_diag.hasErrors();
     }
 
-    std::unique_ptr<HirExpr> inlineFunctionCall(HirExpr& callExpr, uint32_t& hostNextLocal) {
+    std::unique_ptr<HirExpr> inlineFunctionCall(HirExpr& callExpr, uint32_t& hostNextLocal, int depth, bool syncDefault) {
         const HirFunction& callee = m_mod.functions[callExpr.symbolId];
         const HirExpr* tmplBody = callee.unexpandedBody.get();
         uint32_t blkId = m_nextInlineBlockId++;
@@ -730,7 +775,7 @@ private:
         blk->loc = callExpr.loc;
         blk->type = callExpr.type;
         blk->symbolId = blkId;
-        if (m_mod.usesSuspend && !callee.declarationModule.empty() && callee.declarationModule != m_mod.moduleName)
+        if (!callee.declarationModule.empty() && callee.declarationModule != m_mod.moduleName)
             blk->embeddedModules.push_back(callee.declarationModule);
 
         RemapCtx ctx{hostNextLocal, m_nextLoopId, m_nextInlineBlockId};
@@ -744,6 +789,19 @@ private:
             m_activeHostFn->hasUnprovenBodyRelation = true;
         }
 
+        auto bind = [&](std::unique_ptr<HirExpr> value, TypeId type, const std::string& name) {
+            auto vd = std::make_unique<HirStmt>();
+            vd->kind = HirStmt::Kind::VarDecl;
+            vd->loc = value->loc;
+            vd->varId = hostNextLocal++;
+            vd->isVal = true;
+            vd->varType = type;
+            vd->varName = name;
+            vd->value = std::move(value);
+            blk->stmts.push_back(std::move(vd));
+            return blk->stmts.back()->varId;
+        };
+
         // 保留完整左值。内联与普通调用由同一处降级求值，不能为清理再造一次取值或下标访问
         if (callExpr.isMutatingCall && !callee.params.empty()) {
             blk->isMutatingCall = true;
@@ -751,17 +809,7 @@ private:
             blk->inlineReceiverLocal = hostNextLocal++;
             ctx.paramToLocal[0u] = blk->inlineReceiverLocal;
         } else if (callExpr.kind == HirExpr::Kind::MethodCall && callExpr.object && !callee.params.empty()) {
-            uint32_t recvLocal = hostNextLocal++;
-            ctx.paramToLocal[0u] = recvLocal;
-            auto vd = std::make_unique<HirStmt>();
-            vd->kind = HirStmt::Kind::VarDecl;
-            vd->loc = callExpr.loc;
-            vd->varId = recvLocal;
-            vd->isVal = true;
-            vd->varType = callee.params[0].type;
-            vd->varName = callee.params[0].name;
-            vd->value = clonePlainExpr(*callExpr.object);
-            blk->stmts.push_back(std::move(vd));
+            ctx.paramToLocal[0u] = bind(std::move(callExpr.object), callee.params[0].type, callee.params[0].name);
         }
 
         // 2. 按调用点求值顺序绑定各实参（非 noinline 的 Lambda 字面量不生成闭包，登记供原地展开）
@@ -771,6 +819,7 @@ private:
             }
             // 调用展开后不再有调用参数槽，直接引用按求值顺序绑定好的实参。
             if (ca.defaultSlot) {
+                bool forwardsLambda = false;
                 rewriteDefaultRefs(*ca.value, [&](HirExpr& ref) {
                     if (ref.kind != HirExpr::Kind::CallArgParamRef)
                         return;
@@ -779,29 +828,35 @@ private:
                         ref.symbolId = it->second;
                     } else if (auto arg = ctx.inlinedLambdaArgs.find(ref.symbolId); arg != ctx.inlinedLambdaArgs.end()) {
                         ref = std::move(*clonePlainExpr(*arg->second));
+                        forwardsLambda = true;
                     } else {
                         m_diag.error(ref.loc, "unbound default argument in inline call");
                     }
                 });
+                // 普通函数的默认值可转交 Lambda，但求值本身不能挂起。仅展开已替换实参的求值路径，闭包体等到调用时再判断
+                if (forwardsLambda && m_mod.usesSuspend && !callee.isSuspend && !syncDefault)
+                    expandExprInPlace(ca.value, hostNextLocal, depth + 1, true);
             }
             bool isNo = (ca.paramIndex < callee.paramIsNoinline.size()) && callee.paramIsNoinline[ca.paramIndex];
             TypeId pt = callee.params[ca.paramIndex].type;
             bool isFuncParam = m_mod.types.isValid(pt) && m_mod.types.get(m_mod.types.unwrapNullable(pt)).kind == TypeKind::Function;
             if (!isNo && isFuncParam && ca.value->kind == HirExpr::Kind::ClosureCreate && ca.value->closureFunc) {
+                // 绑定引用在实参位置求值接收者。内联体可零次或多次调用它，后续实参也可改写接收者来源
+                if (ca.value->closureFunc->isFunctionReference) {
+                    for (auto& capture : ca.value->closureCaptureExprs) {
+                        auto local = std::make_unique<HirExpr>();
+                        local->kind = HirExpr::Kind::LocalRef;
+                        local->loc = capture->loc;
+                        local->type = capture->type;
+                        local->symType = capture->symType;
+                        local->symbolId = bind(std::move(capture), local->type, "$bound");
+                        capture = std::move(local);
+                    }
+                }
                 ctx.inlinedLambdaArgs[ca.paramIndex] = ca.value.get();
                 continue;
             }
-            uint32_t argLocal = hostNextLocal++;
-            ctx.paramToLocal[ca.paramIndex] = argLocal;
-            auto vd = std::make_unique<HirStmt>();
-            vd->kind = HirStmt::Kind::VarDecl;
-            vd->loc = ca.value->loc;
-            vd->varId = argLocal;
-            vd->isVal = true;
-            vd->varType = pt;
-            vd->varName = callee.params[ca.paramIndex].name;
-            vd->value = clonePlainExpr(*ca.value);
-            blk->stmts.push_back(std::move(vd));
+            ctx.paramToLocal[ca.paramIndex] = bind(std::move(ca.value), pt, callee.params[ca.paramIndex].name);
         }
 
         // 成员调用的执行资格守卫随展开保留（D9）：与普通调用的成员入口一样，位于接收者与实参求值之后、函数体之前
@@ -840,16 +895,16 @@ private:
         return blk;
     }
 
-    template <class N> void expandChildren(N& node, uint32_t& next, int depth) {
+    template <class N> void expandChildren(N& node, uint32_t& next, int depth, bool syncDefault) {
         hirChildren(node, [&]<class T>(T& child) {
             if constexpr (std::is_same_v<T, HirLValue>)
-                expandChildren(child, next, depth);
+                expandChildren(child, next, depth, syncDefault);
             else if (child) {
                 if constexpr (std::is_same_v<T, std::unique_ptr<HirExpr>>)
-                    expandExprInPlace(child, next, depth);
+                    expandExprInPlace(child, next, depth, syncDefault);
                 else if constexpr (std::is_same_v<T, std::unique_ptr<HirStmt>>)
-                    expandChildren(*child, next, depth);
-                else {
+                    expandChildren(*child, next, depth, syncDefault);
+                else if (!syncDefault) {
                     HirFunction* savedHost = m_activeHostFn;
                     m_activeHostFn = child.get();
                     expandExprInPlace(child->body, child->localCount, depth);
@@ -875,18 +930,35 @@ private:
         }
         return false;
     }
-    void expandExprInPlace(std::unique_ptr<HirExpr>& expr, uint32_t& hostNextLocal, int depth) {
+    void expandExprInPlace(std::unique_ptr<HirExpr>& expr, uint32_t& hostNextLocal, int depth, bool syncDefault = false) {
         if (!expr || m_diag.hasErrors())
             return;
-        expandChildren(*expr, hostNextLocal, depth);
-        // 若当前节点是对 inline 函数的调用，原地展开并递归展开结果内部可能引入的新 inline 调用
-        if (isInlineCall(*expr)) {
+        if (syncDefault && m_mod.suspends(*expr, m_mod.types)) {
+            m_diag.error(expr->loc, "suspend call is not allowed while evaluating a default argument of a non-suspend function");
+            return;
+        }
+        // 先绑定内联实参，再展开其默认值与函数体，保留嵌套转交的 Lambda 直到实际调用
+        const bool directLambda = depth && expr->kind == HirExpr::Kind::ClosureCall && expr->object && expr->object->kind == HirExpr::Kind::ClosureCreate && expr->object->closureFunc && !expr->object->closureFunc->isFunctionReference;
+        if (isInlineCall(*expr) || directLambda) {
             if (depth >= 64) {
                 m_diag.error(expr->loc, "inline expansion depth limit exceeded");
                 return;
             }
-            expr = inlineFunctionCall(*expr, hostNextLocal);
-            expandExprInPlace(expr, hostNextLocal, depth + 1);
+            if (directLambda) {
+                RemapCtx ctx{hostNextLocal, m_nextLoopId, m_nextInlineBlockId};
+                ctx.hostUnprovenBody = m_activeHostFn ? &m_activeHostFn->hasUnprovenBodyRelation : nullptr;
+                expr = inlineLambdaCall(*expr->object, expr->callArgs, expr->type, expr->loc, ctx, false);
+            } else {
+                expr = inlineFunctionCall(*expr, hostNextLocal, depth, syncDefault);
+            }
+            expandExprInPlace(expr, hostNextLocal, depth + 1, syncDefault);
+        } else {
+            // 普通局部函数的默认值可引用外层 inline 参数，替换后在求值边界内检查其实际调用
+            if (depth && !syncDefault && m_mod.usesSuspend && expr->kind == HirExpr::Kind::LocalFuncCall && !m_mod.suspends(*expr, m_mod.types))
+                for (auto& arg : expr->callArgs)
+                    if (arg.defaultSlot)
+                        expandExprInPlace(arg.value, hostNextLocal, depth, true);
+            expandChildren(*expr, hostNextLocal, depth, syncDefault);
         }
     }
 

@@ -1,0 +1,98 @@
+namespace coro_ui
+
+import coro_io.*
+
+private class ScoreKeeper : Score {
+    public override fun bonus(): Int = 1
+
+    public override suspend fun score(a: Int, b: Int, c: Int): Int {
+        log(5)
+        pauseNow()
+        return a * 100 + b * 10 + c
+    }
+}
+
+public suspend fun namedDefaults(): Int {
+    clear()
+    val kept = 7
+    defer { log(kept) }
+    val target: Score = ScoreKeeper()
+    val n = target.score(b = stage(1), a = stage(3))
+    return digits(n, kept)
+}
+
+public suspend fun localDefaults(): Int {
+    clear()
+    val kept = 7
+    defer { log(kept) }
+    suspend fun local(n: Int, extra: Int = if (n > 0) {
+        var value = n
+        val apply: suspend () -> Unit = { value = addDefault(value) }
+        apply()
+        value
+    } else 0): Int = digits(n, extra)
+
+    val first = local(stage(1))
+    log(4)
+    return first + local(2, 1) + kept
+}
+
+private suspend fun innerDefault(marker: Int, value: Int = if (marker > 0) {
+    defer { log(marker) }
+    stage(1)
+} else 0): Int = value
+
+private suspend fun outerDefault(enabled: Boolean, marker: Int, value: Int = if (enabled) {
+    defer { log(marker) }
+    innerDefault(3)
+} else 0): Int = value
+
+public suspend fun nestedDefaultCleanup(): Int {
+    clear()
+    defer { log(9) }
+    return outerDefault(true, 4)
+}
+
+private interface DeclaredCall {
+    fun bonus(): Int
+    suspend operator fun invoke(n: Int = stage(1) + bonus()): Int = n
+}
+
+private class InheritedCall : DeclaredCall {
+    public override fun bonus(): Int = 20
+    fun stage(n: Int): Int = n + 10
+}
+
+private class DelegatedCall(call: DeclaredCall) : DeclaredCall by call {
+    fun stage(n: Int): Int = n + 30
+}
+
+public suspend fun inheritedDefaultScope(): Int {
+    clear()
+    defer { log(9) }
+    val first = InheritedCall()
+    val second = DelegatedCall(first)
+    return first() + second()
+}
+
+private class Catalogue(var entry: Exchange<String>) {
+    operator fun get(index: Int): Exchange<String> {
+        log(2 + index)
+        return entry
+    }
+
+    operator fun set(index: Int, value: Exchange<String>) {
+        log(6 + index)
+        entry = value
+    }
+}
+
+public suspend fun genericWriteback(): Int {
+    clear()
+    val entries = Catalogue(Exchange("old"))
+    defer { log(entries.entry.item.length) }
+    val old = entries[0].replace("next") { text, scale ->
+        "$text-" + stage(3) * scale + "!"
+    }
+    return digits(old.length, entries.entry.item.length)
+}

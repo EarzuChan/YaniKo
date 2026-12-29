@@ -11,16 +11,34 @@ public fun setupCheck(): Int {
 
 public suspend fun later(): Int {
     val run = makeAction(2)
-    __yk_proto_yield()
+    pauseNow()
     return run(4)
 }
 
 public suspend fun cleanupOnly() {
     defer { record(5) }
-    __yk_proto_yield()
+    pauseNow()
 }
 
 public suspend fun independent(): Int {
-    __yk_proto_yield()
+    pauseNow()
     return 13
+}
+
+public suspend fun localClosure(): Int {
+    val read: () -> Int = { 13 }
+    pauseNow()
+    return read()
+}
+
+public suspend fun importedClosure(): Int {
+    val read: () -> Int = { events() }
+    pauseNow()
+    return read()
+}
+
+public suspend fun embeddedClosure(): Int {
+    val read: suspend () -> Int = { addDefault(2, 3) }
+    pauseNow()
+    return read()
 }

@@ -86,9 +86,11 @@ struct LogicalFunction {
     bool published = false;
     bool privateDependency = false;
     std::vector<std::pair<uint64_t, uint32_t>> slots;
+    std::vector<uint32_t> bridges;
 };
 std::string logicalTypeSpelling(const AstTypeName& type);
 Resolution declaredResolution(const LogicalFunction& fn, const AstTypeName& type);
+SymbolicType logicalParameterType(const LogicalFunction& fn, const AstParam& param);
 struct LogicalEdit {
     enum class Kind {
         ReturnInteger,
@@ -103,6 +105,10 @@ struct LogicalProgram {
     std::unordered_map<const AstFuncDecl*, uint32_t> index;
     std::vector<LogicalFunction> functions;
     std::vector<LogicalType> types;
+    bool hasProvider(const AstFuncDecl* decl) const {
+        auto it = index.find(decl);
+        return it != index.end() && functions.at(it->second).provider != INVALID_LIR_ID;
+    }
     std::unordered_map<const AstFuncDecl*, uint32_t> edits;
     std::unordered_set<const AstFuncDecl*> replacedBodies;
     uint32_t revision = 0;
@@ -121,7 +127,7 @@ public:
     LogicalBuilder(LogicalProgram& program, DiagnosticEngine& diag) : m_program(program), m_diag(diag) {}
     uint32_t declareUnit(const std::string& name);
     void restore(uint32_t id, const SymbolicExpr& replacement);
-    void install(uint32_t id, BodyEdit edit);
+    bool install(uint32_t id, BodyEdit edit);
     void prepend(uint32_t id, uint32_t provider, bool propagate);
     bool returnInteger(uint32_t id, int32_t value);
     bool testParameter(uint32_t id, uint32_t parameter, uint32_t typeParameter);

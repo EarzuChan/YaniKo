@@ -21,8 +21,23 @@ uint32_t LogicalBuilder::declareUnit(const std::string& name) {
     return id;
 }
 
-void LogicalBuilder::install(uint32_t id, BodyEdit edit) {
+bool LogicalBuilder::install(uint32_t id, BodyEdit edit) {
     auto& f = m_program.functions.at(id);
+    // 未实例化模板没有可交给 HIR 校验器的函数体，退出钩子仍须遵守 defer 的挂起边界
+    if (edit.op == YK_BODY_EXIT) {
+        auto suspends = [&](auto& self, const BuiltExpr& e) -> bool {
+            if (e.op == YK_BUILD_CALL && m_program.functions.at(e.target).declaration->isSuspend)
+                return true;
+            for (auto& arg : e.operands)
+                if (self(self, arg))
+                    return true;
+            return false;
+        };
+        if (suspends(suspends, edit.value)) {
+            m_diag.error(f.file, f.declaration->loc, "cannot call suspend function inside 'defer'");
+            return false;
+        }
+    }
     if (edit.op == YK_BODY_REPLACE) {
         f.layers.clear();
         m_program.replacedBodies.insert(f.declaration);
@@ -30,6 +45,7 @@ void LogicalBuilder::install(uint32_t id, BodyEdit edit) {
     }
     f.layers.push_back(std::move(edit));
     ++m_program.revision;
+    return true;
 }
 void LogicalBuilder::prepend(uint32_t id, uint32_t provider, bool propagate) {
     auto& f = m_program.functions.at(id);
@@ -52,7 +68,7 @@ Expr makeExpr(E kind, TypeId type, SourceLoc loc) {
 }
 
 uint32_t receiverCount(const LogicalFunction& f) {
-    return f.owner || f.declaration->hasReceiver ? 1u : 0u;
+    return receiverSlotCount(*f.declaration, f.owner != nullptr);
 }
 
 struct Context {
@@ -63,7 +79,7 @@ struct Context {
 };
 
 struct CallGraph {
-    TypeTable& types;
+    HirModule& mod;
     std::unordered_map<uint32_t, Context> contexts;
     std::unordered_map<uint32_t, const LogicalFunction*> sources;
     const LogicalFunction* enclosing = nullptr;
@@ -79,15 +95,24 @@ struct CallGraph {
         }
     }
     std::map<std::pair<uint64_t, uint32_t>, Context> slots;
-    const Context* target(const HirExpr& node) const {
-        if (node.kind == E::VirtualCall) {
-            auto it = slots.find({node.vcallIfaceHash, node.vcallSlotIdx});
+    const Context* target(uint32_t id, uint64_t hash, uint32_t slot) const {
+        if (hash) {
+            auto it = slots.find({hash, slot});
             return it == slots.end() ? nullptr : &it->second;
         }
-        if (node.kind != E::Call && node.kind != E::MethodCall)
-            return nullptr;
-        auto it = contexts.find(node.symbolId);
+        auto it = contexts.find(id);
         return it == contexts.end() ? nullptr : &it->second;
+    }
+    const Context* target(const HirExpr& node) const {
+        if (node.kind == E::VirtualCall || (node.kind == E::PropGetCall && node.isVirtualProp))
+            return target(INVALID_LIR_ID, node.vcallIfaceHash, node.vcallSlotIdx);
+        if (node.kind == E::Call || node.kind == E::MethodCall || node.kind == E::PropGetCall)
+            return target(node.symbolId, 0, 0);
+        auto id = mod.protocolTarget(node);
+        return id == INVALID_LIR_ID ? nullptr : target(id, 0, 0);
+    }
+    const Context* target(const HirImplicitSite& call) const {
+        return target(call.funcId, call.ifaceHash, call.slot);
     }
 };
 struct Binding {
@@ -126,11 +151,15 @@ template <class T> void supply(T& node, CallGraph& graph, const Binding* caller)
             auto* context = (fn.isFunctionReference && frefBody) ? graph.target(*frefBody) : nullptr;
             if (!context && caller && caller->context.propagate) {
                 walkHir(*fn.body, [&]<class N>(const N& n) {
-                    if constexpr (std::is_same_v<N, HirExpr>) {
-                        auto* target = graph.target(n);
+                    auto capture = [&](const auto& site) {
+                        auto* target = graph.target(site);
                         if (target && target->propagate && target->provider == caller->context.provider)
                             context = target;
-                    }
+                    };
+                    if constexpr (std::is_same_v<N, HirExpr>)
+                        capture(n);
+                    else if constexpr (std::is_base_of_v<HirImplicitCaller, N>)
+                        visitImplicitCalls(n, graph.mod, graph.mod.types, capture);
                     return !context;
                 });
             }
@@ -140,7 +169,7 @@ template <class T> void supply(T& node, CallGraph& graph, const Binding* caller)
                 supply(*fn.body, graph, nullptr);
                 return;
             }
-            auto& types = graph.types;
+            auto& types = graph.mod.types;
             auto old = node.closureEnvType;
             auto name = "__plugin_env_" + std::to_string(types.allTypes().size());
             std::vector<StructFieldInfo> fields;
@@ -175,17 +204,30 @@ template <class T> void supply(T& node, CallGraph& graph, const Binding* caller)
         } else
             supply(child, graph, caller);
     });
-    if constexpr (std::is_same_v<T, HirExpr>) {
+    if constexpr (std::is_base_of_v<HirImplicitCaller, T>) {
+        visitImplicitCalls(node, graph.mod, graph.mod.types, [&](const HirImplicitSite& call) {
+            if (auto* target = graph.target(call)) {
+                if (!node.implicitArgs)
+                    node.implicitArgs = std::make_unique<std::vector<HirImplicitArg>>();
+                auto physicalSlot = target->slot + (call.ifaceHash ? 1u : 0u);
+                node.implicitArgs->push_back({call.kind, call.index, physicalSlot, provide(graph, *target, caller, call.loc)});
+            }
+        });
+    } else if constexpr (std::is_same_v<T, HirExpr>) {
         auto* selected = graph.target(node);
         if (!selected)
             return;
         auto& target = *selected;
+        if (node.kind == E::PropGetCall)
+            node.kind = node.isVirtualProp ? E::VirtualCall : E::MethodCall;
+        // 虚调用参数下标不含接收者，默认值引用的符号编号却始终含接收者
+        auto paramSlot = target.slot + (node.kind == E::VirtualCall ? 1u : 0u);
         for (auto& a : node.callArgs) {
             if (a.paramIndex >= target.slot)
                 ++a.paramIndex;
             if (a.defaultSlot && a.value)
                 rewriteDefaultRefs(*a.value, [&](HirExpr& e) {
-                    if (e.kind == E::CallArgParamRef && e.symbolId >= target.slot)
+                    if (e.kind == E::CallArgParamRef && e.symbolId >= paramSlot)
                         ++e.symbolId;
                 });
         }
@@ -283,7 +325,7 @@ struct Materializer {
 } // namespace
 
 void materializeLayers(const LogicalProgram& program, HirModule& mod, DiagnosticEngine& diag) {
-    CallGraph graph{mod.types};
+    CallGraph graph{mod};
     graph.diagnostics = &diag;
     for (auto& fn : program.functions)
         for (auto id : fn.instances)
@@ -299,22 +341,31 @@ void materializeLayers(const LogicalProgram& program, HirModule& mod, Diagnostic
         }
         auto p = src.instances.front();
         auto type = mod.functions.at(p).returnType;
-        for (auto& key : fn.slots)
+        for (auto& key : fn.slots) {
             graph.slots.emplace(key, Context{0, p, type, fn.propagate});
+            mod.interfaceSlots.at(key.first).at(key.second).contextType = type;
+        }
         auto slot = receiverCount(fn);
-        for (auto id : fn.instances) {
+        auto bind = [&](uint32_t id) {
             auto& out = mod.functions.at(id);
             if (out.params.size() < slot || out.isNative || out.isExternal || out.isBuiltin) {
                 diag.error(fn.file, out.loc, "cannot change ABI of '" + out.name + "'");
-                return;
+                return false;
             }
             contexts.emplace(id, Context{slot, p, type, fn.propagate});
             shiftFunctionLocalSlots(out, slot);
-            out.params.insert(out.params.begin() + slot, HirParam{slot, out.loc, "$context", type});
+            out.params.insert(out.params.begin() + slot, HirParam{slot, out.loc, "$context", type, ExternalParamMode::Value, HirParam::Kind::Context});
             if (!out.logicalParamKeys.empty() && slot <= out.logicalParamKeys.size()) {
                 out.logicalParamKeys.insert(out.logicalParamKeys.begin() + slot, mod.types.logicalTypeKey(type, true));
             }
-        }
+            return true;
+        };
+        for (auto id : fn.instances)
+            if (!bind(id))
+                return;
+        for (auto id : fn.bridges)
+            if (!bind(id))
+                return;
     }
     for (auto& fn : program.functions)
         for (auto id : fn.instances) {
@@ -327,6 +378,7 @@ void materializeLayers(const LogicalProgram& program, HirModule& mod, Diagnostic
         }
     if (contexts.empty() && graph.slots.empty())
         return;
+    mod.hasPluginContexts = true;
     for (auto& type : mod.types.allTypes()) {
         for (auto& table : type.itable) {
             for (uint32_t i = 0; i < table.methodFuncIds.size(); ++i) {

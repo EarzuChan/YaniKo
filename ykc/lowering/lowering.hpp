@@ -13,14 +13,18 @@ public:
     LirModule lower(const HirModule& hir);
 
 private:
+    struct DoWhileEntry {
+        size_t deferCount;
+        uint32_t block;
+    };
+
     struct LoopTargets {
         uint32_t loopId = 0;
         uint32_t continueBlock = INVALID_LIR_ID;
         uint32_t breakBlock = INVALID_LIR_ID;
-        bool isDoWhile = false;
-        const HirExpr* doWhileCond = nullptr;
-        uint32_t doWhileBodyBB = INVALID_LIR_ID;
+        bool inDoWhileCondition = false;
         size_t deferScopeIndex = 0;
+        std::vector<DoWhileEntry>* doWhileEntries = nullptr;
     };
 
     struct InlineBlockTarget {
@@ -49,6 +53,7 @@ private:
         };
         std::vector<Projection> projections;
         uint32_t leaf = INVALID_LIR_ID;
+        size_t writebackStop = 0;
         size_t heapLeaf = SIZE_MAX;
         uint32_t heapObject = INVALID_LIR_ID;
         uint32_t heapOffset = INVALID_LIR_ID;
@@ -66,9 +71,10 @@ private:
         Storage storage;
     };
 
-    // 只在降级期间持有展开体的接收者绑定，退出语句和取消边共用同一个登记表
+    // 降级时按登记点绑定默认实参和内联接收者，退出语句和取消边共用同一个登记表
     struct ActiveDefer {
         const HirExpr* body;
+        const std::vector<uint32_t>* callParamSlots;
         const ReceiverBinding* inlineWriteback = nullptr;
         uint32_t cancelBlock = INVALID_LIR_ID;
     };
@@ -100,8 +106,14 @@ private:
 
     void runCleanup(const ActiveDefer& cleanup);
     uint32_t snapshotLocal(uint32_t local, const SourceLoc& loc);
+    void addImplicitArg(LirInst& call, uint32_t slot, const HirExpr& arg);
+    void addImplicitArg(LirInst& call, const HirImplicitArg* arg) {
+        if (arg)
+            addImplicitArg(call, arg->slot, *arg->value);
+    }
+    void lowerOperatorCall(const HirStmt& stmt, uint32_t lhs, uint32_t dst);
     ResolvedLValue resolveLValueOnce(const HirLValue& lv, LValueAccess access = LValueAccess::ReadModify);
-    uint32_t readProjection(const HirLValueStep& step, TypeId type, const ResolvedLValue::Projection& projection, uint32_t value = INVALID_LIR_ID);
+    uint32_t readProjection(const HirLValue& lv, size_t index, const ResolvedLValue::Projection& projection, uint32_t value = INVALID_LIR_ID);
     void writeLValueChain(const ResolvedLValue& target, uint32_t leaf, const SourceLoc& loc);
     void writeReceiver(const ReceiverBinding& receiver, const SourceLoc& loc);
     YK_NOINLINE uint32_t lowerMutatingCall(const HirExpr& expr, const ResolvedLValue* prepared = nullptr, uint32_t okValue = INVALID_LIR_ID);
@@ -114,6 +126,7 @@ private:
     YK_NOINLINE void lowerIncDecStmt(const HirStmt& stmt);
     YK_NOINLINE void lowerWhileStmt(const HirStmt& stmt);
     YK_NOINLINE void lowerDoWhileStmt(const HirStmt& stmt);
+    void jumpToDoWhileCondition(const LoopTargets& loop, const SourceLoc& loc);
     YK_NOINLINE void lowerForStmt(const HirStmt& stmt);
     YK_NOINLINE void lowerForRangeStmt(const HirStmt& stmt, uint32_t iterVal, TypeId iterType);
     YK_NOINLINE void lowerForArrayStmt(const HirStmt& stmt, uint32_t iterVal, TypeId iterType);
@@ -123,7 +136,7 @@ private:
     YK_NOINLINE void lowerForArrayListStmt(const HirStmt& stmt, uint32_t iterVal, TypeId iterType);
     YK_NOINLINE void lowerForStringStmt(const HirStmt& stmt, uint32_t iterVal);
     YK_NOINLINE void lowerForIteratorStmt(const HirStmt& stmt, uint32_t iterVal, TypeId iterType);
-    void lowerDestructure(bool isVal, const std::vector<HirDestructureBinding>& items, uint32_t srcLocal, const SourceLoc& loc);
+    void lowerDestructure(const HirStmt& stmt, uint32_t srcLocal);
     void lowerLocalFunc(const HirFunction& lf);
     uint32_t lowerLiftedFunc(const HirFunction& lf);
     uint32_t lowerExpr(const HirExpr& expr);
@@ -163,9 +176,10 @@ private:
     YK_NOINLINE uint32_t lowerIf(const HirExpr& expr);
     YK_NOINLINE uint32_t lowerWhen(const HirExpr& expr);
     YK_NOINLINE uint32_t lowerBlock(const HirExpr& expr, uint32_t loopIdForScope = INVALID_LIR_ID);
-    YK_NOINLINE uint32_t lowerEquals(uint32_t lhsLocal, uint32_t rhsLocal, TypeId type, const SourceLoc& loc);
-    YK_NOINLINE uint32_t lowerHashCode(uint32_t valLocal, TypeId type, const SourceLoc& loc);
-    YK_NOINLINE uint32_t lowerToString(uint32_t valLocal, TypeId type, const SourceLoc& loc);
+    bool emitObjectProtocol(const HirExpr& site, const SourceLoc& loc, HirObjectProtocol protocol, TypeId type, uint32_t dst, uint32_t receiver, uint32_t other = INVALID_LIR_ID);
+    YK_NOINLINE uint32_t lowerEquals(const HirExpr& site, uint32_t lhsLocal, uint32_t rhsLocal, TypeId type, const SourceLoc& loc);
+    YK_NOINLINE uint32_t lowerHashCode(const HirExpr& site, uint32_t valLocal, TypeId type, const SourceLoc& loc);
+    YK_NOINLINE uint32_t lowerToString(const HirExpr& site, uint32_t valLocal, TypeId type, const SourceLoc& loc);
     YK_NOINLINE uint32_t lowerTypeCheckValue(uint32_t srcLocal, TypeId srcType, TypeId targetType, int32_t enumVarOrd, bool isNegated, const SourceLoc& loc, const HirExpr* witnessExpr = nullptr, bool witnessSiteNullable = false);
     YK_NOINLINE uint32_t lowerIsNullCheck(uint32_t srcLocal, TypeId srcType, const SourceLoc& loc);
     YK_NOINLINE uint32_t lowerSafeMemberOrCall(const HirExpr& expr);

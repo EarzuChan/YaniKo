@@ -1,0 +1,25 @@
+namespace coro_io
+
+public suspend fun withOffset(seed: Int, delta: Int = seed + 1): Int {
+    pauseNow()
+    return seed + delta
+}
+
+public interface Score {
+    fun bonus(): Int
+    suspend fun score(a: Int, b: Int, c: Int = when (val seed = a + b) {
+        0 -> 0
+        else -> withOffset(seed) + bonus()
+    }): Int
+}
+
+public inline suspend fun addDefault(n: Int, extra: Int = withOffset(n + 1)): Int = n + extra
+
+public struct Exchange<T>(public var item: T) {
+    public inline mutating suspend fun replace(next: T, scale: Int = withOffset(1), transform: (T, Int) -> T): T {
+        val before = item
+        item = next
+        item = transform(before, scale)
+        return before
+    }
+}

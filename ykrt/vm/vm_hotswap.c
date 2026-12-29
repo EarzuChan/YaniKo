@@ -756,37 +756,10 @@ YkStatus ykvm_hot_replace_modules(YkSpace* space, void* vm_state, const YkByteco
         YkVmModule* mod = item->new_mod;
 
         YkBoundNative* natives = NULL;
-        if (mod->native_count > 0u) {
-            natives = (YkBoundNative*)calloc(mod->native_count, sizeof(YkBoundNative));
-            if (natives == NULL) {
-                vm_hs_free_batch_precommit(space, &batch);
-                ykrt_space_set_error(space, "out of memory allocating native table");
-                return YK_ERR_OOM;
-            }
-        }
-        YkStatus hst = ykrt_space_validate_and_bind_host_contracts(space, mod->name, mod->host_type_count, mod->host_types, mod->native_count, mod->natives, natives);
+        YkStatus hst = ykvm_bind_natives(space, mod, &natives);
         if (hst != YK_OK) {
-            ykrt_release_bound_natives(natives, mod->native_count);
-            free(natives);
             vm_hs_free_batch_precommit(space, &batch);
             return hst;
-        }
-
-        for (uint32_t gi = 0u; gi < mod->global_count; ++gi) {
-            if (mod->global_descs != NULL && mod->global_descs[gi].is_native_val != 0u) {
-                const YkTypeDesc* gtd = &mod->types[mod->global_type_indices[gi]].desc;
-                uint8_t g_is_ref = (uint8_t)(ykrt_is_ref_kind(gtd->kind) ? 1u : 0u);
-                uint32_t g_size = g_is_ref ? (uint32_t)sizeof(void*) : (gtd->size > 0u ? gtd->size : 1u);
-                uint64_t g_ref_tid = g_is_ref ? vm_expected_ref_type_id(gtd) : 0ULL;
-                YkStatus vst = ykrt_space_validate_native_val_slot(space, mod->name, mod->global_descs[gi].native_name, mod->global_descs[gi].type_sig, g_size, g_is_ref, mod->global_descs[gi].allows_null, g_ref_tid, mod->host_type_count,
-                                                                   mod->host_types);
-                if (vst != YK_OK) {
-                    ykrt_release_bound_natives(natives, mod->native_count);
-                    free(natives);
-                    vm_hs_free_batch_precommit(space, &batch);
-                    return vst;
-                }
-            }
         }
 
         void** externals = NULL;

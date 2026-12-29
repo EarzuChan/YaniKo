@@ -8,6 +8,126 @@ public fun <T : AnyRef> remember(x: AnyRef) {
 
 public suspend fun resumeSaved(): Int {
     val check = checkSaved
-    __yk_proto_yield()
+    pauseNow()
     return check()
+}
+
+public suspend fun readAfterPause(): Int {
+    pauseNow()
+    return checkSaved()
+}
+
+public suspend fun cleanAfterPause() {
+    defer { record(checkSaved()) }
+    pauseNow()
+}
+
+public suspend fun pastCheck(): Int {
+    val n = checkSaved()
+    pauseNow()
+    return n
+}
+
+struct CheckBox(val run: () -> Int)
+var savedBox = CheckBox({ 0 })
+var optionalBox: CheckBox? = null
+
+object CheckObject {
+    var run: () -> Int = { 0 }
+}
+
+public fun copyCheck(): Int {
+    savedBox = CheckBox(checkSaved)
+    optionalBox = savedBox
+    CheckObject.run = checkSaved
+    return 1
+}
+
+public fun clearCheck(): Int {
+    checkSaved = { 3 }
+    return 3
+}
+
+public suspend fun readBox(): Int {
+    pauseNow()
+    return savedBox.run()
+}
+
+public suspend fun readOptionalBox(): Int {
+    pauseNow()
+    val value = optionalBox ?: return -1
+    return value.run()
+}
+
+public suspend fun readObject(): Int {
+    pauseNow()
+    return CheckObject.run()
+}
+
+val indirect: () -> Int = { checkSaved() }
+val unrelated: () -> Int = { 37 }
+
+public suspend fun readIndirect(): Int {
+    pauseNow()
+    return indirect()
+}
+
+public suspend fun readUnrelated(): Int {
+    pauseNow()
+    return unrelated()
+}
+
+interface CheckReader {
+    fun read(): Int
+    fun plain(): Int
+}
+
+class SavedReader : CheckReader {
+    public override fun read(): Int = checkSaved()
+    public override fun plain(): Int = 37
+}
+
+class PlainReader : CheckReader {
+    public override fun read(): Int = 37
+    public override fun plain(): Int = 41
+}
+
+val savedReader: CheckReader = SavedReader()
+val plainReader: CheckReader = PlainReader()
+
+public suspend fun readVirtual(): Int {
+    pauseNow()
+    return savedReader.read()
+}
+
+public suspend fun readPlainVirtual(): Int {
+    pauseNow()
+    return plainReader.read()
+}
+
+public suspend fun readOtherSlot(): Int {
+    pauseNow()
+    return savedReader.plain()
+}
+
+fun readArgument(reader: CheckReader): Int = reader.read()
+
+public suspend fun readEscapedSlot(): Int {
+    pauseNow()
+    val receiver = savedReader
+    return receiver.plain() + readArgument(receiver)
+}
+
+fun initialCheck(): Int {
+    record(7)
+    return checkSaved()
+}
+
+object OnceReader {
+    val initial = initialCheck()
+}
+
+public suspend fun readOnce(): Int {
+    pauseNow()
+    return OnceReader.initial
 }

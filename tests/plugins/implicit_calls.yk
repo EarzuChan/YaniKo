@@ -1,0 +1,92 @@
+annotation class Trace
+
+class Ticket(val id: Int)
+
+var issued = 0
+var events = ""
+
+fun clear() {
+    issued = 0
+    events = ""
+}
+
+fun context(): Ticket {
+    issued++
+    events = events + "p"
+    return Ticket(issued)
+}
+
+fun enter(t: Ticket) { events = events + "e" + t.id }
+fun leave(t: Ticket) { events = events + "l" + t.id }
+
+fun argument(): Int {
+    events = events + "r"
+    return 2
+}
+
+struct Count(val n: Int) {
+    @Trace operator fun plus(delta: Int): Count = Count(n + delta)
+    @Trace operator fun inc(): Count = Count(n + 1)
+}
+
+class Box(var item: Count) {
+    @Trace operator fun get(i: Int): Count = item
+    @Trace operator fun set(i: Int, value: Count) { item = value }
+}
+
+class Cell<T : AnyRef>(var item: T) {
+    @Trace operator fun get(i: Int): T = item
+    @Trace operator fun set(i: Int, value: T) { item = value }
+}
+
+@Trace
+inline fun <T : AnyRef> swap(cell: Cell<T>, value: T): T {
+    val old = cell[0]
+    cell[0] = value
+    return old
+}
+
+class State(var item: Int) {
+    @Trace operator fun getValue(): Int = item
+    @Trace operator fun setValue(value: Int) { item = value }
+}
+
+class ItemPair(val n: Int) {
+    @Trace operator fun component1(): Int = n
+    @Trace operator fun component2(): Int = n + 1
+}
+
+class Items {
+    var n = 0
+
+    @Trace operator fun iterator(): Items = this
+    @Trace operator fun hasNext(): Boolean = n == 0
+    @Trace operator fun next(): ItemPair {
+        n++
+        return ItemPair(n)
+    }
+}
+
+fun main(): Int {
+    val box = Box(Count(1))
+    box[0] += argument()
+    if (box.item.n != 3 || events != "pe1l1pre2l2pe3l3") return 1
+    clear()
+    box[0]++
+    if (box.item.n != 4 || events != "pe1l1pe2l2pe3l3") return 2
+    clear()
+    box[0] = Count(argument())
+    if (box.item.n != 2 || events != "rpe1l1") return 3
+    clear()
+    val cell = Cell("old")
+    if (swap(cell, "new") != "old" || cell.item != "new" || events != "pe1e1l1e1l1l1") return 4
+    clear()
+    var current by State(1)
+    current += argument()
+    if (current != 3 || events != "pe1l1rpe2l2pe3l3") return 5
+    clear()
+    var total = 0
+    for ((a, b) in Items()) total += a + b
+    if (total != 3 || events != "pe1l1pe2l2pe3l3pe4l4pe5l5pe6l6") return 6
+    return 42
+}

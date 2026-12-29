@@ -50,12 +50,9 @@
 
 | 类别 | 列表 |
 | --- | --- |
-| 硬关键字（不可作标识符） | `fun` `val` `var` `const` `struct` `class` `enum` `interface` `object` `companion` `typealias` `namespace` `import` `if` `else` `when` `for` `in` `while` `break` `continue` `return` `defer` `is` `as` `null` `true` `false` `this` |
+| 硬关键字（不可作标识符） | `fun` `val` `var` `const` `struct` `class` `enum` `interface` `object` `companion` `typealias` `namespace` `import` `if` `else` `when` `for` `in` `while` `break` `continue` `return` `defer` `is` `as` `null` `true` `false` `this` `suspend` |
 | 软关键字（仅特定位置有意义） | `public` `internal` `private` `override` `data` `sealed` `mutating` `operator` `infix` `inline` `noinline` `crossinline` `vararg` `lateinit` `constructor` `annotation` `by` `get` `set` `init` `field` `it` `where` |
 | 保留（暂不使用，不可作标识符） | `try` `catch` `throw` `finally` `super` `open` `abstract` `reified` `protected` `new` `unsafe` |
-| 原型保留（不可作标识符） | `suspend` |
-
-`suspend` 在 M7.0-B 原型中修饰函数声明与函数类型，尚未成为正式发行能力。详见 [§7.4](#74-协程与挂起m7-目标语义尚未开放)。
 
 `yield`、`async` 和 `await` 是普通标识符，允许用户声明、导入与遮蔽。调用按现有规则解析，名称本身没有挂起语义。
 
@@ -184,12 +181,15 @@ inline fun <T> T.also(block: (T) -> Unit): T { block(this); return this }
 
 - 块体函数省略返回类型时为 `Unit`；表达式体函数可推断返回类型，但 `public` 函数必须显式写出（`Unit` 除外）。
 - 默认实参在声明处解析名称，可引用前序参数和合法接收器。省略该实参时，在调用点用本次调用的逻辑类型实参求值。
-- 支持按参数类型重载；默认参数导致调用有歧义时编译报错。
+- 支持按参数类型重载。直接调用时，先在适用的同名非泛型声明中决议。全部不匹配时才考虑泛型声明。多个适用的非泛型重载无法消除歧义时编译报错，默认参数导致的歧义同样报错。选定声明后再检查挂起上下文，不因缺少挂起能力改选其他重载。
+- 当 `f` 同时是可见函数名和一个靠扩展 `operator fun invoke` 才能调用的值时，`f(...)` 优先选择适用的同名函数，全部不匹配才尝试扩展 `invoke`。要直接调用扩展可写 `f.invoke(...)`。函数值和自带成员 `invoke` 的值仍按原有规则决议。
 - **字面量参与重载**：实参是无后缀字面量且多个重载都能接受时，按 Kotlin 规则优先选默认类型：整数优先 `Int`，其次 `Long`；浮点优先 `Double`。例如同时有 `f(x: Byte)` 与 `f(x: Int)` 时，`f(1)` 选 `f(x: Int)`。
 - 具名参数必须写在所有位置参数之后。
 - 允许局部函数（等同于闭包）。
 - 函数参数不可重新赋值；`struct` 参数按值传入，函数内不能修改，也不能对它调用 `mutating fun`。
-- **`vararg`**：`fun sum(vararg xs: Int): Int`，函数内 `xs` 的类型是 `List<T>`（底层以定长 `Array<T>` 承载，每次调用新建）。每个函数最多一个 `vararg` 参数，只能是最后一个参数，或位于尾随 Lambda 参数之前。调用时可用 `*xs` 展开已有 `List<T>`（含 `Array<T>`）、`Slice<T>` 或 `MutableSlice<T>`。
+- **`vararg`**　`fun sum(vararg xs: Int): Int` 在函数内把 `xs` 视为 `List<Int>`。每个函数最多一个变长参数，只能放在末尾或紧接尾随函数形参之前。直接调用时，以定长 `Array<T>` 新建参数列表。可用 `*xs` 展开已有 `List<T>`（含 `Array<T>`）、`Slice<T>` 或 `MutableSlice<T>`。
+  - 局部函数、成员、扩展和接口方法均遵守这项规则，同步和挂起一致。取得函数引用后，按函数类型传入一份 `List<T>`。
+  - 接口重写必须保留 `vararg` 的位置和元素类型。继承、默认实现和委托转发都保留这项要求。`vararg xs: T` 与普通形参 `xs: List<T>` 不能互相实现。
 - **`infix fun`**：`infix fun Vec2.dot(o: Vec2): Float`，可写成 `a dot b`。必须是成员函数或扩展函数，恰好一个参数，不能带默认值，也不能是 `vararg`。
 - **`inline fun`**：
   - 调用处展开函数体；函数类型参数传入的 Lambda 也一并展开，不创建闭包。
@@ -352,7 +352,7 @@ enum Result<T, E> {
 
 ### 5.2 运算符重载白名单
 
-只能用 `operator fun` 重载下列名字，其他运算符不可重载（位运算是普通中缀函数，自定义类型直接声明 `infix fun and(...)` 即可）：
+只能用 `operator fun` 重载下列名字。重写接口方法和通过 `by` 委托转发时都继承对应的 `operator` 资格，无需重复标记。同步和挂起方法遵循同一规则。接口和实现类都可用 `x()` 调用符合条件的 `invoke`。经多个接口继承同一个签名时，只要其中一个声明具有该资格，合并后的方法也具有。其他同名重载各自判定。位运算是普通中缀函数，自定义类型可直接声明 `infix fun and(...)`。
 
 | 函数 | 对应写法 |
 | --- | --- |
@@ -437,9 +437,11 @@ fun draw() {
 - `defer` 块内不能使用 `return`、`break`、`continue` 或后缀 `?` 跳出块外。
 - YaniKo 没有析构函数。确定性释放靠 `defer`；标准库在其上提供 Kotlin 的 `inline fun <T : AutoCloseable, R> T.use(block: (T) -> R): R`，因为是泛型约束加内联，struct 也能用且不装箱。
 
-### 7.4 协程与挂起（M7 目标语义，尚未开放）
+<a id="74-协程与挂起m7-目标语义尚未开放"></a>
 
-本节规定 M7 的目标行为。当前发行能力仍以普通函数为限。[M7.0-B 原型](./proj/m7.md)可编译以下语法，调度和等待仅供内部验证。
+### 7.4 协程与挂起
+
+宿主可以按名称启动符合宿主导出条件的公开顶层挂起函数，也可以启动脚本交出的挂起函数值，并在创建任务的线程上驱动、恢复和取消任务。普通入口 `main` 和测试入口必须同步。结构化任务与协程标准库另见 [M7 任务书](./proj/m7.md)。
 
 ```yaniko
 fun readCached(): Int = 42
@@ -461,18 +463,22 @@ suspend fun example(): Int {
 - Lambda 可从期望的挂起函数类型获得挂起上下文。创建或传递挂起函数值本身不会挂起。调用挂起函数或挂起函数值必须处在挂起上下文。普通函数和普通闭包不能仅因外层调用者可挂起就获得此能力。
 - 在挂起上下文中，作为普通 `inline` 函数实参且直接展开到该上下文的 Lambda 可以挂起，包括 `use { ... }` 的业务体。此例外不改变参数类型，不适用于 `noinline`、`crossinline`、逃逸或转交普通闭包的代码。不能证明直接展开时拒绝。非局部返回仍按 §6。
 - 构造、单例与模块初始化、`defer` 及 `use` 的关闭操作、原生回调等同步边界不能直接挂起，内联不得绕过。上述非法调用均为编译错误。宿主异步操作须先返回，再由调度者恢复脚本。
-
-**M7.0-B 原型的补充约定**
-
 - 同名同形参的函数不能仅凭声明上的 `suspend` 重载。形参本身是不同函数类型时，按通常的形参类型规则处理。接口方法与实现的挂起能力必须一致。
 - 没有期望类型的普通 Lambda 不会从函数体反推挂起能力。没有 `suspend` Lambda 字面量语法。直接内联的例外只授权展开点，不改变普通函数值的类型。
-- 非内联 `mutating suspend fun` 暂不支持。内联可变接收者按 §4.3 求值。在所有实参求值成功、进入方法体时登记必要的写回。在求值接收者或实参时取消，不触发该方法的写回。
+- §5.2 中只有 `operator fun invoke` 可以声明为挂起函数。其他隐式调用协议保持同步。只有挂起函数的默认实参可以挂起，省略时按 §4.2 在调用点求值。
+- `mutating suspend fun` 只允许能证明直接展开的 `inline` 形式。可变接收者按 §4.3 求值。在所有实参求值成功、进入方法体时登记必要的写回。在求值接收者或实参时取消，不触发该方法的写回。
 - 挂起前已成立的智能转换只在绑定稳定时继续有效。参数、局部 `val`、未被捕获且未改写的局部 `var` 与这些稳定根上的不可变存储属性可以保留。被闭包共享的可变绑定需要重新检查。
+
+**借用与原生调用**
+
+- 值和仍由 GC 保活的对象可以跨挂起。对字段、数组或切片的访问保留已选定的所有者和下标。不得把已退出调用的栈地址或宿主临时借用延续到恢复时。
+- `@External` 调用本身同步。所有实参求值完成后才为调用准备临时指针。`memScope` 业务体可按直接内联规则挂起，作用域尚未退出时由它固定的缓冲仍然有效。`NInt` / `NUInt` 裸地址本身不能保活对象，外部地址的有效期由提供者保证。见 [B11-1](./adr/batch11/1：跨挂起借用与可变接收者.md)。
+- `@Native("name") suspend fun` 由宿主专门的挂起绑定实现，可以同步返回、主动让出、等待定时到期或等待异步完成。原生调用必须先返回，工作线程只投递独立结果。创建任务的线程按声明转换并核验结果，随后继续脚本。普通 `@Native` 与挂起绑定不能互换，签名与实际值遵守 §9。见 [B11-2](./adr/batch11/2：挂起原生函数与宿主契约.md)。
 
 **等待与退出**
 
 - 真正等待才交还执行权。恢复后从挂起点继续，已经完成的求值与副作用不重复。挂起不退出作用域，不执行 `defer`。同一空间中的其他任务可在此期间修改共享状态。
-- 协程只在创建线程恢复。完成通知本身不进入脚本。取消采用协作方式，不抢占正在执行的普通代码。原型在进入让出或等待原语及恢复消费前检查取消，纯计算循环没有隐式取消点。恢复消费结果之前若同时观察到取消和完成，取消优先。
+- 协程只在创建线程恢复。完成通知本身不进入脚本。取消采用协作方式，不抢占正在执行的普通代码。在让出、等待及恢复消费前检查取消，纯计算循环没有隐式取消点。恢复消费结果之前若同时观察到取消和完成，取消优先。
 - 任务在取消点观察到取消后结束，不执行后续业务代码。由内向外退出活动作用域，按登记逆序各执行一次仍待执行的 `defer`，包括 `use` 的关闭。保留内联可变接收者写回，使外层清理看到写回结果。重复取消不重复清理。清理本身触发 `panic` 时适用 §7.2。
 - 挂起状态与热替换的关系见 §10。
 
@@ -526,6 +532,7 @@ suspend fun example(): Int {
 
 `@External` 的类型与传递规则：
 
+- `vararg` 在入口接收 `List<T>`，不能用于 `@External` 参数。传递连续元素时应按目标函数的签名显式声明数组或切片和指针传递属性。
 - **外部兼容纯值类型**：仅限基础标量（`Byte`~`Long`、`UByte`~`ULong`、`NInt`、`NUInt`、`Float`、`Double`、`Boolean`、`Char`；返回类型另含 `Unit`），以及字段递归全为外部兼容类型的非空 `struct` 与 `InlineArray<T, N>`。含任何 GC 引用（`String`、`class`、闭包）、接口、可空值类型或 `enum` 的类型不得跨过 `@External`（经 `@WideString` / `@CString` 传递的 `String` 与经 `@Pointer` / `@MutablePointer` 传递的外部兼容元素 `Array` / 切片除外）；裸 `String` / `String?` 不得作为未标 `@WideString` / `@CString` 的参数或返回值。
 - **句柄、指针与按值 `struct`**：不透明句柄（如 `HWND`、`HANDLE`）与裸指针统一用 `NInt` / `NUInt`（`0` 为空指针）。按值传参或按值返回的外部兼容 `struct` 大小不得超过 16 字节（超出须改用 `@Pointer` / `@MutablePointer`）；`InlineArray<T, N>` 只经 `@Pointer` / `@MutablePointer` 传首地址。
 - **`@Pointer` 与 `@MutablePointer`**：
@@ -535,7 +542,7 @@ suspend fun example(): Int {
 - **可见性与跨模块**：`@Native` 与 `@External` 函数同样遵循常规可见性（`public` / `internal` / `private` 及 `@PublishedApi`），跨模块调用保持完整参数语义（含 `@MutablePointer` 写回）。
 - **作用域内存固定与裸指针辅助（`std.ffi`）**：针对 C 结构体字段内嵌裸指针、原生函数返回裸字符串指针或映射裸地址读写场景，显式 `import std.ffi.*` 后可使用 `memScope { ... }`（提供 `wideString(s)`、`cString(s)`、以及仅限外部兼容纯值类型 `T` 的 `pin(arrayOrSlice)` 与 `pinValue(v)`，返回在当前块内保活有效的 `NInt` 首地址，`null` 返回 `0`；块退出后 `MemScope` 立即失效，再次调用其方法触发 `panic`），以及 `readWideString`、`readCString`、`readBytes`、`writeBytes`（见 [B6-4](./adr/batch6/4：双层FFI模型与std.ffi作用域内存固定.md)）。上述 `std.ffi` 能力仅在宿主已为所在空间开启 `@External` 时可用，未开启时调用触发 `panic`。
 - **原生函数指针回调（`std.ffi`）**：显式 `import std.ffi.*` 后，可通过 `nativeCallback(fn)`（蹦床槽耗尽时 `panic`）或 `tryNativeCallback(fn)`（返回 `Result<NativeCallback<F>, CallbackError>`）将函数值包装为 `NativeCallback<F>`（实现 `AutoCloseable`，提供 `val address: NInt`、`val isClosed: Boolean` 与幂等的 `override fun close()`；关闭后读取 `address` 触发 `panic`，见 [B8-6](./adr/batch8/6：双模原生回调、非拥有槽生命周期与线程边界.md)）：
-  - **签名限制**：`F` 须为非可空、不带接收器的函数类型 `(P1, ..., Pn) -> R`（禁止以未具体化的泛型类型参数绕过，也禁止取未特化的 `::nativeCallback` / `::tryNativeCallback` 函数引用）；所有参数类型 `Pi` 与返回类型 `R` 均须为 `@External` 外部兼容纯值类型（按值 `struct` 大小不超过 16 字节，`R` 另可为 `Unit`）。外部 C 传入的字符串或大结构体指针在回调签名中统一写 `NInt`，并在回调体内配合 `readWideString`、`readCString`、`readBytes`、`writeBytes` 读写；函数类型参数不支持 `@WideString`、`@Pointer` 等互操作属性。
+  - **签名限制**：`F` 须为非可空、不带接收器的普通函数类型 `(P1, ..., Pn) -> R`（禁止 `suspend`，禁止以未具体化的泛型类型参数绕过，也禁止取未特化的 `::nativeCallback` / `::tryNativeCallback` 函数引用）；所有参数类型 `Pi` 与返回类型 `R` 均须为 `@External` 外部兼容纯值类型（按值 `struct` 大小不超过 16 字节，`R` 另可为 `Unit`）。外部 C 传入的字符串或大结构体指针在回调签名中统一写 `NInt`，并在回调体内配合 `readWideString`、`readCString`、`readBytes`、`writeBytes` 读写；函数类型参数不支持 `@WideString`、`@Pointer` 等互操作属性。
   - **保活与注销契约**：`NativeCallback<F>` 句柄是回调生命周期的所有者。**只要外部 C / Win32 代码仍可能使用某回调地址，YaniKo 代码就必须持续强引用对应的 `NativeCallback` 句柄**（仅保存 `address: NInt` 整数不构成保活；句柄不可达时底层槽位会被 GC 兜底注销）。同步回调推荐配合 `use { cb -> ... }`；长期异步回调（如 `WndProc`）须由生命周期足够长的对象持有句柄，且必须先在外部系统解除注册并确保不再发生调用后再执行 `close()`。
   - **权限、线程与 `panic`**：仅在宿主已为所在空间开启 `@External` 时可用，未开启时调用触发 `panic`。回调默认绑定创建时的注册线程，允许同线程重入，拒绝其他系统线程擅自经回调进入空间。裸 C / Win32 回调内发生未被更内层宿主受保护入口捕获的 `panic` 时，打印源码调用栈并调用 `panic_hook` 后直接终止进程。
 
@@ -543,7 +550,7 @@ suspend fun example(): Int {
 
 热替换允许改变行为、增加独立声明，同时保留已有状态和调用契约（[B8-14](./adr/batch8/14：热替换只接受可证明兼容的更新.md)）。只有以字节码加载的模块可以被替换。宿主仅在空间当前活动调用栈上没有 YaniKo 帧的安全点执行替换。AOT 模块可经导入调用新版，不能被热替换。
 
-M7 原型保留本节的静态预检。给现有函数增删 `suspend`、改变形参或返回值中函数类型的挂起能力，均属签名变化。提交前另检查暂停的调用链。若本批触及恢复或清理所需的执行版本或依赖，或无法证明无关，则在物化、构造和初始化前整批拒绝。能证明无关的更新仍按本节处理。恢复状态不迁移。拒绝后可在原位置恢复或取消，依赖解除后可重试。
+给现有函数增删 `suspend`、改变形参或返回值中函数类型的挂起能力，均属签名变化。提交前另检查暂停的调用链。若本批触及恢复或清理所需的执行版本或依赖，或无法证明无关，则在物化、构造和初始化前整批拒绝。能证明无关的更新仍按本节处理。恢复状态不迁移。拒绝后可在原位置恢复或取消，依赖解除后可重试。
 
 ### 10.1 整批预检
 

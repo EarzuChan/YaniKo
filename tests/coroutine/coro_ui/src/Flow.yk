@@ -1,0 +1,207 @@
+namespace coro_ui
+
+import std.ffi.*
+
+public suspend fun branches(): Int {
+    clear()
+    val selected = stage(1) == 2 && stage(8) == 3 || stage(3) == 3 && (stage(5) == 5 || stage(7) == 7)
+    return when {
+        !selected -> -1
+        "${stage(7)}-${outcome()}" == "7-12345678" -> 9
+        else -> 0
+    }
+}
+
+public suspend fun labelledLoops(): Int {
+    clear()
+    defer { log(9) }
+    outer@ for (i in 1..3) {
+        defer { log(i) }
+        for (c in "2😀") {
+            defer { log(if (c == '2') 2 else 4) }
+            pauseNow()
+            if (i == 1) continue@outer
+            if (c != '2') break@outer
+        }
+    }
+    return outcome()
+}
+
+private suspend fun optional(): Int? {
+    defer { log(8) }
+    Tracked(7).use {
+        defer { log(6) }
+        val value: Int? = if (stage(1) == 1) null else 5
+        return value?
+    }
+    return -1
+}
+
+public suspend fun propagateNull(): Int {
+    clear()
+    return optional() ?: stage(3)
+}
+
+private suspend fun takeResult(): Result<Int, String> {
+    val boxes = arrayOf(Counter(1))
+    defer { log(boxes[0].n) }
+    boxes[0].around {
+        Tracked(7).use {
+            defer { log(6) }
+            val result: Result<Int, String> = Err("bad-" + stage(1))
+            val n = result?
+            log(n)
+        }
+    }
+    return Ok(0)
+}
+
+public suspend fun propagateError(): Int {
+    clear()
+    return when (val r = takeResult()) {
+        is Ok -> -1
+        is Err -> r.error.length
+    }
+}
+
+private class Broken : AutoCloseable {
+    public override fun close() {
+        log(6)
+        panic("resource close failed")
+    }
+}
+
+public suspend fun panicOnClose(): Int {
+    clear()
+    defer { log(9) }
+    Tracked(8).use {
+        Broken().use {
+            defer { log(5) }
+            stage(1)
+        }
+    }
+    return 0
+}
+
+private var closedScope: MemScope? = null
+
+public fun afterClose(): Int {
+    val scope = closedScope!!
+    closedScope = null
+    scope.cString("expired")
+    return 0
+}
+
+public suspend fun pinnedScope(): Int {
+    clear()
+    defer { log(9) }
+    return memScope {
+        val text = cString("text-" + outcome())
+        val wide = wideString("box-" + outcome())
+        val data = pin(arrayOf(3u, 7u).slice(1, 1))
+        val number = pinValue(12u)
+        defer {
+            closedScope = this
+            log(readWideString(wide)!!.length)
+        }
+        pauseNow()
+        val size = readCString(text)!!.length
+        log(1)
+        pauseNow()
+        readBytes(number, 1)[0].toInt() + size + readBytes(data, 1)[0].toInt()
+    }
+}
+
+private suspend fun mark(n: Int): Int {
+    log(n)
+    pauseNow()
+    return n
+}
+
+public suspend fun repeatCondition(): Int {
+    clear()
+    defer { log(9) }
+    var n = 2
+    do {
+        log(1)
+        defer { log(7) }
+    } while (if (mark(n) == 2) {
+        defer { log(5) }
+        pauseNow()
+        n++
+        continue
+    } else false)
+    return outcome()
+}
+
+public suspend fun repeatEarlyCondition(): Int {
+    clear()
+    defer { log(9) }
+    var n = 2
+    var round = 0
+    outer@ do {
+        round++
+        defer { log(7) }
+        if (round == 1) {
+            defer { log(1) }
+            continue@outer
+        }
+        defer { log(8) }
+    } while (if (mark(n) == 2) {
+        defer { log(5) }
+        n++
+        continue@outer
+    } else round < 2)
+    return outcome()
+}
+
+private suspend fun group(n: Int): Array<Int> = arrayOf(mark(n), n + 1)
+
+private fun combine(seed: Int, vararg numbers: Int): Int = digits(numbers[0], seed)
+
+public suspend fun namedVararg(): Int {
+    clear()
+    defer { log(9) }
+    return combine(numbers = mark(1), seed = mark(2))
+}
+
+private fun evaluate(vararg numbers: Int, finish: (List<Int>) -> Int): Int = finish(numbers)
+
+private suspend fun choose(): (List<Int>) -> Int {
+    mark(3)
+    return { numbers -> digits(numbers[0], numbers[1]) }
+}
+
+public suspend fun namedAfterVararg(): Int {
+    clear()
+    defer { log(9) }
+    return evaluate(mark(1), mark(2), finish = choose())
+}
+
+private class Calculator {
+    fun score(numbers: List<Int>): Int = digits(digits(numbers[0], numbers[1]), numbers[2])
+}
+
+private suspend fun calculator(): Calculator {
+    mark(4)
+    return Calculator()
+}
+
+public suspend fun boundAfterVararg(): Int {
+    clear()
+    defer { log(9) }
+    return evaluate(mark(1), *group(2), calculator()::score)
+}
+
+private inline fun visit(vararg numbers: Int, block: (List<Int>) -> Int): Int = block(numbers)
+
+public suspend fun spreadBeforeLambda(): Int {
+    clear()
+    defer { log(9) }
+    return visit(*group(1), mark(2), *group(3)) { numbers ->
+        mark(4)
+        var result = 0
+        for (n in numbers) result = digits(result, n)
+        result
+    }
+}

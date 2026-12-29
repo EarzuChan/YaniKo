@@ -1,0 +1,18 @@
+# 挂起契约统一前的产物
+
+由 `be2c3c9` 单独导出的源码树在 Windows x64 Release 下构建工具链，保留原始输出。对两个源文件分别运行 `yani build <file.yk> --bytecode --target x64` 与 `yani build <file.yk> --aot --target x64`，另运行 `yani pack plain.yk --target x64`。
+
+- `plain` 使用字节码 13.0、运行时 ABI 30、归档 v1、清单和 Typed-HIR 节各 1。
+- `paused` 使用实验字节码 0x4D37.5 和运行时 ABI 0x4D370005。文件中的旧原语仅供历史工具链复现样本。
+
+冷装、VM 热替换、无源码消费以及在当前包头下仅替换旧节均须在执行前拒绝，并提示按当前版本重建或重新打包。
+
+| 文件 | SHA-256 |
+| --- | --- |
+| plain.yk | 5BFF585B360BA0DED01D93C35DFF3E03A2EA054B5CC3F24699B684E0E2E861DB |
+| plain.ykb | F8FF1809B017207B1AE9DC6A8B5750B6AA1898BC74D0EC31714C18D4F5181127 |
+| plain.ykn | 10187120F8E48B98DEFC8280F8F19970E972B47E1D562BF57510C386CB9BFABD |
+| plain.yklib | A92A3C97628ECA267845F5360BF864551342A2B296053403519D5140BEE3A975 |
+| paused.yk | C736674A0C73B6C7316F7197742F4A79FB63BBCB9B069EFE9297B7E874CF3DAF |
+| paused.ykb | 657FF47660A33A3DACEDC9335206632D9CC37022BC91781A6B5FB8CB91F6645F |
+| paused.ykn | F09B8594A99E96254CB30666F3E8FFBCF1E14963772EAF5F4DEC1A7C12C022CF |

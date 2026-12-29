@@ -20,13 +20,13 @@ int yk_c_aot_header_smoke(void) {
     YkAotFuncFn aot_fn = 0;
     YkFinalizerFn fn = 0;
     YkRuntimeApi api = {0};
-    YkNativeReqDesc nat_req = {"host.fn", 0u, 0u, 0, "Unit"};
+    YkNativeReqDesc nat_req = {"host.fn", 0u, 0u, 0u, 0, "Unit", 0};
     YkTypeContractDesc type_desc = {0};
     YkValueArrayDesc val_arr_desc = {"UByte", 0};
     YkNativeHandle nh_sample = {{0, 0}, 0u, 0u, 1ULL, 0, 0};
     YkCallbackParamDesc cb_param = {(uint8_t)YK_TYPE_I32, YK_CB_HFA_NONE, 0u, 4u, 4u, 0u};
     YkCallbackSigDesc cb_sig = {1u, (uint8_t)YK_TYPE_I32, YK_CB_HFA_NONE, 0u, 4u, 0u, 4u, 4u, 4u, &cb_param};
-    YkHostExportFuncDesc host_fn_desc = {"mod.fn", "fn", 1u, 0u, 0u, 0u, 0, "Unit", "fn#v2#_", 1ULL};
+    YkHostExportFuncDesc host_fn_desc = {"mod.fn", "fn", 1u, 0u, 0u, 0u, 0u, 0, "Unit", "fn#v2#_", 1ULL};
     YkTestEntryDesc test_entry_desc = {"ykTestEntry0", 0};
     YkClosure clo_sample = {{0, 0}, 0u, 0u, 0, 0, 0, "Fn()->Unit", YK_CLOSURE_ORIGIN_AOT, 1u};
     YkTypeRepDesc rep_sample = {1ULL, 2ULL, "mod.Type"};

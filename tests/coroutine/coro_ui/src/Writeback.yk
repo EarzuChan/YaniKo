@@ -81,6 +81,52 @@ public suspend fun heldField(): Int {
     clear()
     container = WholeState(PairState(Counter(1), 0))
     defer { log(fields()) }
-    container.entry.value?.around { __yk_proto_yield() }
+    container.entry.value?.around { pauseNow() }
     return fields()
+}
+
+public fun sliceSync(): Int {
+    val first = arrayOf(1)
+    val second = arrayOf(8)
+    var current = first.asMutableSlice()
+    current[0] = if (first[0] == 1) {
+        current = second.asMutableSlice()
+        2
+    } else 0
+    return digits(first[0], current[0])
+}
+
+public suspend fun sliceAssignment(): Int {
+    clear()
+    val first = arrayOf(1)
+    val second = arrayOf(8)
+    var current = first.asMutableSlice()
+    defer { log(first[0]); log(second[0]) }
+    current[if (first[0] == 1) {
+        current = second.asMutableSlice()
+        pauseNow()
+        0
+    } else 0] += 1
+    log(current[0])
+    current[0] = if (first[0] == 2) {
+        current = first.asMutableSlice()
+        pauseNow()
+        7
+    } else 0
+    return digits(current[0], second[0])
+}
+
+public suspend fun sliceReceiver(): Int {
+    clear()
+    val first = arrayOf(Counter(1))
+    val second = arrayOf(Counter(8))
+    var current = first.asMutableSlice()
+    defer { log(first[0].n); log(second[0].n) }
+    current[if (first[0].n == 1) {
+        current = second.asMutableSlice()
+        pauseNow()
+        0
+    } else 0].around { pauseNow() }
+    log(current[0].n)
+    return digits(first[0].n, second[0].n)
 }

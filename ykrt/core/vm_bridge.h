@@ -3,7 +3,6 @@
 
 #include "core/dev_bridge.h"
 #include "core/concrete.h"
-#include "yaniko/detail/coroutine.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -18,7 +17,7 @@ typedef struct YkBoundNative {
     YkNativeBinding* binding;
 } YkBoundNative;
 
-void ykrt_call_bound_native(YkSpace* space, const YkBoundNative* bn, void* args, void* ret);
+void ykrt_call_bound_native(YkSpace* space, const YkBoundNative* bn, const char* module_name, const YkNativeReqDesc* req, void* args, void* ret);
 void ykrt_release_bound_natives(YkBoundNative* natives, uint32_t count);
 static inline int ykrt_bound_native_empty(const YkBoundNative* bn) {
     return bn->fn == NULL && bn->binding == NULL;
@@ -35,10 +34,19 @@ typedef struct YkVmVersionHeader {
     const char* module_name;
 } YkVmVersionHeader;
 
-/* VM 闭包 vm_ctx 首成员指向所属执行版本 */
+/* VM 闭包 vm_ctx 的公共前缀标识所属执行版本和实际入口 */
 typedef struct YkVmClosureCtxHeader {
     YkVmVersionHeader* version;
+    uint32_t func_idx;
 } YkVmClosureCtxHeader;
+
+/* 安全点只定位数据与入口，不执行读取或单例初始化 */
+typedef struct YkCoroReadTarget {
+    const void* slot;
+    const YkSingletonSlot* singleton;
+    uintptr_t init;
+    YkImportFuncDesc imported;
+} YkCoroReadTarget;
 
 typedef struct YkHotSwapOverlayOps {
     void* ctx;
@@ -83,9 +91,8 @@ typedef struct YkVmHooks {
     YkStatus (*call_export_by_key)(YkSpace* space, void* vm_state, const char* module_name, const char* symbol_key, void* args, void* ret);
     YkStatus (*hot_replace_modules)(YkSpace* space, void* vm_state, const YkBytecodePatch* patches, size_t patch_count, const YkProvenBodyTransition* transitions, size_t transition_count);
     uint32_t (*retired_version_count)(void* vm_state);
-    int (*coro_module_deps)(void* vm_state, const char* module, uint32_t* count, const char* const** names);
-    YkStatus (*coro_find_entry)(void* vm_state, const char* module, const char* name, YkCoroEntry* entry, YkVmVersionHeader** owner);
-    YkStatus (*coro_start)(YkSpace* space, void* vm_state, YkVmVersionHeader* owner, uint32_t fn, void* args, void* ret);
+    const YkCoroEntryReads* (*coro_entry_reads)(const YkVmVersionHeader* owner, uint32_t index);
+    int (*coro_read)(const YkVmVersionHeader* owner, const YkCoroRead* read, YkCoroReadTarget* target);
     YkStatus (*coro_resume)(YkSpace* space, void* vm_state, YkVmVersionHeader* owner, const YkCoroFrameDesc* desc, const void* payload, YkCoroSignal mode, void* ret);
 } YkVmHooks;
 
@@ -111,8 +118,6 @@ static inline void ykrt_obj_set_desc(YkObjHeader* hdr, const YkTypeDesc* td) {
 }
 
 void ykrt_register_vm(const YkVmHooks* hooks);
-void ykrt_coro_yield(YkSpace* space);
-void ykrt_coro_wait(YkSpace* space, uint64_t token);
 YkCoroSignal ykrt_coro_checkpoint(YkSpace* space, YkVmVersionHeader* owner, const YkCoroFrameDesc* desc, void** payload);
 YkCoroSignal ykrt_coro_signal(const YkSpace* space);
 

@@ -171,8 +171,8 @@ YK_TEST(legacy_version_and_std_internal_native_rejection) {
         const uint8_t* ptr = yk_compile_output_bytes(res.get(), &sz);
         std::vector<uint8_t> legacyYkb(ptr, ptr + sz);
         YK_ASSERT_TRUE(legacyYkb.size() > 8u);
-        // 校验当前产物头版本号为 13.0（具体类型与泛型上下文），再篡改为旧 0.17
-        YK_ASSERT_EQ(legacyYkb[4], 13u);
+        // 校验当前产物头版本号，再篡改为旧 0.17
+        YK_ASSERT_EQ(legacyYkb[4], YK_YKB_FORMAT_MAJOR);
         YK_ASSERT_EQ(legacyYkb[5], 0u);
         YK_ASSERT_EQ(legacyYkb[6], 0u);
         YK_ASSERT_EQ(legacyYkb[7], 0u);
@@ -269,6 +269,7 @@ YK_TEST(native_val_compile_time_checks_and_struct_accessor_contracts) {
     expectCompileFail("FnInternalVal.yk", "struct S(val x: Int)\n@Native(\"h.v\") val v: (S) -> Int", "non-public type");
     expectCompileFail("DupValAndFun.yk", "@Native(\"h.dup\") val a: Int\n@Native(\"h.dup\") fun b(): Int", "conflicting @Native");
     expectCompileFail("DupValAndVal.yk", "@Native(\"h.dup\") val a: Int\n@Native(\"h.dup\") val b: String", "conflicting @Native");
+    expectCompileFail("DupValSameType.yk", "@Native(\"h.dup\") val a: Int\n@Native(\"h.dup\") val b: Int", "conflicting @Native");
     expectCompileFail("CyclicInferredGlobals.yk", "val a = b\nval b = a", "cyclic");
 
     // 4. 合法 @Native val 契约输出及 public struct 存储属性导出 getter/setter 校验
@@ -805,6 +806,8 @@ YK_TEST(native_callback_frontend_validation_and_permission_guards) {
     expectCompileError("import std.ffi.*\nfun main(): Int { val c = NativeCallback<(Int) -> Int>(0L.toNInt()); return 0 }\n", "has no accessible constructor");
     expectCompileError("import std.ffi.*\nfun main(): Int { val f = ::NativeCallback; return 0 }\n", "has no accessible constructor");
     expectCompileError("import std.ffi.NativeCallback as Callback\nfun main() { val f = ::Callback }\n", "has no accessible constructor");
+    expectCompileError("import std.ffi.*\ntypealias Callback = NativeCallback<(Int) -> Int>\nsuspend fun main() { val c = Callback(\"fake\") }\n", "has no accessible constructor");
+    expectCompileError("import std.ffi.*\ntypealias Callback = NativeCallback<(Int) -> Int>\nfun main() { val f: (AnyRef) -> Callback = ::Callback }\n", "has no accessible constructor");
     expectCompileError("import std.ffi.*\nfun main(): Int { val h = rawNativeCallbackAlloc({ x: Int -> x }, false); return 0 }\n", "only accessible inside module 'std'");
 
     DiagnosticEngine nameDiag("Names.yk");

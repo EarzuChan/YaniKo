@@ -64,7 +64,7 @@ typedef void (*YkClosureEntryFn)(YkSpace* space, void* env, void* vm_ctx, const 
 typedef struct YkVMethodEntry {
     YkAotFuncFn aot_fn;
     uint32_t vm_func_idx;
-    uint32_t reserved;
+    uint32_t keeps_receiver_local; // 实现未转交、捕获或返回 this，安全点可以仅检查本槽
 } YkVMethodEntry;
 
 typedef struct YkITableEntry {
@@ -172,7 +172,8 @@ typedef struct YkFrame {
 typedef struct YkExportFuncDesc {
     const char* name;
     YkAotFuncFn entry;
-    YkValueKind ret_kind;
+    uint8_t ret_kind; /* YkValueKind */
+    uint8_t is_suspend;
     uint32_t param_count;
     const char* symbol_key;
     uint64_t sig_hash;
@@ -232,9 +233,11 @@ typedef struct YkExternalImportDesc {
 typedef struct YkNativeReqDesc {
     const char* name;
     uint8_t is_val;
+    uint8_t is_suspend;
     uint32_t param_count;
     const char* const* param_type_sigs;
     const char* ret_type_sig;
+    const YkTypeDesc* suspend_result_gc;
 } YkNativeReqDesc;
 
 typedef struct YkTypeFieldContractDesc {
@@ -335,6 +338,7 @@ typedef struct YkHostExportFuncDesc {
     uint8_t is_root_ns;
     uint8_t visibility;
     uint8_t has_hidden_context;
+    uint8_t is_suspend;
     uint32_t param_count;
     const char* const* param_type_sigs;
     const char* ret_type_sig;
@@ -357,6 +361,32 @@ typedef struct YkTestEntryDesc {
     const char* symbol;
     YkAotFuncFn entry;
 } YkTestEntryDesc;
+
+/* 恢复或清理仍要读取的模块状态。槽编号相对于执行入口所属的装载实例 */
+typedef enum YkCoroReadKind {
+    YK_CORO_READ_GLOBAL = 0,
+    YK_CORO_READ_SINGLETON = 1,
+    YK_CORO_READ_IMPORT = 2,
+    YK_CORO_READ_MODULE = 3,
+    YK_CORO_READ_DISPATCH = 4
+} YkCoroReadKind;
+
+typedef struct YkCoroRead {
+    uint32_t index;
+    uint8_t kind;
+    uint16_t method;
+    union {
+        const YkTypeDesc* gc_type;
+        uint64_t iface_id; // 仅 DISPATCH 使用，0 表示基础虚表
+    };
+} YkCoroRead;
+
+/* 仅有读取依赖的可调用入口占表项。entry 是映像入口地址或 VM 函数编号 */
+typedef struct YkCoroEntryReads {
+    uintptr_t entry;
+    uint32_t count;
+    const YkCoroRead* reads;
+} YkCoroEntryReads;
 
 struct YkModuleDesc {
     uint32_t magic;
@@ -405,6 +435,8 @@ struct YkModuleDesc {
     const YkTypeDesc* const* type_descs;
     uint32_t type_rep_count;
     const YkTypeRepDesc* type_reps;
+    uint32_t coro_entry_count;
+    const YkCoroEntryReads* coro_entries;
 };
 
 /* 不透明宿主原生资源句柄对象（兼容内部 YkNativeWrapper 别名，共享唯一释放权） */
@@ -486,6 +518,54 @@ typedef struct YkCallbackSigDesc {
     uint16_t args_frame_align;
     const YkCallbackParamDesc* params;
 } YkCallbackSigDesc;
+
+/* 两端共用的挂起点布局，普通函数没有续体 */
+#define YK_CORO_MAX_ALIGN 4096u
+
+typedef enum YkCoroSignal {
+    YK_CORO_RETURNED = 1,
+    YK_CORO_SUSPENDED = 2,
+    YK_CORO_CANCELLING = 3,
+    YK_CORO_PANIC = 4
+} YkCoroSignal;
+
+/* 值的物理布局和扫描方式由同一份 LIR 产生。纯值的 gc_type 为空 */
+typedef struct YkCoroValue {
+    uint32_t size;
+    uint32_t align;
+    const YkTypeDesc* gc_type;
+} YkCoroValue;
+
+typedef struct YkCoroSlot {
+    uint32_t local;
+    uint32_t offset;
+    YkCoroValue value;
+    uint32_t is_witness;
+} YkCoroSlot;
+
+typedef void (*YkCoroResumeFn)(YkSpace* space, uint32_t inst_id, uint32_t state, const void* payload, YkCoroSignal mode, void* ret);
+
+typedef struct YkCoroFrameDesc {
+    uint32_t function_id;
+    uint32_t state;
+    uint32_t payload_size;
+    uint32_t payload_align;
+    uint32_t slot_count;
+    int32_t line;
+    const YkCoroSlot* slots;
+    /* 被等待表达式的返回槽，子级退出时直接写入父级的缓冲区 */
+    uint32_t result_offset;
+    YkCoroValue result;
+    /* 本函数最终返回给父级或宿主的值，拼接续体时核对写入布局 */
+    YkCoroValue return_value;
+    uint32_t dependency_count;
+    uint32_t read_count;
+    const char* const* dependencies;
+    const YkCoroRead* reads;
+    YkCoroResumeFn resume;
+    /* 同一挂起点复用源码位置，不在每次挂起时额外保存 */
+    const YkFuncInfo* fn;
+} YkCoroFrameDesc;
 
 /* 原生模块映像（.ykn）装载握手时由 ykrt 注入的进程级运行时函数表 */
 typedef struct YkRuntimeApi {
@@ -596,9 +676,14 @@ typedef struct YkRuntimeApi {
     void (*ctor_enter)(YkSpace* space, void* obj);
     void (*ctor_leave)(YkSpace* space);
     void (*obj_guard_failed)(YkSpace* space, const void* obj, const char* member);
+    YkCoroSignal (*coro_checkpoint)(YkSpace* space, uint32_t inst_id, const YkCoroFrameDesc* desc, void** payload);
 } YkRuntimeApi;
 
 typedef const YkModuleDesc* (*YkGetModuleDescFn)(const YkRuntimeApi* api);
+
+/* 支持对象与生成 C 必须在链接时匹配，避免不兼容的握手代码进入映像 */
+#define YK_AOT_IMAGE_DESC_INNER(version) ykc_image_module_desc_abi##version
+#define YK_AOT_IMAGE_DESC(version) YK_AOT_IMAGE_DESC_INNER(version)
 
 #ifdef YK_AOT_IMAGE
 

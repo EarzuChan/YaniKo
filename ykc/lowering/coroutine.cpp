@@ -1,10 +1,14 @@
 #include "lowering/lir.hpp"
+#include "yaniko/aot.h"
 
 #include <algorithm>
 #include <bit>
 #include <deque>
+#include <iterator>
+#include <optional>
 #include <set>
 #include <stdexcept>
+#include <unordered_map>
 #include <unordered_set>
 
 namespace yk {
@@ -100,19 +104,396 @@ struct Layout {
     }
 };
 
+using ReadKind = LirCoroRead::Kind;
+using ReadKey = LirCoroRead;
+using DispatchKey = std::pair<uint64_t, uint32_t>;
+
+std::optional<DispatchKey> virtualSlot(const LirInst& inst) {
+    switch (inst.op) {
+    case LirOp::VCall:
+        return DispatchKey{inst.immU64, inst.targetId};
+    case LirOp::AnyToString:
+        return DispatchKey{0, YK_BASE_VSLOT_TO_STRING};
+    case LirOp::AnyHash:
+        return DispatchKey{0, YK_BASE_VSLOT_HASH_CODE};
+    case LirOp::AnyEq:
+        return DispatchKey{0, YK_BASE_VSLOT_EQUALS};
+    default:
+        return std::nullopt;
+    }
+}
+
+// 虚分派实现本身也是可跨模块调用的入口。建立一次索引，普通入口摘要与各恢复点共用
+class DispatchTargets {
+public:
+    explicit DispatchTargets(const LirModule& mod) : m_mod(mod) {}
+
+    const std::vector<uint32_t>& lookup(DispatchKey key) {
+        index();
+        return m_targets[key];
+    }
+
+    bool isEntry(uint32_t id) {
+        const auto& fn = m_mod.functions[id];
+        return fn.isClosureEntry || (fn.isExported && !fn.isImported && !fn.isInit) || inTable(id);
+    }
+
+    bool inTable(uint32_t id) {
+        index();
+        return m_entries[id];
+    }
+
+    // 全局 val 只用作一次分派的接收者时，安全点可以只查询该方法
+    // 存入其他位置、用作实参、跨块或无法唯一追踪的情形仍检查整个对象
+    ReadKey receiver(const LirFunction& fn, const LirBlock& block, const LirInst& load) {
+        auto [it, inserted] = m_uses.try_emplace(fn.id);
+        auto& uses = it->second;
+        if (inserted) {
+            uses.resize(fn.locals.size());
+            for (const auto& bb : fn.blocks) {
+                for (const auto& inst : bb.insts)
+                    visitLirLocals(inst, [&](uint32_t id, LocalAccess access) {
+                        auto& use = uses.at(id);
+                        if (access == LocalAccess::Write) {
+                            use.escapes |= use.defined;
+                            use.defined = true;
+                        } else {
+                            use.escapes |= access == LocalAccess::Update || (use.inst && use.inst != &inst);
+                            use.block = &bb;
+                            use.inst = &inst;
+                        }
+                    });
+                if (bb.term.valueLocal != INVALID_LIR_ID)
+                    uses.at(bb.term.valueLocal).escapes = true;
+            }
+        }
+        for (const auto* producer = &load; producer->dst != INVALID_LIR_ID;) {
+            const auto& use = uses.at(producer->dst);
+            if (use.escapes || use.block != &block || use.inst <= producer || use.inst->lhs != producer->dst)
+                break;
+            const auto& next = *use.inst;
+            if (next.op == LirOp::Copy) {
+                producer = &next;
+                continue;
+            }
+            auto slot = virtualSlot(next);
+            if (!slot || slot->second > UINT16_MAX || next.rhs == producer->dst)
+                break;
+            // VCall 的首个参数和 lhs 都记录接收者，其余参数不能再次传出它
+            if (next.args.size() > 1 && std::find(next.args.begin() + 1, next.args.end(), producer->dst) != next.args.end())
+                break;
+            return {load.targetId, ReadKind::Dispatch, slot->first, static_cast<uint16_t>(slot->second)};
+        }
+        return {load.targetId, ReadKind::Global};
+    }
+
+private:
+    struct Use {
+        const LirBlock* block = nullptr;
+        const LirInst* inst = nullptr;
+        bool escapes = false;
+        bool defined = false;
+    };
+
+    void index() {
+        if (!m_entries.empty())
+            return;
+        m_entries.resize(m_mod.functions.size());
+        for (const auto& singleton : m_mod.singletons)
+            if (singleton.initFuncId != INVALID_LIR_ID)
+                m_entries.at(singleton.initFuncId) = true;
+        for (const auto& info : m_mod.types.allTypes()) {
+            if (info.kind != TypeKind::Class)
+                continue;
+            if (info.hasBaseVTable)
+                for (uint32_t i = 0; i < std::size(info.baseVTable); ++i)
+                    add({0, i}, info.baseVTable[i]);
+            for (const auto& table : info.itable)
+                for (uint32_t i = 0; i < table.methodFuncIds.size(); ++i)
+                    add({table.ifaceTypeHash, i}, table.methodFuncIds[i]);
+        }
+    }
+
+    void add(DispatchKey key, uint32_t id) {
+        if (id != INVALID_LIR_ID) {
+            m_entries.at(id) = true;
+            m_targets[key].push_back(id);
+        }
+    }
+
+    const LirModule& m_mod;
+    std::map<DispatchKey, std::vector<uint32_t>> m_targets;
+    std::unordered_map<uint32_t, std::vector<Use>> m_uses;
+    std::vector<bool> m_entries;
+};
+
+// 同块内从全局 val 取出的引用及其副本由安全点沿实际对象分派
+// 跨块、重赋值和恢复后新建的接收者仍须覆盖可能的实现。块序号避免逐块清空局部表
+class BlockReceivers {
+public:
+    void beginBlock() {
+        ++m_block;
+    }
+
+    bool fromVal(uint32_t local) const {
+        return local < m_sources.size() && m_sources[local] == m_block;
+    }
+
+    void define(uint32_t local, bool stable) {
+        if (local == INVALID_LIR_ID)
+            return;
+        if (stable && local >= m_sources.size())
+            m_sources.resize(local + 1);
+        if (local < m_sources.size())
+            m_sources[local] = stable ? m_block : 0;
+    }
+
+private:
+    size_t m_block = 0;
+    std::vector<size_t> m_sources;
+};
+
+template <class Visit> void visitMethods(const TypeInfo& info, Visit visit) {
+    if (info.hasBaseVTable)
+        for (uint32_t id : info.baseVTable)
+            if (id != INVALID_LIR_ID)
+                visit(id);
+    for (const auto& table : info.itable)
+        for (uint32_t id : table.methodFuncIds)
+            if (id != INVALID_LIR_ID)
+                visit(id);
+}
+
+template <class Read, class Call, class Dispatch>
+void visitExecution(const LirModule& mod, const LirFunction& fn, const LirBlock& bb, const LirInst& inst, DispatchTargets& targets, BlockReceivers& receivers, Read read, Call call, Dispatch dispatch) {
+    bool stable = false;
+    switch (inst.op) {
+    case LirOp::CallImport:
+        read(ReadKey{inst.targetId, ReadKind::Import});
+        break;
+    case LirOp::Call:
+    case LirOp::ClosureNew:
+        call(inst.targetId);
+        break;
+    case LirOp::Copy:
+        stable = receivers.fromVal(inst.lhs);
+        break;
+    case LirOp::LoadGlobal: {
+        const auto& global = mod.globals.at(inst.targetId);
+        if (mod.types.hasReferences(global.type)) {
+            stable = global.isVal && mod.types.isReference(global.type);
+            read(stable ? targets.receiver(fn, bb, inst) : ReadKey{inst.targetId, ReadKind::Global});
+        }
+        break;
+    }
+    case LirOp::GetSingleton:
+        read(ReadKey{inst.targetId, ReadKind::Singleton});
+        break;
+    case LirOp::ClassAlloc: {
+        // 外部工厂可以只暴露接口。新实例尚不存在，调用方也看不到其私有实现
+        visitMethods(mod.types.get(inst.type), call);
+        break;
+    }
+    default:
+        if (auto slot = virtualSlot(inst); slot && !receivers.fromVal(inst.lhs))
+            dispatch(*slot);
+        break;
+    }
+    receivers.define(inst.dst, stable);
+}
+
+template <class Visit> void visitNestedTypes(const TypeInfo& info, Visit visit) {
+    visit(info.elemType);
+    visit(info.funcReturnType);
+    for (auto arg : info.funcParamTypes)
+        visit(arg);
+    for (auto arg : info.genericDisplayArgs)
+        visit(arg);
+    for (auto iface : info.implementedInterfaces)
+        visit(iface);
+    for (const auto& field : info.fields)
+        visit(field.type);
+    for (const auto& variant : info.enumVariants)
+        for (const auto& field : variant.fields)
+            visit(field.type);
+}
+
+template <class Visit> void visitExecutionTypes(const LirFunction& fn, const LirInst& inst, Visit visit) {
+    visit(inst.type);
+    visit(inst.srcType);
+    visitLirLocals(inst, [&](uint32_t id, LocalAccess) { visit(fn.locals.at(id).type); });
+}
+
+// 分派实现的首参是 this。转交、捕获、作为结果或经副本再传出后，外部模块可能回调同一对象的其他方法
+bool mayForwardReceiver(const LirInst& inst) {
+    switch (inst.op) {
+    case LirOp::ObjGuard:
+    case LirOp::ClassFieldGet:
+    case LirOp::RefEq:
+    case LirOp::RefNe:
+    case LirOp::IsInstance:
+    case LirOp::DefaultToString:
+    case LirOp::ObjIdentityHash:
+    case LirOp::OwnerContext:
+        return false;
+    case LirOp::ClassFieldSet:
+        return inst.rhs == 0;
+    default:
+        return inst.lhs == 0 || inst.rhs == 0 || std::ranges::find(inst.args, 0u) != inst.args.end();
+    }
+}
+
+// 从实际入口出发，每个函数只扫描一次可达块。类型和虚槽共用反向调用图
+void collectEntryReads(LirModule& mod, DispatchTargets& targets) {
+    const bool layouts = !mod.requiredDepModules.empty();
+    if (!layouts && mod.imports.empty() && mod.singletons.empty() && std::ranges::none_of(mod.globals, [&](const auto& g) { return mod.types.hasReferences(g.type); }))
+        return;
+    std::vector<uint32_t> functions;
+    std::vector<bool> queued(mod.functions.size());
+    auto enqueue = [&](uint32_t id) {
+        if (!queued.at(id)) {
+            queued[id] = true;
+            functions.push_back(id);
+        }
+    };
+    for (const auto& fn : mod.functions)
+        if (!fn.isInit && !fn.isImported && targets.isEntry(fn.id))
+            enqueue(fn.id);
+    if (functions.empty())
+        return;
+    std::vector<std::vector<size_t>> callers(mod.functions.size() + (layouts ? mod.types.allTypes().size() : 0));
+    std::map<DispatchKey, size_t> slots;
+    std::map<ReadKey, std::vector<size_t>> readers;
+    std::unordered_map<std::string_view, uint32_t> moduleIds;
+    for (uint32_t i = 0; i < mod.requiredDepModules.size(); ++i)
+        moduleIds.emplace(mod.requiredDepModules[i], i);
+    auto module = [&](const std::string& name, size_t owner) {
+        if (name.empty() || name == mod.moduleName)
+            return;
+        auto it = moduleIds.find(name);
+        if (it == moduleIds.end())
+            throw std::logic_error("missing dependency for coroutine entry in module '" + name + "'");
+        readers[{it->second, ReadKind::Module}].push_back(owner);
+    };
+    std::vector<TypeId> types;
+    auto type = [&](TypeId id, size_t owner) {
+        if (id == INVALID_TYPE_ID || mod.types.get(id).kind <= TypeKind::NativeHandle)
+            return;
+        auto& users = callers[mod.functions.size() + id];
+        if (users.empty())
+            types.push_back(id);
+        if (users.empty() || users.back() != owner)
+            users.push_back(owner);
+    };
+    std::vector<uint32_t> blocks;
+    std::vector<bool> seen;
+    BlockReceivers receivers;
+    while (!functions.empty()) {
+        const auto& fn = mod.functions[functions.back()];
+        functions.pop_back();
+        auto useType = [&](TypeId id) { type(id, fn.id); };
+        if (layouts) {
+            module(fn.declarationModule, fn.id);
+            useType(fn.returnType);
+            for (auto arg : fn.paramTypes)
+                useType(arg);
+        }
+        if (fn.blocks.empty())
+            continue;
+        const bool checkReceiver = !fn.paramTypes.empty() && targets.inTable(fn.id);
+        bool forwards = false;
+        auto read = [&](ReadKey key) { readers[key].push_back(fn.id); };
+        auto call = [&](uint32_t id) {
+            if (id != INVALID_LIR_ID) {
+                enqueue(id);
+                callers.at(id).push_back(fn.id);
+            }
+        };
+        auto dispatch = [&](DispatchKey key) {
+            // 同一个虚槽只需连接一次所有可能的实现
+            auto [it, inserted] = slots.try_emplace(key, callers.size());
+            if (inserted) {
+                callers.emplace_back();
+                for (uint32_t id : targets.lookup(key)) {
+                    enqueue(id);
+                    callers.at(id).push_back(it->second);
+                }
+            }
+            callers[it->second].push_back(fn.id);
+        };
+        seen.assign(fn.blocks.size(), false);
+        blocks.push_back(0);
+        while (!blocks.empty()) {
+            auto id = blocks.back();
+            blocks.pop_back();
+            if (seen.at(id))
+                continue;
+            seen[id] = true;
+            const auto& bb = fn.blocks[id];
+            for (const auto& name : bb.embeddedModules)
+                module(name, fn.id);
+            receivers.beginBlock();
+            forwards |= checkReceiver && bb.term.valueLocal == 0;
+            for (const auto& inst : bb.insts) {
+                if (checkReceiver && !forwards)
+                    forwards = mayForwardReceiver(inst);
+                if (layouts)
+                    visitExecutionTypes(fn, inst, useType);
+                visitExecution(mod, fn, bb, inst, targets, receivers, read, call, dispatch);
+            }
+            successors(bb.term, [&](uint32_t next) { blocks.push_back(next); });
+        }
+        // 同一转发入口可能服务于多个实现类，保留结论给安全点按实际对象查表
+        mod.functions[fn.id].keepsReceiverLocal = checkReceiver && !forwards;
+    }
+    // 每个实际使用的复合类型只展开一次，递归字段通过已有节点闭环
+    while (!types.empty()) {
+        const TypeId id = types.back();
+        types.pop_back();
+        const size_t node = mod.functions.size() + id;
+        module(mod.typeMigrationMetas.at(id).declModule, node);
+        visitNestedTypes(mod.types.get(id), [&](TypeId child) { type(child, node); });
+    }
+    // 按种类和编号处理种子，直接得到稳定、无重复的稀疏摘要
+    std::vector<const ReadKey*> last(callers.size(), nullptr);
+    for (auto& [key, work] : readers) {
+        while (!work.empty()) {
+            auto id = work.back();
+            work.pop_back();
+            if (last[id] == &key)
+                continue;
+            last[id] = &key;
+            if (id < mod.functions.size() && targets.isEntry(static_cast<uint32_t>(id)))
+                mod.coroReads[static_cast<uint32_t>(id)].push_back(key);
+            work.insert(work.end(), callers[id].begin(), callers[id].end());
+        }
+    }
+}
+
 // 每个恢复点从两条出边开始，穿过普通本地调用、闭包创建及单例初始化
 // 依赖追踪和存活分析共用 CFG，清理体与写回无需按源码形状另行推断
 class ExecutionDependencies {
 public:
-    explicit ExecutionDependencies(const LirModule& mod) : m_mod(mod) {}
+    ExecutionDependencies(const LirModule& mod, DispatchTargets& targets) : m_mod(mod), m_targets(targets) {}
 
-    std::vector<std::string> collect(const LirFunction& fn, const LirCoroState& state) {
+    void collect(const LirFunction& fn, LirCoroState& state) {
         const auto& site = fn.blocks.at(state.block);
         type(fn.returnType);
         type(site.insts.back().type);
         for (const auto& slot : state.slots)
             type(fn.locals.at(slot.local).type);
+        auto read = [&](ReadKey key) {
+            m_reads.insert(key);
+            if (key.kind == ReadKind::Import)
+                module(m_mod.imports.at(key.index).moduleName);
+        };
+        auto dispatch = [&](DispatchKey key) {
+            if (m_dispatch.insert(key).second)
+                for (uint32_t id : m_targets.lookup(key))
+                    function(id);
+        };
         successors(site.term, [&](uint32_t id) { block(fn, id); });
+        BlockReceivers receivers;
         while (!m_blocks.empty()) {
             auto [func, id] = m_blocks.back();
             m_blocks.pop_back();
@@ -120,36 +501,16 @@ public:
             module(func->declarationModule);
             for (const auto& owner : bb.embeddedModules)
                 module(owner);
+            receivers.beginBlock();
             for (const auto& inst : bb.insts) {
-                type(inst.type);
-                type(inst.srcType);
-                visitLirLocals(inst, [&](uint32_t id, LocalAccess) { type(func->locals.at(id).type); });
-                switch (inst.op) {
-                case LirOp::CallImport:
-                    module(m_mod.imports.at(inst.targetId).moduleName);
-                    break;
-                case LirOp::Call:
-                case LirOp::ClosureNew:
-                    function(inst.targetId);
-                    break;
-                case LirOp::GetSingleton:
-                    function(m_mod.singletons.at(inst.targetId).initFuncId);
-                    break;
-                case LirOp::VCall:
-                    dispatch(inst.immU64, inst.targetId);
-                    break;
-                case LirOp::AnyToString:
-                case LirOp::AnyHash:
-                case LirOp::AnyEq:
-                    dispatch(0, INVALID_LIR_ID);
-                    break;
-                default:
-                    break;
-                }
+                visitExecutionTypes(*func, inst, [&](TypeId id) { type(id); });
+                visitExecution(m_mod, *func, bb, inst, m_targets, receivers, read, [&](uint32_t target) { function(target); }, dispatch);
             }
             successors(bb.term, [&](uint32_t next) { block(*func, next); });
         }
-        return {m_modules.begin(), m_modules.end()};
+        state.dependencies.assign(m_modules.begin(), m_modules.end());
+        // 后续读取的是安全点当时的模块状态，不能把挂起前的值拍进续体
+        state.reads.assign(m_reads.begin(), m_reads.end());
     }
 
 private:
@@ -176,47 +537,20 @@ private:
         if (id == INVALID_TYPE_ID || !m_types.insert(id).second)
             return;
         module(m_mod.typeMigrationMetas.at(id).declModule);
-        const auto& info = m_mod.types.get(id);
-        type(info.elemType);
-        type(info.funcReturnType);
-        for (auto arg : info.funcParamTypes)
-            type(arg);
-        for (auto arg : info.genericDisplayArgs)
-            type(arg);
-        for (auto iface : info.implementedInterfaces)
-            type(iface);
-        for (const auto& field : info.fields)
-            type(field.type);
-        for (const auto& variant : info.enumVariants)
-            for (const auto& field : variant.fields)
-                type(field.type);
-    }
-
-    // 静态可达的分派槽也可能经本地实现转调外部模块，具体接收者在空间安全点补充核对
-    void dispatch(uint64_t iface, uint32_t slot) {
-        if (!m_dispatch.emplace(iface, slot).second)
-            return;
-        for (TypeId id = 0; id < m_mod.typeMigrationMetas.size(); ++id) {
-            const auto& info = m_mod.types.get(id);
-            if (iface == 0 && info.hasBaseVTable) {
-                for (auto target : info.baseVTable)
-                    function(target);
-            }
-            for (const auto& table : info.itable)
-                if (table.ifaceTypeHash == iface && slot < table.methodFuncIds.size())
-                    function(table.methodFuncIds[slot]);
-        }
+        visitNestedTypes(m_mod.types.get(id), [&](TypeId child) { type(child); });
     }
 
     const LirModule& m_mod;
+    DispatchTargets& m_targets;
     std::set<std::string> m_modules;
-    std::set<std::pair<uint64_t, uint32_t>> m_dispatch;
+    std::set<ReadKey> m_reads;
+    std::set<DispatchKey> m_dispatch;
     std::unordered_set<uint64_t> m_visited;
     std::unordered_set<TypeId> m_types;
     std::vector<std::pair<const LirFunction*, uint32_t>> m_blocks;
 };
 
-void planStates(const LirModule& mod, LirFunction& fn) {
+void planStates(const LirModule& mod, LirFunction& fn, DispatchTargets& targets) {
     const auto& types = mod.types;
     auto inputs = solveLiveness(fn);
     for (auto& state : fn.coroStates) {
@@ -246,26 +580,20 @@ void planStates(const LirModule& mod, LirFunction& fn) {
         }
         state.payloadSize = static_cast<uint32_t>(layout.size);
         state.payloadAlign = layout.alignment;
-        state.dependencies = ExecutionDependencies(mod).collect(fn, state);
+        ExecutionDependencies(mod, targets).collect(fn, state);
     }
 }
 
 } // namespace
 
 void finalizeCoroutineStates(LirModule& mod) {
+    DispatchTargets targets(mod);
+    collectEntryReads(mod, targets);
     for (auto& fn : mod.functions) {
         if (!fn.isSuspend || fn.isImported)
             continue;
-        if (fn.isCoroEntry) {
-            Layout args;
-            for (auto id : fn.paramTypes) {
-                const auto& value = mod.types.get(id);
-                args.add(std::max(1u, value.size), value.align);
-            }
-            fn.coroArgsSize = args.add(0u, args.alignment);
-        }
         if (!fn.coroStates.empty())
-            planStates(mod, fn);
+            planStates(mod, fn, targets);
     }
 }
 

@@ -17,17 +17,46 @@ std::string TypeChecker::instanceKey(const void* decl, const std::vector<TypeId>
 void TypeChecker::ensureSharingPlan() {
     if (!m_proof && !m_planned && !m_probingShared) {
         m_planned = true;
-        planSharing(m_contractInputs);
+        planSharing(m_contractInputs, m_hirMod && m_hirMod->usesSuspend);
     }
 }
-void TypeChecker::planSharing(const std::vector<ModuleFileInput>& files, bool compare) {
+
+bool TypeChecker::hasDefault(const AstFuncDecl& decl) {
+    return std::ranges::any_of(decl.params, [](const auto& p) { return p.defaultValue != nullptr; });
+}
+
+bool TypeChecker::needsMemberInspection(const AstTypeDecl& decl) {
+    auto withDefault = [](const auto& p) { return p.defaultValue != nullptr; };
+    // equals 的形参可能通过别名指向自身，须按模板形参绑定后再判断是否属于对象协议
+    auto inspect = [&](const AstFuncDecl& f) { return needsFunctionInspection(f) || (!decl.typeParams.empty() && f.isSuspend && f.name == "equals" && f.params.size() == 1 && !f.hasReceiver && f.typeParams.empty()); };
+    return std::ranges::any_of(decl.methods, inspect) || std::ranges::any_of(decl.primaryParams, withDefault) || std::ranges::any_of(decl.secondaryCtors, [&](const auto& ctor) { return std::ranges::any_of(ctor.params, withDefault); }) ||
+           (decl.companion && needsMemberInspection(*decl.companion)) || std::ranges::any_of(decl.nestedTypes, [](const auto& type) { return needsMemberInspection(*type); });
+}
+
+bool TypeChecker::hasLocalDefault() const {
+    return std::ranges::any_of(m_localFuncs, [](const auto& fn) { return fn && std::ranges::any_of(fn->paramDefaults, [](auto* e) { return e != nullptr; }); });
+}
+
+void TypeChecker::reportDefaultBoundary(size_t start) {
+    if (!m_defaultDiagnostics)
+        return;
+    for (size_t i = start; i < m_diag.items().size(); ++i) {
+        const auto& error = m_diag.items()[i];
+        if (error.kind == DiagnosticKind::SuspendBoundary)
+            m_defaultDiagnostics->error(error.file, {error.line, error.column}, error.message, error.kind);
+    }
+}
+
+void TypeChecker::planSharing(const std::vector<ModuleFileInput>& files, bool usesSuspend, bool compare) {
     m_plan = {};
     auto start = std::chrono::steady_clock::now();
     DiagnosticEngine diag(m_sourceFile);
     auto trial = std::make_unique<TypeChecker>(m_moduleName, m_sourceFile, diag);
     trial->m_probingShared = true;
     trial->m_proof = true;
-    trial->m_templatesOnly = !compare;
+    // 共享分析可能由重载试配触发，声明错误不能参与候选打分，也不能随试配回滚
+    trial->m_defaultDiagnostics.emplace(m_sourceFile);
+    trial->m_templatesOnly = !compare && !(usesSuspend && hasLocalDefault());
     trial->m_logical = m_logical;
     trial->m_sharedVerifyProbes = m_sharedVerifyProbes;
     trial->m_symExprCheckBindings = m_symExprCheckBindings;
@@ -37,7 +66,11 @@ void TypeChecker::planSharing(const std::vector<ModuleFileInput>& files, bool co
     trial->m_declParamForceSpecialize = m_declParamForceSpecialize;
     trial->m_typeDeclParamNeedsRuntime = m_typeDeclParamNeedsRuntime;
     HirModule scratch;
+    // 共享证明可能早于依赖的逻辑签名解析。隔离绑定也会从签名恢复挂起能力
+    scratch.usesSuspend = usesSuspend;
     trial->checkDeclarations(files, scratch);
+    if (!scratch.usesSuspend)
+        trial->m_defaultDiagnostics.reset();
     auto bound = std::chrono::steady_clock::now();
     // 具体检查本身失败时不授予任何共享许可。
     bool valid = !diag.hasErrors();
@@ -48,6 +81,8 @@ void TypeChecker::planSharing(const std::vector<ModuleFileInput>& files, bool co
     auto compared = std::chrono::steady_clock::now();
     m_templateFacts.clear();
     trial->inspectTemplates(scratch, *this);
+    if (trial->m_defaultDiagnostics)
+        m_declarationErrors = std::move(*trial->m_defaultDiagnostics).takeItems();
     if (m_timings) {
         m_timings->comparisonMs += std::chrono::duration<double, std::milli>(compared - bound).count();
         m_timings->templateMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - compared).count();
@@ -66,8 +101,8 @@ AstTypeName TypeChecker::symbolicArgument(TypeId type) const {
         result.name = p->second;
     else if (info.kind == TypeKind::Function) {
         result.isSuspend = info.isSuspend;
+        result.isFuncType = true;
         result.isReceiverFuncType = info.isReceiverFunc;
-        result.isFuncType = !info.isReceiverFunc;
         if (info.isReceiverFunc)
             result.receiverType = std::make_shared<AstTypeName>(symbolicArgument(info.funcParamTypes.front()));
         for (size_t i = info.isReceiverFunc ? 1 : 0; i < info.funcParamTypes.size(); ++i)
@@ -97,8 +132,7 @@ void TypeChecker::inspectTemplates(HirModule& mod, TypeChecker& destination) {
 
     std::unordered_set<const AstFuncDecl*> used;
     for (auto* checker : {this, &destination})
-        for (auto& [decl, prefixes] : checker->m_importGenericFunctions)
-            used.insert(decl);
+        used.insert(checker->m_importGenericFunctions.begin(), checker->m_importGenericFunctions.end());
     auto parameters = [&](const auto& d) {
         std::vector<TypeId> args;
         for (auto& p : d.typeParams) {
@@ -109,14 +143,16 @@ void TypeChecker::inspectTemplates(HirModule& mod, TypeChecker& destination) {
         }
         return args;
     };
+    std::unordered_set<const AstFuncDecl*> inspected;
     auto inspect = [&](auto& groups) {
         for (auto& [name, list] : groups)
             for (auto t : list) {
                 auto& d = *t.astDecl;
                 if (m_inspectingOwner == INVALID_TYPE_ID && t.isDep && !used.contains(&d))
                     continue;
-                if (!d.body || (!destination.m_observing && !destination.m_logical && d.visibility != AstVisibility::Public && !t.isPublishedApi))
+                if (!d.body || (!destination.m_observing && !destination.m_logical && d.visibility != AstVisibility::Public && !t.isPublishedApi && !(m_defaultDiagnostics && needsFunctionInspection(d))))
                     continue;
+                inspected.insert(&d);
                 m_inspecting = &d;
                 m_currentFile = t.sourceFile;
                 m_diag.truncate(0);
@@ -151,7 +187,7 @@ void TypeChecker::inspectTemplates(HirModule& mod, TypeChecker& destination) {
     for (auto& [name, list] : m_genericTypes)
         for (auto t : list) {
             auto& d = *t.astDecl;
-            if (t.isDep ? !owners.contains(&d) : (!destination.m_observing && !destination.m_logical && d.visibility != AstVisibility::Public && !t.isPublishedApi))
+            if (t.isDep ? !owners.contains(&d) : (!destination.m_observing && !destination.m_logical && d.visibility != AstVisibility::Public && !t.isPublishedApi && !(m_defaultDiagnostics && needsMemberInspection(d))))
                 continue;
             m_diag.truncate(0);
             m_currentFile = t.sourceFile;
@@ -184,7 +220,7 @@ void TypeChecker::inspectTemplates(HirModule& mod, TypeChecker& destination) {
         }
     for (auto [id, mask] : equalityParamMasks(mod, equalityOwners))
         destination.m_plan.sharedEqualityMasks[m_structs.at(id).astDecl] = mask;
-    // 默认值在隔离上下文单独绑定，未调用时不产生正式诊断或实例。
+    // 默认值在定义方隔离绑定。只报告无类型依赖的挂起越界，实例和使用依赖仍只来自真实调用
     m_inspecting = nullptr;
     m_collectTemplate = true;
     std::unordered_set<const AstExpr*> defaults;
@@ -197,8 +233,8 @@ void TypeChecker::inspectTemplates(HirModule& mod, TypeChecker& destination) {
     const size_t limit = m_funcSigs.size();
     for (size_t i = 0; i < limit; ++i) {
         auto& entry = m_funcSigs[i];
-        bool exported = !entry.isDep && visibleInPublicInline(entry.visibility, entry.isPublishedApi);
-        if (!std::ranges::any_of(entry.paramDefaults, [&](auto p) { return p && (exported || defaults.contains(p)); }))
+        bool inspectOwn = !entry.isDep && (m_defaultDiagnostics || visibleInPublicInline(entry.visibility, entry.isPublishedApi));
+        if (!std::ranges::any_of(entry.paramDefaults, [&](auto p) { return p && (inspectOwn || defaults.contains(p)); }))
             continue;
         if (entry.astDecl && !entry.astDecl->typeParams.empty() && !std::ranges::any_of(entry.typeParamBindings, [&](auto& p) { return m_parameters.contains(p.second); }))
             continue;
@@ -215,7 +251,9 @@ void TypeChecker::inspectTemplates(HirModule& mod, TypeChecker& destination) {
                 m_diag.truncate(0);
                 m_dependent = false;
                 m_templateFacts.erase(expr);
-                checkDefaultExprImpl(*expr, sig.paramTypes.at(p), sig.paramTypes, sig.paramNames, p, sig.paramSymTypes);
+                checkDefaultExprImpl(*expr, sig.paramTypes.at(p), sig.paramTypes, sig.paramNames, p, sig.paramSymTypes, sig.isSuspend, inlineArgModes(&sig));
+                if (!sig.isDep)
+                    reportDefaultBoundary(0);
             }
         m_typeParamStack.pop_back();
     }
@@ -228,7 +266,7 @@ void TypeChecker::inspectTemplates(HirModule& mod, TypeChecker& destination) {
         auto& info = m_types.get(id);
         if (!iface.astDecl || (!info.genericBaseName.empty() && !dependsOnParameter(id)))
             continue;
-        bool exported = !iface.isDep && visibleInPublicInline(iface.visibility, iface.isPublishedApi);
+        bool inspectOwn = !iface.isDep && (m_defaultDiagnostics || visibleInPublicInline(iface.visibility, iface.isPublishedApi));
         m_typeParamStack.push_back(interfaceTypeScope(id));
         m_currentFile = iface.sourceFile;
         for (auto& method : iface.abstractMethods) {
@@ -239,13 +277,49 @@ void TypeChecker::inspectTemplates(HirModule& mod, TypeChecker& destination) {
             types.insert(types.end(), method.paramTypes.begin(), method.paramTypes.end());
             names.insert(names.end(), method.paramNames.begin(), method.paramNames.end());
             for (size_t p = 0; p < method.paramDefaults.size(); ++p)
-                if (auto expr = method.paramDefaults[p]; expr && (exported || defaults.contains(expr))) {
+                if (auto expr = method.paramDefaults[p]; expr && (inspectOwn || defaults.contains(expr))) {
                     m_diag.truncate(0);
                     m_dependent = false;
                     m_templateFacts.erase(expr);
-                    checkDefaultExprImpl(*expr, method.paramTypes.at(p), types, names, p + 1, {});
+                    checkDefaultExprImpl(*expr, method.paramTypes.at(p), types, names, p + 1, {}, method.isSuspend);
+                    if (!iface.isDep)
+                        reportDefaultBoundary(0);
                 }
         }
+        m_typeParamStack.pop_back();
+    }
+    // 依赖模块只检查用到的模板体，但待定重载的身份还包含其他候选的签名
+    // 同样按声明位置的占位符绑定这些签名，不实例化候选函数，也不记录一次具体调用的类型
+    std::vector<const AstFuncDecl*> signatures;
+    for (const auto& [expr, fact] : m_templateFacts)
+        for (const auto* decl : fact.candidates)
+            if (decl && !decl->typeParams.empty() && inspected.insert(decl).second)
+                signatures.push_back(decl);
+    for (const auto* decl : signatures) {
+        const auto& program = destination.semanticIndex();
+        auto found = program.index.find(decl);
+        if (found == program.index.end())
+            continue;
+        const auto& fn = program.functions.at(found->second);
+        m_currentFile = fn.file;
+        m_diag.truncate(0);
+        GenericTypeArgScope scope;
+        if (fn.owner && !fn.owner->typeParams.empty()) {
+            auto owner = parameters(*fn.owner);
+            for (size_t i = 0; i < owner.size(); ++i)
+                scope.bindings[fn.owner->typeParams[i].name] = owner[i];
+        }
+        auto args = parameters(*decl);
+        for (size_t i = 0; i < args.size(); ++i)
+            scope.bindings[decl->typeParams[i].name] = args[i];
+        m_typeParamStack.push_back(std::move(scope));
+        checkTypeParamConstraints(decl->typeParams, decl->whereConstraints, args, decl->loc, fn.file);
+        if (decl->hasReceiver)
+            resolveTypeName(decl->receiverType, fn.file);
+        for (const auto& param : decl->params)
+            resolveTypeName(param.type, fn.file);
+        if (decl->hasReturnType)
+            resolveTypeName(decl->returnType, fn.file);
         m_typeParamStack.pop_back();
     }
     m_collectTemplate = false;
@@ -291,7 +365,18 @@ void TypeChecker::compareInstances(HirModule& mod, SharingPlan& plan) {
     };
     size_t ti = 0, fi = 0;
     // 检查一个规范候选可能再请求另一类实例，两个队列必须共同排空。
-    while (ti < m_typeRequests.size() || fi < m_functionRequests.size()) {
+    bool pendingExports = true;
+    while (ti < m_typeRequests.size() || fi < m_functionRequests.size() || pendingExports) {
+        // 先排除真实调用已证明不能物化的规范实例，再为公开实例中的嵌套实参补充同一轮证明
+        // 否则仅消费方见到 Cell<Cell<T>> 的具体调用，两端可能选择不同的物理布局
+        if (ti == m_typeRequests.size() && fi == m_functionRequests.size()) {
+            pendingExports = false;
+            m_plan.invalidShared = plan.invalidShared;
+            auto n = m_diag.items().size();
+            materializeSharedGenericExports(mod);
+            if (failed(n))
+                break;
+        }
         while (ti < m_typeRequests.size()) {
             auto [t, args, id] = m_typeRequests[ti++];
             auto key = instanceKey(t.astDecl, args);
@@ -440,6 +525,12 @@ void TypeChecker::compareInstances(HirModule& mod, SharingPlan& plan) {
                 // 与 null 比较时，AnyRef、接口和函数可能保留可空性。该差异会改变后续推断出的实参
                 if (m_types.isValid(e.type) && m_symTypes.isNullChecked(e.symType))
                     v.push_back(0x4e554c4cULL + (m_types.isNullable(e.type) ? 1ULL : 0ULL));
+                // 静态协议可能直接传播调用者的插件上下文，不能与经 AnyRef 重新取得上下文的分派合并
+                if (m_logical) {
+                    auto target = mod.protocolTarget(e, m_types);
+                    if (target < m_funcSigs.size() && m_logical->hasProvider(m_funcSigs[target].astDecl))
+                        reference(target);
+                }
                 // 引用的动态字符串转换对 String 是恒等操作。
                 if (e.kind == K::AnyToString || (e.kind == K::ToString && e.operand && m_types.isReference(e.operand->type)))
                     return true;
@@ -455,7 +546,7 @@ void TypeChecker::compareInstances(HirModule& mod, SharingPlan& plan) {
                 auto op = e.kind;
                 if (op == K::MethodCall && e.object && m_types.isReference(e.object->type) && e.callArgs.empty() && e.symbolId < m_funcSigs.size()) {
                     auto& method = m_funcSigs[e.symbolId];
-                    if (method.isClassMethod && !method.isExtension && !method.isMutating && !method.isSuspend && method.astDecl) {
+                    if (method.isClassMethod && !method.isExtension && !method.isMutating && !method.isSuspend && method.astDecl && (!m_logical || !m_logical->hasProvider(method.astDecl))) {
                         if (method.astDecl->name == "hashCode" && e.type == m_types.intType())
                             op = K::AnyHashCode;
                         if (method.astDecl->name == "toString" && e.type == m_types.stringType())
@@ -567,22 +658,15 @@ void TypeChecker::compareInstances(HirModule& mod, SharingPlan& plan) {
                     out.complete = false;
                 v.insert(v.end(),
                          {UINT64_MAX, static_cast<uint64_t>(e.kind), e.operatorIfaceHash, e.operatorSlotIdx, e.forIteratorIfaceHash, e.forIteratorSlotIdx, e.forHasNextIfaceHash, e.forHasNextSlotIdx, e.forNextIfaceHash, e.forNextSlotIdx});
-                for (auto fn : {e.operatorFuncId, e.forListSizeGetterFn, e.forListGetFn, e.forIteratorFn, e.forHasNextFn, e.forNextFn})
-                    reference(fn);
-                for (auto& item : e.destructureItems)
-                    if (!item.isWildcard)
-                        reference(item.componentFuncId);
             } else if constexpr (std::is_same_v<std::decay_t<decltype(e)>, HirLValue>) {
-                reference(e.delegateGetFuncId);
-                reference(e.delegateSetFuncId);
                 for (auto& step : e.steps) {
                     if (step.kind > HirLValueStep::Kind::RawArrayIndex)
                         out.complete = false;
-                    v.insert(v.end(), {static_cast<uint64_t>(step.kind), step.fieldIndex, step.vcallIfaceHash, step.getterSlotIdx, step.setterSlotIdx});
-                    reference(step.getterFuncId);
-                    reference(step.setterFuncId);
+                    v.insert(v.end(), {static_cast<uint64_t>(step.kind), step.fieldIndex, step.getterIfaceHash, step.vcallIfaceHash, step.getterSlotIdx, step.setterSlotIdx});
                 }
             }
+            if constexpr (std::is_base_of_v<HirImplicitCaller, std::decay_t<decltype(e)>>)
+                visitImplicitCalls(e, mod, m_types, [&](const HirImplicitSite& call) { reference(call.funcId); });
             return true;
         });
         return out;

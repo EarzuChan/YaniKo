@@ -5,6 +5,7 @@
 #include "compile_result_internal.hpp"
 #include "core/image_meta.h"
 #include "core/yklib_format.h"
+#include "frontend/hir_slots.hpp"
 #include "frontend/lexer.hpp"
 #include "frontend/parser.hpp"
 #include "lowering/lowering.hpp"
@@ -31,8 +32,6 @@ static_assert(YK_YKLIB_EXPECTED_PLUGIN_ABI == YK_PLUGIN_ABI_VERSION, "YK_YKLIB_E
 
 namespace {
 
-constexpr uint32_t YKLIB_MANIFEST_SEC_VERSION = 1u;
-constexpr uint32_t YKLIB_TYPED_HIR_SEC_VERSION = 1u;
 constexpr uint32_t MAX_CODEC_DEPTH = 256u;
 
 class BinWriter {
@@ -243,7 +242,7 @@ void serializeManifestSection(const YklibManifestContract& mc, std::vector<uint8
     BinWriter w;
     w.writeStr(mc.moduleName);
     w.writeStr(mc.moduleVersion);
-    w.writeU32(YKLIB_MANIFEST_SEC_VERSION);
+    w.writeU32(YK_YKLIB_MANIFEST_SEC_VERSION);
 
     w.writeU32(static_cast<uint32_t>(mc.directDeps.size()));
     for (const auto& d : mc.directDeps) {
@@ -344,6 +343,7 @@ void serializeManifestSection(const YklibManifestContract& mc, std::vector<uint8
     for (const auto& nr : mc.nativeRequirements) {
         w.writeStr(nr.name);
         w.writeBool(nr.isVal);
+        w.writeBool(nr.isSuspend);
         w.writeU32(static_cast<uint32_t>(nr.paramTypeSigs.size()));
         for (const auto& ps : nr.paramTypeSigs) {
             w.writeStr(ps);
@@ -365,23 +365,42 @@ void serializeManifestSection(const YklibManifestContract& mc, std::vector<uint8
     outBytes = std::move(w.m_buf);
 }
 
+bool readNativeRequirement(BinReader& r, HostNativeReq& nr) {
+    uint32_t pCount = 0;
+    if (!r.readStr(nr.name) || !r.readBool(nr.isVal) || !r.readBool(nr.isSuspend) || !r.readCount(pCount, 4u)) {
+        return false;
+    }
+    if (nr.isVal && (nr.isSuspend || pCount)) {
+        return r.fail("invalid suspension or parameters on a native value in .yklib");
+    }
+    nr.paramTypeSigs.resize(pCount);
+    for (auto& param : nr.paramTypeSigs) {
+        if (!r.readStr(param)) {
+            return false;
+        }
+    }
+    return r.readStr(nr.retTypeSig);
+}
+
+bool readSectionVersion(BinReader& r, const char* name, uint32_t expected) {
+    uint32_t ver = 0;
+    if (!r.readU32(ver)) {
+        return false;
+    }
+    if (ver != expected) {
+        return r.fail("unsupported .yklib " + std::string(name) + " section version " + std::to_string(ver) + " (expected " + std::to_string(expected) + "); repack the module with a matching toolchain");
+    }
+    return true;
+}
+
 bool deserializeManifestSection(const uint8_t* data, size_t size, YklibManifestContract& out, std::string& outErr) {
     BinReader r(data, size);
-    if (!r.readStr(out.moduleName) || !r.readStr(out.moduleVersion)) {
+    if (!r.readStr(out.moduleName) || !r.readStr(out.moduleVersion) || !readSectionVersion(r, "manifest contract", YK_YKLIB_MANIFEST_SEC_VERSION)) {
         outErr = r.m_err;
         return false;
     }
     if (out.moduleName.empty()) {
         outErr = "corrupted .yklib manifest section: empty module name";
-        return false;
-    }
-    uint32_t ver = 0;
-    if (!r.readU32(ver)) {
-        outErr = r.m_err;
-        return false;
-    }
-    if (ver != YKLIB_MANIFEST_SEC_VERSION) {
-        outErr = "unsupported .yklib manifest contract section version " + std::to_string(ver);
         return false;
     }
 
@@ -566,26 +585,13 @@ bool deserializeManifestSection(const uint8_t* data, size_t size, YklibManifestC
         }
     }
 
-    if (!r.readCount(count, 13u)) {
+    if (!r.readCount(count, 14u)) {
         outErr = r.m_err;
         return false;
     }
     out.nativeRequirements.resize(count);
-    for (uint32_t i = 0; i < count; ++i) {
-        auto& nr = out.nativeRequirements[i];
-        uint32_t pCount = 0;
-        if (!r.readStr(nr.name) || !r.readBool(nr.isVal) || !r.readCount(pCount, 4u)) {
-            outErr = r.m_err;
-            return false;
-        }
-        nr.paramTypeSigs.resize(pCount);
-        for (uint32_t k = 0; k < pCount; ++k) {
-            if (!r.readStr(nr.paramTypeSigs[k])) {
-                outErr = r.m_err;
-                return false;
-            }
-        }
-        if (!r.readStr(nr.retTypeSig)) {
+    for (auto& nr : out.nativeRequirements) {
+        if (!readNativeRequirement(r, nr)) {
             outErr = r.m_err;
             return false;
         }
@@ -663,6 +669,7 @@ struct TypedHirSerializer {
         m_body.writeBool(tn.isNullable);
         m_body.writeBool(tn.isFuncType);
         m_body.writeBool(tn.isReceiverFuncType);
+        m_body.writeBool(tn.isSuspend);
         m_body.writeU32(static_cast<uint32_t>(tn.typeArgs.size()));
         for (const auto& ta : tn.typeArgs) {
             writeTypeName(ta);
@@ -944,6 +951,7 @@ struct TypedHirSerializer {
         m_body.writeBool(f.isOperator);
         m_body.writeBool(f.isInfix);
         m_body.writeBool(f.isInline);
+        m_body.writeBool(f.isSuspend);
         m_body.writeBool(f.isPrelude);
         writeAnnotations(f.annotations);
         m_body.writeU32(static_cast<uint32_t>(f.typeParams.size()));
@@ -1255,7 +1263,7 @@ struct TypedHirSerializer {
         writeModulePlan(plan);
 
         BinWriter out;
-        out.writeU32(YKLIB_TYPED_HIR_SEC_VERSION);
+        out.writeU32(YK_YKLIB_TYPED_HIR_SEC_VERSION);
         out.writeU32(static_cast<uint32_t>(m_pool.m_list.size()));
         for (const auto& s : m_pool.m_list) {
             out.writeStr(s);
@@ -1268,6 +1276,7 @@ struct TypedHirSerializer {
 struct TypedHirDeserializer {
     BinReader m_r;
     std::vector<std::string> m_pool;
+    bool m_usesSuspend = false;
 
     TypedHirDeserializer(const uint8_t* data, size_t size) : m_r(data, size) {}
 
@@ -1342,9 +1351,13 @@ struct TypedHirDeserializer {
         if (depth > MAX_CODEC_DEPTH) {
             return m_r.fail("exceeded maximum recursion depth in .yklib Typed-HIR section");
         }
-        if (!m_r.readLoc(tn.loc) || !readPoolStr(tn.name) || !readPoolStr(tn.precomputedLogicalSig) || !m_r.readBool(tn.isNullable) || !m_r.readBool(tn.isFuncType) || !m_r.readBool(tn.isReceiverFuncType)) {
+        if (!m_r.readLoc(tn.loc) || !readPoolStr(tn.name) || !readPoolStr(tn.precomputedLogicalSig) || !m_r.readBool(tn.isNullable) || !m_r.readBool(tn.isFuncType) || !m_r.readBool(tn.isReceiverFuncType) || !m_r.readBool(tn.isSuspend)) {
             return false;
         }
+        if (tn.isSuspend && !tn.isFuncType) {
+            return m_r.fail("invalid suspend flag on a non-function type in .yklib Typed-HIR section");
+        }
+        m_usesSuspend |= tn.isSuspend;
         uint32_t n = 0;
         if (!m_r.readCount(n, 20u)) {
             return false;
@@ -1777,9 +1790,10 @@ struct TypedHirDeserializer {
             return m_r.fail("exceeded maximum recursion depth in .yklib Typed-HIR section");
         }
         if (!m_r.readLoc(f.loc) || !readPoolStr(f.sourceFile) || !readVis(f.visibility) || !m_r.readBool(f.isMutating) || !m_r.readBool(f.isOverride) || !m_r.readBool(f.isOperator) || !m_r.readBool(f.isInfix) || !m_r.readBool(f.isInline) ||
-            !m_r.readBool(f.isPrelude) || !readAnnotations(f.annotations, depth + 1u)) {
+            !m_r.readBool(f.isSuspend) || !m_r.readBool(f.isPrelude) || !readAnnotations(f.annotations, depth + 1u)) {
             return false;
         }
+        m_usesSuspend |= f.isSuspend;
         uint32_t n = 0;
         if (!m_r.readCount(n, 20u)) {
             return false;
@@ -2074,6 +2088,7 @@ struct TypedHirDeserializer {
     }
 
     bool readAstModule(AstModule& mod) {
+        m_usesSuspend = false;
         if (!m_r.readBool(mod.hasNamespace) || !m_r.readLoc(mod.namespaceLoc) || !readPoolStr(mod.namespaceName)) {
             return false;
         }
@@ -2157,6 +2172,7 @@ struct TypedHirDeserializer {
             }
             mod.declOrder[i] = AstModule::DeclRef{kind, idx};
         }
+        mod.usesSuspend = m_usesSuspend;
         return true;
     }
 
@@ -2325,12 +2341,8 @@ struct TypedHirDeserializer {
     }
 
     bool deserialize(std::vector<YklibDeserializedFile>& outFiles, ModulePlan& outPlan) {
-        uint32_t ver = 0;
-        if (!m_r.readU32(ver)) {
+        if (!readSectionVersion(m_r, "Typed-HIR", YK_YKLIB_TYPED_HIR_SEC_VERSION)) {
             return false;
-        }
-        if (ver != YKLIB_TYPED_HIR_SEC_VERSION) {
-            return m_r.fail("unsupported .yklib Typed-HIR section version " + std::to_string(ver));
         }
         uint32_t poolCount = 0;
         if (!m_r.readCount(poolCount, 4u)) {
@@ -2475,26 +2487,23 @@ bool crossCheckEmbeddedYkb(const uint8_t* ykbData, size_t ykbSize, const YklibMa
     }
 
     uint32_t natCount = 0;
-    if (!r.readCount(natCount, 9u)) {
+    if (!r.readCount(natCount, 14u)) {
         outErr = "corrupted embedded .ykb native req table";
         return false;
     }
+    if (natCount != manifest.nativeRequirements.size()) {
+        outErr = "tampered .yklib contract: native requirement count mismatch between contract section and embedded .ykb";
+        return false;
+    }
     for (uint32_t i = 0; i < natCount; ++i) {
-        std::string tmp;
-        uint8_t isVal = 0;
-        uint32_t pc = 0;
-        if (!r.readStr(tmp) || !r.readU8(isVal) || !r.readCount(pc, 4u)) {
+        HostNativeReq nr;
+        if (!readNativeRequirement(r, nr)) {
             outErr = "corrupted embedded .ykb native req";
             return false;
         }
-        for (uint32_t j = 0; j < pc; ++j) {
-            if (!r.readStr(tmp)) {
-                outErr = "corrupted embedded .ykb native param";
-                return false;
-            }
-        }
-        if (!r.readStr(tmp)) {
-            outErr = "corrupted embedded .ykb native ret";
+        const auto& expected = manifest.nativeRequirements[i];
+        if (nr.name != expected.name || nr.isVal != expected.isVal || nr.isSuspend != expected.isSuspend || nr.paramTypeSigs != expected.paramTypeSigs || nr.retTypeSig != expected.retTypeSig) {
+            outErr = "tampered .yklib contract: native requirement mismatch between contract section and embedded .ykb";
             return false;
         }
     }
@@ -2570,8 +2579,9 @@ bool crossCheckEmbeddedYkb(const uint8_t* ykbData, size_t ykbSize, const YklibMa
         return false;
     }
     for (uint32_t i = 0; i < callSigCount; ++i) {
-        uint16_t pc = 0;
-        if (!r.skip(4u) || !r.readU16(pc) || !r.skip(static_cast<size_t>(pc) * 4u)) {
+        uint8_t pc = 0;
+        bool isSuspend = false;
+        if (!r.skip(4u) || !r.readU8(pc) || !r.readBool(isSuspend) || !r.skip(static_cast<size_t>(pc) * 4u)) {
             outErr = "corrupted embedded .ykb call sig";
             return false;
         }
@@ -4602,7 +4612,7 @@ bool YklibInterfaceExtractor::verifyLoadedPackageAgainstChecker(TypeChecker& che
         }
         if (sit->second.visibility == AstVisibility::Public || sit->second.isPublishedApi) {
             auto it = expectedTypes.find(ti.mangleName);
-            uint64_t actualHash = checker.computeTypeLayoutHash(canon);
+            uint64_t actualHash = checker.computeTypeLayoutHash(hir, canon);
             if (it == expectedTypes.end() || it->second != actualHash) {
                 outErr = "tampered .yklib contract in '" + depMod + "': type layout hash mismatch for '" + ti.mangleName + "'";
                 return false;
@@ -4622,7 +4632,7 @@ bool YklibInterfaceExtractor::verifyLoadedPackageAgainstChecker(TypeChecker& che
         }
         if (iit->second.visibility == AstVisibility::Public || iit->second.isPublishedApi) {
             auto it = expectedTypes.find(ti.mangleName);
-            uint64_t actualHash = checker.computeTypeLayoutHash(canon);
+            uint64_t actualHash = checker.computeTypeLayoutHash(hir, canon);
             if (it == expectedTypes.end() || it->second != actualHash) {
                 outErr = "tampered .yklib contract in '" + depMod + "': interface contract hash mismatch for '" + ti.mangleName + "'";
                 return false;
@@ -4685,7 +4695,7 @@ bool YklibInterfaceExtractor::verifyLoadedPackageAgainstChecker(TypeChecker& che
                     continue;
                 }
                 if (gf.astDecl->visibility == AstVisibility::Public || isApiExportedVis(gf.astDecl->visibility, gf.astDecl->annotations)) {
-                    checker.m_importGenericFunctions[gf.astDecl];
+                    checker.m_importGenericFunctions.insert(gf.astDecl);
                     for (const auto& p : gf.astDecl->params) {
                         if (p.defaultValue != nullptr) {
                             checker.m_defaultUses.insert(p.defaultValue.get());
@@ -4761,7 +4771,7 @@ bool YklibInterfaceExtractor::verifyLoadedPackageAgainstChecker(TypeChecker& che
         }
         if ((!checker.m_types.isValid(sig.ownerStructType) || checker.m_types.get(sig.ownerStructType).genericBaseName.empty()) && (!sig.astDecl || sig.astDecl->typeParams.empty())) {
             for (size_t i = 0; i < sig.paramDefaults.size(); ++i) {
-                if (const auto* expr = sig.paramDefaults[i]) {
+                if (const auto* expr = sig.paramDefaults[i]; expr && !checker.interfaceDefaultMethod(sig)) {
                     recomputedBodies.try_emplace(checker.defaultContractKey(sig, i), checker.defaultFingerprint(*expr));
                 }
             }
@@ -4783,7 +4793,7 @@ bool YklibInterfaceExtractor::verifyLoadedPackageAgainstChecker(TypeChecker& che
                 std::string bkey = checker.genericFunctionKey("gfunc:" + ns + "::" + owner + name, *gf.astDecl);
                 recomputedBodies.try_emplace(bkey, checker.bodyFingerprint(*gf.astDecl));
                 if (defaults) {
-                    recordRecomputedDefaults(bkey, gf.astDecl->params, (gf.astDecl->hasReceiver || !owner.empty()) ? 1u : 0u);
+                    recordRecomputedDefaults(bkey, gf.astDecl->params, receiverSlotCount(*gf.astDecl, !owner.empty()));
                 }
             }
         }
@@ -4822,7 +4832,9 @@ bool YklibInterfaceExtractor::verifyLoadedPackageAgainstChecker(TypeChecker& che
                 recordRecomputedDefaults(bkey + ".<ctor" + std::to_string(i) + ">", decl.secondaryCtors[i].params, 0u);
             }
             for (size_t i = 0; i < decl.methods.size(); ++i) {
-                recordRecomputedDefaults(bkey + "." + decl.methods[i].name + "#" + std::to_string(i), decl.methods[i].params, 1u);
+                if (auto key = checker.genericMethodKey(gt, decl.methods[i]); !key.empty())
+                    recomputedBodies.try_emplace(key, checker.bodyFingerprint(decl.methods[i]));
+                recordRecomputedDefaults(bkey + "." + decl.methods[i].name + "#" + std::to_string(i), decl.methods[i].params, receiverSlotCount(decl.methods[i], true));
             }
         }
     }
@@ -5226,11 +5238,6 @@ void compileModuleExCore(const YkCompileModuleExOptions& options, YkCompileResul
 
     Lowering lowering;
     auto lir = lowering.lower(hir);
-    if (outPackArtifacts && lir.usesSuspend) {
-        diag.error("<yklib>", {}, "experimental suspend contracts cannot be packaged in .yklib v1; use source dependencies");
-        res->succeeded = 0;
-        return;
-    }
 
     // 对所有加载的 .yklib 执行段 1 契约与段 2 反序列化 Typed-HIR 的逐项防篡改交叉校验
     for (const auto& pkg : loadedYklibs) {
@@ -5361,12 +5368,12 @@ bool assembleYklibArchive(const std::vector<uint8_t>& manifestContractSection, c
     };
     // 打包端拒绝混装：内嵌字节码与各架构映像必须与清单模块及当前工具链版本一致
     std::string moduleName;
-    if (manifestContractSection.size() >= 4u) {
-        uint32_t nameLen = static_cast<uint32_t>(manifestContractSection[0]) | (static_cast<uint32_t>(manifestContractSection[1]) << 8u) | (static_cast<uint32_t>(manifestContractSection[2]) << 16u) |
-                           (static_cast<uint32_t>(manifestContractSection[3]) << 24u);
-        if (nameLen <= manifestContractSection.size() - 4u) {
-            moduleName.assign(reinterpret_cast<const char*>(manifestContractSection.data() + 4u), nameLen);
-        }
+    std::string moduleVersion;
+    BinReader manifest(manifestContractSection.data(), manifestContractSection.size());
+    BinReader hir(typedHirSection.data(), typedHirSection.size());
+    if (!manifest.readStr(moduleName) || !manifest.readStr(moduleVersion) || !readSectionVersion(manifest, "manifest contract", YK_YKLIB_MANIFEST_SEC_VERSION) || !readSectionVersion(hir, "Typed-HIR", YK_YKLIB_TYPED_HIR_SEC_VERSION)) {
+        outErr = "cannot assemble .yklib: " + (manifest.m_err.empty() ? hir.m_err : manifest.m_err);
+        return false;
     }
     if (moduleName.empty()) {
         outErr = "cannot assemble .yklib: manifest contract section has no module name";

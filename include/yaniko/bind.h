@@ -495,6 +495,14 @@ static inline YkStatus yk_bind_closure_call(YkSpace* space, YkClosure* closure, 
 
 #define YK_DEFINE_INTERFACE(spec_ident, qualified_name_str, props_list, methods_list) const YkHostTypeSpec spec_ident = yk_bind_make_interface_spec((qualified_name_str), (props_list), (methods_list))
 
+/* 挂起任务、闭包与绑定复用同一强签名。复合字面量的地址仅借给本次调用 */
+#define YK_FUNC_SIG0(ret) (&(const YkHostFuncSig){0u, 0u, NULL, (ret)})
+#define YK_FUNC_SIG(ret, ...) (&(const YkHostFuncSig){0u, (uint32_t)(sizeof((const char* const[]){__VA_ARGS__}) / sizeof(const char*)), (const char* const[]){__VA_ARGS__}, (ret)})
+#define YK_START_TASK0(space, module, name, ret, out_task) yk_space_start_task((space), (module), (name), YK_FUNC_SIG0(ret), NULL, 0u, (out_task))
+#define YK_START_TASK(space, module, name, ret, args_lvalue, out_task, ...) yk_space_start_task((space), (module), (name), YK_FUNC_SIG(ret, __VA_ARGS__), &(args_lvalue), sizeof(args_lvalue), (out_task))
+#define YK_START_CLOSURE0(space, closure, ret, out_task) yk_closure_start((space), (closure), YK_FUNC_SIG0(ret), NULL, 0u, (out_task))
+#define YK_START_CLOSURE(space, closure, ret, args_lvalue, out_task, ...) yk_closure_start((space), (closure), YK_FUNC_SIG(ret, __VA_ARGS__), &(args_lvalue), sizeof(args_lvalue), (out_task))
+
 /* C11 强签名 @Native 函数绑定、延迟构造提供、实例构造、方法调用与宿主闭包复合字面量便利宏 */
 #define YK_BIND_NATIVE_FN0(space, name_str, fn_ptr, ret_sig_str) yk_bind_native_fn0((space), (name_str), (fn_ptr), (ret_sig_str))
 

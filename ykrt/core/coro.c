@@ -1,5 +1,4 @@
 #include "core/coro_internal.h"
-#include "core/module_instance.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -27,7 +26,7 @@ static int fits(const YkCoroFrameDesc* desc, YkCoroValue v, uint32_t offset) {
 }
 
 int ykrt_coro_valid_frame(const YkCoroFrameDesc* desc) {
-    if (!desc || !desc->state || !valid_value(desc->return_value) || !valid_alignment(desc->payload_align) || (desc->slot_count && !desc->slots) || (desc->dependency_count && !desc->dependencies))
+    if (!desc || !desc->state || !valid_value(desc->return_value) || !valid_alignment(desc->payload_align) || (desc->slot_count && !desc->slots) || (desc->dependency_count && !desc->dependencies) || (desc->read_count && !desc->reads))
         return 0;
     uint32_t end = 0;
     for (uint32_t i = 0; i < desc->slot_count; ++i) {
@@ -58,38 +57,104 @@ YkCoroScheduler* ykrt_coro_scheduler(YkSpace* space) {
     return space->scheduler;
 }
 
-static YkCoroTask* current_task(YkSpace* space) {
+static YkTask* current_task(YkSpace* space) {
     if (!ykrt_space_thread_owns(space))
         yk_panic(NULL, "suspension on the wrong thread");
-    YkCoroTask* task = space->scheduler ? space->scheduler->running : NULL;
+    YkTask* task = space->scheduler ? space->scheduler->running : NULL;
     if (!task)
         yk_panic(space, "suspension requires a running task");
     return task;
 }
 
 YkCoroSignal ykrt_coro_signal(const YkSpace* space) {
-    const YkCoroTask* task = space->scheduler ? space->scheduler->running : NULL;
+    const YkTask* task = space->scheduler ? space->scheduler->running : NULL;
     return task ? task->signal : YK_CORO_RETURNED;
 }
 
-void ykrt_coro_yield(YkSpace* space) {
-    YkCoroTask* task = current_task(space);
-    if (task->signal != YK_CORO_RETURNED)
-        yk_panic(space, "invalid suspension during cleanup or transfer");
-    task->signal = task->cancel_requested ? YK_CORO_CANCELLING : YK_CORO_SUSPENDED;
+const YkCoroFrame* ykrt_coro_trace(const YkSpace* space) {
+    const YkCoroScheduler* scheduler = space->scheduler;
+    const YkTask* task = scheduler ? scheduler->running : NULL;
+    if (!task || !task->top)
+        return NULL;
+    /* 恢复中的顶帧已在活动调用链上。异步转换及其宿主重入发生在恢复之前，保留完整等待链 */
+    return scheduler->resuming && space->top_frame ? task->top->parent : task->top;
 }
 
-void ykrt_coro_wait(YkSpace* space, uint64_t token) {
-    YkCoroTask* task = current_task(space);
-    if (task->signal != YK_CORO_RETURNED || task->wait)
-        yk_panic(space, "invalid wait during cleanup or transfer");
-    /* 此后即使第一帧分配失败，受保护入口也能找到并归还凭据 */
-    task->wait = ykrt_coro_claim(task, token);
-    if (!task->wait)
-        yk_panic(space, "unknown or already claimed completion token");
-    if (task->cancel_requested)
-        ykrt_coro_consume(space, task->wait, NULL);
-    task->signal = task->cancel_requested ? YK_CORO_CANCELLING : YK_CORO_SUSPENDED;
+/* 调用凭证只在原生回调的动态范围内有效。挂起信号在其返回之后才对脚本可见 */
+struct YkSuspendCall {
+    YkTask* task;
+    YkNativeBinding* binding;
+    uint32_t enter_depth;
+    int requested;
+    uint64_t delay;
+};
+
+static YkStatus check_request(YkSuspendCall* call) {
+    if (!call)
+        return YK_ERR_INVALID_ARG;
+    YkSpace* space = call->binding->space;
+    if (!ykrt_space_thread_owns(space) || space->enter_depth != call->enter_depth || call->requested || space->in_host_cleanup || space->in_finalizer)
+        return YK_ERR_DENIED;
+    return YK_OK;
+}
+
+YkStatus yk_suspend_delay(YkSuspendCall* call, uint64_t milliseconds) {
+    YkStatus status = check_request(call);
+    if (status != YK_OK)
+        return status;
+    if (strcmp(call->binding->suspend_result, "Unit") != 0)
+        return YK_ERR_INVALID_ARG;
+    call->requested = 1;
+    call->delay = milliseconds;
+    return YK_OK;
+}
+
+YkStatus yk_suspend_yield(YkSuspendCall* call) {
+    return yk_suspend_delay(call, 0);
+}
+
+YkStatus yk_suspend_await(YkSuspendCall* call, uint64_t token_id, YkAsyncConvertFn convert) {
+    YkStatus status = check_request(call);
+    if (status != YK_OK)
+        return status;
+    if (!convert && strcmp(call->binding->suspend_result, "Unit") != 0)
+        return YK_ERR_INVALID_ARG;
+    YkCoroTicket* ticket = ykrt_coro_claim(call->task, token_id);
+    if (!ticket)
+        return YK_ERR_NOT_FOUND;
+    /* 续体分配失败或回调中止时，退出路径也能找到并归还凭据 */
+    call->task->wait = ticket;
+    ticket->convert = convert;
+    ticket->binding = call->binding;
+    ++ticket->binding->refs;
+    call->requested = 1;
+    return YK_OK;
+}
+
+void ykrt_coro_native(YkSpace* space, YkNativeBinding* binding, void* args, void* ret, const YkTypeDesc* gc_type) {
+    YkTask* task = current_task(space);
+    if (task->signal != YK_CORO_RETURNED || task->wait || space->native_depth)
+        yk_panic(space, "invalid suspension during cleanup or host re-entry");
+    YkSuspendCall call = {.task = task, .binding = binding, .enter_depth = space->enter_depth};
+    /* 完成后到宿主回调退出之间也可能触发 GC。只在回调的动态范围内借用输出地址 */
+    task->scheduler->native_result = (YkTypedRoot){ret, gc_type};
+    ++space->native_depth;
+    YkStatus status = binding->suspend_fn(space, binding->user_data, &call, args, ret);
+    --space->native_depth;
+    task->scheduler->native_result = (YkTypedRoot){0};
+    if (status != YK_OK)
+        yk_panic(space, "suspending native callback failed");
+    if (!call.requested)
+        return;
+    if (task->cancel_requested) {
+        if (task->wait)
+            ykrt_coro_consume(space, task->wait);
+        task->signal = YK_CORO_CANCELLING;
+        return;
+    }
+    if (call.delay && !ykrt_coro_add_timer(space, task, call.delay))
+        yk_panic(space, "out of memory scheduling timer");
+    task->signal = YK_CORO_SUSPENDED;
 }
 
 /* 跨模块、跨后端的父子连接只发生在真正挂起时。引用经擦除可有不同的逻辑名称 */
@@ -109,7 +174,7 @@ static void check_return_slot(YkSpace* space, const YkCoroFrame* child, YkCoroVa
 }
 
 static YkCoroSignal checkpoint(YkSpace* space, YkVmVersionHeader* version, uint32_t inst_id, const YkCoroFrameDesc* desc, void** payload) {
-    YkCoroTask* task = current_task(space);
+    YkTask* task = current_task(space);
     /* 回调已请求取消时，原调用链仍在，直接走清理边，无需再登记等待或续体 */
     if (task->signal == YK_CORO_RETURNED || task->signal == YK_CORO_CANCELLING)
         return task->signal;
@@ -117,8 +182,20 @@ static YkCoroSignal checkpoint(YkSpace* space, YkVmVersionHeader* version, uint3
         yk_panic(space, "invalid coroutine checkpoint");
     if (task->tail)
         check_return_slot(space, task->tail, desc->result);
-    if (!task->pending && task->wait && (desc->result.size != sizeof(int64_t) || desc->result.gc_type))
-        yk_panic(space, "invalid completion result layout");
+    if (!task->pending && task->wait) {
+        /* 允许先绑定后装载。首次实际等待时已确定空间内的类型表示，后续只核对布局 */
+        YkNativeBinding* binding = task->wait->binding;
+        if (!binding->suspend_align) {
+            const char* sig = binding->suspend_result;
+            YkSigAbiLayout layout;
+            if (!ykrt_resolve_sig_abi_layout(space, NULL, 0, NULL, sig, strlen(sig), 0, &layout))
+                yk_panic(space, "unresolved completion result layout");
+            binding->suspend_size = layout.size;
+            binding->suspend_align = layout.align;
+        }
+        if (desc->result.size != binding->suspend_size || desc->result.align != binding->suspend_align)
+            yk_panic(space, "invalid completion result layout");
+    }
 
     size_t alignment = desc->payload_align;
     size_t offset = align_up(sizeof(YkCoroFrame), alignment);
@@ -152,21 +229,15 @@ YkCoroSignal ykrt_coro_checkpoint(YkSpace* space, YkVmVersionHeader* owner, cons
     return checkpoint(space, owner, 0, desc, payload);
 }
 
-static YkCoroSignal aot_checkpoint(YkSpace* space, uint32_t inst_id, const YkCoroFrameDesc* desc, void** payload) {
+YkCoroSignal ykrt_coro_aot_checkpoint(YkSpace* space, uint32_t inst_id, const YkCoroFrameDesc* desc, void** payload) {
     return checkpoint(space, NULL, inst_id, desc, payload);
 }
 
-void ykrt_coro_init_api(YkCoroApi* api) {
-    api->yield_now = ykrt_coro_yield;
-    api->wait_token = ykrt_coro_wait;
-    api->checkpoint = aot_checkpoint;
-}
-
 static void* return_slot(YkCoroFrame* frame) {
-    return (uint8_t*)ykrt_coro_payload(frame) + frame->desc->result_offset;
+    return frame->desc->result.size ? (uint8_t*)ykrt_coro_payload(frame) + frame->desc->result_offset : NULL;
 }
 
-void ykrt_coro_scan_frame(YkCoroFrame* frame, YkRootVisitFn visit, void* ctx) {
+static void scan_frame(YkCoroFrame* frame, YkRootVisitFn visit, YkRootVisitFn visit_result, void* ctx) {
     const YkCoroFrameDesc* desc = frame->desc;
     for (uint32_t i = 0; i < desc->slot_count; ++i) {
         const YkCoroSlot* slot = &desc->slots[i];
@@ -174,32 +245,38 @@ void ykrt_coro_scan_frame(YkCoroFrame* frame, YkRootVisitFn visit, void* ctx) {
             ykrt_gc_scan_value((uint8_t*)ykrt_coro_payload(frame) + slot->offset, slot->value.gc_type, visit, ctx);
     }
     if (desc->result.gc_type)
-        ykrt_gc_scan_value(return_slot(frame), desc->result.gc_type, visit, ctx);
+        ykrt_gc_scan_value(return_slot(frame), desc->result.gc_type, visit_result, ctx);
 }
 
-static void scan_chain(YkCoroFrame* frame, YkRootVisitFn visit, YkVersionVisitFn version, void* ctx) {
+void ykrt_coro_scan_frame(YkCoroFrame* frame, YkRootVisitFn visit, void* ctx) {
+    scan_frame(frame, visit, visit, ctx);
+}
+
+static void scan_chain(YkCoroFrame* frame, YkRootVisitFn visit, YkRootVisitFn visit_top, YkVersionVisitFn version, void* ctx) {
     for (; frame; frame = frame->parent) {
         visit(ctx, frame);
         version(ctx, frame->vm_version, frame->inst_id);
-        ykrt_coro_scan_frame(frame, visit, ctx);
+        scan_frame(frame, visit, visit_top, ctx);
+        visit_top = visit;
     }
 }
 
-void ykrt_coro_scan_roots(YkSpace* space, YkRootVisitFn visit, YkVersionVisitFn version, void* ctx) {
+void ykrt_coro_scan_roots(YkSpace* space, YkRootVisitFn visit, YkRootVisitFn visit_native, YkVersionVisitFn version, void* ctx) {
     if (!space->scheduler)
         return;
-    for (YkCoroTask* task = space->scheduler->tasks; task; task = task->next) {
-        /* 实际执行期间旧链和正在建立的新链都必须可达 */
-        scan_chain(task->top, visit, version, ctx);
-        scan_chain(task->pending, visit, version, ctx);
-        if (task->result_layout.gc_type && (task->state == YK_TASK_RUNNING || task->state == YK_TASK_DONE)) {
-            version(ctx, task->result_version, task->result_inst_id);
-            ykrt_gc_scan_value(task->result, task->result_layout.gc_type, visit, ctx);
-        }
+    const YkTypedRoot* root = &space->scheduler->native_result;
+    if (root->desc)
+        ykrt_gc_scan_value(root->ptr, root->desc, visit_native, ctx);
+    for (YkTask* task = space->scheduler->tasks; task; task = task->next) {
+        /* 旧链和正在建立的新链都必须可达。异步结果转换期间，顶帧的返回槽仍由宿主填写 */
+        scan_chain(task->top, visit, task->wait && task->state == YK_TASK_RUNNING ? visit_native : visit, version, ctx);
+        scan_chain(task->pending, visit, visit, version, ctx);
+        if (task->result_ref && (task->state == YK_TASK_RUNNING || task->state == YK_TASK_DONE))
+            ykrt_gc_scan_value(task->result, &g_yk_anyref_slot_type_desc, visit, ctx);
     }
 }
 
-static void remove_ready(YkCoroScheduler* scheduler, YkCoroTask* task) {
+static void remove_ready(YkCoroScheduler* scheduler, YkTask* task) {
     if (!task->queued)
         return;
     if (task->ready_prev)
@@ -215,7 +292,8 @@ static void remove_ready(YkCoroScheduler* scheduler, YkCoroTask* task) {
     task->queued = 0;
 }
 
-void ykrt_coro_ready(YkCoroScheduler* scheduler, YkCoroTask* task) {
+void ykrt_coro_ready(YkCoroScheduler* scheduler, YkTask* task) {
+    ykrt_coro_remove_timer(scheduler, task);
     task->state = task->cancel_requested ? YK_TASK_CANCEL_PENDING : YK_TASK_READY;
     if (task->queued)
         return;
@@ -228,38 +306,37 @@ void ykrt_coro_ready(YkCoroScheduler* scheduler, YkCoroTask* task) {
     task->queued = 1;
 }
 
-static int finished(const YkCoroTask* task) {
+static int finished(const YkTask* task) {
     return task->state == YK_TASK_DONE || task->state == YK_TASK_CANCELLED || task->state == YK_TASK_PANICKED;
 }
 
-static void drop_task(YkCoroScheduler* scheduler, YkCoroTask* task) {
+static void drop_task(YkCoroScheduler* scheduler, YkTask* task) {
     if (task->prev)
         task->prev->next = task->next;
     else
         scheduler->tasks = task->next;
     if (task->next)
         task->next->prev = task->prev;
+    if (task->value_root)
+        yk_value_root_destroy(task->value_root);
     free(task);
 }
 
-/* 启动入口与实参只在首次驱动中借用，续体不会持有符号名或宿主地址 */
-typedef struct YkCoroTarget {
-    YkCoroEntry entry;
-    YkVmVersionHeader* owner;
-    uint32_t inst_id;
-    void* args;
-} YkCoroTarget;
-
 typedef struct YkCoroRun {
-    YkCoroTask* task;
-    const YkCoroTarget* start;
+    YkTask* task;
+    const YkTaskTarget* start;
 } YkCoroRun;
 
 /* 每次恢复从新的宿主保护边界进入。父级只由这个循环接管，永不从子级递归调用 */
 static YkStatus run_chain(YkSpace* space, void* data) {
     YkCoroRun* run = (YkCoroRun*)data;
-    YkCoroTask* task = run->task;
+    YkTask* task = run->task;
     const YkVmHooks* hooks = ykrt_vm_hooks();
+    if (task->wait) {
+        if (!task->cancel_requested)
+            ykrt_coro_convert(space, task->wait, return_slot(task->top));
+        ykrt_coro_consume(space, task->wait);
+    }
     do {
         YkCoroFrame* frame = task->top;
         YkCoroFrame* parent = frame ? frame->parent : NULL;
@@ -267,13 +344,17 @@ static YkStatus run_chain(YkSpace* space, void* data) {
         task->signal = frame && task->cancel_requested ? YK_CORO_CANCELLING : YK_CORO_RETURNED;
         YkStatus status = YK_OK;
         if (!frame) {
-            const YkCoroTarget* target = run->start;
-            if (target->owner)
-                status = hooks->coro_start(space, space->vm_state, target->owner, target->entry.function_id, target->args, ret);
-            else
-                target->entry.start(space, target->inst_id, target->args, ret);
+            const YkTaskTarget* target = run->start;
+            if (target->closure) {
+                YkClosure* closure = target->closure;
+                ykrt_closure_check_eligible(space, closure);
+                closure->entry(space, closure->env, closure->vm_ctx, target->args, ret);
+            } else {
+                status = ykrt_invoke_export(space, target->aot_desc != NULL, target->aot_desc, target->module_name, target->symbol_key, target->args, ret);
+            }
         } else {
             const YkCoroFrameDesc* desc = frame->desc;
+            task->scheduler->resuming = 1;
             ++task->scheduler->stats.resumes;
             if (frame->vm_version)
                 status = hooks->coro_resume(space, space->vm_state, frame->vm_version, desc, ykrt_coro_payload(frame), task->signal, ret);
@@ -285,7 +366,10 @@ static YkStatus run_chain(YkSpace* space, void* data) {
         if (task->signal == YK_CORO_SUSPENDED) {
             if (!task->tail)
                 yk_panic(space, "suspension escaped without a continuation");
-            check_return_slot(space, task->tail, parent ? parent->desc->result : task->result_layout);
+            if (parent)
+                check_return_slot(space, task->tail, parent->desc->result);
+            else if (task->tail->desc->return_value.size != task->result_size || task->tail->desc->return_value.align != task->result_align)
+                yk_panic(space, "incompatible task result layout");
             task->tail->parent = parent;
             task->top = task->pending;
             task->pending = NULL;
@@ -300,17 +384,17 @@ static YkStatus run_chain(YkSpace* space, void* data) {
     return YK_OK;
 }
 
-static YkStatus drive(YkSpace* space, YkCoroTask* task, const YkCoroTarget* start) {
+static YkStatus drive(YkSpace* space, YkTask* task, const YkTaskTarget* start) {
     YkCoroScheduler* scheduler = task->scheduler;
     remove_ready(scheduler, task);
+    ykrt_coro_remove_timer(scheduler, task);
     scheduler->running = task;
     task->state = YK_TASK_RUNNING;
-    if (task->wait)
-        ykrt_coro_consume(space, task->wait, task->cancel_requested ? NULL : return_slot(task->top));
     YkCoroRun run = {task, start};
     YkStatus status = ykrt_space_run_protected(space, run_chain, &run);
+    scheduler->resuming = 0;
     if (status == YK_OK && task->signal == YK_CORO_SUSPENDED) {
-        if (task->wait && !task->wait->delivered && !task->cancel_requested)
+        if (((task->wait && !task->wait->delivered) || task->timer_index) && !task->cancel_requested)
             task->state = YK_TASK_WAITING;
         else
             ykrt_coro_ready(scheduler, task);
@@ -318,71 +402,75 @@ static YkStatus drive(YkSpace* space, YkCoroTask* task, const YkCoroTarget* star
         return YK_OK;
     }
     if (status != YK_OK) {
+        scheduler->native_result = (YkTypedRoot){0};
         task->signal = YK_CORO_PANIC;
+        ykrt_coro_remove_timer(scheduler, task);
         if (task->wait)
-            ykrt_coro_consume(space, task->wait, NULL);
+            ykrt_coro_consume(space, task->wait);
         task->state = YK_TASK_PANICKED;
     } else {
         task->state = task->signal == YK_CORO_CANCELLING ? YK_TASK_CANCELLED : YK_TASK_DONE;
     }
-    if (task->state != YK_TASK_DONE) {
-        task->result_version = NULL;
-        task->result_inst_id = 0;
-        task->result_layout.gc_type = NULL;
+    if (task->state != YK_TASK_DONE && task->value_root) {
+        yk_value_root_destroy(task->value_root);
+        task->value_root = NULL;
+        task->result = NULL;
     }
     task->top = NULL;
     task->pending = NULL;
     task->tail = NULL;
     scheduler->running = NULL;
     --scheduler->stats.active;
+    if (task->detached && !scheduler->closing)
+        drop_task(scheduler, task);
     return status;
 }
 
 /* 释放最后一个隐式持有理由之后，其他线程即可接管，当前入口不再访问空间或任务 */
-static YkStatus finish_drive(YkSpace* space, YkStatus status) {
+YkStatus ykrt_coro_finish(YkSpace* space, YkStatus status) {
     if (!space->scheduler || !space->scheduler->stats.active)
         ykrt_space_bind_tasks(space, 0);
     return status;
 }
 
-static YkStatus find_entry(YkSpace* space, const char* module, const char* name, YkCoroTarget* target) {
-    const YkAotModuleInstance* inst = ykrt_aot_instance_find_active(space, module);
-    if (inst) {
-        if (inst->desc->abi_version != YK_CORO_ABI_VERSION)
-            return YK_ERR_NOT_FOUND;
-        const YkCoroModuleDesc* desc = (const YkCoroModuleDesc*)inst->desc;
-        for (uint32_t i = 0; i < desc->entry_count; ++i) {
-            if (strcmp(name, desc->entries[i].name))
-                continue;
-            if (target->inst_id)
-                return YK_ERR_INVALID_ARG;
-            target->inst_id = inst->inst_id;
-            target->entry = desc->entries[i];
-        }
-        return target->inst_id ? YK_OK : YK_ERR_NOT_FOUND;
-    }
-    const YkVmHooks* hooks = ykrt_vm_hooks();
-    if (!hooks->coro_find_entry || !space->vm_state)
-        return YK_ERR_NOT_FOUND;
-    return hooks->coro_find_entry(space->vm_state, module, name, &target->entry, &target->owner);
+YkStatus ykrt_coro_begin(YkSpace* space, YkTask** out_task) {
+    if (!space)
+        return YK_ERR_INVALID_ARG;
+    if (out_task)
+        *out_task = NULL;
+    if (!ykrt_space_bind_tasks(space, 1))
+        return YK_ERR_DENIED;
+    YkStatus status = ykrt_coro_gate(space, 1);
+    if (status == YK_OK && !out_task)
+        status = YK_ERR_INVALID_ARG;
+    return status == YK_OK ? YK_OK : ykrt_coro_finish(space, status);
 }
 
-static YkStatus launch(YkSpace* space, YkCoroScheduler* scheduler, const YkCoroTarget* target, uint32_t args_size, YkCoroTask** out_task) {
-    if (target->entry.args_size != args_size || (args_size && !target->args))
-        return YK_ERR_INVALID_ARG;
-    YkCoroValue result = target->entry.result;
-    if (!valid_value(result))
+YkStatus ykrt_coro_launch(YkSpace* space, const YkTaskTarget* target, YkTask** out_task) {
+    YkCoroScheduler* scheduler = ykrt_coro_scheduler(space);
+    if (!scheduler)
+        return YK_ERR_OOM;
+    YkSigAbiLayout result = target->layout;
+    if (!valid_alignment(result.align))
         return YK_ERR_BAD_MODULE;
-    YkCoroTask* task = (YkCoroTask*)calloc(1, sizeof(*task) + result.size + result.align);
+    size_t extra = target->aggregate ? 0 : (size_t)result.size + result.align - 1;
+    YkTask* task = (YkTask*)calloc(1, sizeof(*task) + extra);
     if (!task)
         return YK_ERR_OOM;
     task->scheduler = scheduler;
-    task->result_layout = result;
-    if (result.gc_type) {
-        task->result_version = target->owner;
-        task->result_inst_id = target->inst_id;
+    task->result_size = result.size;
+    task->result_align = result.align;
+    task->result_ref = result.is_ref;
+    if (target->aggregate) {
+        YkStatus status = ykrt_value_root_new(space, target->return_type, NULL, &task->value_root);
+        if (status != YK_OK) {
+            free(task);
+            return status;
+        }
+        task->result = task->value_root->data;
+    } else if (result.size) {
+        task->result = (void*)align_up((uintptr_t)(task + 1), result.align);
     }
-    task->result = (void*)align_up((uintptr_t)(task + 1), result.align);
     task->next = scheduler->tasks;
     if (scheduler->tasks)
         scheduler->tasks->prev = task;
@@ -392,45 +480,28 @@ static YkStatus launch(YkSpace* space, YkCoroScheduler* scheduler, const YkCoroT
     return drive(space, task, target);
 }
 
-YkStatus ykrt_coro_start(YkSpace* space, const char* module, const char* name, void* args, uint32_t args_size, YkCoroTask** out_task) {
-    if (!space || !out_task || !module || !name)
-        return YK_ERR_INVALID_ARG;
-    if (!ykrt_space_bind_tasks(space, 1))
-        return YK_ERR_DENIED;
-    YkStatus status = ykrt_coro_gate(space, 1);
-    if (status != YK_OK)
-        return finish_drive(space, status);
-    *out_task = NULL;
-    YkCoroScheduler* scheduler = ykrt_coro_scheduler(space);
-    YkCoroTarget target = {.args = args};
-    status = scheduler ? find_entry(space, module, name, &target) : YK_ERR_OOM;
-    if (status == YK_OK)
-        status = launch(space, scheduler, &target, args_size, out_task);
-    return finish_drive(space, status);
-}
-
-static YkStatus check_task(YkSpace* space, const YkCoroTask* task, int require_idle) {
+static YkStatus check_task(YkSpace* space, const YkTask* task, int require_idle) {
     YkStatus status = ykrt_coro_gate(space, require_idle);
     if (status != YK_OK)
         return status;
-    if (!task || !space->scheduler || task->scheduler != space->scheduler)
+    if (!task || !space->scheduler || task->scheduler != space->scheduler || task->detached)
         return YK_ERR_INVALID_ARG;
     return YK_OK;
 }
 
-YkStatus ykrt_coro_step(YkSpace* space, YkCoroTask* task) {
+YkStatus yk_task_step(YkSpace* space, YkTask* task) {
     YkStatus status = check_task(space, task, 1);
     if (status != YK_OK)
         return status;
     if (finished(task))
         return YK_ERR_DENIED;
-    ykrt_coro_accept(space->scheduler);
+    ykrt_coro_poll(space);
     if (!task->queued)
         return YK_ERR_NOT_FOUND;
-    return finish_drive(space, drive(space, task, NULL));
+    return ykrt_coro_finish(space, drive(space, task, NULL));
 }
 
-YkStatus ykrt_coro_pump(YkSpace* space, uint32_t budget, uint32_t* out_steps) {
+YkStatus yk_space_pump(YkSpace* space, uint32_t budget, uint32_t* out_steps) {
     YkStatus status = ykrt_coro_gate(space, 1);
     if (status != YK_OK)
         return status;
@@ -440,17 +511,17 @@ YkStatus ykrt_coro_pump(YkSpace* space, uint32_t budget, uint32_t* out_steps) {
     YkCoroScheduler* scheduler = space->scheduler;
     if (!scheduler)
         return YK_OK;
-    ykrt_coro_accept(scheduler);
+    ykrt_coro_poll(space);
     while (*out_steps < budget && scheduler->ready_head) {
         ++*out_steps;
         status = drive(space, scheduler->ready_head, NULL);
         if (status != YK_OK || !scheduler->stats.active)
             break;
     }
-    return finish_drive(space, status);
+    return ykrt_coro_finish(space, status);
 }
 
-YkStatus ykrt_coro_cancel(YkSpace* space, YkCoroTask* task) {
+YkStatus yk_task_cancel(YkSpace* space, YkTask* task) {
     YkStatus status = check_task(space, task, 0);
     if (status != YK_OK)
         return status;
@@ -462,7 +533,7 @@ YkStatus ykrt_coro_cancel(YkSpace* space, YkCoroTask* task) {
     return YK_OK;
 }
 
-YkStatus ykrt_coro_task_state(YkSpace* space, const YkCoroTask* task, YkTaskState* out) {
+YkStatus yk_task_state(YkSpace* space, const YkTask* task, YkTaskState* out) {
     YkStatus status = check_task(space, task, 0);
     if (status != YK_OK)
         return status;
@@ -472,30 +543,34 @@ YkStatus ykrt_coro_task_state(YkSpace* space, const YkCoroTask* task, YkTaskStat
     return YK_OK;
 }
 
-YkStatus ykrt_coro_result(YkSpace* space, const YkCoroTask* task, void* out, uint32_t size) {
+YkStatus yk_task_result(YkSpace* space, const YkTask* task, void* out, size_t size) {
     YkStatus status = check_task(space, task, 0);
     if (status != YK_OK)
         return status;
     if (task->state != YK_TASK_DONE)
         return task->state == YK_TASK_PANICKED ? YK_ERR_PANIC : YK_ERR_DENIED;
-    if ((size && !out) || task->result_layout.size != size)
+    if ((size && !out) || task->result_size != size)
         return YK_ERR_INVALID_ARG;
     if (size)
         memcpy(out, task->result, size);
     return YK_OK;
 }
 
-YkStatus ykrt_coro_release(YkSpace* space, YkCoroTask* task) {
-    YkStatus status = check_task(space, task, 0);
+YkStatus yk_task_release(YkSpace* space, YkTask* task) {
+    /* 宿主清理可析构持有的任务，包括关闭空间时尚待遍历的其他任务 */
+    YkStatus status = ykrt_space_check_release_access(space);
     if (status != YK_OK)
         return status;
-    if (!finished(task))
-        return YK_ERR_DENIED;
-    drop_task(space->scheduler, task);
+    if (!task || !space->scheduler || task->scheduler != space->scheduler || task->detached)
+        return YK_ERR_INVALID_ARG;
+    if (finished(task) && !space->scheduler->closing)
+        drop_task(space->scheduler, task);
+    else
+        task->detached = 1;
     return YK_OK;
 }
 
-YkStatus ykrt_coro_stats(YkSpace* space, YkCoroStats* out) {
+YkStatus yk_space_task_stats(YkSpace* space, YkTaskStats* out) {
     YkStatus status = ykrt_coro_gate(space, 0);
     if (status != YK_OK)
         return status;
@@ -527,7 +602,7 @@ YkStatus ykrt_coro_close_space(YkSpace* space) {
         return YK_ERR_DENIED;
     scheduler->closing = 1;
     YkStatus failure = YK_OK;
-    for (YkCoroTask* task = scheduler->tasks; task; task = task->next) {
+    for (YkTask* task = scheduler->tasks; task; task = task->next) {
         if (!finished(task)) {
             task->cancel_requested = 1;
             YkStatus status = drive(space, task, NULL);
@@ -537,13 +612,26 @@ YkStatus ykrt_coro_close_space(YkSpace* space) {
     }
     /* 失败时按 yk_space_destroy 约定保留所有权，已完成或已中止的清理不会在重试时重放 */
     if (failure != YK_OK) {
+        for (YkTask *task = scheduler->tasks, *next; task; task = next) {
+            next = task->next;
+            if (task->detached)
+                drop_task(scheduler, task);
+        }
         scheduler->closing = 0;
-        return finish_drive(space, failure);
+        return ykrt_coro_finish(space, failure);
     }
     ykrt_coro_close_hub(space);
+    return YK_OK;
+}
+
+/* 挂起链与生产端已处理完毕。所有宿主清理结束后才能使最后的任务句柄失效 */
+void ykrt_coro_destroy_space(YkSpace* space) {
+    YkCoroScheduler* scheduler = space->scheduler;
+    if (!scheduler)
+        return;
     while (scheduler->tasks)
         drop_task(scheduler, scheduler->tasks);
     space->scheduler = NULL;
+    free(scheduler->timers);
     free(scheduler);
-    return YK_OK;
 }

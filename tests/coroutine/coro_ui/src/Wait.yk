@@ -1,6 +1,6 @@
 namespace coro_ui
 
-public suspend fun waitOnly(ticket: ULong): Long = __yk_proto_wait_token(ticket)
+public suspend fun waitOnly(ticket: ULong): Long = waitValue(ticket)
 
 public suspend fun twoWaits(first: ULong, second: ULong): Long {
     val a = waitOnly(first)

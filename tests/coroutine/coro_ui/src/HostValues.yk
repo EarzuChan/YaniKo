@@ -1,0 +1,35 @@
+namespace coro_ui
+
+@Align(64)
+public struct HostPoint(public val x: Int, public val y: Int)
+
+public suspend fun movePoint(n: Int, point: HostPoint, label: String): HostPoint {
+    pauseNow()
+    return HostPoint(point.x + n, point.y + label.length)
+}
+
+public suspend fun readLabels(labels: InlineArray<String?, 1>, suffix: String): Int {
+    pauseNow()
+    return (labels[0]?.length ?: 0) * 10 + suffix.length
+}
+
+public suspend fun readPair(first: String, second: String?): Int {
+    pauseNow()
+    return first.length * 10 + (second?.length ?: 0)
+}
+
+public struct Caption(public val text: String?, public val n: Int)
+
+public fun makeCaption(n: Int): Caption = Caption("tag-" + n, n)
+
+public suspend fun readCaption(value: Caption, suffix: String): Int {
+    pauseNow()
+    return (value.text?.length ?: 0) * 10 + value.n + suffix.length
+}
+
+public suspend fun readCaptionList(values: InlineArray<Caption?, 2>, suffix: String): Int {
+    pauseNow()
+    val value = values[0] ?: return -1
+    if (values[1] != null) return -2
+    return (value.text?.length ?: 0) * 10 + value.n + suffix.length
+}

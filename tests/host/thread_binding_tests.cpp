@@ -118,6 +118,14 @@ void runThreadGate() {
     int32_t rootVal = 3;
     YkValueRoot* vroot = nullptr;
     THREAD_REQUIRE(yk_value_root_create(sp, "Int", &rootVal, &vroot) == YK_OK);
+    void* context = &rootVal;
+    THREAD_REQUIRE(yk_space_try_get_host_context(sp, &seed, &context) == YK_ERR_NOT_FOUND && context == &rootVal);
+    THREAD_REQUIRE(yk_space_set_host_context(sp, &seed, nullptr, nullptr) == YK_OK);
+    THREAD_REQUIRE(yk_space_try_get_host_context(sp, &seed, &context) == YK_OK && !context);
+    THREAD_REQUIRE(yk_space_set_host_context(sp, &seed, &seed, nullptr) == YK_OK);
+    THREAD_REQUIRE(yk_space_try_get_host_context(sp, &seed, &context) == YK_OK && context == &seed && yk_space_get_host_context(sp, &seed) == &seed);
+    THREAD_REQUIRE(yk_space_try_get_host_context(sp, &seed, nullptr) == YK_ERR_INVALID_ARG);
+    THREAD_REQUIRE(yk_space_try_get_host_context(sp, nullptr, &context) == YK_ERR_INVALID_ARG && context == &seed);
     THREAD_REQUIRE(yk_space_pin_current_thread(sp) == YK_OK);
     yk_space_hot_replace_module(sp, nullptr, 0u);
     const std::string errBefore = yk_space_last_error(sp);
@@ -166,6 +174,11 @@ void runThreadGate() {
         int32_t out = 0;
         deny("call", yk_space_call(sp, "std", "missing", &intSig, nullptr, &out) == YK_ERR_DENIED);
         deny("set_host_context", yk_space_set_host_context(sp, &nine, &nine, countCleanup) == YK_ERR_DENIED);
+        void* borrowed = &nine;
+        deny("try_get_host_context", yk_space_try_get_host_context(sp, &seed, &borrowed) == YK_ERR_DENIED && borrowed == &nine);
+        deny("try_get_host_context gate", yk_space_try_get_host_context(sp, nullptr, nullptr) == YK_ERR_DENIED);
+        deny("get_host_context", !yk_space_get_host_context(sp, &seed));
+        deny("last_error", std::string(yk_space_last_error(sp)) == "YaniKo host operation denied");
         deny("destroy", yk_space_destroy(sp) == YK_ERR_DENIED);
         deny("unpin", yk_space_unpin_thread(sp) == YK_ERR_DENIED);
         deny("pin", yk_space_pin_current_thread(sp) == YK_ERR_DENIED);

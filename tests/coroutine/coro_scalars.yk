@@ -1,0 +1,15 @@
+@Native("scalar.char")
+internal suspend fun readChar(id: ULong): Char
+
+@Native("scalar.boolean")
+internal suspend fun readFlag(id: ULong): Boolean
+
+public struct Glyph(public val code: Char, public val visible: Boolean)
+
+public suspend fun charResult(id: ULong): Int = readChar(id).code
+public suspend fun flagResult(id: ULong): Int = if (readFlag(id)) 1 else 0
+
+public suspend fun charArg(value: Char): Int = value.code
+public suspend fun flagArg(value: Boolean): Int = if (value) 1 else 0
+public suspend fun optionalArg(value: InlineArray<Char, 1>?): Int = if (value == null) -1 else value[0].code
+public suspend fun arrayArg(value: Array<Boolean>): Int = if (value[1]) 1 else 0

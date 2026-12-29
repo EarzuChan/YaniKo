@@ -295,11 +295,6 @@ public:
     bool isNullableValue(TypeId id) const;
     TypeId unwrapNullable(TypeId id) const;
     bool hasReferences(TypeId id) const;
-    enum class TypeTraversal {
-        Signature,
-        Value
-    };
-    bool containsSuspendValue(TypeId root, TypeTraversal traversal = TypeTraversal::Value) const;
     bool hasConditionalReferences(TypeId id) const;
     bool isSubtype(TypeId sub, TypeId sup) const;
     uint32_t intBitWidth(TypeId id) const;
@@ -436,6 +431,7 @@ struct HostValueArrayDesc {
 struct HostNativeReq {
     std::string name;
     bool isVal = false;
+    bool isSuspend = false;
     std::vector<std::string> paramTypeSigs;
     std::string retTypeSig;
 };
@@ -446,6 +442,7 @@ struct HostExportFuncContract {
     bool isRootNs = false;
     uint8_t visibility = 1; // 0=public, 1=internal(含 @PublishedApi), 2=private
     bool hasHiddenContext = false;
+    bool isSuspend = false;
     std::vector<std::string> paramTypeSigs;
     std::string retTypeSig;
     std::string exportSymbolKey;

@@ -5,6 +5,7 @@
 #include "frontend/ast.hpp"
 #include "frontend/sym_type.hpp"
 
+#include <array>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -17,6 +18,40 @@ namespace yk {
 struct HirExpr;
 struct HirStmt;
 struct HirFunction;
+
+// 左值和语句在降级时才发出协议调用，隐藏实参仍是调用者作用域中的普通 HIR 表达式
+enum class HirImplicitCall : uint8_t {
+    DelegateGet,
+    DelegateSet,
+    Get,
+    Set,
+    Component,
+    Operator,
+    ListSize,
+    ListGet,
+    Iterator,
+    HasNext,
+    Next
+};
+
+struct HirImplicitArg {
+    HirImplicitCall kind;
+    size_t index;
+    uint32_t slot; // 含接收者的物理下标
+    std::unique_ptr<HirExpr> value;
+};
+
+struct HirImplicitCaller {
+    std::unique_ptr<std::vector<HirImplicitArg>> implicitArgs;
+
+    const HirImplicitArg* implicitArg(HirImplicitCall kind, size_t index = 0) const {
+        if (implicitArgs)
+            for (const auto& arg : *implicitArgs)
+                if (arg.kind == kind && arg.index == index)
+                    return &arg;
+        return nullptr;
+    }
+};
 
 enum class HirBinaryOp : uint8_t {
     Mul,
@@ -66,6 +101,7 @@ struct HirLValueStep {
     uint32_t setterFuncId = INVALID_LIR_ID;
     bool isVirtual = false;
     uint64_t vcallIfaceHash = 0;
+    uint64_t getterIfaceHash = 0; // 读写方法可能分别继承自不同接口
     uint32_t getterSlotIdx = 0;
     uint32_t setterSlotIdx = 0;
     std::unique_ptr<HirExpr> indexExpr;
@@ -74,7 +110,7 @@ struct HirLValueStep {
     TypeId setterResultType = INVALID_TYPE_ID;
 };
 
-struct HirLValue {
+struct HirLValue : HirImplicitCaller {
     enum class RootKind : uint8_t {
         Local,
         Global,
@@ -84,6 +120,7 @@ struct HirLValue {
         DelegatedLocal
     };
     RootKind rootKind = RootKind::Local;
+    bool storeOnly = false;
     SourceLoc loc;
     uint32_t rootId = 0;
     TypeId rootType = INVALID_TYPE_ID;
@@ -144,7 +181,7 @@ struct HirDestructureBinding {
     TypeId varType = INVALID_TYPE_ID;
     std::string varName;
     bool isWildcard = false;
-    uint32_t componentFuncId = 0;
+    uint32_t componentFuncId = INVALID_LIR_ID;
 };
 
 struct HirCapture {
@@ -391,7 +428,7 @@ struct HirExpr {
     std::unique_ptr<HirExpr> returnValue;
 };
 
-struct HirStmt {
+struct HirStmt : HirImplicitCaller {
     enum class Kind : uint8_t {
         VarDecl,
         DestructureDecl,
@@ -500,11 +537,17 @@ struct HirGlobalVar {
 };
 
 struct HirParam {
+    enum class Kind : uint8_t {
+        Value,
+        Vararg,
+        Context
+    };
     uint32_t id = 0;
     SourceLoc loc;
     std::string name;
     TypeId type = INVALID_TYPE_ID;
     ExternalParamMode externalMode = ExternalParamMode::Value;
+    Kind kind = Kind::Value;
     std::vector<HirAnnotation> annotations;
 };
 
@@ -538,11 +581,6 @@ struct HirFunction {
     std::vector<bool> paramIsCrossinline;
     bool isPrelude = false;
     bool isBuiltin = false;
-    enum class CoroIntrinsic : uint8_t {
-        None,
-        Yield,
-        Wait
-    } coroIntrinsic = CoroIntrinsic::None;
     bool isNative = false;
     std::string nativeName;
     bool isExternal = false;
@@ -658,15 +696,48 @@ struct HirTemplate {
 // 局部声明与虚槽只有编号，调用时与定义时共享这份契约。内联复制函数体不分配新的声明身份
 struct HirCallContract {
     bool isSuspend = false;
+    uint32_t sourceArity = 0; // 接口分派含接收者
+    TypeId contextType = INVALID_TYPE_ID;
+
+    size_t argumentCount() const {
+        return sourceArity + (contextType == INVALID_TYPE_ID ? 0u : 1u);
+    }
 };
+
+enum class HirObjectProtocol : uint8_t {
+    ToString,
+    HashCode,
+    Equals
+};
+
+bool isResultEnumType(const TypeTable& types, TypeId tid, TypeId& outOkType, TypeId& outErrType);
 
 struct HirModule {
     bool usesSuspend = false;
+    bool hasPluginContexts = false;
     std::string moduleName;
     std::string sourceFile;
     TypeTable types;
     std::unordered_map<uint64_t, std::vector<HirCallContract>> interfaceSlots;
     std::vector<HirCallContract> localContracts;
+    // 静态协议按具体声明绑定，AnyRef 分派槽可以另有类型适配入口
+    std::unordered_map<TypeId, std::array<uint32_t, 3>> objectProtocols;
+    uint32_t protocolEntry(TypeId canonicalType, HirObjectProtocol protocol) const {
+        auto it = objectProtocols.find(canonicalType);
+        return it == objectProtocols.end() ? INVALID_LIR_ID : it->second[static_cast<size_t>(protocol)];
+    }
+    uint32_t protocolTarget(TypeId type, HirObjectProtocol protocol) const;
+    uint32_t protocolTarget(const HirExpr& site, const TypeTable& table) const;
+    uint32_t protocolTarget(const HirExpr& site) const {
+        return protocolTarget(site, types);
+    }
+
+    // 引用容器与不改变接收者的 setter 是写回终点。内层改动不会再触发外层 setter
+    bool stopsWriteback(const HirLValue& lv, size_t index, const TypeTable& table) const {
+        const auto& step = lv.steps[index];
+        const auto type = lv.typeAt(index);
+        return (table.isValid(type) && table.isReference(type)) || (!step.isVirtual && step.setterFuncId < functions.size() && !functions[step.setterFuncId].isMutating);
+    }
 
     const HirCallContract* dispatchSlot(uint64_t hash, uint32_t slot) const {
         auto it = interfaceSlots.find(hash);

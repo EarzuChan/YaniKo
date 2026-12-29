@@ -84,6 +84,7 @@ struct SwapSyntheticSpec {
     uint32_t singletonInitFuncIdx = 1u;
     uint32_t callSigRetTypeIdx = 1u;
     uint32_t callSigParamTypeIdx = 1u;
+    uint8_t callSigSuspend = 0u;
     uint32_t importCallSigIdx = 0u;
     bool emitAmbiguousHostExports = false;
 };
@@ -333,7 +334,8 @@ inline std::vector<uint8_t> buildSwapSyntheticYkb(const SwapSyntheticSpec& sp) {
     // call_sigs = 1: (Int) -> Int
     w.u32(1u);
     w.u32(sp.callSigRetTypeIdx);
-    w.u16(1u);
+    w.u8(1u);
+    w.u8(sp.callSigSuspend);
     w.u32(sp.callSigParamTypeIdx);
 
     if (sp.overflowDepCount != 0u) {
@@ -344,11 +346,11 @@ inline std::vector<uint8_t> buildSwapSyntheticYkb(const SwapSyntheticSpec& sp) {
     if (sp.emitAmbiguousHostExports) {
         w.u32(2u); // export_funcs
         w.str("wire_probe::compute$0");
-        w.u32(0u);
         w.u64(0x5551ULL);
-        w.str("wire_probe::compute$1");
         w.u32(0u);
+        w.str("wire_probe::compute$1");
         w.u64(0x5552ULL);
+        w.u32(0u);
         w.u32(0u); // import_funcs
     } else {
         w.u32(0u); // export_funcs
@@ -393,6 +395,7 @@ inline std::vector<uint8_t> buildSwapSyntheticYkb(const SwapSyntheticSpec& sp) {
         w.u8(1u);
         w.u8(0u);
         w.u8(0u);
+        w.u8(0u); // is_suspend
         w.u32(1u);
         w.str("Int");
         w.str("Int");
@@ -404,6 +407,7 @@ inline std::vector<uint8_t> buildSwapSyntheticYkb(const SwapSyntheticSpec& sp) {
         w.u8(1u);
         w.u8(0u);
         w.u8(0u);
+        w.u8(0u); // is_suspend
         w.u32(1u);
         w.str("Int");
         w.str("String");
@@ -454,6 +458,7 @@ inline std::vector<uint8_t> buildSwapSyntheticYkb(const SwapSyntheticSpec& sp) {
         w.u64(0ULL);
     }
 
+    w.u32(0u); // 没有需要跟踪模块状态读取的执行入口
     return w.b;
 }
 

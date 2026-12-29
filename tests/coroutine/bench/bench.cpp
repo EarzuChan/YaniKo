@@ -1,5 +1,5 @@
 #include "yaniko/runtime.h"
-#include "core/coro.h"
+#include "../steps.h"
 #include "core/space_internal.h"
 
 #include <windows.h>
@@ -12,6 +12,7 @@
 #include <iostream>
 #include <string_view>
 #include <thread>
+#include <type_traits>
 #include <vector>
 
 namespace {
@@ -110,23 +111,27 @@ Memory memory() {
     return m;
 }
 
-YkCoroStats stats(YkSpace* space) {
-    YkCoroStats result{};
-    check(space, ykrt_coro_stats(space, &result));
+YkTaskStats stats(YkSpace* space) {
+    YkTaskStats result{};
+    check(space, yk_space_task_stats(space, &result));
     return result;
 }
 
-template <typename T> YkCoroTask* start(YkSpace* space, const char* name, T args) {
-    YkCoroTask* task = nullptr;
-    check(space, ykrt_coro_start(space, "coro_tasks", name, &args, sizeof(T), &task));
+struct WaitArgs;
+
+template <typename T> YkTask* start(YkSpace* space, const char* name, T args) {
+    YkTask* task = nullptr;
+    const char* params[] = {std::is_same_v<T, WaitArgs> ? "ULong" : "Int", "Int"};
+    const YkHostFuncSig sig{0u, std::is_same_v<T, int32_t> ? 1u : 2u, params, "Int"};
+    check(space, yk_space_start_task(space, "coro_tasks", name, &sig, &args, sizeof(T), &task));
     return task;
 }
 
-void verifyAndRelease(YkSpace* space, YkCoroTask* task, int32_t expected) {
+void verifyAndRelease(YkSpace* space, YkTask* task, int32_t expected) {
     int32_t value = 0;
-    check(space, ykrt_coro_result(space, task, &value, sizeof(value)));
+    check(space, yk_task_result(space, task, &value, sizeof(value)));
     require(value == expected, "unexpected result");
-    check(space, ykrt_coro_release(space, task));
+    check(space, yk_task_release(space, task));
 }
 
 void quick(YkSpace* space) {
@@ -137,6 +142,21 @@ void quick(YkSpace* space) {
             verifyAndRelease(space, start(space, "calls", 1), expectedCalls(1));
         return ns(begin) / 10000;
     }) << '\n';
+    const char* param = "Int";
+    const YkHostFuncSig sig{0u, 1u, &param, "Int"};
+    YkFuncHandle* handle = nullptr;
+    check(space, yk_space_resolve_suspend(space, "coro_tasks", "calls", &sig, &handle));
+    std::cout << "resolved_task_ns " << median([&]() {
+        int32_t n = 1;
+        auto begin = Clock::now();
+        for (int i = 0; i < 10000; ++i) {
+            YkTask* task = nullptr;
+            check(space, yk_func_handle_start(space, handle, &n, sizeof(n), &task));
+            verifyAndRelease(space, task, expectedCalls(1));
+        }
+        return ns(begin) / 10000;
+    }) << '\n';
+    check(space, yk_func_handle_release(space, handle));
 }
 
 struct YieldArgs {
@@ -151,7 +171,7 @@ void yields(YkSpace* space, int depth) {
         auto* task = start(space, "yielding", YieldArgs{depth, rounds});
         auto begin = Clock::now();
         for (int i = 0; i < rounds; ++i)
-            check(space, ykrt_coro_step(space, task));
+            check(space, yk_task_step(space, task));
         auto elapsed = ns(begin);
         verifyAndRelease(space, task, rounds + depth);
         require(stats(space).frames_allocated - before.frames_allocated == static_cast<uint64_t>(rounds + depth), "incorrect number of yields");
@@ -171,10 +191,10 @@ struct WaitArgs {
 // 每种执行方式在独立进程中采样，预先触页宿主保存句柄的数组，避免把测量器本身计入任务驻留
 void batch(YkSpace* space, int depth, bool waiting, bool cancel) {
     constexpr uint32_t count = 2000;
-    std::vector<YkCoroTask*> tasks(count);
+    std::vector<YkTask*> tasks(count);
     std::vector<YkAsyncToken*> tokens(count);
     auto* warm = start(space, "yielding", YieldArgs{depth, 1});
-    check(space, ykrt_coro_step(space, warm));
+    check(space, yk_task_step(space, warm));
     verifyAndRelease(space, warm, 1 + depth);
     check(space, yk_gc_collect(space));
     auto base = stats(space);
@@ -184,8 +204,8 @@ void batch(YkSpace* space, int depth, bool waiting, bool cancel) {
     auto begin = Clock::now();
     for (uint32_t i = 0; i < count; ++i) {
         if (waiting) {
-            check(space, ykrt_coro_token_create(space, nullptr, nullptr, &tokens[i]));
-            tasks[i] = start(space, "waiting", WaitArgs{ykrt_coro_token_id(tokens[i]), depth});
+            check(space, yk_async_create(space, nullptr, nullptr, &tokens[i]));
+            tasks[i] = start(space, "waiting", WaitArgs{yk_async_id(tokens[i]), depth});
         } else {
             tasks[i] = start(space, "yielding", YieldArgs{depth, 1});
         }
@@ -206,12 +226,13 @@ void batch(YkSpace* space, int depth, bool waiting, bool cancel) {
         check(space, yk_gc_collect(space));
         return ns(started) / 1000000;
     }) << '\n';
+    int64_t result = 1;
     if (waiting && !cancel) {
         double posted = 0;
         std::thread worker([&]() {
             auto started = Clock::now();
             for (auto* token : tokens)
-                require(ykrt_coro_post(token, 1, nullptr, nullptr) == YK_OK, "worker post");
+                require(yk_async_post(token, &result, nullptr) == YK_OK, "worker post");
             posted = ns(started);
         });
         worker.join();
@@ -220,21 +241,21 @@ void batch(YkSpace* space, int depth, bool waiting, bool cancel) {
     begin = Clock::now();
     if (cancel)
         for (auto* task : tasks)
-            check(space, ykrt_coro_cancel(space, task));
+            check(space, yk_task_cancel(space, task));
     uint32_t pumped = 0;
-    check(space, ykrt_coro_pump(space, count, &pumped));
+    check(space, yk_space_pump(space, count, &pumped));
     std::cout << (cancel ? "cancel_ns " : "resume_ns ") << ns(begin) / count << '\n';
     require(pumped == count && stats(space).active == 0 && stats(space).tickets == 0, "unfinished tasks");
     for (uint32_t i = 0; i < count; ++i) {
         if (waiting)
-            ykrt_coro_token_release(tokens[i]);
+            yk_async_release(tokens[i]);
         if (!cancel)
             verifyAndRelease(space, tasks[i], depth + 1);
         else {
             YkTaskState state{};
-            check(space, ykrt_coro_task_state(space, tasks[i], &state));
+            check(space, yk_task_state(space, tasks[i], &state));
             require(state == YK_TASK_CANCELLED, "missing cancellation");
-            check(space, ykrt_coro_release(space, tasks[i]));
+            check(space, yk_task_release(space, tasks[i]));
         }
     }
     if (waiting) {
@@ -254,6 +275,8 @@ int main(int argc, char** argv) {
     auto* space = yk_space_create();
     require(space && !yk_space_get_gc_stress(space), "expected GC stress to be disabled");
     check(space, yk_space_register_std_natives(space));
+    if (std::string_view(argv[3]) != "sync")
+        check(space, bind_test_steps(space));
     for (int i : {1, 2})
         check(space, yk_space_load_module_file(space, argv[i], nullptr, 0));
     std::string_view mode = argv[3];

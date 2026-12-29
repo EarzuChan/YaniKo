@@ -3292,8 +3292,8 @@ public fun addSimple(a: Int, b: Int): Int = a + b
             blockedWorker.join();
             CHECK(workerCallSt == YK_ERR_DENIED);
             CHECK(workerUnpinSt == YK_ERR_DENIED);
-            // R08：被拒绝的工作线程不得改写 last_error 或任何空间字段
-            CHECK(workerErr == errBeforeWorker);
+            // R08：工作线程只收到固定的拒绝信息，不借用或改写所属线程的错误缓冲
+            CHECK(workerErr == "YaniKo host operation denied");
             CHECK(std::string(yk_space_last_error(sp)) == errBeforeWorker);
 
             CHECK(yk_space_unpin_thread(sp) == YK_OK);
@@ -7079,8 +7079,10 @@ int main(int argc, char** argv) {
         {"dev-recovery", [](const char*) { return runDevRecoveryTests(); }},
         {"coroutine-workflow", [](const char*) { return run_coroutine_workflow(1, 1) + run_coroutine_workflow(1, 0) + run_coroutine_workflow(0, 1) + run_coroutine_workflow(0, 0); }},
         {"coroutine-completion", [](const char*) { return runCoroutineCompletionTests(); }},
+        {"coroutine-scheduler", [](const char*) { return runCoroutineSchedulerTests(); }},
         {"coroutine-witness", [](const char*) { return runCoroutineWitnessTests(); }},
         {"coroutine-execution", [](const char*) { return runCoroutineExecutionTests(); }},
+        {"coroutine-ffi", [](const char*) { return runCoroutineFfiTests(); }},
         {"coroutine-lifecycle", [](const char*) { return runCoroutineLifecycleTests(); }},
         {"coroutine-hotswap", [](const char*) { return runCoroutineHotSwapTests(); }},
         {"hotswap-b", [](const char*) { return runHotSwapBMatrixTests(); }},

@@ -1,0 +1,6 @@
+namespace paused
+
+public suspend fun probe(): Int {
+    __yk_proto_yield()
+    return 42
+}

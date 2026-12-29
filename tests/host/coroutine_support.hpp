@@ -2,6 +2,9 @@
 
 #include "host_support.hpp"
 #include "core/coro.h"
+#include "../coroutine/steps.h"
+
+#include <initializer_list>
 
 namespace hosttest::coroutine {
 
@@ -14,55 +17,61 @@ inline void loadImage(YkSpace* space, const char* path) {
 
 inline YkSpace* loadPair(bool uiVm, bool ioVm) {
     auto* space = ioVm ? newVmSpace() : newAotSpace();
+    HOST_REQUIRE(bind_test_steps(space) == YK_OK);
     loadImage(space, ioVm ? YK_CORO_DIR "/coro_io.ykb" : YK_CORO_DIR "/coro_io.ykn");
     loadImage(space, uiVm ? YK_CORO_DIR "/coro_ui.ykb" : YK_CORO_DIR "/coro_ui.ykn");
     return space;
 }
 
-inline YkCoroStats stats(YkSpace* space) {
-    YkCoroStats result{};
-    HOST_REQUIRE(ykrt_coro_stats(space, &result) == YK_OK);
+inline YkTaskStats stats(YkSpace* space) {
+    YkTaskStats result{};
+    HOST_REQUIRE(yk_space_task_stats(space, &result) == YK_OK);
     return result;
 }
 
-inline YkTaskState state(YkSpace* space, YkCoroTask* task) {
+inline YkTaskState state(YkSpace* space, YkTask* task) {
     YkTaskState result{};
-    HOST_REQUIRE(ykrt_coro_task_state(space, task, &result) == YK_OK);
+    HOST_REQUIRE(yk_task_state(space, task, &result) == YK_OK);
     return result;
 }
 
-inline YkCoroTask* start(YkSpace* space, const char* name, void* args = nullptr, uint32_t size = 0u, const char* module = "coro_ui") {
-    YkCoroTask* task = nullptr;
-    auto status = ykrt_coro_start(space, module, name, args, size, &task);
+inline YkStatus launch(YkSpace* space, const char* module, const char* name, std::initializer_list<const char*> types, const char* result, void* args, size_t size, YkTask** task) {
+    const YkHostFuncSig sig{0u, static_cast<uint32_t>(types.size()), types.begin(), result};
+    return yk_space_start_task(space, module, name, &sig, args, size, task);
+}
+
+inline YkTask* start(YkSpace* space, const char* name, std::initializer_list<const char*> types = {}, const char* result = "Int", void* args = nullptr, size_t size = 0u, const char* module = "coro_ui") {
+    YkTask* task = nullptr;
+    auto status = launch(space, module, name, types, result, args, size, &task);
     if (status != YK_OK)
         std::cerr << "[coroutine] cannot start " << name << ": " << lastError(space) << "\n";
     HOST_REQUIRE(status == YK_OK && task);
     return task;
 }
 
-inline void finish(YkSpace* space, YkCoroTask* task) {
+inline void finish(YkSpace* space, YkTask* task) {
     for (unsigned step = 0; state(space, task) == YK_TASK_READY; ++step) {
         HOST_REQUIRE(step < 100);
         HOST_REQUIRE(yk_gc_collect(space) == YK_OK);
-        HOST_REQUIRE(ykrt_coro_step(space, task) == YK_OK);
+        HOST_REQUIRE(yk_task_step(space, task) == YK_OK);
     }
     HOST_REQUIRE(state(space, task) == YK_TASK_DONE);
     HOST_REQUIRE(yk_gc_collect(space) == YK_OK);
 }
 
-inline int32_t intResult(YkSpace* space, YkCoroTask* task) {
+inline int32_t intResult(YkSpace* space, YkTask* task) {
     int32_t value = 0;
-    HOST_REQUIRE(ykrt_coro_result(space, task, &value, sizeof(value)) == YK_OK);
+    HOST_REQUIRE(yk_task_result(space, task, &value, sizeof(value)) == YK_OK);
     return value;
 }
 
-inline void cancel(YkSpace* space, YkCoroTask* task) {
-    HOST_REQUIRE(ykrt_coro_cancel(space, task) == YK_OK && ykrt_coro_cancel(space, task) == YK_OK);
+inline void cancel(YkSpace* space, YkTask* task) {
+    HOST_REQUIRE(yk_task_cancel(space, task) == YK_OK && yk_task_cancel(space, task) == YK_OK);
     HOST_REQUIRE(state(space, task) == YK_TASK_CANCEL_PENDING);
     HOST_REQUIRE(yk_gc_collect(space) == YK_OK);
-    HOST_REQUIRE(ykrt_coro_step(space, task) == YK_OK);
-    HOST_REQUIRE(state(space, task) == YK_TASK_CANCELLED && ykrt_coro_step(space, task) == YK_ERR_DENIED);
-    HOST_REQUIRE(ykrt_coro_release(space, task) == YK_OK);
+    HOST_REQUIRE(yk_task_step(space, task) == YK_OK);
+    HOST_REQUIRE(state(space, task) == YK_TASK_CANCELLED && yk_task_step(space, task) == YK_ERR_DENIED);
+    HOST_REQUIRE(yk_task_release(space, task) == YK_OK);
 }
 
 } // namespace hosttest::coroutine

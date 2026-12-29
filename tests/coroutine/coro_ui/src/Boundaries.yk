@@ -37,7 +37,7 @@ interface ExtendedOp<T> : GenericOp<T> {
 
 class StringOp : ExtendedOp<String> {
     public override suspend fun compute(x: String): String {
-        __yk_proto_yield()
+        pauseNow()
         return x + "!"
     }
     public override fun count(): Int = 7
@@ -57,7 +57,7 @@ public suspend fun indirectChain(): Int {
 inline mutating suspend fun Counter.pauseAdjust(): Int {
     n += 1
     defer { n += 2 }
-    __yk_proto_yield()
+    pauseNow()
     n += 3
     return n
 }
@@ -89,13 +89,13 @@ public suspend fun ordered(): Int {
     defer { log(x) }
     val n = digits(x, if (x == 1) {
         x = 3
-        __yk_proto_yield()
+        pauseNow()
         1
     } else 0)
     var text = "old-" + n
     val lens = lengths(text, if (x == 3) {
         text = "a"
-        __yk_proto_yield()
+        pauseNow()
         text
     } else "")
     return n * 100 + lens

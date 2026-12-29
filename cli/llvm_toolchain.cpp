@@ -358,6 +358,8 @@ bool compileC11ToYkn(const LlvmToolchain& tc, const fs::path& cFile, const fs::p
 
     if (!linkRes.launched || linkRes.exitCode != 0) {
         outErr = "lld-link failed:\n" + linkRes.stdoutText + linkRes.stderrText;
+        if (outErr.find("ykc_image_module_desc") != std::string::npos)
+            outErr += "\nRebuild the image support object and regenerate C with a matching toolchain.";
         return false;
     }
     return true;

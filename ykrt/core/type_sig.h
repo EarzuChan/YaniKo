@@ -18,6 +18,8 @@ extern "C" {
 #define YKRT_SIG_NONE 0xFFFFu
 #define YKRT_SIG_RECEIVER 1u
 #define YKRT_SIG_SUSPEND 2u
+#define YKRT_SIG_BOOLEAN 4u
+#define YKRT_SIG_CHAR 8u
 
 typedef enum YkSigKind {
     YK_SIGK_UNIT = 1,
@@ -50,6 +52,11 @@ typedef struct YkSigNode {
     uint16_t child_count;
     uint32_t array_len;
 } YkSigNode;
+
+/* 数值原语的任意位模式都可传入，Char 和 Boolean 仍需检查取值 */
+static inline int ykrt_sig_accepts_all_bits(const YkSigNode* node) {
+    return node->kind == YK_SIGK_PRIM && !node->flags;
+}
 
 typedef struct YkTypeSig {
     const char* text;
@@ -86,6 +93,11 @@ static inline const YkSigNode* ykrt_type_sig_child(const YkTypeSig* sig, const Y
         --index;
     }
     return (cur != YKRT_SIG_NONE) ? &sig->nodes[cur] : NULL;
+}
+
+/* 与编译器的可空值布局一致：Unit? 只有标志，其他零大小值保留一个占位字节 */
+static inline uint32_t ykrt_nullable_has_offset(const YkSigNode* inner, uint32_t size) {
+    return inner->kind == YK_SIGK_UNIT ? 0u : (size ? size : 1u);
 }
 
 int ykrt_type_sig_node_layout(const YkSpace* space, const YkContractScope* scope, const YkTypeSig* sig, const YkSigNode* node, uint32_t depth, YkSigAbiLayout* out);

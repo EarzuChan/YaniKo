@@ -257,7 +257,7 @@ static int validate_call_boundary(const YkVmFunction* fn, const YkVmModule* mod,
     return slot->kind == value->kind && slot->type_id == value->type_id;
 }
 
-static int validate_checkpoint(const YkVmFunction* fn, const YkVmModule* mod, uint32_t pc) {
+static int validate_checkpoint(const YkVmFunction* fn, uint32_t pc) {
     uint64_t inst = fn->insns[pc];
     uint32_t state = yk_insn_u32(inst);
     if (!fn->coro || !state || state > fn->coro->state_count)
@@ -266,22 +266,11 @@ static int validate_checkpoint(const YkVmFunction* fn, const YkVmModule* mod, ui
     if (s->checkpoint_pc != UINT32_MAX || s->resume_pc == pc || s->cancel_pc == pc)
         return 0;
     s->checkpoint_pc = pc;
-    uint32_t dst = s->result_local;
-    uint16_t token = yk_insn_a(inst);
-    switch (yk_insn_subop(inst)) {
-    case YK_CHECK_YIELD:
-        return dst == UINT32_MAX;
-    case YK_CHECK_WAIT:
-        return token < fn->reg_count && mod->types[fn->local_type_indices[token]].desc.kind == YK_TYPE_U64 && dst != UINT32_MAX && mod->types[fn->local_type_indices[dst]].desc.kind == YK_TYPE_I64;
-    case YK_CHECK_CALL: {
-        if (!pc)
-            return 0;
-        uint8_t op = yk_insn_op(fn->insns[pc - 1u]);
-        return op == YK_OP_CALL || op == YK_OP_CALL_IMPORT || op == YK_OP_VCALL || op == YK_OP_CALL_CLOSURE;
-    }
-    default:
+    if (!pc || yk_insn_a(inst) || yk_insn_subop(inst))
         return 0;
-    }
+    s->desc.line = lookup_line(fn, pc - 1u);
+    uint8_t op = yk_insn_op(fn->insns[pc - 1u]);
+    return op == YK_OP_CALL || op == YK_OP_CALL_IMPORT || op == YK_OP_VCALL || op == YK_OP_CALL_CLOSURE;
 }
 
 static int validate_function(const YkVmFunction* fn, const YkVmModule* mod, char* err, size_t err_cap) {
@@ -290,7 +279,8 @@ static int validate_function(const YkVmFunction* fn, const YkVmModule* mod, char
         return 0;
     }
     if (fn->is_native) {
-        if (fn->native_index >= mod->native_count || fn->insn_count != 0u || fn->ret_type_idx >= mod->type_count || fn->param_count > fn->reg_count) {
+        if (fn->native_index >= mod->native_count || fn->insn_count != 0u || fn->ret_type_idx >= mod->type_count || fn->param_count > fn->reg_count || mod->natives[fn->native_index].is_val ||
+            mod->natives[fn->native_index].param_count != fn->param_count || mod->natives[fn->native_index].is_suspend != (fn->coro != NULL)) {
             snprintf(err, err_cap, "invalid bytecode: bad native descriptor in '%s'", fn->name);
             return 0;
         }
@@ -343,7 +333,7 @@ static int validate_function(const YkVmFunction* fn, const YkVmModule* mod, char
 
         switch (op) {
         case YK_OP_CORO_CHECK:
-            if (!validate_checkpoint(fn, mod, pc)) {
+            if (!validate_checkpoint(fn, pc)) {
                 snprintf(err, err_cap, "invalid bytecode: malformed suspension point in '%s'", fn->name);
                 return 0;
             }
@@ -1092,6 +1082,7 @@ static void free_coro(YkVmCoroFunction* coro) {
         for (uint32_t i = 0; i < coro->state_count; ++i) {
             YkCoroFrameDesc* d = &coro->states[i].desc;
             free((void*)d->slots);
+            free((void*)d->reads);
             if (d->dependencies) {
                 for (uint32_t j = 0; j < d->dependency_count; ++j)
                     free((void*)d->dependencies[j]);
@@ -1103,12 +1094,66 @@ static void free_coro(YkVmCoroFunction* coro) {
     free(coro);
 }
 
+/* 按种类、槽号严格递增。读取布局全部从模块中已有的描述符恢复 */
+static int read_coro_reads(YkByteReader* r, const YkVmModule* mod, uint32_t* count, const YkCoroRead** out) {
+    if (!read_u32(r, count) || *count > (r->size - r->pos) / 5u)
+        return 0;
+    if (!*count)
+        return 1;
+    YkCoroRead* reads = (YkCoroRead*)calloc(*count, sizeof(*reads));
+    if (!reads)
+        return 0;
+    *out = reads;
+    for (uint32_t i = 0; i < *count; ++i) {
+        YkCoroRead* read = reads + i;
+        if (!read_u8(r, &read->kind) || !read_u32(r, &read->index))
+            return 0;
+        if (read->kind == YK_CORO_READ_DISPATCH) {
+            if (read->index >= mod->global_count || !ykrt_is_ref_kind(mod->types[mod->global_type_indices[read->index]].desc.kind) || !read_u64(r, &read->iface_id) || !read_u16(r, &read->method) ||
+                (!read->iface_id && read->method >= YK_BASE_VTABLE_COUNT))
+                return 0;
+        } else if (read->kind == YK_CORO_READ_GLOBAL && read->index < mod->global_count) {
+            read->gc_type = coro_value(&mod->types[mod->global_type_indices[read->index]]).gc_type;
+            if (!read->gc_type)
+                return 0;
+        } else if (read->kind == YK_CORO_READ_SINGLETON && read->index < mod->singleton_count) {
+            read->gc_type = &g_yk_anyref_slot_type_desc;
+        } else if (!((read->kind == YK_CORO_READ_IMPORT && read->index < mod->import_func_count) || (read->kind == YK_CORO_READ_MODULE && read->index < mod->dep_count))) {
+            return 0;
+        }
+        if (i && !ykrt_coro_read_before(read - 1, read))
+            return 0;
+    }
+    return 1;
+}
+
+static int read_coro_entries(YkByteReader* r, YkVmModule* mod) {
+    uint32_t count = 0;
+    if (!read_u32(r, &count) || count > mod->func_count || count > (r->size - r->pos) / 13u)
+        return 0;
+    if (!count)
+        return 1;
+    mod->coro_entries = (YkCoroEntryReads*)calloc(count, sizeof(*mod->coro_entries));
+    if (!mod->coro_entries)
+        return 0;
+    mod->coro_entry_count = count;
+    for (uint32_t i = 0; i < count; ++i) {
+        uint32_t id;
+        YkCoroEntryReads* entry = mod->coro_entries + i;
+        if (!read_u32(r, &id) || id >= mod->func_count || (i && id <= mod->coro_entries[i - 1].entry) || !read_coro_reads(r, mod, &entry->count, &entry->reads) || !entry->count)
+            return 0;
+        entry->entry = id;
+    }
+    return 1;
+}
+
 static int read_coro_state(YkByteReader* r, const YkVmModule* mod, uint32_t fi, uint32_t index) {
     const YkVmFunction* fn = &mod->funcs[fi];
     YkVmCoroState* s = &fn->coro->states[index];
     s->checkpoint_pc = UINT32_MAX;
     YkCoroFrameDesc* d = &s->desc;
     d->function_id = fi;
+    d->fn = &fn->func_info;
     d->state = index + 1u;
     d->return_value = coro_value(&mod->types[fn->ret_type_idx]);
     if (!read_u32(r, &s->resume_pc) || !read_u32(r, &s->cancel_pc) || !read_u32(r, &s->result_local) || s->resume_pc >= fn->insn_count || s->cancel_pc >= fn->insn_count || s->resume_pc == s->cancel_pc || !read_u32(r, &d->payload_size) ||
@@ -1148,50 +1193,29 @@ static int read_coro_state(YkByteReader* r, const YkVmModule* mod, uint32_t fi, 
             if (!read_cstr_opt(r, &names[i], 0) || !names[i][0])
                 return 0;
     }
+    if (!read_coro_reads(r, mod, &d->read_count, &d->reads))
+        return 0;
     return ykrt_coro_valid_frame(d);
 }
 
-static int read_coro_section(YkByteReader* r, YkVmModule* mod) {
-    for (uint32_t i = 0; i < mod->func_count; ++i) {
-        uint8_t kind;
-        if (!read_u8(r, &kind) || kind > YK_CORO_FN_ENTRY)
+static int read_coro_function(YkByteReader* r, YkVmModule* mod, uint32_t i) {
+    YkVmFunction* fn = &mod->funcs[i];
+    if (fn->is_external || fn->first_param_mut_ref || (fn->mig_flags & YK_YKB_FFLAG_IS_IMPORTED) || fn->ret_type_idx >= mod->type_count || fn->param_count > fn->reg_count || (!fn->is_native && !fn->insn_count) ||
+        i == (uint32_t)mod->init_func_index || i == (uint32_t)mod->main_func_index)
+        return 0;
+    YkVmCoroFunction* coro = (YkVmCoroFunction*)calloc(1, sizeof(*coro));
+    if (!coro)
+        return 0;
+    fn->coro = coro;
+    if (!read_u32(r, &coro->state_count) || coro->state_count > fn->insn_count || coro->state_count > (r->size - r->pos) / 32u)
+        return 0;
+    if (coro->state_count) {
+        coro->states = (YkVmCoroState*)calloc(coro->state_count, sizeof(*coro->states));
+        if (!coro->states)
             return 0;
-        if (kind == YK_CORO_FN_ORDINARY)
-            continue;
-        YkVmFunction* fn = &mod->funcs[i];
-        if (fn->is_native || fn->is_external || fn->first_param_mut_ref || (fn->mig_flags & YK_YKB_FFLAG_IS_IMPORTED) || fn->ret_type_idx >= mod->type_count || fn->param_count > fn->reg_count || !fn->insn_count ||
-            i == (uint32_t)mod->init_func_index || i == (uint32_t)mod->main_func_index)
-            return 0;
-        YkVmCoroFunction* coro = (YkVmCoroFunction*)calloc(1, sizeof(*coro));
-        if (!coro)
-            return 0;
-        fn->coro = coro;
-        if (kind == YK_CORO_FN_ENTRY) {
-            size_t size = 0, max_align = 1;
-            for (uint32_t j = 0; j < fn->param_count; ++j) {
-                const YkTypeDesc* td = &mod->types[fn->local_type_indices[j]].desc;
-                if (!is_pow2_align(td->align, YK_CORO_MAX_ALIGN))
-                    return 0;
-                if (max_align < td->align)
-                    max_align = td->align;
-                size = align_up_sz(size, td->align) + (td->size ? td->size : 1u);
-            }
-            if (!read_u32(r, &coro->entry.args_size) || coro->entry.args_size != align_up_sz(size, max_align))
+        for (uint32_t j = 0; j < coro->state_count; ++j)
+            if (!read_coro_state(r, mod, i, j))
                 return 0;
-            coro->entry.name = fn->name;
-            coro->entry.function_id = i;
-            coro->entry.result = coro_value(&mod->types[fn->ret_type_idx]);
-        }
-        if (!read_u32(r, &coro->state_count) || coro->state_count > fn->insn_count || coro->state_count > (r->size - r->pos) / 32u)
-            return 0;
-        if (coro->state_count) {
-            coro->states = (YkVmCoroState*)calloc(coro->state_count, sizeof(*coro->states));
-            if (!coro->states)
-                return 0;
-            for (uint32_t j = 0; j < coro->state_count; ++j)
-                if (!read_coro_state(r, mod, i, j))
-                    return 0;
-        }
     }
     return 1;
 }
@@ -1214,17 +1238,12 @@ YkVmModule* ykvm_load_module(const uint8_t* data, size_t size, char* err_buf, si
         snprintf(err_buf, err_cap, "invalid bytecode: truncated version header");
         return NULL;
     }
-    int experimental = major == YK_CORO_YKB_MAJOR && minor == YK_CORO_YKB_MINOR;
-    if (!experimental && major == YK_CORO_YKB_MAJOR) {
-        snprintf(err_buf, err_cap, "unsupported experimental bytecode revision %u (expected %u); rebuild the .ykb module with a matching toolchain", (unsigned)minor, (unsigned)YK_CORO_YKB_MINOR);
-        return NULL;
-    }
-    if (!experimental && major != YK_YKB_FORMAT_MAJOR) {
+    if (major != YK_YKB_FORMAT_MAJOR) {
         snprintf(err_buf, err_cap, "unsupported bytecode format version %u.%u (runtime expects %u.%u); rebuild the .ykb module with a matching toolchain", (unsigned)major, (unsigned)minor, (unsigned)YK_YKB_FORMAT_MAJOR,
                  (unsigned)YK_YKB_FORMAT_MINOR);
         return NULL;
     }
-    if (!experimental && minor > YK_YKB_FORMAT_MINOR) {
+    if (minor > YK_YKB_FORMAT_MINOR) {
         snprintf(err_buf, err_cap, "unsupported newer bytecode minor version %u.%u (max supported %u.%u); rebuild with a matching toolchain", (unsigned)major, (unsigned)minor, (unsigned)YK_YKB_FORMAT_MAJOR, (unsigned)YK_YKB_FORMAT_MINOR);
         return NULL;
     }
@@ -1742,7 +1761,7 @@ YkVmModule* ykvm_load_module(const uint8_t* data, size_t size, char* err_buf, si
         }
     }
 
-    if (!read_u32(&r, &mod->native_count) || mod->native_count > 100000u || (size_t)mod->native_count > (r.size - r.pos) / 13u) {
+    if (!read_u32(&r, &mod->native_count) || mod->native_count > 100000u || (size_t)mod->native_count > (r.size - r.pos) / 14u) {
         snprintf(err_buf, err_cap, "invalid bytecode: bad native count");
         ykvm_free_module(mod);
         return NULL;
@@ -1756,7 +1775,8 @@ YkVmModule* ykvm_load_module(const uint8_t* data, size_t size, char* err_buf, si
         }
         for (uint32_t ni = 0; ni < mod->native_count; ++ni) {
             YkNativeReqDesc* nr = &mod->natives[ni];
-            if (!read_cstr_opt(&r, &nr->name, 0) || nr->name[0] == '\0' || !read_u8(&r, &nr->is_val) || nr->is_val > 1u || !read_u32(&r, &nr->param_count) || nr->param_count > 65535u || (size_t)nr->param_count > (r.size - r.pos) / 4u) {
+            if (!read_cstr_opt(&r, &nr->name, 0) || nr->name[0] == '\0' || !read_u8(&r, &nr->is_val) || !read_u8(&r, &nr->is_suspend) || (unsigned)nr->is_val + nr->is_suspend > 1u || !read_u32(&r, &nr->param_count) ||
+                nr->param_count > 65535u || (nr->is_val && nr->param_count) || (size_t)nr->param_count > (r.size - r.pos) / 4u) {
                 snprintf(err_buf, err_cap, "invalid bytecode: bad native requirement header");
                 ykvm_free_module(mod);
                 return NULL;
@@ -2083,8 +2103,7 @@ YkVmModule* ykvm_load_module(const uint8_t* data, size_t size, char* err_buf, si
         }
         for (uint32_t ci = 0; ci < mod->call_sig_count; ++ci) {
             YkVmCallSig* sig = &mod->call_sigs[ci];
-            if (!read_u32(&r, &sig->ret_type_idx) || sig->ret_type_idx >= mod->type_count || (experimental && (!read_u8(&r, &sig->is_suspend) || sig->is_suspend > 1u)) || !read_u16(&r, &sig->param_count) || sig->param_count > 255u ||
-                (size_t)sig->param_count > (r.size - r.pos) / 4u) {
+            if (!read_u32(&r, &sig->ret_type_idx) || sig->ret_type_idx >= mod->type_count || !read_u8(&r, &sig->param_count) || !read_u8(&r, &sig->is_suspend) || sig->is_suspend > 1u || (size_t)sig->param_count > (r.size - r.pos) / 4u) {
                 snprintf(err_buf, err_cap, "invalid bytecode: bad call signature entry");
                 ykvm_free_module(mod);
                 return NULL;
@@ -2513,8 +2532,8 @@ YkVmModule* ykvm_load_module(const uint8_t* data, size_t size, char* err_buf, si
         for (uint32_t hi = 0u; hi < mod->host_func_count; ++hi) {
             YkHostExportFuncDesc* hf = &mod->host_funcs[hi];
             if (!read_cstr_opt(&r, &hf->qualified_name, 0) || hf->qualified_name[0] == '\0' || !read_cstr_opt(&r, &hf->short_name, 0) || hf->short_name[0] == '\0' || !read_u8(&r, &hf->is_root_ns) || hf->is_root_ns > 1u ||
-                !read_u8(&r, &hf->visibility) || hf->visibility > 2u || !read_u8(&r, &hf->has_hidden_context) || hf->has_hidden_context > 1u || !read_u32(&r, &hf->param_count) || hf->param_count > 65535u ||
-                (size_t)hf->param_count > (r.size - r.pos) / 5u) {
+                !read_u8(&r, &hf->visibility) || hf->visibility > 2u || !read_u8(&r, &hf->has_hidden_context) || hf->has_hidden_context > 1u || !read_u8(&r, &hf->is_suspend) || hf->is_suspend > 1u || !read_u32(&r, &hf->param_count) ||
+                hf->param_count > 65535u || (size_t)hf->param_count > (r.size - r.pos) / 5u) {
                 snprintf(err_buf, err_cap, "invalid bytecode: bad host export function header");
                 ykvm_free_module(mod);
                 return NULL;
@@ -2636,12 +2655,17 @@ YkVmModule* ykvm_load_module(const uint8_t* data, size_t size, char* err_buf, si
             return NULL;
         }
     }
+    /* 暂停槽复用物理类型表，须先完成值类型环检查和引用标记 */
+    if (!validate_type_graph_acyclic(mod, err_buf, err_cap)) {
+        ykvm_free_module(mod);
+        return NULL;
+    }
     for (uint32_t fi = 0u; fi < mod->func_count; ++fi) {
         YkVmFunction* fn = &mod->funcs[fi];
         uint8_t kind_byte = 0u;
-        if (!read_u8(&r, &kind_byte) || !read_u8(&r, &fn->mig_flags) || (fn->mig_flags & 0xE0u) != 0u || !read_str(&r, &fn->mig_primary_key, NULL) || !read_str(&r, &fn->mig_fallback_key, NULL) || !read_u64(&r, &fn->mig_call_sig_hash) ||
-            !read_u64(&r, &fn->mig_vslot_sig_hash) || !read_u32(&r, &fn->mig_closure_env_type_idx) || !read_u64(&r, &fn->mig_closure_env_layout_hash) || !read_u32(&r, &fn->mig_owner_type_idx) || !read_u64(&r, &fn->mig_self_body_hash) ||
-            !read_u64(&r, &fn->mig_outer_body_hash)) {
+        if (!read_u8(&r, &kind_byte) || !read_u8(&r, &fn->mig_flags) || (fn->mig_flags & ~YK_YKB_FFLAGS) != 0u || !read_str(&r, &fn->mig_primary_key, NULL) || !read_str(&r, &fn->mig_fallback_key, NULL) ||
+            !read_u64(&r, &fn->mig_call_sig_hash) || !read_u64(&r, &fn->mig_vslot_sig_hash) || !read_u32(&r, &fn->mig_closure_env_type_idx) || !read_u64(&r, &fn->mig_closure_env_layout_hash) || !read_u32(&r, &fn->mig_owner_type_idx) ||
+            !read_u64(&r, &fn->mig_self_body_hash) || !read_u64(&r, &fn->mig_outer_body_hash)) {
             snprintf(err_buf, err_cap, "invalid bytecode: malformed function migration metadata");
             ykvm_free_module(mod);
             return NULL;
@@ -2663,34 +2687,78 @@ YkVmModule* ykvm_load_module(const uint8_t* data, size_t size, char* err_buf, si
             ykvm_free_module(mod);
             return NULL;
         }
+        if ((fn->mig_flags & YK_YKB_FFLAG_IS_SUSPEND) && !read_coro_function(&r, mod, fi)) {
+            snprintf(err_buf, err_cap, "invalid bytecode: bad coroutine metadata in '%s'", fn->name);
+            ykvm_free_module(mod);
+            return NULL;
+        }
+    }
+    if (!read_coro_entries(&r, mod)) {
+        snprintf(err_buf, err_cap, "invalid bytecode: bad coroutine entry dependencies");
+        ykvm_free_module(mod);
+        return NULL;
     }
     mod->has_hotswap_meta = 1u;
 
+    /* 宿主可调用条目按函数次序组成导出表的子序列，单遍核对契约和实际挂起能力 */
+    uint32_t ei = 0u;
+    for (uint32_t hi = 0u; hi < mod->host_func_count; ++hi) {
+        const YkHostExportFuncDesc* hf = &mod->host_funcs[hi];
+        if (hf->export_symbol_key == NULL) {
+            continue;
+        }
+        while (ei < mod->export_func_count && strcmp(mod->export_funcs[ei].symbol_key, hf->export_symbol_key) != 0) {
+            ++ei;
+        }
+        const YkVmFunction* target = ei < mod->export_func_count ? &mod->funcs[mod->export_funcs[ei].func_idx] : NULL;
+        if (target == NULL || mod->export_funcs[ei].sig_hash != hf->sig_hash || target->param_count != hf->param_count || (target->coro != NULL) != hf->is_suspend) {
+            snprintf(err_buf, err_cap, "invalid bytecode: inconsistent host export function contract for '%s'", hf->qualified_name);
+            ykvm_free_module(mod);
+            return NULL;
+        }
+        ++ei;
+    }
+
     for (uint32_t ti = 0; ti < mod->type_count; ++ti) {
-        const YkVmTypeEntry* te = &mod->types[ti];
+        YkVmTypeEntry* te = &mod->types[ti];
         if (te->has_base_vtable != 0u) {
             for (uint32_t bi = 0u; bi < YK_BASE_VTABLE_COUNT; ++bi) {
-                if (te->base_vtable[bi].vm_func_idx != UINT32_MAX && te->base_vtable[bi].vm_func_idx >= mod->func_count) {
-                    snprintf(err_buf, err_cap, "invalid bytecode: base vtable func index out of range");
+                uint32_t idx = te->base_vtable[bi].vm_func_idx;
+                if (idx != UINT32_MAX && (idx >= mod->func_count || mod->funcs[idx].coro)) {
+                    snprintf(err_buf, err_cap, "invalid bytecode: base vtable func index out of range or not synchronous");
                     ykvm_free_module(mod);
                     return NULL;
                 }
+                if (idx != UINT32_MAX)
+                    te->base_vtable[bi].keeps_receiver_local = (mod->funcs[idx].mig_flags & YK_YKB_FFLAG_KEEPS_RECEIVER_LOCAL) != 0u;
             }
         }
         for (uint32_t ii = 0u; ii < te->itable_count; ++ii) {
             for (uint32_t mi = 0u; mi < te->itable[ii].method_count; ++mi) {
-                if (te->itable_methods[ii][mi].vm_func_idx >= mod->func_count) {
+                YkVMethodEntry* method = &te->itable_methods[ii][mi];
+                if (method->vm_func_idx >= mod->func_count) {
                     snprintf(err_buf, err_cap, "invalid bytecode: itable func index out of range");
                     ykvm_free_module(mod);
                     return NULL;
                 }
+                method->keeps_receiver_local = (mod->funcs[method->vm_func_idx].mig_flags & YK_YKB_FFLAG_KEEPS_RECEIVER_LOCAL) != 0u;
             }
         }
     }
 
-    if (!validate_type_graph_acyclic(mod, err_buf, err_cap)) {
-        ykvm_free_module(mod);
-        return NULL;
+    for (uint32_t i = 0; i < mod->singleton_count; ++i) {
+        if (mod->funcs[mod->singletons[i].init_func_idx].coro) {
+            snprintf(err_buf, err_cap, "invalid bytecode: singleton initializer must be synchronous");
+            ykvm_free_module(mod);
+            return NULL;
+        }
+    }
+    for (uint32_t i = 0; i < mod->test_entry_count; ++i) {
+        if (mod->funcs[mod->test_entries[i].func_idx].coro) {
+            snprintf(err_buf, err_cap, "invalid bytecode: test entry must be synchronous");
+            ykvm_free_module(mod);
+            return NULL;
+        }
     }
 
     /* 与 AOT c11_emitter 保持同构：纯值元素的 YK_TYPE_RAW_ARRAY 置 elem_desc = NULL，避免无谓 GC 元素扫描并兼容跨模 raw_array_copy */
@@ -2701,21 +2769,19 @@ YkVmModule* ykvm_load_module(const uint8_t* data, size_t size, char* err_buf, si
         }
     }
 
-    if (experimental && !read_coro_section(&r, mod)) {
-        snprintf(err_buf, err_cap, "invalid bytecode: bad experimental coroutine section");
-        ykvm_free_module(mod);
-        return NULL;
-    }
     if (r.pos != r.size) {
         snprintf(err_buf, err_cap, "invalid bytecode: trailing bytes at end of module");
         ykvm_free_module(mod);
         return NULL;
     }
     for (uint32_t i = 0; i < mod->func_count; ++i) {
-        if (!validate_function(&mod->funcs[i], mod, err_buf, err_cap)) {
+        const YkVmFunction* fn = &mod->funcs[i];
+        if (!validate_function(fn, mod, err_buf, err_cap)) {
             ykvm_free_module(mod);
             return NULL;
         }
+        if (fn->is_native && fn->coro)
+            mod->natives[fn->native_index].suspend_result_gc = coro_value(&mod->types[fn->ret_type_idx]).gc_type;
     }
 
     return mod;
@@ -2726,6 +2792,9 @@ void ykvm_free_module(YkVmModule* mod) {
         return;
     }
     free(mod->name);
+    for (uint32_t i = 0; i < mod->coro_entry_count; ++i)
+        free((void*)mod->coro_entries[i].reads);
+    free(mod->coro_entries);
     if (mod->files != NULL) {
         for (uint32_t i = 0; i < mod->file_count; ++i) {
             free(mod->files[i]);

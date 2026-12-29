@@ -1,0 +1,90 @@
+@Native("steps.pause")
+internal suspend fun pauseNow()
+
+@External("yk_ext_test.dll", name = "yk_ext_inc_i32")
+private fun increment(@MutablePointer n: Int, byValue: Int)
+
+@External("yk_ext_test.dll", name = "yk_ext_scale_i32_arr")
+private fun scale(@MutablePointer data: MutableSlice<Int>, count: Int, factor: Int): Int
+
+@External("yk_ext_test.dll", name = "yk_ext_sum_i32_ptr_opt")
+private fun sum(@Pointer data: Slice<Int>, count: Int): Int
+
+@External("yk_ext_test.dll", name = "yk_ext_wstr_checksum")
+private fun wide(@WideString value: String, @MutablePointer size: Int): Int
+
+@External("yk_ext_test.dll", name = "yk_ext_cstr_checksum")
+private fun narrow(@CString value: String, @MutablePointer size: Int): Int
+
+private var data = arrayOf(1, 2, 3)
+private var index = 0
+private var visits = 0
+private var output = 0
+
+public fun change(): Int {
+    data[1] = 7
+    data = arrayOf(8, 9, 10)
+    index = 2
+    return visits
+}
+
+public fun observed(): Int = output
+
+private fun choose(): Int {
+    visits++
+    return index
+}
+
+private suspend fun delayed(value: Int): Int {
+    pauseNow()
+    return value
+}
+
+public suspend fun scalar(): Int {
+    val first = data
+    defer { output = first[0] * 100 + data[2] }
+    increment(data[choose()], delayed(3))
+    return visits
+}
+
+public suspend fun slice(): Int {
+    val first = data
+    defer { output = first[1] * 100 + data[1] }
+    return scale(data.asMutableSlice(1, 2), 2, delayed(3))
+}
+
+public suspend fun temporary(): Int {
+    defer { output = 1 }
+    return sum(arrayOf(1, 2, 3).asSlice(1, 2), delayed(2))
+}
+
+public suspend fun strings(): Int {
+    val sizes = arrayOf(0, 0)
+    defer { output = sizes[0] * 10 + sizes[1] }
+    val a = wide("A" + (sizes[0] + 1), sizes[delayed(0)])
+    val b = narrow("B" + (sizes[0] + 1), sizes[delayed(1)])
+    return a + b
+}
+
+private struct Record(var first: Long, var second: Long, var third: Long) {
+    mutating fun twice() {
+        grow(this, 2L)
+    }
+
+    inline mutating suspend fun twiceLater() {
+        grow(this, delayed(2).toLong())
+        pauseNow()
+    }
+}
+
+@External("yk_ext_test.dll", name = "yk_ext_scale_big")
+private fun grow(@MutablePointer value: Record, factor: Long)
+
+public suspend fun receiver(): Int {
+    var value = Record(3L, 4L, 5L)
+    defer { output = value.first.toInt() }
+    value.twice()
+    value.twiceLater()
+    value.twice()
+    return value.third.toInt()
+}
