@@ -14,5 +14,8 @@ Wrapped(Base(d1))
 8,82
 15,14,18
 I:7,S:ok
+30,30,30,36
+class,interface
+nested
 25:12,23
 42

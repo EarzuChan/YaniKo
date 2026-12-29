@@ -54,8 +54,26 @@ TypeChecker::FuncSig TypeChecker::logicalMethod(const StructMeta& meta, uint32_t
     return sig;
 }
 
+void TypeChecker::projectArgumentDefaults(ArgumentDefaults& defaults, TypeId owner, const std::vector<TypeId>& parents) {
+    for (auto& origin : defaults) {
+        if (origin.iface == INVALID_TYPE_ID)
+            continue;
+        if (origin.iface == m_types.canonicalOf(owner)) {
+            origin.iface = owner;
+            continue;
+        }
+        // 嵌套实参代换后父接口的物理实例也可能改变，按原声明定位逻辑视图
+        const auto* decl = m_interfaces.at(origin.iface).astDecl;
+        auto view = std::ranges::find_if(parents, [&](TypeId id) { return m_interfaces.at(id).astDecl == decl; });
+        if (view != parents.end())
+            origin.iface = *view;
+    }
+}
+
 void TypeChecker::projectInheritedMembers(StructMeta& meta) {
     const auto& interfaces = m_types.get(meta.typeId).implementedInterfaces;
+    for (auto& [id, defaults] : meta.methodDefaults)
+        projectArgumentDefaults(defaults, meta.typeId, interfaces);
     for (auto& [id, origin] : meta.inheritedMembers) {
         const auto* decl = m_interfaces.at(origin.iface).astDecl;
         TypeId view = INVALID_TYPE_ID;
@@ -2088,7 +2106,8 @@ TypeId TypeChecker::instantiateGenericType(const std::string& baseName, const st
     bool hasValueOrSpecializedArg = false;
     for (size_t i = 0; i < rawArgs.size(); ++i) {
         bool needsRt = (i < tmpl.paramNeedsRuntimeType.size()) && tmpl.paramNeedsRuntimeType[i];
-        if (split && m_types.isReference(rawArgs[i]) && rawArgs[i] != m_types.anyRefType())
+        // 检查模板声明时接口也要保留独立的形参身份，否则重写把 X 换成 Y 后两端都只剩 AnyRef
+        if ((split || (m_proof && dependsOnParameter(rawArgs[i]))) && m_types.isReference(rawArgs[i]) && rawArgs[i] != m_types.anyRefType())
             needsRt = true;
         // struct / enum 是值类型，若某个类型参数用于结构体字段且是引用类型，也可按 AnyRef (8B pointer) 共享
         if (m_types.isReference(rawArgs[i]) && !needsRt) {
@@ -2340,6 +2359,15 @@ TypeId TypeChecker::instantiateGenericType(const std::string& baseName, const st
             }
             if (m.hasReturnType) {
                 ms.returnType = resolveTypeName(m.returnType, tmpl.sourceFile);
+            } else if (ms.hasDefault && m_funcSigs[ms.defaultFuncId].pendingOverrideReturn != INVALID_TYPE_ID) {
+                for (auto parent : vim.directSupers) {
+                    const auto& slots = m_interfaces.at(parent).slots;
+                    auto match = std::ranges::find_if(slots, [&](const auto& s) { return s.kind == InterfaceSlotSpec::Kind::Method && s.name == ms.name && s.paramTypes == ms.paramTypes; });
+                    if (match != slots.end()) {
+                        ms.returnType = match->returnType;
+                        break;
+                    }
+                }
             }
             if (ms.slotIdx < vim.slots.size()) {
                 vim.slots[ms.slotIdx].paramTypes = ms.paramTypes;
@@ -2347,6 +2375,7 @@ TypeId TypeChecker::instantiateGenericType(const std::string& baseName, const st
             }
         }
         for (auto& sl : vim.slots) {
+            projectArgumentDefaults(sl.argumentDefaults, viewTid, vim.allSupers);
             const auto* owner = m_interfaces.at(sl.declaringInterface).astDecl;
             if (owner == &decl) {
                 sl.declaringInterface = viewTid;

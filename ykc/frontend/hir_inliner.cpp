@@ -503,6 +503,7 @@ protected:
             HirCallArgInit nca;
             nca.paramIndex = ca.paramIndex;
             nca.defaultSlot = ca.defaultSlot;
+            nca.defaultOrigin = ca.defaultOrigin;
             nca.isMutPtr = ca.isMutPtr;
             out->callArgs.push_back(std::move(nca));
         }

@@ -302,6 +302,35 @@ YK_TEST(default_argument_contract_without_generics_or_suspend) {
     }
 }
 
+YK_TEST(interface_inherited_default_dependencies) {
+    const std::string source = R"(
+public interface Left { public fun sum(x: Int = 10, y: Int): Int }
+public interface Right { public fun sum(a: Int, b: Int = a + 20): Int }
+)";
+    auto provider = [&](std::string text) { return compileModToBytecode("base", {{"Base.yk", text}}, {}, true); };
+    const auto original = provider(source);
+    const auto first = provider(std::string(source).replace(source.find("10"), 2, "11"));
+    const auto second = provider(std::string(source).replace(source.find("20"), 2, "21"));
+    const std::string caller = R"(
+import base.*
+interface Both : Right, Left
+class Impl : Both { override fun sum(i: Int, j: Int): Int = i + j }
+public fun read(): Int = )";
+    yk_vm_install();
+    // 只省略第二个形参时，替换第一个默认值不影响旧调用方。全部显式传值时两个来源都不依赖
+    for (bool omit : {true, false}) {
+        const auto client = compileModToBytecode("client", {{"Client.yk", caller + (omit ? "Impl().sum(11)" : "Impl().sum(11, 31)")}}, {{"base", true, {{"Base.yk", source}}}}, true);
+        yk::Space space;
+        YK_ASSERT_EQ(yk_space_load_module_file(space.raw(), YK_STD_YKB_PATH, nullptr, 0u), YK_OK);
+        YK_ASSERT_EQ(yk_space_load_module(space.raw(), original.data(), original.size(), nullptr, 0u), YK_OK);
+        YK_ASSERT_EQ(yk_space_load_module(space.raw(), client.data(), client.size(), nullptr, 0u), YK_OK);
+        YK_ASSERT_EQ(space.call<int32_t>("client", "read"), 42);
+        YK_ASSERT_EQ(yk_space_hot_replace_module(space.raw(), first.data(), first.size()), YK_OK);
+        YK_ASSERT_EQ(yk_space_hot_replace_module(space.raw(), second.data(), second.size()), omit ? YK_ERR_BAD_MODULE : YK_OK);
+        YK_ASSERT_EQ(space.call<int32_t>("client", "read"), 42);
+    }
+}
+
 YK_TEST(contract_fingerprints_and_missing_dep_rejection) {
     const std::string baseV1 = R"(
 public struct Metrics(public val count: Int)

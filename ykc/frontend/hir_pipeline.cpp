@@ -274,7 +274,9 @@ void TypeChecker::checkLogicalInput(const std::vector<ModuleFileInput>& files, H
                                                                            return !f.isDep && f.ast && (std::ranges::any_of(f.ast->functions, needsFunctionInspection) || std::ranges::any_of(f.ast->structs, needsMemberInspection));
                                                                        })));
         bool methods = std::ranges::any_of(m_structs, [&](auto& entry) { return !entry.second.isDep && exported(entry.second.genericMethods); });
-        if (defaults || methods || !m_defaultUses.empty() || m_observing || m_logical || exported(m_genericTypes) || !m_importTypes.empty() || exported(m_genericFuncs) || exported(m_genericExtFuncs) || !m_importGenericFunctions.empty()) {
+        const bool inherited = std::ranges::any_of(m_genericTypes, [](const auto& group) { return std::ranges::any_of(group.second, [](const auto& t) { return !t.isDep && !t.astDecl->superInterfaces.empty(); }); });
+        if (inherited || defaults || methods || !m_defaultUses.empty() || m_observing || m_logical || exported(m_genericTypes) || !m_importTypes.empty() || exported(m_genericFuncs) || exported(m_genericExtFuncs) ||
+            !m_importGenericFunctions.empty()) {
             m_planned = true;
             planSharing(files, mod.usesSuspend, false);
         }
@@ -416,9 +418,6 @@ void TypeChecker::recordExpansionContracts(HirModule& mod) {
     std::vector<uint32_t> pendingFns;
     std::unordered_set<TypeId> visitedExactTypes;
     std::unordered_set<TypeId> visitedCanonTypes;
-    std::unordered_map<uint64_t, TypeId> interfaces;
-    for (auto& [id, iface] : m_interfaces)
-        interfaces.emplace(m_types.get(id).typeHash, id);
 
     auto enqueueFn = [&](uint32_t fid) {
         if (fid < mod.functions.size() && mod.functions[fid].body != nullptr && !visitedFn[fid]) {
@@ -549,23 +548,6 @@ void TypeChecker::recordExpansionContracts(HirModule& mod) {
         }
         registerDefault(iface.ownerModule, interfaceDefaultKey(method.declaringInterface, method, slot), method.paramDefaults[slot - 1], iface.sourceFile, site.loc, method.name);
     };
-    auto dispatched = [&](const HirExpr& n) {
-        if (std::ranges::none_of(n.callArgs, [](const auto& arg) { return arg.defaultSlot.has_value(); }))
-            return;
-        const InterfaceMethodSig* method = nullptr;
-        if (auto id = interfaces.find(n.vcallIfaceHash); id != interfaces.end()) {
-            const auto& slots = m_interfaces.at(id->second).slots;
-            if (n.vcallSlotIdx < slots.size())
-                method = slotMethod(slots[n.vcallSlotIdx]);
-        }
-        if (!method) {
-            m_diag.error(m_sourceFile, n.loc, "internal error: missing declaration for a dispatched default argument");
-            return;
-        }
-        for (const auto& arg : n.callArgs)
-            if (arg.defaultSlot)
-                recordInterfaceDefault(n, *method, *arg.defaultSlot);
-    };
     // 隐式调用和显式调用共用同一目标及展开依赖。只有显式实参表可携带默认值与调用点泛型实参
     auto recordTarget = [&](uint32_t id, const HirExpr* site = nullptr) {
         if (id >= mod.functions.size() || id >= m_funcSigs.size())
@@ -573,17 +555,14 @@ void TypeChecker::recordExpansionContracts(HirModule& mod) {
         auto& callee = mod.functions[id];
         auto& sig = m_funcSigs[id];
         const bool imported = !sig.ownerModule.empty() && sig.ownerModule != m_moduleName;
-        // 本地委托桥也可能直接嵌入外部接口的默认实参
-        if (site && (imported || (sig.isClassMethod && !sig.astDecl))) {
+        if (site && imported) {
             for (const auto& arg : site->callArgs) {
-                if (!arg.defaultSlot)
+                if (!arg.defaultSlot || arg.defaultOrigin.iface != INVALID_TYPE_ID)
                     continue;
                 auto slot = *arg.defaultSlot;
-                if (const auto* method = interfaceDefaultMethod(sig)) {
-                    recordInterfaceDefault(*site, *method, slot);
-                } else if (slot >= sig.paramDefaults.size() || !sig.paramDefaults[slot]) {
+                if (slot >= sig.paramDefaults.size() || !sig.paramDefaults[slot]) {
                     m_diag.error(callee.sourceFile, site->loc, "internal error: invalid default argument slot for '" + callee.name + "'");
-                } else if (imported) {
+                } else {
                     registerDefault(sig.ownerModule, defaultContractKey(sig, slot), sig.paramDefaults[slot], callee.sourceFile, site->loc, callee.name);
                 }
             }
@@ -651,9 +630,11 @@ void TypeChecker::recordExpansionContracts(HirModule& mod) {
                     }
                 }
                 using K = HirExpr::Kind;
-                if (n.kind == K::VirtualCall)
-                    dispatched(n);
-                else if (n.kind == K::Call || n.kind == K::MethodCall || n.kind == K::StructConstruct || n.kind == K::DataCopyCall || (n.kind == K::PropGetCall && !n.isVirtualProp))
+                for (const auto& arg : n.callArgs)
+                    if (arg.defaultSlot)
+                        if (const auto* method = defaultProvider(arg.defaultOrigin))
+                            recordInterfaceDefault(n, *method, *arg.defaultSlot);
+                if (n.kind == K::Call || n.kind == K::MethodCall || n.kind == K::StructConstruct || n.kind == K::DataCopyCall || (n.kind == K::PropGetCall && !n.isVirtualProp))
                     recordTarget(n.symbolId, &n);
                 else if (auto id = mod.protocolTarget(n, m_types); id != INVALID_LIR_ID)
                     recordTarget(id);

@@ -174,7 +174,7 @@ void checkLinkContracts() {
     check("public var slot: Holder<suspend () -> Int>? = null\n", "public var slot: Holder<() -> Int>? = null\n", "slot = null\n    return 33");
 }
 
-// 只有调用点真正省略的实参依赖接口默认值。直接使用默认实现和使用本地委托均从同一声明取值
+// 默认实现、显式重写和本地委托只在省略实参时依赖原始接口声明
 void checkInterfaceDefaults() {
     const std::string ops = R"(namespace ops
 public interface Step {
@@ -183,13 +183,16 @@ public interface Step {
 )";
     const std::string caller = R"(import ops.*
 class Direct : Step
+interface Child : Step { override suspend fun invoke(value: Int, vararg xs: Int): Int }
+class Explicit : Child { override suspend fun invoke(amount: Int, vararg xs: Int): Int = amount + xs.size }
+fun child(): Child = Explicit()
 class Wrapped(step: Step) : Step by step
 public suspend fun run(): Int = )";
     const auto current = compileVm("ops", ops);
     auto changed = ops;
     changed.replace(changed.find("33"), 2, "44");
     const auto different = compileVm("ops", changed);
-    const std::pair<const char*, bool> calls[] = {{"Direct()()", true}, {"Wrapped(Direct())()", true}, {"Wrapped(Direct())(33)", false}};
+    const std::pair<const char*, bool> calls[] = {{"Direct()()", true}, {"Wrapped(Direct())()", true}, {"Wrapped(Direct())(33)", false}, {"Explicit()()", true}, {"child()()", true}, {"child()(33)", false}};
     for (const auto& [expr, usesDefault] : calls) {
         auto consumer = compileVmWithDep("consumer", caller + expr + "\n", "ops", ops);
         for (bool match : {false, true}) {

@@ -5,10 +5,10 @@ import coro_io.*
 private class ScoreKeeper : Score {
     public override fun bonus(): Int = 1
 
-    public override suspend fun score(a: Int, b: Int, c: Int): Int {
+    public override suspend fun score(first: Int, second: Int, last: Int): Int {
         log(5)
         pauseNow()
-        return a * 100 + b * 10 + c
+        return first * 100 + second * 10 + last
     }
 }
 
@@ -16,8 +16,8 @@ public suspend fun namedDefaults(): Int {
     clear()
     val kept = 7
     defer { log(kept) }
-    val target: Score = ScoreKeeper()
-    val n = target.score(b = stage(1), a = stage(3))
+    val target = ScoreKeeper()
+    val n = target.score(second = stage(1), first = stage(3))
     return digits(n, kept)
 }
 
@@ -58,12 +58,16 @@ private interface DeclaredCall {
     suspend operator fun invoke(n: Int = stage(1) + bonus()): Int = n
 }
 
-private class InheritedCall : DeclaredCall {
+private interface RenamedCall : DeclaredCall {
+    override suspend fun invoke(value: Int): Int = value
+}
+
+private class InheritedCall : RenamedCall {
     public override fun bonus(): Int = 20
     fun stage(n: Int): Int = n + 10
 }
 
-private class DelegatedCall(call: DeclaredCall) : DeclaredCall by call {
+private class DelegatedCall(call: RenamedCall) : RenamedCall by call {
     fun stage(n: Int): Int = n + 30
 }
 

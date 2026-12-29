@@ -331,6 +331,7 @@ private:
         SymTypeId returnSymType = INVALID_SYM_TYPE_ID;
         SymTypeId ownerSymType = INVALID_SYM_TYPE_ID;
         bool returnTypeKnown = false;
+        TypeId pendingOverrideReturn = INVALID_TYPE_ID;
         bool checking = false;
         SourceLoc loc;
         const AstFuncDecl* astDecl = nullptr;
@@ -423,6 +424,9 @@ private:
         bool isDep = false;
     };
 
+    // 按源码形参位置记录，接收者不占位。只有存在默认值的方法才分配
+    using ArgumentDefaults = std::vector<HirInterfaceMethod>;
+
     struct StructMeta {
         TypeId typeId = INVALID_TYPE_ID;
         const AstTypeDecl* astDecl = nullptr;
@@ -491,6 +495,7 @@ private:
             bool isOperator = false;
         };
         std::unordered_map<uint32_t, MemberOrigin> inheritedMembers;
+        std::unordered_map<uint32_t, ArgumentDefaults> methodDefaults;
 
         // 同一个默认方法可供多种接收者复用。合并其他接口带来的资格只属于当前接收者
         bool isOperatorMethod(uint32_t id, const FuncSig& sig) const {
@@ -748,6 +753,7 @@ private:
         uint32_t defaultFuncId = INVALID_LIR_ID;
         std::vector<uint32_t> inheritedDefaults;
         uint32_t declarationSlot = INVALID_LIR_ID;
+        ArgumentDefaults argumentDefaults;
     };
 
     struct InterfaceMeta {
@@ -1261,15 +1267,22 @@ private:
     TypeId varargListType(TypeId element, const SourceLoc& loc, const std::string& file);
     void projectVararg(FuncSig& sig, const std::vector<TypeId>& params) const;
     const InterfaceMethodSig* slotMethod(const InterfaceSlotSpec& slot) const;
+    const InterfaceMethodSig* defaultProvider(HirInterfaceMethod origin) const;
+    void interfaceContractError(TypeId owner, const std::string& file, SourceLoc loc, std::string message);
+    void checkOverrideReturn(TypeId owner, const std::string& file, const AstFuncDecl& method, TypeId expected, TypeId actual);
+    void checkOverrideDefaults(TypeId owner, const std::string& file, const AstFuncDecl& method);
+    void mergeInterfaceContract(TypeId owner, const std::string& file, SourceLoc loc, TypeId expected, ArgumentDefaults& defaults, const InterfaceSlotSpec& incoming);
+    void projectArgumentDefaults(ArgumentDefaults& defaults, TypeId owner, const std::vector<TypeId>& parents);
     const InterfaceMethodSig* interfaceDefaultMethod(const FuncSig& sig) const;
     const PropMeta* interfaceProperty(TypeId type, const std::string& name) const;
     std::unique_ptr<HirExpr> checkPropertyCall(const AstExpr& expr, std::unique_ptr<HirExpr> recv, const std::string& name, TypeId expectedType);
-    void collectInterfaceMethods(TypeId type, const std::string& name, std::vector<const InterfaceMethodSig*>& candidates) const;
+    void collectInterfaceMethods(TypeId type, const std::string& name, std::vector<const InterfaceSlotSpec*>& candidates) const;
+    std::vector<HirCallArgInit> checkInterfaceCallArgs(const std::vector<AstCallArgView>& args, const InterfaceSlotSpec& slot, SymTypeId receiver);
     bool checkLiteralFitsType(const AstExpr& litExpr, TypeId targetType, uint64_t& outBits, std::string& outErr);
     int scoreLiteralSpecificity(const AstExpr& expr, TypeId candidateParamType) const;
     std::vector<HirCallArgInit> checkAndOrderCallArgs(const std::vector<AstCallArgView>& callArgs, const std::vector<TypeId>& paramTypes, const std::vector<std::string>& paramNames, const std::vector<const AstExpr*>& paramDefaults,
                                                       size_t paramOffset, const std::vector<ExternalParamMode>* externalParamModes = nullptr, const FuncSig* inlineCalleeSig = nullptr, const CallArgSyms& argSyms = {},
-                                                      const LocalDefaultScope* lexical = nullptr);
+                                                      const LocalDefaultScope* lexical = nullptr, ArgumentDefaults defaults = {});
     std::vector<AstCallArgView> buildCallArgViews(const std::vector<AstCallArg>& callArgs, const AstExpr* trailingLambda, const std::string& implicitLabel) const;
     TypeId namedReferenceReceiver(const AstExpr& expr, std::string& path, const GenericTypeTemplate*& generic);
     TypeId inferReferenceOwner(const AstExpr& expr, const std::string& name, const GenericTypeTemplate& tmpl, const std::vector<TypeId>& params, TypeId result);

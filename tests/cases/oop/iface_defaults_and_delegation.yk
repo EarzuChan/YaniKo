@@ -82,6 +82,30 @@ interface CalcIface {
 
 class CalcImpl(override val bias: Int) : CalcIface
 
+// 两个位置分别来自不同接口，后一个默认值仍按原形参名引用第一个参数
+interface FirstArg { fun sum(x: Int = 10, y: Int): Int }
+interface LastArg { fun sum(value: Int, other: Int = value * 2): Int = value + other }
+interface Combined : LastArg, FirstArg
+class CombinedImpl : Combined
+class CombinedDelegate(inner: Combined) : Combined by inner
+class Reversed : FirstArg, LastArg {
+    override fun sum(first: Int, second: Int): Int = first + second
+}
+
+fun <T> unchanged(value: T): T = value
+interface Pick<T> { fun pick(x: T, y: T = unchanged<T>(x)): T }
+interface PickLeft<T> : Pick<T> { override fun pick(a: T, b: T): T }
+interface PickRight<T> : Pick<T>
+class Picker<T> : PickLeft<T>, PickRight<T> {
+    override fun pick(first: T, second: T): T = second
+}
+
+interface PickList<T> : Pick<List<T>> {
+    override fun pick(a: List<T>, b: List<T>): List<T> = b
+}
+class ListPicker<T> : PickList<T>
+class ForwardList<T>(val source: PickList<T>) : PickList<T> by source
+
 fun main() {
     val d = Diamond("d1")
     val db: Base = d
@@ -132,6 +156,15 @@ fun main() {
     val numArg = 7
     val strArg = "ok"
     println("${ci.fmt(numArg)},${ci.fmt(strArg)}")
+
+    val concrete = CombinedImpl()
+    val combined: Combined = concrete
+    println("${concrete.sum()},${combined.sum()},${CombinedDelegate(combined).sum()},${Reversed().sum(first = 12)}")
+    val picker = Picker<String>()
+    val pick: PickLeft<String> = picker
+    println("${picker.pick("class")},${pick.pick("interface")}")
+    val forwarded = ForwardList<String>(ListPicker<String>())
+    println(forwarded.pick(listOf("nested"))[0])
 
     // 闭包跨层捕获局部委托变量（含引用委托与 mutating struct 委托）
     var capC by IntBoxDelegate(20)

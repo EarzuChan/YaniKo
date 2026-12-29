@@ -141,11 +141,19 @@ struct HirLValue : HirImplicitCaller {
     SymTypeId symType = INVALID_SYM_TYPE_ID; // 所指位置的声明类型，仅在泛型声明内登记
 };
 
+// 默认实参的原声明，与运行时分派目标无关
+struct HirInterfaceMethod {
+    TypeId iface = INVALID_TYPE_ID;
+    uint32_t slot = INVALID_LIR_ID;
+    bool operator==(const HirInterfaceMethod&) const = default;
+};
+
 struct HirCallArgInit {
     uint32_t paramIndex = 0;
     std::unique_ptr<HirExpr> value;
     // 省略实参时保留声明中的槽号，包含接收器，不随接口分派和隐藏参数改写而移动
     std::optional<uint32_t> defaultSlot;
+    HirInterfaceMethod defaultOrigin;
     bool isMutPtr = false;
     HirLValue mutPtrLValue;
 };

@@ -1882,6 +1882,37 @@ fun main() {
     expectFailWith("fun main() { val ok = (arrayOf(1) < arrayOf(2)) }", "operator fun compareTo");
 }
 
+YK_TEST(interface_override_contract_diagnostics) {
+    auto reject = [](const std::string& src, const std::string& message) {
+        yk::DiagnosticEngine diag("test.yk");
+        compileToHir(src, diag);
+        if (!std::ranges::any_of(diag.items(), [&](const auto& item) { return item.isError && item.message.find(message) != std::string::npos; }))
+            throw yk::test::TestFailure("expected '" + message + "' for " + src + (diag.items().empty() ? "" : " but got " + diag.items().front().message));
+    };
+    const std::string mismatch = "return type of overriding method";
+    for (const std::string prefix : {"", "suspend "}) {
+        const auto parent = "interface A { " + prefix + "fun read(): Int }\n";
+        reject(parent + "interface C : A { override " + prefix + "fun read(): String }", mismatch);
+        reject(parent + "interface B { " + prefix + "fun read(): Int? }\ninterface C : B, A", "incompatible inherited return types");
+        reject(parent + "class C : A { override " + prefix + "fun read() = \"bad\" }", mismatch);
+        const auto withDefault = "interface A { " + prefix + "fun read(x: Int = 11): Int }\n";
+        reject(withDefault + "class C : A { override " + prefix + "fun read(x: Int = 22): Int = x }", "cannot declare a default argument");
+        reject(withDefault + "interface C : A { override " + prefix + "fun read(x: Int = 11): Int }", "cannot declare a default argument");
+    }
+    reject("interface A<T> { fun f(): T }\ninterface B : A<Int> { override fun f(): String }", mismatch);
+    reject("interface A<T> { fun f(): T }\ninterface B<X, Y> : A<X> { override fun f(): Y }", mismatch);
+    reject("interface A<T> { fun f(x: T): T }\ninterface B<X> : A<X> { override fun f(x: X) = \"bad\" }", mismatch);
+    reject("interface A { fun f(): AnyRef }\ninterface B : A { override fun f(): String }", mismatch);
+    reject("interface A<T> { fun f(): T }\nclass B<X, Y>(val y: Y) : A<X> { override fun f() = y }", mismatch);
+    reject("interface A { fun f(): () -> Int }\ninterface B : A { override fun f(): suspend () -> Int }", mismatch);
+    reject("interface A { fun f(x: Int): Int }\ninterface B : A { override fun f(x: Int = 1): Int }", "cannot declare a default argument");
+    const std::string two = "interface A { fun f(x: Int = 1): Int }\ninterface B { fun f(y: Int = 1): Int }\n";
+    reject(two + "interface C : A, B", "multiple inherited default arguments");
+    reject(two + "class C : B, A { override fun f(z: Int): Int = z }", "multiple inherited default arguments");
+    reject("interface A { fun f(x: Int = 1): Int }\ninterface B { fun f(x: Int): Int = x }\nclass C : A, B\nclass D : B\nfun call(): Int = D().f()", "no overload");
+    reject("interface A { fun f(x: Int, y: Int = 1): Int }\ninterface B { fun f(x: Int = 2, y: Int): Int }\ninterface C : A, B\nfun call(a: A): Int = a.f()", "no overload");
+}
+
 YK_TEST(interface_vararg_dispatch_and_references) {
     const std::string src = R"(
 typealias Item = Int

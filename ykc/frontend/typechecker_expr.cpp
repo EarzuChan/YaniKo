@@ -1692,7 +1692,7 @@ bool TypeChecker::canMatchLambdaOrFuncRef(const AstExpr& argAst, TypeId expected
                 expected = expected.subspan(1);
             }
             if (m_interfaces.contains(receiver)) {
-                std::vector<const InterfaceMethodSig*> methods;
+                std::vector<const InterfaceSlotSpec*> methods;
                 collectInterfaceMethods(receiver, name, methods);
                 return std::ranges::any_of(methods, [&](const auto* method) { return matchesReference(m_types, method->paramTypes, method->returnType, method->isSuspend, expected, ret, suspend); });
             }
@@ -1863,6 +1863,8 @@ TypeChecker::OverloadMatch TypeChecker::matchOverloadImpl(const std::vector<Cand
     auto signature = [&](Candidate candidate) -> const auto& {
         if constexpr (indexed)
             return m_funcSigs[candidate];
+        else if constexpr (std::is_same_v<Candidate, const InterfaceSlotSpec*>)
+            return *slotMethod(*candidate);
         else
             return *candidate;
     };
@@ -1904,13 +1906,24 @@ TypeChecker::OverloadMatch TypeChecker::matchOverloadImpl(const std::vector<Cand
         }
         if (!ok)
             continue;
+        const ArgumentDefaults* inherited = nullptr;
+        if constexpr (indexed) {
+            if (ownerMeta) {
+                auto it = ownerMeta->methodDefaults.find(cid);
+                if (it != ownerMeta->methodDefaults.end())
+                    inherited = &it->second;
+            }
+        } else if constexpr (std::is_same_v<Candidate, const InterfaceSlotSpec*>) {
+            inherited = &cid->argumentDefaults;
+        }
         int defaultsUsed = 0;
         for (size_t pi = 0; pi < userParamCount; ++pi) {
             if (!assigned[pi]) {
                 if (pi == varargUserIdx) {
                     continue; // vararg 允许 0 个实参
                 }
-                if (paramOffset + pi >= sig.paramDefaults.size() || sig.paramDefaults[paramOffset + pi] == nullptr) {
+                const bool optional = inherited ? pi < inherited->size() && (*inherited)[pi].iface != INVALID_TYPE_ID : paramOffset + pi < sig.paramDefaults.size() && sig.paramDefaults[paramOffset + pi];
+                if (!optional) {
                     ok = false;
                     break;
                 }
@@ -2025,43 +2038,40 @@ TypeChecker::OverloadMatch TypeChecker::matchOverloadImpl(const std::vector<Cand
     return OverloadMatch::Selected;
 }
 
+std::vector<HirCallArgInit> TypeChecker::checkInterfaceCallArgs(const std::vector<AstCallArgView>& args, const InterfaceSlotSpec& slot, SymTypeId receiver) {
+    const auto& method = *slotMethod(slot);
+    std::vector<TypeId> types{method.declaringInterface};
+    types.insert(types.end(), method.paramTypes.begin(), method.paramTypes.end());
+    std::vector<std::string> names{"this"};
+    names.insert(names.end(), method.paramNames.begin(), method.paramNames.end());
+    auto result = checkAndOrderCallArgs(args, types, names, std::vector<const AstExpr*>(types.size()), 1u, nullptr, nullptr, slotArgSymsOf(method, receiver), nullptr, slot.argumentDefaults);
+    for (auto& arg : result)
+        --arg.paramIndex;
+    return result;
+}
+
 std::vector<HirCallArgInit> TypeChecker::checkAndOrderCallArgs(const std::vector<AstCallArgView>& callArgs, const std::vector<TypeId>& inParamTypes, const std::vector<std::string>& inParamNames,
                                                                const std::vector<const AstExpr*>& inParamDefaults, size_t paramOffset, const std::vector<ExternalParamMode>* inExternalParamModes, const FuncSig* inlineCalleeSig,
-                                                               const CallArgSyms& argSyms, const LocalDefaultScope* lexical) {
+                                                               const CallArgSyms& argSyms, const LocalDefaultScope* lexical, ArgumentDefaults defaults) {
     // 拷贝参数签名，防止求值参数（如 SAM 包装生成注册函数）触发 m_funcSigs 扩容导致引用悬空
     std::vector<TypeId> paramTypes = inParamTypes;
     const std::vector<std::string> paramNames = inParamNames;
     const std::vector<const AstExpr*> paramDefaults = inParamDefaults;
     const std::vector<ExternalParamMode> extModes = inExternalParamModes ? *inExternalParamModes : std::vector<ExternalParamMode>{};
-    bool hasDefaults = std::ranges::any_of(paramDefaults, [](auto expr) { return expr != nullptr; });
-    auto calleeFile = hasDefaults && inlineCalleeSig ? inlineCalleeSig->sourceFile : std::string{};
-    auto defaultOwner = inlineCalleeSig ? inlineCalleeSig->ownerModule : std::string{};
+    const auto calleeFile = inlineCalleeSig ? inlineCalleeSig->sourceFile : std::string{};
+    const auto defaultOwner = inlineCalleeSig ? inlineCalleeSig->ownerModule : std::string{};
     GenericTypeArgScope defaultScope;
-    bool inheritedDefaults = false;
-    if (hasDefaults && inlineCalleeSig)
-        defaultScope.bindings = inlineCalleeSig->typeParamBindings;
-    if (hasDefaults && paramOffset && !inParamTypes.empty()) {
-        if (auto owner = m_structs.find(inParamTypes.front()); owner != m_structs.end()) {
-            const auto& origins = owner->second.inheritedMembers;
-            if (inlineCalleeSig && origins.contains(inlineCalleeSig->id)) {
-                const auto iface = origins.at(inlineCalleeSig->id).iface;
-                // 实参映射跳过接收者。默认值的 this 按原接口查找，避免实现类或委托类的同名方法遮蔽声明处的函数
-                paramTypes.front() = iface;
-                inheritedDefaults = true;
-                defaultScope = interfaceTypeScope(iface);
-                calleeFile = m_interfaces.at(iface).sourceFile;
-                defaultOwner = m_interfaces.at(iface).ownerModule;
-            } else {
-                defaultScope.bindings.insert(owner->second.typeParamBindings.begin(), owner->second.typeParamBindings.end());
-            }
+    if (inlineCalleeSig && paramOffset && !paramTypes.empty()) {
+        if (auto owner = m_structs.find(paramTypes.front()); owner != m_structs.end()) {
+            const auto& meta = owner->second;
+            if (auto it = meta.methodDefaults.find(inlineCalleeSig->id); it != meta.methodDefaults.end())
+                defaults = it->second;
+            defaultScope.bindings = meta.typeParamBindings;
         }
-        if (!inlineCalleeSig)
-            if (auto iface = m_interfaces.find(inParamTypes.front()); iface != m_interfaces.end()) {
-                calleeFile = iface->second.sourceFile;
-                defaultOwner = iface->second.ownerModule;
-                defaultScope = interfaceTypeScope(iface->first);
-            }
     }
+    if (inlineCalleeSig)
+        for (const auto& [name, type] : inlineCalleeSig->typeParamBindings)
+            defaultScope.bindings[name] = type;
     const bool suspendDefaults = inlineCalleeSig ? inlineCalleeSig->isSuspend : argSyms.suspendDefaults;
     const auto modes = inlineArgModes(inlineCalleeSig);
     const int32_t varargFullIdx = inlineCalleeSig ? inlineCalleeSig->varargParamIndex : argSyms.varargParamIndex;
@@ -2156,7 +2166,7 @@ std::vector<HirCallArgInit> TypeChecker::checkAndOrderCallArgs(const std::vector
         emitVararg();
 
     // 默认实参按被调声明的名字书写，却在调用方环境中求值：保留调用方仍有效的声明，只让被调形参可按名引用
-    auto defaultSymScopes = [&]() {
+    auto defaultSymScopes = [&](TypeId iface) {
         std::vector<SymTypeParamScope> scopes;
         if (!m_symTypeActive) {
             return scopes;
@@ -2165,42 +2175,56 @@ std::vector<HirCallArgInit> TypeChecker::checkAndOrderCallArgs(const std::vector
             scopes.emplace_back().frame = sc.frame;
         }
         auto& callee = scopes.emplace_back();
-        if (inheritedDefaults && !argSyms.params.empty())
-            bindOwnerTypeParams(paramTypes.front(), argSyms.params.front(), callee.bindings);
+        if (iface != INVALID_TYPE_ID && !argSyms.params.empty())
+            bindOwnerTypeParams(iface, argSyms.params.front(), callee.bindings);
         else
             callee.bindings = argSyms.typeParams;
         callee.hidesOuterParams = argSyms.openDecl;
         return scopes;
     };
     for (size_t pi = 0; pi < userCount; ++pi) {
-        if (!provided[pi] && paramDefaults[paramOffset + pi] != nullptr) {
+        if (provided[pi])
+            continue;
+        const auto origin = pi < defaults.size() ? defaults[pi] : HirInterfaceMethod{};
+        const auto* provider = defaultProvider(origin);
+        const auto* value = provider ? provider->paramDefaults.at(pi) : paramDefaults[paramOffset + pi];
+        if (value) {
+            const auto* iface = provider ? &m_interfaces.at(origin.iface) : nullptr;
+            const auto& module = iface ? iface->ownerModule : defaultOwner;
+            const auto& file = iface ? iface->sourceFile : calleeFile;
+            // 显式实参按调用视图匹配，省略后才按该位置的原声明绑定 this 和前序形参
+            auto names = paramNames;
+            if (provider) {
+                paramTypes.front() = origin.iface;
+                std::copy(provider->paramNames.begin(), provider->paramNames.end(), names.begin() + 1);
+            }
             TypeId expected = paramTypes[paramOffset + pi];
             // 依赖声明的默认值须在隔离上下文中绑定，契约按实际展开的代码另行登记
-            if (!m_suppressImportRecording && !defaultOwner.empty() && defaultOwner != m_moduleName)
-                m_defaultUses.insert(paramDefaults[paramOffset + pi]);
+            if (!m_suppressImportRecording && !module.empty() && module != m_moduleName)
+                m_defaultUses.insert(value);
             auto callerFile = m_currentFile;
-            if (!calleeFile.empty())
-                m_currentFile = calleeFile;
+            if (!file.empty())
+                m_currentFile = file;
             auto callerTypes = std::move(m_typeParamStack);
             if (lexical)
                 m_typeParamStack = lexical->arguments;
             else
-                m_typeParamStack.push_back(defaultScope);
+                m_typeParamStack.push_back(provider ? interfaceTypeScope(origin.iface) : defaultScope);
             std::unique_ptr<HirExpr> defHir;
             {
-                SymEnvironment calleeEnv(*this, lexical ? lexical->symbols : defaultSymScopes(), m_symTypeActive);
-                defHir = checkDefaultExprImpl(*paramDefaults[paramOffset + pi], expected, paramTypes, paramNames, paramOffset + pi, argSyms.params, suspendDefaults, modes, lexical);
+                SymEnvironment calleeEnv(*this, lexical ? lexical->symbols : defaultSymScopes(origin.iface), m_symTypeActive);
+                defHir = checkDefaultExprImpl(*value, expected, paramTypes, names, paramOffset + pi, argSyms.params, suspendDefaults, modes, lexical);
             }
             m_typeParamStack = std::move(callerTypes);
             m_currentFile = callerFile;
             if (m_types.isValid(expected) && m_types.isValid(defHir->type) && !m_types.isSubtype(defHir->type, expected)) {
-                diagError(m_currentFile, paramDefaults[paramOffset + pi]->loc, "default argument type mismatch: expected '" + m_types.nameOf(expected) + "', got '" + m_types.nameOf(defHir->type) + "'");
+                diagError(m_currentFile, value->loc, "default argument type mismatch: expected '" + m_types.nameOf(expected) + "', got '" + m_types.nameOf(defHir->type) + "'");
             } else if (m_types.isValid(expected)) {
                 checkExprSymRelation(*defHir, expectedSymAt(paramOffset + pi), expected);
             }
-            defHir = coerceExprToType(std::move(defHir), expected, paramDefaults[paramOffset + pi]->loc, nullptr);
+            defHir = coerceExprToType(std::move(defHir), expected, value->loc, nullptr);
             auto slot = static_cast<uint32_t>(paramOffset + pi);
-            result.push_back(HirCallArgInit{slot, std::move(defHir), slot});
+            result.push_back(HirCallArgInit{slot, std::move(defHir), slot, origin});
         }
     }
     return result;
@@ -5506,14 +5530,14 @@ std::unique_ptr<HirExpr> TypeChecker::checkFuncRefExpr(const AstExpr& expr, Type
             return errOut();
         }
         if (m_types.get(qualTypeId).kind == TypeKind::Interface) {
-            std::vector<const InterfaceMethodSig*> cands;
+            std::vector<const InterfaceSlotSpec*> cands;
             collectInterfaceMethods(qualTypeId, mName, cands);
             std::vector<const InterfaceMethodSig*> matches;
             for (const auto* cand : cands) {
                 std::vector<TypeId> up = {qualTypeId};
                 up.insert(up.end(), cand->paramTypes.begin(), cand->paramTypes.end());
                 if (matchesExpSig(up, cand->returnType, cand->isSuspend)) {
-                    matches.push_back(cand);
+                    matches.push_back(slotMethod(*cand));
                 }
             }
             if (matches.empty()) {
@@ -5655,12 +5679,12 @@ std::unique_ptr<HirExpr> TypeChecker::checkFuncRefExpr(const AstExpr& expr, Type
     }
     TypeKind rk = m_types.get(recvType).kind;
     if (rk == TypeKind::Interface) {
-        std::vector<const InterfaceMethodSig*> cands;
+        std::vector<const InterfaceSlotSpec*> cands;
         collectInterfaceMethods(recvType, mName, cands);
         std::vector<const InterfaceMethodSig*> matches;
         for (const auto* ms : cands) {
             if (matchesExpSig(ms->paramTypes, ms->returnType, ms->isSuspend)) {
-                matches.push_back(ms);
+                matches.push_back(slotMethod(*ms));
             }
         }
         if (matches.empty()) {
@@ -6333,13 +6357,13 @@ std::unique_ptr<HirExpr> TypeChecker::checkCallExpr(const AstExpr& expr, TypeId 
             for (size_t ti = m_state.enclosingThisStack.size(); ti > 0; --ti) {
                 const EnclosingThisCtx tctx = m_state.enclosingThisStack[ti - 1];
                 if (m_types.get(tctx.structType).kind == TypeKind::Interface) {
-                    std::vector<const InterfaceMethodSig*> cands;
+                    std::vector<const InterfaceSlotSpec*> cands;
                     collectInterfaceMethods(tctx.structType, name, cands);
                     const auto* prop = interfaceProperty(tctx.structType, name);
                     const bool directProperty = prop && directValue(prop->type, ti - 1);
                     if (!cands.empty()) {
                         bool skip = false;
-                        const InterfaceMethodSig* matched = matchSimpleOverload(cands, argViews, expr.loc, name, deferredInvoke != INVALID_TYPE_ID ? &skip : nullptr);
+                        const InterfaceSlotSpec* matched = matchSimpleOverload(cands, argViews, expr.loc, name, deferredInvoke != INVALID_TYPE_ID ? &skip : nullptr);
                         if (skip)
                             continue;
                         if (isReceiverBlockedByDslMarker(ti - 1))
@@ -6355,18 +6379,9 @@ std::unique_ptr<HirExpr> TypeChecker::checkCallExpr(const AstExpr& expr, TypeId 
                         out->loc = expr.loc;
                         out->type = matched->returnType;
                         out->vcallIfaceHash = m_types.get(matched->declaringInterface).typeHash;
-                        out->vcallSlotIdx = matched->slotIdx;
+                        out->vcallSlotIdx = matched->declarationSlot;
                         out->object = buildThisRefExpr(tctx, expr.loc);
-                        std::vector<TypeId> fullPT = {matched->declaringInterface};
-                        fullPT.insert(fullPT.end(), matched->paramTypes.begin(), matched->paramTypes.end());
-                        std::vector<std::string> fullPN = {"this"};
-                        fullPN.insert(fullPN.end(), matched->paramNames.begin(), matched->paramNames.end());
-                        std::vector<const AstExpr*> fullPD = {nullptr};
-                        fullPD.insert(fullPD.end(), matched->paramDefaults.begin(), matched->paramDefaults.end());
-                        out->callArgs = checkAndOrderCallArgs(argViews, fullPT, fullPN, fullPD, 1u, nullptr, nullptr, slotArgSymsOf(*matched, tctx.symType));
-                        for (auto& ca : out->callArgs) {
-                            ca.paramIndex -= 1u;
-                        }
+                        out->callArgs = checkInterfaceCallArgs(argViews, *matched, tctx.symType);
                         return out;
                     }
                     if (directProperty)
@@ -7282,31 +7297,22 @@ std::unique_ptr<HirExpr> TypeChecker::checkCallOnMemberExpr(const AstExpr& expr,
     if (rKind == TypeKind::AnyRef && recv && recv->kind == HirExpr::Kind::ParamRef) {
         auto bit = m_state.paramInterfaceBounds.find(recv->symbolId);
         if (bit != m_state.paramInterfaceBounds.end()) {
-            std::vector<const InterfaceMethodSig*> cands;
+            std::vector<const InterfaceSlotSpec*> cands;
             for (TypeId boundIface : bit->second) {
                 collectInterfaceMethods(boundIface, mName, cands);
             }
             if (!cands.empty()) {
-                const InterfaceMethodSig* matched = matchSimpleOverload(cands, argViews, expr.loc, mName);
+                const InterfaceSlotSpec* matched = matchSimpleOverload(cands, argViews, expr.loc, mName);
                 auto out = std::make_unique<HirExpr>();
                 out->kind = HirExpr::Kind::VirtualCall;
                 out->loc = expr.loc;
                 if (matched != nullptr) {
                     const SymTypeId recvSym = m_symTypeActive ? symTypeOf(*recv) : INVALID_SYM_TYPE_ID;
                     out->vcallIfaceHash = m_types.get(matched->declaringInterface).typeHash;
-                    out->vcallSlotIdx = matched->slotIdx;
+                    out->vcallSlotIdx = matched->declarationSlot;
                     out->type = matched->returnType;
-                    std::vector<TypeId> fullPT = {matched->declaringInterface};
-                    fullPT.insert(fullPT.end(), matched->paramTypes.begin(), matched->paramTypes.end());
-                    std::vector<std::string> fullPN = {"this"};
-                    fullPN.insert(fullPN.end(), matched->paramNames.begin(), matched->paramNames.end());
-                    std::vector<const AstExpr*> fullPD = {nullptr};
-                    fullPD.insert(fullPD.end(), matched->paramDefaults.begin(), matched->paramDefaults.end());
                     out->object = std::move(recv);
-                    out->callArgs = checkAndOrderCallArgs(argViews, fullPT, fullPN, fullPD, 1u, nullptr, nullptr, slotArgSymsOf(*matched, recvSym));
-                    for (auto& ca : out->callArgs) {
-                        ca.paramIndex -= 1u;
-                    }
+                    out->callArgs = checkInterfaceCallArgs(argViews, *matched, recvSym);
                 } else {
                     out->type = m_types.invalidType();
                 }
@@ -7322,7 +7328,7 @@ std::unique_ptr<HirExpr> TypeChecker::checkCallOnMemberExpr(const AstExpr& expr,
             if (const auto* ipm = interfaceProperty(recvType, mName))
                 property = invokeSource(ipm->type);
         }
-        std::vector<const InterfaceMethodSig*> cands;
+        std::vector<const InterfaceSlotSpec*> cands;
         collectInterfaceMethods(recvType, mName, cands);
         if (!cands.empty()) {
             bool skip = false;
@@ -7334,30 +7340,17 @@ std::unique_ptr<HirExpr> TypeChecker::checkCallOnMemberExpr(const AstExpr& expr,
                 return err;
             }
             if (matched) {
-                if (mName == "invoke" && rawRecvAst == expr.callee.get() && !matched->isOperator) {
-                    // 菱形继承的首个声明提供参数名和默认值，运算符资格按合并后的同签名槽判定
-                    const auto& slots = m_interfaces.at(recvType).slots;
-                    const bool inherited = std::ranges::any_of(slots, [&](const auto& slot) { return slot.kind == InterfaceSlotSpec::Kind::Method && slot.name == mName && slot.isOperator && slot.paramTypes == matched->paramTypes; });
-                    checkInvokeOperator(expr, rawRecvAst, mName, inherited);
-                }
+                if (mName == "invoke")
+                    checkInvokeOperator(expr, rawRecvAst, mName, matched->isOperator);
                 const SymTypeId recvSym = m_symTypeActive ? symTypeOf(*recv) : INVALID_SYM_TYPE_ID;
                 auto out = std::make_unique<HirExpr>();
                 out->kind = HirExpr::Kind::VirtualCall;
                 out->loc = expr.loc;
                 out->type = matched->returnType;
                 out->vcallIfaceHash = m_types.get(matched->declaringInterface).typeHash;
-                out->vcallSlotIdx = matched->slotIdx;
+                out->vcallSlotIdx = matched->declarationSlot;
                 out->object = std::move(recv);
-                std::vector<TypeId> fullPT = {matched->declaringInterface};
-                fullPT.insert(fullPT.end(), matched->paramTypes.begin(), matched->paramTypes.end());
-                std::vector<std::string> fullPN = {"this"};
-                fullPN.insert(fullPN.end(), matched->paramNames.begin(), matched->paramNames.end());
-                std::vector<const AstExpr*> fullPD = {nullptr};
-                fullPD.insert(fullPD.end(), matched->paramDefaults.begin(), matched->paramDefaults.end());
-                out->callArgs = checkAndOrderCallArgs(argViews, fullPT, fullPN, fullPD, 1u, nullptr, nullptr, slotArgSymsOf(*matched, recvSym));
-                for (auto& ca : out->callArgs) {
-                    ca.paramIndex -= 1u;
-                }
+                out->callArgs = checkInterfaceCallArgs(argViews, *matched, recvSym);
                 return out;
             }
         }
@@ -9763,13 +9756,19 @@ std::unique_ptr<HirExpr> TypeChecker::checkExpr(const AstExpr& expr, TypeId expe
         const auto* call = result.get();
         while (call->kind == HirExpr::Kind::UncheckedRefCast && call->operand)
             call = call->operand.get();
-        // 采用正式重排后的参数下标，包含命名参数、扩展接收器及构造器。
+        // 默认表达式归原声明所有，分派槽号及实现方法名都可能与原声明不同
         m_usedDefaults.erase(&expr);
-        if (call->symbolId < m_funcSigs.size()) {
-            auto& defaults = m_funcSigs[call->symbolId].paramDefaults;
-            for (auto& arg : call->callArgs)
-                if (arg.defaultSlot && *arg.defaultSlot < defaults.size() && defaults[*arg.defaultSlot])
-                    m_usedDefaults[&expr].emplace_back(*arg.defaultSlot, defaults[*arg.defaultSlot]);
+        for (const auto& arg : call->callArgs) {
+            if (!arg.defaultSlot)
+                continue;
+            const auto slot = *arg.defaultSlot;
+            if (const auto* provider = defaultProvider(arg.defaultOrigin))
+                m_usedDefaults[&expr].emplace_back(slot, provider->paramDefaults.at(slot - 1));
+            else if (call->symbolId < m_funcSigs.size()) {
+                const auto& defaults = m_funcSigs[call->symbolId].paramDefaults;
+                if (slot < defaults.size() && defaults[slot])
+                    m_usedDefaults[&expr].emplace_back(slot, defaults[slot]);
+            }
         }
         const AstFuncDecl* target = nullptr;
         if ((call->kind == HirExpr::Kind::Call || call->kind == HirExpr::Kind::MethodCall) && call->symbolId < m_funcSigs.size())

@@ -83,6 +83,7 @@ void TypeChecker::planSharing(const std::vector<ModuleFileInput>& files, bool us
     trial->inspectTemplates(scratch, *this);
     if (trial->m_defaultDiagnostics)
         m_declarationErrors = std::move(*trial->m_defaultDiagnostics).takeItems();
+    m_declarationErrors.insert(m_declarationErrors.end(), trial->m_declarationErrors.begin(), trial->m_declarationErrors.end());
     if (m_timings) {
         m_timings->comparisonMs += std::chrono::duration<double, std::milli>(compared - bound).count();
         m_timings->templateMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - compared).count();
@@ -187,7 +188,8 @@ void TypeChecker::inspectTemplates(HirModule& mod, TypeChecker& destination) {
     for (auto& [name, list] : m_genericTypes)
         for (auto t : list) {
             auto& d = *t.astDecl;
-            if (t.isDep ? !owners.contains(&d) : (!destination.m_observing && !destination.m_logical && d.visibility != AstVisibility::Public && !t.isPublishedApi && !(m_defaultDiagnostics && needsMemberInspection(d))))
+            if (t.isDep ? !owners.contains(&d)
+                        : (d.superInterfaces.empty() && !destination.m_observing && !destination.m_logical && d.visibility != AstVisibility::Public && !t.isPublishedApi && !(m_defaultDiagnostics && needsMemberInspection(d))))
                 continue;
             m_diag.truncate(0);
             m_currentFile = t.sourceFile;
@@ -197,6 +199,8 @@ void TypeChecker::inspectTemplates(HirModule& mod, TypeChecker& destination) {
             auto id = instantiateGenericType(t.name, parameters(d), d.loc, t.sourceFile);
             m_inspectingType = nullptr;
             m_inspectingOwner = id;
+            if (d.kind == AstTypeDeclKind::Interface && !d.superInterfaces.empty() && std::ranges::any_of(d.methods, [](const auto& m) { return m.isExprBody && !m.hasReturnType; }))
+                checkInterfaceDefaults(mod);
             drainPendingGenericInstantiations(mod);
             if (auto it = m_structs.find(id); it != m_structs.end()) {
                 auto methods = it->second.genericMethods;

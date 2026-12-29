@@ -810,6 +810,51 @@ const TypeChecker::InterfaceMethodSig* TypeChecker::slotMethod(const InterfaceSl
     return method == methods.end() ? nullptr : &*method;
 }
 
+const TypeChecker::InterfaceMethodSig* TypeChecker::defaultProvider(HirInterfaceMethod origin) const {
+    if (origin.iface == INVALID_TYPE_ID)
+        return nullptr;
+    return slotMethod(m_interfaces.at(origin.iface).slots.at(origin.slot));
+}
+
+void TypeChecker::interfaceContractError(TypeId owner, const std::string& file, SourceLoc loc, std::string message) {
+    // 模板检查使用彼此独立的类型占位符。只带回当前声明的错误，不带回试配或嵌套实例的诊断
+    if (m_proof && (m_inspectingType || m_inspectingOwner != INVALID_TYPE_ID)) {
+        const auto* decl = m_interfaces.contains(owner) ? m_interfaces.at(owner).astDecl : m_structs.at(owner).astDecl;
+        if ((m_inspectingType && decl == m_inspectingType) || owner == m_inspectingOwner)
+            m_declarationErrors.push_back({file, loc.line, loc.column, true, DiagnosticKind::General, message});
+    }
+    diagError(file, loc, std::move(message));
+}
+
+void TypeChecker::checkOverrideReturn(TypeId owner, const std::string& file, const AstFuncDecl& method, TypeId expected, TypeId actual) {
+    if (m_types.isValid(expected) && m_types.isValid(actual) && expected != actual)
+        interfaceContractError(owner, file, method.loc, "return type of overriding method '" + method.name + "' must match the interface exactly: expected '" + m_types.nameOf(expected) + "', got '" + m_types.nameOf(actual) + "'");
+}
+
+void TypeChecker::checkOverrideDefaults(TypeId owner, const std::string& file, const AstFuncDecl& method) {
+    for (const auto& param : method.params)
+        if (param.defaultValue)
+            interfaceContractError(owner, file, param.loc, "overriding method '" + method.name + "' cannot declare a default argument for '" + param.name + "'");
+}
+
+void TypeChecker::mergeInterfaceContract(TypeId owner, const std::string& file, SourceLoc loc, TypeId expected, ArgumentDefaults& defaults, const InterfaceSlotSpec& incoming) {
+    if (m_types.isValid(expected) && m_types.isValid(incoming.returnType) && expected != incoming.returnType)
+        interfaceContractError(owner, file, loc, "incompatible inherited return types for '" + incoming.name + "': '" + m_types.nameOf(expected) + "' and '" + m_types.nameOf(incoming.returnType) + "'");
+    if (defaults.empty()) {
+        defaults = incoming.argumentDefaults;
+        return;
+    }
+    for (size_t i = 0; i < incoming.argumentDefaults.size(); ++i) {
+        const auto source = incoming.argumentDefaults[i];
+        if (source.iface == INVALID_TYPE_ID || defaults[i] == source)
+            continue;
+        if (defaults[i].iface != INVALID_TYPE_ID)
+            interfaceContractError(owner, file, loc, "multiple inherited default arguments for parameter " + std::to_string(i + 1) + " of '" + incoming.name + "'");
+        else
+            defaults[i] = source;
+    }
+}
+
 // 默认实现和委托桥都只是执行入口，调用点嵌入的默认实参仍归接口声明所有
 const TypeChecker::InterfaceMethodSig* TypeChecker::interfaceDefaultMethod(const FuncSig& sig) const {
     if (!sig.isClassMethod)
@@ -839,7 +884,7 @@ const TypeChecker::PropMeta* TypeChecker::interfaceProperty(TypeId type, const s
     return nullptr;
 }
 
-void TypeChecker::collectInterfaceMethods(TypeId type, const std::string& name, std::vector<const InterfaceMethodSig*>& candidates) const {
+void TypeChecker::collectInterfaceMethods(TypeId type, const std::string& name, std::vector<const InterfaceSlotSpec*>& candidates) const {
     const auto& iface = m_interfaces.at(type);
     if (m_types.get(type).isIntersectionBound) {
         for (auto bound : iface.directSupers)
@@ -850,8 +895,8 @@ void TypeChecker::collectInterfaceMethods(TypeId type, const std::string& name, 
     for (const auto& slot : iface.slots) {
         if (slot.kind != InterfaceSlotSpec::Kind::Method || slot.name != name)
             continue;
-        if (const auto* method = slotMethod(slot); method && std::ranges::find(candidates, method) == candidates.end())
-            candidates.push_back(method);
+        if (const auto* method = slotMethod(slot); method && std::ranges::none_of(candidates, [&](const auto* other) { return slotMethod(*other) == method; }))
+            candidates.push_back(&slot);
     }
 }
 
@@ -4944,6 +4989,7 @@ void TypeChecker::resolveSupertypesAndCheckInterfaces(HirModule& mod) {
                     if (dstSlot.isSuspend != s.isSuspend)
                         diagError(im.sourceFile, ast.loc, "incompatible inherited suspend contracts for '" + s.name + "'");
                     if (s.kind == InterfaceSlotSpec::Kind::Method) {
+                        mergeInterfaceContract(iid, im.sourceFile, ast.loc, dstSlot.returnType, dstSlot.argumentDefaults, s);
                         const auto* prior = slotMethod(dstSlot);
                         const auto* incoming = slotMethod(s);
                         if (prior && incoming && !prior->matchesVararg(*incoming))
@@ -5140,8 +5186,22 @@ void TypeChecker::resolveSupertypesAndCheckInterfaces(HirModule& mod) {
             ms.returnType = m.hasReturnType ? resolveTypeName(m.returnType, im.sourceFile) : (!m.strippedInferredReturnSig.empty() ? resolveLogicalTypeSignature(m.strippedInferredReturnSig, im.sourceFile) : m_types.unitType());
             SymTypeId msRetSym = (m.hasReturnType && m_symTypeActive) ? resolveSymTypeName(m.returnType, im.sourceFile) : independentConcreteSym(ms.returnType);
             int32_t mIdx = findSlotIn(im.slots, InterfaceSlotSpec::Kind::Method, m.name, ms.paramTypes);
+            const bool inferOverride = mIdx >= 0 && m.isExprBody && !m.hasReturnType && m.strippedInferredReturnSig.empty();
             if (mIdx >= 0) {
-                const auto* inherited = slotMethod(im.slots[static_cast<size_t>(mIdx)]);
+                const auto& slot = im.slots[static_cast<size_t>(mIdx)];
+                const auto* inherited = slotMethod(slot);
+                if (slot.declaringInterface == iid) {
+                    interfaceContractError(iid, im.sourceFile, m.loc, "conflicting overloads for interface method '" + m.name + "'");
+                    continue;
+                }
+                if (inferOverride) {
+                    // 先沿用父槽供后续声明解析，默认体推断完成后再按同一判据核对
+                    ms.returnType = slot.returnType;
+                    msRetSym = im.slotRetSymTypes[mIdx];
+                } else {
+                    checkOverrideReturn(iid, im.sourceFile, m, slot.returnType, ms.returnType);
+                }
+                checkOverrideDefaults(iid, im.sourceFile, m);
                 if (inherited && !inherited->matchesVararg(ms))
                     diagError(im.sourceFile, m.loc, "method '" + m.name + "' must preserve the vararg position and element type of the interface method");
             } else if (m.isOverride && (ms.varargParamIndex >= 0 || std::ranges::any_of(im.slots, [&](const auto& slot) {
@@ -5151,6 +5211,8 @@ void TypeChecker::resolveSupertypesAndCheckInterfaces(HirModule& mod) {
                                             return inherited && inherited->varargParamIndex >= 0;
                                         }))) {
                 diagError(im.sourceFile, m.loc, "method '" + m.name + "' overrides nothing; check the vararg position and element type");
+            } else if (m.isOverride) {
+                interfaceContractError(iid, im.sourceFile, m.loc, "method '" + m.name + "' overrides nothing");
             }
             if (mIdx >= 0 && im.slots[static_cast<size_t>(mIdx)].isSuspend != m.isSuspend) {
                 diagError(im.sourceFile, m.loc,
@@ -5166,6 +5228,12 @@ void TypeChecker::resolveSupertypesAndCheckInterfaces(HirModule& mod) {
                 spec.returnType = ms.returnType;
                 spec.slotIdx = static_cast<uint32_t>(mIdx);
                 spec.isSuspend = m.isSuspend;
+                if (hasDefault(m)) {
+                    spec.argumentDefaults.resize(m.params.size());
+                    for (size_t pi = 0; pi < m.params.size(); ++pi)
+                        if (m.params[pi].defaultValue)
+                            spec.argumentDefaults[pi] = {iid, spec.slotIdx};
+                }
                 im.slots.push_back(std::move(spec));
                 im.slotParamSymTypes.push_back(msParamSyms);
                 im.slotRetSymTypes.push_back(msRetSym);
@@ -5210,6 +5278,8 @@ void TypeChecker::resolveSupertypesAndCheckInterfaces(HirModule& mod) {
                     dhf.params.push_back(HirParam{static_cast<uint32_t>(pi + 1u), m.params[pi].loc, m.params[pi].name, ms.paramTypes[pi]});
                 }
                 dsig.returnType = ms.returnType;
+                if (inferOverride)
+                    dsig.pendingOverrideReturn = ms.returnType;
                 dsig.returnTypeKnown = m.hasReturnType || !m.strippedInferredReturnSig.empty() || !m.isExprBody;
                 declareDefaultSyms(dsig, msParamSyms, msRetSym);
                 dhf.returnType = ms.returnType;
@@ -7802,8 +7872,12 @@ void TypeChecker::checkInterfaceDefaults(HirModule& mod) {
             }
 
             if (m.isExprBody && m.body != nullptr) {
-                auto bodyHir = checkExpr(*m.body, m_state.currentReturnType, false, m_state.currentReturnSym);
-                if (m_types.isValid(m_state.currentReturnType) && m_types.isValid(bodyHir->type) && !m_types.isSubtype(bodyHir->type, m_state.currentReturnType) && bodyHir->type != m_types.nothingType()) {
+                const bool inferOverride = m_funcSigs[funcId].pendingOverrideReturn != INVALID_TYPE_ID;
+                auto bodyHir = inferOverride ? checkExpr(*m.body, INVALID_TYPE_ID, false) : checkExpr(*m.body, m_state.currentReturnType, false, m_state.currentReturnSym);
+                if (inferOverride) {
+                    checkOverrideReturn(iid, file, m, m_state.currentReturnType, bodyHir->type);
+                    m_funcSigs[funcId].returnTypeKnown = true;
+                } else if (m_types.isValid(m_state.currentReturnType) && m_types.isValid(bodyHir->type) && !m_types.isSubtype(bodyHir->type, m_state.currentReturnType) && bodyHir->type != m_types.nothingType()) {
                     diagError(file, m.body->loc, "return type mismatch in interface default method '" + m.name + "'");
                 } else if (m_types.isValid(m_state.currentReturnType) && m_state.currentReturnType != m_types.unitType()) {
                     checkExprSymRelation(*bodyHir, m_state.currentReturnSym, m_state.currentReturnType);
@@ -8387,6 +8461,7 @@ void TypeChecker::validateTypeInterfaceOverrides(StructMeta& meta, HirModule& mo
         TypeId firstIface = INVALID_TYPE_ID;
         bool isSuspend = false;
         std::vector<uint32_t> defaultFuncIds;
+        ArgumentDefaults argumentDefaults;
         StructMeta::MemberOrigin origin{};
         const InterfaceMethodSig* method = nullptr;
         std::vector<size_t> delegateIndices;
@@ -8439,9 +8514,7 @@ void TypeChecker::validateTypeInterfaceOverrides(StructMeta& meta, HirModule& mo
                 diagError(file, stAst.loc, "incompatible inherited suspend contracts for '" + sl.name + "'");
             if (target.method && method && !target.method->matchesVararg(*method))
                 diagError(file, stAst.loc, "incompatible inherited vararg contracts for '" + sl.name + "'");
-            if (target.returnType != sl.returnType) {
-                diagError(file, stAst.loc, "incompatible inherited return types for '" + sl.name + "'");
-            }
+            mergeInterfaceContract(tid, file, stAst.loc, target.returnType, target.argumentDefaults, sl);
             for (uint32_t dfid : sl.inheritedDefaults) {
                 addUniqueU32(target.defaultFuncIds, dfid);
             }
@@ -8478,8 +8551,12 @@ void TypeChecker::validateTypeInterfaceOverrides(StructMeta& meta, HirModule& mo
                               std::string(as.isSuspend ? "non-suspend method '" : "suspend method '") + as.name + "' cannot override " + (as.isSuspend ? "suspend" : "non-suspend") + " method from interface '" +
                                   m_types.nameOf(as.firstIface) + "'");
                 }
-                if (msig.returnType != as.returnType && m_types.isValid(msig.returnType) && m_types.isValid(as.returnType)) {
-                    diagError(file, msig.loc, "return type of overriding method '" + as.name + "' does not match interface '" + m_types.nameOf(as.firstIface) + "'");
+                if (msig.astDecl) {
+                    checkOverrideDefaults(tid, file, *msig.astDecl);
+                    if (msig.returnTypeKnown)
+                        checkOverrideReturn(tid, file, *msig.astDecl, as.returnType, msig.returnType);
+                    else
+                        msig.pendingOverrideReturn = as.returnType;
                 }
                 methodIsOverriding[foundMid] = true;
                 as.resolvedFuncId = foundMid;
@@ -8554,8 +8631,6 @@ void TypeChecker::validateTypeInterfaceOverrides(StructMeta& meta, HirModule& mo
                 mod.functions[fwdId].isSuspend = method->isSuspend;
                 if (m_logical)
                     m_dispatchBridges.emplace(fwdId, method->astDecl);
-                for (size_t pi = 0; pi < method->paramDefaults.size(); ++pi)
-                    m_funcSigs[fwdId].paramDefaults[pi + 1u] = method->paramDefaults[pi];
                 as.resolvedFuncId = fwdId;
                 meta.inheritedMembers.emplace(fwdId, as.origin);
                 inheritedMethodsToRegister.push_back({as.name, fwdId});
@@ -8570,6 +8645,8 @@ void TypeChecker::validateTypeInterfaceOverrides(StructMeta& meta, HirModule& mo
             } else {
                 diagError(file, stAst.loc, "type '" + tInfo.name + "' does not implement interface method '" + as.name + "' from '" + m_types.nameOf(as.firstIface) + "'");
             }
+            if (as.resolvedFuncId != INVALID_LIR_ID && !as.argumentDefaults.empty())
+                meta.methodDefaults.emplace(as.resolvedFuncId, std::move(as.argumentDefaults));
         }
     }
 
@@ -10248,22 +10325,20 @@ void TypeChecker::checkTypePrimaryCtor(StructMeta& meta, HirModule& mod) {
     m_state.inStructCtorOrInit = true;
     m_state.inStructMutating = !isClass;
 
-    for (size_t pi = 0; pi < st.primaryParams.size(); ++pi) {
-        uint32_t pid = m_state.nextLocalId++;
-        if (!st.primaryParams[pi].hasValVar) {
-            LocalBinding lb;
-            lb.id = pid;
-            lb.isParam = true;
-            lb.isVal = true;
-            lb.type = m_funcSigs[funcId].paramTypes[pi];
-            if (pi < m_funcSigs[funcId].paramSymTypes.size()) {
-                lb.symType = m_funcSigs[funcId].paramSymTypes[pi];
-            } else {
-                lb.symType = independentConcreteSym(lb.type);
-            }
-            declareLocal(st.primaryParams[pi].name, lb, st.primaryParams[pi].loc);
-        }
-    }
+    auto bindConstructorParam = [&](size_t pi) {
+        const auto& sig = m_funcSigs[funcId];
+        LocalBinding lb;
+        lb.id = static_cast<uint32_t>(pi);
+        lb.isParam = true;
+        lb.isVal = true;
+        lb.type = sig.paramTypes[pi];
+        lb.symType = pi < sig.paramSymTypes.size() ? sig.paramSymTypes[pi] : independentConcreteSym(lb.type);
+        declareLocal(st.primaryParams[pi].name, lb, st.primaryParams[pi].loc);
+    };
+    m_state.nextLocalId = static_cast<uint32_t>(st.primaryParams.size());
+    for (size_t pi = 0; pi < st.primaryParams.size(); ++pi)
+        if (!st.primaryParams[pi].hasValVar)
+            bindConstructorParam(pi);
 
     uint32_t selfLocalId = m_state.nextLocalId++;
     m_state.ctorSelfLocalId = selfLocalId;
@@ -10329,6 +10404,11 @@ void TypeChecker::checkTypePrimaryCtor(StructMeta& meta, HirModule& mod) {
         auto savedThisStack = m_state.enclosingThisStack;
         m_state.currentStructType = INVALID_TYPE_ID;
         m_state.enclosingThisStack.clear();
+        // by 表达式可读全部构造参数，离开这里后 val / var 名字仍按属性解析
+        pushScope();
+        for (size_t pi = 0; pi < st.primaryParams.size(); ++pi)
+            if (st.primaryParams[pi].hasValVar)
+                bindConstructorParam(pi);
         for (const auto& cdi : meta.classDelegates) {
             assignState.def.insert(cdi.fieldIndex);
             assignState.maybe.insert(cdi.fieldIndex);
@@ -10354,6 +10434,7 @@ void TypeChecker::checkTypePrimaryCtor(StructMeta& meta, HirModule& mod) {
             assign->value = std::move(delVal);
             bodyBlk->stmts.push_back(std::move(assign));
         }
+        popScope();
         m_state.currentStructType = savedStructType;
         m_state.enclosingThisStack = std::move(savedThisStack);
     }
@@ -11338,6 +11419,8 @@ void TypeChecker::checkFunction(uint32_t funcId, HirModule& mod) {
             }
             isTypeVisibleAndDegradeAnon(m_funcSigs[funcId].returnType, astFunc.visibility, astFunc.loc, file);
             TypeId finalRet = m_funcSigs[funcId].returnType;
+            if (m_funcSigs[funcId].pendingOverrideReturn != INVALID_TYPE_ID)
+                checkOverrideReturn(m_funcSigs[funcId].ownerStructType, file, astFunc, m_funcSigs[funcId].pendingOverrideReturn, finalRet);
             if (!astFunc.isPrelude && astFunc.visibility == AstVisibility::Public && !astFunc.hasReturnType && m_types.isValid(finalRet) && finalRet != m_types.unitType()) {
                 diagError(file, astFunc.loc, "'public' expression-body function must declare explicit return type (unless 'Unit')");
             }
