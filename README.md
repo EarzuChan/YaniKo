@@ -30,7 +30,7 @@ fun main() {
 
 [M6 宿主嵌入与兼容热替换](docs/proj/m6.md)、[M7.0-B 无栈协程原型](docs/proj/m7.md)和 [M6ex2 运行期具体类型与泛型共享重构](docs/proj/m6ex2.md)均已签收。
 
-[M7.1](docs/proj/m7.md#正式接入计划) 开放 [`suspend` 声明与函数类型](docs/LANG.md#74-协程与挂起)。宿主可用 [C11](tests/coroutine/workflow.c) 或 [C++20](tests/coroutine/workflow.cpp) 启动任务、接收异步结果，在原线程恢复或取消。结构化并发与协程标准库留给 M7.2。正式无源码分发由 [M6ex](docs/proj/m6ex.md) 单独验收。
+[M7.1 协程语言能力与宿主运行时](docs/proj/m7/integration.md)已签收。[`suspend` 声明与函数类型](docs/LANG.md#74-协程与挂起)已开放。宿主可用 [C11](tests/coroutine/workflow.c) 或 [C++20](tests/coroutine/workflow.cpp) 启动任务、接收异步结果，在原线程恢复或取消。升级到运行时 ABI 31 和字节码 14.0 需[重建旧产物](docs/proj/m7/integration.md#产物和迁移)。结构化并发与协程标准库留给 M7.2。正式无源码分发由 [M6ex](docs/proj/m6ex.md) 单独验收。
 
 ## 构建与测试
 
