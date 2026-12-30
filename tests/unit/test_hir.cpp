@@ -165,7 +165,7 @@ YK_TEST(hir_template_rejects_mismatched_references) {
     using namespace yk;
     for (bool local : {false, true}) {
         DiagnosticEngine diag("score.yk");
-        Lexer lex("fun <T> score(x: T): Int { val temp = x; return 7 }\nfun main(): Int = score(1) + score(2L)", diag);
+        Lexer lex("internal fun <T> score(x: T): Int { val temp = x; return 7 }\ninternal fun main(): Int = score(1) + score(2L)", diag);
         Parser parser(lex.tokenize(), diag);
         auto ast = parser.parseModule();
         TypeChecker checker("probe", "score.yk", diag);
@@ -197,9 +197,9 @@ YK_TEST(hir_type_template_instances) {
     using namespace yk;
     DiagnosticEngine diag("box.yk");
     Lexer lex(R"(
-class Box<T>(val x: T) { fun read(): T = x }
-class Unused<T>(val x: T)
-fun main(): Int = Box(1).read() + Box(2L).read().toInt()
+internal class Box<T>(internal val x: T) { internal fun read(): T = x }
+internal class Unused<T>(internal val x: T)
+internal fun main(): Int = Box(1).read() + Box(2L).read().toInt()
 )",
               diag);
     Parser parser(lex.tokenize(), diag);
@@ -228,10 +228,10 @@ YK_TEST(hir_template_refresh) {
     using namespace yk;
     const std::string src = R"(
 public var state: Int = 0
-class Item
+internal class Item
 public fun <T> score(x: T): Int = 7
 public inline fun <T> wrapped(x: T): Int = score(x)
-fun main(): Int = wrapped(1) + score(1L) + score("abc") + score(Item())
+internal fun main(): Int = wrapped(1) + score(1L) + score("abc") + score(Item())
 )";
     DiagnosticEngine diag("Demo.yk");
     Lexer lex(src, diag);

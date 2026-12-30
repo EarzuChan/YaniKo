@@ -1,6 +1,6 @@
 namespace coro_io
 
-var checkSaved: () -> Int = { 0 }
+internal var checkSaved: () -> Int = { 0 }
 
 public fun <T : AnyRef> remember(x: AnyRef) {
     checkSaved = { if (x is T) 1 else 2 }
@@ -28,12 +28,12 @@ public suspend fun pastCheck(): Int {
     return n
 }
 
-struct CheckBox(val run: () -> Int)
-var savedBox = CheckBox({ 0 })
-var optionalBox: CheckBox? = null
+internal struct CheckBox(internal val run: () -> Int)
+internal var savedBox = CheckBox({ 0 })
+internal var optionalBox: CheckBox? = null
 
-object CheckObject {
-    var run: () -> Int = { 0 }
+internal object CheckObject {
+    internal var run: () -> Int = { 0 }
 }
 
 public fun copyCheck(): Int {
@@ -64,8 +64,8 @@ public suspend fun readObject(): Int {
     return CheckObject.run()
 }
 
-val indirect: () -> Int = { checkSaved() }
-val unrelated: () -> Int = { 37 }
+internal val indirect: () -> Int = { checkSaved() }
+internal val unrelated: () -> Int = { 37 }
 
 public suspend fun readIndirect(): Int {
     pauseNow()
@@ -77,23 +77,23 @@ public suspend fun readUnrelated(): Int {
     return unrelated()
 }
 
-interface CheckReader {
-    fun read(): Int
-    fun plain(): Int
+internal interface CheckReader {
+    internal fun read(): Int
+    internal fun plain(): Int
 }
 
-class SavedReader : CheckReader {
+internal class SavedReader : CheckReader {
     public override fun read(): Int = checkSaved()
     public override fun plain(): Int = 37
 }
 
-class PlainReader : CheckReader {
+internal class PlainReader : CheckReader {
     public override fun read(): Int = 37
     public override fun plain(): Int = 41
 }
 
-val savedReader: CheckReader = SavedReader()
-val plainReader: CheckReader = PlainReader()
+internal val savedReader: CheckReader = SavedReader()
+internal val plainReader: CheckReader = PlainReader()
 
 public suspend fun readVirtual(): Int {
     pauseNow()
@@ -110,7 +110,7 @@ public suspend fun readOtherSlot(): Int {
     return savedReader.plain()
 }
 
-fun readArgument(reader: CheckReader): Int = reader.read()
+internal fun readArgument(reader: CheckReader): Int = reader.read()
 
 public suspend fun readEscapedSlot(): Int {
     pauseNow()
@@ -118,13 +118,13 @@ public suspend fun readEscapedSlot(): Int {
     return receiver.plain() + readArgument(receiver)
 }
 
-fun initialCheck(): Int {
+internal fun initialCheck(): Int {
     record(7)
     return checkSaved()
 }
 
-object OnceReader {
-    val initial = initialCheck()
+internal object OnceReader {
+    internal val initial = initialCheck()
 }
 
 public suspend fun readOnce(): Int {

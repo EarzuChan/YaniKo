@@ -123,17 +123,17 @@ YkStatus hotReplace(YkSpace* sp, const std::string& mod, const std::string& src)
 // R04：存量对象接口分派、兼容闭包、基础方法在新增初始化器中即进入候选版本；初始化失败后仍是旧分派
 const char* const kDispBase = R"(namespace route_disp
 
-interface I {
-    fun x(): Int
+internal interface I {
+    internal fun x(): Int
 }
 
-class C : I {
-    override fun x(): Int = 1
-    fun toString(): String = "one"
+internal class C : I {
+    internal override fun x(): Int = 1
+    internal fun toString(): String = "one"
 }
 
-val holder: I = C()
-val cb: () -> Int = { holder.x() * 3 }
+internal val holder: I = C()
+internal val cb: () -> Int = { holder.x() * 3 }
 )";
 
 void runSingleModule() {
@@ -147,11 +147,12 @@ void runSingleModule() {
     std::string v2Base = kDispBase;
     v2Base.replace(v2Base.find("override fun x(): Int = 1"), std::strlen("override fun x(): Int = 1"), "override fun x(): Int = 2");
     v2Base.replace(v2Base.find("\"one\""), 5, "\"two\"");
-    std::string v2Fail = v2Base + "val added = holder.x()\nfun boom(): Int = panic(\"candidate init failed\")\nval extra = boom()\npublic fun read(): Int = 10 * added + holder.x()\n";
+    std::string v2Fail = v2Base + "internal val added = holder.x()\ninternal fun boom(): Int = panic(\"candidate init failed\")\ninternal val extra = boom()\npublic fun read(): Int = 10 * added + holder.x()\n";
     ROUTE_EXPECT(hotReplace(sp, "route_disp", v2Fail) == YK_ERR_PANIC, label + " failing candidate rejected");
     ROUTE_EXPECT(callInt(sp, "route_disp", "read") == 1, label + " old dispatch restored after failed init");
 
-    std::string v2 = v2Base + "val added = holder.x()\nval viaCb = cb()\nval str = holder.toString()\npublic fun read(): Int = 10 * added + holder.x()\npublic fun readCb(): Int = viaCb\npublic fun readStr(): String = str\n";
+    std::string v2 =
+        v2Base + "internal val added = holder.x()\ninternal val viaCb = cb()\ninternal val str = holder.toString()\npublic fun read(): Int = 10 * added + holder.x()\npublic fun readCb(): Int = viaCb\npublic fun readStr(): String = str\n";
     YkStatus st = hotReplace(sp, "route_disp", v2);
     if (st != YK_OK) {
         std::cerr << "[hotswap_routing]   " << yk_space_last_error(sp) << "\n";
@@ -177,7 +178,8 @@ void runCrossModule(const std::filesystem::path& tmp) {
     const std::string cSrc = "namespace route_c\n\nimport route_a.*\n\npublic fun viaC(): Int = ver()\n";
     const std::string eSrc = "namespace route_e\n\nimport route_a.*\n\npublic fun viaE(): Int = ver()\n";
     const std::string dV1 = "namespace route_d\n\nimport route_a.*\nimport route_c.*\nimport route_e.*\n\npublic fun readD(): Int = ver()\n";
-    const std::string dV2 = "namespace route_d\n\nimport route_a.*\nimport route_c.*\nimport route_e.*\n\nval seenC = viaC()\nval seenE = viaE()\nval seenA = ver()\npublic fun readD(): Int = seenA * 100 + seenC * 10 + seenE\n";
+    const std::string dV2 =
+        "namespace route_d\n\nimport route_a.*\nimport route_c.*\nimport route_e.*\n\ninternal val seenC = viaC()\ninternal val seenE = viaE()\ninternal val seenA = ver()\npublic fun readD(): Int = seenA * 100 + seenC * 10 + seenE\n";
     auto writeProj = [&](const std::filesystem::path& root, const std::string& a, const std::string& d) {
         writeLf(root / "route_a/yaniko.module.yaml", "name: route_a\n");
         writeLf(root / "route_a/src/A.yk", a);
@@ -231,22 +233,22 @@ void runCrossModule(const std::filesystem::path& tmp) {
 const char* const kRollBase = R"(namespace route_roll
 
 @Native("routing.tick")
-fun tick(): Int
+internal fun tick(): Int
 
-class Cell(var n: Int)
+internal class Cell(internal var n: Int)
 
-class Holder {
-    var cb: (() -> Int)? = null
+internal class Holder {
+    internal var cb: (() -> Int)? = null
 }
 
-object Lazy {
-    val v: Int = tick()
+internal object Lazy {
+    internal val v: Int = tick()
 }
 
-val box = Cell(1)
-var box2 = Cell(1)
-val arr = arrayOf(1, 2, 3)
-val hold = Holder()
+internal val box = Cell(1)
+internal var box2 = Cell(1)
+internal val arr = arrayOf(1, 2, 3)
+internal val hold = Holder()
 
 public fun boxRef(): AnyRef = box
 public fun box2Ref(): AnyRef = box2
@@ -277,9 +279,8 @@ void runRollback() {
     yk_root_add(sp, boxBefore);
     yk_root_add(sp, box2Before);
 
-    std::string v2 =
-        std::string(kRollBase) +
-        "var added = 0\nfun fail(): Int {\n    box.n = 7\n    box2 = Cell(9)\n    arr[0] = 50\n    added = Lazy.v\n    hold.cb = { added + 1000 }\n    panic(\"rollback\")\n}\nval extra = fail()\npublic fun read(): Int = 100 + box.n\n";
+    std::string v2 = std::string(kRollBase) + "internal var added = 0\ninternal fun fail(): Int {\n    box.n = 7\n    box2 = Cell(9)\n    arr[0] = 50\n    added = Lazy.v\n    hold.cb = { added + 1000 }\n    "
+                                              "panic(\"rollback\")\n}\ninternal val extra = fail()\npublic fun read(): Int = 100 + box.n\n";
     ROUTE_EXPECT(hotReplace(sp, "route_roll", v2) == YK_ERR_PANIC, label + " failing batch rejected");
     yk_gc_collect(sp);
     int32_t r = callInt(sp, "route_roll", "read");
@@ -296,7 +297,7 @@ void runRollback() {
     callInt(sp, "route_roll", "callHeld", &heldSt);
     ROUTE_EXPECT(heldSt == YK_ERR_PANIC, label + " closure escaped from failed candidate panics on module state");
 
-    std::string v3 = std::string(kRollBase) + "fun clearHeld(): Int {\n    hold.cb = null\n    return box.n\n}\nval added = clearHeld()\npublic fun read(): Int = 100 + added\n";
+    std::string v3 = std::string(kRollBase) + "internal fun clearHeld(): Int {\n    hold.cb = null\n    return box.n\n}\ninternal val added = clearHeld()\npublic fun read(): Int = 100 + added\n";
     YkStatus st3 = hotReplace(sp, "route_roll", v3);
     if (st3 != YK_OK) {
         std::cerr << "[hotswap_routing]   next replace: " << yk_space_last_error(sp) << "\n";
@@ -328,10 +329,10 @@ void runReentryAndBatch() {
     g_reentrySpace = sp;
     const YkHostFuncSig sig{0u, 0u, nullptr, "Int"};
     ROUTE_REQUIRE(yk_space_bind_native(sp, "routing.reenter", nativeReenter, &sig) == YK_OK);
-    std::string head = "namespace route_reent\n\n@Native(\"routing.reenter\")\nfun reenter(): Int\n\n";
+    std::string head = "namespace route_reent\n\n@Native(\"routing.reenter\")\ninternal fun reenter(): Int\n\n";
     auto bc1 = compileVm("route_reent", head + "public fun base(): Int = 1\n");
     ROUTE_REQUIRE(yk_space_load_module(sp, bc1.data(), bc1.size(), nullptr, 0u) == YK_OK);
-    YkStatus st = hotReplace(sp, "route_reent", head + "public fun base(): Int = 5\nval seen = reenter()\npublic fun read(): Int = seen\n");
+    YkStatus st = hotReplace(sp, "route_reent", head + "public fun base(): Int = 5\ninternal val seen = reenter()\npublic fun read(): Int = seen\n");
     ROUTE_EXPECT(st == YK_OK && callInt(sp, "route_reent", "read") == 5 && g_reentryValue == 5, label + " host reentry during init uses candidate");
     yk_space_destroy(sp);
     g_reentrySpace = nullptr;
@@ -346,11 +347,13 @@ struct Case {
 
 void runSharedJudge() {
     const Case cases[] = {
-        {"class field layout", "class P(val a: Int)\nval p = P(1)\npublic fun read(): Int = p.a\n", "class P(val a: Int, val b: Int)\nval p = P(1, 2)\npublic fun read(): Int = p.a\n"},
-        {"interface slot signature", "interface I {\n    fun f(x: Int): Int\n}\nclass Q : I {\n    override fun f(x: Int): Int = x\n}\nval q: I = Q()\npublic fun read(): Int = q.f(1)\n",
-         "interface I {\n    fun f(x: Long): Int\n}\nclass Q : I {\n    override fun f(x: Long): Int = 1\n}\nval q: I = Q()\npublic fun read(): Int = q.f(1L)\n"},
-        {"top-level variable type", "var g: Int = 1\npublic fun read(): Int = g\n", "var g: Long = 1L\npublic fun read(): Int = 1\n"},
-        {"implemented interface set", "interface I\ninterface J\nclass R : I\nval r = R()\npublic fun read(): Int = 1\n", "interface I\ninterface J\nclass R : I, J\nval r = R()\npublic fun read(): Int = 1\n"},
+        {"class field layout", "internal class P(internal val a: Int)\ninternal val p = P(1)\npublic fun read(): Int = p.a\n",
+         "internal class P(internal val a: Int, internal val b: Int)\ninternal val p = P(1, 2)\npublic fun read(): Int = p.a\n"},
+        {"interface slot signature", "internal interface I {\n    internal fun f(x: Int): Int\n}\ninternal class Q : I {\n    internal override fun f(x: Int): Int = x\n}\ninternal val q: I = Q()\npublic fun read(): Int = q.f(1)\n",
+         "internal interface I {\n    internal fun f(x: Long): Int\n}\ninternal class Q : I {\n    internal override fun f(x: Long): Int = 1\n}\ninternal val q: I = Q()\npublic fun read(): Int = q.f(1L)\n"},
+        {"top-level variable type", "internal var g: Int = 1\npublic fun read(): Int = g\n", "internal var g: Long = 1L\npublic fun read(): Int = 1\n"},
+        {"implemented interface set", "internal interface I\ninternal interface J\ninternal class R : I\ninternal val r = R()\npublic fun read(): Int = 1\n",
+         "internal interface I\ninternal interface J\ninternal class R : I, J\ninternal val r = R()\npublic fun read(): Int = 1\n"},
     };
     for (const Case& c : cases) {
         std::string label = std::string("R11 ") + c.name;

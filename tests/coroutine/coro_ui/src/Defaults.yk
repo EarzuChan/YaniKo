@@ -54,21 +54,21 @@ public suspend fun nestedDefaultCleanup(): Int {
 }
 
 private interface DeclaredCall {
-    fun bonus(): Int
-    suspend operator fun invoke(n: Int = stage(1) + bonus()): Int = n
+    internal fun bonus(): Int
+    internal suspend operator fun invoke(n: Int = stage(1) + bonus()): Int = n
 }
 
 private interface RenamedCall : DeclaredCall {
-    override suspend fun invoke(value: Int): Int = value
+    internal override suspend fun invoke(value: Int): Int = value
 }
 
 private class InheritedCall : RenamedCall {
     public override fun bonus(): Int = 20
-    fun stage(n: Int): Int = n + 10
+    internal fun stage(n: Int): Int = n + 10
 }
 
 private class DelegatedCall(call: RenamedCall) : RenamedCall by call {
-    fun stage(n: Int): Int = n + 30
+    internal fun stage(n: Int): Int = n + 30
 }
 
 public suspend fun inheritedDefaultScope(): Int {
@@ -79,13 +79,13 @@ public suspend fun inheritedDefaultScope(): Int {
     return first() + second()
 }
 
-private class Catalogue(var entry: Exchange<String>) {
-    operator fun get(index: Int): Exchange<String> {
+private class Catalogue(internal var entry: Exchange<String>) {
+    internal operator fun get(index: Int): Exchange<String> {
         log(2 + index)
         return entry
     }
 
-    operator fun set(index: Int, value: Exchange<String>) {
+    internal operator fun set(index: Int, value: Exchange<String>) {
         log(6 + index)
         entry = value
     }

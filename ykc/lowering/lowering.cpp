@@ -4371,9 +4371,6 @@ uint32_t Lowering::lowerVirtualCallExpr(const HirExpr& expr) {
     vc.targetId = expr.vcallSlotIdx;
     vc.args = std::move(argLocals);
     emitCall(std::move(vc), expr);
-    if (expr.type == m_hir->types.nothingType()) {
-        terminateUnreachable(expr.loc);
-    }
     return dst;
 }
 
@@ -4554,9 +4551,6 @@ uint32_t Lowering::lowerLocalFuncCallExpr(const HirExpr& expr) {
     call.targetId = liftedId;
     call.args = std::move(argLocals);
     emitCall(std::move(call), expr);
-    if (expr.type == m_hir->types.nothingType()) {
-        terminateUnreachable(expr.loc);
-    }
     return dst;
 }
 
@@ -4612,9 +4606,6 @@ uint32_t Lowering::lowerClosureCallExpr(const HirExpr& expr) {
     LirInst call{LirOp::CallClosure, expr.loc, expr.type, INVALID_TYPE_ID, dst, fnLocal};
     call.args = std::move(argLocals);
     emitCall(std::move(call), expr);
-    if (expr.type == m_hir->types.nothingType()) {
-        terminateUnreachable(expr.loc);
-    }
     return dst;
 }
 
@@ -4838,6 +4829,17 @@ uint32_t Lowering::lowerBreakOrContinueExpr(const HirExpr& expr) {
 }
 
 uint32_t Lowering::lowerExpr(const HirExpr& expr) {
+    const uint32_t value = lowerExprImpl(expr);
+    // 先保留求值和挂起效果。参数、字段和调用结果同样不能把底类型占位交给下游
+    if (expr.type == m_hir->types.nothingType()) {
+        if (isCurrentOpen())
+            terminateUnreachable(expr.loc);
+        return INVALID_LIR_ID;
+    }
+    return value;
+}
+
+uint32_t Lowering::lowerExprImpl(const HirExpr& expr) {
     if (!isCurrentOpen()) {
         return INVALID_LIR_ID;
     }

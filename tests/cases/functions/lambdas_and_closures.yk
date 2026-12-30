@@ -1,25 +1,25 @@
-data class BoxedPair(val first: Int, val second: Int)
+internal data class BoxedPair(internal val first: Int, internal val second: Int)
 
-struct ValueCounter(val seed: Int) {
-    fun makeReader(): () -> Int = { seed * 10 + 1 }
+internal struct ValueCounter(internal val seed: Int) {
+    internal fun makeReader(): () -> Int = { seed * 10 + 1 }
 }
 
-class HeapCounter(var n: Int) {
-    fun makeStep(): (Int) -> Int = { delta ->
+internal class HeapCounter(internal var n: Int) {
+    internal fun makeStep(): (Int) -> Int = { delta ->
         n += delta
         n
     }
 }
 
-interface CounterView {
-    fun tick(): Int
+internal interface CounterView {
+    internal fun tick(): Int
 }
 
-val globalMul: (x: Int, y: Int) -> Int = { a, b -> a * b }
+internal val globalMul: (x: Int, y: Int) -> Int = { a, b -> a * b }
 
-fun applyInt(v: Int, fn: (x: Int) -> Int): Int = fn(v)
+internal fun applyInt(v: Int, fn: (x: Int) -> Int): Int = fn(v)
 
-fun makeSharedCounter(start: Int): InlineArray<() -> Int, 2> {
+internal fun makeSharedCounter(start: Int): InlineArray<() -> Int, 2> {
     var cur = start
     val inc = {
         cur += 1
@@ -29,7 +29,7 @@ fun makeSharedCounter(start: Int): InlineArray<() -> Int, 2> {
     return inlineArrayOf(inc, read)
 }
 
-fun hasLambdaPrefix(s: String): Boolean {
+internal fun hasLambdaPrefix(s: String): Boolean {
     var pref = ""
     var i = 0
     for (ch in s) {
@@ -41,7 +41,7 @@ fun hasLambdaPrefix(s: String): Boolean {
     return pref == "<lambda>@" && s.length > 9
 }
 
-fun main() {
+internal fun main() {
     val f0: () -> Int = { -> 7 }
     val fDoc: (lhs: Int, rhs: Int) -> Int = { a, b -> a - b }
     val fIt = applyInt(10) { it * 2 + 1 }
@@ -87,7 +87,7 @@ fun main() {
         return outerVar
     }
     val anonMut = object : CounterView {
-        override fun tick(): Int {
+        internal override fun tick(): Int {
             outerVar += 7
             return outerVar
         }

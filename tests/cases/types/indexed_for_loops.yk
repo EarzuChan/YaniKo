@@ -1,8 +1,8 @@
 // indexed for loop lowering on Array<T> and ArrayList<T>
 
-data struct Pair2(val a: Int, val b: String)
+internal data struct Pair2(internal val a: Int, internal val b: String)
 
-fun main() {
+internal fun main() {
     // 1. Array<Int> and Array<String> with break / continue / defer / closure capture
     val arr = arrayOf(1, 2, 3, 4, 5)
     var sum = 0

@@ -1,4 +1,4 @@
-fun main() {
+internal fun main() {
     val c = Char(0xD7FF)
     println(c + 1)
 }

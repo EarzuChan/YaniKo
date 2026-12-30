@@ -1,50 +1,50 @@
-interface Greeter {
-    fun greet(): String
+internal interface Greeter {
+    internal fun greet(): String
 }
 
-class Person(val name: String) : Greeter {
-    override fun greet(): String = name
+internal class Person(internal val name: String) : Greeter {
+    internal override fun greet(): String = name
 }
 
-class Other
+internal class Other
 
-class Holder {
-    fun <U> check(x: AnyRef?): Boolean = x is U
-    fun <U> cast(x: AnyRef?): U = x as U
-    fun <U> checkSample(x: AnyRef?, sample: U?): Boolean = x is U
+internal class Holder {
+    internal fun <U> check(x: AnyRef?): Boolean = x is U
+    internal fun <U> cast(x: AnyRef?): U = x as U
+    internal fun <U> checkSample(x: AnyRef?, sample: U?): Boolean = x is U
 }
 
-fun <T> matches(x: AnyRef?): Boolean = x is T
-fun <T> notMatches(x: AnyRef?): Boolean = x !is T
-fun <T> castAs(x: AnyRef?): T = x as T
-fun <T> tryCastAs(x: AnyRef?): T? = x as? T
+internal fun <T> matches(x: AnyRef?): Boolean = x is T
+internal fun <T> notMatches(x: AnyRef?): Boolean = x !is T
+internal fun <T> castAs(x: AnyRef?): T = x as T
+internal fun <T> tryCastAs(x: AnyRef?): T? = x as? T
 
-fun <T> forwardNullable(x: AnyRef?): Boolean = matches<T?>(x)
-fun <T> forwardCastNullable(x: AnyRef?): T? = castAs<T?>(x)
+internal fun <T> forwardNullable(x: AnyRef?): Boolean = matches<T?>(x)
+internal fun <T> forwardCastNullable(x: AnyRef?): T? = castAs<T?>(x)
 
-fun <T> whenKind(x: AnyRef?): Int = when (x) {
+internal fun <T> whenKind(x: AnyRef?): Int = when (x) {
     is T -> 1
     else -> 0
 }
 
-fun <T> checkFinal(p: Person): Boolean = p is T
-fun <T> castList(xs: List<String>): T = xs as T
+internal fun <T> checkFinal(p: Person): Boolean = p is T
+internal fun <T> castList(xs: List<String>): T = xs as T
 
-fun <A, B> ping(x: AnyRef?, depth: Int): Int {
+internal fun <A, B> ping(x: AnyRef?, depth: Int): Int {
     if (depth == 0) {
         return if (x is A) 10 else 0
     }
     return (if (x is A) 100 else 0) + pong<B, A>(x, depth - 1)
 }
 
-fun <A, B> pong(x: AnyRef?, depth: Int): Int {
+internal fun <A, B> pong(x: AnyRef?, depth: Int): Int {
     if (depth == 0) {
         return if (x is A) 1 else 0
     }
     return (if (x is A) 20 else 0) + ping<B, A>(x, depth - 1)
 }
 
-fun <A, B> makeNestedTester(): (AnyRef?, AnyRef?) -> Boolean {
+internal fun <A, B> makeNestedTester(): (AnyRef?, AnyRef?) -> Boolean {
     fun localCheckFirst(v: AnyRef?): Boolean = v is A
     return { first: AnyRef?, second: AnyRef? ->
         fun innerCheckSecond(w: AnyRef?): Boolean = w is B
@@ -53,7 +53,7 @@ fun <A, B> makeNestedTester(): (AnyRef?, AnyRef?) -> Boolean {
     }
 }
 
-fun main() {
+internal fun main() {
     println(matches<String>("hello"))
     println(matches<String>(null))
     println(matches<String?>(null))

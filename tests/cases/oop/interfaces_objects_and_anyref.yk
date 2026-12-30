@@ -1,62 +1,62 @@
-interface Printable {
-    fun render(): String
+internal interface Printable {
+    internal fun render(): String
 }
 
-interface Identifiable : Printable {
-    val id: Int
+internal interface Identifiable : Printable {
+    internal val id: Int
 }
 
-sealed interface Event {
-    fun code(): Int
+internal sealed interface Event {
+    internal fun code(): Int
 }
 
-object Open : Event {
-    override fun code(): Int = 100
+internal object Open : Event {
+    internal override fun code(): Int = 100
 }
 
-object Close : Event {
-    override fun code(): Int = 200
+internal object Close : Event {
+    internal override fun code(): Int = 200
 }
 
-fun interface Greeter {
-    fun greet(who: String): String
+internal fun interface Greeter {
+    internal fun greet(who: String): String
 }
 
-class Widget(override val id: Int, var title: String) : Identifiable {
-    companion : Greeter {
-        val defaultTitle: String = "Widget"
-        override fun greet(who: String): String = "Hello from Companion, $who"
+internal class Widget(internal override val id: Int, internal var title: String) : Identifiable {
+    internal companion : Greeter {
+        internal val defaultTitle: String = "Widget"
+        internal override fun greet(who: String): String = "Hello from Companion, $who"
     }
 
-    class Tag(val name: String) {
-        fun describe(): String = "Tag($name)"
+    internal class Tag(internal val name: String) {
+        internal fun describe(): String = "Tag($name)"
     }
 
-    override fun render(): String = "$title#$id"
+    internal override fun render(): String = "$title#$id"
 }
 
-class OtherEntity(val id: Int) {
-    fun equals(other: OtherEntity): Boolean = id == other.id
-    fun hashCode(): Int = id
-    fun toString(): String = "OtherEntity($id)"
+internal class OtherEntity(internal val id: Int) {
+    internal fun equals(other: OtherEntity): Boolean = id == other.id
+    internal fun hashCode(): Int = id
+    internal fun toString(): String = "OtherEntity($id)"
 }
 
 private fun makePrivateAnon(v: Int) = object {
-    val doubled: Int = v * 2
+    internal val doubled: Int = v * 2
 }
 
-fun makeDegradedAnon(v: Int) = object {
-    val hidden: Int = v
+internal fun makeDegradedAnon(v: Int) = object {
+    internal val hidden: Int = v
 }
 
-fun evalEvent(e: Event): Int = when (e) {
+internal fun evalEvent(e: Event): Int = when (e) {
     Open -> e.code() + 1
     Close -> e.code() + 2
 }
 
-fun callGreeter(g: Greeter, name: String): String = g.greet(name)
+internal fun callGreeter(g: Greeter, name: String): String = g.greet(name)
 
-fun main() {
+internal fun main() {
     val w = Widget(42, Widget.defaultTitle)
     val idRef: Identifiable = w
     val prRef: Printable = w
@@ -72,8 +72,8 @@ fun main() {
 
     // 匿名对象（带接口 & 无父类型私有保留 & 公开退化 AnyRef）
     val anonG = object : Greeter {
-        val prefix = "Anon"
-        override fun greet(who: String): String = "$prefix:$who"
+        internal val prefix = "Anon"
+        internal override fun greet(who: String): String = "$prefix:$who"
     }
     val privAnon = makePrivateAnon(21)
     val degAnon: AnyRef = makeDegradedAnon(99)
@@ -84,12 +84,12 @@ fun main() {
     val prefix = "L"
     if (true) {
         interface Scaled {
-            fun value(): Int
+            internal fun value(): Int
         }
-        class LocalNum(val base: Int) : Scaled {
-            override fun value(): Int = base * factor
-            fun next(): LocalNum = LocalNum(base + 1)
-            fun label(): String = "$prefix:${value()}"
+        class LocalNum(internal val base: Int) : Scaled {
+            internal override fun value(): Int = base * factor
+            internal fun next(): LocalNum = LocalNum(base + 1)
+            internal fun label(): String = "$prefix:${value()}"
         }
         val ln = LocalNum(4)
         val sc: Scaled = ln

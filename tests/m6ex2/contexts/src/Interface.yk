@@ -1,23 +1,23 @@
 namespace contexts
 
-interface Probe<T : AnyRef> {
-    fun accepts(value: AnyRef): Boolean = value is T
+internal interface Probe<T : AnyRef> {
+    internal fun accepts(value: AnyRef): Boolean = value is T
 
-    fun freshTag(): AnyRef = Tag<T>()
+    internal fun freshTag(): AnyRef = Tag<T>()
 
-    val nullableTag: AnyRef
+    internal val nullableTag: AnyRef
         get() = Tag<T?>()
 
-    fun later(): () -> AnyRef = { Tag<T>() }
+    internal fun later(): () -> AnyRef = { Tag<T>() }
 }
 
-class ProbeSecond<A : AnyRef, B : AnyRef> : Probe<B>
+internal class ProbeSecond<A : AnyRef, B : AnyRef> : Probe<B>
 
-class ProbeText : Probe<String>
+internal class ProbeText : Probe<String>
 
-fun <T : AnyRef> probe(): AnyRef = ProbeSecond<Item, T>()
+internal fun <T : AnyRef> probe(): AnyRef = ProbeSecond<Item, T>()
 
-fun verifyInterfaceDefaults(): Int {
+internal fun verifyInterfaceDefaults(): Int {
     val a = probe<String>()
     val b = probe<Item>()
     if (a !is Probe<String> || b !is Probe<Item>) return 1

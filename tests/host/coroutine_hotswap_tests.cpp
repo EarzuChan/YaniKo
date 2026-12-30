@@ -12,7 +12,7 @@ using namespace hosttest::coroutine;
 using Bytes = std::vector<uint8_t>;
 
 const std::string provider = R"(namespace effects
-var count = 0
+internal var count = 0
 public fun mark() { count += 1 }
 public fun read(): Int = count
 public fun value(): Int = 5
@@ -32,8 +32,8 @@ import effects.*
 @Native("steps.wait") internal suspend fun waitValue(ticket: ULong): Long
 @Native("steps.timer") internal suspend fun rest()
 
-const val FOLDED: Int = 1 + OFFSET
-fun helper(): Int = value()
+internal const val FOLDED: Int = 1 + OFFSET
+internal fun helper(): Int = value()
 public suspend fun futureInline(): Int {
     pauseNow()
     return plus(4)
@@ -75,7 +75,7 @@ public suspend fun cleanupPath() {
     defer { mark() }
     pauseNow()
 }
-class Snapshot(val n: Int)
+internal class Snapshot(internal val n: Int)
 public suspend fun stored(): Int {
     val value = Snapshot(helper())
     pauseNow()
@@ -92,8 +92,8 @@ public suspend fun stages(): Int {
     pauseNow()
     return n
 }
-class Link(val run: () -> Int) {
-    var next: Link? = null
+internal class Link(internal val run: () -> Int) {
+    internal var next: Link? = null
 }
 public suspend fun captured(): Int {
     val link = Link(action(12))
@@ -101,12 +101,12 @@ public suspend fun captured(): Int {
     pauseNow()
     return link.next!!.run()
 }
-suspend fun <T : AnyRef> matches(x: AnyRef): Int {
+internal suspend fun <T : AnyRef> matches(x: AnyRef): Int {
     pauseNow()
     return if (x is T) 1 else 2
 }
 public suspend fun hidden(): Int = matches<Foreign>("x")
-class ScreenBox<T : AnyRef>(val item: T)
+internal class ScreenBox<T : AnyRef>(internal val item: T)
 public suspend fun nestedWitness(): Int {
     pauseNow()
     val result = matches<ScreenBox<Foreign>>("x")
@@ -138,7 +138,7 @@ void replace(YkSpace* space, const Bytes& patch, YkStatus wanted, const char* la
 // 挂起身份、可空层次与共享泛型实参都属于连接契约。先独立核对 M6，再交叉冷装载
 void checkLinkContracts() {
     auto check = [](const std::string& before, const std::string& after, const std::string& body, const std::string& declarations = "") {
-        const std::string prefix = "namespace ops\npublic class Holder<T>(val value: T)\n";
+        const std::string prefix = "namespace ops\npublic class Holder<T>(internal val value: T)\n";
         const std::string consumer = "import ops.*\n" + declarations + "public suspend fun run(): Int {\n    " + body + "\n}\n";
         auto expected = compileVm("ops", prefix + before);
         auto different = compileVm("ops", prefix + after);
@@ -160,8 +160,8 @@ void checkLinkContracts() {
         }
     };
     check("public suspend fun batch(vararg xs: Int): Int = xs.size + 30\n", "public suspend fun batch(xs: List<Int>): Int = 44\n", "return batch(1, 2, 3)");
-    check("public interface Batch { suspend operator fun invoke(vararg xs: Int): Int }\n", "public interface Batch { suspend operator fun invoke(xs: List<Int>): Int }\n", "val b: Batch = Count()\n    return b(1, 2, 3)",
-          "class Count : Batch { public override suspend fun invoke(vararg xs: Int): Int = xs.size + 30 }\n");
+    check("public interface Batch { internal suspend operator fun invoke(vararg xs: Int): Int }\n", "public interface Batch { internal suspend operator fun invoke(xs: List<Int>): Int }\n", "val b: Batch = Count()\n    return b(1, 2, 3)",
+          "internal class Count : Batch { public override suspend fun invoke(vararg xs: Int): Int = xs.size + 30 }\n");
     check("public fun maybe(g: (() -> Int)?): Int = 33\n", "public fun maybe(g: () -> Int?): Int = 44\n", "return maybe(null)");
     check("public fun take(g: Holder<() -> Int?>?): Int = 33\n", "public fun take(g: Holder<(() -> Int)?>?): Int = 44\n", "return take(null)");
     check("public fun take(g: Holder<String.() -> Int>?): Int = 33\n", "public fun take(g: Holder<(String) -> Int>?): Int = 44\n", "return take(null)");
@@ -178,15 +178,15 @@ void checkLinkContracts() {
 void checkInterfaceDefaults() {
     const std::string ops = R"(namespace ops
 public interface Step {
-    suspend operator fun invoke(n: Int = 33, vararg xs: Int): Int = n + xs.size
+    internal suspend operator fun invoke(n: Int = 33, vararg xs: Int): Int = n + xs.size
 }
 )";
     const std::string caller = R"(import ops.*
-class Direct : Step
-interface Child : Step { override suspend fun invoke(value: Int, vararg xs: Int): Int }
-class Explicit : Child { override suspend fun invoke(amount: Int, vararg xs: Int): Int = amount + xs.size }
-fun child(): Child = Explicit()
-class Wrapped(step: Step) : Step by step
+internal class Direct : Step
+internal interface Child : Step { internal override suspend fun invoke(value: Int, vararg xs: Int): Int }
+internal class Explicit : Child { internal override suspend fun invoke(amount: Int, vararg xs: Int): Int = amount + xs.size }
+internal fun child(): Child = Explicit()
+internal class Wrapped(step: Step) : Step by step
 public suspend fun run(): Int = )";
     const auto current = compileVm("ops", ops);
     auto changed = ops;
@@ -416,22 +416,22 @@ void checkReachability() {
 
 // 两个模块分别导入同一个存储模块，恢复路径只能沿存储中的闭包到达第三个模块
 const std::string store = R"(namespace store
-var saved: () -> Int = { 0 }
+internal var saved: () -> Int = { 0 }
 public fun install(run: () -> Int) { saved = run }
 public fun readSaved(): Int = saved()
 public fun readPlain(): Int = 37
 public interface Relay {
-    fun bridge(): Int
-    fun viaDefault(): Int = fetch()
-    fun self(): Relay
-    fun fetch(): Int
-    fun constant(): Int
+    internal fun bridge(): Int
+    internal fun viaDefault(): Int = fetch()
+    internal fun self(): Relay
+    internal fun fetch(): Int
+    internal fun constant(): Int
 }
 public fun relay(r: Relay): Int = r.fetch()
 public interface StoreSource {
-    fun fetch(): Int
+    internal fun fetch(): Int
 }
-class SavedSource : StoreSource {
+internal class SavedSource : StoreSource {
     public override fun fetch(): Int = saved()
 }
 public fun makeSource(): StoreSource = SavedSource()
@@ -440,20 +440,20 @@ public fun makeSource(): StoreSource = SavedSource()
 const std::string reader = R"(namespace reader
 import store.*
 @Native("steps.pause") internal suspend fun pauseNow()
-class ReaderRelay : Relay {
+internal class ReaderRelay : Relay {
     public override fun bridge(): Int = relay(this)
     public override fun self(): Relay = this
     public override fun fetch(): Int = readSaved()
     public override fun constant(): Int = 37
 }
-class PlainRelay : Relay {
+internal class PlainRelay : Relay {
     public override fun bridge(): Int = relay(this)
     public override fun self(): Relay = this
     public override fun fetch(): Int = 37
     public override fun constant(): Int = 37
 }
-val gate: Relay = ReaderRelay()
-val plainGate: Relay = PlainRelay()
+internal val gate: Relay = ReaderRelay()
+internal val plainGate: Relay = PlainRelay()
 public suspend fun bridgePath(): Int {
     pauseNow()
     return gate.bridge()

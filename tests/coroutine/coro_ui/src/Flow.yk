@@ -179,7 +179,7 @@ public suspend fun namedAfterVararg(): Int {
 }
 
 private class Calculator {
-    fun score(numbers: List<Int>): Int = digits(digits(numbers[0], numbers[1]), numbers[2])
+    internal fun score(numbers: List<Int>): Int = digits(digits(numbers[0], numbers[1]), numbers[2])
 }
 
 private suspend fun calculator(): Calculator {

@@ -1,12 +1,12 @@
 namespace coro_ui
 
-class Tracked(val n: Int) : AutoCloseable {
+internal class Tracked(internal val n: Int) : AutoCloseable {
     public override fun close() {
         log(n)
     }
 }
 
-fun selected(): Int {
+internal fun selected(): Int {
     log(1)
     return 0
 }
@@ -27,15 +27,15 @@ public suspend fun earlyReturn(): Int {
     return 0
 }
 
-interface GenericOp<T> {
-    suspend fun compute(x: T): T
+internal interface GenericOp<T> {
+    internal suspend fun compute(x: T): T
 }
 
-interface ExtendedOp<T> : GenericOp<T> {
-    fun count(): Int
+internal interface ExtendedOp<T> : GenericOp<T> {
+    internal fun count(): Int
 }
 
-class StringOp : ExtendedOp<String> {
+internal class StringOp : ExtendedOp<String> {
     public override suspend fun compute(x: String): String {
         pauseNow()
         return x + "!"
@@ -43,7 +43,7 @@ class StringOp : ExtendedOp<String> {
     public override fun count(): Int = 7
 }
 
-suspend fun <T> viaInterface(op: ExtendedOp<T>, x: T): T = op.compute(x)
+internal suspend fun <T> viaInterface(op: ExtendedOp<T>, x: T): T = op.compute(x)
 
 public suspend fun indirectChain(): Int {
     val op: ExtendedOp<String> = StringOp()
@@ -54,7 +54,7 @@ public suspend fun indirectChain(): Int {
     return op.count() + text.length
 }
 
-inline mutating suspend fun Counter.pauseAdjust(): Int {
+internal inline mutating suspend fun Counter.pauseAdjust(): Int {
     n += 1
     defer { n += 2 }
     pauseNow()
@@ -71,7 +71,7 @@ public suspend fun adjust(): Int {
     return boxes[0].n
 }
 
-fun digits(a: Int, b: Int): Int = a * 10 + b
+internal fun digits(a: Int, b: Int): Int = a * 10 + b
 
 public fun orderedSync(): Int {
     var x = 1
@@ -81,7 +81,7 @@ public fun orderedSync(): Int {
     } else 0)
 }
 
-fun lengths(a: String, b: String): Int = digits(a.length, b.length)
+internal fun lengths(a: String, b: String): Int = digits(a.length, b.length)
 
 public suspend fun ordered(): Int {
     clear()

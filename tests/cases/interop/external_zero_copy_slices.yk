@@ -1,39 +1,39 @@
 // @External zero-copy Array<T>(?), Slice<T>(?), MutableSlice<T>(?)
 
 @Align(64)
-struct WideNode(var a: Int, var b: Int)
+internal struct WideNode(internal var a: Int, internal var b: Int)
 
 @External("yk_ext_test.dll", name = "yk_ext_ptr_addr")
-fun extAddrArr(@Pointer arr: Array<Int>?): ULong
+internal fun extAddrArr(@Pointer arr: Array<Int>?): ULong
 
 @External("yk_ext_test.dll", name = "yk_ext_ptr_addr")
-fun extAddrSlice(@Pointer s: Slice<Int>?): ULong
+internal fun extAddrSlice(@Pointer s: Slice<Int>?): ULong
 
 @External("yk_ext_test.dll", name = "yk_ext_ptr_addr")
-fun extAddrMutSlice(@MutablePointer s: MutableSlice<Int>?): ULong
+internal fun extAddrMutSlice(@MutablePointer s: MutableSlice<Int>?): ULong
 
 @External("yk_ext_test.dll", name = "yk_ext_sum_i32_ptr_opt")
-fun extSumPtrArr(@Pointer arr: Array<Int>?, count: Int): Int
+internal fun extSumPtrArr(@Pointer arr: Array<Int>?, count: Int): Int
 
 @External("yk_ext_test.dll", name = "yk_ext_sum_i32_ptr_opt")
-fun extSumPtrSlice(@Pointer s: Slice<Int>?, count: Int): Int
+internal fun extSumPtrSlice(@Pointer s: Slice<Int>?, count: Int): Int
 
 @External("yk_ext_test.dll", name = "yk_ext_scale_i32_arr")
-fun extScaleMutArr(@MutablePointer arr: Array<Int>?, count: Int, factor: Int): Int
+internal fun extScaleMutArr(@MutablePointer arr: Array<Int>?, count: Int, factor: Int): Int
 
 @External("yk_ext_test.dll", name = "yk_ext_scale_i32_arr")
-fun extScaleMutSlice(@MutablePointer s: MutableSlice<Int>?, count: Int, factor: Int): Int
+internal fun extScaleMutSlice(@MutablePointer s: MutableSlice<Int>?, count: Int, factor: Int): Int
 
 @External("yk_ext_test.dll", name = "yk_ext_xor_bytes")
-fun extXorBytes(@MutablePointer buf: MutableSlice<UByte>?, count: Int, key: UByte): Int
+internal fun extXorBytes(@MutablePointer buf: MutableSlice<UByte>?, count: Int, key: UByte): Int
 
 @External("yk_ext_test.dll", name = "yk_ext_bump_aligned64")
-fun extBumpWideArr(@MutablePointer arr: Array<WideNode>, count: Int, stride: Int, delta: Int): Int
+internal fun extBumpWideArr(@MutablePointer arr: Array<WideNode>, count: Int, stride: Int, delta: Int): Int
 
 @External("yk_ext_test.dll", name = "yk_ext_bump_aligned64")
-fun extBumpWideSlice(@MutablePointer s: MutableSlice<WideNode>, count: Int, stride: Int, delta: Int): Int
+internal fun extBumpWideSlice(@MutablePointer s: MutableSlice<WideNode>, count: Int, stride: Int, delta: Int): Int
 
-fun main() {
+internal fun main() {
     // 1. 零拷贝偏移地址等价性与 null -> NULL 校验
     val arr = arrayOf(10, 20, 30, 40, 50)
     val baseAddr = extAddrArr(arr)

@@ -1,6 +1,6 @@
 import test.*
 
 @Test
-fun last() {
+internal fun last() {
     assertTrue(true)
 }

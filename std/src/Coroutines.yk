@@ -44,7 +44,7 @@ public sealed interface Job {
 
 // 结果保持完整的具体类型，含可空值、Unit 和带引用的复合值
 @PublishedApi
-internal class Completed<T>(val value: T)
+internal class Completed<T>(internal val value: T)
 
 public class Deferred<T> : Job {
     private val token: AnyRef
@@ -83,7 +83,7 @@ public class CoroutineScope {
     public fun launch(block: suspend CoroutineScope.() -> Unit): Job = async<Unit>(block)
 
     public fun <T> async(block: suspend CoroutineScope.() -> T): Deferred<T> {
-        val job = _startJob(token) { Completed<T>(coroutineScope(block)) }
+        val job = _startJob(token) { Completed<T>(coroutineScope<T>(block)) }
         return Deferred<T>(job)
     }
 }
@@ -91,7 +91,7 @@ public class CoroutineScope {
 // 当前任务直接进入。仅剩余子任务会使退出挂起
 public suspend fun <T> coroutineScope(block: suspend CoroutineScope.() -> T): T {
     val token = _enterScope()
-    val result = CoroutineScope(token).block()
+    val result: T = CoroutineScope(token).block()
     _leaveScope(token)
     return result
 }

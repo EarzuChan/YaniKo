@@ -159,11 +159,11 @@ xmake build -j 1 coroutine_bench yk_bench
 
 ## 产物兼容性
 
-[兼容性检查](coroutine/compat.ps1)验证同版重建与热替换、跨版双向拒绝、包内旧产物及下游重编诊断、生成 C 的版本断言、支持对象误配与[旧普通及挂起产物](fixtures/ykb13_abi30_suspend/README.md)、[上一版入口](fixtures/ykb14_abi31_entry/README.md)的重建提示。
+[兼容性检查](coroutine/compat.ps1)验证同版重建与热替换、跨版双向拒绝、包内旧产物及下游重编诊断、生成 C 的版本断言、支持对象误配与[旧普通及挂起产物](fixtures/ykb13_abi30_suspend/README.md)、[旧入口](fixtures/ykb14_abi31_entry/README.md)及 [M7 的隐式内部成员](fixtures/ykb15_abi32_visibility/README.md)的重建提示。
 
 另测挂起入口与标准库混跑、无源码泛型结果及篡改入口标记。用四种 VM / AOT 配对检查普通和挂起回调的可空位置、接收者及嵌套实参，并验证变长参数不能改成普通列表形参。
 
-在独立工作树构建基线版本（`0d09db4`，字节码 14.0 与运行时 ABI 31）的 x64 Release 工具链，保留该工作树的头文件、标准库产物和映像支持对象。在当前工作树运行以下命令，`$old` 指向基线构建的 bin 目录。
+在独立工作树构建基线版本（`c04a2f1`，字节码 15.0 与运行时 ABI 32）的 x64 Release 工具链，保留该工作树的头文件、标准库产物和映像支持对象。在当前工作树运行以下命令，`$old` 指向基线构建的 bin 目录。
 
 ```powershell
 xmake build -j 1 artifact_compat yani yani_host yk_std_modules

@@ -1,6 +1,6 @@
-data struct Pair2(val a: Int, val b: Int)
+internal data struct Pair2(internal val a: Int, internal val b: Int)
 
-fun classify(v: Int): String = when (val x = v * 2) {
+internal fun classify(v: Int): String = when (val x = v * 2) {
     0 -> "zero"
     2, 4 -> "small:${x}"
     in 10..20 step 3 -> "step_mid:${x}"
@@ -8,12 +8,12 @@ fun classify(v: Int): String = when (val x = v * 2) {
     else -> "other:${x}"
 }
 
-fun boolExhaustive(b: Boolean): Int = when (b) {
+internal fun boolExhaustive(b: Boolean): Int = when (b) {
     true -> 10
     false -> 20
 }
 
-fun main() {
+internal fun main() {
     println("${classify(0)} ${classify(2)} ${classify(8)} ${classify(7)} ${classify(60)}")
     println("bool=${boolExhaustive(true)},${boolExhaustive(false)}")
 
@@ -60,8 +60,8 @@ fun main() {
     println("hits=${hits} arr=${arr}")
 }
 
-var hits = 0
-fun hitIdx(): Int {
+internal var hits = 0
+internal fun hitIdx(): Int {
     hits++
     return 0
 }

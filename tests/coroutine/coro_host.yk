@@ -18,8 +18,8 @@ internal suspend fun readBox(id: ULong): Box<String>
 @Native("host.actions")
 internal suspend fun readActions(id: ULong): Array<suspend (Int) -> Int>
 
-var closed = 0
-var last = 0
+internal var closed = 0
+internal var last = 0
 
 public fun cleanups(): Int = closed
 public fun observed(): Int = last

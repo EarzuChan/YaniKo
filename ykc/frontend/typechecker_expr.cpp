@@ -11,6 +11,8 @@ bool TypeChecker::exprAlwaysDiverges(const HirExpr& expr) const {
     if (expr.type == INVALID_TYPE_ID) {
         return false;
     }
+    if (expr.type == m_types.nothingType())
+        return true;
     switch (expr.kind) {
     case HirExpr::Kind::Return:
     case HirExpr::Kind::Break:
@@ -29,18 +31,6 @@ bool TypeChecker::exprAlwaysDiverges(const HirExpr& expr) const {
         return expr.type == m_types.nothingType() || (expr.object && exprAlwaysDiverges(*expr.object));
     case HirExpr::Kind::If:
         return expr.thenBranch && expr.elseBranch && exprAlwaysDiverges(*expr.thenBranch) && exprAlwaysDiverges(*expr.elseBranch);
-    case HirExpr::Kind::When: {
-        bool hasElse = false;
-        for (const auto& e : expr.whenEntries) {
-            if (e.isElse) {
-                hasElse = true;
-            }
-            if (!e.body || !exprAlwaysDiverges(*e.body)) {
-                return false;
-            }
-        }
-        return hasElse;
-    }
     case HirExpr::Kind::Block:
         for (const auto& s : expr.stmts) {
             if (stmtAlwaysDiverges(*s)) {
@@ -460,188 +450,105 @@ bool TypeChecker::resolveTypeOrEnumVariant(const AstTypeName& tn, TypeId subject
     return m_types.isValid(outType);
 }
 
-bool TypeChecker::isSealedSubtreeCovered(TypeId ifaceId, const std::unordered_map<TypeId, bool>& matchedTypes) const {
-    auto mt = matchedTypes.find(ifaceId);
-    if (mt != matchedTypes.end() && mt->second) {
+bool TypeChecker::isSealedSubtreeCovered(TypeId ifaceId, const std::unordered_map<TypeId, bool>& matchedTypes) {
+    if (auto it = matchedTypes.find(ifaceId); it != matchedTypes.end() && it->second)
         return true;
-    }
-    auto iit = m_interfaces.find(ifaceId);
-    if (iit == m_interfaces.end()) {
+    const auto root = m_interfaces.find(ifaceId);
+    if (root == m_interfaces.end() || !root->second.isSealed)
         return false;
-    }
-    const auto& im = iit->second;
-    if (!im.isSealed || im.hasHiddenSealedSubtype) {
-        // 开放子接口未被 is OpenSub 显式覆盖，或存在跨模块剥离的非公开密封子类型时不算穷尽
-        return false;
-    }
-    if (im.directSubInterfaces.empty() && im.directImplementors.empty()) {
-        return false;
-    }
-    for (TypeId subI : im.directSubInterfaces) {
-        if (!isSealedSubtreeCovered(subI, matchedTypes)) {
-            return false;
-        }
-    }
-    for (TypeId implId : im.directImplementors) {
-        auto it = matchedTypes.find(implId);
-        if (it == matchedTypes.end() || !it->second) {
-            return false;
-        }
-    }
-    return true;
-}
 
-bool TypeChecker::isWritableLValue(const AstExpr& expr, std::string& outErrReason) {
-    HirLValue dummy;
-    // 用浅检查避免对索引表达式重复 typecheck 产生副作用/重复诊断：只检查形态与绑定可变性
-    switch (expr.kind) {
-    case AstExpr::Kind::This:
-        if (m_state.enclosingThisStack.empty()) {
-            outErrReason = "'this' is not in scope";
+    // 只用逻辑类型比较实参。相同的擦除布局不说明两个分支相同
+    using Args = std::vector<SymTypeId>;
+    std::unordered_map<const AstTypeDecl*, std::vector<Args>> matches;
+    for (const auto& [id, covered] : matchedTypes) {
+        if (!covered)
+            continue;
+        const AstTypeDecl* decl = nullptr;
+        if (auto it = m_interfaces.find(id); it != m_interfaces.end())
+            decl = it->second.astDecl;
+        else if (auto sit = m_structs.find(id); sit != m_structs.end())
+            decl = sit->second.astDecl;
+        if (decl)
+            matches[decl].push_back(m_symTypes.get(concreteSym(id)).args);
+    }
+    std::unordered_set<const AstTypeDecl*> active;
+    auto visit = [&](auto& walk, const AstTypeDecl* decl, const Args& subject) -> bool {
+        if (!decl)
             return false;
-        }
-        {
-            const EnclosingThisCtx* targetCtx = &m_state.enclosingThisStack.back();
-            if (!expr.name.empty()) {
-                targetCtx = nullptr;
-                for (size_t idx = m_state.enclosingThisStack.size(); idx > 0; --idx) {
-                    const auto& c = m_state.enclosingThisStack[idx - 1];
-                    if (c.typeLabel == expr.name || c.funcLabel == expr.name) {
-                        targetCtx = &c;
-                        break;
-                    }
-                }
-                if (targetCtx == nullptr) {
-                    outErrReason = "unresolved 'this@" + expr.name + "'";
-                    return false;
-                }
-            }
-            const auto& tctx = *targetCtx;
-            if (!tctx.isClass && (tctx.isMutating || tctx.isCtorOrInit) && hasCrossedBarrierForScope(tctx.scopeIdx)) {
-                outErrReason = "cannot capture 'this' of a mutating struct method or initializer in a closure or local declaration";
-                return false;
-            }
-            if (!tctx.isClass && !tctx.isMutating && !tctx.isCtorOrInit) {
-                outErrReason = "cannot mutate 'this' in non-mutating method";
-                return false;
-            }
-        }
-        return true;
-    case AstExpr::Kind::Ident: {
-        if (m_state.inAccessor && expr.name == "field") {
-            if (!m_state.activePropHasBackingField) {
-                outErrReason = "property has no backing field";
-                return false;
-            }
-            if (!m_state.inClass && !m_state.inStructMutating) {
-                outErrReason = "cannot assign to 'field' inside property getter";
-                return false;
-            }
+        if (auto it = matches.find(decl); it != matches.end() && std::ranges::find(it->second, subject) != it->second.end())
             return true;
-        }
-        if (m_state.inStructCtorOrInit && m_types.isValid(m_state.currentStructType)) {
-            const auto& meta = m_structs[m_state.currentStructType];
-            auto pit = meta.props.find(expr.name);
-            if (pit != meta.props.end()) {
-                if (pit->second.isVal && (!m_state.inClass || !pit->second.hasBackingField || pit->second.hasCustomGetter)) {
-                    outErrReason = "'val' field '" + expr.name + "' cannot be reassigned";
-                    return false;
-                }
-                return true;
-            }
-        }
-        size_t originScopeIdx = 0;
-        if (const LocalBinding* lb = lookupLocal(expr.name, &originScopeIdx)) {
-            if (lb->isDelegated) {
-                if (lb->isVal) {
-                    outErrReason = "'val' variable '" + expr.name + "' cannot be reassigned";
-                    return false;
-                }
-                return true;
-            }
-            bool crossed = hasCrossedBarrierForScope(originScopeIdx);
-            if (lb->isParam && !(expr.name == "this" && !m_state.enclosingThisStack.empty() && m_state.enclosingThisStack.back().isMutating && !crossed)) {
-                outErrReason = "cannot reassign function parameter '" + expr.name + "'";
+        const auto edges = m_sealedChildren.find(decl);
+        if (!decl->isSealed || decl->hasHiddenSealedSubtype || edges == m_sealedChildren.end() || !active.insert(decl).second)
+            return false;
+        bool possible = false;
+        for (const auto& edge : edges->second) {
+            if (edge.args.size() != subject.size())
                 return false;
-            }
-            if (lb->isVal) {
-                outErrReason = "'val' variable '" + expr.name + "' cannot be reassigned";
-                return false;
-            }
-            if (crossed && !lb->isBoxed) {
-                outErrReason = "captured mutable variable '" + expr.name + "' must be boxed";
-                return false;
-            }
-            return true;
-        }
-        if (!m_state.enclosingThisStack.empty()) {
-            for (size_t ti = m_state.enclosingThisStack.size(); ti > 0; --ti) {
-                const auto& tctx = m_state.enclosingThisStack[ti - 1];
-                auto sit = m_structs.find(tctx.structType);
-                if (sit == m_structs.end()) {
-                    continue;
+            Args bindings(edge.child->typeParams.size(), INVALID_SYM_TYPE_ID);
+            bool uncertain = false;
+            auto unify = [&](auto& bind, SymTypeId pattern, SymTypeId actual) -> bool {
+                const auto& p = m_symTypes.get(pattern);
+                const auto& a = m_symTypes.get(actual);
+                if (p.kind == SymTypeKind::TypeParam && p.paramIndex < bindings.size()) {
+                    auto& slot = bindings[p.paramIndex];
+                    if (slot == INVALID_SYM_TYPE_ID)
+                        slot = actual;
+                    return slot == actual;
                 }
-                const auto& meta = sit->second;
-                auto pit = meta.props.find(expr.name);
-                if (pit != meta.props.end()) {
-                    bool crossed = hasCrossedBarrierForScope(tctx.scopeIdx);
-                    if (!tctx.isClass && (tctx.isMutating || tctx.isCtorOrInit) && crossed) {
-                        outErrReason = "cannot capture 'this' of a mutating struct method or initializer in a closure or local declaration";
-                        return false;
-                    }
-                    if (!tctx.isClass && !tctx.isMutating && !tctx.isCtorOrInit) {
-                        outErrReason = "cannot mutate field '" + expr.name + "' in non-mutating method";
-                        return false;
-                    }
-                    if (pit->second.isVal) {
-                        outErrReason = "'val' field '" + expr.name + "' cannot be reassigned";
-                        return false;
-                    }
+                if (p.kind == SymTypeKind::Unknown || a.kind == SymTypeKind::Unknown || p.kind == SymTypeKind::InstDependent || a.kind == SymTypeKind::InstDependent) {
+                    uncertain = true;
                     return true;
                 }
-            }
-        }
-        if (const GlobalInfo* gb = lookupGlobal(expr.name)) {
-            ensureGlobalTypeResolved(gb, expr.loc);
-            if (gb->isVal || gb->isConst) {
-                outErrReason = "'val' variable '" + expr.name + "' cannot be reassigned";
-                return false;
-            }
-            return true;
-        }
-        outErrReason = "unresolved assignment target '" + expr.name + "'";
-        return false;
-    }
-    case AstExpr::Kind::MemberAccess: {
-        // 引用类型或单例的成员不要求前缀本身是可写左值，具体由 checkLValue 验证成员可写性与访问器可见性
-        if (expr.object) {
-            std::string innerErr;
-            if (isWritableLValue(*expr.object, innerErr)) {
+                if (p.kind != a.kind || p.concreteType != a.concreteType || p.declMangle != a.declMangle || p.arrayLen != a.arrayLen || p.isReceiverFunc != a.isReceiverFunc || p.isSuspendFunc != a.isSuspendFunc ||
+                    p.args.size() != a.args.size())
+                    return false;
+                // T? 不能区分 T = X 和 T = X?，仅由这一处出现不能反推出 T
+                if (p.kind == SymTypeKind::Nullable && m_symTypes.get(p.elem).kind == SymTypeKind::TypeParam && !m_symTypes.get(p.elem).isNonNullParam)
+                    return true;
+                if (p.elem && !bind(bind, p.elem, a.elem))
+                    return false;
+                if (p.ret && !bind(bind, p.ret, a.ret))
+                    return false;
+                for (size_t i = 0; i < p.args.size(); ++i)
+                    if (!bind(bind, p.args[i], a.args[i]))
+                        return false;
                 return true;
+            };
+            bool compatible = true;
+            for (size_t i = 0; i < subject.size(); ++i)
+                if (!unify(unify, edge.args[i], subject[i])) {
+                    compatible = false;
+                    break;
+                }
+            // 只有确定违反约束才排除，未解析或仍有自由形参时保留覆盖义务
+            auto violates = [&](SymTypeId binding, const AstTypeName& bound) {
+                const auto& arg = m_symTypes.get(binding);
+                if (arg.kind == SymTypeKind::Nullable)
+                    return bound.name == "AnyRef" && !bound.isNullable;
+                if (arg.kind != SymTypeKind::Concrete || arg.concreteType == m_types.nothingType())
+                    return false;
+                if (bound.name == "AnyRef")
+                    return !m_types.isReference(arg.concreteType);
+                return bound.name == "AnyValue" && m_types.isReference(arg.concreteType);
+            };
+            for (size_t i = 0; compatible && i < bindings.size(); ++i) {
+                const auto& param = edge.child->typeParams[i];
+                if (param.hasUpperBound && violates(bindings[i], param.upperBound))
+                    compatible = false;
+                for (const auto& where : edge.child->whereConstraints)
+                    if (param.name == where.paramName && violates(bindings[i], where.bound))
+                        compatible = false;
             }
-            // 若前缀是引用类型 / 单例 / 表达式（如 Config.x、getCounter().x），延后由 checkLValue 校验
-            outErrReason.clear();
-            return true;
+            if (!compatible)
+                continue;
+            possible = true;
+            if (uncertain || std::ranges::find(bindings, INVALID_SYM_TYPE_ID) != bindings.end() || !walk(walk, edge.child, bindings))
+                return false;
         }
-        outErrReason = "invalid member target";
-        return false;
-    }
-    case AstExpr::Kind::IndexAccess: {
-        if (!expr.object) {
-            return false;
-        }
-        if (isWritableLValue(*expr.object, outErrReason)) {
-            return true;
-        }
-        // 引用类型（如 val list = MyList()）若有 operator fun set 同样支持 list[i] = v
-        outErrReason.clear();
-        return true;
-    }
-    default:
-        outErrReason = "cannot mutate temporary or non-lvalue expression";
-        return false;
-    }
-    (void)dummy;
+        active.erase(decl);
+        return possible;
+    };
+    return visit(visit, root->second.astDecl, m_symTypes.get(concreteSym(ifaceId)).args);
 }
 
 bool TypeChecker::checkLValue(const AstExpr& expr, HirLValue& out, bool requireWritable, std::string& outErrReason) {
@@ -730,6 +637,7 @@ bool TypeChecker::checkLValue(const AstExpr& expr, HirLValue& out, bool requireW
                 return false;
             }
             const auto& pm = pit->second;
+            checkPropertyAccess(pm, ownerId, meta.ownerModule, expr.loc, requireWritable);
             if (pm.isConst) {
                 if (requireWritable) {
                     outErrReason = "'val' property '" + expr.name + "' cannot be reassigned";
@@ -878,6 +786,7 @@ bool TypeChecker::checkLValue(const AstExpr& expr, HirLValue& out, bool requireW
                         if (isReceiverBlockedByDslMarker(ti - 1)) {
                             diagError(m_currentFile, expr.loc, "implicit access to outer receiver '" + tctx.typeLabel + "' is forbidden by @DslMarker; use 'this@" + tctx.typeLabel + "' explicitly");
                         }
+                        checkPropertyAccess(*ipm, ipm->declaringInterface, m_interfaces.at(ipm->declaringInterface).ownerModule, expr.loc, requireWritable);
                         if (requireWritable && ipm->isVal) {
                             outErrReason = "'val' property '" + expr.name + "' cannot be reassigned";
                             return false;
@@ -916,6 +825,7 @@ bool TypeChecker::checkLValue(const AstExpr& expr, HirLValue& out, bool requireW
                     auto cpit = cmeta.props.find(expr.name);
                     if (cpit != cmeta.props.end()) {
                         const auto& pm = cpit->second;
+                        checkPropertyAccess(pm, meta.companionTypeId, cmeta.ownerModule, expr.loc, requireWritable);
                         if (pm.isConst) {
                             if (requireWritable) {
                                 outErrReason = "'val' property '" + expr.name + "' cannot be reassigned";
@@ -925,10 +835,6 @@ bool TypeChecker::checkLValue(const AstExpr& expr, HirLValue& out, bool requireW
                         if (requireWritable) {
                             if (pm.isVal) {
                                 outErrReason = "'val' property '" + expr.name + "' cannot be reassigned";
-                                return false;
-                            }
-                            if (pm.setterVisibility == AstVisibility::Private && m_state.currentStructType != meta.companionTypeId) {
-                                outErrReason = "cannot assign to property '" + expr.name + "' because its setter is private";
                                 return false;
                             }
                         }
@@ -1016,6 +922,8 @@ bool TypeChecker::checkLValue(const AstExpr& expr, HirLValue& out, bool requireW
             if (!em.found || em.isMemberExt || em.prop == nullptr) {
                 return false;
             }
+            if (requireWritable)
+                checkPropertyAccess(*em.prop, em.prop->ownerStructType, em.prop->ownerModule, expr.loc, true, em.prop->ownerFileId);
             if (requireWritable && (em.prop->isVal || em.prop->setterFuncId == INVALID_LIR_ID)) {
                 outErrReason = "'val' extension property '" + expr.name + "' cannot be reassigned";
                 return false;
@@ -1059,6 +967,7 @@ bool TypeChecker::checkLValue(const AstExpr& expr, HirLValue& out, bool requireW
                 outErrReason = "interface '" + m_types.nameOf(baseType) + "' has no property '" + expr.name + "'";
                 return false;
             }
+            checkPropertyAccess(*ipm, ipm->declaringInterface, m_interfaces.at(ipm->declaringInterface).ownerModule, expr.loc, requireWritable);
             if (requireWritable && ipm->isVal) {
                 outErrReason = "'val' property '" + expr.name + "' cannot be reassigned";
                 return false;
@@ -1087,10 +996,7 @@ bool TypeChecker::checkLValue(const AstExpr& expr, HirLValue& out, bool requireW
             return false;
         }
         const auto& pm = pit->second;
-        if (pm.visibility == AstVisibility::Private && !isSameOrNestedTypeAccess(baseType)) {
-            outErrReason = "cannot access private property '" + expr.name + "'";
-            return false;
-        }
+        checkPropertyAccess(pm, baseType, meta.ownerModule, expr.loc, requireWritable);
         if (pm.isConst) {
             if (requireWritable) {
                 outErrReason = "'val' property '" + expr.name + "' cannot be reassigned";
@@ -1100,10 +1006,6 @@ bool TypeChecker::checkLValue(const AstExpr& expr, HirLValue& out, bool requireW
         if (requireWritable) {
             if (pm.isVal) {
                 outErrReason = "'val' property '" + expr.name + "' cannot be reassigned";
-                return false;
-            }
-            if (pm.setterVisibility == AstVisibility::Private && !isSameOrNestedTypeAccess(baseType)) {
-                outErrReason = "cannot assign to property '" + expr.name + "': setter is private";
                 return false;
             }
         }
@@ -2960,6 +2862,7 @@ std::unique_ptr<HirStmt> TypeChecker::checkAssignStmt(const AstStmt& stmt) {
             auto objHir = checkExpr(*stmt.target->object, INVALID_TYPE_ID, false);
             ExtPropMatch em = lookupExtensionProp(objHir->type, stmt.target->name, stmt.target->loc);
             if (em.found && em.isMemberExt && em.prop != nullptr) {
+                checkPropertyAccess(*em.prop, em.prop->ownerStructType, em.prop->ownerModule, stmt.loc, true);
                 if (em.prop->isVal || em.prop->setterFuncId == INVALID_LIR_ID) {
                     diagError(m_currentFile, stmt.loc, "'val' extension property '" + stmt.target->name + "' cannot be reassigned");
                 } else {
@@ -3862,8 +3765,9 @@ std::unique_ptr<HirExpr> TypeChecker::checkWhenExpr(const AstExpr& expr, TypeId 
                 m_state.smartCasts = intersectEnvs(m_state.smartCasts, branchExitEnvs[i]);
     }
 
+    const bool diverges = exhaustive && !branchDiverges.empty() && std::ranges::all_of(branchDiverges, [](bool value) { return value; });
     if (isStmtPosition) {
-        out->type = exprAlwaysDiverges(*out) ? m_types.nothingType() : m_types.unitType();
+        out->type = diverges ? m_types.nothingType() : m_types.unitType();
         return out;
     }
 
@@ -3872,7 +3776,7 @@ std::unique_ptr<HirExpr> TypeChecker::checkWhenExpr(const AstExpr& expr, TypeId 
     }
 
     if (!m_types.isValid(resultType)) {
-        out->type = exprAlwaysDiverges(*out) ? m_types.nothingType() : m_types.unitType();
+        out->type = diverges ? m_types.nothingType() : m_types.unitType();
         if (m_symTypeActive) {
             out->symType = concreteSym(out->type);
         }
@@ -7907,9 +7811,9 @@ std::unique_ptr<HirExpr> TypeChecker::checkIdentExpr(const AstExpr& expr) {
             return nullptr;
         }
         const auto& pm = pit->second;
+        checkPropertyAccess(pm, tctx.structType, meta.ownerModule, expr.loc);
         if (pm.isConst) {
             checkPrivateDepLeak(meta.ownerModule, expr.name, expr.loc, m_currentFile);
-            checkPublicInlineAccess(pm.visibility, pm.isPublishedApi, expr.name, expr.loc);
             if (pm.hasConstVal) {
                 if ((!m_proof || m_collectTemplate) && !pm.constContractKey.empty()) {
                     m_globalFacts[&expr] = meta.ownerModule + "|" + pm.constContractKey + "=" + std::to_string(computeConstValHash(pm.constVal));
@@ -7968,6 +7872,7 @@ std::unique_ptr<HirExpr> TypeChecker::checkIdentExpr(const AstExpr& expr) {
             if (m_types.get(tctx.structType).kind == TypeKind::Interface) {
                 const PropMeta* ipm = interfaceProperty(tctx.structType, expr.name);
                 if (ipm != nullptr) {
+                    checkPropertyAccess(*ipm, ipm->declaringInterface, m_interfaces.at(ipm->declaringInterface).ownerModule, expr.loc);
                     if (isReceiverBlockedByDslMarker(ti - 1)) {
                         diagError(m_currentFile, expr.loc, "implicit access to outer receiver '" + tctx.typeLabel + "' is forbidden by @DslMarker; use 'this@" + tctx.typeLabel + "' explicitly");
                     }
@@ -8056,9 +7961,9 @@ std::unique_ptr<HirExpr> TypeChecker::checkIdentExpr(const AstExpr& expr) {
                 auto cpit = cmeta.props.find(expr.name);
                 if (cpit != cmeta.props.end()) {
                     const auto& pm = cpit->second;
+                    checkPropertyAccess(pm, meta.companionTypeId, cmeta.ownerModule, expr.loc);
                     if (pm.isConst) {
                         checkPrivateDepLeak(cmeta.ownerModule, expr.name, expr.loc, m_currentFile);
-                        checkPublicInlineAccess(pm.visibility, pm.isPublishedApi, expr.name, expr.loc);
                         if (pm.hasConstVal) {
                             if ((!m_proof || m_collectTemplate) && !pm.constContractKey.empty()) {
                                 m_globalFacts[&expr] = cmeta.ownerModule + "|" + pm.constContractKey + "=" + std::to_string(computeConstValHash(pm.constVal));
@@ -8298,16 +8203,8 @@ std::unique_ptr<HirExpr> TypeChecker::checkMemberAccessExpr(const AstExpr& expr)
                             auto pit = cmeta.props.find(expr.name);
                             if (pit != cmeta.props.end() && pit->second.isConst) {
                                 const auto& pm = pit->second;
-                                const FileScope* curFs = currentFileScope();
-                                std::string curMod = (curFs != nullptr) ? curFs->moduleName : m_moduleName;
-                                std::string ownerMod = cmeta.ownerModule.empty() ? m_moduleName : cmeta.ownerModule;
-                                if (pm.visibility == AstVisibility::Private && !isSameOrNestedTypeAccess(constObjTid)) {
-                                    diagError(m_currentFile, expr.loc, "cannot access private property '" + expr.name + "' on type '" + m_types.nameOf(constObjTid) + "'");
-                                } else if (pm.visibility == AstVisibility::Internal && ownerMod != curMod) {
-                                    diagError(m_currentFile, expr.loc, "cannot access internal property '" + expr.name + "' on type '" + m_types.nameOf(constObjTid) + "'");
-                                }
+                                checkPropertyAccess(pm, constObjTid, cmeta.ownerModule, expr.loc);
                                 checkPrivateDepLeak(cmeta.ownerModule, expr.name, expr.loc, m_currentFile);
-                                checkPublicInlineAccess(pm.visibility, pm.isPublishedApi, expr.name, expr.loc);
                                 if (pm.hasConstVal) {
                                     if ((!m_proof || m_collectTemplate) && !pm.constContractKey.empty()) {
                                         m_globalFacts[&expr] = cmeta.ownerModule + "|" + pm.constContractKey + "=" + std::to_string(computeConstValHash(pm.constVal));
@@ -9922,6 +9819,7 @@ std::unique_ptr<HirExpr> TypeChecker::checkMemberAccessOnExpr(const SourceLoc& l
     if (ok == TypeKind::Interface) {
         const PropMeta* ipm = interfaceProperty(objType, name);
         if (ipm != nullptr) {
+            checkPropertyAccess(*ipm, ipm->declaringInterface, m_interfaces.at(ipm->declaringInterface).ownerModule, loc);
             out->kind = HirExpr::Kind::PropGetCall;
             out->isVirtualProp = true;
             out->vcallIfaceHash = m_types.get(ipm->declaringInterface).typeHash;
@@ -9939,9 +9837,7 @@ std::unique_ptr<HirExpr> TypeChecker::checkMemberAccessOnExpr(const SourceLoc& l
         auto pit = meta.props.find(name);
         if (pit != meta.props.end()) {
             const auto& pm = pit->second;
-            if (pm.visibility == AstVisibility::Private && !isSameOrNestedTypeAccess(objType)) {
-                diagError(m_currentFile, loc, "cannot access private property '" + name + "' on enum '" + m_types.nameOf(objType) + "'");
-            }
+            checkPropertyAccess(pm, objType, meta.ownerModule, loc);
             out->kind = HirExpr::Kind::PropGetCall;
             out->symbolId = pm.getterFuncId;
             out->object = std::move(objHir);
@@ -10011,17 +9907,9 @@ std::unique_ptr<HirExpr> TypeChecker::checkMemberAccessOnExpr(const SourceLoc& l
         auto pit = meta.props.find(name);
         if (pit != meta.props.end()) {
             const auto& pm = pit->second;
-            const FileScope* curFs = currentFileScope();
-            std::string curMod = (curFs != nullptr) ? curFs->moduleName : m_moduleName;
-            std::string ownerMod = meta.ownerModule.empty() ? m_moduleName : meta.ownerModule;
-            if (pm.visibility == AstVisibility::Private && !isSameOrNestedTypeAccess(objType)) {
-                diagError(m_currentFile, loc, "cannot access private property '" + name + "' on type '" + m_types.nameOf(objType) + "'");
-            } else if (pm.visibility == AstVisibility::Internal && ownerMod != curMod) {
-                diagError(m_currentFile, loc, "cannot access internal property '" + name + "' on type '" + m_types.nameOf(objType) + "'");
-            }
+            checkPropertyAccess(pm, objType, meta.ownerModule, loc);
             if (pm.isConst) {
                 checkPrivateDepLeak(meta.ownerModule, name, loc, m_currentFile);
-                checkPublicInlineAccess(pm.visibility, pm.isPublishedApi, name, loc);
                 if (pm.hasConstVal) {
                     return makeConstValExpr(pm.constVal, loc, meta.ownerModule, pm.constContractKey);
                 }

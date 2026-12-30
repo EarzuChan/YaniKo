@@ -1,4 +1,4 @@
-fun main() {
+internal fun main() {
     fun apply(f: (Int) -> Int): Int = f(41)
     val n = apply { it + 1 }
     val v: Int? = when (n) {

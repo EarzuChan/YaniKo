@@ -8,49 +8,49 @@ function Write-PluginSource($file,$source) {
 . "$PSScriptRoot/plugin-check.ps1"
 "Sources in $w"
 $base = @'
-class A
-class B
-fun pick(x: AnyRef): Int = 3
-fun pick(x: A): Int = 1
-fun pick(x: B): Int = 2
+internal class A
+internal class B
+internal fun pick(x: AnyRef): Int = 3
+internal fun pick(x: A): Int = 1
+internal fun pick(x: B): Int = 2
 '@
 $base += "`n"
 $cases = [ordered]@{
     funcType = @'
-fun read(f: () -> A): Int = 1
-fun read(f: () -> B): Int = 2
-fun read(f: () -> AnyRef): Int = 3
-fun <T : AnyRef> route(f: () -> T): Int = read(f)
-fun main(): Int {
+internal fun read(f: () -> A): Int = 1
+internal fun read(f: () -> B): Int = 2
+internal fun read(f: () -> AnyRef): Int = 3
+internal fun <T : AnyRef> route(f: () -> T): Int = read(f)
+internal fun main(): Int {
     val a: () -> A = { A() }
     val b: () -> B = { B() }
     return route(a) * 10 + route(b)
 }
 '@
     funcControl = @'
-fun read(f: () -> A): Int = 1
-fun read(f: () -> B): Int = 2
-fun read(f: () -> AnyRef): Int = 3
-inline fun <T : AnyRef> route(noinline f: () -> T): Int = read(f)
-fun main(): Int {
+internal fun read(f: () -> A): Int = 1
+internal fun read(f: () -> B): Int = 2
+internal fun read(f: () -> AnyRef): Int = 3
+internal inline fun <T : AnyRef> route(noinline f: () -> T): Int = read(f)
+internal fun main(): Int {
     val a: () -> A = { A() }
     val b: () -> B = { B() }
     return route(a) * 10 + route(b)
 }
 '@
     compatFunc = @'
-fun read(f: () -> A): Int = 1
-fun read(f: () -> B): Int = 2
-fun read(f: () -> AnyRef): Int = 3
-class G<T : AnyRef>(val x: T) {
-    fun equals(other: G<T>): Boolean {
+internal fun read(f: () -> A): Int = 1
+internal fun read(f: () -> B): Int = 2
+internal fun read(f: () -> AnyRef): Int = 3
+internal class G<T : AnyRef>(internal val x: T) {
+    internal fun equals(other: G<T>): Boolean {
         val f: () -> T = { x }
         val g: () -> T = { other.x }
         return read(f) == read(g)
     }
-    fun hashCode(): Int = 0
+    internal fun hashCode(): Int = 0
 }
-fun main(): Int {
+internal fun main(): Int {
     val a: AnyRef = G(A())
     val b: AnyRef = G(B())
     if (a == b || b == a) return 1
@@ -58,24 +58,24 @@ fun main(): Int {
 }
 '@
     initBlock = @'
-class G<T : AnyRef>(val x: T) {
-    var result: Int = 0
+internal class G<T : AnyRef>(internal val x: T) {
+    internal var result: Int = 0
     init {
         result = pick(x)
     }
 }
-fun main(): Int = G(A()).result * 10 + G(B()).result
+internal fun main(): Int = G(A()).result * 10 + G(B()).result
 '@
     setter = @'
-class G<T : AnyRef>(val x: T) {
-    var result: Int = 0
-    var value: Int = 0
+internal class G<T : AnyRef>(internal val x: T) {
+    internal var result: Int = 0
+    internal var value: Int = 0
         set(value) {
             result = pick(x)
             field = value
         }
 }
-fun main(): Int {
+internal fun main(): Int {
     val a = G(A())
     val b = G(B())
     a.value = 1
@@ -84,13 +84,13 @@ fun main(): Int {
 }
 '@
     compatMutual = @'
-class G<T : AnyRef>(val x: T) {
-    fun one(n: Int): Int = if (n == 0) pick(x) else two(n - 1)
-    fun two(n: Int): Int = one(n)
-    fun equals(other: G<T>): Boolean = other.one(1) == one(1)
-    fun hashCode(): Int = 0
+internal class G<T : AnyRef>(internal val x: T) {
+    internal fun one(n: Int): Int = if (n == 0) pick(x) else two(n - 1)
+    internal fun two(n: Int): Int = one(n)
+    internal fun equals(other: G<T>): Boolean = other.one(1) == one(1)
+    internal fun hashCode(): Int = 0
 }
-fun main(): Int {
+internal fun main(): Int {
     val x: AnyRef = G(A())
     val y: AnyRef = G(B())
     if (x == y || y == x) return 1
@@ -98,12 +98,12 @@ fun main(): Int {
 }
 '@
     compatProperty = @'
-class G<T : AnyRef>(val x: T) {
-    val code: Int get() = pick(x)
-    fun equals(other: G<T>): Boolean = other.code == code
-    fun hashCode(): Int = 0
+internal class G<T : AnyRef>(internal val x: T) {
+    internal val code: Int get() = pick(x)
+    internal fun equals(other: G<T>): Boolean = other.code == code
+    internal fun hashCode(): Int = 0
 }
-fun main(): Int {
+internal fun main(): Int {
     val x: AnyRef = G(A())
     val y: AnyRef = G(B())
     if (x == y || y == x) return 1
@@ -111,41 +111,41 @@ fun main(): Int {
 }
 '@
     defaultOwner = @'
-class G<T : AnyRef>(val x: T) {
-    fun value(a: Int = pick(x)): Int = a
+internal class G<T : AnyRef>(internal val x: T) {
+    internal fun value(a: Int = pick(x)): Int = a
 }
-fun main(): Int = G(A()).value() * 10 + G(B()).value()
+internal fun main(): Int = G(A()).value() * 10 + G(B()).value()
 '@
     explicitOwner = @'
-class G<T : AnyRef>(val x: T) {
-    fun value(a: Int = pick(this.x)): Int = a
+internal class G<T : AnyRef>(internal val x: T) {
+    internal fun value(a: Int = pick(this.x)): Int = a
 }
-fun main(): Int = G(A()).value() * 10 + G(B()).value()
+internal fun main(): Int = G(A()).value() * 10 + G(B()).value()
 '@
     reordered = @'
-class G<T : AnyRef>(val x: T) {
-    fun same() = x
-    fun unused(): Int = 99
+internal class G<T : AnyRef>(internal val x: T) {
+    internal fun same() = x
+    internal fun unused(): Int = 99
 }
-fun main(): Int {
+internal fun main(): Int {
     val b = G(B())
     val a = G(A())
     return pick(a.same()) * 10 + pick(b.same())
 }
 '@
     methodType = @'
-class G<T : AnyRef>(val x: T) {
-    fun <V> route(v: V): Int = pick(x)
+internal class G<T : AnyRef>(internal val x: T) {
+    internal fun <V> route(v: V): Int = pick(x)
 }
-fun main(): Int = G(A()).route(1) * 10 + G(B()).route(1)
+internal fun main(): Int = G(A()).route(1) * 10 + G(B()).route(1)
 '@
     compatHash = @'
-class G<T : AnyRef, U : AnyRef>(val x: T, val y: U) {
-    fun noise(): Int = pick(y)
-    fun hashCode(): Int = pick(x)
-    fun equals(other: G<T,U>): Boolean = true
+internal class G<T : AnyRef, U : AnyRef>(internal val x: T, internal val y: U) {
+    internal fun noise(): Int = pick(y)
+    internal fun hashCode(): Int = pick(x)
+    internal fun equals(other: G<T,U>): Boolean = true
 }
-fun main(): Int {
+internal fun main(): Int {
     val c: AnyRef = G(B(), A())
     val b: AnyRef = G(A(), B())
     val a: AnyRef = G(A(), A())
@@ -154,11 +154,11 @@ fun main(): Int {
 }
 '@
     compat = @'
-class G<T : AnyRef, U : AnyRef>(val x: T, val y: U) {
-    fun equals(other: G<T, U>): Boolean = pick(other.x) == pick(x)
-    fun hashCode(): Int = pick(x)
+internal class G<T : AnyRef, U : AnyRef>(internal val x: T, internal val y: U) {
+    internal fun equals(other: G<T, U>): Boolean = pick(other.x) == pick(x)
+    internal fun hashCode(): Int = pick(x)
 }
-fun main(): Int {
+internal fun main(): Int {
     val a: AnyRef = G(A(), A())
     val b: AnyRef = G(A(), B())
     val c: AnyRef = G(B(), A())
@@ -169,12 +169,12 @@ fun main(): Int {
 }
 '@
     compatInline = @'
-inline fun <T : AnyRef> nested(x: T): Int = pick(x)
-class G<T : AnyRef>(val x: T) {
-    fun equals(other: G<T>): Boolean = nested(other.x) == nested(x)
-    fun hashCode(): Int = 0
+internal inline fun <T : AnyRef> nested(x: T): Int = pick(x)
+internal class G<T : AnyRef>(internal val x: T) {
+    internal fun equals(other: G<T>): Boolean = nested(other.x) == nested(x)
+    internal fun hashCode(): Int = 0
 }
-fun main(): Int {
+internal fun main(): Int {
     val a: AnyRef = G(A())
     val b: AnyRef = G(B())
     if (a == b || b == a) return 1
@@ -182,54 +182,54 @@ fun main(): Int {
 }
 '@
     controlSame = @'
-class G<T : AnyRef>(val x: T) {
-    fun same(): T = x
+internal class G<T : AnyRef>(internal val x: T) {
+    internal fun same(): T = x
 }
-fun main(): Int = pick(G(A()).same()) * 10 + pick(G(B()).same())
+internal fun main(): Int = pick(G(A()).same()) * 10 + pick(G(B()).same())
 '@
     controlInline = @'
-inline fun <T : AnyRef> nested(x: T): Int = pick(x)
-inline fun <T : AnyRef> route(x: T): Int = nested(x)
-fun main(): Int = route(A()) * 10 + route(B())
+internal inline fun <T : AnyRef> nested(x: T): Int = pick(x)
+internal inline fun <T : AnyRef> route(x: T): Int = nested(x)
+internal fun main(): Int = route(A()) * 10 + route(B())
 '@
     initField = @'
-class G<T : AnyRef>(val x: T) {
-    val value: Int = pick(x)
+internal class G<T : AnyRef>(internal val x: T) {
+    internal val value: Int = pick(x)
 }
-fun main(): Int = G(A()).value * 10 + G(B()).value
+internal fun main(): Int = G(A()).value * 10 + G(B()).value
 '@
     getter = @'
-class G<T : AnyRef>(val x: T) {
-    val value: Int get() = pick(x)
+internal class G<T : AnyRef>(internal val x: T) {
+    internal val value: Int get() = pick(x)
 }
-fun main(): Int = G(A()).value * 10 + G(B()).value
+internal fun main(): Int = G(A()).value * 10 + G(B()).value
 '@
     lambda = @'
-fun <T : AnyRef> route(x: T): Int {
+internal fun <T : AnyRef> route(x: T): Int {
     val f: () -> Int = { pick(x) }
     return f()
 }
-fun main(): Int = route(A()) * 10 + route(B())
+internal fun main(): Int = route(A()) * 10 + route(B())
 '@
     defaultarg = @'
-fun <T : AnyRef> route(x: T, y: Int = pick(x)): Int = y
-fun main(): Int = route(A()) * 10 + route(B())
+internal fun <T : AnyRef> route(x: T, y: Int = pick(x)): Int = y
+internal fun main(): Int = route(A()) * 10 + route(B())
 '@
     nestedInline = @'
-inline fun <T : AnyRef> nested(x: T): Int = pick(x)
-fun <T : AnyRef> route(x: T): Int = nested(x)
-fun main(): Int = route(A()) * 10 + route(B())
+internal inline fun <T : AnyRef> nested(x: T): Int = pick(x)
+internal fun <T : AnyRef> route(x: T): Int = nested(x)
+internal fun main(): Int = route(A()) * 10 + route(B())
 '@
     inferredMember = @'
-class G<T : AnyRef>(val x: T) {
-    fun same() = x
+internal class G<T : AnyRef>(internal val x: T) {
+    internal fun same() = x
 }
-fun main(): Int = pick(G(A()).same()) * 10 + pick(G(B()).same())
+internal fun main(): Int = pick(G(A()).same()) * 10 + pick(G(B()).same())
 '@
     boxed = @'
-class Box<T : AnyRef>(val x: T)
-fun <T : AnyRef> route(x: T): Int = pick(Box(x).x)
-fun main(): Int = route(A()) * 10 + route(B())
+internal class Box<T : AnyRef>(internal val x: T)
+internal fun <T : AnyRef> route(x: T): Int = pick(Box(x).x)
+internal fun main(): Int = route(A()) * 10 + route(B())
 '@
 }
 foreach ($name in $cases.Keys) {
@@ -241,13 +241,13 @@ foreach ($name in $cases.Keys) {
 }
 
 Write-PluginSource 'order.yk' @'
-var counter = 0
-fun inc(): Int {
+internal var counter = 0
+internal fun inc(): Int {
     counter += 1
     return counter
 }
-fun add(x: Int, y: Int = x + inc(), z: Int = y + inc()): Int = x * 100 + y * 10 + z
-fun main(): Int = add(x = inc())
+internal fun add(x: Int, y: Int = x + inc(), z: Int = y + inc()): Int = x * 100 + y * 10 + z
+internal fun main(): Int = add(x = inc())
 '@
 foreach ($mode in '--bytecode','--aot') {
     Invoke-PluginCase "default evaluation order $mode" 136 @('run',$mode,"$w/order.yk")
@@ -266,7 +266,7 @@ $cases = [ordered]@{
 }
 foreach($k in $cases.Keys) {
    $main = if($k -eq 'memberUsed') {'G(1).routeChecked()'} else {'7'}
-   Write-PluginSource "$k.yk" ("fun fixed(x: Int): Int = 7`n" + $cases[$k] + "`nfun main(): Int = $main")
+   Write-PluginSource "$k.yk" ("internal fun fixed(x: Int): Int = 7`n" + $cases[$k] + "`ninternal fun main(): Int = $main")
    Invoke-PluginCase "$k plain" 7 @('run','--bytecode',"$w/$k.yk")
    Invoke-PluginCase "$k check" 7 @('run','--bytecode',"--plugin=$w/check.dll","$w/$k.yk")
 }
@@ -287,7 +287,7 @@ $cases = [ordered]@{
  generic = @('public fun <T> evaluate(v: T): Int = data()','evaluate(1)')
 }
 foreach ($k in $cases.Keys) {
-    Write-PluginSource 'app/src/Main.yk' ("import liba.*`nfun main(): Int = " + $cases[$k][1])
+    Write-PluginSource 'app/src/Main.yk' ("import liba.*`ninternal fun main(): Int = " + $cases[$k][1])
     foreach ($name in 'a','b') {
         Write-PluginSource 'liba/src/Lib.yk' ("namespace liba`nimport liba.defs.$name as data`n" + $cases[$k][0])
         $value = if ($name -eq 'a') { 17 } else { 28 }
@@ -307,7 +307,7 @@ foreach ($k in $cases.Keys) {
 Write-PluginSource 'liba/src/Lib.yk' "namespace liba`nimport liba.defs.a as data`npublic inline fun evaluate(v: Int = data()): Int = v"
 foreach ($caller in 'matched','plain','shadow') {
     $extra = if ($caller -eq 'shadow') { 'fun data(): Int = 99' } elseif ($caller -eq 'matched') { 'import liba.defs.a as data' } else { '' }
-    Write-PluginSource 'app/src/Main.yk' "import liba.*`n$extra`nfun main(): Int = evaluate()"
+    Write-PluginSource 'app/src/Main.yk' "import liba.*`n$extra`ninternal fun main(): Int = evaluate()"
     foreach ($mode in '--bytecode','--aot') {
         Invoke-PluginCase "default $caller $mode" 17 @('run',$mode,"$w/app")
     }
@@ -320,10 +320,10 @@ public class Outer {
 }
 '@
 Write-PluginSource 'app/src/Main.yk' @'
-class Outer {
-    class Inner { fun ownerProbe(): Int = 2 }
+internal class Outer {
+    internal class Inner { internal fun ownerProbe(): Int = 2 }
 }
-fun main(): Int = 7
+internal fun main(): Int = 7
 '@
 Write-PluginSource 'liba/src/Lib.yk' 'namespace liba'
 Invoke-PluginCase 'nested owners' 7 @('run','--bytecode',"--plugin=$w/check.dll","$w/app")
@@ -336,7 +336,7 @@ public fun pick(v: AnyRef): Int = 3
 public fun pick(v: A): Int = 1
 public fun pick(v: B): Int = 2
 public inline fun <T : AnyRef> select(v: T): Int = pick(v)
-public class G<T : AnyRef,U : AnyRef>(val x: T, val y: U) {
+public class G<T : AnyRef,U : AnyRef>(internal val x: T, internal val y: U) {
     public fun equals(other: G<T,U>): Boolean = select(x) == select(other.x)
     public fun hashCode(): Int = 0
     public fun noise(): Int = pick(y)
@@ -345,7 +345,7 @@ public fun make(): AnyRef = G(A(),A())
 '@
 Write-PluginSource 'app/src/Main.yk' @'
 import liba.*
-fun main(): Int {
+internal fun main(): Int {
     val c: AnyRef = G(B(),A())
     val b: AnyRef = G(A(),B())
     val d: AnyRef = G(A(),A())
@@ -367,7 +367,7 @@ foreach ($lib in 'ykb','ykn') {
 Write-PluginSource 'liba/src/Defs.yk' "namespace liba.defs`npublic class A`npublic class B"
 $cross = [ordered]@{
  methodTest = @("public class G { public fun <T> test(v: AnyRef, m: T): Int = if (v is Data) 17 else 28 }`npublic inline fun evaluate(v: AnyRef): Int = G().test(v, 1)",'evaluate(A())',100)
- fieldTest = @("public class G<T>(val x: T, val v: AnyRef) { public val result: Int = if (v is Data) 17 else 28 }`npublic inline fun evaluate(v: AnyRef): Int = G(1, v).result",'evaluate(A())',100)
+ fieldTest = @("public class G<T>(internal val x: T, internal val v: AnyRef) { public val result: Int = if (v is Data) 17 else 28 }`npublic inline fun evaluate(v: AnyRef): Int = G(1, v).result",'evaluate(A())',100)
  aliasTest = @("public typealias Alias = Data`npublic inline fun evaluate(v: AnyRef): Int = if (v !is Alias) 28 else 17",'evaluate(A())',100)
  supplied = @("public fun draw(v: AnyRef, x: Int = if (v is Data) 17 else 28): Int = x`npublic inline fun evaluate(v: AnyRef): Int = draw(v, 17)",'evaluate(A())',17)
  omitted = @("public fun draw(v: AnyRef, x: Int = if (v is Data) 17 else 28): Int = x`npublic inline fun evaluate(v: AnyRef): Int = draw(v)",'evaluate(A())',100)
@@ -378,7 +378,7 @@ $cross = [ordered]@{
  genericTest = @("public fun <T> evaluate(v: AnyRef, marker: T): Int = if (v is Data) 17 else 28",'evaluate(A(), 0)',100)
 }
 foreach ($k in $cross.Keys) {
-    Write-PluginSource 'app/src/Main.yk' ("import liba.*`nimport liba.defs.A`nfun main(): Int = " + $cross[$k][1])
+    Write-PluginSource 'app/src/Main.yk' ("import liba.*`nimport liba.defs.A`ninternal fun main(): Int = " + $cross[$k][1])
     foreach ($name in 'A','B') {
         Write-PluginSource 'liba/src/Lib.yk' ("namespace liba`nimport liba.defs.$name as Data`n" + $cross[$k][0])
         $value = if ($name -eq 'a' -or $cross[$k][2] -eq 17) { 17 } else { 28 }
@@ -398,18 +398,18 @@ foreach ($k in $cross.Keys) {
     }
 }
 Write-PluginSource 'nested.yk' @"
-class Outer<T> {
-    class Mid {
-        class Inner<T>(val x: T, val y: T = x) {
-            val copy: T = y
-            fun duplicate(): Inner<T> = Inner(x)
-            fun <T> id(v: T): T = v
+internal class Outer<T> {
+    internal class Mid {
+        internal class Inner<T>(internal val x: T, internal val y: T = x) {
+            internal val copy: T = y
+            internal fun duplicate(): Inner<T> = Inner(x)
+            internal fun <T> id(v: T): T = v
         }
     }
 }
-class Other { class Inner<T>(val x: T) }
-class Unused { class Inner<T>(val x: T) }
-fun main(): Int {
+internal class Other { internal class Inner<T>(internal val x: T) }
+internal class Unused { internal class Inner<T>(internal val x: T) }
+internal fun main(): Int {
     val v: Outer.Mid.Inner<Int> = Outer.Mid.Inner(17)
     return v.id(Other.Inner<Int>(25).x) + v.duplicate().copy
 }
@@ -417,14 +417,14 @@ fun main(): Int {
 foreach ($mode in '--bytecode','--aot') {
     Invoke-PluginCase "nested templates $mode" 42 @('run',$mode,"$w/nested.yk")
 }
-Write-PluginSource 'app/src/Main.yk' "import liba.*`nimport liba.defs.A`nfun main(): Int = evaluate(A(), 0)"
+Write-PluginSource 'app/src/Main.yk' "import liba.*`nimport liba.defs.A`ninternal fun main(): Int = evaluate(A(), 0)"
 foreach ($alias in 'Data','Renamed') {
     $extra = if ($alias -eq 'Renamed') { "import liba.defs.B`nprivate fun noise(): Int = 99" } else { '' }
     Write-PluginSource 'liba/src/Lib.yk' "namespace liba`nimport liba.defs.A as $alias`n$extra`npublic fun <T> evaluate(v: $alias, marker: T): Int = if (v !is $alias) 28 else 17"
     Invoke-PluginCase "alias $alias" 0 @('build','--bytecode',"$w/app",'--out',"$w/$alias")
 }
 Invoke-PluginCase 'same declaration via renamed alias' 17 @("$bin/std.ykb","$w/Renamed/liba.ykb","$w/Data/app.ykb") "$bin/yani-host.exe"
-Write-PluginSource 'app/src/Main.yk' "import liba.*`nfun main(): Int = evaluate()"
+Write-PluginSource 'app/src/Main.yk' "import liba.*`ninternal fun main(): Int = evaluate()"
 foreach ($form in 'expression','block') {
     $body = if ($form -eq 'expression') { '= 17' } else { '{ return 28 }' }
     Write-PluginSource 'liba/src/Lib.yk' "namespace liba`npublic fun get(): Int $body`npublic inline fun evaluate(): Int = get()"
@@ -443,7 +443,7 @@ $outer = 'class Outer<T> { public class Inner<T>(public val x: T) { public fun <
 Write-PluginSource 'liba/src/Lib.yk' "namespace liba`npublic $outer"
 foreach ($q in 'liba.*','liba.Outer','liba.Outer as O') {
     $o = if ($q.EndsWith(' O')) { 'O' } else { 'Outer' }
-    Write-PluginSource 'app/src/Main.yk' "import $q`nfun main(): Int = $o.Inner(1).id(42)"
+    Write-PluginSource 'app/src/Main.yk' "import $q`ninternal fun main(): Int = $o.Inner(1).id(42)"
     foreach ($mode in '--bytecode','--aot') {
         Invoke-PluginCase "nested import $q $mode" 42 @('run',$mode,"$w/app")
     }

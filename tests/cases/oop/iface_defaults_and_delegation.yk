@@ -1,112 +1,112 @@
-interface Base {
-    val label: String
-    fun tag(): String = "Base($label)"
-    val upperTag: String
+internal interface Base {
+    internal val label: String
+    internal fun tag(): String = "Base($label)"
+    internal val upperTag: String
         get() = "[${tag()}]"
 }
 
-interface Left : Base {
-    fun ping(): String = "L:$label"
+internal interface Left : Base {
+    internal fun ping(): String = "L:$label"
 }
 
-interface Right : Base {
-    fun pong(): String = "R:$label"
+internal interface Right : Base {
+    internal fun pong(): String = "R:$label"
 }
 
 // 菱形继承同一祖先 Base.tag()，无冲突
-class Diamond(override val label: String) : Left, Right
+internal class Diamond(internal override val label: String) : Left, Right
 
 // 子接口覆盖默认方法
-interface Fancy : Base {
-    override fun tag(): String = "Fancy($label)"
+internal interface Fancy : Base {
+    internal override fun tag(): String = "Fancy($label)"
 }
 
-class FancyImpl(override val label: String) : Fancy
+internal class FancyImpl(internal override val label: String) : Fancy
 
 // 类委托：转发 Base + Left，且可局部 override
-class Wrapper(inner: Left) : Left by inner {
-    override fun ping(): String = "Wrapped(${superTag()})"
-    fun superTag(): String = tag()
+internal class Wrapper(inner: Left) : Left by inner {
+    internal override fun ping(): String = "Wrapped(${superTag()})"
+    internal fun superTag(): String = tag()
 }
 
 // 直接重写与委托转发都继承接口的运算符资格
-interface Offset {
-    operator fun invoke(n: Int): Int
+internal interface Offset {
+    internal operator fun invoke(n: Int): Int
 }
 
-class AddOffset(val step: Int) : Offset {
-    override fun invoke(n: Int): Int = n + step
+internal class AddOffset(internal val step: Int) : Offset {
+    internal override fun invoke(n: Int): Int = n + step
 }
 
-class ForwardOffset(inner: Offset) : Offset by inner
+internal class ForwardOffset(inner: Offset) : Offset by inner
 
 // 引用型属性委托
-class IntBoxDelegate(var v: Int) {
-    operator fun getValue(): Int = v
-    operator fun setValue(nv: Int) {
+internal class IntBoxDelegate(internal var v: Int) {
+    internal operator fun getValue(): Int = v
+    internal operator fun setValue(nv: Int) {
         v = nv
     }
 }
 
 // 值类型 struct 委托（含 mutating setValue）
-struct Vec2(var x: Int, var y: Int) {
-    mutating fun add(dx: Int, dy: Int) {
+internal struct Vec2(internal var x: Int, internal var y: Int) {
+    internal mutating fun add(dx: Int, dy: Int) {
         x += dx
         y += dy
     }
 }
 
-struct Vec2State(var cur: Vec2) {
-    operator fun getValue(): Vec2 = cur
-    mutating operator fun setValue(nv: Vec2) {
+internal struct Vec2State(internal var cur: Vec2) {
+    internal operator fun getValue(): Vec2 = cur
+    internal mutating operator fun setValue(nv: Vec2) {
         cur = nv
     }
 }
 
-val topReadOnly by IntBoxDelegate(10)
-var topVec by Vec2State(Vec2(1, 2))
+internal val topReadOnly by IntBoxDelegate(10)
+internal var topVec by Vec2State(Vec2(1, 2))
 
-class Holder(initVal: Int) {
-    var count by IntBoxDelegate(initVal)
-    var pos by Vec2State(Vec2(3, 4))
+internal class Holder(initVal: Int) {
+    internal var count by IntBoxDelegate(initVal)
+    internal var pos by Vec2State(Vec2(3, 4))
 }
 
 // 接口方法默认参数（引用前序参数与接口属性）及方法重载
-interface CalcIface {
-    val bias: Int
-    fun calc(a: Int, b: Int = a * 2 + bias): Int = a + b
-    fun selfCalc(x: Int): Int = calc(x)
-    fun fmt(x: Int): String = "I:$x"
-    fun fmt(s: String): String = "S:$s"
+internal interface CalcIface {
+    internal val bias: Int
+    internal fun calc(a: Int, b: Int = a * 2 + bias): Int = a + b
+    internal fun selfCalc(x: Int): Int = calc(x)
+    internal fun fmt(x: Int): String = "I:$x"
+    internal fun fmt(s: String): String = "S:$s"
 }
 
-class CalcImpl(override val bias: Int) : CalcIface
+internal class CalcImpl(internal override val bias: Int) : CalcIface
 
 // 两个位置分别来自不同接口，后一个默认值仍按原形参名引用第一个参数
-interface FirstArg { fun sum(x: Int = 10, y: Int): Int }
-interface LastArg { fun sum(value: Int, other: Int = value * 2): Int = value + other }
-interface Combined : LastArg, FirstArg
-class CombinedImpl : Combined
-class CombinedDelegate(inner: Combined) : Combined by inner
-class Reversed : FirstArg, LastArg {
-    override fun sum(first: Int, second: Int): Int = first + second
+internal interface FirstArg { internal fun sum(x: Int = 10, y: Int): Int }
+internal interface LastArg { internal fun sum(value: Int, other: Int = value * 2): Int = value + other }
+internal interface Combined : LastArg, FirstArg
+internal class CombinedImpl : Combined
+internal class CombinedDelegate(inner: Combined) : Combined by inner
+internal class Reversed : FirstArg, LastArg {
+    internal override fun sum(first: Int, second: Int): Int = first + second
 }
 
-fun <T> unchanged(value: T): T = value
-interface Pick<T> { fun pick(x: T, y: T = unchanged<T>(x)): T }
-interface PickLeft<T> : Pick<T> { override fun pick(a: T, b: T): T }
-interface PickRight<T> : Pick<T>
-class Picker<T> : PickLeft<T>, PickRight<T> {
-    override fun pick(first: T, second: T): T = second
+internal fun <T> unchanged(value: T): T = value
+internal interface Pick<T> { internal fun pick(x: T, y: T = unchanged<T>(x)): T }
+internal interface PickLeft<T> : Pick<T> { internal override fun pick(a: T, b: T): T }
+internal interface PickRight<T> : Pick<T>
+internal class Picker<T> : PickLeft<T>, PickRight<T> {
+    internal override fun pick(first: T, second: T): T = second
 }
 
-interface PickList<T> : Pick<List<T>> {
-    override fun pick(a: List<T>, b: List<T>): List<T> = b
+internal interface PickList<T> : Pick<List<T>> {
+    internal override fun pick(a: List<T>, b: List<T>): List<T> = b
 }
-class ListPicker<T> : PickList<T>
-class ForwardList<T>(val source: PickList<T>) : PickList<T> by source
+internal class ListPicker<T> : PickList<T>
+internal class ForwardList<T>(internal val source: PickList<T>) : PickList<T> by source
 
-fun main() {
+internal fun main() {
     val d = Diamond("d1")
     val db: Base = d
     println(d.tag())
@@ -179,8 +179,8 @@ fun main() {
     // 匿名对象成员属性委托（捕获外层局部变量）
     val seed = 30
     val anonHolder = object {
-        var p by IntBoxDelegate(seed)
-        fun bump(): Int {
+        internal var p by IntBoxDelegate(seed)
+        internal fun bump(): Int {
             p += 12
             return p
         }

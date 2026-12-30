@@ -33,7 +33,7 @@ extern "C" {
 
 /* 容器仍为 v1，清单与模板各自版本化，避免在当前包头下混入丢失挂起能力的旧节 */
 #define YK_YKLIB_MANIFEST_SEC_VERSION 2u
-#define YK_YKLIB_TYPED_HIR_SEC_VERSION 2u
+#define YK_YKLIB_TYPED_HIR_SEC_VERSION 3u
 
 /* .yklib 节类型与架构标记 */
 #define YK_YKLIB_SEC_MANIFEST_CONTRACT 1u

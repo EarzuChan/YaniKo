@@ -39,7 +39,7 @@ void bindTickInit(YkSpace* sp, const char* mod) {
 /* 在直接 VM 与 ykdev 两条路径上断言同一不兼容修改被静态拒绝且英文原因一致、候选零初始化、代数不变、后续合法编辑可恢复 */
 void expectRejectParity(const std::string& label, const std::string& mod, const std::string& v1, const std::string& badV2, const std::string& recoverV3, const std::string& mustContain, int32_t expectedBefore, int32_t expectedRecovered,
                         bool gcBefore = false, bool bindAddedVal = false) {
-    std::string tickDecl = "@Native(\"" + mod + ".tick_init\")\nfun tickInit(): Int\n";
+    std::string tickDecl = "@Native(\"" + mod + ".tick_init\")\ninternal fun tickInit(): Int\n";
     auto withHeader = [&](const std::string& body) {
         size_t nl = body.find('\n');
         if (body.rfind("namespace ", 0) == 0 && nl != std::string::npos) {
@@ -48,7 +48,7 @@ void expectRejectParity(const std::string& label, const std::string& mod, const 
         return tickDecl + "\n" + body;
     };
     std::string fullV1 = withHeader(v1);
-    std::string badWithInit = withHeader(badV2) + "\nval shouldNeverRun = tickInit()\n";
+    std::string badWithInit = withHeader(badV2) + "\ninternal val shouldNeverRun = tickInit()\n";
     std::string recWithInit = withHeader(recoverV3);
     std::string vmReason;
     std::string devReason;
@@ -133,28 +133,28 @@ void runPositiveMatrix() {
     std::string label = "B2 positive matrix";
     const std::string v1 = R"(namespace hsb_pos
 
-class Box(val v: Int) {
-    fun value(): Int = v + 1
+internal class Box(internal val v: Int) {
+    internal fun value(): Int = v + 1
 }
 
-fun helper(x: Int): Int = x * 2
+internal fun helper(x: Int): Int = x * 2
 
-var state: Int = 10
+internal var state: Int = 10
 
-fun makeUnique(): () -> Int {
+internal fun makeUnique(): () -> Int {
     val cap = 5
     return { cap + 1 }
 }
 
-fun makePair(): Int {
+internal fun makePair(): Int {
     val base = 3
     val f1: () -> Int = { base + 1 }
     val f2: () -> Int = { base + 2 }
     return f1() + f2()
 }
 
-val held = makeUnique()
-val box = Box(4)
+internal val held = makeUnique()
+internal val box = Box(4)
 
 public fun probe(): Int = helper(box.value()) + held() + state + makePair()
 public fun bumpState(delta: Int): Int {
@@ -165,31 +165,31 @@ public fun bumpState(delta: Int): Int {
     const std::string v2 = R"(namespace hsb_pos
 
 @Native("hsb_pos.extra_seed")
-val EXTRA_SEED: Int
+internal val EXTRA_SEED: Int
 
-class AddedType(val k: Int) {
-    fun get(): Int = k * 3
+internal class AddedType(internal val k: Int) {
+    internal fun get(): Int = k * 3
 }
 
-object ExtraObj {
-    val base: Int = 100
+internal object ExtraObj {
+    internal val base: Int = 100
 }
 
-class Box(val v: Int) {
-    fun value(): Int {
+internal class Box(internal val v: Int) {
+    internal fun value(): Int {
         val unused = 99
         return v + 10 + unused - unused
     }
-    fun nonVirtualExtra(): Int = v + 7
+    internal fun nonVirtualExtra(): Int = v + 7
 }
 
-fun helper(x: Int): Int = x * 3
-fun newHelper(x: Int): Int = x + 1
+internal fun helper(x: Int): Int = x * 3
+internal fun newHelper(x: Int): Int = x + 1
 
-var state: Int = 999
-val addedVal: Int = ExtraObj.base + EXTRA_SEED + AddedType(2).get()
+internal var state: Int = 999
+internal val addedVal: Int = ExtraObj.base + EXTRA_SEED + AddedType(2).get()
 
-fun makeUnique(): () -> Int {
+internal fun makeUnique(): () -> Int {
     val cap = 5
     val extraLocal = 123
     val distinctLam: (Int) -> Int = { d: Int -> d + extraLocal }
@@ -199,15 +199,15 @@ fun makeUnique(): () -> Int {
     return { cap + 20 }
 }
 
-fun makePair(): Int {
+internal fun makePair(): Int {
     val base = 3
     val f1: () -> Int = { base + 1 }
     val f2: () -> Int = { base + 2 }
     return f1() + f2()
 }
 
-val held = makeUnique()
-val box = Box(4)
+internal val held = makeUnique()
+internal val box = Box(4)
 
 public fun probe(): Int = helper(box.value()) + held() + state + makePair() + newHelper(0) + box.nonVirtualExtra()
 public fun bumpState(delta: Int): Int {
@@ -279,12 +279,13 @@ void runNegativeMatrix() {
                        "namespace hsb_df\nprivate fun dead(): Int = 8\npublic fun probe(): Int = 2\n", "function", 1, 2);
 
     // 2. 删除成员方法（0 存活对象且 GC 后）
-    expectRejectParity("B3 delete member no live obj", "hsb_dm", "namespace hsb_dm\nclass Item(val v: Int) { fun m(): Int = v }\npublic fun probe(): Int = 1\n", "namespace hsb_dm\nclass Item(val v: Int)\npublic fun probe(): Int = 1\n",
-                       "namespace hsb_dm\nclass Item(val v: Int) { fun m(): Int = v + 1 }\npublic fun probe(): Int = 2\n", "function", 1, 2, true);
+    expectRejectParity("B3 delete member no live obj", "hsb_dm", "namespace hsb_dm\ninternal class Item(internal val v: Int) { internal fun m(): Int = v }\npublic fun probe(): Int = 1\n",
+                       "namespace hsb_dm\ninternal class Item(internal val v: Int)\npublic fun probe(): Int = 1\n",
+                       "namespace hsb_dm\ninternal class Item(internal val v: Int) { internal fun m(): Int = v + 1 }\npublic fun probe(): Int = 2\n", "function", 1, 2, true);
 
     // 3. 删除未调用闭包 / Lambda
-    expectRejectParity("B3 delete unused lambda", "hsb_dl", "namespace hsb_dl\nfun unused(): Int { val f: () -> Int = { 5 }; return f() }\npublic fun probe(): Int = 1\n",
-                       "namespace hsb_dl\nfun unused(): Int = 5\npublic fun probe(): Int = 1\n", "namespace hsb_dl\nfun unused(): Int { val f: () -> Int = { 6 }; return f() }\npublic fun probe(): Int = 2\n",
+    expectRejectParity("B3 delete unused lambda", "hsb_dl", "namespace hsb_dl\ninternal fun unused(): Int { val f: () -> Int = { 5 }; return f() }\npublic fun probe(): Int = 1\n",
+                       "namespace hsb_dl\ninternal fun unused(): Int = 5\npublic fun probe(): Int = 1\n", "namespace hsb_dl\ninternal fun unused(): Int { val f: () -> Int = { 6 }; return f() }\npublic fun probe(): Int = 2\n",
                        "cannot match or deleted anonymous lambda", 1, 2, true);
 
     // 4. 删除局部函数
@@ -292,119 +293,142 @@ void runNegativeMatrix() {
                        "namespace hsb_dlf\npublic fun probe(): Int { fun loc(): Int = 4; return loc() }\n", "cannot match or deleted local function", 3, 4);
 
     // 5. 删除局部名义类型
-    expectRejectParity("B3 delete local nominal", "hsb_dlt", "namespace hsb_dlt\npublic fun probe(): Int { class Loc(val v: Int); return Loc(3).v }\n", "namespace hsb_dlt\npublic fun probe(): Int = 3\n",
-                       "namespace hsb_dlt\npublic fun probe(): Int { class Loc(val v: Int); return Loc(4).v }\n", "type", 3, 4);
+    expectRejectParity("B3 delete local nominal", "hsb_dlt", "namespace hsb_dlt\npublic fun probe(): Int { class Loc(internal val v: Int); return Loc(3).v }\n", "namespace hsb_dlt\npublic fun probe(): Int = 3\n",
+                       "namespace hsb_dlt\npublic fun probe(): Int { class Loc(internal val v: Int); return Loc(4).v }\n", "type", 3, 4);
 
     // 6. 删除匿名对象表达式
-    expectRejectParity("B3 delete anon object", "hsb_dao", "namespace hsb_dao\ninterface G { fun v(): Int }\npublic fun probe(): Int { val o = object : G { override fun v(): Int = 3 }; return o.v() }\n",
-                       "namespace hsb_dao\ninterface G { fun v(): Int }\npublic fun probe(): Int = 3\n",
-                       "namespace hsb_dao\ninterface G { fun v(): Int }\npublic fun probe(): Int { val o = object : G { override fun v(): Int = 4 }; return o.v() }\n", "anonymous object expression", 3, 4);
+    expectRejectParity("B3 delete anon object", "hsb_dao", "namespace hsb_dao\ninternal interface G { internal fun v(): Int }\npublic fun probe(): Int { val o = object : G { internal override fun v(): Int = 3 }; return o.v() }\n",
+                       "namespace hsb_dao\ninternal interface G { internal fun v(): Int }\npublic fun probe(): Int = 3\n",
+                       "namespace hsb_dao\ninternal interface G { internal fun v(): Int }\npublic fun probe(): Int { val o = object : G { internal override fun v(): Int = 4 }; return o.v() }\n", "anonymous object expression", 3, 4);
 
     // 7. 删除顶层变量
-    expectRejectParity("B3 delete global", "hsb_dg", "namespace hsb_dg\nvar dead: Int = 9\npublic fun probe(): Int = 1\n", "namespace hsb_dg\npublic fun probe(): Int = 1\n",
-                       "namespace hsb_dg\nvar dead: Int = 9\npublic fun probe(): Int = 2\n", "cannot delete existing top-level variable", 1, 2);
+    expectRejectParity("B3 delete global", "hsb_dg", "namespace hsb_dg\ninternal var dead: Int = 9\npublic fun probe(): Int = 1\n", "namespace hsb_dg\npublic fun probe(): Int = 1\n",
+                       "namespace hsb_dg\ninternal var dead: Int = 9\npublic fun probe(): Int = 2\n", "cannot delete existing top-level variable", 1, 2);
 
     // 8. 删除未初始化单例
-    expectRejectParity("B3 delete uninit singleton", "hsb_ds", "namespace hsb_ds\nobject NeverUsed { val v: Int = 5 }\npublic fun probe(): Int = 1\n", "namespace hsb_ds\npublic fun probe(): Int = 1\n",
-                       "namespace hsb_ds\nobject NeverUsed { val v: Int = 6 }\npublic fun probe(): Int = 2\n", "cannot delete existing type", 1, 2, true);
+    expectRejectParity("B3 delete uninit singleton", "hsb_ds", "namespace hsb_ds\ninternal object NeverUsed { internal val v: Int = 5 }\npublic fun probe(): Int = 1\n", "namespace hsb_ds\npublic fun probe(): Int = 1\n",
+                       "namespace hsb_ds\ninternal object NeverUsed { internal val v: Int = 6 }\npublic fun probe(): Int = 2\n", "cannot delete existing type", 1, 2, true);
 
     // 9. 改变顶层变量 val <-> var
-    expectRejectParity("B3 global val to var", "hsb_gv", "namespace hsb_gv\nval g: Int = 5\npublic fun probe(): Int = g\n", "namespace hsb_gv\nvar g: Int = 5\npublic fun probe(): Int = g\n",
-                       "namespace hsb_gv\nval g: Int = 5\npublic fun probe(): Int = g + 1\n", "incompatible type or kind change", 5, 6);
+    expectRejectParity("B3 global val to var", "hsb_gv", "namespace hsb_gv\ninternal val g: Int = 5\npublic fun probe(): Int = g\n", "namespace hsb_gv\ninternal var g: Int = 5\npublic fun probe(): Int = g\n",
+                       "namespace hsb_gv\ninternal val g: Int = 5\npublic fun probe(): Int = g + 1\n", "incompatible type or kind change", 5, 6);
 
     // 10. 改变见证槽绑定（x is A -> x is B）
-    expectRejectParity("B3 witness slot change", "hsb_ws", "namespace hsb_ws\nclass Tag(val n: Int)\nfun <A : AnyRef, B : AnyRef> check(x: AnyRef): Boolean = x is A\npublic fun probe(): Int = if (check<String, Tag>(\"a\")) 1 else 0\n",
-                       "namespace hsb_ws\nclass Tag(val n: Int)\nfun <A : AnyRef, B : AnyRef> check(x: AnyRef): Boolean = x is B\npublic fun probe(): Int = if (check<String, Tag>(\"a\")) 1 else 0\n",
-                       "namespace hsb_ws\nclass Tag(val n: Int)\nfun <A : AnyRef, B : AnyRef> check(x: AnyRef): Boolean = x is A\npublic fun probe(): Int = if (check<String, Tag>(\"a\")) 2 else 0\n", "signature", 1, 2);
+    expectRejectParity("B3 witness slot change", "hsb_ws",
+                       "namespace hsb_ws\ninternal class Tag(internal val n: Int)\ninternal fun <A : AnyRef, B : AnyRef> check(x: AnyRef): Boolean = x is A\npublic fun probe(): Int = if (check<String, Tag>(\"a\")) 1 else 0\n",
+                       "namespace hsb_ws\ninternal class Tag(internal val n: Int)\ninternal fun <A : AnyRef, B : AnyRef> check(x: AnyRef): Boolean = x is B\npublic fun probe(): Int = if (check<String, Tag>(\"a\")) 1 else 0\n",
+                       "namespace hsb_ws\ninternal class Tag(internal val n: Int)\ninternal fun <A : AnyRef, B : AnyRef> check(x: AnyRef): Boolean = x is A\npublic fun probe(): Int = if (check<String, Tag>(\"a\")) 2 else 0\n", "signature",
+                       1, 2);
 
     // 11. 改变接口集合
-    expectRejectParity("B3 interface set change", "hsb_is", "namespace hsb_is\ninterface Ia { fun a(): Int }\nclass Impl : Ia { override fun a(): Int = 1 }\npublic fun probe(): Int = Impl().a()\n",
-                       "namespace hsb_is\ninterface Ia { fun a(): Int }\ninterface Ib { fun b(): Int }\nclass Impl : Ia, Ib { override fun a(): Int = 1; override fun b(): Int = 2 }\npublic fun probe(): Int = Impl().a()\n",
-                       "namespace hsb_is\ninterface Ia { fun a(): Int }\nclass Impl : Ia { override fun a(): Int = 2 }\npublic fun probe(): Int = Impl().a()\n", "layout", 1, 2);
+    expectRejectParity("B3 interface set change", "hsb_is", "namespace hsb_is\ninternal interface Ia { internal fun a(): Int }\ninternal class Impl : Ia { internal override fun a(): Int = 1 }\npublic fun probe(): Int = Impl().a()\n",
+                       "namespace hsb_is\ninternal interface Ia { internal fun a(): Int }\ninternal interface Ib { internal fun b(): Int }\ninternal class Impl : Ia, Ib { internal override fun a(): Int = 1; internal override fun b(): Int "
+                       "= 2 }\npublic fun probe(): Int = Impl().a()\n",
+                       "namespace hsb_is\ninternal interface Ia { internal fun a(): Int }\ninternal class Impl : Ia { internal override fun a(): Int = 2 }\npublic fun probe(): Int = Impl().a()\n", "layout", 1, 2);
+
+    // 新增未特化的实现也会破坏已编译的穷尽性证明，新增独立类型仍可接受
+    const std::string sealed = "namespace hsb_sealed\nsealed interface Event\nclass Known : Event\n";
+    expectRejectParity("sealed hierarchy", "hsb_sealed", sealed + "fun probe(): Int = 1\n", sealed + "class More<T> : Event\nfun probe(): Int = 1\n", sealed + "class Independent\nfun probe(): Int = 2\n", "interface contract", 1, 2);
+
+    const std::string generic = "namespace hsb_template\nsealed interface Event<T>\nclass Known<T> : Event<T>\n";
+    expectRejectParity("sealed template", "hsb_template", generic + "fun probe(): Int = 1\n", generic + "class More<T> : Event<T>\nfun probe(): Int = 1\n", generic + "fun probe(): Int = 2\n", "interface contract", 1, 2);
+    const std::string read = "namespace hsb_public\nfun probe(): Int = 1\n";
+    expectRejectParity("public by default", "hsb_public", read + "fun other(): Int = 1\n", read + "internal fun other(): Int = 1\n", "namespace hsb_public\npublic fun probe(): Int = 2\npublic fun other(): Int = 1\n", "visibility", 1, 2);
+
+    expectRejectParity("published internal", "hsb_public", read + "fun other(): Int = 1\n", read + "@PublishedApi internal fun other(): Int = 1\n", "namespace hsb_public\nfun probe(): Int = 2\nfun other(): Int = 1\n", "visibility", 1, 2);
+
+    const std::string property = "namespace hsb_prop\ninterface View { var n: Int\n";
+    expectRejectParity("interface setter", "hsb_prop", property + "}\nfun probe(): Int = 1\n", property + "internal set }\nfun probe(): Int = 1\n", property + "public set }\nfun probe(): Int = 2\n", "interface contract", 1, 2);
 
     // 12. 改变接口槽位顺序
-    expectRejectParity("B3 interface slot order", "hsb_io", "namespace hsb_io\ninterface Ia { fun a(): Int; fun b(): Int }\nclass Impl : Ia { override fun a(): Int = 1; override fun b(): Int = 2 }\npublic fun probe(): Int = Impl().a()\n",
-                       "namespace hsb_io\ninterface Ia { fun b(): Int; fun a(): Int }\nclass Impl : Ia { override fun b(): Int = 2; override fun a(): Int = 1 }\npublic fun probe(): Int = Impl().a()\n",
-                       "namespace hsb_io\ninterface Ia { fun a(): Int; fun b(): Int }\nclass Impl : Ia { override fun a(): Int = 3; override fun b(): Int = 2 }\npublic fun probe(): Int = Impl().a()\n",
-                       "incompatible interface contract change", 1, 3);
+    expectRejectParity(
+        "B3 interface slot order", "hsb_io",
+        "namespace hsb_io\ninternal interface Ia { internal fun a(): Int; internal fun b(): Int }\ninternal class Impl : Ia { internal override fun a(): Int = 1; internal override fun b(): Int = 2 }\npublic fun probe(): Int = Impl().a()\n",
+        "namespace hsb_io\ninternal interface Ia { internal fun b(): Int; internal fun a(): Int }\ninternal class Impl : Ia { internal override fun b(): Int = 2; internal override fun a(): Int = 1 }\npublic fun probe(): Int = Impl().a()\n",
+        "namespace hsb_io\ninternal interface Ia { internal fun a(): Int; internal fun b(): Int }\ninternal class Impl : Ia { internal override fun a(): Int = 3; internal override fun b(): Int = 2 }\npublic fun probe(): Int = Impl().a()\n",
+        "incompatible interface contract change", 1, 3);
 
     // 13. 泛型分派拆分改变（0 存活对象且 GC 后）
-    expectRejectParity("B3 generic split change", "hsb_gs", "namespace hsb_gs\nfun tag(x: AnyRef): Int = 2\nclass Split<T : AnyRef>(val v: T) { fun run(): Int = tag(v) }\npublic fun probe(): Int = Split<String>(\"a\").run()\n",
-                       "namespace hsb_gs\nfun tag(x: AnyRef): Int = 2\nfun tag(x: String): Int = 1\nclass Split<T : AnyRef>(val v: T) { fun run(): Int = tag(v) }\npublic fun probe(): Int = Split<String>(\"a\").run()\n",
-                       "namespace hsb_gs\nfun tag(x: AnyRef): Int = 2\nclass Split<T : AnyRef>(val v: T) { fun run(): Int = tag(v) }\npublic fun probe(): Int = Split<String>(\"a\").run() + 1\n", "cannot delete existing type 'Split<*>'", 2,
-                       3, true);
+    expectRejectParity("B3 generic split change", "hsb_gs",
+                       "namespace hsb_gs\ninternal fun tag(x: AnyRef): Int = 2\ninternal class Split<T : AnyRef>(internal val v: T) { internal fun run(): Int = tag(v) }\npublic fun probe(): Int = Split<String>(\"a\").run()\n",
+                       "namespace hsb_gs\ninternal fun tag(x: AnyRef): Int = 2\ninternal fun tag(x: String): Int = 1\ninternal class Split<T : AnyRef>(internal val v: T) { internal fun run(): Int = tag(v) }\npublic fun probe(): Int = "
+                       "Split<String>(\"a\").run()\n",
+                       "namespace hsb_gs\ninternal fun tag(x: AnyRef): Int = 2\ninternal class Split<T : AnyRef>(internal val v: T) { internal fun run(): Int = tag(v) }\npublic fun probe(): Int = Split<String>(\"a\").run() + 1\n",
+                       "cannot delete existing type 'Split<*>'", 2, 3, true);
 }
 
 void runAnonymousAndCaptureMatrix() {
     // 枚举变体和具体类型见证都参与判定，即使两个闭包的值类型与调用目标相同
     auto checkSwap = [](const std::string& label, const std::string& declarations, const std::string& a, const std::string& b) {
         auto source = [&](const std::string& first, const std::string& second) {
-            return "namespace hsb_test\n" + declarations + "\nfun mk(): () -> Int {\n    val f: () -> Int = { " + first + " }\n    val g: () -> Int = { " + second + " }\n    return f\n}\nval held = mk()\npublic fun probe(): Int = held()";
+            return "namespace hsb_test\n" + declarations + "\ninternal fun mk(): () -> Int {\n    val f: () -> Int = { " + first + " }\n    val g: () -> Int = { " + second +
+                   " }\n    return f\n}\ninternal val held = mk()\npublic fun probe(): Int = held()";
         };
         expectRejectParity(label, "hsb_test", source(a, b) + "\n", source(b, a) + "\n", source(a, b) + " + 10\n", "ambiguous", 1, 11);
     };
-    const std::string colors = "enum Color { Red, Green }\nval c = Color.Red";
+    const std::string colors = "internal enum Color { Red, Green }\ninternal val c = Color.Red";
     checkSwap("B4 enum test", colors, "if (c is Red) 1 else 2", "if (c is Green) 1 else 2");
     checkSwap("B4 enum when", colors, "when (c) { is Red -> 1; else -> 2 }", "when (c) { is Green -> 1; else -> 2 }");
-    checkSwap("B4 witness", "class Item(val id: Int)\nfun <T: AnyRef> check(o: AnyRef): Int = if (o is T) 1 else 2", "check<String>(\"x\")", "check<Item>(\"x\")");
+    checkSwap("B4 witness", "internal class Item(internal val id: Int)\ninternal fun <T: AnyRef> check(o: AnyRef): Int = if (o is T) 1 else 2", "check<String>(\"x\")", "check<Item>(\"x\")");
 
     // 同签名同捕获的闭包只在写操作上不同，互换后不能让旧回调执行相反操作
     for (bool incDec : {false, true}) {
         auto source = [incDec](bool swapped) {
             std::string plus = incDec ? "n++" : "n += 1";
             std::string minus = incDec ? "n--" : "n -= 1";
-            std::string src = "namespace hsb_op\nfun mk(): () -> Int {\n";
+            std::string src = "namespace hsb_op\ninternal fun mk(): () -> Int {\n";
             src += "    val f: () -> Int = { var n = 4; " + (swapped ? minus : plus) + "; n }\n";
             src += "    val g: () -> Int = { var n = 4; " + (swapped ? plus : minus) + "; n }\n";
-            return src + "    return f\n}\nval held = mk()\npublic fun probe(): Int = held()";
+            return src + "    return f\n}\ninternal val held = mk()\npublic fun probe(): Int = held()";
         };
         expectRejectParity(incDec ? "B4 reorder inc/dec" : "B4 reorder compound assignments", "hsb_op", source(false) + "\n", source(true) + "\n", source(false) + " + 10\n", "ambiguous", 5, 15);
     }
 
     // 初始化器创建闭包时只引用后声明的顶层变量，实际读取发生在模块就绪之后
     {
-        const std::string head = "namespace hsb_forward\nfun take(f: () -> Int, g: () -> Int): () -> Int = f\n";
-        const std::string tail = "val x: Int = 1\nval y: Int = 2\npublic fun probe(): Int = held()";
-        const std::string original = head + "val held = take({ x }, { y })\n" + tail;
-        const std::string swapped = head + "val held = take({ y }, { x })\n" + tail;
+        const std::string head = "namespace hsb_forward\ninternal fun take(f: () -> Int, g: () -> Int): () -> Int = f\n";
+        const std::string tail = "internal val x: Int = 1\ninternal val y: Int = 2\npublic fun probe(): Int = held()";
+        const std::string original = head + "internal val held = take({ x }, { y })\n" + tail;
+        const std::string swapped = head + "internal val held = take({ y }, { x })\n" + tail;
         expectRejectParity("B4 reorder forward global reads", "hsb_forward", original + "\n", swapped + "\n", original + " + 10\n", "ambiguous", 1, 11, true);
     }
 
     // 1. 同签名同捕获 Lambda 前置插入新 Lambda -> 歧义拒绝
-    expectRejectParity("B4 insert before same-sig lambda", "hsb_li", "namespace hsb_li\nfun mk(): Int { val c = 1; val f: () -> Int = { c + 1 }; return f() }\npublic fun probe(): Int = mk()\n",
-                       "namespace hsb_li\nfun mk(): Int { val c = 1; val g: () -> Int = { c + 99 }; val f: () -> Int = { c + 1 }; return g() + f() }\npublic fun probe(): Int = mk()\n",
-                       "namespace hsb_li\nfun mk(): Int { val c = 1; val f: () -> Int = { c + 2 }; return f() }\npublic fun probe(): Int = mk()\n", "ambiguous", 2, 3);
+    expectRejectParity("B4 insert before same-sig lambda", "hsb_li", "namespace hsb_li\ninternal fun mk(): Int { val c = 1; val f: () -> Int = { c + 1 }; return f() }\npublic fun probe(): Int = mk()\n",
+                       "namespace hsb_li\ninternal fun mk(): Int { val c = 1; val g: () -> Int = { c + 99 }; val f: () -> Int = { c + 1 }; return g() + f() }\npublic fun probe(): Int = mk()\n",
+                       "namespace hsb_li\ninternal fun mk(): Int { val c = 1; val f: () -> Int = { c + 2 }; return f() }\npublic fun probe(): Int = mk()\n", "ambiguous", 2, 3);
 
     // 2. 两个同签名同捕获 Lambda 重排 -> 歧义拒绝
-    expectRejectParity("B4 reorder same-sig lambdas", "hsb_lr", "namespace hsb_lr\nfun mk(): Int { val c = 1; val f1: () -> Int = { c + 1 }; val f2: () -> Int = { c + 2 }; return f1() * 10 + f2() }\npublic fun probe(): Int = mk()\n",
-                       "namespace hsb_lr\nfun mk(): Int { val c = 1; val f1: () -> Int = { c + 2 }; val f2: () -> Int = { c + 1 }; return f1() * 10 + f2() }\npublic fun probe(): Int = mk()\n",
-                       "namespace hsb_lr\nfun mk(): Int { val c = 1; val f1: () -> Int = { c + 1 }; val f2: () -> Int = { c + 2 }; return f1() * 10 + f2() }\npublic fun probe(): Int = mk() + 1\n", "ambiguous", 23, 24);
+    expectRejectParity("B4 reorder same-sig lambdas", "hsb_lr",
+                       "namespace hsb_lr\ninternal fun mk(): Int { val c = 1; val f1: () -> Int = { c + 1 }; val f2: () -> Int = { c + 2 }; return f1() * 10 + f2() }\npublic fun probe(): Int = mk()\n",
+                       "namespace hsb_lr\ninternal fun mk(): Int { val c = 1; val f1: () -> Int = { c + 2 }; val f2: () -> Int = { c + 1 }; return f1() * 10 + f2() }\npublic fun probe(): Int = mk()\n",
+                       "namespace hsb_lr\ninternal fun mk(): Int { val c = 1; val f1: () -> Int = { c + 1 }; val f2: () -> Int = { c + 2 }; return f1() * 10 + f2() }\npublic fun probe(): Int = mk() + 1\n", "ambiguous", 23, 24);
 
     // 3. 删除一对中的一个 Lambda -> 拒绝
-    expectRejectParity("B4 delete one lambda", "hsb_ld", "namespace hsb_ld\nfun mk(): Int { val c = 1; val f1: () -> Int = { c + 1 }; val f2: () -> Int = { c + 2 }; return f1() + f2() }\npublic fun probe(): Int = mk()\n",
-                       "namespace hsb_ld\nfun mk(): Int { val c = 1; val f1: () -> Int = { c + 1 }; return f1() }\npublic fun probe(): Int = mk()\n",
-                       "namespace hsb_ld\nfun mk(): Int { val c = 1; val f1: () -> Int = { c + 1 }; val f2: () -> Int = { c + 2 }; return f1() + f2() }\npublic fun probe(): Int = mk() + 1\n", "ambiguous", 5, 6);
+    expectRejectParity("B4 delete one lambda", "hsb_ld", "namespace hsb_ld\ninternal fun mk(): Int { val c = 1; val f1: () -> Int = { c + 1 }; val f2: () -> Int = { c + 2 }; return f1() + f2() }\npublic fun probe(): Int = mk()\n",
+                       "namespace hsb_ld\ninternal fun mk(): Int { val c = 1; val f1: () -> Int = { c + 1 }; return f1() }\npublic fun probe(): Int = mk()\n",
+                       "namespace hsb_ld\ninternal fun mk(): Int { val c = 1; val f1: () -> Int = { c + 1 }; val f2: () -> Int = { c + 2 }; return f1() + f2() }\npublic fun probe(): Int = mk() + 1\n", "ambiguous", 5, 6);
 
     // 4. 捕获来源改变但类型和大小相同（a: Int -> b: Int）
-    expectRejectParity("B4 capture source change", "hsb_cs", "namespace hsb_cs\nfun mk(): Int { val a = 1; val b = 2; val f: () -> Int = { a }; return f() }\npublic fun probe(): Int = mk()\n",
-                       "namespace hsb_cs\nfun mk(): Int { val a = 1; val b = 2; val f: () -> Int = { b }; return f() }\npublic fun probe(): Int = mk()\n",
-                       "namespace hsb_cs\nfun mk(): Int { val a = 1; val b = 2; val f: () -> Int = { a + 10 }; return f() }\npublic fun probe(): Int = mk()\n", "cannot match or deleted anonymous lambda", 1, 11);
+    expectRejectParity("B4 capture source change", "hsb_cs", "namespace hsb_cs\ninternal fun mk(): Int { val a = 1; val b = 2; val f: () -> Int = { a }; return f() }\npublic fun probe(): Int = mk()\n",
+                       "namespace hsb_cs\ninternal fun mk(): Int { val a = 1; val b = 2; val f: () -> Int = { b }; return f() }\npublic fun probe(): Int = mk()\n",
+                       "namespace hsb_cs\ninternal fun mk(): Int { val a = 1; val b = 2; val f: () -> Int = { a + 10 }; return f() }\npublic fun probe(): Int = mk()\n", "cannot match or deleted anonymous lambda", 1, 11);
 
     // 5. 同名变量遮蔽改变（shadowRank 0 -> 1）
-    expectRejectParity("B4 shadowRank change", "hsb_sr", "namespace hsb_sr\nfun mk(): Int { val x = 1; val f: () -> Int = { x }; return f() }\npublic fun probe(): Int = mk()\n",
-                       "namespace hsb_sr\nfun mk(): Int { val x = 1; val r = { val x = 2; val f: () -> Int = { x }; f() }(); return r + x }\npublic fun probe(): Int = mk()\n",
-                       "namespace hsb_sr\nfun mk(): Int { val x = 1; val f: () -> Int = { x + 5 }; return f() }\npublic fun probe(): Int = mk()\n", "cannot match or deleted anonymous lambda", 1, 6);
+    expectRejectParity("B4 shadowRank change", "hsb_sr", "namespace hsb_sr\ninternal fun mk(): Int { val x = 1; val f: () -> Int = { x }; return f() }\npublic fun probe(): Int = mk()\n",
+                       "namespace hsb_sr\ninternal fun mk(): Int { val x = 1; val r = { val x = 2; val f: () -> Int = { x }; f() }(); return r + x }\npublic fun probe(): Int = mk()\n",
+                       "namespace hsb_sr\ninternal fun mk(): Int { val x = 1; val f: () -> Int = { x + 5 }; return f() }\npublic fun probe(): Int = mk()\n", "cannot match or deleted anonymous lambda", 1, 6);
 
     // 6. val 捕获与 varbox (var) 捕获改变
-    expectRejectParity("B4 val to varbox capture", "hsb_vb", "namespace hsb_vb\nfun mk(): Int { val x = 1; val f: () -> Int = { x }; return f() }\npublic fun probe(): Int = mk()\n",
-                       "namespace hsb_vb\nfun mk(): Int { var x = 1; x = 2; val f: () -> Int = { x }; return f() }\npublic fun probe(): Int = mk()\n",
-                       "namespace hsb_vb\nfun mk(): Int { val x = 1; val f: () -> Int = { x + 4 }; return f() }\npublic fun probe(): Int = mk()\n", "cannot match or deleted anonymous lambda", 1, 5);
+    expectRejectParity("B4 val to varbox capture", "hsb_vb", "namespace hsb_vb\ninternal fun mk(): Int { val x = 1; val f: () -> Int = { x }; return f() }\npublic fun probe(): Int = mk()\n",
+                       "namespace hsb_vb\ninternal fun mk(): Int { var x = 1; x = 2; val f: () -> Int = { x }; return f() }\npublic fun probe(): Int = mk()\n",
+                       "namespace hsb_vb\ninternal fun mk(): Int { val x = 1; val f: () -> Int = { x + 4 }; return f() }\npublic fun probe(): Int = mk()\n", "cannot match or deleted anonymous lambda", 1, 5);
 
     // 7. 嵌套 Lambda（外层改体允许；内层捕获改变拒绝）
     {
         std::string label = "B4 nested lambda";
-        const std::string v1 = "namespace hsb_nl\nfun mk(): () -> Int { val a = 2; val b = 3; return { val g: () -> Int = { a + 1 }; g() + 10 } }\nval h = mk()\npublic fun probe(): Int = h()\n";
-        const std::string v2Ok = "namespace hsb_nl\nfun mk(): () -> Int { val a = 2; val b = 3; return { val g: () -> Int = { a + 5 }; g() + 20 } }\nval h = mk()\npublic fun probe(): Int = h()\n";
+        const std::string v1 = "namespace hsb_nl\ninternal fun mk(): () -> Int { val a = 2; val b = 3; return { val g: () -> Int = { a + 1 }; g() + 10 } }\ninternal val h = mk()\npublic fun probe(): Int = h()\n";
+        const std::string v2Ok = "namespace hsb_nl\ninternal fun mk(): () -> Int { val a = 2; val b = 3; return { val g: () -> Int = { a + 5 }; g() + 20 } }\ninternal val h = mk()\npublic fun probe(): Int = h()\n";
         YkSpace* sp = hosttest::newVmSpace();
         HOST_REQUIRE(hosttest::loadVm(sp, "hsb_nl", v1) == YK_OK);
         HOST_EXPECT(hosttest::callInt(sp, "hsb_nl", "probe") == 13, label + " before");
@@ -412,17 +436,19 @@ void runAnonymousAndCaptureMatrix() {
         HOST_EXPECT(hosttest::callInt(sp, "hsb_nl", "probe") == 27, label + " after");
         HOST_REQUIRE(yk_space_destroy(sp) == YK_OK);
 
-        expectRejectParity("B4 nested capture change", "hsb_nc", "namespace hsb_nc\nfun mk(): () -> Int { val a = 2; val b = 3; return { val g: () -> Int = { a + 1 }; g() } }\nval h = mk()\npublic fun probe(): Int = h()\n",
-                           "namespace hsb_nc\nfun mk(): () -> Int { val a = 2; val b = 3; return { val g: () -> Int = { b + 1 }; g() } }\nval h = mk()\npublic fun probe(): Int = h()\n",
-                           "namespace hsb_nc\nfun mk(): () -> Int { val a = 2; val b = 3; return { val g: () -> Int = { a + 8 }; g() } }\nval h = mk()\npublic fun probe(): Int = h()\n", "cannot match or deleted anonymous lambda", 3, 10);
+        expectRejectParity(
+            "B4 nested capture change", "hsb_nc", "namespace hsb_nc\ninternal fun mk(): () -> Int { val a = 2; val b = 3; return { val g: () -> Int = { a + 1 }; g() } }\ninternal val h = mk()\npublic fun probe(): Int = h()\n",
+            "namespace hsb_nc\ninternal fun mk(): () -> Int { val a = 2; val b = 3; return { val g: () -> Int = { b + 1 }; g() } }\ninternal val h = mk()\npublic fun probe(): Int = h()\n",
+            "namespace hsb_nc\ninternal fun mk(): () -> Int { val a = 2; val b = 3; return { val g: () -> Int = { a + 8 }; g() } }\ninternal val h = mk()\npublic fun probe(): Int = h()\n", "cannot match or deleted anonymous lambda", 3, 10);
     }
 
     // 8. SAM Lambda（唯一改体允许；前置插入同签名 SAM 拒绝）
     {
         std::string label = "B4 sam lambda";
-        const std::string v1 = "namespace hsb_sam\nfun interface Adder { fun add(x: Int): Int }\nfun use(a: Adder, v: Int): Int = a.add(v)\nfun mk(): Int { val c = 5; return use({ x: Int -> x + c }, 2) }\npublic fun probe(): Int = mk()\n";
-        const std::string v2Ok =
-            "namespace hsb_sam\nfun interface Adder { fun add(x: Int): Int }\nfun use(a: Adder, v: Int): Int = a.add(v)\nfun mk(): Int { val c = 5; return use({ x: Int -> x * 2 + c }, 2) }\npublic fun probe(): Int = mk()\n";
+        const std::string v1 = "namespace hsb_sam\ninternal fun interface Adder { internal fun add(x: Int): Int }\ninternal fun use(a: Adder, v: Int): Int = a.add(v)\ninternal fun mk(): Int { val c = 5; return use({ x: Int -> x + c }, 2) "
+                               "}\npublic fun probe(): Int = mk()\n";
+        const std::string v2Ok = "namespace hsb_sam\ninternal fun interface Adder { internal fun add(x: Int): Int }\ninternal fun use(a: Adder, v: Int): Int = a.add(v)\ninternal fun mk(): Int { val c = 5; return use({ x: Int -> x * 2 + c "
+                                 "}, 2) }\npublic fun probe(): Int = mk()\n";
         YkSpace* sp = hosttest::newVmSpace();
         HOST_REQUIRE(hosttest::loadVm(sp, "hsb_sam", v1) == YK_OK);
         HOST_EXPECT(hosttest::callInt(sp, "hsb_sam", "probe") == 7, label + " before");
@@ -431,18 +457,23 @@ void runAnonymousAndCaptureMatrix() {
         HOST_REQUIRE(yk_space_destroy(sp) == YK_OK);
 
         expectRejectParity("B4 sam insert before", "hsb_si",
-                           "namespace hsb_si\nfun interface Adder { fun add(x: Int): Int }\nfun use(a: Adder, v: Int): Int = a.add(v)\nfun mk(): Int { val c = 5; return use({ x: Int -> x + c }, 2) }\npublic fun probe(): Int = mk()\n",
-                           "namespace hsb_si\nfun interface Adder { fun add(x: Int): Int }\nfun use(a: Adder, v: Int): Int = a.add(v)\nfun mk(): Int { val c = 5; return use({ x: Int -> x + c + 1 }, 1) + use({ x: Int -> x + c }, 2) "
+                           "namespace hsb_si\ninternal fun interface Adder { internal fun add(x: Int): Int }\ninternal fun use(a: Adder, v: Int): Int = a.add(v)\ninternal fun mk(): Int { val c = 5; return use({ x: Int -> x + c }, 2) "
                            "}\npublic fun probe(): Int = mk()\n",
-                           "namespace hsb_si\nfun interface Adder { fun add(x: Int): Int }\nfun use(a: Adder, v: Int): Int = a.add(v)\nfun mk(): Int { val c = 5; return use({ x: Int -> x + c + 3 }, 2) }\npublic fun probe(): Int = mk()\n",
+                           "namespace hsb_si\ninternal fun interface Adder { internal fun add(x: Int): Int }\ninternal fun use(a: Adder, v: Int): Int = a.add(v)\ninternal fun mk(): Int { val c = 5; return use({ x: Int -> x + c + 1 }, 1) + "
+                           "use({ x: Int -> x + c }, 2) "
+                           "}\npublic fun probe(): Int = mk()\n",
+                           "namespace hsb_si\ninternal fun interface Adder { internal fun add(x: Int): Int }\ninternal fun use(a: Adder, v: Int): Int = a.add(v)\ninternal fun mk(): Int { val c = 5; return use({ x: Int -> x + c + 3 }, 2) "
+                           "}\npublic fun probe(): Int = mk()\n",
                            "ambiguous", 7, 10);
     }
 
     // 9. 对象表达式（唯一改体允许；重排同签名同捕获对象表达式拒绝）
     {
         std::string label = "B4 object expression";
-        const std::string v1 = "namespace hsb_obj\ninterface G { fun v(): Int }\nfun mk(): G { val c = 3; return object : G { override fun v(): Int = c + 1 } }\nval h = mk()\npublic fun probe(): Int = h.v()\n";
-        const std::string v2Ok = "namespace hsb_obj\ninterface G { fun v(): Int }\nfun mk(): G { val c = 3; return object : G { override fun v(): Int = c + 10 } }\nval h = mk()\npublic fun probe(): Int = h.v()\n";
+        const std::string v1 =
+            "namespace hsb_obj\ninternal interface G { internal fun v(): Int }\ninternal fun mk(): G { val c = 3; return object : G { internal override fun v(): Int = c + 1 } }\ninternal val h = mk()\npublic fun probe(): Int = h.v()\n";
+        const std::string v2Ok =
+            "namespace hsb_obj\ninternal interface G { internal fun v(): Int }\ninternal fun mk(): G { val c = 3; return object : G { internal override fun v(): Int = c + 10 } }\ninternal val h = mk()\npublic fun probe(): Int = h.v()\n";
         YkSpace* sp = hosttest::newVmSpace();
         HOST_REQUIRE(hosttest::loadVm(sp, "hsb_obj", v1) == YK_OK);
         HOST_EXPECT(hosttest::callInt(sp, "hsb_obj", "probe") == 4, label + " before");
@@ -451,11 +482,14 @@ void runAnonymousAndCaptureMatrix() {
         HOST_REQUIRE(yk_space_destroy(sp) == YK_OK);
 
         expectRejectParity("B4 reorder object exprs", "hsb_or",
-                           "namespace hsb_or\ninterface G { fun v(): Int }\nfun mk(): Int { val c = 1; val a = object : G { override fun v(): Int = c + 1 }; val b = object : G { override fun v(): Int = c + 2 }; return a.v() * 10 + b.v() "
+                           "namespace hsb_or\ninternal interface G { internal fun v(): Int }\ninternal fun mk(): Int { val c = 1; val a = object : G { internal override fun v(): Int = c + 1 }; val b = object : G { internal override fun "
+                           "v(): Int = c + 2 }; return a.v() * 10 + b.v() "
                            "}\npublic fun probe(): Int = mk()\n",
-                           "namespace hsb_or\ninterface G { fun v(): Int }\nfun mk(): Int { val c = 1; val a = object : G { override fun v(): Int = c + 2 }; val b = object : G { override fun v(): Int = c + 1 }; return a.v() * 10 + b.v() "
+                           "namespace hsb_or\ninternal interface G { internal fun v(): Int }\ninternal fun mk(): Int { val c = 1; val a = object : G { internal override fun v(): Int = c + 2 }; val b = object : G { internal override fun "
+                           "v(): Int = c + 1 }; return a.v() * 10 + b.v() "
                            "}\npublic fun probe(): Int = mk()\n",
-                           "namespace hsb_or\ninterface G { fun v(): Int }\nfun mk(): Int { val c = 1; val a = object : G { override fun v(): Int = c + 1 }; val b = object : G { override fun v(): Int = c + 2 }; return a.v() * 10 + b.v() "
+                           "namespace hsb_or\ninternal interface G { internal fun v(): Int }\ninternal fun mk(): Int { val c = 1; val a = object : G { internal override fun v(): Int = c + 1 }; val b = object : G { internal override fun "
+                           "v(): Int = c + 2 }; return a.v() * 10 + b.v() "
                            "}\npublic fun probe(): Int = mk() + 1\n",
                            "ambiguous", 23, 24);
     }
@@ -477,71 +511,94 @@ void runSharedGenericParamOriginMatrix() {
 
     // 1. 六审原反例 write：泛型函数推断局部 x = a -> x = b 并写入 Cell<B>
     {
-        const std::string head = "namespace hsb_w2w\nclass Item(val id: Int)\nclass Cell<T>(var v: T)\n";
-        const std::string tail = "val cell = Cell<Item>(Item(1))\nval held = make<String, Item>(\"x\", Item(1), cell)\nfun read(): Item = cell.v\npublic fun probe(): Int { held(); val o: AnyRef = read(); return if (o is String) 99 else if "
+        const std::string head = "namespace hsb_w2w\ninternal class Item(internal val id: Int)\ninternal class Cell<T>(internal var v: T)\n";
+        const std::string tail = "internal val cell = Cell<Item>(Item(1))\ninternal val held = make<String, Item>(\"x\", Item(1), cell)\ninternal fun read(): Item = cell.v\npublic fun probe(): Int { held(); val o: AnyRef = read(); return "
+                                 "if (o is String) 99 else if "
                                  "(o is Item) 2 else 0 }\n";
-        const std::string v1 = head + "fun <A: AnyRef, B: AnyRef> make(a: A, b: B, c: Cell<B>): () -> Int { val x = a; val y = b; return { val u: AnyRef = x; val w: AnyRef = y; c.v = y; 0 } }\n" + tail;
-        const std::string v2 = head + "fun <A: AnyRef, B: AnyRef> make(a: A, b: B, c: Cell<B>): () -> Int { val x = b; val y = b; return { val u: AnyRef = x; val w: AnyRef = y; c.v = x; 0 } }\n" + tail;
-        const std::string v3 = head + "fun <A: AnyRef, B: AnyRef> make(a: A, b: B, c: Cell<B>): () -> Int { val x = a; val y = b; return { val u: AnyRef = x; val w: AnyRef = y; c.v = y; 0 } }\n" +
-                               "val cell = Cell<Item>(Item(1))\nval held = make<String, Item>(\"x\", Item(1), cell)\nfun read(): Item = cell.v\npublic fun probe(): Int { held(); val o: AnyRef = read(); return if (o is Item) 3 else 0 }\n";
+        const std::string v1 = head + "internal fun <A: AnyRef, B: AnyRef> make(a: A, b: B, c: Cell<B>): () -> Int { val x = a; val y = b; return { val u: AnyRef = x; val w: AnyRef = y; c.v = y; 0 } }\n" + tail;
+        const std::string v2 = head + "internal fun <A: AnyRef, B: AnyRef> make(a: A, b: B, c: Cell<B>): () -> Int { val x = b; val y = b; return { val u: AnyRef = x; val w: AnyRef = y; c.v = x; 0 } }\n" + tail;
+        const std::string v3 = head + "internal fun <A: AnyRef, B: AnyRef> make(a: A, b: B, c: Cell<B>): () -> Int { val x = a; val y = b; return { val u: AnyRef = x; val w: AnyRef = y; c.v = y; 0 } }\n" +
+                               "internal val cell = Cell<Item>(Item(1))\ninternal val held = make<String, Item>(\"x\", Item(1), cell)\ninternal fun read(): Item = cell.v\npublic fun probe(): Int { held(); val o: AnyRef = read(); return if "
+                               "(o is Item) 3 else 0 }\n";
         expectRejectWithFresh("W02 write generic func capture", "hsb_w2w", v1, v2, v3, 2, 2, 3, "lambda");
     }
 
     // 2. 六审原反例 write2：泛型类方法推断局部 x = a -> x = b 并写入 Cell<B>
     {
-        const std::string head = "namespace hsb_w2w2\nclass Item(val id: Int)\nclass Cell<T>(var v: T)\n";
-        const std::string tail = "val cell = Cell<Item>(Item(1))\nval held = T<String, Item>(\"x\", Item(1), cell).make()\nfun read(): Item = cell.v\npublic fun probe(): Int { held(); val o: AnyRef = read(); return if (o is String) 99 "
+        const std::string head = "namespace hsb_w2w2\ninternal class Item(internal val id: Int)\ninternal class Cell<T>(internal var v: T)\n";
+        const std::string tail = "internal val cell = Cell<Item>(Item(1))\ninternal val held = T<String, Item>(\"x\", Item(1), cell).make()\ninternal fun read(): Item = cell.v\npublic fun probe(): Int { held(); val o: AnyRef = read(); "
+                                 "return if (o is String) 99 "
                                  "else if (o is Item) 2 else 0 }\n";
-        const std::string v1 = head + "class T<A: AnyRef, B: AnyRef>(val a: A, val b: B, val c: Cell<B>) { fun make(): () -> Int { val x = a; val y = b; return { val u: AnyRef = x; val w: AnyRef = y; c.v = y; 0 } } }\n" + tail;
-        const std::string v2 = head + "class T<A: AnyRef, B: AnyRef>(val a: A, val b: B, val c: Cell<B>) { fun make(): () -> Int { val x = b; val y = b; return { val u: AnyRef = x; val w: AnyRef = y; c.v = x; 0 } } }\n" + tail;
+        const std::string v1 =
+            head +
+            "internal class T<A: AnyRef, B: AnyRef>(internal val a: A, internal val b: B, internal val c: Cell<B>) { internal fun make(): () -> Int { val x = a; val y = b; return { val u: AnyRef = x; val w: AnyRef = y; c.v = y; 0 } } }\n" +
+            tail;
+        const std::string v2 =
+            head +
+            "internal class T<A: AnyRef, B: AnyRef>(internal val a: A, internal val b: B, internal val c: Cell<B>) { internal fun make(): () -> Int { val x = b; val y = b; return { val u: AnyRef = x; val w: AnyRef = y; c.v = x; 0 } } }\n" +
+            tail;
         const std::string v3 =
-            head + "class T<A: AnyRef, B: AnyRef>(val a: A, val b: B, val c: Cell<B>) { fun make(): () -> Int { val x = a; val y = b; return { val u: AnyRef = x; val w: AnyRef = y; c.v = y; 0 } } }\n" +
-            "val cell = Cell<Item>(Item(1))\nval held = T<String, Item>(\"x\", Item(1), cell).make()\nfun read(): Item = cell.v\npublic fun probe(): Int { held(); val o: AnyRef = read(); return if (o is Item) 3 else 0 }\n";
+            head +
+            "internal class T<A: AnyRef, B: AnyRef>(internal val a: A, internal val b: B, internal val c: Cell<B>) { internal fun make(): () -> Int { val x = a; val y = b; return { val u: AnyRef = x; val w: AnyRef = y; c.v = y; 0 } } }\n" +
+            "internal val cell = Cell<Item>(Item(1))\ninternal val held = T<String, Item>(\"x\", Item(1), cell).make()\ninternal fun read(): Item = cell.v\npublic fun probe(): Int { held(); val o: AnyRef = read(); return if (o is Item) 3 "
+            "else 0 }\n";
         expectRejectWithFresh("W02 write2 generic method capture", "hsb_w2w2", v1, v2, v3, 2, 2, 3, "lambda");
     }
 
     // 3. 六审原反例 generic：共享泛型函数返回类型从 A 改为 B
     {
-        const std::string head = "namespace hsb_w2g\nclass Item(val id: Int)\n";
-        const std::string v1 = head + "fun <A: AnyRef, B: AnyRef> get(a: A, b: B): A = a\npublic fun probe(): Int = if ((get<String, Item>(\"x\", Item(1)) as AnyRef) is Item) 2 else 1\n";
-        const std::string v2 = head + "fun <A: AnyRef, B: AnyRef> get(a: A, b: B): B = b\npublic fun probe(): Int = if ((get<String, Item>(\"x\", Item(1)) as AnyRef) is Item) 2 else 1\n";
-        const std::string v3 = head + "fun <A: AnyRef, B: AnyRef> get(a: A, b: B): A = a\npublic fun probe(): Int = if ((get<String, Item>(\"x\", Item(1)) as AnyRef) is Item) 2 else 3\n";
+        const std::string head = "namespace hsb_w2g\ninternal class Item(internal val id: Int)\n";
+        const std::string v1 = head + "internal fun <A: AnyRef, B: AnyRef> get(a: A, b: B): A = a\npublic fun probe(): Int = if ((get<String, Item>(\"x\", Item(1)) as AnyRef) is Item) 2 else 1\n";
+        const std::string v2 = head + "internal fun <A: AnyRef, B: AnyRef> get(a: A, b: B): B = b\npublic fun probe(): Int = if ((get<String, Item>(\"x\", Item(1)) as AnyRef) is Item) 2 else 1\n";
+        const std::string v3 = head + "internal fun <A: AnyRef, B: AnyRef> get(a: A, b: B): A = a\npublic fun probe(): Int = if ((get<String, Item>(\"x\", Item(1)) as AnyRef) is Item) 2 else 3\n";
         expectRejectWithFresh("W02 generic return A->B", "hsb_w2g", v1, v2, v3, 2, 1, 3, "signature");
     }
 
     // 4. 六审原反例 method：泛型类方法返回类型从 A 改为 B
     {
-        const std::string head = "namespace hsb_w2m\nclass Item(val id: Int)\n";
-        const std::string v1 = head + "class T<A, B>(val a: A, val b: B) { fun read(): A = a }\nval t = T<String, Item>(\"x\", Item(1))\npublic fun probe(): Int = if ((t.read() as AnyRef) is Item) 2 else 1\n";
-        const std::string v2 = head + "class T<A, B>(val a: A, val b: B) { fun read(): B = b }\nval t = T<String, Item>(\"x\", Item(1))\npublic fun probe(): Int = if ((t.read() as AnyRef) is Item) 2 else 1\n";
-        const std::string v3 = head + "class T<A, B>(val a: A, val b: B) { fun read(): A = a }\nval t = T<String, Item>(\"x\", Item(1))\npublic fun probe(): Int = if ((t.read() as AnyRef) is Item) 2 else 3\n";
+        const std::string head = "namespace hsb_w2m\ninternal class Item(internal val id: Int)\n";
+        const std::string v1 =
+            head + "internal class T<A, B>(internal val a: A, internal val b: B) { internal fun read(): A = a }\ninternal val t = T<String, Item>(\"x\", Item(1))\npublic fun probe(): Int = if ((t.read() as AnyRef) is Item) 2 else 1\n";
+        const std::string v2 =
+            head + "internal class T<A, B>(internal val a: A, internal val b: B) { internal fun read(): B = b }\ninternal val t = T<String, Item>(\"x\", Item(1))\npublic fun probe(): Int = if ((t.read() as AnyRef) is Item) 2 else 1\n";
+        const std::string v3 =
+            head + "internal class T<A, B>(internal val a: A, internal val b: B) { internal fun read(): A = a }\ninternal val t = T<String, Item>(\"x\", Item(1))\npublic fun probe(): Int = if ((t.read() as AnyRef) is Item) 2 else 3\n";
         expectRejectWithFresh("W02 method return A->B", "hsb_w2m", v1, v2, v3, 2, 1, 3, "signature");
     }
 
     // 5. 同实参 <String, String> 下的逻辑参数位置变化（same）与泛型类拥有泛型方法返回 A->B
     {
         const std::string head = "namespace hsb_w2s\n";
-        const std::string v1 = head + "fun <A: AnyRef, B: AnyRef> make(a: A, b: B): () -> AnyRef { val x = a; return { x } }\nval held = make<String, String>(\"x\", \"y\")\npublic fun probe(): Int = if (held() == \"y\") 2 else 1\n";
-        const std::string v2 = head + "fun <A: AnyRef, B: AnyRef> make(a: A, b: B): () -> AnyRef { val x = b; return { x } }\nval held = make<String, String>(\"x\", \"y\")\npublic fun probe(): Int = if (held() == \"y\") 2 else 1\n";
-        const std::string v3 = head + "fun <A: AnyRef, B: AnyRef> make(a: A, b: B): () -> AnyRef { val x = a; return { x } }\nval held = make<String, String>(\"x\", \"y\")\npublic fun probe(): Int = if (held() == \"x\") 3 else 1\n";
+        const std::string v1 =
+            head + "internal fun <A: AnyRef, B: AnyRef> make(a: A, b: B): () -> AnyRef { val x = a; return { x } }\ninternal val held = make<String, String>(\"x\", \"y\")\npublic fun probe(): Int = if (held() == \"y\") 2 else 1\n";
+        const std::string v2 =
+            head + "internal fun <A: AnyRef, B: AnyRef> make(a: A, b: B): () -> AnyRef { val x = b; return { x } }\ninternal val held = make<String, String>(\"x\", \"y\")\npublic fun probe(): Int = if (held() == \"y\") 2 else 1\n";
+        const std::string v3 =
+            head + "internal fun <A: AnyRef, B: AnyRef> make(a: A, b: B): () -> AnyRef { val x = a; return { x } }\ninternal val held = make<String, String>(\"x\", \"y\")\npublic fun probe(): Int = if (held() == \"x\") 3 else 1\n";
         expectRejectWithFresh("W02 same concrete args A->B", "hsb_w2s", v1, v2, v3, 2, 1, 3, "lambda");
     }
     {
-        const std::string head = "namespace hsb_w2om\nclass Item(val id: Int)\n";
-        const std::string v1 = head + "class Outer<A: AnyRef>(val a: A) { fun <B: AnyRef> pick(b: B): A = a }\nval o = Outer<String>(\"x\")\npublic fun probe(): Int = if ((o.pick<Item>(Item(1)) as AnyRef) is Item) 2 else 1\n";
-        const std::string v2 = head + "class Outer<A: AnyRef>(val a: A) { fun <B: AnyRef> pick(b: B): B = b }\nval o = Outer<String>(\"x\")\npublic fun probe(): Int = if ((o.pick<Item>(Item(1)) as AnyRef) is Item) 2 else 1\n";
-        const std::string v3 = head + "class Outer<A: AnyRef>(val a: A) { fun <B: AnyRef> pick(b: B): A = a }\nval o = Outer<String>(\"x\")\npublic fun probe(): Int = if ((o.pick<Item>(Item(1)) as AnyRef) is Item) 2 else 3\n";
+        const std::string head = "namespace hsb_w2om\ninternal class Item(internal val id: Int)\n";
+        const std::string v1 =
+            head +
+            "internal class Outer<A: AnyRef>(internal val a: A) { internal fun <B: AnyRef> pick(b: B): A = a }\ninternal val o = Outer<String>(\"x\")\npublic fun probe(): Int = if ((o.pick<Item>(Item(1)) as AnyRef) is Item) 2 else 1\n";
+        const std::string v2 =
+            head +
+            "internal class Outer<A: AnyRef>(internal val a: A) { internal fun <B: AnyRef> pick(b: B): B = b }\ninternal val o = Outer<String>(\"x\")\npublic fun probe(): Int = if ((o.pick<Item>(Item(1)) as AnyRef) is Item) 2 else 1\n";
+        const std::string v3 =
+            head +
+            "internal class Outer<A: AnyRef>(internal val a: A) { internal fun <B: AnyRef> pick(b: B): A = a }\ninternal val o = Outer<String>(\"x\")\npublic fun probe(): Int = if ((o.pick<Item>(Item(1)) as AnyRef) is Item) 2 else 3\n";
         expectRejectWithFresh("W02 owner/method param A->B", "hsb_w2om", v1, v2, v3, 2, 1, 3, "signature");
     }
     // 6. 正例：共享泛型方法体兼容更新且不改变签名与捕获逻辑类型（含多实例共存）
     {
-        const std::string v1 = "namespace hsb_w2ok\nclass Item(val id: Int)\nclass T<A: AnyRef, B: AnyRef>(val a: A, val b: B) { fun read(): A = a\n fun tag(): Int = 1 }\n"
-                               "val t1 = T<String, Item>(\"x\", Item(1))\nval t2 = T<Item, String>(Item(2), \"y\")\n"
-                               "fun <A: AnyRef, B: AnyRef> get(a: A, b: B): A = a\n"
+        const std::string v1 = "namespace hsb_w2ok\ninternal class Item(internal val id: Int)\ninternal class T<A: AnyRef, B: AnyRef>(internal val a: A, internal val b: B) { internal fun read(): A = a\n internal fun tag(): Int = 1 }\n"
+                               "internal val t1 = T<String, Item>(\"x\", Item(1))\ninternal val t2 = T<Item, String>(Item(2), \"y\")\n"
+                               "internal fun <A: AnyRef, B: AnyRef> get(a: A, b: B): A = a\n"
                                "public fun probe(): Int = t1.tag() + t2.tag() + (if ((get<String, Item>(\"s\", Item(3)) as AnyRef) is String) 10 else 0)\n";
-        const std::string v2 = "namespace hsb_w2ok\nclass Item(val id: Int)\nclass T<A: AnyRef, B: AnyRef>(val a: A, val b: B) { fun read(): A = a\n fun tag(): Int = 5 }\n"
-                               "val t1 = T<String, Item>(\"x\", Item(1))\nval t2 = T<Item, String>(Item(2), \"y\")\n"
-                               "fun <A: AnyRef, B: AnyRef> get(a: A, b: B): A { val tmp = a; return tmp }\n"
+        const std::string v2 = "namespace hsb_w2ok\ninternal class Item(internal val id: Int)\ninternal class T<A: AnyRef, B: AnyRef>(internal val a: A, internal val b: B) { internal fun read(): A = a\n internal fun tag(): Int = 5 }\n"
+                               "internal val t1 = T<String, Item>(\"x\", Item(1))\ninternal val t2 = T<Item, String>(Item(2), \"y\")\n"
+                               "internal fun <A: AnyRef, B: AnyRef> get(a: A, b: B): A { val tmp = a; return tmp }\n"
                                "public fun probe(): Int = t1.tag() + t2.tag() + (if ((get<String, Item>(\"s\", Item(3)) as AnyRef) is String) 20 else 0)\n";
         YkSpace* sp = hosttest::newVmSpace();
         HOST_REQUIRE(hosttest::loadVm(sp, "hsb_w2ok", v1) == YK_OK);
@@ -556,9 +613,9 @@ void runSharedGenericParamOriginMatrix() {
 void runCaptureAndBoundRefOriginMatrix() {
     // 1. sibling2：两个 if/else 分支均声明同名 x，交换哪支捕获 x
     {
-        const std::string v1 = "namespace hsb_w3s2\nfun mk(p: Boolean): () -> Int { if (p) { val x = 1; return { x } } else { val x = 2; return { 7 } } }\nval held = mk(true)\npublic fun probe(): Int = held()\n";
-        const std::string v2 = "namespace hsb_w3s2\nfun mk(p: Boolean): () -> Int { if (p) { val x = 1; return { 7 } } else { val x = 2; return { x + 100 } } }\nval held = mk(true)\npublic fun probe(): Int = held()\n";
-        const std::string v3 = "namespace hsb_w3s2\nfun mk(p: Boolean): () -> Int { if (p) { val x = 1; return { x + 10 } } else { val x = 2; return { 7 } } }\nval held = mk(true)\npublic fun probe(): Int = held()\n";
+        const std::string v1 = "namespace hsb_w3s2\ninternal fun mk(p: Boolean): () -> Int { if (p) { val x = 1; return { x } } else { val x = 2; return { 7 } } }\ninternal val held = mk(true)\npublic fun probe(): Int = held()\n";
+        const std::string v2 = "namespace hsb_w3s2\ninternal fun mk(p: Boolean): () -> Int { if (p) { val x = 1; return { 7 } } else { val x = 2; return { x + 100 } } }\ninternal val held = mk(true)\npublic fun probe(): Int = held()\n";
+        const std::string v3 = "namespace hsb_w3s2\ninternal fun mk(p: Boolean): () -> Int { if (p) { val x = 1; return { x + 10 } } else { val x = 2; return { 7 } } }\ninternal val held = mk(true)\npublic fun probe(): Int = held()\n";
         {
             YkSpace* sp = hosttest::newVmSpace();
             HOST_REQUIRE(hosttest::loadVm(sp, "hsb_w3s2", v2) == YK_OK);
@@ -570,27 +627,31 @@ void runCaptureAndBoundRefOriginMatrix() {
 
     // 2. sibling：兄弟作用域 Lambda 与函数引用互换
     {
-        const std::string v1 = "namespace hsb_w3s1\nfun other(): Int = 7\nfun mk(p: Boolean): () -> Int { if (p) { val x = 1; return { x } } else { val x = 2; return ::other } }\nval held = mk(true)\npublic fun probe(): Int = held()\n";
-        const std::string v2 =
-            "namespace hsb_w3s1\nfun other(): Int = 7\nfun mk(p: Boolean): () -> Int { if (p) { val x = 1; return ::other } else { val x = 2; return { x + 100 } } }\nval held = mk(true)\npublic fun probe(): Int = held()\n";
-        const std::string v3 =
-            "namespace hsb_w3s1\nfun other(): Int = 7\nfun mk(p: Boolean): () -> Int { if (p) { val x = 1; return { x + 20 } } else { val x = 2; return ::other } }\nval held = mk(true)\npublic fun probe(): Int = held()\n";
+        const std::string v1 = "namespace hsb_w3s1\ninternal fun other(): Int = 7\ninternal fun mk(p: Boolean): () -> Int { if (p) { val x = 1; return { x } } else { val x = 2; return ::other } }\ninternal val held = mk(true)\npublic fun "
+                               "probe(): Int = held()\n";
+        const std::string v2 = "namespace hsb_w3s1\ninternal fun other(): Int = 7\ninternal fun mk(p: Boolean): () -> Int { if (p) { val x = 1; return ::other } else { val x = 2; return { x + 100 } } }\ninternal val held = "
+                               "mk(true)\npublic fun probe(): Int = held()\n";
+        const std::string v3 = "namespace hsb_w3s1\ninternal fun other(): Int = 7\ninternal fun mk(p: Boolean): () -> Int { if (p) { val x = 1; return { x + 20 } } else { val x = 2; return ::other } }\ninternal val held = mk(true)\npublic "
+                               "fun probe(): Int = held()\n";
         expectRejectParity("W03 sibling lambda vs fref", "hsb_w3s1", v1, v2, v3, "lambda", 1, 21);
     }
 
     // 3. when 兄弟分支同名变量捕获来源变更
     {
-        const std::string v1 = "namespace hsb_w3w\nfun mk(k: Int): () -> Int { return when (k) { 1 -> { val x = 1; { x } }\n else -> { val x = 2; { 7 } } } }\nval held = mk(1)\npublic fun probe(): Int = held()\n";
-        const std::string v2 = "namespace hsb_w3w\nfun mk(k: Int): () -> Int { return when (k) { 1 -> { val x = 1; { 7 } }\n else -> { val x = 2; { x + 100 } } } }\nval held = mk(1)\npublic fun probe(): Int = held()\n";
-        const std::string v3 = "namespace hsb_w3w\nfun mk(k: Int): () -> Int { return when (k) { 1 -> { val x = 1; { x + 30 } }\n else -> { val x = 2; { 7 } } } }\nval held = mk(1)\npublic fun probe(): Int = held()\n";
+        const std::string v1 = "namespace hsb_w3w\ninternal fun mk(k: Int): () -> Int { return when (k) { 1 -> { val x = 1; { x } }\n else -> { val x = 2; { 7 } } } }\ninternal val held = mk(1)\npublic fun probe(): Int = held()\n";
+        const std::string v2 = "namespace hsb_w3w\ninternal fun mk(k: Int): () -> Int { return when (k) { 1 -> { val x = 1; { 7 } }\n else -> { val x = 2; { x + 100 } } } }\ninternal val held = mk(1)\npublic fun probe(): Int = held()\n";
+        const std::string v3 = "namespace hsb_w3w\ninternal fun mk(k: Int): () -> Int { return when (k) { 1 -> { val x = 1; { x + 30 } }\n else -> { val x = 2; { 7 } } } }\ninternal val held = mk(1)\npublic fun probe(): Int = held()\n";
         expectRejectParity("W03 when sibling branches", "hsb_w3w", v1, v2, v3, "lambda", 1, 31);
     }
 
     // 4. bound / boundok：绑定方法引用 a::get -> b::get 拒绝；保持 a::get 仅改 get 方法体允许
     {
-        const std::string v1 = "namespace hsb_w3b\nclass C(val n: Int) { fun get(): Int = n }\nfun mk(): () -> Int { val a = C(1); val b = C(2); return a::get }\nval held = mk()\npublic fun probe(): Int = held()\n";
-        const std::string v2Bad = "namespace hsb_w3b\nclass C(val n: Int) { fun get(): Int = n + 100 }\nfun mk(): () -> Int { val a = C(1); val b = C(2); return b::get }\nval held = mk()\npublic fun probe(): Int = held()\n";
-        const std::string v2Ok = "namespace hsb_w3b\nclass C(val n: Int) { fun get(): Int = n + 100 }\nfun mk(): () -> Int { val a = C(1); val b = C(2); return a::get }\nval held = mk()\npublic fun probe(): Int = held()\n";
+        const std::string v1 = "namespace hsb_w3b\ninternal class C(internal val n: Int) { internal fun get(): Int = n }\ninternal fun mk(): () -> Int { val a = C(1); val b = C(2); return a::get }\ninternal val held = mk()\npublic fun "
+                               "probe(): Int = held()\n";
+        const std::string v2Bad = "namespace hsb_w3b\ninternal class C(internal val n: Int) { internal fun get(): Int = n + 100 }\ninternal fun mk(): () -> Int { val a = C(1); val b = C(2); return b::get }\ninternal val held = "
+                                  "mk()\npublic fun probe(): Int = held()\n";
+        const std::string v2Ok = "namespace hsb_w3b\ninternal class C(internal val n: Int) { internal fun get(): Int = n + 100 }\ninternal fun mk(): () -> Int { val a = C(1); val b = C(2); return a::get }\ninternal val held = mk()\npublic "
+                                 "fun probe(): Int = held()\n";
         {
             YkSpace* sp = hosttest::newVmSpace();
             HOST_REQUIRE(hosttest::loadVm(sp, "hsb_w3b", v2Bad) == YK_OK);
@@ -602,19 +663,23 @@ void runCaptureAndBoundRefOriginMatrix() {
 
     // 5. 嵌套 Lambda 内的绑定方法引用 a::get -> b::get
     {
-        const std::string v1 =
-            "namespace hsb_w3bn\nclass C(val n: Int) { fun get(): Int = n }\nfun mk(): () -> Int { val a = C(1); val b = C(2); val f: () -> Int = { val r = a::get; r() }; return f }\nval held = mk()\npublic fun probe(): Int = held()\n";
-        const std::string v2Bad = "namespace hsb_w3bn\nclass C(val n: Int) { fun get(): Int = n + 100 }\nfun mk(): () -> Int { val a = C(1); val b = C(2); val f: () -> Int = { val r = b::get; r() }; return f }\nval held = mk()\npublic fun "
+        const std::string v1 = "namespace hsb_w3bn\ninternal class C(internal val n: Int) { internal fun get(): Int = n }\ninternal fun mk(): () -> Int { val a = C(1); val b = C(2); val f: () -> Int = { val r = a::get; r() }; return f "
+                               "}\ninternal val held = mk()\npublic fun probe(): Int = held()\n";
+        const std::string v2Bad = "namespace hsb_w3bn\ninternal class C(internal val n: Int) { internal fun get(): Int = n + 100 }\ninternal fun mk(): () -> Int { val a = C(1); val b = C(2); val f: () -> Int = { val r = b::get; r() }; "
+                                  "return f }\ninternal val held = mk()\npublic fun "
                                   "probe(): Int = held()\n";
-        const std::string v2Ok = "namespace hsb_w3bn\nclass C(val n: Int) { fun get(): Int = n + 100 }\nfun mk(): () -> Int { val a = C(1); val b = C(2); val f: () -> Int = { val r = a::get; r() }; return f }\nval held = mk()\npublic fun "
+        const std::string v2Ok = "namespace hsb_w3bn\ninternal class C(internal val n: Int) { internal fun get(): Int = n + 100 }\ninternal fun mk(): () -> Int { val a = C(1); val b = C(2); val f: () -> Int = { val r = a::get; r() }; "
+                                 "return f }\ninternal val held = mk()\npublic fun "
                                  "probe(): Int = held()\n";
         expectRejectParity("W03 nested bound method ref a->b", "hsb_w3bn", v1, v2Bad, v2Ok, "lambda", 1, 101);
     }
 
     // 6. 正例：插入无关局部变量不影响绑定方法引用 a::get 的匹配，也不影响同分支 { x } 改体
     {
-        const std::string v1 = "namespace hsb_w3ok\nclass C(val n: Int) { fun get(): Int = n }\nfun mk(): () -> Int { val a = C(1); return a::get }\nval held = mk()\npublic fun probe(): Int = held()\n";
-        const std::string v2 = "namespace hsb_w3ok\nclass C(val n: Int) { fun get(): Int = n + 50 }\nfun mk(): () -> Int { val unused = 999; val a = C(1); return a::get }\nval held = mk()\npublic fun probe(): Int = held()\n";
+        const std::string v1 =
+            "namespace hsb_w3ok\ninternal class C(internal val n: Int) { internal fun get(): Int = n }\ninternal fun mk(): () -> Int { val a = C(1); return a::get }\ninternal val held = mk()\npublic fun probe(): Int = held()\n";
+        const std::string v2 = "namespace hsb_w3ok\ninternal class C(internal val n: Int) { internal fun get(): Int = n + 50 }\ninternal fun mk(): () -> Int { val unused = 999; val a = C(1); return a::get }\ninternal val held = "
+                               "mk()\npublic fun probe(): Int = held()\n";
         YkSpace* sp = hosttest::newVmSpace();
         HOST_REQUIRE(hosttest::loadVm(sp, "hsb_w3ok", v1) == YK_OK);
         HOST_EXPECT(hosttest::callInt(sp, "hsb_w3ok", "probe") == 1, "W03 positive before");
@@ -626,7 +691,7 @@ void runCaptureAndBoundRefOriginMatrix() {
     // 同签名闭包经局部函数分别捕获 a、b，调换位置后仍能凭来源唯一对应
     {
         const std::string head = R"(namespace hsb_move
-fun mk(): () -> Int {
+internal fun mk(): () -> Int {
     val a = 1
     val b = 2
     fun left(): Int = a
@@ -634,7 +699,7 @@ fun mk(): () -> Int {
 )";
         const std::string tail = R"(    return f
 }
-val held = mk()
+internal val held = mk()
 public fun probe(): Int = held() * 100 + mk()()
 )";
         const auto v1 = head + "    val f: () -> Int = { left() }\n    val g: () -> Int = { right() }\n" + tail;
@@ -669,13 +734,13 @@ public fun probe(): Int = held() * 100 + mk()()
 /* 同一泛型声明因重载导致推断字段类型不同的拆分实例在同空间共存，且与实例化顺序无关（W04） */
 void runSplitGenericInstanceRepMatrix() {
     auto makeV1 = [](bool itemFirst) {
-        std::string decls = itemFirst ? "val sItem = Split<Item>(Item(1))\nval sStr = Split<String>(\"ok\")\n" : "val sStr = Split<String>(\"ok\")\nval sItem = Split<Item>(Item(1))\n";
-        return "namespace hsb_ri\n\nclass Item(val id: Int)\n\n"
-               "fun pick(x: String): String = x\n"
-               "fun pick(x: AnyRef): Item = Item(9)\n\n"
-               "class Split<T : AnyRef>(val v: T) {\n"
-               "    val chosen = pick(v)\n"
-               "    fun kind(): Int = if (chosen is String) 1 else 2\n"
+        std::string decls = itemFirst ? "internal val sItem = Split<Item>(Item(1))\ninternal val sStr = Split<String>(\"ok\")\n" : "internal val sStr = Split<String>(\"ok\")\ninternal val sItem = Split<Item>(Item(1))\n";
+        return "namespace hsb_ri\n\ninternal class Item(internal val id: Int)\n\n"
+               "internal fun pick(x: String): String = x\n"
+               "internal fun pick(x: AnyRef): Item = Item(9)\n\n"
+               "internal class Split<T : AnyRef>(internal val v: T) {\n"
+               "    internal val chosen = pick(v)\n"
+               "    internal fun kind(): Int = if (chosen is String) 1 else 2\n"
                "}\n\n" +
                decls + "\npublic fun probe(): Int = sStr.kind() * 10 + sItem.kind()\n";
     };
@@ -684,52 +749,52 @@ void runSplitGenericInstanceRepMatrix() {
         const std::string v1 = makeV1(itemFirst);
         const std::string v2BadStr = R"(namespace hsb_ri
 
-class Item(val id: Int)
+internal class Item(internal val id: Int)
 
-fun pick(x: String): Item = Item(7)
-fun pick(x: AnyRef): Item = Item(9)
+internal fun pick(x: String): Item = Item(7)
+internal fun pick(x: AnyRef): Item = Item(9)
 
-class Split<T : AnyRef>(val v: T) {
-    val chosen = pick(v)
-    fun kind(): Int = if (chosen is String) 1 else 2
+internal class Split<T : AnyRef>(internal val v: T) {
+    internal val chosen = pick(v)
+    internal fun kind(): Int = if (chosen is String) 1 else 2
 }
 
-val sStr = Split<String>("ok")
-val sItem = Split<Item>(Item(1))
+internal val sStr = Split<String>("ok")
+internal val sItem = Split<Item>(Item(1))
 
 public fun probe(): Int = sStr.kind() * 10 + sItem.kind()
 )";
         const std::string v2BadItem = R"(namespace hsb_ri
 
-class Item(val id: Int)
+internal class Item(internal val id: Int)
 
-fun pick(x: String): String = x
-fun pick(x: AnyRef): String = "changed"
+internal fun pick(x: String): String = x
+internal fun pick(x: AnyRef): String = "changed"
 
-class Split<T : AnyRef>(val v: T) {
-    val chosen = pick(v)
-    fun kind(): Int = if (chosen is String) 1 else 2
+internal class Split<T : AnyRef>(internal val v: T) {
+    internal val chosen = pick(v)
+    internal fun kind(): Int = if (chosen is String) 1 else 2
 }
 
-val sStr = Split<String>("ok")
-val sItem = Split<Item>(Item(1))
+internal val sStr = Split<String>("ok")
+internal val sItem = Split<Item>(Item(1))
 
 public fun probe(): Int = sStr.kind() * 10 + sItem.kind()
 )";
         const std::string v2Recover = R"(namespace hsb_ri
 
-class Item(val id: Int)
+internal class Item(internal val id: Int)
 
-fun pick(x: String): String = x
-fun pick(x: AnyRef): Item = Item(9)
+internal fun pick(x: String): String = x
+internal fun pick(x: AnyRef): Item = Item(9)
 
-class Split<T : AnyRef>(val v: T) {
-    val chosen = pick(v)
-    fun kind(): Int = if (chosen is String) 3 else 4
+internal class Split<T : AnyRef>(internal val v: T) {
+    internal val chosen = pick(v)
+    internal fun kind(): Int = if (chosen is String) 3 else 4
 }
 
-val sStr = Split<String>("ok")
-val sItem = Split<Item>(Item(1))
+internal val sStr = Split<String>("ok")
+internal val sItem = Split<Item>(Item(1))
 
 public fun probe(): Int = sStr.kind() * 10 + sItem.kind()
 )";
@@ -760,8 +825,8 @@ public class Split<T : AnyRef>(public val v: T) {
     public fun kind(): Int = if (chosen is String) 1 else 2
 }
 )";
-        const std::string appItem = "namespace w04a\nimport w04dep.*\nval si = Split<Item>(Item(1))\npublic fun probe(): Int = si.kind()\n";
-        const std::string appStr = "namespace w04b\nimport w04dep.*\nval ss = Split<String>(\"ok\")\npublic fun probe(): Int = ss.kind()\n";
+        const std::string appItem = "namespace w04a\nimport w04dep.*\ninternal val si = Split<Item>(Item(1))\npublic fun probe(): Int = si.kind()\n";
+        const std::string appStr = "namespace w04b\nimport w04dep.*\ninternal val ss = Split<String>(\"ok\")\npublic fun probe(): Int = ss.kind()\n";
         for (bool itemFirst : {false, true}) {
             YkSpace* sp = hosttest::newVmSpace();
             HOST_REQUIRE(hosttest::loadVm(sp, "w04dep", depSrc) == YK_OK);
@@ -787,28 +852,28 @@ void runStructuralCaptureIdentityMatrix() {
     // 1. 两个完整兄弟 if 重排（iffresh）：拒绝且保留旧回调 t()/f() 返回 1102
     {
         const std::string v1 = "namespace hsb_x2if\n"
-                               "fun mk(p: Boolean): () -> Int {\n"
+                               "internal fun mk(p: Boolean): () -> Int {\n"
                                "    if (p) {\n        val x = 1\n        return { x + 0 }\n    }\n"
                                "    if (!p) {\n        val x = 2\n        return { x + 100 }\n    }\n"
                                "    return { 7 }\n"
                                "}\n"
-                               "val t = mk(true)\nval f = mk(false)\n"
+                               "internal val t = mk(true)\ninternal val f = mk(false)\n"
                                "public fun probe(): Int = t() * 1000 + f()\n";
         const std::string v2Bad = "namespace hsb_x2if\n"
-                                  "fun mk(p: Boolean): () -> Int {\n"
+                                  "internal fun mk(p: Boolean): () -> Int {\n"
                                   "    if (!p) {\n        val x = 2\n        return { x + 100 }\n    }\n"
                                   "    if (p) {\n        val x = 1\n        return { x + 0 }\n    }\n"
                                   "    return { 7 }\n"
                                   "}\n"
-                                  "val t = mk(true)\nval f = mk(false)\n"
+                                  "internal val t = mk(true)\ninternal val f = mk(false)\n"
                                   "public fun probe(): Int = t() * 1000 + f()\n";
         const std::string v3Rec = "namespace hsb_x2if\n"
-                                  "fun mk(p: Boolean): () -> Int {\n"
+                                  "internal fun mk(p: Boolean): () -> Int {\n"
                                   "    if (p) {\n        val x = 1\n        return { x + 0 }\n    }\n"
                                   "    if (!p) {\n        val x = 2\n        return { x + 100 }\n    }\n"
                                   "    return { 7 }\n"
                                   "}\n"
-                                  "val t = mk(true)\nval f = mk(false)\n"
+                                  "internal val t = mk(true)\ninternal val f = mk(false)\n"
                                   "public fun probe(): Int = t() * 1000 + f() + 10000\n";
         expectRejectParity("X02 sibling if reorder", "hsb_x2if", v1, v2Bad, v3Rec, "ambiguous", 1102, 11102);
     }
@@ -816,7 +881,7 @@ void runStructuralCaptureIdentityMatrix() {
     // 2. 参数条件 when 臂重排（paramwhen）：拒绝且保留旧回调返回 1
     {
         const std::string v1 = "namespace hsb_x2wh\n"
-                               "fun mk(a: Boolean, b: Boolean): () -> Int {\n"
+                               "internal fun mk(a: Boolean, b: Boolean): () -> Int {\n"
                                "    when {\n"
                                "        a -> {\n            val x = 1\n            return { x + 0 }\n        }\n"
                                "        b -> {\n            val x = 2\n            return { x + 100 }\n"
@@ -824,27 +889,27 @@ void runStructuralCaptureIdentityMatrix() {
                                "    }\n"
                                "    return { 7 }\n"
                                "}\n"
-                               "val held = mk(true, false)\n"
+                               "internal val held = mk(true, false)\n"
                                "public fun probe(): Int = held()\n";
         const std::string v2Bad = "namespace hsb_x2wh\n"
-                                  "fun mk(a: Boolean, b: Boolean): () -> Int {\n"
+                                  "internal fun mk(a: Boolean, b: Boolean): () -> Int {\n"
                                   "    when {\n"
                                   "        b -> {\n            val x = 2\n            return { x + 100 }\n        }\n"
                                   "        a -> {\n            val x = 1\n            return { x + 0 }\n        }\n"
                                   "    }\n"
                                   "    return { 7 }\n"
                                   "}\n"
-                                  "val held = mk(true, false)\n"
+                                  "internal val held = mk(true, false)\n"
                                   "public fun probe(): Int = held()\n";
         const std::string v3Rec = "namespace hsb_x2wh\n"
-                                  "fun mk(a: Boolean, b: Boolean): () -> Int {\n"
+                                  "internal fun mk(a: Boolean, b: Boolean): () -> Int {\n"
                                   "    when {\n"
                                   "        a -> {\n            val x = 1\n            return { x + 0 }\n        }\n"
                                   "        b -> {\n            val x = 2\n            return { x + 100 }\n        }\n"
                                   "    }\n"
                                   "    return { 7 }\n"
                                   "}\n"
-                                  "val held = mk(true, false)\n"
+                                  "internal val held = mk(true, false)\n"
                                   "public fun probe(): Int = held() + 20\n";
         expectRejectParity("X02 param when arms reorder", "hsb_x2wh", v1, v2Bad, v3Rec, "ambiguous", 1, 21);
     }
@@ -852,19 +917,19 @@ void runStructuralCaptureIdentityMatrix() {
     // 3. 正例：唯一捕获之前插入无关 if（含 vm 与 ykdev，并验证旧回调与新回调均进入新体返回 11）
     {
         const std::string v1 = "namespace hsb_x2ins\n"
-                               "fun mk(p: Boolean): () -> Int {\n"
+                               "internal fun mk(p: Boolean): () -> Int {\n"
                                "    if (p) {\n        val x = 1\n        return { x + 0 }\n    }\n"
                                "    return { 7 }\n"
                                "}\n"
-                               "val held = mk(true)\n"
+                               "internal val held = mk(true)\n"
                                "public fun probe(): Int = held() * 100 + mk(true)()\n";
         const std::string v2 = "namespace hsb_x2ins\n"
-                               "fun mk(p: Boolean): () -> Int {\n"
+                               "internal fun mk(p: Boolean): () -> Int {\n"
                                "    if (!p) {\n        val y = 2\n    }\n"
                                "    if (p) {\n        val x = 1\n        return { x + 10 }\n    }\n"
                                "    return { 7 }\n"
                                "}\n"
-                               "val held = mk(true)\n"
+                               "internal val held = mk(true)\n"
                                "public fun probe(): Int = held() * 100 + mk(true)()\n";
         for (bool viaDev : {false, true}) {
             YkSpace* sp = hosttest::newVmSpace();
@@ -899,122 +964,122 @@ void runStructuralCaptureIdentityMatrix() {
     // 4. 兄弟同名局部 val 插入引发声明计数歧义（scopeDeclCount 从 1 变为 2）-> 保守拒绝
     {
         const std::string v1 = "namespace hsb_x2dup\n"
-                               "fun mk(p: Boolean): () -> Int {\n"
+                               "internal fun mk(p: Boolean): () -> Int {\n"
                                "    if (p) {\n        val x = 1\n        return { x + 0 }\n    }\n"
                                "    return { 7 }\n"
                                "}\n"
-                               "val held = mk(true)\npublic fun probe(): Int = held()\n";
+                               "internal val held = mk(true)\npublic fun probe(): Int = held()\n";
         const std::string v2Bad = "namespace hsb_x2dup\n"
-                                  "fun mk(p: Boolean): () -> Int {\n"
+                                  "internal fun mk(p: Boolean): () -> Int {\n"
                                   "    if (!p) {\n        val x = 2\n    }\n"
                                   "    if (p) {\n        val x = 1\n        return { x + 10 }\n    }\n"
                                   "    return { 7 }\n"
                                   "}\n"
-                                  "val held = mk(true)\npublic fun probe(): Int = held()\n";
+                                  "internal val held = mk(true)\npublic fun probe(): Int = held()\n";
         const std::string v3Rec = "namespace hsb_x2dup\n"
-                                  "fun mk(p: Boolean): () -> Int {\n"
+                                  "internal fun mk(p: Boolean): () -> Int {\n"
                                   "    if (p) {\n        val x = 1\n        return { x + 10 }\n    }\n"
                                   "    return { 7 }\n"
                                   "}\n"
-                                  "val held = mk(true)\npublic fun probe(): Int = held()\n";
+                                  "internal val held = mk(true)\npublic fun probe(): Int = held()\n";
         expectRejectParity("X02 duplicate sibling local val becomes ambiguous", "hsb_x2dup", v1, v2Bad, v3Rec, "cannot match or deleted", 1, 11);
     }
 
     // 5. 捕获 var / VarBox 的兄弟 if 重排：拒绝且旧回调保持返回 1；前置无关 if 插入允许
     {
         const std::string v1 = "namespace hsb_x2vb\n"
-                               "fun mk(p: Boolean): () -> Int {\n"
+                               "internal fun mk(p: Boolean): () -> Int {\n"
                                "    if (p) {\n        var x = 1\n        val r: () -> Int = { x }\n        x = 2\n        return r\n    }\n"
                                "    if (!p) {\n        var x = 100\n        val r: () -> Int = { x }\n        x = 102\n        return r\n    }\n"
                                "    return { 7 }\n"
                                "}\n"
-                               "val held = mk(true)\npublic fun probe(): Int = held()\n";
+                               "internal val held = mk(true)\npublic fun probe(): Int = held()\n";
         const std::string v2Bad = "namespace hsb_x2vb\n"
-                                  "fun mk(p: Boolean): () -> Int {\n"
+                                  "internal fun mk(p: Boolean): () -> Int {\n"
                                   "    if (!p) {\n        var x = 100\n        val r: () -> Int = { x }\n        x = 102\n        return r\n    }\n"
                                   "    if (p) {\n        var x = 1\n        val r: () -> Int = { x }\n        x = 2\n        return r\n    }\n"
                                   "    return { 7 }\n"
                                   "}\n"
-                                  "val held = mk(true)\npublic fun probe(): Int = held()\n";
+                                  "internal val held = mk(true)\npublic fun probe(): Int = held()\n";
         const std::string v3Rec = "namespace hsb_x2vb\n"
-                                  "fun mk(p: Boolean): () -> Int {\n"
+                                  "internal fun mk(p: Boolean): () -> Int {\n"
                                   "    if (p) {\n        var x = 1\n        val r: () -> Int = { x }\n        x = 2\n        return r\n    }\n"
                                   "    if (!p) {\n        var x = 100\n        val r: () -> Int = { x }\n        x = 102\n        return r\n    }\n"
                                   "    return { 7 }\n"
                                   "}\n"
-                                  "val held = mk(true)\npublic fun probe(): Int = held() + 10\n";
+                                  "internal val held = mk(true)\npublic fun probe(): Int = held() + 10\n";
         expectRejectParity("X02 sibling if varbox reorder", "hsb_x2vb", v1, v2Bad, v3Rec, "ambiguous", 2, 12);
     }
 
     // 6. 局部函数、对象表达式与绑定方法引用在兄弟 if 重排下的保守拒绝
     {
         const std::string v1Lf = "namespace hsb_x2lf\n"
-                                 "fun mk(p: Boolean): () -> Int {\n"
+                                 "internal fun mk(p: Boolean): () -> Int {\n"
                                  "    if (p) {\n        val x = 1\n        fun f(): Int = x\n        return ::f\n    }\n"
                                  "    if (!p) {\n        val x = 2\n        fun f(): Int = x + 100\n        return ::f\n    }\n"
                                  "    return { 7 }\n"
                                  "}\n"
-                                 "val held = mk(true)\npublic fun probe(): Int = held()\n";
+                                 "internal val held = mk(true)\npublic fun probe(): Int = held()\n";
         const std::string v2Lf = "namespace hsb_x2lf\n"
-                                 "fun mk(p: Boolean): () -> Int {\n"
+                                 "internal fun mk(p: Boolean): () -> Int {\n"
                                  "    if (!p) {\n        val x = 2\n        fun f(): Int = x + 100\n        return ::f\n    }\n"
                                  "    if (p) {\n        val x = 1\n        fun f(): Int = x\n        return ::f\n    }\n"
                                  "    return { 7 }\n"
                                  "}\n"
-                                 "val held = mk(true)\npublic fun probe(): Int = held()\n";
+                                 "internal val held = mk(true)\npublic fun probe(): Int = held()\n";
         const std::string v3Lf = "namespace hsb_x2lf\n"
-                                 "fun mk(p: Boolean): () -> Int {\n"
+                                 "internal fun mk(p: Boolean): () -> Int {\n"
                                  "    if (p) {\n        val x = 1\n        fun f(): Int = x\n        return ::f\n    }\n"
                                  "    if (!p) {\n        val x = 2\n        fun f(): Int = x + 100\n        return ::f\n    }\n"
                                  "    return { 7 }\n"
                                  "}\n"
-                                 "val held = mk(true)\npublic fun probe(): Int = held() + 10\n";
+                                 "internal val held = mk(true)\npublic fun probe(): Int = held() + 10\n";
         expectRejectParity("X02 sibling if local fn reorder", "hsb_x2lf", v1Lf, v2Lf, v3Lf, "ambiguous", 1, 11);
 
-        const std::string v1Obj = "namespace hsb_x2obj\ninterface G { fun v(): Int }\n"
-                                  "fun mk(p: Boolean): G {\n"
-                                  "    if (p) {\n        val x = 1\n        return object : G { override fun v(): Int = x }\n    }\n"
-                                  "    if (!p) {\n        val x = 2\n        return object : G { override fun v(): Int = x + 100 }\n    }\n"
-                                  "    return object : G { override fun v(): Int = 7 }\n"
+        const std::string v1Obj = "namespace hsb_x2obj\ninternal interface G { internal fun v(): Int }\n"
+                                  "internal fun mk(p: Boolean): G {\n"
+                                  "    if (p) {\n        val x = 1\n        return object : G { internal override fun v(): Int = x }\n    }\n"
+                                  "    if (!p) {\n        val x = 2\n        return object : G { internal override fun v(): Int = x + 100 }\n    }\n"
+                                  "    return object : G { internal override fun v(): Int = 7 }\n"
                                   "}\n"
-                                  "val held = mk(true)\npublic fun probe(): Int = held.v()\n";
-        const std::string v2Obj = "namespace hsb_x2obj\ninterface G { fun v(): Int }\n"
-                                  "fun mk(p: Boolean): G {\n"
-                                  "    if (!p) {\n        val x = 2\n        return object : G { override fun v(): Int = x + 100 }\n    }\n"
-                                  "    if (p) {\n        val x = 1\n        return object : G { override fun v(): Int = x }\n    }\n"
-                                  "    return object : G { override fun v(): Int = 7 }\n"
+                                  "internal val held = mk(true)\npublic fun probe(): Int = held.v()\n";
+        const std::string v2Obj = "namespace hsb_x2obj\ninternal interface G { internal fun v(): Int }\n"
+                                  "internal fun mk(p: Boolean): G {\n"
+                                  "    if (!p) {\n        val x = 2\n        return object : G { internal override fun v(): Int = x + 100 }\n    }\n"
+                                  "    if (p) {\n        val x = 1\n        return object : G { internal override fun v(): Int = x }\n    }\n"
+                                  "    return object : G { internal override fun v(): Int = 7 }\n"
                                   "}\n"
-                                  "val held = mk(true)\npublic fun probe(): Int = held.v()\n";
-        const std::string v3Obj = "namespace hsb_x2obj\ninterface G { fun v(): Int }\n"
-                                  "fun mk(p: Boolean): G {\n"
-                                  "    if (p) {\n        val x = 1\n        return object : G { override fun v(): Int = x }\n    }\n"
-                                  "    if (!p) {\n        val x = 2\n        return object : G { override fun v(): Int = x + 100 }\n    }\n"
-                                  "    return object : G { override fun v(): Int = 7 }\n"
+                                  "internal val held = mk(true)\npublic fun probe(): Int = held.v()\n";
+        const std::string v3Obj = "namespace hsb_x2obj\ninternal interface G { internal fun v(): Int }\n"
+                                  "internal fun mk(p: Boolean): G {\n"
+                                  "    if (p) {\n        val x = 1\n        return object : G { internal override fun v(): Int = x }\n    }\n"
+                                  "    if (!p) {\n        val x = 2\n        return object : G { internal override fun v(): Int = x + 100 }\n    }\n"
+                                  "    return object : G { internal override fun v(): Int = 7 }\n"
                                   "}\n"
-                                  "val held = mk(true)\npublic fun probe(): Int = held.v() + 10\n";
+                                  "internal val held = mk(true)\npublic fun probe(): Int = held.v() + 10\n";
         expectRejectParity("X02 sibling if anon object reorder", "hsb_x2obj", v1Obj, v2Obj, v3Obj, "ambiguous", 1, 11);
 
-        const std::string v1Bref = "namespace hsb_x2br\nclass C(val n: Int) { fun get(): Int = n }\n"
-                                   "fun mk(p: Boolean): () -> Int {\n"
+        const std::string v1Bref = "namespace hsb_x2br\ninternal class C(internal val n: Int) { internal fun get(): Int = n }\n"
+                                   "internal fun mk(p: Boolean): () -> Int {\n"
                                    "    if (p) {\n        val c = C(1)\n        return c::get\n    }\n"
                                    "    if (!p) {\n        val c = C(102)\n        return c::get\n    }\n"
                                    "    return { 7 }\n"
                                    "}\n"
-                                   "val held = mk(true)\npublic fun probe(): Int = held()\n";
-        const std::string v2Bref = "namespace hsb_x2br\nclass C(val n: Int) { fun get(): Int = n }\n"
-                                   "fun mk(p: Boolean): () -> Int {\n"
+                                   "internal val held = mk(true)\npublic fun probe(): Int = held()\n";
+        const std::string v2Bref = "namespace hsb_x2br\ninternal class C(internal val n: Int) { internal fun get(): Int = n }\n"
+                                   "internal fun mk(p: Boolean): () -> Int {\n"
                                    "    if (!p) {\n        val c = C(102)\n        return c::get\n    }\n"
                                    "    if (p) {\n        val c = C(1)\n        return c::get\n    }\n"
                                    "    return { 7 }\n"
                                    "}\n"
-                                   "val held = mk(true)\npublic fun probe(): Int = held()\n";
-        const std::string v3Bref = "namespace hsb_x2br\nclass C(val n: Int) { fun get(): Int = n }\n"
-                                   "fun mk(p: Boolean): () -> Int {\n"
+                                   "internal val held = mk(true)\npublic fun probe(): Int = held()\n";
+        const std::string v3Bref = "namespace hsb_x2br\ninternal class C(internal val n: Int) { internal fun get(): Int = n }\n"
+                                   "internal fun mk(p: Boolean): () -> Int {\n"
                                    "    if (p) {\n        val c = C(1)\n        return c::get\n    }\n"
                                    "    if (!p) {\n        val c = C(102)\n        return c::get\n    }\n"
                                    "    return { 7 }\n"
                                    "}\n"
-                                   "val held = mk(true)\npublic fun probe(): Int = held() + 10\n";
+                                   "internal val held = mk(true)\npublic fun probe(): Int = held() + 10\n";
         expectRejectParity("X02 sibling if bound method ref reorder", "hsb_x2br", v1Bref, v2Bref, v3Bref, "ambiguous", 1, 11);
     }
 }
@@ -1060,29 +1125,29 @@ void runInferredCaptureOriginMatrix() {
     const std::string bothContexts = "    val keepA = Cell(a)\n    val keepB = Cell(b)\n";
     auto makeCapSrc = [&](const std::string& extraDecls, const std::string& makeParams, const std::string& xDecl, const std::string& callArgs, const std::string& lamBody) {
         return "namespace zz\n"
-               "class Item(val id: Int)\n"
-               "class Cell<T>(var v: T)\n" +
-               extraDecls + "fun <A: AnyRef, B: AnyRef> make(" + makeParams + "): () -> Int {\n" + xDecl + "    val y = b\n    return { " + lamBody + " }\n}\n" +
-               "val cell = Cell<Item>(Item(1))\n"
-               "val held = make<String, Item>(" +
+               "internal class Item(internal val id: Int)\n"
+               "internal class Cell<T>(internal var v: T)\n" +
+               extraDecls + "internal fun <A: AnyRef, B: AnyRef> make(" + makeParams + "): () -> Int {\n" + xDecl + "    val y = b\n    return { " + lamBody + " }\n}\n" +
+               "internal val cell = Cell<Item>(Item(1))\n"
+               "internal val held = make<String, Item>(" +
                callArgs + ")\n" +
-               "fun read(): Item = cell.v\n"
+               "internal fun read(): Item = cell.v\n"
                "public fun probe(): Int {\n"
                "    held()\n"
                "    val o: AnyRef = read()\n"
                "    return if (o is String) 99 else if (o is Item) 2 else 0\n"
                "}\n";
     };
-    const std::string identDecl = "fun <Z> ident(z: Z): Z = z\n";
-    const std::string twoLayerDecl = "fun <U> innerWrap(u: U): List<U> = listOf(u)\nfun <V> outerUnwrap(vs: List<V>): V = vs[0]\n";
-    const std::string genMethodDecl = "class IdBox { fun <Z> id(z: Z): Z = z }\nval idBox = IdBox()\n";
-    const std::string genExtDecl = "fun <Z> Z.extId(): Z = this\n";
-    const std::string genClassMethodDecl = "class Box<U>(val u: U) { fun <R> pickU(r: R): U = u }\n";
-    const std::string genSubIfaceDecl = "fun <Z> firstOf(xs: List<Z>): Z = xs[0]\n";
+    const std::string identDecl = "internal fun <Z> ident(z: Z): Z = z\n";
+    const std::string twoLayerDecl = "internal fun <U> innerWrap(u: U): List<U> = listOf(u)\ninternal fun <V> outerUnwrap(vs: List<V>): V = vs[0]\n";
+    const std::string genMethodDecl = "internal class IdBox { internal fun <Z> id(z: Z): Z = z }\ninternal val idBox = IdBox()\n";
+    const std::string genExtDecl = "internal fun <Z> Z.extId(): Z = this\n";
+    const std::string genClassMethodDecl = "internal class Box<U>(internal val u: U) { internal fun <R> pickU(r: R): U = u }\n";
+    const std::string genSubIfaceDecl = "internal fun <Z> firstOf(xs: List<Z>): Z = xs[0]\n";
 
     auto expectCapReject = [&](const std::string& label, const std::string& v1, const std::string& v2Bad, const std::string& v3Rec, const std::string& mustContain, int32_t expectedBefore = 2, int32_t expectedRec = 2) {
         // 给恢复版追加独立辅助函数以确保与已加载 v1 源码字节不同，从而让 ykdev 真实执行热替换恢复
-        expectRejectParity(label, "zz", v1, v2Bad, v3Rec + "\nfun okRecovered(): Int = 1\n", mustContain, expectedBefore, expectedRec);
+        expectRejectParity(label, "zz", v1, v2Bad, v3Rec + "\ninternal fun okRecovered(): Int = 1\n", mustContain, expectedBefore, expectedRec);
     };
     const auto expectCapAllow = expectAllowParity;
 
@@ -1127,34 +1192,35 @@ void runInferredCaptureOriginMatrix() {
                     makeCapSrc(genSubIfaceDecl, pBase, bothContexts + "    val x = firstOf(arrayListOf(b))\n", aBase, lamX), makeCapSrc(genSubIfaceDecl, pBase, bothContexts + "    val x = firstOf(arrayListOf(a))\n", aBase, lamY),
                     "cannot match");
     // 9. var / VarBox 推断来源变化
-    expectCapReject("Y01 varbox ident(a)->ident(b)", makeCapSrc(identDecl, pBase, "    var x = ident(a)\n", aBase, "val u: AnyRef = x; val w: AnyRef = y; x = a; c.v = y; 0"),
-                    makeCapSrc(identDecl, pBase, "    var x = ident(b)\n", aBase, "val u: AnyRef = x; val w: AnyRef = y; x = b; c.v = x; 0"),
-                    makeCapSrc(identDecl, pBase, "    var x = ident(a)\n", aBase, "val u: AnyRef = x; val w: AnyRef = y; x = a; c.v = y; 0"), "cannot match");
+    expectCapReject("Y01 varbox ident(a)->ident(b)", makeCapSrc(identDecl, pBase, "    internal var x = ident(a)\n", aBase, "val u: AnyRef = x; val w: AnyRef = y; x = a; c.v = y; 0"),
+                    makeCapSrc(identDecl, pBase, "    internal var x = ident(b)\n", aBase, "val u: AnyRef = x; val w: AnyRef = y; x = b; c.v = x; 0"),
+                    makeCapSrc(identDecl, pBase, "    internal var x = ident(a)\n", aBase, "val u: AnyRef = x; val w: AnyRef = y; x = a; c.v = y; 0"), "cannot match");
     // 10. 表达式体无显式返回类型的泛型恒等函数
-    const std::string identExprDecl = "fun <Z> identE(z: Z) = z\n";
+    const std::string identExprDecl = "internal fun <Z> identE(z: Z) = z\n";
     expectCapReject("Y01 expr-body identE(a)->identE(b)", makeCapSrc(identExprDecl, pBase, "    val x = identE(a)\n", aBase, lamY), makeCapSrc(identExprDecl, pBase, "    val x = identE(b)\n", aBase, lamX),
                     makeCapSrc(identExprDecl, pBase, "    val x = identE(a)\n", aBase, lamY), "cannot match");
     // 11. 不同来源但最终具体实参均为 Item（按声明位置判定）
     {
-        const std::string sameConcreteV1 = "namespace zz\nclass Item(val id: Int)\nclass Cell<T>(var v: T)\n" + identDecl +
-                                           "fun <A: AnyRef, B: AnyRef> make(a: A, b: B, c: Cell<B>): () -> Int { val x = ident(a); val y = b; return { val u: AnyRef = x; val w: AnyRef = y; c.v = y; 0 } }\n"
-                                           "val cell = Cell<Item>(Item(1))\nval held = make<Item, Item>(Item(9), Item(1), cell)\n"
+        const std::string sameConcreteV1 = "namespace zz\ninternal class Item(internal val id: Int)\ninternal class Cell<T>(internal var v: T)\n" + identDecl +
+                                           "internal fun <A: AnyRef, B: AnyRef> make(a: A, b: B, c: Cell<B>): () -> Int { val x = ident(a); val y = b; return { val u: AnyRef = x; val w: AnyRef = y; c.v = y; 0 } }\n"
+                                           "internal val cell = Cell<Item>(Item(1))\ninternal val held = make<Item, Item>(Item(9), Item(1), cell)\n"
                                            "public fun probe(): Int { held(); return cell.v.id }\n";
-        const std::string sameConcreteV2 = "namespace zz\nclass Item(val id: Int)\nclass Cell<T>(var v: T)\n" + identDecl +
-                                           "fun <A: AnyRef, B: AnyRef> make(a: A, b: B, c: Cell<B>): () -> Int { val x = ident(b); val y = b; return { val u: AnyRef = x; val w: AnyRef = y; c.v = x; 0 } }\n"
-                                           "val cell = Cell<Item>(Item(1))\nval held = make<Item, Item>(Item(9), Item(1), cell)\n"
+        const std::string sameConcreteV2 = "namespace zz\ninternal class Item(internal val id: Int)\ninternal class Cell<T>(internal var v: T)\n" + identDecl +
+                                           "internal fun <A: AnyRef, B: AnyRef> make(a: A, b: B, c: Cell<B>): () -> Int { val x = ident(b); val y = b; return { val u: AnyRef = x; val w: AnyRef = y; c.v = x; 0 } }\n"
+                                           "internal val cell = Cell<Item>(Item(1))\ninternal val held = make<Item, Item>(Item(9), Item(1), cell)\n"
                                            "public fun probe(): Int { held(); return cell.v.id }\n";
         expectCapReject("Y01 same concrete Item A->B", sameConcreteV1, sameConcreteV2, sameConcreteV1, "cannot match", 1, 1);
     }
     // 12. 未知 / 无实例证据的实例依赖捕获：不得因 #inst-dep == #inst-dep 放行（即使同源重替也须保守拒绝）
     {
-        const std::string ovDecl = "fun pick(x: String): String = x\nfun pick(x: AnyRef): Item = Item(9)\nfun other(x: String): Item = Item(5)\nfun other(x: AnyRef): Item = Item(9)\nfun other(x: Item): String = \"s\"\n";
+        const std::string ovDecl = "internal fun pick(x: String): String = x\ninternal fun pick(x: AnyRef): Item = Item(9)\ninternal fun other(x: String): Item = Item(5)\ninternal fun other(x: AnyRef): Item = Item(9)\ninternal fun "
+                                   "other(x: Item): String = \"s\"\n";
         const std::string unkV1 = makeCapSrc(ovDecl, pBase, "    val x = pick(a)\n", aBase, "val u: AnyRef = x; val w: AnyRef = y; c.v = y; 0");
         const std::string unkV2 = makeCapSrc(ovDecl, pBase, "    val x = other(a)\n", aBase, "val u: AnyRef = x; val w: AnyRef = y; c.v = y; 0");
         for (int pairIdx = 0; pairIdx < 2; ++pairIdx) {
             const std::string& candBody = (pairIdx == 0) ? unkV2 : unkV1;
             const std::string label = (pairIdx == 0) ? "Y01 unproven inst-dep pick->other" : "Y01 unproven inst-dep pick->pick";
-            const std::string cand = candBody + "\n@Native(\"zz.tick_init\")\nfun tickInit(): Int\nval shouldNeverRun = tickInit()\n";
+            const std::string cand = candBody + "\n@Native(\"zz.tick_init\")\ninternal fun tickInit(): Int\ninternal val shouldNeverRun = tickInit()\n";
             std::string vmReason;
             std::string devReason;
             for (bool viaDev : {false, true}) {
@@ -1201,29 +1267,30 @@ void runInferredCaptureOriginMatrix() {
     }
     // 13. 正例：固定来源仅改闭包实现，及等价显式/推断转换
     {
-        const std::string posV1 = "namespace zz\nclass Item(val id: Int)\nclass Cell<T>(var v: T)\n" + identDecl +
-                                  "fun <A: AnyRef, B: AnyRef> make(a: A, b: B, c: Cell<B>): () -> Int { val x = ident(b); val y = b; return { val u: AnyRef = x; val w: AnyRef = y; c.v = y; 1 } }\n"
-                                  "val cell = Cell<Item>(Item(1))\nval held = make<String, Item>(\"x\", Item(1), cell)\n"
-                                  "fun read(): Item = cell.v\n"
+        const std::string posV1 = "namespace zz\ninternal class Item(internal val id: Int)\ninternal class Cell<T>(internal var v: T)\n" + identDecl +
+                                  "internal fun <A: AnyRef, B: AnyRef> make(a: A, b: B, c: Cell<B>): () -> Int { val x = ident(b); val y = b; return { val u: AnyRef = x; val w: AnyRef = y; c.v = y; 1 } }\n"
+                                  "internal val cell = Cell<Item>(Item(1))\ninternal val held = make<String, Item>(\"x\", Item(1), cell)\n"
+                                  "internal fun read(): Item = cell.v\n"
                                   "public fun probe(): Int { val r = held(); val o: AnyRef = read(); return if (o is String) 99 else if (o is Item) r else 0 }\n";
-        const std::string posV2 = "namespace zz\nclass Item(val id: Int)\nclass Cell<T>(var v: T)\n" + identDecl +
-                                  "fun <A: AnyRef, B: AnyRef> make(a: A, b: B, c: Cell<B>): () -> Int { val x: B = ident<B>(b); val y = b; return { val u: AnyRef = x; val w: AnyRef = y; c.v = x; 5 } }\n"
-                                  "val cell = Cell<Item>(Item(1))\nval held = make<String, Item>(\"x\", Item(1), cell)\n"
-                                  "fun read(): Item = cell.v\n"
+        const std::string posV2 = "namespace zz\ninternal class Item(internal val id: Int)\ninternal class Cell<T>(internal var v: T)\n" + identDecl +
+                                  "internal fun <A: AnyRef, B: AnyRef> make(a: A, b: B, c: Cell<B>): () -> Int { val x: B = ident<B>(b); val y = b; return { val u: AnyRef = x; val w: AnyRef = y; c.v = x; 5 } }\n"
+                                  "internal val cell = Cell<Item>(Item(1))\ninternal val held = make<String, Item>(\"x\", Item(1), cell)\n"
+                                  "internal fun read(): Item = cell.v\n"
                                   "public fun probe(): Int { val r = held(); val o: AnyRef = read(); return if (o is String) 99 else if (o is Item) r else 0 }\n";
         expectCapAllow("Y01 fixed source & inferred==explicit", posV1, posV2, 1, 5);
     }
     // 14. 正例：when 推断与 if 显式等价
     {
-        const std::string eqV1 = "namespace zz\nclass Item(val id: Int)\nclass Cell<T>(var v: T)\n"
-                                 "fun <A: AnyRef, B: AnyRef> make(flag: Boolean, a: A, b: B, c: Cell<B>): () -> Int { val x = when (flag) { true -> b; else -> b }; val y = b; return { val u: AnyRef = x; val w: AnyRef = y; c.v = y; 3 } }\n"
-                                 "val cell = Cell<Item>(Item(1))\nval held = make<String, Item>(true, \"x\", Item(1), cell)\n"
-                                 "fun read(): Item = cell.v\n"
-                                 "public fun probe(): Int { val r = held(); val o: AnyRef = read(); return if (o is String) 99 else if (o is Item) r else 0 }\n";
-        const std::string eqV2 = "namespace zz\nclass Item(val id: Int)\nclass Cell<T>(var v: T)\n"
-                                 "fun <A: AnyRef, B: AnyRef> make(flag: Boolean, a: A, b: B, c: Cell<B>): () -> Int { val x: B = if (flag) b else b; val y = b; return { val u: AnyRef = x; val w: AnyRef = y; c.v = x; 7 } }\n"
-                                 "val cell = Cell<Item>(Item(1))\nval held = make<String, Item>(true, \"x\", Item(1), cell)\n"
-                                 "fun read(): Item = cell.v\n"
+        const std::string eqV1 =
+            "namespace zz\ninternal class Item(internal val id: Int)\ninternal class Cell<T>(internal var v: T)\n"
+            "internal fun <A: AnyRef, B: AnyRef> make(flag: Boolean, a: A, b: B, c: Cell<B>): () -> Int { val x = when (flag) { true -> b; else -> b }; val y = b; return { val u: AnyRef = x; val w: AnyRef = y; c.v = y; 3 } }\n"
+            "internal val cell = Cell<Item>(Item(1))\ninternal val held = make<String, Item>(true, \"x\", Item(1), cell)\n"
+            "internal fun read(): Item = cell.v\n"
+            "public fun probe(): Int { val r = held(); val o: AnyRef = read(); return if (o is String) 99 else if (o is Item) r else 0 }\n";
+        const std::string eqV2 = "namespace zz\ninternal class Item(internal val id: Int)\ninternal class Cell<T>(internal var v: T)\n"
+                                 "internal fun <A: AnyRef, B: AnyRef> make(flag: Boolean, a: A, b: B, c: Cell<B>): () -> Int { val x: B = if (flag) b else b; val y = b; return { val u: AnyRef = x; val w: AnyRef = y; c.v = x; 7 } }\n"
+                                 "internal val cell = Cell<Item>(Item(1))\ninternal val held = make<String, Item>(true, \"x\", Item(1), cell)\n"
+                                 "internal fun read(): Item = cell.v\n"
                                  "public fun probe(): Int { val r = held(); val o: AnyRef = read(); return if (o is String) 99 else if (o is Item) r else 0 }\n";
         expectCapAllow("Y01 when inferred == if explicit", eqV1, eqV2, 3, 7);
     }
@@ -1240,34 +1307,34 @@ std::string replaceAll(std::string text, const std::string& from, const std::str
 // 被调声明的 O0/F0 不得留在调用方闭包的捕获契约中
 void runReceiverOriginMatrix() {
     const std::string decls = "namespace zz\n"
-                              "class Item(val id: Int)\n"
-                              "class Hold<V>(val value: V) {\n"
-                              "    fun <Z> get(z: Z): V = value\n"
-                              "    fun plain(z: Int): V = value\n"
-                              "    fun <Z> all(z: Z): List<V> = listOf(value)\n"
-                              "    fun <Z> pair(z: Z): Both<V, Z> = Both(value, z)\n"
-                              "    fun <Z> echo(z: Z): Z = z\n"
+                              "internal class Item(internal val id: Int)\n"
+                              "internal class Hold<V>(internal val value: V) {\n"
+                              "    internal fun <Z> get(z: Z): V = value\n"
+                              "    internal fun plain(z: Int): V = value\n"
+                              "    internal fun <Z> all(z: Z): List<V> = listOf(value)\n"
+                              "    internal fun <Z> pair(z: Z): Both<V, Z> = Both(value, z)\n"
+                              "    internal fun <Z> echo(z: Z): Z = z\n"
                               "}\n"
-                              "class Cell<T>(var v: T)\n"
-                              "data class Duo<Z>(val one: Z, val two: Int)\n"
-                              "data class Both<K, L>(val k: K, val l: L)\n"
-                              "fun <Z: AnyRef> Z?.orElse(q: Z): Z = this ?: q\n"
-                              "class Keep {\n"
-                              "    fun text(): String = Hold(\"k\").get(1)\n"
-                              "    fun item(): Item = Hold(Item(2)).get(1)\n"
+                              "internal class Cell<T>(internal var v: T)\n"
+                              "internal data class Duo<Z>(internal val one: Z, internal val two: Int)\n"
+                              "internal data class Both<K, L>(internal val k: K, internal val l: L)\n"
+                              "internal fun <Z: AnyRef> Z?.orElse(q: Z): Z = this ?: q\n"
+                              "internal class Keep {\n"
+                              "    internal fun text(): String = Hold(\"k\").get(1)\n"
+                              "    internal fun item(): Item = Hold(Item(2)).get(1)\n"
                               "}\n";
-    const std::string probe = "fun read(): Item = cell.v\n"
+    const std::string probe = "internal fun read(): Item = cell.v\n"
                               "public fun probe(): Int {\n"
                               "    val r = held()\n"
                               "    val o: AnyRef = read()\n"
                               "    return if (o is String) 99 else if (o is Item) r else 0\n"
                               "}\n";
-    const std::string bareMake = "fun <A: AnyRef, B: AnyRef> make(a: A, b: B, c: Cell<B>): () -> Int {\n";
+    const std::string bareMake = "internal fun <A: AnyRef, B: AnyRef> make(a: A, b: B, c: Cell<B>): () -> Int {\n";
     const std::string topMake = bareMake + "val keepA = Cell(a)\nval keepB = Cell(b)\n";
-    const std::string topHeld = "}\nval cell = Cell<Item>(Item(1))\nval held = make<String, Item>(\"x\", Item(1), cell)\n";
+    const std::string topHeld = "}\ninternal val cell = Cell<Item>(Item(1))\ninternal val held = make<String, Item>(\"x\", Item(1), cell)\n";
     // 调用方自身也有 0 号所有者形参：旧闭包来自 a，新来源为真正的 #tp:O0
-    const std::string ownerMake = "class Own<P: AnyRef, Q: AnyRef>(val b: P, val a: Q) {\nfun make(c: Cell<P>): () -> Int {\n";
-    const std::string ownerHeld = "}\n}\nval cell = Cell<Item>(Item(1))\nval held = Own<Item, String>(Item(1), \"x\").make(cell)\n";
+    const std::string ownerMake = "internal class Own<P: AnyRef, Q: AnyRef>(internal val b: P, internal val a: Q) {\ninternal fun make(c: Cell<P>): () -> Int {\n";
+    const std::string ownerHeld = "}\n}\ninternal val cell = Cell<Item>(Item(1))\ninternal val held = Own<Item, String>(Item(1), \"x\").make(cell)\n";
     // $S 为接收者的来源实参，$T 为其类型形参（仅顶层 make 使用），$L 为捕获 x 的闭包
     auto source = [&](const std::string& make, const std::string& held, const std::string& bind, const std::string& origin, const std::string& stored, int ret) {
         const std::string lambda = "val y = b\nreturn { val u: AnyRef = x; val w: AnyRef = y; c.v = " + stored + "; " + std::to_string(ret) + " }\n";
@@ -1321,7 +1388,7 @@ void runReceiverOriginMatrix() {
     // inline 函数体内的闭包展开后属于调用方，捕获键须写成调用方的来源
     {
         auto inlined = [&](const std::string& origin, const std::string& stored, int ret) {
-            const std::string snap = "inline fun <Z: AnyRef, W: AnyRef> snap(x: Z, y: W, c: Cell<W>): () -> Int = { val u: AnyRef = x; val w: AnyRef = y; c.v = " + stored + "; " + std::to_string(ret) + " }\n";
+            const std::string snap = "internal inline fun <Z: AnyRef, W: AnyRef> snap(x: Z, y: W, c: Cell<W>): () -> Int = { val u: AnyRef = x; val w: AnyRef = y; c.v = " + stored + "; " + std::to_string(ret) + " }\n";
             return decls + snap + topMake + "return snap(" + origin + ", b, c)\n" + topHeld + probe;
         };
         auto inlinedSame = [&](const std::string& stored, int ret) { return replaceAll(inlined("b", stored, ret), "<Z: AnyRef, W: AnyRef> snap(x: Z,", "<W: AnyRef> snap(x: W,"); };
@@ -1331,8 +1398,8 @@ void runReceiverOriginMatrix() {
     // 形参可绑定可空类型时，去空前后的捕获不是同一契约，旧闭包中的 null 不得进入按非空编译的新体
     {
         auto nullable = [&](const std::string& value, int ret) {
-            return "namespace zz\nclass Item(val id: Int)\nfun <A> make(a: A, d: A): () -> Int {\nval k = d!!\nval x = " + value + "\nreturn { val u = x; " + std::to_string(ret) +
-                   " }\n}\nval held = make<Item?>(null, Item(1))\npublic fun probe(): Int = held()\n";
+            return "namespace zz\ninternal class Item(internal val id: Int)\ninternal fun <A> make(a: A, d: A): () -> Int {\nval k = d!!\nval x = " + value + "\nreturn { val u = x; " + std::to_string(ret) +
+                   " }\n}\ninternal val held = make<Item?>(null, Item(1))\npublic fun probe(): Int = held()\n";
         };
         expectRejectParity("Z01 null check origin", "zz", nullable("a", 1), nullable("if (a != null) a else panic(\"n\")", 2), nullable("a", 3), "cannot match or deleted anonymous lambda", 1, 3);
         expectAllowParity("Z01 null kept", nullable("a", 1), nullable("a", 2), 1, 2);
@@ -1348,8 +1415,8 @@ void runReceiverOriginMatrix() {
             const char* held;
             bool isProven = true;
         };
-        const std::string types =
-            "namespace zz\nclass Item(val id: Int)\nclass Cell<T>(var v: T)\ninterface P\nclass PP : P\nclass P2 : P\nfun <Z> same(z: Z): Z = z\nfun <Z: AnyRef> Z?.sure(): Z = this!!\nfun <Z> put(c: Cell<Z>, v: Z) { c.v = v }\n";
+        const std::string types = "namespace zz\ninternal class Item(internal val id: Int)\ninternal class Cell<T>(internal var v: T)\ninternal interface P\ninternal class PP : P\ninternal class P2 : P\ninternal fun <Z> same(z: Z): Z = "
+                                  "z\ninternal fun <Z: AnyRef> Z?.sure(): Z = this!!\ninternal fun <Z> put(c: Cell<Z>, v: Z) { c.v = v }\n";
         const std::vector<StoredCase> stored = {
             // 对非空值检查可空目标不收窄，旧容器实为 Cell<AnyRef>
             {"nullable test target", "<A: AnyRef, B: AnyRef> make(a: A, b: B, r: AnyRef, c: Cell<B>)", "val k = r is B?", "if (r !is B?) panic(\"n\")\nval x = Cell(r)\nx.v = a", "val x = Cell(b)",
@@ -1362,7 +1429,7 @@ void runReceiverOriginMatrix() {
         };
         for (const StoredCase& sc : stored) {
             auto build = [&](const char* bind, const char* store, int ret) {
-                return types + "fun " + sc.params + ": () -> Int {\n" + sc.common + "\n" + bind + "\nreturn { val u: AnyRef = x; val w: AnyRef = c; " + store + std::to_string(ret) + " }\n}\nval held = " + sc.held +
+                return types + "internal fun " + sc.params + ": () -> Int {\n" + sc.common + "\n" + bind + "\nreturn { val u: AnyRef = x; val w: AnyRef = c; " + store + std::to_string(ret) + " }\n}\ninternal val held = " + sc.held +
                        "\npublic fun probe(): Int = held()\n";
             };
             const std::string label = std::string("Z01 stored ") + sc.label;
@@ -1374,7 +1441,7 @@ void runReceiverOriginMatrix() {
     }
     // 接收者实参来源无法证明：来源相同也不得以两侧同为未知放行
     {
-        const std::string pick = "fun pick(x: String): String = x\nfun pick(x: AnyRef): Item = Item(9)\n";
+        const std::string pick = "internal fun pick(x: String): String = x\ninternal fun pick(x: AnyRef): Item = Item(9)\n";
         auto unproven = [&](int ret) { return source(topMake, topHeld, "when (val h = Hold(pick(a))) { else -> {\nval x = h.get(1)\n$L} }\n", "a", "y", ret) + pick; };
         YkSpace* sp = hosttest::newVmSpace();
         HOST_REQUIRE(hosttest::loadVm(sp, "zz", unproven(1)) == YK_OK);
@@ -1417,7 +1484,7 @@ void runSharedGenericBodySafetyMatrix() {
     };
 
     auto withTickDecl = [](const std::string& mod, const std::string& src, bool appendSentinelInit) -> std::string {
-        const std::string tickDecl = "@Native(\"" + mod + ".tick_init\")\nfun tickInit(): Int\n";
+        const std::string tickDecl = "@Native(\"" + mod + ".tick_init\")\ninternal fun tickInit(): Int\n";
         std::string out = src;
         size_t nl = out.find('\n');
         if (out.rfind("namespace ", 0) == 0 && nl != std::string::npos) {
@@ -1426,7 +1493,7 @@ void runSharedGenericBodySafetyMatrix() {
             out = tickDecl + "\n" + out;
         }
         if (appendSentinelInit) {
-            out += "\nval shouldNeverRun = tickInit()\n";
+            out += "\ninternal val shouldNeverRun = tickInit()\n";
         }
         return out;
     };
@@ -1524,14 +1591,14 @@ void runSharedGenericBodySafetyMatrix() {
     // 1. 独立反例 A：closure 入口（无额外签名变化，完整对应 handoff/closure v1/v2/v3/invalid）
     {
         const std::string cV1 = "namespace zz\n"
-                                "class Item(val id: Int)\n"
-                                "class Cell<T>(var v:T)\n"
-                                "fun <A:AnyRef,B:AnyRef> make(a:A,b:B,c:Cell<B>):()->Int {\n"
+                                "internal class Item(internal val id: Int)\n"
+                                "internal class Cell<T>(internal var v:T)\n"
+                                "internal fun <A:AnyRef,B:AnyRef> make(a:A,b:B,c:Cell<B>):()->Int {\n"
                                 "    return { val u:AnyRef=a; val w:AnyRef=b; c.v=b; 0 }\n"
                                 "}\n"
-                                "val cell=Cell<Item>(Item(1))\n"
-                                "val held=make<String,Item>(\"x\",Item(1),cell)\n"
-                                "fun read():Item=cell.v\n"
+                                "internal val cell=Cell<Item>(Item(1))\n"
+                                "internal val held=make<String,Item>(\"x\",Item(1),cell)\n"
+                                "internal fun read():Item=cell.v\n"
                                 "public fun probe():Int { held(); val o:AnyRef=read(); return if(o is String) 99 else if(o is Item) 2 else 0 }\n";
         const std::string cV2 = replaceAll(cV1, "make<String,Item>(\"x\",Item(1),cell)", "make<Item,Item>(Item(7),Item(1),cell)");
         const std::string cV3 = replaceAll(cV2, "c.v=b;", "c.v=a;");
@@ -1546,8 +1613,8 @@ void runSharedGenericBodySafetyMatrix() {
         const std::string cUnrel1 = cV3 + "public fun tag(): Int = 10\n";
         const std::string cUnrel2 = cV3 + "public fun tag(): Int = 20\n";
         {
-            const std::string u1 = replaceAll(cUnrel1, "public fun probe():Int", "fun probeInner():Int") + "public fun probe(): Int = probeInner() + tag()\n";
-            const std::string u2 = replaceAll(cUnrel2, "public fun probe():Int", "fun probeInner():Int") + "public fun probe(): Int = probeInner() + tag()\n";
+            const std::string u1 = replaceAll(cUnrel1, "public fun probe():Int", "internal fun probeInner():Int") + "public fun probe(): Int = probeInner() + tag()\n";
+            const std::string u2 = replaceAll(cUnrel2, "public fun probe():Int", "internal fun probeInner():Int") + "public fun probe(): Int = probeInner() + tag()\n";
             expectAllowParity("shared body closure cold v3 unrelated edit", u1, u2, 12, 22);
         }
 
@@ -1560,22 +1627,23 @@ void runSharedGenericBodySafetyMatrix() {
     // 2. 独立反例 B：interface 入口（无 Lambda，完整对应 handoff/interface v1/v2/v3/invalid）
     {
         const std::string iV1 = "namespace zz\n"
-                                "class Item(val id: Int)\n"
-                                "interface Job { fun run():Int }\n"
-                                "class Cell<T>(var v:T)\n"
-                                "class Worker<A:AnyRef,B:AnyRef>(val a:A,val b:B,val c:Cell<B>):Job {\n"
-                                "    override fun run():Int { c.v=b; return 0 }\n"
+                                "internal class Item(internal val id: Int)\n"
+                                "internal interface Job { internal fun run():Int }\n"
+                                "internal class Cell<T>(internal var v:T)\n"
+                                "internal class Worker<A:AnyRef,B:AnyRef>(internal val a:A,internal val b:B,internal val c:Cell<B>):Job {\n"
+                                "    internal override fun run():Int { c.v=b; return 0 }\n"
                                 "}\n"
-                                "val cell=Cell<Item>(Item(1))\n"
-                                "val held:Job=Worker<String,Item>(\"x\",Item(1),cell)\n"
-                                "fun read():Item=cell.v\n"
+                                "internal val cell=Cell<Item>(Item(1))\n"
+                                "internal val held:Job=Worker<String,Item>(\"x\",Item(1),cell)\n"
+                                "internal fun read():Item=cell.v\n"
                                 "public fun probe():Int { held.run(); val o:AnyRef=read(); return if(o is String) 99 else if(o is Item) 2 else 0 }\n";
         const std::string iV2 = replaceAll(iV1, "Worker<String,Item>(\"x\",Item(1),cell)", "Worker<Item,Item>(Item(7),Item(1),cell)");
         const std::string iV3 = replaceAll(iV2, "c.v=b;", "c.v=a;");
         const std::string iInvalid = replaceAll(iV1, "c.v=b;", "c.v=a;");
         const std::string iRec = replaceAll(replaceAll(iV2, "return 0", "return 5"), "if(o is Item) 2", "if(o is Item) 5");
         checkDirectAndThreeStep("shared body interface", iV1, iV2, iV3, iInvalid, iRec);
-        const std::string relay = "fun <X:AnyRef,Y:AnyRef> relay(x:X,t:Cell<Y>){ t.v=x }\n";
+        const std::string relayDecl = "fun <X:AnyRef,Y:AnyRef> relay(x:X,t:Cell<Y>){ t.v=x }\n";
+        const std::string relay = "internal " + relayDecl;
         auto via = [&](std::string src, std::string call) { return replaceAll(src, "c.v=b;", call + ";") + relay; };
         const auto p1 = via(iV1, "relay<B,B>(b,c)");
         const auto p2 = via(iV2, "relay<B,B>(b,c)");
@@ -1583,8 +1651,8 @@ void runSharedGenericBodySafetyMatrix() {
         checkDirectAndThreeStep("transitive paired", p1, p2, p3, via(iV1, "relay<A,B>(a,c)"), via(iRec, "relay<B,B>(b,c)"));
         // 定义模块保留同一共享实现，仅使用方重编，旧对象仍能通过接口进入调用方
         {
-            const std::string lib = "namespace lib\npublic class Cell<T>(public var v:T)\npublic " + relay + "public fun force(){ relay<String,String>(\"x\",Cell<String>(\"y\")) }\n";
-            auto app = [&](const std::string& src) { return replaceAll(replaceAll(replaceAll(src, relay, ""), "class Cell<T>(var v:T)", ""), "namespace zz", "namespace zz\nimport lib.*"); };
+            const std::string lib = "namespace lib\npublic class Cell<T>(public var v:T)\npublic " + relayDecl + "public fun force(){ relay<String,String>(\"x\",Cell<String>(\"y\")) }\n";
+            auto app = [&](const std::string& src) { return replaceAll(replaceAll(replaceAll(src, relay, ""), "internal class Cell<T>(internal var v:T)", ""), "namespace zz", "namespace zz\nimport lib.*"); };
             auto v1 = app(p1), v2 = app(p2), v3 = app(p3);
             auto provider = hosttest::compileVm("lib", lib);
             auto a = hosttest::compileVmWithDep("zz", v1, "lib", lib);
@@ -1639,15 +1707,15 @@ void runSharedGenericBodySafetyMatrix() {
         auto inlineRelay = [&](const std::string& src) { return replaceAll(src, relay, "inline " + replaceAll(relay, "t.v=x", "val dest=t; dest.v=x")); };
         expectAllowParity("transitive inline discharged requirement", inlineRelay(observeRun(p1)), inlineRelay(observeRun(replaceAll(p2, "return 0", "return 7"))), 2, 9);
         expectRejectParity("transitive inline open requirement", "zz", inlineRelay(p1), inlineRelay(p3), inlineRelay(via(iRec, "relay<B,B>(b,c)")), "unproven", 2, 5);
-        auto nestedRelay = [&](const std::string& src) { return replaceAll(inlineRelay(src), "relay<", "wrap<") + "inline fun <M:AnyRef,N:AnyRef> wrap(x:M,t:Cell<N>){ relay<M,N>(x,t) }\n"; };
+        auto nestedRelay = [&](const std::string& src) { return replaceAll(inlineRelay(src), "relay<", "wrap<") + "internal inline fun <M:AnyRef,N:AnyRef> wrap(x:M,t:Cell<N>){ relay<M,N>(x,t) }\n"; };
         expectAllowParity("transitive nested inline discharged requirement", nestedRelay(observeRun(p1)), nestedRelay(observeRun(replaceAll(p2, "return 0", "return 7"))), 2, 9);
         expectRejectParity("transitive nested inline open requirement", "zz", nestedRelay(p1), nestedRelay(p3), nestedRelay(via(iRec, "relay<B,B>(b,c)")), "unproven", 2, 5);
-        const std::string safeHelper = "fun <T:AnyRef> store(x:T,t:Cell<T>){ t.v=x }\n";
+        const std::string safeHelper = "internal fun <T:AnyRef> store(x:T,t:Cell<T>){ t.v=x }\n";
         expectAllowParity("transitive safe new helper", observeRun(iV1), observeRun(replaceAll(iV2, "c.v=b; return 0", "store(b,c); return 7") + safeHelper), 2, 9);
-        const std::string forward = "fun <Y:AnyRef,X:AnyRef> forward(t:Cell<Y>,x:X){ relay(x,t) }\n";
+        const std::string forward = "internal fun <Y:AnyRef,X:AnyRef> forward(t:Cell<Y>,x:X){ relay(x,t) }\n";
         auto chain = [&](std::string src, bool bad) { return replaceAll(src, "c.v=b;", bad ? "forward<B,A>(c,a);" : "forward<B,B>(c,b);") + forward + relay; };
         expectRejectParity("transitive inferred swapped relay", "zz", chain(iV1, false), chain(iV2, true), chain(iRec, false), "unproven", 2, 5);
-        const auto inner = replaceAll(iV2, "c.v=b;", "transfer<A,B>(a,b,c);") + "fun <X:AnyRef,Y:AnyRef> transfer(x:X,y:Y,t:Cell<Y>){ t.v=y }\n";
+        const auto inner = replaceAll(iV2, "c.v=b;", "transfer<A,B>(a,b,c);") + "internal fun <X:AnyRef,Y:AnyRef> transfer(x:X,y:Y,t:Cell<Y>){ t.v=y }\n";
         expectRejectParity("transitive unchanged outer", "zz", inner, replaceAll(inner, "t.v=y", "t.v=x"), replaceAll(inner, "if(o is Item) 2", "if(o is Item) 5"), "unproven", 2, 5);
         auto callback = [&](std::string src, bool bad) { return via(src, bad ? "val f={ relay<A,B>(a,c); 0 }; f()" : "val f={ relay<B,B>(b,c); 0 }; f()"); };
         // 保持捕获集合与签名不变，防止先被闭包身份判据挡住
@@ -1657,8 +1725,8 @@ void runSharedGenericBodySafetyMatrix() {
 
         // 正例：冷装 v3 后只改无关函数（Worker.run 未改），应放行
         {
-            const std::string u1 = replaceAll(iV3, "public fun probe():Int", "fun probeInner():Int") + "public fun tag(): Int = 10\npublic fun probe(): Int = probeInner() + tag()\n";
-            const std::string u2 = replaceAll(iV3, "public fun probe():Int", "fun probeInner():Int") + "public fun tag(): Int = 20\npublic fun probe(): Int = probeInner() + tag()\n";
+            const std::string u1 = replaceAll(iV3, "public fun probe():Int", "internal fun probeInner():Int") + "public fun tag(): Int = 10\npublic fun probe(): Int = probeInner() + tag()\n";
+            const std::string u2 = replaceAll(iV3, "public fun probe():Int", "internal fun probeInner():Int") + "public fun tag(): Int = 20\npublic fun probe(): Int = probeInner() + tag()\n";
             expectAllowParity("shared body interface cold v3 unrelated edit", u1, u2, 12, 22);
         }
 
@@ -1671,23 +1739,23 @@ void runSharedGenericBodySafetyMatrix() {
     // 3. 代表性间接流向与结构边界（返回流向、泛型辅助调用、泛型接口调用、闭包传参、局部函数、inline 展开、相同/子接口上界、具体上界逆流、容器不变性、可空性、实例换序）
     {
         // 3a. 返回流向：fun <A: AnyRef, B: AnyRef> pick(a: A, b: B): B = b -> = a（经旧闭包间接调）
-        const std::string retV1 = "namespace zz\nclass Item(val id: Int)\nclass Cell<T>(var v: T)\n"
-                                  "fun <A: AnyRef, B: AnyRef> retB(a: A, b: B): B = b\n"
-                                  "fun <A: AnyRef, B: AnyRef> make(a: A, b: B, c: Cell<B>): () -> Int = { val u: AnyRef = a; val w: AnyRef = b; c.v = retB<A, B>(a, b); 2 }\n"
-                                  "val cell = Cell<Item>(Item(1))\nval held = make<String, Item>(\"x\", Item(1), cell)\n"
-                                  "fun read(): Item = cell.v\n"
+        const std::string retV1 = "namespace zz\ninternal class Item(internal val id: Int)\ninternal class Cell<T>(internal var v: T)\n"
+                                  "internal fun <A: AnyRef, B: AnyRef> retB(a: A, b: B): B = b\n"
+                                  "internal fun <A: AnyRef, B: AnyRef> make(a: A, b: B, c: Cell<B>): () -> Int = { val u: AnyRef = a; val w: AnyRef = b; c.v = retB<A, B>(a, b); 2 }\n"
+                                  "internal val cell = Cell<Item>(Item(1))\ninternal val held = make<String, Item>(\"x\", Item(1), cell)\n"
+                                  "internal fun read(): Item = cell.v\n"
                                   "public fun probe(): Int { val r = held(); val o: AnyRef = read(); return if (o is String) 99 else if (o is Item) r else 0 }\n";
         const std::string retV2 = replaceAll(retV1, "make<String, Item>(\"x\", Item(1), cell)", "make<Item, Item>(Item(7), Item(1), cell)");
-        const std::string retV3 = replaceAll(retV2, "fun <A: AnyRef, B: AnyRef> retB(a: A, b: B): B = b", "fun <A: AnyRef, B: AnyRef> retB(a: A, b: B): B = a");
+        const std::string retV3 = replaceAll(retV2, "internal fun <A: AnyRef, B: AnyRef> retB(a: A, b: B): B = b", "internal fun <A: AnyRef, B: AnyRef> retB(a: A, b: B): B = a");
         const std::string retRec = replaceAll(retV2, "c.v = retB<A, B>(a, b); 2", "c.v = retB<A, B>(a, b); 5");
         expectRejectParity("shared body return flow", "zz", retV1, retV3, retRec, "unproven", 2, 5);
 
         // 3b. 泛型函数传参流向（隐式推断 put(c, a) 与显式 put<B>(c, a)）
-        const std::string argV1 = "namespace zz\nclass Item(val id: Int)\nclass Cell<T>(var v: T)\n"
-                                  "fun <T: AnyRef> put(c: Cell<T>, v: T) { c.v = v }\n"
-                                  "fun <A: AnyRef, B: AnyRef> make(a: A, b: B, c: Cell<B>): () -> Int = { val u: AnyRef = a; val w: AnyRef = b; put(c, b); 2 }\n"
-                                  "val cell = Cell<Item>(Item(1))\nval held = make<String, Item>(\"x\", Item(1), cell)\n"
-                                  "fun read(): Item = cell.v\n"
+        const std::string argV1 = "namespace zz\ninternal class Item(internal val id: Int)\ninternal class Cell<T>(internal var v: T)\n"
+                                  "internal fun <T: AnyRef> put(c: Cell<T>, v: T) { c.v = v }\n"
+                                  "internal fun <A: AnyRef, B: AnyRef> make(a: A, b: B, c: Cell<B>): () -> Int = { val u: AnyRef = a; val w: AnyRef = b; put(c, b); 2 }\n"
+                                  "internal val cell = Cell<Item>(Item(1))\ninternal val held = make<String, Item>(\"x\", Item(1), cell)\n"
+                                  "internal fun read(): Item = cell.v\n"
                                   "public fun probe(): Int { val r = held(); val o: AnyRef = read(); return if (o is String) 99 else if (o is Item) r else 0 }\n";
         const std::string argV2 = replaceAll(argV1, "make<String, Item>(\"x\", Item(1), cell)", "make<Item, Item>(Item(7), Item(1), cell)");
         const std::string argV3Inf = replaceAll(argV2, "put(c, b);", "put(c, a);");
@@ -1697,11 +1765,11 @@ void runSharedGenericBodySafetyMatrix() {
         expectRejectParity("shared body generic call explicit arg flow", "zz", argV1, argV3Exp, argRec, "unproven", 2, 5);
 
         // 3c. 泛型接口调用流向：Sink<B>.put(a)
-        const std::string ifaceCallV1 = "namespace zz\nclass Item(val id: Int)\ninterface Sink<T> { fun put(x: T) }\n"
-                                        "class CellSink<T>(var v: T) : Sink<T> { override fun put(x: T) { v = x } }\n"
-                                        "fun <A: AnyRef, B: AnyRef> make(a: A, b: B, s: Sink<B>): () -> Int = { val u: AnyRef = a; val w: AnyRef = b; s.put(b); 2 }\n"
-                                        "val sink = CellSink<Item>(Item(1))\nval held = make<String, Item>(\"x\", Item(1), sink)\n"
-                                        "fun read(): Item = sink.v\n"
+        const std::string ifaceCallV1 = "namespace zz\ninternal class Item(internal val id: Int)\ninternal interface Sink<T> { internal fun put(x: T) }\n"
+                                        "internal class CellSink<T>(internal var v: T) : Sink<T> { internal override fun put(x: T) { v = x } }\n"
+                                        "internal fun <A: AnyRef, B: AnyRef> make(a: A, b: B, s: Sink<B>): () -> Int = { val u: AnyRef = a; val w: AnyRef = b; s.put(b); 2 }\n"
+                                        "internal val sink = CellSink<Item>(Item(1))\ninternal val held = make<String, Item>(\"x\", Item(1), sink)\n"
+                                        "internal fun read(): Item = sink.v\n"
                                         "public fun probe(): Int { val r = held(); val o: AnyRef = read(); return if (o is String) 99 else if (o is Item) r else 0 }\n";
         const std::string ifaceCallV2 = replaceAll(ifaceCallV1, "make<String, Item>(\"x\", Item(1), sink)", "make<Item, Item>(Item(7), Item(1), sink)");
         const std::string ifaceCallV3 = replaceAll(ifaceCallV2, "s.put(b);", "s.put(a);");
@@ -1709,41 +1777,44 @@ void runSharedGenericBodySafetyMatrix() {
         expectRejectParity("shared body generic interface call arg flow", "zz", ifaceCallV1, ifaceCallV3, ifaceCallRec, "unproven", 2, 5);
 
         // 3d. 局部函数、匿名对象方法与内联展开（inline fun pickY、run { c.v = a }、local fun、object : Job）
-        const std::string inlV1 = "namespace zz\ninterface Job { fun run(): Int }\nclass Item(val id: Int)\nclass Cell<T>(var v: T)\n"
-                                  "inline fun <X: AnyRef, Y: AnyRef> pickY(x: X, y: Y): Y = y\n"
-                                  "class Worker<A: AnyRef, B: AnyRef>(val a: A, val b: B, val c: Cell<B>) : Job { override fun run(): Int { val u: AnyRef = a; val w: AnyRef = b; c.v = pickY(a, b); return 2 } }\n"
-                                  "val cell = Cell<Item>(Item(1))\nval held: Job = Worker<String, Item>(\"x\", Item(1), cell)\n"
-                                  "fun read(): Item = cell.v\n"
-                                  "public fun probe(): Int { val r = held.run(); val o: AnyRef = read(); return if (o is String) 99 else if (o is Item) r else 0 }\n";
+        const std::string inlV1 =
+            "namespace zz\ninternal interface Job { internal fun run(): Int }\ninternal class Item(internal val id: Int)\ninternal class Cell<T>(internal var v: T)\n"
+            "internal inline fun <X: AnyRef, Y: AnyRef> pickY(x: X, y: Y): Y = y\n"
+            "internal class Worker<A: AnyRef, B: AnyRef>(internal val a: A, internal val b: B, internal val c: Cell<B>) : Job { internal override fun run(): Int { val u: AnyRef = a; val w: AnyRef = b; c.v = pickY(a, b); return 2 } }\n"
+            "internal val cell = Cell<Item>(Item(1))\ninternal val held: Job = Worker<String, Item>(\"x\", Item(1), cell)\n"
+            "internal fun read(): Item = cell.v\n"
+            "public fun probe(): Int { val r = held.run(); val o: AnyRef = read(); return if (o is String) 99 else if (o is Item) r else 0 }\n";
         const std::string inlV2 = replaceAll(inlV1, "Worker<String, Item>(\"x\", Item(1), cell)", "Worker<Item, Item>(Item(7), Item(1), cell)");
         const std::string inlV3 = replaceAll(inlV2, "pickY(x: X, y: Y): Y = y", "pickY(x: X, y: Y): Y = x");
         const std::string inlRec = replaceAll(inlV2, "c.v = pickY(a, b); return 2", "c.v = pickY(a, b); return 5");
         expectRejectParity("shared body inline helper body flow", "zz", inlV1, inlV3, inlRec, "unproven", 2, 5);
 
-        const std::string runV1 = "namespace zz\ninterface Job { fun exec(): Int }\nclass Item(val id: Int)\nclass Cell<T>(var v: T)\n"
-                                  "class Worker<A: AnyRef, B: AnyRef>(val a: A, val b: B, val c: Cell<B>) : Job { override fun exec(): Int { val u: AnyRef = a; val w: AnyRef = b; run { c.v = b }; return 2 } }\n"
-                                  "val cell = Cell<Item>(Item(1))\nval held: Job = Worker<String, Item>(\"x\", Item(1), cell)\n"
-                                  "fun read(): Item = cell.v\n"
-                                  "public fun probe(): Int { val r = held.exec(); val o: AnyRef = read(); return if (o is String) 99 else if (o is Item) r else 0 }\n";
+        const std::string runV1 =
+            "namespace zz\ninternal interface Job { internal fun exec(): Int }\ninternal class Item(internal val id: Int)\ninternal class Cell<T>(internal var v: T)\n"
+            "internal class Worker<A: AnyRef, B: AnyRef>(internal val a: A, internal val b: B, internal val c: Cell<B>) : Job { internal override fun exec(): Int { val u: AnyRef = a; val w: AnyRef = b; run { c.v = b }; return 2 } }\n"
+            "internal val cell = Cell<Item>(Item(1))\ninternal val held: Job = Worker<String, Item>(\"x\", Item(1), cell)\n"
+            "internal fun read(): Item = cell.v\n"
+            "public fun probe(): Int { val r = held.exec(); val o: AnyRef = read(); return if (o is String) 99 else if (o is Item) r else 0 }\n";
         const std::string runV2 = replaceAll(runV1, "Worker<String, Item>(\"x\", Item(1), cell)", "Worker<Item, Item>(Item(7), Item(1), cell)");
         const std::string runV3 = replaceAll(runV2, "c.v = b", "c.v = a");
         const std::string runRec = replaceAll(runV2, "run { c.v = b }; return 2", "run { c.v = b }; return 5");
         expectRejectParity("shared body inlined lambda body flow", "zz", runV1, runV3, runRec, "unproven", 2, 5);
 
-        const std::string lfnV1 = "namespace zz\ninterface Job { fun run(): Int }\nclass Item(val id: Int)\nclass Cell<T>(var v: T)\n"
-                                  "class Worker<A: AnyRef, B: AnyRef>(val a: A, val b: B, val c: Cell<B>) : Job { override fun run(): Int { fun step() { val u: AnyRef = a; val w: AnyRef = b; c.v = b }; step(); return 2 } }\n"
-                                  "val cell = Cell<Item>(Item(1))\nval held: Job = Worker<String, Item>(\"x\", Item(1), cell)\n"
-                                  "fun read(): Item = cell.v\n"
+        const std::string lfnV1 = "namespace zz\ninternal interface Job { internal fun run(): Int }\ninternal class Item(internal val id: Int)\ninternal class Cell<T>(internal var v: T)\n"
+                                  "internal class Worker<A: AnyRef, B: AnyRef>(internal val a: A, internal val b: B, internal val c: Cell<B>) : Job { internal override fun run(): Int { fun step() { val u: AnyRef = a; val w: AnyRef = b; "
+                                  "c.v = b }; step(); return 2 } }\n"
+                                  "internal val cell = Cell<Item>(Item(1))\ninternal val held: Job = Worker<String, Item>(\"x\", Item(1), cell)\n"
+                                  "internal fun read(): Item = cell.v\n"
                                   "public fun probe(): Int { val r = held.run(); val o: AnyRef = read(); return if (o is String) 99 else if (o is Item) r else 0 }\n";
         const std::string lfnV2 = replaceAll(lfnV1, "Worker<String, Item>(\"x\", Item(1), cell)", "Worker<Item, Item>(Item(7), Item(1), cell)");
         const std::string lfnV3 = replaceAll(lfnV2, "c.v = b", "c.v = a");
         const std::string lfnRec = replaceAll(lfnV2, "step(); return 2", "step(); return 5");
         expectRejectParity("shared body local func body flow", "zz", lfnV1, lfnV3, lfnRec, "unproven", 2, 5);
 
-        const std::string anonV1 = "namespace zz\ninterface Job { fun run(): Int }\nclass Item(val id: Int)\nclass Cell<T>(var v: T)\n"
-                                   "fun <A: AnyRef, B: AnyRef> make(a: A, b: B, c: Cell<B>): Job = object : Job { override fun run(): Int { val u: AnyRef = a; val w: AnyRef = b; c.v = b; return 2 } }\n"
-                                   "val cell = Cell<Item>(Item(1))\nval held: Job = make<String, Item>(\"x\", Item(1), cell)\n"
-                                   "fun read(): Item = cell.v\n"
+        const std::string anonV1 = "namespace zz\ninternal interface Job { internal fun run(): Int }\ninternal class Item(internal val id: Int)\ninternal class Cell<T>(internal var v: T)\n"
+                                   "internal fun <A: AnyRef, B: AnyRef> make(a: A, b: B, c: Cell<B>): Job = object : Job { internal override fun run(): Int { val u: AnyRef = a; val w: AnyRef = b; c.v = b; return 2 } }\n"
+                                   "internal val cell = Cell<Item>(Item(1))\ninternal val held: Job = make<String, Item>(\"x\", Item(1), cell)\n"
+                                   "internal fun read(): Item = cell.v\n"
                                    "public fun probe(): Int { val r = held.run(); val o: AnyRef = read(); return if (o is String) 99 else if (o is Item) r else 0 }\n";
         const std::string anonV2 = replaceAll(anonV1, "make<String, Item>(\"x\", Item(1), cell)", "make<Item, Item>(Item(7), Item(1), cell)");
         const std::string anonV3 = replaceAll(anonV2, "c.v = b;", "c.v = a;");
@@ -1751,13 +1822,13 @@ void runSharedGenericBodySafetyMatrix() {
         expectRejectParity("shared body anon object method body flow", "zz", anonV1, anonV3, anonRec, "cannot match or deleted anonymous object", 2, 5);
 
         // 3e. 相同/子接口上界：A : Sub, B : Base（合法上界流向 val x: Base = a 允许；c.v = a 拒绝）
-        const std::string bndV1 = "namespace zz\ninterface Base { fun tag(): Int }\ninterface Sub : Base\n"
-                                  "class ImplA : Sub { override fun tag(): Int = 1 }\n"
-                                  "class ImplB : Base { override fun tag(): Int = 2 }\n"
-                                  "class Cell<T>(var v: T)\n"
-                                  "fun <A: Sub, B: Base> make(a: A, b: B, c: Cell<B>): () -> Int = { val u: Base = a; val w: Base = b; c.v = b; u.tag() + w.tag() }\n"
-                                  "val cell = Cell<ImplB>(ImplB())\nval held = make<ImplA, ImplB>(ImplA(), ImplB(), cell)\n"
-                                  "fun read(): ImplB = cell.v\n"
+        const std::string bndV1 = "namespace zz\ninternal interface Base { internal fun tag(): Int }\ninternal interface Sub : Base\n"
+                                  "internal class ImplA : Sub { internal override fun tag(): Int = 1 }\n"
+                                  "internal class ImplB : Base { internal override fun tag(): Int = 2 }\n"
+                                  "internal class Cell<T>(internal var v: T)\n"
+                                  "internal fun <A: Sub, B: Base> make(a: A, b: B, c: Cell<B>): () -> Int = { val u: Base = a; val w: Base = b; c.v = b; u.tag() + w.tag() }\n"
+                                  "internal val cell = Cell<ImplB>(ImplB())\ninternal val held = make<ImplA, ImplB>(ImplA(), ImplB(), cell)\n"
+                                  "internal fun read(): ImplB = cell.v\n"
                                   "public fun probe(): Int { val r = held(); val o: AnyRef = read(); return if (o is ImplA) 99 else if (o is ImplB) r else 0 }\n";
         const std::string bndPosV2 = replaceAll(bndV1, "u.tag() + w.tag()", "u.tag() + w.tag() + 1");
         expectAllowParity("shared body legal upper bound flow A:Sub -> Base", bndV1, bndPosV2, 3, 4);
@@ -1767,67 +1838,67 @@ void runSharedGenericBodySafetyMatrix() {
         expectRejectParity("shared body sub/base bound A->B rejected", "zz", bndV1, bndBadV3, bndRec, "cannot delete", 3, 5);
 
         // 3f. 具体上界逆流（AnyRef -> A）与容器不变性（Cell<A> -> Cell<AnyRef>）
-        const std::string revV1 = "namespace zz\nclass Item(val id: Int)\nclass Cell<T>(var v: T)\n"
-                                  "fun <A: AnyRef> make(a: A, raw: AnyRef, c: Cell<A>): () -> Int = { val u: AnyRef = a; val w: AnyRef = raw; c.v = a; 2 }\n"
-                                  "val cell = Cell<Item>(Item(1))\nval held = make<Item>(Item(1), \"boom\", cell)\n"
-                                  "fun read(): Item = cell.v\n"
+        const std::string revV1 = "namespace zz\ninternal class Item(internal val id: Int)\ninternal class Cell<T>(internal var v: T)\n"
+                                  "internal fun <A: AnyRef> make(a: A, raw: AnyRef, c: Cell<A>): () -> Int = { val u: AnyRef = a; val w: AnyRef = raw; c.v = a; 2 }\n"
+                                  "internal val cell = Cell<Item>(Item(1))\ninternal val held = make<Item>(Item(1), \"boom\", cell)\n"
+                                  "internal fun read(): Item = cell.v\n"
                                   "public fun probe(): Int { val r = held(); val o: AnyRef = read(); return if (o is String) 99 else if (o is Item) r else 0 }\n";
         const std::string revV3 = replaceAll(replaceAll(revV1, "make<Item>(Item(1), \"boom\", cell)", "make<AnyRef>(Item(1), \"boom\", Cell<AnyRef>(Item(1)))"), "c.v = a;", "c.v = raw;");
         const std::string revRec = replaceAll(revV1, "c.v = a; 2", "c.v = a; 5");
         expectRejectParity("shared body AnyRef -> A reverse flow", "zz", revV1, revV3, revRec, "unproven", 2, 5);
 
-        const std::string invV1 = "namespace zz\nclass Item(val id: Int)\nclass Cell<T>(var v: T)\n"
-                                  "fun poison(x: Cell<AnyRef>) { x.v = \"boom\" }\n"
-                                  "fun <A: AnyRef> make(a: A, c: Cell<A>): () -> Int = { val u: AnyRef = a; c.v = a; 2 }\n"
-                                  "val cell = Cell<Item>(Item(1))\nval held = make<Item>(Item(1), cell)\n"
-                                  "fun read(): Item = cell.v\n"
+        const std::string invV1 = "namespace zz\ninternal class Item(internal val id: Int)\ninternal class Cell<T>(internal var v: T)\n"
+                                  "internal fun poison(x: Cell<AnyRef>) { x.v = \"boom\" }\n"
+                                  "internal fun <A: AnyRef> make(a: A, c: Cell<A>): () -> Int = { val u: AnyRef = a; c.v = a; 2 }\n"
+                                  "internal val cell = Cell<Item>(Item(1))\ninternal val held = make<Item>(Item(1), cell)\n"
+                                  "internal fun read(): Item = cell.v\n"
                                   "public fun probe(): Int { val r = held(); val o: AnyRef = read(); return if (o is String) 99 else if (o is Item) r else 0 }\n";
         const std::string invV3 = replaceAll(replaceAll(invV1, "make<Item>(Item(1), cell)", "make<AnyRef>(Item(1), Cell<AnyRef>(Item(1)))"), "c.v = a;", "poison(c);");
         const std::string invRec = replaceAll(invV1, "c.v = a; 2", "c.v = a; 5");
         expectRejectParity("shared body Cell<A> -> Cell<AnyRef> invariance", "zz", invV1, invV3, invRec, "unproven", 2, 5);
 
         // 3g. 实例顺序不变性（<Item, Item> 与 <Other, Other> 互换实例化顺序，结论不变）
-        const std::string ordV1 = "namespace zz\nclass Item(val id: Int)\nclass Other(val id: Int)\nclass Cell<T>(var v: T)\n"
-                                  "fun <A: AnyRef, B: AnyRef> make(a: A, b: B, c: Cell<B>): () -> Int = { val u: AnyRef = a; val w: AnyRef = b; c.v = b; 2 }\n"
-                                  "val cell = Cell<Item>(Item(1))\nval held = make<String, Item>(\"x\", Item(1), cell)\n"
-                                  "fun read(): Item = cell.v\n"
+        const std::string ordV1 = "namespace zz\ninternal class Item(internal val id: Int)\ninternal class Other(internal val id: Int)\ninternal class Cell<T>(internal var v: T)\n"
+                                  "internal fun <A: AnyRef, B: AnyRef> make(a: A, b: B, c: Cell<B>): () -> Int = { val u: AnyRef = a; val w: AnyRef = b; c.v = b; 2 }\n"
+                                  "internal val cell = Cell<Item>(Item(1))\ninternal val held = make<String, Item>(\"x\", Item(1), cell)\n"
+                                  "internal fun read(): Item = cell.v\n"
                                   "public fun probe(): Int { val r = held(); val o: AnyRef = read(); return if (o is String) 99 else if (o is Item) r else 0 }\n";
-        const std::string ordV3A = "namespace zz\nclass Item(val id: Int)\nclass Other(val id: Int)\nclass Cell<T>(var v: T)\n"
-                                   "fun <A: AnyRef, B: AnyRef> make(a: A, b: B, c: Cell<B>): () -> Int = { val u: AnyRef = a; val w: AnyRef = b; c.v = a; 2 }\n"
-                                   "val cell = Cell<Item>(Item(1))\nval held = make<Item, Item>(Item(7), Item(1), cell)\nval h2 = make<Other, Other>(Other(1), Other(2), Cell<Other>(Other(3)))\n"
-                                   "fun read(): Item = cell.v\n"
+        const std::string ordV3A = "namespace zz\ninternal class Item(internal val id: Int)\ninternal class Other(internal val id: Int)\ninternal class Cell<T>(internal var v: T)\n"
+                                   "internal fun <A: AnyRef, B: AnyRef> make(a: A, b: B, c: Cell<B>): () -> Int = { val u: AnyRef = a; val w: AnyRef = b; c.v = a; 2 }\n"
+                                   "internal val cell = Cell<Item>(Item(1))\ninternal val held = make<Item, Item>(Item(7), Item(1), cell)\ninternal val h2 = make<Other, Other>(Other(1), Other(2), Cell<Other>(Other(3)))\n"
+                                   "internal fun read(): Item = cell.v\n"
                                    "public fun probe(): Int { val r = held(); val o: AnyRef = read(); return if (o is String) 99 else if (o is Item) r else 0 }\n";
-        const std::string ordV3B = "namespace zz\nclass Item(val id: Int)\nclass Other(val id: Int)\nclass Cell<T>(var v: T)\n"
-                                   "fun <A: AnyRef, B: AnyRef> make(a: A, b: B, c: Cell<B>): () -> Int = { val u: AnyRef = a; val w: AnyRef = b; c.v = a; 2 }\n"
-                                   "val cell = Cell<Item>(Item(1))\nval h2 = make<Other, Other>(Other(1), Other(2), Cell<Other>(Other(3)))\nval held = make<Item, Item>(Item(7), Item(1), cell)\n"
-                                   "fun read(): Item = cell.v\n"
+        const std::string ordV3B = "namespace zz\ninternal class Item(internal val id: Int)\ninternal class Other(internal val id: Int)\ninternal class Cell<T>(internal var v: T)\n"
+                                   "internal fun <A: AnyRef, B: AnyRef> make(a: A, b: B, c: Cell<B>): () -> Int = { val u: AnyRef = a; val w: AnyRef = b; c.v = a; 2 }\n"
+                                   "internal val cell = Cell<Item>(Item(1))\ninternal val h2 = make<Other, Other>(Other(1), Other(2), Cell<Other>(Other(3)))\ninternal val held = make<Item, Item>(Item(7), Item(1), cell)\n"
+                                   "internal fun read(): Item = cell.v\n"
                                    "public fun probe(): Int { val r = held(); val o: AnyRef = read(); return if (o is String) 99 else if (o is Item) r else 0 }\n";
         const std::string ordRec = replaceAll(ordV1, "c.v = b; 2", "c.v = b; 5");
         expectRejectParity("shared body inst order A", "zz", ordV1, ordV3A, ordRec, "unproven", 2, 5);
         expectRejectParity("shared body inst order B", "zz", ordV1, ordV3B, ordRec, "unproven", 2, 5);
 
         // 3h. 闭包参数流向（fn: (B) -> Unit，传 a）与无约束形参可空性（null -> Cell<A>.v）
-        const std::string fnV1 = "namespace zz\nclass Item(val id: Int)\nclass Cell<T>(var v: T)\n"
-                                 "fun <A: AnyRef, B: AnyRef> make(a: A, b: B, fn: (B) -> Unit): () -> Int = { val u: AnyRef = a; val w: AnyRef = b; fn(b); 2 }\n"
-                                 "val cell = Cell<Item>(Item(1))\nval held = make<String, Item>(\"x\", Item(1), { it -> cell.v = it })\n"
-                                 "fun read(): Item = cell.v\n"
+        const std::string fnV1 = "namespace zz\ninternal class Item(internal val id: Int)\ninternal class Cell<T>(internal var v: T)\n"
+                                 "internal fun <A: AnyRef, B: AnyRef> make(a: A, b: B, fn: (B) -> Unit): () -> Int = { val u: AnyRef = a; val w: AnyRef = b; fn(b); 2 }\n"
+                                 "internal val cell = Cell<Item>(Item(1))\ninternal val held = make<String, Item>(\"x\", Item(1), { it -> cell.v = it })\n"
+                                 "internal fun read(): Item = cell.v\n"
                                  "public fun probe(): Int { val r = held(); val o: AnyRef = read(); return if (o is String) 99 else if (o is Item) r else 0 }\n";
         const std::string fnV3 = replaceAll(replaceAll(fnV1, "make<String, Item>(\"x\", Item(1),", "make<Item, Item>(Item(7), Item(1),"), "fn(b);", "fn(a);");
         const std::string fnRec = replaceAll(fnV1, "fn(b); 2", "fn(b); 5");
         expectRejectParity("shared body closure call arg flow", "zz", fnV1, fnV3, fnRec, "unproven", 2, 5);
 
-        const std::string nullV1 = "namespace zz\nclass Item(val id: Int)\nclass Cell<T>(var v: T)\n"
-                                   "fun <A> make(a: A, c: Cell<A>): () -> Int = { val u = a; c.v = a; 2 }\n"
-                                   "val cell = Cell<Item>(Item(1))\nval held = make<Item>(Item(1), cell)\n"
+        const std::string nullV1 = "namespace zz\ninternal class Item(internal val id: Int)\ninternal class Cell<T>(internal var v: T)\n"
+                                   "internal fun <A> make(a: A, c: Cell<A>): () -> Int = { val u = a; c.v = a; 2 }\n"
+                                   "internal val cell = Cell<Item>(Item(1))\ninternal val held = make<Item>(Item(1), cell)\n"
                                    "public fun probe(): Int { val r = held(); val o: AnyRef = cell.v; return if (o is Item) r else 0 }\n";
         const std::string nullV3 = replaceAll(replaceAll(nullV1, "make<Item>(Item(1), cell)", "make<Item?>(Item(1), Cell<Item?>(Item(1)))"), "c.v = a;", "c.v = null;");
         const std::string nullRec = replaceAll(nullV1, "c.v = a; 2", "c.v = a; 5");
         expectRejectParity("shared body null into unconstrained erased T", "zz", nullV1, nullV3, nullRec, "cannot delete", 2, 5);
 
-        const std::string nnV1 = "namespace zz\nclass Item(val id: Int)\n"
-                                 "fun takeNonNull(x: AnyRef): Int = 2\n"
-                                 "fun <A> make(a: A): () -> Int = { val u = a; 2 }\n"
-                                 "val held = make<Item?>(null)\n"
+        const std::string nnV1 = "namespace zz\ninternal class Item(internal val id: Int)\n"
+                                 "internal fun takeNonNull(x: AnyRef): Int = 2\n"
+                                 "internal fun <A> make(a: A): () -> Int = { val u = a; 2 }\n"
+                                 "internal val held = make<Item?>(null)\n"
                                  "public fun probe(): Int = held()\n";
         const std::string nnV3 = replaceAll(replaceAll(nnV1, "make<Item?>(null)", "make<Item>(Item(1))"), "val u = a; 2", "val u = a; takeNonNull(a)");
         const std::string nnRec = replaceAll(nnV1, "val u = a; 2", "val u = a; 5");
@@ -1842,14 +1913,14 @@ void runSharedGenericBodySafetyMatrix() {
         const std::string libSafeV2 = replaceAll(libV1, "c.v = b; 2", "c.v = b; 5");
         const std::string libBadV3 = "namespace lib\n"
                                      "public class Cell<T>(public var v: T)\n"
-                                     "class LocalItem(val id: Int)\n"
+                                     "internal class LocalItem(internal val id: Int)\n"
                                      "public fun <A: AnyRef, B: AnyRef> make(a: A, b: B, c: Cell<B>): () -> Int = { val u: AnyRef = a; val w: AnyRef = b; c.v = a; 2 }\n"
-                                     "val localProbe = make<LocalItem, LocalItem>(LocalItem(1), LocalItem(2), Cell<LocalItem>(LocalItem(3)))\n";
+                                     "internal val localProbe = make<LocalItem, LocalItem>(LocalItem(1), LocalItem(2), Cell<LocalItem>(LocalItem(3)))\n";
         const std::string appV1 = "namespace app\nimport lib.*\n"
-                                  "class Item(val id: Int)\n"
-                                  "val cell = Cell<Item>(Item(1))\n"
-                                  "val held = make<String, Item>(\"x\", Item(1), cell)\n"
-                                  "fun read(): Item = cell.v\n"
+                                  "internal class Item(internal val id: Int)\n"
+                                  "internal val cell = Cell<Item>(Item(1))\n"
+                                  "internal val held = make<String, Item>(\"x\", Item(1), cell)\n"
+                                  "internal fun read(): Item = cell.v\n"
                                   "public fun probe(): Int { val r = held(); val o: AnyRef = read(); return if (o is String) 99 else if (o is Item) r else 0 }\n";
         const std::string appV2 = replaceAll(appV1, "make<String, Item>(\"x\", Item(1), cell)", "make<Item, Item>(Item(7), Item(1), cell)");
 

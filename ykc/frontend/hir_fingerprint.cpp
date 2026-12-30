@@ -181,6 +181,7 @@ struct Fingerprint {
         number(p.isNoinline);
         number(p.isCrossinline);
         number(p.isVal);
+        number(p.visibility);
         if (withDefault)
             syntax(p.defaultValue.get());
     }
@@ -201,6 +202,7 @@ struct Fingerprint {
         text(d.name);
         constraints(d);
         number(d.isInline);
+        number(d.visibility);
         if (d.isSuspend)
             text("suspend");
         number(d.isMutating);
@@ -229,6 +231,8 @@ struct Fingerprint {
     void declaration(const AstTypeDecl& d, bool methods = true, bool defaults = true) {
         text(d.name);
         number(d.kind);
+        number(d.visibility);
+        number(d.isSealed);
         constraints(d);
         for (auto& p : d.primaryParams)
             param(p, defaults);
@@ -244,6 +248,8 @@ struct Fingerprint {
             text(f.name);
             type(f.typeAnnot);
             number(f.isVal);
+            number(f.visibility);
+            number(f.setter.present ? f.setter.visibility : f.visibility);
             syntax(f.initExpr.get());
             syntax(f.delegateExpr.get());
             syntax(f.getter.body.get());
@@ -356,6 +362,8 @@ uint64_t TypeChecker::bodyFingerprint(const AstTypeDecl& decl) {
     auto before = m_timings ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     fp.binding = [&](auto& expr) { return expressionBinding(expr); };
     fp.declaration(decl, false, false);
+    if (auto it = m_sealedHashes.find(&decl); it != m_sealedHashes.end())
+        fp.number(it->second);
     if (m_timings)
         m_timings->fingerprintMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - before).count();
     for (auto& f : decl.methods)

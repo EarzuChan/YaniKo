@@ -1,14 +1,14 @@
 // Array<UByte> UTF-8 & endian binary I/O, Float/Double rawBits, Comparable & sort
 
-class BoxNum(val v: Int) : Comparable<BoxNum> {
+internal class BoxNum(internal val v: Int) : Comparable<BoxNum> {
     public override operator fun compareTo(other: BoxNum): Int = this.v.compareTo(other.v)
 
     public fun toString(): String = "Box(${this.v})"
 }
 
-fun cmpDescInt(a: Int, b: Int): Int = b.compareTo(a)
+internal fun cmpDescInt(a: Int, b: Int): Int = b.compareTo(a)
 
-fun <T : Comparable<T>> clampGeneric(x: T, lo: T, hi: T): T {
+internal fun <T : Comparable<T>> clampGeneric(x: T, lo: T, hi: T): T {
     if (x.compareTo(lo) < 0) {
         return lo
     }
@@ -18,7 +18,7 @@ fun <T : Comparable<T>> clampGeneric(x: T, lo: T, hi: T): T {
     return x
 }
 
-fun main() {
+internal fun main() {
     // 1. UTF-8 encode/decode (ASCII, CJK/Emoji, embedded \0, invalid sequences -> U+FFFD)
     val msg = "Hi\u0000中🎉"
     val utf8 = msg.encodeToUtf8()

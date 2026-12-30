@@ -27,7 +27,7 @@ struct Version {
     std::string src;
 };
 
-const std::string kDevPrefix = "@Native(\"host_rd.barrier\")\nfun barrier(): Int\n";
+const std::string kDevPrefix = "@Native(\"host_rd.barrier\")\ninternal fun barrier(): Int\n";
 
 Version makeVersion(SaveKind kind, int32_t value, bool barrierHook, const std::vector<int32_t>& keepHooks = {}) {
     Version v;

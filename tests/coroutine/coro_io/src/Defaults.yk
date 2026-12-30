@@ -6,8 +6,8 @@ public suspend fun withOffset(seed: Int, delta: Int = seed + 1): Int {
 }
 
 public interface Score {
-    fun bonus(): Int
-    suspend fun score(a: Int, b: Int, c: Int = when (val seed = a + b) {
+    internal fun bonus(): Int
+    internal suspend fun score(a: Int, b: Int, c: Int = when (val seed = a + b) {
         0 -> 0
         else -> withOffset(seed) + bonus()
     }): Int

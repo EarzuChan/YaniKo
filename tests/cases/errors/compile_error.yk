@@ -1,4 +1,4 @@
-fun main() {
+internal fun main() {
     val x = 10
     x = 20
 }

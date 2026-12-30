@@ -40,7 +40,7 @@ public class C : I {
     public override fun edit(x: Int, y: Int): Int = x + y
 }
 '@
-$slotApp = "fun main(): Int {`n    val i: I = C()`n    return "
+$slotApp = "internal fun main(): Int {`n    val i: I = C()`n    return "
 $typedLib = @'
 public fun <T> identity(x: T): T = x
 public interface I<T> {
@@ -50,7 +50,7 @@ public class C : I<Int> {
     public override fun f(x: Int, y: Int): Int = y + 17
 }
 '@
-$typedApp = "fun main(): Int {`n    val i: I<Int> = C()`n    return i.f(0)`n}"
+$typedApp = "internal fun main(): Int {`n    val i: I<Int> = C()`n    return i.f(0)`n}"
 $refLib = @'
 public class A
 public fun <T> identity(x: T): T = x
@@ -73,14 +73,14 @@ public interface Step {
     @Trace public suspend operator fun invoke(vararg xs: Int): Int
 }
 public interface Derived : Step
-class Real : Derived {
+internal class Real : Derived {
     @Trace public override suspend fun invoke(vararg xs: Int): Int = xs.size
 }
 public fun make(): Derived = Real()
 '@
 $dispatchApp = @'
 public suspend fun evaluate(): Int = make()(1, 2, 3)
-fun main(): Int = 17
+internal fun main(): Int = 17
 '@
 $genericInvokeLib = $traceLib.Replace('Stamp(public var item: Int)', 'Stamp<T : AnyRef>(public var item: T)') + @'
 
@@ -95,7 +95,7 @@ public suspend fun evaluate(read: suspend () -> Int): Int {
     val text = stamp.through("tag")
     return if (text == "tag") stamp(read) else -1
 }
-fun main(): Int = Stamp("ok")[3]
+internal fun main(): Int = Stamp("ok")[3]
 '@
 $indexLib = $traceLib + @'
 
@@ -109,7 +109,7 @@ public suspend fun store(read: suspend () -> Int): Int {
     stamp[0] = read()
     return stamp.item
 }
-fun main(): Int = 17
+internal fun main(): Int = 17
 '@
 $referenceLib = @'
 public class Ref(public var n: Int)
@@ -120,10 +120,10 @@ public class Ref(public var n: Int)
 }
 '@
 $referenceApp = @'
-suspend fun store(stamp: Stamp, read: suspend () -> Int) {
+internal suspend fun store(stamp: Stamp, read: suspend () -> Int) {
     stamp[0].n = read()
 }
-fun main(): Int {
+internal fun main(): Int {
     val stamp = Stamp(Ref(0))
     stamp[0].n = 42
     return stamp.item.n
@@ -136,7 +136,7 @@ $componentLib = $traceLib + @'
 }
 '@
 $componentApp = @'
-fun main(): Int {
+internal fun main(): Int {
     val (a, b) = Stamp(0)
     return a + b
 }
@@ -176,12 +176,12 @@ $cases = [ordered]@{
     contextInline = New-DepCase "public inline fun hook(): Int = 17`npublic inline fun edit(): Int = 9" 'edit()' 100 @('context')
     contextRegular = New-DepCase "public inline fun hook(): Int = 17`npublic fun edit(): Int = 9" 'edit()' 100 @('context')
     contextGeneric = New-DepCase "public inline fun hook(): Int = 17`npublic fun <T> edit(x: T): Int = 9" 'edit(1)' 100 @('context')
-    contextReference = New-DepCase "public inline fun hook(): Int = 17`npublic fun edit(): Int = 9" "fun main(): Int {`n    val f = ::edit`n    return f()`n}" 100 @('context')
+    contextReference = New-DepCase "public inline fun hook(): Int = 17`npublic fun edit(): Int = 9" "internal fun main(): Int {`n    val f = ::edit`n    return f()`n}" 100 @('context')
     contextOrdinary = New-DepCase "public fun hook(): Int = 17`npublic inline fun edit(): Int = 9" 'edit()' 28 @('context')
     contextRelay = New-DepCase "public inline fun hook(): Int = 17`npublic inline fun edit(): Int = 9`npublic fun relay(): Int = edit()" 'relay()' 28 @('relay')
-    appBuild = New-DepCase 'public inline fun hook(): Int = 17' "fun edit(): Int = 9`nfun main(): Int = edit()" 100 @('depcheck')
-    appBuildOrdinary = New-DepCase 'public fun hook(): Int = 17' "fun edit(): Int = 9`nfun main(): Int = edit()" 28 @('depcheck')
-    appContext = New-DepCase 'public inline fun hook(): Int = 17' "fun edit(): Int = 9`nfun main(): Int = edit()" 100 @('depcontext')
+    appBuild = New-DepCase 'public inline fun hook(): Int = 17' "internal fun edit(): Int = 9`ninternal fun main(): Int = edit()" 100 @('depcheck')
+    appBuildOrdinary = New-DepCase 'public fun hook(): Int = 17' "internal fun edit(): Int = 9`ninternal fun main(): Int = edit()" 28 @('depcheck')
+    appContext = New-DepCase 'public inline fun hook(): Int = 17' "internal fun edit(): Int = 9`ninternal fun main(): Int = edit()" 100 @('depcontext')
     enterInline = New-DepCase "public var hits: Int = 0`npublic inline fun touch() {`n    hits = hits + 17`n}`npublic inline fun edit(): Int = hits" 'edit()' 100 @('enter')
     combined = New-DepCase "public inline fun hook(): Int = 17`npublic inline fun edit(): Int = 9" 'edit()' 100 @('context', 'check')
     genericSingle = New-DepCase "public inline fun leaf(x: Int): Int = 17`npublic fun <T> evaluate(v: T): Int = leaf(v)" 'evaluate(1)' 100
@@ -189,17 +189,17 @@ $cases = [ordered]@{
     genericFixed = New-DepCase "public inline fun leaf(x: Int): Int = 17`npublic fun <T> evaluate(v: T): Int = leaf(1)" 'evaluate(1)' 100
     genericThenDirect = New-DepCase "public inline fun leaf(x: Int): Int = 17`npublic fun <T> evaluate(v: T): Int = leaf(v)" 'evaluate(1) + leaf(1) - leaf(1)' 100
     genericTransitive = New-DepCase "public inline fun inner(): Int = 17`npublic inline fun leaf(x: Int): Int = inner()`npublic fun <T> evaluate(v: T): Int = leaf(v)" 'evaluate(1)' 100
-    genericMember = New-DepCase "public inline fun leaf(x: Int): Int = 17`npublic class Box<T>(val x: T) {`n    public fun value(): Int = leaf(1)`n}" 'Box(1).value()' 100
+    genericMember = New-DepCase "public inline fun leaf(x: Int): Int = 17`npublic class Box<T>(internal val x: T) {`n    public fun value(): Int = leaf(1)`n}" 'Box(1).value()' 100
     genericInline = New-DepCase "public inline fun leaf(x: Int): Int = 17`npublic inline fun <T> evaluate(v: T): Int = leaf(v)" 'evaluate(1)' 100
     genericShadow = New-DepCase "public class T(public val n: Int)`npublic inline fun leaf(): Int = T(17).n`npublic fun <T> evaluate(v: T): Int = leaf()" 'evaluate(1)' 100
     genericOrdinaryLeaf = New-DepCase "public fun leaf(x: Int): Int = 17`npublic fun <T> evaluate(v: T): Int = leaf(v)" 'evaluate(1)' 28
-    definerOrder = New-DepCase "public inline fun leaf(x: Int): Int = 17`npublic fun <T> evaluate(v: T): Int = leaf(v)`nval warm: Int = evaluate(2)" 'leaf(1)' 100
-    userOrder = New-DepCase "public inline fun leaf(x: Int): Int = 17`npublic fun <T> evaluate(v: T): Int = leaf(v)" "val warm: Int = evaluate(1)`nfun main(): Int = warm + leaf(1) - leaf(1)" 100
+    definerOrder = New-DepCase "public inline fun leaf(x: Int): Int = 17`npublic fun <T> evaluate(v: T): Int = leaf(v)`ninternal val warm: Int = evaluate(2)" 'leaf(1)' 100
+    userOrder = New-DepCase "public inline fun leaf(x: Int): Int = 17`npublic fun <T> evaluate(v: T): Int = leaf(v)" "internal val warm: Int = evaluate(1)`ninternal fun main(): Int = warm + leaf(1) - leaf(1)" 100
     plainCtorUsed = New-DepCase 'public class X(public val n: Int = 17)' 'X().n' 100
     plainCtorUnused = New-DepCase 'public class X(public val n: Int = 17)' 'X(17).n' 17 @() $null 17 17
-    interfaceUsed = New-DepCase "public interface I {`n    public fun f(n: Int = 17): Int`n}`npublic class C : I {`n    public override fun f(n: Int): Int = n`n}" "fun main(): Int {`n    val i: I = C()`n    return i.f()`n}" 100
-    interfaceUnused = New-DepCase "public interface I {`n    public fun f(n: Int = 17): Int`n}`npublic class C : I {`n    public override fun f(n: Int): Int = n`n}" "fun main(): Int {`n    val i: I = C()`n    return i.f(17)`n}" 17 @() $null 17 17
-    genericInterfaceUsed = New-DepCase "public interface I<T> {`n    public fun f(x: T, n: Int = 17): Int`n}`npublic class C : I<Int> {`n    public override fun f(x: Int, n: Int): Int = n`n}" "fun main(): Int {`n    val i: I<Int> = C()`n    return i.f(1)`n}" 100
+    interfaceUsed = New-DepCase "public interface I {`n    public fun f(n: Int = 17): Int`n}`npublic class C : I {`n    public override fun f(n: Int): Int = n`n}" "internal fun main(): Int {`n    val i: I = C()`n    return i.f()`n}" 100
+    interfaceUnused = New-DepCase "public interface I {`n    public fun f(n: Int = 17): Int`n}`npublic class C : I {`n    public override fun f(n: Int): Int = n`n}" "internal fun main(): Int {`n    val i: I = C()`n    return i.f(17)`n}" 17 @() $null 17 17
+    genericInterfaceUsed = New-DepCase "public interface I<T> {`n    public fun f(x: T, n: Int = 17): Int`n}`npublic class C : I<Int> {`n    public override fun f(x: Int, n: Int): Int = n`n}" "internal fun main(): Int {`n    val i: I<Int> = C()`n    return i.f(1)`n}" 100
     memberInline = New-DepCase "public class G {`n    public inline fun value(): Int = 17`n}" 'G().value()' 100
     inlineUnused = New-DepCase 'public inline fun evaluate(v: Int = 17): Int = v' 'evaluate(17)' 17 @() $null 17 17
     inlineUsed = New-DepCase 'public inline fun evaluate(v: Int = 17): Int = v' 'evaluate()' 100
@@ -210,8 +210,8 @@ $cases = [ordered]@{
     extensionUsed = New-DepCase 'public fun <T> T.evaluate(n: Int = 17): Int = n' '1.evaluate()' 100
     ctorUnused = New-DepCase 'public class G<T>(val x: T, public val n: Int = 17)' 'G(1, 17).n' 17 @() $null 17 17
     ctorUsed = New-DepCase 'public class G<T>(val x: T, public val n: Int = 17)' 'G(1).n' 100
-    methodUnused = New-DepCase "public class G<T>(val x: T) {`n    public fun value(n: Int = 17): Int = n`n}" 'G(1).value(17)' 17 @() $null 17 17
-    methodUsed = New-DepCase "public class G<T>(val x: T) {`n    public fun value(n: Int = 17): Int = n`n}" 'G(1).value()' 100
+    methodUnused = New-DepCase "public class G<T>(internal val x: T) {`n    public fun value(n: Int = 17): Int = n`n}" 'G(1).value(17)' 17 @() $null 17 17
+    methodUsed = New-DepCase "public class G<T>(internal val x: T) {`n    public fun value(n: Int = 17): Int = n`n}" 'G(1).value()' 100
     memberGenericUnused = New-DepCase "public class H {`n    public fun <T> value(x: T, n: Int = 17): Int = n`n}" 'H().value(1, 17)' 17 @() $null 17 17
     memberGenericUsed = New-DepCase "public class H {`n    public fun <T> value(x: T, n: Int = 17): Int = n`n}" 'H().value(1)' 100
     indirectUsed = New-DepCase "public fun leaf(x: Int = 17): Int = x`npublic inline fun evaluate(): Int = leaf()" 'evaluate()' 100
@@ -228,7 +228,7 @@ foreach ($name in $Only) {
 foreach ($k in $cases.Keys) {
     if ($Only.Count -and $Only -notcontains $k) { continue }
     $c = $cases[$k]
-    $main = if ($c.app.Contains('fun ')) { $c.app } else { "fun main(): Int = " + $c.app }
+    $main = if ($c.app.Contains('fun ')) { $c.app } else { "internal fun main(): Int = " + $c.app }
     Write-DepSource 'app/src/Main.yk' ("import liba.*`n" + $main)
     foreach ($name in 'a', 'b') {
         $src = if ($name -eq 'a') { $c.lib } elseif ($c.libB) { $c.libB } else { $c.lib.Replace('17', '28') }

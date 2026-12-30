@@ -5,7 +5,7 @@ public inline fun runBlock(block: () -> Int): Int {
     return publishedHelper(block())
 }
 
-inline fun repeatN(n: Int, action: (Int) -> Unit) {
+internal inline fun repeatN(n: Int, action: (Int) -> Unit) {
     defer { println("repeat_done") }
     var i = 0
     while (i < n) {
@@ -15,30 +15,30 @@ inline fun repeatN(n: Int, action: (Int) -> Unit) {
     }
 }
 
-inline fun withCrossAndNo(crossinline cb: () -> Int, noinline fn: (Int) -> Int): Int {
+internal inline fun withCrossAndNo(crossinline cb: () -> Int, noinline fn: (Int) -> Int): Int {
     val a = cb()
     val b = fn(a)
     return b
 }
 
-inline fun innerForward(g: () -> Unit) {
+internal inline fun innerForward(g: () -> Unit) {
     defer { println("inner_fwd_defer") }
     g()
 }
 
-inline fun outerForward(f: () -> Unit) {
+internal inline fun outerForward(f: () -> Unit) {
     defer { println("outer_fwd_defer") }
     innerForward(f)
 }
 
-fun testForwardedNonLocalReturn(): Int {
+internal fun testForwardedNonLocalReturn(): Int {
     outerForward {
         return 77
     }
     return -1
 }
 
-inline fun clampNonNeg(x: Int): Int {
+internal inline fun clampNonNeg(x: Int): Int {
     innerForward {
         if (x < 0) {
             return 0
@@ -47,18 +47,18 @@ inline fun clampNonNeg(x: Int): Int {
     return x * 10
 }
 
-struct StepVal(var v: Int) {
-    mutating inline fun updateWith(f: (Int) -> Int) {
+internal struct StepVal(internal var v: Int) {
+    internal mutating inline fun updateWith(f: (Int) -> Int) {
         v = f(v)
     }
 
-    mutating inline fun bumpThenRun(delta: Int, action: (Int) -> Unit) {
+    internal mutating inline fun bumpThenRun(delta: Int, action: (Int) -> Unit) {
         v += delta
         action(v)
     }
 }
 
-fun testMutatingInlineWritebackOnNonLocalReturn(arr: BoxStepArr): Int {
+internal fun testMutatingInlineWritebackOnNonLocalReturn(arr: BoxStepArr): Int {
     arr.items[0].bumpThenRun(50) { cur ->
         if (cur > 0) {
             return 999
@@ -67,9 +67,9 @@ fun testMutatingInlineWritebackOnNonLocalReturn(arr: BoxStepArr): Int {
     return 0
 }
 
-class BoxStepArr(var items: InlineArray<StepVal, 1>)
+internal class BoxStepArr(internal var items: InlineArray<StepVal, 1>)
 
-fun testNonLocalReturnAndDefer(): Int {
+internal fun testNonLocalReturnAndDefer(): Int {
     defer { println("host_defer") }
     var sum = 0
     repeatN(5) { idx ->
@@ -82,7 +82,7 @@ fun testNonLocalReturnAndDefer(): Int {
     return -1
 }
 
-fun testNonLocalPropagate(flag: Boolean): Int? {
+internal fun testNonLocalPropagate(flag: Boolean): Int? {
     defer { println("prop_host_defer") }
     var acc = 0
     repeatN(3) { idx ->
@@ -92,7 +92,7 @@ fun testNonLocalPropagate(flag: Boolean): Int? {
     return acc
 }
 
-fun main() {
+internal fun main() {
     println("pub=" + runBlock { 23 }.toString())
     val r1 = testNonLocalReturnAndDefer()
     println("r1=" + r1.toString())

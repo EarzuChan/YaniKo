@@ -48,9 +48,9 @@ namespace {
 
 namespace fs = std::filesystem;
 
-static_assert(YK_RUNTIME_ABI_VERSION == 32u, "Coroutine contracts require runtime ABI 32");
-static_assert(YK_BYTECODE_MAJOR_VERSION == 15u, "Coroutine contracts require bytecode major version 15");
-static_assert(YK_YKB_FORMAT_MAJOR == YK_BYTECODE_MAJOR_VERSION && YK_YKB_FORMAT_MINOR == 0u, "Coroutine contracts require .ykb format 15.0");
+static_assert(YK_RUNTIME_ABI_VERSION == 33u, "Language contracts require runtime ABI 33");
+static_assert(YK_BYTECODE_MAJOR_VERSION == 16u, "Language contracts require bytecode major version 16");
+static_assert(YK_YKB_FORMAT_MAJOR == YK_BYTECODE_MAJOR_VERSION && YK_YKB_FORMAT_MINOR == 0u, "Language contracts require .ykb format 16.0");
 static_assert(sizeof(YkTypeContext) == sizeof(void*), "YkTypeContext must occupy one pointer");
 
 inline YkStatus callExport0(YkSpace* sp, const char* mod, const char* fn, const char* retSig, void* ret) {

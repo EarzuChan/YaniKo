@@ -1,14 +1,14 @@
 namespace coro_ui
 
-class Holder(var items: Array<Counter>) {
-    val active: Array<Counter>
+internal class Holder(internal var items: Array<Counter>) {
+    internal val active: Array<Counter>
         get() {
             log(1)
             return items
         }
 }
 
-val holder = Holder(arrayOf(Counter(1)))
+internal val holder = Holder(arrayOf(Counter(1)))
 
 public fun replaceTarget(): Int {
     holder.items = arrayOf(Counter(9))
@@ -31,19 +31,19 @@ public suspend fun heldTarget(): Int {
     return digits(original[0].n, holder.items[0].n)
 }
 
-class Slot(var item: Counter?) {
-    operator fun get(i: Int): Counter? {
+internal class Slot(internal var item: Counter?) {
+    internal operator fun get(i: Int): Counter? {
         log(1 + i)
         return item
     }
 
-    operator fun set(i: Int, value: Counter?) {
+    internal operator fun set(i: Int, value: Counter?) {
         log(6 + i)
         item = value
     }
 }
 
-inline mutating fun Counter.shift(delta: Int, work: () -> Unit) {
+internal inline mutating fun Counter.shift(delta: Int, work: () -> Unit) {
     n += delta
     defer { n += 1 }
     work()
@@ -66,16 +66,16 @@ public suspend fun resultTarget(): Int {
     return result!!.n
 }
 
-struct PairState(var value: Counter?, var other: Int)
-struct WholeState(var entry: PairState)
-var container = WholeState(PairState(Counter(1), 0))
+internal struct PairState(internal var value: Counter?, internal var other: Int)
+internal struct WholeState(internal var entry: PairState)
+internal var container = WholeState(PairState(Counter(1), 0))
 
 public fun updateSibling(): Int {
     container.entry.other = 9
     return container.entry.other
 }
 
-fun fields(): Int = digits(container.entry.value!!.n, container.entry.other)
+internal fun fields(): Int = digits(container.entry.value!!.n, container.entry.other)
 
 public suspend fun heldField(): Int {
     clear()

@@ -1,29 +1,29 @@
-annotation class Trace
-annotation class Shortcut
+internal annotation class Trace
+internal annotation class Shortcut
 
 @Native("steps.pause")
 internal suspend fun pauseNow()
 
-var events = 0
+internal var events = 0
 
 // 挂起与取消期间，插件供给的上下文仅由实际使用它的任务和闭包保活
-class Ticket(val digit: Int)
+internal class Ticket(internal val digit: Int)
 
-fun context(): Ticket {
+internal fun context(): Ticket {
     events = events * 10 + 1
     return Ticket(2)
 }
 
-fun enter(value: Ticket) {
+internal fun enter(value: Ticket) {
     events = events * 10 + value.digit
 }
 
-fun leave(value: Ticket) {
+internal fun leave(value: Ticket) {
     events = events * 10 + value.digit + 4
 }
 
 @Trace
-suspend fun work(x: Int): Int {
+internal suspend fun work(x: Int): Int {
     defer { events = events * 10 + 5 }
     events = events * 10 + 3
     pauseNow()
@@ -39,18 +39,18 @@ public suspend fun entry(): Int {
     return f(8)
 }
 
-interface Step {
-    suspend fun first(): Int = 9
-    @Trace suspend fun apply(n: Int = first()): Int
+internal interface Step {
+    internal suspend fun first(): Int = 9
+    @Trace internal suspend fun apply(n: Int = first()): Int
 }
 
-fun interface Path : Step
+internal fun interface Path : Step
 
-class Delegate(path: Path) : Path by path
+internal class Delegate(path: Path) : Path by path
 
-class Worker : Path {
+internal class Worker : Path {
     @Trace
-    override suspend fun apply(n: Int): Int {
+    internal override suspend fun apply(n: Int): Int {
         defer { events = events * 10 + 5 }
         events = events * 10 + 3
         pauseNow()
@@ -66,9 +66,9 @@ public suspend fun dispatch(): Int {
     return path.apply()
 }
 
-class Receiver(val base: Int) {
+internal class Receiver(internal val base: Int) {
     @Shortcut @Trace
-    suspend fun Int.pick(x: Int, y: Int): Int {
+    internal suspend fun Int.pick(x: Int, y: Int): Int {
         defer { events = events * 10 + 5 }
         events = events * 10 + 3
         pauseNow()
@@ -76,7 +76,7 @@ class Receiver(val base: Int) {
         return base + this + x + y
     }
 
-    suspend fun run(x: Int, y: Int): Int = 1.pick(x, y)
+    internal suspend fun run(x: Int, y: Int): Int = 1.pick(x, y)
 }
 
 public suspend fun extension(): Int {
@@ -90,26 +90,26 @@ public suspend fun shortcut(): Int {
 }
 
 // get 与 set 分属不同的父接口，挂起闭包只通过这两处隐式调用使用外层的隐藏上下文
-interface ReadSlot<T> {
-    @Trace operator fun get(index: Int): T
+internal interface ReadSlot<T> {
+    @Trace internal operator fun get(index: Int): T
 }
 
-interface WriteSlot<T> {
-    @Trace operator fun set(index: Int, value: T)
+internal interface WriteSlot<T> {
+    @Trace internal operator fun set(index: Int, value: T)
 }
 
-interface Slot<T> : ReadSlot<T>, WriteSlot<T>
+internal interface Slot<T> : ReadSlot<T>, WriteSlot<T>
 
-struct Stamp(var n: Int)
+internal struct Stamp(internal var n: Int)
 
-class StampSlot(var value: Stamp) : Slot<Stamp> {
-    @Trace override operator fun get(index: Int): Stamp = value
-    @Trace override operator fun set(index: Int, value: Stamp) {
+internal class StampSlot(internal var value: Stamp) : Slot<Stamp> {
+    @Trace internal override operator fun get(index: Int): Stamp = value
+    @Trace internal override operator fun set(index: Int, value: Stamp) {
         this.value = value
     }
 }
 
-inline mutating suspend fun Stamp.bump() {
+internal inline mutating suspend fun Stamp.bump() {
     n += 2
     events = events * 10 + 3
     pauseNow()
@@ -117,12 +117,12 @@ inline mutating suspend fun Stamp.bump() {
     n += 4
 }
 
-var observed = 0
+internal var observed = 0
 
 public fun written(): Int = observed
 
 @Trace
-suspend fun updateSlot(target: Slot<Stamp>) {
+internal suspend fun updateSlot(target: Slot<Stamp>) {
     val action: suspend () -> Unit = { target[0].bump() }
     action()
 }

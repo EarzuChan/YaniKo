@@ -2,7 +2,7 @@ namespace coro_ui
 
 import coro_io.*
 
-class UiTarget
+internal class UiTarget
 
 public fun setupCheck(): Int {
     remember<UiTarget>("other")

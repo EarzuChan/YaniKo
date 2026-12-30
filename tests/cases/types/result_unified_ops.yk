@@ -1,5 +1,5 @@
-struct User(val name: String, val age: Int) {
-    fun checkAdult(): Result<Int, String> {
+internal struct User(internal val name: String, internal val age: Int) {
+    internal fun checkAdult(): Result<Int, String> {
         if (age >= 18) {
             return Result.Ok(age)
         }
@@ -7,14 +7,14 @@ struct User(val name: String, val age: Int) {
     }
 }
 
-fun parsePositive(n: Int): Result<Int, String> {
+internal fun parsePositive(n: Int): Result<Int, String> {
     if (n > 0) {
         return Ok(n * 10)
     }
     return Err("bad:" + n.toString())
 }
 
-inline fun forEach3(action: (Int) -> Unit) {
+internal inline fun forEach3(action: (Int) -> Unit) {
     defer { println("loop_defer") }
     var i = 1
     while (i <= 3) {
@@ -23,7 +23,7 @@ inline fun forEach3(action: (Int) -> Unit) {
     }
 }
 
-fun sumWithNonLocalProp(failAt: Int): Result<Int, String> {
+internal fun sumWithNonLocalProp(failAt: Int): Result<Int, String> {
     defer { println("host_defer") }
     var total = 0
     forEach3 { idx ->
@@ -33,7 +33,7 @@ fun sumWithNonLocalProp(failAt: Int): Result<Int, String> {
     return Ok(total)
 }
 
-fun main() {
+internal fun main() {
     // 1. ?. 链式成员访问与自动扁平化（不套娃）
     val u1: Result<User, String> = Ok(User("Alice", 25))
     val u2: Result<User, String> = Ok(User("Bob", 12))

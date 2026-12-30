@@ -1,41 +1,41 @@
 namespace contexts
 
-class Store<A : AnyRef, B : AnyRef>(var item: A) {
-    fun write(value: A) {
+internal class Store<A : AnyRef, B : AnyRef>(internal var item: A) {
+    internal fun write(value: A) {
         item = value
     }
 
-    fun equals(other: Store<A, B>): Boolean {
+    internal fun equals(other: Store<A, B>): Boolean {
         write(other.item)
         return true
     }
 
-    fun hashCode(): Int = 0
+    internal fun hashCode(): Int = 0
 }
 
-class Checked<T : AnyRef> {
-    fun matches(probe: AnyRef): Boolean = probe is T
+internal class Checked<T : AnyRef> {
+    internal fun matches(probe: AnyRef): Boolean = probe is T
 
-    fun equals(other: Checked<T>): Boolean = matches("x")
+    internal fun equals(other: Checked<T>): Boolean = matches("x")
 
-    fun hashCode(): Int = 0
+    internal fun hashCode(): Int = 0
 }
 
-class Hashed<T> {
-    fun equals(other: Hashed<T>): Boolean = true
+internal class Hashed<T> {
+    internal fun equals(other: Hashed<T>): Boolean = true
 
-    fun hashCode(): Int = if (fresh<T>() is PairRef<String, Item>) 1 else 0
+    internal fun hashCode(): Int = if (fresh<T>() is PairRef<String, Item>) 1 else 0
 }
 
-class Independent<T> {
-    fun test(value: AnyRef): Boolean = value is T
+internal class Independent<T> {
+    internal fun test(value: AnyRef): Boolean = value is T
 
-    fun equals(other: Independent<T>): Boolean = true
+    internal fun equals(other: Independent<T>): Boolean = true
 
-    fun hashCode(): Int = 1
+    internal fun hashCode(): Int = 1
 }
 
-fun verifyEquality(): Int {
+internal fun verifyEquality(): Int {
     val store = Store<String, Item>("x")
     val a: AnyRef = store
     val b: AnyRef = Store<Item, String>(Item())

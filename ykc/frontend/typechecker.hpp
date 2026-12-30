@@ -262,6 +262,8 @@ private:
 
     bool checkNoValueCycles(TypeId startId, SourceLoc errLoc, std::vector<TypeId>& stack);
     TypeId commonBranchType(TypeId a, TypeId b);
+    void collectSealedDeclarations();
+    std::vector<std::pair<std::string, const AstTypeDecl*>> localSupertypes() const;
     void resolveSealedHierarchy();
     bool checkStaticTypeRelation(TypeId lhs, TypeId rhs, int32_t enumVariantOrdinal = -1) const;
     bool isTypeSubtypeOfOrEqual(TypeId sub, TypeId sup) const;
@@ -274,7 +276,7 @@ private:
     bool tryBuildSmartCastKey(const HirExpr* expr, SmartCastKey& outKey, bool& outIsMutableRoot) const;
     std::unique_ptr<HirExpr> coerceExprToType(std::unique_ptr<HirExpr> expr, TypeId targetType, SourceLoc loc, const char* contextMsg);
     bool resolveTypeOrEnumVariant(const AstTypeName& tn, TypeId subjectType, const std::string& file, TypeId& outType, int32_t& outVariantOrd, bool& outResolvedAsVariant);
-    bool isSealedSubtreeCovered(TypeId ifaceId, const std::unordered_map<TypeId, bool>& matchedTypes) const;
+    bool isSealedSubtreeCovered(TypeId ifaceId, const std::unordered_map<TypeId, bool>& matchedTypes);
     SmartCastEnv intersectEnvs(const SmartCastEnv& a, const SmartCastEnv& b);
     std::unique_ptr<HirExpr> checkMemberAccessOnExpr(const SourceLoc& loc, const std::string& name, std::unique_ptr<HirExpr> objHir);
     enum class InvokeSource {
@@ -346,13 +348,18 @@ private:
         bool isSyntheticExportHelper = false;
     };
 
-    struct PropMeta {
+    struct PropertyAccess {
+        TypeId declaringInterface = INVALID_TYPE_ID;
+        TypeId setterInterface = INVALID_TYPE_ID;
         std::string name;
         SourceLoc loc;
         AstVisibility visibility = AstVisibility::Internal;
         AstVisibility setterVisibility = AstVisibility::Internal;
         bool isPublishedApi = false;
         bool isVal = true;
+    };
+
+    struct PropMeta : PropertyAccess {
         bool isConst = false;
         bool hasConstVal = false;
         bool constChecking = false;
@@ -371,7 +378,6 @@ private:
         uint32_t hostGetterFuncId = INVALID_LIR_ID;
         uint32_t hostSetterFuncId = INVALID_LIR_ID;
         const AstStructFieldDecl* astField = nullptr;
-        TypeId declaringInterface = INVALID_TYPE_ID;
         uint32_t slotIdxGet = 0;
         uint32_t slotIdxSet = 0;
         bool hasDefaultGetter = false;
@@ -386,14 +392,8 @@ private:
         bool delegateSetMutating = false;
     };
 
-    struct ExtensionPropMeta {
-        std::string name;
-        SourceLoc loc;
+    struct ExtensionPropMeta : PropertyAccess {
         std::string sourceFile;
-        AstVisibility visibility = AstVisibility::Internal;
-        AstVisibility setterVisibility = AstVisibility::Internal;
-        bool isPublishedApi = false;
-        bool isVal = true;
         TypeId ownerStructType = INVALID_TYPE_ID; // 非 INVALID 表示成员扩展属性
         TypeId receiverType = INVALID_TYPE_ID;
         TypeId propType = INVALID_TYPE_ID;
@@ -1128,6 +1128,7 @@ private:
         uint32_t funcId = INVALID_LIR_ID;
     };
     void checkExtensionPropBodies(HirModule& mod);
+    void checkExtensionPropBody(const ExtensionPropMeta& ep, HirModule& mod);
     ExtPropMatch lookupExtensionProp(TypeId recvType, const std::string& propName, const SourceLoc& loc);
     ExtFuncMatch resolveExtensionCall(TypeId recvType, const std::string& fnName, const std::vector<AstCallArgView>& args, const AstExpr& call);
     void projectInheritedMembers(StructMeta& meta);
@@ -1228,7 +1229,8 @@ private:
     YK_NOINLINE std::unique_ptr<HirStmt> checkExprStmt(const AstStmt& stmt);
     YK_NOINLINE std::unique_ptr<HirStmt> checkLocalFuncStmt(const AstFuncDecl& decl);
     bool checkLValue(const AstExpr& expr, HirLValue& out, bool requireWritable, std::string& outErrReason);
-    bool isWritableLValue(const AstExpr& expr, std::string& outErrReason);
+    bool canAccessProperty(AstVisibility visibility, TypeId owner, const std::string& module, const FileScope* caller, uint32_t fileId = 0) const;
+    void checkPropertyAccess(const PropertyAccess& prop, TypeId owner, const std::string& module, const SourceLoc& loc, bool write = false, uint32_t fileId = 0);
     bool isTypeVisibleAndDegradeAnon(TypeId& ioType, AstVisibility vis, const SourceLoc& loc, const std::string& file);
     void checkPublicInlineAccess(AstVisibility targetVis, bool targetPublishedApi, const std::string& targetName, const SourceLoc& loc);
     bool hasPublishedApiAnnotation(const std::vector<AstAnnotation>& anns, AstVisibility vis, const std::string& file);
@@ -1241,7 +1243,7 @@ private:
         bool diverges = false;
     };
     void analyzeHirFieldAssignments(const HirExpr& expr, uint32_t selfLocalId, TypeId ownerType, const std::string& file, FieldAssignState& state, bool inLoop = false);
-    bool isWhenHirExhaustive(const HirExpr& expr) const;
+    bool isWhenHirExhaustive(const HirExpr& expr);
 
     enum class OverloadMatch {
         Selected,
@@ -1687,6 +1689,13 @@ private:
     std::unordered_map<TypeId, StructMeta> m_structs;
     std::unordered_map<TypeId, InterfaceMeta> m_interfaces;
     std::vector<TypeId> m_typeOrder;
+    struct SealedEdge {
+        const AstTypeDecl* child = nullptr;
+        std::vector<SymTypeId> args;
+        std::string key;
+    };
+    std::unordered_map<const AstTypeDecl*, std::vector<SealedEdge>> m_sealedChildren;
+    std::unordered_map<const AstTypeDecl*, uint64_t> m_sealedHashes;
     std::vector<TypeId> m_ifaceOrder;
     std::vector<std::unique_ptr<AstTypeDecl>> m_ownedAnonDecls;
 

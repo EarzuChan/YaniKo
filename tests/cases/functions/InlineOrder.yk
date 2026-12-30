@@ -1,34 +1,34 @@
-struct Counter(var value: Int) {
-    mutating inline fun add(delta: Int) {
+internal struct Counter(internal var value: Int) {
+    internal mutating inline fun add(delta: Int) {
         value += delta
     }
 }
 
-class Table {
-    var cell = Counter(3)
-    operator fun get(row: Int, col: Int): Counter = cell
-    operator fun set(row: Int, col: Int, item: Counter) {
+internal class Table {
+    internal var cell = Counter(3)
+    internal operator fun get(row: Int, col: Int): Counter = cell
+    internal operator fun set(row: Int, col: Int, item: Counter) {
         cell = item
     }
 }
 
-val TABLE = Table()
+internal val TABLE = Table()
 
-fun table(): Table {
+internal fun table(): Table {
     println("receiver")
     return TABLE
 }
 
-inline fun mark(n: Int): Int {
+internal inline fun mark(n: Int): Int {
     println(n)
     return n
 }
 
-fun update(t: Table, row: Int, col: Int): () -> Unit = {
+internal fun update(t: Table, row: Int, col: Int): () -> Unit = {
     t[mark(row), mark(col)] = Counter(9)
 }
 
-fun main() {
+internal fun main() {
     table()[mark(1), mark(2)].add(mark(4))
     println(TABLE.cell.value)
     val applyUpdate = update(TABLE, 5, 6)

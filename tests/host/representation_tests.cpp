@@ -11,14 +11,14 @@
 namespace {
 
 std::string repSrc(const std::string& typeDecl, const std::string& extra, const std::string& make = "T(1)") {
-    return "namespace host_rep\n\n@Native(\"host_rep.fail\")\nval FAIL: Boolean\n\n@Native(\"host_rep.tick\")\nfun tick(): Int\n\n@Native(\"host_rep.save\")\nfun save(o: AnyRef)\n\n" + typeDecl + extra +
-           "\nval started = tick()\nval ready = setup()\n\nfun setup(): Int {\n    if (FAIL) {\n        save(" + make + ")\n        panic(\"init failed\")\n    }\n    return 0\n}\n\npublic fun probe(): Int = 1\n";
+    return "namespace host_rep\n\n@Native(\"host_rep.fail\")\ninternal val FAIL: Boolean\n\n@Native(\"host_rep.tick\")\ninternal fun tick(): Int\n\n@Native(\"host_rep.save\")\ninternal fun save(o: AnyRef)\n\n" + typeDecl + extra +
+           "\ninternal val started = tick()\ninternal val ready = setup()\n\ninternal fun setup(): Int {\n    if (FAIL) {\n        save(" + make + ")\n        panic(\"init failed\")\n    }\n    return 0\n}\n\npublic fun probe(): Int = 1\n";
 }
 
 const std::string kBaseT = "public class T(public val a: Int) {\n    public fun m(): Int = a\n}\n";
 const std::string kChangedT = "public class T(public val a: String, public val b: Int) {\n    public fun m(): Int = b\n}\n";
 const std::string kMethodT = "public class T(public val a: Int) {\n    public fun m(): Int = a + 1\n}\n";
-const std::string kIfaceT = "public interface I {\n    fun f(): Int\n}\n\npublic class T(public val a: Int) : I {\n    public fun m(): Int = a\n    public override fun f(): Int = a\n}\n";
+const std::string kIfaceT = "public interface I {\n    internal fun f(): Int\n}\n\npublic class T(public val a: Int) : I {\n    public fun m(): Int = a\n    public override fun f(): Int = a\n}\n";
 const std::string kReadA = "public fun readA(o: AnyRef): Int = (o as T).a\n";
 
 int g_ticks = 0;
@@ -75,7 +75,7 @@ void runPrecheckOnly() {
     std::string label = "D11 precheck-only failure";
     YkSpace* sp = repSpace(false);
     setFail(sp, false);
-    auto bad = hosttest::compileVm("host_rep", repSrc(kBaseT, "\n@Native(\"host_rep.missing\")\nfun missing(): Int\n"));
+    auto bad = hosttest::compileVm("host_rep", repSrc(kBaseT, "\n@Native(\"host_rep.missing\")\ninternal fun missing(): Int\n"));
     YkStatus st = loadBytes(sp, bad);
     HOST_EXPECT(st != YK_OK && st != YK_ERR_PANIC && g_ticks == 0, label + " fails during precheck");
     auto changed = hosttest::compileVm("host_rep", repSrc(kChangedT, "", "T(\"x\", 1)"));
@@ -144,13 +144,14 @@ void runCandidateNewType() {
     const std::string n1 = "public class N(public val a: Int) {\n    public fun g(): Int = a\n}\n";
     const std::string n2 = "public class N(public val a: String) {\n    public fun g(): Int = 2\n}\n";
     const std::string n3 = "public class N(public val a: Int) {\n    public fun g(): Int = a + 10\n}\n";
-    HOST_EXPECT(hosttest::hotReplace(sp, "host_rep", repSrc(kBaseT, n1 + "val made = save(N(1))\nval later = tick()\nval bad: Int = panic(\"candidate failed\")\n")) == YK_ERR_PANIC, label + " candidate fails in init");
+    HOST_EXPECT(hosttest::hotReplace(sp, "host_rep", repSrc(kBaseT, n1 + "internal val made = save(N(1))\ninternal val later = tick()\ninternal val bad: Int = panic(\"candidate failed\")\n")) == YK_ERR_PANIC,
+                label + " candidate fails in init");
     ticks = g_ticks;
     releaseAll(sp);
-    YkStatus st = hosttest::hotReplace(sp, "host_rep", repSrc(kBaseT, n2 + "val later = tick()\n"));
+    YkStatus st = hosttest::hotReplace(sp, "host_rep", repSrc(kBaseT, n2 + "internal val later = tick()\n"));
     HOST_EXPECT(st == YK_ERR_BAD_MODULE && g_ticks == ticks, label + " incompatible representation rejected before init");
     HOST_EXPECT(hosttest::lastError(sp).find("host_rep.N") != std::string::npos, label + " diagnostic names the candidate type: " + hosttest::lastError(sp));
-    HOST_EXPECT(hosttest::hotReplace(sp, "host_rep", repSrc(kBaseT, n3 + "val later = tick()\n")) == YK_OK && g_ticks == ticks + 1, label + " same representation accepted: " + hosttest::lastError(sp));
+    HOST_EXPECT(hosttest::hotReplace(sp, "host_rep", repSrc(kBaseT, n3 + "internal val later = tick()\n")) == YK_OK && g_ticks == ticks + 1, label + " same representation accepted: " + hosttest::lastError(sp));
     HOST_REQUIRE(yk_space_destroy(sp) == YK_OK);
 }
 
@@ -160,16 +161,16 @@ void runLogicalReload() {
     auto makeV1 = [&](const std::string& extra) {
         return prefix +
                "public class T(public val xs: List<String>)\n"
-               "@Native(\"zz.save\")\nfun keep(o: AnyRef)\n"
-               "@Native(\"zz.tick\")\nfun tick(): Int\n"
-               "val started = tick()\n"
-               "val saved = keep(T(listOf(\"abc\")))\n" +
-               extra + "val stop: Int = panic(\"no\")\n";
+               "@Native(\"zz.save\")\ninternal fun keep(o: AnyRef)\n"
+               "@Native(\"zz.tick\")\ninternal fun tick(): Int\n"
+               "internal val started = tick()\n"
+               "internal val saved = keep(T(listOf(\"abc\")))\n" +
+               extra + "internal val stop: Int = panic(\"no\")\n";
     };
     auto makeV2 = [&](const std::string& decl, const std::string& bodyExtra) {
         return prefix + decl +
-               "\n@Native(\"zz.tick\")\nfun tick(): Int\n"
-               "val started = tick()\n" +
+               "\n@Native(\"zz.tick\")\ninternal fun tick(): Int\n"
+               "internal val started = tick()\n" +
                bodyExtra;
     };
     const std::string v1Src = makeV1("");
@@ -203,7 +204,7 @@ void runLogicalReload() {
         g_saved.clear();
         HOST_REQUIRE(yk_space_bind_native(sp, "zz.save", nativeSave, &saveSig) == YK_OK);
         HOST_REQUIRE(yk_space_bind_native(sp, "zz.tick", nativeTick, &tickSig) == YK_OK);
-        auto bad = hosttest::compileVm("zz", makeV1("@Native(\"zz.missing\")\nfun missing(): Int\n"));
+        auto bad = hosttest::compileVm("zz", makeV1("@Native(\"zz.missing\")\ninternal fun missing(): Int\n"));
         YkStatus st = loadBytes(sp, bad);
         HOST_EXPECT(st != YK_OK && st != YK_ERR_PANIC && g_ticks == 0, "U01 precheck-only failure does not run init");
         HOST_EXPECT(loadBytes(sp, hosttest::compileVm("zz", v2ItemSrc)) == YK_OK && g_ticks == 1, "U01 precheck-only failure leaves no logical rep constraint: " + hosttest::lastError(sp));
@@ -285,8 +286,8 @@ void runLogicalReload() {
         YkSpace* sp = hosttest::newVmSpace();
         g_ticks = 0;
         HOST_REQUIRE(yk_space_bind_native(sp, "zz.tick", nativeTick, &tickSig) == YK_OK);
-        std::string s1 = prefix + "@Native(\"zz.tick\")\nfun tick(): Int\nval started = tick()\n" + decl1 + "\nval boom: Int = panic(\"fail\")\n";
-        std::string s2 = prefix + "@Native(\"zz.tick\")\nfun tick(): Int\nval started = tick()\n" + decl2 + "\npublic fun ok(): Int = 1\n";
+        std::string s1 = prefix + "@Native(\"zz.tick\")\ninternal fun tick(): Int\ninternal val started = tick()\n" + decl1 + "\ninternal val boom: Int = panic(\"fail\")\n";
+        std::string s2 = prefix + "@Native(\"zz.tick\")\ninternal fun tick(): Int\ninternal val started = tick()\n" + decl2 + "\npublic fun ok(): Int = 1\n";
         HOST_EXPECT(loadBytes(sp, hosttest::compileVm("zz", s1)) == YK_ERR_PANIC && g_ticks == 1, "U01 " + label + " first init fails");
         HOST_REQUIRE(yk_gc_collect(sp) == YK_OK);
         YkStatus st = loadBytes(sp, hosttest::compileVm("zz", s2));
@@ -296,18 +297,19 @@ void runLogicalReload() {
     };
     testPairReject("nullable generic arg", "public class T(public val xs: List<String>?)", "public class T(public val xs: List<Item>?)", "zz.T");
     testPairReject("function param generic arg", "public class T(public val f: (List<String>) -> Unit)", "public class T(public val f: (List<Item>) -> Unit)", "zz.T");
-    testPairReject("nullable function vs nullable result", "class T(val f: (() -> String)?)", "class T(val f: () -> String?)", "zz.T");
-    testPairReject("generic nullable function vs nullable result", "class T<X>(val f: (() -> X)?)\nclass Holder(val t: T<String>)", "class T<X>(val f: () -> X?)\nclass Holder(val t: T<String>)", "zz.T");
-    testPairReject("generic interface second overload", "interface I<X> { fun get(x: Int): Int\n    fun get(x: String): List<String> }\nclass Holder(val i: I<String>)",
-                   "interface I<X> { fun get(x: Int): Int\n    fun get(x: String): List<Item> }\nclass Holder(val i: I<String>)", "zz.I");
+    testPairReject("nullable function vs nullable result", "internal class T(internal val f: (() -> String)?)", "internal class T(internal val f: () -> String?)", "zz.T");
+    testPairReject("generic nullable function vs nullable result", "internal class T<X>(internal val f: (() -> X)?)\ninternal class Holder(internal val t: T<String>)",
+                   "internal class T<X>(internal val f: () -> X?)\ninternal class Holder(internal val t: T<String>)", "zz.T");
+    testPairReject("generic interface second overload", "internal interface I<X> { internal fun get(x: Int): Int\n    internal fun get(x: String): List<String> }\ninternal class Holder(internal val i: I<String>)",
+                   "internal interface I<X> { internal fun get(x: Int): Int\n    internal fun get(x: String): List<Item> }\ninternal class Holder(internal val i: I<String>)", "zz.I");
     testPairReject("nested InlineArray", "public class T(public val xs: InlineArray<List<String>, 2>)", "public class T(public val xs: InlineArray<List<Item>, 2>)", "zz.T");
     testPairReject("enum payload generic arg", "public enum E { None, Some(xs: List<String>) }", "public enum E { None, Some(xs: List<Item>) }", "zz.E");
-    testPairReject("implemented generic interface", "public interface I<X> { fun take(x: X): Int }\npublic class T : I<String> { public override fun take(x: String): Int = 1 }",
-                   "public interface I<X> { fun take(x: X): Int }\npublic class T : I<Item> { public override fun take(x: Item): Int = 1 }", "zz.T");
-    testPairReject("generic type param swap", "public class PairBox<A, B>(public val a: A, public val b: B)\nval p = PairBox<String, Item>(\"x\", Item(1))",
-                   "public class PairBox<A, B>(public val a: B, public val b: A)\nval p = PairBox<String, Item>(Item(1), \"x\")", "PairBox");
-    testPairReject("generic field param to concrete", "public class ListBox<X>(public val xs: List<X>)\nval p = ListBox<String>(listOf(\"x\"))", "public class ListBox<X>(public val xs: List<String>)\nval p = ListBox<Item>(listOf(\"x\"))",
-                   "ListBox");
+    testPairReject("implemented generic interface", "public interface I<X> { internal fun take(x: X): Int }\npublic class T : I<String> { public override fun take(x: String): Int = 1 }",
+                   "public interface I<X> { internal fun take(x: X): Int }\npublic class T : I<Item> { public override fun take(x: Item): Int = 1 }", "zz.T");
+    testPairReject("generic type param swap", "public class PairBox<A, B>(public val a: A, public val b: B)\ninternal val p = PairBox<String, Item>(\"x\", Item(1))",
+                   "public class PairBox<A, B>(public val a: B, public val b: A)\ninternal val p = PairBox<String, Item>(Item(1), \"x\")", "PairBox");
+    testPairReject("generic field param to concrete", "public class ListBox<X>(public val xs: List<X>)\ninternal val p = ListBox<String>(listOf(\"x\"))",
+                   "public class ListBox<X>(public val xs: List<String>)\ninternal val p = ListBox<Item>(listOf(\"x\"))", "ListBox");
 
     // 5. 跨模块 Box<String> 与 Box<Item> 共存不冲突，但存储位置改类型被拒绝
     {
@@ -316,25 +318,25 @@ void runLogicalReload() {
                                   "public class Item(public val n: Int)\n"
                                   "public class Holder(public val b: Box<String>)\n"
                                   "public class Multi(public val bs: Box<String>, public val bi: Box<Item>)\n"
-                                  "@Native(\"u01app.tick\")\nfun tick(): Int\n"
-                                  "val started = tick()\n"
-                                  "val m = Multi(Box(\"a\"), Box(Item(7)))\n"
+                                  "@Native(\"u01app.tick\")\ninternal fun tick(): Int\n"
+                                  "internal val started = tick()\n"
+                                  "internal val m = Multi(Box(\"a\"), Box(Item(7)))\n"
                                   "public fun readStr(): String = m.bs.value\n"
                                   "public fun readItem(): Int = m.bi.value.n\n"
-                                  "val boom: Int = panic(\"fail\")\n";
+                                  "internal val boom: Int = panic(\"fail\")\n";
         const std::string appV2Bad = "namespace u01app\nimport u01dep.*\n\n"
                                      "public class Item(public val n: Int)\n"
                                      "public class Holder(public val b: Box<Item>)\n"
-                                     "@Native(\"u01app.tick\")\nfun tick(): Int\n"
-                                     "val started = tick()\n"
+                                     "@Native(\"u01app.tick\")\ninternal fun tick(): Int\n"
+                                     "internal val started = tick()\n"
                                      "public fun ok(): Int = 1\n";
         const std::string appV2Good = "namespace u01app\nimport u01dep.*\n\n"
                                       "public class Item(public val n: Int)\n"
                                       "public class Holder(public val b: Box<String>)\n"
                                       "public class Multi(public val bs: Box<String>, public val bi: Box<Item>)\n"
-                                      "@Native(\"u01app.tick\")\nfun tick(): Int\n"
-                                      "val started = tick()\n"
-                                      "val m = Multi(Box(\"ok\"), Box(Item(9)))\n"
+                                      "@Native(\"u01app.tick\")\ninternal fun tick(): Int\n"
+                                      "internal val started = tick()\n"
+                                      "internal val m = Multi(Box(\"ok\"), Box(Item(9)))\n"
                                       "public fun readStr(): String = m.bs.value\n"
                                       "public fun readItem(): Int = m.bi.value.n\n";
         YkSpace* sp = hosttest::newVmSpace();
@@ -355,30 +357,30 @@ void runLogicalHotSwapAndDev() {
     auto makeSrc = [](int kind, bool newer) {
         std::string t = newer ? "Item" : "String";
         std::string val = newer ? "Item(7)" : "\"abc\"";
-        std::string x = "namespace hot\nclass Item(val id: Int)\nvar tag = 0\npublic fun readTag(): Int = tag\n";
+        std::string x = "namespace hot\ninternal class Item(internal val id: Int)\ninternal var tag = 0\npublic fun readTag(): Int = tag\n";
         if (kind == 0) {
-            x += "class State(val xs: List<" + t + ">)\nval s = State(listOf(" + val + "))\npublic fun get(): AnyRef = s.xs[0]\n";
+            x += "internal class State(internal val xs: List<" + t + ">)\ninternal val s = State(listOf(" + val + "))\npublic fun get(): AnyRef = s.xs[0]\n";
         } else if (kind == 1) {
-            x += "val xs: List<" + t + "> = listOf(" + val + ")\npublic fun get(): AnyRef = xs[0]\n";
+            x += "internal val xs: List<" + t + "> = listOf(" + val + ")\npublic fun get(): AnyRef = xs[0]\n";
         } else if (kind == 2) {
             // 仅闭包捕获类型改变：旧闭包保留旧体（tag = 1）和旧捕获（String），新闭包使用新体（tag = 2）和新捕获（Item）
-            x += std::string("fun maker(): () -> AnyRef {\n    val xs: List<") + t + "> = listOf(" + val + ")\n    return { tag = " + (newer ? "2" : "1") +
+            x += std::string("internal fun maker(): () -> AnyRef {\n    val xs: List<") + t + "> = listOf(" + val + ")\n    return { tag = " + (newer ? "2" : "1") +
                  "; xs[0] }\n}\n"
-                 "val c = maker()\n"
-                 "var fresh: (() -> AnyRef)? = null\n"
+                 "internal val c = maker()\n"
+                 "internal var fresh: (() -> AnyRef)? = null\n"
                  "public fun get(): AnyRef = c()\n"
                  "public fun makeFresh(): AnyRef {\n    val f = maker()\n    fresh = f\n    return f()\n}\n";
         } else if (kind == 3) {
             // 捕获与签名兼容，仅函数体变化：存量闭包应进入新体（tag = 2）
-            x += std::string("fun maker(): () -> AnyRef {\n    val xs: List<String> = listOf(\"abc\")\n    return { tag = ") + (newer ? "2" : "1") +
+            x += std::string("internal fun maker(): () -> AnyRef {\n    val xs: List<String> = listOf(\"abc\")\n    return { tag = ") + (newer ? "2" : "1") +
                  "; xs[0] }\n}\n"
-                 "val c = maker()\n"
+                 "internal val c = maker()\n"
                  "public fun get(): AnyRef = c()\n";
         } else if (kind == 4) {
             // 可变 var 捕获（varbox）逻辑类型改变：旧闭包保留旧体和旧捕获，新闭包使用新体和新捕获
-            x += std::string("fun maker(): () -> AnyRef {\n    var xs: List<") + t + "> = listOf(" + val + ")\n    return { tag = " + (newer ? "2" : "1") +
+            x += std::string("internal fun maker(): () -> AnyRef {\n    var xs: List<") + t + "> = listOf(" + val + ")\n    return { tag = " + (newer ? "2" : "1") +
                  "; xs[0] }\n}\n"
-                 "val c = maker()\n"
+                 "internal val c = maker()\n"
                  "public fun get(): AnyRef = c()\n"
                  "public fun makeFresh(): AnyRef = maker()()\n";
         }
@@ -468,12 +470,12 @@ void runLogicalHotSwapAndDev() {
 
     // 热替换 B：原 D3 调用函数 List<String> -> List<Item> 改为预检静态拒绝
     {
-        const std::string v1 = "namespace d3l\nclass Item(val n: Int)\nfun helper(xs: List<String>): Int = xs.size + 10\n"
-                               "fun maker(): () -> Int {\n    val xs: List<String> = listOf(\"a\", \"b\")\n    return { helper(xs) }\n}\n"
-                               "val c = maker()\npublic fun runOld(): Int = c()\n";
-        const std::string v2 = "namespace d3l\nclass Item(val n: Int)\nfun helper(xs: List<Item>): Int = xs[0].n\n"
-                               "fun maker(): () -> Int {\n    val xs: List<Item> = listOf(Item(99))\n    return { helper(xs) }\n}\n"
-                               "val c = maker()\npublic fun runOld(): Int = c()\npublic fun runNew(): Int = maker()()\n";
+        const std::string v1 = "namespace d3l\ninternal class Item(internal val n: Int)\ninternal fun helper(xs: List<String>): Int = xs.size + 10\n"
+                               "internal fun maker(): () -> Int {\n    val xs: List<String> = listOf(\"a\", \"b\")\n    return { helper(xs) }\n}\n"
+                               "internal val c = maker()\npublic fun runOld(): Int = c()\n";
+        const std::string v2 = "namespace d3l\ninternal class Item(internal val n: Int)\ninternal fun helper(xs: List<Item>): Int = xs[0].n\n"
+                               "internal fun maker(): () -> Int {\n    val xs: List<Item> = listOf(Item(99))\n    return { helper(xs) }\n}\n"
+                               "internal val c = maker()\npublic fun runOld(): Int = c()\npublic fun runNew(): Int = maker()()\n";
         YkSpace* sp = hosttest::newVmSpace();
         HOST_REQUIRE(hosttest::loadVm(sp, "d3l", v1) == YK_OK);
         HOST_EXPECT(hosttest::callInt(sp, "d3l", "runOld") == 12, "U01 B initial old closure");
@@ -494,17 +496,17 @@ void runGenericDeclEvidence() {
     // A1：普通共享泛型 T<A, B> 推断字段 val x = a -> val x = b（对照显式标注、只换初值、Carrier.t.x 直接读取、新空间、失败重装、直接热替换与 ykdev）
     {
         auto makeHotSrc = [](bool annot, bool newer, bool addReadMethod) {
-            std::string x = "namespace hot\nclass Item(val id: Int)\nclass T<A, B>(val a: A, val b: B) {\n    val x";
+            std::string x = "namespace hot\ninternal class Item(internal val id: Int)\ninternal class T<A, B>(internal val a: A, internal val b: B) {\n    internal val x";
             if (annot) {
                 x += newer ? ": B" : ": A";
             }
             x += newer ? " = b\n" : " = a\n";
             if (addReadMethod) {
-                x += newer ? "    fun read(): B = x\n" : "    fun read(): A = x\n";
+                x += newer ? "    internal fun read(): B = x\n" : "    internal fun read(): A = x\n";
             }
-            x += "}\nval t = T<String, Item>(\"x\", Item(1))\n";
+            x += "}\ninternal val t = T<String, Item>(\"x\", Item(1))\n";
             if (addReadMethod && newer) {
-                x += "fun extract(): Item = t.read()\npublic fun get(): AnyRef = extract()\n";
+                x += "internal fun extract(): Item = t.read()\npublic fun get(): AnyRef = extract()\n";
             } else {
                 x += "public fun get(): AnyRef = t.b\n";
             }
@@ -575,9 +577,10 @@ void runGenericDeclEvidence() {
             // 同空间失败重装（初始化 panic + GC）
             {
                 YkSpace* sp = repSpace(false);
-                std::string p1 =
-                    "namespace zz\nclass Item(val id: Int)\nclass T<A, B>(val a: A, val b: B) {\n    val x" + std::string(annot ? ": A" : "") + " = a\n}\nval t = T<String, Item>(\"x\", Item(1))\nval boom: Int = panic(\"before\")\n";
-                std::string p2 = "namespace zz\nclass Item(val id: Int)\nclass T<A, B>(val a: A, val b: B) {\n    val x" + std::string(annot ? ": B" : "") + " = b\n}\nval t = T<String, Item>(\"x\", Item(1))\npublic fun ok(): Int = 42\n";
+                std::string p1 = "namespace zz\ninternal class Item(internal val id: Int)\ninternal class T<A, B>(internal val a: A, internal val b: B) {\n    internal val x" + std::string(annot ? ": A" : "") +
+                                 " = a\n}\ninternal val t = T<String, Item>(\"x\", Item(1))\ninternal val boom: Int = panic(\"before\")\n";
+                std::string p2 = "namespace zz\ninternal class Item(internal val id: Int)\ninternal class T<A, B>(internal val a: A, internal val b: B) {\n    internal val x" + std::string(annot ? ": B" : "") +
+                                 " = b\n}\ninternal val t = T<String, Item>(\"x\", Item(1))\npublic fun ok(): Int = 42\n";
                 HOST_EXPECT(loadBytes(sp, hosttest::compileVm("zz", p1)) == YK_ERR_PANIC, tag + " failed load v1");
                 HOST_REQUIRE(yk_gc_collect(sp) == YK_OK);
                 YkStatus st = loadBytes(sp, hosttest::compileVm("zz", p2));
@@ -589,12 +592,12 @@ void runGenericDeclEvidence() {
         {
             const std::string directSrc = "namespace zz\n"
                                           "public class Item(public val id: Int)\n"
-                                          "class T<A, B>(val a: A, val b: B) {\n"
-                                          "    val x = b\n"
+                                          "internal class T<A, B>(internal val a: A, internal val b: B) {\n"
+                                          "    internal val x = b\n"
                                           "}\n"
-                                          "class Carrier(val t: T<String, Item>)\n"
-                                          "val c = Carrier(T<String, Item>(\"x\", Item(7)))\n"
-                                          "fun extract(holder: Carrier): Item = holder.t.x\n"
+                                          "internal class Carrier(internal val t: T<String, Item>)\n"
+                                          "internal val c = Carrier(T<String, Item>(\"x\", Item(7)))\n"
+                                          "internal fun extract(holder: Carrier): Item = holder.t.x\n"
                                           "public fun get(): AnyRef = extract(c)\n"
                                           "public fun isItem(o: AnyRef): Boolean = o is Item\n"
                                           "public fun isString(o: AnyRef): Boolean = o is String\n";
@@ -639,21 +642,21 @@ void runGenericDeclEvidence() {
         {
             const std::string v1 = "namespace zz\n"
                                    "public class Item(public val id: Int)\n"
-                                   "class T<A, B>(val a: A, val b: B) {\n"
-                                   "    val x = a\n"
-                                   "    fun tag(): Int = 1\n"
+                                   "internal class T<A, B>(internal val a: A, internal val b: B) {\n"
+                                   "    internal val x = a\n"
+                                   "    internal fun tag(): Int = 1\n"
                                    "}\n"
-                                   "val t1 = T<String, Item>(\"x\", Item(1))\n"
-                                   "val t2 = T<Item, String>(Item(2), \"y\")\n"
+                                   "internal val t1 = T<String, Item>(\"x\", Item(1))\n"
+                                   "internal val t2 = T<Item, String>(Item(2), \"y\")\n"
                                    "public fun readTag(): Int = t1.tag() + t2.tag()\n";
             const std::string v2 = "namespace zz\n"
                                    "public class Item(public val id: Int)\n"
-                                   "class T<A, B>(val a: A, val b: B) {\n"
-                                   "    val x: A = a\n"
-                                   "    fun tag(): Int = 5\n"
+                                   "internal class T<A, B>(internal val a: A, internal val b: B) {\n"
+                                   "    internal val x: A = a\n"
+                                   "    internal fun tag(): Int = 5\n"
                                    "}\n"
-                                   "val t1 = T<String, Item>(\"x\", Item(1))\n"
-                                   "val t2 = T<Item, String>(Item(2), \"y\")\n"
+                                   "internal val t1 = T<String, Item>(\"x\", Item(1))\n"
+                                   "internal val t2 = T<Item, String>(Item(2), \"y\")\n"
                                    "public fun readTag(): Int = t1.tag() + t2.tag()\n";
             YkSpace* sp = hosttest::newVmSpace();
             HOST_EXPECT(hosttest::loadVm(sp, "zz", v1) == YK_OK, "V01 A1 positive multi-instance v1: " + hosttest::lastError(sp));
@@ -669,24 +672,24 @@ void runGenericDeclEvidence() {
         auto makeSplitSrc = [](bool newer, bool withPanic, bool explicitZ) {
             std::string listElem = newer ? "Item" : "String";
             std::string listVal = newer ? "Item(3)" : "\"a\"";
-            std::string zDecl = explicitZ ? "    val z: Int = 2\n" : "    val z = 2\n";
+            std::string zDecl = explicitZ ? "    internal val z: Int = 2\n" : "    internal val z = 2\n";
             std::string s = "namespace zz\n"
                             "public class Item(public val n: Int)\n"
-                            "fun kind(x: String): Int = 1\n"
-                            "fun kind(x: AnyRef): Int = 2\n"
-                            "class Split<T : AnyRef>(val v: T, val xs: List<" +
+                            "internal fun kind(x: String): Int = 1\n"
+                            "internal fun kind(x: AnyRef): Int = 2\n"
+                            "internal class Split<T : AnyRef>(internal val v: T, internal val xs: List<" +
                             listElem + ">) {\n" + zDecl +
-                            "    fun select(): Int = kind(v)\n"
+                            "    internal fun select(): Int = kind(v)\n"
                             "}\n"
-                            "class Carrier(val t: Split<String>)\n"
-                            "val force = Split<String>(\"x\", listOf(" +
+                            "internal class Carrier(internal val t: Split<String>)\n"
+                            "internal val force = Split<String>(\"x\", listOf(" +
                             listVal + ")).select()\n";
             if (withPanic) {
-                s += "@Native(\"zz.save\")\nfun keep(o: AnyRef)\n"
-                     "val saved = keep(Carrier(Split<String>(\"x\", listOf(\"abc\"))))\n"
-                     "val stop: Int = panic(\"no\")\n";
+                s += "@Native(\"zz.save\")\ninternal fun keep(o: AnyRef)\n"
+                     "internal val saved = keep(Carrier(Split<String>(\"x\", listOf(\"abc\"))))\n"
+                     "internal val stop: Int = panic(\"no\")\n";
             } else {
-                s += "fun extract(c: Carrier): Item = c.t.xs[0]\n"
+                s += "internal fun extract(c: Carrier): Item = c.t.xs[0]\n"
                      "public fun observed(o: AnyRef): AnyRef = extract(o as Carrier)\n"
                      "public fun isItem(o: AnyRef): Boolean = o is Item\n"
                      "public fun isString(o: AnyRef): Boolean = o is String\n";
@@ -752,14 +755,14 @@ void runGenericDeclEvidence() {
         {
             const std::string sameMulti = "namespace zz\n"
                                           "public class Item(public val n: Int)\n"
-                                          "fun kind(x: String): Int = 1\n"
-                                          "fun kind(x: AnyRef): Int = 2\n"
-                                          "class Split<T : AnyRef>(val v: T, val xs: List<String>) {\n"
-                                          "    val z = 2\n"
-                                          "    fun select(): Int = kind(v)\n"
+                                          "internal fun kind(x: String): Int = 1\n"
+                                          "internal fun kind(x: AnyRef): Int = 2\n"
+                                          "internal class Split<T : AnyRef>(internal val v: T, internal val xs: List<String>) {\n"
+                                          "    internal val z = 2\n"
+                                          "    internal fun select(): Int = kind(v)\n"
                                           "}\n"
-                                          "val a = Split<String>(\"x\", listOf(\"a\"))\n"
-                                          "val b = Split<Item>(Item(1), listOf(\"b\"))\n"
+                                          "internal val a = Split<String>(\"x\", listOf(\"a\"))\n"
+                                          "internal val b = Split<Item>(Item(1), listOf(\"b\"))\n"
                                           "public fun ok(): Int = a.select() + b.select() + a.z\n";
             YkSpace* sp = hosttest::newVmSpace();
             HOST_EXPECT(hosttest::loadVm(sp, "zz", sameMulti) == YK_OK && hosttest::callInt(sp, "zz", "ok") == 5, "V01 A2 positive Split<String> and Split<Item> coexist: " + hosttest::lastError(sp));
@@ -771,12 +774,12 @@ void runGenericDeclEvidence() {
     {
         auto makeAliasSrc = [](int depth, const std::string& elemType, bool isSecond, bool extraAliasLayer) {
             int count = depth + (extraAliasLayer ? 1 : 0);
-            std::string s = "namespace zz\nclass Item(val id: Int)\ntypealias A0 = List<" + elemType + ">\n";
+            std::string s = "namespace zz\ninternal class Item(internal val id: Int)\ninternal typealias A0 = List<" + elemType + ">\n";
             for (int i = 1; i < count; ++i) {
-                s += "typealias A" + std::to_string(i) + " = A" + std::to_string(i - 1) + "\n";
+                s += "internal typealias A" + std::to_string(i) + " = A" + std::to_string(i - 1) + "\n";
             }
-            s += "class T<X>(val xs: A" + std::to_string(count - 1) + ")\nclass Hold(val a: T<String>)\n";
-            s += isSecond ? "public fun ok(): Int = 42\n" : "val boom: Int = panic(\"before\")\n";
+            s += "internal class T<X>(internal val xs: A" + std::to_string(count - 1) + ")\ninternal class Hold(internal val a: T<String>)\n";
+            s += isSecond ? "public fun ok(): Int = 42\n" : "internal val boom: Int = panic(\"before\")\n";
             return s;
         };
         for (int depth : {1, 34, 40}) {
@@ -793,7 +796,7 @@ void runGenericDeclEvidence() {
         }
         // 循环别名必须明确编译报错
         {
-            const std::string cyc = "namespace zz\ntypealias C0 = C1\ntypealias C1 = C0\nclass T<X>(val xs: C0)\nval hold = T<Int>(panic(\"x\"))\n";
+            const std::string cyc = "namespace zz\ninternal typealias C0 = C1\ninternal typealias C1 = C0\ninternal class T<X>(internal val xs: C0)\ninternal val hold = T<Int>(panic(\"x\"))\n";
             YkSourceFile sf{"cyc.yk", cyc.c_str(), cyc.size()};
             YkCompileModuleOptions mopts{};
             mopts.module_name = "zz";
@@ -828,26 +831,26 @@ void runSpecializedFixedRefArgs() {
     const YkHostFuncSig testSig{0u, 1u, &anyT, "Boolean"};
 
     // 1. 六审原反例：class Split<T>(val v: T, val xs: List<String>) + class Carrier(val t: Split<Int>)，覆盖 VM / AOT 文件 / AOT 字节 / 跨模式 × 保活 / 解根 GC
-    const std::string v1Src = prefix + "class Split<T>(val v: T, val xs: List<String>)\n"
-                                       "class Carrier(val t: Split<Int>)\n"
-                                       "@Native(\"zz.save\")\nfun keep(o: AnyRef)\n"
-                                       "@Native(\"zz.tick\")\nfun tick(): Int\n"
-                                       "val started = tick()\n"
-                                       "val saved = keep(Carrier(Split<Int>(1, listOf(\"abc\"))))\n"
-                                       "val stop: Int = panic(\"no\")\n";
-    const std::string v2BadSrc = prefix + "class Split<T>(val v: T, val xs: List<Item>)\n"
-                                          "class Carrier(val t: Split<Int>)\n"
-                                          "@Native(\"zz.tick\")\nfun tick(): Int\n"
-                                          "val started = tick()\n"
-                                          "fun extract(c: Carrier): Item = c.t.xs[0]\n"
+    const std::string v1Src = prefix + "internal class Split<T>(internal val v: T, internal val xs: List<String>)\n"
+                                       "internal class Carrier(internal val t: Split<Int>)\n"
+                                       "@Native(\"zz.save\")\ninternal fun keep(o: AnyRef)\n"
+                                       "@Native(\"zz.tick\")\ninternal fun tick(): Int\n"
+                                       "internal val started = tick()\n"
+                                       "internal val saved = keep(Carrier(Split<Int>(1, listOf(\"abc\"))))\n"
+                                       "internal val stop: Int = panic(\"no\")\n";
+    const std::string v2BadSrc = prefix + "internal class Split<T>(internal val v: T, internal val xs: List<Item>)\n"
+                                          "internal class Carrier(internal val t: Split<Int>)\n"
+                                          "@Native(\"zz.tick\")\ninternal fun tick(): Int\n"
+                                          "internal val started = tick()\n"
+                                          "internal fun extract(c: Carrier): Item = c.t.xs[0]\n"
                                           "public fun observed(o: AnyRef): AnyRef = extract(o as Carrier)\n"
                                           "public fun isItem(o: AnyRef): Boolean = o is Item\n"
                                           "public fun isString(o: AnyRef): Boolean = o is String\n";
-    const std::string v2SameSrc = prefix + "class Split<T>(val v: T, val xs: List<String>)\n"
-                                           "class Carrier(val t: Split<Int>)\n"
-                                           "@Native(\"zz.tick\")\nfun tick(): Int\n"
-                                           "val started = tick()\n"
-                                           "fun extract(c: Carrier): String = c.t.xs[0]\n"
+    const std::string v2SameSrc = prefix + "internal class Split<T>(internal val v: T, internal val xs: List<String>)\n"
+                                           "internal class Carrier(internal val t: Split<Int>)\n"
+                                           "@Native(\"zz.tick\")\ninternal fun tick(): Int\n"
+                                           "internal val started = tick()\n"
+                                           "internal fun extract(c: Carrier): String = c.t.xs[0]\n"
                                            "public fun observed(o: AnyRef): AnyRef = extract(o as Carrier)\n"
                                            "public fun isItem(o: AnyRef): Boolean = o is Item\n"
                                            "public fun isString(o: AnyRef): Boolean = o is String\n";
@@ -909,7 +912,7 @@ void runSpecializedFixedRefArgs() {
         YkSpace* fresh = hosttest::newVmSpace();
         g_ticks = 0;
         HOST_REQUIRE(yk_space_bind_native(fresh, "zz.tick", nativeTick, &tickSig) == YK_OK);
-        const std::string freshSrc = v2BadSrc + "val c = Carrier(Split<Int>(1, listOf(Item(9))))\npublic fun readFresh(): AnyRef = observed(c)\n";
+        const std::string freshSrc = v2BadSrc + "internal val c = Carrier(Split<Int>(1, listOf(Item(9))))\npublic fun readFresh(): AnyRef = observed(c)\n";
         HOST_EXPECT(loadBytes(fresh, hosttest::compileVm("zz", freshSrc)) == YK_OK && g_ticks == 1, "W01 fresh space loads List<Item>");
         const YkHostFuncSig readFreshSig{0u, 0u, nullptr, "AnyRef"};
         void* val = nullptr;
@@ -923,8 +926,8 @@ void runSpecializedFixedRefArgs() {
         YkSpace* sp = hosttest::newVmSpace();
         g_ticks = 0;
         HOST_REQUIRE(yk_space_bind_native(sp, "zz.tick", nativeTick, &tickSig) == YK_OK);
-        std::string s1 = prefix + "@Native(\"zz.tick\")\nfun tick(): Int\nval started = tick()\n" + d1 + "\nval boom: Int = panic(\"fail\")\n";
-        std::string s2 = prefix + "@Native(\"zz.tick\")\nfun tick(): Int\nval started = tick()\n" + d2 + "\npublic fun ok(): Int = 1\n";
+        std::string s1 = prefix + "@Native(\"zz.tick\")\ninternal fun tick(): Int\ninternal val started = tick()\n" + d1 + "\ninternal val boom: Int = panic(\"fail\")\n";
+        std::string s2 = prefix + "@Native(\"zz.tick\")\ninternal fun tick(): Int\ninternal val started = tick()\n" + d2 + "\npublic fun ok(): Int = 1\n";
         HOST_EXPECT(loadBytes(sp, hosttest::compileVm("zz", s1)) == YK_ERR_PANIC && g_ticks == 1, "W01 " + label + " first init fails");
         HOST_REQUIRE(yk_gc_collect(sp) == YK_OK);
         YkStatus st = loadBytes(sp, hosttest::compileVm("zz", s2));
@@ -933,33 +936,34 @@ void runSpecializedFixedRefArgs() {
         HOST_EXPECT(err.find("representation") != std::string::npos && (err.find(expectedName) != std::string::npos || err.find("Holder") != std::string::npos), "W01 " + label + " names type: " + err);
         HOST_REQUIRE(yk_space_destroy(sp) == YK_OK);
     };
-    expectPairReject("specialized value struct fixed Pair<Int, List<String>>", "struct Wrap<T>(val v: T, val p: Pair<Int, List<String>>)\nclass Holder(val w: Wrap<Int>)",
-                     "struct Wrap<T>(val v: T, val p: Pair<Int, List<Item>>)\nclass Holder(val w: Wrap<Int>)", "Wrap");
-    expectPairReject("specialized enum payload fixed List<String>", "enum Payload<T> { Empty, Data(v: T, xs: List<String>) }\nclass Holder(val p: Payload<Int>)",
-                     "enum Payload<T> { Empty, Data(v: T, xs: List<Item>) }\nclass Holder(val p: Payload<Int>)", "Payload");
-    expectPairReject("specialized super interface fixed List<String>", "interface Base { fun tag(): Int }\ninterface IF<T> : Base { fun get(): List<String> }\nclass Holder(val i: IF<Int>)",
-                     "interface Base { fun tag(): Int }\ninterface IF<T> : Base { fun get(): List<Item> }\nclass Holder(val i: IF<Int>)", "IF");
-    expectPairReject("specialized func field fixed (List<String>)->Unit", "class FnHold<T>(val v: T, val f: (List<String>) -> Unit)\nclass Holder(val h: FnHold<Int>)",
-                     "class FnHold<T>(val v: T, val f: (List<Item>) -> Unit)\nclass Holder(val h: FnHold<Int>)", "FnHold");
-    expectPairReject("specialized InlineArray fixed List<String>", "class ArrHold<T>(val v: T, val a: InlineArray<List<String>, 2>)\nclass Holder(val h: ArrHold<Int>)",
-                     "class ArrHold<T>(val v: T, val a: InlineArray<List<Item>, 2>)\nclass Holder(val h: ArrHold<Int>)", "ArrHold");
-    expectPairReject("specialized nullable fixed List<String>?", "class OptHold<T>(val v: T, val xs: List<String>?)\nclass Holder(val h: OptHold<Int>)", "class OptHold<T>(val v: T, val xs: List<Item>?)\nclass Holder(val h: OptHold<Int>)",
-                     "OptHold");
-    expectPairReject("specialized typealias fixed List<String>", "typealias Strs = List<String>\nclass AliasHold<T>(val v: T, val xs: Strs)\nclass Holder(val h: AliasHold<Int>)",
-                     "typealias Strs = List<Item>\nclass AliasHold<T>(val v: T, val xs: Strs)\nclass Holder(val h: AliasHold<Int>)", "AliasHold");
-    expectPairReject("shared generic with nested fixed List<String>", "class Split<T>(val v: T, val xs: List<String>)\nclass Holder(val s: Split<String>)", "class Split<T>(val v: T, val xs: List<Item>)\nclass Holder(val s: Split<String>)",
-                     "Split");
-    expectPairReject("value generic arg containing fixed List<String>", "class Seq<E>(val e: E, val fixed: List<String>)\nclass Holder(val s: Seq<Pair<Int, String>>)",
-                     "class Seq<E>(val e: E, val fixed: List<Item>)\nclass Holder(val s: Seq<Pair<Int, String>>)", "Seq");
+    expectPairReject("specialized value struct fixed Pair<Int, List<String>>", "internal struct Wrap<T>(internal val v: T, internal val p: Pair<Int, List<String>>)\ninternal class Holder(internal val w: Wrap<Int>)",
+                     "internal struct Wrap<T>(internal val v: T, internal val p: Pair<Int, List<Item>>)\ninternal class Holder(internal val w: Wrap<Int>)", "Wrap");
+    expectPairReject("specialized enum payload fixed List<String>", "internal enum Payload<T> { Empty, Data(v: T, xs: List<String>) }\ninternal class Holder(internal val p: Payload<Int>)",
+                     "internal enum Payload<T> { Empty, Data(v: T, xs: List<Item>) }\ninternal class Holder(internal val p: Payload<Int>)", "Payload");
+    expectPairReject("specialized super interface fixed List<String>",
+                     "internal interface Base { internal fun tag(): Int }\ninternal interface IF<T> : Base { internal fun get(): List<String> }\ninternal class Holder(internal val i: IF<Int>)",
+                     "internal interface Base { internal fun tag(): Int }\ninternal interface IF<T> : Base { internal fun get(): List<Item> }\ninternal class Holder(internal val i: IF<Int>)", "IF");
+    expectPairReject("specialized func field fixed (List<String>)->Unit", "internal class FnHold<T>(internal val v: T, internal val f: (List<String>) -> Unit)\ninternal class Holder(internal val h: FnHold<Int>)",
+                     "internal class FnHold<T>(internal val v: T, internal val f: (List<Item>) -> Unit)\ninternal class Holder(internal val h: FnHold<Int>)", "FnHold");
+    expectPairReject("specialized InlineArray fixed List<String>", "internal class ArrHold<T>(internal val v: T, internal val a: InlineArray<List<String>, 2>)\ninternal class Holder(internal val h: ArrHold<Int>)",
+                     "internal class ArrHold<T>(internal val v: T, internal val a: InlineArray<List<Item>, 2>)\ninternal class Holder(internal val h: ArrHold<Int>)", "ArrHold");
+    expectPairReject("specialized nullable fixed List<String>?", "internal class OptHold<T>(internal val v: T, internal val xs: List<String>?)\ninternal class Holder(internal val h: OptHold<Int>)",
+                     "internal class OptHold<T>(internal val v: T, internal val xs: List<Item>?)\ninternal class Holder(internal val h: OptHold<Int>)", "OptHold");
+    expectPairReject("specialized typealias fixed List<String>", "internal typealias Strs = List<String>\ninternal class AliasHold<T>(internal val v: T, internal val xs: Strs)\ninternal class Holder(internal val h: AliasHold<Int>)",
+                     "internal typealias Strs = List<Item>\ninternal class AliasHold<T>(internal val v: T, internal val xs: Strs)\ninternal class Holder(internal val h: AliasHold<Int>)", "AliasHold");
+    expectPairReject("shared generic with nested fixed List<String>", "internal class Split<T>(internal val v: T, internal val xs: List<String>)\ninternal class Holder(internal val s: Split<String>)",
+                     "internal class Split<T>(internal val v: T, internal val xs: List<Item>)\ninternal class Holder(internal val s: Split<String>)", "Split");
+    expectPairReject("value generic arg containing fixed List<String>", "internal class Seq<E>(internal val e: E, internal val fixed: List<String>)\ninternal class Holder(internal val s: Seq<Pair<Int, String>>)",
+                     "internal class Seq<E>(internal val e: E, internal val fixed: List<Item>)\ninternal class Holder(internal val s: Seq<Pair<Int, String>>)", "Seq");
     // 正例：含嵌套引用泛型实参的值泛型参数（Pair<Int, String> / Pair<Int, Item>）仍可在同一泛型声明下合法共存
     {
         YkSpace* sp = hosttest::newVmSpace();
         g_ticks = 0;
         HOST_REQUIRE(yk_space_bind_native(sp, "zz.tick", nativeTick, &tickSig) == YK_OK);
-        const std::string coexistSrc = prefix + "@Native(\"zz.tick\")\nfun tick(): Int\nval started = tick()\n"
-                                                "class Seq<E>(val e: E, val fixed: List<String>)\n"
-                                                "val s1 = Seq<Pair<Int, String>>(Pair(1, \"a\"), listOf(\"k\"))\n"
-                                                "val s2 = Seq<Pair<Int, Item>>(Pair(2, Item(3)), listOf(\"k\"))\n"
+        const std::string coexistSrc = prefix + "@Native(\"zz.tick\")\ninternal fun tick(): Int\ninternal val started = tick()\n"
+                                                "internal class Seq<E>(internal val e: E, internal val fixed: List<String>)\n"
+                                                "internal val s1 = Seq<Pair<Int, String>>(Pair(1, \"a\"), listOf(\"k\"))\n"
+                                                "internal val s2 = Seq<Pair<Int, Item>>(Pair(2, Item(3)), listOf(\"k\"))\n"
                                                 "public fun ok(): Int = s1.e.first + s2.e.first\n";
         HOST_EXPECT(loadBytes(sp, hosttest::compileVm("zz", coexistSrc)) == YK_OK && hosttest::callInt(sp, "zz", "ok") == 3, "W01 Seq<Pair<Int, String>> and Seq<Pair<Int, Item>> coexist: " + hosttest::lastError(sp));
         HOST_REQUIRE(yk_space_destroy(sp) == YK_OK);
@@ -970,9 +974,9 @@ void runSpecializedFixedRefArgs() {
         g_ticks = 0;
         HOST_REQUIRE(yk_space_bind_native(sp, "zz.save", nativeSave, &saveSig) == YK_OK);
         HOST_REQUIRE(yk_space_bind_native(sp, "zz.tick", nativeTick, &tickSig) == YK_OK);
-        const std::string okMethod = prefix + "class Split<T>(val v: T, val xs: List<String>) {\n    fun count(): Int = xs.size + 10\n}\n"
-                                              "class Carrier(val t: Split<Int>)\n"
-                                              "@Native(\"zz.tick\")\nfun tick(): Int\nval started = tick()\n"
+        const std::string okMethod = prefix + "internal class Split<T>(internal val v: T, internal val xs: List<String>) {\n    internal fun count(): Int = xs.size + 10\n}\n"
+                                              "internal class Carrier(internal val t: Split<Int>)\n"
+                                              "@Native(\"zz.tick\")\ninternal fun tick(): Int\ninternal val started = tick()\n"
                                               "public fun ok(): Int = Carrier(Split<Int>(1, listOf(\"a\"))).t.count()\n";
         HOST_EXPECT(loadBytes(sp, hosttest::readBytes(b1.ykb)) == YK_ERR_PANIC, "W01 method retry first fail");
         HOST_REQUIRE(yk_gc_collect(sp) == YK_OK);
@@ -983,12 +987,12 @@ void runSpecializedFixedRefArgs() {
 
 /* X01：重载推断字段在正式类型检查阶段保留实例依赖证据（覆盖四重载隔离、extract、双实例换序、七审双依赖、兼容改体及 VM/AOT/跨模式失败重装与 ykdev） */
 void runOverloadInferredFieldMatrix() {
-    const std::string baseOverloads = "class Item(val id: Int)\n"
-                                      "fun pick(x: String): String = x\n"
-                                      "fun pick(x: AnyRef): Item = Item(9)\n"
-                                      "fun other(x: String): Item = Item(5)\n"
-                                      "fun other(x: AnyRef): Item = Item(9)\n";
-    const std::string bothOverloads = baseOverloads + "fun other(x: Item): String = \"item\"\n";
+    const std::string baseOverloads = "internal class Item(internal val id: Int)\n"
+                                      "internal fun pick(x: String): String = x\n"
+                                      "internal fun pick(x: AnyRef): Item = Item(9)\n"
+                                      "internal fun other(x: String): Item = Item(5)\n"
+                                      "internal fun other(x: AnyRef): Item = Item(9)\n";
+    const std::string bothOverloads = baseOverloads + "internal fun other(x: Item): String = \"item\"\n";
     const char* anyT = "AnyRef";
     const YkHostFuncSig saveSig{0u, 1u, &anyT, "Unit"};
     const YkHostFuncSig tickSig{0u, 0u, nullptr, "Int"};
@@ -998,28 +1002,28 @@ void runOverloadInferredFieldMatrix() {
     // 1. 直接热替换与 ykdev：覆盖原始 isolated、显式 extract、双实例换序、双依赖 both 与兼容正例
     auto runHotCase = [&](const std::string& label, const std::string& overloads, bool addExtract, bool bothInsts, bool itemFirst, bool compatSameType) {
         auto makeSrc = [&](bool newer) {
-            std::string body = "namespace zz\n" + overloads + "class T<A: AnyRef>(val a: A) {\n";
+            std::string body = "namespace zz\n" + overloads + "internal class T<A: AnyRef>(internal val a: A) {\n";
             if (compatSameType) {
-                body += newer ? "    val x = pick(a)\n    fun tag(): Int = 7\n" : "    val x = pick(a)\n    fun tag(): Int = 1\n";
+                body += newer ? "    internal val x = pick(a)\n    internal fun tag(): Int = 7\n" : "    internal val x = pick(a)\n    internal fun tag(): Int = 1\n";
             } else {
-                body += newer ? "    val x = other(a)\n" : "    val x = pick(a)\n";
+                body += newer ? "    internal val x = other(a)\n" : "    internal val x = pick(a)\n";
             }
             body += "}\n";
             if (bothInsts) {
                 if (itemFirst) {
-                    body += "val ti = T<Item>(Item(1))\nval t = T<String>(\"x\")\n";
+                    body += "internal val ti = T<Item>(Item(1))\ninternal val t = T<String>(\"x\")\n";
                 } else {
-                    body += "val t = T<String>(\"x\")\nval ti = T<Item>(Item(1))\n";
+                    body += "internal val t = T<String>(\"x\")\ninternal val ti = T<Item>(Item(1))\n";
                 }
             } else {
-                body += "val t = T<String>(\"x\")\n";
+                body += "internal val t = T<String>(\"x\")\n";
             }
             if (addExtract && newer) {
-                body += "fun extract(): Item = t.x\n";
+                body += "internal fun extract(): Item = t.x\n";
             }
-            body += "@Native(\"zz.tick\")\nfun tick(): Int\n";
+            body += "@Native(\"zz.tick\")\ninternal fun tick(): Int\n";
             if (newer && !compatSameType) {
-                body += "val neverRun = tick()\n";
+                body += "internal val neverRun = tick()\n";
             }
             if (compatSameType) {
                 body += "public fun probe(): Int = t.tag()\n";
@@ -1099,30 +1103,30 @@ void runOverloadInferredFieldMatrix() {
     // 2. 失败重装矩阵：VM / AOT 文件 / AOT 字节 / 跨模式 × 保活 / 解根 GC，另含双依赖重装显式校验 rep-inst:zz.T<String>
     auto makeReloadV1 = [](const std::string& overloads) {
         return "namespace zz\npublic class Item(public val n: Int)\n" + overloads +
-               "class T<A: AnyRef>(val a: A) {\n    val x = pick(a)\n}\n"
-               "class Carrier(val t: T<String>)\n"
-               "@Native(\"zz.save\")\nfun keep(o: AnyRef)\n"
-               "@Native(\"zz.tick\")\nfun tick(): Int\n"
-               "val started = tick()\n"
-               "val saved = keep(Carrier(T<String>(\"x\")))\n"
-               "val stop: Int = panic(\"no\")\n";
+               "internal class T<A: AnyRef>(internal val a: A) {\n    internal val x = pick(a)\n}\n"
+               "internal class Carrier(internal val t: T<String>)\n"
+               "@Native(\"zz.save\")\ninternal fun keep(o: AnyRef)\n"
+               "@Native(\"zz.tick\")\ninternal fun tick(): Int\n"
+               "internal val started = tick()\n"
+               "internal val saved = keep(Carrier(T<String>(\"x\")))\n"
+               "internal val stop: Int = panic(\"no\")\n";
     };
     auto makeReloadV2 = [](const std::string& overloads, bool compatSame) {
-        return "namespace zz\npublic class Item(public val n: Int)\n" + overloads + "class T<A: AnyRef>(val a: A) {\n    val x = " + std::string(compatSame ? "pick" : "other") +
+        return "namespace zz\npublic class Item(public val n: Int)\n" + overloads + "internal class T<A: AnyRef>(internal val a: A) {\n    internal val x = " + std::string(compatSame ? "pick" : "other") +
                "(a)\n}\n"
-               "class Carrier(val t: T<String>)\n"
-               "@Native(\"zz.tick\")\nfun tick(): Int\n"
-               "val started = tick()\n" +
-               std::string(compatSame ? "fun extract(c: Carrier): String = c.t.x\n" : "fun extract(c: Carrier): Item = c.t.x\n") +
+               "internal class Carrier(internal val t: T<String>)\n"
+               "@Native(\"zz.tick\")\ninternal fun tick(): Int\n"
+               "internal val started = tick()\n" +
+               std::string(compatSame ? "internal fun extract(c: Carrier): String = c.t.x\n" : "internal fun extract(c: Carrier): Item = c.t.x\n") +
                "public fun observed(o: AnyRef): AnyRef = extract(o as Carrier)\n"
                "public fun isItem(o: AnyRef): Boolean = o is Item\n"
                "public fun isString(o: AnyRef): Boolean = o is String\n";
     };
-    const std::string pubBaseOverloads = "fun pick(x: String): String = x\n"
-                                         "fun pick(x: AnyRef): Item = Item(9)\n"
-                                         "fun other(x: String): Item = Item(5)\n"
-                                         "fun other(x: AnyRef): Item = Item(9)\n";
-    const std::string pubBothOverloads = pubBaseOverloads + "fun other(x: Item): String = \"item\"\n";
+    const std::string pubBaseOverloads = "internal fun pick(x: String): String = x\n"
+                                         "internal fun pick(x: AnyRef): Item = Item(9)\n"
+                                         "internal fun other(x: String): Item = Item(5)\n"
+                                         "internal fun other(x: AnyRef): Item = Item(9)\n";
+    const std::string pubBothOverloads = pubBaseOverloads + "internal fun other(x: Item): String = \"item\"\n";
     hosttest::BuiltModule b1 = hosttest::buildModuleFiles("fixture_x01_v1", "zz", makeReloadV1(pubBaseOverloads));
     hosttest::BuiltModule b2Bad = hosttest::buildModuleFiles("fixture_x01_v2_bad", "zz", makeReloadV2(pubBaseOverloads, false));
     hosttest::BuiltModule b2Same = hosttest::buildModuleFiles("fixture_x01_v2_same", "zz", makeReloadV2(pubBaseOverloads, true));
@@ -1203,7 +1207,7 @@ void runSpecializedParamOriginMatrix() {
             HOST_EXPECT(hosttest::callInt(sp, "zz", "probe") == freshExpected, label + " fresh v2 value");
             HOST_REQUIRE(yk_space_destroy(sp) == YK_OK);
         }
-        std::string v2Guarded = v2 + "\n@Native(\"zz.tick\")\nfun tick(): Int\nval neverRun = tick()\n";
+        std::string v2Guarded = v2 + "\n@Native(\"zz.tick\")\ninternal fun tick(): Int\ninternal val neverRun = tick()\n";
         std::string vmReason;
         std::string devReason;
         for (bool viaDev : {false, true}) {
@@ -1259,38 +1263,47 @@ void runSpecializedParamOriginMatrix() {
     };
 
     // 1. get<Int, Int> A -> B
-    expectRejectBoth("X03 get<Int,Int> A->B", "namespace zz\nfun <A, B> get(a: A, b: B): A = a\npublic fun probe(): Int = get<Int, Int>(1, 2)\n",
-                     "namespace zz\nfun <A, B> get(a: A, b: B): B = b\npublic fun probe(): Int = get<Int, Int>(1, 2)\n", 2, 1, "get$Int_Int");
+    expectRejectBoth("X03 get<Int,Int> A->B", "namespace zz\ninternal fun <A, B> get(a: A, b: B): A = a\npublic fun probe(): Int = get<Int, Int>(1, 2)\n",
+                     "namespace zz\ninternal fun <A, B> get(a: A, b: B): B = b\npublic fun probe(): Int = get<Int, Int>(1, 2)\n", 2, 1, "get$Int_Int");
     // 2. get<Item, Item> A -> B
-    expectRejectBoth("X03 get<Item,Item> A->B", "namespace zz\nclass Item(val id: Int)\nfun <A: AnyRef, B: AnyRef> get(a: A, b: B): A = a\npublic fun probe(): Int = get<Item, Item>(Item(1), Item(2)).id\n",
-                     "namespace zz\nclass Item(val id: Int)\nfun <A: AnyRef, B: AnyRef> get(a: A, b: B): B = b\npublic fun probe(): Int = get<Item, Item>(Item(1), Item(2)).id\n", 2, 1, "get$AnyRef_AnyRef");
+    expectRejectBoth("X03 get<Item,Item> A->B", "namespace zz\ninternal class Item(internal val id: Int)\ninternal fun <A: AnyRef, B: AnyRef> get(a: A, b: B): A = a\npublic fun probe(): Int = get<Item, Item>(Item(1), Item(2)).id\n",
+                     "namespace zz\ninternal class Item(internal val id: Int)\ninternal fun <A: AnyRef, B: AnyRef> get(a: A, b: B): B = b\npublic fun probe(): Int = get<Item, Item>(Item(1), Item(2)).id\n", 2, 1, "get$AnyRef_AnyRef");
     // 3. T<Int, Int>.x 显式 A -> B
-    expectRejectBoth("X03 T<Int,Int>.x explicit A->B", "namespace zz\nclass T<A, B>(val a: A, val b: B) { val x: A = a }\nval t = T<Int, Int>(1, 2)\npublic fun probe(): Int = t.x\n",
-                     "namespace zz\nclass T<A, B>(val a: A, val b: B) { val x: B = b }\nval t = T<Int, Int>(1, 2)\npublic fun probe(): Int = t.x\n", 2, 1, "T<Int, Int>");
+    expectRejectBoth("X03 T<Int,Int>.x explicit A->B", "namespace zz\ninternal class T<A, B>(internal val a: A, internal val b: B) { internal val x: A = a }\ninternal val t = T<Int, Int>(1, 2)\npublic fun probe(): Int = t.x\n",
+                     "namespace zz\ninternal class T<A, B>(internal val a: A, internal val b: B) { internal val x: B = b }\ninternal val t = T<Int, Int>(1, 2)\npublic fun probe(): Int = t.x\n", 2, 1, "T<Int, Int>");
     // 4. T<Int, Int>.x 推断 val x = a -> val x = b
-    expectRejectBoth("X03 T<Int,Int>.x inferred a->b", "namespace zz\nclass T<A, B>(val a: A, val b: B) { val x = a }\nval t = T<Int, Int>(1, 2)\npublic fun probe(): Int = t.x\n",
-                     "namespace zz\nclass T<A, B>(val a: A, val b: B) { val x = b }\nval t = T<Int, Int>(1, 2)\npublic fun probe(): Int = t.x\n", 2, 1, "T<Int, Int>");
+    expectRejectBoth("X03 T<Int,Int>.x inferred a->b", "namespace zz\ninternal class T<A, B>(internal val a: A, internal val b: B) { internal val x = a }\ninternal val t = T<Int, Int>(1, 2)\npublic fun probe(): Int = t.x\n",
+                     "namespace zz\ninternal class T<A, B>(internal val a: A, internal val b: B) { internal val x = b }\ninternal val t = T<Int, Int>(1, 2)\npublic fun probe(): Int = t.x\n", 2, 1, "T<Int, Int>");
     // 5. 所有者形参与方法形参同型来源变化（Outer<Int>.pick<Int> A -> B）
-    expectRejectBoth("X03 owner vs method param O0->F0", "namespace zz\nclass Outer<A>(val a: A) { fun <B> pick(b: B): A = a }\nval o = Outer<Int>(1)\npublic fun probe(): Int = o.pick<Int>(2)\n",
-                     "namespace zz\nclass Outer<A>(val a: A) { fun <B> pick(b: B): B = b }\nval o = Outer<Int>(1)\npublic fun probe(): Int = o.pick<Int>(2)\n", 2, 1, "pick$Int");
+    expectRejectBoth("X03 owner vs method param O0->F0", "namespace zz\ninternal class Outer<A>(internal val a: A) { internal fun <B> pick(b: B): A = a }\ninternal val o = Outer<Int>(1)\npublic fun probe(): Int = o.pick<Int>(2)\n",
+                     "namespace zz\ninternal class Outer<A>(internal val a: A) { internal fun <B> pick(b: B): B = b }\ninternal val o = Outer<Int>(1)\npublic fun probe(): Int = o.pick<Int>(2)\n", 2, 1, "pick$Int");
     // 6. 固定类型实参 Int 与形参来源 A 的区分
-    expectRejectBoth("X03 param A vs concrete Int", "namespace zz\nclass T<A>(val a: A) { val x: A = a }\nval t = T<Int>(1)\npublic fun probe(): Int = t.x\n",
-                     "namespace zz\nclass T<A>(val a: A) { val x: Int = 2 }\nval t = T<Int>(1)\npublic fun probe(): Int = t.x\n", 2, 1, "T<Int>");
+    expectRejectBoth("X03 param A vs concrete Int", "namespace zz\ninternal class T<A>(internal val a: A) { internal val x: A = a }\ninternal val t = T<Int>(1)\npublic fun probe(): Int = t.x\n",
+                     "namespace zz\ninternal class T<A>(internal val a: A) { internal val x: Int = 2 }\ninternal val t = T<Int>(1)\npublic fun probe(): Int = t.x\n", 2, 1, "T<Int>");
     // 7. 嵌套泛型字段 List<A> -> List<B> on T<Int, Int>
-    expectRejectBoth("X03 nested List<A>->List<B> on T<Int,Int>", "namespace zz\nclass T<A, B>(val a: List<A>, val b: List<B>) { val xs: List<A> = a }\nval t = T<Int, Int>(listOf(1), listOf(2))\npublic fun probe(): Int = t.xs[0]\n",
-                     "namespace zz\nclass T<A, B>(val a: List<A>, val b: List<B>) { val xs: List<B> = b }\nval t = T<Int, Int>(listOf(1), listOf(2))\npublic fun probe(): Int = t.xs[0]\n", 2, 1, "T<Int, Int>");
+    expectRejectBoth("X03 nested List<A>->List<B> on T<Int,Int>",
+                     "namespace zz\ninternal class T<A, B>(internal val a: List<A>, internal val b: List<B>) { internal val xs: List<A> = a }\ninternal val t = T<Int, Int>(listOf(1), listOf(2))\npublic fun probe(): Int = t.xs[0]\n",
+                     "namespace zz\ninternal class T<A, B>(internal val a: List<A>, internal val b: List<B>) { internal val xs: List<B> = b }\ninternal val t = T<Int, Int>(listOf(1), listOf(2))\npublic fun probe(): Int = t.xs[0]\n", 2, 1,
+                     "T<Int, Int>");
     // 8. 闭包签名参数来源变化（(A) -> Int vs (B) -> Int on T<Int, Int>）
-    expectRejectBoth("X03 closure param A->B on T<Int,Int>", "namespace zz\nclass T<A, B>(val a: A, val b: B) { fun mk(): (A) -> Int = { x: A -> 1 } }\nval t = T<Int, Int>(1, 2)\npublic fun probe(): Int = t.mk()(9)\n",
-                     "namespace zz\nclass T<A, B>(val a: A, val b: B) { fun mk(): (B) -> Int = { x: B -> 2 } }\nval t = T<Int, Int>(1, 2)\npublic fun probe(): Int = t.mk()(9)\n", 2, 1, "mk");
+    expectRejectBoth("X03 closure param A->B on T<Int,Int>",
+                     "namespace zz\ninternal class T<A, B>(internal val a: A, internal val b: B) { internal fun mk(): (A) -> Int = { x: A -> 1 } }\ninternal val t = T<Int, Int>(1, 2)\npublic fun probe(): Int = t.mk()(9)\n",
+                     "namespace zz\ninternal class T<A, B>(internal val a: A, internal val b: B) { internal fun mk(): (B) -> Int = { x: B -> 2 } }\ninternal val t = T<Int, Int>(1, 2)\npublic fun probe(): Int = t.mk()(9)\n", 2, 1, "mk");
     // 9. 正例：保持形参位置仅改函数体（get<Int, Int> 与 T<Int, Int>）
     expectAllow("X03 compat body edit",
-                "namespace zz\nfun <A, B> get(a: A, b: B): A = a\nclass T<A, B>(val a: A, val b: B) { val x: A = a\n fun tag(): Int = 1 }\nval t = T<Int, Int>(10, 20)\npublic fun probe(): Int = get<Int, Int>(1, 2) + t.tag()\n",
-                "namespace zz\nfun <A, B> get(a: A, b: B): A { val tmp = a; return tmp }\nclass T<A, B>(val a: A, val b: B) { val x: A = a\n fun tag(): Int = 5 }\nval t = T<Int, Int>(10, 20)\npublic fun probe(): Int = get<Int, Int>(1, 2) "
+                "namespace zz\ninternal fun <A, B> get(a: A, b: B): A = a\ninternal class T<A, B>(internal val a: A, internal val b: B) { internal val x: A = a\n internal fun tag(): Int = 1 }\ninternal val t = T<Int, Int>(10, 20)\npublic "
+                "fun probe(): Int = get<Int, Int>(1, 2) + t.tag()\n",
+                "namespace zz\ninternal fun <A, B> get(a: A, b: B): A { val tmp = a; return tmp }\ninternal class T<A, B>(internal val a: A, internal val b: B) { internal val x: A = a\n internal fun tag(): Int = 5 }\ninternal val t = "
+                "T<Int, Int>(10, 20)\npublic fun probe(): Int = get<Int, Int>(1, 2) "
                 "+ t.tag() + 10\n",
                 2, 16);
     // 10. 正例：等价类型别名 Id<A> 与推断/显式等价
-    expectAllow("X03 equivalent typealias & inferred==explicit", "namespace zz\ntypealias Id<X> = X\nclass T<A, B>(val a: A, val b: B) { val x = a\n fun read(): A = x }\nval t = T<Int, Int>(1, 2)\npublic fun probe(): Int = t.read()\n",
-                "namespace zz\ntypealias Id<X> = X\nclass T<A, B>(val a: A, val b: B) { val x: Id<A> = a\n fun read(): Id<A> = x }\nval t = T<Int, Int>(1, 2)\npublic fun probe(): Int = t.read() + 10\n", 1, 11);
+    expectAllow("X03 equivalent typealias & inferred==explicit",
+                "namespace zz\ninternal typealias Id<X> = X\ninternal class T<A, B>(internal val a: A, internal val b: B) { internal val x = a\n internal fun read(): A = x }\ninternal val t = T<Int, Int>(1, 2)\npublic fun probe(): Int = "
+                "t.read()\n",
+                "namespace zz\ninternal typealias Id<X> = X\ninternal class T<A, B>(internal val a: A, internal val b: B) { internal val x: Id<A> = a\n internal fun read(): Id<A> = x }\ninternal val t = T<Int, Int>(1, 2)\npublic fun "
+                "probe(): Int = t.read() + 10\n",
+                1, 11);
 }
 
 /* Y02：推断字段保留声明形参位置（ident、when、Boxed(a).value、嵌套复合类型、引用实参失败重装与等价改体正例） */
@@ -1308,7 +1321,7 @@ void runInferredFieldOriginMatrix() {
             HOST_EXPECT(hosttest::callInt(sp, "zz", "probe") == freshExpected, label + " fresh v2 value");
             HOST_REQUIRE(yk_space_destroy(sp) == YK_OK);
         }
-        std::string v2Guarded = v2 + "\n@Native(\"zz.tick\")\nfun tick(): Int\nval neverRun = tick()\n";
+        std::string v2Guarded = v2 + "\n@Native(\"zz.tick\")\ninternal fun tick(): Int\ninternal val neverRun = tick()\n";
         std::string vmReason;
         std::string devReason;
         for (bool viaDev : {false, true}) {
@@ -1363,49 +1376,67 @@ void runInferredFieldOriginMatrix() {
         HOST_REQUIRE(yk_space_destroy(sp) == YK_OK);
     };
 
-    const std::string identDecl = "fun <Z> ident(z: Z): Z = z\n";
+    const std::string identDecl = "internal fun <Z> ident(z: Z): Z = z\n";
     // 1. T<Int, Int> 推断泛型调用 ident(a) -> ident(b)
-    expectRejectHot("Y02 T<Int,Int> ident(a)->ident(b)", "namespace zz\n" + identDecl + "class T<A, B>(val a: A, val b: B) { val x = ident(a) }\nval t = T<Int, Int>(1, 2)\npublic fun probe(): Int = t.x\n",
-                    "namespace zz\n" + identDecl + "class T<A, B>(val a: A, val b: B) { val x = ident(b) }\nval t = T<Int, Int>(1, 2)\npublic fun probe(): Int = t.x\n", 2, 1, "T<Int, Int>");
+    expectRejectHot("Y02 T<Int,Int> ident(a)->ident(b)",
+                    "namespace zz\n" + identDecl + "internal class T<A, B>(internal val a: A, internal val b: B) { internal val x = ident(a) }\ninternal val t = T<Int, Int>(1, 2)\npublic fun probe(): Int = t.x\n",
+                    "namespace zz\n" + identDecl + "internal class T<A, B>(internal val a: A, internal val b: B) { internal val x = ident(b) }\ninternal val t = T<Int, Int>(1, 2)\npublic fun probe(): Int = t.x\n", 2, 1, "T<Int, Int>");
     // 2. T<Int, Int> 显式泛型调用 ident<A>(a) -> ident<B>(b)
-    expectRejectHot("Y02 T<Int,Int> ident<A>(a)->ident<B>(b)", "namespace zz\n" + identDecl + "class T<A, B>(val a: A, val b: B) { val x = ident<A>(a) }\nval t = T<Int, Int>(1, 2)\npublic fun probe(): Int = t.x\n",
-                    "namespace zz\n" + identDecl + "class T<A, B>(val a: A, val b: B) { val x = ident<B>(b) }\nval t = T<Int, Int>(1, 2)\npublic fun probe(): Int = t.x\n", 2, 1, "T<Int, Int>");
+    expectRejectHot("Y02 T<Int,Int> ident<A>(a)->ident<B>(b)",
+                    "namespace zz\n" + identDecl + "internal class T<A, B>(internal val a: A, internal val b: B) { internal val x = ident<A>(a) }\ninternal val t = T<Int, Int>(1, 2)\npublic fun probe(): Int = t.x\n",
+                    "namespace zz\n" + identDecl + "internal class T<A, B>(internal val a: A, internal val b: B) { internal val x = ident<B>(b) }\ninternal val t = T<Int, Int>(1, 2)\npublic fun probe(): Int = t.x\n", 2, 1, "T<Int, Int>");
     // 3. T<Int, Int> when 共同来源 a -> b
-    expectRejectHot("Y02 T<Int,Int> when a->b", "namespace zz\nclass T<A, B>(val a: A, val b: B, val flag: Boolean) { val x = when (flag) { true -> a; else -> a } }\nval t = T<Int, Int>(1, 2, true)\npublic fun probe(): Int = t.x\n",
-                    "namespace zz\nclass T<A, B>(val a: A, val b: B, val flag: Boolean) { val x = when (flag) { true -> b; else -> b } }\nval t = T<Int, Int>(1, 2, true)\npublic fun probe(): Int = t.x\n", 2, 1, "T<Int, Int>");
+    expectRejectHot("Y02 T<Int,Int> when a->b",
+                    "namespace zz\ninternal class T<A, B>(internal val a: A, internal val b: B, internal val flag: Boolean) { internal val x = when (flag) { true -> a; else -> a } }\ninternal val t = T<Int, Int>(1, 2, true)\npublic fun "
+                    "probe(): Int = t.x\n",
+                    "namespace zz\ninternal class T<A, B>(internal val a: A, internal val b: B, internal val flag: Boolean) { internal val x = when (flag) { true -> b; else -> b } }\ninternal val t = T<Int, Int>(1, 2, true)\npublic fun "
+                    "probe(): Int = t.x\n",
+                    2, 1, "T<Int, Int>");
     // 4. T<Int, Int> Boxed(a).value -> Boxed(b).value（泛型构造 + 接收者 O0 替换）
-    expectRejectHot("Y02 T<Int,Int> Boxed(a).value->Boxed(b).value", "namespace zz\nclass T<A, B>(val a: A, val b: B) { val x = Boxed(a).value }\nval t = T<Int, Int>(1, 2)\npublic fun probe(): Int = t.x\n",
-                    "namespace zz\nclass T<A, B>(val a: A, val b: B) { val x = Boxed(b).value }\nval t = T<Int, Int>(1, 2)\npublic fun probe(): Int = t.x\n", 2, 1, "T<Int, Int>");
+    expectRejectHot("Y02 T<Int,Int> Boxed(a).value->Boxed(b).value",
+                    "namespace zz\ninternal class T<A, B>(internal val a: A, internal val b: B) { internal val x = Boxed(a).value }\ninternal val t = T<Int, Int>(1, 2)\npublic fun probe(): Int = t.x\n",
+                    "namespace zz\ninternal class T<A, B>(internal val a: A, internal val b: B) { internal val x = Boxed(b).value }\ninternal val t = T<Int, Int>(1, 2)\npublic fun probe(): Int = t.x\n", 2, 1, "T<Int, Int>");
     // 5. 同型引用实参 T<Item, Item> 形参位置变化
     expectRejectHot("Y02 T<Item,Item> ident(a)->ident(b)",
-                    "namespace zz\nclass Item(val id: Int)\n" + identDecl + "class T<A: AnyRef, B: AnyRef>(val a: A, val b: B) { val x = ident(a) }\nval t = T<Item, Item>(Item(1), Item(2))\npublic fun probe(): Int = t.x.id\n",
-                    "namespace zz\nclass Item(val id: Int)\n" + identDecl + "class T<A: AnyRef, B: AnyRef>(val a: A, val b: B) { val x = ident(b) }\nval t = T<Item, Item>(Item(1), Item(2))\npublic fun probe(): Int = t.x.id\n", 2, 1,
-                    "T<*, *>");
+                    "namespace zz\ninternal class Item(internal val id: Int)\n" + identDecl +
+                        "internal class T<A: AnyRef, B: AnyRef>(internal val a: A, internal val b: B) { internal val x = ident(a) }\ninternal val t = T<Item, Item>(Item(1), Item(2))\npublic fun probe(): Int = t.x.id\n",
+                    "namespace zz\ninternal class Item(internal val id: Int)\n" + identDecl +
+                        "internal class T<A: AnyRef, B: AnyRef>(internal val a: A, internal val b: B) { internal val x = ident(b) }\ninternal val t = T<Item, Item>(Item(1), Item(2))\npublic fun probe(): Int = t.x.id\n",
+                    2, 1, "T<*, *>");
     // 6. 嵌套复合类型（List<A> -> List<B>、A? -> B?、函数 (A) -> A -> (B) -> B）
-    expectRejectHot("Y02 nested List<A>->List<B> via wrap", "namespace zz\nfun <Z> wrap(z: Z): List<Z> = listOf(z)\nclass T<A, B>(val a: A, val b: B) { val xs = wrap(a) }\nval t = T<Int, Int>(1, 2)\npublic fun probe(): Int = t.xs[0]\n",
-                    "namespace zz\nfun <Z> wrap(z: Z): List<Z> = listOf(z)\nclass T<A, B>(val a: A, val b: B) { val xs = wrap(b) }\nval t = T<Int, Int>(1, 2)\npublic fun probe(): Int = t.xs[0]\n", 2, 1, "T<Int, Int>");
+    expectRejectHot(
+        "Y02 nested List<A>->List<B> via wrap",
+        "namespace zz\ninternal fun <Z> wrap(z: Z): List<Z> = listOf(z)\ninternal class T<A, B>(internal val a: A, internal val b: B) { internal val xs = wrap(a) }\ninternal val t = T<Int, Int>(1, 2)\npublic fun probe(): Int = t.xs[0]\n",
+        "namespace zz\ninternal fun <Z> wrap(z: Z): List<Z> = listOf(z)\ninternal class T<A, B>(internal val a: A, internal val b: B) { internal val xs = wrap(b) }\ninternal val t = T<Int, Int>(1, 2)\npublic fun probe(): Int = t.xs[0]\n",
+        2, 1, "T<Int, Int>");
     expectRejectHot("Y02 nullable A?->B? via when",
-                    "namespace zz\nclass T<A, B>(val a: A, val b: B, val flag: Boolean) { val x = when (flag) { true -> a; else -> null } }\nval t = T<Int, Int>(1, 2, true)\npublic fun probe(): Int = t.x ?: 0\n",
-                    "namespace zz\nclass T<A, B>(val a: A, val b: B, val flag: Boolean) { val x = when (flag) { true -> b; else -> null } }\nval t = T<Int, Int>(1, 2, true)\npublic fun probe(): Int = t.x ?: 0\n", 2, 1, "T<Int, Int>");
-    expectRejectHot("Y02 func (A)->A -> (B)->B via mkFn", "namespace zz\nfun <Z> mkFn(z: Z): (Z) -> Z = { it }\nclass T<A, B>(val a: A, val b: B) { val f = mkFn(a) }\nval t = T<Int, Int>(1, 2)\npublic fun probe(): Int = t.f(9)\n",
-                    "namespace zz\nfun <Z> mkFn(z: Z): (Z) -> Z = { it }\nclass T<A, B>(val a: A, val b: B) { val f = mkFn(b) }\nval t = T<Int, Int>(1, 2)\npublic fun probe(): Int = t.f(9)\n", 9, 9, "T<Int, Int>");
+                    "namespace zz\ninternal class T<A, B>(internal val a: A, internal val b: B, internal val flag: Boolean) { internal val x = when (flag) { true -> a; else -> null } }\ninternal val t = T<Int, Int>(1, 2, true)\npublic fun "
+                    "probe(): Int = t.x ?: 0\n",
+                    "namespace zz\ninternal class T<A, B>(internal val a: A, internal val b: B, internal val flag: Boolean) { internal val x = when (flag) { true -> b; else -> null } }\ninternal val t = T<Int, Int>(1, 2, true)\npublic fun "
+                    "probe(): Int = t.x ?: 0\n",
+                    2, 1, "T<Int, Int>");
+    expectRejectHot(
+        "Y02 func (A)->A -> (B)->B via mkFn",
+        "namespace zz\ninternal fun <Z> mkFn(z: Z): (Z) -> Z = { it }\ninternal class T<A, B>(internal val a: A, internal val b: B) { internal val f = mkFn(a) }\ninternal val t = T<Int, Int>(1, 2)\npublic fun probe(): Int = t.f(9)\n",
+        "namespace zz\ninternal fun <Z> mkFn(z: Z): (Z) -> Z = { it }\ninternal class T<A, B>(internal val a: A, internal val b: B) { internal val f = mkFn(b) }\ninternal val t = T<Int, Int>(1, 2)\npublic fun probe(): Int = t.f(9)\n", 9, 9,
+        "T<Int, Int>");
     // 7. 实际引用实参不同 T<String, Item> 在 VM / AOT 文件与字节上的同空间失败重装（须拒于 T<*, *> 而非仅靠 rep-inst:）
     {
-        const std::string reloadV1 = "namespace zz\nclass Item(val id: Int)\n" + identDecl +
-                                     "class T<A: AnyRef, B: AnyRef>(val a: A, val b: B) { val x = ident(a) }\n"
-                                     "class Carrier(val t: T<String, Item>)\n"
-                                     "@Native(\"zz.save\")\nfun save(o: AnyRef)\n"
-                                     "@Native(\"zz.tick\")\nfun tick(): Int\n"
-                                     "val saved = save(Carrier(T<String, Item>(\"abc\", Item(1))))\n"
-                                     "val failInit: Unit = panic(\"boom\")\n"
+        const std::string reloadV1 = "namespace zz\ninternal class Item(internal val id: Int)\n" + identDecl +
+                                     "internal class T<A: AnyRef, B: AnyRef>(internal val a: A, internal val b: B) { internal val x = ident(a) }\n"
+                                     "internal class Carrier(internal val t: T<String, Item>)\n"
+                                     "@Native(\"zz.save\")\ninternal fun save(o: AnyRef)\n"
+                                     "@Native(\"zz.tick\")\ninternal fun tick(): Int\n"
+                                     "internal val saved = save(Carrier(T<String, Item>(\"abc\", Item(1))))\n"
+                                     "internal val failInit: Unit = panic(\"boom\")\n"
                                      "public fun readItem(o: AnyRef): AnyRef = (o as Carrier).t.x\n"
                                      "public fun isItemVal(o: AnyRef): Boolean = o is Item\n";
-        const std::string reloadV2 = "namespace zz\nclass Item(val id: Int)\n" + identDecl +
-                                     "class T<A: AnyRef, B: AnyRef>(val a: A, val b: B) { val x = ident(b) }\n"
-                                     "class Carrier(val t: T<String, Item>)\n"
-                                     "@Native(\"zz.save\")\nfun save(o: AnyRef)\n"
-                                     "@Native(\"zz.tick\")\nfun tick(): Int\n"
-                                     "val started = tick()\n"
+        const std::string reloadV2 = "namespace zz\ninternal class Item(internal val id: Int)\n" + identDecl +
+                                     "internal class T<A: AnyRef, B: AnyRef>(internal val a: A, internal val b: B) { internal val x = ident(b) }\n"
+                                     "internal class Carrier(internal val t: T<String, Item>)\n"
+                                     "@Native(\"zz.save\")\ninternal fun save(o: AnyRef)\n"
+                                     "@Native(\"zz.tick\")\ninternal fun tick(): Int\n"
+                                     "internal val started = tick()\n"
                                      "public fun readItem(o: AnyRef): AnyRef = (o as Carrier).t.x\n"
                                      "public fun isItemVal(o: AnyRef): Boolean = o is Item\n";
         hosttest::BuiltModule b1 = hosttest::buildModuleFiles("fixture_y02_v1", "zz", reloadV1);
@@ -1440,16 +1471,16 @@ void runInferredFieldOriginMatrix() {
         }
         // 同时验证 T<Int, Int> 失败重装（全特化同样按 #param:0 vs #param:1 拒绝）
         const std::string intReloadV1 = "namespace zz\n" + identDecl +
-                                        "class T<A, B>(val a: A, val b: B) { val x = ident(a) }\n"
-                                        "@Native(\"zz.tick\")\nfun tick(): Int\n"
-                                        "val t = T<Int, Int>(1, 2)\n"
-                                        "val boom: Unit = panic(\"boom\")\n"
+                                        "internal class T<A, B>(internal val a: A, internal val b: B) { internal val x = ident(a) }\n"
+                                        "@Native(\"zz.tick\")\ninternal fun tick(): Int\n"
+                                        "internal val t = T<Int, Int>(1, 2)\n"
+                                        "internal val boom: Unit = panic(\"boom\")\n"
                                         "public fun probe(): Int = t.x\n";
         const std::string intReloadV2 = "namespace zz\n" + identDecl +
-                                        "class T<A, B>(val a: A, val b: B) { val x = ident(b) }\n"
-                                        "@Native(\"zz.tick\")\nfun tick(): Int\n"
-                                        "val t2 = T<Int, Int>(1, 2)\n"
-                                        "val started = tick()\n"
+                                        "internal class T<A, B>(internal val a: A, internal val b: B) { internal val x = ident(b) }\n"
+                                        "@Native(\"zz.tick\")\ninternal fun tick(): Int\n"
+                                        "internal val t2 = T<Int, Int>(1, 2)\n"
+                                        "internal val started = tick()\n"
                                         "public fun probe(): Int = t2.x\n";
         hosttest::BuiltModule ib1 = hosttest::buildModuleFiles("fixture_y02_iv1", "zz", intReloadV1);
         hosttest::BuiltModule ib2 = hosttest::buildModuleFiles("fixture_y02_iv2", "zz", intReloadV2);
@@ -1468,33 +1499,35 @@ void runInferredFieldOriginMatrix() {
         }
     }
     // 8. 正例：显式与推断等价、when 与 if 等价及保持来源改体
-    expectAllowHot(
-        "Y02 inferred==explicit & body edit",
-        "namespace zz\n" + identDecl +
-            "class T<A, B>(val a: A, val b: B, val flag: Boolean) { val x = ident(a)\n val y = when (flag) { true -> b; else -> b }\n fun tag(): Int = 1 }\nval t = T<Int, Int>(10, 20, true)\npublic fun probe(): Int = t.x + t.y + t.tag()\n",
-        "namespace zz\n" + identDecl +
-            "class T<A, B>(val a: A, val b: B, val flag: Boolean) { val x: A = ident<A>(a)\n val y: B = if (flag) b else b\n fun tag(): Int = 5 }\nval t = T<Int, Int>(10, 20, true)\npublic fun probe(): Int = t.x + t.y + t.tag()\n",
-        31, 35);
+    expectAllowHot("Y02 inferred==explicit & body edit",
+                   "namespace zz\n" + identDecl +
+                       "internal class T<A, B>(internal val a: A, internal val b: B, internal val flag: Boolean) { internal val x = ident(a)\n internal val y = when (flag) { true -> b; else -> b }\n internal fun tag(): Int = 1 }\ninternal "
+                       "val t = T<Int, Int>(10, 20, true)\npublic fun probe(): Int = t.x + t.y + t.tag()\n",
+                   "namespace zz\n" + identDecl +
+                       "internal class T<A, B>(internal val a: A, internal val b: B, internal val flag: Boolean) { internal val x: A = ident<A>(a)\n internal val y: B = if (flag) b else b\n internal fun tag(): Int = 5 }\ninternal val t = "
+                       "T<Int, Int>(10, 20, true)\npublic fun probe(): Int = t.x + t.y + t.tag()\n",
+                   31, 35);
     // 9. Z01：字段来源须穿过 when 主体接收者的泛型方法、属性委托与继承的接口属性，且不受被调声明同编号形参影响
     const std::string z01Decls = "namespace zz\n"
-                                 "class Hold<V>(val value: V) { fun <Z> get(z: Z): V = value }\n"
-                                 "class Ref<R>(val r: R) { operator fun getValue(): R = r }\n"
-                                 "interface Src<E> { fun one(): E\n val own: E }\n"
-                                 "class Sub<J, K>(val j: J, val k: K) : Src<K> { override fun one(): K = k\n override val own: K get() = k }\n";
+                                 "internal class Hold<V>(internal val value: V) { internal fun <Z> get(z: Z): V = value }\n"
+                                 "internal class Ref<R>(internal val r: R) { internal operator fun getValue(): R = r }\n"
+                                 "internal interface Src<E> { internal fun one(): E\n internal val own: E }\n"
+                                 "internal class Sub<J, K>(internal val j: J, internal val k: K) : Src<K> { internal override fun one(): K = k\n internal override val own: K get() = k }\n";
     auto z01Field = [&](const std::string& field, int tag) {
-        return z01Decls + "class T<A, B>(val a: A, val b: B) { " + field + "\n fun tag(): Int = " + std::to_string(tag) + " }\nval t = T<Int, Int>(1, 2)\npublic fun probe(): Int = t.x + t.tag()\n";
+        return z01Decls + "internal class T<A, B>(internal val a: A, internal val b: B) { " + field + "\n internal fun tag(): Int = " + std::to_string(tag) +
+               " }\ninternal val t = T<Int, Int>(1, 2)\npublic fun probe(): Int = t.x + t.tag()\n";
     };
     const std::vector<std::pair<std::string, std::string>> z01Fields = {
-        {"val x = when (val h = Hold(a)) { else -> h.get(1) }", "val x = when (val h = Hold(b)) { else -> h.get(1) }"},
-        {"val x by Ref(a)", "val x by Ref(b)"},
-        {"val x = Sub(b, a).own", "val x = Sub(a, b).own"},
-        {"val x = Sub(b, a).one()", "val x = Sub(a, b).one()"},
+        {"internal val x = when (val h = Hold(a)) { else -> h.get(1) }", "internal val x = when (val h = Hold(b)) { else -> h.get(1) }"},
+        {"internal val x by Ref(a)", "internal val x by Ref(b)"},
+        {"internal val x = Sub(b, a).own", "internal val x = Sub(a, b).own"},
+        {"internal val x = Sub(b, a).one()", "internal val x = Sub(a, b).one()"},
     };
     for (const auto& [fromA, fromB] : z01Fields) {
         expectRejectHot("Z01 field " + fromA, z01Field(fromA, 10), z01Field(fromB, 10), 12, 11, "T<Int, Int>");
         expectAllowHot("Z01 field body edit " + fromA, z01Field(fromA, 10), z01Field(fromA, 20), 11, 21);
     }
-    expectAllowHot("Z01 delegated field inferred==explicit", z01Field("val x by Ref(a)", 10), z01Field("val x: A by Ref<A>(a)", 20), 11, 21);
+    expectAllowHot("Z01 delegated field inferred==explicit", z01Field("internal val x by Ref(a)", 10), z01Field("internal val x: A by Ref<A>(a)", 20), 11, 21);
 }
 
 } // namespace

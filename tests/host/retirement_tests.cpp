@@ -11,13 +11,13 @@ namespace {
 const char* const kRetrySrc = R"(namespace host_i
 
 @Native("host_i.fail")
-val FAIL: Boolean
+internal val FAIL: Boolean
 
 @Native("host_i.save")
-fun save(o: AnyRef)
+internal fun save(o: AnyRef)
 
 public interface Reader {
-    fun read(): Int
+    internal fun read(): Int
 }
 
 public class Probe(public var field: Int) : Reader {
@@ -33,10 +33,10 @@ public class Probe(public var field: Int) : Reader {
         }
 }
 
-var code: Int = 42
-val ready = setup()
+internal var code: Int = 42
+internal val ready = setup()
 
-fun setup(): Int {
+internal fun setup(): Int {
     if (FAIL) {
         save(Probe(5))
         panic("first load")
@@ -181,12 +181,14 @@ void runFailedCandidateObjects() {
     const char* anyT = "AnyRef";
     const YkHostFuncSig saveSig{0u, 1u, &anyT, "Unit"};
     HOST_REQUIRE(yk_space_bind_native(sp, "host_c1.save", nativeSave, &saveSig) == YK_OK);
-    std::string v1 = "namespace host_c1\n\n@Native(\"host_c1.save\")\nfun save(o: AnyRef)\n\npublic class Cell(public var v: Int) {\n    public fun get(): Int = code + v\n    public fun twice(): Int = v * 2\n}\nvar code: Int = 100\n"
-                     "public fun viaGet(o: AnyRef): Int = (o as Cell).get()\npublic fun viaTwice(o: AnyRef): Int = (o as Cell).twice()\n";
+    std::string v1 =
+        "namespace host_c1\n\n@Native(\"host_c1.save\")\ninternal fun save(o: AnyRef)\n\npublic class Cell(public var v: Int) {\n    public fun get(): Int = code + v\n    public fun twice(): Int = v * 2\n}\ninternal var code: Int = 100\n"
+        "public fun viaGet(o: AnyRef): Int = (o as Cell).get()\npublic fun viaTwice(o: AnyRef): Int = (o as Cell).twice()\n";
     HOST_REQUIRE(hosttest::loadVm(sp, "host_c1", v1) == YK_OK);
     g_saved = nullptr;
-    std::string v2 = "namespace host_c1\n\n@Native(\"host_c1.save\")\nfun save(o: AnyRef)\n\npublic class Cell(public var v: Int) {\n    public fun get(): Int = code + v + 1000\n    public fun twice(): Int = v * 3\n}\nvar code: Int = 100\n"
-                     "public fun viaGet(o: AnyRef): Int = (o as Cell).get()\npublic fun viaTwice(o: AnyRef): Int = (o as Cell).twice()\nval escaped = save(Cell(4))\nval bad: Int = panic(\"rollback\")\n";
+    std::string v2 = "namespace host_c1\n\n@Native(\"host_c1.save\")\ninternal fun save(o: AnyRef)\n\npublic class Cell(public var v: Int) {\n    public fun get(): Int = code + v + 1000\n    public fun twice(): Int = v * 3\n}\ninternal "
+                     "var code: Int = 100\n"
+                     "public fun viaGet(o: AnyRef): Int = (o as Cell).get()\npublic fun viaTwice(o: AnyRef): Int = (o as Cell).twice()\ninternal val escaped = save(Cell(4))\ninternal val bad: Int = panic(\"rollback\")\n";
     HOST_EXPECT(hosttest::hotReplace(sp, "host_c1", v2) == YK_ERR_PANIC && g_saved != nullptr, label + " candidate object escaped");
     YkStatus st = YK_OK;
     if (g_saved != nullptr) {

@@ -995,6 +995,53 @@ static YkVmCompatStatus judge_singletons(const YkVmModule* old_mod, const YkVmMo
     return st;
 }
 
+/* 即使当前没有调用者或活跃实例，已有公开契约也不能消失 */
+static YkVmCompatStatus judge_exports(const YkVmModule* old_mod, const YkVmModule* new_mod, char* reason, size_t reason_cap) {
+    for (uint32_t i = 0; i < old_mod->export_type_contract_count; ++i) {
+        const YkVmContractEntry* old = &old_mod->export_type_contracts[i];
+        uint32_t j = 0;
+        for (; j < new_mod->export_type_contract_count; ++j) {
+            const YkVmContractEntry* next = &new_mod->export_type_contracts[j];
+            if (strcmp(old->key, next->key) == 0 && old->hash == next->hash)
+                break;
+        }
+        if (j == new_mod->export_type_contract_count) {
+            set_reason(reason, reason_cap, "incompatible exported type layout or visibility change on", old->key, new_mod->name);
+            return YK_VM_COMPAT_INCOMPATIBLE;
+        }
+    }
+    for (uint32_t i = 0; i < old_mod->export_func_count; ++i) {
+        const YkVmExportFunc* old = &old_mod->export_funcs[i];
+        uint32_t j = 0;
+        for (; j < new_mod->export_func_count; ++j) {
+            const YkVmExportFunc* next = &new_mod->export_funcs[j];
+            if (strcmp(old->symbol_key, next->symbol_key) == 0 && old->sig_hash == next->sig_hash)
+                break;
+        }
+        if (j == new_mod->export_func_count) {
+            set_reason(reason, reason_cap, "incompatible exported function signature or visibility change on", old->symbol_key, new_mod->name);
+            return YK_VM_COMPAT_INCOMPATIBLE;
+        }
+    }
+    /* @PublishedApi 可能保留链接符号，不能据此推断仍可由宿主调用 */
+    for (uint32_t i = 0; i < old_mod->host_func_count; ++i) {
+        const char* key = old_mod->host_funcs[i].export_symbol_key;
+        if (!key)
+            continue;
+        uint32_t j = 0;
+        for (; j < new_mod->host_func_count; ++j) {
+            const char* next = new_mod->host_funcs[j].export_symbol_key;
+            if (next && strcmp(key, next) == 0)
+                break;
+        }
+        if (j == new_mod->host_func_count) {
+            set_reason(reason, reason_cap, "incompatible host function visibility change on", key, new_mod->name);
+            return YK_VM_COMPAT_INCOMPATIBLE;
+        }
+    }
+    return YK_VM_COMPAT_OK;
+}
+
 YkVmCompatStatus ykvm_compat_build_plan(const YkVmModule* old_mod, const YkVmModule* new_mod, YkVmCompatScopeFn in_scope, void* scope_ctx, YkVmCompatPlan* out_plan, char* reason, size_t reason_cap) {
     memset(out_plan, 0, sizeof(*out_plan));
     if (reason != NULL && reason_cap > 0u) {
@@ -1020,6 +1067,8 @@ YkVmCompatStatus ykvm_compat_build_plan(const YkVmModule* old_mod, const YkVmMod
     if (st == YK_VM_COMPAT_OK) {
         st = judge_singletons(old_mod, new_mod, old_type_to_new, out_plan, reason, reason_cap);
     }
+    if (st == YK_VM_COMPAT_OK)
+        st = judge_exports(old_mod, new_mod, reason, reason_cap);
     free(old_type_to_new);
     if (st == YK_VM_COMPAT_OOM && reason != NULL && reason_cap > 0u) {
         snprintf(reason, reason_cap, "out of memory checking hot-replace compatibility of module '%s'", new_mod->name != NULL ? new_mod->name : "<module>");

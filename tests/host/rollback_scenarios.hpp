@@ -64,7 +64,7 @@ inline void nativeUnrootAndCollect(YkSpace* sp, void*, void* ret) {
 inline const char* kRootModV1 = R"(namespace host_s
 
 @Native("host_s.drop")
-fun drop(): Int
+internal fun drop(): Int
 
 public class Box(public var n: Int)
 public struct Couple(public val b: Box, public val k: Int)
@@ -74,7 +74,7 @@ public fun sum(p: Couple): Int = p.b.n + p.k
 )";
 
 inline std::string rootModFailing() {
-    return std::string(kRootModV1) + "val staged = drop()\nval bad: Int = panic(\"rollback\")\n";
+    return std::string(kRootModV1) + "internal val staged = drop()\ninternal val bad: Int = panic(\"rollback\")\n";
 }
 
 /* S06(a)：已迁移的复合值根（自身描述符与自有包装描述符）在候选初始化中被销毁后回滚 */
@@ -119,7 +119,7 @@ inline void runDestroyedValueRootRollback() {
 inline const char* kProviderV1 = "namespace host_sa\n\npublic fun ver(): Int = 1\n";
 
 inline std::string providerFailing() {
-    return "namespace host_sa\n\n@Native(\"host_s.unroot\")\nfun unroot(): Int\n\npublic fun ver(): Int = 2\nval staged = unroot()\nval bad: Int = panic(\"rollback\")\n";
+    return "namespace host_sa\n\n@Native(\"host_s.unroot\")\ninternal fun unroot(): Int\n\npublic fun ver(): Int = 2\ninternal val staged = unroot()\ninternal val bad: Int = panic(\"rollback\")\n";
 }
 
 inline const char* kImporterV1 = R"(namespace host_sb
@@ -202,9 +202,9 @@ inline const char* kRouteB1 = R"(namespace host_rb
 
 import host_ra.*
 
-var counter: Int = 100
-val legacy: Int = 9
-fun helper(): Int = 1
+internal var counter: Int = 100
+internal val legacy: Int = 9
+internal fun helper(): Int = 1
 
 public fun make(): () -> Int {
     val n = 10
@@ -230,16 +230,17 @@ public fun viaLegacy(): () -> Int {
     val n = 10
     return { n + legacy }
 }
-val held = make()
+internal val held = make()
 public fun read(): Int = held()
 )";
 
 inline std::string routeB2(bool incompatible) {
-    std::string extra = incompatible ? "    val m = 0\n" : "";
+    std::string extra = incompatible ? "    internal val m = 0\n" : "";
     std::string use = incompatible ? " + m" : "";
-    return std::string("namespace host_rb\n\nimport host_ra.*\n\nvar counter: Int = 100\nfun helper(): Int = 2\n\n") + "public fun make(): () -> Int {\n    val n = 10\n" + extra + "    return { n" + use + " + ver() }\n}\n" +
-           "public fun viaHelper(): () -> Int {\n    val n = 10\n" + extra + "    return { n" + use + " + helper() }\n}\n" + "public fun viaCounter(): () -> Int {\n    val n = 10\n" + extra + "    return { n" + use + " + counter }\n}\n" +
-           "public fun bump(): Int {\n    counter = counter + 1\n    return counter\n}\n" + "val held = make()\npublic fun read(): Int = held()\nval seen = held()\npublic fun observed(): Int = seen\n";
+    return std::string("namespace host_rb\n\nimport host_ra.*\n\ninternal var counter: Int = 100\ninternal fun helper(): Int = 2\n\n") + "public fun make(): () -> Int {\n    val n = 10\n" + extra + "    return { n" + use +
+           " + ver() }\n}\n" + "public fun viaHelper(): () -> Int {\n    val n = 10\n" + extra + "    return { n" + use + " + helper() }\n}\n" + "public fun viaCounter(): () -> Int {\n    val n = 10\n" + extra + "    return { n" + use +
+           " + counter }\n}\n" + "public fun bump(): Int {\n    counter = counter + 1\n    return counter\n}\n" +
+           "internal val held = make()\npublic fun read(): Int = held()\ninternal val seen = held()\npublic fun observed(): Int = seen\n";
 }
 
 inline YkClosure* hostClosure(YkSpace* sp, const char* fn) {
@@ -293,14 +294,15 @@ inline void runRetiredRoutingRollback() {
     const char* a1 = "namespace host_ra\n\npublic fun ver(): Int = 1\n";
     const char* a2 = "namespace host_ra\n\npublic fun ver(): Int = 2\n";
     const char* a3 = "namespace host_ra\n\npublic fun ver(): Int = 3\n";
-    const char* b1 =
-        "namespace host_rb\nimport host_ra.*\nvar counter: Int = 100\nfun helper(): Int = 1\npublic fun make(): () -> Int { val n = 10; return { n + ver() } }\npublic fun viaCounter(): () -> Int { val n = 10; return { n + counter } "
-        "}\npublic fun bump(): Int { counter = counter + 1; return counter }\nval held = make()\npublic fun read(): Int = held()\n";
-    const char* b2 = "namespace host_rb\nimport host_ra.*\nvar counter: Int = 100\nfun helper(): Int = 2\npublic fun make(): () -> Int { val n = 10; return { n + ver() + 1 } }\npublic fun viaCounter(): () -> Int { val n = 10; return { n + "
-                     "counter } }\npublic fun bump(): Int { counter = counter + 1; return counter }\nval held = make()\npublic fun read(): Int = held()\nval seen = held()\npublic fun observed(): Int = seen\n";
-    const char* bFail =
-        "namespace host_rb\nimport host_ra.*\nvar counter: Int = 100\nfun helper(): Int = 2\npublic fun make(): () -> Int { val n = 10; return { n + ver() + 1 } }\npublic fun viaCounter(): () -> Int { val n = 10; return { n + "
-        "counter } }\npublic fun bump(): Int { counter = counter + 1; return counter }\nval held = make()\npublic fun read(): Int = held()\nval bad: Int = panic(\"rollback\")\n";
+    const char* b1 = "namespace host_rb\nimport host_ra.*\ninternal var counter: Int = 100\ninternal fun helper(): Int = 1\npublic fun make(): () -> Int { val n = 10; return { n + ver() } }\npublic fun viaCounter(): () -> Int { val n = "
+                     "10; return { n + counter } "
+                     "}\npublic fun bump(): Int { counter = counter + 1; return counter }\ninternal val held = make()\npublic fun read(): Int = held()\n";
+    const char* b2 = "namespace host_rb\nimport host_ra.*\ninternal var counter: Int = 100\ninternal fun helper(): Int = 2\npublic fun make(): () -> Int { val n = 10; return { n + ver() + 1 } }\npublic fun viaCounter(): () -> Int { val n "
+                     "= 10; return { n + "
+                     "counter } }\npublic fun bump(): Int { counter = counter + 1; return counter }\ninternal val held = make()\npublic fun read(): Int = held()\ninternal val seen = held()\npublic fun observed(): Int = seen\n";
+    const char* bFail = "namespace host_rb\nimport host_ra.*\ninternal var counter: Int = 100\ninternal fun helper(): Int = 2\npublic fun make(): () -> Int { val n = 10; return { n + ver() + 1 } }\npublic fun viaCounter(): () -> Int { val "
+                        "n = 10; return { n + "
+                        "counter } }\npublic fun bump(): Int { counter = counter + 1; return counter }\ninternal val held = make()\npublic fun read(): Int = held()\ninternal val bad: Int = panic(\"rollback\")\n";
 
     YkSpace* sp = hosttest::newVmSpace();
     HOST_REQUIRE(hosttest::loadVm(sp, "host_ra", a1) == YK_OK);

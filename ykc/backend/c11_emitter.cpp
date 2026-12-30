@@ -133,8 +133,8 @@ std::string cTypeName(const TypeTable& types, TypeId id) {
     case TypeKind::Nullable:
         return ti.isNullableValue ? cAggregateTag(types, id) : cTypeName(types, ti.elemType);
     case TypeKind::Unit:
-        return "uint8_t";
     case TypeKind::Nothing:
+        return "uint8_t";
     case TypeKind::Invalid:
         return "void";
     }
@@ -184,7 +184,7 @@ std::string cTypeSuffix(const TypeTable& types, TypeId id) {
 
 bool isValueStorageType(const TypeTable& types, TypeId id) {
     TypeKind k = types.get(id).kind;
-    return k != TypeKind::Invalid && k != TypeKind::Nothing;
+    return k != TypeKind::Invalid;
 }
 
 std::string escapeLineDirectivePath(const std::string& s) {

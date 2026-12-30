@@ -1,8 +1,8 @@
-class Book {
-    lateinit var title: String
+internal class Book {
+    internal lateinit var title: String
 }
 
-fun main() {
+internal fun main() {
     val b = Book()
     println(b.title)
 }

@@ -394,7 +394,7 @@ bool runBuildAndHostSmoke(const std::filesystem::path& yaniExe, const std::files
         std::filesystem::path uniYk = uniDir / L"\u4f60\u597d.yk";
         {
             std::ofstream ofs(uniYk, std::ios::binary | std::ios::trunc);
-            ofs << "fun main(): Int {\n    println(\"unicode-ok\")\n    return 23\n}\n";
+            ofs << "internal fun main(): Int {\n    println(\"unicode-ok\")\n    return 23\n}\n";
         }
         std::wstring runVmUni = L"\"" + yaniExe.wstring() + L"\" run \"" + uniYk.wstring() + L"\"";
         checkCmd(runVmUni, 23, "unicode-ok\n", "yani run unicode path");

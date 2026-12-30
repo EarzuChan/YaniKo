@@ -1,6 +1,6 @@
-class Holder<T>(val v: T)
+internal class Holder<T>(internal val v: T)
 
-fun main() {
+internal fun main() {
     val a: AnyRef = Holder<String>("abc")
     val b = a as Boxed<Int>
     println(b.value)

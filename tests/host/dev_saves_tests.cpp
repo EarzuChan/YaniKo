@@ -61,7 +61,7 @@ struct DevSync {
     }
 };
 
-const std::string kPrefix = "@Native(\"host_dv.barrier\")\nfun barrier(): Int\n";
+const std::string kPrefix = "@Native(\"host_dv.barrier\")\ninternal fun barrier(): Int\n";
 
 struct Overlap {
     YkSpace* space = nullptr;
@@ -130,8 +130,8 @@ void runSaveDuringCommit() {
     Overlap o;
     g_overlap = &o;
     openSession(o);
-    o.savesDuringInit = {kPrefix + "public fun read(): Int = 3\nval added = barrier()\n"};
-    setSources(o.dev, kPrefix + "public fun read(): Int = 2\nval added = barrier()\n");
+    o.savesDuringInit = {kPrefix + "public fun read(): Int = 3\ninternal val added = barrier()\n"};
+    setSources(o.dev, kPrefix + "public fun read(): Int = 2\ninternal val added = barrier()\n");
     YkDevStatus st = yk_dev_wait_and_poll(o.dev, 60000, nullptr);
     HOST_EXPECT(st == YK_DEV_STATUS_APPLIED && hosttest::callInt(o.space, "host_dv", "read") == 2, label + " B applied");
     HOST_EXPECT(o.publishedDuringInit, label + " C compiled and published while B was being applied");
@@ -149,8 +149,8 @@ void runMultipleSavesDuringCommit() {
     Overlap o;
     g_overlap = &o;
     openSession(o);
-    o.savesDuringInit = {kPrefix + "public fun read(): Int = 3\nval added = barrier()\n", kPrefix + "public fun read(): Int = 4\nval added = barrier()\n"};
-    setSources(o.dev, kPrefix + "public fun read(): Int = 2\nval added = barrier()\n");
+    o.savesDuringInit = {kPrefix + "public fun read(): Int = 3\ninternal val added = barrier()\n", kPrefix + "public fun read(): Int = 4\ninternal val added = barrier()\n"};
+    setSources(o.dev, kPrefix + "public fun read(): Int = 2\ninternal val added = barrier()\n");
     YkDevStatus st = yk_dev_wait_and_poll(o.dev, 60000, nullptr);
     HOST_EXPECT(st == YK_DEV_STATUS_APPLIED && hosttest::callInt(o.space, "host_dv", "read") == 2, label + " B applied");
     st = yk_dev_wait_and_poll(o.dev, 60000, nullptr);
@@ -166,7 +166,7 @@ void runSaveDuringRolledBackCommit() {
     g_overlap = &o;
     openSession(o);
     o.savesDuringInit = {kPrefix + "public fun read(): Int = 3\n"};
-    setSources(o.dev, kPrefix + "public fun read(): Int = 2\nval added = barrier()\nval bad: Int = panic(\"rollback\")\n");
+    setSources(o.dev, kPrefix + "public fun read(): Int = 2\ninternal val added = barrier()\ninternal val bad: Int = panic(\"rollback\")\n");
     YkDevStatus st = yk_dev_wait_and_poll(o.dev, 60000, nullptr);
     HOST_EXPECT(st == YK_DEV_STATUS_RUNTIME_ERROR && hosttest::callInt(o.space, "host_dv", "read") == 1 && yk_dev_generation(o.dev) == 1u, label + " B rolled back");
     st = yk_dev_wait_and_poll(o.dev, 60000, nullptr);
@@ -182,7 +182,7 @@ void runRevertDuringCommit() {
     openSession(o);
     o.saveIsNoop = true;
     o.savesDuringInit = {kPrefix + "public fun read(): Int = 1\n"};
-    setSources(o.dev, kPrefix + "public fun read(): Int = 2\nval added = barrier()\n");
+    setSources(o.dev, kPrefix + "public fun read(): Int = 2\ninternal val added = barrier()\n");
     YkDevStatus st = yk_dev_wait_and_poll(o.dev, 60000, nullptr);
     HOST_EXPECT(st == YK_DEV_STATUS_APPLIED && hosttest::callInt(o.space, "host_dv", "read") == 2, label + " B applied");
     HOST_EXPECT(o.publishedDuringInit, label + " reverted save completed without a candidate while B was being applied");

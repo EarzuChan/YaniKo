@@ -1,19 +1,19 @@
-struct Empty
+internal struct Empty
 
 @Align(16)
-data struct Vec2(var x: Float, var y: Float) {
-    var tag: String = "v"
+internal data struct Vec2(internal var x: Float, internal var y: Float) {
+    internal var tag: String = "v"
 
-    constructor(v: Float) : this(v, v) {
+    internal constructor(v: Float) : this(v, v) {
         tag = "diag"
     }
 
-    mutating fun scale(k: Float) {
+    internal mutating fun scale(k: Float) {
         x *= k
         y *= k
     }
 
-    mutating fun swapWith(other: Vec2) {
+    internal mutating fun swapWith(other: Vec2) {
         val oldX = x
         val oldY = y
         x = other.y
@@ -22,29 +22,29 @@ data struct Vec2(var x: Float, var y: Float) {
     }
 }
 
-struct Holder(initV: Vec2) {
-    var pos: Vec2 = initV
-    var count: Int = 0
+internal struct Holder(initV: Vec2) {
+    internal var pos: Vec2 = initV
+    internal var count: Int = 0
 
     init {
         count = 1
     }
 
-    mutating fun moveRight(dx: Float) {
+    internal mutating fun moveRight(dx: Float) {
         pos.x += dx
         count += 1
     }
 }
 
-var globalVec = Vec2(1.0f, 2.0f)
-var sideEvalCount = 0
+internal var globalVec = Vec2(1.0f, 2.0f)
+internal var sideEvalCount = 0
 
-fun nextIdx(i: Int): Int {
+internal fun nextIdx(i: Int): Int {
     sideEvalCount += 1
     return i
 }
 
-fun main() {
+internal fun main() {
     val e1 = Empty()
     val e2 = Empty()
     println("${e1} eq=${e1 == e2} hash=${e1.hashCode()}")

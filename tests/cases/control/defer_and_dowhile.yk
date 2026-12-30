@@ -1,4 +1,4 @@
-fun testReturnOrder(): Int {
+internal fun testReturnOrder(): Int {
     var x = 1
     defer {
         println("ret_defer_b x=${x}")
@@ -11,7 +11,7 @@ fun testReturnOrder(): Int {
     return x
 }
 
-fun testEarlySkip(flag: Boolean) {
+internal fun testEarlySkip(flag: Boolean) {
     defer { println("first") }
     if (flag) {
         return
@@ -19,7 +19,7 @@ fun testEarlySkip(flag: Boolean) {
     defer { println("second") }
 }
 
-fun testDoWhileDefer() {
+internal fun testDoWhileDefer() {
     var i = 0
     do {
         i += 1
@@ -33,7 +33,7 @@ fun testDoWhileDefer() {
     } while (cur < 3)
 }
 
-fun testDoWhileCondBeforeDefer() {
+internal fun testDoWhileCondBeforeDefer() {
     var k = 0
     do {
         val condCheck = (k == 0)
@@ -46,7 +46,7 @@ fun testDoWhileCondBeforeDefer() {
     println("final k=${k}")
 }
 
-fun testLoopBreakDefer() {
+internal fun testLoopBreakDefer() {
     outer@ for (i in 1..2) {
         defer { println("outer_${i}") }
         var j = 0
@@ -60,7 +60,7 @@ fun testLoopBreakDefer() {
     }
 }
 
-fun main() {
+internal fun main() {
     println("ret=${testReturnOrder()}")
     testEarlySkip(true)
     testEarlySkip(false)

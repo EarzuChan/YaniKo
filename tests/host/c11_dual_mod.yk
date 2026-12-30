@@ -52,28 +52,28 @@ public class CWindow(public val title: String, public var size: CVec2) {
 }
 
 @Native("c11.on_init")
-fun nativeOnInit(): Int
+internal fun nativeOnInit(): Int
 
 @Native("c11.expand_rect")
-fun nativeExpandRect(r: CRect, pad: Float, blend: CBlendMode): CRect
+internal fun nativeExpandRect(r: CRect, pad: Float, blend: CBlendMode): CRect
 
 @Native("c11.eval_cmd")
-fun nativeEvalCmd(cmd: CCommand): Long
+internal fun nativeEvalCmd(cmd: CCommand): Long
 
 @Native("c11.res_open")
-fun nativeResOpen(code: Int): NativeHandle
+internal fun nativeResOpen(code: Int): NativeHandle
 
 @Native("c11.res_read")
-fun nativeResRead(h: NativeHandle): Int
+internal fun nativeResRead(h: NativeHandle): Int
 
 @Native("c11.res_close")
-fun nativeResClose(h: NativeHandle): Boolean
+internal fun nativeResClose(h: NativeHandle): Boolean
 
 @Native("c11.forbidden_hit")
-fun nativeForbiddenHit(): Int
+internal fun nativeForbiddenHit(): Int
 
 @Native("c11.bad_ret_clo")
-fun nativeBadRetClo(): (Int) -> Int
+internal fun nativeBadRetClo(): (Int) -> Int
 
 @Native("c11.init_cb")
 public val INIT_CB: (Int) -> Int
@@ -87,8 +87,8 @@ public val APP_NAME: String
 @Native("c11.main_win")
 public val MAIN_WIN: CWindow
 
-val initMarker: Int = nativeOnInit()
-val bootSummary: String = APP_NAME + "|" + MAIN_WIN.title + "|" + ((MAIN_WIN.area() + DEFAULT_VEC.x + DEFAULT_VEC.y).toInt()).toString()
+internal val initMarker: Int = nativeOnInit()
+internal val bootSummary: String = APP_NAME + "|" + MAIN_WIN.title + "|" + ((MAIN_WIN.area() + DEFAULT_VEC.x + DEFAULT_VEC.y).toInt()).toString()
 
 public class CResource : AutoCloseable {
     private val _h: NativeHandle

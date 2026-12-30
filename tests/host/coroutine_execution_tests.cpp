@@ -19,17 +19,17 @@ struct alignas(64) Parcel {
 void checkDeepValue() {
     auto* space = newVmSpace();
     HOST_REQUIRE(bind_test_steps(space) == YK_OK);
-    std::string source = "@Native(\"steps.pause\") internal suspend fun pauseNow()\nstruct Nest0(val value: String)\n";
+    std::string source = "@Native(\"steps.pause\") internal suspend fun pauseNow()\ninternal struct Nest0(internal val value: String)\n";
     std::string body = "    val v0 = Nest0(\"value-\" + n)\n";
     std::string path = ".value";
     for (int i = 1; i <= 70; ++i) {
         auto now = std::to_string(i);
         auto prev = std::to_string(i - 1);
-        source += "struct Nest" + now + "(val value: Nest" + prev + ")\n";
+        source += "internal struct Nest" + now + "(internal val value: Nest" + prev + ")\n";
         body += "    val v" + now + " = Nest" + now + "(v" + prev + ")\n";
         path += ".value";
     }
-    source += "suspend fun nested(n: Int): Nest70 {\n" + body + "    pauseNow()\n    return v70\n}\n";
+    source += "internal suspend fun nested(n: Int): Nest70 {\n" + body + "    pauseNow()\n    return v70\n}\n";
     source += "public suspend fun entry(n: Int): Int {\n    val value = nested(n)\n    pauseNow()\n    return value" + path + ".length\n}\n";
     HOST_REQUIRE(loadVm(space, "deepvalue", source) == YK_OK);
     int32_t n = 27;
@@ -471,7 +471,7 @@ void checkReentryPanic() {
     const char* source = R"(@Native("trace.read") internal suspend fun read(): Int
 @Native("steps.pause") internal suspend fun pauseNow()
 public fun fail(): Int = panic("nested")
-suspend fun child(): Int {
+internal suspend fun child(): Int {
     val value = read()
     pauseNow()
     return value + read()

@@ -1,77 +1,77 @@
 /* Phase 3 enum（无载荷/带载荷/方法/计算属性/companion/嵌套/equals/hashCode/toString）、sealed when 穷尽与 GC 压力测试 */
 
-enum Color {
+internal enum Color {
     Red,
     Green,
     Blue
 }
 
-interface Labelled {
-    fun label(): String
+internal interface Labelled {
+    internal fun label(): String
 }
 
-data class MsgBox(val text: String, val tagOpt: Int?)
+internal data class MsgBox(internal val text: String, internal val tagOpt: Int?)
 
-enum Res : Labelled {
+internal enum Res : Labelled {
     Nil,
     Ok(value: Int),
     Err(code: Int, box: MsgBox);
 
-    val isOk: Boolean
+    internal val isOk: Boolean
         get() = this is Ok
 
-    override fun label(): String = when (this) {
+    internal override fun label(): String = when (this) {
         is Ok -> "ok:${value}"
         is Err -> "err:${code}:${box.text}"
         Nil -> "nil"
     }
 
-    fun unwrapOr(def: Int): Int {
+    internal fun unwrapOr(def: Int): Int {
         if (this is Ok) {
             return value
         }
         return def
     }
 
-    companion {
-        val ZERO: Res = Ok(0)
+    internal companion {
+        internal val ZERO: Res = Ok(0)
     }
 
-    class InnerInfo(val k: Int)
+    internal class InnerInfo(internal val k: Int)
 }
 
-sealed interface Expr
-sealed interface BinExpr : Expr
-interface ExtExpr : Expr
-interface OpenMarker
+internal sealed interface Expr
+internal sealed interface BinExpr : Expr
+internal interface ExtExpr : Expr
+internal interface OpenMarker
 
-class Num(val n: Int) : Expr
-class Add(val l: Int, val r: Int) : BinExpr
-class Mul(val l: Int, val r: Int) : BinExpr
-class CustomExt(val k: Int) : ExtExpr
+internal class Num(internal val n: Int) : Expr
+internal class Add(internal val l: Int, internal val r: Int) : BinExpr
+internal class Mul(internal val l: Int, internal val r: Int) : BinExpr
+internal class CustomExt(internal val k: Int) : ExtExpr
 
-fun evalExpr(e: Expr): Int = when (val v = e) {
+internal fun evalExpr(e: Expr): Int = when (val v = e) {
     is Num -> v.n
     is BinExpr -> if (v is Add) v.l + v.r else (v as Mul).l * (v as Mul).r
     is ExtExpr -> if (v is CustomExt) v.k else -1
 }
 
-struct Slot(var r: Res, var extra: InlineArray<Res?, 2>)
+internal struct Slot(internal var r: Res, internal var extra: InlineArray<Res?, 2>)
 
-fun formatResShort(r: Res): String = when (r) {
+internal fun formatResShort(r: Res): String = when (r) {
     Ok -> "ok=${r.value}"
     Err -> "err=${r.code}:${r.box.text}:${r.box.tagOpt}"
     Nil -> "nil"
 }
 
-fun formatResOpt(r: Res?): String = when (r) {
+internal fun formatResOpt(r: Res?): String = when (r) {
     null -> "null"
     is Res.Ok -> "opt_ok=${r.value}"
     is Res.Err -> "opt_err=${r.box.text}"
     is Res.Nil -> "opt_nil"
 }
 
-fun main() {
+internal fun main() {
     // 1. 无载荷 enum 基本属性与相等性
     val c1 = Color.Red
     val c2 = Color.Green

@@ -1,62 +1,62 @@
 namespace contexts
 
-class Item
+internal class Item
 
-interface Link<X, Y>
+internal interface Link<X, Y>
 
-interface Parent<A, B> : Link<B, ArrayList<A?>>
+internal interface Parent<A, B> : Link<B, ArrayList<A?>>
 
-class PairRef<A, B> : Parent<A, B> {
-    fun matches(x: AnyRef): Boolean = x is A
+internal class PairRef<A, B> : Parent<A, B> {
+    internal fun matches(x: AnyRef): Boolean = x is A
 
-    fun nested(): AnyRef = PairRef<B, A?>()
+    internal fun nested(): AnyRef = PairRef<B, A?>()
 
-    fun <A> fromMethod(): AnyRef = PairRef<A, B>()
+    internal fun <A> fromMethod(): AnyRef = PairRef<A, B>()
 
-    fun closure(): () -> AnyRef = { PairRef<B, A>() }
+    internal fun closure(): () -> AnyRef = { PairRef<B, A>() }
 
-    fun localClosure(): () -> AnyRef {
+    internal fun localClosure(): () -> AnyRef {
         fun worker(): AnyRef = Tag<Pair<Array<B?>, A>>()
         return { worker() }
     }
 }
 
-class Fixed : Parent<String, Item>
+internal class Fixed : Parent<String, Item>
 
-class Callback<T> : Parent<T, Item>
+internal class Callback<T> : Parent<T, Item>
 
-class Chain<T>(val next: Chain<T>?)
+internal class Chain<T>(internal val next: Chain<T>?)
 
-fun <T> fresh(): AnyRef = PairRef<T, Item>()
+internal fun <T> fresh(): AnyRef = PairRef<T, Item>()
 
-fun <T> typed(): PairRef<T, Item> = PairRef<T, Item>()
+internal fun <T> typed(): PairRef<T, Item> = PairRef<T, Item>()
 
-fun <T> forward(n: Int): AnyRef = if (n == 0) fresh<T>() else forward<T>(n - 1)
+internal fun <T> forward(n: Int): AnyRef = if (n == 0) fresh<T>() else forward<T>(n - 1)
 
-fun <T> check(x: AnyRef): Boolean = x is T
+internal fun <T> check(x: AnyRef): Boolean = x is T
 
-fun <T> nested(x: AnyRef): Boolean = check<Link<Item, ArrayList<T?>>>(x)
+internal fun <T> nested(x: AnyRef): Boolean = check<Link<Item, ArrayList<T?>>>(x)
 
-fun <T> compound(x: AnyRef): Boolean = when (x) {
+internal fun <T> compound(x: AnyRef): Boolean = when (x) {
     is PairRef<T, Item> -> true
     else -> false
 }
 
-fun <T> delayed(): () -> AnyRef = { forward<T>(2) }
+internal fun <T> delayed(): () -> AnyRef = { forward<T>(2) }
 
-inline fun <T> pass(): AnyRef = fresh<T>()
+internal inline fun <T> pass(): AnyRef = fresh<T>()
 
-fun <T> array(): AnyRef = emptyArray<T>()
+internal fun <T> array(): AnyRef = emptyArray<T>()
 
-data class Cell<T>(val item: T)
+internal data class Cell<T>(internal val item: T)
 
-fun <T> duplicate(item: T): AnyRef = Cell<T>(item).copy()
+internal fun <T> duplicate(item: T): AnyRef = Cell<T>(item).copy()
 
-fun <T> produce(item: T): AnyRef = arrayListOf(item)
+internal fun <T> produce(item: T): AnyRef = arrayListOf(item)
 
-fun <T> asArray(item: T): AnyRef = arrayOf(item).asSlice().toArray()
+internal fun <T> asArray(item: T): AnyRef = arrayOf(item).asSlice().toArray()
 
-fun collections(): Int {
+internal fun collections(): Int {
     val c = duplicate("hm")
     if (c is Cell<Item> || c !is Cell<String>) return 1
     val list = produce(Item())
@@ -76,27 +76,27 @@ fun collections(): Int {
     return 0
 }
 
-fun pick(item: AnyRef): Int = 1
+internal fun pick(item: AnyRef): Int = 1
 
-fun pick(item: String): Int = 2
+internal fun pick(item: String): Int = 2
 
-fun <T : AnyRef> combine(item: T, x: AnyRef): Int = if (check<PairRef<T, T?>>(x)) pick(item) else 0
+internal fun <T : AnyRef> combine(item: T, x: AnyRef): Int = if (check<PairRef<T, T?>>(x)) pick(item) else 0
 
-fun <T> checked(item: T?): AnyRef = Cell(item!!)
+internal fun <T> checked(item: T?): AnyRef = Cell(item!!)
 
-fun <T> wrap(item: T): AnyRef = Cell(item)
+internal fun <T> wrap(item: T): AnyRef = Cell(item)
 
-fun <T> indirect(item: T?): AnyRef = wrap(item!!)
+internal fun <T> indirect(item: T?): AnyRef = wrap(item!!)
 
-fun <T> afterCheck(item: T?): AnyRef = if (item == null) Item() else Cell(item)
+internal fun <T> afterCheck(item: T?): AnyRef = if (item == null) Item() else Cell(item)
 
-class Tag<T>
+internal class Tag<T>
 
-fun <T> signature(): AnyRef = Tag<((T) -> T)?>()
+internal fun <T> signature(): AnyRef = Tag<((T) -> T)?>()
 
-fun <T> nestedValues(): AnyRef = Tag<Pair<InlineArray<T, 3>, T?>>()
+internal fun <T> nestedValues(): AnyRef = Tag<Pair<InlineArray<T, 3>, T?>>()
 
-fun main(): Int {
+internal fun main(): Int {
     val x = forward<String>(2)
     if (x is PairRef<Item, String> || x !is PairRef<String, Item>) return 1
     if (check<Link<Item, ArrayList<String>>>(x) || x !is Link<Item, ArrayList<String?>>) return 2

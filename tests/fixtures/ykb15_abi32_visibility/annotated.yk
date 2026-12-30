@@ -1,0 +1,4 @@
+namespace annotated
+
+public class Entry(val value: Int)
+suspend fun main(): Int = Entry(0).value

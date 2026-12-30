@@ -49,7 +49,7 @@ YK_TEST(lexer_coroutine_names_are_identifiers_except_suspend) {
 YK_TEST(lexer_nested_comments_and_continuation) {
     const std::string src = R"(
 /* outer /* inner */ still comment */
-fun main(): Int {
+internal fun main(): Int {
     val a = 1 +
         2
     val b = (10
@@ -77,7 +77,7 @@ fun main(): Int {
 YK_TEST(lexer_rejects_octal_lowercase_l_and_bom) {
     yk::DiagnosticEngine diag1("bom.yk");
     yk::Lexer lex1("\xEF\xBB\xBF"
-                   "fun main() {}",
+                   "internal fun main() {}",
                    diag1);
     lex1.tokenize();
     YK_ASSERT_TRUE(diag1.hasErrors());
@@ -90,7 +90,7 @@ YK_TEST(lexer_rejects_octal_lowercase_l_and_bom) {
 
 YK_TEST(lexer_literals_templates_and_infix_newline) {
     const std::string src = R"(
-fun main() {
+internal fun main() {
     val a = 0xFF_00
     val b = 0b1010_0101u
     val c = '\u{1F600}'
@@ -126,7 +126,7 @@ YK_TEST(parser_rejects_incdec_in_expression) {
 YK_TEST(typechecker_int_min_literal_and_overflow) {
     yk::DiagnosticEngine okDiag("ok.yk");
     compileToHir(R"(
-fun main(): Int {
+internal fun main(): Int {
     val b: Byte = -128
     val s: Short = -32768
     val minV = -2147483648
@@ -138,40 +138,40 @@ fun main(): Int {
     YK_ASSERT_FALSE(okDiag.hasErrors());
 
     yk::DiagnosticEngine badDiag("bad.yk");
-    compileToHir("fun main(): Int = 2147483648", badDiag);
+    compileToHir("internal fun main(): Int = 2147483648", badDiag);
     YK_ASSERT_TRUE(badDiag.hasErrors());
 }
 
 YK_TEST(typechecker_rejects_implicit_conversions_and_mixing) {
     yk::DiagnosticEngine d1("u.yk");
-    compileToHir("val u: UByte = 1", d1);
+    compileToHir("internal val u: UByte = 1", d1);
     YK_ASSERT_TRUE(d1.hasErrors());
 
     yk::DiagnosticEngine d2("f.yk");
-    compileToHir("val f: Float = 1.0", d2);
+    compileToHir("internal val f: Float = 1.0", d2);
     YK_ASSERT_TRUE(d2.hasErrors());
 
     yk::DiagnosticEngine d3("df.yk");
-    compileToHir("val d: Double = 1", d3);
+    compileToHir("internal val d: Double = 1", d3);
     YK_ASSERT_TRUE(d3.hasErrors());
 
     yk::DiagnosticEngine d4("mix.yk");
-    compileToHir("fun f(a: Byte, b: Int) = a + b", d4);
+    compileToHir("internal fun f(a: Byte, b: Int) = a + b", d4);
     YK_ASSERT_TRUE(d4.hasErrors());
 
     yk::DiagnosticEngine d5("str.yk");
-    compileToHir("val s = 1 + \"a\"", d5);
+    compileToHir("internal val s = 1 + \"a\"", d5);
     YK_ASSERT_TRUE(d5.hasErrors());
 }
 
 YK_TEST(typechecker_forward_expr_body_and_overloads) {
     yk::DiagnosticEngine diag("fwd.yk");
     auto hir = compileToHir(R"(
-fun main(): Int {
+internal fun main(): Int {
     return pick(1) + pick(true)
 }
-fun pick(x: Int) = x * 2
-fun pick(x: Boolean): Int = if (x) 10 else 0
+internal fun pick(x: Int) = x * 2
+internal fun pick(x: Boolean): Int = if (x) 10 else 0
 )",
                             diag);
     YK_ASSERT_FALSE(diag.hasErrors());
@@ -181,18 +181,18 @@ fun pick(x: Boolean): Int = if (x) 10 else 0
 YK_TEST(typechecker_literal_overload_priority_and_ambiguity) {
     yk::DiagnosticEngine okDiag("ov_ok.yk");
     compileToHir(R"(
-fun f(x: Byte): Int = 1
-fun f(x: Int): Int = 2
-fun main(): Int = f(1)
+internal fun f(x: Byte): Int = 1
+internal fun f(x: Int): Int = 2
+internal fun main(): Int = f(1)
 )",
                  okDiag);
     YK_ASSERT_FALSE(okDiag.hasErrors());
 
     yk::DiagnosticEngine ambDiag("ov_amb.yk");
     compileToHir(R"(
-fun f(x: Byte): Int = 1
-fun f(x: Short): Int = 2
-fun main(): Int = f(1)
+internal fun f(x: Byte): Int = 1
+internal fun f(x: Short): Int = 2
+internal fun main(): Int = f(1)
 )",
                  ambDiag);
     YK_ASSERT_TRUE(ambDiag.hasErrors());
@@ -201,11 +201,11 @@ fun main(): Int = f(1)
 YK_TEST(typechecker_struct_mutability_cycles_and_array_len) {
     yk::DiagnosticEngine d1("mut.yk");
     compileToHir(R"(
-struct Vec2(var x: Int, val y: Int) {
-    mutating fun bump() { x += 1 }
+internal struct Vec2(internal var x: Int, internal val y: Int) {
+    internal mutating fun bump() { x += 1 }
 }
-fun make(): Vec2 = Vec2(1, 2)
-fun main() {
+internal fun make(): Vec2 = Vec2(1, 2)
+internal fun main() {
     val v = Vec2(1, 2)
     v.x = 3
     v.bump()
@@ -220,30 +220,30 @@ fun main() {
 
     yk::DiagnosticEngine d2("cyc.yk");
     compileToHir(R"(
-struct A(val b: B)
-struct B(val a: A)
+internal struct A(internal val b: B)
+internal struct B(internal val a: A)
 )",
                  d2);
     YK_ASSERT_TRUE(d2.hasErrors());
 
     yk::DiagnosticEngine d3("arr0.yk");
-    compileToHir("fun main() { val a = InlineArray<Int, 0> { i -> i } }", d3);
+    compileToHir("internal fun main() { val a = InlineArray<Int, 0> { i -> i } }", d3);
     YK_ASSERT_TRUE(d3.hasErrors());
 }
 
 YK_TEST(typechecker_when_defer_and_local_func_rules) {
     yk::DiagnosticEngine d1("when_nonexh.yk");
-    compileToHir("fun f(x: Int): Int = when (x) { 1 -> 10 }", d1);
+    compileToHir("internal fun f(x: Int): Int = when (x) { 1 -> 10 }", d1);
     YK_ASSERT_TRUE(d1.hasErrors());
 
     yk::DiagnosticEngine d2("defer_jump.yk");
-    compileToHir("fun f() { while (true) { defer { break }; defer { return } } }", d2);
+    compileToHir("internal fun f() { while (true) { defer { break }; defer { return } } }", d2);
     YK_ASSERT_TRUE(d2.hasErrors());
     YK_ASSERT_TRUE(d2.items().size() >= 2);
 
     yk::DiagnosticEngine d3("local_var.yk");
     compileToHir(R"(
-fun f(): Int {
+internal fun f(): Int {
     var x = 1
     fun g(): Int {
         x += 2
@@ -261,7 +261,7 @@ fun f(): Int {
 
     yk::DiagnosticEngine d4("local_val.yk");
     compileToHir(R"(
-fun f(): Int {
+internal fun f(): Int {
     fun g(): Int = 1
     val ref = g
     return 0
@@ -274,7 +274,7 @@ fun f(): Int {
 YK_TEST(typechecker_reports_multiple_errors) {
     yk::DiagnosticEngine diag("multi.yk");
     compileToHir(R"(
-fun bad(): Int {
+internal fun bad(): Int {
     val x = 1
     x = 2
     val y: Int = true
@@ -290,69 +290,69 @@ YK_TEST(typechecker_native_annotation_validation) {
     compileToHir(R"(
 public struct Pt(public val x: Int, public val y: Int)
 @Native("host.sum")
-fun sum(a: Int, b: Int): Int
+internal fun sum(a: Int, b: Int): Int
 @Native("host.pt")
-fun makePt(s: String): Pt
-fun main(): Int = sum(1, 2)
+internal fun makePt(s: String): Pt
+internal fun main(): Int = sum(1, 2)
 )",
                  okDiag);
     YK_ASSERT_FALSE(okDiag.hasErrors());
 
     yk::DiagnosticEngine dNonPub("nat_nonpub.yk");
     compileToHir(R"(
-struct InternalPt(val x: Int, val y: Int)
+internal struct InternalPt(internal val x: Int, internal val y: Int)
 @Native("host.pt")
-fun makePt(s: String): InternalPt
+internal fun makePt(s: String): InternalPt
 )",
                  dNonPub);
     YK_ASSERT_TRUE(dNonPub.hasErrors());
 
     yk::DiagnosticEngine dBody("nat_body.yk");
-    compileToHir("@Native(\"x\") fun bad(): Int = 1", dBody);
+    compileToHir("@Native(\"x\") internal fun bad(): Int = 1", dBody);
     YK_ASSERT_TRUE(dBody.hasErrors());
 
     yk::DiagnosticEngine dMethod("nat_method.yk");
-    compileToHir("struct S(val a: Int) { @Native(\"x\") fun m() }", dMethod);
+    compileToHir("internal struct S(internal val a: Int) { @Native(\"x\") internal fun m() }", dMethod);
     YK_ASSERT_TRUE(dMethod.hasErrors());
 
     yk::DiagnosticEngine dLocal("nat_local.yk");
-    compileToHir("fun f() { @Native(\"x\") fun g() }", dLocal);
+    compileToHir("internal fun f() { @Native(\"x\") fun g() }", dLocal);
     YK_ASSERT_TRUE(dLocal.hasErrors());
 }
 
 YK_TEST(typechecker_oop_interfaces_equality_and_captures) {
     // 1. class 不能继承另一个 class，struct 不能实现 sealed/fun 接口或赋给接口
     yk::DiagnosticEngine dInh("inh.yk");
-    compileToHir("class A\nclass B : A", dInh);
+    compileToHir("internal class A\ninternal class B : A", dInh);
     YK_ASSERT_TRUE(dInh.hasErrors());
 
     yk::DiagnosticEngine dStructSeal("st_seal.yk");
-    compileToHir("sealed interface E\nstruct S : E", dStructSeal);
+    compileToHir("internal sealed interface E\ninternal struct S : E", dStructSeal);
     YK_ASSERT_TRUE(dStructSeal.hasErrors());
 
     yk::DiagnosticEngine dStructAssign("st_assign.yk");
-    compileToHir("interface I { fun f(): Int }\nstruct S : I { override fun f(): Int = 1 }\nfun g(s: S): I = s", dStructAssign);
+    compileToHir("internal interface I { internal fun f(): Int }\ninternal struct S : I { internal override fun f(): Int = 1 }\ninternal fun g(s: S): I = s", dStructAssign);
     YK_ASSERT_TRUE(dStructAssign.hasErrors());
 
     // 2. fun interface 必须恰好 1 个抽象方法且无抽象属性
     yk::DiagnosticEngine dFunI("fun_i.yk");
-    compileToHir("fun interface A { fun f(); fun g() }\nfun interface B { val x: Int; fun f() }", dFunI);
+    compileToHir("internal fun interface A { internal fun f(); internal fun g() }\ninternal fun interface B { internal val x: Int; internal fun f() }", dFunI);
     YK_ASSERT_TRUE(dFunI.hasErrors());
     YK_ASSERT_TRUE(dFunI.items().size() >= 2);
 
     // 3. data class 校验（至少 1 个主构造参数、全部 val/var、禁止手写 copy/componentN）
     yk::DiagnosticEngine dData("data_cls.yk");
-    compileToHir("data class E()\ndata class BadP(x: Int)\ndata class BadC(val x: Int) { fun copy(): BadC = BadC(x); fun component1(): Int = x }", dData);
+    compileToHir("internal data class E()\ninternal data class BadP(x: Int)\ninternal data class BadC(internal val x: Int) { internal fun copy(): BadC = BadC(x); internal fun component1(): Int = x }", dData);
     YK_ASSERT_TRUE(dData.hasErrors());
     YK_ASSERT_TRUE(dData.items().size() >= 4);
 
     // 4. ===/== 静态排斥规则（无关具体 class、class 与未实现接口、=== 用于值类型）
     yk::DiagnosticEngine dEq("eq.yk");
     compileToHir(R"(
-interface I
-class A
-class B : I
-fun main() {
+internal interface I
+internal class A
+internal class B : I
+internal fun main() {
     val x = 1 === 1
     val c1 = A() == B()
     val c2 = A() === B()
@@ -366,23 +366,23 @@ fun main() {
 
     // 5. companion 值引用校验与禁止隐式 Foo.Companion 成员
     yk::DiagnosticEngine dComp("comp.yk");
-    compileToHir("class NoComp\nclass HasComp { companion { val k = 1 } }\nfun main() { val x: AnyRef = NoComp; val y = HasComp.Companion }", dComp);
+    compileToHir("internal class NoComp\ninternal class HasComp { internal companion { internal val k = 1 } }\ninternal fun main() { val x: AnyRef = NoComp; val y = HasComp.Companion }", dComp);
     YK_ASSERT_TRUE(dComp.hasErrors());
     YK_ASSERT_TRUE(dComp.items().size() >= 2);
 
     // 6. sealed interface when 缺少分支报错
     yk::DiagnosticEngine dSealed("sealed.yk");
-    compileToHir("sealed interface E\nobject A : E\nobject B : E\nfun f(e: E): Int = when (e) { A -> 1 }", dSealed);
+    compileToHir("internal sealed interface E\ninternal object A : E\ninternal object B : E\ninternal fun f(e: E): Int = when (e) { A -> 1 }", dSealed);
     YK_ASSERT_TRUE(dSealed.hasErrors());
 
     // 7. 局部类 / 匿名对象允许捕获并修改外层 var；private set 禁止外部赋值；struct val 禁止调用 setter
     yk::DiagnosticEngine dCapOk("cap_ok.yk");
     compileToHir(R"(
-interface I { fun f(): Int }
-fun main(): Int {
+internal interface I { internal fun f(): Int }
+internal fun main(): Int {
     var mut = 1
-    val o = object : I { override fun f(): Int { mut += 1; return mut } }
-    class L { fun g(): Int { mut += 2; return mut } }
+    val o = object : I { internal override fun f(): Int { mut += 1; return mut } }
+    class L { internal fun g(): Int { mut += 2; return mut } }
     return o.f() + L().g()
 }
 )",
@@ -391,15 +391,15 @@ fun main(): Int {
 
     yk::DiagnosticEngine dCap("cap.yk");
     compileToHir(R"(
-struct S(var n: Int) {
-    var p: Int = 0
+internal struct S(internal var n: Int) {
+    internal var p: Int = 0
         set(v) { n = v }
 }
-class Box {
-    var sec: Int = 0
+internal class Box {
+    internal var sec: Int = 0
         private set
 }
-fun main() {
+internal fun main() {
     val b = Box()
     b.sec = 2
     val s = S(1)
@@ -415,20 +415,20 @@ YK_TEST(typechecker_null_safety_sealed_enum_and_lateinit) {
     // 1. ? 后缀误用报错；T?? 折叠为 T?；非空允许 ?. ?: !! 且允许 Unit? / Nothing?
     yk::DiagnosticEngine dNullBad("null_bad.yk");
     compileToHir(R"(
-fun badNonNullPropagate(x: Int): Int? = x?
-fun badRetType(x: Int?): Int = x?
-fun okDouble(x: Int?): Int? {
+internal fun badNonNullPropagate(x: Int): Int? = x?
+internal fun badRetType(x: Int?): Int = x?
+internal fun okDouble(x: Int?): Int? {
     val d: Int?? = x
     return d
 }
-fun okNonNullOps(x: Int): Int {
+internal fun okNonNullOps(x: Int): Int {
     val a = x?.toString()
     val b = x ?: 1
     val c = x!!
     return b + c
 }
-class C { fun ping() {} }
-fun testUnitNullable(c: C?): Unit? = c?.ping()
+internal class C { internal fun ping() {} }
+internal fun testUnitNullable(c: C?): Unit? = c?.ping()
 )",
                  dNullBad);
     YK_ASSERT_TRUE(dNullBad.hasErrors());
@@ -437,22 +437,22 @@ fun testUnitNullable(c: C?): Unit? = c?.ping()
     // 2. sealed interface 含开放子接口：静态不相干放行，when 穷尽不放行（必须 else 或 is OpenSub），中间 sealed 子接口覆盖全部后代
     yk::DiagnosticEngine dSealedRel("sealed_rel.yk");
     compileToHir(R"(
-sealed interface Root
-sealed interface Mid : Root
-interface OpenSub : Root
-interface UnrelatedOpen
-class LeafA : Mid
-class LeafB : OpenSub
-object SingleC : Root
+internal sealed interface Root
+internal sealed interface Mid : Root
+internal interface OpenSub : Root
+internal interface UnrelatedOpen
+internal class LeafA : Mid
+internal class LeafB : OpenSub
+internal object SingleC : Root
 
-fun allowStaticDisjointWithOpenSub(r: Root): Boolean = r is UnrelatedOpen
-fun allowRedundantCast(a: LeafA): LeafA = a as LeafA
-fun okIntermediateSealed(r: Root): Int = when (r) {
+internal fun allowStaticDisjointWithOpenSub(r: Root): Boolean = r is UnrelatedOpen
+internal fun allowRedundantCast(a: LeafA): LeafA = a as LeafA
+internal fun okIntermediateSealed(r: Root): Int = when (r) {
     is Mid -> 1
     is OpenSub -> 2
     SingleC -> 3
 }
-fun errOpenSubNotCovered(r: Root): Int = when (r) {
+internal fun errOpenSubNotCovered(r: Root): Int = when (r) {
     is Mid -> 1
     is LeafB -> 2
     SingleC -> 3
@@ -465,10 +465,10 @@ fun errOpenSubNotCovered(r: Root): Int = when (r) {
     // 3. 无开放子接口的 sealed 静态判空报错
     yk::DiagnosticEngine dClosedDisjoint("closed_disjoint.yk");
     compileToHir(R"(
-sealed interface Closed
-object A : Closed
-interface Other
-fun bad(c: Closed): Boolean = c is Other
+internal sealed interface Closed
+internal object A : Closed
+internal interface Other
+internal fun bad(c: Closed): Boolean = c is Other
 )",
                  dClosedDisjoint);
     YK_ASSERT_TRUE(dClosedDisjoint.hasErrors());
@@ -518,7 +518,7 @@ class OkClass {
     // 6. var 重赋值与循环内修改应使智能转换失效
     yk::DiagnosticEngine dSmartBad("smart_bad.yk");
     compileToHir(R"(
-fun testReassignInvalidate(): Int {
+internal fun testReassignInvalidate(): Int {
     var s: String? = "hi"
     if (s != null) {
         s = null
@@ -526,7 +526,7 @@ fun testReassignInvalidate(): Int {
     }
     return 0
 }
-fun testLoopInvalidate(): Int {
+internal fun testLoopInvalidate(): Int {
     var s: String? = "hi"
     if (s != null) {
         while (false) {
@@ -546,27 +546,27 @@ YK_TEST(typechecker_lambdas_sam_and_funcrefs) {
     // 1. 合法语法与语义：文档参数名、无参/it/显式参数/解构参数、尾随 lambda、return@label、作用域内 ?、SAM、函数引用、struct 非 mutating this 值副本捕获
     yk::DiagnosticEngine dOk("p4_ok.yk");
     compileToHir(R"(
-data class Pair(val a: Int, val b: Int)
-fun interface Transformer {
-    fun apply(x: Int): Int
+internal data class Pair(internal val a: Int, internal val b: Int)
+internal fun interface Transformer {
+    internal fun apply(x: Int): Int
 }
-interface Runner {
-    fun run(v: Int): Int
+internal interface Runner {
+    internal fun run(v: Int): Int
 }
-object Mult {
-    fun doubleIt(x: Int): Int = x * 2
+internal object Mult {
+    internal fun doubleIt(x: Int): Int = x * 2
 }
-struct Counter(val base: Int) {
-    fun makeReader(): () -> Int = { base + 1 }
-    fun inc(delta: Int): Int = base + delta
+internal struct Counter(internal val base: Int) {
+    internal fun makeReader(): () -> Int = { base + 1 }
+    internal fun inc(delta: Int): Int = base + delta
 }
-fun addTop(a: Int, b: Int): Int = a + b
-fun addTop(a: String, b: String): Int = a.length + b.length
-fun applyOp(x: Int, fn: (a: Int) -> Int): Int = fn(x)
-fun useSam(t: Transformer, v: Int): Int = t.apply(v)
-val topGlobalClosure: (Int) -> Int = { it + 10 }
+internal fun addTop(a: Int, b: Int): Int = a + b
+internal fun addTop(a: String, b: String): Int = a.length + b.length
+internal fun applyOp(x: Int, fn: (a: Int) -> Int): Int = fn(x)
+internal fun useSam(t: Transformer, v: Int): Int = t.apply(v)
+internal val topGlobalClosure: (Int) -> Int = { it + 10 }
 
-fun okAll(): Int {
+internal fun okAll(): Int {
     val f0: () -> Int = { -> 5 }
     val fDoc: (lhs: Int, rhs: Int) -> Int = { a, b -> a + b }
     val fDestr: (Pair) -> Int = { (x, _) -> x }
@@ -606,7 +606,7 @@ fun okAll(): Int {
     // 2. 函数类型禁止作为 is / !is / as / as? / when is 目标
     yk::DiagnosticEngine dFnCheck("p4_fn_is_as.yk");
     compileToHir(R"(
-fun test(x: AnyRef): Boolean {
+internal fun test(x: AnyRef): Boolean {
     val a = x is (Int) -> Int
     val b = x as ((Int) -> Int)?
     val c = when (x) {
@@ -623,15 +623,15 @@ fun test(x: AnyRef): Boolean {
     // 3. 函数变量禁止转 SAM、::Foo / ::Ok 禁止、::mutatingFun 禁止、具名参数调用函数类型禁止、可空函数禁止直接调用、struct mutating 禁止捕获 this（接收者函数类型已支持）
     yk::DiagnosticEngine dErrs("p4_errs.yk");
     compileToHir(R"(
-fun interface Sam { fun call(x: Int): Int }
-enum Res { Ok(v: Int), Err }
-class Foo(val a: Int)
-struct MutS(var n: Int) {
-    mutating fun badCap(): () -> Int = { n + 1 }
-    mutating fun mutInc() { n += 1 }
+internal fun interface Sam { internal fun call(x: Int): Int }
+internal enum Res { Ok(v: Int), Err }
+internal class Foo(internal val a: Int)
+internal struct MutS(internal var n: Int) {
+    internal mutating fun badCap(): () -> Int = { n + 1 }
+    internal mutating fun mutInc() { n += 1 }
 }
-fun badSamVar(s: Sam) {}
-fun main() {
+internal fun badSamVar(s: Sam) {}
+internal fun main() {
     val fnVar: (Int) -> Int = { it }
     badSamVar(fnVar)
     val samCtorBad = Sam(fnVar)
@@ -651,27 +651,27 @@ fun main() {
     // 4. 非内联 lambda 禁止裸 return、禁止跨外层 non-inline return@outer、禁止无预期可空返回时用 ?
     yk::DiagnosticEngine dFlow("p4_flow.yk");
     compileToHir(R"(
-fun badRet(): Int {
+internal fun badRet(): Int {
     val f: () -> Int = { return 1 }
     return f()
 }
-fun badOuterLabel(): Int {
+internal fun badOuterLabel(): Int {
     val f: () -> Int = outer@ {
         val g: () -> Int = { return@outer 2 }
         g()
     }
     return f()
 }
-fun badPropNonNull(x: Int?): Int {
+internal fun badPropNonNull(x: Int?): Int {
     val f: (Int?) -> Int = { a -> val v = a?; v }
     return f(x)
 }
-fun badNextLineTrailing(): Int {
+internal fun badNextLineTrailing(): Int {
     val x = applyIt(1)
     { it + 1 }
     return x
 }
-fun applyIt(v: Int, fn: (Int) -> Int): Int = fn(v)
+internal fun applyIt(v: Int, fn: (Int) -> Int): Int = fn(v)
 )",
                  dFlow);
     YK_ASSERT_TRUE(dFlow.hasErrors());
@@ -680,11 +680,11 @@ fun applyIt(v: Int, fn: (Int) -> Int): Int = fn(v)
     // 5. defer 退出块必须失效 var 智能转换，防止联合体/可空类型混淆
     yk::DiagnosticEngine dDeferSmart("defer_smart.yk");
     compileToHir(R"(
-enum Res {
+internal enum Res {
     Ok(s: String),
     Err(code: Long)
 }
-fun boom(): String {
+internal fun boom(): String {
     var r: Res = Res.Err(1L)
     if (true) {
         defer { r = Res.Err(2L) }
@@ -700,17 +700,17 @@ fun boom(): String {
     yk::DiagnosticEngine closureDiagnostics("closures_ok.yk");
     auto hirOk = compileToHir(R"(
 @Align(64)
-struct AlignedCell(val n: Int)
+internal struct AlignedCell(internal val n: Int)
 @Align(64)
-var topAligned: AlignedCell = AlignedCell(9)
-class Holder(@Align(64) val x: Int, val cell: AlignedCell, val u: Unit)
+internal var topAligned: AlignedCell = AlignedCell(9)
+internal class Holder(@Align(64) internal val x: Int, internal val cell: AlignedCell, internal val u: Unit)
 
-val topLamProp = { x: Int? ->
+internal val topLamProp = { x: Int? ->
     val v = x?
     v + 1
 }
 
-fun testAll(): Int {
+internal fun testAll(): Int {
     val f = { x: Int? ->
         val v = x?
         v + 2
@@ -758,14 +758,14 @@ fun testAll(): Int {
     yk::DiagnosticEngine dBadAlign("bad_align.yk");
     compileToHir(R"(
 @Align(64)
-class BadCls(val x: Int)
+internal class BadCls(internal val x: Int)
 @Align(16)
-const val BAD_CONST: Int = 1
+internal const val BAD_CONST: Int = 1
 @Align(16)
-fun badFn(@Align(16) a: Int): Int = a
-struct HasComp {
+internal fun badFn(@Align(16) a: Int): Int = a
+internal struct HasComp {
     @Align(16)
-    val c: Int get() = 1
+    internal val c: Int get() = 1
 }
 )",
                  dBadAlign);
@@ -793,16 +793,16 @@ YK_TEST(external_align_and_main_frontend_checks) {
         yk::DiagnosticEngine diag("external_ok.yk");
         auto hir = compileToHir(R"(
 namespace test
-struct S16(var a: Long, var b: Long)
-struct Big24(var a: Long, var b: Long, var c: Long)
+internal struct S16(internal var a: Long, internal var b: Long)
+internal struct Big24(internal var a: Long, internal var b: Long, internal var c: Long)
 
 @External("kernel32.dll")
-fun GetLastError(): UInt
+internal fun GetLastError(): UInt
 
 @External("demo.dll", name = "demo_call")
-fun demoCall(s: S16, @Pointer opt: Big24?, @MutablePointer outVal: Int, @WideString ws: String?, @CString cs: String?): S16
+internal fun demoCall(s: S16, @Pointer opt: Big24?, @MutablePointer outVal: Int, @WideString ws: String?, @CString cs: String?): S16
 
-fun main() {
+internal fun main() {
     var v = 1
     val r = demoCall(S16(1L, 2L), null, v, "hi", "ok")
     val e = GetLastError()
@@ -829,92 +829,92 @@ fun main() {
     }
 
     // 2. @External 注解语法、位置与互斥约束
-    expectFailWith(R"(@External fun f())", "@External expects 1 or 2 arguments");
-    expectFailWith(R"(@External("") fun f())", "non-empty DLL name");
-    expectFailWith(R"(@External("a.dll", alias = "x") fun f())", "name =");
-    expectFailWith(R"(@External("a.dll") fun f() {})", "must not have a body");
-    expectFailWith(R"(@Native("x") @External("a.dll") fun f())", "cannot be both @Native and @External");
-    expectFailWith(R"(class C { @External("a.dll") fun f() })", "@External is only allowed on top-level functions");
-    expectFailWith(R"(fun outer() { @External("a.dll") fun inner() })", "@External is only allowed on top-level functions");
-    expectFailWith(R"(fun normal(@Pointer x: Int) {})", "@Pointer is only allowed on @External function parameters");
-    expectFailWith(R"(@External("a.dll") fun f(@Pointer(1) x: Int))", "@Pointer does not accept arguments");
-    expectFailWith(R"(@External("a.dll") fun f(@Pointer @MutablePointer x: Int))", "cannot combine multiple external passing attributes");
+    expectFailWith(R"(@External internal fun f())", "@External expects 1 or 2 arguments");
+    expectFailWith(R"(@External("") internal fun f())", "non-empty DLL name");
+    expectFailWith(R"(@External("a.dll", alias = "x") internal fun f())", "name =");
+    expectFailWith(R"(@External("a.dll") internal fun f() {})", "must not have a body");
+    expectFailWith(R"(@Native("x") @External("a.dll") internal fun f())", "cannot be both @Native and @External");
+    expectFailWith(R"(internal class C { @External("a.dll") internal fun f() })", "@External is only allowed on top-level functions");
+    expectFailWith(R"(internal fun outer() { @External("a.dll") fun inner() })", "@External is only allowed on top-level functions");
+    expectFailWith(R"(internal fun normal(@Pointer x: Int) {})", "@Pointer is only allowed on @External function parameters");
+    expectFailWith(R"(@External("a.dll") internal fun f(@Pointer(1) x: Int))", "@Pointer does not accept arguments");
+    expectFailWith(R"(@External("a.dll") internal fun f(@Pointer @MutablePointer x: Int))", "cannot combine multiple external passing attributes");
     // 旧缩写属性名不再保留兼容别名
-    expectFailWith(R"(@External("a.dll") fun f(@Ptr x: Int))", "unknown annotation '@Ptr'");
-    expectFailWith(R"(@External("a.dll") fun f(@MutPtr x: Int))", "unknown annotation '@MutPtr'");
-    expectFailWith(R"(@External("a.dll") fun f(@WStr x: String))", "unknown annotation '@WStr'");
-    expectFailWith(R"(@External("a.dll") fun f(@CStr x: String))", "unknown annotation '@CStr'");
+    expectFailWith(R"(@External("a.dll") internal fun f(@Ptr x: Int))", "unknown annotation '@Ptr'");
+    expectFailWith(R"(@External("a.dll") internal fun f(@MutPtr x: Int))", "unknown annotation '@MutPtr'");
+    expectFailWith(R"(@External("a.dll") internal fun f(@WStr x: String))", "unknown annotation '@WStr'");
+    expectFailWith(R"(@External("a.dll") internal fun f(@CStr x: String))", "unknown annotation '@CStr'");
 
     // 3. @External 类型禁令：裸 String、返回 String、> 16B 按值 struct、按值 InlineArray、含 GC 引用/enum/可空/class/闭包
-    expectFailWith(R"(@External("a.dll") fun f(s: String))", "raw 'String'");
-    expectFailWith(R"(@External("a.dll") fun f(s: String?))", "raw 'String'");
-    expectFailWith(R"(@External("a.dll") fun f(): String)", "cannot return 'String'");
-    expectFailWith(R"(@External("a.dll") fun f(a: InlineArray<Int, 4>))", "cannot be passed by value");
-    expectFailWith(R"(@External("a.dll") fun f(): InlineArray<Int, 4>)", "cannot return 'InlineArray'");
-    expectFailWith(R"(struct Big24(val a: Long, val b: Long, val c: Long)
-@External("a.dll") fun f(b: Big24))",
+    expectFailWith(R"(@External("a.dll") internal fun f(s: String))", "raw 'String'");
+    expectFailWith(R"(@External("a.dll") internal fun f(s: String?))", "raw 'String'");
+    expectFailWith(R"(@External("a.dll") internal fun f(): String)", "cannot return 'String'");
+    expectFailWith(R"(@External("a.dll") internal fun f(a: InlineArray<Int, 4>))", "cannot be passed by value");
+    expectFailWith(R"(@External("a.dll") internal fun f(): InlineArray<Int, 4>)", "cannot return 'InlineArray'");
+    expectFailWith(R"(internal struct Big24(internal val a: Long, internal val b: Long, internal val c: Long)
+@External("a.dll") internal fun f(b: Big24))",
                    "exceeds 16-byte limit");
-    expectFailWith(R"(struct Big24(val a: Long, val b: Long, val c: Long)
-@External("a.dll") fun f(): Big24)",
+    expectFailWith(R"(internal struct Big24(internal val a: Long, internal val b: Long, internal val c: Long)
+@External("a.dll") internal fun f(): Big24)",
                    "exceeds 16-byte");
-    expectFailWith(R"(struct HasStr(val s: String)
-@External("a.dll") fun f(@Pointer x: HasStr))",
+    expectFailWith(R"(internal struct HasStr(internal val s: String)
+@External("a.dll") internal fun f(@Pointer x: HasStr))",
                    "unsupported @Pointer parameter type");
-    expectFailWith(R"(struct Empty()
-@External("a.dll") fun f(e: Empty))",
+    expectFailWith(R"(internal struct Empty()
+@External("a.dll") internal fun f(e: Empty))",
                    "unsupported parameter type");
-    expectFailWith(R"(struct Empty()
-@External("a.dll") fun f(@Pointer e: Empty))",
+    expectFailWith(R"(internal struct Empty()
+@External("a.dll") internal fun f(@Pointer e: Empty))",
                    "unsupported @Pointer parameter type");
-    expectFailWith(R"(struct Empty()
-@External("a.dll") fun f(): Empty)",
+    expectFailWith(R"(internal struct Empty()
+@External("a.dll") internal fun f(): Empty)",
                    "unsupported return type");
-    expectFailWith(R"(enum Color { Red, Blue }
-@External("a.dll") fun f(c: Color))",
+    expectFailWith(R"(internal enum Color { Red, Blue }
+@External("a.dll") internal fun f(c: Color))",
                    "unsupported parameter type");
-    expectFailWith(R"(class Obj(val x: Int)
-@External("a.dll") fun f(o: Obj))",
+    expectFailWith(R"(internal class Obj(internal val x: Int)
+@External("a.dll") internal fun f(o: Obj))",
                    "unsupported parameter type");
-    expectFailWith(R"(@External("a.dll") fun f(x: Int?))", "unsupported parameter type");
-    expectFailWith(R"(@External("a.dll") fun f(@WideString x: Int))", "must have type 'String' or 'String?'");
-    expectFailWith(R"(@External("a.dll") fun f(@CString x: Int))", "must have type 'String' or 'String?'");
+    expectFailWith(R"(@External("a.dll") internal fun f(x: Int?))", "unsupported parameter type");
+    expectFailWith(R"(@External("a.dll") internal fun f(@WideString x: Int))", "must have type 'String' or 'String?'");
+    expectFailWith(R"(@External("a.dll") internal fun f(@CString x: Int))", "must have type 'String' or 'String?'");
 
     // 4. @MutablePointer 约束：禁止可空、禁止默认值、禁止非可写左值、禁止函数引用
-    expectFailWith(R"(@External("a.dll") fun f(@MutablePointer x: Int?))", "cannot be nullable");
-    expectFailWith(R"(@External("a.dll") fun f(@MutablePointer x: Int = 1))", "cannot have a default value");
-    expectFailWith(R"(@External("a.dll") fun f(@MutablePointer x: Int)
-fun main() { val k = 1; f(k) })",
+    expectFailWith(R"(@External("a.dll") internal fun f(@MutablePointer x: Int?))", "cannot be nullable");
+    expectFailWith(R"(@External("a.dll") internal fun f(@MutablePointer x: Int = 1))", "cannot have a default value");
+    expectFailWith(R"(@External("a.dll") internal fun f(@MutablePointer x: Int)
+internal fun main() { val k = 1; f(k) })",
                    "writable lvalue");
-    expectFailWith(R"(@External("a.dll") fun f(@MutablePointer x: Int)
-fun main() { f(123) })",
+    expectFailWith(R"(@External("a.dll") internal fun f(@MutablePointer x: Int)
+internal fun main() { f(123) })",
                    "writable lvalue");
-    expectFailWith(R"(@External("a.dll") fun f(@MutablePointer x: Int)
-fun make(): Int = 1
-fun main() { f(make()) })",
+    expectFailWith(R"(@External("a.dll") internal fun f(@MutablePointer x: Int)
+internal fun make(): Int = 1
+internal fun main() { f(make()) })",
                    "writable lvalue");
-    expectFailWith(R"(@External("a.dll") fun f(@MutablePointer x: Int)
-fun main() { val cb: (Int) -> Unit = ::f })",
+    expectFailWith(R"(@External("a.dll") internal fun f(@MutablePointer x: Int)
+internal fun main() { val cb: (Int) -> Unit = ::f })",
                    "cannot create function reference to @External function");
 
     // 5. @Align(N) 参数边界与非法位置（含局部变量与重复 @Align）
-    expectFailWith(R"(@Align(0) struct S(val x: Int))", "positive power of 2");
-    expectFailWith(R"(@Align(-16) struct S(val x: Int))", "positive power of 2");
-    expectFailWith(R"(@Align(24) struct S(val x: Int))", "positive power of 2");
-    expectFailWith(R"(@Align(8192) struct S(val x: Int))", "positive power of 2");
-    expectFailWith(R"(@Align(16) @Align(32) struct S(val x: Int))", "duplicate @Align");
-    expectFailWith(R"(fun main() { @Align(64) var localX: Int = 1; println(localX) })", "@Align is only allowed");
+    expectFailWith(R"(@Align(0) internal struct S(internal val x: Int))", "positive power of 2");
+    expectFailWith(R"(@Align(-16) internal struct S(internal val x: Int))", "positive power of 2");
+    expectFailWith(R"(@Align(24) internal struct S(internal val x: Int))", "positive power of 2");
+    expectFailWith(R"(@Align(8192) internal struct S(internal val x: Int))", "positive power of 2");
+    expectFailWith(R"(@Align(16) @Align(32) internal struct S(internal val x: Int))", "duplicate @Align");
+    expectFailWith(R"(internal fun main() { @Align(64) var localX: Int = 1; println(localX) })", "@Align is only allowed");
 
     // 6. namespace 校验与根命名空间 main 唯一性
     expectFailWith(R"(namespace other
-fun foo() {})",
+internal fun foo() {})",
                    "must start with module name 'test'");
     expectFailWith(R"(namespace test.sub
-fun main() {})",
+internal fun main() {})",
                    "only allowed in the module root namespace");
-    expectFailWith(R"(fun main() {}
-fun main(x: Int) {})",
+    expectFailWith(R"(internal fun main() {}
+internal fun main(x: Int) {})",
                    "duplicate entry point 'main'");
-    expectFailWith(R"(@External("kernel32.dll") fun main())", "cannot be @Native or @External");
+    expectFailWith(R"(@External("kernel32.dll") internal fun main())", "cannot be @Native or @External");
     expectFailWith(R"(namespace test
 namespace test.a
 fun foo() {})",
@@ -941,24 +941,24 @@ YK_TEST(delegation_and_annotations_frontend_checks) {
 
     // 1. 多接口默认方法冲突且未显式 override 必须报错
     expectFailWith(R"(
-interface A {
-    fun ping(): Int = 1
+internal interface A {
+    internal fun ping(): Int = 1
 }
-interface B {
-    fun ping(): Int = 2
+internal interface B {
+    internal fun ping(): Int = 2
 }
-class C : A, B {}
+internal class C : A, B {}
 )",
                    "multiple default implementations");
 
     // 2. struct 成员禁止使用属性委托 by
     expectFailWith(R"(
-class BoxDel(var v: Int) {
-    operator fun getValue(): Int = this.v
-    operator fun setValue(nv: Int) { this.v = nv }
+internal class BoxDel(internal var v: Int) {
+    internal operator fun getValue(): Int = this.v
+    internal operator fun setValue(nv: Int) { this.v = nv }
 }
-struct S {
-    var x: Int by BoxDel(1)
+internal struct S {
+    internal var x: Int by BoxDel(1)
 }
 )",
                    "struct");
@@ -966,28 +966,28 @@ struct S {
     // 3. @DslMarker 禁止隐式访问外层同标记接收者
     expectFailWith(R"(
 @DslMarker
-annotation class MyDsl
+internal annotation class MyDsl
 
 @MyDsl
-class Outer {
-    fun outerOnly() {}
-    fun inner(block: Inner.() -> Unit) {
+internal class Outer {
+    internal fun outerOnly() {}
+    internal fun inner(block: Inner.() -> Unit) {
         val i = Inner()
         block(i)
     }
 }
 
 @MyDsl
-class Inner {
-    fun innerOnly() {}
+internal class Inner {
+    internal fun innerOnly() {}
 }
 
-fun runOuter(block: Outer.() -> Unit) {
+internal fun runOuter(block: Outer.() -> Unit) {
     val o = Outer()
     block(o)
 }
 
-fun main() {
+internal fun main() {
     runOuter {
         inner {
             outerOnly()
@@ -999,34 +999,34 @@ fun main() {
 
     // 4. annotation class 非常量实参必须报错
     expectFailWith(R"(
-annotation class Meta(val n: Int)
-fun calc(): Int = 42
+internal annotation class Meta(internal val n: Int)
+internal fun calc(): Int = 42
 @Meta(calc())
-class Foo {}
+internal class Foo {}
 )",
                    "compile-time constant");
 
     // 5. 循环 typealias 必须报错
     expectFailWith(R"(
-typealias A = B
-typealias B = A
-fun main() { val x: A = 1 }
+internal typealias A = B
+internal typealias B = A
+internal fun main() { val x: A = 1 }
 )",
                    "cyclic typealias");
 
     // 6. 非白名单 operator fun 必须报错
     expectFailWith(R"(
-class C {
-    operator fun bogus(): Int = 1
+internal class C {
+    internal operator fun bogus(): Int = 1
 }
 )",
                    "not a supported operator name");
 
     // 7. 重载与默认参数二义性必须报错
     expectFailWith(R"(
-fun amb(x: Int, y: Int = 1): Int = x + y
-fun amb(x: Int, z: String = "a"): Int = x
-fun main() {
+internal fun amb(x: Int, y: Int = 1): Int = x + y
+internal fun amb(x: Int, z: String = "a"): Int = x
+internal fun main() {
     amb(10)
 }
 )",
@@ -1036,13 +1036,13 @@ fun main() {
     {
         yk::DiagnosticEngine diag("delegation_ann.yk");
         auto hir = compileToHir(R"(
-annotation class Info(val tag: String, val code: Int = 7)
+internal annotation class Info(internal val tag: String, internal val code: Int = 7)
 
 @Info("demo")
-class Target {}
+internal class Target {}
 
 @Info(tag = "fn", code = 9)
-fun main() {}
+internal fun main() {}
 )",
                                 diag);
         YK_ASSERT_FALSE(diag.hasErrors());
@@ -1058,12 +1058,12 @@ fun main() {}
 
     // 9. 非 mutating struct 方法内隐式 this 调用 mutating 扩展函数必须报错
     expectFailWith(R"(
-struct Pt(var x: Int) {
-    fun bad() {
+internal struct Pt(internal var x: Int) {
+    internal fun bad() {
         bump()
     }
 }
-mutating fun Pt.bump() {
+internal mutating fun Pt.bump() {
     this.x = this.x + 1
 }
 )",
@@ -1071,35 +1071,35 @@ mutating fun Pt.bump() {
 
     // 10. 接口方法重载与默认参数二义性必须报错
     expectFailWith(R"(
-interface AmbIface {
-    fun pick(a: Int, b: Int = 1): Int = a + b
-    fun pick(a: Int, c: String = "x"): Int = a
+internal interface AmbIface {
+    internal fun pick(a: Int, b: Int = 1): Int = a + b
+    internal fun pick(a: Int, c: String = "x"): Int = a
 }
-fun test(i: AmbIface): Int = i.pick(5)
+internal fun test(i: AmbIface): Int = i.pick(5)
 )",
                    "ambiguity");
 
     // 11. 成员扩展 infix fun 受 @DslMarker 跨层隐式接收者拦截
     expectFailWith(R"(
 @DslMarker
-annotation class ScopeDsl
+internal annotation class ScopeDsl
 
 @ScopeDsl
-class OuterScope {
-    infix fun String.pair(v: Int): String = "$this=$v"
-    fun inner(block: InnerScope.() -> Unit) {
+internal class OuterScope {
+    internal infix fun String.pair(v: Int): String = "$this=$v"
+    internal fun inner(block: InnerScope.() -> Unit) {
         block(InnerScope())
     }
 }
 
 @ScopeDsl
-class InnerScope {}
+internal class InnerScope {}
 
-fun runScope(block: OuterScope.() -> Unit) {
+internal fun runScope(block: OuterScope.() -> Unit) {
     block(OuterScope())
 }
 
-fun main() {
+internal fun main() {
     runScope {
         inner {
             val s = "k" pair 1
@@ -1168,30 +1168,30 @@ public inline suspend fun update(t: Table, read: suspend () -> Int): Int {
 
     // 1. 直接与间接 inline 递归必须报错
     expectFailWith(R"(
-inline fun rec(n: Int): Int = if (n <= 0) 0 else rec(n - 1)
-fun main() { rec(2) }
+internal inline fun rec(n: Int): Int = if (n <= 0) 0 else rec(n - 1)
+internal fun main() { rec(2) }
 )",
                    "recursive");
 
     expectFailWith(R"(
-inline fun a(n: Int): Int = if (n <= 0) 0 else b(n - 1)
-inline fun b(n: Int): Int = a(n)
-fun main() { a(2) }
+internal inline fun a(n: Int): Int = if (n <= 0) 0 else b(n - 1)
+internal inline fun b(n: Int): Int = a(n)
+internal fun main() { a(2) }
 )",
                    "recursive");
 
     // 隐式下标写入、复合赋值及数组的元素协议同样能构成递归
     expectFailWith(R"(
-class Table {
-    inline operator fun set(i: Int, value: Int) { this[i] = value }
+internal class Table {
+    internal inline operator fun set(i: Int, value: Int) { this[i] = value }
 }
-suspend fun update(t: Table, read: suspend () -> Int) { t[0] = read() }
+internal suspend fun update(t: Table, read: suspend () -> Int) { t[0] = read() }
 )",
                    "recursive");
     expectFailWith(R"(
-struct Count(val n: Int) {
-    inline operator fun plus(delta: Int): Count = add(delta)
-    inline fun add(delta: Int): Count {
+internal struct Count(internal val n: Int) {
+    internal inline operator fun plus(delta: Int): Count = add(delta)
+    internal inline fun add(delta: Int): Count {
         var tmp = this
         tmp += delta
         return tmp
@@ -1200,8 +1200,8 @@ struct Count(val n: Int) {
 )",
                    "recursive");
     expectFailWith(R"(
-class Key {
-    inline fun hashCode(): Int = inlineArrayOf(this).hashCode()
+internal class Key {
+    internal inline fun hashCode(): Int = inlineArrayOf(this).hashCode()
 }
 )",
                    "recursive");
@@ -1210,10 +1210,10 @@ class Key {
     {
         yk::DiagnosticEngine diag("inline_writeback.yk");
         compileToHir(R"(
-class Item(var n: Int)
-class Table(val item: Item) {
-    operator fun get(i: Int): Item = item
-    inline operator fun set(i: Int, value: Item) { this[i].n = value.n }
+internal class Item(internal var n: Int)
+internal class Table(internal val item: Item) {
+    internal operator fun get(i: Int): Item = item
+    internal inline operator fun set(i: Int, value: Item) { this[i].n = value.n }
 }
 )",
                      diag);
@@ -1229,8 +1229,8 @@ public inline fun exposed(): Int = secret()
 
     // 3. crossinline Lambda 内禁止非局部 return 与穿透它的后缀 ?
     expectFailWith(R"(
-inline fun runCross(crossinline f: () -> Unit) { f() }
-fun host(): Int {
+internal inline fun runCross(crossinline f: () -> Unit) { f() }
+internal fun host(): Int {
     runCross {
         return 1
     }
@@ -1240,8 +1240,8 @@ fun host(): Int {
                    "crossinline");
 
     expectFailWith(R"(
-inline fun runCross(crossinline f: () -> Unit) { f() }
-fun host(x: Int?): Int? {
+internal inline fun runCross(crossinline f: () -> Unit) { f() }
+internal fun host(x: Int?): Int? {
     runCross {
         val v = x?
         println(v)
@@ -1253,29 +1253,29 @@ fun host(x: Int?): Int? {
 
     // 4. B4-3：Nothing? 不得落地为变量类型、显式类型标注或泛型实参
     expectFailWith(R"(
-fun main() {
+internal fun main() {
     val x = null
 }
 )",
                    "Nothing?");
 
     expectFailWith(R"(
-fun bad(x: Nothing?) {}
+internal fun bad(x: Nothing?) {}
 )",
                    "Nothing?");
 
     // 5. AnyValue 不能作变量或参数类型，只能作泛型约束
     expectFailWith(R"(
-fun bad(x: AnyValue) {}
+internal fun bad(x: AnyValue) {}
 )",
                    "AnyValue");
 
     // 6. B3-5：同一泛型接口不能以不同实参多次实现
     expectFailWith(R"(
-interface Comp<T> { fun cmp(o: T): Int }
-class Bad : Comp<Int>, Comp<String> {
-    override fun cmp(o: Int): Int = 0
-    override fun cmp(o: String): Int = 0
+internal interface Comp<T> { internal fun cmp(o: T): Int }
+internal class Bad : Comp<Int>, Comp<String> {
+    internal override fun cmp(o: Int): Int = 0
+    internal override fun cmp(o: String): Int = 0
 }
 )",
                    "multiple times with different type arguments");
@@ -1284,9 +1284,9 @@ class Bad : Comp<Int>, Comp<String> {
     {
         yk::DiagnosticEngine diag("identity.yk");
         compileToHir(R"(
-class BoxRef<T>(val v: T)
-fun matches(a: AnyRef): Boolean = a is BoxRef<String>
-fun convert(a: AnyRef): BoxRef<String> = a as BoxRef<String>
+internal class BoxRef<T>(internal val v: T)
+internal fun matches(a: AnyRef): Boolean = a is BoxRef<String>
+internal fun convert(a: AnyRef): BoxRef<String> = a as BoxRef<String>
 )",
                      diag);
         YK_ASSERT_FALSE(diag.hasErrors());
@@ -1294,12 +1294,12 @@ fun convert(a: AnyRef): BoxRef<String> = a as BoxRef<String>
 
     // 8. Result<T, E> 后缀 ? 错误类型 E 不一致时必须报错
     expectFailWith(R"(
-enum Result<T, E> {
+internal enum Result<T, E> {
     Ok(value: T),
     Err(error: E)
 }
-fun getStr(): Result<Int, String> = Err("e")
-fun bad(): Result<Int, Int> {
+internal fun getStr(): Result<Int, String> = Err("e")
+internal fun bad(): Result<Int, Int> {
     val x = getStr()?
     return Ok(x)
 }
@@ -1308,9 +1308,9 @@ fun bad(): Result<Int, Int> {
 
     // 9. 共享引用泛型字段左值写入错误引用类型必须编译报错（严禁擦除为 AnyRef 放行）
     expectFailWith(R"(
-class Other(val n: Int)
-class Holder<T>(var v: T)
-fun main() {
+internal class Other(internal val n: Int)
+internal class Holder<T>(internal var v: T)
+internal fun main() {
     val h = Holder<String>("ok")
     h.v = Other(1)
 }
@@ -1319,12 +1319,12 @@ fun main() {
 
     // 10. 未标 noinline 的 inline 函数类型参数不得作为普通函数值返回或泄漏，未标 crossinline 不得跨非内联闭包捕获
     expectFailWith(R"(
-inline fun leak(f: () -> Unit): () -> Unit = f
+internal inline fun leak(f: () -> Unit): () -> Unit = f
 )",
                    "illegal usage of inline parameter");
 
     expectFailWith(R"(
-inline fun badCap(f: () -> Unit): () -> Unit = { f() }
+internal inline fun badCap(f: () -> Unit): () -> Unit = { f() }
 )",
                    "crossinline");
 }
@@ -1382,27 +1382,27 @@ interface BadIf {
 
     // 2. object / companion 中 const val 可用于 InlineArray 长度、@Align（含宿主类型内非限定直接引用 companion 常量）以及顶层 const val 表达式
     expectOk(R"(
-object Limits {
-    const val LEN: Int = 4
-    const val ALIGN: Int = 16
+internal object Limits {
+    internal const val LEN: Int = 4
+    internal const val ALIGN: Int = 16
 }
-class Holder {
-    companion {
-        const val DOUBLE_LEN: Int = Limits.LEN * 2
+internal class Holder {
+    internal companion {
+        internal const val DOUBLE_LEN: Int = Limits.LEN * 2
     }
 }
-struct Packet(@Align(PKT_ALIGN) var payload: InlineArray<Byte, PKT_SIZE>) {
-    companion {
-        const val PKT_ALIGN: Int = 16
-        const val PKT_SIZE: Int = 32
+internal struct Packet(@Align(PKT_ALIGN) internal var payload: InlineArray<Byte, PKT_SIZE>) {
+    internal companion {
+        internal const val PKT_ALIGN: Int = 16
+        internal const val PKT_SIZE: Int = 32
     }
 }
-const val TOP_DERIVED: Int = Holder.DOUBLE_LEN + 1
+internal const val TOP_DERIVED: Int = Holder.DOUBLE_LEN + 1
 @Align(Limits.ALIGN)
-struct AlignedBuf(var data: InlineArray<Int, TOP_DERIVED>)
-operator fun String.set(idx: Int, ch: Char) {}
-const val GREET: String = "hello"
-fun testConstNonWritableLValue() {
+internal struct AlignedBuf(internal var data: InlineArray<Int, TOP_DERIVED>)
+internal operator fun String.set(idx: Int, ch: Char) {}
+internal const val GREET: String = "hello"
+internal fun testConstNonWritableLValue() {
     GREET[0] = 'H'
 }
 )");
@@ -1410,7 +1410,7 @@ fun testConstNonWritableLValue() {
     // object 内 const val 类型不匹配仅报单条类型不匹配错误，不重报非常量表达式错误
     {
         yk::DiagnosticEngine diag("const_dup.yk");
-        (void)compileToHir("object BadObj {\n    const val N: Int = \"oops\"\n}\n", diag);
+        (void)compileToHir("internal object BadObj {\n    internal const val N: Int = \"oops\"\n}\n", diag);
         YK_ASSERT_TRUE(diag.hasErrors());
         YK_ASSERT_EQ(diag.items().size(), static_cast<size_t>(1));
         YK_ASSERT_TRUE(diag.items()[0].message.find("type mismatch in 'const val'") != std::string::npos);
@@ -1418,10 +1418,10 @@ fun testConstNonWritableLValue() {
 
     // 3. 3.2: class 与 struct 的 val 明确赋值（if/else、穷尽 when、分支缺失、重复赋值、循环赋值、委托次构造禁止再赋 val）
     expectOk(R"(
-enum Color { R, G }
-class GoodCls(flag: Boolean, c: Color) {
-    val a: Int
-    val b: Int
+internal enum Color { R, G }
+internal class GoodCls(flag: Boolean, c: Color) {
+    internal val a: Int
+    internal val b: Int
     init {
         if (flag) {
             a = 1
@@ -1434,9 +1434,9 @@ class GoodCls(flag: Boolean, c: Color) {
         }
     }
 }
-struct GoodSt {
-    val v: Int
-    constructor(flag: Boolean) {
+internal struct GoodSt {
+    internal val v: Int
+    internal constructor(flag: Boolean) {
         if (flag) {
             v = 3
         } else {
@@ -1448,8 +1448,8 @@ struct GoodSt {
 
     // 缺 else 分支导致 val 未必赋值
     expectFailWith(R"(
-class MissingElse(flag: Boolean) {
-    val a: Int
+internal class MissingElse(flag: Boolean) {
+    internal val a: Int
     init {
         if (flag) {
             a = 1
@@ -1460,9 +1460,9 @@ class MissingElse(flag: Boolean) {
                    "must be initialized");
 
     expectFailWith(R"(
-struct MissingElseSt {
-    val a: Int
-    constructor(flag: Boolean) {
+internal struct MissingElseSt {
+    internal val a: Int
+    internal constructor(flag: Boolean) {
         if (flag) {
             a = 1
         }
@@ -1473,8 +1473,8 @@ struct MissingElseSt {
 
     // 重复赋 val 报错
     expectFailWith(R"(
-class DoubleAssign {
-    val a: Int
+internal class DoubleAssign {
+    internal val a: Int
     init {
         a = 1
         a = 2
@@ -1485,9 +1485,9 @@ class DoubleAssign {
 
     // 循环内赋 val 报错
     expectFailWith(R"(
-struct LoopAssign {
-    val a: Int
-    constructor(n: Int) {
+internal struct LoopAssign {
+    internal val a: Int
+    internal constructor(n: Int) {
         var i = 0
         while (i < n) {
             a = i
@@ -1500,8 +1500,8 @@ struct LoopAssign {
 
     // 委托 : this(...) 的次构造体禁止篡改 val 字段
     expectFailWith(R"(
-class DelegatingCtor(val x: Int) {
-    constructor() : this(1) {
+internal class DelegatingCtor(internal val x: Int) {
+    internal constructor() : this(1) {
         x = 2
     }
 }
@@ -1566,19 +1566,19 @@ YK_TEST(zeroed_and_inline_array_checks) {
 
     // 1. 合法零值初始化（含基本类型、可空引用/值、递归合法 struct、InlineArray<T, N>() 与泛型共享视图）
     expectOk(R"(
-struct Vec2(val x: Double, var y: Double)
-struct Wrapper(val v: Vec2, var note: String?, val opt: Int?) {
-    companion {
-        fun makeZero(): Wrapper = zeroed()
+internal struct Vec2(internal val x: Double, internal var y: Double)
+internal struct Wrapper(internal val v: Vec2, internal var note: String?, internal val opt: Int?) {
+    internal companion {
+        internal fun makeZero(): Wrapper = zeroed()
     }
 }
-struct WithPriv(private val s: Int) {
-    companion {
-        fun make(): WithPriv = zeroed()
+internal struct WithPriv(private val s: Int) {
+    internal companion {
+        internal fun make(): WithPriv = zeroed()
     }
 }
-struct GenBox<T>(val item: T)
-fun main() {
+internal struct GenBox<T>(internal val item: T)
+internal fun main() {
     val a: Int = zeroed()
     val b = zeroed<Boolean>()
     val c: String? = zeroed()
@@ -1597,9 +1597,9 @@ fun main() {
     {
         yk::DiagnosticEngine diagZero("zfold.yk");
         auto hirZero = compileToHir(R"(
-fun testFold(): InlineArray<Int, 4> = InlineArray<Int, 4> { 0 }
-fun testFloatZero(): InlineArray<Double, 4> = InlineArray<Double, 4> { 0.0 }
-fun testNegFloatZero(): InlineArray<Double, 4> = InlineArray<Double, 4> { -0.0 }
+internal fun testFold(): InlineArray<Int, 4> = InlineArray<Int, 4> { 0 }
+internal fun testFloatZero(): InlineArray<Double, 4> = InlineArray<Double, 4> { 0.0 }
+internal fun testNegFloatZero(): InlineArray<Double, 4> = InlineArray<Double, 4> { -0.0 }
 )",
                                     diagZero);
         YK_ASSERT_FALSE(diagZero.hasErrors());
@@ -1632,24 +1632,24 @@ fun testNegFloatZero(): InlineArray<Double, 4> = InlineArray<Double, 4> { -0.0 }
     }
 
     // 3. zeroed<T>() / InlineArray<T, N>() 静态拦截矩阵
-    expectFailWith("fun main() { val s = zeroed<String>() }", "not zero-initializable");
-    expectFailWith("class C(val x: Int)\nfun main() { val c = zeroed<C>() }", "not zero-initializable");
-    expectFailWith("enum E { A, B }\nfun main() { val e = zeroed<E>() }", "not zero-initializable");
-    expectFailWith("struct S(val x: Int) { init {} }\nfun main() { val s = zeroed<S>() }", "'init' block");
-    expectFailWith("struct S(val x: Int = 5)\nfun main() { val s = zeroed<S>() }", "default value");
-    expectFailWith("struct S { var x: Int = 5 }\nfun main() { val s = zeroed<S>() }", "default value");
-    expectFailWith("struct S { val x: Int\n constructor(v: Int) { x = v } }\nfun main() { val s = zeroed<S>() }", "no accessible primary constructor");
-    expectFailWith("struct S(guard: String, val x: Int)\nfun main() { val s = zeroed<S>() }", "non-field primary constructor parameter");
-    expectFailWith("struct S(val a: Int, private val secret: Int)\nfun main() { val s = zeroed<S>() }", "is not visible at call site");
-    expectFailWith("struct S(val s: String)\nfun main() { val x = InlineArray<S, 4>() }", "not zero-initializable");
-    expectFailWith("struct GenBox<T>(val item: T)\nfun main() { val b = zeroed<GenBox<String>>() }", "not zero-initializable");
-    expectFailWith("fun <T> mk(): T = zeroed()", "concrete zero-initializable type");
-    expectFailWith("fun <T> mk(): T = zeroed<T>()\nfun main() { val x = mk<Int>() }", "unconstrained type parameter");
-    expectFailWith("fun <T> mkArr(): InlineArray<T, 2> = InlineArray<T, 2>()\nfun main() { val x = mkArr<Int>() }", "unconstrained type parameter");
-    expectOk("fun <T> mkOpt(): T? = zeroed()\nfun <T> mkWrapOpt(): GenBox<T?> = zeroed()\nstruct GenBox<T>(val x: T)\nfun main() { val a = mkOpt<String>(); val b = mkWrapOpt<Int>() }");
-    expectFailWith("fun main() { val x = zeroed<Int>(1) }", "0 arguments");
-    expectFailWith("fun main() { val x = zeroed() }", "infer type argument");
-    expectFailWith("fun main() { rawArrayClear(1, 0, 1) }", "only accessible inside module 'std'");
+    expectFailWith("internal fun main() { val s = zeroed<String>() }", "not zero-initializable");
+    expectFailWith("internal class C(internal val x: Int)\ninternal fun main() { val c = zeroed<C>() }", "not zero-initializable");
+    expectFailWith("internal enum E { A, B }\ninternal fun main() { val e = zeroed<E>() }", "not zero-initializable");
+    expectFailWith("internal struct S(internal val x: Int) { init {} }\ninternal fun main() { val s = zeroed<S>() }", "'init' block");
+    expectFailWith("internal struct S(internal val x: Int = 5)\ninternal fun main() { val s = zeroed<S>() }", "default value");
+    expectFailWith("internal struct S { internal var x: Int = 5 }\ninternal fun main() { val s = zeroed<S>() }", "default value");
+    expectFailWith("internal struct S { internal val x: Int\n internal constructor(v: Int) { x = v } }\ninternal fun main() { val s = zeroed<S>() }", "no accessible primary constructor");
+    expectFailWith("internal struct S(guard: String, internal val x: Int)\ninternal fun main() { val s = zeroed<S>() }", "non-field primary constructor parameter");
+    expectFailWith("internal struct S(internal val a: Int, private val secret: Int)\ninternal fun main() { val s = zeroed<S>() }", "is not visible at call site");
+    expectFailWith("internal struct S(internal val s: String)\ninternal fun main() { val x = InlineArray<S, 4>() }", "not zero-initializable");
+    expectFailWith("internal struct GenBox<T>(internal val item: T)\ninternal fun main() { val b = zeroed<GenBox<String>>() }", "not zero-initializable");
+    expectFailWith("internal fun <T> mk(): T = zeroed()", "concrete zero-initializable type");
+    expectFailWith("internal fun <T> mk(): T = zeroed<T>()\ninternal fun main() { val x = mk<Int>() }", "unconstrained type parameter");
+    expectFailWith("internal fun <T> mkArr(): InlineArray<T, 2> = InlineArray<T, 2>()\ninternal fun main() { val x = mkArr<Int>() }", "unconstrained type parameter");
+    expectOk("internal fun <T> mkOpt(): T? = zeroed()\ninternal fun <T> mkWrapOpt(): GenBox<T?> = zeroed()\ninternal struct GenBox<T>(internal val x: T)\ninternal fun main() { val a = mkOpt<String>(); val b = mkWrapOpt<Int>() }");
+    expectFailWith("internal fun main() { val x = zeroed<Int>(1) }", "0 arguments");
+    expectFailWith("internal fun main() { val x = zeroed() }", "infer type argument");
+    expectFailWith("internal fun main() { rawArrayClear(1, 0, 1) }", "only accessible inside module 'std'");
 
     // 4. 同模块跨文件 private struct 主构造器不可绕过
     {
@@ -1660,7 +1660,7 @@ private struct Secret(public val x: Int)
         std::string fB = R"(
 namespace m.b
 import m.a.*
-fun main() { val s: m.a.Secret = zeroed() }
+internal fun main() { val s: m.a.Secret = zeroed() }
 )";
         yk::DiagnosticEngine diag("a.yk");
         yk::Lexer lexA(fA, diag);
@@ -1726,9 +1726,9 @@ YK_TEST(array_frontend_checks) {
 
     // 1. Array<T>(size) 零初始化边界约束与 struct 可见性规则
     expectOk(R"(
-struct GoodS(val x: Int, var tag: String?)
-enum Tok { Empty, Val(n: Int) }
-fun main() {
+internal struct GoodS(internal val x: Int, internal var tag: String?)
+internal enum Tok { Empty, Val(n: Int) }
+internal fun main() {
     val a = Array<Int>(4)
     val b = Array<Int?>(3)
     val c = Array<String?>(2)
@@ -1737,19 +1737,19 @@ fun main() {
     val f: Array<Int> = Array(2)
 }
 )");
-    expectFailWith("fun main() { val a = Array<String>(3) }", "zero-initializable");
-    expectFailWith("class Foo(val x: Int)\nfun main() { val a = Array<Foo>(2) }", "zero-initializable");
-    expectFailWith("struct BadDef(val x: Int = 1)\nfun main() { val a = Array<BadDef>(2) }", "default value");
-    expectFailWith("struct BadPriv(val x: Int, private val s: Int)\nfun main() { val a = Array<BadPriv>(2) }", "is not visible");
-    expectFailWith("fun <T> mk(n: Int): Array<T> = Array<T>(n)", "unconstrained type parameter");
-    expectFailWith("fun <T> mk(n: Int): Array<T> = Array<T>(n)\nfun main() { val x = mk<Int>(2) }", "unconstrained type parameter");
-    expectFailWith("fun <T> mkBare(n: Int): Array<T> = Array(n)\nfun main() { val x = mkBare<Int>(2) }", "unconstrained type parameter");
-    expectFailWith("fun <T> mkLocal(n: Int): Array<T> { val a: Array<T> = Array(n); return a }\nfun main() { val x = mkLocal<Int>(2) }", "unconstrained type parameter");
-    expectOk("fun <T> mkOpt(n: Int): Array<T?> = Array<T?>(n)\nfun main() { val x = mkOpt<String>(2) }");
+    expectFailWith("internal fun main() { val a = Array<String>(3) }", "zero-initializable");
+    expectFailWith("internal class Foo(internal val x: Int)\ninternal fun main() { val a = Array<Foo>(2) }", "zero-initializable");
+    expectFailWith("internal struct BadDef(internal val x: Int = 1)\ninternal fun main() { val a = Array<BadDef>(2) }", "default value");
+    expectFailWith("internal struct BadPriv(internal val x: Int, private val s: Int)\ninternal fun main() { val a = Array<BadPriv>(2) }", "is not visible");
+    expectFailWith("internal fun <T> mk(n: Int): Array<T> = Array<T>(n)", "unconstrained type parameter");
+    expectFailWith("internal fun <T> mk(n: Int): Array<T> = Array<T>(n)\ninternal fun main() { val x = mk<Int>(2) }", "unconstrained type parameter");
+    expectFailWith("internal fun <T> mkBare(n: Int): Array<T> = Array(n)\ninternal fun main() { val x = mkBare<Int>(2) }", "unconstrained type parameter");
+    expectFailWith("internal fun <T> mkLocal(n: Int): Array<T> { val a: Array<T> = Array(n); return a }\ninternal fun main() { val x = mkLocal<Int>(2) }", "unconstrained type parameter");
+    expectOk("internal fun <T> mkOpt(n: Int): Array<T?> = Array<T?>(n)\ninternal fun main() { val x = mkOpt<String>(2) }");
 
     // 2. lambda 构造、emptyArray、arrayOf、只读 List 协变/不变性与 erased is/as 检查
     expectOk(R"(
-fun main() {
+internal fun main() {
     val a = Array(4) { i -> i * 2 }
     val e1 = emptyArray<String>()
     val e2: Array<Int> = emptyArray()
@@ -1760,14 +1760,14 @@ fun main() {
     val chk2 = (iList is Array<Int>)
 }
 )");
-    expectOk("fun main() { val a: AnyRef = arrayOf(\"x\"); val matched = a is Array<String> }");
-    expectFailWith("fun main() { val r = ::Array }", "function reference");
-    expectFailWith("fun main() { val r = ::arrayOf }", "function reference");
-    expectFailWith("fun main() { val r = ::emptyArray }", "function reference");
-    expectFailWith("fun main() { val r = rawAllocArray<Int>(2) }", "only accessible inside module 'std'");
-    expectFailWith("fun main() { val a = arrayOf(1); val r = rawAsRawArray(a) }", "only accessible inside module 'std'");
-    expectFailWith("fun main() { val e = emptyArray() }", "infer element type");
-    expectFailWith("fun main() { val a = Array<Int>(-1, \"bad\") }", "Array initializer");
+    expectOk("internal fun main() { val a: AnyRef = arrayOf(\"x\"); val matched = a is Array<String> }");
+    expectFailWith("internal fun main() { val r = ::Array }", "function reference");
+    expectFailWith("internal fun main() { val r = ::arrayOf }", "function reference");
+    expectFailWith("internal fun main() { val r = ::emptyArray }", "function reference");
+    expectFailWith("internal fun main() { val r = rawAllocArray<Int>(2) }", "only accessible inside module 'std'");
+    expectFailWith("internal fun main() { val a = arrayOf(1); val r = rawAsRawArray(a) }", "only accessible inside module 'std'");
+    expectFailWith("internal fun main() { val e = emptyArray() }", "infer element type");
+    expectFailWith("internal fun main() { val a = Array<Int>(-1, \"bad\") }", "Array initializer");
 }
 
 YK_TEST(slice_frontend_checks) {
@@ -1829,11 +1829,11 @@ YK_TEST(slice_frontend_checks) {
 
     // 正向：零拷贝 @Pointer / @MutablePointer 缓冲、Slice 零值、String 比较与 Float/Double 位转换
     expectOk(R"(
-@External("yk_ext_test.dll") fun f1(@Pointer a: Array<Int>?): Int
-@External("yk_ext_test.dll") fun f2(@Pointer s: Slice<UByte>?): Int
-@External("yk_ext_test.dll") fun f3(@MutablePointer a: Array<Int>?): Int
-@External("yk_ext_test.dll") fun f4(@MutablePointer ms: MutableSlice<Long>?): Int
-fun main() {
+@External("yk_ext_test.dll") internal fun f1(@Pointer a: Array<Int>?): Int
+@External("yk_ext_test.dll") internal fun f2(@Pointer s: Slice<UByte>?): Int
+@External("yk_ext_test.dll") internal fun f3(@MutablePointer a: Array<Int>?): Int
+@External("yk_ext_test.dll") internal fun f4(@MutablePointer ms: MutableSlice<Long>?): Int
+internal fun main() {
     val al = ArrayList<Int>(4)
     val s1 = al.asSlice()
     val s2 = al.asMutableSlice()
@@ -1846,40 +1846,40 @@ fun main() {
 )");
 
     // 负向 1：非零值合法元素的 ArrayList 禁止取零拷贝切片
-    expectFailWith("fun main() { val al = ArrayList<String>(2); val s = al.asSlice() }", "ArrayList.asSlice() requires zero-initializable element type");
-    expectFailWith("fun main() { val al = ArrayList<String>(2); val s = al.asMutableSlice() }", "ArrayList.asMutableSlice() requires zero-initializable element type");
-    expectFailWith("struct WithDef(val x: Int = 1)\nfun main() { val al = ArrayList<WithDef>(2); val s = al.slice() }", "ArrayList.slice() requires zero-initializable element type");
-    expectFailWith("struct WithInit(val x: Int) { init {} }\nfun main() { val al = ArrayList<WithInit>(2); val s = al.mutableSlice() }", "ArrayList.mutableSlice() requires zero-initializable element type");
-    expectFailWith("fun main() { val al = ArrayList<String>(2); val f = al::asSlice }", "ArrayList.asSlice() requires zero-initializable element type");
-    expectFailWith("fun main() { val al = ArrayList<String>(2); val f: (Int, Int) -> Slice<String> = al::asSlice }", "ArrayList.asSlice() requires zero-initializable element type");
-    expectFailWith("fun main() { val al = ArrayList<String>(2); val f: (Int, Int) -> MutableSlice<String> = al::asMutableSlice }", "ArrayList.asMutableSlice() requires zero-initializable element type");
-    expectFailWith("fun main() { val f: (ArrayList<String>, Int, Int) -> Slice<String> = ArrayList<String>::slice }", "ArrayList.slice() requires zero-initializable element type");
-    expectFailWith("fun main() { val f: (ArrayList<String>, Int, Int) -> MutableSlice<String> = ArrayList<String>::mutableSlice }", "ArrayList.mutableSlice() requires zero-initializable element type");
+    expectFailWith("internal fun main() { val al = ArrayList<String>(2); val s = al.asSlice() }", "ArrayList.asSlice() requires zero-initializable element type");
+    expectFailWith("internal fun main() { val al = ArrayList<String>(2); val s = al.asMutableSlice() }", "ArrayList.asMutableSlice() requires zero-initializable element type");
+    expectFailWith("internal struct WithDef(internal val x: Int = 1)\ninternal fun main() { val al = ArrayList<WithDef>(2); val s = al.slice() }", "ArrayList.slice() requires zero-initializable element type");
+    expectFailWith("internal struct WithInit(internal val x: Int) { init {} }\ninternal fun main() { val al = ArrayList<WithInit>(2); val s = al.mutableSlice() }", "ArrayList.mutableSlice() requires zero-initializable element type");
+    expectFailWith("internal fun main() { val al = ArrayList<String>(2); val f = al::asSlice }", "ArrayList.asSlice() requires zero-initializable element type");
+    expectFailWith("internal fun main() { val al = ArrayList<String>(2); val f: (Int, Int) -> Slice<String> = al::asSlice }", "ArrayList.asSlice() requires zero-initializable element type");
+    expectFailWith("internal fun main() { val al = ArrayList<String>(2); val f: (Int, Int) -> MutableSlice<String> = al::asMutableSlice }", "ArrayList.asMutableSlice() requires zero-initializable element type");
+    expectFailWith("internal fun main() { val f: (ArrayList<String>, Int, Int) -> Slice<String> = ArrayList<String>::slice }", "ArrayList.slice() requires zero-initializable element type");
+    expectFailWith("internal fun main() { val f: (ArrayList<String>, Int, Int) -> MutableSlice<String> = ArrayList<String>::mutableSlice }", "ArrayList.mutableSlice() requires zero-initializable element type");
 
     // 负向 2：Slice 只读写入拦截 + 不可通过 zeroed 绕过非空 Array 与 init 约束
-    expectFailWith("fun main() { val s = arrayOf(1, 2).asSlice(); s[0] = 3 }", "operator fun set");
-    expectFailWith("fun main() { val s = zeroed<Slice<Int>>() }", "cannot be zero-initialized");
-    expectFailWith("fun main() { val s = zeroed<MutableSlice<Int>>() }", "cannot be zero-initialized");
-    expectFailWith("fun main() { val s = zeroed<Slice<String>>() }", "cannot be zero-initialized");
-    expectFailWith("fun main() { val s = zeroed<MutableSlice<String>>() }", "cannot be zero-initialized");
+    expectFailWith("internal fun main() { val s = arrayOf(1, 2).asSlice(); s[0] = 3 }", "operator fun set");
+    expectFailWith("internal fun main() { val s = zeroed<Slice<Int>>() }", "cannot be zero-initialized");
+    expectFailWith("internal fun main() { val s = zeroed<MutableSlice<Int>>() }", "cannot be zero-initialized");
+    expectFailWith("internal fun main() { val s = zeroed<Slice<String>>() }", "cannot be zero-initialized");
+    expectFailWith("internal fun main() { val s = zeroed<MutableSlice<String>>() }", "cannot be zero-initialized");
 
     // 负向 3：@External @Pointer / @MutablePointer 与切片/数组元素限制及函数引用拦截
-    expectFailWith("@External(\"foo.dll\") fun bad(@Pointer s: MutableSlice<Int>): Int", "cannot use 'MutableSlice'");
-    expectFailWith("@External(\"foo.dll\") fun bad(@MutablePointer s: Slice<Int>): Int", "cannot use read-only 'Slice'");
-    expectFailWith("@External(\"foo.dll\") fun bad(@Pointer a: Array<String>): Int", "unsupported @Pointer array element type");
-    expectFailWith("@External(\"foo.dll\") fun bad(@Pointer s: Slice<String>): Int", "unsupported @Pointer slice element type");
-    expectFailWith("class Box(val x: Int)\n@External(\"foo.dll\") fun bad(@MutablePointer a: Array<Box>): Int", "unsupported @MutablePointer array element type");
-    expectFailWith("class Box(val x: Int)\n@External(\"foo.dll\") fun bad(@MutablePointer s: MutableSlice<Box>): Int", "unsupported @MutablePointer slice element type");
-    expectFailWith("@External(\"foo.dll\") fun mutS(@MutablePointer s: MutableSlice<Int>): Int\nfun main() { val r = ::mutS }", "cannot create function reference to @External function");
-    expectFailWith("@External(\"foo.dll\") fun mutA(@MutablePointer a: Array<Int>?): Int\nfun main() { val r = ::mutA }", "cannot create function reference to @External function");
+    expectFailWith("@External(\"foo.dll\") internal fun bad(@Pointer s: MutableSlice<Int>): Int", "cannot use 'MutableSlice'");
+    expectFailWith("@External(\"foo.dll\") internal fun bad(@MutablePointer s: Slice<Int>): Int", "cannot use read-only 'Slice'");
+    expectFailWith("@External(\"foo.dll\") internal fun bad(@Pointer a: Array<String>): Int", "unsupported @Pointer array element type");
+    expectFailWith("@External(\"foo.dll\") internal fun bad(@Pointer s: Slice<String>): Int", "unsupported @Pointer slice element type");
+    expectFailWith("internal class Box(internal val x: Int)\n@External(\"foo.dll\") internal fun bad(@MutablePointer a: Array<Box>): Int", "unsupported @MutablePointer array element type");
+    expectFailWith("internal class Box(internal val x: Int)\n@External(\"foo.dll\") internal fun bad(@MutablePointer s: MutableSlice<Box>): Int", "unsupported @MutablePointer slice element type");
+    expectFailWith("@External(\"foo.dll\") internal fun mutS(@MutablePointer s: MutableSlice<Int>): Int\ninternal fun main() { val r = ::mutS }", "cannot create function reference to @External function");
+    expectFailWith("@External(\"foo.dll\") internal fun mutA(@MutablePointer a: Array<Int>?): Int\ninternal fun main() { val r = ::mutA }", "cannot create function reference to @External function");
 
     // 负向 4：旧互操作缩写属性彻底移除 + Comparable 约束拦截
-    expectFailWith("@External(\"foo.dll\") fun old1(@Ptr x: Int): Int", "unknown annotation");
-    expectFailWith("@External(\"foo.dll\") fun old2(@MutPtr x: Int): Int", "unknown annotation");
-    expectFailWith("@External(\"foo.dll\") fun old3(@WStr s: String?): Int", "unknown annotation");
-    expectFailWith("@External(\"foo.dll\") fun old4(@CStr s: String?): Int", "unknown annotation");
-    expectFailWith("class NotComp(val x: Int)\nfun <T : Comparable<T>> checkC(x: T) {}\nfun main() { checkC(NotComp(1)) }", "does not satisfy constraint");
-    expectFailWith("fun main() { val ok = (arrayOf(1) < arrayOf(2)) }", "operator fun compareTo");
+    expectFailWith("@External(\"foo.dll\") internal fun old1(@Ptr x: Int): Int", "unknown annotation");
+    expectFailWith("@External(\"foo.dll\") internal fun old2(@MutPtr x: Int): Int", "unknown annotation");
+    expectFailWith("@External(\"foo.dll\") internal fun old3(@WStr s: String?): Int", "unknown annotation");
+    expectFailWith("@External(\"foo.dll\") internal fun old4(@CStr s: String?): Int", "unknown annotation");
+    expectFailWith("internal class NotComp(internal val x: Int)\ninternal fun <T : Comparable<T>> checkC(x: T) {}\ninternal fun main() { checkC(NotComp(1)) }", "does not satisfy constraint");
+    expectFailWith("internal fun main() { val ok = (arrayOf(1) < arrayOf(2)) }", "operator fun compareTo");
 }
 
 YK_TEST(interface_override_contract_diagnostics) {
@@ -1899,35 +1899,35 @@ YK_TEST(interface_override_contract_diagnostics) {
         reject(withDefault + "class C : A { override " + prefix + "fun read(x: Int = 22): Int = x }", "cannot declare a default argument");
         reject(withDefault + "interface C : A { override " + prefix + "fun read(x: Int = 11): Int }", "cannot declare a default argument");
     }
-    reject("interface A<T> { fun f(): T }\ninterface B : A<Int> { override fun f(): String }", mismatch);
-    reject("interface A<T> { fun f(): T }\ninterface B<X, Y> : A<X> { override fun f(): Y }", mismatch);
-    reject("interface A<T> { fun f(x: T): T }\ninterface B<X> : A<X> { override fun f(x: X) = \"bad\" }", mismatch);
-    reject("interface A { fun f(): AnyRef }\ninterface B : A { override fun f(): String }", mismatch);
-    reject("interface A<T> { fun f(): T }\nclass B<X, Y>(val y: Y) : A<X> { override fun f() = y }", mismatch);
-    reject("interface A { fun f(): () -> Int }\ninterface B : A { override fun f(): suspend () -> Int }", mismatch);
-    reject("interface A { fun f(x: Int): Int }\ninterface B : A { override fun f(x: Int = 1): Int }", "cannot declare a default argument");
-    const std::string two = "interface A { fun f(x: Int = 1): Int }\ninterface B { fun f(y: Int = 1): Int }\n";
-    reject(two + "interface C : A, B", "multiple inherited default arguments");
-    reject(two + "class C : B, A { override fun f(z: Int): Int = z }", "multiple inherited default arguments");
-    reject("interface A { fun f(x: Int = 1): Int }\ninterface B { fun f(x: Int): Int = x }\nclass C : A, B\nclass D : B\nfun call(): Int = D().f()", "no overload");
-    reject("interface A { fun f(x: Int, y: Int = 1): Int }\ninterface B { fun f(x: Int = 2, y: Int): Int }\ninterface C : A, B\nfun call(a: A): Int = a.f()", "no overload");
+    reject("internal interface A<T> { internal fun f(): T }\ninternal interface B : A<Int> { internal override fun f(): String }", mismatch);
+    reject("internal interface A<T> { internal fun f(): T }\ninternal interface B<X, Y> : A<X> { internal override fun f(): Y }", mismatch);
+    reject("internal interface A<T> { internal fun f(x: T): T }\ninternal interface B<X> : A<X> { internal override fun f(x: X) = \"bad\" }", mismatch);
+    reject("internal interface A { internal fun f(): AnyRef }\ninternal interface B : A { internal override fun f(): String }", mismatch);
+    reject("internal interface A<T> { internal fun f(): T }\ninternal class B<X, Y>(internal val y: Y) : A<X> { internal override fun f() = y }", mismatch);
+    reject("internal interface A { internal fun f(): () -> Int }\ninternal interface B : A { internal override fun f(): suspend () -> Int }", mismatch);
+    reject("internal interface A { internal fun f(x: Int): Int }\ninternal interface B : A { internal override fun f(x: Int = 1): Int }", "cannot declare a default argument");
+    const std::string two = "internal interface A { internal fun f(x: Int = 1): Int }\ninternal interface B { internal fun f(y: Int = 1): Int }\n";
+    reject(two + "internal interface C : A, B", "multiple inherited default arguments");
+    reject(two + "internal class C : B, A { internal override fun f(z: Int): Int = z }", "multiple inherited default arguments");
+    reject("internal interface A { internal fun f(x: Int = 1): Int }\ninternal interface B { internal fun f(x: Int): Int = x }\ninternal class C : A, B\ninternal class D : B\ninternal fun call(): Int = D().f()", "no overload");
+    reject("internal interface A { internal fun f(x: Int, y: Int = 1): Int }\ninternal interface B { internal fun f(x: Int = 2, y: Int): Int }\ninternal interface C : A, B\ninternal fun call(a: A): Int = a.f()", "no overload");
 }
 
 YK_TEST(interface_vararg_dispatch_and_references) {
     const std::string src = R"(
-typealias Item = Int
-interface Count { operator fun invoke(vararg xs: Item): Int }
-interface Left : Count
-interface Right : Count { override fun invoke(vararg xs: Int): Int }
-interface Both : Left, Right
-class Counter : Both { override fun invoke(vararg xs: Int): Int = xs.size }
-class Delegate(source: Count) : Count by source
-interface Combine {
-    fun combine(seed: Int = 1, vararg xs: Int, finish: (Int) -> Int): Int = finish(seed + xs.size)
-    fun count(): Int = combine(1, 2, 3) { it }
+internal typealias Item = Int
+internal interface Count { internal operator fun invoke(vararg xs: Item): Int }
+internal interface Left : Count
+internal interface Right : Count { internal override fun invoke(vararg xs: Int): Int }
+internal interface Both : Left, Right
+internal class Counter : Both { internal override fun invoke(vararg xs: Int): Int = xs.size }
+internal class Delegate(source: Count) : Count by source
+internal interface Combine {
+    internal fun combine(seed: Int = 1, vararg xs: Int, finish: (Int) -> Int): Int = finish(seed + xs.size)
+    internal fun count(): Int = combine(1, 2, 3) { it }
 }
-class Inherited : Combine
-fun run(c: Both, v: Combine): Int {
+internal class Inherited : Combine
+internal fun run(c: Both, v: Combine): Int {
     val closed: (List<Int>) -> Int = c::invoke
     val unbound: (Count, List<Int>) -> Int = Count::invoke
     val items = arrayOf(1, 2)
@@ -1936,15 +1936,15 @@ fun run(c: Both, v: Combine): Int {
     return a + b + closed(items) + unbound(c, items)
 }
 
-interface BucketStep<T> { suspend operator fun invoke(vararg xs: T): Int }
-fun interface BucketJob<T> : BucketStep<T>
-class Adapter<T>(job: BucketJob<T>) : BucketJob<T> by job
-class Worker {
-    suspend fun <T> count(vararg xs: T): Int = xs.size
+internal interface BucketStep<T> { internal suspend operator fun invoke(vararg xs: T): Int }
+internal fun interface BucketJob<T> : BucketStep<T>
+internal class Adapter<T>(job: BucketJob<T>) : BucketJob<T> by job
+internal class Worker {
+    internal suspend fun <T> count(vararg xs: T): Int = xs.size
 }
-suspend fun <T> total(vararg xs: T): Int = xs.size
-suspend fun consume(xs: List<String>): Int = xs.size
-suspend fun work(worker: Worker): Int {
+internal suspend fun <T> total(vararg xs: T): Int = xs.size
+internal suspend fun consume(xs: List<String>): Int = xs.size
+internal suspend fun work(worker: Worker): Int {
     val job: BucketJob<String> = ::consume
     val other: BucketJob<String> = { xs -> consume(xs) }
     val closed: suspend (List<String>) -> Int = job::invoke
@@ -1983,17 +1983,17 @@ YK_TEST(interface_vararg_contract_diagnostics) {
         if (!diag.hasErrors() || !std::ranges::any_of(diag.items(), [&](const auto& item) { return item.message.find(message) != std::string::npos; }))
             throw yk::test::TestFailure("expected '" + message + "' for " + src + (diag.items().empty() ? "" : " but got " + diag.items().front().message));
     };
-    reject("interface A { fun f(vararg xs: Int): Int }\nclass B : A { override fun f(xs: List<Int>): Int = xs.size }", "must preserve the vararg");
-    reject("interface A { suspend fun f(xs: List<Int>): Int }\nclass B : A { override suspend fun f(vararg xs: Int): Int = xs.size }", "must preserve the vararg");
-    reject("interface A<T> { fun f(vararg xs: T): Int }\ninterface B : A<String> { override fun f(xs: List<String>): Int }", "must preserve the vararg");
-    reject("interface A { fun f(vararg xs: Int): Int }\ninterface B : A { override fun f(vararg xs: String): Int }", "vararg position and element type");
-    const std::string bases = "interface A { fun f(vararg xs: Int): Int }\ninterface B { fun f(xs: List<Int>): Int = xs.size }\n";
-    reject(bases + "interface C : A, B", "incompatible inherited vararg");
-    reject(bases + "class C : A, B", "incompatible inherited vararg");
-    reject("interface A { fun f(vararg a: Int, vararg b: Int) }", "at most one 'vararg'");
-    reject("interface A { suspend fun f(vararg xs: Int = 1) }", "'vararg' parameter cannot have a default value");
-    reject("interface A { fun f(vararg xs: Int, y: Int) }", "immediately precede a trailing function");
-    reject("interface A { infix fun f(vararg xs: Int) }", "'infix' function cannot have a 'vararg'");
+    reject("internal interface A { internal fun f(vararg xs: Int): Int }\ninternal class B : A { internal override fun f(xs: List<Int>): Int = xs.size }", "must preserve the vararg");
+    reject("internal interface A { internal suspend fun f(xs: List<Int>): Int }\ninternal class B : A { internal override suspend fun f(vararg xs: Int): Int = xs.size }", "must preserve the vararg");
+    reject("internal interface A<T> { internal fun f(vararg xs: T): Int }\ninternal interface B : A<String> { internal override fun f(xs: List<String>): Int }", "must preserve the vararg");
+    reject("internal interface A { internal fun f(vararg xs: Int): Int }\ninternal interface B : A { internal override fun f(vararg xs: String): Int }", "vararg position and element type");
+    const std::string bases = "internal interface A { internal fun f(vararg xs: Int): Int }\ninternal interface B { internal fun f(xs: List<Int>): Int = xs.size }\n";
+    reject(bases + "internal interface C : A, B", "incompatible inherited vararg");
+    reject(bases + "internal class C : A, B", "incompatible inherited vararg");
+    reject("internal interface A { internal fun f(vararg a: Int, vararg b: Int) }", "at most one 'vararg'");
+    reject("internal interface A { internal suspend fun f(vararg xs: Int = 1) }", "'vararg' parameter cannot have a default value");
+    reject("internal interface A { internal fun f(vararg xs: Int, y: Int) }", "immediately precede a trailing function");
+    reject("internal interface A { internal infix fun f(vararg xs: Int) }", "'infix' function cannot have a 'vararg'");
 }
 
 YK_TEST(std_ffi_frontend_checks) {
@@ -2050,16 +2050,16 @@ YK_TEST(std_ffi_frontend_checks) {
     };
 
     // 1. std.ffi 命名空间默认不可见；显式导入方可使用，且不污染根 std
-    expectFail("fun main() { val x = memScope { 1 } }");
-    expectFail("fun main(): String? = readCString(0)");
-    expectFail("fun main(): String? = readWideString(0)");
-    expectFail("fun main(): Array<UByte> = readBytes(0, 0)");
-    expectFail("fun main() { writeBytes(0, emptyArray<UByte>()) }");
+    expectFail("internal fun main() { val x = memScope { 1 } }");
+    expectFail("internal fun main(): String? = readCString(0)");
+    expectFail("internal fun main(): String? = readWideString(0)");
+    expectFail("internal fun main(): Array<UByte> = readBytes(0, 0)");
+    expectFail("internal fun main() { writeBytes(0, emptyArray<UByte>()) }");
     expectPass(R"(
-fun memScope(): Int = 7
-class MemScope(val v: Int = 9)
-fun readCString(): Int = 11
-fun main(): Int = memScope() + MemScope().v + readCString()
+internal fun memScope(): Int = 7
+internal class MemScope(internal val v: Int = 9)
+internal fun readCString(): Int = 11
+internal fun main(): Int = memScope() + MemScope().v + readCString()
 )");
 
     // 2. 正向完整能力矩阵与合法绑定/未绑定方法引用
@@ -2067,18 +2067,18 @@ fun main(): Int = memScope() + MemScope().v + readCString()
 import std.ffi.*
 
 @Align(64)
-struct AlignedVal(val a: Long, val b: Double)
+internal struct AlignedVal(internal val a: Long, internal val b: Double)
 
-struct PureNested(val count: Int, val vec: InlineArray<Int, 3>, val sub: AlignedVal)
+internal struct PureNested(internal val count: Int, internal val vec: InlineArray<Int, 3>, internal val sub: AlignedVal)
 
-fun <R> withPinnedConcrete(arr: Array<Int>, fn: (NInt) -> R): R {
+internal fun <R> withPinnedConcrete(arr: Array<Int>, fn: (NInt) -> R): R {
     return memScope {
         val p = pin(arr)
         fn(p)
     }
 }
 
-fun testExplicitAndRefs(): NInt {
+internal fun testExplicitAndRefs(): NInt {
     val arr = arrayOf(1, 2, 3)
     val ms = arr.asMutableSlice()
     val s: Slice<Int> = arr.asSlice()
@@ -2119,62 +2119,63 @@ fun testExplicitAndRefs(): NInt {
         p0 + p1 + p2 + p3 + p4 + p5 + p6 + p7 + p8 + p9 + p10 + f1(arr) + f2(arr) + f3(s) + f4(ms) + f5(this, arr) + f6(nested) + f7(this, 9) + rb0.size.toNInt() + r0Len.toNInt() + r1.length.toNInt() + r2Len.toNInt() + r3.length.toNInt() + unused
     }
 }
-fun main() { val x = testExplicitAndRefs() }
+internal fun main() { val x = testExplicitAndRefs() }
 )");
 
     // 3. MemScope 非公开构造器与 internal 清理方法不可在用户代码直接构造/调用
-    expectFailWith("import std.ffi.*\nfun main() { val s = MemScope() }", "internal constructor");
-    expectFail("fun main() { val s = std.ffi.MemScope() }");
-    expectFailWith("import std.ffi.*\nfun main() { val f = ::MemScope }", "internal constructor");
-    expectFailWith("import std.ffi.*\nfun main() { val f: () -> MemScope = ::MemScope }", "internal constructor");
-    expectFailWith("import std.ffi.*\nfun main() { memScope { _close() } }", "cannot access internal method");
-    expectFailWith("import std.ffi.*\nfun main() { memScope { this._close() } }", "cannot access internal method");
-    expectFailWith("import std.ffi.*\nfun main() { val f: (MemScope) -> Unit = MemScope::_close }", "cannot access internal method");
-    expectFailWith("import std.ffi.*\nfun main() { memScope { _requireOpen() } }", "cannot access internal method");
-    expectFailWith("import std.ffi.*\nfun main() { val a = arrayOf(1); memScope { _keep(a) } }", "cannot access internal method");
-    expectFail("import std.ffi.*\nfun main() { _ffiCheckExternal() }");
+    expectFailWith("import std.ffi.*\ninternal fun main() { val s = MemScope() }", "internal constructor");
+    expectFail("internal fun main() { val s = std.ffi.MemScope() }");
+    expectFailWith("import std.ffi.*\ninternal fun main() { val f = ::MemScope }", "internal constructor");
+    expectFailWith("import std.ffi.*\ninternal fun main() { val f: () -> MemScope = ::MemScope }", "internal constructor");
+    expectFailWith("import std.ffi.*\ninternal fun main() { memScope { _close() } }", "cannot access internal method");
+    expectFailWith("import std.ffi.*\ninternal fun main() { memScope { this._close() } }", "cannot access internal method");
+    expectFailWith("import std.ffi.*\ninternal fun main() { val f: (MemScope) -> Unit = MemScope::_close }", "cannot access internal method");
+    expectFailWith("import std.ffi.*\ninternal fun main() { memScope { _requireOpen() } }", "cannot access internal method");
+    expectFailWith("import std.ffi.*\ninternal fun main() { val a = arrayOf(1); memScope { _keep(a) } }", "cannot access internal method");
+    expectFail("import std.ffi.*\ninternal fun main() { _ffiCheckExternal() }");
 
     // 4. pin / pinValue 拒绝非外部兼容值类型（含可空、String、class、含引用 struct、enum、Char、Closure、Unit）
-    expectFailWith("import std.ffi.*\nfun main() { val a = arrayOf(\"hi\"); memScope { pin(a) } }", "external-compatible value type");
-    expectFailWith("import std.ffi.*\nfun main() { memScope { pin<String>(null) } }", "external-compatible value type");
-    expectFailWith("import std.ffi.*\nfun main() { val a = arrayOf(\"hi\").asSlice(); memScope { pin(a) } }", "external-compatible value type");
-    expectFailWith("import std.ffi.*\nfun main() { val a = arrayOf(\"hi\").asMutableSlice(); memScope { pin(a) } }", "external-compatible value type");
-    expectFailWith("import std.ffi.*\nclass Box(val x: Int)\nfun main() { val a = arrayOf(Box(1)); memScope { pin(a) } }", "external-compatible value type");
-    expectFailWith("import std.ffi.*\nclass Box(val x: Int)\nfun main() { memScope { pinValue(Box(1)) } }", "external-compatible value type");
-    expectFailWith("import std.ffi.*\nstruct WithRef(val s: String)\nfun main() { val a = arrayOf(WithRef(\"x\")); memScope { pin(a) } }", "external-compatible value type");
-    expectFailWith("import std.ffi.*\nstruct WithRef(val s: String)\nfun main() { memScope { pinValue(WithRef(\"x\")) } }", "external-compatible value type");
-    expectFailWith("import std.ffi.*\nenum Color { Red, Blue }\nfun main() { memScope { pinValue(Color.Red) } }", "external-compatible value type");
-    expectFailWith("import std.ffi.*\nenum Color { Red, Blue }\nfun main() { val a = arrayOf(Color.Red); memScope { pin(a) } }", "external-compatible value type");
-    expectFailWith("import std.ffi.*\nfun main() { memScope { pinValue(\"abc\") } }", "external-compatible value type");
-    expectFailWith("import std.ffi.*\nfun main() { val opt: Int? = 1; memScope { pinValue(opt) } }", "external-compatible value type");
-    expectFailWith("import std.ffi.*\nstruct Empty {}\nfun main() { memScope { pinValue(Empty()) } }", "external-compatible value type");
-    expectFailWith("import std.ffi.*\nfun main() { val fn: () -> Int = { 1 }; memScope { pinValue(fn) } }", "external-compatible value type");
-    expectFailWith("import std.ffi.*\nfun main() { memScope { pinValue(Unit) } }", "external-compatible value type");
-    expectFail("import std.ffi.*\nfun main() { memScope { pin(null) } }");
+    expectFailWith("import std.ffi.*\ninternal fun main() { val a = arrayOf(\"hi\"); memScope { pin(a) } }", "external-compatible value type");
+    expectFailWith("import std.ffi.*\ninternal fun main() { memScope { pin<String>(null) } }", "external-compatible value type");
+    expectFailWith("import std.ffi.*\ninternal fun main() { val a = arrayOf(\"hi\").asSlice(); memScope { pin(a) } }", "external-compatible value type");
+    expectFailWith("import std.ffi.*\ninternal fun main() { val a = arrayOf(\"hi\").asMutableSlice(); memScope { pin(a) } }", "external-compatible value type");
+    expectFailWith("import std.ffi.*\ninternal class Box(internal val x: Int)\ninternal fun main() { val a = arrayOf(Box(1)); memScope { pin(a) } }", "external-compatible value type");
+    expectFailWith("import std.ffi.*\ninternal class Box(internal val x: Int)\ninternal fun main() { memScope { pinValue(Box(1)) } }", "external-compatible value type");
+    expectFailWith("import std.ffi.*\ninternal struct WithRef(internal val s: String)\ninternal fun main() { val a = arrayOf(WithRef(\"x\")); memScope { pin(a) } }", "external-compatible value type");
+    expectFailWith("import std.ffi.*\ninternal struct WithRef(internal val s: String)\ninternal fun main() { memScope { pinValue(WithRef(\"x\")) } }", "external-compatible value type");
+    expectFailWith("import std.ffi.*\ninternal enum Color { Red, Blue }\ninternal fun main() { memScope { pinValue(Color.Red) } }", "external-compatible value type");
+    expectFailWith("import std.ffi.*\ninternal enum Color { Red, Blue }\ninternal fun main() { val a = arrayOf(Color.Red); memScope { pin(a) } }", "external-compatible value type");
+    expectFailWith("import std.ffi.*\ninternal fun main() { memScope { pinValue(\"abc\") } }", "external-compatible value type");
+    expectFailWith("import std.ffi.*\ninternal fun main() { val opt: Int? = 1; memScope { pinValue(opt) } }", "external-compatible value type");
+    expectFailWith("import std.ffi.*\ninternal struct Empty {}\ninternal fun main() { memScope { pinValue(Empty()) } }", "external-compatible value type");
+    expectFailWith("import std.ffi.*\ninternal fun main() { val fn: () -> Int = { 1 }; memScope { pinValue(fn) } }", "external-compatible value type");
+    expectFailWith("import std.ffi.*\ninternal fun main() { memScope { pinValue(Unit) } }", "external-compatible value type");
+    expectFail("import std.ffi.*\ninternal fun main() { memScope { pin(null) } }");
 
     // 5. 封堵未受约束泛型模板绕过（即使从未实例化也直接编译失败）
-    expectFailWith("import std.ffi.*\nfun <T> gPinArr(s: MemScope, a: Array<T>): NInt = s.pin(a)\nfun main() {}", "unconstrained type parameter");
-    expectFailWith("import std.ffi.*\nfun <T> gPinSlice(s: MemScope, sl: Slice<T>): NInt = s.pin(sl)\nfun main() {}", "unconstrained type parameter");
-    expectFailWith("import std.ffi.*\nfun <T> gPinVal(s: MemScope, v: T): NInt = s.pinValue(v)\nfun main() {}", "unconstrained type parameter");
-    expectFailWith("import std.ffi.*\nfun <T> gPinImpl(a: Array<T>): NInt = memScope { pin(a) }\nfun main() {}", "unconstrained type parameter");
-    expectFailWith("import std.ffi.*\nfun <T> gPinExp(s: MemScope): NInt = s.pin<T>(null)\nfun main() {}", "unconstrained type parameter");
-    expectFailWith("import std.ffi.*\nfun pin(): Int = 0\nfun getScope(): MemScope = panic(\"x\")\nfun <T> gPinExprRecv(a: Array<T>): NInt = getScope().pin(a)\nfun main() {}", "unconstrained type parameter");
-    expectFailWith("import std.ffi.*\nclass Holder<T>(val v: T) { fun bad(s: MemScope): NInt = s.pinValue(v) }\nfun main() {}", "unconstrained type parameter");
+    expectFailWith("import std.ffi.*\ninternal fun <T> gPinArr(s: MemScope, a: Array<T>): NInt = s.pin(a)\ninternal fun main() {}", "unconstrained type parameter");
+    expectFailWith("import std.ffi.*\ninternal fun <T> gPinSlice(s: MemScope, sl: Slice<T>): NInt = s.pin(sl)\ninternal fun main() {}", "unconstrained type parameter");
+    expectFailWith("import std.ffi.*\ninternal fun <T> gPinVal(s: MemScope, v: T): NInt = s.pinValue(v)\ninternal fun main() {}", "unconstrained type parameter");
+    expectFailWith("import std.ffi.*\ninternal fun <T> gPinImpl(a: Array<T>): NInt = memScope { pin(a) }\ninternal fun main() {}", "unconstrained type parameter");
+    expectFailWith("import std.ffi.*\ninternal fun <T> gPinExp(s: MemScope): NInt = s.pin<T>(null)\ninternal fun main() {}", "unconstrained type parameter");
+    expectFailWith("import std.ffi.*\ninternal fun pin(): Int = 0\ninternal fun getScope(): MemScope = panic(\"x\")\ninternal fun <T> gPinExprRecv(a: Array<T>): NInt = getScope().pin(a)\ninternal fun main() {}",
+                   "unconstrained type parameter");
+    expectFailWith("import std.ffi.*\ninternal class Holder<T>(internal val v: T) { internal fun bad(s: MemScope): NInt = s.pinValue(v) }\ninternal fun main() {}", "unconstrained type parameter");
 
     // 6. 封堵绑定/未绑定方法引用绕过（含无期望类型、不兼容目标类型、泛型模板方法引用）
-    expectFailWith("import std.ffi.*\nfun main() { memScope { val f = this::pin } }", "external-compatible function type");
-    expectFailWith("import std.ffi.*\nfun main() { memScope { val f = this::pinValue } }", "external-compatible function type");
-    expectFailWith("import std.ffi.*\nfun main() { val f = MemScope::pin }", "external-compatible function type");
-    expectFailWith("import std.ffi.*\nfun main() { val f = MemScope::pinValue }", "external-compatible function type");
-    expectFailWith("import std.ffi.*\nfun main() { memScope { val f: (Array<String>?) -> NInt = this::pin } }", "external-compatible value type");
-    expectFailWith("import std.ffi.*\nfun main() { memScope { val f: (Array<String>) -> NInt = this::pin } }", "external-compatible value type");
-    expectFailWith("import std.ffi.*\nfun main() { memScope { val f: (Slice<String>) -> NInt = this::pin } }", "external-compatible value type");
-    expectFailWith("import std.ffi.*\nclass Box(val x: Int)\nfun main() { memScope { val f: (MutableSlice<Box>) -> NInt = this::pin } }", "external-compatible value type");
-    expectFailWith("import std.ffi.*\nfun main() { memScope { val f: (String) -> NInt = this::pinValue } }", "external-compatible value type");
-    expectFailWith("import std.ffi.*\nfun main() { memScope { val f: (AnyValue) -> NInt = this::pinValue } }", "AnyValue");
-    expectFailWith("import std.ffi.*\nfun main() { memScope { val f: (AnyRef) -> NInt = this::pinValue } }", "external-compatible value type");
-    expectFailWith("import std.ffi.*\nfun main() { val f: (MemScope, String) -> NInt = MemScope::pinValue }", "external-compatible value type");
-    expectFailWith("import std.ffi.*\nfun main() { val f: (MemScope, Array<String>?) -> NInt = MemScope::pin }", "external-compatible value type");
-    expectFailWith("import std.ffi.*\nfun <T> gRef1(s: MemScope): (Array<T>?) -> NInt = s::pin\nfun main() {}", "unconstrained type parameter");
-    expectFailWith("import std.ffi.*\nfun <T> gRef2(s: MemScope) { val f = s::pinValue }\nfun main() {}", "without an explicit external-compatible function type");
+    expectFailWith("import std.ffi.*\ninternal fun main() { memScope { val f = this::pin } }", "external-compatible function type");
+    expectFailWith("import std.ffi.*\ninternal fun main() { memScope { val f = this::pinValue } }", "external-compatible function type");
+    expectFailWith("import std.ffi.*\ninternal fun main() { val f = MemScope::pin }", "external-compatible function type");
+    expectFailWith("import std.ffi.*\ninternal fun main() { val f = MemScope::pinValue }", "external-compatible function type");
+    expectFailWith("import std.ffi.*\ninternal fun main() { memScope { val f: (Array<String>?) -> NInt = this::pin } }", "external-compatible value type");
+    expectFailWith("import std.ffi.*\ninternal fun main() { memScope { val f: (Array<String>) -> NInt = this::pin } }", "external-compatible value type");
+    expectFailWith("import std.ffi.*\ninternal fun main() { memScope { val f: (Slice<String>) -> NInt = this::pin } }", "external-compatible value type");
+    expectFailWith("import std.ffi.*\ninternal class Box(internal val x: Int)\ninternal fun main() { memScope { val f: (MutableSlice<Box>) -> NInt = this::pin } }", "external-compatible value type");
+    expectFailWith("import std.ffi.*\ninternal fun main() { memScope { val f: (String) -> NInt = this::pinValue } }", "external-compatible value type");
+    expectFailWith("import std.ffi.*\ninternal fun main() { memScope { val f: (AnyValue) -> NInt = this::pinValue } }", "AnyValue");
+    expectFailWith("import std.ffi.*\ninternal fun main() { memScope { val f: (AnyRef) -> NInt = this::pinValue } }", "external-compatible value type");
+    expectFailWith("import std.ffi.*\ninternal fun main() { val f: (MemScope, String) -> NInt = MemScope::pinValue }", "external-compatible value type");
+    expectFailWith("import std.ffi.*\ninternal fun main() { val f: (MemScope, Array<String>?) -> NInt = MemScope::pin }", "external-compatible value type");
+    expectFailWith("import std.ffi.*\ninternal fun <T> gRef1(s: MemScope): (Array<T>?) -> NInt = s::pin\ninternal fun main() {}", "unconstrained type parameter");
+    expectFailWith("import std.ffi.*\ninternal fun <T> gRef2(s: MemScope) { val f = s::pinValue }\ninternal fun main() {}", "without an explicit external-compatible function type");
 }

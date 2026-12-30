@@ -18,18 +18,18 @@ YK_TEST(compile_time_native_visibility_and_contract_privacy) {
     };
 
     // 1. 非 public 自定义类型出现在 @Native 签名（直接、可空、Array、InlineArray、函数类型、嵌套外层非 public）一律编译期报错
-    expectCompileFail("DirectInternalStruct.yk", "struct S(val x: Int)\n@Native(\"h.f\") fun f(s: S): Int", "non-public type");
-    expectCompileFail("DirectPrivateClass.yk", "private class C(val x: Int)\n@Native(\"h.f\") fun f(): C", "non-public type");
-    expectCompileFail("InternalEnum.yk", "enum E { A, B }\n@Native(\"h.f\") fun f(e: E)", "non-public type");
-    expectCompileFail("PrivateIface.yk", "private interface I { fun run(): Int }\n@Native(\"h.f\") fun f(i: I?): Int", "non-public type");
-    expectCompileFail("NullableInternal.yk", "struct S(val x: Int)\n@Native(\"h.f\") fun f(s: S?)", "non-public type");
-    expectCompileFail("ArrayOfInternalClass.yk", "class Node(val id: Int)\n@Native(\"h.f\") fun f(xs: Array<Node>)", "non-public type");
-    expectCompileFail("InlineArrayOfInternal.yk", "struct S(val x: Int)\n@Native(\"h.f\") fun f(xs: InlineArray<S, 4>)", "non-public type");
-    expectCompileFail("FnParamInternal.yk", "struct S(val x: Int)\n@Native(\"h.f\") fun f(cb: (S) -> Int): Int", "non-public type");
-    expectCompileFail("FnRetPrivate.yk", "private class C\n@Native(\"h.f\") fun f(cb: (Int) -> C): Int", "non-public type");
-    expectCompileFail("NestedInInternalOuter.yk", "class Outer { public struct Inner(public val x: Int) }\n@Native(\"h.f\") fun f(v: Outer.Inner)", "non-public type");
-    expectCompileFail("GenericNative.yk", "@Native(\"h.f\") fun <T> f(x: T): T", "type parameters");
-    expectCompileFail("ConflictingNativeKey.yk", "@Native(\"h.dup\") fun f1(x: Int): Int\n@Native(\"h.dup\") fun f2(x: String): Int", "conflicting @Native");
+    expectCompileFail("DirectInternalStruct.yk", "internal struct S(internal val x: Int)\n@Native(\"h.f\") internal fun f(s: S): Int", "non-public type");
+    expectCompileFail("DirectPrivateClass.yk", "private class C(internal val x: Int)\n@Native(\"h.f\") internal fun f(): C", "non-public type");
+    expectCompileFail("InternalEnum.yk", "internal enum E { A, B }\n@Native(\"h.f\") internal fun f(e: E)", "non-public type");
+    expectCompileFail("PrivateIface.yk", "private interface I { internal fun run(): Int }\n@Native(\"h.f\") internal fun f(i: I?): Int", "non-public type");
+    expectCompileFail("NullableInternal.yk", "internal struct S(internal val x: Int)\n@Native(\"h.f\") internal fun f(s: S?)", "non-public type");
+    expectCompileFail("ArrayOfInternalClass.yk", "internal class Node(internal val id: Int)\n@Native(\"h.f\") internal fun f(xs: Array<Node>)", "non-public type");
+    expectCompileFail("InlineArrayOfInternal.yk", "internal struct S(internal val x: Int)\n@Native(\"h.f\") internal fun f(xs: InlineArray<S, 4>)", "non-public type");
+    expectCompileFail("FnParamInternal.yk", "internal struct S(internal val x: Int)\n@Native(\"h.f\") internal fun f(cb: (S) -> Int): Int", "non-public type");
+    expectCompileFail("FnRetPrivate.yk", "private class C\n@Native(\"h.f\") internal fun f(cb: (Int) -> C): Int", "non-public type");
+    expectCompileFail("NestedInInternalOuter.yk", "internal class Outer { public struct Inner(public val x: Int) }\n@Native(\"h.f\") internal fun f(v: Outer.Inner)", "non-public type");
+    expectCompileFail("GenericNative.yk", "@Native(\"h.f\") internal fun <T> f(x: T): T", "type parameters");
+    expectCompileFail("ConflictingNativeKey.yk", "@Native(\"h.dup\") internal fun f1(x: Int): Int\n@Native(\"h.dup\") internal fun f2(x: String): Int", "conflicting @Native");
 
     // 2. @Native 声明本身允许 private / internal，只要其引用的自定义类型全部为 public；同时核对只读契约表绝不导出非 public 类型或私有字段
     const std::string metaSrc = R"(
@@ -43,7 +43,7 @@ public struct InitVec(public val x: Int) {
 public struct DefaultVec(public val x: Int = 5)
 public struct RefVec(public val name: String)
 internal struct HiddenInternalVec(public val a: Int, public val b: Int)
-private class HiddenPrivateClass(val secretToken: String)
+private class HiddenPrivateClass(internal val secretToken: String)
 
 public enum PublicTag {
     Alpha,
@@ -157,7 +157,7 @@ YK_TEST(legacy_version_and_std_internal_native_rejection) {
 
     // 1. 旧版无契约字节码（0.17）必须被干净拒绝并返回 YK_ERR_BAD_BYTECODE
     {
-        const std::string simpleSrc = "fun main(): Int = 7\n";
+        const std::string simpleSrc = "internal fun main(): Int = 7\n";
         YkCompileOptions opts{};
         opts.module_name = "ver_probe";
         opts.file_path = "VerProbe.yk";
@@ -189,15 +189,15 @@ YK_TEST(legacy_version_and_std_internal_native_rejection) {
     }
 
     // 2. 内部同步与挂起原语都只允许 std 绑定，两个后端均须在初始化之前拒绝
-    for (const std::string decl : {"@Native(\"yk.print\") fun illegal(s: String)", "@Native(\"yk.coro.pause\") suspend fun illegal(ms: Long)"}) {
+    for (const std::string decl : {"@Native(\"yk.print\") internal fun illegal(s: String)", "@Native(\"yk.coro.pause\") internal suspend fun illegal(ms: Long)"}) {
         const std::string hijackSrc = R"(
 @Native("bindings.hijack_boot")
-fun trackBoot(): Int
+internal fun trackBoot(): Int
 
 )" + decl + R"(
 
-val bootGuard: Int = trackBoot()
-fun main(): Int = bootGuard
+internal val bootGuard: Int = trackBoot()
+internal fun main(): Int = bootGuard
 )";
         TempDirGuard tmp("std_hijack");
         fs::path binDir = fs::path(YK_DEFAULT_BIN_DIR);
@@ -243,36 +243,36 @@ YK_TEST(native_val_compile_time_checks_and_struct_accessor_contracts) {
     };
 
     // 1. @Native val 语法与修饰符编译期拒绝矩阵
-    expectCompileFail("NativeVar.yk", "@Native(\"h.v\") var x: Int", "only top-level 'val' is supported");
-    expectCompileFail("NativeValInit.yk", "@Native(\"h.v\") val x: Int = 1", "must not have an initializer");
-    expectCompileFail("NativeConstVal.yk", "@Native(\"h.v\") const val x: Int = 1", "@Native");
-    expectCompileFail("NativeLateinit.yk", "@Native(\"h.v\") lateinit var x: String", "@Native");
-    expectCompileFail("NativeDelegated.yk", "class D { operator fun getValue(): Int = 1 }\n@Native(\"h.v\") val x: Int by D()", "property delegation");
-    expectCompileFail("NativeNoType.yk", "@Native(\"h.v\") val x", "explicit type");
-    expectCompileFail("NativeTypeParamVal.yk", "@Native(\"h.v\") val <T> x: T", "type parameters");
-    expectCompileFail("NativeUnitVal.yk", "@Native(\"h.v\") val x: Unit", "unsupported type");
-    expectCompileFail("NativeExtProp.yk", "@Native(\"h.v\") val String.x: Int\n    get() = 1", "@Native");
+    expectCompileFail("NativeVar.yk", "@Native(\"h.v\") internal var x: Int", "only top-level 'val' is supported");
+    expectCompileFail("NativeValInit.yk", "@Native(\"h.v\") internal val x: Int = 1", "must not have an initializer");
+    expectCompileFail("NativeConstVal.yk", "@Native(\"h.v\") internal const val x: Int = 1", "@Native");
+    expectCompileFail("NativeLateinit.yk", "@Native(\"h.v\") internal lateinit var x: String", "@Native");
+    expectCompileFail("NativeDelegated.yk", "internal class D { internal operator fun getValue(): Int = 1 }\n@Native(\"h.v\") internal val x: Int by D()", "property delegation");
+    expectCompileFail("NativeNoType.yk", "@Native(\"h.v\") internal val x", "explicit type");
+    expectCompileFail("NativeTypeParamVal.yk", "@Native(\"h.v\") internal val <T> x: T", "type parameters");
+    expectCompileFail("NativeUnitVal.yk", "@Native(\"h.v\") internal val x: Unit", "unsupported type");
+    expectCompileFail("NativeExtProp.yk", "@Native(\"h.v\") internal val String.x: Int\n    get() = 1", "@Native");
 
     // 2. 非顶层位置使用 @Native 必须全部报错
     expectCompileFail("InClassBody.yk", "public class C {\n    @Native(\"h.v\") public val x: Int = 1\n}", "@Native");
     expectCompileFail("InStructBody.yk", "public struct S(public val a: Int) {\n    @Native(\"h.v\") public val x: Int = 1\n}", "@Native");
-    expectCompileFail("InObjectBody.yk", "object O {\n    @Native(\"h.v\") val x: Int = 1\n}", "@Native");
-    expectCompileFail("InCompanion.yk", "public class C {\n    companion {\n        @Native(\"h.v\") val x: Int = 1\n    }\n}", "@Native");
-    expectCompileFail("InInterface.yk", "public interface I {\n    @Native(\"h.v\") val x: Int\n}", "@Native");
+    expectCompileFail("InObjectBody.yk", "internal object O {\n    @Native(\"h.v\") internal val x: Int = 1\n}", "@Native");
+    expectCompileFail("InCompanion.yk", "public class C {\n    internal companion {\n        @Native(\"h.v\") internal val x: Int = 1\n    }\n}", "@Native");
+    expectCompileFail("InInterface.yk", "public interface I {\n    @Native(\"h.v\") internal val x: Int\n}", "@Native");
     expectCompileFail("InCtorParam.yk", "public class C(@Native(\"h.v\") public val x: Int)", "@Native");
-    expectCompileFail("InLocalVal.yk", "fun f(): Int { @Native(\"h.v\") val x: Int = 1; return x }", "@Native");
+    expectCompileFail("InLocalVal.yk", "internal fun f(): Int { @Native(\"h.v\") val x: Int = 1; return x }", "@Native");
 
     // 3. @Native val 引用非 public 自定义类型或重名冲突必须全部报错
-    expectCompileFail("InternalStructVal.yk", "struct S(val x: Int)\n@Native(\"h.v\") val v: S", "non-public type");
-    expectCompileFail("PrivateClassVal.yk", "private class C(val x: Int)\n@Native(\"h.v\") val v: C", "non-public type");
-    expectCompileFail("NullableInternalVal.yk", "struct S(val x: Int)\n@Native(\"h.v\") val v: S?", "non-public type");
-    expectCompileFail("ArrayInternalVal.yk", "class C(val x: Int)\n@Native(\"h.v\") val v: Array<C>", "non-public type");
-    expectCompileFail("InlineArrayInternalVal.yk", "struct S(val x: Int)\n@Native(\"h.v\") val v: InlineArray<S, 2>", "non-public type");
-    expectCompileFail("FnInternalVal.yk", "struct S(val x: Int)\n@Native(\"h.v\") val v: (S) -> Int", "non-public type");
-    expectCompileFail("DupValAndFun.yk", "@Native(\"h.dup\") val a: Int\n@Native(\"h.dup\") fun b(): Int", "conflicting @Native");
-    expectCompileFail("DupValAndVal.yk", "@Native(\"h.dup\") val a: Int\n@Native(\"h.dup\") val b: String", "conflicting @Native");
-    expectCompileFail("DupValSameType.yk", "@Native(\"h.dup\") val a: Int\n@Native(\"h.dup\") val b: Int", "conflicting @Native");
-    expectCompileFail("CyclicInferredGlobals.yk", "val a = b\nval b = a", "cyclic");
+    expectCompileFail("InternalStructVal.yk", "internal struct S(internal val x: Int)\n@Native(\"h.v\") internal val v: S", "non-public type");
+    expectCompileFail("PrivateClassVal.yk", "private class C(internal val x: Int)\n@Native(\"h.v\") internal val v: C", "non-public type");
+    expectCompileFail("NullableInternalVal.yk", "internal struct S(internal val x: Int)\n@Native(\"h.v\") internal val v: S?", "non-public type");
+    expectCompileFail("ArrayInternalVal.yk", "internal class C(internal val x: Int)\n@Native(\"h.v\") internal val v: Array<C>", "non-public type");
+    expectCompileFail("InlineArrayInternalVal.yk", "internal struct S(internal val x: Int)\n@Native(\"h.v\") internal val v: InlineArray<S, 2>", "non-public type");
+    expectCompileFail("FnInternalVal.yk", "internal struct S(internal val x: Int)\n@Native(\"h.v\") internal val v: (S) -> Int", "non-public type");
+    expectCompileFail("DupValAndFun.yk", "@Native(\"h.dup\") internal val a: Int\n@Native(\"h.dup\") internal fun b(): Int", "conflicting @Native");
+    expectCompileFail("DupValAndVal.yk", "@Native(\"h.dup\") internal val a: Int\n@Native(\"h.dup\") internal val b: String", "conflicting @Native");
+    expectCompileFail("DupValSameType.yk", "@Native(\"h.dup\") internal val a: Int\n@Native(\"h.dup\") internal val b: Int", "conflicting @Native");
+    expectCompileFail("CyclicInferredGlobals.yk", "internal val a = b\ninternal val b = a", "cyclic");
 
     // 4. 合法 @Native val 契约输出及 public struct 存储属性导出 getter/setter 校验
     const std::string okSrc = R"(
@@ -340,7 +340,7 @@ YK_TEST(multifile_three_stage_order_and_unready_global_panics) {
     {
         const std::string fileZ = R"(
 @Native("stage.trace")
-fun recordTrace(step: String)
+internal fun recordTrace(step: String)
 
 public class Token(public val tag: String, public val weight: Int) {
     init {
@@ -349,39 +349,39 @@ public class Token(public val tag: String, public val weight: Int) {
 }
 
 @Native("stage.z1")
-val Z_TOK_1: Token
+internal val Z_TOK_1: Token
 
 @Native("stage.z2")
-val Z_TOK_2: Token
+internal val Z_TOK_2: Token
 
-val zOrd1: Int = runZ1()
-fun runZ1(): Int {
+internal val zOrd1: Int = runZ1()
+internal fun runZ1(): Int {
     recordTrace("stage3:z1:" + A_TOK_1.tag + ":" + Z_TOK_2.tag)
     return A_TOK_1.weight + Z_TOK_2.weight
 }
 )";
         const std::string fileA = R"(
 @Native("stage.a1")
-val A_TOK_1: Token
+internal val A_TOK_1: Token
 
 @Native("stage.a2")
-val A_TOK_2: Token
+internal val A_TOK_2: Token
 
 // 在 a_first.yk 的 Stage ③ 中直接读取 z_last.yk 的 @Native val（Stage ② 已全部完成，必须合法就绪）
-val aOrd1: Int = runA1()
-val aOrd2: Int = runA2()
+internal val aOrd1: Int = runA1()
+internal val aOrd2: Int = runA2()
 
-fun runA1(): Int {
+internal fun runA1(): Int {
     recordTrace("stage3:a1:" + Z_TOK_1.tag)
     return A_TOK_1.weight + Z_TOK_1.weight
 }
 
-fun runA2(): Int {
+internal fun runA2(): Int {
     recordTrace("stage3:a2:" + A_TOK_2.tag)
     return aOrd1 + A_TOK_2.weight
 }
 
-fun main(): Int = aOrd2 + zOrd1
+internal fun main(): Int = aOrd2 + zOrd1
 )";
 
         TempDirGuard tmp("stage_order");
@@ -448,55 +448,56 @@ fun main(): Int = aOrd2 + zOrd1
     const std::vector<UnreadyCase> panicCases = {
         {
             "direct_forward_inferred",
-            "val early = late\nval late = 42\nfun main(): Int = early\n",
+            "internal val early = late\ninternal val late = 42\ninternal fun main(): Int = early\n",
             false,
             "top-level variable 'late' referenced before initialization",
         },
         {
             "indirect_forward_read_via_fn",
-            "fun readLate(): Int = late\nval early: Int = readLate()\nval late: Int = 99\nfun main(): Int = early\n",
+            "internal fun readLate(): Int = late\ninternal val early: Int = readLate()\ninternal val late: Int = 99\ninternal fun main(): Int = early\n",
             false,
             "top-level variable 'late' referenced before initialization",
         },
         {
             "indirect_forward_write_before_decl",
-            "fun writeLate(): Int { lateVar = 7; return 1 }\nval early: Int = writeLate()\nvar lateVar: Int = 3\nfun main(): Int = lateVar\n",
+            "internal fun writeLate(): Int { lateVar = 7; return 1 }\ninternal val early: Int = writeLate()\ninternal var lateVar: Int = 3\ninternal fun main(): Int = lateVar\n",
             false,
             "top-level variable 'lateVar' referenced before initialization",
         },
         {
             "lateinit_read_before_decl_point",
-            "fun peekLv(): String = lv\nval early: String = peekLv()\nlateinit var lv: String\nfun main(): Int = early.length\n",
+            "internal fun peekLv(): String = lv\ninternal val early: String = peekLv()\ninternal lateinit var lv: String\ninternal fun main(): Int = early.length\n",
             false,
             "top-level variable 'lv' referenced before initialization",
         },
         {
             "lateinit_read_after_decl_point_uses_lateinit_message",
-            "lateinit var lv: String\nval afterDecl: String = lv\nfun main(): Int = afterDecl.length\n",
+            "internal lateinit var lv: String\ninternal val afterDecl: String = lv\ninternal fun main(): Int = afterDecl.length\n",
             false,
             "lateinit property 'lv' has not been initialized",
         },
         {
             "self_referential_top_level_initializer",
-            "fun readA(): Int = a\nval a: Int = readA() + 1\nfun main(): Int = a\n",
+            "internal fun readA(): Int = a\ninternal val a: Int = readA() + 1\ninternal fun main(): Int = a\n",
             false,
             "top-level variable 'a' referenced during its own initialization",
         },
         {
             "cyclic_top_level_initializers",
-            "fun readA(): Int = a\nfun readB(): Int = b\nval a: Int = readB()\nval b: Int = readA()\nfun main(): Int = a\n",
+            "internal fun readA(): Int = a\ninternal fun readB(): Int = b\ninternal val a: Int = readB()\ninternal val b: Int = readA()\ninternal fun main(): Int = a\n",
             false,
             "top-level variable 'b' referenced before initialization",
         },
         {
             "stage2_ctor_reads_later_native_val",
-            "public class Box(public val x: Int) {\n    init {\n        val leak = SECOND.x\n    }\n}\n@Native(\"p.first\") val FIRST: Box\n@Native(\"p.second\") val SECOND: Box\nfun main(): Int = FIRST.x\n",
+            "public class Box(public val x: Int) {\n    init {\n        val leak = SECOND.x\n    }\n}\n@Native(\"p.first\") internal val FIRST: Box\n@Native(\"p.second\") internal val SECOND: Box\ninternal fun main(): Int = FIRST.x\n",
             true,
             "top-level variable 'SECOND' referenced before initialization",
         },
         {
             "stage2_ctor_reads_stage3_ordinary_val",
-            "public class Box(public val x: Int) {\n    init {\n        val leak = ordinaryVal\n    }\n}\n@Native(\"p.first\") val FIRST: Box\n@Native(\"p.second\") val SECOND: Box\nval ordinaryVal: Int = 123\nfun main(): Int = FIRST.x\n",
+            "public class Box(public val x: Int) {\n    init {\n        val leak = ordinaryVal\n    }\n}\n@Native(\"p.first\") internal val FIRST: Box\n@Native(\"p.second\") internal val SECOND: Box\ninternal val ordinaryVal: Int = "
+            "123\ninternal fun main(): Int = FIRST.x\n",
             true,
             "top-level variable 'ordinaryVal' referenced before initialization",
         },
@@ -560,7 +561,7 @@ public class CtxWidget(public val base: Int) {
     public fun callTracedInsideModule(x: Int): Int = tracedAdd(x)
 }
 
-fun main(): Int = 0
+internal fun main(): Int = 0
 )";
 
     TempDirGuard tmp("ctx_host_reject");
@@ -634,18 +635,18 @@ YK_TEST(native_handle_frontend_ctor_prohibition_and_anyref_semantics) {
         YK_ASSERT_CONTAINS(allMsgs, expectedSubstr);
     };
 
-    expectCompileError("fun main(): Int { val h = NativeHandle(); return 0 }\n", "type 'NativeHandle' has no accessible constructor");
-    expectCompileError("fun main(): Int { val h = std.NativeHandle(); return 0 }\n", "type 'NativeHandle' has no accessible constructor");
-    expectCompileError("fun main(): Int { val f = ::NativeHandle; return 0 }\n", "type 'NativeHandle' has no accessible constructor");
+    expectCompileError("internal fun main(): Int { val h = NativeHandle(); return 0 }\n", "type 'NativeHandle' has no accessible constructor");
+    expectCompileError("internal fun main(): Int { val h = std.NativeHandle(); return 0 }\n", "type 'NativeHandle' has no accessible constructor");
+    expectCompileError("internal fun main(): Int { val f = ::NativeHandle; return 0 }\n", "type 'NativeHandle' has no accessible constructor");
 
     const std::string validSrc = R"(
 import std.NativeHandle
 
 @Native("nh.make")
-fun makeHandle(seed: Int): NativeHandle
+internal fun makeHandle(seed: Int): NativeHandle
 
 @Native("nh.read")
-fun readHandle(h: NativeHandle): Int
+internal fun readHandle(h: NativeHandle): Int
 
 public fun exerciseNativeHandle(): String {
     val h1: NativeHandle = makeHandle(11)
@@ -681,7 +682,7 @@ public fun exerciseNativeHandle(): String {
     return s1.encodeToUtf8().decodeToUtf8(0, 13) + total.toString()
 }
 
-fun main(): Int = 0
+internal fun main(): Int = 0
 )";
 
     TempDirGuard tmp("nh_unit");
@@ -805,44 +806,45 @@ YK_TEST(native_callback_frontend_validation_and_permission_guards) {
     };
 
     // 1. 禁止直接构造 NativeCallback 或访问 std 内部原语
-    expectCompileError("import std.ffi.*\nfun main(): Int { val c = NativeCallback<(Int) -> Int>(0L.toNInt()); return 0 }\n", "has no accessible constructor");
-    expectCompileError("import std.ffi.*\nfun main(): Int { val f = ::NativeCallback; return 0 }\n", "has no accessible constructor");
-    expectCompileError("import std.ffi.NativeCallback as Callback\nfun main() { val f = ::Callback }\n", "has no accessible constructor");
-    expectCompileError("import std.ffi.*\ntypealias Callback = NativeCallback<(Int) -> Int>\nsuspend fun main() { val c = Callback(\"fake\") }\n", "has no accessible constructor");
-    expectCompileError("import std.ffi.*\ntypealias Callback = NativeCallback<(Int) -> Int>\nfun main() { val f: (AnyRef) -> Callback = ::Callback }\n", "has no accessible constructor");
-    expectCompileError("import std.ffi.*\nfun main(): Int { val h = rawNativeCallbackAlloc({ x: Int -> x }, false); return 0 }\n", "only accessible inside module 'std'");
+    expectCompileError("import std.ffi.*\ninternal fun main(): Int { val c = NativeCallback<(Int) -> Int>(0L.toNInt()); return 0 }\n", "has no accessible constructor");
+    expectCompileError("import std.ffi.*\ninternal fun main(): Int { val f = ::NativeCallback; return 0 }\n", "has no accessible constructor");
+    expectCompileError("import std.ffi.NativeCallback as Callback\ninternal fun main() { val f = ::Callback }\n", "has no accessible constructor");
+    expectCompileError("import std.ffi.*\ninternal typealias Callback = NativeCallback<(Int) -> Int>\ninternal suspend fun main() { val c = Callback(\"fake\") }\n", "has no accessible constructor");
+    expectCompileError("import std.ffi.*\ninternal typealias Callback = NativeCallback<(Int) -> Int>\ninternal fun main() { val f: (AnyRef) -> Callback = ::Callback }\n", "has no accessible constructor");
+    expectCompileError("import std.ffi.*\ninternal fun main(): Int { val h = rawNativeCallbackAlloc({ x: Int -> x }, false); return 0 }\n", "only accessible inside module 'std'");
 
     DiagnosticEngine nameDiag("Names.yk");
-    checkWithStd("names", "Names.yk", {{"names", "Names.yk", false, true, "class NativeCallback(val id: Int)\nfun main() { val ctor: (Int) -> NativeCallback = ::NativeCallback }\n"}}, nameDiag);
+    checkWithStd("names", "Names.yk", {{"names", "Names.yk", false, true, "internal class NativeCallback(internal val id: Int)\ninternal fun main() { val ctor: (Int) -> NativeCallback = ::NativeCallback }\n"}}, nameDiag);
     YK_ASSERT_FALSE(nameDiag.hasErrors());
 
     // 2. 非函数类型、可空函数类型、带接收者函数类型
-    expectCompileError("import std.ffi.*\nfun main(): Int { val c = nativeCallback(123); return 0 }\n", "requires a non-nullable function type");
-    expectCompileError("import std.ffi.*\nfun main(): Int { val c: NativeCallback<Int>? = null; return 0 }\n", "requires a non-nullable function type");
-    expectCompileError("import std.ffi.*\nfun main(): Int { val c: NativeCallback<AnyRef>? = null; return 0 }\n", "requires a non-nullable function type");
-    expectCompileError("import std.ffi.*\nfun main(): Int { val f: ((Int) -> Int)? = null; val c = nativeCallback<((Int) -> Int)?>(f); return 0 }\n", "requires a non-nullable function type");
-    expectCompileError("import std.ffi.*\nfun main(): Int { val c: NativeCallback<((Int) -> Int)?>? = null; return 0 }\n", "requires a non-nullable function type");
-    expectCompileError("import std.ffi.*\nfun main(): Int { val rf: Int.() -> Int = { this + 1 }; val c = nativeCallback(rf); return 0 }\n", "does not support function types with receiver");
-    expectCompileError("import std.ffi.*\nfun main(): Int { val rf: Int.() -> Int = { this + 1 }; val c = tryNativeCallback(rf); return 0 }\n", "does not support function types with receiver");
-    expectCompileError("import std.ffi.*\nfun main(): Int { val c: NativeCallback<Int.() -> Int>? = null; return 0 }\n", "does not support function types with receiver");
+    expectCompileError("import std.ffi.*\ninternal fun main(): Int { val c = nativeCallback(123); return 0 }\n", "requires a non-nullable function type");
+    expectCompileError("import std.ffi.*\ninternal fun main(): Int { val c: NativeCallback<Int>? = null; return 0 }\n", "requires a non-nullable function type");
+    expectCompileError("import std.ffi.*\ninternal fun main(): Int { val c: NativeCallback<AnyRef>? = null; return 0 }\n", "requires a non-nullable function type");
+    expectCompileError("import std.ffi.*\ninternal fun main(): Int { val f: ((Int) -> Int)? = null; val c = nativeCallback<((Int) -> Int)?>(f); return 0 }\n", "requires a non-nullable function type");
+    expectCompileError("import std.ffi.*\ninternal fun main(): Int { val c: NativeCallback<((Int) -> Int)?>? = null; return 0 }\n", "requires a non-nullable function type");
+    expectCompileError("import std.ffi.*\ninternal fun main(): Int { val rf: Int.() -> Int = { this + 1 }; val c = nativeCallback(rf); return 0 }\n", "does not support function types with receiver");
+    expectCompileError("import std.ffi.*\ninternal fun main(): Int { val rf: Int.() -> Int = { this + 1 }; val c = tryNativeCallback(rf); return 0 }\n", "does not support function types with receiver");
+    expectCompileError("import std.ffi.*\ninternal fun main(): Int { val c: NativeCallback<Int.() -> Int>? = null; return 0 }\n", "does not support function types with receiver");
 
     // 3. 非 @External 兼容参数或返回类型（String / class / enum / 可空值 / >16B struct / 含引用 struct / InlineArray / 闭包）
-    expectCompileError("import std.ffi.*\nfun main(): Int { val c = nativeCallback { s: String -> s.length }; return 0 }\n", "external-compatible value type");
-    expectCompileError("import std.ffi.*\nfun main(): Int { val c = nativeCallback { x: Int -> \"str\" }; return 0 }\n", "external-compatible value type");
-    expectCompileError("import std.ffi.*\nclass Box(val v: Int)\nfun main(): Int { val c = nativeCallback { b: Box -> b.v }; return 0 }\n", "external-compatible value type");
-    expectCompileError("import std.ffi.*\nclass Box(val v: Int)\nfun main(): Int { val c = nativeCallback { x: Int -> Box(x) }; return 0 }\n", "external-compatible value type");
-    expectCompileError("import std.ffi.*\nenum Color { Red, Blue }\nfun main(): Int { val c = nativeCallback { c: Color -> 0 }; return 0 }\n", "external-compatible value type");
-    expectCompileError("import std.ffi.*\nenum Color { Red, Blue }\nfun main(): Int { val c = nativeCallback { x: Int -> Color.Red }; return 0 }\n", "external-compatible value type");
-    expectCompileError("import std.ffi.*\nfun main(): Int { val c = nativeCallback { x: Int? -> 0 }; return 0 }\n", "external-compatible value type");
-    expectCompileError("import std.ffi.*\nfun main(): Int { val c = nativeCallback { x: Int -> val r: Int? = x; r }; return 0 }\n", "external-compatible value type");
-    expectCompileError("import std.ffi.*\nstruct Big24(val a: Long, val b: Long, val c: Long)\nfun main(): Int { val c = nativeCallback { b: Big24 -> 0 }; return 0 }\n", "exceeds 16-byte limit");
-    expectCompileError("import std.ffi.*\nstruct Big24(val a: Long, val b: Long, val c: Long)\nfun main(): Int { val c = nativeCallback { x: Int -> Big24(1L, 2L, 3L) }; return 0 }\n", "exceeds 16-byte limit");
-    expectCompileError("import std.ffi.*\nstruct RefStruct(val s: String)\nfun main(): Int { val c = nativeCallback { r: RefStruct -> 0 }; return 0 }\n", "external-compatible value type");
-    expectCompileError("import std.ffi.*\nfun main(): Int { val c = nativeCallback { a: InlineArray<Int, 2> -> 0 }; return 0 }\n", "cannot pass 'InlineArray' by value");
-    expectCompileError("import std.ffi.*\nfun main(): Int { val c = nativeCallback { f: (Int) -> Int -> 0 }; return 0 }\n", "external-compatible value type");
+    expectCompileError("import std.ffi.*\ninternal fun main(): Int { val c = nativeCallback { s: String -> s.length }; return 0 }\n", "external-compatible value type");
+    expectCompileError("import std.ffi.*\ninternal fun main(): Int { val c = nativeCallback { x: Int -> \"str\" }; return 0 }\n", "external-compatible value type");
+    expectCompileError("import std.ffi.*\ninternal class Box(internal val v: Int)\ninternal fun main(): Int { val c = nativeCallback { b: Box -> b.v }; return 0 }\n", "external-compatible value type");
+    expectCompileError("import std.ffi.*\ninternal class Box(internal val v: Int)\ninternal fun main(): Int { val c = nativeCallback { x: Int -> Box(x) }; return 0 }\n", "external-compatible value type");
+    expectCompileError("import std.ffi.*\ninternal enum Color { Red, Blue }\ninternal fun main(): Int { val c = nativeCallback { c: Color -> 0 }; return 0 }\n", "external-compatible value type");
+    expectCompileError("import std.ffi.*\ninternal enum Color { Red, Blue }\ninternal fun main(): Int { val c = nativeCallback { x: Int -> Color.Red }; return 0 }\n", "external-compatible value type");
+    expectCompileError("import std.ffi.*\ninternal fun main(): Int { val c = nativeCallback { x: Int? -> 0 }; return 0 }\n", "external-compatible value type");
+    expectCompileError("import std.ffi.*\ninternal fun main(): Int { val c = nativeCallback { x: Int -> val r: Int? = x; r }; return 0 }\n", "external-compatible value type");
+    expectCompileError("import std.ffi.*\ninternal struct Big24(internal val a: Long, internal val b: Long, internal val c: Long)\ninternal fun main(): Int { val c = nativeCallback { b: Big24 -> 0 }; return 0 }\n", "exceeds 16-byte limit");
+    expectCompileError("import std.ffi.*\ninternal struct Big24(internal val a: Long, internal val b: Long, internal val c: Long)\ninternal fun main(): Int { val c = nativeCallback { x: Int -> Big24(1L, 2L, 3L) }; return 0 }\n",
+                       "exceeds 16-byte limit");
+    expectCompileError("import std.ffi.*\ninternal struct RefStruct(internal val s: String)\ninternal fun main(): Int { val c = nativeCallback { r: RefStruct -> 0 }; return 0 }\n", "external-compatible value type");
+    expectCompileError("import std.ffi.*\ninternal fun main(): Int { val c = nativeCallback { a: InlineArray<Int, 2> -> 0 }; return 0 }\n", "cannot pass 'InlineArray' by value");
+    expectCompileError("import std.ffi.*\ninternal fun main(): Int { val c = nativeCallback { f: (Int) -> Int -> 0 }; return 0 }\n", "external-compatible value type");
 
     // 4. 超过 24 参数上限
-    expectCompileError("import std.ffi.*\nfun main(): Int {\n"
+    expectCompileError("import std.ffi.*\ninternal fun main(): Int {\n"
                        "    val c = nativeCallback {\n"
                        "        p1: Int, p2: Int, p3: Int, p4: Int, p5: Int, p6: Int, p7: Int, p8: Int,\n"
                        "        p9: Int, p10: Int, p11: Int, p12: Int, p13: Int, p14: Int, p15: Int, p16: Int,\n"
@@ -853,14 +855,14 @@ YK_TEST(native_callback_frontend_validation_and_permission_guards) {
                        "exceeds maximum of 24 parameters");
 
     // 5. 未具象化的泛型类型参数 T（即使泛型函数/类未被实例化也必须在编译期拒绝）与未具象化函数引用 ::nativeCallback
-    expectCompileError("import std.ffi.*\npublic fun <T> badGenericCb(fn: T): NativeCallback<T> = nativeCallback(fn)\nfun main(): Int = 0\n", "unconstrained type parameter");
-    expectCompileError("import std.ffi.*\npublic fun <T> badGenericParam(fn: (T) -> Int) = tryNativeCallback(fn)\nfun main(): Int = 0\n", "unconstrained type parameter");
-    expectCompileError("import std.ffi.*\npublic class BadHolder<T>(public var cb: NativeCallback<(T) -> Unit>? = null)\nfun main(): Int = 0\n", "unconstrained type parameter");
-    expectCompileError("import std.ffi.*\nfun main(): Int { val f = ::nativeCallback; return 0 }\n", "explicit external-compatible function type");
-    expectCompileError("import std.ffi.*\nfun main(): Int { val f = ::tryNativeCallback; return 0 }\n", "explicit external-compatible function type");
+    expectCompileError("import std.ffi.*\npublic fun <T> badGenericCb(fn: T): NativeCallback<T> = nativeCallback(fn)\ninternal fun main(): Int = 0\n", "unconstrained type parameter");
+    expectCompileError("import std.ffi.*\npublic fun <T> badGenericParam(fn: (T) -> Int) = tryNativeCallback(fn)\ninternal fun main(): Int = 0\n", "unconstrained type parameter");
+    expectCompileError("import std.ffi.*\npublic class BadHolder<T>(public var cb: NativeCallback<(T) -> Unit>? = null)\ninternal fun main(): Int = 0\n", "unconstrained type parameter");
+    expectCompileError("import std.ffi.*\ninternal fun main(): Int { val f = ::nativeCallback; return 0 }\n", "explicit external-compatible function type");
+    expectCompileError("import std.ffi.*\ninternal fun main(): Int { val f = ::tryNativeCallback; return 0 }\n", "explicit external-compatible function type");
 
     // 6. nativeCallback 非 inline：裸非局部 return 必须在编译期拒绝
-    expectCompileError("import std.ffi.*\nfun outer(): Int { val cb = nativeCallback { x: Int -> return x }; cb.close(); return 0 }\nfun main(): Int = outer()\n", "return");
+    expectCompileError("import std.ffi.*\ninternal fun outer(): Int { val cb = nativeCallback { x: Int -> return x }; cb.close(); return 0 }\ninternal fun main(): Int = outer()\n", "return");
 
     // 7. 正向边缘语法（具象化 ::nativeCallback 引用、泛型函数内具象签名、带标签 return@nativeCallback、发散 panic 归一为 Unit）与 external_enabled 权限守卫
     const std::string guardSrc = R"(
@@ -868,7 +870,7 @@ namespace cb_guard
 
 import std.ffi.*
 
-var gSavedCb: NativeCallback<(Int) -> Int>? = null
+internal var gSavedCb: NativeCallback<(Int) -> Int>? = null
 
 public fun <T> makeInGenericWithConcreteSig(tag: T): Boolean {
     val mk: ((Int) -> Int) -> NativeCallback<(Int) -> Int> = ::nativeCallback

@@ -1,15 +1,15 @@
-interface Named {
-    val label: String
+internal interface Named {
+    internal val label: String
 }
 
-class Counter(start: Int, val tag: String) : Named {
-    override val label: String
+internal class Counter(start: Int, internal val tag: String) : Named {
+    internal override val label: String
         get() = "$tag:$count"
 
-    var count: Int = start
+    internal var count: Int = start
         private set
 
-    var clamped: Int = 0
+    internal var clamped: Int = 0
         get() = field
         set(v) {
             field = if (v < 0) 0 else v
@@ -19,52 +19,52 @@ class Counter(start: Int, val tag: String) : Named {
         count += 1
     }
 
-    constructor(tag: String) : this(10, tag) {
+    internal constructor(tag: String) : this(10, tag) {
         count += 5
     }
 
-    fun inc(delta: Int): Int {
+    internal fun inc(delta: Int): Int {
         count += delta
         return count
     }
 }
 
-class PlainBox(var v: Int)
+internal class PlainBox(internal var v: Int)
 
-class CustomEq(val k: Int, val note: String) {
-    fun equals(other: CustomEq): Boolean = k == other.k
-    fun hashCode(): Int = k * 13
-    fun toString(): String = "CustomEq($k,$note)"
+internal class CustomEq(internal val k: Int, internal val note: String) {
+    internal fun equals(other: CustomEq): Boolean = k == other.k
+    internal fun hashCode(): Int = k * 13
+    internal fun toString(): String = "CustomEq($k,$note)"
 }
 
-data class User(val id: Int, var name: String) {
-    var cachedLen: Int = 0
+internal data class User(internal val id: Int, internal var name: String) {
+    internal var cachedLen: Int = 0
     init {
         cachedLen = name.length
     }
 }
 
-data struct Pos(var x: Int, var y: Int)
+internal data struct Pos(internal var x: Int, internal var y: Int)
 
-struct BoxHolder(initPos: Pos) {
-    var inner: Pos = initPos
+internal struct BoxHolder(initPos: Pos) {
+    internal var inner: Pos = initPos
         get() = field
         set(value) {
             field = value
         }
 }
 
-var sideEval = 0
-fun pickIdx(i: Int): Int {
+internal var sideEval = 0
+internal fun pickIdx(i: Int): Int {
     sideEval += 1
     return i
 }
 
-fun bumpExternal(b: PlainBox) {
+internal fun bumpExternal(b: PlainBox) {
     b.v += 10
 }
 
-fun main() {
+internal fun main() {
     val c1 = Counter(5, "alpha")
     val c2 = Counter("beta")
     c1.clamped = -7

@@ -58,13 +58,13 @@ void checkEntryReads(const yk::LirModule& mod, const YkVmModule& loaded) {
 YK_TEST(suspend_lir_liveness_and_registration) {
     const auto mod = lowerScript(R"(
 @Native("test.pause")
-suspend fun pauseNow()
+internal suspend fun pauseNow()
 
 @Align(64)
-public struct Cell(val text: String, val n: Int)
-var trace = 0
+public struct Cell(internal val text: String, internal val n: Int)
+internal var trace = 0
 
-suspend fun leaf(n: Int): Cell {
+internal suspend fun leaf(n: Int): Cell {
     pauseNow()
     return Cell("answer", n)
 }
@@ -109,14 +109,14 @@ public suspend fun run(a: String, dead: String, c: Cell): Int {
 
 YK_TEST(suspend_lir_writeback_and_calls) {
     auto mod = lowerScript(R"(
-struct Box(var n: Int) {
-    inline mutating fun change(block: () -> Unit) {
+internal struct Box(internal var n: Int) {
+    internal inline mutating fun change(block: () -> Unit) {
         n += 1
         block()
     }
 }
-suspend fun simple(): Int = 7
-suspend fun run(): Int {
+internal suspend fun simple(): Int = 7
+internal suspend fun run(): Int {
     val boxes = arrayOf(Box(10))
     suspend fun inner(): Int = simple()
     val action: suspend () -> Int = { inner() }
@@ -142,19 +142,19 @@ suspend fun run(): Int {
 YK_TEST(suspend_writeback_registration_follows_arguments) {
     const auto mod = lowerScript(R"(
 @Native("test.pause")
-suspend fun pauseNow()
+internal suspend fun pauseNow()
 
-struct Count(var n: Int) {
-    inline mutating fun shift(x: Int, block: () -> Unit) {
+internal struct Count(internal var n: Int) {
+    internal inline mutating fun shift(x: Int, block: () -> Unit) {
         n += x
         block()
     }
 }
-suspend fun argument(): Int {
+internal suspend fun argument(): Int {
     pauseNow()
     return 1
 }
-suspend fun update(): Int {
+internal suspend fun update(): Int {
     val items = arrayOf(Count(7))
     items[argument() - 1].shift(argument()) { pauseNow() }
     return items[0].n
@@ -177,10 +177,10 @@ suspend fun update(): Int {
 YK_TEST(suspend_borrowed_receiver_has_no_standalone_entry) {
     auto mod = lowerScript(R"(
 @Native("test.pause")
-suspend fun pauseNow()
+internal suspend fun pauseNow()
 
-struct Count(var value: Int) {
-    inline mutating suspend fun advance() {
+internal struct Count(internal var value: Int) {
+    internal inline mutating suspend fun advance() {
         pauseNow()
         value += 1
     }
@@ -199,19 +199,19 @@ public suspend fun call(): Int {
 YK_TEST(suspend_external_arguments_keep_values_until_native_call) {
     const auto mod = lowerScript(R"(
 @Native("test.delta")
-suspend fun delta(): Int
+internal suspend fun delta(): Int
 
 @External("yk_ext_test.dll", name = "yk_ext_inc_i32")
-fun increment(@MutablePointer value: Int, amount: Int)
+internal fun increment(@MutablePointer value: Int, amount: Int)
 
 @External("yk_ext_test.dll", name = "yk_ext_sum_i32_ptr_opt")
-fun sum(@Pointer data: Slice<Int>, count: Int): Int
+internal fun sum(@Pointer data: Slice<Int>, count: Int): Int
 
-suspend fun update(data: Array<Int>, index: Int) {
+internal suspend fun update(data: Array<Int>, index: Int) {
     increment(data[index], delta())
 }
 
-suspend fun read(data: Array<Int>): Int = sum(data.slice(1, 1), delta())
+internal suspend fun read(data: Array<Int>): Int = sum(data.slice(1, 1), delta())
 )");
     for (bool mutating : {true, false}) {
         const auto& fn = findBody(mod, mutating ? "update" : "read");
@@ -257,11 +257,11 @@ YK_TEST(suspend_lir_sync_compatibility) {
 YK_TEST(suspend_roots_in_synchronous_provider) {
     // 此模块没有挂起声明，别的模块恢复后仍可通过动态入口读取本模块状态
     auto mod = lowerScript(R"(
-val prefix = "a"
-object Cache { val label = "b" }
-interface Run { fun run(): Int }
-class Worker : Run { override fun run(): Int = prefix.length }
-fun helper(): Int = Cache.label.length
+internal val prefix = "a"
+internal object Cache { internal val label = "b" }
+internal interface Run { internal fun run(): Int }
+internal class Worker : Run { internal override fun run(): Int = prefix.length }
+internal fun helper(): Int = Cache.label.length
 public fun make(): () -> Int = { helper() }
 )");
     using Kind = yk::LirCoroRead::Kind;
@@ -381,10 +381,10 @@ public interface Fetch {
 )";
     const std::string app = R"(
 import lib.*
-class Local : Fetch
-class Another : Fetch
+internal class Local : Fetch
+internal class Another : Fetch
 @Native("test.pause")
-suspend fun pauseNow()
+internal suspend fun pauseNow()
 public fun read(source: Fetch): Int = source.answer(3)
 public suspend fun readLater(source: Fetch): Int {
     pauseNow()
@@ -449,14 +449,14 @@ public suspend fun readLater(source: Fetch): Int {
 YK_TEST(suspend_virtual_read_respects_receiver_origin) {
     const auto mod = lowerScript(R"(
 @Native("test.pause")
-suspend fun pauseNow()
+internal suspend fun pauseNow()
 
-val secret = "private"
-interface Probe { fun read(): Int }
-class Sensitive : Probe { public override fun read(): Int = secret.length }
-class Harmless : Probe { public override fun read(): Int = 37 }
-val selected: Probe = Harmless()
-var changeable: Probe = Harmless()
+internal val secret = "private"
+internal interface Probe { internal fun read(): Int }
+internal class Sensitive : Probe { public override fun read(): Int = secret.length }
+internal class Harmless : Probe { public override fun read(): Int = 37 }
+internal val selected: Probe = Harmless()
+internal var changeable: Probe = Harmless()
 public fun stable(): Int {
     val copy = selected
     return copy.read()
@@ -525,16 +525,16 @@ YK_TEST(suspend_entry_reads_and_post_wait_roots) {
 import lib.ready
 
 @Native("test.pause")
-suspend fun pauseNow()
+internal suspend fun pauseNow()
 
-val prefix = "x"
-val previous = "y"
-val pending: () -> Int = { prefix.length }
-var counter = 0
+internal val prefix = "x"
+internal val previous = "y"
+internal val pending: () -> Int = { prefix.length }
+internal var counter = 0
 
-object Cache { val label = prefix }
+internal object Cache { internal val label = prefix }
 public interface Run { public fun run(): Int }
-class Reader : Run { public override fun run(): Int = prefix.length }
+internal class Reader : Run { public override fun run(): Int = prefix.length }
 public fun viaDispatch(job: Run): Int = job.run()
 public fun viaSingleton(): Int = Cache.label.length
 public fun viaClosure(): () -> Int = { prefix.length }
@@ -601,9 +601,9 @@ YK_TEST(suspend_index_keeps_imported_mutating_inline_body) {
 import effects.head
 
 @Native("test.pause")
-suspend fun pauseNow()
+internal suspend fun pauseNow()
 
-suspend fun index(): Int {
+internal suspend fun index(): Int {
     pauseNow()
     return 0
 }
@@ -629,7 +629,7 @@ YK_TEST(suspend_imported_contract_uses_unified_artifacts) {
     auto check = [](const std::string& declarations, bool hasSuspendDecl) {
         yk::DiagnosticEngine diag("app.yk");
         const std::string lib = "namespace lib\npublic fun ready(): Int = 9\n" + declarations;
-        const std::string app = "import lib.ready\nfun main(): Int = ready()\n";
+        const std::string app = "import lib.ready\ninternal fun main(): Int = ready()\n";
         // 此处刻意隔离标准库，仅由 lib 的声明决定输入中是否有挂起契约
         auto hir = checkWithStd("app", "app.yk", {{"lib", "lib.yk", true, true, lib}, {"app", "app.yk", false, true, app}}, diag, {});
         if (diag.hasErrors())
@@ -654,7 +654,7 @@ YK_TEST(suspend_imported_contract_uses_unified_artifacts) {
     };
     check("public fun fetch(): Int = 1\n", false);
     check("public suspend fun fetch(): Int = 1\n", true);
-    check("public interface Handler { suspend fun fetch(): Int }\n", true);
+    check("public interface Handler { internal suspend fun fetch(): Int }\n", true);
     check("public fun handler(): suspend () -> Int = { 1 }\n", true);
     check("public suspend fun <T> echo(x: T): T = x\n", true);
 }
@@ -662,16 +662,16 @@ YK_TEST(suspend_imported_contract_uses_unified_artifacts) {
 YK_TEST(suspend_evaluated_argument_is_not_a_variable_alias) {
     auto mod = lowerScript(R"(
 @Native("test.pause")
-suspend fun pauseNow()
+internal suspend fun pauseNow()
 
-fun take(a: Int, b: Int): Int = a * 10 + b
-fun increment(x: Int): Int = x + 1
-fun plain(n: Int): Int {
+internal fun take(a: Int, b: Int): Int = a * 10 + b
+internal fun increment(x: Int): Int = x + 1
+internal fun plain(n: Int): Int {
     var x = 0
     while (x < n) { x = increment(x) }
     return x
 }
-suspend fun held(): Int {
+internal suspend fun held(): Int {
     var x = 1
     defer { take(x, x) }
     return take(x, if (x == 1) {
@@ -702,17 +702,17 @@ suspend fun held(): Int {
 YK_TEST(suspend_wire_capability_and_layout) {
     auto mod = lowerScript(R"(
 @Native("test.sync")
-fun syncNow()
+internal fun syncNow()
 
 @Native("test.pause")
-suspend fun pauseNow()
+internal suspend fun pauseNow()
 
 @Native("test.pause")
-suspend fun pauseAlias()
+internal suspend fun pauseAlias()
 
-val labelPrefix = ">"
-object Cache {
-    val count = 1
+internal val labelPrefix = ">"
+internal object Cache {
+    internal val count = 1
 }
 public suspend fun readState(): Int {
     pauseNow()
@@ -924,7 +924,7 @@ YK_TEST(suspend_call_signature_parameter_limits) {
         args += count == 1u ? "1" : ", 1";
         if (count < 255u)
             continue;
-        auto mod = lowerScript("suspend fun consume(f: suspend (" + types + ") -> Int): Int = f(" + args + ")");
+        auto mod = lowerScript("internal suspend fun consume(f: suspend (" + types + ") -> Int): Int = f(" + args + ")");
         yk::DiagnosticEngine diag("app.yk");
         const auto data = yk::emitBytecode(mod, diag);
         if (count == 256u) {
@@ -946,7 +946,7 @@ YK_TEST(suspend_call_signature_parameter_limits) {
 
 YK_TEST(suspend_call_contract_survives_wire_encoding) {
     auto mod = lowerScript(R"(
-suspend fun now(): Int = 1
+internal suspend fun now(): Int = 1
 public suspend fun direct(): Int = now()
 public suspend fun indirect(f: () -> Int, g: suspend () -> Int): Int = f() + g()
 )");

@@ -21,44 +21,44 @@ foreach ($flag in 0,1) {
 $plug = "--plugin=$w/propagation0.dll"
 $ctx = "--plugin=$bin/yk_plugin_context.dll"
 $ref = @'
-class A
-class B
-fun pick(x: A): Int = 1
-fun pick(x: B): Int = 2
-fun <T : AnyRef> route(x: T): Int = pick(x)
-fun main(): Int = route(A()) * 10 + route(B())
+internal class A
+internal class B
+internal fun pick(x: A): Int = 1
+internal fun pick(x: B): Int = 2
+internal fun <T : AnyRef> route(x: T): Int = pick(x)
+internal fun main(): Int = route(A()) * 10 + route(B())
 '@
-$fallback = $ref.Replace('class A', "class A" + [char]10 + 'fun pick(x: AnyRef): Int = 3')
+$fallback = $ref.Replace('class A', "class A" + [char]10 + 'internal fun pick(x: AnyRef): Int = 3')
 Write-ProbeFile 'ref.yk' $ref
 $owner = @'
-class Router<T : AnyRef>(val x: T) {
-    fun evaluate(): Int = pick(x)
+internal class Router<T : AnyRef>(internal val x: T) {
+    internal fun evaluate(): Int = pick(x)
 }
-fun main(): Int = Router(A()).evaluate() * 10 + Router(B()).evaluate()
+internal fun main(): Int = Router(A()).evaluate() * 10 + Router(B()).evaluate()
 '@
-Write-ProbeFile 'owner.yk' ($fallback.Substring(0,$fallback.IndexOf('fun <T')) + $owner)
-Write-ProbeFile 'ownerNoFallback.yk' ($ref.Substring(0,$ref.IndexOf('fun <T')) + $owner.Replace('class Router','public class Router'))
+Write-ProbeFile 'owner.yk' ($fallback.Substring(0,$fallback.IndexOf('internal fun <T')) + $owner)
+Write-ProbeFile 'ownerNoFallback.yk' ($ref.Substring(0,$ref.IndexOf('internal fun <T')) + $owner.Replace('internal class Router','public class Router'))
 Write-ProbeFile 'fallback.yk' $fallback
 $scopes = @{
     whenSubject = '= when (val y = x) { else -> pick(y) }'
     localFunction = "{`n    fun inner(z: T): Int = pick(z)`n    return inner(x)`n}"
     lambdaParam = "{`n    val f: (T) -> Int = { z -> pick(z) }`n    return f(x)`n}"
     loopVariable = "{`n    for (z in arrayOf(x)) return pick(z)`n    return 6`n}"
-    genericMethod = "= Router().send(x, 0)`nclass Router {`n    fun <T : AnyRef> send(x: T, n: Int): Int = pick(x) + n`n}"
+    genericMethod = "= Router().send(x, 0)`ninternal class Router {`n    internal fun <T : AnyRef> send(x: T, n: Int): Int = pick(x) + n`n}"
 }
 foreach ($name in $scopes.Keys) {
     Write-ProbeFile "$name.yk" ($fallback.Replace('= pick(x)', $scopes[$name]))
 }
-Write-ProbeFile 'nested.yk' ($fallback.Replace('fun main()', 'fun <T : AnyRef> forward(x: T): Int = route(x)' + [char]10 + 'fun main()').Replace('route(A()) * 10 + route(B())','forward(A()) * 10 + forward(B())'))
+Write-ProbeFile 'nested.yk' ($fallback.Replace('fun main()', 'fun <T : AnyRef> forward(x: T): Int = route(x)' + [char]10 + 'internal fun main()').Replace('route(A()) * 10 + route(B())','forward(A()) * 10 + forward(B())'))
 Write-ProbeFile 'direct.yk' ($fallback.Replace('route(A()) * 10 + route(B())','pick(A()) * 10 + pick(B())'))
 Write-ProbeFile 'capture.yk' @'
-var providers: Int = 0
-fun context(): Int {
+internal var providers: Int = 0
+internal fun context(): Int {
     providers += 1
     return 1
 }
-fun work(x: Int): Int = x + 1
-fun main(): Int {
+internal fun work(x: Int): Int = x + 1
+internal fun main(): Int {
     val f: (Int) -> Int = ::work
     if (providers != 1) return 91
     val m = f(1) + f(2)
@@ -66,13 +66,13 @@ fun main(): Int {
 }
 '@
 Write-ProbeFile 'forwarding.yk' @'
-var providers: Int = 0
-fun context(): Int {
+internal var providers: Int = 0
+internal fun context(): Int {
     providers += 1
     return providers
 }
-fun work(n: Int): Int = if (n == 0) 0 else work(n - 1)
-fun main(): Int {
+internal fun work(n: Int): Int = if (n == 0) 0 else work(n - 1)
+internal fun main(): Int {
     val f: (Int) -> Int = ::work
     if (providers != 1) return 91
     val result = f(2) + f(0)
@@ -80,15 +80,15 @@ fun main(): Int {
 }
 '@
 Write-ProbeFile 'methods.yk' @'
-var providers: Int = 0
-fun context(): Int {
+internal var providers: Int = 0
+internal fun context(): Int {
     providers += 1
     return 1
 }
-class Box(val n: Int) {
-    fun work(x: Int): Int = x + n
+internal class Box(internal val n: Int) {
+    internal fun work(x: Int): Int = x + n
 }
-fun main(): Int {
+internal fun main(): Int {
     val b = Box(1)
     val bound: (Int) -> Int = b::work
     val unbound: (Box, Int) -> Int = Box::work
@@ -109,13 +109,13 @@ foreach ($mode in '--bytecode','--aot') {
     }
 }
 $fixed = @'
-fun fixed(x: Int): Int = 7
-fun <T> routeChecked(x: T): Int = fixed(1)
-fun main(): Int = routeChecked("a")
+internal fun fixed(x: Int): Int = 7
+internal fun <T> routeChecked(x: T): Int = fixed(1)
+internal fun main(): Int = routeChecked("a")
 '@
 Write-ProbeFile 'generic.yk' $fixed
 Write-ProbeFile 'ordinary.yk' ($fixed.Replace('fun <T> routeChecked(x: T)','fun routeChecked(x: String)'))
-Write-ProbeFile 'unused.yk' ($fixed.Replace('routeChecked("a")','7').Replace('fun fixed(x: Int)', 'fun fixed(x: String): Int = 0' + [char]10 + 'fun fixed(x: Int)'))
+Write-ProbeFile 'unused.yk' ($fixed.Replace('routeChecked("a")','7').Replace('fun fixed(x: Int)', 'fun fixed(x: String): Int = 0' + [char]10 + 'internal fun fixed(x: Int)'))
 foreach ($name in 'ordinary','generic','unused') {
     Invoke-PluginCase "resolved target $name" 7 @('run','--bytecode',$plug,"$w/$name.yk")
 }
@@ -123,7 +123,7 @@ Write-ProbeFile 'app/yaniko.module.yaml' (Get-Content -LiteralPath "$Root/tests/
 Write-ProbeFile 'liba/yaniko.module.yaml' 'name: liba'
 Write-ProbeFile 'app/src/Main.yk' @'
 import liba.*
-fun main(): Int = evaluate()
+internal fun main(): Int = evaluate()
 '@
 $body = @'
 namespace liba
@@ -177,7 +177,7 @@ Write-ProbeFile 'app/src/Main.yk' ($private.Replace('namespace liba','import lib
 Invoke-PluginCase 'reject private dependency hook' 101 @('build','--bytecode',$ctx,"$w/app",'--out',"$w/privateDep") $yani 'private dependency'
 foreach ($v in 'valid','delayed','layer') {
     $function = if ($v -eq 'layer') { 'delayedLayer' } else { 'dormant' }
-    Write-ProbeFile 'app/src/Main.yk' ("import liba.*" + [char]10 + "fun main(): Int = $function(1)")
+    Write-ProbeFile 'app/src/Main.yk' ("import liba.*" + [char]10 + "internal fun main(): Int = $function(1)")
     $expr = if ($v -eq 'valid') { '2' } else { 'missing(x)' }
     Write-ProbeFile 'liba/src/Lib.yk' ("namespace liba" + [char]10 + "public fun <T> $function(x: T): Int = $expr")
     Invoke-PluginCase "build $v library" 0 @('build','--bytecode',$plug,"$w/liba",'--out',"$w/$v")
@@ -194,8 +194,8 @@ public fun <T : AnyRef> route(x: T): Int = pick(x)
 '@
 Write-ProbeFile 'app/src/Main.yk' @'
 import liba.*
-class Item
-fun main(): Int = route("a") * 10 + route(Item())
+internal class Item
+internal fun main(): Int = route("a") * 10 + route(Item())
 '@
 Invoke-PluginCase 'build shared and specialized calls' 0 @('build','--bytecode',"$w/app",'--out',"$w/shared")
 Invoke-PluginCase 'link shared and specialized calls' 12 @("$bin/std.ykb","$w/shared/liba.ykb","$w/shared/app.ykb") $runner
@@ -203,9 +203,9 @@ Write-ProbeFile 'liba/src/Lib.yk' ("namespace liba.test" + [char]10 + 'public an
 Write-ProbeFile 'app/src/Main.yk' ("import liba.test.*" + [char]10 + '@Test fun unrelated() {}')
 Invoke-PluginCase 'ignore foreign test namespace' 0 @('test',"$w/app") $yani '(?s)VM 0/0 passed.*AOT 0/0 passed'
 Write-ProbeFile 'unrelated.yk' @'
-annotation class Test
+internal annotation class Test
 @Test
-fun ordinary() {}
+internal fun ordinary() {}
 '@
 Invoke-PluginCase 'ignore unrelated annotation' 0 @('test',"$w/unrelated.yk") $yani '(?s)VM 0/0 passed.*AOT 0/0 passed'
 if ($script:failures) { throw "Failed checks: $script:failures" }

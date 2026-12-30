@@ -31,7 +31,7 @@ public class Tag30
 public class Tag31
 
 // 工厂没有可以用来猜测 T 的值
-fun <T> fresh(): ArrayList<T> = ArrayList<T>()
+internal fun <T> fresh(): ArrayList<T> = ArrayList<T>()
 
 public fun make(i: Int): AnyRef = when (i) {
     0 -> fresh<String>()

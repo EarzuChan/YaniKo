@@ -9,7 +9,7 @@ public suspend fun twoWaits(first: ULong, second: ULong): Long {
 }
 
 @Align(4096)
-struct Page(val text: String)
+internal struct Page(internal val text: String)
 
 public suspend fun wideParent(ticket: ULong): Int {
     val p = Page("held")

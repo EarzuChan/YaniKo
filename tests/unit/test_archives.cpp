@@ -162,9 +162,9 @@ public object Limits {
     public const val DEFAULT_REPEATS: Int = 2
 }
 
-var traceEntries: Int = 0
-var traceExits: Int = 0
-var traceProviders: Int = 0
+internal var traceEntries: Int = 0
+internal var traceExits: Int = 0
+internal var traceProviders: Int = 0
 
 public fun context(): Int {
     traceProviders += 1
@@ -258,7 +258,7 @@ public class AddNode(public val a: Int, public val b: Int) : ExprNode
 
 public sealed interface PartiallyHidden
 public class VisibleLeaf(public val v: Int) : PartiallyHidden
-private class HiddenLeaf(val v: Int) : PartiallyHidden
+private class HiddenLeaf(internal val v: Int) : PartiallyHidden
 
 public class Bag<T>(private var item: T) {
     public fun get(): T = item
@@ -364,14 +364,14 @@ public inline fun pluginInlineCalc(x: Int, y: Int): Int {
 import richlib.*
 import std.collections.*
 
-fun evalNode(n: ExprNode): Int {
+internal fun evalNode(n: ExprNode): Int {
     return when (n) {
         is LitNode -> n.v
         is AddNode -> n.a + n.b
     }
 }
 
-fun evalOutcome(o: Outcome): String {
+internal fun evalOutcome(o: Outcome): String {
     return when (o) {
         is Outcome.Ok -> "ok:" + o.score.toString()
         is Outcome.Fail -> "fail:" + o.reason
@@ -431,7 +431,7 @@ public fun computeDigest(): String {
         p1.toString() + "," + p2.toString() + "," + pi1.toString() + "," + pi2.toString() + "|" + traceStr
 }
 
-fun main() {
+internal fun main() {
     println(computeDigest())
 }
 )";
@@ -495,9 +495,9 @@ fun main() {
     // 6. 验证 `yani test` 在上游 test.yklib 与 richlib.yklib 源码均物理删除后，双模（VM + AOT）执行全部通过
     fs::path appTestsDir = tmp.dir / "app_tests";
     writeLfFile(appTestsDir / "yaniko.module.yaml", "name: app_tests\ndependencies:\n  test: ../dist/test.yklib\n  richlib:\n    path: ../dist/richlib.yklib\n");
-    writeLfFile(appTestsDir / "src/Suite.yk", "namespace app_tests\n\nimport test.*\n" + appBodyCore.substr(appBodyCore.find("import richlib.*"), appBodyCore.find("fun main()") - appBodyCore.find("import richlib.*")) +
-                                                  "\n@Test\nfun verifyRichlibDigest() {\n    assertEqStr(computeDigest(), \"" + expectedDigest +
-                                                  "\")\n}\n\n@Test\nfun verifyPluginShortcutAndDefaults() {\n    resetPluginTrace()\n    val a = pluginCalc(11)\n    val b = greetWithDefaults(\"Zed\")\n"
+    writeLfFile(appTestsDir / "src/Suite.yk", "namespace app_tests\n\nimport test.*\n" + appBodyCore.substr(appBodyCore.find("import richlib.*"), appBodyCore.find("internal fun main()") - appBodyCore.find("import richlib.*")) +
+                                                  "\n@Test\ninternal fun verifyRichlibDigest() {\n    assertEqStr(computeDigest(), \"" + expectedDigest +
+                                                  "\")\n}\n\n@Test\ninternal fun verifyPluginShortcutAndDefaults() {\n    resetPluginTrace()\n    val a = pluginCalc(11)\n    val b = greetWithDefaults(\"Zed\")\n"
                                                   "    assertEqStr(a.toString() + \":\" + b + \":\" + pluginTraceSummary(), \"42:Hi-Zedx2:p=1,e=1,l=1\")\n}\n");
     ProcOut testCmdRes = runCmdCapture(L"\"" + yaniExe.wstring() + L"\" test \"" + appTestsDir.wstring() + L"\"");
     if (testCmdRes.exitCode != 0) {
@@ -591,13 +591,13 @@ public fun probeDev(): String {
 
     fs::path privAppBad = tmp.dir / "privapp_bad";
     writeLfFile(privAppBad / "yaniko.module.yaml", "name: privapp_bad\ndependencies:\n  privmid: ../dist/privmid.yklib\n");
-    writeLfFile(privAppBad / "src/Main.yk", "import privbase.*\nfun main() { println(baseSecret(1).toString()) }\n");
+    writeLfFile(privAppBad / "src/Main.yk", "import privbase.*\ninternal fun main() { println(baseSecret(1).toString()) }\n");
     ProcOut leakTry = runCmdCapture(L"\"" + yaniExe.wstring() + L"\" build --bytecode \"" + privAppBad.wstring() + L"\"");
     YK_ASSERT_TRUE(leakTry.exitCode != 0);
 
     fs::path privAppOk = tmp.dir / "privapp_ok";
     writeLfFile(privAppOk / "yaniko.module.yaml", "name: privapp_ok\ndependencies:\n  privmid: ../dist/privmid.yklib\n");
-    writeLfFile(privAppOk / "src/Main.yk", "import privmid.*\nfun main() { println(\"priv_ok=\" + midCompute(5).toString()) }\n");
+    writeLfFile(privAppOk / "src/Main.yk", "import privmid.*\ninternal fun main() { println(\"priv_ok=\" + midCompute(5).toString()) }\n");
     ProcOut privVmRun = runCmdCapture(L"\"" + yaniExe.wstring() + L"\" run \"" + privAppOk.wstring() + L"\"");
     YK_ASSERT_EQ(privVmRun.exitCode, 0);
     YK_ASSERT_TRUE(privVmRun.out.find("priv_ok=70") != std::string::npos);
@@ -632,7 +632,15 @@ public struct GuardedBox(public val openVal: Int, private val hiddenSeed: Int = 
 
 public sealed interface GuardedChoice
 public class PublicArm(public val v: Int) : GuardedChoice
-private class SecretArm(val v: Int) : GuardedChoice
+private class SecretArm(internal val v: Int) : GuardedChoice
+
+sealed interface Choice<T>
+class Known<T>(val value: T) : Choice<T>
+private class Hidden<T>(private val value: T) : Choice<T>
+class Counter {
+    var count: Int = 0
+        internal set
+}
 
 public fun exportedWork(x: Int): Int = x + secPrivateFn() + secInternalFn()
 public inline fun exportedInline(x: Int): Int = x * 4 + SEC_CONST
@@ -673,7 +681,7 @@ public inline fun exportedInline(x: Int): Int = x * 4 + SEC_CONST
         }
     };
 
-    const std::string minimalConsumer = "import sec_pkg.*\nfun main(): Int = exportedWork(1) + exportedInline(2)\n";
+    const std::string minimalConsumer = "import sec_pkg.*\ninternal fun main(): Int = exportedWork(1) + exportedInline(2)\n";
 
     // 1. 魔数错误、截断头部、截断载荷、单字节翻转（64 位校验和不匹配）
     {
@@ -750,7 +758,7 @@ public inline fun exportedInline(x: Int): Int = x * 4 + SEC_CONST
         fs::remove_all(apiMidDir);
 
         auto apiMidBytes = readBinVec(distDir / "api_mid.yklib");
-        expectCompileReject("api_mid", apiMidBytes, "import api_mid.*\nfun main(): Int = makeLeaf(3).v\n", "requires transitive 'api: true' dependency 'api_leaf'");
+        expectCompileReject("api_mid", apiMidBytes, "import api_mid.*\ninternal fun main(): Int = makeLeaf(3).v\n", "requires transitive 'api: true' dependency 'api_leaf'");
     }
 
     // 5. 架构缺失拦截：仅打包 x64 后请求 `--aot --target arm64`，以及 `--bytecode-only` 打包后请求 `--aot`
@@ -762,7 +770,7 @@ public inline fun exportedInline(x: Int): Int = x * 4 + SEC_CONST
 
         fs::path archConsumer = tmp.dir / "arch_consumer";
         writeLfFile(archConsumer / "yaniko.module.yaml", "name: arch_consumer\ndependencies:\n  sec_pkg: ../dist/sec_pkg.yklib\n");
-        writeLfFile(archConsumer / "src/Main.yk", "import sec_pkg.*\nfun main() { println(exportedWork(3).toString()) }\n");
+        writeLfFile(archConsumer / "src/Main.yk", "import sec_pkg.*\ninternal fun main() { println(exportedWork(3).toString()) }\n");
 
         ProcOut arm64Miss = runCmdCapture(L"\"" + yaniExe.wstring() + L"\" build --aot --target arm64 \"" + archConsumer.wstring() + L"\" --out \"" + (tmp.dir / "out_miss_arm64").wstring() + L"\"");
         YK_ASSERT_TRUE(arm64Miss.exitCode != 0);
@@ -770,7 +778,7 @@ public inline fun exportedInline(x: Int): Int = x * 4 + SEC_CONST
 
         fs::path bcOnlyConsumer = tmp.dir / "bconly_consumer";
         writeLfFile(bcOnlyConsumer / "yaniko.module.yaml", "name: bconly_consumer\ndependencies:\n  sec_pkg: ../dist/bconly_sec.yklib\n");
-        writeLfFile(bcOnlyConsumer / "src/Main.yk", "import sec_pkg.*\nfun main() { println(\"bc_ok=\" + exportedWork(3).toString()) }\n");
+        writeLfFile(bcOnlyConsumer / "src/Main.yk", "import sec_pkg.*\ninternal fun main() { println(\"bc_ok=\" + exportedWork(3).toString()) }\n");
 
         ProcOut bcVmOk = runCmdCapture(L"\"" + yaniExe.wstring() + L"\" run \"" + bcOnlyConsumer.wstring() + L"\"");
         if (bcVmOk.exitCode != 0) {
@@ -866,11 +874,13 @@ public inline fun exportedInline(x: Int): Int = x * 4 + SEC_CONST
     // - 禁止访问 sec_pkg 的 private / 非 @PublishedApi internal 符号与 struct 私有字段
     // - zeroed<PodPair>() 合法，但 zeroed<GuardedBox>()（含剥离的私有默认字段）必须编译期拒绝
     // - GuardedChoice（含剥离的 private 子类型 SecretArm）在下游无 else 的 when 表达式必须编译期拒绝
-    expectCompileReject("sec_pkg", validBytes, "import sec_pkg.*\nfun main(): Int = secPrivateFn()\n", "");
-    expectCompileReject("sec_pkg", validBytes, "import sec_pkg.*\nfun main(): Int = secInternalFn()\n", "");
-    expectCompileReject("sec_pkg", validBytes, "import sec_pkg.*\nfun main(): Int = GuardedBox(1).hiddenSeed\n", "");
-    expectCompileReject("sec_pkg", validBytes, "import sec_pkg.*\nfun main(): Int = zeroed<GuardedBox>().openVal\n", "zeroed");
-    expectCompileReject("sec_pkg", validBytes, "import sec_pkg.*\nfun check(c: GuardedChoice): Int = when (c) { is PublicArm -> c.v }\nfun main(): Int = check(PublicArm(1))\n", "exhaustive");
+    expectCompileReject("sec_pkg", validBytes, "import sec_pkg.*\ninternal fun main(): Int = secPrivateFn()\n", "");
+    expectCompileReject("sec_pkg", validBytes, "import sec_pkg.*\ninternal fun main(): Int = secInternalFn()\n", "");
+    expectCompileReject("sec_pkg", validBytes, "import sec_pkg.*\ninternal fun main(): Int = GuardedBox(1).hiddenSeed\n", "");
+    expectCompileReject("sec_pkg", validBytes, "import sec_pkg.*\ninternal fun main(): Int = zeroed<GuardedBox>().openVal\n", "zeroed");
+    expectCompileReject("sec_pkg", validBytes, "import sec_pkg.*\ninternal fun check(c: Choice<Int>): Int = when (c) { is Known<Int> -> c.value }\n", "non-exhaustive");
+    expectCompileReject("sec_pkg", validBytes, "import sec_pkg.*\nfun main() { Counter().count = 3 }\n", "setter is internal");
+    expectCompileReject("sec_pkg", validBytes, "import sec_pkg.*\ninternal fun check(c: GuardedChoice): Int = when (c) { is PublicArm -> c.v }\ninternal fun main(): Int = check(PublicArm(1))\n", "exhaustive");
 }
 
 YK_TEST(legacy_ykb_v1_4_and_ykn_abi16_rejection) {
@@ -1182,7 +1192,7 @@ std::vector<uint8_t> replaceSection(const std::vector<uint8_t>& original, uint32
     return rebuildYklib(original, secs);
 }
 
-std::string compileAgainstYklib(const std::vector<uint8_t>& pkg, bool& outOk, const char* depName = "legacypkg", const std::string& app = "import legacypkg.answer\n\nfun main(): Int = answer()\n") {
+std::string compileAgainstYklib(const std::vector<uint8_t>& pkg, bool& outOk, const char* depName = "legacypkg", const std::string& app = "import legacypkg.answer\n\ninternal fun main(): Int = answer()\n") {
     YkSourceFile sf{"App.yk", app.data(), app.size()};
     YkPrecompiledDep pdep{depName, 0, pkg.data(), pkg.size()};
     YkCompileModuleExOptions opts{};
@@ -1350,6 +1360,13 @@ YK_TEST(yklib_format1_and_mixed_archive_rejection) {
     const auto previous = legacyDir.parent_path() / "ykb14_abi31_entry";
     expectYklibRejectedEverywhere("ABI 31 package", readBinVec(previous / "previous.yklib"), "archive has 31, expected " + std::to_string(YK_RUNTIME_ABI_VERSION), true, true, true);
     rejectArtifacts(previous, "previous", "14.0", 31u);
+    const auto visibility = legacyDir.parent_path() / "ykb15_abi32_visibility";
+    expectYklibRejectedEverywhere("ABI 32 package", readBinVec(visibility / "annotated.yklib"), "archive has 32, expected " + std::to_string(YK_RUNTIME_ABI_VERSION), true, true, true);
+    rejectArtifacts(visibility, "annotated", "15.0", 32u);
+    for (const auto& part : splitYklibSections(readBinVec(visibility / "annotated.yklib"))) {
+        if (part.kind == YK_YKLIB_SEC_TYPED_HIR)
+            expectYklibRejectedEverywhere("Typed-HIR v2", replaceSection(good, part.kind, part.arch, part.payload), "Typed-HIR section version 2", true, true, true);
+    }
 
     // 5. 当前版 .ykn 自带 .ykmeta，文件与内存装载核对其 ABI 与模块名
     for (const auto& s : secs) {
@@ -1373,7 +1390,7 @@ YK_TEST(yklib_suspend_extension_default_slots) {
 public suspend fun <T> T.choose(fallback: T = this): T = fallback
 public suspend fun <T> applyDefault(action: suspend (T) -> Int, x: T, callback: suspend (T) -> Int = action): Int = callback(x)
 
-public class Holder<T>(val t: T) {
+public class Holder<T>(internal val t: T) {
     public suspend fun Int.plusD(x: Int = 42): Int = x
     public suspend fun member(n: Int = 3): Int = n
     public suspend fun run(): Int = 1.plusD() + member()
@@ -1489,7 +1506,7 @@ public class Relay<T : AnyRef>(public val tag: T) {
     const auto typed = std::ranges::find(ordinary, YK_YKLIB_SEC_TYPED_HIR, &YklibSection::kind);
     YK_ASSERT_TRUE(typed != ordinary.end());
     const auto mixed = replaceSection(provider, typed->kind, typed->arch, typed->payload);
-    const std::string unused = "fun main(): Int = 42\n";
+    const std::string unused = "internal fun main(): Int = 42\n";
     bool ok = false;
     const auto validDiag = compileAgainstYklib(provider, ok, "susplib", unused);
     if (!ok)

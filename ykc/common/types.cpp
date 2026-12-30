@@ -34,7 +34,7 @@ TypeTable::TypeTable() {
     inv.align = 1u;
     m_types.push_back(std::move(inv));
     m_unit = addBuiltin(TypeKind::Unit, "Unit", 1u, 1u, false);
-    m_nothing = addBuiltin(TypeKind::Nothing, "Nothing", 0u, 1u, false);
+    m_nothing = addBuiltin(TypeKind::Nothing, "Nothing", 1u, 1u, false);
     {
         TypeId nnId = static_cast<TypeId>(m_types.size());
         TypeInfo nn;

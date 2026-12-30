@@ -1,40 +1,40 @@
-annotation class Trace
+internal annotation class Trace
 
-var hits: Int = 0
-var contexts: Int = 0
+internal var hits: Int = 0
+internal var contexts: Int = 0
 
-fun context(): Int {
+internal fun context(): Int {
     contexts += 1
     return 1
 }
 
-fun enter(value: Int) {
+internal fun enter(value: Int) {
     hits += value
 }
 
-fun leave(value: Int) {
+internal fun leave(value: Int) {
     hits += value
 }
 
-interface Counter {
+internal interface Counter {
     @Trace
-    fun add(x: Int): Int
+    internal fun add(x: Int): Int
 }
 
-class Calc(val base: Int) : Counter {
+internal class Calc(internal val base: Int) : Counter {
     @Trace
-    override fun add(x: Int): Int = x + base
+    internal override fun add(x: Int): Int = x + base
 }
 
-fun invoke(f: (Int) -> Int): Int = f(1) + f(2)
+internal fun invoke(f: (Int) -> Int): Int = f(1) + f(2)
 
 @Trace
-fun nesting(x: Int): Int {
+internal fun nesting(x: Int): Int {
     val f: (Int) -> Int = { y -> invoke { z -> Calc(x).add(y + z) } }
     return f(1)
 }
 
-fun main(): Int {
+internal fun main(): Int {
     val c = Calc(1)
     val bound: (Int) -> Int = c::add
     val plain: (Calc, Int) -> Int = Calc::add

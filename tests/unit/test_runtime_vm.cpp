@@ -26,7 +26,7 @@ YkStatus rtCall(YkSpace* sp, const char* mod, const char* fn, std::initializer_l
 } // namespace
 
 YK_TEST(ykb_magic_and_version_validation) {
-    const std::string src = "fun main(): Int = 42";
+    const std::string src = "internal fun main(): Int = 42";
     YkCompileOptions opts{};
     opts.module_name = "demo";
     opts.file_path = "demo.yk";
@@ -81,8 +81,8 @@ YK_TEST(ykb_magic_and_version_validation) {
 
 YK_TEST(vm_div_zero_panic_unwinds_cleanly) {
     const std::string src = R"(
-fun boom(x: Int): Int = 10 / x
-fun main(): Int = boom(0)
+internal fun boom(x: Int): Int = 10 / x
+internal fun main(): Int = boom(0)
 )";
     YkCompileOptions opts{};
     opts.module_name = "div0";
@@ -113,10 +113,10 @@ fun main(): Int = boom(0)
 
 YK_TEST(vm_panic_builtin_unwinds_cleanly) {
     const std::string src = R"(
-fun failNow(): Int {
+internal fun failNow(): Int {
     panic("builtin panic ok")
 }
-fun main(): Int = failNow()
+internal fun main(): Int = failNow()
 )";
     YkCompileOptions opts{};
     opts.module_name = "pbuiltin";
@@ -207,7 +207,7 @@ YK_TEST(runtime_dragon4_format_and_utf8_validation) {
 YK_TEST(vm_deep_recursion_uses_heap_frames_and_respects_limit) {
     const std::string src = R"(
 public fun down(n: Int): Int = if (n == 0) 0 else down(n - 1) + 1
-fun main(): Int = down(5000)
+internal fun main(): Int = down(5000)
 )";
     YkCompileOptions opts{};
     opts.module_name = "deep";
@@ -571,7 +571,7 @@ int32_t vmNativeCallClosure(YkSpace* space, yk::Fn<int32_t(int32_t)> cb, int32_t
 YK_TEST(runtime_yk_closure_call_inside_native_unwind) {
     const std::string src = R"(
 @Native("vm_host.call_cb")
-fun callCb(cb: (Int) -> Int, x: Int): Int
+internal fun callCb(cb: (Int) -> Int, x: Int): Int
 
 public fun testOk(k: Int): Int {
     var base = 10
@@ -799,11 +799,11 @@ public fun makeFn(k: Int): (Int) -> Int = { x -> x + k }
     // 2. VM <init> 顶层初始化 panic 后回滚模块，阻止残留半初始化状态
     {
         auto badInitBc = compileTestYkb("vm_init_fail", R"(
-fun boom(): Int {
+internal fun boom(): Int {
     panic("vm-init-panic")
     return 1
 }
-val g: Int = boom()
+internal val g: Int = boom()
 public fun readG(): Int = g
 )");
         YkSpace* sp = yk_space_create();
@@ -837,7 +837,7 @@ public fun readG(): Int = g
     {
         auto nativeBc = compileTestYkb("bind_ref_mod", R"(
 @Native("t.bind_refs")
-fun callRefs(s: String, f: Boolean, a: Int, b: Int): String
+internal fun callRefs(s: String, f: Boolean, a: Int, b: Int): String
 public fun test(): String = callRefs("hi", true, 20, 22)
 )");
         YkSpace* sp = yk_space_create();
@@ -856,11 +856,11 @@ public fun test(): String = callRefs("hi", true, 20, 22)
     // 5. ykb_loader 元数据篡改防线：elem_type_idx==0 / fields 越界 / vtable 越界 / sub_fields 循环
     {
         auto metaBc = compileTestYkb("bad_meta", R"(
-interface I { fun ping(): Int }
-class C(val arr: InlineArray<String, 2>) : I {
-    override fun ping(): Int = arr[0].length
+internal interface I { internal fun ping(): Int }
+internal class C(internal val arr: InlineArray<String, 2>) : I {
+    internal override fun ping(): Int = arr[0].length
 }
-fun mk(): Int = C(InlineArray<String, 2> { "a" }).ping()
+internal fun mk(): Int = C(InlineArray<String, 2> { "a" }).ping()
 )");
         YkbTypeOffsetInfo arrInfo{};
         YkbTypeOffsetInfo clsInfo{};
@@ -904,7 +904,7 @@ fun mk(): Int = C(InlineArray<String, 2> { "a" }).ping()
 YK_TEST(raw_array_gc_stress_and_access_guard) {
     // 1. 用户模块禁止直接使用 RawArray / rawArrayAlloc / rawArrayCopy
     {
-        std::string userSrc = "fun f(): Int { val a: RawArray<Int> = rawArrayAlloc<Int>(4); return a.length }\n";
+        std::string userSrc = "internal fun f(): Int { val a: RawArray<Int> = rawArrayAlloc<Int>(4); return a.length }\n";
         YkCompileOptions opts{};
         opts.mode = YK_COMPILE_BYTECODE;
         opts.module_name = "user_mod";
@@ -921,8 +921,8 @@ YK_TEST(raw_array_gc_stress_and_access_guard) {
     {
         auto bc = compileTestYkb("std", R"(
 @Align(32)
-struct Entry(var tag: Int, var label: String, var note: String?) {
-    mutating fun bump(suffix: String) {
+internal struct Entry(internal var tag: Int, internal var label: String, internal var note: String?) {
+    internal mutating fun bump(suffix: String) {
         tag += 10
         label = label + suffix
     }
@@ -967,8 +967,8 @@ public fun runStress(): String {
         // 3. 验证 C11 AOT 模式同样成功生成并在 yk_raw_array_new 前同步 GC 根帧
         const char* rawArrSrc = R"(
 @Align(32)
-struct Entry(var tag: Int, var label: String)
-fun mk(): Int {
+internal struct Entry(internal var tag: Int, internal var label: String)
+internal fun mk(): Int {
     val keep = "live"
     val arr: RawArray<Entry> = rawArrayAlloc<Entry>(2)
     arr[0] = Entry(1, keep)
@@ -1052,7 +1052,7 @@ public fun goodZero(): Int {
         // 用 NativeWrapper 包装对象 + collections 测试 GC 回收
         auto bc = compileTestYkb("col_gc", R"(
 @Native("test.allocTracked")
-fun allocTracked(id: Int): AnyRef
+internal fun allocTracked(id: Int): AnyRef
 
 public fun exercise(): Int {
     val list = ArrayList<AnyRef>()
@@ -1100,12 +1100,12 @@ public fun exercise(): Int {
     // 3. 堆内嵌二维 InlineArray 越界检查 panic 清理（不发生 side-effect 后续求值）
     {
         auto bc = compileTestYkb("heap_oob", R"(
-struct Cell(var x: Int)
-class Box {
-    var mat: InlineArray<InlineArray<Cell, 4>, 8> = zeroed()
+internal struct Cell(internal var x: Int)
+internal class Box {
+    internal var mat: InlineArray<InlineArray<Cell, 4>, 8> = zeroed()
 }
-var side = 0
-fun bump(): Int {
+internal var side = 0
+internal fun bump(): Int {
     side += 1
     return 0
 }
@@ -1133,7 +1133,7 @@ public fun badRead(): Int {
 
     // 4. 验证 YK_OP_RAW_ARRAY_CLEAR 与 YK_OP_HEAP_OFF_* 越界指令校验
     {
-        auto bc = compileTestYkb("bad_op", "fun main(): Int = 1\n");
+        auto bc = compileTestYkb("bad_op", "internal fun main(): Int = 1\n");
         // 检查加载合法模块后破坏 format_minor 被拒绝
         std::vector<uint8_t> badVer = bc;
         badVer[6] = 250u;
@@ -1347,9 +1347,9 @@ public fun callWriteBytesMut(): Int {
     return 1
 }
 
-fun makeErrRes(): Result<Int, String> = Err("e")
+internal fun makeErrRes(): Result<Int, String> = Err("e")
 
-fun captureAndClose(mode: Int): MemScope? {
+internal fun captureAndClose(mode: Int): MemScope? {
     var escaped: MemScope? = null
     if (mode == 0) {
         memScope { escaped = this }

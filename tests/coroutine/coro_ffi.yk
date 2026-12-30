@@ -66,12 +66,12 @@ public suspend fun strings(): Int {
     return a + b
 }
 
-private struct Record(var first: Long, var second: Long, var third: Long) {
-    mutating fun twice() {
+private struct Record(internal var first: Long, internal var second: Long, internal var third: Long) {
+    internal mutating fun twice() {
         grow(this, 2L)
     }
 
-    inline mutating suspend fun twiceLater() {
+    internal inline mutating suspend fun twiceLater() {
         grow(this, delayed(2).toLong())
         pauseNow()
     }

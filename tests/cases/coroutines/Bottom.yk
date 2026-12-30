@@ -1,0 +1,20 @@
+import std.coroutines.*
+
+class Holder<T>(val value: T)
+
+suspend fun read(job: Deferred<Nothing>): Nothing = job.await()
+
+suspend fun main() {
+    val none: Holder<Nothing>? = null
+    println(none == null)
+    val result: Result<Nothing, String> = Result.Err<Nothing, String>("kept")
+    println(result.isErr())
+    coroutineScope<Nothing> {
+        val d = async<Nothing> {
+            yield()
+            println("resumed")
+            panic("no result")
+        }
+        read(d)
+    }
+}

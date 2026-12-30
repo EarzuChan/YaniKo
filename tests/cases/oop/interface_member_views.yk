@@ -1,41 +1,41 @@
-class Item(val n: Int)
+internal class Item(internal val n: Int)
 
-interface Cell<E> {
-    var value: E
-    fun get(): E
-    fun echo(): E {
+internal interface Cell<E> {
+    internal var value: E
+    internal fun get(): E
+    internal fun echo(): E {
         val result: E = get()
         return result
     }
-    fun accept(x: E) { value = x }
+    internal fun accept(x: E) { value = x }
 }
 
-class Direct(override var value: Item) : Cell<Item> {
-    override fun get(): Item = value
+internal class Direct(internal override var value: Item) : Cell<Item> {
+    internal override fun get(): Item = value
 }
 
-interface Reverse<X, Y> : Cell<Y>
+internal interface Reverse<X, Y> : Cell<Y>
 
-class Generic<E : AnyRef, T : AnyRef>(override var value: T) : Reverse<E, T> {
-    override fun get(): T = value
+internal class Generic<E : AnyRef, T : AnyRef>(internal override var value: T) : Reverse<E, T> {
+    internal override fun get(): T = value
 }
 
-class Wrapper(inner: Cell<Item>) : Cell<Item> by inner
-class Forward<T : AnyRef>(inner: Reverse<String, T>) : Reverse<String, T> by inner
+internal class Wrapper(inner: Cell<Item>) : Cell<Item> by inner
+internal class Forward<T : AnyRef>(inner: Reverse<String, T>) : Reverse<String, T> by inner
 
-class Box<T>(val item: T)
+internal class Box<T>(internal val item: T)
 
-interface Select<A> {
-    fun pick(x: A): A = x
-    fun pick(x: Int): Int = x
-    fun maybe(x: A?): A? = x
+internal interface Select<A> {
+    internal fun pick(x: A): A = x
+    internal fun pick(x: Int): Int = x
+    internal fun maybe(x: A?): A? = x
 }
 
-interface Nested<T> : Select<Box<T>>
-class Reader : Nested<Item>
-class Text : Select<String>
+internal interface Nested<T> : Select<Box<T>>
+internal class Reader : Nested<Item>
+internal class Text : Select<String>
 
-fun main() {
+internal fun main() {
     val d = Direct(Item(1))
     val i: Cell<Item> = d
     println(d.echo().n)

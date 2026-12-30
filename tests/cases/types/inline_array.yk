@@ -1,4 +1,4 @@
-fun main() {
+internal fun main() {
     var acc = 10
     val a1 = InlineArray<Int, 4> { i ->
         acc += i

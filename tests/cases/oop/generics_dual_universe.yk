@@ -1,87 +1,87 @@
-interface Named {
-    fun label(): String
+internal interface Named {
+    internal fun label(): String
 }
 
-interface Printable {
-    fun render(): String
+internal interface Printable {
+    internal fun render(): String
 }
 
-interface MyComparable<T> {
-    operator fun compareTo(other: T): Int
+internal interface MyComparable<T> {
+    internal operator fun compareTo(other: T): Int
 }
 
-interface MyList<T> {
-    fun getAt(i: Int): T
+internal interface MyList<T> {
+    internal fun getAt(i: Int): T
 }
 
-class SingleList<T>(val elem: T) : MyList<T> {
-    override fun getAt(i: Int): T = elem
+internal class SingleList<T>(internal val elem: T) : MyList<T> {
+    internal override fun getAt(i: Int): T = elem
 }
 
-struct Vec2(var x: Int, var y: Int) : Named {
-    override fun label(): String = "Vec2(" + x.toString() + "," + y.toString() + ")"
+internal struct Vec2(internal var x: Int, internal var y: Int) : Named {
+    internal override fun label(): String = "Vec2(" + x.toString() + "," + y.toString() + ")"
 }
 
-class Tag(val text: String) : Named, Printable, MyComparable<Tag> {
-    override fun label(): String = text
-    override fun render(): String = "[" + text + "]"
-    override operator fun compareTo(other: Tag): Int = text.length - other.text.length
+internal class Tag(internal val text: String) : Named, Printable, MyComparable<Tag> {
+    internal override fun label(): String = text
+    internal override fun render(): String = "[" + text + "]"
+    internal override operator fun compareTo(other: Tag): Int = text.length - other.text.length
 }
 
-data struct DataPair<A, B>(val first: A, val second: B)
+internal data struct DataPair<A, B>(internal val first: A, internal val second: B)
 
-infix fun <A, B> A.pairTo(that: B): DataPair<A, B> = DataPair(this, that)
+internal infix fun <A, B> A.pairTo(that: B): DataPair<A, B> = DataPair(this, that)
 
-class CounterBox(var count: Int)
+internal class CounterBox(internal var count: Int)
 
-class MutSlot<T>(var item: T) {
-    operator fun get(i: Int): T = item
-    operator fun set(i: Int, v: T) {
+internal class MutSlot<T>(internal var item: T) {
+    internal operator fun get(i: Int): T = item
+    internal operator fun set(i: Int, v: T) {
         item = v
     }
 }
 
-class SortedHolder<T : MyComparable<T>>(var best: T) {
-    fun consider(cand: T) {
+internal class SortedHolder<T : MyComparable<T>>(internal var best: T) {
+    internal fun consider(cand: T) {
         if (cand > best) {
             best = cand
         }
     }
 }
 
-fun <T : MyComparable<T>> pickMax(a: T, b: T): T = if (a >= b) a else b
+internal fun <T : MyComparable<T>> pickMax(a: T, b: T): T = if (a >= b) a else b
 
-struct CustomPair<A, B>(val first: A, val second: B)
+internal struct CustomPair<A, B>(internal val first: A, internal val second: B)
 
-typealias StrPair<V> = CustomPair<String, V>
+internal typealias StrPair<V> = CustomPair<String, V>
 
-class Holder<T>(val value: T) {
-    fun describe(): String = "H:" + value.toString()
+internal class Holder<T>(internal val value: T) {
+    internal fun describe(): String = "H:" + value.toString()
 }
 
-enum Maybe<T> {
+internal enum Maybe<T> {
     Some(value: T),
     None
 }
 
-fun <T : AnyValue> wrapValue(x: T): Boxed<T> = Boxed(x)
+internal fun <T : AnyValue> wrapValue(x: T): Boxed<T> = Boxed(x)
 
-fun <T> formatBoth(x: T): String where T : Named, T : Printable {
+internal fun <T> formatBoth(x: T): String where T : Named, T : Printable {
     return x.label() + "=" + x.render()
 }
 
-fun <T : AnyRef> isInstanceOf(x: AnyRef): Boolean = x is T
+internal fun <T : AnyRef> isInstanceOf(x: AnyRef): Boolean = x is T
 
-fun <U : AnyRef> outerCheck(x: AnyRef): Boolean = isInstanceOf<U>(x)
+internal fun <U : AnyRef> outerCheck(x: AnyRef): Boolean = isInstanceOf<U>(x)
 
-inline fun <T> T.myAlso(block: (T) -> Unit): T {
+internal inline fun <T> T.myAlso(block: (T) -> Unit): T {
     block(this)
     return this
 }
 
-inline fun <T, R> T.myLet(block: (T) -> R): R = block(this)
+internal inline fun <T, R> T.myLet(block: (T) -> R): R = block(this)
 
-fun main() {
+internal fun main() {
     // 1. 值类型特化 + typealias
     val p: StrPair<Vec2> = CustomPair("pt", Vec2(3, 4))
     println(p.first + ":" + p.second.label())

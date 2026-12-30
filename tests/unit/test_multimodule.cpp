@@ -240,11 +240,11 @@ public fun secretVal(): Int = 99
     // 6. 两层 std 命名空间校验：根 std 免 import，std.math 必须显式 import
     {
         std::string err;
-        compileModToBytecode("math_no_imp", {{"a.yk", "fun main(): Int = abs(-5)\n"}}, {}, false, &err);
+        compileModToBytecode("math_no_imp", {{"a.yk", "internal fun main(): Int = abs(-5)\n"}}, {}, false, &err);
         YK_ASSERT_FALSE(err.empty());
     }
     {
-        auto bc = compileModToBytecode("math_with_imp", {{"a.yk", "import std.math.*\nfun main(): Int = clamp(abs(-12), 1, 9)\n"}}, {}, true);
+        auto bc = compileModToBytecode("math_with_imp", {{"a.yk", "import std.math.*\ninternal fun main(): Int = clamp(abs(-12), 1, 9)\n"}}, {}, true);
         yk_vm_install();
         YkSpace* sp = yk_space_create();
         yk_space_register_std_natives(sp);
@@ -260,11 +260,11 @@ public fun secretVal(): Int = 99
     {
         auto bc = compileModToBytecode("scoped_mod",
                                        {
-                                           {"src/A.yk", "private struct LocalTag(val v: Int)\nprivate fun helper(): Int = LocalTag(10).v\nfun abs(x: Int): Int = x + 100\n"},
-                                           {"src/B.yk", "private struct LocalTag(val a: Int, val b: Int)\nprivate fun helper(): Int = LocalTag(3, 4).a + LocalTag(3, 4).b\npublic fun callB(): Int = helper()\n"},
+                                           {"src/A.yk", "private struct LocalTag(internal val v: Int)\nprivate fun helper(): Int = LocalTag(10).v\ninternal fun abs(x: Int): Int = x + 100\n"},
+                                           {"src/B.yk", "private struct LocalTag(internal val a: Int, internal val b: Int)\nprivate fun helper(): Int = LocalTag(3, 4).a + LocalTag(3, 4).b\npublic fun callB(): Int = helper()\n"},
                                            {"src/Sub1.yk", "namespace scoped_mod.s1\npublic fun tagVal(): Int = 20\n"},
                                            {"src/Sub2.yk", "namespace scoped_mod.s2\npublic fun tagVal(): Int = 30\n"},
-                                           {"src/Main.yk", "import scoped_mod.s1.tagVal as t1\nimport scoped_mod.s2.tagVal as t2\nfun main(): Int = abs(-5) + callB() + t1() + t2()\n"},
+                                           {"src/Main.yk", "import scoped_mod.s1.tagVal as t1\nimport scoped_mod.s2.tagVal as t2\ninternal fun main(): Int = abs(-5) + callB() + t1() + t2()\n"},
                                        },
                                        {}, true);
         yk_vm_install();
@@ -313,8 +313,8 @@ public interface Right { public fun sum(a: Int, b: Int = a + 20): Int }
     const auto second = provider(std::string(source).replace(source.find("20"), 2, "21"));
     const std::string caller = R"(
 import base.*
-interface Both : Right, Left
-class Impl : Both { override fun sum(i: Int, j: Int): Int = i + j }
+internal interface Both : Right, Left
+internal class Impl : Both { internal override fun sum(i: Int, j: Int): Int = i + j }
 public fun read(): Int = )";
     yk_vm_install();
     // 只省略第二个形参时，替换第一个默认值不影响旧调用方。全部显式传值时两个来源都不依赖
@@ -510,7 +510,7 @@ public fun runDiamond(): Int {
     return a + b + sharedCounter + v.x + v.y + w.item.length
 }
 
-fun main(): Int = runDiamond()
+internal fun main(): Int = runDiamond()
 )");
 
     fs::path yaniExe = fs::path(YK_DEFAULT_BIN_DIR) / "yani.exe";
@@ -570,7 +570,7 @@ YK_TEST(multimodule_align_spread_churn_and_transitive_priv_isolation) {
         writeTextFile(tmpRoot / "t_mid" / "yaniko.module.yaml", "name: mid_mod\ndependencies:\n  leaf_priv: ../t_leaf\n");
         writeTextFile(tmpRoot / "t_mid" / "src" / "Mid.yk", "import leaf_priv.hiddenLeaf\npublic fun callMid(): Int = hiddenLeaf()\n");
         writeTextFile(tmpRoot / "t_app_bad" / "yaniko.module.yaml", "name: app_bad\ndependencies:\n  mid_mod: ../t_mid\n");
-        writeTextFile(tmpRoot / "t_app_bad" / "src" / "App.yk", "import leaf_priv.hiddenLeaf\nfun main(): Int = hiddenLeaf()\n");
+        writeTextFile(tmpRoot / "t_app_bad" / "src" / "App.yk", "import leaf_priv.hiddenLeaf\ninternal fun main(): Int = hiddenLeaf()\n");
 
         std::wstring cmdBad = L"\"" + yaniExe.wstring() + L"\" build \"" + (tmpRoot / "t_app_bad").wstring() + L"\" --bytecode --out \"" + (tmpRoot / "out_bad").wstring() + L"\"";
         YK_ASSERT_TRUE(runCmdSilent(cmdBad) != 0);
@@ -603,7 +603,7 @@ dependencies:
     writeTextFile(tmpRoot / "edge_app" / "src" / "Main.yk", R"(
 import vec_lib.*
 
-fun sumAll(vararg nums: Int): Int {
+internal fun sumAll(vararg nums: Int): Int {
     var total = 0
     for (n in nums) {
         total += n
@@ -611,7 +611,7 @@ fun sumAll(vararg nums: Int): Int {
     return total
 }
 
-fun main(): Int {
+internal fun main(): Int {
     // (a) 跨模块 @Align(32) 值参传递 + 解构 + 默认 equals / toString
     val v0 = Simd4(1, 2, 3, 4)
     val v1 = transformSimd(5, v0, 2)
@@ -712,7 +712,7 @@ public object KeyTable {
 }
 
 public class ScaleCfg {
-    companion {
+    internal companion {
         public const val MUL: Int = 5
     }
 }
@@ -721,9 +721,9 @@ public class ScaleCfg {
 import const_lib.*
 
 // 故意在下游分配 g_0，验证跨模块 const val 绝不会误读本模块 g_0
-val g0: NUInt = 999u
+internal val g0: NUInt = 999u
 
-fun main(): Int {
+internal fun main(): Int {
     val a = if (VK_UP == 0x26u && g0 == 999u) 10 else 0
     val b = if (TAG == "vk") 20 else 0
     val c = KeyTable.ENTER + KeyTable.ESC
@@ -823,7 +823,7 @@ public fun crossNative(a: Int, b: Int): Int
         writeTextFile(tmpRoot / "ffi_app" / "src" / "Main.yk", R"(
 import ffi_lib.*
 
-fun main(): Int {
+internal fun main(): Int {
     // 1. 标量 @MutablePointer 写回
     var v = 10
     extInc(v, 7)
@@ -926,7 +926,7 @@ public fun crossNative(a: Int, b: Int): Int
     // =========================================================================
     {
         std::string uiSrcV1 = R"(
-internal struct InternalMsg(var code: Int, var tag: String)
+internal struct InternalMsg(internal var code: Int, internal var tag: String)
 
 internal fun makeDefaultMsg(): InternalMsg = InternalMsg(7, "ok")
 
@@ -941,7 +941,7 @@ public class WinBox(public val id: Int) {
         std::string uiAppSrc = R"(
 import ui_lib.*
 
-fun main(): Int {
+internal fun main(): Int {
     val w = WinBox(10)
     // id(10) + width(640) + explicitBuf.code(1) + inferredBuf.code(7) = 658
     if (w.width != 640) return 1
@@ -977,13 +977,13 @@ fun main(): Int {
 
         // 下游直接引用上游 internal 类型或 internal 函数仍必须编译报错
         std::string errMsg;
-        (void)compileModToBytecode("ui_bad", {{"Main.yk", "import ui_lib.*\nfun main(): Int { val m = InternalMsg(1, \"x\"); return m.code }\n"}}, {{"ui_lib", false, {{"Window.yk", uiSrcV1}}}}, false, &errMsg);
+        (void)compileModToBytecode("ui_bad", {{"Main.yk", "import ui_lib.*\ninternal fun main(): Int { val m = InternalMsg(1, \"x\"); return m.code }\n"}}, {{"ui_lib", false, {{"Window.yk", uiSrcV1}}}}, false, &errMsg);
         YK_ASSERT_TRUE(!errMsg.empty());
 
         // 4C：内部值类型 InternalMsg 字段顺序由 (Int, String) 改为 (String, Int)（大小均为 16B，但 GC 引用偏移变化！）
         // 仅重编 ui_lib 后装载旧 ui_app 必须因 WinBox 递归布局指纹变化被拒载！
         std::string uiSrcV2 = R"(
-internal struct InternalMsg(var tag: String, var code: Int)
+internal struct InternalMsg(internal var tag: String, internal var code: Int)
 
 internal fun makeDefaultMsg(): InternalMsg = InternalMsg("ok", 7)
 
@@ -1027,9 +1027,9 @@ internal struct InternalOnly(public val a: Int)
         }
     };
 
-    checkWithLib("import z_lib.*\nfun main() { val p = zeroed<CleanPub>(); val arr = InlineArray<CleanPub, 2>() }\n", true, "");
-    checkWithLib("import z_lib.*\nfun main() { val p = zeroed<HiddenFieldPub>() }\n", false, "not visible at call site");
-    checkWithLib("import z_lib.*\nfun main() { val arr = InlineArray<HiddenFieldPub, 2>() }\n", false, "not visible at call site");
+    checkWithLib("import z_lib.*\ninternal fun main() { val p = zeroed<CleanPub>(); val arr = InlineArray<CleanPub, 2>() }\n", true, "");
+    checkWithLib("import z_lib.*\ninternal fun main() { val p = zeroed<HiddenFieldPub>() }\n", false, "not visible at call site");
+    checkWithLib("import z_lib.*\ninternal fun main() { val arr = InlineArray<HiddenFieldPub, 2>() }\n", false, "not visible at call site");
 }
 
 YK_TEST(multimodule_array_and_list) {
@@ -1063,7 +1063,7 @@ dependencies:
     writeTextFile(tmpRoot / "arr_app" / "src" / "Main.yk", R"(
 import arr_lib.*
 
-fun main(): Int {
+internal fun main(): Int {
     val w = makeWords()
     val w2 = Array<String>(3) { i ->
         if (i == 0) "alpha" else if (i == 1) "beta" else "gamma"
@@ -1168,7 +1168,7 @@ dependencies:
 namespace slice_app
 import slice_lib.*
 
-fun main(): Int {
+internal fun main(): Int {
     val arr = arrayOf(10, 20, 30, 40, 50)
     val ro = arr.asSlice(1, 3)
     val ms = arr.asMutableSlice(2, 2)

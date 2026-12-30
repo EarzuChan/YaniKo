@@ -29,11 +29,11 @@ public inline fun first(): Int = Cell<Int>(1).value
             YK_ASSERT_CONTAINS(diag.items().front().message, expected);
         }
     };
-    check("fun main(): Int = through(first()) + through(\"a\").length");
+    check("internal fun main(): Int = through(first()) + through(\"a\").length");
     check("public inline fun create(): Cell<Int> = Cell<Int>(1)", "internal constructor");
-    check("fun read(x: Cell<Int>): Int = x.read()", "internal method");
+    check("internal fun read(x: Cell<Int>): Int = x.read()", "internal method");
     check("public inline fun read(x: Cell<Int>): Int = x.value", "internal property");
-    check("public fun <T> read(x: Cell<T>): T = x.value\nfun use(x: Cell<Int>): Int = read(x)", "internal property");
+    check("public fun <T> read(x: Cell<T>): T = x.value\ninternal fun use(x: Cell<Int>): Int = read(x)", "internal property");
 }
 
 YK_TEST(cross_module_multihop_witness_sharing_and_cast_messages) {
@@ -91,7 +91,7 @@ public fun <T> hopCastNullable(x: AnyRef?): T? = castInst<T?>(x)
 import liba.*
 import libb.*
 
-fun main(): Int {
+internal fun main(): Int {
     var score = 0
     if (hopCheck<String>("abc")) score += 1
     if (!hopCheck<String>(null)) score += 1
@@ -222,7 +222,7 @@ fun main(): Int {
 import liba.*
 import libb.*
 
-fun main(): Int {
+internal fun main(): Int {
     val bad = hopCastNullable<String?>(Other())
     return if (bad == null) 0 else 1
 }
@@ -265,10 +265,10 @@ public fun <T> tracedCast(x: AnyRef?): T = x as T
     const std::string appSrc = R"(
 import liba.*
 
-class BoxItem
+internal class BoxItem
 
 @Trace
-fun <U> appForward(x: AnyRef?): Int {
+internal fun <U> appForward(x: AnyRef?): Int {
     val fnRef: (AnyRef?) -> String? = ::tracedCast
     val lam = { v: AnyRef? -> tracedMatch<U?>(v) }
     val s = fnRef("ok")
@@ -276,7 +276,7 @@ fun <U> appForward(x: AnyRef?): Int {
     return base + lam(null)
 }
 
-fun main(): Int {
+internal fun main(): Int {
     val r1 = appForward<BoxItem>(BoxItem())
     val r2 = tracedMatch<String>("hi", 7)
     return r1 + r2 + traceAcc
@@ -326,18 +326,18 @@ fun main(): Int {
 
 YK_TEST(overload_divergence_compound_fallback_and_static_checks) {
     const std::string src = R"(
-class Alpha
-class Beta
+internal class Alpha
+internal class Beta
 
-fun pick(x: AnyRef): Int = 10
-fun pick(x: String): Int = 40
+internal fun pick(x: AnyRef): Int = 10
+internal fun pick(x: String): Int = 40
 
-fun <T : AnyRef> checkAndPick(x: T, probe: AnyRef?): Int = (if (probe is T) 1 else 0) + pick(x)
+internal fun <T : AnyRef> checkAndPick(x: T, probe: AnyRef?): Int = (if (probe is T) 1 else 0) + pick(x)
 
-fun <U> castTarget(x: List<String>): U = x as U
-fun <T> forwardCompound(xs: List<T>): ArrayList<T> = xs as ArrayList<T>
+internal fun <U> castTarget(x: List<String>): U = x as U
+internal fun <T> forwardCompound(xs: List<T>): ArrayList<T> = xs as ArrayList<T>
 
-fun main(): Int {
+internal fun main(): Int {
     val a = checkAndPick(Alpha(), Alpha())
     val b = checkAndPick(Beta(), Alpha())
     val s = checkAndPick("str", "str")
@@ -402,18 +402,18 @@ fun main(): Int {
     // 函数目标及不相容 final 类转换仍禁止，完整泛型可从 AnyRef 核验
     {
         DiagnosticEngine d1("Err1.yk");
-        checkWithStd("e1", "Err1.yk", {{"e1", "Err1.yk", false, true, "fun <T> m(x: AnyRef?): Boolean = x is T\nfun main(): Int = if (m<(Int) -> Int>(null)) 1 else 0"}}, d1);
+        checkWithStd("e1", "Err1.yk", {{"e1", "Err1.yk", false, true, "internal fun <T> m(x: AnyRef?): Boolean = x is T\ninternal fun main(): Int = if (m<(Int) -> Int>(null)) 1 else 0"}}, d1);
         YK_ASSERT_TRUE(d1.hasErrors());
         YK_ASSERT_CONTAINS(d1.items().front().message, "function type");
     }
     {
         DiagnosticEngine d2("Err2.yk");
-        checkWithStd("e2", "Err2.yk", {{"e2", "Err2.yk", false, true, "fun <T> m(x: AnyRef): Boolean = x is T\nfun main(): Int = if (m<ArrayList<String>>(\"a\")) 1 else 0"}}, d2);
+        checkWithStd("e2", "Err2.yk", {{"e2", "Err2.yk", false, true, "internal fun <T> m(x: AnyRef): Boolean = x is T\ninternal fun main(): Int = if (m<ArrayList<String>>(\"a\")) 1 else 0"}}, d2);
         YK_ASSERT_FALSE(d2.hasErrors());
     }
     {
         DiagnosticEngine d3("Err3.yk");
-        checkWithStd("e3", "Err3.yk", {{"e3", "Err3.yk", false, true, "class A\nclass B\nfun <T> c(a: A): T = a as T\nfun main(): Int { val b = c<B>(A()); return 0 }"}}, d3);
+        checkWithStd("e3", "Err3.yk", {{"e3", "Err3.yk", false, true, "internal class A\ninternal class B\ninternal fun <T> c(a: A): T = a as T\ninternal fun main(): Int { val b = c<B>(A()); return 0 }"}}, d3);
         YK_ASSERT_TRUE(d3.hasErrors());
         YK_ASSERT_CONTAINS(d3.items().front().message, "impossible cast");
     }
@@ -469,8 +469,8 @@ public fun <A, B> pickWitness(x: AnyRef?): Boolean = x is B
 )";
     const std::string appSrc = R"(
 import liba.*
-class Marker
-fun main(): Int = if (pickWitness<String, Marker>("abc")) 17 else 3
+internal class Marker
+internal fun main(): Int = if (pickWitness<String, Marker>("abc")) 17 else 3
 )";
 
     // 1. 验证 <A, B> 从 x is A 改为 x is B 后，尽管物理参数列表同为 (AnyRef?, $TypeContext)，sigHash 必须改变
@@ -570,7 +570,7 @@ public fun withDef(x: Int = 7, y: Int = 99): Int = x + y
     const std::string appSrc = R"(
 import liba.*
 
-fun main(): Int {
+internal fun main(): Int {
     val c = USED_TOP + Cfg.USED_OBJ + Host.USED_COMP
     val m1 = if (sharedMatch<String>("a")) 1 else 0
     val m2 = if (sharedMatch<String?>(null)) 1 else 0
@@ -703,27 +703,27 @@ fun main(): Int {
 
 YK_TEST(interface_member_argument_contracts) {
     const std::string source = R"(
-class Item
-interface Sink<T> {
-    fun store(x: T)
-    fun accept(x: T) { store(x) }
+internal class Item
+internal interface Sink<T> {
+    internal fun store(x: T)
+    internal fun accept(x: T) { store(x) }
 }
-class D : Sink<Item> {
-    override fun store(x: Item) {}
+internal class D : Sink<Item> {
+    internal override fun store(x: Item) {}
 }
-class Explicit : Sink<Item> {
-    override fun store(x: Item) {}
-    override fun accept(x: Item) {}
+internal class Explicit : Sink<Item> {
+    internal override fun store(x: Item) {}
+    internal override fun accept(x: Item) {}
 }
-interface Reverse<A, B> : Sink<B>
-class PairSink<T : AnyRef, U : AnyRef> : Reverse<U, T> {
-    override fun store(x: T) {}
-    fun own(x: T) {}
+internal interface Reverse<A, B> : Sink<B>
+internal class PairSink<T : AnyRef, U : AnyRef> : Reverse<U, T> {
+    internal override fun store(x: T) {}
+    internal fun own(x: T) {}
 }
-class Wrapper(s: Sink<Item>) : Sink<Item> by s
+internal class Wrapper(s: Sink<Item>) : Sink<Item> by s
 )";
     const std::string main = R"(
-fun main() {
+internal fun main() {
     val d = D()
     val i: Sink<Item> = d
     val p = PairSink<Item, String>()
@@ -739,11 +739,11 @@ fun main() {
                       "val f = p::own; f(\"x\")", "Wrapper(d).accept(\"x\")"}) {
         reject(body, "argument type mismatch: expected 'Item', got 'String'");
     }
-    reject("val f: (String) -> Unit = d::accept", "no matching overload");
-    reject("class Bad : Sink<Item> { override fun store(x: String) {} }", "does not implement interface method 'store'", true);
-    reject("class Wrong(s: Sink<String>) : Sink<Item> by s", "delegate expression type 'Sink<String>' does not implement interface 'Sink<Item>'", true);
-    reject("interface Left : Sink<Item>\ninterface Right : Sink<Item>\nclass Both(l: Left, r: Right) : Left by l, Right by r", "multiple delegated interfaces provide it", true);
-    reject("class Inside : Sink<Item> { override fun store(x: Item) {}\nfun call() { accept(\"x\") } }", "argument type mismatch: expected 'Item', got 'String'", true);
+    reject("internal val f: (String) -> Unit = d::accept", "no matching overload");
+    reject("internal class Bad : Sink<Item> { internal override fun store(x: String) {} }", "does not implement interface method 'store'", true);
+    reject("internal class Wrong(s: Sink<String>) : Sink<Item> by s", "delegate expression type 'Sink<String>' does not implement interface 'Sink<Item>'", true);
+    reject("internal interface Left : Sink<Item>\ninternal interface Right : Sink<Item>\ninternal class Both(l: Left, r: Right) : Left by l, Right by r", "multiple delegated interfaces provide it", true);
+    reject("internal class Inside : Sink<Item> { internal override fun store(x: Item) {}\ninternal fun call() { accept(\"x\") } }", "argument type mismatch: expected 'Item', got 'String'", true);
 }
 
 YK_TEST(shared_equality_masks_survive_imports) {
@@ -778,9 +778,9 @@ namespace consumer
 
 import store.*
 
-class Item
+internal class Item
 
-fun main(): Int {
+internal fun main(): Int {
     val store = Store<String>("x")
     val a: AnyRef = store
     val b: AnyRef = Store<Item>(Item())
@@ -820,17 +820,17 @@ YK_TEST(concrete_type_expansion_limits) {
             YK_ASSERT_FALSE(diag.hasErrors());
         }
     };
-    check("class Chain<T>(val next: Chain<T>?)\nfun main() { Chain<String>(null) }", false);
+    check("internal class Chain<T>(internal val next: Chain<T>?)\ninternal fun main() { Chain<String>(null) }", false);
     check(R"(
-class Wrapper<T>
-class Growth<T> {
-    fun left(): AnyRef = Growth<Wrapper<T>>()
-    fun right(): AnyRef = Growth<Wrapper<T?>>()
+internal class Wrapper<T>
+internal class Growth<T> {
+    internal fun left(): AnyRef = Growth<Wrapper<T>>()
+    internal fun right(): AnyRef = Growth<Wrapper<T?>>()
 }
-fun main() { Growth<String>() }
+internal fun main() { Growth<String>() }
 )",
           true);
-    check("class Wrapper<T>\nfun <T> wider(): AnyRef = wider<Wrapper<T>>()\nfun main() { wider<String>() }", true);
+    check("internal class Wrapper<T>\ninternal fun <T> wider(): AnyRef = wider<Wrapper<T>>()\ninternal fun main() { wider<String>() }", true);
 }
 
 YK_TEST(interface_member_source_dependencies) {
@@ -846,14 +846,14 @@ public class Local : Source<Item> {
     public override fun get(): Item = Item(8)
 }
 public class Hidden : Source<Item> {
-    override fun get(): Item = Item(1)
-    override fun echo(x: Item): Item = Item(2)
+    internal override fun get(): Item = Item(1)
+    internal override fun echo(x: Item): Item = Item(2)
 }
 public class Proxy(inner: Source<Item>) : Source<Item> by inner
 )";
     auto check = [&](const std::string& body, const std::string& error) {
         DiagnosticEngine diag("Consumer.yk");
-        checkWithStd("consumer", "Consumer.yk", {{"model", "Model.yk", true, true, api}, {"consumer", "Consumer.yk", false, true, "namespace consumer\nimport model.*\nfun main() { " + body + " }"}}, diag);
+        checkWithStd("consumer", "Consumer.yk", {{"model", "Model.yk", true, true, api}, {"consumer", "Consumer.yk", false, true, "namespace consumer\nimport model.*\ninternal fun main() { " + body + " }"}}, diag);
         YK_ASSERT_TRUE(diag.hasErrors());
         YK_ASSERT_CONTAINS(diag.items().front().message, error);
     };
@@ -863,7 +863,7 @@ public class Proxy(inner: Source<Item>) : Source<Item> by inner
     writeLfFile(tmp.dir / "consumer/yaniko.module.yaml", "name: consumer\ndependencies:\n  model: ../model\n");
     writeLfFile(tmp.dir / "consumer/src/Main.yk", R"(
 import model.*
-fun main(): Int {
+internal fun main(): Int {
     val f: (Item) -> Item = Local()::echo
     return f(Proxy(Local()).get()).n + Local().echo(9)
 }
@@ -874,5 +874,5 @@ fun main(): Int {
     }
     check("Hidden().echo(Item(3))", "cannot access internal method 'echo'");
     check("Local().echo(\"bad\")", "argument type mismatch");
-    check("val f: (String) -> Item = Proxy(Local())::echo", "no matching overload");
+    check("internal val f: (String) -> Item = Proxy(Local())::echo", "no matching overload");
 }

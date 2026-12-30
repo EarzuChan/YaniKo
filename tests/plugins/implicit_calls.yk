@@ -1,73 +1,73 @@
-annotation class Trace
+internal annotation class Trace
 
-class Ticket(val id: Int)
+internal class Ticket(internal val id: Int)
 
-var issued = 0
-var events = ""
+internal var issued = 0
+internal var events = ""
 
-fun clear() {
+internal fun clear() {
     issued = 0
     events = ""
 }
 
-fun context(): Ticket {
+internal fun context(): Ticket {
     issued++
     events = events + "p"
     return Ticket(issued)
 }
 
-fun enter(t: Ticket) { events = events + "e" + t.id }
-fun leave(t: Ticket) { events = events + "l" + t.id }
+internal fun enter(t: Ticket) { events = events + "e" + t.id }
+internal fun leave(t: Ticket) { events = events + "l" + t.id }
 
-fun argument(): Int {
+internal fun argument(): Int {
     events = events + "r"
     return 2
 }
 
-struct Count(val n: Int) {
-    @Trace operator fun plus(delta: Int): Count = Count(n + delta)
-    @Trace operator fun inc(): Count = Count(n + 1)
+internal struct Count(internal val n: Int) {
+    @Trace internal operator fun plus(delta: Int): Count = Count(n + delta)
+    @Trace internal operator fun inc(): Count = Count(n + 1)
 }
 
-class Box(var item: Count) {
-    @Trace operator fun get(i: Int): Count = item
-    @Trace operator fun set(i: Int, value: Count) { item = value }
+internal class Box(internal var item: Count) {
+    @Trace internal operator fun get(i: Int): Count = item
+    @Trace internal operator fun set(i: Int, value: Count) { item = value }
 }
 
-class Cell<T : AnyRef>(var item: T) {
-    @Trace operator fun get(i: Int): T = item
-    @Trace operator fun set(i: Int, value: T) { item = value }
+internal class Cell<T : AnyRef>(internal var item: T) {
+    @Trace internal operator fun get(i: Int): T = item
+    @Trace internal operator fun set(i: Int, value: T) { item = value }
 }
 
 @Trace
-inline fun <T : AnyRef> swap(cell: Cell<T>, value: T): T {
+internal inline fun <T : AnyRef> swap(cell: Cell<T>, value: T): T {
     val old = cell[0]
     cell[0] = value
     return old
 }
 
-class State(var item: Int) {
-    @Trace operator fun getValue(): Int = item
-    @Trace operator fun setValue(value: Int) { item = value }
+internal class State(internal var item: Int) {
+    @Trace internal operator fun getValue(): Int = item
+    @Trace internal operator fun setValue(value: Int) { item = value }
 }
 
-class ItemPair(val n: Int) {
-    @Trace operator fun component1(): Int = n
-    @Trace operator fun component2(): Int = n + 1
+internal class ItemPair(internal val n: Int) {
+    @Trace internal operator fun component1(): Int = n
+    @Trace internal operator fun component2(): Int = n + 1
 }
 
-class Items {
-    var n = 0
+internal class Items {
+    internal var n = 0
 
-    @Trace operator fun iterator(): Items = this
-    @Trace operator fun hasNext(): Boolean = n == 0
-    @Trace operator fun next(): ItemPair {
+    @Trace internal operator fun iterator(): Items = this
+    @Trace internal operator fun hasNext(): Boolean = n == 0
+    @Trace internal operator fun next(): ItemPair {
         n++
         return ItemPair(n)
     }
 }
 
-fun main(): Int {
+internal fun main(): Int {
     val box = Box(Count(1))
     box[0] += argument()
     if (box.item.n != 3 || events != "pe1l1pre2l2pe3l3") return 1

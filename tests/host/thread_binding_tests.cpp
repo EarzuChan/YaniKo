@@ -133,7 +133,7 @@ void runThreadGate() {
     yk_gc_stats(sp, &statsBefore);
     const uint32_t framesBefore = yk_space_get_vm_max_frames(sp);
     const int stressBefore = yk_space_get_gc_stress(sp);
-    auto modBytes = compileVm("thread_gate", "namespace thread_gate\n\n@Native(\"thread.fn\")\nfun fn(): Int\n\n@Native(\"thread.seed\")\nval seed: Int\n\npublic fun read(): Int = fn() * 100 + seed\n");
+    auto modBytes = compileVm("thread_gate", "namespace thread_gate\n\n@Native(\"thread.fn\")\ninternal fun fn(): Int\n\n@Native(\"thread.seed\")\ninternal val seed: Int\n\npublic fun read(): Int = fn() * 100 + seed\n");
 
     std::vector<std::pair<std::string, bool>> results;
     std::thread worker([&] {
@@ -309,7 +309,7 @@ void runRuntimeFnPtr() {
     std::string src = "namespace thread_many\n\n";
     std::string body = "public fun total(): Int = 0";
     for (int i = 0; i < kCount; ++i) {
-        src += "@Native(\"thread.n" + std::to_string(i) + "\")\nfun n" + std::to_string(i) + "(): Int\n";
+        src += "@Native(\"thread.n" + std::to_string(i) + "\")\ninternal fun n" + std::to_string(i) + "(): Int\n";
         body += " + n" + std::to_string(i) + "() * " + std::to_string(i + 1);
     }
     src += body + "\npublic fun first(): Int = n0()\npublic fun last(): Int = n" + std::to_string(kCount - 1) + "()\n";
@@ -351,7 +351,7 @@ void runPayloadLifetime() {
     YkSpace* sp = newVmSpace();
     THREAD_EXPECT(yk_space_bind_native_ex(sp, "thread.payload", nativeExValue, &v1, countCleanup, &badSig) == YK_ERR_INVALID_ARG && g_cleanups == 1, label + " failed registration cleans up immediately");
     THREAD_REQUIRE(yk_space_bind_native_ex(sp, "thread.payload", nativeExValue, &v1, countCleanup, &intSig) == YK_OK);
-    auto bytes = compileVm("thread_payload", "namespace thread_payload\n\n@Native(\"thread.payload\")\nfun p(): Int\n\npublic fun read(): Int = p()\n");
+    auto bytes = compileVm("thread_payload", "namespace thread_payload\n\n@Native(\"thread.payload\")\ninternal fun p(): Int\n\npublic fun read(): Int = p()\n");
     THREAD_REQUIRE(yk_space_load_module(sp, bytes.data(), bytes.size(), nullptr, 0u) == YK_OK);
     THREAD_EXPECT(callInt(sp, "thread_payload", "read") == 11, label + " payload reaches native");
     THREAD_REQUIRE(yk_space_bind_native_ex(sp, "thread.payload", nativeExValue, &v2, countCleanup, &intSig) == YK_OK);

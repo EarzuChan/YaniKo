@@ -48,10 +48,10 @@ extern "C" void ykvm_test_free(void* ptr) {
 
 YK_TEST(vm_partial_module_cleanup) {
     auto res = compile(R"(
-struct TripleValue(val x: Long, val y: Long, val z: Long)
-val VALUE = TripleValue(1L,2L,3L)
-object Sample { val text = "ok" }
-fun main() { println(Sample.text) }
+internal struct TripleValue(internal val x: Long, internal val y: Long, internal val z: Long)
+internal val VALUE = TripleValue(1L,2L,3L)
+internal object Sample { internal val text = "ok" }
+internal fun main() { println(Sample.text) }
 )");
     YK_ASSERT_EQ(yk_compile_succeeded(res.get()), 1);
     size_t size = 0;
@@ -77,9 +77,9 @@ fun main() { println(Sample.text) }
 }
 
 YK_TEST(compiler_diagnostic_lifetime) {
-    auto base = compile("fun a(): Int = missing");
+    auto base = compile("internal fun a(): Int = missing");
     yk::compileFault = 1;
-    auto result = compile("fun a(): Int = missing");
+    auto result = compile("internal fun a(): Int = missing");
     yk::compileFault = 0;
     auto n = yk_compile_diag_count(base.get());
     YK_ASSERT_TRUE(n > 0);
@@ -99,29 +99,30 @@ YK_TEST(compiler_diagnostic_oom) {
         }
     } reset;
     yk::compileFault = 2;
-    auto result = compile("fun a(): Int = missing");
+    auto result = compile("internal fun a(): Int = missing");
     YK_ASSERT_EQ(yk_compile_succeeded(result.get()), 0);
     size_t n = 1;
     YK_ASSERT_TRUE(!yk_compile_output_bytes(result.get(), &n) && n == 0);
 }
 
 YK_TEST(inline_lvalue_recursion) {
-    for (const std::string src : {"inline fun f(a: Array<Int>): Int { a[f(a)] = 1; return 0 }", "inline fun f(a: Array<Int>): Int { a[g(a)] = 1; return 0 }\ninline fun g(a: Array<Int>): Int = f(a)",
-                                  "inline fun f(): Array<Int> { f()[0] = 1; return arrayOf(0) }", "struct V(var x: Int) { mutating fun incX() { x++ } }\ninline fun f(a: Array<V>): Int { a[f(a)].incX(); return 0 }",
-                                  "class G { operator fun get(i: Int,j: Int): Int = i\noperator fun set(i: Int,j: Int,v: Int) {} }\ninline fun f(g: G): Int { g[0,f(g)] = 1; return 0 }"}) {
+    for (const std::string src :
+         {"internal inline fun f(a: Array<Int>): Int { a[f(a)] = 1; return 0 }", "internal inline fun f(a: Array<Int>): Int { a[g(a)] = 1; return 0 }\ninternal inline fun g(a: Array<Int>): Int = f(a)",
+          "internal inline fun f(): Array<Int> { f()[0] = 1; return arrayOf(0) }", "internal struct V(internal var x: Int) { internal mutating fun incX() { x++ } }\ninternal inline fun f(a: Array<V>): Int { a[f(a)].incX(); return 0 }",
+          "internal class G { internal operator fun get(i: Int,j: Int): Int = i\ninternal operator fun set(i: Int,j: Int,v: Int) {} }\ninternal inline fun f(g: G): Int { g[0,f(g)] = 1; return 0 }"}) {
         auto r = compile(src);
         YK_ASSERT_TRUE(yk_compile_diag_count(r.get()) > 0);
         YK_ASSERT_CONTAINS(std::string(yk_compile_diag_at(r.get(), 0)->message), "recursive");
     }
-    auto ok = compile("inline fun id(x: Int): Int = x\nfun main(): Int = id(id(3))");
+    auto ok = compile("internal inline fun id(x: Int): Int = x\ninternal fun main(): Int = id(id(3))");
     YK_ASSERT_EQ(yk_compile_succeeded(ok.get()), 1);
 }
 
 YK_TEST(inline_depth_diagnostic) {
-    std::string src = "fun main(): Int = f0()\n";
+    std::string src = "internal fun main(): Int = f0()\n";
     for (int i = 0; i < 70; ++i)
-        src += "inline fun f" + std::to_string(i) + "(): Int = f" + std::to_string(i + 1) + "()\n";
-    auto r = compile(src + "inline fun f70(): Int = 1");
+        src += "internal inline fun f" + std::to_string(i) + "(): Int = f" + std::to_string(i + 1) + "()\n";
+    auto r = compile(src + "internal inline fun f70(): Int = 1");
     YK_ASSERT_TRUE(yk_compile_diag_count(r.get()) > 0);
     YK_ASSERT_CONTAINS(std::string(yk_compile_diag_at(r.get(), 0)->message), "inline expansion depth");
 }

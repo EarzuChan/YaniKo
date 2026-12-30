@@ -1,6 +1,6 @@
 namespace coro_io
 
-var history = 0
+internal var history = 0
 
 public fun record(event: Int) {
     history = history * 10 + event
@@ -8,7 +8,7 @@ public fun record(event: Int) {
 
 public fun events(): Int = history
 
-class Lease : AutoCloseable {
+internal class Lease : AutoCloseable {
     public override fun close() {
         record(5)
     }

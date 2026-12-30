@@ -52,30 +52,30 @@ const char* modeName(ReloadMode m) {
 const char* const kRetrySrc = R"(namespace load_retry
 
 @Native("reload.fail")
-val FAIL: Boolean
+internal val FAIL: Boolean
 
 @Native("reload.store")
-fun store(fn: () -> Int)
+internal fun store(fn: () -> Int)
 
 @Native("reload.store_obj")
-fun storeObj(o: AnyRef)
+internal fun storeObj(o: AnyRef)
 
 public interface Reader {
-    fun read(): Int
+    internal fun read(): Int
 }
 
-class Probe : Reader {
-    override fun read(): Int = code
+internal class Probe : Reader {
+    internal override fun read(): Int = code
 }
 
-object Counter {
-    var n: Int = 3
+internal object Counter {
+    internal var n: Int = 3
 }
 
-var code: Int = 42
-val RESULT: Int = setup()
+internal var code: Int = 42
+internal val RESULT: Int = setup()
 
-fun setup(): Int {
+internal fun setup(): Int {
     if (FAIL) {
         store { code }
         store {
@@ -96,7 +96,7 @@ public fun result(): Int = RESULT
 
 public fun readAny(x: AnyRef): Int = (x as Reader).read()
 
-fun main(): Int = RESULT
+internal fun main(): Int = RESULT
 )";
 
 struct RetryHost {
@@ -359,8 +359,8 @@ void runFileReleaseAfterGc(const std::filesystem::path& srcYkn, const std::files
 
 std::string churnVersion(int i) {
     // 热替换 B：保留既有 res 顶层变量并仅改写函数体与新增字符串常量（删除既有变量另行验证拒绝）
-    std::string s = "namespace load_churn\n\n@Native(\"reload.make_res\")\nfun makeRes(tag: Int): NativeHandle\n\n";
-    s += "val res: NativeHandle = makeRes(0)\n\n";
+    std::string s = "namespace load_churn\n\n@Native(\"reload.make_res\")\ninternal fun makeRes(tag: Int): NativeHandle\n\n";
+    s += "internal val res: NativeHandle = makeRes(0)\n\n";
     s += "public fun label(): String = \"" + std::string(2048, 'a') + std::to_string(i) + "\"\n\n";
     s += "public fun probe(): Int = " + std::to_string(i) + "\n";
     return s;
@@ -430,7 +430,8 @@ void runNoReferenceChurn() {
     }
     // 热替换 B：删除既有顶层变量 res 被静态拒绝
     {
-        const std::string delSrc = "namespace load_churn\n\n@Native(\"reload.make_res\")\nfun makeRes(tag: Int): NativeHandle\n\nval res99: NativeHandle = makeRes(99)\n\npublic fun label(): String = \"x\"\n\npublic fun probe(): Int = 99\n";
+        const std::string delSrc =
+            "namespace load_churn\n\n@Native(\"reload.make_res\")\ninternal fun makeRes(tag: Int): NativeHandle\n\ninternal val res99: NativeHandle = makeRes(99)\n\npublic fun label(): String = \"x\"\n\npublic fun probe(): Int = 99\n";
         auto delBc = compileVm("load_churn", delSrc);
         LOAD_EXPECT(yk_space_hot_replace_module(sp, delBc.data(), delBc.size()) == YK_ERR_BAD_MODULE, label + " deleting top-level variable rejected");
     }
@@ -441,8 +442,8 @@ void runNoReferenceChurn() {
 }
 
 std::string heldVersion(int i, bool incompatCapture) {
-    std::string s = "namespace load_held\n\n@Native(\"reload.unroot_gc\")\nfun unrootAndGc()\n\n";
-    s += "fun helper(): Int = \"xyz\".length * 100\n\n";
+    std::string s = "namespace load_held\n\n@Native(\"reload.unroot_gc\")\ninternal fun unrootAndGc()\n\n";
+    s += "internal fun helper(): Int = \"xyz\".length * 100\n\n";
     if (i == 0 || !incompatCapture) {
         s += "public fun makeClo(): () -> Int {\n    val s = \"" + std::string(2048, 'b') + "\"\n    return { s.length + 1 + " + std::to_string(i) + " }\n}\n\n";
         s += "public fun makeSelf(): () -> Int {\n    val k = 1\n    return {\n        unrootAndGc()\n        helper() + k + " + std::to_string(i) + "\n    }\n}\n\n";

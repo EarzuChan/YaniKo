@@ -2,7 +2,7 @@ namespace coro_ui
 
 import coro_io.*
 
-suspend fun requestDuringCall(request: () -> Unit, ticket: ULong) {
+internal suspend fun requestDuringCall(request: () -> Unit, ticket: ULong) {
     defer { record(8) }
     request()
     record(1)

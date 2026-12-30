@@ -1,4 +1,4 @@
-fun testDeferVarCapture(): Int {
+internal fun testDeferVarCapture(): Int {
     var x = 10
     if (true) {
         defer {
@@ -10,7 +10,7 @@ fun testDeferVarCapture(): Int {
     return x
 }
 
-fun testDoWhileCondVarCapture(): Int {
+internal fun testDoWhileCondVarCapture(): Int {
     var sum = 0
     var round = 0
     do {
@@ -21,7 +21,7 @@ fun testDoWhileCondVarCapture(): Int {
     return sum
 }
 
-fun main(): Int {
+internal fun main(): Int {
     println(testDeferVarCapture())
     println(testDoWhileCondVarCapture())
     return 0

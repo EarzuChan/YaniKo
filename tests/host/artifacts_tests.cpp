@@ -221,6 +221,8 @@ void expectLegacyImage(const std::filesystem::path& dir, const std::string& abi,
 
 int runArtifactsTests() {
     int before = hosttest::failures();
+    const auto visibility = fixtures / "ykb15_abi32_visibility";
+    expectLegacyBytecode(visibility, 15u, "annotated.ykb", "annotated");
     const auto previous = fixtures / "ykb14_abi31_entry";
     expectLegacyBytecode(previous, 14u, "previous.ykb", "previous");
     const auto legacy = fixtures / "ykb13_abi30_suspend";
@@ -229,6 +231,7 @@ int runArtifactsTests() {
     expectLegacyBytecode(fixtures / "ykb12_abi29_context", 12u, "empty.ykb", "empty");
     expectLegacyBytecode(fixtures / "ykb11_abi28_interface", 11u, "typed.ykb", "typed");
 #if !defined(_M_ARM64) && !defined(__aarch64__)
+    expectLegacyImage(visibility, "32", "annotated.ykn");
     expectLegacyImage(previous, "31", "previous.ykn");
     expectLegacyImage(legacy, "30", "plain.ykn");
     expectLegacyImage(legacy, std::to_string(0x4D370005u), "paused.ykn");

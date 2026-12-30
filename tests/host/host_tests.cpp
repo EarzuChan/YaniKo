@@ -656,11 +656,11 @@ public fun driveVmClosureChurn(cb: (Int) -> Int, iters: Int): Int {
     return total
 }
 
-class VmPeerImpl(val scale: Int, override val label: String) : PeerWorker {
-    override fun work(cb: (Int) -> Int, x: Int): Int = cb(x * scale) + label.length
-    fun toString(): String = "VmPeer($label,$scale)"
-    fun hashCode(): Int = scale * 97 + label.hashCode()
-    fun equals(other: VmPeerImpl): Boolean = scale == other.scale && label == other.label
+internal class VmPeerImpl(internal val scale: Int, internal override val label: String) : PeerWorker {
+    internal override fun work(cb: (Int) -> Int, x: Int): Int = cb(x * scale) + label.length
+    internal fun toString(): String = "VmPeer($label,$scale)"
+    internal fun hashCode(): Int = scale * 97 + label.hashCode()
+    internal fun equals(other: VmPeerImpl): Boolean = scale == other.scale && label == other.label
 }
 
 public fun deepVmRec(n: Int): Int {
@@ -1174,7 +1174,7 @@ void runExternalPermissionAndAlignHostTests() {
     // 1. 宿主 @External 默认权限拦截与按空间搜索目录隔离（同名 DLL 不同目录）
     const std::string isoSrc = R"(
 @External("yk_ext_iso.dll", name = "yk_iso_tag")
-fun isoTag(): Int
+internal fun isoTag(): Int
 
 public fun getTag(): Int = isoTag()
 )";
@@ -1251,19 +1251,19 @@ public fun getTag(): Int = isoTag()
     // 2. 高对齐 class 对象基址与闭包捕获盒运行期真实地址验证（32..4096，含 YK_GC_STRESS=1）
     const std::string alignSrc = R"(
 @Align(64)
-struct S64(var a: Int)
+internal struct S64(internal var a: Int)
 
 @Align(4096)
-struct S4096(var tag: Int)
+internal struct S4096(internal var tag: Int)
 
-class Holder64(var pad: Byte, @Align(64) var x: Int)
-class Holder4096(var pad: Byte, var big: S4096)
+internal class Holder64(internal var pad: Byte, @Align(64) internal var x: Int)
+internal class Holder4096(internal var pad: Byte, internal var big: S4096)
 
 @Native("host.check_obj_align")
-fun checkObjAlign(obj: AnyRef, align: Int): Boolean
+internal fun checkObjAlign(obj: AnyRef, align: Int): Boolean
 
 @Native("host.check_clo_env_align")
-fun checkCloEnvAlign(cb: () -> Int, align: Int): Boolean
+internal fun checkCloEnvAlign(cb: () -> Int, align: Int): Boolean
 
 public fun verifyHeapAndClosureAlign(): Int {
     var i = 0
@@ -1404,22 +1404,22 @@ public fun testDisabledWriteBytes(): Int {
 import std.ffi.*
 
 @Align(64)
-struct HostFfiSub(val id: Long, val flags: Int, val _pad: Int = 0)
+internal struct HostFfiSub(internal val id: Long, internal val flags: Int, internal val _pad: Int = 0)
 
-struct HostFfiPkt(
-    var wideMulti: NInt,
-    var utf8Label: NInt,
-    var scores: NInt,
-    var scoreCount: Int,
-    var strideHint: Int,
-    var alignedSub: NInt,
-    var outBytes: NInt,
-    var outCap: Int,
-    var reserved: Int = 0
+internal struct HostFfiPkt(
+    internal var wideMulti: NInt,
+    internal var utf8Label: NInt,
+    internal var scores: NInt,
+    internal var scoreCount: Int,
+    internal var strideHint: Int,
+    internal var alignedSub: NInt,
+    internal var outBytes: NInt,
+    internal var outCap: Int,
+    internal var reserved: Int = 0
 )
 
 @External("yk_ext_test.dll", name = "yk_ext_process_ffi_packet")
-fun extProcessPkt(@MutablePointer pkt: HostFfiPkt): Int
+internal fun extProcessPkt(@MutablePointer pkt: HostFfiPkt): Int
 
 public fun testClosedEscape(): Int {
     var escaped: MemScope? = null
@@ -1661,9 +1661,9 @@ public class Widget(public val id: Int, public var title: String) {
 private fun notifyBoot(): Int
 
 @Native("bindings.transform")
-fun nativeTransform(box: OuterBox, s: Shape, note: String?): Vec2
+internal fun nativeTransform(box: OuterBox, s: Shape, note: String?): Vec2
 
-val bootSentinel: Int = notifyBoot()
+internal val bootSentinel: Int = notifyBoot()
 
 public fun runPositiveCheck(): Int {
     val v1 = nativeTransform(OuterBox(Vec2(10, 20), 5), Shape.Rect(3, 4L), "abcd")
@@ -2073,7 +2073,7 @@ void runHostConstructNativeValAndRollbackTests() {
 public struct PodSeed(public var a: Int, public var b: Int)
 
 public interface Describable {
-    fun describe(): String
+    internal fun describe(): String
 }
 
 public class SimpleDesc(private val pfx: String) : Describable {
@@ -2173,7 +2173,7 @@ public val BOOT_ACC: RichAccount
 @Native("stage.opt_acc")
 public val OPT_ACC: RichAccount?
 
-val bootDigest: String = BOOT_ACC.owner + ":" + (BOOT_ACC.balance + SEED.a + SEED.b).toString() + ":" + BOOT_ACC.describe()
+internal val bootDigest: String = BOOT_ACC.owner + ":" + (BOOT_ACC.balance + SEED.a + SEED.b).toString() + ":" + BOOT_ACC.describe()
 
 public fun getBootAcc(): RichAccount = BOOT_ACC
 public fun getOptAcc(): RichAccount? = OPT_ACC
@@ -2421,19 +2421,19 @@ public fun describeViaInterface(d: Describable): String = d.describe()
 namespace mod_reg
 
 public interface EscapedProbe {
-    fun pureCalc(x: Int): Int
-    fun pureWithLiteral(tag: String): String
-    fun touchFailedGlobal(): Int
-    fun touchFailedNativeVal(): Int
-    fun touchFailedSingleton(): Int
+    internal fun pureCalc(x: Int): Int
+    internal fun pureWithLiteral(tag: String): String
+    internal fun touchFailedGlobal(): Int
+    internal fun touchFailedNativeVal(): Int
+    internal fun touchFailedSingleton(): Int
 }
 
 public class SeedBox(public val base: Int)
 
-var firstEscapedProbe: EscapedProbe? = null
-var latestEscapedProbe: EscapedProbe? = null
-var firstBadClosure: ((Int) -> Int)? = null
-var firstPureClosure: ((Int) -> Int)? = null
+internal var firstEscapedProbe: EscapedProbe? = null
+internal var latestEscapedProbe: EscapedProbe? = null
+internal var firstBadClosure: ((Int) -> Int)? = null
+internal var firstPureClosure: ((Int) -> Int)? = null
 
 public fun registerEscaped(p: EscapedProbe, badClos: (Int) -> Int, pureClos: (Int) -> Int) {
     if (firstEscapedProbe == null) {
@@ -2463,8 +2463,8 @@ namespace mod_fail
 
 import mod_reg.*
 
-object LocalSingleton {
-    val factor: Int = 77
+internal object LocalSingleton {
+    internal val factor: Int = 77
 }
 
 public class TempGarbage(public val payload: String)
@@ -2490,24 +2490,24 @@ public class FailImpl(private val localBias: Int, private val injectedSeed: Seed
 }
 
 @Native("rb.factor")
-val NATIVE_FACTOR: Int
+internal val NATIVE_FACTOR: Int
 
 @Native("rb.seed_box")
-val SEED_BOX: SeedBox
+internal val SEED_BOX: SeedBox
 
 @Native("rb.stage2_esc")
-val STAGE2_ESC: Stage2Escaper
+internal val STAGE2_ESC: Stage2Escaper
 
 @Native("rb.should_panic")
-val SHOULD_PANIC: Boolean
+internal val SHOULD_PANIC: Boolean
 
-var modCounter: Int = 500
-val deadGarbage1: TempGarbage = TempGarbage("unescaped-garbage-1")
-val deadGarbage2: Array<String> = Array<String>(16) { i -> "dead-" + i.toString() }
+internal var modCounter: Int = 500
+internal val deadGarbage1: TempGarbage = TempGarbage("unescaped-garbage-1")
+internal val deadGarbage2: Array<String> = Array<String>(16) { i -> "dead-" + i.toString() }
 
-val escapeStep: Int = doEscapeAndMaybePanic()
+internal val escapeStep: Int = doEscapeAndMaybePanic()
 
-fun doEscapeAndMaybePanic(): Int {
+internal fun doEscapeAndMaybePanic(): Int {
     val impl = FailImpl(9, SEED_BOX)
     val capturedVal = 33
     val pureClos: (Int) -> Int = { x -> x + capturedVal }
@@ -2773,19 +2773,19 @@ void runNativeHandleArrayRootCopyClosureTests() {
 namespace resource_mod
 
 @Native("resource.tex_open")
-fun nativeTexOpen(w: Int, h: Int): NativeHandle
+internal fun nativeTexOpen(w: Int, h: Int): NativeHandle
 
 @Native("resource.tex_area")
-fun nativeTexArea(h: NativeHandle): Int
+internal fun nativeTexArea(h: NativeHandle): Int
 
 @Native("resource.tex_close")
-fun nativeTexClose(h: NativeHandle): Boolean
+internal fun nativeTexClose(h: NativeHandle): Boolean
 
 @Native("resource.track_alloc")
-fun nativeTrackAlloc(marker: Int): NativeHandle
+internal fun nativeTrackAlloc(marker: Int): NativeHandle
 
 @Native("resource.track_read")
-fun nativeTrackRead(h: NativeHandle): Int
+internal fun nativeTrackRead(h: NativeHandle): Int
 
 public class Texture : AutoCloseable {
     private val _h: NativeHandle
@@ -2826,8 +2826,8 @@ public class HostWindow(public val id: Int, private val _tracker: NativeHandle, 
     public fun marker(): Int = nativeTrackRead(_tracker)
 }
 
-var globalPinnedTexture: Texture? = null
-var storedHostCallbacks: ArrayList<(Int) -> Int> = ArrayList<(Int) -> Int>()
+internal var globalPinnedTexture: Texture? = null
+internal var storedHostCallbacks: ArrayList<(Int) -> Int> = ArrayList<(Int) -> Int>()
 
 public fun openTexture(w: Int, h: Int): Texture = Texture(nativeTexOpen(w, h))
 
@@ -3620,28 +3620,28 @@ public class WindowInfo(public val title: String, public var size: Vec2) {
 public struct WinSnapshot(public val label: String, public val win: WindowInfo, public val extent: Vec2)
 
 @Native("sdk.on_init")
-fun nativeOnInit(): Int
+internal fun nativeOnInit(): Int
 
 @Native("sdk.snap_vec")
-fun nativeSnapVec(v: Vec2): Vec2
+internal fun nativeSnapVec(v: Vec2): Vec2
 
 @Native("sdk.flip_vec")
-fun nativeFlipVec(v: Vec2): Vec2
+internal fun nativeFlipVec(v: Vec2): Vec2
 
 @Native("sdk.inspect_win")
-fun nativeInspectWin(w: WindowInfo, pad: Margin, theme: Theme): String
+internal fun nativeInspectWin(w: WindowInfo, pad: Margin, theme: Theme): String
 
 @Native("sdk.shape_metric")
-fun nativeShapeMetric(s: Shape): Long
+internal fun nativeShapeMetric(s: Shape): Long
 
 @Native("sdk.tex_open")
-fun nativeTexOpen(mips: Int): NativeHandle
+internal fun nativeTexOpen(mips: Int): NativeHandle
 
 @Native("sdk.tex_mips")
-fun nativeTexMips(h: NativeHandle): Int
+internal fun nativeTexMips(h: NativeHandle): Int
 
 @Native("sdk.tex_close")
-fun nativeTexClose(h: NativeHandle): Boolean
+internal fun nativeTexClose(h: NativeHandle): Boolean
 
 @Native("sdk.default_vec")
 public val DEFAULT_VEC: Vec2
@@ -3652,8 +3652,8 @@ public val MAIN_WINDOW: WindowInfo
 @Native("sdk.popup_window")
 public val POPUP_WINDOW: WindowInfo?
 
-val bootSeq: Int = nativeOnInit()
-val bootBanner: String = MAIN_WINDOW.title + ":" + ((MAIN_WINDOW.area() + DEFAULT_VEC.x + DEFAULT_VEC.y).toInt()).toString() + ":" + (if (POPUP_WINDOW == null) "nopop" else "pop")
+internal val bootSeq: Int = nativeOnInit()
+internal val bootBanner: String = MAIN_WINDOW.title + ":" + ((MAIN_WINDOW.area() + DEFAULT_VEC.x + DEFAULT_VEC.y).toInt()).toString() + ":" + (if (POPUP_WINDOW == null) "nopop" else "pop")
 
 public class GpuTex : AutoCloseable {
     private val _h: NativeHandle
@@ -3962,41 +3962,41 @@ namespace callback_cb_mod
 
 import std.ffi.*
 
-struct WndClassExW(
-    var cbSize: UInt,
-    var style: UInt,
-    var lpfnWndProc: NInt,
-    var cbClsExtra: Int,
-    var cbWndExtra: Int,
-    var hInstance: NInt,
-    var hIcon: NInt,
-    var hCursor: NInt,
-    var hbrBackground: NInt,
-    var lpszMenuName: NInt,
-    var lpszClassName: NInt,
-    var hIconSm: NInt
+internal struct WndClassExW(
+    internal var cbSize: UInt,
+    internal var style: UInt,
+    internal var lpfnWndProc: NInt,
+    internal var cbClsExtra: Int,
+    internal var cbWndExtra: Int,
+    internal var hInstance: NInt,
+    internal var hIcon: NInt,
+    internal var hCursor: NInt,
+    internal var hbrBackground: NInt,
+    internal var lpszMenuName: NInt,
+    internal var lpszClassName: NInt,
+    internal var hIconSm: NInt
 )
 
 @External("kernel32.dll", name = "GetCurrentProcessId")
-fun getCurrentProcessId(): UInt
+internal fun getCurrentProcessId(): UInt
 
 @External("kernel32.dll", name = "GetCurrentThreadId")
-fun getCurrentThreadId(): UInt
+internal fun getCurrentThreadId(): UInt
 
 @External("kernel32.dll", name = "GetModuleHandleW")
-fun getModuleHandleW(@WideString name: String?): NInt
+internal fun getModuleHandleW(@WideString name: String?): NInt
 
 @External("user32.dll", name = "EnumWindows")
-fun enumWindows(lpEnumFunc: NInt, lParam: NInt): Int
+internal fun enumWindows(lpEnumFunc: NInt, lParam: NInt): Int
 
 @External("user32.dll", name = "RegisterClassExW")
-fun registerClassExW(@Pointer wcx: WndClassExW): UShort
+internal fun registerClassExW(@Pointer wcx: WndClassExW): UShort
 
 @External("user32.dll", name = "UnregisterClassW")
-fun unregisterClassW(lpClassName: NInt, hInstance: NInt): Int
+internal fun unregisterClassW(lpClassName: NInt, hInstance: NInt): Int
 
 @External("user32.dll", name = "CreateWindowExW")
-fun createWindowExW(
+internal fun createWindowExW(
     dwExStyle: UInt,
     lpClassName: NInt,
     @WideString lpWindowName: String?,
@@ -4012,29 +4012,29 @@ fun createWindowExW(
 ): NInt
 
 @External("user32.dll", name = "SendMessageW")
-fun sendMessageW(hWnd: NInt, msg: UInt, wParam: NUInt, lParam: NInt): NInt
+internal fun sendMessageW(hWnd: NInt, msg: UInt, wParam: NUInt, lParam: NInt): NInt
 
 @External("user32.dll", name = "DefWindowProcW")
-fun defWindowProcW(hWnd: NInt, msg: UInt, wParam: NUInt, lParam: NInt): NInt
+internal fun defWindowProcW(hWnd: NInt, msg: UInt, wParam: NUInt, lParam: NInt): NInt
 
 @External("user32.dll", name = "DestroyWindow")
-fun destroyWindow(hWnd: NInt): Int
+internal fun destroyWindow(hWnd: NInt): Int
 
 @Native("callback.host_gc")
-fun hostForceGc()
+internal fun hostForceGc()
 
 @Native("callback.call_c_i32")
-fun hostCallCI32(fnAddr: NInt, arg: Int): Int
+internal fun hostCallCI32(fnAddr: NInt, arg: Int): Int
 
-class CycleComponent(val id: Int) {
-    var cb: NativeCallback<(Int) -> Int>? = null
-    var hits: Int = 0
+internal class CycleComponent(internal val id: Int) {
+    internal var cb: NativeCallback<(Int) -> Int>? = null
+    internal var hits: Int = 0
 }
 
-var gHeldPool = ArrayList<NativeCallback<(Int) -> Int>>()
-var gLongLivedCb: NativeCallback<(Int) -> Int>? = null
-var gSelfClosingCb: NativeCallback<(Int) -> Int>? = null
-var gBoundaryCb: NativeCallback<(Int) -> Int>? = null
+internal var gHeldPool = ArrayList<NativeCallback<(Int) -> Int>>()
+internal var gLongLivedCb: NativeCallback<(Int) -> Int>? = null
+internal var gSelfClosingCb: NativeCallback<(Int) -> Int>? = null
+internal var gBoundaryCb: NativeCallback<(Int) -> Int>? = null
 
 public fun fillAll512Slots(): Int {
     gHeldPool = ArrayList<NativeCallback<(Int) -> Int>>()
@@ -4269,7 +4269,7 @@ public fun runRealWin32CallbackSuite(salt: Int): Int {
     return if (customHits == 1) msgOut.toInt() else -20
 }
 
-fun innerBoomFrame(v: Int): Int {
+internal fun innerBoomFrame(v: Int): Int {
     if (v >= 0) {
         panic("bare-cb-boom:$v")
     }
@@ -4620,22 +4620,22 @@ namespace hs_ui
 import std.ffi.*
 
 @Native("swap.track_boot")
-fun trackBoot(): Int
+internal fun trackBoot(): Int
 
 @Native("swap.track_broken")
-fun trackBroken(): Int
+internal fun trackBroken(): Int
 
 @Native("swap.notify_stage2")
-fun notifyStage2(tag: String)
+internal fun notifyStage2(tag: String)
 
 @Native("swap.track_stage3")
-fun trackStage3(tag: String): String
+internal fun trackStage3(tag: String): String
 
 @Native("swap.try_reenter_hotswap")
-fun tryReenterHotSwap(): Int
+internal fun tryReenterHotSwap(): Int
 
 @Native("swap.drive_cb")
-fun driveCb(addr: NInt, a: Int, b: Int): Int
+internal fun driveCb(addr: NInt, a: Int, b: Int): Int
 
 public const val EXPORTED_CONST: Int = 7
 
@@ -4662,7 +4662,7 @@ public class TagBox(public val tag: String) {
 }
 
 public class Button(public val label: String, public var clicks: Int) : Drawable {
-    companion {
+    internal companion {
         public var themePrefix: String = "v1"
         public fun describeCompanion(): String = "comp1:" + themePrefix
     }
@@ -4685,7 +4685,7 @@ public object BrokenOnce {
     public val v: Int = initBroken()
 }
 
-fun initBroken(): Int {
+internal fun initBroken(): Int {
     val n = trackBroken()
     panic("broken-singleton-v1:" + n.toString())
 }
@@ -4697,8 +4697,8 @@ public var bootMark: Int = trackBoot()
 public var liveTitle: String = "initial"
 public lateinit var lateMemo: String
 
-var gOpenCb: NativeCallback<(Int, Int) -> Int>? = null
-var gReentryProbeMode: Boolean = false
+internal var gOpenCb: NativeCallback<(Int, Int) -> Int>? = null
+internal var gReentryProbeMode: Boolean = false
 
 public fun topCalc(a: Int, b: Int): Int {
     if (gReentryProbeMode) {
@@ -4773,7 +4773,7 @@ namespace hs_aot
 
 import hs_ui.*
 
-var stashedDrawable: Drawable? = null
+internal var stashedDrawable: Drawable? = null
 
 public fun stashInAot(d: Drawable) {
     stashedDrawable = d
@@ -4794,22 +4794,22 @@ namespace hs_ui
 import std.ffi.*
 
 @Native("swap.track_boot")
-fun trackBoot(): Int
+internal fun trackBoot(): Int
 
 @Native("swap.track_broken")
-fun trackBroken(): Int
+internal fun trackBroken(): Int
 
 @Native("swap.notify_stage2")
-fun notifyStage2(tag: String)
+internal fun notifyStage2(tag: String)
 
 @Native("swap.track_stage3")
-fun trackStage3(tag: String): String
+internal fun trackStage3(tag: String): String
 
 @Native("swap.try_reenter_hotswap")
-fun tryReenterHotSwap(): Int
+internal fun tryReenterHotSwap(): Int
 
 @Native("swap.drive_cb")
-fun driveCb(addr: NInt, a: Int, b: Int): Int
+internal fun driveCb(addr: NInt, a: Int, b: Int): Int
 
 public const val EXPORTED_CONST: Int = 7
 
@@ -4836,7 +4836,7 @@ public class TagBox(public val tag: String) {
 }
 
 public class Button(public val label: String, public var clicks: Int) : Drawable {
-    companion {
+    internal companion {
         public var themePrefix: String = "v1"
         public fun describeCompanion(): String = "comp2:" + themePrefix
     }
@@ -4863,7 +4863,7 @@ public object AddedInV2 {
     public val msg: String = "fresh-v2:" + liveTitle
 }
 
-fun initBroken(): Int {
+internal fun initBroken(): Int {
     val n = trackBroken()
     panic("broken-singleton-v2:" + n.toString())
 }
@@ -4880,8 +4880,8 @@ public var bootMark: Int = trackBoot()
 public var liveTitle: String = "should-not-overwrite"
 public lateinit var lateMemo: String
 
-var gOpenCb: NativeCallback<(Int, Int) -> Int>? = null
-var gReentryProbeMode: Boolean = false
+internal var gOpenCb: NativeCallback<(Int, Int) -> Int>? = null
+internal var gReentryProbeMode: Boolean = false
 
 public fun topCalc(a: Int, b: Int): Int {
     if (gReentryProbeMode) {
@@ -4955,7 +4955,7 @@ public fun eqViaVm(a: AnyRef, b: AnyRef): Boolean = (a == b)
 
     // v3Panic：新增顶层变量在初始化途中先分配若干对象再触发 panic，验证原子回滚后 v2 完全无损且无 GC UAF
     std::string hsUiV3InitPanic = hsUiV2 + R"(
-fun boomDuringHotSwapInit(): Int {
+internal fun boomDuringHotSwapInit(): Int {
     val tmpBtn = Button("rollback-garbage", 99)
     if (tmpBtn.clicks == 99) {
         panic("hot-swap-stage3-boom")
@@ -5214,7 +5214,7 @@ public val BOOM_BOX: TagBox
         {
             YkBytecodePatch dupPatches[2] = {{uiV2Bytes.data(), uiV2Bytes.size()}, {uiV2Bytes.data(), uiV2Bytes.size()}};
             CHECK(yk_space_hot_replace_modules(sp, dupPatches, 2u) == YK_ERR_INVALID_ARG);
-            auto unloadedBytes = compileInlineSourceToBytecode("never_loaded_mod", "fun main(): Int = 0\n");
+            auto unloadedBytes = compileInlineSourceToBytecode("never_loaded_mod", "internal fun main(): Int = 0\n");
             CHECK(yk_space_hot_replace_module(sp, unloadedBytes.data(), unloadedBytes.size()) == YK_ERR_NOT_FOUND);
         }
 
@@ -5546,7 +5546,7 @@ public class Button(public val label: String, public var clicks: Int) : Drawable
 }
 
 public var libCounter: Int = 0
-var gOpenCb: NativeCallback<(Int, Int) -> Int>? = null
+internal var gOpenCb: NativeCallback<(Int, Int) -> Int>? = null
 
 public fun cbCalc(a: Int, b: Int): Int = a + b + hostSeed
 
@@ -5603,11 +5603,11 @@ namespace dev_aot
 
 import dev_lib.*
 
-class MyWidget(public val title: String) : Drawable {
+internal class MyWidget(public val title: String) : Drawable {
     public override fun draw(): String = "widget:" + title
 }
 
-var gStashedDrawable: Drawable? = null
+internal var gStashedDrawable: Drawable? = null
 
 public fun stashDrawable(d: Drawable) {
     gStashedDrawable = d
@@ -6137,10 +6137,10 @@ public fun enter(v: Int) {}
 public fun leave(v: Int) {}
 
 @Native("overload.forbidden_hit")
-fun trackForbidden(): Int
+internal fun trackForbidden(): Int
 
 @Native("overload.trace_body")
-fun trackTraceBody(): Int
+internal fun trackTraceBody(): Int
 
 public fun select(v: Int): Int = 1
 public fun select(v: Float): Int = 2
@@ -6163,7 +6163,7 @@ public fun tracedWithCtx(x: Int): Int = trackTraceBody() + x
 
 public fun callTracedInsideScript(x: Int): Int = tracedWithCtx(x)
 
-fun main(): Int = 77
+internal fun main(): Int = 77
 )";
         const std::string r01SubSrc = R"(namespace r01_mod.sub
 
@@ -6258,7 +6258,7 @@ public fun subPick(v: Float): Int = 20
             CHECK(space.call<int32_t>("r01_mod", "callTracedInsideScript", int32_t{5}) == 6);
             CHECK(g_overloadTraceBodyHits == 1);
 
-            // 专用 main 入口：默认 internal fun main(): Int = 77 可经 yk_space_call_main 执行，但拒绝经 yk_space_call / yk_space_resolve_func 调用
+            // 专用 main 入口：显式 internal fun main(): Int = 77 可经 yk_space_call_main 执行，但拒绝经 yk_space_call / yk_space_resolve_func 调用
             int32_t mainExit = 0;
             CHECK(space.call_main("r01_mod", &mainExit) == YK_OK && mainExit == 77);
             yk::FuncHandle<int32_t()> badMainHandle;
@@ -6271,7 +6271,7 @@ public fun subPick(v: Float): Int = 20
             const std::string unitModSrc = R"(namespace r01_unit_mod
 
 @Native("overload.test_hit")
-fun trackTestHit(delta: Int)
+internal fun trackTestHit(delta: Int)
 
 internal fun internalUnitCase() {
     trackTestHit(10)
@@ -6320,7 +6320,7 @@ private fun normalPrivateFn() {
             CHECK(g_overloadTestEntryHits == 10);
         }
 
-        // CLI 端到端验证 `yani test`（VM 与 --aot）通过 yk_space_call_test_entry 运行默认 internal 与 public @Test 用例
+        // CLI 端到端验证 `yani test`（VM 与 --aot）通过 yk_space_call_test_entry 运行显式 internal 与 public @Test 用例
         {
             std::filesystem::path cliTestWs = tmpDir / "cli_test_ws";
             writeSwapLfFile(cliTestWs / "test/yaniko.module.yaml", "name: test\n");
@@ -6328,9 +6328,9 @@ private fun normalPrivateFn() {
             writeSwapLfFile(cliTestWs / "app_tests/yaniko.module.yaml", "name: app_tests\ndependencies:\n  test:\n    path: ../test\n");
             const std::string cliTestCasesSrc = "namespace app_tests\n"
                                                 "import test.Test\n"
-                                                "var ranCount: Int = 0\n"
+                                                "internal var ranCount: Int = 0\n"
                                                 "@Test\n"
-                                                "fun caseDefaultInternal() {\n"
+                                                "internal fun caseInternal() {\n"
                                                 "    ranCount += 1\n"
                                                 "}\n"
                                                 "@Test\n"
@@ -6381,7 +6381,8 @@ private fun normalPrivateFn() {
             CHECK(hRead() == 2);
 
             CHECK(yk_space_hot_replace_module(space, bcV2Float.data(), bcV2Float.size()) == YK_ERR_BAD_MODULE);
-            CHECK(yk_space_hot_replace_module(space, bcV2Internal.data(), bcV2Internal.size()) == YK_ERR_DENIED);
+            // 导出收窄在静态契约阶段拒绝，先于宿主句柄的权限复核
+            CHECK(yk_space_hot_replace_module(space, bcV2Internal.data(), bcV2Internal.size()) == YK_ERR_BAD_MODULE);
             CHECK(yk_space_hot_replace_module(space, bcV2Deleted.data(), bcV2Deleted.size()) == YK_ERR_BAD_MODULE);
             CHECK(yk_space_hot_replace_module(space, bcV2Param.data(), bcV2Param.size()) == YK_ERR_BAD_MODULE);
             CHECK(hRead() == 2);
@@ -6465,7 +6466,7 @@ private fun normalPrivateFn() {
 public val CB: (Int) -> Int
 
 @Native("overload.spoof_ret")
-fun nativeSpoofRet(): (Int) -> Int
+internal fun nativeSpoofRet(): (Int) -> Int
 
 public class Box(public val v: Int)
 

@@ -1,122 +1,122 @@
 // @External 双模一致性用例：直调 kernel32.dll / user32.dll 与独立测试原生 C DLL
 
-struct Rect(var left: Int, var top: Int, var right: Int, var bottom: Int)
-struct Point(var x: Int, var y: Int)
+internal struct Rect(internal var left: Int, internal var top: Int, internal var right: Int, internal var bottom: Int)
+internal struct Point(internal var x: Int, internal var y: Int)
 
-struct S1(var a: UByte)
-struct S3(var a: UByte, var b: UByte, var c: UByte)
-struct S4(var a: Short, var b: Short)
-struct S8(var a: Int, var b: Int)
-struct S12(var a: Int, var b: Int, var c: Int)
-struct S16(var lo: Long, var hi: Long)
-struct Vec3f(var x: Float, var y: Float, var z: Float)
-struct Vec2d(var x: Double, var y: Double)
-struct Big24(var a: Long, var b: Long, var c: Long)
+internal struct S1(internal var a: UByte)
+internal struct S3(internal var a: UByte, internal var b: UByte, internal var c: UByte)
+internal struct S4(internal var a: Short, internal var b: Short)
+internal struct S8(internal var a: Int, internal var b: Int)
+internal struct S12(internal var a: Int, internal var b: Int, internal var c: Int)
+internal struct S16(internal var lo: Long, internal var hi: Long)
+internal struct Vec3f(internal var x: Float, internal var y: Float, internal var z: Float)
+internal struct Vec2d(internal var x: Double, internal var y: Double)
+internal struct Big24(internal var a: Long, internal var b: Long, internal var c: Long)
 
-class BoxedInt(var v: Int)
+internal class BoxedInt(internal var v: Int)
 
 @External("kernel32.dll", name = "GetCurrentProcessId")
-fun getCurrentProcessId(): UInt
+internal fun getCurrentProcessId(): UInt
 
 @External("kernel32.dll", name = "SetLastError")
-fun setLastError(code: UInt)
+internal fun setLastError(code: UInt)
 
 @External("kernel32.dll", name = "GetLastError")
-fun getLastError(): UInt
+internal fun getLastError(): UInt
 
 @External("kernel32.dll", name = "lstrlenW")
-fun lstrlenW(@WideString s: String?): Int
+internal fun lstrlenW(@WideString s: String?): Int
 
 @External("kernel32.dll", name = "lstrlenA")
-fun lstrlenA(@CString s: String?): Int
+internal fun lstrlenA(@CString s: String?): Int
 
 @External("kernel32.dll", name = "GetSystemDirectoryW")
-fun getSystemDirectoryW(@MutablePointer buf: InlineArray<UShort, 260>, size: UInt): UInt
+internal fun getSystemDirectoryW(@MutablePointer buf: InlineArray<UShort, 260>, size: UInt): UInt
 
 @External("user32.dll", name = "SetRect")
-fun setRect(@MutablePointer rc: Rect, left: Int, top: Int, right: Int, bottom: Int): Int
+internal fun setRect(@MutablePointer rc: Rect, left: Int, top: Int, right: Int, bottom: Int): Int
 
 @External("user32.dll", name = "OffsetRect")
-fun offsetRect(@MutablePointer rc: Rect, dx: Int, dy: Int): Int
+internal fun offsetRect(@MutablePointer rc: Rect, dx: Int, dy: Int): Int
 
 @External("user32.dll", name = "IsRectEmpty")
-fun isRectEmpty(@Pointer rc: Rect): Int
+internal fun isRectEmpty(@Pointer rc: Rect): Int
 
 @External("user32.dll", name = "PtInRect")
-fun ptInRect(@Pointer rc: Rect, pt: Point): Int
+internal fun ptInRect(@Pointer rc: Rect, pt: Point): Int
 
 @External("yk_ext_test.dll", name = "yk_ext_scalars")
-fun extScalars(i8: Byte, i16: Short, i32: Int, i64: Long, u8: UByte, u16: UShort, u32: UInt, u64: ULong, ni: NInt, nui: NUInt): Long
+internal fun extScalars(i8: Byte, i16: Short, i32: Int, i64: Long, u8: UByte, u16: UShort, u32: UInt, u64: ULong, ni: NInt, nui: NUInt): Long
 
 @External("yk_ext_test.dll", name = "yk_ext_mixed_float")
-fun extMixedFloat(a: Int, b: Float, c: Double, d: Int, e: Float, f: Double, flag: Boolean, ch: Char): Double
+internal fun extMixedFloat(a: Int, b: Float, c: Double, d: Int, e: Float, f: Double, flag: Boolean, ch: Char): Double
 
 @External("yk_ext_test.dll", name = "yk_ext_ret_f32")
-fun extRetF32(x: Float, y: Float): Float
+internal fun extRetF32(x: Float, y: Float): Float
 
 @External("yk_ext_test.dll", name = "yk_ext_ret_bool")
-fun extRetBool(x: Int): Boolean
+internal fun extRetBool(x: Int): Boolean
 
 @External("yk_ext_test.dll", name = "yk_ext_ret_char")
-fun extRetChar(c: Char, delta: Int): Char
+internal fun extRetChar(c: Char, delta: Int): Char
 
 @External("yk_ext_test.dll", name = "yk_ext_s1")
-fun extS1(v: S1, add: UByte): S1
+internal fun extS1(v: S1, add: UByte): S1
 
 @External("yk_ext_test.dll", name = "yk_ext_s3")
-fun extS3(v: S3, add: UByte): S3
+internal fun extS3(v: S3, add: UByte): S3
 
 @External("yk_ext_test.dll", name = "yk_ext_s4")
-fun extS4(v: S4, dx: Short, dy: Short): S4
+internal fun extS4(v: S4, dx: Short, dy: Short): S4
 
 @External("yk_ext_test.dll", name = "yk_ext_s8")
-fun extS8(v: S8, k: Int): S8
+internal fun extS8(v: S8, k: Int): S8
 
 @External("yk_ext_test.dll", name = "yk_ext_s12")
-fun extS12(v: S12, k: Int): S12
+internal fun extS12(v: S12, k: Int): S12
 
 @External("yk_ext_test.dll", name = "yk_ext_s16")
-fun extS16(v: S16, dlo: Long, dhi: Long): S16
+internal fun extS16(v: S16, dlo: Long, dhi: Long): S16
 
 @External("yk_ext_test.dll", name = "yk_ext_vec3f")
-fun extVec3f(v: Vec3f, s: Float): Vec3f
+internal fun extVec3f(v: Vec3f, s: Float): Vec3f
 
 @External("yk_ext_test.dll", name = "yk_ext_vec2d")
-fun extVec2d(v: Vec2d, dx: Double, dy: Double): Vec2d
+internal fun extVec2d(v: Vec2d, dx: Double, dy: Double): Vec2d
 
 @External("yk_ext_test.dll", name = "yk_ext_sum_big_opt")
-fun extSumBigOpt(@Pointer p: Big24?): Long
+internal fun extSumBigOpt(@Pointer p: Big24?): Long
 
 @External("yk_ext_test.dll", name = "yk_ext_read_opt_i32")
-fun extReadOptI32(@Pointer p: Int?): Int
+internal fun extReadOptI32(@Pointer p: Int?): Int
 
 @External("yk_ext_test.dll", name = "yk_ext_sum_i32_arr")
-fun extSumI32Arr(@Pointer arr: InlineArray<Int, 5>, count: Int): Int
+internal fun extSumI32Arr(@Pointer arr: InlineArray<Int, 5>, count: Int): Int
 
 @External("yk_ext_test.dll", name = "yk_ext_inc_i32")
-fun extIncI32(@MutablePointer p: Int, delta: Int)
+internal fun extIncI32(@MutablePointer p: Int, delta: Int)
 
 @External("yk_ext_test.dll", name = "yk_ext_swap_i32")
-fun extSwapI32(@MutablePointer a: Int, @MutablePointer b: Int)
+internal fun extSwapI32(@MutablePointer a: Int, @MutablePointer b: Int)
 
 @External("yk_ext_test.dll", name = "yk_ext_scale_big")
-fun extScaleBig(@MutablePointer p: Big24, k: Long)
+internal fun extScaleBig(@MutablePointer p: Big24, k: Long)
 
 @External("yk_ext_test.dll", name = "yk_ext_write_utf16")
-fun extWriteUtf16(@MutablePointer buf: InlineArray<UShort, 32>, cap: Int): Int
+internal fun extWriteUtf16(@MutablePointer buf: InlineArray<UShort, 32>, cap: Int): Int
 
 @External("yk_ext_test.dll", name = "yk_ext_wstr_checksum")
-fun extWstrChecksum(@WideString s: String?, @MutablePointer outLen: Int): Int
+internal fun extWstrChecksum(@WideString s: String?, @MutablePointer outLen: Int): Int
 
 @External("yk_ext_test.dll", name = "yk_ext_cstr_checksum")
-fun extCstrChecksum(@CString s: String?, @MutablePointer outLen: Int): Int
+internal fun extCstrChecksum(@CString s: String?, @MutablePointer outLen: Int): Int
 
 @External("yk_ext_test.dll", name = "yk_ext_wstr_set_last_error")
-fun extWstrSetLastError(@WideString s: String?, errCode: UInt): Int
+internal fun extWstrSetLastError(@WideString s: String?, errCode: UInt): Int
 
-var gCounter: Int = 100
+internal var gCounter: Int = 100
 
-fun makeLongString(): String {
+internal fun makeLongString(): String {
     var chunk = "aaaaaaaaaa" // 10 chars
     var s = ""
     var i = 0
@@ -127,7 +127,7 @@ fun makeLongString(): String {
     return s
 }
 
-fun main() {
+internal fun main() {
     // 1. kernel32.dll
     val pidOk = getCurrentProcessId() > 0u
     setLastError(0x12345678u)

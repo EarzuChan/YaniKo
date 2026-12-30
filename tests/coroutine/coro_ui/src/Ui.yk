@@ -3,7 +3,7 @@ namespace coro_ui
 import coro_io.*
 import std.coroutines.*
 
-var display = -1
+internal var display = -1
 
 public fun shown(): Int = display
 

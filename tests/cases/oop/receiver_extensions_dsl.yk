@@ -1,42 +1,42 @@
 // 带接收者函数类型、顶层/成员扩展函数与属性、annotation class、@DslMarker 与 this@Label
 
-enum Level {
+internal enum Level {
     LOW,
     HIGH,
 }
 
-annotation class Tag(val name: String, val version: Int = 1, val level: Level = Level.LOW)
+internal annotation class Tag(internal val name: String, internal val version: Int = 1, internal val level: Level = Level.LOW)
 
 @DslMarker
-annotation class HtmlDsl
+internal annotation class HtmlDsl
 
-struct Vec2(var x: Int, var y: Int)
+internal struct Vec2(internal var x: Int, internal var y: Int)
 
-class Box(var v: Int)
+internal class Box(internal var v: Int)
 
 // 顶层扩展函数（普通、默认参数引用 this 与前序参数、重载、可空接收者、mutating struct）
-fun String.shout(mark: String = "!"): String = this + mark
+internal fun String.shout(mark: String = "!"): String = this + mark
 
-fun String.sliceTag(start: Int, end: Int = length, pad: Int = start + 1): String = "$this[$start..$end/$pad]"
+internal fun String.sliceTag(start: Int, end: Int = length, pad: Int = start + 1): String = "$this[$start..$end/$pad]"
 
-fun String.attach(x: Int): String = "$this#$x"
-fun String.attach(x: String): String = "$this@$x"
+internal fun String.attach(x: Int): String = "$this#$x"
+internal fun String.attach(x: String): String = "$this@$x"
 
-fun String?.orDefault(fallback: String): String = this ?: fallback
+internal fun String?.orDefault(fallback: String): String = this ?: fallback
 
-mutating fun Vec2.scaleBy(k: Int) {
+internal mutating fun Vec2.scaleBy(k: Int) {
     this.x = this.x * k
     this.y = this.y * k
 }
 
 // 括号包裹的函数类型作为扩展接收者
-typealias FnRunner = ((Int) -> Int).(Int) -> Int
+internal typealias FnRunner = ((Int) -> Int).(Int) -> Int
 
 // 顶层扩展属性（val 与 var）
-val String.doubleLen: Int
+internal val String.doubleLen: Int
     get() = this.length * 2
 
-var Box.doubled: Int
+internal var Box.doubled: Int
     get() = this.v * 2
     set(value) {
         this.v = value / 2
@@ -44,22 +44,22 @@ var Box.doubled: Int
 
 // 成员扩展函数与成员扩展属性（双接收者优先级 + this@Outer）
 @Tag("fmt", version = 2, level = Level.HIGH)
-class Formatter(val prefix: String, var count: Int = 0) {
-    val tag: String = "FMT"
+internal class Formatter(internal val prefix: String, internal var count: Int = 0) {
+    internal val tag: String = "FMT"
 
-    fun String.wrap(): String {
+    internal fun String.wrap(): String {
         // 隐式 length 指向内层扩展接收者 String；外层 Formatter 通过 prefix 或 this@Formatter 访问
         this@Formatter.count = this@Formatter.count + 1
         return "${this@Formatter.prefix}[$this:${length}]"
     }
 
-    var Box.offsetVal: Int
+    internal var Box.offsetVal: Int
         get() = this.v + this@Formatter.count
         set(newVal) {
             this.v = newVal - this@Formatter.count
         }
 
-    fun runDemo(b: Box): String {
+    internal fun runDemo(b: Box): String {
         val s1 = "hi".wrap()
         val s2 = "yk".wrap()
         val before = b.offsetVal
@@ -68,11 +68,11 @@ class Formatter(val prefix: String, var count: Int = 0) {
     }
 
     // 成员扩展默认参数（同时引用前序参数、内层扩展 this 与外层 this@Formatter）及成员扩展重载回退顶层扩展
-    fun String.meta(code: Int, extra: Int = code + length + this@Formatter.count): String = "$this=$extra"
+    internal fun String.meta(code: Int, extra: Int = code + length + this@Formatter.count): String = "$this=$extra"
 
-    fun String.attach(x: Int): String = "${this@Formatter.prefix}:$this#$x"
+    internal fun String.attach(x: Int): String = "${this@Formatter.prefix}:$this#$x"
 
-    fun runExtOverloadAndDefault(): String {
+    internal fun runExtOverloadAndDefault(): String {
         val n = 5
         val s = "z"
         return "${"ab".meta(10)},${"k".attach(n)},${"k".attach(s)}"
@@ -81,8 +81,8 @@ class Formatter(val prefix: String, var count: Int = 0) {
 
 // @DslMarker + 带接收者函数类型 DSL
 @HtmlDsl
-class TagNode(val name: String, var text: String = "") {
-    fun append(s: String) {
+internal class TagNode(internal val name: String, internal var text: String = "") {
+    internal fun append(s: String) {
         if (this.text.length == 0) {
             this.text = s
         } else {
@@ -90,16 +90,16 @@ class TagNode(val name: String, var text: String = "") {
         }
     }
 
-    infix fun String.kv(v: Int) {
+    internal infix fun String.kv(v: Int) {
         append("$this=$v")
     }
 }
 
 @HtmlDsl
-class DocBuilder(val title: String) {
-    var out: String = ""
+internal class DocBuilder(internal val title: String) {
+    internal var out: String = ""
 
-    fun section(name: String, block: TagNode.() -> Unit) {
+    internal fun section(name: String, block: TagNode.() -> Unit) {
         val node = TagNode(name)
         node.block()
         val entry = "<$name>${node.text}</$name>"
@@ -110,18 +110,18 @@ class DocBuilder(val title: String) {
         }
     }
 
-    fun recordHeader(h: String) {
+    internal fun recordHeader(h: String) {
         this.out = "[$h]" + this.out
     }
 }
 
-fun buildDoc(title: String, block: DocBuilder.() -> Unit): String {
+internal fun buildDoc(title: String, block: DocBuilder.() -> Unit): String {
     val doc = DocBuilder(title)
     block(doc)
     return "${doc.title}:${doc.out}"
 }
 
-fun main() {
+internal fun main() {
     // 1. 顶层扩展函数与属性
     println("hello".shout())
     println("hello".shout("?"))

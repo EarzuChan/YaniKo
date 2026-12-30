@@ -1,16 +1,16 @@
 // first-class Array<T>, emptyArray, arrayOf, vararg/listOf/emptyList, and @Align structs
 
-struct InnerPair(var x: Int, var y: Int)
+internal struct InnerPair(internal var x: Int, internal var y: Int)
 
 @Align(64)
-struct Wide64(var inner: InnerPair, var tag: Int)
+internal struct Wide64(internal var inner: InnerPair, internal var tag: Int)
 
-enum OptVal {
+internal enum OptVal {
     None,
     Some(text: String)
 }
 
-fun buildEarlyExit(trigger: Int): Int {
+internal fun buildEarlyExit(trigger: Int): Int {
     val arr = Array<Int>(5) { i ->
         if (i == trigger) {
             return 700 + i
@@ -20,18 +20,18 @@ fun buildEarlyExit(trigger: Int): Int {
     return arr.size
 }
 
-var evalOrder = 0
-fun trackEval(v: Int): Int {
+internal var evalOrder = 0
+internal fun trackEval(v: Int): Int {
     evalOrder = evalOrder * 10 + v
     return v
 }
 
-fun packVarargInfo(vararg xs: Int): String {
+internal fun packVarargInfo(vararg xs: Int): String {
     val dynArr = (xs is Array<Int>)
     return "$dynArr:${xs.size}:$xs"
 }
 
-fun main() {
+internal fun main() {
     // 1. constructors, zero-init, zero-lambda folding, and closure capture
     val z = Array<Int>(4)
     val nz = Array<Int>(4) { it * 10 + 1 }

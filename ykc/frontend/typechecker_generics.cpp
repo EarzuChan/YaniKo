@@ -2176,6 +2176,7 @@ TypeId TypeChecker::instantiateGenericType(const std::string& baseName, const st
             im.visibility = decl.visibility;
             im.isPublishedApi = tmpl.isPublishedApi;
             im.isSealed = decl.isSealed;
+            im.hasHiddenSealedSubtype = decl.hasHiddenSealedSubtype;
             im.isFunInterface = decl.isFunInterface;
             im.ownerModule = tmpl.ownerModule;
             im.ownerNamespace = tmpl.ownerNamespace;
@@ -2334,6 +2335,7 @@ TypeId TypeChecker::instantiateGenericType(const std::string& baseName, const st
                     TypeId lpt = resolveTypeName(bf.typeAnnot, tmpl.sourceFile);
                     pit->second.type = lpt;
                     pit->second.declaringInterface = viewTid;
+                    pit->second.setterInterface = viewTid;
                     if (pit->second.slotIdxGet < vim.slots.size()) {
                         vim.slots[pit->second.slotIdxGet].returnType = lpt;
                     }

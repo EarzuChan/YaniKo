@@ -140,6 +140,7 @@ private:
     void lowerLocalFunc(const HirFunction& lf);
     uint32_t lowerLiftedFunc(const HirFunction& lf);
     uint32_t lowerExpr(const HirExpr& expr);
+    uint32_t lowerExprImpl(const HirExpr& expr);
     YK_NOINLINE uint32_t lowerLiteralExpr(const HirExpr& expr);
     YK_NOINLINE uint32_t lowerStringTemplateExpr(const HirExpr& expr);
     YK_NOINLINE uint32_t lowerNullableWrapExpr(const HirExpr& expr);

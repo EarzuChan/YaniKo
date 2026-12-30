@@ -1,37 +1,37 @@
-class TrackedRes(val name: String) : AutoCloseable {
-    override fun close() {
+internal class TrackedRes(internal val name: String) : AutoCloseable {
+    internal override fun close() {
         println("close:" + name)
     }
 }
 
-struct ValTracked(val tag: String) : AutoCloseable {
-    override fun close() {
+internal struct ValTracked(internal val tag: String) : AutoCloseable {
+    internal override fun close() {
         println("vclose:" + tag)
     }
 }
 
-object ConstCfg {
+internal object ConstCfg {
     public const val ARR_N: Int = 4
     public const val MAGIC: NUInt = 0x26u
-    val sideEffect: Int = initSideEffect()
+    internal val sideEffect: Int = initSideEffect()
 }
 
-fun initSideEffect(): Int {
+internal fun initSideEffect(): Int {
     println("SIDE_EFFECT_SHOULD_NOT_RUN")
     return 1
 }
 
-class WithComp {
-    companion {
+internal class WithComp {
+    internal companion {
         public const val FACTOR: Int = 3
     }
 }
 
-enum Mode { Fast, Safe }
+internal enum Mode { Fast, Safe }
 
-class DefAssignClass(flag: Boolean, m: Mode) {
-    val a: Int
-    val b: Int
+internal class DefAssignClass(flag: Boolean, m: Mode) {
+    internal val a: Int
+    internal val b: Int
 
     init {
         if (flag) {
@@ -46,11 +46,11 @@ class DefAssignClass(flag: Boolean, m: Mode) {
     }
 }
 
-struct DefAssignStruct {
-    val x: Int
-    val y: Int
+internal struct DefAssignStruct {
+    internal val x: Int
+    internal val y: Int
 
-    constructor(flag: Boolean) {
+    internal constructor(flag: Boolean) {
         if (flag) {
             x = 7
         } else {
@@ -60,7 +60,7 @@ struct DefAssignStruct {
     }
 }
 
-inline fun runInlineWithDefer(v: Int?, f: (Int) -> Int): Int? {
+internal inline fun runInlineWithDefer(v: Int?, f: (Int) -> Int): Int? {
     defer {
         val d = 5.let { it + 1 }
         println("defer_inl:" + d.toString())
@@ -69,7 +69,7 @@ inline fun runInlineWithDefer(v: Int?, f: (Int) -> Int): Int? {
     return f(x)
 }
 
-fun testBreakWithLoopDefer(): Int {
+internal fun testBreakWithLoopDefer(): Int {
     var acc = 0
     var i = 0
     while (i < 5) {
@@ -88,7 +88,7 @@ fun testBreakWithLoopDefer(): Int {
     return acc
 }
 
-fun main(): Int {
+internal fun main(): Int {
     // Bug 2: use { } 展开后主函数后续语句必须正常执行（含 Unit 返回、值返回、嵌套、struct 值类型）
     TrackedRes("outer").use { r ->
         println("in:" + r.name)

@@ -1,13 +1,13 @@
-object A {
-    val b: Int = B.v
-    val v: Int = 1
+internal object A {
+    internal val b: Int = B.v
+    internal val v: Int = 1
 }
 
-object B {
-    val a: Int = A.v
-    val v: Int = 2
+internal object B {
+    internal val a: Int = A.v
+    internal val v: Int = 2
 }
 
-fun main() {
+internal fun main() {
     println(A.b)
 }

@@ -1,16 +1,16 @@
 import std.coroutines.*
 
-class Label(val text: String)
-struct Packet<T>(val tag: String, val body: T)
+internal class Label(internal val text: String)
+internal struct Packet<T>(internal val tag: String, internal val body: T)
 
-suspend fun <T> relay(value: T): Deferred<T> = coroutineScope {
+internal suspend fun <T> relay(value: T): Deferred<T> = coroutineScope {
     async {
         yield()
         value
     }
 }
 
-suspend fun main(): Int {
+internal suspend fun main(): Int {
     var order = ""
     val total = coroutineScope {
         val value = async {

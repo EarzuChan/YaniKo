@@ -1,58 +1,58 @@
 // @Align(32..4096) 运行期真实地址对齐双模验收用例（涵盖栈局部变量、嵌套结构体、顶层变量、class 字段与闭包捕获盒）
 
 @Align(32)
-struct Aligned32(var a: Int, var b: Long)
+internal struct Aligned32(internal var a: Int, internal var b: Long)
 
 @Align(64)
-struct Aligned64(var x: Int, var y: Int)
+internal struct Aligned64(internal var x: Int, internal var y: Int)
 
 @Align(256)
-struct Aligned256(var tag: Int)
+internal struct Aligned256(internal var tag: Int)
 
 @Align(1024)
-struct Aligned1024(var tag: Int)
+internal struct Aligned1024(internal var tag: Int)
 
 @Align(4096)
-struct Aligned4096(var tag: Int)
+internal struct Aligned4096(internal var tag: Int)
 
-struct FieldAligned(var pad: Byte, @Align(64) var alignedVal: Int)
+internal struct FieldAligned(internal var pad: Byte, @Align(64) internal var alignedVal: Int)
 
-class AlignedHolder(
-    var pad: Byte,
-    @Align(64) var f64: Int,
-    var s256: Aligned256,
-    var s4096: Aligned4096
+internal class AlignedHolder(
+    internal var pad: Byte,
+    @Align(64) internal var f64: Int,
+    internal var s256: Aligned256,
+    internal var s4096: Aligned4096
 )
 
 @External("yk_ext_test.dll", name = "yk_ext_ptr_addr")
-fun addrOf32(@Pointer v: Aligned32): NUInt
+internal fun addrOf32(@Pointer v: Aligned32): NUInt
 
 @External("yk_ext_test.dll", name = "yk_ext_ptr_addr")
-fun addrOf64(@Pointer v: Aligned64): NUInt
+internal fun addrOf64(@Pointer v: Aligned64): NUInt
 
 @External("yk_ext_test.dll", name = "yk_ext_ptr_addr")
-fun addrOf256(@Pointer v: Aligned256): NUInt
+internal fun addrOf256(@Pointer v: Aligned256): NUInt
 
 @External("yk_ext_test.dll", name = "yk_ext_ptr_addr")
-fun addrOf1024(@Pointer v: Aligned1024): NUInt
+internal fun addrOf1024(@Pointer v: Aligned1024): NUInt
 
 @External("yk_ext_test.dll", name = "yk_ext_ptr_addr")
-fun addrOf4096(@Pointer v: Aligned4096): NUInt
+internal fun addrOf4096(@Pointer v: Aligned4096): NUInt
 
 @External("yk_ext_test.dll", name = "yk_ext_ptr_addr")
-fun addrOfFieldAligned(@Pointer v: FieldAligned): NUInt
+internal fun addrOfFieldAligned(@Pointer v: FieldAligned): NUInt
 
-var gA32 = Aligned32(1, 2L)
-var gA64 = Aligned64(3, 4)
-var gA256 = Aligned256(5)
-var gA1024 = Aligned1024(6)
-var gA4096 = Aligned4096(7)
+internal var gA32 = Aligned32(1, 2L)
+internal var gA64 = Aligned64(3, 4)
+internal var gA256 = Aligned256(5)
+internal var gA1024 = Aligned1024(6)
+internal var gA4096 = Aligned4096(7)
 
-fun checkAligned(addr: NUInt, align: NUInt): Boolean {
+internal fun checkAligned(addr: NUInt, align: NUInt): Boolean {
     return addr != 0u && (addr % align) == 0u
 }
 
-fun checkNestedStack(depth: Int): Boolean {
+internal fun checkNestedStack(depth: Int): Boolean {
     var padByte: Byte = 1
     var l32 = Aligned32(depth, depth.toLong())
     var l64 = Aligned64(depth, depth + 1)
@@ -75,7 +75,7 @@ fun checkNestedStack(depth: Int): Boolean {
     return checkNestedStack(depth - 1)
 }
 
-fun makeAlignedClosure(seed: Int): () -> Boolean {
+internal fun makeAlignedClosure(seed: Int): () -> Boolean {
     var cap4096 = Aligned4096(seed)
     var cap64 = Aligned64(seed, seed * 2)
     return {
@@ -85,7 +85,7 @@ fun makeAlignedClosure(seed: Int): () -> Boolean {
     }
 }
 
-fun main() {
+internal fun main() {
     val stackOk = checkNestedStack(4)
     val globalOk = checkAligned(addrOf32(gA32), 32u) &&
         checkAligned(addrOf64(gA64), 64u) &&

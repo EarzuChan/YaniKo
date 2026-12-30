@@ -37,7 +37,7 @@ std::string lowerToDumpWithStd(const std::string& src) {
 
 YK_TEST(lowering_short_circuit_and_if_expr) {
     const std::string dump = lowerToDump(R"(
-fun check(a: Boolean, b: Boolean): Int {
+internal fun check(a: Boolean, b: Boolean): Int {
     val x = if (a && b) 10 else 20
     return x
 }
@@ -51,8 +51,8 @@ fun check(a: Boolean, b: Boolean): Int {
 
 YK_TEST(lowering_while_break_continue_and_compound_assign) {
     const std::string dump = lowerToDump(R"(
-var acc = 0
-fun main(): Int {
+internal var acc = 0
+internal fun main(): Int {
     var i = 0
     while (i < 10) {
         i += 1
@@ -72,7 +72,7 @@ fun main(): Int {
 
 YK_TEST(lowering_defer_when_dowhile_and_lifted_local_func) {
     const std::string dump = lowerToDump(R"(
-fun work(n: Int): Int {
+internal fun work(n: Int): Int {
     val factor = 3
     fun mul(x: Int): Int = x * factor
     var s = 0
@@ -94,15 +94,15 @@ fun work(n: Int): Int {
 
 YK_TEST(lowering_nullable_cast_enum_and_lateinit) {
     const std::string dump = lowerToDump(R"(
-enum Res {
+internal enum Res {
     None,
     Ok(v: Int)
 }
-class Box {
-    lateinit var s: String
-    fun getLen(): Int = s.length
+internal class Box {
+    internal lateinit var s: String
+    internal fun getLen(): Int = s.length
 }
-fun checkOps(a: AnyRef, n: Int?, r: Res): Int {
+internal fun checkOps(a: AnyRef, n: Int?, r: Res): Int {
     val u = (if (a is Box) 1 else 0) + (a as Box).getLen()
     val x = n ?: 5
     val ord = r.ordinal
@@ -123,18 +123,18 @@ fun checkOps(a: AnyRef, n: Int?, r: Res): Int {
 
 YK_TEST(lowering_closures_and_boxing) {
     const std::string dump = lowerToDump(R"(
-fun interface Mapper {
-    fun apply(x: Int): Int
+internal fun interface Mapper {
+    internal fun apply(x: Int): Int
 }
-fun makeAcc(start: Int): () -> Int {
+internal fun makeAcc(start: Int): () -> Int {
     var acc = start
     return {
         acc += 1
         acc
     }
 }
-fun runSam(m: Mapper, v: Int): Int = m.apply(v)
-fun main(): Int {
+internal fun runSam(m: Mapper, v: Int): Int = m.apply(v)
+internal fun main(): Int {
     val fn = makeAcc(10)
     return fn() + runSam(Mapper { it * 2 }, 5)
 }
@@ -148,10 +148,10 @@ fun main(): Int {
 
 YK_TEST(lowering_function_equality_nullable_cast_and_unit) {
     const std::string dump = lowerToDump(R"(
-interface Animal
-class Cat : Animal
-struct Box(val fn: (Int) -> Int, val u: Unit)
-fun test(a: Animal, f: (Int) -> Int, optF: ((Int) -> Int)?): String {
+internal interface Animal
+internal class Cat : Animal
+internal struct Box(internal val fn: (Int) -> Int, internal val u: Unit)
+internal fun test(a: Animal, f: (Int) -> Int, optF: ((Int) -> Int)?): String {
     val c = a as Cat?
     val b = Box(f, Unit)
     val same = (f == optF)
@@ -204,17 +204,17 @@ YK_TEST(lowering_deep_nested_use_and_if_within_1mb_stack) {
     };
 
     const std::string nestedUseSrc = R"(
-class Res(public val id: Int) : AutoCloseable {
+internal class Res(public val id: Int) : AutoCloseable {
     public override fun close() {}
 }
 
-enum Ev {
+internal enum Ev {
     None,
     Key(k: Int),
     Mouse(x: Int)
 }
 
-fun main(): Int {
+internal fun main(): Int {
     var acc = 0
     Res(1).use { r1 ->
         Res(2).use { r2 ->
@@ -259,7 +259,7 @@ fun main(): Int {
     YK_ASSERT_TRUE(useBcOk);
     YK_ASSERT_TRUE(useC11Ok);
 
-    std::string deepIfSrc = "fun main(): Int {\n    var x = 0\n";
+    std::string deepIfSrc = "internal fun main(): Int {\n    var x = 0\n";
     for (int i = 0; i < 25; ++i) {
         deepIfSrc += "    if (true) {\n";
     }
@@ -275,12 +275,12 @@ fun main(): Int {
 
 YK_TEST(heap_offset_and_zero_folding_lowering) {
     const std::string src = R"(
-struct Cell(var x: Int, var y: Long)
-class GridHolder {
-    var mat: InlineArray<InlineArray<Cell, 16>, 64> = zeroed()
-    var flat: InlineArray<Int, 4096> = zeroed()
+internal struct Cell(internal var x: Int, internal var y: Long)
+internal class GridHolder {
+    internal var mat: InlineArray<InlineArray<Cell, 16>, 64> = zeroed()
+    internal var flat: InlineArray<Int, 4096> = zeroed()
 }
-fun rw(h: GridHolder, r: Int, c: Int): Int {
+internal fun rw(h: GridHolder, r: Int, c: Int): Int {
     h.mat[r][c].x = 42
     h.mat[r][c].x += 8
     h.flat[r]++
@@ -309,8 +309,8 @@ fun rw(h: GridHolder, r: Int, c: Int): Int {
     }
 
     const std::string foldDump = lowerToDump(R"(
-fun fastZero(): InlineArray<Int, 64> = InlineArray<Int, 64> { 0 }
-fun negZero(): InlineArray<Double, 4> = InlineArray<Double, 4> { -0.0 }
+internal fun fastZero(): InlineArray<Int, 64> = InlineArray<Int, 64> { 0 }
+internal fun negZero(): InlineArray<Double, 4> = InlineArray<Double, 4> { -0.0 }
 )");
     size_t fPos = foldDump.find("fastZero");
     YK_ASSERT_TRUE(fPos != std::string::npos);
@@ -327,8 +327,8 @@ YK_TEST(array_and_loop_lowering) {
     // 1. Array<Int>(n) { 0 } 零值 Lambda 折叠为直接 RawArrayNew，无循环块
     {
         const std::string dump = lowerToDumpWithStd(R"(
-fun makeZeroed(n: Int): Array<Int> = Array<Int>(n) { 0 }
-fun makeNonZero(n: Int): Array<Int> = Array<Int>(n) { it + 1 }
+internal fun makeZeroed(n: Int): Array<Int> = Array<Int>(n) { 0 }
+internal fun makeNonZero(n: Int): Array<Int> = Array<Int>(n) { it + 1 }
 )");
         size_t zPos = dump.find("makeZeroed");
         size_t nzPos = dump.find("makeNonZero");
@@ -345,8 +345,8 @@ fun makeNonZero(n: Int): Array<Int> = Array<Int>(n) { it + 1 }
     // 2. listOf / arrayOf 直接打包成紧凑 Array<T>，无 ArrayList 分配
     {
         const std::string dump = lowerToDumpWithStd(R"(
-fun packInts(): List<Int> = listOf(10, 20, 30)
-fun packArr(): Array<Int> = arrayOf(1, 2)
+internal fun packInts(): List<Int> = listOf(10, 20, 30)
+internal fun packArr(): Array<Int> = arrayOf(1, 2)
 )");
         YK_ASSERT_TRUE(dump.find("ArrayList") == std::string::npos);
         YK_ASSERT_CONTAINS(dump, "raw_array.new");
@@ -356,10 +356,10 @@ fun packArr(): Array<Int> = arrayOf(1, 2)
     // 3. Array<T> 与 ArrayList<T> 的 for 循环下标降级（不分配 ListIndexIterator，不走 VCall iterator）
     {
         const std::string dump = lowerToDumpWithStd(R"(
-struct Inner(var x: Int)
-struct Outer(var inner: Inner, var y: Int)
+internal struct Inner(internal var x: Int)
+internal struct Outer(internal var inner: Inner, internal var y: Int)
 
-fun sumArr(a: Array<Int>): Int {
+internal fun sumArr(a: Array<Int>): Int {
     var s = 0
     for (x in a) {
         s += x
@@ -367,7 +367,7 @@ fun sumArr(a: Array<Int>): Int {
     return s
 }
 
-fun sumList(l: ArrayList<Int>): Int {
+internal fun sumList(l: ArrayList<Int>): Int {
     var s = 0
     for (x in l) {
         s += x
@@ -375,7 +375,7 @@ fun sumList(l: ArrayList<Int>): Int {
     return s
 }
 
-fun editHeapArr(a: Array<Outer>, i: Int) {
+internal fun editHeapArr(a: Array<Outer>, i: Int) {
     a[i].inner.x = 77
 }
 )");
@@ -408,9 +408,9 @@ fun editHeapArr(a: Array<Outer>, i: Int) {
 
 YK_TEST(slice_and_bits_lowering) {
     const std::string dump = lowerToDumpWithStd(R"(
-fun packVar(vararg xs: Int): Int = xs.size
+internal fun packVar(vararg xs: Int): Int = xs.size
 
-fun sumSlice(s: Slice<Int>, ms: MutableSlice<Int>): Int {
+internal fun sumSlice(s: Slice<Int>, ms: MutableSlice<Int>): Int {
     var acc = 0
     for (v in s) {
         acc += v
@@ -422,7 +422,7 @@ fun sumSlice(s: Slice<Int>, ms: MutableSlice<Int>): Int {
     return acc + k
 }
 
-fun bitRoundTrip(f: Float, d: Double): Long {
+internal fun bitRoundTrip(f: Float, d: Double): Long {
     val fb = f.toRawBits()
     val ff = Float.fromBits(fb)
     val db = d.toRawBits()

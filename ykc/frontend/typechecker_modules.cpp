@@ -3638,6 +3638,101 @@ HirModule::GenericDeclLogicalKeys TypeChecker::buildGenericDeclLogicalKeys(TypeI
     return out;
 }
 
+// 在首次特化前记录父接口的符号实参。声明图只依赖源码或归档中的类型头
+void TypeChecker::collectSealedDeclarations() {
+    m_sealedChildren.clear();
+    m_sealedHashes.clear();
+    std::unordered_map<std::string, const AstTypeDecl*> genericInterfaces;
+    std::unordered_map<const AstTypeDecl*, std::string> modules;
+    for (const auto& [file, paths] : m_typePaths) {
+        const auto* scope = fileScopeByPath(file);
+        for (const auto& [path, decl] : paths) {
+            if (!decl->isSealed)
+                continue;
+            modules[decl] = scope ? scope->moduleName : m_moduleName;
+            if (!decl->typeParams.empty())
+                genericInterfaces[(scope ? scope->namespaceName : m_moduleName) + "." + path] = decl;
+        }
+    }
+    if (modules.empty())
+        return;
+
+    auto collect = [&](const std::string& file, const std::string& path, const AstTypeDecl* decl) {
+        if (decl->superInterfaces.empty())
+            return;
+        const auto* scope = fileScopeByPath(file);
+        const SymEnvironment env(*this, {makeTypeSymParamScope(*decl, file, true)}, true);
+        const SymDeclScope frames{{symDeclOf(decl), true}};
+        for (const auto& super : decl->superInterfaces) {
+            const auto pattern = resolveSymTypeName(super, file);
+            const auto& node = m_symTypes.get(pattern);
+            const AstTypeDecl* parent = nullptr;
+            if (node.kind == SymTypeKind::Generic) {
+                if (auto it = genericInterfaces.find(node.declMangle); it != genericInterfaces.end())
+                    parent = it->second;
+            } else if (node.kind == SymTypeKind::Concrete) {
+                if (auto it = m_interfaces.find(node.concreteType); it != m_interfaces.end())
+                    parent = it->second.astDecl;
+            }
+            if (!parent && !m_symTypes.isValid(pattern)) {
+                // 局部实现可能引用外围函数的形参，仍须保留无法反推的分支
+                if (const auto* tmpl = lookupGenericTypeTemplate(super.name, file))
+                    parent = tmpl->astDecl;
+            }
+            if (!parent || !parent->isSealed || !modules.contains(parent))
+                continue;
+            if (modules.at(parent) != (scope ? scope->moduleName : m_moduleName)) {
+                diagError(file, super.loc, "cannot inherit from sealed interface '" + parent->name + "' from another module");
+                continue;
+            }
+            auto& edge = m_sealedChildren[parent].emplace_back();
+            edge.child = decl;
+            edge.args = node.args;
+            edge.key = (scope ? scope->namespaceName : m_moduleName) + "." + path + ":" + m_symTypes.format(pattern, false, m_types, frames);
+            auto boundKey = [&](const AstTypeName& bound) { return bound.name == "AnyValue" ? std::string("AnyValue") : m_symTypes.format(resolveSymTypeName(bound, file), false, m_types, frames); };
+            for (const auto& p : decl->typeParams) {
+                edge.key += "|";
+                if (p.hasUpperBound)
+                    edge.key += boundKey(p.upperBound);
+                for (const auto& w : decl->whereConstraints)
+                    if (w.paramName == p.name)
+                        edge.key += "&" + boundKey(w.bound);
+            }
+        }
+    };
+    for (const auto& [file, paths] : m_typePaths)
+        for (const auto& [path, decl] : paths)
+            collect(file, path, decl);
+    for (const auto& [file, decl] : localSupertypes())
+        collect(file, "<local>." + decl->name, decl);
+    // 归档中的摘要包含已剥离的分支。按声明名和形参位置排序，避免实例化次序进入更新契约
+    auto fingerprint = [&](auto& visit, const AstTypeDecl* decl) -> uint64_t {
+        if (auto it = m_sealedHashes.find(decl); it != m_sealedHashes.end())
+            return it->second;
+        if (decl->sealedHierarchyHash)
+            return m_sealedHashes[decl] = decl->sealedHierarchyHash;
+        m_sealedHashes[decl] = 0; // 循环继承由接口解析阶段诊断
+        std::vector<uint64_t> children;
+        if (auto it = m_sealedChildren.find(decl); it != m_sealedChildren.end()) {
+            for (const auto& edge : it->second) {
+                auto h = fnv1a64Str(edge.key);
+                h = fnv1a64U64(static_cast<uint64_t>(edge.child->visibility), h);
+                h = fnv1a64U64(static_cast<uint64_t>(edge.child->kind), h);
+                if (edge.child->isSealed)
+                    h = fnv1a64U64(visit(visit, edge.child), h);
+                children.push_back(h);
+            }
+        }
+        std::sort(children.begin(), children.end());
+        auto hash = fnv1a64Str("sealed");
+        for (auto child : children)
+            hash = fnv1a64U64(child, hash);
+        return m_sealedHashes[decl] = hash;
+    };
+    for (const auto& entry : modules)
+        fingerprint(fingerprint, entry.first);
+}
+
 uint64_t TypeChecker::computeTypeLayoutHashImpl(const HirModule& mod, TypeId tid, std::unordered_set<TypeId>& visited, bool includeLogicalKey) const {
     if (!m_types.isValid(tid)) {
         return 0;
@@ -3732,6 +3827,8 @@ uint64_t TypeChecker::computeTypeLayoutHashImpl(const HirModule& mod, TypeId tid
         if (auto iit = m_interfaces.find(canon); iit != m_interfaces.end()) {
             const auto& im = iit->second;
             h = fnv1a64U64(im.isSealed ? 1ULL : 0ULL, h);
+            if (auto it = m_sealedHashes.find(im.astDecl); it != m_sealedHashes.end())
+                h = fnv1a64U64(it->second, h);
             h = fnv1a64U64(im.isFunInterface ? 1ULL : 0ULL, h);
             if (hasGdk && !gdk.superIfaceKeys.empty()) {
                 h = fnv1a64U64(gdk.superIfaceKeys.size(), h);
@@ -3749,6 +3846,12 @@ uint64_t TypeChecker::computeTypeLayoutHashImpl(const HirModule& mod, TypeId tid
                 const auto& sl = im.slots[si];
                 h = fnv1a64U64(static_cast<uint64_t>(sl.kind), h);
                 h = fnv1a64Str(sl.name, h);
+                // 抽象访问器没有独立导出符号，须随接口槽保留其可见性
+                if (sl.kind != InterfaceSlotSpec::Kind::Method) {
+                    const auto& prop = m_interfaces.at(sl.declaringInterface).abstractProps.at(sl.name);
+                    const auto visibility = sl.kind == InterfaceSlotSpec::Kind::PropSet ? prop.setterVisibility : prop.visibility;
+                    h = fnv1a64U64(static_cast<uint64_t>(visibility), h);
+                }
                 if (sl.isSuspend)
                     h = fnv1a64Str("suspend", h);
                 // 仅经接口调用的下游不必导入具体实现，须从最终分派槽核对插件插入的隐藏参数
@@ -4847,6 +4950,9 @@ void TypeChecker::finalizeModuleContractsAndImports(HirModule& mod) {
                 continue;
             const auto& decl = *gt.astDecl;
             std::string bkey = "gtype:" + (gt.ownerNamespace.empty() ? m_moduleName : gt.ownerNamespace) + "::" + gt.name;
+            // 未物化的密封模板也有独立的层次契约，不与允许更新的普通方法体混合
+            if (auto it = m_sealedHashes.find(&decl); it != m_sealedHashes.end())
+                mod.exportedTypeContracts.push_back(HirContractEntry{m_moduleName, bkey, it->second});
             exportBody(bkey, [&] { return bodyFingerprint(decl); });
             exportDefaults(bkey + ".<init>", decl.primaryParams, 0);
             for (size_t i = 0; i < decl.secondaryCtors.size(); ++i)

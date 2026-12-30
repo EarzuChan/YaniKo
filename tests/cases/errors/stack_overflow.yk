@@ -1,5 +1,5 @@
-fun down(n: Int): Int = if (n == 0) 0 else down(n - 1) + 1
+internal fun down(n: Int): Int = if (n == 0) 0 else down(n - 1) + 1
 
-fun main(): Int {
+internal fun main(): Int {
     return down(3000000)
 }

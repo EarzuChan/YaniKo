@@ -1,6 +1,6 @@
 import std.coroutines.*
 
-suspend fun main() {
+internal suspend fun main() {
     defer { println("main cleanup") }
     coroutineScope {
         launch {

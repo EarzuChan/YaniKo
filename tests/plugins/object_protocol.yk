@@ -1,42 +1,42 @@
-annotation class Trace
+internal annotation class Trace
 
-var providers = 0
-var entered = 0
-var exited = 0
+internal var providers = 0
+internal var entered = 0
+internal var exited = 0
 
-fun clear() {
+internal fun clear() {
     providers = 0
     entered = 0
     exited = 0
 }
 
-fun context(): Int {
+internal fun context(): Int {
     providers++
     return providers
 }
 
-fun enter(n: Int) { entered++ }
-fun leave(n: Int) { exited++ }
+internal fun enter(n: Int) { entered++ }
+internal fun leave(n: Int) { exited++ }
 
-fun counts(expected: Int, total: Int): Boolean = providers == expected && entered == total && exited == total
+internal fun counts(expected: Int, total: Int): Boolean = providers == expected && entered == total && exited == total
 
-class Key(val id: Int) {
-    @Trace fun equals(other: Key): Boolean = id == other.id
-    @Trace fun hashCode(): Int = id
-    @Trace fun toString(): String = "k-" + id
+internal class Key(internal val id: Int) {
+    @Trace internal fun equals(other: Key): Boolean = id == other.id
+    @Trace internal fun hashCode(): Int = id
+    @Trace internal fun toString(): String = "k-" + id
 }
 
-struct KeyPair(val first: Key, val second: Key)
+internal struct KeyPair(internal val first: Key, internal val second: Key)
 
-fun show(x: Key?): String = "$x"
-
-@Trace
-fun compare(a: Key, b: Key): () -> Boolean = { a == b }
+internal fun show(x: Key?): String = "$x"
 
 @Trace
-fun <T : AnyRef> render(x: T): String = "$x"
+internal fun compare(a: Key, b: Key): () -> Boolean = { a == b }
 
-fun main(): Int {
+@Trace
+internal fun <T : AnyRef> render(x: T): String = "$x"
+
+internal fun main(): Int {
     val a = Key(3)
     val b = Key(3)
     if (a != b || a.hashCode() != 3 || "$a" != "k-3" || !counts(3, 3)) return 1

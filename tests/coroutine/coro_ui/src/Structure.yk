@@ -201,7 +201,7 @@ public suspend fun siblingWait(): Int = coroutineScope {
     0
 }
 
-private class Answer(val value: Int)
+private class Answer(internal val value: Int)
 private var shared: Deferred<Answer>? = null
 
 public suspend fun publishJob(mode: Int): Int = coroutineScope {

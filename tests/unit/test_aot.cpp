@@ -126,8 +126,8 @@ YK_TEST(mangler_format_and_long_symbol_truncation) {
 
 YK_TEST(c11_emitter_contains_line_frame_and_space_globals) {
     const std::string src = R"(
-var count = 3
-fun main(): Int {
+internal var count = 3
+internal fun main(): Int {
     count += 4
     return count
 }
@@ -155,12 +155,12 @@ fun main(): Int {
 
 YK_TEST(c11_emitter_contains_shadow_stack_roots_for_strings) {
     const std::string src = R"(
-struct BoxStr(val label: String, val n: Int)
-fun greet(name: String): String {
+internal struct BoxStr(internal val label: String, internal val n: Int)
+internal fun greet(name: String): String {
     val bs = BoxStr("hi " + name, 1)
     return bs.label
 }
-fun main(): Int = greet("yk").length
+internal fun main(): Int = greet("yk").length
 )";
     std::string cSource = compileSourceToC11(src, "str", "str.yk");
 
@@ -170,14 +170,14 @@ fun main(): Int = greet("yk").length
 
 YK_TEST(c11_emitter_no_reserved_leading_underscore_identifiers) {
     const std::string src = R"(
-struct Empty()
+internal struct Empty()
 @Align(16)
-data struct Tagged(var text: String, val num: Long)
+internal data struct Tagged(internal var text: String, internal val num: Long)
 @Native("host.ext")
-fun extCall(x: Int): Int
-var gText = "init"
+internal fun extCall(x: Int): Int
+internal var gText = "init"
 public fun pubCheck(x: Int): Int = x + 1
-fun main(): Int {
+internal fun main(): Int {
     val e = Empty()
     val t = Tagged("abc", 42L)
     for (ch in t.text) {
@@ -216,14 +216,14 @@ fun main(): Int {
 
 YK_TEST(c11_emitter_splits_large_stack_frame_with_margin_guard) {
     const std::string src = R"(
-fun sumLarge(n: Int): Long {
+internal fun sumLarge(n: Int): Long {
     val buf = InlineArray<Long, 5000> { i -> i.toLong() }
     if (n <= 0) {
         return buf[10]
     }
     return sumLarge(n - 1) + 1L
 }
-fun main(): Int = sumLarge(2).toInt()
+internal fun main(): Int = sumLarge(2).toInt()
 )";
     std::string cSource = compileSourceToC11(src, "large_frame", "large_frame.yk");
     YK_ASSERT_CONTAINS(cSource, "YKRT_NOINLINE");
@@ -233,7 +233,7 @@ fun main(): Int = sumLarge(2).toInt()
 }
 
 YK_TEST(c11_compile_api_succeeds) {
-    const std::string src = "fun main(): Int = 7";
+    const std::string src = "internal fun main(): Int = 7";
     YkCompileOptions opts{};
     opts.module_name = "capi";
     opts.file_path = "capi.yk";
@@ -254,18 +254,18 @@ YK_TEST(c11_compile_api_succeeds) {
 
 YK_TEST(c11_emitter_oop_classes_interfaces_and_singletons) {
     const std::string src = R"(
-interface I {
-    val v: Int
-    fun get(): Int
+internal interface I {
+    internal val v: Int
+    internal fun get(): Int
 }
-class Foo(override val v: Int) : I {
-    companion {
-        val seed = 7
+internal class Foo(internal override val v: Int) : I {
+    internal companion {
+        internal val seed = 7
     }
-    override fun get(): Int = v + seed
+    internal override fun get(): Int = v + seed
 }
-fun callI(x: I): Int = x.get() + x.v
-fun main(): Int = callI(Foo(10))
+internal fun callI(x: I): Int = x.get() + x.v
+internal fun main(): Int = callI(Foo(10))
 )";
     std::string cSource = compileSourceToC11(src, "oop_check", "oop_check.yk");
     YK_ASSERT_CONTAINS(cSource, "YkTypeDesc ykc_td_");
@@ -277,19 +277,19 @@ fun main(): Int = callI(Foo(10))
 
 YK_TEST(c11_emitter_typed_roots_and_descriptors) {
     const std::string src = R"(
-class Box(val n: Int)
-enum Node {
+internal class Box(internal val n: Int)
+internal enum Node {
     Empty,
     Leaf(box: Box?, code: Int)
 }
-struct Holder(val arr: InlineArray<Node, 2>, val opt: Int?)
-fun test(b: AnyRef): Int {
+internal struct Holder(internal val arr: InlineArray<Node, 2>, internal val opt: Int?)
+internal fun test(b: AnyRef): Int {
     val c = b as Box
     val optNode: Node? = Node.Leaf(c, 7)
     val h = Holder(inlineArrayOf(Node.Empty, Node.Leaf(c, 9)), 42)
     return (h.opt ?: 0) + (when (optNode) { is Node.Leaf -> optNode.box?.n ?: 0; else -> 0 })
 }
-fun main(): Int = test(Box(3))
+internal fun main(): Int = test(Box(3))
 )";
     std::string cSource = compileSourceToC11(src, "p3_check", "p3_check.yk");
     YK_ASSERT_CONTAINS(cSource, "YkTypedRoot");
@@ -302,24 +302,24 @@ fun main(): Int = test(Box(3))
 
 YK_TEST(aot_closure_emission_and_no_ykrt_data_symbols) {
     const std::string src = R"(
-fun interface Handler {
-    fun handle(x: Int): Int
+internal fun interface Handler {
+    internal fun handle(x: Int): Int
 }
-fun addOne(x: Int): Int = x + 1
-val globalFn: (Int) -> Int = { it * 3 }
-fun makeBoxedCounter(init: Int): () -> Int {
+internal fun addOne(x: Int): Int = x + 1
+internal val globalFn: (Int) -> Int = { it * 3 }
+internal fun makeBoxedCounter(init: Int): () -> Int {
     var count = init
     return {
         count += 1
         count
     }
 }
-fun useAll(h: Handler, v: Int): Int {
+internal fun useAll(h: Handler, v: Int): Int {
     val fn = makeBoxedCounter(v)
     val r: (Int) -> Int = ::addOne
     return fn() + r(h.handle(v)) + globalFn(2)
 }
-fun main(): Int = useAll(Handler { it + 5 }, 3)
+internal fun main(): Int = useAll(Handler { it + 5 }, 3)
 )";
     std::string cSource = compileSourceToC11(src, "p4_check", "p4_check.yk");
     YK_ASSERT_CONTAINS(cSource, "YkClosure*");
@@ -332,22 +332,22 @@ fun main(): Int = useAll(Handler { it + 5 }, 3)
 
 YK_TEST(aot_unit_values_align_and_nullable_cast) {
     const std::string src = R"(
-interface Base
-class Derived : Base
+internal interface Base
+internal class Derived : Base
 @Align(64)
-var globalAligned: Long = 7L
+internal var globalAligned: Long = 7L
 @Align(64)
-struct AlignBox(val a: Int)
-fun takeUnit(u: Unit): Unit = u
-data struct WithUnit(val u: Unit, val fn: (Unit) -> Int)
-fun testAll(x: Base, d: Derived): String {
+internal struct AlignBox(internal val a: Int)
+internal fun takeUnit(u: Unit): Unit = u
+internal data struct WithUnit(internal val u: Unit, internal val fn: (Unit) -> Int)
+internal fun testAll(x: Base, d: Derived): String {
     val castRes = x as Derived?
     val w = WithUnit(Unit, { it -> 12 })
     takeUnit(Unit)
     val b = AlignBox(3)
     return "${d == castRes}|${w.fn(w.u)}|$globalAligned|${b.a}"
 }
-fun main(): Int {
+internal fun main(): Int {
     val s = testAll(Derived(), Derived())
     return s.length
 }

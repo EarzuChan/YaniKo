@@ -3,39 +3,39 @@
 import std.ffi.*
 
 @Align(64)
-struct FfiAlignedSub(val id: Long, val flags: Int, val _pad: Int = 0)
+internal struct FfiAlignedSub(internal val id: Long, internal val flags: Int, internal val _pad: Int = 0)
 
-struct FfiPacket(
-    var wideMulti: NInt,
-    var utf8Label: NInt,
-    var scores: NInt,
-    var scoreCount: Int,
-    var strideHint: Int,
-    var alignedSub: NInt,
-    var outBytes: NInt,
-    var outCap: Int,
-    var reserved: Int = 0
+internal struct FfiPacket(
+    internal var wideMulti: NInt,
+    internal var utf8Label: NInt,
+    internal var scores: NInt,
+    internal var scoreCount: Int,
+    internal var strideHint: Int,
+    internal var alignedSub: NInt,
+    internal var outBytes: NInt,
+    internal var outCap: Int,
+    internal var reserved: Int = 0
 )
 
 @External("yk_ext_test.dll", name = "yk_ext_process_ffi_packet")
-fun extProcessPacket(@MutablePointer pkt: FfiPacket): Int
+internal fun extProcessPacket(@MutablePointer pkt: FfiPacket): Int
 
 @External("yk_ext_test.dll", name = "yk_ext_get_edge_wide_ptr")
-fun extGetEdgeWidePtr(mode: Int): NInt
+internal fun extGetEdgeWidePtr(mode: Int): NInt
 
 @External("yk_ext_test.dll", name = "yk_ext_get_edge_cstr_ptr")
-fun extGetEdgeCStrPtr(mode: Int): NInt
+internal fun extGetEdgeCStrPtr(mode: Int): NInt
 
 @External("yk_ext_test.dll", name = "yk_ext_get_ro_bytes_ptr")
-fun extGetRoBytesPtr(@MutablePointer outLen: Array<Int>?): NInt
+internal fun extGetRoBytesPtr(@MutablePointer outLen: Array<Int>?): NInt
 
 @External("yk_ext_test.dll", name = "yk_ext_set_last_error_val")
-fun extSetLastError(err: UInt)
+internal fun extSetLastError(err: UInt)
 
 @External("yk_ext_test.dll", name = "yk_ext_get_last_error_val")
-fun extGetLastError(): UInt
+internal fun extGetLastError(): UInt
 
-fun earlyReturnInScope(takeEarly: Boolean): Int {
+internal fun earlyReturnInScope(takeEarly: Boolean): Int {
     return memScope {
         val label = cString("early")
         val wide = wideString("路径")
@@ -46,11 +46,11 @@ fun earlyReturnInScope(takeEarly: Boolean): Int {
     }
 }
 
-fun maybeFail(ok: Boolean): Result<Int, String> {
+internal fun maybeFail(ok: Boolean): Result<Int, String> {
     return if (ok) Ok(77) else Err("boom")
 }
 
-fun propagateInScope(ok: Boolean): Result<Int, String> {
+internal fun propagateInScope(ok: Boolean): Result<Int, String> {
     return memScope {
         val arr = arrayOf(10, 20)
         val ptr = pin(arr)
@@ -59,7 +59,7 @@ fun propagateInScope(ok: Boolean): Result<Int, String> {
     }
 }
 
-fun sameBytes(a: Array<UByte>, b: Array<UByte>): Boolean {
+internal fun sameBytes(a: Array<UByte>, b: Array<UByte>): Boolean {
     if (a.size != b.size) {
         return false
     }
@@ -73,7 +73,7 @@ fun sameBytes(a: Array<UByte>, b: Array<UByte>): Boolean {
     return true
 }
 
-fun main() {
+internal fun main() {
     // 1. 复合结构体内嵌多路裸指针（双 NUL UTF-16LE 多串、UTF-8、切片、64B 对齐单值、可写字节切片）
     val scores = arrayOf(100, 10, 20, 30, 999)
     val outBuf = Array<UByte>(8)

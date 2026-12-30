@@ -2,89 +2,89 @@ import std.math.*
 
 // 声明式 UI 作用域标记（跨层隔离 + this@Outer 显式穿透）
 @DslMarker
-annotation class UiDsl
+internal annotation class UiDsl
 
 // 值类型二维向量（用于验证值类型泛型 MutableList<Vec2> 原地写回与构造器引用 ::Vec2）
-data struct Vec2(var x: Int, var y: Int) {
-    mutating fun scale(factor: Int) {
+internal data struct Vec2(internal var x: Int, internal var y: Int) {
+    internal mutating fun scale(factor: Int) {
         x = x * factor
         y = y * factor
     }
 
-    operator fun plus(other: Vec2): Vec2 = Vec2(x + other.x, y + other.y)
+    internal operator fun plus(other: Vec2): Vec2 = Vec2(x + other.x, y + other.y)
 }
 
 // 简单属性委托（模拟响应式 state）
-class StateProp<T>(private var current: T, private val onChange: (T) -> Unit) {
-    operator fun getValue(): T = current
-    operator fun setValue(value: T) {
+internal class StateProp<T>(private var current: T, private val onChange: (T) -> Unit) {
+    internal operator fun getValue(): T = current
+    internal operator fun setValue(value: T) {
         current = value
         onChange(value)
     }
 }
 
-fun <T> state(initial: T, onChange: (T) -> Unit): StateProp<T> = StateProp(initial, onChange)
+internal fun <T> state(initial: T, onChange: (T) -> Unit): StateProp<T> = StateProp(initial, onChange)
 
 // 类委托与 AutoCloseable + use
-interface RenderSink {
-    fun emit(line: String)
-    fun summary(): String
+internal interface RenderSink {
+    internal fun emit(line: String)
+    internal fun summary(): String
 }
 
-class BufferSink : RenderSink {
+internal class BufferSink : RenderSink {
     private val lines: MutableList<String> = mutableListOf<String>()
 
-    override fun emit(line: String) {
+    internal override fun emit(line: String) {
         lines.add(line)
     }
 
-    override fun summary(): String = lines.joinToString("|")
+    internal override fun summary(): String = lines.joinToString("|")
 }
 
-class PrefixedSink(private val prefix: String, inner: RenderSink) : RenderSink by inner {
+internal class PrefixedSink(private val prefix: String, inner: RenderSink) : RenderSink by inner {
     private val delegateInner = inner
 
-    override fun emit(line: String) {
+    internal override fun emit(line: String) {
         delegateInner.emit("$prefix:$line")
     }
 }
 
-class ScopedResource(val name: String, private val sink: RenderSink) : AutoCloseable {
-    override fun close() {
+internal class ScopedResource(internal val name: String, private val sink: RenderSink) : AutoCloseable {
+    internal override fun close() {
         sink.emit("close($name)")
     }
 }
 
-enum Align {
+internal enum Align {
     Start,
     Center,
     End
 }
 
-class UiNode(val id: String, val text: String, val tags: List<String>) {
-    fun describe(): String = "$id[$text]{${tags.joinToString(",")}}"
+internal class UiNode(internal val id: String, internal val text: String, internal val tags: List<String>) {
+    internal fun describe(): String = "$id[$text]{${tags.joinToString(",")}}"
 }
 
 @UiDsl
-class PanelScope(val title: String, private val nodes: MutableList<UiNode>) {
-    fun item(id: String, text: String = "untitled", vararg tags: String) {
+internal class PanelScope(internal val title: String, private val nodes: MutableList<UiNode>) {
+    internal fun item(id: String, text: String = "untitled", vararg tags: String) {
         nodes.add(UiNode(id, "$title/$text", tags))
     }
 
     // 成员扩展：仅在 PanelScope 作用域内允许 String.emitText()
-    fun String.emitText() {
+    internal fun String.emitText() {
         nodes.add(UiNode("auto", "$title/$this", emptyList<String>()))
     }
 }
 
 @UiDsl
-class RootScope(val name: String, val events: MutableList<String>) {
-    val nodes: MutableList<UiNode> = mutableListOf<UiNode>()
-    val byId: MutableMap<String, UiNode> = mutableMapOf<String, UiNode>()
-    val points: MutableList<Vec2> = mutableListOf<Vec2>()
+internal class RootScope(internal val name: String, internal val events: MutableList<String>) {
+    internal val nodes: MutableList<UiNode> = mutableListOf<UiNode>()
+    internal val byId: MutableMap<String, UiNode> = mutableMapOf<String, UiNode>()
+    internal val points: MutableList<Vec2> = mutableListOf<Vec2>()
 
-    var theme: String by state("light") { next -> events.add("theme->$next") }
-    val banner: String by lazy<String> {
+    internal var theme: String by state("light") { next -> events.add("theme->$next") }
+    internal val banner: String by lazy<String> {
         events.add("lazy-init")
         """
             === $name ===
@@ -92,30 +92,30 @@ class RootScope(val name: String, val events: MutableList<String>) {
     }
 
     // 双接收器成员扩展：在 RootScope 内为 PanelScope 挂载便捷方法
-    fun PanelScope.tagged(id: String, text: String, vararg extra: String) {
+    internal fun PanelScope.tagged(id: String, text: String, vararg extra: String) {
         this.item(id, text, *extra, this@RootScope.theme)
     }
 
-    fun panel(title: String, block: PanelScope.() -> Unit) {
+    internal fun panel(title: String, block: PanelScope.() -> Unit) {
         val ps = PanelScope(title, nodes)
         ps.block()
     }
 
-    fun indexNodes() {
+    internal fun indexNodes() {
         for (n in nodes) {
             byId[n.id] = n
         }
     }
 }
 
-fun buildUi(name: String, block: RootScope.() -> Unit): RootScope {
+internal fun buildUi(name: String, block: RootScope.() -> Unit): RootScope {
     val root = RootScope(name, mutableListOf<String>())
     root.block()
     root.indexNodes()
     return root
 }
 
-fun lookupText(root: RootScope, key: String): Result<String, String> {
+internal fun lookupText(root: RootScope, key: String): Result<String, String> {
     val found = root.byId.tryGet(key)
     return when (found) {
         is Ok -> Result.Ok<String, String>(found.value.text)
@@ -123,7 +123,7 @@ fun lookupText(root: RootScope, key: String): Result<String, String> {
     }
 }
 
-fun findFirstLongId(nodes: List<UiNode>, minLen: Int, log: MutableList<String>): Result<String, String> {
+internal fun findFirstLongId(nodes: List<UiNode>, minLen: Int, log: MutableList<String>): Result<String, String> {
     defer { log.add("find-defer") }
     nodes.forEach { n ->
         if (n.id.length >= minLen) {
@@ -133,12 +133,12 @@ fun findFirstLongId(nodes: List<UiNode>, minLen: Int, log: MutableList<String>):
     return Result.Err<String, String>("none")
 }
 
-fun resolveChain(root: RootScope, key: String): Result<Int, String> {
+internal fun resolveChain(root: RootScope, key: String): Result<Int, String> {
     val txt = lookupText(root, key)?
     return Result.Ok<Int, String>(txt.length)
 }
 
-fun main() {
+internal fun main() {
     val baseTags = listOf("ui", "v1")
     val ui = buildUi("App") {
         theme = "dark"

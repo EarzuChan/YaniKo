@@ -1,4 +1,4 @@
-fun main(): Int {
+internal fun main(): Int {
     val f: () -> Int = {
         return 1
     }

@@ -2,7 +2,7 @@ namespace coro_ui
 
 import coro_io.*
 
-enum Tagged {
+internal enum Tagged {
     Empty,
     Full(data: Parcel)
 }
@@ -24,31 +24,31 @@ public suspend fun missing(): String? {
     return null
 }
 
-suspend fun <T : AnyRef> typed(x: AnyRef): T {
+internal suspend fun <T : AnyRef> typed(x: AnyRef): T {
     pauseNow()
     return x as T
 }
 
-class Text(val text: String)
+internal class Text(internal val text: String)
 
 public suspend fun witness(n: Int): Int = typed<Text>(Text("item-" + n)).text.length
 
-interface StepContract {
-    suspend fun invoke(x: Int): Int
-    suspend fun offset(x: Int): Int = invoke(x + 100)
+internal interface StepContract {
+    internal suspend fun invoke(x: Int): Int
+    internal suspend fun offset(x: Int): Int = invoke(x + 100)
 }
 
-fun interface Step : StepContract {
-    override suspend fun offset(x: Int): Int = invoke(x + 1)
+internal fun interface Step : StepContract {
+    internal override suspend fun offset(x: Int): Int = invoke(x + 1)
 }
 
-suspend fun plusOne(x: Int): Int {
+internal suspend fun plusOne(x: Int): Int {
     pauseNow()
     return x + 1
 }
 
-class Handler(val offset: Int) {
-    suspend fun move(x: Int): Int = plusOne(x + offset)
+internal class Handler(internal val offset: Int) {
+    internal suspend fun move(x: Int): Int = plusOne(x + offset)
 }
 
 public suspend fun callbacks(n: Int): Int {
@@ -79,7 +79,7 @@ public suspend fun callbackValue(): suspend (Int) -> Int {
     return ::plusOne
 }
 
-suspend fun stopAfterYield(): Nothing {
+internal suspend fun stopAfterYield(): Nothing {
     pauseNow()
     panic("stop after yield")
 }
@@ -90,7 +90,7 @@ public suspend fun neverReturns(): Int {
     return stopAfterYield()
 }
 
-suspend fun <T> keepValue(x: T): T {
+internal suspend fun <T> keepValue(x: T): T {
     pauseNow()
     return x
 }
@@ -107,16 +107,16 @@ public suspend fun nestedCallback(n: Int): Int {
     return saved?.invoke(2) ?: 0
 }
 
-class DeferredCell<T>(val value: T) {
-    suspend fun read(): T {
+internal class DeferredCell<T>(internal val value: T) {
+    internal suspend fun read(): T {
         log(1)
         pauseNow()
         return value
     }
 }
 
-typealias DeferredInt = DeferredCell<Int>
-typealias FactorySlot = CallableSlot<ActionFactory>
+internal typealias DeferredInt = DeferredCell<Int>
+internal typealias FactorySlot = CallableSlot<ActionFactory>
 
 private fun boxedSeed(): DeferredInt = DeferredInt(7)
 
@@ -149,15 +149,15 @@ public suspend fun extensionOperator(): Int {
     return shift(plusOne(2))
 }
 
-interface LocalOffset : AsyncOffset {
+internal interface LocalOffset : AsyncOffset {
     public override suspend fun invoke(n: Int): Int
 }
 
-class OffsetImpl : LocalOffset {
+internal class OffsetImpl : LocalOffset {
     public override suspend fun invoke(n: Int): Int = plusOne(n)
 }
 
-class OffsetAdapter(op: AsyncOffset) : AsyncOffset by op
+internal class OffsetAdapter(op: AsyncOffset) : AsyncOffset by op
 
 public suspend fun inheritedCalls(): Int {
     val impl = OffsetImpl()
@@ -165,7 +165,7 @@ public suspend fun inheritedCalls(): Int {
     return impl(9) + adapter(13) + callOffset(adapter, 17)
 }
 
-class LocalReader : ParcelReader
+internal class LocalReader : ParcelReader
 
 public suspend fun importedDefaults(n: Int): Parcel {
     val reader: ParcelReader = LocalReader()
@@ -174,8 +174,8 @@ public suspend fun importedDefaults(n: Int): Parcel {
     return reader.receive(Parcel(text, score))
 }
 
-class DefaultBatch : TextBatch
-class BatchProxy(op: TextBatch) : TextBatch by op
+internal class DefaultBatch : TextBatch
+internal class BatchProxy(op: TextBatch) : TextBatch by op
 
 public suspend fun packedCalls(): Int {
     suspend fun score(vararg texts: String): Int {

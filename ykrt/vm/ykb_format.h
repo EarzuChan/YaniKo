@@ -16,6 +16,7 @@ extern "C" {
 #define YK_YKB_MAGIC_3 0x21u
 
 #define YK_YKB_FORMAT_MAJOR YK_BYTECODE_MAJOR_VERSION
+/* 16.0 统一可见性、密封层次契约与底类型存储 */
 /* 15.0 允许挂起入口，入口与其他函数共用挂起标记和恢复契约 */
 #define YK_YKB_FORMAT_MINOR 0u
 

@@ -18,7 +18,7 @@ public:
 private:
     bool m_usesSuspend = false;
     struct DeclModifiers {
-        AstVisibility visibility = AstVisibility::Internal;
+        AstVisibility visibility = AstVisibility::Public;
         bool hasExplicitVis = false;
         bool isConst = false;
         bool isData = false;

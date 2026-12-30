@@ -1,6 +1,6 @@
 namespace coro_ui
 
-var resultCode = 0
+internal var resultCode = 0
 
 public fun outcome(): Int = resultCode
 
@@ -8,18 +8,18 @@ public fun clear() {
     resultCode = 0
 }
 
-fun log(event: Int) {
+internal fun log(event: Int) {
     resultCode = resultCode * 10 + event
 }
 
-suspend fun stage(code: Int): Int {
+internal suspend fun stage(code: Int): Int {
     log(code)
     pauseNow()
     log(code + 1)
     return code
 }
 
-fun sum(a: Int, b: Int, c: Int): Int = a + b + c
+internal fun sum(a: Int, b: Int, c: Int): Int = a + b + c
 
 public suspend fun sequence(): Int {
     var total = 0
@@ -50,7 +50,7 @@ public suspend fun many(n: Int): Int {
     return i
 }
 
-suspend fun condition(): Boolean {
+internal suspend fun condition(): Boolean {
     pauseNow()
     return false
 }
@@ -78,8 +78,8 @@ public suspend fun registration(first: Boolean) {
     log(9)
 }
 
-struct Counter(var n: Int) {
-    inline mutating fun around(body: () -> Unit) {
+internal struct Counter(internal var n: Int) {
+    internal inline mutating fun around(body: () -> Unit) {
         n += 1
         defer { n += 2 }
         body()
@@ -99,7 +99,7 @@ public suspend fun writeBack(): Int {
     return boxes[0].n
 }
 
-suspend fun cleanupLeaf(failInCleanup: Boolean) {
+internal suspend fun cleanupLeaf(failInCleanup: Boolean) {
     defer { log(2) }
     defer {
         log(3)

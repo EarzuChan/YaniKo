@@ -69,7 +69,7 @@ function Write-Samples([string]$variant) {
         $patch = if ($tag -eq 'v2') {
             $source.Replace('revision(): Int = 1','revision(): Int = 2')
         } else {
-            $source.Replace('val n: Int','val n: Long') + "`nfun fail(): Int = panic(`"must not run`")`nval boom: Int = fail()`n"
+            $source.Replace('val n: Int','val n: Long') + "`ninternal fun fail(): Int = panic(`"must not run`")`ninternal val boom: Int = fail()`n"
         }
         New-Item -ItemType Directory -Force "$src/$tag/src" | Out-Null
         Copy-Item "$src/maker/yaniko.module.yaml" "$src/$tag/"

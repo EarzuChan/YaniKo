@@ -2,7 +2,7 @@ namespace liba
 
 public annotation class Trace
 
-var hits: Int = 0
+internal var hits: Int = 0
 
 public fun context(): Int = 1
 

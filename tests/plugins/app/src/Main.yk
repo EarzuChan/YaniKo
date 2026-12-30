@@ -1,6 +1,6 @@
 import liba.*
 
-fun main(): Int {
+internal fun main(): Int {
     val a = add(1)
     val b = twice(2)
     val c = identity(3)

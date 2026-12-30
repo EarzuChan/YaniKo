@@ -1,30 +1,30 @@
-struct Cell(var score: Int, var label: String?) {
-    mutating fun addScore(delta: Int) {
+internal struct Cell(internal var score: Int, internal var label: String?) {
+    internal mutating fun addScore(delta: Int) {
         score += delta
     }
 }
 
-class Board {
-    var flat: InlineArray<Int, 4096> = zeroed()
-    var grid: InlineArray<InlineArray<Cell, 16>, 64> = zeroed()
+internal class Board {
+    internal var flat: InlineArray<Int, 4096> = zeroed()
+    internal var grid: InlineArray<InlineArray<Cell, 16>, 64> = zeroed()
 }
 
-object GlobalCache {
-    var buf: InlineArray<Long, 2048> = zeroed()
-    var cells: InlineArray<Cell, 128> = zeroed()
+internal object GlobalCache {
+    internal var buf: InlineArray<Long, 2048> = zeroed()
+    internal var cells: InlineArray<Cell, 128> = zeroed()
 }
 
-var sideLog = ""
-fun traceIdx(tag: String, v: Int): Int {
+internal var sideLog = ""
+internal fun traceIdx(tag: String, v: Int): Int {
     sideLog = "${sideLog}${tag}=${v};"
     return v
 }
-fun traceRhs(tag: String, v: Int): Int {
+internal fun traceRhs(tag: String, v: Int): Int {
     sideLog = "${sideLog}${tag}=${v};"
     return v
 }
 
-fun main() {
+internal fun main() {
     // 1. 大型 class 内嵌 InlineArray & 二维嵌套 struct 原地读写（zero stack agg copies）
     val b = Board()
     b.flat[0] = 10

@@ -1,8 +1,8 @@
-fun failInInit(): Int {
+internal fun failInInit(): Int {
     panic("aot-init-boom")
     return 1
 }
 
-val badGlobal: Int = failInInit()
+internal val badGlobal: Int = failInInit()
 
 public fun probe(): Int = badGlobal + 10

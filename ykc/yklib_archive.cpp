@@ -1143,6 +1143,7 @@ struct TypedHirSerializer {
         }
         m_body.writeBool(td.hasStrippedInitBlock);
         m_body.writeBool(td.hasHiddenSealedSubtype);
+        m_body.writeU64(td.sealedHierarchyHash);
         writeU8Vec(td.hasStrippedSuperDelegates);
         writeU8Vec(td.precomputedNeedsRuntimeType);
     }
@@ -2084,7 +2085,7 @@ struct TypedHirDeserializer {
                 return false;
             }
         }
-        return m_r.readBool(td.hasStrippedInitBlock) && m_r.readBool(td.hasHiddenSealedSubtype) && readU8Vec(td.hasStrippedSuperDelegates) && readU8Vec(td.precomputedNeedsRuntimeType);
+        return m_r.readBool(td.hasStrippedInitBlock) && m_r.readBool(td.hasHiddenSealedSubtype) && m_r.readU64(td.sealedHierarchyHash) && readU8Vec(td.hasStrippedSuperDelegates) && readU8Vec(td.precomputedNeedsRuntimeType);
     }
 
     bool readAstModule(AstModule& mod) {
@@ -3161,6 +3162,7 @@ AstTypeDecl cloneTypeDeclFull(const AstTypeDecl& src) {
     }
     dst.hasStrippedInitBlock = src.hasStrippedInitBlock;
     dst.hasHiddenSealedSubtype = src.hasHiddenSealedSubtype;
+    dst.sealedHierarchyHash = src.sealedHierarchyHash;
     dst.hasStrippedSuperDelegates = src.hasStrippedSuperDelegates;
     dst.precomputedNeedsRuntimeType = src.precomputedNeedsRuntimeType;
     return dst;
@@ -3937,9 +3939,17 @@ bool YklibInterfaceExtractor::extractAndSerialize(const TypeChecker& checker, co
         return dst;
     };
 
+    auto preserveSealedContract = [&](const AstTypeDecl& orig, AstTypeDecl& dst) {
+        if (auto it = checker.m_sealedHashes.find(&orig); it != checker.m_sealedHashes.end())
+            dst.sealedHierarchyHash = it->second;
+        if (auto it = checker.m_sealedChildren.find(&orig); it != checker.m_sealedChildren.end())
+            dst.hasHiddenSealedSubtype = orig.hasHiddenSealedSubtype || std::ranges::any_of(it->second, [&](const auto& edge) { return !apiKeptTypes.contains(edge.child); });
+    };
+
     auto buildStrippedType = [&](auto& self, const AstTypeDecl& orig, bool isOpaqueOnly) -> AstTypeDecl {
         if (!orig.typeParams.empty()) {
             AstTypeDecl dst = cloneTypeDeclFull(orig);
+            preserveSealedContract(orig, dst);
             if (auto it = checker.m_typeDeclParamNeedsRuntime.find(&orig); it != checker.m_typeDeclParamNeedsRuntime.end()) {
                 dst.precomputedNeedsRuntimeType.resize(it->second.size());
                 for (size_t i = 0; i < it->second.size(); ++i) {
@@ -4020,37 +4030,7 @@ bool YklibInterfaceExtractor::extractAndSerialize(const TypeChecker& checker, co
         }
 
         if (orig.kind == AstTypeDeclKind::Interface) {
-            if (checker.m_types.isValid(tid)) {
-                auto iit = checker.m_interfaces.find(tid);
-                if (iit != checker.m_interfaces.end() && iit->second.isSealed) {
-                    bool hidden = iit->second.hasHiddenSealedSubtype;
-                    auto checkSubtreeVisible = [&](auto& walk, TypeId curIface) -> void {
-                        auto cit = checker.m_interfaces.find(curIface);
-                        if (cit == checker.m_interfaces.end()) {
-                            return;
-                        }
-                        for (TypeId subI : cit->second.directSubInterfaces) {
-                            auto subIt = checker.m_interfaces.find(subI);
-                            if (subIt == checker.m_interfaces.end() || subIt->second.astDecl == nullptr || !apiKeptTypes.contains(subIt->second.astDecl)) {
-                                hidden = true;
-                                return;
-                            }
-                            walk(walk, subI);
-                        }
-                        for (TypeId implT : cit->second.directImplementors) {
-                            auto smIt = checker.m_structs.find(checker.m_types.canonicalOf(implT));
-                            if (smIt != checker.m_structs.end() && (smIt->second.ownerModule.empty() || smIt->second.ownerModule == moduleName)) {
-                                if (smIt->second.astDecl == nullptr || !apiKeptTypes.contains(smIt->second.astDecl)) {
-                                    hidden = true;
-                                    return;
-                                }
-                            }
-                        }
-                    };
-                    checkSubtreeVisible(checkSubtreeVisible, tid);
-                    dst.hasHiddenSealedSubtype = hidden;
-                }
-            }
+            preserveSealedContract(orig, dst);
             for (const auto& bf : orig.bodyFields) {
                 AstStructFieldDecl f;
                 f.loc = bf.loc;
@@ -4599,7 +4579,7 @@ bool YklibInterfaceExtractor::verifyLoadedPackageAgainstChecker(TypeChecker& che
     }
 
     // 2. 校验从反序列化 Typed-HIR 重算的类型布局哈希与段 1 导出类型契约一致
-    std::unordered_set<std::string> matchedNonGenericTypes;
+    std::unordered_set<std::string> matchedTypes;
     for (TypeId tid : checker.m_typeOrder) {
         TypeId canon = checker.m_types.canonicalOf(tid);
         const TypeInfo& ti = checker.m_types.get(canon);
@@ -4617,7 +4597,7 @@ bool YklibInterfaceExtractor::verifyLoadedPackageAgainstChecker(TypeChecker& che
                 outErr = "tampered .yklib contract in '" + depMod + "': type layout hash mismatch for '" + ti.mangleName + "'";
                 return false;
             }
-            matchedNonGenericTypes.insert(ti.mangleName);
+            matchedTypes.insert(ti.mangleName);
         }
     }
     for (TypeId iid : checker.m_ifaceOrder) {
@@ -4637,12 +4617,25 @@ bool YklibInterfaceExtractor::verifyLoadedPackageAgainstChecker(TypeChecker& che
                 outErr = "tampered .yklib contract in '" + depMod + "': interface contract hash mismatch for '" + ti.mangleName + "'";
                 return false;
             }
-            matchedNonGenericTypes.insert(ti.mangleName);
+            matchedTypes.insert(ti.mangleName);
+        }
+    }
+    for (const auto& [name, group] : checker.m_genericTypes) {
+        for (const auto& gt : group) {
+            if (!gt.isDep || gt.ownerModule != depMod || !gt.astDecl || !gt.astDecl->isSealed || (gt.astDecl->visibility != AstVisibility::Public && !gt.isPublishedApi))
+                continue;
+            const auto key = checker.genericTypeContractKey(*gt.astDecl);
+            const auto entry = expectedTypes.find(key);
+            if (entry == expectedTypes.end() || entry->second != checker.m_sealedHashes.at(gt.astDecl)) {
+                outErr = "tampered .yklib contract in '" + depMod + "': sealed hierarchy mismatch for '" + key + "'";
+                return false;
+            }
+            matchedTypes.insert(key);
         }
     }
     for (const auto& [tkey, thash] : expectedTypes) {
         (void)thash;
-        if (tkey.find('$') == std::string::npos && !matchedNonGenericTypes.contains(tkey)) {
+        if (tkey.find('$') == std::string::npos && !matchedTypes.contains(tkey)) {
             outErr = "tampered .yklib contract in '" + depMod + "': unexpected exported type contract '" + tkey + "' missing from Typed-HIR";
             return false;
         }

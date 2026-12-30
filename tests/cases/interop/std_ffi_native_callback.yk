@@ -2,53 +2,53 @@
 
 import std.ffi.*
 
-struct S1(var a: UByte)
-struct S3(var a: UByte, var b: UByte, var c: UByte)
-struct S4(var a: Short, var b: Short)
-struct S8(var a: Int, var b: Int)
-struct S12(var a: Int, var b: Int, var c: Int)
-struct S16(var lo: Long, var hi: Long)
-struct Vec3f(var x: Float, var y: Float, var z: Float)
-struct Vec2d(var x: Double, var y: Double)
+internal struct S1(internal var a: UByte)
+internal struct S3(internal var a: UByte, internal var b: UByte, internal var c: UByte)
+internal struct S4(internal var a: Short, internal var b: Short)
+internal struct S8(internal var a: Int, internal var b: Int)
+internal struct S12(internal var a: Int, internal var b: Int, internal var c: Int)
+internal struct S16(internal var lo: Long, internal var hi: Long)
+internal struct Vec3f(internal var x: Float, internal var y: Float, internal var z: Float)
+internal struct Vec2d(internal var x: Double, internal var y: Double)
 
-struct WndClassExW(
-    var cbSize: UInt,
-    var style: UInt,
-    var lpfnWndProc: NInt,
-    var cbClsExtra: Int,
-    var cbWndExtra: Int,
-    var hInstance: NInt,
-    var hIcon: NInt,
-    var hCursor: NInt,
-    var hbrBackground: NInt,
-    var lpszMenuName: NInt,
-    var lpszClassName: NInt,
-    var hIconSm: NInt
+internal struct WndClassExW(
+    internal var cbSize: UInt,
+    internal var style: UInt,
+    internal var lpfnWndProc: NInt,
+    internal var cbClsExtra: Int,
+    internal var cbWndExtra: Int,
+    internal var hInstance: NInt,
+    internal var hIcon: NInt,
+    internal var hCursor: NInt,
+    internal var hbrBackground: NInt,
+    internal var lpszMenuName: NInt,
+    internal var lpszClassName: NInt,
+    internal var hIconSm: NInt
 )
 
 @External("kernel32.dll", name = "GetCurrentProcessId")
-fun getCurrentProcessId(): UInt
+internal fun getCurrentProcessId(): UInt
 
 @External("kernel32.dll", name = "GetCurrentThreadId")
-fun getCurrentThreadId(): UInt
+internal fun getCurrentThreadId(): UInt
 
 @External("kernel32.dll", name = "GetModuleHandleW")
-fun getModuleHandleW(@WideString name: String?): NInt
+internal fun getModuleHandleW(@WideString name: String?): NInt
 
 @External("kernel32.dll", name = "SetLastError")
-fun setLastError(code: UInt)
+internal fun setLastError(code: UInt)
 
 @External("user32.dll", name = "EnumWindows")
-fun enumWindows(lpEnumFunc: NInt, lParam: NInt): Int
+internal fun enumWindows(lpEnumFunc: NInt, lParam: NInt): Int
 
 @External("user32.dll", name = "RegisterClassExW")
-fun registerClassExW(@Pointer wcx: WndClassExW): UShort
+internal fun registerClassExW(@Pointer wcx: WndClassExW): UShort
 
 @External("user32.dll", name = "UnregisterClassW")
-fun unregisterClassW(lpClassName: NInt, hInstance: NInt): Int
+internal fun unregisterClassW(lpClassName: NInt, hInstance: NInt): Int
 
 @External("user32.dll", name = "CreateWindowExW")
-fun createWindowExW(
+internal fun createWindowExW(
     dwExStyle: UInt,
     lpClassName: NInt,
     @WideString lpWindowName: String?,
@@ -64,69 +64,69 @@ fun createWindowExW(
 ): NInt
 
 @External("user32.dll", name = "SendMessageW")
-fun sendMessageW(hWnd: NInt, msg: UInt, wParam: NUInt, lParam: NInt): NInt
+internal fun sendMessageW(hWnd: NInt, msg: UInt, wParam: NUInt, lParam: NInt): NInt
 
 @External("user32.dll", name = "DefWindowProcW")
-fun defWindowProcW(hWnd: NInt, msg: UInt, wParam: NUInt, lParam: NInt): NInt
+internal fun defWindowProcW(hWnd: NInt, msg: UInt, wParam: NUInt, lParam: NInt): NInt
 
 @External("user32.dll", name = "DestroyWindow")
-fun destroyWindow(hWnd: NInt): Int
+internal fun destroyWindow(hWnd: NInt): Int
 
 @External("yk_ext_test.dll", name = "yk_ext_cb_enum_items")
-fun extCbEnumItems(fnAddr: NInt, ctx: NInt): Int
+internal fun extCbEnumItems(fnAddr: NInt, ctx: NInt): Int
 
 @External("yk_ext_test.dll", name = "yk_ext_cb_register_wndproc")
-fun extCbRegisterWndProc(fnAddr: NInt)
+internal fun extCbRegisterWndProc(fnAddr: NInt)
 
 @External("yk_ext_test.dll", name = "yk_ext_cb_send_msg")
-fun extCbSendMsg(hwnd: NInt, msg: UInt, wParam: NUInt, lParam: NInt): NInt
+internal fun extCbSendMsg(hwnd: NInt, msg: UInt, wParam: NUInt, lParam: NInt): NInt
 
 @External("yk_ext_test.dll", name = "yk_ext_cb_nested_reenter")
-fun extCbNestedReenter(fnAddr: NInt, depth: Int, seed: Int): Int
+internal fun extCbNestedReenter(fnAddr: NInt, depth: Int, seed: Int): Int
 
 @External("yk_ext_test.dll", name = "yk_ext_cb_call_scalars10")
-fun extCbCallScalars10(fnAddr: NInt): Long
+internal fun extCbCallScalars10(fnAddr: NInt): Long
 
 @External("yk_ext_test.dll", name = "yk_ext_cb_call_mixed12")
-fun extCbCallMixed12(fnAddr: NInt): Double
+internal fun extCbCallMixed12(fnAddr: NInt): Double
 
 @External("yk_ext_test.dll", name = "yk_ext_cb_call_ret_primitives")
-fun extCbCallRetPrimitives(fnF32: NInt, fnBool: NInt, fnChar: NInt, fnVoid: NInt, @MutablePointer outSummary: Int): Float
+internal fun extCbCallRetPrimitives(fnF32: NInt, fnBool: NInt, fnChar: NInt, fnVoid: NInt, @MutablePointer outSummary: Int): Float
 
 @External("yk_ext_test.dll", name = "yk_ext_cb_call_max24")
-fun extCbCallMax24(fnAddr: NInt): Int
+internal fun extCbCallMax24(fnAddr: NInt): Int
 
 @External("yk_ext_test.dll", name = "yk_ext_cb_call_s1")
-fun extCbCallS1(fnAddr: NInt, v: S1, add: UByte): S1
+internal fun extCbCallS1(fnAddr: NInt, v: S1, add: UByte): S1
 
 @External("yk_ext_test.dll", name = "yk_ext_cb_call_s3")
-fun extCbCallS3(fnAddr: NInt, v: S3, add: UByte): S3
+internal fun extCbCallS3(fnAddr: NInt, v: S3, add: UByte): S3
 
 @External("yk_ext_test.dll", name = "yk_ext_cb_call_s4")
-fun extCbCallS4(fnAddr: NInt, v: S4, dx: Short, dy: Short): S4
+internal fun extCbCallS4(fnAddr: NInt, v: S4, dx: Short, dy: Short): S4
 
 @External("yk_ext_test.dll", name = "yk_ext_cb_call_s8")
-fun extCbCallS8(fnAddr: NInt, v: S8, k: Int): S8
+internal fun extCbCallS8(fnAddr: NInt, v: S8, k: Int): S8
 
 @External("yk_ext_test.dll", name = "yk_ext_cb_call_s12")
-fun extCbCallS12(fnAddr: NInt, v: S12, k: Int): S12
+internal fun extCbCallS12(fnAddr: NInt, v: S12, k: Int): S12
 
 @External("yk_ext_test.dll", name = "yk_ext_cb_call_s16")
-fun extCbCallS16(fnAddr: NInt, v: S16, dlo: Long, dhi: Long): S16
+internal fun extCbCallS16(fnAddr: NInt, v: S16, dlo: Long, dhi: Long): S16
 
 @External("yk_ext_test.dll", name = "yk_ext_cb_call_vec3f")
-fun extCbCallVec3f(fnAddr: NInt, v: Vec3f, s: Float): Vec3f
+internal fun extCbCallVec3f(fnAddr: NInt, v: Vec3f, s: Float): Vec3f
 
 @External("yk_ext_test.dll", name = "yk_ext_cb_call_vec2d")
-fun extCbCallVec2d(fnAddr: NInt, v: Vec2d, dx: Double, dy: Double): Vec2d
+internal fun extCbCallVec2d(fnAddr: NInt, v: Vec2d, dx: Double, dy: Double): Vec2d
 
 @External("yk_ext_test.dll", name = "yk_ext_cb_call_multi_structs")
-fun extCbCallMultiStructs(fnAddr: NInt): Vec3f
+internal fun extCbCallMultiStructs(fnAddr: NInt): Vec3f
 
 @External("yk_ext_test.dll", name = "yk_ext_cb_check_last_error")
-fun extCbCheckLastError(fnAddr: NInt, preErr: UInt, arg: Int, @MutablePointer outErr: UInt): Int
+internal fun extCbCheckLastError(fnAddr: NInt, preErr: UInt, arg: Int, @MutablePointer outErr: UInt): Int
 
-fun main() {
+internal fun main() {
     // 1. 同步枚举回调、尾随 lambda 类型推导、字符串读取与幂等 close
     var enumAcc = 0
     var enumLog = ""

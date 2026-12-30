@@ -9,7 +9,7 @@ void quietPanic(YkSpace*, const char*, const YkStackFrameInfo*, uint32_t, void*)
 void checkRetiredWitness() {
     using namespace hosttest;
     const std::string library = R"(namespace castlib
-var saved: () -> Int = { 0 }
+internal var saved: () -> Int = { 0 }
 
 public fun <T : AnyRef> bind(x: AnyRef) {
     saved = {
@@ -22,7 +22,7 @@ public fun evaluate(): Int = saved()
 )";
     const std::string caller = R"(namespace owner
 import castlib.*
-class RetiredTarget
+internal class RetiredTarget
 public fun setup(): Int {
     bind<RetiredTarget>("incompatible")
     return 1

@@ -1221,6 +1221,7 @@ struct PreScanContext {
     int barrierDepth = 0;
     std::unordered_map<const void*, bool>* boxedDecls = nullptr;
     OuterWrites* writes = nullptr;
+    std::vector<const AstTypeDecl*>* localSupertypes = nullptr;
     bool hasLocalDefault = false;
 
     void pushScope() {
@@ -1481,6 +1482,8 @@ void preScanTypeDecl(const AstTypeDecl* st, PreScanContext& ctx, bool includeIni
     if (st == nullptr) {
         return;
     }
+    if (ctx.localSupertypes && !st->superInterfaces.empty())
+        ctx.localSupertypes->push_back(st);
     if (includeInit) {
         for (const auto& del : st->superDelegates) {
             preScanExpr(del.get(), ctx);
@@ -1544,6 +1547,45 @@ void preScanTypeDecl(const AstTypeDecl* st, PreScanContext& ctx, bool includeIni
 }
 
 } // namespace
+
+// 局部类和对象表达式没有模块级名字，但仍可能是密封接口的直接实现
+std::vector<std::pair<std::string, const AstTypeDecl*>> TypeChecker::localSupertypes() const {
+    std::vector<std::pair<std::string, const AstTypeDecl*>> result;
+    std::vector<const AstTypeDecl*> nested;
+    PreScanContext ctx;
+    ctx.localSupertypes = &nested;
+    auto append = [&](const std::string& file, const AstTypeDecl* owner = nullptr) {
+        for (const auto* decl : nested)
+            if (decl != owner)
+                result.emplace_back(file, decl);
+        nested.clear();
+    };
+    for (size_t i = 0; i < m_allFuncs.size(); ++i) {
+        for (const auto& param : m_allFuncs[i]->params)
+            preScanExpr(param.defaultValue.get(), ctx);
+        preScanExpr(m_allFuncs[i]->body.get(), ctx);
+        append(m_funcFiles[i]);
+    }
+    for (size_t i = 0; i < m_allGlobals.size(); ++i) {
+        const auto& global = *m_allGlobals[i];
+        preScanExpr(global.initExpr.get(), ctx);
+        preScanExpr(global.delegateExpr.get(), ctx);
+        preScanExpr(global.getter.body.get(), ctx);
+        preScanExpr(global.setter.body.get(), ctx);
+        append(m_globalFiles[i]);
+    }
+    for (const auto& [file, paths] : m_typePaths) {
+        for (const auto& entry : paths) {
+            preScanTypeDecl(entry.second, ctx, true);
+            append(file, entry.second);
+            if (entry.second->companion) {
+                preScanTypeDecl(entry.second->companion.get(), ctx, true);
+                append(file);
+            }
+        }
+    }
+    return result;
+}
 
 void TypeChecker::invalidateLoopWrites(const AstStmt& loop, bool conditionOnly) {
     if (m_state.smartCasts.entries.empty())
@@ -2383,17 +2425,7 @@ bool TypeChecker::evalConstExpr(const AstExpr& expr, TypeId expectedType, ConstV
                     if (targetObjTid != INVALID_TYPE_ID) {
                         auto& tmeta = m_structs[targetObjTid];
                         const FileScope* useFs = file.empty() ? currentFileScope() : fileScopeByPath(file);
-                        std::string useMod = (useFs != nullptr) ? useFs->moduleName : m_moduleName;
-                        std::string ownerMod = tmeta.ownerModule.empty() ? m_moduleName : tmeta.ownerModule;
-                        auto isFieldVisible = [&](AstVisibility vis) -> bool {
-                            if (vis == AstVisibility::Private && !isSameOrNestedTypeAccess(targetObjTid)) {
-                                return false;
-                            }
-                            if (vis == AstVisibility::Internal && ownerMod != useMod) {
-                                return false;
-                            }
-                            return true;
-                        };
+                        auto isFieldVisible = [&](AstVisibility vis) { return canAccessProperty(vis, targetObjTid, tmeta.ownerModule, useFs); };
                         auto pit = tmeta.props.find(expr.name);
                         if (pit != tmeta.props.end() && pit->second.isConst) {
                             if (isFieldVisible(pit->second.visibility) && ensurePropConstEvaluated(tmeta, pit->second)) {
@@ -3901,7 +3933,7 @@ bool TypeChecker::exprUsesFieldKeyword(const AstExpr* expr) const {
     }
 }
 
-bool TypeChecker::isWhenHirExhaustive(const HirExpr& expr) const {
+bool TypeChecker::isWhenHirExhaustive(const HirExpr& expr) {
     for (const auto& entry : expr.whenEntries) {
         if (entry.isElse) {
             return true;
@@ -4174,6 +4206,37 @@ void TypeChecker::analyzeHirFieldAssignments(const HirExpr& expr, uint32_t selfL
     }
 }
 
+bool TypeChecker::canAccessProperty(AstVisibility visibility, TypeId owner, const std::string& module, const FileScope* caller, uint32_t fileId) const {
+    if (visibility == AstVisibility::Public)
+        return true;
+    if (visibility == AstVisibility::Private && m_types.isValid(owner))
+        return isSameOrNestedTypeAccess(owner);
+    const auto& callerModule = caller ? caller->moduleName : m_moduleName;
+    return (module.empty() ? m_moduleName : module) == callerModule && (visibility != AstVisibility::Private || (caller && caller->fileId == fileId));
+}
+
+void TypeChecker::checkPropertyAccess(const PropertyAccess& prop, TypeId owner, const std::string& module, const SourceLoc& loc, bool write, uint32_t fileId) {
+    const auto* caller = currentFileScope();
+    auto accessible = [&](AstVisibility visibility, TypeId iface) {
+        if (m_types.isValid(iface))
+            return canAccessProperty(visibility, iface, m_interfaces.at(iface).ownerModule, caller);
+        return canAccessProperty(visibility, owner, module, caller, fileId);
+    };
+    if (!accessible(prop.visibility, prop.declaringInterface)) {
+        const char* visibility = prop.visibility == AstVisibility::Private ? "private" : "internal";
+        diagError(m_currentFile, loc, std::string("cannot access ") + visibility + " property '" + prop.name + "'");
+        return;
+    }
+    const bool setter = write && !prop.isVal;
+    if (setter && !accessible(prop.setterVisibility, prop.setterInterface)) {
+        const char* visibility = prop.setterVisibility == AstVisibility::Private ? "private" : "internal";
+        diagError(m_currentFile, loc, "cannot assign to property '" + prop.name + "': setter is " + visibility);
+        return;
+    }
+    const bool published = setter && prop.setterInterface != prop.declaringInterface ? m_interfaces.at(prop.setterInterface).abstractProps.at(prop.name).isPublishedApi : prop.isPublishedApi;
+    checkPublicInlineAccess(setter ? prop.setterVisibility : prop.visibility, published, prop.name, loc);
+}
+
 bool TypeChecker::isSameOrNestedTypeAccess(TypeId ownerType) const {
     if (!m_types.isValid(ownerType)) {
         return false;
@@ -4187,6 +4250,9 @@ bool TypeChecker::isSameOrNestedTypeAccess(TypeId ownerType) const {
         if (sit == m_structs.end()) {
             break;
         }
+        // 同一泛型声明的不同实参共享词法访问资格
+        if (auto owner = m_structs.find(ownerType); owner != m_structs.end() && owner->second.astDecl && sit->second.astDecl == owner->second.astDecl)
+            return true;
         if (sit->second.companionTypeId == ownerType || sit->second.outerTypeId == ownerType) {
             return true;
         }
@@ -4352,6 +4418,11 @@ void TypeChecker::resolveSealedHierarchy() {
             TypeId cur = stack.back();
             stack.pop_back();
             const auto& cim = m_interfaces[cur];
+            // 未物化的泛型分支不能作为两个接口不相交的证据
+            if (auto children = m_sealedChildren.find(cim.astDecl); children != m_sealedChildren.end() && std::ranges::any_of(children->second, [](const auto& edge) { return !edge.child->typeParams.empty(); }))
+                root.hasOpenSubInterface = true;
+            if (cim.hasHiddenSealedSubtype)
+                root.hasOpenSubInterface = true;
             for (TypeId subIface : cim.directSubInterfaces) {
                 if (!m_interfaces[subIface].isSealed) {
                     root.hasOpenSubInterface = true;
@@ -5055,6 +5126,8 @@ void TypeChecker::resolveSupertypesAndCheckInterfaces(HirModule& mod) {
             pm.name = f.name;
             pm.loc = f.loc;
             pm.visibility = f.visibility;
+            pm.isPublishedApi = hasPublishedApiAnnotation(f.annotations, f.visibility, im.sourceFile);
+            pm.setterVisibility = f.setter.present ? f.setter.visibility : f.visibility;
             pm.isVal = f.isVal;
             pm.isOverride = f.isOverride;
             pm.type = pt;
@@ -5062,6 +5135,7 @@ void TypeChecker::resolveSupertypesAndCheckInterfaces(HirModule& mod) {
             pm.hasBackingField = false;
             pm.astField = &f;
             pm.declaringInterface = iid;
+            pm.setterInterface = iid;
             int32_t getIdx = findSlotIn(im.slots, InterfaceSlotSpec::Kind::PropGet, f.name, {});
             if (getIdx < 0) {
                 getIdx = static_cast<int32_t>(im.slots.size());
@@ -5077,7 +5151,8 @@ void TypeChecker::resolveSupertypesAndCheckInterfaces(HirModule& mod) {
                 FuncSig gsig;
                 gsig.name = m_types.get(iid).mangleName + ".<get-" + f.name + ">$default";
                 gsig.sourceFile = im.sourceFile;
-                gsig.visibility = f.visibility;
+                gsig.visibility = pm.visibility;
+                gsig.isPublishedApi = pm.isPublishedApi;
                 gsig.isClassMethod = true;
                 gsig.ownerStructType = iid;
                 gsig.loc = f.getter.loc;
@@ -5122,7 +5197,8 @@ void TypeChecker::resolveSupertypesAndCheckInterfaces(HirModule& mod) {
                     FuncSig ssig;
                     ssig.name = m_types.get(iid).mangleName + ".<set-" + f.name + ">$default";
                     ssig.sourceFile = im.sourceFile;
-                    ssig.visibility = f.setter.hasExplicitVis ? f.setter.visibility : f.visibility;
+                    ssig.visibility = pm.setterVisibility;
+                    ssig.isPublishedApi = pm.isPublishedApi;
                     ssig.isClassMethod = true;
                     ssig.ownerStructType = iid;
                     ssig.loc = f.setter.loc;
@@ -5593,6 +5669,7 @@ void TypeChecker::registerTypeMembers(TypeId tid, HirModule& mod) {
                 pm.loc = pp.loc;
                 pm.visibility = pp.visibility;
                 pm.setterVisibility = pp.visibility;
+                pm.isPublishedApi = hasPublishedApiAnnotation(pp.annotations, pp.visibility, file);
                 pm.isVal = pp.isVal;
                 pm.isOverride = pp.isOverride;
                 pm.hasBackingField = true;
@@ -5633,6 +5710,8 @@ void TypeChecker::registerTypeMembers(TypeId tid, HirModule& mod) {
             epm.visibility = bf.visibility;
             epm.isVal = bf.isVal;
             epm.ownerStructType = tid;
+            epm.ownerModule = meta.ownerModule;
+            epm.isPublishedApi = hasPublishedApiAnnotation(bf.annotations, bf.visibility, file);
             epm.receiverType = recvT;
             epm.propType = propT;
             epm.setterVisibility = bf.setter.present ? bf.setter.visibility : bf.visibility;
@@ -6364,6 +6443,7 @@ void TypeChecker::collectAndCheckTypes(HirModule& mod) {
     for (size_t i = 0; i < m_allTypes.size(); ++i) {
         reserveAllTypes(*m_allTypes[i], m_typeFiles[i], INVALID_TYPE_ID, false);
     }
+    collectSealedDeclarations();
     const size_t reservedNonGenericTypeCount = m_typeOrder.size();
 
     // 第二步：解析接口继承与类型实现接口关系
@@ -8023,141 +8103,121 @@ void TypeChecker::checkInterfaceDefaults(HirModule& mod) {
 }
 
 void TypeChecker::checkExtensionPropBodies(HirModule& mod) {
-    auto checkOneExtProp = [&](const ExtensionPropMeta& ep, TypeId ownerType, bool ownerIsClass) {
-        const std::string& file = ep.sourceFile;
-        const bool isMember = (ownerType != INVALID_TYPE_ID);
-        auto checkAccessor = [&](bool isGetter, uint32_t funcId, const AstPropertyAccessor& acc) {
-            if (funcId == INVALID_LIR_ID || acc.body == nullptr) {
-                return;
-            }
-            if (m_funcChecked.size() <= funcId) {
-                m_funcChecked.resize(funcId + 1, false);
-            }
-            if (m_funcChecked[funcId]) {
-                return;
-            }
-            m_funcChecked[funcId] = true;
-            // 访问器体检查可能扩容签名表，登记的来源须先取出
-            const std::vector<SymTypeId> paramSyms = m_funcSigs[funcId].paramSymTypes;
-            const SymTypeId returnSym = m_funcSigs[funcId].returnSymType;
-            auto paramSym = [&](size_t index, TypeId type) { return index < paramSyms.size() ? paramSyms[index] : independentConcreteSym(type); };
-
-            FuncCheckState saved = std::move(m_state);
-            std::string savedFile = m_currentFile;
-            m_state = FuncCheckState{};
-            m_currentFile = file;
-            collectBoxedVarDeclsForExpr(acc.body.get());
-            pushScope();
-
-            if (isMember) {
-                m_state.currentStructType = ownerType;
-                m_state.inClass = ownerIsClass;
-                uint32_t dispatchId = m_state.nextLocalId++;
-                m_state.enclosingThisStack.push_back(EnclosingThisCtx{ownerType, m_state.scopes.size() - 1, dispatchId, true, ownerIsClass, false, false, m_types.nameOf(ownerType), "", false, collectDslMarkersForType(ownerType),
-                                                                      paramSym(0u, ownerType), currentLexicalPath(), ""});
-            }
-
-            m_state.inAccessor = true;
-            m_state.activePropHasBackingField = false;
-            m_state.activePropType = ep.propType;
-            m_state.currentReturnType = isGetter ? ep.propType : m_types.unitType();
-            m_state.currentReturnSym = !m_symTypeActive ? INVALID_SYM_TYPE_ID : m_symTypes.isValid(returnSym) ? returnSym : independentConcreteSym(m_state.currentReturnType);
-
-            LocalBinding extLb;
-            extLb.id = m_state.nextLocalId++;
-            extLb.isParam = true;
-            extLb.isVal = true;
-            extLb.type = ep.receiverType;
-            extLb.symType = paramSym(isMember ? 1u : 0u, ep.receiverType);
-            declareLocal("this", extLb, acc.loc);
-            bool extIsClass = m_types.isValid(ep.receiverType) && !m_types.isNullable(ep.receiverType) && m_types.get(ep.receiverType).kind == TypeKind::Class;
-            m_state.enclosingThisStack.push_back(EnclosingThisCtx{ep.receiverType, m_state.scopes.size() - 1, extLb.id, true, extIsClass, false, false, m_types.nameOf(ep.receiverType), ep.name, false,
-                                                                  collectDslMarkersForType(ep.receiverType), extLb.symType, currentLexicalPath(), extLb.declCountKey});
-
-            if (!isGetter) {
-                std::string pName = acc.paramName.empty() ? "value" : acc.paramName;
-                LocalBinding valLb;
-                valLb.id = m_state.nextLocalId++;
-                valLb.isParam = true;
-                valLb.isVal = true;
-                valLb.type = ep.propType;
-                valLb.symType = paramSym(isMember ? 2u : 1u, ep.propType);
-                declareLocal(pName, valLb, acc.loc);
-            }
-
-            if (acc.isExprBody) {
-                TypeId expected = isGetter ? ep.propType : m_types.unitType();
-                auto bodyHir = checkExpr(*acc.body, expected, false, m_state.currentReturnSym);
-                if (isGetter && m_types.isValid(ep.propType) && m_types.isValid(bodyHir->type) && !m_types.isSubtype(bodyHir->type, ep.propType) && bodyHir->type != m_types.nothingType()) {
-                    diagError(file, acc.body->loc, "getter return type mismatch in extension property '" + ep.name + "'");
-                } else if (isGetter && m_types.isValid(ep.propType)) {
-                    checkExprSymRelation(*bodyHir, m_state.currentReturnSym, ep.propType);
-                }
-                mod.functions[funcId].body = isGetter ? coerceExprToType(std::move(bodyHir), ep.propType, acc.body->loc, nullptr) : std::move(bodyHir);
-            } else {
-                auto bodyHir = checkBlock(*acc.body, m_types.unitType(), true);
-                if (isGetter && m_types.isValid(ep.propType) && ep.propType != m_types.unitType() && ep.propType != m_types.nothingType() && !exprAlwaysDiverges(*bodyHir)) {
-                    diagError(file, acc.loc, "not all code paths return a value in getter of extension property '" + ep.name + "'");
-                }
-                mod.functions[funcId].body = std::move(bodyHir);
-            }
-
-            mod.functions[funcId].localCount = m_state.nextLocalId;
-            finishBodyProof(mod.functions[funcId]);
-            m_state.enclosingThisStack.pop_back();
-            if (isMember) {
-                m_state.enclosingThisStack.pop_back();
-            }
-            popScope();
-            m_currentFile = savedFile;
-            m_state = std::move(saved);
-        };
-
-        if (ep.astGlobal != nullptr) {
-            if (ep.astGlobal->getter.present) {
-                checkAccessor(true, ep.getterFuncId, ep.astGlobal->getter);
-            }
-            if (!ep.isVal && ep.astGlobal->setter.present) {
-                checkAccessor(false, ep.setterFuncId, ep.astGlobal->setter);
-            }
-        } else if (ep.astField != nullptr) {
-            if (ep.astField->getter.present) {
-                checkAccessor(true, ep.getterFuncId, ep.astField->getter);
-            }
-            if (!ep.isVal && ep.astField->setter.present) {
-                checkAccessor(false, ep.setterFuncId, ep.astField->setter);
-            }
-        }
-    };
-
     for (const auto& [name, list] : m_extProps) {
         (void)name;
         for (const auto& ep : list) {
-            if (ep.getterFuncId != INVALID_LIR_ID && m_funcSigs[ep.getterFuncId].isDep) {
-                continue;
-            }
-            checkOneExtProp(ep, INVALID_TYPE_ID, false);
+            if (!ep.isDep)
+                checkExtensionPropBody(ep, mod);
         }
     }
-    for (size_t i = 0, n = m_typeOrder.size(); i < n; ++i) {
-        TypeId tid = m_typeOrder[i];
-        const auto& meta = m_structs[tid];
-        if (meta.isDep) {
-            continue;
+}
+
+void TypeChecker::checkExtensionPropBody(const ExtensionPropMeta& ep, HirModule& mod) {
+    const auto ownerType = ep.ownerStructType;
+    const bool ownerIsClass = m_types.isValid(ownerType) && m_types.get(ownerType).kind == TypeKind::Class;
+    const std::string& file = ep.sourceFile;
+    const bool isMember = (ownerType != INVALID_TYPE_ID);
+    auto checkAccessor = [&](bool isGetter, uint32_t funcId, const AstPropertyAccessor& acc) {
+        if (funcId == INVALID_LIR_ID || acc.body == nullptr) {
+            return;
         }
-        if (meta.memberExtProps.empty()) {
-            continue;
+        if (m_funcChecked.size() <= funcId) {
+            m_funcChecked.resize(funcId + 1, false);
         }
-        bool isClass = (m_types.get(tid).kind == TypeKind::Class);
-        const SymEnvironment symEnv = enterOwnerSymEnvironment(meta.astDecl, meta.sourceFile, tid);
-        m_typeParamStack.push_back(GenericTypeArgScope{meta.typeParamBindings});
-        for (const auto& [name, list] : meta.memberExtProps) {
-            (void)name;
-            for (const auto& ep : list) {
-                checkOneExtProp(ep, tid, isClass);
+        if (m_funcChecked[funcId]) {
+            return;
+        }
+        m_funcChecked[funcId] = true;
+        // 访问器体检查可能扩容签名表，登记的来源须先取出
+        const std::vector<SymTypeId> paramSyms = m_funcSigs[funcId].paramSymTypes;
+        const SymTypeId returnSym = m_funcSigs[funcId].returnSymType;
+        auto paramSym = [&](size_t index, TypeId type) { return index < paramSyms.size() ? paramSyms[index] : independentConcreteSym(type); };
+
+        FuncCheckState saved = std::move(m_state);
+        std::string savedFile = m_currentFile;
+        m_state = FuncCheckState{};
+        m_currentFile = file;
+        collectBoxedVarDeclsForExpr(acc.body.get());
+        pushScope();
+
+        if (isMember) {
+            m_state.currentStructType = ownerType;
+            m_state.inClass = ownerIsClass;
+            uint32_t dispatchId = m_state.nextLocalId++;
+            m_state.enclosingThisStack.push_back(EnclosingThisCtx{ownerType, m_state.scopes.size() - 1, dispatchId, true, ownerIsClass, false, false, m_types.nameOf(ownerType), "", false, collectDslMarkersForType(ownerType),
+                                                                  paramSym(0u, ownerType), currentLexicalPath(), ""});
+        }
+
+        m_state.inAccessor = true;
+        m_state.activePropHasBackingField = false;
+        m_state.activePropType = ep.propType;
+        m_state.currentReturnType = isGetter ? ep.propType : m_types.unitType();
+        m_state.currentReturnSym = !m_symTypeActive ? INVALID_SYM_TYPE_ID : m_symTypes.isValid(returnSym) ? returnSym : independentConcreteSym(m_state.currentReturnType);
+
+        LocalBinding extLb;
+        extLb.id = m_state.nextLocalId++;
+        extLb.isParam = true;
+        extLb.isVal = true;
+        extLb.type = ep.receiverType;
+        extLb.symType = paramSym(isMember ? 1u : 0u, ep.receiverType);
+        declareLocal("this", extLb, acc.loc);
+        bool extIsClass = m_types.isValid(ep.receiverType) && !m_types.isNullable(ep.receiverType) && m_types.get(ep.receiverType).kind == TypeKind::Class;
+        m_state.enclosingThisStack.push_back(EnclosingThisCtx{ep.receiverType, m_state.scopes.size() - 1, extLb.id, true, extIsClass, false, false, m_types.nameOf(ep.receiverType), ep.name, false, collectDslMarkersForType(ep.receiverType),
+                                                              extLb.symType, currentLexicalPath(), extLb.declCountKey});
+
+        if (!isGetter) {
+            std::string pName = acc.paramName.empty() ? "value" : acc.paramName;
+            LocalBinding valLb;
+            valLb.id = m_state.nextLocalId++;
+            valLb.isParam = true;
+            valLb.isVal = true;
+            valLb.type = ep.propType;
+            valLb.symType = paramSym(isMember ? 2u : 1u, ep.propType);
+            declareLocal(pName, valLb, acc.loc);
+        }
+
+        if (acc.isExprBody) {
+            TypeId expected = isGetter ? ep.propType : m_types.unitType();
+            auto bodyHir = checkExpr(*acc.body, expected, false, m_state.currentReturnSym);
+            if (isGetter && m_types.isValid(ep.propType) && m_types.isValid(bodyHir->type) && !m_types.isSubtype(bodyHir->type, ep.propType) && bodyHir->type != m_types.nothingType()) {
+                diagError(file, acc.body->loc, "getter return type mismatch in extension property '" + ep.name + "'");
+            } else if (isGetter && m_types.isValid(ep.propType)) {
+                checkExprSymRelation(*bodyHir, m_state.currentReturnSym, ep.propType);
             }
+            mod.functions[funcId].body = isGetter ? coerceExprToType(std::move(bodyHir), ep.propType, acc.body->loc, nullptr) : std::move(bodyHir);
+        } else {
+            auto bodyHir = checkBlock(*acc.body, m_types.unitType(), true);
+            if (isGetter && m_types.isValid(ep.propType) && ep.propType != m_types.unitType() && ep.propType != m_types.nothingType() && !exprAlwaysDiverges(*bodyHir)) {
+                diagError(file, acc.loc, "not all code paths return a value in getter of extension property '" + ep.name + "'");
+            }
+            mod.functions[funcId].body = std::move(bodyHir);
         }
-        m_typeParamStack.pop_back();
+
+        mod.functions[funcId].localCount = m_state.nextLocalId;
+        finishBodyProof(mod.functions[funcId]);
+        m_state.enclosingThisStack.pop_back();
+        if (isMember) {
+            m_state.enclosingThisStack.pop_back();
+        }
+        popScope();
+        m_currentFile = savedFile;
+        m_state = std::move(saved);
+    };
+
+    if (ep.astGlobal != nullptr) {
+        if (ep.astGlobal->getter.present) {
+            checkAccessor(true, ep.getterFuncId, ep.astGlobal->getter);
+        }
+        if (!ep.isVal && ep.astGlobal->setter.present) {
+            checkAccessor(false, ep.setterFuncId, ep.astGlobal->setter);
+        }
+    } else if (ep.astField != nullptr) {
+        if (ep.astField->getter.present) {
+            checkAccessor(true, ep.getterFuncId, ep.astField->getter);
+        }
+        if (!ep.isVal && ep.astField->setter.present) {
+            checkAccessor(false, ep.setterFuncId, ep.astField->setter);
+        }
     }
 }
 
@@ -8192,6 +8252,7 @@ TypeChecker::ExtPropMatch TypeChecker::lookupExtensionProp(TypeId recvType, cons
             res.isMemberExt = true;
             res.dispatchThisIdx = ti;
             res.prop = &ep;
+            checkPropertyAccess(ep, ep.ownerStructType, ep.ownerModule, loc);
             return res;
         }
     }
@@ -8241,6 +8302,7 @@ TypeChecker::ExtPropMatch TypeChecker::lookupExtensionProp(TypeId recvType, cons
         res.found = true;
         res.isMemberExt = false;
         res.prop = chosen;
+        checkPropertyAccess(*chosen, INVALID_TYPE_ID, chosen->ownerModule, loc, false, chosen->ownerFileId);
         return res;
     }
     return res;
@@ -8538,7 +8600,7 @@ void TypeChecker::validateTypeInterfaceOverrides(StructMeta& meta, HirModule& mo
 
     // 合成类委托转发方法/访问器与默认成员绑定
     std::vector<std::pair<std::string, uint32_t>> inheritedMethodsToRegister;
-    std::vector<std::tuple<std::string, TypeId, TypeId, bool, uint32_t, uint32_t>> inheritedPropsToRegister;
+    std::vector<std::tuple<std::string, TypeId, TypeId, TypeId, uint32_t, uint32_t>> inheritedPropsToRegister;
 
     for (auto& as : aggSlots) {
         if (as.kind == InterfaceSlotSpec::Kind::Method) {
@@ -8857,7 +8919,7 @@ void TypeChecker::validateTypeInterfaceOverrides(StructMeta& meta, HirModule& mo
             aggSlots[static_cast<size_t>(setAi)].resolvedFuncId = resSetFn;
         }
         if (isClass && resGetFn != INVALID_LIR_ID) {
-            inheritedPropsToRegister.push_back({ipname, as.origin.iface, as.returnType, !needSetter, resGetFn, resSetFn});
+            inheritedPropsToRegister.push_back({ipname, as.origin.iface, needSetter ? aggSlots[static_cast<size_t>(setAi)].origin.iface : INVALID_TYPE_ID, as.returnType, resGetFn, resSetFn});
             meta.inheritedMembers.emplace(resGetFn, as.origin);
             if (needSetter && resSetFn != INVALID_LIR_ID)
                 meta.inheritedMembers.emplace(resSetFn, aggSlots[static_cast<size_t>(setAi)].origin);
@@ -8910,21 +8972,24 @@ void TypeChecker::validateTypeInterfaceOverrides(StructMeta& meta, HirModule& mo
             overloads.push_back(fid);
         }
     }
-    for (const auto& [pname, iface, ptype, pIsVal, gfn, sfn] : inheritedPropsToRegister) {
+    for (const auto& [pname, iface, setterIface, ptype, gfn, sfn] : inheritedPropsToRegister) {
         if (meta.props.find(pname) == meta.props.end()) {
             PropMeta pm;
             pm.name = pname;
             pm.loc = stAst.loc;
-            pm.visibility = AstVisibility::Public;
-            pm.setterVisibility = AstVisibility::Public;
-            pm.isVal = pIsVal;
+            // 具体类型继承的访问器仍属于接口，读写槽可能来自不同声明
+            const auto& source = m_interfaces.at(iface).abstractProps.at(pname);
+            pm.declaringInterface = iface;
+            pm.setterInterface = setterIface;
+            pm.visibility = source.visibility;
+            pm.isPublishedApi = source.isPublishedApi;
+            pm.isVal = setterIface == INVALID_TYPE_ID;
+            pm.setterVisibility = pm.isVal ? source.visibility : m_interfaces.at(setterIface).abstractProps.at(pname).setterVisibility;
             pm.hasBackingField = false;
             pm.type = ptype;
-            const auto& ifaceProps = m_interfaces[iface].abstractProps;
-            const auto ifaceProp = ifaceProps.find(pname);
-            pm.symType = !m_symTypeActive ? concreteSym(ptype) : (ifaceProp != ifaceProps.end() ? propSymType(ifaceProp->second, ifaceProp->second.declaringInterface, enclosingTypeSym(meta.typeId), ptype) : m_symTypes.unknown());
+            pm.symType = !m_symTypeActive ? concreteSym(ptype) : propSymType(source, iface, enclosingTypeSym(meta.typeId), ptype);
             pm.hasCustomGetter = true;
-            pm.hasCustomSetter = !pIsVal;
+            pm.hasCustomSetter = !pm.isVal;
             pm.getterFuncId = gfn;
             pm.setterFuncId = sfn;
             meta.props.emplace(pname, std::move(pm));
@@ -8967,6 +9032,10 @@ void TypeChecker::validateTypeInterfaceOverrides(StructMeta& meta, HirModule& mo
 }
 
 void TypeChecker::checkPropertyAccessors(StructMeta& meta, HirModule& mod) {
+    // 成员扩展与普通属性共享声明的类型参数环境，包括后续按需特化的类型
+    for (const auto& entry : meta.memberExtProps)
+        for (const auto& ep : entry.second)
+            checkExtensionPropBody(ep, mod);
     TypeId tid = meta.typeId;
     bool isClass = (m_types.get(tid).kind == TypeKind::Class);
     const std::string& file = meta.sourceFile;

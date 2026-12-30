@@ -83,24 +83,26 @@ YK_TEST(symtype_unknown_and_capture_keys) {
         ykvm_free_module(mod);
         return keys;
     };
-    const std::string capIdV1 = "namespace zz\nclass Item(val id: Int)\nclass Cell<T>(var v: T)\nfun <Z> ident(z: Z): Z = z\n"
-                                "fun <A: AnyRef, B: AnyRef> make(a: A, b: B, c: Cell<B>): () -> Int { val x = ident(a); val y = b; return { val u: AnyRef = x; val w: AnyRef = y; c.v = y; 0 } }\n"
-                                "val cell = Cell<Item>(Item(1))\nval held = make<String, Item>(\"x\", Item(1), cell)\npublic fun probe(): Int = 0\n";
-    const std::string capIdV2 = "namespace zz\nclass Item(val id: Int)\nclass Cell<T>(var v: T)\nfun <Z> ident(z: Z): Z = z\n"
-                                "fun <A: AnyRef, B: AnyRef> make(a: A, b: B, c: Cell<B>): () -> Int { val x = ident(b); val y = b; return { val u: AnyRef = x; val w: AnyRef = y; c.v = x; 0 } }\n"
-                                "val cell = Cell<Item>(Item(1))\nval held = make<String, Item>(\"x\", Item(1), cell)\npublic fun probe(): Int = 0\n";
+    const std::string capIdV1 = "namespace zz\ninternal class Item(internal val id: Int)\ninternal class Cell<T>(internal var v: T)\ninternal fun <Z> ident(z: Z): Z = z\n"
+                                "internal fun <A: AnyRef, B: AnyRef> make(a: A, b: B, c: Cell<B>): () -> Int { val x = ident(a); val y = b; return { val u: AnyRef = x; val w: AnyRef = y; c.v = y; 0 } }\n"
+                                "internal val cell = Cell<Item>(Item(1))\ninternal val held = make<String, Item>(\"x\", Item(1), cell)\npublic fun probe(): Int = 0\n";
+    const std::string capIdV2 = "namespace zz\ninternal class Item(internal val id: Int)\ninternal class Cell<T>(internal var v: T)\ninternal fun <Z> ident(z: Z): Z = z\n"
+                                "internal fun <A: AnyRef, B: AnyRef> make(a: A, b: B, c: Cell<B>): () -> Int { val x = ident(b); val y = b; return { val u: AnyRef = x; val w: AnyRef = y; c.v = x; 0 } }\n"
+                                "internal val cell = Cell<Item>(Item(1))\ninternal val held = make<String, Item>(\"x\", Item(1), cell)\npublic fun probe(): Int = 0\n";
     std::string k1 = dumpCaptureKeys(capIdV1);
     std::string k2 = dumpCaptureKeys(capIdV2);
     YK_ASSERT_CONTAINS(k1, "local:x#0@blk#1:val:#tp:F0:#tp:F0");
     YK_ASSERT_CONTAINS(k2, "local:x#0@blk#1:val:#tp:F1:#tp:F1");
     YK_ASSERT_TRUE(k1.find("#inst-dep") == std::string::npos && k2.find("#inst-dep") == std::string::npos);
 
-    const std::string whenV1 = "namespace zz\nclass Item(val id: Int)\nclass Cell<T>(var v: T)\n"
-                               "fun <A: AnyRef, B: AnyRef> make(flag: Boolean, a: A, b: B, c: Cell<B>): () -> Int { val x = when (flag) { true -> a; else -> a }; val y = b; return { val u: AnyRef = x; val w: AnyRef = y; c.v = y; 0 } }\n"
-                               "val cell = Cell<Item>(Item(1))\nval held = make<String, Item>(true, \"x\", Item(1), cell)\npublic fun probe(): Int = 0\n";
-    const std::string whenV2 = "namespace zz\nclass Item(val id: Int)\nclass Cell<T>(var v: T)\n"
-                               "fun <A: AnyRef, B: AnyRef> make(flag: Boolean, a: A, b: B, c: Cell<B>): () -> Int { val x = when (flag) { true -> b; else -> b }; val y = b; return { val u: AnyRef = x; val w: AnyRef = y; c.v = x; 0 } }\n"
-                               "val cell = Cell<Item>(Item(1))\nval held = make<String, Item>(true, \"x\", Item(1), cell)\npublic fun probe(): Int = 0\n";
+    const std::string whenV1 =
+        "namespace zz\ninternal class Item(internal val id: Int)\ninternal class Cell<T>(internal var v: T)\n"
+        "internal fun <A: AnyRef, B: AnyRef> make(flag: Boolean, a: A, b: B, c: Cell<B>): () -> Int { val x = when (flag) { true -> a; else -> a }; val y = b; return { val u: AnyRef = x; val w: AnyRef = y; c.v = y; 0 } }\n"
+        "internal val cell = Cell<Item>(Item(1))\ninternal val held = make<String, Item>(true, \"x\", Item(1), cell)\npublic fun probe(): Int = 0\n";
+    const std::string whenV2 =
+        "namespace zz\ninternal class Item(internal val id: Int)\ninternal class Cell<T>(internal var v: T)\n"
+        "internal fun <A: AnyRef, B: AnyRef> make(flag: Boolean, a: A, b: B, c: Cell<B>): () -> Int { val x = when (flag) { true -> b; else -> b }; val y = b; return { val u: AnyRef = x; val w: AnyRef = y; c.v = x; 0 } }\n"
+        "internal val cell = Cell<Item>(Item(1))\ninternal val held = make<String, Item>(true, \"x\", Item(1), cell)\npublic fun probe(): Int = 0\n";
     std::string wk1 = dumpCaptureKeys(whenV1);
     std::string wk2 = dumpCaptureKeys(whenV2);
     YK_ASSERT_CONTAINS(wk1, "local:x#0@blk#1:val:#tp:F0:#tp:F0");
@@ -346,37 +348,38 @@ YK_TEST(receiver_origin_in_artifacts) {
     };
 
     const std::string decls = "namespace zz\n"
-                              "class Item(val id: Int)\n"
-                              "class Hold<V>(val value: V) {\n"
-                              "    fun <Z> get(z: Z): V = value\n"
-                              "    fun <Z> all(z: Z): List<V> = listOf(value)\n"
+                              "internal class Item(internal val id: Int)\n"
+                              "internal class Hold<V>(internal val value: V) {\n"
+                              "    internal fun <Z> get(z: Z): V = value\n"
+                              "    internal fun <Z> all(z: Z): List<V> = listOf(value)\n"
                               "}\n"
-                              "class Cell<T>(var v: T)\n"
-                              "class Ref<R>(val r: R) { operator fun getValue(): R = r }\n"
-                              "data class Duo<Z>(val one: Z, val two: Int)\n"
-                              "interface Src<E> {\n"
-                              "    fun one(): E\n"
-                              "    val own: E get() = one()\n"
+                              "internal class Cell<T>(internal var v: T)\n"
+                              "internal class Ref<R>(internal val r: R) { internal operator fun getValue(): R = r }\n"
+                              "internal data class Duo<Z>(internal val one: Z, internal val two: Int)\n"
+                              "internal interface Src<E> {\n"
+                              "    internal fun one(): E\n"
+                              "    internal val own: E get() = one()\n"
                               "}\n"
-                              "class Sub<J, K>(val j: J, val k: K) : Src<K> { override fun one(): K = k }\n"
-                              "fun interface Task<K> { fun call(k: K): () -> Int }\n"
-                              "typealias Same = Item\n"
-                              "data struct Sp<P>(val p: P, val n: Int)\n"
-                              "fun <Z: AnyRef> Z?.orElse(q: Z): Z = this ?: q\n"
-                              "inline fun <Z> snap(z: Z): () -> Int {\nval x = z\nreturn { val u = x\n0 }\n}\n"
-                              "inline fun <Z> snap2(z: Z): () -> Int = snap(z)\n"
-                              "class Shot<T>(val t: T) { inline fun snap(): () -> Int {\nval x = t\nreturn { val u = x\n0 }\n} }\n"
-                              "fun <Q, R> with2(q: Q, f: Q.() -> R): R = q.f()\n"
-                              "fun <Q, R> run2(q: Q, f: (Q) -> R): R = f(q)\n"
-                              "fun <K> useTask(k: K, f: Task<K>): () -> Int = f.call(k)\n"
-                              "class Keep {\n"
-                              "    fun text(): String = Hold(\"k\").get(1)\n"
-                              "    fun item(): Item = Hold(Item(2)).get(1)\n"
+                              "internal class Sub<J, K>(internal val j: J, internal val k: K) : Src<K> { internal override fun one(): K = k }\n"
+                              "internal fun interface Task<K> { internal fun call(k: K): () -> Int }\n"
+                              "internal typealias Same = Item\n"
+                              "internal data struct Sp<P>(internal val p: P, internal val n: Int)\n"
+                              "internal fun <Z: AnyRef> Z?.orElse(q: Z): Z = this ?: q\n"
+                              "internal inline fun <Z> snap(z: Z): () -> Int {\nval x = z\nreturn { val u = x\n0 }\n}\n"
+                              "internal inline fun <Z> snap2(z: Z): () -> Int = snap(z)\n"
+                              "internal class Shot<T>(internal val t: T) { internal inline fun snap(): () -> Int {\nval x = t\nreturn { val u = x\n0 }\n} }\n"
+                              "internal fun <Q, R> with2(q: Q, f: Q.() -> R): R = q.f()\n"
+                              "internal fun <Q, R> run2(q: Q, f: (Q) -> R): R = f(q)\n"
+                              "internal fun <K> useTask(k: K, f: Task<K>): () -> Int = f.call(k)\n"
+                              "internal class Keep {\n"
+                              "    internal fun text(): String = Hold(\"k\").get(1)\n"
+                              "    internal fun item(): Item = Hold(Item(2)).get(1)\n"
                               "}\n";
-    const std::string topMake = "fun <A: AnyRef, B: AnyRef> make(a: A, b: B, c: Cell<B>): () -> Int {\n";
-    const std::string topHeld = "}\nval held = make<String, Item>(\"x\", Item(1), Cell<Item>(Item(1)))\npublic fun probe(): Int = held()\n";
-    const std::string ownerMake = "class Own<P: AnyRef, Q: AnyRef>(val b: P, val a: Q) {\n    val Int.ofA: Q get() = a\n    val Int.ofB: P get() = b\n    fun make(c: Cell<P>): () -> Int {\n";
-    const std::string ownerHeld = "}\n}\nval held = Own<Item, String>(Item(1), \"x\").make(Cell<Item>(Item(1)))\npublic fun probe(): Int = held()\n";
+    const std::string topMake = "internal fun <A: AnyRef, B: AnyRef> make(a: A, b: B, c: Cell<B>): () -> Int {\n";
+    const std::string topHeld = "}\ninternal val held = make<String, Item>(\"x\", Item(1), Cell<Item>(Item(1)))\npublic fun probe(): Int = held()\n";
+    const std::string ownerMake =
+        "internal class Own<P: AnyRef, Q: AnyRef>(internal val b: P, internal val a: Q) {\n    internal val Int.ofA: Q get() = a\n    internal val Int.ofB: P get() = b\n    internal fun make(c: Cell<P>): () -> Int {\n";
+    const std::string ownerHeld = "}\n}\ninternal val held = Own<Item, String>(Item(1), \"x\").make(Cell<Item>(Item(1)))\npublic fun probe(): Int = held()\n";
     struct Shape {
         const char* body;
         const char* wrapped = "";
@@ -399,7 +402,7 @@ YK_TEST(receiver_origin_in_artifacts) {
         {"$Kreturn with2(Hold($S)) {\nval x = this.get(1)\nval g = $L\ng\n}\n"},
         {"$Kreturn useTask(Hold($S)) { h ->\nval x = h.get(1)\nval g = $L\ng\n}\n"},
         {"val s: Src<$T> = Sub(b, $S)\nwhen (val h = Hold(s.own)) { else -> {\nval x = h.get(1)\nreturn $L} }\n"},
-        {"val ka = object : Src<A> { override fun one(): A = a }\nval kb = object : Src<B> { override fun one(): B = b }\nval x = Hold(k$S.one()).get(1)\nreturn $L"},
+        {"val ka = object : Src<A> { internal override fun one(): A = a }\nval kb = object : Src<B> { internal override fun one(): B = b }\nval x = Hold(k$S.one()).get(1)\nreturn $L"},
         {"val r: AnyRef = $S\nval ka = r is A\nval kb = r is B\nval x = if (r is $T) r else panic(\"n\")\nreturn $L"},
         {"val r: AnyRef = $S\nval ka = r is A\nval kb = r is B\nwhen (val e = r) { is $T -> {\nval x = e\nreturn $L}\nelse -> return { 7 } }\n"},
         {"val x = $S.orElse($S)\nreturn $L"},
@@ -447,27 +450,27 @@ YK_TEST(receiver_origin_in_artifacts) {
     const std::string cap = "\nreturn { val u = x\n0 }\n}\n";
     const std::vector<KeyCase> keyCases = {
         // 收窄是否生效随实例变化
-        {"fun <A: AnyRef> make(a: A): () -> Int {\nval x = if (a is Item) a else panic(\"n\")$Cval h = make(Item(1))\n", "#unknown"},
+        {"internal fun <A: AnyRef> make(a: A): () -> Int {\nval x = if (a is Item) a else panic(\"n\")$Cinternal val h = make(Item(1))\n", "#unknown"},
         // 别名目标不得被使用处的同名形参捕获
-        {"fun <Item: AnyRef> make(a: Item, s: Same): () -> Int {\nval x: Same = s$Cval h = make(\"x\", Item(1))\n", "zz.Item"},
+        {"internal fun <Item: AnyRef> make(a: Item, s: Same): () -> Int {\nval x: Same = s$Cinternal val h = make(\"x\", Item(1))\n", "zz.Item"},
         // 结构体实参中的引用部分被擦除，由其成员得到的具体类型不能充当来源
-        {"fun <A> make(a: A): () -> Int {\nval x = run2(a.p) { it }$Cval h = make(Sp(Item(1), 2))\n", "#unknown"},
-        {"fun <A> make(a: A): () -> Int {\nval x = a$Cval h = make<Item?>(null)\n", "#tp:F0"},
-        {"fun <A> make(a: A): () -> Int {\nval x = if (a != null) a else panic(\"n\")$Cval h = make<Item?>(Item(1))\n", "#tp:F0~"},
-        {"fun <A> make(a: A): () -> Int {\nval x = if (a !== null) a else panic(\"n\")$Cval h = make<Item?>(Item(1))\n", "#tp:F0!"},
-        {"fun <A> make(a: A): () -> Int {\nval x = a!!$Cval h = make<Item?>(Item(1))\n", "#tp:F0!"},
-        {"fun <A: AnyRef> make(a: A?): () -> Int {\nval x = a!!$Cval h = make<Item>(Item(1))\n", "#tp:F0"},
+        {"internal fun <A> make(a: A): () -> Int {\nval x = run2(a.p) { it }$Cinternal val h = make(Sp(Item(1), 2))\n", "#unknown"},
+        {"internal fun <A> make(a: A): () -> Int {\nval x = a$Cinternal val h = make<Item?>(null)\n", "#tp:F0"},
+        {"internal fun <A> make(a: A): () -> Int {\nval x = if (a != null) a else panic(\"n\")$Cinternal val h = make<Item?>(Item(1))\n", "#tp:F0~"},
+        {"internal fun <A> make(a: A): () -> Int {\nval x = if (a !== null) a else panic(\"n\")$Cinternal val h = make<Item?>(Item(1))\n", "#tp:F0!"},
+        {"internal fun <A> make(a: A): () -> Int {\nval x = a!!$Cinternal val h = make<Item?>(Item(1))\n", "#tp:F0!"},
+        {"internal fun <A: AnyRef> make(a: A?): () -> Int {\nval x = a!!$Cinternal val h = make<Item>(Item(1))\n", "#tp:F0"},
         // 对非空值检查可空目标不改变类型；目标可能可空时结论随实例变化
-        {"fun <A: AnyRef> make(a: A, r: AnyRef): () -> Int {\nval x = if (r is A?) r else panic(\"n\")$Cval h = make(Item(1), Item(2))\n", "AnyRef"},
-        {"fun <A> make(a: A, r: AnyRef): () -> Int {\nval x = if (r is A) r else panic(\"n\")$Cval h = make(Item(1), Item(2))\n", "#unknown"},
+        {"internal fun <A: AnyRef> make(a: A, r: AnyRef): () -> Int {\nval x = if (r is A?) r else panic(\"n\")$Cinternal val h = make(Item(1), Item(2))\n", "AnyRef"},
+        {"internal fun <A> make(a: A, r: AnyRef): () -> Int {\nval x = if (r is A) r else panic(\"n\")$Cinternal val h = make(Item(1), Item(2))\n", "#unknown"},
         // 实参来源未证时，调用结果不得改用推断出的具体类型
-        {"fun <A: AnyRef> make(a: A): () -> Int {\nval x = run2(if (a is Item) a else panic(\"n\")) { it }$Cval h = make(Item(1))\n", "#unknown"},
+        {"internal fun <A: AnyRef> make(a: A): () -> Int {\nval x = run2(if (a is Item) a else panic(\"n\")) { it }$Cinternal val h = make(Item(1))\n", "#unknown"},
         // 赋值收窄与 Lambda 返回值保留可以证明的来源
-        {"fun <A: AnyRef> make(a: A): () -> Int {\nvar t: A? = null\nt = a\nval x = t$Cval h = make(Item(1))\n", "#tp:F0"},
-        {"fun <A: AnyRef> make(a: A): () -> Int {\nval x = run { arrayListOf(a).apply { add(a) } }$Cval h = make(Item(1))\n", "std.ArrayList<#tp:F0>"},
-        {"fun make(o: Shot<Item>?): () -> Int = o?.snap() ?: { 1 }\nval h = make(Shot(Item(1)))\n", "zz.Item"},
+        {"internal fun <A: AnyRef> make(a: A): () -> Int {\nvar t: A? = null\nt = a\nval x = t$Cinternal val h = make(Item(1))\n", "#tp:F0"},
+        {"internal fun <A: AnyRef> make(a: A): () -> Int {\nval x = run { arrayListOf(a).apply { add(a) } }$Cinternal val h = make(Item(1))\n", "std.ArrayList<#tp:F0>"},
+        {"internal fun make(o: Shot<Item>?): () -> Int = o?.snap() ?: { 1 }\ninternal val h = make(Shot(Item(1)))\n", "zz.Item"},
         // 非泛型调用方展开 inline 泛型函数后没有任何形参环境
-        {"fun make(a: Item?): () -> Int = snap2(a)\nval h = make(Item(1))\n", "zz.Item?"},
+        {"internal fun make(a: Item?): () -> Int = snap2(a)\ninternal val h = make(Item(1))\n", "zz.Item?"},
     };
     for (const KeyCase& kc : keyCases) {
         const std::string key = kc.key;
@@ -475,13 +478,13 @@ YK_TEST(receiver_origin_in_artifacts) {
     }
 
     // 登记来源不得改变本实例的类型：t 的声明类型与右值都可空，赋值后仍为 AnyRef?
-    YK_ASSERT_EQ(yk_compile_succeeded(compile(decls + "fun <T> keep(b: T, r: AnyRef): Int {\nvar t: AnyRef? = null\nt = b\nvar x = t\nx = r\nreturn 1\n}\nval k = keep<Item?>(Item(1), \"s\")\n").get()), 1);
+    YK_ASSERT_EQ(yk_compile_succeeded(compile(decls + "internal fun <T> keep(b: T, r: AnyRef): Int {\nvar t: AnyRef? = null\nt = b\nvar x = t\nx = r\nreturn 1\n}\ninternal val k = keep<Item?>(Item(1), \"s\")\n").get()), 1);
     // 推断字段的类型同样由接收者实参决定，不得借用被调类的同编号形参
-    const std::string field = "class Two<T: AnyRef, U: AnyRef>(t: T, u: U) { val f = when (val h = Hold(u)) { else -> h.get(1) } }\nval two = Two<String, Item>(\"x\", Item(1))\n";
-    YK_ASSERT_EQ(yk_compile_succeeded(compile(decls + field + "fun read(): Item = two.f\n").get()), 1);
-    YK_ASSERT_EQ(yk_compile_succeeded(compile(decls + field + "fun read(): String = two.f\n").get()), 0);
+    const std::string field = "internal class Two<T: AnyRef, U: AnyRef>(t: T, u: U) { internal val f = when (val h = Hold(u)) { else -> h.get(1) } }\ninternal val two = Two<String, Item>(\"x\", Item(1))\n";
+    YK_ASSERT_EQ(yk_compile_succeeded(compile(decls + field + "internal fun read(): Item = two.f\n").get()), 1);
+    YK_ASSERT_EQ(yk_compile_succeeded(compile(decls + field + "internal fun read(): String = two.f\n").get()), 0);
     // 继承的默认方法以声明接口的形参书写，实现类的同名形参不得代入
-    const std::string dflt = "interface Sink<T> { fun put(t: T): Int = 1 }\nclass Pair2<T, K>(val t: T, val k: K) : Sink<K>\nval p = Pair2<String, Item>(\"x\", Item(1))\n";
+    const std::string dflt = "internal interface Sink<T> { internal fun put(t: T): Int = 1 }\ninternal class Pair2<T, K>(internal val t: T, internal val k: K) : Sink<K>\ninternal val p = Pair2<String, Item>(\"x\", Item(1))\n";
     YK_ASSERT_EQ(yk_compile_succeeded(compile(decls + dflt + "public fun probe(): Int = p.put(Item(3))\n").get()), 1);
     YK_ASSERT_EQ(yk_compile_succeeded(compile(decls + dflt + "public fun probe(): Int = p.put(\"x\")\n").get()), 0);
 }
@@ -529,18 +532,18 @@ YK_TEST(unproven_body_flag_and_compat_plan) {
         return false;
     };
 
-    const std::string closV1 = "namespace demo\nclass Item(val id: Int)\nclass Cell<T>(var v: T)\n"
-                               "fun <A: AnyRef, B: AnyRef> make(a: A, b: B, c: Cell<B>): () -> Unit = { val u: AnyRef = a; val w: AnyRef = b; c.v = b }\n"
-                               "val cell = Cell<Item>(Item(1))\nval held = make<String, Item>(\"x\", Item(1), cell)\npublic fun tag(): Int = 1\n";
-    const std::string closV3 = "namespace demo\nclass Item(val id: Int)\nclass Cell<T>(var v: T)\n"
-                               "fun <A: AnyRef, B: AnyRef> make(a: A, b: B, c: Cell<B>): () -> Unit = { val u: AnyRef = a; val w: AnyRef = b; c.v = a }\n"
-                               "val cell = Cell<Item>(Item(1))\nval held = make<Item, Item>(Item(7), Item(1), cell)\npublic fun tag(): Int = 1\n";
-    const std::string closV3Unrelated = "namespace demo\nclass Item(val id: Int)\nclass Cell<T>(var v: T)\n"
-                                        "fun <A: AnyRef, B: AnyRef> make(a: A, b: B, c: Cell<B>): () -> Unit = { val u: AnyRef = a; val w: AnyRef = b; c.v = a }\n"
-                                        "val cell = Cell<Item>(Item(1))\nval held = make<Item, Item>(Item(7), Item(1), cell)\npublic fun tag(): Int = 2\n";
-    const std::string closV3Fixed = "namespace demo\nclass Item(val id: Int)\nclass Cell<T>(var v: T)\n"
-                                    "fun <A: AnyRef, B: AnyRef> make(a: A, b: B, c: Cell<B>): () -> Unit = { val u: AnyRef = a; val w: AnyRef = b; c.v = b }\n"
-                                    "val cell = Cell<Item>(Item(1))\nval held = make<Item, Item>(Item(7), Item(1), cell)\npublic fun tag(): Int = 3\n";
+    const std::string closV1 = "namespace demo\ninternal class Item(internal val id: Int)\ninternal class Cell<T>(internal var v: T)\n"
+                               "internal fun <A: AnyRef, B: AnyRef> make(a: A, b: B, c: Cell<B>): () -> Unit = { val u: AnyRef = a; val w: AnyRef = b; c.v = b }\n"
+                               "internal val cell = Cell<Item>(Item(1))\ninternal val held = make<String, Item>(\"x\", Item(1), cell)\npublic fun tag(): Int = 1\n";
+    const std::string closV3 = "namespace demo\ninternal class Item(internal val id: Int)\ninternal class Cell<T>(internal var v: T)\n"
+                               "internal fun <A: AnyRef, B: AnyRef> make(a: A, b: B, c: Cell<B>): () -> Unit = { val u: AnyRef = a; val w: AnyRef = b; c.v = a }\n"
+                               "internal val cell = Cell<Item>(Item(1))\ninternal val held = make<Item, Item>(Item(7), Item(1), cell)\npublic fun tag(): Int = 1\n";
+    const std::string closV3Unrelated = "namespace demo\ninternal class Item(internal val id: Int)\ninternal class Cell<T>(internal var v: T)\n"
+                                        "internal fun <A: AnyRef, B: AnyRef> make(a: A, b: B, c: Cell<B>): () -> Unit = { val u: AnyRef = a; val w: AnyRef = b; c.v = a }\n"
+                                        "internal val cell = Cell<Item>(Item(1))\ninternal val held = make<Item, Item>(Item(7), Item(1), cell)\npublic fun tag(): Int = 2\n";
+    const std::string closV3Fixed = "namespace demo\ninternal class Item(internal val id: Int)\ninternal class Cell<T>(internal var v: T)\n"
+                                    "internal fun <A: AnyRef, B: AnyRef> make(a: A, b: B, c: Cell<B>): () -> Unit = { val u: AnyRef = a; val w: AnyRef = b; c.v = b }\n"
+                                    "internal val cell = Cell<Item>(Item(1))\ninternal val held = make<Item, Item>(Item(7), Item(1), cell)\npublic fun tag(): Int = 3\n";
     const ModulePtr c1 = load(closV1);
     const ModulePtr c3 = load(closV3);
     const ModulePtr c3u = load(closV3Unrelated);
@@ -551,15 +554,15 @@ YK_TEST(unproven_body_flag_and_compat_plan) {
     YK_ASSERT_EQ(checkPlan(c3, c3u), "compatible");
     YK_ASSERT_EQ(checkPlan(c3, c3f), "compatible");
 
-    const std::string ifaceV1 = "namespace demo\ninterface Job { fun run() }\nclass Item(val id: Int)\nclass Cell<T>(var v: T)\n"
-                                "class Worker<A: AnyRef, B: AnyRef>(val a: A, val b: B, val c: Cell<B>) : Job { override fun run() { val u: AnyRef = a; val w: AnyRef = b; c.v = b } }\n"
-                                "val cell = Cell<Item>(Item(1))\nval held: Job = Worker<String, Item>(\"x\", Item(1), cell)\npublic fun tag(): Int = 1\n";
-    const std::string ifaceV3 = "namespace demo\ninterface Job { fun run() }\nclass Item(val id: Int)\nclass Cell<T>(var v: T)\n"
-                                "class Worker<A: AnyRef, B: AnyRef>(val a: A, val b: B, val c: Cell<B>) : Job { override fun run() { val u: AnyRef = a; val w: AnyRef = b; c.v = a } }\n"
-                                "val cell = Cell<Item>(Item(1))\nval held: Job = Worker<Item, Item>(Item(7), Item(1), cell)\npublic fun tag(): Int = 1\n";
-    const std::string ifaceV3Unrelated = "namespace demo\ninterface Job { fun run() }\nclass Item(val id: Int)\nclass Cell<T>(var v: T)\n"
-                                         "class Worker<A: AnyRef, B: AnyRef>(val a: A, val b: B, val c: Cell<B>) : Job { override fun run() { val u: AnyRef = a; val w: AnyRef = b; c.v = a } }\n"
-                                         "val cell = Cell<Item>(Item(1))\nval held: Job = Worker<Item, Item>(Item(7), Item(1), cell)\npublic fun tag(): Int = 2\n";
+    const std::string ifaceV1 = "namespace demo\ninternal interface Job { internal fun run() }\ninternal class Item(internal val id: Int)\ninternal class Cell<T>(internal var v: T)\n"
+                                "internal class Worker<A: AnyRef, B: AnyRef>(internal val a: A, internal val b: B, internal val c: Cell<B>) : Job { internal override fun run() { val u: AnyRef = a; val w: AnyRef = b; c.v = b } }\n"
+                                "internal val cell = Cell<Item>(Item(1))\ninternal val held: Job = Worker<String, Item>(\"x\", Item(1), cell)\npublic fun tag(): Int = 1\n";
+    const std::string ifaceV3 = "namespace demo\ninternal interface Job { internal fun run() }\ninternal class Item(internal val id: Int)\ninternal class Cell<T>(internal var v: T)\n"
+                                "internal class Worker<A: AnyRef, B: AnyRef>(internal val a: A, internal val b: B, internal val c: Cell<B>) : Job { internal override fun run() { val u: AnyRef = a; val w: AnyRef = b; c.v = a } }\n"
+                                "internal val cell = Cell<Item>(Item(1))\ninternal val held: Job = Worker<Item, Item>(Item(7), Item(1), cell)\npublic fun tag(): Int = 1\n";
+    const std::string ifaceV3Unrelated = "namespace demo\ninternal interface Job { internal fun run() }\ninternal class Item(internal val id: Int)\ninternal class Cell<T>(internal var v: T)\n"
+                                         "internal class Worker<A: AnyRef, B: AnyRef>(internal val a: A, internal val b: B, internal val c: Cell<B>) : Job { internal override fun run() { val u: AnyRef = a; val w: AnyRef = b; c.v = a } }\n"
+                                         "internal val cell = Cell<Item>(Item(1))\ninternal val held: Job = Worker<Item, Item>(Item(7), Item(1), cell)\npublic fun tag(): Int = 2\n";
     const ModulePtr i1 = load(ifaceV1);
     const ModulePtr i3 = load(ifaceV3);
     const ModulePtr i3u = load(ifaceV3Unrelated);

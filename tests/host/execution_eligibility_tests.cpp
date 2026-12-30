@@ -11,14 +11,14 @@ namespace {
 const char* const kEligSrc = R"(namespace host_e
 
 @Native("host_e.fail")
-val FAIL: Boolean
+internal val FAIL: Boolean
 
 @Native("host_e.save")
-fun save(o: AnyRef)
+internal fun save(o: AnyRef)
 
 public interface Reader {
-    fun read(): Int
-    fun describe(): Int = 500
+    internal fun read(): Int
+    internal fun describe(): Int = 500
 }
 
 public class Probe(public var field: Int) : Reader {
@@ -47,15 +47,15 @@ internal fun helper(): Int = code
 @PublishedApi
 internal var code: Int = 42
 
-val ready = setup()
+internal val ready = setup()
 
-fun setup(): Int {
+internal fun setup(): Int {
     if (FAIL) {
         save(Probe(5))
         val f: () -> Int = { code }
         save(f)
         save(object : Reader {
-            override fun read(): Int = 7
+            internal override fun read(): Int = 7
         })
         save(Pt(3))
         save(Plain(4))
@@ -88,8 +88,8 @@ public fun viaUnboundRef(o: AnyRef): Int {
     val f = Probe::pure
     return f(o as Probe)
 }
-fun Probe.ext(): Int = code
-fun Probe.extField(): Int = field
+internal fun Probe.ext(): Int = code
+internal fun Probe.extField(): Int = field
 public fun viaExt(o: AnyRef): Int = (o as Probe).ext()
 public fun viaExtField(o: AnyRef): Int = (o as Probe).extField()
 public fun isProbe(o: AnyRef): Boolean = o is Probe
@@ -110,7 +110,7 @@ import host_e.*
 public fun crossDirect(o: AnyRef): Int = (o as Probe).direct()
 public fun crossPure(o: AnyRef): Int = (o as Probe).pure()
 public fun crossInline(o: AnyRef): Int = (o as Probe).expanded()
-fun Probe.uext(): Int = field + 100
+internal fun Probe.uext(): Int = field + 100
 public fun crossExt(o: AnyRef): Int = (o as Probe).uext()
 )";
 
@@ -274,18 +274,19 @@ void runFailedCandidate() {
     const char* anyT = "AnyRef";
     const YkHostFuncSig saveSig{0u, 1u, &anyT, "Unit"};
     HOST_REQUIRE(yk_space_bind_native(sp, "host_ec.save", nativeSave, &saveSig) == YK_OK);
-    const std::string head = "namespace host_ec\n\n@Native(\"host_ec.save\")\nfun save(o: AnyRef)\n\n";
-    const std::string cell = "public class Cell(public var v: Int) {\n    public fun get(): Int = code + v\n    public fun twice(): Int = v * 2\n}\nvar code: Int = 100\nval held: AnyRef = Cell(1)\n";
+    const std::string head = "namespace host_ec\n\n@Native(\"host_ec.save\")\ninternal fun save(o: AnyRef)\n\n";
+    const std::string cell = "public class Cell(public var v: Int) {\n    public fun get(): Int = code + v\n    public fun twice(): Int = v * 2\n}\ninternal var code: Int = 100\ninternal val held: AnyRef = Cell(1)\n";
     const std::string api =
         "public fun viaGet(o: AnyRef): Int = (o as Cell).get()\npublic fun viaTwice(o: AnyRef): Int = (o as Cell).twice()\npublic fun viaV(o: AnyRef): Int = (o as Cell).v\npublic fun heldTwice(): Int = (held as Cell).twice()\n"
         "public fun callFn(f: () -> Int): Int = f()\n";
-    const std::string mk1 = "fun mk(): () -> AnyRef {\n    return { Cell(9) }\n}\nval maker = mk()\n";
-    const std::string mkCompat = "fun mk(): () -> AnyRef {\n    return { Cell(4 + 5) }\n}\nval maker = mk()\n";
-    const std::string mkIncompat = "fun mk(): () -> AnyRef {\n    val n = 9\n    return { Cell(n) }\n}\nval maker = mk()\n";
+    const std::string mk1 = "internal fun mk(): () -> AnyRef {\n    return { Cell(9) }\n}\ninternal val maker = mk()\n";
+    const std::string mkCompat = "internal fun mk(): () -> AnyRef {\n    return { Cell(4 + 5) }\n}\ninternal val maker = mk()\n";
+    const std::string mkIncompat = "internal fun mk(): () -> AnyRef {\n    val n = 9\n    return { Cell(n) }\n}\ninternal val maker = mk()\n";
     HOST_REQUIRE(hosttest::loadVm(sp, "host_ec", head + cell + api + mk1) == YK_OK);
     HOST_EXPECT(hosttest::hotReplace(sp, "host_ec", head + cell + api + mkIncompat) == YK_ERR_BAD_MODULE, label + " incompatible capture change rejected before candidate init");
     g_saved.clear();
-    std::string v2 = head + cell + api + mkCompat + "val escaped = save(Cell(4))\nval oldMade = save(maker())\nval f: () -> Int = { 5 }\nval escapedFn = save(f)\nval bad: Int = panic(\"rollback\")\n";
+    std::string v2 =
+        head + cell + api + mkCompat + "internal val escaped = save(Cell(4))\ninternal val oldMade = save(maker())\ninternal val f: () -> Int = { 5 }\ninternal val escapedFn = save(f)\ninternal val bad: Int = panic(\"rollback\")\n";
     HOST_EXPECT(hosttest::hotReplace(sp, "host_ec", v2) == YK_ERR_PANIC, label + " candidate fails");
     HOST_REQUIRE(g_saved.size() == 3u);
     YkStatus st = YK_OK;
@@ -315,10 +316,10 @@ void runFailedCandidate() {
 void runDownstreamSpecialization() {
     std::string label = "D9 downstream specialization";
     const std::string gen = "namespace host_g\n\npublic class Box<T>(public val v: T) {\n    public fun get(): T = v\n}\n";
-    const std::string down =
-        "namespace host_d\n\nimport host_g.*\n\n@Native(\"host_d.fail\")\nval FAIL: Boolean\n\n@Native(\"host_d.save\")\nfun save(o: AnyRef)\n\n"
-        "public class Own(public val x: Int) {\n    public fun m(): Int = x\n}\nval ready = setup()\nfun setup(): Int {\n    if (FAIL) {\n        save(Box<Int>(9))\n        save(Own(2))\n        panic(\"first\")\n    }\n    return 0\n}\n"
-        "public fun boxGet(o: AnyRef): Int = (o as Box<Int>).get()\npublic fun ownM(o: AnyRef): Int = (o as Own).m()\n";
+    const std::string down = "namespace host_d\n\nimport host_g.*\n\n@Native(\"host_d.fail\")\ninternal val FAIL: Boolean\n\n@Native(\"host_d.save\")\ninternal fun save(o: AnyRef)\n\n"
+                             "public class Own(public val x: Int) {\n    public fun m(): Int = x\n}\ninternal val ready = setup()\ninternal fun setup(): Int {\n    if (FAIL) {\n        save(Box<Int>(9))\n        save(Own(2))\n        "
+                             "panic(\"first\")\n    }\n    return 0\n}\n"
+                             "public fun boxGet(o: AnyRef): Int = (o as Box<Int>).get()\npublic fun ownM(o: AnyRef): Int = (o as Own).m()\n";
     YkSpace* sp = hosttest::newVmSpace();
     const char* anyT = "AnyRef";
     const YkHostFuncSig saveSig{0u, 1u, &anyT, "Unit"};
@@ -347,7 +348,7 @@ void runDownstreamSpecialization() {
 /* T03（热替换 B）：删除或改变成员签名及改变捕获的替换在预检阶段拒绝；捕获兼容时旧闭包在候选期与提交后均进入新实现 */
 void runOldClosureMembers() {
     auto src = [](const std::string& body, bool compatEdit, bool v2CaptureChange, bool skipHelperCall, bool observe) {
-        std::string code = "namespace host_t3\n\nclass Cell(val v: Int) {\n    " + body + "\n}\nfun make(): () -> Int {\n    val c = Cell(7)\n";
+        std::string code = "namespace host_t3\n\ninternal class Cell(internal val v: Int) {\n    " + body + "\n}\ninternal fun make(): () -> Int {\n    val c = Cell(7)\n";
         if (v2CaptureChange) {
             code += "    val n = 10\n    return { c.v + n }\n}\n";
         } else if (skipHelperCall) {
@@ -357,9 +358,9 @@ void runOldClosureMembers() {
         } else {
             code += "    return { c.helper() }\n}\n";
         }
-        code += "val held = make()\npublic fun read(): Int = held()\n";
+        code += "internal val held = make()\npublic fun read(): Int = held()\n";
         if (observe) {
-            code += "val seen = held()\npublic fun observed(): Int = seen\n";
+            code += "internal val seen = held()\npublic fun observed(): Int = seen\n";
         }
         return code;
     };
@@ -370,13 +371,13 @@ void runOldClosureMembers() {
         int32_t expected;
     };
     const Case cases[] = {
-        {"fun helper(): Int = v + 5", true, false, 9}, {"", true, false, 9}, {"fun helper(): Long = 100L", true, false, 9}, {"", false, true, 9}, {"fun helper(): Long = 100L", false, true, 9},
+        {"internal fun helper(): Int = v + 5", true, false, 9}, {"", true, false, 9}, {"internal fun helper(): Long = 100L", true, false, 9}, {"", false, true, 9}, {"internal fun helper(): Long = 100L", false, true, 9},
     };
     for (bool observe : {false, true}) {
         for (const Case& c : cases) {
             std::string label = std::string("T03 reject [") + (c.body[0] != '\0' ? c.body : "deleted") + (c.captureChange ? " +cap" : "") + (observe ? "] candidate" : "] committed");
             YkSpace* sp = hosttest::newVmSpace();
-            HOST_REQUIRE(hosttest::loadVm(sp, "host_t3", src("fun helper(): Int = v + 2", false, false, false, false)) == YK_OK);
+            HOST_REQUIRE(hosttest::loadVm(sp, "host_t3", src("internal fun helper(): Int = v + 2", false, false, false, false)) == YK_OK);
             HOST_EXPECT(hosttest::callInt(sp, "host_t3", "read") == 9, label + " before");
             YkStatus st = hosttest::hotReplace(sp, "host_t3", src(c.body, false, c.captureChange, c.skipHelperCall, observe));
             HOST_EXPECT(st == YK_ERR_BAD_MODULE, label + " rejected statically: " + hosttest::lastError(sp));
@@ -388,9 +389,9 @@ void runOldClosureMembers() {
     {
         std::string label = "T03 compatible closure and member edit";
         YkSpace* sp = hosttest::newVmSpace();
-        HOST_REQUIRE(hosttest::loadVm(sp, "host_t3", src("fun helper(): Int = v + 2", false, false, false, false)) == YK_OK);
+        HOST_REQUIRE(hosttest::loadVm(sp, "host_t3", src("internal fun helper(): Int = v + 2", false, false, false, false)) == YK_OK);
         HOST_EXPECT(hosttest::callInt(sp, "host_t3", "read") == 9, label + " before");
-        YkStatus st = hosttest::hotReplace(sp, "host_t3", src("fun helper(): Int = v + 5", true, false, false, true));
+        YkStatus st = hosttest::hotReplace(sp, "host_t3", src("internal fun helper(): Int = v + 5", true, false, false, true));
         HOST_EXPECT(st == YK_OK, label + " replacement: " + hosttest::lastError(sp));
         HOST_EXPECT(hosttest::callInt(sp, "host_t3", "observed") == 13 && hosttest::callInt(sp, "host_t3", "read") == 13, label + " candidate and commit both run new impl");
         HOST_REQUIRE(yk_space_destroy(sp) == YK_OK);

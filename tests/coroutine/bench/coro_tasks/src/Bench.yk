@@ -1,6 +1,6 @@
 namespace coro_tasks
 
-suspend fun step(x: Int): Int = x * 31 + 7
+internal suspend fun step(x: Int): Int = x * 31 + 7
 
 public suspend fun calls(n: Int): Int {
     var x = 1
@@ -22,7 +22,7 @@ public suspend fun yielding(depth: Int, rounds: Int): Int {
     return count
 }
 
-var released = 0
+internal var released = 0
 
 public fun cleanups(): Int = released
 
@@ -32,4 +32,4 @@ public suspend fun waiting(token: ULong, depth: Int): Int {
     return waitValue(token).toInt()
 }
 
-fun main(): Int = cleanups()
+internal fun main(): Int = cleanups()

@@ -1,4 +1,4 @@
-fun main() {
+internal fun main() {
     val r: Result<Int, String> = Err("disk full")
     println(r!!)
 }

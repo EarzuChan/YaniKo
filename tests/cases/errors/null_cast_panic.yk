@@ -1,6 +1,6 @@
-class Box(val n: Int)
+internal class Box(internal val n: Int)
 
-fun main() {
+internal fun main() {
     val x = null as Box
     println(x.n)
 }

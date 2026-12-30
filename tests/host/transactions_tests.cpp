@@ -37,7 +37,7 @@ void nativeReenter(YkSpace* sp, void*, void* ret) {
     std::memcpy(ret, &v, sizeof(v));
 }
 
-const std::string kBase = "@Native(\"host_t.reenter\")\nfun reenter(): Int\npublic fun read(): Int = ";
+const std::string kBase = "@Native(\"host_t.reenter\")\ninternal fun reenter(): Int\npublic fun read(): Int = ";
 
 YkSpace* reentrySpace() {
     YkSpace* sp = hosttest::newVmSpace();
@@ -46,7 +46,7 @@ YkSpace* reentrySpace() {
     return sp;
 }
 
-const std::string kFailingWithExtra = kBase + "2\npublic fun extra(): Int = 42\nval staged = reenter()\nval bad: Int = panic(\"rollback\")\n";
+const std::string kFailingWithExtra = kBase + "2\npublic fun extra(): Int = 42\ninternal val staged = reenter()\ninternal val bad: Int = panic(\"rollback\")\n";
 
 // 首次装载失败时也可能已有宿主绑定。回收失败版本后改用另一后端重装同名模块
 void runFailedLoadBindings() {
@@ -163,7 +163,7 @@ void runCommittedAndPreexistingBindings() {
     }
 
     g_reentry = ReentryProbe{};
-    HOST_REQUIRE(hosttest::hotReplace(sp, "host_t", kBase + "4\npublic fun extra(): Int = 44\nval staged = reenter()\n") == YK_OK);
+    HOST_REQUIRE(hosttest::hotReplace(sp, "host_t", kBase + "4\npublic fun extra(): Int = 44\ninternal val staged = reenter()\n") == YK_OK);
     HOST_EXPECT(g_reentry.handleValue == 44 && g_reentry.implicitValue == 44, label + " bindings acquired in committed candidate");
     v = -1;
     HOST_EXPECT(g_reentry.handle != nullptr && yk_func_handle_call(sp, g_reentry.handle, nullptr, &v) == YK_OK && v == 44, label + " committed handle stays valid");

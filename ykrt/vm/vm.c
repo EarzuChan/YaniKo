@@ -3785,8 +3785,9 @@ static int native_slot_matches(YkSpace* space, const YkVmModule* mod, const char
     const YkContractScope scope = {mod->name, mod->host_type_count, mod->host_types};
     if (!ykrt_type_sig_parse(sig, strlen(sig), &parsed) || !ykrt_type_sig_node_layout(space, &scope, &parsed, parsed.nodes, 0, &layout))
         return 0;
+    /* Unit 和 Nothing 共用无返回值调用约定与一字节占位，签名仍须逐一匹配 */
     if (type->kind == YK_TYPE_UNIT)
-        return type->size == 0 ? parsed.nodes[0].kind == YK_SIGK_NOTHING : parsed.nodes[0].kind == YK_SIGK_UNIT;
+        return type->size == 1u && type->align == 1u && type->name && !strcmp(type->name, sig) && (parsed.nodes[0].kind == YK_SIGK_UNIT || parsed.nodes[0].kind == YK_SIGK_NOTHING);
     if (type->size != layout.size || type->align != layout.align || ykrt_is_ref_kind(type->kind) != layout.is_ref)
         return 0;
     if (parsed.nodes[0].kind == YK_SIGK_PRIM)

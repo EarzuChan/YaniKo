@@ -1,11 +1,11 @@
-class Cell<T>(var v: T)
-class Item(val n: Int)
+internal class Cell<T>(internal var v: T)
+internal class Item(internal val n: Int)
 
-inline fun <T> assign(dst: Cell<T>, value: T) {
+internal inline fun <T> assign(dst: Cell<T>, value: T) {
     dst.v = value
 }
 
-fun main() {
+internal fun main() {
     val first = Item(1)
     val second = Item(7)
     val cell = run { Cell(first).also { q -> q.v = second } }

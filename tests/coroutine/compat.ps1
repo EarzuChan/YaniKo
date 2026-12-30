@@ -68,7 +68,7 @@ public suspend fun <T> transfer(value: T): Deferred<T> = coroutineScope {
     }
 }
 
-suspend fun main(): Int = coroutineScope {
+internal suspend fun main(): Int = coroutineScope {
     val answer = async {
         delay(1L)
         40
@@ -119,7 +119,7 @@ function Test-CoroutineLinkContract([string] $Name, [string] $Expected, [string]
     $api = "namespace provider`npublic class Holder<T>(val value: T)`npublic ${Modifier}fun app("
     [IO.File]::WriteAllText("$sample/provider/src/Api.yk", $api + $Expected + "): Int = 33`n", $utf8)
     [IO.File]::WriteAllText("$sample/alternate/provider/src/Api.yk", $api + $Alternate + "): Int = 44`n", $utf8)
-    [IO.File]::WriteAllText("$sample/screen/src/Call.yk", "import provider.app`npublic ${Modifier}fun hold(): Int = app($ArgumentList)`nfun main(): Int = 0`n", $utf8)
+    [IO.File]::WriteAllText("$sample/screen/src/Call.yk", "import provider.app`npublic ${Modifier}fun hold(): Int = app($ArgumentList)`ninternal fun main(): Int = 0`n", $utf8)
     foreach ($mode in '--bytecode','--aot') {
         Invoke-CoroutineTool "$work/new/yani.exe" @('build', "$sample/screen", $mode, '--target', 'x64', '--out', "$sample/matched")
         Invoke-CoroutineTool "$work/new/yani.exe" @('build', "$sample/alternate/provider", $mode, '--target', 'x64', '--out', "$sample/mismatch")
@@ -144,7 +144,7 @@ try {
     Copy-Item -LiteralPath "$current/artifact_compat.exe" -Destination "$work/new"
     $current = Join-Path $work 'new'
     $baseline = Join-Path $work 'old'
-    [IO.File]::WriteAllText($tasks, "namespace susp_calls`npublic suspend fun step(): Int = 41`npublic suspend fun run(): Int = step() + 1`nfun main(): Int = 0`n", $utf8)
+    [IO.File]::WriteAllText($tasks, "namespace susp_calls`npublic suspend fun step(): Int = 41`npublic suspend fun run(): Int = step() + 1`ninternal fun main(): Int = 0`n", $utf8)
     Test-StructuredDeployment
     Test-CoroutineLinkContract 'plain' 'g: (() -> Int)?' 'g: () -> Int?' ''
     Test-CoroutineLinkContract 'nested-null' 'g: Holder<(() -> Int)?>?' 'g: Holder<() -> Int?>?' ''
@@ -179,7 +179,7 @@ try {
         $consumer = Join-Path $work "consumer-$side"
         New-Item -ItemType Directory -Path "$consumer/src" | Out-Null
         [IO.File]::WriteAllText("$consumer/yaniko.module.yaml", "name: downstream`ndependencies:`n  sync_calls: ../$other/sync_calls.yklib`n", $utf8)
-        [IO.File]::WriteAllText("$consumer/src/Call.yk", "import sync_calls.calls`nfun main(): Int = calls(1) - 5`n", $utf8)
+        [IO.File]::WriteAllText("$consumer/src/Call.yk", "import sync_calls.calls`ninternal fun main(): Int = calls(1) - 5`n", $utf8)
         foreach ($mode in 'bytecode','aot') {
             Assert-CoroutineRejected "$work/$side/yani.exe" @('build', $consumer, "--$mode", '--target', 'x64', '--out', "$consumer/out") 'ABI.*repack'
         }
@@ -187,7 +187,7 @@ try {
     Invoke-CoroutineTool "$work/new/yani.exe" @('pack', $tasks, '--target', 'x64', '--out', "$work/susp_calls.yklib")
     Invoke-CoroutineTool "$current/yani-host.exe" @("$current/std_x64.ykn", "$work/susp_calls.yklib")
     Assert-CoroutineRejected "$baseline/yani-host.exe" @("$baseline/std_x64.ykn", "$work/susp_calls.yklib") 'ABI.*repack'
-    'Passed unified bytecode 15.0 / ABI 32 migration, archive v1, C headers and image support object checks'
+    'Passed unified bytecode 16.0 / ABI 33 migration, archive v1, C headers and image support object checks'
 } finally {
     $absolute = (Resolve-Path -LiteralPath $work).Path
     if ((Split-Path $absolute -Parent) -eq $build -and $absolute -eq $work) {

@@ -61,7 +61,7 @@ internal fun _ffiCallbackIsClosed(handle: AnyRef): Boolean
 internal fun _ffiCallbackClose(handle: AnyRef)
 
 // 仅文件内部使用的链表节点，避免 MemScope 在未启用 std.ffi 的用户模块中引入 ArrayList 泛型实例化
-private class _FfiPinNode(val ref: AnyRef, val next: _FfiPinNode?)
+private class _FfiPinNode(internal val ref: AnyRef, internal val next: _FfiPinNode?)
 
 // 作用域受控的 FFI 临时内存固定器：仅能通过 memScope { ... } 构造与激活，退出时自动解除保活
 public class MemScope {

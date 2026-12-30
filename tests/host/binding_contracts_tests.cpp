@@ -31,7 +31,7 @@ public fun makeText(): () -> String? = { "t" }
 public fun receive(cb: () -> String?): Int = if (cb() == null) 1 else 0
 public fun control(): Int = receive(make())
 
-fun three(): Int = 3
+internal fun three(): Int = 3
 public fun nullableFn(flag: Boolean): (() -> Int)? = if (flag) ::three else null
 public fun callNullableFn(cb: (() -> Int)?): Int = cb?.invoke() ?: -1
 )";
@@ -41,7 +41,7 @@ const char* const kDependentSrc = R"(namespace host_d
 import host_c.*
 
 @Native("host_d.echo")
-fun echo(d: Duo): Int
+internal fun echo(d: Duo): Int
 
 public fun viaHost(): Int = echo(Duo(1, 2))
 )";

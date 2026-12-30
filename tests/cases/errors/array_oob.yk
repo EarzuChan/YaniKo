@@ -1,4 +1,4 @@
-fun main() {
+internal fun main() {
     val a = inlineArrayOf(1, 2, 3)
     println(a[3])
 }

@@ -86,7 +86,7 @@ void compileBench(const std::string& src, int rep, bool exports = false, int sca
 }
 
 void vmBench(const char* name, const std::string& expr) {
-    std::string src = "class Cell(val x: Int)\nfun step(x: Int): Int = x + 1\nfun main(): Int { var x = 0; while (x < 100000) { x = " + expr + " }; return x }";
+    std::string src = "internal class Cell(internal val x: Int)\ninternal fun step(x: Int): Int = x + 1\ninternal fun main(): Int { var x = 0; while (x < 100000) { x = " + expr + " }; return x }";
     YkCompileOptions o{"bench", "Bench.yk", src.data(), src.size(), YK_COMPILE_BYTECODE, YK_ARCH_X64};
     auto r = yk_compile(&o);
     require(yk_compile_succeeded(r) != 0, "VM compilation failed");
@@ -130,9 +130,9 @@ void gcBench(int count, int survival, int wrappers) {
 } // namespace
 int main() {
     require(GetEnvironmentVariableA("YK_GC_STRESS", nullptr, 0) == 0, "Unset YK_GC_STRESS for benchmarks");
-    std::string src = "fun <T> keep(x: T): T = x\ninline fun plusOne(x: Int): Int = x + 1\n";
+    std::string src = "internal fun <T> keep(x: T): T = x\ninternal inline fun plusOne(x: Int): Int = x + 1\n";
     for (int i = 0; i < 300; ++i)
-        src += "fun f" + std::to_string(i) + "(x: Int): Int = plusOne(keep(x + " + std::to_string(i) + "))\n";
+        src += "internal fun f" + std::to_string(i) + "(x: Int): Int = plusOne(keep(x + " + std::to_string(i) + "))\n";
     for (int i = 0; i < 8; ++i)
         compileBench(src, i);
     std::string library;
@@ -141,10 +141,10 @@ int main() {
     for (int i = 0; i < 8; ++i)
         compileBench(library, i, true);
     for (int scale : {8, 32, 128}) {
-        std::string calls = "fun <T : AnyRef> identity(x: T): T = x\n";
+        std::string calls = "internal fun <T : AnyRef> identity(x: T): T = x\n";
         for (int i = 0; i < scale; i++) {
             auto n = std::to_string(i);
-            calls += "class A" + n + "\nfun run" + n + "(): A" + n + " = identity(A" + n + "())\n";
+            calls += "internal class A" + n + "\ninternal fun run" + n + "(): A" + n + " = identity(A" + n + "())\n";
         }
         for (int i = 0; i < 5; ++i)
             compileBench(calls, i, true, scale);

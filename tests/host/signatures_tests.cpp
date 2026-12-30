@@ -10,18 +10,18 @@ namespace {
 
 const char* const kSigSrc = R"(namespace host_s
 
-var calls: Int = 0
+internal var calls: Int = 0
 public fun count(): Int = calls
-fun hit(): Int {
+internal fun hit(): Int {
     calls = calls + 1
     return calls
 }
 
 @Native("host_s.nlist")
-fun nlist(): List<Int>
+internal fun nlist(): List<Int>
 
 @Native("host_s.narr")
-fun narr(): Array<Int>
+internal fun narr(): Array<Int>
 
 public class Duo<A, B>(public val a: A, public val b: B)
 internal class Hidden {
@@ -174,34 +174,34 @@ void runNativeDeclAdmission() {
         bool ok;
     };
     const Decl decls[] = {
-        {"@Native(\"host_sn.f\")\nfun f(): List<String>\n", true},
-        {"@Native(\"host_sn.f\")\nfun f(): Map<Int, String>\n", true},
-        {"@Native(\"host_sn.f\")\nfun f(): List<Int>\n", true},
-        {"@Native(\"host_sn.g\")\nfun g(a: List<String>)\n", true},
-        {"@Native(\"host_sn.h\")\nfun h(cb: (Array<String>) -> Unit)\n", true},
-        {"@Native(\"host_sn.k\")\nfun k(cb: () -> Array<String>)\n", true},
-        {"@Native(\"host_sn.m\")\nfun m(cb: ((List<String>) -> Unit) -> Unit)\n", true},
-        {"@Native(\"host_sn.q\")\nfun q(cb: (() -> List<String>) -> Unit)\n", true},
-        {"@Native(\"host_sn.v\")\nval V: List<String>\n", true},
-        {"@Native(\"host_sn.v\")\nval V: Array<String>?\n", true},
-        {"@Native(\"host_sn.w\")\nval W: (Array<String>) -> Unit\n", true},
-        {"@Native(\"host_sn.w\")\nval W: () -> Array<String>\n", true},
-        {"@Native(\"host_sn.i\")\nval I: Array<Int>\n", true},
-        {"public enum Packet { None, Some(xs: List<String>) }\n@Native(\"host_sn.f\")\nfun f(): Packet\n", true},
-        {"public enum Packet { None, Some(xs: List<String>) }\n@Native(\"host_sn.f\")\nfun f(p: Packet)\n", true},
-        {"public struct Packet(public val xs: InlineArray<List<String>,2>)\n@Native(\"host_sn.f\")\nfun f(): Packet\n", true},
-        {"public enum Packet { None, Some(xs: List<Int>) }\n@Native(\"host_sn.f\")\nfun f(): Packet\n", true},
-        {"public struct Wrap(public val xs: List<String>)\n@Native(\"host_sn.f\")\nfun f(): List<Wrap>\n", true},
-        {"public struct Wrap(public val xs: List<String>)\n@Native(\"host_sn.f\")\nfun f(): Array<Wrap>\n", true},
-        {"public struct Wrap(public val xs: List<String>)\n@Native(\"host_sn.f\")\nfun f(ws: Array<Wrap>)\n", true},
-        {"public struct Wrap(public val cb: (List<String>) -> Unit)\n@Native(\"host_sn.f\")\nfun f(): List<Wrap>\n", true},
-        {"public struct Wrap(public val cb: () -> List<String>)\n@Native(\"host_sn.f\")\nfun f(): List<Wrap>\n", true},
-        {"public struct Point(public val x: Int)\n@Native(\"host_sn.f\")\nfun f(): List<Point>\n", true},
-        {"public struct Node(public val children: List<Node>)\n@Native(\"host_sn.f\")\nfun f(): List<Node>\n", true},
-        {"public struct Node(public val children: List<Node>, public val xs: List<String>)\n@Native(\"host_sn.f\")\nfun f(): List<Node>\n", true},
-        {"public enum Packet { None, Some(xs: List<String>) }\n@Native(\"host_sn.f\")\nfun f(): List<Packet>\n", true},
-        {"internal class Secret\n@Native(\"host_sn.f\")\nfun f(): List<Secret>\n", false},
-        {"internal class Secret\n@Native(\"host_sn.f\")\nfun f(cb: (Array<Secret>) -> Unit)\n", false},
+        {"@Native(\"host_sn.f\")\ninternal fun f(): List<String>\n", true},
+        {"@Native(\"host_sn.f\")\ninternal fun f(): Map<Int, String>\n", true},
+        {"@Native(\"host_sn.f\")\ninternal fun f(): List<Int>\n", true},
+        {"@Native(\"host_sn.g\")\ninternal fun g(a: List<String>)\n", true},
+        {"@Native(\"host_sn.h\")\ninternal fun h(cb: (Array<String>) -> Unit)\n", true},
+        {"@Native(\"host_sn.k\")\ninternal fun k(cb: () -> Array<String>)\n", true},
+        {"@Native(\"host_sn.m\")\ninternal fun m(cb: ((List<String>) -> Unit) -> Unit)\n", true},
+        {"@Native(\"host_sn.q\")\ninternal fun q(cb: (() -> List<String>) -> Unit)\n", true},
+        {"@Native(\"host_sn.v\")\ninternal val V: List<String>\n", true},
+        {"@Native(\"host_sn.v\")\ninternal val V: Array<String>?\n", true},
+        {"@Native(\"host_sn.w\")\ninternal val W: (Array<String>) -> Unit\n", true},
+        {"@Native(\"host_sn.w\")\ninternal val W: () -> Array<String>\n", true},
+        {"@Native(\"host_sn.i\")\ninternal val I: Array<Int>\n", true},
+        {"public enum Packet { None, Some(xs: List<String>) }\n@Native(\"host_sn.f\")\ninternal fun f(): Packet\n", true},
+        {"public enum Packet { None, Some(xs: List<String>) }\n@Native(\"host_sn.f\")\ninternal fun f(p: Packet)\n", true},
+        {"public struct Packet(public val xs: InlineArray<List<String>,2>)\n@Native(\"host_sn.f\")\ninternal fun f(): Packet\n", true},
+        {"public enum Packet { None, Some(xs: List<Int>) }\n@Native(\"host_sn.f\")\ninternal fun f(): Packet\n", true},
+        {"public struct Wrap(public val xs: List<String>)\n@Native(\"host_sn.f\")\ninternal fun f(): List<Wrap>\n", true},
+        {"public struct Wrap(public val xs: List<String>)\n@Native(\"host_sn.f\")\ninternal fun f(): Array<Wrap>\n", true},
+        {"public struct Wrap(public val xs: List<String>)\n@Native(\"host_sn.f\")\ninternal fun f(ws: Array<Wrap>)\n", true},
+        {"public struct Wrap(public val cb: (List<String>) -> Unit)\n@Native(\"host_sn.f\")\ninternal fun f(): List<Wrap>\n", true},
+        {"public struct Wrap(public val cb: () -> List<String>)\n@Native(\"host_sn.f\")\ninternal fun f(): List<Wrap>\n", true},
+        {"public struct Point(public val x: Int)\n@Native(\"host_sn.f\")\ninternal fun f(): List<Point>\n", true},
+        {"public struct Node(public val children: List<Node>)\n@Native(\"host_sn.f\")\ninternal fun f(): List<Node>\n", true},
+        {"public struct Node(public val children: List<Node>, public val xs: List<String>)\n@Native(\"host_sn.f\")\ninternal fun f(): List<Node>\n", true},
+        {"public enum Packet { None, Some(xs: List<String>) }\n@Native(\"host_sn.f\")\ninternal fun f(): List<Packet>\n", true},
+        {"internal class Secret\n@Native(\"host_sn.f\")\ninternal fun f(): List<Secret>\n", false},
+        {"internal class Secret\n@Native(\"host_sn.f\")\ninternal fun f(cb: (Array<Secret>) -> Unit)\n", false},
     };
     for (const Decl& d : decls) {
         std::string diag;
@@ -211,7 +211,7 @@ void runNativeDeclAdmission() {
             HOST_EXPECT(diag.find("non-public") != std::string::npos, std::string("D10 @Native diagnostic names non-public type: ") + diag);
         }
     }
-    HOST_EXPECT(compiles("namespace host_sn\n\nfun local(): List<String> = listOf(\"a\")\npublic fun use(a: List<String>): Int = a.size\npublic fun mk(): Map<Int, String> = mapOf(1 to \"x\")\n", nullptr),
+    HOST_EXPECT(compiles("namespace host_sn\n\ninternal fun local(): List<String> = listOf(\"a\")\npublic fun use(a: List<String>): Int = a.size\npublic fun mk(): Map<Int, String> = mapOf(1 to \"x\")\n", nullptr),
                 "D10 ordinary generic code keeps compiling");
 }
 
@@ -267,7 +267,7 @@ void runSigMode(const char* modeName, bool aot, const hosttest::BuiltModule& bm)
     HOST_EXPECT(yk_space_provide_ref(sp, "host_s.private", "host_s::host_s.Duo<String,String?>", duo) == YK_ERR_INVALID_ARG, label + " internal spelling stays private");
     HOST_EXPECT(yk_space_provide_ref(sp, "injected.names", "Array<String>", nullable) == YK_ERR_INVALID_ARG, label + " @Native val rejects wrong empty array");
     HOST_REQUIRE(yk_space_provide_ref(sp, "injected.names", "Array<String>", emptyRefs) == YK_OK);
-    HOST_REQUIRE(hosttest::loadVm(sp, "injected", "namespace injected\n@Native(\"injected.names\") val names: Array<String>\npublic fun size(): Int = names.size\n") == YK_OK);
+    HOST_REQUIRE(hosttest::loadVm(sp, "injected", "namespace injected\n@Native(\"injected.names\") internal val names: Array<String>\npublic fun size(): Int = names.size\n") == YK_OK);
     HOST_EXPECT(hosttest::callInt(sp, "injected", "size") == 0, label + " @Native val accepts the original array");
     HOST_EXPECT(call1(sp, "refs", "Array<String>", nullable, &r) == YK_ERR_INVALID_ARG, label + " wrong element nullability");
     HOST_EXPECT(call1(sp, "refs", "Array<String>", emptyInts, &r) == YK_ERR_INVALID_ARG, label + " wrong element kind");
@@ -404,12 +404,12 @@ void runDeferredAndPreloadContracts() {
     {
         const std::string defSrc = R"(namespace deferred
 @Native("deferred.tick")
-fun tick(): Int
+internal fun tick(): Int
 public class Holder(public val names: List<String>?) {
     public val touched: Int = tick()
 }
 @Native("deferred.h")
-val H: Holder
+internal val H: Holder
 public fun observed(): Int = H.touched
 )";
         hosttest::BuiltModule bm = hosttest::buildModuleFiles("fixture_u02_deferred", "deferred", defSrc);
@@ -461,13 +461,13 @@ public fun observed(): Int = H.touched
     {
         const std::string wrapSource = R"(namespace u02w
 @Native("u02w.tick")
-fun tick(): Int
+internal fun tick(): Int
 public struct Wrap(public val xs: List<String>?)
 public class Holder(public val w: Wrap) {
     public val touched: Int = tick()
 }
 @Native("u02w.h")
-val H: Holder
+internal val H: Holder
 public fun observed(): Int = H.touched
 )";
         hosttest::BuiltModule bm = hosttest::buildModuleFiles("fixture_u02_wrap", "u02w", wrapSource);
@@ -492,15 +492,15 @@ public fun observed(): Int = H.touched
     {
         const std::string ptsSrc = R"(namespace u02pt
 @Native("u02pt.tick")
-fun tick(): Int
+internal fun tick(): Int
 public struct Point(public val x: Int)
 public class Box(public val p: Point) {
     public val touched: Int = tick()
 }
 @Native("u02pt.getPoints")
-fun getPoints(): List<Point>
+internal fun getPoints(): List<Point>
 @Native("u02pt.box")
-val B: Box
+internal val B: Box
 public fun makePoints(): List<Point> = listOf(Point(3), Point(4))
 public fun makeOther(): List<String> = listOf("bad")
 public fun sumPoints(ps: List<Point>): Int {
@@ -512,7 +512,7 @@ public fun sumPoints(ps: List<Point>): Int {
 }
 public fun askSum(): Int = sumPoints(getPoints())
 public fun boxValue(): Int = B.p.x + B.touched
-val ready = tick()
+internal val ready = tick()
 )";
         hosttest::BuiltModule bm = hosttest::buildModuleFiles("fixture_u02_points", "u02pt", ptsSrc);
         for (int mode = 0; mode < 4; ++mode) {
@@ -618,9 +618,10 @@ val ready = tick()
             HOST_EXPECT(st != YK_OK && g_u02Ticks == 0, label + " rejected before init: " + hosttest::lastError(sp));
             HOST_REQUIRE(yk_space_destroy(sp) == YK_OK);
         };
-        runBadPreload("U02 Point is class", "namespace u02bad\n@Native(\"u02bad.tick\")\nfun tick(): Int\npublic class Point(public val x: Int)\npublic fun ok(): Int = 1\nval r = tick()\n", false);
-        runBadPreload("U02 Point layout mismatch", "namespace u02bad\n@Native(\"u02bad.tick\")\nfun tick(): Int\npublic struct Point(public val x: Int)\n@Native(\"u02bad.getPoints\")\nfun getPoints(): List<Point>\nval r = tick()\n", true);
-        runBadPreload("U02 Point missing in module", "namespace u02bad\n@Native(\"u02bad.tick\")\nfun tick(): Int\npublic fun ok(): Int = 1\nval r = tick()\n", false);
+        runBadPreload("U02 Point is class", "namespace u02bad\n@Native(\"u02bad.tick\")\ninternal fun tick(): Int\npublic class Point(public val x: Int)\npublic fun ok(): Int = 1\ninternal val r = tick()\n", false);
+        runBadPreload("U02 Point layout mismatch",
+                      "namespace u02bad\n@Native(\"u02bad.tick\")\ninternal fun tick(): Int\npublic struct Point(public val x: Int)\n@Native(\"u02bad.getPoints\")\ninternal fun getPoints(): List<Point>\ninternal val r = tick()\n", true);
+        runBadPreload("U02 Point missing in module", "namespace u02bad\n@Native(\"u02bad.tick\")\ninternal fun tick(): Int\npublic fun ok(): Int = 1\ninternal val r = tick()\n", false);
     }
 
     // 5b. 模块卸载/移除全部 public 类型（loading_type_count == 0）时，预检不得回退借用旧活跃版本的类型契约（space.c:942）
@@ -642,12 +643,12 @@ val ready = tick()
     // 6. 热替换候选移除 Point 时不得借用旧版本声明放行
     {
         const std::string v1 = "namespace u02hs\npublic struct Point(public val x: Int)\npublic fun ok(): Int = 1\n";
-        const std::string v2 = "namespace u02hs\n@Native(\"u02hs.getPoints\")\nfun getPoints(): List<Point>\npublic fun ok(): Int = 2\n";
+        const std::string v2 = "namespace u02hs\n@Native(\"u02hs.getPoints\")\ninternal fun getPoints(): List<Point>\npublic fun ok(): Int = 2\n";
         // 注：Point 已删，直接测试合法 v2 编译（保留同名 struct 改成 internal class 则不能编译进 List）；此处用另一个模块保持引用旧声明
         (void)v2;
         YkSpace* sp = hosttest::newVmSpace();
         HOST_REQUIRE(hosttest::loadVm(sp, "u02hs", v1) == YK_OK);
-        const std::string v2Remove = "namespace u02hs\npublic struct Other(public val x: Int)\n@Native(\"u02hs.getPoints\")\nfun getPoints(): List<Other>\npublic fun ok(): Int = 2\n";
+        const std::string v2Remove = "namespace u02hs\npublic struct Other(public val x: Int)\n@Native(\"u02hs.getPoints\")\ninternal fun getPoints(): List<Other>\npublic fun ok(): Int = 2\n";
         const YkHostFuncSig oldSig{0u, 0u, nullptr, "std.List<u02hs.Point>"};
         HOST_REQUIRE(yk_space_bind_native(sp, "u02hs.getPoints", u02GetPoints, &oldSig) == YK_OK);
         HOST_EXPECT(hosttest::hotReplace(sp, "u02hs", v2Remove) != YK_OK, "U02 hot-replace rejects mismatched signature");
@@ -658,7 +659,7 @@ val ready = tick()
     // 7. 空数组元素为包含具体列表的值类型
     {
         const std::string wrapSrc = R"(namespace u02aw
-var calls: Int = 0
+internal var calls: Int = 0
 public fun count(): Int = calls
 public struct Wrap(public val xs: List<String>)
 public fun emptyWraps(): Array<Wrap> = emptyArray<Wrap>()

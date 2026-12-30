@@ -500,6 +500,7 @@ struct AstTypeDecl {
     uint64_t bodyTokenHash = 0;
     bool hasStrippedInitBlock = false;
     bool hasHiddenSealedSubtype = false;
+    uint64_t sealedHierarchyHash = 0;
     std::vector<uint8_t> hasStrippedSuperDelegates;
     std::vector<uint8_t> precomputedNeedsRuntimeType;
 };

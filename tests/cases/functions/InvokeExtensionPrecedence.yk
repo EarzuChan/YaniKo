@@ -1,64 +1,64 @@
-class Worker
+internal class Worker
 
-operator fun Worker.invoke(): Int = 2
-operator fun Worker.invoke(n: Int): Int = n + 1
-operator fun Worker.invoke(text: String): Int = 4
+internal operator fun Worker.invoke(): Int = 2
+internal operator fun Worker.invoke(n: Int): Int = n + 1
+internal operator fun Worker.invoke(text: String): Int = 4
 
-fun f(): Int = 42
-fun direct(f: Worker): Int = f()
-fun explicit(f: Worker): Int = f.invoke()
-fun fallback(f: Worker): Int = f(6)
+internal fun f(): Int = 42
+internal fun direct(f: Worker): Int = f()
+internal fun explicit(f: Worker): Int = f.invoke()
+internal fun fallback(f: Worker): Int = f(6)
 
-class Holder(val f: Worker) {
-    fun direct(): Int = f()
-    fun fallback(): Int = f("ok")
+internal class Holder(internal val f: Worker) {
+    internal fun direct(): Int = f()
+    internal fun fallback(): Int = f("ok")
 }
 
-class Screen {
-    fun f(n: Int = 3): Int = n + 10
-    fun direct(f: Worker): Int = f()
-    fun fallback(f: Worker): Int = f("ok")
+internal class Screen {
+    internal fun f(n: Int = 3): Int = n + 10
+    internal fun direct(f: Worker): Int = f()
+    internal fun fallback(f: Worker): Int = f("ok")
 }
 
-val global = Worker()
-fun global(): Int = 5
+internal val global = Worker()
+internal fun global(): Int = 5
 
-fun <T : AnyRef> generic(x: T): Int = 6
-fun byType(generic: Worker): Int = generic("x") * 10 + generic(9)
+internal fun <T : AnyRef> generic(x: T): Int = 6
+internal fun byType(generic: Worker): Int = generic("x") * 10 + generic(9)
 
-fun local(f: Worker): Int {
+internal fun local(f: Worker): Int {
     fun f(n: String): Int = 8
     return f("x") * 10 + f(2)
 }
 
-interface Task {
-    val pick: Worker
+internal interface Task {
+    internal val pick: Worker
 }
 
-class Pane(override val pick: Worker) : Task {
-    fun pick(s: String): Int = 6
-    fun implicit(): Int = pick(8)
+internal class Pane(internal override val pick: Worker) : Task {
+    internal fun pick(s: String): Int = 6
+    internal fun implicit(): Int = pick(8)
 }
 
-fun Pane.pick(): Int = 9
-fun Task.pick(): Int = 10
+internal fun Pane.pick(): Int = 9
+internal fun Task.pick(): Int = 10
 
-class Block {
-    companion {
-        fun op(s: String): Int = 20
-        fun <T : AnyRef> action(x: T): Int = 30
+internal class Block {
+    internal companion {
+        internal fun op(s: String): Int = 20
+        internal fun <T : AnyRef> action(x: T): Int = 30
     }
-    fun run(op: Worker, action: Worker): Int = op("a") + op(1) + action("b") + action(2)
+    internal fun run(op: Worker, action: Worker): Int = op("a") + op(1) + action("b") + action(2)
 }
 
-object Button
-operator fun Button.invoke(n: Int): Int = n
-fun Button(): Int = 17
+internal object Button
+internal operator fun Button.invoke(n: Int): Int = n
+internal fun Button(): Int = 17
 
-class Apply
-operator fun <T, R> Apply.invoke(vararg items: T, finish: (T) -> R): R = finish(items[0])
+internal class Apply
+internal operator fun <T, R> Apply.invoke(vararg items: T, finish: (T) -> R): R = finish(items[0])
 
-fun main() {
+internal fun main() {
     val worker = Worker()
     val screen = Screen()
     val holder = Holder(worker)

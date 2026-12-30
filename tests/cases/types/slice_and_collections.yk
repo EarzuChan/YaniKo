@@ -1,15 +1,15 @@
 // Slice<T>, MutableSlice<T>, *slice spread, for lowering, ArrayList/HashSet/HashMap upgrades
 
-struct Point2(var x: Int, var y: Int) {
-    mutating fun scale(k: Int) {
+internal struct Point2(internal var x: Int, internal var y: Int) {
+    internal mutating fun scale(k: Int) {
         x *= k
         y *= k
     }
 }
 
-fun packSliceArgs(vararg xs: Int): String = "${xs.size}:$xs"
+internal fun packSliceArgs(vararg xs: Int): String = "${xs.size}:$xs"
 
-fun main() {
+internal fun main() {
     // 1. Slice & MutableSlice zero-copy views, sub-slices, non-mutating set, element writeback
     val backing = arrayOf(10, 20, 30, 40, 50, 60)
     val ro = backing.asSlice(1, 4)

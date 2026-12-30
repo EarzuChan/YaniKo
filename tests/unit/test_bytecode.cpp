@@ -25,11 +25,11 @@ public class Item(public var count: Int, public var text: String) : Tag {
     public fun toString(): String = "Item(" + label() + ")"
 }
 
-object Reg {
-    var base: Int = 5
+internal object Reg {
+    internal var base: Int = 5
 }
 
-var gTotal: Int = 10
+internal var gTotal: Int = 10
 
 public fun main(): Int {
     val it: Tag = Item(Reg.base, "ok")
@@ -531,15 +531,15 @@ public fun runApp(): String {
         const std::string eqV1 = R"(
 namespace eq_mod
 
-fun eqTagA(x: String): Int = 10
-fun eqTagA(x: AnyRef): Int = 20
+internal fun eqTagA(x: String): Int = 10
+internal fun eqTagA(x: AnyRef): Int = 20
 
 public class SplitBox<T>(public val v: T) {
     public fun equals(other: SplitBox<T>): Boolean = eqTagA(v) == eqTagA(other.v)
 }
 
-var liveA: AnyRef? = null
-var liveB: AnyRef? = null
+internal var liveA: AnyRef? = null
+internal var liveB: AnyRef? = null
 
 public fun setupBoxes() {
     liveA = SplitBox<String>("hello")
@@ -551,15 +551,15 @@ public fun checkBoxesEqual(): Boolean = (liveA == liveB)
         const std::string eqV2ChangedKey = R"(
 namespace eq_mod
 
-fun eqTagB(x: String): Int = 10
-fun eqTagB(x: AnyRef): Int = 99
+internal fun eqTagB(x: String): Int = 10
+internal fun eqTagB(x: AnyRef): Int = 99
 
 public class SplitBox<T>(public val v: T) {
     public fun equals(other: SplitBox<T>): Boolean = eqTagB(v) == eqTagB(other.v)
 }
 
-var liveA: AnyRef? = null
-var liveB: AnyRef? = null
+internal var liveA: AnyRef? = null
+internal var liveB: AnyRef? = null
 
 public fun setupBoxes() {
     liveA = SplitBox<String>("hello")
@@ -573,8 +573,8 @@ namespace eq_mod
 
 public class MorphBox<T>(public val v: T)
 
-var heldShared: AnyRef? = null
-var heldErase: AnyRef? = null
+internal var heldShared: AnyRef? = null
+internal var heldErase: AnyRef? = null
 
 public fun initShared() {
     heldShared = MorphBox<String>("s")
@@ -586,15 +586,15 @@ public fun isHeldMorph(): Boolean = (heldShared != null && heldErase != null)
         const std::string splitV2FromShared = R"(
 namespace eq_mod
 
-fun morphKind(x: String): String = "str:" + x
-fun morphKind(x: AnyRef): String = "any"
+internal fun morphKind(x: String): String = "str:" + x
+internal fun morphKind(x: AnyRef): String = "any"
 
 public class MorphBox<T>(public val v: T) {
     public fun toString(): String = morphKind(v)
 }
 
-var heldShared: AnyRef? = null
-var heldErase: AnyRef? = null
+internal var heldShared: AnyRef? = null
+internal var heldErase: AnyRef? = null
 
 public fun initShared() {
     heldShared = MorphBox<String>("s")

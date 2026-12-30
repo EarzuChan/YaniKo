@@ -1,53 +1,53 @@
 /* Phase 3 空安全、可空类型、转型、智能转换与 lateinit 综合测试 */
 
-class Ping(var hits: Int) {
-    fun ping() {
+internal class Ping(internal var hits: Int) {
+    internal fun ping() {
         hits += 1
     }
 }
 
-struct Acc(var v: Int) {
-    mutating fun add(x: Int): Int {
+internal struct Acc(internal var v: Int) {
+    internal mutating fun add(x: Int): Int {
         v += x
         return v
     }
 }
 
-sealed interface Animal {
-    fun speak(): String
+internal sealed interface Animal {
+    internal fun speak(): String
 }
 
-class Dog(val name: String) : Animal {
-    override fun speak(): String = "woof:" + name
+internal class Dog(internal val name: String) : Animal {
+    internal override fun speak(): String = "woof:" + name
 }
 
-class Cat(val lives: Int) : Animal {
-    override fun speak(): String = "meow"
+internal class Cat(internal val lives: Int) : Animal {
+    internal override fun speak(): String = "meow"
 }
 
-class Holder {
-    lateinit var tag: String
+internal class Holder {
+    internal lateinit var tag: String
 
-    companion {
-        lateinit var shared: String
+    internal companion {
+        internal lateinit var shared: String
     }
 }
 
-lateinit var gLate: String
+internal lateinit var gLate: String
 
-var sideCalls = 0
-fun nextStr(ok: Boolean): String? {
+internal var sideCalls = 0
+internal fun nextStr(ok: Boolean): String? {
     sideCalls += 1
     return if (ok) "abcd" else null
 }
 
-fun propStep(x: Int?, trace: Ping): Int? {
+internal fun propStep(x: Int?, trace: Ping): Int? {
     defer { trace.hits += 10 }
     val v = x?
     return v * 2
 }
 
-fun inspectAnimal(a: Animal?): String {
+internal fun inspectAnimal(a: Animal?): String {
     if (a == null) {
         return "nil"
     }
@@ -60,7 +60,7 @@ fun inspectAnimal(a: Animal?): String {
     return "cat=${a.lives}"
 }
 
-fun testWhenAndBool(b: Boolean?, u: Unit?): String {
+internal fun testWhenAndBool(b: Boolean?, u: Unit?): String {
     val bs = when (b) {
         true -> "T"
         false -> "F"
@@ -73,7 +73,7 @@ fun testWhenAndBool(b: Boolean?, u: Unit?): String {
     return "$bs/$us"
 }
 
-fun main() {
+internal fun main() {
     // 1. 显式可空类型与 null 字面量（B4-3：Nothing? 不落地，需显式标注）
     val n: String? = null
     val optN: Int? = null

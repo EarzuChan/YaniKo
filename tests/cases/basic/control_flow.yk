@@ -1,12 +1,12 @@
-var sideCount = 0
+internal var sideCount = 0
 
-fun bump(ret: Boolean): Boolean {
+internal fun bump(ret: Boolean): Boolean {
     sideCount += 1
     println(sideCount)
     return ret
 }
 
-fun main() {
+internal fun main() {
     val a = if (false && bump(true)) 1 else 2
     println(a)
     val b = if (true || bump(false)) 3 else 4

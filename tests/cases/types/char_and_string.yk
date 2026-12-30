@@ -1,4 +1,4 @@
-fun main() {
+internal fun main() {
     val c1 = 'A'
     val c2 = Char(66)
     val c3 = c1 + 3

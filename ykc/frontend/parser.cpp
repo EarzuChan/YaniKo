@@ -962,6 +962,9 @@ void Parser::parsePropertyAccessors(const std::string& propName, AstVisibility p
             if (setter.present) {
                 m_diag.error(accLoc, "duplicate 'set' accessor on property '" + propName + "'");
             }
+            if (vis != propVis && (vis == AstVisibility::Public || propVis == AstVisibility::Private)) {
+                m_diag.error(accLoc, "setter visibility cannot be wider than property visibility");
+            }
             setter.present = true;
             setter.loc = accLoc;
             setter.hasExplicitVis = hasExplicitVis;
@@ -1734,6 +1737,9 @@ std::unique_ptr<AstStmt> Parser::parseStmt() {
     }
     if (looksLikeLocalDecl()) {
         DeclModifiers mods = parseDeclModifiers();
+        if (!mods.hasExplicitVis) {
+            mods.visibility = AstVisibility::Internal;
+        }
         if (match(TokenKind::KwVal) || match(TokenKind::KwVar)) {
             bool isValVar = (previous().kind == TokenKind::KwVal);
             auto stmt = parseVarOrDestructureStmt(isValVar, mods.isLateinit);
@@ -2648,6 +2654,7 @@ std::unique_ptr<AstExpr> Parser::parsePrimary() {
     if (match(TokenKind::KwObject)) {
         SourceLoc oLoc = previous().loc;
         DeclModifiers emptyMods;
+        emptyMods.visibility = AstVisibility::Internal;
         auto node = std::make_unique<AstExpr>();
         node->kind = AstExpr::Kind::ObjectExpr;
         node->loc = oLoc;

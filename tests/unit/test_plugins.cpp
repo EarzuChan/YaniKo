@@ -27,19 +27,19 @@ HirModule checkSource(const std::string& source, DiagnosticEngine& diag) {
 } // namespace
 
 YK_TEST(plugin_unused_template_diagnostics) {
-    const std::string source = "fun <T> dormant(x: T): Int = missing(x)\n";
+    const std::string source = "internal fun <T> dormant(x: T): Int = missing(x)\n";
     DiagnosticEngine unused("Probe.yk");
     auto mod = checkSource(source, unused);
     YK_ASSERT_FALSE(unused.hasErrors());
     YK_ASSERT_EQ(mod.templates.size(), 1u);
     YK_ASSERT_TRUE(mod.templates.front().instances.empty());
     DiagnosticEngine used("Probe.yk");
-    checkSource(source + "fun main(): Int = dormant(1)", used);
+    checkSource(source + "internal fun main(): Int = dormant(1)", used);
     YK_ASSERT_TRUE(used.hasErrors());
     YK_ASSERT_CONTAINS(used.items().front().message, "unresolved function 'missing'");
     YK_ASSERT_EQ(used.items().front().line, 1u);
     DiagnosticEngine early("Probe.yk");
-    checkSource("fun <T> invalid(): T = zeroed<T>()", early);
+    checkSource("internal fun <T> invalid(): T = zeroed<T>()", early);
     YK_ASSERT_TRUE(early.hasErrors());
     YK_ASSERT_CONTAINS(early.items().front().message, "zeroed");
 }
@@ -47,10 +47,10 @@ YK_TEST(plugin_unused_template_diagnostics) {
 YK_TEST(plugin_dependent_result_binding) {
     DiagnosticEngine diag("Probe.yk");
     auto mod = checkSource(R"(
-fun pick(x: Int): Int = 10
-fun pick(x: Long): String = "long"
-fun <T> route(x: T) = pick(x)
-fun main() {
+internal fun pick(x: Int): Int = 10
+internal fun pick(x: Long): String = "long"
+internal fun <T> route(x: T) = pick(x)
+internal fun main() {
     val i: Int = route(1)
     val s: String = route(2L)
 }
@@ -72,9 +72,9 @@ fun main() {
 
 YK_TEST(plugin_mixed_template_bindings) {
     const std::string source = R"(
-fun pick(x: String): Int = 1
-fun pick(x: Int): Int = 2
-fun <T> combine(x: T, n: Int): Int = pick(x) + pick(n) + pick(1)
+internal fun pick(x: String): Int = 1
+internal fun pick(x: Int): Int = 2
+internal fun <T> combine(x: T, n: Int): Int = pick(x) + pick(n) + pick(1)
 )";
     DiagnosticEngine diag("Mixed.yk");
     Lexer lexer(source, diag);
@@ -106,19 +106,19 @@ fun <T> combine(x: T, n: Int): Int = pick(x) + pick(n) + pick(1)
 
 YK_TEST(plugin_logical_invalidation) {
     const std::string source = R"(
-class Item
-fun pick(x: AnyRef): Int = 1
-fun pick(x: String): Int = 2
-fun pick(x: Int): Int = 3
-fun pick(x: Long): Int = 4
-fun <T : AnyRef> probe(x: T): Boolean = false
-fun <T : AnyRef> outer(x: T): Int {
+internal class Item
+internal fun pick(x: AnyRef): Int = 1
+internal fun pick(x: String): Int = 2
+internal fun pick(x: Int): Int = 3
+internal fun pick(x: Long): Int = 4
+internal fun <T : AnyRef> probe(x: T): Boolean = false
+internal fun <T : AnyRef> outer(x: T): Int {
     val tested = probe(x)
     return pick(x)
 }
-fun <T> route(x: T, y: T) = pick(x)
-fun <T> unused(x: T): Int = missing(x)
-fun main(): Int = outer("s") + outer(Item()) + route(1, 3) + route(2L, 4L)
+internal fun <T> route(x: T, y: T) = pick(x)
+internal fun <T> unused(x: T): Int = missing(x)
+internal fun main(): Int = outer("s") + outer(Item()) + route(1, 3) + route(2L, 4L)
 )";
     DiagnosticEngine diag("Probe.yk");
     Lexer lexer(source, diag);
@@ -220,10 +220,10 @@ fun main(): Int = outer("s") + outer(Item()) + route(1, 3) + route(2L, 4L)
 
 YK_TEST(plugin_reject_dependent_result) {
     const std::string source = R"(
-fun pick(x: Int): Int = 10
-fun pick(x: Long): String = "long"
-fun <T> route(x: T) = pick(x)
-fun main(): Int = route(1)
+internal fun pick(x: Int): Int = 10
+internal fun pick(x: Long): String = "long"
+internal fun <T> route(x: T) = pick(x)
+internal fun main(): Int = route(1)
 )";
     DiagnosticEngine diag("Probe.yk");
     Lexer lexer(source, diag);
@@ -282,7 +282,7 @@ public class Holder {
         return consumer.checkFiles({{"liba", "Lib.yk", true, true, &ast}, {"app", "Main.yk", false, true, &app}});
     };
     auto mod = use(R"(import liba.*
-fun main(): Int {
+internal fun main(): Int {
     val s = Holder().echo(identity("a"))
     return if (matches<String>(s)) value(identity(1)) else 0
 })");
@@ -304,17 +304,17 @@ fun main(): Int {
     }
     YK_ASSERT_EQ(imports, 3u);
     YK_ASSERT_EQ(local, 2u);
-    use("import liba.dormant\nfun main(): Int = dormant(\"a\")");
+    use("import liba.dormant\ninternal fun main(): Int = dormant(\"a\")");
     YK_ASSERT_TRUE(diag.hasErrors());
     YK_ASSERT_CONTAINS(diag.items().front().message, "unresolved function 'missing'");
 }
 
 YK_TEST(plugin_uninstantiated_owner) {
     const std::string source = R"(
-annotation class Mark(val key: String)
-class Never<T : AnyRef>(val value: T) {
+internal annotation class Mark(internal val key: String)
+internal class Never<T : AnyRef>(internal val value: T) {
     @Mark("unused")
-    fun answer(x: T): Int = 0
+    internal fun answer(x: T): Int = 0
 }
 )";
     DiagnosticEngine diag("Probe.yk");
@@ -353,17 +353,17 @@ class Never<T : AnyRef>(val value: T) {
 YK_TEST(plugin_owner_logical_results_and_sharing) {
     for (bool reverse : {false, true}) {
         std::string source = R"(
-class A
-class B
-class G<T : AnyRef>(val x:T) {
-    fun same() = x
+internal class A
+internal class B
+internal class G<T : AnyRef>(internal val x:T) {
+    internal fun same() = x
 }
-fun <T : AnyRef> echo(x:T) = x
-fun pick(x: A): Int = 1
-fun pick(x: B): Int = 2
+internal fun <T : AnyRef> echo(x:T) = x
+internal fun pick(x: A): Int = 1
+internal fun pick(x: B): Int = 2
 )";
-        auto a = "fun first(): Int = pick(echo(G(A()).same()))\n";
-        auto b = "fun second(): Int = pick(echo(G(B()).same()))\n";
+        auto a = "internal fun first(): Int = pick(echo(G(A()).same()))\n";
+        auto b = "internal fun second(): Int = pick(echo(G(B()).same()))\n";
         source += reverse ? b : a;
         source += reverse ? a : b;
         DiagnosticEngine diag("Probe.yk");
@@ -384,10 +384,10 @@ fun pick(x: B): Int = 2
 
 YK_TEST(plugin_binding_before_inline) {
     const std::string source = R"(
-inline fun <T> echo(x: T): T = x
-fun pick(x: Int): Int = x
-fun pick(x: String): Int = x.length
-fun main(): Int = pick(echo("abc"))
+internal inline fun <T> echo(x: T): T = x
+internal fun pick(x: Int): Int = x
+internal fun pick(x: String): Int = x.length
+internal fun main(): Int = pick(echo("abc"))
 )";
     DiagnosticEngine diag("Probe.yk");
     Lexer lexer(source, diag);
@@ -448,7 +448,7 @@ YK_TEST(plugin_handle_and_context_lifetime) {
         return 0;
     };
     YkPluginPass pass{YK_PLUGIN_ABI_VERSION, "demo", "change", callback, &state};
-    const std::string src = "fun main(): Int = 7";
+    const std::string src = "internal fun main(): Int = 7";
     YkSourceFile file{"Demo.yk", src.data(), src.size()};
     YkCompileModuleOptions options{"probe", &file, 1, nullptr, 0, YK_COMPILE_BYTECODE, YK_ARCH_X64};
     auto run = [&](int mode, std::string expected) {
@@ -541,7 +541,7 @@ YK_TEST(plugin_c11_registration) {
 
 YK_TEST(plugin_independent_contracts) {
     auto check = [](int value, bool extra, bool hidden, int impl) {
-        auto src = std::string("public fun source(): Int = 1\n") + (extra ? "fun unrelated(): Int = 5\n" : "") + "public fun work(x: Int): Int = x + " + std::to_string(impl) + "\n" +
+        auto src = std::string("public fun source(): Int = 1\n") + (extra ? "internal fun unrelated(): Int = 5\n" : "") + "public fun work(x: Int): Int = x + " + std::to_string(impl) + "\n" +
                    "public inline fun expand(): Int = 1\npublic fun <T> generic(x: T): Int = 1\n";
         DiagnosticEngine diag("Decl.yk");
         Lexer lexer(src, diag);
@@ -583,7 +583,7 @@ YK_TEST(plugin_independent_contracts) {
 
 YK_TEST(plugin_indirect_validation) {
     DiagnosticEngine diag("Probe.yk");
-    auto mod = checkSource("fun target(x: Int): Int = x\nfun caller(): Int = target(1)", diag);
+    auto mod = checkSource("internal fun target(x: Int): Int = x\ninternal fun caller(): Int = target(1)", diag);
     YK_ASSERT_FALSE(diag.hasErrors());
     for (auto& f : mod.functions)
         if (f.name == "target")
@@ -594,7 +594,7 @@ YK_TEST(plugin_indirect_validation) {
 
 YK_TEST(plugin_missing_inline_template) {
     DiagnosticEngine diag("Probe.yk");
-    auto mod = checkSource("inline fun leaf(): Int = 17\nfun caller(): Int = 0", diag);
+    auto mod = checkSource("internal inline fun leaf(): Int = 17\ninternal fun caller(): Int = 0", diag);
     YK_ASSERT_FALSE(diag.hasErrors());
     auto leaf = std::ranges::find(mod.functions, std::string("leaf"), &HirFunction::name);
     auto caller = std::ranges::find(mod.functions, std::string("caller"), &HirFunction::name);

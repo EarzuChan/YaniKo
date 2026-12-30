@@ -1,6 +1,6 @@
 namespace sync_calls
 
-fun step(x: Int): Int = x * 31 + 7
+internal fun step(x: Int): Int = x * 31 + 7
 
 public fun calls(n: Int): Int {
     var x = 1
@@ -12,4 +12,4 @@ public fun calls(n: Int): Int {
     return x
 }
 
-fun main(): Int = calls(1) - 38
+internal fun main(): Int = calls(1) - 38

@@ -11,7 +11,7 @@ namespace {
 const char* const kCtorSrc = R"(namespace host_k
 
 @Native("host_k.save")
-fun save(o: AnyRef)
+internal fun save(o: AnyRef)
 
 public class Node(public val id: Int) {
     public var label: String = "n"
@@ -29,11 +29,11 @@ public class Node(public val id: Int) {
         get() = id * 10
 }
 
-fun peek(n: Node): Int = n.id
+internal fun peek(n: Node): Int = n.id
 
 public class Sec(public val a: Int) {
     public var b: Int = 0
-    constructor(a: Int, b: Int) : this(a) {
+    internal constructor(a: Int, b: Int) : this(a) {
         save(this)
         this.b = b
         if (b < 0) {
@@ -48,7 +48,7 @@ public class Prop(public val x: Int) {
     public fun get(): Int = x + y
 }
 
-fun grab(p: Prop, x: Int): Int {
+internal fun grab(p: Prop, x: Int): Int {
     save(p)
     if (x < 0) {
         panic("property initializer failed")
@@ -56,11 +56,11 @@ fun grab(p: Prop, x: Int): Int {
     return 1
 }
 
-fun Node.ext(): Int = id
+internal fun Node.ext(): Int = id
 
-class Token(val n: Int)
-val valid = Token(8)
-class __Env_User(val n: Int) {
+internal class Token(internal val n: Int)
+internal val valid = Token(8)
+internal class __Env_User(internal val n: Int) {
     init {
         val __self = valid
         save(this)

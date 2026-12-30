@@ -1,18 +1,18 @@
-struct Vec2(val x: Double, var y: Double)
+internal struct Vec2(internal val x: Double, internal var y: Double)
 
-struct BoxedPair(val a: Int, val vec: Vec2, var note: String?)
+internal struct BoxedPair(internal val a: Int, internal val vec: Vec2, internal var note: String?)
 
-struct GenericWrap<T>(val value: T, var tag: Int)
+internal struct GenericWrap<T>(internal val value: T, internal var tag: Int)
 
-struct HasPriv(private val secret: Int, val shown: Int) {
-    companion {
-        fun makeZero(): HasPriv = zeroed()
+internal struct HasPriv(private val secret: Int, internal val shown: Int) {
+    internal companion {
+        internal fun makeZero(): HasPriv = zeroed()
     }
 
-    fun inspect(): String = "${secret}:${shown}"
+    internal fun inspect(): String = "${secret}:${shown}"
 }
 
-fun main() {
+internal fun main() {
     val i = zeroed<Int>()
     val l: Long = zeroed()
     val u: ULong = zeroed()

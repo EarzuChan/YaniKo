@@ -1,2 +1,2 @@
-val x = 10
-fun helper(): Int = x + 1
+internal val x = 10
+internal fun helper(): Int = x + 1

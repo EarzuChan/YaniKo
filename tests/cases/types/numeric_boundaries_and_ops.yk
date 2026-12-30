@@ -1,10 +1,10 @@
-const val STEP_ONE = 1
+internal const val STEP_ONE = 1
 
-fun takeOverload(x: Byte): String = "Byte"
-fun takeOverload(x: Int): String = "Int"
-fun takeOverload(x: Long): String = "Long"
+internal fun takeOverload(x: Byte): String = "Byte"
+internal fun takeOverload(x: Int): String = "Int"
+internal fun takeOverload(x: Long): String = "Long"
 
-fun main() {
+internal fun main() {
     // 边界常量与整数字面量
     val bMin: Byte = -128
     val bMax: Byte = Byte.MAX_VALUE

@@ -139,11 +139,11 @@ namespace j_aot
 
 import j_lib.*
 
-class MyWidget(public val tag: String) : Drawable {
+internal class MyWidget(public val tag: String) : Drawable {
     public override fun draw(): String = "W:" + tag
 }
 
-class OtherBox(public val id: Int)
+internal class OtherBox(public val id: Int)
 
 public fun probeAotMatch(matchSelf: Boolean): String {
     val w = MyWidget("ok")
@@ -345,7 +345,7 @@ YK_TEST(yani_run_watch_child_process_integration) {
     fs::path yaniExe = binDir / "yani.exe";
 
     // 1. --watch 与 --aot 组合必须被明确拒绝
-    writeLfFile(tmp.dir / "single.yk", "fun main() { println(\"hi\") }\n");
+    writeLfFile(tmp.dir / "single.yk", "internal fun main() { println(\"hi\") }\n");
     ProcOut rejectAot = runCmdCapture(L"\"" + yaniExe.wstring() + L"\" run --watch --aot \"" + (tmp.dir / "single.yk").wstring() + L"\"");
     YK_ASSERT_TRUE(rejectAot.exitCode != 0);
     YK_ASSERT_TRUE(rejectAot.err.find("--watch") != std::string::npos);
@@ -402,7 +402,7 @@ namespace w_app
 
 import w_lib.*
 
-fun main() {
+internal fun main() {
     println(stepAndFormat())
 }
 )";
