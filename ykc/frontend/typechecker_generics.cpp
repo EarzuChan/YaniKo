@@ -2378,6 +2378,17 @@ TypeId TypeChecker::instantiateGenericType(const std::string& baseName, const st
         }
         for (auto& sl : vim.slots) {
             projectArgumentDefaults(sl.argumentDefaults, viewTid, vim.allSupers);
+            for (auto& grant : sl.access.grants) {
+                if (!m_types.isValid(grant.ownerType)) {
+                    continue;
+                }
+                const auto* visDecl = m_interfaces.at(grant.ownerType).astDecl;
+                if (visDecl == &decl) {
+                    grant.ownerType = viewTid;
+                } else if (const auto visParent = std::ranges::find_if(vim.allSupers, [&](TypeId id) { return m_interfaces.at(id).astDecl == visDecl; }); visParent != vim.allSupers.end()) {
+                    grant.ownerType = *visParent;
+                }
+            }
             const auto* owner = m_interfaces.at(sl.declaringInterface).astDecl;
             if (owner == &decl) {
                 sl.declaringInterface = viewTid;
@@ -3846,19 +3857,32 @@ void TypeChecker::checkMemberOrCtorVisibility(const StructMeta& meta, const Func
         diagError(m_currentFile, loc, "type 'NativeCallback' has no accessible constructor");
         return;
     }
+    if (!sig.isCtor && !sig.access.empty()) {
+        checkAccessContract(sig.access, loc, label, sig.name, false);
+        return;
+    }
     if (sig.visibility == AstVisibility::Private) {
-        bool sameType = isSameOrNestedTypeAccess(meta.typeId);
+        TypeId accessOwner = (!sig.isCtor && m_types.isValid(sig.ownerStructType)) ? sig.ownerStructType : meta.typeId;
+        if (!sig.isCtor) {
+            if (auto it = meta.inheritedMembers.find(sig.id); it != meta.inheritedMembers.end() && m_types.isValid(it->second.iface)) {
+                accessOwner = it->second.iface;
+            }
+        }
+        bool sameType = isSameOrNestedTypeAccess(accessOwner);
         const FileScope* curFs = currentFileScope();
         // private top-level/nested class 的主构造器继承类本身的文件级可见性，同文件内允许构造
         bool sameFilePrimaryCtor = (sig.isCtor && sig.id == meta.primaryCtorFuncId && meta.visibility == AstVisibility::Private && curFs != nullptr && curFs->fileId == meta.ownerFileId);
         if (!sameType && !sameFilePrimaryCtor) {
             diagError(m_currentFile, loc, "cannot access private " + label);
         }
-    } else if (sig.visibility == AstVisibility::Internal && !meta.ownerModule.empty() && meta.ownerModule != m_moduleName) {
-        // 本模块实参的成员由本模块解析。依赖类型须按声明归属核对调用方，不能用特化体的生成位置判断
-        const FileScope* curFs = currentFileScope();
-        if (curFs != nullptr && meta.ownerModule != curFs->moduleName) {
-            diagError(m_currentFile, loc, "cannot access internal " + label + " from another module");
+    } else if (sig.visibility == AstVisibility::Internal) {
+        const std::string& accessMod = (!sig.isCtor && !sig.ownerModule.empty()) ? sig.ownerModule : meta.ownerModule;
+        if (!accessMod.empty() && accessMod != m_moduleName) {
+            // 本模块实参的成员由本模块解析。依赖类型须按声明归属核对调用方，不能用特化体的生成位置判断
+            const FileScope* curFs = currentFileScope();
+            if (curFs != nullptr && accessMod != curFs->moduleName) {
+                diagError(m_currentFile, loc, "cannot access internal " + label + " from another module");
+            }
         }
     }
     checkPublicInlineAccess(sig.visibility, sig.isPublishedApi, label, loc);

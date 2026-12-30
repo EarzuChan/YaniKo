@@ -108,6 +108,8 @@ class Output(e: Event<Int>) {
 )";
     assertCompileOkAndVerified(header + "Event<T>" + init, "sealed_initialized");
     assertCompileFails(header + "Event<Int>" + init, "must be initialized", "free_parameter_uninitialized");
+    assertCompileOkAndVerified("fun f(): Int {\n    sealed interface LocalTag\n    class Only : LocalTag\n    val t: LocalTag = Only()\n    return when (t) { is Only -> 1 }\n}", "local_sealed_exhaustive");
+    assertCompileFails("fun f(): Int {\n    sealed interface LocalTag\n    class A : LocalTag\n    class B : LocalTag\n    val t: LocalTag = A()\n    return when (t) { is A -> 1 }\n}", "non-exhaustive", "local_sealed_non_exhaustive");
 }
 
 YK_TEST(language_property_permissions) {
@@ -150,6 +152,9 @@ inline fun readImpl(x: Impl): Int = x.code
     assertCompileOkAndVerified("class Point(var x: Int)\nclass View { var p: Point = Point(1)\n private set }\nfun f(v: View) { v.p.x = 2 }", "reference_write");
     assertCompileFails("class C(internal val n: Int)\ninline fun f(c: C): Int = c.n", "public inline", "inline_field");
     assertCompileOkAndVerified("class C<T>(private val n: T) { fun read(other: C<Int>): Int = other.n }\nfun f(c: C<String>): Int = c.read(C(2))", "same_declaration");
+    assertCompileOkAndVerified("interface I<T> { private val secret: Int get() = 7\n fun readOther(other: I<Int>): Int = other.secret }\nclass C<T> : I<T>\nfun f(c: C<String>): Int = c.readOther(C<Int>())",
+                               "same_generic_interface_declaration");
+    assertCompileFails("fun f(): Nothing = zeroed<Nothing>()", "cannot be zero-initialized", "zeroed_nothing_diag");
 }
 
 YK_TEST(language_public_by_default) {
@@ -175,6 +180,173 @@ fun make(): Box = Box(1, 2)
     check("fun f(x: Box) { x.hidden = 3 }", "internal property");
     check("fun f(x: Box) { x.size = 3 }", "setter is internal");
     check("class Unused<T> : Event<T>", "another module");
+}
+
+YK_TEST(language_override_visibility) {
+    // 1. 方法、属性与 setter 分别检查：禁止收窄，允许放宽
+    assertCompileFails("interface I { fun f(): Int }\nclass C : I { internal override fun f(): Int = 1 }", "narrower visibility", "method_pub_to_int");
+    assertCompileFails("interface I { fun f(): Int }\nclass C : I { private override fun f(): Int = 1 }", "narrower visibility", "method_pub_to_priv");
+    assertCompileFails("internal interface I { internal fun f(): Int }\ninternal class C : I { private override fun f(): Int = 1 }", "narrower visibility", "method_int_to_priv");
+    assertCompileOkAndVerified("internal interface I { internal fun f(): Int }\ninternal class C : I { public override fun f(): Int = 1 }", "method_widen");
+
+    assertCompileFails("interface I { val x: Int }\nclass C(internal override val x: Int) : I", "narrower visibility", "prop_ctor_pub_to_int");
+    assertCompileFails("interface I { val x: Int }\nclass C : I { private override val x: Int = 1 }", "narrower visibility", "prop_pub_to_priv");
+    assertCompileFails("interface I { var x: Int }\nclass C : I { override var x: Int = 0\n private set }", "narrower visibility", "setter_pub_to_priv");
+    assertCompileFails("interface I { var x: Int }\nclass C : I { override var x: Int = 0\n internal set }", "narrower visibility", "setter_pub_to_int");
+    assertCompileFails("interface I { var x: Int\n internal set }\nclass C : I { override var x: Int = 0\n private set }", "narrower visibility", "setter_int_to_priv");
+    assertCompileOkAndVerified("interface I { var x: Int\n private set }\nclass C : I { override var x: Int = 0 }", "setter_widen_priv_to_pub");
+    assertCompileOkAndVerified("interface I { var x: Int\n internal set }\nclass C : I { override var x: Int = 0\n internal set }", "setter_same_internal");
+
+    // 2. val 重写为 var 时，新增 setter 可自行限制可见性
+    assertCompileOkAndVerified("interface I { val x: Int }\nclass C : I { override var x: Int = 1\n private set }", "val_to_var_priv_set_class");
+    assertCompileOkAndVerified("interface I { val x: Int }\ninterface Sub : I { override var x: Int\n private set }\nclass C : Sub { override var x: Int = 1\n private set }", "val_to_var_priv_set_iface");
+
+    // 3. 子接口重写与传递放宽后的下限保持
+    assertCompileFails("interface Base { fun f(): Int }\ninterface Sub : Base { internal override fun f(): Int }", "narrower visibility", "subiface_method_narrow");
+    assertCompileFails("interface Base { val x: Int }\ninterface Sub : Base { internal override val x: Int }", "narrower visibility", "subiface_prop_narrow");
+    assertCompileFails("interface Base { var x: Int }\ninterface Sub : Base { override var x: Int\n private set }", "narrower visibility", "subiface_setter_narrow");
+    assertCompileFails("internal interface Base { internal fun f(): Int }\ninterface Mid : Base { public override fun f(): Int }\ninternal interface Sub : Mid { internal override fun f(): Int }", "narrower visibility",
+                       "subiface_narrow_after_widen");
+    assertCompileOkAndVerified("internal interface Base { internal var x: Int\n private set }\ninterface Sub : Base { public override var x: Int\n internal set }\nclass C : Sub { override var x: Int = 0 }", "subiface_widen_chain");
+
+    // 4. 多接口继承须满足所有父声明权限要求（含默认实现与 by 委托）
+    const std::string multiMethod = "interface Left { internal fun f(): Int }\ninterface Right { public fun f(): Int }\n";
+    assertCompileFails(multiMethod + "class C : Left, Right { internal override fun f(): Int = 1 }", "narrower visibility", "multi_method_lr");
+    assertCompileFails(multiMethod + "class C : Right, Left { internal override fun f(): Int = 1 }", "narrower visibility", "multi_method_rl");
+    assertCompileOkAndVerified(multiMethod + "class C : Left, Right { public override fun f(): Int = 1 }", "multi_method_ok");
+
+    const std::string multiSetter = "interface Left { var x: Int\n private set }\ninterface Right { var x: Int\n internal set }\n";
+    assertCompileFails(multiSetter + "class C : Left, Right { override var x: Int = 0\n private set }", "narrower visibility", "multi_setter_narrow");
+    assertCompileOkAndVerified(multiSetter + "class C : Left, Right { override var x: Int = 0\n internal set }", "multi_setter_ok");
+
+    assertCompileFails("interface Left { internal fun f(): Int = 1 }\ninterface Right { public fun f(): Int }\nclass C : Left, Right", "narrower visibility", "multi_default_narrow");
+    assertCompileFails("interface Left { internal val x: Int get() = 1 }\ninterface Right { public val x: Int }\nclass C : Left, Right", "narrower visibility", "multi_default_prop_narrow");
+    assertCompileFails("interface Left { internal fun f(): Int }\ninterface Right { public fun f(): Int }\nclass Impl : Left { internal override fun f(): Int = 1 }\nclass C(l: Left) : Left by l, Right", "narrower visibility",
+                       "multi_delegate_narrow");
+    assertCompileOkAndVerified("interface Left { internal val x: Int }\ninterface Right { public val x: Int get() = 1 }\nclass C : Left, Right\nfun read(c: C): Int = c.x", "multi_default_wider_ok");
+
+    // 5. 泛型接口与泛型类（含未实例化模板）
+    assertCompileFails("interface Box<T> { fun get(): T }\ninterface Sub<U> : Box<U> { internal override fun get(): U }", "narrower visibility", "generic_subiface_uninstantiated");
+    assertCompileFails("interface Box<T> { var v: T }\nclass Impl<U>(v0: U) : Box<U> { override var v: U = v0\n private set }", "narrower visibility", "generic_class_setter_uninstantiated");
+    assertCompileFails("interface Box<T> { var v: T }\nclass Impl : Box<Int> { override var v: Int = 1\n internal set }", "narrower visibility", "generic_inst_setter_narrow");
+    assertCompileOkAndVerified("interface Box<T> { val v: T }\nclass Impl<U>(v0: U) : Box<U> { override var v: U = v0\n private set }\nfun f(): Int = Impl<Int>(3).v", "generic_val_to_var_priv_set");
+
+    // 6. 跨模块场景
+    const std::string lib = R"(
+namespace lib
+interface Api {
+    fun ping(): Int
+    var count: Int
+    val tag: String
+}
+)";
+    auto checkCross = [&](const std::string& source, const std::string& error) {
+        yk::DiagnosticEngine diag("App.yk");
+        checkWithStd("app", "App.yk", {{"lib", "Lib.yk", true, true, lib}, {"app", "App.yk", false, true, "import lib.*\n" + source}}, diag);
+        if (error.empty() && diag.hasErrors())
+            throw yk::test::TestFailure(diag.items().front().message);
+        if (!error.empty())
+            YK_ASSERT_TRUE(std::ranges::any_of(diag.items(), [&](const auto& item) { return item.message.find(error) != std::string::npos; }));
+    };
+    checkCross("class C : Api { internal override fun ping(): Int = 1\n override var count: Int = 0\n override val tag: String = \"a\" }", "narrower visibility");
+    checkCross("class C : Api { override fun ping(): Int = 1\n override var count: Int = 0\n private set\n override val tag: String = \"a\" }", "narrower visibility");
+    checkCross("interface Sub : Api { internal override val tag: String }", "narrower visibility");
+    checkCross("class C : Api { override fun ping(): Int = 1\n override var count: Int = 0\n override var tag: String = \"a\"\n private set }\nfun main(): Int = C().ping()", "");
+
+    // 7. 接口 private / internal 方法访问资格（显式调用、泛型上界、隐式接收者、方法引用、运算符、子类内部）
+    const std::string privIface = R"(
+interface SecretIface {
+    private fun secret(): Int = 7
+    private operator fun plus(n: Int): Int = n + 1
+    fun pub(): Int = secret()
+}
+class SecretImpl : SecretIface
+)";
+    assertCompileOkAndVerified(privIface + "fun ok(x: SecretIface): Int = x.pub()", "iface_private_internal_call_ok");
+    assertCompileFails(privIface + "fun bad(x: SecretIface): Int = x.secret()", "cannot access private method", "iface_private_explicit_call");
+    assertCompileFails(privIface + "fun <T : SecretIface> bad(x: T): Int = x.secret()\nfun call(): Int = bad(SecretImpl())", "cannot access private method", "iface_private_bound_call");
+    assertCompileFails(privIface + "fun SecretIface.bad(): Int = secret()", "cannot access private method", "iface_private_implicit_ext_call");
+    assertCompileFails(privIface + "fun bad(x: SecretIface): () -> Int = x::secret", "cannot access private method", "iface_private_bound_ref");
+    assertCompileFails(privIface + "fun bad(): (SecretIface) -> Int = SecretIface::secret", "cannot access private method", "iface_private_unbound_ref");
+    assertCompileFails(privIface + "fun bad(x: SecretIface): Int = x + 1", "operator", "iface_private_operator");
+    assertCompileFails("interface SecretIface { private fun secret(): Int = 7 }\nclass Leak : SecretIface { fun f(): Int = secret() }", "cannot access private", "iface_private_in_impl_class");
+    assertCompileFails("interface SecretIface { private fun secret(): Int = 7 }\nclass C : SecretIface\nfun bad(c: C): Int = c.secret()", "cannot access private", "iface_private_via_impl_class");
+
+    // 8. 子接口禁止用 val 重写父接口 var（含泛型）
+    assertCompileFails("interface Base { var x: Int }\ninterface Sub : Base { override val x: Int }", "cannot be overridden by 'val'", "subiface_var_to_val");
+    assertCompileFails("interface Base<T> { var x: T }\ninterface Sub<U> : Base<U> { override val x: U }", "cannot be overridden by 'val'", "generic_subiface_var_to_val");
+    assertCompileFails("interface Base { val x: Int }\ninterface Sub : Base { override val x: String }", "does not match interface", "subiface_prop_type_mismatch");
+
+    // 9. 多接口 by 委托顺序无关（A, B 与 B, A 结果完全一致）
+    const std::string abDecls = "interface A { internal fun f(): Int\n internal var p: Int }\ninterface B { public fun f(): Int\n public var p: Int }\n";
+    assertCompileOkAndVerified(abDecls + "interface SubAB : A, B\nclass Impl : SubAB { override fun f(): Int = 1\n override var p: Int = 2 }\nclass Wrap(s: SubAB) : SubAB by s\nfun run(): Int = Wrap(Impl()).f() + Wrap(Impl()).p",
+                               "delegate_merged_order_ab");
+    assertCompileOkAndVerified(abDecls + "interface SubBA : B, A\nclass Impl : SubBA { override fun f(): Int = 1\n override var p: Int = 2 }\nclass Wrap(s: SubBA) : SubBA by s\nfun run(): Int = Wrap(Impl()).f() + Wrap(Impl()).p",
+                               "delegate_merged_order_ba");
+    assertCompileFails(abDecls + "class ImplA : A { internal override fun f(): Int = 1\n internal override var p: Int = 2 }\nclass Wrap(a: A) : A by a, B", "narrower visibility", "delegate_narrow_order_ab");
+    assertCompileFails(abDecls + "class ImplA : A { internal override fun f(): Int = 1\n internal override var p: Int = 2 }\nclass Wrap(a: A) : B, A by a", "narrower visibility", "delegate_narrow_order_ba");
+
+    // 10. 多接口合并 public val 与 internal var：保留独立读写权限（模块内可读写，跨模块只读）
+    const std::string splitProp = R"(
+interface ReadPub { public val x: Int }
+interface WriteInt { internal var x: Int }
+interface MergedAB : ReadPub, WriteInt
+interface MergedBA : WriteInt, ReadPub
+class Store(override var x: Int) : MergedAB, MergedBA
+)";
+    assertCompileOkAndVerified(splitProp + "fun rw(a: MergedAB, b: MergedBA): Int { a.x = 10; b.x = 20; return a.x + b.x }", "merged_pub_val_int_var_same_module");
+
+    const std::string splitLib = R"(
+namespace lib
+interface ReadPub { public val x: Int }
+interface WriteInt { internal var x: Int }
+interface MergedAB : ReadPub, WriteInt
+interface MergedBA : WriteInt, ReadPub
+interface SecretApi { internal fun hidden(): Int = 9 }
+class Store(override var x: Int) : MergedAB, MergedBA, SecretApi
+fun makeAB(): MergedAB = Store(3)
+fun makeBA(): MergedBA = Store(4)
+fun makeSecret(): SecretApi = Store(5)
+)";
+    auto checkSplitCross = [&](const std::string& source, const std::string& error) {
+        yk::DiagnosticEngine diag("App.yk");
+        checkWithStd("app", "App.yk", {{"lib", "Lib.yk", true, true, splitLib}, {"app", "App.yk", false, true, "import lib.*\n" + source}}, diag);
+        if (error.empty() && diag.hasErrors())
+            throw yk::test::TestFailure(diag.items().front().message);
+        if (!error.empty())
+            YK_ASSERT_TRUE(std::ranges::any_of(diag.items(), [&](const auto& item) { return item.message.find(error) != std::string::npos; }));
+    };
+    checkSplitCross("fun main(): Int = makeAB().x + makeBA().x", "");
+    checkSplitCross("fun bad(m: MergedAB) { m.x = 1 }", "setter is internal");
+    checkSplitCross("fun bad(m: MergedBA) { m.x = 1 }", "setter is internal");
+    checkSplitCross("fun bad(s: SecretApi): Int = s.hidden()", "cannot access internal method");
+
+    // 11. 跨模块同级 internal 合并顺序无关 & by 委托保留原始模块归属
+    const std::string remoteLib = R"(
+namespace lib
+interface Remote {
+    internal fun f(): Int = 7
+    internal val x: Int get() = 7
+}
+class Impl : Remote
+fun getRemote(): Remote = Impl()
+)";
+    auto checkRemote = [&](const std::string& source, const std::string& error) {
+        yk::DiagnosticEngine diag("App.yk");
+        checkWithStd("app", "App.yk", {{"lib", "Lib.yk", true, true, remoteLib}, {"app", "App.yk", false, true, "import lib.*\n" + source}}, diag);
+        if (error.empty() && diag.hasErrors())
+            throw yk::test::TestFailure(diag.items().front().message);
+        if (!error.empty())
+            YK_ASSERT_TRUE(std::ranges::any_of(diag.items(), [&](const auto& item) { return item.message.find(error) != std::string::npos; }));
+    };
+    checkRemote("interface Local { internal fun f(): Int }\ninterface Both : Remote, Local\nclass Test : Both { override fun f(): Int = 7 }\nfun main(): Int { val t: Both = Test(); return t.f() }", "");
+    checkRemote("interface Local { internal fun f(): Int }\ninterface Both : Local, Remote\nclass Test : Both { override fun f(): Int = 7 }\nfun main(): Int { val t: Both = Test(); return t.f() }", "");
+    checkRemote("interface Local { internal val x: Int }\ninterface Both : Remote, Local\nclass Test : Both { override val x: Int = 7 }\nfun main(): Int { val t: Both = Test(); return t.x }", "");
+    checkRemote("interface Local { internal val x: Int }\ninterface Both : Local, Remote\nclass Test : Both { override val x: Int = 7 }\nfun main(): Int { val t: Both = Test(); return t.x }", "");
+    checkRemote("class Wrap(r: Remote) : Remote by r\nfun main(): Int = Wrap(getRemote()).f()", "cannot access internal method");
+    checkRemote("class Wrap(r: Remote) : Remote by r\nfun main(): Int = Wrap(getRemote()).x", "cannot access internal property");
+    checkRemote("interface Local { internal fun f(): Int }\nclass Wrap(r: Remote) : Remote by r, Local", "cannot satisfy 'internal' declaration");
+    checkRemote("class Sub : Remote { internal override fun f(): Int = 9 }", "cannot satisfy 'internal' declaration");
 }
 
 YK_TEST(suspend_structured_api_contracts) {

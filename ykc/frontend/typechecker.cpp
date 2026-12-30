@@ -826,6 +826,159 @@ void TypeChecker::interfaceContractError(TypeId owner, const std::string& file, 
     diagError(file, loc, std::move(message));
 }
 
+int TypeChecker::visibilityRank(AstVisibility vis) {
+    switch (vis) {
+    case AstVisibility::Private:
+        return 0;
+    case AstVisibility::Internal:
+        return 1;
+    case AstVisibility::Public:
+        return 2;
+    }
+    return 0;
+}
+
+AstVisibility TypeChecker::widerVisibility(AstVisibility a, AstVisibility b) {
+    return visibilityRank(a) >= visibilityRank(b) ? a : b;
+}
+
+bool TypeChecker::isVisibilityNarrower(AstVisibility actual, AstVisibility required) {
+    return visibilityRank(actual) < visibilityRank(required);
+}
+
+const char* TypeChecker::visibilityName(AstVisibility vis) {
+    switch (vis) {
+    case AstVisibility::Public:
+        return "public";
+    case AstVisibility::Internal:
+        return "internal";
+    case AstVisibility::Private:
+        return "private";
+    }
+    return "private";
+}
+
+AstVisibility TypeChecker::AccessContract::widestVisibility() const {
+    AstVisibility widest = AstVisibility::Private;
+    for (const auto& g : grants) {
+        widest = widerVisibility(widest, g.visibility);
+    }
+    return widest;
+}
+
+bool TypeChecker::AccessContract::anyPublishedInternal() const {
+    return std::ranges::any_of(grants, [](const AccessGrant& g) { return g.visibility == AstVisibility::Internal && g.isPublishedApi; });
+}
+
+std::string TypeChecker::accessGrantModule(const AccessGrant& grant) const {
+    if (!grant.ownerModule.empty()) {
+        return grant.ownerModule;
+    }
+    if (m_types.isValid(grant.ownerType)) {
+        if (auto it = m_interfaces.find(grant.ownerType); it != m_interfaces.end() && !it->second.ownerModule.empty()) {
+            return it->second.ownerModule;
+        }
+        if (auto it = m_structs.find(grant.ownerType); it != m_structs.end() && !it->second.ownerModule.empty()) {
+            return it->second.ownerModule;
+        }
+    }
+    return m_moduleName;
+}
+
+TypeChecker::AccessContract TypeChecker::makeAccessContract(AstVisibility visibility, TypeId ownerType, const std::string& ownerModule, bool isPublishedApi, uint32_t ownerFileId) const {
+    AccessContract contract;
+    AccessGrant grant;
+    grant.visibility = visibility;
+    grant.ownerType = ownerType;
+    grant.ownerModule = ownerModule;
+    grant.ownerFileId = ownerFileId;
+    grant.isPublishedApi = (visibility == AstVisibility::Internal && isPublishedApi);
+    addAccessGrant(contract, std::move(grant));
+    return contract;
+}
+
+void TypeChecker::addAccessGrant(AccessContract& contract, AccessGrant grant) const {
+    if (grant.visibility == AstVisibility::Public) {
+        contract.grants.clear();
+        contract.grants.push_back(AccessGrant{AstVisibility::Public, INVALID_TYPE_ID, "", 0u, false});
+        return;
+    }
+    if (std::ranges::any_of(contract.grants, [](const AccessGrant& g) { return g.visibility == AstVisibility::Public; })) {
+        return;
+    }
+    grant.ownerModule = accessGrantModule(grant);
+    grant.isPublishedApi = (grant.visibility == AstVisibility::Internal && grant.isPublishedApi);
+    if (grant.visibility == AstVisibility::Private) {
+        // 同模块的 internal 授权已经严格覆盖该模块内的 private 授权
+        if (std::ranges::any_of(contract.grants, [&](const AccessGrant& g) { return g.visibility == AstVisibility::Internal && g.ownerModule == grant.ownerModule; })) {
+            return;
+        }
+        for (const auto& g : contract.grants) {
+            if (g.visibility == AstVisibility::Private && g.ownerType == grant.ownerType && g.ownerModule == grant.ownerModule && g.ownerFileId == grant.ownerFileId) {
+                return;
+            }
+        }
+        contract.grants.push_back(std::move(grant));
+        return;
+    }
+    // Internal：按归属模块去重并合并 @PublishedApi，同时移除同模块内被支配的 private 授权
+    std::erase_if(contract.grants, [&](const AccessGrant& g) { return g.visibility == AstVisibility::Private && g.ownerModule == grant.ownerModule; });
+    for (auto& g : contract.grants) {
+        if (g.visibility == AstVisibility::Internal && g.ownerModule == grant.ownerModule) {
+            g.isPublishedApi |= grant.isPublishedApi;
+            return;
+        }
+    }
+    contract.grants.push_back(std::move(grant));
+}
+
+void TypeChecker::mergeAccessContracts(AccessContract& dst, const AccessContract& src) const {
+    for (const auto& g : src.grants) {
+        addAccessGrant(dst, g);
+    }
+}
+
+const TypeChecker::AccessGrant* TypeChecker::firstUncoveredAccessGrant(const AccessContract& actual, const AccessContract& required) const {
+    for (const auto& req : required.grants) {
+        const std::string reqMod = accessGrantModule(req);
+        const bool covered = std::ranges::any_of(actual.grants, [&](const AccessGrant& act) {
+            if (act.visibility == AstVisibility::Public) {
+                return true;
+            }
+            if (req.visibility == AstVisibility::Public) {
+                return false;
+            }
+            if (req.visibility == AstVisibility::Internal) {
+                return act.visibility == AstVisibility::Internal && accessGrantModule(act) == reqMod;
+            }
+            return act.visibility == AstVisibility::Internal || act.visibility == AstVisibility::Private;
+        });
+        if (!covered) {
+            return &req;
+        }
+    }
+    return nullptr;
+}
+
+bool TypeChecker::accessContractCovers(const AccessContract& actual, const AccessContract& required) const {
+    return firstUncoveredAccessGrant(actual, required) == nullptr;
+}
+
+void TypeChecker::checkOverrideAccess(TypeId owner, const std::string& file, SourceLoc loc, std::string_view kind, const std::string& name, const AccessContract& required, const AccessContract& actual) {
+    const AccessGrant* uncovered = firstUncoveredAccessGrant(actual, required);
+    if (!uncovered) {
+        return;
+    }
+    const AstVisibility actualWidest = actual.widestVisibility();
+    if (isVisibilityNarrower(actualWidest, uncovered->visibility)) {
+        interfaceContractError(owner, file, loc, "overriding " + std::string(kind) + " '" + name + "' cannot have narrower visibility '" + visibilityName(actualWidest) + "' than inherited '" + visibilityName(uncovered->visibility) + "'");
+    } else {
+        const std::string reqMod = accessGrantModule(*uncovered);
+        const std::string actMod = actual.empty() ? m_moduleName : accessGrantModule(actual.grants.front());
+        interfaceContractError(owner, file, loc, "overriding " + std::string(kind) + " '" + name + "' cannot satisfy 'internal' declaration from module '" + reqMod + "' with 'internal' declaration from module '" + actMod + "'");
+    }
+}
+
 void TypeChecker::checkOverrideReturn(TypeId owner, const std::string& file, const AstFuncDecl& method, TypeId expected, TypeId actual) {
     if (m_types.isValid(expected) && m_types.isValid(actual) && expected != actual)
         interfaceContractError(owner, file, method.loc, "return type of overriding method '" + method.name + "' must match the interface exactly: expected '" + m_types.nameOf(expected) + "', got '" + m_types.nameOf(actual) + "'");
@@ -872,16 +1025,86 @@ const TypeChecker::InterfaceMethodSig* TypeChecker::interfaceDefaultMethod(const
     return nullptr;
 }
 
-const TypeChecker::PropMeta* TypeChecker::interfaceProperty(TypeId type, const std::string& name) const {
-    const auto& iface = m_interfaces.at(type);
-    if (auto it = iface.abstractProps.find(name); it != iface.abstractProps.end())
-        return &it->second;
-    for (TypeId id : iface.allSupers) {
-        const auto& parent = m_interfaces.at(id);
-        if (auto it = parent.abstractProps.find(name); it != parent.abstractProps.end())
-            return &it->second;
+std::optional<TypeChecker::InterfacePropView> TypeChecker::interfaceProperty(TypeId type, const std::string& name) const {
+    if (!m_types.isValid(type) || !m_interfaces.contains(type)) {
+        return std::nullopt;
     }
-    return nullptr;
+    const auto& iface = m_interfaces.at(type);
+    if (m_types.get(type).isIntersectionBound) {
+        std::optional<InterfacePropView> merged;
+        for (TypeId bound : iface.directSupers) {
+            auto cand = interfaceProperty(bound, name);
+            if (!cand) {
+                continue;
+            }
+            if (!merged) {
+                merged = std::move(cand);
+                continue;
+            }
+            mergeAccessContracts(merged->getterAccess, cand->getterAccess);
+            merged->visibility = merged->getterAccess.widestVisibility();
+            merged->isPublishedApi = merged->getterAccess.anyPublishedInternal();
+            if (!cand->isVal) {
+                if (merged->isVal) {
+                    merged->isVal = false;
+                    merged->setterAccess = cand->setterAccess;
+                    merged->setDispatchIface = cand->setDispatchIface;
+                    merged->setDispatchSlot = cand->setDispatchSlot;
+                } else {
+                    mergeAccessContracts(merged->setterAccess, cand->setterAccess);
+                }
+                merged->setterVisibility = merged->setterAccess.widestVisibility();
+                merged->setterPublishedApi = merged->setterAccess.anyPublishedInternal();
+            }
+        }
+        return merged;
+    }
+    // 直接从合并后的接口槽独立组装读/写视图，保留完整访问契约，避免多继承顺序与单祖先归属分叉
+    const InterfaceSlotSpec* getSlot = nullptr;
+    const InterfaceSlotSpec* setSlot = nullptr;
+    for (const auto& sl : iface.slots) {
+        if (sl.name != name) {
+            continue;
+        }
+        if (sl.kind == InterfaceSlotSpec::Kind::PropGet && !getSlot) {
+            getSlot = &sl;
+        } else if (sl.kind == InterfaceSlotSpec::Kind::PropSet && !setSlot) {
+            setSlot = &sl;
+        }
+    }
+    if (!getSlot) {
+        return std::nullopt;
+    }
+    InterfacePropView view;
+    view.name = name;
+    view.type = getSlot->returnType;
+    view.getterAccess = getSlot->access;
+    view.visibility = view.getterAccess.widestVisibility();
+    view.isPublishedApi = view.getterAccess.anyPublishedInternal();
+    view.declaringInterface = getSlot->declaringInterface;
+    view.getDispatchIface = getSlot->declaringInterface;
+    view.getDispatchSlot = getSlot->declarationSlot;
+    const auto& declProps = m_interfaces.at(getSlot->declaringInterface).abstractProps;
+    if (auto it = declProps.find(name); it != declProps.end()) {
+        view.loc = it->second.loc;
+        view.symType = it->second.symType;
+    }
+    if (setSlot) {
+        view.isVal = false;
+        view.setterAccess = setSlot->access;
+        view.setterVisibility = view.setterAccess.widestVisibility();
+        view.setterPublishedApi = view.setterAccess.anyPublishedInternal();
+        view.setterInterface = setSlot->declaringInterface;
+        view.setDispatchIface = setSlot->declaringInterface;
+        view.setDispatchSlot = setSlot->declarationSlot;
+    } else {
+        view.isVal = true;
+        view.setterAccess = view.getterAccess;
+        view.setterVisibility = view.visibility;
+        view.setterPublishedApi = view.isPublishedApi;
+        view.setterInterface = view.declaringInterface;
+    }
+    return view;
 }
 
 void TypeChecker::collectInterfaceMethods(TypeId type, const std::string& name, std::vector<const InterfaceSlotSpec*>& candidates) const {
@@ -3091,44 +3314,36 @@ TypeChecker::OperatorMatch TypeChecker::lookupOperatorMethod(TypeId recvType, co
             }
         }
     } else if (k == TypeKind::Interface) {
-        auto iit = m_interfaces.find(recvType);
-        if (iit != m_interfaces.end()) {
-            auto tryList = [&](const std::vector<InterfaceMethodSig>& list) -> bool {
-                for (const auto& ms : list) {
-                    if (ms.name != opName || !ms.isOperator) {
-                        continue;
-                    }
-                    if (ms.paramTypes.size() != argTypes.size()) {
-                        continue;
-                    }
-                    bool ok = true;
-                    for (size_t ai = 0; ai < argTypes.size(); ++ai) {
-                        if (m_types.isValid(argTypes[ai]) && !m_types.isSubtype(argTypes[ai], ms.paramTypes[ai])) {
-                            ok = false;
-                            break;
-                        }
-                    }
-                    if (ok) {
-                        res.found = true;
-                        res.isVirtual = true;
-                        res.ifaceHash = m_types.get(ms.declaringInterface).typeHash;
-                        res.slotIdx = ms.slotIdx;
-                        res.returnType = ms.returnType;
-                        res.paramTypes = ms.paramTypes;
-                        res.paramNames = ms.paramNames;
-                        res.paramDefaults = ms.paramDefaults;
-                        return true;
-                    }
-                }
-                return false;
-            };
-            if (tryList(iit->second.abstractMethods)) {
-                return res;
+        std::vector<const InterfaceSlotSpec*> cands;
+        collectInterfaceMethods(recvType, opName, cands);
+        const FileScope* caller = currentFileScope();
+        for (const auto* sl : cands) {
+            if (!sl->isOperator || sl->paramTypes.size() != argTypes.size()) {
+                continue;
             }
-            for (TypeId sup : iit->second.allSupers) {
-                if (tryList(m_interfaces[sup].abstractMethods)) {
-                    return res;
+            if (!canAccessContract(sl->access, caller, m_state.inPublicInline)) {
+                continue;
+            }
+            bool ok = true;
+            for (size_t ai = 0; ai < argTypes.size(); ++ai) {
+                if (m_types.isValid(argTypes[ai]) && !m_types.isSubtype(argTypes[ai], sl->paramTypes[ai])) {
+                    ok = false;
+                    break;
                 }
+            }
+            if (ok) {
+                const auto* ms = slotMethod(*sl);
+                res.found = true;
+                res.isVirtual = true;
+                res.ifaceHash = m_types.get(sl->declaringInterface).typeHash;
+                res.slotIdx = sl->declarationSlot;
+                res.returnType = sl->returnType;
+                res.paramTypes = sl->paramTypes;
+                if (ms) {
+                    res.paramNames = ms->paramNames;
+                    res.paramDefaults = ms->paramDefaults;
+                }
+                return res;
             }
         }
     }
@@ -3230,36 +3445,29 @@ TypeChecker::OperatorMatch TypeChecker::lookupInfixMethod(TypeId recvType, const
             }
         }
     } else if (k == TypeKind::Interface) {
-        auto iit = m_interfaces.find(recvType);
-        if (iit != m_interfaces.end()) {
-            auto tryList = [&](const std::vector<InterfaceMethodSig>& list) -> bool {
-                for (const auto& ms : list) {
-                    if (ms.name != infixName || !ms.isInfix || ms.paramTypes.size() != 1u) {
-                        continue;
-                    }
-                    if (m_types.isValid(rhsType) && !m_types.isSubtype(rhsType, ms.paramTypes[0])) {
-                        continue;
-                    }
-                    res.found = true;
-                    res.isVirtual = true;
-                    res.ifaceHash = m_types.get(ms.declaringInterface).typeHash;
-                    res.slotIdx = ms.slotIdx;
-                    res.returnType = ms.returnType;
-                    res.paramTypes = ms.paramTypes;
-                    res.paramNames = ms.paramNames;
-                    res.paramDefaults = ms.paramDefaults;
-                    return true;
-                }
-                return false;
-            };
-            if (tryList(iit->second.abstractMethods)) {
-                return res;
+        std::vector<const InterfaceSlotSpec*> cands;
+        collectInterfaceMethods(recvType, infixName, cands);
+        const FileScope* caller = currentFileScope();
+        for (const auto* sl : cands) {
+            const auto* ms = slotMethod(*sl);
+            if (!ms || !ms->isInfix || sl->paramTypes.size() != 1u) {
+                continue;
             }
-            for (TypeId sup : iit->second.allSupers) {
-                if (tryList(m_interfaces[sup].abstractMethods)) {
-                    return res;
-                }
+            if (!canAccessContract(sl->access, caller, m_state.inPublicInline)) {
+                continue;
             }
+            if (m_types.isValid(rhsType) && !m_types.isSubtype(rhsType, sl->paramTypes[0])) {
+                continue;
+            }
+            res.found = true;
+            res.isVirtual = true;
+            res.ifaceHash = m_types.get(sl->declaringInterface).typeHash;
+            res.slotIdx = sl->declarationSlot;
+            res.returnType = sl->returnType;
+            res.paramTypes = sl->paramTypes;
+            res.paramNames = ms->paramNames;
+            res.paramDefaults = ms->paramDefaults;
+            return res;
         }
     }
     // 查找外围接收者的成员扩展 infix fun（由内向外）
@@ -4215,48 +4423,101 @@ bool TypeChecker::canAccessProperty(AstVisibility visibility, TypeId owner, cons
     return (module.empty() ? m_moduleName : module) == callerModule && (visibility != AstVisibility::Private || (caller && caller->fileId == fileId));
 }
 
-void TypeChecker::checkPropertyAccess(const PropertyAccess& prop, TypeId owner, const std::string& module, const SourceLoc& loc, bool write, uint32_t fileId) {
+bool TypeChecker::canAccessGrant(const AccessGrant& grant, const FileScope* caller) const {
+    return canAccessProperty(grant.visibility, grant.ownerType, accessGrantModule(grant), caller, grant.ownerFileId);
+}
+
+bool TypeChecker::canAccessContract(const AccessContract& contract, const FileScope* caller, bool requirePublicInline) const {
+    return std::ranges::any_of(contract.grants, [&](const AccessGrant& g) { return canAccessGrant(g, caller) && (!requirePublicInline || visibleInPublicInline(g.visibility, g.isPublishedApi)); });
+}
+
+void TypeChecker::checkAccessContract(const AccessContract& contract, const SourceLoc& loc, const std::string& diagTarget, const std::string& name, bool isSetter) {
     const auto* caller = currentFileScope();
-    auto accessible = [&](AstVisibility visibility, TypeId iface) {
-        if (m_types.isValid(iface))
-            return canAccessProperty(visibility, iface, m_interfaces.at(iface).ownerModule, caller);
-        return canAccessProperty(visibility, owner, module, caller, fileId);
+    const AstVisibility widest = contract.widestVisibility();
+    if (!canAccessContract(contract, caller, false)) {
+        if (isSetter) {
+            diagError(m_currentFile, loc, "cannot assign to property '" + name + "': setter is " + visibilityName(widest));
+        } else {
+            diagError(m_currentFile, loc, "cannot access " + std::string(visibilityName(widest)) + " " + diagTarget);
+        }
+        return;
+    }
+    if (m_state.inPublicInline && !canAccessContract(contract, caller, true)) {
+        checkPublicInlineAccess(widest, false, name, loc);
+    }
+}
+
+void TypeChecker::checkPropertyAccess(const PropertyAccess& prop, TypeId owner, const std::string& module, const SourceLoc& loc, bool write, uint32_t fileId) {
+    auto resolveContract = [&](const AccessContract& explicitContract, AstVisibility vis, TypeId iface, bool published) -> AccessContract {
+        if (!explicitContract.empty()) {
+            return explicitContract;
+        }
+        if (m_types.isValid(iface)) {
+            return makeAccessContract(vis, iface, m_interfaces.at(iface).ownerModule, published);
+        }
+        return makeAccessContract(vis, owner, module, published, fileId);
     };
-    if (!accessible(prop.visibility, prop.declaringInterface)) {
-        const char* visibility = prop.visibility == AstVisibility::Private ? "private" : "internal";
-        diagError(m_currentFile, loc, std::string("cannot access ") + visibility + " property '" + prop.name + "'");
+    const AccessContract getter = resolveContract(prop.getterAccess, prop.visibility, prop.declaringInterface, prop.isPublishedApi);
+    const auto* caller = currentFileScope();
+    if (!canAccessContract(getter, caller, false)) {
+        diagError(m_currentFile, loc, "cannot access " + std::string(visibilityName(getter.widestVisibility())) + " property '" + prop.name + "'");
         return;
     }
     const bool setter = write && !prop.isVal;
-    if (setter && !accessible(prop.setterVisibility, prop.setterInterface)) {
-        const char* visibility = prop.setterVisibility == AstVisibility::Private ? "private" : "internal";
-        diagError(m_currentFile, loc, "cannot assign to property '" + prop.name + "': setter is " + visibility);
+    if (setter) {
+        const bool setPub = prop.setterPublishedApi || (prop.setterInterface == prop.declaringInterface && prop.isPublishedApi);
+        const AccessContract setContract = resolveContract(prop.setterAccess, prop.setterVisibility, prop.setterInterface, setPub);
+        checkAccessContract(setContract, loc, "property '" + prop.name + "'", prop.name, true);
         return;
     }
-    const bool published = setter && prop.setterInterface != prop.declaringInterface ? m_interfaces.at(prop.setterInterface).abstractProps.at(prop.name).isPublishedApi : prop.isPublishedApi;
-    checkPublicInlineAccess(setter ? prop.setterVisibility : prop.visibility, published, prop.name, loc);
+    if (m_state.inPublicInline && !canAccessContract(getter, caller, true)) {
+        checkPublicInlineAccess(getter.widestVisibility(), false, prop.name, loc);
+    }
+}
+
+bool TypeChecker::canAccessInterfaceSlot(const InterfaceSlotSpec& slot, const FileScope* caller) const {
+    return canAccessContract(slot.access, caller, false);
+}
+
+void TypeChecker::checkInterfaceSlotAccess(const InterfaceSlotSpec& slot, const SourceLoc& loc, std::string_view kindLabel) {
+    checkAccessContract(slot.access, loc, std::string(kindLabel) + " '" + slot.name + "'", slot.name, false);
 }
 
 bool TypeChecker::isSameOrNestedTypeAccess(TypeId ownerType) const {
     if (!m_types.isValid(ownerType)) {
         return false;
     }
+    const AstTypeDecl* ownerDecl = nullptr;
+    if (auto sit = m_structs.find(ownerType); sit != m_structs.end()) {
+        ownerDecl = sit->second.astDecl;
+    } else if (auto iit = m_interfaces.find(ownerType); iit != m_interfaces.end()) {
+        ownerDecl = iit->second.astDecl;
+    }
     TypeId cur = m_state.currentStructType;
     while (m_types.isValid(cur)) {
         if (cur == ownerType) {
             return true;
         }
-        auto sit = m_structs.find(cur);
-        if (sit == m_structs.end()) {
-            break;
+        if (auto sit = m_structs.find(cur); sit != m_structs.end()) {
+            // 同一泛型声明的不同实参共享词法访问资格
+            if (ownerDecl && sit->second.astDecl == ownerDecl)
+                return true;
+            if (sit->second.companionTypeId == ownerType || sit->second.outerTypeId == ownerType) {
+                return true;
+            }
+            cur = sit->second.outerTypeId;
+            continue;
         }
-        // 同一泛型声明的不同实参共享词法访问资格
-        if (auto owner = m_structs.find(ownerType); owner != m_structs.end() && owner->second.astDecl && sit->second.astDecl == owner->second.astDecl)
-            return true;
-        if (sit->second.companionTypeId == ownerType || sit->second.outerTypeId == ownerType) {
-            return true;
+        if (auto iit = m_interfaces.find(cur); iit != m_interfaces.end()) {
+            if (ownerDecl && iit->second.astDecl == ownerDecl)
+                return true;
+            if (iit->second.companionTypeId == ownerType || iit->second.outerTypeId == ownerType) {
+                return true;
+            }
+            cur = iit->second.outerTypeId;
+            continue;
         }
-        cur = sit->second.outerTypeId;
+        break;
     }
     return false;
 }
@@ -4914,6 +5175,12 @@ void TypeChecker::resolveSupertypesAndCheckInterfaces(HirModule& mod) {
             if (!seenSub) {
                 supSubList.push_back(iid);
             }
+            // 局部密封接口不在模块类型路径表中，登记直接子接口时补充声明边
+            if (const auto& supIm = m_interfaces[supId]; supIm.isSealed && supIm.astDecl && im2.astDecl && !m_sealedHashes.contains(supIm.astDecl)) {
+                auto& edges = m_sealedChildren[supIm.astDecl];
+                if (std::ranges::none_of(edges, [&](const SealedEdge& e) { return e.child == im2.astDecl; }))
+                    edges.push_back(SealedEdge{im2.astDecl, {}, {}});
+            }
         }
     }
 
@@ -5058,8 +5325,12 @@ void TypeChecker::resolveSupertypesAndCheckInterfaces(HirModule& mod) {
                 } else {
                     auto& dstSlot = im.slots[static_cast<size_t>(exIdx)];
                     dstSlot.isOperator |= s.isOperator;
+                    mergeAccessContracts(dstSlot.access, s.access);
                     if (dstSlot.isSuspend != s.isSuspend)
                         diagError(im.sourceFile, ast.loc, "incompatible inherited suspend contracts for '" + s.name + "'");
+                    if (s.kind == InterfaceSlotSpec::Kind::PropGet && m_types.isValid(dstSlot.returnType) && m_types.isValid(s.returnType) && dstSlot.returnType != s.returnType) {
+                        interfaceContractError(iid, im.sourceFile, ast.loc, "incompatible inherited property types for '" + s.name + "': '" + m_types.nameOf(dstSlot.returnType) + "' and '" + m_types.nameOf(s.returnType) + "'");
+                    }
                     if (s.kind == InterfaceSlotSpec::Kind::Method) {
                         mergeInterfaceContract(iid, im.sourceFile, ast.loc, dstSlot.returnType, dstSlot.argumentDefaults, s);
                         const auto* prior = slotMethod(dstSlot);
@@ -5128,6 +5399,7 @@ void TypeChecker::resolveSupertypesAndCheckInterfaces(HirModule& mod) {
             pm.visibility = f.visibility;
             pm.isPublishedApi = hasPublishedApiAnnotation(f.annotations, f.visibility, im.sourceFile);
             pm.setterVisibility = f.setter.present ? f.setter.visibility : f.visibility;
+            pm.setterPublishedApi = (pm.setterVisibility == AstVisibility::Internal && pm.isPublishedApi);
             pm.isVal = f.isVal;
             pm.isOverride = f.isOverride;
             pm.type = pt;
@@ -5136,12 +5408,31 @@ void TypeChecker::resolveSupertypesAndCheckInterfaces(HirModule& mod) {
             pm.astField = &f;
             pm.declaringInterface = iid;
             pm.setterInterface = iid;
+            const AccessContract ownGetAccess = makeAccessContract(pm.visibility, iid, im.ownerModule, pm.isPublishedApi);
             int32_t getIdx = findSlotIn(im.slots, InterfaceSlotSpec::Kind::PropGet, f.name, {});
             if (getIdx < 0) {
                 getIdx = static_cast<int32_t>(im.slots.size());
-                im.slots.push_back(InterfaceSlotSpec{InterfaceSlotSpec::Kind::PropGet, f.name, iid, {}, pt, static_cast<uint32_t>(getIdx)});
+                InterfaceSlotSpec spec{InterfaceSlotSpec::Kind::PropGet, f.name, iid, {}, pt, static_cast<uint32_t>(getIdx)};
+                spec.access = ownGetAccess;
+                im.slots.push_back(std::move(spec));
                 im.slotParamSymTypes.push_back({});
                 im.slotRetSymTypes.push_back(ptSym);
+            } else {
+                auto& existing = im.slots[static_cast<size_t>(getIdx)];
+                if (existing.declaringInterface != iid) {
+                    if (m_types.isValid(pt) && m_types.isValid(existing.returnType) && pt != existing.returnType) {
+                        interfaceContractError(iid, im.sourceFile, f.loc, "type of overriding property '" + f.name + "' does not match interface '" + m_types.nameOf(existing.declaringInterface) + "'");
+                    }
+                    checkOverrideAccess(iid, im.sourceFile, f.loc, "property", f.name, existing.access, ownGetAccess);
+                    if (accessContractCovers(ownGetAccess, existing.access)) {
+                        existing.access = ownGetAccess;
+                    } else {
+                        mergeAccessContracts(existing.access, ownGetAccess);
+                    }
+                }
+            }
+            if (f.isVal && std::ranges::any_of(im.slots, [&](const InterfaceSlotSpec& s) { return s.kind == InterfaceSlotSpec::Kind::PropSet && s.name == f.name && s.declaringInterface != iid; })) {
+                interfaceContractError(iid, im.sourceFile, f.loc, "interface 'var' property '" + f.name + "' cannot be overridden by 'val'");
             }
             pm.slotIdxGet = static_cast<uint32_t>(getIdx);
             im.slots[getIdx].declaringInterface = iid;
@@ -5181,12 +5472,32 @@ void TypeChecker::resolveSupertypesAndCheckInterfaces(HirModule& mod) {
             }
             if (!f.isVal) {
                 std::vector<TypeId> setParams = {pt};
-                int32_t setIdx = findSlotIn(im.slots, InterfaceSlotSpec::Kind::PropSet, f.name, setParams);
+                int32_t setIdx = -1;
+                for (size_t si = 0; si < im.slots.size(); ++si) {
+                    if (im.slots[si].kind == InterfaceSlotSpec::Kind::PropSet && im.slots[si].name == f.name) {
+                        setIdx = static_cast<int32_t>(si);
+                        break;
+                    }
+                }
+                const AccessContract ownSetAccess = makeAccessContract(pm.setterVisibility, iid, im.ownerModule, pm.setterPublishedApi);
                 if (setIdx < 0) {
                     setIdx = static_cast<int32_t>(im.slots.size());
-                    im.slots.push_back(InterfaceSlotSpec{InterfaceSlotSpec::Kind::PropSet, f.name, iid, setParams, m_types.unitType(), static_cast<uint32_t>(setIdx)});
+                    InterfaceSlotSpec spec{InterfaceSlotSpec::Kind::PropSet, f.name, iid, setParams, m_types.unitType(), static_cast<uint32_t>(setIdx)};
+                    spec.access = ownSetAccess;
+                    im.slots.push_back(std::move(spec));
                     im.slotParamSymTypes.push_back({ptSym});
                     im.slotRetSymTypes.push_back(concreteSym(m_types.unitType()));
+                } else {
+                    auto& existing = im.slots[static_cast<size_t>(setIdx)];
+                    if (existing.declaringInterface != iid) {
+                        const SourceLoc setLoc = f.setter.present ? f.setter.loc : f.loc;
+                        checkOverrideAccess(iid, im.sourceFile, setLoc, "property setter", f.name, existing.access, ownSetAccess);
+                        if (accessContractCovers(ownSetAccess, existing.access)) {
+                            existing.access = ownSetAccess;
+                        } else {
+                            mergeAccessContracts(existing.access, ownSetAccess);
+                        }
+                    }
                 }
                 pm.slotIdxSet = static_cast<uint32_t>(setIdx);
                 im.slots[setIdx].declaringInterface = iid;
@@ -5198,7 +5509,7 @@ void TypeChecker::resolveSupertypesAndCheckInterfaces(HirModule& mod) {
                     ssig.name = m_types.get(iid).mangleName + ".<set-" + f.name + ">$default";
                     ssig.sourceFile = im.sourceFile;
                     ssig.visibility = pm.setterVisibility;
-                    ssig.isPublishedApi = pm.isPublishedApi;
+                    ssig.isPublishedApi = (pm.setterVisibility == AstVisibility::Internal && pm.isPublishedApi);
                     ssig.isClassMethod = true;
                     ssig.ownerStructType = iid;
                     ssig.loc = f.setter.loc;
@@ -5264,6 +5575,8 @@ void TypeChecker::resolveSupertypesAndCheckInterfaces(HirModule& mod) {
             SymTypeId msRetSym = (m.hasReturnType && m_symTypeActive) ? resolveSymTypeName(m.returnType, im.sourceFile) : independentConcreteSym(ms.returnType);
             int32_t mIdx = findSlotIn(im.slots, InterfaceSlotSpec::Kind::Method, m.name, ms.paramTypes);
             const bool inferOverride = mIdx >= 0 && m.isExprBody && !m.hasReturnType && m.strippedInferredReturnSig.empty();
+            const bool methodPublished = hasPublishedApiAnnotation(m.annotations, m.visibility, im.sourceFile);
+            const AccessContract ownMethodAccess = makeAccessContract(m.visibility, iid, im.ownerModule, methodPublished);
             if (mIdx >= 0) {
                 const auto& slot = im.slots[static_cast<size_t>(mIdx)];
                 const auto* inherited = slotMethod(slot);
@@ -5279,6 +5592,7 @@ void TypeChecker::resolveSupertypesAndCheckInterfaces(HirModule& mod) {
                     checkOverrideReturn(iid, im.sourceFile, m, slot.returnType, ms.returnType);
                 }
                 checkOverrideDefaults(iid, im.sourceFile, m);
+                checkOverrideAccess(iid, im.sourceFile, m.loc, "method", m.name, slot.access, ownMethodAccess);
                 if (inherited && !inherited->matchesVararg(ms))
                     diagError(im.sourceFile, m.loc, "method '" + m.name + "' must preserve the vararg position and element type of the interface method");
             } else if (m.isOverride && (ms.varargParamIndex >= 0 || std::ranges::any_of(im.slots, [&](const auto& slot) {
@@ -5305,6 +5619,7 @@ void TypeChecker::resolveSupertypesAndCheckInterfaces(HirModule& mod) {
                 spec.returnType = ms.returnType;
                 spec.slotIdx = static_cast<uint32_t>(mIdx);
                 spec.isSuspend = m.isSuspend;
+                spec.access = ownMethodAccess;
                 if (hasDefault(m)) {
                     spec.argumentDefaults.resize(m.params.size());
                     for (size_t pi = 0; pi < m.params.size(); ++pi)
@@ -5314,6 +5629,10 @@ void TypeChecker::resolveSupertypesAndCheckInterfaces(HirModule& mod) {
                 im.slots.push_back(std::move(spec));
                 im.slotParamSymTypes.push_back(msParamSyms);
                 im.slotRetSymTypes.push_back(msRetSym);
+            } else if (accessContractCovers(ownMethodAccess, im.slots[mIdx].access)) {
+                im.slots[mIdx].access = ownMethodAccess;
+            } else {
+                mergeAccessContracts(im.slots[mIdx].access, ownMethodAccess);
             }
             ms.slotIdx = static_cast<uint32_t>(mIdx);
             im.slots[mIdx].declaringInterface = iid;
@@ -5328,6 +5647,7 @@ void TypeChecker::resolveSupertypesAndCheckInterfaces(HirModule& mod) {
                 dsig.name = m_types.get(iid).mangleName + "." + m.name + "$default";
                 dsig.sourceFile = im.sourceFile;
                 dsig.visibility = m.visibility;
+                dsig.isPublishedApi = (m.visibility == AstVisibility::Internal && methodPublished);
                 dsig.isOperator = ms.isOperator;
                 dsig.isInfix = m.isInfix;
                 dsig.isSuspend = m.isSuspend;
@@ -5480,6 +5800,12 @@ void TypeChecker::resolveSupertypesAndCheckInterfaces(HirModule& mod) {
                 }
                 if (!seenImpl) {
                     implList.push_back(tid);
+                }
+                // 局部密封接口不在模块类型路径表中，登记直接实现者时补充声明边
+                if (supIm.isSealed && supIm.astDecl && meta.astDecl && !m_sealedHashes.contains(supIm.astDecl)) {
+                    auto& edges = m_sealedChildren[supIm.astDecl];
+                    if (std::ranges::none_of(edges, [&](const SealedEdge& e) { return e.child == meta.astDecl; }))
+                        edges.push_back(SealedEdge{meta.astDecl, {}, {}});
                 }
             }
             addUnique(supId);
@@ -5959,6 +6285,7 @@ void TypeChecker::registerTypeMembers(TypeId tid, HirModule& mod) {
             gsig.name = m_types.get(tid).mangleName + ".<get-" + pm.name + ">";
             gsig.sourceFile = file;
             gsig.visibility = pm.visibility;
+            gsig.isPublishedApi = pm.isPublishedApi;
             gsig.isStructMethod = !isClass;
             gsig.isClassMethod = isClass;
             gsig.ownerStructType = tid;
@@ -5979,6 +6306,7 @@ void TypeChecker::registerTypeMembers(TypeId tid, HirModule& mod) {
             ghf.loc = gsig.loc;
             ghf.sourceFile = file;
             ghf.name = gsig.name;
+            ghf.isPublishedApi = gsig.isPublishedApi;
             ghf.isStructMethod = !isClass;
             ghf.isClassMethod = isClass;
             ghf.ownerStructType = tid;
@@ -5995,6 +6323,7 @@ void TypeChecker::registerTypeMembers(TypeId tid, HirModule& mod) {
             ssig.name = m_types.get(tid).mangleName + ".<set-" + pm.name + ">";
             ssig.sourceFile = file;
             ssig.visibility = pm.setterVisibility;
+            ssig.isPublishedApi = (pm.setterVisibility == AstVisibility::Internal && pm.isPublishedApi);
             ssig.isStructMethod = !isClass;
             ssig.isClassMethod = isClass;
             ssig.isMutating = !isClass; // struct setter 隐式 mutating
@@ -6014,6 +6343,7 @@ void TypeChecker::registerTypeMembers(TypeId tid, HirModule& mod) {
             shf.loc = ssig.loc;
             shf.sourceFile = file;
             shf.name = ssig.name;
+            shf.isPublishedApi = ssig.isPublishedApi;
             shf.isStructMethod = !isClass;
             shf.isClassMethod = isClass;
             shf.isMutating = !isClass;
@@ -6583,7 +6913,7 @@ void TypeChecker::collectAndCheckTypes(HirModule& mod) {
                 ssig.name = "<ext_set-" + g.name + ">";
                 ssig.sourceFile = file;
                 ssig.visibility = ep.setterVisibility;
-                ssig.isPublishedApi = ep.isPublishedApi;
+                ssig.isPublishedApi = (ep.setterVisibility == AstVisibility::Internal && ep.isPublishedApi);
                 ssig.isExtension = true;
                 ssig.receiverType = recvT;
                 ssig.loc = g.setter.loc;
@@ -6604,13 +6934,13 @@ void TypeChecker::collectAndCheckTypes(HirModule& mod) {
                 shf.sourceFile = file;
                 shf.ownerNamespace = epNs;
                 shf.name = ssig.name;
-                shf.isPublishedApi = ep.isPublishedApi;
+                shf.isPublishedApi = ssig.isPublishedApi;
                 shf.isExprBody = g.setter.isExprBody;
                 shf.params = {HirParam{0u, g.setter.loc, "this", recvT}, HirParam{1u, g.setter.loc, pName, propT}};
                 shf.returnType = m_types.unitType();
                 shf.isImported = epIsDep;
                 shf.importModule = epIsDep ? epMod : "";
-                shf.isExported = (!epIsDep && (ep.setterVisibility == AstVisibility::Public || ep.isPublishedApi));
+                shf.isExported = (!epIsDep && (ep.setterVisibility == AstVisibility::Public || shf.isPublishedApi));
                 shf.exportSymbolKey = ssig.exportSymbolKey;
                 shf.sigHash = ssig.sigHash;
                 ep.setterFuncId = registerFuncSigEarly(std::move(ssig), std::move(shf));
@@ -8527,12 +8857,14 @@ void TypeChecker::validateTypeInterfaceOverrides(StructMeta& meta, HirModule& mo
         TypeId returnType = INVALID_TYPE_ID;
         TypeId firstIface = INVALID_TYPE_ID;
         bool isSuspend = false;
+        AccessContract access;
         std::vector<uint32_t> defaultFuncIds;
         ArgumentDefaults argumentDefaults;
         StructMeta::MemberOrigin origin{};
         const InterfaceMethodSig* method = nullptr;
         std::vector<size_t> delegateIndices;
         uint32_t delegateSlot = INVALID_LIR_ID;
+        AccessContract delegateAccess;
         uint32_t resolvedFuncId = INVALID_LIR_ID;
     };
     std::vector<AggregatedSlot> aggSlots;
@@ -8570,6 +8902,7 @@ void TypeChecker::validateTypeInterfaceOverrides(StructMeta& meta, HirModule& mo
                 as.returnType = sl.returnType;
                 as.firstIface = diid;
                 as.isSuspend = sl.isSuspend;
+                as.access = sl.access;
                 as.origin = {sl.declaringInterface, sl.declarationSlot};
                 as.method = method;
                 aggSlots.push_back(std::move(as));
@@ -8577,6 +8910,7 @@ void TypeChecker::validateTypeInterfaceOverrides(StructMeta& meta, HirModule& mo
             }
             auto& target = aggSlots[static_cast<size_t>(aidx)];
             target.origin.isOperator |= sl.isOperator;
+            mergeAccessContracts(target.access, sl.access);
             if (target.isSuspend != sl.isSuspend)
                 diagError(file, stAst.loc, "incompatible inherited suspend contracts for '" + sl.name + "'");
             if (target.method && method && !target.method->matchesVararg(*method))
@@ -8585,11 +8919,12 @@ void TypeChecker::validateTypeInterfaceOverrides(StructMeta& meta, HirModule& mo
             for (uint32_t dfid : sl.inheritedDefaults) {
                 addUniqueU32(target.defaultFuncIds, dfid);
             }
-            // 检查哪些 classDelegates 覆盖了此直接接口的此槽位
+            // 检查哪些 classDelegates 覆盖了此直接接口的此槽位（委托继承被委托接口合并后的完整访问契约）
             for (size_t cdi = 0; cdi < meta.classDelegates.size(); ++cdi) {
                 if (meta.classDelegates[cdi].ifaceType == diid) {
                     target.delegateIndices.push_back(cdi);
                     target.delegateSlot = sl.slotIdx;
+                    target.delegateAccess = sl.access;
                     target.origin.iface = sl.declaringInterface;
                     target.origin.slot = sl.declarationSlot;
                     target.method = method;
@@ -8599,8 +8934,19 @@ void TypeChecker::validateTypeInterfaceOverrides(StructMeta& meta, HirModule& mo
     }
 
     // 合成类委托转发方法/访问器与默认成员绑定
+    struct InheritedPropEntry {
+        std::string name;
+        TypeId getOriginIface = INVALID_TYPE_ID;
+        TypeId setOriginIface = INVALID_TYPE_ID;
+        TypeId propType = INVALID_TYPE_ID;
+        uint32_t getterFuncId = INVALID_LIR_ID;
+        uint32_t setterFuncId = INVALID_LIR_ID;
+        AccessContract getterAccess;
+        AccessContract setterAccess;
+        bool hasSetter = false;
+    };
     std::vector<std::pair<std::string, uint32_t>> inheritedMethodsToRegister;
-    std::vector<std::tuple<std::string, TypeId, TypeId, TypeId, uint32_t, uint32_t>> inheritedPropsToRegister;
+    std::vector<InheritedPropEntry> inheritedPropsToRegister;
 
     for (auto& as : aggSlots) {
         if (as.kind == InterfaceSlotSpec::Kind::Method) {
@@ -8613,6 +8959,8 @@ void TypeChecker::validateTypeInterfaceOverrides(StructMeta& meta, HirModule& mo
                 if (!msig.isOverride) {
                     diagError(file, msig.loc, "method '" + as.name + "' implementing interface '" + m_types.nameOf(as.firstIface) + "' must be marked 'override'");
                 }
+                const AccessContract methodContract = makeAccessContract(msig.visibility, tid, meta.ownerModule, msig.isPublishedApi);
+                checkOverrideAccess(tid, file, msig.loc, "method", as.name, as.access, methodContract);
                 if (msig.isSuspend != as.isSuspend) {
                     diagError(file, msig.loc,
                               std::string(as.isSuspend ? "non-suspend method '" : "suspend method '") + as.name + "' cannot override " + (as.isSuspend ? "suspend" : "non-suspend") + " method from interface '" +
@@ -8639,6 +8987,7 @@ void TypeChecker::validateTypeInterfaceOverrides(StructMeta& meta, HirModule& mo
                     diagError(file, stAst.loc, "missing delegated declaration for '" + as.name + "'");
                     continue;
                 }
+                checkOverrideAccess(tid, file, cdi.loc, "method", as.name, as.access, as.delegateAccess);
                 std::vector<HirParam> fparams;
                 fparams.push_back(HirParam{0u, cdi.loc, "this", tid});
                 for (size_t pi = 0; pi < as.paramTypes.size(); ++pi) {
@@ -8690,7 +9039,9 @@ void TypeChecker::validateTypeInterfaceOverrides(StructMeta& meta, HirModule& mo
                 }
                 blk->stmts.push_back(std::move(st));
                 uint32_t fwdId = addSynthBridge("<delegate_" + as.name + ">", std::move(fparams), as.returnType, std::move(blk), static_cast<uint32_t>(1u + as.paramTypes.size()));
-                m_funcSigs[fwdId].visibility = method->astDecl->visibility;
+                m_funcSigs[fwdId].access = as.delegateAccess;
+                m_funcSigs[fwdId].visibility = as.delegateAccess.widestVisibility();
+                m_funcSigs[fwdId].isPublishedApi = as.delegateAccess.anyPublishedInternal();
                 m_funcSigs[fwdId].isOperator = as.origin.isOperator;
                 m_funcSigs[fwdId].isInfix = method->isInfix;
                 m_funcSigs[fwdId].isSuspend = method->isSuspend;
@@ -8703,6 +9054,9 @@ void TypeChecker::validateTypeInterfaceOverrides(StructMeta& meta, HirModule& mo
                 inheritedMethodsToRegister.push_back({as.name, fwdId});
             } else if (as.defaultFuncIds.size() == 1) {
                 as.resolvedFuncId = as.defaultFuncIds[0];
+                const auto& dsig = m_funcSigs[as.resolvedFuncId];
+                const AccessContract defContract = makeAccessContract(dsig.visibility, dsig.ownerStructType, dsig.ownerModule, dsig.isPublishedApi);
+                checkOverrideAccess(tid, file, stAst.loc, "method", as.name, as.access, defContract);
                 if (isClass) {
                     meta.inheritedMembers.emplace(as.resolvedFuncId, as.origin);
                     inheritedMethodsToRegister.push_back({as.name, as.resolvedFuncId});
@@ -8746,6 +9100,13 @@ void TypeChecker::validateTypeInterfaceOverrides(StructMeta& meta, HirModule& mo
             }
             if (needSetter && pm.isVal) {
                 diagError(file, pm.loc, "interface 'var' property '" + ipname + "' cannot be overridden by 'val'");
+            }
+            const AccessContract propContract = makeAccessContract(pm.visibility, tid, meta.ownerModule, pm.isPublishedApi);
+            checkOverrideAccess(tid, file, pm.loc, "property", ipname, as.access, propContract);
+            if (needSetter && !pm.isVal) {
+                const SourceLoc setLoc = (pm.astField && pm.astField->setter.present) ? pm.astField->setter.loc : pm.loc;
+                const AccessContract setContract = makeAccessContract(pm.setterVisibility, tid, meta.ownerModule, pm.setterVisibility == AstVisibility::Internal && pm.isPublishedApi);
+                checkOverrideAccess(tid, file, setLoc, "property setter", ipname, aggSlots[static_cast<size_t>(setAi)].access, setContract);
             }
             propIsOverriding[ipname] = true;
             if (isClass && !meta.isDep) {
@@ -8827,6 +9188,11 @@ void TypeChecker::validateTypeInterfaceOverrides(StructMeta& meta, HirModule& mo
                 diagError(file, stAst.loc, "missing delegated setter for '" + ipname + "'");
                 continue;
             }
+            checkOverrideAccess(tid, file, cdi.loc, "property", ipname, as.access, as.delegateAccess);
+            if (needSetter) {
+                const auto& setAs = aggSlots[static_cast<size_t>(setAi)];
+                checkOverrideAccess(tid, file, cdi.loc, "property setter", ipname, setAs.access, setAs.delegateAccess);
+            }
             {
                 auto thisRef = std::make_unique<HirExpr>();
                 thisRef->kind = HirExpr::Kind::ParamRef;
@@ -8898,6 +9264,9 @@ void TypeChecker::validateTypeInterfaceOverrides(StructMeta& meta, HirModule& mo
         } else {
             if (as.defaultFuncIds.size() == 1) {
                 resGetFn = as.defaultFuncIds[0];
+                const auto& gsig = m_funcSigs[resGetFn];
+                const AccessContract defGet = makeAccessContract(gsig.visibility, gsig.ownerStructType, gsig.ownerModule, gsig.isPublishedApi);
+                checkOverrideAccess(tid, file, stAst.loc, "property", ipname, as.access, defGet);
             } else if (as.defaultFuncIds.size() > 1) {
                 diagError(file, stAst.loc, "type '" + tInfo.name + "' must override property '" + ipname + "' because it inherits multiple default implementations");
             } else {
@@ -8907,6 +9276,9 @@ void TypeChecker::validateTypeInterfaceOverrides(StructMeta& meta, HirModule& mo
                 const auto& setAs = aggSlots[static_cast<size_t>(setAi)];
                 if (setAs.defaultFuncIds.size() == 1) {
                     resSetFn = setAs.defaultFuncIds[0];
+                    const auto& ssig = m_funcSigs[resSetFn];
+                    const AccessContract defSet = makeAccessContract(ssig.visibility, ssig.ownerStructType, ssig.ownerModule, ssig.isPublishedApi);
+                    checkOverrideAccess(tid, file, stAst.loc, "property setter", ipname, setAs.access, defSet);
                 } else if (setAs.defaultFuncIds.size() > 1) {
                     diagError(file, stAst.loc, "type '" + tInfo.name + "' must override property '" + ipname + "' because it inherits multiple default setter implementations");
                 } else if (resGetFn != INVALID_LIR_ID) {
@@ -8919,7 +9291,23 @@ void TypeChecker::validateTypeInterfaceOverrides(StructMeta& meta, HirModule& mo
             aggSlots[static_cast<size_t>(setAi)].resolvedFuncId = resSetFn;
         }
         if (isClass && resGetFn != INVALID_LIR_ID) {
-            inheritedPropsToRegister.push_back({ipname, as.origin.iface, needSetter ? aggSlots[static_cast<size_t>(setAi)].origin.iface : INVALID_TYPE_ID, as.returnType, resGetFn, resSetFn});
+            InheritedPropEntry entry;
+            entry.name = ipname;
+            entry.getOriginIface = as.origin.iface;
+            entry.propType = as.returnType;
+            entry.getterFuncId = resGetFn;
+            entry.setterFuncId = resSetFn;
+            entry.getterAccess = !as.delegateIndices.empty() ? as.delegateAccess : as.access;
+            entry.hasSetter = needSetter;
+            if (needSetter) {
+                const auto& setAs = aggSlots[static_cast<size_t>(setAi)];
+                entry.setOriginIface = setAs.origin.iface;
+                entry.setterAccess = !setAs.delegateIndices.empty() ? setAs.delegateAccess : setAs.access;
+            } else {
+                entry.setOriginIface = entry.getOriginIface;
+                entry.setterAccess = entry.getterAccess;
+            }
+            inheritedPropsToRegister.push_back(std::move(entry));
             meta.inheritedMembers.emplace(resGetFn, as.origin);
             if (needSetter && resSetFn != INVALID_LIR_ID)
                 meta.inheritedMembers.emplace(resSetFn, aggSlots[static_cast<size_t>(setAi)].origin);
@@ -8972,28 +9360,31 @@ void TypeChecker::validateTypeInterfaceOverrides(StructMeta& meta, HirModule& mo
             overloads.push_back(fid);
         }
     }
-    for (const auto& [pname, iface, setterIface, ptype, gfn, sfn] : inheritedPropsToRegister) {
-        if (meta.props.find(pname) == meta.props.end()) {
+    for (const auto& entry : inheritedPropsToRegister) {
+        if (meta.props.find(entry.name) == meta.props.end()) {
             PropMeta pm;
-            pm.name = pname;
+            pm.name = entry.name;
             pm.loc = stAst.loc;
-            // 具体类型继承的访问器仍属于接口，读写槽可能来自不同声明
-            const auto& source = m_interfaces.at(iface).abstractProps.at(pname);
-            pm.declaringInterface = iface;
-            pm.setterInterface = setterIface;
-            pm.visibility = source.visibility;
-            pm.isPublishedApi = source.isPublishedApi;
-            pm.isVal = setterIface == INVALID_TYPE_ID;
-            pm.setterVisibility = pm.isVal ? source.visibility : m_interfaces.at(setterIface).abstractProps.at(pname).setterVisibility;
+            // 具体类型继承的访问器保留完整读写访问契约，与接口槽视图完全一致
+            const auto& source = m_interfaces.at(entry.getOriginIface).abstractProps.at(entry.name);
+            pm.declaringInterface = entry.getOriginIface;
+            pm.setterInterface = entry.setOriginIface;
+            pm.getterAccess = entry.getterAccess;
+            pm.setterAccess = entry.setterAccess;
+            pm.visibility = entry.getterAccess.widestVisibility();
+            pm.isPublishedApi = entry.getterAccess.anyPublishedInternal();
+            pm.isVal = !entry.hasSetter;
+            pm.setterVisibility = entry.setterAccess.widestVisibility();
+            pm.setterPublishedApi = entry.setterAccess.anyPublishedInternal();
             pm.hasBackingField = false;
-            pm.type = ptype;
-            pm.symType = !m_symTypeActive ? concreteSym(ptype) : propSymType(source, iface, enclosingTypeSym(meta.typeId), ptype);
+            pm.type = entry.propType;
+            pm.symType = !m_symTypeActive ? concreteSym(entry.propType) : propSymType(source, entry.getOriginIface, enclosingTypeSym(meta.typeId), entry.propType);
             pm.hasCustomGetter = true;
-            pm.hasCustomSetter = !pm.isVal;
-            pm.getterFuncId = gfn;
-            pm.setterFuncId = sfn;
-            meta.props.emplace(pname, std::move(pm));
-            meta.propOrder.push_back(pname);
+            pm.hasCustomSetter = entry.hasSetter;
+            pm.getterFuncId = entry.getterFuncId;
+            pm.setterFuncId = entry.setterFuncId;
+            meta.props.emplace(entry.name, std::move(pm));
+            meta.propOrder.push_back(entry.name);
         }
     }
     // 同一聚合槽可由一个接口声明、另一个接口提供默认体，按选定的实现回到实际声明

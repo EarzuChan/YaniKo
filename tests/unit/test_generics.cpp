@@ -841,13 +841,14 @@ public interface Source<E> {
     public fun get(): E
     public fun echo(x: E): E = x
     public fun echo(x: Int): Int = x
+    internal fun secret(x: E): E = x
 }
 public class Local : Source<Item> {
     public override fun get(): Item = Item(8)
 }
 public class Hidden : Source<Item> {
-    internal override fun get(): Item = Item(1)
-    internal override fun echo(x: Item): Item = Item(2)
+    public override fun get(): Item = Item(1)
+    internal override fun secret(x: Item): Item = Item(2)
 }
 public class Proxy(inner: Source<Item>) : Source<Item> by inner
 )";
@@ -872,7 +873,7 @@ internal fun main(): Int {
         auto result = runCmdCapture(L"\"" + (fs::path(YK_DEFAULT_BIN_DIR) / "yani.exe").wstring() + L"\" run " + mode + L"\"" + (tmp.dir / "consumer").wstring() + L"\"");
         YK_ASSERT_EQ(result.exitCode, 17);
     }
-    check("Hidden().echo(Item(3))", "cannot access internal method 'echo'");
+    check("Hidden().secret(Item(3))", "cannot access internal method 'secret'");
     check("Local().echo(\"bad\")", "argument type mismatch");
     check("internal val f: (String) -> Item = Proxy(Local())::echo", "no matching overload");
 }

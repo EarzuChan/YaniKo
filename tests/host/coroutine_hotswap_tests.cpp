@@ -160,7 +160,7 @@ void checkLinkContracts() {
         }
     };
     check("public suspend fun batch(vararg xs: Int): Int = xs.size + 30\n", "public suspend fun batch(xs: List<Int>): Int = 44\n", "return batch(1, 2, 3)");
-    check("public interface Batch { internal suspend operator fun invoke(vararg xs: Int): Int }\n", "public interface Batch { internal suspend operator fun invoke(xs: List<Int>): Int }\n", "val b: Batch = Count()\n    return b(1, 2, 3)",
+    check("public interface Batch { public suspend operator fun invoke(vararg xs: Int): Int }\n", "public interface Batch { public suspend operator fun invoke(xs: List<Int>): Int }\n", "val b: Batch = Count()\n    return b(1, 2, 3)",
           "internal class Count : Batch { public override suspend fun invoke(vararg xs: Int): Int = xs.size + 30 }\n");
     check("public fun maybe(g: (() -> Int)?): Int = 33\n", "public fun maybe(g: () -> Int?): Int = 44\n", "return maybe(null)");
     check("public fun take(g: Holder<() -> Int?>?): Int = 33\n", "public fun take(g: Holder<(() -> Int)?>?): Int = 44\n", "return take(null)");
@@ -178,13 +178,13 @@ void checkLinkContracts() {
 void checkInterfaceDefaults() {
     const std::string ops = R"(namespace ops
 public interface Step {
-    internal suspend operator fun invoke(n: Int = 33, vararg xs: Int): Int = n + xs.size
+    public suspend operator fun invoke(n: Int = 33, vararg xs: Int): Int = n + xs.size
 }
 )";
     const std::string caller = R"(import ops.*
 internal class Direct : Step
-internal interface Child : Step { internal override suspend fun invoke(value: Int, vararg xs: Int): Int }
-internal class Explicit : Child { internal override suspend fun invoke(amount: Int, vararg xs: Int): Int = amount + xs.size }
+internal interface Child : Step { public override suspend fun invoke(value: Int, vararg xs: Int): Int }
+internal class Explicit : Child { public override suspend fun invoke(amount: Int, vararg xs: Int): Int = amount + xs.size }
 internal fun child(): Child = Explicit()
 internal class Wrapped(step: Step) : Step by step
 public suspend fun run(): Int = )";
@@ -421,15 +421,15 @@ public fun install(run: () -> Int) { saved = run }
 public fun readSaved(): Int = saved()
 public fun readPlain(): Int = 37
 public interface Relay {
-    internal fun bridge(): Int
-    internal fun viaDefault(): Int = fetch()
-    internal fun self(): Relay
-    internal fun fetch(): Int
-    internal fun constant(): Int
+    public fun bridge(): Int
+    public fun viaDefault(): Int = fetch()
+    public fun self(): Relay
+    public fun fetch(): Int
+    public fun constant(): Int
 }
 public fun relay(r: Relay): Int = r.fetch()
 public interface StoreSource {
-    internal fun fetch(): Int
+    public fun fetch(): Int
 }
 internal class SavedSource : StoreSource {
     public override fun fetch(): Int = saved()

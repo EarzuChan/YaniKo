@@ -781,8 +781,8 @@ bool TypeChecker::checkLValue(const AstExpr& expr, HirLValue& out, bool requireW
             for (size_t ti = m_state.enclosingThisStack.size(); ti > 0; --ti) {
                 const auto& tctx = m_state.enclosingThisStack[ti - 1];
                 if (m_types.get(tctx.structType).kind == TypeKind::Interface) {
-                    const PropMeta* ipm = interfaceProperty(tctx.structType, expr.name);
-                    if (ipm != nullptr) {
+                    const auto ipm = interfaceProperty(tctx.structType, expr.name);
+                    if (ipm.has_value()) {
                         if (isReceiverBlockedByDslMarker(ti - 1)) {
                             diagError(m_currentFile, expr.loc, "implicit access to outer receiver '" + tctx.typeLabel + "' is forbidden by @DslMarker; use 'this@" + tctx.typeLabel + "' explicitly");
                         }
@@ -798,13 +798,13 @@ bool TypeChecker::checkLValue(const AstExpr& expr, HirLValue& out, bool requireW
                         st.kind = HirLValueStep::Kind::PropAccessor;
                         st.loc = expr.loc;
                         st.isVirtual = !ipm->isVal;
-                        st.getterIfaceHash = m_types.get(ipm->declaringInterface).typeHash;
-                        st.vcallIfaceHash = st.isVirtual ? st.getterIfaceHash : 0;
-                        st.getterSlotIdx = ipm->slotIdxGet;
-                        st.setterSlotIdx = ipm->slotIdxSet;
+                        st.getterIfaceHash = m_types.get(ipm->getDispatchIface).typeHash;
+                        st.vcallIfaceHash = st.isVirtual ? m_types.get(ipm->setDispatchIface).typeHash : 0;
+                        st.getterSlotIdx = ipm->getDispatchSlot;
+                        st.setterSlotIdx = ipm->setDispatchSlot;
                         st.resultType = ipm->type;
                         out.steps.push_back(std::move(st));
-                        out.symType = memberSym(*ipm, ipm->declaringInterface, tctx.symType, ipm->type);
+                        out.symType = m_symTypeActive ? memberSymType(ipm->symType, tctx.symType, ipm->getDispatchIface, ipm->type) : INVALID_SYM_TYPE_ID;
                         return true;
                     }
                     continue;
@@ -959,8 +959,8 @@ bool TypeChecker::checkLValue(const AstExpr& expr, HirLValue& out, bool requireW
             }
         }
         if (bk == TypeKind::Interface) {
-            const PropMeta* ipm = interfaceProperty(baseType, expr.name);
-            if (ipm == nullptr) {
+            const auto ipm = interfaceProperty(baseType, expr.name);
+            if (!ipm.has_value()) {
                 if (tryTopExtPropLValue()) {
                     return true;
                 }
@@ -976,13 +976,13 @@ bool TypeChecker::checkLValue(const AstExpr& expr, HirLValue& out, bool requireW
             st.kind = HirLValueStep::Kind::PropAccessor;
             st.loc = expr.loc;
             st.isVirtual = !ipm->isVal;
-            st.getterIfaceHash = m_types.get(ipm->declaringInterface).typeHash;
-            st.vcallIfaceHash = st.isVirtual ? st.getterIfaceHash : 0;
-            st.getterSlotIdx = ipm->slotIdxGet;
-            st.setterSlotIdx = ipm->slotIdxSet;
+            st.getterIfaceHash = m_types.get(ipm->getDispatchIface).typeHash;
+            st.vcallIfaceHash = st.isVirtual ? m_types.get(ipm->setDispatchIface).typeHash : 0;
+            st.getterSlotIdx = ipm->getDispatchSlot;
+            st.setterSlotIdx = ipm->setDispatchSlot;
             st.resultType = ipm->type;
             out.steps.push_back(std::move(st));
-            out.symType = memberSym(*ipm, ipm->declaringInterface, out.symType, ipm->type);
+            out.symType = m_symTypeActive ? memberSymType(ipm->symType, out.symType, ipm->getDispatchIface, ipm->type) : INVALID_SYM_TYPE_ID;
             return true;
         }
 
@@ -3838,7 +3838,7 @@ std::unique_ptr<HirExpr> TypeChecker::checkZeroedCall(const AstExpr& expr, TypeI
         return out;
     }
 
-    if (!m_types.isValid(targetType) || targetType == m_types.nothingType() || targetType == m_types.nullableNothingType()) {
+    if (!m_types.isValid(targetType) || targetType == m_types.nullableNothingType()) {
         return out;
     }
 
@@ -5436,12 +5436,12 @@ std::unique_ptr<HirExpr> TypeChecker::checkFuncRefExpr(const AstExpr& expr, Type
         if (m_types.get(qualTypeId).kind == TypeKind::Interface) {
             std::vector<const InterfaceSlotSpec*> cands;
             collectInterfaceMethods(qualTypeId, mName, cands);
-            std::vector<const InterfaceMethodSig*> matches;
+            std::vector<const InterfaceSlotSpec*> matches;
             for (const auto* cand : cands) {
                 std::vector<TypeId> up = {qualTypeId};
                 up.insert(up.end(), cand->paramTypes.begin(), cand->paramTypes.end());
                 if (matchesExpSig(up, cand->returnType, cand->isSuspend)) {
-                    matches.push_back(slotMethod(*cand));
+                    matches.push_back(cand);
                 }
             }
             if (matches.empty()) {
@@ -5452,7 +5452,8 @@ std::unique_ptr<HirExpr> TypeChecker::checkFuncRefExpr(const AstExpr& expr, Type
                 diagError(m_currentFile, expr.loc, "overload resolution ambiguity for '" + qualPath + "::" + mName + "'");
                 return errOut();
             }
-            const auto* ms = matches[0];
+            checkInterfaceSlotAccess(*matches[0], expr.loc);
+            const auto* ms = slotMethod(*matches[0]);
             std::vector<TypeId> up = {qualTypeId};
             up.insert(up.end(), ms->paramTypes.begin(), ms->paramTypes.end());
             std::vector<std::string> upn = {"self"};
@@ -5585,10 +5586,10 @@ std::unique_ptr<HirExpr> TypeChecker::checkFuncRefExpr(const AstExpr& expr, Type
     if (rk == TypeKind::Interface) {
         std::vector<const InterfaceSlotSpec*> cands;
         collectInterfaceMethods(recvType, mName, cands);
-        std::vector<const InterfaceMethodSig*> matches;
+        std::vector<const InterfaceSlotSpec*> matches;
         for (const auto* ms : cands) {
             if (matchesExpSig(ms->paramTypes, ms->returnType, ms->isSuspend)) {
-                matches.push_back(slotMethod(*ms));
+                matches.push_back(ms);
             }
         }
         if (matches.empty()) {
@@ -5599,7 +5600,8 @@ std::unique_ptr<HirExpr> TypeChecker::checkFuncRefExpr(const AstExpr& expr, Type
             diagError(m_currentFile, expr.loc, "overload resolution ambiguity for '" + mName + "'");
             return errOut();
         }
-        const auto* ms = matches[0];
+        checkInterfaceSlotAccess(*matches[0], expr.loc);
+        const auto* ms = slotMethod(*matches[0]);
         uint32_t envNum = m_nextLambdaId++;
         TypeId envClsId = m_types.reserveClosureEnv("$Env_fref_" + std::to_string(envNum), "__Env_fref_" + std::to_string(envNum));
         m_types.finalizeClassLayout(envClsId, {StructFieldInfo{"__recv", recvType, 0u, 0u, true, false}});
@@ -6263,8 +6265,8 @@ std::unique_ptr<HirExpr> TypeChecker::checkCallExpr(const AstExpr& expr, TypeId 
                 if (m_types.get(tctx.structType).kind == TypeKind::Interface) {
                     std::vector<const InterfaceSlotSpec*> cands;
                     collectInterfaceMethods(tctx.structType, name, cands);
-                    const auto* prop = interfaceProperty(tctx.structType, name);
-                    const bool directProperty = prop && directValue(prop->type, ti - 1);
+                    const auto prop = interfaceProperty(tctx.structType, name);
+                    const bool directProperty = prop.has_value() && directValue(prop->type, ti - 1);
                     if (!cands.empty()) {
                         bool skip = false;
                         const InterfaceSlotSpec* matched = matchSimpleOverload(cands, argViews, expr.loc, name, deferredInvoke != INVALID_TYPE_ID ? &skip : nullptr);
@@ -6278,6 +6280,7 @@ std::unique_ptr<HirExpr> TypeChecker::checkCallExpr(const AstExpr& expr, TypeId 
                             err->type = m_types.invalidType();
                             return err;
                         }
+                        checkInterfaceSlotAccess(*matched, expr.loc);
                         auto out = std::make_unique<HirExpr>();
                         out->kind = HirExpr::Kind::VirtualCall;
                         out->loc = expr.loc;
@@ -7211,6 +7214,7 @@ std::unique_ptr<HirExpr> TypeChecker::checkCallOnMemberExpr(const AstExpr& expr,
                 out->kind = HirExpr::Kind::VirtualCall;
                 out->loc = expr.loc;
                 if (matched != nullptr) {
+                    checkInterfaceSlotAccess(*matched, expr.loc);
                     const SymTypeId recvSym = m_symTypeActive ? symTypeOf(*recv) : INVALID_SYM_TYPE_ID;
                     out->vcallIfaceHash = m_types.get(matched->declaringInterface).typeHash;
                     out->vcallSlotIdx = matched->declarationSlot;
@@ -7229,7 +7233,7 @@ std::unique_ptr<HirExpr> TypeChecker::checkCallOnMemberExpr(const AstExpr& expr,
     auto property = InvokeSource::None;
     if (rKind == TypeKind::Interface) {
         if (!operatorSyntax) {
-            if (const auto* ipm = interfaceProperty(recvType, mName))
+            if (const auto ipm = interfaceProperty(recvType, mName))
                 property = invokeSource(ipm->type);
         }
         std::vector<const InterfaceSlotSpec*> cands;
@@ -7244,6 +7248,7 @@ std::unique_ptr<HirExpr> TypeChecker::checkCallOnMemberExpr(const AstExpr& expr,
                 return err;
             }
             if (matched) {
+                checkInterfaceSlotAccess(*matched, expr.loc);
                 if (mName == "invoke")
                     checkInvokeOperator(expr, rawRecvAst, mName, matched->isOperator);
                 const SymTypeId recvSym = m_symTypeActive ? symTypeOf(*recv) : INVALID_SYM_TYPE_ID;
@@ -7870,20 +7875,20 @@ std::unique_ptr<HirExpr> TypeChecker::checkIdentExpr(const AstExpr& expr) {
         for (size_t ti = m_state.enclosingThisStack.size(); ti > 0; --ti) {
             const EnclosingThisCtx tctx = m_state.enclosingThisStack[ti - 1];
             if (m_types.get(tctx.structType).kind == TypeKind::Interface) {
-                const PropMeta* ipm = interfaceProperty(tctx.structType, expr.name);
-                if (ipm != nullptr) {
+                const auto ipm = interfaceProperty(tctx.structType, expr.name);
+                if (ipm.has_value()) {
                     checkPropertyAccess(*ipm, ipm->declaringInterface, m_interfaces.at(ipm->declaringInterface).ownerModule, expr.loc);
                     if (isReceiverBlockedByDslMarker(ti - 1)) {
                         diagError(m_currentFile, expr.loc, "implicit access to outer receiver '" + tctx.typeLabel + "' is forbidden by @DslMarker; use 'this@" + tctx.typeLabel + "' explicitly");
                     }
                     out->kind = HirExpr::Kind::PropGetCall;
                     out->isVirtualProp = true;
-                    out->vcallIfaceHash = m_types.get(ipm->declaringInterface).typeHash;
-                    out->vcallSlotIdx = ipm->slotIdxGet;
+                    out->vcallIfaceHash = m_types.get(ipm->getDispatchIface).typeHash;
+                    out->vcallSlotIdx = ipm->getDispatchSlot;
                     out->object = buildThisRefExpr(tctx, expr.loc);
                     out->type = ipm->type;
                     if (m_symTypeActive) {
-                        out->symType = propSymType(*ipm, ipm->declaringInterface, tctx.symType, ipm->type);
+                        out->symType = memberSymType(ipm->symType, tctx.symType, ipm->getDispatchIface, ipm->type);
                     }
                     return out;
                 }
@@ -9817,17 +9822,17 @@ std::unique_ptr<HirExpr> TypeChecker::checkMemberAccessOnExpr(const SourceLoc& l
     TypeKind ok = m_types.get(objType).kind;
     const SymTypeId ownerSym = m_symTypeActive ? symTypeOf(*objHir) : INVALID_SYM_TYPE_ID;
     if (ok == TypeKind::Interface) {
-        const PropMeta* ipm = interfaceProperty(objType, name);
-        if (ipm != nullptr) {
+        const auto ipm = interfaceProperty(objType, name);
+        if (ipm.has_value()) {
             checkPropertyAccess(*ipm, ipm->declaringInterface, m_interfaces.at(ipm->declaringInterface).ownerModule, loc);
             out->kind = HirExpr::Kind::PropGetCall;
             out->isVirtualProp = true;
-            out->vcallIfaceHash = m_types.get(ipm->declaringInterface).typeHash;
-            out->vcallSlotIdx = ipm->slotIdxGet;
+            out->vcallIfaceHash = m_types.get(ipm->getDispatchIface).typeHash;
+            out->vcallSlotIdx = ipm->getDispatchSlot;
             out->object = std::move(objHir);
             out->type = ipm->type;
             if (m_symTypeActive) {
-                out->symType = propSymType(*ipm, ipm->declaringInterface, ownerSym, ipm->type);
+                out->symType = memberSymType(ipm->symType, ownerSym, ipm->getDispatchIface, ipm->type);
             }
             return out;
         }

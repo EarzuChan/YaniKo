@@ -291,6 +291,25 @@ private:
     void checkInvokeOperator(const AstExpr& call, const AstExpr* receiver, const std::string& method, bool isOperator);
     std::unique_ptr<HirExpr> checkCallOnMemberExpr(const AstExpr& expr, std::unique_ptr<HirExpr> recv, const std::string& mName, const AstExpr* rawRecvAst, TypeId expectedType, bool hasFallback = false);
 
+    struct AccessGrant {
+        AstVisibility visibility = AstVisibility::Private;
+        TypeId ownerType = INVALID_TYPE_ID;
+        std::string ownerModule;
+        uint32_t ownerFileId = 0;
+        bool isPublishedApi = false;
+    };
+
+    // 统一访问契约：保留权限等级、声明归属与 @PublishedApi 的完整授权集合，消除多继承顺序与委托归属分叉
+    struct AccessContract {
+        std::vector<AccessGrant> grants;
+
+        bool empty() const {
+            return grants.empty();
+        }
+        AstVisibility widestVisibility() const;
+        bool anyPublishedInternal() const;
+    };
+
     struct FuncSig {
         uint32_t id = 0;
         std::string name;
@@ -346,6 +365,7 @@ private:
         std::string exportSymbolKey;
         uint64_t sigHash = 0;
         bool isSyntheticExportHelper = false;
+        AccessContract access;
     };
 
     struct PropertyAccess {
@@ -356,7 +376,19 @@ private:
         AstVisibility visibility = AstVisibility::Internal;
         AstVisibility setterVisibility = AstVisibility::Internal;
         bool isPublishedApi = false;
+        bool setterPublishedApi = false;
         bool isVal = true;
+        AccessContract getterAccess;
+        AccessContract setterAccess;
+    };
+
+    struct InterfacePropView : PropertyAccess {
+        TypeId type = INVALID_TYPE_ID;
+        SymTypeId symType = INVALID_SYM_TYPE_ID;
+        TypeId getDispatchIface = INVALID_TYPE_ID;
+        uint32_t getDispatchSlot = INVALID_LIR_ID;
+        TypeId setDispatchIface = INVALID_TYPE_ID;
+        uint32_t setDispatchSlot = INVALID_LIR_ID;
     };
 
     struct PropMeta : PropertyAccess {
@@ -753,6 +785,7 @@ private:
         uint32_t defaultFuncId = INVALID_LIR_ID;
         std::vector<uint32_t> inheritedDefaults;
         uint32_t declarationSlot = INVALID_LIR_ID;
+        AccessContract access;
         ArgumentDefaults argumentDefaults;
     };
 
@@ -1230,7 +1263,12 @@ private:
     YK_NOINLINE std::unique_ptr<HirStmt> checkLocalFuncStmt(const AstFuncDecl& decl);
     bool checkLValue(const AstExpr& expr, HirLValue& out, bool requireWritable, std::string& outErrReason);
     bool canAccessProperty(AstVisibility visibility, TypeId owner, const std::string& module, const FileScope* caller, uint32_t fileId = 0) const;
+    bool canAccessGrant(const AccessGrant& grant, const FileScope* caller) const;
+    bool canAccessContract(const AccessContract& contract, const FileScope* caller, bool requirePublicInline = false) const;
+    void checkAccessContract(const AccessContract& contract, const SourceLoc& loc, const std::string& diagTarget, const std::string& name, bool isSetter = false);
     void checkPropertyAccess(const PropertyAccess& prop, TypeId owner, const std::string& module, const SourceLoc& loc, bool write = false, uint32_t fileId = 0);
+    bool canAccessInterfaceSlot(const InterfaceSlotSpec& slot, const FileScope* caller) const;
+    void checkInterfaceSlotAccess(const InterfaceSlotSpec& slot, const SourceLoc& loc, std::string_view kindLabel = "method");
     bool isTypeVisibleAndDegradeAnon(TypeId& ioType, AstVisibility vis, const SourceLoc& loc, const std::string& file);
     void checkPublicInlineAccess(AstVisibility targetVis, bool targetPublishedApi, const std::string& targetName, const SourceLoc& loc);
     bool hasPublishedApiAnnotation(const std::vector<AstAnnotation>& anns, AstVisibility vis, const std::string& file);
@@ -1271,12 +1309,23 @@ private:
     const InterfaceMethodSig* slotMethod(const InterfaceSlotSpec& slot) const;
     const InterfaceMethodSig* defaultProvider(HirInterfaceMethod origin) const;
     void interfaceContractError(TypeId owner, const std::string& file, SourceLoc loc, std::string message);
+    static int visibilityRank(AstVisibility vis);
+    static AstVisibility widerVisibility(AstVisibility a, AstVisibility b);
+    static bool isVisibilityNarrower(AstVisibility actual, AstVisibility required);
+    static const char* visibilityName(AstVisibility vis);
+    std::string accessGrantModule(const AccessGrant& grant) const;
+    AccessContract makeAccessContract(AstVisibility visibility, TypeId ownerType, const std::string& ownerModule, bool isPublishedApi, uint32_t ownerFileId = 0) const;
+    void addAccessGrant(AccessContract& contract, AccessGrant grant) const;
+    void mergeAccessContracts(AccessContract& dst, const AccessContract& src) const;
+    const AccessGrant* firstUncoveredAccessGrant(const AccessContract& actual, const AccessContract& required) const;
+    bool accessContractCovers(const AccessContract& actual, const AccessContract& required) const;
+    void checkOverrideAccess(TypeId owner, const std::string& file, SourceLoc loc, std::string_view kind, const std::string& name, const AccessContract& required, const AccessContract& actual);
     void checkOverrideReturn(TypeId owner, const std::string& file, const AstFuncDecl& method, TypeId expected, TypeId actual);
     void checkOverrideDefaults(TypeId owner, const std::string& file, const AstFuncDecl& method);
     void mergeInterfaceContract(TypeId owner, const std::string& file, SourceLoc loc, TypeId expected, ArgumentDefaults& defaults, const InterfaceSlotSpec& incoming);
     void projectArgumentDefaults(ArgumentDefaults& defaults, TypeId owner, const std::vector<TypeId>& parents);
     const InterfaceMethodSig* interfaceDefaultMethod(const FuncSig& sig) const;
-    const PropMeta* interfaceProperty(TypeId type, const std::string& name) const;
+    std::optional<InterfacePropView> interfaceProperty(TypeId type, const std::string& name) const;
     std::unique_ptr<HirExpr> checkPropertyCall(const AstExpr& expr, std::unique_ptr<HirExpr> recv, const std::string& name, TypeId expectedType);
     void collectInterfaceMethods(TypeId type, const std::string& name, std::vector<const InterfaceSlotSpec*>& candidates) const;
     std::vector<HirCallArgInit> checkInterfaceCallArgs(const std::vector<AstCallArgView>& args, const InterfaceSlotSpec& slot, SymTypeId receiver);
@@ -1509,6 +1558,7 @@ private:
     void populateSymBindingsForView(StructMeta& vmeta, TypeId canonTid, TypeId viewTid, const AstTypeDecl& decl, const std::vector<TypeId>& rawArgs, const std::string& file);
     std::string computeFuncExportSymbolKey(const FuncSig& sig) const;
     uint64_t computeFuncSigHash(const FuncSig& sig) const;
+    uint64_t hashAccessContract(const AccessContract& contract, uint64_t seed) const;
     uint64_t computeTypeLayoutHash(const HirModule& mod, TypeId tid) const;
     uint64_t computeTypeLayoutHashImpl(const HirModule& mod, TypeId tid, std::unordered_set<TypeId>& visited, bool includeLogicalKey = true) const;
     void recordImportedBodyContract(const std::string& depMod, const std::string& bodyKey, uint64_t hash);

@@ -340,6 +340,20 @@ void runNegativeMatrix() {
     const std::string property = "namespace hsb_prop\ninterface View { var n: Int\n";
     expectRejectParity("interface setter", "hsb_prop", property + "}\nfun probe(): Int = 1\n", property + "internal set }\nfun probe(): Int = 1\n", property + "public set }\nfun probe(): Int = 2\n", "interface contract", 1, 2);
 
+    const std::string getter = "namespace hsb_get\ninterface View { ";
+    expectRejectParity("interface getter", "hsb_get", getter + "val n: Int }\nfun probe(): Int = 1\n", getter + "internal val n: Int }\nfun probe(): Int = 1\n", getter + "public val n: Int }\nfun probe(): Int = 2\n", "interface contract",
+                       1, 2);
+
+    const std::string method = "namespace hsb_iface_method\ninterface Api { ";
+    expectRejectParity("interface method", "hsb_iface_method", method + "fun f(): Int }\nfun probe(): Int = 1\n", method + "internal fun f(): Int }\nfun probe(): Int = 1\n", method + "public fun f(): Int }\nfun probe(): Int = 2\n",
+                       "interface contract", 1, 2);
+    expectRejectParity("interface method published", "hsb_iface_method_pub", "namespace hsb_iface_method_pub\ninterface Api { @PublishedApi internal fun f(): Int }\nfun probe(): Int = 1\n",
+                       "namespace hsb_iface_method_pub\ninterface Api { internal fun f(): Int }\nfun probe(): Int = 1\n", "namespace hsb_iface_method_pub\ninterface Api { @PublishedApi internal fun f(): Int }\nfun probe(): Int = 2\n",
+                       "interface contract", 1, 2);
+    expectRejectParity("interface method private", "hsb_iface_method_priv", "namespace hsb_iface_method_priv\ninterface Api { internal fun f(): Int = 1 }\nfun probe(): Int = 1\n",
+                       "namespace hsb_iface_method_priv\ninterface Api { private fun f(): Int = 1 }\nfun probe(): Int = 1\n", "namespace hsb_iface_method_priv\ninterface Api { internal fun f(): Int = 2 }\nfun probe(): Int = 2\n",
+                       "interface contract", 1, 2);
+
     // 12. 改变接口槽位顺序
     expectRejectParity(
         "B3 interface slot order", "hsb_io",

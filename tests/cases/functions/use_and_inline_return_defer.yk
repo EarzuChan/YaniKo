@@ -1,11 +1,11 @@
 internal class TrackedRes(internal val name: String) : AutoCloseable {
-    internal override fun close() {
+    public override fun close() {
         println("close:" + name)
     }
 }
 
 internal struct ValTracked(internal val tag: String) : AutoCloseable {
-    internal override fun close() {
+    public override fun close() {
         println("vclose:" + tag)
     }
 }

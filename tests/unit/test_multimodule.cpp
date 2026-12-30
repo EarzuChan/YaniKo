@@ -314,7 +314,7 @@ public interface Right { public fun sum(a: Int, b: Int = a + 20): Int }
     const std::string caller = R"(
 import base.*
 internal interface Both : Right, Left
-internal class Impl : Both { internal override fun sum(i: Int, j: Int): Int = i + j }
+internal class Impl : Both { public override fun sum(i: Int, j: Int): Int = i + j }
 public fun read(): Int = )";
     yk_vm_install();
     // 只省略第二个形参时，替换第一个默认值不影响旧调用方。全部显式传值时两个来源都不依赖

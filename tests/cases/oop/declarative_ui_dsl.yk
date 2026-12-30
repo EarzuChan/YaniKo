@@ -50,7 +50,7 @@ internal class PrefixedSink(private val prefix: String, inner: RenderSink) : Ren
 }
 
 internal class ScopedResource(internal val name: String, private val sink: RenderSink) : AutoCloseable {
-    internal override fun close() {
+    public override fun close() {
         sink.emit("close($name)")
     }
 }

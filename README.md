@@ -49,7 +49,7 @@ suspend fun main() {
 
 [M6 宿主嵌入与兼容热替换](docs/proj/m6.md)、[M7.0-B 无栈协程原型](docs/proj/m7.md)和 [M6ex2 运行期具体类型与泛型共享重构](docs/proj/m6ex2.md)均已签收。
 
-[M7](docs/proj/m7.md) 已签收，包含 [M7.1 协程语言与宿主运行时](docs/proj/m7/integration.md)和 [M7.2 结构化任务、标准库与挂起入口](docs/proj/m7/structured.md)。正式无源码分发由 [M6ex](docs/proj/m6ex.md) 单独验收。
+[M7](docs/proj/m7.md) 已签收，包含 [M7.1 协程语言与宿主运行时](docs/proj/m7/integration.md)和 [M7.2 结构化任务、标准库与挂起入口](docs/proj/m7/structured.md)。[M7ex1 语言语义与类型系统一致性修复](docs/proj/m7ex1.md) 已签收。正式无源码分发由 [M6ex](docs/proj/m6ex.md) 单独验收。
 
 ## 构建与测试
 

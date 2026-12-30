@@ -209,8 +209,8 @@ public fun interface SamCompute {
     public fun calc(v: Int): Int
 }
 
-internal class AotPeerImpl(internal val bias: Int, internal override val label: String) : PeerWorker {
-    internal override fun work(cb: (Int) -> Int, x: Int): Int = cb(x + bias) + label.length
+internal class AotPeerImpl(internal val bias: Int, public override val label: String) : PeerWorker {
+    public override fun work(cb: (Int) -> Int, x: Int): Int = cb(x + bias) + label.length
     internal fun toString(): String = "AotPeer($label,$bias)"
     internal fun hashCode(): Int = bias * 31 + label.hashCode()
     internal fun equals(other: AotPeerImpl): Boolean = bias == other.bias && label == other.label

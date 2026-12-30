@@ -3733,6 +3733,35 @@ void TypeChecker::collectSealedDeclarations() {
         fingerprint(fingerprint, entry.first);
 }
 
+uint64_t TypeChecker::hashAccessContract(const AccessContract& contract, uint64_t seed) const {
+    std::vector<std::string> keys;
+    keys.reserve(contract.grants.size());
+    for (const auto& grant : contract.grants) {
+        std::string key;
+        switch (grant.visibility) {
+        case AstVisibility::Public:
+            key = "pub";
+            break;
+        case AstVisibility::Internal:
+            key = "int|" + accessGrantModule(grant) + (grant.isPublishedApi ? "|pubapi" : "|plain");
+            break;
+        case AstVisibility::Private:
+            key = "priv|" + accessGrantModule(grant);
+            if (m_types.isValid(grant.ownerType)) {
+                key += "|" + m_types.get(m_types.canonicalOf(grant.ownerType)).mangleName;
+            }
+            break;
+        }
+        keys.push_back(std::move(key));
+    }
+    std::ranges::sort(keys);
+    uint64_t h = fnv1a64U64(static_cast<uint64_t>(keys.size()), fnv1a64Str("access", seed));
+    for (const auto& k : keys) {
+        h = fnv1a64Str(k, h);
+    }
+    return h;
+}
+
 uint64_t TypeChecker::computeTypeLayoutHashImpl(const HirModule& mod, TypeId tid, std::unordered_set<TypeId>& visited, bool includeLogicalKey) const {
     if (!m_types.isValid(tid)) {
         return 0;
@@ -3846,12 +3875,8 @@ uint64_t TypeChecker::computeTypeLayoutHashImpl(const HirModule& mod, TypeId tid
                 const auto& sl = im.slots[si];
                 h = fnv1a64U64(static_cast<uint64_t>(sl.kind), h);
                 h = fnv1a64Str(sl.name, h);
-                // 抽象访问器没有独立导出符号，须随接口槽保留其可见性
-                if (sl.kind != InterfaceSlotSpec::Kind::Method) {
-                    const auto& prop = m_interfaces.at(sl.declaringInterface).abstractProps.at(sl.name);
-                    const auto visibility = sl.kind == InterfaceSlotSpec::Kind::PropSet ? prop.setterVisibility : prop.visibility;
-                    h = fnv1a64U64(static_cast<uint64_t>(visibility), h);
-                }
+                // 接口方法与访问器均须随接口槽保留完整访问契约（含权限等级、归属与 @PublishedApi）
+                h = hashAccessContract(sl.access, h);
                 if (sl.isSuspend)
                     h = fnv1a64Str("suspend", h);
                 // 仅经接口调用的下游不必导入具体实现，须从最终分派槽核对插件插入的隐藏参数

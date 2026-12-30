@@ -656,8 +656,8 @@ public fun driveVmClosureChurn(cb: (Int) -> Int, iters: Int): Int {
     return total
 }
 
-internal class VmPeerImpl(internal val scale: Int, internal override val label: String) : PeerWorker {
-    internal override fun work(cb: (Int) -> Int, x: Int): Int = cb(x * scale) + label.length
+internal class VmPeerImpl(internal val scale: Int, public override val label: String) : PeerWorker {
+    public override fun work(cb: (Int) -> Int, x: Int): Int = cb(x * scale) + label.length
     internal fun toString(): String = "VmPeer($label,$scale)"
     internal fun hashCode(): Int = scale * 97 + label.hashCode()
     internal fun equals(other: VmPeerImpl): Boolean = scale == other.scale && label == other.label
