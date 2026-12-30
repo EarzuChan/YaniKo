@@ -219,7 +219,8 @@ void checkTimerAllocations(bool vm) {
             YkTask* task = nullptr;
             auto status = launch(space, module, "after", {"Int", "ULong"}, "Int", &args, sizeof(args), &task);
             allocation.failAt = 0;
-            HOST_REQUIRE(allocation.attempts == fail);
+            // 定时堆失败后独立任务还会尝试保存一次失败诊断
+            HOST_REQUIRE(allocation.attempts == (fail == 1 ? 1u : 3u));
             if (fail == 1) {
                 HOST_REQUIRE(status == YK_ERR_OOM && !task);
             } else {

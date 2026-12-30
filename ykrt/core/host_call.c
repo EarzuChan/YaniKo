@@ -9,6 +9,12 @@
 #include <stdlib.h>
 #include <string.h>
 
+int ykrt_main_contract_matches(const YkHostExportFuncDesc* fn, int present, int is_suspend, int returns_int) {
+    if (!fn->is_root_ns || !fn->short_name || strcmp(fn->short_name, "main") != 0)
+        return 1;
+    return present && !fn->param_count && !fn->has_hidden_context && fn->is_suspend == is_suspend && fn->ret_type_sig && strcmp(fn->ret_type_sig, returns_int ? "Int" : "Unit") == 0;
+}
+
 typedef struct YkBoundParam {
     size_t offset;
     uint32_t node_count;

@@ -5240,8 +5240,7 @@ LirModule Lowering::lower(const HirModule& hir) {
         lf.sigHash = hf.sigHash;
         lf.firstParamIsMutatingRef = hf.isMutating;
         lf.declLine = hf.loc.line;
-        if (!hf.isSuspend && hf.name == "main" && (hf.ownerNamespace.empty() || hf.ownerNamespace == hir.moduleName) && hf.params.empty() && !hf.isStructMethod && !hf.isClassMethod && !hf.isPrelude && !hf.isNative && !hf.isExternal &&
-            !hf.isImported) {
+        if (hf.name == "main" && (hf.ownerNamespace.empty() || hf.ownerNamespace == hir.moduleName) && hf.params.empty() && !hf.isStructMethod && !hf.isClassMethod && !hf.isPrelude && !hf.isNative && !hf.isExternal && !hf.isImported) {
             mod.mainFuncIndex = static_cast<int32_t>(lf.id);
         }
 

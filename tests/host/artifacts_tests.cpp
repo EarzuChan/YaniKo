@@ -5,6 +5,7 @@
  * T02 / B8-11：.ykb 2.x/3.0/4.0/5.0/6.0/7.0/8.0/9.0/10.0 与 ABI 21/22/23/24/25/26/27 映像缺少执行资格、构造状态、完整逻辑泛型契约、无序号捕获身份、未证契约标记、声明级形参归属或共享泛型体局部及传递关系证明，不能证明等价，因而按不兼容处理：
  * .ykb 11.0 与 ABI 28 映像还可能包含按擦除类型放行的接口调用
  * .ykb 13.0 与 ABI 30 缺少统一的挂起契约；同期原型另有独立格式。旧产物冷装载和热替换均须在初始化前拒绝
+ * .ykb 14.0 与 ABI 31 的入口只支持同步调用
  */
 
 namespace {
@@ -220,12 +221,15 @@ void expectLegacyImage(const std::filesystem::path& dir, const std::string& abi,
 
 int runArtifactsTests() {
     int before = hosttest::failures();
+    const auto previous = fixtures / "ykb14_abi31_entry";
+    expectLegacyBytecode(previous, 14u, "previous.ykb", "previous");
     const auto legacy = fixtures / "ykb13_abi30_suspend";
     expectLegacyBytecode(legacy, 13u, "plain.ykb", "plain");
     expectLegacyBytecode(legacy, 0x4D37u, "paused.ykb", "paused", 13, 5u);
     expectLegacyBytecode(fixtures / "ykb12_abi29_context", 12u, "empty.ykb", "empty");
     expectLegacyBytecode(fixtures / "ykb11_abi28_interface", 11u, "typed.ykb", "typed");
 #if !defined(_M_ARM64) && !defined(__aarch64__)
+    expectLegacyImage(previous, "31", "previous.ykn");
     expectLegacyImage(legacy, "30", "plain.ykn");
     expectLegacyImage(legacy, std::to_string(0x4D370005u), "paused.ykn");
     expectLegacyImage(fixtures / "ykb12_abi29_context", "29", "empty.ykn");

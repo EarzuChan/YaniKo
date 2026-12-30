@@ -1198,10 +1198,17 @@ static int read_coro_state(YkByteReader* r, const YkVmModule* mod, uint32_t fi, 
     return ykrt_coro_valid_frame(d);
 }
 
+static int valid_main(const YkVmModule* mod, const YkVmFunction* fn) {
+    if (!fn->name || strcmp(fn->name, "main") != 0 || fn->param_count || fn->is_external || fn->is_native || (fn->mig_flags & YK_YKB_FFLAG_IS_IMPORTED) || !fn->insn_count || fn->ret_type_idx >= mod->type_count)
+        return 0;
+    const YkTypeDesc* result = &mod->types[fn->ret_type_idx].desc;
+    return result->kind == YK_TYPE_UNIT || (result->kind == YK_TYPE_I32 && result->size == sizeof(int32_t) && result->align == _Alignof(int32_t));
+}
+
 static int read_coro_function(YkByteReader* r, YkVmModule* mod, uint32_t i) {
     YkVmFunction* fn = &mod->funcs[i];
     if (fn->is_external || fn->first_param_mut_ref || (fn->mig_flags & YK_YKB_FFLAG_IS_IMPORTED) || fn->ret_type_idx >= mod->type_count || fn->param_count > fn->reg_count || (!fn->is_native && !fn->insn_count) ||
-        i == (uint32_t)mod->init_func_index || i == (uint32_t)mod->main_func_index)
+        i == (uint32_t)mod->init_func_index)
         return 0;
     YkVmCoroFunction* coro = (YkVmCoroFunction*)calloc(1, sizeof(*coro));
     if (!coro)
@@ -2693,6 +2700,12 @@ YkVmModule* ykvm_load_module(const uint8_t* data, size_t size, char* err_buf, si
             return NULL;
         }
     }
+    const YkVmFunction* main_fn = mod->main_func_index >= 0 ? &mod->funcs[mod->main_func_index] : NULL;
+    if (main_fn && !valid_main(mod, main_fn)) {
+        snprintf(err_buf, err_cap, "invalid bytecode: invalid main entry");
+        ykvm_free_module(mod);
+        return NULL;
+    }
     if (!read_coro_entries(&r, mod)) {
         snprintf(err_buf, err_cap, "invalid bytecode: bad coroutine entry dependencies");
         ykvm_free_module(mod);
@@ -2704,6 +2717,11 @@ YkVmModule* ykvm_load_module(const uint8_t* data, size_t size, char* err_buf, si
     uint32_t ei = 0u;
     for (uint32_t hi = 0u; hi < mod->host_func_count; ++hi) {
         const YkHostExportFuncDesc* hf = &mod->host_funcs[hi];
+        if (!ykrt_main_contract_matches(hf, main_fn != NULL, main_fn && main_fn->coro, main_fn && mod->types[main_fn->ret_type_idx].desc.kind == YK_TYPE_I32)) {
+            snprintf(err_buf, err_cap, "invalid bytecode: inconsistent main contract");
+            ykvm_free_module(mod);
+            return NULL;
+        }
         if (hf->export_symbol_key == NULL) {
             continue;
         }

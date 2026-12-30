@@ -1,5 +1,41 @@
 #include "module_support.hpp"
 
+YK_TEST(generic_specialization_keeps_internal_visibility) {
+    const std::string api = R"(
+namespace library
+
+public class Cell<T> {
+    @PublishedApi
+    internal val value: T
+
+    @PublishedApi
+    internal constructor(item: T) { value = item }
+
+    @PublishedApi
+    internal fun read(): T = value
+}
+
+public fun <T> through(item: T): T = Cell<T>(item).read()
+public inline fun first(): Int = Cell<Int>(1).value
+)";
+    auto check = [&](const std::string& source, const std::string& expected = {}) {
+        DiagnosticEngine diag("App.yk");
+        checkWithStd("app", "App.yk", {{"library", "Library.yk", true, true, api}, {"app", "App.yk", false, true, "import library.*\n" + source}}, diag);
+        if (expected.empty()) {
+            if (diag.hasErrors())
+                throw test::TestFailure(diag.items().front().message);
+        } else {
+            YK_ASSERT_TRUE(diag.hasErrors());
+            YK_ASSERT_CONTAINS(diag.items().front().message, expected);
+        }
+    };
+    check("fun main(): Int = through(first()) + through(\"a\").length");
+    check("public inline fun create(): Cell<Int> = Cell<Int>(1)", "internal constructor");
+    check("fun read(x: Cell<Int>): Int = x.read()", "internal method");
+    check("public inline fun read(x: Cell<Int>): Int = x.value", "internal property");
+    check("public fun <T> read(x: Cell<T>): T = x.value\nfun use(x: Cell<Int>): Int = read(x)", "internal property");
+}
+
 YK_TEST(cross_module_multihop_witness_sharing_and_cast_messages) {
     const std::string libaSrc = R"(
 namespace liba

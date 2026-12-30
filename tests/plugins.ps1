@@ -27,6 +27,7 @@ try {
         Invoke-YkCheck 42 @('run', $mode, $guard, "$root/order.yk")
         Invoke-YkCheck 37 @('run', $mode, $context, "$root/recursive.yk")
         Invoke-YkCheck 54 @('run', $mode, $context, "$root/refs.yk")
+        Invoke-YkCheck 42 @('run', $mode, $context, "$root/suspend.yk")
         Invoke-YkCheck 0 @('build', $mode, $context, "$root/app", '--out', $work)
     }
     foreach ($lib in 'ykb','ykn') {
@@ -50,6 +51,14 @@ try {
     $native = $recursive.Substring(0, $recursive.IndexOf('@Trace')) + "@Trace`n@Native(`"test`")`nfun outside(x: Int): Int`nfun main(): Int = 0"
     [IO.File]::WriteAllText("$work/native.yk", $native)
     Invoke-YkCheck 101 @('run', $context, "$work/native.yk") @("declaration 'outside': cannot change native")
+    $suspend = [IO.File]::ReadAllText("$root/suspend.yk")
+    [IO.File]::WriteAllText("$work/hidden.yk", $suspend.Replace('suspend fun main', "@Trace`nsuspend fun main"))
+    Invoke-YkCheck 101 @('run', $context, "$work/hidden.yk") @("declaration 'main': invalid context provider, entry point")
+    [void](New-Item -ItemType Directory -Path "$work/invalid/src" -Force)
+    $test = (Resolve-Path -LiteralPath "$PSScriptRoot/../test").Path.Replace('\', '/')
+    [IO.File]::WriteAllText("$work/invalid/yaniko.module.yaml", "name: invalid`ndependencies:`n    test: $test`n")
+    [IO.File]::WriteAllText("$work/invalid/src/Test.yk", "import test.*`n@Test`nsuspend fun example() {}`n")
+    Invoke-YkCheck 101 @('test', "$work/invalid") @("declaration 'example': a test function cannot suspend")
     Invoke-YkCheck 1 @('test', "$root/suite") @('(?s)PASS. VM first.*FAIL. VM fails.*PASS. VM last.*VM 2/3 passed.*PASS. AOT first.*FAIL. AOT fails.*PASS. AOT last.*AOT 2/3 passed')
     & "$PSScriptRoot/plugin-propagation.ps1" -Bin $Bin -w "$work/propagation"
     & "$PSScriptRoot/plugin-semantic.ps1" -bin $Bin -w "$work/semantic"

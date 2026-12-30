@@ -1,0 +1,5 @@
+namespace previous
+
+public suspend fun probe(): Int = 42
+
+fun main(): Int = 0

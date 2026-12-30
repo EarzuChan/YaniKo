@@ -32,7 +32,11 @@ auto task = space.start<int32_t>("coro_ui", "displayResult", token.id());
 
 在原线程把 `space.completion_event()` 返回的借用事件加入等待集合。不要关闭或重置它。`space.next_timeout()` 会接收通知并返回等待毫秒数。有就绪任务时返回零，此时应立即驱动。事件触发或等待超时后都要调用 `space.pump(budget)`，也可用 `task.step()` 只驱动一个任务。预算为零时只接收通知。上例中的字节数转换在原线程消费完成时执行。
 
-某个任务触发 `panic` 时，`pump` 停止本轮驱动并抛出 `yk::HostError`。需要保留步数时用 `space.try_pump(budget, steps)`，失败的这一步也计入 `steps`。其余就绪任务可在处理错误后继续驱动。
+改用[结构化下载](../../../tests/coroutine/coro_ui/src/Ui.yk)时，将启动函数名改为 `displayStructured`。只驱动父任务无法执行排队的子任务。继续用 `space.pump`，或在生产线程能独立投递后，由原线程调用 `task.run()` 驱动至终态。
+
+`run()` 按空间就绪顺序调度，使用系统时钟和完成事件阻塞等待，只返回目标树的执行状态。其他根任务也可能在此期间结束。对失败任务再次调用 `run()` 或查询结果，会恢复该树首次失败的诊断。取消时返回 `YK_OK`，再查 `task.state()`。自定义时钟需要推进时返回 `YK_ERR_DENIED`，宿主可以继续分步驱动。
+
+某棵任务树失败并完成清理时，`pump` 停止本轮驱动并抛出 `yk::HostError`。需要保留步数时用 `space.try_pump(budget, steps)`，失败的这一步也计入 `steps`。其余就绪任务可在处理错误后继续驱动。
 
 组件销毁时显式调用 `task.cancel()`，继续驱动到终态。若取消与完成同时待处理，取消优先，载荷仍会归还。任务句柄析构或 `release()` 只分离句柄，空间继续管理未结束的任务。凭据析构只释放生产端引用。
 

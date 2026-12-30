@@ -207,7 +207,7 @@ void ykrt_coro_accept(YkCoroScheduler* scheduler) {
         YkCoroTicket* entry = *ticket_slot(scheduler, token->id);
         entry->delivered = 1;
         if (entry->consumer)
-            ykrt_coro_ready(scheduler, entry->consumer);
+            ykrt_coro_ready(entry->consumer);
     }
     ReleaseSRWLockExclusive(&hub->lock);
 }

@@ -71,6 +71,34 @@ fun runNested(): Int {
     assertCompileOkAndVerified(src, "enclosing_this_growth_safety");
 }
 
+YK_TEST(suspend_structured_api_contracts) {
+    const std::string imports = "import std.coroutines.*\n";
+    assertCompileOkAndVerified(imports + R"(
+fun <T> submit(scope: CoroutineScope, value: T): Deferred<T> = scope.async { value }
+suspend fun main(): Int = coroutineScope {
+    val value = submit(this, 42)
+    val label = submit(this, "answer")
+    val job: Job = value
+    job.join()
+    if (label.await() == "answer") value.await() else 0
+}
+)",
+                               "structured_factories");
+    assertCompileFails(imports + "fun f() { coroutineScope { yield() } }", "only allowed from a suspend", "sync_scope");
+    assertCompileFails(imports + "fun f(job: Job) { job.join() }", "only allowed from a suspend", "sync_join");
+    assertCompileFails(imports + "fun f(job: Deferred<Int>): Int = job.await()", "only allowed from a suspend", "sync_await");
+    assertCompileFails(imports + "suspend fun f(): Int = coroutineScope { async { \"string\" }.await() }", "type mismatch", "wrong_await_type");
+    assertCompileFails(imports + "fun f(x: AnyRef): CoroutineScope = CoroutineScope(x)", "internal constructor", "internal_scope");
+    assertCompileFails(imports + "class Wrapper(job: Job) : Job by job", "sealed interface 'Job'", "foreign_job");
+    assertCompileFails(imports + "interface OtherJob : Job", "sealed interface 'Job'", "foreign_job_interface");
+    for (auto type : {"Int", "String"}) {
+        assertCompileFails(imports + "fun f(x: AnyRef): Job = Deferred<" + type + ">(x)", "internal constructor", std::string("internal_deferred_") + type);
+    }
+    assertCompileFails(imports + "typealias D = Deferred<Int>\nfun ref(): (AnyRef) -> D = ::D", "internal constructor", "deferred_ctor_alias");
+    assertCompileFails(imports + "public inline fun f(x: AnyRef) { _cancel(x) }", "unresolved function '_cancel'", "inline_cannot_access_std_internal");
+    assertCompileFails(imports + "public fun <T> f(t: T, x: AnyRef) { _cancel(x) }\nfun main() { f(1, \"x\") }", "unresolved function '_cancel'", "template_cannot_access_std_internal");
+}
+
 YK_TEST(suspend_parser_and_declaration_contracts) {
     // 正向：顶层 / 扩展 / 成员 / override / 局部 fun / 匿名 object 方法 / inline mutating / operator invoke / 函数类型语法
     assertCompileOkAndVerified(R"(
@@ -151,7 +179,15 @@ suspend fun testLocalAndAnon(
     assertCompileFails("@External(\"test.dll\")\nfun bad(vararg xs: Int): Int\nsuspend fun call(): Int = bad(1, 2)", "@External functions cannot have a 'vararg' parameter", "suspend_caller_external_vararg");
     assertCompileFails("@External(\"test.dll\")\nfun bad(@Pointer vararg xs: Int)", "@External functions cannot have a 'vararg' parameter", "external_pointer_vararg");
     assertCompileOkAndVerified("annotation class Test\n@Test\nsuspend fun t() {}", "user_annotation_identity");
-    assertCompileFails("suspend fun main() {}", "cannot be marked 'suspend'", "suspend_main");
+    assertCompileOkAndVerified("suspend fun main() {}", "suspend_main_unit");
+    assertCompileOkAndVerified("suspend fun value(): Int = 42\nsuspend fun main(): Int = value()", "suspend_main_int");
+    assertCompileFails("suspend fun main(x: Int) {}", "must not take any parameters", "suspend_main_args");
+    assertCompileFails("suspend fun <T> main() {}", "cannot declare type parameters", "suspend_main_generic");
+    assertCompileFails("suspend fun main() = true", "must return 'Unit' or 'Int'", "suspend_main_return");
+    assertCompileFails("fun main() {}\nsuspend fun main() {}", "duplicate entry point", "suspend_main_duplicate");
+    assertCompileFails("namespace app.sub\nsuspend fun main() {}", "only allowed in the module root namespace", "suspend_main_namespace");
+    assertCompileFails("@Native(\"app.main\") suspend fun main()", "cannot be @Native or @External", "suspend_main_native");
+    assertCompileFails("suspend fun main() {}\nfun f() { main() }", "suspend", "suspend_main_sync_caller");
     assertCompileFails("struct S(var x: Int) { mutating suspend fun f() {} }", "non-inline 'mutating' function", "suspend_mutating_non_inline");
     assertCompileFails("class C { suspend operator fun plus(o: C): C = this }", "'suspend' operator function is only allowed for 'invoke'", "suspend_operator_plus");
 }
@@ -383,7 +419,8 @@ YK_TEST(suspend_hir_rejects_native_callback_contract_changes) {
 
 YK_TEST(suspend_hir_rejects_inconsistent_bindings) {
     yk::DiagnosticEngine diag("app.yk");
-    auto mod = compileSingleWithStd(R"(
+    // 只包含本例实际调用的接口槽，排除未实例化的依赖声明
+    const std::string source = R"(
 interface Job { suspend fun apply(): Int }
 class Worker : Job { public override suspend fun apply(): Int = 3 }
 suspend fun test(job: Job): Int {
@@ -391,8 +428,8 @@ suspend fun test(job: Job): Int {
     val ref: suspend () -> Int = ::local
     return ref()
 }
-)",
-                                    diag);
+)";
+    auto mod = checkWithStd("app", "app.yk", {{"app", "app.yk", false, true, source}}, diag, {});
     YK_ASSERT_TRUE(!diag.hasErrors() && yk::verifyHir(mod, diag));
     bool checkedLocal = false;
     for (auto& contract : mod.localContracts) {

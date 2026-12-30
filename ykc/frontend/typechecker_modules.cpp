@@ -61,24 +61,18 @@ bool TypeChecker::isModuleApiDep(const std::string& modName) const {
     return it != m_depIsApi.end() && it->second;
 }
 
-int TypeChecker::matchSymbolInFileScope(const FileScope* cur, const std::string& symName, const std::string& ownerModule, const std::string& ownerNs, uint32_t ownerFileId, AstVisibility vis, bool isPublishedApi,
-                                        const std::string& queryName) const {
+int TypeChecker::matchSymbolInFileScope(const FileScope* cur, const std::string& symName, const std::string& ownerModule, const std::string& ownerNs, uint32_t ownerFileId, AstVisibility vis, const std::string& queryName) const {
     std::string effectiveOwnerMod = ownerModule.empty() ? m_moduleName : ownerModule;
     std::string effectiveOwnerNs = ownerNs.empty() ? effectiveOwnerMod : ownerNs;
 
-    // 1. 可见性过滤
+    // @PublishedApi 仅允许声明模块在公开展开体中使用 internal，不改变调用方的名称查找范围
     if (cur != nullptr) {
         if (effectiveOwnerMod == cur->moduleName) {
             if (vis == AstVisibility::Private && ownerFileId != cur->fileId) {
                 return 0;
             }
-        } else {
-            if (vis == AstVisibility::Private) {
-                return 0;
-            }
-            if (vis == AstVisibility::Internal && !(isPublishedApi && (m_state.inPublicInline || m_inGenericInstantiation))) {
-                return 0;
-            }
+        } else if (vis != AstVisibility::Public) {
+            return 0;
         }
     }
 
@@ -121,8 +115,8 @@ int TypeChecker::matchSymbolInFileScope(const FileScope* cur, const std::string&
     return 0;
 }
 
-int TypeChecker::matchSymbolInCurrentFile(const std::string& symName, const std::string& ownerModule, const std::string& ownerNs, uint32_t ownerFileId, AstVisibility vis, bool isPublishedApi, const std::string& queryName) const {
-    return matchSymbolInFileScope(currentFileScope(), symName, ownerModule, ownerNs, ownerFileId, vis, isPublishedApi, queryName);
+int TypeChecker::matchSymbolInCurrentFile(const std::string& symName, const std::string& ownerModule, const std::string& ownerNs, uint32_t ownerFileId, AstVisibility vis, const std::string& queryName) const {
+    return matchSymbolInFileScope(currentFileScope(), symName, ownerModule, ownerNs, ownerFileId, vis, queryName);
 }
 
 const TypeChecker::TypeAliasInfo* TypeChecker::lookupTypeAliasInfo(const std::string& queryName, const std::string& file) const {
@@ -144,7 +138,7 @@ const TypeChecker::TypeAliasInfo* TypeChecker::lookupTypeAliasInfo(const std::st
             if (info.decl == nullptr) {
                 continue;
             }
-            int prio = matchSymbolInFileScope(fs, info.decl->name, info.ownerModule, info.ownerNamespace, info.ownerFileId, info.decl->visibility, info.isPublishedApi, queryName);
+            int prio = matchSymbolInFileScope(fs, info.decl->name, info.ownerModule, info.ownerNamespace, info.ownerFileId, info.decl->visibility, queryName);
             if (prio > bestPrio) {
                 bestPrio = prio;
                 best = &info;
@@ -179,8 +173,7 @@ int TypeChecker::matchTypePath(const FileScope* fs, const std::string& path, con
         if (it == found->second.end())
             return 0;
         auto& d = *it->second;
-        auto published = std::ranges::any_of(d.annotations, [](auto& a) { return a.name == "PublishedApi"; });
-        int rank = matchSymbolInFileScope(fs, root, source->moduleName, source->namespaceName, source->fileId, d.visibility, published, requested);
+        int rank = matchSymbolInFileScope(fs, root, source->moduleName, source->namespaceName, source->fileId, d.visibility, requested);
         if (!rank)
             return 0;
         if (!priority)
@@ -228,8 +221,8 @@ const TypeChecker::GenericTypeTemplate* TypeChecker::lookupGenericTypeTemplate(c
             if (gt.astDecl == nullptr) {
                 continue;
             }
-            int prio = gt.name.find('.') != std::string::npos ? matchTypePath(fs, gt.name, gt.sourceFile, queryName)
-                                                              : matchSymbolInFileScope(fs, gt.name, gt.ownerModule, gt.ownerNamespace, gt.ownerFileId, gt.astDecl->visibility, gt.isPublishedApi, queryName);
+            int prio =
+                gt.name.find('.') != std::string::npos ? matchTypePath(fs, gt.name, gt.sourceFile, queryName) : matchSymbolInFileScope(fs, gt.name, gt.ownerModule, gt.ownerNamespace, gt.ownerFileId, gt.astDecl->visibility, queryName);
             if (prio > bestPrio) {
                 bestPrio = prio;
                 best = &gt;
@@ -569,7 +562,7 @@ void TypeChecker::checkGenericTemplatesForPrivateDepLeaks() {
             for (uint32_t fid : foIt->second) {
                 const auto& fs = m_funcSigs[fid];
                 if (!fs.ownerModule.empty() && fs.ownerModule != m_moduleName && !isModuleApiDep(fs.ownerModule)) {
-                    if (matchSymbolInCurrentFile(fs.name, fs.ownerModule, fs.ownerNamespace, fs.ownerFileId, fs.visibility, fs.isPublishedApi, name) > 0) {
+                    if (matchSymbolInCurrentFile(fs.name, fs.ownerModule, fs.ownerNamespace, fs.ownerFileId, fs.visibility, name) > 0) {
                         outDepMod = fs.ownerModule;
                         return true;
                     }
@@ -580,7 +573,7 @@ void TypeChecker::checkGenericTemplatesForPrivateDepLeaks() {
         if (gfIt != m_genericFuncs.end()) {
             for (const auto& gf : gfIt->second) {
                 if (!gf.ownerModule.empty() && gf.ownerModule != m_moduleName && !isModuleApiDep(gf.ownerModule)) {
-                    if (matchSymbolInCurrentFile(gf.name, gf.ownerModule, gf.ownerNamespace, gf.ownerFileId, gf.astDecl->visibility, false, name) > 0) {
+                    if (matchSymbolInCurrentFile(gf.name, gf.ownerModule, gf.ownerNamespace, gf.ownerFileId, gf.astDecl->visibility, name) > 0) {
                         outDepMod = gf.ownerModule;
                         return true;
                     }

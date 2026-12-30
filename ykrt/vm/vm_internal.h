@@ -153,7 +153,7 @@ static inline uint64_t vm_expected_ref_type_id(const YkTypeDesc* td) {
 
 void ykvm_free_loaded_module(YkVmLoadedModule* lm);
 void ykvm_retire_loaded_module(YkVmSpaceState* st, YkVmLoadedModule* lm);
-YkStatus ykvm_invoke_entry(YkSpace* space, YkVmSpaceState* st, YkVmLoadedModule* lm, uint32_t fn_idx, void* args, void* ret, int32_t* out_int_ret);
+YkStatus ykvm_invoke_entry(YkSpace* space, YkVmSpaceState* st, YkVmLoadedModule* lm, uint32_t fn_idx, void* args, void* ret);
 YkStatus ykvm_bind_natives(YkSpace* space, const YkVmModule* mod, YkBoundNative** out_natives);
 /* 物化单个 @Native val 槽并维护就绪状态（首次装载与热替换新增项共用） */
 YkStatus ykvm_materialize_native_global(YkSpace* space, YkVmLoadedModule* lm, uint32_t gi);

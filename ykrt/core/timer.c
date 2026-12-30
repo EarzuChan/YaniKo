@@ -66,7 +66,8 @@ int ykrt_coro_add_timer(YkSpace* space, YkTask* task, uint64_t delay) {
     return 1;
 }
 
-void ykrt_coro_remove_timer(YkCoroScheduler* scheduler, YkTask* task) {
+void ykrt_coro_remove_timer(YkTask* task) {
+    YkCoroScheduler* scheduler = task->scheduler;
     uint32_t index = task->timer_index;
     if (!index)
         return;
@@ -90,7 +91,7 @@ void ykrt_coro_remove_timer(YkCoroScheduler* scheduler, YkTask* task) {
     place(scheduler, index, last);
 }
 
-static uint32_t poll_ready(YkSpace* space) {
+uint32_t ykrt_coro_poll(YkSpace* space) {
     YkCoroScheduler* scheduler = space->scheduler;
     if (!scheduler)
         return UINT32_MAX;
@@ -105,14 +106,10 @@ static uint32_t poll_ready(YkSpace* space) {
                     return 0;
                 return delay >= UINT32_MAX ? UINT32_MAX - 1 : (uint32_t)delay;
             }
-            ykrt_coro_ready(scheduler, first);
+            ykrt_coro_ready(first);
         }
     }
     return scheduler->ready_head ? 0 : UINT32_MAX;
-}
-
-void ykrt_coro_poll(YkSpace* space) {
-    (void)poll_ready(space);
 }
 
 YkStatus yk_space_next_timeout(YkSpace* space, uint32_t* out_ms) {
@@ -121,6 +118,6 @@ YkStatus yk_space_next_timeout(YkSpace* space, uint32_t* out_ms) {
         return status;
     if (!out_ms)
         return YK_ERR_INVALID_ARG;
-    *out_ms = poll_ready(space);
+    *out_ms = ykrt_coro_poll(space);
     return YK_OK;
 }

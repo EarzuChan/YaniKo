@@ -16,7 +16,7 @@ extern "C" {
 #define YK_YKB_MAGIC_3 0x21u
 
 #define YK_YKB_FORMAT_MAJOR YK_BYTECODE_MAJOR_VERSION
-/* 14.0 将挂起能力、原生调用和恢复点纳入统一契约 */
+/* 15.0 允许挂起入口，入口与其他函数共用挂起标记和恢复契约 */
 #define YK_YKB_FORMAT_MINOR 0u
 
 /* 对象守卫种类：成员核验构造与来源状态，字段只核验构造状态 */

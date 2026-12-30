@@ -2915,22 +2915,20 @@ C11EmitOutput emitC11(const LirModule& mod) {
 
     std::string mainEntryExpr = "NULL";
     std::string mainRetKindExpr = "YK_VAL_UNIT";
+    bool mainIsSuspend = false;
     if (mod.mainFuncIndex >= 0 && static_cast<size_t>(mod.mainFuncIndex) < mod.functions.size()) {
         size_t mfi = static_cast<size_t>(mod.mainFuncIndex);
         const auto& mfn = mod.functions[mfi];
         bool mainIsInt = (mod.types.get(mfn.returnType).kind == TypeKind::I32);
-        mainEntryExpr = "ykc_main_entry";
+        mainIsSuspend = mfn.isSuspend;
+        mainEntryExpr = mfn.isExported ? exportWrapper(mfn) : "ykc_main_entry";
         mainRetKindExpr = mainIsInt ? "YK_VAL_INT" : "YK_VAL_UNIT";
-        out << "static void ykc_main_entry(YkSpace* ykc_sp, uint32_t yk_inst, void* ykc_args, void* ykc_ret) {\n";
-        out << "    (void)ykc_args;\n";
-        if (mainIsInt) {
-            out << "    int32_t ykc_r = " << funcSymbols[mfi] << "(ykc_sp, yk_inst);\n";
-            out << "    if (ykc_ret != NULL) { memcpy(ykc_ret, &ykc_r, sizeof(ykc_r)); }\n";
-        } else {
-            out << "    (void)ykc_ret;\n";
-            out << "    " << funcSymbols[mfi] << "(ykc_sp, yk_inst);\n";
+        if (!mfn.isExported) {
+            out << "static void ykc_main_entry(YkSpace* ykc_sp, uint32_t yk_inst, void* ykc_args, void* ykc_ret) {\n";
+            out << "    (void)ykc_args;\n";
+            emitBridgeCall(mfn);
+            finishBridgeCall(mfn);
         }
-        out << "}\n\n";
     }
 
     if (!mod.hostExportFuncs.empty()) {
@@ -3096,6 +3094,7 @@ C11EmitOutput emitC11(const LirModule& mod) {
     out << "    " << (!validValueArrayDescs.empty() ? "ykc_value_array_descs" : "NULL") << ",\n";
     out << "    " << mainEntryExpr << ",\n";
     out << "    " << mainRetKindExpr << ",\n";
+    out << "    " << (mainIsSuspend ? "1u" : "0u") << ",\n";
     out << "    " << mod.hostExportFuncs.size() << "u,\n";
     out << "    " << (!mod.hostExportFuncs.empty() ? "ykc_host_funcs" : "NULL") << ",\n";
     out << "    " << testEntries.size() << "u,\n";

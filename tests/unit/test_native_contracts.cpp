@@ -188,14 +188,13 @@ YK_TEST(legacy_version_and_std_internal_native_rejection) {
         YK_ASSERT_CONTAINS(std::string(yk_space_last_error(sp.get())), "version");
     }
 
-    // 2. 非 std 模块企图直接绑定内部 std 原语（如 "yk.print"）在 VM 与 AOT 双模式下均须在 init_fn 前被拒绝
-    {
+    // 2. 内部同步与挂起原语都只允许 std 绑定，两个后端均须在初始化之前拒绝
+    for (const std::string decl : {"@Native(\"yk.print\") fun illegal(s: String)", "@Native(\"yk.coro.pause\") suspend fun illegal(ms: Long)"}) {
         const std::string hijackSrc = R"(
 @Native("bindings.hijack_boot")
 fun trackBoot(): Int
 
-@Native("yk.print")
-fun illegalDirectStdPrint(s: String)
+)" + decl + R"(
 
 val bootGuard: Int = trackBoot()
 fun main(): Int = bootGuard
@@ -212,7 +211,10 @@ fun main(): Int = bootGuard
         for (bool isAot : {false, true}) {
             g_hijackInitCount = 0;
             std::unique_ptr<YkSpace, decltype(&yk_space_destroy)> sp(yk_space_create(), yk_space_destroy);
-            yk_space_register_std_natives(sp.get());
+            YK_ASSERT_EQ(yk_space_register_std_natives(sp.get()), YK_OK);
+            YK_ASSERT_EQ(yk_space_register_std_natives(sp.get()), YK_OK);
+            YK_ASSERT_EQ(yk::bind_native<&nativeHijackBootTrack>(sp.get(), "yk.coro.pause"), YK_ERR_INVALID_ARG);
+            YK_ASSERT_CONTAINS(std::string(yk_space_last_error(sp.get())), "cannot overwrite");
             YK_ASSERT_EQ(yk::bind_native<&nativeHijackBootTrack>(sp.get(), "bindings.hijack_boot"), YK_OK);
             YK_ASSERT_EQ(yk_space_load_module_file(sp.get(), isAot ? YK_STD_YKN_PATH : YK_STD_YKB_PATH, nullptr, 0u), YK_OK);
             fs::path modPath = outDir / (isAot ? "hijack_mod.ykn" : "hijack_mod.ykb");

@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <array>
+#include <charconv>
 #include <chrono>
 #include <cstdlib>
 #include <iostream>
@@ -188,6 +189,19 @@ struct WaitArgs {
     int32_t depth;
 };
 
+void reportPending(YkSpace* space, const YkTaskStats& base, const Memory& initial, const Memory& held, int32_t count) {
+    std::cout << "frame_B " << double(stats(space).frame_bytes - base.frame_bytes) / count << '\n';
+    std::cout << "address_B " << double(held.address - initial.address) / count << '\n';
+    std::cout << "reserve_B " << double(held.reserved - initial.reserved) / count << '\n';
+    std::cout << "private_B " << double(held.commit - initial.commit) / count << '\n';
+    std::cout << "working_B " << double(held.working - initial.working) / count << '\n';
+    std::cout << "gc_ms " << median([&]() {
+        auto started = Clock::now();
+        check(space, yk_gc_collect(space));
+        return ns(started) / 1000000;
+    }) << '\n';
+}
+
 // 每种执行方式在独立进程中采样，预先触页宿主保存句柄的数组，避免把测量器本身计入任务驻留
 void batch(YkSpace* space, int depth, bool waiting, bool cancel) {
     constexpr uint32_t count = 2000;
@@ -216,16 +230,7 @@ void batch(YkSpace* space, int depth, bool waiting, bool cancel) {
     require(current.active == count && current.tickets == (waiting ? count : 0u), "pending task count");
     require(current.frames_allocated - base.frames_allocated == count * (1ull + depth), "pending frame count");
     std::cout << "start_ns " << creation << '\n';
-    std::cout << "frame_B " << double(current.frame_bytes - base.frame_bytes) / count << '\n';
-    std::cout << "address_B " << double(held.address - initial.address) / count << '\n';
-    std::cout << "reserve_B " << double(held.reserved - initial.reserved) / count << '\n';
-    std::cout << "private_B " << double(held.commit - initial.commit) / count << '\n';
-    std::cout << "working_B " << double(held.working - initial.working) / count << '\n';
-    std::cout << "gc_ms " << median([&]() {
-        auto started = Clock::now();
-        check(space, yk_gc_collect(space));
-        return ns(started) / 1000000;
-    }) << '\n';
+    reportPending(space, base, initial, held, count);
     int64_t result = 1;
     if (waiting && !cancel) {
         double posted = 0;
@@ -267,32 +272,156 @@ void batch(YkSpace* space, int depth, bool waiting, bool cancel) {
     check(space, yk_gc_collect(space));
     require(gcStats(space).live_objects == heap.live_objects, "managed objects retained after release");
 }
+
+// 可控时钟使深链与扇出都先完整停在一次定时等待上，避免计入外部等待时间
+struct TreeRun {
+    YkSpace* space;
+    uint64_t now = 0;
+    int32_t released = 0;
+
+    explicit TreeRun(YkSpace* sp) : space(sp) {
+        check(space, yk_space_set_clock(space, [](void* data) { return *static_cast<uint64_t*>(data); }, &now));
+    }
+
+    TreeRun(const TreeRun&) = delete;
+    TreeRun& operator=(const TreeRun&) = delete;
+
+    ~TreeRun() {
+        check(space, yk_space_set_clock(space, nullptr, nullptr));
+    }
+
+    YkTask* park(bool deep, int32_t count) {
+        YkTask* root = nullptr;
+        const char* param = "Int";
+        const YkHostFuncSig sig{0u, 1u, &param, "Int"};
+        check(space, yk_space_start_task(space, "task_tree", deep ? "chain" : "fanout", &sig, &count, sizeof(count), &root));
+        uint32_t steps = 0;
+        check(space, yk_space_pump(space, UINT32_MAX, &steps));
+        uint32_t timeout;
+        check(space, yk_space_next_timeout(space, &timeout));
+        auto held = stats(space);
+        require(steps == static_cast<uint32_t>(count) && held.active == steps + 1 && held.tickets == 0 && timeout == 10, "incomplete task tree");
+        return root;
+    }
+
+    double drain(YkTask* root, int32_t count, bool cancel) {
+        auto begin = Clock::now();
+        if (cancel)
+            check(space, yk_task_cancel(space, root));
+        else
+            now += 10;
+        uint32_t steps = 0;
+        check(space, yk_space_pump(space, UINT32_MAX, &steps));
+        double elapsed = ns(begin);
+        auto current = stats(space);
+        uint32_t timeout;
+        check(space, yk_space_next_timeout(space, &timeout));
+        require(steps == static_cast<uint32_t>(count + 1) && !current.active && !current.tickets && timeout == UINT32_MAX, "task tree not drained");
+        if (cancel) {
+            YkTaskState state;
+            check(space, yk_task_state(space, root, &state));
+            require(state == YK_TASK_CANCELLED, "task tree not cancelled");
+            check(space, yk_task_release(space, root));
+        } else {
+            verifyAndRelease(space, root, count);
+        }
+        const YkHostFuncSig sig{0u, 0u, nullptr, "Int"};
+        int32_t actual = 0;
+        check(space, yk_space_call(space, "task_tree", "cleanups", &sig, nullptr, &actual));
+        released += count + 1;
+        require(actual == released, "incorrect task tree cleanup count");
+        return elapsed;
+    }
+};
+
+void checkHeap(YkSpace* space, const YkGcStats& base) {
+    check(space, yk_gc_collect(space));
+    const auto current = gcStats(space);
+    require(current.live_objects == base.live_objects && current.live_bytes == base.live_bytes, "task tree retained after collection");
+}
+
+void treeBatch(YkSpace* space, int32_t count, bool deep, bool cancel) {
+    TreeRun run(space);
+    run.drain(run.park(deep, 8), 8, false);
+    check(space, yk_gc_collect(space));
+    auto heap = gcStats(space);
+    auto base = stats(space);
+    memory();
+    auto initial = memory();
+    auto begin = Clock::now();
+    auto* root = run.park(deep, count);
+    std::cout << "start_ns " << ns(begin) / count << '\n';
+    reportPending(space, base, initial, memory(), count);
+    std::cout << "live_B " << double(gcStats(space).live_bytes - heap.live_bytes) / count << '\n';
+    std::cout << (cancel ? "cancel_ns " : "resume_ns ") << run.drain(root, count, cancel) / count << '\n';
+    checkHeap(space, heap);
+}
+
+// 在同一个空间中交替跑两种树形与退出方式。每轮核对资源和清理，分批核对完整回收后的存活量
+void repeatTrees(YkSpace* space, int32_t rounds) {
+    constexpr int32_t count = 256;
+    TreeRun run(space);
+    auto cycle = [&](int i) { run.drain(run.park((i & 2) != 0, count), count, (i & 1) != 0); };
+    for (int i = 0; i < 64; ++i)
+        cycle(i);
+    check(space, yk_gc_collect(space));
+    auto base = gcStats(space);
+    auto initial = memory();
+    auto peak = initial;
+    auto begin = Clock::now();
+    for (int i = 1; i <= rounds; ++i) {
+        cycle(i);
+        if (i % 64 == 0) {
+            checkHeap(space, base);
+            auto sample = memory();
+            peak.commit = std::max(peak.commit, sample.commit);
+            peak.working = std::max(peak.working, sample.working);
+        }
+    }
+    std::cout << "elapsed_ms " << ns(begin) / 1000000 << '\n';
+    std::cout << "gc_count " << gcStats(space).gc_count - base.gc_count << '\n';
+    std::cout << "children " << rounds * count << '\n';
+    std::cout << "peak_private_delta_B " << peak.commit - initial.commit << '\n';
+    std::cout << "peak_working_delta_B " << peak.working - initial.working << '\n';
+    std::cout << "final_private_delta_B " << memory().commit - initial.commit << '\n';
+    std::cout << "heap_delta_B " << int64_t(gcStats(space).heap_blocks_bytes) - int64_t(base.heap_blocks_bytes) << '\n';
+}
 } // namespace
 
 int main(int argc, char** argv) {
-    require(argc == 5, "usage: coroutine_bench <std> <module> sync|quick|yield|batch|wait|cancel 0|50");
+    require(argc == 5, "usage: coroutine_bench <std> <module> <scenario> <depth or task count>");
     yk_vm_install();
     auto* space = yk_space_create();
     require(space && !yk_space_get_gc_stress(space), "expected GC stress to be disabled");
     check(space, yk_space_register_std_natives(space));
-    if (std::string_view(argv[3]) != "sync")
+    std::string_view mode = argv[3];
+    const bool tree = mode == "chain" || mode == "chain-cancel" || mode == "fanout" || mode == "fanout-cancel";
+    if (!tree && mode != "sync" && mode != "repeat")
         check(space, bind_test_steps(space));
     for (int i : {1, 2})
         check(space, yk_space_load_module_file(space, argv[i], nullptr, 0));
-    std::string_view mode = argv[3];
     std::string_view depth = argv[4];
-    require(depth == "0" || depth == "50", "unknown depth");
-    if (mode == "sync")
+    int n = 0;
+    auto [end, error] = std::from_chars(depth.data(), depth.data() + depth.size(), n);
+    require(error == std::errc{} && end == depth.data() + depth.size(), "invalid count");
+    if (mode == "repeat")
+        require(n >= 64 && n <= 1000000 && n % 64 == 0, "expected full groups of 64 rounds");
+    else
+        require(tree ? n > 0 && n <= 100000 : n == 0 || n == 50, "invalid depth or count");
+    if (mode == "repeat")
+        repeatTrees(space, n);
+    else if (tree)
+        treeBatch(space, n, mode.starts_with("chain"), mode.ends_with("-cancel"));
+    else if (mode == "sync")
         ordinary(space);
-    int n = depth == "0" ? 0 : 50;
-    if (mode == "quick")
+    else if (mode == "quick")
         quick(space);
     else if (mode == "yield")
         yields(space, n);
     else if (mode == "batch" || mode == "wait" || mode == "cancel")
         batch(space, n, mode != "batch", mode == "cancel");
     else
-        require(mode == "sync", "unknown scenario");
+        require(false, "unknown scenario");
     if (mode == "sync" || mode == "quick") {
         require(stats(space).frames_allocated == 0, "allocated a continuation on synchronous execution");
         if (mode == "sync")

@@ -2250,6 +2250,10 @@ public:
         return yk_task_step(m_space, m_handle);
     }
 
+    YkStatus run() const noexcept {
+        return yk_task_run(m_space, m_handle);
+    }
+
     YkStatus cancel() const noexcept {
         return yk_task_cancel(m_space, m_handle);
     }

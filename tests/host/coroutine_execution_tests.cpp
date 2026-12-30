@@ -522,7 +522,7 @@ void checkCompletionPanic(YkSpace* space) {
     auto* task = start(space, "displayResult", {"ULong"}, "Int", &id, sizeof(id));
     HOST_REQUIRE(yk_async_post(token, nullptr, nullptr) == YK_OK);
     yk_async_release(token);
-    expectPanicTrace(space, task, {{"fetch", "Download.yk", 22}, {"displayResult", "Ui.yk", 12}});
+    expectPanicTrace(space, task, {{"fetch", "Download.yk", 22}, {"displayResult", "Ui.yk", 13}});
     HOST_EXPECT(lastError(space).find("asynchronous result conversion failed") != std::string::npos, "conversion failure reaches panic hook");
     HOST_REQUIRE(yk_task_release(space, task) == YK_OK);
 

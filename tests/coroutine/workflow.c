@@ -42,7 +42,7 @@ static int32_t read_int(YkSpace* space, const char* module, const char* name) {
     return yk_space_call(space, module, name, &sig, NULL, &value) == YK_OK ? value : INT32_MIN;
 }
 
-static int run_once(int ui_vm, int io_vm, int cancel) {
+static int run_once(int ui_vm, int io_vm, int cancel, int structured) {
     int failed = 1;
     YkTask* task = NULL;
     YkFuncHandle* handle = NULL;
@@ -71,12 +71,19 @@ static int run_once(int ui_vm, int io_vm, int cancel) {
     /* 线程 B 第一次入口已经完全返回，等待期间可独立运行其他脚本与 GC */
     void* event = NULL;
     CHECK(yk_space_completion_event(space, &event) == YK_OK && WaitForSingleObject(event, 0) == WAIT_TIMEOUT);
-    CHECK(yk_space_resolve_suspend(space, "coro_ui", "displayResult", YK_FUNC_SIG(YK_SIG_INT, YK_SIG_ULONG), &handle) == YK_OK);
+    CHECK(yk_space_resolve_suspend(space, "coro_ui", structured ? "displayStructured" : "displayResult", YK_FUNC_SIG(YK_SIG_INT, YK_SIG_ULONG), &handle) == YK_OK);
     CHECK(yk_func_handle_start(space, handle, &ticket, sizeof(ticket), &task) == YK_OK);
     CHECK(yk_func_handle_release(space, handle) == YK_OK);
     handle = NULL;
     CHECK(yk_task_state(space, task, &state) == YK_OK && state == YK_TASK_WAITING);
-    CHECK(yk_space_task_stats(space, &stats) == YK_OK && stats.frames_allocated == 2 && stats.active == 1);
+    uint32_t steps;
+    CHECK(yk_space_task_stats(space, &stats) == YK_OK && stats.active == (structured ? 4u : 1u));
+    if (structured) {
+        CHECK(read_int(space, "coro_io", "events") == 0 && yk_gc_collect(space) == YK_OK);
+        CHECK(yk_space_pump(space, 16, &steps) == YK_OK && steps == 4);
+    } else {
+        CHECK(stats.frames_allocated == 2);
+    }
     CHECK(yk_task_step(space, task) == YK_ERR_NOT_FOUND);
     CHECK(read_int(space, "coro_io", "events") == 12 && read_int(space, "coro_ui", "shown") == -1);
     CHECK(yk_gc_collect(space) == YK_OK);
@@ -93,17 +100,16 @@ static int run_once(int ui_vm, int io_vm, int cancel) {
     CHECK(read_int(space, "coro_io", "events") == 12 && read_int(space, "coro_ui", "shown") == -1);
     CHECK(yk_async_post(delivery.token, NULL, NULL) == YK_ERR_DENIED);
 
-    uint32_t steps;
     CHECK(yk_space_pump(space, 0, &steps) == YK_OK && steps == 0);
     CHECK(WaitForSingleObject(event, 0) == WAIT_TIMEOUT);
-    CHECK(yk_task_state(space, task, &state) == YK_OK && state == YK_TASK_READY);
+    CHECK(yk_task_state(space, task, &state) == YK_OK && state == (structured ? YK_TASK_WAITING : YK_TASK_READY));
     if (cancel)
         CHECK(yk_task_cancel(space, task) == YK_OK);
     CHECK(yk_gc_collect(space) == YK_OK);
-    CHECK(yk_space_pump(space, 1, &steps) == YK_OK && steps == 1);
+    CHECK(yk_space_pump(space, 16, &steps) == YK_OK && (structured ? steps >= 4 : steps == 1));
     CHECK(delivery.releases == 1 && delivery.released_by == owner);
     CHECK(yk_task_state(space, task, &state) == YK_OK && state == (cancel ? YK_TASK_CANCELLED : YK_TASK_DONE));
-    CHECK(yk_space_task_stats(space, &stats) == YK_OK && stats.resumes == 2 && !stats.active && !stats.tickets);
+    CHECK(yk_space_task_stats(space, &stats) == YK_OK && (structured ? stats.resumes > 2 : stats.resumes == 2) && !stats.active && !stats.tickets);
     CHECK(read_int(space, "coro_io", "events") == (cancel ? 124568 : 12345678));
     CHECK(read_int(space, "coro_ui", "shown") == (cancel ? -1 : 42));
     CHECK(yk_task_result(space, task, &result, sizeof(result)) == (cancel ? YK_ERR_DENIED : YK_OK));
@@ -137,5 +143,5 @@ cleanup:
 
 int run_coroutine_workflow(int ui_vm, int io_vm) {
     fprintf(stderr, "[coroutine] UI %s -> fetch %s\n", ui_vm ? "VM" : "AOT", io_vm ? "VM" : "AOT");
-    return run_once(ui_vm, io_vm, 0) || run_once(ui_vm, io_vm, 1);
+    return run_once(ui_vm, io_vm, 0, 0) || run_once(ui_vm, io_vm, 1, 0) || run_once(ui_vm, io_vm, 0, 1) || run_once(ui_vm, io_vm, 1, 1);
 }

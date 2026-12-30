@@ -1,0 +1,42 @@
+namespace task_tree
+
+import std.coroutines.*
+
+private var released = 0
+
+public fun cleanups(): Int = released
+
+// 每层启动一个独立任务，最深层在定时器上等待
+public suspend fun chain(depth: Int): Int {
+    defer { released += 1 }
+    if (depth == 0) {
+        delay(10L)
+        return 0
+    }
+    return coroutineScope {
+        async { chain(depth - 1) }.await() + 1
+    }
+}
+
+// 一个定时结果同时唤醒其余子任务，父任务仅靠作用域退出等待
+public suspend fun fanout(count: Int): Int {
+    defer { released += 1 }
+    var total = 1
+    coroutineScope {
+        val first = async {
+            defer { released += 1 }
+            delay(10L)
+            1
+        }
+        var i = 1
+        while (i < count) {
+            launch {
+                defer { released += 1 }
+                val delta = first.await()
+                total += delta
+            }
+            i++
+        }
+    }
+    return total
+}

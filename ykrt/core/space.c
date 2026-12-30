@@ -139,7 +139,10 @@ void ykrt_release_bound_natives(YkBoundNative* natives, uint32_t count) {
 }
 
 void ykrt_call_bound_native(YkSpace* space, const YkBoundNative* bn, const char* module_name, const YkNativeReqDesc* req, void* args, void* ret) {
-    if (bn->binding == NULL) {
+    if (bn->is_internal_std) {
+        /* core 原语没有外部原生帧，遇到 panic 可直接回卷到本次受保护入口 */
+        bn->fn(space, args, ret);
+    } else if (bn->binding == NULL) {
         yk_call_native(space, bn->fn, args, ret);
     } else if (bn->binding->suspend_fn != NULL) {
         ykrt_coro_native(space, bn->binding, args, ret, req->suspend_result_gc);
@@ -736,40 +739,42 @@ static int dup_cstr_array(const char* const* src, uint32_t count, char*** out_ar
     return 1;
 }
 
-YkStatus ykrt_space_register_internal_native(YkSpace* space, const char* name, YkNativeFn fn) {
-    if (space == NULL || name == NULL || name[0] == '\0' || fn == NULL) {
-        return YK_ERR_INVALID_ARG;
-    }
-    for (uint32_t i = 0u; i < space->native_count; ++i) {
-        if (strcmp(space->natives[i].name, name) == 0) {
-            char* kept_name = space->natives[i].name;
-            space->natives[i].name = NULL;
-            free_native_entry_contents(&space->natives[i]);
-            space->natives[i].name = kept_name;
-            space->natives[i].fn = fn;
-            space->natives[i].is_internal_std = 1u;
-            return YK_OK;
+/* 宿主绑定和标准库原语共用名字、替换规则和表容量。失败时载荷与签名的所有权留给调用方 */
+static YkStatus install_native(YkSpace* space, const char* name, YkNativeEntry* fresh, YkNativeBinding* binding) {
+    uint32_t index = 0;
+    for (; index < space->native_count; ++index) {
+        YkNativeEntry* prior = &space->natives[index];
+        if (strcmp(prior->name, name) != 0)
+            continue;
+        if (prior->primitive && !fresh->primitive) {
+            ykrt_space_format_error(space, "cannot overwrite internal std runtime primitive '%s'", name);
+            return YK_ERR_INVALID_ARG;
         }
+        fresh->name = prior->name;
+        prior->name = NULL;
+        free_native_entry_contents(prior);
+        break;
     }
-    if (space->native_count >= space->native_cap) {
-        uint32_t new_cap = (space->native_cap == 0u) ? 32u : (space->native_cap * 2u);
-        YkNativeEntry* grown = (YkNativeEntry*)realloc(space->natives, sizeof(YkNativeEntry) * new_cap);
-        if (grown == NULL) {
-            ykrt_space_format_error(space, "out of memory registering internal native '%s'", name);
+    if (index == space->native_count) {
+        if (index == space->native_cap) {
+            uint32_t capacity = index ? index * 2u : 32u;
+            YkNativeEntry* grown = (YkNativeEntry*)realloc(space->natives, sizeof(*grown) * capacity);
+            if (!grown) {
+                ykrt_space_format_error(space, "out of memory expanding native binding table for '%s'", name);
+                return YK_ERR_OOM;
+            }
+            space->natives = grown;
+            space->native_cap = capacity;
+        }
+        fresh->name = dup_cstr(name);
+        if (!fresh->name) {
+            ykrt_space_format_error(space, "out of memory binding native '%s'", name);
             return YK_ERR_OOM;
         }
-        space->natives = grown;
-        space->native_cap = new_cap;
+        ++space->native_count;
     }
-    char* copy = dup_cstr(name);
-    if (copy == NULL) {
-        return YK_ERR_OOM;
-    }
-    memset(&space->natives[space->native_count], 0, sizeof(YkNativeEntry));
-    space->natives[space->native_count].name = copy;
-    space->natives[space->native_count].fn = fn;
-    space->natives[space->native_count].is_internal_std = 1u;
-    ++space->native_count;
+    fresh->binding = binding;
+    space->natives[index] = *fresh;
     return YK_OK;
 }
 
@@ -795,59 +800,17 @@ static YkStatus bind_native_common(YkSpace* space, const char* name, YkNativeFn 
         return admit_st;
     }
 
-    int32_t replace_idx = -1;
-    for (uint32_t i = 0u; i < space->native_count; ++i) {
-        if (strcmp(space->natives[i].name, name) == 0) {
-            if (space->natives[i].is_internal_std != 0u) {
-                ykrt_space_format_error(space, "cannot overwrite internal std runtime primitive '%s'", name);
-                return YK_ERR_INVALID_ARG;
-            }
-            replace_idx = (int32_t)i;
-            break;
-        }
-    }
-
-    YkNativeEntry fresh;
-    memset(&fresh, 0, sizeof(fresh));
-    fresh.name = dup_cstr(name);
+    YkNativeEntry fresh = {.fn = fn, .is_val = sig->is_val, .param_count = sig->param_count};
     fresh.return_type = dup_cstr(sig->return_type);
-    fresh.fn = fn;
-    fresh.is_internal_std = 0u;
-    if (fresh.name == NULL || fresh.return_type == NULL) {
-        free(fresh.name);
-        free(fresh.return_type);
-        ykrt_space_format_error(space, "out of memory binding native '%s'", name);
-        return YK_ERR_OOM;
-    }
-    fresh.is_val = sig->is_val;
-    fresh.param_count = sig->param_count;
-    if (!dup_cstr_array(sig->param_types, sig->param_count, &fresh.param_types)) {
+    if (!fresh.return_type || !dup_cstr_array(sig->param_types, sig->param_count, &fresh.param_types)) {
         free_native_entry_contents(&fresh);
         ykrt_space_format_error(space, "out of memory binding native '%s'", name);
         return YK_ERR_OOM;
     }
-
-    if (space->native_count >= space->native_cap && replace_idx < 0) {
-        uint32_t new_cap = (space->native_cap == 0u) ? 32u : (space->native_cap * 2u);
-        YkNativeEntry* grown = (YkNativeEntry*)realloc(space->natives, sizeof(YkNativeEntry) * new_cap);
-        if (grown == NULL) {
-            free_native_entry_contents(&fresh);
-            ykrt_space_format_error(space, "out of memory expanding native binding table for '%s'", name);
-            return YK_ERR_OOM;
-        }
-        space->natives = grown;
-        space->native_cap = new_cap;
-    }
-    /* 自此不再失败：载荷引用转入注册表；重绑只释放注册表持有的旧引用，已装载模块仍保留各自的原绑定 */
-    fresh.binding = binding;
-
-    if (replace_idx >= 0) {
-        free_native_entry_contents(&space->natives[replace_idx]);
-        space->natives[replace_idx] = fresh;
-        return YK_OK;
-    }
-    space->natives[space->native_count++] = fresh;
-    return YK_OK;
+    YkStatus status = install_native(space, name, &fresh, binding);
+    if (status != YK_OK)
+        free_native_entry_contents(&fresh);
+    return status;
 }
 
 YkStatus yk_space_bind_native(YkSpace* space, const char* name, YkNativeFn fn, const YkHostFuncSig* sig) {
@@ -1392,7 +1355,7 @@ YkStatus ykrt_space_validate_native_val_slot(YkSpace* space, const char* module_
     const YkNativeValProvider* vp = find_val_provider(space, native_name);
     if (vp == NULL) {
         for (uint32_t ei = 0u; ei < space->native_count; ++ei) {
-            if (strcmp(space->natives[ei].name, native_name) == 0 && space->natives[ei].is_internal_std == 0u) {
+            if (strcmp(space->natives[ei].name, native_name) == 0 && !space->natives[ei].primitive) {
                 ykrt_space_format_error(space, "native '%s' kind mismatch in module '%s': host bound fun, module requires val", native_name, module_name);
                 return YK_ERR_BAD_MODULE;
             }
@@ -1596,7 +1559,7 @@ YkStatus ykrt_space_validate_and_bind_host_contracts(YkSpace* space, const char*
             /* @Native val 提供项由阶段 ① 的 ykrt_space_validate_native_val_slot 按全局槽元数据逐项精确核验 */
             if (find_val_provider(space, req->name) == NULL) {
                 for (uint32_t ei = 0u; ei < space->native_count; ++ei) {
-                    if (strcmp(space->natives[ei].name, req->name) == 0 && space->natives[ei].is_internal_std == 0u) {
+                    if (strcmp(space->natives[ei].name, req->name) == 0 && !space->natives[ei].primitive) {
                         ykrt_space_format_error(space, "native '%s' kind mismatch in module '%s': host bound fun, module requires val", req->name, module_name);
                         return YK_ERR_BAD_MODULE;
                     }
@@ -1621,42 +1584,39 @@ YkStatus ykrt_space_validate_and_bind_host_contracts(YkSpace* space, const char*
             ykrt_space_format_error(space, "missing native function '%s'", req->name);
             return YK_ERR_NOT_FOUND;
         }
-        if (req->is_suspend != (found->binding && found->binding->suspend_fn)) {
+        const YkStdPrimitive* primitive = found->primitive;
+        if (primitive && !is_std_mod) {
+            ykrt_space_format_error(space, "native '%s' is an internal std runtime primitive and cannot be bound by module '%s'", req->name, module_name);
+            return YK_ERR_BAD_MODULE;
+        }
+        if (req->is_suspend != (primitive ? primitive->is_suspend : (found->binding && found->binding->suspend_fn))) {
             ykrt_space_format_error(space, "native '%s' suspension mismatch in module '%s'", req->name, module_name);
             return YK_ERR_BAD_MODULE;
         }
-        if (found->is_internal_std != 0u) {
-            if (!is_std_mod) {
-                ykrt_space_format_error(space, "native '%s' is an internal std runtime primitive and cannot be bound by module '%s'", req->name, module_name);
-                return YK_ERR_BAD_MODULE;
-            }
-            if (out_bound_natives != NULL) {
-                out_bound_natives[ni].fn = found->fn;
-                out_bound_natives[ni].binding = NULL;
-            }
-            continue;
-        }
+        uint32_t count = primitive ? primitive->param_count : found->param_count;
+        const char* return_type = primitive ? primitive->return_type : found->return_type;
         if (found->is_val != req->is_val) {
             ykrt_space_format_error(space, "native '%s' kind mismatch in module '%s': host bound %s, module requires %s", req->name, module_name, found->is_val ? "val" : "fun", req->is_val ? "val" : "fun");
             return YK_ERR_BAD_MODULE;
         }
-        if (found->param_count != req->param_count) {
-            ykrt_space_format_error(space, "native '%s' parameter count mismatch in module '%s': host bound %u parameter(s), module requires %u", req->name, module_name, (unsigned)found->param_count, (unsigned)req->param_count);
+        if (count != req->param_count) {
+            ykrt_space_format_error(space, "native '%s' parameter count mismatch in module '%s': host bound %u parameter(s), module requires %u", req->name, module_name, (unsigned)count, (unsigned)req->param_count);
             return YK_ERR_BAD_MODULE;
         }
         for (uint32_t pi = 0u; pi < req->param_count; ++pi) {
-            if (req->param_type_sigs[pi] == NULL || strcmp(found->param_types[pi], req->param_type_sigs[pi]) != 0) {
-                ykrt_space_format_error(space, "native '%s' parameter #%u type mismatch in module '%s': host bound '%s', module requires '%s'", req->name, (unsigned)pi, module_name, found->param_types[pi],
+            const char* param = primitive ? primitive->param_types[pi] : found->param_types[pi];
+            if (req->param_type_sigs[pi] == NULL || strcmp(param, req->param_type_sigs[pi]) != 0) {
+                ykrt_space_format_error(space, "native '%s' parameter #%u type mismatch in module '%s': host bound '%s', module requires '%s'", req->name, (unsigned)pi, module_name, param,
                                         req->param_type_sigs[pi] != NULL ? req->param_type_sigs[pi] : "<null>");
                 return YK_ERR_BAD_MODULE;
             }
         }
-        if (strcmp(found->return_type, req->ret_type_sig) != 0) {
-            ykrt_space_format_error(space, "native '%s' return type mismatch in module '%s': host bound '%s', module requires '%s'", req->name, module_name, found->return_type, req->ret_type_sig);
+        if (strcmp(return_type, req->ret_type_sig) != 0) {
+            ykrt_space_format_error(space, "native '%s' return type mismatch in module '%s': host bound '%s', module requires '%s'", req->name, module_name, return_type, req->ret_type_sig);
             return YK_ERR_BAD_MODULE;
         }
-        /* 文本逐段匹配后各解析一次，同一棵树用于按流向准入和按值布局核对 */
-        for (uint32_t pi = 0u; pi <= req->param_count; ++pi) {
+        /* 内部原语可使用 RawArray 等非宿主类型。跨宿主边界还需按流向准入和核对布局 */
+        for (uint32_t pi = 0u; !primitive && pi <= req->param_count; ++pi) {
             int result = pi == req->param_count;
             const char* text = result ? req->ret_type_sig : req->param_type_sigs[pi];
             YkTypeSig ts;
@@ -1669,6 +1629,7 @@ YkStatus ykrt_space_validate_and_bind_host_contracts(YkSpace* space, const char*
         if (out_bound_natives != NULL) {
             out_bound_natives[ni].fn = found->fn;
             out_bound_natives[ni].binding = found->binding;
+            out_bound_natives[ni].is_internal_std = primitive != NULL;
             if (found->binding != NULL) {
                 ++found->binding->refs;
             }
@@ -2343,103 +2304,45 @@ static void std_native_ffi_cb_close(YkSpace* space, void* args, void* ret) {
     ykrt_callback_close(space, h);
 }
 
-/* 判断给定函数是否为 std 自带叶子级 C11 运行时原语（无宿主帧或回调，允许 panic 正常展开） */
-static int is_std_internal_native(YkNativeFn fn) {
-    static const YkNativeFn k_std_natives[] = {
-        std_native_print,           std_native_println,        std_native_str_byte_at,     std_native_raw_decode_utf8,    std_native_raw_copy_str_bytes, std_native_str_cmp,         std_native_ffi_check_external,
-        std_native_ffi_cstr_addr,   std_native_ffi_utf16_len,  std_native_ffi_write_utf16, std_native_ffi_raw_array_addr, std_native_ffi_read_cstr,      std_native_ffi_read_cstr_n, std_native_ffi_read_wstr,
-        std_native_ffi_read_wstr_n, std_native_ffi_read_bytes, std_native_ffi_write_bytes, std_native_ffi_cb_address,     std_native_ffi_cb_is_closed,   std_native_ffi_cb_close,
-    };
-    for (size_t i = 0u; i < (sizeof(k_std_natives) / sizeof(k_std_natives[0])); ++i) {
-        if (fn == k_std_natives[i]) {
-            return 1;
-        }
+YkStatus ykrt_register_primitives(YkSpace* space, const YkStdPrimitive* entries, size_t count) {
+    for (size_t i = 0; i < count; ++i) {
+        YkNativeEntry fresh = {.fn = entries[i].fn, .primitive = &entries[i]};
+        YkStatus status = install_native(space, entries[i].name, &fresh, NULL);
+        if (status != YK_OK)
+            return status;
     }
-    return 0;
+    return YK_OK;
 }
 
+static const YkStdPrimitive g_std_primitives[] = {
+    {"yk.print", std_native_print, 0, "Unit", 1, (const char* const[]){"String"}},
+    {"yk.println", std_native_println, 0, "Unit", 1, (const char* const[]){"String"}},
+    {"yk.str_byte_at", std_native_str_byte_at, 0, "UByte", 2, (const char* const[]){"String", "Int"}},
+    {"yk.raw_decode_utf8", std_native_raw_decode_utf8, 0, "String", 3, (const char* const[]){"RawArray<UByte>", "Int", "Int"}},
+    {"yk.raw_copy_str_bytes", std_native_raw_copy_str_bytes, 0, "Unit", 3, (const char* const[]){"String", "RawArray<UByte>", "Int"}},
+    {"yk.str_cmp", std_native_str_cmp, 0, "Int", 2, (const char* const[]){"String", "String"}},
+    {"yk.ffi.check_external", std_native_ffi_check_external, 0, "Unit", 0, NULL},
+    {"yk.ffi.cstr_addr", std_native_ffi_cstr_addr, 0, "NInt", 1, (const char* const[]){"String"}},
+    {"yk.ffi.utf16_len", std_native_ffi_utf16_len, 0, "Int", 1, (const char* const[]){"String"}},
+    {"yk.ffi.write_utf16", std_native_ffi_write_utf16, 0, "Unit", 2, (const char* const[]){"String", "RawArray<UShort>"}},
+    {"yk.ffi.raw_array_addr", std_native_ffi_raw_array_addr, 0, "NInt", 2, (const char* const[]){"AnyRef", "Int"}},
+    {"yk.ffi.read_cstr", std_native_ffi_read_cstr, 0, "String?", 1, (const char* const[]){"NInt"}},
+    {"yk.ffi.read_cstr_n", std_native_ffi_read_cstr_n, 0, "String", 2, (const char* const[]){"NInt", "Int"}},
+    {"yk.ffi.read_wstr", std_native_ffi_read_wstr, 0, "String?", 1, (const char* const[]){"NInt"}},
+    {"yk.ffi.read_wstr_n", std_native_ffi_read_wstr_n, 0, "String", 2, (const char* const[]){"NInt", "Int"}},
+    {"yk.ffi.read_bytes", std_native_ffi_read_bytes, 0, "Unit", 4, (const char* const[]){"NInt", "RawArray<UByte>", "Int", "Int"}},
+    {"yk.ffi.write_bytes", std_native_ffi_write_bytes, 0, "Unit", 4, (const char* const[]){"NInt", "RawArray<UByte>", "Int", "Int"}},
+    {"yk.ffi.cb_address", std_native_ffi_cb_address, 0, "NInt", 1, (const char* const[]){"AnyRef"}},
+    {"yk.ffi.cb_is_closed", std_native_ffi_cb_is_closed, 0, "Boolean", 1, (const char* const[]){"AnyRef"}},
+    {"yk.ffi.cb_close", std_native_ffi_cb_close, 0, "Unit", 1, (const char* const[]){"AnyRef"}},
+};
+
 YkStatus yk_space_register_std_natives(YkSpace* space) {
-    if (space == NULL) {
+    if (!space)
         return YK_ERR_INVALID_ARG;
-    }
     YKRT_GATE_OR_RETURN(space);
-    YkStatus st = ykrt_space_register_internal_native(space, "yk.print", std_native_print);
-    if (st != YK_OK) {
-        return st;
-    }
-    st = ykrt_space_register_internal_native(space, "yk.println", std_native_println);
-    if (st != YK_OK) {
-        return st;
-    }
-    st = ykrt_space_register_internal_native(space, "yk.str_byte_at", std_native_str_byte_at);
-    if (st != YK_OK) {
-        return st;
-    }
-    st = ykrt_space_register_internal_native(space, "yk.raw_decode_utf8", std_native_raw_decode_utf8);
-    if (st != YK_OK) {
-        return st;
-    }
-    st = ykrt_space_register_internal_native(space, "yk.raw_copy_str_bytes", std_native_raw_copy_str_bytes);
-    if (st != YK_OK) {
-        return st;
-    }
-    st = ykrt_space_register_internal_native(space, "yk.str_cmp", std_native_str_cmp);
-    if (st != YK_OK) {
-        return st;
-    }
-    st = ykrt_space_register_internal_native(space, "yk.ffi.check_external", std_native_ffi_check_external);
-    if (st != YK_OK) {
-        return st;
-    }
-    st = ykrt_space_register_internal_native(space, "yk.ffi.cstr_addr", std_native_ffi_cstr_addr);
-    if (st != YK_OK) {
-        return st;
-    }
-    st = ykrt_space_register_internal_native(space, "yk.ffi.utf16_len", std_native_ffi_utf16_len);
-    if (st != YK_OK) {
-        return st;
-    }
-    st = ykrt_space_register_internal_native(space, "yk.ffi.write_utf16", std_native_ffi_write_utf16);
-    if (st != YK_OK) {
-        return st;
-    }
-    st = ykrt_space_register_internal_native(space, "yk.ffi.raw_array_addr", std_native_ffi_raw_array_addr);
-    if (st != YK_OK) {
-        return st;
-    }
-    st = ykrt_space_register_internal_native(space, "yk.ffi.read_cstr", std_native_ffi_read_cstr);
-    if (st != YK_OK) {
-        return st;
-    }
-    st = ykrt_space_register_internal_native(space, "yk.ffi.read_cstr_n", std_native_ffi_read_cstr_n);
-    if (st != YK_OK) {
-        return st;
-    }
-    st = ykrt_space_register_internal_native(space, "yk.ffi.read_wstr", std_native_ffi_read_wstr);
-    if (st != YK_OK) {
-        return st;
-    }
-    st = ykrt_space_register_internal_native(space, "yk.ffi.read_wstr_n", std_native_ffi_read_wstr_n);
-    if (st != YK_OK) {
-        return st;
-    }
-    st = ykrt_space_register_internal_native(space, "yk.ffi.read_bytes", std_native_ffi_read_bytes);
-    if (st != YK_OK) {
-        return st;
-    }
-    st = ykrt_space_register_internal_native(space, "yk.ffi.write_bytes", std_native_ffi_write_bytes);
-    if (st != YK_OK) {
-        return st;
-    }
-    st = ykrt_space_register_internal_native(space, "yk.ffi.cb_address", std_native_ffi_cb_address);
-    if (st != YK_OK) {
-        return st;
-    }
-    st = ykrt_space_register_internal_native(space, "yk.ffi.cb_is_closed", std_native_ffi_cb_is_closed);
-    if (st != YK_OK) {
-        return st;
-    }
-    return ykrt_space_register_internal_native(space, "yk.ffi.cb_close", std_native_ffi_cb_close);
+    YkStatus status = ykrt_register_primitives(space, g_std_primitives, sizeof(g_std_primitives) / sizeof(*g_std_primitives));
+    return status == YK_OK ? ykrt_coro_register_primitives(space) : status;
 }
 
 /* 同一保护入口中可以有多层跨后端调用，每层还可能同时持有实参和返回缓冲区
@@ -3310,78 +3213,53 @@ YkStatus yk_space_load_module_file(YkSpace* space, const char* path_utf8, char* 
     return YK_ERR_BAD_MODULE;
 }
 
+static YkStatus invoke_aot_main(YkSpace* space, void* module, void* result) {
+    const YkAotModuleInstance* instance = (const YkAotModuleInstance*)module;
+    instance->desc->main_entry(space, instance->inst_id, NULL, result);
+    return YK_OK;
+}
+
+static YkStatus run_sync_main(YkSpace* space, void* data) {
+    YkMainEntry* entry = (YkMainEntry*)data;
+    return entry->invoke(space, entry->module, entry->returns_int ? &entry->exit_code : NULL);
+}
+
 YkStatus yk_space_call_main(YkSpace* space, const char* module_name, int32_t* out_exit_code) {
-    if (space == NULL) {
+    if (!space)
         return YK_ERR_INVALID_ARG;
-    }
     YKRT_GATE_OR_RETURN(space);
-    if (module_name == NULL) {
+    if (!module_name) {
         ykrt_space_set_error(space, "invalid arguments for yk_space_call_main");
         return YK_ERR_INVALID_ARG;
     }
-    int32_t exit_code = 0;
-    if (out_exit_code != NULL) {
+    if (out_exit_code)
         *out_exit_code = 0;
-    }
 
-    const YkAotModuleInstance* main_inst = ykrt_aot_instance_find_active(space, module_name);
-    if (main_inst != NULL) {
-        const YkModuleDesc* aot_desc = main_inst->desc;
-        uint32_t main_inst_id = main_inst->inst_id;
-        if (aot_desc->main_entry == NULL) {
-            ykrt_space_format_error(space, "no entry point 'main'");
+    YkMainEntry entry = {0};
+    YkAotModuleInstance* instance = ykrt_aot_instance_find_active(space, module_name);
+    if (instance) {
+        const YkModuleDesc* desc = instance->desc;
+        if (!desc->main_entry) {
+            ykrt_space_set_error(space, "no entry point 'main'");
             return YK_ERR_NOT_FOUND;
         }
-
-        YkUnwindEntry entry;
-        unwind_init_entry(space, &entry);
-        space->unwind_top = &entry;
-        ykrt_space_enter(space);
-
-        if (setjmp(entry.buf) != 0) {
-            unwind_restore_entry(space, &entry);
-            return YK_ERR_PANIC;
-        }
-
-        if (aot_desc->main_ret_kind == YK_VAL_INT) {
-            aot_desc->main_entry(space, main_inst_id, NULL, &exit_code);
-        } else {
-            aot_desc->main_entry(space, main_inst_id, NULL, NULL);
-        }
-
-        ykrt_space_leave(space);
-        space->unwind_top = entry.prev;
-
-        if (out_exit_code != NULL) {
-            *out_exit_code = exit_code;
-        }
-        return YK_OK;
+        entry.invoke = invoke_aot_main;
+        entry.module = instance;
+        entry.is_suspend = desc->main_is_suspend;
+        entry.returns_int = desc->main_ret_kind == YK_VAL_INT;
+    } else if (g_vm_registered && g_vm_hooks.find_main && space->vm_state) {
+        YkStatus status = g_vm_hooks.find_main(space, space->vm_state, module_name, &entry);
+        if (status != YK_OK)
+            return status;
+    } else {
+        ykrt_space_format_error(space, "module '%s' is not loaded", module_name);
+        return YK_ERR_NOT_FOUND;
     }
 
-    if (g_vm_registered && g_vm_hooks.call_main != NULL && space->vm_state != NULL) {
-        YkUnwindEntry entry;
-        unwind_init_entry(space, &entry);
-        space->unwind_top = &entry;
-        ykrt_space_enter(space);
-
-        if (setjmp(entry.buf) != 0) {
-            unwind_restore_entry(space, &entry);
-            return YK_ERR_PANIC;
-        }
-
-        YkStatus st = g_vm_hooks.call_main(space, space->vm_state, module_name, &exit_code);
-
-        ykrt_space_leave(space);
-        space->unwind_top = entry.prev;
-
-        if (st == YK_OK && out_exit_code != NULL) {
-            *out_exit_code = exit_code;
-        }
-        return st;
-    }
-
-    ykrt_space_format_error(space, "module '%s' is not loaded", module_name);
-    return YK_ERR_NOT_FOUND;
+    YkStatus status = entry.is_suspend ? ykrt_coro_call_main(space, &entry) : ykrt_space_run_protected(space, run_sync_main, &entry);
+    if (status == YK_OK && out_exit_code)
+        *out_exit_code = entry.exit_code;
+    return status;
 }
 
 void ykrt_vm_closure_trampoline(YkSpace* space, void* env, void* vm_ctx, const void* args, void* ret) {
@@ -3996,14 +3874,9 @@ void yk_call_native(YkSpace* space, YkNativeFn fn, void* args, void* ret) {
     if (space == NULL || fn == NULL) {
         yk_panic(space, "null native function");
     }
-    int is_std_leaf = is_std_internal_native(fn);
-    if (!is_std_leaf) {
-        ++space->native_depth;
-    }
+    ++space->native_depth;
     fn(space, args, ret);
-    if (!is_std_leaf && space->native_depth > 0u) {
-        --space->native_depth;
-    }
+    --space->native_depth;
 }
 
 void yk_space_call_native(YkSpace* space, uint32_t inst_id, uint32_t native_idx, void* args, void* ret) {

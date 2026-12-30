@@ -427,6 +427,7 @@ struct YkModuleDesc {
     const YkValueArrayDesc* value_array_descs;
     YkAotFuncFn main_entry;
     YkValueKind main_ret_kind;
+    uint32_t main_is_suspend;
     uint32_t host_func_count;
     const YkHostExportFuncDesc* host_funcs;
     uint32_t test_entry_count;

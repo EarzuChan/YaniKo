@@ -1,7 +1,7 @@
 #ifndef YK_TEST_CORO_ALLOCATION_H
 #define YK_TEST_CORO_ALLOCATION_H
 
-/* 仅 ASan 宿主的任务、定时器与凭据三个 C 文件使用，其他模块和发布库均走原分配器 */
+/* 仅 ASan 宿主的任务、任务树、定时器与凭据代码使用，其他模块和发布库均走原分配器 */
 #include <stdlib.h>
 
 #ifdef __cplusplus

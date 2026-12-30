@@ -1,0 +1,17 @@
+import std.coroutines.*
+
+suspend fun main() {
+    defer { println("main cleanup") }
+    coroutineScope {
+        launch {
+            defer { println("cancelled sibling") }
+            delay(60000L)
+        }
+        launch {
+            defer { println("unreachable") }
+            panic("child failed")
+        }
+        yield()
+        println("unreachable")
+    }
+}

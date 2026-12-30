@@ -335,7 +335,7 @@ void checkConversions(yk::SpaceRef space, bool vm) {
     CHECK(applied.step() == YK_OK && applied.result() == 41);
 }
 
-void run(bool uiVm, bool ioVm, bool cancel) {
+void run(bool uiVm, bool ioVm, bool cancel, bool structured) {
     std::fprintf(stderr, "[coroutine-cpp] UI %s -> fetch %s, %s\n", uiVm ? "VM" : "AOT", ioVm ? "VM" : "AOT", cancel ? "cancel" : "resume");
     const DWORD owner = GetCurrentThreadId();
     Record payload, registration;
@@ -366,11 +366,19 @@ void run(bool uiVm, bool ioVm, bool cancel) {
         lease->record.convertedBy = GetCurrentThreadId();
         return item.value;
     });
-    auto launch = space.resolve_suspend<int32_t(uint64_t)>("coro_ui", "displayResult");
+    auto launch = space.resolve_suspend<int32_t(uint64_t)>("coro_ui", structured ? "displayStructured" : "displayResult");
     auto task = launch.start(token.id());
     CHECK(launch.release() == YK_OK && task.state() == YK_TASK_WAITING);
-    CHECK(task.step() == YK_ERR_NOT_FOUND && space.task_stats().frames_allocated == 2);
-    CHECK(space.call<int32_t>("coro_io", "events") == 12 && space.call<int32_t>("coro_ui", "shown") == -1);
+    const bool automatic = structured && !cancel;
+    CHECK(task.step() == YK_ERR_NOT_FOUND);
+    if (structured) {
+        CHECK(space.task_stats().active == 4 && space.call<int32_t>("coro_io", "events") == 0);
+        if (!automatic)
+            CHECK(space.collect_gc() == YK_OK && space.pump(16) == 4);
+    } else {
+        CHECK(space.task_stats().frames_allocated == 2);
+    }
+    CHECK(space.call<int32_t>("coro_io", "events") == (automatic ? 0 : 12) && space.call<int32_t>("coro_ui", "shown") == -1);
     CHECK(space.collect_gc() == YK_OK);
 
     // 工作线程只拿到生产端引用和独立数据，投递本身不执行脚本
@@ -379,18 +387,24 @@ void run(bool uiVm, bool ioVm, bool cancel) {
     YkStatus posted = YK_ERR_DENIED;
     auto data = std::make_unique<Download>(payload, 42);
     std::thread worker([token, &data, &posted] { posted = token.post(data); });
+    // 正常的结构化下载从子任务排队起完全交给默认循环，取消路径则在宿主接收投递后接管
+    auto driven = automatic ? task.run() : YK_OK;
     worker.join();
-    CHECK(posted == YK_OK && !data && WaitForSingleObject(event, 0) == WAIT_OBJECT_0);
-    CHECK(!payload.releases && !registration.releases && !registration.convertedBy);
-    CHECK(task.state() == YK_TASK_WAITING && space.call<int32_t>("coro_io", "events") == 12);
+    CHECK(posted == YK_OK && !data && driven == YK_OK);
+    if (!automatic) {
+        CHECK(WaitForSingleObject(event, 0) == WAIT_OBJECT_0);
+        CHECK(!payload.releases && !registration.releases && !registration.convertedBy);
+        CHECK(task.state() == YK_TASK_WAITING && space.call<int32_t>("coro_io", "events") == 12);
+        CHECK(space.pump(0) == 0 && task.state() == (structured ? YK_TASK_WAITING : YK_TASK_READY));
+        if (cancel)
+            CHECK(task.cancel() == YK_OK && task.state() == YK_TASK_CANCEL_PENDING);
+        CHECK(space.collect_gc() == YK_OK);
+        CHECK(structured ? task.run() == YK_OK : space.pump(1) == 1);
+    }
+    CHECK(WaitForSingleObject(event, 0) == WAIT_TIMEOUT);
     Record rejected;
     auto duplicate = std::make_unique<Download>(rejected, 0);
     CHECK(token.post(duplicate) == YK_ERR_DENIED && duplicate && rejected.releases == 0);
-
-    CHECK(space.pump(0) == 0 && task.state() == YK_TASK_READY && WaitForSingleObject(event, 0) == WAIT_TIMEOUT);
-    if (cancel)
-        CHECK(task.cancel() == YK_OK && task.state() == YK_TASK_CANCEL_PENDING);
-    CHECK(space.collect_gc() == YK_OK && space.pump(1) == 1);
     CHECK(task.state() == (cancel ? YK_TASK_CANCELLED : YK_TASK_DONE));
     CHECK(registration.convertedBy == (cancel ? 0 : owner) && registration.releasedBy == owner && registration.releases == 1);
     CHECK(payload.releasedBy == owner && payload.releases == 1);
@@ -400,13 +414,13 @@ void run(bool uiVm, bool ioVm, bool cancel) {
     CHECK(task.try_result(&value) == (cancel ? YK_ERR_DENIED : YK_OK) && value == (cancel ? -9 : 42));
     CHECK(task.release() == YK_OK);
 
-    if (!cancel) {
+    if (!cancel && !structured) {
         checkValues(space);
         checkNative(space, pause);
         checkConversions(space, uiVm);
     }
     auto stats = space.task_stats();
-    CHECK(!stats.active && !stats.tickets && panics == (cancel ? 0 : 4));
+    CHECK(!stats.active && !stats.tickets && panics == (cancel || structured ? 0 : 4));
     // 原生绑定可持有另一个任务，其析构发生在所有脚本取消并且 VM/AOT 模块退出之后
     CHECK(space.bind_suspend<int32_t()>("hold.task", [prior = space.start<int32_t>("coro_ui", "instant", 71)](auto& call) { return call.complete(prior.result()); }) == YK_OK);
     CHECK(space.destroy() == YK_OK);
@@ -421,14 +435,16 @@ int main() {
         yk_vm_install();
 #endif
         for (bool cancel : {false, true}) {
+            for (bool structured : {false, true}) {
 #ifdef YK_CORO_PURE_AOT
-            run(false, false, cancel);
+                run(false, false, cancel, structured);
 #else
-            run(true, true, cancel);
-            run(true, false, cancel);
-            run(false, true, cancel);
-            run(false, false, cancel);
+                run(true, true, cancel, structured);
+                run(true, false, cancel, structured);
+                run(false, true, cancel, structured);
+                run(false, false, cancel, structured);
 #endif
+            }
         }
         return 0;
     } catch (const std::exception& error) {

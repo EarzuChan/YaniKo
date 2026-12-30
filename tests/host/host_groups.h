@@ -26,4 +26,5 @@ int runCoroutineExecutionTests();
 int runCoroutineFfiTests();
 int runCoroutineLifecycleTests();
 int runCoroutineHotSwapTests();
+int runCoroutineStructureTests();
 int runHotSwapBMatrixTests();

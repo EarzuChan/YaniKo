@@ -1,0 +1,20 @@
+import std.coroutines.*
+
+suspend fun main() {
+    defer { println("main cleanup") }
+    coroutineScope {
+        val job = async {
+            defer { println("child cleanup") }
+            delay(60000L)
+            1
+        }
+        yield()
+        job.cancel()
+        job.cancel()
+        job.join()
+        println("joined")
+        job.await()
+        println("unreachable")
+    }
+    println("unreachable")
+}

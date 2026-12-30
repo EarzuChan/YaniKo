@@ -2239,7 +2239,7 @@ std::unique_ptr<HirStmt> TypeChecker::checkLocalFuncStmt(const AstFuncDecl& decl
     if (decl.isMutating || decl.isInfix) {
         diagError(m_currentFile, decl.loc, "local function cannot be marked 'mutating' or 'infix'");
     }
-    validateSuspendFuncDecl(decl, m_currentFile, true);
+    validateSuspendFuncDecl(decl, m_currentFile);
 
     rejectAlignAnnotation(decl.annotations, m_currentFile);
     rejectInteropAnnotations(decl.annotations, m_currentFile);
@@ -5892,7 +5892,7 @@ TypeChecker::InvokeSource TypeChecker::invokeSource(TypeId type) const {
             return false;
         for (uint32_t id : it->second) {
             const auto& sig = m_funcSigs[id];
-            if (sig.isOperator && m_types.isSubtype(base, sig.receiverType) && (member || matchSymbolInCurrentFile("invoke", sig.ownerModule, sig.ownerNamespace, sig.ownerFileId, sig.visibility, sig.isPublishedApi, "invoke") > 0))
+            if (sig.isOperator && m_types.isSubtype(base, sig.receiverType) && (member || matchSymbolInCurrentFile("invoke", sig.ownerModule, sig.ownerNamespace, sig.ownerFileId, sig.visibility, "invoke") > 0))
                 return true;
         }
         return false;
@@ -5906,7 +5906,7 @@ TypeChecker::InvokeSource TypeChecker::invokeSource(TypeId type) const {
         return InvokeSource::Extension;
     if (const auto it = m_genericExtFuncs.find("invoke"); it != m_genericExtFuncs.end()) {
         for (const auto& tmpl : it->second) {
-            if (!tmpl.astDecl || !tmpl.astDecl->isOperator || matchSymbolInCurrentFile("invoke", tmpl.ownerModule, tmpl.ownerNamespace, tmpl.ownerFileId, tmpl.astDecl->visibility, tmpl.isPublishedApi, "invoke") <= 0)
+            if (!tmpl.astDecl || !tmpl.astDecl->isOperator || matchSymbolInCurrentFile("invoke", tmpl.ownerModule, tmpl.ownerNamespace, tmpl.ownerFileId, tmpl.astDecl->visibility, "invoke") <= 0)
                 continue;
             const auto& decl = *tmpl.astDecl;
             const auto& pattern = decl.receiverType;
@@ -8303,7 +8303,7 @@ std::unique_ptr<HirExpr> TypeChecker::checkMemberAccessExpr(const AstExpr& expr)
                                 std::string ownerMod = cmeta.ownerModule.empty() ? m_moduleName : cmeta.ownerModule;
                                 if (pm.visibility == AstVisibility::Private && !isSameOrNestedTypeAccess(constObjTid)) {
                                     diagError(m_currentFile, expr.loc, "cannot access private property '" + expr.name + "' on type '" + m_types.nameOf(constObjTid) + "'");
-                                } else if (pm.visibility == AstVisibility::Internal && ownerMod != curMod && !(pm.isPublishedApi && (m_state.inPublicInline || m_inGenericInstantiation))) {
+                                } else if (pm.visibility == AstVisibility::Internal && ownerMod != curMod) {
                                     diagError(m_currentFile, expr.loc, "cannot access internal property '" + expr.name + "' on type '" + m_types.nameOf(constObjTid) + "'");
                                 }
                                 checkPrivateDepLeak(cmeta.ownerModule, expr.name, expr.loc, m_currentFile);
@@ -9253,7 +9253,7 @@ std::unique_ptr<HirExpr> TypeChecker::checkBinaryExpr(const AstExpr& expr, TypeI
                 }
                 for (const auto& gt : git->second) {
                     if (gt.astDecl != nullptr && gt.astDecl->isInfix && gt.astDecl->params.size() == 1u) {
-                        if (matchSymbolInCurrentFile(gt.astDecl->name, gt.ownerModule, gt.ownerNamespace, gt.ownerFileId, gt.astDecl->visibility, gt.isPublishedApi, expr.infixName) > 0) {
+                        if (matchSymbolInCurrentFile(gt.astDecl->name, gt.ownerModule, gt.ownerNamespace, gt.ownerFileId, gt.astDecl->visibility, expr.infixName) > 0) {
                             hasGenericInfix = true;
                             break;
                         }
@@ -9713,7 +9713,7 @@ std::vector<uint32_t> TypeChecker::visibleFunctions(const std::string& name, con
         int bestPrio = 0;
         for (uint32_t cid : overIt->second) {
             const auto& cs = m_funcSigs[cid];
-            int prio = matchSymbolInFileScope(scope, cs.name, cs.ownerModule, cs.ownerNamespace, cs.ownerFileId, cs.visibility, cs.isPublishedApi, name);
+            int prio = matchSymbolInFileScope(scope, cs.name, cs.ownerModule, cs.ownerNamespace, cs.ownerFileId, cs.visibility, name);
             if (prio > bestPrio) {
                 bestPrio = prio;
                 visibleCands.clear();
@@ -10016,7 +10016,7 @@ std::unique_ptr<HirExpr> TypeChecker::checkMemberAccessOnExpr(const SourceLoc& l
             std::string ownerMod = meta.ownerModule.empty() ? m_moduleName : meta.ownerModule;
             if (pm.visibility == AstVisibility::Private && !isSameOrNestedTypeAccess(objType)) {
                 diagError(m_currentFile, loc, "cannot access private property '" + name + "' on type '" + m_types.nameOf(objType) + "'");
-            } else if (pm.visibility == AstVisibility::Internal && ownerMod != curMod && !(pm.isPublishedApi && (m_state.inPublicInline || m_inGenericInstantiation))) {
+            } else if (pm.visibility == AstVisibility::Internal && ownerMod != curMod) {
                 diagError(m_currentFile, loc, "cannot access internal property '" + name + "' on type '" + m_types.nameOf(objType) + "'");
             }
             if (pm.isConst) {

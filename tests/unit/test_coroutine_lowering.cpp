@@ -20,6 +20,18 @@ const yk::LirFunction& findBody(const yk::LirModule& mod, std::string_view name)
     throw yk::test::TestFailure("missing LIR function " + std::string(name));
 }
 
+// 完整标准库含挂起声明。同步消费方不得生成挂起实现、恢复点或实际的挂起导入
+void checkSynchronous(const yk::LirModule& mod) {
+    for (const auto& fn : mod.functions) {
+        YK_ASSERT_TRUE(fn.coroStates.empty());
+        if (fn.isSuspend)
+            YK_ASSERT_TRUE(fn.isImported && fn.declarationModule == "std" && fn.blocks.empty());
+    }
+    for (const auto& imported : mod.imports)
+        YK_ASSERT_FALSE(mod.functions.at(imported.funcId).isSuspend);
+    YK_ASSERT_FALSE(std::ranges::any_of(mod.nativeRequirements, [](const auto& req) { return req.isSuspend; }));
+}
+
 void checkEntryReads(const yk::LirModule& mod, const YkVmModule& loaded) {
     YK_ASSERT_EQ(loaded.coro_entry_count, mod.coroReads.size());
     size_t i = 0;
@@ -239,8 +251,7 @@ YK_TEST(suspend_lir_sync_compatibility) {
                 YK_ASSERT_EQ(mod.requiredDepModules.at(read.index), "std");
             }
         }
-    for (const auto& fn : mod.functions)
-        YK_ASSERT_TRUE(!fn.isSuspend && fn.coroStates.empty());
+    checkSynchronous(mod);
 }
 
 YK_TEST(suspend_roots_in_synchronous_provider) {
@@ -257,8 +268,8 @@ public fun make(): () -> Int = { helper() }
     YK_ASSERT_FALSE(mod.coroReads.contains(findBody(mod, "helper").id));
     bool closure = false;
     bool method = false;
+    checkSynchronous(mod);
     for (const auto& fn : mod.functions) {
-        YK_ASSERT_TRUE(!fn.isSuspend && fn.coroStates.empty());
         auto it = mod.coroReads.find(fn.id);
         if (it == mod.coroReads.end())
             continue;
@@ -293,11 +304,12 @@ public fun fromInline(n: Int): Int = increment(n)
 public fun fromSpecialization(n: Int): Int = pass(n)
 public fun unrelated(): Int = 9
 )";
-    const auto hir = checkWithStd("app", "app.yk", {{"lib", "lib.yk", true, true, lib}, {"model", "model.yk", true, true, model}, {"app", "app.yk", false, true, app}}, diag);
+    const auto hir = checkWithStd("app", "app.yk", {{"lib", "lib.yk", true, true, lib}, {"model", "model.yk", true, true, model}, {"app", "app.yk", false, true, app}}, diag, {});
     if (diag.hasErrors())
         throw yk::test::TestFailure(diag.items().front().message);
     YK_ASSERT_FALSE(hir.usesSuspend);
     const auto mod = yk::Lowering().lower(hir);
+    checkSynchronous(mod);
     YK_ASSERT_FALSE(mod.coroReads.contains(findBody(mod, "unrelated").id));
     auto check = [&](std::string_view name, std::string_view module) {
         const auto& reads = mod.coroReads.at(findBody(mod, name).id);
@@ -618,7 +630,8 @@ YK_TEST(suspend_imported_contract_uses_unified_artifacts) {
         yk::DiagnosticEngine diag("app.yk");
         const std::string lib = "namespace lib\npublic fun ready(): Int = 9\n" + declarations;
         const std::string app = "import lib.ready\nfun main(): Int = ready()\n";
-        auto hir = checkWithStd("app", "app.yk", {{"lib", "lib.yk", true, true, lib}, {"app", "app.yk", false, true, app}}, diag);
+        // 此处刻意隔离标准库，仅由 lib 的声明决定输入中是否有挂起契约
+        auto hir = checkWithStd("app", "app.yk", {{"lib", "lib.yk", true, true, lib}, {"app", "app.yk", false, true, app}}, diag, {});
         if (diag.hasErrors())
             throw yk::test::TestFailure(diag.items().front().message);
         YK_ASSERT_EQ(hir.usesSuspend, hasSuspendDecl);
@@ -710,6 +723,8 @@ public suspend fun delay(n: Int, label: String): Int {
     pauseNow()
     return n + label.length
 }
+
+private suspend fun main(): Int = readState()
 )");
     auto encode = [](const yk::LirModule& module) {
         yk::DiagnosticEngine diag("app.yk");
@@ -761,6 +776,17 @@ public suspend fun delay(n: Int, label: String): Int {
     rejects(data);
 
     // 仅修改宿主或原生契约也必须在装载时拒绝
+    auto mainExport = std::ranges::find(mod.hostExportFuncs, "main", &yk::HostExportFuncContract::shortName);
+    YK_ASSERT_TRUE(mainExport != mod.hostExportFuncs.end() && mainExport->isSuspend);
+    mainExport->isSuspend = false;
+    rejects(encode(mod));
+    YK_ASSERT_CONTAINS(std::string(error), "inconsistent main contract");
+    mainExport->isSuspend = true;
+    const auto mainIndex = mod.mainFuncIndex;
+    mod.mainFuncIndex = static_cast<int32_t>(withReads);
+    rejects(encode(mod));
+    YK_ASSERT_CONTAINS(std::string(error), "invalid main entry");
+    mod.mainFuncIndex = mainIndex;
     auto host = std::ranges::find(mod.hostExportFuncs, "delay", &yk::HostExportFuncContract::shortName);
     YK_ASSERT_TRUE(host != mod.hostExportFuncs.end() && host->isSuspend);
     host->isSuspend = false;

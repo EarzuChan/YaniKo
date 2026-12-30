@@ -78,6 +78,7 @@ target("ykrt_core")
     add_files(
         "ykrt/core/space.c",
         "ykrt/core/coro.c",
+        "ykrt/core/task_tree.c",
         "ykrt/core/coro_update.c",
         "ykrt/core/completion.c",
         "ykrt/core/timer.c",
@@ -827,7 +828,7 @@ if not yk_is_cross() then
         "tests/host/execution_eligibility_tests.cpp", "tests/host/construction_tests.cpp", "tests/host/representation_tests.cpp", "tests/host/candidate_view_tests.cpp",
         "tests/host/concrete_tests.cpp", "tests/host/signatures_tests.cpp", "tests/host/artifacts_tests.cpp", "tests/host/dev_recovery_tests.cpp", "tests/host/coroutine_completion_tests.cpp",
         "tests/host/coroutine_scheduler_tests.cpp", "tests/host/coroutine_witness_tests.cpp", "tests/host/coroutine_execution_tests.cpp", "tests/host/coroutine_ffi_tests.cpp",
-        "tests/host/coroutine_lifecycle_tests.cpp", "tests/host/coroutine_hotswap_tests.cpp",
+        "tests/host/coroutine_lifecycle_tests.cpp", "tests/host/coroutine_hotswap_tests.cpp", "tests/host/coroutine_structure_tests.cpp",
         "tests/host/hotswap_b_tests.cpp"
     }
     local function host_tests_on_load(target)
@@ -890,9 +891,9 @@ if not yk_is_cross() then
         add_deps("host_mod_images", "coroutine_test_images", "yk_std_modules", "yani", "yk_plugin_context", "yk_ext_test", "yk_ext_iso_a", "yk_ext_iso_b", { inherit = false })
         yk_asan_host()
         add_files(table.unpack(host_test_files))
-        add_files("ykrt/core/*.c|image_support.c|coro.c|completion.c|timer.c", "ykrt/vm/*.c", "ykdev/dev_session.cpp")
+        add_files("ykrt/core/*.c|image_support.c|coro.c|task_tree.c|completion.c|timer.c", "ykrt/vm/*.c", "ykdev/dev_session.cpp")
         -- 故障注入只作用于本测试目标的任务、凭据与定时器
-        add_files("ykrt/core/coro.c", "ykrt/core/completion.c", "ykrt/core/timer.c", {forceincludes = {"coroutine_allocation.h"}})
+        add_files("ykrt/core/coro.c", "ykrt/core/task_tree.c", "ykrt/core/completion.c", "ykrt/core/timer.c", {forceincludes = {"coroutine_allocation.h"}})
         add_defines("YK_CORO_TEST_ALLOCATIONS")
         add_includedirs("include", "tests/host", "ykdev", "ykc", "ykrt")
         add_syslinks("user32", "bcrypt", "psapi", "shell32")

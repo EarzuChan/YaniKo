@@ -12,7 +12,7 @@ typedef struct YkReadWork {
     const YkCoroRead* reads;
 } YkReadWork;
 
-/* B9-3 的空间安全点。只从实际挂起的状态出发，不把任务结果、宿主根或其他堆对象当作执行依赖 */
+/* 从排队入口和暂停链追踪执行依赖。已完成任务的结果仅在这些路径仍可访问时参与检查 */
 typedef struct YkUpdateCheck {
     YkSpace* space;
     const YkHotSwapOverlayOps* overlay;
@@ -342,6 +342,9 @@ YkStatus ykrt_coro_check_updates(YkSpace* space, const YkHotSwapOverlayOps* over
     for (YkTask* task = space->scheduler->tasks; task && check.status == YK_OK; task = task->next) {
         check_chain(&check, task->top);
         check_chain(&check, task->pending);
+        /* 排队尚未启动的闭包还没有续体，其捕获和入口读取同样是待执行依赖 */
+        if (task->tree)
+            add_object(&check, task->tree->entry);
     }
     size_t next_read = 0, next_object = 0;
     while (check.status == YK_OK && (next_read < check.work_count || next_object < check.count)) {

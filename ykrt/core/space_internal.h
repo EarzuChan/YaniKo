@@ -63,11 +63,21 @@ struct YkNativeBinding {
     uint32_t suspend_align;
 };
 
+/* 标准库原语由 core 提供，装载时同样核对声明的签名和挂起能力 */
+typedef struct YkStdPrimitive {
+    const char* name;
+    YkNativeFn fn;
+    uint8_t is_suspend;
+    const char* return_type;
+    uint32_t param_count;
+    const char* const* param_types;
+} YkStdPrimitive;
+
 typedef struct YkNativeEntry {
     char* name;
     YkNativeFn fn;
     YkNativeBinding* binding;
-    uint8_t is_internal_std;
+    const YkStdPrimitive* primitive;
     uint8_t is_val;
     uint32_t param_count;
     char** param_types;
@@ -390,7 +400,7 @@ void ykrt_run_host_cleanup(YkSpace* space, YkHostCleanupFn cleanup, void* user_d
         }                                                                                                                                                                                                                                      \
     } while (0)
 void ykrt_space_format_error(YkSpace* space, const char* fmt, ...);
-YkStatus ykrt_space_register_internal_native(YkSpace* space, const char* name, YkNativeFn fn);
+YkStatus ykrt_register_primitives(YkSpace* space, const YkStdPrimitive* entries, size_t count);
 void ykrt_gc_init_space(YkSpace* space);
 void ykrt_gc_destroy_space(YkSpace* space);
 void ykrt_gc_destroy_roots(YkSpace* space);

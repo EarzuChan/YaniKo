@@ -1,0 +1,248 @@
+namespace coro_ui
+
+import coro_io.*
+import std.coroutines.*
+
+private var path = 0
+
+private fun mark(n: Int) {
+    path = path * 10 + n
+}
+
+public fun treePath(): Int = path
+
+public suspend fun emptyScope(): Int = coroutineScope {
+    delay(0L)
+    coroutineScope { 42 }
+}
+
+public suspend fun main(): Int = timedTree()
+
+public suspend fun crossModuleResult(): Int = coroutineScope {
+    val pending = requestParcel(this, 41)
+    val observed = async { pending.await().text }
+    val parcel = pending.await()
+    if (observed.await() == "loaded-41" && parcel.text === pending.await().text) parcel.n else 0
+}
+
+public suspend fun timedTree(): Int = coroutineScope {
+    path = 0
+    val target = async {
+        delay(10L)
+        mark(2)
+        40
+    }
+    val first = async {
+        val value = target.await()
+        mark(3)
+        value + 1
+    }
+    val middle = launch {
+        defer { mark(1) }
+        target.join()
+        mark(9)
+    }
+    val last = async {
+        target.join()
+        mark(4)
+        target.await()
+    }
+    yield()
+    middle.cancel()
+    middle.join()
+    first.await() + last.await() - target.await() + 1
+}
+
+public suspend fun cancelScope(): Int {
+    path = 0
+    defer { mark(7) }
+    return coroutineScope {
+        defer { mark(6) }
+        launch {
+            defer { mark(4) }
+            launch {
+                defer { mark(3) }
+                delay(60000L)
+            }
+            delay(60000L)
+        }
+        yield()
+        yield()
+        mark(1)
+        cancel()
+        launch { mark(9) }
+        mark(2)
+        yield()
+        mark(9)
+        0
+    }
+}
+
+public suspend fun cancelOnExit(): Int = coroutineScope {
+    path = 0
+    cancel()
+    async { mark(9) }
+    42
+}
+
+private suspend fun requestAndReturn(scope: CoroutineScope) {
+    yield()
+    scope.cancel()
+    mark(1)
+}
+
+public suspend fun cancelOnReturn(): Int {
+    path = 0
+    defer { mark(4) }
+    return coroutineScope {
+        defer { mark(3) }
+        launch {
+            defer { mark(2) }
+            delay(60000L)
+        }
+        requestAndReturn(this)
+        mark(9)
+        0
+    }
+}
+
+public suspend fun displayWhileWatching(ticket: ULong): Int = coroutineScope {
+    path = 0
+    defer { mark(2) }
+    val watcher = launch {
+        defer { mark(1) }
+        delay(60000L)
+    }
+    val value = displayResult(ticket)
+    watcher.cancel()
+    watcher.join()
+    value
+}
+
+public suspend fun cancelChild(): Int = coroutineScope {
+    path = 0
+    val skipped = launch { mark(9) }
+    skipped.cancel()
+    val child = async {
+        defer { mark(1) }
+        delay(60000L)
+        0
+    }
+    val sibling = async {
+        yield()
+        42
+    }
+    launch {
+        defer { mark(2) }
+        child.await()
+        mark(9)
+    }
+    skipped.join()
+    child.cancel()
+    child.join()
+    sibling.await()
+}
+
+public suspend fun childFailure(): Int {
+    path = 0
+    defer { mark(8) }
+    return coroutineScope {
+        launch {
+            defer {
+                mark(4)
+                panic("secondary cleanup failure")
+            }
+            delay(60000L)
+        }
+        launch {
+            defer { mark(9) }
+            launch {
+                defer { mark(3) }
+                delay(60000L)
+            }
+            yield()
+            panic("primary child failure")
+        }
+        delay(60000L)
+        0
+    }
+}
+
+public suspend fun nativeFailure(): Int {
+    path = 0
+    defer { mark(2) }
+    return coroutineScope {
+        launch {
+            defer { mark(1) }
+            delay(60000L)
+        }
+        async { waitValue(0UL) }.await().toInt()
+    }
+}
+
+public suspend fun selfWait(): Int = coroutineScope {
+    var me: Job? = null
+    me = launch { me!!.join() }
+    0
+}
+
+public suspend fun ancestorWait(): Int = coroutineScope {
+    var parent: Job? = null
+    parent = launch {
+        launch { parent!!.join() }
+    }
+    0
+}
+
+public suspend fun siblingWait(): Int = coroutineScope {
+    var other: Job? = null
+    val first = launch { other!!.join() }
+    other = launch { first.join() }
+    0
+}
+
+private class Answer(val value: Int)
+private var shared: Deferred<Answer>? = null
+
+public suspend fun publishJob(mode: Int): Int = coroutineScope {
+    val job = async {
+        yield()
+        if (mode == 1) cancel()
+        if (mode == 2) panic("published job failed")
+        Answer(42)
+    }
+    shared = job
+    job.join()
+    7
+}
+
+public suspend fun awaitPublished(): Int = shared!!.await().value
+
+public suspend fun joinPublished(): Int {
+    shared!!.join()
+    return 8
+}
+
+public fun clearPublished(): Int {
+    shared = null
+    return 0
+}
+
+public suspend fun oneChild(): Int = coroutineScope {
+    async { 42 }.await()
+}
+
+public suspend fun waitTree(ticket: ULong): Int {
+    path = 0
+    defer { mark(3) }
+    return coroutineScope {
+        val branch = async {
+            defer { mark(2) }
+            async {
+                defer { mark(1) }
+                waitValue(ticket).toInt()
+            }.await()
+        }
+        branch.await()
+    }
+}

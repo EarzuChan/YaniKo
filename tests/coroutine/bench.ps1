@@ -1,6 +1,8 @@
 param(
     [ValidateRange(1, 21)] [int] $Runs = 3,
-    [switch] $IncludeCompiler
+    [switch] $IncludeCompiler,
+    [switch] $StructuredOnly,
+    [ValidateRange(64, 1000000)] [ValidateScript({ $_ % 64 -eq 0 })] [int] $RepeatRounds = 4096
 )
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'compilers.ps1')
@@ -11,6 +13,7 @@ $source = Join-Path $PSScriptRoot 'bench'
 $workParent = Join-Path $root 'build/windows/x64/release'
 $work = Join-Path $workParent ('coroutine-measure-' + [guid]::NewGuid().ToString('N'))
 if (Test-Path Env:YK_GC_STRESS) { throw 'Unset YK_GC_STRESS before taking samples' }
+if ($StructuredOnly -and $IncludeCompiler) { throw 'Run the compiler comparison separately from -StructuredOnly' }
 if (!(Test-Path -LiteralPath $bench)) { throw 'Build coroutine_bench first' }
 $values = @{}
 
@@ -95,6 +98,16 @@ try {
         foreach ($backend in $backends) {
             $stdName = if ($backend -eq 'vm') { 'std.ykb' } else { 'std_x64.ykn' }
             $std = Join-Path $bin $stdName
+            if ($StructuredOnly) {
+                $tree = Build-CoroutineSample "$work/new" 'tree' 'task_tree' $backend $run
+                foreach ($count in 2000,20000) {
+                    foreach ($mode in 'chain','chain-cancel','fanout','fanout-cancel') {
+                        Measure-CoroutineScenario "tree.$backend" $std $tree $mode $count
+                    }
+                }
+                Measure-CoroutineScenario "tree.$backend" $std $tree 'repeat' $RepeatRounds
+                continue
+            }
             $ordinary = Build-CoroutineSample "$work/new" plain sync_calls $backend $run
             Measure-CoroutineScenario "plain.$backend" $std $ordinary sync 0
             if ($IncludeCompiler) {

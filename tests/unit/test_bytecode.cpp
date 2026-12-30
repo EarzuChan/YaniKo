@@ -240,6 +240,11 @@ public fun main(): Int {
     }
     {
         SwapSyntheticSpec s;
+        s.fnParamCount = 1u;
+        expectSpecRejected(s, "invalid main entry");
+    }
+    {
+        SwapSyntheticSpec s;
         s.itableMethodFuncIdx = 99u;
         expectSpecRejected(s, "itable func index");
     }

@@ -8,8 +8,8 @@
 extern "C" {
 #endif
 
-#define YK_RUNTIME_ABI_VERSION 31u
-#define YK_BYTECODE_MAJOR_VERSION 14u
+#define YK_RUNTIME_ABI_VERSION 32u
+#define YK_BYTECODE_MAJOR_VERSION 15u
 #define YK_YKLIB_FORMAT_VERSION 1u
 
 typedef enum YkStatus {
@@ -247,6 +247,7 @@ YkStatus yk_space_load_module(YkSpace* space, const uint8_t* data, size_t size, 
 YkStatus yk_space_load_module_file(YkSpace* space, const char* path_utf8, char* out_module_name, size_t out_name_cap);
 YkStatus yk_space_hot_replace_modules(YkSpace* space, const YkBytecodePatch* patches, size_t patch_count);
 YkStatus yk_space_hot_replace_module(YkSpace* space, const uint8_t* data, size_t size);
+/* 挂起入口由默认循环驱动，取消时成功写入退出码 1。同步入口直接调用 */
 YkStatus yk_space_call_main(YkSpace* space, const char* module_name, int32_t* out_exit_code);
 YkStatus yk_space_call_test_entry(YkSpace* space, const char* module_name, const char* entry_symbol);
 YkStatus yk_space_resolve_func(YkSpace* space, const char* module_name, const char* func_name, const YkHostFuncSig* sig, YkFuncHandle** out_handle);
@@ -286,6 +287,9 @@ YkStatus yk_func_handle_start(YkSpace* space, YkFuncHandle* handle, void* args, 
 YkStatus yk_closure_start(YkSpace* space, YkClosure* closure, const YkHostFuncSig* sig, void* args, size_t args_size, YkTask** out_task);
 /* step 只驱动指定任务，未就绪返回 YK_ERR_NOT_FOUND。pump 按就绪顺序驱动至多 budget 步，零步仅接收完成与到期通知 */
 YkStatus yk_task_step(YkSpace* space, YkTask* task);
+/* 在创建线程按空间就绪顺序驱动到指定任务终结。只报告目标树的失败，取消可查询 state
+ * 等待使用空间的完成事件和系统时钟。自定义时钟需推进时返回 YK_ERR_DENIED，宿主可接手 pump */
+YkStatus yk_task_run(YkSpace* space, YkTask* task);
 YkStatus yk_space_pump(YkSpace* space, uint32_t budget, uint32_t* out_steps);
 YkStatus yk_task_cancel(YkSpace* space, YkTask* task);
 YkStatus yk_task_state(YkSpace* space, const YkTask* task, YkTaskState* out_state);

@@ -1,0 +1,31 @@
+import std.coroutines.*
+
+suspend fun main() {
+    val closed = coroutineScope {
+        val outer = this
+        launch {
+            yield()
+            println("outer child")
+        }
+        coroutineScope {
+            val inner = this
+            launch {
+                inner.launch { println("unreachable") }.join()
+                launch { println("grandchild") }
+                outer.launch {
+                    yield()
+                    yield()
+                    println("later outer child")
+                }
+                println("inner child")
+            }
+        }
+        println("inner done")
+        this
+    }
+    val rejected = closed.launch { println("unreachable") }
+    rejected.join()
+    rejected.cancel()
+    closed.cancel()
+    println("outer done")
+}

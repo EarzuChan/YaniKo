@@ -1,0 +1,53 @@
+import std.coroutines.*
+
+class Label(val text: String)
+struct Packet<T>(val tag: String, val body: T)
+
+suspend fun <T> relay(value: T): Deferred<T> = coroutineScope {
+    async {
+        yield()
+        value
+    }
+}
+
+suspend fun main(): Int {
+    var order = ""
+    val total = coroutineScope {
+        val value = async {
+            order = order + "B"
+            yield()
+            order = order + "D"
+            Packet("payload", Label("ready"))
+        }
+        val observer = launch {
+            order = order + "C"
+            println(value.await().body.text)
+        }
+        val score = async {
+            val packet = value.await()
+            if (packet.body === value.await().body) 40 else 0
+        }
+        val immediate = coroutineScope {
+            delay(0L)
+            delay(-1L)
+            order = order + "A"
+            2
+        }
+        observer.join()
+        observer.join()
+        score.await() + immediate
+    }
+    println(order)
+    println(total)
+    val missing = relay<String?>(null)
+    val none = relay<Int?>(null)
+    val unit = relay(Unit)
+    val outcome = relay<Result<Int, String>>(Result.Err("ordinary error"))
+    println(missing.await() == null && none.await() == null)
+    unit.await()
+    println(outcome.await().isErr())
+    val handle: AnyRef = relay(listOf("text"))
+    println(handle is Deferred<List<String>>)
+    println(handle is Deferred<List<Label>>)
+    return total
+}

@@ -1038,7 +1038,7 @@ private:
     void diagError(const std::string& file, const SourceLoc& loc, std::string msg);
     void checkSuspendCallAllowed(const AstExpr& expr, const HirExpr& call);
     void invalidateMutableCapturedSmartCastsOnSuspend();
-    void validateSuspendFuncDecl(const AstFuncDecl& decl, const std::string& file, bool isMemberOrLocal);
+    void validateSuspendFuncDecl(const AstFuncDecl& decl, const std::string& file);
 
     // 只以源节点关联本轮检查。跨检查器仅传递已展开、与类型表无关的逻辑身份。
     std::unordered_map<const AstTypeName*, std::string> m_typeFacts;
@@ -1348,8 +1348,8 @@ private:
     const FileScope* currentFileScope() const;
     const FileScope* fileScopeByPath(const std::string& path) const;
     bool isModuleApiDep(const std::string& modName) const;
-    int matchSymbolInFileScope(const FileScope* cur, const std::string& symName, const std::string& ownerModule, const std::string& ownerNs, uint32_t ownerFileId, AstVisibility vis, bool isPublishedApi, const std::string& queryName) const;
-    int matchSymbolInCurrentFile(const std::string& symName, const std::string& ownerModule, const std::string& ownerNs, uint32_t ownerFileId, AstVisibility vis, bool isPublishedApi, const std::string& queryName) const;
+    int matchSymbolInFileScope(const FileScope* cur, const std::string& symName, const std::string& ownerModule, const std::string& ownerNs, uint32_t ownerFileId, AstVisibility vis, const std::string& queryName) const;
+    int matchSymbolInCurrentFile(const std::string& symName, const std::string& ownerModule, const std::string& ownerNs, uint32_t ownerFileId, AstVisibility vis, const std::string& queryName) const;
     TypeAliasInfo* lookupTypeAliasInfo(const std::string& queryName, const std::string& file = "");
     const TypeAliasInfo* lookupTypeAliasInfo(const std::string& queryName, const std::string& file = "") const;
     const GenericTypeTemplate* lookupGenericTypeTemplate(const std::string& queryName, const std::string& file = "") const;

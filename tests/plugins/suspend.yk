@@ -1,0 +1,26 @@
+import std.coroutines.*
+
+annotation class Trace
+
+var events = 0
+
+fun context(): Int = 1
+
+fun enter(x: Int) {
+    events += x
+}
+
+fun leave(x: Int) {
+    events += 10 * x
+}
+
+@Trace
+suspend fun compute(): Int {
+    yield()
+    return 31
+}
+
+suspend fun main(): Int = coroutineScope {
+    val task = async { compute() }
+    task.await() + events
+}

@@ -595,7 +595,17 @@ void checkMixed() {
 
     for (bool uiVm : {false, true}) {
         auto* space = loadPair(uiVm, true);
-        auto* task = start(space, "later");
+        auto* task = start(space, "crossModuleResult");
+        HOST_REQUIRE(stats(space).active == 3 && yk_gc_collect(space) == YK_OK);
+        replace(space, io, YK_ERR_DENIED, "queued producer belongs to the VM provider");
+        uint32_t steps;
+        HOST_REQUIRE(yk_space_pump(space, 2, &steps) == YK_OK && steps == 2);
+        replace(space, io, YK_ERR_DENIED, "producer suspended with a cross-module result");
+        HOST_REQUIRE(yk_task_run(space, task) == YK_OK && intResult(space, task) == 42);
+        HOST_REQUIRE(yk_task_release(space, task) == YK_OK && yk_gc_collect(space) == YK_OK);
+        replace(space, io, YK_OK, "consumed cross-module result");
+
+        task = start(space, "later");
         replace(space, io, YK_ERR_DENIED, "stored closure has a VM owner");
         HOST_REQUIRE(yk_task_step(space, task) == YK_OK && state(space, task) == YK_TASK_READY);
         replace(space, io, YK_ERR_DENIED, "executing closure has a VM frame");
@@ -623,6 +633,166 @@ void checkMixed() {
     }
 }
 
+const std::string treeSource = R"(namespace tree
+import std.coroutines.*
+import effects.*
+
+private var retained: Deferred<() -> Int>? = null
+
+public suspend fun queued(): Int = coroutineScope {
+    launch { mark() }
+    10
+}
+public suspend fun parked(): Int = coroutineScope {
+    launch {
+        defer { mark() }
+        delay(60000L)
+    }
+    20
+}
+public suspend fun receive(): Int = coroutineScope {
+    val child = async { action(2) }
+    retained = child
+    val invoke = child.await()
+    invoke()
+}
+public suspend fun readAgain(): Int {
+    val invoke = retained!!.await()
+    return invoke()
+}
+public fun clear(): Int { retained = null; return 0 }
+)";
+
+template <typename Update> void checkTreeUpdates(YkSpace* space, Update update) {
+    const auto launchTree = [&](const char* name) { return start(space, name, {}, "Int", nullptr, 0, "tree"); };
+    const auto complete = [&](YkTask* task, int expected) {
+        HOST_REQUIRE(yk_task_run(space, task) == YK_OK && intResult(space, task) == expected);
+        HOST_REQUIRE(yk_task_release(space, task) == YK_OK);
+    };
+    const auto reclaimed = [&] {
+        HOST_REQUIRE(yk_gc_collect(space) == YK_OK);
+        uint32_t active = 0, aot = 0, vm = 0;
+        ykrt_space_debug_version_stats(space, &active, &aot, &vm);
+        HOST_REQUIRE(!aot && !vm);
+    };
+
+    // 父级只在等作用域结束，调用 effects 的块还在就绪队列，未生成任何子续体
+    const int prior = callInt(space, "effects", "read");
+    auto* task = launchTree("queued");
+    HOST_REQUIRE(state(space, task) == YK_TASK_WAITING && stats(space).active == 2);
+    for (int i : {11, 12}) {
+        update("other", "public fun read(): Int = " + std::to_string(i) + "\n", YK_OK);
+        HOST_REQUIRE(callInt(space, "other", "read") == i);
+        reclaimed();
+    }
+    update("effects", editedProvider(), YK_ERR_DENIED);
+    complete(task, 10);
+    HOST_REQUIRE(callInt(space, "effects", "read") == prior + 1);
+    update("effects", editedProvider(), YK_OK);
+    reclaimed();
+
+    task = launchTree("parked");
+    uint32_t steps;
+    HOST_REQUIRE(yk_space_pump(space, 1, &steps) == YK_OK && steps == 1);
+    HOST_REQUIRE(yk_task_cancel(space, task) == YK_OK);
+    update("effects", provider, YK_ERR_DENIED);
+    HOST_REQUIRE(yk_task_run(space, task) == YK_OK && state(space, task) == YK_TASK_CANCELLED);
+    HOST_REQUIRE(yk_task_release(space, task) == YK_OK && callInt(space, "effects", "read") == prior + 2);
+    update("effects", provider, YK_OK);
+    reclaimed();
+
+    // 启动前已取消的块没有待执行清理，不再依赖 effects
+    task = launchTree("queued");
+    HOST_REQUIRE(yk_task_cancel(space, task) == YK_OK);
+    update("effects", editedProvider(), YK_OK);
+    HOST_REQUIRE(yk_task_run(space, task) == YK_OK && state(space, task) == YK_TASK_CANCELLED);
+    HOST_REQUIRE(yk_task_release(space, task) == YK_OK && callInt(space, "effects", "read") == prior + 2);
+    update("effects", provider, YK_OK);
+    reclaimed();
+
+    // 子任务已结束，父级尚未消费包含旧版闭包的结果。消费后同一个 Deferred 可跨代重复等待
+    task = launchTree("receive");
+    HOST_REQUIRE(yk_space_pump(space, 1, &steps) == YK_OK && steps == 1 && state(space, task) == YK_TASK_READY && stats(space).active == 1);
+    HOST_REQUIRE(yk_gc_collect(space) == YK_OK);
+    update("effects", editedProvider(), YK_ERR_DENIED);
+    complete(task, 7);
+    for (int i : {9, 5, 9}) {
+        update("effects", i == 9 ? editedProvider() : provider, YK_OK);
+        reclaimed();
+        complete(launchTree("readAgain"), i + 2);
+    }
+    HOST_REQUIRE(callInt(space, "tree", "clear") == 0);
+    reclaimed();
+}
+
+const std::string controls = R"(namespace controls
+import std.coroutines.*
+
+private var scope: CoroutineScope? = null
+private var child: Job? = null
+private var sum = 0
+
+public suspend fun expose(): Int = coroutineScope {
+    scope = this
+    child = launch { sum += 1 }
+    yield()
+    42
+}
+public fun enqueue(): Int { scope!!.launch { sum += 10 }; return 1 }
+public fun compute(): Int { scope!!.async { sum += 100; 42 }; return 1 }
+public fun stopJob(): Int { child!!.cancel(); return 1 }
+public fun stopScope(): Int { scope!!.cancel(); return 1 }
+public fun touchAll(): Int = enqueue() + compute() + stopJob() + stopScope()
+public fun total(): Int = sum
+)";
+const std::string probeImports = "import controls.*\n";
+const std::string initialProbe = probeImports + "public fun value(): Int = 7\n";
+constexpr const char* activeChange = "cannot change active tasks during hot replacement";
+
+template <typename Update> void checkCandidateTasks(YkSpace* space, Update update) {
+    auto expose = [&] { return start(space, "expose", {}, "Int", nullptr, 0, "controls"); };
+    auto* owner = expose();
+    for (auto operation : {"enqueue", "compute", "stopJob", "stopScope"}) {
+        update("probe", probeImports + "private val n = " + operation + "()\npublic fun value(): Int = 7 + n\n", YK_ERR_PANIC);
+        HOST_REQUIRE(callInt(space, "probe", "value") == 7 && callInt(space, "controls", "total") == 0);
+        HOST_REQUIRE(stats(space).active == 2 && state(space, owner) == YK_TASK_READY);
+        HOST_REQUIRE(yk_gc_collect(space) == YK_OK);
+    }
+    // 普通同步调用仍能给活跃作用域添加任务。原任务和新任务各执行一次
+    HOST_REQUIRE(callInt(space, "controls", "enqueue") == 1 && stats(space).active == 3);
+    HOST_REQUIRE(yk_task_run(space, owner) == YK_OK && intResult(space, owner) == 42);
+    HOST_REQUIRE(yk_task_release(space, owner) == YK_OK && callInt(space, "controls", "total") == 11);
+
+    const auto closed = probeImports + "private val closed = touchAll()\n";
+    update("probe", closed + "public fun value(): Int = 7 + closed\n", YK_OK);
+    HOST_REQUIRE(!stats(space).active && callInt(space, "probe", "value") == 11);
+    owner = expose();
+    HOST_REQUIRE(yk_task_cancel(space, owner) == YK_OK);
+    update("probe", closed + "private val cancelling = touchAll()\npublic fun value(): Int = 7 + closed + cancelling\n", YK_OK);
+    HOST_REQUIRE(stats(space).active == 2 && callInt(space, "probe", "value") == 15);
+    HOST_REQUIRE(yk_task_run(space, owner) == YK_OK && state(space, owner) == YK_TASK_CANCELLED);
+    HOST_REQUIRE(yk_task_release(space, owner) == YK_OK && callInt(space, "controls", "total") == 11);
+    HOST_REQUIRE(!stats(space).active && yk_gc_collect(space) == YK_OK);
+}
+
+void checkTreeVm() {
+    auto* space = newVmSpace();
+    HOST_REQUIRE(loadVm(space, "effects", provider) == YK_OK);
+    HOST_REQUIRE(loadVm(space, "other", "public fun read(): Int = 1\n") == YK_OK);
+    auto tree = compileVmWithDep("tree", treeSource, "effects", provider);
+    HOST_REQUIRE(yk_space_load_module(space, tree.data(), tree.size(), nullptr, 0) == YK_OK);
+    checkTreeUpdates(space, [&](const char* name, const std::string& source, YkStatus expected) { replace(space, compileVm(name, source), expected, name); });
+    HOST_REQUIRE(loadVm(space, "controls", controls) == YK_OK);
+    auto probe = compileVmWithDep("probe", initialProbe, "controls", controls);
+    HOST_REQUIRE(yk_space_load_module(space, probe.data(), probe.size(), nullptr, 0) == YK_OK);
+    checkCandidateTasks(space, [&](const char* name, const std::string& source, YkStatus expected) {
+        replace(space, compileVmWithDep(name, source, "controls", controls), expected, name);
+        if (expected == YK_ERR_PANIC)
+            HOST_REQUIRE(lastError(space).find(activeChange) != std::string::npos);
+    });
+    HOST_REQUIRE(yk_space_destroy(space) == YK_OK);
+}
+
 void checkDev() {
     auto* space = newVmSpace();
     bindScreen(space);
@@ -644,6 +814,9 @@ void checkDev() {
     };
     add("effects", provider);
     add("screen", screen, "effects");
+    add("tree", treeSource, "effects");
+    add("controls", controls);
+    add("probe", initialProbe, "controls");
     add("other", "public fun read(): Int = 1\n");
     add("store", store);
     add("reader", reader, "store");
@@ -657,14 +830,14 @@ void checkDev() {
         bool settled = false;
         HOST_REQUIRE(yk::dev::waitDevSessionQuiescent(dev, 30000, &settled) && settled);
     };
-    auto poll = [&](YkDevStatus expected, const char* path = "update") {
+    auto poll = [&](YkDevStatus expected, const char* path = "update", const char* diagnostic = "suspended") {
         const YkDevEvent* ev = nullptr;
         auto status = yk_dev_poll(dev, &ev);
         if (status != expected)
             std::cerr << "[coroutine] dev " << path << " got " << status << " expected " << expected << " " << yk_dev_last_error(dev) << "\n";
         HOST_REQUIRE(status == expected && ev);
         if (status == YK_DEV_STATUS_RUNTIME_ERROR)
-            HOST_REQUIRE(std::string(ev->message).find("suspended") != std::string::npos);
+            HOST_REQUIRE(std::string(ev->message).find(diagnostic) != std::string::npos);
     };
 
     // 后台已签发候选，前台才出现挂起与取消，必须在当前安全点重看空间
@@ -721,6 +894,14 @@ void checkDev() {
         save("owner", ownerSource(29));
         poll(status == YK_OK ? YK_DEV_STATUS_APPLIED : YK_DEV_STATUS_RUNTIME_ERROR, name);
     });
+    auto update = [&](const char* name, const std::string& source, YkStatus expected) {
+        const auto before = yk_dev_generation(dev);
+        save(name, source);
+        poll(expected == YK_OK ? YK_DEV_STATUS_APPLIED : YK_DEV_STATUS_RUNTIME_ERROR, name, expected == YK_ERR_PANIC ? activeChange : "suspended");
+        HOST_REQUIRE(yk_dev_generation(dev) == before + (expected == YK_OK));
+    };
+    checkTreeUpdates(space, update);
+    checkCandidateTasks(space, update);
     const auto generation = yk_dev_generation(dev);
     save("other", "public suspend fun read(): Int = 7\n");
     poll(YK_DEV_STATUS_RESTART_REQUIRED);
@@ -739,6 +920,7 @@ int runCoroutineHotSwapTests() {
     checkResultLifetime();
     checkReachability();
     checkImportedReadVm();
+    checkTreeVm();
     checkDev();
     checkMixed();
     return hosttest::failures() - before;

@@ -8,6 +8,42 @@
 
 namespace hosttest::coroutine {
 
+struct Resource {
+    int64_t value = 0;
+    DWORD owner = GetCurrentThreadId();
+    int count = 0;
+    static void release(void* opaque) {
+        auto* resource = static_cast<Resource*>(opaque);
+        HOST_REQUIRE(GetCurrentThreadId() == resource->owner);
+        ++resource->count;
+    }
+};
+
+struct Ticket {
+    YkAsyncToken* token = nullptr;
+    Resource registration;
+    Resource result;
+    uint64_t id;
+
+    explicit Ticket(YkSpace* space) {
+        HOST_REQUIRE(yk_async_create(space, &registration, Resource::release, &token) == YK_OK);
+        id = yk_async_id(token);
+    }
+    Ticket(const Ticket&) = delete;
+    Ticket& operator=(const Ticket&) = delete;
+    ~Ticket() {
+        yk_async_release(token);
+    }
+    void post(int64_t value) {
+        result.value = value;
+        HOST_REQUIRE(yk_async_post(token, &result, Resource::release) == YK_OK);
+    }
+    void closed(int delivered) {
+        HOST_EXPECT(yk_async_post(token, &result, Resource::release) == YK_ERR_DENIED, "late post must leave the new result with the caller");
+        HOST_EXPECT(registration.count == 1 && result.count == delivered, "exactly one release for each owned resource");
+    }
+};
+
 inline void loadImage(YkSpace* space, const char* path) {
     auto status = yk_space_load_module_file(space, path, nullptr, 0);
     if (status != YK_OK)

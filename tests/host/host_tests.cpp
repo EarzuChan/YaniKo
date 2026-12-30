@@ -7085,6 +7085,7 @@ int main(int argc, char** argv) {
         {"coroutine-ffi", [](const char*) { return runCoroutineFfiTests(); }},
         {"coroutine-lifecycle", [](const char*) { return runCoroutineLifecycleTests(); }},
         {"coroutine-hotswap", [](const char*) { return runCoroutineHotSwapTests(); }},
+        {"coroutine-structure", [](const char*) { return runCoroutineStructureTests(); }},
         {"hotswap-b", [](const char*) { return runHotSwapBMatrixTests(); }},
     };
     if (argc == 2 && std::string(argv[1]) == "--list") {

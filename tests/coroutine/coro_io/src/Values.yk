@@ -1,7 +1,13 @@
 namespace coro_io
 
+import std.coroutines.*
+
 @Align(64)
 public struct Parcel(public val text: String, public val n: Int)
+
+public fun requestParcel(scope: CoroutineScope, n: Int): Deferred<Parcel> = scope.async {
+    loadParcel(Parcel("new", n))
+}
 
 public suspend fun loadParcel(input: Parcel): Parcel {
     pauseNow()

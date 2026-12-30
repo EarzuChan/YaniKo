@@ -467,7 +467,7 @@ static YkStatus vm_hot_swap_run_init_stages_cb(YkSpace* space, void* ctx_ptr) {
 
         /* 阶段 ③：执行 <init>（内部经 YK_OP_GLOBAL_IS_READY 跳过所有已迁移的 READY 顶层变量，仅执行新增普通顶层变量初值） */
         if (mod->init_func_index >= 0) {
-            YkStatus init_st = ykvm_invoke_entry(space, batch->st, lm, (uint32_t)mod->init_func_index, NULL, NULL, NULL);
+            YkStatus init_st = ykvm_invoke_entry(space, batch->st, lm, (uint32_t)mod->init_func_index, NULL, NULL);
             if (init_st != YK_OK) {
                 return init_st;
             }

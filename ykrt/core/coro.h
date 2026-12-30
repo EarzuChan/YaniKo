@@ -13,6 +13,7 @@ typedef struct YkTaskTarget {
     const char* module_name;
     const char* symbol_key;
     YkClosure* closure;
+    const YkMainEntry* main;
     void* args;
     const char* return_type;
     YkSigAbiLayout layout;
@@ -32,6 +33,8 @@ typedef struct YkCoroFrame {
 const YkCoroFrame* ykrt_coro_trace(const YkSpace* space);
 YkStatus ykrt_coro_begin(YkSpace* space, YkTask** out_task);
 YkStatus ykrt_coro_launch(YkSpace* space, const YkTaskTarget* target, YkTask** out_task);
+YkStatus ykrt_coro_call_main(YkSpace* space, YkMainEntry* entry);
+YkStatus ykrt_coro_register_primitives(YkSpace* space);
 YkStatus ykrt_coro_finish(YkSpace* space, YkStatus status);
 void ykrt_coro_native(YkSpace* space, YkNativeBinding* binding, void* args, void* ret, const YkTypeDesc* gc_type);
 /* 单帧内存上限，零恢复默认值。超限与分配失败走同一受保护退出 */

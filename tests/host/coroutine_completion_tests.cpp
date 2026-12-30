@@ -197,7 +197,7 @@ struct ReentrantWait {
     }
 };
 
-void checkReentrantWait(bool vm, bool cancel) {
+void checkReentrantWait(bool vm, bool cancel, bool structured) {
     using namespace hosttest;
     using namespace hosttest::coroutine;
     auto* space = vm ? newVmSpace() : newAotSpace();
@@ -237,10 +237,16 @@ void checkReentrantWait(bool vm, bool cancel) {
 
     HOST_REQUIRE(yk_async_create(space, &request, ReentrantWait::release, &token) == YK_OK);
     uint64_t id = yk_async_id(token);
-    request.task = start(space, "displayResult", {"ULong"}, "Int", &id, sizeof(id));
+    request.task = start(space, structured ? "displayWhileWatching" : "displayResult", {"ULong"}, "Int", &id, sizeof(id));
     HOST_REQUIRE(yk_async_post(token, &request.payload, recordRelease) == YK_OK);
     yk_async_release(token);
-    HOST_REQUIRE(yk_task_step(space, request.task) == YK_OK);
+    if (structured) {
+        // 转换中取消父任务，归还回调还可释放正在驱动的外部句柄
+        HOST_REQUIRE(yk_task_run(space, request.task) == YK_OK);
+        HOST_REQUIRE(callInt(space, "coro_ui", "treePath") == 12);
+    } else {
+        HOST_REQUIRE(yk_task_step(space, request.task) == YK_OK);
+    }
     HOST_REQUIRE(!stats(space).active && !stats(space).tickets && request.registration.calls == 1 && request.payload.calls == 1);
     HOST_REQUIRE(callInt(space, "coro_io", "events") == (cancel ? 124568 : 12345678) && callInt(space, "coro_ui", "shown") == (cancel ? -1 : 42));
     if (!cancel)
@@ -311,7 +317,8 @@ int runCoroutineCompletionTests() {
     checkOwnership();
     for (bool vm : {true, false})
         for (bool cancel : {false, true})
-            checkReentrantWait(vm, cancel);
+            for (bool structured : {false, true})
+                checkReentrantWait(vm, cancel, structured);
     checkRace();
     return hosttest::failures() - before;
 }

@@ -4129,7 +4129,7 @@ static YkStatus vm_load_bytecode(YkSpace* space, void** vm_state_slot, const uin
 
     /* 阶段 ③：执行普通顶层变量初始化器 */
     if (mod->init_func_index >= 0) {
-        YkStatus init_st = ykvm_invoke_entry(space, st, lm, (uint32_t)mod->init_func_index, NULL, NULL, NULL);
+        YkStatus init_st = ykvm_invoke_entry(space, st, lm, (uint32_t)mod->init_func_index, NULL, NULL);
         if (init_st != YK_OK) {
             vm_rollback_initializing_modules(space, st);
             return init_st;
@@ -4141,7 +4141,7 @@ static YkStatus vm_load_bytecode(YkSpace* space, void** vm_state_slot, const uin
     return YK_OK;
 }
 
-static YkStatus invoke_vm_entry_ex(YkSpace* space, YkVmSpaceState* st, YkVmLoadedModule* lm, uint32_t fn_idx, uint8_t prepend_env, void* env, const void* args, void* ret, int32_t* out_int_ret, const YkVmRestore* restore) {
+static YkStatus invoke_vm_entry_ex(YkSpace* space, YkVmSpaceState* st, YkVmLoadedModule* lm, uint32_t fn_idx, uint8_t prepend_env, void* env, const void* args, void* ret, const YkVmRestore* restore) {
     const YkVmModule* mod = lm->module;
     const YkVmFunction* fn = &mod->funcs[fn_idx];
     const YkTypeDesc* rtd = &mod->types[fn->ret_type_idx].desc;
@@ -4248,13 +4248,6 @@ static YkStatus invoke_vm_entry_ex(YkSpace* space, YkVmSpaceState* st, YkVmLoade
         ykrt_call_bound_native(space, &lm->natives[fn->native_index], mod->name, &mod->natives[fn->native_index], n_args_size > 0u ? n_args_buf.ptr : NULL, n_ret_buf.ptr);
         vm_free_aligned_buf(&n_args_buf);
         int completed = !fn->coro || ykrt_coro_signal(space) == YK_CORO_RETURNED;
-        if (out_int_ret != NULL) {
-            int32_t iv = 0;
-            if (rtd->kind == YK_TYPE_I32 && n_ret_buf.ptr != NULL) {
-                memcpy(&iv, n_ret_buf.ptr, sizeof(iv));
-            }
-            *out_int_ret = iv;
-        }
         if (completed && ret != NULL && rtd->kind != YK_TYPE_UNIT && n_ret_buf.ptr != NULL && rtd->size > 0u) {
             memcpy(ret, n_ret_buf.ptr, rtd->size);
         }
@@ -4287,9 +4280,6 @@ static YkStatus invoke_vm_entry_ex(YkSpace* space, YkVmSpaceState* st, YkVmLoade
         YkVmValue rval = st->reg_stack[base_fp + ret_reg];
         st->reg_top = base_fp;
         st->agg_top = saved_agg_top;
-        if (out_int_ret != NULL) {
-            *out_int_ret = (rtd->kind == YK_TYPE_I32) ? rval.i32 : 0;
-        }
         if (ret != NULL && rtd->kind != YK_TYPE_UNIT) {
             if (ret_agg) {
                 if (rtd->size > 0u) {
@@ -4316,9 +4306,6 @@ static YkStatus invoke_vm_entry_ex(YkSpace* space, YkVmSpaceState* st, YkVmLoade
     }
     st->agg_top = saved_agg_top;
 
-    if (out_int_ret != NULL) {
-        *out_int_ret = (rtd->kind == YK_TYPE_I32) ? rval.i32 : 0;
-    }
     if (ret != NULL && rtd->kind != YK_TYPE_UNIT) {
         if (ret_agg) {
             if (rtd->size > 0) {
@@ -4331,8 +4318,8 @@ static YkStatus invoke_vm_entry_ex(YkSpace* space, YkVmSpaceState* st, YkVmLoade
     return YK_OK;
 }
 
-YkStatus ykvm_invoke_entry(YkSpace* space, YkVmSpaceState* st, YkVmLoadedModule* lm, uint32_t fn_idx, void* args, void* ret, int32_t* out_int_ret) {
-    return invoke_vm_entry_ex(space, st, lm, fn_idx, 0u, NULL, args, ret, out_int_ret, NULL);
+YkStatus ykvm_invoke_entry(YkSpace* space, YkVmSpaceState* st, YkVmLoadedModule* lm, uint32_t fn_idx, void* args, void* ret) {
+    return invoke_vm_entry_ex(space, st, lm, fn_idx, 0u, NULL, args, ret, NULL);
 }
 
 /* VM 入口表按函数编号排列，不为普通函数增加字段 */
@@ -4372,7 +4359,7 @@ static YkStatus vm_coro_resume(YkSpace* space, void* vm_state, YkVmVersionHeader
     YkVmLoadedModule* lm = (YkVmLoadedModule*)owner;
     const YkVmCoroFunction* coro = lm->module->funcs[desc->function_id].coro;
     YkVmRestore restore = {&coro->states[desc->state - 1u], (const uint8_t*)payload, mode};
-    return invoke_vm_entry_ex(space, (YkVmSpaceState*)vm_state, lm, desc->function_id, 0u, NULL, NULL, ret, NULL, &restore);
+    return invoke_vm_entry_ex(space, (YkVmSpaceState*)vm_state, lm, desc->function_id, 0u, NULL, NULL, ret, &restore);
 }
 
 static void vm_invoke_trampoline(YkSpace* space, void* vm_state, void* vm_ctx, void* env, const void* args, void* ret) {
@@ -4381,7 +4368,7 @@ static void vm_invoke_trampoline(YkSpace* space, void* vm_state, void* vm_ctx, v
     if (st == NULL || target == NULL || target->lm == NULL) {
         yk_panic(space, "invalid VM trampoline state");
     }
-    YkStatus s = invoke_vm_entry_ex(space, st, target->lm, target->func_idx, target->prepend_env, env, args, ret, NULL, NULL);
+    YkStatus s = invoke_vm_entry_ex(space, st, target->lm, target->func_idx, target->prepend_env, env, args, ret, NULL);
     if (s != YK_OK) {
         yk_panic(space, "VM trampoline call failed");
     }
@@ -4394,13 +4381,18 @@ static void vm_call_vmethod(YkSpace* space, void* vm_state, void* vm_module, uin
     if (st == NULL || lm == NULL || lm->module == NULL || vm_func_idx >= lm->module->func_count) {
         yk_panic(space, "missing virtual dispatch target");
     }
-    YkStatus s = invoke_vm_entry_ex(space, st, lm, vm_func_idx, 0u, NULL, args, ret, NULL, NULL);
+    YkStatus s = invoke_vm_entry_ex(space, st, lm, vm_func_idx, 0u, NULL, args, ret, NULL);
     if (s != YK_OK) {
         yk_panic(space, "VM virtual method call failed");
     }
 }
 
-static YkStatus vm_call_main(YkSpace* space, void* vm_state, const char* module_name, int32_t* out_exit_code) {
+static YkStatus invoke_main(YkSpace* space, void* module, void* result) {
+    YkVmLoadedModule* lm = (YkVmLoadedModule*)module;
+    return ykvm_invoke_entry(space, space->vm_state, lm, (uint32_t)lm->module->main_func_index, NULL, result);
+}
+
+static YkStatus vm_find_main(YkSpace* space, void* vm_state, const char* module_name, YkMainEntry* entry) {
     YkVmSpaceState* st = (YkVmSpaceState*)vm_state;
     if (st == NULL || module_name == NULL) {
         ykrt_space_set_error(space, "module is not loaded");
@@ -4421,7 +4413,12 @@ static YkStatus vm_call_main(YkSpace* space, void* vm_state, const char* module_
         ykrt_space_set_error(space, "no entry point 'main'");
         return YK_ERR_NOT_FOUND;
     }
-    return ykvm_invoke_entry(space, st, lm, (uint32_t)lm->module->main_func_index, NULL, NULL, out_exit_code);
+    const YkVmFunction* fn = &lm->module->funcs[lm->module->main_func_index];
+    entry->invoke = invoke_main;
+    entry->module = lm;
+    entry->is_suspend = fn->coro != NULL;
+    entry->returns_int = lm->module->types[fn->ret_type_idx].desc.kind == YK_TYPE_I32;
+    return YK_OK;
 }
 
 static YkStatus vm_call_test_entry(YkSpace* space, void* vm_state, const char* module_name, const char* entry_symbol) {
@@ -4444,7 +4441,7 @@ static YkStatus vm_call_test_entry(YkSpace* space, void* vm_state, const char* m
     for (uint32_t ti = 0u; ti < lm->module->test_entry_count; ++ti) {
         const YkVmTestEntry* te = &lm->module->test_entries[ti];
         if (te->symbol != NULL && strcmp(te->symbol, entry_symbol) == 0 && te->func_idx < lm->module->func_count) {
-            return ykvm_invoke_entry(space, st, lm, te->func_idx, NULL, NULL, NULL);
+            return ykvm_invoke_entry(space, st, lm, te->func_idx, NULL, NULL);
         }
     }
     ykrt_space_format_error(space, "test entry '%s' not found in module '%s'", entry_symbol, module_name);
@@ -4616,7 +4613,7 @@ static YkStatus vm_call_export_by_key(YkSpace* space, void* vm_state, const char
         for (uint32_t ei = 0u; ei < lm->module->export_func_count; ++ei) {
             const YkVmExportFunc* ef = &lm->module->export_funcs[ei];
             if (ef->symbol_key != NULL && strcmp(ef->symbol_key, symbol_key) == 0) {
-                return ykvm_invoke_entry(space, st, lm, ef->func_idx, args, ret, NULL);
+                return ykvm_invoke_entry(space, st, lm, ef->func_idx, args, ret);
             }
         }
         char msg[256];
@@ -4697,7 +4694,7 @@ void yk_vm_install(void) {
     hooks.destroy_space = vm_destroy_space;
     hooks.load_bytecode = vm_load_bytecode;
     hooks.has_module = vm_has_module;
-    hooks.call_main = vm_call_main;
+    hooks.find_main = vm_find_main;
     hooks.call_test_entry = vm_call_test_entry;
     hooks.find_host_export_funcs = vm_find_host_export_funcs;
     hooks.scan_vm_roots = vm_scan_roots;

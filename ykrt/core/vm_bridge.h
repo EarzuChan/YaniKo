@@ -15,6 +15,7 @@ typedef struct YkNativeBinding YkNativeBinding;
 typedef struct YkBoundNative {
     YkNativeFn fn;
     YkNativeBinding* binding;
+    uint8_t is_internal_std;
 } YkBoundNative;
 
 void ykrt_call_bound_native(YkSpace* space, const YkBoundNative* bn, const char* module_name, const YkNativeReqDesc* req, void* args, void* ret);
@@ -68,11 +69,23 @@ typedef void* (*YkClosureMigrateFn)(void* ctx, void* old_vm_ctx, const char** ou
 typedef struct YkHeapMigrationUndo YkHeapMigrationUndo;
 typedef struct YkAotVmImportSnapshot YkAotVmImportSnapshot;
 
+/* 首次进入前解析，模块指针只借用到该次调用返回，挂起后由续体保活版本 */
+typedef struct YkMainEntry {
+    YkStatus (*invoke)(YkSpace*, void* module, void* result);
+    void* module;
+    int is_suspend;
+    int returns_int;
+    int32_t exit_code;
+} YkMainEntry;
+
+/* 有宿主契约的顶层入口必须与专用入口一致，含非公开的 main */
+int ykrt_main_contract_matches(const YkHostExportFuncDesc* fn, int present, int is_suspend, int returns_int);
+
 typedef struct YkVmHooks {
     void (*destroy_space)(void* vm_state);
     YkStatus (*load_bytecode)(YkSpace* space, void** vm_state_slot, const uint8_t* data, size_t size, char* out_module_name, size_t out_name_cap);
     int (*has_module)(void* vm_state, const char* module_name);
-    YkStatus (*call_main)(YkSpace* space, void* vm_state, const char* module_name, int32_t* out_exit_code);
+    YkStatus (*find_main)(YkSpace* space, void* vm_state, const char* module_name, YkMainEntry* entry);
     YkStatus (*call_test_entry)(YkSpace* space, void* vm_state, const char* module_name, const char* entry_symbol);
     int (*find_host_export_funcs)(void* vm_state, const char* module_name, const YkHostExportFuncDesc** out_funcs, uint32_t* out_count);
     void (*scan_vm_roots)(void* vm_state, YkRootVisitFn visitor, YkVersionVisitFn ver_visitor, void* ctx);

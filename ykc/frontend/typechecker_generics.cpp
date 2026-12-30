@@ -3273,7 +3273,7 @@ std::vector<const TypeChecker::GenericFuncTemplate*> TypeChecker::visibleGeneric
             if (tmpl.astDecl == nullptr) {
                 continue;
             }
-            int prio = matchSymbolInCurrentFile(tmpl.astDecl->name, tmpl.ownerModule, tmpl.ownerNamespace, tmpl.ownerFileId, tmpl.astDecl->visibility, tmpl.isPublishedApi, name);
+            int prio = matchSymbolInCurrentFile(tmpl.astDecl->name, tmpl.ownerModule, tmpl.ownerNamespace, tmpl.ownerFileId, tmpl.astDecl->visibility, name);
             if (prio > bestPrio) {
                 bestPrio = prio;
                 cands.clear();
@@ -3533,7 +3533,7 @@ std::unique_ptr<HirExpr> TypeChecker::tryResolveGenericExtCall(const AstExpr& ex
             if (tmpl.astDecl == nullptr) {
                 continue;
             }
-            int prio = matchSymbolInCurrentFile(tmpl.astDecl->name, tmpl.ownerModule, tmpl.ownerNamespace, tmpl.ownerFileId, tmpl.astDecl->visibility, tmpl.isPublishedApi, mName);
+            int prio = matchSymbolInCurrentFile(tmpl.astDecl->name, tmpl.ownerModule, tmpl.ownerNamespace, tmpl.ownerFileId, tmpl.astDecl->visibility, mName);
             if (prio > 0) {
                 cands.push_back({prio, &tmpl});
             }
@@ -3852,9 +3852,10 @@ void TypeChecker::checkMemberOrCtorVisibility(const StructMeta& meta, const Func
         if (!sameType && !sameFilePrimaryCtor) {
             diagError(m_currentFile, loc, "cannot access private " + label);
         }
-    } else if (sig.visibility == AstVisibility::Internal && meta.isDep) {
+    } else if (sig.visibility == AstVisibility::Internal && !meta.ownerModule.empty() && meta.ownerModule != m_moduleName) {
+        // 本模块实参的成员由本模块解析。依赖类型须按声明归属核对调用方，不能用特化体的生成位置判断
         const FileScope* curFs = currentFileScope();
-        if (curFs != nullptr && !meta.ownerModule.empty() && meta.ownerModule != curFs->moduleName) {
+        if (curFs != nullptr && meta.ownerModule != curFs->moduleName) {
             diagError(m_currentFile, loc, "cannot access internal " + label + " from another module");
         }
     }

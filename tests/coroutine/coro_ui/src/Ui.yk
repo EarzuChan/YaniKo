@@ -1,6 +1,7 @@
 namespace coro_ui
 
 import coro_io.*
+import std.coroutines.*
 
 var display = -1
 
@@ -15,3 +16,21 @@ public suspend fun displayResult(ticket: ULong): Int {
 }
 
 public suspend fun instant(value: Int): Int = identity(value)
+
+// 同一份下载结果供两个等待者使用。完成后撤销超时任务，组件销毁则取消整棵树
+public suspend fun displayStructured(ticket: ULong): Int = coroutineScope {
+    val download = async { displayResult(ticket) }
+    val timeout = launch {
+        delay(60000L)
+        download.cancel()
+    }
+    val observer = async {
+        yield()
+        download.await()
+    }
+    val value = download.await()
+    timeout.cancel()
+    timeout.join()
+    if (observer.await() != value) panic("inconsistent download result")
+    value
+}

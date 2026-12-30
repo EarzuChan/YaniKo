@@ -813,6 +813,10 @@ static int validate_module_desc(YkSpace* space, const uint8_t* mapped_base, cons
         ykrt_space_format_error(space, "invalid module image: .ykmeta names module '%s' but the descriptor names '%s'", meta->module_name, desc->name);
         return 0;
     }
+    if (desc->main_is_suspend > 1u || (desc->main_ret_kind != YK_VAL_UNIT && desc->main_ret_kind != YK_VAL_INT) || (!desc->main_entry && (desc->main_is_suspend || desc->main_ret_kind != YK_VAL_UNIT))) {
+        ykrt_space_set_error(space, "invalid module descriptor: inconsistent main entry");
+        return 0;
+    }
     if (desc->native_count > 0u && desc->natives == NULL) {
         ykrt_space_set_error(space, "invalid module descriptor: missing native requirement table");
         return 0;
@@ -860,6 +864,10 @@ static int validate_module_desc(YkSpace* space, const uint8_t* mapped_base, cons
     uint32_t ei = 0u;
     for (uint32_t hi = 0u; hi < desc->host_func_count; ++hi) {
         const YkHostExportFuncDesc* hf = &desc->host_funcs[hi];
+        if (!ykrt_main_contract_matches(hf, desc->main_entry != NULL, desc->main_is_suspend, desc->main_ret_kind == YK_VAL_INT)) {
+            ykrt_space_set_error(space, "invalid module descriptor: inconsistent main contract");
+            return 0;
+        }
         if (hf->visibility > 2u || hf->has_hidden_context > 1u || hf->is_suspend > 1u || (hf->visibility == 0u && !hf->has_hidden_context) != (hf->export_symbol_key != NULL)) {
             ykrt_space_set_error(space, "invalid module descriptor: inconsistent host export function flags");
             return 0;

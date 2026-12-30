@@ -48,9 +48,9 @@ namespace {
 
 namespace fs = std::filesystem;
 
-static_assert(YK_RUNTIME_ABI_VERSION == 31u, "Coroutine contracts require runtime ABI 31");
-static_assert(YK_BYTECODE_MAJOR_VERSION == 14u, "Coroutine contracts require bytecode major version 14");
-static_assert(YK_YKB_FORMAT_MAJOR == YK_BYTECODE_MAJOR_VERSION && YK_YKB_FORMAT_MINOR == 0u, "Coroutine contracts require .ykb format 14.0");
+static_assert(YK_RUNTIME_ABI_VERSION == 32u, "Coroutine contracts require runtime ABI 32");
+static_assert(YK_BYTECODE_MAJOR_VERSION == 15u, "Coroutine contracts require bytecode major version 15");
+static_assert(YK_YKB_FORMAT_MAJOR == YK_BYTECODE_MAJOR_VERSION && YK_YKB_FORMAT_MINOR == 0u, "Coroutine contracts require .ykb format 15.0");
 static_assert(sizeof(YkTypeContext) == sizeof(void*), "YkTypeContext must occupy one pointer");
 
 inline YkStatus callExport0(YkSpace* sp, const char* mod, const char* fn, const char* retSig, void* ret) {
@@ -150,10 +150,11 @@ struct ParsedUnit {
     AstModule ast;
 };
 
-inline HirModule checkWithStd(const std::string& modName, const std::string& primaryFile, const std::vector<std::tuple<std::string, std::string, bool, bool, std::string>>& units, DiagnosticEngine& diag) {
+inline HirModule checkWithStd(const std::string& modName, const std::string& primaryFile, const std::vector<std::tuple<std::string, std::string, bool, bool, std::string>>& units, DiagnosticEngine& diag,
+                              const std::vector<EmbeddedStdFile>& stdFiles = builtinStdSourceFiles()) {
     std::vector<ParsedUnit> parsed;
-    parsed.reserve(builtinStdSourceFiles().size() + units.size());
-    for (const auto& ef : builtinStdSourceFiles()) {
+    parsed.reserve(stdFiles.size() + units.size());
+    for (const auto& ef : stdFiles) {
         Lexer lex(std::string(ef.sourceUtf8, ef.sourceLen), diag);
         Parser par(lex.tokenize(), diag, true);
         parsed.push_back(ParsedUnit{"std", ef.filePath, true, true, par.parseModule()});

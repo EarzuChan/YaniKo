@@ -1076,6 +1076,7 @@ YK_TEST(legacy_ykb_v1_4_and_ykn_abi16_rejection) {
     // 5. R01 重载选择仅依据参数类型列表：当产物中存在两条同参数列表 (Int) 但返回类型不同的导出条目时，返回类型不得参与消歧，必须按歧义拒绝且函数体不执行
     {
         SwapSyntheticSpec ambSpec;
+        ambSpec.mainFuncIdx = -1;
         ambSpec.fnParamCount = 1u;
         ambSpec.emitAmbiguousHostExports = true;
         auto ambYkb = buildSwapSyntheticYkb(ambSpec);
@@ -1331,9 +1332,9 @@ YK_TEST(yklib_format1_and_mixed_archive_rejection) {
         YK_ASSERT_CONTAINS(asmErr, expected);
         YK_ASSERT_CONTAINS(asmErr, "repack");
     }
-    auto rejectArtifacts = [&](const std::string& base, const std::string& version, uint32_t abi) {
-        const auto bc = readBinVec(prior / (base + ".ykb"));
-        const auto image = readBinVec(prior / (base + ".ykn"));
+    auto rejectArtifacts = [&](const fs::path& dir, const std::string& base, const std::string& version, uint32_t abi) {
+        const auto bc = readBinVec(dir / (base + ".ykb"));
+        const auto image = readBinVec(dir / (base + ".ykn"));
         expectYklibRejectedEverywhere(base, replaceSection(good, YK_YKLIB_SEC_BYTECODE, YK_YKLIB_ARCH_ANY, bc), "embedded .ykb format version " + version, true, true, true);
         expectYklibRejectedEverywhere(base, replaceSection(good, YK_YKLIB_SEC_AOT_IMAGE, YK_YKLIB_ARCH_X64, image), "runtime ABI version " + std::to_string(abi), true, true, true);
         YK_ASSERT_FALSE(yk::assembleYklibArchive(manifest, hir, &bc, {}, assembled, asmErr));
@@ -1344,8 +1345,11 @@ YK_TEST(yklib_format1_and_mixed_archive_rejection) {
         YK_ASSERT_CONTAINS(asmErr, std::to_string(abi));
         YK_ASSERT_CONTAINS(asmErr, "repack");
     };
-    rejectArtifacts("plain", "13.0", 30u);
-    rejectArtifacts("paused", std::to_string(0x4D37u) + ".5", 0x4D370005u);
+    rejectArtifacts(prior, "plain", "13.0", 30u);
+    rejectArtifacts(prior, "paused", std::to_string(0x4D37u) + ".5", 0x4D370005u);
+    const auto previous = legacyDir.parent_path() / "ykb14_abi31_entry";
+    expectYklibRejectedEverywhere("ABI 31 package", readBinVec(previous / "previous.yklib"), "archive has 31, expected " + std::to_string(YK_RUNTIME_ABI_VERSION), true, true, true);
+    rejectArtifacts(previous, "previous", "14.0", 31u);
 
     // 5. 当前版 .ykn 自带 .ykmeta，文件与内存装载核对其 ABI 与模块名
     for (const auto& s : secs) {
