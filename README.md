@@ -76,7 +76,9 @@ $bin = "build/windows/x64/release/bin"
 
 第一个示例预期退出码为 54。第二个示例刻意让中间一项失败，VM 和 AOT 均应报告 2/3，进程返回 1。自己的项目中，在[清单](tests/plugins/suite/yaniko.module.yaml)里显式依赖 [test](test/)，再用 `import test.*` 和 `@Test` 标记同步、无参数、非泛型、返回 Unit 的顶层函数。测试共享各自模式的模块状态。发现插件按模块、命名空间及声明名识别框架注解。
 
-当前运行时 ABI 为 32，字节码格式为 15.0。编译器 ABI 1、开发热更新 ABI 1、插件 ABI 7 和 `.yklib` 容器格式 v1 保持不变。旧 `.ykb`、旧 `.ykn`、协程实验产物与包含旧契约的 `.yklib` 均须从源码重新构建或打包。
+[M7ex1](docs/proj/m7ex1.md) 起声明默认 `public`。迁移旧源码时，给需要保持模块内部可见的声明补上 `internal`，包括成员和主构造属性。
+
+当前运行时 ABI 为 33，字节码格式为 16.0。编译器 ABI 1、开发热更新 ABI 1、插件 ABI 7 和 `.yklib` 容器格式 v1 保持不变。旧 `.ykb`、旧 `.ykn`、协程实验产物与包含旧契约的 `.yklib` 均须从源码重新构建或打包。
 
 ## 文档导航
 

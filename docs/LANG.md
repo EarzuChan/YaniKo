@@ -11,7 +11,7 @@
 | 类别 | 内容 |
 | --- | --- |
 | **保留** | `fun` / `val` / `var`；`class`、`data class`、`interface`（含默认方法）、`sealed interface`、`fun interface`、`object` 与对象表达式 `object : I { }`；主构造、次构造 `constructor`、`init`、`lateinit`；类委托与属性委托 `by`；扩展函数/属性；带接收器的函数类型、尾随 Lambda、`it`；`inline` / `noinline` / `crossinline` 与内联 Lambda 的非局部返回；标签 `break@` / `continue@` / `return@`；具名/默认参数、`vararg` 与展开 `*`、`infix fun`；`if` / `when` 表达式、`when (val x = ...)`；`is` / `as` / `as?` 与智能转换（含局部 `var`）；`?.` / `?:` / `!!`；解构声明；区间 `..` / `..<` / `until` / `downTo` / `step`；位运算中缀函数 `and` / `or` / `xor` / `inv()` / `shl` / `shr` / `ushr`；`++` / `--`；字符串模板与原始字符串；`operator fun`、`const val`、`typealias`、`annotation class`、`@DslMarker`、`@PublishedApi`、`this@Label`；基础类型名（`Int`、`Long`、`Double`、`Boolean`、`String`、`Unit`、`Nothing`……）与字面量规则；`Array<T>` / `arrayOf`、`listOf` / `mutableListOf` / `mapOf` 等集合 API 与 `use { }`；无父类型的匿名对象 `object { ... }`；局部类型声明 |
-| **改动** | `Char` 是 4 字节 Unicode 标量值（Kotlin 为 UTF-16 码元）；窄整数运算各自封闭（`Byte + Byte -> Byte`，Kotlin 升格为 `Int`）；`String` 内部为 UTF-8 且不支持 `s[i]`；标识符只允许 ASCII（Kotlin 允许 Unicode）；`enum` 不带 `class` 且支持带负载变体；伴生写 `companion { }`；用 `namespace` 代替 `package`；默认可见性是 `internal`；`++` / `--` 只能作语句；嵌套可空合并；`?.` / `?:` / `!!` 同样作用于 `Result`；`Any` 改为 `AnyRef` 且只包含引用类型（值类型需显式 `Boxed(x)`），`T : AnyRef` 表示“引用类型”而非 Kotlin `T : Any` 的“非空”；`Array<T>` 对值类型同样零装箱连续平铺且实现只读 `List<T>`，`Array` / `ArrayList` / `HashSet` / `HashMap` 的 `==` 统一按元素内容判等（对象身份用 `===`）；struct 与 `enum` 默认逐字段相等；自定义 `equals` 的参数为本类型而非 `Any?`，且不写 `override`；闭包（含函数引用）一律按引用身份判等，`::foo == ::foo` 为 `false`；`sealed` 只能修饰接口；泛型不擦除值类型实参（`a is Boxed<Int>` 可判定），`x is T` 直接可用，不需要 `reified` |
+| **改动** | `Char` 是 4 字节 Unicode 标量值（Kotlin 为 UTF-16 码元）；窄整数运算各自封闭（`Byte + Byte -> Byte`，Kotlin 升格为 `Int`）；`String` 内部为 UTF-8 且不支持 `s[i]`；标识符只允许 ASCII（Kotlin 允许 Unicode）；`enum` 不带 `class` 且支持带负载变体；伴生写 `companion { }`；用 `namespace` 代替 `package`；`++` / `--` 只能作语句；嵌套可空合并；`?.` / `?:` / `!!` 同样作用于 `Result`；`Any` 改为 `AnyRef` 且只包含引用类型（值类型需显式 `Boxed(x)`），`T : AnyRef` 表示“引用类型”而非 Kotlin `T : Any` 的“非空”；`Array<T>` 对值类型同样零装箱连续平铺且实现只读 `List<T>`，`Array` / `ArrayList` / `HashSet` / `HashMap` 的 `==` 统一按元素内容判等（对象身份用 `===`）；struct 与 `enum` 默认逐字段相等；自定义 `equals` 的参数为本类型而非 `Any?`，且不写 `override`；闭包（含函数引用）一律按引用身份判等，`::foo == ::foo` 为 `false`；`sealed` 只能修饰接口；泛型不擦除值类型实参（`a is Boxed<Int>` 可判定），`x is T` 直接可用，不需要 `reified` |
 | **新增** | 值类型 `struct` / `data struct`、`mutating fun`、内联定长数组 `InlineArray<T, N>`、零拷贝切片 `Slice<T>` / `MutableSlice<T>`、零值初始化 `zeroed<T>()`、指针宽度整数 `NInt` / `NUInt`、后缀错误传播 `expr?`、`defer`、`AnyValue` 约束、`Boxed` 与 `toAny()`、内置属性 `@Native` / `@External` / `@Pointer` / `@MutablePointer` / `@WideString` / `@CString` / `@Align` |
 | **删除** | 类继承（`open` / `abstract` / `super` / `protected`）、`sealed class`、`try` / `catch` / `throw` / `finally`、`reified`、型变 `in` / `out` / 星投影、反射（`::class`、`KProperty`、`::x.isInitialized`）、`inner` 类、`IntArray` 等专用数组类、反引号标识符 |
 
@@ -134,6 +134,8 @@
 - 对完整指定的泛型目标，`is`、`!is`、`as`、`as?` 可直接核验具体实参，无须从源表达式的静态类型推出。若 `x: AnyRef` 实际持有 `ArrayList<String>`，则 `x is ArrayList<String>` 和 `x is List<String>` 成立，`x is ArrayList<String?>` 不成立，`x as? ArrayList<Item>` 返回 `null`。静态可证明不相干的类型仍按原规则报错。
 - 函数类型出现在实参或签名中时，区分接收者、参数、返回类型、各层可空性与挂起能力。保留函数类型不能直接用作类型判定或转换目标的规则。`suspend` 的开放范围仍按 §7.4。本次不增加反射接口、型变或星投影。
 
+- `Nothing` 没有正常值，满足任意泛型约束。允许它作为泛型实参，`Result<Nothing, String>` 可以持有 `Err`，`Deferred<Nothing>` 可以失败或取消。它与 `Unit` 身份不同，不能通过零值初始化产生。原有数组元素限制和 §3.3 的 `Nothing?` 限制不变。见 [B14-3](./adr/batch14/3：底类型与泛型存储.md)。
+
 ### 3.6 AnyRef、AnyValue 与装箱
 
 - **`AnyRef`**：所有引用类型（`class`、`object`、`String`、闭包、集合、匿名对象）的公共父类型，可作变量与参数类型，`AnyRef?` 可为 `null`。值类型**不是** `AnyRef`：`val a: AnyRef = 1` 编译报错。
@@ -246,7 +248,7 @@ class Counter(val name: String, start: Int = 0) : Clickable, Logger by ConsoleLo
 - **构造失败**：构造期间允许 `this` 逃逸。只有本次调用的构造函数（含委托构造、属性初始化、`init` 块及次构造函数体）全部正常结束，才算构造成功。
   若 `panic` 回卷出尚未完成的构造调用，已逃逸的对象仍可用 `===` 比较身份、用 `is` / `as` 判定或转换类型，类未覆盖的默认 `equals` / `hashCode` / `toString`（按引用身份）也照常可用；但此后读写其字段或调用其成员一律 `panic`，即使该字段已经赋值、所属模块仍然有效也是如此。
   构造成功后才发生的模块初始化失败不算构造失败，按 §4.1 处理（见 [B8-13](./adr/batch8/13：构造失败与对象逃逸.md)）。
-- 属性可自定义 `get()` / `set(value)`，访问器中用 `field` 访问幕后字段；访问器可单独加可见性。
+- 属性可自定义 `get()` / `set(value)`，访问器中用 `field` 访问幕后字段；getter 的可见性与属性一致，setter 默认继承属性可见性，显式标注只允许相同或更窄。读取须能访问属性，赋值还须能访问 setter。复合赋值和每一级实际发生的值类型写回都要核对相应读写权限。修改引用所指对象的成员无需写回引用属性。见 [B14-2](./adr/batch14/2：属性与访问器的访问资格.md)。
 - 显式实现接口成员必须写 `override`。方法重写与默认实参继承见 [§4.5](#45-interface)。
 - 可嵌套声明类型（只作命名作用域，没有 `inner`）。
 - **相等**：未定义 `equals` 时，`==` 等同 `===`（引用相等），默认 `toString()` 为 `类名@身份哈希`（身份哈希的小写十六进制，与 Kotlin 一致；不是对象地址，同一程序在解释与 AOT 下输出一致）。局部类沿用其自身类名（`Foo@<hex>`）；匿名对象一律输出 `<anonymous>@<hex>`；`companion` 输出 `Outer.Companion@<hex>`。自定义相等写 `fun equals(other: Foo): Boolean`（参数为本类型，不写 `override`）；静态类型为 `AnyRef` 或接口时按运行期类型分派：类型不同为 `false`，相同则调用该类型的 `equals`。若泛型实例的 `equals` 或 `hashCode` 依赖不兼容的具体实参绑定，经接口或 `AnyRef` 比较时双方均返回 `false`，不调用不兼容的实现。无关方法的特化不影响相等性。相等对象须有相同哈希码，`hashCode` 同理。`===` / `!==` 只能用于引用类型。当 `==` / `===` 两侧静态上可证明不可能为同一对象时（两个不同的具体 `class`，或一个具体 `class` 与一个它未实现的 `interface`）编译报错；至少一侧为 `AnyRef` 或该类实现的接口时允许编译并走运行期比较。
@@ -266,7 +268,7 @@ fun interface OnClick { fun invoke(x: Int, y: Int) }
 ```
 
 - 可声明抽象属性和方法，也可带默认实现；接口可继承接口；接口不能有状态字段。
-- **`sealed interface`**：实现者只能是同一模块内的 `class` / `data class` / `object`。`when` 对其做穷尽检查。
+- **`sealed interface`**：直接子接口和直接实现者须在同一模块内声明，具体实现者限 `class` / `data class` / `object`。`when` 对其做穷尽检查。
 - **`fun interface`**：只有一个抽象方法的接口。期望类型为 `fun interface` 时，可直接传 Lambda（`val h: OnClick = { x, y -> ... }`）。
 
 #### 方法重写与合并
@@ -348,6 +350,7 @@ enum Result<T, E> {
 - **`when`**：
   - 有主语时，分支写常量、`in` 区间、`is` 类型或 `enum` 变体；无主语时，分支写布尔条件。主语可绑定变量：`when (val e = poll()) { ... }`。
   - 作为表达式使用时必须穷尽：对 `Boolean`、`enum`、`sealed interface`、可空类型可以靠列全所有情况穷尽，否则必须写 `else`。若 `sealed interface` 在模块内存在非封闭子接口 `OpenSub`，`when` 穷尽检查**不**自动放行，必须写 `else` 或显式覆盖 `is OpenSub` 及全部其余分支；匹配中间 `sealed` 子接口 `is SealedSub` 视为覆盖其传递包含的全部具体子类型。
+  - 密封层次按声明判断，与实例化顺序无关。按被匹配类型的实参排除不可能的子类型。若 `Message<T> : Event<T>`，对 `Event<Int>` 可用 `is Message<Int>` 覆盖这一支。若 `Message<T> : Event`，列出若干特化不能覆盖整支。有未确定的参数、隐藏分支或无法证明穷尽时，须匹配覆盖整支的类型或写 `else`。见 [B14-1](./adr/batch14/1：密封接口的声明关系与穷尽性.md)。
 - **循环**：
   - `while (cond) { }`、`do { } while (cond)`。
   - `for (x in expr) { }`，`expr` 可以是区间、`InlineArray`、`Array`、`Slice`、`MutableSlice`，或提供 `operator fun iterator()` 的类型。迭代器需提供 `operator fun hasNext(): Boolean` 与 `operator fun next(): T`；迭代器是 struct 时，`next` 为 `mutating`。
@@ -540,9 +543,11 @@ suspend fun example(): Int {
 
 | 修饰符 | 可见范围 |
 | --- | --- |
-| `public` | 所有模块（写入 `.yklib` 导出契约） |
-| `internal`（默认） | 本模块内 |
+| `public`（默认） | 所有模块（写入 `.yklib` 导出契约） |
+| `internal` | 本模块内 |
 | `private` | 顶层声明：本文件；成员：所在类型内部 |
+
+顶层声明、类型、字段、方法和构造器默认公开，实际访问还须能访问所在类型。局部声明仍只在词法作用域内可见。扩展与接收器 Lambda 不因持有接收者而取得其私有权限。显式与隐式接收者按相同规则检查。泛型和内联按原声明及源码访问位置判断，不因生成位置改变。旧代码原本省略的内部权限须显式写 `internal`，见 [B14-4](./adr/batch14/4：默认公开与源码迁移.md)。
 
 宿主按名称和签名直接绑定脚本顶层函数时，只能选择 `public` 导出。`@PublishedApi internal` 不因此对宿主开放。重载按参数类型唯一匹配，随后核对返回类型；不得按声明顺序选择。`main`（§4.2）和测试入口仍走各自的专用规则。脚本向宿主传递闭包、宿主提供 `@Native` 绑定（§9）不等于按名称导出函数。
 
@@ -604,6 +609,7 @@ suspend fun example(): Int {
 | 修改 | 其他契约均满足时的结果 |
 | --- | --- |
 | 修改普通函数、方法或闭包的实现，调整不影响捕获的局部变量 | 允许 |
+| 改变既有密封接口的分支集合或泛型继承关系，使已编译的穷尽性证明可能失效，或破坏既有可见性与访问器契约 | 拒绝 |
 | 新增独立类型、普通函数、不改变既有分派的非虚方法 | 允许 |
 | 新增顶层项，或只改已有顶层变量的初始化表达式 | 允许。只初始化新增项，已有变量保留原值 |
 | 删除已有可执行声明或状态，包括未被外部引用的函数、顶层变量、单例及既有闭包入口 | 拒绝 |
